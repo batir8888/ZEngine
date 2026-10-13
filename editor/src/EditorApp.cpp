@@ -349,6 +349,7 @@ bool EditorApp::OpenProject(const fs::path& root) {
     selected_ = 0;
     currentFolder_ = "Assets";
     if (!batch_) RestoreScriptWindows();
+    LoadGizmoSettings();
     OfferSceneRecovery();
 
     // Remember in recent list.
@@ -538,6 +539,7 @@ void EditorApp::MainLoop() {
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             UpdateScriptWindows();
+            UpdateScriptGizmos();
             CommitUndoIfNeeded();
         } else {
             DrawStartScreen();

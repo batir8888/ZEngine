@@ -139,6 +139,12 @@ namespace PrismEngine
                 case "windowRestore":
                     PrismEditor.EditorHost.RestoreWindows(root.GetProperty("windows").GetRawText());
                     return "{}";
+                case "gizmoTypes":
+                    return PrismEditor.SceneHost.GizmoTypes();
+                case "drawGizmos":
+                    return PrismEditor.SceneHost.DrawGizmos(root);
+                case "sceneGUI":
+                    return PrismEditor.SceneHost.SceneGUI(root);
                 case "inspectorInfo":
                     return PrismEditor.InspectorHost.HasManagedInspector(root.GetProperty("type").GetString() ?? "") ? "{\"custom\":true}" : "{\"custom\":false}";
                 case "inspectorGUI":

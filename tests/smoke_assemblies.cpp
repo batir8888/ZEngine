@@ -655,6 +655,69 @@ public class Tag2Drawer : PropertyDrawer {
                                          {"targets", Json::array({Json::object({{"comp", 600}, {"go", 0}, {"fields", Json::object()}})})}}));
         CHECK(tagged["changes"].size() == 1 && tagged["changes"][0]["fields"]["tag2"] == "drawn:tag2");
     }
+    // ---- gizmos and scene GUI (FR-SV-06/09) ------------------------------------------------------------------
+    WriteTextFile(assets / "Scripts" / "Beacon.cs", R"(using PrismEngine;
+public class Beacon : MonoBehaviour {
+    public float radius = 2;
+    void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(Vector3.zero, radius); }
+    void OnDrawGizmosSelected() {
+        Gizmos.matrix = Matrix4x4.TRS(new Vector3(10, 0, 0), Quaternion.Euler(0, 90, 0), Vector3.one * 2);
+        Gizmos.DrawLine(Vector3.zero, Vector3.forward);
+    }
+}
+)");
+    WriteTextFile(assets / "Scripts" / "Editor" / "BeaconEditor.cs", R"(using PrismEngine;
+using PrismEditor;
+[CustomEditor(typeof(Beacon))]
+public class BeaconEditor : Editor {
+    void OnSceneGUI() {
+        var b = (Beacon)target;
+        float r = Handles.RadiusHandle(Quaternion.identity, b.transform.position, b.radius);
+        Handles.Label(b.transform.position, "beacon");
+        b.radius = r + 0.5f;   // headless: handles return their input, so this is the only change
+    }
+}
+public static class BeaconGizmos {
+    [DrawGizmo(GizmoType.Selected | GizmoType.Active)]
+    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(new Vector3(0, 5, 0), Vector3.up);
+}
+)");
+    CHECK(engine.RebuildScripts());
+    if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
+    {
+        auto call = [&](Json j) { return engine.Scripts().Call(j); };
+        scene.Clear();
+        GameObject* bgo = scene.Create("Beacon");
+        auto* bsc = static_cast<ScriptComponent*>(bgo->AddComponent("Script"));
+        bsc->scriptType = "Beacon";
+        bsc->fields = Json::object({{"radius", 3}});
+        Json types = call(Json::object({{"cmd", "gizmoTypes"}}));
+        CHECK(types.is_array() && std::find(types.begin(), types.end(), Json("Beacon")) != types.end());
+        auto draw = [&](bool selected) {
+            engine.GizmoLines().clear();
+            call(Json::object({{"cmd", "drawGizmos"}, {"items", Json::array({Json::object({{"comp", bsc->id}, {"go", bgo->id},
+                {"selected", selected}, {"active", selected}, {"inSelection", selected}})})}}));
+            return engine.GizmoLines();
+        };
+        auto lines = draw(false);
+        CHECK(lines.size() == 96);   // three 32-segment circles
+        bool radiusOk = false;
+        for (auto& l : lines) if (std::fabs(Length(l.a) - 3.0f) < 1e-3f && l.color.r == 1 && l.color.g == 0) radiusOk = true;
+        CHECK(radiusOk);             // the stored field value reached the edit-mode instance
+        lines = draw(true);
+        CHECK(lines.size() == 98);   // + selected line + [DrawGizmo] ray
+        bool matrixOk = false, rayOk = false;
+        for (auto& l : lines) {
+            if (std::fabs(l.a.x - 10) < 1e-3f && std::fabs(l.b.x - 12) < 1e-3f && std::fabs(l.b.z) < 1e-3f) matrixOk = true;   // TRS: +Z -> +X, scale 2
+            if (std::fabs(l.a.y - 5) < 1e-3f && std::fabs(l.b.y - 6) < 1e-3f) rayOk = true;
+        }
+        CHECK(matrixOk && rayOk);
+        Json sg = call(Json::object({{"cmd", "sceneGUI"}, {"comps", Json::array({Json::object({{"comp", bsc->id}, {"go", bgo->id},
+            {"type", "Beacon"}, {"fields", bsc->fields}})})}}));
+        CHECK(sg["changes"].size() == 1 && sg["changes"][0]["fields"]["radius"] == 3.5);
+    }
+    fs::remove(assets / "Scripts" / "Beacon.cs", tec0);
+    fs::remove(assets / "Scripts" / "Editor" / "BeaconEditor.cs", tec0);
     fs::remove(assets / "Scripts" / "Mover.cs", tec0);
     fs::remove(assets / "Scripts" / "Editor" / "MoverEditor.cs", tec0);
 

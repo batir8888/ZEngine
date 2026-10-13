@@ -567,6 +567,13 @@ int N_PhysQuery(int kind, const float* p0, const float* p1, const float* rot, fl
 // --- engine services -------------------------------------------------------------------------
 EditorHooks g_editorHooks;
 
+void N_GizmoLines(const float* d, int count) {
+    if (!d || count <= 0) return;
+    auto& lines = Engine::Get().GizmoLines();
+    lines.reserve(lines.size() + (size_t)count);
+    for (int i = 0; i < count; ++i, d += 10) lines.push_back({{d[0], d[1], d[2]}, {d[3], d[4], d[5]}, {d[6], d[7], d[8], d[9]}, 0});
+}
+
 int N_EditorGui(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap) {
     return g_editorHooks.gui ? g_editorHooks.gui(op, label, text, in, count, out, sbuf, scap) : -1;
 }
@@ -795,6 +802,7 @@ NativeApi MakeNativeApi() {
     a.GamepadButton = N_GamepadButton;
     a.GamepadConnected = N_GamepadConnected;
     a.EditorGui = N_EditorGui;
+    a.GizmoLines = N_GizmoLines;
     return a;
 }
 

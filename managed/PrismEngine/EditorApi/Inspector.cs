@@ -425,6 +425,56 @@ namespace PrismEditor
             if (!same) { live.Editor.m_targets = objs; live.Editor.m_serializedObject = null; }
         }
 
+        static string? Diff(PrismEngine.Object target, string before)
+        {
+            using JsonDocument a = JsonDocument.Parse(before);
+            using JsonDocument b = JsonDocument.Parse(ScriptHost.SerializeObject(target, typeof(MonoBehaviour)));
+            var changed = b.RootElement.EnumerateObject()
+                .Where(p => !a.RootElement.TryGetProperty(p.Name, out JsonElement old) || old.GetRawText() != p.Value.GetRawText()).ToList();
+            if (changed.Count == 0) return null;
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                w.WriteNumber("comp", ((Component)target).id);
+                w.WriteStartObject("fields");
+                foreach (JsonProperty p in changed) p.WriteTo(w);
+                w.WriteEndObject();
+                w.WriteEndObject();
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        // Editor.OnSceneGUI for one script component (custom editor of its class). Returns its changes or null.
+        internal static string? SceneGUIFor(JsonElement c)
+        {
+            Type? type = ScriptHost.TypeByName(c.GetProperty("type").GetString() ?? "");
+            Type? editorType = type != null ? EditorTypeFor(type) : null;
+            if (type == null || editorType == null) return null;
+            MethodInfo? m = null;
+            for (Type? t = editorType; t != null && t != typeof(Editor) && m == null; t = t.BaseType)
+                m = t.GetMethod("OnSceneGUI", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, Type.EmptyTypes);
+            if (m == null) return null;
+            uint comp = c.GetProperty("comp").GetUInt32();
+            string key = "scene:" + editorType.FullName + ":" + comp;
+            using JsonDocument targets = JsonDocument.Parse("[" + c.GetRawText() + "]");
+            if (!s_editors.TryGetValue(key, out Live? live))
+            {
+                live = new Live { Editor = (Editor)Activator.CreateInstance(editorType, nonPublic: true)! };
+                s_editors[key] = live;
+                Fill(live, type, targets.RootElement);
+                Message(live.Editor, "OnEnable");
+            }
+            else Fill(live, type, targets.RootElement);
+            live.LastFrame = s_frame;
+            string before = ScriptHost.SerializeObject(live.Editor.target, typeof(MonoBehaviour));
+            live.Editor.m_serializedObject?.Update();
+            Handles.Reset();
+            try { m.Invoke(live.Editor, null); }
+            catch (Exception ex) { Debug.LogException(ex is TargetInvocationException { InnerException: { } i } ? i : ex); }
+            return Diff(live.Editor.target, before);
+        }
+
         // Editors whose object is no longer shown get OnDisable.
         internal static void Tick()
         {
