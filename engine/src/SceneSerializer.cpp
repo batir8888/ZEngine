@@ -90,12 +90,12 @@ Json SceneSerializer::SaveSubtree(const GameObject& root, bool prefabLinks) {
     return doc;
 }
 
-Json SceneSerializer::SaveAsset(const GameObject& root, const std::unordered_map<ObjectId, ObjectId>& idMap) {
+Json SceneSerializer::SaveAsset(const GameObject& root, const std::unordered_map<ObjectId, ObjectId>& idMap, bool prefabLinks) {
     Json doc = Json::object();
     doc["format"] = "prism.prefab";
     doc["version"] = kVersion;
     Json objects = Json::array();
-    WriteObject(root, 0, objects, &idMap, false);
+    WriteObject(root, 0, objects, &idMap, prefabLinks);
     doc["objects"] = std::move(objects);
     return doc;
 }

@@ -14,7 +14,8 @@ public:
     // A single object subtree (duplicate, copy/paste, script Instantiate). Prefab links are kept.
     static Json SaveSubtree(const GameObject& root, bool prefabLinks = true);
     // A prefab asset document for `root`. `idMap` translates scene object ids to document ids (missing = unchanged).
-    static Json SaveAsset(const GameObject& root, const std::unordered_map<ObjectId, ObjectId>& idMap);
+    // With `prefabLinks`, objects of nested prefabs keep their link to those assets.
+    static Json SaveAsset(const GameObject& root, const std::unordered_map<ObjectId, ObjectId>& idMap, bool prefabLinks = false);
 
     // Replaces the scene content.
     static bool Load(Scene& scene, const Json& doc);

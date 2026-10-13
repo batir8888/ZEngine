@@ -158,8 +158,14 @@ public:
     std::shared_ptr<ModelData> LoadModel(const std::string& guid);
     std::shared_ptr<AnimatorController> LoadAnimatorController(const std::string& ref);
     // Parsed prefab file (reloaded when the file changes on disk); null when missing or invalid.
+    // The prefab as instances see it: nested prefabs and the base of a variant are resolved (flattened).
     std::shared_ptr<const Json> LoadPrefabDoc(const std::string& ref);
-    uint64_t PrefabStamp(const std::string& ref);          // last write time of the prefab file
+    // The file as stored: objects of nested prefabs / of the variant base carry "prefab" links and overrides.
+    std::shared_ptr<const Json> LoadPrefabRawDoc(const std::string& ref);
+    // Prefab assets this prefab links to directly (nested prefabs and the variant base).
+    std::vector<std::string> PrefabDependencies(const std::string& ref);
+    uint64_t PrefabStamp(const std::string& ref);          // changes when the file or any prefab it depends on changes
+    uint64_t PrefabFileStamp(const std::string& ref);      // last write time of the prefab file
     void InvalidatePrefab(const std::string& ref);
     void InvalidateCaches();
 
@@ -251,8 +257,10 @@ private:
     struct PrefabEntry {
         std::shared_ptr<const Json> doc;
         uint64_t stamp = 0;
+        std::vector<std::string> deps;
     };
-    std::unordered_map<std::string, PrefabEntry> prefabCache_;
+    std::unordered_map<std::string, PrefabEntry> prefabCache_, resolvedPrefabCache_;
+    uint64_t PrefabStampRec(const std::string& ref, std::vector<std::string>& visiting);
     std::unordered_map<std::string, std::pair<long long, std::vector<std::string>>> refCache_;   // path -> (stamp, guids)
 };
 

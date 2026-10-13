@@ -16,7 +16,16 @@ public:
     static GameObject* Instantiate(Scene& scene, const std::string& assetRef, Transform* parent = nullptr);
 
     // Writes `root` (and its children) to a new .prefab asset in `folder` and turns the objects into an instance.
-    static bool CreateAsset(Scene& scene, GameObject& root, const std::string& folder, std::string& outPath);
+    // Prefab instances below `root` stay linked to their assets (nested prefabs). With `variant`, `root` must be an
+    // instance root and the new asset becomes a variant of its prefab (inherits it, stores only the differences).
+    static bool CreateAsset(Scene& scene, GameObject& root, const std::string& folder, std::string& outPath, bool variant = false);
+    // A new variant of the prefab asset `baseRef` next to it.
+    static bool CreateVariant(const std::string& baseRef, std::string& outPath);
+    // The asset a variant derives from (empty for an original prefab) and the prefabs nested in an asset.
+    static std::string BaseOf(const std::string& assetRef);
+    static std::vector<std::string> NestedOf(const std::string& assetRef);
+    // Flattens a stored prefab document (resolves nested prefabs and the variant base); used by AssetDatabase.
+    static Json ResolveDoc(const Json& raw);
 
     // Recomputes the override lists of all instances (called by SceneSerializer::Save).
     static void RefreshOverrides(Scene& scene);

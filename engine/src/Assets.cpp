@@ -1,4 +1,5 @@
 #include "prism/Assets.h"
+#include "prism/Prefab.h"
 
 #include "prism/Audio.h"
 #include "prism/ScriptTemplates.h"
@@ -792,6 +793,25 @@ std::shared_ptr<AnimatorController> AssetDatabase::LoadAnimatorController(const 
 }
 
 uint64_t AssetDatabase::PrefabStamp(const std::string& ref) {
+    std::vector<std::string> visiting;
+    return PrefabStampRec(ref, visiting);
+}
+
+uint64_t AssetDatabase::PrefabStampRec(const std::string& ref, std::vector<std::string>& visiting) {
+    uint64_t s = PrefabFileStamp(ref);
+    if (std::find(visiting.begin(), visiting.end(), ref) != visiting.end()) return s;   // cycle: stop
+    visiting.push_back(ref);
+    for (const std::string& d : PrefabDependencies(ref)) s = (s * 1099511628211ull) ^ PrefabStampRec(d, visiting);
+    visiting.pop_back();
+    return s;
+}
+
+std::vector<std::string> AssetDatabase::PrefabDependencies(const std::string& ref) {
+    if (!LoadPrefabRawDoc(ref)) return {};
+    return prefabCache_[ref].deps;
+}
+
+uint64_t AssetDatabase::PrefabFileStamp(const std::string& ref) {
     std::string path = PathFromRef(ref);
     if (path.empty()) return 0;
     std::error_code ec;
@@ -799,11 +819,34 @@ uint64_t AssetDatabase::PrefabStamp(const std::string& ref) {
     return ec ? 0 : (uint64_t)t.time_since_epoch().count();
 }
 
-void AssetDatabase::InvalidatePrefab(const std::string& ref) { prefabCache_.erase(ref); }
+void AssetDatabase::InvalidatePrefab(const std::string& ref) {
+    prefabCache_.erase(ref);
+    resolvedPrefabCache_.clear();   // prefabs nesting this one resolve differently now
+}
 
 std::shared_ptr<const Json> AssetDatabase::LoadPrefabDoc(const std::string& ref) {
-    if (ref.empty()) return nullptr;
+    auto raw = LoadPrefabRawDoc(ref);
+    if (!raw || prefabCache_[ref].deps.empty()) return raw;
+    // Resolving instantiates the nested prefabs, which loads them in turn; a prefab that (indirectly) contains
+    // itself is used unresolved on the second visit.
+    static std::vector<std::string> resolving;
+    if (std::find(resolving.begin(), resolving.end(), ref) != resolving.end()) {
+        Log::Warn("Prefab '{}' contains itself", PathFromRef(ref));
+        return raw;
+    }
     uint64_t stamp = PrefabStamp(ref);
+    auto it = resolvedPrefabCache_.find(ref);
+    if (it != resolvedPrefabCache_.end() && it->second.stamp == stamp) return it->second.doc;
+    resolving.push_back(ref);
+    auto doc = std::make_shared<const Json>(PrefabSystem::ResolveDoc(*raw));
+    resolving.pop_back();
+    resolvedPrefabCache_[ref] = {doc, stamp, {}};
+    return doc;
+}
+
+std::shared_ptr<const Json> AssetDatabase::LoadPrefabRawDoc(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    uint64_t stamp = PrefabFileStamp(ref);
     auto it = prefabCache_.find(ref);
     if (it != prefabCache_.end() && it->second.stamp == stamp) return it->second.doc;
     std::shared_ptr<const Json> doc;
@@ -814,7 +857,14 @@ std::shared_ptr<const Json> AssetDatabase::LoadPrefabDoc(const std::string& ref)
         if (!j.is_discarded() && j.is_object() && j.contains("objects")) doc = std::make_shared<const Json>(std::move(j));
         else Log::Error("Prefab '{}' is not valid", path);
     }
-    prefabCache_[ref] = {doc, stamp};
+    std::vector<std::string> deps;
+    if (doc)
+        for (const Json& o : (*doc)["objects"])
+            if (o.is_object() && o.contains("prefab") && o["prefab"].is_object()) {
+                std::string a = o["prefab"].value("asset", std::string());
+                if (!a.empty() && a != ref && std::find(deps.begin(), deps.end(), a) == deps.end()) deps.push_back(a);
+            }
+    prefabCache_[ref] = {doc, stamp, std::move(deps)};
     return doc;
 }
 

@@ -713,6 +713,10 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "save-prefab") SavePrefabStage();
             else if (c == "close-prefab") ClosePrefabStage(true);
             else if (c == "back-prefab") ClosePrefabStage(false);
+            else if (c.rfind("make-variant:", 0) == 0) {   // make-variant:<prefab asset path>
+                std::string out;
+                PrefabSystem::CreateVariant(AssetDatabase::Get().RefFromPath(c.substr(13)), out);
+            }
             else if (c == "make-prefab") {   // saves the selection as a prefab in the current Project folder
                 std::string path;
                 if (GameObject* go = Engine::Get().GetScene().Find(selected_))

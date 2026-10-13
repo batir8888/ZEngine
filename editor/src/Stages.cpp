@@ -109,7 +109,8 @@ void EditorApp::DrawStageBar(bool compact) {
         ImGui::TextDisabled("%s  >", stage_.outerName.empty() ? "Untitled" : stage_.outerName.c_str());
         ImGui::SameLine();
     }
-    ImGui::Text("%s (Prefab)%s", Engine::Get().GetScene().name.c_str(), Engine::Get().SceneDirty() ? "*" : "");
+    ImGui::Text("%s (%s)%s", Engine::Get().GetScene().name.c_str(), PrefabSystem::BaseOf(stage_.assetRef).empty() ? "Prefab" : "Prefab Variant",
+                Engine::Get().SceneDirty() ? "*" : "");
     if (compact) { ImGui::EndChild(); ImGui::PopStyleColor(); return; }
     ImGui::SameLine(ImGui::GetWindowWidth() - 190);
     if (ImGui::SmallButton("Save")) SavePrefabStage();
@@ -124,8 +125,10 @@ void EditorApp::DrawStageBar(bool compact) {
 void EditorApp::DrawAssetPreview(const AssetRecord& rec) {
     auto& db = AssetDatabase::Get();
     std::string ref = rec.guid.ToString();
-    if (preview_.ref != ref) {
-        preview_.ref = ref;
+    // Prefabs change while the editor runs (Prefab Mode, nested assets): the preview follows their stamp.
+    std::string key = rec.type == AssetType::Prefab ? ref + "@" + std::to_string(db.PrefabStamp(ref)) : ref;
+    if (preview_.ref != key) {
+        preview_.ref = key;
         preview_.scene = std::make_unique<Scene>();
         preview_.yaw = 30;
         preview_.pitch = 20;
