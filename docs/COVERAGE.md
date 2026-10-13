@@ -83,11 +83,13 @@
 | FR-AST-03 | ◐ | PNG, JPG, BMP, TGA, OBJ, **glTF 2.0/GLB** (иерархия, скины, материалы, текстуры, анимации), WAV, MP3, FLAC, TTF/OTF, `.mat`, `.anim`, `.controller`; нет FBX/PSD/видео |
 | FR-AST-04 | ◐ | Текстуры: тип (Default/Normal Map/Sprite), sRGB, mip‑карты, wrap (Repeat/Clamp/Mirror), фильтрация (Point/Bilinear/Trilinear), анизотропия, максимальный размер; хранятся в `.meta`, Apply/Revert в Inspector, переимпорт на лету. Без сжатия и cubemap |
 | FR-AST-06 | ◐ | Аудио: режим загрузки (Decompress On Load / Compressed In Memory / Streaming), Force To Mono; без перекодирования и частоты |
-| FR-AST-05, 07 | ✗ | Настройки импорта моделей, переопределения по платформам |
-| FR-AST-08 | ✗ | Пользовательские импортёры |
+| FR-AST-05 | ◐ | Модели (Inspector, вкладки Model/Rig/Animation/Materials): масштаб, нормали (импорт или расчёт с углом сглаживания), сварка вершин, генерация коллайдеров, риг None/Generic, клипы (импорт, переименование, Loop), материалы (встроенные / без материалов / переназначение на внешние, Extract Materials). Без lightmap‑UV, humanoid/аватара, LOD |
+| FR-AST-07 | — | Одна целевая платформа (Windows x64): переопределять нечего |
+| FR-AST-08 | ✓ | `ScriptedImporter` (C#) для своих расширений: Mesh, Texture2D, Material, TextAsset в `Library/Imported/<guid>`, зависимости (`DependsOnSourceAsset`), версия импортёра; переимпорт при изменении файла, зависимости или версии; `AssetPostprocessor` (OnPreprocessAsset/Texture/Model/Audio с `TextureImporter`/`ModelImporter`/`AudioImporter`, OnPostprocessAllAssets); артефакты попадают в сборку |
 | FR-AST-09 | ◐ | Кэш в памяти; дискового кэша импорта нет |
-| FR-AST-10 | ◐ | Создание, переименование, перемещение, удаление; поиска зависимостей нет |
-| FR-AST-11, 12, 14 | ✗ | |
+| FR-AST-10 | ✓ | Создание, переименование, перемещение, дублирование (новый GUID), удаление в Корзину Windows, переимпорт (ассета и всех), зависимости (Select Dependencies), обратные ссылки в проекте и в открытой сцене |
+| FR-AST-12 | ✓ | Assets → Export/Import Package: файл `.prismpackage` с ассетами и `.meta` (GUID сохраняются), выбор с зависимостями; при импорте — новые, заменяемые (тот же GUID) и переименованные (путь занят); перетаскивание пакета в окно |
+| FR-AST-11, 14 | ✗ | |
 | FR-AST-13 | ✓ | Окно Project: дерево папок, плитки, миниатюры текстур, фильтр |
 
 ## 4.6 Скриптинг

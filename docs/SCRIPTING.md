@@ -397,6 +397,77 @@ static class BeaconGizmos
 `RectangleHandleCap`, `ArrowHandleCap`); `color`, `matrix`, `DrawingScope`; `HandleUtility.GetHandleSize`,
 `WorldToGUIPoint`; `Handles.BeginGUI()/EndGUI()` — панель с `GUILayout` поверх сцены; `Event.current` — событие мыши.
 
+### Инструменты сцены
+
+```csharp
+using PrismEditor.EditorTools;
+
+[EditorTool("Spin", typeof(Turret))]          // кнопка в панели, когда у выделения есть Turret (без типа — всегда)
+class SpinTool : EditorTool
+{
+    public override void OnToolGUI(EditorWindow window)
+    {
+        foreach (var t in targets)
+        {
+            var tr = ((Component)t).transform;
+            Quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
+            if (r != tr.rotation) { Undo.RecordObject(tr, "Spin"); tr.rotation = r; }
+        }
+    }
+}
+// ToolManager.SetActiveTool<SpinTool>(); ToolManager.activeToolType; ToolManager.activeToolChanged
+```
+
+### Импорт ассетов
+
+`ScriptedImporter` превращает файл своего формата в меши, текстуры, материалы и текст; объекты доступны как
+`<guid>#<идентификатор>` (выбор в полях Mesh/Material/Texture, «Instantiate» ставит главный меш на сцену).
+
+```csharp
+using PrismEditor.AssetImporters;
+
+[ScriptedImporter(1, "cubedesc")]               // версия: при изменении всё переимпортируется
+public class CubeDescImporter : ScriptedImporter
+{
+    public override void OnImportAsset(AssetImportContext ctx)
+    {
+        float size = float.Parse(File.ReadAllText(ctx.fullPath));
+        var mesh = new Mesh { vertices = ..., triangles = ..., uv = ... };
+        mesh.RecalculateNormals();
+        var tex = new Texture2D(2, 2);
+        tex.SetPixel(0, 0, Color.red);
+        ctx.AddObjectToAsset("mesh", mesh);
+        ctx.AddObjectToAsset("tex", tex);
+        ctx.AddObjectToAsset("mat", new Material { color = Color.white, mainTexture = tex });
+        ctx.SetMainObject(mesh);
+        ctx.DependsOnSourceAsset("Assets/Data/palette.txt");   // переимпорт при изменении этого файла
+    }
+}
+
+public class NormalMapNaming : AssetPostprocessor
+{
+    void OnPreprocessTexture()                   // новый или переимпортируемый ассет, до загрузки
+    {
+        if (assetPath.Contains("_nrm")) ((TextureImporter)assetImporter).textureType = TextureImporterType.NormalMap;
+    }
+    static void OnPostprocessAllAssets(string[] imported, string[] deleted, string[] moved, string[] movedFrom) { }
+}
+```
+
+Настройки импорта из кода: `AssetImporter.GetAtPath(path)` → `TextureImporter`, `ModelImporter` (`globalScale`,
+`importNormals`, `addCollider`, `animationType`, `materialImportMode` …), `AudioImporter`; затем `SaveAndReimport()`.
+
+### Фоновые задачи
+
+```csharp
+int id = Progress.Start("Importing data");
+Progress.RegisterCancelCallback(id, () => { cancel = true; return true; });
+Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Report(id, i, 100); await Task.Delay(40); } Progress.Finish(id); });
+```
+
+Задачи видны в строке состояния и в *Window → Background Tasks* (с отменой). Компиляция скриптов в режиме
+редактирования тоже идёт в фоне.
+
 ### Прочее
 
 * `Selection.activeGameObject`, `gameObjects`, `objects`, `activeAssetPath`, событие `selectionChanged`.
