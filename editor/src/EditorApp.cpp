@@ -128,6 +128,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
 
     ephemeral_ = !autoScript_.empty() || autoFrames_ > 0;
     if (!InitGraphics()) return 1;
+    LoadPreferences();
     InitImGui();
     LoadRecent();
 
@@ -160,7 +161,8 @@ bool EditorApp::InitGraphics() {
     return true;
 }
 
-static void ApplyStyle() {
+// theme: 0 dark, 1 light.
+static void ApplyStyle(int theme) {
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark(&s);
     s.WindowRounding = 3;
@@ -176,6 +178,17 @@ static void ApplyStyle() {
     s.ItemSpacing = {6, 5};
     s.IndentSpacing = 16;
     s.DockingSeparatorSize = 2;
+    if (theme == 1) {
+        ImGui::StyleColorsLight(&s);
+        ImVec4* l = s.Colors;
+        l[ImGuiCol_WindowBg] = {0.93f, 0.93f, 0.94f, 1};
+        l[ImGuiCol_ChildBg] = {0.89f, 0.89f, 0.90f, 1};
+        l[ImGuiCol_TitleBg] = l[ImGuiCol_TitleBgActive] = {0.82f, 0.82f, 0.84f, 1};
+        l[ImGuiCol_TabSelected] = {0.70f, 0.80f, 0.95f, 1};
+        l[ImGuiCol_Header] = {0.62f, 0.75f, 0.95f, 0.65f};
+        l[ImGuiCol_DockingPreview] = {0.30f, 0.50f, 0.90f, 0.5f};
+        return;
+    }
     ImVec4* c = s.Colors;
     c[ImGuiCol_WindowBg] = {0.14f, 0.14f, 0.15f, 1};
     c[ImGuiCol_ChildBg] = {0.12f, 0.12f, 0.13f, 1};
@@ -224,7 +237,7 @@ void EditorApp::InitImGui() {
     }
     if (!loaded) io.Fonts->AddFontDefault();
 
-    ApplyStyle();
+    ApplyStyle(prefs_.theme);
     ImGui_ImplWin32_Init(window_.Handle());
     ImGui_ImplDX11_Init(renderer_.Device(), renderer_.Context());
     imguiReady_ = true;
@@ -342,7 +355,7 @@ void EditorApp::MainLoop() {
         if (hasProject_) {
             // Script hot reload (edit mode only).
             double t = ImGui::GetTime();
-            if (engine.State() == PlayState::Edit && t - lastScriptPoll > 0.5) {
+            if (engine.State() == PlayState::Edit && prefs_.autoRefresh && t - lastScriptPoll > 0.5) {
                 lastScriptPoll = t;
                 AssetDatabase::Get().Refresh();
                 if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
@@ -350,6 +363,19 @@ void EditorApp::MainLoop() {
                     SetStatus("Compiling scripts...");
                     if (engine.RebuildScripts()) SetStatus("Scripts compiled");
                     else SetStatus("Script compilation failed — see Console");
+                }
+            }
+            // Script changes while playing (Preferences).
+            if (engine.State() != PlayState::Edit && t - lastScriptPoll > 0.5 && prefs_.scriptChangesWhilePlaying != 0) {
+                lastScriptPoll = t;
+                if (engine.ScriptSourcesChanged()) {
+                    if (prefs_.scriptChangesWhilePlaying == 1) {
+                        SetStatus("Reloading scripts...");
+                        SetStatus(engine.HotReloadScripts() ? "Scripts reloaded" : "Script compilation failed — the previous code keeps running");
+                    } else {
+                        ExitPlay();
+                        SetStatus("Play mode stopped: scripts changed");
+                    }
                 }
             }
             engine.inputEnabled = engine.State() == PlayState::Playing && gameFocused_;
@@ -404,6 +430,7 @@ void EditorApp::MainLoop() {
             if (showProfiler_) DrawProfiler();
             if (showLighting_) DrawLighting();
             if (showSettings_) DrawProjectSettings();
+            if (showPrefs_) DrawPreferences();
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             CommitUndoIfNeeded();
@@ -947,6 +974,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::Separator();
         if (ImGui::MenuItem("Frame Selected", "F", false, SelectedObject() != nullptr)) FocusSelection();
         if (ImGui::MenuItem("Project Settings...")) showSettings_ = true;
+        if (ImGui::MenuItem("Preferences...")) showPrefs_ = true;
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("GameObject")) {
@@ -1412,6 +1440,44 @@ void EditorApp::OpenCSharpProject() {
     SetStatus("Opening the C# project...");
 }
 
+// ------------------------------ preferences (per user) ------------------------
+void EditorApp::LoadPreferences() {
+    std::string text;
+    if (!ReadTextFile(UserDataDir() / "preferences.json", text)) return;
+    Json j = Json::parse(text, nullptr, false);
+    if (!j.is_object()) return;
+    prefs_.scriptChangesWhilePlaying = std::clamp(j.value("scriptChangesWhilePlaying", prefs_.scriptChangesWhilePlaying), 0, 2);
+    prefs_.autoRefresh = j.value("autoRefresh", prefs_.autoRefresh);
+    prefs_.theme = std::clamp(j.value("theme", prefs_.theme), 0, 1);
+}
+
+void EditorApp::SavePreferences() {
+    if (ephemeral_) return;
+    Json j = Json::object({{"scriptChangesWhilePlaying", prefs_.scriptChangesWhilePlaying},
+                           {"autoRefresh", prefs_.autoRefresh},
+                           {"theme", prefs_.theme}});
+    WriteTextFile(UserDataDir() / "preferences.json", j.dump(2));
+}
+
+void EditorApp::DrawPreferences() {
+    ImGui::SetNextWindowSize(ImVec2(480, 260), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Preferences", &showPrefs_)) { ImGui::End(); return; }
+    bool changed = false;
+    if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
+        static const char* kThemes[] = {"Dark", "Light"};
+        if (ImGui::Combo("Editor theme", &prefs_.theme, kThemes, 2)) { ApplyStyle(prefs_.theme); changed = true; }
+        changed |= ImGui::Checkbox("Auto refresh", &prefs_.autoRefresh);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pick up changed assets and scripts automatically.\nOff: use Assets > Refresh.");
+        static const char* kModes[] = {"Recompile after finished playing", "Recompile and continue playing", "Stop playing and recompile"};
+        changed |= ImGui::Combo("Script changes while playing", &prefs_.scriptChangesWhilePlaying, kModes, 3);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Continue playing: running scripts switch to the new code and keep their serialized fields\n"
+                              "(OnDisable / OnEnable are called; coroutines and non-serialized state are lost).");
+    }
+    if (changed) SavePreferences();
+    ImGui::End();
+}
+
 void EditorApp::DrawProjectSettings() {
     Engine& e = Engine::Get();
     ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
@@ -1441,6 +1507,12 @@ void EditorApp::DrawProjectSettings() {
                 if (r.type == AssetType::Scene && ImGui::Selectable(r.path.c_str(), r.path == s.startScene)) s.startScene = r.path;
             ImGui::EndCombo();
         }
+    }
+    if (ImGui::CollapsingHeader("Editor", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Reset script statics on Play", &s.reloadScriptsOnPlay);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Reload script assemblies when entering Play mode, so static fields start fresh.\n"
+                              "Turn off for faster entering of Play mode (statics then keep their values between sessions).");
     }
     if (ImGui::CollapsingHeader("Physics & Time", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::DragFloat3("Gravity", &s.gravity.x, 0.05f);

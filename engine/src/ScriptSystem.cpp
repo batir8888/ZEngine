@@ -62,6 +62,52 @@ bool ScriptSystem::CompileAndLoad(const fs::path& projectRoot, const fs::path& o
     return LoadAssembly(outDll);
 }
 
+bool ScriptSystem::HotReload(Scene& scene, const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
+                             std::string& diagnostics) {
+    if (!playing_) return CompileAndLoad(projectRoot, outDll, defines, diagnostics);
+    if (!CompileProject(projectRoot, outDll.parent_path(), "Editor", defines, diagnostics)) return false;
+
+    // Serialize and tear down the running instances (OnDisable, no OnDestroy: the objects live on).
+    struct Saved { ObjectId comp; Json fields; bool awoken, started, enabled; };
+    std::vector<Saved> saved;
+    for (ObjectId id : CollectScripts(scene)) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc) continue;
+        if (!sc->managedHandle) { sc->failed = false; continue; }   // retried with the new code below
+        saved.push_back({id, LiveFields(*sc), sc->awoken, sc->started, sc->enabledCalled});
+        if (sc->enabledCalled) Send(*sc, ScriptMessage::OnDisable);
+        runtime_.Api().DestroyScript(sc->managedHandle);
+        sc->managedHandle = 0;
+        sc->created = sc->awoken = sc->started = sc->enabledCalled = false;
+    }
+
+    LoadAssembly(outDll);
+
+    // Recreate with the saved state, then re-enable. Awake/Start already ran for these objects.
+    for (const Saved& s : saved) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(s.comp));
+        if (!sc) continue;
+        intptr_t h = runtime_.Api().CreateScript(sc->gameObject->id, sc->id, sc->scriptType.c_str());
+        if (!h) {
+            sc->failed = true;
+            Log::Warn("Script class '{}' no longer exists; its instance on '{}' was removed", sc->scriptType, sc->gameObject->name);
+            continue;
+        }
+        sc->managedHandle = h;
+        sc->created = true;
+        runtime_.Api().ApplyFields(h, s.fields.dump().c_str());
+        sc->awoken = s.awoken;
+        sc->started = s.started;
+    }
+    for (const Saved& s : saved) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(s.comp));
+        if (!sc || !sc->created || !s.enabled) continue;
+        if (sc->enabled && sc->gameObject->ActiveInHierarchy()) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
+    }
+    Prepare(scene);   // scripts that could not be created before (e.g. their class was just added)
+    return true;
+}
+
 bool ScriptSystem::LoadAssembly(const fs::path& dll) {
     if (!Ready()) return false;
     std::string p = Narrow(dll.wstring());

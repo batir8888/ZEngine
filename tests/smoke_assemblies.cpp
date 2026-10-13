@@ -2,6 +2,7 @@
 // player compilation and IDE projects (FR-SCR-03).
 #include <windows.h>
 
+#include <chrono>
 #include <cstdio>
 
 #include "prism/Engine.h"
@@ -166,6 +167,71 @@ namespace Game {
         CHECK(Contains(root / "Assembly-CSharp.csproj", "<Compile Remove=\"Assets\\Gameplay\\**\" />"));
         CHECK(Contains(f.slnx, "Game.Play.csproj") && Contains(f.sln, "\"Game.Core\""));
     }
+
+    // ---- script changes while playing (FR-SCR-04) -------------------------------------------------
+    auto counter = [&](int version) {
+        WriteTextFile(assets / "Scripts" / "Counter.cs", std::string(R"(using PrismEngine;
+public class Counter : MonoBehaviour {
+    public int count, awakes, enables, observedVersion, staticSeen;
+    static int s_updates;
+    int Version() => )") + std::to_string(version) + R"(;
+    void Awake() { awakes++; }
+    void OnEnable() { enables++; staticSeen = s_updates; }
+    void Update() { count++; s_updates++; observedVersion = Version(); }
+}
+)");
+    };
+    counter(1);
+    CHECK(engine.RebuildScripts());
+    scene.Clear();
+    GameObject* cgo = scene.Create("Counter");
+    auto* csc = static_cast<ScriptComponent*>(cgo->AddComponent("Script"));
+    csc->scriptType = "Counter";
+    CHECK(engine.EnterPlay());
+    for (int i = 0; i < 5; ++i) engine.Tick(1.0f / 60.0f);
+    Json before = engine.Scripts().LiveFields(*csc);
+    CHECK(before.value("observedVersion", 0) == 1 && before.value("count", 0) == 5);
+    counter(2);
+    CHECK(engine.ScriptSourcesChanged());
+    CHECK(engine.HotReloadScripts());
+    engine.Tick(1.0f / 60.0f);
+    Json after = engine.Scripts().LiveFields(*csc);
+    std::printf("hot reload: %s\n", after.dump().c_str());
+    CHECK(after.value("observedVersion", 0) == 2);   // new code runs...
+    CHECK(after.value("count", 0) == 6);             // ...with the state carried over
+    CHECK(after.value("awakes", 0) == 1 && after.value("enables", 0) == 2);   // OnDisable/OnEnable, no second Awake
+    // A broken change keeps the old code running.
+    WriteTextFile(assets / "Scripts" / "Counter.cs", "public class Counter : PrismEngine.MonoBehaviour { int x = \"no\"; }\n");
+    CHECK(!engine.HotReloadScripts());
+    engine.Tick(1.0f / 60.0f);
+    CHECK(engine.Scripts().LiveFields(*csc).value("count", 0) == 7);
+    engine.ExitPlay();
+    counter(2);
+    CHECK(engine.RebuildScripts());
+
+    // Static state between Play sessions: reset by reloading the script assemblies, kept when that is turned off.
+    auto staticAtStart = [&]() {
+        CHECK(engine.EnterPlay());
+        ScriptComponent* live = nullptr;   // the scene is restored from a snapshot after every session
+        for (auto& c : scene.FindByName("Counter")->Components())
+            if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) live = s;
+        int seen = live ? engine.Scripts().LiveFields(*live).value("staticSeen", -1) : -1;
+        for (int i = 0; i < 3; ++i) engine.Tick(1.0f / 60.0f);
+        engine.ExitPlay();
+        return seen;
+    };
+    engine.MutableSettings().reloadScriptsOnPlay = true;
+    staticAtStart();
+    auto t0 = std::chrono::steady_clock::now();
+    int fresh = staticAtStart();
+    double enterMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    engine.MutableSettings().reloadScriptsOnPlay = false;
+    staticAtStart();
+    auto t1 = std::chrono::steady_clock::now();
+    int kept = staticAtStart();
+    double fastMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    std::printf("static at Play start: reload on %d (%.1f ms per session), reload off %d (%.1f ms per session)\n", fresh, enterMs, kept, fastMs);
+    CHECK(fresh == 0 && kept > 0);
 
     engine.Shutdown();
     if (g_failures == 0) std::printf("ALL OK\n");

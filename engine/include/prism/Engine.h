@@ -23,6 +23,9 @@ struct ProjectSettings {
     std::string scriptSolution = "auto";
     // Project-wide scripting define symbols, separated by ';' (e.g. "MY_FEATURE;DEBUG_AI").
     std::string scriptingDefines;
+    // Enter Play Mode: reload the script assemblies (collectible AssemblyLoadContext) so static fields start fresh.
+    // CoreCLR has no AppDomains; the reload costs a few milliseconds. Off = statics keep values between sessions.
+    bool reloadScriptsOnPlay = true;
     std::vector<std::string> ScriptingDefineList() const;
 
     // Physics / time.
@@ -87,6 +90,9 @@ public:
     // --- scripts -------------------------------------------------------------
     ScriptSystem& Scripts() { return scripts_; }
     bool RebuildScripts();                         // compile + load (edit mode only)
+    // Play mode: compile, then swap the running scripts to the new code keeping their serialized state
+    // (OnDisable -> reload -> OnEnable; Awake/Start are not repeated). Keeps the old code running on errors.
+    bool HotReloadScripts();
     bool ScriptSourcesChanged();                   // polls source timestamps
     const std::string& ScriptDiagnostics() const { return scriptDiagnostics_; }
     bool ScriptsOk() const { return scriptsOk_; }

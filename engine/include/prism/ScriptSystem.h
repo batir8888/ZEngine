@@ -39,6 +39,10 @@ public:
     // `outDll` (Assembly-CSharp.dll + one dll per assembly definition + Assemblies.json). On success they are loaded.
     bool CompileAndLoad(const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
                         std::string& diagnostics);
+    // Play mode reload: compiles, then replaces every running instance with one of the new code, carrying over
+    // its serialized fields. Returns false (old code untouched) when compilation fails.
+    bool HotReload(Scene& scene, const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
+                   std::string& diagnostics);
     // Compilation without loading, e.g. for a player build: platform "Editor" or "WindowsStandalone64".
     bool CompileProject(const fs::path& projectRoot, const fs::path& outDir, const std::string& platform,
                         const std::vector<std::string>& defines, std::string& diagnostics);

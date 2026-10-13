@@ -242,7 +242,16 @@ private:
 
     // panels
     bool showHierarchy_ = true, showInspector_ = true, showProject_ = true, showConsole_ = true;
-    bool showScene_ = true, showGame_ = true, showSettings_ = false, showDemo_ = false;
+    bool showScene_ = true, showGame_ = true, showSettings_ = false, showDemo_ = false, showPrefs_ = false;
+    // Per-user editor preferences (UserDataDir()/preferences.json).
+    struct EditorPrefs {
+        int scriptChangesWhilePlaying = 1;   // 0 after finished playing, 1 recompile and continue, 2 stop playing
+        bool autoRefresh = true;
+        int theme = 0;                       // 0 dark, 1 light
+    } prefs_;
+    void LoadPreferences();
+    void SavePreferences();
+    void DrawPreferences();
     bool showAnimation_ = false, showAnimator_ = false, showProfiler_ = false, profilerPaused_ = false, showLighting_ = false;
     int uiDragMode_ = 0;            // 0 none, 1 move, 2 resize (Game view, edit mode)
     int uiHandleX_ = 0, uiHandleY_ = 0;
