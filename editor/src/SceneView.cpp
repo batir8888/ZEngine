@@ -1303,6 +1303,7 @@ void EditorApp::BuildSceneOverlays() {
     Scene& scene = e.GetScene();
     Vec3 camPos = cam_.position;
     for (const auto& l : e.DebugLines()) renderer_.DrawLine(l.a, l.b, l.color, true);
+    DrawNavMeshOverlay();
 
     // Ground grid (fades with distance).
     if (showGrid_) {

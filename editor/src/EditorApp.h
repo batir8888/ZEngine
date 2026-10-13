@@ -431,6 +431,14 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Navigation (NavigationWindow.cpp).
+    bool showNavigation_ = false, showNavMesh_ = false, showNavPaths_ = true;
+    std::string navReport_;
+    bool BakeNavSurface(NavMeshSurface& s);
+    void ClearNavSurface(NavMeshSurface& s);
+    void DrawNavSurfaceInspector(NavMeshSurface& s);
+    void DrawNavigationWindow();
+    void DrawNavMeshOverlay();
     // Package Manager (PackageManagerWindow.cpp).
     struct PackagesUi {
         int filter = 0, addMode = 0;   // addMode: 1 archive, 2 git, 3 by name

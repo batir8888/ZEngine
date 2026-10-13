@@ -205,6 +205,33 @@ public class PlayerTests
 Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
 `[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
 
+## Навигация (`PrismEngine.AI`)
+
+Добавьте **NavMeshSurface** (на пол или пустой объект) и нажмите **Bake** в Inspector или в **Window → Navigation**:
+данные сохраняются в `Assets/Scenes/<сцена>/NavMesh-<объект>.navmesh`. Геометрия: рендер-меши или коллайдеры всей
+сцены, объёма или иерархии объекта; NavMeshModifier меняет область объекта или исключает его, NavMeshModifierVolume
+красит объём (Not Walkable вырезает). Области и их стоимости — вкладка Areas.
+
+```csharp
+using PrismEngine.AI;
+
+public class Chaser : MonoBehaviour
+{
+    public Transform target;
+    NavMeshAgent agent;
+    void Start() { agent = GetComponent<NavMeshAgent>(); }
+    void Update()
+    {
+        agent.SetDestination(target.position);
+        if (!agent.hasPath || agent.remainingDistance < 1f) agent.isStopped = true;
+    }
+}
+```
+
+`NavMesh.CalculatePath(from, to, NavMesh.AllAreas, path)`, `NavMesh.SamplePosition`, `NavMesh.Raycast`,
+`NavMesh.SetAreaCost`. **NavMeshObstacle** с `carving` вырезает проход во время игры (агенты перестраивают пути),
+**OffMeshLink** соединяет точки (прыжки, лестницы), `NavMeshSurface.BuildNavMesh()` перестраивает сетку во время игры.
+
 ## HTTP-запросы
 
 ```csharp

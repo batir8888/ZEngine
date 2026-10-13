@@ -5,6 +5,7 @@
 #include <atomic>
 #include <thread>
 
+#include "prism/Navigation.h"
 #include "prism/Animation.h"
 #include "prism/Assets.h"
 #include "prism/Audio.h"
@@ -45,6 +46,10 @@ struct ProjectSettings {
     // Sorting layers for sprites ("Default" is implicit and always first) and how equal sprites are ordered:
     // 0 default (camera depth), 1 perspective (distance to the camera), 2 orthographic (camera depth), 3 custom axis.
     std::vector<std::string> sortingLayers;
+    // Navigation areas (index = area id): 0 Walkable, 1 Not Walkable, 2 Jump, then user areas; cost multiplies distance.
+    struct NavArea { std::string name; float cost = 1.0f; };
+    std::vector<NavArea> navAreas = {{"Walkable", 1.0f}, {"Not Walkable", 1.0f}, {"Jump", 2.0f}};
+    int NavAreaFromName(const std::string& name) const;
     int transparencySortMode = 0;
     Vec3 transparencySortAxis{0, 1, 0};
     std::vector<std::string> AllSortingLayers() const;
@@ -140,6 +145,7 @@ public:
     PhysicsWorld& Physics() { return physics_; }
     AudioSystem& Audio() { return audio_; }
     AnimationSystem& Animation() { return animation_; }
+    NavigationSystem& Navigation() { return navigation_; }
     UISystem& UI() { return ui_; }
 
     // --- play mode -----------------------------------------------------------
@@ -202,6 +208,7 @@ private:
     PhysicsWorld physics_;
     AudioSystem audio_;
     AnimationSystem animation_;
+    NavigationSystem navigation_;
     UISystem ui_;
     UIDrawData uiScratch_;
     std::vector<PhysicsEvent> physicsEvents_;

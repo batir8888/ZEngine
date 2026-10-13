@@ -25,6 +25,11 @@ Json ProjectSettings::ToJson() const {
     if (!executionOrder.empty()) j["executionOrder"] = executionOrder;
     if (!tags.empty()) j["tags"] = tags;
     if (!sortingLayers.empty()) j["sortingLayers"] = sortingLayers;
+    {
+        Json areas = Json::array();
+        for (auto& a : navAreas) areas.push_back(Json::object({{"name", a.name}, {"cost", a.cost}}));
+        j["navAreas"] = std::move(areas);
+    }
     if (transparencySortMode != 0) j["transparencySortMode"] = transparencySortMode;
     if (transparencySortMode == 3) j["transparencySortAxis"] = Json::array({transparencySortAxis.x, transparencySortAxis.y, transparencySortAxis.z});
     if (!audioMixer.empty()) j["audioMixer"] = audioMixer;
@@ -65,6 +70,12 @@ std::vector<std::string> ProjectSettings::AllTags() const {
     std::vector<std::string> all = BuiltinTags();
     for (auto& t : tags) if (std::find(all.begin(), all.end(), t) == all.end()) all.push_back(t);
     return all;
+}
+
+int ProjectSettings::NavAreaFromName(const std::string& name) const {
+    for (size_t i = 0; i < navAreas.size(); ++i)
+        if (navAreas[i].name == name) return (int)i;
+    return -1;
 }
 
 std::vector<std::string> ProjectSettings::AllSortingLayers() const {
@@ -118,6 +129,11 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     if (j.contains("sortingLayers") && j["sortingLayers"].is_array())
         for (auto& t : j["sortingLayers"]) if (t.is_string() && !t.get<std::string>().empty() && t.get<std::string>() != "Default") s.sortingLayers.push_back(t.get<std::string>());
     s.transparencySortMode = std::clamp(j.value("transparencySortMode", 0), 0, 3);
+    if (j.contains("navAreas") && j["navAreas"].is_array() && j["navAreas"].size() >= 3) {
+        s.navAreas.clear();
+        for (auto& a : j["navAreas"]) s.navAreas.push_back({a.value("name", std::string()), a.value("cost", 1.0f)});
+        if (s.navAreas.size() > (size_t)kNavMaxAreas) s.navAreas.resize(kNavMaxAreas);
+    }
     if (j.contains("transparencySortAxis") && j["transparencySortAxis"].is_array() && j["transparencySortAxis"].size() == 3)
         s.transparencySortAxis = {j["transparencySortAxis"][0].get<float>(), j["transparencySortAxis"][1].get<float>(), j["transparencySortAxis"][2].get<float>()};
     if (j.contains("tags") && j["tags"].is_array())
@@ -565,6 +581,7 @@ bool Engine::EnterPlay() {
         if (IsEditor()) scripts_.Lifecycle("enteringPlayMode");
         scripts_.BeginPlay(scene_);
     }
+    navigation_.Attach(scene_);
     if (config_.audio) {
         audio_.SetMaxRealVoices(settings_.maxRealVoices);
         audio_.SetMixer(AssetDatabase::Get().LoadMixer(settings_.audioMixer));
@@ -575,6 +592,7 @@ bool Engine::EnterPlay() {
 
 void Engine::ExitPlay() {
     if (state_ == PlayState::Edit) return;
+    navigation_.Clear();
     if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "inputReset"}}));
@@ -658,6 +676,10 @@ void Engine::Tick(float realDt) {
         PRISM_PROFILE("Scripts.Update");
         scripts_.Call(Json::object({{"cmd", "inputUpdate"}}));   // input actions: events fire before Update
         scripts_.Update(scene_);
+    }
+    {
+        PRISM_PROFILE("Navigation");
+        navigation_.Update(scene_, dt, settings_);
     }
     {
         PRISM_PROFILE("Animation");

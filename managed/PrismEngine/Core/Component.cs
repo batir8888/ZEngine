@@ -66,6 +66,10 @@ namespace PrismEngine
             if (t == typeof(UI.Button)) return "UIButton";
             if (t == typeof(UI.Toggle)) return "UIToggle";
             if (t == typeof(UI.Slider)) return "UISlider";
+            if (t == typeof(AI.NavMeshAgent)) return "NavMeshAgent";
+            if (t == typeof(AI.NavMeshObstacle)) return "NavMeshObstacle";
+            if (t == typeof(AI.NavMeshSurface)) return "NavMeshSurface";
+            if (t == typeof(AI.OffMeshLink)) return "OffMeshLink";
             return null;
         }
 
@@ -102,6 +106,10 @@ namespace PrismEngine
                 "UIButton" => new UI.Button(),
                 "UIToggle" => new UI.Toggle(),
                 "UISlider" => new UI.Slider(),
+                "NavMeshAgent" => new AI.NavMeshAgent(),
+                "NavMeshObstacle" => new AI.NavMeshObstacle(),
+                "NavMeshSurface" => new AI.NavMeshSurface(),
+                "OffMeshLink" => new AI.OffMeshLink(),
                 "Script" => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go),
                 _ => null
             };
