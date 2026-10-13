@@ -461,7 +461,7 @@ void EditorApp::MainLoop() {
                 if (safeMode_ && engine.ScriptsOk()) ExitSafeMode("the scripts compile again");
             }
             // Periodic backup of unsaved scene changes (crash recovery).
-            if (engine.State() == PlayState::Edit && engine.SceneDirty() && t - lastBackup_ > 30.0 && !ephemeral_) {
+            if (engine.State() == PlayState::Edit && engine.SceneDirty() && t - lastBackup_ > 30.0 && !ephemeral_ && !stage_.active) {
                 lastBackup_ = t;
                 BackupScene();
             }
@@ -709,6 +709,15 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (c == "tool-rect") tool_ = Tool::Rect;
             else if (c.rfind("open-scene:", 0) == 0) RequestOpenScene(c.substr(11));
+            else if (c.rfind("open-prefab:", 0) == 0) OpenPrefabStage(c.substr(12));
+            else if (c == "save-prefab") SavePrefabStage();
+            else if (c == "close-prefab") ClosePrefabStage(true);
+            else if (c == "back-prefab") ClosePrefabStage(false);
+            else if (c == "make-prefab") {   // saves the selection as a prefab in the current Project folder
+                std::string path;
+                if (GameObject* go = Engine::Get().GetScene().Find(selected_))
+                    if (PrefabSystem::CreateAsset(Engine::Get().GetScene(), *go, currentFolder_, path)) MarkChanged("Create Prefab");
+            }
             else if (c.rfind("find-refs:", 0) == 0) ShowAssetReferences(c.substr(10), false);
             else if (c.rfind("find-scene-refs:", 0) == 0) ShowAssetReferences(c.substr(16), true);
             else if (c.rfind("deps:", 0) == 0) ShowAssetDependencies(c.substr(5));
@@ -817,6 +826,7 @@ void EditorApp::CommitUndoIfNeeded() {
     if (pendingCommit_ && e.State() == PlayState::Edit && !ImGui::IsMouseDown(0) && !ImGui::IsAnyItemActive()) {
         undo_.Commit(SceneSerializer::Save(e.GetScene()), changeLabel_);
         pendingCommit_ = false;
+        if (stage_.active && stage_.autoSave && e.SceneDirty()) SavePrefabStage();
     } else if (e.State() != PlayState::Edit) {
         pendingCommit_ = false;
     }
@@ -1053,6 +1063,7 @@ void EditorApp::NewSceneWithDefaults() {
 
 void EditorApp::SaveCurrentScene(bool saveAs) {
     Engine& e = Engine::Get();
+    if (stage_.active && !saveAs) { SavePrefabStage(); return; }
     if (e.State() != PlayState::Edit) { SetStatus("Stop Play Mode before saving"); return; }
     StopAnimationPreview();   // never persist a posed animation preview
     std::string path = e.GetScene().path;
@@ -1121,6 +1132,7 @@ void EditorApp::ShowPendingCrashReports() {
 void EditorApp::RequestOpenScene(const std::string& path) {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) { SetStatus("Stop Play Mode before opening another scene"); return; }
+    if (stage_.active && !ClosePrefabStage(false)) return;
     if (e.SceneDirty()) {
         pendingOpenScene_ = path;
         dialog_ = Dialog::UnsavedChanges;
@@ -1135,6 +1147,7 @@ void EditorApp::RequestOpenScene(const std::string& path) {
 void EditorApp::EnterPlay() {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) return;
+    if (stage_.active) { SetStatus("Leave Prefab Mode to enter Play Mode"); return; }
     StopAnimationPreview();
     if (prefs_.consoleClearOnPlay) Log::Clear();
     if (e.EnterPlay()) {
@@ -1547,6 +1560,7 @@ void EditorApp::DrawDialogs() {
             case Dialog::Rename: name = "Rename##dlg"; break;
             case Dialog::SaveLayout: name = "Save Layout##dlg"; break;
             case Dialog::SafeMode: name = "Script Compilation Errors##dlg"; break;
+            case Dialog::PrefabUnsaved: name = "Unsaved Prefab##dlg"; break;
             default: break;
         }
         ImGui::OpenPopup(name);
@@ -1582,6 +1596,16 @@ void EditorApp::DrawDialogs() {
                         dialog_ = Dialog::None;
                         ImGui::CloseCurrentPopup();
                     }
+                    break;
+                }
+                case Dialog::PrefabUnsaved: {
+                    ImGui::Text("The prefab '%s' has unsaved changes.", stage_.path.c_str());
+                    ImGui::Spacing();
+                    if (ImGui::Button("Save", ImVec2(110, 0))) { SavePrefabStage(); dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); ClosePrefabStage(true); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Discard", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); ClosePrefabStage(true); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
                     break;
                 }
                 case Dialog::SafeMode: {

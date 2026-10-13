@@ -97,6 +97,7 @@ public:
     // Frame debugger: while on, the next RenderScene (+ DrawUI) of a view is recorded.
     void SetFrameCapture(bool on, int limit = -1) { capture_ = on; captureLimit_ = limit; }
     const std::vector<FrameEvent>& FrameEvents() const { return frameEvents_; }
+    void RestoreStats(const RendererStats& s) { stats_ = s; }
     // Render targets and internal buffers (memory profiler).
     void MemoryItems(std::vector<MemoryItem>& out);
 
