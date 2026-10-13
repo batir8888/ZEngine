@@ -574,6 +574,20 @@ Mode недоступен. Inspector ассетов (меш, материал, �
 **Вариант** (Project → «Create Prefab Variant» или Hierarchy → «Save as Prefab Variant» на экземпляре) наследует
 базовый префаб и хранит только отличия от него; изменения базы подхватываются вариантами и их экземплярами.
 
+## Пакеты
+
+`Packages/manifest.json` перечисляет зависимости проекта: `"com.prism.motion": "1.1.0"` (из реестра),
+`"file:../Shared/com.my.pkg"` (папка, используется на месте), `"file:../pkg.zip"` (архив),
+`"https://host/repo.git#v1.0"` (Git; `?path=sub/folder` — пакет в подпапке репозитория). Папка
+`Packages/<name>/` с `package.json` — встроенный (embedded) пакет. Реестры: офлайн-кэш редактора, `"registry"` и
+`"scopedRegistries": [{"name", "url", "scopes": ["com.company"]}]` (папка или HTTP-адрес с `index.json`).
+
+Пакет — папка с `package.json` (`name`, `version`, `displayName`, `description`, `author`, `license`, `prism` —
+минимальная версия редактора, `dependencies`, `samples`, `documentationUrl`), `Runtime/`, `Editor/`, `CHANGELOG.md`,
+`Samples~/`. Скрипты пакетов компилируются вместе с проектом (папки `Editor` и `.asmdef` работают как в Assets).
+**Window → Package Manager** показывает установленные и доступные пакеты, обновления, детали и образцы, ставит,
+обновляет и удаляет пакеты и откатывает последнее изменение манифеста. Результат разрешения — `packages-lock.json`.
+
 ## Контроль версий
 
 **Window → Version Control.** Выберите провайдер (Mode: Git) — настройка хранится в

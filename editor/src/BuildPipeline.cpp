@@ -5,6 +5,7 @@
 
 #include "EditorApp.h"
 #include "EditorUtil.h"
+#include "prism/Packages.h"
 
 namespace prism::editor {
 
@@ -165,6 +166,20 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         put(it->path(), fs::relative(it->path(), projectRoot_, ec));
     }
     put(projectRoot_ / "Assets.meta", "Assets.meta");
+    // Package contents go to Packages/<name>/ (the player finds them there through their package.json).
+    for (auto& [name, dir] : PackageManager::ReadMounts(projectRoot_)) {
+        for (auto it = fs::recursive_directory_iterator(dir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) break;
+            fs::path rel = fs::relative(it->path(), dir, ec);
+            std::string relS = Narrow(rel.generic_wstring());
+            if (relS.find("~/") != std::string::npos || relS.rfind(".", 0) == 0) continue;   // Samples~, .git, ...
+            if (it->is_directory(ec)) continue;
+            fs::path ext = it->path().extension();
+            fs::path inner = ext == ".meta" ? it->path().stem().extension() : ext;
+            if (inner == ".cs" || inner == ".asmdef" || inner == ".asmref") continue;
+            put(it->path(), fs::path("Packages") / Widen(name) / rel);
+        }
+    }
     // Artifacts of custom-imported assets (ScriptedImporter): the player loads them as they are.
     fs::path imported = projectRoot_ / "Library" / "Imported";
     for (auto it = fs::recursive_directory_iterator(imported, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {

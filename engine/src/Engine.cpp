@@ -1,4 +1,5 @@
 #include "prism/Engine.h"
+#include "prism/Packages.h"
 
 #include <windows.h>
 
@@ -148,6 +149,14 @@ bool Engine::Initialize(const Config& cfg) {
 
     AssetDatabase& db = AssetDatabase::Get();
     db.SetProjectRoot(cfg.projectRoot);
+    if (cfg.compileScripts && !cfg.projectRoot.empty()) {
+        // Editor: resolve Packages/manifest.json (the offline package cache ships next to the executable).
+        auto& pm = PackageManager::Get();
+        pm.SetProject(cfg.projectRoot, cfg.managedDir.empty() ? fs::path() : cfg.managedDir.parent_path() / "packages");
+        std::vector<std::string> errors;
+        if (!pm.Resolve(errors))
+            for (auto& e : errors) Log::Error("Packages: {}", e);
+    }
     db.Refresh();
 
     std::string text;
@@ -336,10 +345,24 @@ uint64_t HashSources(const fs::path& assetsDir, bool& any) {
 }
 }  // namespace
 
+// Scripts of Assets/ and of every mounted package.
+uint64_t HashScriptSources(bool& any) {
+    auto& db = AssetDatabase::Get();
+    uint64_t h = HashSources(db.AssetsRoot(), any);
+    for (auto& [name, dir] : db.PackageMounts()) {
+        bool anyPkg = false;
+        uint64_t ph = HashSources(dir, anyPkg);
+        any |= anyPkg;
+        for (char c : name) h = (h ^ (uint8_t)c) * 1099511628211ull;
+        h = (h ^ ph) * 1099511628211ull;
+    }
+    return h;
+}
+
 bool Engine::ScriptSourcesChanged() {
     if (!config_.compileScripts) return false;  // player builds run a prebuilt assembly
     bool any;
-    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    uint64_t h = HashScriptSources(any);
     for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
     if (h == scriptSignature_) return false;
     return true;
@@ -375,7 +398,7 @@ void Engine::SyncCustomImporters() {
 bool Engine::BeginRebuildScriptsAsync() {
     if (asyncCompile_ || !scripts_.Ready() || state_ != PlayState::Edit || !config_.compileScripts) return false;
     bool any = false;
-    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    uint64_t h = HashScriptSources(any);
     for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
     if (!any) { RebuildScripts(); return false; }   // nothing to compile: unload synchronously
     scriptSignature_ = h;
@@ -430,7 +453,7 @@ bool Engine::RebuildScripts() {
     if (state_ != PlayState::Edit) return false;
     if (!config_.compileScripts) return scriptsOk_;
     bool any = false;
-    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    uint64_t h = HashScriptSources(any);
     for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
     scriptSignature_ = h;
     if (!any) {
@@ -461,7 +484,7 @@ bool Engine::HotReloadScripts() {
     if (state_ == PlayState::Edit) return RebuildScripts();
     if (!scripts_.Ready() || !config_.compileScripts) return false;
     bool any = false;
-    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    uint64_t h = HashScriptSources(any);
     for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
     scriptSignature_ = h;   // also on failure: wait for the next change instead of retrying every poll
     auto t0 = std::chrono::steady_clock::now();

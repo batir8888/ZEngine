@@ -1,5 +1,6 @@
 #include "prism/Assets.h"
 #include "prism/Prefab.h"
+#include "prism/Packages.h"
 
 #include "prism/Audio.h"
 #include "prism/ScriptTemplates.h"
@@ -139,6 +140,7 @@ AssetDatabase& AssetDatabase::Get() {
 
 void AssetDatabase::SetProjectRoot(const fs::path& root) {
     root_ = root;
+    mounts_ = root.empty() ? std::vector<std::pair<std::string, fs::path>>{} : PackageManager::ReadMounts(root);
     records_.clear();
     byGuid_.clear();
     byPath_.clear();
@@ -160,7 +162,34 @@ namespace {
 std::string ToGeneric(const fs::path& p) { return Narrow(p.generic_wstring()); }
 }  // namespace
 
-void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out) {
+void AssetDatabase::SetPackageMounts(std::vector<std::pair<std::string, fs::path>> mounts) {
+    mounts_ = std::move(mounts);
+    forceRescan_ = true;
+}
+
+std::string AssetDatabase::PackageOf(std::string_view p) const {
+    if (p.rfind("Packages/", 0) != 0) return {};
+    std::string_view rest = p.substr(9);
+    return std::string(rest.substr(0, rest.find('/')));
+}
+
+fs::path AssetDatabase::AbsolutePath(std::string_view rel) const {
+    // Packages/<name>/... lives wherever the package was resolved to.
+    if (rel.rfind("Packages/", 0) == 0) {
+        std::string_view rest = rel.substr(9);
+        size_t slash = rest.find('/');
+        std::string_view name = rest.substr(0, slash);
+        for (auto& [n, dir] : mounts_)
+            if (n == name) {
+                if (slash == std::string_view::npos) return dir;
+                std::string_view inner = rest.substr(slash + 1);
+                return dir / fs::path(std::u8string(inner.begin(), inner.end()));
+            }
+    }
+    return root_ / fs::path(std::u8string(rel.begin(), rel.end()));
+}
+
+void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const fs::path& base, const std::string& prefix) {
     std::error_code ec;
     std::vector<fs::directory_entry> entries;
     for (auto& e : fs::directory_iterator(dir, ec)) entries.push_back(e);
@@ -174,7 +203,7 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
 
         AssetRecord rec;
         rec.isFolder = isDir;
-        rec.path = ToGeneric(fs::relative(p, root_, ec));
+        rec.path = prefix + ToGeneric(fs::relative(p, base.empty() ? root_ : base, ec));
         rec.type = isDir ? AssetType::Folder : TypeFromExtension(Narrow(p.extension().wstring()));
         if (rec.type == AssetType::Unknown && !customImporters_.empty()) {
             std::string ext = Narrow(p.extension().wstring());
@@ -202,7 +231,7 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
             WriteTextFile(meta, j.dump(2) + "\n");
         }
         out.push_back(rec);
-        if (isDir) ScanDirectory(p, out);
+        if (isDir) ScanDirectory(p, out, base, prefix);
     }
 }
 
@@ -234,6 +263,32 @@ bool AssetDatabase::Refresh() {
         fresh.push_back(rec);
     }
     ScanDirectory(AssetsRoot(), fresh);
+    // Packages: a "Packages" root and one folder per package (fixed GUIDs derived from the names; package folders
+    // have no .meta of their own).
+    if (!mounts_.empty()) {
+        auto folderGuid = [](const std::string& key) {
+            uint64_t a = 1469598103934665603ull, b = 0x9E3779B97F4A7C15ull;
+            for (unsigned char c : key) { a = (a ^ c) * 1099511628211ull; b = (b ^ c) * 0x100000001B3ull + 7; }
+            char buf[40];
+            std::snprintf(buf, sizeof(buf), "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
+            return Guid::Parse(buf);
+        };
+        AssetRecord pr;
+        pr.isFolder = true;
+        pr.path = "Packages";
+        pr.type = AssetType::Folder;
+        pr.guid = folderGuid("Packages");
+        fresh.push_back(pr);
+        for (auto& [name, dir] : mounts_) {
+            AssetRecord r;
+            r.isFolder = true;
+            r.path = "Packages/" + name;
+            r.type = AssetType::Folder;
+            r.guid = folderGuid("Packages/" + name);
+            fresh.push_back(r);
+            ScanDirectory(dir, fresh, dir, r.path + "/");
+        }
+    }
 
     // Detect changes (paths/guids/types).
     bool changed = forceRescan_ || fresh.size() != records_.size();

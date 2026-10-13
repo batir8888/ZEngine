@@ -556,6 +556,8 @@ void EditorApp::MainLoop() {
             if (showMemoryProfiler_) DrawMemoryProfiler();
             VcsTick();
             if (showVcs_) DrawVersionControl();
+            PackagesTick();
+            if (showPackages_) DrawPackageManager();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -717,6 +719,14 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "close-prefab") ClosePrefabStage(true);
             else if (c == "back-prefab") ClosePrefabStage(false);
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
+            else if (c.rfind("pkg-add:", 0) == 0) {   // pkg-add:<name>=<spec>
+                std::string a = c.substr(8);
+                size_t eq = a.find('=');
+                if (eq != std::string::npos) { PackageManager::Get().AddDependency(a.substr(0, eq), a.substr(eq + 1)); PackagesResolveAsync(); }
+            }
+            else if (c.rfind("pkg-remove:", 0) == 0) { PackageManager::Get().RemoveDependency(c.substr(11)); PackagesResolveAsync(); }
+            else if (c.rfind("pkg-select:", 0) == 0) { showPackages_ = true; pkg_.selected = c.substr(11); }
+            else if (c.rfind("pkg-filter:", 0) == 0) { showPackages_ = true; pkg_.filter = std::atoi(c.substr(11).c_str()); }
             else if (c == "vcs-init") VcsRun("Init", [](VcsProvider& p, const fs::path& r) { return p.Init(r); });
             else if (c == "vcs-refresh") VcsRefresh();
             else if (c == "vcs-select-all") { vcs_.selected.clear(); for (auto& f : vcs_.files) vcs_.selected.push_back(f.path); }
@@ -1395,6 +1405,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Frame Debugger", nullptr, &showFrameDebugger_);
         ImGui::MenuItem("Memory Profiler", nullptr, &showMemoryProfiler_);
         ImGui::MenuItem("Version Control", nullptr, &showVcs_);
+        ImGui::MenuItem("Package Manager", nullptr, &showPackages_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();

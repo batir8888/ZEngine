@@ -137,8 +137,14 @@ public:
     const fs::path& ProjectRoot() const { return root_; }
     fs::path AssetsRoot() const { return root_ / "Assets"; }
 
-    // Scans Assets/, creating .meta files for new assets. Returns true if anything changed.
+    // Scans Assets/ and the mounted packages (Packages/<name>/...), creating .meta files for new assets.
+    // Returns true if anything changed.
     bool Refresh();
+    // Package folders visible as Packages/<name>/ (set by the package manager; read from the project otherwise).
+    void SetPackageMounts(std::vector<std::pair<std::string, fs::path>> mounts);
+    const std::vector<std::pair<std::string, fs::path>>& PackageMounts() const { return mounts_; }
+    // Package that owns a project-relative path ("Packages/<name>/..."), empty for Assets/.
+    std::string PackageOf(std::string_view projectRelativePath) const;
 
     const AssetRecord* FindByGuid(const Guid& g) const;
     const AssetRecord* FindByPath(std::string_view projectRelativePath) const;
@@ -148,7 +154,7 @@ public:
     // Reference strings: "builtin:<Name>" or a 32-digit GUID.
     std::string RefFromPath(std::string_view projectRelativePath) const;
     std::string PathFromRef(std::string_view ref) const;  // empty for builtin/unknown
-    fs::path AbsolutePath(std::string_view projectRelativePath) const { return root_ / fs::path(std::u8string(projectRelativePath.begin(), projectRelativePath.end())); }
+    fs::path AbsolutePath(std::string_view projectRelativePath) const;
 
     std::shared_ptr<Mesh> LoadMesh(const std::string& ref);
     std::shared_ptr<Texture> LoadTexture(const std::string& ref);
@@ -229,7 +235,8 @@ public:
     static std::shared_ptr<Mesh> CreateBuiltinMesh(const std::string& name);
 
 private:
-    void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out);
+    void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const fs::path& base = {}, const std::string& prefix = {});
+    std::vector<std::pair<std::string, fs::path>> mounts_;
     bool NeedsCustomImport(const AssetRecord& rec) const;
     bool ImportCustom(const AssetRecord& rec, std::string& error);
     std::vector<std::string> UpdateCustomImports();

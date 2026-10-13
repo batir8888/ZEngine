@@ -1796,6 +1796,7 @@ void EditorApp::DrawProject() {
         }
     };
     drawFolder("Assets");
+    if (db.FindByPath("Packages")) drawFolder("Packages");
     ImGui::EndChild();
     ImGui::SameLine();
 
@@ -1811,7 +1812,7 @@ void EditorApp::DrawProject() {
 
     std::vector<const AssetRecord*> items;
     for (auto& r : db.All()) {
-        if (r.path == "Assets") continue;
+        if (r.path == "Assets" || r.path == "Packages") continue;
         if (fs::path(r.path).parent_path().generic_string() != currentFolder_) continue;
         if (!filterLower.empty()) {
             std::string n = fs::path(r.path).filename().string();

@@ -20,6 +20,7 @@
 #include "prism/ProjectVersion.h"
 #include "prism/TestSession.h"
 #include "prism/Vcs.h"
+#include "prism/Packages.h"
 #include "prism/Renderer.h"
 
 namespace prism::editor {
@@ -430,6 +431,19 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Package Manager (PackageManagerWindow.cpp).
+    struct PackagesUi {
+        int filter = 0, addMode = 0;   // addMode: 1 archive, 2 git, 3 by name
+        char search[128] = {}, addSpec[512] = {}, addName[128] = {};
+        std::string selected, versionFor, version, pendingArchive;
+        bool showChangelog = false;
+        std::vector<std::string> errors;
+        std::future<std::pair<bool, std::vector<std::string>>> resolving;
+    } pkg_;
+    bool showPackages_ = false;
+    void PackagesResolveAsync();
+    void PackagesTick();
+    void DrawPackageManager();
     // Version control (VersionControl.cpp).
     struct VcsSnapshot {
         bool available = false, isRepo = false;

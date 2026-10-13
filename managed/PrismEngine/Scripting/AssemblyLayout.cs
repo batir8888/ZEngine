@@ -59,16 +59,30 @@ namespace PrismEngine
         internal static AssemblyLayout Build(string projectRoot, string platform, IReadOnlyCollection<string> baseDefines)
         {
             var layout = new AssemblyLayout();
-            string assets = Path.Combine(projectRoot, "Assets");
-            string Rel(string p) => Path.GetRelativePath(projectRoot, p).Replace('\\', '/');
+            // Assets/ plus every resolved package, mounted as Packages/<name>/ (ProjectFiles maps the paths back).
+            var roots = new List<(string rel, string dir)> { ("Assets", Path.Combine(projectRoot, "Assets")) };
+            foreach (var (name, dir) in ProjectFiles.Mounts(projectRoot)) roots.Add(("Packages/" + name, dir));
+            string Rel(string p)
+            {
+                foreach (var (rel, dir) in roots)
+                {
+                    string r = Path.GetRelativePath(dir, p);
+                    if (!r.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(r)) return (r == "." ? rel : rel + "/" + r).Replace('\\', '/');
+                }
+                return Path.GetRelativePath(projectRoot, p).Replace('\\', '/');
+            }
+            IEnumerable<string> Files(string pattern)
+                => roots.Where(r => Directory.Exists(r.dir))
+                        .SelectMany(r => Directory.EnumerateFiles(r.dir, pattern, SearchOption.AllDirectories)
+                                                  .Where(f => !ProjectFiles.Hidden(Path.GetRelativePath(r.dir, f))))
+                        .OrderBy(f => Rel(f), StringComparer.Ordinal);
 
             // ---- definitions --------------------------------------------------------------------------------
             var defs = new Dictionary<string, Definition>(StringComparer.Ordinal);       // by name
             var folderOwner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // folder -> assembly name
             var refFolders = new List<(string folder, string target, string file)>();
-            if (Directory.Exists(assets))
             {
-                foreach (string file in Directory.EnumerateFiles(assets, "*.asmdef", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
+                foreach (string file in Files("*.asmdef"))
                 {
                     string rel = Rel(file), folder = Rel(Path.GetDirectoryName(file)!);
                     Definition? d = ParseDefinition(file, rel, layout.Errors);
@@ -83,7 +97,7 @@ namespace PrismEngine
                     defs[d.Name] = d;
                     folderOwner[folder] = d.Name;
                 }
-                foreach (string file in Directory.EnumerateFiles(assets, "*.asmref", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
+                foreach (string file in Files("*.asmref"))
                 {
                     string rel = Rel(file), folder = Rel(Path.GetDirectoryName(file)!);
                     try
@@ -121,9 +135,8 @@ namespace PrismEngine
             foreach (var (folder, name) in folderOwner.OrderBy(k => k.Key, StringComparer.Ordinal)) units[name].Roots.Add(folder);
 
             // Each script goes to the deepest folder that has an owner.
-            if (Directory.Exists(assets))
             {
-                foreach (string file in Directory.EnumerateFiles(assets, "*.cs", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
+                foreach (string file in Files("*.cs"))
                 {
                     string rel = Rel(file);
                     string owner = DefaultAssembly;

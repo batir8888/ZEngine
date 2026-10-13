@@ -1,0 +1,14 @@
+{
+  "name": "com.prism.debug-gizmos",
+  "version": "1.0.0",
+  "displayName": "Debug Gizmos",
+  "description": "Scene view helpers: axis and path gizmos for moving objects.",
+  "author": "Prism",
+  "license": "MIT",
+  "prism": "0.5.0",
+  "category": "Tools",
+  "keywords": ["debug", "gizmos"],
+  "dependencies": {
+    "com.prism.motion": "1.0.0"
+  }
+}

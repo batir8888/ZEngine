@@ -26,8 +26,16 @@ add_subdirectory(editor)
 add_subdirectory(player)
 add_subdirectory(tests)
 
+# The editor's offline package cache (a folder registry): packages/<name>/<version>/package.json.
+file(GLOB_RECURSE PRISM_PACKAGE_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/*)
+add_custom_target(prism_packages ALL
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/packages ${CMAKE_BINARY_DIR}/bin/packages
+  SOURCES ${PRISM_PACKAGE_FILES})
+add_dependencies(prism_editor prism_packages)
+
 # `cmake --install <build> --prefix dist` produces a relocatable editor + player folder.
 install(TARGETS prism_editor prism_player RUNTIME DESTINATION .)
 install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/managed DESTINATION . FILES_MATCHING PATTERN "*" PATTERN "*.pdb" EXCLUDE)
 install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/fonts DESTINATION .)
+install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/packages DESTINATION .)
 install(FILES README.md LICENSE-THIRD-PARTY.md DESTINATION .)
