@@ -2,6 +2,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <thread>
 
 #include "prism/Animation.h"
 #include "prism/Assets.h"
@@ -112,6 +114,13 @@ public:
     // (OnDisable -> reload -> OnEnable; Awake/Start are not repeated). Keeps the old code running on errors.
     bool HotReloadScripts();
     bool ScriptSourcesChanged();                   // polls source timestamps
+    // Background compilation (editor, edit mode): Roslyn runs on a worker thread, the new code is loaded on the
+    // calling thread by PollScriptRebuild (returns true once, when the result is in ScriptsOk()).
+    bool BeginRebuildScriptsAsync();
+    bool ScriptRebuildRunning() const { return asyncCompile_ != nullptr; }
+    bool PollScriptRebuild();
+    void WaitScriptRebuild();                      // finishes a running background compile (before Play, etc.)
+    double ScriptRebuildSeconds() const;
     const std::string& ScriptDiagnostics() const { return scriptDiagnostics_; }
     bool ScriptsOk() const { return scriptsOk_; }
     fs::path ScriptAssemblyPath() const { return config_.projectRoot / "Library" / "ScriptAssemblies" / "Assembly-CSharp.dll"; }
@@ -193,6 +202,14 @@ private:
     std::string scriptDiagnostics_;
     bool scriptsOk_ = true;
     uint64_t scriptSignature_ = 0;
+    struct AsyncCompile {
+        std::thread thread;
+        std::atomic<bool> done{false};
+        bool ok = false;
+        std::string diagnostics;
+        std::chrono::steady_clock::time_point start;
+    };
+    std::unique_ptr<AsyncCompile> asyncCompile_;
     std::string snapshotScenePath_;
     Json prefs_;
     bool prefsLoaded_ = false;

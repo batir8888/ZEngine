@@ -147,6 +147,9 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     });
     ShowPendingCrashReports();
     LoadPreferences();
+    RegisterCommands();
+    LoadShortcutProfile(prefs_.shortcutProfile);
+    currentLayout_ = prefs_.layout;
     InitImGui();
     LoadRecent();
 
@@ -447,12 +450,10 @@ void EditorApp::MainLoop() {
                 lastScriptPoll = t;
                 AssetDatabase::Get().Refresh();
                 if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
-                if (engine.ScriptSourcesChanged()) {
-                    SetStatus("Compiling scripts...");
-                    if (engine.RebuildScripts()) SetStatus("Scripts compiled");
-                    else SetStatus("Script compilation failed — see Console");
-                }
+                if (!engine.ScriptRebuildRunning() && engine.ScriptSourcesChanged()) engine.BeginRebuildScriptsAsync();
             }
+            if (engine.PollScriptRebuild())
+                SetStatus(engine.ScriptsOk() ? "Scripts compiled" : "Script compilation failed — see Console");
             // Periodic backup of unsaved scene changes (crash recovery).
             if (engine.State() == PlayState::Edit && engine.SceneDirty() && t - lastBackup_ > 30.0 && !ephemeral_) {
                 lastBackup_ = t;
@@ -511,9 +512,12 @@ void EditorApp::MainLoop() {
         } else {
             ImGui_ImplWin32_NewFrame();
         }
+        ApplyPendingLayout();   // a layout switch requested last frame
         ImGui::NewFrame();
 
         if (hasProject_) {
+            UpdateBackgroundTasks();
+            DrawStatusBar();
             UpdateAnimationPreview();
             UpdateParticlePreview();
             BeginDockspace();
@@ -536,10 +540,14 @@ void EditorApp::MainLoop() {
             if (showSettings_) DrawProjectSettings();
             if (showPrefs_) DrawPreferences();
             if (showBuild_) DrawBuildWindow();
+            if (showShortcuts_) DrawShortcutsWindow();
+            if (showTasks_) DrawBackgroundTasks();
+            DrawSearch();
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             UpdateScriptWindows();
             UpdateScriptGizmos();
+            if (!pendingFocusWindow_.empty()) { ImGui::SetWindowFocus(pendingFocusWindow_.c_str()); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
         } else {
             DrawStartScreen();
@@ -652,8 +660,22 @@ void EditorApp::RunAutomation(int frame) {
         else if (s.op == "up") io.AddMouseButtonEvent(s.arg.get<int>(), false);
         else if (s.op == "wheel") io.AddMouseWheelEvent(0, s.arg.get<float>());
         else if (s.op == "keydown" || s.op == "keyup") {
+            bool down = s.op == "keydown";
             auto it = keys.find(s.arg.get<std::string>());
-            if (it != keys.end()) io.AddKeyEvent(it->second, s.op == "keydown");
+            if (it != keys.end()) io.AddKeyEvent(it->second, down);
+            else if (KeyCombo k = KeyCombo::Parse(s.arg.get<std::string>()); !k.Empty()) {
+                if (down) {
+                    if (k.ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, true);
+                    if (k.shift) io.AddKeyEvent(ImGuiMod_Shift, true);
+                    if (k.alt) io.AddKeyEvent(ImGuiMod_Alt, true);
+                    io.AddKeyEvent((ImGuiKey)k.key, true);
+                } else {
+                    io.AddKeyEvent((ImGuiKey)k.key, false);
+                    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+                    io.AddKeyEvent(ImGuiMod_Shift, false);
+                    io.AddKeyEvent(ImGuiMod_Alt, false);
+                }
+            }
         } else if (s.op == "select") {
             if (GameObject* go = Engine::Get().GetScene().FindByName(s.arg.get<std::string>())) Select(go->id);
         } else if (s.op == "command") {
@@ -671,6 +693,26 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "test-runner") showTestRunner_ = true;
             else if (c.rfind("select-asset:", 0) == 0) { selectedAsset_ = c.substr(13); selected_ = 0; extraSelection_.clear(); }
             else if (c.rfind("menu:", 0) == 0) pendingMenu_.push_back({c.substr(5), 0});   // a [MenuItem] by path
+            else if (c.rfind("layout:", 0) == 0) ApplyLayout(c.substr(7));
+            else if (c.rfind("save-layout:", 0) == 0) SaveLayout(c.substr(12));
+            else if (c == "shortcuts") showShortcuts_ = true;
+            else if (c.rfind("append-file:", 0) == 0) {   // append-file:<project-relative path>|<text> (edits a script)
+                std::string rest = c.substr(12);
+                size_t bar = rest.find('|');
+                if (bar != std::string::npos) {
+                    std::string text;
+                    fs::path f = projectRoot_ / fs::path(Widen(rest.substr(0, bar)));
+                    ReadTextFile(f, text);
+                    WriteTextFile(f, text + rest.substr(bar + 1));
+                }
+            }
+            else if (c.rfind("search:", 0) == 0) { OpenSearch(); searchText_ = c.substr(7); }
+            else if (c.rfind("bind:", 0) == 0) {   // bind:<command id>=<keys>
+                std::string rest = c.substr(5);
+                size_t eq = rest.rfind('=');
+                if (eq != std::string::npos) SetBinding(rest.substr(0, eq), KeyCombo::Parse(rest.substr(eq + 1)));
+            }
+            else if (c.rfind("shortcut-profile:", 0) == 0) LoadShortcutProfile(c.substr(17));
             else if (c == "crash-for-test") { volatile int* p = nullptr; *p = 1; }   // exercises the crash handler
             else if (c == "run-edit-tests") { showTestRunner_ = true; testTab_ = 0; RefreshTestList(); StartTests({}); }
             else if (c == "run-play-tests") { showTestRunner_ = true; testTab_ = 1; RefreshTestList(); StartTests({}); }
@@ -1073,7 +1115,7 @@ void EditorApp::BeginDockspace() {
     bool needLayout = resetLayout_ || ImGui::DockBuilderGetNode(id) == nullptr;
     if (needLayout) {
         resetLayout_ = false;
-        BuildDefaultLayout(id);
+        BuildLayout(id);
     }
     ImGui::DockSpace(id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
     ImGui::End();
@@ -1085,23 +1127,12 @@ void EditorApp::DrawMenuBar() {
     bool editing = e.State() == PlayState::Edit;
     ImGuiIO& io = ImGui::GetIO();
 
-    // Global shortcuts.
-    if (!io.WantTextInput) {
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveCurrentScene(io.KeyShift);
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false) && editing && !io.WantTextInput) GroupSelection();
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) { if (io.KeyShift) DoRedo(); else DoUndo(); }
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) DoRedo();
-        HandleScriptShortcuts();
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && SelectedObject()) DuplicateSelection();
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_P, false)) { if (editing) EnterPlay(); else ExitPlay(); }
-        if (ImGui::IsKeyPressed(ImGuiKey_Delete) && SelectedObject() && (sceneFocused_ || ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))) {
-            if (!selectedAsset_.empty()) {} else DeleteSelected();
-        }
-    }
+    (void)io;
+    DispatchShortcuts();   // Edit > Shortcuts... (profiles, contexts, conflicts)
 
     if (!ImGui::BeginMainMenuBar()) return;
     if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("New Scene", nullptr, false, editing)) {
+        if (ImGui::MenuItem("New Scene", ShortcutText("File/New Scene"), false, editing)) {
             if (e.SceneDirty()) { pendingOpenScene_ = "<new>"; dialog_ = Dialog::UnsavedChanges; }
             else NewSceneWithDefaults();
         }
@@ -1110,8 +1141,8 @@ void EditorApp::DrawMenuBar() {
                 if (r.type == AssetType::Scene && ImGui::MenuItem(r.path.c_str())) RequestOpenScene(r.path);
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("Save", "Ctrl+S", false, editing)) SaveCurrentScene(false);
-        if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S", false, editing)) SaveCurrentScene(true);
+        if (ImGui::MenuItem("Save", ShortcutText("File/Save"), false, editing)) SaveCurrentScene(false);
+        if (ImGui::MenuItem("Save As...", ShortcutText("File/Save As..."), false, editing)) SaveCurrentScene(true);
         ImGui::Separator();
         if (ImGui::MenuItem("Open Project...")) {
             if (auto p = PickFolder(window_.Handle(), L"Open Prism project folder")) {
@@ -1126,15 +1157,8 @@ void EditorApp::DrawMenuBar() {
             std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", dir.c_str());
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Build Settings...", "Ctrl+Shift+B")) showBuild_ = true;
-        if (ImGui::MenuItem("Build And Run", "Ctrl+B", false, editing)) {
-            ProjectSettings& ps = e.MutableSettings();
-            if (ps.buildOutput.empty()) ps.buildOutput = Narrow((projectRoot_ / "Build" / ps.productName).wstring());
-            std::string msg;
-            bool ok = BuildPlayer(fs::path(Widen(ps.buildOutput)), msg);
-            if (ok && !lastBuildExe_.empty()) OpenWithShell(lastBuildExe_);
-            else { showBuild_ = true; SetStatus("Build failed — see Build Settings"); }
-        }
+        if (ImGui::MenuItem("Build Settings...", ShortcutText("File/Build Settings..."))) showBuild_ = true;
+        if (ImGui::MenuItem("Build And Run", ShortcutText("File/Build And Run"), false, editing)) BuildAndRun();
         DrawScriptMenuItems("File/");
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) window_.RequestClose();
@@ -1142,20 +1166,28 @@ void EditorApp::DrawMenuBar() {
     }
     if (ImGui::BeginMenu("Edit")) {
         std::string undoLabel = undo_.CanUndo() ? "Undo " + undo_.UndoLabel() : "Undo";
-        if (ImGui::MenuItem(undoLabel.c_str(), "Ctrl+Z", false, editing && undo_.CanUndo())) DoUndo();
-        if (ImGui::MenuItem("Redo", "Ctrl+Y", false, editing && undo_.CanRedo())) DoRedo();
+        if (ImGui::MenuItem(undoLabel.c_str(), ShortcutText("Edit/Undo"), false, editing && undo_.CanUndo())) DoUndo();
+        if (ImGui::MenuItem("Redo", ShortcutText("Edit/Redo"), false, editing && undo_.CanRedo())) DoRedo();
         ImGui::Separator();
-        if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, SelectedObject() != nullptr)) DuplicateSelection();
-        if (ImGui::MenuItem("Delete", "Del", false, SelectedObject() != nullptr)) DeleteSelected();
+        if (ImGui::MenuItem("Duplicate", ShortcutText("Edit/Duplicate"), false, SelectedObject() != nullptr)) DuplicateSelection();
+        if (ImGui::MenuItem("Delete", ShortcutText("Edit/Delete"), false, SelectedObject() != nullptr)) DeleteSelected();
         ImGui::Separator();
-        if (ImGui::MenuItem("Frame Selected", "F", false, SelectedObject() != nullptr)) FocusSelection();
+        if (ImGui::MenuItem("Frame Selected", ShortcutText("Scene View/Frame Selected"), false, SelectedObject() != nullptr)) FocusSelection();
+        if (ImGui::MenuItem("Search...", ShortcutText("Edit/Search..."))) OpenSearch();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Play", ShortcutText("Edit/Play"), !editing)) RunCommand("Edit/Play");
+        if (ImGui::MenuItem("Pause", ShortcutText("Edit/Pause"), e.State() == PlayState::Paused, !editing)) RunCommand("Edit/Pause");
+        if (ImGui::MenuItem("Step", ShortcutText("Edit/Step"), false, !editing)) RunCommand("Edit/Step");
+        ImGui::Separator();
         if (ImGui::MenuItem("Project Settings...")) showSettings_ = true;
         if (ImGui::MenuItem("Preferences...")) showPrefs_ = true;
+        if (ImGui::MenuItem("Shortcuts...")) showShortcuts_ = true;
         DrawScriptMenuItems("Edit/");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("GameObject")) {
-        if (ImGui::MenuItem("Create Empty")) CreateObject("GameObject");
+        if (ImGui::MenuItem("Create Empty", ShortcutText("GameObject/Create Empty"))) CreateObject("GameObject");
+        if (ImGui::MenuItem("Group Selection", ShortcutText("GameObject/Group Selection"), false, editing && SelectedObject())) GroupSelection();
         if (ImGui::BeginMenu("3D Object")) {
             for (const char* n : {"Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"})
                 if (ImGui::MenuItem(n)) CreateObject(n, n);
@@ -1224,19 +1256,21 @@ void EditorApp::DrawMenuBar() {
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Window")) {
-        ImGui::MenuItem("Hierarchy", nullptr, &showHierarchy_);
-        ImGui::MenuItem("Inspector", nullptr, &showInspector_);
-        ImGui::MenuItem("Project", nullptr, &showProject_);
-        ImGui::MenuItem("Console", nullptr, &showConsole_);
-        ImGui::MenuItem("Scene", nullptr, &showScene_);
-        ImGui::MenuItem("Game", nullptr, &showGame_);
-        ImGui::MenuItem("Animation", nullptr, &showAnimation_);
+        DrawLayoutMenu();
+        ImGui::Separator();
+        ImGui::MenuItem("Hierarchy", ShortcutText("Window/Hierarchy"), &showHierarchy_);
+        ImGui::MenuItem("Inspector", ShortcutText("Window/Inspector"), &showInspector_);
+        ImGui::MenuItem("Project", ShortcutText("Window/Project"), &showProject_);
+        ImGui::MenuItem("Console", ShortcutText("Window/Console"), &showConsole_);
+        ImGui::MenuItem("Scene", ShortcutText("Window/Scene"), &showScene_);
+        ImGui::MenuItem("Game", ShortcutText("Window/Game"), &showGame_);
+        ImGui::MenuItem("Animation", ShortcutText("Window/Animation"), &showAnimation_);
         ImGui::MenuItem("Animator", nullptr, &showAnimator_);
-        ImGui::MenuItem("Profiler", nullptr, &showProfiler_);
+        ImGui::MenuItem("Profiler", ShortcutText("Window/Profiler"), &showProfiler_);
+        ImGui::MenuItem("Background Tasks", nullptr, &showTasks_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();
-        if (ImGui::MenuItem("Reset Layout")) resetLayout_ = true;
         ImGui::MenuItem("ImGui Demo", nullptr, &showDemo_);
         DrawScriptMenuItems("Window/");
         DrawScriptWindowMenu();
@@ -1343,6 +1377,15 @@ void EditorApp::DrawToolbar() {
     ImGui::End();
 }
 
+void EditorApp::BuildAndRun() {
+    ProjectSettings& ps = Engine::Get().MutableSettings();
+    if (ps.buildOutput.empty()) ps.buildOutput = Narrow((projectRoot_ / "Build" / ps.productName).wstring());
+    std::string msg;
+    bool ok = BuildPlayer(fs::path(Widen(ps.buildOutput)), msg);
+    if (ok && !lastBuildExe_.empty()) OpenWithShell(lastBuildExe_);
+    else { showBuild_ = true; SetStatus("Build failed — see Build Settings"); }
+}
+
 // ------------------------------- dialogs -------------------------------------
 void EditorApp::DrawDialogs() {
     Engine& e = Engine::Get();
@@ -1354,6 +1397,7 @@ void EditorApp::DrawDialogs() {
             case Dialog::NewProject: name = "New Project##dlg"; break;
             case Dialog::BuildResult: name = "Build Player##dlg"; break;
             case Dialog::Rename: name = "Rename##dlg"; break;
+            case Dialog::SaveLayout: name = "Save Layout##dlg"; break;
             default: break;
         }
         ImGui::OpenPopup(name);
@@ -1389,6 +1433,24 @@ void EditorApp::DrawDialogs() {
                         dialog_ = Dialog::None;
                         ImGui::CloseCurrentPopup();
                     }
+                    break;
+                }
+                case Dialog::SaveLayout: {
+                    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+                    bool enter = ImGui::InputText("Name", nameBuf_, sizeof(nameBuf_), ImGuiInputTextFlags_EnterReturnsTrue);
+                    auto users = UserLayouts();
+                    if (std::find(users.begin(), users.end(), std::string(nameBuf_)) != users.end())
+                        ImGui::TextColored(ImVec4(1, 0.8f, 0.35f, 1), "A layout with this name is replaced.");
+                    ImGui::Spacing();
+                    ImGui::BeginDisabled(!nameBuf_[0]);
+                    if (ImGui::Button("Save", ImVec2(110, 0)) || (enter && nameBuf_[0])) {
+                        SaveLayout(nameBuf_);
+                        dialog_ = Dialog::None;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
                     break;
                 }
                 case Dialog::DeleteAsset: {
@@ -1553,6 +1615,8 @@ void EditorApp::LoadPreferences() {
     prefs_.consoleClearOnPlay = j.value("consoleClearOnPlay", prefs_.consoleClearOnPlay);
     prefs_.consoleClearOnBuild = j.value("consoleClearOnBuild", prefs_.consoleClearOnBuild);
     prefs_.consoleErrorPause = j.value("consoleErrorPause", prefs_.consoleErrorPause);
+    prefs_.shortcutProfile = j.value("shortcutProfile", prefs_.shortcutProfile);
+    prefs_.layout = j.value("layout", prefs_.layout);
 }
 
 void EditorApp::SavePreferences() {
@@ -1563,7 +1627,9 @@ void EditorApp::SavePreferences() {
                            {"consoleCollapse", prefs_.consoleCollapse},
                            {"consoleClearOnPlay", prefs_.consoleClearOnPlay},
                            {"consoleClearOnBuild", prefs_.consoleClearOnBuild},
-                           {"consoleErrorPause", prefs_.consoleErrorPause}});
+                           {"consoleErrorPause", prefs_.consoleErrorPause},
+                           {"shortcutProfile", shortcutProfile_},
+                           {"layout", currentLayout_}});
     WriteTextFile(UserDataDir() / "preferences.json", j.dump(2));
 }
 
