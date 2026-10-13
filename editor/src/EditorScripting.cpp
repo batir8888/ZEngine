@@ -838,6 +838,8 @@ int EditorApp::EditorService(const std::string& s, const std::string& a1, const 
         return 1;
     }
     if (s == "editor.selection.asset") { out = selectedAsset_; return 1; }
+    if (s == "editor.tool.get") { out = tool_ == Tool::Custom ? customTool_ : std::string(); return 1; }
+    if (s == "editor.tool.set") { SetCustomTool(a1); return 1; }
 
     if (s == "editor.undo.record") {
         changeLabel_ = a1.empty() ? "Script Change" : a1;
@@ -1192,6 +1194,43 @@ void EditorApp::RestoreScriptWindows() {
     if (w.is_array() && !w.empty()) e.Scripts().Call(Json::object({{"cmd", "windowRestore"}, {"windows", w}}));
 }
 
+// ------------------------------------------------------------------ custom tools
+void EditorApp::RefreshCustomTools() {
+    Engine& e = Engine::Get();
+    int gen = e.Scripts().CodeGeneration();
+    if (gen == customToolsGen_) return;
+    customToolsGen_ = gen;
+    customTools_.clear();
+    Json list = e.Scripts().Ready() ? e.Scripts().Call(Json::object({{"cmd", "editorTools"}})) : Json();
+    if (list.is_array())
+        for (auto& t : list) customTools_.push_back({t.value("type", std::string()), t.value("name", std::string()), t.value("target", std::string())});
+    if (tool_ == Tool::Custom) {
+        bool still = false;
+        for (auto& t : customTools_) if (t.type == customTool_) still = true;
+        if (!still) tool_ = previousTool_;
+    }
+}
+
+bool EditorApp::CustomToolAvailable(const CustomTool& t) {
+    if (t.target.empty()) return true;
+    for (GameObject* go : SelectedObjects())
+        for (auto& c : go->Components()) {
+            if (t.target == c->TypeName()) return true;
+            if (auto* sc = dynamic_cast<ScriptComponent*>(c.get())) {
+                size_t dot = sc->scriptType.rfind('.');
+                if (sc->scriptType == t.target || (dot != std::string::npos && sc->scriptType.substr(dot + 1) == t.target)) return true;
+            }
+        }
+    return false;
+}
+
+void EditorApp::SetCustomTool(const std::string& type) {
+    if (type.empty()) { if (tool_ == Tool::Custom) tool_ = previousTool_; return; }
+    if (tool_ != Tool::Custom) previousTool_ = tool_;
+    tool_ = Tool::Custom;
+    customTool_ = type;
+}
+
 // ------------------------------------------------------------------ scene view: gizmos and handles
 void EditorApp::ApplyScriptChanges(const Json& changes) {
     Engine& e = Engine::Get();
@@ -1273,8 +1312,10 @@ bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builti
     }
     int button = ImGui::IsMouseClicked(1) || ImGui::IsMouseReleased(1) ? 1 : ImGui::IsMouseClicked(2) || ImGui::IsMouseReleased(2) ? 2 : 0;
     Vec3 pivot = cam_.Pivot();
+    Json selection = Json::array();
+    for (GameObject* go : SelectedObjects()) selection.push_back(go->id);
     Json cmd = Json::object({
-        {"cmd", "sceneGUI"}, {"comps", comps},
+        {"cmd", "sceneGUI"}, {"comps", comps}, {"tool", tool_ == Tool::Custom ? customTool_ : std::string()}, {"selection", selection},
         {"view", Json::array({cam_.position.x, cam_.position.y, cam_.position.z, g_scene.camFwd.x, g_scene.camFwd.y, g_scene.camFwd.z,
                               pivot.x, pivot.y, pivot.z, cam_.ortho ? 1 : 0})},
         {"event", Json::object({{"type", type}, {"mouse", Json::array({io.MousePos.x - imgMin.x, io.MousePos.y - imgMin.y})},
@@ -1322,6 +1363,7 @@ void EditorApp::DrawGizmoMenu() {
 
 void EditorApp::LoadGizmoSettings() {
     gizmoCats_ = {};
+    snap_ = {};
     std::string text;
     if (!ReadTextFile(projectRoot_ / "Library" / "GizmoSettings.json", text)) return;
     Json j = Json::parse(text, nullptr, false);
@@ -1331,6 +1373,14 @@ void EditorApp::LoadGizmoSettings() {
     gizmoCats_.colliders = j.value("colliders", true);
     gizmoCats_.audio = j.value("audio", true);
     gizmoCats_.scripts = j.value("scripts", true);
+    if (j.contains("snap") && j["snap"].is_object()) {
+        const Json& s = j["snap"];
+        snap_.move = s.value("move", snap_.move);
+        snap_.rotate = s.value("rotate", snap_.rotate);
+        snap_.scale = s.value("scale", snap_.scale);
+        snap_.grid = s.value("grid", snap_.grid);
+        snap_.gridSize = s.value("gridSize", snap_.gridSize);
+    }
     if (j.contains("hiddenScripts") && j["hiddenScripts"].is_array())
         for (auto& s : j["hiddenScripts"]) if (s.is_string()) gizmoCats_.hiddenScripts.insert(s.get<std::string>());
 }
@@ -1340,7 +1390,9 @@ void EditorApp::SaveGizmoSettings() {
     Json hidden = Json::array();
     for (auto& s : gizmoCats_.hiddenScripts) hidden.push_back(s);
     Json j = Json::object({{"cameras", gizmoCats_.cameras}, {"lights", gizmoCats_.lights}, {"colliders", gizmoCats_.colliders},
-                           {"audio", gizmoCats_.audio}, {"scripts", gizmoCats_.scripts}, {"hiddenScripts", hidden}});
+                           {"audio", gizmoCats_.audio}, {"scripts", gizmoCats_.scripts}, {"hiddenScripts", hidden},
+                           {"snap", Json::object({{"move", snap_.move}, {"rotate", snap_.rotate}, {"scale", snap_.scale},
+                                                  {"grid", snap_.grid}, {"gridSize", snap_.gridSize}})}});
     WriteTextFile(projectRoot_ / "Library" / "GizmoSettings.json", j.dump(2));
 }
 

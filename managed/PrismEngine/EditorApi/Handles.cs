@@ -446,6 +446,9 @@ namespace PrismEditor
             GUIUtility.ResetIds();
             Handles.Reset();
             SceneView.Raise();
+            string tool = root.TryGetProperty("tool", out JsonElement tl) && tl.ValueKind == JsonValueKind.String ? tl.GetString() ?? "" : "";
+            if (tool.Length > 0 && root.TryGetProperty("selection", out JsonElement sel)) EditorTools.ToolHost.ToolGUI(tool, sel);
+            else EditorTools.ToolHost.SetActive("");
 
             var changes = new List<string>();
             if (root.TryGetProperty("comps", out JsonElement comps))
