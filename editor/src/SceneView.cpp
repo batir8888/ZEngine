@@ -1,5 +1,6 @@
 // Scene view (editor camera, picking, gizmos) and Game view.
 #include "EditorApp.h"
+#include "prism/Picking.h"
 #include "prism/SceneSerializer.h"
 
 namespace prism::editor {
@@ -67,6 +68,99 @@ GameObject* EditorApp::PickObject(const Ray& ray, const Mat4& view, float viewHe
 }
 
 // ------------------------------- gizmo ---------------------------------------
+// Handles of the transform tools (FR-SV-02) with snapping (FR-SV-04):
+//   Move: axis arrows + centre square (free move in the view plane; Ctrl+Shift = place on the surface under the mouse)
+//   Rotate: axis rings · Scale: axis cubes + centre cube (uniform) · Transform: all of them · Rect: 2D rectangle
+//   Ctrl = increment snapping (Snap settings), grid snapping moves to absolute grid positions, V = vertex snapping.
+namespace {
+enum HandleKind { kMove = 0, kRotate = 1, kScale = 2, kScaleAll = 3, kRect = 4, kRectMove = 5, kFree = 6, kVertex = 7 };
+
+bool PointInQuad(Vec2 p, const Vec2 q[4]) {
+    bool inside = false;
+    for (int i = 0, j = 3; i < 4; j = i++) {
+        if (((q[i].y > p.y) != (q[j].y > p.y)) && (p.x < (q[j].x - q[i].x) * (p.y - q[i].y) / (q[j].y - q[i].y) + q[i].x)) inside = !inside;
+    }
+    return inside;
+}
+}  // namespace
+
+bool EditorApp::ToolHas(int kind) const {
+    switch (tool_) {
+        case Tool::Move: return kind == kMove || kind == kFree;
+        case Tool::Rotate: return kind == kRotate;
+        case Tool::Scale: return kind == kScale || kind == kScaleAll;
+        case Tool::Transform: return kind == kMove || kind == kRotate || kind == kScale || kind == kScaleAll || kind == kFree;
+        case Tool::Rect: return kind == kRect || kind == kRectMove;
+        default: return false;
+    }
+}
+
+// Rect tool frame: the plane of the two local axes facing the camera (local XY in 2D mode) and the selection's extent in it.
+void EditorApp::RectFrame(GameObject& go, RectInfo& r) const {
+    Quat rot = go.transform->Rotation();
+    Vec3 ax[3] = {Normalize(rot.Rotate(kUnit[0])), Normalize(rot.Rotate(kUnit[1])), Normalize(rot.Rotate(kUnit[2]))};
+    int n = 2;
+    if (!cam_.mode2D) {
+        float best = -1;
+        for (int i = 0; i < 3; ++i) {
+            float d = std::fabs(Dot(ax[i], cam_.Forward()));
+            if (d > best) { best = d; n = i; }
+        }
+    }
+    r.iu = n == 0 ? 1 : 0;
+    r.iv = n == 2 ? 1 : 2;
+    r.u = ax[r.iu];
+    r.v = ax[r.iv];
+    r.n = ax[n];
+    r.origin = go.transform->Position();
+    AABB b;
+    if (GetHierarchyBounds(go, b)) {
+        r.umin = r.vmin = 1e30f;
+        r.umax = r.vmax = -1e30f;
+        for (int i = 0; i < 8; ++i) {
+            Vec3 c{(i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z};
+            float pu = Dot(c - r.origin, r.u), pv = Dot(c - r.origin, r.v);
+            r.umin = std::min(r.umin, pu); r.umax = std::max(r.umax, pu);
+            r.vmin = std::min(r.vmin, pv); r.vmax = std::max(r.vmax, pv);
+        }
+    } else {
+        float h = GizmoSize(r.origin) * 0.5f;
+        r.umin = r.vmin = -h;
+        r.umax = r.vmax = h;
+    }
+    if (r.umax - r.umin < 1e-3f) { r.umin -= 0.05f; r.umax += 0.05f; }
+    if (r.vmax - r.vmin < 1e-3f) { r.vmin -= 0.05f; r.vmax += 0.05f; }
+}
+
+// Nearest mesh vertex to the mouse (screen space) among visible objects; `only` limits the search to one object's hierarchy.
+bool EditorApp::NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, Vec3& out) {
+    Scene& scene = Engine::Get().GetScene();
+    auto& db = AssetDatabase::Get();
+    Mat4 viewProj = sceneView_ * sceneProj_;
+    float W = sceneImageSize_.x, H = sceneImageSize_.y, best = maxPx * maxPx;
+    bool found = false;
+    for (GameObject* go : scene.Objects()) {
+        if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+        bool inSel = false;
+        for (Transform* t = go->transform; t; t = t->Parent()) if (only ? t->gameObject == only : IsSelected(t->gameObject->id)) inSel = true;
+        if (only ? !inSel : inSel) continue;   // vertex grab: the selection only; target: everything else
+        auto* mr = go->GetComponent<MeshRenderer>();
+        if (!mr || !mr->enabled) continue;
+        auto mesh = db.LoadMesh(mr->mesh);
+        if (!mesh) continue;
+        const Mat4& w = go->transform->LocalToWorld();
+        for (auto& vtx : mesh->vertices) {
+            Vec3 p = w.TransformPoint(vtx.position);
+            if (sceneView_.TransformPoint(p).z < 0.01f) continue;
+            Vec3 nd = viewProj.Project(p);
+            float sx = (nd.x * 0.5f + 0.5f) * W, sy = (0.5f - nd.y * 0.5f) * H;
+            float d = (sx - mouse.x) * (sx - mouse.x) + (sy - mouse.y) * (sy - mouse.y);
+            if (d < best) { best = d; out = p; found = true; }
+        }
+    }
+    return found;
+}
+
 void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, float aspect, bool hovered) {
     ImGuiIO& io = ImGui::GetIO();
     Transform* t = go.transform;
@@ -75,87 +169,237 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
     Mat4 viewProj = view * sceneProj_;
     float W = sceneImageSize_.x, H = sceneImageSize_.y;
     (void)aspect;
+    Scene& scene = Engine::Get().GetScene();
 
     auto toScreen = [&](const Vec3& p) {
         Vec3 n = viewProj.Project(p);
         return Vec2{(n.x * 0.5f + 0.5f) * W, (1.0f - (n.y * 0.5f + 0.5f)) * H};
     };
     auto inFront = [&](const Vec3& p) { return view.TransformPoint(p).z > 0.01f; };
-
+    auto dist2 = [](Vec2 a, Vec2 b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); };
     Vec2 mouse{io.MousePos.x - sceneImageMin_.x, io.MousePos.y - sceneImageMin_.y};
+    bool transformTool = tool_ == Tool::Transform;
+    float ringR = transformTool ? size * 1.4f : size * 0.9f;
+    float scaleAt = transformTool ? size * 0.55f : size;
+
+    auto applyToGroup = [&](const Vec3& delta) {
+        for (auto& gs : groupStart_) {
+            if (gs.id == go.id) continue;
+            if (GameObject* g = scene.Find(gs.id)) g->transform->SetPosition(gs.pos + delta);
+        }
+    };
 
     if (!gizmo_.dragging) {
         gizmo_.hoverAxis = -1;
+        gizmo_.hoverKind = -1;
+        gizmo_.vertexMarker = false;
         if (!hovered || cameraDrag_ != 0 || io.KeyAlt) return;
+
+        // Vertex snapping: hold V, grab the selection's vertex nearest to the mouse.
+        if (ImGui::IsKeyDown(ImGuiKey_V) && (ToolHas(kMove) || ToolHas(kRectMove))) {
+            Vec3 v;
+            if (NearestVertex(&go, mouse, 60.0f, v)) {
+                gizmo_.vertexMarker = true;
+                gizmo_.vertexPos = v;
+                gizmo_.hoverKind = kVertex;
+                if (ImGui::IsMouseClicked(0)) {
+                    gizmo_.dragging = true;
+                    gizmo_.activeKind = kVertex;
+                    gizmo_.startPos = pos;
+                    gizmo_.grabOffset = v - pos;
+                    groupStart_.clear();
+                    for (GameObject* g : SelectedObjects()) groupStart_.push_back({g->id, g->transform->Position(), g->transform->Rotation(), g->transform->localScale});
+                }
+            }
+            return;
+        }
+
         float best = 1e30f;
-        for (int i = 0; i < 3; ++i) {
+        auto consider = [&](int kind, int axis, float d, float limit) {
+            if (d < limit && d < best) { best = d; gizmo_.hoverKind = kind; gizmo_.hoverAxis = axis; }
+        };
+        if (inFront(pos)) {
+            Vec2 sp = toScreen(pos);
+            if (ToolHas(kScaleAll)) consider(kScaleAll, 3, dist2(mouse, sp), 9.0f);
+            else if (ToolHas(kFree)) consider(kFree, 3, std::max(std::fabs(mouse.x - sp.x), std::fabs(mouse.y - sp.y)), 7.0f);
+        }
+        for (int i = 0; i < 3 && tool_ != Tool::Rect; ++i) {
             Vec3 dir = GizmoAxis(go, i);
-            if (tool_ == Tool::Move || tool_ == Tool::Scale) {
-                Vec3 tip = pos + dir * size;
-                if (!inFront(pos) || !inFront(tip)) continue;
-                float d = DistPointSegment2D(mouse, toScreen(pos), toScreen(tip));
-                if (d < 10.0f && d < best) { best = d; gizmo_.hoverAxis = i; }
-            } else if (tool_ == Tool::Rotate) {
+            if (ToolHas(kScale)) {
+                Vec3 c = pos + dir * scaleAt;
+                if (inFront(c)) {
+                    if (transformTool) consider(kScale, i, dist2(mouse, toScreen(c)), 9.0f);
+                    else if (inFront(pos)) consider(kScale, i, DistPointSegment2D(mouse, toScreen(pos), toScreen(c)), 10.0f);
+                }
+            }
+            if (ToolHas(kMove)) {
+                Vec3 a = pos + dir * (transformTool ? size * 0.7f : 0.0f), b = pos + dir * size * 1.18f;
+                if (inFront(a) && inFront(b)) consider(kMove, i, DistPointSegment2D(mouse, toScreen(a), toScreen(b)) + (transformTool ? 0.5f : 0.0f), 10.0f);
+            }
+            if (ToolHas(kRotate)) {
                 float tHit;
-                if (!RayPlane(ray, pos, dir, tHit)) continue;
-                Vec3 p = ray.At(tHit);
-                float d = std::fabs(Length(p - pos) - size * 0.9f);
-                if (d < size * 0.09f && d < best) { best = d; gizmo_.hoverAxis = i; }
+                if (RayPlane(ray, pos, dir, tHit)) {
+                    float d = std::fabs(Length(ray.At(tHit) - pos) - ringR);
+                    if (d < ringR * 0.1f) consider(kRotate, i, d / (ringR * 0.1f) * 9.0f + 1.0f, 10.0f);
+                }
             }
         }
-        if (gizmo_.hoverAxis >= 0 && ImGui::IsMouseClicked(0)) {
+        if (tool_ == Tool::Rect) {
+            RectInfo r;
+            RectFrame(go, r);
+            Vec2 q[4];
+            const float cu[4] = {r.umin, r.umax, r.umax, r.umin}, cv[4] = {r.vmax, r.vmax, r.vmin, r.vmin};
+            bool vis = true;
+            for (int k = 0; k < 4; ++k) {
+                Vec3 w = r.origin + r.u * cu[k] + r.v * cv[k];
+                vis = vis && inFront(w);
+                q[k] = toScreen(w);
+            }
+            if (vis) {
+                const int hx[8] = {-1, 1, 1, -1, 0, 1, 0, -1}, hy[8] = {1, 1, -1, -1, 1, 0, -1, 0};
+                for (int k = 0; k < 8; ++k) {
+                    float uu = hx[k] < 0 ? r.umin : hx[k] > 0 ? r.umax : (r.umin + r.umax) * 0.5f;
+                    float vv = hy[k] < 0 ? r.vmin : hy[k] > 0 ? r.vmax : (r.vmin + r.vmax) * 0.5f;
+                    consider(kRect, k, dist2(mouse, toScreen(r.origin + r.u * uu + r.v * vv)), 9.0f);
+                }
+                if (gizmo_.hoverKind < 0 && PointInQuad(mouse, q)) { gizmo_.hoverKind = kRectMove; gizmo_.hoverAxis = 8; }
+            }
+        }
+
+        if (gizmo_.hoverKind >= 0 && ImGui::IsMouseClicked(0)) {
             int a = gizmo_.hoverAxis;
             gizmo_.activeAxis = a;
+            gizmo_.activeKind = gizmo_.hoverKind;
             gizmo_.dragging = true;
             gizmo_.startPos = pos;
             gizmo_.startRot = t->Rotation();
             gizmo_.startScale = t->localScale;
-            gizmo_.axisDir = GizmoAxis(go, a);
+            gizmo_.startMouse = mouse;
             groupStart_.clear();
             for (GameObject* g : SelectedObjects())
                 groupStart_.push_back({g->id, g->transform->Position(), g->transform->Rotation(), g->transform->localScale});
-            if (tool_ == Tool::Rotate) {
-                float tHit;
-                if (RayPlane(ray, pos, gizmo_.axisDir, tHit)) gizmo_.refVec = Normalize(ray.At(tHit) - pos);
-                else gizmo_.refVec = Normalize(Cross(gizmo_.axisDir, Vec3{0, 1, 0}));
-            } else {
-                gizmo_.startParam = RayLineClosestParam(ray, pos, gizmo_.axisDir);
+            switch (gizmo_.activeKind) {
+                case kRotate: {
+                    gizmo_.axisDir = GizmoAxis(go, a);
+                    float tHit;
+                    if (RayPlane(ray, pos, gizmo_.axisDir, tHit)) gizmo_.refVec = Normalize(ray.At(tHit) - pos);
+                    else gizmo_.refVec = Normalize(Cross(gizmo_.axisDir, Vec3{0, 1, 0}));
+                    break;
+                }
+                case kMove:
+                case kScale:
+                    gizmo_.axisDir = GizmoAxis(go, a);
+                    gizmo_.startParam = RayLineClosestParam(ray, pos, gizmo_.axisDir);
+                    if (gizmo_.activeKind == kScale && transformTool) gizmo_.startParam = scaleAt;   // cube handles: scale by distance
+                    break;
+                case kFree: {
+                    float tHit;
+                    gizmo_.planeNormal = cam_.Forward();
+                    gizmo_.planeStart = RayPlane(ray, pos, gizmo_.planeNormal, tHit) ? ray.At(tHit) : pos;
+                    break;
+                }
+                case kRect:
+                case kRectMove: {
+                    RectFrame(go, gizmo_.rect);
+                    float tHit;
+                    gizmo_.planeNormal = gizmo_.rect.n;
+                    gizmo_.planeStart = RayPlane(ray, pos, gizmo_.planeNormal, tHit) ? ray.At(tHit) : pos;
+                    break;
+                }
+                default: break;
             }
         }
         return;
     }
 
-    // Dragging.
+    // ---- dragging
     if (!ImGui::IsMouseDown(0)) {
         gizmo_.dragging = false;
         gizmo_.activeAxis = -1;
+        gizmo_.activeKind = -1;
+        gizmo_.vertexMarker = false;
         return;
     }
-    bool snap = io.KeyCtrl;
-    switch (tool_) {
-        case Tool::Move: {
+    const bool inc = io.KeyCtrl && !io.KeyShift;
+    auto snapGrid = [&](Vec3 p, int onlyAxis) {
+        if (!snap_.grid || snap_.gridSize <= 0) return p;
+        for (int i = 0; i < 3; ++i)
+            if (onlyAxis < 0 || onlyAxis == i) p[i] = std::round(p[i] / snap_.gridSize) * snap_.gridSize;
+        return p;
+    };
+    switch (gizmo_.activeKind) {
+        case kMove: {
             float param = RayLineClosestParam(ray, gizmo_.startPos, gizmo_.axisDir);
             float delta = param - gizmo_.startParam;
-            if (snap) delta = std::round(delta / 0.5f) * 0.5f;
-            t->SetPosition(gizmo_.startPos + gizmo_.axisDir * delta);
-            for (auto& gs : groupStart_) {
-                if (gs.id == go.id) continue;
-                if (GameObject* g = Engine::Get().GetScene().Find(gs.id)) g->transform->SetPosition(gs.pos + gizmo_.axisDir * delta);
-            }
+            if (inc) delta = std::round(delta / snap_.move) * snap_.move;
+            Vec3 np = gizmo_.startPos + gizmo_.axisDir * delta;
+            if (!localSpace_ && snap_.grid) np = snapGrid(np, gizmo_.activeAxis);
+            t->SetPosition(np);
+            applyToGroup(np - gizmo_.startPos);
             MarkChanged("Move");
             break;
         }
-        case Tool::Rotate: {
+        case kFree: {
+            Vec3 np = gizmo_.startPos;
+            if (io.KeyCtrl && io.KeyShift) {   // surface snapping
+                std::unordered_set<ObjectId> ignore = sceneHidden_;
+                for (auto& gs : groupStart_) {
+                    if (GameObject* g = scene.Find(gs.id)) {
+                        std::vector<Transform*> stack{g->transform};
+                        while (!stack.empty()) {
+                            Transform* tr = stack.back();
+                            stack.pop_back();
+                            ignore.insert(tr->gameObject->id);
+                            for (Transform* c : tr->Children()) stack.push_back(c);
+                        }
+                    }
+                }
+                RaycastHit hit;
+                if (Raycast(scene, ray, hit, 0.0f, &ignore)) np = hit.point;
+            } else {
+                float tHit;
+                if (RayPlane(ray, gizmo_.startPos, gizmo_.planeNormal, tHit)) {
+                    Vec3 d = ray.At(tHit) - gizmo_.planeStart;
+                    if (inc) for (int i = 0; i < 3; ++i) d[i] = std::round(d[i] / snap_.move) * snap_.move;
+                    np = snapGrid(gizmo_.startPos + d, -1);
+                }
+            }
+            t->SetPosition(np);
+            applyToGroup(np - gizmo_.startPos);
+            MarkChanged("Move");
+            break;
+        }
+        case kVertex: {
+            Vec3 target;
+            Vec2 m{io.MousePos.x - sceneImageMin_.x, io.MousePos.y - sceneImageMin_.y};
+            bool ok = NearestVertex(nullptr, m, 14.0f, target);
+            if (!ok) {
+                std::unordered_set<ObjectId> ignore = sceneHidden_;
+                for (auto& gs : groupStart_) ignore.insert(gs.id);
+                RaycastHit hit;
+                if (Raycast(scene, ray, hit, 0.0f, &ignore)) { target = hit.point; ok = true; }
+            }
+            if (ok) {
+                Vec3 np = target - gizmo_.grabOffset;
+                t->SetPosition(np);
+                applyToGroup(np - gizmo_.startPos);
+                gizmo_.vertexMarker = true;
+                gizmo_.vertexPos = target;
+                MarkChanged("Vertex Snap");
+            }
+            break;
+        }
+        case kRotate: {
             float tHit;
             if (!RayPlane(ray, gizmo_.startPos, gizmo_.axisDir, tHit)) break;
             Vec3 vec = Normalize(ray.At(tHit) - gizmo_.startPos);
             float ang = std::atan2(Dot(Cross(gizmo_.refVec, vec), gizmo_.axisDir), Dot(gizmo_.refVec, vec)) * kRad2Deg;
-            if (snap) ang = std::round(ang / 15.0f) * 15.0f;
+            if (inc) ang = std::round(ang / snap_.rotate) * snap_.rotate;
             Quat dq = Quat::AngleAxis(ang, gizmo_.axisDir);
             t->SetRotation(dq * gizmo_.startRot);
             for (auto& gs : groupStart_) {
                 if (gs.id == go.id) continue;
-                if (GameObject* g = Engine::Get().GetScene().Find(gs.id)) {
+                if (GameObject* g = scene.Find(gs.id)) {
                     g->transform->SetPosition(gizmo_.startPos + dq.Rotate(gs.pos - gizmo_.startPos));
                     g->transform->SetRotation(dq * gs.rot);
                 }
@@ -163,25 +407,71 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
             MarkChanged("Rotate");
             break;
         }
-        case Tool::Scale: {
-            float param = RayLineClosestParam(ray, gizmo_.startPos, gizmo_.axisDir);
-            float factor = std::fabs(gizmo_.startParam) > 1e-4f ? param / gizmo_.startParam : 1.0f;
+        case kScale:
+        case kScaleAll: {
+            float factor;
+            if (gizmo_.activeKind == kScaleAll) {
+                factor = 1.0f + (mouse.x - gizmo_.startMouse.x - (mouse.y - gizmo_.startMouse.y)) / 120.0f;
+            } else {
+                float param = RayLineClosestParam(ray, gizmo_.startPos, gizmo_.axisDir);
+                factor = std::fabs(gizmo_.startParam) > 1e-4f ? param / gizmo_.startParam : 1.0f;
+            }
             factor = Clamp(factor, 0.01f, 100.0f);
-            if (snap) factor = std::round(factor / 0.1f) * 0.1f;
-            Vec3 s = gizmo_.startScale;
-            s[gizmo_.activeAxis] = gizmo_.startScale[gizmo_.activeAxis] * factor;
-            t->localScale = s;
+            if (inc) factor = std::max(snap_.scale, std::round(factor / snap_.scale) * snap_.scale);
+            auto scaled = [&](Vec3 s) {
+                if (gizmo_.activeKind == kScaleAll) return s * factor;
+                s[gizmo_.activeAxis] *= factor;
+                return s;
+            };
+            t->localScale = scaled(gizmo_.startScale);
             t->MarkDirty();
             for (auto& gs : groupStart_) {
                 if (gs.id == go.id) continue;
-                if (GameObject* g = Engine::Get().GetScene().Find(gs.id)) {
-                    Vec3 sc = gs.scale;
-                    sc[gizmo_.activeAxis] = gs.scale[gizmo_.activeAxis] * factor;
-                    g->transform->localScale = sc;
+                if (GameObject* g = scene.Find(gs.id)) {
+                    g->transform->localScale = scaled(gs.scale);
                     g->transform->MarkDirty();
                 }
             }
             MarkChanged("Scale");
+            break;
+        }
+        case kRect:
+        case kRectMove: {
+            float tHit;
+            if (!RayPlane(ray, gizmo_.startPos, gizmo_.planeNormal, tHit)) break;
+            const RectInfo& r = gizmo_.rect;
+            Vec3 d = ray.At(tHit) - gizmo_.planeStart;
+            float du = Dot(d, r.u), dv = Dot(d, r.v);
+            if (inc) { du = std::round(du / snap_.move) * snap_.move; dv = std::round(dv / snap_.move) * snap_.move; }
+            if (gizmo_.activeKind == kRectMove) {
+                Vec3 np = snapGrid(gizmo_.startPos + r.u * du + r.v * dv, -1);
+                t->SetPosition(np);
+                applyToGroup(np - gizmo_.startPos);
+                MarkChanged("Move");
+                break;
+            }
+            const int hx[8] = {-1, 1, 1, -1, 0, 1, 0, -1}, hy[8] = {1, 1, -1, -1, 1, 0, -1, 0};
+            int k = std::clamp(gizmo_.activeAxis, 0, 7);
+            float umin = r.umin, umax = r.umax, vmin = r.vmin, vmax = r.vmax;
+            if (hx[k] < 0) umin = std::min(r.umin + du, r.umax - 1e-3f);
+            if (hx[k] > 0) umax = std::max(r.umax + du, r.umin + 1e-3f);
+            if (hy[k] < 0) vmin = std::min(r.vmin + dv, r.vmax - 1e-3f);
+            if (hy[k] > 0) vmax = std::max(r.vmax + dv, r.vmin + 1e-3f);
+            float su = (umax - umin) / (r.umax - r.umin), sv = (vmax - vmin) / (r.vmax - r.vmin);
+            if (io.KeyShift && hx[k] != 0 && hy[k] != 0) {   // Shift on a corner keeps the proportions
+                sv = su;
+                float h = (r.vmax - r.vmin) * sv;
+                if (hy[k] < 0) vmin = r.vmax - h; else vmax = r.vmin + h;
+            }
+            // The opposite edge stays put: the pivot moves with the scaled rectangle.
+            float pu = umin - r.umin * su, pv = vmin - r.vmin * sv;
+            Vec3 s = gizmo_.startScale;
+            s[r.iu] *= su;
+            s[r.iv] *= sv;
+            t->localScale = s;
+            t->SetPosition(gizmo_.startPos + r.u * pu + r.v * pv);
+            t->MarkDirty();
+            MarkChanged("Rect Transform");
             break;
         }
         default: break;
@@ -193,6 +483,7 @@ void EditorApp::DrawGizmo(GameObject& go) {
     float size = GizmoSize(pos);
     Vec3 camFwd = cam_.Forward();
     float thick = size * 0.0045f;
+    bool transformTool = tool_ == Tool::Transform;
     // 1px lines are hard to grab; draw three parallel strokes facing the camera.
     auto thickLine = [&](const Vec3& a, const Vec3& b, const Color& c) {
         Vec3 perp = Cross(b - a, camFwd);
@@ -201,38 +492,73 @@ void EditorApp::DrawGizmo(GameObject& go) {
         renderer_.DrawLine(a + perp, b + perp, c, false);
         renderer_.DrawLine(a - perp, b - perp, c, false);
     };
+    auto hot = [&](int kind, int axis) {
+        return (gizmo_.hoverKind == kind && gizmo_.hoverAxis == axis) || (gizmo_.activeKind == kind && gizmo_.activeAxis == axis);
+    };
+    auto cube = [&](const Vec3& c, float h, const Color& col) {
+        AABB box;
+        box.Encapsulate(c - Vec3{h, h, h});
+        box.Encapsulate(c + Vec3{h, h, h});
+        renderer_.DrawBox(box, col, false);
+        for (float f : {0.5f, 0.25f}) {   // denser look
+            AABB in;
+            in.Encapsulate(c - Vec3{h * f, h * f, h * f});
+            in.Encapsulate(c + Vec3{h * f, h * f, h * f});
+            renderer_.DrawBox(in, col, false);
+        }
+    };
+    if (gizmo_.vertexMarker) cube(gizmo_.vertexPos, size * 0.03f, kHighlight);
+    if (tool_ == Tool::Rect) {
+        RectInfo r;
+        RectFrame(go, r);
+        Color c{0.95f, 0.95f, 0.98f, 1};
+        Vec3 corners[4] = {r.origin + r.u * r.umin + r.v * r.vmax, r.origin + r.u * r.umax + r.v * r.vmax,
+                           r.origin + r.u * r.umax + r.v * r.vmin, r.origin + r.u * r.umin + r.v * r.vmin};
+        for (int k = 0; k < 4; ++k) renderer_.DrawLine(corners[k], corners[(k + 1) % 4], gizmo_.hoverKind == kRectMove ? kHighlight : c, false);
+        const int hx[8] = {-1, 1, 1, -1, 0, 1, 0, -1}, hy[8] = {1, 1, -1, -1, 1, 0, -1, 0};
+        for (int k = 0; k < 8; ++k) {
+            float uu = hx[k] < 0 ? r.umin : hx[k] > 0 ? r.umax : (r.umin + r.umax) * 0.5f;
+            float vv = hy[k] < 0 ? r.vmin : hy[k] > 0 ? r.vmax : (r.vmin + r.vmax) * 0.5f;
+            cube(r.origin + r.u * uu + r.v * vv, size * 0.022f, hot(kRect, k) ? kHighlight : Color{0.35f, 0.6f, 1.0f, 1});
+        }
+        cube(pos, size * 0.012f, c);   // pivot
+        return;
+    }
+    if (ToolHas(kScaleAll)) cube(pos, size * 0.05f, hot(kScaleAll, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
+    else if (ToolHas(kFree)) {
+        Vec3 u = cam_.Right() * (size * 0.05f), v = cam_.Up() * (size * 0.05f);
+        Color c = hot(kFree, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1};
+        renderer_.DrawLine(pos - u - v, pos + u - v, c, false);
+        renderer_.DrawLine(pos + u - v, pos + u + v, c, false);
+        renderer_.DrawLine(pos + u + v, pos - u + v, c, false);
+        renderer_.DrawLine(pos - u + v, pos - u - v, c, false);
+    }
     for (int i = 0; i < 3; ++i) {
         Vec3 dir = GizmoAxis(go, i);
-        bool hot = gizmo_.hoverAxis == i || gizmo_.activeAxis == i;
-        Color c = hot ? kHighlight : kAxisColors[i];
-        switch (tool_) {
-            case Tool::Move:
-                thickLine(pos, pos + dir * size, c);
-                renderer_.DrawArrowHead(pos + dir * size * 1.18f, dir, size * 0.22f, size * 0.07f, c, false);
-                break;
-            case Tool::Scale: {
-                thickLine(pos, pos + dir * size, c);
-                float h = size * 0.06f;
-                AABB box;
-                box.Encapsulate(pos + dir * size - Vec3{h, h, h});
-                box.Encapsulate(pos + dir * size + Vec3{h, h, h});
-                renderer_.DrawBox(box, c, false);
-                break;
+        if (ToolHas(kMove)) {
+            Color c = hot(kMove, i) ? kHighlight : kAxisColors[i];
+            thickLine(pos, pos + dir * size, c);
+            renderer_.DrawArrowHead(pos + dir * size * 1.18f, dir, size * 0.22f, size * 0.07f, c, false);
+        }
+        if (ToolHas(kScale)) {
+            Color c = hot(kScale, i) ? kHighlight : kAxisColors[i];
+            float at = transformTool ? size * 0.55f : size;
+            if (!transformTool) thickLine(pos, pos + dir * size, c);
+            cube(pos + dir * at, size * (transformTool ? 0.045f : 0.06f), c);
+        }
+        if (ToolHas(kRotate)) {
+            Color c = hot(kRotate, i) ? kHighlight : kAxisColors[i];
+            float rr = transformTool ? size * 1.4f : size * 0.9f;
+            Vec3 u, v;
+            PerpBasis(dir, u, v);
+            const int seg = 64;
+            Vec3 prev = pos + u * rr;
+            for (int s = 1; s <= seg; ++s) {
+                float a = (float)s / seg * 2.0f * kPi;
+                Vec3 p = pos + u * (std::cos(a) * rr) + v * (std::sin(a) * rr);
+                thickLine(prev, p, c);
+                prev = p;
             }
-            case Tool::Rotate: {
-                Vec3 u, v;
-                PerpBasis(dir, u, v);
-                const int seg = 64;
-                Vec3 prev = pos + u * (size * 0.9f);
-                for (int s = 1; s <= seg; ++s) {
-                    float a = (float)s / seg * 2.0f * kPi;
-                    Vec3 p = pos + u * (std::cos(a) * size * 0.9f) + v * (std::sin(a) * size * 0.9f);
-                    thickLine(prev, p, c);
-                    prev = p;
-                }
-                break;
-            }
-            default: break;
         }
     }
 }
@@ -247,6 +573,28 @@ void EditorApp::ToggleSelectionVisibility() {
     for (ObjectId id : ids)
         if (GameObject* go = Engine::Get().GetScene().Find(id)) SetSceneFlag(sceneHidden_, *go, hide, true);
     SaveSceneVisibility();
+}
+
+void EditorApp::DrawSnapMenu() {
+    bool changed = false;
+    changed |= ImGui::Checkbox("Grid snapping", &snap_.grid);
+    ImGui::SetNextItemWidth(120);
+    changed |= ImGui::DragFloat("Grid size", &snap_.gridSize, 0.05f, 0.01f, 100.0f, "%.2f");
+    ImGui::Separator();
+    ImGui::TextDisabled("Increments (hold Ctrl)");
+    ImGui::SetNextItemWidth(120);
+    changed |= ImGui::DragFloat("Move", &snap_.move, 0.05f, 0.01f, 100.0f, "%.2f");
+    ImGui::SetNextItemWidth(120);
+    changed |= ImGui::DragFloat("Rotate", &snap_.rotate, 0.5f, 0.1f, 180.0f, "%.1f deg");
+    ImGui::SetNextItemWidth(120);
+    changed |= ImGui::DragFloat("Scale", &snap_.scale, 0.01f, 0.01f, 10.0f, "%.2f");
+    ImGui::Separator();
+    ImGui::TextDisabled("V + drag: vertex snapping\nCtrl+Shift + drag the centre: surface snapping");
+    snap_.gridSize = std::max(snap_.gridSize, 0.01f);
+    snap_.move = std::max(snap_.move, 0.01f);
+    snap_.rotate = std::max(snap_.rotate, 0.1f);
+    snap_.scale = std::max(snap_.scale, 0.01f);
+    if (changed) SaveGizmoSettings();
 }
 
 void EditorApp::DrawSceneView() {
@@ -267,6 +615,9 @@ void EditorApp::DrawSceneView() {
     ImGui::SameLine(0, 2);
     if (ImGui::ArrowButton("##gizmocats", ImGuiDir_Down)) ImGui::OpenPopup("##gizmomenu");
     if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
+    ImGui::SameLine();
+    if (ImGui::Button(snap_.grid ? "Snap: Grid" : "Snap") || snapMenuRequest_) { ImGui::OpenPopup("##snapmenu"); snapMenuRequest_ = false; }
+    if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }
     ImGui::SameLine();
     bool mode2D = cam_.mode2D;
     if (ImGui::Checkbox("2D", &mode2D)) {
@@ -418,7 +769,7 @@ void EditorApp::DrawSceneView() {
     }
     if (!ImGui::IsMouseDown(0)) terrainStroke_ = false;
     if (sculpting) gizmoHot = true;
-    if (sel && tool_ != Tool::Hand && showGizmos_ && !sculpting) {
+    if (sel && tool_ != Tool::Hand && tool_ != Tool::Custom && showGizmos_ && !sculpting) {
         UpdateGizmo(*sel, ray, sceneView_, aspect, sceneHovered_);
         gizmoHot = gizmo_.hoverAxis >= 0 || gizmo_.dragging;
     } else {

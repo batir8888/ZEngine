@@ -145,6 +145,8 @@ void EditorApp::RegisterCommands() {
     AddCommand("Tools/Move", "Scene View", "W", [this] { tool_ = Tool::Move; });
     AddCommand("Tools/Rotate", "Scene View", "E", [this] { tool_ = Tool::Rotate; });
     AddCommand("Tools/Scale", "Scene View", "R", [this] { tool_ = Tool::Scale; });
+    AddCommand("Tools/Rect", "Scene View", "T", [this] { tool_ = Tool::Rect; });
+    AddCommand("Tools/Transform", "Scene View", "Y", [this] { tool_ = Tool::Transform; });
     AddCommand("Tools/Toggle Pivot Space", "Scene View", "X", [this] { localSpace_ = !localSpace_; });
     AddCommand("Scene View/Frame Selected", "Scene View", "F", [this] { FocusSelection(); });
     AddCommand("Scene View/Toggle Visibility", "Scene View", "H", [this] { ToggleSelectionVisibility(); });

@@ -36,7 +36,7 @@ struct BuildReport {
     static BuildReport FromJson(const Json& j);
 };
 
-enum class Tool { Hand, Move, Rotate, Scale };
+enum class Tool { Hand, Move, Rotate, Scale, Rect, Transform, Custom };
 
 struct EditorCamera {
     Vec3 position{0, 4, -9};
@@ -97,14 +97,33 @@ struct KeyCombo {
     static KeyCombo Parse(const std::string& text);
 };
 
+// Rect tool: a rectangle in the plane of two local axes (u, v) around the pivot, in world units.
+struct RectInfo {
+    Vec3 origin, u, v, n;
+    int iu = 0, iv = 1;    // local axes of u and v (scale components)
+    float umin = -0.5f, umax = 0.5f, vmin = -0.5f, vmax = 0.5f;
+};
+
 struct GizmoState {
-    int hoverAxis = -1;
-    int activeAxis = -1;
+    int hoverAxis = -1, hoverKind = -1;
+    int activeAxis = -1, activeKind = -1;
     Vec3 startPos, startScale, axisDir;
     Quat startRot;
     float startParam = 0;
     Vec3 refVec;           // rotate: starting in-plane vector
+    Vec2 startMouse;
+    Vec3 planeNormal, planeStart;   // free move / rect: drag plane and the first hit
+    RectInfo rect;
+    Vec3 grabOffset;       // vertex snapping: grabbed vertex - pivot
+    bool vertexMarker = false;
+    Vec3 vertexPos;
     bool dragging = false;
+};
+
+struct SnapSettings {
+    float move = 0.25f, rotate = 15.0f, scale = 0.1f;   // increments (Ctrl)
+    bool grid = false;                                   // move to absolute grid positions
+    float gridSize = 1.0f;
 };
 
 class EditorApp {
@@ -360,6 +379,21 @@ private:
     void UpdateGizmo(GameObject& go, const Ray& mouseRay, const Mat4& view, float aspect, bool hovered);
     void DrawGizmo(GameObject& go);
     float GizmoSize(const Vec3& pos) const;
+    bool ToolHas(int kind) const;
+    void RectFrame(GameObject& go, RectInfo& r) const;
+    bool NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, Vec3& out);
+    void DrawSnapMenu();
+    SnapSettings snap_;
+    bool snapMenuRequest_ = false;
+    // Custom tools ([EditorTool] classes).
+    struct CustomTool { std::string type, name, target; };
+    std::vector<CustomTool> customTools_;
+    int customToolsGen_ = -1;
+    std::string customTool_;
+    Tool previousTool_ = Tool::Move;
+    void RefreshCustomTools();
+    bool CustomToolAvailable(const CustomTool& t);
+    void SetCustomTool(const std::string& type);
     Vec3 GizmoAxis(const GameObject& go, int axis) const;
 
     // ---- state -------------------------------------------------------------

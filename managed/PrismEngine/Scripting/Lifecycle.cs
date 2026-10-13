@@ -143,6 +143,8 @@ namespace PrismEngine
                     return PrismEditor.Progress.ListJson();
                 case "progressCancel":
                     return PrismEditor.Progress.Cancel(root.GetProperty("id").GetInt32()) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "editorTools":
+                    return PrismEditor.EditorTools.ToolHost.List();
                 case "gizmoTypes":
                     return PrismEditor.SceneHost.GizmoTypes();
                 case "drawGizmos":

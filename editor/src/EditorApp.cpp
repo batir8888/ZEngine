@@ -647,6 +647,8 @@ void EditorApp::LoadAutomation(const fs::path& file) {
             frame += 1;
         }
         if (s.contains("wheel")) add(frame, "wheel", s["wheel"]);
+        if (s.contains("down")) add(frame, "down", s["down"]);
+        if (s.contains("up")) add(frame, "up", s["up"]);
         if (s.contains("select")) add(frame, "select", s["select"]);
         if (s.contains("command")) add(frame, "command", s["command"]);
         if (s.contains("screenshot")) add(frame, "screenshot", s["screenshot"]);
@@ -697,6 +699,10 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-move") tool_ = Tool::Move;
             else if (c == "tool-rotate") tool_ = Tool::Rotate;
             else if (c == "tool-scale") tool_ = Tool::Scale;
+            else if (c == "tool-rect") tool_ = Tool::Rect;
+            else if (c == "tool-transform") tool_ = Tool::Transform;
+            else if (c.rfind("tool:", 0) == 0) SetCustomTool(c.substr(5));
+            else if (c == "snap-menu") snapMenuRequest_ = true;
             else if (AnimationAutomation(c)) {}
             else if (c == "test-runner") showTestRunner_ = true;
             else if (c.rfind("select-asset:", 0) == 0) { selectedAsset_ = c.substr(13); selected_ = 0; extraSelection_.clear(); }
@@ -742,6 +748,8 @@ void EditorApp::RunAutomation(int frame) {
                 }
                 Log::Info("[dump] selected={} extra={} hidden={} dirty={} objects={}", selected_, extraSelection_.size(), sceneHidden_.size(),
                           Engine::Get().SceneDirty(), sc.Objects().size());
+                Log::Info("[dump] gizmo hoverKind={} hoverAxis={} mouse=({:.0f},{:.0f}) img=({:.0f},{:.0f})", gizmo_.hoverKind, gizmo_.hoverAxis,
+                          ImGui::GetIO().MousePos.x, ImGui::GetIO().MousePos.y, sceneImageMin_.x, sceneImageMin_.y);
             }
         } else if (s.op == "screenshot") {
             pendingShot_ = fs::path(Widen(s.arg.get<std::string>()));
@@ -1323,7 +1331,7 @@ void EditorApp::DrawToolbar() {
     auto toolButton = [&](const char* label, Tool t, const char* tip) {
         bool active = tool_ == t;
         if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.44f, 0.72f, 1));
-        if (ImGui::Button(label, ImVec2(54, 26))) tool_ = t;
+        if (ImGui::Button(label, ImVec2(std::max(54.0f, ImGui::CalcTextSize(label).x + 16), 26))) tool_ = t;
         if (active) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
         ImGui::SameLine();
@@ -1332,6 +1340,24 @@ void EditorApp::DrawToolbar() {
     toolButton("Move", Tool::Move, "Move tool (W)");
     toolButton("Rotate", Tool::Rotate, "Rotate tool (E)");
     toolButton("Scale", Tool::Scale, "Scale tool (R)");
+    toolButton("Rect", Tool::Rect, "Rect tool (T)");
+    toolButton("Transform", Tool::Transform, "Move, rotate and scale (Y)");
+    // Custom tools from scripts ([EditorTool]); component tools appear when the selection has the component.
+    RefreshCustomTools();
+    for (auto& ct : customTools_) {
+        if (!CustomToolAvailable(ct)) continue;
+        bool active = tool_ == Tool::Custom && customTool_ == ct.type;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.44f, 0.72f, 1));
+        if (ImGui::Button(ct.name.c_str(), ImVec2(0, 26))) SetCustomTool(ct.type);
+        if (active) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ct.target.empty() ? ct.type.c_str() : (ct.type + " (" + ct.target + ")").c_str());
+        ImGui::SameLine();
+    }
+    if (tool_ == Tool::Custom) {   // a component tool whose target left the selection falls back
+        bool ok = false;
+        for (auto& ct : customTools_) if (ct.type == customTool_ && CustomToolAvailable(ct)) ok = true;
+        if (!ok) tool_ = previousTool_;
+    }
     ImGui::SameLine(0, 12);
     if (ImGui::Button(localSpace_ ? "Local" : "Global", ImVec2(60, 26))) localSpace_ = !localSpace_;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gizmo space (hold Ctrl while dragging to snap)");
