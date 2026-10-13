@@ -1,0 +1,667 @@
+#include "prism/Engine.h"
+
+#include <windows.h>
+
+#include "prism/Platform.h"
+#include "prism/Prefab.h"
+#include "prism/Profiler.h"
+#include "prism/SceneSerializer.h"
+
+namespace prism {
+
+// ----------------------------- ProjectSettings -----------------------------
+Json ProjectSettings::ToJson() const {
+    Json j = Json::object();
+    j["productName"] = productName;
+    j["companyName"] = companyName;
+    j["version"] = version;
+    j["startScene"] = startScene;
+    j["scriptSolution"] = scriptSolution;
+    j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
+    j["fixedTimestep"] = fixedTimestep;
+    Json names = Json::object();
+    for (size_t i = 0; i < layerNames.size(); ++i)
+        if (!layerNames[i].empty()) names[std::to_string(i)] = layerNames[i];
+    j["layers"] = std::move(names);
+    Json matrix = Json::array();
+    for (uint32_t m : collisionMatrix) matrix.push_back(m);
+    j["collisionMatrix"] = std::move(matrix);
+    return j;
+}
+
+ProjectSettings ProjectSettings::FromJson(const Json& j) {
+    ProjectSettings s;
+    if (!j.is_object()) return s;
+    s.productName = j.value("productName", s.productName);
+    s.companyName = j.value("companyName", s.companyName);
+    s.version = j.value("version", s.version);
+    s.startScene = j.value("startScene", s.startScene);
+    s.scriptSolution = j.value("scriptSolution", s.scriptSolution);
+    if (s.scriptSolution != "sln" && s.scriptSolution != "slnx") s.scriptSolution = "auto";
+    if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
+        s.gravity = {j["gravity"][0].get<float>(), j["gravity"][1].get<float>(), j["gravity"][2].get<float>()};
+    s.fixedTimestep = std::clamp(j.value("fixedTimestep", s.fixedTimestep), 0.001f, 0.1f);
+    if (j.contains("layers") && j["layers"].is_object()) {
+        s.layerNames.fill(std::string());
+        for (auto it = j["layers"].begin(); it != j["layers"].end(); ++it) {
+            int i = std::atoi(it.key().c_str());
+            if (i >= 0 && i < 32 && it.value().is_string()) s.layerNames[(size_t)i] = it.value().get<std::string>();
+        }
+    }
+    if (j.contains("collisionMatrix") && j["collisionMatrix"].is_array() && j["collisionMatrix"].size() == 32)
+        for (size_t i = 0; i < 32; ++i) s.collisionMatrix[i] = j["collisionMatrix"][i].get<uint32_t>();
+    return s;
+}
+
+// --------------------------------- Engine ----------------------------------
+Engine& Engine::Get() {
+    static Engine e;
+    return e;
+}
+
+namespace {
+NativeApi g_nativeApi;  // must outlive the managed runtime
+}
+
+bool Engine::Initialize(const Config& cfg) {
+    if (initialized_) return true;
+    config_ = cfg;
+    RegisterBuiltinComponents();
+
+    // Bundled UI font (next to the executable, or next to the managed folder).
+    {
+        wchar_t buf[MAX_PATH];
+        GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        fs::path exeDir = fs::path(buf).parent_path();
+        for (const fs::path& base : {exeDir, cfg.managedDir.parent_path()}) {
+            std::error_code fec;
+            fs::path f = base / "fonts" / "DefaultFont.ttf";
+            if (!base.empty() && fs::exists(f, fec)) {
+                FontLibrary::Get().SetDefaultFont(f);
+                break;
+            }
+        }
+    }
+
+    AssetDatabase& db = AssetDatabase::Get();
+    db.SetProjectRoot(cfg.projectRoot);
+    db.Refresh();
+
+    std::string text;
+    if (ReadTextFile(cfg.projectRoot / "ProjectSettings" / "ProjectSettings.json", text)) {
+        Json j = Json::parse(text, nullptr, false);
+        if (!j.is_discarded()) settings_ = ProjectSettings::FromJson(j);
+    }
+
+    if (!cfg.managedDir.empty()) {
+        g_nativeApi = MakeNativeApi();
+        if (!scripts_.Initialize(cfg.managedDir, g_nativeApi)) {
+            Log::Error("Scripting is unavailable (managed runtime failed to start)");
+        } else if (cfg.compileScripts) {
+            RebuildScripts();
+        } else if (!cfg.prebuiltAssembly.empty() && fs::exists(cfg.prebuiltAssembly)) {
+            scriptsOk_ = scripts_.LoadAssembly(cfg.prebuiltAssembly);
+        }
+    }
+    initialized_ = true;
+    return true;
+}
+
+void Engine::Shutdown() {
+    if (!initialized_) return;
+    if (state_ != PlayState::Edit) ExitPlay();
+    if (prefsLoaded_ && prefsDirty_) SavePrefs();
+    audio_.Shutdown();
+    scene_.Clear();
+    scripts_.Shutdown();
+    initialized_ = false;
+}
+
+fs::path Engine::PersistentDataPath() const {
+    auto clean = [](std::string s) {
+        for (char& c : s) if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) c = '_';
+        return s.empty() ? std::string("Default") : s;
+    };
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
+    fs::path base = n ? fs::path(buf) / "AppData" / "LocalLow" : fs::temp_directory_path();
+    return base / Widen(clean(settings_.companyName)) / Widen(clean(settings_.productName));
+}
+
+Json& Engine::Prefs() {
+    if (!prefsLoaded_) {
+        prefsLoaded_ = true;
+        prefs_ = Json::object();
+        std::string text;
+        if (ReadTextFile(PersistentDataPath() / "prefs.json", text)) {
+            Json j = Json::parse(text, nullptr, false);
+            if (j.is_object()) prefs_ = std::move(j);
+        }
+    }
+    prefsDirty_ = true;   // callers may modify; saving an unchanged file is harmless
+    return prefs_;
+}
+
+bool Engine::SavePrefs() {
+    if (!prefsLoaded_) return true;
+    std::error_code ec;
+    fs::create_directories(PersistentDataPath(), ec);
+    prefsDirty_ = false;
+    return WriteTextFile(PersistentDataPath() / "prefs.json", prefs_.dump(2) + "\n");
+}
+
+bool Engine::SaveProjectSettings() {
+    return WriteTextFile(config_.projectRoot / "ProjectSettings" / "ProjectSettings.json", settings_.ToJson().dump(2) + "\n");
+}
+
+// ------------------------------ scene --------------------------------------
+void Engine::NewScene(const std::string& name) {
+    scene_.Clear();
+    scene_.name = name;
+    scene_.path.clear();
+    sceneDirty_ = false;
+}
+
+bool Engine::OpenScene(const std::string& rel) {
+    std::string text;
+    if (!ReadTextFile(AssetDatabase::Get().AbsolutePath(rel), text)) {
+        Log::Error("Cannot open scene '{}'", rel);
+        return false;
+    }
+    Json doc = Json::parse(text, nullptr, false);
+    if (doc.is_discarded()) {
+        Log::Error("Scene '{}' is not valid JSON", rel);
+        return false;
+    }
+    if (!SceneSerializer::Load(scene_, doc)) {
+        Log::Error("Scene '{}' has an unsupported format", rel);
+        return false;
+    }
+    scene_.path = rel;
+    sceneDirty_ = false;
+    if (state_ == PlayState::Playing || state_ == PlayState::Paused) scripts_.Prepare(scene_);
+    return true;
+}
+
+bool Engine::SaveScene(const std::string& relIn) {
+    std::string rel = relIn.empty() ? scene_.path : relIn;
+    if (rel.empty()) return false;
+    PrefabSystem::CheckForChanges(scene_);
+    Json doc = SceneSerializer::Save(scene_);
+    if (!WriteTextFile(AssetDatabase::Get().AbsolutePath(rel), doc.dump(2) + "\n")) {
+        Log::Error("Failed to write scene '{}'", rel);
+        return false;
+    }
+    scene_.path = rel;
+    scene_.name = fs::path(rel).stem().string();
+    sceneDirty_ = false;
+    AssetDatabase::Get().Refresh();
+    return true;
+}
+
+void Engine::BuildDefaultScene() {
+    scene_.Clear();
+    scene_.name = "Main";
+
+    GameObject* cam = scene_.Create("Main Camera");
+    cam->tag = "MainCamera";
+    cam->transform->localPosition = {0, 2.5f, -7};
+    cam->transform->localRotation = Quat::Euler({15, 0, 0});
+    cam->AddComponent("Camera");
+
+    GameObject* sun = scene_.Create("Directional Light");
+    sun->transform->localRotation = Quat::Euler({50, -30, 0});
+    sun->AddComponent("Light");
+
+    GameObject* ground = scene_.Create("Ground");
+    ground->transform->localScale = {2, 1, 2};
+    static_cast<MeshRenderer*>(ground->AddComponent("MeshRenderer"))->mesh = "builtin:Plane";
+    static_cast<MeshRenderer*>(ground->FindComponent("MeshRenderer"))->material = "builtin:Checker";
+
+    GameObject* cube = scene_.Create("Cube");
+    cube->transform->localPosition = {-2, 0.5f, 0};
+    static_cast<MeshRenderer*>(cube->AddComponent("MeshRenderer"))->material = "builtin:Red";
+
+    GameObject* sphere = scene_.Create("Sphere");
+    sphere->transform->localPosition = {0, 0.5f, 0};
+    auto* smr = static_cast<MeshRenderer*>(sphere->AddComponent("MeshRenderer"));
+    smr->mesh = "builtin:Sphere";
+    smr->material = "builtin:Blue";
+
+    GameObject* capsule = scene_.Create("Capsule");
+    capsule->transform->localPosition = {2, 1.0f, 0};
+    auto* cmr = static_cast<MeshRenderer*>(capsule->AddComponent("MeshRenderer"));
+    cmr->mesh = "builtin:Capsule";
+    cmr->material = "builtin:Green";
+}
+
+// ------------------------------ scripts ------------------------------------
+namespace {
+uint64_t HashSources(const fs::path& assetsDir, bool& any) {
+    uint64_t h = 1469598103934665603ull;
+    any = false;
+    std::error_code ec;
+    if (!fs::exists(assetsDir, ec)) return h;
+    std::vector<std::pair<std::string, uint64_t>> files;
+    for (auto it = fs::recursive_directory_iterator(assetsDir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (!it->is_regular_file(ec) || it->path().extension() != ".cs") continue;
+        any = true;
+        uint64_t stamp = (uint64_t)it->last_write_time(ec).time_since_epoch().count() ^ ((uint64_t)it->file_size(ec) * 0x9E3779B97F4A7C15ull);
+        files.emplace_back(Narrow(it->path().wstring()), stamp);
+    }
+    std::sort(files.begin(), files.end());
+    for (auto& [p, s] : files) {
+        for (char c : p) h = (h ^ (uint8_t)c) * 1099511628211ull;
+        h = (h ^ s) * 1099511628211ull;
+    }
+    return h;
+}
+}  // namespace
+
+bool Engine::ScriptSourcesChanged() {
+    if (!config_.compileScripts) return false;  // player builds run a prebuilt assembly
+    bool any;
+    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    if (h == scriptSignature_) return false;
+    return true;
+}
+
+bool Engine::RebuildScripts() {
+    if (!scripts_.Ready()) return false;
+    if (state_ != PlayState::Edit) return false;
+    if (!config_.compileScripts) return scriptsOk_;
+    bool any = false;
+    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    scriptSignature_ = h;
+    if (!any) {
+        scripts_.UnloadAssembly();
+        scriptDiagnostics_.clear();
+        scriptsOk_ = true;
+        return true;
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    std::string diag;
+    bool ok = scripts_.CompileAndLoad(AssetDatabase::Get().AssetsRoot(), ScriptAssemblyPath(), diag);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    scriptDiagnostics_ = diag;
+    scriptsOk_ = ok;
+    if (ok) {
+        Log::Info("Scripts compiled and loaded: {} behaviour type(s) in {:.0f} ms", scripts_.ScriptTypes().size(), ms);
+        if (!diag.empty()) Log::Warn("{}", diag);
+    } else {
+        Log::Error("Script compilation failed:\n{}", diag);
+    }
+    return ok;
+}
+
+// ------------------------------ play mode ----------------------------------
+bool Engine::EnterPlay() {
+    if (state_ != PlayState::Edit) return false;
+    if (scripts_.Ready() && ScriptSourcesChanged()) RebuildScripts();
+    if (!scriptsOk_) {
+        Log::Error("All compiler errors have to be fixed before you can enter Play Mode.");
+        return false;
+    }
+    playSnapshot_ = SceneSerializer::Save(scene_);
+    snapshotScenePath_ = scene_.path;
+    time = 0;
+    deltaTime = 0;
+    frameCount = 0;
+    fixedAccumulator_ = 0;
+    state_ = PlayState::Playing;
+    physics_.gravity = settings_.gravity;
+    physics_.SetCollisionMatrix(settings_.collisionMatrix);
+    fixedDeltaTime = settings_.fixedTimestep;
+    physics_.Initialize(scene_);
+    animation_.BeginPlay(scene_);   // before scripts: Awake/Start may already drive animators
+    ui_.Reset();
+    for (ParticleSystem* ps : scene_.FindAll<ParticleSystem>()) {
+        ps->particles.clear();
+        ps->playing = false;
+        if (ps->playOnAwake) ps->Play();
+    }
+    if (scripts_.Ready()) scripts_.BeginPlay(scene_);
+    audio_.BeginPlay(scene_);
+    return true;
+}
+
+void Engine::ExitPlay() {
+    if (state_ == PlayState::Edit) return;
+    if (scripts_.Ready()) scripts_.EndPlay(scene_);
+    audio_.EndPlay();
+    animation_.EndPlay();
+    physics_.Shutdown();
+    state_ = PlayState::Edit;
+    stepRequested_ = false;
+    pendingSceneLoad_.clear();
+    if (!playSnapshot_.is_null()) {
+        std::string keepName = scene_.name;
+        SceneSerializer::Load(scene_, playSnapshot_);
+        scene_.path = snapshotScenePath_;
+        playSnapshot_ = Json();
+    }
+    timeScale = 1.0f;
+    debugLines_.clear();
+    if (prefsLoaded_ && prefsDirty_) SavePrefs();
+    cursorVisible = 1;
+    cursorLock = 0;
+}
+
+void Engine::SetPaused(bool paused) {
+    if (state_ == PlayState::Edit) return;
+    state_ = paused ? PlayState::Paused : PlayState::Playing;
+}
+
+void Engine::Tick(float realDt) {
+    bool run = state_ == PlayState::Playing;
+    if (state_ == PlayState::Paused && stepRequested_) {
+        run = true;
+        realDt = fixedDeltaTime;
+        stepRequested_ = false;
+    }
+    if (!run) return;
+
+    float dt = std::min(realDt, 0.1f) * timeScale;
+    deltaTime = dt;
+    time += dt;
+
+    // Debug lines live for their requested duration (zero = one frame).
+    for (auto it = debugLines_.begin(); it != debugLines_.end();) {
+        it->remaining -= realDt;
+        if (it->remaining <= 0) it = debugLines_.erase(it);
+        else ++it;
+    }
+
+    if (scripts_.Ready()) {
+        scripts_.FlushPending(scene_);
+        scripts_.Prepare(scene_);
+    }
+    // UI input: layout for the current screen size, then pointer interaction.
+    {
+        PRISM_PROFILE("UI.Input");
+        ui_.Build(scene_, screenWidth, screenHeight, uiScratch_);
+        Vec2 m = Input::MousePosition();
+        ui_.Update(scene_, {m.x - inputOrigin.x, m.y - inputOrigin.y}, Input::MouseDown(0), inputEnabled);
+        auto events = ui_.TakeEvents();
+        if (!events.empty() && scripts_.Ready()) scripts_.DispatchUIEvents(events);
+    }
+    fixedAccumulator_ += dt;
+    int steps = 0;
+    while (fixedAccumulator_ >= fixedDeltaTime && steps < 8) {
+        if (scripts_.Ready()) {
+            PRISM_PROFILE("Scripts.FixedUpdate");
+            scripts_.FixedUpdate(scene_);
+        }
+        if (physics_.Active()) {
+            PRISM_PROFILE("Physics");
+            physicsEvents_.clear();
+            physics_.Step(scene_, fixedDeltaTime, physicsEvents_);
+            if (scripts_.Ready() && !physicsEvents_.empty()) scripts_.DispatchPhysicsEvents(scene_, physicsEvents_);
+        }
+        fixedAccumulator_ -= fixedDeltaTime;
+        ++steps;
+    }
+    if (steps == 8) fixedAccumulator_ = 0;
+    if (scripts_.Ready()) {
+        PRISM_PROFILE("Scripts.Update");
+        scripts_.Update(scene_);
+    }
+    {
+        PRISM_PROFILE("Animation");
+        animation_.Update(scene_, dt);
+    }
+    {
+        PRISM_PROFILE("Particles");
+        for (ParticleSystem* ps : scene_.FindAll<ParticleSystem>())
+            if (ps->enabled && ps->gameObject->ActiveInHierarchy()) ps->Simulate(dt, physics_.gravity);
+    }
+    if (scripts_.Ready()) {
+        PRISM_PROFILE("Scripts.LateUpdate");
+        scripts_.LateUpdate(scene_);
+        scripts_.FlushPending(scene_);
+    }
+    scene_.FlushDestroyed();
+    {
+        PRISM_PROFILE("Audio");
+        audio_.Update(scene_);
+    }
+    ++frameCount;
+    ProcessPendingSceneLoad();
+}
+
+void Engine::ProcessPendingSceneLoad() {
+    if (pendingSceneLoad_.empty()) return;
+    std::string path = pendingSceneLoad_;
+    pendingSceneLoad_.clear();
+    if (state_ == PlayState::Edit) return;
+    if (scripts_.Ready()) scripts_.EndPlay(scene_);
+    audio_.EndPlay();
+    animation_.EndPlay();
+    physics_.Shutdown();
+    OpenScene(path);  // keeps the original edit snapshot so Stop returns to the edited scene
+    physics_.Initialize(scene_);
+    animation_.BeginPlay(scene_);
+    if (scripts_.Ready()) scripts_.BeginPlay(scene_);
+    audio_.BeginPlay(scene_);
+}
+
+Camera* FindMainCamera(Scene& scene) {
+    Camera* best = nullptr;
+    bool bestTagged = false;
+    for (GameObject* go : scene.Objects()) {
+        auto* cam = go->GetComponent<Camera>();
+        if (!cam || !cam->enabled || !go->ActiveInHierarchy()) continue;
+        bool tagged = go->tag == "MainCamera";
+        if (!best || (tagged && !bestTagged) || (tagged == bestTagged && cam->depth > best->depth)) {
+            best = cam;
+            bestTagged = tagged;
+        }
+    }
+    return best;
+}
+
+// ------------------------------ scaffolding ---------------------------------
+namespace {
+const char* kSpinnerCs =
+    "using PrismEngine;\n\n"
+    "// Rotates the object continuously. Fields appear in the Inspector.\n"
+    "public class Spinner : MonoBehaviour\n"
+    "{\n"
+    "    public Vector3 degreesPerSecond = new Vector3(0f, 45f, 0f);\n\n"
+    "    void Update()\n"
+    "    {\n"
+    "        transform.Rotate(degreesPerSecond * Time.deltaTime);\n"
+    "    }\n"
+    "}\n";
+
+const char* kBobbingCs =
+    "using PrismEngine;\n\n"
+    "// Moves the object up and down on a sine wave.\n"
+    "public class Bobbing : MonoBehaviour\n"
+    "{\n"
+    "    [Range(0f, 3f)] public float amplitude = 0.5f;\n"
+    "    public float speed = 2f;\n\n"
+    "    Vector3 start;\n\n"
+    "    void Start()\n"
+    "    {\n"
+    "        start = transform.position;\n"
+    "        Debug.Log($\"{gameObject.name} bobbing from {start}\");\n"
+    "    }\n\n"
+    "    void Update()\n"
+    "    {\n"
+    "        transform.position = start + Vector3.up * (Mathf.Sin(Time.time * speed) * amplitude);\n"
+    "    }\n"
+    "}\n";
+
+const char* kLauncherCs =
+    "using PrismEngine;\n\n"
+    "// Press Space or click to shoot a ball from the camera.\n"
+    "public class Launcher : MonoBehaviour\n"
+    "{\n"
+    "    public float force = 14f;\n"
+    "    public float ballSize = 0.5f;\n\n"
+    "    void Update()\n"
+    "    {\n"
+    "        if (!Input.GetKeyDown(KeyCode.Space) && !Input.GetMouseButtonDown(0)) return;\n\n"
+    "        GameObject ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);\n"
+    "        ball.name = \"Ball\";\n"
+    "        ball.transform.position = transform.position + transform.forward * 1.5f;\n"
+    "        ball.transform.localScale = Vector3.one * ballSize;\n"
+    "        Rigidbody rb = ball.AddComponent<Rigidbody>();\n"
+    "        rb.mass = 2f;\n"
+    "        rb.AddForce(transform.forward * force, ForceMode.Impulse);\n"
+    "        Destroy(ball, 8f);\n"
+    "    }\n"
+    "}\n";
+
+const char* kFlyCameraCs =
+    "using PrismEngine;\n\n"
+    "// WASD + mouse look while the right mouse button is held.\n"
+    "public class FlyCamera : MonoBehaviour\n"
+    "{\n"
+    "    public float moveSpeed = 5f;\n"
+    "    public float lookSensitivity = 0.15f;\n\n"
+    "    float yaw, pitch;\n\n"
+    "    void Start()\n"
+    "    {\n"
+    "        Vector3 e = transform.eulerAngles;\n"
+    "        pitch = e.x;\n"
+    "        yaw = e.y;\n"
+    "    }\n\n"
+    "    void Update()\n"
+    "    {\n"
+    "        if (Input.GetMouseButton(1))\n"
+    "        {\n"
+    "            yaw += Input.GetAxis(\"Mouse X\") * lookSensitivity * 10f;\n"
+    "            pitch -= Input.GetAxis(\"Mouse Y\") * lookSensitivity * 10f;\n"
+    "            pitch = Mathf.Clamp(pitch, -89f, 89f);\n"
+    "            transform.eulerAngles = new Vector3(pitch, yaw, 0f);\n"
+    "        }\n"
+    "        Vector3 move = transform.right * Input.GetAxisRaw(\"Horizontal\") + transform.forward * Input.GetAxisRaw(\"Vertical\");\n"
+    "        if (Input.GetKey(KeyCode.E)) move += Vector3.up;\n"
+    "        if (Input.GetKey(KeyCode.Q)) move -= Vector3.up;\n"
+    "        transform.position += move * (moveSpeed * Time.deltaTime);\n"
+    "    }\n"
+    "}\n";
+}  // namespace
+
+bool IsProjectDirectory(const fs::path& root) {
+    std::error_code ec;
+    return fs::exists(root / "ProjectSettings" / "ProjectSettings.json", ec) && fs::exists(root / "Assets", ec);
+}
+
+bool CreateProjectOnDisk(const fs::path& root, const std::string& name) {
+    std::error_code ec;
+    fs::create_directories(root / "Assets" / "Scenes", ec);
+    fs::create_directories(root / "Assets" / "Scripts", ec);
+    fs::create_directories(root / "Assets" / "Materials", ec);
+    fs::create_directories(root / "ProjectSettings", ec);
+    fs::create_directories(root / "Packages", ec);
+    if (ec) return false;
+
+    ProjectSettings ps;
+    ps.productName = name;
+    if (!WriteTextFile(root / "ProjectSettings" / "ProjectSettings.json", ps.ToJson().dump(2) + "\n")) return false;
+    WriteTextFile(root / "Packages" / "manifest.json", "{\n  \"dependencies\": {}\n}\n");
+    WriteTextFile(root / ".gitignore", "/Library/\n/Logs/\n/Temp/\n/UserSettings/\n/Build/\n*.sln\n*.slnx\n*.csproj\n");
+    WriteTextFile(root / "Assets" / "Scripts" / "Spinner.cs", kSpinnerCs);
+    WriteTextFile(root / "Assets" / "Scripts" / "Bobbing.cs", kBobbingCs);
+    WriteTextFile(root / "Assets" / "Scripts" / "FlyCamera.cs", kFlyCameraCs);
+
+    // Default scene with scripts attached.
+    RegisterBuiltinComponents();
+    Scene scene;
+    scene.name = "Main";
+    {
+        GameObject* cam = scene.Create("Main Camera");
+        cam->tag = "MainCamera";
+        cam->transform->localPosition = {0, 2.5f, -7};
+        cam->transform->localRotation = Quat::Euler({15, 0, 0});
+        cam->AddComponent("Camera");
+        auto* fly = static_cast<ScriptComponent*>(cam->AddComponent("Script"));
+        fly->scriptType = "FlyCamera";
+
+        GameObject* sun = scene.Create("Directional Light");
+        sun->transform->localRotation = Quat::Euler({50, -30, 0});
+        sun->AddComponent("Light");
+
+        GameObject* ground = scene.Create("Ground");
+        ground->transform->localScale = {2, 1, 2};
+        auto* gmr = static_cast<MeshRenderer*>(ground->AddComponent("MeshRenderer"));
+        gmr->mesh = "builtin:Plane";
+        gmr->material = "builtin:Checker";
+
+        GameObject* cube = scene.Create("Cube");
+        cube->transform->localPosition = {-2, 0.5f, 0};
+        static_cast<MeshRenderer*>(cube->AddComponent("MeshRenderer"))->material = "builtin:Red";
+        static_cast<ScriptComponent*>(cube->AddComponent("Script"))->scriptType = "Spinner";
+
+        GameObject* sphere = scene.Create("Sphere");
+        sphere->transform->localPosition = {0, 0.5f, 0};
+        auto* smr = static_cast<MeshRenderer*>(sphere->AddComponent("MeshRenderer"));
+        smr->mesh = "builtin:Sphere";
+        smr->material = "builtin:Blue";
+        static_cast<ScriptComponent*>(sphere->AddComponent("Script"))->scriptType = "Bobbing";
+
+        GameObject* capsule = scene.Create("Capsule");
+        capsule->transform->localPosition = {2, 1.0f, 0};
+        auto* cmr = static_cast<MeshRenderer*>(capsule->AddComponent("MeshRenderer"));
+        cmr->mesh = "builtin:Capsule";
+        cmr->material = "builtin:Green";
+    }
+    Json doc = SceneSerializer::Save(scene);
+    if (!WriteTextFile(root / "Assets" / "Scenes" / "Main.scene", doc.dump(2) + "\n")) return false;
+
+    // A second scene that demonstrates rigid bodies, colliders and a script that shoots balls.
+    WriteTextFile(root / "Assets" / "Scripts" / "Launcher.cs", kLauncherCs);
+    Scene phys;
+    phys.name = "Physics";
+    {
+        GameObject* cam = phys.Create("Main Camera");
+        cam->tag = "MainCamera";
+        cam->transform->localPosition = {0, 3.5f, -11};
+        cam->transform->localRotation = Quat::Euler({10, 0, 0});
+        cam->AddComponent("Camera");
+        static_cast<ScriptComponent*>(cam->AddComponent("Script"))->scriptType = "Launcher";
+
+        GameObject* sun = phys.Create("Directional Light");
+        sun->transform->localRotation = Quat::Euler({50, -30, 0});
+        sun->AddComponent("Light");
+
+        GameObject* ground = phys.Create("Ground");
+        ground->transform->localScale = {3, 1, 3};
+        auto* gmr = static_cast<MeshRenderer*>(ground->AddComponent("MeshRenderer"));
+        gmr->mesh = "builtin:Plane";
+        gmr->material = "builtin:Checker";
+        auto* gc = static_cast<BoxCollider*>(ground->AddComponent("BoxCollider"));
+        gc->size = {10, 0.2f, 10};
+        gc->center = {0, -0.1f, 0};
+
+        const char* mats[] = {"builtin:Red", "builtin:Blue", "builtin:Green", "builtin:Yellow"};
+        int n = 0;
+        for (int y = 0; y < 5; ++y)
+            for (int x = 0; x < 4; ++x) {
+                GameObject* c = phys.Create("Crate " + std::to_string(++n));
+                c->transform->localPosition = {-1.5f + x * 1.0f, 0.5f + y * 1.0f, 3.0f};
+                auto* mr = static_cast<MeshRenderer*>(c->AddComponent("MeshRenderer"));
+                mr->material = mats[(x + y) % 4];
+                c->AddComponent("BoxCollider");
+                auto* rb = static_cast<Rigidbody*>(c->AddComponent("Rigidbody"));
+                rb->mass = 1.0f;
+            }
+        for (int i = 0; i < 3; ++i) {
+            GameObject* s = phys.Create("Ball " + std::to_string(i + 1));
+            s->transform->localPosition = {-2.5f + i * 2.5f, 6.0f + i, -1.0f};
+            auto* mr = static_cast<MeshRenderer*>(s->AddComponent("MeshRenderer"));
+            mr->mesh = "builtin:Sphere";
+            mr->material = "builtin:Yellow";
+            auto* sc = static_cast<SphereCollider*>(s->AddComponent("SphereCollider"));
+            sc->bounciness = 0.6f;
+            s->AddComponent("Rigidbody");
+        }
+    }
+    return WriteTextFile(root / "Assets" / "Scenes" / "Physics.scene", SceneSerializer::Save(phys).dump(2) + "\n");
+}
+
+}  // namespace prism

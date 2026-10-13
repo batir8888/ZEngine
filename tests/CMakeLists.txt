@@ -1,0 +1,35 @@
+add_executable(prism_smoke smoke_core.cpp)
+target_link_libraries(prism_smoke PRIVATE prism_core)
+
+add_executable(prism_anim_smoke smoke_animation.cpp)
+target_link_libraries(prism_anim_smoke PRIVATE prism_core)
+
+add_executable(prism_prefab_smoke smoke_prefab.cpp)
+target_link_libraries(prism_prefab_smoke PRIVATE prism_core)
+
+add_executable(prism_physics_smoke smoke_physics.cpp)
+target_link_libraries(prism_physics_smoke PRIVATE prism_core)
+
+add_executable(prism_model_smoke smoke_model.cpp)
+target_link_libraries(prism_model_smoke PRIVATE prism_core)
+
+add_executable(prism_particles_smoke smoke_particles.cpp)
+target_link_libraries(prism_particles_smoke PRIVATE prism_core)
+
+add_executable(prism_ui_smoke smoke_ui.cpp)
+target_link_libraries(prism_ui_smoke PRIVATE prism_core)
+
+add_executable(prism_script_smoke smoke_scripting.cpp)
+target_link_libraries(prism_script_smoke PRIVATE prism_core)
+add_dependencies(prism_script_smoke prism_managed)
+
+# Run with: ctest --test-dir build/<config>
+enable_testing()
+add_test(NAME core COMMAND prism_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME animation COMMAND prism_anim_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME prefab COMMAND prism_prefab_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME physics COMMAND prism_physics_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME model COMMAND prism_model_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME particles COMMAND prism_particles_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME ui COMMAND prism_ui_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME scripting COMMAND prism_script_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

@@ -1,0 +1,337 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using PrismEngine.Interop;
+
+namespace PrismEngine
+{
+    // ------------------------------------------------------------------ attributes
+    [AttributeUsage(AttributeTargets.Field | AttributeTargets.Property)]
+    public sealed class SerializeFieldAttribute : Attribute { }
+
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class HideInInspectorAttribute : Attribute { }
+
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class RangeAttribute : Attribute
+    {
+        public readonly float min, max;
+        public RangeAttribute(float min, float max) { this.min = min; this.max = max; }
+    }
+
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class HeaderAttribute : Attribute
+    {
+        public readonly string header;
+        public HeaderAttribute(string header) { this.header = header; }
+    }
+
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class TooltipAttribute : Attribute
+    {
+        public readonly string tooltip;
+        public TooltipAttribute(string tooltip) { this.tooltip = tooltip; }
+    }
+
+    // Extra vertical space before the field in the Inspector.
+    [AttributeUsage(AttributeTargets.Field, AllowMultiple = true)]
+    public sealed class SpaceAttribute : Attribute
+    {
+        public readonly float height;
+        public SpaceAttribute() { height = 8f; }
+        public SpaceAttribute(float height) { this.height = height; }
+    }
+
+    // Clamps an int/float field to a minimum value in the Inspector.
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class MinAttribute : Attribute
+    {
+        public readonly float min;
+        public MinAttribute(float min) { this.min = min; }
+    }
+
+    // Multi-line text box for a string field.
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class MultilineAttribute : Attribute
+    {
+        public readonly int lines;
+        public MultilineAttribute() { lines = 3; }
+        public MultilineAttribute(int lines) { this.lines = lines; }
+    }
+
+    // Resizable text area for a string field.
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class TextAreaAttribute : Attribute
+    {
+        public readonly int minLines, maxLines;
+        public TextAreaAttribute() { minLines = 3; maxLines = 3; }
+        public TextAreaAttribute(int minLines, int maxLines) { this.minLines = minLines; this.maxLines = maxLines; }
+    }
+
+    [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
+    public sealed class RequireComponentAttribute : Attribute
+    {
+        public readonly Type[] types;
+        public RequireComponentAttribute(params Type[] types) { this.types = types; }
+    }
+
+    [AttributeUsage(AttributeTargets.Class)]
+    public sealed class DisallowMultipleComponentAttribute : Attribute { }
+
+    // ------------------------------------------------------------------ Time
+    public static unsafe class Time
+    {
+        public static float time => Native.Api.TimeTime();
+        public static float deltaTime => Native.Api.TimeDeltaTime();
+        public static float fixedDeltaTime => Native.Api.TimeFixedDeltaTime();
+        public static int frameCount => Native.Api.TimeFrameCount();
+        public static float timeScale
+        {
+            get => Native.Api.TimeGetScale();
+            set => Native.Api.TimeSetScale(value);
+        }
+    }
+
+    // ------------------------------------------------------------------ Debug
+    public static unsafe class Debug
+    {
+        static void Write(int level, string msg)
+        {
+            fixed (byte* p = Native.Utf8(msg)) Native.Api.Log(level, p);
+        }
+
+        public static void Log(object? message) => Write(0, message?.ToString() ?? "null");
+        public static void LogWarning(object? message) => Write(1, message?.ToString() ?? "null");
+        public static void LogError(object? message) => Write(2, message?.ToString() ?? "null");
+        public static void LogException(Exception e) => Write(2, e.ToString());
+        public static void Assert(bool condition, string? message = null)
+        {
+            if (!condition) Write(2, "Assertion failed" + (message != null ? ": " + message : ""));
+        }
+
+        // Lines are drawn in the editor's Scene and Game views for `duration` seconds (0 = one frame).
+        public static void DrawLine(Vector3 start, Vector3 end, Color? color = null, float duration = 0f)
+        {
+            Color c = color ?? Color.white;
+            float* a = stackalloc float[3] { start.x, start.y, start.z };
+            float* b = stackalloc float[3] { end.x, end.y, end.z };
+            float* col = stackalloc float[4] { c.r, c.g, c.b, c.a };
+            Native.Api.DebugDrawLine(a, b, col, duration);
+        }
+
+        public static void DrawRay(Vector3 start, Vector3 dir, Color? color = null, float duration = 0f)
+            => DrawLine(start, start + dir, color, duration);
+    }
+
+    // ------------------------------------------------------------------ Application
+    public static unsafe class Application
+    {
+        public static bool isPlaying => true;
+        public static void Quit() => Native.Api.Quit();
+
+        // Frame cap (<= 0 = uncapped; vertical sync may still limit the rate).
+        public static int targetFrameRate
+        {
+            get => (int)Native.ServiceFloat("app.getTargetFrameRate", "", -1f);
+            set => Native.Service("app.setTargetFrameRate", "", "", value);
+        }
+
+        public static string dataPath => Native.ServiceString("app.dataPath");
+        public static string persistentDataPath => Native.ServiceString("app.persistentDataPath");
+        public static string productName => Native.ServiceString("app.productName");
+        public static string companyName => Native.ServiceString("app.companyName");
+        public static string version => Native.ServiceString("app.version");
+    }
+
+    public static class QualitySettings
+    {
+        // 0 = off, anything else = vertical sync on.
+        public static int vSyncCount
+        {
+            get => (int)Native.ServiceFloat("app.getVSync", "", 1f);
+            set => Native.Service("app.setVSync", "", "", value);
+        }
+    }
+
+    public static unsafe class Screen
+    {
+        public static int width { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[0]; } }
+        public static int height { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[1]; } }
+
+        // Takes effect in standalone players (the editor's Game view ignores it).
+        public static bool fullScreen
+        {
+            set => Native.Service("screen.setFullscreen", "", "", value ? 1f : 0f);
+        }
+        public static void SetResolution(int width, int height, bool fullscreen)
+            => Native.Service("screen.setResolution", height.ToString(), fullscreen ? "1" : "0", width);
+    }
+
+    public enum CursorLockMode { None = 0, Locked = 1, Confined = 2 }
+
+    public static class Cursor
+    {
+        public static bool visible
+        {
+            get => Native.ServiceFloat("cursor.getVisible", "", 1f) != 0f;
+            set => Native.Service("cursor.setVisible", "", "", value ? 1f : 0f);
+        }
+        public static CursorLockMode lockState
+        {
+            get => (CursorLockMode)(int)Native.ServiceFloat("cursor.getLock");
+            set => Native.Service("cursor.setLock", "", "", (float)(int)value);
+        }
+    }
+
+    // Key/value storage that survives between runs (stored per company/product in the user's profile).
+    public static class PlayerPrefs
+    {
+        public static bool HasKey(string key) => Native.ServiceFloat("prefs.has", key) != 0f;
+        public static float GetFloat(string key, float defaultValue = 0f) => Native.ServiceFloat("prefs.getFloat", key, defaultValue);
+        public static int GetInt(string key, int defaultValue = 0) => (int)Native.ServiceFloat("prefs.getFloat", key, defaultValue);
+        public static string GetString(string key, string defaultValue = "") => Native.ServiceString("prefs.getString", key, defaultValue);
+        public static void SetFloat(string key, float value) => Native.Service("prefs.setFloat", key, "", value);
+        public static void SetInt(string key, int value) => Native.Service("prefs.setFloat", key, "", value);
+        public static void SetString(string key, string value) => Native.Service("prefs.setString", key, value);
+        public static void DeleteKey(string key) => Native.Service("prefs.delete", key);
+        public static void DeleteAll() => Native.Service("prefs.deleteAll");
+        public static void Save() => Native.Service("prefs.save");
+    }
+
+    public static unsafe class SceneManager
+    {
+        // Accepts a project-relative path or a bare scene name located in Assets/Scenes.
+        public static void LoadScene(string nameOrPath)
+        {
+            string p = nameOrPath;
+            if (!p.Contains('/')) p = "Assets/Scenes/" + p;
+            if (!p.EndsWith(".scene", StringComparison.OrdinalIgnoreCase)) p += ".scene";
+            fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
+        }
+    }
+
+    // ------------------------------------------------------------------ Random
+    public static class Random
+    {
+        static System.Random s_rng = new();
+        public static void InitState(int seed) => s_rng = new System.Random(seed);
+        public static float value => (float)s_rng.NextDouble();
+        public static float Range(float min, float max) => min + (max - min) * (float)s_rng.NextDouble();
+        public static int Range(int minInclusive, int maxExclusive) => s_rng.Next(minInclusive, maxExclusive);
+        public static Vector3 insideUnitSphere
+        {
+            get
+            {
+                while (true)
+                {
+                    var v = new Vector3(Range(-1f, 1f), Range(-1f, 1f), Range(-1f, 1f));
+                    if (v.sqrMagnitude <= 1f) return v;
+                }
+            }
+        }
+        public static Vector3 onUnitSphere => insideUnitSphere.normalized;
+    }
+
+    // ------------------------------------------------------------------ Input
+    // Values are Win32 virtual-key codes.
+    public enum KeyCode
+    {
+        None = 0, Backspace = 8, Tab = 9, Return = 13, Escape = 27, Space = 32,
+        PageUp = 33, PageDown = 34, End = 35, Home = 36,
+        LeftArrow = 37, UpArrow = 38, RightArrow = 39, DownArrow = 40,
+        Insert = 45, Delete = 46,
+        Alpha0 = 48, Alpha1, Alpha2, Alpha3, Alpha4, Alpha5, Alpha6, Alpha7, Alpha8, Alpha9,
+        A = 65, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+        Keypad0 = 96, Keypad1, Keypad2, Keypad3, Keypad4, Keypad5, Keypad6, Keypad7, Keypad8, Keypad9,
+        F1 = 112, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+        LeftShift = 16, RightShift = 16, LeftControl = 17, RightControl = 17, LeftAlt = 18, RightAlt = 18,
+        // Gamepad: A, B, X, Y, LB, RB, Back, Start, left stick, right stick, d-pad up/down/left/right.
+        JoystickButton0 = 330, JoystickButton1, JoystickButton2, JoystickButton3, JoystickButton4, JoystickButton5,
+        JoystickButton6, JoystickButton7, JoystickButton8, JoystickButton9, JoystickButton10, JoystickButton11,
+        JoystickButton12, JoystickButton13,
+    }
+
+    public enum GamepadButton { A = 0, B, X, Y, LeftShoulder, RightShoulder, Back, Start, LeftStick, RightStick, DPadUp, DPadDown, DPadLeft, DPadRight }
+
+    // First connected XInput controller.
+    public static unsafe class Gamepad
+    {
+        public static bool isConnected => Native.Api.GamepadConnected() != 0;
+        public static Vector2 leftStick => new(Native.Api.GamepadAxis(0), Native.Api.GamepadAxis(1));
+        public static Vector2 rightStick => new(Native.Api.GamepadAxis(2), Native.Api.GamepadAxis(3));
+        public static float leftTrigger => Native.Api.GamepadAxis(4);
+        public static float rightTrigger => Native.Api.GamepadAxis(5);
+        public static bool GetButton(GamepadButton b) => Native.Api.GamepadButton((int)b) != 0;
+    }
+
+    public static unsafe class Input
+    {
+        static int s_axisFrame = -1;
+        static float s_horizontal, s_vertical;
+
+        public static bool GetKey(KeyCode key) => Native.Api.InputKeyDown((int)key) != 0;
+        public static bool GetKeyDown(KeyCode key) => Native.Api.InputKeyPressed((int)key) != 0;
+        public static bool GetKeyUp(KeyCode key) => Native.Api.InputKeyReleased((int)key) != 0;
+        public static bool GetMouseButton(int button) => Native.Api.InputMouseDown(button) != 0;
+        public static bool GetMouseButtonDown(int button) => Native.Api.InputMousePressed(button) != 0;
+        public static bool GetMouseButtonUp(int button) => Native.Api.InputMouseReleased(button) != 0;
+
+        // Bottom-left origin, in pixels.
+        public static Vector3 mousePosition
+        {
+            get { float* v = stackalloc float[2]; Native.Api.InputMousePosition(v); return new Vector3(v[0], v[1], 0f); }
+        }
+
+        public static Vector2 mouseScrollDelta => new(0f, Native.Api.InputMouseWheel());
+
+        static float Raw(string axis)
+        {
+            switch (axis)
+            {
+                case "Horizontal":
+                {
+                    float k = (GetKey(KeyCode.D) || GetKey(KeyCode.RightArrow) ? 1f : 0f) - (GetKey(KeyCode.A) || GetKey(KeyCode.LeftArrow) ? 1f : 0f);
+                    return k != 0f ? k : Native.Api.GamepadAxis(0);
+                }
+                case "Vertical":
+                {
+                    float k = (GetKey(KeyCode.W) || GetKey(KeyCode.UpArrow) ? 1f : 0f) - (GetKey(KeyCode.S) || GetKey(KeyCode.DownArrow) ? 1f : 0f);
+                    return k != 0f ? k : Native.Api.GamepadAxis(1);
+                }
+                case "Look X": return Native.Api.GamepadAxis(2);
+                case "Look Y": return Native.Api.GamepadAxis(3);
+                case "Mouse X":
+                    { float* d = stackalloc float[2]; Native.Api.InputMouseDelta(d); return d[0]; }
+                case "Mouse Y":
+                    { float* d = stackalloc float[2]; Native.Api.InputMouseDelta(d); return d[1]; }
+                case "Mouse ScrollWheel":
+                    return Native.Api.InputMouseWheel();
+                case "Jump":
+                    return GetKey(KeyCode.Space) || GetKey(KeyCode.JoystickButton0) ? 1f : 0f;
+                case "Fire1":
+                    return GetMouseButton(0) || GetKey(KeyCode.JoystickButton2) ? 1f : 0f;
+                default:
+                    return 0f;
+            }
+        }
+
+        public static float GetAxisRaw(string axisName) => Raw(axisName);
+
+        public static float GetAxis(string axisName)
+        {
+            if (axisName == "Horizontal" || axisName == "Vertical")
+            {
+                int frame = Time.frameCount;
+                if (frame != s_axisFrame)
+                {
+                    s_axisFrame = frame;
+                    float dt = Time.deltaTime;
+                    s_horizontal = Mathf.MoveTowards(s_horizontal, Raw("Horizontal"), 8f * dt);
+                    s_vertical = Mathf.MoveTowards(s_vertical, Raw("Vertical"), 8f * dt);
+                }
+                return axisName == "Horizontal" ? s_horizontal : s_vertical;
+            }
+            return Raw(axisName);
+        }
+    }
+}

@@ -1,0 +1,268 @@
+#include "prism/Scene.h"
+
+namespace prism {
+
+// ------------------------- ComponentRegistry -------------------------------
+namespace {
+struct RegEntry {
+    ComponentFactory factory;
+    bool addable;
+};
+std::unordered_map<std::string, RegEntry>& Registry() {
+    static std::unordered_map<std::string, RegEntry> r;
+    return r;
+}
+std::vector<std::string>& RegistryOrder() {
+    static std::vector<std::string> o;
+    return o;
+}
+}  // namespace
+
+void ComponentRegistry::Register(const std::string& name, ComponentFactory factory, bool addable) {
+    auto& r = Registry();
+    if (!r.contains(name)) RegistryOrder().push_back(name);
+    r[name] = {std::move(factory), addable};
+}
+std::unique_ptr<Component> ComponentRegistry::Create(const std::string& name) {
+    auto it = Registry().find(name);
+    return it == Registry().end() ? nullptr : it->second.factory();
+}
+bool ComponentRegistry::Has(const std::string& name) { return Registry().contains(name); }
+std::vector<std::string> ComponentRegistry::AddableNames() {
+    std::vector<std::string> out;
+    for (auto& n : RegistryOrder()) if (Registry()[n].addable) out.push_back(n);
+    return out;
+}
+
+// ----------------------------- Transform -----------------------------------
+void Transform::Describe(IArchive& ar) {
+    ar.Vector(P("position"), localPosition);
+    ar.Rotation(P("rotation"), localRotation);
+    ar.Vector(P("scale"), localScale);
+    if (ar.Reading()) MarkDirty();
+}
+
+void Transform::MarkDirty() {
+    // Early-out is unsafe (children may be clean while we were dirty), so always propagate.
+    dirty_ = true;
+    for (Transform* c : children_) c->MarkDirty();
+}
+
+const Mat4& Transform::LocalToWorld() const {
+    if (dirty_) {
+        Mat4 local = LocalMatrix();
+        world_ = parent_ ? local * parent_->LocalToWorld() : local;
+        dirty_ = false;
+    }
+    return world_;
+}
+
+void Transform::SetPosition(const Vec3& p) {
+    if (parent_) localPosition = parent_->LocalToWorld().Inverse().TransformPoint(p);
+    else localPosition = p;
+    MarkDirty();
+}
+
+Quat Transform::Rotation() const {
+    return parent_ ? (parent_->Rotation() * localRotation).Normalized() : localRotation;
+}
+
+void Transform::SetRotation(const Quat& q) {
+    localRotation = parent_ ? (parent_->Rotation().Inverse() * q).Normalized() : q;
+    MarkDirty();
+}
+
+Vec3 Transform::LossyScale() const {
+    Vec3 t, s;
+    Quat q;
+    LocalToWorld().Decompose(t, q, s);
+    return s;
+}
+
+bool Transform::IsDescendantOf(const Transform* other) const {
+    for (const Transform* t = parent_; t; t = t->parent_) if (t == other) return true;
+    return false;
+}
+
+int Transform::SiblingIndex() const {
+    const auto& list = parent_ ? parent_->children_ : gameObject->scene->roots_;
+    for (size_t i = 0; i < list.size(); ++i) if (list[i] == this) return (int)i;
+    return -1;
+}
+
+void Transform::SetParent(Transform* newParent, bool keepWorld, int index) {
+    if (newParent == this || (newParent && newParent->IsDescendantOf(this))) return;  // cycle
+    Scene* scene = gameObject->scene;
+    Mat4 world = LocalToWorld();
+
+    auto& oldList = parent_ ? parent_->children_ : scene->roots_;
+    int oldIndex = -1;
+    for (size_t i = 0; i < oldList.size(); ++i) if (oldList[i] == this) { oldIndex = (int)i; oldList.erase(oldList.begin() + i); break; }
+
+    parent_ = newParent;
+    auto& list = parent_ ? parent_->children_ : scene->roots_;
+    if (index < 0 || index > (int)list.size()) index = (int)list.size();
+    (void)oldIndex;
+    list.insert(list.begin() + index, this);
+
+    if (keepWorld) {
+        Mat4 local = parent_ ? world * parent_->LocalToWorld().Inverse() : world;
+        local.Decompose(localPosition, localRotation, localScale);
+    }
+    MarkDirty();
+    scene->BumpStructure();
+}
+
+// ----------------------------- GameObject ----------------------------------
+bool GameObject::ActiveInHierarchy() const {
+    for (const GameObject* g = this; g;) {
+        if (!g->active) return false;
+        Transform* p = g->transform ? g->transform->Parent() : nullptr;
+        g = p ? p->gameObject : nullptr;
+    }
+    return true;
+}
+
+Component* GameObject::AddComponent(const std::string& typeName) {
+    if (typeName == "Transform") return transform;
+    auto c = ComponentRegistry::Create(typeName);
+    if (!c) {
+        Log::Warn("Unknown component type '{}'", typeName);
+        return nullptr;
+    }
+    return AddComponent(std::move(c));
+}
+
+Component* GameObject::AddComponent(std::unique_ptr<Component> c) {
+    Component* raw = c.get();
+    raw->gameObject = this;
+    raw->id = scene->AllocateId();
+    components_.push_back(std::move(c));
+    scene->RegisterComponent(*raw);
+    scene->BumpStructure();
+    if (scene->listener_) scene->listener_->OnComponentAdded(*raw);
+    return raw;
+}
+
+void GameObject::RemoveComponent(Component* c) {
+    if (!c || c == transform) return;
+    for (size_t i = 0; i < components_.size(); ++i) {
+        if (components_[i].get() != c) continue;
+        if (scene->listener_) scene->listener_->OnComponentRemoving(*c);
+        scene->components_.erase(c->id);
+        components_.erase(components_.begin() + i);
+        scene->BumpStructure();
+        return;
+    }
+}
+
+Component* GameObject::FindComponent(std::string_view typeName) const {
+    for (auto& c : components_) if (typeName == c->TypeName()) return c.get();
+    return nullptr;
+}
+
+// ------------------------------- Scene -------------------------------------
+Scene::Scene() = default;
+Scene::~Scene() { listener_ = nullptr; }
+
+void Scene::RegisterComponent(Component& c) { components_[c.id] = &c; }
+
+GameObject* Scene::Create(const std::string& nm, Transform* parent) {
+    GameObject* go = CreateWithId(nm, kNullId);
+    if (parent) go->transform->SetParent(parent, false);
+    return go;
+}
+
+GameObject* Scene::CreateWithId(const std::string& nm, ObjectId wanted) {
+    auto go = std::make_unique<GameObject>();
+    if (wanted != kNullId && !objects_.contains(wanted) && !components_.contains(wanted)) {
+        go->id = wanted;
+        if (wanted >= nextId_) nextId_ = wanted + 1;
+    } else {
+        go->id = AllocateId();
+    }
+    go->name = nm;
+    go->scene = this;
+    GameObject* raw = go.get();
+    objects_[raw->id] = std::move(go);
+    order_.push_back(raw);
+
+    auto t = std::make_unique<Transform>();
+    Transform* tr = t.get();
+    raw->transform = tr;
+    tr->gameObject = raw;
+    tr->id = AllocateId();
+    raw->components_.push_back(std::move(t));
+    RegisterComponent(*tr);
+
+    roots_.push_back(tr);
+    BumpStructure();
+    return raw;
+}
+
+GameObject* Scene::Find(ObjectId id) const {
+    auto it = objects_.find(id);
+    return it == objects_.end() ? nullptr : it->second.get();
+}
+
+Component* Scene::FindComponent(ObjectId id) const {
+    auto it = components_.find(id);
+    return it == components_.end() ? nullptr : it->second;
+}
+
+GameObject* Scene::FindByName(std::string_view n) const {
+    for (GameObject* go : order_) if (go->name == n && go->ActiveInHierarchy()) return go;
+    return nullptr;
+}
+
+void Scene::Destroy(GameObject* go) {
+    if (!go || go->pendingDestroy_) return;
+    go->pendingDestroy_ = true;
+    pendingDestroy_.push_back(go);
+}
+
+void Scene::DestroyImmediate(GameObject* go) {
+    if (!go) return;
+    DestroyRecursive(go);
+}
+
+void Scene::FlushDestroyed() {
+    if (pendingDestroy_.empty()) return;
+    std::vector<ObjectId> ids;
+    ids.reserve(pendingDestroy_.size());
+    for (GameObject* go : pendingDestroy_) ids.push_back(go->id);
+    pendingDestroy_.clear();
+    for (ObjectId id : ids)
+        if (GameObject* go = Find(id)) DestroyRecursive(go);
+}
+
+void Scene::DestroyRecursive(GameObject* go) {
+    // Destroy children first.
+    std::vector<Transform*> kids = go->transform->children_;
+    for (Transform* k : kids) DestroyRecursive(k->gameObject);
+
+    if (listener_) {
+        for (auto& c : go->components_) listener_->OnComponentRemoving(*c);
+        listener_->OnObjectDestroying(*go);
+    }
+    // Unlink from hierarchy.
+    Transform* tr = go->transform;
+    auto& list = tr->parent_ ? tr->parent_->children_ : roots_;
+    list.erase(std::remove(list.begin(), list.end(), tr), list.end());
+    for (auto& c : go->components_) components_.erase(c->id);
+    order_.erase(std::remove(order_.begin(), order_.end(), go), order_.end());
+    pendingDestroy_.erase(std::remove(pendingDestroy_.begin(), pendingDestroy_.end(), go), pendingDestroy_.end());
+    ObjectId id = go->id;
+    objects_.erase(id);
+    BumpStructure();
+}
+
+void Scene::Clear() {
+    std::vector<Transform*> roots = roots_;
+    for (Transform* r : roots) DestroyRecursive(r->gameObject);
+    pendingDestroy_.clear();
+    settings = SceneSettings{};
+    BumpStructure();
+}
+
+}  // namespace prism

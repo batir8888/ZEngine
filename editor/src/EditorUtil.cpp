@@ -1,0 +1,81 @@
+#include "EditorUtil.h"
+
+#include <windows.h>
+
+#include <ShlObj.h>
+#include <shellapi.h>
+
+namespace prism::editor {
+
+std::optional<fs::path> PickFolder(void* owner, const wchar_t* title) {
+    std::optional<fs::path> result;
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) return result;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(title);
+    if (SUCCEEDED(dlg->Show((HWND)owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                result = fs::path(path);
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return result;
+}
+
+void OpenWithShell(const fs::path& path) {
+    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void RevealInExplorer(const fs::path& path) {
+    std::wstring args = L"/select,\"" + path.wstring() + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+fs::path UserDataDir() {
+    PWSTR p = nullptr;
+    fs::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) {
+        dir = fs::path(p) / L"PrismEngine";
+        CoTaskMemFree(p);
+    } else {
+        dir = fs::temp_directory_path() / L"PrismEngine";
+    }
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir;
+}
+
+fs::path DefaultProjectsDir() {
+    PWSTR p = nullptr;
+    fs::path dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &p))) {
+        dir = fs::path(p) / L"Prism Projects";
+        CoTaskMemFree(p);
+    } else {
+        dir = fs::current_path() / L"Prism Projects";
+    }
+    return dir;
+}
+
+bool LaunchSelf(const std::wstring& args) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" " + args;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+}  // namespace prism::editor

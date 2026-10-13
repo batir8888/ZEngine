@@ -1,0 +1,151 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace PrismEngine.Interop
+{
+    // Bound by the native host through hostfxr (UnmanagedCallersOnly). Exchanges the two function tables.
+    public static unsafe class NativeEntry
+    {
+        const ulong ExpectedNativeApiSize = 0; // validated against sizeof at runtime
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int Initialize(void* nativeApi, void* managedApi)
+        {
+            try
+            {
+                NativeApi* native = (NativeApi*)nativeApi;
+                if (native->Size < (ulong)sizeof(NativeApi))
+                    return 0;   // native table is older than what this assembly expects
+                Native.Api = *native;
+
+                ManagedApi* m = (ManagedApi*)managedApi;
+                m->Size = (ulong)sizeof(ManagedApi);
+                m->CreateScript = &CreateScript;
+                m->ApplyFields = &ApplyFields;
+                m->Invoke = &Invoke;
+                m->DestroyScript = &DestroyScript;
+                m->GetFields = &GetFields;
+                m->LoadScripts = &LoadScripts;
+                m->UnloadScripts = &UnloadScripts;
+                m->CompileScripts = &CompileScripts;
+                m->ListScriptTypes = &ListScriptTypes;
+                m->DescribeType = &DescribeType;
+                m->Shutdown = &Shutdown;
+                m->InvokeCollision = &InvokeCollision;
+                m->InvokeEvent = &InvokeEvent;
+                return 1;
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static nint CreateScript(uint goId, uint compId, byte* typeName)
+        {
+            try { return ScriptHost.CreateScript(goId, compId, Native.FromUtf8(typeName)); }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static void ApplyFields(nint handle, byte* json)
+        {
+            try { ScriptHost.ApplyFields(handle, Native.FromUtf8(json)); }
+            catch (Exception e) { Report(e); }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int Invoke(nint handle, int message)
+        {
+            try { return ScriptHost.Invoke(handle, message); }
+            catch (Exception e) { Report(e); return 1; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static void DestroyScript(nint handle)
+        {
+            try { ScriptHost.DestroyScript(handle); }
+            catch (Exception e) { Report(e); }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int GetFields(nint handle, byte* buf, int cap)
+        {
+            try { return Native.WriteUtf8(ScriptHost.GetFieldsJson(handle), buf, cap); }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int LoadScripts(byte* path)
+        {
+            try { return ScriptHost.Load(Native.FromUtf8(path)); }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static void UnloadScripts()
+        {
+            try { ScriptHost.Unload(); }
+            catch (Exception e) { Report(e); }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int CompileScripts(byte* sourceDir, byte* outDll, byte* diag, int diagCap)
+        {
+            try
+            {
+                bool ok = ScriptCompiler.Compile(Native.FromUtf8(sourceDir), Native.FromUtf8(outDll), out string diagnostics);
+                Native.WriteUtf8(diagnostics, diag, diagCap);
+                return ok ? 1 : 0;
+            }
+            catch (Exception e)
+            {
+                Native.WriteUtf8("compiler crashed: " + e, diag, diagCap);
+                return 0;
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int ListScriptTypes(byte* buf, int cap)
+        {
+            try { return Native.WriteUtf8(ScriptHost.ListTypesJson(), buf, cap); }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int DescribeType(byte* typeName, byte* buf, int cap)
+        {
+            try { return Native.WriteUtf8(ScriptHost.DescribeJson(Native.FromUtf8(typeName)), buf, cap); }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static void Shutdown()
+        {
+            try { ScriptHost.Unload(); }
+            catch (Exception) { }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int InvokeCollision(nint handle, int kind, uint otherGo, float* data)
+        {
+            try { return ScriptHost.InvokeCollision(handle, kind, otherGo, data); }
+            catch (Exception e) { Report(e); return 1; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int InvokeEvent(uint comp, int kind, float value)
+        {
+            try { UI.UIEvents.Dispatch(comp, kind, value); return 1; }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        static void Report(Exception e)
+        {
+            try { Debug.LogError("Managed exception: " + e); } catch (Exception) { }
+        }
+    }
+}

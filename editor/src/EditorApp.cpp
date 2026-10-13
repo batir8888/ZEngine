@@ -1,0 +1,1484 @@
+#include "EditorApp.h"
+
+#include <windows.h>
+
+#include <imgui_impl_dx11.h>
+#include <imgui_impl_win32.h>
+#include <imgui_internal.h>
+
+#include "EditorUtil.h"
+#include "ScriptIde.h"
+#include "prism/ScriptSolution.h"
+#include "prism/ImageIO.h"
+#include "prism/Profiler.h"
+#include "prism/SceneSerializer.h"
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace prism::editor {
+
+// ------------------------------- UndoStack ---------------------------------
+void UndoStack::Reset(const Json& state) {
+    undo_.clear();
+    redo_.clear();
+    undoLabels_.clear();
+    redoLabels_.clear();
+    current_ = state;
+}
+
+bool UndoStack::Commit(const Json& state, const std::string& label) {
+    if (state == current_) return false;
+    undo_.push_back(std::move(current_));
+    undoLabels_.push_back(label);
+    if (undo_.size() > kMaxSteps) {
+        undo_.erase(undo_.begin());
+        undoLabels_.erase(undoLabels_.begin());
+    }
+    redo_.clear();
+    redoLabels_.clear();
+    current_ = state;
+    return true;
+}
+
+const Json* UndoStack::Undo() {
+    if (undo_.empty()) return nullptr;
+    redo_.push_back(std::move(current_));
+    redoLabels_.push_back(undoLabels_.back());
+    current_ = std::move(undo_.back());
+    undo_.pop_back();
+    undoLabels_.pop_back();
+    return &current_;
+}
+
+const Json* UndoStack::Redo() {
+    if (redo_.empty()) return nullptr;
+    undo_.push_back(std::move(current_));
+    undoLabels_.push_back(redoLabels_.back());
+    current_ = std::move(redo_.back());
+    redo_.pop_back();
+    redoLabels_.pop_back();
+    return &current_;
+}
+
+// ------------------------------ lifecycle ----------------------------------
+void EditorApp::SetStatus(const std::string& s) {
+    status_ = s;
+    statusUntil_ = ImGui::GetTime() + 5.0;
+}
+
+GameObject* EditorApp::SelectedObject() {
+    return selected_ ? Engine::Get().GetScene().Find(selected_) : nullptr;
+}
+
+int EditorApp::Run(const std::vector<std::wstring>& args) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    exeDir_ = fs::path(exe).parent_path();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    fs::path projectArg;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        auto next = [&]() -> std::wstring { return i + 1 < args.size() ? args[++i] : L""; };
+        if (a == L"--project") projectArg = next();
+        else if (a == L"--screenshot") autoScreenshot_ = next();
+        else if (a == L"--frames") autoFrames_ = std::stoi(next());
+        else if (a == L"--play") autoPlay_ = true;
+        else if (a == L"--build") buildOut_ = next();
+        else if (a == L"--create-project") createProject_ = next();
+        else if (a == L"--test-script") autoScript_ = next();
+        else if (a == L"--select") autoSelect_ = Narrow(next());
+        else if (a == L"--focus") autoFocus_ = Narrow(next());
+        else if (a == L"--tool") {
+            std::wstring t = next();
+            tool_ = t == L"rotate" ? Tool::Rotate : t == L"scale" ? Tool::Scale : t == L"hand" ? Tool::Hand : Tool::Move;
+        }
+    }
+
+    Log::SetFile(UserDataDir() / "editor.log");
+
+    // Batch modes (no window, for CI):
+    //   prism_editor --create-project <dir>
+    //   prism_editor --project <dir> --build <outDir>
+    if (!buildOut_.empty() || !createProject_.empty()) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            FILE* f = nullptr;
+            freopen_s(&f, "CONOUT$", "w", stdout);
+            freopen_s(&f, "CONOUT$", "w", stderr);
+        }
+    }
+    if (!createProject_.empty()) {
+        fs::path dir = fs::absolute(createProject_);
+        if (IsProjectDirectory(dir)) { Log::Error("'{}' already contains a project", Narrow(dir.wstring())); return 1; }
+        if (!CreateProjectOnDisk(dir, Narrow(dir.filename().wstring()))) { Log::Error("Failed to create project"); return 1; }
+        Log::Info("Created project at {}", Narrow(dir.wstring()));
+        return 0;
+    }
+    if (!buildOut_.empty()) {
+        if (projectArg.empty() || !OpenProject(fs::absolute(projectArg))) {
+            Log::Error("--build requires --project <dir> pointing to a valid project");
+            return 2;
+        }
+        std::string msg;
+        bool ok = BuildPlayer(fs::absolute(buildOut_), msg);
+        Log::Write(ok ? LogLevel::Info : LogLevel::Error, msg);
+        Engine::Get().Shutdown();
+        return ok ? 0 : 1;
+    }
+
+    ephemeral_ = !autoScript_.empty() || autoFrames_ > 0;
+    if (!InitGraphics()) return 1;
+    InitImGui();
+    LoadRecent();
+
+    if (!projectArg.empty()) {
+        fs::path p = fs::absolute(projectArg);
+        if (!OpenProject(p)) Log::Error("Could not open project '{}'", Narrow(p.wstring()));
+    }
+
+    if (!autoScript_.empty()) LoadAutomation(autoScript_);
+    lastFrame_ = std::chrono::steady_clock::now();
+    MainLoop();
+
+    if (hasProject_) Engine::Get().Shutdown();
+    projectLock_.Release();
+    ShutdownImGui();
+    renderer_.Shutdown();
+    window_.Destroy();
+    CoUninitialize();
+    return 0;
+}
+
+bool EditorApp::InitGraphics() {
+    if (!window_.Create("Prism Editor", 1600, 900)) return false;
+    if (!renderer_.Init(window_.Handle(), window_.Width(), window_.Height())) return false;
+    window_.SetMessageHook([](void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
+        LRESULT r = ImGui_ImplWin32_WndProcHandler((HWND)hwnd, msg, wp, lp);
+        if (r) { result = r; return true; }
+        return false;
+    });
+    return true;
+}
+
+static void ApplyStyle() {
+    ImGuiStyle& s = ImGui::GetStyle();
+    ImGui::StyleColorsDark(&s);
+    s.WindowRounding = 3;
+    s.FrameRounding = 3;
+    s.GrabRounding = 3;
+    s.TabRounding = 3;
+    s.PopupRounding = 3;
+    s.ScrollbarRounding = 3;
+    s.WindowBorderSize = 1;
+    s.FrameBorderSize = 0;
+    s.WindowPadding = {8, 8};
+    s.FramePadding = {6, 4};
+    s.ItemSpacing = {6, 5};
+    s.IndentSpacing = 16;
+    s.DockingSeparatorSize = 2;
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_WindowBg] = {0.14f, 0.14f, 0.15f, 1};
+    c[ImGuiCol_ChildBg] = {0.12f, 0.12f, 0.13f, 1};
+    c[ImGuiCol_PopupBg] = {0.15f, 0.15f, 0.16f, 0.98f};
+    c[ImGuiCol_TitleBg] = {0.10f, 0.10f, 0.11f, 1};
+    c[ImGuiCol_TitleBgActive] = {0.10f, 0.10f, 0.11f, 1};
+    c[ImGuiCol_Tab] = {0.17f, 0.17f, 0.19f, 1};
+    c[ImGuiCol_TabHovered] = {0.30f, 0.45f, 0.70f, 1};
+    c[ImGuiCol_TabSelected] = {0.22f, 0.32f, 0.50f, 1};
+    c[ImGuiCol_TabDimmed] = {0.13f, 0.13f, 0.14f, 1};
+    c[ImGuiCol_TabDimmedSelected] = {0.18f, 0.21f, 0.28f, 1};
+    c[ImGuiCol_Header] = {0.22f, 0.32f, 0.50f, 0.65f};
+    c[ImGuiCol_HeaderHovered] = {0.28f, 0.42f, 0.66f, 0.80f};
+    c[ImGuiCol_HeaderActive] = {0.30f, 0.46f, 0.72f, 1.0f};
+    c[ImGuiCol_FrameBg] = {0.20f, 0.20f, 0.22f, 1};
+    c[ImGuiCol_FrameBgHovered] = {0.26f, 0.26f, 0.29f, 1};
+    c[ImGuiCol_FrameBgActive] = {0.30f, 0.30f, 0.34f, 1};
+    c[ImGuiCol_Button] = {0.24f, 0.25f, 0.28f, 1};
+    c[ImGuiCol_ButtonHovered] = {0.32f, 0.38f, 0.50f, 1};
+    c[ImGuiCol_ButtonActive] = {0.28f, 0.44f, 0.72f, 1};
+    c[ImGuiCol_CheckMark] = {0.45f, 0.70f, 1.0f, 1};
+    c[ImGuiCol_SliderGrab] = {0.40f, 0.60f, 0.95f, 1};
+    c[ImGuiCol_DockingPreview] = {0.30f, 0.50f, 0.90f, 0.5f};
+}
+
+void EditorApp::InitImGui() {
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+
+    iniPath_ = UserDataDir() / "editor_layout.ini";
+    iniPathUtf8_ = Narrow(iniPath_.wstring());
+    io.IniFilename = ephemeral_ ? nullptr : iniPathUtf8_.c_str();
+
+    // UI font with Cyrillic support (falls back to the built-in font).
+    const char* fonts[] = {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf"};
+    bool loaded = false;
+    for (const char* f : fonts) {
+        if (fs::exists(f)) {
+            io.Fonts->AddFontFromFileTTF(f, 17.0f, nullptr, io.Fonts->GetGlyphRangesCyrillic());
+            loaded = true;
+            break;
+        }
+    }
+    if (!loaded) io.Fonts->AddFontDefault();
+
+    ApplyStyle();
+    ImGui_ImplWin32_Init(window_.Handle());
+    ImGui_ImplDX11_Init(renderer_.Device(), renderer_.Context());
+    imguiReady_ = true;
+}
+
+void EditorApp::ShutdownImGui() {
+    if (!imguiReady_) return;
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    imguiReady_ = false;
+}
+
+bool EditorApp::OpenProject(const fs::path& root) {
+    if (!IsProjectDirectory(root)) return false;
+    // One editor per project. Retry briefly: a relaunching editor may still be releasing the lock.
+    uint32_t owner = 0;
+    bool locked = false;
+    for (int i = 0; i < 30 && !(locked = projectLock_.Acquire(root, &owner)); ++i) Sleep(100);
+    if (!locked) {
+        Log::Error("Project '{}' is already open in another editor instance (process {})", Narrow(root.wstring()), owner);
+        if (window_.Handle()) {
+            std::wstring msg = L"The project\n" + root.wstring() + L"\nis already open in another Prism Editor window.";
+            MessageBoxW(window_.Handle(), msg.c_str(), L"Project is open", MB_OK | MB_ICONINFORMATION);
+            ProjectLock::ActivateProcessWindow(owner);
+        }
+        return false;
+    }
+    projectRoot_ = root;
+    Log::SetFile(root / "Logs" / "editor.log");
+
+    Engine::Config cfg;
+    cfg.projectRoot = root;
+    cfg.managedDir = exeDir_ / "managed";
+    cfg.compileScripts = true;
+    Engine& engine = Engine::Get();
+    if (!engine.Initialize(cfg)) return false;
+    hasProject_ = true;
+    // C# project files for external IDEs (cheap: files are only rewritten when their content changes).
+    if (fs::exists(cfg.managedDir / "PrismEngine.dll")) WriteScriptSolution(root, cfg.managedDir);
+
+    // Open the start scene, or the first scene found, or build a default one.
+    std::string scenePath = engine.Settings().startScene;
+    auto& db = AssetDatabase::Get();
+    if (!db.FindByPath(scenePath)) {
+        scenePath.clear();
+        for (auto& r : db.All()) if (r.type == AssetType::Scene) { scenePath = r.path; break; }
+    }
+    if (!scenePath.empty() && engine.OpenScene(scenePath)) {
+        // ok
+    } else {
+        engine.BuildDefaultScene();
+    }
+    undo_.Reset(SceneSerializer::Save(engine.GetScene()));
+    selected_ = 0;
+    currentFolder_ = "Assets";
+
+    // Remember in recent list.
+    recentProjects_.erase(std::remove(recentProjects_.begin(), recentProjects_.end(), root), recentProjects_.end());
+    recentProjects_.insert(recentProjects_.begin(), root);
+    if (recentProjects_.size() > 10) recentProjects_.resize(10);
+    if (!ephemeral_) SaveRecent();
+    return true;
+}
+
+void EditorApp::RelaunchWithProject(const fs::path& root) {
+    if (!hasProject_ || root != projectRoot_) {
+        ProjectLock probe;
+        uint32_t owner = 0;
+        if (!probe.Acquire(root, &owner)) {   // already open elsewhere: switch to that editor instead
+            if (!ProjectLock::ActivateProcessWindow(owner))
+                Log::Warn("Project '{}' is already open in another editor instance", Narrow(root.wstring()));
+            return;
+        }
+    }
+    if (LaunchSelf(L"--project \"" + root.wstring() + L"\"")) window_.RequestClose();
+}
+
+void EditorApp::LoadRecent() {
+    recentProjects_.clear();
+    std::string text;
+    if (!ReadTextFile(UserDataDir() / "recent_projects.json", text)) return;
+    Json j = Json::parse(text, nullptr, false);
+    if (!j.is_array()) return;
+    for (auto& e : j) {
+        if (!e.is_string()) continue;
+        fs::path p = fs::path(Widen(e.get<std::string>()));
+        std::error_code ec;
+        if (fs::exists(p / "ProjectSettings", ec)) recentProjects_.push_back(p);
+    }
+}
+
+void EditorApp::SaveRecent() {
+    Json j = Json::array();
+    for (auto& p : recentProjects_) j.push_back(Narrow(p.wstring()));
+    WriteTextFile(UserDataDir() / "recent_projects.json", j.dump(2));
+}
+
+// ------------------------------- main loop ---------------------------------
+void EditorApp::MainLoop() {
+    Engine& engine = Engine::Get();
+    double lastScriptPoll = 0;
+
+    while (true) {
+        if (!window_.PumpMessages()) break;
+        if (window_.IsClosed()) {}
+        if (window_.IsMinimized()) { Sleep(30); continue; }
+        if (window_.ConsumeResize()) renderer_.ResizeBackbuffer(window_.Width(), window_.Height());
+
+        auto now = std::chrono::steady_clock::now();
+        deltaTime_ = std::min(std::chrono::duration<float>(now - lastFrame_).count(), 0.25f);
+        lastFrame_ = now;
+        fpsSmooth_ = fpsSmooth_ * 0.95f + (1.0f / std::max(deltaTime_, 1e-4f)) * 0.05f;
+
+        if (hasProject_) {
+            // Script hot reload (edit mode only).
+            double t = ImGui::GetTime();
+            if (engine.State() == PlayState::Edit && t - lastScriptPoll > 0.5) {
+                lastScriptPoll = t;
+                AssetDatabase::Get().Refresh();
+                if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
+                if (engine.ScriptSourcesChanged()) {
+                    SetStatus("Compiling scripts...");
+                    if (engine.RebuildScripts()) SetStatus("Scripts compiled");
+                    else SetStatus("Script compilation failed — see Console");
+                }
+            }
+            engine.inputEnabled = engine.State() == PlayState::Playing && gameFocused_;
+            {
+                // Cursor requests of the running game apply only while the Game view has focus.
+                bool active = engine.inputEnabled;
+                int wantVisible = active ? engine.cursorVisible : 1, wantLock = active ? engine.cursorLock : 0;
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && wantLock != 0) { engine.cursorLock = 0; engine.cursorVisible = 1; wantLock = 0; wantVisible = 1; }
+                if (wantVisible != appliedCursorVisible_ || wantLock != appliedCursorLock_) {
+                    Input::SetCursorState(window_.Handle(), wantVisible != 0, wantLock);
+                    appliedCursorVisible_ = wantVisible;
+                    appliedCursorLock_ = wantLock;
+                }
+            }
+            {
+                PRISM_PROFILE("Engine.Tick");
+                engine.Tick(deltaTime_);
+            }
+            if (engine.quitRequested) {
+                engine.quitRequested = false;
+                ExitPlay();
+            }
+        }
+
+        ImGui_ImplDX11_NewFrame();
+        if (automation_) {
+            // Deterministic frame: scripted input only, fixed time step.
+            ImGuiIO& io = ImGui::GetIO();
+            io.DisplaySize = ImVec2((float)window_.Width(), (float)window_.Height());
+            io.DeltaTime = 1.0f / 60.0f;
+            deltaTime_ = 1.0f / 60.0f;
+            RunAutomation(frameCounter_);
+        } else {
+            ImGui_ImplWin32_NewFrame();
+        }
+        ImGui::NewFrame();
+
+        if (hasProject_) {
+            UpdateAnimationPreview();
+            UpdateParticlePreview();
+            BeginDockspace();
+            DrawMenuBar();
+            DrawToolbar();
+            if (showHierarchy_) DrawHierarchy();
+            if (showInspector_) DrawInspector();
+            if (showProject_) DrawProject();
+            if (showConsole_) DrawConsole();
+            if (showScene_) DrawSceneView();
+            if (showGame_) DrawGameView();
+            if (showAnimation_) DrawAnimationWindow();
+            if (showAnimator_) DrawAnimatorWindow();
+            if (showProfiler_) DrawProfiler();
+            if (showLighting_) DrawLighting();
+            if (showSettings_) DrawProjectSettings();
+            if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
+            DrawDialogs();
+            CommitUndoIfNeeded();
+        } else {
+            DrawStartScreen();
+        }
+
+        ImGui::Render();
+        if (hasProject_) {
+            PRISM_PROFILE("Render.Views");
+            RenderViews();
+        }
+
+        const float clear[4] = {0.07f, 0.07f, 0.08f, 1.0f};
+        renderer_.BeginBackbuffer(clear);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+        ++frameCounter_;
+        bool finalFrame = autoFrames_ > 0 && frameCounter_ >= autoFrames_;
+        if ((finalFrame && !autoScreenshot_.empty()) || !pendingShot_.empty()) {
+            std::vector<uint8_t> px;
+            int w = 0, h = 0;
+            if (renderer_.ReadbackBackbuffer(px, w, h)) {
+                SavePng(pendingShot_.empty() ? autoScreenshot_ : pendingShot_, w, h, px.data());
+            }
+            pendingShot_.clear();
+        }
+        {
+            PRISM_PROFILE("Present");
+            renderer_.Present(true);
+        }
+        if (!profilerPaused_) {
+            Profiler::Get().Add("Frame", deltaTime_ * 1000.0);
+            Profiler::Get().NextFrame();
+        }
+        Input::NewFrame();
+
+        if (hasProject_ && frameCounter_ == 3) {
+            if (!autoSelect_.empty())
+                if (GameObject* go = engine.GetScene().FindByName(autoSelect_)) Select(go->id);
+            ImGui::SetWindowFocus(autoFocus_.c_str());
+        }
+        if (autoPlay_ && hasProject_ && frameCounter_ == 20) EnterPlay();
+        if (finalFrame) break;
+
+        // Closing the window with unsaved changes asks first.
+        if (window_.IsClosed() && hasProject_ && engine.SceneDirty() && !exitRequested_ && engine.State() == PlayState::Edit) {
+            window_.CancelClose();
+            dialog_ = Dialog::UnsavedChanges;
+            pendingExit_ = true;
+        }
+        if (exitRequested_ && window_.IsClosed()) break;
+    }
+}
+
+// ------------------------------ automation ----------------------------------
+void EditorApp::LoadAutomation(const fs::path& file) {
+    std::string text;
+    if (!ReadTextFile(file, text)) { Log::Error("Cannot read test script"); return; }
+    Json j = Json::parse(text, nullptr, true, true);
+    if (j.is_discarded() || !j.contains("steps")) { Log::Error("Invalid test script"); return; }
+    int frame = 5;
+    auto add = [&](int f, const std::string& op, Json arg = Json()) { autoSteps_.push_back({f, op, std::move(arg)}); };
+    for (auto& s : j["steps"]) {
+        frame += s.value("wait", 2);
+        if (s.contains("mouse")) add(frame, "mouse", s["mouse"]);
+        if (s.contains("click")) {
+            int b = s.value("button", 0);
+            add(frame, "mouse", s["click"]);
+            add(frame + 1, "down", b);
+            add(frame + 2, "up", b);
+            frame += 2;
+        }
+        if (s.contains("drag")) {
+            auto d = s["drag"];
+            int steps = s.value("steps", 12), b = s.value("button", 0);
+            add(frame, "mouse", Json::array({d[0], d[1]}));
+            add(frame + 1, "down", b);
+            for (int i = 1; i <= steps; ++i) {
+                float t = (float)i / steps;
+                float x = d[0].get<float>() + (d[2].get<float>() - d[0].get<float>()) * t;
+                float y = d[1].get<float>() + (d[3].get<float>() - d[1].get<float>()) * t;
+                add(frame + 1 + i, "mouse", Json::array({x, y}));
+            }
+            add(frame + 2 + steps, "up", b);
+            frame += 2 + steps;
+        }
+        if (s.contains("key")) {
+            add(frame, "keydown", s["key"]);
+            add(frame + 1, "keyup", s["key"]);
+            frame += 1;
+        }
+        if (s.contains("wheel")) add(frame, "wheel", s["wheel"]);
+        if (s.contains("select")) add(frame, "select", s["select"]);
+        if (s.contains("command")) add(frame, "command", s["command"]);
+        if (s.contains("screenshot")) add(frame, "screenshot", s["screenshot"]);
+        if (s.contains("quit")) add(frame, "quit");
+    }
+    automation_ = true;
+    ImGui::GetIO().AddFocusEvent(true);
+}
+
+void EditorApp::RunAutomation(int frame) {
+    ImGuiIO& io = ImGui::GetIO();
+    static const std::unordered_map<std::string, ImGuiKey> keys = {
+        {"Delete", ImGuiKey_Delete}, {"F2", ImGuiKey_F2}, {"F", ImGuiKey_F}, {"W", ImGuiKey_W}, {"E", ImGuiKey_E},
+        {"R", ImGuiKey_R}, {"Q", ImGuiKey_Q}, {"Enter", ImGuiKey_Enter}, {"Escape", ImGuiKey_Escape}};
+    for (auto& s : autoSteps_) {
+        if (s.frame != frame) continue;
+        if (s.op == "mouse") io.AddMousePosEvent(s.arg[0].get<float>(), s.arg[1].get<float>());
+        else if (s.op == "down") io.AddMouseButtonEvent(s.arg.get<int>(), true);
+        else if (s.op == "up") io.AddMouseButtonEvent(s.arg.get<int>(), false);
+        else if (s.op == "wheel") io.AddMouseWheelEvent(0, s.arg.get<float>());
+        else if (s.op == "keydown" || s.op == "keyup") {
+            auto it = keys.find(s.arg.get<std::string>());
+            if (it != keys.end()) io.AddKeyEvent(it->second, s.op == "keydown");
+        } else if (s.op == "select") {
+            if (GameObject* go = Engine::Get().GetScene().FindByName(s.arg.get<std::string>())) Select(go->id);
+        } else if (s.op == "command") {
+            std::string c = s.arg.get<std::string>();
+            if (c == "play") EnterPlay();
+            else if (c == "stop") ExitPlay();
+            else if (c == "undo") DoUndo();
+            else if (c == "redo") DoRedo();
+            else if (c == "save") SaveCurrentScene(false);
+            else if (c == "tool-move") tool_ = Tool::Move;
+            else if (c == "tool-rotate") tool_ = Tool::Rotate;
+            else if (c == "tool-scale") tool_ = Tool::Scale;
+            else if (AnimationAutomation(c)) {}
+            else if (c == "dump-camera") {
+                Log::Info("[camera] yaw={:.1f} pitch={:.1f} ortho={} 2d={}", cam_.yaw, cam_.pitch, cam_.ortho, cam_.mode2D);
+            }
+            else if (c == "dump") {
+                Scene& sc = Engine::Get().GetScene();
+                for (GameObject* go : sc.Objects()) {
+                    Vec3 p = go->transform->localPosition, e = go->transform->localRotation.ToEuler(), s2 = go->transform->localScale;
+                    Log::Info("[dump] {} pos({:.2f},{:.2f},{:.2f}) rot({:.1f},{:.1f},{:.1f}) scale({:.2f},{:.2f},{:.2f})", go->name, p.x, p.y, p.z,
+                              e.x, e.y, e.z, s2.x, s2.y, s2.z);
+                }
+                Log::Info("[dump] selected={} extra={} hidden={} dirty={} objects={}", selected_, extraSelection_.size(), sceneHidden_.size(),
+                          Engine::Get().SceneDirty(), sc.Objects().size());
+            }
+        } else if (s.op == "screenshot") {
+            pendingShot_ = fs::path(Widen(s.arg.get<std::string>()));
+        } else if (s.op == "quit") {
+            exitRequested_ = true;
+            autoFrames_ = frameCounter_ + 1;
+        }
+    }
+}
+
+// ------------------------------- helpers -----------------------------------
+void EditorApp::MarkChanged(const char* label) {
+    Engine& e = Engine::Get();
+    if (e.State() == PlayState::Edit) e.MarkSceneDirty();
+    changedThisFrame_ = true;
+    changeLabel_ = label;
+}
+
+void EditorApp::CommitUndoIfNeeded() {
+    Engine& e = Engine::Get();
+    if (changedThisFrame_) {
+        pendingCommit_ = true;
+        changedThisFrame_ = false;
+    }
+    if (pendingCommit_ && e.State() == PlayState::Edit && !ImGui::IsMouseDown(0) && !ImGui::IsAnyItemActive()) {
+        undo_.Commit(SceneSerializer::Save(e.GetScene()), changeLabel_);
+        pendingCommit_ = false;
+    } else if (e.State() != PlayState::Edit) {
+        pendingCommit_ = false;
+    }
+}
+
+void EditorApp::DoUndo() {
+    Engine& e = Engine::Get();
+    if (e.State() != PlayState::Edit) return;
+    if (const Json* s = undo_.Undo()) {
+        SceneSerializer::Load(e.GetScene(), *s);
+        if (!e.GetScene().Find(selected_)) selected_ = 0;
+        e.MarkSceneDirty();
+    }
+}
+
+void EditorApp::DoRedo() {
+    Engine& e = Engine::Get();
+    if (e.State() != PlayState::Edit) return;
+    if (const Json* s = undo_.Redo()) {
+        SceneSerializer::Load(e.GetScene(), *s);
+        if (!e.GetScene().Find(selected_)) selected_ = 0;
+        e.MarkSceneDirty();
+    }
+}
+
+GameObject* EditorApp::CreateObject(const std::string& name, const char* meshName) {
+    Scene& scene = Engine::Get().GetScene();
+    GameObject* parent = SelectedObject();
+    GameObject* go = scene.Create(name);
+    (void)parent;
+    if (meshName) {
+        auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
+        mr->mesh = std::string("builtin:") + meshName;
+        AddPrimitiveCollider(*go, meshName);
+        if (std::string(meshName) == "Plane") go->transform->localPosition = {0, 0, 0};
+        else if (std::string(meshName) == "Capsule" || std::string(meshName) == "Cylinder") go->transform->localPosition = {0, 1, 0};
+        else go->transform->localPosition = {0, 0.5f, 0};
+    }
+    Select(go->id);
+    MarkChanged("Create Object");
+    return go;
+}
+
+// Edit mode: particle systems of the selected object (and its children) run so they can be tuned in the Scene view.
+void EditorApp::UpdateParticlePreview() {
+    Engine& e = Engine::Get();
+    Scene& scene = e.GetScene();
+    if (e.State() != PlayState::Edit) { particlePreviewId_ = 0; return; }
+    std::vector<ParticleSystem*> systems;
+    std::function<void(Transform&)> collect = [&](Transform& t) {
+        if (auto* ps = t.gameObject->GetComponent<ParticleSystem>()) systems.push_back(ps);
+        for (Transform* c : t.Children()) collect(*c);
+    };
+    GameObject* sel = SelectedObject();
+    if (sel) collect(*sel->transform);
+    ObjectId id = sel ? sel->id : 0;
+    if (id != particlePreviewId_) {
+        // Selection changed: silence systems that were previewed, start the new ones.
+        for (ParticleSystem* ps : scene.FindAll<ParticleSystem>()) ps->Stop(true);
+        for (ParticleSystem* ps : systems) if (ps->playOnAwake) ps->Play();
+        particlePreviewId_ = id;
+    }
+    for (ParticleSystem* ps : systems) ps->Simulate(deltaTime_, e.Physics().gravity);
+}
+
+void EditorApp::DuplicateSelection() {
+    auto objs = SelectedObjects();
+    if (objs.empty()) return;
+    std::vector<ObjectId> created;
+    for (GameObject* g : objs)
+        if (GameObject* c = DuplicateObject(*g)) created.push_back(c->id);
+    if (created.empty()) return;
+    selected_ = created.front();
+    extraSelection_.assign(created.begin() + 1, created.end());
+}
+
+GameObject* EditorApp::DuplicateObject(GameObject& go) {
+    Scene& scene = Engine::Get().GetScene();
+    Json doc = SceneSerializer::SaveSubtree(go);
+    Transform* parent = go.transform->Parent();
+    auto roots = SceneSerializer::Instantiate(scene, doc, parent);
+    if (roots.empty()) return nullptr;
+    GameObject* clone = roots[0];
+    if (!go.prefabRoot) {
+        // A copy of a part of a prefab instance is just a set of new objects.
+        std::vector<Transform*> stack{clone->transform};
+        while (!stack.empty()) {
+            Transform* t = stack.back();
+            stack.pop_back();
+            GameObject* g = t->gameObject;
+            g->prefabAsset.clear();
+            g->prefabSource = 0;
+            g->prefabRoot = false;
+            g->prefabOverrides.clear();
+            g->prefabRemoved.clear();
+            for (Transform* c : t->Children()) stack.push_back(c);
+        }
+    }
+    if (!parent) {
+        clone->transform->localPosition = go.transform->localPosition;
+        clone->transform->localRotation = go.transform->localRotation;
+        clone->transform->localScale = go.transform->localScale;
+        clone->transform->MarkDirty();
+    }
+    // Place right below the original.
+    clone->transform->SetParent(parent, false, go.transform->SiblingIndex() + 1);
+    Select(clone->id);
+    MarkChanged("Duplicate");
+    return clone;
+}
+
+GameObject* EditorApp::InstantiatePrefabAsset(const std::string& path, Transform* parent) {
+    const AssetRecord* r = AssetDatabase::Get().FindByPath(path);
+    if (!r || (r->type != AssetType::Prefab && r->type != AssetType::Model)) return nullptr;
+    GameObject* root = r->type == AssetType::Model
+                           ? InstantiateModel(Engine::Get().GetScene(), r->guid.ToString(), parent)
+                           : PrefabSystem::Instantiate(Engine::Get().GetScene(), r->guid.ToString(), parent);
+    if (!root) {
+        SetStatus("Could not instantiate " + path);
+        return nullptr;
+    }
+    Select(root->id);
+    MarkChanged("Instantiate Prefab");
+    return root;
+}
+
+void EditorApp::ToggleSelect(ObjectId id) {
+    if (id == 0) return;
+    selectedAsset_.clear();
+    if (id == selected_) {
+        // Promote another selected object (or clear).
+        if (!extraSelection_.empty()) { selected_ = extraSelection_.back(); extraSelection_.pop_back(); }
+        else selected_ = 0;
+        return;
+    }
+    auto it = std::find(extraSelection_.begin(), extraSelection_.end(), id);
+    if (it != extraSelection_.end()) { extraSelection_.erase(it); return; }
+    if (selected_ == 0) { selected_ = id; return; }
+    extraSelection_.push_back(id);
+}
+
+void EditorApp::RangeSelect(ObjectId id) {
+    if (selected_ == 0 || hierarchyOrderPrev_.empty()) { Select(id); return; }
+    auto a = std::find(hierarchyOrderPrev_.begin(), hierarchyOrderPrev_.end(), selected_);
+    auto b = std::find(hierarchyOrderPrev_.begin(), hierarchyOrderPrev_.end(), id);
+    if (a == hierarchyOrderPrev_.end() || b == hierarchyOrderPrev_.end()) { Select(id); return; }
+    if (a > b) std::swap(a, b);
+    ObjectId primary = selected_;
+    extraSelection_.clear();
+    for (auto it = a; it <= b; ++it)
+        if (*it != primary) extraSelection_.push_back(*it);
+}
+
+std::vector<GameObject*> EditorApp::SelectedObjects() {
+    Scene& scene = Engine::Get().GetScene();
+    std::vector<GameObject*> all;
+    if (GameObject* p = SelectedObject()) all.push_back(p);
+    for (ObjectId id : extraSelection_)
+        if (GameObject* g = scene.Find(id)) all.push_back(g);
+    // Drop objects whose ancestor is selected as well (they move / delete with it).
+    std::vector<GameObject*> out;
+    for (GameObject* g : all) {
+        bool covered = false;
+        for (Transform* t = g->transform->Parent(); t && !covered; t = t->Parent())
+            for (GameObject* o : all)
+                if (o == t->gameObject) { covered = true; break; }
+        if (!covered) out.push_back(g);
+    }
+    return out;
+}
+
+void EditorApp::DeleteSelected() {
+    auto objs = SelectedObjects();
+    if (objs.empty()) return;
+    Scene& scene = Engine::Get().GetScene();
+    std::vector<ObjectId> ids;
+    for (GameObject* g : objs) ids.push_back(g->id);
+    for (ObjectId id : ids)
+        if (GameObject* g = scene.Find(id)) scene.DestroyImmediate(g);
+    selected_ = 0;
+    extraSelection_.clear();
+    MarkChanged("Delete Object");
+}
+
+void EditorApp::FocusSelection() {
+    GameObject* go = SelectedObject();
+    if (!go) return;
+    AABB b;
+    Vec3 center = go->transform->Position();
+    float radius = 1.0f;
+    if (GetHierarchyBounds(*go, b)) {
+        center = b.Center();
+        radius = std::max(Length(b.Extents()), 0.5f);
+    }
+    float dist = radius / std::tan(cam_.fov * 0.5f * kDeg2Rad) * 1.2f;
+    cam_.LookAround(center, std::max(dist, 1.5f));
+}
+
+void EditorApp::NewSceneWithDefaults() {
+    Engine& e = Engine::Get();
+    e.NewScene("Untitled");
+    GameObject* cam = e.GetScene().Create("Main Camera");
+    cam->tag = "MainCamera";
+    cam->transform->localPosition = {0, 1.5f, -6};
+    cam->AddComponent("Camera");
+    GameObject* sun = e.GetScene().Create("Directional Light");
+    sun->transform->localRotation = Quat::Euler({50, -30, 0});
+    sun->AddComponent("Light");
+    selected_ = 0;
+    undo_.Reset(SceneSerializer::Save(e.GetScene()));
+    e.ClearSceneDirty();
+}
+
+void EditorApp::SaveCurrentScene(bool saveAs) {
+    Engine& e = Engine::Get();
+    if (e.State() != PlayState::Edit) { SetStatus("Stop Play Mode before saving"); return; }
+    StopAnimationPreview();   // never persist a posed animation preview
+    std::string path = e.GetScene().path;
+    if (path.empty() || saveAs) {
+        std::string base = e.GetScene().name.empty() ? "Untitled" : e.GetScene().name;
+        path = AssetDatabase::Get().UniquePath("Assets/Scenes", base, ".scene");
+        if (saveAs && !e.GetScene().path.empty()) path = AssetDatabase::Get().UniquePath("Assets/Scenes", base + " Copy", ".scene");
+    }
+    if (e.SaveScene(path)) SetStatus("Saved " + path);
+}
+
+void EditorApp::RequestOpenScene(const std::string& path) {
+    Engine& e = Engine::Get();
+    if (e.State() != PlayState::Edit) { SetStatus("Stop Play Mode before opening another scene"); return; }
+    if (e.SceneDirty()) {
+        pendingOpenScene_ = path;
+        dialog_ = Dialog::UnsavedChanges;
+        return;
+    }
+    if (e.OpenScene(path)) {
+        selected_ = 0;
+        undo_.Reset(SceneSerializer::Save(e.GetScene()));
+    }
+}
+
+void EditorApp::EnterPlay() {
+    Engine& e = Engine::Get();
+    if (e.State() != PlayState::Edit) return;
+    StopAnimationPreview();
+    if (e.EnterPlay()) {
+        ImGui::SetWindowFocus("Game");
+        SetStatus("Play Mode");
+    } else {
+        SetStatus("Cannot enter Play Mode — check the Console");
+    }
+}
+
+void EditorApp::ExitPlay() {
+    Engine& e = Engine::Get();
+    if (e.State() == PlayState::Edit) return;
+    e.ExitPlay();
+    if (!e.GetScene().Find(selected_)) selected_ = 0;
+    undo_.Reset(SceneSerializer::Save(e.GetScene()));
+    pendingCommit_ = false;
+}
+
+// -------------------------------- layout ------------------------------------
+void EditorApp::BuildDefaultLayout(unsigned dockId) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::DockBuilderRemoveNode(dockId);
+    ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockId, ImVec2(vp->WorkSize.x, vp->WorkSize.y - 40.0f));
+
+    ImGuiID center = dockId, left, right, bottom;
+    left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.17f, nullptr, &center);
+    right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.22f, nullptr, &center);
+    bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.30f, nullptr, &center);
+
+    ImGui::DockBuilderDockWindow("Hierarchy", left);
+    ImGui::DockBuilderDockWindow("Inspector", right);
+    ImGui::DockBuilderDockWindow("Project", bottom);
+    ImGui::DockBuilderDockWindow("Console", bottom);
+    ImGui::DockBuilderDockWindow("Animation", bottom);
+    ImGui::DockBuilderDockWindow("Animator", bottom);
+    ImGui::DockBuilderDockWindow("Scene", center);
+    ImGui::DockBuilderDockWindow("Game", center);
+    ImGui::DockBuilderFinish(dockId);
+}
+
+void EditorApp::BeginDockspace() {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    // The dock host starts below the toolbar; otherwise it sits on top of the toolbar and swallows its clicks.
+    const float toolbarH = 40.0f;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+    ImGui::SetNextWindowViewport(vp->ID);
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus |
+                             ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBackground;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::Begin("##DockHost", nullptr, flags);
+    ImGui::PopStyleVar(3);
+
+    ImGuiID id = ImGui::GetID("PrismDockSpace");
+    bool needLayout = resetLayout_ || ImGui::DockBuilderGetNode(id) == nullptr;
+    if (needLayout) {
+        resetLayout_ = false;
+        BuildDefaultLayout(id);
+    }
+    ImGui::DockSpace(id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
+    ImGui::End();
+}
+
+// --------------------------------- menu --------------------------------------
+void EditorApp::DrawMenuBar() {
+    Engine& e = Engine::Get();
+    bool editing = e.State() == PlayState::Edit;
+    ImGuiIO& io = ImGui::GetIO();
+
+    // Global shortcuts.
+    if (!io.WantTextInput) {
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveCurrentScene(io.KeyShift);
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) { if (io.KeyShift) DoRedo(); else DoUndo(); }
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) DoRedo();
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && SelectedObject()) DuplicateSelection();
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_P, false)) { if (editing) EnterPlay(); else ExitPlay(); }
+        if (ImGui::IsKeyPressed(ImGuiKey_Delete) && SelectedObject() && (sceneFocused_ || ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))) {
+            if (!selectedAsset_.empty()) {} else DeleteSelected();
+        }
+    }
+
+    if (!ImGui::BeginMainMenuBar()) return;
+    if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("New Scene", nullptr, false, editing)) {
+            if (e.SceneDirty()) { pendingOpenScene_ = "<new>"; dialog_ = Dialog::UnsavedChanges; }
+            else NewSceneWithDefaults();
+        }
+        if (ImGui::BeginMenu("Open Scene", editing)) {
+            for (auto& r : AssetDatabase::Get().All())
+                if (r.type == AssetType::Scene && ImGui::MenuItem(r.path.c_str())) RequestOpenScene(r.path);
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Save", "Ctrl+S", false, editing)) SaveCurrentScene(false);
+        if (ImGui::MenuItem("Save As...", "Ctrl+Shift+S", false, editing)) SaveCurrentScene(true);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Open Project...")) {
+            if (auto p = PickFolder(window_.Handle(), L"Open Prism project folder")) {
+                if (IsProjectDirectory(*p)) RelaunchWithProject(*p);
+                else SetStatus("Not a Prism project (ProjectSettings/ProjectSettings.json missing)");
+            }
+        }
+        if (ImGui::MenuItem("New Project...")) {
+            dialog_ = Dialog::NewProject;
+            std::snprintf(nameBuf_, sizeof(nameBuf_), "My Project");
+            std::string dir = Narrow(DefaultProjectsDir().wstring());
+            std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", dir.c_str());
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Build Player...", nullptr, false, editing)) {
+            std::string dir = Narrow((projectRoot_ / "Build" / e.Settings().productName).wstring());
+            std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", dir.c_str());
+            dialog_ = Dialog::BuildResult;
+            dialogText_ = "";
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Exit", "Alt+F4")) window_.RequestClose();
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Edit")) {
+        std::string undoLabel = undo_.CanUndo() ? "Undo " + undo_.UndoLabel() : "Undo";
+        if (ImGui::MenuItem(undoLabel.c_str(), "Ctrl+Z", false, editing && undo_.CanUndo())) DoUndo();
+        if (ImGui::MenuItem("Redo", "Ctrl+Y", false, editing && undo_.CanRedo())) DoRedo();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, SelectedObject() != nullptr)) DuplicateSelection();
+        if (ImGui::MenuItem("Delete", "Del", false, SelectedObject() != nullptr)) DeleteSelected();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Frame Selected", "F", false, SelectedObject() != nullptr)) FocusSelection();
+        if (ImGui::MenuItem("Project Settings...")) showSettings_ = true;
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("GameObject")) {
+        if (ImGui::MenuItem("Create Empty")) CreateObject("GameObject");
+        if (ImGui::BeginMenu("3D Object")) {
+            for (const char* n : {"Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"})
+                if (ImGui::MenuItem(n)) CreateObject(n, n);
+            if (ImGui::MenuItem("Terrain")) {
+                GameObject* go = CreateObject("Terrain");
+                go->AddComponent("Terrain");
+                go->transform->localPosition = {-50, 0, -50};   // centred on the origin
+                go->transform->MarkDirty();
+                terrainSculpt_ = true;
+            }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Light")) {
+            const char* names[] = {"Directional Light", "Point Light", "Spot Light"};
+            for (int i = 0; i < 3; ++i)
+                if (ImGui::MenuItem(names[i])) {
+                    GameObject* go = CreateObject(names[i]);
+                    auto* l = static_cast<Light*>(go->AddComponent("Light"));
+                    l->type = i;
+                    if (i == 0) go->transform->localRotation = Quat::Euler({50, -30, 0});
+                    else go->transform->localPosition = {0, 3, 0};
+                    if (i == 2) go->transform->localRotation = Quat::Euler({90, 0, 0});
+                }
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Camera")) {
+            GameObject* go = CreateObject("Camera");
+            go->AddComponent("Camera");
+            go->transform->localPosition = {0, 1.5f, -6};
+        }
+        if (ImGui::MenuItem("Sprite")) {
+            GameObject* go = CreateObject("Sprite");
+            go->AddComponent("SpriteRenderer");
+        }
+        if (ImGui::MenuItem("Particle System")) {
+            GameObject* go = CreateObject("Particle System");
+            go->AddComponent("ParticleSystem");
+            go->transform->localPosition = {0, 0.5f, 0};
+            go->transform->localRotation = Quat::Euler({-90, 0, 0});   // emit upwards
+            go->transform->MarkDirty();
+        }
+        if (ImGui::BeginMenu("UI")) {
+            for (const char* n : {"Canvas", "Panel", "Text", "Image", "Button", "Toggle", "Slider"})
+                if (ImGui::MenuItem(n)) CreateUIElement(n);
+            ImGui::EndMenu();
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Assets")) {
+        auto& db = AssetDatabase::Get();
+        if (ImGui::MenuItem("Create Material")) { db.CreateMaterialAsset(currentFolder_, "New Material"); }
+        if (ImGui::MenuItem("Create C# Script")) { db.CreateScriptAsset(currentFolder_, "NewBehaviour"); }
+        if (ImGui::MenuItem("Create Animation Clip")) { db.CreateAnimationAsset(currentFolder_, "New Animation"); }
+        if (ImGui::MenuItem("Create Animator Controller")) { db.CreateControllerAsset(currentFolder_, "New Controller"); }
+        if (ImGui::MenuItem("Create Folder")) {
+            std::string p = db.UniquePath(currentFolder_, "New Folder", "");
+            std::error_code ec;
+            fs::create_directories(db.AbsolutePath(p), ec);
+            db.Refresh();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Refresh")) { db.Refresh(); if (editing) e.RebuildScripts(); }
+        if (ImGui::MenuItem("Open C# Project")) OpenCSharpProject();
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Window")) {
+        ImGui::MenuItem("Hierarchy", nullptr, &showHierarchy_);
+        ImGui::MenuItem("Inspector", nullptr, &showInspector_);
+        ImGui::MenuItem("Project", nullptr, &showProject_);
+        ImGui::MenuItem("Console", nullptr, &showConsole_);
+        ImGui::MenuItem("Scene", nullptr, &showScene_);
+        ImGui::MenuItem("Game", nullptr, &showGame_);
+        ImGui::MenuItem("Animation", nullptr, &showAnimation_);
+        ImGui::MenuItem("Animator", nullptr, &showAnimator_);
+        ImGui::MenuItem("Profiler", nullptr, &showProfiler_);
+        ImGui::MenuItem("Lighting", nullptr, &showLighting_);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Reset Layout")) resetLayout_ = true;
+        ImGui::MenuItem("ImGui Demo", nullptr, &showDemo_);
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Help")) {
+        ImGui::MenuItem("Prism Engine — C++20 core, .NET 10 / C# 14 scripting on CoreCLR", nullptr, false, false);
+        ImGui::EndMenu();
+    }
+
+    // Right-aligned scene name.
+    std::string right = e.GetScene().name + (e.SceneDirty() ? "*" : "");
+    float w = ImGui::CalcTextSize(right.c_str()).x;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - w - 16);
+    ImGui::TextDisabled("%s", right.c_str());
+    ImGui::EndMainMenuBar();
+}
+
+// -------------------------------- toolbar ------------------------------------
+void EditorApp::DrawToolbar() {
+    Engine& e = Engine::Get();
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float h = 40.0f;
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, h));
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking |
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 6));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.11f, 0.11f, 0.12f, 1));
+    ImGui::Begin("##Toolbar", nullptr, flags);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+
+    auto toolButton = [&](const char* label, Tool t, const char* tip) {
+        bool active = tool_ == t;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.44f, 0.72f, 1));
+        if (ImGui::Button(label, ImVec2(54, 26))) tool_ = t;
+        if (active) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+        ImGui::SameLine();
+    };
+    toolButton("Hand", Tool::Hand, "Hand tool (Q)");
+    toolButton("Move", Tool::Move, "Move tool (W)");
+    toolButton("Rotate", Tool::Rotate, "Rotate tool (E)");
+    toolButton("Scale", Tool::Scale, "Scale tool (R)");
+    ImGui::SameLine(0, 12);
+    if (ImGui::Button(localSpace_ ? "Local" : "Global", ImVec2(60, 26))) localSpace_ = !localSpace_;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gizmo space (hold Ctrl while dragging to snap)");
+
+    // Centered play controls.
+    float cx = ImGui::GetWindowWidth() * 0.5f;
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(cx - 85);
+    bool playing = e.State() != PlayState::Edit;
+    bool paused = e.State() == PlayState::Paused;
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto iconButton = [&](const char* id, bool active, ImVec4 activeColor, auto drawIcon) {
+        ImVec2 size(48, 26);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button, activeColor);
+        bool clicked = ImGui::Button(id, size);
+        if (active) ImGui::PopStyleColor();
+        drawIcon(dl, ImVec2(p.x + size.x * 0.5f, p.y + size.y * 0.5f));
+        return clicked;
+    };
+    ImU32 white = IM_COL32(235, 235, 240, 255);
+    if (iconButton("##play", playing, ImVec4(0.2f, 0.5f, 0.9f, 1), [&](ImDrawList* d, ImVec2 c) {
+            if (playing) d->AddRectFilled(ImVec2(c.x - 6, c.y - 6), ImVec2(c.x + 6, c.y + 6), white);
+            else d->AddTriangleFilled(ImVec2(c.x - 5, c.y - 7), ImVec2(c.x - 5, c.y + 7), ImVec2(c.x + 7, c.y), white);
+        })) {
+        if (playing) ExitPlay(); else EnterPlay();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(playing ? "Stop (Ctrl+P)" : "Play (Ctrl+P)");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!playing);
+    if (iconButton("##pause", paused, ImVec4(0.8f, 0.55f, 0.1f, 1), [&](ImDrawList* d, ImVec2 c) {
+            d->AddRectFilled(ImVec2(c.x - 6, c.y - 6), ImVec2(c.x - 2, c.y + 6), white);
+            d->AddRectFilled(ImVec2(c.x + 2, c.y - 6), ImVec2(c.x + 6, c.y + 6), white);
+        }))
+        e.SetPaused(!paused);
+    ImGui::SameLine();
+    if (iconButton("##step", false, ImVec4(0, 0, 0, 0), [&](ImDrawList* d, ImVec2 c) {
+            d->AddTriangleFilled(ImVec2(c.x - 6, c.y - 6), ImVec2(c.x - 6, c.y + 6), ImVec2(c.x + 3, c.y), white);
+            d->AddRectFilled(ImVec2(c.x + 4, c.y - 6), ImVec2(c.x + 7, c.y + 6), white);
+        })) {
+        if (!paused) e.SetPaused(true);
+        e.RequestStep();
+    }
+    ImGui::EndDisabled();
+
+    // Right side: status.
+    ImGui::SameLine();
+    std::string right;
+    if (ImGui::GetTime() < statusUntil_) right = status_;
+    else if (!e.ScriptsOk()) right = "Script errors — fix them to enter Play Mode";
+    else right = std::format("{:.0f} FPS", fpsSmooth_);
+    float w = ImGui::CalcTextSize(right.c_str()).x;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - w - 14);
+    ImVec4 col = !e.ScriptsOk() ? ImVec4(1, 0.45f, 0.4f, 1) : ImVec4(0.7f, 0.7f, 0.75f, 1);
+    ImGui::TextColored(col, "%s", right.c_str());
+    ImGui::End();
+}
+
+// ------------------------------- dialogs -------------------------------------
+bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
+    Engine& e = Engine::Get();
+    std::error_code ec;
+    if (!e.RebuildScripts() && e.ScriptsOk() == false) {
+        message = "Script compilation failed:\n" + e.ScriptDiagnostics();
+        return false;
+    }
+    fs::path playerExe = exeDir_ / "prism_player.exe";
+    if (!fs::exists(playerExe)) {
+        message = "prism_player.exe was not found next to the editor.";
+        return false;
+    }
+    fs::remove_all(outDir, ec);
+    fs::create_directories(outDir, ec);
+    if (ec) { message = "Cannot create output folder: " + ec.message(); return false; }
+
+    std::string productName = e.Settings().productName;
+    for (char& c : productName) if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) c = '_';
+    fs::copy_file(playerExe, outDir / (productName + ".exe"), fs::copy_options::overwrite_existing, ec);
+    if (ec) { message = "Cannot copy player: " + ec.message(); return false; }
+
+    // Managed layer (Roslyn is editor-only and is left out).
+    fs::create_directories(outDir / "managed", ec);
+    for (auto& f : fs::directory_iterator(exeDir_ / "managed", ec)) {
+        std::string n = f.path().filename().string();
+        if (n.rfind("Microsoft.CodeAnalysis", 0) == 0) continue;
+        if (f.is_regular_file()) fs::copy_file(f.path(), outDir / "managed" / f.path().filename(), fs::copy_options::overwrite_existing, ec);
+    }
+
+    // Bundled default UI font.
+    fs::create_directories(outDir / "fonts", ec);
+    for (auto& f : fs::directory_iterator(exeDir_ / "fonts", ec))
+        if (f.is_regular_file()) fs::copy_file(f.path(), outDir / "fonts" / f.path().filename(), fs::copy_options::overwrite_existing, ec);
+
+    // Content: everything under Assets except C# sources (they are compiled into the assembly).
+    fs::path assets = projectRoot_ / "Assets";
+    for (auto it = fs::recursive_directory_iterator(assets, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        fs::path rel = fs::relative(it->path(), projectRoot_, ec);
+        fs::path dst = outDir / rel;
+        if (it->is_directory(ec)) { fs::create_directories(dst, ec); continue; }
+        if (it->path().extension() == ".cs") continue;
+        fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec);
+    }
+    fs::copy_file(assets.parent_path() / "Assets.meta", outDir / "Assets.meta", fs::copy_options::overwrite_existing, ec);
+    fs::create_directories(outDir / "ProjectSettings", ec);
+    fs::copy_file(projectRoot_ / "ProjectSettings" / "ProjectSettings.json", outDir / "ProjectSettings" / "ProjectSettings.json",
+                  fs::copy_options::overwrite_existing, ec);
+
+    fs::path asm_ = e.ScriptAssemblyPath();
+    if (fs::exists(asm_)) {
+        fs::create_directories(outDir / "Library" / "ScriptAssemblies", ec);
+        fs::copy_file(asm_, outDir / "Library" / "ScriptAssemblies" / asm_.filename(), fs::copy_options::overwrite_existing, ec);
+        fs::path pdb = asm_;
+        pdb.replace_extension(".pdb");
+        if (fs::exists(pdb)) fs::copy_file(pdb, outDir / "Library" / "ScriptAssemblies" / pdb.filename(), fs::copy_options::overwrite_existing, ec);
+    }
+    // Build report: what ended up in the folder.
+    uintmax_t bytes = 0;
+    size_t files = 0, scenes = 0, scriptsCompiled = 0;
+    for (auto it = fs::recursive_directory_iterator(outDir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (!it->is_regular_file(ec)) continue;
+        ++files;
+        bytes += it->file_size(ec);
+        if (it->path().extension() == ".scene") ++scenes;
+        if (it->path().filename() == "Assembly-CSharp.dll") ++scriptsCompiled;
+    }
+    lastBuildExe_ = outDir / (productName + ".exe");
+    message = "Build succeeded:\n" + Narrow(outDir.wstring()) + "\n\n" + std::to_string(files) + " files, " +
+              std::format("{:.1f}", (double)bytes / (1024.0 * 1024.0)) + " MB, " + std::to_string(scenes) + " scene(s)" +
+              (scriptsCompiled ? ", scripts compiled" : "") + "\n\nRun " + productName + ".exe";
+    return true;
+}
+
+void EditorApp::DrawDialogs() {
+    Engine& e = Engine::Get();
+    if (dialog_ != Dialog::None) {
+        const char* name = "##Dialog";
+        switch (dialog_) {
+            case Dialog::UnsavedChanges: name = "Unsaved Changes##dlg"; break;
+            case Dialog::DeleteAsset: name = "Delete Asset##dlg"; break;
+            case Dialog::NewProject: name = "New Project##dlg"; break;
+            case Dialog::BuildResult: name = "Build Player##dlg"; break;
+            case Dialog::Rename: name = "Rename##dlg"; break;
+            default: break;
+        }
+        ImGui::OpenPopup(name);
+        ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        if (ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            switch (dialog_) {
+                case Dialog::UnsavedChanges: {
+                    ImGui::Text("The scene has unsaved changes. Save them?");
+                    ImGui::Spacing();
+                    auto proceed = [&]() {
+                        if (pendingExit_) { exitRequested_ = true; window_.RequestClose(); }
+                        else if (pendingOpenScene_ == "<new>") NewSceneWithDefaults();
+                        else if (!pendingOpenScene_.empty() && e.OpenScene(pendingOpenScene_)) {
+                            selected_ = 0;
+                            undo_.Reset(SceneSerializer::Save(e.GetScene()));
+                        }
+                        pendingOpenScene_.clear();
+                        pendingExit_ = false;
+                        dialog_ = Dialog::None;
+                        ImGui::CloseCurrentPopup();
+                    };
+                    if (ImGui::Button("Save", ImVec2(110, 0))) {
+                        SaveCurrentScene(false);
+                        if (!e.SceneDirty()) proceed();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Don't Save", ImVec2(110, 0))) { e.ClearSceneDirty(); proceed(); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
+                        pendingOpenScene_.clear();
+                        pendingExit_ = false;
+                        dialog_ = Dialog::None;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    break;
+                }
+                case Dialog::DeleteAsset: {
+                    ImGui::Text("Delete '%s'?\nThis cannot be undone.", dialogText_.c_str());
+                    ImGui::Spacing();
+                    if (ImGui::Button("Delete", ImVec2(110, 0))) {
+                        auto& db = AssetDatabase::Get();
+                        std::error_code ec;
+                        fs::path p = db.AbsolutePath(dialogText_);
+                        fs::remove_all(p, ec);
+                        fs::path meta = p;
+                        meta += ".meta";
+                        fs::remove(meta, ec);
+                        db.Refresh();
+                        if (selectedAsset_ == dialogText_) selectedAsset_.clear();
+                        dialog_ = Dialog::None;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
+                    break;
+                }
+                case Dialog::NewProject: {
+                    ImGui::InputText("Name", nameBuf_, sizeof(nameBuf_));
+                    ImGui::InputText("Location", pathBuf_, sizeof(pathBuf_));
+                    ImGui::SameLine();
+                    if (ImGui::Button("...")) {
+                        if (auto p = PickFolder(window_.Handle(), L"Select the parent folder")) {
+                            std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", Narrow(p->wstring()).c_str());
+                        }
+                    }
+                    ImGui::Spacing();
+                    fs::path target = fs::path(Widen(pathBuf_)) / Widen(nameBuf_);
+                    ImGui::TextDisabled("%s", Narrow(target.wstring()).c_str());
+                    bool valid = nameBuf_[0] && pathBuf_[0] && !fs::exists(target);
+                    ImGui::BeginDisabled(!valid);
+                    if (ImGui::Button("Create", ImVec2(110, 0))) {
+                        if (CreateProjectOnDisk(target, nameBuf_)) {
+                            dialog_ = Dialog::None;
+                            ImGui::CloseCurrentPopup();
+                            RelaunchWithProject(target);
+                        } else {
+                            SetStatus("Failed to create project");
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
+                    break;
+                }
+                case Dialog::BuildResult: {
+                    if (dialogText_.empty()) {
+                        ImGui::InputText("Output folder", pathBuf_, sizeof(pathBuf_));
+                        ImGui::SameLine();
+                        if (ImGui::Button("...")) {
+                            if (auto p = PickFolder(window_.Handle(), L"Select the output folder"))
+                                std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", Narrow(p->wstring()).c_str());
+                        }
+                        ImGui::TextDisabled("The folder is replaced. Scripts are compiled into the player assembly.");
+                        ImGui::Spacing();
+                        if (ImGui::Button("Build", ImVec2(110, 0))) {
+                            std::string msg;
+                            bool ok = BuildPlayer(fs::path(Widen(pathBuf_)), msg);
+                            dialogText_ = (ok ? "" : "Build FAILED\n\n") + msg;
+                            if (ok) SetStatus("Build succeeded");
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
+                    } else {
+                        ImGui::TextUnformatted(dialogText_.c_str());
+                        ImGui::Spacing();
+                        if (ImGui::Button("Run", ImVec2(110, 0)) && !lastBuildExe_.empty()) OpenWithShell(lastBuildExe_);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Open Folder", ImVec2(110, 0))) OpenWithShell(fs::path(Widen(pathBuf_)));
+                        ImGui::SameLine();
+                        if (ImGui::Button("Close", ImVec2(110, 0))) { dialog_ = Dialog::None; dialogText_.clear(); ImGui::CloseCurrentPopup(); }
+                    }
+                    break;
+                }
+                default: break;
+            }
+            ImGui::EndPopup();
+        }
+    }
+}
+
+// ------------------------------ start screen ---------------------------------
+void EditorApp::DrawStartScreen() {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->WorkPos);
+    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImGui::Begin("##Start", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    float w = std::min(640.0f, vp->WorkSize.x - 40);
+    ImGui::SetCursorPosX((vp->WorkSize.x - w) * 0.5f);
+    ImGui::SetCursorPosY(60);
+    ImGui::BeginGroup();
+    ImGui::PushFont(nullptr, 34.0f);
+    ImGui::TextUnformatted("Prism Editor");
+    ImGui::PopFont();
+    ImGui::TextDisabled("C++20 engine core  •  .NET 10 / C# 14 scripting on CoreCLR");
+    ImGui::Spacing();
+    ImGui::Spacing();
+
+    if (ImGui::Button("New Project", ImVec2(150, 34))) {
+        dialog_ = Dialog::NewProject;
+        std::snprintf(nameBuf_, sizeof(nameBuf_), "My Project");
+        std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", Narrow(DefaultProjectsDir().wstring()).c_str());
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Open Project...", ImVec2(150, 34))) {
+        if (auto p = PickFolder(window_.Handle(), L"Open Prism project folder")) {
+            if (IsProjectDirectory(*p)) RelaunchWithProject(*p);
+            else SetStatus("Not a Prism project");
+        }
+    }
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("Recent projects");
+    ImGui::BeginChild("recent", ImVec2(w, 280), true);
+    if (recentProjects_.empty()) ImGui::TextDisabled("No recent projects yet.");
+    for (auto& p : recentProjects_) {
+        std::string name = Narrow(p.filename().wstring());
+        std::string full = Narrow(p.wstring());
+        ImGui::PushID(full.c_str());
+        if (ImGui::Selectable(name.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, 38))) {
+            if (ImGui::IsMouseDoubleClicked(0)) RelaunchWithProject(p);
+        }
+        ImVec2 mn = ImGui::GetItemRectMin();
+        ImGui::GetWindowDrawList()->AddText(ImVec2(mn.x + 8, mn.y + 20), IM_COL32(150, 150, 160, 255), full.c_str());
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    if (ImGui::GetTime() < statusUntil_) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s", status_.c_str());
+    ImGui::EndGroup();
+    ImGui::End();
+
+    // Reuse the dialog machinery for "New Project".
+    DrawDialogs();
+}
+
+void EditorApp::OpenScript(const fs::path& absolute, int line) {
+    Engine& e = Engine::Get();
+    OpenInIde(projectRoot_, exeDir_ / "managed", ParseSolutionFormat(e.Settings().scriptSolution), absolute, line);
+}
+
+void EditorApp::OpenCSharpProject() {
+    Engine& e = Engine::Get();
+    OpenInIde(projectRoot_, exeDir_ / "managed", ParseSolutionFormat(e.Settings().scriptSolution), {}, 0);
+    SetStatus("Opening the C# project...");
+}
+
+void EditorApp::DrawProjectSettings() {
+    Engine& e = Engine::Get();
+    ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Project Settings", &showSettings_)) { ImGui::End(); return; }
+    ProjectSettings& s = e.MutableSettings();
+    char buf[256];
+    auto textField = [&](const char* label, std::string& v) {
+        std::snprintf(buf, sizeof(buf), "%s", v.c_str());
+        if (ImGui::InputText(label, buf, sizeof(buf))) v = buf;
+    };
+    if (ImGui::CollapsingHeader("Player", ImGuiTreeNodeFlags_DefaultOpen)) {
+        textField("Product name", s.productName);
+        textField("Company name", s.companyName);
+        textField("Version", s.version);
+        {
+            static const char* kFormats[] = {"Auto", ".sln", ".slnx"};
+            int f = (int)ParseSolutionFormat(s.scriptSolution);
+            if (ImGui::Combo("Script solution", &f, kFormats, 3)) s.scriptSolution = SolutionFormatName((SolutionFormat)f);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Solution file used to open scripts in Visual Studio / Rider.\nAuto picks .slnx when the installed Visual Studio supports it.");
+        }
+        if (ImGui::BeginCombo("Start scene", s.startScene.c_str())) {
+            for (auto& r : AssetDatabase::Get().All())
+                if (r.type == AssetType::Scene && ImGui::Selectable(r.path.c_str(), r.path == s.startScene)) s.startScene = r.path;
+            ImGui::EndCombo();
+        }
+    }
+    if (ImGui::CollapsingHeader("Physics & Time", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::DragFloat3("Gravity", &s.gravity.x, 0.05f);
+        ImGui::DragFloat("Fixed timestep", &s.fixedTimestep, 0.001f, 0.001f, 0.1f, "%.4f s");
+    }
+    if (ImGui::CollapsingHeader("Layers & Collision Matrix")) {
+        // Layer names (the first 8 are reserved for built-in use, 8..31 are free).
+        if (ImGui::TreeNode("Layer names")) {
+            for (int i = 0; i < 32; ++i) {
+                ImGui::PushID(i);
+                std::snprintf(buf, sizeof(buf), "%s", s.layerNames[(size_t)i].c_str());
+                ImGui::SetNextItemWidth(220);
+                std::string label = "Layer " + std::to_string(i);
+                if (ImGui::InputText(label.c_str(), buf, sizeof(buf))) s.layerNames[(size_t)i] = buf;
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+        // Matrix: only layers that have a name.
+        std::vector<int> named;
+        for (int i = 0; i < 32; ++i) if (!s.layerNames[(size_t)i].empty()) named.push_back(i);
+        if (ImGui::BeginTable("##matrix", (int)named.size() + 1, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Borders)) {
+            ImGui::TableSetupColumn("");
+            for (int j : named) ImGui::TableSetupColumn(s.layerNames[(size_t)j].c_str());
+            ImGui::TableHeadersRow();
+            for (int i : named) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(s.layerNames[(size_t)i].c_str());
+                for (size_t c = 0; c < named.size(); ++c) {
+                    int j = named[c];
+                    ImGui::TableSetColumnIndex((int)c + 1);
+                    bool on = (s.collisionMatrix[(size_t)i] >> j) & 1u;
+                    ImGui::PushID(i * 64 + j);
+                    if (ImGui::Checkbox("##c", &on)) {
+                        if (on) { s.collisionMatrix[(size_t)i] |= 1u << j; s.collisionMatrix[(size_t)j] |= 1u << i; }
+                        else { s.collisionMatrix[(size_t)i] &= ~(1u << j); s.collisionMatrix[(size_t)j] &= ~(1u << i); }
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Save")) {
+        if (e.SaveProjectSettings()) SetStatus("Project settings saved");
+    }
+    ImGui::End();
+}
+
+}  // namespace prism::editor

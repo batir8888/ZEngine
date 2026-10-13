@@ -1,0 +1,156 @@
+using System.Runtime.InteropServices;
+
+namespace PrismEngine.Interop
+{
+    // Mirrors prism::NativeApi in engine/include/prism/Interop.h. Keep member order identical.
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeApi
+    {
+        public ulong Size;
+
+        // application
+        public delegate* unmanaged[Cdecl]<int, byte*, void> Log;
+        public delegate* unmanaged[Cdecl]<void> Quit;
+
+        // time
+        public delegate* unmanaged[Cdecl]<float> TimeTime;
+        public delegate* unmanaged[Cdecl]<float> TimeDeltaTime;
+        public delegate* unmanaged[Cdecl]<float> TimeFixedDeltaTime;
+        public delegate* unmanaged[Cdecl]<int> TimeFrameCount;
+        public delegate* unmanaged[Cdecl]<float> TimeGetScale;
+        public delegate* unmanaged[Cdecl]<float, void> TimeSetScale;
+
+        // input
+        public delegate* unmanaged[Cdecl]<int, int> InputKeyDown;
+        public delegate* unmanaged[Cdecl]<int, int> InputKeyPressed;
+        public delegate* unmanaged[Cdecl]<int, int> InputKeyReleased;
+        public delegate* unmanaged[Cdecl]<int, int> InputMouseDown;
+        public delegate* unmanaged[Cdecl]<int, int> InputMousePressed;
+        public delegate* unmanaged[Cdecl]<int, int> InputMouseReleased;
+        public delegate* unmanaged[Cdecl]<float*, void> InputMousePosition;
+        public delegate* unmanaged[Cdecl]<float*, void> InputMouseDelta;
+        public delegate* unmanaged[Cdecl]<float> InputMouseWheel;
+        public delegate* unmanaged[Cdecl]<int*, void> ScreenSize;
+
+        // game objects
+        public delegate* unmanaged[Cdecl]<byte*, uint, uint> GoCreate;
+        public delegate* unmanaged[Cdecl]<int, uint> GoCreatePrimitive;
+        public delegate* unmanaged[Cdecl]<uint, void> GoDestroy;
+        public delegate* unmanaged[Cdecl]<uint, int> GoExists;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> GoGetName;
+        public delegate* unmanaged[Cdecl]<uint, byte*, void> GoSetName;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> GoGetTag;
+        public delegate* unmanaged[Cdecl]<uint, byte*, void> GoSetTag;
+        public delegate* unmanaged[Cdecl]<uint, int> GoGetLayer;
+        public delegate* unmanaged[Cdecl]<uint, int, void> GoSetLayer;
+        public delegate* unmanaged[Cdecl]<uint, int> GoGetActiveSelf;
+        public delegate* unmanaged[Cdecl]<uint, int> GoGetActiveInHierarchy;
+        public delegate* unmanaged[Cdecl]<uint, int, void> GoSetActive;
+        public delegate* unmanaged[Cdecl]<byte*, uint> GoFind;
+        public delegate* unmanaged[Cdecl]<byte*, uint> GoFindWithTag;
+        public delegate* unmanaged[Cdecl]<uint, uint, uint> GoInstantiate;
+        public delegate* unmanaged[Cdecl]<uint, int> GoComponentCount;
+        public delegate* unmanaged[Cdecl]<uint, int, uint> GoComponentAt;
+        public delegate* unmanaged[Cdecl]<uint, byte*, uint> GoAddComponent;
+        public delegate* unmanaged[Cdecl]<uint, byte*, uint> GoAddScript;
+
+        // components
+        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> CompGetType;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> CompGetScriptType;
+        public delegate* unmanaged[Cdecl]<uint, uint> CompGetGameObject;
+        public delegate* unmanaged[Cdecl]<uint, void> CompDestroy;
+        public delegate* unmanaged[Cdecl]<uint, int> CompGetEnabled;
+        public delegate* unmanaged[Cdecl]<uint, int, void> CompSetEnabled;
+        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropGetFloat;
+        public delegate* unmanaged[Cdecl]<uint, byte*, float, int> PropSetFloat;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int*, int> PropGetInt;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> PropSetInt;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int*, int> PropGetBool;
+        public delegate* unmanaged[Cdecl]<uint, byte*, int, int> PropSetBool;
+        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropGetVec3;
+        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropSetVec3;
+        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropGetColor;
+        public delegate* unmanaged[Cdecl]<uint, byte*, float*, int> PropSetColor;
+        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, int, int> PropGetString;
+        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, int> PropSetString;
+
+        // transform
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetPosition;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfSetPosition;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetLocalPosition;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfSetLocalPosition;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetRotation;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfSetRotation;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetLocalRotation;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfSetLocalRotation;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetLocalScale;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfSetLocalScale;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> TfGetLossyScale;
+        public delegate* unmanaged[Cdecl]<uint, uint> TfGetParent;
+        public delegate* unmanaged[Cdecl]<uint, uint, int, void> TfSetParent;
+        public delegate* unmanaged[Cdecl]<uint, int> TfChildCount;
+        public delegate* unmanaged[Cdecl]<uint, int, uint> TfGetChild;
+        public delegate* unmanaged[Cdecl]<uint, int> TfSiblingIndex;
+
+        // scene
+        public delegate* unmanaged[Cdecl]<byte*, void> SceneLoad;
+        public delegate* unmanaged[Cdecl]<int> SceneObjectCount;
+        public delegate* unmanaged[Cdecl]<int, uint> SceneObjectAt;
+
+        // physics
+        public delegate* unmanaged[Cdecl]<uint, float*, int> RbGetVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, int> RbSetVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, int> RbGetAngularVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, int> RbSetAngularVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, int, int> RbAddForce;
+        public delegate* unmanaged[Cdecl]<uint, float*, int, int> RbAddTorque;
+        public delegate* unmanaged[Cdecl]<float*, float*, float, float*, uint*, int> PhysRaycast;
+        public delegate* unmanaged[Cdecl]<float*, void> PhysGetGravity;
+        public delegate* unmanaged[Cdecl]<float*, void> PhysSetGravity;
+
+        // audio
+        public delegate* unmanaged[Cdecl]<uint, int> AudioPlay;
+        public delegate* unmanaged[Cdecl]<uint, void> AudioStop;
+        public delegate* unmanaged[Cdecl]<uint, int> AudioIsPlaying;
+
+        // generic component methods
+        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, float, float*, int> CompCall;
+        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, int, int> CompQueryString;
+
+        // UI
+        public delegate* unmanaged[Cdecl]<int> UiPointerOver;
+
+        // physics queries / character controller
+        public delegate* unmanaged[Cdecl]<int, float*, float*, float*, float, float, int, int, float*, uint*, int, int> PhysQuery;
+        public delegate* unmanaged[Cdecl]<uint, float*, int> CcMove;
+        public delegate* unmanaged[Cdecl]<uint, int> CcIsGrounded;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> CcGetVelocity;
+
+        // engine services
+        public delegate* unmanaged[Cdecl]<byte*, byte*, byte*, float, float*, byte*, int, int> EngineCall;
+        public delegate* unmanaged[Cdecl]<float*, float*, float*, float, void> DebugDrawLine;
+        public delegate* unmanaged[Cdecl]<int, float> GamepadAxis;
+        public delegate* unmanaged[Cdecl]<int, int> GamepadButton;
+        public delegate* unmanaged[Cdecl]<int> GamepadConnected;
+    }
+
+    // Mirrors prism::ManagedApi. Filled in by NativeEntry.Initialize.
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct ManagedApi
+    {
+        public ulong Size;
+        public delegate* unmanaged[Cdecl]<uint, uint, byte*, nint> CreateScript;
+        public delegate* unmanaged[Cdecl]<nint, byte*, void> ApplyFields;
+        public delegate* unmanaged[Cdecl]<nint, int, int> Invoke;
+        public delegate* unmanaged[Cdecl]<nint, void> DestroyScript;
+        public delegate* unmanaged[Cdecl]<nint, byte*, int, int> GetFields;
+        public delegate* unmanaged[Cdecl]<byte*, int> LoadScripts;
+        public delegate* unmanaged[Cdecl]<void> UnloadScripts;
+        public delegate* unmanaged[Cdecl]<byte*, byte*, byte*, int, int> CompileScripts;
+        public delegate* unmanaged[Cdecl]<byte*, int, int> ListScriptTypes;
+        public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> DescribeType;
+        public delegate* unmanaged[Cdecl]<void> Shutdown;
+        public delegate* unmanaged[Cdecl]<nint, int, uint, float*, int> InvokeCollision;
+        public delegate* unmanaged[Cdecl]<uint, int, float, int> InvokeEvent;
+    }
+}

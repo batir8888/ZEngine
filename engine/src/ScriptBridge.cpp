@@ -1,0 +1,724 @@
+// Implements the native function table that managed (C#) code calls into.
+#include <cstring>
+
+#include "prism/Engine.h"
+#include "prism/Interop.h"
+#include "prism/Picking.h"
+#include "prism/Platform.h"
+#include "prism/SceneSerializer.h"
+
+namespace prism {
+
+namespace {
+
+Scene& S() { return Engine::Get().GetScene(); }
+GameObject* GO(uint32_t id) { return S().Find(id); }
+Transform* TF(uint32_t goId) {
+    GameObject* g = GO(goId);
+    return g ? g->transform : nullptr;
+}
+
+int CopyStr(const std::string& s, char* buf, int cap) {
+    if (buf && cap > 0) {
+        size_t n = std::min<size_t>(s.size(), (size_t)cap - 1);
+        std::memcpy(buf, s.data(), n);
+        buf[n] = 0;
+    }
+    return (int)s.size();
+}
+
+// Reads/writes one named property of a component through its Describe() method.
+struct PropAccess final : IArchive {
+    enum Kind { F, I, B, V3, Col, Str };
+    std::string target;
+    Kind kind;
+    bool set;
+    bool found = false;
+    float f = 0;
+    int i = 0;
+    Vec3 v;
+    Color c;
+    std::string s;
+
+    PropAccess(const char* name, Kind k, bool isSet) : target(name ? name : ""), kind(k), set(isSet) {}
+    bool Reading() const override { return set; }
+
+    bool Match(const PropInfo& p, Kind k) {
+        if (found || target != p.name) return false;
+        if (k != kind && !((k == I || k == B) && (kind == I || kind == B))) return false;
+        found = true;
+        return true;
+    }
+    void Bool(const PropInfo& p, bool& x) override {
+        if (!Match(p, B)) return;
+        if (set) x = kind == B ? (i != 0) : (i != 0); else i = x ? 1 : 0;
+    }
+    void Int(const PropInfo& p, int& x) override { if (Match(p, I)) { if (set) x = i; else i = x; } }
+    void Float(const PropInfo& p, float& x) override { if (Match(p, F)) { if (set) x = f; else f = x; } }
+    void Text(const PropInfo& p, std::string& x) override { if (Match(p, Str)) { if (set) x = s; else s = x; } }
+    void Vector(const PropInfo& p, Vec3& x) override { if (Match(p, V3)) { if (set) x = v; else v = x; } }
+    void Rotation(const PropInfo&, Quat&) override {}
+    void Colour(const PropInfo& p, Color& x) override { if (Match(p, Col)) { if (set) x = c; else c = x; } }
+    void Choice(const PropInfo& p, int& x, const char* const*, int) override { if (Match(p, I)) { if (set) x = i; else i = x; } }
+    void AssetRef(const PropInfo& p, std::string& x) override { if (Match(p, Str)) { if (set) x = s; else s = x; } }
+    void Raw(const PropInfo&, Json&) override {}
+};
+
+Component* Comp(uint32_t id) { return S().FindComponent(id); }
+
+// --- application ------------------------------------------------------------
+void N_Log(int level, const char* msg) {
+    Log::Write(level == 2 ? LogLevel::Error : level == 1 ? LogLevel::Warning : LogLevel::Info, msg ? msg : "");
+}
+void N_Quit() { Engine::Get().quitRequested = true; }
+
+// --- time --------------------------------------------------------------------
+float N_Time() { return (float)Engine::Get().time; }
+float N_DeltaTime() { return Engine::Get().deltaTime; }
+float N_FixedDeltaTime() { return Engine::Get().fixedDeltaTime; }
+int N_FrameCount() { return Engine::Get().frameCount; }
+float N_GetScale() { return Engine::Get().timeScale; }
+void N_SetScale(float s) { Engine::Get().timeScale = std::max(0.0f, s); }
+
+// --- input ---------------------------------------------------------------------
+int N_KeyDown(int k) { return Engine::Get().inputEnabled && Input::KeyDown(k); }
+int N_KeyPressed(int k) { return Engine::Get().inputEnabled && Input::KeyPressed(k); }
+int N_KeyReleased(int k) { return Engine::Get().inputEnabled && Input::KeyReleased(k); }
+int N_MouseDown(int b) { return Engine::Get().inputEnabled && Input::MouseDown(b); }
+int N_MousePressed(int b) { return Engine::Get().inputEnabled && Input::MousePressed(b); }
+int N_MouseReleased(int b) { return Engine::Get().inputEnabled && Input::MouseReleased(b); }
+void N_MousePosition(float* xy) {
+    Engine& e = Engine::Get();
+    Vec2 p = Input::MousePosition();
+    xy[0] = p.x - e.inputOrigin.x;
+    xy[1] = (float)e.screenHeight - (p.y - e.inputOrigin.y);  // bottom-left origin
+}
+void N_MouseDelta(float* xy) {
+    Vec2 d = Engine::Get().inputEnabled ? Input::MouseDelta() : Vec2{0, 0};
+    xy[0] = d.x;
+    xy[1] = -d.y;
+}
+float N_MouseWheel() { return Engine::Get().inputEnabled ? Input::Wheel() : 0.0f; }
+void N_ScreenSize(int* wh) {
+    wh[0] = Engine::Get().screenWidth;
+    wh[1] = Engine::Get().screenHeight;
+}
+
+// --- game objects ----------------------------------------------------------------
+uint32_t N_GoCreate(const char* name, uint32_t parent) {
+    Transform* p = parent ? TF(parent) : nullptr;
+    GameObject* go = S().Create(name ? name : "GameObject", p);
+    return go->id;
+}
+
+uint32_t N_GoCreatePrimitive(int type) {
+    static const char* names[] = {"Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"};
+    if (type < 0 || type > 5) return 0;
+    GameObject* go = S().Create(names[type]);
+    auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
+    mr->mesh = std::string("builtin:") + names[type];
+    AddPrimitiveCollider(*go, names[type]);
+    return go->id;
+}
+
+void N_GoDestroy(uint32_t id) {
+    if (GameObject* g = GO(id)) S().Destroy(g);
+}
+int N_GoExists(uint32_t id) { return GO(id) != nullptr; }
+int N_GoGetName(uint32_t id, char* buf, int cap) {
+    GameObject* g = GO(id);
+    return CopyStr(g ? g->name : std::string(), buf, cap);
+}
+void N_GoSetName(uint32_t id, const char* n) { if (GameObject* g = GO(id)) g->name = n ? n : ""; }
+int N_GoGetTag(uint32_t id, char* buf, int cap) {
+    GameObject* g = GO(id);
+    return CopyStr(g ? g->tag : std::string(), buf, cap);
+}
+void N_GoSetTag(uint32_t id, const char* t) { if (GameObject* g = GO(id)) g->tag = t ? t : "Untagged"; }
+int N_GoGetLayer(uint32_t id) { GameObject* g = GO(id); return g ? g->layer : 0; }
+void N_GoSetLayer(uint32_t id, int l) { if (GameObject* g = GO(id)) g->layer = l; }
+int N_GoGetActiveSelf(uint32_t id) { GameObject* g = GO(id); return g ? g->active : 0; }
+int N_GoGetActiveInHierarchy(uint32_t id) { GameObject* g = GO(id); return g ? g->ActiveInHierarchy() : 0; }
+void N_GoSetActive(uint32_t id, int a) { if (GameObject* g = GO(id)) g->active = a != 0; }
+
+uint32_t N_GoFind(const char* name) {
+    GameObject* g = name ? S().FindByName(name) : nullptr;
+    return g ? g->id : 0;
+}
+uint32_t N_GoFindWithTag(const char* tag) {
+    if (!tag) return 0;
+    for (GameObject* g : S().Objects())
+        if (g->tag == tag && g->ActiveInHierarchy()) return g->id;
+    return 0;
+}
+
+uint32_t N_GoInstantiate(uint32_t id, uint32_t parentId) {
+    GameObject* src = GO(id);
+    if (!src) return 0;
+    Json doc = SceneSerializer::SaveSubtree(*src);
+    Transform* parent = parentId ? TF(parentId) : nullptr;
+    Mat4 world = src->transform->LocalToWorld();
+    auto roots = SceneSerializer::Instantiate(S(), doc, parent);
+    if (roots.empty()) return 0;
+    GameObject* clone = roots[0];
+    if (!parent) {
+        // Clone at scene root keeps the original world pose.
+        Vec3 t, sc;
+        Quat q;
+        world.Decompose(t, q, sc);
+        clone->transform->localPosition = t;
+        clone->transform->localRotation = q;
+        clone->transform->localScale = sc;
+        clone->transform->MarkDirty();
+    }
+    Engine::Get().Scripts().FlushPending(S());
+    return clone->id;
+}
+
+int N_GoComponentCount(uint32_t id) { GameObject* g = GO(id); return g ? (int)g->Components().size() : 0; }
+uint32_t N_GoComponentAt(uint32_t id, int index) {
+    GameObject* g = GO(id);
+    if (!g || index < 0 || index >= (int)g->Components().size()) return 0;
+    return g->Components()[(size_t)index]->id;
+}
+uint32_t N_GoAddComponent(uint32_t id, const char* type) {
+    GameObject* g = GO(id);
+    if (!g || !type) return 0;
+    Component* c = g->AddComponent(type);
+    return c ? c->id : 0;
+}
+uint32_t N_GoAddScript(uint32_t id, const char* scriptType) {
+    GameObject* g = GO(id);
+    if (!g || !scriptType) return 0;
+    auto* sc = static_cast<ScriptComponent*>(g->AddComponent("Script"));
+    if (!sc) return 0;
+    sc->scriptType = scriptType;
+    Engine::Get().Scripts().FlushPending(S());
+    return sc->id;
+}
+
+// --- components -----------------------------------------------------------------------
+int N_CompGetType(uint32_t id, char* buf, int cap) {
+    Component* c = Comp(id);
+    return CopyStr(c ? std::string(c->TypeName()) : std::string(), buf, cap);
+}
+int N_CompGetScriptType(uint32_t id, char* buf, int cap) {
+    auto* sc = dynamic_cast<ScriptComponent*>(Comp(id));
+    return CopyStr(sc ? sc->scriptType : std::string(), buf, cap);
+}
+uint32_t N_CompGetGameObject(uint32_t id) { Component* c = Comp(id); return c && c->gameObject ? c->gameObject->id : 0; }
+void N_CompDestroy(uint32_t id) {
+    Component* c = Comp(id);
+    if (c && c->gameObject) c->gameObject->RemoveComponent(c);
+}
+int N_CompGetEnabled(uint32_t id) { Component* c = Comp(id); return c ? c->enabled : 0; }
+void N_CompSetEnabled(uint32_t id, int e) { if (Component* c = Comp(id)) c->enabled = e != 0; }
+
+int N_PropGetFloat(uint32_t id, const char* n, float* out) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::F, false);
+    c->Describe(a);
+    if (a.found) *out = a.f;
+    return a.found;
+}
+int N_PropSetFloat(uint32_t id, const char* n, float v) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::F, true);
+    a.f = v;
+    c->Describe(a);
+    return a.found;
+}
+int N_PropGetInt(uint32_t id, const char* n, int* out) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::I, false);
+    c->Describe(a);
+    if (a.found) *out = a.i;
+    return a.found;
+}
+int N_PropSetInt(uint32_t id, const char* n, int v) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::I, true);
+    a.i = v;
+    c->Describe(a);
+    return a.found;
+}
+int N_PropGetBool(uint32_t id, const char* n, int* out) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::B, false);
+    c->Describe(a);
+    if (a.found) *out = a.i;
+    return a.found;
+}
+int N_PropSetBool(uint32_t id, const char* n, int v) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::B, true);
+    a.i = v;
+    c->Describe(a);
+    return a.found;
+}
+int N_PropGetVec3(uint32_t id, const char* n, float* out) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::V3, false);
+    c->Describe(a);
+    if (a.found) { out[0] = a.v.x; out[1] = a.v.y; out[2] = a.v.z; }
+    return a.found;
+}
+int N_PropSetVec3(uint32_t id, const char* n, const float* v) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::V3, true);
+    a.v = {v[0], v[1], v[2]};
+    c->Describe(a);
+    return a.found;
+}
+int N_PropGetColor(uint32_t id, const char* n, float* out) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::Col, false);
+    c->Describe(a);
+    if (a.found) { out[0] = a.c.r; out[1] = a.c.g; out[2] = a.c.b; out[3] = a.c.a; }
+    return a.found;
+}
+int N_PropSetColor(uint32_t id, const char* n, const float* v) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::Col, true);
+    a.c = {v[0], v[1], v[2], v[3]};
+    c->Describe(a);
+    return a.found;
+}
+int N_PropGetString(uint32_t id, const char* n, char* buf, int cap) {
+    Component* c = Comp(id);
+    if (!c) return -1;
+    PropAccess a(n, PropAccess::Str, false);
+    c->Describe(a);
+    if (!a.found) return -1;
+    return CopyStr(a.s, buf, cap);
+}
+int N_PropSetString(uint32_t id, const char* n, const char* v) {
+    Component* c = Comp(id);
+    if (!c) return 0;
+    PropAccess a(n, PropAccess::Str, true);
+    a.s = v ? v : "";
+    c->Describe(a);
+    return a.found;
+}
+
+// --- transform ---------------------------------------------------------------------------
+void N_TfGetPosition(uint32_t g, float* o) { if (auto* t = TF(g)) { Vec3 p = t->Position(); o[0] = p.x; o[1] = p.y; o[2] = p.z; } }
+void N_TfSetPosition(uint32_t g, const float* v) { if (auto* t = TF(g)) t->SetPosition({v[0], v[1], v[2]}); }
+void N_TfGetLocalPosition(uint32_t g, float* o) { if (auto* t = TF(g)) { o[0] = t->localPosition.x; o[1] = t->localPosition.y; o[2] = t->localPosition.z; } }
+void N_TfSetLocalPosition(uint32_t g, const float* v) { if (auto* t = TF(g)) { t->localPosition = {v[0], v[1], v[2]}; t->MarkDirty(); } }
+void N_TfGetRotation(uint32_t g, float* o) { if (auto* t = TF(g)) { Quat q = t->Rotation(); o[0] = q.x; o[1] = q.y; o[2] = q.z; o[3] = q.w; } }
+void N_TfSetRotation(uint32_t g, const float* v) { if (auto* t = TF(g)) t->SetRotation(Quat{v[0], v[1], v[2], v[3]}.Normalized()); }
+void N_TfGetLocalRotation(uint32_t g, float* o) { if (auto* t = TF(g)) { Quat q = t->localRotation; o[0] = q.x; o[1] = q.y; o[2] = q.z; o[3] = q.w; } }
+void N_TfSetLocalRotation(uint32_t g, const float* v) { if (auto* t = TF(g)) { t->localRotation = Quat{v[0], v[1], v[2], v[3]}.Normalized(); t->MarkDirty(); } }
+void N_TfGetLocalScale(uint32_t g, float* o) { if (auto* t = TF(g)) { o[0] = t->localScale.x; o[1] = t->localScale.y; o[2] = t->localScale.z; } }
+void N_TfSetLocalScale(uint32_t g, const float* v) { if (auto* t = TF(g)) { t->localScale = {v[0], v[1], v[2]}; t->MarkDirty(); } }
+void N_TfGetLossyScale(uint32_t g, float* o) { if (auto* t = TF(g)) { Vec3 s = t->LossyScale(); o[0] = s.x; o[1] = s.y; o[2] = s.z; } }
+uint32_t N_TfGetParent(uint32_t g) { auto* t = TF(g); return t && t->Parent() ? t->Parent()->gameObject->id : 0; }
+void N_TfSetParent(uint32_t g, uint32_t p, int keepWorld) {
+    auto* t = TF(g);
+    if (!t) return;
+    Transform* parent = p ? TF(p) : nullptr;
+    t->SetParent(parent, keepWorld != 0);
+}
+int N_TfChildCount(uint32_t g) { auto* t = TF(g); return t ? (int)t->Children().size() : 0; }
+uint32_t N_TfGetChild(uint32_t g, int i) {
+    auto* t = TF(g);
+    if (!t || i < 0 || i >= (int)t->Children().size()) return 0;
+    return t->Children()[(size_t)i]->gameObject->id;
+}
+int N_TfSiblingIndex(uint32_t g) { auto* t = TF(g); return t ? t->SiblingIndex() : 0; }
+
+// --- physics -------------------------------------------------------------------
+int N_RbGetVelocity(uint32_t go, float* o) {
+    Vec3 v;
+    if (!Engine::Get().Physics().GetVelocity(go, v)) return 0;
+    o[0] = v.x; o[1] = v.y; o[2] = v.z;
+    return 1;
+}
+int N_RbSetVelocity(uint32_t go, const float* v) { return Engine::Get().Physics().SetVelocity(go, {v[0], v[1], v[2]}); }
+int N_RbGetAngularVelocity(uint32_t go, float* o) {
+    Vec3 v;
+    if (!Engine::Get().Physics().GetAngularVelocity(go, v)) return 0;
+    o[0] = v.x; o[1] = v.y; o[2] = v.z;
+    return 1;
+}
+int N_RbSetAngularVelocity(uint32_t go, const float* v) { return Engine::Get().Physics().SetAngularVelocity(go, {v[0], v[1], v[2]}); }
+int N_RbAddForce(uint32_t go, const float* v, int mode) { return Engine::Get().Physics().AddForce(go, {v[0], v[1], v[2]}, (ForceMode)mode); }
+int N_RbAddTorque(uint32_t go, const float* v, int mode) { return Engine::Get().Physics().AddTorque(go, {v[0], v[1], v[2]}, (ForceMode)mode); }
+
+int N_PhysRaycast(const float* o, const float* d, float maxDist, float* out, uint32_t* goId) {
+    Engine& e = Engine::Get();
+    Vec3 origin{o[0], o[1], o[2]}, dir{d[0], d[1], d[2]};
+    if (e.Physics().Active()) {
+        PhysicsWorld::Hit h;
+        if (!e.Physics().Raycast(origin, dir, maxDist, h)) return 0;
+        out[0] = h.distance;
+        out[1] = h.point.x; out[2] = h.point.y; out[3] = h.point.z;
+        out[4] = h.normal.x; out[5] = h.normal.y; out[6] = h.normal.z;
+        *goId = h.object;
+        return 1;
+    }
+    // Edit mode: fall back to triangle-accurate picking against mesh renderers.
+    RaycastHit h;
+    if (!Raycast(e.GetScene(), Ray{origin, Normalize(dir)}, h, maxDist)) return 0;
+    out[0] = h.distance;
+    out[1] = h.point.x; out[2] = h.point.y; out[3] = h.point.z;
+    out[4] = h.normal.x; out[5] = h.normal.y; out[6] = h.normal.z;
+    *goId = h.object ? h.object->id : 0;
+    return 1;
+}
+void N_PhysGetGravity(float* o) {
+    Vec3 g = Engine::Get().Physics().gravity;
+    o[0] = g.x; o[1] = g.y; o[2] = g.z;
+}
+void N_PhysSetGravity(const float* v) { Engine::Get().Physics().gravity = {v[0], v[1], v[2]}; }
+
+// --- audio ------------------------------------------------------------------------
+int N_AudioPlay(uint32_t comp) { return Engine::Get().Audio().Play(Engine::Get().GetScene(), comp); }
+void N_AudioStop(uint32_t comp) { Engine::Get().Audio().Stop(comp); }
+int N_AudioIsPlaying(uint32_t comp) { return Engine::Get().Audio().IsPlaying(comp); }
+
+// --- generic component methods ---------------------------------------------------------
+int N_CompCall(uint32_t comp, const char* method, const char* sarg, float farg, float* result) {
+    Component* c = Comp(comp);
+    if (!c || !method) return 0;
+    std::string m = method, s = sarg ? sarg : "";
+    Engine& e = Engine::Get();
+    if (auto* ps = dynamic_cast<ParticleSystem*>(c)) {
+        if (m == "Play") { ps->Play(); return 1; }
+        if (m == "Stop") { ps->Stop(farg != 0.0f); return 1; }
+        if (m == "Clear") { ps->particles.clear(); return 1; }
+        if (m == "Emit") { ps->Emit((int)farg); return 1; }
+        if (m == "IsPlaying") { if (result) *result = ps->playing ? 1.0f : 0.0f; return 1; }
+        if (m == "ParticleCount") { if (result) *result = (float)ps->particles.size(); return 1; }
+        return 0;
+    }
+    if (dynamic_cast<Animator*>(c)) {
+        AnimationSystem& an = e.Animation();
+        if (m == "Play") return an.Play(e.GetScene(), comp, s, farg);
+        if (m == "SetFloat") return an.SetFloat(comp, s, farg);
+        if (m == "SetTrigger") return an.SetTrigger(comp, s, true);
+        if (m == "ResetTrigger") return an.SetTrigger(comp, s, false);
+        if (m == "GetFloat") {
+            float v = 0;
+            if (!an.GetFloat(comp, s, v)) return 0;
+            if (result) *result = v;
+            return 1;
+        }
+        if (m == "IsInTransition") {
+            if (result) *result = an.IsInTransition(comp) ? 1.0f : 0.0f;
+            return 1;
+        }
+        if (m == "GetNormalizedTime") {
+            std::string name;
+            float t = 0;
+            if (!an.CurrentState(comp, name, t)) return 0;
+            if (result) *result = t;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int N_CompQueryString(uint32_t comp, const char* method, char* buf, int cap) {
+    Component* c = Comp(comp);
+    if (!c || !method) return -1;
+    std::string m = method;
+    if (dynamic_cast<Animator*>(c) && m == "CurrentState") {
+        std::string name;
+        float t;
+        if (!Engine::Get().Animation().CurrentState(comp, name, t)) return -1;
+        return CopyStr(name, buf, cap);
+    }
+    return -1;
+}
+
+int N_UiPointerOver() { return Engine::Get().UI().PointerOverUI() ? 1 : 0; }
+
+// --- physics queries ----------------------------------------------------------------------
+int N_PhysQuery(int kind, const float* p0, const float* p1, const float* rot, float radius, float maxDist, int mask, int triggers,
+                float* hit, uint32_t* objects, int cap) {
+    Engine& e = Engine::Get();
+    PhysicsWorld& ph = e.Physics();
+    Vec3 a{p0[0], p0[1], p0[2]};
+    auto fill = [&](const PhysicsWorld::Hit& h) {
+        hit[0] = h.distance;
+        hit[1] = h.point.x; hit[2] = h.point.y; hit[3] = h.point.z;
+        hit[4] = h.normal.x; hit[5] = h.normal.y; hit[6] = h.normal.z;
+        if (objects && cap > 0) objects[0] = h.object;
+    };
+    if (kind == 0 || kind == 1) {
+        Vec3 d{p1[0], p1[1], p1[2]};
+        PhysicsWorld::Hit h;
+        if (ph.Active()) {
+            bool ok = kind == 0 ? ph.Raycast(a, d, maxDist, h, mask, triggers != 0) : ph.SphereCast(a, d, radius, maxDist, h, mask, triggers != 0);
+            if (!ok) return 0;
+            fill(h);
+            return 1;
+        }
+        if (kind != 0) return 0;
+        // Edit mode: triangle-accurate picking against mesh renderers.
+        RaycastHit rh;
+        if (!Raycast(e.GetScene(), Ray{a, Normalize(d)}, rh, maxDist > 0 ? maxDist : 1e5f)) return 0;
+        h.distance = rh.distance;
+        h.point = rh.point;
+        h.normal = rh.normal;
+        h.object = rh.object ? rh.object->id : 0;
+        fill(h);
+        return 1;
+    }
+    if (!ph.Active()) return 0;
+    // Extended kinds (FR-PHY-02):
+    //   4 box cast       p0 = center, p1 = [dir, halfExtents], rot
+    //   5 capsule cast   p0 = [point1, point2], p1 = dir, radius
+    //   6 overlap capsule p0 = [point1, point2], radius
+    //   kind | 0x100     "all" variant of a cast (0, 1, 4, 5): every hit, 7 floats each in `hit`, ids in `objects`
+    bool all = (kind & 0x100) != 0;
+    int base = kind & 0xFF;
+    if (base == 0 || base == 1 || base == 4 || base == 5) {
+        PhysicsWorld::QueryShape shape;
+        Vec3 origin = a, dir{p1[0], p1[1], p1[2]};
+        if (base == 1) { shape.kind = PhysicsWorld::QueryShape::Sphere; shape.radius = radius; }
+        if (base == 4) {
+            shape.kind = PhysicsWorld::QueryShape::Box;
+            shape.halfExtents = {p1[3], p1[4], p1[5]};
+            shape.rotation = rot ? Quat{rot[0], rot[1], rot[2], rot[3]}.Normalized() : Quat::Identity();
+        }
+        if (base == 5) {
+            Vec3 q1{p0[0], p0[1], p0[2]}, q2{p0[3], p0[4], p0[5]};
+            origin = (q1 + q2) * 0.5f;
+            shape.kind = PhysicsWorld::QueryShape::Capsule;
+            shape.p1 = q1 - origin;
+            shape.p2 = q2 - origin;
+            shape.radius = radius;
+        }
+        if (!all) {
+            PhysicsWorld::Hit h;
+            if (!ph.Cast(origin, shape, dir, maxDist, h, mask, triggers != 0)) return 0;
+            fill(h);
+            return 1;
+        }
+        std::vector<PhysicsWorld::Hit> hits;
+        int n = ph.CastAll(origin, shape, dir, maxDist, hits, mask, triggers != 0);
+        for (int i = 0; i < n && i < cap; ++i) {
+            const PhysicsWorld::Hit& h = hits[(size_t)i];
+            float* o = hit + i * 7;
+            o[0] = h.distance;
+            o[1] = h.point.x; o[2] = h.point.y; o[3] = h.point.z;
+            o[4] = h.normal.x; o[5] = h.normal.y; o[6] = h.normal.z;
+            if (objects) objects[i] = h.object;
+        }
+        return n;
+    }
+    std::vector<ObjectId> out;
+    int n = 0;
+    if (kind == 6) {
+        Vec3 q1{p0[0], p0[1], p0[2]}, q2{p0[3], p0[4], p0[5]};
+        PhysicsWorld::QueryShape shape;
+        shape.kind = PhysicsWorld::QueryShape::Capsule;
+        Vec3 c = (q1 + q2) * 0.5f;
+        shape.p1 = q1 - c;
+        shape.p2 = q2 - c;
+        shape.radius = radius;
+        n = ph.Overlap(c, shape, mask, triggers != 0, out);
+    } else if (kind == 2) {
+        n = ph.OverlapSphere(a, radius, mask, triggers != 0, out);
+    } else if (kind == 3) {
+        Quat q = rot ? Quat{rot[0], rot[1], rot[2], rot[3]}.Normalized() : Quat::Identity();
+        n = ph.OverlapBox(a, {p1[0], p1[1], p1[2]}, q, mask, triggers != 0, out);
+    }
+    for (int i = 0; i < n && i < cap; ++i) objects[i] = out[(size_t)i];
+    return n;
+}
+
+// --- engine services -------------------------------------------------------------------------
+int N_EngineCall(const char* service, const char* a1, const char* a2, float f, float* result, char* sbuf, int scap) {
+    if (!service) return 0;
+    Engine& e = Engine::Get();
+    std::string s = service, k = a1 ? a1 : "", v = a2 ? a2 : "";
+    auto num = [&](float x) { if (result) *result = x; return 1; };
+    auto str = [&](const std::string& x) { CopyStr(x, sbuf, scap); return 1; };
+
+    if (s.rfind("prefs.", 0) == 0) {
+        Json& p = e.Prefs();
+        std::string op = s.substr(6);
+        if (op == "has") return num(p.contains(k) ? 1.0f : 0.0f);
+        if (op == "getFloat") return num(p.contains(k) && p[k].is_number() ? p[k].get<float>() : f);
+        if (op == "getString") {
+            if (p.contains(k) && p[k].is_string()) return str(p[k].get<std::string>());
+            return str(v);
+        }
+        if (op == "setFloat") { p[k] = f; return 1; }
+        if (op == "setString") { p[k] = v; return 1; }
+        if (op == "delete") { p.erase(k); return 1; }
+        if (op == "deleteAll") { p = Json::object(); return 1; }
+        if (op == "save") return e.SavePrefs() ? 1 : 0;
+        return 0;
+    }
+    if (s == "audio.setGroupVolume") { e.Audio().SetGroupVolume(k, f); return 1; }
+    if (s == "audio.getGroupVolume") return num(e.Audio().GroupVolume(k));
+    if (s == "audio.setMasterVolume") { e.Audio().SetMasterVolume(f); return 1; }
+    if (s == "audio.getMasterVolume") return num(e.Audio().MasterVolume());
+    if (s == "app.dataPath") return str(Narrow(e.ProjectRoot().wstring()) + "/Assets");
+    if (s == "app.persistentDataPath") return str(Narrow(e.PersistentDataPath().generic_wstring()));
+    if (s == "app.productName") return str(e.Settings().productName);
+    if (s == "app.companyName") return str(e.Settings().companyName);
+    if (s == "app.version") return str(e.Settings().version);
+    if (s == "app.setTargetFrameRate") { e.targetFrameRate = f; return 1; }
+    if (s == "app.getTargetFrameRate") return num(e.targetFrameRate);
+    if (s == "app.setVSync") { e.vSyncCount = (int)f; return 1; }
+    if (s == "app.getVSync") return num((float)e.vSyncCount);
+    if (s == "screen.setFullscreen") { e.fullscreenRequest = f != 0 ? 1 : 0; return 1; }
+    if (s == "screen.setResolution") {
+        e.resolutionRequest[0] = (int)f;
+        e.resolutionRequest[1] = std::atoi(k.c_str());
+        e.fullscreenRequest = std::atoi(v.c_str());
+        return 1;
+    }
+    if (s == "cursor.setVisible") { e.cursorVisible = f != 0 ? 1 : 0; return 1; }
+    if (s == "cursor.getVisible") return num((float)e.cursorVisible);
+    if (s == "cursor.setLock") { e.cursorLock = (int)f; return 1; }
+    if (s == "cursor.getLock") return num((float)e.cursorLock);
+    return 0;
+}
+
+void N_DebugDrawLine(const float* a, const float* b, const float* c, float duration) {
+    Engine::Get().AddDebugLine({a[0], a[1], a[2]}, {b[0], b[1], b[2]}, {c[0], c[1], c[2], c[3]}, duration);
+}
+float N_GamepadAxis(int a) { return Engine::Get().inputEnabled ? Input::GamepadAxis(a) : 0.0f; }
+int N_GamepadButton(int b) { return Engine::Get().inputEnabled && Input::GamepadButtonDown(b); }
+int N_GamepadConnected() { return Input::GamepadConnected() ? 1 : 0; }
+
+int N_CcMove(uint32_t go, const float* m) { return Engine::Get().Physics().MoveCharacter(S(), go, {m[0], m[1], m[2]}); }
+int N_CcIsGrounded(uint32_t go) { return Engine::Get().Physics().CharacterGrounded(go) ? 1 : 0; }
+void N_CcGetVelocity(uint32_t go, float* o) {
+    Vec3 v;
+    if (Engine::Get().Physics().CharacterVelocity(go, v)) { o[0] = v.x; o[1] = v.y; o[2] = v.z; }
+    else { o[0] = o[1] = o[2] = 0; }
+}
+
+void N_SceneLoad(const char* path) { if (path) Engine::Get().RequestSceneLoad(path); }
+int N_SceneObjectCount() { return (int)S().Objects().size(); }
+uint32_t N_SceneObjectAt(int i) {
+    const auto& o = S().Objects();
+    return (i >= 0 && i < (int)o.size()) ? o[(size_t)i]->id : 0;
+}
+
+}  // namespace
+
+NativeApi MakeNativeApi() {
+    NativeApi a{};
+    a.size = sizeof(NativeApi);
+    a.Log = N_Log;
+    a.Quit = N_Quit;
+    a.TimeTime = N_Time;
+    a.TimeDeltaTime = N_DeltaTime;
+    a.TimeFixedDeltaTime = N_FixedDeltaTime;
+    a.TimeFrameCount = N_FrameCount;
+    a.TimeGetScale = N_GetScale;
+    a.TimeSetScale = N_SetScale;
+    a.InputKeyDown = N_KeyDown;
+    a.InputKeyPressed = N_KeyPressed;
+    a.InputKeyReleased = N_KeyReleased;
+    a.InputMouseDown = N_MouseDown;
+    a.InputMousePressed = N_MousePressed;
+    a.InputMouseReleased = N_MouseReleased;
+    a.InputMousePosition = N_MousePosition;
+    a.InputMouseDelta = N_MouseDelta;
+    a.InputMouseWheel = N_MouseWheel;
+    a.ScreenSize = N_ScreenSize;
+    a.GoCreate = N_GoCreate;
+    a.GoCreatePrimitive = N_GoCreatePrimitive;
+    a.GoDestroy = N_GoDestroy;
+    a.GoExists = N_GoExists;
+    a.GoGetName = N_GoGetName;
+    a.GoSetName = N_GoSetName;
+    a.GoGetTag = N_GoGetTag;
+    a.GoSetTag = N_GoSetTag;
+    a.GoGetLayer = N_GoGetLayer;
+    a.GoSetLayer = N_GoSetLayer;
+    a.GoGetActiveSelf = N_GoGetActiveSelf;
+    a.GoGetActiveInHierarchy = N_GoGetActiveInHierarchy;
+    a.GoSetActive = N_GoSetActive;
+    a.GoFind = N_GoFind;
+    a.GoFindWithTag = N_GoFindWithTag;
+    a.GoInstantiate = N_GoInstantiate;
+    a.GoComponentCount = N_GoComponentCount;
+    a.GoComponentAt = N_GoComponentAt;
+    a.GoAddComponent = N_GoAddComponent;
+    a.GoAddScript = N_GoAddScript;
+    a.CompGetType = N_CompGetType;
+    a.CompGetScriptType = N_CompGetScriptType;
+    a.CompGetGameObject = N_CompGetGameObject;
+    a.CompDestroy = N_CompDestroy;
+    a.CompGetEnabled = N_CompGetEnabled;
+    a.CompSetEnabled = N_CompSetEnabled;
+    a.PropGetFloat = N_PropGetFloat;
+    a.PropSetFloat = N_PropSetFloat;
+    a.PropGetInt = N_PropGetInt;
+    a.PropSetInt = N_PropSetInt;
+    a.PropGetBool = N_PropGetBool;
+    a.PropSetBool = N_PropSetBool;
+    a.PropGetVec3 = N_PropGetVec3;
+    a.PropSetVec3 = N_PropSetVec3;
+    a.PropGetColor = N_PropGetColor;
+    a.PropSetColor = N_PropSetColor;
+    a.PropGetString = N_PropGetString;
+    a.PropSetString = N_PropSetString;
+    a.TfGetPosition = N_TfGetPosition;
+    a.TfSetPosition = N_TfSetPosition;
+    a.TfGetLocalPosition = N_TfGetLocalPosition;
+    a.TfSetLocalPosition = N_TfSetLocalPosition;
+    a.TfGetRotation = N_TfGetRotation;
+    a.TfSetRotation = N_TfSetRotation;
+    a.TfGetLocalRotation = N_TfGetLocalRotation;
+    a.TfSetLocalRotation = N_TfSetLocalRotation;
+    a.TfGetLocalScale = N_TfGetLocalScale;
+    a.TfSetLocalScale = N_TfSetLocalScale;
+    a.TfGetLossyScale = N_TfGetLossyScale;
+    a.TfGetParent = N_TfGetParent;
+    a.TfSetParent = N_TfSetParent;
+    a.TfChildCount = N_TfChildCount;
+    a.TfGetChild = N_TfGetChild;
+    a.TfSiblingIndex = N_TfSiblingIndex;
+    a.SceneLoad = N_SceneLoad;
+    a.SceneObjectCount = N_SceneObjectCount;
+    a.SceneObjectAt = N_SceneObjectAt;
+    a.RbGetVelocity = N_RbGetVelocity;
+    a.RbSetVelocity = N_RbSetVelocity;
+    a.RbGetAngularVelocity = N_RbGetAngularVelocity;
+    a.RbSetAngularVelocity = N_RbSetAngularVelocity;
+    a.RbAddForce = N_RbAddForce;
+    a.RbAddTorque = N_RbAddTorque;
+    a.PhysRaycast = N_PhysRaycast;
+    a.PhysGetGravity = N_PhysGetGravity;
+    a.PhysSetGravity = N_PhysSetGravity;
+    a.AudioPlay = N_AudioPlay;
+    a.AudioStop = N_AudioStop;
+    a.AudioIsPlaying = N_AudioIsPlaying;
+    a.CompCall = N_CompCall;
+    a.CompQueryString = N_CompQueryString;
+    a.UiPointerOver = N_UiPointerOver;
+    a.PhysQuery = N_PhysQuery;
+    a.CcMove = N_CcMove;
+    a.CcIsGrounded = N_CcIsGrounded;
+    a.CcGetVelocity = N_CcGetVelocity;
+    a.EngineCall = N_EngineCall;
+    a.DebugDrawLine = N_DebugDrawLine;
+    a.GamepadAxis = N_GamepadAxis;
+    a.GamepadButton = N_GamepadButton;
+    a.GamepadConnected = N_GamepadConnected;
+    return a;
+}
+
+}  // namespace prism

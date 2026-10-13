@@ -1,0 +1,182 @@
+// Prism Engine — assets: meshes, textures, materials and the asset database.
+#pragma once
+
+#include "prism/Core.h"
+#include "prism/Math.h"
+
+namespace prism {
+
+class AnimationClip;
+class AnimatorController;
+struct ModelData;
+
+struct Vertex {
+    Vec3 position;
+    Vec3 normal;
+    Vec2 uv;
+};
+
+// Per-vertex skinning data: up to four joints (indices into the skin's joint list) with weights.
+struct SkinWeight {
+    uint8_t joints[4] = {0, 0, 0, 0};
+    float weights[4] = {0, 0, 0, 0};
+};
+
+class Mesh {
+public:
+    std::string name;
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    AABB bounds;
+    std::vector<SkinWeight> skin;     // empty for rigid meshes
+    std::vector<Mat4> bindPoses;      // inverse bind matrices, one per joint of the skin
+    bool IsSkinned() const { return !skin.empty(); }
+
+    void RecalculateBounds();
+    void RecalculateNormals();
+
+    // Renderer-owned GPU data (opaque).
+    std::shared_ptr<void> gpu;
+    bool gpuDirty = true;
+};
+
+// Import settings of a texture file, stored in its .meta under "importer" (FR-AST-04).
+struct TextureImportSettings {
+    enum Type : int { Default = 0, NormalMap = 1, Sprite = 2 };
+    int type = Default;
+    bool srgb = true;      // color data; normal maps are always linear
+    bool mipmaps = true;
+    int wrap = 0;          // 0 repeat, 1 clamp, 2 mirror
+    int filter = 2;        // 0 point, 1 bilinear, 2 trilinear
+    int aniso = 8;         // anisotropy for trilinear filtering (1 = off)
+    int maxSize = 8192;    // larger images are downscaled by halving on import
+
+    Json ToJson() const;
+    static TextureImportSettings FromJson(const Json& j);
+    bool operator==(const TextureImportSettings&) const = default;
+};
+
+class Texture {
+public:
+    std::string name;
+    int width = 0, height = 0;
+    int sourceWidth = 0, sourceHeight = 0;   // size of the image file before maxSize was applied
+    bool srgb = true;
+    bool mipmaps = true;
+    int wrapMode = 0, filterMode = 2, anisoLevel = 8;   // see TextureImportSettings
+    std::vector<uint8_t> rgba;  // RGBA8, row-major, top row first
+
+    std::shared_ptr<void> gpu;
+    bool gpuDirty = true;
+};
+
+class Material {
+public:
+    std::string name;
+    std::string shader = "Standard";  // "Standard" (Blinn-Phong lit) or "Unlit"
+    Color color{1, 1, 1, 1};
+    std::string albedoMap;            // texture asset reference, empty = none
+    std::string normalMap;            // tangent-space normal map (+Y up), empty = none
+    float normalScale = 1.0f;
+    Color emission{0, 0, 0, 1};
+    float specular = 0.25f;
+    float shininess = 32.0f;
+    Vec2 tiling{1, 1};
+    bool doubleSided = false;
+    int blendMode = 0;                // 0 opaque, 1 cutout (alpha test), 2 transparent (alpha blend)
+    float cutoff = 0.5f;              // alpha threshold for cutout
+
+    Json ToJson() const;
+    static std::shared_ptr<Material> FromJson(const Json& j, const std::string& name);
+};
+
+enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model };
+const char* AssetTypeName(AssetType t);
+
+struct AssetRecord {
+    Guid guid;
+    std::string path;  // project-relative, '/' separators, e.g. "Assets/Models/ship.obj"
+    AssetType type = AssetType::Unknown;
+    bool isFolder = false;
+};
+
+class AssetDatabase {
+public:
+    static AssetDatabase& Get();
+
+    void SetProjectRoot(const fs::path& root);
+    const fs::path& ProjectRoot() const { return root_; }
+    fs::path AssetsRoot() const { return root_ / "Assets"; }
+
+    // Scans Assets/, creating .meta files for new assets. Returns true if anything changed.
+    bool Refresh();
+
+    const AssetRecord* FindByGuid(const Guid& g) const;
+    const AssetRecord* FindByPath(std::string_view projectRelativePath) const;
+    const std::vector<AssetRecord>& All() const { return records_; }
+    uint64_t Version() const { return version_; }
+
+    // Reference strings: "builtin:<Name>" or a 32-digit GUID.
+    std::string RefFromPath(std::string_view projectRelativePath) const;
+    std::string PathFromRef(std::string_view ref) const;  // empty for builtin/unknown
+    fs::path AbsolutePath(std::string_view projectRelativePath) const { return root_ / fs::path(std::u8string(projectRelativePath.begin(), projectRelativePath.end())); }
+
+    std::shared_ptr<Mesh> LoadMesh(const std::string& ref);
+    std::shared_ptr<Texture> LoadTexture(const std::string& ref);
+    std::shared_ptr<Material> LoadMaterial(const std::string& ref);
+    std::shared_ptr<AnimationClip> LoadAnimationClip(const std::string& ref);
+    // 3D model (glTF/GLB) by asset GUID; its sub-assets are reachable through "<guid>#..." references.
+    std::shared_ptr<ModelData> LoadModel(const std::string& guid);
+    std::shared_ptr<AnimatorController> LoadAnimatorController(const std::string& ref);
+    // Parsed prefab file (reloaded when the file changes on disk); null when missing or invalid.
+    std::shared_ptr<const Json> LoadPrefabDoc(const std::string& ref);
+    uint64_t PrefabStamp(const std::string& ref);          // last write time of the prefab file
+    void InvalidatePrefab(const std::string& ref);
+    void InvalidateCaches();
+
+    // Texture import settings (defaults when the .meta has none). Setting them rewrites the .meta and reimports.
+    TextureImportSettings GetTextureImportSettings(std::string_view projectRelativePath) const;
+    bool SetTextureImportSettings(std::string_view projectRelativePath, const TextureImportSettings& settings);
+
+    // Authoring helpers (used by the editor).
+    std::string CreateMaterialAsset(const std::string& folder, const std::string& name);
+    std::string CreateScriptAsset(const std::string& folder, const std::string& className);
+    std::string UniquePath(const std::string& folder, const std::string& baseName, const std::string& ext) const;
+    bool SaveMaterial(const std::string& ref, const Material& m);
+    std::string CreateAnimationAsset(const std::string& folder, const std::string& name);
+    std::string CreateControllerAsset(const std::string& folder, const std::string& name);
+    bool SaveAnimationClip(const std::string& ref, const AnimationClip& clip);
+    bool SaveAnimatorController(const std::string& ref, const AnimatorController& controller);
+
+    // Builtin asset names for pickers.
+    static std::vector<std::string> BuiltinMeshes();
+    static std::vector<std::string> BuiltinMaterials();
+    static std::vector<std::string> BuiltinTextures();
+    static AssetType TypeFromExtension(const std::string& ext);
+
+    // Builtin primitives.
+    static std::shared_ptr<Mesh> CreateBuiltinMesh(const std::string& name);
+
+private:
+    void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out);
+
+    fs::path root_;
+    std::vector<AssetRecord> records_;
+    std::unordered_map<Guid, size_t, GuidHash> byGuid_;
+    std::unordered_map<std::string, size_t> byPath_;
+    uint64_t version_ = 0;
+
+    std::unordered_map<std::string, std::shared_ptr<Mesh>> meshCache_;
+    std::unordered_map<std::string, std::shared_ptr<Texture>> textureCache_;
+    std::unordered_map<std::string, std::shared_ptr<Material>> materialCache_;
+    std::unordered_map<std::string, std::shared_ptr<AnimationClip>> clipCache_;
+    std::unordered_map<std::string, std::shared_ptr<ModelData>> modelCache_;
+    std::unordered_map<std::string, std::shared_ptr<AnimatorController>> controllerCache_;
+    struct PrefabEntry {
+        std::shared_ptr<const Json> doc;
+        uint64_t stamp = 0;
+    };
+    std::unordered_map<std::string, PrefabEntry> prefabCache_;
+};
+
+}  // namespace prism

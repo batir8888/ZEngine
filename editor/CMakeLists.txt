@@ -1,0 +1,18 @@
+add_executable(prism_editor WIN32
+  src/main.cpp
+  src/EditorApp.cpp
+  src/Panels.cpp
+  src/SceneView.cpp
+  src/AnimationEditor.cpp
+  src/UIEditor.cpp
+  src/ProfilerWindow.cpp
+  src/LightingWindow.cpp
+  src/ScriptIde.cpp
+  src/EditorUtil.cpp)
+target_link_libraries(prism_editor PRIVATE prism_core imgui shell32 ole32 comdlg32)
+target_include_directories(prism_editor PRIVATE src)
+add_dependencies(prism_editor prism_managed prism_player)
+
+# Keep the player next to the editor (used by "Build Player").
+add_custom_command(TARGET prism_editor POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E echo "Prism editor built.")

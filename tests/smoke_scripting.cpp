@@ -1,0 +1,741 @@
+// Scripting smoke test: boots CoreCLR, compiles C# 14 scripts with Roslyn, runs play mode, hot-reloads.
+#include <windows.h>
+
+#include <cstdio>
+
+#include "prism/Engine.h"
+#include "prism/Platform.h"
+#include "prism/SceneSerializer.h"
+#include "prism/ScriptSolution.h"
+
+using namespace prism;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); ++g_failures; } \
+    } while (0)
+
+static fs::path ExeDir() {
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return fs::path(buf).parent_path();
+}
+
+static bool Near(float a, float b, float eps = 1.0f) { return std::fabs(a - b) < eps; }
+
+int main() {
+    fs::path root = ExeDir() / "smoke_project";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    CHECK(CreateProjectOnDisk(root, "SmokeProject"));
+
+    // An extra script exercising much of the managed API (C# 14 features included).
+    WriteTextFile(root / "Assets" / "Scripts" / "SmokeTest.cs",
+                  R"(using System.Collections;
+using PrismEngine;
+
+public class SmokeTest : MonoBehaviour
+{
+    public int count = 3;
+    public string label = "hello";
+    public Color tint = Color.red;
+    public GameObject target;
+
+    int updates;
+
+    // C# 14: the 'field' keyword in a property accessor.
+    public int Score { get; set => field = Mathf.Max(0, value); }
+
+    void Awake()
+    {
+        Debug.Log("SmokeTest.Awake");
+        Debug.Log($"comp id={GetInstanceID()} gameObject is null: {ReferenceEquals(gameObject, null)}");
+        var go = gameObject;
+        Debug.Log($"go id={go?.GetInstanceID()} name={go?.name}");
+        var t = go.transform;
+        Debug.Log($"transform is null: {ReferenceEquals(t, null)}");
+    }
+
+    void Start()
+    {
+        Score = -5;                              // clamped to 0 by the C# 14 field-backed accessor
+        var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        cube.name = "SmokeCube";
+        cube.transform.position = new Vector3(1, 2, 3);
+        var clone = Instantiate(cube);
+        clone.name = "SmokeClone";
+        StartCoroutine(Routine());
+        Debug.Log($"SmokeTest.Start count={count} label={label} score={Score} target={(target != null ? target.name : "none")}");
+    }
+
+    IEnumerator Routine()
+    {
+        yield return new WaitForSeconds(0.25f);
+        var go = new GameObject("FromCoroutine");
+        go.AddComponent<Light>().intensity = 2f;
+    }
+
+    void Update() { updates++; }
+
+    void OnDestroy() { Debug.Log($"SmokeTest.OnDestroy after {updates} updates"); }
+}
+)");
+    // Collections, nested [Serializable] types and display attributes (FR-SCR-05).
+    WriteTextFile(root / "Assets" / "Scripts" / "Inventory.cs",
+                  R"(using System;
+using System.Collections.Generic;
+using PrismEngine;
+
+public enum Rarity { Common, Rare, Epic }
+
+[Serializable]
+public struct Item
+{
+    public string name;
+    public int count;
+    public Rarity rarity;
+}
+
+[Serializable]
+public class Stats
+{
+    [Min(0)] public float health = 100f;
+    public Vector3 spawn = new Vector3(1, 2, 3);
+    public Transform anchor;
+}
+
+public class Inventory : MonoBehaviour
+{
+    [Space(12), Header("Items")] public Item[] items = { new Item { name = "sword", count = 1 } };
+    public List<int> ids = new() { 4, 5 };
+    public List<Transform> waypoints = new();
+    public Stats stats = new();
+    [TextArea(2, 5)] public string notes = "";
+    [SerializeField] List<string> tags = new();
+    public int totalCount;
+
+    void Start()
+    {
+        foreach (var it in items) totalCount += it.count;
+        foreach (int i in ids) totalCount += i;
+        if (waypoints.Count == 2 && waypoints[1] != null && stats.anchor == waypoints[0]) totalCount += 1000;
+        totalCount += tags.Count * 10000;
+    }
+}
+)");
+    // Attach it to the camera, with a serialized object reference to the Cube.
+    {
+        std::string text;
+        ReadTextFile(root / "Assets" / "Scenes" / "Main.scene", text);
+        Json doc = Json::parse(text);
+        ObjectId cubeId = 0, camId = 0;
+        for (auto& o : doc["objects"]) {
+            if (o["name"] == "Cube") cubeId = o["id"].get<ObjectId>();
+            if (o["name"] == "Main Camera") camId = o["id"].get<ObjectId>();
+        }
+        for (auto& o : doc["objects"]) {
+            if (o["id"].get<ObjectId>() != camId) continue;
+            Json comp = Json::object();
+            comp["type"] = "Script";
+            Json props = Json::object();
+            props["scriptType"] = "SmokeTest";
+            props["fields"] = Json::object({{"count", 7}, {"label", "from-scene"}, {"target", Json::object({{"$ref", cubeId}})}});
+            comp["props"] = props;
+            o["components"].push_back(comp);
+        }
+        for (auto& o : doc["objects"]) {
+            if (o["id"].get<ObjectId>() != cubeId) continue;
+            Json items = Json::array({Json::object({{"name", "bow"}, {"count", 2}, {"rarity", "Epic"}}),
+                                      Json::object({{"name", "arrow"}, {"count", 30}, {"rarity", "Common"}})});
+            Json fields = Json::object({{"items", items},
+                                        {"ids", Json::array({100, 200})},
+                                        {"waypoints", Json::array({Json::object({{"$ref", camId}}), Json::object({{"$ref", cubeId}})})},
+                                        {"stats", Json::object({{"health", 55.5}, {"anchor", Json::object({{"$ref", camId}})}})},
+                                        {"tags", Json::array({"a", "b"})}});
+            Json comp = Json::object({{"type", "Script"}, {"props", Json::object({{"scriptType", "Inventory"}, {"fields", fields}})}});
+            o["components"].push_back(comp);
+        }
+        WriteTextFile(root / "Assets" / "Scenes" / "Main.scene", doc.dump(2));
+    }
+
+    Engine::Config cfg;
+    cfg.projectRoot = root;
+    cfg.managedDir = ExeDir() / "managed";
+    Engine& engine = Engine::Get();
+    CHECK(engine.Initialize(cfg));
+    CHECK(engine.Scripts().Ready());
+    CHECK(engine.ScriptsOk());
+    if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
+
+    // IDE project files: .sln + .slnx + .csproj, stable between calls, referencing the scripting API.
+    {
+        bool ok = false;
+        ScriptSolutionFiles f = WriteScriptSolution(root, ExeDir() / "managed", &ok);
+        CHECK(ok);
+        CHECK(fs::exists(f.sln) && fs::exists(f.slnx) && fs::exists(f.csproj));
+        CHECK(f.sln.extension() == ".sln" && f.slnx.extension() == ".slnx");
+        std::string csproj, slnx, sln;
+        CHECK(ReadTextFile(f.csproj, csproj) && ReadTextFile(f.slnx, slnx) && ReadTextFile(f.sln, sln));
+        CHECK(csproj.find("PrismEngine.dll") != std::string::npos);
+        CHECK(csproj.find("Assets\\**\\*.cs") != std::string::npos);
+        CHECK(slnx.find("<Project Path=\"Assembly-CSharp.csproj\"") != std::string::npos);
+        CHECK(sln.find("Assembly-CSharp.csproj") != std::string::npos);
+        auto stamp = fs::last_write_time(f.csproj);
+        WriteScriptSolution(root, ExeDir() / "managed");
+        CHECK(fs::last_write_time(f.csproj) == stamp);   // unchanged content is not rewritten
+    }
+
+    auto& types = engine.Scripts().ScriptTypes();
+    CHECK(engine.Scripts().HasType("Spinner"));
+    CHECK(engine.Scripts().HasType("Bobbing"));
+    CHECK(engine.Scripts().HasType("FlyCamera"));
+    CHECK(engine.Scripts().HasType("SmokeTest"));
+    std::printf("script types: %zu\n", types.size());
+
+    // Inspector metadata.
+    {
+        auto& f = engine.Scripts().Describe("Bobbing");
+        CHECK(f.size() == 2);
+        if (f.size() == 2) {
+            CHECK(f[0].name == "amplitude" && f[0].type == "float" && f[0].hasRange && Near(f[0].rangeMax, 3.0f, 0.01f));
+            CHECK(f[1].name == "speed");
+        }
+        auto& s = engine.Scripts().Describe("SmokeTest");
+        bool hasTarget = false;
+        for (auto& x : s) if (x.name == "target") hasTarget = true;
+        CHECK(hasTarget);
+
+        auto& inv = engine.Scripts().Describe("Inventory");
+        auto find = [&](const char* n) -> const ScriptFieldInfo* {
+            for (auto& x : inv) if (x.name == n) return &x;
+            return nullptr;
+        };
+        const ScriptFieldInfo* items = find("items");
+        CHECK(items && items->type == "list" && items->element.size() == 1);
+        if (items && items->element.size() == 1) {
+            CHECK(items->element[0].type == "struct" && items->element[0].fields.size() == 3);
+            CHECK(items->space > 11.0f && items->header == "Items");
+            CHECK(items->value.is_array() && items->value.size() == 1 && items->value[0]["name"] == "sword");
+            if (items->element[0].fields.size() == 3) CHECK(items->element[0].fields[2].enumNames.size() == 3);
+        }
+        const ScriptFieldInfo* stats = find("stats");
+        CHECK(stats && stats->type == "struct" && stats->fields.size() == 3);
+        if (stats && stats->fields.size() == 3) {
+            CHECK(stats->fields[0].hasMin && Near(stats->value["health"].get<float>(), 100.0f, 0.01f));
+            CHECK(stats->fields[2].type == "ref" && stats->fields[2].refType == "Transform");
+        }
+        CHECK(find("ids") && find("ids")->element.size() == 1 && find("ids")->element[0].type == "int");
+        CHECK(find("waypoints") && find("waypoints")->element[0].type == "ref");
+        CHECK(find("notes") && find("notes")->lines == 5);
+        CHECK(find("tags") != nullptr);   // private [SerializeField] List<string>
+    }
+
+    CHECK(engine.OpenScene("Assets/Scenes/Main.scene"));
+    Scene& scene = engine.GetScene();
+    GameObject* cube = scene.FindByName("Cube");
+    GameObject* sphere = scene.FindByName("Sphere");
+    CHECK(cube && sphere);
+    size_t objectsBefore = scene.Objects().size();
+    float startY = sphere->transform->localPosition.y;
+
+    CHECK(engine.EnterPlay());
+    for (int i = 0; i < 60; ++i) engine.Tick(1.0f / 60.0f);
+
+    // Spinner: 45 deg/s for one second about Y.
+    float yaw = scene.FindByName("Cube")->transform->localRotation.ToEuler().y;
+    std::printf("cube yaw after 1s: %.2f\n", yaw);
+    CHECK(Near(yaw, 45.0f, 2.0f));
+    // Bobbing moved the sphere.
+    float y = scene.FindByName("Sphere")->transform->localPosition.y;
+    std::printf("sphere y after 1s: %.3f (start %.3f)\n", y, startY);
+    CHECK(std::fabs(y - startY) > 0.05f);
+    // Script-created objects exist (primitive, instantiate, coroutine).
+    CHECK(scene.FindByName("SmokeCube") != nullptr);
+    CHECK(scene.FindByName("SmokeClone") != nullptr);
+    CHECK(scene.FindByName("FromCoroutine") != nullptr);
+    if (GameObject* sc = scene.FindByName("SmokeClone")) CHECK(Near(sc->transform->Position().y, 2.0f, 0.01f));
+    CHECK(scene.Objects().size() > objectsBefore);
+
+    // Live field values reflect serialized data.
+    {
+        GameObject* cam = scene.FindByName("Main Camera");
+        ScriptComponent* st = nullptr;
+        for (auto& c : cam->Components()) if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) if (s->scriptType == "SmokeTest") st = s;
+        CHECK(st != nullptr);
+        if (st) {
+            Json live = engine.Scripts().LiveFields(*st);
+            CHECK(live.value("count", 0) == 7);
+            CHECK(live.value("label", std::string()) == "from-scene");
+            CHECK(live["target"]["$ref"].get<ObjectId>() == scene.FindByName("Cube")->id);
+            // Inspector edits during play reach the running instance.
+            engine.Scripts().ApplyLiveField(*st, "count", 42);
+            CHECK(engine.Scripts().LiveFields(*st).value("count", 0) == 42);
+        }
+
+        ScriptComponent* inv = nullptr;
+        for (auto& c : scene.FindByName("Cube")->Components())
+            if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) if (s->scriptType == "Inventory") inv = s;
+        CHECK(inv != nullptr);
+        if (inv) {
+            Json live = engine.Scripts().LiveFields(*inv);
+            // 2 + 30 items, 100 + 200 ids, +1000 for resolved component refs in a list and a nested class, +20000 for tags.
+            std::printf("inventory total: %d\n", live.value("totalCount", 0));
+            CHECK(live.value("totalCount", 0) == 21332);
+            CHECK(live["items"].size() == 2 && live["items"][1]["name"] == "arrow" && live["items"][0]["rarity"] == "Epic");
+            CHECK(live["stats"]["anchor"]["$ref"].get<ObjectId>() == cam->id);
+            CHECK(Near(live["stats"]["health"].get<float>(), 55.5f, 0.001f));
+            CHECK(live["stats"]["spawn"].size() == 3);   // missing nested values keep their defaults
+            engine.Scripts().ApplyLiveField(*inv, "ids", Json::array({7, 8, 9}));
+            CHECK(engine.Scripts().LiveFields(*inv)["ids"].size() == 3);
+        }
+    }
+
+    engine.ExitPlay();
+    // Edit state restored.
+    CHECK(scene.Objects().size() == objectsBefore);
+    CHECK(scene.FindByName("SmokeCube") == nullptr);
+    CHECK(Near(scene.FindByName("Cube")->transform->localRotation.ToEuler().y, 0.0f, 0.01f));
+
+    // Compile error handling.
+    WriteTextFile(root / "Assets" / "Scripts" / "Broken.cs", "using PrismEngine;\npublic class Broken : MonoBehaviour { void Update() { int x = \"no\"; } }\n");
+    CHECK(!engine.RebuildScripts());
+    CHECK(engine.ScriptDiagnostics().find("CS0029") != std::string::npos);
+    CHECK(!engine.EnterPlay());   // play is refused while there are compile errors
+    std::printf("diagnostic: %s\n", engine.ScriptDiagnostics().c_str());
+
+    // Fix -> hot reload.
+    fs::remove(root / "Assets" / "Scripts" / "Broken.cs");
+    CHECK(engine.RebuildScripts());
+    CHECK(!engine.Scripts().HasType("Broken"));
+    CHECK(engine.Scripts().HasType("Spinner"));
+
+    // The sample from docs/SCRIPTING.md must compile as written.
+    WriteTextFile(root / "Assets" / "Scripts" / "DocSample.cs",
+                  R"(using PrismEngine;
+
+public class Mover : MonoBehaviour
+{
+    [Header("Движение")]
+    [Range(0f, 20f)] public float speed = 5f;
+    public Vector3 direction = Vector3.forward;
+    public GameObject target;
+    [SerializeField] int hits;
+    [HideInInspector] public float hidden;
+
+    public int Score { get; set => field = Mathf.Max(0, value); }
+
+    void Start() => Debug.Log($"{name} started");
+
+    void Update()
+    {
+        transform.Translate(direction.normalized * (speed * Time.deltaTime), Space.World);
+        if (Input.GetKeyDown(KeyCode.Space)) GetComponent<Rigidbody>()?.AddForce(Vector3.up * 5f, ForceMode.Impulse);
+    }
+
+    void OnCollisionEnter(Collision c) { hits++; Debug.Log($"hit {c.gameObject.name}"); }
+    void OnTriggerEnter(Collider other) => Destroy(other.gameObject);
+
+    System.Collections.IEnumerator Blink()
+    {
+        while (true)
+        {
+            GetComponent<MeshRenderer>().color = Color.red; yield return new WaitForSeconds(0.2f);
+            GetComponent<MeshRenderer>().color = Color.white; yield return new WaitForSeconds(0.2f);
+        }
+    }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    CHECK(engine.Scripts().HasType("Mover"));
+
+    // ---- physics -------------------------------------------------------------------
+    WriteTextFile(root / "Assets" / "Scripts" / "PhysicsProbe.cs",
+                  R"(using PrismEngine;
+
+public class PhysicsProbe : MonoBehaviour
+{
+    int hits;
+    void Start()
+    {
+        RaycastHit hit;
+        if (Physics.Raycast(new Vector3(0, 20, 3), Vector3.down, out hit))
+        {
+            var marker = new GameObject("RayHit:" + hit.gameObject.name);
+            marker.transform.position = hit.point;
+        }
+    }
+    void OnCollisionEnter(Collision c)
+    {
+        hits++;
+        if (hits == 1) new GameObject("FirstHit:" + c.gameObject.name);
+    }
+}
+)");
+    // The "Launcher" pattern: create a body and push it in the same frame.
+    WriteTextFile(root / "Assets" / "Scripts" / "LauncherProbe.cs",
+                  R"(using PrismEngine;
+
+public class LauncherProbe : MonoBehaviour
+{
+    public float force = 14f;
+    void Start()
+    {
+        GameObject ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        ball.name = "Shot";
+        ball.transform.position = new Vector3(30, 5, 30);
+        Rigidbody rb = ball.AddComponent<Rigidbody>();
+        rb.mass = 2f;
+        rb.AddForce(Vector3.forward * force, ForceMode.Impulse);
+    }
+}
+)");
+    // Extended queries: all-hits, box/capsule sweeps, capsule overlap, line casts, batches (FR-PHY-02).
+    WriteTextFile(root / "Assets" / "Scripts" / "QueryProbe.cs",
+                  R"(using PrismEngine;
+
+public class QueryProbe : MonoBehaviour
+{
+    int frame;
+    void Start()
+    {
+        var a = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        a.name = "QA";
+        a.transform.position = new Vector3(100, 1, 0);
+        var b = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        b.name = "QB";
+        b.transform.position = new Vector3(105, 1, 0);
+    }
+    void Update()
+    {
+        if (++frame != 5) return;   // colliders created in Start join the simulation on the next step
+        Vector3 o = new Vector3(95, 1, 0);
+        RaycastHit[] all = Physics.RaycastAll(o, Vector3.right, 50f);
+        bool box = Physics.BoxCast(o, new Vector3(0.2f, 0.2f, 0.2f), Vector3.right, out RaycastHit bh, null, 50f);
+        bool cap = Physics.CapsuleCast(new Vector3(95, 0.8f, 0), new Vector3(95, 1.2f, 0), 0.2f, Vector3.right, out RaycastHit ch, 50f);
+        RaycastHit[] caps = Physics.CapsuleCastAll(new Vector3(95, 0.8f, 0), new Vector3(95, 1.2f, 0), 0.2f, Vector3.right, 50f);
+        Collider[] ov = Physics.OverlapCapsule(new Vector3(100, 0.8f, 0), new Vector3(100, 1.2f, 0), 0.3f);
+        var cmds = new[] { new RaycastCommand(o, Vector3.right, 50f), new RaycastCommand(o, Vector3.up, 50f) };
+        var res = new RaycastHit[2];
+        Physics.RaycastBatch(cmds, res);
+        bool line = Physics.Linecast(o, new Vector3(110, 1, 0)) && !Physics.Linecast(o, new Vector3(99, 1, 0));
+        int bd = box ? (int)System.Math.Round(bh.distance * 10) : -1;
+        int cd = cap ? (int)System.Math.Round(ch.distance * 10) : -1;
+        string first = all.Length > 0 ? all[0].gameObject.name : "none";
+        new GameObject($"Queries:{all.Length}:{first}:{bd}:{cd}:{caps.Length}:{ov.Length}:{res[0].gameObject?.name}:{res[1].gameObject == null}:{line}");
+    }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    CHECK(engine.Scripts().HasType("PhysicsProbe"));
+    CHECK(engine.Scripts().HasType("LauncherProbe"));
+    CHECK(engine.Scripts().HasType("QueryProbe"));
+    CHECK(engine.OpenScene("Assets/Scenes/Physics.scene"));
+    {
+        Scene& s = engine.GetScene();
+        {
+            GameObject* gun = s.Create("Gun");
+            static_cast<ScriptComponent*>(gun->AddComponent("Script"))->scriptType = "LauncherProbe";
+            GameObject* q = s.Create("Querier");
+            static_cast<ScriptComponent*>(q->AddComponent("Script"))->scriptType = "QueryProbe";
+        }
+        GameObject* ball = s.FindByName("Ball 1");
+        CHECK(ball != nullptr);
+        if (ball) static_cast<ScriptComponent*>(ball->AddComponent("Script"))->scriptType = "PhysicsProbe";
+        GameObject* crate = s.FindByName("Crate 1");
+        float crateStartY = crate ? crate->transform->Position().y : 0;
+        float ballStartY = ball ? ball->transform->Position().y : 0;
+
+        CHECK(engine.EnterPlay());
+        CHECK(engine.Physics().Active());
+        for (int i = 0; i < 240; ++i) engine.Tick(1.0f / 60.0f);   // 4 seconds
+
+        ball = s.FindByName("Ball 1");
+        crate = s.FindByName("Crate 1");
+        float by = ball->transform->Position().y;
+        std::printf("ball y: start %.2f -> %.2f ; crate y: start %.2f -> %.2f\n", ballStartY, by, crateStartY, crate->transform->Position().y);
+        CHECK(by < ballStartY - 2.0f);            // it fell...
+        CHECK(by > 0.2f);                         // ...but did not tunnel through the ground
+        CHECK(std::fabs(crate->transform->Position().y - crateStartY) < 0.15f);   // stacked crates stay put
+        CHECK(s.FindByName("FirstHit:Ground") != nullptr || s.FindByName("FirstHit:Ball 2") != nullptr ||
+              s.FindByName("FirstHit:Crate 1") != nullptr);
+        bool ray = false;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("RayHit:", 0) == 0) ray = true;
+        CHECK(ray);
+        std::string queries;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("Queries:", 0) == 0) queries = g->name;
+        std::printf("%s\n", queries.c_str());
+        CHECK(queries == "Queries:2:QA:43:43:2:1:QA:True:True");
+
+        // The shot fired in Start() flew forward (+Z) instead of just dropping.
+        GameObject* shot = s.FindByName("Shot");
+        CHECK(shot != nullptr);
+        if (shot) {
+            std::printf("shot z: %.2f (started at 30)\n", shot->transform->Position().z);
+            CHECK(shot->transform->Position().z > 33.0f);
+        }
+
+        // Impulse from script API through the native bridge.
+        Vec3 v0;
+        engine.Physics().GetVelocity(ball->id, v0);
+        CHECK(engine.Physics().AddForce(ball->id, {5, 0, 0}, ForceMode::Impulse));
+        for (int i = 0; i < 10; ++i) engine.Tick(1.0f / 60.0f);
+        Vec3 v1;
+        engine.Physics().GetVelocity(ball->id, v1);
+        CHECK(v1.x > v0.x + 1.0f);
+        engine.ExitPlay();
+        CHECK(!engine.Physics().Active());
+    }
+
+    // ---- animation through the script API ---------------------------------------------------
+    {
+        auto& db = AssetDatabase::Get();
+        fs::create_directories(root / "Assets" / "Anim", ec);
+        auto clipJson = [](float y) {
+            return Json::parse(R"({"format":"prism.animation","version":1,"loop":true,"curves":[
+                {"path":"","component":"Transform","property":"localPosition.y","keys":[[0,)" + std::to_string(y) + R"(,2],[1,)" + std::to_string(y) + R"(,2]]}]})");
+        };
+        WriteTextFile(root / "Assets" / "Anim" / "IdleClip.anim", clipJson(0.0f).dump());
+        WriteTextFile(root / "Assets" / "Anim" / "WalkClip.anim", clipJson(3.0f).dump());
+        db.Refresh();
+        std::string idle = db.RefFromPath("Assets/Anim/IdleClip.anim"), walk = db.RefFromPath("Assets/Anim/WalkClip.anim");
+        Json ctl = Json::parse(R"({"format":"prism.controller","version":1,"defaultState":"Idle",
+            "parameters":[{"name":"speed","type":"Float","default":0}],
+            "states":[{"name":"Idle","clip":")" + idle + R"(","speed":1},{"name":"Walk","clip":")" + walk + R"(","speed":1}],
+            "transitions":[{"from":"Idle","to":"Walk","hasExitTime":false,"duration":0.1,
+                "conditions":[{"param":"speed","mode":"Greater","value":0.5}]}]})");
+        WriteTextFile(root / "Assets" / "Anim" / "Hero.controller", ctl.dump());
+        db.Refresh();
+        std::string heroRef = db.RefFromPath("Assets/Anim/Hero.controller");
+
+        WriteTextFile(root / "Assets" / "Scripts" / "AnimProbe.cs",
+                      R"(using PrismEngine;
+
+public class AnimProbe : MonoBehaviour
+{
+    Animator anim;
+    bool reported;
+    void Start()
+    {
+        anim = GetComponent<Animator>();
+        anim.SetFloat("speed", 1f);
+        Debug.Log("AnimProbe state at start: '" + anim.currentStateName + "'");
+    }
+    void Update()
+    {
+        if (!reported && anim.currentStateName == "Walk" && !anim.isInTransition)
+        {
+            reported = true;
+            new GameObject("AnimState:Walk:" + anim.GetFloat("speed"));
+        }
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        CHECK(engine.Scripts().HasType("AnimProbe"));
+
+        Scene& s = engine.GetScene();
+        GameObject* hero = s.Create("AnimHero");
+        auto* an = static_cast<Animator*>(hero->AddComponent("Animator"));
+        an->controller = heroRef;
+        static_cast<ScriptComponent*>(hero->AddComponent("Script"))->scriptType = "AnimProbe";
+
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 40; ++i) engine.Tick(1.0f / 60.0f);
+        {
+            std::string st;
+            float nt = 0, sp = -1;
+            bool have = engine.Animation().CurrentState(an->id, st, nt);
+            engine.Animation().GetFloat(an->id, "speed", sp);
+            std::printf("animator id=%u: have=%d state=%s t=%.2f speed=%.2f transition=%d y=%.2f ctl=%s\n", an->id, have, st.c_str(), nt, sp,
+                        engine.Animation().IsInTransition(an->id), hero->transform->localPosition.y, an->controller.c_str());
+        }
+        bool reported = false;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("AnimState:Walk", 0) == 0) reported = true;
+        CHECK(reported);
+        GameObject* h = s.FindByName("AnimHero");
+        CHECK(h && Near(h->transform->localPosition.y, 3.0f, 0.01f));
+        engine.ExitPlay();
+        CHECK(Near(s.FindByName("AnimHero")->transform->localPosition.y, 0.0f, 0.01f));   // pose is not kept after Stop
+        std::printf("animation: Animator script API verified\n");
+    }
+
+    // ---- UI through the script API --------------------------------------------------------------
+    {
+        WriteTextFile(root / "Assets" / "Scripts" / "UiProbe.cs",
+                      R"(using PrismEngine;
+using PrismEngine.UI;
+
+public class UiProbe : MonoBehaviour
+{
+    int clicks;
+    void Start()
+    {
+        var canvasGo = new GameObject("ProbeCanvas");
+        canvasGo.AddComponent<Canvas>();
+
+        var b = new GameObject("ProbeButton");
+        b.transform.SetParent(canvasGo.transform);
+        var rt = b.AddComponent<RectTransform>();
+        rt.sizeDelta = new Vector2(200, 80);
+        rt.anchoredPosition = new Vector2(0, 0);
+        b.AddComponent<Image>().color = Color.red;
+        var btn = b.AddComponent<Button>();
+        btn.onClick += () => { clicks++; new GameObject("UiClick:" + clicks); };
+
+        var t = new GameObject("ProbeLabel");
+        t.transform.SetParent(b.transform);
+        t.AddComponent<RectTransform>().sizeDelta = new Vector2(200, 80);
+        var text = t.AddComponent<Text>();
+        text.text = "Click me";
+        text.alignment = TextAnchor.MiddleCenter;
+    }
+
+    void Update()
+    {
+        if (EventSystem.isPointerOverGameObject && GameObject.Find("OverUI") == null) new GameObject("OverUI");
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        CHECK(engine.Scripts().HasType("UiProbe"));
+
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("UiHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "UiProbe";
+
+        engine.screenWidth = 800;
+        engine.screenHeight = 600;
+        engine.inputOrigin = {0, 0};
+        engine.inputEnabled = true;
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 3; ++i) engine.Tick(1.0f / 60.0f);
+        CHECK(s.FindByName("ProbeButton") != nullptr);
+        CHECK(s.FindByName("ProbeLabel") != nullptr);
+        CHECK(s.FindByName("UiClick:1") == nullptr);
+
+        // Real window messages: move onto the button (centre of an 800x600 canvas), press, release.
+        auto lparam = [](int x, int y) { return (intptr_t)(((y & 0xFFFF) << 16) | (x & 0xFFFF)); };
+        Input::OnMessage(WM_MOUSEMOVE, 0, lparam(400, 300));
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        Input::OnMessage(WM_LBUTTONDOWN, MK_LBUTTON, lparam(400, 300));
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        Input::OnMessage(WM_LBUTTONUP, 0, lparam(400, 300));
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        engine.Tick(1.0f / 60.0f);
+        CHECK(s.FindByName("UiClick:1") != nullptr);
+        CHECK(s.FindByName("OverUI") != nullptr);
+
+        // A click on the empty area does nothing.
+        Input::OnMessage(WM_MOUSEMOVE, 0, lparam(20, 20));
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        Input::OnMessage(WM_LBUTTONDOWN, MK_LBUTTON, lparam(20, 20));
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        Input::OnMessage(WM_LBUTTONUP, 0, lparam(20, 20));
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        CHECK(s.FindByName("UiClick:2") == nullptr);
+        engine.ExitPlay();
+        std::printf("ui: script events verified\n");
+    }
+
+    // ---- runtime services: PlayerPrefs, debug lines, cursor, RequireComponent -----------------------------
+    {
+        WriteTextFile(root / "Assets" / "Scripts" / "ServiceProbe.cs",
+                      R"(using PrismEngine;
+
+[RequireComponent(typeof(Rigidbody))]
+public class ServiceProbe : MonoBehaviour
+{
+    void Start()
+    {
+        PlayerPrefs.DeleteAll();
+        PlayerPrefs.SetInt("score", 42);
+        PlayerPrefs.SetString("name", "Ada Lovelace");
+        PlayerPrefs.SetFloat("vol", 0.25f);
+        PlayerPrefs.Save();
+        Debug.DrawLine(Vector3.zero, new Vector3(1, 2, 3), Color.red, 5f);
+        Application.targetFrameRate = 144;
+        Cursor.visible = false;
+        Cursor.lockState = CursorLockMode.Locked;
+        new GameObject("Prefs:" + PlayerPrefs.GetInt("score") + ":" + PlayerPrefs.GetString("name") + ":" + PlayerPrefs.GetFloat("vol")
+                       + ":" + PlayerPrefs.HasKey("nope") + ":" + PlayerPrefs.GetInt("nope", 7));
+        new GameObject("Required:" + (GetComponent<Rigidbody>() != null));
+        new GameObject("Product:" + Application.productName + ":" + (Application.persistentDataPath.Length > 0));
+        var pad = Gamepad.isConnected;   // must not throw without a controller
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        CHECK(engine.Scripts().HasType("ServiceProbe"));
+
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("ServiceHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "ServiceProbe";
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 3; ++i) engine.Tick(1.0f / 60.0f);
+        CHECK(s.FindByName("Prefs:42:Ada Lovelace:0.25:False:7") != nullptr);
+        CHECK(s.FindByName("Required:True") != nullptr);
+        CHECK(s.FindByName("Product:SmokeProject:True") != nullptr);
+        CHECK(!engine.DebugLines().empty());
+        CHECK(engine.targetFrameRate == 144.0f);
+        CHECK(engine.cursorVisible == 0 && engine.cursorLock == 1);
+        fs::path prefsFile = engine.PersistentDataPath() / "prefs.json";
+        CHECK(fs::exists(prefsFile));
+        engine.ExitPlay();
+        CHECK(engine.cursorVisible == 1 && engine.cursorLock == 0);   // reset when play stops
+        CHECK(engine.DebugLines().empty());
+        std::error_code pec;
+        fs::remove_all(engine.PersistentDataPath(), pec);
+        engine.targetFrameRate = -1;
+        std::printf("services: verified\n");
+    }
+
+    // ---- audio -----------------------------------------------------------------------
+    {
+        // 1 s, 440 Hz, 16-bit mono WAV.
+        std::vector<uint8_t> wav;
+        auto put32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) wav.push_back((v >> (8 * i)) & 0xFF); };
+        auto put16 = [&](uint16_t v) { for (int i = 0; i < 2; ++i) wav.push_back((v >> (8 * i)) & 0xFF); };
+        const uint32_t rate = 22050, samples = rate;
+        for (char c : std::string("RIFF")) wav.push_back((uint8_t)c);
+        put32(36 + samples * 2);
+        for (char c : std::string("WAVEfmt ")) wav.push_back((uint8_t)c);
+        put32(16); put16(1); put16(1); put32(rate); put32(rate * 2); put16(2); put16(16);
+        for (char c : std::string("data")) wav.push_back((uint8_t)c);
+        put32(samples * 2);
+        for (uint32_t i = 0; i < samples; ++i) put16((uint16_t)(int16_t)(std::sin(6.2831853f * 440.0f * i / rate) * 8000));
+        fs::create_directories(root / "Assets" / "Audio", ec);
+        WriteTextFile(root / "Assets" / "Audio" / "tone.wav", std::string_view((const char*)wav.data(), wav.size()));
+        AssetDatabase::Get().Refresh();
+        std::string ref = AssetDatabase::Get().RefFromPath("Assets/Audio/tone.wav");
+        CHECK(!ref.empty());
+
+        Scene& s = engine.GetScene();
+        GameObject* speaker = s.Create("Speaker");
+        auto* as = static_cast<AudioSource*>(speaker->AddComponent("AudioSource"));
+        as->clip = ref;
+        as->loop = true;
+        if (engine.Audio().EnsureStarted()) {
+            CHECK(engine.EnterPlay());
+            for (int i = 0; i < 10; ++i) engine.Tick(1.0f / 60.0f);
+            GameObject* sp = s.FindByName("Speaker");
+            auto* src = sp ? sp->GetComponent<AudioSource>() : nullptr;
+            CHECK(src && engine.Audio().IsPlaying(src->id));
+            engine.ExitPlay();
+            std::printf("audio: playback verified\n");
+        } else {
+            std::printf("audio: no device available, skipped\n");
+        }
+    }
+
+    engine.Shutdown();
+    if (g_failures == 0) std::printf("ALL OK\n");
+    else std::printf("%d FAILURE(S)\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
