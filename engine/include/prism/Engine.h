@@ -41,6 +41,13 @@ struct ProjectSettings {
     std::vector<std::string> tags;
     static const std::vector<std::string>& BuiltinTags();
     std::vector<std::string> AllTags() const;
+    // Sorting layers for sprites ("Default" is implicit and always first) and how equal sprites are ordered:
+    // 0 default (camera depth), 1 perspective (distance to the camera), 2 orthographic (camera depth), 3 custom axis.
+    std::vector<std::string> sortingLayers;
+    int transparencySortMode = 0;
+    Vec3 transparencySortAxis{0, 1, 0};
+    std::vector<std::string> AllSortingLayers() const;
+    int SortingLayerIndex(const std::string& name) const;   // unknown names sort as Default (0)
     // Script Execution Order overrides (class name -> order); classes without one use [DefaultExecutionOrder] or 0.
     std::map<std::string, int> executionOrder;
     std::vector<std::string> ScriptingDefineList() const;

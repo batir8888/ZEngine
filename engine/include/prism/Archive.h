@@ -18,6 +18,7 @@ struct PropInfo {
     bool hidden = false;               // serialized but not drawn in the Inspector
     float speed = 0;                   // drag speed hint for numeric fields (0 = default)
     bool layerMask = false;            // Int holding a 32-bit layer mask (Inspector shows a layer picker)
+    bool sortingLayer = false;         // Text holding a sorting layer name (Inspector shows the project's sorting layers)
 };
 
 inline PropInfo P(const char* name) { PropInfo i; i.name = name; return i; }

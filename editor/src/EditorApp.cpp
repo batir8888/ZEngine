@@ -920,7 +920,8 @@ void EditorApp::UpdateParticlePreview() {
         for (ParticleSystem* ps : systems) if (ps->playOnAwake) ps->Play();
         particlePreviewId_ = id;
     }
-    for (ParticleSystem* ps : systems) ps->Simulate(deltaTime_, e.Physics().gravity);
+    auto wind = WindZone::Collect(scene);
+    for (ParticleSystem* ps : systems) ps->Simulate(deltaTime_, e.Physics().gravity, &wind);
 }
 
 void EditorApp::DuplicateSelection() {
@@ -1941,6 +1942,43 @@ void EditorApp::DrawProjectSettings() {
         if (add && newTag[0] && std::find(all.begin(), all.end(), std::string(newTag)) == all.end()) {
             s.tags.push_back(newTag);
             newTag[0] = 0;
+        }
+    }
+    if (!settingsSection_.empty()) ImGui::SetNextItemOpen(settingsSection_ == "Sorting Layers");
+    if (ImGui::CollapsingHeader("Sorting Layers")) {
+        settingsSection_.clear();
+        ImGui::TextDisabled("Sprites draw layer by layer (later layers on top), then by Order in Layer.");
+        ImGui::BulletText("Default");
+        int removeAt = -1, moveUp = -1;
+        for (size_t i = 0; i < s.sortingLayers.size(); ++i) {
+            ImGui::PushID((int)i + 1000);
+            if (ImGui::SmallButton("-")) removeAt = (int)i;
+            ImGui::SameLine();
+            ImGui::BeginDisabled(i == 0);
+            if (ImGui::SmallButton("^")) moveUp = (int)i;
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextUnformatted(s.sortingLayers[i].c_str());
+            ImGui::PopID();
+        }
+        if (removeAt >= 0) s.sortingLayers.erase(s.sortingLayers.begin() + removeAt);
+        if (moveUp > 0) std::swap(s.sortingLayers[moveUp], s.sortingLayers[moveUp - 1]);
+        static char newLayer[64] = "";
+        ImGui::SetNextItemWidth(200);
+        bool add = ImGui::InputTextWithHint("##newsl", "New sorting layer", newLayer, sizeof(newLayer), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        add |= ImGui::Button("Add Layer##sl");
+        auto all = s.AllSortingLayers();
+        if (add && newLayer[0] && std::find(all.begin(), all.end(), std::string(newLayer)) == all.end()) {
+            s.sortingLayers.push_back(newLayer);
+            newLayer[0] = 0;
+        }
+        const char* modes[] = {"Default", "Perspective", "Orthographic", "Custom Axis"};
+        ImGui::SetNextItemWidth(160);
+        ImGui::Combo("Transparency Sort Mode", &s.transparencySortMode, modes, 4);
+        if (s.transparencySortMode == 3) {
+            ImGui::SetNextItemWidth(220);
+            ImGui::DragFloat3("Transparency Sort Axis", &s.transparencySortAxis.x, 0.05f);
         }
     }
     if (ImGui::CollapsingHeader("Script Execution Order")) {
