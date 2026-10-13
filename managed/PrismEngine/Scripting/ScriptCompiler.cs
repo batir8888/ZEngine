@@ -101,7 +101,7 @@ namespace PrismEngine
                     var trees = new List<SyntaxTree>();
                     foreach (string rel in u.Sources)
                     {
-                        string text = File.ReadAllText(Path.Combine(projectRoot, rel), Encoding.UTF8);
+                        string text = File.ReadAllText(ProjectFiles.Absolute(projectRoot, rel), Encoding.UTF8);
                         trees.Add(CSharpSyntaxTree.ParseText(text, parseOptions, rel, Encoding.UTF8));
                     }
                     var refs = new List<MetadataReference>(References());
@@ -178,7 +178,7 @@ namespace PrismEngine
             foreach (string rel in u.Sources)
             {
                 Add(rel);
-                sha.AppendData(File.ReadAllBytes(Path.Combine(projectRoot, rel)));
+                sha.AppendData(File.ReadAllBytes(ProjectFiles.Absolute(projectRoot, rel)));
             }
             return Convert.ToHexString(sha.GetHashAndReset());
         }
