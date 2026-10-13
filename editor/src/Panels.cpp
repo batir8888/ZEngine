@@ -1756,6 +1756,10 @@ void EditorApp::DrawProject() {
             if (ImGui::MenuItem("Unlit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 0); selected_ = 0; }
             if (ImGui::MenuItem("Lit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 1); selected_ = 0; }
             if (ImGui::MenuItem("Compute Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 2); selected_ = 0; }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Lit Shader Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, false, "Lit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
+            if (ImGui::MenuItem("Unlit Shader Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, false, "Unlit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
+            if (ImGui::MenuItem("Sub Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, true, "Unlit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
@@ -1931,6 +1935,7 @@ void EditorApp::DrawProject() {
             if (r->isFolder) currentFolder_ = r->path;
             else if (r->type == AssetType::Scene) RequestOpenScene(r->path);
             else if (r->type == AssetType::Prefab) OpenPrefabStage(r->path);
+            else if (r->path.ends_with(".shadergraph") || r->path.ends_with(".shadersubgraph")) OpenShaderGraph(r->path);
             else if (r->type == AssetType::Model || r->type == AssetType::Custom) InstantiatePrefabAsset(r->path, nullptr);
             else if (r->type == AssetType::Animation) OpenClipInEditor(r->path);
             else if (r->type == AssetType::Controller) OpenControllerInEditor(r->path);

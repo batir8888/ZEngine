@@ -132,7 +132,8 @@ bool EditorApp::DrawMaterialShaderPicker(Material& m) {
             if (ImGui::Selectable(b, m.shader == b)) { m.shader = b; changed = true; }
         ImGui::Separator();
         for (const AssetRecord& r : db.All()) {
-            if (r.type != AssetType::Shader || r.path.size() < 7 || r.path.compare(r.path.size() - 7, 7, ".shader") != 0) continue;
+            auto ends = [&](const char* e) { size_t n = std::strlen(e); return r.path.size() >= n && r.path.compare(r.path.size() - n, n, e) == 0; };
+            if (r.type != AssetType::Shader || !(ends(".shader") || ends(".shadergraph"))) continue;
             std::string ref = r.guid.ToString();
             auto s = db.LoadShader(ref);
             std::string name = (s ? s->name : r.path) + "##" + ref;
@@ -254,6 +255,15 @@ void EditorApp::DrawShaderAssetInspector(const AssetRecord& rec) {
             else ImGui::BulletText("%s  (does not compile)", k.c_str());
         }
     } else {
+        auto ends = [&](const char* e) { size_t n = std::strlen(e); return rec.path.size() >= n && rec.path.compare(rec.path.size() - n, n, e) == 0; };
+        if (ends(".shadergraph") || ends(".shadersubgraph")) {
+            if (ImGui::Button("Open Shader Editor")) OpenShaderGraph(rec.path);
+            ImGui::SameLine();
+        }
+        if (ends(".shadersubgraph")) {
+            ImGui::TextDisabled("Sub graph: use it from a Sub Graph node.");
+            return;
+        }
         if (rec.path.size() >= 5 && rec.path.compare(rec.path.size() - 5, 5, ".hlsl") == 0) {
             ImGui::TextDisabled("HLSL include file: #include \"%s\"", rec.path.c_str());
             return;

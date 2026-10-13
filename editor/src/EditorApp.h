@@ -21,6 +21,7 @@
 #include "prism/TestSession.h"
 #include "prism/Vcs.h"
 #include "prism/Packages.h"
+#include "prism/ShaderGraph.h"
 #include "prism/Renderer.h"
 
 namespace prism::editor {
@@ -431,6 +432,29 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Shader Graph editor (ShaderGraphWindow.cpp).
+    struct GraphEditorState {
+        bool open = false, dirty = false, showCode = false, moved = false, panned = false, pendingCommit = false, wantUndo = false, wantRedo = false;
+        std::string path, code;
+        ShaderGraph graph;
+        Json lastSaved, lastState;
+        std::vector<Json> undo, redo;
+        ImVec2 pan{40, 40}, addAt{0, 0};
+        int selected = -1, dragFromNode = -1, dragFromPort = 0, connectFromNode = -1, connectFromPort = 0, previewNode = -1, previewPort = 0;
+        char search[64] = {};
+        float yaw = 25, pitch = 15;
+        uint64_t version = 1, mainPreviewVersion = 0, nodePreviewVersion = 0;
+        int nodePreviewKey = -1;
+        std::vector<std::string> errors, previewKeywords;
+        std::unique_ptr<Scene> previewScene;
+        std::shared_ptr<RenderTarget> mainRT, nodeRT;
+    } graph_;
+    void OpenShaderGraph(const std::string& path);
+    void SaveShaderGraph();
+    void GraphCommit();
+    std::string CreateShaderGraphAsset(const std::string& folder, bool subgraph, const std::string& target);
+    void RenderGraphPreview(bool node, std::shared_ptr<RenderTarget>& rt, int size);
+    void DrawShaderGraphWindow();
     // Shaders (ShaderEditor.cpp).
     std::string CreateShaderAsset(const std::string& folder, int kind);   // 0 unlit, 1 lit, 2 compute
     bool DrawMaterialShaderPicker(Material& m);

@@ -559,6 +559,7 @@ void EditorApp::MainLoop() {
             PackagesTick();
             if (showPackages_) DrawPackageManager();
             if (showNavigation_) DrawNavigationWindow();
+            if (graph_.open) DrawShaderGraphWindow();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -720,6 +721,22 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "close-prefab") ClosePrefabStage(true);
             else if (c == "back-prefab") ClosePrefabStage(false);
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
+            else if (c.rfind("open-graph:", 0) == 0) OpenShaderGraph(c.substr(11));
+            else if (c.rfind("create-graph:", 0) == 0) selectedAsset_ = CreateShaderGraphAsset(currentFolder_, c.substr(13) == "sub", c.substr(13) == "unlit" ? "Unlit" : "Lit");
+            else if (c.rfind("graph-add:", 0) == 0 && graph_.open) {   // graph-add:<type>|x y  (selects the new node)
+                std::string a = c.substr(10);
+                size_t bar = a.find('|');
+                float x = 0, y = 0;
+                if (bar != std::string::npos) std::sscanf(a.c_str() + bar + 1, "%f %f", &x, &y);
+                graph_.selected = graph_.graph.AddNode(a.substr(0, bar), x, y);
+                GraphCommit();
+            }
+            else if (c.rfind("graph-connect:", 0) == 0 && graph_.open) {   // graph-connect:from port to port
+                int a = 0, b = 0, cc = 0, d = 0;
+                if (std::sscanf(c.c_str() + 14, "%d %d %d %d", &a, &b, &cc, &d) == 4 && graph_.graph.Connect(a, b, cc, d)) GraphCommit();
+            }
+            else if (c.rfind("graph-preview:", 0) == 0 && graph_.open) graph_.previewNode = std::atoi(c.c_str() + 14);
+            else if (c == "graph-save") SaveShaderGraph();
             else if (c.rfind("create-shader:", 0) == 0) selectedAsset_ = CreateShaderAsset(currentFolder_, std::atoi(c.substr(14).c_str()));
             else if (c.rfind("material-shader:", 0) == 0) {   // material-shader:<material path>|<shader path>
                 std::string a = c.substr(16);

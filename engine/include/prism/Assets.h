@@ -170,6 +170,9 @@ public:
     uint64_t AssetFileStamp(const std::string& ref);   // last write time of an asset file (0 if unknown)
     // Changes when a shader or anything it is generated from (sub graphs of a shader graph) changes.
     uint64_t ShaderStamp(const std::string& ref);
+    // In-memory shaders and materials (editor previews): looked up before files; `ref` is a 32-character id.
+    void RegisterTransientShader(const std::string& ref, std::shared_ptr<struct ShaderAsset> shader, uint64_t version);
+    void RegisterTransientMaterial(const std::string& ref, std::shared_ptr<Material> material);
     std::shared_ptr<AnimationClip> LoadAnimationClip(const std::string& ref);
     // 3D model (glTF/GLB) by asset GUID; its sub-assets are reachable through "<guid>#..." references.
     std::shared_ptr<ModelData> LoadModel(const std::string& guid);
@@ -280,6 +283,8 @@ private:
     std::unordered_map<std::string, PrefabEntry> prefabCache_, resolvedPrefabCache_;
     std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ShaderAsset>>> shaderCache_;
     std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ComputeShaderAsset>>> computeCache_;
+    std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ShaderAsset>>> transientShaders_;
+    std::unordered_map<std::string, std::shared_ptr<Material>> transientMaterials_;
     uint64_t PrefabStampRec(const std::string& ref, std::vector<std::string>& visiting);
     std::unordered_map<std::string, std::pair<long long, std::vector<std::string>>> refCache_;   // path -> (stamp, guids)
 };

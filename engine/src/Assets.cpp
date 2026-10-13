@@ -772,6 +772,7 @@ void HalveImage(std::vector<uint8_t>& px, int& w, int& h) {
 }  // namespace
 
 std::shared_ptr<Material> AssetDatabase::LoadMaterial(const std::string& ref) {
+    if (auto t = transientMaterials_.find(ref); t != transientMaterials_.end()) return t->second;
     if (ref.empty()) return nullptr;
     auto it = materialCache_.find(ref);
     if (it != materialCache_.end()) return it->second;
@@ -866,7 +867,18 @@ uint64_t AssetDatabase::AssetFileStamp(const std::string& ref) {
     return ec ? 0 : (uint64_t)t.time_since_epoch().count();
 }
 
+void AssetDatabase::RegisterTransientShader(const std::string& ref, std::shared_ptr<ShaderAsset> shader, uint64_t version) {
+    if (shader) transientShaders_[ref] = {version, std::move(shader)};
+    else transientShaders_.erase(ref);
+}
+
+void AssetDatabase::RegisterTransientMaterial(const std::string& ref, std::shared_ptr<Material> material) {
+    if (material) transientMaterials_[ref] = std::move(material);
+    else transientMaterials_.erase(ref);
+}
+
 uint64_t AssetDatabase::ShaderStamp(const std::string& ref) {
+    if (auto t = transientShaders_.find(ref); t != transientShaders_.end()) return t->second.first;
     uint64_t stamp = AssetFileStamp(ref);
     std::string path = PathFromRef(ref);
     auto endsWith = [&](const char* ext) { size_t n = std::strlen(ext); return path.size() >= n && path.compare(path.size() - n, n, ext) == 0; };
@@ -890,6 +902,7 @@ uint64_t AssetDatabase::ShaderStamp(const std::string& ref) {
 }
 
 std::shared_ptr<ShaderAsset> AssetDatabase::LoadShader(const std::string& ref) {
+    if (auto t = transientShaders_.find(ref); t != transientShaders_.end()) return t->second.second;
     uint64_t stamp = ShaderStamp(ref);
     if (stamp == 0) return nullptr;
     auto it = shaderCache_.find(ref);
