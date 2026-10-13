@@ -438,7 +438,7 @@ private:
     float viewFromYaw_ = 0, viewFromPitch_ = 0, viewToYaw_ = 0, viewToPitch_ = 0;
     Tool tool_ = Tool::Move;
     bool localSpace_ = false;
-    bool wireframe_ = false;
+    int drawMode_ = 0;            // DrawMode of the Scene view
     bool showGrid_ = true;
     bool showGizmos_ = true;
     GizmoState gizmo_;

@@ -700,6 +700,7 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-rotate") tool_ = Tool::Rotate;
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (c == "tool-rect") tool_ = Tool::Rect;
+            else if (c.rfind("draw-mode:", 0) == 0) drawMode_ = std::atoi(c.c_str() + 10);
             else if (c == "tool-transform") tool_ = Tool::Transform;
             else if (c.rfind("tool:", 0) == 0) SetCustomTool(c.substr(5));
             else if (c == "snap-menu") snapMenuRequest_ = true;

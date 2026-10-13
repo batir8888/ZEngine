@@ -27,6 +27,7 @@ cbuffer FrameCB : register(b0) {
     float4 fogColor;
     float4 fogParams;       // x: mode (0 off, 1 linear, 2 exp2), y: density, z: start, w: end
     float4 skyParams;       // x: has sky texture, y: exposure
+    float4 debugParams;     // x: draw mode (see DrawMode)
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -138,6 +139,29 @@ float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
     float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(emission.rgb);
+    // Scene view draw modes.
+    int dm = (int)(debugParams.x + 0.5);
+    if (dm == 3) return float4(albedo + em, outAlpha);                       // unlit: textures and colors only
+    if (dm == 5) return float4(ToLinear(N * 0.5 + 0.5), 1.0);                // world normals
+    if (dm == 6) {                                                           // UV checker
+        float2 c = floor(i.uv * tiling.xy * 8.0);
+        float ch = fmod(abs(c.x + c.y), 2.0);
+        float3 base = lerp(float3(0.22, 0.22, 0.25), float3(0.9, 0.9, 0.92), ch);
+        return float4(ToLinear(base * float3(0.55 + 0.45 * frac(i.uv.x), 0.55 + 0.45 * frac(i.uv.y), 1.0)), 1.0);
+    }
+    if (dm == 7) return float4(0.07, 0.035, 0.015, 1.0);                     // overdraw (additive)
+    if (dm == 8) {                                                           // mip level of the albedo texture
+        float3 tintMip = float3(0.5, 0.5, 0.5);
+        if (misc.w > 0.5) {
+            float lod = albedoTex.CalculateLevelOfDetail(samLinear, i.uv * tiling.xy);
+            float3 ramp[5] = {float3(1, 0.2, 0.15), float3(1, 0.75, 0.1), float3(0.2, 0.9, 0.25), float3(0.15, 0.8, 0.95), float3(0.2, 0.3, 1)};
+            int l0 = (int)clamp(floor(lod), 0, 4), l1 = min(l0 + 1, 4);
+            tintMip = lerp(ramp[l0], ramp[l1], saturate(lod - l0));
+        }
+        return float4(ToLinear(tintMip) * (0.35 + 0.65 * saturate(dot(N, normalize(float3(0.3, 0.8, 0.5))))), 1.0);
+    }
+    if (dm == 9) return float4(0.02, 0.02, 0.025, 1.0);                      // wireframe overlay lines
+    if (dm == 4) { albedo = float3(0.75, 0.75, 0.75); em = 0; }              // lighting only
     float fog = FogFactor(length(cameraPos.xyz - i.wpos));
     if (misc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
 
@@ -295,6 +319,7 @@ struct FrameCB {
     float fogColor[4];
     float fogParams[4];
     float skyParams[4];
+    float debugParams[4];
 };
 struct ObjectCB {
     float world[16];
@@ -453,7 +478,7 @@ void Renderer::Shutdown() {
     samLinear_.Reset(); samShadow_.Reset();
     bsOpaque_.Reset(); bsAlpha_.Reset();
     dsDefault_.Reset(); dsLines_.Reset(); dsOff_.Reset();
-    rsSolid_.Reset(); rsNoCull_.Reset(); rsWire_.Reset(); rsShadow_.Reset();
+    rsSolid_.Reset(); rsNoCull_.Reset(); rsWire_.Reset(); rsShadow_.Reset(); rsWireOverlay_.Reset();
     cbFrame_.Reset(); cbObject_.Reset(); cbMaterial_.Reset(); cbShadow_.Reset();
     layoutMesh_.Reset(); layoutLine_.Reset();
     vsMesh_.Reset(); vsSky_.Reset(); vsLine_.Reset(); vsShadow_.Reset(); vsUi_.Reset();
@@ -581,6 +606,12 @@ bool Renderer::CreateStates() {
     rd.CullMode = D3D11_CULL_NONE;
     rd.FillMode = D3D11_FILL_WIREFRAME;
     device_->CreateRasterizerState(&rd, &rsWire_);
+    rd.CullMode = D3D11_CULL_BACK;   // wireframe drawn over the shaded scene: pulled towards the camera
+    rd.DepthBias = -200;
+    rd.SlopeScaledDepthBias = -1.0f;
+    device_->CreateRasterizerState(&rd, &rsWireOverlay_);
+    rd.DepthBias = 0;
+    rd.SlopeScaledDepthBias = 0;
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_BACK;
     rd.DepthBias = 1500;
@@ -1212,6 +1243,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     }
     f.skyParams[0] = skySrv ? 1.0f : 0.0f;
     f.skyParams[1] = scene.settings.skyExposure;
+    int drawMode = vp.wireframe ? (int)DrawMode::Wireframe : (int)vp.drawMode;
+    f.debugParams[0] = (float)drawMode;
     UpdateCB(cbFrame_.Get(), &f, sizeof(f));
 
     ID3D11Buffer* cbs[] = {cbFrame_.Get(), cbObject_.Get(), cbMaterial_.Get()};
@@ -1293,6 +1326,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     }
     std::stable_sort(transparent.begin(), transparent.end(), [](const Item& x, const Item& y) { return x.dist > y.dist; });
 
+    ID3D11RasterizerState* forcedRs = nullptr;
     auto drawItem = [&](const Item& it) {
         const Material& mat = *it.mat;
         ObjectCB o{};
@@ -1345,7 +1379,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->PSSetShaderResources(0, 1, &srv);
         context_->PSSetShaderResources(2, 1, &nrmSrv);
         context_->PSSetShader(psMesh_.Get(), nullptr, 0);
-        context_->RSSetState(vp.wireframe ? rsWire_.Get() : (mat.doubleSided ? rsNoCull_.Get() : rsSolid_.Get()));
+        context_->RSSetState(forcedRs ? forcedRs : drawMode == (int)DrawMode::Wireframe ? rsWire_.Get() : (mat.doubleSided ? rsNoCull_.Get() : rsSolid_.Get()));
 
         if (it.skinned) {
             UINT strides[2] = {sizeof(Vertex), sizeof(SkinWeight)}, offsets[2] = {0, 0};
@@ -1362,13 +1396,36 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         ++stats_.objects;
         stats_.triangles += (int)(it.gpu->indexCount / 3);
     };
-    for (const Item& it : opaque) drawItem(it);
-    if (!transparent.empty()) {
-        context_->OMSetBlendState(bsAlpha_.Get(), bf, 0xFFFFFFFF);
-        context_->OMSetDepthStencilState(dsLines_.Get(), 0);   // depth test, no depth write
+    if (drawMode == (int)DrawMode::Overdraw) {
+        // Every layer adds the same amount: bright areas are drawn many times.
+        context_->OMSetBlendState(bsAdditive_.Get(), bf, 0xFFFFFFFF);
+        context_->OMSetDepthStencilState(dsOff_.Get(), 0);
+        forcedRs = rsNoCull_.Get();
+        for (const Item& it : opaque) drawItem(it);
         for (const Item& it : transparent) drawItem(it);
+        forcedRs = nullptr;
         context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
         context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
+    } else {
+        for (const Item& it : opaque) drawItem(it);
+        if (!transparent.empty()) {
+            context_->OMSetBlendState(bsAlpha_.Get(), bf, 0xFFFFFFFF);
+            context_->OMSetDepthStencilState(dsLines_.Get(), 0);   // depth test, no depth write
+            for (const Item& it : transparent) drawItem(it);
+            context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
+            context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
+        }
+    }
+    if (drawMode == (int)DrawMode::ShadedWireframe) {
+        f.debugParams[0] = 9.0f;   // dark edges over the shaded result
+        UpdateCB(cbFrame_.Get(), &f, sizeof(f));
+        forcedRs = rsWireOverlay_.Get();
+        context_->OMSetDepthStencilState(dsLines_.Get(), 0);
+        for (const Item& it : opaque) drawItem(it);
+        forcedRs = nullptr;
+        context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
+        f.debugParams[0] = (float)drawMode;
+        UpdateCB(cbFrame_.Get(), &f, sizeof(f));
     }
     // Sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written.
     {
