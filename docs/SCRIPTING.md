@@ -258,6 +258,37 @@ Ctrl+Z/Ctrl+Y — отмена/повтор, Ctrl+S — сохранить. Сл
 справа — настройки выбранного узла и превью. **Custom Function** принимает HLSL (`Out = In * 2;`) или функцию из
 файла; **Sub Graph** вызывает `.shadersubgraph`. Материалы выбирают граф в списке шейдеров, как обычный `.shader`.
 
+## Timeline и Playables
+
+**Window → Timeline**: выделите объект, нажмите «Create Director and Timeline». «+ Track» добавляет дорожки
+(Animation, Audio, Activation, Control, Signal и ваши), привязка — список справа от имени или перетаскивание объекта
+из Hierarchy. Правый клик по дорожке — добавить клип (или перетащите .anim / звук из Project); клипы двигаются и
+обрезаются мышью, ease и скорость — в инспекторе снизу. Линейка — прокрутка с предпросмотром (сцена восстанавливается,
+когда предпросмотр выключен).
+
+```csharp
+using PrismEngine.Timeline;
+
+var director = GetComponent<PlayableDirector>();
+director.stopped += d => Debug.Log("cutscene finished");
+director.Play();
+
+// Своя дорожка: клип с полями, поведение получает привязанный объект.
+public class FlashClip : PlayableAsset {
+    public Color color = Color.white;
+    public override Playable CreatePlayable(PlayableGraph g, GameObject owner) {
+        var p = ScriptPlayable<FlashBehaviour>.Create(g);
+        p.GetBehaviour().color = color;
+        return p;
+    }
+}
+[TrackClipType(typeof(FlashClip))] [TrackBindingType(typeof(Light))]
+public class FlashTrack : TrackAsset { }
+```
+
+Без Timeline: `PlayableGraph` (`AnimationClipPlayable`, `AnimationMixerPlayable`, `AnimationLayerMixerPlayable`,
+`ScriptPlayable<T>`, `AnimationPlayableOutput`) — см. `PrismEngine.Playables` / `PrismEngine.Animations`.
+
 ## Навигация (`PrismEngine.AI`)
 
 Добавьте **NavMeshSurface** (на пол или пустой объект) и нажмите **Bake** в Inspector или в **Window → Navigation**:

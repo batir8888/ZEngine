@@ -560,6 +560,7 @@ void EditorApp::MainLoop() {
             if (showPackages_) DrawPackageManager();
             if (showNavigation_) DrawNavigationWindow();
             if (graph_.open) DrawShaderGraphWindow();
+            if (showTimeline_) DrawTimelineWindow();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -722,6 +723,13 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "back-prefab") ClosePrefabStage(false);
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
             else if (c.rfind("open-graph:", 0) == 0) OpenShaderGraph(c.substr(11));
+            else if (c == "timeline") showTimeline_ = true;
+            else if (c.rfind("timeline-time:", 0) == 0) { showTimeline_ = true; timeline_.time = std::atof(c.c_str() + 14); TimelinePreviewAt(timeline_.time, false); }
+            else if (c.rfind("timeline-select:", 0) == 0) {   // timeline-select:<track index> <clip index>
+                std::sscanf(c.c_str() + 16, "%d %d", &timeline_.selTrack, &timeline_.selClip);
+                timeline_.selMarker = -1;
+            }
+            else if (c == "timeline-stop") StopTimelinePreview();
             else if (c.rfind("create-graph:", 0) == 0) selectedAsset_ = CreateShaderGraphAsset(currentFolder_, c.substr(13) == "sub", c.substr(13) == "unlit" ? "Unlit" : "Lit");
             else if (c.rfind("graph-add:", 0) == 0 && graph_.open) {   // graph-add:<type>|x y  (selects the new node)
                 std::string a = c.substr(10);
@@ -1134,6 +1142,7 @@ void EditorApp::NewSceneWithDefaults() {
 
 void EditorApp::SaveCurrentScene(bool saveAs) {
     Engine& e = Engine::Get();
+    StopTimelinePreview();   // never save the previewed state
     if (stage_.active && !saveAs) { SavePrefabStage(); return; }
     if (e.State() != PlayState::Edit) { SetStatus("Stop Play Mode before saving"); return; }
     StopAnimationPreview();   // never persist a posed animation preview
@@ -1204,6 +1213,7 @@ void EditorApp::RequestOpenScene(const std::string& path) {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) { SetStatus("Stop Play Mode before opening another scene"); return; }
     if (stage_.active && !ClosePrefabStage(false)) return;
+    StopTimelinePreview();
     if (e.SceneDirty()) {
         pendingOpenScene_ = path;
         dialog_ = Dialog::UnsavedChanges;
@@ -1219,6 +1229,7 @@ void EditorApp::EnterPlay() {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) return;
     if (stage_.active) { SetStatus("Leave Prefab Mode to enter Play Mode"); return; }
+    StopTimelinePreview();
     StopAnimationPreview();
     if (prefs_.consoleClearOnPlay) Log::Clear();
     if (e.EnterPlay()) {
@@ -1447,6 +1458,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Version Control", nullptr, &showVcs_);
         ImGui::MenuItem("Package Manager", nullptr, &showPackages_);
         ImGui::MenuItem("Navigation", nullptr, &showNavigation_);
+        ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();

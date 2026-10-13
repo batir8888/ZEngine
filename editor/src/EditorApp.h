@@ -432,6 +432,27 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Timeline window (TimelineWindow.cpp).
+    struct TimelineState {
+        ObjectId directorObject = 0;
+        std::string assetRef, loadedRef;
+        Json doc, customTypes = Json::array();
+        int typesGen = -1;
+        double time = 0, addTime = 0, dragStart = 0;
+        float dragMouse = 0, pixelsPerSecond = 120;
+        bool preview = false, playing = false, snap = true, locked = false, dragging = false, dirtyDoc = false, editPending = false, wasDirty = false;
+        int selTrack = -1, selClip = -1, selMarker = -1;
+        struct Snap { bool active = true; std::unordered_map<ObjectId, Json> props; };
+        std::unordered_map<ObjectId, Snap> snapshot;
+    } timeline_;
+    bool showTimeline_ = false;
+    PlayableDirector* TimelineDirector();
+    void TimelineLoad();
+    void TimelineSave();
+    double TimelineDuration() const;
+    void TimelinePreviewAt(double time, bool rebuild);
+    void StopTimelinePreview();
+    void DrawTimelineWindow();
     // Shader Graph editor (ShaderGraphWindow.cpp).
     struct GraphEditorState {
         bool open = false, dirty = false, showCode = false, moved = false, panned = false, pendingCommit = false, wantUndo = false, wantRedo = false;
