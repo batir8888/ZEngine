@@ -169,7 +169,8 @@
 | FR-WLD-07 | ◐ | Окно Lighting: ambient (цвет, интенсивность), небо градиентом или панорамой (equirect, экспозиция), туман Linear/Exponential; хранится в сцене. Без отражающих зондов и lightmap; WindZone (направленная и сферическая, сила, турбулентность, пульсации) действует на частицы через множитель External Forces |
 | FR-WLD-02…04, 06 | ✗ | Моделирование, сплайны, навигация, видео |
 | FR-XR-* | ✗ | |
-| FR-NET-* | ✗ | |
+| FR-NET-04 | ✓ | Build Settings → Dedicated Server Build: плеер без окна, графики и звука (`boot.json`), фиксированная частота тиков (targetFrameRate или `--tickrate`), остановка по Application.Quit или Ctrl+C, журнал `Logs/server.log`; из сборки исключаются текстуры, аудио и шрифты; `PRISM_SERVER` и `Application.isBatchMode` для скриптов. Также `prism_player --server` / `-batchmode -nographics` |
+| FR-NET-01…03, 05 | ✗ | |
 | FR-DOTS-* | ✗ | |
 
 ## 4.10 Физика
