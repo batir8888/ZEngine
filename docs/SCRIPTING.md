@@ -205,6 +205,209 @@ public class PlayerTests
 Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
 `[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
 
+## Ввод: действия и карты (`PrismEngine.InputSystem`)
+
+Ассет `.inputactions` (Project → Create → Input Actions) редактируется в Inspector: карты, действия, привязки, композиты,
+схемы управления. Классический `Input` продолжает работать.
+
+```csharp
+using PrismEngine;
+using PrismEngine.InputSystem;
+
+public class Hero : MonoBehaviour
+{
+    InputActionAsset input;
+    InputAction move, jump;
+
+    void Awake()
+    {
+        input = InputActionAsset.Load("Assets/Input/Player.inputactions");
+        move = input.FindAction("Player/Move");          // "Карта/Действие" или просто имя
+        jump = input["Jump"];
+        jump.performed += ctx => Debug.Log("jump");
+        input.Enable();
+    }
+
+    void Update()
+    {
+        Vector2 m = move.ReadValue<Vector2>();
+        if (jump.WasPressedThisFrame()) { /* ... */ }
+    }
+
+    // Перепривязка в игре; переопределения сохраняются в JSON.
+    void Rebind() => jump.PerformInteractiveRebinding(0)
+        .OnComplete(_ => PlayerPrefs.SetString("binds", input.SaveBindingOverridesAsJson())).Start();
+}
+```
+
+* Пути контролов: `<Keyboard>/space`, `<Mouse>/leftButton`, `<Mouse>/delta`, `<Gamepad>/leftStick`, `<Gamepad>/buttonSouth` …
+* Композиты: `2DVector` (up/down/left/right), `1DAxis` (negative/positive), `ButtonWithOneModifier`.
+* Процессоры: `invert`, `scale(factor=2)`, `normalize`, `clamp(min,max)`, `axisDeadzone`, `stickDeadzone`;
+  взаимодействия: `hold(duration=0.5)`, `press`, `tap`.
+* `input.bindingMask = "Gamepad"` оставляет привязки одной схемы управления.
+
+## Сборка игры
+
+*File → Build Settings* (Ctrl+Shift+B): сцены сборки (порядок = индекс для `SceneManager.LoadScene(int)`), Development
+Build (символ `DEVELOPMENT_BUILD`), папка вывода. Повторная сборка копирует только изменённые файлы. Отчёт показывает
+размер по категориям и файлам и время этапов; *Build And Run* (Ctrl+B) запускает плеер.
+
+```csharp
+using PrismEngine.Build;
+
+class StampVersion : IPreprocessBuildWithReport, IPostprocessBuildWithReport
+{
+    public int callbackOrder => 0;
+    public void OnPreprocessBuild(BuildReport report)
+    {
+        if (report.summary.scenes.Length == 0) throw new BuildFailedException("no scenes");   // остановить сборку
+    }
+    public void OnPostprocessBuild(BuildReport report) => report.messages.Add($"{report.summary.totalSize} bytes");
+}
+```
+
+## Расширение редактора (`PrismEditor`)
+
+Код, использующий `PrismEditor`, кладите в папку `Editor` (любого уровня; сборка `Assembly-CSharp-Editor`) или в сборку
+`.asmdef` с `"includePlatforms": ["Editor"]` — в игру он не попадёт.
+
+### Меню и команды
+
+```csharp
+using PrismEngine;
+using PrismEditor;
+
+static class Tools
+{
+    // % Ctrl, # Shift, & Alt, _ без модификатора: "%#t" = Ctrl+Shift+T. Приоритет: разница > 10 рисует разделитель.
+    [MenuItem("Tools/Create Pillar %#t", false, 10)]
+    static void Pillar()
+    {
+        var go = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        Undo.RegisterCreatedObjectUndo(go, "Create Pillar");
+        Selection.activeGameObject = go;
+    }
+
+    [MenuItem("Tools/Clear Selection", true)] static bool CanClear() => Selection.activeGameObject != null;   // проверка
+    [MenuItem("Tools/Clear Selection")] static void Clear() => Selection.activeGameObject = null;
+
+    [MenuItem("CONTEXT/Light/Make Warm")]                       // меню «...» компонента
+    static void Warm(MenuCommand cmd) => Debug.Log(cmd.context);
+
+    public static void Ci() { /* ... */ EditorApplication.Exit(0); }   // prism_editor --project P --execute-method Tools.Ci
+}
+```
+
+Пункты `File/`, `Edit/`, `Assets/`, `GameObject/`, `Window/` добавляются в существующие меню (`Assets/` и `GameObject/`
+также в контекстные меню Project и Hierarchy), прочие корни — новые меню.
+
+### Окна
+
+```csharp
+public class StatsWindow : EditorWindow
+{
+    public float scale = 1;                       // сериализуемые поля переживают перезагрузку кода и перезапуск
+    [MenuItem("Window/Stats")] static void Open() => GetWindow<StatsWindow>("Stats");
+
+    void OnGUI()
+    {
+        EditorGUILayout.LabelField("Objects", GameObject.FindObjectsByType<Transform>().Length.ToString());
+        scale = EditorGUILayout.Slider("Scale", scale, 0.1f, 4);
+        using (new EditorGUILayout.HorizontalScope())
+            if (GUILayout.Button("Ping")) Debug.Log("ping");
+    }
+}
+```
+
+Сообщения окна: `OnEnable`, `OnDisable`, `OnGUI`, `Update`, `OnFocus`, `OnLostFocus`, `OnSelectionChange`,
+`OnHierarchyChange`, `OnProjectChange`, `OnInspectorUpdate`, `OnDestroy`. Элементы `GUILayout`/`EditorGUILayout`:
+метки, кнопки, поля чисел/текста/векторов/цвета, слайдеры, переключатели, выпадающие списки и перечисления, `ObjectField`
+(объекты сцены, можно перетащить строку Hierarchy), foldout, HelpBox, прокрутка, горизонтальные/вертикальные группы,
+`EditorGUI.indentLevel`, `BeginChangeCheck`/`EndChangeCheck`, `DisabledScope`.
+
+### Инспекторы, `SerializedObject`, рисовальщики
+
+```csharp
+[CustomEditor(typeof(Turret)), CanEditMultipleObjects]
+public class TurretEditor : Editor
+{
+    SerializedProperty range;
+    void OnEnable() => range = serializedObject.FindProperty("range");
+
+    public override void OnInspectorGUI()
+    {
+        serializedObject.Update();
+        DrawDefaultInspector();
+        if (GUILayout.Button("Long range")) range.floatValue = 60;
+        serializedObject.ApplyModifiedProperties();             // undo, все выделенные объекты, префабы
+    }
+
+    void OnSceneGUI()                                           // Handles в окне Scene для выделенного объекта
+    {
+        var t = (Turret)target;
+        t.range = Handles.RadiusHandle(Quaternion.identity, t.transform.position, t.range);
+        Handles.Label(t.transform.position, "range " + t.range);
+    }
+}
+
+public class ReadOnlyAttribute : PropertyAttribute { }
+[CustomPropertyDrawer(typeof(ReadOnlyAttribute))]
+public class ReadOnlyDrawer : PropertyDrawer
+{
+    public override void OnGUI(Rect position, SerializedProperty property, GUIContent label)
+    {
+        using (new EditorGUI.DisabledScope(true)) EditorGUI.TextField(position, label.text, property.stringValue);
+    }
+}
+```
+
+`SerializedProperty`: `propertyPath` (`items.Array.data[2].name`), `Next`/`NextVisible`, `FindPropertyRelative`,
+значения `intValue`, `floatValue`, `boolValue`, `stringValue`, `vector2/3/4Value`, `colorValue`, `enumValueIndex`,
+`objectReferenceValue`, массивы `arraySize`, `GetArrayElementAtIndex`, `InsertArrayElementAtIndex`,
+`DeleteArrayElementAtIndex`, `MoveArrayElement`. Редакторы получают `target` — работающий экземпляр в Play‑режиме и
+экземпляр с сохранёнными значениями в режиме редактирования; изменения полей возвращаются в сцену.
+
+В режиме редактирования `GetComponent<MyScript>()` и `AddComponent<MyScript>()` тоже возвращают такой экземпляр
+(сообщения `Awake`/`Update` ему не посылаются); изменения его полей записываются в компонент с поддержкой undo.
+
+### Гизмо и Handles
+
+```csharp
+public class Beacon : MonoBehaviour
+{
+    public float radius = 2;
+    void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(transform.position, radius); }
+    void OnDrawGizmosSelected() { Gizmos.matrix = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one); Gizmos.DrawFrustum(Vector3.zero, 60, 5, 0.3f, 1.7f); }
+}
+
+static class BeaconGizmos
+{
+    [DrawGizmo(GizmoType.Selected | GizmoType.NonSelected)]
+    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(b.transform.position, Vector3.up);
+}
+```
+
+`Gizmos`: `DrawLine`, `DrawRay`, `DrawWireCube`/`DrawCube`, `DrawWireSphere`/`DrawSphere`, `DrawWireDisc`, `DrawFrustum`,
+`DrawLineList`, `DrawLineStrip`, `DrawIcon`; `color`, `matrix`. Видимость гизмо по категориям и классам — меню ▾ рядом с
+переключателем Gizmos в окне Scene.
+
+`Handles`: `DrawLine`, `DrawLines`, `DrawPolyLine`/`DrawAAPolyLine`, `DrawDottedLine`, `DrawWireDisc`, `DrawSolidDisc`,
+`DrawWireArc`, `DrawSolidArc`, `DrawWireCube`, `Label`; манипуляторы `PositionHandle`, `RotationHandle`, `RadiusHandle`,
+`Slider`, `FreeMoveHandle`, `Button` (капы `DotHandleCap`, `SphereHandleCap`, `CubeHandleCap`, `CircleHandleCap`,
+`RectangleHandleCap`, `ArrowHandleCap`); `color`, `matrix`, `DrawingScope`; `HandleUtility.GetHandleSize`,
+`WorldToGUIPoint`; `Handles.BeginGUI()/EndGUI()` — панель с `GUILayout` поверх сцены; `Event.current` — событие мыши.
+
+### Прочее
+
+* `Selection.activeGameObject`, `gameObjects`, `objects`, `activeAssetPath`, событие `selectionChanged`.
+* `Undo.RecordObject`, `RegisterCreatedObjectUndo`, `DestroyObjectImmediate`, `PerformUndo/Redo` (снимки сцены).
+* `EditorApplication.update`, `delayCall`, `hierarchyChanged`, `projectChanged`, `playModeStateChanged`, `isPlaying`
+  (запись входит/выходит из Play), `isPaused`, `ExecuteMenuItem`, `Exit`.
+* `EditorUtility.DisplayDialog` / `DisplayDialogComplex` (в пакетном режиме — ответ «OK»), `DisplayProgressBar`,
+  `ClearProgressBar`, `SetDirty`, `RevealInFinder`, `OpenFolderPanel`.
+* `AssetDatabase.Refresh`, `FindAssets("t:Scene name")` (GUID), `GUIDToAssetPath`, `AssetPathToGUID`, `CreateFolder`,
+  `IsValidFolder`, `GetAllAssetPaths`.
+
 ## Справочник API (namespace `PrismEngine`)
 
 | Тип | Основное |
