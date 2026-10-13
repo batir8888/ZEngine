@@ -9,6 +9,8 @@
 
 #include "prism/Engine.h"
 #include "prism/ImageIO.h"
+#include "prism/Renderer.h"
+#include "prism/Shader.h"
 #include "prism/Platform.h"
 #include "prism/SceneSerializer.h"
 #include "prism/ScriptSolution.h"
@@ -780,6 +782,73 @@ public class WebProbe : MonoBehaviour
         closesocket(listener);
         WSACleanup();
         std::printf("http client: verified\n");
+    }
+
+    // ---- shaders from scripts (FR-GFX-04): compute shaders, property blocks, global keywords ------------------
+    {
+        Renderer gpu;
+        CHECK(gpu.Init(nullptr, 0, 0));
+        fs::create_directories(root / "Assets" / "Shaders");
+        WriteTextFile(root / "Assets" / "Shaders" / "Square.compute", R"(#pragma kernel Square
+RWStructuredBuffer<int> values;
+int offset;
+[numthreads(8, 1, 1)]
+void Square(uint3 id : SV_DispatchThreadID) { values[id.x] = values[id.x] * values[id.x] + offset; }
+)");
+        AssetDatabase::Get().Refresh();
+        WriteTextFile(root / "Assets" / "Scripts" / "GpuProbe.cs", R"(using PrismEngine;
+
+public class GpuProbe : MonoBehaviour
+{
+    void Start()
+    {
+        new GameObject("Supported:" + SystemInfo.supportsComputeShaders);
+        var cs = ComputeShader.Find("Assets/Shaders/Square.compute");
+        int k = cs.FindKernel("Square");
+        cs.GetKernelThreadGroupSizes(k, out uint gx, out _, out _);
+        using var buf = new ComputeBuffer(16, sizeof(int));
+        var data = new int[16];
+        for (int i = 0; i < 16; i++) data[i] = i;
+        buf.SetData(data);
+        cs.SetInt("offset", 100);
+        cs.SetBuffer(k, "values", buf);
+        cs.Dispatch(k, 2, 1, 1);
+        buf.GetData(data);
+        new GameObject("Compute:" + gx + ":" + data[3] + ":" + data[15]);
+        new GameObject("HasKernel:" + cs.HasKernel("Nope"));
+
+        var r = GameObject.CreatePrimitive(PrimitiveType.Cube).GetComponent<MeshRenderer>();
+        var block = new MaterialPropertyBlock();
+        block.SetColor("_Color", new Color(1, 0, 0, 1));
+        block.SetFloat("_Boost", 2.5f);
+        r.SetPropertyBlock(block);
+        var back = new MaterialPropertyBlock();
+        r.GetPropertyBlock(back);
+        new GameObject("Block:" + back.GetFloat("_Boost") + ":" + back.GetColor("_Color").r + ":" + r.HasPropertyBlock());
+        Shader.EnableKeyword("FANCY_ON");
+        bool on = Shader.IsKeywordEnabled("FANCY_ON");
+        Shader.DisableKeyword("FANCY_ON");
+        Shader.SetGlobalFloat("_GlobalWind", 0.5f);
+        new GameObject("Keyword:" + on + ":" + Shader.IsKeywordEnabled("FANCY_ON"));
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("GpuHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "GpuProbe";
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 3; ++i) engine.Tick(1.0f / 60.0f);
+        CHECK(s.FindByName("Supported:True") != nullptr);
+        CHECK(s.FindByName("Compute:8:109:325") != nullptr);
+        CHECK(s.FindByName("HasKernel:False") != nullptr);
+        CHECK(s.FindByName("Block:2.5:1:True") != nullptr);
+        CHECK(s.FindByName("Keyword:True:False") != nullptr);
+        CHECK(ShaderGlobals::Values().contains("_GlobalWind") && ShaderGlobals::Values()["_GlobalWind"].x == 0.5f);
+        engine.ExitPlay();
+        ShaderGlobals::Values().clear();
+        gpu.Shutdown();
+        std::printf("shaders from scripts: verified\n");
     }
 
     // ---- navigation from scripts (FR-WLD-04): runtime build, agents, queries -------------------------------

@@ -162,6 +162,11 @@ struct NativeApi {
     void (*HttpRelease)(int id);
     // PNG/JPEG/TGA/BMP/... -> RGBA8 (top row first). Returns w*h*4 (`out` filled when it fits) or -1.
     int (*DecodeImage)(const uint8_t* data, int len, int* wh, uint8_t* out, int cap);
+    // Compute shaders. op: 0 find kernel (s1 shader ref or path, s2 kernel), 1 set floats (s2 name), 2 set ints,
+    // 3 set buffer (ints: kernel, buffer; s2 name), 4 dispatch (ints: kernel, x, y, z), 5 create buffer (ints: count,
+    // stride), 6 set data (ints: buffer, offset), 7 get data, 8 release buffer, 9 supported, 10 thread group size
+    // (ints: kernel; out[3]). Returns a result value (-1/0 on failure).
+    int (*ComputeCall)(int op, const char* s1, const char* s2, const int* ints, int nInts, const float* floats, int nFloats, void* data, int bytes, int* out);
 };
 
 // Physics event kinds delivered to scripts.

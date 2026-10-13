@@ -88,13 +88,18 @@ public:
     bool doubleSided = false;
     int blendMode = 0;                // 0 opaque, 1 cutout (alpha test), 2 transparent (alpha blend)
     float cutoff = 0.5f;              // alpha threshold for cutout
+    // Custom shaders (`shader` = GUID of a .shader asset): property values by name (number, [x,y,z,w] or a texture
+    // reference) and enabled keywords.
+    Json shaderProperties = Json::object();
+    std::vector<std::string> keywords;
+    static bool IsCustomShader(const std::string& shader) { return shader.size() == 32; }
 
     Json ToJson() const;
     static std::shared_ptr<Material> FromJson(const Json& j, const std::string& name);
 };
 
 enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model,
-                       AssemblyDefinition, AudioMixer, InputActions, Custom /* imported by a C# ScriptedImporter */ };
+                       AssemblyDefinition, AudioMixer, InputActions, Custom /* imported by a C# ScriptedImporter */, ComputeShader };
 const char* AssetTypeName(AssetType t);
 
 struct AssetRecord {
@@ -159,6 +164,10 @@ public:
     std::shared_ptr<Mesh> LoadMesh(const std::string& ref);
     std::shared_ptr<Texture> LoadTexture(const std::string& ref);
     std::shared_ptr<Material> LoadMaterial(const std::string& ref);
+    // Parsed .shader / .compute assets (reloaded when the file changes; errors are kept in the result).
+    std::shared_ptr<struct ShaderAsset> LoadShader(const std::string& ref);
+    std::shared_ptr<struct ComputeShaderAsset> LoadComputeShader(const std::string& ref);
+    uint64_t AssetFileStamp(const std::string& ref);   // last write time of an asset file (0 if unknown)
     std::shared_ptr<AnimationClip> LoadAnimationClip(const std::string& ref);
     // 3D model (glTF/GLB) by asset GUID; its sub-assets are reachable through "<guid>#..." references.
     std::shared_ptr<ModelData> LoadModel(const std::string& guid);
@@ -267,6 +276,8 @@ private:
         std::vector<std::string> deps;
     };
     std::unordered_map<std::string, PrefabEntry> prefabCache_, resolvedPrefabCache_;
+    std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ShaderAsset>>> shaderCache_;
+    std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ComputeShaderAsset>>> computeCache_;
     uint64_t PrefabStampRec(const std::string& ref, std::vector<std::string>& visiting);
     std::unordered_map<std::string, std::pair<long long, std::vector<std::string>>> refCache_;   // path -> (stamp, guids)
 };

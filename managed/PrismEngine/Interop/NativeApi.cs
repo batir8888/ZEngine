@@ -139,6 +139,7 @@ namespace PrismEngine.Interop
         public delegate* unmanaged[Cdecl]<int, byte*, int, byte*, int, int> HttpResult;
         public delegate* unmanaged[Cdecl]<int, void> HttpRelease;
         public delegate* unmanaged[Cdecl]<byte*, int, int*, byte*, int, int> DecodeImage;
+        public delegate* unmanaged[Cdecl]<int, byte*, byte*, int*, int, float*, int, void*, int, int*, int> ComputeCall;
     }
 
     // Mirrors prism::ManagedApi. Filled in by NativeEntry.Initialize.

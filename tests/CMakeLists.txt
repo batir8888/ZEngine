@@ -61,6 +61,10 @@ add_executable(prism_navigation_smoke smoke_navigation.cpp)
 target_link_libraries(prism_navigation_smoke PRIVATE prism_core)
 add_test(NAME navigation COMMAND prism_navigation_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
+add_executable(prism_shader_smoke smoke_shaders.cpp)
+target_link_libraries(prism_shader_smoke PRIVATE prism_core)
+add_test(NAME shaders COMMAND prism_shader_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
 add_executable(prism_server_smoke smoke_server.cpp)
 target_link_libraries(prism_server_smoke PRIVATE prism_core)
 add_dependencies(prism_server_smoke prism_player)

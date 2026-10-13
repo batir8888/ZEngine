@@ -2,6 +2,8 @@
 #include <cstring>
 
 #include "prism/Http.h"
+#include "prism/Shader.h"
+#include "prism/Renderer.h"
 #include <sstream>
 #include "prism/Engine.h"
 #include "prism/Interop.h"
@@ -625,6 +627,28 @@ int N_DecodeImage(const uint8_t* data, int len, int* wh, uint8_t* out, int cap) 
     return (int)px.size();
 }
 
+int N_ComputeCall(int op, const char* s1, const char* s2, const int* ints, int nInts, const float* floats, int nFloats, void* data, int bytes, int* out) {
+    Renderer* r = Renderer::Current();
+    if (op == 9) return r ? 1 : 0;
+    if (!r) return -1;
+    std::string ref = s1 ? s1 : "", name = s2 ? s2 : "";
+    if (ref.find('/') != std::string::npos || ref.find('.') != std::string::npos) ref = AssetDatabase::Get().RefFromPath(ref);
+    auto I = [&](int i) { return i < nInts && ints ? ints[i] : 0; };
+    switch (op) {
+        case 0: return r->ComputeFindKernel(ref, name);
+        case 1: r->ComputeSetValue(ref, name, floats, (size_t)nFloats * 4); return 1;
+        case 2: r->ComputeSetValue(ref, name, ints, (size_t)nInts * 4); return 1;
+        case 3: r->ComputeSetBuffer(ref, I(0), name, I(1)); return 1;
+        case 4: return r->ComputeDispatch(ref, I(0), I(1), I(2), I(3)) ? 1 : 0;
+        case 5: return r->ComputeCreateBuffer(I(0), I(1));
+        case 6: return r->ComputeSetData(I(0), data, (size_t)bytes, (size_t)I(1)) ? 1 : 0;
+        case 7: return r->ComputeGetData(I(0), data, (size_t)bytes, (size_t)I(1)) ? 1 : 0;
+        case 8: r->ComputeReleaseBuffer(I(0)); return 1;
+        case 10: return out && r->ComputeThreadGroupSize(ref, I(0), out) ? 1 : 0;
+    }
+    return -1;
+}
+
 int N_EditorGui(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap) {
     return g_editorHooks.gui ? g_editorHooks.gui(op, label, text, in, count, out, sbuf, scap) : -1;
 }
@@ -728,6 +752,36 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         }
         CopyStr(out, sbuf, scap);
         return (int)out.size() + 1;
+    }
+    // ---- shaders and renderers ----
+    if (s == "shader.keyword") {
+        if (v == "1") ShaderGlobals::Keywords().insert(k);
+        else ShaderGlobals::Keywords().erase(k);
+        return num(1);
+    }
+    if (s == "shader.isKeyword") return num(ShaderGlobals::Keywords().contains(k) ? 1.0f : 0.0f);
+    if (s == "shader.setGlobal") {
+        float x = 0, y = 0, z = 0, w = 0;
+        std::sscanf(v.c_str(), "%f %f %f %f", &x, &y, &z, &w);
+        ShaderGlobals::Values()[k] = {x, y, z, w};
+        return num(1);
+    }
+    if (s == "render.setBlock" || s == "render.getBlock" || s == "render.keyword") {
+        auto* mr = dynamic_cast<MeshRenderer*>(Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10)));
+        if (!mr) return 0;
+        if (s == "render.getBlock") return str(mr->propertyBlock.dump());
+        if (s == "render.setBlock") {
+            Json j = Json::parse(v, nullptr, false);
+            mr->propertyBlock = j.is_object() ? j : Json::object();
+            return num(1);
+        }
+        size_t bar = v.find('|');
+        std::string kw = v.substr(0, bar);
+        bool on = bar != std::string::npos && v.substr(bar + 1) == "1";
+        auto it = std::find(mr->keywords.begin(), mr->keywords.end(), kw);
+        if (on && it == mr->keywords.end()) mr->keywords.push_back(kw);
+        if (!on && it != mr->keywords.end()) mr->keywords.erase(it);
+        return num(1);
     }
     // ---- navigation ----
     if (s.rfind("nav.", 0) == 0) {
@@ -996,6 +1050,7 @@ NativeApi MakeNativeApi() {
     a.HttpResult = N_HttpResult;
     a.HttpRelease = N_HttpRelease;
     a.DecodeImage = N_DecodeImage;
+    a.ComputeCall = N_ComputeCall;
     return a;
 }
 
