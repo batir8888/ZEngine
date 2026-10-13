@@ -150,6 +150,7 @@ public:
     // --- input / screen (set by the host application) -----------------------------
     bool inputEnabled = true;
     Vec2 inputOrigin{0, 0};      // top-left of the game view in window client space
+    float inputScale = 1.0f;     // window pixels per game-screen pixel (Game view scale)
     int screenWidth = 1280, screenHeight = 720;
 
     bool quitRequested = false;

@@ -87,6 +87,8 @@ public:
 
     void SetMasterVolume(float v);
     float MasterVolume() const { return master_; }
+    void SetMuted(bool muted);   // editor "Mute Audio" (independent of the master volume)
+    bool Muted() const { return muted_; }
     // Runtime multiplier of a mixer group (linear, default 1), on top of the mixer's own volume.
     void SetGroupVolume(const std::string& group, float v);
     float GroupVolume(const std::string& group) const;
@@ -106,6 +108,7 @@ private:
     std::unique_ptr<Impl> impl_;
     bool failed_ = false, headless_ = false;
     float master_ = 1.0f;
+    bool muted_ = false;
     int maxRealVoices_ = 32;
     std::unordered_map<std::string, float> groups_;
     AudioMixerAsset mixer_;

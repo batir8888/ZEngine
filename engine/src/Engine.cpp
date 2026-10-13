@@ -556,7 +556,8 @@ void Engine::Tick(float realDt) {
         PRISM_PROFILE("UI.Input");
         ui_.Build(scene_, screenWidth, screenHeight, uiScratch_);
         Vec2 m = Input::MousePosition();
-        ui_.Update(scene_, {m.x - inputOrigin.x, m.y - inputOrigin.y}, Input::MouseDown(0), inputEnabled);
+        float is = std::max(inputScale, 1e-3f);
+        ui_.Update(scene_, {(m.x - inputOrigin.x) / is, (m.y - inputOrigin.y) / is}, Input::MouseDown(0), inputEnabled);
         auto events = ui_.TakeEvents();
         if (!events.empty() && scripts_.Ready()) scripts_.DispatchUIEvents(events);
     }

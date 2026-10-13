@@ -1211,7 +1211,7 @@ void EditorApp::ApplyScriptChanges(const Json& changes) {
 void EditorApp::UpdateScriptGizmos() {
     Engine& e = Engine::Get();
     e.GizmoLines().clear();
-    if (!e.Scripts().Ready() || !showGizmos_ || !gizmoCats_.scripts) return;
+    if (!e.Scripts().Ready() || !(showGizmos_ || gameGizmos_) || !gizmoCats_.scripts) return;
     int gen = e.Scripts().CodeGeneration();
     if (gen != gizmoTypesGen_) {
         gizmoTypesGen_ = gen;

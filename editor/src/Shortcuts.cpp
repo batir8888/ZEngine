@@ -188,7 +188,7 @@ bool EditorApp::RunCommand(const std::string& id) {
 // Runs the command bound to a pressed key; commands of an active narrower context win over global ones.
 void EditorApp::DispatchShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput || capturingShortcut_ || !hasProject_) return;
+    if (io.WantTextInput || capturingShortcut_ || !hasProject_ || safeMode_) return;
     bool sceneActive = (sceneHovered_ || sceneFocused_) && cameraDrag_ == 0;
     const Command* best = nullptr;
     std::string bestMenu;
