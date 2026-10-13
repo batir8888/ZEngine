@@ -653,6 +653,32 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     if (s == "scene.activeName") return str(e.GetScene().name);
     if (s == "app.isPlaying") return num(e.State() != PlayState::Edit ? 1.0f : 0.0f);
     if (s == "app.isEditor") return num(e.IsEditor() ? 1.0f : 0.0f);
+    // Touches and pen in game-screen pixels (bottom-left origin), like Input.mousePosition.
+    if (s == "input.touches" || s == "input.pen") {
+        float is = std::max(e.inputScale, 1e-3f);
+        auto gx = [&](Vec2 p) { return (p.x - e.inputOrigin.x) / is; };
+        auto gy = [&](Vec2 p) { return (float)e.screenHeight - (p.y - e.inputOrigin.y) / is; };
+        char b[256];
+        std::string out;
+        if (s == "input.touches") {
+            if (!e.inputEnabled) return str("");
+            for (const TouchPoint& p : Input::Touches()) {
+                std::snprintf(b, sizeof(b), "%d %.3f %.3f %.3f %.3f %d %.4f %.3f %d %.4f;", p.fingerId, gx(p.position), gy(p.position), p.delta.x / is,
+                              -p.delta.y / is, (int)p.phase, p.pressure, p.radius / is, p.tapCount, 0.0);
+                out += b;
+            }
+        } else {
+            const PenState& p = Input::Pen();
+            bool on = e.inputEnabled;
+            std::snprintf(b, sizeof(b), "%d %d %.3f %.3f %.3f %.3f %.4f %.2f %.2f %.2f %d %d %d %d %d %d", on && p.inRange, on && p.contact,
+                          gx(p.position), gy(p.position), p.delta.x / is, -p.delta.y / is, on ? p.pressure : 0.0f, p.tiltX, p.tiltY, p.twist,
+                          p.eraser, on && p.barrel, on && p.tipPressed, on && p.tipReleased, on && p.barrelPressed, Input::PenSupported());
+            out = b;
+        }
+        CopyStr(out, sbuf, scap);
+        return (int)out.size() + 1;
+    }
+    if (s == "input.touchSupported") return num(Input::TouchSupported() ? 1.0f : 0.0f);
     if (s == "app.dataPath") return str(Narrow(e.ProjectRoot().wstring()) + "/Assets");
     if (s == "app.persistentDataPath") return str(Narrow(e.PersistentDataPath().generic_wstring()));
     if (s == "app.productName") return str(e.Settings().productName);

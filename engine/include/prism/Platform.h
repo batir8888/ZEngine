@@ -48,6 +48,37 @@ private:
     MessageHook hook_;
 };
 
+enum class TouchPhase { Began, Moved, Stationary, Ended, Canceled };
+
+// One finger on a touch screen. Positions are client-space pixels (like the mouse).
+struct TouchPoint {
+    int fingerId = 0;          // small, stable while the finger stays down (0 = first finger)
+    int pointerId = 0;         // system pointer id
+    Vec2 position, delta;      // delta: movement since the previous frame
+    TouchPhase phase = TouchPhase::Began;
+    float pressure = 1.0f;     // 0..1 (1 when the screen does not report pressure)
+    float radius = 0.0f;       // contact radius in pixels
+    int tapCount = 1;
+    double startTime = 0;
+};
+
+struct PenState {
+    bool inRange = false, contact = false, eraser = false, barrel = false, inverted = false;
+    bool tipPressed = false, tipReleased = false, barrelPressed = false;   // this frame
+    Vec2 position, delta;
+    float pressure = 0, tiltX = 0, tiltY = 0, twist = 0;   // pressure 0..1, tilt in degrees, twist 0..359
+};
+
+// What the window procedure extracts from WM_POINTER* (tests feed the same structure).
+struct PointerSample {
+    int type = 0;              // 0 touch, 1 pen
+    int id = 0;
+    Vec2 position;             // client pixels
+    bool contact = true, inRange = true, canceled = false;
+    float pressure = 1.0f, radius = 0.0f, tiltX = 0, tiltY = 0, twist = 0;
+    bool eraser = false, barrel = false, inverted = false;
+};
+
 // Global input state, fed from the window procedure. Key codes are Win32 virtual-key codes.
 class Input {
 public:
@@ -71,6 +102,13 @@ public:
     static bool GamepadButtonDown(int button);
     static bool GamepadButtonPressed(int button);
     static float GamepadAxis(int axis);
+
+    // Touch screens and pens (Windows pointer messages). Touches that ended stay listed for one frame.
+    static void OnPointer(const PointerSample& s);
+    static const std::vector<TouchPoint>& Touches();
+    static const PenState& Pen();
+    static bool TouchSupported();
+    static bool PenSupported();
 
     // Cursor control. lockMode: 0 free, 1 locked to the window centre (relative mouse motion), 2 confined.
     static void SetCursorState(void* hwnd, bool visible, int lockMode);

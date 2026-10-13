@@ -51,6 +51,11 @@ namespace PrismEngine.InputSystem
             foreach (string b in s_padButtons.Keys) yield return "<Gamepad>/" + b;
             foreach (string a in new[] { "leftStick", "rightStick", "leftStick/x", "leftStick/y", "rightStick/x", "rightStick/y", "leftTrigger", "rightTrigger", "dpad" })
                 yield return "<Gamepad>/" + a;
+            foreach (string c in new[] { "press", "primaryTouch/position", "primaryTouch/delta", "primaryTouch/press", "primaryTouch/pressure",
+                                         "touch1/position", "touch1/press" })
+                yield return "<Touchscreen>/" + c;
+            foreach (string c in new[] { "tip", "pressure", "position", "delta", "tilt", "twist", "barrelButton", "eraser", "inRange" })
+                yield return "<Pen>/" + c;
         }
 
         // Device name of a path ("Keyboard", "Mouse", "Gamepad"); empty when malformed.
@@ -104,12 +109,46 @@ namespace PrismEngine.InputSystem
                     }
                     break;
             }
+            if (device == "Touchscreen")
+            {
+                Touch[] ts = Input.touches;
+                int finger = control.StartsWith("touch1", StringComparison.Ordinal) ? 1 : 0;
+                Touch? t = null;
+                foreach (Touch x in ts) if (x.fingerId == finger) t = x;
+                string part = control.Contains('/') ? control[(control.IndexOf('/') + 1)..] : control;
+                bool down = t is { } tt && tt.phase != TouchPhase.Ended && tt.phase != TouchPhase.Canceled;
+                switch (part)
+                {
+                    case "press": return new Vector2(down ? 1 : 0, 0);
+                    case "position": return t?.position ?? default;
+                    case "delta": return t?.deltaPosition ?? default;
+                    case "pressure": return new Vector2(down ? t!.Value.pressure : 0f, 0);
+                }
+            }
+            if (device == "Pen")
+            {
+                Pen p = Pen.Current();
+                switch (control)
+                {
+                    case "tip": return new Vector2(p.tip ? 1 : 0, 0);
+                    case "pressure": return new Vector2(p.pressure, 0);
+                    case "position": return p.position;
+                    case "delta": return p.delta;
+                    case "tilt": return p.tilt;
+                    case "twist": return new Vector2(p.twist, 0);
+                    case "barrelButton": return new Vector2(p.barrelButton ? 1 : 0, 0);
+                    case "eraser": return new Vector2(p.eraser ? 1 : 0, 0);
+                    case "inRange": return new Vector2(p.inRange ? 1 : 0, 0);
+                }
+            }
             return default;
         }
 
         public static bool IsButton(string path)
         {
             string device = DeviceOf(path), control = ControlOf(path);
+            if (device == "Touchscreen") return control.EndsWith("press", StringComparison.Ordinal);
+            if (device == "Pen") return control is "tip" or "barrelButton" or "eraser" or "inRange";
             return device == "Keyboard" || (device == "Mouse" && control.EndsWith("Button", StringComparison.Ordinal)) ||
                    (device == "Gamepad" && (s_padButtons.ContainsKey(control) || control.EndsWith("Trigger", StringComparison.Ordinal)));
         }
