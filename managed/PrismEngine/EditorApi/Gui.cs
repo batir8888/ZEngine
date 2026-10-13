@@ -198,7 +198,7 @@ namespace PrismEditor
 
     public enum MessageType { None = 0, Info = 1, Warning = 2, Error = 3 }
 
-    public static class EditorGUI
+    public static partial class EditorGUI
     {
         static readonly System.Collections.Generic.Stack<bool> s_changeStack = new();
         static readonly System.Collections.Generic.Stack<bool> s_disabledStack = new();
@@ -268,7 +268,7 @@ namespace PrismEditor
 
     public static class EditorStyles { }
 
-    public static class EditorGUILayout
+    public static partial class EditorGUILayout
     {
         public static void LabelField(string label, params GUILayoutOption[] options) { Gui.Options(options); Gui.Call(GuiOp.Label, label, "", default, default); }
         public static void LabelField(string label, string label2, params GUILayoutOption[] options)

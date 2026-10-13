@@ -214,6 +214,10 @@ private:
     };
     std::vector<ScriptWindow> scriptWindows_;
     void UpdateScriptWindows();
+    bool HasManagedInspector(const std::string& scriptType);
+    void DrawManagedInspector(ScriptComponent& sc);
+    std::unordered_map<std::string, bool> managedInspector_;
+    int managedInspectorGen_ = -1;
     void DrawScriptWindowMenu();
     void SaveScriptWindows();
     void RestoreScriptWindows();

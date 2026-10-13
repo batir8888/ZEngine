@@ -102,7 +102,7 @@ namespace PrismEngine
                 "UIButton" => new UI.Button(),
                 "UIToggle" => new UI.Toggle(),
                 "UISlider" => new UI.Slider(),
-                "Script" => ScriptHost.FindInstance(compId),
+                "Script" => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go),
                 _ => null
             };
             // `is null` on purpose: the overloaded == treats not-yet-initialized wrappers as destroyed.

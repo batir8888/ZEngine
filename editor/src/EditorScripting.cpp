@@ -780,6 +780,60 @@ void EditorApp::RestoreScriptWindows() {
     if (w.is_array() && !w.empty()) e.Scripts().Call(Json::object({{"cmd", "windowRestore"}, {"windows", w}}));
 }
 
+// ------------------------------------------------------------------ custom inspectors
+bool EditorApp::HasManagedInspector(const std::string& scriptType) {
+    Engine& e = Engine::Get();
+    int gen = e.Scripts().CodeGeneration();
+    if (gen != managedInspectorGen_) { managedInspector_.clear(); managedInspectorGen_ = gen; }
+    auto it = managedInspector_.find(scriptType);
+    if (it != managedInspector_.end()) return it->second;
+    Json r = e.Scripts().Ready() ? e.Scripts().Call(Json::object({{"cmd", "inspectorInfo"}, {"type", scriptType}})) : Json();
+    bool custom = r.is_object() && r.value("custom", false);
+    managedInspector_[scriptType] = custom;
+    return custom;
+}
+
+// [CustomEditor] / property drawers: the selected objects carrying the same script are edited together.
+void EditorApp::DrawManagedInspector(ScriptComponent& sc) {
+    Engine& e = Engine::Get();
+    auto target = [](ScriptComponent& s) {
+        return Json::object({{"comp", s.id}, {"go", s.gameObject ? s.gameObject->id : 0}, {"fields", s.fields}});
+    };
+    Json targets = Json::array({target(sc)});
+    if (sc.gameObject && IsSelected(sc.gameObject->id))
+        for (GameObject* go : SelectedObjects()) {
+            if (go == sc.gameObject) continue;
+            for (auto& c : go->Components())
+                if (auto* other = dynamic_cast<ScriptComponent*>(c.get()); other && other->scriptType == sc.scriptType) {
+                    targets.push_back(target(*other));
+                    break;
+                }
+        }
+    Json cmd = Json::object({{"cmd", "inspectorGUI"}, {"type", sc.scriptType}, {"targets", targets}});
+    BeginGuiPass();
+    Json r = e.Scripts().Call(cmd);
+    if (r.is_object() && r.contains("multi") && !r.value("multi", true)) {   // editor without [CanEditMultipleObjects]
+        ImGui::TextDisabled("Multi-object editing is not supported by this inspector.");
+        cmd["targets"] = Json::array({target(sc)});
+        r = e.Scripts().Call(cmd);
+    }
+    EndGuiPass();
+    if (!r.is_object() || !r.contains("changes")) return;
+    for (auto& ch : r["changes"]) {
+        ObjectId compId = ch.value("comp", 0u);
+        ScriptComponent* dst = nullptr;
+        for (GameObject* go : e.GetScene().Objects())
+            for (auto& c : go->Components())
+                if (c->id == compId) dst = dynamic_cast<ScriptComponent*>(c.get());
+        if (!dst) continue;
+        for (auto& [name, value] : ch["fields"].items()) {
+            dst->fields[name] = value;
+            if (dst->managedHandle) e.Scripts().ApplyLiveField(*dst, name, value);
+        }
+        MarkChanged("Edit Script Field");
+    }
+}
+
 // prism_editor --project <dir> --execute-method Namespace.Class.Method
 // Exit code: the value passed to EditorApplication.Exit, else 0 (1 when the method is missing or throws).
 int EditorApp::RunExecuteMethodBatch(const fs::path& project) {

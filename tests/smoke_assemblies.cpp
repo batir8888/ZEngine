@@ -554,6 +554,110 @@ public class MyWindow : EditorWindow {
         CHECK(!call(Json::object({{"cmd", "executeMethod"}, {"method", "Nope.Missing"}})).value("ok", true));
     }
 
+    std::error_code tec0;
+    // ---- custom inspectors, SerializedObject, property drawers (FR-EXT-01/03) -------------------------------------
+    WriteTextFile(assets / "Scripts" / "Mover.cs", R"(using System.Collections.Generic;
+using PrismEngine;
+public enum MoveMode { Walk, Run, Fly }
+[System.Serializable] public struct MoveInner { public string label; public Vector3 offset; }
+public class Mover : MonoBehaviour {
+    public float speed = 1;
+    public List<int> items = new();
+    public MoveInner inner;
+    public MoveMode mode;
+    [HideInInspector] public int hidden;
+}
+public class Tag2Attribute : PropertyAttribute { }
+public class Tagged : MonoBehaviour { [Tag2] public string tag2 = ""; public int other; }
+)");
+    WriteTextFile(assets / "Scripts" / "Editor" / "MoverEditor.cs", R"(using System.Collections.Generic;
+using PrismEngine;
+using PrismEditor;
+[CustomEditor(typeof(Mover)), CanEditMultipleObjects]
+public class MoverEditor : Editor {
+    static int step;
+    void OnEnable() => Debug.Log("mover editor enabled");
+    void OnDisable() => Debug.Log("mover editor disabled");
+    public override void OnInspectorGUI() {
+        serializedObject.Update();
+        var names = new List<string>();
+        var it = serializedObject.GetIterator();
+        for (bool enter = true; it.NextVisible(enter); enter = false) names.Add(it.propertyPath);
+        var all = new List<string>();
+        it = serializedObject.GetIterator();
+        while (it.Next(true)) all.Add(it.propertyPath);
+        var speed = serializedObject.FindProperty("speed");
+        if (step == 0) {
+            Debug.Log("props " + string.Join(",", names) + " | all " + string.Join(",", all));
+            Debug.Log("multi=" + serializedObject.isEditingMultipleObjects + " diff=" + speed.hasMultipleDifferentValues + " type=" + speed.propertyType);
+            speed.floatValue = 7.5f;
+            var items = serializedObject.FindProperty("items");
+            items.arraySize = 3;
+            items.GetArrayElementAtIndex(2).intValue = 9;
+            serializedObject.FindProperty("inner.label").stringValue = "deep";
+            serializedObject.FindProperty("inner").FindPropertyRelative("offset").vector3Value = new Vector3(1, 2, 3);
+            serializedObject.FindProperty("mode").enumValueIndex = 2;
+            Debug.Log("path " + items.GetArrayElementAtIndex(2).propertyPath + " found=" + (serializedObject.FindProperty("items.Array.data[2]") != null));
+        }
+        if (step == 1) ((Mover)target).speed = 1.25f;   // direct edits of the target are picked up too
+        serializedObject.ApplyModifiedProperties();
+        DrawDefaultInspector();
+        step++;
+    }
+}
+[CustomPropertyDrawer(typeof(Tag2Attribute))]
+public class Tag2Drawer : PropertyDrawer {
+    public override void OnGUI(Rect position, SerializedProperty property, GUIContent label) {
+        EditorGUI.LabelField(position, label.text, property.stringValue);
+        if (property.stringValue == "") property.stringValue = "drawn:" + fieldInfo.Name;
+    }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
+    {
+        auto logHas = [](const std::string& needle) {
+            int n = 0;
+            for (const LogEntry& e : Log::Snapshot()) if (e.message.find(needle) != std::string::npos) ++n;
+            return n;
+        };
+        auto call = [&](Json j) { return engine.Scripts().Call(j); };
+        CHECK(call(Json::object({{"cmd", "inspectorInfo"}, {"type", "Mover"}})).value("custom", false));
+        CHECK(call(Json::object({{"cmd", "inspectorInfo"}, {"type", "Tagged"}})).value("custom", false));    // via the drawer
+        CHECK(!call(Json::object({{"cmd", "inspectorInfo"}, {"type", "UsesCore"}})).value("custom", true));
+        Json f1 = Json::object({{"speed", 1}}), f2 = Json::object({{"speed", 2}});
+        auto gui = [&](bool both) {
+            Json targets = Json::array({Json::object({{"comp", 501}, {"go", 0}, {"fields", f1}})});
+            if (both) targets.push_back(Json::object({{"comp", 502}, {"go", 0}, {"fields", f2}}));
+            Json r = call(Json::object({{"cmd", "inspectorGUI"}, {"type", "Mover"}, {"targets", targets}}));
+            for (auto& ch : r["changes"])
+                for (auto& [k, v] : ch["fields"].items()) (ch["comp"] == 501 ? f1 : f2)[k] = v;
+            return r;
+        };
+        Json r = gui(true);
+        CHECK(r["changes"].size() == 2);
+        CHECK(logHas("props speed,items,inner,mode | all speed,items,inner,inner.label,inner.offset,mode,hidden") == 1);
+        CHECK(logHas("multi=True diff=True type=Float") == 1);
+        CHECK(logHas("path items.Array.data[2] found=True") == 1);
+        std::printf("after edit: %s / %s\n", f1.dump().c_str(), f2.dump().c_str());
+        CHECK(f1["speed"] == 7.5 && f2["speed"] == 7.5);
+        CHECK(f1["items"] == Json::array({0, 0, 9}) && f2["items"] == Json::array({0, 0, 9}));
+        CHECK(f1["inner"]["label"] == "deep" && f1["inner"]["offset"] == Json::array({1, 2, 3}) && f1["mode"] == "Fly");
+        r = gui(true);
+        CHECK(r["changes"].size() == 1 && f1["speed"] == 1.25 && f2["speed"] == 7.5);
+        r = gui(true);
+        CHECK(r["changes"].empty());                       // nothing changed: nothing reported
+        CHECK(logHas("mover editor enabled") == 1);
+        for (int i = 0; i < 4; ++i) call(Json::object({{"cmd", "editorTick"}}));
+        CHECK(logHas("mover editor disabled") == 1);       // no longer shown
+
+        Json tagged = call(Json::object({{"cmd", "inspectorGUI"}, {"type", "Tagged"},
+                                         {"targets", Json::array({Json::object({{"comp", 600}, {"go", 0}, {"fields", Json::object()}})})}}));
+        CHECK(tagged["changes"].size() == 1 && tagged["changes"][0]["fields"]["tag2"] == "drawn:tag2");
+    }
+    fs::remove(assets / "Scripts" / "Mover.cs", tec0);
+    fs::remove(assets / "Scripts" / "Editor" / "MoverEditor.cs", tec0);
+
     // ---- script templates (FR-SCR-08): every built-in template compiles; project templates are picked up -------
     WriteTextFile(assets / "ScriptTemplates" / "80-Health Component-NewHealth.cs.txt",
                   "using PrismEngine;\n#NOTRIM#\npublic class #SCRIPTNAME# : MonoBehaviour { public int hp = 100; }\n");
