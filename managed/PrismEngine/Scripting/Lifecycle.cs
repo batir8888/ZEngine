@@ -109,6 +109,12 @@ namespace PrismEngine
                 case "inputUpdate":
                     InputSystem.InputSystem.Update();
                     return "{}";
+                case "playablesUpdate":
+                    Playables.PlayableGraphRegistry.Update(root.TryGetProperty("dt", out JsonElement pdt) ? pdt.GetSingle() : Time.deltaTime);
+                    return "{}";
+                case "playablesReset":
+                    Playables.PlayableGraphRegistry.DestroyAll();
+                    return "{}";
                 case "inputReset":
                     InputSystem.InputSystem.Reset();
                     return "{}";

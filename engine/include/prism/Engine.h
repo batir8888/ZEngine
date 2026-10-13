@@ -171,7 +171,8 @@ public:
     int screenWidth = 1280, screenHeight = 720;
 
     bool quitRequested = false;
-    bool batchMode = false;              // dedicated server / batch run: no window, graphics or audio
+    bool batchMode = false;
+    float lastRealDelta = 0;             // frame time before the time scale (Time.unscaledDeltaTime when paused)              // dedicated server / batch run: no window, graphics or audio
     void RequestSceneLoad(const std::string& path) { pendingSceneLoad_ = path; }
 
     // --- runtime services exposed to scripts ------------------------------------------------

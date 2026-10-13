@@ -145,7 +145,8 @@
 | FR-ANM-01 | ◐ | Клипы свойств (кривые Smooth/Linear/Constant) для Transform, любых числовых свойств и `GameObject.active`; события анимации (вызов методов скриптов с параметрами); скелетная анимация — через кости импортированных glTF‑моделей с GPU‑скиннингом |
 | FR-ANM-02 | ◐ | Состояния, параметры, переходы (условия, время выхода, затухание, Any State); слои с весом, маской и режимами Override/Additive; деревья смешивания 1D и 2D Freeform; API слоёв из C#. Без подавтоматов, root motion и гуманоидных масок |
 | FR-ANM-01 (окно) | ◐ | Окно Animation: dope sheet, кривые, предпросмотр, запись изменений; без редактирования касательных |
-| FR-ANM-03…08 | ✗ | Гуманоидный риг и ретаргетинг, Playables, Timeline, IK/риггинг, виртуальные камеры, ткань |
+| FR-ANM-04 | ◐ | `PrismEngine.Playables`: PlayableGraph (Play/Stop/Evaluate, режимы GameTime/Unscaled/Manual, Connect/Disconnect), Playable (входы и веса, время, скорость, длительность, пауза), ScriptPlayable<T> с PlayableBehaviour (OnGraphStart/Stop, OnBehaviourPlay/Pause, PrepareFrame, ProcessFrame с данными выхода), AnimationClipPlayable, AnimationMixerPlayable (нормализация весов), AnimationLayerMixerPlayable (аддитивные слои, маски по путям), AnimationPlayableOutput (приостанавливает собственный контроллер Animator), ScriptPlayableOutput, AudioClipPlayable/AudioPlayableOutput, AnimationPlayableUtilities. Без событий анимации из графа и IK |
+| FR-ANM-03, 05…08 | ✗ | Гуманоидный риг и ретаргетинг, Timeline, IK/риггинг, виртуальные камеры, ткань |
 
 ## 4.12 UI
 

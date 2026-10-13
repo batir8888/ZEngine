@@ -596,6 +596,7 @@ void Engine::ExitPlay() {
     if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "inputReset"}}));
+    if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "playablesReset"}}));
     audio_.EndPlay();
     animation_.EndPlay();
     physics_.Shutdown();
@@ -622,6 +623,7 @@ void Engine::SetPaused(bool paused) {
 }
 
 void Engine::Tick(float realDt) {
+    lastRealDelta = realDt;
     bool run = state_ == PlayState::Playing;
     if (state_ == PlayState::Paused && stepRequested_) {
         run = true;
@@ -676,6 +678,10 @@ void Engine::Tick(float realDt) {
         PRISM_PROFILE("Scripts.Update");
         scripts_.Call(Json::object({{"cmd", "inputUpdate"}}));   // input actions: events fire before Update
         scripts_.Update(scene_);
+    }
+    if (scripts_.Ready()) {
+        PRISM_PROFILE("Playables");
+        scripts_.Call(Json::object({{"cmd", "playablesUpdate"}, {"dt", dt}}));
     }
     {
         PRISM_PROFILE("Navigation");
