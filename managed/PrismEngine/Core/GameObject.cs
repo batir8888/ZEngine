@@ -154,7 +154,7 @@ namespace PrismEngine
             {
                 uint cid;
                 fixed (byte* n = Native.Utf8(type.FullName ?? type.Name)) cid = Native.Api.GoAddScript(id, n);
-                MonoBehaviour? inst = ScriptHost.FindInstance(cid);
+                MonoBehaviour? inst = ScriptHost.FindInstance(cid) ?? ScriptHost.EditModeInstance(cid, id);
                 if (inst == null) throw new InvalidOperationException($"Could not create script '{type.FullName}'. Is it a MonoBehaviour defined in Assets/?");
                 return inst;
             }

@@ -139,6 +139,10 @@ namespace PrismEngine
                 case "windowRestore":
                     PrismEditor.EditorHost.RestoreWindows(root.GetProperty("windows").GetRawText());
                     return "{}";
+                case "inspectorInfo":
+                    return PrismEditor.InspectorHost.HasManagedInspector(root.GetProperty("type").GetString() ?? "") ? "{\"custom\":true}" : "{\"custom\":false}";
+                case "inspectorGUI":
+                    return PrismEditor.InspectorHost.InspectorGUI(root);
                 case "undoPerformed":
                     PrismEditor.Undo.RaisePerformed();
                     return "{}";
@@ -218,6 +222,7 @@ namespace PrismEngine
                 _ => null
             };
             if (evt == "codeUnloading") PrismEditor.EditorHost.OnCodeUnloading();
+            if (evt is "codeUnloading" or "exitingEditMode") ScriptHost.ClearEditModeInstances();
             if (attr != null) RunStatic(m => m.IsDefined(attr));
             switch (evt)
             {

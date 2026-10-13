@@ -29,7 +29,7 @@ namespace PrismEngine
             }
         }
 
-        sealed class FieldDesc
+        internal sealed class FieldDesc
         {
             public FieldInfo? Info;           // null for list elements
             public string Name = "";
@@ -157,6 +157,8 @@ namespace PrismEngine
 
         internal static void Unload()
         {
+            s_editShadows.Clear();
+            s_schemas.Clear();
             s_types.Clear();
             s_assemblies.Clear();
             s_pendingRefs.Clear();
@@ -688,6 +690,92 @@ namespace PrismEngine
                     Debug.LogWarning($"Could not resolve field '{f.Name}' of {inst.Target.GetType().Name}: {ex.Message}");
                 }
             }
+        }
+
+        // ------------------------------------------------------------------ editor support
+        static readonly Dictionary<Type, List<FieldDesc>> s_schemas = new();
+
+        internal static Type? StopTypeOf(Type t)
+            => typeof(MonoBehaviour).IsAssignableFrom(t) ? typeof(MonoBehaviour)
+             : typeof(PrismEditor.EditorWindow).IsAssignableFrom(t) ? typeof(PrismEditor.EditorWindow) : null;
+        internal static Type StopTypeOf(object o) => StopTypeOf(o.GetType()) ?? typeof(object);
+
+        // Serialized field descriptors of a type (cached until the code is unloaded).
+        internal static List<FieldDesc> SchemaOf(Type t)
+        {
+            if (!s_schemas.TryGetValue(t, out List<FieldDesc>? list))
+                s_schemas[t] = list = CollectFields(t, StopTypeOf(t), 0);
+            return list;
+        }
+
+        internal static Type? TypeByName(string name) => s_types.TryGetValue(name, out ScriptType? st) ? st.Type : null;
+
+        internal static void SetFieldFromJson(object target, FieldDesc f, string json)
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (ReadValue(f, doc.RootElement, out object? v)) f.Info!.SetValue(target, v);
+        }
+
+        internal static string DefaultJson(FieldDesc f)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms)) WriteValue(w, f, DefaultOf(f));
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        // Edit mode (editor, not playing): scripts have no running instance, so GetComponent/AddComponent return an
+        // instance that holds the stored field values; field changes made by editor code are written back to the
+        // component (SyncEditModeInstances, every editor frame and after menu items / windows / --execute-method).
+        static readonly Dictionary<uint, (MonoBehaviour mb, string last)> s_editShadows = new();
+
+        internal static MonoBehaviour? EditModeInstance(uint compId, uint goId)
+        {
+            if (s_editShadows.TryGetValue(compId, out var known)) return known.mb;
+            if (!Application.isEditor || Application.isPlaying) return null;
+            string typeName = Native.Read(Native.Api.CompGetScriptType, compId);
+            if (!s_types.TryGetValue(typeName, out ScriptType? st)) return null;
+            MonoBehaviour mb;
+            try { mb = CreateShadow(st.Type, goId, compId); }
+            catch (Exception e) { Debug.LogException(e.InnerException ?? e); return null; }
+            string stored = Native.ServiceStringLarge("script.getFields", compId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (stored.Length > 0)
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(stored);
+                    DeserializeObject(mb, typeof(MonoBehaviour), doc.RootElement);
+                }
+                catch (Exception) { }
+            s_editShadows[compId] = (mb, SerializeObject(mb, typeof(MonoBehaviour)));
+            return mb;
+        }
+
+        internal static void SyncEditModeInstances()
+        {
+            if (s_editShadows.Count == 0) return;
+            foreach (var (comp, entry) in s_editShadows.ToArray())
+            {
+                if (!entry.mb.Exists) { s_editShadows.Remove(comp); continue; }
+                string now = SerializeObject(entry.mb, typeof(MonoBehaviour));
+                if (now == entry.last) continue;
+                s_editShadows[comp] = (entry.mb, now);
+                Native.Service("editor.undo.record", "Edit Script");
+                Native.Service("script.setFields", comp.ToString(System.Globalization.CultureInfo.InvariantCulture), now);
+            }
+        }
+
+        internal static void ClearEditModeInstances()
+        {
+            SyncEditModeInstances();
+            s_editShadows.Clear();
+        }
+
+        // Inspector-only instance of a script: bound to the component, never registered and never sent messages.
+        internal static MonoBehaviour CreateShadow(Type t, uint goId, uint compId)
+        {
+            var mb = (MonoBehaviour)Activator.CreateInstance(t, nonPublic: true)!;
+            mb.id = compId;
+            mb.goId = goId;
+            return mb;
         }
 
         // Serialized fields of any object (fields declared below `stopAt`), e.g. editor windows across code reloads.

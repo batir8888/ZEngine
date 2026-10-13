@@ -927,6 +927,10 @@ void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
         ImGui::TextDisabled("Fix compile errors or restore the class.");
         return;
     }
+    if (HasManagedInspector(sc.scriptType)) {   // [CustomEditor] or property drawers
+        DrawManagedInspector(sc);
+        return;
+    }
     const auto& fields = scripts.Describe(sc.scriptType);
     if (fields.empty()) ImGui::TextDisabled("No serialized fields.");
 

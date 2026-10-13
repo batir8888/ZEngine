@@ -578,6 +578,20 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     auto num = [&](float x) { if (result) *result = x; return 1; };
     auto str = [&](const std::string& x) { CopyStr(x, sbuf, scap); return 1; };
 
+    if (s == "script.getFields" || s == "script.setFields") {
+        auto* sc = dynamic_cast<ScriptComponent*>(Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10)));
+        if (!sc) return 0;
+        if (s == "script.getFields") {
+            std::string j = sc->fields.dump();
+            CopyStr(j, sbuf, scap);
+            return (int)j.size() + 1;
+        }
+        Json j = Json::parse(v, nullptr, false);
+        if (!j.is_object()) return 0;
+        for (auto& [name, value] : j.items()) sc->fields[name] = value;
+        if (e.State() == PlayState::Edit) e.MarkSceneDirty();
+        return 1;
+    }
     if (s.rfind("editor.", 0) == 0) {
         if (!g_editorHooks.service) return 0;
         float r = result ? *result : f;

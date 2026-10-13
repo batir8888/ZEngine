@@ -12,22 +12,29 @@ namespace PrismEngine
     [AttributeUsage(AttributeTargets.Field)]
     public sealed class HideInInspectorAttribute : Attribute { }
 
+    // Base of field attributes that a PropertyDrawer can draw ([CustomPropertyDrawer(typeof(MyAttribute))]).
+    [AttributeUsage(AttributeTargets.Field, Inherited = true, AllowMultiple = false)]
+    public abstract class PropertyAttribute : Attribute
+    {
+        public int order { get; set; }
+    }
+
     [AttributeUsage(AttributeTargets.Field)]
-    public sealed class RangeAttribute : Attribute
+    public sealed class RangeAttribute : PropertyAttribute
     {
         public readonly float min, max;
         public RangeAttribute(float min, float max) { this.min = min; this.max = max; }
     }
 
     [AttributeUsage(AttributeTargets.Field)]
-    public sealed class HeaderAttribute : Attribute
+    public sealed class HeaderAttribute : PropertyAttribute
     {
         public readonly string header;
         public HeaderAttribute(string header) { this.header = header; }
     }
 
     [AttributeUsage(AttributeTargets.Field)]
-    public sealed class TooltipAttribute : Attribute
+    public sealed class TooltipAttribute : PropertyAttribute
     {
         public readonly string tooltip;
         public TooltipAttribute(string tooltip) { this.tooltip = tooltip; }
@@ -35,7 +42,7 @@ namespace PrismEngine
 
     // Extra vertical space before the field in the Inspector.
     [AttributeUsage(AttributeTargets.Field, AllowMultiple = true)]
-    public sealed class SpaceAttribute : Attribute
+    public sealed class SpaceAttribute : PropertyAttribute
     {
         public readonly float height;
         public SpaceAttribute() { height = 8f; }
@@ -44,7 +51,7 @@ namespace PrismEngine
 
     // Clamps an int/float field to a minimum value in the Inspector.
     [AttributeUsage(AttributeTargets.Field)]
-    public sealed class MinAttribute : Attribute
+    public sealed class MinAttribute : PropertyAttribute
     {
         public readonly float min;
         public MinAttribute(float min) { this.min = min; }
@@ -52,7 +59,7 @@ namespace PrismEngine
 
     // Multi-line text box for a string field.
     [AttributeUsage(AttributeTargets.Field)]
-    public sealed class MultilineAttribute : Attribute
+    public sealed class MultilineAttribute : PropertyAttribute
     {
         public readonly int lines;
         public MultilineAttribute() { lines = 3; }
@@ -61,7 +68,7 @@ namespace PrismEngine
 
     // Resizable text area for a string field.
     [AttributeUsage(AttributeTargets.Field)]
-    public sealed class TextAreaAttribute : Attribute
+    public sealed class TextAreaAttribute : PropertyAttribute
     {
         public readonly int minLines, maxLines;
         public TextAreaAttribute() { minLines = 3; maxLines = 3; }

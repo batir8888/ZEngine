@@ -361,6 +361,8 @@ namespace PrismEditor
         }
 
         // ------------------------------------------------------------------ menus
+        internal static IEnumerable<Type> AllTypesInternal() => AllTypes();
+
         static IEnumerable<Type> AllTypes()
         {
             foreach (Assembly asm in ScriptHost.Assemblies)
@@ -435,6 +437,7 @@ namespace PrismEditor
             if (!ValidateMenu(path, contextComp)) return false;
             try { e.Method.Invoke(null, Args(e.Method, contextComp)); }
             catch (Exception ex) { Debug.LogException(ex is TargetInvocationException { InnerException: { } inner } ? inner : ex); }
+            ScriptHost.SyncEditModeInstances();
             return true;
         }
 
@@ -506,6 +509,8 @@ namespace PrismEditor
             if (hierarchy) EditorApplication.RaiseHierarchyChanged();
             if (project) EditorApplication.RaiseProjectChanged();
             EditorApplication.Tick();
+            InspectorHost.Tick();
+            ScriptHost.SyncEditModeInstances();
             bool inspectorUpdate = ++s_inspectorTick % 6 == 0;   // ~10 times a second at 60 fps
             foreach (EditorWindow w in Windows.ToArray())
             {
@@ -563,6 +568,7 @@ namespace PrismEditor
             EditorGUI.ResetState();
             Message(w, "OnGUI");
             EditorGUI.ResetState();
+            ScriptHost.SyncEditModeInstances();
         }
 
         internal static void CloseById(int id)
@@ -621,6 +627,7 @@ namespace PrismEditor
             foreach (EditorWindow w in Windows.ToArray())
                 if (w.enabled) { w.enabled = false; Message(w, "OnDisable"); }
             Windows.Clear();
+            InspectorHost.Reset();
             s_menus = null;
             EditorApplication.ClearEvents();
             Selection.ClearEvents();
@@ -651,6 +658,7 @@ namespace PrismEditor
                 Debug.LogException(inner);
                 return Error($"{inner.GetType().Name}: {inner.Message}");
             }
+            finally { ScriptHost.SyncEditModeInstances(); }
             return "{\"ok\":true}";
         }
 
