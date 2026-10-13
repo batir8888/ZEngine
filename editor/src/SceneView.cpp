@@ -736,6 +736,9 @@ void EditorApp::DrawSceneView() {
     if (ImGui::Button(snap_.grid ? "Snap: Grid" : "Snap") || snapMenuRequest_) { ImGui::OpenPopup("##snapmenu"); snapMenuRequest_ = false; }
     if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }
     ImGui::SameLine();
+    if (ImGui::Button("Overlays")) ImGui::OpenPopup("##overlaymenu");
+    if (ImGui::BeginPopup("##overlaymenu")) { DrawOverlayMenu(); ImGui::EndPopup(); }
+    ImGui::SameLine();
     bool mode2D = cam_.mode2D;
     if (ImGui::Checkbox("2D", &mode2D)) {
         cam_.mode2D = mode2D;
@@ -808,7 +811,7 @@ void EditorApp::DrawSceneView() {
             if (cameraDrag_ == 1) {
                 cam_.yaw += d.x * 0.15f;
                 cam_.pitch = Clamp(cam_.pitch + d.y * 0.15f, -89.0f, 89.0f);
-                float speed = 6.0f * (io.KeyShift ? 3.0f : 1.0f) * dt;
+                float speed = camSpeed_ * (io.KeyShift ? 3.0f : 1.0f) * dt;
                 Vec3 move{0, 0, 0};
                 if (ImGui::IsKeyDown(ImGuiKey_W)) move += cam_.Forward();
                 if (ImGui::IsKeyDown(ImGuiKey_S)) move -= cam_.Forward();
@@ -931,8 +934,12 @@ void EditorApp::DrawSceneView() {
         }
     }
 
-    // Stats overlay.
-    {
+    DrawSceneOverlays(pos, ImVec2((float)w, (float)h));
+
+    // Stats label (the Statistics overlay shows more).
+    bool statsOverlay = false;
+    for (auto& o : overlays_) if (o.id == "stats" && o.visible) statsOverlay = true;
+    if (!statsOverlay) {
         const RendererStats& s = renderer_.Stats();
         std::string txt = std::format("{} draw calls   {} tris   {} lights", s.drawCalls, s.triangles, s.lights);
         ImDrawList* dl = ImGui::GetWindowDrawList();

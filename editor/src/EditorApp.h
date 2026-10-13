@@ -426,6 +426,29 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Scene view overlays (Overlays.cpp).
+    struct OverlayState {
+        std::string id, title;
+        bool visible = true, collapsed = false;
+        int dock = 1;                 // 0 floating, 1 top left, 2 top right, 3 bottom left, 4 bottom right
+        ImVec2 pos{20, 60};           // floating position relative to the view
+        bool custom = false;          // [Overlay] from scripts
+        std::string type;
+        bool available = true;
+        ImVec2 lastSize{120, 60};
+    };
+    std::vector<OverlayState> overlays_;
+    int overlaysGen_ = -1;
+    bool overlayDragging_ = false;
+    float camSpeed_ = 6.0f;
+    void EnsureOverlays();
+    void LoadOverlays();
+    void SaveOverlays();
+    void DrawOverlayMenu();
+    void DrawOverlayContent(OverlayState& o);
+    bool DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize);
+    void BeginScriptGuiPass();
+    void EndScriptGuiPass();
     SnapSettings snap_;
     bool snapMenuRequest_ = false;
     // Custom tools ([EditorTool] classes).

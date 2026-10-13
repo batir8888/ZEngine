@@ -33,7 +33,7 @@
 | FR-UI-01 | ✓ | Докинг, вкладки, плавающие окна внутри главного окна |
 | FR-UI-02 | ◐ | Hierarchy, Scene, Game, Inspector, Project, Console, Animation, Animator, Profiler, Lighting. Нет Package Manager и др. |
 | FR-UI-03 | ✓ | Window → Layouts: предустановки Default, 2 by 3, 4 Split, Tall, Wide; сохранение/загрузка/удаление именованных раскладок (докинг + открытые панели), Revert Factory Settings; текущая раскладка запоминается |
-| FR-UI-04 | ✗ | Оверлеи |
+| FR-UI-04 | ✓ | Оверлеи окна Scene: Tools, View Options, Snapping, Camera, Statistics и пользовательские (`[Overlay]` + `IMGUIOverlay`); стыковка к углам со стопкой, плавающие (перетаскивание за заголовок, прилипание к углам), сворачивание, скрытие, меню Overlays; раскладка в `Library/Overlays.json` |
 | FR-UI-05 | ✓ | Инструменты, Play/Pause/Step, пространство гизмо |
 | FR-UI-06 | ✓ | Главное меню и контекстные меню (Hierarchy, Project, компонент); из C# — `[MenuItem]` с подменю, приоритетами (разделители групп), функцией проверки доступности и горячими клавишами (`%#&_`), `CONTEXT/<Компонент>/…` |
 | FR-UI-07 | ✓ | Edit → Shortcuts: все команды (включая `[MenuItem]` скриптов) с контекстами Global / Scene View, переназначение нажатием, сброс, профили (Default только для чтения, копии, удаление), подсветка конфликтов и фильтр «только конфликты» |
@@ -208,7 +208,7 @@
 | FR-COL-01 | ◐ | Единый поиск (Ctrl+K): команды и меню, объекты сцены, ассеты, разделы настроек; фильтры `>`/`m:`, `h:`, `p:`, `s:`, `t:Тип`, `tag:Имя`, нечёткое сопоставление. Пакетов и документации нет |
 | FR-COL-03 | ◐ | Детерминированный текстовый JSON; интеллектуального слияния нет |
 | FR-COL-02, 04, 05 | ✗ | |
-| FR-EXT-01 | ◐ | Пространство `PrismEditor`: `EditorWindow` (докинг, сохранение полей между перезагрузками кода и запусками), `[CustomEditor]`/`Editor`, `PropertyDrawer`, `[MenuItem]` с горячими клавишами, `Handles`/гизмо, `Selection`, `Undo`, `EditorApplication`, `EditorUtility`, `AssetDatabase`; инструменты сцены `EditorTool`; нет оверлеев, импортёров и провайдеров настроек |
+| FR-EXT-01 | ◐ | Пространство `PrismEditor`: `EditorWindow` (докинг, сохранение полей между перезагрузками кода и запусками), `[CustomEditor]`/`Editor`, `PropertyDrawer`, `[MenuItem]` с горячими клавишами, `Handles`/гизмо, `Selection`, `Undo`, `EditorApplication`, `EditorUtility`, `AssetDatabase`; инструменты сцены `EditorTool`, оверлеи `[Overlay]`, импортёры `ScriptedImporter` и `AssetPostprocessor`; нет провайдеров настроек |
 | FR-EXT-02 | ◐ | Хуки сборки, тестовый фреймворк; поиска, пакетов и модулей профайлера нет |
 | FR-EXT-03 | ✓ | `SerializedObject`/`SerializedProperty`: пути, итерация, массивы, вложенные структуры, перечисления, ссылки; мультиредактирование (`[CanEditMultipleObjects]`, `hasMultipleDifferentValues`); изменения проходят через undo и переопределения префабов |
 | FR-EXT-04 | ◐ | Устаревшие атрибуты (`[InitializeOnLoad]`) работают с предупреждением `[Obsolete]`; автообновления вызовов нет |

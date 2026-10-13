@@ -469,7 +469,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
     }
     case 230:   // BeginGUI
         if (!g_scene.guiOpen) {
-            ImGui::SetCursorScreenPos(ImVec2(g_scene.min.x + 10, g_scene.min.y + 34));
+            ImGui::SetCursorScreenPos(ImVec2(g_scene.min.x + 110, g_scene.min.y + 8));   // right of the Tools overlay
             ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(30, 31, 36, 225));
             ImGui::BeginChild("##sceneGUI", ImVec2(270, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
                               ImGuiWindowFlags_NoScrollbar);
@@ -1193,6 +1193,9 @@ void EditorApp::RestoreScriptWindows() {
     Json w = Json::parse(text, nullptr, false);
     if (w.is_array() && !w.empty()) e.Scripts().Call(Json::object({{"cmd", "windowRestore"}, {"windows", w}}));
 }
+
+void EditorApp::BeginScriptGuiPass() { BeginGuiPass(); }
+void EditorApp::EndScriptGuiPass() { EndGuiPass(); }
 
 // ------------------------------------------------------------------ custom tools
 void EditorApp::RefreshCustomTools() {
