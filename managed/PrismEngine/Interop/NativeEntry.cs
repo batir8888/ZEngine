@@ -36,6 +36,7 @@ namespace PrismEngine.Interop
                 m->InvokeCollision = &InvokeCollision;
                 m->InvokeEvent = &InvokeEvent;
                 m->CompileProject = &CompileProject;
+                m->TestCommand = &TestCommand;
                 return 1;
             }
             catch (Exception)
@@ -91,6 +92,15 @@ namespace PrismEngine.Interop
         {
             try { ScriptHost.Unload(); }
             catch (Exception e) { Report(e); }
+        }
+
+        // Test runner commands (see Testing/TestRunner.cs). Returns the UTF-8 length of the reply; when it does not fit,
+        // the caller fetches the same reply again with {"cmd":"fetch"} and a larger buffer.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int TestCommand(byte* json, byte* buf, int cap)
+        {
+            try { return Native.WriteUtf8(Testing.TestRunner.Command(Native.FromUtf8(json)), buf, cap); }
+            catch (Exception e) { Report(e); return Native.WriteUtf8("{\"error\":\"" + e.Message.Replace("\"", "'") + "\"}", buf, cap); }
         }
 
         // options: {"projectRoot": "...", "outDir": "...", "platform": "Editor" | "WindowsStandalone64", "defines": ["A", ...]}

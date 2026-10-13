@@ -27,6 +27,10 @@ add_executable(prism_asm_smoke smoke_assemblies.cpp)
 target_link_libraries(prism_asm_smoke PRIVATE prism_core)
 add_dependencies(prism_asm_smoke prism_managed)
 
+add_executable(prism_testfw_smoke smoke_testing.cpp)
+target_link_libraries(prism_testfw_smoke PRIVATE prism_core)
+add_dependencies(prism_testfw_smoke prism_managed)
+
 # Run with: ctest --test-dir build/<config>
 enable_testing()
 add_test(NAME core COMMAND prism_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -38,3 +42,4 @@ add_test(NAME particles COMMAND prism_particles_smoke WORKING_DIRECTORY ${CMAKE_
 add_test(NAME ui COMMAND prism_ui_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME scripting COMMAND prism_script_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME assemblies COMMAND prism_asm_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME testing COMMAND prism_testfw_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

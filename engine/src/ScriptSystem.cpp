@@ -108,6 +108,20 @@ bool ScriptSystem::HotReload(Scene& scene, const fs::path& projectRoot, const fs
     return true;
 }
 
+Json ScriptSystem::TestCommand(const Json& command) {
+    if (!Ready() || !runtime_.Api().TestCommand) return Json();
+    std::string in = command.dump();
+    std::string buf(16 * 1024, '\0');
+    int n = runtime_.Api().TestCommand(in.c_str(), buf.data(), (int)buf.size());
+    if (n >= (int)buf.size()) {   // reply did not fit: fetch it again (commands like "step" must not run twice)
+        buf.assign((size_t)n + 1, '\0');
+        n = runtime_.Api().TestCommand("{\"cmd\":\"fetch\"}", buf.data(), (int)buf.size());
+    }
+    buf.resize((size_t)std::clamp(n, 0, (int)buf.size()));
+    Json j = Json::parse(buf, nullptr, false);
+    return j.is_discarded() ? Json() : j;
+}
+
 bool ScriptSystem::LoadAssembly(const fs::path& dll) {
     if (!Ready()) return false;
     std::string p = Narrow(dll.wstring());

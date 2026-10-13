@@ -309,6 +309,23 @@ namespace PrismEngine
             return map;
         }
 
+        internal static HashSet<string> EditorOnly(string outDir)
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            string path = Path.Combine(outDir, ManifestName);
+            if (!File.Exists(path)) return set;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (doc.RootElement.TryGetProperty("assemblies", out JsonElement arr))
+                    foreach (JsonElement e in arr.EnumerateArray())
+                        if (e.TryGetProperty("editorOnly", out JsonElement eo) && eo.ValueKind == JsonValueKind.True)
+                            set.Add(e.GetProperty("name").GetString() ?? "");
+            }
+            catch (Exception) { }
+            return set;
+        }
+
         // Assemblies to load from a folder, in dependency order.
         internal static List<string> LoadOrder(string outDir)
             => ReadEntries(outDir).Where(e => e.compiled).Select(e => e.name).ToList();

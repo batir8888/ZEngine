@@ -60,6 +60,11 @@ namespace PrismEngine
         static ScriptLoadContext? s_alc;
         static readonly List<Assembly> s_assemblies = new();   // loaded script assemblies, dependency order
         internal static IReadOnlyList<Assembly> Assemblies => s_assemblies;
+        static string? s_loadDir;
+
+        // Loaded assemblies that are editor-only (asmdef includePlatforms: [Editor]); they hold Edit Mode tests.
+        internal static HashSet<string> EditorOnlyAssemblies()
+            => s_loadDir == null ? new HashSet<string>() : AssemblyLayout.EditorOnly(s_loadDir);
         static readonly Dictionary<string, ScriptType> s_types = new();
         static readonly Dictionary<uint, ScriptInstance> s_byComp = new();
         static readonly List<(ScriptInstance inst, FieldDesc field, JsonElement value)> s_pendingRefs = new();
@@ -105,6 +110,7 @@ namespace PrismEngine
                 s_alc = alc;
                 s_assemblies.Clear();
                 s_assemblies.AddRange(loaded);
+                s_loadDir = dir;
 
                 foreach (Assembly asm in loaded)
                 {
