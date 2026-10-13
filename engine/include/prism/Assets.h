@@ -168,6 +168,8 @@ public:
     std::shared_ptr<struct ShaderAsset> LoadShader(const std::string& ref);
     std::shared_ptr<struct ComputeShaderAsset> LoadComputeShader(const std::string& ref);
     uint64_t AssetFileStamp(const std::string& ref);   // last write time of an asset file (0 if unknown)
+    // Changes when a shader or anything it is generated from (sub graphs of a shader graph) changes.
+    uint64_t ShaderStamp(const std::string& ref);
     std::shared_ptr<AnimationClip> LoadAnimationClip(const std::string& ref);
     // 3D model (glTF/GLB) by asset GUID; its sub-assets are reachable through "<guid>#..." references.
     std::shared_ptr<ModelData> LoadModel(const std::string& guid);
