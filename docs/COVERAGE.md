@@ -1,7 +1,9 @@
 # Матрица покрытия ТЗ
 
-Статус после третьей вехи (сериализация коллекций и вложенных типов, блокировка проекта, ортографический вид и гизмо
-ориентации, скрытие/блокировка объектов и выделение рамкой, расширенные физические запросы, настройки импорта текстур). **✓** — реализовано и проверено, **◐** — частично, **✗** — не реализовано,
+Статус после четвёртой вехи (сборки скриптов `.asmdef`, перезагрузка скриптов в Play с сохранением состояния, консоль со
+стеками вызовов, тестовый фреймворк и Test Runner, окно Preferences и светлая тема). Третья веха: сериализация коллекций и
+вложенных типов, блокировка проекта, ортографический вид и гизмо ориентации, скрытие/блокировка объектов и выделение рамкой,
+расширенные физические запросы, настройки импорта текстур. **✓** — реализовано и проверено, **◐** — частично, **✗** — не реализовано,
 **—** — исключено по требованию заказчика (облачные сервисы, учётные записи).
 
 Платформа реализации: Windows x64, Direct3D 11. Скриптинг: C# 14 / .NET 10 на CoreCLR (Mono не используется).
@@ -30,8 +32,8 @@
 | FR-UI-05 | ✓ | Инструменты, Play/Pause/Step, пространство гизмо |
 | FR-UI-06 | ◐ | Главное и контекстные меню; расширения через API нет |
 | FR-UI-07 | ✗ | Горячие клавиши фиксированы |
-| FR-UI-08 | ◐ | Project Settings (имя, компания, версия, стартовая сцена); окна Preferences нет |
-| FR-UI-09 | ◐ | Только тёмная тема |
+| FR-UI-08 | ✓ | Project Settings (плеер, символы компиляции, Play‑режим, физика, слои) и Preferences (тема, автообновление, изменения скриптов в Play, параметры консоли — в профиле пользователя) |
+| FR-UI-09 | ◐ | Тёмная и светлая темы (Preferences); пользовательских тем нет |
 | FR-UI-10 | ✗ | Интерфейс на английском (кириллица в шрифте поддерживается) |
 | FR-UI-11 | ◐ | Строка статуса; индикатора фоновых процессов нет |
 | FR-UI-12 | ◐ | Поиск в Hierarchy и Project |
@@ -88,8 +90,8 @@
 |---|---|---|
 | FR-SCR-01 | ✓ | C# 14, .NET 10, CoreCLR |
 | FR-SCR-02 | ✓ | Фоновая пересборка, диагностика с файлом и строкой |
-| FR-SCR-03 | ✗ | Assembly definition |
-| FR-SCR-04 | ◐ | Перезагрузка сборки скриптов без перезапуска; состояние объектов не переносится (в режиме правки экземпляров нет) |
+| FR-SCR-03 | ✓ | `.asmdef`/`.asmref`: деление на сборки, ссылки, порядок компиляции, циклы и отсутствующие ссылки — ошибки PRISM0005/0007; `includePlatforms`/`excludePlatforms` (Editor, WindowsStandalone64), `defineConstraints`, `versionDefines` (версия движка), `allowUnsafeCode`, `autoReferenced`; символы компиляции проекта; инкрементальная пересборка только изменённых сборок; отдельный `.csproj` на сборку; сборка игры без `PRISM_EDITOR` и editor‑only сборок; редактор `.asmdef` в Inspector. Анализаторов нет |
+| FR-SCR-04 | ✓ | Перезагрузка сборок без перезапуска; в Play — «перекомпилировать и продолжить» (сериализуемые поля переносятся, OnDisable/OnEnable), «остановить Play» или «после выхода из Play» (Preferences); при ошибке компиляции продолжает работать старый код. Сброс статических полей при входе в Play отключается (CoreCLR: перезагрузка выгружаемого AssemblyLoadContext ≈ 5 мс, AppDomain нет) |
 | FR-SCR-05 | ◐ | Примитивы, векторы, цвет, enum, ссылки на объекты/компоненты, массивы и `List<T>`, вложенные `[Serializable]` классы/структуры; атрибуты Header/Tooltip/Space/Range/Min/Multiline/TextArea/HideInInspector. Без полиморфных ссылок (`SerializeReference`) |
 | FR-SCR-06 | ◐ | Awake…OnDestroy, столкновения, триггеры; без ExecuteInEditMode и порядка исполнения |
 | FR-SCR-07 | ◐ | Корутины; Burst/Jobs нет |
@@ -105,8 +107,8 @@
 | FR-PLY-02 | ◐ | Выбор соотношения сторон, статистика |
 | FR-PLY-03, 04, 07, 08 | ✗ | |
 | FR-RTS-01 | ◐ | Сервисы времени выполнения: `PlayerPrefs`, `Application.targetFrameRate/dataPath/persistentDataPath`, `QualitySettings.vSyncCount`, `Screen.SetResolution/fullScreen`, `Debug.DrawLine/DrawRay`, `[RequireComponent]` |
-| FR-PLY-05 | ✓ | Консоль: уровни, фильтры, очистка, автопрокрутка, открытие файла по двойному клику |
-| FR-PLY-06 | ◐ | Автотесты движка (CTest); окна Test Runner в редакторе нет |
+| FR-PLY-05 | ✓ | Уровни Log/Warning/Error/Exception, сворачивание дублей, фильтры, поиск, стек вызовов скрипта у каждого сообщения и исключения (переход к строке), очистка при Play/сборке, Error Pause, журналы `Logs/editor.log`, `player.log` |
+| FR-PLY-06 | ◐ | `PrismEngine.Testing`: `[Test]`, `[TestCase]` (в т.ч. `ExpectedResult`), `[TestCaseSource]`, `[PrismTest]` (корутины, кадры игры), `async Task`‑тесты, SetUp/TearDown/OneTime*, `[Ignore]`, `[Category]`, `[Timeout]`, `Assert`, `LogAssert`, `Measure` (тесты производительности); Edit Mode (editor‑only сборки) и Play Mode (пустая сцена в Play, очистка объектов между тестами); окно Test Runner; `--run-tests` с отчётом NUnit 3 XML и кодом выхода. Без покрытия кода |
 
 ## 4.8 Графика
 
@@ -195,8 +197,8 @@
 
 | ID | Статус | Комментарий |
 |---|---|---|
-| FR-CLI-01 | ◐ | `prism_editor --build`, `--create-project` без окна; `prism_player --headless` |
-| FR-CLI-02 | ◐ | `--project`, `--scene`, `--frames`, `--screenshot`, `--build`, `--create-project`, `--test-script` |
+| FR-CLI-01 | ◐ | `prism_editor --build`, `--create-project`, `--run-tests` без окна; `prism_player --headless` |
+| FR-CLI-02 | ◐ | `--project`, `--scene`, `--frames`, `--screenshot`, `--build`, `--create-project`, `--test-script`, `--run-tests`, `--test-platform`, `--test-filter`, `--test-results` |
 | FR-CLI-03 | ✓ | Код выхода 0/1/2 |
 | FR-CLI-04, 05 | ✗ | |
 

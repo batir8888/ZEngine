@@ -85,6 +85,79 @@ public class Inventory : MonoBehaviour
 `[Multiline]`, `[TextArea]`, `[HideInInspector]`. В сцене значения хранятся JSON‑объектами и массивами,
 ссылки — как `{"$ref": id}`; ссылки на компоненты разрешаются после создания всех скриптов, перед первым `Awake`.
 
+## Сборки (`.asmdef`)
+
+Папка с файлом `Имя.asmdef` (Project → Create → Assembly Definition) образует отдельную сборку: в неё попадают все
+скрипты папки и подпапок, кроме подпапок со своим `.asmdef`. Файл `.asmref` (`{"reference": "Имя"}`) добавляет папку к
+существующей сборке. Остальные скрипты компилируются в `Assembly-CSharp`, которая видит все сборки с `autoReferenced`.
+
+```json
+{
+    "name": "Game.Play",
+    "references": ["Game.Core"],
+    "includePlatforms": [],              // ["Editor"] — только редактор, в игру не попадает
+    "excludePlatforms": [],              // имена платформ: Editor, WindowsStandalone64
+    "defineConstraints": ["FEATURE_X"],  // сборка компилируется, только если все символы определены ("!X", "A || B")
+    "versionDefines": [{ "name": "PrismEngine", "expression": "[0.4,1.0)", "define": "PRISM_0_4" }],
+    "allowUnsafeCode": false,
+    "autoReferenced": true
+}
+```
+
+Символы для всех скриптов задаются в Project Settings → *Scripting defines*. Всегда определены `PRISM`,
+`PRISM_STANDALONE`, `PRISM_STANDALONE_WIN`, в редакторе — `PRISM_EDITOR` и `PRISM_INCLUDE_TESTS`. Пересобираются только
+изменённые сборки и зависящие от них. Ошибки описаний сборок: `PRISM0005` — нет такой сборки, `PRISM0007` — цикл ссылок,
+`PRISM0008` — сборка пропущена из‑за ошибок в зависимости.
+
+## Изменения скриптов во время Play
+
+Preferences → *Script changes while playing*: «Recompile and continue playing» (по умолчанию) переключает работающие
+скрипты на новый код; сериализуемые поля сохраняются, вызываются `OnDisable` → `OnEnable`, `Awake`/`Start` не
+повторяются, корутины и несериализуемое состояние теряются. Остальные варианты — остановить Play или перекомпилировать
+после выхода. Project Settings → *Reset script statics on Play* перезагружает сборки при каждом входе в Play (статические
+поля начинаются заново; в CoreCLR это ≈ 5 мс).
+
+## Тесты
+
+Тесты пишутся с атрибутами из `PrismEngine.Testing` и запускаются из окна *Window → Test Runner* или командой
+`prism_editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст]
+[--test-results файл.xml]` (код выхода 0 — всё прошло, 2 — есть падения, 3 — запуск невозможен; отчёт в формате NUnit 3).
+
+* **Edit Mode** — тесты из editor‑only сборок (`"includePlatforms": ["Editor"]`), выполняются без входа в Play.
+* **Play Mode** — тесты из остальных сборок; выполняются в Play‑режиме в пустой сцене, объекты, созданные тестом,
+  уничтожаются после него. Открытая сцена после прогона восстанавливается.
+
+Чтобы тестовые сборки не попадали в игру, добавьте им `"defineConstraints": ["PRISM_INCLUDE_TESTS"]`.
+
+```csharp
+using System.Collections;
+using System.Threading.Tasks;
+using PrismEngine;
+using PrismEngine.Testing;
+
+public class PlayerTests
+{
+    [SetUp] public void Before() { /* перед каждым тестом */ }
+
+    [Test] public void Adds() => Assert.AreEqual(4, 2 + 2);
+    [TestCase(2, 3, ExpectedResult = 5)] public int Sum(int a, int b) => a + b;
+    [Test] public async Task Loads() { await Task.Delay(10); Assert.Pass(); }
+    [Test] public void Logs() { LogAssert.Expect(LogType.Error, "boom"); Debug.LogError("boom"); }
+
+    [PrismTest] public IEnumerator Moves()            // кадры игры: yield return null / WaitForSeconds
+    {
+        var go = new GameObject("Hero");
+        yield return new WaitForSeconds(0.5f);
+        Assert.IsNotNull(go);
+    }
+
+    [Test, Performance] public void Fast() => Measure.Method(() => Physics.Raycast(Vector3.zero, Vector3.down), 3, 20);
+}
+```
+
+Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
+`[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
+
 ## Справочник API (namespace `PrismEngine`)
 
 | Тип | Основное |

@@ -12,6 +12,7 @@
 #include "prism/Prefab.h"
 #include "prism/Platform.h"
 #include "prism/ProjectLock.h"
+#include "prism/TestSession.h"
 #include "prism/Renderer.h"
 
 namespace prism::editor {
@@ -125,6 +126,10 @@ private:
     void DrawAnimationWindow();
     void DrawAnimatorWindow();
     void DrawProfiler();
+    void DrawTestRunner();
+    void RefreshTestList();
+    void StartTests(const std::vector<std::string>& ids);
+    void UpdateTests();
     void DrawLighting();
     void UpdateAnimationPreview();
     void StopAnimationPreview();
@@ -309,6 +314,18 @@ private:
     // automation (command line)
     fs::path autoScreenshot_;
     fs::path buildOut_;
+    // Test Runner window / --run-tests.
+    bool showTestRunner_ = false;
+    int testTab_ = 0;                                  // 0 Edit Mode, 1 Play Mode
+    TestSession testSession_;
+    Json testList_;
+    fs::file_time_type testListStamp_{};
+    std::map<std::string, TestResult> testResults_;    // latest result per test id
+    std::string selectedTest_, testFilter_;
+    bool runTests_ = false;
+    std::string testPlatform_ = "editmode", testFilterArg_;
+    fs::path testResultsPath_;
+    int RunTestsBatch(const fs::path& project);
     fs::path createProject_;
     std::string autoSelect_;
     std::string autoFocus_ = "Scene";

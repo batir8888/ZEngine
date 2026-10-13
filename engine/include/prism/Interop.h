@@ -196,6 +196,10 @@ struct ManagedApi {
     // Compiles all script assemblies of a project (asmdef-aware). optionsJson:
     // {"projectRoot", "outDir", "platform": "Editor" | "WindowsStandalone64", "defines": [...]}. Returns 1 on success.
     int (*CompileProject)(const char* optionsJson, char* diagnostics, int diagnosticsCap);
+
+    // Test runner: JSON command in, JSON reply out (returns the reply length; re-read with {"cmd":"fetch"} if it
+    // did not fit). Commands: list, start, step, cancel, report.
+    int (*TestCommand)(const char* json, char* reply, int replyCap);
 };
 
 }  // namespace prism

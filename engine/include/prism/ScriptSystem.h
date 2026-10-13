@@ -43,6 +43,8 @@ public:
     // its serialized fields. Returns false (old code untouched) when compilation fails.
     bool HotReload(Scene& scene, const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
                    std::string& diagnostics);
+    // Test runner command (see ManagedApi::TestCommand); null JSON when unavailable.
+    Json TestCommand(const Json& command);
     // Compilation without loading, e.g. for a player build: platform "Editor" or "WindowsStandalone64".
     bool CompileProject(const fs::path& projectRoot, const fs::path& outDir, const std::string& platform,
                         const std::vector<std::string>& defines, std::string& diagnostics);

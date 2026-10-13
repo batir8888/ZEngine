@@ -86,6 +86,10 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         else if (a == L"--play") autoPlay_ = true;
         else if (a == L"--build") buildOut_ = next();
         else if (a == L"--create-project") createProject_ = next();
+        else if (a == L"--run-tests") runTests_ = true;
+        else if (a == L"--test-platform") testPlatform_ = Narrow(next());
+        else if (a == L"--test-filter") testFilterArg_ = Narrow(next());
+        else if (a == L"--test-results") testResultsPath_ = next();
         else if (a == L"--test-script") autoScript_ = next();
         else if (a == L"--select") autoSelect_ = Narrow(next());
         else if (a == L"--focus") autoFocus_ = Narrow(next());
@@ -100,7 +104,9 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     // Batch modes (no window, for CI):
     //   prism_editor --create-project <dir>
     //   prism_editor --project <dir> --build <outDir>
-    if (!buildOut_.empty() || !createProject_.empty()) {
+    //   prism_editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
+    //                [--test-results file.xml]          exit code: 0 passed, 2 failed tests, 3 could not run
+    if (!buildOut_.empty() || !createProject_.empty() || runTests_) {
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             FILE* f = nullptr;
             freopen_s(&f, "CONOUT$", "w", stdout);
@@ -114,6 +120,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         Log::Info("Created project at {}", Narrow(dir.wstring()));
         return 0;
     }
+    if (runTests_) return RunTestsBatch(projectArg.empty() ? fs::path() : fs::absolute(projectArg));
     if (!buildOut_.empty()) {
         if (projectArg.empty() || !OpenProject(fs::absolute(projectArg))) {
             Log::Error("--build requires --project <dir> pointing to a valid project");
@@ -303,6 +310,37 @@ bool EditorApp::OpenProject(const fs::path& root) {
     return true;
 }
 
+int EditorApp::RunTestsBatch(const fs::path& project) {
+    if (project.empty() || !OpenProject(project)) {
+        Log::Error("--run-tests requires --project <dir> pointing to a valid project");
+        return 3;
+    }
+    Engine& e = Engine::Get();
+    if (!e.ScriptsOk()) {
+        Log::Error("Scripts do not compile:\n{}", e.ScriptDiagnostics());
+        e.Shutdown();
+        return 3;
+    }
+    std::vector<std::string> modes;
+    if (testPlatform_ == "editmode" || testPlatform_ == "all") modes.push_back("edit");
+    if (testPlatform_ == "playmode" || testPlatform_ == "all") modes.push_back("play");
+    if (modes.empty()) { Log::Error("--test-platform must be editmode, playmode or all"); e.Shutdown(); return 3; }
+    bool allPassed = true;
+    for (const std::string& m : modes) {
+        fs::path xml = testResultsPath_.empty() ? project / "TestResults" / (m == "edit" ? "EditMode.xml" : "PlayMode.xml")
+                     : modes.size() == 1 ? fs::absolute(testResultsPath_)
+                                         : fs::absolute(testResultsPath_).parent_path() /
+                                               (testResultsPath_.stem().wstring() + (m == "edit" ? L"-EditMode" : L"-PlayMode") + testResultsPath_.extension().wstring());
+        std::string summary;
+        bool ok = TestSession::RunBlocking(e, m, testFilterArg_, xml, summary);
+        Log::Write(ok ? LogLevel::Info : LogLevel::Error, std::string(m == "edit" ? "Edit Mode: " : "Play Mode: ") + summary);
+        Log::Info("Results: {}", Narrow(xml.wstring()));
+        allPassed &= ok;
+    }
+    e.Shutdown();
+    return allPassed ? 0 : 2;
+}
+
 void EditorApp::RelaunchWithProject(const fs::path& root) {
     if (!hasProject_ || root != projectRoot_) {
         ProjectLock probe;
@@ -434,6 +472,10 @@ void EditorApp::MainLoop() {
             if (showAnimation_) DrawAnimationWindow();
             if (showAnimator_) DrawAnimatorWindow();
             if (showProfiler_) DrawProfiler();
+            if (showTestRunner_ || testSession_.Running()) {
+                if (showTestRunner_) DrawTestRunner();
+                UpdateTests();
+            }
             if (showLighting_) DrawLighting();
             if (showSettings_) DrawProjectSettings();
             if (showPrefs_) DrawPreferences();
@@ -566,6 +608,9 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-rotate") tool_ = Tool::Rotate;
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (AnimationAutomation(c)) {}
+            else if (c == "test-runner") showTestRunner_ = true;
+            else if (c == "run-edit-tests") { showTestRunner_ = true; testTab_ = 0; RefreshTestList(); StartTests({}); }
+            else if (c == "run-play-tests") { showTestRunner_ = true; testTab_ = 1; RefreshTestList(); StartTests({}); }
             else if (c == "dump-camera") {
                 Log::Info("[camera] yaw={:.1f} pitch={:.1f} ortho={} 2d={}", cam_.yaw, cam_.pitch, cam_.ortho, cam_.mode2D);
             }
@@ -1061,6 +1106,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Animation", nullptr, &showAnimation_);
         ImGui::MenuItem("Animator", nullptr, &showAnimator_);
         ImGui::MenuItem("Profiler", nullptr, &showProfiler_);
+        ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();
         if (ImGui::MenuItem("Reset Layout")) resetLayout_ = true;

@@ -98,6 +98,7 @@ namespace PrismEngine
         // Levels: 0 log, 1 warning, 2 error, 3 exception. Messages carry the script call stack (first line = message).
         static void Write(int level, string msg)
         {
+            if (Testing.TestRunner.Active) Testing.TestRunner.OnLog(level, msg);   // test output and LogAssert
             fixed (byte* p = Native.Utf8(msg)) Native.Api.Log(level, p);
         }
 

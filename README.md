@@ -40,7 +40,9 @@
   направленного света с PCF, текстуры с mip‑уровнями, небо, линейное освещение + sRGB.
 * **Сборка**: «Build Player» собирает автономную папку игры (`<Игра>.exe`, `managed/`, `Assets/`, скрипты в
   `Assembly-CSharp.dll`; Roslyn в игру не попадает).
-* **Автоматизация**: `--build`, `--create-project`, `--test-script` (скриптовый UI‑драйвер), `--headless` плеер.
+* **Тесты проекта**: атрибуты `[Test]`/`[TestCase]`/`[PrismTest]`, async‑тесты, LogAssert, замеры производительности,
+  окно Test Runner (Edit/Play Mode), запуск из командной строки с отчётом NUnit XML.
+* **Автоматизация**: `--build`, `--create-project`, `--run-tests`, `--test-script` (скриптовый UI‑драйвер), `--headless` плеер.
 
 ## Требования
 
@@ -70,6 +72,8 @@ prism_ui_smoke.exe       rem раскладка UI, текст, рендерин
 prism_prefab_smoke.exe   rem экземпляры префабов, переопределения, Apply/Revert
 prism_physics_smoke.exe  rem слои, запросы, контроллер персонажа, суставы, mesh‑коллайдер
 prism_script_smoke.exe   rem CoreCLR, Roslyn, play‑режим, физика, аудио, Animator/UI из C#, горячая перезагрузка
+prism_asm_smoke.exe      rem .asmdef, перезагрузка скриптов в Play, стеки вызовов в логе
+prism_testfw_smoke.exe   rem тестовый фреймворк: Edit/Play Mode, отчёт NUnit XML
 ctest --test-dir build\Release   rem то же одним запуском
 ```
 
