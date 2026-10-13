@@ -143,6 +143,15 @@ namespace PrismEngine
                     return PrismEditor.Progress.ListJson();
                 case "progressCancel":
                     return PrismEditor.Progress.Cancel(root.GetProperty("id").GetInt32()) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "settingsProviders":
+                    return PrismEditor.SettingsHost.List();
+                case "settingsGUI":
+                    PrismEditor.SettingsHost.OnGUI(root.GetProperty("index").GetInt32(), root.TryGetProperty("search", out JsonElement sc) ? sc.GetString() ?? "" : "");
+                    return "{}";
+                case "scriptShortcuts":
+                    return PrismEditor.SettingsHost.Shortcuts();
+                case "runShortcut":
+                    return PrismEditor.SettingsHost.RunShortcut(root.GetProperty("id").GetString() ?? "") ? "{\"ok\":true}" : "{\"ok\":false}";
                 case "overlays":
                     return PrismEditor.Overlays.OverlayHost.List();
                 case "overlayGUI":

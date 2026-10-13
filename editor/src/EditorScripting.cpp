@@ -1197,6 +1197,39 @@ void EditorApp::RestoreScriptWindows() {
 void EditorApp::BeginScriptGuiPass() { BeginGuiPass(); }
 void EditorApp::EndScriptGuiPass() { EndGuiPass(); }
 
+// ------------------------------------------------------------------ settings pages and shortcuts from scripts
+void EditorApp::RefreshScriptExtras() {
+    Engine& e = Engine::Get();
+    int gen = e.Scripts().CodeGeneration();
+    if (gen == scriptExtrasGen_) return;
+    scriptExtrasGen_ = gen;
+    scriptSettings_ = e.Scripts().Ready() ? e.Scripts().Call(Json::object({{"cmd", "settingsProviders"}})) : Json::array();
+    // [Shortcut] methods become commands of the shortcut manager ("Scripts/<id>").
+    commands_.erase(std::remove_if(commands_.begin(), commands_.end(), [](const Command& c) { return c.id.rfind("Scripts/", 0) == 0; }),
+                    commands_.end());
+    Json list = e.Scripts().Ready() ? e.Scripts().Call(Json::object({{"cmd", "scriptShortcuts"}})) : Json();
+    if (list.is_array())
+        for (auto& s : list) {
+            std::string id = s.value("id", std::string());
+            AddCommand("Scripts/" + id, "Global", s.value("key", std::string()), [id] {
+                Engine::Get().Scripts().Call(Json::object({{"cmd", "runShortcut"}, {"id", id}}));
+            });
+        }
+}
+
+void EditorApp::DrawScriptSettings(int scope) {
+    RefreshScriptExtras();
+    if (!scriptSettings_.is_array()) return;
+    for (auto& p : scriptSettings_) {
+        if (p.value("scope", 1) != scope) continue;
+        std::string label = p.value("label", std::string("Settings")) + "##sp" + std::to_string(p.value("index", 0));
+        if (!ImGui::CollapsingHeader(label.c_str())) continue;
+        BeginGuiPass();
+        Engine::Get().Scripts().Call(Json::object({{"cmd", "settingsGUI"}, {"index", p.value("index", 0)}, {"search", ""}}));
+        EndGuiPass();
+    }
+}
+
 // ------------------------------------------------------------------ custom tools
 void EditorApp::RefreshCustomTools() {
     Engine& e = Engine::Get();

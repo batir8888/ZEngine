@@ -208,7 +208,7 @@
 | FR-COL-01 | ◐ | Единый поиск (Ctrl+K): команды и меню, объекты сцены, ассеты, разделы настроек; фильтры `>`/`m:`, `h:`, `p:`, `s:`, `t:Тип`, `tag:Имя`, нечёткое сопоставление. Пакетов и документации нет |
 | FR-COL-03 | ◐ | Детерминированный текстовый JSON; интеллектуального слияния нет |
 | FR-COL-02, 04, 05 | ✗ | |
-| FR-EXT-01 | ◐ | Пространство `PrismEditor`: `EditorWindow` (докинг, сохранение полей между перезагрузками кода и запусками), `[CustomEditor]`/`Editor`, `PropertyDrawer`, `[MenuItem]` с горячими клавишами, `Handles`/гизмо, `Selection`, `Undo`, `EditorApplication`, `EditorUtility`, `AssetDatabase`; инструменты сцены `EditorTool`, оверлеи `[Overlay]`, импортёры `ScriptedImporter` и `AssetPostprocessor`; нет провайдеров настроек |
+| FR-EXT-01 | ✓ | Пространство `PrismEditor`: `EditorWindow` (докинг, сохранение полей между перезагрузками кода и запусками), `[CustomEditor]`/`Editor`, `PropertyDrawer`, `[MenuItem]` и `[Shortcut]` (в менеджере горячих клавиш), оверлеи `[Overlay]`, инструменты `EditorTool`, `Handles`/гизмо, импортёры `ScriptedImporter` и `AssetPostprocessor`, страницы настроек `[SettingsProvider]` (Project Settings и Preferences), `Selection`, `Undo`, `EditorApplication`, `EditorUtility`, `AssetDatabase`, `Progress` |
 | FR-EXT-02 | ◐ | Хуки сборки, тестовый фреймворк; поиска, пакетов и модулей профайлера нет |
 | FR-EXT-03 | ✓ | `SerializedObject`/`SerializedProperty`: пути, итерация, массивы, вложенные структуры, перечисления, ссылки; мультиредактирование (`[CanEditMultipleObjects]`, `hasMultipleDifferentValues`); изменения проходят через undo и переопределения префабов |
 | FR-EXT-04 | ◐ | Устаревшие атрибуты (`[InitializeOnLoad]`) работают с предупреждением `[Obsolete]`; автообновления вызовов нет |

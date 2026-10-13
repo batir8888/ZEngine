@@ -722,6 +722,42 @@ public static class BeaconGizmos {
     fs::remove(assets / "Scripts" / "Mover.cs", tec0);
     fs::remove(assets / "Scripts" / "Editor" / "MoverEditor.cs", tec0);
 
+    // ---- settings providers, script shortcuts, overlays (FR-EXT-01) --------------------------------------------
+    {
+        WriteTextFile(assets / "Scripts" / "Editor" / "MySettings.cs", R"(using PrismEngine;
+using PrismEditor;
+using PrismEditor.Overlays;
+static class MySettings {
+    static float speed = 3;
+    [SettingsProvider] static SettingsProvider Create() => new SettingsProvider("Project/My Game", SettingsScope.Project) {
+        guiHandler = search => { speed = EditorGUILayout.FloatField("Speed", speed); Debug.Log("settings gui " + speed); } };
+    [Shortcut("My Tools/Spawn", "Ctrl+Alt+S")] static void Spawn() => Debug.Log("spawn shortcut ran");
+}
+[Overlay(typeof(SceneView), "hello", "Hello")]
+class HelloOverlay : IMGUIOverlay { public override void OnGUI() => Debug.Log("overlay gui"); }
+)");
+        CHECK(engine.RebuildScripts());
+        auto logHas = [](const std::string& needle) {
+            int n = 0;
+            for (const LogEntry& e : Log::Snapshot()) if (e.message.find(needle) != std::string::npos) ++n;
+            return n;
+        };
+        Json sp = engine.Scripts().Call(Json::object({{"cmd", "settingsProviders"}}));
+        CHECK(sp.is_array() && sp.size() == 1 && sp[0]["label"] == "My Game" && sp[0]["scope"] == 1);
+        engine.Scripts().Call(Json::object({{"cmd", "settingsGUI"}, {"index", 0}}));
+        CHECK(logHas("settings gui 3") == 1);
+        Json sc = engine.Scripts().Call(Json::object({{"cmd", "scriptShortcuts"}}));
+        CHECK(sc.is_array() && sc.size() == 1 && sc[0]["id"] == "My Tools/Spawn" && sc[0]["key"] == "Ctrl+Alt+S");
+        CHECK(engine.Scripts().Call(Json::object({{"cmd", "runShortcut"}, {"id", "My Tools/Spawn"}})).value("ok", false));
+        CHECK(logHas("spawn shortcut ran") == 1);
+        Json ov = engine.Scripts().Call(Json::object({{"cmd", "overlays"}}));
+        CHECK(ov.is_array() && ov.size() == 1 && ov[0]["id"] == "hello" && ov[0]["name"] == "Hello");
+        engine.Scripts().Call(Json::object({{"cmd", "overlayGUI"}, {"type", "HelloOverlay"}}));
+        CHECK(logHas("overlay gui") == 1);
+        std::error_code tecS;
+        fs::remove(assets / "Scripts" / "Editor" / "MySettings.cs", tecS);
+    }
+
     // ---- custom importers and asset postprocessors (FR-AST-08) ------------------------------------------------
     {
         auto& db = AssetDatabase::Get();

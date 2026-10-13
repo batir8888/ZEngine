@@ -448,6 +448,11 @@ private:
     void DrawOverlayContent(OverlayState& o);
     bool DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize);
     void BeginScriptGuiPass();
+    // [SettingsProvider] pages and [Shortcut] commands from scripts.
+    Json scriptSettings_ = Json::array();
+    int scriptExtrasGen_ = -1;
+    void RefreshScriptExtras();
+    void DrawScriptSettings(int scope);
     void EndScriptGuiPass();
     SnapSettings snap_;
     bool snapMenuRequest_ = false;
