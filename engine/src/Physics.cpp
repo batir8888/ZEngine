@@ -27,6 +27,7 @@ constexpr uintptr_t kCharacterShape = 1;
 b3Vec3 ToB(const Vec3& v) { return {v.x, v.y, v.z}; }
 b3Quat ToB(const Quat& q) { return {{q.x, q.y, q.z}, q.w}; }
 Vec3 FromB(const b3Vec3& v) { return {v.x, v.y, v.z}; }
+
 Quat FromB(const b3Quat& q) { return {q.v.x, q.v.y, q.v.z, q.s}; }
 
 void LogImpl(const char* message) {
@@ -1373,6 +1374,34 @@ bool PhysicsWorld::AddTorque(ObjectId go, const Vec3& t, ForceMode mode) {
     if (mode == ForceMode::Impulse || mode == ForceMode::VelocityChange) b3Body_ApplyAngularImpulse(id, ToB(t), true);
     else b3Body_ApplyTorque(id, ToB(t), true);
     return true;
+}
+
+void PhysicsWorld::DebugState(std::vector<DebugBody>& bodies, std::vector<DebugContact>& contacts) const {
+    bodies.clear();
+    contacts.clear();
+    if (!impl_) return;
+    std::vector<b3ContactData> data;
+    for (auto& [go, b] : impl_->bodies) {
+        if (!b3Body_IsValid(b.id)) continue;
+        bodies.push_back({go, b.dynamic, b.kinematic, b.sensor, b3Body_IsAwake(b.id)});
+        if (!b.dynamic) continue;   // contacts are listed by the dynamic bodies (static-static pairs do not exist)
+        int cap = b3Body_GetContactCapacity(b.id);
+        if (cap <= 0) continue;
+        data.resize((size_t)cap);
+        int n = b3Body_GetContactData(b.id, data.data(), cap);
+        for (int i = 0; i < n; ++i) {
+            b3BodyId a = b3Shape_GetBody(data[(size_t)i].shapeIdA);
+            Vec3 ca = FromB(b3Body_GetWorldCenter(a));
+            for (int m = 0; m < data[(size_t)i].manifoldCount; ++m) {
+                const b3Manifold& mf = data[(size_t)i].manifolds[m];
+                for (int k = 0; k < mf.pointCount; ++k) {
+                    const b3ManifoldPoint& mp = mf.points[k];
+                    if (mp.separation > 0.02f) continue;   // speculative points that do not touch yet
+                    contacts.push_back({ca + FromB(mp.anchorA), FromB(mf.normal), mp.separation});
+                }
+            }
+        }
+    }
 }
 
 }  // namespace prism

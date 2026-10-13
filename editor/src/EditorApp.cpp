@@ -549,6 +549,7 @@ void EditorApp::MainLoop() {
             if (showPrefs_) DrawPreferences();
             if (showBuild_) DrawBuildWindow();
             if (showShortcuts_) DrawShortcutsWindow();
+            if (showPhysicsDebugger_) DrawPhysicsDebugger();
             if (showTasks_) DrawBackgroundTasks();
             DrawSearch();
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
@@ -700,6 +701,9 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-rotate") tool_ = Tool::Rotate;
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (c == "tool-rect") tool_ = Tool::Rect;
+            else if (c.rfind("open-scene:", 0) == 0) RequestOpenScene(c.substr(11));
+            else if (c.rfind("focus:", 0) == 0) pendingFocusWindow_ = c.substr(6);
+            else if (c == "physics-debug") { showPhysicsDebugger_ = true; physDebug_.colliders = physDebug_.contacts = true; }
             else if (c.rfind("draw-mode:", 0) == 0) drawMode_ = std::atoi(c.c_str() + 10);
             else if (c == "tool-transform") tool_ = Tool::Transform;
             else if (c.rfind("tool:", 0) == 0) SetCustomTool(c.substr(5));
@@ -1291,6 +1295,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Animator", nullptr, &showAnimator_);
         ImGui::MenuItem("Profiler", ShortcutText("Window/Profiler"), &showProfiler_);
         ImGui::MenuItem("Background Tasks", nullptr, &showTasks_);
+        ImGui::MenuItem("Physics Debugger", nullptr, &showPhysicsDebugger_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();

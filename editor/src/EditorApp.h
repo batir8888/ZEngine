@@ -383,6 +383,13 @@ private:
     void RectFrame(GameObject& go, RectInfo& r) const;
     bool NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, Vec3& out);
     void DrawSnapMenu();
+    // Physics debugger (FR-PHY-04).
+    struct PhysicsDebugOptions { bool colliders = false, contacts = false, selectedOnly = false; } physDebug_;
+    struct PhysicsDebugStats { int colliders = 0, awake = 0, sleeping = 0, contacts = 0; } physDebugStats_;
+    bool showPhysicsDebugger_ = false;
+    void DrawColliderShapes(GameObject& go, const Color& c);
+    void DrawPhysicsDebug();
+    void DrawPhysicsDebugger();
     SnapSettings snap_;
     bool snapMenuRequest_ = false;
     // Custom tools ([EditorTool] classes).
