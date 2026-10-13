@@ -101,6 +101,7 @@ const char* AssetTypeName(AssetType t) {
         case AssetType::Model: return "Model";
         case AssetType::AssemblyDefinition: return "Assembly Definition";
         case AssetType::AudioMixer: return "Audio Mixer";
+        case AssetType::InputActions: return "Input Actions";
         default: return "Unknown";
     }
 }
@@ -123,6 +124,7 @@ AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
     if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;
     if (e == ".asmdef" || e == ".asmref") return AssetType::AssemblyDefinition;
     if (e == ".mixer") return AssetType::AudioMixer;
+    if (e == ".inputactions") return AssetType::InputActions;
     return AssetType::Unknown;
 }
 

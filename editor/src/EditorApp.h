@@ -109,6 +109,11 @@ private:
     void DrawScriptTemplateMenu();
     void DrawAudioMixerInspector(const std::string& path);
     void DrawAudioClipInspector(const std::string& path);
+    void DrawInputActionsInspector(const std::string& path);
+    std::string CreateInputActionsAsset(const std::string& folder);
+    std::string inputActionsPath_;
+    Json inputActions_;
+    int inputMap_ = 0, inputAction_ = 0;
     std::string mixerPath_, audioSettingsPath_;
     AudioMixerAsset mixerEdit_;
     AudioImportSettings audioSettings_, audioSettingsApplied_;

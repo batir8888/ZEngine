@@ -93,7 +93,7 @@ public:
 };
 
 enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model,
-                       AssemblyDefinition, AudioMixer };
+                       AssemblyDefinition, AudioMixer, InputActions };
 const char* AssetTypeName(AssetType t);
 
 struct AssetRecord {
