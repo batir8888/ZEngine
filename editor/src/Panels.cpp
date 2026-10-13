@@ -476,6 +476,7 @@ void EditorApp::DrawHierarchy() {
         ImGui::EndPopup();
     }
     ImGui::Separator();
+    DrawStageBar(true);
 
     ImGui::BeginChild("##tree", ImVec2(0, 0), false);
     Scene& scene = e.GetScene();
@@ -490,7 +491,10 @@ void EditorApp::DrawHierarchy() {
         }
     } else {
         std::vector<Transform*> roots = scene.Roots();
-        for (Transform* r : roots) DrawHierarchyNode(r, hierarchyFilter_);
+        for (Transform* r : roots) {
+            if (stage_.active && r->gameObject->id == stage_.light) continue;   // Prefab Mode environment
+            DrawHierarchyNode(r, hierarchyFilter_);
+        }
     }
 
     // Empty space: deselect / unparent drop / context menu.
@@ -1165,6 +1169,11 @@ void EditorApp::DrawGameObjectInspector(GameObject& go) {
                 PrefabSystem::Revert(scene, *root);
                 MarkChanged("Revert Prefab");
             }
+            ImGui::SameLine();
+            if (!stage_.active && ImGui::SmallButton("Open")) {
+                std::string p = AssetDatabase::Get().PathFromRef(go.prefabAsset);
+                if (!p.empty()) OpenPrefabStage(p);
+            }
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -1413,8 +1422,15 @@ void EditorApp::DrawAssetInspector() {
         case AssetType::Mesh:
             if (auto m = db.LoadMesh(ref)) ImGui::Text("%zu vertices, %zu triangles", m->vertices.size(), m->indices.size() / 3);
             break;
+        case AssetType::Prefab:
+            if (ImGui::Button("Open Prefab")) OpenPrefabStage(rec->path);
+            ImGui::SameLine();
+            if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
+            break;
         default: break;
     }
+    if (rec->type == AssetType::Mesh || rec->type == AssetType::Material || rec->type == AssetType::Model || rec->type == AssetType::Prefab)
+        DrawAssetPreview(*rec);
 }
 
 // Model import settings (FR-AST-05): edited on a copy, written to the .meta on Apply (reimport).
@@ -1860,6 +1876,7 @@ void EditorApp::DrawProject() {
         if (hovered && ImGui::IsMouseDoubleClicked(0)) {
             if (r->isFolder) currentFolder_ = r->path;
             else if (r->type == AssetType::Scene) RequestOpenScene(r->path);
+            else if (r->type == AssetType::Prefab) OpenPrefabStage(r->path);
             else if (r->type == AssetType::Model || r->type == AssetType::Custom) InstantiatePrefabAsset(r->path, nullptr);
             else if (r->type == AssetType::Animation) OpenClipInEditor(r->path);
             else if (r->type == AssetType::Controller) OpenControllerInEditor(r->path);

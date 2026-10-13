@@ -712,6 +712,7 @@ void EditorApp::DrawSceneView() {
     ImGui::PopStyleVar();
     if (!open) { ImGui::End(); sceneHovered_ = sceneFocused_ = false; return; }
     SyncSceneVisibility();
+    DrawStageBar();
 
     // Compact options row.
     ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar

@@ -426,6 +426,30 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Stages (Stages.cpp): Prefab Mode and asset previews.
+    struct PrefabStage {
+        bool active = false, autoSave = false;
+        std::string path, assetRef;
+        ObjectId root = 0, light = 0;
+        Json outerScene;
+        std::string outerPath, outerName;
+        bool outerDirty = false;
+        ObjectId outerSelected = 0;
+        EditorCamera outerCam;
+        UndoStack outerUndo;
+    } stage_;
+    void OpenPrefabStage(const std::string& path);
+    void SavePrefabStage();
+    bool ClosePrefabStage(bool discard);
+    void DrawStageBar(bool compact = false);
+    struct PreviewStage {
+        std::string ref;
+        std::unique_ptr<Scene> scene;
+        Vec3 center;
+        float radius = 1, yaw = 30, pitch = 20;
+    } preview_;
+    std::shared_ptr<RenderTarget> previewRT_;
+    void DrawAssetPreview(const AssetRecord& rec);
     // Scene view overlays (Overlays.cpp).
     struct OverlayState {
         std::string id, title;
@@ -577,7 +601,7 @@ private:
     int selectedLog_ = -1;
 
     // dialogs
-    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename, SaveLayout, SafeMode } dialog_ = Dialog::None;
+    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename, SaveLayout, SafeMode, PrefabUnsaved } dialog_ = Dialog::None;
     std::string pendingOpenScene_;
     std::string dialogText_;
     char nameBuf_[256] = {};
