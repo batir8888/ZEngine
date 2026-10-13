@@ -145,6 +145,9 @@ namespace PrismEngine
 
         public T AddComponent<T>() where T : Component => (T)AddComponent(typeof(T));
 
+        // Calls `methodName` on every script of this object (no parameter, or one matching `value`).
+        public void SendMessage(string methodName, object? value = null) => ScriptHost.SendMessage(id, methodName, value);
+
         public Component AddComponent(Type type)
         {
             if (typeof(MonoBehaviour).IsAssignableFrom(type))

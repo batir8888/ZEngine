@@ -71,6 +71,29 @@ namespace PrismEngine
         static readonly List<(Object obj, float time)> s_scheduled = new();
 
         // ------------------------------------------------------------------ queries
+        // Calls `method` on every script of the object (instance methods of any visibility; with no parameter or one
+        // parameter matching `arg`). Returns how many methods were called.
+        internal static int SendMessage(uint goId, string method, object? arg)
+        {
+            int called = 0;
+            foreach (ScriptInstance inst in s_byComp.Values.ToArray())
+            {
+                if (inst.Destroyed || inst.Target.goId != goId) continue;
+                for (Type? t = inst.Target.GetType(); t != null && t != typeof(MonoBehaviour); t = t.BaseType)
+                {
+                    MethodInfo? m = t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
+                                     .FirstOrDefault(x => x.Name == method && (x.GetParameters().Length == 0 ||
+                                         x.GetParameters().Length == 1 && (arg == null || x.GetParameters()[0].ParameterType.IsInstanceOfType(arg))));
+                    if (m == null) continue;
+                    try { m.Invoke(inst.Target, m.GetParameters().Length == 0 ? null : new[] { arg }); }
+                    catch (Exception e) { Debug.ReportException(e); }
+                    called++;
+                    break;
+                }
+            }
+            return called;
+        }
+
         internal static MonoBehaviour? FindInstance(uint compId)
             => s_byComp.TryGetValue(compId, out ScriptInstance? inst) && !inst.Destroyed ? inst.Target : null;
 

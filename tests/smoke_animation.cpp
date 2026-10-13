@@ -228,10 +228,152 @@ static void TestController(const fs::path& project) {
     fs::remove_all(project, ec);
 }
 
+// Blend trees, layers (mask, override, additive), animation events (FR-ANM-01/02).
+static void TestBlendLayersEvents(const fs::path& project) {
+    AssetDatabase& db = AssetDatabase::Get();
+    std::error_code ec;
+    fs::remove_all(project, ec);
+    fs::create_directories(project / "Assets", ec);
+    db.SetProjectRoot(project);
+    auto save = [&](AnimationClip& c) {
+        c.RecalculateLength();
+        std::string rel = "Assets/" + c.name + ".anim";
+        WriteTextFile(db.AbsolutePath(rel), c.ToJson().dump(2));
+        db.Refresh();
+        return db.RefFromPath(rel);
+    };
+    auto constant = [&](const char* name, const char* path, const char* prop, float v) {
+        AnimationClip c;
+        c.name = name;
+        auto& b = c.GetOrAdd(path, "Transform", prop);
+        b.curve.SetKey(0, v, (int)KeyMode::Constant);
+        b.curve.SetKey(1, v, (int)KeyMode::Constant);
+        return save(c);
+    };
+    std::string x0 = constant("X0", "", "localPosition.x", 0), x10 = constant("X10", "", "localPosition.x", 10);
+    AnimationClip arm;
+    arm.name = "Arm";
+    arm.GetOrAdd("Arm", "Transform", "localPosition.y").curve.SetKey(0, 4, (int)KeyMode::Constant);
+    arm.GetOrAdd("Arm", "Transform", "localPosition.y").curve.SetKey(1, 4, (int)KeyMode::Constant);
+    arm.GetOrAdd("", "Transform", "localPosition.y").curve.SetKey(0, 7, (int)KeyMode::Constant);   // masked out
+    arm.GetOrAdd("", "Transform", "localPosition.y").curve.SetKey(1, 7, (int)KeyMode::Constant);
+    std::string armRef = save(arm);
+    AnimationClip lean;
+    lean.name = "Lean";
+    lean.loop = false;
+    lean.GetOrAdd("", "Transform", "localPosition.z").curve.SetKey(0, 0, (int)KeyMode::Linear);
+    lean.GetOrAdd("", "Transform", "localPosition.z").curve.SetKey(1, 2, (int)KeyMode::Linear);
+    std::string leanRef = save(lean);
+    AnimationClip ev;
+    ev.name = "Ev";
+    ev.GetOrAdd("", "Transform", "localScale.x").curve.SetKey(0, 1);
+    ev.GetOrAdd("", "Transform", "localScale.x").curve.SetKey(1, 1);
+    ev.events.push_back({0.5f, "Hit", "", 0, 3});
+    std::string evRef = save(ev);
+    CHECK(db.LoadAnimationClip(evRef)->events.size() == 1 && db.LoadAnimationClip(evRef)->events[0].intParameter == 3);
+
+    // Blend weights.
+    BlendTree t1;
+    t1.paramX = "speed";
+    t1.children = {{x0, 0.0f}, {x10, 1.0f}};
+    auto w = BlendWeights(t1, 0.25f, 0);
+    CHECK(Near(w[0], 0.75f) && Near(w[1], 0.25f));
+    CHECK(Near(BlendWeights(t1, -3, 0)[0], 1.0f) && Near(BlendWeights(t1, 9, 0)[1], 1.0f));
+    BlendTree t2;
+    t2.type = (int)BlendType::Freeform2D;
+    t2.children = {{x0, 0, {0, 0}}, {x10, 0, {1, 0}}, {x10, 0, {0, 1}}};
+    auto w2 = BlendWeights(t2, 0, 0);
+    CHECK(Near(w2[0], 1.0f) && Near(w2[1], 0.0f) && Near(w2[2], 0.0f));
+    auto w3 = BlendWeights(t2, 0.5f, 0);
+    CHECK(Near(w3[0], 0.5f) && Near(w3[1], 0.5f) && Near(w3[2], 0.0f));
+    auto w4 = BlendWeights(t2, 0.3f, 0.3f);
+    CHECK(Near(w4[0] + w4[1] + w4[2], 1.0f) && w4[1] > 0 && w4[2] > 0 && Near(w4[1], w4[2]));
+
+    AnimatorController ctl;
+    ctl.defaultState = "Move";
+    ctl.params.push_back({"speed", (int)ParamType::Float, 0.25f});
+    AnimState move;
+    move.name = "Move";
+    move.motion = (int)MotionType::BlendTree;
+    move.tree = t1;
+    ctl.states.push_back(move);
+    AnimLayer arms;
+    arms.name = "Arms";
+    arms.weight = 0.5f;
+    arms.mask = {"Arm"};
+    arms.defaultState = "Wave";
+    arms.states.push_back({"Wave", armRef, 1.0f, {0, 0}});
+    ctl.layers.push_back(arms);
+    AnimLayer add;
+    add.name = "Lean";
+    add.blending = (int)LayerBlending::Additive;
+    add.defaultState = "Lean";
+    add.states.push_back({"Lean", leanRef, 1.0f, {0, 0}});
+    ctl.layers.push_back(add);
+    // JSON round trip keeps layers and blend trees.
+    auto parsed = AnimatorController::FromJson(ctl.ToJson(), "Layers");
+    CHECK(parsed->layers.size() == 2 && parsed->layers[0].mask.size() == 1 && parsed->layers[1].blending == (int)LayerBlending::Additive);
+    CHECK(parsed->states[0].motion == (int)MotionType::BlendTree && parsed->states[0].tree.children.size() == 2 &&
+          Near(parsed->states[0].tree.children[1].threshold, 1.0f));
+    WriteTextFile(db.AbsolutePath("Assets/Layers.controller"), ctl.ToJson().dump(2));
+    db.Refresh();
+
+    Scene scene;
+    GameObject* hero = scene.Create("Hero");
+    GameObject* armGo = scene.Create("Arm", hero->transform);
+    auto* anim = static_cast<Animator*>(hero->AddComponent("Animator"));
+    anim->controller = db.RefFromPath("Assets/Layers.controller");
+    AnimationSystem sys;
+    sys.BeginPlay(scene);
+    auto tick = [&](int n) { for (int i = 0; i < n; ++i) sys.Update(scene, 1.0f / 60.0f); };
+    tick(2);
+    CHECK(Near(hero->transform->localPosition.x, 2.5f));        // 1D blend at speed 0.25
+    CHECK(Near(armGo->transform->localPosition.y, 2.0f));       // override layer at weight 0.5 (rest 0 -> 4)
+    CHECK(Near(hero->transform->localPosition.y, 0.0f));        // outside the layer's mask
+    sys.SetFloat(anim->id, "speed", 1.0f);
+    tick(90);
+    CHECK(Near(hero->transform->localPosition.x, 10.0f));
+    std::printf("additive lean z after 1.5 s: %.3f\n", hero->transform->localPosition.z);
+    CHECK(Near(hero->transform->localPosition.z, 2.0f, 0.05f));  // additive, no drift across frames
+    CHECK(sys.LayerCount(anim->id) == 3);
+    CHECK(sys.SetLayerWeight(anim->id, 1, 1.0f));
+    tick(1);
+    CHECK(Near(armGo->transform->localPosition.y, 4.0f));
+    std::string st;
+    float nt = 0;
+    CHECK(sys.CurrentState(anim->id, 2, st, nt) && st == "Lean" && Near(nt, 1.0f));
+    CHECK(sys.Play(scene, anim->id, "Lean", 0.0f, 2));
+    tick(1);
+    CHECK(hero->transform->localPosition.z < 0.1f);
+    sys.EndPlay();
+
+    // Events fire once per pass of the clip.
+    AnimatorController evCtl;
+    evCtl.defaultState = "Ev";
+    evCtl.states.push_back({"Ev", evRef, 1.0f, {0, 0}});
+    WriteTextFile(db.AbsolutePath("Assets/Ev.controller"), evCtl.ToJson().dump(2));
+    db.Refresh();
+    Scene s2;
+    GameObject* g = s2.Create("Evented");
+    static_cast<Animator*>(g->AddComponent("Animator"))->controller = db.RefFromPath("Assets/Ev.controller");
+    AnimationSystem sys2;
+    sys2.BeginPlay(s2);
+    int hits = 0;
+    for (int i = 0; i < 100; ++i) {   // 1.67 s
+        sys2.Update(s2, 1.0f / 60.0f);
+        for (auto& f : sys2.TakeEvents()) hits += f.event.function == "Hit" && f.event.intParameter == 3 && f.gameObject == g->id;
+    }
+    std::printf("event hits: %d\n", hits);
+    CHECK(hits == 2);   // at 0.5 s and 1.5 s
+    sys2.EndPlay();
+    fs::remove_all(project, ec);
+}
+
 int main() {
     TestCurve();
     TestClipAndSampling();
     TestController(fs::current_path() / "anim_smoke_project");
+    TestBlendLayersEvents(fs::current_path() / "anim_layers_project");
     if (g_failures == 0) std::printf("animation smoke test: OK\n");
     else std::printf("animation smoke test: %d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;

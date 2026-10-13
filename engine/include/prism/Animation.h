@@ -39,12 +39,22 @@ struct AnimationBinding {
     AnimationCurve curve;
 };
 
+// Calls `function` on the scripts of the animated object when playback passes `time` (FR-ANM-01).
+struct AnimationEvent {
+    float time = 0;
+    std::string function;
+    std::string stringParameter;
+    float floatParameter = 0;
+    int intParameter = 0;
+};
+
 class AnimationClip {
 public:
     std::string name;
     bool loop = true;
     float length = 0;                  // seconds; max(last key time) unless overridden
     std::vector<AnimationBinding> bindings;
+    std::vector<AnimationEvent> events;   // sorted by time
 
     void RecalculateLength();
     AnimationBinding* Find(const std::string& path, const std::string& component, const std::string& property);
@@ -80,23 +90,65 @@ struct AnimTransition {
     std::vector<AnimCondition> conditions;
 };
 
+// Blend tree (FR-ANM-02): children are mixed by one parameter (1D) or two (2D freeform, gradient band interpolation).
+enum class BlendType : int { Simple1D = 0, Freeform2D = 1 };
+
+struct BlendChild {
+    std::string clip;                  // AnimationClip asset reference
+    float threshold = 0;               // 1D position
+    Vec2 position{0, 0};               // 2D position
+    float speed = 1.0f;
+};
+
+struct BlendTree {
+    int type = (int)BlendType::Simple1D;
+    std::string paramX, paramY;
+    std::vector<BlendChild> children;
+};
+
+// Child weights (summing to 1) for parameter values x (and y for 2D).
+std::vector<float> BlendWeights(const BlendTree& tree, float x, float y);
+
+enum class MotionType : int { Clip = 0, BlendTree = 1 };
+
 struct AnimState {
     std::string name;
-    std::string clip;                  // AnimationClip asset reference
+    std::string clip;                  // AnimationClip asset reference (motion = Clip)
     float speed = 1.0f;
     Vec2 position{0, 0};               // node position in the controller editor
+    int motion = (int)MotionType::Clip;
+    BlendTree tree;                    // motion = BlendTree
+};
+
+enum class LayerBlending : int { Override = 0, Additive = 1 };
+
+// An extra state machine layered over the base one: its result replaces (Override) or adds to (Additive) the
+// layers below for the properties of the objects in `mask` (empty = every object), scaled by `weight`.
+struct AnimLayer {
+    std::string name = "Layer";
+    float weight = 1.0f;
+    int blending = (int)LayerBlending::Override;
+    std::vector<std::string> mask;     // animation paths ("" = root); children of a path are included
+    std::string defaultState;
+    std::vector<AnimState> states;
+    std::vector<AnimTransition> transitions;
 };
 
 class AnimatorController {
 public:
     std::string name;
-    std::string defaultState;
+    std::string defaultState;          // base layer
     std::vector<AnimParam> params;
-    std::vector<AnimState> states;
-    std::vector<AnimTransition> transitions;
+    std::vector<AnimState> states;     // base layer
+    std::vector<AnimTransition> transitions;   // base layer
+    std::string baseLayerName = "Base Layer";
+    std::vector<AnimLayer> layers;     // layers above the base one (index 1..)
 
     int FindState(const std::string& n) const;
     int FindParam(const std::string& n) const;
+    int LayerCount() const { return 1 + (int)layers.size(); }
+    // Swaps layer `index` (>= 1) with the base-layer fields, so code written for the base layer can edit it.
+    void SwapWithBase(int index);
 
     Json ToJson() const;
     static std::shared_ptr<AnimatorController> FromJson(const Json& j, const std::string& name);
@@ -146,7 +198,15 @@ public:
     static void Sample(Transform& root, const AnimationClip& clip, float time);
 
     // Script API (addressed by Animator component id).
-    bool Play(Scene& scene, ObjectId animator, const std::string& state, float normalizedTime = 0.0f);
+    bool Play(Scene& scene, ObjectId animator, const std::string& state, float normalizedTime = 0.0f, int layer = 0);
+    bool SetLayerWeight(ObjectId animator, int layer, float weight);
+    bool GetLayerWeight(ObjectId animator, int layer, float& weight) const;
+    int LayerCount(ObjectId animator) const;
+    bool CurrentState(ObjectId animator, int layer, std::string& name, float& normalizedTime) const;
+
+    // Animation events that fired during the last Update: dispatched to scripts by the engine.
+    struct FiredEvent { ObjectId gameObject; AnimationEvent event; };
+    std::vector<FiredEvent> TakeEvents();
     bool SetFloat(ObjectId animator, const std::string& name, float v);
     bool GetFloat(ObjectId animator, const std::string& name, float& v);
     bool SetTrigger(ObjectId animator, const std::string& name, bool on);

@@ -86,6 +86,24 @@ namespace PrismEngine
                 case "editorInit":
                     EditorInit();
                     return "{\"ok\":true}";
+                case "animationEvent":
+                {
+                    // Parameter chosen like the reference engine: AnimationEvent, then string, float or int by the method signature.
+                    var ev = new AnimationEvent
+                    {
+                        time = root.GetProperty("time").GetSingle(),
+                        functionName = root.GetProperty("function").GetString() ?? "",
+                        stringParameter = root.GetProperty("string").GetString() ?? "",
+                        floatParameter = root.GetProperty("float").GetSingle(),
+                        intParameter = root.GetProperty("int").GetInt32(),
+                    };
+                    uint go = root.GetProperty("go").GetUInt32();
+                    int n = ScriptHost.SendMessage(go, ev.functionName, ev);
+                    if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.stringParameter);
+                    if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.floatParameter);
+                    if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.intParameter);
+                    return n > 0 ? "{\"ok\":true}" : "{\"ok\":false}";
+                }
                 case "lifecycle":
                     Invoke(root.GetProperty("event").GetString() ?? "");
                     return "{\"ok\":true}";
