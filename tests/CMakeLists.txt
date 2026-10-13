@@ -47,3 +47,7 @@ add_test(NAME scripting COMMAND prism_script_smoke WORKING_DIRECTORY ${CMAKE_BIN
 add_test(NAME assemblies COMMAND prism_asm_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME testing COMMAND prism_testfw_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME audio COMMAND prism_audio_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+add_executable(prism_vcs_smoke smoke_vcs.cpp)
+target_link_libraries(prism_vcs_smoke PRIVATE prism_core)
+add_test(NAME vcs COMMAND prism_vcs_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

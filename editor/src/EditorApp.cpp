@@ -552,8 +552,11 @@ void EditorApp::MainLoop() {
             if (showShortcuts_) DrawShortcutsWindow();
             if (showPhysicsDebugger_) DrawPhysicsDebugger();
             if (showFrameDebugger_) DrawFrameDebugger();
-            if (showMemoryProfiler_) DrawMemoryProfiler();
             else if (frameDebugEnabled_) frameDebugEnabled_ = false;
+            if (showMemoryProfiler_) DrawMemoryProfiler();
+            VcsTick();
+            if (showVcs_) DrawVersionControl();
+            DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
             if (showImportPackage_) DrawImportPackage();
@@ -713,6 +716,20 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "save-prefab") SavePrefabStage();
             else if (c == "close-prefab") ClosePrefabStage(true);
             else if (c == "back-prefab") ClosePrefabStage(false);
+            else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
+            else if (c == "vcs-init") VcsRun("Init", [](VcsProvider& p, const fs::path& r) { return p.Init(r); });
+            else if (c == "vcs-refresh") VcsRefresh();
+            else if (c == "vcs-select-all") { vcs_.selected.clear(); for (auto& f : vcs_.files) vcs_.selected.push_back(f.path); }
+            else if (c.rfind("vcs-diff:", 0) == 0) {
+                vcs_.diffPath = c.substr(9);
+                if (VcsProvider* p = VcsActive()) vcs_.diff = p->Diff(AssetDatabase::Get().ProjectRoot(), vcs_.diffPath).output;
+            }
+            else if (c.rfind("vcs-commit:", 0) == 0) {   // commits every changed file
+                std::vector<std::string> all;
+                for (auto& f : vcs_.files) all.push_back(f.path);
+                std::string msg = c.substr(11);
+                VcsRun("Commit", [all, msg](VcsProvider& p, const fs::path& r) { return p.Commit(r, all, msg); });
+            }
             else if (c.rfind("make-variant:", 0) == 0) {   // make-variant:<prefab asset path>
                 std::string out;
                 PrefabSystem::CreateVariant(AssetDatabase::Get().RefFromPath(c.substr(13)), out);
@@ -1377,6 +1394,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Physics Debugger", nullptr, &showPhysicsDebugger_);
         ImGui::MenuItem("Frame Debugger", nullptr, &showFrameDebugger_);
         ImGui::MenuItem("Memory Profiler", nullptr, &showMemoryProfiler_);
+        ImGui::MenuItem("Version Control", nullptr, &showVcs_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();

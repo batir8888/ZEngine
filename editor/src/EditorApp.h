@@ -4,6 +4,9 @@
 #include <imgui.h>
 
 #include <deque>
+#include <functional>
+#include <future>
+#include <map>
 #include <set>
 
 #include "prism/Engine.h"
@@ -16,6 +19,7 @@
 #include "prism/ProjectLock.h"
 #include "prism/ProjectVersion.h"
 #include "prism/TestSession.h"
+#include "prism/Vcs.h"
 #include "prism/Renderer.h"
 
 namespace prism::editor {
@@ -426,6 +430,40 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Version control (VersionControl.cpp).
+    struct VcsSnapshot {
+        bool available = false, isRepo = false;
+        std::string branch;
+        std::vector<VcsFile> files;
+    };
+    struct VcsUi {
+        bool loaded = false, available = true, isRepo = false, locksSupported = false;
+        std::string mode = "None", branch;
+        std::vector<VcsFile> files;
+        std::unordered_map<std::string, VcsState> badges;       // path (files and folders) -> state
+        std::map<std::string, std::string> locks;                // path -> owner
+        std::vector<std::string> selected, confirmRevert, opTouched;
+        std::future<VcsSnapshot> status;
+        std::future<VcsResult> op;
+        std::string opLabel, output, diffPath, diff, historyPath;
+        std::vector<VcsCommit> history;
+        char message[1024] = {};
+        double nextRefresh = 0;
+        int tab = -1;
+    } vcs_;
+    bool showVcs_ = false;
+    VcsProvider* VcsActive();
+    void LoadVcsSettings();
+    void SaveVcsSettings();
+    void VcsRefresh();
+    void VcsTick();
+    void VcsRun(const std::string& label, std::function<VcsResult(VcsProvider&, const fs::path&)> op, std::vector<std::string> touched = {});
+    void VcsRequestRevert(const std::vector<std::string>& paths);
+    const VcsState* VcsStateOf(const std::string& path) const;
+    void DrawVcsBadge(ImDrawList* dl, const std::string& path, ImVec2 corner);
+    void DrawVcsAssetInfo(const std::string& path);
+    void DrawVcsPopups();
+    void DrawVersionControl();
     // Stages (Stages.cpp): Prefab Mode and asset previews.
     struct PrefabStage {
         bool active = false, autoSave = false;
