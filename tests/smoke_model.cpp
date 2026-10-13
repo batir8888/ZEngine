@@ -250,6 +250,40 @@ int main(int argc, char** argv) {
         CHECK(extPath.rfind("Assets/strip Materials/", 0) == 0 && fs::exists(db.AbsolutePath(extPath)));
         auto extMat = db.LoadMaterial(ref + "#mat0");
         CHECK(extMat && extMat == db.LoadMaterial(ex.remap.begin()->second) && extMat->doubleSided);
+
+        // ---- references, dependencies, duplicate, packages (FR-AST-10/12) ---------------------------------
+        WriteTextFile(project / "Assets" / "Holder.prefab", "{\"objects\":[{\"mesh\":\"" + ref + "#m0.0\"}]}");
+        db.Refresh();
+        auto refs = db.FindReferences(path);
+        CHECK(refs.size() == 1 && refs[0] == "Assets/Holder.prefab");
+        auto deps = db.GetDependencies("Assets/Holder.prefab", true);   // the model, and through its remap the material
+        CHECK(deps.size() == 2 && std::find(deps.begin(), deps.end(), path) != deps.end() &&
+              std::find(deps.begin(), deps.end(), extPath) != deps.end());
+        CHECK(db.GetDependencies("Assets/Holder.prefab", false).size() == 1);
+        std::string copy = db.DuplicateAsset("Assets/Holder.prefab");
+        CHECK(!copy.empty() && copy != "Assets/Holder.prefab" && db.FindByPath(copy) &&
+              db.FindByPath(copy)->guid != db.FindByPath("Assets/Holder.prefab")->guid);
+        CHECK(db.FindReferences(path).size() == 2);
+
+        std::string holderGuid = db.FindByPath("Assets/Holder.prefab")->guid.ToString();
+        std::vector<std::string> pack = {"Assets/Holder.prefab"};
+        for (auto& d : deps) pack.push_back(d);
+        fs::path pkg = project / "test.prismpackage";
+        std::string err;
+        CHECK(db.ExportPackage(pack, pkg, err));
+        fs::remove(db.AbsolutePath("Assets/Holder.prefab"), ec);
+        fs::remove(db.AbsolutePath("Assets/Holder.prefab.meta"), ec);
+        db.Refresh();
+        CHECK(!db.FindByPath("Assets/Holder.prefab"));
+        std::vector<PackageItem> items;
+        CHECK(db.ReadPackage(pkg, items, err) && items.size() == 3);
+        int fresh = 0, replace = 0;
+        for (auto& it : items) { if (it.status == 0) ++fresh; if (it.status == 1) ++replace; }
+        CHECK(fresh == 1 && replace == 2);
+        CHECK(db.ImportPackage(items) == 3);
+        const AssetRecord* back = db.FindByPath("Assets/Holder.prefab");
+        CHECK(back && back->guid.ToString() == holderGuid);   // GUIDs survive the round trip
+        CHECK(db.LoadModel(ref) != nullptr);
     }
 
     fs::remove_all(project, ec);
