@@ -658,6 +658,7 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (AnimationAutomation(c)) {}
             else if (c == "test-runner") showTestRunner_ = true;
+            else if (c.rfind("select-asset:", 0) == 0) { selectedAsset_ = c.substr(13); selected_ = 0; extraSelection_.clear(); }
             else if (c == "crash-for-test") { volatile int* p = nullptr; *p = 1; }   // exercises the crash handler
             else if (c == "run-edit-tests") { showTestRunner_ = true; testTab_ = 0; RefreshTestList(); StartTests({}); }
             else if (c == "run-play-tests") { showTestRunner_ = true; testTab_ = 1; RefreshTestList(); StartTests({}); }
@@ -1674,6 +1675,18 @@ void EditorApp::DrawProjectSettings() {
                 if (r.type == AssetType::Scene && ImGui::Selectable(r.path.c_str(), r.path == s.startScene)) s.startScene = r.path;
             ImGui::EndCombo();
         }
+    }
+    if (ImGui::CollapsingHeader("Audio")) {
+        auto& db = AssetDatabase::Get();
+        std::string cur = s.audioMixer.empty() ? "None (Master only)" : fs::path(db.PathFromRef(s.audioMixer)).stem().string();
+        if (ImGui::BeginCombo("Mixer", cur.c_str())) {
+            if (ImGui::Selectable("None (Master only)", s.audioMixer.empty())) s.audioMixer.clear();
+            for (auto& r : db.All())
+                if (r.type == AssetType::AudioMixer && ImGui::Selectable(r.path.c_str(), r.guid.ToString() == s.audioMixer)) s.audioMixer = r.guid.ToString();
+            ImGui::EndCombo();
+        }
+        ImGui::SliderInt("Max real voices", &s.maxRealVoices, 1, 128);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Sources beyond this count keep playing silently (lowest priority first).");
     }
     if (ImGui::CollapsingHeader("Editor", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Checkbox("Reset script statics on Play", &s.reloadScriptsOnPlay);

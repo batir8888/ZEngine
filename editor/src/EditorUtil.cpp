@@ -22,6 +22,13 @@ int StringResizeCallback(ImGuiInputTextCallbackData* data) {
 }  // namespace
 
 // Text field bound to a std::string of any length (single- or multi-line).
+void BeginField(const char* label, float labelWidth) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(labelWidth);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
 bool InputString(const char* id, std::string& s, int lines) {
     ImGuiInputTextFlags flags = ImGuiInputTextFlags_CallbackResize;
     if (lines > 0) {

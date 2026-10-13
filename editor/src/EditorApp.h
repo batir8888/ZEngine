@@ -11,6 +11,7 @@
 #include "prism/Picking.h"
 #include "prism/Prefab.h"
 #include "prism/Platform.h"
+#include "prism/Audio.h"
 #include "prism/Crash.h"
 #include "prism/ProjectLock.h"
 #include "prism/ProjectVersion.h"
@@ -106,6 +107,11 @@ private:
     void DrawScriptInspector(ScriptComponent& sc);
     void DrawAssemblyDefinitionInspector(const std::string& path);
     void DrawScriptTemplateMenu();
+    void DrawAudioMixerInspector(const std::string& path);
+    void DrawAudioClipInspector(const std::string& path);
+    std::string mixerPath_, audioSettingsPath_;
+    AudioMixerAsset mixerEdit_;
+    AudioImportSettings audioSettings_, audioSettingsApplied_;
     // Component operations (FR-SCN-03).
     std::string componentClipboardType_;   // "Rigidbody" or "Script:<class>"
     Json componentClipboard_;

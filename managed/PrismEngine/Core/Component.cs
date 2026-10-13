@@ -50,6 +50,7 @@ namespace PrismEngine
             if (t == typeof(SphereCollider)) return "SphereCollider";
             if (t == typeof(CapsuleCollider)) return "CapsuleCollider";
             if (t == typeof(AudioSource)) return "AudioSource";
+            if (t == typeof(AudioReverbZone)) return "AudioReverbZone";
             if (t == typeof(AudioListener)) return "AudioListener";
             if (t == typeof(Animator)) return "Animator";
             if (t == typeof(ParticleSystem)) return "ParticleSystem";
@@ -85,6 +86,7 @@ namespace PrismEngine
                 "SphereCollider" => new SphereCollider(),
                 "CapsuleCollider" => new CapsuleCollider(),
                 "AudioSource" => new AudioSource(),
+                "AudioReverbZone" => new AudioReverbZone(),
                 "AudioListener" => new AudioListener(),
                 "Animator" => new Animator(),
                 "ParticleSystem" => new ParticleSystem(),
