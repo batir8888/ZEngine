@@ -110,11 +110,24 @@ namespace PrismEngine
                     InputSystem.InputSystem.Update();
                     return "{}";
                 case "playablesUpdate":
-                    Playables.PlayableGraphRegistry.Update(root.TryGetProperty("dt", out JsonElement pdt) ? pdt.GetSingle() : Time.deltaTime);
+                {
+                    float dt = root.TryGetProperty("dt", out JsonElement pdt) ? pdt.GetSingle() : Time.deltaTime;
+                    Timeline.TimelineRuntime.Update(dt);
+                    Playables.PlayableGraphRegistry.Update(dt);
                     return "{}";
+                }
                 case "playablesReset":
+                    Timeline.TimelineRuntime.Reset();
                     Playables.PlayableGraphRegistry.DestroyAll();
                     return "{}";
+                case "timelinePreview":
+                    Timeline.TimelineRuntime.Preview(root.GetProperty("director").GetUInt32(), root.GetProperty("time").GetDouble());
+                    return "{}";
+                case "timelinePreviewStop":
+                    Timeline.TimelineRuntime.StopPreview(root.TryGetProperty("director", out JsonElement pd) ? pd.GetUInt32() : 0);
+                    return "{}";
+                case "timelineTypes":
+                    return Timeline.TimelineRuntime.TypesJson();
                 case "inputReset":
                     InputSystem.InputSystem.Reset();
                     return "{}";

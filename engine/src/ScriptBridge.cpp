@@ -754,6 +754,55 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         return (int)out.size() + 1;
     }
     if (s == "asset.refFromPath") return str(AssetDatabase::Get().RefFromPath(k));
+    if (s == "asset.pathFromRef") return str(AssetDatabase::Get().PathFromRef(k));
+    if (s == "asset.readText" || s == "asset.writeText") {
+        // Text of an asset file by reference (timelines and other JSON assets read from scripts).
+        auto& db = AssetDatabase::Get();
+        std::string path = db.PathFromRef(k);
+        if (path.empty()) return 0;
+        if (s == "asset.writeText") {
+            if (e.State() != PlayState::Edit) return num(0);   // assets are not written while playing
+            bool ok = WriteTextFile(db.AbsolutePath(path), v);
+            return num(ok ? 1.0f : 0.0f);
+        }
+        std::string text;
+        if (!ReadTextFile(db.AbsolutePath(path), text)) return 0;
+        CopyStr(text, sbuf, scap);
+        return (int)text.size() + 1;
+    }
+    // ---- timeline: PlayableDirector components of the scene ----
+    if (s == "timeline.directors") {
+        std::string out;
+        for (PlayableDirector* d : S().FindAll<PlayableDirector>())
+            if (d->enabled && d->gameObject->ActiveInHierarchy()) out += std::to_string(d->id) + " ";
+        CopyStr(out, sbuf, scap);
+        return (int)out.size() + 1;
+    }
+    if (s == "timeline.director") {
+        auto* d = dynamic_cast<PlayableDirector*>(Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10)));
+        if (!d) return 0;
+        Json b = Json::object();
+        for (auto& [track, ref] : d->bindings.items())
+            if (ref.is_object() && ref.contains("$ref")) b[track] = ref["$ref"];
+        Json j = Json::object({{"timeline", d->timeline}, {"playOnAwake", d->playOnAwake}, {"wrapMode", d->wrapMode}, {"initialTime", d->initialTime},
+                               {"updateMode", d->updateMode}, {"bindings", b}, {"gameObject", d->gameObject->id}});
+        std::string text = j.dump();
+        CopyStr(text, sbuf, scap);
+        return (int)text.size() + 1;
+    }
+    if (s == "timeline.bind") {
+        // a1: director id; a2: "<trackId> <gameObjectId>" (0 clears)
+        auto* d = dynamic_cast<PlayableDirector*>(Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10)));
+        if (!d) return num(0);
+        std::istringstream is(v);
+        std::string track;
+        uint32_t go = 0;
+        is >> track >> go;
+        if (go) d->bindings[track] = Json::object({{"$ref", go}});
+        else d->bindings.erase(track);
+        if (e.State() == PlayState::Edit) e.MarkSceneDirty();
+        return num(1);
+    }
     if (s == "time.unscaledDelta") return num(e.lastRealDelta);
     // ---- playables ----
     if (s == "anim.clipInfo") {

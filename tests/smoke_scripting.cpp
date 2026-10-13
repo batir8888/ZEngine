@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "prism/Engine.h"
+#include "prism/Components.h"
 #include "prism/ImageIO.h"
 #include "prism/Renderer.h"
 #include "prism/Shader.h"
@@ -898,6 +899,107 @@ public class PlayableProbe : MonoBehaviour
         CHECK(puppet && !engine.Animation().IsSuspended(puppet->id));   // destroying the graph releases the Animator
         engine.ExitPlay();
         std::printf("playables: verified\n");
+    }
+
+    // ---- timeline (FR-ANM-05): animation, activation, signal and custom tracks; edit-mode preview ----------------
+    {
+        std::string moveX = AssetDatabase::Get().RefFromPath("Assets/Anim/MoveX.anim");
+        CHECK(!moveX.empty());
+        WriteTextFile(root / "Assets" / "Anim" / "Intro.timeline", std::string(R"({"format": "prism.timeline", "version": 1, "frameRate": 60, "tracks": [
+  {"id": 1, "type": "Animation", "name": "Move", "clips": [{"start": 0, "duration": 1, "asset": ")") + moveX + R"("}]},
+  {"id": 2, "type": "Activation", "name": "Show", "postPlayback": "Inactive", "clips": [{"start": 0.5, "duration": 0.5}]},
+  {"id": 3, "type": "Signal", "name": "Signals", "markers": [{"time": 0.75, "name": "Boom", "method": "OnBoom", "parameter": "bang"}]},
+  {"id": 4, "type": "ScaleTrack", "name": "Scale", "clips": [{"start": 0, "duration": 2, "data": {"scale": 3}}]}
+]})");
+        AssetDatabase::Get().Refresh();
+        WriteTextFile(root / "Assets" / "Scripts" / "TimelineProbe.cs", R"(using PrismEngine;
+using PrismEngine.Playables;
+using PrismEngine.Timeline;
+
+public class ScaleClip : PlayableAsset
+{
+    public float scale = 1;
+    public override Playable CreatePlayable(PlayableGraph g, GameObject owner)
+    {
+        var p = ScriptPlayable<ScaleBehaviour>.Create(g);
+        p.GetBehaviour().scale = scale;
+        return p;
+    }
+}
+public class ScaleBehaviour : PlayableBehaviour
+{
+    public float scale;
+    public override void ProcessFrame(Playable p, FrameData info, object data)
+    {
+        if (data is Transform t && info.weight > 0) t.localScale = Vector3.one * scale;
+    }
+}
+[TrackClipType(typeof(ScaleClip))]
+[TrackBindingType(typeof(Transform))]
+public class ScaleTrack : TrackAsset { }
+
+public class Receiver : MonoBehaviour
+{
+    void OnBoom(string p) { new GameObject("Boom:" + p + ":" + Mathf.RoundToInt((float)GameObject.Find("Director").GetComponent<PlayableDirector>().time * 100)); }
+}
+
+public class TimelineProbe : MonoBehaviour
+{
+    int frame;
+    GameObject flag, puppet;
+    void Start() { flag = GameObject.Find("Flag"); puppet = GameObject.Find("Puppet2"); }
+    void Update()
+    {
+        frame++;
+        var d = GameObject.Find("Director").GetComponent<PlayableDirector>();
+        if (frame == 20)
+        {
+            float x = puppet.transform.localPosition.x;   // the timeline is at about 0.63 s here (it updates after Update)
+            new GameObject("T20:" + (x > 5.5f && x < 7.5f) + ":" + (flag != null && flag.activeSelf) + ":" + puppet.transform.localScale.x + ":" + d.state + ":" + d.duration);
+        }
+        if (frame == 70)
+            new GameObject("T70:" + flag.activeSelf + ":" + d.state + ":" + d.time);
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        Scene& s = engine.GetScene();
+        GameObject* puppet = s.Create("Puppet2");
+        puppet->AddComponent("Animator");
+        GameObject* flag = s.Create("Flag");
+        flag->active = false;
+        GameObject* dirGo = s.Create("Director");
+        auto* dir = static_cast<PlayableDirector*>(dirGo->AddComponent("PlayableDirector"));
+        dir->timeline = AssetDatabase::Get().RefFromPath("Assets/Anim/Intro.timeline");
+        dir->wrapMode = 2;   // None: stop at the end
+        dir->bindings = Json::object({{"1", Json::object({{"$ref", puppet->id}})}, {"2", Json::object({{"$ref", flag->id}})},
+                                      {"3", Json::object({{"$ref", dirGo->id}})}, {"4", Json::object({{"$ref", puppet->id}})}});
+        static_cast<ScriptComponent*>(dirGo->AddComponent("Script"))->scriptType = "Receiver";
+        GameObject* probe = s.Create("TimelineHost");
+        static_cast<ScriptComponent*>(probe->AddComponent("Script"))->scriptType = "TimelineProbe";
+
+        // Edit-mode preview at t = 0.75: half way through the move, flag shown.
+        engine.Scripts().Call(Json::object({{"cmd", "timelinePreview"}, {"director", dir->id}, {"time", 0.75}}));
+        CHECK(std::fabs(puppet->transform->localPosition.x - 7.5f) < 0.01f);
+        CHECK(flag->active);
+        CHECK(std::fabs(puppet->transform->localScale.x - 3.0f) < 0.01f);
+        engine.Scripts().Call(Json::object({{"cmd", "timelinePreviewStop"}}));
+        puppet->transform->localPosition = {0, 0, 0};
+        puppet->transform->localScale = {1, 1, 1};
+        puppet->transform->MarkDirty();
+        flag->active = true;   // the activation track hides it until its clip starts
+
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 75; ++i) engine.Tick(1.0f / 30.0f);
+        for (GameObject* g : s.Objects())
+            if (g->name.rfind("T20:", 0) == 0 || g->name.rfind("T70:", 0) == 0 || g->name.rfind("Boom", 0) == 0) std::printf("timeline probe: %s\n", g->name.c_str());
+        CHECK(s.FindByName("T20:True:True:3:Playing:2") != nullptr);
+        bool boom = false;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("Boom:bang:", 0) == 0) boom = true;
+        CHECK(boom);
+        CHECK(s.FindByName("T70:False:Paused:0") != nullptr);   // stopped at the end; the activation track leaves Flag inactive
+        engine.ExitPlay();
+        std::printf("timeline: verified\n");
     }
 
     // ---- shaders from scripts (FR-GFX-04): compute shaders, property blocks, global keywords ------------------

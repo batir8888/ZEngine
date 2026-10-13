@@ -60,6 +60,18 @@ namespace PrismEngine
         static ScriptLoadContext? s_alc;
         static readonly List<Assembly> s_assemblies = new();   // loaded script assemblies, dependency order
         internal static IReadOnlyList<Assembly> Assemblies => s_assemblies;
+
+        // Every type of the loaded script assemblies.
+        internal static IEnumerable<Type> UserTypes()
+        {
+            foreach (Assembly asm in s_assemblies)
+            {
+                Type[] types;
+                try { types = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t != null)!; }
+                foreach (Type t in types) yield return t;
+            }
+        }
         static string? s_loadDir;
 
         // Loaded assemblies that are editor-only (asmdef includePlatforms: [Editor]); they hold Edit Mode tests.
