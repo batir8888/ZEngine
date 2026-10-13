@@ -150,6 +150,8 @@ struct NativeApi {
     // `in`/`out` carry `count` floats; text results go to `sbuf`. Returns the widget result (clicked/changed/open),
     // -1 outside the editor.
     int (*EditorGui)(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap);
+    // Gizmo lines of the current editor frame: `count` x (a.xyz, b.xyz, rgba).
+    void (*GizmoLines)(const float* data, int count);
 };
 
 // Physics event kinds delivered to scripts.

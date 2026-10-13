@@ -628,6 +628,7 @@ namespace PrismEditor
                 if (w.enabled) { w.enabled = false; Message(w, "OnDisable"); }
             Windows.Clear();
             InspectorHost.Reset();
+            SceneHost.Reset();
             s_menus = null;
             EditorApplication.ClearEvents();
             Selection.ClearEvents();

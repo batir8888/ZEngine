@@ -709,6 +709,7 @@ namespace PrismEngine
         }
 
         internal static Type? TypeByName(string name) => s_types.TryGetValue(name, out ScriptType? st) ? st.Type : null;
+        internal static IEnumerable<string> ScriptTypeNames() => s_types.Keys.ToArray();
 
         internal static void SetFieldFromJson(object target, FieldDesc f, string json)
         {
@@ -726,18 +727,36 @@ namespace PrismEngine
         // Edit mode (editor, not playing): scripts have no running instance, so GetComponent/AddComponent return an
         // instance that holds the stored field values; field changes made by editor code are written back to the
         // component (SyncEditModeInstances, every editor frame and after menu items / windows / --execute-method).
-        static readonly Dictionary<uint, (MonoBehaviour mb, string last)> s_editShadows = new();
+        // last = the instance's fields as last synced, stored = the component's stored fields as last seen.
+        static readonly Dictionary<uint, (MonoBehaviour mb, string last, string stored)> s_editShadows = new();
+
+        static string StoredFields(uint compId) => Native.ServiceStringLarge("script.getFields", compId.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
         internal static MonoBehaviour? EditModeInstance(uint compId, uint goId)
         {
-            if (s_editShadows.TryGetValue(compId, out var known)) return known.mb;
+            if (s_editShadows.TryGetValue(compId, out var known))
+            {
+                // The stored data changed elsewhere (Inspector, undo, handles): reload it unless the instance has unsynced edits.
+                string current = StoredFields(compId);
+                if (current != known.stored && SerializeObject(known.mb, typeof(MonoBehaviour)) == known.last)
+                {
+                    try
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(current);
+                        DeserializeObject(known.mb, typeof(MonoBehaviour), doc.RootElement);
+                    }
+                    catch (Exception) { }
+                    s_editShadows[compId] = (known.mb, SerializeObject(known.mb, typeof(MonoBehaviour)), current);
+                }
+                return known.mb;
+            }
             if (!Application.isEditor || Application.isPlaying) return null;
             string typeName = Native.Read(Native.Api.CompGetScriptType, compId);
             if (!s_types.TryGetValue(typeName, out ScriptType? st)) return null;
             MonoBehaviour mb;
             try { mb = CreateShadow(st.Type, goId, compId); }
             catch (Exception e) { Debug.LogException(e.InnerException ?? e); return null; }
-            string stored = Native.ServiceStringLarge("script.getFields", compId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            string stored = StoredFields(compId);
             if (stored.Length > 0)
                 try
                 {
@@ -745,7 +764,7 @@ namespace PrismEngine
                     DeserializeObject(mb, typeof(MonoBehaviour), doc.RootElement);
                 }
                 catch (Exception) { }
-            s_editShadows[compId] = (mb, SerializeObject(mb, typeof(MonoBehaviour)));
+            s_editShadows[compId] = (mb, SerializeObject(mb, typeof(MonoBehaviour)), stored);
             return mb;
         }
 
@@ -757,9 +776,9 @@ namespace PrismEngine
                 if (!entry.mb.Exists) { s_editShadows.Remove(comp); continue; }
                 string now = SerializeObject(entry.mb, typeof(MonoBehaviour));
                 if (now == entry.last) continue;
-                s_editShadows[comp] = (entry.mb, now);
                 Native.Service("editor.undo.record", "Edit Script");
                 Native.Service("script.setFields", comp.ToString(System.Globalization.CultureInfo.InvariantCulture), now);
+                s_editShadows[comp] = (entry.mb, now, StoredFields(comp));
             }
         }
 

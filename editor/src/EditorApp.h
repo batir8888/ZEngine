@@ -215,6 +215,18 @@ private:
     std::vector<ScriptWindow> scriptWindows_;
     void UpdateScriptWindows();
     bool HasManagedInspector(const std::string& scriptType);
+    void ApplyScriptChanges(const Json& changes);
+    void UpdateScriptGizmos();
+    bool DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builtinHot);
+    void DrawGizmoMenu();
+    void LoadGizmoSettings();
+    void SaveGizmoSettings();
+    struct GizmoCategories {
+        bool cameras = true, lights = true, colliders = true, audio = true, scripts = true;
+        std::unordered_set<std::string> hiddenScripts;   // script classes whose gizmos are off
+    } gizmoCats_;
+    std::vector<std::string> gizmoTypes_;
+    int gizmoTypesGen_ = -1;
     void DrawManagedInspector(ScriptComponent& sc);
     std::unordered_map<std::string, bool> managedInspector_;
     int managedInspectorGen_ = -1;

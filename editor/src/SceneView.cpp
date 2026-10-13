@@ -253,6 +253,9 @@ void EditorApp::DrawSceneView() {
     ImGui::Checkbox("Grid", &showGrid_);
     ImGui::SameLine();
     ImGui::Checkbox("Gizmos", &showGizmos_);
+    ImGui::SameLine(0, 2);
+    if (ImGui::ArrowButton("##gizmocats", ImGuiDir_Down)) ImGui::OpenPopup("##gizmomenu");
+    if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
     ImGui::SameLine();
     bool mode2D = cam_.mode2D;
     if (ImGui::Checkbox("2D", &mode2D)) {
@@ -428,6 +431,7 @@ void EditorApp::DrawSceneView() {
         gizmo_.activeAxis = -1;
     }
 
+    if (showGizmos_ && DrawSceneHandles(pos, w, h, gizmoHot)) gizmoHot = true;   // Editor.OnSceneGUI / Handles
     if (!cam_.mode2D && DrawOrientationGizmo(pos, (float)w)) gizmoHot = true;
     // Click selects on release; dragging from empty space draws a selection rectangle.
     if (sceneHovered_ && ImGui::IsMouseClicked(0) && !io.KeyAlt && cameraDrag_ == 0 && !gizmoHot) {
@@ -717,13 +721,14 @@ void EditorApp::BuildSceneOverlays() {
     }
 
     if (showGizmos_) {
+        for (const auto& l : e.GizmoLines()) renderer_.DrawLine(l.a, l.b, l.color, true);   // OnDrawGizmos...
         // Cameras and lights.
         for (GameObject* go : scene.Objects()) {
             if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
             bool selected = IsSelected(go->id);
             Vec3 p = go->transform->Position();
             float s = GizmoSize(p) * 0.12f;
-            if (auto* cam = go->GetComponent<Camera>()) {
+            if (auto* cam = go->GetComponent<Camera>(); cam && gizmoCats_.cameras) {
                 Color c = selected ? Color{1.0f, 0.85f, 0.3f, 1} : Color{0.65f, 0.75f, 0.9f, 0.9f};
                 Quat r = go->transform->Rotation();
                 float len = selected ? 2.0f : 1.2f;
@@ -735,7 +740,7 @@ void EditorApp::BuildSceneOverlays() {
                 renderer_.DrawLine(c0, c1, c, true); renderer_.DrawLine(c1, c2, c, true);
                 renderer_.DrawLine(c2, c3, c, true); renderer_.DrawLine(c3, c0, c, true);
             }
-            if (auto* l = go->GetComponent<Light>()) {
+            if (auto* l = go->GetComponent<Light>(); l && gizmoCats_.lights) {
                 Color c = selected ? Color{1.0f, 0.9f, 0.3f, 1} : Color{0.95f, 0.85f, 0.45f, 0.9f};
                 Quat r = go->transform->Rotation();
                 Vec3 u = cam_.Right(), v = cam_.Up();
@@ -766,6 +771,21 @@ void EditorApp::BuildSceneOverlays() {
             Vec3 ls = sel->transform->LossyScale();
             for (auto& c : sel->Components()) {
                 Color gc{0.35f, 0.95f, 0.45f, 1};
+                if (gizmoCats_.audio) {
+                    auto sphere = [&](float r, const Color& col) {
+                        renderer_.DrawCircle(pos, {1, 0, 0}, {0, 1, 0}, r, col, true, 48);
+                        renderer_.DrawCircle(pos, {1, 0, 0}, {0, 0, 1}, r, col, true, 48);
+                        renderer_.DrawCircle(pos, {0, 1, 0}, {0, 0, 1}, r, col, true, 48);
+                    };
+                    if (auto* as = dynamic_cast<AudioSource*>(c.get()); as && as->spatialBlend > 0) {
+                        sphere(as->minDistance, {0.45f, 0.7f, 1.0f, 0.8f});
+                        sphere(as->maxDistance, {0.45f, 0.7f, 1.0f, 0.4f});
+                    } else if (auto* rz = dynamic_cast<AudioReverbZone*>(c.get())) {
+                        sphere(rz->minDistance, {0.8f, 0.55f, 1.0f, 0.8f});
+                        sphere(rz->maxDistance, {0.8f, 0.55f, 1.0f, 0.4f});
+                    }
+                }
+                if (!gizmoCats_.colliders) continue;
                 if (auto* b = dynamic_cast<BoxCollider*>(c.get())) {
                     renderer_.DrawBox(world, b->center, b->size * 0.5f, gc, true);
                 } else if (auto* s = dynamic_cast<SphereCollider*>(c.get())) {

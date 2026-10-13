@@ -167,6 +167,8 @@ public:
     };
     void AddDebugLine(const Vec3& a, const Vec3& b, const Color& c, float duration) { debugLines_.push_back({a, b, c, duration}); }
     const std::vector<DebugLine>& DebugLines() const { return debugLines_; }
+    // Script gizmos (OnDrawGizmos...) collected by the editor for the current frame.
+    std::vector<DebugLine>& GizmoLines() { return gizmoLines_; }
 
 private:
     void ProcessPendingSceneLoad();
@@ -196,6 +198,7 @@ private:
     bool prefsLoaded_ = false;
     bool prefsDirty_ = false;
     std::vector<DebugLine> debugLines_;
+    std::vector<DebugLine> gizmoLines_;
 };
 
 // Builds the native function table exposed to managed code (ScriptBridge.cpp).

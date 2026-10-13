@@ -77,7 +77,419 @@ std::string Prepare(const char* label, bool fieldLabel) {
     return l.empty() ? std::string("##f") : l;
 }
 
+// ------------------------------------------------------------------ Scene view handles (Handles.* in C#)
+struct SceneCtx {
+    bool active = false;
+    Mat4 viewProj;
+    Vec3 camPos, camFwd, camRight, camUp;
+    bool ortho = false;
+    ImVec2 min, size;
+    ImDrawList* dl = nullptr;
+    bool canInteract = false;   // mouse over the view, no camera drag or built-in gizmo
+    int counter = 0;            // control ids, in call order
+    // Interaction state (kept across frames).
+    int hotId = 0, nextHot = 0;
+    float nextHotDist = 1e9f;
+    int activeId = 0;
+    bool activeSeen = false;
+    ImVec2 startMouse;
+    Vec3 startPos;
+    float startRadius = 0, lastAngle = 0, pxPerUnit = 1;
+    ImVec2 dragScreenDir;
+    bool guiOpen = false, guiHovered = false;
+};
+SceneCtx g_scene;
+
+ImU32 ColorAt(const float* in, int i, float alphaMul = 1.0f) {
+    auto c = [&](int k) { return (int)std::clamp(in[i + k] * 255.0f, 0.0f, 255.0f); };
+    return IM_COL32(c(0), c(1), c(2), (int)std::clamp(in[i + 3] * alphaMul * 255.0f, 0.0f, 255.0f));
+}
+Vec3 V3(const float* in, int i) { return {in[i], in[i + 1], in[i + 2]}; }
+
+float Depth(const Vec3& p) { return Dot(p - g_scene.camPos, g_scene.camFwd); }
+
+bool ToScreen(const Vec3& p, ImVec2& s) {
+    if (!g_scene.ortho && Depth(p) < 0.02f) return false;
+    Vec3 n = g_scene.viewProj.Project(p);
+    s = ImVec2(g_scene.min.x + (n.x * 0.5f + 0.5f) * g_scene.size.x, g_scene.min.y + (0.5f - n.y * 0.5f) * g_scene.size.y);
+    return true;
+}
+
+// Pixels per world unit at `p` (screen-parallel).
+float PxPerUnit(const Vec3& p) {
+    ImVec2 a, b;
+    if (!ToScreen(p, a) || !ToScreen(p + g_scene.camRight, b)) return 1.0f;
+    float d = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
+    return d > 1e-4f ? d : 1.0f;
+}
+
+float HandleSizeAt(const Vec3& p) { return 80.0f / PxPerUnit(p); }
+
+void Segment(Vec3 a, Vec3 b, ImU32 col, float thickness) {
+    if (!g_scene.ortho) {
+        const float nearD = 0.02f;
+        float da = Depth(a), db = Depth(b);
+        if (da < nearD && db < nearD) return;
+        if (da < nearD) a = a + (b - a) * ((nearD - da) / (db - da));
+        else if (db < nearD) b = b + (a - b) * ((nearD - db) / (da - db));
+    }
+    ImVec2 sa, sb;
+    if (ToScreen(a, sa) && ToScreen(b, sb)) g_scene.dl->AddLine(sa, sb, col, std::max(1.0f, thickness));
+}
+
+void Basis(const Vec3& n, Vec3& u, Vec3& v) {
+    Vec3 nn = Normalize(n);
+    u = Normalize(Cross(nn, std::fabs(nn.y) < 0.99f ? Vec3{0, 1, 0} : Vec3{1, 0, 0}));
+    v = Cross(nn, u);
+}
+
+std::vector<Vec3> ArcPoints(const Vec3& c, const Vec3& n, const Vec3& from, float angle, float r, int segments) {
+    std::vector<Vec3> pts;
+    Vec3 f = from - Normalize(n) * Dot(from, Normalize(n));
+    f = Normalize(f);
+    if (Length(f) < 1e-6f) { Vec3 v; Basis(n, f, v); }
+    for (int i = 0; i <= segments; ++i) pts.push_back(c + Quat::AngleAxis(angle * (float)i / (float)segments, n).Rotate(f) * r);
+    return pts;
+}
+
+std::vector<Vec3> CirclePoints(const Vec3& c, const Vec3& n, float r, int segments = 48) {
+    Vec3 u, v;
+    Basis(n, u, v);
+    return ArcPoints(c, n, u, 360.0f, r, segments);
+}
+
+void Polyline(const std::vector<Vec3>& pts, ImU32 col, float thickness) {
+    for (size_t i = 0; i + 1 < pts.size(); ++i) Segment(pts[i], pts[i + 1], col, thickness);
+}
+
+void FilledFan(const Vec3& c, const std::vector<Vec3>& rim, ImU32 col) {
+    ImVec2 sc;
+    if (!ToScreen(c, sc)) return;
+    for (size_t i = 0; i + 1 < rim.size(); ++i) {
+        ImVec2 a, b;
+        if (ToScreen(rim[i], a) && ToScreen(rim[i + 1], b)) g_scene.dl->AddTriangleFilled(sc, a, b, col);
+    }
+}
+
+float DistToSegment(ImVec2 p, ImVec2 a, ImVec2 b) {
+    float vx = b.x - a.x, vy = b.y - a.y, wx = p.x - a.x, wy = p.y - a.y;
+    float l2 = vx * vx + vy * vy;
+    float t = l2 > 1e-6f ? std::clamp((wx * vx + wy * vy) / l2, 0.0f, 1.0f) : 0.0f;
+    float dx = a.x + vx * t - p.x, dy = a.y + vy * t - p.y;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+float DistToPolyline(ImVec2 m, const std::vector<Vec3>& pts) {
+    float best = 1e9f;
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        ImVec2 a, b;
+        if (ToScreen(pts[i], a) && ToScreen(pts[i + 1], b)) best = std::min(best, DistToSegment(m, a, b));
+    }
+    return best;
+}
+
+// Hover bookkeeping: the nearest candidate of a frame becomes hot for the next one.
+bool Hover(int id, float dist, float threshold) {
+    if (g_scene.canInteract && g_scene.activeId == 0 && dist < threshold && dist < g_scene.nextHotDist) {
+        g_scene.nextHot = id;
+        g_scene.nextHotDist = dist;
+    }
+    return g_scene.hotId == id || g_scene.activeId == id;
+}
+
+bool BeginDrag(int id) {
+    if (g_scene.activeId == 0 && g_scene.hotId == id && g_scene.canInteract && ImGui::IsMouseClicked(0)) {
+        g_scene.activeId = id;
+        g_scene.startMouse = ImGui::GetIO().MousePos;
+        return true;
+    }
+    return false;
+}
+
+bool Dragging(int id) {
+    if (g_scene.activeId != id) return false;
+    g_scene.activeSeen = true;
+    if (!ImGui::IsMouseDown(0)) { g_scene.activeId = 0; return false; }
+    return true;
+}
+
+void DrawCap(int kind, ImVec2 s, float px, ImU32 col) {
+    float h = std::max(3.0f, px * 0.5f);
+    ImDrawList* dl = g_scene.dl;
+    switch (kind) {
+    case 1: dl->AddRect(ImVec2(s.x - h, s.y - h), ImVec2(s.x + h, s.y + h), col, 0, 0, 1.5f); break;
+    case 2: dl->AddCircle(s, h, col, 24, 1.5f); break;
+    case 3: case 6: dl->AddCircleFilled(s, h, col, 20); break;
+    default: dl->AddRectFilled(ImVec2(s.x - h, s.y - h), ImVec2(s.x + h, s.y + h), col); break;
+    }
+}
+
+const ImU32 kHotColor = IM_COL32(255, 220, 80, 255);
+const ImU32 kAxisColors[3] = {IM_COL32(220, 64, 56, 255), IM_COL32(140, 210, 74, 255), IM_COL32(60, 135, 235, 255)};
+
+// One axis slider: line from p along dir (world length `len`) with a cap. Writes the dragged position to `out`.
+bool SliderHandle(int id, const Vec3& p, const Vec3& dir, float len, ImU32 col, int cap, float* out) {
+    Vec3 tip = p + dir * len;
+    ImVec2 sp, st;
+    bool vis = ToScreen(p, sp) && ToScreen(tip, st);
+    ImVec2 m = ImGui::GetIO().MousePos;
+    bool hot = vis && Hover(id, DistToSegment(m, sp, st), 7.0f);
+    if (BeginDrag(id) && vis) {
+        g_scene.startPos = p;
+        float dx = st.x - sp.x, dy = st.y - sp.y, l = std::sqrt(dx * dx + dy * dy);
+        g_scene.dragScreenDir = l > 1e-4f ? ImVec2(dx / l, dy / l) : ImVec2(1, 0);
+        g_scene.pxPerUnit = l > 1e-4f ? l / len : PxPerUnit(p);
+    }
+    bool changed = false;
+    if (Dragging(id)) {
+        ImVec2 cur = ImGui::GetIO().MousePos;
+        float along = ((cur.x - g_scene.startMouse.x) * g_scene.dragScreenDir.x + (cur.y - g_scene.startMouse.y) * g_scene.dragScreenDir.y) / g_scene.pxPerUnit;
+        Vec3 r = g_scene.startPos + dir * along;
+        out[0] = r.x; out[1] = r.y; out[2] = r.z;
+        changed = true;
+    }
+    if (vis) {
+        ImU32 c = hot ? kHotColor : col;
+        Segment(p, tip, c, 2.0f);
+        if (cap == 5 || cap == 6 || cap == 0) {   // arrow head as a small filled triangle
+            float dx = st.x - sp.x, dy = st.y - sp.y, l = std::sqrt(dx * dx + dy * dy);
+            if (l > 1e-3f) {
+                dx /= l; dy /= l;
+                g_scene.dl->AddTriangleFilled(ImVec2(st.x + dx * 10, st.y + dy * 10), ImVec2(st.x - dy * 5, st.y + dx * 5), ImVec2(st.x + dy * 5, st.y - dx * 5), c);
+            }
+        } else {
+            DrawCap(cap, st, 9.0f, c);
+        }
+    }
+    return changed;
+}
+
+int SceneOp(int op, const char* text, const float* in, int count, float* out) {
+    if (!g_scene.active) {
+        if (op == 216 && out) out[0] = 1.0f;
+        return -1;
+    }
+    auto need = [&](int n) { return in && count >= n; };
+    ImGuiIO& io = ImGui::GetIO();
+    int id = ++g_scene.counter;
+    switch (op) {
+    case 200:   // Line: rgba a b thickness
+        if (need(10)) Segment(V3(in, 4), V3(in, 7), ColorAt(in, 0), count > 10 ? in[10] : 1.0f);
+        return 0;
+    case 201:   // WireDisc: rgba c n r thickness
+        if (need(11)) Polyline(CirclePoints(V3(in, 4), V3(in, 7), in[10]), ColorAt(in, 0), count > 11 ? in[11] : 1.0f);
+        return 0;
+    case 202:   // WireArc: rgba c n from angle r thickness
+        if (need(15)) Polyline(ArcPoints(V3(in, 4), V3(in, 7), V3(in, 10), in[13], in[14], std::max(4, (int)std::fabs(in[13]) / 6)), ColorAt(in, 0), count > 15 ? in[15] : 1.0f);
+        return 0;
+    case 203:   // SolidDisc: rgba c n r
+        if (need(11)) FilledFan(V3(in, 4), CirclePoints(V3(in, 4), V3(in, 7), in[10]), ColorAt(in, 0));
+        return 0;
+    case 204:   // SolidArc: rgba c n from angle r
+        if (need(15)) FilledFan(V3(in, 4), ArcPoints(V3(in, 4), V3(in, 7), V3(in, 10), in[13], in[14], std::max(4, (int)std::fabs(in[13]) / 6)), ColorAt(in, 0));
+        return 0;
+    case 205: {   // Label: rgba p
+        ImVec2 s;
+        if (need(7) && ToScreen(V3(in, 4), s) && text) {
+            g_scene.dl->AddText(ImVec2(s.x + 7, s.y - 7), IM_COL32(0, 0, 0, 180), text);
+            g_scene.dl->AddText(ImVec2(s.x + 6, s.y - 8), ColorAt(in, 0), text);
+        }
+        return 0;
+    }
+    case 206: {   // DottedLine: rgba a b dash
+        ImVec2 a, b;
+        if (!need(10) || !ToScreen(V3(in, 4), a) || !ToScreen(V3(in, 7), b)) return 0;
+        float dash = std::max(2.0f, count > 10 ? in[10] : 4.0f);
+        float dx = b.x - a.x, dy = b.y - a.y, l = std::sqrt(dx * dx + dy * dy);
+        for (float t = 0; t < l; t += dash * 2) {
+            float t1 = std::min(l, t + dash);
+            g_scene.dl->AddLine(ImVec2(a.x + dx * t / l, a.y + dy * t / l), ImVec2(a.x + dx * t1 / l, a.y + dy * t1 / l), ColorAt(in, 0), 1.0f);
+        }
+        return 0;
+    }
+    case 207: {   // Polyline: rgba width points...
+        if (!need(11)) return 0;
+        std::vector<Vec3> pts;
+        for (int i = 5; i + 2 < count; i += 3) pts.push_back(V3(in, i));
+        Polyline(pts, ColorAt(in, 0), in[4]);
+        return 0;
+    }
+    case 210: {   // FreeMoveHandle: rgba p size cap -> p
+        if (!need(9)) return 0;
+        Vec3 p = V3(in, 4);
+        ImVec2 s;
+        if (!ToScreen(p, s)) return 0;
+        float ppu = PxPerUnit(p), px = std::max(8.0f, in[7] * ppu);
+        ImVec2 m = io.MousePos;
+        float d = std::sqrt((m.x - s.x) * (m.x - s.x) + (m.y - s.y) * (m.y - s.y));
+        bool hot = Hover(id, d, std::max(7.0f, px * 0.6f));
+        if (BeginDrag(id)) { g_scene.startPos = p; g_scene.pxPerUnit = ppu; }
+        int changed = 0;
+        if (Dragging(id)) {
+            float dx = (io.MousePos.x - g_scene.startMouse.x) / g_scene.pxPerUnit, dy = (io.MousePos.y - g_scene.startMouse.y) / g_scene.pxPerUnit;
+            Vec3 r = g_scene.startPos + g_scene.camRight * dx - g_scene.camUp * dy;
+            if (out) { out[0] = r.x; out[1] = r.y; out[2] = r.z; }
+            changed = 1;
+        }
+        DrawCap((int)in[8], s, px, hot ? kHotColor : ColorAt(in, 0));
+        return changed;
+    }
+    case 211: {   // Slider: rgba p dir size cap -> p
+        if (!need(12)) return 0;
+        float tmp[3] = {in[4], in[5], in[6]};
+        bool changed = SliderHandle(id, V3(in, 4), Normalize(V3(in, 7)), in[10], ColorAt(in, 0), (int)in[11], tmp);
+        if (changed && out) { out[0] = tmp[0]; out[1] = tmp[1]; out[2] = tmp[2]; }
+        return changed ? 1 : 0;
+    }
+    case 212: {   // PositionHandle: p q -> p
+        if (!need(7)) return 0;
+        Vec3 p = V3(in, 0);
+        Quat q{in[3], in[4], in[5], in[6]};
+        float len = HandleSizeAt(p);
+        const Vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        float tmp[3] = {p.x, p.y, p.z};
+        bool changed = false;
+        for (int a = 0; a < 3; ++a) {
+            int aid = a == 0 ? id : ++g_scene.counter;
+            if (SliderHandle(aid, p, Normalize(q.Rotate(axes[a])), len, kAxisColors[a], 5, tmp)) changed = true;
+        }
+        // Centre: free move in the view plane.
+        int cid = ++g_scene.counter;
+        ImVec2 s;
+        if (ToScreen(p, s)) {
+            ImVec2 m = io.MousePos;
+            float d = std::max(std::fabs(m.x - s.x), std::fabs(m.y - s.y));
+            bool hot = Hover(cid, d, 7.0f);
+            if (BeginDrag(cid)) { g_scene.startPos = p; g_scene.pxPerUnit = PxPerUnit(p); }
+            if (Dragging(cid)) {
+                float dx = (io.MousePos.x - g_scene.startMouse.x) / g_scene.pxPerUnit, dy = (io.MousePos.y - g_scene.startMouse.y) / g_scene.pxPerUnit;
+                Vec3 r = g_scene.startPos + g_scene.camRight * dx - g_scene.camUp * dy;
+                tmp[0] = r.x; tmp[1] = r.y; tmp[2] = r.z;
+                changed = true;
+            }
+            g_scene.dl->AddRect(ImVec2(s.x - 5, s.y - 5), ImVec2(s.x + 5, s.y + 5), hot ? kHotColor : IM_COL32(220, 220, 220, 230), 0, 0, 1.5f);
+        }
+        if (changed && out) { out[0] = tmp[0]; out[1] = tmp[1]; out[2] = tmp[2]; }
+        return changed ? 1 : 0;
+    }
+    case 213: {   // RotationHandle: p q -> axis, delta degrees
+        if (!need(7)) return 0;
+        Vec3 p = V3(in, 0);
+        Quat q{in[3], in[4], in[5], in[6]};
+        float r = HandleSizeAt(p);
+        const Vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        ImVec2 c;
+        bool vis = ToScreen(p, c);
+        int result = 0;
+        for (int a = 0; a < 3; ++a) {
+            int aid = a == 0 ? id : ++g_scene.counter;
+            Vec3 axis = Normalize(q.Rotate(axes[a]));
+            std::vector<Vec3> ring = CirclePoints(p, axis, r, 64);
+            bool hot = vis && Hover(aid, DistToPolyline(io.MousePos, ring), 6.0f);
+            if (BeginDrag(aid) && vis) g_scene.lastAngle = std::atan2(io.MousePos.y - c.y, io.MousePos.x - c.x);
+            if (Dragging(aid) && vis) {
+                float ang = std::atan2(io.MousePos.y - c.y, io.MousePos.x - c.x);
+                float delta = ang - g_scene.lastAngle;
+                while (delta > kPi) delta -= 2 * kPi;
+                while (delta < -kPi) delta += 2 * kPi;
+                g_scene.lastAngle = ang;
+                float deg = delta * 180.0f / kPi * (Dot(axis, g_scene.camFwd) > 0 ? 1.0f : -1.0f);
+                if (deg != 0 && out) { out[0] = (float)a; out[1] = deg; result = 1; }
+            }
+            Polyline(ring, hot ? kHotColor : kAxisColors[a], 2.0f);
+        }
+        if (vis) g_scene.dl->AddCircle(c, 80.0f * 1.1f, IM_COL32(200, 200, 200, 120), 64, 1.0f);
+        return result;
+    }
+    case 214: {   // RadiusHandle: rgba p q r -> r
+        if (!need(12)) return 0;
+        Vec3 p = V3(in, 4);
+        Quat q{in[7], in[8], in[9], in[10]};
+        float radius = std::max(in[11], 0.0f);
+        ImU32 col = ColorAt(in, 0);
+        Polyline(CirclePoints(p, q.Rotate({1, 0, 0}), radius), col, 1.0f);
+        Polyline(CirclePoints(p, q.Rotate({0, 1, 0}), radius), col, 1.0f);
+        Polyline(CirclePoints(p, q.Rotate({0, 0, 1}), radius), col, 1.0f);
+        Polyline(CirclePoints(p, g_scene.camFwd, radius), col, 1.5f);
+        const Vec3 dirs[4] = {g_scene.camRight, g_scene.camRight * -1.0f, g_scene.camUp, g_scene.camUp * -1.0f};
+        int result = 0;
+        ImVec2 sp;
+        bool visP = ToScreen(p, sp);
+        for (int k = 0; k < 4; ++k) {
+            int hid = k == 0 ? id : ++g_scene.counter;
+            Vec3 h = p + dirs[k] * radius;
+            ImVec2 sh;
+            if (!visP || !ToScreen(h, sh)) continue;
+            float d = std::sqrt((io.MousePos.x - sh.x) * (io.MousePos.x - sh.x) + (io.MousePos.y - sh.y) * (io.MousePos.y - sh.y));
+            bool hot = Hover(hid, d, 7.0f);
+            if (BeginDrag(hid)) {
+                g_scene.startRadius = radius;
+                float dx = sh.x - sp.x, dy = sh.y - sp.y, l = std::sqrt(dx * dx + dy * dy);
+                g_scene.dragScreenDir = l > 1e-3f ? ImVec2(dx / l, dy / l) : ImVec2(1, 0);
+                g_scene.pxPerUnit = l > 1e-3f && radius > 1e-4f ? l / radius : PxPerUnit(p);
+            }
+            if (Dragging(hid)) {
+                float along = ((io.MousePos.x - g_scene.startMouse.x) * g_scene.dragScreenDir.x + (io.MousePos.y - g_scene.startMouse.y) * g_scene.dragScreenDir.y) / g_scene.pxPerUnit;
+                if (out) out[0] = std::max(0.0f, g_scene.startRadius + along);
+                result = 1;
+            }
+            DrawCap(0, sh, 7.0f, hot ? kHotColor : col);
+        }
+        return result;
+    }
+    case 215: {   // Button: rgba p size pickSize cap -> clicked
+        if (!need(10)) return 0;
+        Vec3 p = V3(in, 4);
+        ImVec2 s;
+        if (!ToScreen(p, s)) return 0;
+        float ppu = PxPerUnit(p), px = std::max(6.0f, in[7] * ppu), pick = std::max(6.0f, in[8] * ppu);
+        float d = std::sqrt((io.MousePos.x - s.x) * (io.MousePos.x - s.x) + (io.MousePos.y - s.y) * (io.MousePos.y - s.y));
+        bool hot = Hover(id, d, pick);
+        BeginDrag(id);
+        int clicked = 0;
+        if (g_scene.activeId == id) {
+            g_scene.activeSeen = true;
+            if (!ImGui::IsMouseDown(0)) { clicked = hot && d < pick ? 1 : 0; g_scene.activeId = 0; }
+        }
+        DrawCap((int)in[9], s, px, hot ? kHotColor : ColorAt(in, 0));
+        return clicked;
+    }
+    case 216:   // HandleSize: p -> size
+        if (need(3) && out) out[0] = HandleSizeAt(V3(in, 0));
+        return 0;
+    case 217: {   // WorldToGUIPoint: p -> xy
+        ImVec2 s(0, 0);
+        if (need(3) && ToScreen(V3(in, 0), s) && out) { out[0] = s.x - g_scene.min.x; out[1] = s.y - g_scene.min.y; }
+        return 0;
+    }
+    case 219: {   // Cap: rgba p size kind
+        ImVec2 s;
+        if (need(9) && ToScreen(V3(in, 4), s)) DrawCap((int)in[8], s, std::max(6.0f, in[7] * PxPerUnit(V3(in, 4))), ColorAt(in, 0));
+        return 0;
+    }
+    case 230:   // BeginGUI
+        if (!g_scene.guiOpen) {
+            ImGui::SetCursorScreenPos(ImVec2(g_scene.min.x + 10, g_scene.min.y + 34));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(30, 31, 36, 225));
+            ImGui::BeginChild("##sceneGUI", ImVec2(270, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+                              ImGuiWindowFlags_NoScrollbar);
+            g_scene.guiOpen = true;
+        }
+        return 0;
+    case 231:   // EndGUI
+        if (g_scene.guiOpen) {
+            if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) g_scene.guiHovered = true;
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            g_scene.guiOpen = false;
+        }
+        return 0;
+    default: return 0;
+    }
+}
+
 int GuiCall(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap) {
+    if (op >= 200 && op < 300) return SceneOp(op, text, in, count, out);
     if (op == OpLastText) {
         if (sbuf && scap > 0) {
             size_t n = std::min<size_t>(g_gui.lastText.size(), (size_t)scap - 1);
@@ -778,6 +1190,158 @@ void EditorApp::RestoreScriptWindows() {
     if (!ReadTextFile(projectRoot_ / "Library" / "EditorWindows.json", text)) return;
     Json w = Json::parse(text, nullptr, false);
     if (w.is_array() && !w.empty()) e.Scripts().Call(Json::object({{"cmd", "windowRestore"}, {"windows", w}}));
+}
+
+// ------------------------------------------------------------------ scene view: gizmos and handles
+void EditorApp::ApplyScriptChanges(const Json& changes) {
+    Engine& e = Engine::Get();
+    if (!changes.is_array()) return;
+    for (auto& ch : changes) {
+        ObjectId compId = ch.value("comp", 0u);
+        auto* dst = dynamic_cast<ScriptComponent*>(e.GetScene().FindComponent(compId));
+        if (!dst || !ch.contains("fields")) continue;
+        for (auto& [name, value] : ch["fields"].items()) {
+            dst->fields[name] = value;
+            if (dst->managedHandle) e.Scripts().ApplyLiveField(*dst, name, value);
+        }
+        MarkChanged("Edit Script Field");
+    }
+}
+
+void EditorApp::UpdateScriptGizmos() {
+    Engine& e = Engine::Get();
+    e.GizmoLines().clear();
+    if (!e.Scripts().Ready() || !showGizmos_ || !gizmoCats_.scripts) return;
+    int gen = e.Scripts().CodeGeneration();
+    if (gen != gizmoTypesGen_) {
+        gizmoTypesGen_ = gen;
+        gizmoTypes_.clear();
+        Json t = e.Scripts().Call(Json::object({{"cmd", "gizmoTypes"}}));
+        if (t.is_array()) for (auto& n : t) gizmoTypes_.push_back(n.get<std::string>());
+    }
+    if (gizmoTypes_.empty()) return;
+    Scene& scene = e.GetScene();
+    Json items = Json::array();
+    for (GameObject* go : scene.Objects()) {
+        if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+        bool inSelection = false;
+        for (Transform* t = go->transform; t && !inSelection; t = t->Parent()) inSelection = IsSelected(t->gameObject->id);
+        for (auto& c : go->Components()) {
+            auto* sc = dynamic_cast<ScriptComponent*>(c.get());
+            if (!sc || !sc->enabled || gizmoCats_.hiddenScripts.count(sc->scriptType)) continue;
+            if (std::find(gizmoTypes_.begin(), gizmoTypes_.end(), sc->scriptType) == gizmoTypes_.end()) continue;
+            items.push_back(Json::object({{"comp", sc->id}, {"go", go->id}, {"selected", IsSelected(go->id)},
+                                          {"active", go->id == selected_}, {"inSelection", inSelection}}));
+        }
+    }
+    if (!items.empty()) e.Scripts().Call(Json::object({{"cmd", "drawGizmos"}, {"items", items}}));
+}
+
+// Editor.OnSceneGUI of the selected objects' scripts and SceneView.duringSceneGui. True when a handle or the
+// scene GUI owns the mouse (the Scene view then skips picking).
+bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builtinHot) {
+    Engine& e = Engine::Get();
+    if (!e.Scripts().Ready()) return false;
+    ImGuiIO& io = ImGui::GetIO();
+    g_scene.active = true;
+    g_scene.viewProj = sceneView_ * sceneProj_;
+    g_scene.camPos = cam_.position;
+    g_scene.camFwd = cam_.Forward();
+    g_scene.camRight = cam_.Right();
+    g_scene.camUp = cam_.Up();
+    g_scene.ortho = cam_.ortho;
+    g_scene.min = imgMin;
+    g_scene.size = ImVec2((float)w, (float)h);
+    g_scene.dl = ImGui::GetWindowDrawList();
+    g_scene.canInteract = sceneHovered_ && cameraDrag_ == 0 && !builtinHot && !io.KeyAlt;
+    g_scene.counter = 0;
+    g_scene.guiHovered = false;
+    g_scene.activeSeen = false;
+    g_scene.dl->PushClipRect(imgMin, ImVec2(imgMin.x + (float)w, imgMin.y + (float)h), true);
+
+    Json comps = Json::array();
+    for (GameObject* go : SelectedObjects())
+        for (auto& c : go->Components())
+            if (auto* sc = dynamic_cast<ScriptComponent*>(c.get()); sc && HasManagedInspector(sc->scriptType))
+                comps.push_back(Json::object({{"comp", sc->id}, {"go", go->id}, {"type", sc->scriptType}, {"fields", sc->fields}}));
+    int type = 7;   // Repaint
+    if (sceneHovered_) {
+        for (int b = 0; b < 3; ++b) if (ImGui::IsMouseClicked(b)) type = 0;
+        if (type == 7) for (int b = 0; b < 3; ++b) if (ImGui::IsMouseReleased(b)) type = 1;
+        if (type == 7 && ImGui::IsMouseDragging(0)) type = 3;
+        else if (type == 7 && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) type = 2;
+    }
+    int button = ImGui::IsMouseClicked(1) || ImGui::IsMouseReleased(1) ? 1 : ImGui::IsMouseClicked(2) || ImGui::IsMouseReleased(2) ? 2 : 0;
+    Vec3 pivot = cam_.Pivot();
+    Json cmd = Json::object({
+        {"cmd", "sceneGUI"}, {"comps", comps},
+        {"view", Json::array({cam_.position.x, cam_.position.y, cam_.position.z, g_scene.camFwd.x, g_scene.camFwd.y, g_scene.camFwd.z,
+                              pivot.x, pivot.y, pivot.z, cam_.ortho ? 1 : 0})},
+        {"event", Json::object({{"type", type}, {"mouse", Json::array({io.MousePos.x - imgMin.x, io.MousePos.y - imgMin.y})},
+                                {"delta", Json::array({io.MouseDelta.x, io.MouseDelta.y})}, {"button", button},
+                                {"shift", io.KeyShift}, {"ctrl", io.KeyCtrl}, {"alt", io.KeyAlt}})}});
+    BeginGuiPass();
+    Json r = e.Scripts().Call(cmd);
+    if (g_scene.guiOpen) SceneOp(231, nullptr, nullptr, 0, nullptr);
+    EndGuiPass();
+    g_scene.dl->PopClipRect();
+    g_scene.active = false;
+
+    if (g_scene.activeId != 0 && !g_scene.activeSeen) g_scene.activeId = 0;   // the handle is gone
+    g_scene.hotId = g_scene.nextHot;
+    g_scene.nextHot = 0;
+    g_scene.nextHotDist = 1e9f;
+    if (r.is_object()) ApplyScriptChanges(r.value("changes", Json::array()));
+    bool used = r.is_object() && r.value("used", false);
+    return used || g_scene.guiHovered || g_scene.hotId != 0 || g_scene.activeId != 0;
+}
+
+void EditorApp::DrawGizmoMenu() {
+    bool changed = false;
+    changed |= ImGui::Checkbox("Cameras", &gizmoCats_.cameras);
+    changed |= ImGui::Checkbox("Lights", &gizmoCats_.lights);
+    changed |= ImGui::Checkbox("Colliders", &gizmoCats_.colliders);
+    changed |= ImGui::Checkbox("Audio", &gizmoCats_.audio);
+    ImGui::Separator();
+    changed |= ImGui::Checkbox("Scripts", &gizmoCats_.scripts);
+    ImGui::BeginDisabled(!gizmoCats_.scripts);
+    ImGui::Indent();
+    for (auto& t : gizmoTypes_) {
+        bool on = !gizmoCats_.hiddenScripts.count(t);
+        if (ImGui::Checkbox(t.c_str(), &on)) {
+            if (on) gizmoCats_.hiddenScripts.erase(t);
+            else gizmoCats_.hiddenScripts.insert(t);
+            changed = true;
+        }
+    }
+    if (gizmoTypes_.empty()) ImGui::TextDisabled("(no script gizmos)");
+    ImGui::Unindent();
+    ImGui::EndDisabled();
+    if (changed) SaveGizmoSettings();
+}
+
+void EditorApp::LoadGizmoSettings() {
+    gizmoCats_ = {};
+    std::string text;
+    if (!ReadTextFile(projectRoot_ / "Library" / "GizmoSettings.json", text)) return;
+    Json j = Json::parse(text, nullptr, false);
+    if (!j.is_object()) return;
+    gizmoCats_.cameras = j.value("cameras", true);
+    gizmoCats_.lights = j.value("lights", true);
+    gizmoCats_.colliders = j.value("colliders", true);
+    gizmoCats_.audio = j.value("audio", true);
+    gizmoCats_.scripts = j.value("scripts", true);
+    if (j.contains("hiddenScripts") && j["hiddenScripts"].is_array())
+        for (auto& s : j["hiddenScripts"]) if (s.is_string()) gizmoCats_.hiddenScripts.insert(s.get<std::string>());
+}
+
+void EditorApp::SaveGizmoSettings() {
+    if (ephemeral_) return;
+    Json hidden = Json::array();
+    for (auto& s : gizmoCats_.hiddenScripts) hidden.push_back(s);
+    Json j = Json::object({{"cameras", gizmoCats_.cameras}, {"lights", gizmoCats_.lights}, {"colliders", gizmoCats_.colliders},
+                           {"audio", gizmoCats_.audio}, {"scripts", gizmoCats_.scripts}, {"hiddenScripts", hidden}});
+    WriteTextFile(projectRoot_ / "Library" / "GizmoSettings.json", j.dump(2));
 }
 
 // ------------------------------------------------------------------ custom inspectors

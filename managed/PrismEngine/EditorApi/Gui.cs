@@ -70,6 +70,9 @@ namespace PrismEngine
             return r;
         }
 
+        internal static int RawOp(int op, string label, string text, ReadOnlySpan<float> input, Span<float> output)
+            => Native.Api.EditorGui == null ? -1 : Raw((GuiOp)op, label, text, input, output);
+
         static int Raw(GuiOp op, string label, string text, ReadOnlySpan<float> input, Span<float> output)
         {
             byte* sbuf = stackalloc byte[1];
