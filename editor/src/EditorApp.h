@@ -106,6 +106,20 @@ private:
     void DrawScriptInspector(ScriptComponent& sc);
     void DrawAssemblyDefinitionInspector(const std::string& path);
     void DrawScriptTemplateMenu();
+    // Component operations (FR-SCN-03).
+    std::string componentClipboardType_;   // "Rigidbody" or "Script:<class>"
+    Json componentClipboard_;
+    static std::string ComponentKey(Component& c);
+    static bool SingleInstanceComponent(const std::string& type);
+    std::string ComponentDependent(GameObject& go, Component& c);   // display name of a component that needs `c`
+    void ResetComponent(Component& c);
+    void CopyComponent(Component& c);
+    void PasteComponentValues(Component& c);
+    void PasteComponentAsNew(GameObject& go);
+    ScriptComponent* AddScriptWithRequirements(GameObject& go, const std::string& type);
+    void DrawStaticFlags(GameObject& go);
+    void GroupSelection();
+    std::string settingsSection_;   // Project Settings section to open (e.g. "Tags")
     void DrawAssetInspector();
     void DrawProject();
     void DrawConsole();

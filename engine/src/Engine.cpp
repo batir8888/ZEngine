@@ -22,6 +22,7 @@ Json ProjectSettings::ToJson() const {
     j["scriptingDefines"] = scriptingDefines;
     j["reloadScriptsOnPlay"] = reloadScriptsOnPlay;
     if (!executionOrder.empty()) j["executionOrder"] = executionOrder;
+    if (!tags.empty()) j["tags"] = tags;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["fixedTimestep"] = fixedTimestep;
     Json names = Json::object();
@@ -32,6 +33,17 @@ Json ProjectSettings::ToJson() const {
     for (uint32_t m : collisionMatrix) matrix.push_back(m);
     j["collisionMatrix"] = std::move(matrix);
     return j;
+}
+
+const std::vector<std::string>& ProjectSettings::BuiltinTags() {
+    static const std::vector<std::string> t = {"Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController"};
+    return t;
+}
+
+std::vector<std::string> ProjectSettings::AllTags() const {
+    std::vector<std::string> all = BuiltinTags();
+    for (auto& t : tags) if (std::find(all.begin(), all.end(), t) == all.end()) all.push_back(t);
+    return all;
 }
 
 std::vector<std::string> ProjectSettings::ScriptingDefineList() const {
@@ -61,6 +73,8 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     if (s.scriptSolution != "sln" && s.scriptSolution != "slnx") s.scriptSolution = "auto";
     s.scriptingDefines = j.value("scriptingDefines", s.scriptingDefines);
     s.reloadScriptsOnPlay = j.value("reloadScriptsOnPlay", s.reloadScriptsOnPlay);
+    if (j.contains("tags") && j["tags"].is_array())
+        for (auto& t : j["tags"]) if (t.is_string() && !t.get<std::string>().empty()) s.tags.push_back(t.get<std::string>());
     if (j.contains("executionOrder") && j["executionOrder"].is_object())
         for (auto& [k, v] : j["executionOrder"].items()) if (v.is_number_integer()) s.executionOrder[k] = v.get<int>();
     if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
@@ -201,12 +215,19 @@ bool Engine::OpenScene(const std::string& rel) {
         return false;
     }
     if (state_ == PlayState::Edit && scripts_.Ready()) scripts_.StopEditMode(scene_);   // OnDisable/OnDestroy before the scene goes
+    bool stripEditorOnly = !IsEditor();
     if (!SceneSerializer::Load(scene_, doc)) {
         Log::Error("Scene '{}' has an unsupported format", rel);
         return false;
     }
     scene_.path = rel;
     sceneDirty_ = false;
+    if (stripEditorOnly) {
+        std::vector<ObjectId> editorOnly;
+        for (GameObject* go : scene_.Objects()) if (go->tag == "EditorOnly") editorOnly.push_back(go->id);
+        for (ObjectId id : editorOnly)   // children may already be gone with their parent
+            if (GameObject* go = scene_.Find(id)) scene_.DestroyImmediate(go);
+    }
     if (state_ == PlayState::Playing || state_ == PlayState::Paused) scripts_.Prepare(scene_);
     return true;
 }

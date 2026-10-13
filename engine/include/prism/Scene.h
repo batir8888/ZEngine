@@ -86,6 +86,17 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Static editor flags of a GameObject (FR-SCN-02).
+enum StaticFlags : int {
+    kStaticContributeGI = 1,
+    kStaticOccluder = 2,
+    kStaticBatching = 4,
+    kStaticNavigation = 8,
+    kStaticOccludee = 16,
+    kStaticReflectionProbe = 32,
+    kStaticAll = 63,
+};
+
 class GameObject {
 public:
     ObjectId id = kNullId;
@@ -93,6 +104,7 @@ public:
     std::string tag = "Untagged";
     int layer = 0;
     bool active = true;  // activeSelf
+    int staticFlags = 0; // StaticFlags bits (editor hints for baking/batching/navigation)
 
     Scene* scene = nullptr;
     Transform* transform = nullptr;
@@ -110,6 +122,8 @@ public:
     Component* AddComponent(const std::string& typeName);
     Component* AddComponent(std::unique_ptr<Component> c);
     void RemoveComponent(Component* c);  // immediate (Transform cannot be removed)
+    // Moves a component up (-1) or down (+1) in the list; the Transform always stays first.
+    bool MoveComponent(Component* c, int delta);
 
     template <class T> T* GetComponent() const {
         for (auto& c : components_) if (auto* t = dynamic_cast<T*>(c.get())) return t;

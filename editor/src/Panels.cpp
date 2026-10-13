@@ -208,6 +208,38 @@ bool EditorApp::AssetPicker(const char* label, std::string& ref, const char* ass
     return changed;
 }
 
+// Layer mask picker: "Everything", "Nothing", or one checkbox per named layer.
+bool LayerMaskField(const char* id, int& mask) {
+    const ProjectSettings& ps = Engine::Get().Settings();
+    std::string preview;
+    int named = 0, on = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (ps.layerNames[(size_t)i].empty()) continue;
+        ++named;
+        if ((mask >> i) & 1) { ++on; if (preview.size() < 40) preview += (preview.empty() ? "" : ", ") + ps.layerNames[(size_t)i]; }
+    }
+    if (mask == -1) preview = "Everything";
+    else if (mask == 0) preview = "Nothing";
+    else if (on == named) preview = "Mixed (all named)";
+    bool changed = false;
+    if (ImGui::BeginCombo(id, preview.c_str())) {
+        if (ImGui::Selectable("Nothing", mask == 0)) { mask = 0; changed = true; }
+        if (ImGui::Selectable("Everything", mask == -1)) { mask = -1; changed = true; }
+        ImGui::Separator();
+        for (int i = 0; i < 32; ++i) {
+            if (ps.layerNames[(size_t)i].empty()) continue;
+            bool bit = ((mask >> i) & 1) != 0;
+            std::string label = std::to_string(i) + ": " + ps.layerNames[(size_t)i];
+            if (ImGui::Checkbox(label.c_str(), &bit)) {
+                mask = bit ? (int)((unsigned)mask | (1u << i)) : (int)((unsigned)mask & ~(1u << i));
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    return changed;
+}
+
 // "Scripting" submenu: built-in and project script templates; the new file is selected and renamed in place.
 void EditorApp::DrawScriptTemplateMenu() {
     if (!ImGui::BeginMenu("Scripting")) return;
@@ -503,7 +535,8 @@ public:
         if (p.hidden) return;
         Label(p);
         ImGui::PushID(p.name);
-        if (ImGui::DragInt("##v", &v)) changed = true;
+        if (p.layerMask) { if (LayerMaskField("##v", v)) changed = true; }
+        else if (ImGui::DragInt("##v", &v)) changed = true;
         ImGui::PopID();
     }
     void Float(const PropInfo& p, float& v) override {
@@ -616,11 +649,15 @@ void EditorApp::AddComponentPopup(GameObject& go) {
         for (auto& n : ComponentRegistry::AddableNames()) {
             if (!ok(n)) continue;
             if (ImGui::Selectable(n.c_str())) {
-                // UI components need a RectTransform on the same object.
-                bool ui = n == "UIImage" || n == "UIText" || n == "UIButton" || n == "UIToggle" || n == "UISlider";
-                if (ui && !go.FindComponent("RectTransform")) go.AddComponent("RectTransform");
-                go.AddComponent(n);
-                MarkChanged("Add Component");
+                if (SingleInstanceComponent(n) && go.FindComponent(n)) {
+                    SetStatus("'" + go.name + "' already has a " + n + " (only one is allowed)");
+                } else {
+                    // UI components need a RectTransform on the same object.
+                    bool ui = n == "UIImage" || n == "UIText" || n == "UIButton" || n == "UIToggle" || n == "UISlider";
+                    if (ui && !go.FindComponent("RectTransform")) go.AddComponent("RectTransform");
+                    go.AddComponent(n);
+                    MarkChanged("Add Component");
+                }
                 ImGui::CloseCurrentPopup();
             }
         }
@@ -630,9 +667,15 @@ void EditorApp::AddComponentPopup(GameObject& go) {
         for (auto& n : scripts.ScriptTypes()) {
             if (!ok(n)) continue;
             if (ImGui::Selectable(n.c_str())) {
-                auto* sc = static_cast<ScriptComponent*>(go.AddComponent("Script"));
-                if (sc) sc->scriptType = n;
-                MarkChanged("Add Script");
+                bool exists = false;
+                for (auto& c : go.Components())
+                    if (auto* s = dynamic_cast<ScriptComponent*>(c.get()); s && s->scriptType == n) exists = true;
+                if (exists && scripts.DisallowsMultiple(n)) {
+                    SetStatus("'" + go.name + "' already has " + n + " ([DisallowMultipleComponent])");
+                } else {
+                    AddScriptWithRequirements(go, n);
+                    MarkChanged("Add Script");
+                }
                 ImGui::CloseCurrentPopup();
             }
         }
@@ -949,7 +992,28 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
         ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 24);
         if (ImGui::SmallButton("...")) ImGui::OpenPopup("##compmenu");
         if (ImGui::BeginPopup("##compmenu")) {
-            if (ImGui::MenuItem("Remove Component")) remove = true;
+            std::string dependent = ComponentDependent(go, c);
+            if (ImGui::MenuItem("Remove Component", nullptr, false, dependent.empty())) remove = true;
+            if (!dependent.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Can't remove: %s depends on it", dependent.c_str());
+            if (ImGui::MenuItem("Reset")) {
+                ResetComponent(c);
+                MarkChanged("Reset Component");
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Move Up", nullptr, false, true) && go.MoveComponent(&c, -1)) MarkChanged("Move Component");
+            if (ImGui::MenuItem("Move Down", nullptr, false, true) && go.MoveComponent(&c, +1)) MarkChanged("Move Component");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Copy Component")) CopyComponent(c);
+            std::string pasteType = ComponentKey(c);
+            if (ImGui::MenuItem("Paste Component Values", nullptr, false, componentClipboardType_ == pasteType)) {
+                PasteComponentValues(c);
+                MarkChanged("Paste Component Values");
+            }
+            if (ImGui::MenuItem("Paste Component As New", nullptr, false, !componentClipboardType_.empty())) {
+                PasteComponentAsNew(go);
+                MarkChanged("Paste Component");
+            }
             if (PrefabSystem::IsInstance(go) && go.prefabSource != 0) {
                 ImGui::Separator();
                 if (ImGui::MenuItem("Apply Component to Prefab")) {
@@ -1095,15 +1159,18 @@ void EditorApp::DrawGameObjectInspector(GameObject& go) {
     ImGui::SameLine();
     char buf[256];
     std::snprintf(buf, sizeof(buf), "%s", go.name.c_str());
-    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::SetNextItemWidth(-90);
     if (ImGui::InputText("##name", buf, sizeof(buf))) { go.name = buf; MarkChanged("Rename"); }
+    ImGui::SameLine();
+    DrawStaticFlags(go);
 
     BeginField("Tag");
     {
-        static const char* tags[] = {"Untagged", "MainCamera", "Player", "Enemy", "Respawn", "Finish", "EditorOnly"};
         if (ImGui::BeginCombo("##tag", go.tag.c_str())) {
-            for (const char* t : tags)
-                if (ImGui::Selectable(t, go.tag == t)) { go.tag = t; MarkChanged("Set Tag"); }
+            for (const std::string& t : Engine::Get().Settings().AllTags())
+                if (ImGui::Selectable(t.c_str(), go.tag == t)) { go.tag = t; MarkChanged("Set Tag"); }
+            ImGui::Separator();
+            if (ImGui::Selectable("Add Tag...")) { showSettings_ = true; settingsSection_ = "Tags"; }
             ImGui::EndCombo();
         }
     }

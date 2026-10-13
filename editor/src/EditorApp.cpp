@@ -1074,6 +1074,7 @@ void EditorApp::DrawMenuBar() {
     // Global shortcuts.
     if (!io.WantTextInput) {
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveCurrentScene(io.KeyShift);
+        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false) && editing && !io.WantTextInput) GroupSelection();
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) { if (io.KeyShift) DoRedo(); else DoUndo(); }
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) DoRedo();
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && SelectedObject()) DuplicateSelection();
@@ -1679,6 +1680,30 @@ void EditorApp::DrawProjectSettings() {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Reload script assemblies when entering Play mode, so static fields start fresh.\n"
                               "Turn off for faster entering of Play mode (statics then keep their values between sessions).");
+    }
+    if (!settingsSection_.empty()) ImGui::SetNextItemOpen(settingsSection_ == "Tags");
+    if (ImGui::CollapsingHeader("Tags")) {
+        settingsSection_.clear();
+        ImGui::TextDisabled("Built-in: Untagged, Respawn, Finish, EditorOnly (removed from builds), MainCamera, Player, GameController");
+        int removeAt = -1;
+        for (size_t i = 0; i < s.tags.size(); ++i) {
+            ImGui::PushID((int)i);
+            if (ImGui::SmallButton("-")) removeAt = (int)i;
+            ImGui::SameLine();
+            ImGui::TextUnformatted(s.tags[i].c_str());
+            ImGui::PopID();
+        }
+        if (removeAt >= 0) s.tags.erase(s.tags.begin() + removeAt);
+        static char newTag[64] = "";
+        ImGui::SetNextItemWidth(200);
+        bool add = ImGui::InputTextWithHint("##newtag", "New tag", newTag, sizeof(newTag), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        add |= ImGui::Button("Add Tag");
+        auto all = s.AllTags();
+        if (add && newTag[0] && std::find(all.begin(), all.end(), std::string(newTag)) == all.end()) {
+            s.tags.push_back(newTag);
+            newTag[0] = 0;
+        }
     }
     if (ImGui::CollapsingHeader("Script Execution Order")) {
         ImGui::TextDisabled("Lower values run first. Unset classes use [DefaultExecutionOrder] (or 0).");

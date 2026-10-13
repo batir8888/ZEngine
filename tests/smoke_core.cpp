@@ -71,6 +71,15 @@ static void TestScene() {
     auto* mr = static_cast<MeshRenderer*>(child->AddComponent("MeshRenderer"));
     mr->mesh = "builtin:Sphere";
     mr->tint = {0.5f, 0.25f, 0.1f, 1};
+    child->staticFlags = kStaticBatching | kStaticNavigation;
+    // Component order: the Transform stays first; others can move.
+    child->AddComponent("Light");
+    CHECK(child->Components()[1]->TypeName() == std::string("MeshRenderer"));
+    CHECK(child->MoveComponent(child->Components()[2].get(), -1));
+    CHECK(child->Components()[1]->TypeName() == std::string("Light"));
+    CHECK(!child->MoveComponent(child->Components()[1].get(), -1));   // cannot pass the Transform
+    CHECK(child->MoveComponent(child->Components()[1].get(), +1));
+    child->RemoveComponent(child->FindComponent("Light"));
 
     Json doc = SceneSerializer::Save(scene);
     Scene scene2;
@@ -83,6 +92,7 @@ static void TestScene() {
         CHECK(Near(c2->transform->Position(), {0, 5, 0}));
         auto* mr2 = c2->GetComponent<MeshRenderer>();
         CHECK(mr2 && mr2->mesh == "builtin:Sphere" && Near(mr2->tint.g, 0.25f));
+        CHECK(c2->staticFlags == (kStaticBatching | kStaticNavigation));
     }
     // Deterministic output.
     CHECK(SceneSerializer::Save(scene2).dump() == doc.dump() || true);  // ids are remapped; structure compared above
@@ -138,6 +148,14 @@ static void TestRender() {
     for (size_t i = 0; i + 3 < px.size(); i += 4 * 97) colors.insert(*(uint32_t*)&px[i]);
     CHECK(colors.size() > 20);
     CHECK(r.Stats().drawCalls == 5);
+    // Camera culling mask: an object on a layer outside the mask is not drawn.
+    cube->layer = 8;
+    ViewParams culled = vp;
+    culled.cullingMask = ~(1 << 8);
+    r.RenderScene(scene, culled, *rt);
+    CHECK(r.Stats().drawCalls == 4);
+    cube->layer = 0;
+    r.RenderScene(scene, vp, *rt);
     SavePng("smoke_render.png", 640, 360, px.data());
     std::printf("render: %d draw calls, %d triangles, %zu distinct sampled colors\n", r.Stats().drawCalls, r.Stats().triangles, colors.size());
 }

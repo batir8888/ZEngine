@@ -156,6 +156,18 @@ void GameObject::RemoveComponent(Component* c) {
     }
 }
 
+bool GameObject::MoveComponent(Component* c, int delta) {
+    for (size_t i = 0; i < components_.size(); ++i) {
+        if (components_[i].get() != c) continue;
+        long j = (long)i + delta;
+        if (c == transform || j < 1 || j >= (long)components_.size()) return false;   // index 0 is the Transform
+        std::swap(components_[i], components_[(size_t)j]);
+        scene->BumpStructure();
+        return true;
+    }
+    return false;
+}
+
 Component* GameObject::FindComponent(std::string_view typeName) const {
     for (auto& c : components_) if (typeName == c->TypeName()) return c.get();
     return nullptr;

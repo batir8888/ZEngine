@@ -58,6 +58,7 @@ void RenderFrame(Renderer& r, Scene& scene, RenderTarget& rt) {
         if (auto* pp = cam->gameObject->GetComponent<PostProcess>(); pp && pp->enabled) vp.post = pp->ToSettings();
         vp.clearColor = cam->background;
         vp.useSkybox = cam->useSkybox;
+        vp.cullingMask = cam->cullingMask;
     } else {
         vp.view = Mat4::LookAtLH({0, 2, -6}, {0, 0, 0}, {0, 1, 0});
         vp.proj = Mat4::PerspectiveFovLH(60 * kDeg2Rad, (float)rt.width / (float)std::max(rt.height, 1), 0.1f, 500.0f);

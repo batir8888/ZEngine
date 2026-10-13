@@ -43,7 +43,12 @@ void ScriptSystem::RefreshTypes() {
     typeInfo_.clear();
     Json info = Call(Json::object({{"cmd", "typeInfo"}}));
     if (info.is_array())
-        for (auto& t : info) typeInfo_[t.value("name", std::string())] = {t.value("order", 0), t.value("executeAlways", false)};
+        for (auto& t : info) {
+            TypeInfo ti{t.value("order", 0), t.value("executeAlways", false), t.value("disallowMultiple", false), {}};
+            if (t.contains("requires") && t["requires"].is_array())
+                for (auto& r : t["requires"]) if (r.is_string()) ti.required.push_back(r.get<std::string>());
+            typeInfo_[t.value("name", std::string())] = std::move(ti);
+        }
 }
 
 Json ScriptSystem::Call(const Json& command) {
@@ -58,6 +63,17 @@ Json ScriptSystem::Call(const Json& command) {
     buf.resize((size_t)std::clamp(n, 0, (int)buf.size()));
     Json j = Json::parse(buf, nullptr, false);
     return j.is_discarded() ? Json() : j;
+}
+
+bool ScriptSystem::DisallowsMultiple(const std::string& type) const {
+    auto it = typeInfo_.find(type);
+    return it != typeInfo_.end() && it->second.disallowMultiple;
+}
+
+const std::vector<std::string>& ScriptSystem::RequiredComponents(const std::string& type) const {
+    static const std::vector<std::string> none;
+    auto it = typeInfo_.find(type);
+    return it != typeInfo_.end() ? it->second.required : none;
 }
 
 bool ScriptSystem::ExecutesAlways(const std::string& type) const {
