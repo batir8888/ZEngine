@@ -1466,10 +1466,12 @@ void EditorApp::RenderViews() {
             vp.clearColor = {0.1f, 0.1f, 0.1f, 1};
             vp.useSkybox = false;
         }
+        renderer_.SetFrameCapture(frameDebugEnabled_, frameDebugSelected_);   // Frame Debugger records the Game view
         renderer_.RenderScene(scene, vp, *gameRT_);
         UIDrawData ui;
         e.UI().Build(scene, gameRT_->width, gameRT_->height, ui);
         renderer_.DrawUI(ui, *gameRT_);
+        renderer_.SetFrameCapture(false);
     }
 
     if (showScene_ && sceneRT_ && !GameMaximized() && !safeMode_) {

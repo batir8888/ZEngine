@@ -550,6 +550,8 @@ void EditorApp::MainLoop() {
             if (showBuild_) DrawBuildWindow();
             if (showShortcuts_) DrawShortcutsWindow();
             if (showPhysicsDebugger_) DrawPhysicsDebugger();
+            if (showFrameDebugger_) DrawFrameDebugger();
+            else if (frameDebugEnabled_) frameDebugEnabled_ = false;
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
             if (showImportPackage_) DrawImportPackage();
@@ -723,6 +725,8 @@ void EditorApp::RunAutomation(int frame) {
                     }
                 }
             }
+            else if (c == "frame-debug") { showFrameDebugger_ = true; frameDebugEnabled_ = true; frameDebugSelected_ = -1; showGame_ = true; pendingFocusWindow_ = "Game"; }
+            else if (c.rfind("frame-event:", 0) == 0) frameDebugSelected_ = std::atoi(c.c_str() + 12);
             else if (c == "physics-debug") { showPhysicsDebugger_ = true; physDebug_.colliders = physDebug_.contacts = true; }
             else if (c.rfind("draw-mode:", 0) == 0) drawMode_ = std::atoi(c.c_str() + 10);
             else if (c == "tool-transform") tool_ = Tool::Transform;
@@ -1344,6 +1348,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Profiler", ShortcutText("Window/Profiler"), &showProfiler_);
         ImGui::MenuItem("Background Tasks", nullptr, &showTasks_);
         ImGui::MenuItem("Physics Debugger", nullptr, &showPhysicsDebugger_);
+        ImGui::MenuItem("Frame Debugger", nullptr, &showFrameDebugger_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();

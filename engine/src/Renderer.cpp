@@ -506,6 +506,7 @@ bool Renderer::Init(HWND hwnd, int width, int height) {
         DXGI_ADAPTER_DESC desc{};
         a->GetDesc(&desc);
         Log::Info("GPU: {}", Narrow(desc.Description));
+        context_.As(&annotation_);   // event markers for PIX / RenderDoc captures
 
         if (hwnd) {
             ComPtr<IDXGIFactory2> factory;
@@ -1156,15 +1157,29 @@ void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
             if (ID3D11ShaderResourceView* t = TextureView(*b.texture)) srv = t;
         }
         context_->PSSetShaderResources(0, 1, &srv);
+        if (!RecordEvent({"UI", b.texture ? b.texture->name : "untextured", "UI quads", "", "UI", "Alpha blend", "Off", "No cull",
+                          (int)(b.count / 3), (int)b.count}))
+            continue;
         context_->Draw(b.count, b.first);
         ++stats_.drawCalls;
     }
+    if (capturing_) frameEvents_ = recording_;
     ID3D11ShaderResourceView* none = nullptr;
     context_->PSSetShaderResources(0, 1, &none);
     context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
 }
 
 // ------------------------------ shadows ------------------------------------
+bool Renderer::RecordEvent(FrameEvent ev) {
+    if (!capturing_) return true;
+    int index = (int)recording_.size();
+    recording_.push_back(std::move(ev));
+    return captureLimit_ < 0 || index <= captureLimit_;
+}
+
+void Renderer::Marker(const wchar_t* name) { if (annotation_) annotation_->BeginEvent(name); }
+void Renderer::EndMarker() { if (annotation_) annotation_->EndEvent(); }
+
 void Renderer::RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outVP) {
     Vec3 up = std::fabs(lightDir.y) > 0.98f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
     Vec3 eye = center - lightDir * (radius * 2.0f);
@@ -1209,6 +1224,9 @@ void Renderer::RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& c
         if (!g) continue;
         // Alpha-blended objects do not cast shadows.
         if (auto mat = db.LoadMaterial(mr ? mr->material : sm ? sm->material : tr->material); mat && mat->blendMode == 2) continue;
+        if (!RecordEvent({"Shadows", go->name, mesh->name, "", "Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias",
+                          (int)(mesh->indices.size() / 3), (int)mesh->vertices.size()}))
+            continue;
         ObjectCB o{};
         if (sm) {
             if (!g->skinVb || !UploadBones(scene, *sm, *mesh)) continue;
@@ -1314,6 +1332,8 @@ void Renderer::ComputeLods(Scene& scene, const ViewParams& vp) {
 void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt) {
     PRISM_PROFILE("Render.Scene");
     stats_ = {};
+    capturing_ = capture_;
+    if (capturing_) recording_.clear();
     hidden_ = vp.hidden;
     cullingMask_ = vp.cullingMask;
     AssetDatabase& db = AssetDatabase::Get();
@@ -1359,11 +1379,15 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         float r = std::max(Length(sceneBounds.Extents()), 1.0f);
         ID3D11ShaderResourceView* nullSrv[2] = {nullptr, nullptr};
         context_->PSSetShaderResources(0, 2, nullSrv);
+        Marker(L"Shadows");
         RenderShadowMap(scene, Normalize(lights[0].dir), sceneBounds.Center(), r, lightVP);
+        EndMarker();
     }
 
     // ---- main pass ----------------------------------------------------------
-    const bool post = vp.post.enabled && EnsurePostTarget(hdr_, rt.width, rt.height);
+    // A frame debugger stop before the post-processing event renders straight into the target.
+    const bool stopBeforePost = capturing_ && captureLimit_ >= 0 && lastPostEvent_ >= 0 && captureLimit_ < lastPostEvent_;
+    const bool post = vp.post.enabled && !stopBeforePost && EnsurePostTarget(hdr_, rt.width, rt.height);
     ID3D11RenderTargetView* rtv = post ? hdr_.rtv.Get() : rt.rtv.Get();
     context_->OMSetRenderTargets(1, &rtv, rt.dsv.Get());
     D3D11_VIEWPORT viewport{0, 0, (float)rt.width, (float)rt.height, 0, 1};
@@ -1428,7 +1452,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     context_->PSSetSamplers(0, 2, sams);
 
     // Sky.
-    if (vp.useSkybox) {
+    if (vp.useSkybox && RecordEvent({"Sky", "Skybox", "fullscreen triangle", "", skySrv ? "Sky (panorama)" : "Sky (gradient)", "Opaque", "Off", "No cull", 1, 3})) {
         context_->IASetInputLayout(nullptr);
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context_->VSSetShader(vsSky_.Get(), nullptr, 0);
@@ -1522,8 +1546,19 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     std::stable_sort(transparent.begin(), transparent.end(), [](const Item& x, const Item& y) { return x.dist > y.dist; });
 
     ID3D11RasterizerState* forcedRs = nullptr;
+    const char* currentPass = "Opaque";
     auto drawItem = [&](const Item& it) {
         const Material& mat = *it.mat;
+        {
+            static const char* kBlendNames[] = {"Opaque", "Cutout (alpha test)", "Alpha blend"};
+            FrameEvent ev{currentPass, it.go->name, it.mesh->name, mat.name, mat.shader + (it.skinned ? " (skinned)" : ""),
+                          drawMode == (int)DrawMode::Overdraw ? "Additive" : kBlendNames[std::clamp(mat.blendMode, 0, 2)],
+                          mat.blendMode == 2 || drawMode == (int)DrawMode::Overdraw ? "Test, no write" : "Less, write",
+                          forcedRs ? "Forced (debug mode)" : drawMode == (int)DrawMode::Wireframe ? "Wireframe" : mat.doubleSided ? "No cull" : "Back-face cull",
+                          (int)(it.mesh->indices.size() / 3), (int)it.mesh->vertices.size()};
+            if (it.fade < 0.999f) ev.raster += ", LOD dither";
+            if (!RecordEvent(std::move(ev))) return;
+        }
         ObjectCB o{};
         if (it.skinned) {
             if (!UploadBones(scene, *it.skinned, *it.mesh)) return;
@@ -1604,16 +1639,22 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
         context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
     } else {
+        Marker(L"Opaque");
         for (const Item& it : opaque) drawItem(it);
+        EndMarker();
         if (!transparent.empty()) {
+            Marker(L"Transparent");
+            currentPass = "Transparent";
             context_->OMSetBlendState(bsAlpha_.Get(), bf, 0xFFFFFFFF);
             context_->OMSetDepthStencilState(dsLines_.Get(), 0);   // depth test, no depth write
             for (const Item& it : transparent) drawItem(it);
             context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
             context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
+            EndMarker();
         }
     }
     if (drawMode == (int)DrawMode::ShadedWireframe) {
+        currentPass = "Wireframe overlay";
         f.debugParams[0] = 9.0f;   // dark edges over the shaded result
         UpdateCB(cbFrame_.Get(), &f, sizeof(f));
         forcedRs = rsWireOverlay_.Get();
@@ -1711,9 +1752,12 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     bool point = sb.point || (sb.tex && sb.tex->filterMode == 0);
                     ID3D11SamplerState* bs = point ? samPoint_.Get() : samUi_.Get();
                     context_->PSSetSamplers(2, 1, &bs);
-                    context_->Draw((UINT)sb.count, first);
+                    if (RecordEvent({"Sprites", sb.tex ? sb.tex->name : "untextured", "sprite quads", "", "Particle/Sprite", "Alpha blend",
+                                     "Test, no write", "No cull", (int)(sb.count / 3), (int)sb.count})) {
+                        context_->Draw((UINT)sb.count, first);
+                        ++stats_.drawCalls;
+                    }
                     first += (UINT)sb.count;
-                    ++stats_.drawCalls;
                 }
             }
             context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
@@ -1778,8 +1822,11 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     if (GpuTexture* gt = EnsureTexture(*tex)) srv = gt->srv.Get();
             }
             context_->PSSetShaderResources(0, 1, &srv);
-            context_->Draw((UINT)verts.size(), 0);
-            ++stats_.drawCalls;
+            if (RecordEvent({"Particles", sys->gameObject->name, "billboards", sys->texture.empty() ? "Soft (builtin)" : sys->texture, "Particle",
+                             sys->blend == 1 ? "Additive" : "Alpha blend", "Test, no write", "No cull", (int)(verts.size() / 3), (int)verts.size()})) {
+                context_->Draw((UINT)verts.size(), 0);
+                ++stats_.drawCalls;
+            }
         }
         context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
         context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
@@ -1794,11 +1841,36 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     ID3D11ShaderResourceView* nullSrv[4] = {nullptr, nullptr, nullptr, nullptr};
     context_->PSSetShaderResources(0, 4, nullSrv);
 
+    if (linesDepth_.size() + linesOverlay_.size() > 0 &&
+        !RecordEvent({"Lines", "Gizmos and debug lines", "line list", "", "Line", "Alpha blend", "Test / off", "No cull", 0,
+                      (int)(linesDepth_.size() + linesOverlay_.size())})) {
+        linesDepth_.clear();
+        linesOverlay_.clear();
+    }
+    Marker(L"Lines");
     FlushLines(vp);
+    EndMarker();
 
-    if (post) RunPostProcess(vp.post, rt, vp);
+    if (post || (vp.post.enabled && stopBeforePost)) {
+        std::string effects = "tonemap";
+        if (vp.post.bloom) effects += ", bloom";
+        if (vp.post.ssao) effects += ", AO";
+        if (vp.post.dof) effects += ", depth of field";
+        if (vp.post.motionBlur) effects += ", motion blur";
+        int index = capturing_ ? (int)recording_.size() : -1;
+        bool keep = RecordEvent({"PostProcess", effects, "fullscreen passes", "", "Post (HDR)", "Opaque", "Off", "No cull", 0, 3});
+        if (capturing_) lastPostEvent_ = index;
+        if (post && keep) {
+            Marker(L"PostProcess");
+            RunPostProcess(vp.post, rt, vp);
+            EndMarker();
+        }
+    } else if (capturing_) {
+        lastPostEvent_ = -1;
+    }
     rt.prevViewProj = viewProj;
     rt.hasPrev = true;
+    if (capturing_) frameEvents_ = recording_;
 }
 
 bool Renderer::EnsurePostTarget(PostTarget& t, int w, int h) {

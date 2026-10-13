@@ -1,7 +1,7 @@
 // Prism Engine — Direct3D 11 forward renderer.
 #pragma once
 
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
@@ -56,6 +56,13 @@ struct RendererStats {
     int culled = 0;    // outside the camera frustum
 };
 
+// One recorded draw (or pass) of a captured frame (frame debugger, FR-GFX-13).
+struct FrameEvent {
+    std::string pass, name, mesh, material, shader;
+    std::string blend, depth, raster;
+    int triangles = 0, vertices = 0;
+};
+
 class Renderer {
 public:
     Renderer();
@@ -86,6 +93,9 @@ public:
 
     // Draws UI geometry (pixel coordinates) on top of `target`.
     void DrawUI(const UIDrawData& data, RenderTarget& target);
+    // Frame debugger: while on, the next RenderScene (+ DrawUI) of a view is recorded.
+    void SetFrameCapture(bool on, int limit = -1) { capture_ = on; captureLimit_ = limit; }
+    const std::vector<FrameEvent>& FrameEvents() const { return frameEvents_; }
 
     // --- debug drawing (world space, cleared after each RenderScene) -----
     void DrawLine(const Vec3& a, const Vec3& b, const Color& c, bool depthTest = true);
@@ -113,6 +123,14 @@ private:
     GpuMesh* EnsureMesh(Mesh& mesh);
     GpuTexture* EnsureTexture(Texture& tex);
     void UpdateCB(ID3D11Buffer* cb, const void* data, size_t size);
+    // Frame capture: records the events of the views rendered while it is on; drawing stops after event `limit` (>= 0).
+    bool RecordEvent(FrameEvent ev);
+    void Marker(const wchar_t* name);   // PIX/RenderDoc event markers
+    void EndMarker();
+    ComPtr<ID3DUserDefinedAnnotation> annotation_;
+    bool capture_ = false, capturing_ = false;
+    int captureLimit_ = -1, lastPostEvent_ = -1;
+    std::vector<FrameEvent> frameEvents_, recording_;
     ID3D11SamplerState* SamplerFor(const Texture& tex);   // per import settings (filter, wrap, anisotropy), cached
     bool IsHidden(const GameObject* go) const {
         return (hidden_ && hidden_->count(go->id) != 0) || ((cullingMask_ >> (go->layer & 31)) & 1) == 0 || lodHidden_.count(go->id) != 0;
