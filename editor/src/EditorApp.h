@@ -417,6 +417,15 @@ private:
     bool showFrameDebugger_ = false, frameDebugEnabled_ = false;
     int frameDebugSelected_ = -1;   // last event drawn (-1 = whole frame)
     void DrawFrameDebugger();
+    // Memory profiler (MemoryProfiler.cpp).
+    bool showMemoryProfiler_ = false;
+    std::vector<std::string> memSnapshots_;
+    std::string memSelected_, memCompare_, memItem_, memFilter_;
+    Json memSnapA_, memSnapB_, memLive_ = Json::object();
+    double memLiveTime_ = -1;
+    fs::path MemoryCaptureDir() const;
+    void CaptureMemorySnapshot();
+    void DrawMemoryProfiler();
     SnapSettings snap_;
     bool snapMenuRequest_ = false;
     // Custom tools ([EditorTool] classes).

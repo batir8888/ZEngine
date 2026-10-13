@@ -79,6 +79,7 @@ public:
 
     // --- targets -------------------------------------------------------
     std::shared_ptr<RenderTarget> CreateRenderTarget(int width, int height);
+    std::vector<std::weak_ptr<RenderTarget>> targets_;
     void ResizeRenderTarget(RenderTarget& rt, int width, int height);
     bool ReadbackRGBA(RenderTarget& rt, std::vector<uint8_t>& rgba);
 
@@ -96,6 +97,8 @@ public:
     // Frame debugger: while on, the next RenderScene (+ DrawUI) of a view is recorded.
     void SetFrameCapture(bool on, int limit = -1) { capture_ = on; captureLimit_ = limit; }
     const std::vector<FrameEvent>& FrameEvents() const { return frameEvents_; }
+    // Render targets and internal buffers (memory profiler).
+    void MemoryItems(std::vector<MemoryItem>& out);
 
     // --- debug drawing (world space, cleared after each RenderScene) -----
     void DrawLine(const Vec3& a, const Vec3& b, const Color& c, bool depthTest = true);
