@@ -1360,17 +1360,7 @@ void EditorApp::DrawAssetInspector() {
             break;
         }
         case AssetType::Model: {
-            if (auto m = db.LoadModel(ref)) {
-                size_t tris = 0;
-                for (auto& mesh : m->meshes)
-                    for (auto& p : mesh.primitives) if (p.mesh) tris += p.mesh->indices.size() / 3;
-                ImGui::Text("%zu nodes, %zu meshes, %zu triangles", m->nodes.size(), m->meshes.size(), tris);
-                ImGui::Text("%zu materials, %zu textures, %zu skins, %zu animations", m->materials.size(), m->textures.size(), m->skins.size(), m->clips.size());
-                for (auto& c : m->clips) ImGui::BulletText("%s (%.2f s)", c->name.c_str(), c->length);
-                if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
-            } else {
-                ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "The model could not be imported (see Console).");
-            }
+            DrawModelImportInspector(*rec, ref);
             break;
         }
         case AssetType::Mesh:
@@ -1378,6 +1368,140 @@ void EditorApp::DrawAssetInspector() {
             break;
         default: break;
     }
+}
+
+// Model import settings (FR-AST-05): edited on a copy, written to the .meta on Apply (reimport).
+void EditorApp::DrawModelImportInspector(const AssetRecord& rec, const std::string& ref) {
+    auto& db = AssetDatabase::Get();
+    if (modelSettingsPath_ != rec.path) {
+        modelSettingsPath_ = rec.path;
+        modelSettings_ = modelSettingsApplied_ = db.GetModelImportSettings(rec.path);
+        modelClipNames_.clear();
+        // Clip names as they are in the file (an import without renames/exclusions).
+        ModelImportSettings plain = modelSettingsApplied_;
+        if (auto m = db.LoadModel(ref)) {
+            for (size_t i = 0; i < m->clips.size(); ++i) {
+                std::string name;
+                if (m->clips[i]) name = m->clips[i]->name;
+                for (auto& c : plain.clips) if (!c.rename.empty() && c.rename == name) name = c.name;
+                if (name.empty() && i < plain.clips.size()) name = plain.clips[i].name;
+                modelClipNames_.push_back(name);
+            }
+        }
+    }
+    ModelImportSettings& s = modelSettings_;
+    auto model = db.LoadModel(ref);
+    if (!model) {
+        ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "The model could not be imported (see Console).");
+        return;
+    }
+    size_t tris = 0, verts = 0;
+    for (auto& mesh : model->meshes)
+        for (auto& p : mesh.primitives) if (p.mesh) { tris += p.mesh->indices.size() / 3; verts += p.mesh->vertices.size(); }
+    ImGui::Text("%zu nodes, %zu meshes, %zu vertices, %zu triangles", model->nodes.size(), model->meshes.size(), verts, tris);
+    ImGui::Text("%zu materials, %zu textures, %zu skins", model->materials.size(), model->textures.size(), model->skins.size());
+
+    if (ImGui::BeginTabBar("##modeltabs")) {
+        if (ImGui::BeginTabItem("Model")) {
+            BeginField("Scale Factor");
+            ImGui::DragFloat("##mscale", &s.scale, 0.01f, 0.0001f, 10000.0f, "%.4g");
+            BeginField("Normals");
+            const char* nrm[] = {"Import", "Calculate"};
+            ImGui::Combo("##mnormals", &s.normals, nrm, 2);
+            if (s.normals == 1) {
+                BeginField("Smoothing Angle");
+                ImGui::SliderFloat("##msmooth", &s.smoothingAngle, 0.0f, 180.0f, "%.0f deg");
+            }
+            BeginField("Weld Vertices");
+            ImGui::Checkbox("##mweld", &s.weldVertices);
+            BeginField("Generate Colliders");
+            ImGui::Checkbox("##mcoll", &s.generateColliders);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Rig")) {
+            BeginField("Animation Type");
+            const char* rigs[] = {"None", "Generic"};
+            ImGui::Combo("##mrig", &s.rig, rigs, 2);
+            if (s.rig == 0) ImGui::TextDisabled("Skinning is removed: skinned meshes import as rigid meshes.");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Animation")) {
+            BeginField("Import Animation");
+            ImGui::Checkbox("##manim", &s.importAnimation);
+            ImGui::BeginDisabled(!s.importAnimation);
+            if (modelClipNames_.empty()) ImGui::TextDisabled("The file has no animations.");
+            for (size_t i = 0; i < modelClipNames_.size(); ++i) {
+                const std::string& name = modelClipNames_[i];
+                ModelImportSettings::Clip* c = nullptr;
+                for (auto& x : s.clips) if (x.name == name) c = &x;
+                ModelImportSettings::Clip tmp{name, "", true, true};
+                if (!c) {
+                    if (auto clip = i < model->clips.size() ? model->clips[i] : nullptr) tmp.loop = clip->loop;
+                }
+                ModelImportSettings::Clip& e = c ? *c : tmp;
+                ImGui::PushID((int)i);
+                bool changed = ImGui::Checkbox("##imp", &e.import);
+                ImGui::SameLine();
+                std::string label = name + (e.rename.empty() ? "" : "  ->  " + e.rename);
+                ImGui::TextUnformatted(label.c_str());
+                ImGui::Indent();
+                BeginField("Name");
+                changed |= InputString("##rename", e.rename);
+                BeginField("Loop Time");
+                changed |= ImGui::Checkbox("##loop", &e.loop);
+                ImGui::Unindent();
+                if (changed && !c) s.clips.push_back(e);
+                ImGui::PopID();
+            }
+            ImGui::EndDisabled();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Materials")) {
+            BeginField("Material Creation");
+            const char* mats[] = {"Import (embedded)", "None (default material)"};
+            ImGui::Combo("##mmats", &s.materials, mats, 2);
+            if (s.materials == 0) {
+                ImGui::SeparatorText("Remapped Materials");
+                for (auto& mat : model->materials) {
+                    if (!mat) continue;
+                    // Show the original name: a remapped slot already holds the external material.
+                    std::string original = mat->name;
+                    for (auto& [k, v] : s.remap) if (db.LoadMaterial(v) == mat) original = k;
+                    ImGui::PushID(original.c_str());
+                    std::string cur = s.remap.count(original) ? s.remap[original] : std::string();
+                    std::string label = original.empty() ? std::string("(unnamed)") : original;
+                    if (AssetPicker(label.c_str(), cur, "Material")) {
+                        if (cur.empty()) s.remap.erase(original);
+                        else s.remap[original] = cur;
+                    }
+                    ImGui::PopID();
+                }
+                if (ImGui::Button("Extract Materials...")) {
+                    int n = db.ExtractModelMaterials(rec.path);
+                    modelSettings_ = modelSettingsApplied_ = db.GetModelImportSettings(rec.path);
+                    SetStatus(std::to_string(n) + " material(s) extracted next to " + rec.path);
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("writes .mat files and remaps to them");
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::Spacing();
+    bool dirty = !(s == modelSettingsApplied_);
+    ImGui::BeginDisabled(!dirty);
+    if (ImGui::Button("Revert")) s = modelSettingsApplied_;
+    ImGui::SameLine();
+    if (ImGui::Button("Apply")) {
+        if (db.SetModelImportSettings(rec.path, s)) {
+            modelSettingsApplied_ = s;
+            SetStatus("Reimported " + rec.path);
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec.path, nullptr);
 }
 
 void EditorApp::DrawInspector() {

@@ -203,6 +203,55 @@ int main(int argc, char** argv) {
         r.Shutdown();
     }
 
+    // ---- import settings (FR-AST-05) -----------------------------------------------------------------
+    {
+        const std::string path = "Assets/strip.gltf";
+        AABB b1 = db.LoadMesh(ref + "#m0.0")->bounds;
+        Vec3 nodeT = db.LoadModel(ref)->nodes[1].translation;
+        ModelImportSettings s;
+        s.scale = 2.0f;
+        s.normals = 1;
+        s.smoothingAngle = 30.0f;
+        s.clips.push_back({db.LoadAnimationClip(ref + "#anim0")->name, "Bend", true, false});
+        CHECK(db.SetModelImportSettings(path, s));
+        CHECK(db.GetModelImportSettings(path) == s);   // round trip through the .meta
+        auto m2 = db.LoadMesh(ref + "#m0.0");
+        CHECK(m2 && Near(m2->bounds.max.y, b1.max.y * 2.0f) && Near(m2->bounds.min.x, b1.min.x * 2.0f) && m2->IsSkinned());
+        CHECK(Near(Length(db.LoadModel(ref)->nodes[1].translation), Length(nodeT) * 2.0f));
+        bool unit = true;
+        for (auto& v : m2->vertices) unit = unit && Near(Length(v.normal), 1.0f, 1e-3f);
+        CHECK(unit);
+        auto c2 = db.LoadAnimationClip(ref + "#anim0");
+        CHECK(c2 && c2->name == "Bend" && !c2->loop);
+
+        // No rig, no animation, no materials, colliders.
+        s = {};
+        s.rig = 0;
+        s.importAnimation = false;
+        s.materials = 1;
+        s.generateColliders = true;
+        CHECK(db.SetModelImportSettings(path, s));
+        CHECK(!db.LoadMesh(ref + "#m0.0")->IsSkinned());
+        CHECK(db.LoadAnimationClip(ref + "#anim0") == nullptr);
+        CHECK(db.LoadMaterial(ref + "#mat0") && db.LoadMaterial(ref + "#mat0")->name == "Default");
+        Scene s2;
+        GameObject* r2 = InstantiateModel(s2, ref, nullptr);
+        GameObject* body2 = nullptr;
+        for (GameObject* g : s2.Objects()) if (g->name == "Body") body2 = g;
+        CHECK(r2 && !r2->GetComponent<Animator>());
+        CHECK(body2 && body2->GetComponent<MeshRenderer>() && body2->GetComponent<MeshCollider>() && !body2->GetComponent<SkinnedMeshRenderer>());
+
+        // Extracted materials: .mat files next to the model, remapped.
+        CHECK(db.SetModelImportSettings(path, ModelImportSettings{}));
+        CHECK(db.ExtractModelMaterials(path) == 1);
+        ModelImportSettings ex = db.GetModelImportSettings(path);
+        CHECK(ex.remap.size() == 1);
+        std::string extPath = ex.remap.empty() ? std::string() : db.PathFromRef(ex.remap.begin()->second);
+        CHECK(extPath.rfind("Assets/strip Materials/", 0) == 0 && fs::exists(db.AbsolutePath(extPath)));
+        auto extMat = db.LoadMaterial(ref + "#mat0");
+        CHECK(extMat && extMat == db.LoadMaterial(ex.remap.begin()->second) && extMat->doubleSided);
+    }
+
     fs::remove_all(project, ec);
     if (g_failures == 0) std::printf("model smoke test: OK\n");
     else std::printf("model smoke test: %d failure(s)\n", g_failures);

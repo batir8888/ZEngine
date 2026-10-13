@@ -11,6 +11,7 @@ class AnimatorController;
 struct AudioImportSettings;
 struct AudioMixerAsset;
 struct ModelData;
+struct ModelImportSettings;
 
 struct Vertex {
     Vec3 position;
@@ -144,6 +145,12 @@ public:
     AudioMixerAsset LoadMixer(const std::string& ref) const;
     bool SaveMixer(const std::string& ref, const AudioMixerAsset& mixer);
     std::string CreateMixerAsset(const std::string& folder, const std::string& name);
+
+    // Model import settings (.meta "importer"); setting them reimports the model and its sub-assets.
+    ModelImportSettings GetModelImportSettings(std::string_view projectRelativePath) const;
+    bool SetModelImportSettings(std::string_view projectRelativePath, const ModelImportSettings& settings);
+    int ExtractModelMaterials(std::string_view projectRelativePath);   // returns the number of .mat files written
+    void InvalidateAsset(const std::string& guid);
 
     // Texture import settings (defaults when the .meta has none). Setting them rewrites the .meta and reimports.
     TextureImportSettings GetTextureImportSettings(std::string_view projectRelativePath) const;

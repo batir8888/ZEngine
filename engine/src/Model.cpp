@@ -523,9 +523,158 @@ std::shared_ptr<ModelData> LoadGltf(const fs::path& file, const std::string& mod
     return model;
 }
 
+// ---- import settings (FR-AST-05) ---------------------------------------------------------
+Json ModelImportSettings::ToJson() const {
+    Json clipsJ = Json::array();
+    for (auto& c : clips) clipsJ.push_back(Json::object({{"name", c.name}, {"rename", c.rename}, {"import", c.import}, {"loop", c.loop}}));
+    Json remapJ = Json::object();
+    for (auto& [k, v] : remap) remapJ[k] = v;
+    return Json::object({{"type", "model"}, {"scale", scale}, {"normals", normals}, {"smoothingAngle", smoothingAngle},
+                         {"weldVertices", weldVertices}, {"generateColliders", generateColliders}, {"rig", rig},
+                         {"importAnimation", importAnimation}, {"clips", clipsJ}, {"materials", materials}, {"remap", remapJ}});
+}
+
+ModelImportSettings ModelImportSettings::FromJson(const Json& j) {
+    ModelImportSettings s;
+    if (!j.is_object()) return s;
+    s.scale = std::clamp(j.value("scale", 1.0f), 1e-4f, 1e4f);
+    s.normals = std::clamp(j.value("normals", 0), 0, 1);
+    s.smoothingAngle = std::clamp(j.value("smoothingAngle", 60.0f), 0.0f, 180.0f);
+    s.weldVertices = j.value("weldVertices", false);
+    s.generateColliders = j.value("generateColliders", false);
+    s.rig = std::clamp(j.value("rig", 1), 0, 1);
+    s.importAnimation = j.value("importAnimation", true);
+    if (j.contains("clips") && j["clips"].is_array())
+        for (auto& c : j["clips"])
+            if (c.is_object())
+                s.clips.push_back({c.value("name", std::string()), c.value("rename", std::string()), c.value("import", true), c.value("loop", true)});
+    s.materials = std::clamp(j.value("materials", 0), 0, 1);
+    if (j.contains("remap") && j["remap"].is_object())
+        for (auto& [k, v] : j["remap"].items()) if (v.is_string() && !v.get<std::string>().empty()) s.remap[k] = v.get<std::string>();
+    return s;
+}
+
+namespace {
+
+struct VertexKey {
+    int64_t p[3];
+    bool operator==(const VertexKey& o) const { return p[0] == o.p[0] && p[1] == o.p[1] && p[2] == o.p[2]; }
+};
+struct VertexKeyHash {
+    size_t operator()(const VertexKey& k) const { return (size_t)(k.p[0] * 73856093 ^ k.p[1] * 19349663 ^ k.p[2] * 83492791); }
+};
+VertexKey KeyOf(const Vec3& v) { return {{std::llround(v.x * 1e4), std::llround(v.y * 1e4), std::llround(v.z * 1e4)}}; }
+
+// Merges vertices with identical position, normal, uv and skinning.
+void Weld(Mesh& m) {
+    std::vector<Vertex> verts;
+    std::vector<SkinWeight> skin;
+    std::unordered_map<std::string, uint32_t> seen;
+    std::vector<uint32_t> remap(m.vertices.size());
+    for (size_t i = 0; i < m.vertices.size(); ++i) {
+        const Vertex& v = m.vertices[i];
+        std::string key((const char*)&v, sizeof(Vertex));
+        if (m.IsSkinned()) key.append((const char*)&m.skin[i], sizeof(SkinWeight));
+        auto [it, inserted] = seen.emplace(key, (uint32_t)verts.size());
+        if (inserted) {
+            verts.push_back(v);
+            if (m.IsSkinned()) skin.push_back(m.skin[i]);
+        }
+        remap[i] = it->second;
+    }
+    for (auto& idx : m.indices) idx = remap[idx];
+    m.vertices = std::move(verts);
+    if (m.IsSkinned()) m.skin = std::move(skin);
+}
+
+// Normals from the faces around each corner; faces meeting at more than `angle` degrees keep a hard edge.
+void CalculateNormals(Mesh& m, float angle) {
+    size_t triCount = m.indices.size() / 3;
+    std::vector<Vertex> verts;
+    std::vector<SkinWeight> skin;
+    verts.reserve(m.indices.size());
+    std::vector<Vec3> faceN(triCount);
+    std::unordered_map<VertexKey, std::vector<uint32_t>, VertexKeyHash> cornersAt;   // position -> corners
+    for (size_t t = 0; t < triCount; ++t) {
+        const Vec3& a = m.vertices[m.indices[t * 3]].position;
+        const Vec3& b = m.vertices[m.indices[t * 3 + 1]].position;
+        const Vec3& c = m.vertices[m.indices[t * 3 + 2]].position;
+        faceN[t] = Cross(b - a, c - a);   // area weighted
+        for (int k = 0; k < 3; ++k) {
+            uint32_t src = m.indices[t * 3 + k];
+            verts.push_back(m.vertices[src]);
+            if (m.IsSkinned()) skin.push_back(m.skin[src]);
+            cornersAt[KeyOf(m.vertices[src].position)].push_back((uint32_t)(t * 3 + k));
+        }
+    }
+    float cosLimit = std::cos(angle * kDeg2Rad);
+    for (size_t corner = 0; corner < verts.size(); ++corner) {
+        size_t t = corner / 3;
+        Vec3 fn = Normalize(faceN[t]), sum{0, 0, 0};
+        for (uint32_t other : cornersAt[KeyOf(verts[corner].position)]) {
+            const Vec3& on = faceN[other / 3];
+            if (Dot(Normalize(on), fn) >= cosLimit - 1e-4f) sum += on;
+        }
+        verts[corner].normal = Length(sum) > 1e-12f ? Normalize(sum) : fn;
+    }
+    m.vertices = std::move(verts);
+    if (m.IsSkinned()) m.skin = std::move(skin);
+    m.indices.resize(m.vertices.size());
+    for (size_t i = 0; i < m.indices.size(); ++i) m.indices[i] = (uint32_t)i;
+    Weld(m);
+}
+
+}  // namespace
+
+void ApplyModelImportSettings(ModelData& model, const ModelImportSettings& s) {
+    // Meshes are shared by the primitives that use them: process each once.
+    std::unordered_set<Mesh*> done;
+    for (auto& mesh : model.meshes)
+        for (auto& prim : mesh.primitives) {
+            if (!prim.mesh || !done.insert(prim.mesh.get()).second) continue;
+            Mesh& m = *prim.mesh;
+            if (s.scale != 1.0f) {
+                for (auto& v : m.vertices) v.position = v.position * s.scale;
+                for (auto& bp : m.bindPoses) { bp.m[3][0] *= s.scale; bp.m[3][1] *= s.scale; bp.m[3][2] *= s.scale; }
+            }
+            if (s.rig == 0) { m.skin.clear(); m.bindPoses.clear(); }
+            if (s.normals == 1) CalculateNormals(m, s.smoothingAngle);
+            else if (s.weldVertices) Weld(m);
+            m.RecalculateBounds();
+            m.gpuDirty = true;
+        }
+    if (s.scale != 1.0f) {
+        for (auto& n : model.nodes) n.translation = n.translation * s.scale;
+        for (auto& clip : model.clips) {
+            if (!clip) continue;
+            for (auto& b : clip->bindings)
+                if (b.component == "Transform" && b.property.rfind("localPosition.", 0) == 0)
+                    for (auto& k : b.curve.keys) k.value *= s.scale;
+        }
+    }
+    if (s.rig == 0) {
+        for (auto& n : model.nodes) n.skin = -1;
+        model.skins.clear();
+    }
+    // Animation clips keep their indices (sub-asset references): left-out clips become empty slots.
+    for (auto& clip : model.clips) {
+        if (!clip) continue;
+        if (!s.importAnimation) { clip.reset(); continue; }
+        for (auto& c : s.clips) {
+            if (c.name != clip->name) continue;
+            if (!c.import) { clip.reset(); break; }
+            clip->loop = c.loop;
+            if (!c.rename.empty()) clip->name = c.rename;
+            break;
+        }
+    }
+}
+
 GameObject* InstantiateModel(Scene& scene, const std::string& modelRef, Transform* parent) {
-    auto model = AssetDatabase::Get().LoadModel(modelRef);
+    auto& db = AssetDatabase::Get();
+    auto model = db.LoadModel(modelRef);
     if (!model) return nullptr;
+    ModelImportSettings settings = db.GetModelImportSettings(db.PathFromRef(modelRef));
 
     GameObject* container = scene.Create(model->name, parent);
     std::vector<GameObject*> nodeObjects(model->nodes.size(), nullptr);
@@ -570,13 +719,20 @@ GameObject* InstantiateModel(Scene& scene, const std::string& modelRef, Transfor
                 auto* mr = static_cast<MeshRenderer*>(target->AddComponent("MeshRenderer"));
                 mr->mesh = meshRef;
                 mr->material = matRef;
+                if (settings.generateColliders) {
+                    auto* mc = static_cast<MeshCollider*>(target->AddComponent("MeshCollider"));
+                    mc->mesh = meshRef;
+                    mc->convex = false;
+                }
             }
         }
     }
 
-    if (!model->clips.empty()) {
+    for (size_t i = 0; i < model->clips.size(); ++i) {   // the first imported clip plays
+        if (!model->clips[i]) continue;
         auto* anim = static_cast<Animator*>(container->AddComponent("Animator"));
-        anim->clip = modelRef + "#anim0";
+        anim->clip = modelRef + "#anim" + std::to_string(i);
+        break;
     }
     return container;
 }
