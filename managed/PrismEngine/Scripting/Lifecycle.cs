@@ -143,6 +143,11 @@ namespace PrismEngine
                     return PrismEditor.Progress.ListJson();
                 case "progressCancel":
                     return PrismEditor.Progress.Cancel(root.GetProperty("id").GetInt32()) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "overlays":
+                    return PrismEditor.Overlays.OverlayHost.List();
+                case "overlayGUI":
+                    PrismEditor.Overlays.OverlayHost.OnGUI(root.GetProperty("type").GetString() ?? "");
+                    return "{}";
                 case "memoryReport":
                 {
                     var info = GC.GetGCMemoryInfo();

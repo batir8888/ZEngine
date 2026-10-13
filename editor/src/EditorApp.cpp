@@ -354,6 +354,7 @@ bool EditorApp::OpenProject(const fs::path& root) {
     if (!batch_) RestoreScriptWindows();
     LoadGizmoSettings();
     LoadGameViewSettings();
+    LoadOverlays();
     // Safe Mode offer: the project's code does not compile (FR-PRJ-06).
     if (!batch_ && engine.Scripts().Ready() && !engine.ScriptsOk()) dialog_ = Dialog::SafeMode;
     OfferSceneRecovery();
@@ -725,6 +726,13 @@ void EditorApp::RunAutomation(int frame) {
                         if (comp && props.is_object()) { JsonReader r(props); comp->Describe(r); MarkChanged("Automation"); }
                     }
                 }
+            }
+            else if (c.rfind("overlay:", 0) == 0) {   // overlay:<id>|<dock 0-4>
+                std::string rest = c.substr(8);
+                size_t bar = rest.find('|');
+                EnsureOverlays();
+                for (auto& o : overlays_)
+                    if (o.id == rest.substr(0, bar)) { o.visible = true; if (bar != std::string::npos) o.dock = std::atoi(rest.c_str() + bar + 1); }
             }
             else if (c == "memory-capture") { showMemoryProfiler_ = true; CaptureMemorySnapshot(); }
             else if (c == "frame-debug") { showFrameDebugger_ = true; frameDebugEnabled_ = true; frameDebugSelected_ = -1; showGame_ = true; pendingFocusWindow_ = "Game"; }
