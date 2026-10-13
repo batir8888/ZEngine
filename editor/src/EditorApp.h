@@ -185,6 +185,49 @@ private:
     void DrawDialogs();
     void BuildDefaultLayout(unsigned dockId);
 
+    // C# editor extensions (EditorScripting.cpp).
+    void InstallEditorHooks();
+    int EditorService(const std::string& s, const std::string& a1, const std::string& a2, float f, float& r, std::string& out);
+    struct ScriptMenuItem {
+        std::string path, shortcut;   // shortcut: display text ("Ctrl+Shift+T")
+        int priority = 1000;
+        bool validate = false;
+        int key = 0;                  // ImGuiKey, 0 = none
+        bool ctrl = false, shift = false, alt = false;
+    };
+    std::vector<ScriptMenuItem> scriptMenus_;
+    int scriptMenusGen_ = -1;
+    std::vector<std::pair<std::string, uint32_t>> pendingMenu_;   // path, context component
+    void RefreshScriptMenus();
+    // [MenuItem] entries below `prefix` ("Tools/", "CONTEXT/Rigidbody/"), as submenus by path. True when any was drawn.
+    bool DrawScriptMenuItems(const std::string& prefix, uint32_t contextComp = 0, bool separatorFirst = true);
+    void DrawScriptTopMenus();
+    void HandleScriptShortcuts();
+    bool InvokeScriptMenu(const std::string& path, uint32_t contextComp = 0);
+    void RunPendingScriptMenus();
+    struct ScriptWindow {
+        int id = 0, index = 0;
+        std::string title, type;
+        float minW = 100, minH = 100;
+        bool focus = false, hasRect = false;
+        float rect[4] = {};
+    };
+    std::vector<ScriptWindow> scriptWindows_;
+    void UpdateScriptWindows();
+    void DrawScriptWindowMenu();
+    void SaveScriptWindows();
+    void RestoreScriptWindows();
+    size_t lastSelectionHash_ = 0, lastObjectCount_ = 0, lastAssetCount_ = 0;
+    bool hierarchyDirty_ = false;
+    int pendingPlay_ = 0;          // EditorApplication.isPlaying requests: 1 enter, -1 exit
+    int exitCode_ = -1;            // EditorApplication.Exit
+    bool batch_ = false;           // no window (--build, --execute-method, ...)
+    float progress_ = -1;          // EditorUtility.DisplayProgressBar (< 0 = hidden)
+    std::string progressText_;
+    std::string executeMethod_;
+    int RunExecuteMethodBatch(const fs::path& project);
+    std::chrono::steady_clock::time_point startTime_ = std::chrono::steady_clock::now();
+
     // helpers
     void Select(ObjectId id) { selected_ = id; selectedAsset_.clear(); extraSelection_.clear(); }
     bool IsSelected(ObjectId id) const {

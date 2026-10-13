@@ -565,12 +565,29 @@ int N_PhysQuery(int kind, const float* p0, const float* p1, const float* rot, fl
 }
 
 // --- engine services -------------------------------------------------------------------------
+EditorHooks g_editorHooks;
+
+int N_EditorGui(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap) {
+    return g_editorHooks.gui ? g_editorHooks.gui(op, label, text, in, count, out, sbuf, scap) : -1;
+}
+
 int N_EngineCall(const char* service, const char* a1, const char* a2, float f, float* result, char* sbuf, int scap) {
     if (!service) return 0;
     Engine& e = Engine::Get();
     std::string s = service, k = a1 ? a1 : "", v = a2 ? a2 : "";
     auto num = [&](float x) { if (result) *result = x; return 1; };
     auto str = [&](const std::string& x) { CopyStr(x, sbuf, scap); return 1; };
+
+    if (s.rfind("editor.", 0) == 0) {
+        if (!g_editorHooks.service) return 0;
+        float r = result ? *result : f;
+        std::string sr;
+        int ok = g_editorHooks.service(s, k, v, f, r, sr);
+        if (!ok) return 0;
+        if (result) *result = r;
+        if (sbuf) CopyStr(sr, sbuf, scap);
+        return (int)sr.size() + 1;   // lets callers retry a long reply with a larger buffer
+    }
 
     if (s.rfind("prefs.", 0) == 0) {
         Json& p = e.Prefs();
@@ -763,7 +780,10 @@ NativeApi MakeNativeApi() {
     a.GamepadAxis = N_GamepadAxis;
     a.GamepadButton = N_GamepadButton;
     a.GamepadConnected = N_GamepadConnected;
+    a.EditorGui = N_EditorGui;
     return a;
 }
+
+void SetEditorHooks(EditorHooks hooks) { g_editorHooks = std::move(hooks); }
 
 }  // namespace prism

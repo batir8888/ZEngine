@@ -146,6 +146,10 @@ struct NativeApi {
     float (*GamepadAxis)(int axis);
     int (*GamepadButton)(int button);
     int (*GamepadConnected)();
+    // Editor GUI (EditorWindow.OnGUI, custom inspectors): one immediate-mode widget per call, drawn by the editor.
+    // `in`/`out` carry `count` floats; text results go to `sbuf`. Returns the widget result (clicked/changed/open),
+    // -1 outside the editor.
+    int (*EditorGui)(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap);
 };
 
 // Physics event kinds delivered to scripts.

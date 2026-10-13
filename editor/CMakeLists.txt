@@ -13,6 +13,7 @@ add_executable(prism_editor WIN32
   src/AudioEditor.cpp
   src/InputActionsEditor.cpp
   src/BuildPipeline.cpp
+  src/EditorScripting.cpp
   src/EditorUtil.cpp)
 target_link_libraries(prism_editor PRIVATE prism_core imgui shell32 ole32 comdlg32)
 target_include_directories(prism_editor PRIVATE src)

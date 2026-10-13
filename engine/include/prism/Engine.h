@@ -201,6 +201,15 @@ private:
 // Builds the native function table exposed to managed code (ScriptBridge.cpp).
 NativeApi MakeNativeApi();
 
+// Hooks the editor installs so managed editor code (PrismEditor namespace) can reach it. Absent in the player.
+struct EditorHooks {
+    int (*gui)(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap) = nullptr;
+    // "editor.*" services of NativeApi::EngineCall. Returns 1 when handled; numbers go to `result`, text to `sresult`.
+    std::function<int(const std::string& service, const std::string& a1, const std::string& a2, float f, float& result,
+                      std::string& sresult)> service;
+};
+void SetEditorHooks(EditorHooks hooks);
+
 // Picks the camera that renders the game: tagged "MainCamera" first, then highest depth.
 Camera* FindMainCamera(Scene& scene);
 

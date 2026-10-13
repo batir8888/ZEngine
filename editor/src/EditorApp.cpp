@@ -92,6 +92,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         else if (a == L"--test-filter") testFilterArg_ = Narrow(next());
         else if (a == L"--test-results") testResultsPath_ = next();
         else if (a == L"--test-script") autoScript_ = next();
+        else if (a == L"--execute-method" || a == L"-executeMethod") executeMethod_ = Narrow(next());
         else if (a == L"--select") autoSelect_ = Narrow(next());
         else if (a == L"--focus") autoFocus_ = Narrow(next());
         else if (a == L"--tool") {
@@ -107,7 +108,9 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     //   prism_editor --project <dir> --build <outDir>
     //   prism_editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
     //                [--test-results file.xml]          exit code: 0 passed, 2 failed tests, 3 could not run
-    if (!buildOut_.empty() || !createProject_.empty() || runTests_) {
+    //   prism_editor --project <dir> --execute-method Namespace.Class.Method   (exit code from EditorApplication.Exit)
+    if (!buildOut_.empty() || !createProject_.empty() || runTests_ || !executeMethod_.empty()) {
+        batch_ = true;
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             FILE* f = nullptr;
             freopen_s(&f, "CONOUT$", "w", stdout);
@@ -122,6 +125,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         return 0;
     }
     if (runTests_) return RunTestsBatch(projectArg.empty() ? fs::path() : fs::absolute(projectArg));
+    if (!executeMethod_.empty()) return RunExecuteMethodBatch(projectArg.empty() ? fs::path() : fs::absolute(projectArg));
     if (!buildOut_.empty()) {
         if (projectArg.empty() || !OpenProject(fs::absolute(projectArg))) {
             Log::Error("--build requires --project <dir> pointing to a valid project");
@@ -156,13 +160,14 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     MainLoop();
 
     if (hasProject_) ClearSceneBackup();   // clean exit: nothing to recover
+    if (hasProject_) SaveScriptWindows();
     if (hasProject_) Engine::Get().Shutdown();
     projectLock_.Release();
     ShutdownImGui();
     renderer_.Shutdown();
     window_.Destroy();
     CoUninitialize();
-    return 0;
+    return exitCode_ >= 0 ? exitCode_ : 0;
 }
 
 bool EditorApp::InitGraphics() {
@@ -322,6 +327,7 @@ bool EditorApp::OpenProject(const fs::path& root) {
     cfg.managedDir = exeDir_ / "managed";
     cfg.compileScripts = true;
     Engine& engine = Engine::Get();
+    InstallEditorHooks();   // before scripts load: [InitializeOnLoad] code may use the editor API
     if (!engine.Initialize(cfg)) return false;
     hasProject_ = true;
     // C# project files for external IDEs (cheap: files are only rewritten when their content changes).
@@ -342,6 +348,7 @@ bool EditorApp::OpenProject(const fs::path& root) {
     undo_.Reset(SceneSerializer::Save(engine.GetScene()));
     selected_ = 0;
     currentFolder_ = "Assets";
+    if (!batch_) RestoreScriptWindows();
     OfferSceneRecovery();
 
     // Remember in recent list.
@@ -530,6 +537,7 @@ void EditorApp::MainLoop() {
             if (showBuild_) DrawBuildWindow();
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
+            UpdateScriptWindows();
             CommitUndoIfNeeded();
         } else {
             DrawStartScreen();
@@ -660,6 +668,7 @@ void EditorApp::RunAutomation(int frame) {
             else if (AnimationAutomation(c)) {}
             else if (c == "test-runner") showTestRunner_ = true;
             else if (c.rfind("select-asset:", 0) == 0) { selectedAsset_ = c.substr(13); selected_ = 0; extraSelection_.clear(); }
+            else if (c.rfind("menu:", 0) == 0) pendingMenu_.push_back({c.substr(5), 0});   // a [MenuItem] by path
             else if (c == "crash-for-test") { volatile int* p = nullptr; *p = 1; }   // exercises the crash handler
             else if (c == "run-edit-tests") { showTestRunner_ = true; testTab_ = 0; RefreshTestList(); StartTests({}); }
             else if (c == "run-play-tests") { showTestRunner_ = true; testTab_ = 1; RefreshTestList(); StartTests({}); }
@@ -691,6 +700,7 @@ void EditorApp::MarkChanged(const char* label) {
     if (e.State() == PlayState::Edit) e.MarkSceneDirty();
     changedThisFrame_ = true;
     changeLabel_ = label;
+    hierarchyDirty_ = true;
 }
 
 void EditorApp::CommitUndoIfNeeded() {
@@ -1079,6 +1089,7 @@ void EditorApp::DrawMenuBar() {
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false) && editing && !io.WantTextInput) GroupSelection();
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) { if (io.KeyShift) DoRedo(); else DoUndo(); }
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) DoRedo();
+        HandleScriptShortcuts();
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_D, false) && SelectedObject()) DuplicateSelection();
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_P, false)) { if (editing) EnterPlay(); else ExitPlay(); }
         if (ImGui::IsKeyPressed(ImGuiKey_Delete) && SelectedObject() && (sceneFocused_ || ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))) {
@@ -1122,6 +1133,7 @@ void EditorApp::DrawMenuBar() {
             if (ok && !lastBuildExe_.empty()) OpenWithShell(lastBuildExe_);
             else { showBuild_ = true; SetStatus("Build failed — see Build Settings"); }
         }
+        DrawScriptMenuItems("File/");
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) window_.RequestClose();
         ImGui::EndMenu();
@@ -1137,6 +1149,7 @@ void EditorApp::DrawMenuBar() {
         if (ImGui::MenuItem("Frame Selected", "F", false, SelectedObject() != nullptr)) FocusSelection();
         if (ImGui::MenuItem("Project Settings...")) showSettings_ = true;
         if (ImGui::MenuItem("Preferences...")) showPrefs_ = true;
+        DrawScriptMenuItems("Edit/");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("GameObject")) {
@@ -1187,6 +1200,7 @@ void EditorApp::DrawMenuBar() {
                 if (ImGui::MenuItem(n)) CreateUIElement(n);
             ImGui::EndMenu();
         }
+        DrawScriptMenuItems("GameObject/");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Assets")) {
@@ -1204,6 +1218,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::Separator();
         if (ImGui::MenuItem("Refresh")) { db.Refresh(); if (editing) e.RebuildScripts(); }
         if (ImGui::MenuItem("Open C# Project")) OpenCSharpProject();
+        DrawScriptMenuItems("Assets/");
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Window")) {
@@ -1221,8 +1236,11 @@ void EditorApp::DrawMenuBar() {
         ImGui::Separator();
         if (ImGui::MenuItem("Reset Layout")) resetLayout_ = true;
         ImGui::MenuItem("ImGui Demo", nullptr, &showDemo_);
+        DrawScriptMenuItems("Window/");
+        DrawScriptWindowMenu();
         ImGui::EndMenu();
     }
+    DrawScriptTopMenus();
     if (ImGui::BeginMenu("Help")) {
         ImGui::MenuItem("Prism Engine — C++20 core, .NET 10 / C# 14 scripting on CoreCLR", nullptr, false, false);
         ImGui::EndMenu();

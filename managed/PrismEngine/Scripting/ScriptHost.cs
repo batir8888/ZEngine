@@ -690,6 +690,35 @@ namespace PrismEngine
             }
         }
 
+        // Serialized fields of any object (fields declared below `stopAt`), e.g. editor windows across code reloads.
+        internal static string SerializeObject(object target, Type stopAt)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                foreach (FieldDesc f in CollectFields(target.GetType(), stopAt, 0))
+                {
+                    w.WritePropertyName(f.Name);
+                    try { WriteValue(w, f, f.Info!.GetValue(target)); }
+                    catch (Exception) { w.WriteNullValue(); }
+                }
+                w.WriteEndObject();
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        internal static void DeserializeObject(object target, Type stopAt, JsonElement fields)
+        {
+            if (fields.ValueKind != JsonValueKind.Object) return;
+            foreach (FieldDesc f in CollectFields(target.GetType(), stopAt, 0))
+            {
+                if (!fields.TryGetProperty(f.Name, out JsonElement e)) continue;
+                try { if (ReadValue(f, e, out object? v)) f.Info!.SetValue(target, v); }
+                catch (Exception) { }
+            }
+        }
+
         internal static string GetFieldsJson(nint handle)
         {
             ScriptInstance? inst = Resolve(handle);
