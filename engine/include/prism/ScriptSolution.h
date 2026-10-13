@@ -19,9 +19,24 @@ ScriptSolutionFiles WriteScriptSolution(const fs::path& projectRoot, const fs::p
 // Name used for the solution files: the project folder name with unsafe characters replaced.
 std::string ScriptSolutionName(const fs::path& projectRoot);
 
+// One SDK-style project per script assembly (see Library/ScriptAssemblies/Assemblies.json).
+struct CsprojSpec {
+    std::string name = "Assembly-CSharp";
+    std::vector<std::string> includes{"Assets/**/*.cs"};   // project-relative globs
+    std::vector<std::string> removes;                      // folders owned by other assemblies
+    std::vector<std::string> references;                   // other assembly names (ProjectReference)
+    std::vector<std::string> defines{"PRISM", "PRISM_EDITOR"};
+    bool allowUnsafe = true;
+};
+// Assembly layout from the compiler manifest (one default spec when scripts were never compiled).
+std::vector<CsprojSpec> ScriptProjectSpecs(const fs::path& projectRoot);
+
 // Contents, exposed for tests.
 std::string BuildCsproj(const fs::path& managedDir);
+std::string BuildCsproj(const fs::path& managedDir, const CsprojSpec& spec);
 std::string BuildSln(const std::string& csprojFile, const std::string& projectGuid);
+std::string BuildSln(const std::vector<std::pair<std::string, std::string>>& projects);   // (file, guid)
 std::string BuildSlnx(const std::string& csprojFile);
+std::string BuildSlnx(const std::vector<std::string>& csprojFiles);
 
 }  // namespace prism

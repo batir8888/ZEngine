@@ -21,6 +21,9 @@ struct ProjectSettings {
     std::string startScene = "Assets/Scenes/Main.scene";
     // Solution file the IDE opens for scripts: "auto" (.slnx when the installed Visual Studio supports it), "sln", "slnx".
     std::string scriptSolution = "auto";
+    // Project-wide scripting define symbols, separated by ';' (e.g. "MY_FEATURE;DEBUG_AI").
+    std::string scriptingDefines;
+    std::vector<std::string> ScriptingDefineList() const;
 
     // Physics / time.
     Vec3 gravity{0, -9.81f, 0};

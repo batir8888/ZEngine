@@ -41,6 +41,7 @@ ImU32 AssetColor(AssetType t) {
         case AssetType::Texture: return IM_COL32(120, 200, 210, 255);
         case AssetType::Material: return IM_COL32(230, 120, 120, 255);
         case AssetType::Script: return IM_COL32(110, 150, 235, 255);
+        case AssetType::AssemblyDefinition: return IM_COL32(160, 130, 230, 255);
         case AssetType::Shader: return IM_COL32(210, 190, 90, 255);
         case AssetType::Animation: return IM_COL32(240, 150, 80, 255);
         case AssetType::Controller: return IM_COL32(120, 210, 150, 255);
@@ -65,6 +66,7 @@ const char* AssetGlyph(AssetType t) {
         case AssetType::Controller: return "Ctl";
         case AssetType::Font: return "Aa";
         case AssetType::Model: return "3D";
+        case AssetType::AssemblyDefinition: return "Asm";
         default: return "?";
     }
 }
@@ -777,6 +779,96 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
 
 }  // namespace
 
+// .asmdef / .asmref editor: edits a copy of the JSON, written on Apply (unknown keys are preserved).
+void EditorApp::DrawAssemblyDefinitionInspector(const std::string& path) {
+    AssetDatabase& db = AssetDatabase::Get();
+    bool isRef = fs::path(path).extension() == ".asmref";
+    if (asmdefPath_ != path) {
+        asmdefPath_ = path;
+        std::string text;
+        Json j = ReadTextFile(db.AbsolutePath(path), text) ? Json::parse(text, nullptr, false, true) : Json::object();
+        asmdefDoc_ = asmdefApplied_ = j.is_object() ? j : Json::object();
+    }
+    Json& j = asmdefDoc_;
+    // Names of every assembly definition in the project.
+    std::vector<std::string> names;
+    for (auto& r : db.All()) {
+        if (r.type != AssetType::AssemblyDefinition || fs::path(r.path).extension() != ".asmdef" || r.path == path) continue;
+        std::string text;
+        Json d = ReadTextFile(db.AbsolutePath(r.path), text) ? Json::parse(text, nullptr, false, true) : Json();
+        if (d.is_object() && d.contains("name") && d["name"].is_string()) names.push_back(d["name"].get<std::string>());
+    }
+    std::sort(names.begin(), names.end());
+    auto strList = [&](const char* key) {
+        std::vector<std::string> v;
+        if (j.contains(key) && j[key].is_array())
+            for (auto& s : j[key]) if (s.is_string()) v.push_back(s.get<std::string>());
+        return v;
+    };
+
+    if (isRef) {
+        ImGui::TextWrapped("Scripts in this folder are compiled into the referenced assembly.");
+        std::string cur = j.value("reference", std::string());
+        BeginField("Assembly");
+        if (ImGui::BeginCombo("##ref", cur.empty() ? "(none)" : cur.c_str())) {
+            for (auto& n : names)
+                if (ImGui::Selectable(n.c_str(), n == cur)) j["reference"] = n;
+            ImGui::EndCombo();
+        }
+    } else {
+        std::string name = j.value("name", std::string());
+        BeginField("Name");
+        if (InputString("##name", name, 0)) j["name"] = name;
+        bool autoRef = j.value("autoReferenced", true), unsafeCode = j.value("allowUnsafeCode", false);
+        std::vector<std::string> inc = strList("includePlatforms");
+        bool editorOnly = inc.size() == 1 && inc[0] == "Editor";
+        BeginField("Auto Referenced");
+        if (ImGui::Checkbox("##auto", &autoRef)) j["autoReferenced"] = autoRef;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Assembly-CSharp references this assembly automatically.");
+        BeginField("Allow 'unsafe' Code");
+        if (ImGui::Checkbox("##unsafe", &unsafeCode)) j["allowUnsafeCode"] = unsafeCode;
+        BeginField("Editor Only");
+        if (ImGui::Checkbox("##editoronly", &editorOnly)) j["includePlatforms"] = editorOnly ? Json::array({"Editor"}) : Json::array();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compiled in the editor only; left out of player builds.");
+        std::string constraints;
+        for (auto& c : strList("defineConstraints")) constraints += (constraints.empty() ? "" : ";") + c;
+        BeginField("Define Constraints");
+        if (InputString("##constraints", constraints, 0)) {
+            Json arr = Json::array();
+            std::stringstream ss(constraints);
+            for (std::string part; std::getline(ss, part, ';');) {
+                part.erase(0, part.find_first_not_of(' '));
+                part.erase(part.find_last_not_of(' ') + 1);
+                if (!part.empty()) arr.push_back(part);
+            }
+            j["defineConstraints"] = arr;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compiled only when every symbol is defined, e.g. FEATURE_X;!DEMO");
+        ImGui::SeparatorText("Assembly References");
+        std::vector<std::string> refs = strList("references");
+        if (names.empty()) ImGui::TextDisabled("No other assembly definitions in the project.");
+        for (auto& n : names) {
+            bool on = std::find(refs.begin(), refs.end(), n) != refs.end();
+            if (ImGui::Checkbox(n.c_str(), &on)) {
+                if (on) refs.push_back(n);
+                else refs.erase(std::remove(refs.begin(), refs.end(), n), refs.end());
+                j["references"] = refs;
+            }
+        }
+    }
+    ImGui::Spacing();
+    ImGui::BeginDisabled(j == asmdefApplied_);
+    if (ImGui::Button("Revert")) j = asmdefApplied_;
+    ImGui::SameLine();
+    if (ImGui::Button("Apply")) {
+        if (WriteTextFile(db.AbsolutePath(path), j.dump(4) + "\n")) {
+            asmdefApplied_ = j;
+            SetStatus("Saved " + path + "; scripts will be recompiled");
+        }
+    }
+    ImGui::EndDisabled();
+}
+
 void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
     Engine& e = Engine::Get();
     ScriptSystem& scripts = e.Scripts();
@@ -1149,6 +1241,9 @@ void EditorApp::DrawAssetInspector() {
         case AssetType::Script:
             if (ImGui::Button("Open in editor")) OpenScript(db.AbsolutePath(rec->path));
             break;
+        case AssetType::AssemblyDefinition:
+            DrawAssemblyDefinitionInspector(rec->path);
+            break;
         case AssetType::Scene:
             if (ImGui::Button("Open Scene")) RequestOpenScene(rec->path);
             break;
@@ -1227,6 +1322,18 @@ void EditorApp::DrawProject() {
             focusRename_ = true;
         }
         if (ImGui::MenuItem("C# Script")) { std::string p = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selectedAsset_ = p; selected_ = 0; }
+        if (ImGui::MenuItem("Assembly Definition")) {
+            // Named after the folder; scripts below it compile into their own assembly.
+            std::string base = fs::path(currentFolder_).filename().string();
+            std::string name;
+            for (char c : base) name += (std::isalnum((unsigned char)c) || c == '.' || c == '_') ? c : '_';
+            if (name.empty() || name == "Assets") name = "NewAssembly";
+            std::string p = db.UniquePath(currentFolder_, name, ".asmdef");
+            WriteTextFile(db.AbsolutePath(p), Json::object({{"name", fs::path(p).stem().string()}, {"references", Json::array()}}).dump(4) + "\n");
+            db.Refresh();
+            selectedAsset_ = p;
+            selected_ = 0;
+        }
         if (ImGui::MenuItem("Material")) { std::string p = db.CreateMaterialAsset(currentFolder_, "New Material"); selectedAsset_ = p; selected_ = 0; }
         if (ImGui::MenuItem("Animation Clip")) { std::string p = db.CreateAnimationAsset(currentFolder_, "New Animation"); selectedAsset_ = p; selected_ = 0; }
         if (ImGui::MenuItem("Animator Controller")) { std::string p = db.CreateControllerAsset(currentFolder_, "New Controller"); selectedAsset_ = p; selected_ = 0; }

@@ -35,8 +35,13 @@ public:
     bool Ready() const { return runtime_.IsRunning(); }
 
     // --- user assemblies -------------------------------------------------
-    // Compiles all .cs files under `sourceDir`. On success the assembly is loaded.
-    bool CompileAndLoad(const fs::path& sourceDir, const fs::path& outDll, std::string& diagnostics);
+    // Compiles every script assembly of the project (Assets/**/*.cs split by .asmdef files) into the folder of
+    // `outDll` (Assembly-CSharp.dll + one dll per assembly definition + Assemblies.json). On success they are loaded.
+    bool CompileAndLoad(const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
+                        std::string& diagnostics);
+    // Compilation without loading, e.g. for a player build: platform "Editor" or "WindowsStandalone64".
+    bool CompileProject(const fs::path& projectRoot, const fs::path& outDir, const std::string& platform,
+                        const std::vector<std::string>& defines, std::string& diagnostics);
     bool LoadAssembly(const fs::path& dll);
     void UnloadAssembly();
     const std::vector<std::string>& ScriptTypes() const { return types_; }

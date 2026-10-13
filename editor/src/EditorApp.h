@@ -101,6 +101,7 @@ private:
     void DrawGameObjectInspector(GameObject& go);
     void DrawComponentInspector(GameObject& go, Component& c);
     void DrawScriptInspector(ScriptComponent& sc);
+    void DrawAssemblyDefinitionInspector(const std::string& path);
     void DrawAssetInspector();
     void DrawProject();
     void DrawConsole();
@@ -201,6 +202,8 @@ private:
 
     EditorCamera cam_;
     // Texture import settings being edited in the Inspector (applied explicitly).
+    std::string asmdefPath_;              // .asmdef being edited in the Inspector
+    Json asmdefDoc_, asmdefApplied_;
     std::string texSettingsPath_;
     TextureImportSettings texSettings_, texSettingsApplied_;
     std::unordered_set<ObjectId> sceneHidden_, scenePickLocked_, pickIgnore_;

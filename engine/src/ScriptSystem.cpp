@@ -42,15 +42,23 @@ void ScriptSystem::RefreshTypes() {
     std::sort(types_.begin(), types_.end());
 }
 
-bool ScriptSystem::CompileAndLoad(const fs::path& sourceDir, const fs::path& outDll, std::string& diagnostics) {
+bool ScriptSystem::CompileProject(const fs::path& projectRoot, const fs::path& outDir, const std::string& platform,
+                                  const std::vector<std::string>& defines, std::string& diagnostics) {
     if (!Ready()) { diagnostics = "managed runtime is not running"; return false; }
-    if (playing_) { diagnostics = "cannot recompile scripts while playing"; return false; }
-    std::string src = Narrow(sourceDir.wstring()), out = Narrow(outDll.wstring());
+    if (!runtime_.Api().CompileProject) { diagnostics = "PrismEngine.dll is too old (no CompileProject)"; return false; }
+    Json opts = Json::object({{"projectRoot", Narrow(projectRoot.wstring())}, {"outDir", Narrow(outDir.wstring())},
+                              {"platform", platform}, {"defines", defines}});
     std::string diag(64 * 1024, '\0');
-    int ok = runtime_.Api().CompileScripts(src.c_str(), out.c_str(), diag.data(), (int)diag.size());
+    int ok = runtime_.Api().CompileProject(opts.dump().c_str(), diag.data(), (int)diag.size());
     diag.resize(std::strlen(diag.c_str()));
     diagnostics = diag;
-    if (!ok) return false;
+    return ok != 0;
+}
+
+bool ScriptSystem::CompileAndLoad(const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
+                                  std::string& diagnostics) {
+    if (playing_) { diagnostics = "cannot recompile scripts while playing"; return false; }
+    if (!CompileProject(projectRoot, outDll.parent_path(), "Editor", defines, diagnostics)) return false;
     return LoadAssembly(outDll);
 }
 

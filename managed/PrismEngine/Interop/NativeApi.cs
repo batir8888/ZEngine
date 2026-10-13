@@ -152,5 +152,6 @@ namespace PrismEngine.Interop
         public delegate* unmanaged[Cdecl]<void> Shutdown;
         public delegate* unmanaged[Cdecl]<nint, int, uint, float*, int> InvokeCollision;
         public delegate* unmanaged[Cdecl]<uint, int, float, int> InvokeEvent;
+        public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> CompileProject;
     }
 }
