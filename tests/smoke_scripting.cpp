@@ -644,6 +644,100 @@ public class UiProbe : MonoBehaviour
         std::printf("ui: script events verified\n");
     }
 
+    // ---- touch and pen (FR-INP-02) --------------------------------------------------------------------------
+    {
+        WriteTextFile(root / "Assets" / "Scripts" / "TouchProbe.cs", R"(using PrismEngine;
+using PrismEngine.InputSystem;
+
+public class TouchProbe : MonoBehaviour
+{
+    InputAction press;
+    void Start() { press = new InputAction("Press", InputActionType.Button, "<Touchscreen>/primaryTouch/press"); press.Enable(); }
+    void Update()
+    {
+        for (int i = 0; i < Input.touchCount; i++)
+        {
+            Touch t = Input.GetTouch(i);
+            new GameObject("T" + t.fingerId + ":" + t.phase + ":" + Mathf.RoundToInt(t.position.x) + "," + Mathf.RoundToInt(t.position.y) +
+                           ":d" + Mathf.RoundToInt(t.deltaPosition.x) + ":tap" + t.tapCount);
+        }
+        if (press.WasPressedThisFrame()) new GameObject("ActionPressed");
+        Pen p = Pen.current;
+        if (p != null && p.tipPressedThisFrame) new GameObject("PenDown:" + Mathf.RoundToInt(p.pressure * 100) + ":" + Mathf.RoundToInt(p.tilt.x) + (p.barrelButton ? ":barrel" : ""));
+        if (p != null && p.tipReleasedThisFrame) new GameObject("PenUp");
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("TouchHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "TouchProbe";
+        engine.screenWidth = 800;
+        engine.screenHeight = 600;
+        engine.inputOrigin = {0, 0};
+        engine.inputScale = 1;
+        engine.inputEnabled = true;
+        CHECK(engine.EnterPlay());
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        // Two fingers down, one moves, both lift.
+        PointerSample a;
+        a.id = 11; a.position = {100, 500};
+        Input::OnPointer(a);
+        PointerSample b = a;
+        b.id = 12; b.position = {300, 100};
+        Input::OnPointer(b);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        a.position = {130, 500};
+        Input::OnPointer(a);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        a.contact = false; b.contact = false;
+        Input::OnPointer(a);
+        Input::OnPointer(b);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        engine.Tick(1.0f / 60.0f);
+        CHECK(Input::Touches().empty());
+        CHECK(s.FindByName("T0:Began:100,100:d0:tap1") != nullptr);   // y flipped: bottom-left origin
+        CHECK(s.FindByName("T1:Began:300,500:d0:tap1") != nullptr);
+        CHECK(s.FindByName("T0:Moved:130,100:d30:tap1") != nullptr);
+        CHECK(s.FindByName("T1:Stationary:300,500:d0:tap1") != nullptr);
+        CHECK(s.FindByName("T0:Ended:130,100:d0:tap1") != nullptr);
+        CHECK(s.FindByName("ActionPressed") != nullptr);
+        // A quick second tap where the last finger lifted counts as a double tap.
+        a.contact = true; a.id = 13; a.position = b.position;
+        Input::OnPointer(a);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        CHECK(s.FindByName("T0:Began:300,500:d0:tap2") != nullptr);
+        a.contact = false;
+        Input::OnPointer(a);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        // Pen: hover, touch down with pressure and tilt, lift.
+        PointerSample pen;
+        pen.type = 1; pen.id = 20; pen.position = {50, 50}; pen.contact = false; pen.inRange = true;
+        Input::OnPointer(pen);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        pen.contact = true; pen.pressure = 0.4f; pen.tiltX = 30; pen.barrel = true;
+        Input::OnPointer(pen);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        pen.contact = false;
+        Input::OnPointer(pen);
+        engine.Tick(1.0f / 60.0f);
+        Input::NewFrame();
+        CHECK(s.FindByName("PenDown:40:30:barrel") != nullptr);
+        CHECK(s.FindByName("PenUp") != nullptr);
+        pen.inRange = false;
+        Input::OnPointer(pen);
+        engine.ExitPlay();
+        std::printf("touch and pen: verified\n");
+    }
+
     // ---- runtime services: PlayerPrefs, debug lines, cursor, RequireComponent -----------------------------
     {
         WriteTextFile(root / "Assets" / "Scripts" / "ServiceProbe.cs",

@@ -69,8 +69,54 @@ intptr_t __stdcall Window::WndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+namespace {
+// Touch and pen pointer messages -> Input::OnPointer. The message still reaches DefWindowProc, which turns
+// touches and pen taps into mouse messages for code that only knows the mouse.
+void ForwardPointer(HWND hwnd, unsigned msg, uintptr_t wp) {
+    UINT32 id = GET_POINTERID_WPARAM(wp);
+    POINTER_INPUT_TYPE type = PT_POINTER;
+    if (!GetPointerType(id, &type)) return;
+    PointerSample s;
+    s.id = (int)id;
+    POINTER_INFO info{};
+    if (type == PT_TOUCH) {
+        POINTER_TOUCH_INFO t{};
+        if (!GetPointerTouchInfo(id, &t)) return;
+        info = t.pointerInfo;
+        s.type = 0;
+        if (t.touchMask & TOUCH_MASK_PRESSURE) s.pressure = std::clamp(t.pressure / 1024.0f, 0.0f, 1.0f);
+        if (t.touchMask & TOUCH_MASK_CONTACTAREA)
+            s.radius = 0.25f * (float)((t.rcContact.right - t.rcContact.left) + (t.rcContact.bottom - t.rcContact.top));
+    } else if (type == PT_PEN) {
+        POINTER_PEN_INFO p{};
+        if (!GetPointerPenInfo(id, &p)) return;
+        info = p.pointerInfo;
+        s.type = 1;
+        s.pressure = (p.penMask & PEN_MASK_PRESSURE) ? std::clamp(p.pressure / 1024.0f, 0.0f, 1.0f) : 1.0f;
+        if (p.penMask & PEN_MASK_TILT_X) s.tiltX = (float)p.tiltX;
+        if (p.penMask & PEN_MASK_TILT_Y) s.tiltY = (float)p.tiltY;
+        if (p.penMask & PEN_MASK_ROTATION) s.twist = (float)p.rotation;
+        s.barrel = (p.penFlags & PEN_FLAG_BARREL) != 0;
+        s.inverted = (p.penFlags & PEN_FLAG_INVERTED) != 0;
+        s.eraser = (p.penFlags & PEN_FLAG_ERASER) != 0;
+    } else {
+        return;   // mouse and touchpad keep using mouse messages
+    }
+    POINT pt = info.ptPixelLocation;
+    ScreenToClient(hwnd, &pt);
+    s.position = {(float)pt.x, (float)pt.y};
+    s.contact = (info.pointerFlags & POINTER_FLAG_INCONTACT) != 0 && msg != WM_POINTERUP;
+    s.inRange = (info.pointerFlags & POINTER_FLAG_INRANGE) != 0 && msg != WM_POINTERLEAVE;
+    s.canceled = (info.pointerFlags & POINTER_FLAG_CANCELED) != 0 || msg == WM_POINTERCAPTURECHANGED;
+    if (s.canceled) s.contact = false;
+    Input::OnPointer(s);
+}
+}  // namespace
+
 intptr_t Window::Handle(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp) {
     Input::OnMessage(msg, wp, lp);
+    if (msg == WM_POINTERDOWN || msg == WM_POINTERUPDATE || msg == WM_POINTERUP || msg == WM_POINTERLEAVE || msg == WM_POINTERCAPTURECHANGED)
+        ForwardPointer(hwnd, msg, wp);
     if (hook_) {
         intptr_t result = 0;
         if (hook_(hwnd, msg, wp, lp, result)) return result;
@@ -208,6 +254,108 @@ void PollGamepad() {
 }
 }  // namespace
 
+// ---- touch and pen ---------------------------------------------------------------------------
+namespace {
+struct TouchStore {
+    std::vector<TouchPoint> touches;
+    std::unordered_map<int, Vec2> framePos;   // pointer id -> position at the start of the frame
+    PenState pen;
+    Vec2 penFramePos;
+    Vec2 lastTapPos;
+    double lastTapTime = -10;
+    int lastTapCount = 0;
+} t;
+
+double NowSeconds() {
+    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)freq.QuadPart;
+}
+
+void TouchNewFrame() {
+    // Ended/canceled touches were reported for one frame; the rest start the frame stationary.
+    t.touches.erase(std::remove_if(t.touches.begin(), t.touches.end(),
+                                   [](const TouchPoint& p) { return p.phase == TouchPhase::Ended || p.phase == TouchPhase::Canceled; }),
+                    t.touches.end());
+    for (TouchPoint& p : t.touches) {
+        p.phase = TouchPhase::Stationary;
+        p.delta = {0, 0};
+        t.framePos[p.pointerId] = p.position;
+    }
+    t.pen.tipPressed = t.pen.tipReleased = t.pen.barrelPressed = false;
+    t.pen.delta = {0, 0};
+    t.penFramePos = t.pen.position;
+}
+}  // namespace
+
+void Input::OnPointer(const PointerSample& s) {
+    if (s.type == 1) {
+        PenState& p = t.pen;
+        bool wasContact = p.contact, wasBarrel = p.barrel, wasInRange = p.inRange;
+        p.inRange = s.inRange || s.contact;
+        p.contact = s.contact;
+        if (!wasInRange) t.penFramePos = s.position;
+        p.position = s.position;
+        p.delta = p.position - t.penFramePos;
+        p.pressure = s.contact ? s.pressure : 0.0f;
+        p.tiltX = s.tiltX;
+        p.tiltY = s.tiltY;
+        p.twist = s.twist;
+        p.eraser = s.eraser || s.inverted;
+        p.inverted = s.inverted;
+        p.barrel = s.barrel;
+        if (p.contact && !wasContact) p.tipPressed = true;
+        if (!p.contact && wasContact) p.tipReleased = true;
+        if (p.barrel && !wasBarrel) p.barrelPressed = true;
+        return;
+    }
+    auto it = std::find_if(t.touches.begin(), t.touches.end(), [&](const TouchPoint& p) {
+        return p.pointerId == s.id && p.phase != TouchPhase::Ended && p.phase != TouchPhase::Canceled;
+    });
+    if (it == t.touches.end()) {
+        if (!s.contact) return;   // hover or a late update of a finished touch
+        TouchPoint p;
+        p.pointerId = s.id;
+        // The smallest finger id not in use.
+        for (int f = 0;; ++f)
+            if (std::none_of(t.touches.begin(), t.touches.end(), [&](const TouchPoint& o) { return o.fingerId == f; })) { p.fingerId = f; break; }
+        p.position = s.position;
+        p.pressure = s.pressure;
+        p.radius = s.radius;
+        p.phase = TouchPhase::Began;
+        p.startTime = NowSeconds();
+        // Taps close in time and place count up (double tap = 2).
+        Vec2 d = s.position - t.lastTapPos;
+        p.tapCount = (p.startTime - t.lastTapTime < 0.35 && d.x * d.x + d.y * d.y < 30.0f * 30.0f) ? t.lastTapCount + 1 : 1;
+        t.framePos[s.id] = s.position;
+        t.touches.push_back(p);
+        return;
+    }
+    TouchPoint& p = *it;
+    p.pressure = s.contact ? s.pressure : p.pressure;
+    p.radius = s.radius;
+    Vec2 moved = s.position - p.position;
+    p.position = s.position;
+    auto fp = t.framePos.find(s.id);
+    p.delta = p.position - (fp != t.framePos.end() ? fp->second : p.position);
+    if (s.canceled) p.phase = TouchPhase::Canceled;
+    else if (!s.contact) {
+        p.phase = TouchPhase::Ended;
+        // A short touch that hardly moved is a tap.
+        if (NowSeconds() - p.startTime < 0.5) {
+            t.lastTapPos = p.position;
+            t.lastTapTime = NowSeconds();
+            t.lastTapCount = p.tapCount;
+        }
+    } else if (p.phase != TouchPhase::Began && (moved.x != 0 || moved.y != 0)) p.phase = TouchPhase::Moved;
+}
+
+const std::vector<TouchPoint>& Input::Touches() { return t.touches; }
+const PenState& Input::Pen() { return t.pen; }
+bool Input::TouchSupported() { return (GetSystemMetrics(SM_DIGITIZER) & NID_MULTI_INPUT) != 0 || (GetSystemMetrics(SM_DIGITIZER) & NID_INTEGRATED_TOUCH) != 0; }
+bool Input::PenSupported() { return (GetSystemMetrics(SM_DIGITIZER) & (NID_INTEGRATED_PEN | NID_EXTERNAL_PEN)) != 0; }
+
 bool Input::GamepadConnected() { return g.padConnected; }
 bool Input::GamepadButtonDown(int i) { return i >= 0 && i < 16 && g.pad[i]; }
 bool Input::GamepadButtonPressed(int i) { return i >= 0 && i < 16 && g.padPressed[i]; }
@@ -242,6 +390,7 @@ void Input::SetCursorState(void* hwnd, bool visible, int lockMode) {
 
 void Input::NewFrame() {
     PollGamepad();
+    TouchNewFrame();
     std::fill(std::begin(g.keysPressed), std::end(g.keysPressed), false);
     std::fill(std::begin(g.keysReleased), std::end(g.keysReleased), false);
     std::fill(std::begin(g.mousePressed), std::end(g.mousePressed), false);

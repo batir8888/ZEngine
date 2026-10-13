@@ -343,10 +343,107 @@ namespace PrismEngine
         public static bool GetButton(GamepadButton b) => Native.Api.GamepadButton((int)b) != 0;
     }
 
+    public enum TouchPhase { Began, Moved, Stationary, Ended, Canceled }
+
+    // A finger on a touch screen (Input.GetTouch). Positions in pixels, bottom-left origin.
+    public struct Touch
+    {
+        public int fingerId;
+        public Vector2 position, deltaPosition, rawPosition;
+        public TouchPhase phase;
+        public float pressure, maximumPossiblePressure, radius, deltaTime;
+        public int tapCount;
+        public TouchType type;
+    }
+
+    public enum TouchType { Direct, Indirect, Stylus }
+
+    // Pen / stylus state for the current frame (Pen.current).
+    public sealed class Pen
+    {
+        public bool inRange, tip, eraser, barrelButton;
+        public bool tipPressedThisFrame, tipReleasedThisFrame, barrelButtonPressedThisFrame;
+        public Vector2 position, delta, tilt;
+        public float pressure, twist;
+        public static bool supported => Current().supportedFlag;
+        bool supportedFlag;
+        static Pen? s_pen;
+        static int s_frame = -1;
+
+        // Null when no pen is near the screen.
+        public static Pen? current { get { Pen p = Current(); return p.inRange ? p : null; } }
+
+        internal static Pen Current()
+        {
+            if (s_pen != null && s_frame == Time.frameCount) return s_pen;
+            var p = new Pen();
+            string[] v = Native.ServiceString("input.pen").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            float F(int i) => i < v.Length ? float.Parse(v[i], System.Globalization.CultureInfo.InvariantCulture) : 0f;
+            if (v.Length >= 16)
+            {
+                p.inRange = F(0) != 0; p.tip = F(1) != 0;
+                p.position = new Vector2(F(2), F(3)); p.delta = new Vector2(F(4), F(5));
+                p.pressure = F(6); p.tilt = new Vector2(F(7), F(8)); p.twist = F(9);
+                p.eraser = F(10) != 0; p.barrelButton = F(11) != 0;
+                p.tipPressedThisFrame = F(12) != 0; p.tipReleasedThisFrame = F(13) != 0; p.barrelButtonPressedThisFrame = F(14) != 0;
+                p.supportedFlag = F(15) != 0;
+            }
+            s_pen = p;
+            s_frame = Time.frameCount;
+            return p;
+        }
+    }
+
     public static unsafe class Input
     {
         static int s_axisFrame = -1;
         static float s_horizontal, s_vertical;
+        static int s_touchFrame = -1;
+        static Touch[] s_touches = Array.Empty<Touch>();
+
+        // ---- touch ---------------------------------------------------------------------------------------
+        public static Touch[] touches
+        {
+            get
+            {
+                int frame = Time.frameCount;
+                if (frame == s_touchFrame) return s_touches;
+                s_touchFrame = frame;
+                var list = new List<Touch>();
+                foreach (string rec in Native.ServiceString("input.touches").Split(';', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string[] f = rec.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (f.Length < 10) continue;
+                    float F(int i) => float.Parse(f[i], System.Globalization.CultureInfo.InvariantCulture);
+                    var t = new Touch
+                    {
+                        fingerId = (int)F(0), position = new Vector2(F(1), F(2)), deltaPosition = new Vector2(F(3), F(4)),
+                        phase = (TouchPhase)(int)F(5), pressure = F(6), maximumPossiblePressure = 1f, radius = F(7), tapCount = (int)F(8),
+                        deltaTime = Time.deltaTime, type = TouchType.Direct,
+                    };
+                    t.rawPosition = t.position;
+                    list.Add(t);
+                }
+                s_touches = list.ToArray();
+                return s_touches;
+            }
+        }
+        public static int touchCount => touches.Length;
+        public static Touch GetTouch(int index)
+        {
+            Touch[] t = touches;
+            if (index < 0 || index >= t.Length) throw new ArgumentOutOfRangeException(nameof(index), "Index out of bounds (touchCount = " + t.Length + ")");
+            return t[index];
+        }
+        public static bool touchSupported => Native.ServiceFloat("input.touchSupported") != 0f;
+        public static bool stylusTouchSupported => Pen.supported;
+        public static bool multiTouchEnabled { get; set; } = true;
+        // Windows turns touches into mouse clicks as well (always on).
+        public static bool simulateMouseWithTouches => true;
+
+        // Desktop Windows has no motion sensors: these stay at rest.
+        public static Vector3 acceleration => Vector3.zero;
+        public static Gyroscope gyro { get; } = new Gyroscope();
 
         public static bool GetKey(KeyCode key) => Native.Api.InputKeyDown((int)key) != 0;
         public static bool GetKeyDown(KeyCode key) => Native.Api.InputKeyPressed((int)key) != 0;
@@ -395,6 +492,15 @@ namespace PrismEngine
         }
 
         public static float GetAxisRaw(string axisName) => Raw(axisName);
+
+        public sealed class Gyroscope
+        {
+            public bool enabled { get => false; set { } }
+            public Vector3 rotationRate => Vector3.zero;
+            public Vector3 gravity => new Vector3(0f, -1f, 0f);
+            public Vector3 userAcceleration => Vector3.zero;
+            public Quaternion attitude => Quaternion.identity;
+        }
 
         public static float GetAxis(string axisName)
         {
