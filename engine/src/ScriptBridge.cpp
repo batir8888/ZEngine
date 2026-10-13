@@ -91,8 +91,9 @@ int N_MouseReleased(int b) { return Engine::Get().inputEnabled && Input::MouseRe
 void N_MousePosition(float* xy) {
     Engine& e = Engine::Get();
     Vec2 p = Input::MousePosition();
-    xy[0] = p.x - e.inputOrigin.x;
-    xy[1] = (float)e.screenHeight - (p.y - e.inputOrigin.y);  // bottom-left origin
+    float is = std::max(e.inputScale, 1e-3f);
+    xy[0] = (p.x - e.inputOrigin.x) / is;
+    xy[1] = (float)e.screenHeight - (p.y - e.inputOrigin.y) / is;  // bottom-left origin
 }
 void N_MouseDelta(float* xy) {
     Vec2 d = Engine::Get().inputEnabled ? Input::MouseDelta() : Vec2{0, 0};

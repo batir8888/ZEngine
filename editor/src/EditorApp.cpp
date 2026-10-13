@@ -353,6 +353,9 @@ bool EditorApp::OpenProject(const fs::path& root) {
     currentFolder_ = "Assets";
     if (!batch_) RestoreScriptWindows();
     LoadGizmoSettings();
+    LoadGameViewSettings();
+    // Safe Mode offer: the project's code does not compile (FR-PRJ-06).
+    if (!batch_ && engine.Scripts().Ready() && !engine.ScriptsOk()) dialog_ = Dialog::SafeMode;
     OfferSceneRecovery();
 
     // Remember in recent list.
@@ -452,8 +455,10 @@ void EditorApp::MainLoop() {
                 if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
                 if (!engine.ScriptRebuildRunning() && engine.ScriptSourcesChanged()) engine.BeginRebuildScriptsAsync();
             }
-            if (engine.PollScriptRebuild())
+            if (engine.PollScriptRebuild()) {
                 SetStatus(engine.ScriptsOk() ? "Scripts compiled" : "Script compilation failed — see Console");
+                if (safeMode_ && engine.ScriptsOk()) ExitSafeMode("the scripts compile again");
+            }
             // Periodic backup of unsaved scene changes (crash recovery).
             if (engine.State() == PlayState::Edit && engine.SceneDirty() && t - lastBackup_ > 30.0 && !ephemeral_) {
                 lastBackup_ = t;
@@ -522,15 +527,18 @@ void EditorApp::MainLoop() {
             UpdateParticlePreview();
             BeginDockspace();
             DrawMenuBar();
-            DrawToolbar();
-            if (showHierarchy_) DrawHierarchy();
-            if (showInspector_) DrawInspector();
-            if (showProject_) DrawProject();
-            if (showConsole_) DrawConsole();
-            if (showScene_) DrawSceneView();
-            if (showGame_) DrawGameView();
-            if (showAnimation_) DrawAnimationWindow();
-            if (showAnimator_) DrawAnimatorWindow();
+            if (safeMode_) DrawSafeModeBar();
+            else DrawToolbar();
+            // Maximize On Play shows only the Game view; Safe Mode only Console, Project and Inspector.
+            bool full = !GameMaximized() && !safeMode_;
+            if (showHierarchy_ && full) DrawHierarchy();
+            if (showInspector_ && !GameMaximized()) DrawInspector();
+            if (showProject_ && !GameMaximized()) DrawProject();
+            if (showConsole_ && !GameMaximized()) DrawConsole();
+            if (showScene_ && full) DrawSceneView();
+            if ((showGame_ || GameMaximized()) && !safeMode_) DrawGameView();
+            if (showAnimation_ && full) DrawAnimationWindow();
+            if (showAnimator_ && full) DrawAnimatorWindow();
             if (showProfiler_) DrawProfiler();
             if (showTestRunner_ || testSession_.Running()) {
                 if (showTestRunner_) DrawTestRunner();
@@ -696,6 +704,12 @@ void EditorApp::RunAutomation(int frame) {
             else if (c.rfind("layout:", 0) == 0) ApplyLayout(c.substr(7));
             else if (c.rfind("save-layout:", 0) == 0) SaveLayout(c.substr(12));
             else if (c == "shortcuts") showShortcuts_ = true;
+            else if (c == "safe-mode") { dialog_ = Dialog::None; EnterSafeMode(); }
+            else if (c.rfind("game-size:", 0) == 0) {
+                for (int i = 0; i < (int)gameSizes_.size(); ++i) if (gameSizes_[(size_t)i].name == c.substr(10)) gameSizeIndex_ = i;
+            }
+            else if (c == "game-stats") showStats_ = true;
+            else if (c == "maximize-on-play") maximizeOnPlay_ = true;
             else if (c.rfind("append-file:", 0) == 0) {   // append-file:<project-relative path>|<text> (edits a script)
                 std::string rest = c.substr(12);
                 size_t bar = rest.find('|');
@@ -1377,6 +1391,44 @@ void EditorApp::DrawToolbar() {
     ImGui::End();
 }
 
+void EditorApp::EnterSafeMode() {
+    safeMode_ = true;
+    showConsole_ = showProject_ = showInspector_ = true;
+    pendingFocusWindow_ = "Console";
+    Log::Warn("Safe Mode: fix the script compilation errors; project code does not run until they compile");
+}
+
+void EditorApp::ExitSafeMode(const char* why) {
+    if (!safeMode_) return;
+    safeMode_ = false;
+    SetStatus(std::string("Left Safe Mode: ") + why);
+    Log::Info("Left Safe Mode: {}", why);
+}
+
+void EditorApp::DrawSafeModeBar() {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y));
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, 40));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.45f, 0.16f, 0.14f, 1));
+    ImGui::Begin("##safemode", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::SetCursorPos(ImVec2(12, 10));
+    ImGui::TextUnformatted("SAFE MODE");
+    ImGui::SameLine();
+    Engine& e = Engine::Get();
+    ImGui::TextDisabled("Fix the script compilation errors (see Console). Project code does not run.");
+    ImGui::SameLine(ImGui::GetWindowWidth() - 400);
+    if (ImGui::Button("Open C# Project")) OpenCSharpProject();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(e.ScriptRebuildRunning());
+    if (ImGui::Button(e.ScriptRebuildRunning() ? "Compiling..." : "Recompile")) e.BeginRebuildScriptsAsync();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Exit Safe Mode")) ExitSafeMode("closed by the user");
+    ImGui::End();
+    ImGui::PopStyleColor();
+}
+
 void EditorApp::BuildAndRun() {
     ProjectSettings& ps = Engine::Get().MutableSettings();
     if (ps.buildOutput.empty()) ps.buildOutput = Narrow((projectRoot_ / "Build" / ps.productName).wstring());
@@ -1398,6 +1450,7 @@ void EditorApp::DrawDialogs() {
             case Dialog::BuildResult: name = "Build Player##dlg"; break;
             case Dialog::Rename: name = "Rename##dlg"; break;
             case Dialog::SaveLayout: name = "Save Layout##dlg"; break;
+            case Dialog::SafeMode: name = "Script Compilation Errors##dlg"; break;
             default: break;
         }
         ImGui::OpenPopup(name);
@@ -1433,6 +1486,18 @@ void EditorApp::DrawDialogs() {
                         dialog_ = Dialog::None;
                         ImGui::CloseCurrentPopup();
                     }
+                    break;
+                }
+                case Dialog::SafeMode: {
+                    ImGui::TextUnformatted("This project's scripts have compilation errors.");
+                    ImGui::TextUnformatted("Safe Mode opens only the Console, Project and Inspector and runs no project code,\n"
+                                           "so you can fix the errors. It ends by itself once the scripts compile.");
+                    ImGui::Spacing();
+                    if (ImGui::Button("Enter Safe Mode", ImVec2(140, 0))) { EnterSafeMode(); dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Ignore", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Quit", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); window_.RequestClose(); }
                     break;
                 }
                 case Dialog::SaveLayout: {

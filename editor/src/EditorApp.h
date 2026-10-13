@@ -192,7 +192,7 @@ private:
     void OpenControllerInEditor(const std::string& path);
     bool AnimationAutomation(const std::string& command);   // test driver hooks
     GameObject* CreateUIElement(const std::string& kind);
-    void UpdateUIEditing(ImVec2 imgMin, int iw, int ih);
+    void UpdateUIEditing(ImVec2 imgMin, int iw, int ih, float scale = 1.0f);
     void DrawDialogs();
     void BuildDefaultLayout(unsigned dockId);
 
@@ -412,8 +412,20 @@ private:
     ImVec2 sceneImageMin_{0, 0};
     bool sceneHovered_ = false, sceneFocused_ = false;
     bool gameHovered_ = false, gameFocused_ = false;
-    int gameAspect_ = 0;          // 0 free, 1 16:9, 2 4:3, 3 1:1
-    bool showStats_ = true;
+    // Game view (FR-PLY-02).
+    struct GameViewSize { std::string name; int w = 0, h = 0; float aspect = 0; };   // fixed resolution, or aspect, or free
+    std::vector<GameViewSize> gameSizes_;
+    int builtinGameSizes_ = 0, gameSizeIndex_ = 0, customGameW_ = 1920, customGameH_ = 1080;
+    float gameScale_ = 0, gameFitScale_ = 1;   // 0 = fit
+    bool showStats_ = false, gameGizmos_ = false, gameRender_ = true, maximizeOnPlay_ = false, muteAudio_ = false;
+    void LoadGameViewSettings();
+    void SaveGameViewSettings();
+    bool GameMaximized() const { return maximizeOnPlay_ && Engine::Get().State() != PlayState::Edit; }
+    // Safe mode (FR-PRJ-06): opened with script errors, no project code runs until they are fixed.
+    bool safeMode_ = false;
+    void EnterSafeMode();
+    void ExitSafeMode(const char* why);
+    void DrawSafeModeBar();
     Vec2 sceneImageSize_{1, 1};
     Mat4 sceneView_, sceneProj_;
     Vec3 eulerCache_;
@@ -460,7 +472,7 @@ private:
     int selectedLog_ = -1;
 
     // dialogs
-    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename, SaveLayout } dialog_ = Dialog::None;
+    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename, SaveLayout, SafeMode } dialog_ = Dialog::None;
     std::string pendingOpenScene_;
     std::string dialogText_;
     char nameBuf_[256] = {};

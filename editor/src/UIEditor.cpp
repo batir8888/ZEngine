@@ -89,14 +89,15 @@ GameObject* EditorApp::CreateUIElement(const std::string& kind) {
     return created;
 }
 
-void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih) {
+void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih, float s) {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) { uiDragMode_ = 0; return; }
     Scene& scene = e.GetScene();
     UISystem& ui = e.UI();
     ImGuiIO& io = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    Vec2 mouse{io.MousePos.x - imgMin.x, io.MousePos.y - imgMin.y};
+    s = std::max(s, 1e-3f);   // display pixels per render-target pixel
+    Vec2 mouse{(io.MousePos.x - imgMin.x) / s, (io.MousePos.y - imgMin.y) / s};
     const bool inside = gameHovered_ && mouse.x >= 0 && mouse.y >= 0 && mouse.x < (float)iw && mouse.y < (float)ih;
 
     GameObject* sel = SelectedObject();
@@ -109,7 +110,7 @@ void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih) {
     std::vector<Handle> handles;
     if (haveRect) {
         // corners: 0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left (pixels, y down)
-        auto P = [&](Vec2 v) { return ImVec2(imgMin.x + v.x, imgMin.y + v.y); };
+        auto P = [&](Vec2 v) { return ImVec2(imgMin.x + v.x * s, imgMin.y + v.y * s); };
         auto mid = [&](Vec2 a, Vec2 b) { return Vec2{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f}; };
         handles = {{-1, 1, P(corners[0])},  {1, 1, P(corners[1])},  {1, -1, P(corners[2])},  {-1, -1, P(corners[3])},
                    {0, 1, P(mid(corners[0], corners[1]))},  {1, 0, P(mid(corners[1], corners[2]))},
@@ -143,7 +144,7 @@ void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih) {
             uiDragMode_ = 0;
         } else if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
             float ppu = std::max(ui.PixelsPerUnit(sel->id), 1e-4f);
-            float dx = io.MouseDelta.x / ppu, dy = -io.MouseDelta.y / ppu;   // canvas units, y up
+            float dx = io.MouseDelta.x / (ppu * s), dy = -io.MouseDelta.y / (ppu * s);   // canvas units, y up
             if (uiDragMode_ == 1) {
                 rt->anchoredPosition.x += dx;
                 rt->anchoredPosition.y += dy;

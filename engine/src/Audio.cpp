@@ -462,7 +462,13 @@ void AudioSystem::Shutdown() {
 
 void AudioSystem::SetMasterVolume(float v) {
     master_ = std::max(0.0f, v);
-    if (impl_ && impl_->started) ma_engine_set_volume(&impl_->engine, master_);
+    if (impl_ && impl_->started) ma_engine_set_volume(&impl_->engine, muted_ ? 0.0f : master_);
+}
+
+void AudioSystem::SetMuted(bool muted) {
+    if (muted == muted_) return;
+    muted_ = muted;
+    if (impl_ && impl_->started) ma_engine_set_volume(&impl_->engine, muted_ ? 0.0f : master_);
 }
 
 void AudioSystem::SetGroupVolume(const std::string& group, float v) {

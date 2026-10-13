@@ -257,7 +257,7 @@ void EditorApp::DrawSceneView() {
     SyncSceneVisibility();
 
     // Compact options row.
-    ImGui::SetCursorPos(ImVec2(6, 4));
+    ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
     if (ImGui::Button(wireframe_ ? "Wireframe" : "Shaded")) wireframe_ = !wireframe_;
     ImGui::SameLine();
@@ -624,63 +624,199 @@ void EditorApp::BoxSelect(const ImVec2& a, const ImVec2& b, const ImVec2& imgMin
 }
 
 // ------------------------------ game view ------------------------------------
+// Game view (FR-PLY-02): aspect ratios and fixed resolutions (plus custom sizes), display scale, statistics, gizmos,
+// rendering on/off, Maximize On Play and Mute Audio. Settings are kept in Library/GameView.json.
+void EditorApp::LoadGameViewSettings() {
+    gameSizes_ = {{"Free Aspect", 0, 0, 0},     {"16:9", 0, 0, 16.0f / 9.0f}, {"16:10", 0, 0, 16.0f / 10.0f},
+                  {"4:3", 0, 0, 4.0f / 3.0f},   {"5:4", 0, 0, 5.0f / 4.0f},   {"1:1", 0, 0, 1.0f},
+                  {"21:9", 0, 0, 21.0f / 9.0f}, {"Full HD (1920x1080)", 1920, 1080, 0}, {"HD (1280x720)", 1280, 720, 0},
+                  {"QHD (2560x1440)", 2560, 1440, 0}, {"Portrait (1080x1920)", 1080, 1920, 0}};
+    builtinGameSizes_ = (int)gameSizes_.size();
+    std::string text;
+    if (!ReadTextFile(projectRoot_ / "Library" / "GameView.json", text)) return;
+    Json j = Json::parse(text, nullptr, false);
+    if (!j.is_object()) return;
+    if (j.contains("custom") && j["custom"].is_array())
+        for (auto& c : j["custom"])
+            if (c.is_object()) gameSizes_.push_back({c.value("name", std::string("Custom")), c.value("w", 0), c.value("h", 0), 0});
+    gameSizeIndex_ = std::clamp(j.value("size", 0), 0, (int)gameSizes_.size() - 1);
+    gameScale_ = std::clamp(j.value("scale", 0.0f), 0.0f, 8.0f);
+    showStats_ = j.value("stats", showStats_);
+    gameGizmos_ = j.value("gizmos", false);
+    gameRender_ = j.value("render", true);
+    maximizeOnPlay_ = j.value("maximizeOnPlay", false);
+    muteAudio_ = j.value("muteAudio", false);
+}
+
+void EditorApp::SaveGameViewSettings() {
+    if (ephemeral_ || !hasProject_) return;
+    Json custom = Json::array();
+    for (size_t i = (size_t)builtinGameSizes_; i < gameSizes_.size(); ++i)
+        custom.push_back(Json::object({{"name", gameSizes_[i].name}, {"w", gameSizes_[i].w}, {"h", gameSizes_[i].h}}));
+    Json j = Json::object({{"size", gameSizeIndex_}, {"scale", gameScale_}, {"stats", showStats_}, {"gizmos", gameGizmos_},
+                           {"render", gameRender_}, {"maximizeOnPlay", maximizeOnPlay_}, {"muteAudio", muteAudio_}, {"custom", custom}});
+    WriteTextFile(projectRoot_ / "Library" / "GameView.json", j.dump(2));
+}
+
 void EditorApp::DrawGameView() {
     Engine& e = Engine::Get();
+    bool maximized = maximizeOnPlay_ && e.State() != PlayState::Edit;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    bool open = ImGui::Begin("Game", &showGame_);
+    bool open;
+    if (maximized) {
+        // Covers the whole dock area while playing; the docked windows keep their places.
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float toolbarH = 40.0f;
+        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
+        ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+        open = ImGui::Begin("Game (Maximized)###GameMax", nullptr,
+                            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    } else {
+        open = ImGui::Begin("Game", &showGame_);
+    }
     ImGui::PopStyleVar();
     if (!open) { ImGui::End(); gameHovered_ = gameFocused_ = false; return; }
+    if (gameSizes_.empty()) LoadGameViewSettings();
 
-    ImGui::SetCursorPos(ImVec2(6, 4));
+    // ---- toolbar
+    bool changed = false;
+    ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
-    ImGui::SetNextItemWidth(100);
-    const char* aspects[] = {"Free aspect", "16:9", "4:3", "1:1"};
-    ImGui::Combo("##aspect", &gameAspect_, aspects, 4);
+    ImGui::SetNextItemWidth(150);
+    gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
+    if (ImGui::BeginCombo("##gamesize", gameSizes_[(size_t)gameSizeIndex_].name.c_str())) {
+        for (int i = 0; i < (int)gameSizes_.size(); ++i) {
+            if (i == builtinGameSizes_) ImGui::Separator();
+            ImGui::PushID(i);
+            if (ImGui::Selectable(gameSizes_[(size_t)i].name.c_str(), i == gameSizeIndex_)) { gameSizeIndex_ = i; changed = true; }
+            if (i >= builtinGameSizes_ && ImGui::BeginPopupContextItem("##custom")) {
+                if (ImGui::MenuItem("Remove")) {
+                    gameSizes_.erase(gameSizes_.begin() + i);
+                    if (gameSizeIndex_ >= (int)gameSizes_.size()) gameSizeIndex_ = 0;
+                    changed = true;
+                    ImGui::EndPopup();
+                    ImGui::PopID();
+                    break;
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+        }
+        ImGui::Separator();
+        ImGui::TextDisabled("Custom size");
+        ImGui::SetNextItemWidth(70);
+        ImGui::InputInt("##cw", &customGameW_, 0);
+        ImGui::SameLine();
+        ImGui::TextUnformatted("x");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(70);
+        ImGui::InputInt("##ch", &customGameH_, 0);
+        ImGui::SameLine();
+        if (ImGui::Button("Add") && customGameW_ > 0 && customGameH_ > 0) {
+            gameSizes_.push_back({std::to_string(customGameW_) + "x" + std::to_string(customGameH_), customGameW_, customGameH_, 0});
+            gameSizeIndex_ = (int)gameSizes_.size() - 1;
+            changed = true;
+        }
+        ImGui::EndCombo();
+    }
+    const GameViewSize& size = gameSizes_[(size_t)gameSizeIndex_];
     ImGui::SameLine();
-    ImGui::Checkbox("Stats", &showStats_);
+    ImGui::SetNextItemWidth(110);
+    float shownScale = gameScale_ > 0 ? gameScale_ : gameFitScale_;
+    if (ImGui::SliderFloat("##scale", &shownScale, 0.1f, 4.0f, "Scale %.2fx", ImGuiSliderFlags_Logarithmic)) { gameScale_ = shownScale; changed = true; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Double-click: fit to the window");
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) { gameScale_ = 0; changed = true; }
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Maximize On Play", &maximizeOnPlay_);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Mute Audio", &muteAudio_)) changed = true;
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Stats", &showStats_);
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Gizmos", &gameGizmos_);
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Render", &gameRender_);
     ImGui::PopStyleVar();
+    if (changed) SaveGameViewSettings();
+    e.Audio().SetMuted(muteAudio_);
 
+    // ---- size of the render target and of its display
     ImVec2 avail = ImGui::GetContentRegionAvail();
     if (avail.x < 8 || avail.y < 8) { ImGui::End(); return; }
-    float w = avail.x, h = avail.y;
-    float ratios[] = {0, 16.0f / 9.0f, 4.0f / 3.0f, 1.0f};
-    if (gameAspect_ > 0) {
-        float r = ratios[gameAspect_];
-        if (w / h > r) w = h * r; else h = w / r;
+    float rw = avail.x, rh = avail.y;   // render target size
+    if (size.w > 0 && size.h > 0) { rw = (float)size.w; rh = (float)size.h; }
+    else if (size.aspect > 0) {
+        if (rw / rh > size.aspect) rw = rh * size.aspect; else rh = rw / size.aspect;
     }
-    int iw = std::max(1, (int)w), ih = std::max(1, (int)h);
+    gameFitScale_ = std::min(avail.x / rw, avail.y / rh);
+    if (size.w == 0) gameFitScale_ = std::min(gameFitScale_, 1.0f);
+    float scale = gameScale_ > 0 ? gameScale_ : gameFitScale_;
+    // Aspect/free sizes render at the displayed size (sharp), fixed resolutions at their own size.
+    if (size.w == 0) { rw *= scale; rh *= scale; scale = 1.0f; }
+    int iw = std::max(1, (int)rw), ih = std::max(1, (int)rh);
     if (!gameRT_) gameRT_ = renderer_.CreateRenderTarget(iw, ih);
-    else renderer_.ResizeRenderTarget(*gameRT_, iw, ih);
+    else if (gameRT_->width != iw || gameRT_->height != ih) renderer_.ResizeRenderTarget(*gameRT_, iw, ih);
     gameSize_ = ImVec2((float)iw, (float)ih);
+    float dw = iw * scale, dh = ih * scale;
 
+    ImGui::BeginChild("##gameimage", ImVec2(0, 0), ImGuiChildFlags_None,
+                      (dw > avail.x + 1 || dh > avail.y + 1) ? ImGuiWindowFlags_HorizontalScrollbar : ImGuiWindowFlags_NoScrollbar);
     ImVec2 start = ImGui::GetCursorScreenPos();
-    float offX = (avail.x - w) * 0.5f, offY = (avail.y - h) * 0.5f;
-    ImGui::SetCursorScreenPos(ImVec2(start.x + std::max(0.0f, offX), start.y + std::max(0.0f, offY)));
+    float offX = std::max(0.0f, (avail.x - dw) * 0.5f), offY = std::max(0.0f, (avail.y - dh) * 0.5f);
+    ImGui::SetCursorScreenPos(ImVec2(start.x + offX, start.y + offY));
     ImVec2 imgMin = ImGui::GetCursorScreenPos();
-    ImGui::Image((ImTextureID)(intptr_t)gameRT_->srv.Get(), ImVec2((float)iw, (float)ih));
+    if (gameRender_) ImGui::Image((ImTextureID)(intptr_t)gameRT_->srv.Get(), ImVec2(dw, dh));
+    else ImGui::Dummy(ImVec2(dw, dh));
     gameHovered_ = ImGui::IsItemHovered();
-    gameFocused_ = ImGui::IsWindowFocused();
+    gameFocused_ = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 
-    // Input mapping for scripts.
+    // Input mapping for scripts (pixels of the render target).
     e.inputOrigin = {imgMin.x, imgMin.y};
+    e.inputScale = scale;
     e.screenWidth = iw;
     e.screenHeight = ih;
 
-    UpdateUIEditing(imgMin, iw, ih);
+    UpdateUIEditing(imgMin, iw, ih, scale);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (!gameRender_) {
+        dl->AddRectFilled(imgMin, ImVec2(imgMin.x + dw, imgMin.y + dh), IM_COL32(24, 25, 29, 255));
+        const char* msg = "Rendering disabled";
+        ImVec2 ts = ImGui::CalcTextSize(msg);
+        dl->AddText(ImVec2(imgMin.x + (dw - ts.x) * 0.5f, imgMin.y + dh * 0.5f), IM_COL32(170, 170, 180, 255), msg);
+    }
     if (e.State() != PlayState::Edit) {
         ImU32 col = e.State() == PlayState::Paused ? IM_COL32(230, 160, 40, 255) : IM_COL32(60, 130, 230, 255);
-        dl->AddRect(imgMin, ImVec2(imgMin.x + iw, imgMin.y + ih), col, 0, 0, 2.0f);
+        dl->AddRect(imgMin, ImVec2(imgMin.x + dw, imgMin.y + dh), col, 0, 0, 2.0f);
     }
-    if (!FindMainCamera(e.GetScene())) {
+    if (gameRender_ && !FindMainCamera(e.GetScene())) {
         const char* msg = "No camera rendering";
         ImVec2 ts = ImGui::CalcTextSize(msg);
-        dl->AddText(ImVec2(imgMin.x + (iw - ts.x) * 0.5f, imgMin.y + ih * 0.5f), IM_COL32(240, 200, 120, 255), msg);
+        dl->AddText(ImVec2(imgMin.x + (dw - ts.x) * 0.5f, imgMin.y + dh * 0.5f), IM_COL32(240, 200, 120, 255), msg);
     }
+    ImGui::EndChild();
+
     if (showStats_) {
-        std::string txt = std::format("{:.0f} FPS   {} tris   {}x{}", fpsSmooth_, renderer_.Stats().triangles, iw, ih);
-        dl->AddText(ImVec2(imgMin.x + 8, imgMin.y + 6), IM_COL32(240, 240, 245, 200), txt.c_str());
+        // Statistics panel (top-right of the view).
+        const RendererStats& s = renderer_.Stats();
+        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        ImGui::SetNextWindowPos(ImVec2(wp.x + ws.x - 10, wp.y + 34), ImGuiCond_Always, ImVec2(1, 0));
+        ImGui::SetNextWindowBgAlpha(0.78f);
+        if (ImGui::Begin("##gamestats", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking |
+                                                     ImGuiWindowFlags_NoInputs)) {
+            ImGui::TextUnformatted("Statistics");
+            ImGui::Separator();
+            ImGui::Text("FPS          %.0f (%.1f ms)", fpsSmooth_, 1000.0f / std::max(fpsSmooth_, 1.0f));
+            ImGui::Text("Draw calls   %d", (int)s.drawCalls);
+            ImGui::Text("Triangles    %d", (int)s.triangles);
+            ImGui::Text("Lights       %d", (int)s.lights);
+            ImGui::Text("Screen       %dx%d (x%.2f)", iw, ih, scale);
+            ImGui::Text("Objects      %d", (int)e.GetScene().Objects().size());
+            ImGui::Text("Audio        %s", muteAudio_ ? "muted" : "on");
+        }
+        ImGui::End();
     }
     ImGui::End();
 }
@@ -829,11 +965,12 @@ void EditorApp::RenderViews() {
     Engine& e = Engine::Get();
     Scene& scene = e.GetScene();
 
-    // Game view first (script debug lines only, no editor gizmos).
-    if (showGame_ && gameRT_) {
+    // Game view first (script debug lines; script gizmos when its Gizmos toggle is on).
+    if ((showGame_ || GameMaximized()) && gameRT_ && gameRender_) {
         ViewParams vp;
         vp.drawDebugLines = true;
         for (const auto& l : e.DebugLines()) renderer_.DrawLine(l.a, l.b, l.color, true);
+        if (gameGizmos_) for (const auto& l : e.GizmoLines()) renderer_.DrawLine(l.a, l.b, l.color, true);
         float aspect = (float)gameRT_->width / (float)std::max(gameRT_->height, 1);
         if (Camera* cam = FindMainCamera(scene)) {
             vp.view = cam->View();
@@ -856,7 +993,7 @@ void EditorApp::RenderViews() {
         renderer_.DrawUI(ui, *gameRT_);
     }
 
-    if (showScene_ && sceneRT_) {
+    if (showScene_ && sceneRT_ && !GameMaximized() && !safeMode_) {
         BuildSceneOverlays();
         ViewParams vp;
         float aspect = (float)sceneRT_->width / (float)std::max(sceneRT_->height, 1);
