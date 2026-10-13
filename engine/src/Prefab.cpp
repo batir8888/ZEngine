@@ -159,6 +159,14 @@ void ApplyObject(GameObject& go, const Json& pobj, bool instanceRoot, const std:
     }
 }
 
+// Non-zero while prefabs are being resolved/merged in a scratch scene: the bookkeeping of what the open scene
+// was last synchronised with must not change then.
+int g_scratch = 0;
+struct ScratchScope {
+    ScratchScope() { ++g_scratch; }
+    ~ScratchScope() { --g_scratch; }
+};
+
 std::unordered_map<std::string, uint64_t>& SyncStamps() {
     static std::unordered_map<std::string, uint64_t> m;
     return m;
@@ -220,8 +228,10 @@ GameObject* PrefabSystem::Instantiate(Scene& scene, const std::string& ref, Tran
         go->prefabRemoved.clear();
     }
     roots[0]->prefabRoot = true;
-    SyncStamps()[ref] = AssetDatabase::Get().PrefabStamp(ref);
-    LastDocs()[ref] = *doc;
+    if (!g_scratch) {
+        SyncStamps()[ref] = AssetDatabase::Get().PrefabStamp(ref);
+        LastDocs()[ref] = *doc;
+    }
     return roots[0];
 }
 
@@ -288,8 +298,10 @@ void PrefabSystem::Sync(Scene& scene, GameObject& root) {
         ApplyObject(*it->second, o, it->second == &root, srcToInst);
     }
     scene.BumpStructure();
-    SyncStamps()[root.prefabAsset] = AssetDatabase::Get().PrefabStamp(root.prefabAsset);
-    LastDocs()[root.prefabAsset] = *doc;
+    if (!g_scratch) {
+        SyncStamps()[root.prefabAsset] = AssetDatabase::Get().PrefabStamp(root.prefabAsset);
+        LastDocs()[root.prefabAsset] = *doc;
+    }
 }
 
 void PrefabSystem::SyncAll(Scene& scene) {
@@ -328,10 +340,10 @@ bool PrefabSystem::CheckForChanges(Scene& scene) {
 namespace {
 
 // Builds the asset document for an instance, assigning fresh document ids to objects without one.
-Json BuildAssetDoc(GameObject& root, std::unordered_map<ObjectId, ObjectId>& idMap) {
+Json BuildAssetDoc(GameObject& root, std::unordered_map<ObjectId, ObjectId>& idMap, ObjectId firstFree = 1) {
     std::vector<GameObject*> all;
     Subtree(root, all);
-    ObjectId next = 1;
+    ObjectId next = firstFree;
     for (GameObject* g : all)
         if (g->prefabAsset == root.prefabAsset && g->prefabSource) next = std::max(next, g->prefabSource + 1);
     if (root.prefabAsset.empty())
@@ -350,31 +362,229 @@ Json BuildAssetDoc(GameObject& root, std::unordered_map<ObjectId, ObjectId>& idM
     return doc;
 }
 
+bool HasLinks(const Json& doc) {
+    for (const Json& o : doc["objects"])
+        if (o.is_object() && o.contains("prefab")) return true;
+    return false;
+}
+
+ObjectId MaxDocId(const Json& doc) {
+    ObjectId m = 0;
+    for (const Json& o : doc["objects"]) if (o.is_object()) m = std::max(m, o.value("id", 0u));
+    return m;
+}
+
+// Document id for an object that a nested prefab added after the outer prefab was last saved: derived from the
+// nested instance and the object's id in the nested asset, so every resolution gives it the same id.
+ObjectId DerivedId(ObjectId nestedRootDocId, ObjectId src) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t v : {(uint64_t)nestedRootDocId, (uint64_t)src}) {
+        for (int i = 0; i < 4; ++i) { h ^= (v >> (i * 8)) & 0xFF; h *= 1099511628211ull; }
+    }
+    return 0x40000000u | (ObjectId)(h & 0x3FFFFFFFu);
+}
+
+// The asset document an instance was synchronised with (current one in scratch scenes).
+std::shared_ptr<const Json> SyncedDoc(const std::string& asset) {
+    if (!g_scratch) {
+        auto it = LastDocs().find(asset);
+        if (it != LastDocs().end()) return std::make_shared<const Json>(it->second);
+    }
+    return AssetDatabase::Get().LoadPrefabDoc(asset);
+}
+
+// Loads a stored prefab document into a scratch scene with its nested prefabs brought up to date.
+// Fills doc id <-> object maps and returns the prefab root.
+GameObject* LoadResolved(Scene& temp, const Json& raw, std::unordered_map<ObjectId, GameObject*>& docToGo,
+                         std::unordered_map<ObjectId, ObjectId>& goToDoc) {
+    std::unordered_map<ObjectId, GameObject*> created;
+    auto roots = SceneSerializer::InstantiateMapped(temp, raw, nullptr, created);
+    if (roots.empty()) return nullptr;
+    PrefabSystem::SyncAll(temp);
+    for (auto& [d, go] : created) { docToGo[d] = go; goToDoc[go->id] = d; }
+    for (GameObject* go : temp.Objects()) {
+        if (goToDoc.contains(go->id)) continue;
+        GameObject* r = PrefabSystem::RootOf(*go);
+        ObjectId rd = r && goToDoc.contains(r->id) ? goToDoc[r->id] : 0;
+        ObjectId d = DerivedId(rd, go->prefabSource);
+        while (docToGo.contains(d)) ++d;
+        docToGo[d] = go;
+        goToDoc[go->id] = d;
+    }
+    ObjectId rootDoc = raw["objects"][0].value("id", 0u);
+    return docToGo.contains(rootDoc) ? docToGo[rootDoc] : roots[0];
+}
+
+Json WriteDoc(GameObject& root, const std::unordered_map<ObjectId, ObjectId>& goToDoc, bool links) {
+    Json doc = SceneSerializer::SaveAsset(root, goToDoc, links);
+    for (Json& o : doc["objects"]) {
+        if (!o.contains("components")) continue;
+        for (Json& c : o["components"])
+            if (c.contains("props") && c["props"].contains("fields")) RemapRefs(c["props"]["fields"], goToDoc, true);
+    }
+    return doc;
+}
+
+// Stores a flattened document as the prefab `ref`. When the stored file has nested prefabs (or is a variant), the
+// flat state is merged into it so the links survive and only differences from the nested assets become overrides.
+bool WriteFlatDoc(const std::string& ref, const Json& flat) {
+    auto& db = AssetDatabase::Get();
+    std::string path = db.PathFromRef(ref);
+    if (path.empty()) return false;
+    auto raw = db.LoadPrefabRawDoc(ref);
+    Json out;
+    if (!raw || !HasLinks(*raw)) {
+        out = flat;
+    } else {
+        ScratchScope scratch;
+        Scene temp;
+        std::unordered_map<ObjectId, GameObject*> docToGo;
+        std::unordered_map<ObjectId, ObjectId> goToDoc;
+        if (!LoadResolved(temp, *raw, docToGo, goToDoc)) return false;
+        std::unordered_set<ObjectId> keep;
+        // Objects: create missing ones, then parents and plain properties.
+        for (const Json& fo : flat["objects"]) {
+            ObjectId d = fo.value("id", 0u);
+            keep.insert(d);
+            if (!docToGo.contains(d)) {
+                GameObject* go = temp.Create(fo.value("name", std::string("GameObject")));
+                docToGo[d] = go;
+                goToDoc[go->id] = d;
+            }
+        }
+        std::unordered_map<ObjectId, ObjectId> docToTemp;
+        for (auto& [d, go] : docToGo) docToTemp[d] = go->id;
+        for (const Json& fo : flat["objects"]) {
+            GameObject* go = docToGo[fo.value("id", 0u)];
+            ObjectId pd = fo.value("parent", 0u);
+            Transform* parent = pd && docToGo.contains(pd) ? docToGo[pd]->transform : nullptr;
+            if (go->transform->Parent() != parent) go->transform->SetParent(parent, false);
+            go->name = fo.value("name", go->name);
+            go->active = fo.value("active", true);
+            go->tag = fo.value("tag", std::string("Untagged"));
+            go->layer = fo.value("layer", 0);
+            go->staticFlags = fo.value("static", 0);
+            std::vector<Component*> old;
+            for (auto& c : go->Components()) if (c.get() != go->transform) old.push_back(c.get());
+            for (Component* c : old) go->RemoveComponent(c);
+            if (!fo.contains("components")) continue;
+            for (const Json& cj : fo["components"]) {
+                std::string type = cj.value("type", std::string());
+                Component* c = type == "Transform" ? go->transform : go->AddComponent(type);
+                if (!c) continue;
+                c->enabled = cj.value("enabled", true);
+                if (!cj.contains("props")) continue;
+                Json props = cj["props"];
+                if (type == "Script" && props.contains("fields")) RemapRefs(props["fields"], docToTemp, true);
+                JsonReader r(props);
+                c->Describe(r);
+            }
+        }
+        // Objects deleted from the prefab (children of deleted objects go with them).
+        std::vector<GameObject*> gone;
+        for (auto& [d, go] : docToGo)
+            if (!keep.contains(d)) gone.push_back(go);
+        for (GameObject* go : gone) {
+            bool underGone = false;
+            for (Transform* t = go->transform->Parent(); t && !underGone; t = t->Parent())
+                underGone = std::find(gone.begin(), gone.end(), t->gameObject) != gone.end();
+            if (!underGone) temp.DestroyImmediate(go);
+        }
+        // What now differs from the nested assets / the variant base becomes their overrides.
+        for (GameObject* go : temp.Objects())
+            if (go->prefabRoot && !go->prefabAsset.empty())
+                if (auto nd = db.LoadPrefabDoc(go->prefabAsset)) RefreshRoot(*go, *nd);
+        ObjectId rootDoc = flat["objects"][0].value("id", 0u);
+        if (!docToGo.contains(rootDoc)) return false;
+        out = WriteDoc(*docToGo[rootDoc], goToDoc, true);
+    }
+    if (!WriteTextFile(db.AbsolutePath(path), out.dump(2) + "\n")) return false;
+    db.InvalidatePrefab(ref);
+    return true;
+}
+
 }  // namespace
 
-bool PrefabSystem::CreateAsset(Scene& scene, GameObject& root, const std::string& folder, std::string& outPath) {
+Json PrefabSystem::ResolveDoc(const Json& raw) {
+    ScratchScope scratch;
+    Scene temp;
+    std::unordered_map<ObjectId, GameObject*> docToGo;
+    std::unordered_map<ObjectId, ObjectId> goToDoc;
+    GameObject* root = LoadResolved(temp, raw, docToGo, goToDoc);
+    return root ? WriteDoc(*root, goToDoc, false) : raw;
+}
+
+std::string PrefabSystem::BaseOf(const std::string& ref) {
+    auto raw = AssetDatabase::Get().LoadPrefabRawDoc(ref);
+    if (!raw || (*raw)["objects"].empty()) return {};
+    const Json& r = (*raw)["objects"][0];
+    return r.contains("prefab") && r["prefab"].value("root", false) ? r["prefab"].value("asset", std::string()) : std::string();
+}
+
+std::vector<std::string> PrefabSystem::NestedOf(const std::string& ref) {
+    std::vector<std::string> out;
+    auto raw = AssetDatabase::Get().LoadPrefabRawDoc(ref);
+    if (!raw) return out;
+    bool first = true;
+    for (const Json& o : (*raw)["objects"]) {
+        bool isRoot = first;
+        first = false;
+        if (isRoot || !o.contains("prefab") || !o["prefab"].value("root", false)) continue;
+        std::string a = o["prefab"].value("asset", std::string());
+        if (!a.empty() && std::find(out.begin(), out.end(), a) == out.end()) out.push_back(a);
+    }
+    return out;
+}
+
+bool PrefabSystem::CreateVariant(const std::string& baseRef, std::string& outPath) {
     auto& db = AssetDatabase::Get();
+    std::string basePath = db.PathFromRef(baseRef);
+    if (basePath.empty()) return false;
+    ScratchScope scratch;
+    Scene temp;
+    GameObject* r = Instantiate(temp, baseRef, nullptr);
+    if (!r) return false;
+    r->name = Narrow(fs::path(Widen(basePath)).stem().wstring()) + " Variant";
+    std::string folder = basePath.substr(0, basePath.find_last_of('/'));
+    return CreateAsset(temp, *r, folder, outPath, true);
+}
+
+bool PrefabSystem::CreateAsset(Scene& scene, GameObject& root, const std::string& folder, std::string& outPath, bool variant) {
+    auto& db = AssetDatabase::Get();
+    if (variant && (!root.prefabRoot || root.prefabAsset.empty())) return false;
     outPath = db.UniquePath(folder, root.name, ".prefab");
-    std::unordered_map<ObjectId, ObjectId> idMap;
-    // Detach any existing link so ids are taken from the scene.
     std::vector<GameObject*> all;
     Subtree(root, all);
-    std::string oldAsset = root.prefabAsset;
-    for (GameObject* g : all) { g->prefabAsset.clear(); g->prefabSource = 0; g->prefabRoot = false; g->prefabOverrides.clear(); g->prefabRemoved.clear(); }
-    (void)oldAsset;
-    Json doc = BuildAssetDoc(root, idMap);
+    auto unlink = [](GameObject* g) { g->prefabAsset.clear(); g->prefabSource = 0; g->prefabRoot = false; g->prefabOverrides.clear(); g->prefabRemoved.clear(); };
+    // Nested instances keep their links (with up-to-date overrides); objects of the prefab `root` belongs to are
+    // copied unless a variant is made; objects whose instance root is outside the subtree become plain objects.
+    for (GameObject* g : all) {
+        if (g->prefabAsset.empty()) continue;
+        GameObject* r = RootOf(*g);
+        bool inside = r && std::find(all.begin(), all.end(), r) != all.end();
+        if (!inside || (!variant && r == &root)) unlink(g);
+    }
+    for (GameObject* g : all)
+        if (g->prefabRoot && !g->prefabAsset.empty())
+            if (auto d = SyncedDoc(g->prefabAsset)) RefreshRoot(*g, *d);
+    std::unordered_map<ObjectId, ObjectId> idMap;
+    for (GameObject* g : all) idMap[g->id] = g->id;
+    Json doc = WriteDoc(root, idMap, true);
     if (!WriteTextFile(db.AbsolutePath(outPath), doc.dump(2) + "\n")) return false;
     db.Refresh();
     std::string ref = db.RefFromPath(outPath);
     if (ref.empty()) return false;
+    // The objects become one instance of the new asset (its resolved form has the same ids).
     for (GameObject* g : all) {
+        unlink(g);
         g->prefabAsset = ref;
-        g->prefabSource = idMap[g->id];
-        g->prefabRoot = false;
+        g->prefabSource = g->id;
     }
     root.prefabRoot = true;
-    SyncStamps()[ref] = db.PrefabStamp(ref);
-    LastDocs()[ref] = doc;
+    if (!g_scratch) {
+        SyncStamps()[ref] = db.PrefabStamp(ref);
+        if (auto resolved = db.LoadPrefabDoc(ref)) LastDocs()[ref] = *resolved;
+    }
     (void)scene;
     return true;
 }
@@ -385,9 +595,12 @@ bool PrefabSystem::Apply(Scene& scene, GameObject& root) {
     std::string path = db.PathFromRef(root.prefabAsset);
     if (path.empty()) return false;
     std::unordered_map<ObjectId, ObjectId> idMap;
-    Json doc = BuildAssetDoc(root, idMap);
-    if (!WriteTextFile(db.AbsolutePath(path), doc.dump(2) + "\n")) return false;
-    db.InvalidatePrefab(root.prefabAsset);
+    ObjectId firstFree = 1;
+    if (auto raw = db.LoadPrefabRawDoc(root.prefabAsset)) firstFree = MaxDocId(*raw) + 1;
+    Json flat = BuildAssetDoc(root, idMap, firstFree);
+    if (!WriteFlatDoc(root.prefabAsset, flat)) return false;
+    auto resolved = db.LoadPrefabDoc(root.prefabAsset);
+    Json doc = resolved ? *resolved : flat;
 
     std::vector<GameObject*> all;
     Subtree(root, all);
@@ -449,8 +662,7 @@ bool PrefabSystem::ApplyComponent(Scene& scene, GameObject& go, Component& c) {
         }
         break;
     }
-    if (!WriteTextFile(db.AbsolutePath(path), doc.dump(2) + "\n")) return false;
-    db.InvalidatePrefab(root->prefabAsset);
+    if (!WriteFlatDoc(root->prefabAsset, doc)) return false;
     std::vector<GameObject*> roots;
     for (GameObject* g : scene.Objects())
         if (g->prefabRoot && g->prefabAsset == root->prefabAsset) roots.push_back(g);

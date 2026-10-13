@@ -167,6 +167,107 @@ int main() {
         CHECK(!PrefabSystem::IsInstance(*FindChild(*second, "Gun")));
     }
 
+    // --- nested prefabs: an asset containing instances of another asset -------------------------------
+    {
+        Scene s;
+        GameObject* wheel = s.Create("Wheel");
+        auto* wmr = static_cast<MeshRenderer*>(wheel->AddComponent("MeshRenderer"));
+        wmr->tint = {0.2f, 0.2f, 0.2f, 1};
+        std::string wheelPath;
+        CHECK(PrefabSystem::CreateAsset(s, *wheel, "Assets", wheelPath));
+        std::string wheelRef = wheel->prefabAsset;
+
+        GameObject* car = s.Create("Car");
+        wheel->transform->SetParent(car->transform, false);
+        GameObject* w2 = PrefabSystem::Instantiate(s, wheelRef, car->transform);
+        w2->GetComponent<MeshRenderer>()->tint = {0, 0, 1, 1};   // an override inside the car
+        std::string carPath;
+        CHECK(PrefabSystem::CreateAsset(s, *car, "Assets", carPath));
+        std::string carRef = car->prefabAsset;
+        CHECK(PrefabSystem::NestedOf(carRef).size() == 1 && PrefabSystem::NestedOf(carRef)[0] == wheelRef);
+        CHECK(db.PrefabDependencies(carRef).size() == 1);
+        // The stored car keeps the links, the resolved document is flat.
+        auto raw = db.LoadPrefabRawDoc(carRef);
+        int linked = 0;
+        for (const Json& o : (*raw)["objects"]) if (o.contains("prefab")) ++linked;
+        CHECK(linked == 2);
+        auto flat = db.LoadPrefabDoc(carRef);
+        bool anyLink = false;
+        for (const Json& o : (*flat)["objects"]) if (o.contains("prefab")) anyLink = true;
+        CHECK(!anyLink && (*flat)["objects"].size() == 3);
+
+        // Editing the wheel asset reaches car instances; the per-car override stays.
+        Scene world;
+        GameObject* c1 = PrefabSystem::Instantiate(world, carRef, nullptr);
+        CHECK(c1 && c1->transform->Children().size() == 2);
+        Scene ws;
+        GameObject* wi = PrefabSystem::Instantiate(ws, wheelRef, nullptr);
+        wi->GetComponent<MeshRenderer>()->tint = {0.9f, 0.9f, 0.1f, 1};
+        wi->AddComponent("BoxCollider");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(PrefabSystem::Apply(ws, *wi));
+        CHECK(PrefabSystem::CheckForChanges(world));
+        int yellow = 0, blue = 0, colliders = 0;
+        for (Transform* t : c1->transform->Children()) {
+            auto* mr = t->gameObject->GetComponent<MeshRenderer>();
+            if (mr && Near(mr->tint.r, 0.9f)) ++yellow;
+            if (mr && Near(mr->tint.b, 1.0f) && Near(mr->tint.r, 0.0f)) ++blue;
+            if (t->gameObject->FindComponent("BoxCollider")) ++colliders;
+        }
+        CHECK(yellow == 1 && blue == 1 && colliders == 2);
+
+        // Applying a car instance keeps the wheels nested (their links and the blue override survive).
+        c1->name = "Car";
+        GameObject* extra = world.Create("Roof", c1->transform);
+        (void)extra;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(PrefabSystem::Apply(world, *c1));
+        raw = db.LoadPrefabRawDoc(carRef);
+        linked = 0;
+        bool roof = false, blueOverride = false;
+        for (const Json& o : (*raw)["objects"]) {
+            if (o.contains("prefab")) {
+                ++linked;
+                for (auto& ovr : o["prefab"].value("overrides", Json::array())) if (ovr == "MeshRenderer.tint") blueOverride = true;
+            }
+            if (o.value("name", std::string()) == "Roof") roof = !o.contains("prefab");
+        }
+        CHECK(linked == 2 && roof && blueOverride);
+
+        // --- variants: inherit the base, keep their own differences -----------------------------------
+        std::string variantPath;
+        CHECK(PrefabSystem::CreateVariant(carRef, variantPath));
+        CHECK(variantPath == "Assets/Car Variant.prefab");
+        std::string varRef = db.RefFromPath(variantPath);
+        CHECK(PrefabSystem::BaseOf(varRef) == carRef);
+        Scene vs;
+        GameObject* v = PrefabSystem::Instantiate(vs, varRef, nullptr);
+        CHECK(v && v->name == "Car Variant" && v->transform->Children().size() == 3);
+        // Variant override: the roof gets a renderer; applied to the variant only.
+        GameObject* vRoof = FindChild(*v, "Roof");
+        CHECK(vRoof != nullptr);
+        if (vRoof) vRoof->AddComponent("MeshRenderer");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(PrefabSystem::Apply(vs, *v));
+        CHECK(PrefabSystem::BaseOf(varRef) == carRef);
+        auto carFlat = db.LoadPrefabDoc(carRef);
+        bool baseRoofRenderer = false;
+        for (const Json& o : (*carFlat)["objects"])
+            if (o.value("name", std::string()) == "Roof")
+                for (const Json& cj : o["components"]) if (cj.value("type", std::string()) == "MeshRenderer") baseRoofRenderer = true;
+        CHECK(!baseRoofRenderer);
+        // A base change reaches the variant (and its instances).
+        GameObject* c2 = PrefabSystem::Instantiate(world, carRef, nullptr);
+        c2->AddComponent("Rigidbody");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(PrefabSystem::Apply(world, *c2));
+        CHECK(PrefabSystem::CheckForChanges(vs));
+        CHECK(v->FindComponent("Rigidbody") != nullptr);
+        CHECK(FindChild(*v, "Roof") && FindChild(*v, "Roof")->FindComponent("MeshRenderer"));
+        CHECK(Instances(world, "Car").size() == 2);
+        CHECK(c1->FindComponent("Rigidbody") != nullptr);   // the other base instance followed too
+    }
+
     fs::remove_all(project, ec);
     if (g_failures == 0) std::printf("prefab smoke test: OK\n");
     else std::printf("prefab smoke test: %d failure(s)\n", g_failures);

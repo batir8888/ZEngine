@@ -425,6 +425,16 @@ void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
             Select(c->id);
             MarkChanged("Create Object");
         }
+        if (PrefabSystem::IsInstance(go) && go.prefabRoot) {
+            std::string path;
+            if (ImGui::MenuItem("Save as Prefab Variant")) {
+                if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path, true)) { SetStatus("Created prefab variant " + path); MarkChanged("Create Prefab Variant"); }
+                else SetStatus("Could not create the variant");
+            }
+            if (ImGui::MenuItem("Save as New Original Prefab")) {
+                if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path)) { SetStatus("Created prefab " + path); MarkChanged("Create Prefab"); }
+            }
+        }
         if (!PrefabSystem::IsInstance(go) && ImGui::MenuItem("Save as Prefab")) {
             std::string path;
             if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path)) {
@@ -1422,11 +1432,25 @@ void EditorApp::DrawAssetInspector() {
         case AssetType::Mesh:
             if (auto m = db.LoadMesh(ref)) ImGui::Text("%zu vertices, %zu triangles", m->vertices.size(), m->indices.size() / 3);
             break;
-        case AssetType::Prefab:
+        case AssetType::Prefab: {
+            std::string base = PrefabSystem::BaseOf(ref);
+            if (!base.empty()) ImGui::Text("Variant of %s", PrefabSystem::AssetName(base).c_str());
+            auto nested = PrefabSystem::NestedOf(ref);
+            if (!nested.empty()) {
+                std::string list;
+                for (auto& n : nested) list += (list.empty() ? "" : ", ") + PrefabSystem::AssetName(n);
+                ImGui::TextWrapped("Nested prefabs: %s", list.c_str());
+            }
             if (ImGui::Button("Open Prefab")) OpenPrefabStage(rec->path);
             ImGui::SameLine();
             if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
+            ImGui::SameLine();
+            if (ImGui::Button("Create Variant")) {
+                std::string out;
+                if (PrefabSystem::CreateVariant(ref, out)) { selectedAsset_ = out; SetStatus("Created variant " + out); }
+            }
             break;
+        }
         default: break;
     }
     if (rec->type == AssetType::Mesh || rec->type == AssetType::Material || rec->type == AssetType::Model || rec->type == AssetType::Prefab)
@@ -1909,6 +1933,12 @@ void EditorApp::DrawProject() {
             if (r->type == AssetType::Scene && ImGui::MenuItem("Open")) RequestOpenScene(r->path);
             if ((r->type == AssetType::Prefab || r->type == AssetType::Model) && ImGui::MenuItem("Instantiate")) {
                 InstantiatePrefabAsset(r->path, nullptr);
+            }
+            if (r->type == AssetType::Prefab && ImGui::MenuItem("Open Prefab")) OpenPrefabStage(r->path);
+            if (r->type == AssetType::Prefab && ImGui::MenuItem("Create Prefab Variant")) {
+                std::string out;
+                if (PrefabSystem::CreateVariant(r->guid.ToString(), out)) { selectedAsset_ = out; SetStatus("Created variant " + out); }
+                else SetStatus("Could not create the variant");
             }
             if (r->type == AssetType::Script && ImGui::MenuItem("Open in editor")) OpenScript(db.AbsolutePath(r->path));
             if (ImGui::MenuItem("Rename", "F2")) { renamingAsset_ = r->path; focusRename_ = true; }
