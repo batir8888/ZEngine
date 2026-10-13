@@ -6,16 +6,126 @@
 
 namespace prism {
 
-void PostProcess::Describe(IArchive& ar) {
+void PostSettings::Describe(IArchive& ar, uint32_t* overrides) {
     static const char* kTone[] = {"None", "ACES", "Reinhard"};
+    auto group = [&](const char* name, Group g) {
+        if (!overrides) return;
+        bool on = (*overrides & g) != 0;
+        ar.Bool(P(name), on);
+        *overrides = on ? (*overrides | g) : (*overrides & ~g);
+    };
+    group("overrideExposure", kExposure);
     ar.Float(PRange("exposure", 0, 8), exposure);
     ar.Choice(P("tonemap"), tonemap, kTone, 3);
+    group("overrideBloom", kBloom);
     ar.Bool(P("bloom"), bloom);
     ar.Float(PRange("bloomThreshold", 0, 8), bloomThreshold);
     ar.Float(PRange("bloomIntensity", 0, 4), bloomIntensity);
-    ar.Float(PRange("vignette", 0, 1), vignette);
+    group("overrideColorGrading", kGrading);
     ar.Float(PRange("saturation", 0, 2), saturation);
     ar.Float(PRange("contrast", 0.5f, 1.5f), contrast);
+    ar.Colour(P("colorFilter"), colorFilter);
+    ar.Float(PRange("hueShift", -180, 180), hueShift);
+    ar.Float(PRange("temperature", -1, 1), temperature);
+    ar.Float(PRange("tint", -1, 1), tint);
+    group("overrideVignette", kVignette);
+    ar.Float(PRange("vignette", 0, 1), vignette);
+    group("overrideDepthOfField", kDof);
+    ar.Bool(P("depthOfField"), dof);
+    ar.Float(P("focusDistance"), focusDistance);
+    ar.Float(P("focusRange"), focusRange);
+    ar.Float(PRange("dofMaxBlur", 0, 1), dofMaxBlur);
+    group("overrideMotionBlur", kMotion);
+    ar.Bool(P("motionBlur"), motionBlur);
+    ar.Float(PRange("motionBlurIntensity", 0, 2), motionBlurIntensity);
+    group("overrideAmbientOcclusion", kAo);
+    ar.Bool(P("ambientOcclusion"), ssao);
+    ar.Float(PRange("aoRadius", 0.05f, 4), ssaoRadius);
+    ar.Float(PRange("aoIntensity", 0, 2), ssaoIntensity);
+    group("overrideLens", kLens);
+    ar.Float(PRange("chromaticAberration", 0, 1), chromaticAberration);
+    ar.Float(PRange("grain", 0, 1), grain);
+}
+
+void PostProcess::Describe(IArchive& ar) { settings.Describe(ar); }
+
+void Volume::Describe(IArchive& ar) {
+    ar.Bool(P("isGlobal"), isGlobal);
+    ar.Float(P("priority"), priority);
+    ar.Float(PRange("weight", 0, 1), weight);
+    ar.Float(P("blendDistance"), blendDistance);
+    ar.Vector(P("size"), size);
+    profile.Describe(ar, &overrides);
+}
+
+PostSettings ResolvePostSettings(Scene& scene, const GameObject* camera, const Vec3& cameraPos) {
+    PostSettings s;
+    bool any = false;
+    if (camera)
+        if (auto* pp = camera->GetComponent<PostProcess>(); pp && pp->enabled) { s = pp->ToSettings(); any = true; }
+    std::vector<Volume*> volumes;
+    for (GameObject* go : scene.Objects()) {
+        if (!go->ActiveInHierarchy()) continue;
+        if (auto* v = go->GetComponent<Volume>(); v && v->enabled && v->weight > 0) volumes.push_back(v);
+    }
+    std::stable_sort(volumes.begin(), volumes.end(), [](Volume* a, Volume* b) { return a->priority < b->priority; });
+    auto mix = [](float a, float b, float t) { return a + (b - a) * t; };
+    for (Volume* v : volumes) {
+        float t = std::clamp(v->weight, 0.0f, 1.0f);
+        if (!v->isGlobal) {
+            // Distance from the camera to the volume's box (0 inside).
+            const Mat4& w = v->gameObject->transform->LocalToWorld();
+            Vec3 local = w.Inverse().TransformPoint(cameraPos), h = v->size * 0.5f;
+            Vec3 c{std::clamp(local.x, -h.x, h.x), std::clamp(local.y, -h.y, h.y), std::clamp(local.z, -h.z, h.z)};
+            float d = Length(cameraPos - w.TransformPoint(c));
+            float f = v->blendDistance > 0 ? 1.0f - std::clamp(d / v->blendDistance, 0.0f, 1.0f) : (d <= 1e-4f ? 1.0f : 0.0f);
+            t *= f;
+        }
+        if (t <= 0) continue;
+        any = true;
+        const PostSettings& p = v->profile;
+        uint32_t o = v->overrides;
+        // Effects switched on by a volume fade in with its weight; switched off when it dominates.
+        auto effect = [&](bool& on, bool target, float& amount, float targetAmount) {
+            if (target && !on) { on = true; amount = targetAmount * t; }
+            else if (target) amount = mix(amount, targetAmount, t);
+            else if (t > 0.5f) on = false;
+        };
+        if (o & PostSettings::kExposure) {
+            s.exposure = mix(s.exposure, p.exposure, t);
+            if (t > 0.5f) s.tonemap = p.tonemap;
+        }
+        if (o & PostSettings::kBloom) {
+            effect(s.bloom, p.bloom, s.bloomIntensity, p.bloomIntensity);
+            s.bloomThreshold = mix(s.bloomThreshold, p.bloomThreshold, t);
+        }
+        if (o & PostSettings::kGrading) {
+            s.saturation = mix(s.saturation, p.saturation, t);
+            s.contrast = mix(s.contrast, p.contrast, t);
+            s.colorFilter = {mix(s.colorFilter.r, p.colorFilter.r, t), mix(s.colorFilter.g, p.colorFilter.g, t),
+                             mix(s.colorFilter.b, p.colorFilter.b, t), 1};
+            s.hueShift = mix(s.hueShift, p.hueShift, t);
+            s.temperature = mix(s.temperature, p.temperature, t);
+            s.tint = mix(s.tint, p.tint, t);
+        }
+        if (o & PostSettings::kVignette) s.vignette = mix(s.vignette, p.vignette, t);
+        if (o & PostSettings::kDof) {
+            effect(s.dof, p.dof, s.dofMaxBlur, p.dofMaxBlur);
+            s.focusDistance = mix(s.focusDistance, p.focusDistance, t);
+            s.focusRange = mix(s.focusRange, p.focusRange, t);
+        }
+        if (o & PostSettings::kMotion) effect(s.motionBlur, p.motionBlur, s.motionBlurIntensity, p.motionBlurIntensity);
+        if (o & PostSettings::kAo) {
+            effect(s.ssao, p.ssao, s.ssaoIntensity, p.ssaoIntensity);
+            s.ssaoRadius = mix(s.ssaoRadius, p.ssaoRadius, t);
+        }
+        if (o & PostSettings::kLens) {
+            s.chromaticAberration = mix(s.chromaticAberration, p.chromaticAberration, t);
+            s.grain = mix(s.grain, p.grain, t);
+        }
+    }
+    s.enabled = any;
+    return s;
 }
 
 void Camera::Describe(IArchive& ar) {
@@ -505,6 +615,7 @@ void RegisterBuiltinComponents() {
     ComponentRegistry::Register<Camera>("Camera");
     ComponentRegistry::Register<Light>("Light");
     ComponentRegistry::Register<PostProcess>("PostProcess");
+    ComponentRegistry::Register<Volume>("Volume");
     ComponentRegistry::Register<MeshRenderer>("MeshRenderer");
     ComponentRegistry::Register<SkinnedMeshRenderer>("SkinnedMeshRenderer", false);
     ComponentRegistry::Register<Rigidbody>("Rigidbody");

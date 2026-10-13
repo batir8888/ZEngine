@@ -710,6 +710,19 @@ void EditorApp::RunAutomation(int frame) {
             else if (c.rfind("deps:", 0) == 0) ShowAssetDependencies(c.substr(5));
             else if (c.rfind("export-package:", 0) == 0) OpenExportPackage({c.substr(15)});
             else if (c.rfind("focus:", 0) == 0) pendingFocusWindow_ = c.substr(6);
+            else if (c.rfind("component:", 0) == 0) {   // component:<object>|<Type>|<json properties>
+                std::string rest = c.substr(10);
+                size_t a = rest.find('|'), b = a == std::string::npos ? a : rest.find('|', a + 1);
+                if (b != std::string::npos) {
+                    if (GameObject* go = Engine::Get().GetScene().FindByName(rest.substr(0, a))) {
+                        std::string type = rest.substr(a + 1, b - a - 1);
+                        Component* comp = go->FindComponent(type);
+                        if (!comp) comp = go->AddComponent(type);
+                        Json props = Json::parse(rest.substr(b + 1), nullptr, false);
+                        if (comp && props.is_object()) { JsonReader r(props); comp->Describe(r); MarkChanged("Automation"); }
+                    }
+                }
+            }
             else if (c == "physics-debug") { showPhysicsDebugger_ = true; physDebug_.colliders = physDebug_.contacts = true; }
             else if (c.rfind("draw-mode:", 0) == 0) drawMode_ = std::atoi(c.c_str() + 10);
             else if (c == "tool-transform") tool_ = Tool::Transform;
