@@ -53,6 +53,7 @@ struct RendererStats {
     int triangles = 0;
     int objects = 0;
     int lights = 0;
+    int culled = 0;    // outside the camera frustum
 };
 
 class Renderer {
@@ -114,7 +115,7 @@ private:
     void UpdateCB(ID3D11Buffer* cb, const void* data, size_t size);
     ID3D11SamplerState* SamplerFor(const Texture& tex);   // per import settings (filter, wrap, anisotropy), cached
     bool IsHidden(const GameObject* go) const {
-        return (hidden_ && hidden_->count(go->id) != 0) || ((cullingMask_ >> (go->layer & 31)) & 1) == 0;
+        return (hidden_ && hidden_->count(go->id) != 0) || ((cullingMask_ >> (go->layer & 31)) & 1) == 0 || lodHidden_.count(go->id) != 0;
     }
     void FlushLines(const ViewParams& view);
     void RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
@@ -163,6 +164,9 @@ private:
         int w = 0, h = 0;
     };
     PostTarget hdr_, bloomA_, bloomB_, aoA_, aoB_, dofA_, dofB_;
+    void ComputeLods(Scene& scene, const ViewParams& vp);
+    std::unordered_map<ObjectId, std::pair<float, bool>> lodFade_;   // object -> (kept part, complementary)
+    std::unordered_set<ObjectId> lodHidden_;
     float timeSeconds_ = 0;
     bool EnsurePostTarget(PostTarget& t, int w, int h);
     void RunPostProcess(const PostSettings& post, RenderTarget& rt, const ViewParams& vp);

@@ -33,6 +33,7 @@ cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
     row_major float4x4 worldInvT;
     float4 tint;
+    float4 lodFade;   // x: part of the pixels kept (LOD cross-fade), y: 1 = complementary pattern
 };
 cbuffer MaterialCB : register(b2) {
     float4 matColor;
@@ -121,6 +122,12 @@ float SampleShadow(float3 wpos, float3 N) {
 }
 
 float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
+    if (lodFade.x < 0.999) {   // LOD cross-fade: ordered dither, the two levels use complementary patterns
+        uint2 q = uint2(i.pos.xy) & 3;
+        const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+        float d = (bayer[q.y * 4 + q.x] + 0.5) / 16.0;
+        if (lodFade.y > 0.5 ? d < 1.0 - lodFade.x : d >= lodFade.x) discard;
+    }
     float3 N = normalize(i.nrm);
     if (!front) N = -N;
     if (misc3.x > 0.5) {
@@ -418,6 +425,7 @@ struct ObjectCB {
     float world[16];
     float worldInvT[16];
     float tint[4];
+    float lodFade[4];
 };
 struct MaterialCB {
     float color[4];
@@ -1243,6 +1251,66 @@ bool Renderer::UploadBones(Scene& scene, SkinnedMeshRenderer& smr, const Mesh& m
 }
 
 // ------------------------------ scene --------------------------------------
+// LOD selection for this view (FR-GFX-10): hides inactive levels and sets cross-fade amounts.
+void Renderer::ComputeLods(Scene& scene, const ViewParams& vp) {
+    lodFade_.clear();
+    lodHidden_.clear();
+    bool ortho = std::fabs(vp.proj.m[2][3]) < 1e-6f;
+    float projY = std::fabs(vp.proj.m[1][1]);
+    for (GameObject* go : scene.Objects()) {
+        auto* lg = go->GetComponent<LODGroup>();
+        if (!lg || !lg->enabled || !go->ActiveInHierarchy() || !lg->lods.is_array() || lg->lods.empty()) continue;
+        // Objects of each level (referenced objects and their children).
+        std::vector<std::vector<GameObject*>> levels;
+        std::vector<float> heights;
+        for (auto& l : lg->lods) {
+            std::vector<GameObject*> objs;
+            for (auto& r : l.value("renderers", Json::array())) {
+                ObjectId id = r.is_object() ? r.value("$ref", 0u) : 0u;
+                GameObject* ro = id ? scene.Find(id) : nullptr;
+                if (!ro) continue;
+                std::vector<Transform*> stack{ro->transform};
+                while (!stack.empty()) {
+                    Transform* t = stack.back();
+                    stack.pop_back();
+                    objs.push_back(t->gameObject);
+                    for (Transform* c : t->Children()) stack.push_back(c);
+                }
+            }
+            levels.push_back(std::move(objs));
+            heights.push_back(std::clamp(l.value("height", 0.0f), 0.0f, 1.0f));
+        }
+        AABB bounds;
+        for (auto& lv : levels) {
+            for (GameObject* o : lv) { AABB b; if (GetObjectBounds(*o, b)) bounds.Encapsulate(b); }
+            if (bounds.IsValid()) break;   // the first level that has geometry defines the size
+        }
+        Vec3 center = bounds.IsValid() ? bounds.Center() : go->transform->Position();
+        float size = lg->size > 0 ? lg->size : bounds.IsValid() ? std::max({bounds.Extents().x, bounds.Extents().y, bounds.Extents().z}) * 2.0f : 1.0f;
+        float dist = std::max(Length(center - vp.cameraPos), 1e-3f);
+        float rel = ortho ? size * projY * 0.5f : size * projY * 0.5f / dist;
+        lg->lastRelativeHeight = rel;
+        int level = -1;
+        for (int i = 0; i < (int)heights.size(); ++i)
+            if (rel >= heights[(size_t)i]) { level = i; break; }
+        lg->lastLevel = level;
+        for (auto& lv : levels) for (GameObject* o : lv) lodHidden_.insert(o->id);
+        if (level < 0) continue;
+        for (GameObject* o : levels[(size_t)level]) lodHidden_.erase(o->id);
+        if (!lg->crossFade || lg->fadeWidth <= 0) continue;
+        float upper = level == 0 ? 1.0f : heights[(size_t)level - 1];
+        float zone = lg->fadeWidth * (upper - heights[(size_t)level]);
+        if (zone <= 1e-5f || rel >= heights[(size_t)level] + zone) continue;
+        float t = std::clamp((rel - heights[(size_t)level]) / zone, 0.0f, 1.0f);   // 1 = fully this level
+        for (GameObject* o : levels[(size_t)level]) lodFade_[o->id] = {0.5f + 0.5f * t, false};
+        if (level + 1 < (int)levels.size())
+            for (GameObject* o : levels[(size_t)level + 1]) {
+                lodHidden_.erase(o->id);
+                lodFade_[o->id] = {0.5f - 0.5f * t, true};
+            }
+    }
+}
+
 void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt) {
     PRISM_PROFILE("Render.Scene");
     stats_ = {};
@@ -1274,6 +1342,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     });
     if (lights.size() > 8) lights.resize(8);
     stats_.lights = (int)lights.size();
+
+    ComputeLods(scene, vp);
 
     // ---- scene bounds for shadows -----------------------------------------
     AABB sceneBounds;
@@ -1389,9 +1459,28 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         Color tint;
         SkinnedMeshRenderer* skinned;
         float dist;
+        float fade = 1.0f;
+        bool fadeInvert = false;
     };
     std::vector<Item> opaque, transparent;
     auto defaultMat = db.LoadMaterial("builtin:Default");
+    // Camera frustum planes (row-vector convention: clip = p * viewProj, depth 0..1).
+    Vec4 planes[6];
+    {
+        const Mat4& m = viewProj;
+        auto col = [&](int j) { return Vec4{m.m[0][j], m.m[1][j], m.m[2][j], m.m[3][j]}; };
+        auto add = [](const Vec4& a, const Vec4& b) { return Vec4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; };
+        auto sub = [](const Vec4& a, const Vec4& b) { return Vec4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; };
+        Vec4 c0 = col(0), c1 = col(1), c2 = col(2), c3 = col(3);
+        planes[0] = add(c3, c0); planes[1] = sub(c3, c0); planes[2] = add(c3, c1); planes[3] = sub(c3, c1); planes[4] = c2; planes[5] = sub(c3, c2);
+    }
+    auto inFrustum = [&](const AABB& b) {
+        for (const Vec4& p : planes) {
+            Vec3 v{p.x >= 0 ? b.max.x : b.min.x, p.y >= 0 ? b.max.y : b.min.y, p.z >= 0 ? b.max.z : b.min.z};
+            if (p.x * v.x + p.y * v.y + p.z * v.z + p.w < 0) return false;
+        }
+        return true;
+    };
     std::vector<std::shared_ptr<Mesh>> keepAlive;   // meshes stay referenced while the frame is drawn
     for (GameObject* go : scene.Objects()) {
         if (!go->ActiveInHierarchy() || IsHidden(go)) continue;
@@ -1422,6 +1511,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         it.gpu = EnsureMesh(*mesh);
         if (!it.gpu) continue;
         if (it.skinned && !it.gpu->skinVb) continue;   // mesh without skin data cannot be deformed
+        if (!it.skinned && !inFrustum(mesh->bounds.Transformed(go->transform->LocalToWorld()))) { ++stats_.culled; continue; }
+        if (auto f = lodFade_.find(go->id); f != lodFade_.end()) { it.fade = f->second.first; it.fadeInvert = f->second.second; }
         it.mat = db.LoadMaterial(matRef);
         if (!it.mat) it.mat = defaultMat;
         Vec3 p = go->transform->Position();
@@ -1449,6 +1540,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             context_->VSSetShader(vsMesh_.Get(), nullptr, 0);
         }
         CopyColor(o.tint, it.tint);
+        o.lodFade[0] = it.fade;
+        o.lodFade[1] = it.fadeInvert ? 1.0f : 0.0f;
         UpdateCB(cbObject_.Get(), &o, sizeof(o));
 
         MaterialCB m{};
