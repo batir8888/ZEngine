@@ -165,6 +165,12 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         put(it->path(), fs::relative(it->path(), projectRoot_, ec));
     }
     put(projectRoot_ / "Assets.meta", "Assets.meta");
+    // Artifacts of custom-imported assets (ScriptedImporter): the player loads them as they are.
+    fs::path imported = projectRoot_ / "Library" / "Imported";
+    for (auto it = fs::recursive_directory_iterator(imported, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) break;
+        if (it->is_regular_file(ec)) put(it->path(), fs::relative(it->path(), projectRoot_, ec));
+    }
     put(projectRoot_ / "ProjectSettings" / "ProjectSettings.json", fs::path("ProjectSettings") / "ProjectSettings.json");
     step("Copy content");
 

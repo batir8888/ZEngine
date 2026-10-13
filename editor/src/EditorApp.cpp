@@ -903,6 +903,27 @@ GameObject* EditorApp::DuplicateObject(GameObject& go) {
 
 GameObject* EditorApp::InstantiatePrefabAsset(const std::string& path, Transform* parent) {
     const AssetRecord* r = AssetDatabase::Get().FindByPath(path);
+    if (r && r->type == AssetType::Custom) {
+        // Custom-imported asset: an object with its main mesh and first material.
+        auto& db = AssetDatabase::Get();
+        std::string g = r->guid.ToString();
+        Json m = db.ImportManifest(g);
+        std::string mesh, material;
+        if (m.is_object())
+            for (auto& o : m.value("objects", Json::array())) {
+                std::string kind = o.value("kind", std::string()), id = o.value("id", std::string());
+                if (kind == "mesh" && (mesh.empty() || id == m.value("main", std::string()))) mesh = g + "#" + id;
+                if (kind == "material" && material.empty()) material = g + "#" + id;
+            }
+        if (mesh.empty()) { SetStatus(path + " has no mesh to place in the scene"); return nullptr; }
+        GameObject* go = Engine::Get().GetScene().Create(Narrow(fs::path(Widen(path)).stem().wstring()), parent);
+        auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
+        mr->mesh = mesh;
+        mr->material = material.empty() ? std::string("builtin:Default") : material;
+        Select(go->id);
+        MarkChanged("Instantiate");
+        return go;
+    }
     if (!r || (r->type != AssetType::Prefab && r->type != AssetType::Model)) return nullptr;
     GameObject* root = r->type == AssetType::Model
                            ? InstantiateModel(Engine::Get().GetScene(), r->guid.ToString(), parent)

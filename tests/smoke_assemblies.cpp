@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "prism/Engine.h"
+#include "prism/ImageIO.h"
 #include "prism/ScriptSolution.h"
 #include "prism/ScriptTemplates.h"
 #include "prism/TestSession.h"
@@ -720,6 +721,104 @@ public static class BeaconGizmos {
     fs::remove(assets / "Scripts" / "Editor" / "BeaconEditor.cs", tec0);
     fs::remove(assets / "Scripts" / "Mover.cs", tec0);
     fs::remove(assets / "Scripts" / "Editor" / "MoverEditor.cs", tec0);
+
+    // ---- custom importers and asset postprocessors (FR-AST-08) ------------------------------------------------
+    {
+        auto& db = AssetDatabase::Get();
+        WriteTextFile(assets / "Data" / "palette.txt", "1,0,0");
+        WriteTextFile(assets / "Data" / "box.cubedesc", "size=2");
+        const char* importer = R"(using System.IO;
+using PrismEngine;
+using PrismEditor.AssetImporters;
+[ScriptedImporter(VERSION, "cubedesc")]
+public class CubeDescImporter : ScriptedImporter {
+    public override void OnImportAsset(AssetImportContext ctx) {
+        float size = float.Parse(File.ReadAllText(ctx.fullPath).Split('=')[1], System.Globalization.CultureInfo.InvariantCulture);
+        string palettePath = "Assets/Data/palette.txt";
+        ctx.DependsOnSourceAsset(palettePath);
+        string[] c = File.ReadAllText(Path.Combine(Path.GetDirectoryName(ctx.fullPath)!, "palette.txt")).Split(',');
+        var mesh = new Mesh { name = "Box" };
+        float h = size * 0.5f;
+        mesh.vertices = new[] { new Vector3(-h,-h,-h), new Vector3(h,-h,-h), new Vector3(h,h,-h), new Vector3(-h,h,-h) };
+        mesh.uv = new[] { new Vector2(0,0), new Vector2(1,0), new Vector2(1,1), new Vector2(0,1) };
+        mesh.triangles = new[] { 0, 2, 1, 0, 3, 2 };
+        mesh.RecalculateNormals();
+        var tex = new Texture2D(2, 2);
+        tex.SetPixel(0, 0, Color.red); tex.SetPixel(1, 0, Color.green); tex.SetPixel(0, 1, Color.blue); tex.SetPixel(1, 1, Color.white);
+        var mat = new Material { color = new Color(float.Parse(c[0]), float.Parse(c[1]), float.Parse(c[2]), 1), mainTexture = tex };
+        ctx.AddObjectToAsset("mesh", mesh);
+        ctx.AddObjectToAsset("tex", tex);
+        ctx.AddObjectToAsset("mat", mat);
+        ctx.SetMainObject(mesh);
+        Debug.Log("imported " + ctx.assetPath + " v" + VERSION);
+    }
+}
+public class NormalMapNaming : AssetPostprocessor {
+    void OnPreprocessTexture() {
+        if (assetPath.Contains("_nrm")) ((TextureImporter)assetImporter).textureType = TextureImporterType.NormalMap;
+    }
+    static void OnPostprocessAllAssets(string[] imported, string[] deleted, string[] moved, string[] movedFrom) {
+        Debug.Log($"postprocess imported={imported.Length} deleted={deleted.Length} moved={moved.Length}");
+    }
+}
+)";
+        auto writeImporter = [&](int version) {
+            std::string src = importer;
+            for (size_t p; (p = src.find("VERSION")) != std::string::npos;) src.replace(p, 7, std::to_string(version));
+            WriteTextFile(assets / "Scripts" / "Editor" / "CubeDescImporter.cs", src);
+        };
+        auto logHas = [](const std::string& needle) {
+            int n = 0;
+            for (const LogEntry& e : Log::Snapshot()) if (e.message.find(needle) != std::string::npos) ++n;
+            return n;
+        };
+        writeImporter(1);
+        db.Refresh();
+        CHECK(engine.RebuildScripts());
+        if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
+        const AssetRecord* box = db.FindByPath("Assets/Data/box.cubedesc");
+        CHECK(box && box->type == AssetType::Custom);
+        std::string g = box ? box->guid.ToString() : std::string();
+        CHECK(logHas("imported Assets/Data/box.cubedesc v1") == 1);
+        auto mesh = db.LoadMesh(g + "#mesh");
+        CHECK(mesh && mesh->vertices.size() == 4 && mesh->indices.size() == 6 && std::fabs(mesh->bounds.max.x - 1.0f) < 1e-4f);
+        auto mat = db.LoadMaterial(g + "#mat");
+        CHECK(mat && mat->color.r == 1 && mat->color.g == 0 && mat->albedoMap == g + "#tex");
+        auto tex = db.LoadTexture(g + "#tex");
+        // Top row first in the engine: (0,1) blue, (1,1) white; bottom row red, green.
+        CHECK(tex && tex->width == 2 && tex->rgba[2] == 255 && tex->rgba[4 * 2] == 255 && tex->rgba[4 * 2 + 1] == 0);
+
+        Sleep(30);
+        WriteTextFile(assets / "Data" / "box.cubedesc", "size=4");   // source changed
+        db.Refresh();
+        CHECK(logHas("imported Assets/Data/box.cubedesc v1") == 2);
+        mesh = db.LoadMesh(g + "#mesh");
+        CHECK(mesh && std::fabs(mesh->bounds.max.x - 2.0f) < 1e-4f);
+        Sleep(30);
+        WriteTextFile(assets / "Data" / "palette.txt", "0,1,0");      // dependency changed
+        db.Refresh();
+        CHECK(logHas("imported Assets/Data/box.cubedesc v1") == 3);
+        mat = db.LoadMaterial(g + "#mat");
+        CHECK(mat && mat->color.g == 1 && mat->color.r == 0);
+        db.Refresh();
+        CHECK(logHas("imported Assets/Data/box.cubedesc v1") == 3);   // nothing changed: no import
+        writeImporter(2);                                              // importer version changed
+        CHECK(engine.RebuildScripts());
+        CHECK(logHas("imported Assets/Data/box.cubedesc v2") == 1);
+        CHECK(db.ImportManifest(g).value("version", 0) == 2);
+
+        // Postprocessors: a new texture named *_nrm becomes a normal map before it loads.
+        uint8_t px[4] = {128, 128, 255, 255};
+        SavePng(assets / "Data" / "wall_nrm.png", 1, 1, px);
+        db.Refresh();
+        CHECK(db.GetTextureImportSettings("Assets/Data/wall_nrm.png").type == TextureImportSettings::NormalMap);
+        CHECK(logHas("postprocess imported=1 deleted=0 moved=0") >= 1);
+        std::error_code tecI;
+        fs::remove(assets / "Scripts" / "Editor" / "CubeDescImporter.cs", tecI);
+        fs::remove_all(assets / "Data", tecI);
+        db.Refresh();
+        CHECK(engine.RebuildScripts());
+    }
 
     // ---- script templates (FR-SCR-08): every built-in template compiles; project templates are picked up -------
     WriteTextFile(assets / "ScriptTemplates" / "80-Health Component-NewHealth.cs.txt",

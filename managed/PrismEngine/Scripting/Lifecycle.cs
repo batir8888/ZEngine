@@ -143,6 +143,13 @@ namespace PrismEngine
                     return PrismEditor.Progress.ListJson();
                 case "progressCancel":
                     return PrismEditor.Progress.Cancel(root.GetProperty("id").GetInt32()) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "importers":
+                    return PrismEditor.AssetImporters.ImportHost.List();
+                case "importAsset":
+                    return PrismEditor.AssetImporters.ImportHost.Import(root.GetProperty("path").GetString() ?? "", root.GetProperty("guid").GetString() ?? "",
+                                                                        root.GetProperty("out").GetString() ?? "");
+                case "assetsChanged":
+                    return PrismEditor.AssetImporters.ImportHost.AssetsChanged(root);
                 case "editorTools":
                     return PrismEditor.EditorTools.ToolHost.List();
                 case "gizmoTypes":
