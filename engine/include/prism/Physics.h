@@ -17,6 +17,7 @@ struct PhysicsEvent {
     ObjectId a = 0, b = 0;       // both participants (each receives the event with the other as "other")
     Vec3 normal, point;
     Vec3 relativeVelocity;
+    bool is2D = false;           // from Physics2DWorld (OnCollisionEnter2D / OnTriggerEnter2D ...)
 };
 
 enum class ForceMode : int { Force = 0, Impulse = 1, VelocityChange = 2, Acceleration = 3 };

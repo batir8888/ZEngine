@@ -31,7 +31,8 @@ std::string EditorApp::ComponentKey(Component& c) {
 bool EditorApp::SingleInstanceComponent(const std::string& type) {
     static const std::unordered_set<std::string> single = {
         "Transform", "Camera", "Light", "Rigidbody", "CharacterController", "MeshRenderer", "SkinnedMeshRenderer",
-        "SpriteRenderer", "Animator", "AudioListener", "Canvas", "RectTransform", "Terrain", "ParticleSystem", "PostProcess"};
+        "SpriteRenderer", "Animator", "AudioListener", "Canvas", "RectTransform", "Terrain", "ParticleSystem", "PostProcess",
+        "Rigidbody2D", "CompositeCollider2D"};
     return single.contains(type);
 }
 

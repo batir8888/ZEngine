@@ -467,6 +467,7 @@ void ScriptSystem::DispatchPhysicsEvents(Scene& scene, const std::vector<Physics
         PhysicsMessage msg = e.kind == PhysicsEvent::CollisionEnter ? PhysicsMessage::CollisionEnter
                              : e.kind == PhysicsEvent::CollisionExit ? PhysicsMessage::CollisionExit
                              : e.kind == PhysicsEvent::TriggerEnter ? PhysicsMessage::TriggerEnter : PhysicsMessage::TriggerExit;
+        if (e.is2D) msg = (PhysicsMessage)((int)msg + 4);   // OnCollisionEnter2D ... OnTriggerExit2D
         for (int side = 0; side < 2; ++side) {
             ObjectId self = side == 0 ? e.a : e.b;
             ObjectId other = side == 0 ? e.b : e.a;

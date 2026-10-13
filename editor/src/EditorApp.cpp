@@ -2057,6 +2057,7 @@ void EditorApp::DrawProjectSettings() {
     }
     if (ImGui::CollapsingHeader("Physics & Time", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::DragFloat3("Gravity", &s.gravity.x, 0.05f);
+        ImGui::DragFloat2("Gravity 2D", &s.gravity2D.x, 0.05f);
         ImGui::DragFloat("Fixed timestep", &s.fixedTimestep, 0.001f, 0.001f, 0.1f, "%.4f s");
     }
     if (ImGui::CollapsingHeader("Layers & Collision Matrix")) {

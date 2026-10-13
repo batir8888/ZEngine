@@ -495,6 +495,86 @@ public class QueryProbe : MonoBehaviour
         CHECK(!engine.Physics().Active());
     }
 
+    // ---- 2D physics through the script API (FR-PHY-03) ----------------------------------------
+    {
+        WriteTextFile(root / "Assets" / "Scripts" / "Physics2DProbe.cs",
+                      R"(using PrismEngine;
+
+public class Physics2DProbe : MonoBehaviour
+{
+    int frame, hits, triggers, exits;
+    string first = "none";
+    Rigidbody2D rb;
+    void Start()
+    {
+        rb = GetComponent<Rigidbody2D>();
+        rb.gravityScale = 1f;
+        var box = GetComponent<BoxCollider2D>();
+        box.size = new Vector2(1, 1);
+        var hook = new GameObject("Hook");
+        hook.transform.position = new Vector3(6, 6, 0);
+        hook.AddComponent<CircleCollider2D>().radius = 0.25f;
+        var hrb = hook.AddComponent<Rigidbody2D>();
+        var hinge = hook.AddComponent<HingeJoint2D>();
+        hinge.anchor = new Vector2(-1, 0);
+        var poly = new GameObject("Poly").AddComponent<PolygonCollider2D>();
+        poly.transform.position = new Vector3(-6, 0, 0);
+        poly.points = new[] { new Vector2(-1, 0), new Vector2(1, 0), new Vector2(0, 2) };
+    }
+    void OnCollisionEnter2D(Collision2D c) { if (hits++ == 0) first = c.gameObject.name + ":" + (c.contactCount > 0 && c.GetContact(0).normal.y > 0.5f); }
+    void OnTriggerEnter2D(Collider2D other) => triggers++;
+    void OnTriggerExit2D(Collider2D other) => exits++;
+    void FixedUpdate()
+    {
+        if (++frame == 90) rb.AddForce(new Vector2(3, 0), ForceMode2D.Impulse);   // after landing
+        if (frame != 150) return;
+        RaycastHit2D hit = Physics2D.Raycast(new Vector2(transform.position.x, 10), Vector2.down);
+        int all = Physics2D.RaycastAll(new Vector2(transform.position.x, 10), Vector2.down, 50f).Length;
+        Collider2D? over = Physics2D.OverlapCircle(new Vector2(transform.position.x, transform.position.y), 0.1f);
+        RaycastHit2D cc = Physics2D.CircleCast(new Vector2(-6, 5), 0.2f, Vector2.down);
+        Physics2D.queriesHitTriggers = true;
+        RaycastHit2D trig = Physics2D.Raycast(new Vector2(0, 2.5f), Vector2.right, 1f);
+        Physics2D.queriesHitTriggers = false;
+        var hook = GameObject.Find("Hook");
+        var hinge = hook.GetComponent<HingeJoint2D>();
+        float r = (hook.transform.position - new Vector3(5, 6, 0)).magnitude;
+        string pts = GameObject.Find("Poly").GetComponent<PolygonCollider2D>().points.Length.ToString();
+        new GameObject($"P2D:{hits > 0}:{first}:{triggers}:{exits}:{(hit ? hit.transform.name : "miss")}:{Mathf.RoundToInt(hit.point.y * 10)}:{all}:" +
+                       $"{over?.name}:{(cc ? Mathf.RoundToInt(cc.distance * 10) : -1)}:{(trig ? trig.collider.name : "none")}:{Mathf.RoundToInt(r * 10)}:" +
+                       $"{hinge.connectedBody == null}:{pts}:{transform.position.x > 0.3f}:{Physics2D.gravity.y:0.00}:{rb.mass:0.0}");
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        CHECK(engine.Scripts().HasType("Physics2DProbe"));
+        engine.NewScene("Physics2D");
+        Scene& s = engine.GetScene();
+        GameObject* ground = s.Create("Floor");
+        ground->transform->localPosition = {0, -0.5f, 0};
+        static_cast<BoxCollider2D*>(ground->AddComponent("BoxCollider2D"))->size = {60, 1};
+        GameObject* gate = s.Create("Gate");
+        gate->transform->localPosition = {0, 2.5f, 0};
+        auto* gc = static_cast<BoxCollider2D*>(gate->AddComponent("BoxCollider2D"));
+        gc->size = {0.4f, 0.4f};
+        gc->isTrigger = true;
+        GameObject* hero = s.Create("Hero");
+        hero->transform->localPosition = {0, 4, 0};
+        hero->AddComponent("BoxCollider2D");
+        hero->AddComponent("Rigidbody2D");
+        static_cast<ScriptComponent*>(hero->AddComponent("Script"))->scriptType = "Physics2DProbe";
+        CHECK(engine.EnterPlay());
+        CHECK(engine.Physics2D().Active());
+        for (int i = 0; i < 200; ++i) engine.Tick(1.0f / 60.0f);
+        std::string p2d;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("P2D:", 0) == 0) p2d = g->name;
+        std::printf("%s\n", p2d.c_str());
+        // Hit the floor from above; passed through the gate trigger; ray hits the hero's top (y 1.0); hero + floor;
+        // circle cast stops on the triangle's apex (5 - 2 - 0.2 = 2.8); the hinge keeps its 1 m radius; impulse moved it right.
+        CHECK(p2d == "P2D:True:Floor:True:1:1:Hero:10:2:Hero:28:Gate:10:True:3:True:-9.81:1.0");
+        engine.ExitPlay();
+        CHECK(!engine.Physics2D().Active());
+    }
+
     // ---- animation through the script API ---------------------------------------------------
     {
         auto& db = AssetDatabase::Get();

@@ -804,6 +804,97 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         return num(1);
     }
     if (s == "time.unscaledDelta") return num(e.lastRealDelta);
+    // ---- 2D physics ----
+    if (s.rfind("p2d.", 0) == 0) {
+        Physics2DWorld& w = e.Physics2D();
+        uint32_t go = (uint32_t)std::strtoul(k.c_str(), nullptr, 10);
+        float f[10] = {0};
+        auto read = [&](const std::string& t, int n) {
+            std::istringstream is(t);
+            int i = 0;
+            for (; i < n && (is >> f[i]); ++i) {}
+            return i;
+        };
+        char b[256];
+        auto hitStr = [&](const RaycastHit2D& h) {
+            std::snprintf(b, sizeof(b), "%d %u %u %g %g %g %g %g %g", h.hit, h.gameObject, h.collider, h.point.x, h.point.y, h.normal.x, h.normal.y, h.distance,
+                          h.fraction);
+            return std::string(b);
+        };
+        auto idList = [&](const std::vector<ObjectId>& ids) {
+            std::string out;
+            for (ObjectId id : ids) out += std::to_string(id) + " ";
+            CopyStr(out, sbuf, scap);
+            return (int)out.size() + 1;
+        };
+        if (s == "p2d.velocity") {
+            Vec2 v;
+            float a = 0;
+            if (!w.GetVelocity(go, v, a)) return str("0 0 0");
+            std::snprintf(b, sizeof(b), "%g %g %g", v.x, v.y, a);
+            return str(b);
+        }
+        if (s == "p2d.setVelocity") { read(v, 2); w.SetVelocity(go, {f[0], f[1]}); return num(1); }
+        if (s == "p2d.setAngular") { w.SetAngularVelocity(go, (float)std::atof(v.c_str())); return num(1); }
+        if (s == "p2d.force") { read(v, 3); w.AddForce(go, {f[0], f[1]}, (int)f[2]); return num(1); }
+        if (s == "p2d.forceAt") { read(v, 5); w.AddForceAtPosition(go, {f[0], f[1]}, {f[2], f[3]}, (int)f[4]); return num(1); }
+        if (s == "p2d.torque") { read(v, 2); w.AddTorque(go, f[0], (int)f[1]); return num(1); }
+        if (s == "p2d.move") { read(v, 2); w.MovePosition(go, {f[0], f[1]}); return num(1); }
+        if (s == "p2d.rotate") { w.MoveRotation(go, (float)std::atof(v.c_str())); return num(1); }
+        if (s == "p2d.mass") return num(w.Mass(go));
+        if (s == "p2d.isAwake") return num(w.IsAwake(go) ? 1.0f : 0.0f);
+        if (s == "p2d.setAwake") { w.SetAwake(go, v == "1"); return num(1); }
+        if (s == "p2d.gravity") { std::snprintf(b, sizeof(b), "%g %g", w.Active() ? w.Gravity().x : e.Settings().gravity2D.x, w.Active() ? w.Gravity().y : e.Settings().gravity2D.y); return str(b); }
+        if (s == "p2d.setGravity") { read(v, 2); w.SetGravity({f[0], f[1]}); e.MutableSettings().gravity2D = {f[0], f[1]}; return num(1); }
+        // Queries: a1 = numbers, a2 = "mask triggers".
+        int m[2] = {-1, 0};
+        { std::istringstream is(v); is >> m[0] >> m[1]; }
+        uint32_t mask = (uint32_t)m[0];
+        bool trig = m[1] != 0;
+        if (s == "p2d.raycast") { read(k, 5); return str(hitStr(w.Raycast({f[0], f[1]}, {f[2], f[3]}, f[4], mask, trig))); }
+        if (s == "p2d.raycastAll") {
+            read(k, 5);
+            std::string out;
+            for (auto& h : w.RaycastAll({f[0], f[1]}, {f[2], f[3]}, f[4], mask, trig)) out += hitStr(h) + ";";
+            CopyStr(out, sbuf, scap);
+            return (int)out.size() + 1;
+        }
+        if (s == "p2d.overlapCircle") { read(k, 3); return idList(w.OverlapCircle({f[0], f[1]}, f[2], mask, trig)); }
+        if (s == "p2d.overlapBox") { read(k, 5); return idList(w.OverlapBox({f[0], f[1]}, {f[2], f[3]}, f[4], mask, trig)); }
+        if (s == "p2d.overlapPoint") { read(k, 2); return idList(w.OverlapPoint({f[0], f[1]}, mask, trig)); }
+        if (s == "p2d.circleCast") { read(k, 6); return str(hitStr(w.CircleCast({f[0], f[1]}, f[2], {f[3], f[4]}, f[5], mask, trig))); }
+        if (s == "p2d.boxCast") { read(k, 8); return str(hitStr(w.BoxCast({f[0], f[1]}, {f[2], f[3]}, f[4], {f[5], f[6]}, f[7], mask, trig))); }
+        if (s == "p2d.connected") {
+            auto* j = dynamic_cast<Joint2D*>(Comp(go));
+            if (!j) return num(0);
+            if (!v.empty()) j->connectedBody = (uint32_t)std::strtoul(v.c_str(), nullptr, 10);
+            return num((float)j->connectedBody);
+        }
+        if (s == "p2d.points") {   // PolygonCollider2D / EdgeCollider2D points as "x y;x y;..."
+            Component* c = Comp(go);
+            Json* pts = nullptr;
+            if (auto* pc = dynamic_cast<PolygonCollider2D*>(c)) pts = &pc->points;
+            if (auto* ec = dynamic_cast<EdgeCollider2D*>(c)) pts = &ec->points;
+            if (!pts) return 0;
+            if (!v.empty()) {
+                Json arr = Json::array();
+                std::istringstream is(v);
+                std::string item;
+                while (std::getline(is, item, ';')) {
+                    float x = 0, y = 0;
+                    if (std::sscanf(item.c_str(), "%f %f", &x, &y) == 2) arr.push_back(Json::array({x, y}));
+                }
+                *pts = arr;
+                return num(1);
+            }
+            std::string out;
+            for (auto& p : *pts)
+                if (p.is_array() && p.size() >= 2) { std::snprintf(b, sizeof(b), "%g %g;", p[0].get<float>(), p[1].get<float>()); out += b; }
+            CopyStr(out, sbuf, scap);
+            return (int)out.size() + 1;
+        }
+        return 0;
+    }
     // ---- playables ----
     if (s == "anim.clipInfo") {
         auto clip = AssetDatabase::Get().LoadAnimationClip(k);

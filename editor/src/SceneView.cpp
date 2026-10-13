@@ -1,5 +1,6 @@
 // Scene view (editor camera, picking, gizmos) and Game view.
 #include "EditorApp.h"
+#include "prism/Physics2D.h"
 #include "prism/Picking.h"
 #include "prism/SceneSerializer.h"
 
@@ -577,6 +578,65 @@ void EditorApp::ToggleSelectionVisibility() {
 
 // ------------------------------- physics debugger (FR-PHY-04) ------------------------------
 // Colliders of every object coloured by body state (static, dynamic awake / sleeping, kinematic, trigger) and contacts.
+// Outlines of a 2D collider in the XY plane of its object (and joint anchors); returns false for other components.
+static bool DrawCollider2D(Renderer& r, const Mat4& world, Vec3 lossyScale, Component* c, const Color& gc) {
+    auto poly = [&](const std::vector<Vec2>& pts, bool closed) {
+        for (size_t i = 0; i + 1 < pts.size() + (closed ? 1 : 0); ++i) {
+            const Vec2& a = pts[i];
+            const Vec2& b = pts[(i + 1) % pts.size()];
+            r.DrawLine(world.TransformPoint({a.x, a.y, 0}), world.TransformPoint({b.x, b.y, 0}), gc, true);
+        }
+    };
+    auto points = [](const Json& j, Vec2 off) {
+        std::vector<Vec2> out;
+        for (auto& p : j)
+            if (p.is_array() && p.size() >= 2) out.push_back({p[0].get<float>() + off.x, p[1].get<float>() + off.y});
+        return out;
+    };
+    // A capsule / circle outline built in local space (so it follows the object's rotation).
+    auto stadium = [&](Vec2 center, float radius, float halfLen, bool vertical) {
+        std::vector<Vec2> pts;
+        const int n = 12;
+        for (int end = 0; end < 2; ++end) {
+            float base = vertical ? (end == 0 ? 0.0f : kPi) : (end == 0 ? -kPi * 0.5f : kPi * 0.5f);
+            float sgn = end == 0 ? 1.0f : -1.0f;
+            for (int i = 0; i <= n; ++i) {
+                float a = base + kPi * i / n;
+                Vec2 cap = vertical ? Vec2{center.x, center.y + sgn * halfLen} : Vec2{center.x + sgn * halfLen, center.y};
+                pts.push_back({cap.x + std::cos(a) * radius, cap.y + std::sin(a) * radius});
+            }
+        }
+        poly(pts, true);
+    };
+    if (auto* b = dynamic_cast<BoxCollider2D*>(c)) {
+        Vec2 h{b->size.x * 0.5f + b->edgeRadius, b->size.y * 0.5f + b->edgeRadius}, o = b->offset;
+        poly({{o.x - h.x, o.y - h.y}, {o.x + h.x, o.y - h.y}, {o.x + h.x, o.y + h.y}, {o.x - h.x, o.y + h.y}}, true);
+    } else if (auto* ci = dynamic_cast<CircleCollider2D*>(c)) {
+        // Box2D circles stay round: the largest of the X / Y scales sets the radius.
+        float s = std::max(std::fabs(lossyScale.x), std::fabs(lossyScale.y));
+        Vec3 center = world.TransformPoint({ci->offset.x, ci->offset.y, 0});
+        Vec3 ax = Normalize(world.TransformDir({1, 0, 0})), ay = Normalize(world.TransformDir({0, 1, 0}));
+        r.DrawCircle(center, ax, ay, ci->radius * s, gc, true, 32);
+    } else if (auto* cp = dynamic_cast<CapsuleCollider2D*>(c)) {
+        bool vertical = cp->direction == 0;
+        float radius = (vertical ? cp->size.x : cp->size.y) * 0.5f;
+        float halfLen = std::max((vertical ? cp->size.y : cp->size.x) * 0.5f - radius, 0.0f);
+        stadium(cp->offset, radius, halfLen, vertical);
+    } else if (auto* pc = dynamic_cast<PolygonCollider2D*>(c)) {
+        poly(points(pc->points, pc->offset), true);
+    } else if (auto* ec = dynamic_cast<EdgeCollider2D*>(c)) {
+        poly(points(ec->points, ec->offset), false);
+    } else if (auto* j = dynamic_cast<Joint2D*>(c)) {
+        Vec3 a = world.TransformPoint({j->anchor.x, j->anchor.y, 0});
+        r.DrawCircle(a, {1, 0, 0}, {0, 1, 0}, 0.08f, {1.0f, 0.75f, 0.2f, 1.0f}, true, 12);
+        if (!j->autoConfigureConnectedAnchor && !j->connectedBody)
+            r.DrawLine(a, {j->connectedAnchor.x, j->connectedAnchor.y, a.z}, {1.0f, 0.75f, 0.2f, 1.0f}, true);
+    } else {
+        return false;
+    }
+    return true;
+}
+
 void EditorApp::DrawColliderShapes(GameObject& go, const Color& gc) {
     const Mat4& world = go.transform->LocalToWorld();
     Vec3 ls = go.transform->LossyScale();
@@ -611,6 +671,8 @@ void EditorApp::DrawColliderShapes(GameObject& go, const Color& gc) {
         } else if (dynamic_cast<MeshCollider*>(c.get())) {
             AABB b;
             if (GetObjectBounds(go, b)) renderer_.DrawBox(b, gc, true);
+        } else {
+            DrawCollider2D(renderer_, world, ls, c.get(), gc);
         }
     }
 }
@@ -1404,6 +1466,7 @@ void EditorApp::BuildSceneOverlays() {
                     }
                 }
                 if (!gizmoCats_.colliders || physDebug_.colliders) continue;   // the physics debugger draws them all
+                if (DrawCollider2D(renderer_, world, ls, c.get(), gc)) continue;
                 if (auto* b = dynamic_cast<BoxCollider*>(c.get())) {
                     renderer_.DrawBox(world, b->center, b->size * 0.5f, gc, true);
                 } else if (auto* s = dynamic_cast<SphereCollider*>(c.get())) {

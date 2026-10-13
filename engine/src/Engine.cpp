@@ -43,6 +43,7 @@ Json ProjectSettings::ToJson() const {
     if (!buildOutput.empty()) j["buildOutput"] = buildOutput;
     j["maxRealVoices"] = maxRealVoices;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
+    j["gravity2D"] = Json::array({gravity2D.x, gravity2D.y});
     j["fixedTimestep"] = fixedTimestep;
     Json names = Json::object();
     for (size_t i = 0; i < layerNames.size(); ++i)
@@ -140,6 +141,8 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
         for (auto& t : j["tags"]) if (t.is_string() && !t.get<std::string>().empty()) s.tags.push_back(t.get<std::string>());
     if (j.contains("executionOrder") && j["executionOrder"].is_object())
         for (auto& [k, v] : j["executionOrder"].items()) if (v.is_number_integer()) s.executionOrder[k] = v.get<int>();
+    if (j.contains("gravity2D") && j["gravity2D"].is_array() && j["gravity2D"].size() == 2)
+        s.gravity2D = {j["gravity2D"][0].get<float>(), j["gravity2D"][1].get<float>()};
     if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
         s.gravity = {j["gravity"][0].get<float>(), j["gravity"][1].get<float>(), j["gravity"][2].get<float>()};
     s.fixedTimestep = std::clamp(j.value("fixedTimestep", s.fixedTimestep), 0.001f, 0.1f);
@@ -582,6 +585,7 @@ bool Engine::EnterPlay() {
         scripts_.BeginPlay(scene_);
     }
     navigation_.Attach(scene_);
+    physics2D_.BeginPlay(scene_, settings_.gravity2D, settings_.collisionMatrix);
     if (config_.audio) {
         audio_.SetMaxRealVoices(settings_.maxRealVoices);
         audio_.SetMixer(AssetDatabase::Get().LoadMixer(settings_.audioMixer));
@@ -593,6 +597,7 @@ bool Engine::EnterPlay() {
 void Engine::ExitPlay() {
     if (state_ == PlayState::Edit) return;
     navigation_.Clear();
+    physics2D_.Shutdown();
     if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "inputReset"}}));
@@ -664,10 +669,11 @@ void Engine::Tick(float realDt) {
             PRISM_PROFILE("Scripts.FixedUpdate");
             scripts_.FixedUpdate(scene_);
         }
-        if (physics_.Active()) {
+        if (physics_.Active() || physics2D_.Active()) {
             PRISM_PROFILE("Physics");
             physicsEvents_.clear();
-            physics_.Step(scene_, fixedDeltaTime, physicsEvents_);
+            if (physics_.Active()) physics_.Step(scene_, fixedDeltaTime, physicsEvents_);
+            if (physics2D_.Active()) physics2D_.Step(scene_, fixedDeltaTime, physicsEvents_);
             if (scripts_.Ready() && !physicsEvents_.empty()) scripts_.DispatchPhysicsEvents(scene_, physicsEvents_);
         }
         fixedAccumulator_ -= fixedDeltaTime;
@@ -725,8 +731,11 @@ void Engine::ProcessPendingSceneLoad() {
     audio_.EndPlay();
     animation_.EndPlay();
     physics_.Shutdown();
+    physics2D_.Shutdown();
     OpenScene(path);  // keeps the original edit snapshot so Stop returns to the edited scene
     physics_.Initialize(scene_);
+    physics2D_.BeginPlay(scene_, settings_.gravity2D, settings_.collisionMatrix);
+    navigation_.Attach(scene_);
     animation_.BeginPlay(scene_);
     if (scripts_.Ready()) scripts_.BeginPlay(scene_);
     audio_.BeginPlay(scene_);

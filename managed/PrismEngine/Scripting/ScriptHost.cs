@@ -261,6 +261,10 @@ namespace PrismEngine
             inst.OnCollisionExit = BindArg<Collision>(st, mb, "OnCollisionExit");
             inst.OnTriggerEnter = BindArg<Collider>(st, mb, "OnTriggerEnter");
             inst.OnTriggerExit = BindArg<Collider>(st, mb, "OnTriggerExit");
+            inst.OnCollisionEnter2D = BindArg<Collision2D>(st, mb, "OnCollisionEnter2D");
+            inst.OnCollisionExit2D = BindArg<Collision2D>(st, mb, "OnCollisionExit2D");
+            inst.OnTriggerEnter2D = BindArg<Collider2D>(st, mb, "OnTriggerEnter2D");
+            inst.OnTriggerExit2D = BindArg<Collider2D>(st, mb, "OnTriggerExit2D");
             s_byComp[compId] = inst;
             return GCHandle.ToIntPtr(GCHandle.Alloc(inst));
         }
@@ -343,6 +347,10 @@ namespace PrismEngine
                             if (c != null) inst.OnTriggerExit?.Invoke(c);
                             break;
                         }
+                    case 4: inst.OnCollisionEnter2D?.Invoke(new Collision2D(other, data)); break;
+                    case 5: inst.OnCollisionExit2D?.Invoke(new Collision2D(other, data)); break;
+                    case 6: if (other.GetComponent<Collider2D>() is { } c6) inst.OnTriggerEnter2D?.Invoke(c6); break;
+                    case 7: if (other.GetComponent<Collider2D>() is { } c7) inst.OnTriggerExit2D?.Invoke(c7); break;
                 }
                 return 0;
             }

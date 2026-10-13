@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "prism/Navigation.h"
+#include "prism/Physics2D.h"
 #include "prism/Animation.h"
 #include "prism/Assets.h"
 #include "prism/Audio.h"
@@ -60,6 +61,7 @@ struct ProjectSettings {
 
     // Physics / time.
     Vec3 gravity{0, -9.81f, 0};
+    Vec2 gravity2D{0, -9.81f};
     float fixedTimestep = 0.02f;
     std::array<std::string, 32> layerNames = DefaultLayerNames();
     std::array<uint32_t, 32> collisionMatrix = DefaultCollisionMatrix();
@@ -146,6 +148,7 @@ public:
     AudioSystem& Audio() { return audio_; }
     AnimationSystem& Animation() { return animation_; }
     NavigationSystem& Navigation() { return navigation_; }
+    Physics2DWorld& Physics2D() { return physics2D_; }
     UISystem& UI() { return ui_; }
 
     // --- play mode -----------------------------------------------------------
@@ -210,6 +213,7 @@ private:
     AudioSystem audio_;
     AnimationSystem animation_;
     NavigationSystem navigation_;
+    Physics2DWorld physics2D_;
     UISystem ui_;
     UIDrawData uiScratch_;
     std::vector<PhysicsEvent> physicsEvents_;
