@@ -50,6 +50,32 @@ struct ModelData {
     std::string NodePath(int node) const;
 };
 
+// Import settings of a model, stored in its .meta under "importer" (FR-AST-05).
+struct ModelImportSettings {
+    float scale = 1.0f;              // applied to vertices, node positions, bind poses and position curves
+    int normals = 0;                 // 0 import from the file, 1 calculate (hard edges above smoothingAngle)
+    float smoothingAngle = 60.0f;
+    bool weldVertices = false;       // merge identical vertices
+    bool generateColliders = false;  // mesh colliders on instantiated rigid meshes
+    int rig = 1;                     // 0 none (skinning removed), 1 generic (skinned meshes + bones)
+    bool importAnimation = true;
+    struct Clip {
+        std::string name;            // clip name in the file
+        std::string rename;          // empty = keep
+        bool import = true;
+        bool loop = true;
+    };
+    std::vector<Clip> clips;
+    int materials = 0;               // 0 embedded materials, 1 none (default material)
+    std::map<std::string, std::string> remap;   // embedded material name -> external material reference
+
+    Json ToJson() const;
+    static ModelImportSettings FromJson(const Json& j);
+    bool operator==(const ModelImportSettings& o) const { return ToJson() == o.ToJson(); }
+};
+
+void ApplyModelImportSettings(ModelData& model, const ModelImportSettings& settings);
+
 // Parses a .gltf (with external or embedded buffers) or .glb file. `modelRef` is the model's asset GUID; it is
 // used to build the sub-asset references stored in materials and clips. Returns null and sets `error` on failure.
 std::shared_ptr<ModelData> LoadGltf(const fs::path& file, const std::string& modelRef, std::string& error);

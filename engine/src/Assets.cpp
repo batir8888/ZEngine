@@ -358,6 +358,7 @@ std::shared_ptr<ModelData> AssetDatabase::LoadModel(const std::string& guid) {
         std::string err;
         model = LoadGltf(AbsolutePath(path), guid, err);
         if (!model) Log::Error("Failed to import model '{}': {}", path, err);
+        else ApplyModelImportSettings(*model, GetModelImportSettings(path));
     }
     modelCache_[guid] = model;
     return model;
@@ -545,6 +546,79 @@ std::string AssetDatabase::CreateMixerAsset(const std::string& folder, const std
     return rel;
 }
 
+ModelImportSettings AssetDatabase::GetModelImportSettings(std::string_view path) const {
+    if (path.empty()) return {};
+    fs::path meta = AbsolutePath(path);
+    meta += ".meta";
+    std::string text;
+    if (!ReadTextFile(meta, text)) return {};
+    Json j = Json::parse(text, nullptr, false);
+    return j.is_object() && j.contains("importer") ? ModelImportSettings::FromJson(j["importer"]) : ModelImportSettings{};
+}
+
+bool AssetDatabase::SetModelImportSettings(std::string_view path, const ModelImportSettings& s) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->type != AssetType::Model) return false;
+    fs::path meta = AbsolutePath(path);
+    meta += ".meta";
+    std::string text;
+    Json j = ReadTextFile(meta, text) ? Json::parse(text, nullptr, false) : Json::object();
+    if (!j.is_object()) j = Json::object();
+    j["fileFormatVersion"] = 1;
+    j["guid"] = rec->guid.ToString();
+    j["importer"] = s.ToJson();
+    if (!WriteTextFile(meta, j.dump(2) + "\n")) return false;
+    InvalidateAsset(rec->guid.ToString());
+    return true;
+}
+
+// Drops every cached import of an asset and its sub-assets ("<guid>#...").
+void AssetDatabase::InvalidateAsset(const std::string& guid) {
+    auto drop = [&](auto& cache) {
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->first == guid || it->first.rfind(guid + "#", 0) == 0) it = cache.erase(it);
+            else ++it;
+        }
+    };
+    drop(modelCache_);
+    drop(meshCache_);
+    drop(textureCache_);
+    drop(materialCache_);
+    drop(clipCache_);
+    drop(controllerCache_);
+    prefabCache_.erase(guid);
+    ++version_;
+}
+
+// Writes the embedded materials of a model as .mat files next to it and remaps the model to them.
+int AssetDatabase::ExtractModelMaterials(std::string_view path) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->type != AssetType::Model) return 0;
+    std::string guid = rec->guid.ToString();
+    ModelImportSettings s = GetModelImportSettings(path);
+    s.remap.clear();
+    s.materials = 0;
+    SetModelImportSettings(path, s);   // extract the embedded originals, not current remaps
+    auto model = LoadModel(guid);
+    if (!model) return 0;
+    std::string modelPath(path);
+    std::string folder = modelPath.substr(0, modelPath.rfind('/')) + "/" + fs::path(modelPath).stem().string() + " Materials";
+    std::error_code ec;
+    fs::create_directories(AbsolutePath(folder), ec);
+    std::vector<std::pair<std::string, std::string>> written;   // material name -> path
+    for (auto& m : model->materials) {
+        if (!m) continue;
+        std::string name = m->name.empty() ? "Material" : m->name;
+        std::string out = UniquePath(folder, name, ".mat");
+        if (!WriteTextFile(AbsolutePath(out), m->ToJson().dump(2) + "\n")) continue;
+        written.push_back({m->name, out});
+    }
+    Refresh();
+    for (auto& [name, p] : written) s.remap[name] = RefFromPath(p);
+    SetModelImportSettings(path, s);
+    return (int)written.size();
+}
+
 TextureImportSettings AssetDatabase::GetTextureImportSettings(std::string_view path) const {
     fs::path meta = AbsolutePath(path);
     meta += ".meta";
@@ -601,6 +675,13 @@ std::shared_ptr<Material> AssetDatabase::LoadMaterial(const std::string& ref) {
         if (auto model = LoadModel(subGuid); model && subName.rfind("mat", 0) == 0) {
             int i = std::atoi(subName.c_str() + 3);
             if (i >= 0 && i < (int)model->materials.size()) mat = model->materials[(size_t)i];
+            // Model import settings: no materials, or embedded materials remapped to external ones.
+            ModelImportSettings ms = GetModelImportSettings(PathFromRef(subGuid));
+            if (ms.materials == 1) mat = LoadMaterial("builtin:Default");
+            else if (mat) {
+                auto rm = ms.remap.find(mat->name);
+                if (rm != ms.remap.end()) if (auto ext = LoadMaterial(rm->second)) mat = ext;
+            }
         }
     } else if (ref.starts_with("builtin:")) {
         mat = std::make_shared<Material>();

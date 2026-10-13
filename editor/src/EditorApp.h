@@ -178,6 +178,10 @@ private:
     void GroupSelection();
     std::string settingsSection_;   // Project Settings section to open (e.g. "Tags")
     void DrawAssetInspector();
+    void DrawModelImportInspector(const AssetRecord& rec, const std::string& ref);
+    std::string modelSettingsPath_;
+    ModelImportSettings modelSettings_, modelSettingsApplied_;
+    std::vector<std::string> modelClipNames_;
     void DrawProject();
     void DrawConsole();
     void DrawSceneView();
