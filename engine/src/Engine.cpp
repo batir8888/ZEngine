@@ -345,6 +345,33 @@ bool Engine::ScriptSourcesChanged() {
     return true;
 }
 
+void Engine::SyncCustomImporters() {
+    if (!IsEditor() || !scripts_.Ready()) return;
+    auto& db = AssetDatabase::Get();
+    ImportHooks hooks;
+    hooks.import = [this](const std::string& path, const std::string& guid, const fs::path& outDir, std::string& error) {
+        Json r = scripts_.Call(Json::object({{"cmd", "importAsset"}, {"path", path}, {"guid", guid}, {"out", Narrow(outDir.wstring())}}));
+        if (r.is_object() && r.value("ok", false)) return true;
+        error = r.is_object() ? r.value("error", std::string("import failed")) : std::string("no reply from the importer");
+        return false;
+    };
+    hooks.changed = [this](const std::vector<std::string>& imported, const std::vector<std::string>& deleted,
+                           const std::vector<std::string>& moved, const std::vector<std::string>& movedFrom) {
+        std::vector<std::string> out;
+        Json r = scripts_.Call(Json::object({{"cmd", "assetsChanged"}, {"imported", imported}, {"deleted", deleted},
+                                             {"moved", moved}, {"movedFrom", movedFrom}}));
+        if (r.is_object() && r.contains("reimport"))
+            for (auto& p : r["reimport"]) if (p.is_string()) out.push_back(p.get<std::string>());
+        return out;
+    };
+    db.SetImportHooks(std::move(hooks));
+    std::map<std::string, int> importers;
+    Json list = scripts_.Call(Json::object({{"cmd", "importers"}}));
+    if (list.is_array())
+        for (auto& i : list) importers[i.value("ext", std::string())] = i.value("version", 0);
+    db.SetCustomImporters(importers);
+}
+
 bool Engine::BeginRebuildScriptsAsync() {
     if (asyncCompile_ || !scripts_.Ready() || state_ != PlayState::Edit || !config_.compileScripts) return false;
     bool any = false;
@@ -382,6 +409,7 @@ bool Engine::PollScriptRebuild() {
     if (ok) {
         Log::Info("Scripts compiled and loaded: {} behaviour type(s) in {:.0f} ms", scripts_.ScriptTypes().size(), ms);
         if (!job->diagnostics.empty()) Log::Warn("{}", job->diagnostics);
+        SyncCustomImporters();
     } else {
         Log::Error("Script compilation failed:\n{}", job->diagnostics);
     }
@@ -422,6 +450,7 @@ bool Engine::RebuildScripts() {
     if (ok) {
         Log::Info("Scripts compiled and loaded: {} behaviour type(s) in {:.0f} ms", scripts_.ScriptTypes().size(), ms);
         if (!diag.empty()) Log::Warn("{}", diag);
+        SyncCustomImporters();
     } else {
         Log::Error("Script compilation failed:\n{}", diag);
     }

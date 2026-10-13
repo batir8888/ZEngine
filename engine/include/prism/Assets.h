@@ -94,7 +94,7 @@ public:
 };
 
 enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model,
-                       AssemblyDefinition, AudioMixer, InputActions };
+                       AssemblyDefinition, AudioMixer, InputActions, Custom /* imported by a C# ScriptedImporter */ };
 const char* AssetTypeName(AssetType t);
 
 struct AssetRecord {
@@ -111,6 +111,15 @@ struct PackageItem {
     std::string target;             // where it is written
     int status = 0;                 // 0 new, 1 replaces the asset with the same GUID, 2 path taken by another asset
     bool selected = true;
+};
+
+// Editor hooks into the managed asset pipeline (FR-AST-08).
+struct ImportHooks {
+    // Runs the ScriptedImporter for `path`, writing artifacts and manifest.json into `outDir`.
+    std::function<bool(const std::string& path, const std::string& guid, const fs::path& outDir, std::string& error)> import;
+    // AssetPostprocessors: new/changed, deleted and moved assets. Returns assets whose import settings were changed.
+    std::function<std::vector<std::string>(const std::vector<std::string>& imported, const std::vector<std::string>& deleted,
+                                           const std::vector<std::string>& moved, const std::vector<std::string>& movedFrom)> changed;
 };
 
 class AssetDatabase {
@@ -168,6 +177,14 @@ public:
     std::vector<std::string> FindReferences(std::string_view projectRelativePath);
     std::string DuplicateAsset(std::string_view projectRelativePath);   // returns the new path ("" on failure)
 
+    // Custom importers (FR-AST-08): extension (".ext", lowercase) -> importer version.
+    void SetImportHooks(ImportHooks hooks);
+    void SetCustomImporters(const std::map<std::string, int>& extToVersion);
+    const std::map<std::string, int>& CustomImporters() const { return customImporters_; }
+    fs::path ImportedDir(const std::string& guid) const { return root_ / "Library" / "Imported" / guid; }
+    Json ImportManifest(const std::string& guid) const;
+    bool ReimportCustom(std::string_view projectRelativePath);
+
     // Packages (FR-AST-12): assets with their .meta (GUIDs kept) in one file.
     bool ExportPackage(const std::vector<std::string>& paths, const fs::path& file, std::string& error);
     bool ReadPackage(const fs::path& file, std::vector<PackageItem>& items, std::string& error);
@@ -198,6 +215,17 @@ public:
 
 private:
     void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out);
+    bool NeedsCustomImport(const AssetRecord& rec) const;
+    bool ImportCustom(const AssetRecord& rec, std::string& error);
+    std::vector<std::string> UpdateCustomImports();
+    Json ImportedObject(const std::string& guid, const std::string& id) const;
+    std::shared_ptr<Mesh> LoadImportedMesh(const std::string& guid, const std::string& id);
+    std::shared_ptr<Texture> LoadImportedTexture(const std::string& guid, const std::string& id);
+    std::shared_ptr<Material> LoadImportedMaterial(const std::string& guid, const std::string& id);
+    bool IsModelGuid(const std::string& guid) const;
+    std::map<std::string, int> customImporters_;
+    ImportHooks hooks_;
+    bool forceRescan_ = false;
 
     fs::path root_;
     std::vector<AssetRecord> records_;

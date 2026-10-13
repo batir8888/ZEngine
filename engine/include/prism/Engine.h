@@ -117,6 +117,8 @@ public:
     // Background compilation (editor, edit mode): Roslyn runs on a worker thread, the new code is loaded on the
     // calling thread by PollScriptRebuild (returns true once, when the result is in ScriptsOk()).
     bool BeginRebuildScriptsAsync();
+    // Editor: registers the C# importers/postprocessors of the loaded code with the asset database (FR-AST-08).
+    void SyncCustomImporters();
     bool ScriptRebuildRunning() const { return asyncCompile_ != nullptr; }
     bool PollScriptRebuild();
     void WaitScriptRebuild();                      // finishes a running background compile (before Play, etc.)

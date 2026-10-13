@@ -103,6 +103,7 @@ const char* AssetTypeName(AssetType t) {
         case AssetType::AssemblyDefinition: return "Assembly Definition";
         case AssetType::AudioMixer: return "Audio Mixer";
         case AssetType::InputActions: return "Input Actions";
+        case AssetType::Custom: return "Custom";
         default: return "Unknown";
     }
 }
@@ -174,6 +175,11 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
         rec.isFolder = isDir;
         rec.path = ToGeneric(fs::relative(p, root_, ec));
         rec.type = isDir ? AssetType::Folder : TypeFromExtension(Narrow(p.extension().wstring()));
+        if (rec.type == AssetType::Unknown && !customImporters_.empty()) {
+            std::string ext = Narrow(p.extension().wstring());
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+            if (customImporters_.count(ext)) rec.type = AssetType::Custom;
+        }
 
         fs::path meta = p;
         meta += ".meta";
@@ -228,13 +234,36 @@ bool AssetDatabase::Refresh() {
     }
     ScanDirectory(AssetsRoot(), fresh);
 
-    // Detect changes (paths/guids).
-    bool changed = fresh.size() != records_.size();
+    // Detect changes (paths/guids/types).
+    bool changed = forceRescan_ || fresh.size() != records_.size();
+    forceRescan_ = false;
     if (!changed) {
         for (size_t i = 0; i < fresh.size(); ++i)
-            if (fresh[i].path != records_[i].path || !(fresh[i].guid == records_[i].guid)) { changed = true; break; }
+            if (fresh[i].path != records_[i].path || !(fresh[i].guid == records_[i].guid) || fresh[i].type != records_[i].type) { changed = true; break; }
     }
-    if (!changed) return false;
+    if (!changed) {
+        std::vector<std::string> reimported = UpdateCustomImports();
+        if (!reimported.empty() && hooks_.changed)
+            for (auto& p : hooks_.changed(reimported, {}, {}, {})) if (const AssetRecord* r = FindByPath(p)) InvalidateAsset(r->guid.ToString());
+        return !reimported.empty();
+    }
+
+    // Lists for the asset postprocessors: new, deleted and moved (same GUID, other path) assets.
+    std::vector<std::string> imported, deleted, moved, movedFrom;
+    bool initial = records_.empty();
+    {
+        std::unordered_map<Guid, std::string, GuidHash> before;
+        for (auto& r : records_) if (!r.isFolder) before[r.guid] = r.path;
+        std::unordered_set<Guid, GuidHash> now;
+        for (auto& r : fresh) {
+            if (r.isFolder) continue;
+            now.insert(r.guid);
+            auto it = before.find(r.guid);
+            if (it == before.end()) imported.push_back(r.path);
+            else if (it->second != r.path) { moved.push_back(r.path); movedFrom.push_back(it->second); }
+        }
+        for (auto& [g, p] : before) if (!now.count(g)) deleted.push_back(p);
+    }
 
     records_ = std::move(fresh);
     byGuid_.clear();
@@ -246,6 +275,11 @@ bool AssetDatabase::Refresh() {
     }
     InvalidateCaches();
     ++version_;
+    for (auto& p : UpdateCustomImports())
+        if (std::find(imported.begin(), imported.end(), p) == imported.end()) imported.push_back(p);
+    if (!initial && hooks_.changed && (!imported.empty() || !deleted.empty() || !moved.empty()))
+        for (auto& p : hooks_.changed(imported, deleted, moved, movedFrom))
+            if (const AssetRecord* r = FindByPath(p)) InvalidateAsset(r->guid.ToString());
     return true;
 }
 
@@ -372,8 +406,10 @@ std::shared_ptr<Mesh> AssetDatabase::LoadMesh(const std::string& ref) {
     std::shared_ptr<Mesh> mesh;
     std::string guidPart, subPart;
     if (SplitSubRef(ref, guidPart, subPart)) {
+        if (!IsModelGuid(guidPart)) {
+            mesh = LoadImportedMesh(guidPart, subPart);
         // "m<mesh>.<primitive>" inside a model.
-        if (auto model = LoadModel(guidPart); model && subPart.size() > 1 && subPart[0] == 'm') {
+        } else if (auto model = LoadModel(guidPart); model && subPart.size() > 1 && subPart[0] == 'm') {
             int mi = 0, pi = 0;
             if (std::sscanf(subPart.c_str() + 1, "%d.%d", &mi, &pi) == 2 && mi >= 0 && mi < (int)model->meshes.size() &&
                 pi >= 0 && pi < (int)model->meshes[(size_t)mi].primitives.size())
@@ -406,7 +442,9 @@ std::shared_ptr<Texture> AssetDatabase::LoadTexture(const std::string& ref) {
     std::string subGuid, subName;
     if (SplitSubRef(ref, subGuid, subName)) {
         std::shared_ptr<Texture> found;
-        if (auto model = LoadModel(subGuid); model && subName.rfind("tex", 0) == 0) {
+        if (!IsModelGuid(subGuid)) {
+            found = LoadImportedTexture(subGuid, subName);
+        } else if (auto model = LoadModel(subGuid); model && subName.rfind("tex", 0) == 0) {
             int i = std::atoi(subName.c_str() + 3);
             if (i >= 0 && i < (int)model->textures.size()) found = model->textures[(size_t)i];
         }
@@ -673,7 +711,9 @@ std::shared_ptr<Material> AssetDatabase::LoadMaterial(const std::string& ref) {
     std::shared_ptr<Material> mat;
     std::string subGuid, subName;
     if (SplitSubRef(ref, subGuid, subName)) {
-        if (auto model = LoadModel(subGuid); model && subName.rfind("mat", 0) == 0) {
+        if (!IsModelGuid(subGuid)) {
+            mat = LoadImportedMaterial(subGuid, subName);
+        } else if (auto model = LoadModel(subGuid); model && subName.rfind("mat", 0) == 0) {
             int i = std::atoi(subName.c_str() + 3);
             if (i >= 0 && i < (int)model->materials.size()) mat = model->materials[(size_t)i];
             // Model import settings: no materials, or embedded materials remapped to external ones.
@@ -715,7 +755,9 @@ std::shared_ptr<AnimationClip> AssetDatabase::LoadAnimationClip(const std::strin
     std::shared_ptr<AnimationClip> clip;
     std::string subGuid, subName;
     if (SplitSubRef(ref, subGuid, subName)) {
-        if (auto model = LoadModel(subGuid); model && subName.rfind("anim", 0) == 0) {
+        if (!IsModelGuid(subGuid)) {
+            // custom importers produce no clips
+        } else if (auto model = LoadModel(subGuid); model && subName.rfind("anim", 0) == 0) {
             int i = std::atoi(subName.c_str() + 4);
             if (i >= 0 && i < (int)model->clips.size()) clip = model->clips[(size_t)i];
         }
@@ -1027,6 +1069,166 @@ int AssetDatabase::ImportPackage(const std::vector<PackageItem>& items) {
     }
     Refresh();
     return n;
+}
+
+// ---- custom importers (FR-AST-08) ---------------------------------------------------------------
+// A ScriptedImporter (C#) turns a file with its own extension into artifacts in Library/Imported/<guid>:
+// manifest.json {"version", "stamp", "deps": [{"path", "stamp"}], "main", "objects": [{"id", "kind", "file", ...}]}.
+// Sub-assets are referenced as "<guid>#<id>". Artifacts are rebuilt when the file, a dependency or the importer
+// version changes; players load them as they are (they are copied into builds).
+namespace {
+long long FileStamp(const fs::path& p) {
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec);
+    return ec ? 0 : (long long)t.time_since_epoch().count();
+}
+}  // namespace
+
+void AssetDatabase::SetImportHooks(ImportHooks hooks) { hooks_ = std::move(hooks); }
+
+void AssetDatabase::SetCustomImporters(const std::map<std::string, int>& extToVersion) {
+    if (extToVersion == customImporters_) return;
+    customImporters_ = extToVersion;
+    forceRescan_ = true;   // asset types change
+    Refresh();
+}
+
+Json AssetDatabase::ImportManifest(const std::string& guid) const {
+    std::string text;
+    if (!ReadTextFile(ImportedDir(guid) / "manifest.json", text)) return Json();
+    Json j = Json::parse(text, nullptr, false);
+    return j.is_object() ? j : Json();
+}
+
+bool AssetDatabase::NeedsCustomImport(const AssetRecord& rec) const {
+    std::string ext = Narrow(fs::path(Widen(rec.path)).extension().wstring());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    auto imp = customImporters_.find(ext);
+    if (imp == customImporters_.end()) return false;
+    Json m = ImportManifest(rec.guid.ToString());
+    if (!m.is_object()) return true;
+    if (m.value("version", -1) != imp->second) return true;
+    if (m.value("stamp", 0ll) != FileStamp(AbsolutePath(rec.path))) return true;
+    if (m.contains("deps"))
+        for (auto& d : m["deps"])
+            if (FileStamp(AbsolutePath(d.value("path", std::string()))) != d.value("stamp", 0ll)) return true;
+    return false;
+}
+
+bool AssetDatabase::ImportCustom(const AssetRecord& rec, std::string& error) {
+    if (!hooks_.import) { error = "no importer available"; return false; }
+    std::string guid = rec.guid.ToString();
+    fs::path dir = ImportedDir(guid);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    if (!hooks_.import(rec.path, guid, dir, error)) return false;
+    // Stamps are recorded here so the importer cannot get them wrong.
+    Json m = ImportManifest(guid);
+    if (!m.is_object()) { error = "the importer wrote no manifest"; return false; }
+    std::string ext = Narrow(fs::path(Widen(rec.path)).extension().wstring());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    m["version"] = customImporters_.count(ext) ? customImporters_.at(ext) : 0;
+    m["stamp"] = FileStamp(AbsolutePath(rec.path));
+    if (m.contains("deps"))
+        for (auto& d : m["deps"]) d["stamp"] = FileStamp(AbsolutePath(d.value("path", std::string())));
+    WriteTextFile(dir / "manifest.json", m.dump(2));
+    InvalidateAsset(guid);
+    return true;
+}
+
+// Imports custom assets whose artifacts are missing or stale; returns their paths.
+std::vector<std::string> AssetDatabase::UpdateCustomImports() {
+    std::vector<std::string> done;
+    if (customImporters_.empty()) return done;
+    for (auto& r : records_) {
+        if (r.type != AssetType::Custom || !NeedsCustomImport(r)) continue;
+        std::string err;
+        if (ImportCustom(r, err)) done.push_back(r.path);
+        else Log::Error("Import of '{}' failed: {}", r.path, err);
+    }
+    return done;
+}
+
+bool AssetDatabase::ReimportCustom(std::string_view path) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->type != AssetType::Custom) return false;
+    std::string err;
+    if (!ImportCustom(*rec, err)) { Log::Error("Import of '{}' failed: {}", std::string(path), err); return false; }
+    return true;
+}
+
+// One artifact of a custom-imported asset, or a null JSON when unknown.
+Json AssetDatabase::ImportedObject(const std::string& guid, const std::string& id) const {
+    Json m = ImportManifest(guid);
+    if (!m.is_object() || !m.contains("objects")) return Json();
+    for (auto& o : m["objects"])
+        if (o.value("id", std::string()) == id) return o;
+    return Json();
+}
+
+std::shared_ptr<Mesh> AssetDatabase::LoadImportedMesh(const std::string& guid, const std::string& id) {
+    Json o = ImportedObject(guid, id);
+    if (!o.is_object() || o.value("kind", std::string()) != "mesh") return nullptr;
+    std::string text;
+    if (!ReadTextFile(ImportedDir(guid) / Widen(o.value("file", std::string())), text)) return nullptr;
+    Json j = Json::parse(text, nullptr, false);
+    if (!j.is_object()) return nullptr;
+    auto mesh = std::make_shared<Mesh>();
+    mesh->name = j.value("name", id);
+    const Json& pos = j["positions"];
+    const Json* nrm = j.contains("normals") && j["normals"].is_array() ? &j["normals"] : nullptr;
+    const Json* uv = j.contains("uvs") && j["uvs"].is_array() ? &j["uvs"] : nullptr;
+    size_t n = pos.is_array() ? pos.size() / 3 : 0;
+    mesh->vertices.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        mesh->vertices[i].position = {pos[i * 3].get<float>(), pos[i * 3 + 1].get<float>(), pos[i * 3 + 2].get<float>()};
+        if (nrm && nrm->size() >= (i + 1) * 3) mesh->vertices[i].normal = {(*nrm)[i * 3].get<float>(), (*nrm)[i * 3 + 1].get<float>(), (*nrm)[i * 3 + 2].get<float>()};
+        if (uv && uv->size() >= (i + 1) * 2) mesh->vertices[i].uv = {(*uv)[i * 2].get<float>(), (*uv)[i * 2 + 1].get<float>()};
+    }
+    if (j.contains("indices"))
+        for (auto& v : j["indices"]) {
+            uint32_t idx = v.get<uint32_t>();
+            if (idx < n) mesh->indices.push_back(idx);
+        }
+    mesh->indices.resize(mesh->indices.size() / 3 * 3);
+    if (!nrm) mesh->RecalculateNormals();
+    mesh->RecalculateBounds();
+    return mesh;
+}
+
+std::shared_ptr<Texture> AssetDatabase::LoadImportedTexture(const std::string& guid, const std::string& id) {
+    Json o = ImportedObject(guid, id);
+    if (!o.is_object() || o.value("kind", std::string()) != "texture") return nullptr;
+    std::vector<uint8_t> px;
+    if (!ReadBinaryFile(ImportedDir(guid) / Widen(o.value("file", std::string())), px)) return nullptr;
+    int w = o.value("width", 0), h = o.value("height", 0);
+    if (w <= 0 || h <= 0 || px.size() < (size_t)w * h * 4) return nullptr;
+    auto tex = std::make_shared<Texture>();
+    tex->name = id;
+    tex->width = tex->sourceWidth = w;
+    tex->height = tex->sourceHeight = h;
+    tex->srgb = o.value("srgb", true);
+    tex->mipmaps = o.value("mipmaps", true);
+    tex->filterMode = o.value("filter", 2);
+    tex->wrapMode = o.value("wrap", 0);
+    px.resize((size_t)w * h * 4);
+    tex->rgba = std::move(px);
+    return tex;
+}
+
+std::shared_ptr<Material> AssetDatabase::LoadImportedMaterial(const std::string& guid, const std::string& id) {
+    Json o = ImportedObject(guid, id);
+    if (!o.is_object() || o.value("kind", std::string()) != "material") return nullptr;
+    std::string text;
+    if (!ReadTextFile(ImportedDir(guid) / Widen(o.value("file", std::string())), text)) return nullptr;
+    Json j = Json::parse(text, nullptr, false);
+    return j.is_object() ? Material::FromJson(j, id) : nullptr;
+}
+
+bool AssetDatabase::IsModelGuid(const std::string& guid) const {
+    const AssetRecord* r = FindByGuid(Guid::Parse(guid));
+    return r && r->type == AssetType::Model;
 }
 
 }  // namespace prism

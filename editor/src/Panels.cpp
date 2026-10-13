@@ -44,6 +44,7 @@ ImU32 AssetColor(AssetType t) {
         case AssetType::Controller: return IM_COL32(120, 210, 150, 255);
         case AssetType::Font: return IM_COL32(200, 200, 120, 255);
         case AssetType::Model: return IM_COL32(190, 130, 230, 255);
+        case AssetType::Custom: return IM_COL32(120, 210, 170, 255);
         default: return IM_COL32(150, 150, 160, 255);
     }
 }
@@ -63,6 +64,7 @@ const char* AssetGlyph(AssetType t) {
         case AssetType::Controller: return "Ctl";
         case AssetType::Font: return "Aa";
         case AssetType::Model: return "3D";
+        case AssetType::Custom: return "IMP";
         case AssetType::AssemblyDefinition: return "Asm";
         case AssetType::AudioMixer: return "Mix";
         case AssetType::InputActions: return "In";
@@ -177,11 +179,32 @@ bool EditorApp::AssetPicker(const char* label, std::string& ref, const char* ass
                             entries.push_back({base + "/" + m->meshes[i].name + (m->meshes[i].primitives.size() > 1 ? "." + std::to_string(j) : ""),
                                                g + "#m" + std::to_string(i) + "." + std::to_string(j)});
                 } else if (want == AssetType::Material) {
-                    for (size_t i = 0; i < m->materials.size(); ++i) entries.push_back({base + "/" + m->materials[i]->name, g + "#mat" + std::to_string(i)});
+                    for (size_t i = 0; i < m->materials.size(); ++i)
+                        if (m->materials[i]) entries.push_back({base + "/" + m->materials[i]->name, g + "#mat" + std::to_string(i)});
                 } else {
-                    for (size_t i = 0; i < m->clips.size(); ++i) entries.push_back({base + "/" + m->clips[i]->name, g + "#anim" + std::to_string(i)});
+                    for (size_t i = 0; i < m->clips.size(); ++i)   // clips left out by the import settings are empty slots
+                        if (m->clips[i]) entries.push_back({base + "/" + m->clips[i]->name, g + "#anim" + std::to_string(i)});
                 }
                 for (auto& [label, sref] : entries) {
+                    if (!matches(label)) continue;
+                    if (ImGui::Selectable((label + "##" + sref).c_str(), ref == sref)) {
+                        ref = sref;
+                        changed = true;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                continue;
+            }
+            if (rec.type == AssetType::Custom && (want == AssetType::Mesh || want == AssetType::Material || want == AssetType::Texture)) {
+                // Objects of a custom-imported asset (ScriptedImporter).
+                std::string g = rec.guid.ToString();
+                Json m = AssetDatabase::Get().ImportManifest(g);
+                if (!m.is_object() || !m.contains("objects")) continue;
+                const char* kind = want == AssetType::Mesh ? "mesh" : want == AssetType::Material ? "material" : "texture";
+                std::string base = fs::path(rec.path).stem().string();
+                for (auto& o : m["objects"]) {
+                    if (o.value("kind", std::string()) != kind) continue;
+                    std::string id = o.value("id", std::string()), label = base + "/" + id, sref = g + "#" + id;
                     if (!matches(label)) continue;
                     if (ImGui::Selectable((label + "##" + sref).c_str(), ref == sref)) {
                         ref = sref;
@@ -1363,6 +1386,29 @@ void EditorApp::DrawAssetInspector() {
             DrawModelImportInspector(*rec, ref);
             break;
         }
+        case AssetType::Custom: {
+            Json m = db.ImportManifest(ref);
+            ImGui::SeparatorText("Imported Objects");
+            if (!m.is_object()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Not imported (see Console).");
+            else {
+                for (auto& o : m.value("objects", Json::array())) {
+                    std::string id = o.value("id", std::string());
+                    ImGui::BulletText("%s  (%s)%s", id.c_str(), o.value("kind", std::string()).c_str(), id == m.value("main", std::string()) ? "  main" : "");
+                }
+                if (m.contains("deps") && !m["deps"].empty()) {
+                    ImGui::SeparatorText("Depends On");
+                    for (auto& d : m["deps"]) ImGui::BulletText("%s", d.value("path", std::string()).c_str());
+                }
+            }
+            std::string ext = Narrow(fs::path(Widen(rec->path)).extension().wstring());
+            for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+            auto imp = db.CustomImporters().find(ext);
+            if (imp != db.CustomImporters().end()) ImGui::TextDisabled("Importer version %d", imp->second);
+            if (ImGui::Button("Reimport")) db.ReimportCustom(rec->path);
+            ImGui::SameLine();
+            if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
+            break;
+        }
         case AssetType::Mesh:
             if (auto m = db.LoadMesh(ref)) ImGui::Text("%zu vertices, %zu triangles", m->vertices.size(), m->indices.size() / 3);
             break;
@@ -1715,7 +1761,7 @@ void EditorApp::DrawProject() {
         if (hovered && ImGui::IsMouseDoubleClicked(0)) {
             if (r->isFolder) currentFolder_ = r->path;
             else if (r->type == AssetType::Scene) RequestOpenScene(r->path);
-            else if (r->type == AssetType::Model) InstantiatePrefabAsset(r->path, nullptr);
+            else if (r->type == AssetType::Model || r->type == AssetType::Custom) InstantiatePrefabAsset(r->path, nullptr);
             else if (r->type == AssetType::Animation) OpenClipInEditor(r->path);
             else if (r->type == AssetType::Controller) OpenControllerInEditor(r->path);
             else if (r->type == AssetType::Script) OpenScript(db.AbsolutePath(r->path));
