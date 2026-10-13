@@ -407,6 +407,22 @@ int N_CompCall(uint32_t comp, const char* method, const char* sarg, float farg, 
     if (dynamic_cast<Animator*>(c)) {
         AnimationSystem& an = e.Animation();
         if (m == "Play") return an.Play(e.GetScene(), comp, s, farg);
+        if (m == "PlayInLayer") {
+            size_t bar = s.rfind('|');
+            if (bar == std::string::npos) return 0;
+            return an.Play(e.GetScene(), comp, s.substr(0, bar), farg, std::atoi(s.c_str() + bar + 1));
+        }
+        if (m == "SetLayerWeight") return an.SetLayerWeight(comp, std::atoi(s.c_str()), farg);
+        if (m == "GetLayerWeight") {
+            float w = 0;
+            if (!an.GetLayerWeight(comp, std::atoi(s.c_str()), w)) return 0;
+            if (result) *result = w;
+            return 1;
+        }
+        if (m == "LayerCount") {
+            if (result) *result = (float)an.LayerCount(comp);
+            return 1;
+        }
         if (m == "SetFloat") return an.SetFloat(comp, s, farg);
         if (m == "SetTrigger") return an.SetTrigger(comp, s, true);
         if (m == "ResetTrigger") return an.SetTrigger(comp, s, false);
@@ -435,6 +451,12 @@ int N_CompQueryString(uint32_t comp, const char* method, char* buf, int cap) {
     Component* c = Comp(comp);
     if (!c || !method) return -1;
     std::string m = method;
+    if (dynamic_cast<Animator*>(c) && m.rfind("CurrentStateInLayer:", 0) == 0) {
+        std::string name;
+        float t = 0;
+        if (!Engine::Get().Animation().CurrentState(comp, std::atoi(m.c_str() + 20), name, t)) return CopyStr("", buf, cap);
+        return CopyStr(name, buf, cap);
+    }
     if (dynamic_cast<Animator*>(c) && m == "CurrentState") {
         std::string name;
         float t;

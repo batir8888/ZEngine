@@ -503,6 +503,11 @@ void Engine::Tick(float realDt) {
     {
         PRISM_PROFILE("Animation");
         animation_.Update(scene_, dt);
+        if (scripts_.Ready())
+            for (auto& f : animation_.TakeEvents())
+                scripts_.Call(Json::object({{"cmd", "animationEvent"}, {"go", f.gameObject}, {"time", f.event.time},
+                                            {"function", f.event.function}, {"string", f.event.stringParameter},
+                                            {"float", f.event.floatParameter}, {"int", f.event.intParameter}}));
     }
     {
         PRISM_PROFILE("Particles");

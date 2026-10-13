@@ -1,11 +1,36 @@
 #include "EditorUtil.h"
 
+#include <imgui.h>
+
 #include <windows.h>
 
 #include <ShlObj.h>
 #include <shellapi.h>
 
 namespace prism::editor {
+
+namespace {
+int StringResizeCallback(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* str = static_cast<std::string*>(data->UserData);
+        str->resize((size_t)data->BufTextLen);
+        data->Buf = str->data();
+    }
+    return 0;
+}
+
+}  // namespace
+
+// Text field bound to a std::string of any length (single- or multi-line).
+bool InputString(const char* id, std::string& s, int lines) {
+    ImGuiInputTextFlags flags = ImGuiInputTextFlags_CallbackResize;
+    if (lines > 0) {
+        float h = ImGui::GetTextLineHeight() * (float)lines + ImGui::GetStyle().FramePadding.y * 2.0f;
+        return ImGui::InputTextMultiline(id, s.data(), s.capacity() + 1, ImVec2(-FLT_MIN, h), flags, StringResizeCallback, &s);
+    }
+    return ImGui::InputText(id, s.data(), s.capacity() + 1, flags, StringResizeCallback, &s);
+}
+
 
 std::optional<fs::path> PickFolder(void* owner, const wchar_t* title) {
     std::optional<fs::path> result;

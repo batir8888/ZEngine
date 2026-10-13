@@ -120,6 +120,17 @@ Json AnimationClip::ToJson() const {
         curves.push_back(std::move(c));
     }
     j["curves"] = std::move(curves);
+    if (!events.empty()) {
+        Json ev = Json::array();
+        for (auto& e : events) {
+            Json o = Json::object({{"time", e.time}, {"function", e.function}});
+            if (!e.stringParameter.empty()) o["string"] = e.stringParameter;
+            if (e.floatParameter != 0) o["float"] = e.floatParameter;
+            if (e.intParameter != 0) o["int"] = e.intParameter;
+            ev.push_back(std::move(o));
+        }
+        j["events"] = std::move(ev);
+    }
     return j;
 }
 
@@ -149,6 +160,19 @@ std::shared_ptr<AnimationClip> AnimationClip::FromJson(const Json& j, const std:
             clip->bindings.push_back(std::move(b));
         }
     }
+    if (j.contains("events") && j["events"].is_array()) {
+        for (const Json& e : j["events"]) {
+            if (!e.is_object()) continue;
+            AnimationEvent ev;
+            ev.time = e.value("time", 0.0f);
+            ev.function = e.value("function", std::string());
+            ev.stringParameter = e.value("string", std::string());
+            ev.floatParameter = e.value("float", 0.0f);
+            ev.intParameter = e.value("int", 0);
+            clip->events.push_back(std::move(ev));
+        }
+        std::stable_sort(clip->events.begin(), clip->events.end(), [](auto& x, auto& y) { return x.time < y.time; });
+    }
     clip->RecalculateLength();
     return clip;
 }
@@ -172,30 +196,42 @@ int IndexOf(const std::string& s, const char* const* names, int count, int def) 
 }
 }  // namespace
 
-Json AnimatorController::ToJson() const {
-    Json j = Json::object();
-    j["format"] = "prism.controller";
-    j["version"] = 1;
-    j["defaultState"] = defaultState;
-    Json ps = Json::array();
-    for (auto& p : params) {
-        Json o = Json::object();
-        o["name"] = p.name;
-        o["type"] = kParamTypes[std::clamp(p.type, 0, 3)];
-        o["default"] = p.defaultValue;
-        ps.push_back(std::move(o));
-    }
-    j["parameters"] = std::move(ps);
+namespace {
+
+const char* kBlendTypes[] = {"1D", "2D"};
+const char* kBlendings[] = {"Override", "Additive"};
+
+Json StatesToJson(const std::vector<AnimState>& states) {
     Json ss = Json::array();
     for (auto& s : states) {
         Json o = Json::object();
         o["name"] = s.name;
-        o["clip"] = s.clip;
         o["speed"] = s.speed;
         o["position"] = Json::array({s.position.x, s.position.y});
+        if (s.motion == (int)MotionType::BlendTree) {
+            Json t = Json::object();
+            t["type"] = kBlendTypes[std::clamp(s.tree.type, 0, 1)];
+            t["parameter"] = s.tree.paramX;
+            if (s.tree.type == (int)BlendType::Freeform2D) t["parameterY"] = s.tree.paramY;
+            Json ch = Json::array();
+            for (auto& c : s.tree.children) {
+                Json co = Json::object({{"clip", c.clip}, {"speed", c.speed}});
+                if (s.tree.type == (int)BlendType::Freeform2D) co["position"] = Json::array({c.position.x, c.position.y});
+                else co["threshold"] = c.threshold;
+                ch.push_back(std::move(co));
+            }
+            t["children"] = std::move(ch);
+            o["motion"] = "BlendTree";
+            o["blendTree"] = std::move(t);
+        } else {
+            o["clip"] = s.clip;
+        }
         ss.push_back(std::move(o));
     }
-    j["states"] = std::move(ss);
+    return ss;
+}
+
+Json TransitionsToJson(const std::vector<AnimTransition>& transitions) {
     Json ts = Json::array();
     for (auto& t : transitions) {
         Json o = Json::object();
@@ -215,7 +251,159 @@ Json AnimatorController::ToJson() const {
         o["conditions"] = std::move(cs);
         ts.push_back(std::move(o));
     }
-    j["transitions"] = std::move(ts);
+    return ts;
+}
+
+std::vector<AnimState> StatesFromJson(const Json& j) {
+    std::vector<AnimState> out;
+    if (!j.is_array()) return out;
+    for (const Json& s : j) {
+        if (!s.is_object()) continue;
+        AnimState st;
+        st.name = s.value("name", std::string());
+        st.clip = s.value("clip", std::string());
+        st.speed = s.value("speed", 1.0f);
+        if (s.contains("position") && s["position"].is_array() && s["position"].size() >= 2)
+            st.position = {s["position"][0].get<float>(), s["position"][1].get<float>()};
+        if (s.value("motion", std::string()) == "BlendTree" && s.contains("blendTree") && s["blendTree"].is_object()) {
+            const Json& t = s["blendTree"];
+            st.motion = (int)MotionType::BlendTree;
+            st.tree.type = IndexOf(t.value("type", std::string("1D")), kBlendTypes, 2, 0);
+            st.tree.paramX = t.value("parameter", std::string());
+            st.tree.paramY = t.value("parameterY", std::string());
+            if (t.contains("children") && t["children"].is_array())
+                for (const Json& c : t["children"]) {
+                    if (!c.is_object()) continue;
+                    BlendChild bc;
+                    bc.clip = c.value("clip", std::string());
+                    bc.threshold = c.value("threshold", 0.0f);
+                    bc.speed = c.value("speed", 1.0f);
+                    if (c.contains("position") && c["position"].is_array() && c["position"].size() >= 2)
+                        bc.position = {c["position"][0].get<float>(), c["position"][1].get<float>()};
+                    st.tree.children.push_back(std::move(bc));
+                }
+        }
+        out.push_back(std::move(st));
+    }
+    return out;
+}
+
+std::vector<AnimTransition> TransitionsFromJson(const Json& j) {
+    std::vector<AnimTransition> out;
+    if (!j.is_array()) return out;
+    for (const Json& t : j) {
+        if (!t.is_object()) continue;
+        AnimTransition tr;
+        tr.from = t.value("from", std::string());
+        tr.to = t.value("to", std::string());
+        tr.hasExitTime = t.value("hasExitTime", true);
+        tr.exitTime = t.value("exitTime", 0.9f);
+        tr.duration = t.value("duration", 0.2f);
+        if (t.contains("conditions") && t["conditions"].is_array()) {
+            for (const Json& co : t["conditions"]) {
+                if (!co.is_object()) continue;
+                AnimCondition cd;
+                cd.param = co.value("param", std::string());
+                cd.mode = IndexOf(co.value("mode", std::string("If")), kCondModes, 6, 0);
+                cd.threshold = co.value("value", 0.0f);
+                tr.conditions.push_back(std::move(cd));
+            }
+        }
+        out.push_back(std::move(tr));
+    }
+    return out;
+}
+
+}  // namespace
+
+std::vector<float> BlendWeights(const BlendTree& tree, float x, float y) {
+    size_t n = tree.children.size();
+    std::vector<float> w(n, 0.0f);
+    if (n == 0) return w;
+    if (n == 1) { w[0] = 1; return w; }
+    if (tree.type == (int)BlendType::Simple1D) {
+        // Linear between the two neighbouring thresholds (children are taken in threshold order).
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return tree.children[a].threshold < tree.children[b].threshold; });
+        if (x <= tree.children[order.front()].threshold) { w[order.front()] = 1; return w; }
+        if (x >= tree.children[order.back()].threshold) { w[order.back()] = 1; return w; }
+        for (size_t k = 0; k + 1 < n; ++k) {
+            float a = tree.children[order[k]].threshold, b = tree.children[order[k + 1]].threshold;
+            if (x >= a && x <= b) {
+                float t = b - a > 1e-6f ? (x - a) / (b - a) : 0.0f;
+                w[order[k]] = 1 - t;
+                w[order[k + 1]] = t;
+                return w;
+            }
+        }
+        return w;
+    }
+    // 2D freeform cartesian: gradient band interpolation.
+    Vec2 p{x, y};
+    float total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        Vec2 pi = tree.children[i].position;
+        float h = 1.0f;
+        for (size_t j = 0; j < n; ++j) {
+            if (j == i) continue;
+            Vec2 pij{tree.children[j].position.x - pi.x, tree.children[j].position.y - pi.y};
+            float len2 = pij.x * pij.x + pij.y * pij.y;
+            if (len2 < 1e-8f) continue;
+            float d = ((p.x - pi.x) * pij.x + (p.y - pi.y) * pij.y) / len2;
+            h = std::min(h, 1.0f - d);
+        }
+        w[i] = std::max(h, 0.0f);
+        total += w[i];
+    }
+    if (total <= 1e-6f) {   // outside every band: nearest child
+        size_t best = 0;
+        float bestD = 1e30f;
+        for (size_t i = 0; i < n; ++i) {
+            float dx = tree.children[i].position.x - x, dy = tree.children[i].position.y - y;
+            if (dx * dx + dy * dy < bestD) { bestD = dx * dx + dy * dy; best = i; }
+        }
+        std::fill(w.begin(), w.end(), 0.0f);
+        w[best] = 1;
+        return w;
+    }
+    for (float& v : w) v /= total;
+    return w;
+}
+
+void AnimatorController::SwapWithBase(int index) {
+    if (index < 1 || index > (int)layers.size()) return;
+    AnimLayer& l = layers[(size_t)index - 1];
+    std::swap(l.states, states);
+    std::swap(l.transitions, transitions);
+    std::swap(l.defaultState, defaultState);
+}
+
+Json AnimatorController::ToJson() const {
+    Json j = Json::object();
+    j["format"] = "prism.controller";
+    j["version"] = 2;
+    j["defaultState"] = defaultState;
+    Json ps = Json::array();
+    for (auto& p : params) {
+        Json o = Json::object();
+        o["name"] = p.name;
+        o["type"] = kParamTypes[std::clamp(p.type, 0, 3)];
+        o["default"] = p.defaultValue;
+        ps.push_back(std::move(o));
+    }
+    j["parameters"] = std::move(ps);
+    j["states"] = StatesToJson(states);
+    j["transitions"] = TransitionsToJson(transitions);
+    if (baseLayerName != "Base Layer") j["baseLayerName"] = baseLayerName;
+    if (!layers.empty()) {
+        Json ls = Json::array();
+        for (auto& l : layers)
+            ls.push_back(Json::object({{"name", l.name}, {"weight", l.weight}, {"blending", kBlendings[std::clamp(l.blending, 0, 1)]},
+                                       {"mask", l.mask}, {"defaultState", l.defaultState}, {"states", StatesToJson(l.states)},
+                                       {"transitions", TransitionsToJson(l.transitions)}}));
+        j["layers"] = std::move(ls);
+    }
     return j;
 }
 
@@ -234,40 +422,23 @@ std::shared_ptr<AnimatorController> AnimatorController::FromJson(const Json& j, 
             c->params.push_back(std::move(a));
         }
     }
-    if (j.contains("states") && j["states"].is_array()) {
-        for (const Json& s : j["states"]) {
-            if (!s.is_object()) continue;
-            AnimState st;
-            st.name = s.value("name", std::string());
-            st.clip = s.value("clip", std::string());
-            st.speed = s.value("speed", 1.0f);
-            if (s.contains("position") && s["position"].is_array() && s["position"].size() >= 2)
-                st.position = {s["position"][0].get<float>(), s["position"][1].get<float>()};
-            c->states.push_back(std::move(st));
+    c->states = StatesFromJson(j.value("states", Json::array()));
+    c->transitions = TransitionsFromJson(j.value("transitions", Json::array()));
+    c->baseLayerName = j.value("baseLayerName", std::string("Base Layer"));
+    if (j.contains("layers") && j["layers"].is_array())
+        for (const Json& l : j["layers"]) {
+            if (!l.is_object()) continue;
+            AnimLayer layer;
+            layer.name = l.value("name", std::string("Layer"));
+            layer.weight = l.value("weight", 1.0f);
+            layer.blending = IndexOf(l.value("blending", std::string("Override")), kBlendings, 2, 0);
+            if (l.contains("mask") && l["mask"].is_array())
+                for (auto& m : l["mask"]) if (m.is_string()) layer.mask.push_back(m.get<std::string>());
+            layer.defaultState = l.value("defaultState", std::string());
+            layer.states = StatesFromJson(l.value("states", Json::array()));
+            layer.transitions = TransitionsFromJson(l.value("transitions", Json::array()));
+            c->layers.push_back(std::move(layer));
         }
-    }
-    if (j.contains("transitions") && j["transitions"].is_array()) {
-        for (const Json& t : j["transitions"]) {
-            if (!t.is_object()) continue;
-            AnimTransition tr;
-            tr.from = t.value("from", std::string());
-            tr.to = t.value("to", std::string());
-            tr.hasExitTime = t.value("hasExitTime", true);
-            tr.exitTime = t.value("exitTime", 0.9f);
-            tr.duration = t.value("duration", 0.2f);
-            if (t.contains("conditions") && t["conditions"].is_array()) {
-                for (const Json& co : t["conditions"]) {
-                    if (!co.is_object()) continue;
-                    AnimCondition cd;
-                    cd.param = co.value("param", std::string());
-                    cd.mode = IndexOf(co.value("mode", std::string("If")), kCondModes, 6, 0);
-                    cd.threshold = co.value("value", 0.0f);
-                    tr.conditions.push_back(std::move(cd));
-                }
-            }
-            c->transitions.push_back(std::move(tr));
-        }
-    }
     return c;
 }
 
@@ -494,25 +665,62 @@ std::optional<std::string> AnimationPathOf(const Transform& root, const Transfor
 
 // ================================ runtime ===================================
 struct AnimationSystem::Impl {
+    using ClipPtr = std::shared_ptr<AnimationClip>;
+
+    // One playing state machine (base layer or an extra layer). Times are normalized: 1 = one pass of the motion.
+    struct LayerRt {
+        std::string name;
+        const std::vector<AnimState>* states = nullptr;
+        const std::vector<AnimTransition>* transitions = nullptr;
+        std::vector<std::vector<ClipPtr>> clips;   // per state: the clip, or the blend tree's children
+        std::vector<std::string> mask;
+        float weight = 1.0f;
+        int blending = (int)LayerBlending::Override;
+        int state = -1;
+        float n = 0;                               // normalized time in the current state
+        int next = -1;
+        float nextN = 0;
+        float fadeElapsed = 0, fadeDuration = 0;
+    };
+
     struct Runtime {
         std::string controllerRef, clipRef;
         std::shared_ptr<AnimatorController> controller;
-        std::vector<std::shared_ptr<AnimationClip>> clips;   // per state
         std::unordered_map<std::string, float> values;       // parameter values (bool/int/trigger as float)
-        int state = -1;
-        float time = 0;                 // seconds in the current clip (not wrapped)
-        int next = -1;
-        float nextTime = 0;
-        float fadeElapsed = 0, fadeDuration = 0;
-        bool restartRequested = false;
+        std::vector<LayerRt> layers;
+        // Rest values of properties that upper layers animate but the base layer does not (captured once, so
+        // additive layers do not accumulate frame after frame).
+        std::unordered_map<std::string, float> rest;
     };
 
     Scene* scene = nullptr;
     std::unordered_map<ObjectId, Runtime> runtimes;
+    std::vector<FiredEvent> fired;
 
     Animator* FindAnimator(ObjectId id) {
         if (!scene) return nullptr;
         return dynamic_cast<Animator*>(scene->FindComponent(id));
+    }
+
+    static void InitLayer(LayerRt& l, const std::vector<AnimState>& states, const std::vector<AnimTransition>& transitions,
+                          const std::string& defaultState) {
+        AssetDatabase& db = AssetDatabase::Get();
+        l.states = &states;
+        l.transitions = &transitions;
+        l.clips.clear();
+        for (auto& s : states) {
+            std::vector<ClipPtr> cs;
+            if (s.motion == (int)MotionType::BlendTree)
+                for (auto& c : s.tree.children) cs.push_back(c.clip.empty() ? nullptr : db.LoadAnimationClip(c.clip));
+            else
+                cs.push_back(s.clip.empty() ? nullptr : db.LoadAnimationClip(s.clip));
+            l.clips.push_back(std::move(cs));
+        }
+        int d = -1;
+        for (size_t i = 0; i < states.size(); ++i) if (states[i].name == defaultState) d = (int)i;
+        l.state = d >= 0 ? d : (states.empty() ? -1 : 0);
+        l.n = l.nextN = 0;
+        l.next = -1;
     }
 
     void Rebuild(Runtime& rt, Animator& a) {
@@ -520,9 +728,7 @@ struct AnimationSystem::Impl {
         rt.controllerRef = a.controller;
         rt.clipRef = a.clip;
         rt.controller.reset();
-        rt.clips.clear();
-        rt.state = rt.next = -1;
-        rt.time = rt.nextTime = 0;
+        rt.layers.clear();
         rt.values.clear();
         if (!a.controller.empty()) rt.controller = db.LoadAnimatorController(a.controller);
         if (!rt.controller && !a.clip.empty()) {
@@ -537,10 +743,21 @@ struct AnimationSystem::Impl {
             rt.controller = c;
         }
         if (!rt.controller) return;
-        for (auto& s : rt.controller->states) rt.clips.push_back(s.clip.empty() ? nullptr : db.LoadAnimationClip(s.clip));
-        for (auto& p : rt.controller->params) rt.values[p.name] = p.defaultValue;
-        int d = rt.controller->FindState(rt.controller->defaultState);
-        rt.state = d >= 0 ? d : (rt.controller->states.empty() ? -1 : 0);
+        AnimatorController& ctl = *rt.controller;
+        for (auto& p : ctl.params) rt.values[p.name] = p.defaultValue;
+        LayerRt base;
+        base.name = ctl.baseLayerName;
+        InitLayer(base, ctl.states, ctl.transitions, ctl.defaultState);
+        rt.layers.push_back(std::move(base));
+        for (auto& l : ctl.layers) {
+            LayerRt lr;
+            lr.name = l.name;
+            lr.weight = l.weight;
+            lr.blending = l.blending;
+            lr.mask = l.mask;
+            InitLayer(lr, l.states, l.transitions, l.defaultState);
+            rt.layers.push_back(std::move(lr));
+        }
     }
 
     Runtime& Ensure(Animator& a) {
@@ -550,12 +767,39 @@ struct AnimationSystem::Impl {
         return rt;
     }
 
-    static float ClipLength(const std::shared_ptr<AnimationClip>& c) { return c ? std::max(c->length, 1e-4f) : 1.0f; }
+    static float Param(const Runtime& rt, const std::string& name) {
+        auto it = rt.values.find(name);
+        return it == rt.values.end() ? 0.0f : it->second;
+    }
+
+    static float ClipLength(const ClipPtr& c) { return c ? std::max(c->length, 1e-4f) : 1.0f; }
+
+    // Children weights of a state's motion (one entry with weight 1 for a plain clip).
+    static std::vector<float> MotionWeights(const Runtime& rt, const AnimState& s) {
+        if (s.motion != (int)MotionType::BlendTree) return {1.0f};
+        return BlendWeights(s.tree, Param(rt, s.tree.paramX), Param(rt, s.tree.paramY));
+    }
+
+    // Seconds for one pass of the state (blend trees: weighted average of the children, so they stay in sync).
+    static float StateLength(const Runtime& rt, const LayerRt& l, int s) {
+        const AnimState& st = (*l.states)[(size_t)s];
+        const auto& clips = l.clips[(size_t)s];
+        if (st.motion != (int)MotionType::BlendTree) return ClipLength(clips.empty() ? nullptr : clips[0]);
+        std::vector<float> w = MotionWeights(rt, st);
+        float len = 0;
+        for (size_t i = 0; i < w.size() && i < clips.size(); ++i)
+            len += w[i] * ClipLength(clips[i]) / std::max(st.tree.children[i].speed, 1e-3f);
+        return std::max(len, 1e-4f);
+    }
+
+    static bool StateLoops(const LayerRt& l, int s) {
+        for (const ClipPtr& c : l.clips[(size_t)s]) if (c) return c->loop;
+        return true;
+    }
 
     bool ConditionsPass(const Runtime& rt, const AnimTransition& t) const {
         for (auto& c : t.conditions) {
-            auto it = rt.values.find(c.param);
-            float v = it == rt.values.end() ? 0.0f : it->second;
+            float v = Param(rt, c.param);
             switch ((CondMode)c.mode) {
                 case CondMode::If: if (v == 0.0f) return false; break;
                 case CondMode::IfNot: if (v != 0.0f) return false; break;
@@ -568,88 +812,114 @@ struct AnimationSystem::Impl {
         return true;
     }
 
-    void Advance(Runtime& rt, float dt) {
-        if (!rt.controller || rt.state < 0 || rt.state >= (int)rt.controller->states.size()) return;
-        const AnimState& cur = rt.controller->states[(size_t)rt.state];
-        auto& clip = rt.clips[(size_t)rt.state];
-        rt.time += dt * cur.speed;
-        if (clip && !clip->loop) rt.time = std::min(rt.time, clip->length);
+    // Events of the state's dominant clip whose time was passed while advancing from n0 to n1 (normalized).
+    void CollectEvents(Animator& a, const Runtime& rt, const LayerRt& l, int s, float n0, float n1) {
+        if (n1 <= n0) return;
+        const AnimState& st = (*l.states)[(size_t)s];
+        const auto& clips = l.clips[(size_t)s];
+        std::vector<float> w = MotionWeights(rt, st);
+        size_t best = 0;
+        for (size_t i = 1; i < w.size(); ++i) if (w[i] > w[best]) best = i;
+        if (best >= clips.size() || !clips[best] || clips[best]->events.empty()) return;
+        const AnimationClip& clip = *clips[best];
+        float len = ClipLength(clips[best]);
+        // Walk the passes covered by [n0, n1): an event at time t fires at normalized k + t/len.
+        int first = (int)std::floor(n0), last = (int)std::floor(n1);
+        if (!clip.loop) first = last = 0;
+        for (int k = first; k <= last; ++k)
+            for (const AnimationEvent& e : clip.events) {
+                float at = (float)k + e.time / len;
+                bool hit = clip.loop ? (at >= n0 && at < n1) : (at >= n0 && at <= n1 && !(at == n0 && n0 > 0));
+                if (hit) fired.push_back({a.gameObject->id, e});
+            }
+    }
 
-        if (rt.next >= 0) {
-            const AnimState& nx = rt.controller->states[(size_t)rt.next];
-            auto& nclip = rt.clips[(size_t)rt.next];
-            rt.nextTime += dt * nx.speed;
-            if (nclip && !nclip->loop) rt.nextTime = std::min(rt.nextTime, nclip->length);
-            rt.fadeElapsed += dt;
-            if (rt.fadeElapsed >= rt.fadeDuration) {
-                rt.state = rt.next;
-                rt.time = rt.nextTime;
-                rt.next = -1;
+    void AdvanceLayer(Animator& a, Runtime& rt, LayerRt& l, float dt) {
+        if (l.state < 0 || l.state >= (int)l.states->size()) return;
+        const AnimState& cur = (*l.states)[(size_t)l.state];
+        float n0 = l.n;
+        l.n += dt * cur.speed / StateLength(rt, l, l.state);
+        if (!StateLoops(l, l.state)) l.n = std::min(l.n, 1.0f);
+        CollectEvents(a, rt, l, l.state, n0, l.n);
+
+        if (l.next >= 0) {
+            const AnimState& nx = (*l.states)[(size_t)l.next];
+            float m0 = l.nextN;
+            l.nextN += dt * nx.speed / StateLength(rt, l, l.next);
+            if (!StateLoops(l, l.next)) l.nextN = std::min(l.nextN, 1.0f);
+            CollectEvents(a, rt, l, l.next, m0, l.nextN);
+            l.fadeElapsed += dt;
+            if (l.fadeElapsed >= l.fadeDuration) {
+                l.state = l.next;
+                l.n = l.nextN;
+                l.next = -1;
             }
             return;
         }
 
-        float normalized = rt.time / ClipLength(clip);
-        for (const AnimTransition& t : rt.controller->transitions) {
+        for (const AnimTransition& t : *l.transitions) {
             if (!t.from.empty() && t.from != cur.name) continue;
             if (t.to == cur.name) continue;
-            int to = rt.controller->FindState(t.to);
+            int to = -1;
+            for (size_t i = 0; i < l.states->size(); ++i) if ((*l.states)[i].name == t.to) to = (int)i;
             if (to < 0) continue;
-            if (t.hasExitTime && normalized < t.exitTime) continue;
+            if (t.hasExitTime && l.n < t.exitTime) continue;
             if (!t.hasExitTime && t.conditions.empty()) continue;
             if (!ConditionsPass(rt, t)) continue;
-
             for (auto& c : t.conditions) {
                 int pi = rt.controller->FindParam(c.param);
                 if (pi >= 0 && rt.controller->params[(size_t)pi].type == (int)ParamType::Trigger) rt.values[c.param] = 0.0f;
             }
             if (t.duration <= 1e-4f) {
-                rt.state = to;
-                rt.time = 0;
+                l.state = to;
+                l.n = 0;
             } else {
-                rt.next = to;
-                rt.nextTime = 0;
-                rt.fadeElapsed = 0;
-                rt.fadeDuration = t.duration;
+                l.next = to;
+                l.nextN = 0;
+                l.fadeElapsed = 0;
+                l.fadeDuration = t.duration;
             }
             break;
         }
     }
 
-    // --- pose application -----------------------------------------------------------------
-    struct Accum {
-        GameObject* go;
-        const AnimationBinding* binding;
+    // --- pose evaluation -------------------------------------------------------------------
+    struct Sample { const AnimationClip* clip; float time; float weight; };
+    struct Value {
+        GameObject* go = nullptr;
+        const AnimationBinding* binding = nullptr;
         float sum = 0, weight = 0;
+        float Get() const { return weight > 0 ? sum / weight : 0.0f; }
     };
+    using ValueMap = std::unordered_map<std::string, Value>;
 
-    static void Apply(Transform& root, const std::vector<std::pair<const AnimationClip*, std::pair<float, float>>>& layers) {
-        // layers: clip, (time, weight)
-        std::unordered_map<std::string, Accum> acc;
-        acc.reserve(32);
-        for (auto& [clip, tw] : layers) {
-            if (!clip || tw.second <= 0.0f) continue;
-            float time = tw.first;
-            if (clip->loop && clip->length > 1e-6f) time = std::fmod(time, clip->length);
-            else time = std::min(time, clip->length);
-            for (const AnimationBinding& b : clip->bindings) {
+    static void Evaluate(Transform& root, const std::vector<Sample>& samples, ValueMap& out) {
+        for (const Sample& s : samples) {
+            if (!s.clip || s.weight <= 0.0f) continue;
+            float time = s.time;
+            if (s.clip->loop && s.clip->length > 1e-6f) time = std::fmod(time, s.clip->length);
+            else time = std::min(time, s.clip->length);
+            for (const AnimationBinding& b : s.clip->bindings) {
                 if (b.curve.Empty()) continue;
                 GameObject* go = ResolveAnimationPath(root, b.path);
                 if (!go) continue;
                 std::string key = std::to_string(go->id) + '|' + b.component + '|' + b.property;
-                Accum& a = acc[key];
-                a.go = go;
-                a.binding = &b;
-                a.sum += b.curve.Evaluate(time) * tw.second;
-                a.weight += tw.second;
+                Value& v = out[key];
+                v.go = go;
+                v.binding = &b;
+                v.sum += b.curve.Evaluate(time) * s.weight;
+                v.weight += s.weight;
             }
         }
+    }
 
-        // Rotation channels are applied together so Euler/quaternion components stay consistent.
-        struct RotWrite { GameObject* go; Vec3 euler; bool hasEuler = false; unsigned eulerMask = 0; Quat q; unsigned qMask = 0; };
+    // Writes the final values; rotation channels are applied together so Euler/quaternion components stay consistent.
+    static void Write(const ValueMap& values) {
+        struct RotWrite { GameObject* go = nullptr; Vec3 euler; bool hasEuler = false; unsigned eulerMask = 0; Quat q; unsigned qMask = 0; };
         std::unordered_map<ObjectId, RotWrite> rot;
-        for (auto& [key, a] : acc) {
-            float v = a.sum / a.weight;
+        for (auto& [key, a] : values) {
+            if (a.weight <= 0) continue;
+            float v = a.Get();
             const AnimationBinding& b = *a.binding;
             if (b.component == "Transform") {
                 std::string base;
@@ -681,13 +951,83 @@ struct AnimationSystem::Impl {
         }
     }
 
+    static void Apply(Transform& root, const std::vector<Sample>& samples) {
+        ValueMap values;
+        Evaluate(root, samples, values);
+        Write(values);
+    }
+
+    // Samples of a layer: current state (and the state being faded to), blend tree children weighted.
+    void LayerSamples(const Runtime& rt, const LayerRt& l, std::vector<Sample>& out, bool referencePose) const {
+        if (l.state < 0) return;
+        float w = l.next >= 0 && l.fadeDuration > 1e-6f ? Clamp(l.fadeElapsed / l.fadeDuration, 0.0f, 1.0f) : 0.0f;
+        auto add = [&](int s, float n, float stateWeight) {
+            if (stateWeight <= 0) return;
+            const AnimState& st = (*l.states)[(size_t)s];
+            std::vector<float> cw = MotionWeights(rt, st);
+            const auto& clips = l.clips[(size_t)s];
+            for (size_t i = 0; i < cw.size() && i < clips.size(); ++i)
+                if (clips[i]) out.push_back({clips[i].get(), referencePose ? 0.0f : n * ClipLength(clips[i]), cw[i] * stateWeight});
+        };
+        add(l.state, l.n, 1.0f - w);
+        if (l.next >= 0) add(l.next, l.nextN, w);
+    }
+
+    static bool MaskAllows(const std::vector<std::string>& mask, const std::string& path) {
+        if (mask.empty()) return true;
+        for (const std::string& m : mask)
+            if (m.empty() || path == m || (path.size() > m.size() && path.compare(0, m.size(), m) == 0 && path[m.size()] == '/')) return true;
+        return false;
+    }
+
     void Pose(Animator& a, Runtime& rt) {
-        if (!rt.controller || rt.state < 0) return;
-        std::vector<std::pair<const AnimationClip*, std::pair<float, float>>> layers;
-        float w = rt.next >= 0 && rt.fadeDuration > 1e-6f ? Clamp(rt.fadeElapsed / rt.fadeDuration, 0.0f, 1.0f) : 0.0f;
-        layers.push_back({rt.clips[(size_t)rt.state].get(), {rt.time, 1.0f - w}});
-        if (rt.next >= 0) layers.push_back({rt.clips[(size_t)rt.next].get(), {rt.nextTime, w}});
-        Apply(*a.gameObject->transform, layers);
+        if (!rt.controller || rt.layers.empty()) return;
+        Transform& root = *a.gameObject->transform;
+        ValueMap result;
+        std::vector<Sample> samples;
+        LayerSamples(rt, rt.layers[0], samples, false);
+        Evaluate(root, samples, result);
+        for (size_t li = 1; li < rt.layers.size(); ++li) {
+            const LayerRt& l = rt.layers[li];
+            if (l.weight <= 0) continue;
+            samples.clear();
+            LayerSamples(rt, l, samples, false);
+            ValueMap layer, reference;
+            Evaluate(root, samples, layer);
+            if (l.blending == (int)LayerBlending::Additive) {
+                samples.clear();
+                LayerSamples(rt, l, samples, true);   // first frame = the pose the layer adds on top of
+                Evaluate(root, samples, reference);
+            }
+            for (auto& [key, v] : layer) {
+                if (v.weight <= 0 || !MaskAllows(l.mask, v.binding->path)) continue;
+                Value& r = result[key];
+                float base;
+                if (r.weight > 0) base = r.Get();
+                else {
+                    auto it = rt.rest.find(key);
+                    if (it == rt.rest.end()) {
+                        float now = v.Get();
+                        ReadAnimated(*v.go, v.binding->component, v.binding->property, now);
+                        it = rt.rest.emplace(key, now).first;
+                    }
+                    base = it->second;
+                }
+                float out;
+                if (l.blending == (int)LayerBlending::Additive) {
+                    auto ref = reference.find(key);
+                    float refV = ref != reference.end() ? ref->second.Get() : v.Get();
+                    out = base + (v.Get() - refV) * l.weight;
+                } else {
+                    out = base + (v.Get() - base) * std::min(l.weight, 1.0f);
+                }
+                r.go = v.go;
+                r.binding = v.binding;
+                r.sum = out;
+                r.weight = 1;
+            }
+        }
+        Write(result);
     }
 };
 
@@ -697,10 +1037,12 @@ AnimationSystem::~AnimationSystem() = default;
 void AnimationSystem::BeginPlay(Scene& scene) {
     impl_->scene = &scene;
     impl_->runtimes.clear();
+    impl_->fired.clear();
 }
 
 void AnimationSystem::EndPlay() {
     impl_->runtimes.clear();
+    impl_->fired.clear();
     impl_->scene = nullptr;
 }
 
@@ -711,7 +1053,7 @@ void AnimationSystem::Update(Scene& scene, float dt) {
         seen.insert(a->id);
         if (!a->enabled || !a->gameObject->ActiveInHierarchy()) continue;
         Impl::Runtime& rt = impl_->Ensure(*a);
-        impl_->Advance(rt, dt * a->speed);
+        for (Impl::LayerRt& l : rt.layers) impl_->AdvanceLayer(*a, rt, l, dt * a->speed);
         impl_->Pose(*a, rt);
     }
     if (impl_->runtimes.size() > seen.size()) {
@@ -721,22 +1063,52 @@ void AnimationSystem::Update(Scene& scene, float dt) {
     }
 }
 
-void AnimationSystem::Sample(Transform& root, const AnimationClip& clip, float time) {
-    Impl::Apply(root, {{&clip, {time, 1.0f}}});
+std::vector<AnimationSystem::FiredEvent> AnimationSystem::TakeEvents() {
+    std::vector<FiredEvent> out;
+    out.swap(impl_->fired);
+    return out;
 }
 
-bool AnimationSystem::Play(Scene& scene, ObjectId id, const std::string& state, float normalizedTime) {
+void AnimationSystem::Sample(Transform& root, const AnimationClip& clip, float time) {
+    Impl::Apply(root, {{&clip, time, 1.0f}});
+}
+
+bool AnimationSystem::Play(Scene& scene, ObjectId id, const std::string& state, float normalizedTime, int layer) {
     impl_->scene = &scene;
     Animator* a = impl_->FindAnimator(id);
     if (!a) return false;
     Impl::Runtime& rt = impl_->Ensure(*a);
-    if (!rt.controller) return false;
-    int s = rt.controller->FindState(state);
-    if (s < 0) return false;
-    rt.state = s;
-    rt.next = -1;
-    rt.time = normalizedTime * Impl::ClipLength(rt.clips[(size_t)s]);
+    if (!rt.controller || layer < 0 || layer >= (int)rt.layers.size()) return false;
+    Impl::LayerRt& l = rt.layers[(size_t)layer];
+    for (size_t i = 0; i < l.states->size(); ++i) {
+        if ((*l.states)[i].name != state) continue;
+        l.state = (int)i;
+        l.next = -1;
+        l.n = normalizedTime;
+        return true;
+    }
+    return false;
+}
+
+bool AnimationSystem::SetLayerWeight(ObjectId id, int layer, float weight) {
+    Animator* a = impl_->FindAnimator(id);
+    if (!a) return false;
+    Impl::Runtime& rt = impl_->Ensure(*a);
+    if (layer < 1 || layer >= (int)rt.layers.size()) return false;   // the base layer always has weight 1
+    rt.layers[(size_t)layer].weight = std::max(weight, 0.0f);
     return true;
+}
+
+bool AnimationSystem::GetLayerWeight(ObjectId id, int layer, float& weight) const {
+    auto it = impl_->runtimes.find(id);
+    if (it == impl_->runtimes.end() || layer < 0 || layer >= (int)it->second.layers.size()) return false;
+    weight = layer == 0 ? 1.0f : it->second.layers[(size_t)layer].weight;
+    return true;
+}
+
+int AnimationSystem::LayerCount(ObjectId id) const {
+    auto it = impl_->runtimes.find(id);
+    return it == impl_->runtimes.end() ? 0 : (int)it->second.layers.size();
 }
 
 bool AnimationSystem::SetFloat(ObjectId id, const std::string& name, float v) {
@@ -759,19 +1131,21 @@ bool AnimationSystem::GetFloat(ObjectId id, const std::string& name, float& v) {
 
 bool AnimationSystem::SetTrigger(ObjectId id, const std::string& name, bool on) { return SetFloat(id, name, on ? 1.0f : 0.0f); }
 
-bool AnimationSystem::CurrentState(ObjectId id, std::string& name, float& normalized) const {
+bool AnimationSystem::CurrentState(ObjectId id, int layer, std::string& name, float& normalized) const {
     auto it = impl_->runtimes.find(id);
-    if (it == impl_->runtimes.end()) return false;
-    const Impl::Runtime& rt = it->second;
-    if (!rt.controller || rt.state < 0) return false;
-    name = rt.controller->states[(size_t)rt.state].name;
-    normalized = rt.time / Impl::ClipLength(rt.clips[(size_t)rt.state]);
+    if (it == impl_->runtimes.end() || layer < 0 || layer >= (int)it->second.layers.size()) return false;
+    const Impl::LayerRt& l = it->second.layers[(size_t)layer];
+    if (l.state < 0) return false;
+    name = (*l.states)[(size_t)l.state].name;
+    normalized = l.n;
     return true;
 }
 
+bool AnimationSystem::CurrentState(ObjectId id, std::string& name, float& normalized) const { return CurrentState(id, 0, name, normalized); }
+
 bool AnimationSystem::IsInTransition(ObjectId id) const {
     auto it = impl_->runtimes.find(id);
-    return it != impl_->runtimes.end() && it->second.next >= 0;
+    return it != impl_->runtimes.end() && !it->second.layers.empty() && it->second.layers[0].next >= 0;
 }
 
 }  // namespace prism
