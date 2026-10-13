@@ -65,6 +65,7 @@ public class Mover : MonoBehaviour
 * целые (`int`, `long`, `short`, `byte`, беззнаковые), `float`/`double`, `bool`, `string`, `enum`;
 * `Vector2`, `Vector3`, `Vector4`, `Color`;
 * ссылки на объекты сцены: `GameObject`, `Transform` и любые наследники `Component` (включая ваши скрипты);
+* ссылки на ассеты проекта: `TileBase`/`Tile` (`.tile`) и `AnimationClip` — назначаются в Inspector списком или перетаскиванием из окна Project;
 * массивы `T[]` и списки `List<T>` любых из перечисленных типов (вложенные коллекции не сериализуются);
 * вложенные классы и структуры с атрибутом `[System.Serializable]` (до 7 уровней), в том числе в списках.
 
@@ -747,6 +748,37 @@ Lock/Unlock (Git LFS). «Create Repository Here» создаёт репозит�
 Варианты `*All` возвращают все объекты на пути (ближайшее попадание на объект, по возрастанию расстояния, не более
 256), `*NonAlloc` заполняют переданный массив. `RaycastBatch` выполняет набор лучей за один вызов и пишет
 результат `i`‑й команды в `results[i]` (пустой `RaycastHit`, если попадания нет).
+
+## Тайлмапы (`PrismEngine.Tilemaps`)
+
+**GameObject → 2D Object → Tilemap** создаёт Grid (прямоугольная, гексагональная или изометрическая сетка) и слой
+Tilemap. Тайлы рисуются в окне **Window → Tile Palette**: выберите палитру (или создайте; перетащите в неё лист
+спрайтов — он нарежется на тайлы), выделите тайл или блок тайлов и рисуйте в окне Scene. Инструменты: кисть `B`,
+прямоугольник `U` (с Shift — стирает), заливка `G`, ластик `D`, пипетка `I`; `[` и `]` поворачивают кисть.
+Тайл-ассеты (`.tile`, Project → Create → 2D) бывают простыми, с правилами (Rule Tile) и анимированными; правила
+и кадры настраиваются в Inspector. Ячейки слоя хранятся в пространстве его объекта: смещение слоя смещает тайлы.
+
+```csharp
+using PrismEngine.Tilemaps;
+
+public class Digger : MonoBehaviour
+{
+    public Tilemap map;
+    public TileBase rock;      // ассет .tile, назначается в Inspector
+
+    void Start() => map.BoxFill(Vector3Int.zero, rock, -10, -5, 10, -1);
+    void Update()
+    {
+        Vector3Int cell = map.WorldToCell(transform.position + Vector3.down);
+        if (Input.GetKeyDown(KeyCode.Space) && map.GetTile(cell) == rock) map.SetTile(cell, null);
+    }
+}
+```
+
+`GetTile`, `HasTile`, `SetTiles`, `FloodFill`, `SwapTile`, `ClearAllTiles`, `cellBounds`, `GetUsedTilesCount`,
+`SetColor`/`GetColor`, `SetTileOrientation`/`SetTransformMatrix` (поворот на 90° и отражения), `GetCellCenterWorld`,
+`CellToWorld`. `Tile.Load("Assets/Tiles/Rock.tile")` загружает тайл, `Tile.Create(лист, столбцы, строки, кадр)` создаёт
+тайл во время игры. С TilemapCollider2D ячейки становятся статическими 2D-коллайдерами (тип коллайдера задаёт тайл).
 
 ## 2D-физика
 

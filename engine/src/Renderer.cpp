@@ -1,5 +1,6 @@
 #include "prism/Engine.h"
 #include "prism/Renderer.h"
+#include "prism/Tilemap.h"
 
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -1717,18 +1718,27 @@ void Renderer::ComputeLods(Scene& scene, const ViewParams& vp) {
 }
 
 // Sort key: sorting group (layer, order) if any, the sprite's own (layer, order), then depth by the project's mode.
-std::vector<SpriteRenderer*> Renderer::SpriteDrawOrder(Scene& scene, Vec3 camPos, Vec3 camFwd, const ProjectSettings& ps) {
-    struct Item { SpriteRenderer* sp; float dist; int gLayer, gOrder, layer, order; };
+std::vector<Component*> Renderer::Draw2DOrder(Scene& scene, Vec3 camPos, Vec3 camFwd, const ProjectSettings& ps) {
+    struct Item { Component* sp; float dist; int gLayer, gOrder, layer, order; };
     std::vector<Item> items;
     for (GameObject* go : scene.Objects()) {
-        auto* sp = go->GetComponent<SpriteRenderer>();
-        if (!sp || !sp->enabled || !go->ActiveInHierarchy()) continue;
+        if (!go->ActiveInHierarchy()) continue;
+        Component* sp = nullptr;
+        std::string sortingLayer;
+        int sortingOrder = 0;
+        if (auto* s = go->GetComponent<SpriteRenderer>(); s && s->enabled) { sp = s; sortingLayer = s->sortingLayer; sortingOrder = s->sortingOrder; }
+        else if (auto* t = go->GetComponent<TilemapRenderer>(); t && t->enabled && go->GetComponent<Tilemap>()) {
+            sp = t;
+            sortingLayer = t->sortingLayer;
+            sortingOrder = t->sortingOrder;
+        }
+        if (!sp) continue;
         Vec3 pos = go->transform->Position();
         float dist = ps.transparencySortMode == 1 ? Length(pos - camPos)
                    : ps.transparencySortMode == 3 ? Dot(pos, ps.transparencySortAxis)
                                                   : Dot(pos - camPos, camFwd);
-        int layer = ps.SortingLayerIndex(sp->sortingLayer);
-        Item item{sp, dist, layer, sp->sortingOrder, layer, sp->sortingOrder};
+        int layer = ps.SortingLayerIndex(sortingLayer);
+        Item item{sp, dist, layer, sortingOrder, layer, sortingOrder};
         for (Transform* t = go->transform; t; t = t->Parent())
             if (auto* g = t->gameObject->GetComponent<SortingGroup>(); g && g->enabled) {
                 item.gLayer = ps.SortingLayerIndex(g->sortingLayer);
@@ -1744,7 +1754,7 @@ std::vector<SpriteRenderer*> Renderer::SpriteDrawOrder(Scene& scene, Vec3 camPos
         if (a.order != b.order) return a.order < b.order;
         return a.dist > b.dist;
     });
-    std::vector<SpriteRenderer*> out;
+    std::vector<Component*> out;
     for (auto& i : items) out.push_back(i.sp);
     return out;
 }
@@ -2119,17 +2129,25 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     // Sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written.
     {
         struct PVert { float x, y, z, u, v, r, g, b, a; };
-        struct SpriteItem { SpriteRenderer* sp; Texture* tex; };
+        struct SpriteItem { SpriteRenderer* sp; Texture* tex; TilemapRenderer* tm; };
         std::vector<SpriteItem> sprites;
         std::vector<std::shared_ptr<Texture>> texKeep;
+        std::unordered_map<std::string, Texture*> texByRef;
+        auto texOf = [&](const std::string& ref) -> Texture* {
+            if (ref.empty()) return nullptr;
+            auto it = texByRef.find(ref);
+            if (it != texByRef.end()) return it->second;
+            Texture* t = nullptr;
+            if (auto sp = db.LoadTexture(ref)) { texKeep.push_back(sp); t = sp.get(); }
+            texByRef[ref] = t;
+            return t;
+        };
         Vec3 camFwd{vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]};
-        for (SpriteRenderer* sp : SpriteDrawOrder(scene, vp.cameraPos, camFwd, Engine::Get().Settings())) {
-            if (IsHidden(sp->gameObject)) continue;
-            Texture* tex = nullptr;
-            if (!sp->sprite.empty()) {
-                if (auto t = db.LoadTexture(sp->sprite)) { texKeep.push_back(t); tex = t.get(); }
-            }
-            sprites.push_back({sp, tex});
+        for (Component* c : Draw2DOrder(scene, vp.cameraPos, camFwd, Engine::Get().Settings())) {
+            if (IsHidden(c->gameObject)) continue;
+            if (auto* tm = dynamic_cast<TilemapRenderer*>(c)) { sprites.push_back({nullptr, nullptr, tm}); continue; }
+            auto* sp = static_cast<SpriteRenderer*>(c);
+            sprites.push_back({sp, texOf(sp->sprite), nullptr});
         }
         if (!sprites.empty()) {
             auto lin = [](float c) { return std::pow(std::max(c, 0.0f), 2.2f); };
@@ -2144,7 +2162,68 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             std::vector<PVert> verts;
             struct SpriteBatch { Texture* tex; bool point; size_t count; };
             std::vector<SpriteBatch> batches;
+            static const auto t0 = std::chrono::steady_clock::now();
+            float now = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
             for (const SpriteItem& it : sprites) {
+                if (it.tm) {
+                    // Tilemap: one quad per cell, batched by texture; non-rectangle layouts draw back (top) to front.
+                    auto* map = it.tm->gameObject->GetComponent<Tilemap>();
+                    Grid* grid = map ? map->GetGrid() : nullptr;
+                    if (!grid) continue;
+                    const Mat4& toWorld = map->gameObject->transform->LocalToWorld();   // cells live in the tilemap's own space
+                    std::vector<int64_t> keys;
+                    keys.reserve(map->Cells().size());
+                    for (auto& [k, cell] : map->Cells()) keys.push_back(k);
+                    if (grid->cellLayout != (int)GridLayout::Rectangle)
+                        std::sort(keys.begin(), keys.end(), [&](int64_t a, int64_t b) {
+                            return grid->CellCenterLocal(Tilemap::KeyX(a), Tilemap::KeyY(a)).y > grid->CellCenterLocal(Tilemap::KeyX(b), Tilemap::KeyY(b)).y;
+                        });
+                    Vec2 cs{grid->cellSize.x, grid->cellSize.y};
+                    for (int64_t k : keys) {
+                        int cx = Tilemap::KeyX(k), cy = Tilemap::KeyY(k);
+                        const Tilemap::Resolved* r = map->Resolve(cx, cy);
+                        const Tilemap::Cell* cell = map->GetCell(cx, cy);
+                        if (!r || !cell) continue;
+                        const TileAsset& ta = *r->asset;
+                        Texture* tex = texOf(ta.sprite);
+                        int cols = std::max(ta.columns, 1), rows = std::max(ta.rows, 1);
+                        int frame = std::clamp(map->FrameAt(*r, now), 0, cols * rows - 1);
+                        float u0 = (float)(frame % cols) / cols, u1 = u0 + 1.0f / cols;
+                        float v0 = (float)(frame / cols) / rows, v1 = v0 + 1.0f / rows;
+                        if (tex) {
+                            float iu = 0.5f / (float)tex->width, iv = 0.5f / (float)tex->height;
+                            u0 += iu; u1 -= iu; v0 += iv; v1 -= iv;
+                        }
+                        Vec3 c = grid->CellCenterLocal(cx, cy);
+                        float w = cs.x, h = cs.y;
+                        float ox = (map->tileAnchor.x - 0.5f) * cs.x, oy = (map->tileAnchor.y - 0.5f) * cs.y;
+                        if (grid->cellLayout == (int)GridLayout::Isometric && tex) {
+                            // Isometric tiles keep the sprite's aspect, standing on the cell's bottom corner.
+                            float aspect = ((float)tex->height / rows) / std::max((float)tex->width / cols, 1.0f);
+                            h = w * aspect;
+                            oy += (h - cs.y) * 0.5f;
+                        }
+                        // Corners (top-left, top-right, bottom-right, bottom-left) with flips and 90-degree rotations.
+                        float uv[4][2] = {{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+                        if (r->flags & kTileFlipX) { std::swap(uv[0], uv[1]); std::swap(uv[2], uv[3]); }
+                        if (r->flags & kTileFlipY) { std::swap(uv[0], uv[3]); std::swap(uv[1], uv[2]); }
+                        for (int s = 0; s < (r->flags & kTileRotMask); ++s) {   // rotate the image counter-clockwise
+                            float t0u = uv[0][0], t0v = uv[0][1];
+                            for (int q = 0; q < 3; ++q) { uv[q][0] = uv[q + 1][0]; uv[q][1] = uv[q + 1][1]; }
+                            uv[3][0] = t0u; uv[3][1] = t0v;
+                        }
+                        float x = c.x + ox, y = c.y + oy;
+                        Vec3 q[4] = {toWorld.TransformPoint({x - w * 0.5f, y + h * 0.5f, c.z}), toWorld.TransformPoint({x + w * 0.5f, y + h * 0.5f, c.z}),
+                                     toWorld.TransformPoint({x + w * 0.5f, y - h * 0.5f, c.z}), toWorld.TransformPoint({x - w * 0.5f, y - h * 0.5f, c.z})};
+                        Color col{ta.color.r * map->color.r * cell->color.r, ta.color.g * map->color.g * cell->color.g,
+                                  ta.color.b * map->color.b * cell->color.b, ta.color.a * map->color.a * cell->color.a};
+                        float rr = lin(col.r), gg = lin(col.g), bb = lin(col.b);
+                        for (int kk : {0, 1, 2, 0, 2, 3}) verts.push_back({q[kk].x, q[kk].y, q[kk].z, uv[kk][0], uv[kk][1], rr, gg, bb, col.a});
+                        if (!batches.empty() && batches.back().tex == tex && batches.back().point == it.tm->pointFilter) batches.back().count += 6;
+                        else batches.push_back({tex, it.tm->pointFilter, 6});
+                    }
+                    continue;
+                }
                 SpriteRenderer& sp = *it.sp;
                 float w = 1, h = 1;
                 int cols = std::max(sp.columns, 1), rows = std::max(sp.rows, 1);

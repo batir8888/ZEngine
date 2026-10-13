@@ -561,6 +561,7 @@ void EditorApp::MainLoop() {
             if (showNavigation_) DrawNavigationWindow();
             if (graph_.open) DrawShaderGraphWindow();
             if (showTimeline_) DrawTimelineWindow();
+            if (showTilePalette_) DrawTilePaletteWindow();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -723,6 +724,7 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "back-prefab") ClosePrefabStage(false);
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
             else if (c.rfind("open-graph:", 0) == 0) OpenShaderGraph(c.substr(11));
+            else if (TileTestCommand(c)) {}
             else if (c == "timeline") showTimeline_ = true;
             else if (c.rfind("timeline-time:", 0) == 0) { showTimeline_ = true; timeline_.time = std::atof(c.c_str() + 14); TimelinePreviewAt(timeline_.time, false); }
             else if (c.rfind("timeline-select:", 0) == 0) {   // timeline-select:<track index> <clip index>
@@ -1395,6 +1397,20 @@ void EditorApp::DrawMenuBar() {
             go->AddComponent("Camera");
             go->transform->localPosition = {0, 1.5f, -6};
         }
+        if (ImGui::BeginMenu("2D Object")) {
+            if (ImGui::MenuItem("Sprite")) {
+                GameObject* go = CreateObject("Sprite");
+                go->AddComponent("SpriteRenderer");
+            }
+            if (ImGui::BeginMenu("Tilemap")) {
+                if (ImGui::MenuItem("Rectangular")) CreateTilemapObject((int)GridLayout::Rectangle);
+                if (ImGui::MenuItem("Hexagonal (pointy top)")) CreateTilemapObject((int)GridLayout::Hexagon);
+                if (ImGui::MenuItem("Hexagonal (flat top)")) CreateTilemapObject((int)GridLayout::HexagonFlat);
+                if (ImGui::MenuItem("Isometric")) CreateTilemapObject((int)GridLayout::Isometric);
+                ImGui::EndMenu();
+            }
+            ImGui::EndMenu();
+        }
         if (ImGui::MenuItem("Sprite")) {
             GameObject* go = CreateObject("Sprite");
             go->AddComponent("SpriteRenderer");
@@ -1458,6 +1474,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Version Control", nullptr, &showVcs_);
         ImGui::MenuItem("Package Manager", nullptr, &showPackages_);
         ImGui::MenuItem("Navigation", nullptr, &showNavigation_);
+        ImGui::MenuItem("Tile Palette", nullptr, &showTilePalette_);
         ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);

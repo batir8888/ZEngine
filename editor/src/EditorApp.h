@@ -23,6 +23,7 @@
 #include "prism/Packages.h"
 #include "prism/ShaderGraph.h"
 #include "prism/Renderer.h"
+#include "prism/Tilemap.h"
 
 namespace prism::editor {
 
@@ -453,6 +454,43 @@ private:
     void TimelinePreviewAt(double time, bool rebuild);
     void StopTimelinePreview();
     void DrawTimelineWindow();
+
+    // Tilemaps (TilePaletteWindow.cpp)
+    bool showTilePalette_ = false;
+    struct TilesState {
+        struct BrushCell { int dx = 0, dy = 0; std::string tile; uint8_t flags = 0; };
+        std::string palette;                 // palette asset ref
+        ObjectId target = 0;                 // Tilemap component being painted
+        int tool = 0;                        // 0 select, 1 brush, 2 box, 3 fill, 4 erase, 5 pick
+        std::vector<BrushCell> brush;
+        bool brushFromPalette = false;
+        uint8_t flags = 0;                   // brush orientation (quarter turns, flips)
+        bool stroking = false, boxing = false;
+        int boxX = 0, boxY = 0, lastX = 0, lastY = 0, hoverX = 0, hoverY = 0;
+        bool palDrag = false;
+        int palX0 = 0, palY0 = 0;
+        bool editPalette = false;
+        float zoom = 40;
+        struct { float x = 0, y = 0; } pan;
+        std::string slicePath;
+        int sliceCols = 1, sliceRows = 1;
+    } tiles_;
+    Tilemap* TileTarget();
+    bool DrawTileSprite(const std::string& tileRef, ImVec2 size, int frameOverride);
+    bool DrawSheetCell(const std::string& sheet, int columns, int rows, int frame, ImVec2 size, Color tint, ImDrawList* dl = nullptr,
+                       ImVec2 at = ImVec2(0, 0));
+    std::string CreateTileAsset(const std::string& folder, const std::string& name, const TileAsset& t);
+    std::string CreatePaletteAsset(const std::string& folder, const std::string& name);
+    int SliceSheetIntoPalette(const std::string& paletteRef, const std::string& sheetPath, int columns, int rows);
+    void CreateTilemapObject(int layout);
+    void PaintBrushAt(Tilemap& tm, int x, int y);
+    void EraseBrushAt(Tilemap& tm, int x, int y);
+    void BoxFillBrush(Tilemap& tm, int x0, int y0, int x1, int y1, bool erase);
+    bool TilemapSceneTool(const Ray& ray);
+    void DrawTilePaletteWindow();
+    void DrawTilemapInspector(Tilemap& tm);
+    void DrawTileAssetInspector(const std::string& ref);
+    bool TileTestCommand(const std::string& c);
     // Shader Graph editor (ShaderGraphWindow.cpp).
     struct GraphEditorState {
         bool open = false, dirty = false, showCode = false, moved = false, panned = false, pendingCommit = false, wantUndo = false, wantRedo = false;

@@ -73,3 +73,7 @@ add_test(NAME server COMMAND prism_server_smoke WORKING_DIRECTORY ${CMAKE_BINARY
 add_executable(prism_physics2d_smoke smoke_physics2d.cpp)
 target_link_libraries(prism_physics2d_smoke PRIVATE prism_core)
 add_test(NAME physics2d COMMAND prism_physics2d_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+add_executable(prism_tilemap_smoke smoke_tilemap.cpp)
+target_link_libraries(prism_tilemap_smoke PRIVATE prism_core)
+add_test(NAME tilemap COMMAND prism_tilemap_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

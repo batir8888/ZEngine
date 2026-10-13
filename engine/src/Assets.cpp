@@ -106,6 +106,8 @@ const char* AssetTypeName(AssetType t) {
         case AssetType::Shader: return "Shader";
         case AssetType::ComputeShader: return "Compute Shader";
         case AssetType::Timeline: return "Timeline";
+        case AssetType::Tile: return "Tile";
+        case AssetType::TilePalette: return "Tile Palette";
         case AssetType::Audio: return "Audio";
         case AssetType::Text: return "Text";
         case AssetType::Animation: return "Animation";
@@ -136,6 +138,8 @@ AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
     if (e == ".hlsl" || e == ".shader") return AssetType::Shader;
     if (e == ".compute") return AssetType::ComputeShader;
     if (e == ".timeline") return AssetType::Timeline;
+    if (e == ".tile") return AssetType::Tile;
+    if (e == ".palette") return AssetType::TilePalette;
     if (e == ".shadergraph" || e == ".shadersubgraph") return AssetType::Shader;
     if (e == ".wav" || e == ".ogg" || e == ".mp3") return AssetType::Audio;
     if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;

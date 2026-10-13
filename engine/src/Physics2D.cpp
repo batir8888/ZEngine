@@ -1,4 +1,5 @@
 #include "prism/Physics2D.h"
+#include "prism/Tilemap.h"
 
 #include <box2d/box2d.h>
 
@@ -346,6 +347,13 @@ struct Physics2DWorld::Impl {
                 if (p.is_array() && p.size() >= 2) pts.push_back(local(Vec2{p[0].get<float>(), p[1].get<float>()} + pc2->offset));
             if (pts.size() <= B2_MAX_POLYGON_VERTICES && IsConvex(pts)) addPolygon(pts, 0);
             else for (auto& tri : Triangulate(pts)) addPolygon({tri[0], tri[1], tri[2]}, 0);
+        } else if (auto* tc = dynamic_cast<TilemapCollider2D*>(&c)) {
+            std::vector<std::vector<Vec2>> polys;
+            tc->BuildPolygons(polys);
+            for (auto& poly : polys) {
+                for (auto& p : poly) p = local(p + tc->offset);
+                addPolygon(poly, 0);
+            }
         } else if (auto* e = dynamic_cast<EdgeCollider2D*>(&c)) {
             std::vector<Vec2> pts;
             for (auto& p : e->points)
@@ -377,6 +385,7 @@ struct Physics2DWorld::Impl {
             std::snprintf(b, sizeof(b), "|%.4f,%.4f,%.4f", (pc.p.x - pb.p.x), (pc.p.y - pb.p.y), pc.angle - pb.angle);
             s += b;
         }
+        if (auto* tc = dynamic_cast<TilemapCollider2D*>(&c)) s += "|tm" + tc->ShapeKey();
         for (const char* eff : {"SurfaceEffector2D", "PlatformEffector2D"})
             if (Component* ec = c.gameObject->FindComponent(eff)) {
                 Json ej = Json::object();

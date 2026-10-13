@@ -114,7 +114,8 @@ public:
     std::string ShaderError(const std::string& projectPath) const;
     void ReloadShaders();
     // Back-to-front drawing order of the scene's sprites (sorting groups, sorting layers, order in layer, depth).
-    static std::vector<class SpriteRenderer*> SpriteDrawOrder(Scene& scene, Vec3 cameraPos, Vec3 cameraForward, const struct ProjectSettings& settings);
+    // SpriteRenderers and TilemapRenderers in drawing order (sorting group, sorting layer / order, then depth).
+    static std::vector<class Component*> Draw2DOrder(Scene& scene, Vec3 cameraPos, Vec3 cameraForward, const struct ProjectSettings& settings);
     // Render targets and internal buffers (memory profiler).
     void MemoryItems(std::vector<MemoryItem>& out);
 
@@ -124,6 +125,14 @@ public:
     void DrawBox(const Mat4& world, const Vec3& center, const Vec3& extents, const Color& c, bool depthTest = true);
     void DrawCircle(const Vec3& center, const Vec3& axisU, const Vec3& axisV, float radius, const Color& c, bool depthTest = true, int segments = 48);
     void DrawArrowHead(const Vec3& tip, const Vec3& dir, float length, float radius, const Color& c, bool depthTest = false);
+    // Sets the queued lines aside (e.g. lines meant for another view) and brings them back later.
+    void StashLines() { stashDepth_.swap(linesDepth_); stashOverlay_.swap(linesOverlay_); linesDepth_.clear(); linesOverlay_.clear(); }
+    void RestoreLines() {
+        linesDepth_.insert(linesDepth_.end(), stashDepth_.begin(), stashDepth_.end());
+        linesOverlay_.insert(linesOverlay_.end(), stashOverlay_.begin(), stashOverlay_.end());
+        stashDepth_.clear();
+        stashOverlay_.clear();
+    }
 
     // GPU view of a texture asset (created on demand), e.g. for UI thumbnails. May return null.
     ID3D11ShaderResourceView* TextureView(Texture& tex);
@@ -233,6 +242,7 @@ private:
     size_t uiVbCapacity_ = 0;
     size_t lineVbCapacity_ = 0;
     std::vector<LineVertex> linesDepth_, linesOverlay_;
+    std::vector<LineVertex> stashDepth_, stashOverlay_;
     RendererStats stats_;
     static constexpr int kShadowSize = 2048;
 };
