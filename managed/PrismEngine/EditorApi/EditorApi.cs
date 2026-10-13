@@ -631,6 +631,7 @@ namespace PrismEditor
             SceneHost.Reset();
             EditorTools.ToolHost.Reset();
             Overlays.OverlayHost.Reset();
+            SettingsHost.Reset();
             Progress.OnCodeUnloading();
             s_menus = null;
             EditorApplication.ClearEvents();

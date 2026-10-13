@@ -1810,6 +1810,7 @@ void EditorApp::DrawPreferences() {
                               "(OnDisable / OnEnable are called; coroutines and non-serialized state are lost).");
     }
     if (changed) SavePreferences();
+    DrawScriptSettings(0);   // [SettingsProvider] pages with SettingsScope.User
     ImGui::End();
 }
 
@@ -1950,6 +1951,7 @@ void EditorApp::DrawProjectSettings() {
             ImGui::EndTable();
         }
     }
+    DrawScriptSettings(1);   // [SettingsProvider] pages with SettingsScope.Project
     ImGui::Spacing();
     if (ImGui::Button("Save")) {
         if (e.SaveProjectSettings()) SetStatus("Project settings saved");
