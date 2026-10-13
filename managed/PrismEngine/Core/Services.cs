@@ -237,11 +237,44 @@ namespace PrismEngine
         public static void Save() => Native.Service("prefs.save");
     }
 
+    public struct Scene
+    {
+        public string name;
+        public string path;
+        public int buildIndex;   // position in Build Settings, -1 when the scene is not part of the build
+        public bool IsValid() => !string.IsNullOrEmpty(path);
+    }
+
     public static unsafe class SceneManager
     {
+        // Number of enabled scenes in Build Settings.
+        public static int sceneCountInBuildSettings => (int)Native.ServiceFloat("scene.count");
+
+        public static Scene GetActiveScene()
+        {
+            string path = Native.ServiceString("scene.activePath");
+            return new Scene { name = Native.ServiceString("scene.activeName"), path = path, buildIndex = (int)Native.ServiceFloat("scene.indexOfPath", path, -1) };
+        }
+
+        // Scene at a Build Settings index (path of the scene file).
+        public static string GetScenePathByBuildIndex(int buildIndex) => Native.ServiceString("scene.pathByIndex", buildIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        public static void LoadScene(int buildIndex)
+        {
+            string p = GetScenePathByBuildIndex(buildIndex);
+            if (string.IsNullOrEmpty(p)) { Debug.LogError($"Scene with build index {buildIndex} is not in Build Settings"); return; }
+            LoadScene(p);
+        }
+
         // Accepts a project-relative path or a bare scene name located in Assets/Scenes.
         public static void LoadScene(string nameOrPath)
         {
+            if (!nameOrPath.Contains('/'))
+                for (int i = 0; i < sceneCountInBuildSettings; i++)   // a bare name matches the scenes of the build first
+                {
+                    string p2 = GetScenePathByBuildIndex(i);
+                    if (System.IO.Path.GetFileNameWithoutExtension(p2).Equals(nameOrPath, StringComparison.OrdinalIgnoreCase)) { nameOrPath = p2; break; }
+                }
             string p = nameOrPath;
             if (!p.Contains('/')) p = "Assets/Scenes/" + p;
             if (!p.EndsWith(".scene", StringComparison.OrdinalIgnoreCase)) p += ".scene";

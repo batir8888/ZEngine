@@ -20,6 +20,22 @@
 
 namespace prism::editor {
 
+// Result of a player build (also saved to Library/LastBuildReport.json).
+struct BuildReport {
+    struct Step { std::string name; double ms = 0; };
+    struct File { std::string path, category; uintmax_t size = 0; };
+    bool success = false, development = false;
+    std::string error, outputPath, time;
+    std::vector<std::string> scenes, warnings;
+    std::vector<Step> steps;
+    std::vector<File> files;      // largest first
+    uintmax_t totalSize = 0;
+    double totalMs = 0;
+    int copied = 0, skipped = 0, removed = 0;
+    Json ToJson() const;
+    static BuildReport FromJson(const Json& j);
+};
+
 enum class Tool { Hand, Move, Rotate, Scale };
 
 struct EditorCamera {
@@ -196,6 +212,10 @@ private:
     void EnterPlay();
     void ExitPlay();
     bool BuildPlayer(const fs::path& outDir, std::string& message);
+    BuildReport RunBuild(const fs::path& outDir, bool development);
+    void DrawBuildWindow();
+    bool showBuild_ = false, lastBuildLoaded_ = false;
+    BuildReport lastBuild_;
     void AddComponentPopup(GameObject& go);
     bool AssetPicker(const char* label, std::string& ref, const char* assetType);
     std::string AssetDisplayName(const std::string& ref) const;

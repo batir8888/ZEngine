@@ -527,6 +527,7 @@ void EditorApp::MainLoop() {
             if (showLighting_) DrawLighting();
             if (showSettings_) DrawProjectSettings();
             if (showPrefs_) DrawPreferences();
+            if (showBuild_) DrawBuildWindow();
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             CommitUndoIfNeeded();
@@ -1112,11 +1113,14 @@ void EditorApp::DrawMenuBar() {
             std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", dir.c_str());
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Build Player...", nullptr, false, editing)) {
-            std::string dir = Narrow((projectRoot_ / "Build" / e.Settings().productName).wstring());
-            std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", dir.c_str());
-            dialog_ = Dialog::BuildResult;
-            dialogText_ = "";
+        if (ImGui::MenuItem("Build Settings...", "Ctrl+Shift+B")) showBuild_ = true;
+        if (ImGui::MenuItem("Build And Run", "Ctrl+B", false, editing)) {
+            ProjectSettings& ps = e.MutableSettings();
+            if (ps.buildOutput.empty()) ps.buildOutput = Narrow((projectRoot_ / "Build" / ps.productName).wstring());
+            std::string msg;
+            bool ok = BuildPlayer(fs::path(Widen(ps.buildOutput)), msg);
+            if (ok && !lastBuildExe_.empty()) OpenWithShell(lastBuildExe_);
+            else { showBuild_ = true; SetStatus("Build failed — see Build Settings"); }
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) window_.RequestClose();
@@ -1320,90 +1324,6 @@ void EditorApp::DrawToolbar() {
 }
 
 // ------------------------------- dialogs -------------------------------------
-bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
-    Engine& e = Engine::Get();
-    if (prefs_.consoleClearOnBuild) Log::Clear();
-    std::error_code ec;
-    if (!e.RebuildScripts() && e.ScriptsOk() == false) {
-        message = "Script compilation failed:\n" + e.ScriptDiagnostics();
-        return false;
-    }
-    fs::path playerExe = exeDir_ / "prism_player.exe";
-    if (!fs::exists(playerExe)) {
-        message = "prism_player.exe was not found next to the editor.";
-        return false;
-    }
-    fs::remove_all(outDir, ec);
-    fs::create_directories(outDir, ec);
-    if (ec) { message = "Cannot create output folder: " + ec.message(); return false; }
-
-    std::string productName = e.Settings().productName;
-    for (char& c : productName) if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) c = '_';
-    fs::copy_file(playerExe, outDir / (productName + ".exe"), fs::copy_options::overwrite_existing, ec);
-    if (ec) { message = "Cannot copy player: " + ec.message(); return false; }
-
-    // Managed layer (Roslyn is editor-only and is left out).
-    fs::create_directories(outDir / "managed", ec);
-    for (auto& f : fs::directory_iterator(exeDir_ / "managed", ec)) {
-        std::string n = f.path().filename().string();
-        if (n.rfind("Microsoft.CodeAnalysis", 0) == 0) continue;
-        if (f.is_regular_file()) fs::copy_file(f.path(), outDir / "managed" / f.path().filename(), fs::copy_options::overwrite_existing, ec);
-    }
-
-    // Bundled default UI font.
-    fs::create_directories(outDir / "fonts", ec);
-    for (auto& f : fs::directory_iterator(exeDir_ / "fonts", ec))
-        if (f.is_regular_file()) fs::copy_file(f.path(), outDir / "fonts" / f.path().filename(), fs::copy_options::overwrite_existing, ec);
-
-    // Content: everything under Assets except C# sources (they are compiled into the assembly).
-    fs::path assets = projectRoot_ / "Assets";
-    for (auto it = fs::recursive_directory_iterator(assets, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
-        fs::path rel = fs::relative(it->path(), projectRoot_, ec);
-        fs::path dst = outDir / rel;
-        if (it->is_directory(ec)) { fs::create_directories(dst, ec); continue; }
-        fs::path ext = it->path().extension();
-        if (ext == ".cs" || ext == ".asmdef" || ext == ".asmref") continue;
-        if ((ext == ".meta") && (it->path().stem().extension() == ".cs" || it->path().stem().extension() == ".asmdef" ||
-                                 it->path().stem().extension() == ".asmref"))
-            continue;
-        fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec);
-    }
-    fs::copy_file(assets.parent_path() / "Assets.meta", outDir / "Assets.meta", fs::copy_options::overwrite_existing, ec);
-    fs::create_directories(outDir / "ProjectSettings", ec);
-    fs::copy_file(projectRoot_ / "ProjectSettings" / "ProjectSettings.json", outDir / "ProjectSettings" / "ProjectSettings.json",
-                  fs::copy_options::overwrite_existing, ec);
-
-    // Scripts are recompiled for the player: no PRISM_EDITOR symbol, editor-only assemblies left out, optimized code.
-    if (fs::exists(e.ScriptAssemblyPath()) && e.Scripts().Ready()) {
-        fs::path scriptsOut = outDir / "Library" / "ScriptAssemblies";
-        fs::create_directories(scriptsOut, ec);
-        std::string diag;
-        if (!e.Scripts().CompileProject(projectRoot_, scriptsOut, "WindowsStandalone64", e.Settings().ScriptingDefineList(), diag)) {
-            message = "Script compilation for the player failed:\n" + diag;
-            return false;
-        }
-        if (!diag.empty()) Log::Warn("{}", diag);
-    }
-    // Build report: what ended up in the folder.
-    uintmax_t bytes = 0;
-    size_t files = 0, scenes = 0, scriptsCompiled = 0;
-    for (auto it = fs::recursive_directory_iterator(outDir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
-        if (!it->is_regular_file(ec)) continue;
-        ++files;
-        bytes += it->file_size(ec);
-        if (it->path().extension() == ".scene") ++scenes;
-        if (it->path().extension() == ".dll" && it->path().parent_path().filename() == "ScriptAssemblies") ++scriptsCompiled;
-    }
-    lastBuildExe_ = outDir / (productName + ".exe");
-    message = "Build succeeded:\n" + Narrow(outDir.wstring()) + "\n\n" + std::to_string(files) + " files, " +
-              std::format("{:.1f}", (double)bytes / (1024.0 * 1024.0)) + " MB, " + std::to_string(scenes) + " scene(s)" +
-              (scriptsCompiled ? ", " + std::to_string(scriptsCompiled) + " script assembl" + (scriptsCompiled == 1 ? "y" : "ies") : "") +
-              "\n\nRun " + productName + ".exe";
-    return true;
-}
-
 void EditorApp::DrawDialogs() {
     Engine& e = Engine::Get();
     if (dialog_ != Dialog::None) {

@@ -24,6 +24,13 @@ Json ProjectSettings::ToJson() const {
     if (!executionOrder.empty()) j["executionOrder"] = executionOrder;
     if (!tags.empty()) j["tags"] = tags;
     if (!audioMixer.empty()) j["audioMixer"] = audioMixer;
+    if (!buildScenes.empty()) {
+        Json bs = Json::array();
+        for (auto& b : buildScenes) bs.push_back(Json::object({{"path", b.path}, {"enabled", b.enabled}}));
+        j["buildScenes"] = std::move(bs);
+    }
+    if (developmentBuild) j["developmentBuild"] = true;
+    if (!buildOutput.empty()) j["buildOutput"] = buildOutput;
     j["maxRealVoices"] = maxRealVoices;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["fixedTimestep"] = fixedTimestep;
@@ -35,6 +42,13 @@ Json ProjectSettings::ToJson() const {
     for (uint32_t m : collisionMatrix) matrix.push_back(m);
     j["collisionMatrix"] = std::move(matrix);
     return j;
+}
+
+std::vector<std::string> ProjectSettings::ScenesInBuild() const {
+    std::vector<std::string> out;
+    for (auto& b : buildScenes) if (b.enabled) out.push_back(b.path);
+    if (out.empty() && !startScene.empty()) out.push_back(startScene);
+    return out;
 }
 
 const std::vector<std::string>& ProjectSettings::BuiltinTags() {
@@ -76,6 +90,12 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     s.scriptingDefines = j.value("scriptingDefines", s.scriptingDefines);
     s.reloadScriptsOnPlay = j.value("reloadScriptsOnPlay", s.reloadScriptsOnPlay);
     s.audioMixer = j.value("audioMixer", s.audioMixer);
+    if (j.contains("buildScenes") && j["buildScenes"].is_array())
+        for (auto& b : j["buildScenes"])
+            if (b.is_object() && !b.value("path", std::string()).empty())
+                s.buildScenes.push_back({b.value("path", std::string()), b.value("enabled", true)});
+    s.developmentBuild = j.value("developmentBuild", false);
+    s.buildOutput = j.value("buildOutput", std::string());
     s.maxRealVoices = std::clamp(j.value("maxRealVoices", s.maxRealVoices), 1, 255);
     if (j.contains("tags") && j["tags"].is_array())
         for (auto& t : j["tags"]) if (t.is_string() && !t.get<std::string>().empty()) s.tags.push_back(t.get<std::string>());
