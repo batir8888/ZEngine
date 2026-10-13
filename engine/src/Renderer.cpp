@@ -237,7 +237,25 @@ cbuffer PostCB : register(b3) {
     float4 p0;   // x exposure, y bloom intensity, z vignette, w tonemap
     float4 p1;   // x saturation, y contrast, z bloom threshold, w bloom enabled
     float4 p2;   // xy texel size of the source, zw blur direction
+    float4 p3;   // x depth of field on, y focus distance, z focus range, w max blur
+    float4 p4;   // x motion blur intensity (0 = off), y ambient occlusion on, z AO intensity, w AO radius
+    float4 p5;   // x chromatic aberration, y grain, z time, w hue shift (degrees)
+    float4 p6;   // rgb color filter, w temperature (-1..1)
+    float4 p7;   // x tint (-1..1), yzw camera position
+    float4 p8;   // xyz camera forward, w unused
+    float4 p9;   // xy depth size in pixels
+    row_major float4x4 pInvViewProj;
+    row_major float4x4 pViewProj;
+    row_major float4x4 pPrevViewProj;
 };
+Texture2D depthTex : register(t2);
+Texture2D aoTex : register(t3);
+Texture2D dofTex : register(t4);
+float SceneDepth(float2 uv) { return depthTex.Load(int3(clamp(uv, 0.0, 0.9999) * p9.xy, 0)).r; }
+float3 WorldFromDepth(float2 uv, float d) {
+    float4 w = mul(float4(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, d, 1.0), pInvViewProj);
+    return w.xyz / w.w;
+}
 struct FsOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 FsOut VSFull(uint id : SV_VertexID) {
     FsOut o;
@@ -263,16 +281,85 @@ float4 PSBlur(FsOut i) : SV_Target {
     return float4(c, 1.0);
 }
 float3 ACES(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
+float Hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
+
+// Screen-space ambient occlusion from depth only (normals from depth derivatives).
+float4 PSSsao(FsOut i) : SV_Target {
+    float d = SceneDepth(i.uv);
+    if (d >= 0.99999) return float4(1, 1, 1, 1);
+    float3 p = WorldFromDepth(i.uv, d);
+    float3 n = normalize(cross(ddy(p), ddx(p)));
+    if (dot(n, p7.yzw - p) < 0) n = -n;
+    float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
+    float3 b = cross(n, t);
+    float rot = Hash(i.pos.xy) * 6.2831853;
+    float occ = 0;
+    const int kSamples = 12;
+    float camDist = length(p - p7.yzw);
+    [unroll] for (int k = 0; k < kSamples; ++k) {
+        float fk = (k + 0.5) / kSamples;
+        float a = rot + fk * 6.2831853 * 2.618;
+        float r = sqrt(fk);
+        float3 dir = normalize(t * cos(a) * r + b * sin(a) * r + n * (0.35 + 0.65 * sqrt(1.0 - fk)));
+        float3 s = p + dir * p4.w * (0.25 + 0.75 * fk * fk);
+        float4 clip = mul(float4(s, 1.0), pViewProj);
+        float2 suv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+        float sd = SceneDepth(suv);
+        float sceneDist = length(WorldFromDepth(suv, sd) - p7.yzw), sampleDist = length(s - p7.yzw);
+        float range = saturate(p4.w / max(abs(camDist - sceneDist), 1e-3));
+        occ += (sceneDist < sampleDist - 0.02 * p4.w) ? range : 0.0;
+    }
+    float ao = 1.0 - occ / kSamples;
+    return float4(ao, ao, ao, 1);
+}
+
+float3 HueShift(float3 c, float deg) {
+    float a = deg * 0.0174533;
+    float3 k = float3(0.57735, 0.57735, 0.57735);
+    float ca = cos(a);
+    return c * ca + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - ca);
+}
+
 float4 PSComposite(FsOut i) : SV_Target {
-    float3 c = hdrTex.Sample(samPostLin, i.uv).rgb * p0.x;
-    if (p1.w > 0.5) c += bloomTex.Sample(samPostLin, i.uv).rgb * p0.y;
+    float2 uv = i.uv;
+    float3 base;
+    if (p5.x > 0) {   // chromatic aberration: red and blue shifted towards / away from the centre
+        float2 dir = (uv - 0.5) * p5.x * 0.025;
+        base = float3(hdrTex.Sample(samPostLin, uv + dir).r, hdrTex.Sample(samPostLin, uv).g, hdrTex.Sample(samPostLin, uv - dir).b);
+    } else {
+        base = hdrTex.Sample(samPostLin, uv).rgb;
+    }
+    if (p4.x > 0) {   // camera motion blur: reproject with the previous frame's view
+        float3 w = WorldFromDepth(uv, SceneDepth(uv));
+        float4 prev = mul(float4(w, 1.0), pPrevViewProj);
+        float2 puv = prev.xy / prev.w * float2(0.5, -0.5) + 0.5;
+        float2 vel = clamp((uv - puv) * p4.x, -0.06, 0.06);
+        float3 acc = base;
+        [unroll] for (int k = 1; k < 8; ++k) acc += hdrTex.Sample(samPostLin, uv - vel * (k / 7.0)).rgb;
+        base = acc / 8.0;
+    }
+    if (p3.x > 0.5) {   // depth of field: blend towards the blurred image outside the focus range
+        float3 w = WorldFromDepth(uv, SceneDepth(uv));
+        float ld = dot(w - p7.yzw, p8.xyz);
+        float coc = saturate((abs(ld - p3.y) - p3.z) / max(p3.z, 1e-3)) * p3.w;
+        base = lerp(base, dofTex.Sample(samPostLin, uv).rgb, coc);
+    }
+    if (p4.y > 0.5) base *= lerp(1.0, aoTex.Sample(samPostLin, uv).r, p4.z);
+
+    float3 c = base * p0.x;
+    if (p1.w > 0.5) c += bloomTex.Sample(samPostLin, uv).rgb * p0.y;
     if (p0.w > 1.5) c = c / (1.0 + c);
     else if (p0.w > 0.5) c = ACES(c);
+    // Color grading: filter, white balance, hue, saturation, contrast.
+    c *= p6.rgb;
+    c *= float3(1.0 + 0.25 * p6.w + 0.05 * p7.x, 1.0 - 0.15 * p7.x, 1.0 - 0.25 * p6.w + 0.05 * p7.x);
+    if (abs(p5.w) > 0.01) c = HueShift(c, p5.w);
     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
     c = lerp(l.xxx, c, p1.x);
     c = (c - 0.18) * p1.y + 0.18;
-    float2 d = i.uv - 0.5;
+    float2 d = uv - 0.5;
     c *= saturate(1.0 - p0.z * dot(d, d) * 2.5);
+    if (p5.y > 0) c += (Hash(uv * p9.xy + p5.z) - 0.5) * p5.y * 0.15;   // film grain
     return float4(max(c, 0.0), 1.0);
 }
 
@@ -303,6 +390,12 @@ UIOut VSUI(UIIn i) {
 float4 PSUI(UIOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) * i.col; }
 )HLSL";
 
+struct PostCB {
+    float v[40];   // p0..p9
+    float invViewProj[16];
+    float viewProj[16];
+    float prevViewProj[16];
+};
 struct FrameCB {
     float viewProj[16];
     float invViewProj[16];
@@ -487,7 +580,7 @@ void Renderer::Shutdown() {
     samplerCache_.clear();
     vsSkinned_.Reset(); layoutSkinned_.Reset(); cbBones_.Reset();
     vsParticle_.Reset(); psParticle_.Reset(); layoutParticle_.Reset(); bsAdditive_.Reset(); particleVb_.Reset();
-    vsFull_.Reset(); psBright_.Reset(); psBlur_.Reset(); psComposite_.Reset(); cbPost_.Reset();
+    vsFull_.Reset(); psBright_.Reset(); psBlur_.Reset(); psComposite_.Reset(); cbPost_.Reset(); psSsao_.Reset();
     hdr_ = {}; bloomA_ = {}; bloomB_ = {};
     bbRtv_.Reset();
     swapchain_.Reset();
@@ -525,13 +618,15 @@ bool Renderer::CreateShaders() {
         auto psB = Compile("PSBright", "ps_5_0");
         auto psU = Compile("PSBlur", "ps_5_0");
         auto psC = Compile("PSComposite", "ps_5_0");
-        if (!vsF || !psB || !psU || !psC) return false;
+        auto psAo = Compile("PSSsao", "ps_5_0");
+        if (!vsF || !psB || !psU || !psC || !psAo) return false;
+        device_->CreatePixelShader(psAo->GetBufferPointer(), psAo->GetBufferSize(), nullptr, &psSsao_);
         device_->CreateVertexShader(vsF->GetBufferPointer(), vsF->GetBufferSize(), nullptr, &vsFull_);
         device_->CreatePixelShader(psB->GetBufferPointer(), psB->GetBufferSize(), nullptr, &psBright_);
         device_->CreatePixelShader(psU->GetBufferPointer(), psU->GetBufferSize(), nullptr, &psBlur_);
         device_->CreatePixelShader(psC->GetBufferPointer(), psC->GetBufferSize(), nullptr, &psComposite_);
         D3D11_BUFFER_DESC bd{};
-        bd.ByteWidth = 48;
+        bd.ByteWidth = sizeof(PostCB);
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -757,7 +852,8 @@ void Renderer::ResizeRenderTarget(RenderTarget& rt, int w, int h) {
     w = std::max(w, 1);
     h = std::max(h, 1);
     if (rt.color && rt.width == w && rt.height == h) return;
-    rt.color.Reset(); rt.depth.Reset(); rt.rtv.Reset(); rt.srv.Reset(); rt.dsv.Reset();
+    rt.color.Reset(); rt.depth.Reset(); rt.rtv.Reset(); rt.srv.Reset(); rt.dsv.Reset(); rt.depthSrv.Reset();
+    rt.hasPrev = false;
     rt.width = w;
     rt.height = h;
 
@@ -780,10 +876,18 @@ void Renderer::ResizeRenderTarget(RenderTarget& rt, int w, int h) {
     sv.Texture2D.MipLevels = 1;
     device_->CreateShaderResourceView(rt.color.Get(), &sv, &rt.srv);
 
-    td.Format = DXGI_FORMAT_D32_FLOAT;
-    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    td.Format = DXGI_FORMAT_R32_TYPELESS;   // depth that post-processing can read
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
     device_->CreateTexture2D(&td, nullptr, &rt.depth);
-    device_->CreateDepthStencilView(rt.depth.Get(), nullptr, &rt.dsv);
+    D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+    dv.Format = DXGI_FORMAT_D32_FLOAT;
+    dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    device_->CreateDepthStencilView(rt.depth.Get(), &dv, &rt.dsv);
+    D3D11_SHADER_RESOURCE_VIEW_DESC ds{};
+    ds.Format = DXGI_FORMAT_R32_FLOAT;
+    ds.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    ds.Texture2D.MipLevels = 1;
+    device_->CreateShaderResourceView(rt.depth.Get(), &ds, &rt.depthSrv);
 }
 
 bool Renderer::ReadbackRGBA(RenderTarget& rt, std::vector<uint8_t>& out) {
@@ -1599,7 +1703,9 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
 
     FlushLines(vp);
 
-    if (post) RunPostProcess(vp.post, rt);
+    if (post) RunPostProcess(vp.post, rt, vp);
+    rt.prevViewProj = viewProj;
+    rt.hasPrev = true;
 }
 
 bool Renderer::EnsurePostTarget(PostTarget& t, int w, int h) {
@@ -1623,7 +1729,7 @@ bool Renderer::EnsurePostTarget(PostTarget& t, int w, int h) {
     return true;
 }
 
-void Renderer::RunPostProcess(const PostSettings& post, RenderTarget& rt) {
+void Renderer::RunPostProcess(const PostSettings& post, RenderTarget& rt, const ViewParams& vp) {
     PRISM_PROFILE("Render.Post");
     const float bf[4] = {0, 0, 0, 0};
     context_->IASetInputLayout(nullptr);
@@ -1637,26 +1743,65 @@ void Renderer::RunPostProcess(const PostSettings& post, RenderTarget& rt) {
     ID3D11Buffer* cb = cbPost_.Get();
     context_->PSSetConstantBuffers(3, 1, &cb);
 
-    bool bloomEnabled = false;
+    bool bloomEnabled = false, aoReady = false, dofReady = false;
+    Mat4 viewProj = vp.view * vp.proj;
+    Mat4 invViewProj = viewProj.Inverse();
+    Mat4 prevViewProj = rt.hasPrev ? rt.prevViewProj : viewProj;
+    Vec3 fwd = Normalize(Vec3{vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]});
+    timeSeconds_ += 1.0f / 60.0f;
     auto setParams = [&](float tx, float ty, float dx, float dy) {
-        float p[12] = {post.exposure, post.bloomIntensity, post.vignette, (float)post.tonemap,
-                       post.saturation, post.contrast, post.bloomThreshold, bloomEnabled ? 1.0f : 0.0f,
-                       tx, ty, dx, dy};
-        UpdateCB(cbPost_.Get(), p, sizeof(p));
+        PostCB p{};
+        float v[] = {post.exposure, post.bloomIntensity, post.vignette, (float)post.tonemap,
+                     post.saturation, post.contrast, post.bloomThreshold, bloomEnabled ? 1.0f : 0.0f,
+                     tx, ty, dx, dy,
+                     dofReady ? 1.0f : 0.0f, post.focusDistance, std::max(post.focusRange, 0.01f), post.dofMaxBlur,
+                     post.motionBlur && rt.hasPrev ? post.motionBlurIntensity : 0.0f, aoReady ? 1.0f : 0.0f, post.ssaoIntensity, post.ssaoRadius,
+                     post.chromaticAberration, post.grain, timeSeconds_, post.hueShift,
+                     post.colorFilter.r, post.colorFilter.g, post.colorFilter.b, post.temperature,
+                     post.tint, vp.cameraPos.x, vp.cameraPos.y, vp.cameraPos.z,
+                     fwd.x, fwd.y, fwd.z, 0,
+                     (float)rt.width, (float)rt.height, 0, 0};
+        std::memcpy(p.v, v, sizeof(v));
+        CopyMat(p.invViewProj, invViewProj);
+        CopyMat(p.viewProj, viewProj);
+        CopyMat(p.prevViewProj, prevViewProj);
+        UpdateCB(cbPost_.Get(), &p, sizeof(p));
     };
     auto pass = [&](PostTarget* dst, RenderTarget* finalRt, ID3D11ShaderResourceView* src0, ID3D11ShaderResourceView* src1, ID3D11PixelShader* ps,
-                    int w, int h) {
+                    int w, int h, ID3D11ShaderResourceView* ao = nullptr, ID3D11ShaderResourceView* dof = nullptr) {
         ID3D11RenderTargetView* rtv = dst ? dst->rtv.Get() : finalRt->rtv.Get();
         context_->OMSetRenderTargets(1, &rtv, nullptr);
         D3D11_VIEWPORT v{0, 0, (float)w, (float)h, 0, 1};
         context_->RSSetViewports(1, &v);
-        ID3D11ShaderResourceView* srvs[2] = {src0, src1};
-        context_->PSSetShaderResources(0, 2, srvs);
+        ID3D11ShaderResourceView* srvs[5] = {src0, src1, rt.depthSrv.Get(), ao, dof};
+        context_->PSSetShaderResources(0, 5, srvs);
         context_->PSSetShader(ps, nullptr, 0);
         context_->Draw(3, 0);
-        ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
-        context_->PSSetShaderResources(0, 2, none);
+        ID3D11ShaderResourceView* none[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        context_->PSSetShaderResources(0, 5, none);
     };
+    auto blur = [&](PostTarget& a, PostTarget& b, int iterations) {
+        for (int i = 0; i < iterations; ++i) {
+            setParams(1.0f / (float)a.w, 1.0f / (float)a.h, 1, 0);
+            pass(&b, nullptr, a.srv.Get(), nullptr, psBlur_.Get(), b.w, b.h);
+            setParams(1.0f / (float)b.w, 1.0f / (float)b.h, 0, 1);
+            pass(&a, nullptr, b.srv.Get(), nullptr, psBlur_.Get(), a.w, a.h);
+        }
+    };
+    // Ambient occlusion (half resolution, blurred).
+    if (post.ssao && rt.depthSrv && EnsurePostTarget(aoA_, rt.width / 2, rt.height / 2) && EnsurePostTarget(aoB_, rt.width / 2, rt.height / 2)) {
+        setParams(0, 0, 0, 0);
+        pass(&aoA_, nullptr, nullptr, nullptr, psSsao_.Get(), aoA_.w, aoA_.h);
+        blur(aoA_, aoB_, 1);
+        aoReady = true;
+    }
+    // Depth of field: a blurred half-resolution copy of the image.
+    if (post.dof && rt.depthSrv && EnsurePostTarget(dofA_, rt.width / 2, rt.height / 2) && EnsurePostTarget(dofB_, rt.width / 2, rt.height / 2)) {
+        setParams(1.0f / (float)rt.width, 1.0f / (float)rt.height, 0, 0);
+        pass(&dofA_, nullptr, hdr_.srv.Get(), nullptr, psBlur_.Get(), dofA_.w, dofA_.h);   // downsample (no offset)
+        blur(dofA_, dofB_, 3);
+        dofReady = true;
+    }
 
     bool bloom = post.bloom && EnsurePostTarget(bloomA_, rt.width / 2, rt.height / 2) && EnsurePostTarget(bloomB_, rt.width / 2, rt.height / 2);
     if (bloom) {
@@ -1671,7 +1816,8 @@ void Renderer::RunPostProcess(const PostSettings& post, RenderTarget& rt) {
     }
     bloomEnabled = bloom;
     setParams(0, 0, 0, 0);
-    pass(nullptr, &rt, hdr_.srv.Get(), bloom ? bloomA_.srv.Get() : nullptr, psComposite_.Get(), rt.width, rt.height);
+    pass(nullptr, &rt, hdr_.srv.Get(), bloom ? bloomA_.srv.Get() : nullptr, psComposite_.Get(), rt.width, rt.height,
+         aoReady ? aoA_.srv.Get() : nullptr, dofReady ? dofA_.srv.Get() : nullptr);
 }
 
 }  // namespace prism

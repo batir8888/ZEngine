@@ -23,6 +23,9 @@ struct RenderTarget {
     ComPtr<ID3D11RenderTargetView> rtv;     // sRGB view (linear lighting, hardware gamma encode)
     ComPtr<ID3D11ShaderResourceView> srv;   // UNORM view (already encoded; ready for UI display)
     ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11ShaderResourceView> depthSrv;   // scene depth for post-processing
+    Mat4 prevViewProj;                           // last frame's camera (motion blur)
+    bool hasPrev = false;
 };
 
 // Scene view draw modes (FR-SV-05).
@@ -151,7 +154,7 @@ private:
     ComPtr<ID3D11Buffer> particleVb_;
     // Post processing.
     ComPtr<ID3D11VertexShader> vsFull_;
-    ComPtr<ID3D11PixelShader> psBright_, psBlur_, psComposite_;
+    ComPtr<ID3D11PixelShader> psBright_, psBlur_, psComposite_, psSsao_;
     ComPtr<ID3D11Buffer> cbPost_;
     struct PostTarget {
         ComPtr<ID3D11Texture2D> tex;
@@ -159,9 +162,10 @@ private:
         ComPtr<ID3D11ShaderResourceView> srv;
         int w = 0, h = 0;
     };
-    PostTarget hdr_, bloomA_, bloomB_;
+    PostTarget hdr_, bloomA_, bloomB_, aoA_, aoB_, dofA_, dofB_;
+    float timeSeconds_ = 0;
     bool EnsurePostTarget(PostTarget& t, int w, int h);
-    void RunPostProcess(const PostSettings& post, RenderTarget& rt);
+    void RunPostProcess(const PostSettings& post, RenderTarget& rt, const ViewParams& vp);
     ComPtr<ID3D11BlendState> bsAdditive_;
     size_t particleVbCapacity_ = 0;
     ComPtr<ID3D11PixelShader> psUi_;

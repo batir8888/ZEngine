@@ -1385,6 +1385,15 @@ void EditorApp::BuildSceneOverlays() {
                         sphere(rz->maxDistance, {0.8f, 0.55f, 1.0f, 0.4f});
                     }
                 }
+                if (auto* vol = dynamic_cast<Volume*>(c.get()); vol && !vol->isGlobal) {   // local post-processing volume
+                    renderer_.DrawBox(world, {0, 0, 0}, vol->size * 0.5f, {0.4f, 0.85f, 1.0f, 0.9f}, true);
+                    if (vol->blendDistance > 0) {
+                        Vec3 sc = sel->transform->LossyScale();
+                        Vec3 pad{vol->blendDistance / std::max(std::fabs(sc.x), 1e-4f), vol->blendDistance / std::max(std::fabs(sc.y), 1e-4f),
+                                 vol->blendDistance / std::max(std::fabs(sc.z), 1e-4f)};
+                        renderer_.DrawBox(world, {0, 0, 0}, vol->size * 0.5f + pad, {0.4f, 0.85f, 1.0f, 0.35f}, true);
+                    }
+                }
                 if (!gizmoCats_.colliders || physDebug_.colliders) continue;   // the physics debugger draws them all
                 if (auto* b = dynamic_cast<BoxCollider*>(c.get())) {
                     renderer_.DrawBox(world, b->center, b->size * 0.5f, gc, true);
@@ -1449,7 +1458,7 @@ void EditorApp::RenderViews() {
             vp.clearColor = cam->background;
             vp.useSkybox = cam->useSkybox;
             vp.cullingMask = cam->cullingMask;
-            if (auto* pp = cam->gameObject->GetComponent<PostProcess>(); pp && pp->enabled) vp.post = pp->ToSettings();
+            vp.post = ResolvePostSettings(scene, cam->gameObject, vp.cameraPos);   // PostProcess + volumes
         } else {
             vp.view = Mat4::LookAtLH({0, 2, -6}, {0, 0, 0}, {0, 1, 0});
             vp.proj = Mat4::PerspectiveFovLH(60 * kDeg2Rad, aspect, 0.1f, 500.0f);

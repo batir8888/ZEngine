@@ -17,6 +17,29 @@ struct PostSettings {
     float vignette = 0.0f;         // 0..1
     float saturation = 1.0f;
     float contrast = 1.0f;
+    // Color grading.
+    Color colorFilter{1, 1, 1, 1};
+    float hueShift = 0;            // degrees
+    float temperature = 0;         // -1 (cool) .. 1 (warm)
+    float tint = 0;                // -1 (green) .. 1 (magenta)
+    // Depth of field: sharp within focusDistance +- focusRange (world units), blurred beyond.
+    bool dof = false;
+    float focusDistance = 10.0f;
+    float focusRange = 3.0f;
+    float dofMaxBlur = 1.0f;       // 0..1
+    // Camera motion blur.
+    bool motionBlur = false;
+    float motionBlurIntensity = 0.5f;
+    // Screen-space ambient occlusion.
+    bool ssao = false;
+    float ssaoRadius = 0.6f;
+    float ssaoIntensity = 1.0f;
+    float chromaticAberration = 0;  // 0..1
+    float grain = 0;                // 0..1
+
+    // Inspector/serialization of the effect parameters; `overrides` (Volume) adds one "override" flag per group.
+    void Describe(IArchive& ar, uint32_t* overrides = nullptr);
+    enum Group : uint32_t { kExposure = 1, kBloom = 2, kGrading = 4, kVignette = 8, kDof = 16, kMotion = 32, kAo = 64, kLens = 128 };
 };
 
 class PostProcess final : public Component {
@@ -24,29 +47,33 @@ public:
     const char* TypeName() const override { return "PostProcess"; }
     void Describe(IArchive& ar) override;
 
-    float exposure = 1.0f;
-    int tonemap = 1;
-    bool bloom = true;
-    float bloomThreshold = 1.0f;
-    float bloomIntensity = 0.5f;
-    float vignette = 0.0f;
-    float saturation = 1.0f;
-    float contrast = 1.0f;
+    PostSettings settings;   // camera-level effects (volumes blend on top)
 
     PostSettings ToSettings() const {
-        PostSettings s;
+        PostSettings s = settings;
         s.enabled = enabled;
-        s.exposure = exposure;
-        s.tonemap = tonemap;
-        s.bloom = bloom;
-        s.bloomThreshold = bloomThreshold;
-        s.bloomIntensity = bloomIntensity;
-        s.vignette = vignette;
-        s.saturation = saturation;
-        s.contrast = contrast;
         return s;
     }
 };
+
+// Post-processing volume (FR-GFX-11): global, or a local box (size, in local space) that fades in over blendDistance.
+// Volumes are applied in priority order; each overrides the parameter groups that are switched on.
+class Volume final : public Component {
+public:
+    const char* TypeName() const override { return "Volume"; }
+    void Describe(IArchive& ar) override;
+    bool isGlobal = true;
+    float priority = 0;
+    float weight = 1.0f;
+    float blendDistance = 0;
+    Vec3 size{10, 10, 10};
+    uint32_t overrides = 0;   // PostSettings::Group bits
+    PostSettings profile;
+};
+
+// Effects for a camera: its PostProcess component, then the volumes around `cameraPos`. `enabled` is false when no
+// component or volume applies.
+PostSettings ResolvePostSettings(Scene& scene, const GameObject* camera, const Vec3& cameraPos);
 
 class Camera final : public Component {
 public:

@@ -55,7 +55,7 @@ void RenderFrame(Renderer& r, Scene& scene, RenderTarget& rt) {
         vp.view = cam->View();
         vp.proj = cam->Projection((float)rt.width / (float)std::max(rt.height, 1));
         vp.cameraPos = cam->gameObject->transform->Position();
-        if (auto* pp = cam->gameObject->GetComponent<PostProcess>(); pp && pp->enabled) vp.post = pp->ToSettings();
+        vp.post = ResolvePostSettings(scene, cam->gameObject, vp.cameraPos);
         vp.clearColor = cam->background;
         vp.useSkybox = cam->useSkybox;
         vp.cullingMask = cam->cullingMask;
