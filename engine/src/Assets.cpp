@@ -1,5 +1,7 @@
 #include "prism/Assets.h"
 
+#include "prism/ScriptTemplates.h"
+
 #include "prism/Animation.h"
 #include "prism/Model.h"
 
@@ -657,23 +659,7 @@ std::string AssetDatabase::CreateMaterialAsset(const std::string& folder, const 
 }
 
 std::string AssetDatabase::CreateScriptAsset(const std::string& folder, const std::string& className) {
-    std::string rel = UniquePath(folder, className, ".cs");
-    std::string cls = fs::path(rel).stem().string();
-    for (char& c : cls) if (c == ' ') c = '_';
-    std::string src =
-        "using PrismEngine;\n\n"
-        "public class " + cls + " : MonoBehaviour\n"
-        "{\n"
-        "    void Start()\n"
-        "    {\n"
-        "    }\n\n"
-        "    void Update()\n"
-        "    {\n"
-        "    }\n"
-        "}\n";
-    WriteTextFile(AbsolutePath(rel), src);
-    Refresh();
-    return rel;
+    return CreateFromTemplate(ScriptTemplates(root_).front(), folder, className);   // MonoBehaviour template
 }
 
 bool AssetDatabase::SaveMaterial(const std::string& ref, const Material& m) {

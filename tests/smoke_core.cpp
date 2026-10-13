@@ -7,6 +7,7 @@
 #include "prism/Components.h"
 #include "prism/ImageIO.h"
 #include "prism/ProjectLock.h"
+#include "prism/ProjectVersion.h"
 #include "prism/Renderer.h"
 #include "prism/Scene.h"
 #include "prism/SceneSerializer.h"
@@ -159,9 +160,36 @@ static void TestProjectLock() {
     fs::remove_all(root, ec);
 }
 
+static void TestProjectVersion() {
+    CHECK(CompareVersions("0.4.0", "0.10.0") < 0 && CompareVersions("1.2", "1.2.0") == 0 && CompareVersions("6000.6.0f1", "6000.5.9") > 0);
+    fs::path root = fs::temp_directory_path() / "prism_version_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "ProjectSettings", ec);
+    WriteTextFile(root / ".gitignore", "/Library/\n");
+    // A project from before version files: older, upgraded step by step.
+    ProjectVersionInfo v = ReadProjectVersion(root);
+    CHECK(v.editorVersion.empty() && v.format == 1 && CheckProjectVersion(v) == VersionCheck::Older);
+    std::vector<std::string> log;
+    CHECK(UpgradeProject(root, log));
+    CHECK(log.size() == (size_t)(kProjectFormat - 1));
+    std::string ignore;
+    ReadTextFile(root / ".gitignore", ignore);
+    CHECK(ignore.find("/Temp/") != std::string::npos);
+    v = ReadProjectVersion(root);
+    CHECK(v.editorVersion == kEditorVersion && v.format == kProjectFormat && CheckProjectVersion(v) == VersionCheck::Same);
+    // A newer editor's project is reported as such.
+    WriteTextFile(root / "ProjectSettings" / "ProjectVersion.json", R"({"editorVersion":"99.0.0","formatVersion":2})");
+    CHECK(CheckProjectVersion(ReadProjectVersion(root)) == VersionCheck::Newer);
+    WriteTextFile(root / "ProjectSettings" / "ProjectVersion.json", R"({"editorVersion":"0.1.0","formatVersion":99})");
+    CHECK(CheckProjectVersion(ReadProjectVersion(root)) == VersionCheck::Newer);
+    fs::remove_all(root, ec);
+}
+
 int main() {
     TestMath();
     TestProjectLock();
+    TestProjectVersion();
     TestScene();
     TestRender();
     if (g_failures == 0) std::printf("ALL OK\n");

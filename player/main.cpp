@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "prism/Crash.h"
 #include "prism/Engine.h"
 #include "prism/Profiler.h"
 #include "prism/ImageIO.h"
@@ -75,6 +76,7 @@ int wmain(int argc, wchar_t** argv) {
 
     if (!args.project.is_absolute()) args.project = fs::absolute(args.project);
     Log::SetFile(args.project / "Logs" / "player.log");
+    InstallCrashHandler(args.project / "Logs" / "Crashes", "Prism Player");
 
     // Window + renderer.
     Window window;

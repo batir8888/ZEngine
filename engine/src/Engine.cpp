@@ -6,6 +6,7 @@
 #include "prism/Prefab.h"
 #include "prism/Profiler.h"
 #include "prism/SceneSerializer.h"
+#include "prism/ProjectVersion.h"
 #include "prism/ScriptSolution.h"
 
 namespace prism {
@@ -359,6 +360,7 @@ void Engine::EditorUpdate(float realDt) {
 
 bool Engine::EnterPlay() {
     if (state_ != PlayState::Edit) return false;
+    if (IsEditor() && scriptsOk_) scripts_.Lifecycle("exitingEditMode");
     scripts_.StopEditMode(scene_);   // [ExecuteAlways] edit instances end before the snapshot / Play instances
     scripts_.SetExecutionOrder(settings_.executionOrder);
     if (scripts_.Ready() && ScriptSourcesChanged()) RebuildScripts();
@@ -386,13 +388,17 @@ bool Engine::EnterPlay() {
         ps->playing = false;
         if (ps->playOnAwake) ps->Play();
     }
-    if (scripts_.Ready()) scripts_.BeginPlay(scene_);
+    if (scripts_.Ready()) {
+        if (IsEditor()) scripts_.Lifecycle("enteringPlayMode");
+        scripts_.BeginPlay(scene_);
+    }
     audio_.BeginPlay(scene_);
     return true;
 }
 
 void Engine::ExitPlay() {
     if (state_ == PlayState::Edit) return;
+    if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     audio_.EndPlay();
     animation_.EndPlay();
@@ -411,6 +417,7 @@ void Engine::ExitPlay() {
     if (prefsLoaded_ && prefsDirty_) SavePrefs();
     cursorVisible = 1;
     cursorLock = 0;
+    if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("enteringEditMode");
 }
 
 void Engine::SetPaused(bool paused) {
@@ -628,6 +635,7 @@ bool CreateProjectOnDisk(const fs::path& root, const std::string& name) {
     ProjectSettings ps;
     ps.productName = name;
     if (!WriteTextFile(root / "ProjectSettings" / "ProjectSettings.json", ps.ToJson().dump(2) + "\n")) return false;
+    WriteProjectVersion(root);
     WriteTextFile(root / "Packages" / "manifest.json", "{\n  \"dependencies\": {}\n}\n");
     WriteTextFile(root / ".gitignore", "/Library/\n/Logs/\n/Temp/\n/UserSettings/\n/Build/\n*.sln\n*.slnx\n*.csproj\n");
     WriteTextFile(root / "Assets" / "Scripts" / "Spinner.cs", kSpinnerCs);

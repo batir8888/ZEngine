@@ -11,7 +11,9 @@
 #include "prism/Picking.h"
 #include "prism/Prefab.h"
 #include "prism/Platform.h"
+#include "prism/Crash.h"
 #include "prism/ProjectLock.h"
+#include "prism/ProjectVersion.h"
 #include "prism/TestSession.h"
 #include "prism/Renderer.h"
 
@@ -103,6 +105,7 @@ private:
     void DrawComponentInspector(GameObject& go, Component& c);
     void DrawScriptInspector(ScriptComponent& sc);
     void DrawAssemblyDefinitionInspector(const std::string& path);
+    void DrawScriptTemplateMenu();
     void DrawAssetInspector();
     void DrawProject();
     void DrawConsole();
@@ -326,6 +329,13 @@ private:
     std::string testPlatform_ = "editmode", testFilterArg_;
     fs::path testResultsPath_;
     int RunTestsBatch(const fs::path& project);
+    // Crash safety: unsaved scene changes are backed up to Temp/Recovery and offered back after a crash.
+    double lastBackup_ = 0;
+    fs::path RecoveryFile() const { return projectRoot_ / "Temp" / "Recovery" / "scene.json"; }
+    void BackupScene();
+    void ClearSceneBackup();
+    void OfferSceneRecovery();
+    void ShowPendingCrashReports();
     fs::path createProject_;
     std::string autoSelect_;
     std::string autoFocus_ = "Scene";
