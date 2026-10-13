@@ -1,0 +1,79 @@
+// Prism Engine — platform layer: Win32 window and input state.
+#pragma once
+
+#include "prism/Core.h"
+#include "prism/Math.h"
+
+struct HWND__;
+typedef HWND__* HWND;
+
+namespace prism {
+
+class Window {
+public:
+    // Optional hook that sees every message first (editor UI backends use it).
+    // Return true and set `result` to swallow the message.
+    using MessageHook = std::function<bool(void* hwnd, unsigned msg, uintptr_t wparam, intptr_t lparam, intptr_t& result)>;
+
+    bool Create(const std::string& title, int width, int height, bool visible = true);
+    void Destroy();
+    bool PumpMessages();  // false once the window was closed
+    void SetTitle(const std::string& title);
+    void SetMessageHook(MessageHook hook) { hook_ = std::move(hook); }
+
+    HWND Handle() const { return hwnd_; }
+    int Width() const { return width_; }
+    int Height() const { return height_; }
+    bool IsMinimized() const { return minimized_; }
+    bool ConsumeResize() { bool r = resized_; resized_ = false; return r; }
+    void RequestClose() { closed_ = true; }
+    void CancelClose() { closed_ = false; }
+    bool IsClosed() const { return closed_; }
+
+    // Borderless fullscreen on the monitor the window is on; restores the previous placement when turned off.
+    void SetFullscreen(bool on);
+    bool IsFullscreen() const { return fullscreen_; }
+    void SetClientSize(int width, int height);
+
+private:
+    static intptr_t __stdcall WndProc(HWND, unsigned, uintptr_t, intptr_t);
+    intptr_t Handle(HWND, unsigned, uintptr_t, intptr_t);
+
+    HWND hwnd_ = nullptr;
+    int width_ = 0, height_ = 0;
+    bool resized_ = false, closed_ = false, minimized_ = false;
+    bool fullscreen_ = false;
+    long savedStyle_ = 0;
+    int savedRect_[4] = {0, 0, 0, 0};
+    MessageHook hook_;
+};
+
+// Global input state, fed from the window procedure. Key codes are Win32 virtual-key codes.
+class Input {
+public:
+    static void NewFrame();  // clears per-frame edges / deltas
+    static void OnMessage(unsigned msg, uintptr_t wparam, intptr_t lparam);
+
+    static bool KeyDown(int vk);
+    static bool KeyPressed(int vk);
+    static bool KeyReleased(int vk);
+    static bool MouseDown(int button);      // 0 left, 1 right, 2 middle
+    static bool MousePressed(int button);
+    static bool MouseReleased(int button);
+    static Vec2 MousePosition();            // client-space pixels
+    static Vec2 MouseDelta();
+    static float Wheel();
+    static void ResetAll();
+
+    // Gamepad (XInput, first connected controller). Buttons: 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start,
+    // 8 left stick, 9 right stick, 10..13 d-pad up/down/left/right. Axes: 0 LX, 1 LY, 2 RX, 3 RY, 4 LT, 5 RT.
+    static bool GamepadConnected();
+    static bool GamepadButtonDown(int button);
+    static bool GamepadButtonPressed(int button);
+    static float GamepadAxis(int axis);
+
+    // Cursor control. lockMode: 0 free, 1 locked to the window centre (relative mouse motion), 2 confined.
+    static void SetCursorState(void* hwnd, bool visible, int lockMode);
+};
+
+}  // namespace prism

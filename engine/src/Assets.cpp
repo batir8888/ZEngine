@@ -1,0 +1,723 @@
+#include "prism/Assets.h"
+
+#include "prism/Animation.h"
+#include "prism/Model.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
+#define STBI_ONLY_TGA
+#include <stb/stb_image.h>
+
+#include <fstream>
+#include <map>
+#include <sstream>
+
+namespace prism {
+
+// ------------------------------- Mesh --------------------------------------
+void Mesh::RecalculateBounds() {
+    bounds = AABB{};
+    for (auto& v : vertices) bounds.Encapsulate(v.position);
+}
+
+void Mesh::RecalculateNormals() {
+    for (auto& v : vertices) v.normal = {0, 0, 0};
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        Vertex &a = vertices[indices[i]], &b = vertices[indices[i + 1]], &c = vertices[indices[i + 2]];
+        Vec3 n = Cross(b.position - a.position, c.position - a.position);
+        a.normal += n; b.normal += n; c.normal += n;
+    }
+    for (auto& v : vertices) v.normal = Normalize(v.normal);
+}
+
+// ------------------------------ Material -----------------------------------
+Json Material::ToJson() const {
+    Json j = Json::object();
+    j["format"] = "prism.material";
+    j["version"] = 1;
+    j["shader"] = shader;
+    j["color"] = Json::array({color.r, color.g, color.b, color.a});
+    j["albedoMap"] = albedoMap;
+    j["normalMap"] = normalMap;
+    j["normalScale"] = normalScale;
+    j["emission"] = Json::array({emission.r, emission.g, emission.b, emission.a});
+    j["specular"] = specular;
+    j["shininess"] = shininess;
+    j["tiling"] = Json::array({tiling.x, tiling.y});
+    j["doubleSided"] = doubleSided;
+    static const char* kBlend[] = {"Opaque", "Cutout", "Transparent"};
+    j["blendMode"] = kBlend[std::clamp(blendMode, 0, 2)];
+    j["cutoff"] = cutoff;
+    return j;
+}
+
+std::shared_ptr<Material> Material::FromJson(const Json& j, const std::string& name) {
+    auto m = std::make_shared<Material>();
+    m->name = name;
+    if (!j.is_object()) return m;
+    m->shader = j.value("shader", std::string("Standard"));
+    auto col = [](const Json& a, Color d) {
+        if (a.is_array() && a.size() >= 3) return Color{a[0].get<float>(), a[1].get<float>(), a[2].get<float>(), a.size() > 3 ? a[3].get<float>() : 1.0f};
+        return d;
+    };
+    if (j.contains("color")) m->color = col(j["color"], m->color);
+    if (j.contains("emission")) m->emission = col(j["emission"], m->emission);
+    m->albedoMap = j.value("albedoMap", std::string());
+    m->normalMap = j.value("normalMap", std::string());
+    m->normalScale = j.value("normalScale", 1.0f);
+    m->specular = j.value("specular", m->specular);
+    m->shininess = j.value("shininess", m->shininess);
+    if (j.contains("tiling") && j["tiling"].is_array() && j["tiling"].size() >= 2)
+        m->tiling = {j["tiling"][0].get<float>(), j["tiling"][1].get<float>()};
+    m->doubleSided = j.value("doubleSided", false);
+    std::string blend = j.value("blendMode", std::string("Opaque"));
+    m->blendMode = blend == "Cutout" ? 1 : blend == "Transparent" ? 2 : 0;
+    m->cutoff = j.value("cutoff", 0.5f);
+    return m;
+}
+
+// ----------------------------- Asset types ---------------------------------
+const char* AssetTypeName(AssetType t) {
+    switch (t) {
+        case AssetType::Folder: return "Folder";
+        case AssetType::Scene: return "Scene";
+        case AssetType::Prefab: return "Prefab";
+        case AssetType::Mesh: return "Mesh";
+        case AssetType::Texture: return "Texture";
+        case AssetType::Material: return "Material";
+        case AssetType::Script: return "Script";
+        case AssetType::Shader: return "Shader";
+        case AssetType::Audio: return "Audio";
+        case AssetType::Text: return "Text";
+        case AssetType::Animation: return "Animation";
+        case AssetType::Controller: return "Animator Controller";
+        case AssetType::Font: return "Font";
+        case AssetType::Model: return "Model";
+        default: return "Unknown";
+    }
+}
+
+AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
+    std::string e = extIn;
+    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    if (e == ".scene") return AssetType::Scene;
+    if (e == ".prefab") return AssetType::Prefab;
+    if (e == ".obj") return AssetType::Mesh;
+    if (e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" || e == ".tga") return AssetType::Texture;
+    if (e == ".mat") return AssetType::Material;
+    if (e == ".anim") return AssetType::Animation;
+    if (e == ".controller") return AssetType::Controller;
+    if (e == ".ttf" || e == ".otf") return AssetType::Font;
+    if (e == ".gltf" || e == ".glb") return AssetType::Model;
+    if (e == ".cs") return AssetType::Script;
+    if (e == ".hlsl" || e == ".shader") return AssetType::Shader;
+    if (e == ".wav" || e == ".ogg" || e == ".mp3") return AssetType::Audio;
+    if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;
+    return AssetType::Unknown;
+}
+
+// --------------------------- AssetDatabase ---------------------------------
+AssetDatabase& AssetDatabase::Get() {
+    static AssetDatabase db;
+    return db;
+}
+
+void AssetDatabase::SetProjectRoot(const fs::path& root) {
+    root_ = root;
+    records_.clear();
+    byGuid_.clear();
+    byPath_.clear();
+    InvalidateCaches();
+    ++version_;
+}
+
+void AssetDatabase::InvalidateCaches() {
+    meshCache_.clear();
+    textureCache_.clear();
+    materialCache_.clear();
+    clipCache_.clear();
+    controllerCache_.clear();
+    modelCache_.clear();
+    prefabCache_.clear();
+}
+
+namespace {
+std::string ToGeneric(const fs::path& p) { return Narrow(p.generic_wstring()); }
+}  // namespace
+
+void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out) {
+    std::error_code ec;
+    std::vector<fs::directory_entry> entries;
+    for (auto& e : fs::directory_iterator(dir, ec)) entries.push_back(e);
+    std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a.path().filename() < b.path().filename(); });
+    for (auto& e : entries) {
+        fs::path p = e.path();
+        std::string fname = Narrow(p.filename().wstring());
+        if (fname.empty() || fname[0] == '.' || fname.back() == '~') continue;
+        if (p.extension() == ".meta" || p.extension() == ".tmp") continue;
+        bool isDir = e.is_directory(ec);
+
+        AssetRecord rec;
+        rec.isFolder = isDir;
+        rec.path = ToGeneric(fs::relative(p, root_, ec));
+        rec.type = isDir ? AssetType::Folder : TypeFromExtension(Narrow(p.extension().wstring()));
+
+        fs::path meta = p;
+        meta += ".meta";
+        std::string text;
+        bool haveGuid = false;
+        if (ReadTextFile(meta, text)) {
+            Json j = Json::parse(text, nullptr, false);
+            if (j.is_object() && j.contains("guid") && j["guid"].is_string()) {
+                rec.guid = Guid::Parse(j["guid"].get<std::string>());
+                haveGuid = !rec.guid.IsNull();
+            }
+        }
+        if (!haveGuid) {
+            rec.guid = Guid::Generate();
+            Json j = Json::object();
+            j["fileFormatVersion"] = 1;
+            j["guid"] = rec.guid.ToString();
+            if (isDir) j["folderAsset"] = true;
+            WriteTextFile(meta, j.dump(2) + "\n");
+        }
+        out.push_back(rec);
+        if (isDir) ScanDirectory(p, out);
+    }
+}
+
+bool AssetDatabase::Refresh() {
+    if (root_.empty()) return false;
+    std::vector<AssetRecord> fresh;
+    std::error_code ec;
+    fs::create_directories(AssetsRoot(), ec);
+    {
+        AssetRecord rec;
+        rec.isFolder = true;
+        rec.path = "Assets";
+        rec.type = AssetType::Folder;
+        fs::path meta = AssetsRoot();
+        meta += ".meta";
+        std::string text;
+        if (ReadTextFile(meta, text)) {
+            Json j = Json::parse(text, nullptr, false);
+            if (j.is_object() && j.contains("guid")) rec.guid = Guid::Parse(j["guid"].get<std::string>());
+        }
+        if (rec.guid.IsNull()) {
+            rec.guid = Guid::Generate();
+            Json j = Json::object();
+            j["fileFormatVersion"] = 1;
+            j["guid"] = rec.guid.ToString();
+            j["folderAsset"] = true;
+            WriteTextFile(meta, j.dump(2) + "\n");
+        }
+        fresh.push_back(rec);
+    }
+    ScanDirectory(AssetsRoot(), fresh);
+
+    // Detect changes (paths/guids).
+    bool changed = fresh.size() != records_.size();
+    if (!changed) {
+        for (size_t i = 0; i < fresh.size(); ++i)
+            if (fresh[i].path != records_[i].path || !(fresh[i].guid == records_[i].guid)) { changed = true; break; }
+    }
+    if (!changed) return false;
+
+    records_ = std::move(fresh);
+    byGuid_.clear();
+    byPath_.clear();
+    for (size_t i = 0; i < records_.size(); ++i) {
+        if (byGuid_.contains(records_[i].guid)) Log::Error("Duplicate asset GUID: {} and {}", records_[byGuid_[records_[i].guid]].path, records_[i].path);
+        byGuid_[records_[i].guid] = i;
+        byPath_[records_[i].path] = i;
+    }
+    InvalidateCaches();
+    ++version_;
+    return true;
+}
+
+const AssetRecord* AssetDatabase::FindByGuid(const Guid& g) const {
+    auto it = byGuid_.find(g);
+    return it == byGuid_.end() ? nullptr : &records_[it->second];
+}
+const AssetRecord* AssetDatabase::FindByPath(std::string_view p) const {
+    auto it = byPath_.find(std::string(p));
+    return it == byPath_.end() ? nullptr : &records_[it->second];
+}
+
+std::string AssetDatabase::RefFromPath(std::string_view p) const {
+    const AssetRecord* r = FindByPath(p);
+    return r ? r->guid.ToString() : std::string();
+}
+
+std::string AssetDatabase::PathFromRef(std::string_view ref) const {
+    if (ref.empty() || ref.starts_with("builtin:")) return {};
+    const AssetRecord* r = FindByGuid(Guid::Parse(ref));
+    return r ? r->path : std::string();
+}
+
+// ------------------------------ Loaders ------------------------------------
+namespace {
+struct ObjKey {
+    int v, t, n;
+    bool operator<(const ObjKey& o) const { return std::tie(v, t, n) < std::tie(o.v, o.t, o.n); }
+};
+
+std::shared_ptr<Mesh> ParseObj(const std::string& text, const std::string& name) {
+    std::vector<Vec3> pos, nrm;
+    std::vector<Vec2> uvs;
+    auto mesh = std::make_shared<Mesh>();
+    mesh->name = name;
+    std::map<ObjKey, uint32_t> cache;
+    bool hasNormals = false;
+    std::istringstream in(text);
+    std::string line;
+    auto resolve = [](int idx, size_t n) { return idx > 0 ? idx - 1 : (int)n + idx; };
+    while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string tag;
+        ls >> tag;
+        if (tag == "v") { Vec3 p; ls >> p.x >> p.y >> p.z; pos.push_back({-p.x, p.y, p.z}); }          // RH -> LH
+        else if (tag == "vn") { Vec3 n; ls >> n.x >> n.y >> n.z; nrm.push_back({-n.x, n.y, n.z}); }
+        else if (tag == "vt") { Vec2 t; ls >> t.x >> t.y; uvs.push_back({t.x, 1.0f - t.y}); }
+        else if (tag == "f") {
+            std::vector<uint32_t> face;
+            std::string tok;
+            while (ls >> tok) {
+                ObjKey k{0, 0, 0};
+                int part = 0;
+                std::string cur;
+                auto flush = [&](const std::string& s) {
+                    if (s.empty()) { ++part; return; }
+                    int v = std::atoi(s.c_str());
+                    if (part == 0) k.v = v; else if (part == 1) k.t = v; else k.n = v;
+                    ++part;
+                };
+                for (char c : tok) { if (c == '/') { flush(cur); cur.clear(); } else cur += c; }
+                flush(cur);
+                int vi = resolve(k.v, pos.size());
+                int ti = k.t ? resolve(k.t, uvs.size()) : -1;
+                int ni = k.n ? resolve(k.n, nrm.size()) : -1;
+                if (vi < 0 || vi >= (int)pos.size()) continue;
+                ObjKey key{vi, ti, ni};
+                auto it = cache.find(key);
+                if (it == cache.end()) {
+                    Vertex vert;
+                    vert.position = pos[vi];
+                    if (ti >= 0 && ti < (int)uvs.size()) vert.uv = uvs[ti];
+                    if (ni >= 0 && ni < (int)nrm.size()) { vert.normal = nrm[ni]; hasNormals = true; }
+                    it = cache.emplace(key, (uint32_t)mesh->vertices.size()).first;
+                    mesh->vertices.push_back(vert);
+                }
+                face.push_back(it->second);
+            }
+            // Fan triangulation; X was mirrored so reverse the winding.
+            for (size_t i = 1; i + 1 < face.size(); ++i) {
+                mesh->indices.push_back(face[0]);
+                mesh->indices.push_back(face[i + 1]);
+                mesh->indices.push_back(face[i]);
+            }
+        }
+    }
+    if (mesh->vertices.empty()) return nullptr;
+    if (!hasNormals) mesh->RecalculateNormals();
+    mesh->RecalculateBounds();
+    return mesh;
+}
+}  // namespace
+
+namespace {
+// "<guid>#<sub>" -> (guid, sub); returns false for plain references.
+bool SplitSubRef(const std::string& ref, std::string& guid, std::string& sub) {
+    size_t h = ref.find('#');
+    if (h == std::string::npos) return false;
+    guid = ref.substr(0, h);
+    sub = ref.substr(h + 1);
+    return true;
+}
+}  // namespace
+
+std::shared_ptr<ModelData> AssetDatabase::LoadModel(const std::string& guid) {
+    auto it = modelCache_.find(guid);
+    if (it != modelCache_.end()) return it->second;
+    std::shared_ptr<ModelData> model;
+    std::string path = PathFromRef(guid);
+    if (!path.empty()) {
+        std::string err;
+        model = LoadGltf(AbsolutePath(path), guid, err);
+        if (!model) Log::Error("Failed to import model '{}': {}", path, err);
+    }
+    modelCache_[guid] = model;
+    return model;
+}
+
+std::shared_ptr<Mesh> AssetDatabase::LoadMesh(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    auto it = meshCache_.find(ref);
+    if (it != meshCache_.end()) return it->second;
+    std::shared_ptr<Mesh> mesh;
+    std::string guidPart, subPart;
+    if (SplitSubRef(ref, guidPart, subPart)) {
+        // "m<mesh>.<primitive>" inside a model.
+        if (auto model = LoadModel(guidPart); model && subPart.size() > 1 && subPart[0] == 'm') {
+            int mi = 0, pi = 0;
+            if (std::sscanf(subPart.c_str() + 1, "%d.%d", &mi, &pi) == 2 && mi >= 0 && mi < (int)model->meshes.size() &&
+                pi >= 0 && pi < (int)model->meshes[(size_t)mi].primitives.size())
+                mesh = model->meshes[(size_t)mi].primitives[(size_t)pi].mesh;
+        }
+    } else if (ref.starts_with("builtin:")) {
+        mesh = CreateBuiltinMesh(ref.substr(8));
+    } else {
+        std::string path = PathFromRef(ref);
+        if (!path.empty()) {
+            std::string text;
+            if (ReadTextFile(AbsolutePath(path), text)) {
+                mesh = ParseObj(text, fs::path(path).stem().string());
+                if (!mesh) Log::Error("Failed to import mesh '{}'", path);
+            }
+        }
+    }
+    meshCache_[ref] = mesh;
+    return mesh;
+}
+
+namespace {
+void HalveImage(std::vector<uint8_t>& px, int& w, int& h);
+}
+
+std::shared_ptr<Texture> AssetDatabase::LoadTexture(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    auto it = textureCache_.find(ref);
+    if (it != textureCache_.end()) return it->second;
+    std::string subGuid, subName;
+    if (SplitSubRef(ref, subGuid, subName)) {
+        std::shared_ptr<Texture> found;
+        if (auto model = LoadModel(subGuid); model && subName.rfind("tex", 0) == 0) {
+            int i = std::atoi(subName.c_str() + 3);
+            if (i >= 0 && i < (int)model->textures.size()) found = model->textures[(size_t)i];
+        }
+        textureCache_[ref] = found;
+        return found;
+    }
+    auto tex = std::make_shared<Texture>();
+    bool ok = false;
+    if (ref.starts_with("builtin:")) {
+        std::string n = ref.substr(8);
+        tex->name = n;
+        tex->width = tex->height = 64;
+        tex->rgba.resize(64 * 64 * 4);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x) {
+                uint8_t v = 255;
+                uint8_t a = 255;
+                if (n == "Checker") v = (((x / 8) + (y / 8)) & 1) ? 235 : 90;
+                if (n == "Soft") {
+                    // Radial falloff for particles and glows.
+                    float dx = (x + 0.5f) / 32.0f - 1.0f, dy = (y + 0.5f) / 32.0f - 1.0f;
+                    float d = std::sqrt(dx * dx + dy * dy);
+                    float t = std::clamp(1.0f - d, 0.0f, 1.0f);
+                    a = (uint8_t)std::lround(t * t * (3.0f - 2.0f * t) * 255.0f);
+                }
+                uint8_t* p = &tex->rgba[(y * 64 + x) * 4];
+                p[0] = p[1] = p[2] = v;
+                p[3] = a;
+            }
+        ok = true;
+    } else {
+        std::string path = PathFromRef(ref);
+        std::vector<uint8_t> bytes;
+        if (!path.empty() && ReadBinaryFile(AbsolutePath(path), bytes)) {
+            int w, h, c;
+            stbi_uc* px = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &c, 4);
+            if (px) {
+                tex->name = fs::path(path).stem().string();
+                tex->sourceWidth = w;
+                tex->sourceHeight = h;
+                tex->rgba.assign(px, px + (size_t)w * h * 4);
+                stbi_image_free(px);
+                TextureImportSettings s = GetTextureImportSettings(path);
+                while (w > s.maxSize || h > s.maxSize) HalveImage(tex->rgba, w, h);
+                tex->width = w;
+                tex->height = h;
+                tex->srgb = s.type != TextureImportSettings::NormalMap && s.srgb;
+                tex->mipmaps = s.mipmaps;
+                tex->wrapMode = s.wrap;
+                tex->filterMode = s.filter;
+                tex->anisoLevel = s.aniso;
+                ok = true;
+            } else {
+                Log::Error("Failed to decode texture '{}': {}", path, stbi_failure_reason());
+            }
+        }
+    }
+    if (!ok) tex = nullptr;
+    textureCache_[ref] = tex;
+    return tex;
+}
+
+// ------------------------------ texture import settings ---------------------------
+Json TextureImportSettings::ToJson() const {
+    static const char* types[] = {"Default", "NormalMap", "Sprite"};
+    static const char* wraps[] = {"Repeat", "Clamp", "Mirror"};
+    static const char* filters[] = {"Point", "Bilinear", "Trilinear"};
+    return Json::object({{"textureType", types[std::clamp(type, 0, 2)]}, {"sRGB", srgb}, {"generateMipMaps", mipmaps},
+                         {"wrapMode", wraps[std::clamp(wrap, 0, 2)]}, {"filterMode", filters[std::clamp(filter, 0, 2)]},
+                         {"anisoLevel", aniso}, {"maxSize", maxSize}});
+}
+
+TextureImportSettings TextureImportSettings::FromJson(const Json& j) {
+    TextureImportSettings s;
+    if (!j.is_object()) return s;
+    auto pick = [&](const char* key, std::initializer_list<const char*> names, int def) {
+        std::string v = j.value(key, std::string());
+        int i = 0;
+        for (const char* n : names) { if (v == n) return i; ++i; }
+        return def;
+    };
+    s.type = pick("textureType", {"Default", "NormalMap", "Sprite"}, s.type);
+    s.srgb = j.value("sRGB", s.srgb);
+    s.mipmaps = j.value("generateMipMaps", s.mipmaps);
+    s.wrap = pick("wrapMode", {"Repeat", "Clamp", "Mirror"}, s.wrap);
+    s.filter = pick("filterMode", {"Point", "Bilinear", "Trilinear"}, s.filter);
+    s.aniso = std::clamp(j.value("anisoLevel", s.aniso), 1, 16);
+    s.maxSize = std::clamp(j.value("maxSize", s.maxSize), 32, 16384);
+    return s;
+}
+
+TextureImportSettings AssetDatabase::GetTextureImportSettings(std::string_view path) const {
+    fs::path meta = AbsolutePath(path);
+    meta += ".meta";
+    std::string text;
+    if (!ReadTextFile(meta, text)) return {};
+    Json j = Json::parse(text, nullptr, false);
+    return j.is_object() && j.contains("importer") ? TextureImportSettings::FromJson(j["importer"]) : TextureImportSettings{};
+}
+
+bool AssetDatabase::SetTextureImportSettings(std::string_view path, const TextureImportSettings& s) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->type != AssetType::Texture) return false;
+    fs::path meta = AbsolutePath(path);
+    meta += ".meta";
+    std::string text;
+    Json j = ReadTextFile(meta, text) ? Json::parse(text, nullptr, false) : Json::object();
+    if (!j.is_object()) j = Json::object();
+    j["fileFormatVersion"] = 1;
+    j["guid"] = rec->guid.ToString();
+    j["importer"] = s.ToJson();
+    if (!WriteTextFile(meta, j.dump(2) + "\n")) return false;
+    textureCache_.erase(rec->guid.ToString());   // next LoadTexture reimports with the new settings
+    ++version_;
+    return true;
+}
+
+namespace {
+// Halves an RGBA8 image (2x2 box filter; odd edges reuse the last row/column).
+void HalveImage(std::vector<uint8_t>& px, int& w, int& h) {
+    int nw = std::max(1, w / 2), nh = std::max(1, h / 2);
+    std::vector<uint8_t> out((size_t)nw * nh * 4);
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x)
+            for (int c = 0; c < 4; ++c) {
+                int x0 = std::min(x * 2, w - 1), x1 = std::min(x * 2 + 1, w - 1);
+                int y0 = std::min(y * 2, h - 1), y1 = std::min(y * 2 + 1, h - 1);
+                int sum = px[((size_t)y0 * w + x0) * 4 + c] + px[((size_t)y0 * w + x1) * 4 + c] +
+                          px[((size_t)y1 * w + x0) * 4 + c] + px[((size_t)y1 * w + x1) * 4 + c];
+                out[((size_t)y * nw + x) * 4 + c] = (uint8_t)((sum + 2) / 4);
+            }
+    px.swap(out);
+    w = nw;
+    h = nh;
+}
+}  // namespace
+
+std::shared_ptr<Material> AssetDatabase::LoadMaterial(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    auto it = materialCache_.find(ref);
+    if (it != materialCache_.end()) return it->second;
+    std::shared_ptr<Material> mat;
+    std::string subGuid, subName;
+    if (SplitSubRef(ref, subGuid, subName)) {
+        if (auto model = LoadModel(subGuid); model && subName.rfind("mat", 0) == 0) {
+            int i = std::atoi(subName.c_str() + 3);
+            if (i >= 0 && i < (int)model->materials.size()) mat = model->materials[(size_t)i];
+        }
+    } else if (ref.starts_with("builtin:")) {
+        mat = std::make_shared<Material>();
+        std::string n = ref.substr(8);
+        mat->name = n;
+        if (n == "Default") mat->color = {0.8f, 0.8f, 0.8f, 1};
+        else if (n == "Checker") { mat->color = {1, 1, 1, 1}; mat->albedoMap = "builtin:Checker"; }
+        else if (n == "Red") mat->color = {0.85f, 0.15f, 0.12f, 1};
+        else if (n == "Green") mat->color = {0.2f, 0.7f, 0.25f, 1};
+        else if (n == "Blue") mat->color = {0.15f, 0.3f, 0.85f, 1};
+        else if (n == "Yellow") mat->color = {0.95f, 0.8f, 0.15f, 1};
+        else if (n == "Unlit") { mat->shader = "Unlit"; mat->color = {1, 1, 1, 1}; }
+    } else {
+        std::string path = PathFromRef(ref);
+        std::string text;
+        if (!path.empty() && ReadTextFile(AbsolutePath(path), text)) {
+            Json j = Json::parse(text, nullptr, false);
+            if (j.is_discarded()) Log::Error("Material '{}' is not valid JSON", path);
+            else mat = Material::FromJson(j, fs::path(path).stem().string());
+        }
+    }
+    materialCache_[ref] = mat;
+    return mat;
+}
+
+std::shared_ptr<AnimationClip> AssetDatabase::LoadAnimationClip(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    auto it = clipCache_.find(ref);
+    if (it != clipCache_.end()) return it->second;
+    std::shared_ptr<AnimationClip> clip;
+    std::string subGuid, subName;
+    if (SplitSubRef(ref, subGuid, subName)) {
+        if (auto model = LoadModel(subGuid); model && subName.rfind("anim", 0) == 0) {
+            int i = std::atoi(subName.c_str() + 4);
+            if (i >= 0 && i < (int)model->clips.size()) clip = model->clips[(size_t)i];
+        }
+        clipCache_[ref] = clip;
+        return clip;
+    }
+    std::string path = PathFromRef(ref);
+    std::string text;
+    if (!path.empty() && ReadTextFile(AbsolutePath(path), text)) {
+        Json j = Json::parse(text, nullptr, false);
+        if (j.is_discarded()) Log::Error("Animation '{}' is not valid JSON", path);
+        else clip = AnimationClip::FromJson(j, fs::path(path).stem().string());
+    }
+    clipCache_[ref] = clip;
+    return clip;
+}
+
+std::shared_ptr<AnimatorController> AssetDatabase::LoadAnimatorController(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    auto it = controllerCache_.find(ref);
+    if (it != controllerCache_.end()) return it->second;
+    std::shared_ptr<AnimatorController> c;
+    std::string path = PathFromRef(ref);
+    std::string text;
+    if (!path.empty() && ReadTextFile(AbsolutePath(path), text)) {
+        Json j = Json::parse(text, nullptr, false);
+        if (j.is_discarded()) Log::Error("Animator controller '{}' is not valid JSON", path);
+        else c = AnimatorController::FromJson(j, fs::path(path).stem().string());
+    }
+    controllerCache_[ref] = c;
+    return c;
+}
+
+uint64_t AssetDatabase::PrefabStamp(const std::string& ref) {
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return 0;
+    std::error_code ec;
+    auto t = fs::last_write_time(AbsolutePath(path), ec);
+    return ec ? 0 : (uint64_t)t.time_since_epoch().count();
+}
+
+void AssetDatabase::InvalidatePrefab(const std::string& ref) { prefabCache_.erase(ref); }
+
+std::shared_ptr<const Json> AssetDatabase::LoadPrefabDoc(const std::string& ref) {
+    if (ref.empty()) return nullptr;
+    uint64_t stamp = PrefabStamp(ref);
+    auto it = prefabCache_.find(ref);
+    if (it != prefabCache_.end() && it->second.stamp == stamp) return it->second.doc;
+    std::shared_ptr<const Json> doc;
+    std::string path = PathFromRef(ref);
+    std::string text;
+    if (!path.empty() && ReadTextFile(AbsolutePath(path), text)) {
+        Json j = Json::parse(text, nullptr, false);
+        if (!j.is_discarded() && j.is_object() && j.contains("objects")) doc = std::make_shared<const Json>(std::move(j));
+        else Log::Error("Prefab '{}' is not valid", path);
+    }
+    prefabCache_[ref] = {doc, stamp};
+    return doc;
+}
+
+// --------------------------- Authoring helpers -----------------------------
+std::string AssetDatabase::UniquePath(const std::string& folder, const std::string& base, const std::string& ext) const {
+    std::string candidate = folder + "/" + base + ext;
+    int i = 1;
+    std::error_code ec;
+    while (fs::exists(AbsolutePath(candidate), ec)) candidate = folder + "/" + base + " " + std::to_string(i++) + ext;
+    return candidate;
+}
+
+std::string AssetDatabase::CreateMaterialAsset(const std::string& folder, const std::string& name) {
+    std::string rel = UniquePath(folder, name, ".mat");
+    Material m;
+    m.name = name;
+    WriteTextFile(AbsolutePath(rel), m.ToJson().dump(2) + "\n");
+    Refresh();
+    return rel;
+}
+
+std::string AssetDatabase::CreateScriptAsset(const std::string& folder, const std::string& className) {
+    std::string rel = UniquePath(folder, className, ".cs");
+    std::string cls = fs::path(rel).stem().string();
+    for (char& c : cls) if (c == ' ') c = '_';
+    std::string src =
+        "using PrismEngine;\n\n"
+        "public class " + cls + " : MonoBehaviour\n"
+        "{\n"
+        "    void Start()\n"
+        "    {\n"
+        "    }\n\n"
+        "    void Update()\n"
+        "    {\n"
+        "    }\n"
+        "}\n";
+    WriteTextFile(AbsolutePath(rel), src);
+    Refresh();
+    return rel;
+}
+
+bool AssetDatabase::SaveMaterial(const std::string& ref, const Material& m) {
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return false;
+    bool ok = WriteTextFile(AbsolutePath(path), m.ToJson().dump(2) + "\n");
+    materialCache_.erase(ref);
+    return ok;
+}
+
+std::string AssetDatabase::CreateAnimationAsset(const std::string& folder, const std::string& name) {
+    std::string rel = UniquePath(folder, name, ".anim");
+    AnimationClip c;
+    c.name = name;
+    WriteTextFile(AbsolutePath(rel), c.ToJson().dump(2) + "\n");
+    Refresh();
+    return rel;
+}
+
+std::string AssetDatabase::CreateControllerAsset(const std::string& folder, const std::string& name) {
+    std::string rel = UniquePath(folder, name, ".controller");
+    AnimatorController c;
+    c.name = name;
+    WriteTextFile(AbsolutePath(rel), c.ToJson().dump(2) + "\n");
+    Refresh();
+    return rel;
+}
+
+bool AssetDatabase::SaveAnimationClip(const std::string& ref, const AnimationClip& clip) {
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return false;
+    bool ok = WriteTextFile(AbsolutePath(path), clip.ToJson().dump(2) + "\n");
+    clipCache_.erase(ref);
+    return ok;
+}
+
+bool AssetDatabase::SaveAnimatorController(const std::string& ref, const AnimatorController& controller) {
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return false;
+    bool ok = WriteTextFile(AbsolutePath(path), controller.ToJson().dump(2) + "\n");
+    controllerCache_.erase(ref);
+    return ok;
+}
+
+std::vector<std::string> AssetDatabase::BuiltinMeshes() { return {"Cube", "Sphere", "Plane", "Cylinder", "Capsule", "Quad"}; }
+std::vector<std::string> AssetDatabase::BuiltinMaterials() { return {"Default", "Checker", "Red", "Green", "Blue", "Yellow", "Unlit"}; }
+std::vector<std::string> AssetDatabase::BuiltinTextures() { return {"White", "Checker", "Soft"}; }
+
+}  // namespace prism

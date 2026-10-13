@@ -1,0 +1,210 @@
+#include "prism/Core.h"
+
+#include <cstdio>
+#include <deque>
+#include <fstream>
+#include <random>
+#include <sstream>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+namespace prism {
+
+// ------------------------------- Guid -------------------------------------
+std::string Guid::ToString() const {
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx", (unsigned long long)hi, (unsigned long long)lo);
+    return buf;
+}
+
+Guid Guid::Parse(std::string_view s) {
+    Guid g;
+    if (s.size() != 32) return g;
+    auto hex = [](std::string_view part, uint64_t& out) {
+        uint64_t v = 0;
+        for (char c : part) {
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= uint64_t(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= uint64_t(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= uint64_t(c - 'A' + 10);
+            else return false;
+        }
+        out = v;
+        return true;
+    };
+    if (!hex(s.substr(0, 16), g.hi) || !hex(s.substr(16, 16), g.lo)) return Guid{};
+    return g;
+}
+
+Guid Guid::Generate() {
+    static std::mt19937_64 rng{std::random_device{}()};
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    Guid g;
+    do { g.hi = rng(); g.lo = rng(); } while (g.IsNull());
+    return g;
+}
+
+// ------------------------------- Log --------------------------------------
+namespace {
+struct LogState {
+    std::mutex mutex;
+    std::deque<LogEntry> entries;
+    uint64_t version = 0;
+    std::ofstream file;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+};
+LogState& State() {
+    static LogState s;
+    return s;
+}
+constexpr size_t kMaxEntries = 5000;
+}  // namespace
+
+void Log::Write(LogLevel level, std::string message) {
+    LogState& s = State();
+    double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.start).count();
+    const char* tag = level == LogLevel::Info ? "[info] " : level == LogLevel::Warning ? "[warn] " : "[error] ";
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        std::string line = std::string(tag) + message + "\n";
+        std::fputs(line.c_str(), stdout);
+        std::fflush(stdout);
+        OutputDebugStringA(line.c_str());
+        if (s.file.is_open()) { s.file << line; s.file.flush(); }
+        s.entries.push_back({level, std::move(message), t});
+        if (s.entries.size() > kMaxEntries) s.entries.pop_front();
+        ++s.version;
+    }
+}
+
+std::vector<LogEntry> Log::Snapshot() {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return {s.entries.begin(), s.entries.end()};
+}
+uint64_t Log::Version() {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.version;
+}
+void Log::Clear() {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.entries.clear();
+    ++s.version;
+}
+void Log::SetFile(const fs::path& path) {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.file.is_open()) s.file.close();
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    s.file.open(path, std::ios::trunc);
+}
+
+// ------------------------------- UTF --------------------------------------
+std::wstring Widen(std::string_view s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+std::string Narrow(std::wstring_view w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// ------------------------------- Files ------------------------------------
+bool ReadTextFile(const fs::path& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    // Strip UTF-8 BOM.
+    if (out.size() >= 3 && (uint8_t)out[0] == 0xEF && (uint8_t)out[1] == 0xBB && (uint8_t)out[2] == 0xBF) out.erase(0, 3);
+    return true;
+}
+
+bool WriteTextFile(const fs::path& path, std::string_view text) {
+    std::error_code ec;
+    if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
+    fs::path tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f.write(text.data(), (std::streamsize)text.size());
+        if (!f) return false;
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {  // rename over existing can fail on some setups; fall back to copy
+        fs::copy_file(tmp, path, fs::copy_options::overwrite_existing, ec);
+        fs::remove(tmp);
+        return !ec;
+    }
+    return true;
+}
+
+std::string Base64Encode(const uint8_t* d, size_t n) {
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((n + 2) / 3 * 4);
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)d[i] << 16;
+        if (i + 1 < n) v |= (uint32_t)d[i + 1] << 8;
+        if (i + 2 < n) v |= d[i + 2];
+        out += t[(v >> 18) & 63];
+        out += t[(v >> 12) & 63];
+        out += i + 1 < n ? t[(v >> 6) & 63] : '=';
+        out += i + 2 < n ? t[v & 63] : '=';
+    }
+    return out;
+}
+
+bool Base64Decode(std::string_view in, std::vector<uint8_t>& out) {
+    static int8_t table[256];
+    static bool init = false;
+    if (!init) {
+        std::memset(table, -1, sizeof(table));
+        const char* chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) table[(unsigned char)chars[i]] = (int8_t)i;
+        init = true;
+    }
+    out.clear();
+    out.reserve(in.size() * 3 / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    for (char c : in) {
+        if (c == '=') break;
+        int v = table[(unsigned char)c];
+        if (v < 0) continue;
+        buf = (buf << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((uint8_t)((buf >> bits) & 0xFF));
+        }
+    }
+    return true;
+}
+
+bool ReadBinaryFile(const fs::path& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    std::streamsize n = f.tellg();
+    f.seekg(0);
+    out.resize((size_t)n);
+    if (n > 0) f.read(reinterpret_cast<char*>(out.data()), n);
+    return (bool)f;
+}
+
+}  // namespace prism

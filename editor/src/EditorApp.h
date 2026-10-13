@@ -1,0 +1,312 @@
+// Prism Editor — application state and panels.
+#pragma once
+
+#include <imgui.h>
+
+#include <deque>
+#include <set>
+
+#include "prism/Engine.h"
+#include "prism/Model.h"
+#include "prism/Picking.h"
+#include "prism/Prefab.h"
+#include "prism/Platform.h"
+#include "prism/ProjectLock.h"
+#include "prism/Renderer.h"
+
+namespace prism::editor {
+
+enum class Tool { Hand, Move, Rotate, Scale };
+
+struct EditorCamera {
+    Vec3 position{0, 4, -9};
+    float yaw = 0;      // degrees
+    float pitch = 22;   // degrees, positive looks down
+    float fov = 60;
+    float pivotDistance = 9;
+    bool ortho = false;    // orthographic projection (always on in 2D mode)
+    bool mode2D = false;   // 2D mode: orthographic, looking along +Z
+    bool ortho3D = false;  // projection chosen for 3D mode (restored when leaving 2D)
+
+    Quat Rotation() const { return Quat::Euler({pitch, yaw, 0}); }
+    Vec3 Forward() const { return Rotation().Rotate({0, 0, 1}); }
+    Vec3 Right() const { return Rotation().Rotate({1, 0, 0}); }
+    Vec3 Up() const { return Rotation().Rotate({0, 1, 0}); }
+    Mat4 View() const { Vec3 f = Forward(); return Mat4::LookAtLH(position, position + f, Up()); }
+    Mat4 Projection(float aspect) const {
+        if (ortho) {
+            float h = std::max(pivotDistance * std::tan(fov * 0.5f * kDeg2Rad), 0.05f);   // half height in world units
+            return Mat4::OrthoLH(h * 2.0f * aspect, h * 2.0f, -2000.0f, 2000.0f);
+        }
+        return Mat4::PerspectiveFovLH(fov * kDeg2Rad, aspect, 0.05f, 2000.0f);
+    }
+    Vec3 Pivot() const { return position + Forward() * pivotDistance; }
+    void LookAround(const Vec3& pivot, float dist) {
+        pivotDistance = dist;
+        position = pivot - Forward() * dist;
+    }
+};
+
+// Snapshot-based undo/redo of the whole scene.
+class UndoStack {
+public:
+    void Reset(const Json& state);
+    // Records `state` as a new undo step if it differs from the last recorded state.
+    bool Commit(const Json& state, const std::string& label);
+    bool CanUndo() const { return !undo_.empty(); }
+    bool CanRedo() const { return !redo_.empty(); }
+    const std::string& UndoLabel() const { return undoLabels_.back(); }
+    const Json* Undo();
+    const Json* Redo();
+
+private:
+    std::vector<Json> undo_, redo_;
+    std::vector<std::string> undoLabels_, redoLabels_;
+    Json current_;
+    static constexpr size_t kMaxSteps = 100;
+};
+
+struct GizmoState {
+    int hoverAxis = -1;
+    int activeAxis = -1;
+    Vec3 startPos, startScale, axisDir;
+    Quat startRot;
+    float startParam = 0;
+    Vec3 refVec;           // rotate: starting in-plane vector
+    bool dragging = false;
+};
+
+class EditorApp {
+public:
+    int Run(const std::vector<std::wstring>& args);
+
+private:
+    // lifecycle
+    bool InitGraphics();
+    void InitImGui();
+    void ShutdownImGui();
+    bool OpenProject(const fs::path& root);
+    void RelaunchWithProject(const fs::path& root);
+    void MainLoop();
+    void RenderViews();
+    void BuildSceneOverlays();
+
+    // UI
+    void BeginDockspace();
+    void DrawMenuBar();
+    void DrawToolbar();
+    void DrawHierarchy();
+    void DrawHierarchyNode(Transform* t, const std::string& filter);
+    void DrawInspector();
+    void DrawGameObjectInspector(GameObject& go);
+    void DrawComponentInspector(GameObject& go, Component& c);
+    void DrawScriptInspector(ScriptComponent& sc);
+    void DrawAssetInspector();
+    void DrawProject();
+    void DrawConsole();
+    void DrawSceneView();
+    bool DrawOrientationGizmo(const ImVec2& imgMin, float width);   // true while the mouse is over it
+    // Scene visibility / pickability (editor only; persisted per scene in Library/SceneVisibility.json).
+    void SyncSceneVisibility();
+    void DrawVisibilityToggles(GameObject& go, const ImVec2& rowMin, const ImVec2& rowMax);
+    void SaveSceneVisibility();
+    void SetSceneFlag(std::unordered_set<ObjectId>& set, GameObject& go, bool on, bool recursive);
+    bool IsSceneHidden(ObjectId id) const { return sceneHidden_.count(id) != 0; }
+    bool IsPickable(ObjectId id) const { return !sceneHidden_.count(id) && !scenePickLocked_.count(id); }
+    void BoxSelect(const ImVec2& a, const ImVec2& b, const ImVec2& imgMin, const ImVec2& imgSize, bool additive);
+    void AlignSceneView(const Vec3& forward);
+    void DrawGameView();
+    void DrawStartScreen();
+    void DrawProjectSettings();
+    // Opens a script (absolute path) in the IDE through the generated .sln/.slnx; `line` is 1-based, 0 = none.
+    void OpenScript(const fs::path& absolute, int line = 0);
+    void OpenCSharpProject();   // opens only the solution
+    void DrawAnimationWindow();
+    void DrawAnimatorWindow();
+    void DrawProfiler();
+    void DrawLighting();
+    void UpdateAnimationPreview();
+    void StopAnimationPreview();
+    void OpenClipInEditor(const std::string& path);
+    void OpenControllerInEditor(const std::string& path);
+    bool AnimationAutomation(const std::string& command);   // test driver hooks
+    GameObject* CreateUIElement(const std::string& kind);
+    void UpdateUIEditing(ImVec2 imgMin, int iw, int ih);
+    void DrawDialogs();
+    void BuildDefaultLayout(unsigned dockId);
+
+    // helpers
+    void Select(ObjectId id) { selected_ = id; selectedAsset_.clear(); extraSelection_.clear(); }
+    bool IsSelected(ObjectId id) const {
+        return id != 0 && (id == selected_ || std::find(extraSelection_.begin(), extraSelection_.end(), id) != extraSelection_.end());
+    }
+    void ToggleSelect(ObjectId id);
+    void RangeSelect(ObjectId id);
+    std::vector<GameObject*> SelectedObjects();   // primary first; descendants of other selected objects are skipped
+    GameObject* SelectedObject();
+    void MarkChanged(const char* label);
+    void CommitUndoIfNeeded();
+    void DoUndo();
+    void DoRedo();
+    GameObject* CreateObject(const std::string& name, const char* meshName = nullptr);
+    GameObject* DuplicateObject(GameObject& go);
+    void DuplicateSelection();
+    void UpdateParticlePreview();
+    GameObject* InstantiatePrefabAsset(const std::string& path, Transform* parent);
+    void DeleteSelected();
+    void FocusSelection();
+    GameObject* PickObject(const Ray& ray, const Mat4& view, float viewHeightPx);
+    void SaveCurrentScene(bool saveAs);
+    void RequestOpenScene(const std::string& path);
+    void NewSceneWithDefaults();
+    void EnterPlay();
+    void ExitPlay();
+    bool BuildPlayer(const fs::path& outDir, std::string& message);
+    void AddComponentPopup(GameObject& go);
+    bool AssetPicker(const char* label, std::string& ref, const char* assetType);
+    std::string AssetDisplayName(const std::string& ref) const;
+    void LoadRecent();
+    void SaveRecent();
+    void ImportExternalFiles(const std::vector<fs::path>& files);
+
+    // gizmos
+    void UpdateGizmo(GameObject& go, const Ray& mouseRay, const Mat4& view, float aspect, bool hovered);
+    void DrawGizmo(GameObject& go);
+    float GizmoSize(const Vec3& pos) const;
+    Vec3 GizmoAxis(const GameObject& go, int axis) const;
+
+    // ---- state -------------------------------------------------------------
+    Window window_;
+    Renderer renderer_;
+    std::shared_ptr<RenderTarget> sceneRT_, gameRT_;
+    ImVec2 sceneSize_{0, 0}, gameSize_{0, 0};
+    bool imguiReady_ = false;
+
+    fs::path exeDir_;
+    fs::path projectRoot_;
+    bool hasProject_ = false;
+    ProjectLock projectLock_;   // held while a project is open (one editor per project)
+    std::vector<fs::path> recentProjects_;
+
+    ObjectId selected_ = 0;
+    std::vector<ObjectId> extraSelection_;      // additional selected objects (Ctrl / Shift click)
+    std::vector<ObjectId> hierarchyOrder_, hierarchyOrderPrev_;
+    struct GroupStart { ObjectId id; Vec3 pos; Quat rot; Vec3 scale; };
+    std::vector<GroupStart> groupStart_;       // transforms of the selection when a gizmo drag began
+    std::string selectedAsset_;
+    std::string currentFolder_ = "Assets";
+    std::string renamingAsset_;
+    ObjectId renamingObject_ = 0;
+    bool focusRename_ = false;
+
+    EditorCamera cam_;
+    // Texture import settings being edited in the Inspector (applied explicitly).
+    std::string texSettingsPath_;
+    TextureImportSettings texSettings_, texSettingsApplied_;
+    std::unordered_set<ObjectId> sceneHidden_, scenePickLocked_, pickIgnore_;
+    std::string visibilityScene_;
+    bool visibilityLoaded_ = false;
+    // Rectangle selection in the Scene view.
+    bool boxArmed_ = false, boxActive_ = false;
+    ImVec2 boxStart_{0, 0};
+    // Animated view alignment (orientation gizmo).
+    bool viewAnim_ = false;
+    float viewAnimT_ = 0;
+    float viewFromYaw_ = 0, viewFromPitch_ = 0, viewToYaw_ = 0, viewToPitch_ = 0;
+    Tool tool_ = Tool::Move;
+    bool localSpace_ = false;
+    bool wireframe_ = false;
+    bool showGrid_ = true;
+    bool showGizmos_ = true;
+    GizmoState gizmo_;
+    int cameraDrag_ = 0;   // 0 none, 1 fly, 2 pan, 3 orbit
+    ImVec2 sceneImageMin_{0, 0};
+    bool sceneHovered_ = false, sceneFocused_ = false;
+    bool gameHovered_ = false, gameFocused_ = false;
+    int gameAspect_ = 0;          // 0 free, 1 16:9, 2 4:3, 3 1:1
+    bool showStats_ = true;
+    Vec2 sceneImageSize_{1, 1};
+    Mat4 sceneView_, sceneProj_;
+    Vec3 eulerCache_;
+    ObjectId eulerCacheObj_ = 0;
+    Quat eulerCacheRot_;
+
+    UndoStack undo_;
+    std::unordered_set<std::string> inspectorOverrides_;   // prefab overrides of the inspected object
+    bool changedThisFrame_ = false;
+    std::string changeLabel_;
+    bool pendingCommit_ = false;
+
+    // panels
+    bool showHierarchy_ = true, showInspector_ = true, showProject_ = true, showConsole_ = true;
+    bool showScene_ = true, showGame_ = true, showSettings_ = false, showDemo_ = false;
+    bool showAnimation_ = false, showAnimator_ = false, showProfiler_ = false, profilerPaused_ = false, showLighting_ = false;
+    int uiDragMode_ = 0;            // 0 none, 1 move, 2 resize (Game view, edit mode)
+    int uiHandleX_ = 0, uiHandleY_ = 0;
+    struct AnimEdit;
+    std::shared_ptr<AnimEdit> animEdit_;
+    AnimEdit& Anim();
+    bool resetLayout_ = false;
+    std::string hierarchyFilter_;
+    std::string projectFilter_;
+    float tileSize_ = 76.0f;
+
+    // console cache
+    std::vector<LogEntry> logCache_;
+    uint64_t logVersion_ = ~0ull;
+    bool showInfo_ = true, showWarn_ = true, showError_ = true, autoScroll_ = true;
+    int selectedLog_ = -1;
+
+    // dialogs
+    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename } dialog_ = Dialog::None;
+    std::string pendingOpenScene_;
+    std::string dialogText_;
+    char nameBuf_[256] = {};
+    char pathBuf_[512] = {};
+    bool exitRequested_ = false;
+    bool pendingExit_ = false;
+
+    // status
+    std::string status_;
+    double statusUntil_ = 0;
+    void SetStatus(const std::string& s);
+
+    // UI test driver: replays scripted input through ImGui (no real mouse involved).
+    struct AutoStep { int frame; std::string op; Json arg; };
+    std::vector<AutoStep> autoSteps_;
+    fs::path autoScript_;
+    fs::path pendingShot_;
+    bool automation_ = false;
+    int appliedCursorVisible_ = 1, appliedCursorLock_ = 0;
+    fs::path lastBuildExe_;
+    ObjectId particlePreviewId_ = 0;
+    // Terrain sculpting (Scene view).
+    bool terrainSculpt_ = false;
+    int terrainMode_ = 0;            // 0 raise/lower, 1 smooth, 2 flatten
+    float terrainRadius_ = 8.0f;
+    float terrainStrength_ = 6.0f;   // units per second
+    float terrainFlattenTarget_ = 0;
+    bool terrainStroke_ = false;
+    bool ephemeral_ = false;   // scripted/batch runs never touch the user's layout or recent-project list
+    void LoadAutomation(const fs::path& file);
+    void RunAutomation(int frame);
+
+    // automation (command line)
+    fs::path autoScreenshot_;
+    fs::path buildOut_;
+    fs::path createProject_;
+    std::string autoSelect_;
+    std::string autoFocus_ = "Scene";
+    bool focusedOnce_ = false;
+    int autoFrames_ = -1;
+    bool autoPlay_ = false;
+    int frameCounter_ = 0;
+    std::chrono::steady_clock::time_point lastFrame_;
+    float deltaTime_ = 0.016f;
+    float fpsSmooth_ = 60.0f;
+
+    fs::path iniPath_;
+    std::string iniPathUtf8_;
+};
+
+}  // namespace prism::editor

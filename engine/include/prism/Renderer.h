@@ -1,0 +1,169 @@
+// Prism Engine — Direct3D 11 forward renderer.
+#pragma once
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include "prism/Assets.h"
+#include "prism/Core.h"
+#include "prism/Math.h"
+#include "prism/Picking.h"
+#include "prism/Scene.h"
+#include "prism/UI.h"
+
+namespace prism {
+
+using Microsoft::WRL::ComPtr;
+
+struct RenderTarget {
+    int width = 0, height = 0;
+    ComPtr<ID3D11Texture2D> color;
+    ComPtr<ID3D11Texture2D> depth;
+    ComPtr<ID3D11RenderTargetView> rtv;     // sRGB view (linear lighting, hardware gamma encode)
+    ComPtr<ID3D11ShaderResourceView> srv;   // UNORM view (already encoded; ready for UI display)
+    ComPtr<ID3D11DepthStencilView> dsv;
+};
+
+struct ViewParams {
+    Mat4 view;
+    Mat4 proj;
+    Vec3 cameraPos;
+    Color clearColor{0.19f, 0.30f, 0.47f, 1.0f};
+    bool useSkybox = true;
+    bool drawDebugLines = true;
+    bool shadows = true;
+    bool wireframe = false;
+    PostSettings post;                 // HDR + image effects when post.enabled
+    const std::unordered_set<ObjectId>* hidden = nullptr;   // editor scene visibility: objects not drawn
+};
+
+struct RendererStats {
+    int drawCalls = 0;
+    int triangles = 0;
+    int objects = 0;
+    int lights = 0;
+};
+
+class Renderer {
+public:
+    Renderer();
+    ~Renderer();
+
+    // `hwnd` may be null for a headless device (offscreen only).
+    bool Init(HWND hwnd, int width, int height);
+    void Shutdown();
+
+    // --- presentation --------------------------------------------------
+    void ResizeBackbuffer(int width, int height);
+    void BeginBackbuffer(const float rgba[4]);  // binds and clears the swapchain
+    void Present(bool vsync);
+
+    // --- targets -------------------------------------------------------
+    std::shared_ptr<RenderTarget> CreateRenderTarget(int width, int height);
+    void ResizeRenderTarget(RenderTarget& rt, int width, int height);
+    bool ReadbackRGBA(RenderTarget& rt, std::vector<uint8_t>& rgba);
+
+    // Render target wrapping the swapchain back buffer (linear rendering, hardware sRGB encode).
+    RenderTarget& Backbuffer();
+    // Copies the current back buffer contents (call before Present).
+    bool ReadbackBackbuffer(std::vector<uint8_t>& rgba, int& width, int& height);
+
+    // --- scene ---------------------------------------------------------
+    void RenderScene(Scene& scene, const ViewParams& view, RenderTarget& target);
+    const RendererStats& Stats() const { return stats_; }
+
+    // Draws UI geometry (pixel coordinates) on top of `target`.
+    void DrawUI(const UIDrawData& data, RenderTarget& target);
+
+    // --- debug drawing (world space, cleared after each RenderScene) -----
+    void DrawLine(const Vec3& a, const Vec3& b, const Color& c, bool depthTest = true);
+    void DrawBox(const AABB& box, const Color& c, bool depthTest = true);
+    void DrawBox(const Mat4& world, const Vec3& center, const Vec3& extents, const Color& c, bool depthTest = true);
+    void DrawCircle(const Vec3& center, const Vec3& axisU, const Vec3& axisV, float radius, const Color& c, bool depthTest = true, int segments = 48);
+    void DrawArrowHead(const Vec3& tip, const Vec3& dir, float length, float radius, const Color& c, bool depthTest = false);
+
+    // GPU view of a texture asset (created on demand), e.g. for UI thumbnails. May return null.
+    ID3D11ShaderResourceView* TextureView(Texture& tex);
+
+    ID3D11Device* Device() const { return device_.Get(); }
+    ID3D11DeviceContext* Context() const { return context_.Get(); }
+    int BackbufferWidth() const { return bbWidth_; }
+    int BackbufferHeight() const { return bbHeight_; }
+
+private:
+    struct GpuMesh;
+    struct GpuTexture;
+    struct LineVertex { Vec3 pos; Color color; };
+
+    bool CreateShaders();
+    bool CreateStates();
+    void CreateBackbufferViews();
+    GpuMesh* EnsureMesh(Mesh& mesh);
+    GpuTexture* EnsureTexture(Texture& tex);
+    void UpdateCB(ID3D11Buffer* cb, const void* data, size_t size);
+    ID3D11SamplerState* SamplerFor(const Texture& tex);   // per import settings (filter, wrap, anisotropy), cached
+    bool IsHidden(const GameObject* go) const { return hidden_ && hidden_->count(go->id) != 0; }
+    void FlushLines(const ViewParams& view);
+    void RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
+    // Uploads bone matrices of a skinned renderer; returns false when the mesh cannot be skinned.
+    bool UploadBones(Scene& scene, class SkinnedMeshRenderer& smr, const Mesh& mesh);
+
+    const std::unordered_set<ObjectId>* hidden_ = nullptr;   // ViewParams::hidden of the frame being drawn
+    ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<IDXGISwapChain1> swapchain_;
+    ComPtr<ID3D11RenderTargetView> bbRtv_;
+    ComPtr<ID3D11Texture2D> bbTexture_;
+    RenderTarget bbTarget_;
+    int bbWidth_ = 0, bbHeight_ = 0;
+
+    ComPtr<ID3D11VertexShader> vsMesh_, vsSky_, vsLine_, vsShadow_;
+    ComPtr<ID3D11PixelShader> psMesh_, psSky_, psLine_;
+    ComPtr<ID3D11InputLayout> layoutMesh_, layoutLine_;
+    ComPtr<ID3D11Buffer> cbFrame_, cbObject_, cbMaterial_, cbShadow_;
+    ComPtr<ID3D11RasterizerState> rsSolid_, rsNoCull_, rsWire_, rsShadow_;
+    ComPtr<ID3D11DepthStencilState> dsDefault_, dsLines_, dsOff_;
+    ComPtr<ID3D11BlendState> bsOpaque_, bsAlpha_;
+    ComPtr<ID3D11SamplerState> samLinear_;
+    ComPtr<ID3D11SamplerState> samShadow_;
+    ComPtr<ID3D11Texture2D> shadowTex_;
+    ComPtr<ID3D11DepthStencilView> shadowDsv_;
+    ComPtr<ID3D11ShaderResourceView> shadowSrv_;
+    ComPtr<ID3D11ShaderResourceView> whiteSrv_;
+    ComPtr<ID3D11Buffer> lineVb_;
+    ComPtr<ID3D11VertexShader> vsUi_, vsSkinned_;
+    ComPtr<ID3D11InputLayout> layoutSkinned_;
+    ComPtr<ID3D11Buffer> cbBones_;
+    ComPtr<ID3D11VertexShader> vsParticle_;
+    ComPtr<ID3D11PixelShader> psParticle_;
+    ComPtr<ID3D11InputLayout> layoutParticle_;
+    ComPtr<ID3D11Buffer> particleVb_;
+    // Post processing.
+    ComPtr<ID3D11VertexShader> vsFull_;
+    ComPtr<ID3D11PixelShader> psBright_, psBlur_, psComposite_;
+    ComPtr<ID3D11Buffer> cbPost_;
+    struct PostTarget {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        int w = 0, h = 0;
+    };
+    PostTarget hdr_, bloomA_, bloomB_;
+    bool EnsurePostTarget(PostTarget& t, int w, int h);
+    void RunPostProcess(const PostSettings& post, RenderTarget& rt);
+    ComPtr<ID3D11BlendState> bsAdditive_;
+    size_t particleVbCapacity_ = 0;
+    ComPtr<ID3D11PixelShader> psUi_;
+    ComPtr<ID3D11InputLayout> layoutUi_;
+    ComPtr<ID3D11Buffer> cbUi_, uiVb_;
+    ComPtr<ID3D11SamplerState> samUi_, samPoint_;
+    std::unordered_map<uint32_t, ComPtr<ID3D11SamplerState>> samplerCache_;
+    size_t uiVbCapacity_ = 0;
+    size_t lineVbCapacity_ = 0;
+    std::vector<LineVertex> linesDepth_, linesOverlay_;
+    RendererStats stats_;
+    static constexpr int kShadowSize = 2048;
+};
+
+}  // namespace prism

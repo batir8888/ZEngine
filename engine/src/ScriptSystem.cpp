@@ -1,0 +1,302 @@
+#include "prism/ScriptSystem.h"
+
+#include "prism/Physics.h"
+
+namespace prism {
+
+namespace {
+// Calls a "buffer filling" managed function, growing the buffer as needed.
+template <class F>
+std::string FillString(F&& fn) {
+    std::string buf(2048, '\0');
+    int n = fn(buf.data(), (int)buf.size());
+    if (n > (int)buf.size()) {
+        buf.assign((size_t)n + 1, '\0');
+        n = fn(buf.data(), (int)buf.size());
+    }
+    if (n < 0) n = 0;
+    buf.resize((size_t)std::min<int>(n, (int)buf.size()));
+    return buf;
+}
+}  // namespace
+
+bool ScriptSystem::Initialize(const fs::path& managedDir, const NativeApi& api) {
+    return runtime_.Start(managedDir, api);
+}
+
+void ScriptSystem::Shutdown() {
+    runtime_.Shutdown();
+    types_.clear();
+    descriptors_.clear();
+}
+
+void ScriptSystem::RefreshTypes() {
+    types_.clear();
+    descriptors_.clear();
+    warnedMissing_.clear();
+    if (!Ready()) return;
+    std::string json = FillString([&](char* b, int c) { return runtime_.Api().ListScriptTypes(b, c); });
+    Json j = Json::parse(json, nullptr, false);
+    if (j.is_array())
+        for (auto& e : j) if (e.is_string()) types_.push_back(e.get<std::string>());
+    std::sort(types_.begin(), types_.end());
+}
+
+bool ScriptSystem::CompileAndLoad(const fs::path& sourceDir, const fs::path& outDll, std::string& diagnostics) {
+    if (!Ready()) { diagnostics = "managed runtime is not running"; return false; }
+    if (playing_) { diagnostics = "cannot recompile scripts while playing"; return false; }
+    std::string src = Narrow(sourceDir.wstring()), out = Narrow(outDll.wstring());
+    std::string diag(64 * 1024, '\0');
+    int ok = runtime_.Api().CompileScripts(src.c_str(), out.c_str(), diag.data(), (int)diag.size());
+    diag.resize(std::strlen(diag.c_str()));
+    diagnostics = diag;
+    if (!ok) return false;
+    return LoadAssembly(outDll);
+}
+
+bool ScriptSystem::LoadAssembly(const fs::path& dll) {
+    if (!Ready()) return false;
+    std::string p = Narrow(dll.wstring());
+    int ok = runtime_.Api().LoadScripts(p.c_str());
+    RefreshTypes();
+    Log::Info("Loaded script assembly '{}': {} behaviour type(s){}", p, types_.size(), ok ? "" : " (FAILED)");
+    return ok != 0;
+}
+
+void ScriptSystem::UnloadAssembly() {
+    if (!Ready()) return;
+    runtime_.Api().UnloadScripts();
+    types_.clear();
+    descriptors_.clear();
+}
+
+bool ScriptSystem::HasType(const std::string& name) const {
+    return std::find(types_.begin(), types_.end(), name) != types_.end();
+}
+
+ScriptFieldInfo ScriptFieldInfo::FromJson(const Json& f) {
+    ScriptFieldInfo fi;
+    fi.name = f.value("name", std::string());
+    fi.type = f.value("type", std::string());
+    if (f.contains("value")) fi.value = f["value"];
+    if (f.contains("enum") && f["enum"].is_array())
+        for (auto& n : f["enum"]) fi.enumNames.push_back(n.get<std::string>());
+    fi.refType = f.value("refType", std::string());
+    if (f.contains("min") && f.contains("max")) {
+        fi.hasRange = true;
+        fi.rangeMin = f["min"].get<float>();
+        fi.rangeMax = f["max"].get<float>();
+    }
+    if (f.contains("minValue")) { fi.hasMin = true; fi.minValue = f["minValue"].get<float>(); }
+    fi.header = f.value("header", std::string());
+    fi.tooltip = f.value("tooltip", std::string());
+    fi.space = f.value("space", 0.0f);
+    fi.lines = f.value("lines", 0);
+    if (f.contains("element") && f["element"].is_object()) fi.element.push_back(FromJson(f["element"]));
+    if (f.contains("fields") && f["fields"].is_array())
+        for (auto& c : f["fields"]) fi.fields.push_back(FromJson(c));
+    return fi;
+}
+
+const std::vector<ScriptFieldInfo>& ScriptSystem::Describe(const std::string& typeName) {
+    auto it = descriptors_.find(typeName);
+    if (it != descriptors_.end()) return it->second;
+    std::vector<ScriptFieldInfo> out;
+    if (Ready()) {
+        std::string json = FillString([&](char* b, int c) { return runtime_.Api().DescribeType(typeName.c_str(), b, c); });
+        Json j = Json::parse(json, nullptr, false);
+        if (j.is_array()) {
+            for (auto& f : j) out.push_back(ScriptFieldInfo::FromJson(f));
+        }
+    }
+    return descriptors_[typeName] = std::move(out);
+}
+
+// ------------------------------ lifecycle ----------------------------------
+std::vector<ObjectId> ScriptSystem::CollectScripts(Scene& scene) const {
+    std::vector<ObjectId> ids;
+    for (GameObject* go : scene.Objects())
+        for (auto& c : go->Components())
+            if (c->id && dynamic_cast<ScriptComponent*>(c.get())) ids.push_back(c->id);
+    return ids;
+}
+
+bool ScriptSystem::Send(ScriptComponent& sc, ScriptMessage msg) {
+    if (!sc.managedHandle) return false;
+    return runtime_.Api().Invoke(sc.managedHandle, (int)msg) != 0;
+}
+
+void ScriptSystem::CreateInstance(Scene& scene, ScriptComponent& sc) {
+    if (sc.created || sc.failed || !Ready()) return;
+    if (sc.scriptType.empty()) { sc.failed = true; return; }
+    std::string fieldsJson = sc.fields.dump();
+    intptr_t h = runtime_.Api().CreateScript(sc.gameObject->id, sc.id, sc.scriptType.c_str());
+    if (!h) {
+        sc.failed = true;
+        if (warnedMissing_.insert(sc.scriptType).second)
+            Log::Warn("Script class '{}' could not be created (missing or not a MonoBehaviour)", sc.scriptType);
+        return;
+    }
+    sc.managedHandle = h;
+    sc.created = true;
+    runtime_.Api().ApplyFields(h, fieldsJson.c_str());
+    (void)scene;
+}
+
+void ScriptSystem::DestroyInstance(ScriptComponent& sc) {
+    if (!sc.managedHandle) { sc.created = sc.awoken = sc.started = sc.enabledCalled = false; return; }
+    if (sc.enabledCalled) Send(sc, ScriptMessage::OnDisable);
+    if (sc.awoken) Send(sc, ScriptMessage::OnDestroy);
+    runtime_.Api().DestroyScript(sc.managedHandle);
+    sc.managedHandle = 0;
+    sc.created = sc.awoken = sc.started = sc.enabledCalled = false;
+    sc.failed = false;
+}
+
+void ScriptSystem::BeginPlay(Scene& scene) {
+    scene_ = &scene;
+    playing_ = true;
+    pending_.clear();
+    scene.SetListener(this);
+    for (ObjectId id : CollectScripts(scene)) {
+        if (auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id))) {
+            sc->created = sc->awoken = sc->started = sc->enabledCalled = sc->failed = false;
+            sc->managedHandle = 0;
+        }
+    }
+    Prepare(scene);
+}
+
+void ScriptSystem::EndPlay(Scene& scene) {
+    for (ObjectId id : CollectScripts(scene))
+        if (auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id))) DestroyInstance(*sc);
+    playing_ = false;
+    pending_.clear();
+    scene.SetListener(nullptr);
+    scene_ = nullptr;
+}
+
+void ScriptSystem::Prepare(Scene& scene) {
+    if (!playing_) return;
+    std::vector<ObjectId> ids = CollectScripts(scene);
+    // Pass 0: create managed instances, so that Awake can resolve sibling scripts.
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc || sc->created) continue;
+        if (sc->enabled && sc->gameObject->ActiveInHierarchy()) CreateInstance(scene, *sc);
+    }
+    // Pass 1: Awake, then OnEnable/OnDisable transitions.
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc || !sc->created) continue;
+        if (!sc->awoken) { sc->awoken = true; Send(*sc, ScriptMessage::Awake); }
+        bool active = sc->enabled && sc->gameObject->ActiveInHierarchy();
+        if (active && !sc->enabledCalled) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
+        else if (!active && sc->enabledCalled) { sc->enabledCalled = false; Send(*sc, ScriptMessage::OnDisable); }
+    }
+    // Pass 2: Start.
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc || !sc->created || sc->started) continue;
+        if (sc->enabled && sc->gameObject->ActiveInHierarchy()) { sc->started = true; Send(*sc, ScriptMessage::Start); }
+    }
+}
+
+void ScriptSystem::FlushPending(Scene& scene) {
+    if (!playing_ || pending_.empty()) return;
+    std::vector<ObjectId> ids;
+    ids.swap(pending_);
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc || sc->created) continue;
+        if (sc->enabled && sc->gameObject->ActiveInHierarchy()) CreateInstance(scene, *sc);
+    }
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc || !sc->created) continue;
+        if (!sc->awoken) { sc->awoken = true; Send(*sc, ScriptMessage::Awake); }
+        if (!sc->enabledCalled) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
+    }
+}
+
+void ScriptSystem::Update(Scene& scene) {
+    if (!playing_) return;
+    for (ObjectId id : CollectScripts(scene)) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (sc && sc->created && sc->started && sc->enabled && sc->gameObject->ActiveInHierarchy()) Send(*sc, ScriptMessage::Update);
+    }
+}
+
+void ScriptSystem::LateUpdate(Scene& scene) {
+    if (!playing_) return;
+    for (ObjectId id : CollectScripts(scene)) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (sc && sc->created && sc->started && sc->enabled && sc->gameObject->ActiveInHierarchy()) Send(*sc, ScriptMessage::LateUpdate);
+    }
+}
+
+void ScriptSystem::FixedUpdate(Scene& scene) {
+    if (!playing_) return;
+    for (ObjectId id : CollectScripts(scene)) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (sc && sc->created && sc->started && sc->enabled && sc->gameObject->ActiveInHierarchy()) Send(*sc, ScriptMessage::FixedUpdate);
+    }
+}
+
+void ScriptSystem::DispatchPhysicsEvents(Scene& scene, const std::vector<PhysicsEvent>& events) {
+    if (!playing_ || !Ready() || !runtime_.Api().InvokeCollision) return;
+    for (const PhysicsEvent& e : events) {
+        PhysicsMessage msg = e.kind == PhysicsEvent::CollisionEnter ? PhysicsMessage::CollisionEnter
+                             : e.kind == PhysicsEvent::CollisionExit ? PhysicsMessage::CollisionExit
+                             : e.kind == PhysicsEvent::TriggerEnter ? PhysicsMessage::TriggerEnter : PhysicsMessage::TriggerExit;
+        for (int side = 0; side < 2; ++side) {
+            ObjectId self = side == 0 ? e.a : e.b;
+            ObjectId other = side == 0 ? e.b : e.a;
+            GameObject* go = scene.Find(self);
+            if (!go) continue;
+            float sign = side == 0 ? 1.0f : -1.0f;
+            float data[9] = {e.normal.x * sign, e.normal.y * sign, e.normal.z * sign, e.point.x, e.point.y, e.point.z,
+                             e.relativeVelocity.x * sign, e.relativeVelocity.y * sign, e.relativeVelocity.z * sign};
+            std::vector<ObjectId> comps;
+            for (auto& c : go->Components())
+                if (dynamic_cast<ScriptComponent*>(c.get())) comps.push_back(c->id);
+            for (ObjectId cid : comps) {
+                auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(cid));
+                if (sc && sc->created && sc->managedHandle && sc->enabled)
+                    runtime_.Api().InvokeCollision(sc->managedHandle, (int)msg, other, data);
+            }
+        }
+    }
+}
+
+void ScriptSystem::DispatchUIEvents(const std::vector<UIEvent>& events) {
+    if (!playing_ || !Ready() || !runtime_.Api().InvokeEvent) return;
+    for (const UIEvent& e : events) runtime_.Api().InvokeEvent(e.component, (int)e.kind, e.value);
+}
+
+Json ScriptSystem::LiveFields(const ScriptComponent& sc) {
+    if (!sc.managedHandle || !Ready()) return Json::object();
+    std::string json = FillString([&](char* b, int c) { return runtime_.Api().GetFields(sc.managedHandle, b, c); });
+    Json j = Json::parse(json, nullptr, false);
+    return j.is_object() ? j : Json::object();
+}
+
+void ScriptSystem::ApplyLiveField(const ScriptComponent& sc, const std::string& name, const Json& value) {
+    if (!sc.managedHandle || !Ready()) return;
+    Json patch = Json::object();
+    patch[name] = value;
+    runtime_.Api().ApplyFields(sc.managedHandle, patch.dump().c_str());
+}
+
+void ScriptSystem::OnComponentAdded(Component& c) {
+    if (!playing_) return;
+    if (dynamic_cast<ScriptComponent*>(&c)) pending_.push_back(c.id);
+}
+
+void ScriptSystem::OnComponentRemoving(Component& c) {
+    if (auto* sc = dynamic_cast<ScriptComponent*>(&c)) {
+        if (sc->managedHandle) DestroyInstance(*sc);
+    }
+}
+
+}  // namespace prism

@@ -1,0 +1,189 @@
+using System;
+using System.Collections.Generic;
+using PrismEngine.Interop;
+using PrismEngine.UI;
+
+namespace PrismEngine
+{
+    public unsafe class Component : Object
+    {
+        static readonly Dictionary<uint, Component> s_cache = new();
+        internal uint goId;
+
+        internal override bool Exists => Native.Api.CompGetGameObject(id) != 0;
+
+        public GameObject gameObject => GameObject.FromId(goId)!;
+        public Transform transform => gameObject.transform;
+
+        public override string name
+        {
+            get => gameObject.name;
+            set => gameObject.name = value;
+        }
+
+        public string tag
+        {
+            get => gameObject.tag;
+            set => gameObject.tag = value;
+        }
+
+        public bool CompareTag(string t) => gameObject.tag == t;
+
+        public T? GetComponent<T>() where T : Component => gameObject.GetComponent<T>();
+        public Component? GetComponent(Type t) => gameObject.GetComponent(t);
+        public T[] GetComponents<T>() where T : Component => gameObject.GetComponents<T>();
+        public T? GetComponentInChildren<T>() where T : Component => gameObject.GetComponentInChildren<T>();
+        public T? GetComponentInParent<T>() where T : Component => gameObject.GetComponentInParent<T>();
+        public bool TryGetComponent<T>(out T? component) where T : Component => gameObject.TryGetComponent(out component);
+
+        internal virtual void DestroyComponent() => Native.Api.CompDestroy(id);
+
+        // ---- wrapper factory ---------------------------------------------------------
+        internal static string? NativeTypeName(Type t)
+        {
+            if (t == typeof(Transform)) return "Transform";
+            if (t == typeof(Camera)) return "Camera";
+            if (t == typeof(Light)) return "Light";
+            if (t == typeof(MeshRenderer)) return "MeshRenderer";
+            if (t == typeof(Rigidbody)) return "Rigidbody";
+            if (t == typeof(BoxCollider)) return "BoxCollider";
+            if (t == typeof(SphereCollider)) return "SphereCollider";
+            if (t == typeof(CapsuleCollider)) return "CapsuleCollider";
+            if (t == typeof(AudioSource)) return "AudioSource";
+            if (t == typeof(AudioListener)) return "AudioListener";
+            if (t == typeof(Animator)) return "Animator";
+            if (t == typeof(ParticleSystem)) return "ParticleSystem";
+            if (t == typeof(MeshCollider)) return "MeshCollider";
+            if (t == typeof(CharacterController)) return "CharacterController";
+            if (t == typeof(FixedJoint)) return "FixedJoint";
+            if (t == typeof(HingeJoint)) return "HingeJoint";
+            if (t == typeof(SpringJoint)) return "SpringJoint";
+            if (t == typeof(RectTransform)) return "RectTransform";
+            if (t == typeof(UI.Canvas)) return "Canvas";
+            if (t == typeof(UI.Image)) return "UIImage";
+            if (t == typeof(UI.Text)) return "UIText";
+            if (t == typeof(UI.Button)) return "UIButton";
+            if (t == typeof(UI.Toggle)) return "UIToggle";
+            if (t == typeof(UI.Slider)) return "UISlider";
+            return null;
+        }
+
+        internal static Component? FromId(uint compId)
+        {
+            if (compId == 0) return null;
+            if (s_cache.TryGetValue(compId, out Component? c)) return c;
+            string type = Native.Read(Native.Api.CompGetType, compId);
+            uint go = Native.Api.CompGetGameObject(compId);
+            Component? comp = type switch
+            {
+                "Transform" => new Transform(),
+                "Camera" => new Camera(),
+                "Light" => new Light(),
+                "MeshRenderer" => new MeshRenderer(),
+                "Rigidbody" => new Rigidbody(),
+                "BoxCollider" => new BoxCollider(),
+                "SphereCollider" => new SphereCollider(),
+                "CapsuleCollider" => new CapsuleCollider(),
+                "AudioSource" => new AudioSource(),
+                "AudioListener" => new AudioListener(),
+                "Animator" => new Animator(),
+                "ParticleSystem" => new ParticleSystem(),
+                "MeshCollider" => new MeshCollider(),
+                "CharacterController" => new CharacterController(),
+                "FixedJoint" => new FixedJoint(),
+                "HingeJoint" => new HingeJoint(),
+                "SpringJoint" => new SpringJoint(),
+                "RectTransform" => new RectTransform(),
+                "Canvas" => new UI.Canvas(),
+                "UIImage" => new UI.Image(),
+                "UIText" => new UI.Text(),
+                "UIButton" => new UI.Button(),
+                "UIToggle" => new UI.Toggle(),
+                "UISlider" => new UI.Slider(),
+                "Script" => ScriptHost.FindInstance(compId),
+                _ => null
+            };
+            // `is null` on purpose: the overloaded == treats not-yet-initialized wrappers as destroyed.
+            if (comp is null) return null;
+            if (type != "Script")
+            {
+                comp.id = compId;
+                comp.goId = go;
+                if (s_cache.Count > 20000) Prune();
+                s_cache[compId] = comp;
+            }
+            return comp;
+        }
+
+        static void Prune()
+        {
+            var dead = new List<uint>();
+            foreach (var kv in s_cache) if (!kv.Value.Exists) dead.Add(kv.Key);
+            foreach (uint k in dead) s_cache.Remove(k);
+        }
+
+        // Wrapper that was already created for `compId`, or null (never creates one).
+        internal static Component? PeekCached(uint compId) => s_cache.TryGetValue(compId, out Component? c) ? c : null;
+
+        internal static void ClearCache() => s_cache.Clear();
+    }
+
+    public unsafe class Behaviour : Component
+    {
+        public bool enabled
+        {
+            get => Native.Api.CompGetEnabled(id) != 0;
+            set => Native.Api.CompSetEnabled(id, value ? 1 : 0);
+        }
+        public bool isActiveAndEnabled => enabled && gameObject.activeInHierarchy;
+    }
+
+    public sealed class Camera : Behaviour
+    {
+        public static Camera? main
+        {
+            get
+            {
+                GameObject? go = GameObject.FindWithTag("MainCamera");
+                if (go != null) return go.GetComponent<Camera>();
+                foreach (GameObject g in GameObject.All())
+                {
+                    Camera? c = g.GetComponent<Camera>();
+                    if (c != null) return c;
+                }
+                return null;
+            }
+        }
+
+        public float fieldOfView { get => Native.GetFloat(id, "fieldOfView", 60f); set => Native.SetFloat(id, "fieldOfView", value); }
+        public float nearClipPlane { get => Native.GetFloat(id, "nearClip", 0.1f); set => Native.SetFloat(id, "nearClip", value); }
+        public float farClipPlane { get => Native.GetFloat(id, "farClip", 1000f); set => Native.SetFloat(id, "farClip", value); }
+        public bool orthographic { get => Native.GetBool(id, "orthographic"); set => Native.SetBool(id, "orthographic", value); }
+        public float orthographicSize { get => Native.GetFloat(id, "orthoSize", 5f); set => Native.SetFloat(id, "orthoSize", value); }
+        public Color backgroundColor { get => Native.GetColor(id, "background"); set => Native.SetColor(id, "background", value); }
+        public int depth { get => Native.GetInt(id, "depth"); set => Native.SetInt(id, "depth", value); }
+    }
+
+    public enum LightType { Directional = 0, Point = 1, Spot = 2 }
+
+    public sealed class Light : Behaviour
+    {
+        public LightType type { get => (LightType)Native.GetInt(id, "type"); set => Native.SetInt(id, "type", (int)value); }
+        public Color color { get => Native.GetColor(id, "color"); set => Native.SetColor(id, "color", value); }
+        public float intensity { get => Native.GetFloat(id, "intensity", 1f); set => Native.SetFloat(id, "intensity", value); }
+        public float range { get => Native.GetFloat(id, "range", 10f); set => Native.SetFloat(id, "range", value); }
+        public float spotAngle { get => Native.GetFloat(id, "spotAngle", 40f); set => Native.SetFloat(id, "spotAngle", value); }
+        public bool shadows { get => Native.GetBool(id, "shadows", true); set => Native.SetBool(id, "shadows", value); }
+    }
+
+    public sealed class MeshRenderer : Behaviour
+    {
+        // Multiplied with the material's base color.
+        public Color color { get => Native.GetColor(id, "tint"); set => Native.SetColor(id, "tint", value); }
+        public bool castShadows { get => Native.GetBool(id, "castShadows", true); set => Native.SetBool(id, "castShadows", value); }
+        public bool receiveShadows { get => Native.GetBool(id, "receiveShadows", true); set => Native.SetBool(id, "receiveShadows", value); }
+        // Asset references: "builtin:<Name>" or an asset GUID.
+        public string mesh { get => Native.GetString(id, "mesh"); set => Native.SetString(id, "mesh", value); }
+        public string material { get => Native.GetString(id, "material"); set => Native.SetString(id, "material", value); }
+    }
+}

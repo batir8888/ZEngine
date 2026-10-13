@@ -1,0 +1,184 @@
+// Prism Engine — runtime facade: project, scene, scripting, play mode and time.
+#pragma once
+
+#include <array>
+
+#include "prism/Animation.h"
+#include "prism/Assets.h"
+#include "prism/Audio.h"
+#include "prism/Components.h"
+#include "prism/Core.h"
+#include "prism/Scene.h"
+#include "prism/ScriptSystem.h"
+#include "prism/UI.h"
+
+namespace prism {
+
+struct ProjectSettings {
+    std::string productName = "My Prism Game";
+    std::string companyName = "DefaultCompany";
+    std::string version = "0.1.0";
+    std::string startScene = "Assets/Scenes/Main.scene";
+    // Solution file the IDE opens for scripts: "auto" (.slnx when the installed Visual Studio supports it), "sln", "slnx".
+    std::string scriptSolution = "auto";
+
+    // Physics / time.
+    Vec3 gravity{0, -9.81f, 0};
+    float fixedTimestep = 0.02f;
+    std::array<std::string, 32> layerNames = DefaultLayerNames();
+    std::array<uint32_t, 32> collisionMatrix = DefaultCollisionMatrix();
+
+    static std::array<std::string, 32> DefaultLayerNames() {
+        std::array<std::string, 32> n;
+        n[0] = "Default";
+        n[1] = "TransparentFX";
+        n[2] = "Ignore Raycast";
+        n[4] = "Water";
+        n[5] = "UI";
+        return n;
+    }
+    static std::array<uint32_t, 32> DefaultCollisionMatrix() {
+        std::array<uint32_t, 32> m;
+        m.fill(0xFFFFFFFFu);
+        return m;
+    }
+
+    Json ToJson() const;
+    static ProjectSettings FromJson(const Json& j);
+};
+
+enum class PlayState { Edit, Playing, Paused };
+
+class Engine {
+public:
+    struct Config {
+        fs::path projectRoot;
+        fs::path managedDir;          // folder with PrismEngine.dll; empty = scripting disabled
+        bool compileScripts = true;   // editor: compile sources; player: load a prebuilt assembly
+        fs::path prebuiltAssembly;    // used when compileScripts == false
+    };
+
+    static Engine& Get();
+
+    bool Initialize(const Config& cfg);
+    void Shutdown();
+    bool Initialized() const { return initialized_; }
+
+    // --- project / scene ---------------------------------------------------
+    Scene& GetScene() { return scene_; }
+    const ProjectSettings& Settings() const { return settings_; }
+    ProjectSettings& MutableSettings() { return settings_; }
+    bool SaveProjectSettings();
+    const fs::path& ProjectRoot() const { return config_.projectRoot; }
+
+    void NewScene(const std::string& name = "Untitled");
+    bool OpenScene(const std::string& projectRelativePath);
+    bool SaveScene(const std::string& projectRelativePath);   // empty = current path
+    bool SceneDirty() const { return sceneDirty_; }
+    void MarkSceneDirty() { sceneDirty_ = true; }
+    void ClearSceneDirty() { sceneDirty_ = false; }
+
+    // Creates a default object set (camera, light, ground, demo objects).
+    void BuildDefaultScene();
+
+    // --- scripts -------------------------------------------------------------
+    ScriptSystem& Scripts() { return scripts_; }
+    bool RebuildScripts();                         // compile + load (edit mode only)
+    bool ScriptSourcesChanged();                   // polls source timestamps
+    const std::string& ScriptDiagnostics() const { return scriptDiagnostics_; }
+    bool ScriptsOk() const { return scriptsOk_; }
+    fs::path ScriptAssemblyPath() const { return config_.projectRoot / "Library" / "ScriptAssemblies" / "Assembly-CSharp.dll"; }
+
+    // --- physics (active only in play mode) -----------------------------------
+    PhysicsWorld& Physics() { return physics_; }
+    AudioSystem& Audio() { return audio_; }
+    AnimationSystem& Animation() { return animation_; }
+    UISystem& UI() { return ui_; }
+
+    // --- play mode -----------------------------------------------------------
+    PlayState State() const { return state_; }
+    bool EnterPlay();
+    void ExitPlay();
+    void SetPaused(bool paused);
+    void RequestStep() { stepRequested_ = true; }
+    // Advances the simulation (no-op unless playing). `realDt` in seconds.
+    void Tick(float realDt);
+
+    // --- time -----------------------------------------------------------------
+    double time = 0;
+    float deltaTime = 0;
+    float fixedDeltaTime = 0.02f;
+    float timeScale = 1.0f;
+    int frameCount = 0;
+
+    // --- input / screen (set by the host application) -----------------------------
+    bool inputEnabled = true;
+    Vec2 inputOrigin{0, 0};      // top-left of the game view in window client space
+    int screenWidth = 1280, screenHeight = 720;
+
+    bool quitRequested = false;
+    void RequestSceneLoad(const std::string& path) { pendingSceneLoad_ = path; }
+
+    // --- runtime services exposed to scripts ------------------------------------------------
+    float targetFrameRate = -1;          // <= 0: not limited (vertical sync still applies)
+    int vSyncCount = 1;                  // 0 = off, >0 = on
+    int fullscreenRequest = -1;          // player: -1 nothing, 0 windowed, 1 fullscreen
+    int resolutionRequest[2] = {0, 0};   // player: requested client size (0 = none)
+    int cursorVisible = 1;               // 1 visible, 0 hidden
+    int cursorLock = 0;                  // 0 free, 1 locked, 2 confined
+
+    // PlayerPrefs: key/value store persisted as JSON in the per-product data folder.
+    Json& Prefs();
+    bool SavePrefs();
+    fs::path PersistentDataPath() const;
+
+    // Debug lines drawn by scripts (Debug.DrawLine); shown in the editor views.
+    struct DebugLine {
+        Vec3 a, b;
+        Color color;
+        float remaining = 0;
+    };
+    void AddDebugLine(const Vec3& a, const Vec3& b, const Color& c, float duration) { debugLines_.push_back({a, b, c, duration}); }
+    const std::vector<DebugLine>& DebugLines() const { return debugLines_; }
+
+private:
+    void ProcessPendingSceneLoad();
+
+    Config config_;
+    ProjectSettings settings_;
+    Scene scene_;
+    ScriptSystem scripts_;
+    PhysicsWorld physics_;
+    AudioSystem audio_;
+    AnimationSystem animation_;
+    UISystem ui_;
+    UIDrawData uiScratch_;
+    std::vector<PhysicsEvent> physicsEvents_;
+    bool initialized_ = false;
+    bool sceneDirty_ = false;
+    PlayState state_ = PlayState::Edit;
+    bool stepRequested_ = false;
+    Json playSnapshot_;
+    double fixedAccumulator_ = 0;
+    std::string pendingSceneLoad_;
+    std::string scriptDiagnostics_;
+    bool scriptsOk_ = true;
+    uint64_t scriptSignature_ = 0;
+    std::string snapshotScenePath_;
+    Json prefs_;
+    bool prefsLoaded_ = false;
+    bool prefsDirty_ = false;
+    std::vector<DebugLine> debugLines_;
+};
+
+// Builds the native function table exposed to managed code (ScriptBridge.cpp).
+NativeApi MakeNativeApi();
+
+// Picks the camera that renders the game: tagged "MainCamera" first, then highest depth.
+Camera* FindMainCamera(Scene& scene);
+
+// New-project scaffolding.
+bool CreateProjectOnDisk(const fs::path& root, const std::string& name);
+bool IsProjectDirectory(const fs::path& root);
+
+}  // namespace prism
