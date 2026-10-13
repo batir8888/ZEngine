@@ -119,6 +119,26 @@ namespace PrismEngine.Interop
             return Encoding.UTF8.GetString(buf, len);
         }
 
+        // String service whose reply may be long (editor queries). The service must be idempotent: a reply that did
+        // not fit is requested again with a larger buffer. Editor services return the reply length + 1.
+        internal static string ServiceStringLarge(string service, string a1 = "", string a2 = "")
+        {
+            byte[] s = Utf8(service), x = Utf8(a1), y = Utf8(a2);
+            int cap = 4096;
+            while (true)
+            {
+                byte[] buf = new byte[cap];
+                int n;
+                fixed (byte* ps = s)
+                fixed (byte* px = x)
+                fixed (byte* py = y)
+                fixed (byte* pb = buf) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                if (n == 0) return "";
+                if (n <= cap || cap >= (64 << 20)) return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
+                cap = n + 1;
+            }
+        }
+
         internal static Vector2 GetVec2(uint comp, string name)
         {
             float* v = stackalloc float[3];

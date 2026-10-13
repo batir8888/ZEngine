@@ -417,6 +417,7 @@ void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
             if (ImGui::MenuItem("Revert Prefab")) { PrefabSystem::Revert(e.GetScene(), go); MarkChanged("Revert Prefab"); }
             if (ImGui::MenuItem("Unpack Prefab")) { PrefabSystem::Unpack(go); MarkChanged("Unpack Prefab"); }
         }
+        DrawScriptMenuItems("GameObject/");
         ImGui::EndPopup();
     }
 
@@ -1004,6 +1005,16 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
                     MarkChanged("Revert Component");
                 }
             }
+            // [MenuItem("CONTEXT/<Component>/...")]: native type name, or the script class (short or full name).
+            if (auto* sc = dynamic_cast<ScriptComponent*>(&c)) {
+                size_t dot = sc->scriptType.rfind('.');
+                if (!DrawScriptMenuItems("CONTEXT/" + sc->scriptType + "/", c.id) && dot != std::string::npos)
+                    DrawScriptMenuItems("CONTEXT/" + sc->scriptType.substr(dot + 1) + "/", c.id);
+                DrawScriptMenuItems("CONTEXT/MonoBehaviour/", c.id);
+            } else {
+                DrawScriptMenuItems(std::string("CONTEXT/") + c.TypeName() + "/", c.id);
+            }
+            DrawScriptMenuItems("CONTEXT/Component/", c.id);
             ImGui::EndPopup();
         }
     }
@@ -1612,6 +1623,7 @@ void EditorApp::DrawProject() {
             if (ImGui::MenuItem("Rename", "F2")) { renamingAsset_ = r->path; focusRename_ = true; }
             if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(r->path));
             if (ImGui::MenuItem("Delete")) deleteRequest = r->path;
+            DrawScriptMenuItems("Assets/");
             ImGui::EndPopup();
         }
         ImGui::EndGroup();
@@ -1659,6 +1671,7 @@ void EditorApp::DrawProject() {
         if (ImGui::MenuItem("Create Animation Clip")) { selectedAsset_ = db.CreateAnimationAsset(currentFolder_, "New Animation"); selected_ = 0; }
         if (ImGui::MenuItem("Create Animator Controller")) { selectedAsset_ = db.CreateControllerAsset(currentFolder_, "New Controller"); selected_ = 0; }
         if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(currentFolder_));
+        DrawScriptMenuItems("Assets/");
         ImGui::EndPopup();
     }
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsKeyPressed(ImGuiKey_F2) && !selectedAsset_.empty()) {

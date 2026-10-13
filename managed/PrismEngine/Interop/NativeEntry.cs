@@ -95,12 +95,20 @@ namespace PrismEngine.Interop
             catch (Exception e) { Report(e); }
         }
 
-        // Generic host commands (see Scripting/Lifecycle.cs). Same reply protocol as TestCommand (no "fetch": replies are small
-        // or idempotent).
+        // Generic host commands (see Scripting/Lifecycle.cs). Same reply protocol as TestCommand: a reply that did not fit
+        // is fetched again with {"cmd":"fetch"} (commands are not re-run).
+        static string s_lastCallReply = "{}";
+
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         static int Call(byte* json, byte* buf, int cap)
         {
-            try { return Native.WriteUtf8(Lifecycle.Call(Native.FromUtf8(json)), buf, cap); }
+            try
+            {
+                string cmd = Native.FromUtf8(json);
+                if (cmd == "{\"cmd\":\"fetch\"}") return Native.WriteUtf8(s_lastCallReply, buf, cap);
+                s_lastCallReply = Lifecycle.Call(cmd);
+                return Native.WriteUtf8(s_lastCallReply, buf, cap);
+            }
             catch (Exception e) { Report(e); return Native.WriteUtf8("{\"error\":\"call failed\"}", buf, cap); }
         }
 

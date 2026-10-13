@@ -115,9 +115,40 @@ namespace PrismEngine
                 case "lifecycle":
                     Invoke(root.GetProperty("event").GetString() ?? "");
                     return "{\"ok\":true}";
+                // ---- editor API (PrismEditor namespace) ----
+                case "editorMenus":
+                {
+                    using var ms = new MemoryStream();
+                    using (var w = new Utf8JsonWriter(ms)) PrismEditor.EditorHost.WriteMenus(w);
+                    return Encoding.UTF8.GetString(ms.ToArray());
+                }
+                case "menuValidate":
+                    return PrismEditor.EditorHost.ValidateMenu(root.GetProperty("path").GetString() ?? "", ContextOf(root)) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "menuInvoke":
+                    return PrismEditor.EditorHost.InvokeMenu(root.GetProperty("path").GetString() ?? "", ContextOf(root)) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "editorTick":
+                    return PrismEditor.EditorHost.Tick(root);
+                case "windowGUI":
+                    PrismEditor.EditorHost.WindowGUI(root);
+                    return "{}";
+                case "windowClose":
+                    PrismEditor.EditorHost.CloseById(root.GetProperty("id").GetInt32());
+                    return "{}";
+                case "windowState":
+                    return "{\"windows\":" + PrismEditor.EditorHost.SaveWindows() + "}";
+                case "windowRestore":
+                    PrismEditor.EditorHost.RestoreWindows(root.GetProperty("windows").GetRawText());
+                    return "{}";
+                case "undoPerformed":
+                    PrismEditor.Undo.RaisePerformed();
+                    return "{}";
+                case "executeMethod":
+                    return PrismEditor.EditorHost.ExecuteMethod(root.GetProperty("method").GetString() ?? "");
                 default: return "{\"error\":\"unknown command\"}";
             }
         }
+
+        static uint ContextOf(JsonElement root) => root.TryGetProperty("context", out JsonElement c) && c.ValueKind == JsonValueKind.Number ? c.GetUInt32() : 0;
 
         static IEnumerable<Type> AllTypes()
         {
@@ -186,7 +217,16 @@ namespace PrismEngine
                 "exitingPlayMode" => typeof(OnExitingPlayModeAttribute),
                 _ => null
             };
+            if (evt == "codeUnloading") PrismEditor.EditorHost.OnCodeUnloading();
             if (attr != null) RunStatic(m => m.IsDefined(attr));
+            switch (evt)
+            {
+                case "codeLoaded": if (Application.isEditor) PrismEditor.EditorHost.OnCodeLoaded(); break;
+                case "exitingEditMode": PrismEditor.EditorApplication.RaisePlayMode(PrismEditor.PlayModeStateChange.ExitingEditMode); break;
+                case "enteringPlayMode": PrismEditor.EditorApplication.RaisePlayMode(PrismEditor.PlayModeStateChange.EnteredPlayMode); break;
+                case "exitingPlayMode": PrismEditor.EditorApplication.RaisePlayMode(PrismEditor.PlayModeStateChange.ExitingPlayMode); break;
+                case "enteringEditMode": PrismEditor.EditorApplication.RaisePlayMode(PrismEditor.PlayModeStateChange.EnteredEditMode); break;
+            }
         }
 
 #pragma warning disable CS0618   // the obsolete attributes are still honoured

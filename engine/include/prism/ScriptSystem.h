@@ -53,6 +53,9 @@ public:
     int DefaultExecutionOrder(const std::string& type) const;
     void SetExecutionOrder(const std::map<std::string, int>& overrides) { orderOverrides_ = overrides; }
     void SetEditor(bool editor) { editor_ = editor; }
+    bool IsEditor() const { return editor_; }
+    // Changes every time script code is loaded or unloaded (editor caches of menus, windows, inspectors).
+    int CodeGeneration() const { return codeGeneration_; }
     Json Call(const Json& command);      // ManagedApi::Call
     // Code lifecycle / mode transition callbacks ([OnCodeLoaded], [OnEnteringPlayMode], ...).
     void Lifecycle(const char* event);
@@ -111,6 +114,7 @@ private:
     std::unordered_map<ObjectId, intptr_t> editInstances_;   // component -> handle of edit-mode instances
     Scene* editScene_ = nullptr;
     bool editor_ = false;
+    int codeGeneration_ = 0;
     bool afterSceneLoadPending_ = false;
     bool assemblyLoaded_ = false, hotReloading_ = false;
     void RunRuntimeInit(int loadType);

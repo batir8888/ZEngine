@@ -454,6 +454,106 @@ public class InputProbe : MonoBehaviour {
         engine.ExitPlay();
     }
 
+    // ---- editor API (FR-EXT-01/05, FR-UI-06): menu items, validation, context menus, windows across reloads -------
+    WriteTextFile(assets / "Scripts" / "Editor" / "ToolsMenu.cs", R"(using PrismEngine;
+using PrismEditor;
+public static class ToolsMenu {
+    static int count;
+    [MenuItem("Tools/Count %#k", false, 10)] static void Count() { count++; Debug.Log("menu count=" + count); }
+    [MenuItem("Tools/Count %#k", true)] static bool CountValid() => count < 2;
+    [MenuItem("Tools/Sub/Make Cube")] static void Make() {
+        var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        go.name = "MenuCube";
+        Undo.RegisterCreatedObjectUndo(go, "Make Cube");
+        Selection.activeGameObject = go;
+    }
+    [MenuItem("CONTEXT/Light/Dim")] static void Dim(MenuCommand c) => Debug.Log("ctx light=" + (c.context is Light));
+    [MenuItem("Tools/Open Window")] static void Open() { var w = EditorWindow.GetWindow<MyWindow>("My Win"); w.counter = 41; }
+    public static void Batch() { Debug.Log("batch ran"); EditorApplication.delayCall += () => Debug.Log("delayed ran"); }
+    public static void Throws() => throw new System.InvalidOperationException("boom");
+}
+public class MyWindow : EditorWindow {
+    public int counter;
+    [SerializeField] string note = "hi";
+    static int guiCalls;
+    void OnEnable() => Debug.Log("window enabled");
+    void OnDisable() => Debug.Log("window disabled");
+    void OnGUI() {
+        guiCalls++;
+        counter = EditorGUILayout.IntField("Counter", counter);
+        using (new EditorGUILayout.HorizontalScope()) {
+            note = EditorGUILayout.TextField("Note", note);
+            if (GUILayout.Button("+")) counter++;
+        }
+        EditorGUILayout.HelpBox("help", MessageType.Warning);
+    }
+    public static void Report() {
+        var w = GetWindowIfOpen<MyWindow>();
+        Debug.Log("window state " + (w == null ? "none" : w.counter + "/" + w.note + "/" + w.titleContent.text + "/gui=" + guiCalls));
+    }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
+    {
+        auto logHas = [](const std::string& needle) {
+            int n = 0;
+            for (const LogEntry& e : Log::Snapshot()) if (e.message.find(needle) != std::string::npos) ++n;
+            return n;
+        };
+        auto call = [&](Json j) { return engine.Scripts().Call(j); };
+        Json menus = call(Json::object({{"cmd", "editorMenus"}}));
+        bool count = false, sub = false, ctx = false;
+        for (auto& m : menus) {
+            if (m["path"] == "Tools/Count") count = m.value("shortcut", std::string()) == "%#k" && m.value("validate", false) && m["priority"] == 10;
+            if (m["path"] == "Tools/Sub/Make Cube") sub = true;
+            if (m["path"] == "CONTEXT/Light/Dim") ctx = m.value("command", false);
+        }
+        CHECK(count && sub && ctx);
+        auto invoke = [&](const std::string& path, uint32_t context = 0) {
+            Json c = Json::object({{"cmd", "menuInvoke"}, {"path", path}});
+            if (context) c["context"] = context;
+            return call(c).value("ok", false);
+        };
+        CHECK(invoke("Tools/Count") && invoke("Tools/Count %#k"));
+        CHECK(!call(Json::object({{"cmd", "menuValidate"}, {"path", "Tools/Count"}})).value("ok", true));
+        CHECK(!invoke("Tools/Count"));                       // disabled by the validate function
+        CHECK(logHas("menu count=2") == 1 && logHas("menu count=3") == 0);
+        CHECK(invoke("Tools/Sub/Make Cube") && scene.FindByName("MenuCube"));
+        GameObject* lamp = scene.Create("Lamp");
+        Component* light = lamp->AddComponent("Light");
+        CHECK(invoke("CONTEXT/Light/Dim", light->id) && logHas("ctx light=True") == 1);
+        CHECK(!invoke("Tools/Missing"));
+
+        // Windows: opened by a menu, drawn (headless GUI returns the values passed in), kept across a code reload.
+        CHECK(invoke("Tools/Open Window"));
+        Json tick = call(Json::object({{"cmd", "editorTick"}, {"selectionChanged", true}}));
+        CHECK(tick["windows"].size() == 1 && tick["windows"][0]["title"] == "My Win" && tick["windows"][0].value("focus", false));
+        int wid = tick["windows"][0]["id"];
+        for (int i = 0; i < 3; ++i) call(Json::object({{"cmd", "windowGUI"}, {"id", wid}, {"rect", Json::array({10, 20, 300, 200})}, {"focused", true}}));
+        call(Json::object({{"cmd", "executeMethod"}, {"method", "MyWindow.Report"}}));
+        CHECK(logHas("window state 41/hi/My Win/gui=3") == 1);
+        Json state = call(Json::object({{"cmd", "windowState"}}));
+        CHECK(state["windows"].size() == 1 && state["windows"][0]["type"] == "MyWindow" && state["windows"][0]["fields"]["counter"] == 41);
+        WriteTextFile(assets / "Scripts" / "UsesCore.cs", "using PrismEngine;\npublic class UsesCore : MonoBehaviour { public int v = Game.Bonus.Value + 2; }\n");
+        CHECK(engine.RebuildScripts());
+        CHECK(logHas("window disabled") == 1 && logHas("window enabled") == 2);
+        call(Json::object({{"cmd", "executeMethod"}, {"method", "MyWindow.Report"}}));
+        CHECK(logHas("window state 41/hi/My Win/gui=0") == 1);   // fields restored, statics reset by the reload
+        tick = call(Json::object({{"cmd", "editorTick"}}));
+        CHECK(tick["windows"].size() == 1);
+        call(Json::object({{"cmd", "windowClose"}, {"id", tick["windows"][0]["id"]}}));
+        CHECK(call(Json::object({{"cmd", "editorTick"}}))["windows"].empty());
+
+        // --execute-method entry points.
+        CHECK(call(Json::object({{"cmd", "executeMethod"}, {"method", "ToolsMenu.Batch"}})).value("ok", false));
+        call(Json::object({{"cmd", "editorTick"}}));
+        CHECK(logHas("batch ran") == 1 && logHas("delayed ran") == 1);
+        Json bad = call(Json::object({{"cmd", "executeMethod"}, {"method", "ToolsMenu.Throws"}}));
+        CHECK(!bad.value("ok", true) && bad.value("error", std::string()).find("boom") != std::string::npos);
+        CHECK(!call(Json::object({{"cmd", "executeMethod"}, {"method", "Nope.Missing"}})).value("ok", true));
+    }
+
     // ---- script templates (FR-SCR-08): every built-in template compiles; project templates are picked up -------
     WriteTextFile(assets / "ScriptTemplates" / "80-Health Component-NewHealth.cs.txt",
                   "using PrismEngine;\n#NOTRIM#\npublic class #SCRIPTNAME# : MonoBehaviour { public int hp = 100; }\n");

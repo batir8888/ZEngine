@@ -56,9 +56,9 @@ Json ScriptSystem::Call(const Json& command) {
     std::string in = command.dump();
     std::string buf(16 * 1024, '\0');
     int n = runtime_.Api().Call(in.c_str(), buf.data(), (int)buf.size());
-    if (n >= (int)buf.size()) {   // the commands are idempotent: ask again with room for the reply
+    if (n >= (int)buf.size()) {   // fetch the same reply again with room for it
         buf.assign((size_t)n + 1, '\0');
-        n = runtime_.Api().Call(in.c_str(), buf.data(), (int)buf.size());
+        n = runtime_.Api().Call("{\"cmd\":\"fetch\"}", buf.data(), (int)buf.size());
     }
     buf.resize((size_t)std::clamp(n, 0, (int)buf.size()));
     Json j = Json::parse(buf, nullptr, false);
@@ -257,6 +257,7 @@ bool ScriptSystem::LoadAssembly(const fs::path& dll, bool initialize) {
     RefreshTypes();
     Log::Info("Loaded script assembly '{}': {} behaviour type(s){}", p, types_.size(), ok ? "" : " (FAILED)");
     assemblyLoaded_ = ok != 0;
+    ++codeGeneration_;
     if (ok) Lifecycle("codeLoaded");
     if (ok && editor_) Call(Json::object({{"cmd", "editorInit"}}));   // [InitializeOnLoad] / [InitializeOnLoadMethod]
     if (ok && initialize) Lifecycle("codeInitializing");
@@ -269,6 +270,7 @@ void ScriptSystem::UnloadAssembly() {
     if (editScene_ && !editInstances_.empty()) StopEditMode(*editScene_);
     if (assemblyLoaded_) Lifecycle("codeUnloading");
     assemblyLoaded_ = false;
+    ++codeGeneration_;
     runtime_.Api().UnloadScripts();
     types_.clear();
     descriptors_.clear();
