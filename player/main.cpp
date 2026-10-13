@@ -106,7 +106,8 @@ int wmain(int argc, wchar_t** argv) {
     if (!engine.Initialize(cfg)) return 1;
     if (window.Handle()) window.SetTitle(engine.Settings().productName);
 
-    std::string scenePath = args.scene.empty() ? engine.Settings().startScene : args.scene;
+    std::vector<std::string> buildScenes = engine.Settings().ScenesInBuild();
+    std::string scenePath = !args.scene.empty() ? args.scene : !buildScenes.empty() ? buildScenes.front() : engine.Settings().startScene;
     if (!engine.OpenScene(scenePath)) {
         Log::Warn("Start scene '{}' not found; showing an empty scene", scenePath);
         engine.NewScene();

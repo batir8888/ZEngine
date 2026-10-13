@@ -599,6 +599,19 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     }
     if (s == "audio.setMasterVolume") { e.Audio().SetMasterVolume(f); return 1; }
     if (s == "audio.getMasterVolume") return num(e.Audio().MasterVolume());
+    if (s == "scene.count") return num((float)e.Settings().ScenesInBuild().size());
+    if (s == "scene.pathByIndex") {
+        auto scenes = e.Settings().ScenesInBuild();
+        int i = std::atoi(k.c_str());
+        return i >= 0 && i < (int)scenes.size() ? str(scenes[(size_t)i]) : 0;
+    }
+    if (s == "scene.indexOfPath") {
+        auto scenes = e.Settings().ScenesInBuild();
+        for (size_t i = 0; i < scenes.size(); ++i) if (scenes[i] == k) return num((float)i);
+        return num(-1);
+    }
+    if (s == "scene.activePath") return str(e.GetScene().path);
+    if (s == "scene.activeName") return str(e.GetScene().name);
     if (s == "app.isPlaying") return num(e.State() != PlayState::Edit ? 1.0f : 0.0f);
     if (s == "app.isEditor") return num(e.IsEditor() ? 1.0f : 0.0f);
     if (s == "app.dataPath") return str(Narrow(e.ProjectRoot().wstring()) + "/Assets");

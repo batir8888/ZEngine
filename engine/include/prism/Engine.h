@@ -26,6 +26,12 @@ struct ProjectSettings {
     // Enter Play Mode: reload the script assemblies (collectible AssemblyLoadContext) so static fields start fresh.
     // CoreCLR has no AppDomains; the reload costs a few milliseconds. Off = statics keep values between sessions.
     bool reloadScriptsOnPlay = true;
+    // Build Settings: scenes of the game in build-index order (disabled ones are left out); empty = startScene only.
+    struct BuildScene { std::string path; bool enabled = true; };
+    std::vector<BuildScene> buildScenes;
+    bool developmentBuild = false;
+    std::string buildOutput;            // last output folder (project-relative or absolute)
+    std::vector<std::string> ScenesInBuild() const;
     // Audio: the project's mixer asset (groups, effects, snapshots) and how many voices are audible at once.
     std::string audioMixer;
     int maxRealVoices = 32;

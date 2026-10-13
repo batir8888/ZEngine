@@ -104,6 +104,8 @@ namespace PrismEngine
                     if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.intParameter);
                     return n > 0 ? "{\"ok\":true}" : "{\"ok\":false}";
                 }
+                case "buildCallback":
+                    return Build.BuildHooks.Run(root.GetProperty("phase").GetString() ?? "", root.GetProperty("report"));
                 case "inputUpdate":
                     InputSystem.InputSystem.Update();
                     return "{}";
