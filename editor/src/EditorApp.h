@@ -413,6 +413,10 @@ private:
     void DrawColliderShapes(GameObject& go, const Color& c);
     void DrawPhysicsDebug();
     void DrawPhysicsDebugger();
+    // Frame debugger (FrameDebugger.cpp).
+    bool showFrameDebugger_ = false, frameDebugEnabled_ = false;
+    int frameDebugSelected_ = -1;   // last event drawn (-1 = whole frame)
+    void DrawFrameDebugger();
     SnapSettings snap_;
     bool snapMenuRequest_ = false;
     // Custom tools ([EditorTool] classes).
