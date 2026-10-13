@@ -200,6 +200,9 @@ struct ManagedApi {
     // Test runner: JSON command in, JSON reply out (returns the reply length; re-read with {"cmd":"fetch"} if it
     // did not fit). Commands: list, start, step, cancel, report.
     int (*TestCommand)(const char* json, char* reply, int replyCap);
+
+    // Generic JSON commands (typeInfo, runtimeInit, editorInit); returns the reply length.
+    int (*Call)(const char* json, char* reply, int replyCap);
 };
 
 }  // namespace prism

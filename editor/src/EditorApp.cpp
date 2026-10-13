@@ -437,6 +437,7 @@ void EditorApp::MainLoop() {
             {
                 PRISM_PROFILE("Engine.Tick");
                 engine.Tick(deltaTime_);
+                if (engine.State() == PlayState::Edit) engine.EditorUpdate(deltaTime_);   // [ExecuteAlways]
             }
             if (engine.quitRequested) {
                 engine.quitRequested = false;
@@ -1575,6 +1576,28 @@ void EditorApp::DrawProjectSettings() {
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Reload script assemblies when entering Play mode, so static fields start fresh.\n"
                               "Turn off for faster entering of Play mode (statics then keep their values between sessions).");
+    }
+    if (ImGui::CollapsingHeader("Script Execution Order")) {
+        ImGui::TextDisabled("Lower values run first. Unset classes use [DefaultExecutionOrder] (or 0).");
+        for (const std::string& type : e.Scripts().ScriptTypes()) {
+            ImGui::PushID(type.c_str());
+            auto it = s.executionOrder.find(type);
+            bool custom = it != s.executionOrder.end();
+            int order = custom ? it->second : e.Scripts().DefaultExecutionOrder(type);
+            if (ImGui::Checkbox("##set", &custom)) {
+                if (custom) s.executionOrder[type] = order;
+                else s.executionOrder.erase(type);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Override the order of this class");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!custom);
+            ImGui::SetNextItemWidth(90);
+            if (ImGui::InputInt("##order", &order, 10, 100) && custom) s.executionOrder[type] = order;
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextUnformatted(type.c_str());
+            ImGui::PopID();
+        }
     }
     if (ImGui::CollapsingHeader("Physics & Time", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::DragFloat3("Gravity", &s.gravity.x, 0.05f);

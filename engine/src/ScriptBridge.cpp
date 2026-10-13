@@ -570,6 +570,8 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     if (s == "audio.getGroupVolume") return num(e.Audio().GroupVolume(k));
     if (s == "audio.setMasterVolume") { e.Audio().SetMasterVolume(f); return 1; }
     if (s == "audio.getMasterVolume") return num(e.Audio().MasterVolume());
+    if (s == "app.isPlaying") return num(e.State() != PlayState::Edit ? 1.0f : 0.0f);
+    if (s == "app.isEditor") return num(e.IsEditor() ? 1.0f : 0.0f);
     if (s == "app.dataPath") return str(Narrow(e.ProjectRoot().wstring()) + "/Assets");
     if (s == "app.persistentDataPath") return str(Narrow(e.PersistentDataPath().generic_wstring()));
     if (s == "app.productName") return str(e.Settings().productName);

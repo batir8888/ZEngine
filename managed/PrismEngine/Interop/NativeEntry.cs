@@ -37,6 +37,7 @@ namespace PrismEngine.Interop
                 m->InvokeEvent = &InvokeEvent;
                 m->CompileProject = &CompileProject;
                 m->TestCommand = &TestCommand;
+                m->Call = &Call;
                 return 1;
             }
             catch (Exception)
@@ -92,6 +93,15 @@ namespace PrismEngine.Interop
         {
             try { ScriptHost.Unload(); }
             catch (Exception e) { Report(e); }
+        }
+
+        // Generic host commands (see Scripting/Lifecycle.cs). Same reply protocol as TestCommand (no "fetch": replies are small
+        // or idempotent).
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int Call(byte* json, byte* buf, int cap)
+        {
+            try { return Native.WriteUtf8(Lifecycle.Call(Native.FromUtf8(json)), buf, cap); }
+            catch (Exception e) { Report(e); return Native.WriteUtf8("{\"error\":\"call failed\"}", buf, cap); }
         }
 
         // Test runner commands (see Testing/TestRunner.cs). Returns the UTF-8 length of the reply; when it does not fit,

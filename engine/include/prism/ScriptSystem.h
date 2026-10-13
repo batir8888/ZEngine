@@ -43,6 +43,16 @@ public:
     // its serialized fields. Returns false (old code untouched) when compilation fails.
     bool HotReload(Scene& scene, const fs::path& projectRoot, const fs::path& outDll, const std::vector<std::string>& defines,
                    std::string& diagnostics);
+    // ---- edit mode ([ExecuteAlways]) and ordering ------------------------------------------------------
+    void EditUpdate(Scene& scene);       // create/enable/update edit-mode instances of [ExecuteAlways] scripts
+    void StopEditMode(Scene& scene);     // OnDisable/OnDestroy for every edit-mode instance
+    bool ExecutesAlways(const std::string& type) const;
+    int ExecutionOrder(const std::string& type) const;   // override, else [DefaultExecutionOrder], else 0
+    int DefaultExecutionOrder(const std::string& type) const;
+    void SetExecutionOrder(const std::map<std::string, int>& overrides) { orderOverrides_ = overrides; }
+    void SetEditor(bool editor) { editor_ = editor; }
+    Json Call(const Json& command);      // ManagedApi::Call
+
     // Test runner command (see ManagedApi::TestCommand); null JSON when unavailable.
     Json TestCommand(const Json& command);
     // Compilation without loading, e.g. for a player build: platform "Editor" or "WindowsStandalone64".
@@ -90,6 +100,14 @@ private:
     std::vector<std::string> types_;
     std::unordered_map<std::string, std::vector<ScriptFieldInfo>> descriptors_;
     std::unordered_set<std::string> warnedMissing_;
+    struct TypeInfo { int order = 0; bool executeAlways = false; };
+    std::unordered_map<std::string, TypeInfo> typeInfo_;
+    std::map<std::string, int> orderOverrides_;
+    std::unordered_map<ObjectId, intptr_t> editInstances_;   // component -> handle of edit-mode instances
+    Scene* editScene_ = nullptr;
+    bool editor_ = false;
+    bool afterSceneLoadPending_ = false;
+    void RunRuntimeInit(int loadType);
 };
 
 }  // namespace prism

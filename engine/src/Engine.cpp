@@ -20,6 +20,7 @@ Json ProjectSettings::ToJson() const {
     j["scriptSolution"] = scriptSolution;
     j["scriptingDefines"] = scriptingDefines;
     j["reloadScriptsOnPlay"] = reloadScriptsOnPlay;
+    if (!executionOrder.empty()) j["executionOrder"] = executionOrder;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["fixedTimestep"] = fixedTimestep;
     Json names = Json::object();
@@ -59,6 +60,8 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     if (s.scriptSolution != "sln" && s.scriptSolution != "slnx") s.scriptSolution = "auto";
     s.scriptingDefines = j.value("scriptingDefines", s.scriptingDefines);
     s.reloadScriptsOnPlay = j.value("reloadScriptsOnPlay", s.reloadScriptsOnPlay);
+    if (j.contains("executionOrder") && j["executionOrder"].is_object())
+        for (auto& [k, v] : j["executionOrder"].items()) if (v.is_number_integer()) s.executionOrder[k] = v.get<int>();
     if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
         s.gravity = {j["gravity"][0].get<float>(), j["gravity"][1].get<float>(), j["gravity"][2].get<float>()};
     s.fixedTimestep = std::clamp(j.value("fixedTimestep", s.fixedTimestep), 0.001f, 0.1f);
@@ -116,6 +119,8 @@ bool Engine::Initialize(const Config& cfg) {
 
     if (!cfg.managedDir.empty()) {
         g_nativeApi = MakeNativeApi();
+        scripts_.SetEditor(cfg.compileScripts);
+        scripts_.SetExecutionOrder(settings_.executionOrder);
         if (!scripts_.Initialize(cfg.managedDir, g_nativeApi)) {
             Log::Error("Scripting is unavailable (managed runtime failed to start)");
         } else if (cfg.compileScripts) {
@@ -194,6 +199,7 @@ bool Engine::OpenScene(const std::string& rel) {
         Log::Error("Scene '{}' is not valid JSON", rel);
         return false;
     }
+    if (state_ == PlayState::Edit && scripts_.Ready()) scripts_.StopEditMode(scene_);   // OnDisable/OnDestroy before the scene goes
     if (!SceneSerializer::Load(scene_, doc)) {
         Log::Error("Scene '{}' has an unsupported format", rel);
         return false;
@@ -221,6 +227,7 @@ bool Engine::SaveScene(const std::string& relIn) {
 }
 
 void Engine::BuildDefaultScene() {
+    if (state_ == PlayState::Edit && scripts_.Ready()) scripts_.StopEditMode(scene_);
     scene_.Clear();
     scene_.name = "Main";
 
@@ -341,8 +348,19 @@ bool Engine::HotReloadScripts() {
 }
 
 // ------------------------------ play mode ----------------------------------
+void Engine::EditorUpdate(float realDt) {
+    if (state_ != PlayState::Edit || !scripts_.Ready()) return;
+    deltaTime = std::min(realDt, 0.1f);
+    time += deltaTime;
+    scripts_.SetExecutionOrder(settings_.executionOrder);
+    scripts_.EditUpdate(scene_);
+    scene_.FlushDestroyed();
+}
+
 bool Engine::EnterPlay() {
     if (state_ != PlayState::Edit) return false;
+    scripts_.StopEditMode(scene_);   // [ExecuteAlways] edit instances end before the snapshot / Play instances
+    scripts_.SetExecutionOrder(settings_.executionOrder);
     if (scripts_.Ready() && ScriptSourcesChanged()) RebuildScripts();
     else if (scripts_.Ready() && scriptsOk_ && settings_.reloadScriptsOnPlay && fs::exists(ScriptAssemblyPath()))
         scripts_.LoadAssembly(ScriptAssemblyPath());   // fresh static state for every Play session

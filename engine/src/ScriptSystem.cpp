@@ -40,6 +40,107 @@ void ScriptSystem::RefreshTypes() {
     if (j.is_array())
         for (auto& e : j) if (e.is_string()) types_.push_back(e.get<std::string>());
     std::sort(types_.begin(), types_.end());
+    typeInfo_.clear();
+    Json info = Call(Json::object({{"cmd", "typeInfo"}}));
+    if (info.is_array())
+        for (auto& t : info) typeInfo_[t.value("name", std::string())] = {t.value("order", 0), t.value("executeAlways", false)};
+}
+
+Json ScriptSystem::Call(const Json& command) {
+    if (!Ready() || !runtime_.Api().Call) return Json();
+    std::string in = command.dump();
+    std::string buf(16 * 1024, '\0');
+    int n = runtime_.Api().Call(in.c_str(), buf.data(), (int)buf.size());
+    if (n >= (int)buf.size()) {   // the commands are idempotent: ask again with room for the reply
+        buf.assign((size_t)n + 1, '\0');
+        n = runtime_.Api().Call(in.c_str(), buf.data(), (int)buf.size());
+    }
+    buf.resize((size_t)std::clamp(n, 0, (int)buf.size()));
+    Json j = Json::parse(buf, nullptr, false);
+    return j.is_discarded() ? Json() : j;
+}
+
+bool ScriptSystem::ExecutesAlways(const std::string& type) const {
+    auto it = typeInfo_.find(type);
+    return it != typeInfo_.end() && it->second.executeAlways;
+}
+
+int ScriptSystem::DefaultExecutionOrder(const std::string& type) const {
+    auto it = typeInfo_.find(type);
+    return it != typeInfo_.end() ? it->second.order : 0;
+}
+
+int ScriptSystem::ExecutionOrder(const std::string& type) const {
+    auto o = orderOverrides_.find(type);
+    return o != orderOverrides_.end() ? o->second : DefaultExecutionOrder(type);
+}
+
+void ScriptSystem::RunRuntimeInit(int loadType) { Call(Json::object({{"cmd", "runtimeInit"}, {"loadType", loadType}})); }
+
+// ------------------------------ edit mode ([ExecuteAlways]) --------------------------------
+void ScriptSystem::EditUpdate(Scene& scene) {
+    if (playing_ || !Ready()) return;
+    editScene_ = &scene;
+    // Instances whose component vanished (deleted object, scene change) or whose class no longer runs in edit mode.
+    for (auto it = editInstances_.begin(); it != editInstances_.end();) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(it->first));
+        if (sc && sc->managedHandle == it->second && ExecutesAlways(sc->scriptType)) { ++it; continue; }
+        if (sc && sc->managedHandle == it->second) DestroyInstance(*sc);
+        else {
+            runtime_.Api().Invoke(it->second, (int)ScriptMessage::OnDisable);
+            runtime_.Api().Invoke(it->second, (int)ScriptMessage::OnDestroy);
+            runtime_.Api().DestroyScript(it->second);
+        }
+        it = editInstances_.erase(it);
+    }
+    std::vector<ObjectId> ids;
+    for (ObjectId id : CollectScripts(scene)) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (sc && ExecutesAlways(sc->scriptType)) ids.push_back(id);
+    }
+    if (ids.empty()) return;
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc->created && !sc->failed && sc->enabled && sc->gameObject->ActiveInHierarchy()) {
+            CreateInstance(scene, *sc);
+            if (sc->created) editInstances_[id] = sc->managedHandle;
+        }
+    }
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (!sc->created) continue;
+        if (!sc->awoken) { sc->awoken = true; Send(*sc, ScriptMessage::Awake); }
+        bool active = sc->enabled && sc->gameObject->ActiveInHierarchy();
+        if (active && !sc->enabledCalled) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
+        else if (!active && sc->enabledCalled) { sc->enabledCalled = false; Send(*sc, ScriptMessage::OnDisable); }
+    }
+    for (ObjectId id : ids) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (sc && sc->created && !sc->started && sc->enabledCalled) { sc->started = true; Send(*sc, ScriptMessage::Start); }
+    }
+    for (ObjectId id : ids)
+        if (auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id)); sc && sc->created && sc->started && sc->enabledCalled)
+            Send(*sc, ScriptMessage::Update);
+    for (ObjectId id : ids)
+        if (auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id)); sc && sc->created && sc->started && sc->enabledCalled)
+            Send(*sc, ScriptMessage::LateUpdate);
+}
+
+void ScriptSystem::StopEditMode(Scene& scene) {
+    for (auto& [id, handle] : editInstances_) {
+        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
+        if (sc && sc->managedHandle == handle) DestroyInstance(*sc);
+        else if (Ready()) {
+            runtime_.Api().Invoke(handle, (int)ScriptMessage::OnDisable);
+            runtime_.Api().Invoke(handle, (int)ScriptMessage::OnDestroy);
+            runtime_.Api().DestroyScript(handle);
+        }
+    }
+    editInstances_.clear();
+    // Components that failed to create in edit mode get another chance (e.g. after a recompile).
+    for (GameObject* go : scene.Objects())
+        for (auto& c : go->Components())
+            if (auto* sc = dynamic_cast<ScriptComponent*>(c.get()); sc && !sc->managedHandle) sc->failed = false;
 }
 
 bool ScriptSystem::CompileProject(const fs::path& projectRoot, const fs::path& outDir, const std::string& platform,
@@ -124,15 +225,18 @@ Json ScriptSystem::TestCommand(const Json& command) {
 
 bool ScriptSystem::LoadAssembly(const fs::path& dll) {
     if (!Ready()) return false;
+    if (editScene_ && !editInstances_.empty()) StopEditMode(*editScene_);   // edit instances belong to the old code
     std::string p = Narrow(dll.wstring());
     int ok = runtime_.Api().LoadScripts(p.c_str());
     RefreshTypes();
     Log::Info("Loaded script assembly '{}': {} behaviour type(s){}", p, types_.size(), ok ? "" : " (FAILED)");
+    if (ok && editor_) Call(Json::object({{"cmd", "editorInit"}}));   // [InitializeOnLoad] / [InitializeOnLoadMethod]
     return ok != 0;
 }
 
 void ScriptSystem::UnloadAssembly() {
     if (!Ready()) return;
+    if (editScene_ && !editInstances_.empty()) StopEditMode(*editScene_);
     runtime_.Api().UnloadScripts();
     types_.clear();
     descriptors_.clear();
@@ -181,11 +285,16 @@ const std::vector<ScriptFieldInfo>& ScriptSystem::Describe(const std::string& ty
 }
 
 // ------------------------------ lifecycle ----------------------------------
+// Script components in execution order (Script Execution Order / [DefaultExecutionOrder]), then scene order.
 std::vector<ObjectId> ScriptSystem::CollectScripts(Scene& scene) const {
-    std::vector<ObjectId> ids;
+    std::vector<std::pair<int, ObjectId>> ordered;
     for (GameObject* go : scene.Objects())
         for (auto& c : go->Components())
-            if (c->id && dynamic_cast<ScriptComponent*>(c.get())) ids.push_back(c->id);
+            if (auto* sc = dynamic_cast<ScriptComponent*>(c.get()); sc && c->id) ordered.emplace_back(ExecutionOrder(sc->scriptType), c->id);
+    std::stable_sort(ordered.begin(), ordered.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    std::vector<ObjectId> ids;
+    ids.reserve(ordered.size());
+    for (auto& [order, id] : ordered) ids.push_back(id);
     return ids;
 }
 
@@ -232,6 +341,9 @@ void ScriptSystem::BeginPlay(Scene& scene) {
             sc->managedHandle = 0;
         }
     }
+    // [RuntimeInitializeOnLoadMethod]: everything but AfterSceneLoad runs before the scene's objects wake up.
+    for (int loadType : {4, 2, 3, 1}) RunRuntimeInit(loadType);
+    afterSceneLoadPending_ = true;
     Prepare(scene);
 }
 
@@ -261,6 +373,10 @@ void ScriptSystem::Prepare(Scene& scene) {
         bool active = sc->enabled && sc->gameObject->ActiveInHierarchy();
         if (active && !sc->enabledCalled) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
         else if (!active && sc->enabledCalled) { sc->enabledCalled = false; Send(*sc, ScriptMessage::OnDisable); }
+    }
+    if (afterSceneLoadPending_) {   // AfterSceneLoad: after Awake/OnEnable of the first scene, before Start
+        afterSceneLoadPending_ = false;
+        RunRuntimeInit(0);
     }
     // Pass 2: Start.
     for (ObjectId id : ids) {

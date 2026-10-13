@@ -269,6 +269,84 @@ public class Thrower : MonoBehaviour {
     CHECK(logWithStack);
     CHECK(exception);
 
+    // ---- lifecycle: execution order, start-up hooks, edit mode (FR-SCR-06, FR-SCR-10) -------------------
+    fs::remove(assets / "Scripts" / "Thrower.cs");
+    WriteTextFile(assets / "Scripts" / "Lifecycle.cs", R"(using PrismEngine;
+public static class Trace {
+    public static string text = "";
+    public static void Add(string s) { text += s + ";"; }
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)] static void Sub() { text = ""; Add("sub"); }
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)] static void Before() => Add("before");
+    [RuntimeInitializeOnLoadMethod] static void After() => Add("after");
+    [InitializeOnLoadMethod] static void EditorLoad() => Debug.Log("editor init ran, isEditor=" + Application.isEditor);
+}
+[DefaultExecutionOrder(10)] public class Late : MonoBehaviour {
+    public string seen;
+    void Awake() => Trace.Add("lateAwake");
+    void Start() { Trace.Add("lateStart"); seen = Trace.text; }
+}
+[DefaultExecutionOrder(-10)] public class Early : MonoBehaviour { void Awake() => Trace.Add("earlyAwake"); }
+[ExecuteAlways] public class Spin : MonoBehaviour {
+    public int updates, enables;
+    public bool playing;
+    void OnEnable() => enables++;
+    void Update() { updates++; playing = Application.isPlaying; }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    bool editorInit = false;
+    for (const LogEntry& e : Log::Snapshot())
+        if (e.message.rfind("editor init ran, isEditor=True", 0) == 0) editorInit = true;
+    CHECK(editorInit);
+    CHECK(engine.Scripts().ExecutionOrder("Late") == 10 && engine.Scripts().ExecutesAlways("Spin"));
+    scene.Clear();
+    auto addScript = [&](const char* object, const char* type) {
+        GameObject* g = scene.Create(object);
+        auto* c = static_cast<ScriptComponent*>(g->AddComponent("Script"));
+        c->scriptType = type;
+        return c;
+    };
+    addScript("A", "Late");   // first in the scene, but runs after Early
+    addScript("B", "Early");
+    ScriptComponent* spin = addScript("C", "Spin");
+    auto lateSeen = [&]() {
+        CHECK(engine.EnterPlay());
+        engine.Tick(1.0f / 60.0f);
+        std::string seen;
+        for (auto& c : scene.FindByName("A")->Components())
+            if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) seen = engine.Scripts().LiveFields(*s).value("seen", std::string());
+        engine.ExitPlay();
+        return seen;
+    };
+    std::string seen = lateSeen();
+    std::printf("startup order: %s\n", seen.c_str());
+    CHECK(seen == "sub;before;earlyAwake;lateAwake;after;lateStart;");
+    engine.MutableSettings().executionOrder["Late"] = -100;   // Project Settings override
+    seen = lateSeen();
+    CHECK(seen == "sub;before;lateAwake;earlyAwake;after;lateStart;");
+    engine.MutableSettings().executionOrder.clear();
+
+    // [ExecuteAlways]: runs in Edit mode, stops for Play (Play has its own instance) and resumes afterwards.
+    spin = nullptr;
+    for (auto& c : scene.FindByName("C")->Components()) if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) spin = s;
+    for (int i = 0; i < 3; ++i) engine.EditorUpdate(1.0f / 60.0f);
+    Json live = engine.Scripts().LiveFields(*spin);
+    CHECK(live.value("updates", 0) == 3 && live.value("enables", 0) == 1 && live.value("playing", true) == false);
+    CHECK(engine.EnterPlay());
+    engine.Tick(1.0f / 60.0f);
+    for (auto& c : scene.FindByName("C")->Components()) if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) spin = s;
+    live = engine.Scripts().LiveFields(*spin);
+    CHECK(live.value("updates", 0) == 1 && live.value("playing", false) == true);   // fresh Play instance
+    engine.ExitPlay();
+    for (auto& c : scene.FindByName("C")->Components()) if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) spin = s;
+    engine.EditorUpdate(1.0f / 60.0f);
+    CHECK(engine.Scripts().LiveFields(*spin).value("updates", 0) == 1);   // new edit instance after Play
+    // Non-[ExecuteAlways] scripts never run in Edit mode.
+    for (auto& c : scene.FindByName("A")->Components())
+        if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) CHECK(s->managedHandle == 0);
+    scene.Clear();
+    engine.EditorUpdate(1.0f / 60.0f);   // the vanished component's instance is cleaned up
+
     engine.Shutdown();
     if (g_failures == 0) std::printf("ALL OK\n");
     else std::printf("%d FAILURE(S)\n", g_failures);
