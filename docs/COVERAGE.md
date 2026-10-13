@@ -207,7 +207,8 @@
 | FR-DIA-03…06 | ✗ | GPU‑профайлер, аудит |
 | FR-COL-01 | ◐ | Единый поиск (Ctrl+K): команды и меню, объекты сцены, ассеты, разделы настроек; фильтры `>`/`m:`, `h:`, `p:`, `s:`, `t:Тип`, `tag:Имя`, нечёткое сопоставление. Пакетов и документации нет |
 | FR-COL-03 | ◐ | Детерминированный текстовый JSON; интеллектуального слияния нет |
-| FR-COL-02, 04, 05 | ✗ | |
+| FR-COL-02 | ◐ | Интерфейс провайдеров VCS (`prism/Vcs.h`, `Vcs::Register`), встроенный Git: статус файлов (значки в Project, строка в Inspector), окно Version Control (изменения, diff, коммит выбранного, откат с подтверждением, Pull/Push, история проекта/ассета, вывод), блокировки через Git LFS, создание репозитория с .gitignore/.gitattributes; операции над ассетом включают его .meta; сериализация всегда текстовая, метафайлы видимые. Нет чекаута (Perforce) и других встроенных провайдеров |
+| FR-COL-04, 05 | ✗ | |
 | FR-EXT-01 | ✓ | Пространство `PrismEditor`: `EditorWindow` (докинг, сохранение полей между перезагрузками кода и запусками), `[CustomEditor]`/`Editor`, `PropertyDrawer`, `[MenuItem]` и `[Shortcut]` (в менеджере горячих клавиш), оверлеи `[Overlay]`, инструменты `EditorTool`, `Handles`/гизмо, импортёры `ScriptedImporter` и `AssetPostprocessor`, страницы настроек `[SettingsProvider]` (Project Settings и Preferences), `Selection`, `Undo`, `EditorApplication`, `EditorUtility`, `AssetDatabase`, `Progress` |
 | FR-EXT-02 | ◐ | Хуки сборки, тестовый фреймворк; поиска, пакетов и модулей профайлера нет |
 | FR-EXT-03 | ✓ | `SerializedObject`/`SerializedProperty`: пути, итерация, массивы, вложенные структуры, перечисления, ссылки; мультиредактирование (`[CanEditMultipleObjects]`, `hasMultipleDifferentValues`); изменения проходят через undo и переопределения префабов |

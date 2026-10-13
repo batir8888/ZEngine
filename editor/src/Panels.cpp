@@ -1250,6 +1250,7 @@ void EditorApp::DrawAssetInspector() {
     ImGui::TextUnformatted(fs::path(rec->path).filename().string().c_str());
     ImGui::TextDisabled("%s — %s", AssetTypeName(rec->type), rec->path.c_str());
     ImGui::TextDisabled("GUID %s", rec->guid.ToString().c_str());
+    DrawVcsAssetInfo(rec->path);
     ImGui::Separator();
 
     std::string ref = rec->guid.ToString();
@@ -1870,6 +1871,8 @@ void EditorApp::DrawProject() {
                 dl->AddText(ImVec2((ic0.x + ic1.x - ts2.x) * 0.5f, (ic0.y + ic1.y - ts2.y) * 0.5f), colr, g);
             }
         }
+
+        DrawVcsBadge(dl, r->path, ImVec2(ic1.x + 4, ic1.y + 4));
 
         // Label (inline rename).
         std::string label = r->isFolder ? fs::path(r->path).filename().string() : fs::path(r->path).stem().string();
