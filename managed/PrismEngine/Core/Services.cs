@@ -95,18 +95,55 @@ namespace PrismEngine
     // ------------------------------------------------------------------ Debug
     public static unsafe class Debug
     {
+        // Levels: 0 log, 1 warning, 2 error, 3 exception. Messages carry the script call stack (first line = message).
         static void Write(int level, string msg)
         {
             fixed (byte* p = Native.Utf8(msg)) Native.Api.Log(level, p);
         }
 
-        public static void Log(object? message) => Write(0, message?.ToString() ?? "null");
-        public static void LogWarning(object? message) => Write(1, message?.ToString() ?? "null");
-        public static void LogError(object? message) => Write(2, message?.ToString() ?? "null");
-        public static void LogException(Exception e) => Write(2, e.ToString());
+        static void WriteWithStack(int level, string msg)
+        {
+            string trace = FormatStack(new System.Diagnostics.StackTrace(2, true));
+            Write(level, trace.Length > 0 ? msg + "\n" + trace : msg);
+        }
+
+        // "Type.Method() (at Assets/Scripts/File.cs:12)" per frame; engine-internal frames are left out.
+        internal static string FormatStack(System.Diagnostics.StackTrace st)
+        {
+            var sb = new StringBuilder();
+            foreach (System.Diagnostics.StackFrame f in st.GetFrames())
+            {
+                System.Reflection.MethodBase? m = f.GetMethod();
+                if (m == null) continue;
+                Type? t = m.DeclaringType;
+                if (t != null && t.Assembly == typeof(Debug).Assembly) continue;   // PrismEngine.dll internals
+                if (t != null && (t.Namespace?.StartsWith("System", StringComparison.Ordinal) ?? false)) continue;
+                string typeName = t == null ? "" : (t.FullName ?? t.Name).Replace('+', '.') + ".";
+                sb.Append(typeName).Append(m.Name).Append(" ()");
+                string? file = f.GetFileName();
+                if (!string.IsNullOrEmpty(file)) sb.Append(" (at ").Append(file.Replace('\\', '/')).Append(':').Append(f.GetFileLineNumber()).Append(')');
+                sb.Append('\n');
+            }
+            return sb.ToString().TrimEnd();
+        }
+
+        internal static void ReportException(Exception e)
+        {
+            Exception ex = e is System.Reflection.TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : e;
+            string trace = FormatStack(new System.Diagnostics.StackTrace(ex, true));
+            Write(3, $"{ex.GetType().Name}: {ex.Message}" + (trace.Length > 0 ? "\n" + trace : ""));
+        }
+
+        public static void Log(object? message) => WriteWithStack(0, message?.ToString() ?? "null");
+        public static void LogWarning(object? message) => WriteWithStack(1, message?.ToString() ?? "null");
+        public static void LogError(object? message) => WriteWithStack(2, message?.ToString() ?? "null");
+        public static void LogException(Exception e) => ReportException(e);
+        public static void LogFormat(string format, params object?[] args) => WriteWithStack(0, string.Format(format, args));
+        public static void LogWarningFormat(string format, params object?[] args) => WriteWithStack(1, string.Format(format, args));
+        public static void LogErrorFormat(string format, params object?[] args) => WriteWithStack(2, string.Format(format, args));
         public static void Assert(bool condition, string? message = null)
         {
-            if (!condition) Write(2, "Assertion failed" + (message != null ? ": " + message : ""));
+            if (!condition) WriteWithStack(2, "Assertion failed" + (message != null ? ": " + message : ""));
         }
 
         // Lines are drawn in the editor's Scene and Game views for `duration` seconds (0 = one frame).

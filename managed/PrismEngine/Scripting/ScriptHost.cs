@@ -270,10 +270,7 @@ namespace PrismEngine
             }
             catch (Exception e)
             {
-                Exception ex = e is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : e;
-                string[] names = { "Awake", "OnEnable", "Start", "Update", "LateUpdate", "FixedUpdate", "OnDisable", "OnDestroy" };
-                string where = message >= 0 && message < names.Length ? names[message] : "message";
-                Debug.LogError($"{ex.GetType().Name} in {inst.Target.GetType().Name}.{where}: {ex.Message}\n{ex.StackTrace}");
+                Debug.ReportException(e);
                 return 1;
             }
         }
@@ -307,9 +304,7 @@ namespace PrismEngine
             }
             catch (Exception e)
             {
-                Exception ex = e is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : e;
-                string[] names = { "OnCollisionEnter", "OnCollisionExit", "OnTriggerEnter", "OnTriggerExit" };
-                Debug.LogError($"{ex.GetType().Name} in {inst.Target.GetType().Name}.{names[Math.Clamp(kind, 0, 3)]}: {ex.Message}\n{ex.StackTrace}");
+                Debug.ReportException(e);
                 return 1;
             }
         }
@@ -324,7 +319,7 @@ namespace PrismEngine
                 try { alive = co.Step(dt); }
                 catch (Exception e)
                 {
-                    Debug.LogError($"Exception in coroutine of {inst.Target.GetType().Name}: {e.Message}\n{e.StackTrace}");
+                    Debug.ReportException(e);
                     alive = false;
                 }
                 if (!alive) inst.Coroutines.RemoveAt(i);

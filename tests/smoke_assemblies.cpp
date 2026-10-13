@@ -233,6 +233,42 @@ public class Counter : MonoBehaviour {
     std::printf("static at Play start: reload on %d (%.1f ms per session), reload off %d (%.1f ms per session)\n", fresh, enterMs, kept, fastMs);
     CHECK(fresh == 0 && kept > 0);
 
+    // ---- console data: levels and call stacks (FR-PLY-05) ------------------------------------------------
+    WriteTextFile(assets / "Scripts" / "Thrower.cs", R"(using PrismEngine;
+public class Thrower : MonoBehaviour {
+    bool thrown;
+    void Start() {
+        Debug.Log("hello from thrower");
+    }
+    void Update() {
+        if (thrown) return;
+        thrown = true;
+        Explode();
+    }
+    void Explode() { throw new System.InvalidOperationException("boom"); }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    static_cast<ScriptComponent*>(scene.Create("Thrower")->AddComponent("Script"))->scriptType = "Thrower";
+    uint64_t errorsBefore = Log::ErrorCount();
+    CHECK(engine.EnterPlay());
+    for (int i = 0; i < 3; ++i) engine.Tick(1.0f / 60.0f);
+    engine.ExitPlay();
+    CHECK(Log::ErrorCount() == errorsBefore + 1);
+    bool logWithStack = false, exception = false;
+    for (const LogEntry& e : Log::Snapshot()) {
+        if (e.level == LogLevel::Info && e.message.rfind("hello from thrower\n", 0) == 0)
+            logWithStack = e.message.find("Thrower.Start () (at Assets/Scripts/Thrower.cs:5)") != std::string::npos;
+        if (e.level == LogLevel::Exception && e.message.rfind("InvalidOperationException: boom\n", 0) == 0) {
+            exception = e.message.find("Thrower.Explode () (at Assets/Scripts/Thrower.cs:12)") != std::string::npos &&
+                        e.message.find("Thrower.Update () (at Assets/Scripts/Thrower.cs:10)") != std::string::npos &&
+                        e.message.find("ScriptHost") == std::string::npos;   // engine frames are hidden
+            std::printf("exception entry:\n%s\n", e.message.c_str());
+        }
+    }
+    CHECK(logWithStack);
+    CHECK(exception);
+
     engine.Shutdown();
     if (g_failures == 0) std::printf("ALL OK\n");
     else std::printf("%d FAILURE(S)\n", g_failures);

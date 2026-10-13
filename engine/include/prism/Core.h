@@ -45,7 +45,7 @@ struct GuidHash {
 // Logging. Messages are kept in a ring buffer (shown in the editor Console)
 // and mirrored to stdout / the debugger.
 // ---------------------------------------------------------------------------
-enum class LogLevel : int { Info = 0, Warning = 1, Error = 2 };
+enum class LogLevel : int { Info = 0, Warning = 1, Error = 2, Exception = 3 };
 
 struct LogEntry {
     LogLevel level;
@@ -65,6 +65,8 @@ public:
     static uint64_t Version();
     static void Clear();
     static void SetFile(const fs::path& path);
+    // Number of errors and exceptions written since start (not reset by Clear); used for "Error Pause".
+    static uint64_t ErrorCount();
 };
 
 // UTF helpers (Win32 <-> UTF-8).

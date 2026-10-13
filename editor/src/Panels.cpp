@@ -1591,6 +1591,32 @@ void EditorApp::DrawProject() {
 }
 
 // -------------------------------- console ------------------------------------
+// Console: levels, search, collapsed duplicates, call stacks with clickable script locations (FR-PLY-05).
+namespace {
+
+const std::regex& ScriptLocationRe() {
+    // "Assets/X.cs(12,5)" (compiler) or "(at Assets/X.cs:12)" (call stacks).
+    static const std::regex re(R"((Assets/[^\s(:]+\.cs)(?:\((\d+)|:(\d+))?)");
+    return re;
+}
+
+bool FindScriptLocation(const std::string& text, std::string& path, int& line) {
+    std::smatch m;
+    if (!std::regex_search(text, m, ScriptLocationRe())) return false;
+    path = m[1].str();
+    line = m[2].matched ? std::atoi(m[2].str().c_str()) : m[3].matched ? std::atoi(m[3].str().c_str()) : 0;
+    return true;
+}
+
+bool ContainsNoCase(const std::string& hay, const std::string& needleLower) {
+    if (needleLower.empty()) return true;
+    auto it = std::search(hay.begin(), hay.end(), needleLower.begin(), needleLower.end(),
+                          [](char a, char b) { return std::tolower((unsigned char)a) == b; });
+    return it != hay.end();
+}
+
+}  // namespace
+
 void EditorApp::DrawConsole() {
     if (!ImGui::Begin("Console", &showConsole_)) { ImGui::End(); return; }
     uint64_t v = Log::Version();
@@ -1604,46 +1630,128 @@ void EditorApp::DrawConsole() {
         else if (e.level == LogLevel::Warning) ++warns;
         else ++errs;
     }
-    if (ImGui::Button("Clear")) { Log::Clear(); logVersion_ = ~0ull; }
+
+    // ---- toolbar -----------------------------------------------------------------------------------------
+    if (ImGui::Button("Clear")) { Log::Clear(); logVersion_ = ~0ull; selectedLog_ = -1; }
     ImGui::SameLine();
-    ImGui::Checkbox(("Info " + std::to_string(infos) + "##fi").c_str(), &showInfo_);
+    bool prefsChanged = false;
+    prefsChanged |= ImGui::Checkbox("Collapse", &prefs_.consoleCollapse);
+    ImGui::SameLine();
+    prefsChanged |= ImGui::Checkbox("Clear on Play", &prefs_.consoleClearOnPlay);
+    ImGui::SameLine();
+    prefsChanged |= ImGui::Checkbox("Clear on Build", &prefs_.consoleClearOnBuild);
+    ImGui::SameLine();
+    prefsChanged |= ImGui::Checkbox("Error Pause", &prefs_.consoleErrorPause);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pause Play mode when an error or exception is logged");
+    if (prefsChanged) SavePreferences();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 330));
+    InputString("##search", consoleSearch_, 0);
+    if (consoleSearch_.empty() && !ImGui::IsItemActive()) {
+        ImVec2 p = ImGui::GetItemRectMin();
+        ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + 6, p.y + 3), ImGui::GetColorU32(ImGuiCol_TextDisabled), "Search...");
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox(("Log " + std::to_string(infos) + "##fi").c_str(), &showInfo_);
     ImGui::SameLine();
     ImGui::Checkbox(("Warnings " + std::to_string(warns) + "##fw").c_str(), &showWarn_);
     ImGui::SameLine();
     ImGui::Checkbox(("Errors " + std::to_string(errs) + "##fe").c_str(), &showError_);
-    ImGui::SameLine();
-    ImGui::Checkbox("Auto-scroll", &autoScroll_);
     ImGui::Separator();
 
-    ImGui::BeginChild("##log", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
-    static const std::regex pathRe(R"((Assets/[^\s(:]+\.cs)(?:\((\d+))?)");
+    // ---- visible rows (collapsed rows group identical level + message) ------------------------------------
+    std::string needle = consoleSearch_;
+    std::transform(needle.begin(), needle.end(), needle.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    struct Row { size_t index; int count; };
+    std::vector<Row> rows;
+    std::unordered_map<std::string, size_t> groups;
     for (size_t i = 0; i < logCache_.size(); ++i) {
         const LogEntry& e = logCache_[i];
         if (e.level == LogLevel::Info && !showInfo_) continue;
         if (e.level == LogLevel::Warning && !showWarn_) continue;
-        if (e.level == LogLevel::Error && !showError_) continue;
-        ImVec4 col = e.level == LogLevel::Error ? ImVec4(1.0f, 0.42f, 0.40f, 1)
-                     : e.level == LogLevel::Warning ? ImVec4(1.0f, 0.85f, 0.4f, 1) : ImVec4(0.85f, 0.86f, 0.88f, 1);
-        ImGui::PushStyleColor(ImGuiCol_Text, col);
-        std::string line = std::format("[{:7.2f}] {}", e.timestamp, e.message);
-        ImGui::PushID((int)i);
-        if (ImGui::Selectable(line.c_str(), selectedLog_ == (int)i, ImGuiSelectableFlags_AllowDoubleClick)) selectedLog_ = (int)i;
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-            std::smatch m;
-            if (std::regex_search(e.message, m, pathRe)) {
-                int line = m[2].matched ? std::atoi(m[2].str().c_str()) : 0;
-                OpenScript(projectRoot_ / fs::path(Widen(m[1].str())), line);   // compiler errors jump to the line
+        if ((e.level == LogLevel::Error || e.level == LogLevel::Exception) && !showError_) continue;
+        if (!ContainsNoCase(e.message, needle)) continue;
+        if (prefs_.consoleCollapse) {
+            std::string key = std::to_string((int)e.level) + "|" + e.message;
+            auto [it, fresh] = groups.emplace(std::move(key), rows.size());
+            if (!fresh) {
+                rows[it->second].count++;
+                rows[it->second].index = i;   // newest occurrence carries the time stamp
+                continue;
             }
         }
-        if (ImGui::BeginPopupContextItem("##logctx")) {
-            if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText(e.message.c_str());
-            ImGui::EndPopup();
+        rows.push_back({i, 1});
+    }
+
+    float detailH = selectedLog_ >= 0 && selectedLog_ < (int)logCache_.size() ? 130.0f : 0.0f;
+    ImGui::BeginChild("##log", ImVec2(0, detailH > 0 ? -detailH - 6 : 0), false, ImGuiWindowFlags_HorizontalScrollbar);
+    ImGuiListClipper clipper;
+    clipper.Begin((int)rows.size());
+    while (clipper.Step()) {
+        for (int r = clipper.DisplayStart; r < clipper.DisplayEnd; ++r) {
+            const Row& row = rows[(size_t)r];
+            const LogEntry& e = logCache_[row.index];
+            ImVec4 col = e.level == LogLevel::Exception ? ImVec4(1.0f, 0.35f, 0.55f, 1)
+                         : e.level == LogLevel::Error   ? ImVec4(1.0f, 0.42f, 0.40f, 1)
+                         : e.level == LogLevel::Warning ? ImVec4(1.0f, 0.85f, 0.4f, 1)
+                                                        : ImVec4(0.85f, 0.86f, 0.88f, 1);
+            size_t nl = e.message.find('\n');
+            std::string first = nl == std::string::npos ? e.message : e.message.substr(0, nl);
+            std::string label = std::format("[{:7.2f}] {}", e.timestamp, first);
+            ImGui::PushID((int)row.index);
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
+            float badge = row.count > 1 ? ImGui::CalcTextSize(std::to_string(row.count).c_str()).x + 14 : 0;
+            if (ImGui::Selectable(label.c_str(), selectedLog_ == (int)row.index, ImGuiSelectableFlags_AllowDoubleClick,
+                                  ImVec2(ImGui::GetContentRegionAvail().x - badge, 0)))
+                selectedLog_ = (int)row.index;
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                std::string path;
+                int line = 0;
+                if (FindScriptLocation(e.message, path, line)) OpenScript(projectRoot_ / fs::path(Widen(path)), line);
+            }
+            if (ImGui::BeginPopupContextItem("##logctx")) {
+                if (ImGui::MenuItem("Copy")) ImGui::SetClipboardText(e.message.c_str());
+                ImGui::EndPopup();
+            }
+            if (row.count > 1) {
+                ImGui::SameLine();
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                std::string n = std::to_string(row.count);
+                ImVec2 ts = ImGui::CalcTextSize(n.c_str());
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + 1), ImVec2(p.x + ts.x + 10, p.y + ts.y + 1),
+                                                          IM_COL32(90, 95, 110, 255), 8.0f);
+                ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + 5, p.y + 1), IM_COL32(235, 235, 240, 255), n.c_str());
+                ImGui::Dummy(ImVec2(ts.x + 10, ts.y));
+            }
+            ImGui::PopID();
         }
-        ImGui::PopID();
-        ImGui::PopStyleColor();
     }
     if (autoScroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 40) ImGui::SetScrollHereY(1.0f);
     ImGui::EndChild();
+
+    // ---- details: full message and call stack; script locations open the file at the line --------------------
+    if (detailH > 0) {
+        ImGui::BeginChild("##detail", ImVec2(0, detailH), true, ImGuiWindowFlags_HorizontalScrollbar);
+        const LogEntry& e = logCache_[(size_t)selectedLog_];
+        std::stringstream ss(e.message);
+        int n = 0;
+        for (std::string line; std::getline(ss, line); ++n) {
+            std::string path;
+            int ln = 0;
+            ImGui::PushID(n);
+            if (FindScriptLocation(line, path, ln)) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.75f, 1.0f, 1));
+                if (ImGui::Selectable(line.c_str())) OpenScript(projectRoot_ / fs::path(Widen(path)), ln);
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open %s:%d", path.c_str(), ln);
+            } else {
+                ImGui::TextUnformatted(line.c_str());
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
     ImGui::End();
 }
 
