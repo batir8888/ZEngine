@@ -1,9 +1,14 @@
 // Scripting smoke test: boots CoreCLR, compiles C# 14 scripts with Roslyn, runs play mode, hot-reloads.
+#include <winsock2.h>
 #include <windows.h>
+#include <atomic>
+#include <thread>
+#pragma comment(lib, "ws2_32.lib")
 
 #include <cstdio>
 
 #include "prism/Engine.h"
+#include "prism/ImageIO.h"
 #include "prism/Platform.h"
 #include "prism/SceneSerializer.h"
 #include "prism/ScriptSolution.h"
@@ -642,6 +647,139 @@ public class UiProbe : MonoBehaviour
         CHECK(s.FindByName("UiClick:2") == nullptr);
         engine.ExitPlay();
         std::printf("ui: script events verified\n");
+    }
+
+    // ---- HTTP client (FR-NET-05): a local test server, file:// textures, coroutines and await -------------------
+    {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        bind(listener, (sockaddr*)&addr, sizeof(addr));
+        int alen = sizeof(addr);
+        getsockname(listener, (sockaddr*)&addr, &alen);
+        int port = ntohs(addr.sin_port);
+        listen(listener, 8);
+        std::atomic<bool> stop{false};
+        std::thread server([&] {
+            while (!stop) {
+                fd_set set;
+                FD_ZERO(&set);
+                FD_SET(listener, &set);
+                timeval tv{0, 50000};
+                if (select(0, &set, nullptr, nullptr, &tv) <= 0) continue;
+                SOCKET c = accept(listener, nullptr, nullptr);
+                if (c == INVALID_SOCKET) continue;
+                std::string req;
+                char buf[4096];
+                size_t headerEnd = std::string::npos, need = 0;
+                while (true) {
+                    int n = recv(c, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, n);
+                    if (headerEnd == std::string::npos && (headerEnd = req.find("\r\n\r\n")) != std::string::npos) {
+                        size_t cl = req.find("Content-Length: ");
+                        need = headerEnd + 4 + (cl != std::string::npos && cl < headerEnd ? std::strtoul(req.c_str() + cl + 16, nullptr, 10) : 0);
+                    }
+                    if (headerEnd != std::string::npos && req.size() >= need) break;
+                }
+                std::string path = req.substr(req.find(' ') + 1);
+                path = path.substr(0, path.find(' '));
+                std::string body = headerEnd != std::string::npos ? req.substr(headerEnd + 4) : "";
+                std::string status = "200 OK", out, extra;
+                if (path == "/hello") { out = "hi there"; extra = "X-Test: yes\r\n"; }
+                else if (path == "/echo") {
+                    size_t ct = req.find("Content-Type: ");
+                    out = body + "|" + (ct != std::string::npos ? req.substr(ct + 14, req.find("\r\n", ct) - ct - 14) : "");
+                }
+                else { status = "404 Not Found"; out = "nope"; }
+                std::string resp = "HTTP/1.1 " + status + "\r\nContent-Length: " + std::to_string(out.size()) + "\r\n" + extra + "Connection: close\r\n\r\n" + out;
+                send(c, resp.data(), (int)resp.size(), 0);
+                shutdown(c, SD_SEND);
+                closesocket(c);
+            }
+        });
+        // 2x2 image: top row red, bottom row green (textures store the bottom row first).
+        uint8_t px[16] = {255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255};
+        fs::path png = root / "Library" / "web-test.png";
+        SavePng(png, 2, 2, px);
+        std::string base = "http://127.0.0.1:" + std::to_string(port);
+        std::string pngUrl = "file:///" + Narrow(png.generic_wstring());
+        WriteTextFile(root / "Assets" / "Scripts" / "WebProbe.cs", std::string(R"(using System.Collections;
+using PrismEngine;
+using PrismEngine.Networking;
+
+public class WebProbe : MonoBehaviour
+{
+    const string Base = ")") + base + R"(";
+    const string Png = ")" + pngUrl + R"(";
+    void Start() { StartCoroutine(Run()); Await(); }
+
+    IEnumerator Run()
+    {
+        var get = WebRequest.Get(Base + "/hello");
+        yield return get.SendWebRequest();
+        new GameObject("GET:" + get.result + ":" + get.responseCode + ":" + get.downloadHandler.text + ":" + get.GetResponseHeader("x-test"));
+        var post = WebRequest.Post(Base + "/echo", "{\"a\":1}", "application/json");
+        yield return post.SendWebRequest();
+        new GameObject("POST:" + post.downloadHandler.text);
+        var form = new WWWForm();
+        form.AddField("name", "Ada Lovelace");
+        form.AddField("n", 3);
+        var fp = WebRequest.Post(Base + "/echo", form);
+        yield return fp.SendWebRequest();
+        new GameObject("FORM:" + fp.downloadHandler.text);
+        var nf = WebRequest.Get(Base + "/missing");
+        yield return nf.SendWebRequest();
+        new GameObject("404:" + nf.result + ":" + nf.responseCode + ":" + nf.downloadHandler.text);
+        var tex = WebRequestTexture.GetTexture(Png);
+        yield return tex.SendWebRequest();
+        Texture2D t = DownloadHandlerTexture.GetContent(tex);
+        new GameObject("TEX:" + tex.result + ":" + t.width + "x" + t.height + ":" + (t.GetPixel(0, 0).g > 0.9f ? "bottomGreen" : "?") + ":" + (t.GetPixel(0, 1).r > 0.9f ? "topRed" : "?"));
+        var bad = WebRequest.Get("http://127.0.0.1:1/");
+        bad.timeout = 5;
+        yield return bad.SendWebRequest();
+        new GameObject("CONN:" + bad.result);
+        var notImage = WebRequestTexture.GetTexture(Base + "/hello");
+        yield return notImage.SendWebRequest();
+        new GameObject("DATA:" + notImage.result);
+    }
+
+    async void Await()
+    {
+        var r = WebRequest.Get(Base + "/hello");
+        await r.SendWebRequest();
+        new GameObject("AWAIT:" + r.downloadHandler.text);
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("WebHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "WebProbe";
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 2000 && !s.FindByName("DATA:DataProcessingError") && !s.FindByName("DATA:Success"); ++i) {
+            engine.Tick(1.0f / 60.0f);
+            Sleep(2);
+        }
+        for (int i = 0; i < 20; ++i) engine.Tick(1.0f / 60.0f);
+        CHECK(s.FindByName("GET:Success:200:hi there:yes") != nullptr);
+        CHECK(s.FindByName("POST:{\"a\":1}|application/json") != nullptr);
+        CHECK(s.FindByName("FORM:name=Ada%20Lovelace&n=3|application/x-www-form-urlencoded") != nullptr);
+        CHECK(s.FindByName("404:ProtocolError:404:nope") != nullptr);
+        CHECK(s.FindByName("TEX:Success:2x2:bottomGreen:topRed") != nullptr);
+        CHECK(s.FindByName("CONN:ConnectionError") != nullptr);
+        CHECK(s.FindByName("DATA:DataProcessingError") != nullptr);
+        CHECK(s.FindByName("AWAIT:hi there") != nullptr);
+        engine.ExitPlay();
+        stop = true;
+        server.join();
+        closesocket(listener);
+        WSACleanup();
+        std::printf("http client: verified\n");
     }
 
     // ---- touch and pen (FR-INP-02) --------------------------------------------------------------------------

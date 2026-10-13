@@ -134,6 +134,11 @@ namespace PrismEngine.Interop
         public delegate* unmanaged[Cdecl]<int> GamepadConnected;
         public delegate* unmanaged[Cdecl]<int, byte*, byte*, float*, int, float*, byte*, int, int> EditorGui;
         public delegate* unmanaged[Cdecl]<float*, int, void> GizmoLines;
+        public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> HttpBegin;
+        public delegate* unmanaged[Cdecl]<int, float*, int> HttpPoll;
+        public delegate* unmanaged[Cdecl]<int, byte*, int, byte*, int, int> HttpResult;
+        public delegate* unmanaged[Cdecl]<int, void> HttpRelease;
+        public delegate* unmanaged[Cdecl]<byte*, int, int*, byte*, int, int> DecodeImage;
     }
 
     // Mirrors prism::ManagedApi. Filled in by NativeEntry.Initialize.

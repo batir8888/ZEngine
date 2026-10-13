@@ -1,4 +1,5 @@
 using System;
+using PrismEngine.Interop;
 using System.Collections.Generic;
 
 // Asset data objects built by scripts, e.g. in a ScriptedImporter (PrismEditor.AssetImporters) that turns a custom
@@ -69,12 +70,38 @@ namespace PrismEngine
 
     public sealed class Texture2D : AssetObject
     {
-        public readonly int width, height;
+        public int width { get; private set; }
+        public int height { get; private set; }
         public bool sRGB = true;
         public bool mipmaps = true;
         public FilterMode filterMode = FilterMode.Trilinear;
         public TextureWrapMode wrapMode = TextureWrapMode.Repeat;
-        internal readonly Color32[] pixels;
+        internal Color32[] pixels;
+
+        // Replaces the size and contents with a decoded PNG/JPEG/TGA/BMP image (ImageConversion.LoadImage).
+        public unsafe bool LoadImage(byte[] data)
+        {
+            if (data == null || data.Length == 0 || Native.Api.DecodeImage == null) return false;
+            int* wh = stackalloc int[2];
+            int n;
+            fixed (byte* d = data) n = Native.Api.DecodeImage(d, data.Length, wh, null, 0);
+            if (n <= 0) return false;
+            var rgba = new byte[n];
+            fixed (byte* d = data) fixed (byte* o = rgba) Native.Api.DecodeImage(d, data.Length, wh, o, n);
+            int w = wh[0], h = wh[1];
+            var px = new Color32[w * h];
+            // Textures store the bottom row first.
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int s = ((h - 1 - y) * w + x) * 4;
+                    px[y * w + x] = new Color32(rgba[s], rgba[s + 1], rgba[s + 2], rgba[s + 3]);
+                }
+            width = w;
+            height = h;
+            pixels = px;
+            return true;
+        }
 
         public Texture2D(int width, int height)
         {

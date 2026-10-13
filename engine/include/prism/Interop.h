@@ -152,6 +152,16 @@ struct NativeApi {
     int (*EditorGui)(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap);
     // Gizmo lines of the current editor frame: `count` x (a.xyz, b.xyz, rgba).
     void (*GizmoLines)(const float* data, int count);
+    // HTTP (PrismEngine.Networking). `spec`: {"method","url","headers":[[k,v]],"timeout","redirects"}.
+    int (*HttpBegin)(const char* spec, const uint8_t* body, int bodyLen);
+    // 0 running, 1 done, -1 unknown; progress = [download 0..1 or -1, upload 0..1, downloaded bytes].
+    int (*HttpPoll)(int id, float* progress);
+    // Done requests: `info` gets {"status","kind","error","headers":[[k,v]]}; the body goes to `data` when it fits.
+    // Returns the body length (-1 while running or unknown).
+    int (*HttpResult)(int id, char* info, int infoCap, uint8_t* data, int dataCap);
+    void (*HttpRelease)(int id);
+    // PNG/JPEG/TGA/BMP/... -> RGBA8 (top row first). Returns w*h*4 (`out` filled when it fits) or -1.
+    int (*DecodeImage)(const uint8_t* data, int len, int* wh, uint8_t* out, int cap);
 };
 
 // Physics event kinds delivered to scripts.

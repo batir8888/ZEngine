@@ -205,6 +205,28 @@ public class PlayerTests
 Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
 `[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
 
+## HTTP-запросы
+
+```csharp
+using PrismEngine.Networking;
+
+IEnumerator Load()
+{
+    var req = WebRequest.Get("https://example.com/data.json");
+    req.timeout = 10;
+    yield return req.SendWebRequest();          // или: await req.SendWebRequest();
+    if (req.result == WebRequestResult.Success) Debug.Log(req.downloadHandler.text);
+    else Debug.LogError(req.responseCode + " " + req.error);
+
+    var tex = WebRequestTexture.GetTexture("https://example.com/icon.png");
+    yield return tex.SendWebRequest();
+    Texture2D icon = DownloadHandlerTexture.GetContent(tex);
+}
+```
+
+`WebRequest.Post(url, json, "application/json")`, `WebRequest.Post(url, new WWWForm())`, `Put`, `Delete`, `Head`,
+`SetRequestHeader`, `GetResponseHeader`, `downloadProgress`, `Abort()`. Поддерживаются http, https и file://.
+
 ## Касания и перо
 
 `Input.touchCount`, `Input.GetTouch(i)` / `Input.touches` — пальцы на сенсорном экране (`fingerId`, `position` и

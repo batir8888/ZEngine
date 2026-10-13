@@ -1,6 +1,7 @@
 // Implements the native function table that managed (C#) code calls into.
 #include <cstring>
 
+#include "prism/Http.h"
 #include "prism/Engine.h"
 #include "prism/Interop.h"
 #include "prism/Picking.h"
@@ -575,6 +576,54 @@ void N_GizmoLines(const float* d, int count) {
     for (int i = 0; i < count; ++i, d += 10) lines.push_back({{d[0], d[1], d[2]}, {d[3], d[4], d[5]}, {d[6], d[7], d[8], d[9]}, 0});
 }
 
+int N_HttpBegin(const char* spec, const uint8_t* body, int bodyLen) {
+    Json j = Json::parse(spec ? spec : "", nullptr, false);
+    if (!j.is_object()) return 0;
+    HttpRequestSpec s;
+    s.method = j.value("method", std::string("GET"));
+    s.url = j.value("url", std::string());
+    s.timeoutSeconds = j.value("timeout", 0);
+    s.followRedirects = j.value("redirects", true);
+    if (j.contains("headers") && j["headers"].is_array())
+        for (auto& h : j["headers"])
+            if (h.is_array() && h.size() == 2) s.headers.emplace_back(h[0].get<std::string>(), h[1].get<std::string>());
+    if (body && bodyLen > 0) s.body.assign(body, body + bodyLen);
+    return HttpClient::Begin(std::move(s));
+}
+
+int N_HttpPoll(int id, float* progress) {
+    float d = 0, u = 0;
+    uint64_t bytes = 0;
+    int r = HttpClient::Poll(id, &d, &u, &bytes);
+    if (progress) { progress[0] = d; progress[1] = u; progress[2] = (float)bytes; }
+    return r;
+}
+
+int N_HttpResult(int id, char* info, int infoCap, uint8_t* data, int dataCap) {
+    auto res = HttpClient::Result(id);
+    if (!res) return -1;
+    if (info && infoCap > 0) {
+        Json h = Json::array();
+        for (auto& [k, v] : res->headers) h.push_back(Json::array({k, v}));
+        Json j = Json::object({{"status", res->status}, {"kind", (int)res->kind}, {"error", res->error}, {"headers", h}});
+        CopyStr(j.dump(), info, infoCap);
+    }
+    int n = (int)res->body.size();
+    if (data && dataCap >= n && n > 0) std::memcpy(data, res->body.data(), (size_t)n);
+    return n;
+}
+
+void N_HttpRelease(int id) { HttpClient::Release(id); }
+
+int N_DecodeImage(const uint8_t* data, int len, int* wh, uint8_t* out, int cap) {
+    int w = 0, h = 0;
+    std::vector<uint8_t> px;
+    if (!data || len <= 0 || !DecodeImage(data, (size_t)len, w, h, px)) return -1;
+    if (wh) { wh[0] = w; wh[1] = h; }
+    if (out && cap >= (int)px.size()) std::memcpy(out, px.data(), px.size());
+    return (int)px.size();
+}
+
 int N_EditorGui(int op, const char* label, const char* text, const float* in, int count, float* out, char* sbuf, int scap) {
     return g_editorHooks.gui ? g_editorHooks.gui(op, label, text, in, count, out, sbuf, scap) : -1;
 }
@@ -831,6 +880,11 @@ NativeApi MakeNativeApi() {
     a.GamepadConnected = N_GamepadConnected;
     a.EditorGui = N_EditorGui;
     a.GizmoLines = N_GizmoLines;
+    a.HttpBegin = N_HttpBegin;
+    a.HttpPoll = N_HttpPoll;
+    a.HttpResult = N_HttpResult;
+    a.HttpRelease = N_HttpRelease;
+    a.DecodeImage = N_DecodeImage;
     return a;
 }
 
