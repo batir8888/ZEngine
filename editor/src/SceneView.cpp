@@ -951,6 +951,7 @@ void EditorApp::DrawSceneView() {
         }
     }
     if (!ImGui::IsMouseDown(0)) terrainStroke_ = false;
+    if (!sculpting && TilemapSceneTool(ray)) sculpting = true;   // tile painting owns the mouse
     if (sculpting) gizmoHot = true;
     if (sel && tool_ != Tool::Hand && tool_ != Tool::Custom && showGizmos_ && !sculpting) {
         UpdateGizmo(*sel, ray, sceneView_, aspect, sceneHovered_);
@@ -1516,8 +1517,10 @@ void EditorApp::RenderViews() {
     Engine& e = Engine::Get();
     Scene& scene = e.GetScene();
 
-    // Game view first (script debug lines; script gizmos when its Gizmos toggle is on).
+    // Game view first (script debug lines; script gizmos when its Gizmos toggle is on). Lines the Scene view's tools
+    // queued during the UI pass (brush rings, tile cursors) are kept aside for the Scene view.
     if ((showGame_ || GameMaximized()) && gameRT_ && gameRender_) {
+        renderer_.StashLines();
         ViewParams vp;
         vp.drawDebugLines = true;
         for (const auto& l : e.DebugLines()) renderer_.DrawLine(l.a, l.b, l.color, true);
@@ -1544,6 +1547,7 @@ void EditorApp::RenderViews() {
         e.UI().Build(scene, gameRT_->width, gameRT_->height, ui);
         renderer_.DrawUI(ui, *gameRT_);
         renderer_.SetFrameCapture(false);
+        renderer_.RestoreLines();
     }
 
     if (showScene_ && sceneRT_ && !GameMaximized() && !safeMode_) {

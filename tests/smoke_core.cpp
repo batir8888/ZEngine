@@ -231,7 +231,7 @@ static void TestSpriteSorting() {
     g->sortingOrder = 1;
     make("heroArm", "Foreground", 100, {0, 0, 0}, hero->transform);   // would be on top of everything without the group
     make("heroBody", "Default", 0, {0, 0, 0}, hero->transform);
-    auto order = Renderer::SpriteDrawOrder(s, {0, 0, -10}, {0, 0, 1}, ps);
+    auto order = Renderer::Draw2DOrder(s, {0, 0, -10}, {0, 0, 1}, ps);
     std::vector<std::string> names;
     for (auto* sp : order) names.push_back(sp->gameObject->name);
     std::vector<std::string> expect = {"defaultFar", "defaultNear", "bg", "heroBody", "heroArm", "charHigh", "fg"};
@@ -246,7 +246,7 @@ static void TestSpriteSorting() {
         go->transform->localPosition = {0, (float)i, 0};
         go->AddComponent("SpriteRenderer");
     }
-    auto o2 = Renderer::SpriteDrawOrder(s2, {0, 0, -10}, {0, 0, 1}, axis);
+    auto o2 = Renderer::Draw2DOrder(s2, {0, 0, -10}, {0, 0, 1}, axis);
     CHECK(o2.size() == 3 && o2[0]->gameObject->name == "y2" && o2[2]->gameObject->name == "y0");
     // Settings round trip.
     ProjectSettings back = ProjectSettings::FromJson(axis.ToJson());

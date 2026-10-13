@@ -136,6 +136,12 @@ namespace PrismEngine
         public Vector3 InverseTransformDirection(Vector3 d) => Quaternion.Inverse(rotation) * d;
 
         public Vector3 TransformPoint(Vector3 p) => position + rotation * Vector3.Scale(lossyScale, p);
+        public Vector3 TransformVector(Vector3 v) => rotation * Vector3.Scale(lossyScale, v);
+        public Vector3 InverseTransformVector(Vector3 v)
+        {
+            Vector3 l = Quaternion.Inverse(rotation) * v, s = lossyScale;
+            return new Vector3(s.x != 0 ? l.x / s.x : 0, s.y != 0 ? l.y / s.y : 0, s.z != 0 ? l.z / s.z : 0);
+        }
         public Vector3 InverseTransformPoint(Vector3 p)
         {
             Vector3 s = lossyScale;

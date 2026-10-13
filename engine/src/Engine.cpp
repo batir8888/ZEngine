@@ -1,3 +1,4 @@
+#include "prism/Tilemap.h"
 #include "prism/Engine.h"
 #include "prism/Packages.h"
 
@@ -598,6 +599,7 @@ void Engine::ExitPlay() {
     if (state_ == PlayState::Edit) return;
     navigation_.Clear();
     physics2D_.Shutdown();
+    TileLibrary::ClearTransient();   // tiles created by scripts during play
     if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "inputReset"}}));

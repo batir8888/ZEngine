@@ -483,6 +483,7 @@ namespace PrismEngine
             if (t == typeof(Color)) return "Color";
             if (t.IsEnum) return "enum";
             if (t == typeof(GameObject) || typeof(Component).IsAssignableFrom(t)) return "ref";
+            if (AssetFields.NativeType(t) != null) return "asset";
             return null;
         }
 
@@ -554,6 +555,11 @@ namespace PrismEngine
                         break;
                     }
                 case "enum": w.WriteStringValue(v?.ToString() ?? ""); break;
+                case "asset":
+                    w.WriteStartObject();
+                    w.WriteString("$asset", AssetFields.RefOf(v));
+                    w.WriteEndObject();
+                    break;
                 case "ref":
                     {
                         uint goId = 0;
@@ -623,6 +629,13 @@ namespace PrismEngine
                         if (e.ValueKind == JsonValueKind.String && Enum.TryParse(f.FieldType, e.GetString(), true, out object? en)) { value = en; return true; }
                         if (e.ValueKind == JsonValueKind.Number) { value = Enum.ToObject(f.FieldType, e.GetInt32()); return true; }
                         return false;
+                    case "asset":
+                        {
+                            string? aref = e.ValueKind == JsonValueKind.Object && e.TryGetProperty("$asset", out JsonElement ae) && ae.ValueKind == JsonValueKind.String
+                                               ? ae.GetString() : null;
+                            value = string.IsNullOrEmpty(aref) ? null : AssetFields.Load(f.FieldType, aref);
+                            return true;
+                        }
                     case "ref":
                         {
                             if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("$ref", out JsonElement r) || r.ValueKind != JsonValueKind.Number)
@@ -930,7 +943,7 @@ namespace PrismEngine
             if (f.Hidden) return;
             object? dv = null;
             if (fromOwner) { try { dv = owner != null ? f.Info!.GetValue(owner) : null; } catch (Exception) { } }
-            if (dv == null && f.Kind != "ref") dv = DefaultOf(f);
+            if (dv == null && f.Kind != "ref" && f.Kind != "asset") dv = DefaultOf(f);
 
             w.WriteStartObject();
             w.WriteString("name", f.Name);
@@ -939,6 +952,7 @@ namespace PrismEngine
             WriteValue(w, f, dv);
             if (f.Kind == "enum") WriteEnumNames(w, f.FieldType);
             if (f.Kind == "ref") w.WriteString("refType", f.FieldType.Name);
+            if (f.Kind == "asset") w.WriteString("assetType", AssetFields.NativeType(f.FieldType));
             if (f.HasRange) { w.WriteNumber("min", f.Min); w.WriteNumber("max", f.Max); }
             if (f.HasMin) w.WriteNumber("minValue", f.MinValue);
             if (f.Header != null) w.WriteString("header", f.Header);

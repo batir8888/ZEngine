@@ -1,6 +1,7 @@
 // Implements the native function table that managed (C#) code calls into.
 #include <cstring>
 
+#include "prism/Tilemap.h"
 #include "prism/Http.h"
 #include "prism/Shader.h"
 #include "prism/Renderer.h"
@@ -804,6 +805,107 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         return num(1);
     }
     if (s == "time.unscaledDelta") return num(e.lastRealDelta);
+    // ---- tilemaps ----
+    if (s.rfind("tile.", 0) == 0) {
+        char b[256];
+        if (s == "tile.info") {   // kind|collider|r g b a|sprite|columns rows|frames|name
+            auto t = TileLibrary::Load(k);
+            if (!t) return 0;
+            std::string frames;
+            for (int f : t->frames) frames += std::to_string(f) + " ";
+            std::string path = AssetDatabase::Get().PathFromRef(k);
+            std::snprintf(b, sizeof(b), "%d|%d|%g %g %g %g|", t->kind, t->collider, t->color.r, t->color.g, t->color.b, t->color.a);
+            std::string out = b + t->sprite + "|" + std::to_string(t->columns) + " " + std::to_string(t->rows) + "|" + frames + "|" +
+                              (path.empty() ? std::string("Runtime Tile") : fs::path(path).stem().string());
+            CopyStr(out, sbuf, scap);
+            return (int)out.size() + 1;
+        }
+        if (s == "tile.create") {
+            TileAsset t;
+            if (!TileAsset::Parse(Json::parse(v, nullptr, false), t)) return 0;
+            return str(TileLibrary::RegisterTransient(t));
+        }
+        Component* c = Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10));
+        if (!c) return 0;
+        auto* tm = dynamic_cast<Tilemap*>(c);
+        Grid* grid = dynamic_cast<Grid*>(c);
+        if (!grid && tm) grid = tm->GetGrid();
+        if (s == "tile.grid") return num(grid ? (float)grid->id : 0.0f);
+        if (s == "tile.toCell" || s == "tile.toWorld") {
+            if (!grid) return 0;
+            const Mat4& w = c->gameObject->transform->LocalToWorld();
+            if (s == "tile.toCell") {
+                Vec3 p;
+                std::sscanf(v.c_str(), "%f %f %f", &p.x, &p.y, &p.z);
+                int x = 0, y = 0;
+                grid->LocalToCell(w.Inverse().TransformPoint(p), x, y);
+                std::snprintf(b, sizeof(b), "%d %d", x, y);
+                return str(b);
+            }
+            int x = 0, y = 0;
+            std::sscanf(v.c_str(), "%d %d", &x, &y);
+            Vec3 p = w.TransformPoint(grid->CellCenterLocal(x, y));
+            std::snprintf(b, sizeof(b), "%g %g %g", p.x, p.y, p.z);
+            return str(b);
+        }
+        if (!tm) return 0;
+        // "x y flags ref" (ref may be missing = erase)
+        auto cellArgs = [](const std::string& t, int& x, int& y, int& flags, std::string& ref) {
+            std::istringstream is(t);
+            is >> x >> y >> flags;
+            ref.clear();
+            is >> ref;
+            if (ref == "-") ref.clear();
+        };
+        int x = 0, y = 0, flags = 0;
+        std::string ref;
+        if (s == "tile.set") { cellArgs(v, x, y, flags, ref); tm->SetTile(x, y, ref, (uint8_t)flags); return num(1); }
+        if (s == "tile.setMany") {
+            std::istringstream is(v);
+            std::string item;
+            while (std::getline(is, item, ';')) { cellArgs(item, x, y, flags, ref); tm->SetTile(x, y, ref, (uint8_t)flags); }
+            return num(1);
+        }
+        if (s == "tile.get") { std::sscanf(v.c_str(), "%d %d", &x, &y); return str(tm->GetTile(x, y)); }
+        if (s == "tile.cell") {
+            std::sscanf(v.c_str(), "%d %d", &x, &y);
+            const Tilemap::Cell* cell = tm->GetCell(x, y);
+            if (!cell) return str("");
+            std::snprintf(b, sizeof(b), "%d %g %g %g %g", cell->flags, cell->color.r, cell->color.g, cell->color.b, cell->color.a);
+            return str(b);
+        }
+        if (s == "tile.setFlags") { std::sscanf(v.c_str(), "%d %d %d", &x, &y, &flags); tm->SetFlags(x, y, (uint8_t)flags); return num(1); }
+        if (s == "tile.setColor") {
+            Color col;
+            std::sscanf(v.c_str(), "%d %d %f %f %f %f", &x, &y, &col.r, &col.g, &col.b, &col.a);
+            tm->SetColor(x, y, col);
+            return num(1);
+        }
+        if (s == "tile.box") {
+            int x1 = 0, y1 = 0;
+            std::istringstream is(v);
+            is >> x >> y >> x1 >> y1 >> flags;
+            is >> ref;
+            tm->BoxFill(x, y, x1, y1, ref, (uint8_t)flags);
+            return num(1);
+        }
+        if (s == "tile.flood") { cellArgs(v, x, y, flags, ref); return num((float)tm->FloodFill(x, y, ref, (uint8_t)flags)); }
+        if (s == "tile.swap") {
+            std::istringstream is(v);
+            std::string from, to;
+            is >> from >> to;
+            return num((float)tm->SwapTile(from, to));
+        }
+        if (s == "tile.clear") { tm->ClearAll(); return num(1); }
+        if (s == "tile.count") return num((float)tm->CellCount());
+        if (s == "tile.bounds") {
+            int x0, y0, x1, y1;
+            if (!tm->Bounds(x0, y0, x1, y1)) return str("");
+            std::snprintf(b, sizeof(b), "%d %d %d %d", x0, y0, x1, y1);
+            return str(b);
+        }
+        return 0;
+    }
     // ---- 2D physics ----
     if (s.rfind("p2d.", 0) == 0) {
         Physics2DWorld& w = e.Physics2D();

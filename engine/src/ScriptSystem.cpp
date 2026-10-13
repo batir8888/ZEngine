@@ -288,6 +288,7 @@ ScriptFieldInfo ScriptFieldInfo::FromJson(const Json& f) {
     if (f.contains("enum") && f["enum"].is_array())
         for (auto& n : f["enum"]) fi.enumNames.push_back(n.get<std::string>());
     fi.refType = f.value("refType", std::string());
+    fi.assetType = f.value("assetType", std::string());
     if (f.contains("min") && f.contains("max")) {
         fi.hasRange = true;
         fi.rangeMin = f["min"].get<float>();

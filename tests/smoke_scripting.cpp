@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "prism/Engine.h"
+#include "prism/Tilemap.h"
 #include "prism/Components.h"
 #include "prism/ImageIO.h"
 #include "prism/Renderer.h"
@@ -573,6 +574,87 @@ public class Physics2DProbe : MonoBehaviour
         CHECK(p2d == "P2D:True:Floor:True:1:1:Hero:10:2:Hero:28:Gate:10:True:3:True:-9.81:1.0");
         engine.ExitPlay();
         CHECK(!engine.Physics2D().Active());
+    }
+
+    // ---- tilemaps through the script API (FR-2D-02) -------------------------------------------
+    {
+        auto& db = AssetDatabase::Get();
+        fs::create_directories(root / "Assets" / "Tiles", ec);
+        WriteTextFile(root / "Assets" / "Tiles" / "Wall.tile", R"({"format":"prism.tile","kind":"tile","frames":[2],"collider":"grid"})");
+        db.Refresh();
+        std::string wallRef = db.RefFromPath("Assets/Tiles/Wall.tile");
+        CHECK(!wallRef.empty());
+        WriteTextFile(root / "Assets" / "Scripts" / "TileProbe.cs",
+                      R"(using PrismEngine;
+using PrismEngine.Tilemaps;
+
+public class TileProbe : MonoBehaviour
+{
+    public TileBase wall;
+    public Tilemap map;
+    int frame;
+    void Start()
+    {
+        map.BoxFill(Vector3Int.zero, wall, -5, -1, 5, -1);                 // floor (-5..5, -1)
+        Tile deco = Tile.Create("builtin:white", 1, 1, 0, Tile.ColliderType.None, Color.green);
+        map.SetTile(new Vector3Int(0, 3, 0), deco);
+        map.SetTiles(new[] { new Vector3Int(10, 0, 0), new Vector3Int(11, 0, 0) }, new TileBase[] { wall, wall });
+        map.SetColor(new Vector3Int(10, 0, 0), Color.red);
+        map.SetTileOrientation(new Vector3Int(11, 0, 0), 1, true);
+        var ball = new GameObject("TileBall");
+        ball.transform.position = new Vector3(0.5f, 4, 0);
+        ball.AddComponent<CircleCollider2D>().radius = 0.25f;
+        ball.AddComponent<Rigidbody2D>();
+    }
+    void FixedUpdate()
+    {
+        if (++frame != 60) return;
+        var b = map.cellBounds;
+        Vector3Int c = map.WorldToCell(new Vector3(-2.5f, -0.5f, 0));
+        Vector3 w = map.GetCellCenterWorld(new Vector3Int(2, 3, 0));
+        var o = map.GetTileOrientation(new Vector3Int(11, 0, 0));
+        var g = map.GetTile(new Vector3Int(0, 3, 0)) as Tile;
+        float y = GameObject.Find("TileBall").transform.position.y;
+        string s = $"T:{map.GetTile(new Vector3Int(-5, -1, 0))?.name}:{map.HasTile(new Vector3Int(6, -1, 0))}:{map.GetUsedTilesCount()}:" +
+                   $"{b.xMin},{b.yMin},{b.size.x},{b.size.y}:{c.x},{c.y}:{w.x:0.0},{w.y:0.0}:{map.GetColor(new Vector3Int(10, 0, 0)).g:0}:" +
+                   $"{o.quarterTurns}{o.flipX}:{g?.colliderType}:{(wall as Tile)?.colliderType}:{layoutOk()}:{Mathf.RoundToInt(y * 100)}";
+        map.FloodFill(new Vector3Int(0, 0, 0), wall);    // empty area inside the used bounds
+        map.SwapTile(wall, g);
+        s += $":{map.GetUsedTilesCount()}:{map.GetTile(new Vector3Int(-5, -1, 0))?.name}";
+        new GameObject(s);
+    }
+    bool layoutOk() => map.layoutGrid != null && map.cellLayout == GridLayout.CellLayout.Rectangle && map.cellSize.x == 1f;
+}
+)");
+        CHECK(engine.RebuildScripts());
+        CHECK(engine.Scripts().HasType("TileProbe"));
+        {
+            auto& tf = engine.Scripts().Describe("TileProbe");
+            CHECK(tf.size() == 2 && tf[0].type == "asset" && tf[0].assetType == "Tile" && tf[1].type == "ref");
+        }
+        engine.NewScene("Tiles");
+        Scene& s = engine.GetScene();
+        GameObject* gridGo = s.Create("Grid");
+        gridGo->AddComponent("Grid");
+        GameObject* mapGo = s.Create("Walls");
+        mapGo->transform->SetParent(gridGo->transform, false);
+        mapGo->AddComponent("Tilemap");
+        mapGo->AddComponent("TilemapRenderer");
+        mapGo->AddComponent("TilemapCollider2D");
+        GameObject* probe = s.Create("Probe");
+        auto* sc = static_cast<ScriptComponent*>(probe->AddComponent("Script"));
+        sc->scriptType = "TileProbe";
+        sc->fields = {{"wall", {{"$asset", wallRef}}}, {"map", {{"$ref", mapGo->id}}}};
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 100; ++i) engine.Tick(1.0f / 60.0f);
+        std::string t;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("T:", 0) == 0) t = g->name;
+        std::printf("%s\n", t.c_str());
+        // The ball rests on the floor: top of row -1 is y 0, radius 0.25. Flood fill covers (-6..12) x (-2..4) minus 14 painted.
+        CHECK(t == "T:Wall:False:14:-5,-1,17,5:-3,-1:2.5,3.5:0:1True:None:Grid:True:25:133:Runtime Tile");
+        engine.ExitPlay();
+        GameObject* walls = engine.GetScene().FindByName("Walls");   // the scene was rebuilt from the play-mode snapshot
+        CHECK(walls && walls->GetComponent<Tilemap>() && walls->GetComponent<Tilemap>()->CellCount() == 0);   // edits rolled back
     }
 
     // ---- animation through the script API ---------------------------------------------------
@@ -1144,6 +1226,7 @@ public class GpuProbe : MonoBehaviour
         CHECK(s.FindByName("Keyword:True:False") != nullptr);
         CHECK(ShaderGlobals::Values().contains("_GlobalWind") && ShaderGlobals::Values()["_GlobalWind"].x == 0.5f);
         engine.ExitPlay();
+        if (GameObject* h = engine.GetScene().FindByName("GpuHost")) engine.GetScene().DestroyImmediate(h);   // later sections run without a GPU
         ShaderGlobals::Values().clear();
         gpu.Shutdown();
         std::printf("shaders from scripts: verified\n");

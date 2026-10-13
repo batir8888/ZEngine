@@ -72,6 +72,10 @@ namespace PrismEngine
             if (t == typeof(AI.OffMeshLink)) return "OffMeshLink";
             if (t == typeof(Timeline.PlayableDirector)) return "PlayableDirector";
             if (Physics2DTypes.NameOf(t) is { } p2d) return p2d;
+            if (t == typeof(Grid)) return "Grid";
+            if (t == typeof(Tilemaps.Tilemap)) return "Tilemap";
+            if (t == typeof(Tilemaps.TilemapRenderer)) return "TilemapRenderer";
+            if (t == typeof(Tilemaps.TilemapCollider2D)) return "TilemapCollider2D";
             return null;
         }
 
@@ -113,6 +117,10 @@ namespace PrismEngine
                 "NavMeshSurface" => new AI.NavMeshSurface(),
                 "OffMeshLink" => new AI.OffMeshLink(),
                 "PlayableDirector" => new Timeline.PlayableDirector(),
+                "Grid" => new Grid(),
+                "Tilemap" => new Tilemaps.Tilemap(),
+                "TilemapRenderer" => new Tilemaps.TilemapRenderer(),
+                "TilemapCollider2D" => new Tilemaps.TilemapCollider2D(),
                 _ when Physics2DTypes.Create(type) is { } c2d => c2d,
                 "Script" => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go),
                 _ => null

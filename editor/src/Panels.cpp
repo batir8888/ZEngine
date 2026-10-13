@@ -87,6 +87,8 @@ AssetType WantedAssetType(const std::string& t) {
     if (t == "Font") return AssetType::Font;
     if (t == "Model") return AssetType::Model;
     if (t == "Prefab") return AssetType::Prefab;
+    if (t == "Tile") return AssetType::Tile;
+    if (t == "TilePalette") return AssetType::TilePalette;
     return AssetType::Texture;
 }
 
@@ -849,6 +851,34 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
                 if (ImGui::Selectable(n.c_str(), n == cur)) { out = n; changed = true; }
             ImGui::EndCombo();
         }
+    } else if (f.type == "asset") {
+        // Project asset reference: a picker of assets of the field's type, or drop one from the Project panel.
+        std::string ref = current.is_object() ? current.value("$asset", std::string()) : std::string();
+        AssetDatabase& db = AssetDatabase::Get();
+        AssetType want = WantedAssetType(f.assetType);
+        std::string path = db.PathFromRef(ref);
+        std::string display = ref.empty() ? "None" : path.empty() ? "(missing)" : fs::path(path).stem().string();
+        display += " (" + f.assetType + ")";
+        if (ImGui::BeginCombo("##v", display.c_str())) {
+            if (ImGui::Selectable("None", ref.empty())) { out = Json::object({{"$asset", ""}}); changed = true; }
+            for (auto& rec : db.All()) {
+                if (rec.type != want || rec.isFolder) continue;
+                std::string g = rec.guid.ToString();
+                if (ImGui::Selectable((fs::path(rec.path).stem().string() + "##" + g).c_str(), g == ref)) {
+                    out = Json::object({{"$asset", g}});
+                    changed = true;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rec.path.c_str());
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_ASSET")) {
+                const AssetRecord* r = db.FindByPath(std::string((const char*)pl->Data, pl->DataSize - 1));
+                if (r && r->type == want) { out = Json::object({{"$asset", r->guid.ToString()}}); changed = true; }
+            }
+            ImGui::EndDragDropTarget();
+        }
     } else if (f.type == "ref") {
         ObjectId id = current.is_object() ? current.value("$ref", 0u) : 0u;
         GameObject* target = id ? scene.Find(id) : nullptr;
@@ -1114,6 +1144,7 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
             if (ar.changed) MarkChanged("Edit Component");
             if (auto* lg = dynamic_cast<LODGroup*>(&c)) DrawLODGroupInspector(go, *lg);
             if (auto* ns = dynamic_cast<NavMeshSurface*>(&c)) DrawNavSurfaceInspector(*ns);
+            if (auto* tmc = dynamic_cast<Tilemap*>(&c)) DrawTilemapInspector(*tmc);
             if (auto* tr = dynamic_cast<Terrain*>(&c)) {
                 ImGui::Spacing();
                 ImGui::Checkbox("Sculpt in Scene view", &terrainSculpt_);
@@ -1269,6 +1300,12 @@ void EditorApp::DrawAssetInspector() {
     ImGui::Separator();
 
     std::string ref = rec->guid.ToString();
+    if (rec->type == AssetType::Tile) { DrawTileAssetInspector(ref); return; }
+    if (rec->type == AssetType::TilePalette) {
+        if (auto p = TileLibrary::LoadPalette(ref)) ImGui::Text("%zu tiles", p->cells.size());
+        if (ImGui::Button("Open in Tile Palette")) { tiles_.palette = ref; showTilePalette_ = true; }
+        return;
+    }
     switch (rec->type) {
         case AssetType::Material: {
             auto mat = db.LoadMaterial(ref);
@@ -1763,6 +1800,19 @@ void EditorApp::DrawProject() {
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
+        if (ImGui::BeginMenu("2D")) {
+            TileAsset t;
+            if (ImGui::MenuItem("Tile")) { selectedAsset_ = CreateTileAsset(currentFolder_, "New Tile", t); selected_ = 0; }
+            if (ImGui::MenuItem("Rule Tile")) { t.kind = TileAsset::Rule; selectedAsset_ = CreateTileAsset(currentFolder_, "New Rule Tile", t); selected_ = 0; }
+            if (ImGui::MenuItem("Animated Tile")) { t.kind = TileAsset::Animated; selectedAsset_ = CreateTileAsset(currentFolder_, "New Animated Tile", t); selected_ = 0; }
+            if (ImGui::MenuItem("Tile Palette")) {
+                selectedAsset_ = CreatePaletteAsset(currentFolder_, "New Palette");
+                selected_ = 0;
+                tiles_.palette = db.RefFromPath(selectedAsset_);
+                showTilePalette_ = true;
+            }
+            ImGui::EndMenu();
+        }
         if (ImGui::MenuItem("Audio Mixer")) {
             std::string p = db.CreateMixerAsset(currentFolder_, "New Mixer");
             selectedAsset_ = p;
@@ -1936,6 +1986,7 @@ void EditorApp::DrawProject() {
             else if (r->type == AssetType::Scene) RequestOpenScene(r->path);
             else if (r->type == AssetType::Prefab) OpenPrefabStage(r->path);
             else if (r->path.ends_with(".shadergraph") || r->path.ends_with(".shadersubgraph")) OpenShaderGraph(r->path);
+            else if (r->type == AssetType::TilePalette) { tiles_.palette = r->guid.ToString(); showTilePalette_ = true; }
             else if (r->type == AssetType::Model || r->type == AssetType::Custom) InstantiatePrefabAsset(r->path, nullptr);
             else if (r->type == AssetType::Animation) OpenClipInEditor(r->path);
             else if (r->type == AssetType::Controller) OpenControllerInEditor(r->path);

@@ -15,6 +15,7 @@ struct ScriptFieldInfo {
     Json value;         // default value
     std::vector<std::string> enumNames;
     std::string refType;                  // ref: managed type name (GameObject, Transform, script class...)
+    std::string assetType;                // asset: native asset type of the picker ("Tile", "AnimationClip"...)
     bool hasRange = false;
     float rangeMin = 0, rangeMax = 0;
     bool hasMin = false;
