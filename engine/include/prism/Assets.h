@@ -104,6 +104,13 @@ struct AssetRecord {
     bool isFolder = false;
 };
 
+// One entry of a memory snapshot (FR-DIA-02).
+struct MemoryItem {
+    std::string category, name, id;
+    uint64_t bytes = 0;      // CPU (system memory)
+    uint64_t gpuBytes = 0;   // GPU resources created for it
+};
+
 // One asset of a package file (FR-AST-12).
 struct PackageItem {
     std::string path, guid, meta;   // path inside the package, GUID kept on import
@@ -169,6 +176,8 @@ public:
     bool SetModelImportSettings(std::string_view projectRelativePath, const ModelImportSettings& settings);
     int ExtractModelMaterials(std::string_view projectRelativePath);   // returns the number of .mat files written
     void InvalidateAsset(const std::string& guid);
+    // Loaded assets with their CPU and GPU footprint (memory profiler).
+    void MemoryItems(std::vector<MemoryItem>& out) const;
 
     // References (FR-AST-10): GUIDs mentioned by an asset (its content and import settings), its dependencies
     // (asset paths, optionally transitive) and the assets that reference it.

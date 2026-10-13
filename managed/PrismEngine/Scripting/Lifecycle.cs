@@ -143,6 +143,39 @@ namespace PrismEngine
                     return PrismEditor.Progress.ListJson();
                 case "progressCancel":
                     return PrismEditor.Progress.Cancel(root.GetProperty("id").GetInt32()) ? "{\"ok\":true}" : "{\"ok\":false}";
+                case "memoryReport":
+                {
+                    var info = GC.GetGCMemoryInfo();
+                    var types = ScriptHost.LiveInstanceCounts();
+                    using var ms = new MemoryStream();
+                    using (var w = new Utf8JsonWriter(ms))
+                    {
+                        w.WriteStartObject();
+                        w.WriteNumber("totalMemory", GC.GetTotalMemory(false));
+                        w.WriteNumber("heapSize", info.HeapSizeBytes);
+                        w.WriteNumber("committed", info.TotalCommittedBytes);
+                        w.WriteNumber("fragmented", info.FragmentedBytes);
+                        w.WriteNumber("allocated", GC.GetTotalAllocatedBytes(false));
+                        w.WriteNumber("gen0", GC.CollectionCount(0));
+                        w.WriteNumber("gen1", GC.CollectionCount(1));
+                        w.WriteNumber("gen2", GC.CollectionCount(2));
+                        w.WriteNumber("assemblies", ScriptHost.Assemblies.Count);
+                        w.WriteStartArray("scripts");
+                        foreach (var (type, count, refs) in types)
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("type", type);
+                            w.WriteNumber("count", count);
+                            w.WriteStartArray("references");   // objects held by the instances' fields
+                            foreach (string r in refs) w.WriteStringValue(r);
+                            w.WriteEndArray();
+                            w.WriteEndObject();
+                        }
+                        w.WriteEndArray();
+                        w.WriteEndObject();
+                    }
+                    return Encoding.UTF8.GetString(ms.ToArray());
+                }
                 case "importers":
                     return PrismEditor.AssetImporters.ImportHost.List();
                 case "importAsset":

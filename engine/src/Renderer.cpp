@@ -854,7 +854,33 @@ void Renderer::Present(bool vsync) {
 std::shared_ptr<RenderTarget> Renderer::CreateRenderTarget(int w, int h) {
     auto rt = std::make_shared<RenderTarget>();
     ResizeRenderTarget(*rt, w, h);
+    targets_.push_back(rt);
     return rt;
+}
+
+void Renderer::MemoryItems(std::vector<MemoryItem>& out) {
+    int n = 0;
+    for (auto it = targets_.begin(); it != targets_.end();) {
+        auto rt = it->lock();
+        if (!rt) { it = targets_.erase(it); continue; }
+        ++it;
+        out.push_back({"Render Target", "Render target " + std::to_string(++n) + " (" + std::to_string(rt->width) + "x" + std::to_string(rt->height) + ")",
+                       "rt" + std::to_string(n), 0, (uint64_t)rt->width * rt->height * 8});   // RGBA8 + D32
+    }
+    auto post = [&](const PostTarget& t, const char* name) {
+        if (t.tex) out.push_back({"Render Target", std::string(name) + " (" + std::to_string(t.w) + "x" + std::to_string(t.h) + ", RGBA16F)", name, 0, (uint64_t)t.w * t.h * 8});
+    };
+    post(hdr_, "HDR");
+    post(bloomA_, "Bloom A");
+    post(bloomB_, "Bloom B");
+    post(aoA_, "AO A");
+    post(aoB_, "AO B");
+    post(dofA_, "Depth of field A");
+    post(dofB_, "Depth of field B");
+    if (shadowTex_) out.push_back({"Render Target", "Shadow map (" + std::to_string(kShadowSize) + "x" + std::to_string(kShadowSize) + ")", "shadow", 0,
+                                   (uint64_t)kShadowSize * kShadowSize * 4});
+    out.push_back({"Buffers", "Dynamic vertex buffers (lines, particles, UI)", "buffers", 0,
+                   (uint64_t)(lineVbCapacity_ * sizeof(LineVertex) + particleVbCapacity_ * 36 + uiVbCapacity_ * sizeof(UIVertex))});
 }
 
 void Renderer::ResizeRenderTarget(RenderTarget& rt, int w, int h) {

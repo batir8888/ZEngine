@@ -711,6 +711,26 @@ namespace PrismEngine
         internal static Type? TypeByName(string name) => s_types.TryGetValue(name, out ScriptType? st) ? st.Type : null;
         internal static IEnumerable<string> ScriptTypeNames() => s_types.Keys.ToArray();
 
+        // Live script instances by type, with the scene objects their fields reference (memory profiler).
+        internal static List<(string type, int count, List<string> refs)> LiveInstanceCounts()
+        {
+            var result = new List<(string, int, List<string>)>();
+            foreach (var g in s_byComp.Values.Where(i => !i.Destroyed).GroupBy(i => i.Target.GetType().FullName ?? "?").OrderBy(g => g.Key))
+            {
+                var refs = new HashSet<string>();
+                foreach (ScriptInstance inst in g)
+                    foreach (FieldInfo f in inst.Target.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                    {
+                        object? v;
+                        try { v = f.GetValue(inst.Target); } catch (Exception) { continue; }
+                        if (v is Object o && o) refs.Add($"{f.Name} -> {o.name} ({o.GetType().Name})");
+                        if (refs.Count > 50) break;
+                    }
+                result.Add((g.Key, g.Count(), refs.ToList()));
+            }
+            return result;
+        }
+
         internal static void SetFieldFromJson(object target, FieldDesc f, string json)
         {
             using JsonDocument doc = JsonDocument.Parse(json);

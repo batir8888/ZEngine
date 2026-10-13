@@ -1226,6 +1226,53 @@ std::shared_ptr<Material> AssetDatabase::LoadImportedMaterial(const std::string&
     return j.is_object() ? Material::FromJson(j, id) : nullptr;
 }
 
+void AssetDatabase::MemoryItems(std::vector<MemoryItem>& out) const {
+    std::unordered_set<const Mesh*> meshes;
+    std::unordered_set<const Texture*> textures;
+    auto name = [&](const std::string& ref, const std::string& fallback) {
+        std::string p = PathFromRef(ref.substr(0, ref.find('#')));
+        if (p.empty()) return fallback.empty() ? ref : fallback;
+        size_t h = ref.find('#');
+        return h == std::string::npos ? p : p + " / " + (fallback.empty() ? ref.substr(h + 1) : fallback);
+    };
+    auto addMesh = [&](const std::string& id, const std::shared_ptr<Mesh>& m) {
+        if (!m || !meshes.insert(m.get()).second) return;
+        MemoryItem it{"Mesh", name(id, m->name), id};
+        it.bytes = m->vertices.size() * sizeof(Vertex) + m->indices.size() * 4 + m->skin.size() * sizeof(SkinWeight) + m->bindPoses.size() * sizeof(Mat4);
+        if (m->gpu) it.gpuBytes = m->vertices.size() * sizeof(Vertex) + m->indices.size() * 4 + m->skin.size() * sizeof(SkinWeight);
+        out.push_back(it);
+    };
+    auto addTexture = [&](const std::string& id, const std::shared_ptr<Texture>& t) {
+        if (!t || !textures.insert(t.get()).second) return;
+        MemoryItem it{"Texture", name(id, t->name), id};
+        it.bytes = t->rgba.size();
+        if (t->gpu) it.gpuBytes = (uint64_t)t->width * t->height * 4 * (t->mipmaps ? 4 : 3) / 3;
+        out.push_back(it);
+    };
+    for (auto& [id, m] : meshCache_) addMesh(id, m);
+    for (auto& [id, t] : textureCache_) addTexture(id, t);
+    for (auto& [id, model] : modelCache_) {
+        if (!model) continue;
+        MemoryItem it{"Model", name(id, ""), id};
+        it.bytes = model->nodes.size() * sizeof(ModelNode);
+        out.push_back(it);
+        for (size_t i = 0; i < model->meshes.size(); ++i)
+            for (size_t j = 0; j < model->meshes[i].primitives.size(); ++j)
+                addMesh(id + "#m" + std::to_string(i) + "." + std::to_string(j), model->meshes[i].primitives[j].mesh);
+        for (size_t i = 0; i < model->textures.size(); ++i) addTexture(id + "#tex" + std::to_string(i), model->textures[i]);
+    }
+    for (auto& [id, m] : materialCache_)
+        if (m) out.push_back({"Material", name(id, m->name), id, sizeof(Material) + m->name.size() + m->albedoMap.size() + m->normalMap.size(), 0});
+    for (auto& [id, c] : clipCache_) {
+        if (!c) continue;
+        uint64_t b = sizeof(AnimationClip);
+        for (auto& bd : c->bindings) b += sizeof(AnimationBinding) + bd.path.size() + bd.property.size() + bd.curve.keys.size() * sizeof(Keyframe);
+        out.push_back({"Animation", name(id, c->name), id, b, 0});
+    }
+    for (auto& [id, p] : prefabCache_)
+        if (p.doc) out.push_back({"Prefab", name(id, ""), id, (uint64_t)p.doc->dump().size(), 0});
+}
+
 bool AssetDatabase::IsModelGuid(const std::string& guid) const {
     const AssetRecord* r = FindByGuid(Guid::Parse(guid));
     return r && r->type == AssetType::Model;
