@@ -139,6 +139,10 @@ namespace PrismEngine
                 case "windowRestore":
                     PrismEditor.EditorHost.RestoreWindows(root.GetProperty("windows").GetRawText());
                     return "{}";
+                case "progressList":
+                    return PrismEditor.Progress.ListJson();
+                case "progressCancel":
+                    return PrismEditor.Progress.Cancel(root.GetProperty("id").GetInt32()) ? "{\"ok\":true}" : "{\"ok\":false}";
                 case "gizmoTypes":
                     return PrismEditor.SceneHost.GizmoTypes();
                 case "drawGizmos":

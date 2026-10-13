@@ -174,6 +174,7 @@ bool Engine::Initialize(const Config& cfg) {
 
 void Engine::Shutdown() {
     if (!initialized_) return;
+    WaitScriptRebuild();
     if (state_ != PlayState::Edit) ExitPlay();
     if (prefsLoaded_ && prefsDirty_) SavePrefs();
     audio_.Shutdown();
@@ -344,7 +345,59 @@ bool Engine::ScriptSourcesChanged() {
     return true;
 }
 
+bool Engine::BeginRebuildScriptsAsync() {
+    if (asyncCompile_ || !scripts_.Ready() || state_ != PlayState::Edit || !config_.compileScripts) return false;
+    bool any = false;
+    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
+    if (!any) { RebuildScripts(); return false; }   // nothing to compile: unload synchronously
+    scriptSignature_ = h;
+    auto job = std::make_unique<AsyncCompile>();
+    job->start = std::chrono::steady_clock::now();
+    AsyncCompile* j = job.get();
+    fs::path root = config_.projectRoot, out = ScriptAssemblyPath().parent_path();
+    std::vector<std::string> defines = settings_.ScriptingDefineList();
+    job->thread = std::thread([this, j, root, out, defines] {
+        j->ok = scripts_.CompileProject(root, out, "Editor", defines, j->diagnostics);
+        j->done = true;
+    });
+    asyncCompile_ = std::move(job);
+    Log::Info("Compiling scripts in the background...");
+    return true;
+}
+
+double Engine::ScriptRebuildSeconds() const {
+    return asyncCompile_ ? std::chrono::duration<double>(std::chrono::steady_clock::now() - asyncCompile_->start).count() : 0.0;
+}
+
+bool Engine::PollScriptRebuild() {
+    if (!asyncCompile_ || !asyncCompile_->done) return false;
+    asyncCompile_->thread.join();
+    std::unique_ptr<AsyncCompile> job = std::move(asyncCompile_);
+    bool ok = job->ok && scripts_.LoadAssembly(ScriptAssemblyPath());
+    if (!config_.managedDir.empty() && fs::exists(config_.managedDir / "PrismEngine.dll")) WriteScriptSolution(config_.projectRoot, config_.managedDir);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->start).count();
+    scriptDiagnostics_ = job->diagnostics;
+    scriptsOk_ = ok;
+    if (ok) {
+        Log::Info("Scripts compiled and loaded: {} behaviour type(s) in {:.0f} ms", scripts_.ScriptTypes().size(), ms);
+        if (!job->diagnostics.empty()) Log::Warn("{}", job->diagnostics);
+    } else {
+        Log::Error("Script compilation failed:\n{}", job->diagnostics);
+    }
+    return true;
+}
+
+void Engine::WaitScriptRebuild() {
+    if (!asyncCompile_) return;
+    if (asyncCompile_->thread.joinable()) {
+        while (!asyncCompile_->done) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    PollScriptRebuild();
+}
+
 bool Engine::RebuildScripts() {
+    WaitScriptRebuild();
     if (!scripts_.Ready()) return false;
     if (state_ != PlayState::Edit) return false;
     if (!config_.compileScripts) return scriptsOk_;
@@ -405,6 +458,7 @@ void Engine::EditorUpdate(float realDt) {
 
 bool Engine::EnterPlay() {
     if (state_ != PlayState::Edit) return false;
+    WaitScriptRebuild();
     if (IsEditor() && scriptsOk_) scripts_.Lifecycle("exitingEditMode");
     scripts_.StopEditMode(scene_);   // [ExecuteAlways] edit instances end before the snapshot / Play instances
     scripts_.SetExecutionOrder(settings_.executionOrder);

@@ -238,6 +238,17 @@ void EditorApp::DrawGizmo(GameObject& go) {
 }
 
 // ------------------------------ scene view -----------------------------------
+// H: toggle Scene-view visibility of the selection.
+void EditorApp::ToggleSelectionVisibility() {
+    if (!selected_) return;
+    bool hide = !IsSceneHidden(selected_);
+    std::vector<ObjectId> ids = extraSelection_;
+    ids.push_back(selected_);
+    for (ObjectId id : ids)
+        if (GameObject* go = Engine::Get().GetScene().Find(id)) SetSceneFlag(sceneHidden_, *go, hide, true);
+    SaveSceneVisibility();
+}
+
 void EditorApp::DrawSceneView() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     bool open = ImGui::Begin("Scene", &showScene_);
@@ -355,22 +366,7 @@ void EditorApp::DrawSceneView() {
         cam_.pivotDistance = std::max(0.3f, cam_.pivotDistance - step);
     }
 
-    // ---- shortcuts ---------------------------------------------------------------
-    if ((sceneHovered_ || sceneFocused_) && cameraDrag_ == 0 && !io.WantTextInput && !io.KeyCtrl) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) tool_ = Tool::Hand;
-        if (ImGui::IsKeyPressed(ImGuiKey_W, false)) tool_ = Tool::Move;
-        if (ImGui::IsKeyPressed(ImGuiKey_E, false)) tool_ = Tool::Rotate;
-        if (ImGui::IsKeyPressed(ImGuiKey_R, false)) tool_ = Tool::Scale;
-        if (ImGui::IsKeyPressed(ImGuiKey_F, false)) FocusSelection();
-        if (ImGui::IsKeyPressed(ImGuiKey_H, false) && selected_) {   // H: toggle Scene-view visibility of the selection
-            bool hide = !IsSceneHidden(selected_);
-            std::vector<ObjectId> ids = extraSelection_;
-            ids.push_back(selected_);
-            for (ObjectId id : ids)
-                if (GameObject* go = Engine::Get().GetScene().Find(id)) SetSceneFlag(sceneHidden_, *go, hide, true);
-            SaveSceneVisibility();
-        }
-    }
+    // Tool and view keys (Q W E R X F H) are "Scene View" commands of the shortcut manager.
 
     // ---- matrices, picking, gizmo ----------------------------------------------------
     if (viewAnim_) {

@@ -1040,7 +1040,7 @@ bool EditorApp::DrawScriptMenuItems(const std::string& prefix, uint32_t contextC
             Json r = e.Scripts().Call(cmd);
             enabled = r.is_object() && r.value("ok", false);
         }
-        if (ImGui::MenuItem(rest.c_str(), item.shortcut.empty() ? nullptr : item.shortcut.c_str(), false, enabled))
+        if (ImGui::MenuItem(rest.c_str(), ShortcutText("Menu/" + item.path), false, enabled))
             pendingMenu_.push_back({item.path, contextComp});   // run after the menu closes (scripts may open windows)
     }
     return any;

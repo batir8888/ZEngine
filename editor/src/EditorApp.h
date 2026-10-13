@@ -86,6 +86,17 @@ private:
     static constexpr size_t kMaxSteps = 100;
 };
 
+// A key with modifiers ("Ctrl+Shift+S").
+struct KeyCombo {
+    int key = 0;   // ImGuiKey, 0 = none
+    bool ctrl = false, shift = false, alt = false;
+    bool Empty() const { return key == 0; }
+    bool operator==(const KeyCombo& o) const { return key == o.key && ctrl == o.ctrl && shift == o.shift && alt == o.alt; }
+    bool Pressed() const;
+    std::string ToString() const;
+    static KeyCombo Parse(const std::string& text);
+};
+
 struct GizmoState {
     int hoverAxis = -1;
     int activeAxis = -1;
@@ -184,6 +195,69 @@ private:
     void UpdateUIEditing(ImVec2 imgMin, int iw, int ih);
     void DrawDialogs();
     void BuildDefaultLayout(unsigned dockId);
+
+    // Commands and shortcuts (Shortcuts.cpp).
+    struct Command {
+        std::string id, context;   // context: "Global" or "Scene View"
+        KeyCombo defaultKey;
+        std::function<void()> run;
+    };
+    std::vector<Command> commands_;
+    std::map<std::string, KeyCombo> shortcutOverrides_;
+    std::string shortcutProfile_ = "Default";
+    std::unordered_map<std::string, std::string> shortcutTextCache_;
+    bool showShortcuts_ = false, capturingShortcut_ = false, shortcutConflictsOnly_ = false;
+    std::string captureId_, shortcutFilter_;
+    std::string pendingFocusWindow_;
+    void AddCommand(const std::string& id, const std::string& context, const std::string& key, std::function<void()> run);
+    void RegisterCommands();
+    const Command* FindCommand(const std::string& id) const;
+    KeyCombo ShortcutBinding(const std::string& id) const;
+    const char* ShortcutText(const std::string& id);
+    bool RunCommand(const std::string& id);
+    void DispatchShortcuts();
+    std::vector<std::string> ShortcutConflicts(const std::string& id) const;
+    std::vector<std::string> ShortcutProfiles() const;
+    void LoadShortcutProfile(const std::string& name);
+    void SaveShortcutProfile();
+    void SetBinding(const std::string& id, const KeyCombo& k);
+    void DrawShortcutsWindow();
+    void BuildAndRun();
+    void ToggleSelectionVisibility();
+    // Search (Search.cpp).
+    bool showSearch_ = false, searchFocus_ = false;
+    int searchSelected_ = 0;
+    std::string searchText_;
+    void OpenSearch();
+    void DrawSearch();
+    // Layouts (Layouts.cpp).
+    std::string currentLayout_ = "Default", layoutPreset_, pendingLayoutIni_;
+    std::vector<std::string> UserLayouts() const;
+    fs::path LayoutDir() const;
+    Json PanelState() const;
+    void ApplyPanelState(const Json& p);
+    void ApplyLayout(const std::string& name);
+    void SaveLayout(const std::string& name);
+    void DeleteLayout(const std::string& name);
+    void ApplyPendingLayout();
+    void BuildLayout(unsigned dockId);
+    void DrawLayoutMenu();
+    // Status bar and background tasks (Tasks.cpp).
+    struct BackgroundTask {
+        int id = 0, status = 0;   // status: 0 running, 1 succeeded, 2 failed, 3 canceled
+        std::string name, description;
+        float progress = -1;      // < 0 = indeterminate
+        double elapsed = 0;
+        bool cancellable = false;
+    };
+    std::vector<BackgroundTask> tasks_;
+    bool showTasks_ = false;
+    uint64_t statusLogVersion_ = ~0ull;
+    std::string lastLog_;
+    int lastLogLevel_ = 0;
+    void UpdateBackgroundTasks();
+    void DrawStatusBar();
+    void DrawBackgroundTasks();
 
     // C# editor extensions (EditorScripting.cpp).
     void InstallEditorHooks();
@@ -361,6 +435,7 @@ private:
         bool autoRefresh = true;
         int theme = 0;                       // 0 dark, 1 light
         bool consoleCollapse = false, consoleClearOnPlay = false, consoleClearOnBuild = true, consoleErrorPause = false;
+        std::string shortcutProfile = "Default", layout = "Default";
     } prefs_;
     std::string consoleSearch_;
     uint64_t errorPauseSeen_ = 0;   // Log::ErrorCount() already handled by Error Pause
@@ -385,7 +460,7 @@ private:
     int selectedLog_ = -1;
 
     // dialogs
-    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename } dialog_ = Dialog::None;
+    enum class Dialog { None, UnsavedChanges, DeleteAsset, NewProject, BuildResult, Rename, SaveLayout } dialog_ = Dialog::None;
     std::string pendingOpenScene_;
     std::string dialogText_;
     char nameBuf_[256] = {};
