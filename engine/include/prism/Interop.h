@@ -192,6 +192,10 @@ struct ManagedApi {
 
     // UI events: kind 0 = click, 1 = value changed (value carries the new value)
     int (*InvokeEvent)(uint32_t comp, int kind, float value);
+
+    // Compiles all script assemblies of a project (asmdef-aware). optionsJson:
+    // {"projectRoot", "outDir", "platform": "Editor" | "WindowsStandalone64", "defines": [...]}. Returns 1 on success.
+    int (*CompileProject)(const char* optionsJson, char* diagnostics, int diagnosticsCap);
 };
 
 }  // namespace prism

@@ -18,10 +18,13 @@ namespace PrismEngine
         {
             public ScriptLoadContext() : base("PrismScripts", isCollectible: true) { }
 
+            public readonly Dictionary<string, Assembly> Scripts = new(StringComparer.Ordinal);
+
             protected override Assembly? Load(AssemblyName name)
             {
                 // User scripts must bind to the *same* PrismEngine assembly the host is running.
                 if (name.Name == "PrismEngine") return typeof(ScriptHost).Assembly;
+                if (name.Name != null && Scripts.TryGetValue(name.Name, out Assembly? a)) return a;   // sibling script assembly
                 return null;   // everything else resolves through the default context
             }
         }
@@ -55,6 +58,8 @@ namespace PrismEngine
         }
 
         static ScriptLoadContext? s_alc;
+        static readonly List<Assembly> s_assemblies = new();   // loaded script assemblies, dependency order
+        internal static IReadOnlyList<Assembly> Assemblies => s_assemblies;
         static readonly Dictionary<string, ScriptType> s_types = new();
         static readonly Dictionary<uint, ScriptInstance> s_byComp = new();
         static readonly List<(ScriptInstance inst, FieldDesc field, JsonElement value)> s_pendingRefs = new();
@@ -76,28 +81,41 @@ namespace PrismEngine
             Unload();
             try
             {
-                byte[] bytes = File.ReadAllBytes(path);
-                string pdbPath = Path.ChangeExtension(path, ".pdb");
+                // All assemblies of the manifest next to `path` (dependency order); a lone dll otherwise.
+                string dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+                List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).Where(File.Exists).ToList();
+                if (files.Count == 0) files.Add(path);
+
                 var alc = new ScriptLoadContext();
-                Assembly asm;
-                using (var ms = new MemoryStream(bytes))
+                var loaded = new List<Assembly>();
+                foreach (string file in files)
                 {
+                    string pdbPath = Path.ChangeExtension(file, ".pdb");
+                    using var ms = new MemoryStream(File.ReadAllBytes(file));
+                    Assembly asm;
                     if (File.Exists(pdbPath))
                     {
                         using var pdb = new MemoryStream(File.ReadAllBytes(pdbPath));
                         asm = alc.LoadFromStream(ms, pdb);
                     }
                     else asm = alc.LoadFromStream(ms);
+                    alc.Scripts[asm.GetName().Name ?? Path.GetFileNameWithoutExtension(file)] = asm;
+                    loaded.Add(asm);
                 }
                 s_alc = alc;
+                s_assemblies.Clear();
+                s_assemblies.AddRange(loaded);
 
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
-                foreach (Type t in types)
+                foreach (Assembly asm in loaded)
                 {
-                    if (!typeof(MonoBehaviour).IsAssignableFrom(t) || t.IsAbstract || t.IsGenericTypeDefinition) continue;
-                    s_types[t.FullName ?? t.Name] = new ScriptType { Type = t };
+                    Type[] types;
+                    try { types = asm.GetTypes(); }
+                    catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
+                    foreach (Type t in types)
+                    {
+                        if (!typeof(MonoBehaviour).IsAssignableFrom(t) || t.IsAbstract || t.IsGenericTypeDefinition) continue;
+                        s_types[t.FullName ?? t.Name] = new ScriptType { Type = t };
+                    }
                 }
                 return 1;
             }
@@ -111,6 +129,7 @@ namespace PrismEngine
         internal static void Unload()
         {
             s_types.Clear();
+            s_assemblies.Clear();
             s_pendingRefs.Clear();
             s_scheduled.Clear();
             foreach (ScriptInstance i in s_byComp.Values) i.Destroyed = true;

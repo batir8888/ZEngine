@@ -90,7 +90,8 @@ public:
     static std::shared_ptr<Material> FromJson(const Json& j, const std::string& name);
 };
 
-enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model };
+enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model,
+                       AssemblyDefinition };
 const char* AssetTypeName(AssetType t);
 
 struct AssetRecord {

@@ -1174,7 +1174,11 @@ bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
         fs::path rel = fs::relative(it->path(), projectRoot_, ec);
         fs::path dst = outDir / rel;
         if (it->is_directory(ec)) { fs::create_directories(dst, ec); continue; }
-        if (it->path().extension() == ".cs") continue;
+        fs::path ext = it->path().extension();
+        if (ext == ".cs" || ext == ".asmdef" || ext == ".asmref") continue;
+        if ((ext == ".meta") && (it->path().stem().extension() == ".cs" || it->path().stem().extension() == ".asmdef" ||
+                                 it->path().stem().extension() == ".asmref"))
+            continue;
         fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec);
     }
     fs::copy_file(assets.parent_path() / "Assets.meta", outDir / "Assets.meta", fs::copy_options::overwrite_existing, ec);
@@ -1182,13 +1186,16 @@ bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
     fs::copy_file(projectRoot_ / "ProjectSettings" / "ProjectSettings.json", outDir / "ProjectSettings" / "ProjectSettings.json",
                   fs::copy_options::overwrite_existing, ec);
 
-    fs::path asm_ = e.ScriptAssemblyPath();
-    if (fs::exists(asm_)) {
-        fs::create_directories(outDir / "Library" / "ScriptAssemblies", ec);
-        fs::copy_file(asm_, outDir / "Library" / "ScriptAssemblies" / asm_.filename(), fs::copy_options::overwrite_existing, ec);
-        fs::path pdb = asm_;
-        pdb.replace_extension(".pdb");
-        if (fs::exists(pdb)) fs::copy_file(pdb, outDir / "Library" / "ScriptAssemblies" / pdb.filename(), fs::copy_options::overwrite_existing, ec);
+    // Scripts are recompiled for the player: no PRISM_EDITOR symbol, editor-only assemblies left out, optimized code.
+    if (fs::exists(e.ScriptAssemblyPath()) && e.Scripts().Ready()) {
+        fs::path scriptsOut = outDir / "Library" / "ScriptAssemblies";
+        fs::create_directories(scriptsOut, ec);
+        std::string diag;
+        if (!e.Scripts().CompileProject(projectRoot_, scriptsOut, "WindowsStandalone64", e.Settings().ScriptingDefineList(), diag)) {
+            message = "Script compilation for the player failed:\n" + diag;
+            return false;
+        }
+        if (!diag.empty()) Log::Warn("{}", diag);
     }
     // Build report: what ended up in the folder.
     uintmax_t bytes = 0;
@@ -1199,12 +1206,13 @@ bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
         ++files;
         bytes += it->file_size(ec);
         if (it->path().extension() == ".scene") ++scenes;
-        if (it->path().filename() == "Assembly-CSharp.dll") ++scriptsCompiled;
+        if (it->path().extension() == ".dll" && it->path().parent_path().filename() == "ScriptAssemblies") ++scriptsCompiled;
     }
     lastBuildExe_ = outDir / (productName + ".exe");
     message = "Build succeeded:\n" + Narrow(outDir.wstring()) + "\n\n" + std::to_string(files) + " files, " +
               std::format("{:.1f}", (double)bytes / (1024.0 * 1024.0)) + " MB, " + std::to_string(scenes) + " scene(s)" +
-              (scriptsCompiled ? ", scripts compiled" : "") + "\n\nRun " + productName + ".exe";
+              (scriptsCompiled ? ", " + std::to_string(scriptsCompiled) + " script assembl" + (scriptsCompiled == 1 ? "y" : "ies") : "") +
+              "\n\nRun " + productName + ".exe";
     return true;
 }
 
@@ -1425,6 +1433,9 @@ void EditorApp::DrawProjectSettings() {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Solution file used to open scripts in Visual Studio / Rider.\nAuto picks .slnx when the installed Visual Studio supports it.");
         }
+        textField("Scripting defines", s.scriptingDefines);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Preprocessor symbols for all scripts, separated by ';'.\nScripts are recompiled when this changes.");
         if (ImGui::BeginCombo("Start scene", s.startScene.c_str())) {
             for (auto& r : AssetDatabase::Get().All())
                 if (r.type == AssetType::Scene && ImGui::Selectable(r.path.c_str(), r.path == s.startScene)) s.startScene = r.path;

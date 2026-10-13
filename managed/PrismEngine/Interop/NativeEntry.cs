@@ -35,6 +35,7 @@ namespace PrismEngine.Interop
                 m->Shutdown = &Shutdown;
                 m->InvokeCollision = &InvokeCollision;
                 m->InvokeEvent = &InvokeEvent;
+                m->CompileProject = &CompileProject;
                 return 1;
             }
             catch (Exception)
@@ -90,6 +91,31 @@ namespace PrismEngine.Interop
         {
             try { ScriptHost.Unload(); }
             catch (Exception e) { Report(e); }
+        }
+
+        // options: {"projectRoot": "...", "outDir": "...", "platform": "Editor" | "WindowsStandalone64", "defines": ["A", ...]}
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int CompileProject(byte* optionsJson, byte* diag, int diagCap)
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(Native.FromUtf8(optionsJson));
+                var root = doc.RootElement;
+                string Get(string k) => root.TryGetProperty(k, out var v) ? v.GetString() ?? "" : "";
+                var defines = new System.Collections.Generic.List<string>();
+                if (root.TryGetProperty("defines", out var d) && d.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var e in d.EnumerateArray()) defines.Add(e.GetString() ?? "");
+                string platform = Get("platform");
+                if (platform.Length == 0) platform = AssemblyLayout.EditorPlatform;
+                bool ok = ScriptCompiler.CompileProject(Get("projectRoot"), Get("outDir"), platform, defines, out string diagnostics);
+                Native.WriteUtf8(diagnostics, diag, diagCap);
+                return ok ? 1 : 0;
+            }
+            catch (Exception e)
+            {
+                Native.WriteUtf8("compiler crashed: " + e, diag, diagCap);
+                return 0;
+            }
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

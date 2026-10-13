@@ -96,6 +96,7 @@ const char* AssetTypeName(AssetType t) {
         case AssetType::Controller: return "Animator Controller";
         case AssetType::Font: return "Font";
         case AssetType::Model: return "Model";
+        case AssetType::AssemblyDefinition: return "Assembly Definition";
         default: return "Unknown";
     }
 }
@@ -116,6 +117,7 @@ AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
     if (e == ".hlsl" || e == ".shader") return AssetType::Shader;
     if (e == ".wav" || e == ".ogg" || e == ".mp3") return AssetType::Audio;
     if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;
+    if (e == ".asmdef" || e == ".asmref") return AssetType::AssemblyDefinition;
     return AssetType::Unknown;
 }
 

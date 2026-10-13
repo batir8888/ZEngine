@@ -6,6 +6,7 @@
 #include "prism/Prefab.h"
 #include "prism/Profiler.h"
 #include "prism/SceneSerializer.h"
+#include "prism/ScriptSolution.h"
 
 namespace prism {
 
@@ -17,6 +18,7 @@ Json ProjectSettings::ToJson() const {
     j["version"] = version;
     j["startScene"] = startScene;
     j["scriptSolution"] = scriptSolution;
+    j["scriptingDefines"] = scriptingDefines;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["fixedTimestep"] = fixedTimestep;
     Json names = Json::object();
@@ -29,6 +31,22 @@ Json ProjectSettings::ToJson() const {
     return j;
 }
 
+std::vector<std::string> ProjectSettings::ScriptingDefineList() const {
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&]() {
+        size_t a = cur.find_first_not_of(" \t"), b = cur.find_last_not_of(" \t");
+        if (a != std::string::npos) out.push_back(cur.substr(a, b - a + 1));
+        cur.clear();
+    };
+    for (char c : scriptingDefines) {
+        if (c == ';' || c == ',') flush();
+        else cur += c;
+    }
+    flush();
+    return out;
+}
+
 ProjectSettings ProjectSettings::FromJson(const Json& j) {
     ProjectSettings s;
     if (!j.is_object()) return s;
@@ -38,6 +56,7 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     s.startScene = j.value("startScene", s.startScene);
     s.scriptSolution = j.value("scriptSolution", s.scriptSolution);
     if (s.scriptSolution != "sln" && s.scriptSolution != "slnx") s.scriptSolution = "auto";
+    s.scriptingDefines = j.value("scriptingDefines", s.scriptingDefines);
     if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
         s.gravity = {j["gravity"][0].get<float>(), j["gravity"][1].get<float>(), j["gravity"][2].get<float>()};
     s.fixedTimestep = std::clamp(j.value("fixedTimestep", s.fixedTimestep), 0.001f, 0.1f);
@@ -245,7 +264,9 @@ uint64_t HashSources(const fs::path& assetsDir, bool& any) {
     std::vector<std::pair<std::string, uint64_t>> files;
     for (auto it = fs::recursive_directory_iterator(assetsDir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
-        if (!it->is_regular_file(ec) || it->path().extension() != ".cs") continue;
+        if (!it->is_regular_file(ec)) continue;
+        fs::path ext = it->path().extension();
+        if (ext != ".cs" && ext != ".asmdef" && ext != ".asmref") continue;
         any = true;
         uint64_t stamp = (uint64_t)it->last_write_time(ec).time_since_epoch().count() ^ ((uint64_t)it->file_size(ec) * 0x9E3779B97F4A7C15ull);
         files.emplace_back(Narrow(it->path().wstring()), stamp);
@@ -263,6 +284,7 @@ bool Engine::ScriptSourcesChanged() {
     if (!config_.compileScripts) return false;  // player builds run a prebuilt assembly
     bool any;
     uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
     if (h == scriptSignature_) return false;
     return true;
 }
@@ -273,6 +295,7 @@ bool Engine::RebuildScripts() {
     if (!config_.compileScripts) return scriptsOk_;
     bool any = false;
     uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
     scriptSignature_ = h;
     if (!any) {
         scripts_.UnloadAssembly();
@@ -282,7 +305,9 @@ bool Engine::RebuildScripts() {
     }
     auto t0 = std::chrono::steady_clock::now();
     std::string diag;
-    bool ok = scripts_.CompileAndLoad(AssetDatabase::Get().AssetsRoot(), ScriptAssemblyPath(), diag);
+    bool ok = scripts_.CompileAndLoad(config_.projectRoot, ScriptAssemblyPath(), settings_.ScriptingDefineList(), diag);
+    // IDE projects follow the assembly layout (one .csproj per assembly definition).
+    if (!config_.managedDir.empty() && fs::exists(config_.managedDir / "PrismEngine.dll")) WriteScriptSolution(config_.projectRoot, config_.managedDir);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     scriptDiagnostics_ = diag;
     scriptsOk_ = ok;
