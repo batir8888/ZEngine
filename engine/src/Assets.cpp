@@ -15,6 +15,7 @@
 #include <stb/stb_image.h>
 
 #include <fstream>
+#include <unordered_set>
 #include <map>
 #include <sstream>
 
@@ -842,5 +843,190 @@ bool AssetDatabase::SaveAnimatorController(const std::string& ref, const Animato
 std::vector<std::string> AssetDatabase::BuiltinMeshes() { return {"Cube", "Sphere", "Plane", "Cylinder", "Capsule", "Quad"}; }
 std::vector<std::string> AssetDatabase::BuiltinMaterials() { return {"Default", "Checker", "Red", "Green", "Blue", "Yellow", "Unlit"}; }
 std::vector<std::string> AssetDatabase::BuiltinTextures() { return {"White", "Checker", "Soft"}; }
+
+// ---- dependencies, references, duplication, packages (FR-AST-10, FR-AST-12) -----------------------
+namespace {
+
+bool IsHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
+
+// 32-digit lowercase GUIDs mentioned in a text ("<guid>" or "<guid>#sub").
+void CollectGuids(std::string_view text, std::vector<std::string>& out) {
+    size_t run = 0;
+    for (size_t i = 0; i <= text.size(); ++i) {
+        if (i < text.size() && IsHex(text[i])) { ++run; continue; }
+        if (run == 32 && (i - run == 0 || !std::isalnum((unsigned char)text[i - run - 1]))) out.emplace_back(text.substr(i - run, 32));
+        run = 0;
+    }
+}
+
+bool TextualAsset(AssetType t) {
+    switch (t) {
+        case AssetType::Scene: case AssetType::Prefab: case AssetType::Material: case AssetType::Animation:
+        case AssetType::Controller: case AssetType::AudioMixer: case AssetType::InputActions: case AssetType::Text:
+            return true;
+        default: return false;
+    }
+}
+
+}  // namespace
+
+std::vector<std::string> AssetDatabase::ReferencedGuids(std::string_view path) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->isFolder) return {};
+    std::error_code ec;
+    fs::path file = AbsolutePath(path), meta = file;
+    meta += ".meta";
+    auto stamp = fs::last_write_time(file, ec).time_since_epoch().count() ^ (fs::last_write_time(meta, ec).time_since_epoch().count() * 31);
+    auto it = refCache_.find(std::string(path));
+    if (it != refCache_.end() && it->second.first == stamp) return it->second.second;
+    std::vector<std::string> guids;
+    std::string text;
+    if (TextualAsset(rec->type) && ReadTextFile(file, text)) CollectGuids(text, guids);
+    if (ReadTextFile(meta, text)) {   // import settings (e.g. remapped materials), not the asset's own guid
+        Json j = Json::parse(text, nullptr, false);
+        if (j.is_object() && j.contains("importer")) CollectGuids(j["importer"].dump(), guids);
+    }
+    std::string self = rec->guid.ToString();
+    std::sort(guids.begin(), guids.end());
+    guids.erase(std::unique(guids.begin(), guids.end()), guids.end());
+    guids.erase(std::remove(guids.begin(), guids.end(), self), guids.end());
+    refCache_[std::string(path)] = {stamp, guids};
+    return guids;
+}
+
+std::vector<std::string> AssetDatabase::GetDependencies(std::string_view path, bool recursive) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen{std::string(path)};
+    std::vector<std::string> todo{std::string(path)};
+    while (!todo.empty()) {
+        std::string cur = todo.back();
+        todo.pop_back();
+        for (auto& g : ReferencedGuids(cur)) {
+            const AssetRecord* dep = FindByGuid(Guid::Parse(g));
+            if (!dep || !seen.insert(dep->path).second) continue;
+            out.push_back(dep->path);
+            if (recursive) todo.push_back(dep->path);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::string> AssetDatabase::FindReferences(std::string_view path) {
+    std::vector<std::string> out;
+    const AssetRecord* target = FindByPath(path);
+    if (!target) return out;
+    std::string guid = target->guid.ToString();
+    for (auto& r : records_) {
+        if (r.isFolder || r.path == path) continue;
+        auto refs = ReferencedGuids(r.path);
+        if (std::binary_search(refs.begin(), refs.end(), guid)) out.push_back(r.path);
+    }
+    return out;
+}
+
+// Copies an asset next to itself ("Name 1.ext") with a new GUID; the copy keeps the import settings.
+std::string AssetDatabase::DuplicateAsset(std::string_view path) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->isFolder) return {};
+    std::string p(path);
+    size_t slash = p.rfind('/');
+    std::string folder = slash == std::string::npos ? std::string("Assets") : p.substr(0, slash);
+    fs::path src = AbsolutePath(path);
+    std::string stem = Narrow(src.stem().wstring()), ext = Narrow(src.extension().wstring());
+    std::string dst = UniquePath(folder, stem, ext);
+    std::error_code ec;
+    if (!fs::copy_file(src, AbsolutePath(dst), fs::copy_options::none, ec)) return {};
+    std::string text;
+    fs::path meta = src;
+    meta += ".meta";
+    Json j = ReadTextFile(meta, text) ? Json::parse(text, nullptr, false) : Json::object();
+    if (!j.is_object()) j = Json::object();
+    j["guid"] = Guid::Generate().ToString();
+    fs::path dstMeta = AbsolutePath(dst);
+    dstMeta += ".meta";
+    WriteTextFile(dstMeta, j.dump(2) + "\n");
+    Refresh();
+    return dst;
+}
+
+// Package: one JSON file with the assets (files and .meta, GUIDs kept) as base64.
+bool AssetDatabase::ExportPackage(const std::vector<std::string>& paths, const fs::path& file, std::string& error) {
+    Json assets = Json::array();
+    for (auto& p : paths) {
+        const AssetRecord* rec = FindByPath(p);
+        if (!rec || rec->isFolder) continue;
+        std::vector<uint8_t> data;
+        if (!ReadBinaryFile(AbsolutePath(p), data)) { error = "cannot read " + p; return false; }
+        std::string meta;
+        fs::path mp = AbsolutePath(p);
+        mp += ".meta";
+        ReadTextFile(mp, meta);
+        assets.push_back(Json::object({{"path", p}, {"guid", rec->guid.ToString()}, {"meta", meta},
+                                       {"data", Base64Encode(data.data(), data.size())}}));
+    }
+    if (assets.empty()) { error = "nothing to export"; return false; }
+    Json doc = Json::object({{"format", "prism.package"}, {"version", 1}, {"assets", assets}});
+    if (!WriteTextFile(file, doc.dump())) { error = "cannot write " + Narrow(file.wstring()); return false; }
+    return true;
+}
+
+bool AssetDatabase::ReadPackage(const fs::path& file, std::vector<PackageItem>& items, std::string& error) {
+    items.clear();
+    std::string text;
+    if (!ReadTextFile(file, text)) { error = "cannot read the package"; return false; }
+    Json doc = Json::parse(text, nullptr, false);
+    if (!doc.is_object() || doc.value("format", std::string()) != "prism.package" || !doc.contains("assets")) {
+        error = "not a Prism package";
+        return false;
+    }
+    for (auto& a : doc["assets"]) {
+        PackageItem it;
+        it.path = a.value("path", std::string());
+        it.guid = a.value("guid", std::string());
+        it.meta = a.value("meta", std::string());
+        if (it.path.rfind("Assets/", 0) != 0 || it.path.find("..") != std::string::npos) continue;   // stay inside Assets/
+        if (!Base64Decode(a.value("data", std::string()), it.data)) continue;
+        // An asset with the same GUID is replaced where it is now.
+        if (const AssetRecord* existing = FindByGuid(Guid::Parse(it.guid))) {
+            it.target = existing->path;
+            it.status = 1;
+        } else {
+            it.target = it.path;
+            it.status = fs::exists(AbsolutePath(it.path)) ? 2 : 0;   // 2: a different asset already uses the path
+        }
+        items.push_back(std::move(it));
+    }
+    return true;
+}
+
+int AssetDatabase::ImportPackage(const std::vector<PackageItem>& items) {
+    int n = 0;
+    for (auto& it : items) {
+        if (!it.selected) continue;
+        std::string target = it.target;
+        if (it.status == 2) {   // keep the existing file: import under a unique name
+            fs::path p(Widen(target));
+            target = UniquePath(target.substr(0, target.rfind('/')), Narrow(p.stem().wstring()), Narrow(p.extension().wstring()));
+        }
+        fs::path dst = AbsolutePath(target);
+        std::error_code ec;
+        fs::create_directories(dst.parent_path(), ec);
+        std::ofstream f(dst, std::ios::binary);
+        if (!f) continue;
+        f.write((const char*)it.data.data(), (std::streamsize)it.data.size());
+        f.close();
+        fs::path meta = dst;
+        meta += ".meta";
+        Json j = Json::parse(it.meta, nullptr, false);
+        if (!j.is_object()) j = Json::object();
+        j["guid"] = it.guid;
+        WriteTextFile(meta, j.dump(2) + "\n");
+        InvalidateAsset(it.guid);
+        ++n;
+    }
+    Refresh();
+    return n;
+}
 
 }  // namespace prism

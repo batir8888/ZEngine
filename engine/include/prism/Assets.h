@@ -104,6 +104,15 @@ struct AssetRecord {
     bool isFolder = false;
 };
 
+// One asset of a package file (FR-AST-12).
+struct PackageItem {
+    std::string path, guid, meta;   // path inside the package, GUID kept on import
+    std::vector<uint8_t> data;
+    std::string target;             // where it is written
+    int status = 0;                 // 0 new, 1 replaces the asset with the same GUID, 2 path taken by another asset
+    bool selected = true;
+};
+
 class AssetDatabase {
 public:
     static AssetDatabase& Get();
@@ -152,6 +161,18 @@ public:
     int ExtractModelMaterials(std::string_view projectRelativePath);   // returns the number of .mat files written
     void InvalidateAsset(const std::string& guid);
 
+    // References (FR-AST-10): GUIDs mentioned by an asset (its content and import settings), its dependencies
+    // (asset paths, optionally transitive) and the assets that reference it.
+    std::vector<std::string> ReferencedGuids(std::string_view projectRelativePath);
+    std::vector<std::string> GetDependencies(std::string_view projectRelativePath, bool recursive);
+    std::vector<std::string> FindReferences(std::string_view projectRelativePath);
+    std::string DuplicateAsset(std::string_view projectRelativePath);   // returns the new path ("" on failure)
+
+    // Packages (FR-AST-12): assets with their .meta (GUIDs kept) in one file.
+    bool ExportPackage(const std::vector<std::string>& paths, const fs::path& file, std::string& error);
+    bool ReadPackage(const fs::path& file, std::vector<PackageItem>& items, std::string& error);
+    int ImportPackage(const std::vector<PackageItem>& items);   // returns the number of assets written
+
     // Texture import settings (defaults when the .meta has none). Setting them rewrites the .meta and reimports.
     TextureImportSettings GetTextureImportSettings(std::string_view projectRelativePath) const;
     bool SetTextureImportSettings(std::string_view projectRelativePath, const TextureImportSettings& settings);
@@ -195,6 +216,7 @@ private:
         uint64_t stamp = 0;
     };
     std::unordered_map<std::string, PrefabEntry> prefabCache_;
+    std::unordered_map<std::string, std::pair<long long, std::vector<std::string>>> refCache_;   // path -> (stamp, guids)
 };
 
 }  // namespace prism

@@ -1520,6 +1520,7 @@ void EditorApp::ImportExternalFiles(const std::vector<fs::path>& files) {
     auto& db = AssetDatabase::Get();
     std::error_code ec;
     for (auto& f : files) {
+        if (f.extension() == L".prismpackage") { OpenImportPackage(f); continue; }   // packages open the import window
         fs::path dst = db.AbsolutePath(currentFolder_) / f.filename();
         fs::copy_file(f, dst, fs::copy_options::overwrite_existing, ec);
     }
@@ -1750,7 +1751,17 @@ void EditorApp::DrawProject() {
             if (r->type == AssetType::Script && ImGui::MenuItem("Open in editor")) OpenScript(db.AbsolutePath(r->path));
             if (ImGui::MenuItem("Rename", "F2")) { renamingAsset_ = r->path; focusRename_ = true; }
             if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(r->path));
+            if (!r->isFolder && ImGui::MenuItem("Duplicate")) {
+                std::string copy = db.DuplicateAsset(r->path);
+                if (!copy.empty()) { selectedAsset_ = copy; SetStatus("Duplicated as " + copy); }
+            }
             if (ImGui::MenuItem("Delete")) deleteRequest = r->path;
+            ImGui::Separator();
+            if (!r->isFolder && ImGui::MenuItem("Reimport")) ReimportAsset(r->path);
+            if (!r->isFolder && ImGui::MenuItem("Select Dependencies")) ShowAssetDependencies(r->path);
+            if (!r->isFolder && ImGui::MenuItem("Find References In Project")) ShowAssetReferences(r->path, false);
+            if (!r->isFolder && ImGui::MenuItem("Find References In Scene")) ShowAssetReferences(r->path, true);
+            if (ImGui::MenuItem("Export Package...")) OpenExportPackage({r->path});
             DrawScriptMenuItems("Assets/");
             ImGui::EndPopup();
         }

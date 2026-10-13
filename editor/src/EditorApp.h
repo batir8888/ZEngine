@@ -179,6 +179,24 @@ private:
     std::string settingsSection_;   // Project Settings section to open (e.g. "Tags")
     void DrawAssetInspector();
     void DrawModelImportInspector(const AssetRecord& rec, const std::string& ref);
+    // Asset operations (AssetOps.cpp).
+    struct RefResults { std::string title; std::vector<std::string> assets; std::vector<ObjectId> objects; } refResults_;
+    bool showReferences_ = false;
+    void ShowAssetDependencies(const std::string& path);
+    void ShowAssetReferences(const std::string& path, bool inScene);
+    void DrawReferencesWindow();
+    void ReimportAsset(const std::string& path);
+    struct ExportItem { std::string path; bool selected = true, dependency = false; };
+    std::vector<ExportItem> exportItems_;
+    bool exportIncludeDeps_ = true, showExportPackage_ = false, showImportPackage_ = false;
+    std::string exportPath_;
+    std::vector<PackageItem> importItems_;
+    fs::path importPackagePath_;
+    void OpenExportPackage(const std::vector<std::string>& roots);
+    void RefreshExportDependencies();
+    void DrawExportPackage();
+    void OpenImportPackage(const fs::path& file);
+    void DrawImportPackage();
     std::string modelSettingsPath_;
     ModelImportSettings modelSettings_, modelSettingsApplied_;
     std::vector<std::string> modelClipNames_;

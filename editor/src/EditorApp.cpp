@@ -550,6 +550,9 @@ void EditorApp::MainLoop() {
             if (showBuild_) DrawBuildWindow();
             if (showShortcuts_) DrawShortcutsWindow();
             if (showPhysicsDebugger_) DrawPhysicsDebugger();
+            if (showReferences_) DrawReferencesWindow();
+            if (showExportPackage_) DrawExportPackage();
+            if (showImportPackage_) DrawImportPackage();
             if (showTasks_) DrawBackgroundTasks();
             DrawSearch();
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
@@ -702,6 +705,10 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (c == "tool-rect") tool_ = Tool::Rect;
             else if (c.rfind("open-scene:", 0) == 0) RequestOpenScene(c.substr(11));
+            else if (c.rfind("find-refs:", 0) == 0) ShowAssetReferences(c.substr(10), false);
+            else if (c.rfind("find-scene-refs:", 0) == 0) ShowAssetReferences(c.substr(16), true);
+            else if (c.rfind("deps:", 0) == 0) ShowAssetDependencies(c.substr(5));
+            else if (c.rfind("export-package:", 0) == 0) OpenExportPackage({c.substr(15)});
             else if (c.rfind("focus:", 0) == 0) pendingFocusWindow_ = c.substr(6);
             else if (c == "physics-debug") { showPhysicsDebugger_ = true; physDebug_.colliders = physDebug_.contacts = true; }
             else if (c.rfind("draw-mode:", 0) == 0) drawMode_ = std::atoi(c.c_str() + 10);
@@ -1278,6 +1285,13 @@ void EditorApp::DrawMenuBar() {
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Refresh")) { db.Refresh(); if (editing) e.RebuildScripts(); }
+        if (ImGui::MenuItem("Reimport All")) { db.InvalidateCaches(); db.Refresh(); SetStatus("All assets reimported"); }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Import Package...")) {
+            if (auto f = PickOpenFile(window_.Handle(), L"Import package", L"prismpackage")) OpenImportPackage(*f);
+        }
+        if (ImGui::MenuItem("Export Package...", nullptr, false, !selectedAsset_.empty() || currentFolder_ != "Assets"))
+            OpenExportPackage({selectedAsset_.empty() ? currentFolder_ : selectedAsset_});
         if (ImGui::MenuItem("Open C# Project")) OpenCSharpProject();
         DrawScriptMenuItems("Assets/");
         ImGui::EndMenu();
@@ -1551,16 +1565,16 @@ void EditorApp::DrawDialogs() {
                     break;
                 }
                 case Dialog::DeleteAsset: {
-                    ImGui::Text("Delete '%s'?\nThis cannot be undone.", dialogText_.c_str());
+                    ImGui::Text("Delete '%s'?\nIt is moved to the Recycle Bin.", dialogText_.c_str());
                     ImGui::Spacing();
                     if (ImGui::Button("Delete", ImVec2(110, 0))) {
                         auto& db = AssetDatabase::Get();
                         std::error_code ec;
                         fs::path p = db.AbsolutePath(dialogText_);
-                        fs::remove_all(p, ec);
                         fs::path meta = p;
                         meta += ".meta";
-                        fs::remove(meta, ec);
+                        if (!MoveToRecycleBin(p)) fs::remove_all(p, ec);   // no Recycle Bin (e.g. network drive): delete
+                        if (fs::exists(meta, ec) && !MoveToRecycleBin(meta)) fs::remove(meta, ec);
                         db.Refresh();
                         if (selectedAsset_ == dialogText_) selectedAsset_.clear();
                         dialog_ = Dialog::None;
