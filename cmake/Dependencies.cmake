@@ -95,6 +95,20 @@ if(MSVC)
   set_source_files_properties("${box3d_SOURCE_DIR}/src/wide8.c" PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 endif()
 
+# --- Box2D v3 (MIT, Erin Catto): 2D rigid bodies, colliders, sensors, joints and queries ------------------------
+FetchContent_Declare(box2d
+  URL https://github.com/erincatto/box2d/archive/refs/tags/v3.1.1.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  SOURCE_SUBDIR prism-no-cmake)   # download only; built below like Box3D
+FetchContent_MakeAvailable(box2d)
+file(GLOB BOX2D_SOURCES CONFIGURE_DEPENDS "${box2d_SOURCE_DIR}/src/*.c")
+add_library(box2d STATIC ${BOX2D_SOURCES})
+target_include_directories(box2d PUBLIC "${box2d_SOURCE_DIR}/include" PRIVATE "${box2d_SOURCE_DIR}/src")
+set_target_properties(box2d PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS YES)
+if(MSVC)
+  target_compile_options(box2d PRIVATE /W3 /wd4244 /wd4267 /wd4996)
+endif()
+
 # --- .NET hosting (nethost) from the installed apphost pack ----------------
 if(DEFINED ENV{DOTNET_ROOT})
   set(_dotnet_root "$ENV{DOTNET_ROOT}")

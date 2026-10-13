@@ -120,6 +120,8 @@ namespace PrismEngine
         public Action? Awake, OnEnable, Start, Update, LateUpdate, FixedUpdate, OnDisable, OnDestroy;
         public Action<Collision>? OnCollisionEnter, OnCollisionExit;
         public Action<Collider>? OnTriggerEnter, OnTriggerExit;
+        public Action<Collision2D>? OnCollisionEnter2D, OnCollisionExit2D;
+        public Action<Collider2D>? OnTriggerEnter2D, OnTriggerExit2D;
         public readonly List<Coroutine> Coroutines = new();
         public bool Destroyed;
     }

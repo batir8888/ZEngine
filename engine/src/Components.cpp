@@ -1,4 +1,5 @@
 #include "prism/Navigation.h"
+#include "prism/Physics2D.h"
 #include "prism/Engine.h"
 #include "prism/Components.h"
 
@@ -702,6 +703,7 @@ void RegisterBuiltinComponents() {
     done = true;
     ComponentRegistry::Register<Transform>("Transform", false);
     RegisterNavigationComponents();
+    RegisterPhysics2DComponents();
     ComponentRegistry::Register<Camera>("Camera");
     ComponentRegistry::Register<Light>("Light");
     ComponentRegistry::Register<PostProcess>("PostProcess");

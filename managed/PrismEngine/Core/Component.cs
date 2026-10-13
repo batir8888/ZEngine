@@ -71,6 +71,7 @@ namespace PrismEngine
             if (t == typeof(AI.NavMeshSurface)) return "NavMeshSurface";
             if (t == typeof(AI.OffMeshLink)) return "OffMeshLink";
             if (t == typeof(Timeline.PlayableDirector)) return "PlayableDirector";
+            if (Physics2DTypes.NameOf(t) is { } p2d) return p2d;
             return null;
         }
 
@@ -112,6 +113,7 @@ namespace PrismEngine
                 "NavMeshSurface" => new AI.NavMeshSurface(),
                 "OffMeshLink" => new AI.OffMeshLink(),
                 "PlayableDirector" => new Timeline.PlayableDirector(),
+                _ when Physics2DTypes.Create(type) is { } c2d => c2d,
                 "Script" => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go),
                 _ => null
             };

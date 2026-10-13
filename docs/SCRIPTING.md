@@ -748,6 +748,32 @@ Lock/Unlock (Git LFS). «Create Repository Here» создаёт репозит�
 256), `*NonAlloc` заполняют переданный массив. `RaycastBatch` выполняет набор лучей за один вызов и пишет
 результат `i`‑й команды в `results[i]` (пустой `RaycastHit`, если попадания нет).
 
+## 2D-физика
+
+Отдельный мир Box2D в плоскости XY (ось Z — поворот): **Rigidbody2D**, коллайдеры **Box/Circle/Capsule/Polygon/Edge
+Collider2D**, суставы `*Joint2D` и эффекторы `*Effector2D`. Коллайдеры без Rigidbody2D — статические; коллайдеры
+дочерних объектов без собственного тела входят в тело родителя. Эффектор работает с коллайдером своего объекта,
+отмеченным *Used By Effector* (Area/Point/Buoyancy — триггер, Surface/Platform — обычный коллайдер). Гравитация 2D —
+Project Settings → *Physics & Time*, матрица слоёв общая с 3D.
+
+```csharp
+public class Jumper : MonoBehaviour
+{
+    Rigidbody2D rb;
+    void Start() => rb = GetComponent<Rigidbody2D>();
+    void FixedUpdate()
+    {
+        bool grounded = Physics2D.Raycast(rb.position, Vector2.down, 0.6f, ~(1 << gameObject.layer));
+        if (grounded && Input.GetKeyDown(KeyCode.Space)) rb.AddForce(Vector2.up * 6f, ForceMode2D.Impulse);
+    }
+    void OnCollisionEnter2D(Collision2D c) => Debug.Log($"{c.gameObject.name}, нормаль {c.GetContact(0).normal}");
+    void OnTriggerEnter2D(Collider2D other) => Destroy(other.gameObject);
+}
+```
+
+Нормаль контакта направлена от другого объекта к получателю. Запросы (`Raycast`, `RaycastAll`, `Linecast`,
+`OverlapCircle/Box/Point` и `*All`, `CircleCast`, `BoxCast`) по умолчанию не видят триггеры — `Physics2D.queriesHitTriggers`.
+
 ## Модели, частицы, спрайты, постобработка
 
 * **Модели**: перетащите `.gltf`/`.glb` в Project — формат импортируется автоматически; двойной клик (или
