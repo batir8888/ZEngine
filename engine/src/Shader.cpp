@@ -251,6 +251,7 @@ int ShaderAsset::TextureIndex(const std::string& name) const {
 bool ShaderAsset::Parse(const std::string& text, const std::string& path, ShaderAsset& s) {
     s = {};
     s.path = path;
+    s.source = text;
     std::istringstream in(text);
     std::string line;
     int lineNo = 0;

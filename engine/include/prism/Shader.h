@@ -59,6 +59,7 @@ struct ShaderAsset {
     std::string program;      // HLSL between HLSLPROGRAM and ENDHLSL (pragmas removed)
     int programLine = 1;      // line of the program in the file (for error messages)
     std::vector<std::string> errors;
+    std::string source;       // the whole file (for shader graphs: the generated code)
 
     bool Transparent() const { return blend != 0 || queue >= 2500; }
     // Every keyword that selects a variant.

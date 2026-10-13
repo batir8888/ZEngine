@@ -503,7 +503,7 @@ bool Renderer::DrawCustom(const std::shared_ptr<ShaderAsset>& shader, const Mate
     for (auto& k : ShaderGlobals::Keywords()) enabled.insert(k);
     if (mr) for (auto& k : mr->keywords) enabled.insert(k);
     std::vector<std::string> active = s.ResolveKeywords(enabled);
-    std::string key = mat.shader + "|" + std::to_string(db.AssetFileStamp(mat.shader)) + "|";
+    std::string key = mat.shader + "|" + std::to_string(db.ShaderStamp(mat.shader)) + "|";
     for (auto& k : active) key += k + ";";
     CustomProgram* p = GetProgram(s, key, active);
     if (!p) return false;

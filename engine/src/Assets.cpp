@@ -2,6 +2,8 @@
 #include "prism/Prefab.h"
 #include "prism/Packages.h"
 #include "prism/Shader.h"
+#include "prism/ShaderGraph.h"
+#include <set>
 
 #include "prism/Audio.h"
 #include "prism/ScriptTemplates.h"
@@ -132,6 +134,7 @@ AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
     if (e == ".cs") return AssetType::Script;
     if (e == ".hlsl" || e == ".shader") return AssetType::Shader;
     if (e == ".compute") return AssetType::ComputeShader;
+    if (e == ".shadergraph" || e == ".shadersubgraph") return AssetType::Shader;
     if (e == ".wav" || e == ".ogg" || e == ".mp3") return AssetType::Audio;
     if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;
     if (e == ".asmdef" || e == ".asmref") return AssetType::AssemblyDefinition;
@@ -863,15 +866,53 @@ uint64_t AssetDatabase::AssetFileStamp(const std::string& ref) {
     return ec ? 0 : (uint64_t)t.time_since_epoch().count();
 }
 
-std::shared_ptr<ShaderAsset> AssetDatabase::LoadShader(const std::string& ref) {
+uint64_t AssetDatabase::ShaderStamp(const std::string& ref) {
     uint64_t stamp = AssetFileStamp(ref);
+    std::string path = PathFromRef(ref);
+    auto endsWith = [&](const char* ext) { size_t n = std::strlen(ext); return path.size() >= n && path.compare(path.size() - n, n, ext) == 0; };
+    if (stamp == 0 || (!endsWith(".shadergraph") && !endsWith(".shadersubgraph"))) return stamp;
+    // Graphs: also the sub graphs they call (recursively, at most a few levels).
+    std::vector<std::string> todo{ref};
+    std::set<std::string> seen;
+    while (!todo.empty() && seen.size() < 64) {
+        std::string cur = todo.back();
+        todo.pop_back();
+        if (!seen.insert(cur).second) continue;
+        if (cur != ref) stamp = stamp * 1099511628211ull ^ AssetFileStamp(cur);
+        std::string text;
+        if (!ReadTextFile(AbsolutePath(PathFromRef(cur)), text)) continue;
+        Json j = Json::parse(text, nullptr, false);
+        if (j.is_object() && j.contains("nodes"))
+            for (auto& n : j["nodes"])
+                if (n.value("type", std::string()) == "SubGraph" && n.contains("params")) todo.push_back(n["params"].value("asset", std::string()));
+    }
+    return stamp;
+}
+
+std::shared_ptr<ShaderAsset> AssetDatabase::LoadShader(const std::string& ref) {
+    uint64_t stamp = ShaderStamp(ref);
     if (stamp == 0) return nullptr;
     auto it = shaderCache_.find(ref);
     if (it != shaderCache_.end() && it->second.first == stamp) return it->second.second;
     std::string path = PathFromRef(ref), text;
     if (!ReadTextFile(AbsolutePath(path), text)) return nullptr;
     auto s = std::make_shared<ShaderAsset>();
-    ShaderAsset::Parse(text, path, *s);
+    bool graph = path.size() > 12 && path.compare(path.size() - 12, 12, ".shadergraph") == 0;
+    bool subgraph = path.size() > 15 && path.compare(path.size() - 15, 15, ".shadersubgraph") == 0;
+    if (graph || subgraph) {
+        // Shader graphs are compiled to shader code first.
+        ShaderGraph g;
+        if (!ShaderGraph::FromJson(Json::parse(text, nullptr, false), g)) {
+            s->path = path;
+            s->errors.push_back(path + ": not a valid shader graph");
+        } else {
+            ShaderGraphOutput out = GenerateShader(g, "Shader Graphs/" + Narrow(fs::path(Widen(path)).stem().wstring()), path);
+            ShaderAsset::Parse(out.shaderText, path, *s);
+            for (auto& e : out.errors) s->errors.push_back(path + ": " + e);
+        }
+    } else {
+        ShaderAsset::Parse(text, path, *s);
+    }
     shaderCache_[ref] = {stamp, s};
     return s;
 }
