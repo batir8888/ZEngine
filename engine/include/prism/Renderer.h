@@ -25,6 +25,11 @@ struct RenderTarget {
     ComPtr<ID3D11DepthStencilView> dsv;
 };
 
+// Scene view draw modes (FR-SV-05).
+enum class DrawMode : int {
+    Shaded = 0, Wireframe = 1, ShadedWireframe = 2, Unlit = 3, LightingOnly = 4, Normals = 5, UVChecker = 6, Overdraw = 7, Mipmaps = 8
+};
+
 struct ViewParams {
     Mat4 view;
     Mat4 proj;
@@ -33,7 +38,8 @@ struct ViewParams {
     bool useSkybox = true;
     bool drawDebugLines = true;
     bool shadows = true;
-    bool wireframe = false;
+    bool wireframe = false;            // same as drawMode = Wireframe
+    DrawMode drawMode = DrawMode::Shaded;
     PostSettings post;                 // HDR + image effects when post.enabled
     const std::unordered_set<ObjectId>* hidden = nullptr;   // editor scene visibility: objects not drawn
     int cullingMask = -1;              // camera culling mask: objects on layers outside it are not drawn
@@ -126,7 +132,7 @@ private:
     ComPtr<ID3D11PixelShader> psMesh_, psSky_, psLine_;
     ComPtr<ID3D11InputLayout> layoutMesh_, layoutLine_;
     ComPtr<ID3D11Buffer> cbFrame_, cbObject_, cbMaterial_, cbShadow_;
-    ComPtr<ID3D11RasterizerState> rsSolid_, rsNoCull_, rsWire_, rsShadow_;
+    ComPtr<ID3D11RasterizerState> rsSolid_, rsNoCull_, rsWire_, rsShadow_, rsWireOverlay_;
     ComPtr<ID3D11DepthStencilState> dsDefault_, dsLines_, dsOff_;
     ComPtr<ID3D11BlendState> bsOpaque_, bsAlpha_;
     ComPtr<ID3D11SamplerState> samLinear_;

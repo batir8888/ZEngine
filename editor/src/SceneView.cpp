@@ -607,7 +607,15 @@ void EditorApp::DrawSceneView() {
     // Compact options row.
     ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
-    if (ImGui::Button(wireframe_ ? "Wireframe" : "Shaded")) wireframe_ = !wireframe_;
+    static const char* kDrawModes[] = {"Shaded", "Wireframe", "Shaded Wireframe", "Unlit", "Lighting Only", "Normals", "UV Checker", "Overdraw", "Mipmaps"};
+    ImGui::SetNextItemWidth(130);
+    if (ImGui::BeginCombo("##drawmode", kDrawModes[std::clamp(drawMode_, 0, 8)])) {
+        for (int m = 0; m < 9; ++m) {
+            if (m == 3 || m == 5) ImGui::Separator();
+            if (ImGui::Selectable(kDrawModes[m], m == drawMode_)) drawMode_ = m;
+        }
+        ImGui::EndCombo();
+    }
     ImGui::SameLine();
     ImGui::Checkbox("Grid", &showGrid_);
     ImGui::SameLine();
@@ -1352,8 +1360,9 @@ void EditorApp::RenderViews() {
         vp.proj = cam_.Projection(aspect);
         vp.cameraPos = cam_.position;
         vp.clearColor = {0.18f, 0.2f, 0.24f, 1};
-        vp.wireframe = wireframe_;
-        vp.useSkybox = true;
+        vp.drawMode = (DrawMode)drawMode_;
+        vp.useSkybox = drawMode_ != (int)DrawMode::Overdraw;
+        if (drawMode_ == (int)DrawMode::Overdraw) vp.clearColor = {0, 0, 0, 1};
         vp.hidden = sceneHidden_.empty() ? nullptr : &sceneHidden_;
         renderer_.RenderScene(scene, vp, *sceneRT_);
     }
