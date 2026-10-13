@@ -5,6 +5,7 @@
 
 #include "prism/Assets.h"
 #include "prism/Components.h"
+#include "prism/Engine.h"
 #include "prism/ImageIO.h"
 #include "prism/ProjectLock.h"
 #include "prism/ProjectVersion.h"
@@ -204,12 +205,62 @@ static void TestProjectVersion() {
     fs::remove_all(root, ec);
 }
 
+// Sprites: sorting groups, then sorting layers, then order in layer, then depth (FR-2D-07).
+static void TestSpriteSorting() {
+    RegisterBuiltinComponents();
+    Scene s;
+    ProjectSettings ps;
+    ps.sortingLayers = {"Background", "Characters", "Foreground"};
+    auto make = [&](const char* name, const char* layer, int order, Vec3 pos, Transform* parent = nullptr) {
+        GameObject* go = s.Create(name, parent);
+        go->transform->localPosition = pos;
+        auto* sp = static_cast<SpriteRenderer*>(go->AddComponent("SpriteRenderer"));
+        sp->sortingLayer = layer;
+        sp->sortingOrder = order;
+        return go;
+    };
+    make("fg", "Foreground", -5, {0, 0, 0});
+    make("bg", "Background", 10, {0, 0, 0});
+    make("defaultFar", "Default", 0, {0, 0, 9});
+    make("defaultNear", "Default", 0, {0, 0, 1});
+    make("charHigh", "Characters", 3, {0, 0, 0});
+    // A character made of parts: the group sorts as one unit on Characters/1, below charHigh.
+    GameObject* hero = s.Create("hero");
+    auto* g = static_cast<SortingGroup*>(hero->AddComponent("SortingGroup"));
+    g->sortingLayer = "Characters";
+    g->sortingOrder = 1;
+    make("heroArm", "Foreground", 100, {0, 0, 0}, hero->transform);   // would be on top of everything without the group
+    make("heroBody", "Default", 0, {0, 0, 0}, hero->transform);
+    auto order = Renderer::SpriteDrawOrder(s, {0, 0, -10}, {0, 0, 1}, ps);
+    std::vector<std::string> names;
+    for (auto* sp : order) names.push_back(sp->gameObject->name);
+    std::vector<std::string> expect = {"defaultFar", "defaultNear", "bg", "heroBody", "heroArm", "charHigh", "fg"};
+    CHECK(names == expect);
+    // Custom axis (top-down 2D): higher Y is further away and drawn first.
+    ProjectSettings axis;
+    axis.transparencySortMode = 3;
+    axis.transparencySortAxis = {0, 1, 0};
+    Scene s2;
+    for (int i = 0; i < 3; ++i) {
+        GameObject* go = s2.Create("y" + std::to_string(i));
+        go->transform->localPosition = {0, (float)i, 0};
+        go->AddComponent("SpriteRenderer");
+    }
+    auto o2 = Renderer::SpriteDrawOrder(s2, {0, 0, -10}, {0, 0, 1}, axis);
+    CHECK(o2.size() == 3 && o2[0]->gameObject->name == "y2" && o2[2]->gameObject->name == "y0");
+    // Settings round trip.
+    ProjectSettings back = ProjectSettings::FromJson(axis.ToJson());
+    CHECK(back.transparencySortMode == 3 && back.transparencySortAxis.y == 1.0f);
+    CHECK(ProjectSettings::FromJson(ps.ToJson()).SortingLayerIndex("Foreground") == 3);
+}
+
 int main() {
     TestMath();
     TestProjectLock();
     TestProjectVersion();
     TestScene();
     TestRender();
+    TestSpriteSorting();
     if (g_failures == 0) std::printf("ALL OK\n");
     else std::printf("%d FAILURE(S)\n", g_failures);
     return g_failures == 0 ? 0 : 1;

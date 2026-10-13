@@ -1,3 +1,4 @@
+#include "prism/Engine.h"
 #include "prism/Renderer.h"
 
 #include <d3dcompiler.h>
@@ -1355,6 +1356,39 @@ void Renderer::ComputeLods(Scene& scene, const ViewParams& vp) {
     }
 }
 
+// Sort key: sorting group (layer, order) if any, the sprite's own (layer, order), then depth by the project's mode.
+std::vector<SpriteRenderer*> Renderer::SpriteDrawOrder(Scene& scene, Vec3 camPos, Vec3 camFwd, const ProjectSettings& ps) {
+    struct Item { SpriteRenderer* sp; float dist; int gLayer, gOrder, layer, order; };
+    std::vector<Item> items;
+    for (GameObject* go : scene.Objects()) {
+        auto* sp = go->GetComponent<SpriteRenderer>();
+        if (!sp || !sp->enabled || !go->ActiveInHierarchy()) continue;
+        Vec3 pos = go->transform->Position();
+        float dist = ps.transparencySortMode == 1 ? Length(pos - camPos)
+                   : ps.transparencySortMode == 3 ? Dot(pos, ps.transparencySortAxis)
+                                                  : Dot(pos - camPos, camFwd);
+        int layer = ps.SortingLayerIndex(sp->sortingLayer);
+        Item item{sp, dist, layer, sp->sortingOrder, layer, sp->sortingOrder};
+        for (Transform* t = go->transform; t; t = t->Parent())
+            if (auto* g = t->gameObject->GetComponent<SortingGroup>(); g && g->enabled) {
+                item.gLayer = ps.SortingLayerIndex(g->sortingLayer);
+                item.gOrder = g->sortingOrder;
+                break;
+            }
+        items.push_back(item);
+    }
+    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        if (a.gLayer != b.gLayer) return a.gLayer < b.gLayer;
+        if (a.gOrder != b.gOrder) return a.gOrder < b.gOrder;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        if (a.order != b.order) return a.order < b.order;
+        return a.dist > b.dist;
+    });
+    std::vector<SpriteRenderer*> out;
+    for (auto& i : items) out.push_back(i.sp);
+    return out;
+}
+
 void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt) {
     PRISM_PROFILE("Render.Scene");
     stats_ = {};
@@ -1694,23 +1728,18 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     // Sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written.
     {
         struct PVert { float x, y, z, u, v, r, g, b, a; };
-        struct SpriteItem { SpriteRenderer* sp; Texture* tex; float dist; };
+        struct SpriteItem { SpriteRenderer* sp; Texture* tex; };
         std::vector<SpriteItem> sprites;
         std::vector<std::shared_ptr<Texture>> texKeep;
         Vec3 camFwd{vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]};
-        for (GameObject* go : scene.Objects()) {
-            auto* sp = go->GetComponent<SpriteRenderer>();
-            if (!sp || !sp->enabled || !go->ActiveInHierarchy() || IsHidden(go)) continue;
+        for (SpriteRenderer* sp : SpriteDrawOrder(scene, vp.cameraPos, camFwd, Engine::Get().Settings())) {
+            if (IsHidden(sp->gameObject)) continue;
             Texture* tex = nullptr;
             if (!sp->sprite.empty()) {
                 if (auto t = db.LoadTexture(sp->sprite)) { texKeep.push_back(t); tex = t.get(); }
             }
-            sprites.push_back({sp, tex, Dot(go->transform->Position() - vp.cameraPos, camFwd)});
+            sprites.push_back({sp, tex});
         }
-        std::stable_sort(sprites.begin(), sprites.end(), [](const SpriteItem& a, const SpriteItem& b) {
-            if (a.sp->sortingOrder != b.sp->sortingOrder) return a.sp->sortingOrder < b.sp->sortingOrder;
-            return a.dist > b.dist;
-        });
         if (!sprites.empty()) {
             auto lin = [](float c) { return std::pow(std::max(c, 0.0f), 2.2f); };
             context_->IASetInputLayout(layoutParticle_.Get());

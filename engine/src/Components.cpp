@@ -1,3 +1,4 @@
+#include "prism/Engine.h"
 #include "prism/Components.h"
 
 #include "prism/Animation.h"
@@ -328,12 +329,62 @@ void SpriteRenderer::Describe(IArchive& ar) {
     ar.Colour(P("color"), color);
     ar.Bool(P("flipX"), flipX);
     ar.Bool(P("flipY"), flipY);
+    PropInfo sl = P("sortingLayer");
+    sl.sortingLayer = true;
+    ar.Text(sl, sortingLayer);
     ar.Int(P("sortingOrder"), sortingOrder);
     ar.Float(P("pixelsPerUnit"), pixelsPerUnit);
     ar.Int(P("columns"), columns);
     ar.Int(P("rows"), rows);
     ar.Int(P("frame"), frame);
     ar.Bool(P("pointFilter"), pointFilter);
+}
+
+void WindZone::Describe(IArchive& ar) {
+    static const char* kModes[] = {"Directional", "Spherical"};
+    ar.Choice(P("mode"), mode, kModes, 2);
+    ar.Float(P("radius"), radius);   // spherical zones
+    ar.Float(P("main"), main);
+    ar.Float(P("turbulence"), turbulence);
+    ar.Float(P("pulseMagnitude"), pulseMagnitude);
+    ar.Float(P("pulseFrequency"), pulseFrequency);
+}
+
+std::vector<WindZone*> WindZone::Collect(Scene& scene) {
+    std::vector<WindZone*> v;
+    for (GameObject* go : scene.Objects())
+        if (auto* w = go->GetComponent<WindZone>(); w && w->enabled && go->ActiveInHierarchy()) v.push_back(w);
+    return v;
+}
+
+Vec3 WindZone::WindAt(const std::vector<WindZone*>& zones, Vec3 p, float t) {
+    Vec3 total{0, 0, 0};
+    for (WindZone* z : zones) {
+        Transform* tr = z->gameObject->transform;
+        float pulse = 1.0f + z->pulseMagnitude * std::sin(t * z->pulseFrequency * 6.2831853f * 60.0f) * 0.5f;
+        // Cheap smooth turbulence: a few sines over space and time.
+        Vec3 turb{std::sin(p.x * 0.37f + t * 1.7f) + std::sin(p.z * 0.23f + t * 2.3f), std::sin(p.y * 0.31f + t * 1.3f) * 0.5f,
+                  std::sin(p.z * 0.41f + t * 1.9f) + std::sin(p.x * 0.29f + t * 2.9f)};
+        if (z->mode == 0) {
+            Vec3 dir = tr->Rotation().Rotate({0, 0, 1});
+            total += dir * (z->main * pulse) + turb * (z->turbulence * 0.5f);
+        } else {
+            Vec3 d = p - tr->Position();
+            float dist = Length(d);
+            if (dist >= z->radius || z->radius <= 0) continue;
+            float fall = 1.0f - dist / z->radius;
+            Vec3 dir = dist > 1e-4f ? d * (1.0f / dist) : Vec3{0, 1, 0};
+            total += (dir * (z->main * pulse) + turb * (z->turbulence * 0.5f)) * fall;
+        }
+    }
+    return total;
+}
+
+void SortingGroup::Describe(IArchive& ar) {
+    PropInfo sl = P("sortingLayer");
+    sl.sortingLayer = true;
+    ar.Text(sl, sortingLayer);
+    ar.Int(P("sortingOrder"), sortingOrder);
 }
 
 // ---- particles --------------------------------------------------------------------------------
@@ -362,6 +413,7 @@ void ParticleSystem::Describe(IArchive& ar) {
     ar.Colour(P("endColor"), endColor);
     ar.Float(P("sizeEnd"), sizeEnd);
     ar.Float(P("gravity"), gravity);
+    ar.Float(PRange("externalForces", 0, 5), externalForces);
     ar.Bool(P("worldSpace"), worldSpace);
     ar.AssetRef(PAsset("texture", "Texture"), texture);
     ar.Choice(P("blend"), blend, kBlend, 2);
@@ -431,7 +483,7 @@ void ParticleSystem::Emit(int count) {
     }
 }
 
-void ParticleSystem::Simulate(float dt, const Vec3& worldGravity) {
+void ParticleSystem::Simulate(float dt, const Vec3& worldGravity, const std::vector<WindZone*>* wind) {
     if (dt <= 0) return;
     if (playing) {
         systemTime += dt;
@@ -449,6 +501,8 @@ void ParticleSystem::Simulate(float dt, const Vec3& worldGravity) {
         }
     }
     Vec3 g = worldGravity * gravity;
+    bool windy = wind && !wind->empty() && externalForces != 0.0f;
+    Transform* tr = gameObject ? gameObject->transform : nullptr;
     for (size_t i = 0; i < particles.size();) {
         Particle& p = particles[i];
         p.age += dt;
@@ -458,6 +512,12 @@ void ParticleSystem::Simulate(float dt, const Vec3& worldGravity) {
             continue;
         }
         p.velocity += g * dt;
+        if (windy) {
+            Vec3 world = worldSpace || !tr ? p.position : tr->LocalToWorld().TransformPoint(p.position);
+            Vec3 w = WindZone::WindAt(*wind, world, systemTime + p.age) * externalForces;
+            if (!worldSpace && tr) w = tr->Rotation().Inverse().Rotate(w);
+            p.velocity += w * dt;
+        }
         p.position += p.velocity * dt;
         p.rotation += p.angularVelocity * dt;
         ++i;
@@ -634,6 +694,8 @@ void RegisterBuiltinComponents() {
     ComponentRegistry::Register<CapsuleCollider>("CapsuleCollider");
     ComponentRegistry::Register<Terrain>("Terrain");
     ComponentRegistry::Register<SpriteRenderer>("SpriteRenderer");
+    ComponentRegistry::Register<SortingGroup>("SortingGroup");
+    ComponentRegistry::Register<WindZone>("WindZone");
     ComponentRegistry::Register<ParticleSystem>("ParticleSystem");
     ComponentRegistry::Register<MeshCollider>("MeshCollider");
     ComponentRegistry::Register<CharacterController>("CharacterController");

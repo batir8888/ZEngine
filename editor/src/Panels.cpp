@@ -547,6 +547,7 @@ public:
     explicit InspectorArchive(EditorApp& app, std::function<bool(const char*, std::string&, const char*)> picker)
         : app_(app), picker_(std::move(picker)) {}
     bool changed = false;
+    bool addSortingLayerRequest = false;   // "Add Sorting Layer..." picked in a sorting layer field
 
     // Prefab instances: overridden properties are drawn in blue.
     const std::unordered_set<std::string>* overrides = nullptr;
@@ -587,6 +588,18 @@ public:
         if (p.hidden) return;
         Label(p);
         ImGui::PushID(p.name);
+        if (p.sortingLayer) {
+            auto layers = Engine::Get().Settings().AllSortingLayers();
+            if (ImGui::BeginCombo("##v", v.c_str())) {
+                for (auto& l : layers)
+                    if (ImGui::Selectable(l.c_str(), l == v)) { v = l; changed = true; }
+                ImGui::Separator();
+                if (ImGui::Selectable("Add Sorting Layer...")) { addSortingLayerRequest = true; }
+                ImGui::EndCombo();
+            }
+            ImGui::PopID();
+            return;
+        }
         char buf[256];
         std::snprintf(buf, sizeof(buf), "%s", v.c_str());
         if (ImGui::InputText("##v", buf, sizeof(buf))) { v = buf; changed = true; }
@@ -1097,6 +1110,7 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
                 ar.componentType = c.TypeName();
             }
             c.Describe(ar);
+            if (ar.addSortingLayerRequest) { showSettings_ = true; settingsSection_ = "Sorting Layers"; }
             if (ar.changed) MarkChanged("Edit Component");
             if (auto* lg = dynamic_cast<LODGroup*>(&c)) DrawLODGroupInspector(go, *lg);
             if (auto* tr = dynamic_cast<Terrain*>(&c)) {

@@ -57,6 +57,40 @@ int main() {
     for (int i = 0; i < 30; ++i) ps->Simulate(1.0f / 60.0f, {0, -9.81f, 0});
     CHECK(ps->particles[0].velocity.y < vy0 - 3.0f);
 
+    // Wind zones (FR-WLD-07): a directional zone pushes along its forward axis; externalForces scales it.
+    {
+        ps->gravity = 0.0f;
+        ps->particles.clear();
+        GameObject* wz = scene.Create("Wind");
+        wz->transform->localRotation = Quat::Euler({0, 90, 0});   // forward = +X
+        auto* zone = static_cast<WindZone*>(wz->AddComponent("WindZone"));
+        zone->main = 5.0f;
+        zone->turbulence = 0.0f;
+        zone->pulseMagnitude = 0.0f;
+        auto zones = WindZone::Collect(scene);
+        CHECK(zones.size() == 1);
+        Vec3 w = WindZone::WindAt(zones, {0, 0, 0}, 0);
+        CHECK(w.x > 4.9f && std::fabs(w.y) < 1e-3f && std::fabs(w.z) < 1e-3f);
+        ps->Emit(1);
+        float vx0 = ps->particles[0].velocity.x;
+        for (int i = 0; i < 30; ++i) ps->Simulate(1.0f / 60.0f, noGravity, &zones);
+        CHECK(ps->particles[0].velocity.x > vx0 + 2.0f);
+        ps->externalForces = 0.0f;
+        float vx1 = ps->particles[0].velocity.x;
+        for (int i = 0; i < 10; ++i) ps->Simulate(1.0f / 60.0f, noGravity, &zones);
+        CHECK(std::fabs(ps->particles[0].velocity.x - vx1) < 1e-4f);
+        ps->externalForces = 1.0f;
+        // Spherical zones only act inside their radius and blow outwards.
+        zone->mode = 1;
+        zone->radius = 4.0f;
+        wz->transform->localPosition = {10, 0, 0};
+        CHECK(Length(WindZone::WindAt(zones, {0, 0, 0}, 0)) < 1e-4f);
+        Vec3 inside = WindZone::WindAt(zones, {12, 0, 0}, 0);
+        CHECK(inside.x > 0.5f);
+        scene.DestroyImmediate(wz);
+        ps->particles.clear();
+    }
+
     // Bursts and maxParticles.
     ps->particles.clear();
     ps->maxParticles = 25;

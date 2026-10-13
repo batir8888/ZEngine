@@ -24,6 +24,9 @@ Json ProjectSettings::ToJson() const {
     j["reloadScriptsOnPlay"] = reloadScriptsOnPlay;
     if (!executionOrder.empty()) j["executionOrder"] = executionOrder;
     if (!tags.empty()) j["tags"] = tags;
+    if (!sortingLayers.empty()) j["sortingLayers"] = sortingLayers;
+    if (transparencySortMode != 0) j["transparencySortMode"] = transparencySortMode;
+    if (transparencySortMode == 3) j["transparencySortAxis"] = Json::array({transparencySortAxis.x, transparencySortAxis.y, transparencySortAxis.z});
     if (!audioMixer.empty()) j["audioMixer"] = audioMixer;
     if (!buildScenes.empty()) {
         Json bs = Json::array();
@@ -63,6 +66,18 @@ std::vector<std::string> ProjectSettings::AllTags() const {
     return all;
 }
 
+std::vector<std::string> ProjectSettings::AllSortingLayers() const {
+    std::vector<std::string> v = {"Default"};
+    v.insert(v.end(), sortingLayers.begin(), sortingLayers.end());
+    return v;
+}
+
+int ProjectSettings::SortingLayerIndex(const std::string& name) const {
+    for (size_t i = 0; i < sortingLayers.size(); ++i)
+        if (sortingLayers[i] == name) return (int)i + 1;
+    return 0;
+}
+
 std::vector<std::string> ProjectSettings::ScriptingDefineList() const {
     std::vector<std::string> out;
     std::string cur;
@@ -98,6 +113,11 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     s.developmentBuild = j.value("developmentBuild", false);
     s.buildOutput = j.value("buildOutput", std::string());
     s.maxRealVoices = std::clamp(j.value("maxRealVoices", s.maxRealVoices), 1, 255);
+    if (j.contains("sortingLayers") && j["sortingLayers"].is_array())
+        for (auto& t : j["sortingLayers"]) if (t.is_string() && !t.get<std::string>().empty() && t.get<std::string>() != "Default") s.sortingLayers.push_back(t.get<std::string>());
+    s.transparencySortMode = std::clamp(j.value("transparencySortMode", 0), 0, 3);
+    if (j.contains("transparencySortAxis") && j["transparencySortAxis"].is_array() && j["transparencySortAxis"].size() == 3)
+        s.transparencySortAxis = {j["transparencySortAxis"][0].get<float>(), j["transparencySortAxis"][1].get<float>(), j["transparencySortAxis"][2].get<float>()};
     if (j.contains("tags") && j["tags"].is_array())
         for (auto& t : j["tags"]) if (t.is_string() && !t.get<std::string>().empty()) s.tags.push_back(t.get<std::string>());
     if (j.contains("executionOrder") && j["executionOrder"].is_object())
@@ -646,8 +666,9 @@ void Engine::Tick(float realDt) {
     }
     {
         PRISM_PROFILE("Particles");
+        auto wind = WindZone::Collect(scene_);
         for (ParticleSystem* ps : scene_.FindAll<ParticleSystem>())
-            if (ps->enabled && ps->gameObject->ActiveInHierarchy()) ps->Simulate(dt, physics_.gravity);
+            if (ps->enabled && ps->gameObject->ActiveInHierarchy()) ps->Simulate(dt, physics_.gravity, &wind);
     }
     if (scripts_.Ready()) {
         PRISM_PROFILE("Scripts.LateUpdate");

@@ -167,6 +167,32 @@ public:
     void Brush(float x, float z, float radius, float amount, int mode, float target = 0);
 };
 
+// Wind for particles (and anything that asks WindAt): directional (along the object's forward axis, everywhere)
+// or spherical (blowing outwards inside `radius`, fading towards the edge), with turbulence and pulses.
+class WindZone final : public Component {
+public:
+    const char* TypeName() const override { return "WindZone"; }
+    void Describe(IArchive& ar) override;
+    int mode = 0;                 // 0 directional, 1 spherical
+    float radius = 20.0f;
+    float main = 1.0f;            // strength (units / s^2)
+    float turbulence = 1.0f;
+    float pulseMagnitude = 0.5f;
+    float pulseFrequency = 0.01f; // pulses per second
+    // Wind acceleration at a world position from every active zone of the scene.
+    static Vec3 WindAt(const std::vector<WindZone*>& zones, Vec3 position, float time);
+    static std::vector<WindZone*> Collect(class Scene& scene);
+};
+
+// Sorts every sprite below it as one unit (its layer and order), so a character made of parts stays together.
+class SortingGroup final : public Component {
+public:
+    const char* TypeName() const override { return "SortingGroup"; }
+    void Describe(IArchive& ar) override;
+    std::string sortingLayer = "Default";
+    int sortingOrder = 0;
+};
+
 // Flat textured quad in the scene (2D games); a texture can be a grid of frames.
 class SpriteRenderer final : public Component {
 public:
@@ -176,7 +202,8 @@ public:
     std::string sprite;              // texture asset reference, empty = white square
     Color color{1, 1, 1, 1};
     bool flipX = false, flipY = false;
-    int sortingOrder = 0;            // higher draws on top
+    std::string sortingLayer = "Default";   // Project Settings → Sorting Layers; later layers draw on top
+    int sortingOrder = 0;            // higher draws on top within the layer
     float pixelsPerUnit = 100.0f;
     int columns = 1, rows = 1;       // sprite sheet layout
     int frame = 0;                   // selected cell (row-major, left to right, top to bottom)
@@ -212,6 +239,7 @@ public:
     Color endColor{1, 1, 1, 0};
     float sizeEnd = 1.0f;          // size multiplier reached at the end of life
     float gravity = 0.0f;          // multiplier of the world gravity
+    float externalForces = 1.0f;   // multiplier of wind zones (0 = not affected)
     bool worldSpace = true;
     // --- rendering
     std::string texture;           // empty = soft white square
@@ -233,7 +261,7 @@ public:
     void Stop(bool clear = false);
     void Emit(int count);
     // Advances the simulation; `worldGravity` is the scene gravity vector.
-    void Simulate(float dt, const Vec3& worldGravity);
+    void Simulate(float dt, const Vec3& worldGravity, const std::vector<class WindZone*>* wind = nullptr);
     float Rand();                  // [0,1)
     float Rand(float a, float b) { return a + (b - a) * Rand(); }
 };

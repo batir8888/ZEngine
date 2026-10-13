@@ -98,6 +98,8 @@ public:
     void SetFrameCapture(bool on, int limit = -1) { capture_ = on; captureLimit_ = limit; }
     const std::vector<FrameEvent>& FrameEvents() const { return frameEvents_; }
     void RestoreStats(const RendererStats& s) { stats_ = s; }
+    // Back-to-front drawing order of the scene's sprites (sorting groups, sorting layers, order in layer, depth).
+    static std::vector<class SpriteRenderer*> SpriteDrawOrder(Scene& scene, Vec3 cameraPos, Vec3 cameraForward, const struct ProjectSettings& settings);
     // Render targets and internal buffers (memory profiler).
     void MemoryItems(std::vector<MemoryItem>& out);
 
