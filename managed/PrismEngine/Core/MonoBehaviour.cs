@@ -100,6 +100,9 @@ namespace PrismEngine
                 case Coroutine inner:
                     if (!inner.Finished && !inner.Stopped) return true;
                     break;
+                case AsyncOperation op:
+                    if (!op.isDone) return true;
+                    break;
             }
             if (!Routine.MoveNext())
             {

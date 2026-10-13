@@ -170,7 +170,8 @@
 | FR-WLD-02…04, 06 | ✗ | Моделирование, сплайны, навигация, видео |
 | FR-XR-* | ✗ | |
 | FR-NET-04 | ✓ | Build Settings → Dedicated Server Build: плеер без окна, графики и звука (`boot.json`), фиксированная частота тиков (targetFrameRate или `--tickrate`), остановка по Application.Quit или Ctrl+C, журнал `Logs/server.log`; из сборки исключаются текстуры, аудио и шрифты; `PRISM_SERVER` и `Application.isBatchMode` для скриптов. Также `prism_player --server` / `-batchmode -nographics` |
-| FR-NET-01…03, 05 | ✗ | |
+| FR-NET-05 | ◐ | `PrismEngine.Networking.WebRequest`: GET/POST/PUT/DELETE/HEAD по http/https (WinHTTP: системный TLS и прокси) и file://, заголовки запроса и ответа, тело (строка, байты, `WWWForm` urlencoded/multipart), таймаут, редиректы, прогресс, отмена; результат Success/ConnectionError/ProtocolError/DataProcessingError, код ответа; обработчики Buffer/Texture (декодирование PNG/JPEG/…)/File; `yield return` в корутинах и `await`; `Texture2D.LoadImage`. Нет загрузки аудио и ассет-бандлов |
+| FR-NET-01…03 | ✗ | |
 | FR-DOTS-* | ✗ | |
 
 ## 4.10 Физика

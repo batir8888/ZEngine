@@ -127,6 +127,7 @@ namespace PrismEngine
                 case "menuInvoke":
                     return PrismEditor.EditorHost.InvokeMenu(root.GetProperty("path").GetString() ?? "", ContextOf(root)) ? "{\"ok\":true}" : "{\"ok\":false}";
                 case "editorTick":
+                    Networking.WebRequestPump.Pump();
                     return PrismEditor.EditorHost.Tick(root);
                 case "windowGUI":
                     PrismEditor.EditorHost.WindowGUI(root);
