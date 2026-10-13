@@ -205,6 +205,51 @@ public class PlayerTests
 Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
 `[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
 
+## Шейдеры
+
+**Create → Shader → Unlit / Lit / Compute Shader** создаёт шаблон. Формат `.shader`:
+
+```hlsl
+Shader "Custom/Glow"
+Properties {
+    _Color ("Color", Color) = (1, 1, 1, 1)
+    _MainTex ("Texture", 2D) = "white" {}
+    _Power ("Power", Range(0, 4)) = 1
+}
+Cull Back        // Off | Front | Back;  ZWrite On|Off;  ZTest LEqual|Always;  Blend Off|Alpha|Additive|Premultiplied
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile _ GLOW_ON
+#include "Prism.hlsl"            // PrismObjectToClip, PrismLit, PrismApplyFog, _Time, tint, ...
+struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+V2F vert(PrismAttributes v) { V2F o; o.pos = PrismObjectToClip(v.positionOS); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }
+float4 frag(V2F i) : SV_Target {
+    float4 c = _MainTex.Sample(sampler_MainTex, i.uv) * _Color;
+#ifdef GLOW_ON
+    c.rgb *= _Power;
+#endif
+    return float4(ToLinear(c.rgb), c.a);
+}
+ENDHLSL
+```
+
+Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
+`meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
+`Shader.EnableKeyword("GLOW_ON")`, `Shader.SetGlobalFloat("_Wind", 1)`.
+
+Вычислительные шейдеры (`.compute`, `#pragma kernel CSMain`):
+
+```csharp
+var cs = ComputeShader.Find("Assets/Shaders/Particles.compute");
+int k = cs.FindKernel("CSMain");
+var buffer = new ComputeBuffer(1024, sizeof(float) * 4);
+cs.SetBuffer(k, "Result", buffer);
+cs.SetFloat("time", Time.time);
+cs.Dispatch(k, 1024 / 64, 1, 1);
+buffer.GetData(results);
+```
+
 ## Навигация (`PrismEngine.AI`)
 
 Добавьте **NavMeshSurface** (на пол или пустой объект) и нажмите **Bake** в Inspector или в **Window → Navigation**:

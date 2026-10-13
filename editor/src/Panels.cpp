@@ -1274,11 +1274,12 @@ void EditorApp::DrawAssetInspector() {
             auto mat = db.LoadMaterial(ref);
             if (!mat) break;
             Material m = *mat;
-            bool changed = false;
-            int shaderIdx = m.shader == "Unlit" ? 1 : 0;
-            const char* shaders[] = {"Standard", "Unlit"};
-            BeginField("Shader");
-            if (ImGui::Combo("##shader", &shaderIdx, shaders, 2)) { m.shader = shaders[shaderIdx]; changed = true; }
+            bool changed = DrawMaterialShaderPicker(m);
+            if (Material::IsCustomShader(m.shader)) {
+                changed |= DrawShaderMaterialInspector(m);
+                if (changed) db.SaveMaterial(ref, m);
+                break;
+            }
             BeginField("Color");
             if (ImGui::ColorEdit4("##color", &m.color.r, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) changed = true;
             changed |= AssetPicker("Albedo Map", m.albedoMap, "Texture");
@@ -1447,6 +1448,10 @@ void EditorApp::DrawAssetInspector() {
         }
         case AssetType::Mesh:
             if (auto m = db.LoadMesh(ref)) ImGui::Text("%zu vertices, %zu triangles", m->vertices.size(), m->indices.size() / 3);
+            break;
+        case AssetType::Shader:
+        case AssetType::ComputeShader:
+            DrawShaderAssetInspector(*rec);
             break;
         case AssetType::Prefab: {
             std::string base = PrefabSystem::BaseOf(ref);
@@ -1747,6 +1752,12 @@ void EditorApp::DrawProject() {
         if (ImGui::MenuItem("C# Script")) { std::string p = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selectedAsset_ = p; selected_ = 0; }
         DrawScriptTemplateMenu();
         if (ImGui::MenuItem("Material")) { std::string p = db.CreateMaterialAsset(currentFolder_, "New Material"); selectedAsset_ = p; selected_ = 0; }
+        if (ImGui::BeginMenu("Shader")) {
+            if (ImGui::MenuItem("Unlit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 0); selected_ = 0; }
+            if (ImGui::MenuItem("Lit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 1); selected_ = 0; }
+            if (ImGui::MenuItem("Compute Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 2); selected_ = 0; }
+            ImGui::EndMenu();
+        }
         if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
         if (ImGui::MenuItem("Audio Mixer")) {
             std::string p = db.CreateMixerAsset(currentFolder_, "New Mixer");

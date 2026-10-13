@@ -6,36 +6,21 @@
 
 #include "prism/Components.h"
 #include "prism/Profiler.h"
+#include "prism/Shader.h"
+
+#include <chrono>
+#include <d3d11shader.h>
+#include <map>
 
 namespace prism {
 
 namespace {
+Renderer* g_current = nullptr;   // see Renderer::Current()
+}
+
+namespace {
 
 const char* kShaderSource = R"HLSL(
-cbuffer FrameCB : register(b0) {
-    row_major float4x4 viewProj;
-    row_major float4x4 invViewProj;
-    row_major float4x4 lightViewProj;
-    float4 cameraPos;
-    float4 ambient;
-    float4 skyTop;
-    float4 skyHorizon;
-    float4 skyGround;
-    float4 lightPos[8];     // xyz: position, or direction *toward* the light; w: range
-    float4 lightColor[8];   // rgb: color*intensity; w: type (0 dir, 1 point, 2 spot)
-    float4 lightDir[8];     // xyz: spot axis; w: cos(half angle)
-    float4 params;          // x: light count, y: shadows enabled, z: 1/shadow size
-    float4 fogColor;
-    float4 fogParams;       // x: mode (0 off, 1 linear, 2 exp2), y: density, z: start, w: end
-    float4 skyParams;       // x: has sky texture, y: exposure
-    float4 debugParams;     // x: draw mode (see DrawMode)
-};
-cbuffer ObjectCB : register(b1) {
-    row_major float4x4 world;
-    row_major float4x4 worldInvT;
-    float4 tint;
-    float4 lodFade;   // x: part of the pixels kept (LOD cross-fade), y: 1 = complementary pattern
-};
 cbuffer MaterialCB : register(b2) {
     float4 matColor;
     float4 emission;
@@ -44,19 +29,6 @@ cbuffer MaterialCB : register(b2) {
     float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff
     float4 misc3;           // x: has normal map, y: normal scale
 };
-cbuffer BoneCB : register(b4) {
-    row_major float4x4 bones[256];
-};
-
-Texture2D albedoTex : register(t0);
-Texture2D<float> shadowMap : register(t1);
-Texture2D normalTex : register(t2);
-Texture2D skyTex : register(t3);
-SamplerState samLinear : register(s0);
-SamplerComparisonState samShadow : register(s1);
-
-float3 ToLinear(float3 c) { return pow(max(c, 0.0), 2.2); }
-
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -89,37 +61,6 @@ VSOut VSSkinned(VSInSkin i) {
     o.nrm = mul(i.nrm, (float3x3)m);
     o.uv = i.uv;
     return o;
-}
-
-// Cotangent frame from screen-space derivatives (no tangents in the vertex format).
-float3 PerturbNormal(float3 N, float3 p, float2 uv, float3 tn) {
-    float3 dp1 = ddx(p), dp2 = ddy(p);
-    float2 duv1 = ddx(uv), duv2 = ddy(uv);
-    float3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
-    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-    float invmax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
-    // Image rows run top-down (v grows downwards) while normal maps use +Y up (OpenGL convention), so flip B.
-    return normalize(T * invmax * tn.x - B * invmax * tn.y + N * tn.z);
-}
-
-float FogFactor(float dist) {
-    if (fogParams.x > 1.5) { float d = dist * fogParams.y; return saturate(1.0 - exp(-d * d)); }
-    if (fogParams.x > 0.5) return saturate((dist - fogParams.z) / max(fogParams.w - fogParams.z, 1e-3));
-    return 0.0;
-}
-
-float SampleShadow(float3 wpos, float3 N) {
-    float3 p = wpos + N * 0.03;
-    float4 ls = mul(float4(p, 1.0), lightViewProj);
-    float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
-    if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ls.z > 1.0) return 1.0;
-    float t = params.z;
-    float sum = 0;
-    [unroll] for (int y = -1; y <= 1; ++y)
-        [unroll] for (int x = -1; x <= 1; ++x)
-            sum += shadowMap.SampleCmpLevelZero(samShadow, uv + float2(x, y) * t, ls.z - 0.0008);
-    return sum / 9.0;
 }
 
 float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
@@ -173,35 +114,9 @@ float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     float fog = FogFactor(length(cameraPos.xyz - i.wpos));
     if (misc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
 
-    float3 diffuse = 0, spec = 0;
-    int count = (int)params.x;
-    for (int k = 0; k < count; ++k) {
-        float type = lightColor[k].w;
-        float3 L;
-        float att = 1.0;
-        if (type < 0.5) {
-            L = normalize(lightPos[k].xyz);
-        } else {
-            float3 d = lightPos[k].xyz - i.wpos;
-            float dist = length(d);
-            L = d / max(dist, 1e-4);
-            att = saturate(1.0 - dist / max(lightPos[k].w, 1e-3));
-            att *= att;
-            if (type > 1.5) {
-                float c = dot(-L, lightDir[k].xyz);
-                att *= smoothstep(lightDir[k].w, lightDir[k].w + 0.08, c);
-            }
-        }
-        float ndl = saturate(dot(N, L));
-        float s = 1.0;
-        if (k == 0 && type < 0.5 && params.y > 0.5) s = SampleShadow(i.wpos, N);
-        float3 H = normalize(L + V);
-        float3 lc = lightColor[k].rgb * att * s;
-        diffuse += lc * ndl;
-        if (ndl > 0) spec += lc * pow(saturate(dot(N, H)), max(misc.y, 1.0)) * misc.x;
-    }
-    float hemi = N.y * 0.5 + 0.5;
-    float3 amb = ToLinear(ambient.rgb) * (0.6 + 0.4 * hemi);
+    float3 diffuse, spec;
+    PrismLights(N, V, i.wpos, misc.x, misc.y, diffuse, spec);
+    float3 amb = PrismAmbient(N);
     float3 lit = albedo * (amb + diffuse) + spec + em;
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
 }
@@ -421,6 +336,7 @@ struct FrameCB {
     float fogParams[4];
     float skyParams[4];
     float debugParams[4];
+    float timeParams[4];
 };
 struct ObjectCB {
     float world[16];
@@ -446,7 +362,8 @@ void CopyColor(float* dst, const Color& c) { dst[0] = c.r; dst[1] = c.g; dst[2] 
 ComPtr<ID3DBlob> Compile(const char* entry, const char* profile) {
     ComPtr<ID3DBlob> code, err;
     UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    HRESULT hr = D3DCompile(kShaderSource, std::strlen(kShaderSource), "prism_builtin.hlsl", nullptr, nullptr, entry, profile,
+    static const std::string source = std::string(PrismShaderLibrary()) + kShaderSource;
+    HRESULT hr = D3DCompile(source.data(), source.size(), "prism_builtin.hlsl", nullptr, nullptr, entry, profile,
                             flags, 0, &code, &err);
     if (FAILED(hr)) {
         Log::Error("Shader compile failed ({}): {}", entry, err ? (const char*)err->GetBufferPointer() : "unknown error");
@@ -465,6 +382,432 @@ struct Renderer::GpuTexture {
     ComPtr<ID3D11ShaderResourceView> srv;         // colour view (sRGB when Texture::srgb)
     ComPtr<ID3D11ShaderResourceView> srvLinear;   // data view (normal maps etc.)
 };
+
+// ---- custom shaders ------------------------------------------------------------------------
+namespace {
+// #include resolution for D3DCompile: "Prism.hlsl", project paths and paths relative to the including file.
+class IncludeHandler final : public ID3DInclude {
+public:
+    explicit IncludeHandler(std::string root) : root_(std::move(root)) {}
+    HRESULT __stdcall Open(D3D_INCLUDE_TYPE, LPCSTR name, LPCVOID parent, LPCVOID* data, UINT* bytes) override {
+        std::string from = root_;
+        if (parent) for (auto& b : buffers_) if (b.first->data() == parent) from = b.second;
+        std::string text, resolved;
+        if (!ResolveShaderInclude(name, from, text, resolved)) return E_FAIL;
+        buffers_.push_back({std::make_unique<std::string>(std::move(text)), resolved});
+        *data = buffers_.back().first->data();
+        *bytes = (UINT)buffers_.back().first->size();
+        return S_OK;
+    }
+    HRESULT __stdcall Close(LPCVOID) override { return S_OK; }
+
+private:
+    std::string root_;
+    std::vector<std::pair<std::unique_ptr<std::string>, std::string>> buffers_;
+};
+}  // namespace
+
+struct Renderer::CustomProgram {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11RasterizerState> rs;
+    ComPtr<ID3D11BlendState> bs;
+    ComPtr<ID3D11DepthStencilState> ds;
+    ComPtr<ID3D11Buffer> cb;
+    bool ok = false;
+};
+
+std::string Renderer::CompileShaderVariant(const ShaderAsset& s, const std::vector<std::string>& keywords, const char* entry, const char* profile,
+                                           ComPtr<ID3DBlob>& code) {
+    std::string src = s.GeneratedHeader() + "#line " + std::to_string(s.programLine) + " \"" + s.path + "\"\n" + s.program;
+    std::vector<D3D_SHADER_MACRO> macros;
+    for (auto& k : keywords) macros.push_back({k.c_str(), "1"});
+    macros.push_back({"PRISM", "1"});
+    macros.push_back({nullptr, nullptr});
+    IncludeHandler inc(s.path);
+    ComPtr<ID3DBlob> err;
+    HRESULT hr = D3DCompile(src.data(), src.size(), s.path.c_str(), macros.data(), &inc, entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                            0, &code, &err);
+    if (FAILED(hr)) return err ? std::string((const char*)err->GetBufferPointer(), err->GetBufferSize()) : std::string("compilation failed");
+    return {};
+}
+
+Renderer::CustomProgram* Renderer::GetProgram(const ShaderAsset& s, const std::string& key, const std::vector<std::string>& keywords) {
+    auto it = programs_.find(key);
+    if (it != programs_.end()) return it->second->ok ? it->second.get() : nullptr;
+    auto p = std::make_unique<CustomProgram>();
+    CustomProgram* prog = p.get();
+    programs_[key] = std::move(p);
+    if (!s.errors.empty()) {
+        for (auto& e : s.errors) Log::Error("{}", e);
+        return nullptr;
+    }
+    ComPtr<ID3DBlob> vsCode, psCode;
+    std::string e1 = CompileShaderVariant(s, keywords, s.vertexEntry.c_str(), "vs_5_0", vsCode);
+    std::string e2 = e1.empty() ? CompileShaderVariant(s, keywords, s.fragmentEntry.c_str(), "ps_5_0", psCode) : std::string();
+    if (!e1.empty() || !e2.empty()) {
+        Log::Error("Shader '{}' failed to compile:\n{}", s.name, e1.empty() ? e2 : e1);
+        shaderErrors_[s.path] = e1.empty() ? e2 : e1;
+        return nullptr;
+    }
+    shaderErrors_.erase(s.path);
+    device_->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &prog->vs);
+    device_->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &prog->ps);
+    D3D11_INPUT_ELEMENT_DESC il[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device_->CreateInputLayout(il, 3, vsCode->GetBufferPointer(), vsCode->GetBufferSize(), &prog->layout))) {
+        Log::Error("Shader '{}': the vertex input must use POSITION, NORMAL and TEXCOORD0 (float3, float3, float2)", s.name);
+        return nullptr;
+    }
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = s.cull == 0 ? D3D11_CULL_NONE : s.cull == 1 ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
+    rd.FrontCounterClockwise = FALSE;
+    rd.DepthClipEnable = TRUE;
+    device_->CreateRasterizerState(&rd, &prog->rs);
+    D3D11_BLEND_DESC bd{};
+    auto& rt = bd.RenderTarget[0];
+    rt.BlendEnable = s.blend != 0;
+    rt.SrcBlend = s.blend == 3 ? D3D11_BLEND_ONE : s.blend == 2 ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_ALPHA;
+    rt.DestBlend = s.blend == 2 ? D3D11_BLEND_ONE : D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOp = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+    rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    device_->CreateBlendState(&bd, &prog->bs);
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    dd.DepthEnable = TRUE;
+    dd.DepthWriteMask = s.zwrite ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+    dd.DepthFunc = s.ztest == 1 ? D3D11_COMPARISON_ALWAYS : D3D11_COMPARISON_LESS_EQUAL;
+    device_->CreateDepthStencilState(&dd, &prog->ds);
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = (UINT)((s.CBufferFloats() * 4 + 15) & ~15);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    device_->CreateBuffer(&cbd, nullptr, &prog->cb);
+    prog->ok = prog->vs && prog->ps && prog->cb;
+    return prog->ok ? prog : nullptr;
+}
+
+// Binds a custom shader for the next draw: variant, render states, properties (material, globals, renderer block).
+bool Renderer::DrawCustom(const std::shared_ptr<ShaderAsset>& shader, const Material& mat, const MeshRenderer* mr) {
+    auto& db = AssetDatabase::Get();
+    const ShaderAsset& s = *shader;
+    std::set<std::string> enabled(mat.keywords.begin(), mat.keywords.end());
+    for (auto& k : ShaderGlobals::Keywords()) enabled.insert(k);
+    if (mr) for (auto& k : mr->keywords) enabled.insert(k);
+    std::vector<std::string> active = s.ResolveKeywords(enabled);
+    std::string key = mat.shader + "|" + std::to_string(db.AssetFileStamp(mat.shader)) + "|";
+    for (auto& k : active) key += k + ";";
+    CustomProgram* p = GetProgram(s, key, active);
+    if (!p) return false;
+    // Properties: defaults < material < global values < renderer block.
+    std::vector<float> cb((size_t)s.CBufferFloats(), 0.0f);
+    std::vector<std::string> textures(8);
+    int ti = 0;
+    for (size_t i = 0; i < s.properties.size(); ++i) {
+        const ShaderProperty& prop = s.properties[i];
+        std::memcpy(&cb[i * 4], prop.value, sizeof(prop.value));
+        if (prop.type == ShaderProperty::Texture) textures[ti++] = "default:" + prop.texture;
+    }
+    auto apply = [&](const std::string& name, const Json& v) {
+        int slot = s.PropertySlot(name);
+        if (slot < 0) return;
+        const ShaderProperty& prop = s.properties[slot];
+        if (prop.type == ShaderProperty::Texture && name == prop.name) {
+            if (v.is_string()) textures[s.TextureIndex(name)] = v.get<std::string>();
+            return;
+        }
+        if (v.is_number()) cb[slot * 4] = v.get<float>();
+        else if (v.is_array())
+            for (size_t c = 0; c < 4 && c < v.size(); ++c) cb[slot * 4 + c] = v[c].get<float>();
+        if (prop.type == ShaderProperty::Int) { int iv = (int)cb[slot * 4]; std::memcpy(&cb[slot * 4], &iv, 4); }
+    };
+    if (mat.shaderProperties.is_object())
+        for (auto& [k, v] : mat.shaderProperties.items()) apply(k, v);
+    for (auto& [k, v] : ShaderGlobals::Values()) apply(k, Json::array({v.x, v.y, v.z, v.w}));
+    if (mr && mr->propertyBlock.is_object())
+        for (auto& [k, v] : mr->propertyBlock.items()) apply(k, v);
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (SUCCEEDED(context_->Map(p->cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        std::memcpy(ms.pData, cb.data(), cb.size() * sizeof(float));
+        context_->Unmap(p->cb.Get(), 0);
+    }
+    ID3D11ShaderResourceView* srvs[8] = {};
+    ID3D11SamplerState* sams[8] = {};
+    for (int i = 0; i < ti; ++i) {
+        const std::string& ref = textures[i];
+        srvs[i] = ref == "default:black" ? blackSrv_.Get() : ref == "default:gray" || ref == "default:grey" ? graySrv_.Get()
+                : ref == "default:bump" ? bumpSrv_.Get() : whiteSrv_.Get();
+        sams[i] = samLinear_.Get();
+        if (ref.rfind("default:", 0) != 0 && !ref.empty())
+            if (auto tex = db.LoadTexture(ref))
+                if (GpuTexture* gt = EnsureTexture(*tex)) {
+                    srvs[i] = tex->srgb ? gt->srv.Get() : gt->srvLinear.Get();
+                    if (ID3D11SamplerState* sm = SamplerFor(*tex)) sams[i] = sm;
+                }
+    }
+    if (ti > 0) {
+        context_->PSSetShaderResources(4, (UINT)ti, srvs);
+        context_->VSSetShaderResources(4, (UINT)ti, srvs);
+        context_->PSSetSamplers(4, (UINT)ti, sams);
+        context_->VSSetSamplers(4, (UINT)ti, sams);
+    }
+    ID3D11Buffer* b = p->cb.Get();
+    context_->VSSetConstantBuffers(2, 1, &b);
+    context_->PSSetConstantBuffers(2, 1, &b);
+    context_->IASetInputLayout(p->layout.Get());
+    context_->VSSetShader(p->vs.Get(), nullptr, 0);
+    context_->PSSetShader(p->ps.Get(), nullptr, 0);
+    context_->RSSetState(p->rs.Get());
+    float bf[4] = {0, 0, 0, 0};
+    context_->OMSetBlendState(p->bs.Get(), bf, 0xFFFFFFFF);
+    context_->OMSetDepthStencilState(p->ds.Get(), 0);
+    return true;
+}
+
+std::string Renderer::ShaderError(const std::string& path) const {
+    auto it = shaderErrors_.find(path);
+    return it == shaderErrors_.end() ? std::string() : it->second;
+}
+
+void Renderer::ReloadShaders() {
+    programs_.clear();
+    compute_.clear();
+}
+
+// ---- compute ------------------------------------------------------------------------------------------
+Renderer* Renderer::Current() { return g_current; }
+
+struct Renderer::ComputeBufferGpu {
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    int count = 0, stride = 0;
+};
+
+struct Renderer::ComputeState {
+    struct Var { int cbuffer, offset, size; };
+    struct Resource { UINT slot; bool uav; };
+    struct Kernel {
+        std::string name;
+        ComPtr<ID3D11ComputeShader> cs;
+        std::vector<std::pair<UINT, UINT>> cbuffers;           // (slot, size)
+        std::vector<ComPtr<ID3D11Buffer>> cbufferObjects;
+        std::map<std::string, Var> vars;
+        std::map<std::string, Resource> resources;
+        std::map<std::string, int> boundBuffers;
+        UINT group[3] = {1, 1, 1};
+        bool ok = false;
+    };
+    uint64_t stamp = 0;
+    std::vector<Kernel> kernels;
+    std::map<std::string, std::vector<uint8_t>> values;
+};
+
+Renderer::ComputeState* Renderer::GetCompute(const std::string& ref) {
+    auto& db = AssetDatabase::Get();
+    uint64_t stamp = db.AssetFileStamp(ref);
+    auto it = compute_.find(ref);
+    if (it != compute_.end() && it->second->stamp == stamp) return it->second.get();
+    auto asset = db.LoadComputeShader(ref);
+    if (!asset || !device_) return nullptr;
+    auto st = std::make_unique<ComputeState>();
+    st->stamp = stamp;
+    if (it != compute_.end()) st->values = it->second->values;   // values survive a reload
+    for (auto& e : asset->errors) Log::Error("{}", e);
+    for (const std::string& kname : asset->kernels) {
+        ComputeState::Kernel k;
+        k.name = kname;
+        IncludeHandler inc(asset->path);
+        ComPtr<ID3DBlob> code, err;
+        D3D_SHADER_MACRO macros[] = {{"PRISM", "1"}, {nullptr, nullptr}};
+        HRESULT hr = D3DCompile(asset->source.data(), asset->source.size(), asset->path.c_str(), macros, &inc, kname.c_str(), "cs_5_0",
+                                D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+        if (FAILED(hr)) {
+            std::string msg = err ? std::string((const char*)err->GetBufferPointer(), err->GetBufferSize()) : "compilation failed";
+            Log::Error("Compute shader '{}' kernel {} failed to compile:\n{}", asset->path, kname, msg);
+            shaderErrors_[asset->path] = msg;
+            st->kernels.push_back(std::move(k));
+            continue;
+        }
+        device_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &k.cs);
+        ComPtr<ID3D11ShaderReflection> refl;
+        if (SUCCEEDED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), __uuidof(ID3D11ShaderReflection), (void**)refl.GetAddressOf()))) {
+            refl->GetThreadGroupSize(&k.group[0], &k.group[1], &k.group[2]);
+            D3D11_SHADER_DESC sd{};
+            refl->GetDesc(&sd);
+            for (UINT r = 0; r < sd.BoundResources; ++r) {
+                D3D11_SHADER_INPUT_BIND_DESC bd{};
+                refl->GetResourceBindingDesc(r, &bd);
+                if (bd.Type == D3D_SIT_CBUFFER) {
+                    ID3D11ShaderReflectionConstantBuffer* cb = refl->GetConstantBufferByName(bd.Name);
+                    D3D11_SHADER_BUFFER_DESC cbd{};
+                    cb->GetDesc(&cbd);
+                    int index = (int)k.cbuffers.size();
+                    k.cbuffers.push_back({bd.BindPoint, cbd.Size});
+                    for (UINT v = 0; v < cbd.Variables; ++v) {
+                        D3D11_SHADER_VARIABLE_DESC vd{};
+                        cb->GetVariableByIndex(v)->GetDesc(&vd);
+                        k.vars[vd.Name] = {index, (int)vd.StartOffset, (int)vd.Size};
+                    }
+                    D3D11_BUFFER_DESC b{};
+                    b.ByteWidth = (cbd.Size + 15) & ~15u;
+                    b.Usage = D3D11_USAGE_DYNAMIC;
+                    b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                    b.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                    ComPtr<ID3D11Buffer> obj;
+                    device_->CreateBuffer(&b, nullptr, &obj);
+                    k.cbufferObjects.push_back(obj);
+                } else if (bd.Type == D3D_SIT_UAV_RWSTRUCTURED || bd.Type == D3D_SIT_UAV_RWTYPED || bd.Type == D3D_SIT_UAV_RWBYTEADDRESS ||
+                           bd.Type == D3D_SIT_UAV_APPEND_STRUCTURED || bd.Type == D3D_SIT_UAV_CONSUME_STRUCTURED) {
+                    k.resources[bd.Name] = {bd.BindPoint, true};
+                } else if (bd.Type == D3D_SIT_STRUCTURED || bd.Type == D3D_SIT_BYTEADDRESS || bd.Type == D3D_SIT_TEXTURE) {
+                    k.resources[bd.Name] = {bd.BindPoint, false};
+                }
+            }
+        }
+        k.ok = k.cs != nullptr;
+        st->kernels.push_back(std::move(k));
+    }
+    ComputeState* raw = st.get();
+    compute_[ref] = std::move(st);
+    return raw;
+}
+
+int Renderer::ComputeFindKernel(const std::string& ref, const std::string& name) {
+    ComputeState* st = GetCompute(ref);
+    if (!st) return -1;
+    for (size_t i = 0; i < st->kernels.size(); ++i)
+        if (st->kernels[i].name == name) return st->kernels[i].ok ? (int)i : -1;
+    return -1;
+}
+
+bool Renderer::ComputeThreadGroupSize(const std::string& ref, int kernel, int out[3]) {
+    ComputeState* st = GetCompute(ref);
+    if (!st || kernel < 0 || kernel >= (int)st->kernels.size()) return false;
+    for (int i = 0; i < 3; ++i) out[i] = (int)st->kernels[kernel].group[i];
+    return true;
+}
+
+void Renderer::ComputeSetValue(const std::string& ref, const std::string& name, const void* data, size_t bytes) {
+    ComputeState* st = GetCompute(ref);
+    if (!st) return;
+    auto& v = st->values[name];
+    v.assign((const uint8_t*)data, (const uint8_t*)data + bytes);
+}
+
+void Renderer::ComputeSetBuffer(const std::string& ref, int kernel, const std::string& name, int buffer) {
+    ComputeState* st = GetCompute(ref);
+    if (!st || kernel < 0 || kernel >= (int)st->kernels.size()) return;
+    st->kernels[kernel].boundBuffers[name] = buffer;
+}
+
+bool Renderer::ComputeDispatch(const std::string& ref, int kernel, int x, int y, int z) {
+    ComputeState* st = GetCompute(ref);
+    if (!st || kernel < 0 || kernel >= (int)st->kernels.size() || !st->kernels[kernel].ok) return false;
+    auto& k = st->kernels[kernel];
+    // Constants from the values set by name.
+    std::vector<std::vector<uint8_t>> cbData(k.cbuffers.size());
+    for (size_t i = 0; i < k.cbuffers.size(); ++i) cbData[i].assign(k.cbuffers[i].second, 0);
+    for (auto& [name, var] : k.vars) {
+        auto v = st->values.find(name);
+        if (v == st->values.end()) continue;
+        std::memcpy(cbData[var.cbuffer].data() + var.offset, v->second.data(), std::min<size_t>(v->second.size(), (size_t)var.size));
+    }
+    for (size_t i = 0; i < k.cbuffers.size(); ++i) {
+        D3D11_MAPPED_SUBRESOURCE ms;
+        if (SUCCEEDED(context_->Map(k.cbufferObjects[i].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+            std::memcpy(ms.pData, cbData[i].data(), cbData[i].size());
+            context_->Unmap(k.cbufferObjects[i].Get(), 0);
+        }
+        ID3D11Buffer* b = k.cbufferObjects[i].Get();
+        context_->CSSetConstantBuffers(k.cbuffers[i].first, 1, &b);
+    }
+    std::vector<UINT> uavSlots, srvSlots;
+    for (auto& [name, res] : k.resources) {
+        auto bb = k.boundBuffers.find(name);
+        if (bb == k.boundBuffers.end()) { Log::Error("Compute kernel {}: no buffer set for '{}'", k.name, name); return false; }
+        auto gb = computeBuffers_.find(bb->second);
+        if (gb == computeBuffers_.end()) { Log::Error("Compute kernel {}: buffer of '{}' was released", k.name, name); return false; }
+        if (res.uav) {
+            ID3D11UnorderedAccessView* u = gb->second->uav.Get();
+            context_->CSSetUnorderedAccessViews(res.slot, 1, &u, nullptr);
+            uavSlots.push_back(res.slot);
+        } else {
+            ID3D11ShaderResourceView* s = gb->second->srv.Get();
+            context_->CSSetShaderResources(res.slot, 1, &s);
+            srvSlots.push_back(res.slot);
+        }
+    }
+    context_->CSSetShader(k.cs.Get(), nullptr, 0);
+    context_->Dispatch((UINT)std::max(x, 1), (UINT)std::max(y, 1), (UINT)std::max(z, 1));
+    // Unbind so the buffers can be read or used elsewhere.
+    ID3D11UnorderedAccessView* noU = nullptr;
+    ID3D11ShaderResourceView* noS = nullptr;
+    for (UINT s : uavSlots) context_->CSSetUnorderedAccessViews(s, 1, &noU, nullptr);
+    for (UINT s : srvSlots) context_->CSSetShaderResources(s, 1, &noS);
+    context_->CSSetShader(nullptr, nullptr, 0);
+    return true;
+}
+
+int Renderer::ComputeCreateBuffer(int count, int stride) {
+    if (!device_ || count <= 0 || stride <= 0 || stride % 4 != 0 || stride > 2048) return 0;
+    auto b = std::make_unique<ComputeBufferGpu>();
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = (UINT)(count * stride);
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bd.StructureByteStride = (UINT)stride;
+    if (FAILED(device_->CreateBuffer(&bd, nullptr, &b->buffer))) return 0;
+    device_->CreateShaderResourceView(b->buffer.Get(), nullptr, &b->srv);
+    device_->CreateUnorderedAccessView(b->buffer.Get(), nullptr, &b->uav);
+    b->count = count;
+    b->stride = stride;
+    int id = nextComputeBuffer_++;
+    computeBuffers_[id] = std::move(b);
+    return id;
+}
+
+bool Renderer::ComputeSetData(int id, const void* data, size_t bytes, size_t offset) {
+    auto it = computeBuffers_.find(id);
+    if (it == computeBuffers_.end()) return false;
+    auto& b = *it->second;
+    size_t total = (size_t)b.count * b.stride;
+    if (offset + bytes > total || offset % b.stride != 0 || bytes % b.stride != 0) return false;
+    D3D11_BOX box{(UINT)offset, 0, 0, (UINT)(offset + bytes), 1, 1};
+    context_->UpdateSubresource(b.buffer.Get(), 0, &box, data, 0, 0);
+    return true;
+}
+
+bool Renderer::ComputeGetData(int id, void* data, size_t bytes, size_t offset) {
+    auto it = computeBuffers_.find(id);
+    if (it == computeBuffers_.end()) return false;
+    auto& b = *it->second;
+    size_t total = (size_t)b.count * b.stride;
+    if (offset + bytes > total) return false;
+    D3D11_BUFFER_DESC sd{};
+    sd.ByteWidth = (UINT)total;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Buffer> staging;
+    if (FAILED(device_->CreateBuffer(&sd, nullptr, &staging))) return false;
+    context_->CopyResource(staging.Get(), b.buffer.Get());
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &ms))) return false;
+    std::memcpy(data, (const uint8_t*)ms.pData + offset, bytes);
+    context_->Unmap(staging.Get(), 0);
+    return true;
+}
+
+void Renderer::ComputeReleaseBuffer(int id) { computeBuffers_.erase(id); }
 
 Renderer::Renderer() = default;
 Renderer::~Renderer() { Shutdown(); }
@@ -567,7 +910,17 @@ bool Renderer::Init(HWND hwnd, int width, int height) {
         ComPtr<ID3D11Texture2D> t;
         device_->CreateTexture2D(&td, &sd, &t);
         device_->CreateShaderResourceView(t.Get(), nullptr, &whiteSrv_);
+        auto solid = [&](uint32_t px, ComPtr<ID3D11ShaderResourceView>& out) {
+            D3D11_SUBRESOURCE_DATA d{&px, 4, 0};
+            ComPtr<ID3D11Texture2D> tx;
+            device_->CreateTexture2D(&td, &d, &tx);
+            device_->CreateShaderResourceView(tx.Get(), nullptr, &out);
+        };
+        solid(0xFF000000u, blackSrv_);
+        solid(0xFF808080u, graySrv_);
+        solid(0xFFFF8080u, bumpSrv_);   // flat normal (0.5, 0.5, 1)
     }
+    g_current = this;
     return true;
 }
 
@@ -577,6 +930,13 @@ void Renderer::Shutdown() {
     linesOverlay_.clear();
     lineVb_.Reset();
     whiteSrv_.Reset();
+    blackSrv_.Reset();
+    graySrv_.Reset();
+    bumpSrv_.Reset();
+    programs_.clear();
+    compute_.clear();
+    computeBuffers_.clear();
+    if (g_current == this) g_current = nullptr;
     shadowSrv_.Reset(); shadowDsv_.Reset(); shadowTex_.Reset();
     samLinear_.Reset(); samShadow_.Reset();
     bsOpaque_.Reset(); bsAlpha_.Reset();
@@ -1503,6 +1863,13 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     f.skyParams[1] = scene.settings.skyExposure;
     int drawMode = vp.wireframe ? (int)DrawMode::Wireframe : (int)vp.drawMode;
     f.debugParams[0] = (float)drawMode;
+    {
+        // _Time: game time while playing, wall-clock time in the editor so animated shaders preview.
+        static const auto start = std::chrono::steady_clock::now();
+        Engine& eng = Engine::Get();
+        float t = eng.State() != PlayState::Edit ? (float)eng.time : std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+        f.timeParams[0] = t / 20.0f; f.timeParams[1] = t; f.timeParams[2] = t * 2.0f; f.timeParams[3] = t * 3.0f;
+    }
     UpdateCB(cbFrame_.Get(), &f, sizeof(f));
 
     ID3D11Buffer* cbs[] = {cbFrame_.Get(), cbObject_.Get(), cbMaterial_.Get()};
@@ -1545,6 +1912,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         float dist;
         float fade = 1.0f;
         bool fadeInvert = false;
+        MeshRenderer* renderer = nullptr;
+        std::shared_ptr<ShaderAsset> shader;   // custom shader (null: built-in Standard/Unlit)
     };
     std::vector<Item> opaque, transparent;
     auto defaultMat = db.LoadMaterial("builtin:Default");
@@ -1575,6 +1944,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             meshRef = mr->mesh;
             matRef = mr->material;
             it.tint = mr->tint;
+            it.renderer = mr;
         } else if (auto* sm = go->GetComponent<SkinnedMeshRenderer>(); sm && sm->enabled) {
             meshRef = sm->mesh;
             matRef = sm->material;
@@ -1601,7 +1971,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         if (!it.mat) it.mat = defaultMat;
         Vec3 p = go->transform->Position();
         it.dist = Length(p - vp.cameraPos);
-        (it.mat->blendMode == 2 ? transparent : opaque).push_back(it);
+        if (Material::IsCustomShader(it.mat->shader) && !it.skinned) it.shader = db.LoadShader(it.mat->shader);
+        (it.mat->blendMode == 2 || (it.shader && it.shader->Transparent()) ? transparent : opaque).push_back(it);
     }
     std::stable_sort(transparent.begin(), transparent.end(), [](const Item& x, const Item& y) { return x.dist > y.dist; });
 
@@ -1638,6 +2009,26 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         o.lodFade[0] = it.fade;
         o.lodFade[1] = it.fadeInvert ? 1.0f : 0.0f;
         UpdateCB(cbObject_.Get(), &o, sizeof(o));
+        if (it.shader && !forcedRs && drawMode != (int)DrawMode::Wireframe && drawMode != (int)DrawMode::Overdraw && DrawCustom(it.shader, mat, it.renderer)) {
+            UINT stride = sizeof(Vertex), offset = 0;
+            ID3D11Buffer* vb = it.gpu->vb.Get();
+            context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            context_->IASetIndexBuffer(it.gpu->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+            context_->DrawIndexed(it.gpu->indexCount, 0, 0);
+            ++stats_.drawCalls;
+            ++stats_.objects;
+            stats_.triangles += (int)(it.gpu->indexCount / 3);
+            // Back to the states of the current pass.
+            ID3D11Buffer* matCb = cbMaterial_.Get();
+            context_->VSSetConstantBuffers(2, 1, &matCb);
+            context_->PSSetConstantBuffers(2, 1, &matCb);
+            bool transparentPass = std::strcmp(currentPass, "Transparent") == 0;
+            context_->OMSetBlendState(transparentPass ? bsAlpha_.Get() : bsOpaque_.Get(), bf, 0xFFFFFFFF);
+            context_->OMSetDepthStencilState(transparentPass ? dsLines_.Get() : dsDefault_.Get(), 0);
+            ID3D11SamplerState* sams[] = {samLinear_.Get(), samShadow_.Get()};
+            context_->PSSetSamplers(0, 2, sams);
+            return;
+        }
 
         MaterialCB m{};
         CopyColor(m.color, mat.color);

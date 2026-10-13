@@ -431,6 +431,11 @@ private:
     fs::path MemoryCaptureDir() const;
     void CaptureMemorySnapshot();
     void DrawMemoryProfiler();
+    // Shaders (ShaderEditor.cpp).
+    std::string CreateShaderAsset(const std::string& folder, int kind);   // 0 unlit, 1 lit, 2 compute
+    bool DrawMaterialShaderPicker(Material& m);
+    bool DrawShaderMaterialInspector(Material& m);
+    void DrawShaderAssetInspector(const AssetRecord& rec);
     // Navigation (NavigationWindow.cpp).
     bool showNavigation_ = false, showNavMesh_ = false, showNavPaths_ = true;
     std::string navReport_;

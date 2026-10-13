@@ -720,6 +720,14 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "close-prefab") ClosePrefabStage(true);
             else if (c == "back-prefab") ClosePrefabStage(false);
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
+            else if (c.rfind("create-shader:", 0) == 0) selectedAsset_ = CreateShaderAsset(currentFolder_, std::atoi(c.substr(14).c_str()));
+            else if (c.rfind("material-shader:", 0) == 0) {   // material-shader:<material path>|<shader path>
+                std::string a = c.substr(16);
+                size_t bar = a.find('|');
+                auto& db = AssetDatabase::Get();
+                std::string mref = db.RefFromPath(a.substr(0, bar)), sref = db.RefFromPath(a.substr(bar + 1));
+                if (auto mat = db.LoadMaterial(mref)) { Material m = *mat; m.shader = sref; db.SaveMaterial(mref, m); }
+            }
             else if (c == "nav-bake") {
                 showNavigation_ = true;
                 for (NavMeshSurface* s : Engine::Get().GetScene().FindAll<NavMeshSurface>()) BakeNavSurface(*s);

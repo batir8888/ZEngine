@@ -98,6 +98,21 @@ public:
     void SetFrameCapture(bool on, int limit = -1) { capture_ = on; captureLimit_ = limit; }
     const std::vector<FrameEvent>& FrameEvents() const { return frameEvents_; }
     void RestoreStats(const RendererStats& s) { stats_ = s; }
+    // ---- compute shaders (.compute assets) ----
+    // The renderer whose device runs compute work (the last one initialised).
+    static Renderer* Current();
+    int ComputeFindKernel(const std::string& shaderRef, const std::string& kernel);   // -1 when missing / not compiled
+    bool ComputeThreadGroupSize(const std::string& shaderRef, int kernel, int out[3]);
+    void ComputeSetValue(const std::string& shaderRef, const std::string& name, const void* data, size_t bytes);
+    void ComputeSetBuffer(const std::string& shaderRef, int kernel, const std::string& name, int buffer);
+    bool ComputeDispatch(const std::string& shaderRef, int kernel, int x, int y, int z);
+    int ComputeCreateBuffer(int count, int stride);
+    bool ComputeSetData(int buffer, const void* data, size_t bytes, size_t offset = 0);
+    bool ComputeGetData(int buffer, void* data, size_t bytes, size_t offset = 0);
+    void ComputeReleaseBuffer(int buffer);
+    // Last compile error of a shader asset (empty when it compiled), and dropping compiled variants.
+    std::string ShaderError(const std::string& projectPath) const;
+    void ReloadShaders();
     // Back-to-front drawing order of the scene's sprites (sorting groups, sorting layers, order in layer, depth).
     static std::vector<class SpriteRenderer*> SpriteDrawOrder(Scene& scene, Vec3 cameraPos, Vec3 cameraForward, const struct ProjectSettings& settings);
     // Render targets and internal buffers (memory profiler).
@@ -168,7 +183,21 @@ private:
     ComPtr<ID3D11Texture2D> shadowTex_;
     ComPtr<ID3D11DepthStencilView> shadowDsv_;
     ComPtr<ID3D11ShaderResourceView> shadowSrv_;
-    ComPtr<ID3D11ShaderResourceView> whiteSrv_;
+    ComPtr<ID3D11ShaderResourceView> whiteSrv_, blackSrv_, graySrv_, bumpSrv_;
+    // Custom shaders (.shader assets): compiled variants by shader + file stamp + keywords.
+    struct CustomProgram;
+    std::unordered_map<std::string, std::unique_ptr<CustomProgram>> programs_;
+    struct ComputeState;
+    struct ComputeBufferGpu;
+    std::unordered_map<std::string, std::unique_ptr<ComputeState>> compute_;
+    std::unordered_map<int, std::unique_ptr<ComputeBufferGpu>> computeBuffers_;
+    int nextComputeBuffer_ = 1;
+    ComputeState* GetCompute(const std::string& shaderRef);
+    std::unordered_map<std::string, std::string> shaderErrors_;
+    std::string CompileShaderVariant(const struct ShaderAsset& s, const std::vector<std::string>& keywords, const char* entry, const char* profile,
+                                     ComPtr<ID3DBlob>& code);
+    CustomProgram* GetProgram(const struct ShaderAsset& s, const std::string& key, const std::vector<std::string>& keywords);
+    bool DrawCustom(const std::shared_ptr<struct ShaderAsset>& shader, const class Material& mat, const class MeshRenderer* mr);
     ComPtr<ID3D11Buffer> lineVb_;
     ComPtr<ID3D11VertexShader> vsUi_, vsSkinned_;
     ComPtr<ID3D11InputLayout> layoutSkinned_;

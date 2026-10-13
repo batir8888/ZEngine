@@ -138,6 +138,9 @@ public:
     Color tint{1, 1, 1, 1};
     bool castShadows = true;
     bool receiveShadows = true;
+    // Runtime overrides of custom-shader properties (MaterialPropertyBlock) and extra keywords; not saved.
+    Json propertyBlock = Json::object();
+    std::vector<std::string> keywords;
 };
 
 // Height-field terrain: a grid mesh whose heights can be sculpted in the editor.

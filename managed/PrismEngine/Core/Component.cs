@@ -195,5 +195,15 @@ namespace PrismEngine
         // Asset references: "builtin:<Name>" or an asset GUID.
         public string mesh { get => Native.GetString(id, "mesh"); set => Native.SetString(id, "mesh", value); }
         public string material { get => Native.GetString(id, "material"); set => Native.SetString(id, "material", value); }
+
+        // Per-renderer values for custom shader properties (they win over the material and global values).
+        public void SetPropertyBlock(MaterialPropertyBlock? block)
+            => Native.Service("render.setBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture), block?.ToJson() ?? "{}");
+        public void GetPropertyBlock(MaterialPropertyBlock block)
+            => block.FromJson(Native.ServiceStringLarge("render.getBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        public bool HasPropertyBlock() => Native.ServiceStringLarge("render.getBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { Length: > 2 };
+        // Keywords enabled for this renderer only (in addition to the material's and the global ones).
+        public void EnableKeyword(string keyword) => Native.Service("render.keyword", id.ToString(System.Globalization.CultureInfo.InvariantCulture), keyword + "|1");
+        public void DisableKeyword(string keyword) => Native.Service("render.keyword", id.ToString(System.Globalization.CultureInfo.InvariantCulture), keyword + "|0");
     }
 }

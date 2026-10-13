@@ -1,6 +1,7 @@
 #include "prism/Assets.h"
 #include "prism/Prefab.h"
 #include "prism/Packages.h"
+#include "prism/Shader.h"
 
 #include "prism/Audio.h"
 #include "prism/ScriptTemplates.h"
@@ -57,6 +58,8 @@ Json Material::ToJson() const {
     static const char* kBlend[] = {"Opaque", "Cutout", "Transparent"};
     j["blendMode"] = kBlend[std::clamp(blendMode, 0, 2)];
     j["cutoff"] = cutoff;
+    if (!shaderProperties.empty()) j["properties"] = shaderProperties;
+    if (!keywords.empty()) j["keywords"] = keywords;
     return j;
 }
 
@@ -82,6 +85,9 @@ std::shared_ptr<Material> Material::FromJson(const Json& j, const std::string& n
     std::string blend = j.value("blendMode", std::string("Opaque"));
     m->blendMode = blend == "Cutout" ? 1 : blend == "Transparent" ? 2 : 0;
     m->cutoff = j.value("cutoff", 0.5f);
+    if (j.contains("properties") && j["properties"].is_object()) m->shaderProperties = j["properties"];
+    if (j.contains("keywords") && j["keywords"].is_array())
+        for (auto& k : j["keywords"]) if (k.is_string()) m->keywords.push_back(k.get<std::string>());
     return m;
 }
 
@@ -96,6 +102,7 @@ const char* AssetTypeName(AssetType t) {
         case AssetType::Material: return "Material";
         case AssetType::Script: return "Script";
         case AssetType::Shader: return "Shader";
+        case AssetType::ComputeShader: return "Compute Shader";
         case AssetType::Audio: return "Audio";
         case AssetType::Text: return "Text";
         case AssetType::Animation: return "Animation";
@@ -124,6 +131,7 @@ AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
     if (e == ".gltf" || e == ".glb") return AssetType::Model;
     if (e == ".cs") return AssetType::Script;
     if (e == ".hlsl" || e == ".shader") return AssetType::Shader;
+    if (e == ".compute") return AssetType::ComputeShader;
     if (e == ".wav" || e == ".ogg" || e == ".mp3") return AssetType::Audio;
     if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;
     if (e == ".asmdef" || e == ".asmref") return AssetType::AssemblyDefinition;
@@ -844,6 +852,40 @@ std::shared_ptr<AnimatorController> AssetDatabase::LoadAnimatorController(const 
         else c = AnimatorController::FromJson(j, fs::path(path).stem().string());
     }
     controllerCache_[ref] = c;
+    return c;
+}
+
+uint64_t AssetDatabase::AssetFileStamp(const std::string& ref) {
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return 0;
+    std::error_code ec;
+    auto t = fs::last_write_time(AbsolutePath(path), ec);
+    return ec ? 0 : (uint64_t)t.time_since_epoch().count();
+}
+
+std::shared_ptr<ShaderAsset> AssetDatabase::LoadShader(const std::string& ref) {
+    uint64_t stamp = AssetFileStamp(ref);
+    if (stamp == 0) return nullptr;
+    auto it = shaderCache_.find(ref);
+    if (it != shaderCache_.end() && it->second.first == stamp) return it->second.second;
+    std::string path = PathFromRef(ref), text;
+    if (!ReadTextFile(AbsolutePath(path), text)) return nullptr;
+    auto s = std::make_shared<ShaderAsset>();
+    ShaderAsset::Parse(text, path, *s);
+    shaderCache_[ref] = {stamp, s};
+    return s;
+}
+
+std::shared_ptr<ComputeShaderAsset> AssetDatabase::LoadComputeShader(const std::string& ref) {
+    uint64_t stamp = AssetFileStamp(ref);
+    if (stamp == 0) return nullptr;
+    auto it = computeCache_.find(ref);
+    if (it != computeCache_.end() && it->second.first == stamp) return it->second.second;
+    std::string path = PathFromRef(ref), text;
+    if (!ReadTextFile(AbsolutePath(path), text)) return nullptr;
+    auto c = std::make_shared<ComputeShaderAsset>();
+    ComputeShaderAsset::Parse(text, path, *c);
+    computeCache_[ref] = {stamp, c};
     return c;
 }
 
