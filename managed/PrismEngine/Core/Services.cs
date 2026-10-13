@@ -92,6 +92,8 @@ namespace PrismEngine
         public static float deltaTime => Native.Api.TimeDeltaTime();
         public static float fixedDeltaTime => Native.Api.TimeFixedDeltaTime();
         public static int frameCount => Native.Api.TimeFrameCount();
+        // Frame time without the time scale.
+        public static float unscaledDeltaTime { get { float s = timeScale; return s > 1e-6f ? deltaTime / s : Native.ServiceFloat("time.unscaledDelta"); } }
         public static float timeScale
         {
             get => Native.Api.TimeGetScale();

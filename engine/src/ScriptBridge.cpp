@@ -753,6 +753,63 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         CopyStr(out, sbuf, scap);
         return (int)out.size() + 1;
     }
+    if (s == "asset.refFromPath") return str(AssetDatabase::Get().RefFromPath(k));
+    if (s == "time.unscaledDelta") return num(e.lastRealDelta);
+    // ---- playables ----
+    if (s == "anim.clipInfo") {
+        auto clip = AssetDatabase::Get().LoadAnimationClip(k);
+        if (!clip) return 0;
+        char b[64];
+        std::snprintf(b, sizeof(b), "%g %d", clip->length, clip->loop ? 1 : 0);
+        return str(b);
+    }
+    if (s == "anim.suspend") {
+        e.Animation().Suspend((uint32_t)std::strtoul(k.c_str(), nullptr, 10), v == "1");
+        return num(1);
+    }
+    if (s == "anim.applyLayers") {
+        // a1: GameObject id; a2: "outputWeight\n" then one line per layer: "weight additive mask;mask|ref time weight,ref time weight"
+        GameObject* go = S().Find((uint32_t)std::strtoul(k.c_str(), nullptr, 10));
+        if (!go) return num(0);
+        std::istringstream in(v);
+        std::string line;
+        float outputWeight = 1;
+        if (std::getline(in, line)) outputWeight = (float)std::atof(line.c_str());
+        std::vector<AnimationSystem::PlayableLayer> layers;
+        auto& db = AssetDatabase::Get();
+        while (std::getline(in, line)) {
+            AnimationSystem::PlayableLayer l;
+            size_t bar = line.find('|');
+            std::istringstream head(line.substr(0, bar));
+            int additive = 0;
+            std::string masks;
+            head >> l.weight >> additive;
+            std::getline(head >> std::ws, masks);
+            l.additive = additive != 0;
+            for (size_t a = 0, b; a < masks.size(); a = b + 1) {
+                b = masks.find(';', a);
+                if (b == std::string::npos) b = masks.size();
+                if (b > a) l.mask.push_back(masks.substr(a, b - a) == "<root>" ? std::string() : masks.substr(a, b - a));
+            }
+            if (bar != std::string::npos) {
+                std::string list = line.substr(bar + 1);
+                for (size_t a = 0, b; a < list.size(); a = b + 1) {
+                    b = list.find(',', a);
+                    if (b == std::string::npos) b = list.size();
+                    std::istringstream item(list.substr(a, b - a));
+                    std::string ref;
+                    AnimationSystem::PlayableSample smp;
+                    if (item >> ref >> smp.time >> smp.weight) {
+                        smp.clip = db.LoadAnimationClip(ref);
+                        if (smp.clip) l.samples.push_back(smp);
+                    }
+                }
+            }
+            layers.push_back(std::move(l));
+        }
+        AnimationSystem::ApplyLayers(*go->transform, layers, outputWeight);
+        return num(1);
+    }
     // ---- shaders and renderers ----
     if (s == "shader.keyword") {
         if (v == "1") ShaderGlobals::Keywords().insert(k);

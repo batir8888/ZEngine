@@ -197,6 +197,20 @@ public:
     // Pose a hierarchy with a clip at `time` (used by the editor's Animation window).
     static void Sample(Transform& root, const AnimationClip& clip, float time);
 
+    // Playables: weighted clip samples per layer, blended like Animator layers (override or additive, masks by path)
+    // and written to the hierarchy under `root`. `outputWeight` < 1 blends the result over the current pose.
+    struct PlayableSample { std::shared_ptr<AnimationClip> clip; float time = 0, weight = 1; };
+    struct PlayableLayer {
+        std::vector<PlayableSample> samples;
+        float weight = 1;
+        bool additive = false;
+        std::vector<std::string> mask;
+    };
+    static void ApplyLayers(Transform& root, const std::vector<PlayableLayer>& layers, float outputWeight = 1.0f);
+    // An Animator driven by a playable graph does not run its own controller.
+    void Suspend(ObjectId animator, bool suspended);
+    bool IsSuspended(ObjectId animator) const;
+
     // Script API (addressed by Animator component id).
     bool Play(Scene& scene, ObjectId animator, const std::string& state, float normalizedTime = 0.0f, int layer = 0);
     bool SetLayerWeight(ObjectId animator, int layer, float weight);

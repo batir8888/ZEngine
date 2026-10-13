@@ -784,6 +784,122 @@ public class WebProbe : MonoBehaviour
         std::printf("http client: verified\n");
     }
 
+    // ---- playables (FR-ANM-04): clip / mixer / layer mixer / script playables, outputs, time modes -------------
+    {
+        fs::create_directories(root / "Assets" / "Anim");
+        WriteTextFile(root / "Assets" / "Anim" / "MoveX.anim", R"({"format": "prism.animation", "version": 1, "name": "MoveX", "loop": false,
+  "curves": [{"path": "", "component": "Transform", "property": "localPosition.x", "keys": [[0, 0, 1], [1, 10, 1]]}]})");
+        WriteTextFile(root / "Assets" / "Anim" / "MoveY.anim", R"({"format": "prism.animation", "version": 1, "name": "MoveY", "loop": true,
+  "curves": [{"path": "", "component": "Transform", "property": "localPosition.y", "keys": [[0, 0, 1], [1, 4, 1]]}]})");
+        AssetDatabase::Get().Refresh();
+        WriteTextFile(root / "Assets" / "Scripts" / "PlayableProbe.cs", R"(using PrismEngine;
+using PrismEngine.Playables;
+using PrismEngine.Animations;
+
+public class Counter : PlayableBehaviour
+{
+    public int plays, prepares, processes;
+    public object data;
+    public override void OnBehaviourPlay(Playable p, FrameData info) { plays++; }
+    public override void PrepareFrame(Playable p, FrameData info) { prepares++; }
+    public override void ProcessFrame(Playable p, FrameData info, object playerData) { processes++; data = playerData; }
+}
+
+public class PlayableProbe : MonoBehaviour
+{
+    PlayableGraph auto;
+    AnimationClipPlayable autoClip;
+    int frame;
+    void Start()
+    {
+        var x = AnimationClip.Find("Assets/Anim/MoveX.anim");
+        var y = AnimationClip.Find("Assets/Anim/MoveY.anim");
+        new GameObject("Clips:" + x.length + ":" + x.isLooping + ":" + y.isLooping);
+        var target = new GameObject("Puppet").AddComponent<Animator>();
+
+        // Manual evaluation of a mixer: half of each clip at t = 0.5.
+        var g = PlayableGraph.Create("Manual");
+        g.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+        var mixer = AnimationMixerPlayable.Create(g, 2);
+        var a = AnimationClipPlayable.Create(g, x);
+        var b = AnimationClipPlayable.Create(g, y);
+        g.Connect(a, 0, mixer, 0);
+        g.Connect(b, 0, mixer, 1);
+        mixer.SetInputWeight(0, 0.5f);
+        mixer.SetInputWeight(1, 0.5f);
+        a.SetTime(0.5);
+        b.SetTime(0.5);
+        var output = AnimationPlayableOutput.Create(g, "Anim", target);
+        output.SetSourcePlayable(mixer);
+        g.Evaluate();
+        var p = target.transform.localPosition;
+        new GameObject("Mix:" + Mathf.RoundToInt(p.x * 10) + ":" + Mathf.RoundToInt(p.y * 10));
+
+        // Layer mixer: an additive layer adds MoveY on top of MoveX.
+        target.transform.localPosition = Vector3.zero;
+        var layers = AnimationLayerMixerPlayable.Create(g, 2);
+        var a2 = AnimationClipPlayable.Create(g, x);
+        var b2 = AnimationClipPlayable.Create(g, y);
+        a2.SetTime(1.0);
+        b2.SetTime(0.25);
+        g.Connect(a2, 0, layers, 0);
+        g.Connect(b2, 0, layers, 1);
+        layers.SetInputWeight(0, 1f);
+        layers.SetInputWeight(1, 1f);
+        layers.SetLayerAdditive(1, true);
+        output.SetSourcePlayable(layers);
+        g.Evaluate();
+        p = target.transform.localPosition;
+        new GameObject("Layers:" + Mathf.RoundToInt(p.x * 10) + ":" + Mathf.RoundToInt(p.y * 10));
+
+        // Script playable under a script output gets the output's user data.
+        var script = ScriptPlayable<Counter>.Create(g);
+        var so = ScriptPlayableOutput.Create(g, "Script");
+        so.SetSourcePlayable(script);
+        so.SetUserData("payload");
+        g.Play();
+        g.Evaluate(0.1f);
+        g.Evaluate(0.1f);
+        var c = script.GetBehaviour();
+        new GameObject("Script:" + c.plays + ":" + c.prepares + ":" + c.processes + ":" + c.data);
+        g.Destroy();
+        new GameObject("Destroyed:" + g.IsValid());
+
+        // Game-time graph: the clip plays by itself and stops at its end (non-looping).
+        target.transform.localPosition = Vector3.zero;
+        autoClip = AnimationPlayableUtilities.PlayClip(target, x, out auto);
+    }
+
+    void Update()
+    {
+        frame++;
+        if (frame == 40)
+        {
+            var t = GameObject.Find("Puppet").transform.localPosition;
+            new GameObject("Auto:" + Mathf.RoundToInt(t.x) + ":" + autoClip.IsDone() + ":" + auto.IsDone());
+            auto.Destroy();
+        }
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("PlayableHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "PlayableProbe";
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 45; ++i) engine.Tick(1.0f / 30.0f);
+        CHECK(s.FindByName("Clips:1:False:True") != nullptr);
+        CHECK(s.FindByName("Mix:25:10") != nullptr);       // x: 5 * 0.5, y: 2 * 0.5
+        CHECK(s.FindByName("Layers:100:10") != nullptr);   // x: 10, y: +1 (additive, from 0 at t = 0)
+        CHECK(s.FindByName("Script:1:2:2:payload") != nullptr);
+        CHECK(s.FindByName("Destroyed:False") != nullptr);
+        CHECK(s.FindByName("Auto:10:True:True") != nullptr);
+        GameObject* puppet = s.FindByName("Puppet");
+        CHECK(puppet && !engine.Animation().IsSuspended(puppet->id));   // destroying the graph releases the Animator
+        engine.ExitPlay();
+        std::printf("playables: verified\n");
+    }
+
     // ---- shaders from scripts (FR-GFX-04): compute shaders, property blocks, global keywords ------------------
     {
         Renderer gpu;

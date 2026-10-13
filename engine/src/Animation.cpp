@@ -883,6 +883,8 @@ struct AnimationSystem::Impl {
         }
     }
 
+    std::unordered_set<ObjectId> suspended;   // GameObjects whose Animator is driven by a playable graph
+
     // --- pose evaluation -------------------------------------------------------------------
     struct Sample { const AnimationClip* clip; float time; float weight; };
     struct Value {
@@ -1042,6 +1044,7 @@ void AnimationSystem::BeginPlay(Scene& scene) {
 
 void AnimationSystem::EndPlay() {
     impl_->runtimes.clear();
+    impl_->suspended.clear();
     impl_->fired.clear();
     impl_->scene = nullptr;
 }
@@ -1052,6 +1055,7 @@ void AnimationSystem::Update(Scene& scene, float dt) {
     for (Animator* a : scene.FindAll<Animator>()) {
         seen.insert(a->id);
         if (!a->enabled || !a->gameObject->ActiveInHierarchy()) continue;
+        if (impl_->suspended.contains(a->gameObject->id)) continue;   // a playable graph drives it
         Impl::Runtime& rt = impl_->Ensure(*a);
         for (Impl::LayerRt& l : rt.layers) impl_->AdvanceLayer(*a, rt, l, dt * a->speed);
         impl_->Pose(*a, rt);
@@ -1071,6 +1075,60 @@ std::vector<AnimationSystem::FiredEvent> AnimationSystem::TakeEvents() {
 
 void AnimationSystem::Sample(Transform& root, const AnimationClip& clip, float time) {
     Impl::Apply(root, {{&clip, time, 1.0f}});
+}
+
+void AnimationSystem::Suspend(ObjectId animator, bool on) {
+    if (on) impl_->suspended.insert(animator);
+    else impl_->suspended.erase(animator);
+}
+
+bool AnimationSystem::IsSuspended(ObjectId animator) const { return impl_->suspended.contains(animator); }
+
+void AnimationSystem::ApplyLayers(Transform& root, const std::vector<PlayableLayer>& layers, float outputWeight) {
+    Impl::ValueMap result;
+    for (size_t li = 0; li < layers.size(); ++li) {
+        const PlayableLayer& l = layers[li];
+        if (l.weight <= 0) continue;
+        std::vector<Impl::Sample> samples, reference;
+        for (auto& s : l.samples) {
+            if (!s.clip) continue;
+            samples.push_back({s.clip.get(), s.time, s.weight});
+            reference.push_back({s.clip.get(), 0.0f, s.weight});
+        }
+        Impl::ValueMap layer, ref;
+        Impl::Evaluate(root, samples, layer);
+        if (l.additive) Impl::Evaluate(root, reference, ref);
+        for (auto& [key, v] : layer) {
+            if (v.weight <= 0 || !Impl::MaskAllows(l.mask, v.binding->path)) continue;
+            Impl::Value& r = result[key];
+            float base;
+            if (r.weight > 0) base = r.Get();
+            else {
+                base = v.Get();
+                ReadAnimated(*v.go, v.binding->component, v.binding->property, base);   // the current pose
+            }
+            // Mixer weights below 1 fade towards the current pose (like Unity's playable output).
+            float value = v.weight < 1.0f && li == 0 ? base + (v.Get() - base) * v.weight : v.Get();
+            float out;
+            if (l.additive) {
+                auto it = ref.find(key);
+                out = base + (v.Get() - (it != ref.end() ? it->second.Get() : v.Get())) * l.weight;
+            } else {
+                out = li == 0 ? value : base + (v.Get() - base) * std::min(l.weight, 1.0f);
+            }
+            r.go = v.go;
+            r.binding = v.binding;
+            r.sum = out;
+            r.weight = 1;
+        }
+    }
+    if (outputWeight < 1.0f)
+        for (auto& [key, r] : result) {
+            float cur = r.Get();
+            ReadAnimated(*r.go, r.binding->component, r.binding->property, cur);
+            r.sum = cur + (r.Get() - cur) * std::max(outputWeight, 0.0f);
+        }
+    Impl::Write(result);
 }
 
 bool AnimationSystem::Play(Scene& scene, ObjectId id, const std::string& state, float normalizedTime, int layer) {
