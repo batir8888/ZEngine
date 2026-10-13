@@ -1084,6 +1084,7 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
             }
             c.Describe(ar);
             if (ar.changed) MarkChanged("Edit Component");
+            if (auto* lg = dynamic_cast<LODGroup*>(&c)) DrawLODGroupInspector(go, *lg);
             if (auto* tr = dynamic_cast<Terrain*>(&c)) {
                 ImGui::Spacing();
                 ImGui::Checkbox("Sculpt in Scene view", &terrainSculpt_);
@@ -1548,6 +1549,104 @@ void EditorApp::DrawModelImportInspector(const AssetRecord& rec, const std::stri
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec.path, nullptr);
+}
+
+// LOD Group (FR-GFX-10): level bar, heights, renderer lists (drop objects from the Hierarchy), auto setup.
+void EditorApp::DrawLODGroupInspector(GameObject& go, LODGroup& lg) {
+    Scene& scene = Engine::Get().GetScene();
+    if (!lg.lods.is_array()) lg.lods = Json::array();
+    static const ImU32 colors[] = {IM_COL32(70, 160, 90, 255), IM_COL32(60, 120, 180, 255), IM_COL32(170, 120, 50, 255),
+                                   IM_COL32(150, 70, 150, 255), IM_COL32(120, 120, 60, 255), IM_COL32(60, 140, 140, 255)};
+    // Bar: each level spans from its height up to the previous one (screen size 100% .. 0%), culled at the end.
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, h = 26;
+    float prev = 1.0f;
+    for (size_t i = 0; i < lg.lods.size(); ++i) {
+        float ht = std::clamp(lg.lods[i].value("height", 0.0f), 0.0f, 1.0f);
+        float x0 = p0.x + (1.0f - prev) * w, x1 = p0.x + (1.0f - ht) * w;
+        dl->AddRectFilled(ImVec2(x0, p0.y), ImVec2(std::max(x1, x0 + 1), p0.y + h), colors[i % 6]);
+        std::string label = "LOD " + std::to_string(i) + "\n" + std::to_string((int)std::lround(prev * 100)) + "%";
+        dl->AddText(ImVec2(x0 + 4, p0.y + 1), IM_COL32(255, 255, 255, 230), label.c_str());
+        prev = ht;
+    }
+    dl->AddRectFilled(ImVec2(p0.x + (1.0f - prev) * w, p0.y), ImVec2(p0.x + w, p0.y + h), IM_COL32(110, 40, 40, 255));
+    dl->AddText(ImVec2(p0.x + (1.0f - prev) * w + 4, p0.y + 6), IM_COL32(255, 255, 255, 200), "Culled");
+    if (lg.lastRelativeHeight > 0) {   // current size on screen (last rendered view)
+        float x = p0.x + (1.0f - std::clamp(lg.lastRelativeHeight, 0.0f, 1.0f)) * w;
+        dl->AddLine(ImVec2(x, p0.y - 2), ImVec2(x, p0.y + h + 2), IM_COL32(255, 255, 255, 255), 2);
+    }
+    ImGui::Dummy(ImVec2(w, h + 4));
+    ImGui::TextDisabled("Current: %s at %.0f%% of the view height", lg.lastLevel < 0 ? "culled" : ("LOD " + std::to_string(lg.lastLevel)).c_str(),
+                        lg.lastRelativeHeight * 100.0f);
+    int removeLevel = -1;
+    for (size_t i = 0; i < lg.lods.size(); ++i) {
+        Json& l = lg.lods[i];
+        ImGui::PushID((int)i);
+        ImGui::ColorButton("##c", ImGui::ColorConvertU32ToFloat4(colors[i % 6]), ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
+        ImGui::SameLine();
+        float ht = l.value("height", 0.0f) * 100.0f;
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::SliderFloat("##h", &ht, 0.0f, 100.0f, ("LOD " + std::to_string(i) + "  %.1f%%").c_str())) {
+            l["height"] = std::clamp(ht / 100.0f, 0.0f, 1.0f);
+            MarkChanged("LOD Height");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) removeLevel = (int)i;
+        Json& rs = l["renderers"];
+        if (!rs.is_array()) rs = Json::array();
+        int removeR = -1;
+        for (size_t k = 0; k < rs.size(); ++k) {
+            ObjectId id = rs[k].is_object() ? rs[k].value("$ref", 0u) : 0u;
+            GameObject* ro = id ? scene.Find(id) : nullptr;
+            ImGui::PushID((int)k);
+            ImGui::Indent();
+            ImGui::BulletText("%s", ro ? ro->name.c_str() : "(missing)");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) removeR = (int)k;
+            ImGui::Unindent();
+            ImGui::PopID();
+        }
+        if (removeR >= 0) { rs.erase((size_t)removeR); MarkChanged("LOD Renderers"); }
+        ImGui::Indent();
+        ImGui::TextDisabled("+ drop objects here");
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_GO")) {
+                ObjectId id = *(const ObjectId*)pl->Data;
+                rs.push_back(Json::object({{"$ref", id}}));
+                MarkChanged("LOD Renderers");
+            }
+            ImGui::EndDragDropTarget();
+        }
+        ImGui::Unindent();
+        ImGui::PopID();
+    }
+    if (removeLevel >= 0) { lg.lods.erase((size_t)removeLevel); MarkChanged("Remove LOD"); }
+    if (ImGui::Button("Add Level")) {
+        float last = lg.lods.empty() ? 1.0f : lg.lods.back().value("height", 0.1f);
+        lg.lods.push_back(Json::object({{"height", last * 0.5f}, {"renderers", Json::array()}}));
+        MarkChanged("Add LOD");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Auto From Children")) {
+        // Children named *LOD0, *LOD1 ... (or in order) become the renderers of the levels.
+        std::vector<Transform*> kids = go.transform->Children();
+        std::vector<std::pair<int, GameObject*>> found;
+        for (size_t i = 0; i < kids.size(); ++i) {
+            const std::string& n = kids[i]->gameObject->name;
+            size_t p = n.rfind("LOD");
+            int idx = p != std::string::npos ? std::atoi(n.c_str() + p + 3) : (int)i;
+            found.push_back({idx, kids[i]->gameObject});
+        }
+        std::sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        Json lods = Json::array();
+        float ht = 0.6f;
+        for (auto& [idx, child] : found) {
+            lods.push_back(Json::object({{"height", ht}, {"renderers", Json::array({Json::object({{"$ref", child->id}})})}}));
+            ht *= 0.5f;
+        }
+        if (!lods.empty()) { lg.lods = std::move(lods); MarkChanged("Auto LOD"); }
+    }
 }
 
 void EditorApp::DrawInspector() {

@@ -200,6 +200,44 @@ int main(int argc, char** argv) {
         CHECK(lit(0.0f, 0.3f) > 30);                          // lower half unchanged
         CHECK(lit(0.0f, 1.8f) < 10);                          // upper half left the vertical bar
         CHECK(lit(0.7f, 1.0f) > 30 || lit(-0.7f, 1.0f) > 30); // ...and now points sideways
+
+        // ---- LOD groups, cross-fade and frustum culling (FR-GFX-10) ------------------------------------
+        {
+            Scene ls;
+            GameObject* grp = ls.Create("Rock");
+            auto* lg = static_cast<LODGroup*>(grp->AddComponent("LODGroup"));
+            GameObject* l0 = ls.Create("Rock_LOD0", grp->transform);
+            static_cast<MeshRenderer*>(l0->AddComponent("MeshRenderer"))->mesh = "builtin:Cube";
+            GameObject* l1 = ls.Create("Rock_LOD1", grp->transform);
+            static_cast<MeshRenderer*>(l1->AddComponent("MeshRenderer"))->mesh = "builtin:Sphere";
+            lg->lods = Json::array({Json::object({{"height", 0.5f}, {"renderers", Json::array({Json::object({{"$ref", l0->id}})})}}),
+                                    Json::object({{"height", 0.1f}, {"renderers", Json::array({Json::object({{"$ref", l1->id}})})}})});
+            lg->crossFade = false;
+            ViewParams lv;
+            lv.proj = Mat4::PerspectiveFovLH(60 * kDeg2Rad, 1.0f, 0.1f, 500.0f);
+            lv.shadows = false;
+            lv.useSkybox = false;
+            auto at = [&](float d) {
+                lv.cameraPos = {0, 0, -d};
+                lv.view = Mat4::LookAtLH(lv.cameraPos, {0, 0, 0}, {0, 1, 0});
+                r.RenderScene(ls, lv, *rt);
+                return r.Stats().drawCalls;
+            };
+            CHECK(at(1.2f) == 1 && lg->lastLevel == 0);    // 0.72 of the view height
+            CHECK(at(4.0f) == 1 && lg->lastLevel == 1);    // 0.22
+            CHECK(at(20.0f) == 0 && lg->lastLevel == -1);  // below 10%: culled
+            lg->crossFade = true;
+            lg->fadeWidth = 0.5f;
+            CHECK(at(1.5f) == 2 && lg->lastLevel == 0);    // 0.58: inside the transition zone, both levels draw
+            CHECK(at(1.0f) == 1);                          // 0.87: LOD0 only
+            // Frustum culling: an object behind the camera is skipped.
+            GameObject* behind = ls.Create("Behind");
+            static_cast<MeshRenderer*>(behind->AddComponent("MeshRenderer"))->mesh = "builtin:Cube";
+            behind->transform->localPosition = {0, 0, -10};
+            behind->transform->MarkDirty();
+            at(1.0f);
+            CHECK(r.Stats().culled == 1 && r.Stats().drawCalls == 1);
+        }
         r.Shutdown();
     }
 

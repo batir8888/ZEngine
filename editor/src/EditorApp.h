@@ -179,6 +179,7 @@ private:
     std::string settingsSection_;   // Project Settings section to open (e.g. "Tags")
     void DrawAssetInspector();
     void DrawModelImportInspector(const AssetRecord& rec, const std::string& ref);
+    void DrawLODGroupInspector(GameObject& go, LODGroup& lg);
     // Asset operations (AssetOps.cpp).
     struct RefResults { std::string title; std::vector<std::string> assets; std::vector<ObjectId> objects; } refResults_;
     bool showReferences_ = false;

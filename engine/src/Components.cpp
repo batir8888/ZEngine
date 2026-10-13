@@ -49,6 +49,15 @@ void PostSettings::Describe(IArchive& ar, uint32_t* overrides) {
 
 void PostProcess::Describe(IArchive& ar) { settings.Describe(ar); }
 
+void LODGroup::Describe(IArchive& ar) {
+    PropInfo l = P("lods");
+    l.hidden = true;   // edited by the LOD Group inspector
+    ar.Raw(l, lods);
+    ar.Bool(P("crossFade"), crossFade);
+    ar.Float(PRange("fadeWidth", 0, 1), fadeWidth);
+    ar.Float(P("size"), size);
+}
+
 void Volume::Describe(IArchive& ar) {
     ar.Bool(P("isGlobal"), isGlobal);
     ar.Float(P("priority"), priority);
@@ -616,6 +625,7 @@ void RegisterBuiltinComponents() {
     ComponentRegistry::Register<Light>("Light");
     ComponentRegistry::Register<PostProcess>("PostProcess");
     ComponentRegistry::Register<Volume>("Volume");
+    ComponentRegistry::Register<LODGroup>("LODGroup");
     ComponentRegistry::Register<MeshRenderer>("MeshRenderer");
     ComponentRegistry::Register<SkinnedMeshRenderer>("SkinnedMeshRenderer", false);
     ComponentRegistry::Register<Rigidbody>("Rigidbody");

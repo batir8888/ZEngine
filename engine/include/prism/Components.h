@@ -71,6 +71,25 @@ public:
     PostSettings profile;
 };
 
+// Level of detail (FR-GFX-10): levels with the renderers (objects and their children) shown while the group's size
+// on screen (relative to the view height) is at least `height`; below the last level the group is culled. Near a
+// switch the two levels cross-fade with a dither pattern over `fadeWidth` of the level's range.
+class LODGroup final : public Component {
+public:
+    const char* TypeName() const override { return "LODGroup"; }
+    void Describe(IArchive& ar) override;
+    // [{"height": 0.6, "renderers": [{"$ref": id}, ...]}, ...], heights decreasing.
+    Json lods = Json::array({Json::object({{"height", 0.6f}, {"renderers", Json::array()}}),
+                             Json::object({{"height", 0.3f}, {"renderers", Json::array()}}),
+                             Json::object({{"height", 0.1f}, {"renderers", Json::array()}})});
+    bool crossFade = true;
+    float fadeWidth = 0.15f;
+    float size = 0;               // world size; 0 = from the bounds of the first level
+    // Runtime (last rendered view).
+    float lastRelativeHeight = 0;
+    int lastLevel = -1;           // -1 culled
+};
+
 // Effects for a camera: its PostProcess component, then the volumes around `cameraPos`. `enabled` is false when no
 // component or volume applies.
 PostSettings ResolvePostSettings(Scene& scene, const GameObject* camera, const Vec3& cameraPos);
