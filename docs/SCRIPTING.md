@@ -146,6 +146,24 @@ Project → Create → Scripting: MonoBehaviour, пустой класс, инт
 сборку, тестовая сборка. Свои шаблоны — файлы `Assets/ScriptTemplates/<порядок>-<Пункт меню>-<ИмяПоУмолчанию>.cs.txt` с
 подстановками `#SCRIPTNAME#`, `#SCRIPTNAME_LOWER#`, `#ROOTNAMESPACE#`.
 
+## Анимация: слои, деревья смешивания, события
+
+* Контроллер содержит базовый слой и дополнительные: вес, маска (пути объектов), Override/Additive. Из C#:
+  `animator.SetLayerWeight(1, 0.5f)`, `animator.Play("Wave", 1, 0)`, `animator.GetCurrentStateName(1)`.
+* Состояние играет клип или дерево смешивания: 1D (параметр и пороги) или 2D Freeform (два параметра и точки).
+* События клипа (окно Animation → «+ Event») вызывают метод с указанным именем у скриптов объекта аниматора; параметр
+  метода — `AnimationEvent`, `string`, `float` или `int` (или без параметра). `GameObject.SendMessage(name, value)` —
+  тот же механизм для своих вызовов.
+
+## Звук
+
+* Микшер проекта (Project → Create → Audio Mixer, Project Settings → Audio): группы, эффекты, снапшоты.
+  `AudioMixer.TransitionToSnapshot("Paused", 0.5f)`, `AudioMixer.SetFloat("MusicCutoff", 800)` (экспортированный
+  параметр) или ключ `"Music.volume"` / `"Music.0.cutoff"`.
+* `AudioSource`: `rolloffMode` (Logarithmic/Linear/Custom), `dopplerLevel`, `priority` (0 — важнее; сверх лимита голосов
+  источники звучат беззвучно), `mute`. `AudioReverbZone` добавляет реверберацию, пока слушатель внутри зоны.
+* Настройки импорта клипа: режим загрузки и Force To Mono.
+
 ## Тесты
 
 Тесты пишутся с атрибутами из `PrismEngine.Testing` и запускаются из окна *Window → Test Runner* или командой
