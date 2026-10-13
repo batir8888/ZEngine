@@ -19,6 +19,7 @@ Json ProjectSettings::ToJson() const {
     j["startScene"] = startScene;
     j["scriptSolution"] = scriptSolution;
     j["scriptingDefines"] = scriptingDefines;
+    j["reloadScriptsOnPlay"] = reloadScriptsOnPlay;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["fixedTimestep"] = fixedTimestep;
     Json names = Json::object();
@@ -57,6 +58,7 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     s.scriptSolution = j.value("scriptSolution", s.scriptSolution);
     if (s.scriptSolution != "sln" && s.scriptSolution != "slnx") s.scriptSolution = "auto";
     s.scriptingDefines = j.value("scriptingDefines", s.scriptingDefines);
+    s.reloadScriptsOnPlay = j.value("reloadScriptsOnPlay", s.reloadScriptsOnPlay);
     if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
         s.gravity = {j["gravity"][0].get<float>(), j["gravity"][1].get<float>(), j["gravity"][2].get<float>()};
     s.fixedTimestep = std::clamp(j.value("fixedTimestep", s.fixedTimestep), 0.001f, 0.1f);
@@ -320,10 +322,30 @@ bool Engine::RebuildScripts() {
     return ok;
 }
 
+bool Engine::HotReloadScripts() {
+    if (state_ == PlayState::Edit) return RebuildScripts();
+    if (!scripts_.Ready() || !config_.compileScripts) return false;
+    bool any = false;
+    uint64_t h = HashSources(AssetDatabase::Get().AssetsRoot(), any);
+    for (char c : settings_.scriptingDefines) h = (h ^ (uint8_t)c) * 1099511628211ull;
+    scriptSignature_ = h;   // also on failure: wait for the next change instead of retrying every poll
+    auto t0 = std::chrono::steady_clock::now();
+    std::string diag;
+    bool ok = scripts_.HotReload(scene_, config_.projectRoot, ScriptAssemblyPath(), settings_.ScriptingDefineList(), diag);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    scriptDiagnostics_ = diag;
+    scriptsOk_ = ok;
+    if (ok) Log::Info("Scripts reloaded while playing in {:.0f} ms", ms);
+    else Log::Error("Script compilation failed (the previous code keeps running):\n{}", diag);
+    return ok;
+}
+
 // ------------------------------ play mode ----------------------------------
 bool Engine::EnterPlay() {
     if (state_ != PlayState::Edit) return false;
     if (scripts_.Ready() && ScriptSourcesChanged()) RebuildScripts();
+    else if (scripts_.Ready() && scriptsOk_ && settings_.reloadScriptsOnPlay && fs::exists(ScriptAssemblyPath()))
+        scripts_.LoadAssembly(ScriptAssemblyPath());   // fresh static state for every Play session
     if (!scriptsOk_) {
         Log::Error("All compiler errors have to be fixed before you can enter Play Mode.");
         return false;
