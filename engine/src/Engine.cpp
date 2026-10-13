@@ -23,6 +23,8 @@ Json ProjectSettings::ToJson() const {
     j["reloadScriptsOnPlay"] = reloadScriptsOnPlay;
     if (!executionOrder.empty()) j["executionOrder"] = executionOrder;
     if (!tags.empty()) j["tags"] = tags;
+    if (!audioMixer.empty()) j["audioMixer"] = audioMixer;
+    j["maxRealVoices"] = maxRealVoices;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["fixedTimestep"] = fixedTimestep;
     Json names = Json::object();
@@ -73,6 +75,8 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     if (s.scriptSolution != "sln" && s.scriptSolution != "slnx") s.scriptSolution = "auto";
     s.scriptingDefines = j.value("scriptingDefines", s.scriptingDefines);
     s.reloadScriptsOnPlay = j.value("reloadScriptsOnPlay", s.reloadScriptsOnPlay);
+    s.audioMixer = j.value("audioMixer", s.audioMixer);
+    s.maxRealVoices = std::clamp(j.value("maxRealVoices", s.maxRealVoices), 1, 255);
     if (j.contains("tags") && j["tags"].is_array())
         for (auto& t : j["tags"]) if (t.is_string() && !t.get<std::string>().empty()) s.tags.push_back(t.get<std::string>());
     if (j.contains("executionOrder") && j["executionOrder"].is_object())
@@ -413,6 +417,8 @@ bool Engine::EnterPlay() {
         if (IsEditor()) scripts_.Lifecycle("enteringPlayMode");
         scripts_.BeginPlay(scene_);
     }
+    audio_.SetMaxRealVoices(settings_.maxRealVoices);
+    audio_.SetMixer(AssetDatabase::Get().LoadMixer(settings_.audioMixer));
     audio_.BeginPlay(scene_);
     return true;
 }

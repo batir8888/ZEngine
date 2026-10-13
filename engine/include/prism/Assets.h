@@ -8,6 +8,8 @@ namespace prism {
 
 class AnimationClip;
 class AnimatorController;
+struct AudioImportSettings;
+struct AudioMixerAsset;
 struct ModelData;
 
 struct Vertex {
@@ -91,7 +93,7 @@ public:
 };
 
 enum class AssetType { Unknown, Folder, Scene, Prefab, Mesh, Texture, Material, Script, Shader, Audio, Text, Animation, Controller, Font, Model,
-                       AssemblyDefinition };
+                       AssemblyDefinition, AudioMixer };
 const char* AssetTypeName(AssetType t);
 
 struct AssetRecord {
@@ -134,6 +136,14 @@ public:
     uint64_t PrefabStamp(const std::string& ref);          // last write time of the prefab file
     void InvalidatePrefab(const std::string& ref);
     void InvalidateCaches();
+
+    // Audio import settings (load type, force to mono) from the clip's .meta.
+    AudioImportSettings GetAudioImportSettings(std::string_view projectRelativePath) const;
+    bool SetAudioImportSettings(std::string_view projectRelativePath, const AudioImportSettings& settings);
+    // Mixer asset (.mixer); a default one (only Master) for empty/unknown references.
+    AudioMixerAsset LoadMixer(const std::string& ref) const;
+    bool SaveMixer(const std::string& ref, const AudioMixerAsset& mixer);
+    std::string CreateMixerAsset(const std::string& folder, const std::string& name);
 
     // Texture import settings (defaults when the .meta has none). Setting them rewrites the .meta and reimports.
     TextureImportSettings GetTextureImportSettings(std::string_view projectRelativePath) const;

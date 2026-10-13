@@ -1,5 +1,6 @@
 #include "prism/Assets.h"
 
+#include "prism/Audio.h"
 #include "prism/ScriptTemplates.h"
 
 #include "prism/Animation.h"
@@ -99,6 +100,7 @@ const char* AssetTypeName(AssetType t) {
         case AssetType::Font: return "Font";
         case AssetType::Model: return "Model";
         case AssetType::AssemblyDefinition: return "Assembly Definition";
+        case AssetType::AudioMixer: return "Audio Mixer";
         default: return "Unknown";
     }
 }
@@ -120,6 +122,7 @@ AssetType AssetDatabase::TypeFromExtension(const std::string& extIn) {
     if (e == ".wav" || e == ".ogg" || e == ".mp3") return AssetType::Audio;
     if (e == ".txt" || e == ".json" || e == ".md") return AssetType::Text;
     if (e == ".asmdef" || e == ".asmref") return AssetType::AssemblyDefinition;
+    if (e == ".mixer") return AssetType::AudioMixer;
     return AssetType::Unknown;
 }
 
@@ -489,6 +492,55 @@ TextureImportSettings TextureImportSettings::FromJson(const Json& j) {
     s.aniso = std::clamp(j.value("anisoLevel", s.aniso), 1, 16);
     s.maxSize = std::clamp(j.value("maxSize", s.maxSize), 32, 16384);
     return s;
+}
+
+AudioImportSettings AssetDatabase::GetAudioImportSettings(std::string_view path) const {
+    fs::path meta = AbsolutePath(path);
+    meta += ".meta";
+    std::string text;
+    if (!ReadTextFile(meta, text)) return {};
+    Json j = Json::parse(text, nullptr, false);
+    return j.is_object() && j.contains("importer") ? AudioImportSettings::FromJson(j["importer"]) : AudioImportSettings{};
+}
+
+bool AssetDatabase::SetAudioImportSettings(std::string_view path, const AudioImportSettings& s) {
+    const AssetRecord* rec = FindByPath(path);
+    if (!rec || rec->type != AssetType::Audio) return false;
+    fs::path meta = AbsolutePath(path);
+    meta += ".meta";
+    std::string text;
+    Json j = ReadTextFile(meta, text) ? Json::parse(text, nullptr, false) : Json::object();
+    if (!j.is_object()) j = Json::object();
+    j["fileFormatVersion"] = 1;
+    j["guid"] = rec->guid.ToString();
+    j["importer"] = s.ToJson();
+    ++version_;
+    return WriteTextFile(meta, j.dump(2) + "\n");
+}
+
+AudioMixerAsset AssetDatabase::LoadMixer(const std::string& ref) const {
+    std::string path = PathFromRef(ref);
+    std::string text;
+    if (path.empty() || !ReadTextFile(AbsolutePath(path), text)) return {};
+    return AudioMixerAsset::FromJson(Json::parse(text, nullptr, false));
+}
+
+bool AssetDatabase::SaveMixer(const std::string& ref, const AudioMixerAsset& mixer) {
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return false;
+    return WriteTextFile(AbsolutePath(path), mixer.ToJson().dump(2) + "\n");
+}
+
+std::string AssetDatabase::CreateMixerAsset(const std::string& folder, const std::string& name) {
+    std::string rel = UniquePath(folder, name, ".mixer");
+    AudioMixerAsset m;
+    m.groups.push_back({"Master", "", 0, {}});
+    m.groups.push_back({"Music", "Master", 0, {}});
+    m.groups.push_back({"SFX", "Master", 0, {}});
+    m.snapshots.push_back({"Snapshot", m.Values()});
+    WriteTextFile(AbsolutePath(rel), m.ToJson().dump(2) + "\n");
+    Refresh();
+    return rel;
 }
 
 TextureImportSettings AssetDatabase::GetTextureImportSettings(std::string_view path) const {

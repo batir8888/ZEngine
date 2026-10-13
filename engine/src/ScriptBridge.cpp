@@ -590,6 +590,13 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     }
     if (s == "audio.setGroupVolume") { e.Audio().SetGroupVolume(k, f); return 1; }
     if (s == "audio.getGroupVolume") return num(e.Audio().GroupVolume(k));
+    if (s == "audio.snapshot") return e.Audio().TransitionToSnapshot(k, f) ? 1 : 0;
+    if (s == "audio.setFloat") return e.Audio().SetMixerValue(k, f) ? 1 : 0;
+    if (s == "audio.getFloat") {
+        float v = 0;
+        if (!e.Audio().GetMixerValue(k, v)) return 0;
+        return num(v);
+    }
     if (s == "audio.setMasterVolume") { e.Audio().SetMasterVolume(f); return 1; }
     if (s == "audio.getMasterVolume") return num(e.Audio().MasterVolume());
     if (s == "app.isPlaying") return num(e.State() != PlayState::Edit ? 1.0f : 0.0f);

@@ -449,6 +449,22 @@ void AudioSource::Describe(IArchive& ar) {
     ar.Float(PRange("spatialBlend", 0, 1), spatialBlend);
     ar.Float(P("minDistance"), minDistance);
     ar.Float(P("maxDistance"), maxDistance);
+    ar.Bool(P("mute"), mute);
+    ar.Int(P("priority"), priority);
+    ar.Float(PRange("dopplerLevel", 0, 5), dopplerLevel);
+    static const char* kRolloff[] = {"Logarithmic", "Linear", "Custom"};
+    ar.Choice(P("rolloffMode"), rolloffMode, kRolloff, 3);
+    PropInfo curve = P("customRolloff");
+    curve.hidden = true;
+    ar.Raw(curve, customRolloff);
+}
+
+void AudioReverbZone::Describe(IArchive& ar) {
+    ar.Float(P("minDistance"), minDistance);
+    ar.Float(P("maxDistance"), maxDistance);
+    ar.Float(PRange("roomSize", 0, 1), roomSize);
+    ar.Float(PRange("damping", 0, 1), damping);
+    ar.Float(PRange("wet", 0, 1), wet);
 }
 
 void ScriptComponent::Describe(IArchive& ar) {
@@ -505,6 +521,7 @@ void RegisterBuiltinComponents() {
     ComponentRegistry::Register<SpringJoint>("SpringJoint");
     ComponentRegistry::Register<AudioSource>("AudioSource");
     ComponentRegistry::Register<AudioListener>("AudioListener");
+    ComponentRegistry::Register<AudioReverbZone>("AudioReverbZone");
     ComponentRegistry::Register<Animator>("Animator");
     RegisterUIComponents();
     ComponentRegistry::Register<ScriptComponent>("Script", false);  // added through the script picker

@@ -26,6 +26,9 @@ struct ProjectSettings {
     // Enter Play Mode: reload the script assemblies (collectible AssemblyLoadContext) so static fields start fresh.
     // CoreCLR has no AppDomains; the reload costs a few milliseconds. Off = statics keep values between sessions.
     bool reloadScriptsOnPlay = true;
+    // Audio: the project's mixer asset (groups, effects, snapshots) and how many voices are audible at once.
+    std::string audioMixer;
+    int maxRealVoices = 32;
     // Custom tags (built-in ones: Untagged, Respawn, Finish, EditorOnly, MainCamera, Player, GameController).
     std::vector<std::string> tags;
     static const std::vector<std::string>& BuiltinTags();

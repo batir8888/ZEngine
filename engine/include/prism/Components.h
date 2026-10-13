@@ -333,6 +333,23 @@ public:
     float spatialBlend = 0.0f;   // 0 = 2D, 1 = fully 3D
     float minDistance = 1.0f;
     float maxDistance = 50.0f;
+    bool mute = false;
+    int priority = 128;          // 0 = most important; decides which voices stay audible over the voice limit
+    float dopplerLevel = 1.0f;
+    int rolloffMode = 0;         // 0 logarithmic, 1 linear, 2 custom
+    Json customRolloff = Json::array({Json::array({0.0f, 1.0f}), Json::array({1.0f, 0.0f})});   // [normalized distance, gain]
+};
+
+// While the listener is inside the zone, everything gets reverb (full within minDistance, none beyond maxDistance).
+class AudioReverbZone final : public Component {
+public:
+    const char* TypeName() const override { return "AudioReverbZone"; }
+    void Describe(IArchive& ar) override;
+    float minDistance = 10.0f;
+    float maxDistance = 15.0f;
+    float roomSize = 0.7f;
+    float damping = 0.5f;
+    float wet = 0.4f;
 };
 
 // Attaches a managed (C#) behaviour to a GameObject.
