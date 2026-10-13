@@ -154,5 +154,6 @@ namespace PrismEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, int, float, int> InvokeEvent;
         public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> CompileProject;
         public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> TestCommand;
+        public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> Call;
     }
 }

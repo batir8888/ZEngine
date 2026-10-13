@@ -164,7 +164,8 @@ namespace PrismEngine
     // ------------------------------------------------------------------ Application
     public static unsafe class Application
     {
-        public static bool isPlaying => true;
+        public static bool isPlaying => Native.ServiceFloat("app.isPlaying") != 0f;
+        public static bool isEditor => Native.ServiceFloat("app.isEditor") != 0f;
         public static void Quit() => Native.Api.Quit();
 
         // Frame cap (<= 0 = uncapped; vertical sync may still limit the rate).

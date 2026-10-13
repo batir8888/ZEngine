@@ -26,6 +26,8 @@ struct ProjectSettings {
     // Enter Play Mode: reload the script assemblies (collectible AssemblyLoadContext) so static fields start fresh.
     // CoreCLR has no AppDomains; the reload costs a few milliseconds. Off = statics keep values between sessions.
     bool reloadScriptsOnPlay = true;
+    // Script Execution Order overrides (class name -> order); classes without one use [DefaultExecutionOrder] or 0.
+    std::map<std::string, int> executionOrder;
     std::vector<std::string> ScriptingDefineList() const;
 
     // Physics / time.
@@ -76,6 +78,9 @@ public:
     ProjectSettings& MutableSettings() { return settings_; }
     bool SaveProjectSettings();
     const fs::path& ProjectRoot() const { return config_.projectRoot; }
+    bool IsEditor() const { return config_.compileScripts; }
+    // Edit mode frame: runs [ExecuteAlways] scripts. Called by the editor every frame while not playing.
+    void EditorUpdate(float realDt);
 
     void NewScene(const std::string& name = "Untitled");
     bool OpenScene(const std::string& projectRelativePath);
