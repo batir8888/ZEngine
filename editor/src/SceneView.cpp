@@ -575,6 +575,115 @@ void EditorApp::ToggleSelectionVisibility() {
     SaveSceneVisibility();
 }
 
+// ------------------------------- physics debugger (FR-PHY-04) ------------------------------
+// Colliders of every object coloured by body state (static, dynamic awake / sleeping, kinematic, trigger) and contacts.
+void EditorApp::DrawColliderShapes(GameObject& go, const Color& gc) {
+    const Mat4& world = go.transform->LocalToWorld();
+    Vec3 ls = go.transform->LossyScale();
+    auto capsule = [&](Vec3 center, float r, float halfCyl) {
+        Vec3 top = center + Vec3{0, halfCyl, 0}, bot = center - Vec3{0, halfCyl, 0};
+        for (const Vec3& p : {top, bot}) {
+            renderer_.DrawCircle(p, {1, 0, 0}, {0, 0, 1}, r, gc, true, 24);
+            renderer_.DrawCircle(p, {1, 0, 0}, {0, 1, 0}, r, gc, true, 24);
+            renderer_.DrawCircle(p, {0, 0, 1}, {0, 1, 0}, r, gc, true, 24);
+        }
+        for (int i = 0; i < 4; ++i) {
+            float a = (float)i / 4 * 2 * kPi;
+            Vec3 off{std::cos(a) * r, 0, std::sin(a) * r};
+            renderer_.DrawLine(top + off, bot + off, gc, true);
+        }
+    };
+    for (auto& c : go.Components()) {
+        if (auto* b = dynamic_cast<BoxCollider*>(c.get())) {
+            renderer_.DrawBox(world, b->center, b->size * 0.5f, gc, true);
+        } else if (auto* s = dynamic_cast<SphereCollider*>(c.get())) {
+            Vec3 center = world.TransformPoint(s->center);
+            float r = s->radius * std::max({std::fabs(ls.x), std::fabs(ls.y), std::fabs(ls.z)});
+            renderer_.DrawCircle(center, {1, 0, 0}, {0, 1, 0}, r, gc, true, 32);
+            renderer_.DrawCircle(center, {1, 0, 0}, {0, 0, 1}, r, gc, true, 32);
+            renderer_.DrawCircle(center, {0, 1, 0}, {0, 0, 1}, r, gc, true, 32);
+        } else if (auto* cp = dynamic_cast<CapsuleCollider*>(c.get())) {
+            float r = cp->radius * std::max(std::fabs(ls.x), std::fabs(ls.z));
+            capsule(world.TransformPoint(cp->center), r, std::max(cp->height * std::fabs(ls.y) * 0.5f - r, 0.0f));
+        } else if (auto* cc = dynamic_cast<CharacterController*>(c.get())) {
+            float r = cc->radius * std::max(std::fabs(ls.x), std::fabs(ls.z));
+            capsule(world.TransformPoint(cc->center), r, std::max(cc->height * std::fabs(ls.y) * 0.5f - r, 0.0f));
+        } else if (dynamic_cast<MeshCollider*>(c.get())) {
+            AABB b;
+            if (GetObjectBounds(go, b)) renderer_.DrawBox(b, gc, true);
+        }
+    }
+}
+
+void EditorApp::DrawPhysicsDebug() {
+    Engine& e = Engine::Get();
+    Scene& scene = e.GetScene();
+    std::vector<PhysicsWorld::DebugBody> bodies;
+    std::vector<PhysicsWorld::DebugContact> contacts;
+    e.Physics().DebugState(bodies, contacts);
+    std::unordered_map<ObjectId, const PhysicsWorld::DebugBody*> byGo;
+    for (auto& b : bodies) byGo[b.go] = &b;
+    physDebugStats_ = {};
+    if (physDebug_.colliders) {
+        for (GameObject* go : scene.Objects()) {
+            if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+            bool hasCollider = false;
+            for (auto& c : go->Components())
+                if (dynamic_cast<Collider*>(c.get()) || dynamic_cast<CharacterController*>(c.get())) hasCollider = true;
+            if (!hasCollider) continue;
+            if (physDebug_.selectedOnly && !IsSelected(go->id)) continue;
+            Color col{0.55f, 0.6f, 0.55f, 0.8f};   // static
+            auto it = byGo.find(go->id);
+            bool trigger = false;
+            for (auto& c : go->Components())
+                if (auto* cl = dynamic_cast<Collider*>(c.get()); cl && cl->isTrigger) trigger = true;
+            if (it != byGo.end()) {
+                const auto& b = *it->second;
+                if (b.sensor || trigger) col = {1.0f, 0.85f, 0.25f, 0.9f};
+                else if (b.kinematic) col = {0.75f, 0.45f, 1.0f, 0.95f};
+                else if (b.dynamic) col = b.awake ? Color{0.3f, 1.0f, 0.4f, 1} : Color{0.35f, 0.55f, 1.0f, 0.9f};
+                if (b.dynamic && !b.kinematic) (b.awake ? physDebugStats_.awake : physDebugStats_.sleeping)++;
+            } else if (trigger) {
+                col = {1.0f, 0.85f, 0.25f, 0.9f};
+            }
+            ++physDebugStats_.colliders;
+            DrawColliderShapes(*go, col);
+        }
+    }
+    if (physDebug_.contacts) {
+        Color cc{1.0f, 0.25f, 0.2f, 1};
+        for (auto& c : contacts) {
+            float s = std::max(GizmoSize(c.point) * 0.03f, 0.02f);
+            renderer_.DrawLine(c.point - Vec3{s, 0, 0}, c.point + Vec3{s, 0, 0}, cc, false);
+            renderer_.DrawLine(c.point - Vec3{0, s, 0}, c.point + Vec3{0, s, 0}, cc, false);
+            renderer_.DrawLine(c.point - Vec3{0, 0, s}, c.point + Vec3{0, 0, s}, cc, false);
+            renderer_.DrawLine(c.point, c.point + c.normal * (s * 8), {1.0f, 0.6f, 0.2f, 1}, false);
+        }
+        physDebugStats_.contacts = (int)contacts.size();
+    }
+}
+
+void EditorApp::DrawPhysicsDebugger() {
+    ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Physics Debugger", &showPhysicsDebugger_)) { ImGui::End(); return; }
+    ImGui::Checkbox("Show colliders", &physDebug_.colliders);
+    ImGui::Checkbox("Show contacts", &physDebug_.contacts);
+    ImGui::Checkbox("Selected objects only", &physDebug_.selectedOnly);
+    ImGui::Separator();
+    auto legend = [](ImVec4 c, const char* t) { ImGui::ColorButton(t, c, ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12)); ImGui::SameLine(); ImGui::TextUnformatted(t); };
+    legend({0.55f, 0.6f, 0.55f, 1}, "Static");
+    legend({0.3f, 1.0f, 0.4f, 1}, "Dynamic, awake");
+    legend({0.35f, 0.55f, 1.0f, 1}, "Dynamic, sleeping");
+    legend({0.75f, 0.45f, 1.0f, 1}, "Kinematic");
+    legend({1.0f, 0.85f, 0.25f, 1}, "Trigger");
+    legend({1.0f, 0.25f, 0.2f, 1}, "Contact point / normal");
+    ImGui::Separator();
+    ImGui::Text("Colliders %d   awake %d   sleeping %d   contacts %d", physDebugStats_.colliders, physDebugStats_.awake,
+                physDebugStats_.sleeping, physDebugStats_.contacts);
+    if (Engine::Get().State() == PlayState::Edit) ImGui::TextDisabled("Body states and contacts appear in Play mode.");
+    ImGui::End();
+}
+
 void EditorApp::DrawSnapMenu() {
     bool changed = false;
     changed |= ImGui::Checkbox("Grid snapping", &snap_.grid);
@@ -1276,7 +1385,7 @@ void EditorApp::BuildSceneOverlays() {
                         sphere(rz->maxDistance, {0.8f, 0.55f, 1.0f, 0.4f});
                     }
                 }
-                if (!gizmoCats_.colliders) continue;
+                if (!gizmoCats_.colliders || physDebug_.colliders) continue;   // the physics debugger draws them all
                 if (auto* b = dynamic_cast<BoxCollider*>(c.get())) {
                     renderer_.DrawBox(world, b->center, b->size * 0.5f, gc, true);
                 } else if (auto* s = dynamic_cast<SphereCollider*>(c.get())) {
@@ -1305,6 +1414,8 @@ void EditorApp::BuildSceneOverlays() {
             }
             (void)pos;
         }
+
+        if (physDebug_.colliders || physDebug_.contacts) DrawPhysicsDebug();
 
         // Selection bounds + transform gizmo.
         if (GameObject* sel = SelectedObject()) {

@@ -84,6 +84,11 @@ public:
     bool CharacterGrounded(ObjectId go) const;
     bool CharacterVelocity(ObjectId go, Vec3& v) const;
 
+    // ---- debug visualization (FR-PHY-04) -------------------------------------------------------------
+    struct DebugBody { ObjectId go = 0; bool dynamic = false, kinematic = false, sensor = false, awake = false; };
+    struct DebugContact { Vec3 point, normal; float separation = 0; };
+    void DebugState(std::vector<DebugBody>& bodies, std::vector<DebugContact>& contacts) const;
+
     // ---- configuration --------------------------------------------------------------------------
     void SetCollisionMatrix(const std::array<uint32_t, 32>& matrix);
     Vec3 gravity{0, -9.81f, 0};
