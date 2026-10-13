@@ -54,6 +54,7 @@ struct LogState {
     std::mutex mutex;
     std::deque<LogEntry> entries;
     uint64_t version = 0;
+    uint64_t errors = 0;
     std::ofstream file;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 };
@@ -67,7 +68,8 @@ constexpr size_t kMaxEntries = 5000;
 void Log::Write(LogLevel level, std::string message) {
     LogState& s = State();
     double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.start).count();
-    const char* tag = level == LogLevel::Info ? "[info] " : level == LogLevel::Warning ? "[warn] " : "[error] ";
+    const char* tag = level == LogLevel::Info ? "[info] " : level == LogLevel::Warning ? "[warn] "
+                    : level == LogLevel::Exception ? "[exception] " : "[error] ";
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         std::string line = std::string(tag) + message + "\n";
@@ -75,6 +77,7 @@ void Log::Write(LogLevel level, std::string message) {
         std::fflush(stdout);
         OutputDebugStringA(line.c_str());
         if (s.file.is_open()) { s.file << line; s.file.flush(); }
+        if (level == LogLevel::Error || level == LogLevel::Exception) ++s.errors;
         s.entries.push_back({level, std::move(message), t});
         if (s.entries.size() > kMaxEntries) s.entries.pop_front();
         ++s.version;
@@ -86,6 +89,12 @@ std::vector<LogEntry> Log::Snapshot() {
     std::lock_guard<std::mutex> lock(s.mutex);
     return {s.entries.begin(), s.entries.end()};
 }
+uint64_t Log::ErrorCount() {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.errors;
+}
+
 uint64_t Log::Version() {
     LogState& s = State();
     std::lock_guard<std::mutex> lock(s.mutex);

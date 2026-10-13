@@ -248,7 +248,10 @@ private:
         int scriptChangesWhilePlaying = 1;   // 0 after finished playing, 1 recompile and continue, 2 stop playing
         bool autoRefresh = true;
         int theme = 0;                       // 0 dark, 1 light
+        bool consoleCollapse = false, consoleClearOnPlay = false, consoleClearOnBuild = true, consoleErrorPause = false;
     } prefs_;
+    std::string consoleSearch_;
+    uint64_t errorPauseSeen_ = 0;   // Log::ErrorCount() already handled by Error Pause
     void LoadPreferences();
     void SavePreferences();
     void DrawPreferences();

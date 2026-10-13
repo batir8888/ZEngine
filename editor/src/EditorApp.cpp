@@ -365,6 +365,12 @@ void EditorApp::MainLoop() {
                     else SetStatus("Script compilation failed — see Console");
                 }
             }
+            // Error Pause: an error or exception logged while playing pauses the game.
+            if (engine.State() == PlayState::Playing && prefs_.consoleErrorPause && Log::ErrorCount() != errorPauseSeen_) {
+                engine.SetPaused(true);
+                SetStatus("Paused: an error was logged (Console > Error Pause)");
+            }
+            errorPauseSeen_ = Log::ErrorCount();
             // Script changes while playing (Preferences).
             if (engine.State() != PlayState::Edit && t - lastScriptPoll > 0.5 && prefs_.scriptChangesWhilePlaying != 0) {
                 lastScriptPoll = t;
@@ -843,6 +849,7 @@ void EditorApp::EnterPlay() {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) return;
     StopAnimationPreview();
+    if (prefs_.consoleClearOnPlay) Log::Clear();
     if (e.EnterPlay()) {
         ImGui::SetWindowFocus("Game");
         SetStatus("Play Mode");
@@ -1163,6 +1170,7 @@ void EditorApp::DrawToolbar() {
 // ------------------------------- dialogs -------------------------------------
 bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
     Engine& e = Engine::Get();
+    if (prefs_.consoleClearOnBuild) Log::Clear();
     std::error_code ec;
     if (!e.RebuildScripts() && e.ScriptsOk() == false) {
         message = "Script compilation failed:\n" + e.ScriptDiagnostics();
@@ -1449,13 +1457,21 @@ void EditorApp::LoadPreferences() {
     prefs_.scriptChangesWhilePlaying = std::clamp(j.value("scriptChangesWhilePlaying", prefs_.scriptChangesWhilePlaying), 0, 2);
     prefs_.autoRefresh = j.value("autoRefresh", prefs_.autoRefresh);
     prefs_.theme = std::clamp(j.value("theme", prefs_.theme), 0, 1);
+    prefs_.consoleCollapse = j.value("consoleCollapse", prefs_.consoleCollapse);
+    prefs_.consoleClearOnPlay = j.value("consoleClearOnPlay", prefs_.consoleClearOnPlay);
+    prefs_.consoleClearOnBuild = j.value("consoleClearOnBuild", prefs_.consoleClearOnBuild);
+    prefs_.consoleErrorPause = j.value("consoleErrorPause", prefs_.consoleErrorPause);
 }
 
 void EditorApp::SavePreferences() {
     if (ephemeral_) return;
     Json j = Json::object({{"scriptChangesWhilePlaying", prefs_.scriptChangesWhilePlaying},
                            {"autoRefresh", prefs_.autoRefresh},
-                           {"theme", prefs_.theme}});
+                           {"theme", prefs_.theme},
+                           {"consoleCollapse", prefs_.consoleCollapse},
+                           {"consoleClearOnPlay", prefs_.consoleClearOnPlay},
+                           {"consoleClearOnBuild", prefs_.consoleClearOnBuild},
+                           {"consoleErrorPause", prefs_.consoleErrorPause}});
     WriteTextFile(UserDataDir() / "preferences.json", j.dump(2));
 }
 

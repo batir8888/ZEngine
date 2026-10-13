@@ -68,7 +68,8 @@ Component* Comp(uint32_t id) { return S().FindComponent(id); }
 
 // --- application ------------------------------------------------------------
 void N_Log(int level, const char* msg) {
-    Log::Write(level == 2 ? LogLevel::Error : level == 1 ? LogLevel::Warning : LogLevel::Info, msg ? msg : "");
+    LogLevel l = level == 3 ? LogLevel::Exception : level == 2 ? LogLevel::Error : level == 1 ? LogLevel::Warning : LogLevel::Info;
+    Log::Write(l, msg ? msg : "");
 }
 void N_Quit() { Engine::Get().quitRequested = true; }
 
