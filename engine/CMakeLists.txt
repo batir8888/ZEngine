@@ -3,7 +3,7 @@ file(GLOB PRISM_ENGINE_HEADERS CONFIGURE_DEPENDS include/prism/*.h)
 
 add_library(prism_core STATIC ${PRISM_ENGINE_SOURCES} ${PRISM_ENGINE_HEADERS})
 target_include_directories(prism_core PUBLIC include ${PRISM_EXTERN_DIR})
-target_link_libraries(prism_core PUBLIC d3d11 dxgi d3dcompiler advapi32 dotnet_hosting box3d)
+target_link_libraries(prism_core PUBLIC d3d11 dxgi d3dcompiler advapi32 dbghelp psapi dotnet_hosting box3d)
 
 # The default UI font lives next to every executable in <bin>/fonts.
 add_custom_command(TARGET prism_core POST_BUILD

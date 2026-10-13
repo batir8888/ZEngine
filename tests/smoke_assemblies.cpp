@@ -7,6 +7,8 @@
 
 #include "prism/Engine.h"
 #include "prism/ScriptSolution.h"
+#include "prism/ScriptTemplates.h"
+#include "prism/TestSession.h"
 
 using namespace prism;
 
@@ -278,7 +280,14 @@ public static class Trace {
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)] static void Sub() { text = ""; Add("sub"); }
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)] static void Before() => Add("before");
     [RuntimeInitializeOnLoadMethod] static void After() => Add("after");
-    [InitializeOnLoadMethod] static void EditorLoad() => Debug.Log("editor init ran, isEditor=" + Application.isEditor);
+    [PrismEngine.Scripting.LifecycleManagement.OnCodeInitializing] static void CodeInit() => Debug.Log("editor init ran, isEditor=" + Application.isEditor);
+    [PrismEngine.Scripting.LifecycleManagement.OnCodeLoaded] static void Loaded() => Debug.Log("lifecycle: loaded");
+    [PrismEngine.Scripting.LifecycleManagement.OnCodeUnloading] static void Unloading() => Debug.Log("lifecycle: unloading");
+    [PrismEngine.Scripting.LifecycleManagement.OnCodeDeinitializing] static void Deinit() => Debug.Log("lifecycle: deinitializing");
+    [PrismEngine.Scripting.LifecycleManagement.OnExitingEditMode] static void ExitEdit() => Debug.Log("lifecycle: exitingEditMode");
+    [OnEnteringPlayMode] static void EnterPlay() => Add("enteringPlay");
+    [OnExitingPlayMode] static void ExitPlay() => Debug.Log("lifecycle: exitingPlayMode");
+    [PrismEngine.Scripting.LifecycleManagement.OnEnteringEditMode] static void EnterEdit() => Debug.Log("lifecycle: enteringEditMode");
 }
 [DefaultExecutionOrder(10)] public class Late : MonoBehaviour {
     public string seen;
@@ -318,9 +327,20 @@ public static class Trace {
         engine.ExitPlay();
         return seen;
     };
+    engine.MutableSettings().reloadScriptsOnPlay = true;   // the code reload on Play is part of the checked sequence
     std::string seen = lateSeen();
     std::printf("startup order: %s\n", seen.c_str());
     CHECK(seen == "sub;before;earlyAwake;lateAwake;after;lateStart;");
+    {
+        // Code lifecycle order around a Play session (assemblies reload on Play: "Reset script statics on Play").
+        std::vector<std::string> events;
+        for (const LogEntry& e : Log::Snapshot())
+            if (e.message.rfind("lifecycle: ", 0) == 0) events.push_back(e.message.substr(11, e.message.find('\n') - 11));
+        std::string tail;
+        for (size_t i = events.size() >= 6 ? events.size() - 6 : 0; i < events.size(); ++i) tail += events[i] + ";";
+        std::printf("lifecycle: %s\n", tail.c_str());
+        CHECK(tail == "exitingEditMode;deinitializing;unloading;loaded;exitingPlayMode;enteringEditMode;");
+    }
     engine.MutableSettings().executionOrder["Late"] = -100;   // Project Settings override
     seen = lateSeen();
     CHECK(seen == "sub;before;lateAwake;earlyAwake;after;lateStart;");
@@ -346,6 +366,35 @@ public static class Trace {
         if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) CHECK(s->managedHandle == 0);
     scene.Clear();
     engine.EditorUpdate(1.0f / 60.0f);   // the vanished component's instance is cleaned up
+
+    // ---- script templates (FR-SCR-08): every built-in template compiles; project templates are picked up -------
+    WriteTextFile(assets / "ScriptTemplates" / "80-Health Component-NewHealth.cs.txt",
+                  "using PrismEngine;\n#NOTRIM#\npublic class #SCRIPTNAME# : MonoBehaviour { public int hp = 100; }\n");
+    AssetDatabase::Get().Refresh();
+    auto templates = ScriptTemplates(root);
+    const ScriptTemplate* customT = nullptr;
+    for (auto& t : templates) if (t.custom && t.menu == "Health Component") customT = &t;
+    CHECK(customT && customT->defaultName == "NewHealth" && customT->extension == ".cs");
+    std::error_code tec;
+    fs::create_directories(assets / "Generated" / "EditorTests", tec);
+    AssetDatabase::Get().Refresh();
+    for (auto& t : templates) {
+        if (t.extension == ".asmref") continue;   // needs a target; covered by the layout tests
+        bool testCode = t.menu.find("Test") != std::string::npos;
+        std::string folder = testCode ? "Assets/Generated/EditorTests" : "Assets/Generated";
+        if (t.menu == "Assembly Definition") continue;   // would split the folder off; the test assembly covers the format
+        std::string p = CreateFromTemplate(t, folder, t.menu == "Test Assembly" ? "Generated.EditorTests" : std::string());
+        CHECK(fs::exists(AssetDatabase::Get().AbsolutePath(p)));
+    }
+    CHECK(engine.RebuildScripts());
+    if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
+    CHECK(engine.Scripts().HasType("NewBehaviour") && engine.Scripts().HasType("NewHealth"));
+    bool templTestFound = false;
+    for (auto& t : TestSession::List(engine)) if (t.value("id", std::string()) == "Generated.EditorTests::NewEditModeTests.Passes") templTestFound = t["mode"] == "edit";
+    CHECK(templTestFound);
+    fs::remove_all(assets / "Generated", tec);
+    fs::remove_all(assets / "ScriptTemplates", tec);
+    CHECK(engine.RebuildScripts());
 
     engine.Shutdown();
     if (g_failures == 0) std::printf("ALL OK\n");

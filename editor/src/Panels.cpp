@@ -7,6 +7,7 @@
 #include "EditorUtil.h"
 #include "prism/Prefab.h"
 #include "prism/SceneSerializer.h"
+#include "prism/ScriptTemplates.h"
 
 namespace prism::editor {
 
@@ -205,6 +206,32 @@ bool EditorApp::AssetPicker(const char* label, std::string& ref, const char* ass
     }
     ImGui::PopID();
     return changed;
+}
+
+// "Scripting" submenu: built-in and project script templates; the new file is selected and renamed in place.
+void EditorApp::DrawScriptTemplateMenu() {
+    if (!ImGui::BeginMenu("Scripting")) return;
+    bool customSeen = false;
+    for (const ScriptTemplate& t : ScriptTemplates(projectRoot_)) {
+        if (t.custom && !customSeen) { ImGui::Separator(); customSeen = true; }
+        if (!ImGui::MenuItem(t.menu.c_str())) continue;
+        std::string name = t.defaultName;
+        if (t.extension == ".asmdef" && t.menu == "Assembly Definition") {
+            // Named after the folder; scripts below it compile into their own assembly.
+            std::string base = fs::path(currentFolder_).filename().string(), clean;
+            for (char c : base) clean += (std::isalnum((unsigned char)c) || c == '.' || c == '_') ? c : '_';
+            if (!clean.empty() && clean != "Assets") name = clean;
+        }
+        selectedAsset_ = CreateFromTemplate(t, currentFolder_, name);
+        selected_ = 0;
+        renamingAsset_ = selectedAsset_;
+        focusRename_ = true;
+    }
+    if (customSeen == false) {
+        ImGui::Separator();
+        ImGui::TextDisabled("Own templates: Assets/ScriptTemplates/<order>-<Menu>-<Name>.cs.txt");
+    }
+    ImGui::EndMenu();
 }
 
 // ------------------------------- hierarchy -----------------------------------
@@ -1322,18 +1349,7 @@ void EditorApp::DrawProject() {
             focusRename_ = true;
         }
         if (ImGui::MenuItem("C# Script")) { std::string p = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selectedAsset_ = p; selected_ = 0; }
-        if (ImGui::MenuItem("Assembly Definition")) {
-            // Named after the folder; scripts below it compile into their own assembly.
-            std::string base = fs::path(currentFolder_).filename().string();
-            std::string name;
-            for (char c : base) name += (std::isalnum((unsigned char)c) || c == '.' || c == '_') ? c : '_';
-            if (name.empty() || name == "Assets") name = "NewAssembly";
-            std::string p = db.UniquePath(currentFolder_, name, ".asmdef");
-            WriteTextFile(db.AbsolutePath(p), Json::object({{"name", fs::path(p).stem().string()}, {"references", Json::array()}}).dump(4) + "\n");
-            db.Refresh();
-            selectedAsset_ = p;
-            selected_ = 0;
-        }
+        DrawScriptTemplateMenu();
         if (ImGui::MenuItem("Material")) { std::string p = db.CreateMaterialAsset(currentFolder_, "New Material"); selectedAsset_ = p; selected_ = 0; }
         if (ImGui::MenuItem("Animation Clip")) { std::string p = db.CreateAnimationAsset(currentFolder_, "New Animation"); selectedAsset_ = p; selected_ = 0; }
         if (ImGui::MenuItem("Animator Controller")) { std::string p = db.CreateControllerAsset(currentFolder_, "New Controller"); selectedAsset_ = p; selected_ = 0; }
@@ -1576,6 +1592,7 @@ void EditorApp::DrawProject() {
             focusRename_ = true;
         }
         if (ImGui::MenuItem("Create C# Script")) { selectedAsset_ = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selected_ = 0; }
+        if (ImGui::BeginMenu("Create")) { DrawScriptTemplateMenu(); ImGui::EndMenu(); }
         if (ImGui::MenuItem("Create Material")) { selectedAsset_ = db.CreateMaterialAsset(currentFolder_, "New Material"); selected_ = 0; }
         if (ImGui::MenuItem("Create Animation Clip")) { selectedAsset_ = db.CreateAnimationAsset(currentFolder_, "New Animation"); selected_ = 0; }
         if (ImGui::MenuItem("Create Animator Controller")) { selectedAsset_ = db.CreateControllerAsset(currentFolder_, "New Controller"); selected_ = 0; }

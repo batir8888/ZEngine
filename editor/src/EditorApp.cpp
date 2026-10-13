@@ -1,6 +1,7 @@
 #include "EditorApp.h"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
@@ -135,6 +136,12 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
 
     ephemeral_ = !autoScript_.empty() || autoFrames_ > 0;
     if (!InitGraphics()) return 1;
+    // Crash reports stay on this machine (nothing is sent); unsaved scene changes are backed up on the way down.
+    static EditorApp* s_app = this;
+    InstallCrashHandler(UserDataDir() / "Crashes", "Prism Editor " + std::string(kEditorVersion), [] {
+        if (s_app && s_app->hasProject_ && Engine::Get().State() == PlayState::Edit && Engine::Get().SceneDirty()) s_app->BackupScene();
+    });
+    ShowPendingCrashReports();
     LoadPreferences();
     InitImGui();
     LoadRecent();
@@ -148,6 +155,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     lastFrame_ = std::chrono::steady_clock::now();
     MainLoop();
 
+    if (hasProject_) ClearSceneBackup();   // clean exit: nothing to recover
     if (hasProject_) Engine::Get().Shutdown();
     projectLock_.Release();
     ShutdownImGui();
@@ -273,6 +281,39 @@ bool EditorApp::OpenProject(const fs::path& root) {
         }
         return false;
     }
+    // Projects saved by another editor version: upgrade older ones, warn about newer ones (FR-PRJ-04).
+    ProjectVersionInfo version = ReadProjectVersion(root);
+    VersionCheck check = CheckProjectVersion(version);
+    std::string saved = version.editorVersion.empty() ? std::string("an earlier version") : version.editorVersion;
+    if (check == VersionCheck::Newer) {
+        std::string msg = "This project was saved with Prism Editor " + saved + " (project format " + std::to_string(version.format) +
+                          "), which is newer than this editor (" + kEditorVersion + ").\n\nOpening it here may lose data that this "
+                          "version does not understand. Open anyway?";
+        bool open = window_.Handle() && MessageBoxW(window_.Handle(), Widen(msg).c_str(), L"Newer project version",
+                                                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+        if (!open) {
+            Log::Error("Project '{}' comes from a newer editor ({}); not opened", Narrow(root.wstring()), saved);
+            projectLock_.Release();
+            return false;
+        }
+    } else if (check == VersionCheck::Older) {
+        if (window_.Handle() && !version.editorVersion.empty()) {
+            std::string msg = "This project was saved with Prism Editor " + saved + ". It will be upgraded to " + kEditorVersion +
+                              "; older editors may not open it afterwards.\n\nUpgrade and open?";
+            if (MessageBoxW(window_.Handle(), Widen(msg).c_str(), L"Upgrade project", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) {
+                projectLock_.Release();
+                return false;
+            }
+        }
+        std::vector<std::string> steps;
+        bool upgraded = UpgradeProject(root, steps);
+        for (auto& s : steps) Log::Info("Project upgrade: {}", s);
+        if (!upgraded) {
+            Log::Error("Project upgrade failed; the project was not opened");
+            projectLock_.Release();
+            return false;
+        }
+    }
     projectRoot_ = root;
     Log::SetFile(root / "Logs" / "editor.log");
 
@@ -301,6 +342,7 @@ bool EditorApp::OpenProject(const fs::path& root) {
     undo_.Reset(SceneSerializer::Save(engine.GetScene()));
     selected_ = 0;
     currentFolder_ = "Assets";
+    OfferSceneRecovery();
 
     // Remember in recent list.
     recentProjects_.erase(std::remove(recentProjects_.begin(), recentProjects_.end(), root), recentProjects_.end());
@@ -402,6 +444,11 @@ void EditorApp::MainLoop() {
                     if (engine.RebuildScripts()) SetStatus("Scripts compiled");
                     else SetStatus("Script compilation failed — see Console");
                 }
+            }
+            // Periodic backup of unsaved scene changes (crash recovery).
+            if (engine.State() == PlayState::Edit && engine.SceneDirty() && t - lastBackup_ > 30.0 && !ephemeral_) {
+                lastBackup_ = t;
+                BackupScene();
             }
             // Error Pause: an error or exception logged while playing pauses the game.
             if (engine.State() == PlayState::Playing && prefs_.consoleErrorPause && Log::ErrorCount() != errorPauseSeen_) {
@@ -605,11 +652,13 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "undo") DoUndo();
             else if (c == "redo") DoRedo();
             else if (c == "save") SaveCurrentScene(false);
+            else if (c == "backup") BackupScene();
             else if (c == "tool-move") tool_ = Tool::Move;
             else if (c == "tool-rotate") tool_ = Tool::Rotate;
             else if (c == "tool-scale") tool_ = Tool::Scale;
             else if (AnimationAutomation(c)) {}
             else if (c == "test-runner") showTestRunner_ = true;
+            else if (c == "crash-for-test") { volatile int* p = nullptr; *p = 1; }   // exercises the crash handler
             else if (c == "run-edit-tests") { showTestRunner_ = true; testTab_ = 0; RefreshTestList(); StartTests({}); }
             else if (c == "run-play-tests") { showTestRunner_ = true; testTab_ = 1; RefreshTestList(); StartTests({}); }
             else if (c == "dump-camera") {
@@ -874,7 +923,61 @@ void EditorApp::SaveCurrentScene(bool saveAs) {
         path = AssetDatabase::Get().UniquePath("Assets/Scenes", base, ".scene");
         if (saveAs && !e.GetScene().path.empty()) path = AssetDatabase::Get().UniquePath("Assets/Scenes", base + " Copy", ".scene");
     }
-    if (e.SaveScene(path)) SetStatus("Saved " + path);
+    if (e.SaveScene(path)) {
+        SetStatus("Saved " + path);
+        ClearSceneBackup();
+    }
+}
+
+void EditorApp::BackupScene() {
+    Engine& e = Engine::Get();
+    Json doc = Json::object({{"path", e.GetScene().path}, {"name", e.GetScene().name},
+                             {"time", (int64_t)std::time(nullptr)}, {"scene", SceneSerializer::Save(e.GetScene())}});
+    std::error_code ec;
+    fs::create_directories(RecoveryFile().parent_path(), ec);
+    WriteTextFile(RecoveryFile(), doc.dump());
+}
+
+void EditorApp::ClearSceneBackup() {
+    std::error_code ec;
+    fs::remove(RecoveryFile(), ec);
+}
+
+void EditorApp::OfferSceneRecovery() {
+    std::string text;
+    if (!ReadTextFile(RecoveryFile(), text)) return;
+    Json doc = Json::parse(text, nullptr, false);
+    ClearSceneBackup();
+    if (!doc.is_object() || !doc.contains("scene") || !window_.Handle()) return;
+    std::time_t t = (std::time_t)doc.value("time", (int64_t)0);
+    std::tm tm{};
+    localtime_s(&tm, &t);
+    char when[64];
+    std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tm);
+    std::string name = doc.value("path", std::string());
+    if (name.empty()) name = doc.value("name", std::string("Untitled"));
+    std::string msg = "Prism Editor did not close properly last time.\n\nRecover the unsaved changes to scene '" + name +
+                      "' (backed up " + when + ")?";
+    if (MessageBoxW(window_.Handle(), Widen(msg).c_str(), L"Recover scene", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    Engine& e = Engine::Get();
+    if (SceneSerializer::Load(e.GetScene(), doc["scene"])) {
+        e.GetScene().path = doc.value("path", std::string());
+        e.MarkSceneDirty();
+        undo_.Reset(SceneSerializer::Save(e.GetScene()));
+        SetStatus("Recovered unsaved changes to " + name);
+    }
+}
+
+void EditorApp::ShowPendingCrashReports() {
+    fs::path dir = UserDataDir() / "Crashes";
+    auto reports = PendingCrashReports(dir);
+    if (reports.empty() || ephemeral_) return;
+    const CrashReport& r = reports.back();
+    std::string msg = "Prism Editor closed unexpectedly.\n\n" + r.summary + "\nThe report (crash.txt and crash.dmp) was saved to:\n" +
+                      Narrow(r.folder.wstring()) + "\n\nNothing was sent anywhere. Open the folder?";
+    if (MessageBoxW(window_.Handle(), Widen(msg).c_str(), L"Crash report", MB_YESNO | MB_ICONWARNING) == IDYES)
+        ShellExecuteW(nullptr, L"open", r.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    AcknowledgeCrashReports(dir);
 }
 
 void EditorApp::RequestOpenScene(const std::string& path) {

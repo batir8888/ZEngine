@@ -117,6 +117,35 @@ Preferences → *Script changes while playing*: «Recompile and continue playing
 после выхода. Project Settings → *Reset script statics on Play* перезагружает сборки при каждом входе в Play (статические
 поля начинаются заново; в CoreCLR это ≈ 5 мс).
 
+## Жизненный цикл кода
+
+Статические методы без параметров с атрибутами из `PrismEngine.Scripting.LifecycleManagement` вызываются при загрузке и
+перезагрузке кода (перекомпиляция, вход в Play с «Reset script statics on Play», горячая перезагрузка в Play):
+
+| Атрибут | Когда |
+|---|---|
+| `[OnCodeDeinitializing]` | перед сохранением состояния объектов для перезагрузки |
+| `[OnCodeUnloading]` | непосредственно перед выгрузкой старого кода |
+| `[OnCodeLoaded]` | после загрузки кода (старт редактора/плеера, каждая перезагрузка) |
+| `[OnCodeInitializing]` | после восстановления объектов — замена `[InitializeOnLoad]`/`[InitializeOnLoadMethod]` |
+| `[OnExitingEditMode]`, `[OnEnteringEditMode]` | переходы редактора из Edit mode / обратно |
+| `[OnEnteringPlayMode]`, `[OnExitingPlayMode]` (namespace `PrismEngine`) | вход в Play (после отключения Edit‑объектов) / выход |
+
+Вход в Play: `OnExitingEditMode` → `OnCodeDeinitializing` → `OnCodeUnloading` → `OnCodeLoaded` → `OnCodeInitializing` →
+`OnEnteringPlayMode` → `RuntimeInitializeOnLoadMethod` (SubsystemRegistration, AfterAssembliesLoaded, BeforeSplashScreen,
+BeforeSceneLoad) → `Awake`/`OnEnable` → `RuntimeInitializeOnLoadMethod(AfterSceneLoad)` → `Start`. Выход:
+`OnExitingPlayMode` → `OnDisable`/`OnDestroy` → `OnEnteringEditMode`. `[InitializeOnLoad]` и `[InitializeOnLoadMethod]`
+работают, но помечены устаревшими (предупреждение компилятора).
+
+Порядок выполнения скриптов: `[DefaultExecutionOrder(n)]` или Project Settings → *Script Execution Order* (меньше —
+раньше). `[ExecuteAlways]` (`[ExecuteInEditMode]`) — скрипт работает и в Edit mode (`Application.isPlaying` = false).
+
+## Шаблоны
+
+Project → Create → Scripting: MonoBehaviour, пустой класс, интерфейс, тесты Edit/Play Mode, Assembly Definition, ссылка на
+сборку, тестовая сборка. Свои шаблоны — файлы `Assets/ScriptTemplates/<порядок>-<Пункт меню>-<ИмяПоУмолчанию>.cs.txt` с
+подстановками `#SCRIPTNAME#`, `#SCRIPTNAME_LOWER#`, `#ROOTNAMESPACE#`.
+
 ## Тесты
 
 Тесты пишутся с атрибутами из `PrismEngine.Testing` и запускаются из окна *Window → Test Runner* или командой

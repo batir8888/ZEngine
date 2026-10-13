@@ -75,6 +75,10 @@ int ScriptSystem::ExecutionOrder(const std::string& type) const {
     return o != orderOverrides_.end() ? o->second : DefaultExecutionOrder(type);
 }
 
+void ScriptSystem::Lifecycle(const char* event) {
+    if (!types_.empty() || assemblyLoaded_) Call(Json::object({{"cmd", "lifecycle"}, {"event", event}}));
+}
+
 void ScriptSystem::RunRuntimeInit(int loadType) { Call(Json::object({{"cmd", "runtimeInit"}, {"loadType", loadType}})); }
 
 // ------------------------------ edit mode ([ExecuteAlways]) --------------------------------
@@ -168,6 +172,8 @@ bool ScriptSystem::HotReload(Scene& scene, const fs::path& projectRoot, const fs
     if (!playing_) return CompileAndLoad(projectRoot, outDll, defines, diagnostics);
     if (!CompileProject(projectRoot, outDll.parent_path(), "Editor", defines, diagnostics)) return false;
 
+    Lifecycle("codeDeinitializing");   // before the live objects are backed up
+    hotReloading_ = true;
     // Serialize and tear down the running instances (OnDisable, no OnDestroy: the objects live on).
     struct Saved { ObjectId comp; Json fields; bool awoken, started, enabled; };
     std::vector<Saved> saved;
@@ -182,7 +188,8 @@ bool ScriptSystem::HotReload(Scene& scene, const fs::path& projectRoot, const fs
         sc->created = sc->awoken = sc->started = sc->enabledCalled = false;
     }
 
-    LoadAssembly(outDll);
+    LoadAssembly(outDll, /*initialize=*/false);
+    hotReloading_ = false;
 
     // Recreate with the saved state, then re-enable. Awake/Start already ran for these objects.
     for (const Saved& s : saved) {
@@ -205,6 +212,7 @@ bool ScriptSystem::HotReload(Scene& scene, const fs::path& projectRoot, const fs
         if (!sc || !sc->created || !s.enabled) continue;
         if (sc->enabled && sc->gameObject->ActiveInHierarchy()) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
     }
+    Lifecycle("codeInitializing");   // objects are restored
     Prepare(scene);   // scripts that could not be created before (e.g. their class was just added)
     return true;
 }
@@ -223,20 +231,28 @@ Json ScriptSystem::TestCommand(const Json& command) {
     return j.is_discarded() ? Json() : j;
 }
 
-bool ScriptSystem::LoadAssembly(const fs::path& dll) {
+bool ScriptSystem::LoadAssembly(const fs::path& dll, bool initialize) {
     if (!Ready()) return false;
+    if (assemblyLoaded_ && !hotReloading_) Lifecycle("codeDeinitializing");
     if (editScene_ && !editInstances_.empty()) StopEditMode(*editScene_);   // edit instances belong to the old code
+    if (assemblyLoaded_) Lifecycle("codeUnloading");
     std::string p = Narrow(dll.wstring());
     int ok = runtime_.Api().LoadScripts(p.c_str());
     RefreshTypes();
     Log::Info("Loaded script assembly '{}': {} behaviour type(s){}", p, types_.size(), ok ? "" : " (FAILED)");
+    assemblyLoaded_ = ok != 0;
+    if (ok) Lifecycle("codeLoaded");
     if (ok && editor_) Call(Json::object({{"cmd", "editorInit"}}));   // [InitializeOnLoad] / [InitializeOnLoadMethod]
+    if (ok && initialize) Lifecycle("codeInitializing");
     return ok != 0;
 }
 
 void ScriptSystem::UnloadAssembly() {
     if (!Ready()) return;
+    if (assemblyLoaded_) Lifecycle("codeDeinitializing");
     if (editScene_ && !editInstances_.empty()) StopEditMode(*editScene_);
+    if (assemblyLoaded_) Lifecycle("codeUnloading");
+    assemblyLoaded_ = false;
     runtime_.Api().UnloadScripts();
     types_.clear();
     descriptors_.clear();

@@ -52,13 +52,16 @@ public:
     void SetExecutionOrder(const std::map<std::string, int>& overrides) { orderOverrides_ = overrides; }
     void SetEditor(bool editor) { editor_ = editor; }
     Json Call(const Json& command);      // ManagedApi::Call
+    // Code lifecycle / mode transition callbacks ([OnCodeLoaded], [OnEnteringPlayMode], ...).
+    void Lifecycle(const char* event);
 
     // Test runner command (see ManagedApi::TestCommand); null JSON when unavailable.
     Json TestCommand(const Json& command);
     // Compilation without loading, e.g. for a player build: platform "Editor" or "WindowsStandalone64".
     bool CompileProject(const fs::path& projectRoot, const fs::path& outDir, const std::string& platform,
                         const std::vector<std::string>& defines, std::string& diagnostics);
-    bool LoadAssembly(const fs::path& dll);
+    // `initialize` = false defers [OnCodeInitializing] (hot reload calls it after restoring the instances).
+    bool LoadAssembly(const fs::path& dll, bool initialize = true);
     void UnloadAssembly();
     const std::vector<std::string>& ScriptTypes() const { return types_; }
     bool HasType(const std::string& name) const;
@@ -107,6 +110,7 @@ private:
     Scene* editScene_ = nullptr;
     bool editor_ = false;
     bool afterSceneLoadPending_ = false;
+    bool assemblyLoaded_ = false, hotReloading_ = false;
     void RunRuntimeInit(int loadType);
 };
 

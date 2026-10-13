@@ -43,18 +43,31 @@ namespace PrismEngine
         public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType) { this.loadType = loadType; }
     }
 
-    // Editor only: the class's static constructor runs whenever scripts are (re)loaded in the editor.
-    // Kept for compatibility only: static constructors are a poor initialization hook under CoreCLR (their timing is
-    // up to the runtime); use [InitializeOnLoadMethod] on a static method instead.
+    // Older editor hooks, kept for existing code. New code uses the code lifecycle attributes below
+    // ([OnCodeInitializing] replaces both), as in the reference engine's code lifecycle API.
     [AttributeUsage(AttributeTargets.Class)]
-    [Obsolete("Use [InitializeOnLoadMethod] on a static method instead of a static constructor.")]
+    [Obsolete("Use [OnCodeInitializing] (PrismEngine.Scripting.LifecycleManagement) on a static method.")]
     public sealed class InitializeOnLoadAttribute : Attribute { }
 
-    // Editor only: static parameterless method called whenever scripts are (re)loaded in the editor.
     [AttributeUsage(AttributeTargets.Method)]
+    [Obsolete("Use [OnCodeInitializing] (PrismEngine.Scripting.LifecycleManagement).")]
     public sealed class InitializeOnLoadMethodAttribute : Attribute { }
 
+    // Play mode transitions (editor): static parameterless methods.
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class OnEnteringPlayModeAttribute : Attribute { }   // after Edit-mode objects were disabled, before the scene wakes up
+
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class OnExitingPlayModeAttribute : Attribute { }    // before Play-mode objects are disabled and destroyed
+
     // ------------------------------------------------------------------ host commands
+    // Static, parameterless methods marked with the attributes in PrismEngine.Scripting.LifecycleManagement are called
+    // at these points (see Docs/SCRIPTING.md, "Code lifecycle"):
+    //   codeDeinitializing - before live objects are backed up for a code reload
+    //   codeUnloading      - right before the old code is unloaded
+    //   codeLoaded         - after code was loaded (editor start, every reload, player start)
+    //   codeInitializing   - after objects were restored following a load/reload
+    //   exitingEditMode / enteringPlayMode / exitingPlayMode / enteringEditMode - Play mode transitions
     // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n} | {"cmd":"editorInit"}
     internal static class Lifecycle
     {
@@ -72,6 +85,9 @@ namespace PrismEngine
                     return "{\"ok\":true}";
                 case "editorInit":
                     EditorInit();
+                    return "{\"ok\":true}";
+                case "lifecycle":
+                    Invoke(root.GetProperty("event").GetString() ?? "");
                     return "{\"ok\":true}";
                 default: return "{\"error\":\"unknown command\"}";
             }
@@ -124,7 +140,24 @@ namespace PrismEngine
             }
         }
 
-#pragma warning disable CS0618   // the obsolete attribute is still honoured
+        static void Invoke(string evt)
+        {
+            Type? attr = evt switch
+            {
+                "codeDeinitializing" => typeof(Scripting.LifecycleManagement.OnCodeDeinitializingAttribute),
+                "codeUnloading" => typeof(Scripting.LifecycleManagement.OnCodeUnloadingAttribute),
+                "codeLoaded" => typeof(Scripting.LifecycleManagement.OnCodeLoadedAttribute),
+                "codeInitializing" => typeof(Scripting.LifecycleManagement.OnCodeInitializingAttribute),
+                "exitingEditMode" => typeof(Scripting.LifecycleManagement.OnExitingEditModeAttribute),
+                "enteringEditMode" => typeof(Scripting.LifecycleManagement.OnEnteringEditModeAttribute),
+                "enteringPlayMode" => typeof(OnEnteringPlayModeAttribute),
+                "exitingPlayMode" => typeof(OnExitingPlayModeAttribute),
+                _ => null
+            };
+            if (attr != null) RunStatic(m => m.IsDefined(attr));
+        }
+
+#pragma warning disable CS0618   // the obsolete attributes are still honoured
         static void EditorInit()
         {
             foreach (Type t in AllTypes())
@@ -137,4 +170,18 @@ namespace PrismEngine
         }
 #pragma warning restore CS0618
     }
+}
+
+namespace PrismEngine.Scripting.LifecycleManagement
+{
+    using System;
+
+    // Code lifecycle callbacks: mark static, parameterless methods.
+    [AttributeUsage(AttributeTargets.Method)] public sealed class OnCodeDeinitializingAttribute : Attribute { }
+    [AttributeUsage(AttributeTargets.Method)] public sealed class OnCodeUnloadingAttribute : Attribute { }
+    [AttributeUsage(AttributeTargets.Method)] public sealed class OnCodeLoadedAttribute : Attribute { }
+    [AttributeUsage(AttributeTargets.Method)] public sealed class OnCodeInitializingAttribute : Attribute { }
+    // Editor mode transitions.
+    [AttributeUsage(AttributeTargets.Method)] public sealed class OnEnteringEditModeAttribute : Attribute { }
+    [AttributeUsage(AttributeTargets.Method)] public sealed class OnExitingEditModeAttribute : Attribute { }
 }

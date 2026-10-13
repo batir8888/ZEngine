@@ -204,6 +204,9 @@ std::vector<GameObject*> SceneSerializer::Build(Scene& scene, const Json& doc, T
 
 bool SceneSerializer::Load(Scene& scene, const Json& doc) {
     if (!doc.is_object() || doc.value("format", std::string()) != "prism.scene") return false;
+    if (doc.value("version", kVersion) > kVersion)
+        Log::Warn("Scene '{}' was saved by a newer Prism Editor (format {}); unknown data may be lost when it is saved",
+                  doc.value("name", std::string()), doc.value("version", kVersion));
     scene.Clear();
     scene.name = doc.value("name", std::string("Untitled"));
     if (doc.contains("settings") && doc["settings"].is_object()) {
