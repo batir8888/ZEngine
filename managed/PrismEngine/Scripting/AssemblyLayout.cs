@@ -17,6 +17,7 @@ namespace PrismEngine
     internal sealed class AssemblyLayout
     {
         internal const string DefaultAssembly = "Assembly-CSharp";
+        internal const string EditorAssembly = "Assembly-CSharp-Editor";   // scripts in "Editor" folders without an asmdef
         internal const string EditorPlatform = "Editor";
         internal const string PlayerPlatform = "WindowsStandalone64";
         internal static readonly Version EngineVersion = new Version(0, 4, 0);
@@ -108,6 +109,8 @@ namespace PrismEngine
             var main = new Unit { Name = DefaultAssembly, AllowUnsafe = true, AutoReferenced = false };
             main.Roots.Add("Assets");
             units[main.Name] = main;
+            var editorUnit = new Unit { Name = EditorAssembly, AllowUnsafe = true, AutoReferenced = false, EditorOnly = true };
+            editorUnit.References.Add(DefaultAssembly);
             foreach (Definition d in defs.Values)
             {
                 var u = new Unit { Name = d.Name, DefinitionFile = d.File, AllowUnsafe = d.AllowUnsafe, AutoReferenced = d.AutoReferenced };
@@ -124,8 +127,18 @@ namespace PrismEngine
                 {
                     string rel = Rel(file);
                     string owner = DefaultAssembly;
+                    string? editorRoot = null;
                     for (string? dir = Path.GetDirectoryName(rel)?.Replace('\\', '/'); !string.IsNullOrEmpty(dir); dir = Path.GetDirectoryName(dir)?.Replace('\\', '/'))
-                        if (folderOwner.TryGetValue(dir, out string? o)) { owner = o; break; }
+                    {
+                        if (folderOwner.TryGetValue(dir, out string? o)) { owner = o; editorRoot = null; break; }
+                        if (Path.GetFileName(dir).Equals("Editor", StringComparison.OrdinalIgnoreCase)) editorRoot = dir;   // outermost Editor folder
+                    }
+                    if (owner == DefaultAssembly && editorRoot != null)
+                    {
+                        editorUnit.Sources.Add(rel);
+                        if (!editorUnit.Roots.Contains(editorRoot)) editorUnit.Roots.Add(editorRoot);
+                        continue;
+                    }
                     units[owner].Sources.Add(rel);
                 }
             }
@@ -186,6 +199,16 @@ namespace PrismEngine
             }
             foreach (Unit u in units.Values.Where(x => x != main).OrderBy(x => x.Name, StringComparer.Ordinal)) Visit(u, new Stack<string>());
             Visit(main, new Stack<string>());
+            if (editorUnit.Sources.Count > 0)
+            {
+                // Editor scripts see the game code and every auto-referenced assembly (editor-only ones included).
+                foreach (Unit u in units.Values.OrderBy(x => x.Name, StringComparer.Ordinal))
+                    if (u != main && u.AutoReferenced && !u.Excluded) editorUnit.References.Add(u.Name);
+                editorUnit.Defines.AddRange(main.Defines);
+                if (platform != EditorPlatform) { editorUnit.Excluded = true; editorUnit.ExcludedReason = "platform"; }
+                units[editorUnit.Name] = editorUnit;
+                Visit(editorUnit, new Stack<string>());
+            }
             return layout;
         }
 

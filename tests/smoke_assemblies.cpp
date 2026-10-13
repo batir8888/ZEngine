@@ -74,6 +74,8 @@ namespace Game {
     WriteTextFile(assets / "EditorTools" / "ToolBehaviour.cs", "using PrismEngine;\npublic class ToolBehaviour : MonoBehaviour {}\n");
     WriteTextFile(assets / "Optional" / "Game.Optional.asmdef", R"({ "name": "Game.Optional", "defineConstraints": ["FEATURE_X"] })");
     WriteTextFile(assets / "Optional" / "Broken.cs", "this does not compile, which is fine while FEATURE_X is undefined\n");
+    // Scripts in an "Editor" folder compile into Assembly-CSharp-Editor (sees the game code, never shipped).
+    WriteTextFile(assets / "Scripts" / "Editor" / "MyTool.cs", "using PrismEngine;\npublic class MyToolBehaviour : MonoBehaviour { public int v = new UsesCore().v + Game.Bonus.Value; }\n");
     // Loose scripts land in Assembly-CSharp, which sees auto-referenced assemblies.
     WriteTextFile(assets / "Scripts" / "UsesCore.cs", "using PrismEngine;\npublic class UsesCore : MonoBehaviour { public int v = Game.Bonus.Value; }\n");
 
@@ -86,7 +88,7 @@ namespace Game {
     CHECK(engine.ScriptSourcesChanged());   // defines are part of the script signature
     CHECK(engine.RebuildScripts());
     if (!engine.ScriptsOk()) std::printf("%s\n", engine.ScriptDiagnostics().c_str());
-    for (const char* t : {"Game.HealthComp", "Game.PlayerComp", "UsesCore", "ToolBehaviour", "Spinner"})
+    for (const char* t : {"Game.HealthComp", "Game.PlayerComp", "UsesCore", "ToolBehaviour", "Spinner", "MyToolBehaviour"})
         CHECK(engine.Scripts().HasType(t));
 
     fs::path out = root / "Library" / "ScriptAssemblies";
@@ -104,7 +106,8 @@ namespace Game {
         }
         auto pos = [&](const std::string& n) { return std::find(order.begin(), order.end(), n) - order.begin(); };
         CHECK(pos("Game.Core") < pos("Game.Play") && pos("Game.Play") < pos("Assembly-CSharp"));
-        CHECK(order.back() == "Assembly-CSharp");
+        CHECK(order.back() == "Assembly-CSharp-Editor");
+        CHECK(pos("Assembly-CSharp") < pos("Assembly-CSharp-Editor"));
         CHECK(optionalExcluded);
     }
 
@@ -153,6 +156,7 @@ namespace Game {
         CHECK(engine.Scripts().CompileProject(root, playerOut, "WindowsStandalone64", {}, diag));
         CHECK(fs::exists(playerOut / "Game.Play.dll") && fs::exists(playerOut / "Assembly-CSharp.dll"));
         CHECK(!fs::exists(playerOut / "Game.EditorTools.dll"));
+        CHECK(!fs::exists(playerOut / "Assembly-CSharp-Editor.dll"));
         CHECK(Contains(playerOut / "Assemblies.json", "\"WindowsStandalone64\""));
         CHECK(!Contains(playerOut / "Assemblies.json", "PRISM_EDITOR"));
     }
