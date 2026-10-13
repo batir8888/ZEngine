@@ -117,6 +117,12 @@ namespace PrismEngine
                     w.WriteString("name", t.FullName ?? t.Name);
                     w.WriteNumber("order", t.GetCustomAttribute<DefaultExecutionOrderAttribute>(true)?.order ?? 0);
                     w.WriteBoolean("executeAlways", t.IsDefined(typeof(ExecuteAlwaysAttribute), true) || t.IsDefined(typeof(ExecuteInEditModeAttribute), true));
+                    w.WriteBoolean("disallowMultiple", t.IsDefined(typeof(DisallowMultipleComponentAttribute), true));
+                    w.WriteStartArray("requires");
+                    foreach (RequireComponentAttribute rc in t.GetCustomAttributes<RequireComponentAttribute>(true))
+                        foreach (Type req in rc.types)
+                            w.WriteStringValue(Component.NativeTypeName(req) ?? req.FullName ?? req.Name);
+                    w.WriteEndArray();
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();

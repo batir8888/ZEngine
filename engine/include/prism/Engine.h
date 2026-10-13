@@ -26,6 +26,10 @@ struct ProjectSettings {
     // Enter Play Mode: reload the script assemblies (collectible AssemblyLoadContext) so static fields start fresh.
     // CoreCLR has no AppDomains; the reload costs a few milliseconds. Off = statics keep values between sessions.
     bool reloadScriptsOnPlay = true;
+    // Custom tags (built-in ones: Untagged, Respawn, Finish, EditorOnly, MainCamera, Player, GameController).
+    std::vector<std::string> tags;
+    static const std::vector<std::string>& BuiltinTags();
+    std::vector<std::string> AllTags() const;
     // Script Execution Order overrides (class name -> order); classes without one use [DefaultExecutionOrder] or 0.
     std::map<std::string, int> executionOrder;
     std::vector<std::string> ScriptingDefineList() const;

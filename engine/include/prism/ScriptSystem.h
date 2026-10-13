@@ -47,6 +47,8 @@ public:
     void EditUpdate(Scene& scene);       // create/enable/update edit-mode instances of [ExecuteAlways] scripts
     void StopEditMode(Scene& scene);     // OnDisable/OnDestroy for every edit-mode instance
     bool ExecutesAlways(const std::string& type) const;
+    bool DisallowsMultiple(const std::string& type) const;
+    const std::vector<std::string>& RequiredComponents(const std::string& type) const;   // native type or script class names
     int ExecutionOrder(const std::string& type) const;   // override, else [DefaultExecutionOrder], else 0
     int DefaultExecutionOrder(const std::string& type) const;
     void SetExecutionOrder(const std::map<std::string, int>& overrides) { orderOverrides_ = overrides; }
@@ -103,7 +105,7 @@ private:
     std::vector<std::string> types_;
     std::unordered_map<std::string, std::vector<ScriptFieldInfo>> descriptors_;
     std::unordered_set<std::string> warnedMissing_;
-    struct TypeInfo { int order = 0; bool executeAlways = false; };
+    struct TypeInfo { int order = 0; bool executeAlways = false; bool disallowMultiple = false; std::vector<std::string> required; };
     std::unordered_map<std::string, TypeInfo> typeInfo_;
     std::map<std::string, int> orderOverrides_;
     std::unordered_map<ObjectId, intptr_t> editInstances_;   // component -> handle of edit-mode instances

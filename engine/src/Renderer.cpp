@@ -1112,6 +1112,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     PRISM_PROFILE("Render.Scene");
     stats_ = {};
     hidden_ = vp.hidden;
+    cullingMask_ = vp.cullingMask;
     AssetDatabase& db = AssetDatabase::Get();
     const float bf[4] = {0, 0, 0, 0};
 

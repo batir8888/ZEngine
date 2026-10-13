@@ -36,6 +36,7 @@ struct ViewParams {
     bool wireframe = false;
     PostSettings post;                 // HDR + image effects when post.enabled
     const std::unordered_set<ObjectId>* hidden = nullptr;   // editor scene visibility: objects not drawn
+    int cullingMask = -1;              // camera culling mask: objects on layers outside it are not drawn
 };
 
 struct RendererStats {
@@ -103,13 +104,16 @@ private:
     GpuTexture* EnsureTexture(Texture& tex);
     void UpdateCB(ID3D11Buffer* cb, const void* data, size_t size);
     ID3D11SamplerState* SamplerFor(const Texture& tex);   // per import settings (filter, wrap, anisotropy), cached
-    bool IsHidden(const GameObject* go) const { return hidden_ && hidden_->count(go->id) != 0; }
+    bool IsHidden(const GameObject* go) const {
+        return (hidden_ && hidden_->count(go->id) != 0) || ((cullingMask_ >> (go->layer & 31)) & 1) == 0;
+    }
     void FlushLines(const ViewParams& view);
     void RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
     // Uploads bone matrices of a skinned renderer; returns false when the mesh cannot be skinned.
     bool UploadBones(Scene& scene, class SkinnedMeshRenderer& smr, const Mesh& mesh);
 
     const std::unordered_set<ObjectId>* hidden_ = nullptr;   // ViewParams::hidden of the frame being drawn
+    int cullingMask_ = -1;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGISwapChain1> swapchain_;

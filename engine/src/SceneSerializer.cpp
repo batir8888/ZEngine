@@ -26,6 +26,7 @@ void SceneSerializer::WriteObject(const GameObject& go, ObjectId parentId, Json&
     o["active"] = go.active;
     if (go.tag != "Untagged") o["tag"] = go.tag;
     if (go.layer != 0) o["layer"] = go.layer;
+    if (go.staticFlags != 0) o["static"] = go.staticFlags;
     o["parent"] = parentId;
     if (links && !go.prefabAsset.empty()) {
         Json p = Json::object();
@@ -140,6 +141,7 @@ std::vector<GameObject*> SceneSerializer::Build(Scene& scene, const Json& doc, T
         go->active = o.value("active", true);
         go->tag = o.value("tag", std::string("Untagged"));
         go->layer = o.value("layer", 0);
+        go->staticFlags = o.value("static", 0);
         if (o.contains("prefab") && o["prefab"].is_object()) {
             const Json& p = o["prefab"];
             go->prefabAsset = p.value("asset", std::string());

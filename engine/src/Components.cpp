@@ -27,6 +27,9 @@ void Camera::Describe(IArchive& ar) {
     ar.Colour(P("background"), background);
     ar.Bool(P("useSkybox"), useSkybox);
     ar.Int(P("depth"), depth);
+    PropInfo mask = P("cullingMask");
+    mask.layerMask = true;
+    ar.Int(mask, cullingMask);
 }
 
 Mat4 Camera::View() const {

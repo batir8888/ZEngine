@@ -61,6 +61,7 @@ public:
     Color background{0.19f, 0.30f, 0.47f, 1.0f};
     bool useSkybox = true;
     int depth = 0;               // higher renders on top; also main-camera tie-break
+    int cullingMask = -1;        // layers this camera renders (bit i = layer i)
 
     Mat4 View() const;
     Mat4 Projection(float aspect) const;

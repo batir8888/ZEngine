@@ -825,6 +825,7 @@ void EditorApp::RenderViews() {
             vp.cameraPos = cam->gameObject->transform->Position();
             vp.clearColor = cam->background;
             vp.useSkybox = cam->useSkybox;
+            vp.cullingMask = cam->cullingMask;
             if (auto* pp = cam->gameObject->GetComponent<PostProcess>(); pp && pp->enabled) vp.post = pp->ToSettings();
         } else {
             vp.view = Mat4::LookAtLH({0, 2, -6}, {0, 0, 0}, {0, 1, 0});
