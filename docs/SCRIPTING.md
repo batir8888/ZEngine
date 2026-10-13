@@ -205,6 +205,14 @@ public class PlayerTests
 Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
 `[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
 
+## Касания и перо
+
+`Input.touchCount`, `Input.GetTouch(i)` / `Input.touches` — пальцы на сенсорном экране (`fingerId`, `position` и
+`deltaPosition` в пикселях от левого нижнего угла, `phase`: Began/Moved/Stationary/Ended/Canceled, `pressure`,
+`radius`, `tapCount`). `Pen.current` (null, если перо не рядом с экраном): `tip`, `pressure`, `tilt`, `twist`,
+`eraser`, `barrelButton`, `tipPressedThisFrame`. Касания и перо также приходят как мышь. В Input System: пути
+`<Touchscreen>/primaryTouch/position`, `<Touchscreen>/press`, `<Pen>/tip`, `<Pen>/pressure` и др.
+
 ## Ввод: действия и карты (`PrismEngine.InputSystem`)
 
 Ассет `.inputactions` (Project → Create → Input Actions) редактируется в Inspector: карты, действия, привязки, композиты,
