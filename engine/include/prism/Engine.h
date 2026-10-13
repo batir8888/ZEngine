@@ -32,6 +32,7 @@ struct ProjectSettings {
     struct BuildScene { std::string path; bool enabled = true; };
     std::vector<BuildScene> buildScenes;
     bool developmentBuild = false;
+    bool serverBuild = false;           // dedicated server: headless player without textures, audio and fonts
     std::string buildOutput;            // last output folder (project-relative or absolute)
     std::vector<std::string> ScenesInBuild() const;
     // Audio: the project's mixer asset (groups, effects, snapshots) and how many voices are audible at once.
@@ -86,6 +87,7 @@ public:
         fs::path managedDir;          // folder with PrismEngine.dll; empty = scripting disabled
         bool compileScripts = true;   // editor: compile sources; player: load a prebuilt assembly
         fs::path prebuiltAssembly;    // used when compileScripts == false
+        bool audio = true;            // false: dedicated servers (no audio device, AudioSources stay silent)
     };
 
     static Engine& Get();
@@ -163,6 +165,7 @@ public:
     int screenWidth = 1280, screenHeight = 720;
 
     bool quitRequested = false;
+    bool batchMode = false;              // dedicated server / batch run: no window, graphics or audio
     void RequestSceneLoad(const std::string& path) { pendingSceneLoad_ = path; }
 
     // --- runtime services exposed to scripts ------------------------------------------------

@@ -651,6 +651,7 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     }
     if (s == "scene.activePath") return str(e.GetScene().path);
     if (s == "scene.activeName") return str(e.GetScene().name);
+    if (s == "app.isBatchMode") return num(e.batchMode ? 1.0f : 0.0f);
     if (s == "app.isPlaying") return num(e.State() != PlayState::Edit ? 1.0f : 0.0f);
     if (s == "app.isEditor") return num(e.IsEditor() ? 1.0f : 0.0f);
     // Touches and pen in game-screen pixels (bottom-left origin), like Input.mousePosition.

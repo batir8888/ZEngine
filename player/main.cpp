@@ -2,6 +2,9 @@
 //
 //   prism_player [--project <dir>] [--scene <path>] [--compile]
 //                [--headless] [--frames N] [--screenshot out.png] [--width W] [--height H]
+//                [--server | -batchmode -nographics] [--tickrate N]
+// A dedicated server build (boot.json {"server": true} next to the executable) always runs as a server: no window,
+// renderer or audio; the game ticks at a fixed rate until Application.Quit or Ctrl+C.
 #include <windows.h>
 
 #include <cstdio>
@@ -23,6 +26,8 @@ struct Args {
     fs::path project;
     std::string scene;
     bool headless = false;
+    bool server = false;
+    int tickRate = 0;
     bool compile = false;
     int frames = -1;
     fs::path screenshot;
@@ -38,6 +43,8 @@ Args Parse(int argc, wchar_t** argv, const fs::path& exeDir) {
         if (s == L"--project") a.project = next();
         else if (s == L"--scene") a.scene = Narrow(next());
         else if (s == L"--headless") a.headless = true;
+        else if (s == L"--server" || s == L"-batchmode" || s == L"-nographics") a.server = true;
+        else if (s == L"--tickrate") a.tickRate = std::stoi(next());
         else if (s == L"--compile") a.compile = true;
         else if (s == L"--frames") a.frames = std::stoi(next());
         else if (s == L"--screenshot") a.screenshot = next();
@@ -67,6 +74,57 @@ void RenderFrame(Renderer& r, Scene& scene, RenderTarget& rt) {
     r.RenderScene(scene, vp, rt);
 }
 
+volatile bool g_stop = false;
+BOOL WINAPI OnConsoleCtrl(DWORD) { g_stop = true; return TRUE; }
+
+// Dedicated server: no window, graphics or audio; fixed tick rate.
+int RunServer(const Args& args, const fs::path& exeDir) {
+    SetConsoleCtrlHandler(OnConsoleCtrl, TRUE);
+    Engine::Config cfg;
+    cfg.projectRoot = args.project;
+    cfg.audio = false;
+    fs::path managed = exeDir / "managed";
+    if (fs::exists(managed / "PrismEngine.dll")) cfg.managedDir = managed;
+    fs::path prebuilt = args.project / "Library" / "ScriptAssemblies" / "Assembly-CSharp.dll";
+    cfg.compileScripts = args.compile || !fs::exists(prebuilt);
+    cfg.prebuiltAssembly = prebuilt;
+    Engine& engine = Engine::Get();
+    engine.batchMode = true;
+    if (!engine.Initialize(cfg)) return 1;
+    std::vector<std::string> buildScenes = engine.Settings().ScenesInBuild();
+    std::string scenePath = !args.scene.empty() ? args.scene : !buildScenes.empty() ? buildScenes.front() : engine.Settings().startScene;
+    if (!engine.OpenScene(scenePath)) {
+        Log::Error("Start scene '{}' not found", scenePath);
+        return 2;
+    }
+    if (!engine.EnterPlay()) {
+        Log::Error("Could not start the server");
+        return 2;
+    }
+    engine.screenWidth = engine.screenHeight = 0;
+    engine.inputEnabled = false;
+    Log::Info("Server running ({}); press Ctrl+C to stop", scenePath);
+    int frame = 0;
+    auto start = std::chrono::steady_clock::now();
+    while (!g_stop) {
+        double rate = args.tickRate > 0 ? args.tickRate : engine.targetFrameRate > 0 ? engine.targetFrameRate : 60.0;
+        auto t0 = std::chrono::steady_clock::now();
+        engine.Tick((float)(1.0 / rate));
+        if (engine.quitRequested) break;
+        ++frame;
+        if (args.frames > 0 && frame >= args.frames) break;
+        // Pace to the tick rate (frames given on the command line run as fast as possible).
+        if (args.frames <= 0) {
+            auto next = start + std::chrono::duration<double>(frame / rate);
+            while (std::chrono::steady_clock::now() < next) Sleep(1);
+        }
+        (void)t0;
+    }
+    Log::Info("Server stopped after {} ticks", frame);
+    engine.Shutdown();
+    return 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -76,8 +134,16 @@ int wmain(int argc, wchar_t** argv) {
     Args args = Parse(argc, argv, exeDir);
 
     if (!args.project.is_absolute()) args.project = fs::absolute(args.project);
-    Log::SetFile(args.project / "Logs" / "player.log");
-    InstallCrashHandler(args.project / "Logs" / "Crashes", "Prism Player");
+    {
+        std::string boot;
+        if (ReadTextFile(exeDir / "boot.json", boot)) {
+            Json b = Json::parse(boot, nullptr, false);
+            if (b.is_object() && b.value("server", false)) args.server = true;
+        }
+    }
+    Log::SetFile(args.project / "Logs" / (args.server ? "server.log" : "player.log"));
+    InstallCrashHandler(args.project / "Logs" / "Crashes", args.server ? "Prism Server" : "Prism Player");
+    if (args.server) return RunServer(args, exeDir);
 
     // Window + renderer.
     Window window;

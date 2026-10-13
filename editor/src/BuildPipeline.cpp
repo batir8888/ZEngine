@@ -145,6 +145,23 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     std::string productName = e.Settings().productName;
     for (char& c : productName) if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) c = '_';
     put(playerExe, Widen(productName) + L".exe");
+    const bool server = e.Settings().serverBuild;
+    if (server) {
+        // The player starts as a dedicated server; graphics-only and audio content is left out.
+        fs::path boot = projectRoot_ / "Library" / "ServerBoot.json";
+        WriteTextFile(boot, "{\n  \"server\": true\n}\n");
+        put(boot, "boot.json");
+        r.warnings.push_back("Dedicated server build: textures, audio clips and fonts are not included");
+    }
+    auto serverSkips = [&](const fs::path& p) {
+        if (!server) return false;
+        fs::path ext = p.extension() == ".meta" ? p.stem().extension() : p.extension();
+        std::string x = Narrow(ext.wstring());
+        std::transform(x.begin(), x.end(), x.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        static const char* kSkip[] = {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".hdr", ".dds", ".psd", ".exr", ".wav", ".ogg", ".mp3", ".flac", ".ttf", ".otf"};
+        for (const char* s : kSkip) if (x == s) return true;
+        return false;
+    };
     for (auto& f : fs::directory_iterator(exeDir_ / "managed", ec)) {
         std::wstring n = f.path().filename().wstring();
         if (n.rfind(L"Microsoft.CodeAnalysis", 0) == 0) continue;   // Roslyn is editor-only
@@ -152,7 +169,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         if (f.is_regular_file()) put(f.path(), fs::path("managed") / n);
     }
     for (auto& f : fs::directory_iterator(exeDir_ / "fonts", ec))
-        if (f.is_regular_file()) put(f.path(), fs::path("fonts") / f.path().filename());
+        if (f.is_regular_file() && !server) put(f.path(), fs::path("fonts") / f.path().filename());
     step("Copy engine");
 
     // ---- content (everything under Assets but script sources and assembly definitions) ----
@@ -163,6 +180,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         fs::path ext = it->path().extension();
         fs::path inner = ext == ".meta" ? it->path().stem().extension() : ext;
         if (inner == ".cs" || inner == ".asmdef" || inner == ".asmref") continue;
+        if (serverSkips(it->path())) continue;
         put(it->path(), fs::relative(it->path(), projectRoot_, ec));
     }
     put(projectRoot_ / "Assets.meta", "Assets.meta");
@@ -177,6 +195,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
             fs::path ext = it->path().extension();
             fs::path inner = ext == ".meta" ? it->path().stem().extension() : ext;
             if (inner == ".cs" || inner == ".asmdef" || inner == ".asmref") continue;
+            if (serverSkips(it->path())) continue;
             put(it->path(), fs::path("Packages") / Widen(name) / rel);
         }
     }
@@ -195,6 +214,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         fs::create_directories(scriptsOut, ec);
         std::vector<std::string> defines = e.Settings().ScriptingDefineList();
         if (development) defines.push_back("DEVELOPMENT_BUILD");
+        if (server) defines.push_back("PRISM_SERVER");
         std::string diag;
         if (!e.Scripts().CompileProject(projectRoot_, scriptsOut, "WindowsStandalone64", defines, diag))
             return fail("Script compilation for the player failed:\n" + diag);
@@ -329,6 +349,10 @@ void EditorApp::DrawBuildWindow() {
     ImGui::SameLine();
     ImGui::TextDisabled("(other platforms are not installed)");
     ImGui::Checkbox("Development Build", &s.developmentBuild);
+    ImGui::Checkbox("Dedicated Server Build", &s.serverBuild);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Headless player for game servers: no window, graphics or audio; textures, audio clips and fonts are left out.\n"
+                          "Scripts see PRISM_SERVER and Application.isBatchMode.");
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps debug symbols (.pdb) and defines DEVELOPMENT_BUILD for scripts.");
     if (s.buildOutput.empty()) s.buildOutput = Narrow((projectRoot_ / "Build" / s.productName).wstring());
     ImGui::SetNextItemWidth(-90);

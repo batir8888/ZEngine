@@ -34,6 +34,7 @@ Json ProjectSettings::ToJson() const {
         j["buildScenes"] = std::move(bs);
     }
     if (developmentBuild) j["developmentBuild"] = true;
+    if (serverBuild) j["serverBuild"] = true;
     if (!buildOutput.empty()) j["buildOutput"] = buildOutput;
     j["maxRealVoices"] = maxRealVoices;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
@@ -111,6 +112,7 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
             if (b.is_object() && !b.value("path", std::string()).empty())
                 s.buildScenes.push_back({b.value("path", std::string()), b.value("enabled", true)});
     s.developmentBuild = j.value("developmentBuild", false);
+    s.serverBuild = j.value("serverBuild", false);
     s.buildOutput = j.value("buildOutput", std::string());
     s.maxRealVoices = std::clamp(j.value("maxRealVoices", s.maxRealVoices), 1, 255);
     if (j.contains("sortingLayers") && j["sortingLayers"].is_array())
@@ -563,9 +565,11 @@ bool Engine::EnterPlay() {
         if (IsEditor()) scripts_.Lifecycle("enteringPlayMode");
         scripts_.BeginPlay(scene_);
     }
-    audio_.SetMaxRealVoices(settings_.maxRealVoices);
-    audio_.SetMixer(AssetDatabase::Get().LoadMixer(settings_.audioMixer));
-    audio_.BeginPlay(scene_);
+    if (config_.audio) {
+        audio_.SetMaxRealVoices(settings_.maxRealVoices);
+        audio_.SetMixer(AssetDatabase::Get().LoadMixer(settings_.audioMixer));
+        audio_.BeginPlay(scene_);
+    }
     return true;
 }
 
@@ -678,7 +682,7 @@ void Engine::Tick(float realDt) {
     scene_.FlushDestroyed();
     {
         PRISM_PROFILE("Audio");
-        audio_.Update(scene_);
+        if (config_.audio) audio_.Update(scene_);
     }
     ++frameCount;
     ProcessPendingSceneLoad();

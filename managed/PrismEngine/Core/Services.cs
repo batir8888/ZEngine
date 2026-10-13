@@ -172,6 +172,8 @@ namespace PrismEngine
     public static unsafe class Application
     {
         public static bool isPlaying => Native.ServiceFloat("app.isPlaying") != 0f;
+        // True in dedicated server builds and batch runs (no window, graphics or audio).
+        public static bool isBatchMode => Native.ServiceFloat("app.isBatchMode") != 0f;
         public static bool isEditor => Native.ServiceFloat("app.isEditor") != 0f;
         public static void Quit() => Native.Api.Quit();
 
