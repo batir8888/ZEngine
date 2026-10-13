@@ -558,6 +558,7 @@ void EditorApp::MainLoop() {
             if (showVcs_) DrawVersionControl();
             PackagesTick();
             if (showPackages_) DrawPackageManager();
+            if (showNavigation_) DrawNavigationWindow();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -719,6 +720,19 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "close-prefab") ClosePrefabStage(true);
             else if (c == "back-prefab") ClosePrefabStage(false);
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
+            else if (c == "nav-bake") {
+                showNavigation_ = true;
+                for (NavMeshSurface* s : Engine::Get().GetScene().FindAll<NavMeshSurface>()) BakeNavSurface(*s);
+            }
+            else if (c.rfind("nav-destination:", 0) == 0) {   // nav-destination:<agent object>|x y z
+                std::string a = c.substr(16);
+                size_t bar = a.find('|');
+                float p[3] = {0, 0, 0};
+                if (bar != std::string::npos && std::sscanf(a.c_str() + bar + 1, "%f %f %f", &p[0], &p[1], &p[2]) == 3)
+                    if (GameObject* go = Engine::Get().GetScene().FindByName(a.substr(0, bar)))
+                        if (auto* ag = go->GetComponent<NavMeshAgent>())
+                            Engine::Get().Navigation().SetDestination(Engine::Get().GetScene(), *ag, {p[0], p[1], p[2]}, Engine::Get().Settings());
+            }
             else if (c.rfind("pkg-add:", 0) == 0) {   // pkg-add:<name>=<spec>
                 std::string a = c.substr(8);
                 size_t eq = a.find('=');
@@ -1407,6 +1421,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Memory Profiler", nullptr, &showMemoryProfiler_);
         ImGui::MenuItem("Version Control", nullptr, &showVcs_);
         ImGui::MenuItem("Package Manager", nullptr, &showPackages_);
+        ImGui::MenuItem("Navigation", nullptr, &showNavigation_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);
         ImGui::Separator();

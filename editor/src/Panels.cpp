@@ -1113,6 +1113,7 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
             if (ar.addSortingLayerRequest) { showSettings_ = true; settingsSection_ = "Sorting Layers"; }
             if (ar.changed) MarkChanged("Edit Component");
             if (auto* lg = dynamic_cast<LODGroup*>(&c)) DrawLODGroupInspector(go, *lg);
+            if (auto* ns = dynamic_cast<NavMeshSurface*>(&c)) DrawNavSurfaceInspector(*ns);
             if (auto* tr = dynamic_cast<Terrain*>(&c)) {
                 ImGui::Spacing();
                 ImGui::Checkbox("Sculpt in Scene view", &terrainSculpt_);

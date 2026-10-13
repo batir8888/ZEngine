@@ -25,6 +25,7 @@ add_executable(prism_editor WIN32
   src/Stages.cpp
   src/VersionControl.cpp
   src/PackageManagerWindow.cpp
+  src/NavigationWindow.cpp
   src/EditorUtil.cpp)
 target_link_libraries(prism_editor PRIVATE prism_core imgui shell32 ole32 comdlg32)
 target_include_directories(prism_editor PRIVATE src)

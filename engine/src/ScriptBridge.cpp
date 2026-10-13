@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "prism/Http.h"
+#include <sstream>
 #include "prism/Engine.h"
 #include "prism/Interop.h"
 #include "prism/Picking.h"
@@ -727,6 +728,116 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         }
         CopyStr(out, sbuf, scap);
         return (int)out.size() + 1;
+    }
+    // ---- navigation ----
+    if (s.rfind("nav.", 0) == 0) {
+        NavigationSystem& nav = e.Navigation();
+        auto vec = [](const std::string& t, int count, float* out) {
+            std::istringstream is(t);
+            for (int i = 0; i < count; ++i) if (!(is >> out[i])) return false;
+            return true;
+        };
+        auto large = [&](const std::string& x) { CopyStr(x, sbuf, scap); return (int)x.size() + 1; };
+        char b[512];
+        auto* agent = dynamic_cast<NavMeshAgent*>(Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10)));
+        if (s == "nav.setDestination") {
+            float p[3];
+            if (!agent || !vec(v, 3, p)) return num(0);
+            return num(nav.SetDestination(S(), *agent, {p[0], p[1], p[2]}, e.Settings()) ? 1.0f : 0.0f);
+        }
+        if (s == "nav.agent") {
+            if (!agent) return 0;
+            float remaining = 0;
+            if (agent->hasDestination && agent->corner < (int)agent->corners.size()) {
+                Vec3 pos = agent->nextPosition;
+                remaining = Length(agent->corners[agent->corner] - pos);
+                for (size_t i = (size_t)agent->corner + 1; i < agent->corners.size(); ++i) remaining += Length(agent->corners[i] - agent->corners[i - 1]);
+            } else if (!agent->hasDestination) remaining = 1e30f;
+            NavHit h;
+            bool onMesh = nav.SamplePosition(agent->gameObject->transform->Position() - Vec3{0, agent->baseOffset, 0}, agent->height * 0.5f, -1, h);
+            Vec3 steer = agent->corner < (int)agent->corners.size() ? agent->corners[agent->corner] : agent->nextPosition;
+            std::snprintf(b, sizeof(b), "%d %g %d %d %g %g %g %d %d %g %g %g %g %g %g %g %g %g",
+                          agent->hasDestination && !agent->corners.empty(), remaining, agent->isStopped, (int)agent->pathStatus, agent->velocity.x,
+                          agent->velocity.y, agent->velocity.z, agent->onLink, onMesh, agent->destination.x, agent->destination.y, agent->destination.z,
+                          agent->nextPosition.x, agent->nextPosition.y, agent->nextPosition.z, steer.x, steer.y, steer.z);
+            return str(b);
+        }
+        if (s == "nav.agentPath") {
+            if (!agent) return 0;
+            std::string out = std::to_string((int)agent->pathStatus);
+            for (auto& c : agent->corners) { std::snprintf(b, sizeof(b), ";%g %g %g", c.x, c.y, c.z); out += b; }
+            return large(out);
+        }
+        if (s == "nav.setStopped") { if (agent) agent->isStopped = v == "1"; return num(1); }
+        if (s == "nav.resetPath") {
+            if (agent) { agent->hasDestination = false; agent->corners.clear(); agent->linkAt.clear(); agent->pathStatus = NavPathStatus::Invalid; }
+            return num(1);
+        }
+        if (s == "nav.completeLink") {
+            if (agent && agent->onLink) {
+                agent->onLink = false;
+                agent->corner = std::min(agent->corner + 1, (int)agent->corners.size() - 1);
+                agent->gameObject->transform->SetPosition(agent->linkEnd + Vec3{0, agent->baseOffset, 0});
+            }
+            return num(1);
+        }
+        if (s == "nav.warp") {
+            float p[3];
+            if (!agent || !vec(v, 3, p)) return num(0);
+            nav.Warp(*agent, {p[0], p[1], p[2]});
+            return num(1);
+        }
+        if (s == "nav.move") {
+            float p[3];
+            if (!agent || !vec(v, 3, p)) return num(0);
+            Transform* t = agent->gameObject->transform;
+            Vec3 to = t->Position() + Vec3{p[0], p[1], p[2]};
+            NavHit h;
+            if (nav.Raycast(t->Position() - Vec3{0, agent->baseOffset, 0}, to - Vec3{0, agent->baseOffset, 0}, agent->areaMask, h)) to = h.position + Vec3{0, agent->baseOffset, 0};
+            t->SetPosition(to);
+            return num(1);
+        }
+        if (s == "nav.calculatePath") {
+            float p[6];
+            if (!vec(k, 6, p)) return 0;
+            NavPath path;
+            bool ok = nav.CalculatePath({p[0], p[1], p[2]}, {p[3], p[4], p[5]}, v.empty() ? -1 : std::atoi(v.c_str()), path, e.Settings());
+            std::string out = std::to_string(ok ? (int)path.status : (int)NavPathStatus::Invalid);
+            for (auto& c : path.corners) { std::snprintf(b, sizeof(b), ";%g %g %g", c.x, c.y, c.z); out += b; }
+            return large(out);
+        }
+        if (s == "nav.samplePosition" || s == "nav.raycast") {
+            float p[6];
+            NavHit h;
+            bool r;
+            if (s == "nav.samplePosition") {
+                if (!vec(k, 4, p)) return 0;
+                r = nav.SamplePosition({p[0], p[1], p[2]}, p[3], v.empty() ? -1 : std::atoi(v.c_str()), h);
+            } else {
+                if (!vec(k, 6, p)) return 0;
+                r = nav.Raycast({p[0], p[1], p[2]}, {p[3], p[4], p[5]}, v.empty() ? -1 : std::atoi(v.c_str()), h);
+            }
+            std::snprintf(b, sizeof(b), "%d %g %g %g %g %d", r, h.position.x, h.position.y, h.position.z, h.distance, h.area);
+            return str(b);
+        }
+        if (s == "nav.getAreaCost") return num(nav.AreaCost(std::atoi(k.c_str()), e.Settings()));
+        if (s == "nav.setAreaCost") { nav.SetAreaCost(std::atoi(k.c_str()), (float)std::atof(v.c_str())); return num(1); }
+        if (s == "nav.areaFromName") return num((float)e.Settings().NavAreaFromName(k));
+        if (s == "nav.build" || s == "nav.removeData") {
+            auto* surface = dynamic_cast<NavMeshSurface*>(Comp((uint32_t)std::strtoul(k.c_str(), nullptr, 10)));
+            if (!surface) return num(0);
+            if (s == "nav.build") {
+                std::string report;
+                surface->data = NavigationSystem::Bake(S(), *surface, &report);
+                Log::Info("NavMeshSurface '{}': {}", surface->gameObject->name, report);
+            } else {
+                surface->data.reset();
+                surface->navMeshData.clear();
+            }
+            if (e.State() != PlayState::Edit) nav.Attach(S());
+            return num(surface->data ? 1.0f : 0.0f);
+        }
+        return 0;
     }
     if (s == "input.touchSupported") return num(Input::TouchSupported() ? 1.0f : 0.0f);
     if (s == "app.dataPath") return str(Narrow(e.ProjectRoot().wstring()) + "/Assets");

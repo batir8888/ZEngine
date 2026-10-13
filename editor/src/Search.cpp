@@ -42,7 +42,7 @@ int FuzzyScore(const std::string& text, const std::string& pattern) {
     return score - (int)t.size() / 8;
 }
 
-const char* kSettingsSections[] = {"Player", "Audio", "Editor", "Tags", "Sorting Layers", "Script Execution Order", "Physics & Time",
+const char* kSettingsSections[] = {"Player", "Audio", "Editor", "Tags", "Sorting Layers", "Navigation Areas", "Script Execution Order", "Physics & Time",
                                    "Layers & Collision Matrix"};
 
 }  // namespace

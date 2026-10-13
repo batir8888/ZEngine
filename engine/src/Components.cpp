@@ -1,3 +1,4 @@
+#include "prism/Navigation.h"
 #include "prism/Engine.h"
 #include "prism/Components.h"
 
@@ -681,6 +682,7 @@ void RegisterBuiltinComponents() {
     if (done) return;
     done = true;
     ComponentRegistry::Register<Transform>("Transform", false);
+    RegisterNavigationComponents();
     ComponentRegistry::Register<Camera>("Camera");
     ComponentRegistry::Register<Light>("Light");
     ComponentRegistry::Register<PostProcess>("PostProcess");

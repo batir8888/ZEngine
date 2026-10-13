@@ -139,6 +139,28 @@ namespace PrismEngine.Interop
             }
         }
 
+        internal static Vector3 GetVec3(uint comp, string name)
+        {
+            float* v = stackalloc float[3];
+            v[0] = v[1] = v[2] = 0f;
+            fixed (byte* n = Id(name)) Api.PropGetVec3(comp, n, v);
+            return new Vector3(v[0], v[1], v[2]);
+        }
+        internal static void SetVec3(uint comp, string name, Vector3 value)
+        {
+            float* v = stackalloc float[3] { value.x, value.y, value.z };
+            fixed (byte* n = Id(name)) Api.PropSetVec3(comp, n, v);
+        }
+        // Number result of a service taking two string arguments (`fallback` when the service is unknown).
+        internal static float ServiceValue(string service, string a1, string a2, float fallback = 0f)
+        {
+            float r = fallback;
+            fixed (byte* s = Utf8(service))
+            fixed (byte* x = Utf8(a1))
+            fixed (byte* y = Utf8(a2)) Api.EngineCall(s, x, y, 0f, &r, null, 0);
+            return r;
+        }
+
         internal static Vector2 GetVec2(uint comp, string name)
         {
             float* v = stackalloc float[3];

@@ -782,6 +782,65 @@ public class WebProbe : MonoBehaviour
         std::printf("http client: verified\n");
     }
 
+    // ---- navigation from scripts (FR-WLD-04): runtime build, agents, queries -------------------------------
+    {
+        WriteTextFile(root / "Assets" / "Scripts" / "NavProbe.cs", R"(using PrismEngine;
+using PrismEngine.AI;
+
+public class NavProbe : MonoBehaviour
+{
+    NavMeshAgent agent;
+    int frame;
+    void Start()
+    {
+        var ground = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        ground.transform.position = new Vector3(0, -0.5f, 0);
+        ground.transform.localScale = new Vector3(20, 1, 20);
+        var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        wall.transform.position = new Vector3(0, 1, 0);
+        wall.transform.localScale = new Vector3(0.5f, 2, 12);
+        var surface = gameObject.AddComponent<NavMeshSurface>();
+        new GameObject("Built:" + surface.BuildNavMesh());
+        var path = new NavMeshPath();
+        bool ok = NavMesh.CalculatePath(new Vector3(-5, 0, 0), new Vector3(5, 0, 0), NavMesh.AllAreas, path);
+        new GameObject("Path:" + ok + ":" + path.status + ":" + (path.corners.Length >= 3));
+        NavMeshHit hit;
+        new GameObject("Sample:" + NavMesh.SamplePosition(new Vector3(0, 0, 0), out hit, 2f, NavMesh.AllAreas) + ":" + (hit.distance > 0.5f));
+        new GameObject("Ray:" + NavMesh.Raycast(new Vector3(-5, 0, 0), new Vector3(5, 0, 0), out hit, NavMesh.AllAreas));
+        new GameObject("Area:" + NavMesh.GetAreaFromName("Jump"));
+        var a = new GameObject("Walker");
+        a.transform.position = new Vector3(-5, 0, 0);
+        agent = a.AddComponent<NavMeshAgent>();
+        agent.speed = 6;
+        agent.acceleration = 30;
+        new GameObject("Dest:" + agent.SetDestination(new Vector3(5, 0, 0)) + ":" + agent.hasPath);
+    }
+    void Update()
+    {
+        frame++;
+        if (frame == 200)
+            new GameObject("Arrived:" + (agent.remainingDistance < 0.3f) + ":" + (Vector3.Distance(agent.transform.position, new Vector3(5, 0, 0)) < 0.4f) +
+                           ":" + agent.isOnNavMesh + ":" + agent.pathStatus);
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        Scene& s = engine.GetScene();
+        GameObject* host = s.Create("NavHost");
+        static_cast<ScriptComponent*>(host->AddComponent("Script"))->scriptType = "NavProbe";
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 210; ++i) engine.Tick(1.0f / 30.0f);
+        CHECK(s.FindByName("Built:True") != nullptr);
+        CHECK(s.FindByName("Path:True:PathComplete:True") != nullptr);
+        CHECK(s.FindByName("Sample:True:True") != nullptr);
+        CHECK(s.FindByName("Ray:True") != nullptr);
+        CHECK(s.FindByName("Area:2") != nullptr);
+        CHECK(s.FindByName("Dest:True:True") != nullptr);
+        CHECK(s.FindByName("Arrived:True:True:True:PathComplete") != nullptr);
+        engine.ExitPlay();
+        std::printf("navigation scripting: verified\n");
+    }
+
     // ---- touch and pen (FR-INP-02) --------------------------------------------------------------------------
     {
         WriteTextFile(root / "Assets" / "Scripts" / "TouchProbe.cs", R"(using PrismEngine;
