@@ -38,6 +38,7 @@ ImU32 AssetColor(AssetType t) {
         case AssetType::Script: return IM_COL32(110, 150, 235, 255);
         case AssetType::AssemblyDefinition: return IM_COL32(160, 130, 230, 255);
         case AssetType::AudioMixer: return IM_COL32(230, 170, 90, 255);
+        case AssetType::InputActions: return IM_COL32(120, 200, 160, 255);
         case AssetType::Shader: return IM_COL32(210, 190, 90, 255);
         case AssetType::Animation: return IM_COL32(240, 150, 80, 255);
         case AssetType::Controller: return IM_COL32(120, 210, 150, 255);
@@ -64,6 +65,7 @@ const char* AssetGlyph(AssetType t) {
         case AssetType::Model: return "3D";
         case AssetType::AssemblyDefinition: return "Asm";
         case AssetType::AudioMixer: return "Mix";
+        case AssetType::InputActions: return "In";
         default: return "?";
     }
 }
@@ -1318,6 +1320,9 @@ void EditorApp::DrawAssetInspector() {
         case AssetType::AudioMixer:
             DrawAudioMixerInspector(rec->path);
             break;
+        case AssetType::InputActions:
+            DrawInputActionsInspector(rec->path);
+            break;
         case AssetType::Audio:
             DrawAudioClipInspector(rec->path);
             break;
@@ -1401,6 +1406,7 @@ void EditorApp::DrawProject() {
         if (ImGui::MenuItem("C# Script")) { std::string p = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selectedAsset_ = p; selected_ = 0; }
         DrawScriptTemplateMenu();
         if (ImGui::MenuItem("Material")) { std::string p = db.CreateMaterialAsset(currentFolder_, "New Material"); selectedAsset_ = p; selected_ = 0; }
+        if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
         if (ImGui::MenuItem("Audio Mixer")) {
             std::string p = db.CreateMixerAsset(currentFolder_, "New Mixer");
             selectedAsset_ = p;

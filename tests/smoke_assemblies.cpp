@@ -367,6 +367,89 @@ public static class Trace {
     scene.Clear();
     engine.EditorUpdate(1.0f / 60.0f);   // the vanished component's instance is cleaned up
 
+    // ---- input actions (FR-INP-01) --------------------------------------------------------------------
+    WriteTextFile(assets / "Input" / "Player.inputactions", R"J({
+  "name": "Player",
+  "maps": [ { "name": "Player",
+    "actions": [ { "name": "Move", "type": "Value", "expectedControlType": "Vector2" },
+                 { "name": "Jump", "type": "Button" },
+                 { "name": "Charge", "type": "Button", "interactions": "hold(duration=0.1)" },
+                 { "name": "Fire", "type": "Button" } ],
+    "bindings": [
+      { "action": "Move", "path": "2DVector", "isComposite": true },
+      { "action": "Move", "name": "up", "path": "<Keyboard>/w", "isPartOfComposite": true, "groups": "Keyboard" },
+      { "action": "Move", "name": "down", "path": "<Keyboard>/s", "isPartOfComposite": true, "groups": "Keyboard" },
+      { "action": "Move", "name": "left", "path": "<Keyboard>/a", "isPartOfComposite": true, "groups": "Keyboard" },
+      { "action": "Move", "name": "right", "path": "<Keyboard>/d", "isPartOfComposite": true, "groups": "Keyboard" },
+      { "action": "Move", "path": "<Gamepad>/leftStick", "processors": "stickDeadzone", "groups": "Gamepad" },
+      { "action": "Jump", "path": "<Keyboard>/space", "groups": "Keyboard" },
+      { "action": "Jump", "path": "<Gamepad>/buttonSouth", "groups": "Gamepad" },
+      { "action": "Charge", "path": "<Keyboard>/e", "groups": "Keyboard" },
+      { "action": "Fire", "path": "<Mouse>/leftButton", "groups": "Keyboard" } ] } ],
+  "controlSchemes": [ { "name": "Keyboard", "devices": ["Keyboard", "Mouse"] }, { "name": "Gamepad", "devices": ["Gamepad"] } ]
+})J");
+    WriteTextFile(assets / "Scripts" / "InputProbe.cs", R"(using PrismEngine;
+using PrismEngine.InputSystem;
+public class InputProbe : MonoBehaviour {
+    public float moveX, moveY, deadMove = -1;
+    public int jumps, cancels, holds, frame, pressedFrames;
+    public bool rebound, maskBlocked;
+    public string overrides = "";
+    InputActionAsset asset;
+    InputAction move, jump, charge, fire;
+    void Awake() {
+        asset = InputActionAsset.Load("Assets/Input/Player.inputactions");
+        move = asset.FindAction("Player/Move");
+        jump = asset["Jump"];
+        charge = asset["Player/Charge"];
+        fire = asset["Fire"];
+        jump.performed += c => jumps++;
+        jump.canceled += c => cancels++;
+        charge.performed += c => holds++;
+        asset.Enable();
+    }
+    void Update() {
+        frame++;
+        if (jump.WasPressedThisFrame()) pressedFrames++;
+        switch (frame) {
+            case 1: InputSystem.SetSimulatedValue("<Keyboard>/d", 1); InputSystem.SetSimulatedValue("<Keyboard>/w", 1); break;
+            case 2: { var v = move.ReadValue<Vector2>(); moveX = v.x; moveY = v.y; }
+                    InputSystem.ClearSimulatedValues(); InputSystem.SetSimulatedValue("<Keyboard>/space", 1); break;
+            case 3: InputSystem.ClearSimulatedValues(); break;
+            case 4: InputSystem.SetSimulatedValue("<Gamepad>/leftStick", new Vector2(0.05f, 0)); InputSystem.SetSimulatedValue("<Keyboard>/e", 1); break;
+            case 5: deadMove = move.ReadValue<Vector2>().magnitude; break;
+            case 20: InputSystem.ClearSimulatedValues(); asset.bindingMask = "Gamepad"; InputSystem.SetSimulatedValue("<Keyboard>/space", 1); break;
+            case 22: maskBlocked = jumps == 1; InputSystem.ClearSimulatedValues(); InputSystem.SetSimulatedValue("<Gamepad>/buttonSouth", 1); break;
+            case 24: InputSystem.ClearSimulatedValues(); asset.bindingMask = null;
+                     fire.PerformInteractiveRebinding(0).OnComplete(_ => rebound = true).Start(); break;
+            case 25: InputSystem.SetSimulatedValue("<Keyboard>/k", 1); break;
+            case 27: overrides = asset.SaveBindingOverridesAsJson(); InputSystem.ClearSimulatedValues(); break;
+        }
+    }
+}
+)");
+    CHECK(engine.RebuildScripts());
+    {
+        scene.Clear();
+        GameObject* ig = scene.Create("InputProbe");
+        auto* isc = static_cast<ScriptComponent*>(ig->AddComponent("Script"));
+        isc->scriptType = "InputProbe";
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 30; ++i) engine.Tick(1.0f / 60.0f);
+        isc = nullptr;
+        for (auto& c : scene.FindByName("InputProbe")->Components()) if (auto* s = dynamic_cast<ScriptComponent*>(c.get())) isc = s;
+        Json r = engine.Scripts().LiveFields(*isc);
+        std::printf("input: %s\n", r.dump().c_str());
+        CHECK(std::fabs(r.value("moveX", 0.0f) - 0.7071f) < 0.01f && std::fabs(r.value("moveY", 0.0f) - 0.7071f) < 0.01f);   // normalized 2D composite
+        CHECK(r.value("deadMove", -1.0f) == 0.0f);                       // stick deadzone
+        CHECK(r.value("jumps", 0) == 2 && r.value("cancels", 0) == 2);   // keyboard, then the gamepad under the mask
+        CHECK(r.value("pressedFrames", 0) == 2);
+        CHECK(r.value("holds", 0) == 1);                                 // hold(duration=0.1) fires once
+        CHECK(r.value("maskBlocked", false));                            // keyboard ignored with the Gamepad scheme
+        CHECK(r.value("rebound", false) && r.value("overrides", std::string()).find("<Keyboard>/k") != std::string::npos);
+        engine.ExitPlay();
+    }
+
     // ---- script templates (FR-SCR-08): every built-in template compiles; project templates are picked up -------
     WriteTextFile(assets / "ScriptTemplates" / "80-Health Component-NewHealth.cs.txt",
                   "using PrismEngine;\n#NOTRIM#\npublic class #SCRIPTNAME# : MonoBehaviour { public int hp = 100; }\n");

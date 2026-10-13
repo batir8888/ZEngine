@@ -427,6 +427,7 @@ void Engine::ExitPlay() {
     if (state_ == PlayState::Edit) return;
     if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
+    if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "inputReset"}}));
     audio_.EndPlay();
     animation_.EndPlay();
     physics_.Shutdown();
@@ -504,6 +505,7 @@ void Engine::Tick(float realDt) {
     if (steps == 8) fixedAccumulator_ = 0;
     if (scripts_.Ready()) {
         PRISM_PROFILE("Scripts.Update");
+        scripts_.Call(Json::object({{"cmd", "inputUpdate"}}));   // input actions: events fire before Update
         scripts_.Update(scene_);
     }
     {

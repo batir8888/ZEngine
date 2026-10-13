@@ -104,6 +104,12 @@ namespace PrismEngine
                     if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.intParameter);
                     return n > 0 ? "{\"ok\":true}" : "{\"ok\":false}";
                 }
+                case "inputUpdate":
+                    InputSystem.InputSystem.Update();
+                    return "{}";
+                case "inputReset":
+                    InputSystem.InputSystem.Reset();
+                    return "{}";
                 case "lifecycle":
                     Invoke(root.GetProperty("event").GetString() ?? "");
                     return "{\"ok\":true}";
