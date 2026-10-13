@@ -170,6 +170,20 @@ public:
     void Brush(float x, float z, float radius, float amount, int mode, float target = 0);
 };
 
+// Plays a Timeline asset (FR-ANM-05); the timeline itself runs in the scripting layer (PrismEngine.Timeline).
+class PlayableDirector final : public Component {
+public:
+    const char* TypeName() const override { return "PlayableDirector"; }
+    void Describe(IArchive& ar) override;
+    void RemapObjectRefs(const std::function<ObjectId(ObjectId)>& map) override;
+    std::string timeline;          // .timeline asset reference
+    bool playOnAwake = true;
+    int wrapMode = 0;              // 0 hold, 1 loop, 2 none
+    float initialTime = 0;
+    int updateMode = 0;            // 0 game time, 1 unscaled game time, 2 manual
+    Json bindings = Json::object();   // track id -> {"$ref": GameObject id}
+};
+
 // Wind for particles (and anything that asks WindAt): directional (along the object's forward axis, everywhere)
 // or spherical (blowing outwards inside `radius`, fading towards the edge), with turbulence and pulses.
 class WindZone final : public Component {

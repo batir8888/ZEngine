@@ -70,6 +70,7 @@ namespace PrismEngine
             if (t == typeof(AI.NavMeshObstacle)) return "NavMeshObstacle";
             if (t == typeof(AI.NavMeshSurface)) return "NavMeshSurface";
             if (t == typeof(AI.OffMeshLink)) return "OffMeshLink";
+            if (t == typeof(Timeline.PlayableDirector)) return "PlayableDirector";
             return null;
         }
 
@@ -110,6 +111,7 @@ namespace PrismEngine
                 "NavMeshObstacle" => new AI.NavMeshObstacle(),
                 "NavMeshSurface" => new AI.NavMeshSurface(),
                 "OffMeshLink" => new AI.OffMeshLink(),
+                "PlayableDirector" => new Timeline.PlayableDirector(),
                 "Script" => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go),
                 _ => null
             };

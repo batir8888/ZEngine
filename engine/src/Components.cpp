@@ -341,6 +341,25 @@ void SpriteRenderer::Describe(IArchive& ar) {
     ar.Bool(P("pointFilter"), pointFilter);
 }
 
+void PlayableDirector::Describe(IArchive& ar) {
+    static const char* kWrap[] = {"Hold", "Loop", "None"};
+    static const char* kUpdate[] = {"Game Time", "Unscaled Game Time", "Manual"};
+    ar.AssetRef(PAsset("timeline", "Timeline"), timeline);
+    ar.Bool(P("playOnAwake"), playOnAwake);
+    ar.Choice(P("wrapMode"), wrapMode, kWrap, 3);
+    ar.Float(P("initialTime"), initialTime);
+    ar.Choice(P("updateMode"), updateMode, kUpdate, 3);
+    PropInfo b = P("bindings");
+    b.hidden = true;
+    ar.Raw(b, bindings);
+    if (ar.Reading() && !bindings.is_object()) bindings = Json::object();
+}
+
+void PlayableDirector::RemapObjectRefs(const std::function<ObjectId(ObjectId)>& map) {
+    for (auto& [k, v] : bindings.items())
+        if (v.is_object() && v.contains("$ref") && v["$ref"].is_number_integer()) v["$ref"] = map(v["$ref"].get<ObjectId>());
+}
+
 void WindZone::Describe(IArchive& ar) {
     static const char* kModes[] = {"Directional", "Spherical"};
     ar.Choice(P("mode"), mode, kModes, 2);
@@ -698,6 +717,7 @@ void RegisterBuiltinComponents() {
     ComponentRegistry::Register<SpriteRenderer>("SpriteRenderer");
     ComponentRegistry::Register<SortingGroup>("SortingGroup");
     ComponentRegistry::Register<WindZone>("WindZone");
+    ComponentRegistry::Register<PlayableDirector>("PlayableDirector");
     ComponentRegistry::Register<ParticleSystem>("ParticleSystem");
     ComponentRegistry::Register<MeshCollider>("MeshCollider");
     ComponentRegistry::Register<CharacterController>("CharacterController");
