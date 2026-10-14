@@ -822,26 +822,7 @@ void EditorApp::DrawShaderGraphWindow() {
     }
 
     if (!uitk) {
-        // Previews.
-        float ps = std::min(rightW - 20, 240.0f);
-        ImGui::SeparatorText("Main Preview");
-        RenderGraphPreview(false, graph_.mainRT, (int)ps);
-        ImVec2 at = ImGui::GetCursorScreenPos();
-        ImGui::Image((ImTextureID)(intptr_t)graph_.mainRT->srv.Get(), ImVec2(ps, ps));
-        ImGui::SetCursorScreenPos(at);
-        ImGui::InvisibleButton("##orbit", ImVec2(ps, ps));
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-            graph_.yaw += io.MouseDelta.x * 0.5f;
-            graph_.pitch = std::clamp(graph_.pitch + io.MouseDelta.y * 0.5f, -80.0f, 80.0f);
-        }
-        if (graph_.previewNode >= 0 && g.Find(graph_.previewNode)) {
-            ImGui::SeparatorText(("Node Preview: " + NodeTitle(g, *g.Find(graph_.previewNode))).c_str());
-            float s2 = ps * 0.6f;
-            RenderGraphPreview(true, graph_.nodeRT, (int)s2);
-            ImGui::Image((ImTextureID)(intptr_t)graph_.nodeRT->srv.Get(), ImVec2(s2, s2));
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Close##np")) graph_.previewNode = -1;
-        }
+        DrawShaderGraphPreviews();
         std::string rerr = renderer_.ShaderError(graph_.path + "#main");
         if (!graph_.errors.empty() || !rerr.empty()) {
             ImGui::SeparatorText("Errors");
@@ -1259,25 +1240,28 @@ void EditorApp::BuildShaderCodeUI(UITKForm& f) {
 // The main and node previews of the side panel (render targets; drag the main preview to orbit).
 void EditorApp::DrawShaderGraphPreviews() {
     ShaderGraph& g = graph_.graph;
-    ImGuiIO& io = ImGui::GetIO();
     float ps = std::min(ImGui::GetContentRegionAvail().x - 8, 240.0f);
     if (ps < 16) return;
     ImGui::SeparatorText("Main Preview");
     RenderGraphPreview(false, graph_.mainRT, (int)ps);
-    ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::Image((ImTextureID)(intptr_t)graph_.mainRT->srv.Get(), ImVec2(ps, ps));
-    ImGui::SetCursorScreenPos(at);
-    ImGui::InvisibleButton("##orbit", ImVec2(ps, ps));
-    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-        graph_.yaw += io.MouseDelta.x * 0.5f;
-        graph_.pitch = std::clamp(graph_.pitch + io.MouseDelta.y * 0.5f, -80.0f, 80.0f);
-    }
+    // The previews are UI Toolkit canvases (drag the main preview to orbit).
+    static UITKCanvas* mainPreview = new UITKCanvas("Shader Graph Main Preview");
+    mainPreview->Draw(renderer_, "##orbit", ImVec2(ps, ps), [this](UITKCanvas& c) {
+        c.AddImage(graph_.mainRT->srv.Get(), c.Origin(), c.Max());
+        if (c.hovered || c.Down(0)) c.SetCursor(uitk::Cursor::Move);
+        if (c.Dragging(0, 1)) {
+            graph_.yaw += c.mouseDelta.x * 0.5f;
+            graph_.pitch = std::clamp(graph_.pitch + c.mouseDelta.y * 0.5f, -80.0f, 80.0f);
+        }
+    });
     if (graph_.previewNode >= 0 && g.Find(graph_.previewNode)) {
         ImGui::SeparatorText(("Node Preview: " + NodeTitle(g, *g.Find(graph_.previewNode))).c_str());
         float s2 = ps * 0.6f;
         RenderGraphPreview(true, graph_.nodeRT, (int)s2);
-        ImGui::Image((ImTextureID)(intptr_t)graph_.nodeRT->srv.Get(), ImVec2(s2, s2));
-        ImGui::SameLine();
+        static UITKCanvas* nodePreview = new UITKCanvas("Shader Graph Node Preview");
+        ImVec2 at = ImGui::GetCursorScreenPos();
+        nodePreview->Draw(renderer_, "##nodepreview", ImVec2(s2, s2), [this](UITKCanvas& c) { c.AddImage(graph_.nodeRT->srv.Get(), c.Origin(), c.Max()); });
+        ImGui::SetCursorScreenPos(ImVec2(at.x + s2 + ImGui::GetStyle().ItemSpacing.x, at.y));
         if (ImGui::SmallButton("Close##np")) graph_.previewNode = -1;
     }
 }
