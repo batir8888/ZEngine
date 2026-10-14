@@ -11,6 +11,7 @@ void EditorApp::DrawLighting() {
         ImGui::End();
         return;
     }
+    if (ToolkitWindow("Lighting", [this](UITKForm& f) { BuildLightingUI(f); })) { ImGui::End(); return; }
     Scene& scene = Engine::Get().GetScene();
     SceneSettings& s = scene.settings;
     bool changed = false;

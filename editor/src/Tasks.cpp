@@ -120,6 +120,7 @@ void EditorApp::DrawStatusBar() {
 void EditorApp::DrawBackgroundTasks() {
     ImGui::SetNextWindowSize(ImVec2(520, 260), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Background Tasks", &showTasks_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Background Tasks", [this](UITKForm& f) { BuildBackgroundTasksUI(f); })) { ImGui::End(); return; }
     if (tasks_.empty()) ImGui::TextDisabled("No background tasks.");
     static const char* statusNames[] = {"Running", "Succeeded", "Failed", "Canceled", "Paused"};
     for (auto& t : tasks_) {
