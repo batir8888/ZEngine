@@ -407,12 +407,15 @@ void EditorApp::DrawTilePaletteWindow() {
                     tiles_.sliceCols = tex->width % 32 == 0 ? std::max(1, tex->width / 32) : 1;
                     tiles_.sliceRows = tex->height % 32 == 0 ? std::max(1, tex->height / 32) : 1;
                 }
-                ImGui::OpenPopup("Slice Sprite Sheet");
+                if (uitk) tiles_.sliceOpen = true;
+                else ImGui::OpenPopup("Slice Sprite Sheet");
             }
         }
         ImGui::EndDragDropTarget();
     }
-    if (ImGui::BeginPopupModal("Slice Sprite Sheet", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (uitk && tiles_.sliceOpen)
+        ToolkitModal("Slice Sprite Sheet", ImVec2(460, 0), [this](UITKForm& f) { BuildSliceSheetUI(f); }, [this] { return tiles_.sliceOpen; });
+    if (!uitk && ImGui::BeginPopupModal("Slice Sprite Sheet", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted(tiles_.slicePath.c_str());
         ImGui::InputInt("Columns", &tiles_.sliceCols);
         ImGui::InputInt("Rows", &tiles_.sliceRows);

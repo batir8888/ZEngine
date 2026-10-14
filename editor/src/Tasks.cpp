@@ -53,25 +53,38 @@ void EditorApp::UpdateBackgroundTasks() {
     }
 }
 
+// The last console message shown in the status bar (first line).
+void EditorApp::UpdateLastLog() {
+    if (Log::Version() == statusLogVersion_) return;
+    statusLogVersion_ = Log::Version();
+    auto all = Log::Snapshot();
+    if (!all.empty()) {
+        lastLog_ = all.back().message;
+        size_t nl = lastLog_.find('\n');
+        if (nl != std::string::npos) lastLog_ = lastLog_.substr(0, nl);
+        lastLogLevel_ = (int)all.back().level;
+    } else {
+        lastLog_.clear();
+    }
+}
+
 void EditorApp::DrawStatusBar() {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     const float h = ImGui::GetFrameHeight();
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
+    UpdateLastLog();
+    if (uitkWindowsEnabled_) {
+        // A UI Toolkit strip in the viewport side bar (which keeps the space reserved for it).
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        bool open = ImGui::BeginViewportSideBar("##StatusBar", vp, ImGuiDir_Down, h, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PopStyleVar();
+        if (open) ToolkitWindow("Status Bar", [this](UITKForm& f) { BuildStatusBarUI(f); });
+        ImGui::End();
+        return;
+    }
     if (!ImGui::BeginViewportSideBar("##StatusBar", vp, ImGuiDir_Down, h, flags)) { ImGui::End(); return; }
     if (ImGui::BeginMenuBar()) {
         // Last console message (click: open the Console).
-        if (Log::Version() != statusLogVersion_) {
-            statusLogVersion_ = Log::Version();
-            auto all = Log::Snapshot();
-            if (!all.empty()) {
-                lastLog_ = all.back().message;
-                size_t nl = lastLog_.find('\n');
-                if (nl != std::string::npos) lastLog_ = lastLog_.substr(0, nl);
-                lastLogLevel_ = (int)all.back().level;
-            } else {
-                lastLog_.clear();
-            }
-        }
         ImVec4 col = lastLogLevel_ >= 2 ? ImVec4(1, 0.45f, 0.4f, 1) : lastLogLevel_ == 1 ? ImVec4(1, 0.8f, 0.35f, 1) : ImVec4(0.75f, 0.75f, 0.8f, 1);
         float tasksW = 0;
         int running = 0;
