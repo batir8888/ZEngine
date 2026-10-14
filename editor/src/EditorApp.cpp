@@ -571,9 +571,15 @@ void EditorApp::MainLoop() {
 // last fraction of a millisecond is spun, so the cap holds without the 15 ms granularity of Sleep.
 void EditorApp::LimitFrameRate() {
     int fps = prefs_.frameLimit;
-    if (fps <= 0 || automation_) return;
     using clock = std::chrono::steady_clock;
-    auto target = lastFrame_ + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
+    if (fps <= 0 || automation_) { frameDeadline_ = {}; return; }
+    // Frame slots sit on a fixed grid, so the time spent outside this function does not stretch the period; after
+    // a long frame (or a change of the limit) the grid restarts from now.
+    auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
+    auto now0 = clock::now();
+    if (frameDeadline_ == clock::time_point{} || now0 - frameDeadline_ > period * 2) frameDeadline_ = now0;
+    frameDeadline_ += period;
+    auto target = frameDeadline_;
     static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     for (;;) {
         auto left = target - clock::now();

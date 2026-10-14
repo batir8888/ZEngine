@@ -878,6 +878,17 @@ bool Renderer::Init(HWND hwnd, int width, int height) {
             sd.BufferCount = 2;
             sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             sd.Scaling = DXGI_SCALING_STRETCH;
+            // Without the tearing flag a windowed flip-model swap chain cannot present faster than the monitor
+            // refresh even with sync interval 0 (the desktop compositor paces it).
+            {
+                ComPtr<IDXGIFactory5> factory5;
+                BOOL tearing = FALSE;
+                if (SUCCEEDED(factory.As(&factory5)) &&
+                    SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))) && tearing) {
+                    sd.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                    allowTearing_ = true;
+                }
+            }
             if (FAILED(factory->CreateSwapChainForHwnd(device_.Get(), hwnd, &sd, nullptr, nullptr, &swapchain_))) {
                 Log::Error("Failed to create swap chain");
                 return false;
@@ -1210,7 +1221,8 @@ void Renderer::ResizeBackbuffer(int w, int h) {
     bbRtv_.Reset();
     bbTexture_.Reset();
     bbTarget_ = RenderTarget{};
-    if (SUCCEEDED(swapchain_->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0))) {
+    if (SUCCEEDED(swapchain_->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN,
+                                        allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0))) {
         bbWidth_ = w;
         bbHeight_ = h;
         CreateBackbufferViews();
@@ -1227,7 +1239,7 @@ void Renderer::BeginBackbuffer(const float rgba[4]) {
 }
 
 void Renderer::Present(bool vsync) {
-    if (swapchain_) swapchain_->Present(vsync ? 1 : 0, 0);
+    if (swapchain_) swapchain_->Present(vsync ? 1 : 0, !vsync && allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
 }
 
 // ------------------------------- targets -----------------------------------
