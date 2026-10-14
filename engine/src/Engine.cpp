@@ -570,6 +570,8 @@ bool Engine::EnterPlay() {
     playSnapshot_ = SceneSerializer::Save(scene_);
     snapshotScenePath_ = scene_.path;
     time = 0;
+    unscaledTime = 0;
+    fixedTime = 0;
     deltaTime = 0;
     frameCount = 0;
     fixedAccumulator_ = 0;
@@ -643,6 +645,7 @@ void Engine::Tick(float realDt) {
         stepRequested_ = false;
     }
     if (!run) return;
+    unscaledTime += realDt;
 
     float dt = std::min(realDt, 0.1f) * timeScale;
     deltaTime = dt;
@@ -684,6 +687,7 @@ void Engine::Tick(float realDt) {
             if (scripts_.Ready() && !physicsEvents_.empty()) scripts_.DispatchPhysicsEvents(scene_, physicsEvents_);
         }
         fixedAccumulator_ -= fixedDeltaTime;
+        fixedTime += fixedDeltaTime;
         ++steps;
     }
     if (steps == 8) fixedAccumulator_ = 0;

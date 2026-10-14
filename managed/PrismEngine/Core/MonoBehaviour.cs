@@ -30,19 +30,67 @@ namespace PrismEngine
             foreach (Coroutine c in instance.Coroutines) c.Stopped = true;
         }
 
-        public void Invoke(string methodName, float time)
+        Dictionary<string, List<Coroutine>>? m_Invokes;
+
+        // Calls the method (no parameters, any visibility) after `time` seconds.
+        public void Invoke(string methodName, float time) => StartInvoke(methodName, time, 0f, false);
+
+        // Calls the method after `time` seconds and then every `repeatRate` seconds.
+        public void InvokeRepeating(string methodName, float time, float repeatRate) => StartInvoke(methodName, time, repeatRate, true);
+
+        void StartInvoke(string methodName, float time, float rate, bool repeat)
         {
             if (instance == null) return;
-            MonoBehaviour self = this;
-            StartCoroutine(InvokeRoutine(methodName, time));
+            Coroutine co = StartCoroutine(InvokeRoutine(methodName, time, rate, repeat));
+            m_Invokes ??= new Dictionary<string, List<Coroutine>>();
+            if (!m_Invokes.TryGetValue(methodName, out List<Coroutine>? list)) m_Invokes[methodName] = list = new List<Coroutine>();
+            list.RemoveAll(c => c.Finished || c.Stopped);
+            list.Add(co);
         }
 
-        IEnumerator InvokeRoutine(string methodName, float time)
+        IEnumerator InvokeRoutine(string methodName, float time, float rate, bool repeat)
         {
-            yield return new WaitForSeconds(time);
             var m = GetType().GetMethod(methodName, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
                                                     System.Reflection.BindingFlags.NonPublic);
-            m?.Invoke(this, null);
+            if (m == null)
+            {
+                Debug.LogError($"Failed to invoke '{methodName}' on {GetType().Name}: no such method");
+                yield break;
+            }
+            yield return new WaitForSeconds(time);
+            while (true)
+            {
+                try { m.Invoke(this, null); }
+                catch (Exception e) { Debug.ReportException(e); }
+                if (!repeat) yield break;
+                yield return new WaitForSeconds(rate);
+            }
+        }
+
+        public void CancelInvoke()
+        {
+            if (m_Invokes == null) return;
+            foreach (List<Coroutine> list in m_Invokes.Values)
+                foreach (Coroutine c in list) c.Stopped = true;
+            m_Invokes.Clear();
+        }
+
+        public void CancelInvoke(string methodName)
+        {
+            if (m_Invokes == null || !m_Invokes.TryGetValue(methodName, out List<Coroutine>? list)) return;
+            foreach (Coroutine c in list) c.Stopped = true;
+            m_Invokes.Remove(methodName);
+        }
+
+        public bool IsInvoking(string methodName)
+            => m_Invokes != null && m_Invokes.TryGetValue(methodName, out List<Coroutine>? list) && list.Exists(c => !c.Finished && !c.Stopped);
+
+        public bool IsInvoking()
+        {
+            if (m_Invokes == null) return false;
+            foreach (List<Coroutine> list in m_Invokes.Values)
+                if (list.Exists(c => !c.Finished && !c.Stopped)) return true;
+            return false;
         }
 
         public static void print(object? message) => Debug.Log(message);

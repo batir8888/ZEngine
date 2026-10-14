@@ -5,6 +5,8 @@ using PrismEngine.Interop;
 namespace PrismEngine
 {
     public enum Space { World = 0, Self = 1 }
+    public enum FindObjectsInactive { Exclude = 0, Include = 1 }
+    public enum FindObjectsSortMode { None = 0, InstanceID = 1 }
     public enum PrimitiveType { Cube = 0, Sphere = 1, Capsule = 2, Cylinder = 3, Plane = 4, Quad = 5 }
 
     // Base class for everything that lives in a scene. Mirrors the familiar "destroyed objects compare equal to null" rule.
@@ -62,6 +64,61 @@ namespace PrismEngine
             }
             return clone;
         }
+
+        // Instantiating a component clones its whole object and returns the matching component of the clone.
+        public static T? Instantiate<T>(T original) where T : Component => Instantiate(original, (Transform?)null);
+        public static T? Instantiate<T>(T original, Transform? parent) where T : Component
+        {
+            if (ReferenceEquals(original, null) || !original.Exists) return null;
+            GameObject? clone = Instantiate(original.gameObject, parent);
+            return clone?.GetComponent(original.GetType()) as T;
+        }
+        public static T? Instantiate<T>(T original, Vector3 position, Quaternion rotation, Transform? parent = null) where T : Component
+        {
+            T? clone = Instantiate(original, parent);
+            if (clone != null)
+            {
+                clone.transform.position = position;
+                clone.transform.rotation = rotation;
+            }
+            return clone;
+        }
+
+        static void Gather<T>(List<T> into, bool includeInactive) where T : Component
+        {
+            foreach (GameObject go in GameObject.All())
+            {
+                if (!includeInactive && !go.activeInHierarchy) continue;
+                into.AddRange(go.GetComponents<T>());
+            }
+        }
+
+        public static T[] FindObjectsByType<T>(FindObjectsSortMode sortMode) where T : Component
+            => FindObjectsByType<T>(FindObjectsInactive.Exclude, sortMode);
+
+        public static T[] FindObjectsByType<T>(FindObjectsInactive findObjectsInactive, FindObjectsSortMode sortMode) where T : Component
+        {
+            var list = new List<T>();
+            Gather(list, findObjectsInactive == FindObjectsInactive.Include);
+            if (sortMode == FindObjectsSortMode.InstanceID) list.Sort((a, b) => a.GetInstanceID().CompareTo(b.GetInstanceID()));
+            return list.ToArray();
+        }
+
+        public static T? FindFirstObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Component
+        {
+            var list = new List<T>();
+            Gather(list, findObjectsInactive == FindObjectsInactive.Include);
+            return list.Count > 0 ? list[0] : null;
+        }
+
+        public static T? FindAnyObjectByType<T>() where T : Component => FindFirstObjectByType<T>(FindObjectsInactive.Exclude);
+        public static T? FindAnyObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Component => FindFirstObjectByType<T>(findObjectsInactive);
+        public static T? FindObjectOfType<T>() where T : Component => FindFirstObjectByType<T>(FindObjectsInactive.Exclude);
+        public static T? FindObjectOfType<T>(bool includeInactive) where T : Component
+            => FindFirstObjectByType<T>(includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude);
+        public static T[] FindObjectsOfType<T>() where T : Component => FindObjectsByType<T>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        public static T[] FindObjectsOfType<T>(bool includeInactive) where T : Component
+            => FindObjectsByType<T>(includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude, FindObjectsSortMode.None);
 
         public static T? FindFirstObjectByType<T>() where T : Component
         {

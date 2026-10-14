@@ -659,14 +659,14 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 
 | Тип | Основное |
 |---|---|
-| `GameObject` | `name, tag, layer, activeSelf, activeInHierarchy, transform, SetActive, AddComponent<T>, GetComponent<T>, GetComponents/InChildren/InParent, Find, FindWithTag, CreatePrimitive` |
-| `Object` | `Destroy(obj[, delay]), Instantiate(go[, parent] / (go, pos, rot[, parent])), FindFirstObjectByType<T>, FindObjectsByType<T>` |
-| `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction` |
-| `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke` |
-| `Camera` | `main, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, backgroundColor, depth` |
+| `GameObject` | `name, tag, layer, activeSelf, activeInHierarchy, transform, SetActive, AddComponent<T>, GetComponent<T>, GetComponents/InChildren/InParent (includeInactive, в т. ч. по `Type`), SendMessage/BroadcastMessage/SendMessageUpwards, Find, FindWithTag, FindGameObjectsWithTag, CreatePrimitive` |
+| `Object` | `Destroy(obj[, delay]), Instantiate(go или компонент[, parent] / (…, pos, rot[, parent])), FindFirstObjectByType<T>, FindAnyObjectByType<T>, FindObjectsByType<T>(FindObjectsInactive, FindObjectsSortMode), FindObjectOfType<T>, FindObjectsOfType<T>` (неактивные объекты — только по запросу) |
+| `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find (в т. ч. путь `"a/b"`), IsChildOf, SetSiblingIndex/SetAsFirstSibling/SetAsLastSibling, DetachChildren, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction/Vector (+Inverse), Set/GetPositionAndRotation, localToWorldMatrix/worldToLocalMatrix, пакетные TransformPoints/Vectors/Directions (SIMD, Span)` |
+| `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke, InvokeRepeating, CancelInvoke, IsInvoking` |
+| `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, cullingMask, backgroundColor, depth`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
 | `Light` | `type, color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias` |
 | `MeshRenderer` | `color (tint), castShadows, receiveShadows, mesh, material` (ссылки на ассеты строкой) |
-| `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, AddForce, AddTorque` |
+| `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, position, rotation, MovePosition, MoveRotation, AddForce, AddTorque, AddRelativeForce/Torque, AddForceAtPosition, AddExplosionForce, GetPointVelocity` |
 | `BoxCollider / SphereCollider / CapsuleCollider / MeshCollider` | `isTrigger, friction, bounciness, size/radius/height, sharedMesh, convex` |
 | `CharacterController` | `Move(Vector3), SimpleMove, isGrounded, velocity, height, radius, slopeLimit, stepOffset, skinWidth` |
 | `FixedJoint / HingeJoint / SpringJoint` | `connectedBody, enableCollision`, шарнир: `useLimits, minAngle, maxAngle`, пружина: `frequency, damping, minDistance, maxDistance` |
@@ -675,9 +675,46 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `PrismEngine.UI.*` | `Canvas, RectTransform, Image, Text, Button (onClick), Toggle (onValueChanged), Slider (onValueChanged), EventSystem.isPointerOverGameObject` |
 | `AudioSource` | `clip, volume, pitch, loop, playOnAwake, spatialBlend, Play, Stop, isPlaying` |
 | `Input` | `GetKey/Down/Up, GetMouseButton/Down/Up, mousePosition, mouseScrollDelta, GetAxis/GetAxisRaw("Horizontal"/"Vertical"/"Mouse X"/"Mouse Y")` |
-| `Time` | `time, deltaTime, fixedDeltaTime, frameCount, timeScale` |
+| `Time` | `time, deltaTime, fixedDeltaTime, fixedTime, unscaledTime, unscaledDeltaTime, realtimeSinceStartup, frameCount, timeScale` |
 | `SceneManager` | `LoadScene(nameOrPath)` |
-| `Mathf, Vector2/3/4, Quaternion, Color, Random, Debug, Application, Screen` | как в привычных движках |
+| `Mathf, Vector2/3/4, Quaternion, Matrix4x4, Color, Plane, Bounds, Rect, Ray, LayerMask, Pose, Random, Debug, Application, Screen` | как в привычных движках; см. раздел «Математика» |
+
+## Математика (SIMD) и выбор объектов мышью
+
+Типы `Vector2/3/4`, `Quaternion`, `Matrix4x4` и `Color` совместимы по членам с привычными движками. Внутри они
+считаются на упакованных SIMD-регистрах (`System.Runtime.Intrinsics`: SSE/AVX на x64, NEON на ARM64): скалярное и
+векторное произведения, операции `+ - *`, `Lerp`, `Normalize`, умножение кватернионов и поворот вектора, произведение
+матриц, `MultiplyPoint*`. Для массивов точек — пакетные `Matrix4x4.MultiplyPoints3x4/MultiplyVectors` и
+`Transform.TransformPoints/InverseTransformPoints/TransformVectors/TransformDirections` (на `Span<Vector3>`; результат
+может быть тем же буфером).
+
+Состав: `Vector3` — `Slerp(Unclamped)`, `RotateTowards`, `SmoothDamp`, `SignedAngle`, `OrthoNormalize`, `Project(OnPlane)`,
+`Reflect`, `ClampMagnitude`, `Min/Max/Scale`, индексатор и бесконечности; `Vector2` — `Angle`, `SignedAngle`, `Perpendicular`,
+`SmoothDamp`, …; `Vector4` — полный набор; `Quaternion` — `FromToRotation`, `Lerp(Unclamped)`, `SlerpUnclamped`, `ToAngleAxis`,
+`SetLookRotation`, `Normalize`; `Matrix4x4` — `Perspective`, `Ortho`, `Frustum`, `LookAt`, `SetTRS`, `determinant`, `ValidTRS`,
+`GetPosition`; `Mathf` — `SmoothDamp(Angle)`, `MoveTowardsAngle`, `PerlinNoise`, `Log10`, `NextPowerOfTwo`,
+`ClosestPowerOfTwo`, `IsPowerOfTwo`, `GammaToLinearSpace`, `LinearToGammaSpace`; `Color` — `HSVToRGB`, `RGBToHSV`,
+`grayscale`, `linear`, `gamma`; `Random` — `insideUnitCircle`, `onUnitCircle`, `rotation(Uniform)`, `ColorHSV`;
+геометрия — `Plane` (`Raycast`, `GetDistanceToPoint`, `ClosestPointOnPlane`, …), `Bounds` (`IntersectRay`, `Encapsulate`,
+`Contains`, `ClosestPoint`, …), `Rect`, `Pose`, `LayerMask` (`NameToLayer`, `LayerToName`, `GetMask`).
+
+Экранные координаты — пиксели игрового экрана с началом в левом нижнем углу (как `Input.mousePosition`), `z` — расстояние
+от плоскости камеры вдоль её оси; координаты вьюпорта — 0..1. Луч `ScreenPointToRay` начинается на ближней плоскости.
+Матрицы камеры следуют соглашениям OpenGL (камера смотрит в −Z, глубина клипа −1..1), как `Matrix4x4.Perspective`.
+
+```csharp
+void Update()
+{
+    if (!Input.GetMouseButtonDown(0)) return;
+    Ray ray = Camera.main.ScreenPointToRay(Input.mousePosition);
+    if (Physics.Raycast(ray, out RaycastHit hit, 100f, LayerMask.GetMask("Default")))
+        Debug.Log($"{hit.gameObject.name} at {hit.point}");
+
+    // Точка на плоскости земли под курсором:
+    var ground = new Plane(Vector3.up, Vector3.zero);
+    if (ground.Raycast(ray, out float t)) transform.position = ray.GetPoint(t);
+}
+```
 
 Ограничения первой вехи: нет `async` с возвратом в главный поток (используйте корутины), нет
 `ExecuteInEditMode`, нет Burst/Jobs, `DontDestroyOnLoad` отсутствует, порядок выполнения скриптов не настраивается.

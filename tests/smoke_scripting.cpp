@@ -438,8 +438,141 @@ public class QueryProbe : MonoBehaviour
     }
 }
 )");
+    // Math, camera, hierarchy and lookup API used by game mechanics.
+    WriteTextFile(root / "Assets" / "Scripts" / "ApiProbe.cs",
+                  R"API(using System.Text;
+using PrismEngine;
+
+public class ApiProbe : MonoBehaviour
+{
+    int frame, ticks;
+    Camera cam;
+    GameObject parent, childA, childB;
+    readonly StringBuilder log = new StringBuilder();
+    static bool Near(float a, float b, float eps = 1e-3f) => Mathf.Abs(a - b) <= eps;
+    static bool Near(Vector3 a, Vector3 b, float eps = 1e-3f) => (a - b).magnitude <= eps;
+    void Check(string name, bool ok) { log.Append(name).Append('=').Append(ok ? "1" : "0").Append(';'); }
+    void Tick() { ticks++; }
+
+    void Start()
+    {
+        var camGo = new GameObject("ApiCam");
+        camGo.transform.position = new Vector3(60, 0, -10);
+        cam = camGo.AddComponent<Camera>();
+        cam.fieldOfView = 90f;
+        cam.nearClipPlane = 1f;
+        cam.farClipPlane = 100f;
+        var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        cube.name = "ApiCube";
+        cube.transform.position = new Vector3(60, 0, 0);
+        InvokeRepeating("Tick", 0.05f, 0.05f);
+    }
+
+    void Update()
+    {
+        frame++;
+        if (frame == 5) Phase1();
+        if (frame == 40) Phase2();
+    }
+
+    void Phase1()
+    {
+        int w = Screen.width, h = Screen.height;
+        float asp = (float)w / h;
+        Check("aspect", Near(cam.aspect, asp));
+        Ray r = cam.ScreenPointToRay(new Vector3(w * 0.5f, h * 0.5f, 0));
+        Check("rayOrigin", Near(r.origin, new Vector3(60, 0, -9)));
+        Check("rayDir", Near(r.direction, Vector3.forward));
+        Ray rc = cam.ScreenPointToRay(new Vector3(w, h, 0));
+        Check("cornerDir", Near(rc.direction, new Vector3(asp, 1f, 1f).normalized));
+        Vector3 wp = cam.ScreenToWorldPoint(new Vector3(w, h, 10));
+        Check("s2w", Near(wp, new Vector3(60 + asp * 10, 10, 0)));
+        Check("w2s", Near(cam.WorldToScreenPoint(wp), new Vector3(w, h, 10), 0.05f));
+        Check("viewport", Near(cam.WorldToViewportPoint(new Vector3(60, 0, 0)), new Vector3(0.5f, 0.5f, 10f)));
+        Check("behind", cam.WorldToScreenPoint(new Vector3(60, 0, -20)).z < 0f);
+        Vector3 ndc = (cam.projectionMatrix * cam.worldToCameraMatrix).MultiplyPoint(wp);
+        Check("matrix", Near(ndc.x, 1f, 0.01f) && Near(ndc.y, 1f, 0.01f));
+        bool hit = Physics.Raycast(cam.ScreenPointToRay(new Vector3(w * 0.5f, h * 0.5f, 0)), out RaycastHit hh, 100f);
+        Check("pick", hit && hh.gameObject.name == "ApiCube" && Near(hh.distance, 8.5f, 0.05f));
+
+        cam.orthographic = true;
+        cam.orthographicSize = 5f;
+        Vector3 ow = cam.ScreenToWorldPoint(new Vector3(w * 0.75f, h * 0.5f, 3f));
+        Check("ortho", Near(ow, new Vector3(60 + 0.5f * 5f * asp, 0, -7)));
+        Ray orr = cam.ScreenPointToRay(new Vector3(w * 0.75f, h * 0.5f, 0));
+        Check("orthoRay", Near(orr.direction, Vector3.forward) && Near(orr.origin.x, 60 + 0.5f * 5f * asp));
+        Check("orthoM", Near(cam.projectionMatrix.m00, 1f / (5f * asp), 1e-4f));
+        cam.orthographic = false;
+        Check("allCameras", Camera.allCamerasCount >= 1);
+
+        Vector3 a = new Vector3(1, 2, 3), b = new Vector3(4, 5, 6);
+        Check("dot", Near(Vector3.Dot(a, b), 32f));
+        Check("ops", Near(a + b, new Vector3(5, 7, 9)) && Near(a - b, new Vector3(-3, -3, -3)) && Near(a * 2f, new Vector3(2, 4, 6)));
+        Check("norm", Near(new Vector3(3, 4, 0).normalized.magnitude, 1f) && Near(new Vector3(3, 4, 0).magnitude, 5f));
+        Check("cross", Near(Vector3.Cross(Vector3.right, Vector3.up), Vector3.forward));
+        Check("slerp", Near(Vector3.Slerp(Vector3.right, Vector3.up, 0.5f), new Vector3(0.7071f, 0.7071f, 0f), 0.01f));
+        Check("signed", Near(Vector3.SignedAngle(Vector3.forward, Vector3.right, Vector3.up), 90f, 0.01f));
+        Check("rot", Near(Quaternion.Euler(0, 90, 0) * Vector3.forward, Vector3.right));
+        Check("fromTo", Near(Quaternion.FromToRotation(Vector3.up, Vector3.right) * Vector3.up, Vector3.right));
+        Quaternion qa = Quaternion.AngleAxis(30, Vector3.up), qb = Quaternion.AngleAxis(60, Vector3.up);
+        Check("qmul", Near((qa * qb) * Vector3.forward, Quaternion.AngleAxis(90, Vector3.up) * Vector3.forward));
+        Check("qlerp", Near(Quaternion.Angle(Quaternion.Lerp(Quaternion.identity, qb, 0.5f), qa), 0f, 0.5f));
+        Matrix4x4 m = Matrix4x4.TRS(new Vector3(1, 2, 3), Quaternion.Euler(0, 90, 0), new Vector3(2, 2, 2));
+        Check("trs", Near(m.MultiplyPoint3x4(new Vector3(1, 0, 0)), new Vector3(1, 2, 1)));
+        Check("inv", Near((m.inverse * m).MultiplyPoint3x4(new Vector3(4, 5, 6)), new Vector3(4, 5, 6)));
+        var pts = new[] { new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1) };
+        var outp = new Vector3[3];
+        m.MultiplyPoints3x4(pts, outp);
+        Check("batch", Near(outp[0], m.MultiplyPoint3x4(pts[0])) && Near(outp[2], m.MultiplyPoint3x4(pts[2])));
+        Check("det", Near(m.determinant, 8f, 1e-3f) && m.ValidTRS());
+        Plane pl = new Plane(Vector3.up, new Vector3(0, 2, 0));
+        bool pr = pl.Raycast(new Ray(Vector3.zero, Vector3.up), out float en);
+        Check("plane", pr && Near(en, 2f) && Near(pl.GetDistanceToPoint(new Vector3(0, 5, 0)), 3f));
+        var bb = new Bounds(Vector3.zero, new Vector3(2, 2, 2));
+        bool bi = bb.IntersectRay(new Ray(new Vector3(-5, 0, 0), Vector3.right), out float bd);
+        Check("bounds", bi && Near(bd, 4f) && bb.Contains(Vector3.zero) && !bb.Contains(new Vector3(2.5f, 0, 0)));
+        float vel = 0f, cur = 0f;
+        for (int i = 0; i < 300; i++) cur = Mathf.SmoothDamp(cur, 10f, ref vel, 0.2f, float.PositiveInfinity, 0.016f);
+        Check("smooth", Near(cur, 10f, 0.05f));
+        float pn = Mathf.PerlinNoise(1.37f, 2.91f);
+        Check("perlin", pn >= 0f && pn <= 1f);
+        Color.RGBToHSV(Color.HSVToRGB(0.3f, 0.6f, 0.8f), out float hue, out float sat, out float val);
+        Check("hsv", Near(hue, 0.3f) && Near(sat, 0.6f) && Near(val, 0.8f));
+        Check("pow2", Mathf.NextPowerOfTwo(100) == 128 && Mathf.ClosestPowerOfTwo(100) == 128 && Mathf.IsPowerOfTwo(64));
+
+        parent = new GameObject("ApiParent");
+        childA = new GameObject("ApiA");
+        childB = new GameObject("ApiB");
+        childA.transform.SetParent(parent.transform);
+        childB.transform.SetParent(parent.transform);
+        childB.transform.SetAsFirstSibling();
+        Check("sibling", parent.transform.GetChild(0).name == "ApiB" && childA.transform.GetSiblingIndex() == 1);
+        Check("isChild", childA.transform.IsChildOf(parent.transform) && !parent.transform.IsChildOf(childA.transform));
+        Check("find", parent.transform.Find("ApiA") != null);
+        childA.AddComponent<Light>();
+        Check("inChildren", parent.GetComponentsInChildren<Light>().Length == 1);
+        childA.tag = "Player";
+        Check("tagList", GameObject.FindGameObjectsWithTag("Player").Length >= 1);
+        Check("layers", LayerMask.NameToLayer("Water") == 4 && LayerMask.LayerToName(5) == "UI" && LayerMask.GetMask("Default", "UI") == 33);
+        Check("instantiate", Object.Instantiate(childA.GetComponent<Light>()) != null);
+        Check("time", Time.fixedTime > 0f && Time.unscaledTime > 0f && Time.realtimeSinceStartup > 0f);
+        Check("invoking", IsInvoking("Tick"));
+    }
+
+    void Phase2()
+    {
+        bool running = IsInvoking("Tick");
+        CancelInvoke("Tick");
+        int at = ticks;
+        Check("repeat", running && ticks >= 6 && ticks <= 13);
+        Check("cancelled", !IsInvoking("Tick"));
+        new GameObject("Api:" + log + "ticks" + at);
+    }
+}
+)API");
     CHECK(engine.RebuildScripts());
     CHECK(engine.Scripts().HasType("PhysicsProbe"));
+    CHECK(engine.Scripts().HasType("ApiProbe"));
     CHECK(engine.Scripts().HasType("LauncherProbe"));
     CHECK(engine.Scripts().HasType("QueryProbe"));
     CHECK(engine.OpenScene("Assets/Scenes/Physics.scene"));
@@ -450,6 +583,8 @@ public class QueryProbe : MonoBehaviour
             static_cast<ScriptComponent*>(gun->AddComponent("Script"))->scriptType = "LauncherProbe";
             GameObject* q = s.Create("Querier");
             static_cast<ScriptComponent*>(q->AddComponent("Script"))->scriptType = "QueryProbe";
+            GameObject* api = s.Create("ApiHost");
+            static_cast<ScriptComponent*>(api->AddComponent("Script"))->scriptType = "ApiProbe";
         }
         GameObject* ball = s.FindByName("Ball 1");
         CHECK(ball != nullptr);
@@ -478,6 +613,13 @@ public class QueryProbe : MonoBehaviour
         for (GameObject* g : s.Objects()) if (g->name.rfind("Queries:", 0) == 0) queries = g->name;
         std::printf("%s\n", queries.c_str());
         CHECK(queries == "Queries:2:QA:43:43:2:1:QA:True:True");
+
+        std::string apiLog;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("Api:", 0) == 0) apiLog = g->name;
+        std::printf("%s\n", apiLog.c_str());
+        CHECK(!apiLog.empty());
+        CHECK(apiLog.find("=0") == std::string::npos);
+        CHECK(apiLog.find("pick=1") != std::string::npos && apiLog.find("repeat=1") != std::string::npos);
 
         // The shot fired in Start() flew forward (+Z) instead of just dropping.
         GameObject* shot = s.FindByName("Shot");

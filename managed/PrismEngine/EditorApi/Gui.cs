@@ -7,20 +7,40 @@ using PrismEngine.Interop;
 // value that was passed in.
 namespace PrismEngine
 {
-    public struct Rect
+    public struct Rect : IEquatable<Rect>
     {
         public float x, y, width, height;
         public Rect(float x, float y, float width, float height) { this.x = x; this.y = y; this.width = width; this.height = height; }
         public Rect(Vector2 position, Vector2 size) : this(position.x, position.y, size.x, size.y) { }
+        public Rect(Rect source) : this(source.x, source.y, source.width, source.height) { }
+        public static Rect zero => default;
+        public static Rect MinMaxRect(float xmin, float ymin, float xmax, float ymax) => new(xmin, ymin, xmax - xmin, ymax - ymin);
+        public void Set(float x, float y, float width, float height) { this.x = x; this.y = y; this.width = width; this.height = height; }
+
         public Vector2 position { get => new(x, y); set { x = value.x; y = value.y; } }
         public Vector2 size { get => new(width, height); set { width = value.x; height = value.y; } }
-        public Vector2 center => new(x + width * 0.5f, y + height * 0.5f);
-        public float xMin => x;
-        public float yMin => y;
-        public float xMax => x + width;
-        public float yMax => y + height;
-        public bool Contains(Vector2 p) => p.x >= x && p.x < xMax && p.y >= y && p.y < yMax;
-        public static Rect zero => default;
+        public Vector2 center { get => new(x + width * 0.5f, y + height * 0.5f); set { x = value.x - width * 0.5f; y = value.y - height * 0.5f; } }
+        public Vector2 min { get => new(xMin, yMin); set { xMin = value.x; yMin = value.y; } }
+        public Vector2 max { get => new(xMax, yMax); set { xMax = value.x; yMax = value.y; } }
+        public float xMin { get => x; set { float xm = xMax; x = value; width = xm - x; } }
+        public float yMin { get => y; set { float ym = yMax; y = value; height = ym - y; } }
+        public float xMax { get => x + width; set => width = value - x; }
+        public float yMax { get => y + height; set => height = value - y; }
+
+        public bool Contains(Vector2 point) => point.x >= xMin && point.x < xMax && point.y >= yMin && point.y < yMax;
+        public bool Contains(Vector3 point) => point.x >= xMin && point.x < xMax && point.y >= yMin && point.y < yMax;
+        public bool Overlaps(Rect other) => other.xMax > xMin && other.xMin < xMax && other.yMax > yMin && other.yMin < yMax;
+        // Point inside the rectangle for normalized coordinates (0,0 = min corner, 1,1 = max corner).
+        public static Vector2 NormalizedToPoint(Rect rectangle, Vector2 normalizedRectCoordinates)
+            => new(Mathf.Lerp(rectangle.x, rectangle.xMax, normalizedRectCoordinates.x), Mathf.Lerp(rectangle.y, rectangle.yMax, normalizedRectCoordinates.y));
+        public static Vector2 PointToNormalized(Rect rectangle, Vector2 point)
+            => new(Mathf.InverseLerp(rectangle.x, rectangle.xMax, point.x), Mathf.InverseLerp(rectangle.y, rectangle.yMax, point.y));
+
+        public static bool operator ==(Rect a, Rect b) => a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+        public static bool operator !=(Rect a, Rect b) => !(a == b);
+        public bool Equals(Rect o) => this == o;
+        public override bool Equals(object? obj) => obj is Rect r && this == r;
+        public override int GetHashCode() => HashCode.Combine(x, y, width, height);
         public override string ToString() => $"(x:{x:F2}, y:{y:F2}, width:{width:F2}, height:{height:F2})";
     }
 
