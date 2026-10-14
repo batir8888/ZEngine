@@ -1394,7 +1394,15 @@ gui::Col32 ProjectAssetColor(AssetType t) { return AssetColor(t); }
 
 void EditorApp::DrawProject() {
     if (!DockBegin("Project", &showProject_)) { gui::End(); return; }
-    DrawUITKProject();
+    if (drawerOpen_ || drawerT_ > 0) {
+        // The browser is in the Content Drawer (one Project panel is shown at a time).
+        ToolkitWindow("Project Placeholder", [this](UITKForm& f) {
+            f.Note("The Project browser is open in the Content Drawer (Ctrl+Space).");
+            f.Btn("Dock It Here", [this] { drawerOpen_ = false; drawerT_ = 0; });
+        });
+    } else {
+        DrawUITKProject();
+    }
     gui::End();
 }
 

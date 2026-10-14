@@ -1012,6 +1012,13 @@ private:
     std::unique_ptr<UIToolkitHost> toastHost_;
     std::string toastSig_;
     void DrawToasts();
+    // Content Drawer (Unreal): the Project browser sliding up over the bottom of the dock area (Ctrl+Space, or the
+    // status bar's button); it closes on Escape or a click outside. The docked Project window waits meanwhile.
+    bool drawerOpen_ = false;
+    float drawerT_ = 0;            // slide animation 0..1
+    int drawerOpenFrame_ = -1;
+    void ToggleContentDrawer();
+    void DrawContentDrawer();
 
     // UI test driver: replays scripted input through the window layer (no real mouse involved).
     struct AutoStep { int frame; std::string op; Json arg; };

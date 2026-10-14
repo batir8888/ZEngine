@@ -44,6 +44,7 @@ const char* kDialogUss = R"USS(
 }
 .sb-btn:hover { background-color: #2B2B2B; }
 .sb-btn--on { background-color: #383838; }
+.sb-btn--icon { padding-left: 25px; }
 .sb-count { padding: 0 0 0 17px; margin-left: 6px; }
 .sb-sep { width: 1px; height: 12px; margin: 0 6px 0 4px; background-color: #383838; flex-shrink: 0; }
 .toast-root { flex-direction: column; align-items: flex-end; justify-content: flex-end; background-color: rgba(0, 0, 0, 0); }
@@ -262,6 +263,53 @@ void EditorApp::ToolkitModal(const char* title, Vec2 size, const std::function<v
     gui::End();
 }
 
+// ------------------------------------------------------------------ Content Drawer
+void EditorApp::ToggleContentDrawer() {
+    drawerOpen_ = !drawerOpen_;
+    if (drawerOpen_) drawerOpenFrame_ = gui::GetFrameCount();
+}
+
+void EditorApp::DrawContentDrawer() {
+    float target = drawerOpen_ ? 1.0f : 0.0f;
+    float step = gui::GetIO().DeltaTime * 7.0f;
+    drawerT_ = drawerT_ < target ? std::min(target, drawerT_ + step) : std::max(target, drawerT_ - step);
+    if (drawerT_ <= 0) return;
+    const gui::Viewport* vp = gui::GetMainViewport();
+    float h = std::max(180.0f, std::round(vp->WorkSize.y * 0.42f));
+    float ease = 1.0f - (1.0f - drawerT_) * (1.0f - drawerT_);
+    Vec2 pos(vp->WorkPos.x, vp->WorkPos.y + vp->WorkSize.y - h * ease);
+    gui::SetNextWindowPos(pos);
+    gui::SetNextWindowSize(Vec2(vp->WorkSize.x, h));
+    gui::Begin("##ContentDrawer", gui::WindowNoBringToFrontOnFocus);
+    gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
+    gui::AddRectFilled(pos, Vec2(pos.x + vp->WorkSize.x, pos.y + h), gui::Rgba(56, 56, 56));
+    ToolkitWindow("Content Drawer Header", [this](UITKForm& f) {
+        f.BeginBox("drawer-head")->SetInlineStyle("flex-direction: row; align-items: center; flex-grow: 1; background-color: #282828; "
+                                                  "border-top-width: 1px; border-color: #191919; padding: 0 4px");
+        f.Text("Content Drawer")->SetInlineStyle("-unity-font-style: bold; padding: 0 6px");
+        f.Flex();
+        f.Btn("Dock in Layout", [this] {
+            drawerOpen_ = false;
+            drawerT_ = 0;
+            showProject_ = true;
+            pendingFocusWindow_ = "Project";
+        })->tooltip = "Show the Project window in the layout";
+        f.Btn("Close", [this] { drawerOpen_ = false; })->tooltip = "Close (Escape)";
+        f.End();
+    }, nullptr, 24);
+    DrawUITKProject();
+    gui::End();
+    if (!drawerOpen_ || gui::GetFrameCount() == drawerOpenFrame_) return;
+    // Close on Escape or a click outside, unless a menu, popup or rename field of the browser is open.
+    bool overlays = (menuPopups_ && menuPopups_->Panel().Overlay()->ChildCount() > 0) ||
+                    (uitkProject_ && uitkProject_->Panel().Overlay()->ChildCount() > 0);
+    if (overlays || gui::GetIO().WantTextInput) return;
+    Vec2 m = gui::GetIO().MousePos;
+    bool inside = m.x >= pos.x && m.y >= pos.y && m.y < pos.y + h;
+    if (gui::IsKeyPressed(gui::KeyEscape, false) || ((gui::IsMouseClicked(0) || gui::IsMouseClicked(1)) && !inside && !gui::GetDragPayload()))
+        drawerOpen_ = false;
+}
+
 // Toasts: short editor messages stacked above the status bar's right end; they fade out after a few seconds and a
 // click opens the Console.
 void EditorApp::DrawToasts() {
@@ -314,6 +362,14 @@ void EditorApp::DrawToasts() {
 void EditorApp::BuildStatusBarUI(UITKForm& f) {
     UseStyles(f);
     f.BeginBox("sb");
+    // Content Drawer button.
+    Button* drawer = f.Btn("", [this] { ToggleContentDrawer(); }, "sb-btn sb-btn--icon");
+    drawer->tooltip = "Content Drawer (Ctrl+Space)";
+    f.Push(drawer);
+    f.Text("Content Drawer")->pickingMode = PickingMode::Ignore;
+    f.End();
+    drawer->generateVisualContent = [](Painter& p, const Rect& r) { icons::Draw(p, {6, (r.h - 14) * 0.5f, 14, 14}, icons::Id::Folder, {0.84f, 0.68f, 0.36f, 1}); };
+    f.OnSync([this, drawer] { drawer->EnableClass("sb-btn--on", drawerOpen_); });
     // Console button with the warning and error counts (like Unreal's Output Log button).
     Button* console = f.Btn("", [this] {
         showConsole_ = true;
