@@ -3,6 +3,7 @@
 //   prism_player [--project <dir>] [--scene <path>] [--compile]
 //                [--headless] [--frames N] [--screenshot out.png] [--width W] [--height H]
 //                [--server | -batchmode -nographics] [--tickrate N]
+//                [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
 // A dedicated server build (boot.json {"server": true} next to the executable) always runs as a server: no window,
 // renderer or audio; the game ticks at a fixed rate until Application.Quit or Ctrl+C.
 #include <windows.h>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "prism/Bench.h"
 #include "prism/Crash.h"
 #include "prism/Engine.h"
 #include "prism/Profiler.h"
@@ -32,6 +34,8 @@ struct Args {
     int frames = -1;
     fs::path screenshot;
     int width = 1280, height = 720;
+    fs::path bench;
+    int warmup = 120;
 };
 
 Args Parse(int argc, wchar_t** argv, const fs::path& exeDir) {
@@ -50,6 +54,8 @@ Args Parse(int argc, wchar_t** argv, const fs::path& exeDir) {
         else if (s == L"--screenshot") a.screenshot = next();
         else if (s == L"--width") a.width = std::stoi(next());
         else if (s == L"--height") a.height = std::stoi(next());
+        else if (s == L"--bench") a.bench = next();
+        else if (s == L"--warmup") a.warmup = std::stoi(next());
     }
     return a;
 }
@@ -174,6 +180,10 @@ int wmain(int argc, wchar_t** argv) {
 
     std::vector<std::string> buildScenes = engine.Settings().ScenesInBuild();
     std::string scenePath = !args.scene.empty() ? args.scene : !buildScenes.empty() ? buildScenes.front() : engine.Settings().startScene;
+    const bool benchmark = !args.bench.empty();
+    std::unique_ptr<BenchRecorder> bench;
+    if (benchmark) bench = std::make_unique<BenchRecorder>(Narrow(fs::path(scenePath).stem().wstring()), args.warmup, args.frames > 0 ? args.frames : 600);
+    auto loadStart = std::chrono::steady_clock::now();
     if (!engine.OpenScene(scenePath)) {
         Log::Warn("Start scene '{}' not found; showing an empty scene", scenePath);
         engine.NewScene();
@@ -182,6 +192,8 @@ int wmain(int argc, wchar_t** argv) {
         Log::Error("Could not start the game");
         return 2;
     }
+    if (bench) bench->Set("sceneLoadMs", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadStart).count());
+    Json gcBefore;
 
     engine.screenWidth = args.headless ? args.width : window.Width();
     engine.screenHeight = args.headless ? args.height : window.Height();
@@ -228,7 +240,7 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         ++frame;
-        bool lastFrame = args.frames > 0 && frame >= args.frames;
+        bool lastFrame = !benchmark && args.frames > 0 && frame >= args.frames;
         if (lastFrame && !args.screenshot.empty()) {
             std::vector<uint8_t> px;
             int w = rt.width, h = rt.height;
@@ -236,8 +248,8 @@ int wmain(int argc, wchar_t** argv) {
             if (ok) SavePng(args.screenshot, w, h, px.data());
             else Log::Error("Screenshot readback failed");
         }
-        if (!args.headless) renderer.Present(engine.vSyncCount > 0);
-        if (!args.headless && engine.targetFrameRate > 0) {
+        if (!args.headless) renderer.Present(engine.vSyncCount > 0 && !benchmark);
+        if (!args.headless && engine.targetFrameRate > 0 && !benchmark) {
             // Frame cap: sleep for the remainder of the frame, spin for the last millisecond.
             const double target = 1.0 / engine.targetFrameRate;
             while (true) {
@@ -249,8 +261,37 @@ int wmain(int argc, wchar_t** argv) {
         Profiler::Get().Add("Frame", dt * 1000.0f);
         Profiler::Get().NextFrame();
         Input::NewFrame();
+        if (bench) {
+            if (frame == 1) bench->Set("startupMs", BenchRecorder::ProcessUptimeMs());
+            bench->EndFrame();
+            if (bench->FirstMeasuredFrame()) gcBefore = BenchRecorder::ManagedGcStats();
+            if (bench->Done()) {
+                const RendererStats& st = renderer.Stats();
+                bench->Set("renderer", Json::object({{"drawCalls", st.drawCalls}, {"triangles", st.triangles}, {"objects", st.objects},
+                                                     {"lights", st.lights}, {"culled", st.culled}}));
+                bench->Set("memoryMB", ProcessMemoryMB());
+                bench->Set("objects", engine.GetScene().Objects().size());
+                Json gc = BenchRecorder::ManagedGcStats();
+                if (gc.contains("allocated") && gcBefore.contains("allocated")) {
+                    double n = (double)std::max(bench->Result()["frames"].get<int>(), 1);
+                    bench->Set("managed", Json::object({{"allocatedPerFrame", (double)(gc["allocated"].get<int64_t>() - gcBefore["allocated"].get<int64_t>()) / n},
+                                                        {"gen0", gc["gen0"].get<int>() - gcBefore["gen0"].get<int>()},
+                                                        {"gen1", gc["gen1"].get<int>() - gcBefore["gen1"].get<int>()},
+                                                        {"gen2", gc["gen2"].get<int>() - gcBefore["gen2"].get<int>()}}));
+                }
+                Json result = bench->Result();
+                result["app"] = "player";
+                result["headless"] = args.headless;
+                result["resolution"] = Json::array({rt.width, rt.height});
+                if (!args.bench.parent_path().empty()) { std::error_code ec; fs::create_directories(args.bench.parent_path(), ec); }
+                WriteTextFile(args.bench, result.dump(2));
+                Log::Info("Benchmark '{}': {:.2f} ms/frame avg, p95 {:.2f} ms -> {}", result["name"].get<std::string>(),
+                          result["frame"].value("avg", 0.0), result["frame"].value("p95", 0.0), Narrow(args.bench.wstring()));
+                break;
+            }
+        }
         if (lastFrame) break;
-        if (args.headless && args.frames < 0) break;  // safety: headless needs --frames
+        if (args.headless && args.frames < 0 && !benchmark) break;  // safety: headless needs --frames
     }
 
     engine.Shutdown();

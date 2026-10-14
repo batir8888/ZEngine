@@ -10,8 +10,8 @@ Profiler& Profiler::Get() {
     return p;
 }
 
-void Profiler::Add(const char* name, double ms) {
-    std::lock_guard<std::mutex> lock(mutex_);
+Profiler::Track* Profiler::FindOrCreate(const char* name) {
+    if (auto p = byPointer_.find(name); p != byPointer_.end()) return p->second;
     auto it = tracks_.find(name);
     if (it == tracks_.end()) {
         auto t = std::make_unique<Track>();
@@ -20,7 +20,13 @@ void Profiler::Add(const char* name, double ms) {
         order_.push_back(t.get());
         it = tracks_.emplace(name, std::move(t)).first;
     }
-    it->second->accum += ms;
+    byPointer_.emplace(name, it->second.get());
+    return it->second.get();
+}
+
+void Profiler::Add(const char* name, double ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    FindOrCreate(name)->accum += ms;
 }
 
 void Profiler::NextFrame() {

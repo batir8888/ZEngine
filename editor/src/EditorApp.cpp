@@ -97,6 +97,9 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         else if (a == L"--test-filter") testFilterArg_ = Narrow(next());
         else if (a == L"--test-results") testResultsPath_ = next();
         else if (a == L"--test-script") autoScript_ = next();
+        else if (a == L"--bench") benchOut_ = next();
+        else if (a == L"--warmup") benchWarmup_ = std::stoi(next());
+        else if (a == L"--scene") benchScene_ = Narrow(next());
         else if (a == L"--execute-method" || a == L"-executeMethod") executeMethod_ = Narrow(next());
         else if (a == L"--select") autoSelect_ = Narrow(next());
         else if (a == L"--focus") autoFocus_ = Narrow(next());
@@ -143,7 +146,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         return ok ? 0 : 1;
     }
 
-    ephemeral_ = !autoScript_.empty() || autoFrames_ > 0;
+    ephemeral_ = !autoScript_.empty() || autoFrames_ > 0 || !benchOut_.empty();
     if (!InitGraphics()) return 1;
     // Crash reports stay on this machine (nothing is sent); unsaved scene changes are backed up on the way down.
     static EditorApp* s_app = this;
@@ -162,7 +165,17 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
 
     if (!projectArg.empty()) {
         fs::path p = fs::absolute(projectArg);
+        auto t0 = std::chrono::steady_clock::now();
         if (!OpenProject(p)) Log::Error("Could not open project '{}'", Narrow(p.wstring()));
+        else if (!benchScene_.empty()) RequestOpenScene(benchScene_);
+        projectOpenMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    if (!benchOut_.empty()) {
+        std::string name = benchScene_.empty() ? std::string("editor") : Narrow(fs::path(benchScene_).stem().wstring());
+        name += autoPlay_ ? ".play" : ".edit";
+        if (!autoSelect_.empty()) name += ".selected";
+        bench_ = std::make_unique<BenchRecorder>(name, benchWarmup_, autoFrames_ > 0 ? autoFrames_ : 600);
+        autoFrames_ = -1;   // the benchmark decides when to stop
     }
 
     if (!autoScript_.empty()) LoadAutomation(autoScript_);
@@ -540,14 +553,18 @@ void EditorApp::MainLoop() {
         }
         {
             PRISM_PROFILE("Present");
-            renderer_.Present(prefs_.frameLimit == 0 || automation_);   // VSync unless an FPS cap or "Unlimited" is set
+            renderer_.Present((prefs_.frameLimit == 0 || automation_) && !bench_);   // VSync unless an FPS cap or "Unlimited" is set
         }
-        LimitFrameRate();
-        if (!profilerPaused_) {
+        if (!bench_) LimitFrameRate();
+        if (!profilerPaused_ || bench_) {
             Profiler::Get().Add("Frame", deltaTime_ * 1000.0);
             Profiler::Get().NextFrame();
         }
         Input::NewFrame();
+        if (bench_) {
+            BenchFrame();
+            if (bench_->Done()) break;
+        }
 
         if (hasProject_ && frameCounter_ == 3) {
             if (!autoSelect_.empty())
@@ -565,6 +582,40 @@ void EditorApp::MainLoop() {
         }
         if (exitRequested_ && window_.IsClosed()) break;
     }
+}
+
+void EditorApp::BenchFrame() {
+    Engine& engine = Engine::Get();
+    if (frameCounter_ == 1) {
+        bench_->Set("startupMs", BenchRecorder::ProcessUptimeMs());
+        bench_->Set("projectOpenMs", projectOpenMs_);
+    }
+    bench_->EndFrame();
+    if (bench_->FirstMeasuredFrame()) benchGcBefore_ = BenchRecorder::ManagedGcStats();
+    if (!bench_->Done()) return;
+    const RendererStats& st = renderer_.Stats();
+    bench_->Set("renderer", Json::object({{"drawCalls", st.drawCalls}, {"triangles", st.triangles}, {"objects", st.objects}, {"lights", st.lights},
+                                          {"culled", st.culled}}));
+    bench_->Set("memoryMB", ProcessMemoryMB());
+    if (hasProject_) bench_->Set("objects", engine.GetScene().Objects().size());
+    Json result = bench_->Result();
+    Json gc = BenchRecorder::ManagedGcStats();
+    if (gc.contains("allocated") && benchGcBefore_.contains("allocated")) {
+        double n = (double)std::max(result["frames"].get<int>(), 1);
+        result["managed"] = Json::object({{"allocatedPerFrame", (double)(gc["allocated"].get<int64_t>() - benchGcBefore_["allocated"].get<int64_t>()) / n},
+                                          {"gen0", gc["gen0"].get<int>() - benchGcBefore_["gen0"].get<int>()},
+                                          {"gen1", gc["gen1"].get<int>() - benchGcBefore_["gen1"].get<int>()},
+                                          {"gen2", gc["gen2"].get<int>() - benchGcBefore_["gen2"].get<int>()}});
+    }
+    result["app"] = "editor";
+    result["playing"] = hasProject_ && engine.State() != PlayState::Edit;
+    result["window"] = Json::array({window_.Width(), window_.Height()});
+    fs::path out = fs::absolute(benchOut_);
+    std::error_code ec;
+    fs::create_directories(out.parent_path(), ec);
+    WriteTextFile(out, result.dump(2));
+    Log::Info("Benchmark '{}': {:.2f} ms/frame avg, p95 {:.2f} ms -> {}", result["name"].get<std::string>(), result["frame"].value("avg", 0.0),
+              result["frame"].value("p95", 0.0), Narrow(out.wstring()));
 }
 
 // FPS lock (Preferences > Frame rate limit): the rest of the frame is slept off on a high-resolution timer and the

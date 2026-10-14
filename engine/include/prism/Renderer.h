@@ -162,8 +162,19 @@ private:
     void UpdateCB(ID3D11Buffer* cb, const void* data, size_t size);
     // Frame capture: records the events of the views rendered while it is on; drawing stops after event `limit` (>= 0).
     bool RecordEvent(FrameEvent ev);
-    void Marker(const wchar_t* name);   // PIX/RenderDoc event markers
+    void Marker(const wchar_t* name);   // PIX/RenderDoc event markers; also GPU-timed into Profiler "GPU.<name>"
     void EndMarker();
+    struct GpuQuery {
+        ComPtr<ID3D11Query> disjoint, begin, end;
+        bool pending = false;
+    };
+    struct GpuTimer {
+        const char* track = nullptr;
+        GpuQuery ring[8];
+        int next = 0;
+    };
+    std::unordered_map<const wchar_t*, std::unique_ptr<GpuTimer>> gpuTimers_;
+    std::vector<GpuQuery*> gpuStack_;   // null entries: the slot was still in flight, this pass is not timed
     ComPtr<ID3DUserDefinedAnnotation> annotation_;
     bool capture_ = false, capturing_ = false;
     int captureLimit_ = -1, lastPostEvent_ = -1;

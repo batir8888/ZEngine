@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 
+#include "prism/Bench.h"
 #include "prism/Engine.h"
 #include "Gui.h"
 #include "prism/Model.h"
@@ -1075,6 +1076,14 @@ private:
     bool focusedOnce_ = false;
     int autoFrames_ = -1;
     bool autoPlay_ = false;
+    // --bench out.json [--warmup N] [--frames N] [--scene path]: measures the editor's frames (uncapped, no VSync).
+    fs::path benchOut_;
+    int benchWarmup_ = 120;
+    std::string benchScene_;
+    std::unique_ptr<BenchRecorder> bench_;
+    Json benchGcBefore_;
+    double projectOpenMs_ = 0;
+    void BenchFrame();
     int frameCounter_ = 0;
     std::chrono::steady_clock::time_point lastFrame_;
     float deltaTime_ = 0.016f;
