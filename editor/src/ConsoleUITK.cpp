@@ -4,6 +4,7 @@
 #include <sstream>
 
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "UIToolkitHost.h"
 
 namespace prism::editor {
@@ -18,15 +19,14 @@ const char* kConsoleUss = R"USS(
 .con-toolbar .unity-toggle { margin: 0 6px 0 2px; }
 .con-toolbar .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .con-search { flex-grow: 1; min-width: 80px; margin: 1px 6px; }
-.con-filter { margin: 0 4px; }
-.con-filter--warn .unity-toggle__text { color: #F4BC02; }
-.con-filter--error .unity-toggle__text { color: #FF6B60; }
+.con-toolbar .con-filter { margin: 0 1px; padding-left: 19px; border-radius: 2px; min-height: 18px; }
+.con-filter .unity-toggle__checkmark { width: 0; height: 0; border-width: 0; margin: 0; }
+.con-filter .unity-toggle__text { padding: 0 6px 0 1px; }
+.con-filter:hover { background-color: #464646; }
+.con-filter:checked { background-color: #505050; }
 .con-list { flex-grow: 1; }
-.con-row { flex-direction: row; align-items: center; height: 22px; padding-right: 6px; }
-.con-dot { width: 8px; height: 8px; border-radius: 4px; margin: 0 6px 0 2px; flex-shrink: 0; background-color: #B0B0B8; }
-.con-row--warn .con-dot { background-color: #F4BC02; }
-.con-row--error .con-dot { background-color: #FF6B66; }
-.con-row--exception .con-dot { background-color: #FF5A8C; }
+.con-row { flex-direction: row; align-items: center; height: 20px; padding-right: 6px; }
+.con-icon { width: 14px; height: 14px; margin: 0 5px 0 2px; flex-shrink: 0; }
 .con-row__text { flex-grow: 1; flex-shrink: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .con-row--warn .con-row__text { color: #F4BC02; }
 .con-row--error .con-row__text { color: #FF7B76; }
@@ -79,17 +79,25 @@ void EditorApp::DrawUITKConsole() {
         search->input->placeholder = "Search...";
         search->SetValue(consoleSearch_, false);
         search->RegisterCallback(EventType::Change, [this, search](Event& e) { if (e.target == search) consoleSearch_ = search->Value(); });
-        auto filter = [&](const char* name, const char* cls, bool& value) {
+        // Level filters: toggle buttons with the level's icon and its count (like Unity's).
+        auto filter = [&](const char* name, icons::Id icon, const char* tip, bool& value) {
             auto* t = bar->AddNew<Toggle>();
             t->name = name;
+            t->tooltip = tip;
             t->AddClass("con-filter");
-            if (cls) t->AddClass(cls);
             t->SetValue(value, false);
-            t->RegisterCallback(EventType::Change, [t, &value](Event& e) { if (e.target == t) value = t->Value(); });
+            t->generateVisualContent = [t, icon](Painter& p, const Rect& r) {
+                icons::Draw(p, {4, (r.h - 13) * 0.5f, 13, 13}, icon, {1, 1, 1, t->Value() ? 1.0f : 0.45f});
+            };
+            t->RegisterCallback(EventType::Change, [t, &value](Event& e) {
+                if (e.target != t) return;
+                value = t->Value();
+                t->MarkDirtyRepaint();
+            });
         };
-        filter("f-info", nullptr, showInfo_);
-        filter("f-warn", "con-filter--warn", showWarn_);
-        filter("f-error", "con-filter--error", showError_);
+        filter("f-info", icons::Id::Info, "Show messages", showInfo_);
+        filter("f-warn", icons::Id::Warning, "Show warnings", showWarn_);
+        filter("f-error", icons::Id::Error, "Show errors", showError_);
 
         auto* list = root->AddNew<ListView>();
         list->name = "list";
@@ -98,7 +106,13 @@ void EditorApp::DrawUITKConsole() {
         list->makeItem = [] {
             auto row = std::make_unique<VisualElement>();
             row->AddClass("con-row");
-            row->AddNew<VisualElement>()->AddClass("con-dot");
+            auto* icon = row->AddNew<VisualElement>();
+            icon->AddClass("con-icon");
+            VisualElement* rowRaw = row.get();
+            icon->generateVisualContent = [rowRaw](Painter& p, const Rect& r) {
+                bool err = rowRaw->HasClass("con-row--error") || rowRaw->HasClass("con-row--exception");
+                icons::Draw(p, r, err ? icons::Id::Error : rowRaw->HasClass("con-row--warn") ? icons::Id::Warning : icons::Id::Info);
+            };
             row->AddNew<Label>()->AddClass("con-row__text");
             row->AddNew<Label>()->AddClass("con-badge");
             return row;
@@ -110,6 +124,7 @@ void EditorApp::DrawUITKConsole() {
             row->EnableClass("con-row--warn", e.level == LogLevel::Warning);
             row->EnableClass("con-row--error", e.level == LogLevel::Error);
             row->EnableClass("con-row--exception", e.level == LogLevel::Exception);
+            row->ChildAt(0)->MarkDirtyRepaint();
             size_t nl = e.message.find('\n');
             char ts[32];
             std::snprintf(ts, sizeof(ts), "[%7.2f] ", e.timestamp);
@@ -158,9 +173,10 @@ void EditorApp::DrawUITKConsole() {
         else if (e.level == LogLevel::Warning) ++warns;
         else ++errs;
     }
-    root->Q<Toggle>("f-info")->SetText("Log " + std::to_string(infos));
-    root->Q<Toggle>("f-warn")->SetText("Warnings " + std::to_string(warns));
-    root->Q<Toggle>("f-error")->SetText("Errors " + std::to_string(errs));
+    auto count = [](int n) { return n > 999 ? std::string("999+") : std::to_string(n); };
+    root->Q<Toggle>("f-info")->SetText(count(infos));
+    root->Q<Toggle>("f-warn")->SetText(count(warns));
+    root->Q<Toggle>("f-error")->SetText(count(errs));
 
     // Rows (rebuilt when the log or the filters change); collapsed rows group identical level + message.
     std::string key = std::to_string(v) + "|" + consoleSearch_ + "|" + (showInfo_ ? "i" : "") + (showWarn_ ? "w" : "") + (showError_ ? "e" : "") +

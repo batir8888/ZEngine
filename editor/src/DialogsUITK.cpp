@@ -4,6 +4,7 @@
 #include <format>
 
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "EditorUtil.h"
 #include "UIToolkitHost.h"
 
@@ -33,6 +34,7 @@ const char* kDialogUss = R"USS(
 .sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: #191919; padding: 0 4px; }
 .sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #C4C4C4; border-radius: 2px; }
 .sb-log:hover { background-color: #2B2B2B; }
+.sb-log--icon { padding-left: 21px; }
 .sb-log--warn { color: #F4BC02; }
 .sb-log--error { color: #FF6B60; }
 .sb-right { flex-shrink: 0; padding: 0 6px; white-space: nowrap; color: #8F8F8F; }
@@ -254,9 +256,16 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
         showConsole_ = true;
         pendingFocusWindow_ = "Console";
     });
+    log->generateVisualContent = [this](Painter& p, const Rect& r) {
+        if (lastLog_.empty()) return;
+        icons::Id id = lastLogLevel_ >= 2 ? icons::Id::Error : lastLogLevel_ == 1 ? icons::Id::Warning : icons::Id::Info;
+        icons::Draw(p, {4, (r.h - 14) * 0.5f, 14, 14}, id);
+    };
     f.OnSync([this, log] {
         log->EnableClass("sb-log--warn", lastLogLevel_ == 1);
         log->EnableClass("sb-log--error", lastLogLevel_ >= 2);
+        log->EnableClass("sb-log--icon", !lastLog_.empty());
+        log->MarkDirtyRepaint();
     });
     // Tasks summary (click: Background Tasks window).
     auto main = [this]() -> const BackgroundTask* {

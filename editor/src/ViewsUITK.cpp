@@ -2,6 +2,7 @@
 // immediate-mode gizmos and overlays (like Unity's Scene view); their option rows are toolkit panels laid out like
 // Unity 6's: tool settings and grid/snap on the left, draw mode, 2D, gizmos, camera and the overlay menu on the right.
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 
@@ -48,12 +49,7 @@ void UseStyles(UITKForm& f) {
 
 using Glyph = std::function<void(Painter&, const Rect&, Color)>;
 
-void Line(Painter& p, Vec2 a, Vec2 b, Color c, float w = 1.2f) {
-    p.BeginPath();
-    p.MoveTo(a);
-    p.LineTo(b);
-    p.Stroke(c, w);
-}
+using icons::Line;
 
 void Arrow(UITKForm& f) {
     auto* a = f.Add<VisualElement>();

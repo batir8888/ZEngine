@@ -54,6 +54,7 @@ add_executable(prism_editor WIN32
   src/HierarchyUITK.cpp
   src/ProjectUITK.cpp
   src/EditorUtil.cpp
+  src/EditorIcons.cpp
   src/Gui.cpp)
 target_link_libraries(prism_editor PRIVATE prism_core shell32 ole32 comdlg32)
 target_include_directories(prism_editor PRIVATE src)

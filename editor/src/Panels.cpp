@@ -52,29 +52,6 @@ gui::Col32 AssetColor(AssetType t) {
     }
 }
 
-const char* AssetGlyph(AssetType t) {
-    switch (t) {
-        case AssetType::Scene: return "S";
-        case AssetType::Prefab: return "P";
-        case AssetType::Mesh: return "M";
-        case AssetType::Texture: return "T";
-        case AssetType::Material: return "Mat";
-        case AssetType::Script: return "C#";
-        case AssetType::Shader: return "Sh";
-        case AssetType::Audio: return "A";
-        case AssetType::Text: return "Tx";
-        case AssetType::Animation: return "An";
-        case AssetType::Controller: return "Ctl";
-        case AssetType::Font: return "Aa";
-        case AssetType::Model: return "3D";
-        case AssetType::Custom: return "IMP";
-        case AssetType::AssemblyDefinition: return "Asm";
-        case AssetType::AudioMixer: return "Mix";
-        case AssetType::InputActions: return "In";
-        default: return "?";
-    }
-}
-
 bool IsPrefab(const std::string& path) {
     std::string e = fs::path(path).extension().string();
     std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return (char)std::tolower(c); });
@@ -1414,7 +1391,6 @@ bool EditorApp::MoveAssetToFolder(const std::string& src, const std::string& fol
 }
 
 gui::Col32 ProjectAssetColor(AssetType t) { return AssetColor(t); }
-const char* ProjectAssetGlyph(AssetType t) { return AssetGlyph(t); }
 
 void EditorApp::DrawProject() {
     if (!DockBegin("Project", &showProject_)) { gui::End(); return; }
