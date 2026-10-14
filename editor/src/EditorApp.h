@@ -29,6 +29,8 @@
 
 namespace prism::editor {
 
+class UITKCanvas;
+
 // Result of a player build (also saved to Library/LastBuildReport.json).
 struct BuildReport {
     struct Step { std::string name; double ms = 0; };
@@ -213,7 +215,7 @@ private:
     void DrawProject();
     void DrawConsole();
     void DrawSceneView();
-    bool DrawOrientationGizmo(const ImVec2& imgMin, float width);   // true while the mouse is over it
+    bool DrawOrientationGizmo(UITKCanvas& dl, const ImVec2& imgMin, float width);   // true while the mouse is over it
     // Scene visibility / pickability (editor only; persisted per scene in Library/SceneVisibility.json).
     void SyncSceneVisibility();
     void DrawVisibilityToggles(GameObject& go, const ImVec2& rowMin, const ImVec2& rowMax);
@@ -881,6 +883,7 @@ private:
     int cameraDrag_ = 0;   // 0 none, 1 fly, 2 pan, 3 orbit
     ImVec2 sceneImageMin_{0, 0};
     bool sceneHovered_ = false, sceneFocused_ = false;
+    bool sceneHandlesHot_ = false;   // script Handles hovered (last frame)
     bool gameHovered_ = false, gameFocused_ = false;
     // Game view (FR-PLY-02).
     struct GameViewSize { std::string name; int w = 0, h = 0; float aspect = 0; };   // fixed resolution, or aspect, or free
