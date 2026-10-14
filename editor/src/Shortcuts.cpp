@@ -277,9 +277,37 @@ void EditorApp::SetBinding(const std::string& id, const KeyCombo& k) {
 }
 
 // ------------------------------------------------------------------ window
+// Key capture for the binding being edited (Esc cancels, Backspace clears).
+void EditorApp::ShortcutCaptureTick() {
+    if (capturingShortcut_) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturingShortcut_ = false;
+        else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false) && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) {
+            SetBinding(captureId_, {});
+            capturingShortcut_ = false;
+        } else {
+            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
+                if (IsModifierKey((ImGuiKey)k) || !ImGui::IsKeyPressed((ImGuiKey)k, false) || KeyName(k).empty()) continue;
+                if (k >= ImGuiKey_MouseLeft && k <= ImGuiKey_MouseWheelY) continue;
+                SetBinding(captureId_, {k, io.KeyCtrl, io.KeyShift, io.KeyAlt});
+                capturingShortcut_ = false;
+                break;
+            }
+        }
+    }
+}
+
+void EditorApp::DeleteShortcutProfile() {
+    std::error_code ec;
+    fs::remove(ShortcutDir() / (Widen(shortcutProfile_) + L".json"), ec);
+    LoadShortcutProfile("Default");
+    SavePreferences();
+}
+
 void EditorApp::DrawShortcutsWindow() {
     ImGui::SetNextWindowSize(ImVec2(720, 520), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Shortcuts", &showShortcuts_)) { ImGui::End(); capturingShortcut_ = false; return; }
+    if (ToolkitWindow("Shortcuts", [this](UITKForm& f) { BuildShortcutsUI(f); })) { ImGui::End(); return; }
     RefreshScriptMenus();
 
     // Profile row.
@@ -330,23 +358,7 @@ void EditorApp::DrawShortcutsWindow() {
     auto lower = [](std::string s) { for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch); return s; };
     std::string f = lower(shortcutFilter_);
 
-    // Key capture (Esc cancels, Backspace clears).
-    if (capturingShortcut_) {
-        ImGuiIO& io = ImGui::GetIO();
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturingShortcut_ = false;
-        else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false) && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) {
-            SetBinding(captureId_, {});
-            capturingShortcut_ = false;
-        } else {
-            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
-                if (IsModifierKey((ImGuiKey)k) || !ImGui::IsKeyPressed((ImGuiKey)k, false) || KeyName(k).empty()) continue;
-                if (k >= ImGuiKey_MouseLeft && k <= ImGuiKey_MouseWheelY) continue;
-                SetBinding(captureId_, {k, io.KeyCtrl, io.KeyShift, io.KeyAlt});
-                capturingShortcut_ = false;
-                break;
-            }
-        }
-    }
+    ShortcutCaptureTick();
 
     if (ImGui::BeginTable("##shortcuts", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable)) {
         ImGui::TableSetupScrollFreeze(0, 1);

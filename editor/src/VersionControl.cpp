@@ -184,6 +184,7 @@ void EditorApp::DrawVcsAssetInfo(const std::string& path) {
 void EditorApp::DrawVersionControl() {
     ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Version Control", &showVcs_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Version Control", [this](UITKForm& f) { BuildVersionControlUI(f); })) { ImGui::End(); return; }
     fs::path root = AssetDatabase::Get().ProjectRoot();
 
     // Mode (provider) and fixed serialization settings.

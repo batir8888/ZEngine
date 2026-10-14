@@ -24,6 +24,8 @@ const char* kFormUss = R"USS(
 .ed-section > .unity-foldout__content { margin-left: 8px; padding: 3px 0 2px 0; }
 .ed-row { flex-direction: row; align-items: center; flex-shrink: 0; margin: 1px 0; }
 .ed-row > .unity-base-field { flex-grow: 1; }
+.ed-row > .unity-base-field, .ed-footer > .unity-base-field, .ed-toolbar > .unity-base-field { flex-shrink: 1; min-width: 40px; }
+.ed-row > .unity-button, .ed-footer > .unity-button, .ed-toolbar > .unity-button { flex-shrink: 0; }
 .ed-row > .unity-button { margin: 1px 2px; }
 .ed-toolbar {
     flex-direction: row; align-items: center; padding: 2px 3px; border-bottom-width: 1px; border-color: #1A1A1C;
@@ -42,6 +44,7 @@ const char* kFormUss = R"USS(
 .ed-tool-toggle:checked .unity-toggle__input { background-color: var(--button-pressed); }
 .ed-tool-toggle .unity-toggle__text { margin: 0; padding: 0; }
 .ed-flex { flex-grow: 1; }
+.ed-block { flex-shrink: 0; }
 .ed-note { color: #8A8A94; white-space: normal; padding: 2px 4px; }
 .ed-header { -unity-font-style: bold; padding: 4px 4px 2px 4px; }
 .ed-info { flex-direction: row; align-items: center; margin: 1px 3px; min-height: 20px; flex-shrink: 0; }
@@ -56,7 +59,8 @@ const char* kFormUss = R"USS(
 .ed-cell--grow { flex-grow: 1; flex-shrink: 1; }
 .ed-cell--right { -unity-text-align: middle-right; }
 .ed-cell--dim { color: #8A8A94; }
-.ed-table-header { flex-direction: row; align-items: center; background-color: #2C2C31; border-bottom-width: 1px; border-color: #1A1A1C; min-height: 22px; flex-shrink: 0; padding-right: 14px; }
+.ed-table-header { flex-direction: row; align-items: center; background-color: #2C2C31; border-bottom-width: 1px; border-color: #1A1A1C; min-height: 22px; flex-shrink: 0; padding: 0 14px 0 4px; margin: 0; }
+.ed-toolbar .unity-dropdown-field { min-width: 160px; }
 .ed-table-header .ed-cell { -unity-font-style: bold; color: #C8C8D0; }
 .ed-ok { color: #7BD88F; }
 .ed-warn { color: #FFD966; }
@@ -535,6 +539,30 @@ ProgressBar* UITKForm::Progress(std::function<float()> value01, std::function<st
     return p;
 }
 
+ListView* UITKForm::List(std::function<int()> count, std::function<std::unique_ptr<VisualElement>()> makeRow,
+                         std::function<void(VisualElement*, int)> bindRow, const std::string& cls) {
+    auto* list = Add<ListView>();
+    AddClasses(list, cls);
+    list->makeItem = std::move(makeRow);
+    list->bindItem = [bindRow](VisualElement* row, int i) {
+        row->userJson["i"] = i;
+        bindRow(row, i);
+    };
+    list->SetItemCount(count());
+    syncers_.push_back([list, count] {
+        int n = count();
+        if (n != list->itemCount) list->SetItemCount(n);
+        else list->RefreshItems();
+    });
+    return list;
+}
+
+int UITKForm::RowIndex(VisualElement* e) {
+    for (; e; e = e->Parent())
+        if (e->userJson.is_object() && e->userJson.contains("i")) return e->userJson["i"].get<int>();
+    return -1;
+}
+
 // ------------------------------------------------------------------ conditions and blocks
 void UITKForm::ShowIf(VisualElement* e, std::function<bool()> pred) {
     auto state = std::make_shared<int>(-1);
@@ -558,6 +586,7 @@ void UITKForm::EnableIf(VisualElement* e, std::function<bool()> pred) {
 
 VisualElement* UITKForm::Rebuilding(std::function<std::string()> key, std::function<void(UITKForm&)> build, const std::string& cls) {
     auto* c = Add<VisualElement>();
+    c->AddClass("ed-block");
     AddClasses(c, cls);
     auto b = std::make_unique<Block>();
     b->container = c;
