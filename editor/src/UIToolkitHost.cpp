@@ -381,6 +381,8 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     }
     p.Update(ImGui::GetIO().DeltaTime);
     p.PaintRoot(list_);
+    // Toolkit content never paints outside its panel (escaping popups go to the foreground list below).
+    ImGui::PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
     Emit(ImGui::GetWindowDrawList(), origin);
     ImGui::SetCursorScreenPos(origin);
     // While a popup is open, immediate-mode widgets below it must not take the mouse.
@@ -388,9 +390,14 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     if (popup) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
     RunIMGUI(origin);
     if (popup) ImGui::PopItemFlag();
-    if (popup) {
+    if (popup && !escaping) {
         p.PaintOverlay(list_);
-        Emit(escaping ? ImGui::GetForegroundDrawList() : ImGui::GetWindowDrawList(), origin);
+        Emit(ImGui::GetWindowDrawList(), origin);
+    }
+    ImGui::PopClipRect();
+    if (popup && escaping) {
+        p.PaintOverlay(list_);
+        Emit(ImGui::GetForegroundDrawList(), origin);
     }
     DrawDebugOverlay(origin, hovered);
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + size.y));

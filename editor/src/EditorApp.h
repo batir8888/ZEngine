@@ -483,7 +483,7 @@ private:
     std::map<std::string, std::unique_ptr<UITKWindow>> uitkWindows_;
     // Draws the current ImGui window's content with a toolkit panel made by `build`; false when the IMGUI version
     // is selected (Window > UI Toolkit).
-    bool ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0);
+    bool ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0, float width = 0);
     // Asset reference field (picker, drag & drop, ping) for toolkit forms; refs are GUIDs or "builtin:..." names.
     ObjectField* AssetField(UITKForm& f, const std::string& label, std::function<std::string()> get,
                             std::function<void(const std::string&)> set, const std::string& assetType);
@@ -512,6 +512,13 @@ private:
     void BuildGameToolbarUI(UITKForm& f);
     std::string scenePopup_;          // ImGui popup the Scene toolbar asked for
     bool gameCustomRow_ = false;      // Game toolbar: custom size row shown
+    void BuildAnimationToolbarUI(UITKForm& f);
+    void BuildAnimationPropertiesUI(UITKForm& f);
+    float AnimationStripHeight();
+    void BuildAnimatorToolbarUI(UITKForm& f);
+    void BuildAnimatorParamsUI(UITKForm& f);
+    void BuildAnimatorDetailsUI(UITKForm& f);
+    bool animAddProperty_ = false;    // the toolkit "Add Property" button asked for the property popup
     ObjectField* SceneObjectField(UITKForm& f, const std::string& label, std::function<ObjectId()> get, std::function<void(ObjectId)> set);
     std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;
     void DrawUITKHierarchy();

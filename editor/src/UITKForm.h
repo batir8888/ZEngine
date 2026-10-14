@@ -176,7 +176,7 @@ std::shared_ptr<uitk::StyleSheet> FormSheet();
 class UITKWindow {
 public:
     // height > 0: a strip of that height (toolbars) instead of all the available space.
-    void Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0);
+    void Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0, float width = 0);
     UIToolkitHost* Host() { return host_.get(); }
     UITKForm* Form() { return form_.get(); }
     void Reset();
