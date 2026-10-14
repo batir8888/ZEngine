@@ -14,7 +14,7 @@ namespace prism::editor {
 
 class UIToolkitHost {
 public:
-    explicit UIToolkitHost(Renderer& renderer);
+    explicit UIToolkitHost(Renderer& renderer, const std::string& debugName = "Editor Panel");
     uitk::Panel& Panel() { return *panel_; }
     uitk::VisualElement* Root() { return panel_->Root(); }
 
@@ -24,10 +24,16 @@ public:
     // Editor-wide style sheet (font, sizes) shared by every hosted panel.
     static std::shared_ptr<uitk::StyleSheet> EditorSheet();
 
+    // UI Toolkit Debugger support: the element outlined in its panel, and "pick an element" mode across panels.
+    static uint32_t highlight;                                           // element handle (0: none)
+    static bool pickMode;
+    static std::function<void(uitk::Panel*, uitk::VisualElement*)> onPick;
+
 private:
     void Input(ImVec2 origin, bool hovered, bool active);
     void Emit(ImDrawList* dl, ImVec2 origin);
     void RunIMGUI(ImVec2 origin);
+    void DrawDebugOverlay(ImVec2 origin, bool hovered);
 
     Renderer& renderer_;
     std::unique_ptr<uitk::Panel> panel_;

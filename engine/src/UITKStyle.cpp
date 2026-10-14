@@ -950,6 +950,64 @@ bool SelectorMatches(const ComplexSelector& sel, const VisualElement& e) {
     return !sel.parts.empty() && MatchFrom(sel, (int)sel.parts.size() - 1, &e);
 }
 
+namespace {
+std::string SimpleText(const SimpleSelector& s) {
+    std::string t = s.any ? "*" : s.type;
+    if (!s.id.empty()) t += "#" + s.id;
+    for (auto& c : s.classes) t += "." + c;
+    static const std::pair<uint32_t, const char*> kP[] = {{kHover, "hover"}, {kActive, "active"}, {kFocus, "focus"}, {kChecked, "checked"},
+                                                         {kDisabled, "disabled"}, {kRoot, "root"}, {kSelected, "selected"}, {kInactive, "inactive"}};
+    for (auto& [bit, n] : kP) {
+        if (s.pseudo & bit) t += std::string(":") + n;
+        if (s.notPseudo & bit) t += std::string(":not(:") + n + ")";
+    }
+    return t;
+}
+}  // namespace
+
+std::vector<MatchedRule> MatchedRules(VisualElement& e) {
+    std::vector<std::shared_ptr<StyleSheet>> sheets;
+    if (Panel* p = e.GetPanel()) sheets = p->ThemeSheets();
+    std::vector<VisualElement*> chain;
+    for (VisualElement* a = &e; a; a = a->Parent()) chain.push_back(a);
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+        for (auto& s : (*it)->StyleSheets()) sheets.push_back(s);
+    struct M { int spec, order; MatchedRule rule; };
+    std::vector<M> found;
+    int order = 0;
+    std::function<void(const StyleSheet&)> visit = [&](const StyleSheet& sh) {
+        for (auto& imp : sh.importedSheets) visit(*imp);
+        for (const StyleRule& r : sh.rules) {
+            for (const ComplexSelector& cs : r.selectors) {
+                if (!SelectorMatches(cs, e)) continue;
+                MatchedRule m;
+                for (size_t i = 0; i < cs.parts.size(); ++i) {
+                    if (i) m.selector += cs.combinators[i - 1] == '>' ? " > " : " ";
+                    m.selector += SimpleText(cs.parts[i]);
+                }
+                m.sheet = sh.path;
+                m.line = r.line;
+                m.specificity = cs.specificity;
+                for (auto& d : r.declarations) m.declarations.push_back(d.name + ": " + TokensText(d.value));
+                found.push_back({cs.specificity, order, std::move(m)});
+                break;
+            }
+            ++order;
+        }
+    };
+    for (auto& s : sheets) visit(*s);
+    std::stable_sort(found.begin(), found.end(), [](const M& a, const M& b) { return a.spec != b.spec ? a.spec < b.spec : a.order < b.order; });
+    std::vector<MatchedRule> out;
+    for (auto& m : found) out.push_back(std::move(m.rule));
+    if (!e.InlineDeclarations().empty()) {
+        MatchedRule in;
+        in.selector = "inline style";
+        for (auto& d : e.InlineDeclarations()) in.declarations.push_back(d.name + ": " + TokensText(d.value));
+        out.push_back(std::move(in));
+    }
+    return out;
+}
+
 void ComputeStyle(VisualElement& e, const ComputedStyle* parent, const std::vector<std::shared_ptr<StyleSheet>>& sheets, ComputedStyle& out) {
     out = ComputedStyle{};
     if (parent) {

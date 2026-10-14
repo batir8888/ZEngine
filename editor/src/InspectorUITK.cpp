@@ -601,7 +601,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
 
 void EditorApp::DrawUITKInspector(GameObject& go) {
     if (!uitkInspector_) {
-        uitkInspector_ = std::make_unique<UIToolkitHost>(renderer_);
+        uitkInspector_ = std::make_unique<UIToolkitHost>(renderer_, "Inspector");
         // A theme sheet (not the root's): popups in the overlay use these rules too.
         uitkInspector_->Panel().AddThemeSheet(StyleSheet::Parse(kInspectorUss, "builtin:inspector.uss"));
     }

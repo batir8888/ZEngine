@@ -75,7 +75,7 @@ void EditorApp::DrawUIToolkitSamples() {
     ImGui::SetNextWindowSize(ImVec2(460, 640), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("UI Toolkit Samples", &showUitkSamples_)) { ImGui::End(); return; }
     if (!uitkSamples_) {
-        uitkSamples_ = std::make_unique<UIToolkitHost>(renderer_);
+        uitkSamples_ = std::make_unique<UIToolkitHost>(renderer_, "UI Toolkit Samples");
         auto doc = uitk::VisualTreeAsset::Parse(kSamplesUxml, "builtin:samples.uxml");
         for (auto& e : doc->errors) Log::Warn("samples.uxml: {}", e);
         uitk::VisualElement* root = uitkSamples_->Root();
