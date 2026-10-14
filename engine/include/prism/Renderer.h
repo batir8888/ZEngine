@@ -185,6 +185,7 @@ private:
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGISwapChain1> swapchain_;
+    bool allowTearing_ = false;   // flip-model swap chain that may present uncapped (Present(false))
     ComPtr<ID3D11RenderTargetView> bbRtv_;
     ComPtr<ID3D11Texture2D> bbTexture_;
     RenderTarget bbTarget_;
