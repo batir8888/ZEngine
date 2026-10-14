@@ -1,6 +1,7 @@
 // Tilemaps in the editor (FR-2D-02): the Tile Palette window (palettes, brushes, tools), painting in the Scene view,
 // the tile asset inspector and tilemap creation.
 #include "EditorApp.h"
+#include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
 #include "UIToolkitHost.h"
@@ -323,78 +324,92 @@ void EditorApp::DrawTilePaletteWindow() {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edit the palette: drop tiles or sprite sheets, right-click a tile to remove it");
     }
 
-    // Palette canvas.
+    // Palette canvas (a UI Toolkit canvas).
     ImVec2 avail = ImGui::GetContentRegionAvail();
     float infoH = 54;
     ImVec2 c0 = ImGui::GetCursorScreenPos();
     ImVec2 csz(std::max(avail.x, 50.0f), std::max(avail.y - infoH, 60.0f));
-    ImGui::InvisibleButton("##palcanvas", csz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-    bool hovered = ImGui::IsItemHovered();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 c1(c0.x + csz.x, c0.y + csz.y);
-    dl->AddRectFilled(c0, c1, IM_COL32(32, 33, 37, 255));
-    dl->PushClipRect(c0, c1, true);
-    float z = tiles_.zoom;
-    if (hovered && ImGui::GetIO().MouseWheel != 0) tiles_.zoom = std::clamp(z * (ImGui::GetIO().MouseWheel > 0 ? 1.15f : 1 / 1.15f), 16.0f, 128.0f);
-    if (hovered && ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
-        tiles_.pan.x += ImGui::GetIO().MouseDelta.x;
-        tiles_.pan.y += ImGui::GetIO().MouseDelta.y;
-    }
-    ImVec2 origin(c0.x + 12 + tiles_.pan.x, c0.y + 12 + tiles_.pan.y);
-    auto cellPos = [&](int x, int y) { return ImVec2(origin.x + x * z, origin.y + (-y) * z); };   // palette y grows upwards
-    ImVec2 m = ImGui::GetIO().MousePos;
-    int mx = (int)std::floor((m.x - origin.x) / z), my = -(int)std::floor((m.y - origin.y) / z);
-    if (pal) {
-        for (auto& c : pal->cells) {
-            ImVec2 p = cellPos(c.x, c.y);
-            if (auto t = TileLibrary::Load(c.tile))
-                DrawSheetCell(t->sprite, t->columns, t->rows, t->frames.empty() ? 0 : t->frames[0], ImVec2(z - 2, z - 2), t->color, dl, ImVec2(p.x + 1, p.y + 1));
-            else
-                dl->AddRect(p, ImVec2(p.x + z, p.y + z), IM_COL32(200, 80, 80, 255));
-            auto t = TileLibrary::Load(c.tile);
-            if (t && t->kind != TileAsset::Simple)
-                dl->AddText(ImVec2(p.x + 3, p.y + 2), IM_COL32(255, 255, 255, 220), t->kind == TileAsset::Rule ? "R" : "A");
+    bool openSlice = false;
+    static UITKCanvas* palette = new UITKCanvas("Tile Palette");
+    palette->Draw(renderer_, "##palcanvas", csz, [&](UITKCanvas& dl) {
+        const bool hovered = dl.hovered;
+        const ImVec2 p0 = dl.Origin(), p1 = dl.Max();
+        dl.AddRectFilled(p0, p1, IM_COL32(32, 33, 37, 255));
+        dl.PushClipRect(p0, p1);
+        float z = tiles_.zoom;
+        if (hovered && dl.wheel != 0) tiles_.zoom = std::clamp(z * (dl.wheel > 0 ? 1.15f : 1 / 1.15f), 16.0f, 128.0f);
+        if (dl.Dragging(2)) {
+            tiles_.pan.x += dl.mouseDelta.x;
+            tiles_.pan.y += dl.mouseDelta.y;
         }
-        // Brush highlight.
-        for (auto& c : pal->cells)
-            for (auto& b : tiles_.brush)
-                if (b.tile == c.tile && tiles_.brushFromPalette) {
-                    ImVec2 p = cellPos(c.x, c.y);
-                    dl->AddRect(p, ImVec2(p.x + z, p.y + z), IM_COL32(90, 200, 255, 255), 0, 0, 2.0f);
-                }
-    } else {
-        dl->AddText(ImVec2(c0.x + 12, c0.y + 12), IM_COL32(170, 170, 170, 255), "No palette. Choose or create one above,");
-        dl->AddText(ImVec2(c0.x + 12, c0.y + 30), IM_COL32(170, 170, 170, 255), "then drop a sprite sheet or tiles here.");
-    }
-    // Selection: click picks one tile, drag picks a block (the brush keeps its layout).
-    if (pal && hovered && ImGui::IsMouseClicked(0)) { tiles_.palDrag = true; tiles_.palX0 = mx; tiles_.palY0 = my; }
-    if (tiles_.palDrag) {
-        int x0 = std::min(tiles_.palX0, mx), x1 = std::max(tiles_.palX0, mx), y0 = std::min(tiles_.palY0, my), y1 = std::max(tiles_.palY0, my);
-        dl->AddRect(cellPos(x0, y1), ImVec2(cellPos(x1, y0).x + z, cellPos(x1, y0).y + z), IM_COL32(255, 220, 90, 255), 0, 0, 1.5f);
-        if (ImGui::IsMouseReleased(0)) {
-            tiles_.palDrag = false;
-            std::vector<TilesState::BrushCell> brush;
+        ImVec2 origin(p0.x + 12 + tiles_.pan.x, p0.y + 12 + tiles_.pan.y);
+        auto cellPos = [&](int x, int y) { return ImVec2(origin.x + x * z, origin.y + (-y) * z); };   // palette y grows upwards
+        ImVec2 m = dl.mouse;
+        int mx = (int)std::floor((m.x - origin.x) / z), my = -(int)std::floor((m.y - origin.y) / z);
+        // One cell of a sprite sheet (the tile's first frame), or its tint when it has no sheet.
+        auto sheetCell = [&](const TileAsset& t, ImVec2 at, ImVec2 size) {
+            int cols = std::max(t.columns, 1), rws = std::max(t.rows, 1);
+            int frame = std::clamp(t.frames.empty() ? 0 : t.frames[0], 0, cols * rws - 1);
+            ImVec2 uv0((float)(frame % cols) / cols, (float)(frame / cols) / rws), uv1(uv0.x + 1.0f / cols, uv0.y + 1.0f / rws);
+            ImU32 col = ImGui::ColorConvertFloat4ToU32(ImVec4(t.color.r, t.color.g, t.color.b, t.color.a));
+            std::shared_ptr<Texture> tex = t.sprite.empty() ? nullptr : db.LoadTexture(t.sprite);
+            if (tex) dl.AddImage(tex.get(), at, ImVec2(at.x + size.x, at.y + size.y), uv0, uv1, col);
+            else dl.AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), col);
+        };
+        if (pal) {
+            for (auto& c : pal->cells) {
+                ImVec2 p = cellPos(c.x, c.y);
+                auto t = TileLibrary::Load(c.tile);
+                if (t) sheetCell(*t, ImVec2(p.x + 1, p.y + 1), ImVec2(z - 2, z - 2));
+                else dl.AddRect(p, ImVec2(p.x + z, p.y + z), IM_COL32(200, 80, 80, 255));
+                if (t && t->kind != TileAsset::Simple)
+                    dl.AddText(ImVec2(p.x + 3, p.y + 2), IM_COL32(255, 255, 255, 220), t->kind == TileAsset::Rule ? "R" : "A");
+            }
+            // Brush highlight.
             for (auto& c : pal->cells)
-                if (c.x >= x0 && c.x <= x1 && c.y >= y0 && c.y <= y1) brush.push_back({c.x - x0, c.y - y0, c.tile, 0});
-            if (!brush.empty()) {
-                tiles_.brush = brush;
-                tiles_.brushFromPalette = true;
-                tiles_.flags = 0;
-                if (tiles_.tool == 0 || tiles_.tool == 4 || tiles_.tool == 5) tiles_.tool = 1;
-                if (brush.size() == 1) { selectedAsset_ = db.PathFromRef(brush[0].tile); selected_ = 0; }
+                for (auto& b : tiles_.brush)
+                    if (b.tile == c.tile && tiles_.brushFromPalette) {
+                        ImVec2 p = cellPos(c.x, c.y);
+                        dl.AddRect(p, ImVec2(p.x + z, p.y + z), IM_COL32(90, 200, 255, 255), 0, 2.0f);
+                    }
+            // Hovered cell.
+            if (hovered && !tiles_.palDrag) dl.AddRect(cellPos(mx, my), ImVec2(cellPos(mx, my).x + z, cellPos(mx, my).y + z), IM_COL32(255, 255, 255, 60));
+        } else {
+            dl.AddText(ImVec2(p0.x + 12, p0.y + 12), IM_COL32(170, 170, 170, 255), "No palette. Choose or create one above,");
+            dl.AddText(ImVec2(p0.x + 12, p0.y + 30), IM_COL32(170, 170, 170, 255), "then drop a sprite sheet or tiles here.");
+        }
+        // Selection: click picks one tile, drag picks a block (the brush keeps its layout).
+        if (pal && dl.Clicked(0)) { tiles_.palDrag = true; tiles_.palX0 = mx; tiles_.palY0 = my; }
+        if (tiles_.palDrag) {
+            int x0 = std::min(tiles_.palX0, mx), x1 = std::max(tiles_.palX0, mx), y0 = std::min(tiles_.palY0, my), y1 = std::max(tiles_.palY0, my);
+            dl.AddRect(cellPos(x0, y1), ImVec2(cellPos(x1, y0).x + z, cellPos(x1, y0).y + z), IM_COL32(255, 220, 90, 255), 0, 1.5f);
+            if (!dl.Down(0) || !pal) {
+                tiles_.palDrag = false;
+                std::vector<TilesState::BrushCell> brush;
+                if (pal)
+                    for (auto& c : pal->cells)
+                        if (c.x >= x0 && c.x <= x1 && c.y >= y0 && c.y <= y1) brush.push_back({c.x - x0, c.y - y0, c.tile, 0});
+                if (!brush.empty()) {
+                    tiles_.brush = brush;
+                    tiles_.brushFromPalette = true;
+                    tiles_.flags = 0;
+                    if (tiles_.tool == 0 || tiles_.tool == 4 || tiles_.tool == 5) tiles_.tool = 1;
+                    if (brush.size() == 1) { selectedAsset_ = db.PathFromRef(brush[0].tile); selected_ = 0; }
+                }
             }
         }
-    }
-    // Editing the palette: right-click removes, drops add.
-    if (pal && tiles_.editPalette && hovered && ImGui::IsMouseClicked(1)) {
-        TilePaletteAsset p = *pal;
-        p.cells.erase(std::remove_if(p.cells.begin(), p.cells.end(), [&](auto& c) { return c.x == mx && c.y == my; }), p.cells.end());
-        TileLibrary::SavePalette(tiles_.palette, p);
-    }
-    dl->PopClipRect();
-    if (pal && ImGui::BeginDragDropTarget()) {
-        if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_ASSET")) {
-            std::string path((const char*)pl->Data, pl->DataSize - 1);
+        // Editing the palette: right-click removes, drops add.
+        if (pal && tiles_.editPalette && dl.Clicked(1)) {
+            TilePaletteAsset p = *pal;
+            p.cells.erase(std::remove_if(p.cells.begin(), p.cells.end(), [&](auto& c) { return c.x == mx && c.y == my; }), p.cells.end());
+            TileLibrary::SavePalette(tiles_.palette, p);
+        }
+        if (pal && dl.DragOver().is_object()) dl.AddRect(cellPos(mx, my), ImVec2(cellPos(mx, my).x + z, cellPos(mx, my).y + z), IM_COL32(90, 200, 255, 200), 0, 2.0f);
+        dl.PopClipRect();
+        const Json& drop = dl.Dropped();
+        if (pal && drop.is_object() && drop.value("type", std::string()) == "asset") {
+            std::string path = drop.value("path", std::string());
             const AssetRecord* r = db.FindByPath(path);
             if (r && r->type == AssetType::Tile) {
                 TilePaletteAsset p = *pal;
@@ -408,11 +423,13 @@ void EditorApp::DrawTilePaletteWindow() {
                     tiles_.sliceCols = tex->width % 32 == 0 ? std::max(1, tex->width / 32) : 1;
                     tiles_.sliceRows = tex->height % 32 == 0 ? std::max(1, tex->height / 32) : 1;
                 }
-                if (uitk) tiles_.sliceOpen = true;
-                else ImGui::OpenPopup("Slice Sprite Sheet");
+                openSlice = true;
             }
         }
-        ImGui::EndDragDropTarget();
+    });
+    if (openSlice) {
+        if (uitk) tiles_.sliceOpen = true;
+        else ImGui::OpenPopup("Slice Sprite Sheet");
     }
     if (uitk && tiles_.sliceOpen)
         ToolkitModal("Slice Sprite Sheet", ImVec2(460, 0), [this](UITKForm& f) { BuildSliceSheetUI(f); }, [this] { return tiles_.sliceOpen; });
@@ -626,6 +643,7 @@ bool EditorApp::TileTestCommand(const std::string& c) {
         showTilePalette_ = true;
         return true;
     }
+    if (c.rfind("palette-select:", 0) == 0) { tiles_.palette = db.RefFromPath(c.substr(15)); showTilePalette_ = true; return true; }
     if (c.rfind("palette-slice:", 0) == 0) {   // palette-slice:<sheet path>|columns rows
         std::string a = c.substr(14);
         size_t bar = a.find('|');
