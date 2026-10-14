@@ -167,6 +167,28 @@ uitk::Key KeyFromVk(int vk) {
         case 'Z': return uitk::Key::Z;
         case 'Y': return uitk::Key::Y;
         case VK_F2: return uitk::Key::F2;
+        case 'B': return uitk::Key::B;
+        case 'D': return uitk::Key::D;
+        case 'E': return uitk::Key::E;
+        case 'F': return uitk::Key::F;
+        case 'G': return uitk::Key::G;
+        case 'H': return uitk::Key::H;
+        case 'I': return uitk::Key::I;
+        case 'J': return uitk::Key::J;
+        case 'K': return uitk::Key::K;
+        case 'L': return uitk::Key::L;
+        case 'M': return uitk::Key::M;
+        case 'N': return uitk::Key::N;
+        case 'O': return uitk::Key::O;
+        case 'P': return uitk::Key::P;
+        case 'Q': return uitk::Key::Q;
+        case 'R': return uitk::Key::R;
+        case 'S': return uitk::Key::S;
+        case 'T': return uitk::Key::T;
+        case 'U': return uitk::Key::U;
+        case 'W': return uitk::Key::W;
+        case VK_OEM_4: return uitk::Key::LeftBracket;
+        case VK_OEM_6: return uitk::Key::RightBracket;
         default: return uitk::Key::None;
     }
 }

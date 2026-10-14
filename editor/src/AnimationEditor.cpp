@@ -7,6 +7,7 @@
 #include "EditorApp.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
+#include "CanvasUITK.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
 #include "ScriptIde.h"
@@ -637,17 +638,15 @@ void EditorApp::DrawAnimationWindow() {
         ImGui::SameLine();
     }
 
-    ImGui::BeginChild("##timeline", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    {
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        ImVec2 p0 = ImGui::GetCursorScreenPos();
-        ImVec2 avail = ImGui::GetContentRegionAvail();
+    // Dope sheet / curves: a UI Toolkit canvas.
+    static UITKCanvas* sheet = new UITKCanvas("Animation Dope Sheet");
+    sheet->Draw(renderer_, "##timeline", ImVec2(0, 0), [&](UITKCanvas& dl) {
+        ImVec2 p0 = dl.Origin();
+        ImVec2 avail = dl.Size();
         const float rulerH = 24.0f, rowH = 22.0f;
         ImVec2 p1(p0.x + avail.x, p0.y + avail.y);
-        ImGui::InvisibleButton("##canvas", avail, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-        const bool hovered = ImGui::IsItemHovered();
-        ImGuiIO& io = ImGui::GetIO();
-        ImVec2 mouse = io.MousePos;
+        const bool hovered = dl.hovered;
+        ImVec2 mouse = dl.mouse;
 
         auto tToX = [&](float t) { return p0.x + (t - a.scroll) * a.zoom; };
         auto xToT = [&](float x) { return (x - p0.x) / a.zoom + a.scroll; };
@@ -669,18 +668,18 @@ void EditorApp::DrawAnimationWindow() {
         auto yToV = [&](float y) { return vmin + (curveBottom - y) / (curveBottom - curveTop) * (vmax - vmin); };
 
         // Zoom / pan.
-        if (hovered && io.MouseWheel != 0.0f) {
-            if (io.KeyCtrl) {
+        if (hovered && dl.wheel != 0.0f) {
+            if (dl.ctrl) {
                 float tUnder = xToT(mouse.x);
-                a.zoom = Clamp(a.zoom * (io.MouseWheel > 0 ? 1.15f : 1.0f / 1.15f), 20.0f, 2000.0f);
+                a.zoom = Clamp(a.zoom * (dl.wheel > 0 ? 1.15f : 1.0f / 1.15f), 20.0f, 2000.0f);
                 a.scroll = tUnder - (mouse.x - p0.x) / a.zoom;
             } else {
-                a.scroll -= io.MouseWheel * 40.0f / a.zoom;
+                a.scroll -= dl.wheel * 40.0f / a.zoom;
             }
         }
 
-        dl->PushClipRect(p0, p1, true);
-        dl->AddRectFilled(p0, p1, IM_COL32(30, 31, 34, 255));
+        dl.PushClipRect(p0, p1);
+        dl.AddRectFilled(p0, p1, IM_COL32(30, 31, 34, 255));
 
         // Grid.
         float step = 1.0f;
@@ -688,30 +687,30 @@ void EditorApp::DrawAnimationWindow() {
             if (s * a.zoom >= 50.0f) { step = s; break; }
         for (float t = std::floor(a.scroll / step) * step; tToX(t) < p1.x; t += step) {
             float x = tToX(t);
-            dl->AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), IM_COL32(255, 255, 255, 18));
+            dl.AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), IM_COL32(255, 255, 255, 18));
             char lbl[24];
             std::snprintf(lbl, sizeof(lbl), "%.2g", t);
-            dl->AddText(ImVec2(x + 3, p0.y + 5), IM_COL32(170, 172, 180, 255), lbl);
+            dl.AddText(ImVec2(x + 3, p0.y + 5), IM_COL32(170, 172, 180, 255), lbl);
         }
-        dl->AddRectFilled(p0, ImVec2(p1.x, p0.y + rulerH), IM_COL32(40, 41, 46, 255));
+        dl.AddRectFilled(p0, ImVec2(p1.x, p0.y + rulerH), IM_COL32(40, 41, 46, 255));
         for (float t = std::floor(a.scroll / step) * step; tToX(t) < p1.x; t += step) {
             float x = tToX(t);
-            dl->AddLine(ImVec2(x, p0.y + rulerH - 8), ImVec2(x, p0.y + rulerH), IM_COL32(200, 200, 205, 255));
+            dl.AddLine(ImVec2(x, p0.y + rulerH - 8), ImVec2(x, p0.y + rulerH), IM_COL32(200, 200, 205, 255));
             char lbl[24];
             std::snprintf(lbl, sizeof(lbl), "%.2g", t);
-            dl->AddText(ImVec2(x + 3, p0.y + 5), IM_COL32(170, 172, 180, 255), lbl);
+            dl.AddText(ImVec2(x + 3, p0.y + 5), IM_COL32(170, 172, 180, 255), lbl);
         }
         // Clip end marker.
         {
             float x = tToX(clip.length);
-            dl->AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), IM_COL32(220, 160, 60, 140), 1.5f);
+            dl.AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), IM_COL32(220, 160, 60, 140), 1.5f);
         }
         // Animation event markers on the ruler.
         for (size_t i = 0; i < clip.events.size(); ++i) {
             float x = tToX(clip.events[i].time);
             ImU32 col = (int)i == a.selEvent ? IM_COL32(255, 220, 120, 255) : IM_COL32(235, 235, 240, 220);
-            dl->AddTriangleFilled(ImVec2(x - 5, p0.y + rulerH - 10), ImVec2(x + 5, p0.y + rulerH - 10), ImVec2(x, p0.y + rulerH), col);
-            dl->AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), (col & 0x00FFFFFF) | (60u << 24));
+            dl.AddTriangleFilled(ImVec2(x - 5, p0.y + rulerH - 10), ImVec2(x + 5, p0.y + rulerH - 10), ImVec2(x, p0.y + rulerH), col);
+            dl.AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), (col & 0x00FFFFFF) | (60u << 24));
         }
 
         // Hit testing of keys.
@@ -739,8 +738,8 @@ void EditorApp::DrawAnimationWindow() {
             for (int bi = 0; bi < (int)clip.bindings.size(); ++bi) {
                 float y = p0.y + rulerH + rowH * (float)bi;
                 if (y > p1.y) break;
-                if (bi == a.selBinding) dl->AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + rowH), IM_COL32(60, 95, 150, 60));
-                else if (bi & 1) dl->AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + rowH), IM_COL32(255, 255, 255, 6));
+                if (bi == a.selBinding) dl.AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + rowH), IM_COL32(60, 95, 150, 60));
+                else if (bi & 1) dl.AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + rowH), IM_COL32(255, 255, 255, 6));
                 auto& keys = clip.bindings[(size_t)bi].curve.keys;
                 for (int ki = 0; ki < (int)keys.size(); ++ki) {
                     ImVec2 c = keyPos(bi, ki);
@@ -748,8 +747,8 @@ void EditorApp::DrawAnimationWindow() {
                     bool hot = bi == hitBinding && ki == hitKey;
                     ImU32 col = sel ? IM_COL32(255, 200, 70, 255) : hot ? IM_COL32(255, 255, 255, 255) : IM_COL32(150, 200, 255, 255);
                     float r = 5.5f;
-                    dl->AddQuadFilled(ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y), col);
-                    dl->AddQuad(ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y), IM_COL32(0, 0, 0, 160));
+                    dl.AddQuadFilled(ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y), col);
+                    dl.AddQuad(ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y), IM_COL32(0, 0, 0, 160));
                 }
             }
         } else if (a.selBinding >= 0 && a.selBinding < (int)clip.bindings.size()) {
@@ -757,10 +756,10 @@ void EditorApp::DrawAnimationWindow() {
             for (int i = 0; i <= 4; ++i) {
                 float v = vmin + (vmax - vmin) * (float)i / 4.0f;
                 float y = vToY(v);
-                dl->AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y), IM_COL32(255, 255, 255, 18));
+                dl.AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y), IM_COL32(255, 255, 255, 18));
                 char lbl[24];
                 std::snprintf(lbl, sizeof(lbl), "%.3g", v);
-                dl->AddText(ImVec2(p0.x + 4, y - 14), IM_COL32(150, 152, 160, 255), lbl);
+                dl.AddText(ImVec2(p0.x + 4, y - 14), IM_COL32(150, 152, 160, 255), lbl);
             }
             auto& curve = clip.bindings[(size_t)a.selBinding].curve;
             const int samples = std::max(2, (int)((p1.x - p0.x) / 3));
@@ -768,24 +767,24 @@ void EditorApp::DrawAnimationWindow() {
             for (int i = 0; i < samples; ++i) {
                 float t = xToT(p0.x + (p1.x - p0.x) * (float)i / (float)(samples - 1));
                 ImVec2 pt(tToX(t), vToY(curve.Evaluate(t)));
-                if (i > 0) dl->AddLine(prev, pt, IM_COL32(110, 220, 140, 255), 2.0f);
+                if (i > 0) dl.AddLine(prev, pt, IM_COL32(110, 220, 140, 255), 2.0f);
                 prev = pt;
             }
             for (int ki = 0; ki < (int)curve.keys.size(); ++ki) {
                 ImVec2 c = keyPos(a.selBinding, ki);
                 bool sel = ki == a.selKey;
-                dl->AddCircleFilled(c, 5.0f, sel ? IM_COL32(255, 200, 70, 255) : IM_COL32(230, 235, 245, 255));
-                dl->AddCircle(c, 5.0f, IM_COL32(0, 0, 0, 180));
+                dl.AddCircleFilled(c, 5.0f, sel ? IM_COL32(255, 200, 70, 255) : IM_COL32(230, 235, 245, 255));
+                dl.AddCircle(c, 5.0f, IM_COL32(0, 0, 0, 180));
             }
         }
 
         // Time cursor.
         {
             float x = tToX(a.time);
-            dl->AddLine(ImVec2(x, p0.y), ImVec2(x, p1.y), IM_COL32(235, 70, 60, 255), 2.0f);
-            dl->AddTriangleFilled(ImVec2(x - 6, p0.y), ImVec2(x + 6, p0.y), ImVec2(x, p0.y + 10), IM_COL32(235, 70, 60, 255));
+            dl.AddLine(ImVec2(x, p0.y), ImVec2(x, p1.y), IM_COL32(235, 70, 60, 255), 2.0f);
+            dl.AddTriangleFilled(ImVec2(x - 6, p0.y), ImVec2(x + 6, p0.y), ImVec2(x, p0.y + 10), IM_COL32(235, 70, 60, 255));
         }
-        dl->PopClipRect();
+        dl.PopClipRect();
 
         // ---- interaction ------------------------------------------------------
         auto commitKeys = [&]() {
@@ -794,7 +793,7 @@ void EditorApp::DrawAnimationWindow() {
             a.needPose = true;
         };
         if (hovered && editing) {
-            if (ImGui::IsMouseClicked(0)) {
+            if (dl.Clicked(0)) {
                 if (mouse.y < p0.y + rulerH) {
                     a.drag = AnimEdit::Drag::Scrub;
                 } else if (hitBinding >= 0) {
@@ -807,7 +806,7 @@ void EditorApp::DrawAnimationWindow() {
                         if (row >= 0 && row < (int)clip.bindings.size()) a.selBinding = row;
                     }
                     a.selKey = -1;
-                    if (ImGui::IsMouseDoubleClicked(0) && a.selBinding >= 0 && a.selBinding < (int)clip.bindings.size()) {
+                    if (dl.DoubleClicked(0) && a.selBinding >= 0 && a.selBinding < (int)clip.bindings.size()) {
                         auto& curve = clip.bindings[(size_t)a.selBinding].curve;
                         float t = std::max(0.0f, xToT(mouse.x));
                         a.selKey = curve.SetKey(t, curve.Evaluate(t));
@@ -815,30 +814,30 @@ void EditorApp::DrawAnimationWindow() {
                     }
                 }
             }
-            if (ImGui::IsMouseClicked(2)) a.drag = AnimEdit::Drag::Pan;
-            if (ImGui::IsMouseClicked(1) && hitBinding >= 0) {
+            if (dl.Clicked(2)) a.drag = AnimEdit::Drag::Pan;
+            if (dl.Clicked(1) && hitBinding >= 0) {
                 a.selBinding = hitBinding;
                 a.selKey = hitKey;
                 menu::OpenPopup("##keyctx");
             }
         }
         if (a.drag != AnimEdit::Drag::None) {
-            bool down = a.drag == AnimEdit::Drag::Pan ? ImGui::IsMouseDown(2) : ImGui::IsMouseDown(0);
+            bool down = a.drag == AnimEdit::Drag::Pan ? dl.Down(2) : dl.Down(0);
             if (!down) {
                 if (a.drag == AnimEdit::Drag::Key) commitKeys();
                 a.drag = AnimEdit::Drag::None;
             } else if (a.drag == AnimEdit::Drag::Scrub) {
                 a.time = std::max(0.0f, xToT(mouse.x));
-                if (io.KeyCtrl) a.time = std::round(a.time * 60.0f) / 60.0f;
+                if (dl.ctrl) a.time = std::round(a.time * 60.0f) / 60.0f;
                 a.needPose = true;
             } else if (a.drag == AnimEdit::Drag::Pan) {
-                a.scroll -= io.MouseDelta.x / a.zoom;
+                a.scroll -= dl.mouseDelta.x / a.zoom;
             } else if (a.drag == AnimEdit::Drag::Key && a.selBinding >= 0 && a.selKey >= 0) {
                 auto& curve = clip.bindings[(size_t)a.selBinding].curve;
                 if (a.selKey < (int)curve.keys.size()) {
                     Keyframe k = curve.keys[(size_t)a.selKey];
                     k.time = std::max(0.0f, xToT(mouse.x));
-                    if (io.KeyCtrl) k.time = std::round(k.time * 60.0f) / 60.0f;
+                    if (dl.ctrl) k.time = std::round(k.time * 60.0f) / 60.0f;
                     if (a.curves) k.value = yToV(mouse.y);
                     curve.keys.erase(curve.keys.begin() + a.selKey);
                     a.selKey = curve.SetKey(k.time, k.value, k.mode, 1e-6f);
@@ -866,14 +865,13 @@ void EditorApp::DrawAnimationWindow() {
             }
             menu::EndPopup();
         }
-        if (ImGui::IsWindowFocused() && editing && ImGui::IsKeyPressed(ImGuiKey_Delete) && a.selBinding >= 0 &&
+        if (dl.focused && editing && dl.KeyPressed(uitk::Key::Delete) && a.selBinding >= 0 &&
             a.selBinding < (int)clip.bindings.size() && a.selKey >= 0) {
             clip.bindings[(size_t)a.selBinding].curve.RemoveKey(a.selKey);
             a.selKey = -1;
             commitKeys();
         }
-    }
-    ImGui::EndChild();
+    });
 
     // Persist edits when no drag is in progress.
     if (a.clipDirty && a.drag == AnimEdit::Drag::None && !ImGui::IsMouseDown(0)) {
@@ -1081,23 +1079,23 @@ void EditorApp::DrawAnimatorWindow() {
     }
 
     // ---- right: graph + details ---------------------------------------------------
-    ImGui::BeginChild("##graph", ImVec2(-310, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    {
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        ImVec2 p0 = ImGui::GetCursorScreenPos();
-        ImVec2 avail = ImGui::GetContentRegionAvail();
+    // State graph: a UI Toolkit canvas.
+    static UITKCanvas* graph = new UITKCanvas("Animator Graph");
+    const ImVec2 graphAt = ImGui::GetCursorScreenPos();
+    const float graphW = std::max(50.0f, ImGui::GetContentRegionAvail().x - 310.0f);
+    graph->Draw(renderer_, "##graph", ImVec2(graphW, 0), [&](UITKCanvas& dl) {
+        ImVec2 p0 = dl.Origin();
+        ImVec2 avail = dl.Size();
         ImVec2 p1(p0.x + avail.x, p0.y + avail.y);
-        ImGui::InvisibleButton("##gcanvas", avail, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-        const bool hovered = ImGui::IsItemHovered();
-        ImGuiIO& io = ImGui::GetIO();
-        ImVec2 mouse = io.MousePos;
+        const bool hovered = dl.hovered;
+        ImVec2 mouse = dl.mouse;
 
-        dl->PushClipRect(p0, p1, true);
-        dl->AddRectFilled(p0, p1, IM_COL32(28, 29, 32, 255));
+        dl.PushClipRect(p0, p1);
+        dl.AddRectFilled(p0, p1, IM_COL32(28, 29, 32, 255));
         for (float x = std::fmod(a.pan.x, 24.0f); x < avail.x; x += 24.0f)
-            dl->AddLine(ImVec2(p0.x + x, p0.y), ImVec2(p0.x + x, p1.y), IM_COL32(255, 255, 255, 10));
+            dl.AddLine(ImVec2(p0.x + x, p0.y), ImVec2(p0.x + x, p1.y), IM_COL32(255, 255, 255, 10));
         for (float y = std::fmod(a.pan.y, 24.0f); y < avail.y; y += 24.0f)
-            dl->AddLine(ImVec2(p0.x, p0.y + y), ImVec2(p1.x, p0.y + y), IM_COL32(255, 255, 255, 10));
+            dl.AddLine(ImVec2(p0.x, p0.y + y), ImVec2(p1.x, p0.y + y), IM_COL32(255, 255, 255, 10));
 
         const ImVec2 nodeSize(140, 36);
         auto nodePos = [&](int idx) {
@@ -1138,19 +1136,19 @@ void EditorApp::DrawAnimatorWindow() {
             bool sel = (int)i == a.selTransition;
             if (hovered && distToSegment(mouse, s0, s1) < 6.0f) hitTransition = (int)i;
             ImU32 col = sel ? IM_COL32(255, 200, 70, 255) : (int)i == hitTransition ? IM_COL32(255, 255, 255, 255) : IM_COL32(170, 175, 190, 255);
-            dl->AddLine(s0, s1, col, 2.0f);
+            dl.AddLine(s0, s1, col, 2.0f);
             ImVec2 d(s1.x - s0.x, s1.y - s0.y);
             float dl2 = std::max(1.0f, std::sqrt(d.x * d.x + d.y * d.y));
             ImVec2 u(d.x / dl2, d.y / dl2), n(-u.y, u.x);
             ImVec2 tip = s1;
-            dl->AddTriangleFilled(tip, ImVec2(tip.x - u.x * 10 + n.x * 5, tip.y - u.y * 10 + n.y * 5),
+            dl.AddTriangleFilled(tip, ImVec2(tip.x - u.x * 10 + n.x * 5, tip.y - u.y * 10 + n.y * 5),
                                   ImVec2(tip.x - u.x * 10 - n.x * 5, tip.y - u.y * 10 - n.y * 5), col);
         }
 
         // Link being created.
         if (a.linkFrom != -2) {
             ImVec2 c0 = nodeCenter(a.linkFrom);
-            dl->AddLine(edgePoint(c0, mouse), mouse, IM_COL32(120, 200, 255, 255), 2.0f);
+            dl.AddLine(edgePoint(c0, mouse), mouse, IM_COL32(120, 200, 255, 255), 2.0f);
         }
 
         // Nodes (index -1 is the Any State node).
@@ -1169,24 +1167,24 @@ void EditorApp::DrawAnimatorWindow() {
             bool isDefault = !isAny && ctl.states[(size_t)idx].name == ctl.defaultState;
             bool isLive = !isAny && !liveState.empty() && ctl.states[(size_t)idx].name == liveState;
             ImU32 fill = isAny ? IM_COL32(60, 150, 160, 255) : isDefault ? IM_COL32(205, 120, 40, 255) : IM_COL32(70, 74, 84, 255);
-            dl->AddRectFilled(np, np1, fill, 6.0f);
+            dl.AddRectFilled(np, np1, fill, 6.0f);
             if (isLive) {
                 float w = nodeSize.x * Clamp(liveNorm - std::floor(liveNorm), 0.0f, 1.0f);
-                dl->AddRectFilled(ImVec2(np.x, np1.y - 5), ImVec2(np.x + w, np1.y), IM_COL32(110, 220, 140, 255), 2.0f);
+                dl.AddRectFilled(ImVec2(np.x, np1.y - 5), ImVec2(np.x + w, np1.y), IM_COL32(110, 220, 140, 255), 2.0f);
             }
             bool sel = idx == a.selState && a.selTransition < 0;
-            dl->AddRect(np, np1, sel ? IM_COL32(255, 220, 90, 255) : IM_COL32(0, 0, 0, 200), 6.0f, 0, sel ? 3.0f : 1.5f);
+            dl.AddRect(np, np1, sel ? IM_COL32(255, 220, 90, 255) : IM_COL32(0, 0, 0, 200), 6.0f, 0, sel ? 3.0f : 1.5f);
             std::string label = isAny ? "Any State" : ctl.states[(size_t)idx].name;
-            ImVec2 ts = ImGui::CalcTextSize(label.c_str());
-            dl->AddText(ImVec2(np.x + (nodeSize.x - ts.x) * 0.5f, np.y + (nodeSize.y - ts.y) * 0.5f - 2), IM_COL32(245, 245, 250, 255), label.c_str());
+            ImVec2 ts = dl.CalcTextSize(label.c_str());
+            dl.AddText(ImVec2(np.x + (nodeSize.x - ts.x) * 0.5f, np.y + (nodeSize.y - ts.y) * 0.5f - 2), IM_COL32(245, 245, 250, 255), label.c_str());
         }
-        dl->PopClipRect();
+        dl.PopClipRect();
 
         // Interaction.
         const bool editing = e.State() == PlayState::Edit;
         if (hovered) {
-            if (io.MouseWheel != 0.0f && io.KeyCtrl) {}  // (reserved)
-            if (ImGui::IsMouseClicked(0)) {
+            if (dl.wheel != 0.0f && dl.ctrl) {}  // (reserved)
+            if (dl.Clicked(0)) {
                 if (a.linkFrom != -2) {
                     if (hitNode >= 0 && hitNode != a.linkFrom) {
                         AnimTransition t;
@@ -1213,25 +1211,25 @@ void EditorApp::DrawAnimatorWindow() {
                     a.selTransition = -1;
                 }
             }
-            if (ImGui::IsMouseClicked(1)) {
+            if (dl.Clicked(1)) {
                 a.selState = hitNode >= 0 ? hitNode : a.selState;
                 a.ctxMouse = mouse;
                 menu::OpenPopup(hitNode >= 0 ? "##statectx" : hitNode == -1 ? "##anyctx" : "##canvasctx");
             }
         }
         if (a.dragState >= 0) {
-            if (ImGui::IsMouseDown(0) && editing) {
+            if (dl.Down(0) && editing) {
                 AnimState& s = ctl.states[(size_t)a.dragState];
-                s.position.x += io.MouseDelta.x;
-                s.position.y += io.MouseDelta.y;
-                if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) changed = true;
+                s.position.x += dl.mouseDelta.x;
+                s.position.y += dl.mouseDelta.y;
+                if (dl.mouseDelta.x != 0 || dl.mouseDelta.y != 0) changed = true;
             } else {
                 a.dragState = -1;
             }
         }
-        if (ImGui::IsMouseDragging(2) && hovered) {
-            a.pan.x += io.MouseDelta.x;
-            a.pan.y += io.MouseDelta.y;
+        if (dl.Dragging(2) && hovered) {
+            a.pan.x += dl.mouseDelta.x;
+            a.pan.y += dl.mouseDelta.y;
         }
         if (menu::BeginPopup("##canvasctx")) {
             if (menu::MenuItem("Create State") && editing) {
@@ -1267,15 +1265,14 @@ void EditorApp::DrawAnimatorWindow() {
             if (menu::MenuItem("Make Transition") && editing) a.linkFrom = -1;
             menu::EndPopup();
         }
-        if (ImGui::IsWindowFocused() && editing && ImGui::IsKeyPressed(ImGuiKey_Delete) && a.selTransition >= 0 &&
+        if (dl.focused && editing && dl.KeyPressed(uitk::Key::Delete) && a.selTransition >= 0 &&
             a.selTransition < (int)ctl.transitions.size()) {
             ctl.transitions.erase(ctl.transitions.begin() + a.selTransition);
             a.selTransition = -1;
             changed = true;
         }
-    }
-    ImGui::EndChild();
-    ImGui::SameLine();
+    });
+    ImGui::SetCursorScreenPos(ImVec2(graphAt.x + graphW + ImGui::GetStyle().ItemSpacing.x, graphAt.y));
 
     // ---- details ---------------------------------------------------------------------
     if (uitk) {

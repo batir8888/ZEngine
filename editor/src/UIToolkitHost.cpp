@@ -73,14 +73,42 @@ uitk::Key MapKey(ImGuiKey k) {
         case ImGuiKey_Z: return uitk::Key::Z;
         case ImGuiKey_Y: return uitk::Key::Y;
         case ImGuiKey_F2: return uitk::Key::F2;
+        case ImGuiKey_B: return uitk::Key::B;
+        case ImGuiKey_D: return uitk::Key::D;
+        case ImGuiKey_E: return uitk::Key::E;
+        case ImGuiKey_F: return uitk::Key::F;
+        case ImGuiKey_G: return uitk::Key::G;
+        case ImGuiKey_H: return uitk::Key::H;
+        case ImGuiKey_I: return uitk::Key::I;
+        case ImGuiKey_J: return uitk::Key::J;
+        case ImGuiKey_K: return uitk::Key::K;
+        case ImGuiKey_L: return uitk::Key::L;
+        case ImGuiKey_M: return uitk::Key::M;
+        case ImGuiKey_N: return uitk::Key::N;
+        case ImGuiKey_O: return uitk::Key::O;
+        case ImGuiKey_P: return uitk::Key::P;
+        case ImGuiKey_Q: return uitk::Key::Q;
+        case ImGuiKey_R: return uitk::Key::R;
+        case ImGuiKey_S: return uitk::Key::S;
+        case ImGuiKey_T: return uitk::Key::T;
+        case ImGuiKey_U: return uitk::Key::U;
+        case ImGuiKey_W: return uitk::Key::W;
+        case ImGuiKey_LeftBracket: return uitk::Key::LeftBracket;
+        case ImGuiKey_RightBracket: return uitk::Key::RightBracket;
         default: return uitk::Key::None;
     }
 }
 const ImGuiKey kKeys[] = {ImGuiKey_Tab, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_Home,
                           ImGuiKey_End, ImGuiKey_PageUp, ImGuiKey_PageDown, ImGuiKey_Backspace, ImGuiKey_Delete, ImGuiKey_Enter,
                           ImGuiKey_KeypadEnter, ImGuiKey_Escape, ImGuiKey_Space, ImGuiKey_A, ImGuiKey_C, ImGuiKey_V, ImGuiKey_X,
-                          ImGuiKey_Z, ImGuiKey_Y, ImGuiKey_F2};
+                          ImGuiKey_Z, ImGuiKey_Y, ImGuiKey_F2, ImGuiKey_B, ImGuiKey_D, ImGuiKey_E, ImGuiKey_F, ImGuiKey_G, ImGuiKey_H, ImGuiKey_I, ImGuiKey_J, ImGuiKey_K, ImGuiKey_L, ImGuiKey_M, ImGuiKey_N, ImGuiKey_O, ImGuiKey_P, ImGuiKey_Q, ImGuiKey_R, ImGuiKey_S, ImGuiKey_T, ImGuiKey_U, ImGuiKey_W,
+                          ImGuiKey_LeftBracket, ImGuiKey_RightBracket};
 }  // namespace
+
+std::unordered_map<const Texture*, void*>& UIToolkitHost::ExternalViews() {
+    static auto* m = new std::unordered_map<const Texture*, void*>();
+    return *m;
+}
 
 void UIToolkitHost::Input(ImVec2 origin, bool hovered, bool active) {
     ImGuiIO& io = ImGui::GetIO();
@@ -148,7 +176,8 @@ void UIToolkitHost::Emit(ImDrawList* dl, ImVec2 origin) {
         ImTextureRef tex = io.Fonts->TexRef;
         bool solid = c.texture == nullptr;
         if (!solid) {
-            void* srv = renderer_.TextureView(const_cast<Texture&>(*c.texture));
+            auto ext = ExternalViews().find(c.texture);
+            void* srv = ext != ExternalViews().end() ? ext->second : renderer_.TextureView(const_cast<Texture&>(*c.texture));
             if (srv) tex = ImTextureRef((ImTextureID)(intptr_t)srv);
             else solid = true;
         }
@@ -386,6 +415,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     } else {
         Input(origin, hovered, active);
     }
+    if (beforePaint) beforePaint();
     p.Update(ImGui::GetIO().DeltaTime);
     p.PaintRoot(list_);
     // Toolkit content never paints outside its panel (escaping popups go to the foreground list below).

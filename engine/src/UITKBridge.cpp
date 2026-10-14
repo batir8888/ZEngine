@@ -58,6 +58,28 @@ int KeyCodeOf(Key k) {   // PrismEngine.KeyCode values (Win32 virtual keys)
         case Key::Y: return 89;
         case Key::Z: return 90;
         case Key::F2: return 113;
+        case Key::B: return 66;
+        case Key::D: return 68;
+        case Key::E: return 69;
+        case Key::F: return 70;
+        case Key::G: return 71;
+        case Key::H: return 72;
+        case Key::I: return 73;
+        case Key::J: return 74;
+        case Key::K: return 75;
+        case Key::L: return 76;
+        case Key::M: return 77;
+        case Key::N: return 78;
+        case Key::O: return 79;
+        case Key::P: return 80;
+        case Key::Q: return 81;
+        case Key::R: return 82;
+        case Key::S: return 83;
+        case Key::T: return 84;
+        case Key::U: return 85;
+        case Key::W: return 87;
+        case Key::LeftBracket: return 219;
+        case Key::RightBracket: return 221;
         default: return 0;
     }
 }

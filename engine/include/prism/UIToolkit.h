@@ -248,7 +248,9 @@ enum class EventType : uint8_t {
 enum Modifiers : uint32_t { kShift = 1, kCtrl = 2, kAlt = 4 };
 enum class Key : int {
     None = 0, Tab, Left, Right, Up, Down, Home, End, PageUp, PageDown, Backspace, Delete, Enter, Escape, Space,
-    A, C, V, X, Z, Y, F2
+    A, C, V, X, Z, Y, F2,
+    // Other letters and keys (editor canvases and shortcuts).
+    B, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, W, LeftBracket, RightBracket
 };
 
 struct Event {
