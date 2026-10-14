@@ -37,7 +37,6 @@ void AddNameRow(UITKForm& f, const std::string& placeholder, const std::string& 
 
 // ------------------------------------------------------------------ helpers
 bool EditorApp::ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height, float width) {
-    if (!uitkWindowsEnabled_) return false;
     auto& w = uitkWindows_[name];
     if (!w) w = std::make_unique<UITKWindow>();
     w->Draw(renderer_, name, build, uss, height, width);
@@ -166,14 +165,6 @@ void EditorApp::BuildPreferencesUI(UITKForm& f) {
              prefs_.scriptChangesWhilePlaying, save);
     f.Tip("Continue playing: running scripts switch to the new code and keep their serialized fields\n"
           "(OnDisable / OnEnable are called; coroutines and non-serialized state are lost).");
-    f.End();
-    f.BeginSection("UI Toolkit");
-    f.Bool("Inspector", uitkInspectorEnabled_);
-    f.Bool("Hierarchy", uitkHierarchyEnabled_);
-    f.Bool("Project", uitkProjectEnabled_);
-    f.Bool("Console", uitkConsoleEnabled_);
-    f.Bool("Other windows", uitkWindowsEnabled_);
-    f.Note("Off: the window uses its immediate-mode (IMGUI) version.");
     f.End();
     ScriptSettingsUI(f, 0);   // [SettingsProvider] pages with SettingsScope.User
     f.End();

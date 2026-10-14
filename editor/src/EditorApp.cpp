@@ -580,12 +580,12 @@ void EditorApp::MainLoop() {
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             UpdateScriptWindows();
-            if (ToolkitDocking()) {
+            {
                 Dock().EndFrame();
                 if (Dock().dirty && !ImGui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
             }
             DrawMenuPopups();
-            if (uitkWindowsEnabled_) UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
+            UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
             UpdateScriptGizmos();
             if (!pendingFocusWindow_.empty()) { FocusWindow(pendingFocusWindow_); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
@@ -746,7 +746,6 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "uitk-debugger") showUitkDebugger_ = true;
             else if (UIBuilderTestCommand(c)) {}
             else if (c == "uitk-pick") UIToolkitHost::pickMode = true;
-            else if (c.rfind("uitk-inspector:", 0) == 0) uitkInspectorEnabled_ = c.substr(15) == "1";
             else if (c == "timeline") showTimeline_ = true;
             else if (c.rfind("timeline-time:", 0) == 0) { showTimeline_ = true; timeline_.time = std::atof(c.c_str() + 14); TimelinePreviewAt(timeline_.time, false); }
             else if (c.rfind("timeline-select:", 0) == 0) {   // timeline-select:<track index> <clip index>
@@ -1326,15 +1325,14 @@ void EditorApp::BuildDefaultLayout(unsigned dockId) {
 }
 
 void EditorApp::FocusWindow(const std::string& name) {
-    if (ToolkitDocking()) Dock().Focus(name);
-    else ImGui::SetWindowFocus(name.c_str());
+    Dock().Focus(name);
 }
 
 void EditorApp::BeginDockspace() {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     // The dock host starts below the toolbar; otherwise it sits on top of the toolbar and swallows its clicks.
     const float toolbarH = 40.0f;
-    if (ToolkitDocking()) {
+    {
         EnsureDockTree();
         Dock().BeginFrame(renderer_, ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH), ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
         return;
@@ -1371,7 +1369,7 @@ void EditorApp::DrawMenuBar() {
     DispatchShortcuts();   // Edit > Shortcuts... (profiles, contexts, conflicts)
 
     if (!ImGui::BeginMainMenuBar()) return;
-    if (uitkWindowsEnabled_) {
+    {
         // A UI Toolkit menu bar inside ImGui's main menu bar window (which keeps the space reserved).
         ImGuiWindow* bar = ImGui::GetCurrentWindow();
         ImGui::SetCursorScreenPos(bar->Pos);
@@ -1564,13 +1562,6 @@ void EditorApp::BuildMainMenus() {
             menu::MenuItem("Samples", nullptr, &showUitkSamples_);
             menu::MenuItem("Debugger", nullptr, &showUitkDebugger_);
             menu::MenuItem("UI Builder", nullptr, &showUIBuilder_);
-            menu::MenuItem("Inspector on UI Toolkit", nullptr, &uitkInspectorEnabled_);
-            menu::MenuItem("Console on UI Toolkit", nullptr, &uitkConsoleEnabled_);
-            menu::MenuItem("Hierarchy on UI Toolkit", nullptr, &uitkHierarchyEnabled_);
-            menu::MenuItem("Project on UI Toolkit", nullptr, &uitkProjectEnabled_);
-            menu::MenuItem("Other windows on UI Toolkit", nullptr, &uitkWindowsEnabled_);
-            bool docking = ToolkitDocking();
-            if (menu::MenuItem("Docking on UI Toolkit", nullptr, &docking)) SetToolkitDocking(docking);
             menu::EndMenu();
         }
         menu::MenuItem("Timeline", nullptr, &showTimeline_);
@@ -1693,7 +1684,7 @@ void EditorApp::BuildFromDialog() {
 
 void EditorApp::DrawDialogs() {
     Engine& e = Engine::Get();
-    if (dialog_ != Dialog::None && uitkWindowsEnabled_) { DrawDialogsUITK(); return; }
+    if (dialog_ != Dialog::None) { DrawDialogsUITK(); return; }
     if (dialog_ != Dialog::None) {
         const char* name = "##Dialog";
         switch (dialog_) {

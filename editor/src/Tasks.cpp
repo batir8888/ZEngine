@@ -74,7 +74,7 @@ void EditorApp::DrawStatusBar() {
     const float h = ImGui::GetFrameHeight();
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
     UpdateLastLog();
-    if (uitkWindowsEnabled_) {
+    {
         // A UI Toolkit strip in the viewport side bar (which keeps the space reserved for it).
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         bool open = ImGui::BeginViewportSideBar("##StatusBar", vp, ImGuiDir_Down, h, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings);

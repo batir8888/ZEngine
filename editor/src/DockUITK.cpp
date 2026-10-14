@@ -15,7 +15,6 @@ using namespace uitk;
 namespace {
 const float kTabBarH = 24.0f, kSplitter = 4.0f;
 const float kTitleH = 24.0f, kBorder = 4.0f, kMinW = 160.0f, kMinH = 90.0f;   // floating frames
-bool g_enabled = true;
 
 const char* kDockUss = R"USS(
 .dock-root { background-color: #19191B; }
@@ -85,11 +84,8 @@ DockManager& Dock() {
     static DockManager* d = new DockManager();   // leaked: outlives the toolkit statics at exit
     return *d;
 }
-void SetToolkitDocking(bool on) { g_enabled = on; }
-bool ToolkitDocking() { return g_enabled; }
 
 bool DockBegin(const char* name, bool* open, ImGuiWindowFlags flags) {
-    if (!g_enabled) return ImGui::Begin(name, open, flags);
     return Dock().Begin(name, open, flags);
 }
 

@@ -400,146 +400,25 @@ void EditorApp::DrawAnimationWindow() {
     }
 
     // ---- header (a UI Toolkit strip with the event and key rows; below, the IMGUI version)
-    const bool uitk = uitkWindowsEnabled_;
-    if (uitk) ToolkitWindow("Animation Toolbar", [this](UITKForm& f) { BuildAnimationToolbarUI(f); }, nullptr, AnimationStripHeight());
-    if (!uitk) {
-        std::string display = a.clip ? a.clip->name : "(no clip)";
-        ImGui::SetNextItemWidth(180);
-        if (ImGui::BeginCombo("##clip", display.c_str())) {
-            for (auto& r : db.All()) {
-                if (r.type != AssetType::Animation) continue;
-                bool sel = r.guid.ToString() == a.clipRef;
-                if (ImGui::Selectable(fs::path(r.path).stem().string().c_str(), sel)) OpenClipInEditor(r.path);
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("New Clip")) {
-            std::string p = db.CreateAnimationAsset(currentFolder_, "New Animation");
-            OpenClipInEditor(p);
-            if (GameObject* sel = SelectedObject()) {
-                if (!sel->GetComponent<Animator>()) {
-                    auto* an = static_cast<Animator*>(sel->AddComponent("Animator"));
-                    an->clip = a.clipRef;
-                    MarkChanged("Add Animator");
-                }
-                a.rootId = sel->id;
-            }
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!editing || !a.clip || !root);
-        if (ImGui::Checkbox("Preview", &a.preview)) {
-            if (a.preview) { a.needPose = true; a.appliedTime = -1; }
-            else {
-                bool keep = a.preview;
-                StopAnimationPreview();
-                a.preview = keep;
-            }
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!a.preview);
-        if (a.record) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1));
-        if (ImGui::Button(a.record ? "Recording" : "Record")) {
-            a.record = !a.record;
-            a.playing = false;
-            a.baselineValid = false;
-        }
-        if (a.record) ImGui::PopStyleColor();
-        ImGui::SameLine();
-        if (ImGui::Button(a.playing ? "Pause" : "Play") && !a.record) a.playing = !a.playing;
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
-
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(70);
-        float t = a.time;
-        if (ImGui::DragFloat("##time", &t, 0.01f, 0.0f, 600.0f, "%.2fs")) { a.time = std::max(0.0f, t); a.needPose = true; }
-        if (a.clip) {
-            ImGui::SameLine();
-            bool loop = a.clip->loop;
-            if (ImGui::Checkbox("Loop", &loop)) { a.clip->loop = loop; a.clipDirty = true; }
-            ImGui::SameLine();
-            ImGui::TextDisabled("Length %.2fs", a.clip->length);
-            ImGui::SameLine();
-            ImGui::Checkbox("Curves", &a.curves);
-        }
-    }
+    ToolkitWindow("Animation Toolbar", [this](UITKForm& f) { BuildAnimationToolbarUI(f); }, nullptr, AnimationStripHeight());
 
     if (!a.clip) {
         ImGui::Spacing();
-        if (!uitk) ImGui::TextDisabled("Select an object and press New Clip, or pick an Animation asset in the Project panel.");
         ImGui::End();
         return;
     }
     if (!root) {
-        if (!uitk) ImGui::TextDisabled("Select the object that should be animated.");
         ImGui::End();
         return;
     }
-    if (!editing && !uitk) ImGui::TextColored(ImVec4(1, 0.7f, 0.3f, 1), "Editing is disabled in Play Mode.");
 
     AnimationClip& clip = *a.clip;
     Transform& rootT = *root->transform;
 
     // ---- animation events
-    if (!uitk) {
-        ImGui::BeginDisabled(!editing);
-        if (ImGui::SmallButton("+ Event")) {
-            AnimationEvent ev;
-            ev.time = a.time;
-            ev.function = "OnAnimationEvent";
-            clip.events.push_back(ev);
-            std::stable_sort(clip.events.begin(), clip.events.end(), [](auto& x, auto& y) { return x.time < y.time; });
-            for (size_t i = 0; i < clip.events.size(); ++i) if (clip.events[i].time == ev.time && clip.events[i].function == ev.function) a.selEvent = (int)i;
-            a.clipDirty = true;
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add an event at the current time: the named method is called on the object's scripts");
-        ImGui::EndDisabled();
-        for (size_t i = 0; i < clip.events.size(); ++i) {
-            ImGui::SameLine();
-            ImGui::PushID((int)i);
-            std::string label = std::format("{:.2f}s {}", clip.events[i].time, clip.events[i].function);
-            if (ImGui::Selectable(label.c_str(), a.selEvent == (int)i, 0, ImVec2(ImGui::CalcTextSize(label.c_str()).x, 0))) {
-                a.selEvent = (int)i;
-                a.time = clip.events[i].time;
-                a.needPose = true;
-            }
-            ImGui::PopID();
-        }
-        if (a.selEvent >= (int)clip.events.size()) a.selEvent = -1;
-        if (a.selEvent >= 0) {
-            AnimationEvent& ev = clip.events[(size_t)a.selEvent];
-            ImGui::BeginDisabled(!editing);
-            ImGui::SetNextItemWidth(70);
-            if (ImGui::DragFloat("##evt", &ev.time, 0.01f, 0.0f, 600.0f, "%.2fs")) { ev.time = std::max(ev.time, 0.0f); a.clipDirty = true; }
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(150);
-            a.clipDirty |= InputString("##evf", ev.function, 0);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(90);
-            a.clipDirty |= InputString("##evs", ev.stringParameter, 0);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("String parameter");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(60);
-            a.clipDirty |= ImGui::DragFloat("##evfl", &ev.floatParameter, 0.01f, 0, 0, "f %.2f");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(50);
-            a.clipDirty |= ImGui::DragInt("##evi", &ev.intParameter, 0.1f, 0, 0, "i %d");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Delete##ev")) {
-                clip.events.erase(clip.events.begin() + a.selEvent);
-                a.selEvent = -1;
-                a.clipDirty = true;
-            }
-            ImGui::EndDisabled();
-        }
-    }
 
     // ---- add property ---------------------------------------------------------
-    if (!uitk) {
-        ImGui::SameLine();
-        if (ImGui::Button("Add Property") && editing) menu::OpenPopup("##addprop");
-    } else if (animAddProperty_) {
+    if (animAddProperty_) {
         menu::OpenPopup("##addprop");
         animAddProperty_ = false;
     }
@@ -572,70 +451,13 @@ void EditorApp::DrawAnimationWindow() {
     }
 
     // ---- selected key ------------------------------------------------------------
-    if (!uitk && a.selBinding >= 0 && a.selBinding < (int)clip.bindings.size() && a.selKey >= 0) {
-        auto& curve = clip.bindings[(size_t)a.selBinding].curve;
-        if (a.selKey < (int)curve.keys.size() && editing) {
-            Keyframe& k = curve.keys[(size_t)a.selKey];
-            ImGui::TextDisabled("Key");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(90);
-            bool ch = ImGui::DragFloat("##kt", &k.time, 0.01f, 0.0f, 600.0f, "t %.3f");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(110);
-            ch |= ImGui::DragFloat("##kv", &k.value, 0.01f, 0, 0, "value %.3f");
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(100);
-            ch |= ImGui::Combo("##km", &k.mode, kKeyModes, 3);
-            if (ch) {
-                curve.Sort();
-                clip.RecalculateLength();
-                a.clipDirty = true;
-                a.needPose = true;
-            }
-        }
-    }
 
     // ---- body: property list + timeline ----------------------------------------
     const float listW = 230.0f;
-    if (uitk) {
+    {
         ImVec2 at = ImGui::GetCursorScreenPos();
         ToolkitWindow("Animation Properties", [this](UITKForm& f) { BuildAnimationPropertiesUI(f); }, nullptr, ImGui::GetContentRegionAvail().y, listW);
         ImGui::SetCursorScreenPos(ImVec2(at.x + listW + ImGui::GetStyle().ItemSpacing.x, at.y));
-    } else {
-        ImGui::BeginChild("##props", ImVec2(listW, 0), ImGuiChildFlags_Borders);
-        {
-            const float rowH = 22.0f;
-            ImGui::Dummy(ImVec2(0, 26));  // aligns with the ruler
-            for (size_t i = 0; i < clip.bindings.size(); ++i) {
-                AnimationBinding& b = clip.bindings[i];
-                ImGui::PushID((int)i);
-                GameObject* target = ResolveAnimationPath(rootT, b.path);
-                std::string label = (b.path.empty() ? std::string() : b.path + " : ") + b.component + "." + b.property;
-                bool sel = (int)i == a.selBinding;
-                if (!target) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.4f, 0.35f, 1));
-                if (ImGui::Selectable(label.c_str(), sel, 0, ImVec2(listW - 80, rowH))) { a.selBinding = (int)i; a.selKey = -1; }
-                if (!target) ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered() && !target) ImGui::SetTooltip("Object '%s' was not found under the root", b.path.c_str());
-                if (menu::BeginPopupContextItem("##bctx")) {
-                    if (menu::MenuItem("Remove Property") && editing) {
-                        clip.Remove(i);
-                        clip.RecalculateLength();
-                        a.clipDirty = true;
-                        a.selBinding = a.selKey = -1;
-                        menu::EndPopup();
-                        ImGui::PopID();
-                        break;
-                    }
-                    menu::EndPopup();
-                }
-                ImGui::SameLine(listW - 70);
-                ImGui::TextDisabled("%.2f", b.curve.Evaluate(a.time));
-                ImGui::PopID();
-            }
-            if (clip.bindings.empty()) ImGui::TextDisabled("No properties. Use Add Property\nor enable Record.");
-        }
-        ImGui::EndChild();
-        ImGui::SameLine();
     }
 
     // Dope sheet / curves: a UI Toolkit canvas.
@@ -907,32 +729,8 @@ void EditorApp::DrawAnimatorWindow() {
     }
 
     // ---- header (a UI Toolkit strip; below, the IMGUI version)
-    const bool uitk = uitkWindowsEnabled_;
-    if (uitk) ToolkitWindow("Animator Toolbar", [this](UITKForm& f) { BuildAnimatorToolbarUI(f); }, nullptr, 30);
-    if (!uitk) {
-        std::string display = a.ctl ? a.ctl->name : "(no controller)";
-        ImGui::SetNextItemWidth(200);
-        if (ImGui::BeginCombo("##ctl", display.c_str())) {
-            for (auto& r : db.All()) {
-                if (r.type != AssetType::Controller) continue;
-                if (ImGui::Selectable(fs::path(r.path).stem().string().c_str(), r.guid.ToString() == a.ctlRef)) OpenControllerInEditor(r.path);
-            }
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("New Controller")) {
-            std::string p = db.CreateControllerAsset(currentFolder_, "New Controller");
-            OpenControllerInEditor(p);
-            if (GameObject* sel = SelectedObject()) {
-                auto* an = sel->GetComponent<Animator>();
-                if (!an) an = static_cast<Animator*>(sel->AddComponent("Animator"));
-                an->controller = a.ctlRef;
-                MarkChanged("Assign Controller");
-            }
-        }
-    }
+    ToolkitWindow("Animator Toolbar", [this](UITKForm& f) { BuildAnimatorToolbarUI(f); }, nullptr, 30);
     if (!a.ctl) {
-        if (!uitk) ImGui::TextDisabled("Create or pick an Animator Controller asset.");
         ImGui::End();
         return;
     }
@@ -954,129 +752,14 @@ void EditorApp::DrawAnimatorWindow() {
 
     // ---- left: layers and parameters ----------------------------------------------
     // Layers and parameters: a UI Toolkit panel (drawn before the layer swap, like the IMGUI layer list).
-    if (uitk) {
+    {
         ImVec2 at = ImGui::GetCursorScreenPos();
         ToolkitWindow("Animator Parameters", [this](UITKForm& f) { BuildAnimatorParamsUI(f); }, nullptr, ImGui::GetContentRegionAvail().y, 210);
         ImGui::SetCursorScreenPos(ImVec2(at.x + 210 + ImGui::GetStyle().ItemSpacing.x, at.y));
-    } else {
-        ImGui::BeginChild("##params", ImVec2(210, 0), ImGuiChildFlags_Borders);
-        ImGui::TextDisabled("Layers");
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 20);
-        if (ImGui::SmallButton("+##layer")) {
-            AnimLayer l;
-            l.name = "Layer " + std::to_string(ctl.LayerCount());
-            ctl.layers.push_back(l);
-            a.layer = ctl.LayerCount() - 1;
-            a.selState = a.selTransition = -1;
-            changed = true;
-        }
-        for (int li = 0; li < ctl.LayerCount(); ++li) {
-            std::string ln = li == 0 ? ctl.baseLayerName : ctl.layers[(size_t)li - 1].name;
-            ImGui::PushID(li);
-            if (ImGui::Selectable(ln.c_str(), a.layer == li)) { a.layer = li; a.selState = a.selTransition = -1; }
-            ImGui::PopID();
-        }
-        if (a.layer > 0) {
-            AnimLayer& L = ctl.layers[(size_t)a.layer - 1];
-            char lb[64];
-            std::snprintf(lb, sizeof(lb), "%s", L.name.c_str());
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            if (ImGui::InputText("##lname", lb, sizeof(lb))) { L.name = lb; changed = true; }
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            changed |= ImGui::SliderFloat("##lw", &L.weight, 0.0f, 1.0f, "Weight %.2f");
-            static const char* kBlend[] = {"Override", "Additive"};
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            changed |= ImGui::Combo("##lb", &L.blending, kBlend, 2);
-            ImGui::TextDisabled("Mask (empty = all objects)");
-            int removeMask = -1;
-            for (size_t mi = 0; mi < L.mask.size(); ++mi) {
-                ImGui::PushID((int)mi);
-                if (ImGui::SmallButton("-")) removeMask = (int)mi;
-                ImGui::SameLine();
-                ImGui::TextUnformatted(L.mask[mi].empty() ? "(root)" : L.mask[mi].c_str());
-                ImGui::PopID();
-            }
-            if (removeMask >= 0) { L.mask.erase(L.mask.begin() + removeMask); changed = true; }
-            // Mask entries are added from the selected object (relative to the animator that uses this controller).
-            GameObject* sel = SelectedObject();
-            GameObject* animRoot = nullptr;
-            for (Transform* t = sel ? sel->transform : nullptr; t; t = t->Parent())
-                if (auto* an = t->gameObject->GetComponent<Animator>(); an && an->controller == a.ctlRef) { animRoot = t->gameObject; break; }
-            ImGui::BeginDisabled(!animRoot);
-            if (ImGui::SmallButton("+ Selected object")) {
-                if (auto path = AnimationPathOf(*animRoot->transform, *sel->transform)) {
-                    if (std::find(L.mask.begin(), L.mask.end(), *path) == L.mask.end()) { L.mask.push_back(*path); changed = true; }
-                }
-            }
-            ImGui::EndDisabled();
-            if (ImGui::SmallButton("Delete Layer")) {
-                ctl.layers.erase(ctl.layers.begin() + (a.layer - 1));
-                a.layer = 0;
-                a.selState = a.selTransition = -1;
-                changed = true;
-            }
-        }
-        ImGui::Separator();
     }
     // Extra layers are edited through the base-layer fields: swap in now, swap back before saving.
     int swapped = a.layer;
     ctl.SwapWithBase(swapped);
-    if (!uitk) {
-        ImGui::TextDisabled("Parameters");
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 20);
-        if (ImGui::SmallButton("+")) menu::OpenPopup("##addparam");
-        if (menu::BeginPopup("##addparam")) {
-            for (int t = 0; t < 4; ++t) {
-                if (menu::MenuItem(kParamTypeNames[t])) {
-                    AnimParam p;
-                    p.type = t;
-                    std::string base = std::string("New") + kParamTypeNames[t];
-                    p.name = base;
-                    for (int n = 1; ctl.FindParam(p.name) >= 0; ++n) p.name = base + std::to_string(n);
-                    ctl.params.push_back(p);
-                    changed = true;
-                }
-            }
-            menu::EndPopup();
-        }
-        ImGui::Separator();
-        for (size_t i = 0; i < ctl.params.size(); ++i) {
-            AnimParam& p = ctl.params[i];
-            ImGui::PushID((int)i);
-            char nb[64];
-            std::snprintf(nb, sizeof(nb), "%s", p.name.c_str());
-            ImGui::SetNextItemWidth(90);
-            if (ImGui::InputText("##n", nb, sizeof(nb))) {
-                // Keep references in transitions consistent.
-                for (auto& t : ctl.transitions)
-                    for (auto& c : t.conditions) if (c.param == p.name) c.param = nb;
-                p.name = nb;
-                changed = true;
-            }
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", kParamTypeNames[std::clamp(p.type, 0, 3)]);
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 6);
-            if (ImGui::SmallButton("x")) {
-                ctl.params.erase(ctl.params.begin() + (std::ptrdiff_t)i);
-                changed = true;
-                ImGui::PopID();
-                break;
-            }
-            // Default value.
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            if (p.type == (int)ParamType::Float) changed |= ImGui::DragFloat("##d", &p.defaultValue, 0.05f);
-            else if (p.type == (int)ParamType::Int) {
-                int v = (int)p.defaultValue;
-                if (ImGui::DragInt("##d", &v)) { p.defaultValue = (float)v; changed = true; }
-            } else {
-                bool v = p.defaultValue != 0;
-                if (ImGui::Checkbox("##d", &v)) { p.defaultValue = v ? 1.0f : 0.0f; changed = true; }
-            }
-            ImGui::PopID();
-        }
-        ImGui::EndChild();
-        ImGui::SameLine();
-    }
 
     // ---- right: graph + details ---------------------------------------------------
     // State graph: a UI Toolkit canvas.
@@ -1275,167 +958,9 @@ void EditorApp::DrawAnimatorWindow() {
     ImGui::SetCursorScreenPos(ImVec2(graphAt.x + graphW + ImGui::GetStyle().ItemSpacing.x, graphAt.y));
 
     // ---- details ---------------------------------------------------------------------
-    if (uitk) {
+    {
         ImVec2 avail = ImGui::GetContentRegionAvail();
         ToolkitWindow("Animator Details", [this](UITKForm& f) { BuildAnimatorDetailsUI(f); }, nullptr, avail.y, avail.x);
-    } else {
-        ImGui::BeginChild("##details", ImVec2(0, 0), ImGuiChildFlags_Borders);
-        if (a.selTransition >= 0 && a.selTransition < (int)ctl.transitions.size()) {
-            AnimTransition& t = ctl.transitions[(size_t)a.selTransition];
-            ImGui::Text("Transition: %s -> %s", t.from.empty() ? "Any State" : t.from.c_str(), t.to.c_str());
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Delete")) {
-                ctl.transitions.erase(ctl.transitions.begin() + a.selTransition);
-                a.selTransition = -1;
-                changed = true;
-            } else {
-                changed |= ImGui::Checkbox("Has Exit Time", &t.hasExitTime);
-                ImGui::SameLine();
-                ImGui::BeginDisabled(!t.hasExitTime);
-                ImGui::SetNextItemWidth(90);
-                changed |= ImGui::DragFloat("Exit Time", &t.exitTime, 0.01f, 0.0f, 10.0f, "%.2f");
-                ImGui::EndDisabled();
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(90);
-                changed |= ImGui::DragFloat("Duration (s)", &t.duration, 0.01f, 0.0f, 10.0f, "%.2f");
-                ImGui::TextDisabled("Conditions");
-                ImGui::SameLine();
-                if (ImGui::SmallButton("+ Condition") && !ctl.params.empty()) {
-                    AnimCondition c;
-                    c.param = ctl.params[0].name;
-                    c.mode = ctl.params[0].type == (int)ParamType::Float || ctl.params[0].type == (int)ParamType::Int ? (int)CondMode::Greater : (int)CondMode::If;
-                    t.conditions.push_back(c);
-                    changed = true;
-                }
-                for (size_t i = 0; i < t.conditions.size(); ++i) {
-                    AnimCondition& c = t.conditions[i];
-                    ImGui::PushID((int)i);
-                    ImGui::SetNextItemWidth(130);
-                    if (ImGui::BeginCombo("##p", c.param.c_str())) {
-                        for (auto& p : ctl.params)
-                            if (ImGui::Selectable(p.name.c_str(), p.name == c.param)) { c.param = p.name; changed = true; }
-                        ImGui::EndCombo();
-                    }
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(100);
-                    changed |= ImGui::Combo("##m", &c.mode, kCondNames, 6);
-                    if (c.mode >= (int)CondMode::Greater) {
-                        ImGui::SameLine();
-                        ImGui::SetNextItemWidth(80);
-                        changed |= ImGui::DragFloat("##v", &c.threshold, 0.05f);
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("x")) {
-                        t.conditions.erase(t.conditions.begin() + (std::ptrdiff_t)i);
-                        changed = true;
-                        ImGui::PopID();
-                        break;
-                    }
-                    ImGui::PopID();
-                }
-            }
-        } else if (a.selState >= 0 && a.selState < (int)ctl.states.size()) {
-            AnimState& s = ctl.states[(size_t)a.selState];
-            ImGui::TextDisabled("State");
-            char nb[96];
-            std::snprintf(nb, sizeof(nb), "%s", s.name.c_str());
-            FieldLabel("Name", 80);
-            if (ImGui::InputText("##sn", nb, sizeof(nb))) {
-                std::string old = s.name;
-                s.name = nb;
-                for (auto& t : ctl.transitions) {
-                    if (t.from == old) t.from = nb;
-                    if (t.to == old) t.to = nb;
-                }
-                if (ctl.defaultState == old) ctl.defaultState = nb;
-                changed = true;
-            }
-            auto clipCombo = [&](const char* id, std::string& ref) {
-                std::string clipName = ref.empty() ? "None" : AssetDisplayName(ref);
-                bool c = false;
-                if (ImGui::BeginCombo(id, clipName.c_str())) {
-                    if (ImGui::Selectable("None", ref.empty())) { ref.clear(); c = true; }
-                    for (auto& r : db.All()) {
-                        if (r.type != AssetType::Animation) continue;
-                        std::string g = r.guid.ToString();
-                        if (ImGui::Selectable(fs::path(r.path).stem().string().c_str(), g == ref)) { ref = g; c = true; }
-                    }
-                    ImGui::EndCombo();
-                }
-                return c;
-            };
-            auto paramCombo = [&](const char* id, std::string& name) {
-                bool c = false;
-                if (ImGui::BeginCombo(id, name.empty() ? "(parameter)" : name.c_str())) {
-                    for (auto& p : ctl.params)
-                        if (p.type == (int)ParamType::Float && ImGui::Selectable(p.name.c_str(), p.name == name)) { name = p.name; c = true; }
-                    ImGui::EndCombo();
-                }
-                return c;
-            };
-            static const char* kMotion[] = {"Clip", "Blend Tree"};
-            FieldLabel("Motion", 80);
-            changed |= ImGui::Combo("##mt", &s.motion, kMotion, 2);
-            if (s.motion == (int)MotionType::Clip) {
-                FieldLabel("Clip", 80);
-                changed |= clipCombo("##sc", s.clip);
-            } else {
-                BlendTree& bt = s.tree;
-                static const char* kTypes[] = {"1D", "2D Freeform"};
-                FieldLabel("Blend Type", 80);
-                changed |= ImGui::Combo("##bt", &bt.type, kTypes, 2);
-                FieldLabel(bt.type == 0 ? "Parameter" : "Parameter X", 80);
-                changed |= paramCombo("##bpx", bt.paramX);
-                if (bt.type == (int)BlendType::Freeform2D) {
-                    FieldLabel("Parameter Y", 80);
-                    changed |= paramCombo("##bpy", bt.paramY);
-                }
-                int removeChild = -1;
-                for (size_t ci = 0; ci < bt.children.size(); ++ci) {
-                    BlendChild& ch = bt.children[ci];
-                    ImGui::PushID((int)ci);
-                    if (ImGui::SmallButton("-")) removeChild = (int)ci;
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(110);
-                    changed |= clipCombo("##cc", ch.clip);
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(bt.type == 0 ? 60 : 110);
-                    if (bt.type == 0) changed |= ImGui::DragFloat("##th", &ch.threshold, 0.01f);
-                    else changed |= ImGui::DragFloat2("##pos", &ch.position.x, 0.01f);
-                    ImGui::SameLine();
-                    ImGui::SetNextItemWidth(50);
-                    changed |= ImGui::DragFloat("##csp", &ch.speed, 0.01f, 0.01f, 10.0f, "x%.2f");
-                    ImGui::PopID();
-                }
-                if (removeChild >= 0) { bt.children.erase(bt.children.begin() + removeChild); changed = true; }
-                if (ImGui::SmallButton("+ Add Motion")) {
-                    BlendChild ch;
-                    ch.threshold = bt.children.empty() ? 0.0f : bt.children.back().threshold + 1.0f;
-                    bt.children.push_back(ch);
-                    changed = true;
-                }
-                // Live weights for the current parameter defaults (or the running animator's values).
-                if (!bt.children.empty()) {
-                    auto value = [&](const std::string& n) {
-                        int pi = ctl.FindParam(n);
-                        return pi >= 0 ? ctl.params[(size_t)pi].defaultValue : 0.0f;
-                    };
-                    std::vector<float> w = BlendWeights(bt, value(bt.paramX), value(bt.paramY));
-                    std::string txt = "Weights at defaults:";
-                    for (float x : w) txt += std::format(" {:.2f}", x);
-                    ImGui::TextDisabled("%s", txt.c_str());
-                }
-            }
-            FieldLabel("Speed", 80);
-            changed |= ImGui::DragFloat("##ss", &s.speed, 0.01f, -4.0f, 4.0f);
-            if (s.motion == (int)MotionType::Clip && !s.clip.empty() && ImGui::Button("Edit Clip")) {
-                if (const AssetRecord* r = db.FindByGuid(Guid::Parse(s.clip))) OpenClipInEditor(r->path);
-            }
-        } else {
-            ImGui::TextDisabled("Right-click the canvas to create a state. Right-click a state to make transitions.");
-            ImGui::TextDisabled("Select a transition arrow to edit its conditions (Delete removes it).");
-        }
-        ImGui::EndChild();
     }
 
     ctl.SwapWithBase(swapped);
