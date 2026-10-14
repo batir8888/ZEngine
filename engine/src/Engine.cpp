@@ -13,6 +13,8 @@
 
 namespace prism {
 
+void UITKBridgeReset();
+
 // ----------------------------- ProjectSettings -----------------------------
 Json ProjectSettings::ToJson() const {
     Json j = Json::object();
@@ -229,6 +231,8 @@ void Engine::Shutdown() {
     if (state_ != PlayState::Edit) ExitPlay();
     if (prefsLoaded_ && prefsDirty_) SavePrefs();
     audio_.Shutdown();
+    ui_.Reset();             // UI Toolkit document panels
+    UITKBridgeReset();       // elements scripts created
     scene_.Clear();
     scripts_.Shutdown();
     initialized_ = false;
@@ -600,6 +604,7 @@ void Engine::ExitPlay() {
     navigation_.Clear();
     physics2D_.Shutdown();
     TileLibrary::ClearTransient();   // tiles created by scripts during play
+    UITKBridgeReset();               // UI Toolkit elements scripts created and never attached
     if (scripts_.Ready() && IsEditor()) scripts_.Lifecycle("exitingPlayMode");
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     if (scripts_.Ready()) scripts_.Call(Json::object({{"cmd", "inputReset"}}));

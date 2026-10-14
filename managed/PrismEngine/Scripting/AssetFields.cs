@@ -1,4 +1,5 @@
 using System;
+using PrismEngine.Interop;
 
 // Serialized script fields referencing project assets ({"$asset": guid}), assigned in the Inspector.
 namespace PrismEngine
@@ -10,6 +11,8 @@ namespace PrismEngine
         {
             if (typeof(TileBase).IsAssignableFrom(t)) return "Tile";
             if (t == typeof(AnimationClip)) return "AnimationClip";
+            if (t == typeof(UIElements.VisualTreeAsset)) return "VisualTreeAsset";
+            if (t == typeof(UIElements.StyleSheet)) return "StyleSheet";
             return null;
         }
 
@@ -17,6 +20,8 @@ namespace PrismEngine
         {
             TileBase tile => tile.reference,
             AnimationClip clip => clip.reference,
+            UIElements.VisualTreeAsset tree => Native.ServiceString("asset.refFromPath", tree.path),
+            UIElements.StyleSheet sheet => Native.ServiceString("asset.refFromPath", sheet.path),
             _ => "",
         };
 
@@ -24,6 +29,8 @@ namespace PrismEngine
         {
             if (typeof(TileBase).IsAssignableFrom(t)) return Tile.FromRef(guid) is { } tile && t.IsInstanceOfType(tile) ? tile : null;
             if (t == typeof(AnimationClip)) return AnimationClip.Find(guid);
+            if (t == typeof(UIElements.VisualTreeAsset)) return UIElements.VisualTreeAsset.Load(guid);
+            if (t == typeof(UIElements.StyleSheet)) return UIElements.StyleSheet.Load(guid);
             return null;
         }
     }

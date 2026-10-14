@@ -14,6 +14,8 @@
 
 namespace prism {
 
+int UITKService(const std::string& s, const std::string& k, const std::string& v, float* result, char* sbuf, int scap);
+
 namespace {
 
 Scene& S() { return Engine::Get().GetScene(); }
@@ -805,6 +807,8 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         return num(1);
     }
     if (s == "time.unscaledDelta") return num(e.lastRealDelta);
+    // ---- UI Toolkit ----
+    if (s.rfind("uitk.", 0) == 0) return UITKService(s, k, v, result, sbuf, scap);
     // ---- tilemaps ----
     if (s.rfind("tile.", 0) == 0) {
         char b[256];

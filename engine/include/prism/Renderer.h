@@ -185,6 +185,7 @@ private:
     ComPtr<ID3D11InputLayout> layoutMesh_, layoutLine_;
     ComPtr<ID3D11Buffer> cbFrame_, cbObject_, cbMaterial_, cbShadow_;
     ComPtr<ID3D11RasterizerState> rsSolid_, rsNoCull_, rsWire_, rsShadow_, rsWireOverlay_;
+    ComPtr<ID3D11RasterizerState> rsScissor_;   // UI batches with a clip rectangle
     ComPtr<ID3D11DepthStencilState> dsDefault_, dsLines_, dsOff_;
     ComPtr<ID3D11BlendState> bsOpaque_, bsAlpha_;
     ComPtr<ID3D11SamplerState> samLinear_;

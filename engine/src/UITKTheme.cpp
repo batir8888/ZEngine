@@ -82,6 +82,7 @@ const char* kCommon = R"(
 .unity-base-slider__fill { position: absolute; left: 0; top: 7px; height: 4px; background-color: var(--focus); border-radius: 2px; }
 .unity-base-slider__dragger {
     position: absolute; left: 0; top: 3px; width: 12px; height: 12px; border-radius: 6px; background-color: var(--dragger);
+    border-width: 1px; border-color: var(--input-border);
 }
 .unity-base-slider__dragger:hover { background-color: var(--dragger-hover); }
 .unity-base-slider__text-field { width: 52px; flex-grow: 0; margin: 0 0 0 6px; }

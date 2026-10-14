@@ -89,6 +89,8 @@ AssetType WantedAssetType(const std::string& t) {
     if (t == "Prefab") return AssetType::Prefab;
     if (t == "Tile") return AssetType::Tile;
     if (t == "TilePalette") return AssetType::TilePalette;
+    if (t == "VisualTreeAsset") return AssetType::VisualTreeAsset;
+    if (t == "StyleSheet") return AssetType::StyleSheet;
     return AssetType::Texture;
 }
 

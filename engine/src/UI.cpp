@@ -349,6 +349,7 @@ void UISystem::Build(Scene& scene, int width, int height, UIDrawData& out) {
     for (GameObject* c : canvases) LayoutCanvas(scene, *c, width, height);
     for (ObjectId id : drawOrder_)
         if (GameObject* go = scene.Find(id)) EmitNode(*go, out);
+    documents_.Build(scene, width, height, out);
 }
 
 // ============================= interaction ==================================
@@ -413,6 +414,7 @@ bool UISystem::SliderValueFromMouse(Scene& scene, ObjectId id, Vec2 mouse, float
 }
 
 void UISystem::Reset() {
+    documents_.Reset();
     events_.clear();
     hovered_ = pressed_ = 0;
     pointerOver_ = false;
@@ -420,6 +422,13 @@ void UISystem::Reset() {
 }
 
 void UISystem::Update(Scene& scene, Vec2 mouse, bool mouseDown, bool enabled) {
+    bool overDocument = documents_.Update(scene, mouse, enabled);
+    if (overDocument) {   // UI Toolkit documents are drawn on top: they take the pointer first
+        pointerOver_ = true;
+        hovered_ = 0;
+        prevDown_ = mouseDown && enabled;
+        return;
+    }
     bool down = mouseDown && enabled;
     GameObject* hit = enabled ? PickInternal(scene, mouse, true) : nullptr;
     pointerOver_ = hit != nullptr || pressed_ != 0;

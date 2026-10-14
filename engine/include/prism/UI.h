@@ -3,6 +3,8 @@
 // provides the hierarchy for them.
 #pragma once
 
+#include "prism/UIDocument.h"
+
 #include "prism/Components.h"
 #include "prism/Font.h"
 
@@ -112,6 +114,8 @@ struct UIVertex {
 struct UIBatch {
     Texture* texture = nullptr;   // null = solid white
     uint32_t first = 0, count = 0;
+    bool clipped = false;         // clip to (x0, y0, x1, y1) pixels
+    float clip[4] = {0, 0, 0, 0};
 };
 
 struct UIDrawData {
@@ -140,6 +144,7 @@ public:
     std::vector<UIEvent> TakeEvents();
 
     bool PointerOverUI() const { return pointerOver_; }
+    UIDocumentSystem& Documents() { return documents_; }
     ObjectId Hovered() const { return hovered_; }
     ObjectId Pressed() const { return pressed_; }
 
@@ -185,6 +190,7 @@ private:
     bool pointerOver_ = false;
     bool prevDown_ = false;
     Scene* scene_ = nullptr;
+    UIDocumentSystem documents_;   // UI Toolkit documents, drawn after the canvases
 };
 
 void RegisterUIComponents();

@@ -817,6 +817,10 @@ void EditorApp::RunAutomation(int frame) {
                         Component* comp = go->FindComponent(type);
                         if (!comp) comp = go->AddComponent(type);
                         Json props = Json::parse(rest.substr(b + 1), nullptr, false);
+                        if (props.is_object())   // asset references may be given as project paths
+                            for (auto& [pk, pv] : props.items())
+                                if (pv.is_string() && pv.get<std::string>().rfind("Assets/", 0) == 0)
+                                    if (std::string ref = AssetDatabase::Get().RefFromPath(pv.get<std::string>()); !ref.empty()) pv = ref;
                         if (comp && props.is_object()) { JsonReader r(props); comp->Describe(r); MarkChanged("Automation"); }
                     }
                 }

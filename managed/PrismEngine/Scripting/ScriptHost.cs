@@ -305,6 +305,7 @@ namespace PrismEngine
                     case 2: inst.Start?.Invoke(); break;
                     case 3:
                         Networking.WebRequestPump.Pump();
+                        UIElements.UITK.Pump();
                         inst.Update?.Invoke();
                         if (inst.Coroutines.Count > 0) StepCoroutines(inst);
                         if (s_scheduled.Count > 0) ProcessScheduled();

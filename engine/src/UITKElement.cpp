@@ -13,9 +13,10 @@ namespace prism::uitk {
 
 // ------------------------------------------------------------------ handles
 namespace {
+// Never destroyed: elements owned by other statics (the engine singleton) may outlive any static map.
 std::unordered_map<uint32_t, VisualElement*>& Handles() {
-    static std::unordered_map<uint32_t, VisualElement*> h;
-    return h;
+    static auto* h = new std::unordered_map<uint32_t, VisualElement*>();
+    return *h;
 }
 uint32_t g_nextHandle = 1;
 int g_nextCallback = 1;
