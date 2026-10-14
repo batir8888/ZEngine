@@ -358,7 +358,7 @@ private:
     bool HasManagedInspector(const std::string& scriptType);
     void ApplyScriptChanges(const Json& changes);
     void UpdateScriptGizmos();
-    bool DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builtinHot);
+    bool DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, int h, bool builtinHot);
     void DrawGizmoMenu();
     void LoadGizmoSettings();
     void SaveGizmoSettings();
@@ -424,8 +424,8 @@ private:
     void ImportExternalFiles(const std::vector<fs::path>& files);
 
     // gizmos
-    void UpdateGizmo(GameObject& go, const Ray& mouseRay, const Mat4& view, float aspect, bool hovered);
-    void DrawGizmo(GameObject& go);
+    void UpdateGizmo(UITKCanvas& input, GameObject& go, const Ray& mouseRay, const Mat4& view, float aspect, bool hovered);
+    void DrawGizmo(UITKCanvas& dl, GameObject& go);
     float GizmoSize(const Vec3& pos) const;
     bool ToolHas(int kind) const;
     void RectFrame(GameObject& go, RectInfo& r) const;
@@ -883,7 +883,6 @@ private:
     int cameraDrag_ = 0;   // 0 none, 1 fly, 2 pan, 3 orbit
     ImVec2 sceneImageMin_{0, 0};
     bool sceneHovered_ = false, sceneFocused_ = false;
-    bool sceneHandlesHot_ = false;   // script Handles hovered (last frame)
     bool gameHovered_ = false, gameFocused_ = false;
     // Game view (FR-PLY-02).
     struct GameViewSize { std::string name; int w = 0, h = 0; float aspect = 0; };   // fixed resolution, or aspect, or free

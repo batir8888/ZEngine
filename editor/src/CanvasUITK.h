@@ -49,6 +49,7 @@ public:
     bool Dragging(int b, float threshold = 6.0f) const;
     ImVec2 PressPos(int b) const { return press_[b]; }
     bool KeyPressed(uitk::Key k) const;
+    bool KeyHeld(uitk::Key k) const;   // held down while the canvas has the keyboard
     // Host drag & drop over the canvas ({"type":"asset","path"} or {"type":"gameObject","id"}): hovering and dropped.
     const Json& DragOver() const { return dragOver_; }
     const Json& Dropped() const { return dropped_; }
@@ -64,6 +65,10 @@ public:
     void AddQuad(ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d, ImU32 col, float thickness = 1.0f);
     void AddCircleFilled(ImVec2 c, float r, ImU32 col);
     void AddCircle(ImVec2 c, float r, ImU32 col, float thickness = 1.0f);
+    // ImDrawList signatures with a segment count (the canvas tessellates by itself).
+    void AddCircle(ImVec2 c, float r, ImU32 col, int /*segments*/, float thickness) { AddCircle(c, r, col, thickness); }
+    void AddCircleFilled(ImVec2 c, float r, ImU32 col, int /*segments*/) { AddCircleFilled(c, r, col); }
+    void PushClipRect(ImVec2 a, ImVec2 b, bool /*intersect*/) { PushClipRect(a, b); }
     void AddBezierCubic(ImVec2 p0, ImVec2 p1, ImVec2 p2, ImVec2 p3, ImU32 col, float thickness = 1.0f);
     void AddText(ImVec2 p, ImU32 col, const std::string& text, float fontSize = 0);
     ImVec2 CalcTextSize(const std::string& text, float fontSize = 0) const;
@@ -98,7 +103,7 @@ private:
     // Raw input gathered from the element's events since the last frame.
     bool clicked_[3] = {}, double_[3] = {}, released_[3] = {}, down_[3] = {};
     ImVec2 press_[3] = {};
-    std::vector<uitk::Key> keys_;
+    std::vector<uitk::Key> keys_, held_;
     float wheelAcc_ = 0;
     Json dragOver_, dropped_, dragOverAcc_, droppedAcc_;
     std::string tooltip_;

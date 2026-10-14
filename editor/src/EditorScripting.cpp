@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "EditorApp.h"
+#include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
@@ -86,7 +87,7 @@ struct SceneCtx {
     Vec3 camPos, camFwd, camRight, camUp;
     bool ortho = false;
     ImVec2 min, size;
-    ImDrawList* dl = nullptr;
+    UITKCanvas* dl = nullptr;   // the Scene view canvas (drawing and input)
     bool canInteract = false;   // mouse over the view, no camera drag or built-in gizmo
     int counter = 0;            // control ids, in call order
     // Interaction state (kept across frames).
@@ -200,9 +201,9 @@ bool Hover(int id, float dist, float threshold) {
 }
 
 bool BeginDrag(int id) {
-    if (g_scene.activeId == 0 && g_scene.hotId == id && g_scene.canInteract && ImGui::IsMouseClicked(0)) {
+    if (g_scene.activeId == 0 && g_scene.hotId == id && g_scene.canInteract && g_scene.dl->Clicked(0)) {
         g_scene.activeId = id;
-        g_scene.startMouse = ImGui::GetIO().MousePos;
+        g_scene.startMouse = g_scene.dl->mouse;
         return true;
     }
     return false;
@@ -211,13 +212,13 @@ bool BeginDrag(int id) {
 bool Dragging(int id) {
     if (g_scene.activeId != id) return false;
     g_scene.activeSeen = true;
-    if (!ImGui::IsMouseDown(0)) { g_scene.activeId = 0; return false; }
+    if (!g_scene.dl->Down(0)) { g_scene.activeId = 0; return false; }
     return true;
 }
 
 void DrawCap(int kind, ImVec2 s, float px, ImU32 col) {
     float h = std::max(3.0f, px * 0.5f);
-    ImDrawList* dl = g_scene.dl;
+    UITKCanvas* dl = g_scene.dl;
     switch (kind) {
     case 1: dl->AddRect(ImVec2(s.x - h, s.y - h), ImVec2(s.x + h, s.y + h), col, 0, 0, 1.5f); break;
     case 2: dl->AddCircle(s, h, col, 24, 1.5f); break;
@@ -234,7 +235,7 @@ bool SliderHandle(int id, const Vec3& p, const Vec3& dir, float len, ImU32 col, 
     Vec3 tip = p + dir * len;
     ImVec2 sp, st;
     bool vis = ToScreen(p, sp) && ToScreen(tip, st);
-    ImVec2 m = ImGui::GetIO().MousePos;
+    ImVec2 m = g_scene.dl->mouse;
     bool hot = vis && Hover(id, DistToSegment(m, sp, st), 7.0f);
     if (BeginDrag(id) && vis) {
         g_scene.startPos = p;
@@ -244,7 +245,7 @@ bool SliderHandle(int id, const Vec3& p, const Vec3& dir, float len, ImU32 col, 
     }
     bool changed = false;
     if (Dragging(id)) {
-        ImVec2 cur = ImGui::GetIO().MousePos;
+        ImVec2 cur = g_scene.dl->mouse;
         float along = ((cur.x - g_scene.startMouse.x) * g_scene.dragScreenDir.x + (cur.y - g_scene.startMouse.y) * g_scene.dragScreenDir.y) / g_scene.pxPerUnit;
         Vec3 r = g_scene.startPos + dir * along;
         out[0] = r.x; out[1] = r.y; out[2] = r.z;
@@ -272,7 +273,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         return -1;
     }
     auto need = [&](int n) { return in && count >= n; };
-    ImGuiIO& io = ImGui::GetIO();
+    UITKCanvas& io = *g_scene.dl;
     int id = ++g_scene.counter;
     switch (op) {
     case 200:   // Line: rgba a b thickness
@@ -322,13 +323,13 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         ImVec2 s;
         if (!ToScreen(p, s)) return 0;
         float ppu = PxPerUnit(p), px = std::max(8.0f, in[7] * ppu);
-        ImVec2 m = io.MousePos;
+        ImVec2 m = io.mouse;
         float d = std::sqrt((m.x - s.x) * (m.x - s.x) + (m.y - s.y) * (m.y - s.y));
         bool hot = Hover(id, d, std::max(7.0f, px * 0.6f));
         if (BeginDrag(id)) { g_scene.startPos = p; g_scene.pxPerUnit = ppu; }
         int changed = 0;
         if (Dragging(id)) {
-            float dx = (io.MousePos.x - g_scene.startMouse.x) / g_scene.pxPerUnit, dy = (io.MousePos.y - g_scene.startMouse.y) / g_scene.pxPerUnit;
+            float dx = (io.mouse.x - g_scene.startMouse.x) / g_scene.pxPerUnit, dy = (io.mouse.y - g_scene.startMouse.y) / g_scene.pxPerUnit;
             Vec3 r = g_scene.startPos + g_scene.camRight * dx - g_scene.camUp * dy;
             if (out) { out[0] = r.x; out[1] = r.y; out[2] = r.z; }
             changed = 1;
@@ -359,12 +360,12 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         int cid = ++g_scene.counter;
         ImVec2 s;
         if (ToScreen(p, s)) {
-            ImVec2 m = io.MousePos;
+            ImVec2 m = io.mouse;
             float d = std::max(std::fabs(m.x - s.x), std::fabs(m.y - s.y));
             bool hot = Hover(cid, d, 7.0f);
             if (BeginDrag(cid)) { g_scene.startPos = p; g_scene.pxPerUnit = PxPerUnit(p); }
             if (Dragging(cid)) {
-                float dx = (io.MousePos.x - g_scene.startMouse.x) / g_scene.pxPerUnit, dy = (io.MousePos.y - g_scene.startMouse.y) / g_scene.pxPerUnit;
+                float dx = (io.mouse.x - g_scene.startMouse.x) / g_scene.pxPerUnit, dy = (io.mouse.y - g_scene.startMouse.y) / g_scene.pxPerUnit;
                 Vec3 r = g_scene.startPos + g_scene.camRight * dx - g_scene.camUp * dy;
                 tmp[0] = r.x; tmp[1] = r.y; tmp[2] = r.z;
                 changed = true;
@@ -387,10 +388,10 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
             int aid = a == 0 ? id : ++g_scene.counter;
             Vec3 axis = Normalize(q.Rotate(axes[a]));
             std::vector<Vec3> ring = CirclePoints(p, axis, r, 64);
-            bool hot = vis && Hover(aid, DistToPolyline(io.MousePos, ring), 6.0f);
-            if (BeginDrag(aid) && vis) g_scene.lastAngle = std::atan2(io.MousePos.y - c.y, io.MousePos.x - c.x);
+            bool hot = vis && Hover(aid, DistToPolyline(io.mouse, ring), 6.0f);
+            if (BeginDrag(aid) && vis) g_scene.lastAngle = std::atan2(io.mouse.y - c.y, io.mouse.x - c.x);
             if (Dragging(aid) && vis) {
-                float ang = std::atan2(io.MousePos.y - c.y, io.MousePos.x - c.x);
+                float ang = std::atan2(io.mouse.y - c.y, io.mouse.x - c.x);
                 float delta = ang - g_scene.lastAngle;
                 while (delta > kPi) delta -= 2 * kPi;
                 while (delta < -kPi) delta += 2 * kPi;
@@ -422,7 +423,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
             Vec3 h = p + dirs[k] * radius;
             ImVec2 sh;
             if (!visP || !ToScreen(h, sh)) continue;
-            float d = std::sqrt((io.MousePos.x - sh.x) * (io.MousePos.x - sh.x) + (io.MousePos.y - sh.y) * (io.MousePos.y - sh.y));
+            float d = std::sqrt((io.mouse.x - sh.x) * (io.mouse.x - sh.x) + (io.mouse.y - sh.y) * (io.mouse.y - sh.y));
             bool hot = Hover(hid, d, 7.0f);
             if (BeginDrag(hid)) {
                 g_scene.startRadius = radius;
@@ -431,7 +432,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
                 g_scene.pxPerUnit = l > 1e-3f && radius > 1e-4f ? l / radius : PxPerUnit(p);
             }
             if (Dragging(hid)) {
-                float along = ((io.MousePos.x - g_scene.startMouse.x) * g_scene.dragScreenDir.x + (io.MousePos.y - g_scene.startMouse.y) * g_scene.dragScreenDir.y) / g_scene.pxPerUnit;
+                float along = ((io.mouse.x - g_scene.startMouse.x) * g_scene.dragScreenDir.x + (io.mouse.y - g_scene.startMouse.y) * g_scene.dragScreenDir.y) / g_scene.pxPerUnit;
                 if (out) out[0] = std::max(0.0f, g_scene.startRadius + along);
                 result = 1;
             }
@@ -445,13 +446,13 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         ImVec2 s;
         if (!ToScreen(p, s)) return 0;
         float ppu = PxPerUnit(p), px = std::max(6.0f, in[7] * ppu), pick = std::max(6.0f, in[8] * ppu);
-        float d = std::sqrt((io.MousePos.x - s.x) * (io.MousePos.x - s.x) + (io.MousePos.y - s.y) * (io.MousePos.y - s.y));
+        float d = std::sqrt((io.mouse.x - s.x) * (io.mouse.x - s.x) + (io.mouse.y - s.y) * (io.mouse.y - s.y));
         bool hot = Hover(id, d, pick);
         BeginDrag(id);
         int clicked = 0;
         if (g_scene.activeId == id) {
             g_scene.activeSeen = true;
-            if (!ImGui::IsMouseDown(0)) { clicked = hot && d < pick ? 1 : 0; g_scene.activeId = 0; }
+            if (!g_scene.dl->Down(0)) { clicked = hot && d < pick ? 1 : 0; g_scene.activeId = 0; }
         }
         DrawCap((int)in[9], s, px, hot ? kHotColor : ColorAt(in, 0));
         return clicked;
@@ -1365,10 +1366,10 @@ void EditorApp::UpdateScriptGizmos() {
 
 // Editor.OnSceneGUI of the selected objects' scripts and SceneView.duringSceneGui. True when a handle or the
 // scene GUI owns the mouse (the Scene view then skips picking).
-bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builtinHot) {
+bool EditorApp::DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, int h, bool builtinHot) {
     Engine& e = Engine::Get();
     if (!e.Scripts().Ready()) return false;
-    ImGuiIO& io = ImGui::GetIO();
+    UITKCanvas& io = view;
     g_scene.active = true;
     g_scene.viewProj = sceneView_ * sceneProj_;
     g_scene.camPos = cam_.position;
@@ -1378,12 +1379,12 @@ bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builti
     g_scene.ortho = cam_.ortho;
     g_scene.min = imgMin;
     g_scene.size = ImVec2((float)w, (float)h);
-    g_scene.dl = ImGui::GetWindowDrawList();
-    g_scene.canInteract = sceneHovered_ && cameraDrag_ == 0 && !builtinHot && !io.KeyAlt;
+    g_scene.dl = &view;
+    g_scene.canInteract = sceneHovered_ && cameraDrag_ == 0 && !builtinHot && !io.alt;
     g_scene.counter = 0;
     g_scene.guiHovered = false;
     g_scene.activeSeen = false;
-    g_scene.dl->PushClipRect(imgMin, ImVec2(imgMin.x + (float)w, imgMin.y + (float)h), true);
+    g_scene.dl->PushClipRect(imgMin, ImVec2(imgMin.x + (float)w, imgMin.y + (float)h));
 
     Json comps = Json::array();
     for (GameObject* go : SelectedObjects())
@@ -1392,12 +1393,12 @@ bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builti
                 comps.push_back(Json::object({{"comp", sc->id}, {"go", go->id}, {"type", sc->scriptType}, {"fields", sc->fields}}));
     int type = 7;   // Repaint
     if (sceneHovered_) {
-        for (int b = 0; b < 3; ++b) if (ImGui::IsMouseClicked(b)) type = 0;
-        if (type == 7) for (int b = 0; b < 3; ++b) if (ImGui::IsMouseReleased(b)) type = 1;
-        if (type == 7 && ImGui::IsMouseDragging(0)) type = 3;
-        else if (type == 7 && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) type = 2;
+        for (int b = 0; b < 3; ++b) if (io.Clicked(b)) type = 0;
+        if (type == 7) for (int b = 0; b < 3; ++b) if (io.Released(b)) type = 1;
+        if (type == 7 && io.Dragging(0)) type = 3;
+        else if (type == 7 && (io.mouseDelta.x != 0 || io.mouseDelta.y != 0)) type = 2;
     }
-    int button = ImGui::IsMouseClicked(1) || ImGui::IsMouseReleased(1) ? 1 : ImGui::IsMouseClicked(2) || ImGui::IsMouseReleased(2) ? 2 : 0;
+    int button = io.Clicked(1) || io.Released(1) ? 1 : io.Clicked(2) || io.Released(2) ? 2 : 0;
     Vec3 pivot = cam_.Pivot();
     Json selection = Json::array();
     for (GameObject* go : SelectedObjects()) selection.push_back(go->id);
@@ -1405,9 +1406,9 @@ bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builti
         {"cmd", "sceneGUI"}, {"comps", comps}, {"tool", tool_ == Tool::Custom ? customTool_ : std::string()}, {"selection", selection},
         {"view", Json::array({cam_.position.x, cam_.position.y, cam_.position.z, g_scene.camFwd.x, g_scene.camFwd.y, g_scene.camFwd.z,
                               pivot.x, pivot.y, pivot.z, cam_.ortho ? 1 : 0})},
-        {"event", Json::object({{"type", type}, {"mouse", Json::array({io.MousePos.x - imgMin.x, io.MousePos.y - imgMin.y})},
-                                {"delta", Json::array({io.MouseDelta.x, io.MouseDelta.y})}, {"button", button},
-                                {"shift", io.KeyShift}, {"ctrl", io.KeyCtrl}, {"alt", io.KeyAlt}})}});
+        {"event", Json::object({{"type", type}, {"mouse", Json::array({io.mouse.x - imgMin.x, io.mouse.y - imgMin.y})},
+                                {"delta", Json::array({io.mouseDelta.x, io.mouseDelta.y})}, {"button", button},
+                                {"shift", io.shift}, {"ctrl", io.ctrl}, {"alt", io.alt}})}});
     BeginGuiPass();
     Json r = e.Scripts().Call(cmd);
     if (g_scene.guiOpen) SceneOp(231, nullptr, nullptr, 0, nullptr);
