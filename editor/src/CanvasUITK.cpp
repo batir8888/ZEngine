@@ -72,6 +72,7 @@ bool UITKCanvas::Dragging(int b, float threshold) const {
 }
 
 bool UITKCanvas::KeyPressed(Key k) const { return std::find(keys_.begin(), keys_.end(), k) != keys_.end(); }
+bool UITKCanvas::KeyHeld(Key k) const { return focused && std::find(held_.begin(), held_.end(), k) != held_.end(); }
 
 void UITKCanvas::Reset() {
     for (int b = 0; b < 3; ++b) clicked_[b] = double_[b] = released_[b] = false;
@@ -138,10 +139,14 @@ void UITKCanvas::Draw(Renderer& renderer, const char* id, ImVec2 size, const std
         element_->RegisterCallback(EventType::KeyDown, [this, mods](Event& e) {
             mods(e);
             keys_.push_back(e.key);
+            if (std::find(held_.begin(), held_.end(), e.key) == held_.end()) held_.push_back(e.key);
         });
-        element_->RegisterCallback(EventType::KeyUp, [mods](Event& e) { mods(e); });
+        element_->RegisterCallback(EventType::KeyUp, [this, mods](Event& e) {
+            mods(e);
+            held_.erase(std::remove(held_.begin(), held_.end(), e.key), held_.end());
+        });
         element_->RegisterCallback(EventType::FocusIn, [this](Event&) { focused = true; });
-        element_->RegisterCallback(EventType::FocusOut, [this](Event&) { focused = false; });
+        element_->RegisterCallback(EventType::FocusOut, [this](Event&) { focused = false; held_.clear(); });
         element_->RegisterCallback(EventType::DragUpdated, [this](Event& e) { dragOverAcc_ = e.newValue; });
         element_->RegisterCallback(EventType::DragPerform, [this](Event& e) { droppedAcc_ = e.newValue; });
     }

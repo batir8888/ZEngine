@@ -164,8 +164,7 @@ bool EditorApp::NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, 
     return found;
 }
 
-void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, float aspect, bool hovered) {
-    ImGuiIO& io = ImGui::GetIO();
+void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, const Mat4& view, float aspect, bool hovered) {
     Transform* t = go.transform;
     Vec3 pos = t->Position();
     float size = GizmoSize(pos);
@@ -180,7 +179,7 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
     };
     auto inFront = [&](const Vec3& p) { return view.TransformPoint(p).z > 0.01f; };
     auto dist2 = [](Vec2 a, Vec2 b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); };
-    Vec2 mouse{io.MousePos.x - sceneImageMin_.x, io.MousePos.y - sceneImageMin_.y};
+    Vec2 mouse{io.mouse.x - sceneImageMin_.x, io.mouse.y - sceneImageMin_.y};
     bool transformTool = tool_ == Tool::Transform;
     float ringR = transformTool ? size * 1.4f : size * 0.9f;
     float scaleAt = transformTool ? size * 0.55f : size;
@@ -196,16 +195,16 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
         gizmo_.hoverAxis = -1;
         gizmo_.hoverKind = -1;
         gizmo_.vertexMarker = false;
-        if (!hovered || cameraDrag_ != 0 || io.KeyAlt) return;
+        if (!hovered || cameraDrag_ != 0 || io.alt) return;
 
         // Vertex snapping: hold V, grab the selection's vertex nearest to the mouse.
-        if (ImGui::IsKeyDown(ImGuiKey_V) && (ToolHas(kMove) || ToolHas(kRectMove))) {
+        if (io.KeyHeld(uitk::Key::V) && (ToolHas(kMove) || ToolHas(kRectMove))) {
             Vec3 v;
             if (NearestVertex(&go, mouse, 60.0f, v)) {
                 gizmo_.vertexMarker = true;
                 gizmo_.vertexPos = v;
                 gizmo_.hoverKind = kVertex;
-                if (ImGui::IsMouseClicked(0)) {
+                if (io.Clicked(0)) {
                     gizmo_.dragging = true;
                     gizmo_.activeKind = kVertex;
                     gizmo_.startPos = pos;
@@ -269,7 +268,7 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
             }
         }
 
-        if (gizmo_.hoverKind >= 0 && ImGui::IsMouseClicked(0)) {
+        if (gizmo_.hoverKind >= 0 && io.Clicked(0)) {
             int a = gizmo_.hoverAxis;
             gizmo_.activeAxis = a;
             gizmo_.activeKind = gizmo_.hoverKind;
@@ -316,14 +315,14 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
     }
 
     // ---- dragging
-    if (!ImGui::IsMouseDown(0)) {
+    if (!io.Down(0)) {
         gizmo_.dragging = false;
         gizmo_.activeAxis = -1;
         gizmo_.activeKind = -1;
         gizmo_.vertexMarker = false;
         return;
     }
-    const bool inc = io.KeyCtrl && !io.KeyShift;
+    const bool inc = io.ctrl && !io.shift;
     auto snapGrid = [&](Vec3 p, int onlyAxis) {
         if (!snap_.grid || snap_.gridSize <= 0) return p;
         for (int i = 0; i < 3; ++i)
@@ -344,7 +343,7 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
         }
         case kFree: {
             Vec3 np = gizmo_.startPos;
-            if (io.KeyCtrl && io.KeyShift) {   // surface snapping
+            if (io.ctrl && io.shift) {   // surface snapping
                 std::unordered_set<ObjectId> ignore = sceneHidden_;
                 for (auto& gs : groupStart_) {
                     if (GameObject* g = scene.Find(gs.id)) {
@@ -374,7 +373,7 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
         }
         case kVertex: {
             Vec3 target;
-            Vec2 m{io.MousePos.x - sceneImageMin_.x, io.MousePos.y - sceneImageMin_.y};
+            Vec2 m{io.mouse.x - sceneImageMin_.x, io.mouse.y - sceneImageMin_.y};
             bool ok = NearestVertex(nullptr, m, 14.0f, target);
             if (!ok) {
                 std::unordered_set<ObjectId> ignore = sceneHidden_;
@@ -461,7 +460,7 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
             if (hy[k] < 0) vmin = std::min(r.vmin + dv, r.vmax - 1e-3f);
             if (hy[k] > 0) vmax = std::max(r.vmax + dv, r.vmin + 1e-3f);
             float su = (umax - umin) / (r.umax - r.umin), sv = (vmax - vmin) / (r.vmax - r.vmin);
-            if (io.KeyShift && hx[k] != 0 && hy[k] != 0) {   // Shift on a corner keeps the proportions
+            if (io.shift && hx[k] != 0 && hy[k] != 0) {   // Shift on a corner keeps the proportions
                 sv = su;
                 float h = (r.vmax - r.vmin) * sv;
                 if (hy[k] < 0) vmin = r.vmax - h; else vmax = r.vmin + h;
@@ -481,34 +480,73 @@ void EditorApp::UpdateGizmo(GameObject& go, const Ray& ray, const Mat4& view, fl
     }
 }
 
-void EditorApp::DrawGizmo(GameObject& go) {
+// The transform tools' handles, drawn on the Scene view canvas as screen-space vector shapes (anti-aliased strokes,
+// cones, caps), like Unity's Handles over the scene.
+void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
     Vec3 pos = go.transform->Position();
     float size = GizmoSize(pos);
-    Vec3 camFwd = cam_.Forward();
-    float thick = size * 0.0045f;
+    const Vec3 camPos = cam_.position, camFwd = cam_.Forward(), camRight = cam_.Right(), camUp = cam_.Up();
+    const Mat4 viewProj = sceneView_ * sceneProj_;
+    const ImVec2 o = sceneImageMin_;
+    const float W = sceneImageSize_.x, H = sceneImageSize_.y;
     bool transformTool = tool_ == Tool::Transform;
-    // 1px lines are hard to grab; draw three parallel strokes facing the camera.
-    auto thickLine = [&](const Vec3& a, const Vec3& b, const Color& c) {
-        Vec3 perp = Cross(b - a, camFwd);
-        perp = Length(perp) > 1e-6f ? Normalize(perp) * thick : Vec3{0, 0, 0};
-        renderer_.DrawLine(a, b, c, false);
-        renderer_.DrawLine(a + perp, b + perp, c, false);
-        renderer_.DrawLine(a - perp, b - perp, c, false);
+    auto depth = [&](const Vec3& p) { return Dot(p - camPos, camFwd); };
+    auto proj = [&](const Vec3& p) {
+        Vec3 n = viewProj.Project(p);
+        return ImVec2(o.x + (n.x * 0.5f + 0.5f) * W, o.y + (0.5f - n.y * 0.5f) * H);
+    };
+    auto visible = [&](const Vec3& p) { return cam_.ortho || depth(p) > 0.02f; };
+    auto col = [](const Color& c, float alpha = 1.0f) {
+        auto b = [](float v) { return (int)std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f); };
+        return IM_COL32(b(c.r), b(c.g), b(c.b), b(c.a * alpha));
+    };
+    // A world segment clipped to the near plane.
+    auto seg = [&](Vec3 a, Vec3 b, ImU32 c, float th) {
+        if (!cam_.ortho) {
+            const float nearD = 0.02f;
+            float da = depth(a), db = depth(b);
+            if (da < nearD && db < nearD) return;
+            if (da < nearD) a = a + (b - a) * ((nearD - da) / (db - da));
+            else if (db < nearD) b = b + (a - b) * ((nearD - db) / (da - db));
+        }
+        dl.AddLine(proj(a), proj(b), c, th);
+    };
+    // Pixels covered by a world length at p (screen-parallel).
+    auto px = [&](const Vec3& p, float len) {
+        ImVec2 a = proj(p), b = proj(p + camRight * len);
+        return std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
     };
     auto hot = [&](int kind, int axis) {
         return (gizmo_.hoverKind == kind && gizmo_.hoverAxis == axis) || (gizmo_.activeKind == kind && gizmo_.activeAxis == axis);
     };
-    auto cube = [&](const Vec3& c, float h, const Color& col) {
-        AABB box;
-        box.Encapsulate(c - Vec3{h, h, h});
-        box.Encapsulate(c + Vec3{h, h, h});
-        renderer_.DrawBox(box, col, false);
-        for (float f : {0.5f, 0.25f}) {   // denser look
-            AABB in;
-            in.Encapsulate(c - Vec3{h * f, h * f, h * f});
-            in.Encapsulate(c + Vec3{h * f, h * f, h * f});
-            renderer_.DrawBox(in, col, false);
+    // A cube cap: its projected silhouette faces, lit from the viewer.
+    auto cube = [&](const Vec3& c, float h, const Color& colr) {
+        if (!visible(c)) return;
+        Vec3 ax[3] = {GizmoAxis(go, 0) * h, GizmoAxis(go, 1) * h, GizmoAxis(go, 2) * h};
+        if (tool_ == Tool::Rect) { ax[0] = Vec3{h, 0, 0}; ax[1] = Vec3{0, h, 0}; ax[2] = Vec3{0, 0, h}; }
+        for (int k = 0; k < 3; ++k) {
+            Vec3 n = ax[k];
+            float facing = Dot(Normalize(n), camFwd);
+            if (std::fabs(facing) < 1e-3f) continue;
+            if (facing > 0) n = n * -1.0f;   // the face towards the viewer
+            const Vec3& a = ax[(k + 1) % 3];
+            const Vec3& b = ax[(k + 2) % 3];
+            Vec3 fc = c + n;
+            float shade = 0.65f + 0.35f * std::fabs(facing);
+            Color sc{colr.r * shade, colr.g * shade, colr.b * shade, colr.a};
+            dl.AddQuadFilled(proj(fc - a - b), proj(fc + a - b), proj(fc + a + b), proj(fc - a + b), col(sc));
         }
+    };
+    // An arrow cone: tip at `tip`, pointing along `dir`.
+    auto cone = [&](const Vec3& tip, const Vec3& dir, float len, float radius, ImU32 c) {
+        Vec3 base = tip - dir * len;
+        if (!visible(tip) || !visible(base)) return;
+        ImVec2 t = proj(tip), b = proj(base);
+        float r = px(base, radius);
+        float dx = t.x - b.x, dy = t.y - b.y, l = std::sqrt(dx * dx + dy * dy);
+        if (l < r * 0.6f) { dl.AddCircleFilled(b, r, c); return; }   // seen along the axis
+        float nx = -dy / l * r, ny = dx / l * r;
+        dl.AddTriangleFilled(t, ImVec2(b.x + nx, b.y + ny), ImVec2(b.x - nx, b.y - ny), c);
     };
     if (gizmo_.vertexMarker) cube(gizmo_.vertexPos, size * 0.03f, kHighlight);
     if (tool_ == Tool::Rect) {
@@ -517,52 +555,64 @@ void EditorApp::DrawGizmo(GameObject& go) {
         Color c{0.95f, 0.95f, 0.98f, 1};
         Vec3 corners[4] = {r.origin + r.u * r.umin + r.v * r.vmax, r.origin + r.u * r.umax + r.v * r.vmax,
                            r.origin + r.u * r.umax + r.v * r.vmin, r.origin + r.u * r.umin + r.v * r.vmin};
-        for (int k = 0; k < 4; ++k) renderer_.DrawLine(corners[k], corners[(k + 1) % 4], gizmo_.hoverKind == kRectMove ? kHighlight : c, false);
+        for (int k = 0; k < 4; ++k) seg(corners[k], corners[(k + 1) % 4], col(gizmo_.hoverKind == kRectMove ? kHighlight : c), 1.5f);
         const int hx[8] = {-1, 1, 1, -1, 0, 1, 0, -1}, hy[8] = {1, 1, -1, -1, 1, 0, -1, 0};
         for (int k = 0; k < 8; ++k) {
             float uu = hx[k] < 0 ? r.umin : hx[k] > 0 ? r.umax : (r.umin + r.umax) * 0.5f;
             float vv = hy[k] < 0 ? r.vmin : hy[k] > 0 ? r.vmax : (r.vmin + r.vmax) * 0.5f;
-            cube(r.origin + r.u * uu + r.v * vv, size * 0.022f, hot(kRect, k) ? kHighlight : Color{0.35f, 0.6f, 1.0f, 1});
+            Vec3 p = r.origin + r.u * uu + r.v * vv;
+            if (!visible(p)) continue;
+            ImVec2 sp = proj(p);
+            dl.AddCircleFilled(sp, 4.5f, col(hot(kRect, k) ? kHighlight : Color{0.35f, 0.6f, 1.0f, 1}));
+            dl.AddCircle(sp, 4.5f, IM_COL32(20, 20, 24, 200), 1.0f);
         }
-        cube(pos, size * 0.012f, c);   // pivot
+        if (visible(pos)) dl.AddCircle(proj(pos), 4.0f, col(c), 1.5f);   // pivot
         return;
     }
-    if (ToolHas(kScaleAll)) cube(pos, size * 0.05f, hot(kScaleAll, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
-    else if (ToolHas(kFree)) {
-        Vec3 u = cam_.Right() * (size * 0.05f), v = cam_.Up() * (size * 0.05f);
-        Color c = hot(kFree, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1};
-        renderer_.DrawLine(pos - u - v, pos + u - v, c, false);
-        renderer_.DrawLine(pos + u - v, pos + u + v, c, false);
-        renderer_.DrawLine(pos + u + v, pos - u + v, c, false);
-        renderer_.DrawLine(pos - u + v, pos - u - v, c, false);
+    const float axisW = 2.5f;
+    // Rotation rings first (the halves behind the pivot are dimmed), then axes and caps on top.
+    for (int i = 0; i < 3 && ToolHas(kRotate); ++i) {
+        Vec3 dir = GizmoAxis(go, i);
+        ImU32 front = col(hot(kRotate, i) ? kHighlight : kAxisColors[i]);
+        ImU32 back = col(hot(kRotate, i) ? kHighlight : kAxisColors[i], 0.28f);
+        float rr = transformTool ? size * 1.4f : size * 0.9f;
+        Vec3 u, v;
+        PerpBasis(dir, u, v);
+        const int segs = 72;
+        Vec3 prev = pos + u * rr;
+        for (int k = 1; k <= segs; ++k) {
+            float a = (float)k / segs * 2.0f * kPi;
+            Vec3 p = pos + u * (std::cos(a) * rr) + v * (std::sin(a) * rr);
+            bool behind = Dot((prev + p) * 0.5f - pos, camFwd) > 0.0f && !cam_.ortho;
+            seg(prev, p, behind ? back : front, behind ? 1.5f : axisW);
+            prev = p;
+        }
     }
-    for (int i = 0; i < 3; ++i) {
+    if (ToolHas(kRotate) && visible(pos))   // the view-aligned outline, like Unity's
+        dl.AddCircle(proj(pos), px(pos, (transformTool ? size * 1.4f : size * 0.9f)) + 1.0f, IM_COL32(255, 255, 255, 50), 1.0f);
+    // Axes drawn far to near, so the nearest one stays on top.
+    int order[3] = {0, 1, 2};
+    std::sort(order, order + 3, [&](int a, int b) { return depth(pos + GizmoAxis(go, a)) > depth(pos + GizmoAxis(go, b)); });
+    for (int oi = 0; oi < 3; ++oi) {
+        int i = order[oi];
         Vec3 dir = GizmoAxis(go, i);
         if (ToolHas(kMove)) {
-            Color c = hot(kMove, i) ? kHighlight : kAxisColors[i];
-            thickLine(pos, pos + dir * size, c);
-            renderer_.DrawArrowHead(pos + dir * size * 1.18f, dir, size * 0.22f, size * 0.07f, c, false);
+            ImU32 c = col(hot(kMove, i) ? kHighlight : kAxisColors[i]);
+            seg(pos, pos + dir * size, c, axisW);
+            cone(pos + dir * size * 1.18f, dir, size * 0.22f, size * 0.07f, c);
         }
         if (ToolHas(kScale)) {
             Color c = hot(kScale, i) ? kHighlight : kAxisColors[i];
             float at = transformTool ? size * 0.55f : size;
-            if (!transformTool) thickLine(pos, pos + dir * size, c);
+            if (!transformTool) seg(pos, pos + dir * size, col(c), axisW);
             cube(pos + dir * at, size * (transformTool ? 0.045f : 0.06f), c);
         }
-        if (ToolHas(kRotate)) {
-            Color c = hot(kRotate, i) ? kHighlight : kAxisColors[i];
-            float rr = transformTool ? size * 1.4f : size * 0.9f;
-            Vec3 u, v;
-            PerpBasis(dir, u, v);
-            const int seg = 64;
-            Vec3 prev = pos + u * rr;
-            for (int s = 1; s <= seg; ++s) {
-                float a = (float)s / seg * 2.0f * kPi;
-                Vec3 p = pos + u * (std::cos(a) * rr) + v * (std::sin(a) * rr);
-                thickLine(prev, p, c);
-                prev = p;
-            }
-        }
+    }
+    if (ToolHas(kScaleAll)) cube(pos, size * 0.05f, hot(kScaleAll, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
+    else if (ToolHas(kFree) && visible(pos)) {
+        Vec3 u = camRight * (size * 0.05f), v = camUp * (size * 0.05f);
+        ImU32 c = col(hot(kFree, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
+        dl.AddQuad(proj(pos - u - v), proj(pos + u - v), proj(pos + u + v), proj(pos - u + v), c, 1.5f);
     }
 }
 
@@ -848,9 +898,7 @@ void EditorApp::DrawSceneView() {
     float dt = io.DeltaTime;
     float aspect = (float)w / (float)h;
     // The view is a UI Toolkit canvas: the rendered image, camera navigation, picking and box selection, the
-    // orientation gizmo and labels. Script Handles (ImGui drawing) and the overlays are drawn over it afterwards.
-    const bool handlesHot = sceneHandlesHot_;
-    bool builtinHot = false;
+    // transform gizmo, script Handles, orientation gizmo and labels. The overlays are drawn over it afterwards.
     static UITKCanvas* view = new UITKCanvas("Scene View");
     view->Draw(renderer_, "##sceneview", ImVec2((float)w, (float)h), [&](UITKCanvas& dl) {
     dl.AddImage(sceneRT_->srv.Get(), pos, ImVec2(pos.x + (float)w, pos.y + (float)h));
@@ -892,12 +940,12 @@ void EditorApp::DrawSceneView() {
                 cam_.pitch = Clamp(cam_.pitch + d.y * 0.15f, -89.0f, 89.0f);
                 float speed = camSpeed_ * (dl.shift ? 3.0f : 1.0f) * dt;
                 Vec3 move{0, 0, 0};
-                if (ImGui::IsKeyDown(ImGuiKey_W)) move += cam_.Forward();
-                if (ImGui::IsKeyDown(ImGuiKey_S)) move -= cam_.Forward();
-                if (ImGui::IsKeyDown(ImGuiKey_D)) move += cam_.Right();
-                if (ImGui::IsKeyDown(ImGuiKey_A)) move -= cam_.Right();
-                if (ImGui::IsKeyDown(ImGuiKey_E)) move += Vec3{0, 1, 0};
-                if (ImGui::IsKeyDown(ImGuiKey_Q)) move -= Vec3{0, 1, 0};
+                if (dl.KeyHeld(uitk::Key::W)) move += cam_.Forward();
+                if (dl.KeyHeld(uitk::Key::S)) move -= cam_.Forward();
+                if (dl.KeyHeld(uitk::Key::D)) move += cam_.Right();
+                if (dl.KeyHeld(uitk::Key::A)) move -= cam_.Right();
+                if (dl.KeyHeld(uitk::Key::E)) move += Vec3{0, 1, 0};
+                if (dl.KeyHeld(uitk::Key::Q)) move -= Vec3{0, 1, 0};
                 cam_.position += move * speed;
             } else if (cameraDrag_ == 2) {
                 float k = std::max(cam_.pivotDistance, 0.5f) * 0.0016f;
@@ -970,7 +1018,7 @@ void EditorApp::DrawSceneView() {
     if (!sculpting && TilemapSceneTool(ray)) sculpting = true;   // tile painting owns the mouse
     if (sculpting) gizmoHot = true;
     if (sel && tool_ != Tool::Hand && tool_ != Tool::Custom && showGizmos_ && !sculpting) {
-        UpdateGizmo(*sel, ray, sceneView_, aspect, sceneHovered_);
+        UpdateGizmo(dl, *sel, ray, sceneView_, aspect, sceneHovered_);
         gizmoHot = gizmo_.hoverAxis >= 0 || gizmo_.dragging;
     } else {
         gizmo_.hoverAxis = -1;
@@ -978,8 +1026,8 @@ void EditorApp::DrawSceneView() {
         gizmo_.activeAxis = -1;
     }
 
-    builtinHot = gizmoHot;
-    if (showGizmos_ && handlesHot) gizmoHot = true;   // Editor.OnSceneGUI / Handles (hovered last frame; drawn after the view)
+    if (sel && showGizmos_ && tool_ != Tool::Hand) DrawGizmo(dl, *sel);
+    if (showGizmos_ && DrawSceneHandles(dl, pos, w, h, gizmoHot)) gizmoHot = true;   // Editor.OnSceneGUI / Handles
     if (!cam_.mode2D && DrawOrientationGizmo(dl, pos, (float)w)) gizmoHot = true;
     // Click selects on release; dragging from empty space draws a selection rectangle.
     if (sceneHovered_ && dl.Clicked(0) && !dl.alt && cameraDrag_ == 0 && !gizmoHot) {
@@ -1025,7 +1073,6 @@ void EditorApp::DrawSceneView() {
         dl.AddText(ImVec2(pos.x + (float)w - ts.x - 8, pos.y + 6), IM_COL32(220, 220, 225, 170), txt);
     }
     });
-    sceneHandlesHot_ = showGizmos_ && DrawSceneHandles(pos, w, h, builtinHot);
     DrawSceneOverlays(pos, ImVec2((float)w, (float)h));
     ImGui::End();
 }
@@ -1541,7 +1588,6 @@ void EditorApp::BuildSceneOverlays() {
                 AABB ob;
                 if (other && GetHierarchyBounds(*other, ob)) renderer_.DrawBox(ob, {1.0f, 0.78f, 0.45f, 1}, false);
             }
-            if (tool_ != Tool::Hand) DrawGizmo(*sel);
         }
     }
 }
