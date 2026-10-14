@@ -1318,6 +1318,10 @@ void EditorApp::DrawAssetInspector() {
 
     std::string ref = rec->guid.ToString();
     if (rec->type == AssetType::Tile) { DrawTileAssetInspector(ref); return; }
+    if (rec->type == AssetType::VisualTreeAsset) {
+        if (ImGui::Button("Open in UI Builder")) OpenUIBuilder(rec->path);
+        ImGui::Spacing();
+    }
     if (rec->type == AssetType::TilePalette) {
         if (auto p = TileLibrary::LoadPalette(ref)) ImGui::Text("%zu tiles", p->cells.size());
         if (ImGui::Button("Open in Tile Palette")) { tiles_.palette = ref; showTilePalette_ = true; }
@@ -1834,6 +1838,17 @@ void EditorApp::DrawProject() {
             ImGui::EndMenu();
         }
         if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
+        if (ImGui::BeginMenu("UI Toolkit")) {
+            if (ImGui::MenuItem("UI Document")) { selectedAsset_ = CreateUIDocumentAsset(currentFolder_); selected_ = 0; OpenUIBuilder(selectedAsset_); }
+            if (ImGui::MenuItem("Style Sheet")) {
+                std::string p = db.UniquePath(currentFolder_, "NewStyleSheet", ".uss");
+                WriteTextFile(db.AbsolutePath(p), ".my-class {\n    color: white;\n}\n");
+                db.Refresh();
+                selectedAsset_ = p;
+                selected_ = 0;
+            }
+            ImGui::EndMenu();
+        }
         if (ImGui::BeginMenu("2D")) {
             TileAsset t;
             if (ImGui::MenuItem("Tile")) { selectedAsset_ = CreateTileAsset(currentFolder_, "New Tile", t); selected_ = 0; }
@@ -2021,6 +2036,7 @@ void EditorApp::DrawProject() {
             else if (r->type == AssetType::Prefab) OpenPrefabStage(r->path);
             else if (r->path.ends_with(".shadergraph") || r->path.ends_with(".shadersubgraph")) OpenShaderGraph(r->path);
             else if (r->type == AssetType::TilePalette) { tiles_.palette = r->guid.ToString(); showTilePalette_ = true; }
+            else if (r->type == AssetType::VisualTreeAsset) OpenUIBuilder(r->path);
             else if (r->type == AssetType::Model || r->type == AssetType::Custom) InstantiatePrefabAsset(r->path, nullptr);
             else if (r->type == AssetType::Animation) OpenClipInEditor(r->path);
             else if (r->type == AssetType::Controller) OpenControllerInEditor(r->path);

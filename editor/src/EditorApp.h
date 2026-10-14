@@ -463,6 +463,14 @@ private:
     bool showUitkDebugger_ = false;
     std::unique_ptr<UIToolkitHost> uitkDebugger_;
     void DrawUIToolkitDebugger();
+    // UI Builder (UIBuilderWindow.cpp)
+    bool showUIBuilder_ = false;
+    std::unique_ptr<UIToolkitHost> uiBuilder_;
+    void OpenUIBuilder(const std::string& uxmlPath);
+    std::string CreateUIDocumentAsset(const std::string& folder);
+    void SaveUIBuilder();
+    void DrawUIBuilder();
+    bool UIBuilderTestCommand(const std::string& c);
 
     // Inspector on UI Toolkit (InspectorUITK.cpp); the IMGUI inspector stays available as a fallback.
     bool uitkInspectorEnabled_ = true;
