@@ -688,6 +688,10 @@ private:
         std::vector<Json> undo, redo;
         ImVec2 pan{40, 40}, addAt{0, 0};
         int selected = -1, dragFromNode = -1, dragFromPort = 0, connectFromNode = -1, connectFromPort = 0, previewNode = -1, previewPort = 0;
+        // Canvas interaction: node being moved, inline field being dragged, node of the context menu.
+        int dragNode = -1, fieldNode = -1, fieldPort = 0, fieldComp = 0, ctxNode = -1;
+        float fieldStartX = 0, fieldStartV = 0;
+        bool rightPending = false;
         char search[64] = {};
         float yaw = 25, pitch = 15;
         uint64_t version = 1, mainPreviewVersion = 0, nodePreviewVersion = 0;
