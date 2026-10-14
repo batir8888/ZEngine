@@ -208,6 +208,10 @@ namespace PrismEngine
         public float range { get => Native.GetFloat(id, "range", 10f); set => Native.SetFloat(id, "range", value); }
         public float spotAngle { get => Native.GetFloat(id, "spotAngle", 40f); set => Native.SetFloat(id, "spotAngle", value); }
         public bool shadows { get => Native.GetBool(id, "shadows", true); set => Native.SetBool(id, "shadows", value); }
+        // 0 = the light casts no visible shadow .. 1 = fully dark.
+        public float shadowStrength { get => Native.GetFloat(id, "shadowStrength", 1f); set => Native.SetFloat(id, "shadowStrength", value); }
+        // Normal-offset scale of spot and point shadows in shadow-map texels.
+        public float shadowBias { get => Native.GetFloat(id, "shadowBias", 1f); set => Native.SetFloat(id, "shadowBias", value); }
     }
 
     public sealed class MeshRenderer : Behaviour
