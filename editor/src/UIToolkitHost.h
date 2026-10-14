@@ -29,6 +29,10 @@ public:
     // ("PRISM_GO" with an ObjectId, "PRISM_ASSET" with a NUL-terminated path) or return false.
     struct DragPayload { std::string type; std::vector<uint8_t> data; std::string label; };
     std::function<bool(uitk::VisualElement* pressed, DragPayload& out)> dragSource;
+    // Runs after the panel received this frame's input and before it is laid out and painted (immediate canvases).
+    std::function<void()> beforePaint;
+    // Placeholder textures that paint a GPU view directly (render targets drawn by toolkit elements).
+    static std::unordered_map<const Texture*, void*>& ExternalViews();
 
     // UI Toolkit Debugger support: the element outlined in its panel, and "pick an element" mode across panels.
     static uint32_t highlight;                                           // element handle (0: none)
