@@ -46,6 +46,9 @@ struct ViewParams {
     PostSettings post;                 // HDR + image effects when post.enabled
     const std::unordered_set<ObjectId>* hidden = nullptr;   // editor scene visibility: objects not drawn
     int cullingMask = -1;              // camera culling mask: objects on layers outside it are not drawn
+    // Editor Scene view switches: scene lights (off: one white directional light along defaultLightDir), fog, particles.
+    bool sceneLighting = true, fog = true, particles = true;
+    Vec3 defaultLightDir{0.3f, -0.8f, 0.5f};
 };
 
 struct RendererStats {

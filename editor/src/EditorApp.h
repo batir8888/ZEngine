@@ -837,6 +837,10 @@ private:
     void RefreshScriptExtras();
     void EndScriptGuiPass();
     SnapSettings snap_;
+    // Scene view switches (the Scene toolbar's lighting and effects); saved with the gizmo settings.
+    struct SceneFx {
+        bool lighting = true, skybox = true, fog = true, post = false, particles = true;
+    } sceneFx_;
     bool snapMenuRequest_ = false;
     // Custom tools ([EditorTool] classes).
     struct CustomTool { std::string type, name, target; };
