@@ -116,7 +116,16 @@ namespace PrismEngine
                     Playables.PlayableGraphRegistry.Update(dt);
                     return "{}";
                 }
+                case "uitkEvent":
+                    return UIElements.UITK.DispatchEvent(root);
+                case "uitkMakeItem":
+                    return UIElements.UITK.MakeItem(root);
+                case "uitkBindItem":
+                    return UIElements.UITK.BindItem(root);
+                case "uitkSelection":
+                    return UIElements.UITK.Selection(root);
                 case "playablesReset":
+                    UIElements.UITK.Reset();
                     Timeline.TimelineRuntime.Reset();
                     Playables.PlayableGraphRegistry.DestroyAll();
                     return "{}";

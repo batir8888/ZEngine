@@ -646,6 +646,8 @@ AssetType EditorApp::AssetTypeForPicker(const std::string& t) {
     if (t == "Tile") return AssetType::Tile;
     if (t == "Shader") return AssetType::Shader;
     if (t == "Timeline") return AssetType::Timeline;
+    if (t == "VisualTreeAsset") return AssetType::VisualTreeAsset;
+    if (t == "StyleSheet") return AssetType::StyleSheet;
     return AssetType::Texture;
 }
 

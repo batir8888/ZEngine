@@ -9,6 +9,9 @@
 
 #include "prism/Engine.h"
 #include "prism/Tilemap.h"
+#include "prism/UIDocument.h"
+#include "prism/UI.h"
+#include "prism/UIToolkitControls.h"
 #include "prism/Components.h"
 #include "prism/ImageIO.h"
 #include "prism/Renderer.h"
@@ -655,6 +658,110 @@ public class TileProbe : MonoBehaviour
         engine.ExitPlay();
         GameObject* walls = engine.GetScene().FindByName("Walls");   // the scene was rebuilt from the play-mode snapshot
         CHECK(walls && walls->GetComponent<Tilemap>() && walls->GetComponent<Tilemap>()->CellCount() == 0);   // edits rolled back
+    }
+
+    // ---- UI Toolkit from scripts (FR-UIS-02): UIDocument, queries, events, controls built in code ---------------
+    {
+        auto& db = AssetDatabase::Get();
+        fs::create_directories(root / "Assets" / "UI", ec);
+        WriteTextFile(root / "Assets" / "UI" / "Menu.uss", ".menu { padding: 10px; } .card { border-radius: 4px; }");
+        WriteTextFile(root / "Assets" / "UI" / "Menu.uxml", R"(<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:Style src="Menu.uss" />
+    <ui:VisualElement name="menu" class="menu">
+        <ui:Label name="title" text="Main menu" />
+        <ui:Button name="play" text="Play" style="width: 120px; height: 30px;" />
+        <ui:TextField name="player" label="Player" />
+    </ui:VisualElement>
+</ui:UXML>)");
+        db.Refresh();
+        std::string uxmlRef = db.RefFromPath("Assets/UI/Menu.uxml");
+        CHECK(!uxmlRef.empty() && db.FindByPath("Assets/UI/Menu.uxml")->type == AssetType::VisualTreeAsset);
+        WriteTextFile(root / "Assets" / "Scripts" / "UIProbe.cs", R"(using System.Collections.Generic;
+using PrismEngine;
+using PrismEngine.UIElements;
+
+public class UIProbe : MonoBehaviour
+{
+    public UIDocument doc;
+    int clicks, rootClicks, frame, trickles;
+    string changed = "";
+    void Start()
+    {
+        VisualElement root = doc.rootVisualElement;
+        root.Q<Button>("play").clicked += () => clicks++;
+        root.RegisterCallback<ClickEvent>(e => rootClicks++);                                   // the button stops propagation
+        root.RegisterCallback<PointerDownEvent>(e => trickles++, TrickleDown.TrickleDown);     // trickle-down sees every press
+        root.Q<TextField>("player").RegisterValueChangedCallback(e => changed = e.newValue);
+        var box = new VisualElement { name = "box" };
+        box.AddToClassList("card");
+        box.style.width = 120;
+        box.style.height = 40;
+        box.style.backgroundColor = Color.red;
+        root.Q("menu").Add(box);
+        var items = new List<string> { "alpha", "beta", "gamma" };
+        var list = new ListView(items, 20, () => new Label(), (e, i) => ((Label)e).text = "item " + items[i]);
+        list.name = "list";
+        list.style.height = 70;
+        root.Q("menu").Add(list);
+    }
+    void Update()
+    {
+        if (++frame != 20) return;
+        VisualElement root = doc.rootVisualElement;
+        var labels = root.Q<ListView>("list").Query<Label>().ToList();
+        string firstRow = labels.Count > 0 ? labels[0].text : "none";
+        float boxW = root.Q("box").layout.width;
+        var title = root.Q<Label>("title");
+        bool hasCard = root.Q(className: "card") != null;
+        new GameObject($"UI:{clicks}:{rootClicks}:{trickles}:{changed}:{boxW}:{firstRow}:{title.text}:{hasCard}:{root.Q<TextField>("player").value}");
+    }
+}
+)");
+        CHECK(engine.RebuildScripts());
+        CHECK(engine.Scripts().HasType("UIProbe"));
+        engine.NewScene("UIScene");
+        Scene& s = engine.GetScene();
+        GameObject* uiGo = s.Create("UI");
+        auto* doc = static_cast<UIDocument*>(uiGo->AddComponent("UIDocument"));
+        doc->sourceAsset = uxmlRef;
+        doc->scaleMode = 0;
+        GameObject* probe = s.Create("UIProbeHost");
+        auto* sc = static_cast<ScriptComponent*>(probe->AddComponent("Script"));
+        sc->scriptType = "UIProbe";
+        sc->fields = {{"doc", {{"$ref", uiGo->id}}}};
+        CHECK(engine.EnterPlay());
+        for (int i = 0; i < 3; ++i) engine.Tick(1.0f / 60.0f);
+        GameObject* uiNow = s.FindByName("UI");
+        uitk::Panel* panel = uiNow ? engine.UI().Documents().PanelFor(uiNow->GetComponent<UIDocument>()->id) : nullptr;
+        CHECK(panel != nullptr);
+        if (panel) {
+            uitk::VisualElement* play = panel->Root()->Q("play");
+            uitk::VisualElement* player = panel->Root()->Q("player");
+            CHECK(play && player);
+            if (play && player) {
+                uitk::Rect b = play->WorldBound();
+                Vec2 c{b.x + b.w * 0.5f, b.y + b.h * 0.5f};
+                panel->PointerMove(c);
+                panel->PointerDown(c, 0);
+                panel->PointerUp(c, 0);
+                auto* tf = static_cast<uitk::TextField*>(player);
+                uitk::Rect ib = tf->input->WorldBound();
+                Vec2 ic{ib.x + 4, ib.y + ib.h * 0.5f};
+                panel->PointerDown(ic, 0);
+                panel->PointerUp(ic, 0);
+                for (char ch : std::string("Ada")) panel->TextInput((uint32_t)ch);
+            }
+        }
+        for (int i = 0; i < 20; ++i) engine.Tick(1.0f / 60.0f);
+        std::string ui;
+        for (GameObject* g : s.Objects()) if (g->name.rfind("UI:", 0) == 0) ui = g->name;
+        std::printf("%s\n", ui.c_str());
+        // The button click stops at the button; the root sees only the click on the text field. 2 presses trickled
+        // through the root, typed text, the C#-built box and list.
+        CHECK(ui == "UI:1:1:2:Ada:120:item alpha:Main menu:True:Ada");
+        engine.ExitPlay();
+        for (const char* n : {"UIProbeHost", "UI"})   // later sections reuse this scene
+            if (GameObject* g = engine.GetScene().FindByName(n)) engine.GetScene().DestroyImmediate(g);
     }
 
     // ---- animation through the script API ---------------------------------------------------

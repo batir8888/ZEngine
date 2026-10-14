@@ -942,7 +942,7 @@ void Renderer::Shutdown() {
     samLinear_.Reset(); samShadow_.Reset();
     bsOpaque_.Reset(); bsAlpha_.Reset();
     dsDefault_.Reset(); dsLines_.Reset(); dsOff_.Reset();
-    rsSolid_.Reset(); rsNoCull_.Reset(); rsWire_.Reset(); rsShadow_.Reset(); rsWireOverlay_.Reset();
+    rsSolid_.Reset(); rsNoCull_.Reset(); rsScissor_.Reset(); rsWire_.Reset(); rsShadow_.Reset(); rsWireOverlay_.Reset();
     cbFrame_.Reset(); cbObject_.Reset(); cbMaterial_.Reset(); cbShadow_.Reset();
     layoutMesh_.Reset(); layoutLine_.Reset();
     vsMesh_.Reset(); vsSky_.Reset(); vsLine_.Reset(); vsShadow_.Reset(); vsUi_.Reset();
@@ -1069,6 +1069,9 @@ bool Renderer::CreateStates() {
     device_->CreateRasterizerState(&rd, &rsSolid_);
     rd.CullMode = D3D11_CULL_NONE;
     device_->CreateRasterizerState(&rd, &rsNoCull_);
+    rd.ScissorEnable = TRUE;
+    device_->CreateRasterizerState(&rd, &rsScissor_);
+    rd.ScissorEnable = FALSE;
     rd.CullMode = D3D11_CULL_NONE;
     rd.FillMode = D3D11_FILL_WIREFRAME;
     device_->CreateRasterizerState(&rd, &rsWire_);
@@ -1545,6 +1548,15 @@ void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
             if (ID3D11ShaderResourceView* t = TextureView(*b.texture)) srv = t;
         }
         context_->PSSetShaderResources(0, 1, &srv);
+        if (b.clipped) {
+            float sx = (float)rt.width / (float)std::max(data.width, 1), sy = (float)rt.height / (float)std::max(data.height, 1);
+            D3D11_RECT r{(LONG)std::floor(b.clip[0] * sx), (LONG)std::floor(b.clip[1] * sy), (LONG)std::ceil(b.clip[2] * sx), (LONG)std::ceil(b.clip[3] * sy)};
+            if (r.right <= r.left || r.bottom <= r.top) continue;
+            context_->RSSetState(rsScissor_.Get());
+            context_->RSSetScissorRects(1, &r);
+        } else {
+            context_->RSSetState(rsNoCull_.Get());
+        }
         if (!RecordEvent({"UI", b.texture ? b.texture->name : "untextured", "UI quads", "", "UI", "Alpha blend", "Off", "No cull",
                           (int)(b.count / 3), (int)b.count}))
             continue;

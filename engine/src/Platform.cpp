@@ -191,6 +191,8 @@ struct InputState {
     Vec2 mousePos, mouseDelta, lastMousePos;
     bool haveLastMouse = false;
     float wheel = 0;
+    std::u32string chars;
+    char16_t highSurrogate = 0;
 };
 InputState g;
 }  // namespace
@@ -388,6 +390,8 @@ void Input::SetCursorState(void* hwnd, bool visible, int lockMode) {
     }
 }
 
+const std::u32string& Input::Chars() { return g.chars; }
+
 void Input::NewFrame() {
     PollGamepad();
     TouchNewFrame();
@@ -398,6 +402,7 @@ void Input::NewFrame() {
     std::fill(std::begin(g.padPressed), std::end(g.padPressed), false);
     g.mouseDelta = {0, 0};
     g.wheel = 0;
+    g.chars.clear();
     // Locked cursor: bring it back to the centre so relative motion never runs out of room.
     if (g.lockMode == 1 && g.lockWindow && GetForegroundWindow() == g.lockWindow) {
         RECT rc;
@@ -436,6 +441,17 @@ void Input::OnMessage(unsigned msg, uintptr_t wp, intptr_t lp) {
             int vk = (int)wp & 0xFF;
             if (g.keys[vk]) g.keysReleased[vk] = true;
             g.keys[vk] = false;
+            break;
+        }
+        case WM_CHAR: {
+            char16_t c = (char16_t)wp;
+            if (c >= 0xD800 && c < 0xDC00) { g.highSurrogate = c; break; }
+            if (c >= 0xDC00 && c < 0xE000 && g.highSurrogate) {
+                g.chars.push_back(0x10000 + (((char32_t)g.highSurrogate - 0xD800) << 10) + ((char32_t)c - 0xDC00));
+                g.highSurrogate = 0;
+                break;
+            }
+            if (c >= 32 && c != 127) g.chars.push_back(c);
             break;
         }
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: setMouse(0, true); break;

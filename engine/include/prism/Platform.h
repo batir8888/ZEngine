@@ -94,6 +94,7 @@ public:
     static Vec2 MousePosition();            // client-space pixels
     static Vec2 MouseDelta();
     static float Wheel();
+    static const std::u32string& Chars();   // characters typed this frame (WM_CHAR)
     static void ResetAll();
 
     // Gamepad (XInput, first connected controller). Buttons: 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start,
