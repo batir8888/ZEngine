@@ -3,6 +3,7 @@
 #include <map>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "imgui.h"
 #include "prism/Engine.h"
 
@@ -10,7 +11,7 @@ namespace prism::editor {
 
 void EditorApp::DrawFrameDebugger() {
     ImGui::SetNextWindowSize(ImVec2(760, 460), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Frame Debugger", &showFrameDebugger_)) { ImGui::End(); return; }
+    if (!DockBegin("Frame Debugger", &showFrameDebugger_)) { ImGui::End(); return; }
     if (ToolkitWindow("Frame Debugger", [this](UITKForm& f) { BuildFrameDebuggerUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     const auto& events = renderer_.FrameEvents();

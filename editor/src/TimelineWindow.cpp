@@ -1,6 +1,7 @@
 // Timeline editor (FR-ANM-05): tracks with bindings, clips (move, trim, ease, assets, custom fields), markers,
 // time ruler and scrubbing with edit-mode preview (the scene is restored when the preview ends).
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
@@ -133,7 +134,7 @@ void EditorApp::StopTimelinePreview() {
 
 void EditorApp::DrawTimelineWindow() {
     ImGui::SetNextWindowSize(ImVec2(1100, 420), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Timeline", &showTimeline_)) {
+    if (!DockBegin("Timeline", &showTimeline_)) {
         ImGui::End();
         if (!showTimeline_) StopTimelinePreview();
         return;

@@ -5,6 +5,7 @@
 #include <format>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
@@ -106,7 +107,7 @@ void EditorApp::OpenClipInEditor(const std::string& path) {
     a.time = 0;
     a.scroll = -0.1f;
     showAnimation_ = true;
-    ImGui::SetWindowFocus("Animation");
+    FocusWindow("Animation");
 }
 
 void EditorApp::OpenControllerInEditor(const std::string& path) {
@@ -119,7 +120,7 @@ void EditorApp::OpenControllerInEditor(const std::string& path) {
     a.selState = a.selTransition = -1;
     a.linkFrom = -2;
     showAnimator_ = true;
-    ImGui::SetWindowFocus("Animator");
+    FocusWindow("Animator");
 }
 
 // Test-driver commands: "open-clip:<path>", "open-controller:<path>", "anim-preview", "anim-record",
@@ -181,7 +182,7 @@ bool EditorApp::AnimationAutomation(const std::string& c) {
             {"References", &showReferences_}, {"Export Package", &showExportPackage_}, {"Import Package", &showImportPackage_},
             {"Background Tasks", &showTasks_}, {"UI Builder", &showUIBuilder_}, {"Console", &showConsole_}, {"Game", &showGame_}, {"Scene", &showScene_}};
         for (auto& [name, flag] : windows) if (*p == name) *flag = true;
-        ImGui::SetWindowFocus(p->c_str());
+        FocusWindow(*p);
         return true;
     }
     if (auto p = arg("multi:")) {   // "A,B,C": the first becomes the primary selection
@@ -212,7 +213,7 @@ bool EditorApp::AnimationAutomation(const std::string& c) {
         InstantiatePrefabAsset(*p, nullptr);
         return true;
     }
-    if (auto p = arg("focus:")) { ImGui::SetWindowFocus(p->c_str()); return true; }
+    if (auto p = arg("focus:")) { FocusWindow(*p); return true; }
     if (c == "sync-solution") {   // writes the .sln/.slnx/.csproj without launching an IDE
         ScriptSolutionFiles f = WriteScriptSolution(projectRoot_, exeDir_ / "managed");
         Log::Info("solution: {} {} {}", Narrow(f.sln.wstring()), Narrow(f.slnx.wstring()), Narrow(f.csproj.wstring()));
@@ -354,7 +355,7 @@ void EditorApp::UpdateAnimationPreview() {
 // ============================================================================
 void EditorApp::DrawAnimationWindow() {
     DockNextToProject();
-    if (!ImGui::Begin("Animation", &showAnimation_)) {
+    if (!DockBegin("Animation", &showAnimation_)) {
         ImGui::End();
         return;
     }
@@ -888,7 +889,7 @@ void EditorApp::DrawAnimationWindow() {
 // ============================================================================
 void EditorApp::DrawAnimatorWindow() {
     DockNextToProject();
-    if (!ImGui::Begin("Animator", &showAnimator_)) {
+    if (!DockBegin("Animator", &showAnimator_)) {
         ImGui::End();
         return;
     }

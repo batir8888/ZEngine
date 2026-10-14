@@ -5,6 +5,7 @@
 #include <shellapi.h>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 
@@ -44,7 +45,7 @@ struct Row {
 
 void EditorApp::DrawPackageManager() {
     ImGui::SetNextWindowSize(ImVec2(900, 560), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Package Manager", &showPackages_)) { ImGui::End(); return; }
+    if (!DockBegin("Package Manager", &showPackages_)) { ImGui::End(); return; }
     if (ToolkitWindow("Package Manager", [this](UITKForm& f) { BuildPackageManagerUI(f); })) { ImGui::End(); return; }
     auto& pm = PackageManager::Get();
     bool busy = pkg_.resolving.valid();

@@ -4,6 +4,7 @@
 #include <set>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "UIToolkitHost.h"
 #include "prism/Font.h"
 
@@ -93,7 +94,7 @@ std::string Col(const Color& c) {
 void EditorApp::DrawUIToolkitDebugger() {
     ImGui::SetNextWindowPos(ImVec2(520, 90), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(760, 560), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("UI Toolkit Debugger", &showUitkDebugger_)) { ImGui::End(); return; }
+    if (!DockBegin("UI Toolkit Debugger", &showUitkDebugger_)) { ImGui::End(); return; }
     bool fresh = !uitkDebugger_;
     if (fresh) {
         uitkDebugger_ = std::make_unique<UIToolkitHost>(renderer_, "UI Toolkit Debugger");

@@ -2,6 +2,7 @@
 // properties, keywords), node inspector, main / node previews, undo, generated code. Opens .shadergraph and
 // .shadersubgraph assets.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
@@ -206,7 +207,7 @@ void EditorApp::DrawShaderGraphWindow() {
     ImGui::SetNextWindowSize(ImVec2(1200, 720), ImGuiCond_FirstUseEver);
     std::string title = "Shader Graph###ShaderGraph";
     const bool uitk = uitkWindowsEnabled_;
-    if (!ImGui::Begin(title.c_str(), &graph_.open, (uitk ? 0 : ImGuiWindowFlags_MenuBar) | (graph_.dirty ? ImGuiWindowFlags_UnsavedDocument : 0))) {
+    if (!DockBegin(title.c_str(), &graph_.open, (uitk ? 0 : ImGuiWindowFlags_MenuBar) | (graph_.dirty ? ImGuiWindowFlags_UnsavedDocument : 0))) {
         ImGui::End();
         return;
     }
@@ -742,7 +743,7 @@ void EditorApp::DrawShaderGraphWindow() {
 
     if (graph_.showCode) {
         ImGui::SetNextWindowSize(ImVec2(640, 560), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Generated Shader Code", &graph_.showCode) &&
+        if (DockBegin("Generated Shader Code", &graph_.showCode) &&
             !ToolkitWindow("Generated Shader Code", [this](UITKForm& f) { BuildShaderCodeUI(f); })) {
             if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(graph_.code.c_str());
             ImGui::BeginChild("##code", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);

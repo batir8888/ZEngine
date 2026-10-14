@@ -4,6 +4,7 @@
 #include <map>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "UIToolkitHost.h"
 
 namespace prism::editor {
@@ -222,7 +223,7 @@ void EditorApp::SaveUIBuilder() {
 void EditorApp::DrawUIBuilder() {
     ImGui::SetNextWindowSize(ImVec2(1100, 680), ImGuiCond_FirstUseEver);
     std::string title = "UI Builder###UIBuilder";
-    if (!ImGui::Begin(title.c_str(), &showUIBuilder_)) { ImGui::End(); return; }
+    if (!DockBegin(title.c_str(), &showUIBuilder_)) { ImGui::End(); return; }
     if (!g_ub.doc) {
         ImGui::TextDisabled("Open a .uxml document (double-click it in the Project window) or create one:");
         if (ImGui::Button("Create UI Document")) OpenUIBuilder(CreateUIDocumentAsset(currentFolder_));
