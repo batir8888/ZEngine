@@ -3,6 +3,7 @@
 // menus, Scene-view visibility / picking toggles and the prefab stage bar.
 #include "EditorApp.h"
 #include "UIToolkitHost.h"
+#include "ImTk.h"
 #include "prism/Prefab.h"
 
 namespace prism::editor {
@@ -92,7 +93,7 @@ void EditorApp::DrawUITKHierarchy() {
         auto* add = bar->AddNew<Button>("+", [] { g_h.pendingCreate = true; });
         add->AddClass("hier-add");
         add->tooltip = "Create";
-        root->AddNew<IMGUIContainer>([this] { DrawStageBar(true); })->name = "stagebar";
+        ui::AddImmediate(root, [this] { DrawStageBar(true); })->name = "stagebar";
 
         auto* tree = root->AddNew<TreeView>();
         tree->name = "tree";

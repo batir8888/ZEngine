@@ -902,6 +902,7 @@ void EditorApp::DrawSceneView() {
     static UITKCanvas* view = new UITKCanvas("Scene View");
     view->Draw(renderer_, "##sceneview", ImVec2((float)w, (float)h), [&](UITKCanvas& dl) {
     dl.AddImage(sceneRT_->srv.Get(), pos, ImVec2(pos.x + (float)w, pos.y + (float)h));
+    if (uitkWindowsEnabled_) UpdateSceneOverlaysUITK(dl);   // overlay panels: elements over the view
     sceneHovered_ = dl.hovered;
 
     // Asset drop onto the viewport: prefab / mesh creates an object at the origin.
@@ -1074,7 +1075,7 @@ void EditorApp::DrawSceneView() {
         dl.AddText(ImVec2(pos.x + (float)w - ts.x - 8, pos.y + 6), IM_COL32(220, 220, 225, 170), txt);
     }
     });
-    DrawSceneOverlays(pos, ImVec2((float)w, (float)h));
+    if (!uitkWindowsEnabled_) DrawSceneOverlays(pos, ImVec2((float)w, (float)h));
     ImGui::End();
 }
 

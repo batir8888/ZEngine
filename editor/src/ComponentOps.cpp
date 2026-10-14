@@ -1,6 +1,7 @@
 // Component and object operations of the Inspector/Hierarchy: reset, copy/paste, dependencies, static flags,
 // grouping (FR-SCN-02, FR-SCN-03).
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "MenuAdapter.h"
 
 #include "prism/Archive.h"
@@ -123,13 +124,13 @@ void EditorApp::DrawStaticFlags(GameObject& go) {
     bool all = go.staticFlags == kStaticAll;
     bool some = go.staticFlags != 0 && !all;
     if (some) ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
-    if (ImGui::Checkbox("Static", &all)) {
+    if (ui::Checkbox("Static", &all)) {
         go.staticFlags = all ? kStaticAll : 0;
         MarkChanged("Static Flags");
     }
     if (some) ImGui::PopItemFlag();
-    if (ImGui::IsItemClicked(1)) menu::OpenPopup("##staticflags");
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Static editor flags (right-click for individual flags)");
+    if (ui::IsItemClicked(1)) menu::OpenPopup("##staticflags");
+    if (ui::IsItemHovered()) ui::SetTooltip("Static editor flags (right-click for individual flags)");
     if (menu::BeginPopup("##staticflags")) {
         static const std::pair<int, const char*> flags[] = {
             {kStaticContributeGI, "Contribute GI"}, {kStaticOccluder, "Occluder Static"}, {kStaticBatching, "Batching Static"},

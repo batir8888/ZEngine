@@ -421,6 +421,8 @@ private:
     bool showBuild_ = false, lastBuildLoaded_ = false;
     BuildReport lastBuild_;
     void AddComponentPopup(GameObject& go);
+    ImU32 sheetCellOutline_ = 0;   // outline of the next DrawSheetCell item
+    std::vector<std::pair<std::string, std::string>> AssetPickerEntries(const std::string& assetType);
     bool AssetPicker(const char* label, std::string& ref, const char* assetType);
     std::string AssetDisplayName(const std::string& ref) const;
     void LoadRecent();
@@ -809,6 +811,18 @@ private:
         ImVec2 lastSize{120, 60};
     };
     bool OverlayContextItems(OverlayState& o);   // overlay header menu (Overlays.cpp)
+    // Overlays as elements of the Scene view canvas panel (OverlaysUITK.cpp).
+    struct SceneOverlayUI {
+        uitk::VisualElement* box = nullptr;
+        uitk::VisualElement* content = nullptr;
+        uitk::Label* title = nullptr;
+        std::unique_ptr<UITKForm> form;
+    };
+    std::map<std::string, SceneOverlayUI> sceneOverlayUI_;
+    uitk::VisualElement* sceneOverlayLayer_ = nullptr;
+    std::string overlayDragId_;
+    ImVec2 overlayDragOffset_{0, 0};
+    bool UpdateSceneOverlaysUITK(UITKCanvas& view);
     std::vector<OverlayState> overlays_;
     int overlaysGen_ = -1;
     bool overlayDragging_ = false;

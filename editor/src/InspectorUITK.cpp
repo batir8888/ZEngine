@@ -1,11 +1,12 @@
 // Prism Engine editor — the Inspector built with UI Toolkit (FR-UIS-02, editor on UI Toolkit).
 //
 // GameObject header, prefab bar and component editors are toolkit elements. Component fields are generated from
-// each component's Describe() schema and bound two-way to the component; parts that still use immediate-mode GUI
-// (script fields with custom editors, LOD / navmesh / terrain tools, static flags) run inside IMGUIContainers.
+// each component's Describe() schema and bound two-way to the component; immediate-mode parts (script fields, custom
+// editors, LOD / navmesh / terrain tools, static flags) build toolkit elements through ImTk (ui::).
 #include "EditorApp.h"
 #include "UIToolkitHost.h"
 #include "UITKForm.h"
+#include "ImTk.h"
 #include "prism/Prefab.h"
 
 namespace prism::editor {
@@ -170,7 +171,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
     auto* nameField = header->AddNew<TextField>();
     nameField->AddClass("prism-go-header__name");
     nameField->bindingPath = "name";
-    auto* statics = header->AddNew<IMGUIContainer>([this, findGo] { if (GameObject* g = findGo()) DrawStaticFlags(*g); });
+    auto* statics = ui::AddImmediate(header, [this, findGo] { if (GameObject* g = findGo()) DrawStaticFlags(*g); });
     statics->AddClass("prism-go-header__static");
     auto* tag = scroll->AddNew<DropdownField>();
     tag->SetLabel("Tag");
@@ -281,7 +282,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
                 });
                 continue;
             }
-            body->AddNew<IMGUIContainer>([this, findComp] {
+            ui::AddImmediate(body, [this, findComp] {
                 if (auto* sc = dynamic_cast<ScriptComponent*>(findComp())) DrawScriptInspector(*sc);
             });
             continue;
@@ -347,17 +348,14 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
                 case SchemaEntry::Int:
                     if (en.info.layerMask) {
                         std::string pname = en.name;
-                        auto* row = body->AddNew<IMGUIContainer>([this, findComp, pname, label] {
+                        auto* row = ui::AddImmediate(body, [this, findComp, pname, label] {
                             Component* comp = findComp();
                             if (!comp) return;
                             Json j = Json::object();
                             JsonWriter w(j);
                             comp->Describe(w);
                             int mask = j.value(pname, 0);
-                            ImGui::TextUnformatted(label.c_str());
-                            ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.38f);
-                            ImGui::SetNextItemWidth(-1);
-                            if (LayerMaskPicker(("##" + pname).c_str(), mask)) {
+                            if (LayerMaskPicker((label + "##" + pname).c_str(), mask)) {
                                 Json patch = {{pname, mask}};
                                 JsonReader r(patch);
                                 comp->Describe(r);
@@ -451,7 +449,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
         }
         host.Panel().Bind(body, src);
         if (HasComponentExtras(c))
-            body->AddNew<IMGUIContainer>([this, findComp, findGo] {
+            ui::AddImmediate(body, [this, findComp, findGo] {
                 Component* comp = findComp();
                 GameObject* g = findGo();
                 if (comp && g) DrawComponentExtras(*g, *comp);
