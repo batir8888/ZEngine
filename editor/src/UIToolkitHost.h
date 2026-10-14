@@ -41,6 +41,11 @@ public:
     std::function<bool(uitk::VisualElement* pressed, DragPayload& out)> dragSource;
     // Runs after the panel received this frame's input and before it is laid out and painted (immediate canvases).
     std::function<void()> beforePaint;
+    // Tooltips and drag labels of all panels, shown by a UI Toolkit layer above everything (DrawTooltipLayer, once
+    // per frame after the windows). ShowTooltip may be called by any code during the frame.
+    static void ShowTooltip(const std::string& text);
+    static void ShowDragLabel(const std::string& text);
+    static void DrawTooltipLayer(Renderer& renderer);
     // Placeholder textures that paint a GPU view directly (render targets drawn by toolkit elements).
     static std::unordered_map<const Texture*, void*>& ExternalViews();
 

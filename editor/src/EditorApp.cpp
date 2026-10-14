@@ -583,6 +583,7 @@ void EditorApp::MainLoop() {
                 if (Dock().dirty && !ImGui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
             }
             DrawMenuPopups();
+            if (uitkWindowsEnabled_) UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
             UpdateScriptGizmos();
             if (!pendingFocusWindow_.empty()) { FocusWindow(pendingFocusWindow_); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
