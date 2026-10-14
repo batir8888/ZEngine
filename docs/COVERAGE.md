@@ -263,7 +263,7 @@
 | FR-API-00 | ✗ | Пространства имён `PrismEngine`/`PrismEditor`; `using UnityEngine;` не компилируется |
 | FR-API-01 | ◐ | Математика на SIMD (`Vector128`): `Vector2/3/4`, `Quaternion`, `Matrix4x4` (пакетные `MultiplyPoints3x4`/`TransformPoints`), `Color`, `Mathf` (в т. ч. `SmoothDamp`, `PerlinNoise`), `Plane`, `Bounds`, `Rect`, `Pose`, `LayerMask`, `Random.insideUnitCircle/rotation/ColorHSV`; `Camera.ScreenPointToRay/ScreenToWorldPoint/WorldToScreenPoint/Viewport*`, матрицы камеры. Цифры отчёта `API_GAP.md` не пересчитаны. Нет: `Gradient`, `Hash128`, `RectInt`, `Vector4`-арифметики для `Color32`, `Matrix4x4.decomposeProjection`/`Inverse3DAffine`; `Matrix4x4.LookAt` — в виде матрицы вида (gluLookAt) |
 | FR-API-02…04 | ◐ | Ядро, ресурсы, система: 57 из 433 типов, 200 из 1 301 члена (в т. ч. `AssetBundle`, `SystemInfo`) |
-| FR-API-05, 06 | ◐ | 16 из 456 типов, 80 из 4 178 членов; нет `ScreenPointToRay`, `CommandBuffer`, SRP-API |
+| FR-API-05, 06 | ◐ | Есть `Camera.ScreenPointToRay`/`ViewportPointToRay`, `ScreenToWorldPoint`/`WorldToScreenPoint`/`Viewport*`, `projectionMatrix`/`worldToCameraMatrix`, `cullingMask`, `aspect`; нет `targetTexture`, `clearFlags`, нормализованного `rect`, `CommandBuffer`, SRP-API; у рантайм-`Material` нет `metallic`/`roughness` |
 | FR-API-07 | ◐ | 20 из 79 типов, 87 из 750 членов |
 | FR-API-08 | ◐ | 32 из 233 типов, 103 из 2 288 членов |
 | FR-API-09 | ◐ | 19 из 113 типов, 91 из 1 004 членов |
