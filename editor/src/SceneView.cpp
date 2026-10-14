@@ -780,22 +780,7 @@ void EditorApp::DrawPhysicsDebug() {
 void EditorApp::DrawPhysicsDebugger() {
     ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_FirstUseEver);
     if (!DockBegin("Physics Debugger", &showPhysicsDebugger_)) { ImGui::End(); return; }
-    if (ToolkitWindow("Physics Debugger", [this](UITKForm& f) { BuildPhysicsDebuggerUI(f); })) { ImGui::End(); return; }
-    ImGui::Checkbox("Show colliders", &physDebug_.colliders);
-    ImGui::Checkbox("Show contacts", &physDebug_.contacts);
-    ImGui::Checkbox("Selected objects only", &physDebug_.selectedOnly);
-    ImGui::Separator();
-    auto legend = [](ImVec4 c, const char* t) { ImGui::ColorButton(t, c, ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12)); ImGui::SameLine(); ImGui::TextUnformatted(t); };
-    legend({0.55f, 0.6f, 0.55f, 1}, "Static");
-    legend({0.3f, 1.0f, 0.4f, 1}, "Dynamic, awake");
-    legend({0.35f, 0.55f, 1.0f, 1}, "Dynamic, sleeping");
-    legend({0.75f, 0.45f, 1.0f, 1}, "Kinematic");
-    legend({1.0f, 0.85f, 0.25f, 1}, "Trigger");
-    legend({1.0f, 0.25f, 0.2f, 1}, "Contact point / normal");
-    ImGui::Separator();
-    ImGui::Text("Colliders %d   awake %d   sleeping %d   contacts %d", physDebugStats_.colliders, physDebugStats_.awake,
-                physDebugStats_.sleeping, physDebugStats_.contacts);
-    if (Engine::Get().State() == PlayState::Edit) ImGui::TextDisabled("Body states and contacts appear in Play mode.");
+    ToolkitWindow("Physics Debugger", [this](UITKForm& f) { BuildPhysicsDebuggerUI(f); });
     ImGui::End();
 }
 

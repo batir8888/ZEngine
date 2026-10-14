@@ -134,26 +134,7 @@ void EditorApp::DrawStatusBar() {
 void EditorApp::DrawBackgroundTasks() {
     ImGui::SetNextWindowSize(ImVec2(520, 260), ImGuiCond_FirstUseEver);
     if (!DockBegin("Background Tasks", &showTasks_)) { ImGui::End(); return; }
-    if (ToolkitWindow("Background Tasks", [this](UITKForm& f) { BuildBackgroundTasksUI(f); })) { ImGui::End(); return; }
-    if (tasks_.empty()) ImGui::TextDisabled("No background tasks.");
-    static const char* statusNames[] = {"Running", "Succeeded", "Failed", "Canceled", "Paused"};
-    for (auto& t : tasks_) {
-        ImGui::PushID(t.id);
-        ImGui::TextUnformatted(t.name.c_str());
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s  %.1f s", statusNames[std::clamp(t.status, 0, 4)], t.elapsed);
-        if (t.cancellable && t.status == 0) {
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 60);
-            if (ImGui::SmallButton("Cancel")) Engine::Get().Scripts().Call(Json::object({{"cmd", "progressCancel"}, {"id", t.id}}));
-        }
-        float frac = t.progress < 0 ? std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f) : t.progress;
-        if (t.status != 0 && t.progress < 0) frac = 1.0f;
-        std::string overlay = t.progress >= 0 ? std::to_string((int)std::lround(t.progress * 100)) + "%" : std::string();
-        if (!t.description.empty()) overlay = overlay.empty() ? t.description : overlay + "  " + t.description;
-        ImGui::ProgressBar(frac, ImVec2(-FLT_MIN, 0), overlay.c_str());
-        ImGui::Separator();
-        ImGui::PopID();
-    }
+    ToolkitWindow("Background Tasks", [this](UITKForm& f) { BuildBackgroundTasksUI(f); });
     ImGui::End();
 }
 

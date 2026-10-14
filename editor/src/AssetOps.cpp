@@ -40,30 +40,7 @@ void EditorApp::ShowAssetReferences(const std::string& path, bool inScene) {
 void EditorApp::DrawReferencesWindow() {
     ImGui::SetNextWindowSize(ImVec2(460, 320), ImGuiCond_FirstUseEver);
     if (!DockBegin("References", &showReferences_)) { ImGui::End(); return; }
-    if (ToolkitWindow("References", [this](UITKForm& f) { BuildReferencesUI(f); })) { ImGui::End(); return; }
-    ImGui::TextWrapped("%s", refResults_.title.c_str());
-    ImGui::Separator();
-    if (refResults_.assets.empty() && refResults_.objects.empty()) ImGui::TextDisabled("None found.");
-    auto& db = AssetDatabase::Get();
-    for (auto& p : refResults_.assets) {
-        const AssetRecord* r = db.FindByPath(p);
-        std::string label = p + (r ? std::string("  (") + AssetTypeName(r->type) + ")" : std::string());
-        if (ImGui::Selectable(label.c_str(), selectedAsset_ == p)) {
-            selectedAsset_ = p;
-            selected_ = 0;
-            extraSelection_.clear();
-            size_t slash = p.rfind('/');
-            if (slash != std::string::npos) currentFolder_ = p.substr(0, slash);
-        }
-    }
-    Scene& scene = Engine::Get().GetScene();
-    for (ObjectId id : refResults_.objects) {
-        GameObject* go = scene.Find(id);
-        if (!go) continue;
-        ImGui::PushID((int)id);
-        if (ImGui::Selectable(go->name.c_str(), IsSelected(id))) Select(id);
-        ImGui::PopID();
-    }
+    ToolkitWindow("References", [this](UITKForm& f) { BuildReferencesUI(f); });
     ImGui::End();
 }
 
@@ -120,43 +97,7 @@ void EditorApp::RefreshExportDependencies() {
 void EditorApp::DrawExportPackage() {
     ImGui::SetNextWindowSize(ImVec2(520, 420), ImGuiCond_FirstUseEver);
     if (!DockBegin("Export Package", &showExportPackage_)) { ImGui::End(); return; }
-    if (ToolkitWindow("Export Package", [this](UITKForm& f) { BuildExportPackageUI(f); })) { ImGui::End(); return; }
-    if (ImGui::Checkbox("Include dependencies", &exportIncludeDeps_)) RefreshExportDependencies();
-    ImGui::BeginChild("##exportlist", ImVec2(0, -70), ImGuiChildFlags_Borders);
-    for (auto& e : exportItems_) {
-        ImGui::PushID(e.path.c_str());
-        ImGui::Checkbox("##sel", &e.selected);
-        ImGui::SameLine();
-        ImGui::TextUnformatted(e.path.c_str());
-        if (e.dependency) { ImGui::SameLine(); ImGui::TextDisabled("(dependency)"); }
-        ImGui::PopID();
-    }
-    ImGui::EndChild();
-    BeginField("File", 60);
-    float w = ImGui::GetContentRegionAvail().x;
-    ImGui::SetNextItemWidth(w - 40);
-    InputString("##exportpath", exportPath_);
-    ImGui::SameLine();
-    if (ImGui::Button("...")) {
-        std::wstring def = fs::path(Widen(exportPath_)).filename().wstring();
-        if (def.empty()) def = L"Package.prismpackage";
-        if (auto p = PickSaveFile(window_.Handle(), L"Export package", def.c_str(), L"prismpackage")) exportPath_ = Narrow(p->wstring());
-    }
-    int count = 0;
-    for (auto& e : exportItems_) count += e.selected ? 1 : 0;
-    ImGui::BeginDisabled(count == 0 || exportPath_.empty());
-    if (ImGui::Button(("Export " + std::to_string(count) + " asset(s)").c_str())) {
-        std::vector<std::string> paths;
-        for (auto& e : exportItems_) if (e.selected) paths.push_back(e.path);
-        std::string err;
-        if (AssetDatabase::Get().ExportPackage(paths, fs::path(Widen(exportPath_)), err)) {
-            SetStatus("Exported " + std::to_string(paths.size()) + " asset(s) to " + exportPath_);
-            showExportPackage_ = false;
-        } else {
-            SetStatus("Export failed: " + err);
-        }
-    }
-    ImGui::EndDisabled();
+    ToolkitWindow("Export Package", [this](UITKForm& f) { BuildExportPackageUI(f); });
     ImGui::End();
 }
 
@@ -171,30 +112,7 @@ void EditorApp::OpenImportPackage(const fs::path& file) {
 void EditorApp::DrawImportPackage() {
     ImGui::SetNextWindowSize(ImVec2(520, 420), ImGuiCond_FirstUseEver);
     if (!DockBegin("Import Package", &showImportPackage_)) { ImGui::End(); return; }
-    if (ToolkitWindow("Import Package", [this](UITKForm& f) { BuildImportPackageUI(f); })) { ImGui::End(); return; }
-    ImGui::TextDisabled("%s", Narrow(importPackagePath_.filename().wstring()).c_str());
-    ImGui::BeginChild("##importlist", ImVec2(0, -40), ImGuiChildFlags_Borders);
-    static const char* status[] = {"new", "replaces existing", "renamed (path in use)"};
-    static const ImVec4 colors[] = {{0.5f, 0.9f, 0.5f, 1}, {1, 0.8f, 0.35f, 1}, {0.6f, 0.75f, 1, 1}};
-    for (auto& it : importItems_) {
-        ImGui::PushID(it.guid.c_str());
-        ImGui::Checkbox("##sel", &it.selected);
-        ImGui::SameLine();
-        ImGui::TextUnformatted(it.target.c_str());
-        ImGui::SameLine();
-        ImGui::TextColored(colors[std::clamp(it.status, 0, 2)], "%s", status[std::clamp(it.status, 0, 2)]);
-        ImGui::PopID();
-    }
-    ImGui::EndChild();
-    int count = 0;
-    for (auto& it : importItems_) count += it.selected ? 1 : 0;
-    ImGui::BeginDisabled(count == 0);
-    if (ImGui::Button(("Import " + std::to_string(count) + " asset(s)").c_str())) {
-        int n = AssetDatabase::Get().ImportPackage(importItems_);
-        SetStatus("Imported " + std::to_string(n) + " asset(s) from " + Narrow(importPackagePath_.filename().wstring()));
-        showImportPackage_ = false;
-    }
-    ImGui::EndDisabled();
+    ToolkitWindow("Import Package", [this](UITKForm& f) { BuildImportPackageUI(f); });
     ImGui::End();
 }
 
