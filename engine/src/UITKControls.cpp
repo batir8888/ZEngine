@@ -1224,38 +1224,123 @@ void TreeView::ScrollToId(uint64_t id) {
 
 // ------------------------------------------------------------------ menus
 void CloseMenus(Panel& panel) {
-    // Deferred: menus usually close from inside their own event handlers.
-    panel.AddScheduled(nullptr, [&panel] {
-        VisualElement* o = panel.Overlay();
-        for (int i = o->ChildCount() - 1; i >= 0; --i)
-            if (o->ChildAt(i)->HasClass("unity-menu-layer")) o->ChildAt(i)->RemoveFromHierarchy();
+    // Deferred: menus usually close from inside their own event handlers. Only the menus open now close (a menu
+    // opened right after this call stays).
+    std::vector<uint32_t> open;
+    VisualElement* o = panel.Overlay();
+    for (int i = 0; i < o->ChildCount(); ++i)
+        if (o->ChildAt(i)->HasClass("unity-menu-layer")) open.push_back(o->ChildAt(i)->Handle());
+    if (open.empty()) return;
+    panel.AddScheduled(nullptr, [open] {
+        for (uint32_t h : open)
+            if (VisualElement* e = VisualElement::FromHandle(h); e && e->Parent()) e->RemoveFromHierarchy();
     }, 0, 0);
 }
 
-VisualElement* ShowMenu(Panel& panel, Vec2 position, const std::vector<MenuItem>& items, float minWidth) {
-    auto layer = std::make_unique<VisualElement>();
-    layer->AddClass("unity-menu-layer");
-    layer->SetInlineStyle("position: absolute; left: 0; top: 0; right: 0; bottom: 0");
-    Panel* pp = &panel;
-    layer->RegisterCallback(EventType::PointerDown, [pp](Event& e) {
-        if (e.target == e.currentTarget) { CloseMenus(*pp); e.StopPropagation(); }
-    });
+namespace {
+// One open menu level inside a menu layer: its element, its items, the hot row and the submenu it opened.
+struct MenuLevel {
+    VisualElement* box = nullptr;
+    std::vector<MenuItem> items;
+    std::vector<VisualElement*> rows;   // per item (nullptr for separators)
+    int hot = -1;
+    int openChild = -1;
+};
+struct MenuState {
+    Panel* panel = nullptr;
+    VisualElement* layer = nullptr;
+    std::vector<std::unique_ptr<MenuLevel>> levels;
+    std::function<void()> onClosed;
+};
+
+void SetHot(MenuState& st, size_t level, int i);
+void OpenLevel(MenuState& st, std::vector<MenuItem> items, Vec2 position, float minWidth, size_t level, float anchorLeft);
+
+void CloseFrom(MenuState& st, size_t level) {
+    while (st.levels.size() > level) {
+        if (st.levels.back()->box) st.levels.back()->box->RemoveFromHierarchy();
+        st.levels.pop_back();
+    }
+    if (level > 0 && level <= st.levels.size()) st.levels[level - 1]->openChild = -1;
+}
+
+void OpenChild(MenuState& st, size_t level, int i) {
+    MenuLevel& L = *st.levels[level];
+    if (L.openChild == i && st.levels.size() > level + 1) return;
+    CloseFrom(st, level + 1);
+    if (i < 0 || i >= (int)L.items.size() || L.items[(size_t)i].children.empty() || !L.items[(size_t)i].enabled) return;
+    Rect r = L.rows[(size_t)i]->WorldBound();
+    L.openChild = i;
+    OpenLevel(st, L.items[(size_t)i].children, {r.Right() + 2, r.y - 3}, 0, level + 1, L.box->WorldBound().x);
+}
+
+void Choose(MenuState& st, size_t level, int i) {
+    MenuLevel& L = *st.levels[level];
+    if (i < 0 || i >= (int)L.items.size()) return;
+    const MenuItem& it = L.items[(size_t)i];
+    if (!it.enabled || it.separator) return;
+    if (!it.children.empty()) {
+        OpenChild(st, level, i);
+        if (st.levels.size() > level + 1) SetHot(st, level + 1, 0);
+        return;
+    }
+    auto action = it.action;
+    CloseMenus(*st.panel);
+    if (action) action();
+}
+
+void SetHot(MenuState& st, size_t level, int i) {
+    if (level >= st.levels.size()) return;
+    MenuLevel& L = *st.levels[level];
+    // Skip separators and disabled rows when moving with the keyboard.
+    int n = (int)L.items.size();
+    if (n == 0) return;
+    i = std::clamp(i, 0, n - 1);
+    for (int k = 0; k < (int)L.rows.size(); ++k)
+        if (L.rows[(size_t)k]) L.rows[(size_t)k]->EnableClass("unity-base-dropdown__item--hot", k == i);
+    L.hot = i;
+}
+
+int NextSelectable(const MenuLevel& L, int from, int dir) {
+    int n = (int)L.items.size();
+    for (int k = 1; k <= n; ++k) {
+        int i = ((from + dir * k) % n + n) % n;
+        if (!L.items[(size_t)i].separator && L.items[(size_t)i].enabled) return i;
+    }
+    return from;
+}
+
+void OpenLevel(MenuState& st, std::vector<MenuItem> items, Vec2 position, float minWidth, size_t level, float anchorLeft) {
+    auto lvl = std::make_unique<MenuLevel>();
+    lvl->items = std::move(items);
     auto menu = std::make_unique<VisualElement>();
     menu->AddClass("unity-base-dropdown");
     menu->AddClass("unity-base-dropdown__container-outer");
-    float itemH = 20, h = 6;
-    for (auto& it : items) h += it.separator ? 7 : itemH;
-    Rect area = panel.PopupArea();
-    float x = std::max(area.x, std::min(position.x, area.Right() - std::max(minWidth, 120.0f)));
-    float y = position.y + h > area.Bottom() ? std::max(area.y, position.y - h) : position.y;
+    float itemH = 20, h = 6, w = std::max(minWidth, 120.0f);
+    bool anyShortcut = false, anySub = false;
+    for (auto& it : lvl->items) {
+        h += it.separator ? 7 : itemH;
+        anyShortcut |= !it.shortcut.empty();
+        anySub |= !it.children.empty();
+        // Rough width estimate for placement (the menu sizes itself).
+        float tw = (float)it.text.size() * 7.5f + (it.shortcut.empty() ? 0.0f : (float)it.shortcut.size() * 7.0f + 30) + 50;
+        w = std::max(w, tw);
+    }
+    Rect area = st.panel->PopupArea();
+    float x = position.x, y = position.y;
+    if (x + w > area.Right()) x = level > 0 ? std::max(area.x, anchorLeft - w - 2) : std::max(area.x, area.Right() - w);
+    if (y + h > area.Bottom()) y = level > 0 ? std::max(area.y, area.Bottom() - h) : std::max(area.y, position.y - h);
     char b[160];
     std::snprintf(b, sizeof(b), "position: absolute; left: %gpx; top: %gpx; min-width: %gpx", x, y, minWidth);
     menu->SetInlineStyle(b);
-    for (const MenuItem& it : items) {
+    MenuState* sp = &st;
+    for (size_t idx = 0; idx < lvl->items.size(); ++idx) {
+        const MenuItem& it = lvl->items[idx];
         if (it.separator) {
             auto sep = std::make_unique<VisualElement>();
             sep->AddClass("unity-base-dropdown__separator");
             menu->HierarchyAdd(std::move(sep));
+            lvl->rows.push_back(nullptr);
             continue;
         }
         auto row = std::make_unique<VisualElement>();
@@ -1275,18 +1360,98 @@ VisualElement* ShowMenu(Panel& panel, Vec2 position, const std::vector<MenuItem>
         auto label = std::make_unique<Label>(it.text);
         label->AddClass("unity-base-dropdown__label");
         row->HierarchyAdd(std::move(label));
+        if (anyShortcut || anySub) {
+            auto sc = std::make_unique<Label>(it.shortcut);
+            sc->AddClass("unity-base-dropdown__shortcut");
+            row->HierarchyAdd(std::move(sc));
+        }
+        if (anySub) {
+            auto arrow = std::make_unique<VisualElement>();
+            arrow->AddClass("unity-base-dropdown__arrow");
+            bool sub = !it.children.empty();
+            VisualElement* ap = arrow.get();
+            arrow->generateVisualContent = [sub, ap](Painter& p, const Rect& r) {
+                if (!sub) return;
+                Color c = ap->Style().color;
+                float cx = r.w * 0.5f, cy = r.h * 0.5f, s = std::min(r.w, r.h) * 0.25f;
+                p.Triangles({{cx - s * 0.6f, cy - s}, {cx + s * 0.7f, cy}, {cx - s * 0.6f, cy + s}}, {0, 1, 2}, c);
+            };
+            row->HierarchyAdd(std::move(arrow));
+        }
         row->SetEnabled(it.enabled);
-        auto action = it.action;
-        row->RegisterCallback(EventType::Click, [pp, action](Event& e) {
-            e.StopPropagation();
-            CloseMenus(*pp);
-            if (action) action();
+        int i = (int)idx;
+        row->RegisterCallback(EventType::PointerEnter, [sp, level, i](Event&) {
+            if (level >= sp->levels.size()) return;
+            SetHot(*sp, level, i);
+            // Hovering a row opens its submenu (and closes deeper ones).
+            OpenChild(*sp, level, i);
         });
-        menu->HierarchyAdd(std::move(row));
+        row->RegisterCallback(EventType::Click, [sp, level, i](Event& e) {
+            e.StopPropagation();
+            if (level < sp->levels.size()) Choose(*sp, level, i);
+        });
+        lvl->rows.push_back(menu->HierarchyAdd(std::move(row)));
     }
-    VisualElement* m = layer->HierarchyAdd(std::move(menu));
-    panel.Overlay()->HierarchyAdd(std::move(layer));
-    return m;
+    lvl->box = st.layer->HierarchyAdd(std::move(menu));
+    st.levels.push_back(std::move(lvl));
+}
+}  // namespace
+
+VisualElement* ShowMenu(Panel& panel, Vec2 position, const std::vector<MenuItem>& items, float minWidth) {
+    auto layer = std::make_unique<VisualElement>();
+    layer->AddClass("unity-menu-layer");
+    layer->SetInlineStyle("position: absolute; left: 0; top: 0; right: 0; bottom: 0");
+    layer->focusable = true;
+    auto st = std::make_shared<MenuState>();
+    st->panel = &panel;
+    st->layer = layer.get();
+    Panel* pp = &panel;
+    layer->RegisterCallback(EventType::PointerDown, [pp](Event& e) {
+        if (e.target == e.currentTarget) { CloseMenus(*pp); e.StopPropagation(); }
+    });
+    // Keyboard navigation in the deepest open level.
+    layer->RegisterCallback(EventType::KeyDown, [st](Event& e) {
+        if (st->levels.empty()) return;
+        size_t level = st->levels.size() - 1;
+        MenuLevel& L = *st->levels[level];
+        switch (e.key) {
+            case Key::Down: SetHot(*st, level, NextSelectable(L, L.hot < 0 ? -1 : L.hot, 1)); break;
+            case Key::Up: SetHot(*st, level, NextSelectable(L, L.hot < 0 ? 0 : L.hot, -1)); break;
+            case Key::Right:
+                if (L.hot >= 0 && !L.items[(size_t)L.hot].children.empty()) Choose(*st, level, L.hot);
+                break;
+            case Key::Left:
+                if (level > 0) CloseFrom(*st, level);
+                break;
+            case Key::Enter: Choose(*st, level, L.hot); break;
+            case Key::Escape: CloseMenus(*st->panel); break;
+            default: return;
+        }
+        e.StopPropagation();
+        e.PreventDefault();
+    });
+    layer->RegisterCallback(EventType::DetachFromPanel, [st](Event& e) {
+        if (e.target != e.currentTarget) return;
+        auto fn = std::move(st->onClosed);
+        st->onClosed = nullptr;
+        st->levels.clear();
+        if (fn) fn();
+    });
+    VisualElement* lp = panel.Overlay()->HierarchyAdd(std::move(layer));
+    OpenLevel(*st, items, position, minWidth, 0, position.x);
+    lp->userData = st.get();
+    lp->userJson["menuState"] = true;
+    // The state lives as long as the layer: its callbacks hold it.
+    lp->Focus();
+    return st->levels.front()->box;
+}
+
+void OnMenuClosed(VisualElement* menu, std::function<void()> fn) {
+    for (VisualElement* e = menu; e; e = e->Parent())
+        if (e->userJson.is_object() && e->userJson.contains("menuState") && e->userData) {
+            static_cast<MenuState*>(e->userData)->onClosed = std::move(fn);
+            return;
+        }
 }
 
 // ------------------------------------------------------------------ DropdownField

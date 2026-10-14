@@ -44,6 +44,7 @@ const char* kFormUss = R"USS(
 .ed-tool-toggle:checked .unity-toggle__input { background-color: var(--button-pressed); }
 .ed-tool-toggle .unity-toggle__text { margin: 0; padding: 0; }
 .ed-flex { flex-grow: 1; }
+.ed-popup { background-color: var(--menu); border-width: 1px; border-color: var(--border); border-radius: 3px; padding: 6px; }
 .ed-block { flex-shrink: 0; }
 .ed-note { color: #8A8A94; white-space: normal; padding: 2px 4px; }
 .ed-header { -unity-font-style: bold; padding: 4px 4px 2px 4px; }

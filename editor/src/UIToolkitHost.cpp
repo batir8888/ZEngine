@@ -254,6 +254,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     size.x = std::max(size.x, 1.0f);
     size.y = std::max(size.y, 1.0f);
     ImVec2 origin = ImGui::GetCursorScreenPos();
+    origin_ = origin;
     uitk::Panel& p = *panel_;
     Vec2 logical{size.x / p.scale, size.y / p.scale};
     if (logical.x != p.Size().x || logical.y != p.Size().y) p.SetSize(logical.x, logical.y);
@@ -365,8 +366,11 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
             hovered = hovered || ph;
             active = active || pa;
         }
-        // A click outside the panel and its popups closes them.
-        if (!hovered && !active && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) uitk::CloseMenus(p);
+        // A click outside the panel and its popups closes them (not the click that opened them).
+        if (overlayFrames_ > 0 && !hovered && !active && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) uitk::CloseMenus(p);
+        ++overlayFrames_;
+    } else {
+        overlayFrames_ = 0;
     }
     // Pick mode (UI Toolkit Debugger): clicks select elements instead of reaching the panel.
     if (pickMode && hovered) {

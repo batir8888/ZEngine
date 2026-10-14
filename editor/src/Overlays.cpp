@@ -1,6 +1,7 @@
 // Scene view overlays (FR-UI-04): small panels inside the view that dock to its corners or float, collapse, hide and
 // keep their layout (Library/Overlays.json). Scripts add their own with [Overlay] (PrismEditor.Overlays).
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -81,14 +82,24 @@ void EditorApp::DrawOverlayMenu() {
     bool changed = false;
     for (auto& o : overlays_) {
         if (o.custom && !o.available) continue;
-        changed |= ImGui::Checkbox(o.title.c_str(), &o.visible);
+        changed |= menu::Checkbox(o.title.c_str(), &o.visible);
     }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Reset positions")) {
+    menu::Separator();
+    if (menu::MenuItem("Reset positions")) {
         for (auto& o : overlays_) { o.dock = o.id == "tools" ? 1 : o.id == "camera" ? 4 : o.id == "stats" ? 3 : 2; o.collapsed = false; }
         changed = true;
     }
     if (changed) SaveOverlays();
+}
+
+bool EditorApp::OverlayContextItems(OverlayState& o) {
+    bool changed = false;
+    for (int d = 0; d < 5; ++d)
+        if (menu::MenuItem(kDockNames[d], nullptr, o.dock == d)) { o.dock = d; changed = true; }
+    menu::Separator();
+    if (menu::MenuItem("Collapse", nullptr, o.collapsed)) { o.collapsed = !o.collapsed; changed = true; }
+    if (menu::MenuItem("Hide")) { o.visible = false; changed = true; }
+    return changed;
 }
 
 void EditorApp::DrawOverlayContent(OverlayState& o) {
@@ -199,12 +210,16 @@ bool EditorApp::DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize)
             else if (right < snap && bottom < snap) o.dock = 4;
             changed = true;
         }
-        if (ImGui::BeginPopupContextItem("##overlayctx")) {
-            for (int d = 0; d < 5; ++d)
-                if (ImGui::MenuItem(kDockNames[d], nullptr, o.dock == d)) { o.dock = d; changed = true; }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Collapse", nullptr, o.collapsed)) { o.collapsed = !o.collapsed; changed = true; }
-            if (ImGui::MenuItem("Hide")) { o.visible = false; changed = true; }
+        if (uitkWindowsEnabled_) {
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                std::string id = o.id;
+                OpenMenu([this, id] {
+                    for (auto& ov : overlays_)
+                        if (ov.id == id && OverlayContextItems(ov)) SaveOverlays();
+                });
+            }
+        } else if (ImGui::BeginPopupContextItem("##overlayctx")) {
+            changed |= OverlayContextItems(o);
             ImGui::EndPopup();
         }
         if (!o.collapsed) {

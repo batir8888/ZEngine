@@ -30,6 +30,37 @@ void UseStyles(UITKForm& f) {
 }
 }  // namespace
 
+// Screen position of a point of a toolkit element (its panel's ImGui host origin is recorded every frame).
+ImVec2 EditorApp::ToScreen(uitk::VisualElement* e, Vec2 p) {
+    for (auto& [name, w] : uitkWindows_)
+        if (w && w->Host() && e->GetPanel() == &w->Host()->Panel()) {
+            ImVec2 o = w->Host()->Origin();
+            float s = w->Host()->Panel().scale;
+            return ImVec2(o.x + p.x * s, o.y + p.y * s);
+        }
+    return ImGui::GetIO().MousePos;
+}
+
+// The Snap settings as a toolkit popup form.
+void EditorApp::OpenSnapPopup(ImVec2 at) {
+    OpenPopupForm([this](UITKForm& f) {
+        auto save = [this] {
+            snap_.gridSize = std::max(snap_.gridSize, 0.01f);
+            snap_.move = std::max(snap_.move, 0.01f);
+            snap_.rotate = std::max(snap_.rotate, 0.1f);
+            snap_.scale = std::max(snap_.scale, 0.01f);
+            SaveGizmoSettings();
+        };
+        f.Bool("", snap_.grid, save)->SetText("Grid snapping");
+        f.Float("Grid size", snap_.gridSize, save, 0.01f, 100.0f);
+        f.Note("Increments (hold Ctrl)");
+        f.Float("Move", snap_.move, save, 0.01f, 100.0f);
+        f.Float("Rotate", snap_.rotate, save, 0.1f, 180.0f);
+        f.Float("Scale", snap_.scale, save, 0.01f, 10.0f);
+        f.Note("V + drag: vertex snapping. Ctrl+Shift + drag the centre: surface snapping.");
+    }, at, 260);
+}
+
 // ------------------------------------------------------------------ Scene view
 void EditorApp::BuildSceneToolbarUI(UITKForm& f) {
     UseStyles(f);
@@ -39,11 +70,23 @@ void EditorApp::BuildSceneToolbarUI(UITKForm& f) {
     f.Choice("", [] { return kDrawModes; }, [this] { return std::clamp(drawMode_, 0, 8); }, [this](int m) { drawMode_ = m; })->SetStyle("width", "150px");
     f.Bool("", showGrid_)->SetText("Grid");
     f.Bool("", showGizmos_)->SetText("Gizmos");
-    Button* cats = f.Btn("v", [this] { scenePopup_ = "##gizmomenu"; }, "vt-arrow");
+    Button* cats = f.Btn("v", nullptr, "vt-arrow");
+    cats->clicked = [this, cats] {
+        Rect r = cats->WorldBound();
+        OpenMenu([this] { DrawGizmoMenu(); }, ToScreen(cats, {r.x, r.Bottom()}));
+    };
     cats->tooltip = "Gizmo categories";
-    Button* snap = f.Btn("Snap", [this] { scenePopup_ = "##snapmenu"; });
+    Button* snap = f.Btn("Snap", nullptr);
+    snap->clicked = [this, snap] {
+        Rect r = snap->WorldBound();
+        OpenSnapPopup(ToScreen(snap, {r.x, r.Bottom()}));
+    };
     f.OnSync([this, snap] { snap->SetText(snap_.grid ? "Snap: Grid" : "Snap"); });
-    f.Btn("Overlays", [this] { scenePopup_ = "##overlaymenu"; });
+    Button* overlays = f.Btn("Overlays", nullptr);
+    overlays->clicked = [this, overlays] {
+        Rect r = overlays->WorldBound();
+        OpenMenu([this] { DrawOverlayMenu(); }, ToScreen(overlays, {r.x, r.Bottom()}));
+    };
     f.Bool("", [this] { return cam_.mode2D; }, [this](bool mode2D) {
         cam_.mode2D = mode2D;
         viewAnim_ = false;

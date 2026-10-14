@@ -316,16 +316,17 @@ void EditorApp::DrawUITKHierarchy() {
 
     uitkHierarchy_->Draw("hierarchy");
 
-    // Menus stay immediate-mode popups (they include script-registered menu items).
-    if (g_h.pendingCreate) { ImGui::OpenPopup("##uitkhiercreate"); g_h.pendingCreate = false; }
-    if (ImGui::BeginPopup("##uitkhiercreate")) {
-        DrawHierarchyCreateItems();
-        ImGui::EndPopup();
+    // Menus: toolkit menus recorded from the shared menu code (it includes script-registered items).
+    if (g_h.pendingCreate) {
+        g_h.pendingCreate = false;
+        OpenMenu([this] { DrawHierarchyCreateItems(); });
     }
-    if (g_h.pendingContext) { ImGui::OpenPopup("##uitkhierctx"); g_h.pendingContext = false; }
-    if (ImGui::BeginPopup("##uitkhierctx")) {
-        if (GameObject* go = scene.Find(g_h.contextObject)) DrawHierarchyContextItems(*go);
-        ImGui::EndPopup();
+    if (g_h.pendingContext) {
+        g_h.pendingContext = false;
+        ObjectId id = g_h.contextObject;
+        OpenMenu([this, id] {
+            if (GameObject* go = Engine::Get().GetScene().Find(id)) DrawHierarchyContextItems(*go);
+        });
     }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !uitkHierarchy_->Panel().WantsTextInput()) {
         if (ImGui::IsKeyPressed(ImGuiKey_F2) && selected_) { renamingObject_ = selected_; focusRename_ = true; }

@@ -21,6 +21,7 @@ public:
     // Lays out, handles input for and draws the panel in a `size` region at the cursor (0: all available space).
     void Draw(const char* id, ImVec2 size = ImVec2(0, 0));
     bool HasFocus() const { return focused_; }
+    ImVec2 Origin() const { return origin_; }   // screen position of the panel at the last Draw
     // Editor-wide style sheet (font, sizes) shared by every hosted panel.
     static std::shared_ptr<uitk::StyleSheet> EditorSheet();
 
@@ -47,7 +48,9 @@ private:
     bool focused_ = false, wasHovered_ = false;
     ImVec2 lastMouse_{-1e9f, -1e9f};
     uint32_t dragPressed_ = 0;
-    bool dragOwn_ = false;           // a drag this panel started (ImGui does not drop onto the source item)
+    bool dragOwn_ = false;
+    int overlayFrames_ = 0;
+    ImVec2 origin_{0, 0};          // frames the current popups have been shown (a popup ignores the click that opened it)           // a drag this panel started (ImGui does not drop onto the source item)
     DragPayload drag_;
 };
 

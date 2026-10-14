@@ -134,9 +134,12 @@ const char* kCommon = R"(
     background-color: var(--menu); border-width: 1px; border-color: var(--border); border-radius: 3px; padding: 3px 0;
 }
 .unity-base-dropdown__item { flex-direction: row; align-items: center; height: 20px; padding-right: 12px; }
-.unity-base-dropdown__item:hover { background-color: var(--menu-hover); }
+.unity-base-dropdown__item:hover, .unity-base-dropdown__item--hot { background-color: var(--menu-hover); }
+.unity-base-dropdown__item:disabled { background-color: rgba(0, 0, 0, 0); }
 .unity-base-dropdown__checkmark { width: 16px; height: 16px; margin: 0 2px; }
-.unity-base-dropdown__label { padding: 0; white-space: nowrap; }
+.unity-base-dropdown__label { padding: 0; white-space: nowrap; flex-grow: 1; }
+.unity-base-dropdown__shortcut { padding: 0 0 0 24px; white-space: nowrap; color: #9A9AA4; -unity-text-align: middle-right; }
+.unity-base-dropdown__arrow { width: 12px; height: 12px; margin-left: 6px; color: var(--text); flex-shrink: 0; }
 .unity-base-dropdown__separator { height: 1px; margin: 3px 0; background-color: var(--border); }
 .unity-color-picker { padding: 4px; }
 

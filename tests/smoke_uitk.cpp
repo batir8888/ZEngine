@@ -381,6 +381,72 @@ static void TestTreeView() {
     CHECK((tree->SelectedIds() == std::vector<uint64_t>{5, 6}));
 }
 
+
+// Menus: submenus open on hover, keyboard navigation, shortcut column, close callback.
+static void TestMenus() {
+    Panel panel;
+    panel.SetSize(600, 400);
+    panel.AddThemeSheet(DefaultTheme("dark"));
+    std::string chosen;
+    bool closed = false;
+    std::vector<MenuItem> items = {
+        {"New", [&] { chosen = "New"; }, true, false, false, "Ctrl+N"},
+        {"", nullptr, true, false, true},
+        {"Create", nullptr},
+        {"Off", [&] { chosen = "Off"; }, false},
+    };
+    items[2].children = {{"Cube", [&] { chosen = "Cube"; }}, {"Sphere", [&] { chosen = "Sphere"; }}};
+    VisualElement* menu = ShowMenu(panel, {10, 10}, items);
+    OnMenuClosed(menu, [&] { closed = true; });
+    panel.Update(0);
+    CHECK(menu->ChildCount() == 4);
+    VisualElement* create = menu->ChildAt(2);
+    Rect cr = create->WorldBound();
+    panel.PointerMove({cr.x + 10, cr.y + cr.h * 0.5f});
+    panel.Update(0);
+    VisualElement* layer = menu->Parent();
+    CHECK(layer->ChildCount() == 2);   // the submenu opened beside the row
+    if (layer->ChildCount() == 2) {
+        VisualElement* sub = layer->ChildAt(1);
+        CHECK(sub->WorldBound().x >= cr.Right());
+        Rect sr = sub->ChildAt(1)->WorldBound();
+        Vec2 c{sr.x + 10, sr.y + sr.h * 0.5f};
+        panel.PointerMove(c);
+        panel.PointerDown(c, 0);
+        panel.PointerUp(c, 0);
+        CHECK(chosen == "Sphere");
+    }
+    panel.Update(0.1f);
+    CHECK(panel.Overlay()->ChildCount() == 0 && closed);
+    // Keyboard: Down skips the separator and the disabled item, Right opens the submenu, Enter chooses.
+    chosen.clear();
+    ShowMenu(panel, {10, 10}, items);
+    panel.Update(0);
+    panel.KeyDown(Key::Down, 0);   // New
+    panel.KeyDown(Key::Down, 0);   // Create (separator skipped)
+    panel.KeyDown(Key::Right, 0);  // opens Create, Cube is hot
+    panel.KeyDown(Key::Enter, 0);
+    CHECK(chosen == "Cube");
+    panel.Update(0.1f);
+    CHECK(panel.Overlay()->ChildCount() == 0);
+    // Closing and reopening in one handler keeps the new menu.
+    ShowMenu(panel, {10, 10}, items);
+    panel.Update(0);
+    CloseMenus(panel);
+    ShowMenu(panel, {40, 10}, items);
+    panel.Update(0.1f);
+    CHECK(panel.Overlay()->ChildCount() == 1);
+    CloseMenus(panel);
+    panel.Update(0.1f);
+    // Escape closes without choosing.
+    chosen.clear();
+    ShowMenu(panel, {10, 10}, items);
+    panel.Update(0);
+    panel.KeyDown(Key::Escape, 0);
+    panel.Update(0.1f);
+    CHECK(panel.Overlay()->ChildCount() == 0 && chosen.empty());
+}
+
 static void TestScrollAndList() {
     Panel panel;
     panel.SetSize(200, 200);
@@ -541,6 +607,7 @@ int main(int, char** argv) {
     TestControls();
     TestScrollAndList();
     TestTreeView();
+    TestMenus();
     TestBoundVectorTyping();
     TestUxmlAndBinding();
     if (g_failures == 0) std::printf("ui toolkit smoke test: OK\n");
