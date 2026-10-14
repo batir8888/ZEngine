@@ -36,6 +36,8 @@ add_executable(prism_editor WIN32
   src/UIDebuggerWindow.cpp
   src/UIBuilderWindow.cpp
   src/ConsoleUITK.cpp
+  src/HierarchyUITK.cpp
+  src/ProjectUITK.cpp
   src/EditorUtil.cpp)
 target_link_libraries(prism_editor PRIVATE prism_core imgui shell32 ole32 comdlg32)
 target_include_directories(prism_editor PRIVATE src)

@@ -1,6 +1,7 @@
 // UI Toolkit smoke test (FR-UIS-02): USS parsing and cascade, flex layout, events, controls, transitions, UXML,
 // data binding and painting.
 #include <cmath>
+#include <map>
 #include <cstdio>
 
 #include "prism/Assets.h"
@@ -320,6 +321,66 @@ static void TestBoundVectorTyping() {
     CHECK(Near(src->v[0].get<float>(), 3.5f, 1e-4f));
 }
 
+
+// TreeView: flattening, collapse / expand (arrow and keys), selection by id, reveal.
+static void TestTreeView() {
+    Panel panel;
+    panel.SetSize(300, 200);
+    panel.AddThemeSheet(DefaultTheme("dark"));
+    // 1 -> {2 -> {4, 5}, 3}; 6 (root siblings 1 and 6)
+    std::map<uint64_t, std::vector<uint64_t>> kids = {{0, {1, 6}}, {1, {2, 3}}, {2, {4, 5}}};
+    std::map<uint64_t, uint64_t> parent = {{1, 0}, {6, 0}, {2, 1}, {3, 1}, {4, 2}, {5, 2}};
+    auto* tree = panel.Root()->AddNew<TreeView>();
+    tree->SetInlineStyle("height: 180px");
+    tree->children = [&](uint64_t id) { auto it = kids.find(id); return it == kids.end() ? std::vector<uint64_t>{} : it->second; };
+    tree->parentOf = [&](uint64_t id) { return parent[id]; };
+    tree->bindItem = [](VisualElement* e, uint64_t id, int) { static_cast<Label*>(e)->SetText("node " + std::to_string(id)); };
+    std::vector<uint64_t> selected;
+    tree->onSelectionChanged = [&](const std::vector<uint64_t>& ids) { selected = ids; };
+    tree->Rebuild();
+    panel.Update(0);
+    CHECK(tree->Rows().size() == 6);
+    CHECK(tree->Rows()[1].id == 2 && tree->Rows()[1].depth == 1 && tree->Rows()[1].hasChildren && tree->Rows()[2].id == 4);
+    tree->SetExpanded(2, false);
+    CHECK(tree->Rows().size() == 4 && !tree->IsExpanded(2));
+    // Click the arrow of node 1 to collapse it.
+    panel.Update(0);
+    VisualElement* row1 = nullptr;
+    tree->Visit([&](VisualElement* v) { if (v->HasClass("unity-tree-view__item") && v->userJson.value("id", (uint64_t)0) == 1) row1 = v; });
+    CHECK(row1 != nullptr);
+    if (row1) {
+        Rect ab = row1->ChildAt(0)->WorldBound();
+        Vec2 c{ab.x + ab.w * 0.5f, ab.y + ab.h * 0.5f};
+        panel.PointerDown(c, 0);
+        panel.PointerUp(c, 0);
+        CHECK(tree->Rows().size() == 2 && selected.empty());   // the arrow toggles without selecting
+        // Click the label to select; Right expands, Left goes back to the parent.
+        panel.Update(0);
+        Rect lb = row1->ChildAt(1)->WorldBound();
+        Vec2 lc{lb.x + 4, lb.y + lb.h * 0.5f};
+        panel.PointerDown(lc, 0);
+        panel.PointerUp(lc, 0);
+        CHECK(selected == std::vector<uint64_t>{1});
+        // A selected row keeps its selection colour while hovered.
+        panel.PointerMove(lc);
+        panel.Update(0);
+        CHECK(row1->Parent()->Style().background.a > 0.5f && (row1->Parent()->PseudoStates() & kHover));
+        panel.KeyDown(Key::Right, 0);
+        CHECK(tree->IsExpanded(1) && tree->Rows().size() == 4);
+        panel.KeyDown(Key::Down, 0);
+        CHECK(selected == std::vector<uint64_t>{2});
+        panel.KeyDown(Key::Left, 0);
+        CHECK(selected == std::vector<uint64_t>{1});
+    }
+    // Reveal a hidden node and select it by id.
+    tree->SetExpanded(1, false);
+    tree->ExpandTo(5);
+    CHECK(tree->IsExpanded(1) && tree->IsExpanded(2) && tree->Rows().size() == 6);
+    tree->SetSelectionType(ListView::Multiple);
+    tree->SetSelectedIds({5, 6});
+    CHECK((tree->SelectedIds() == std::vector<uint64_t>{5, 6}));
+}
+
 static void TestScrollAndList() {
     Panel panel;
     panel.SetSize(200, 200);
@@ -479,6 +540,7 @@ int main(int, char** argv) {
     TestTransitions();
     TestControls();
     TestScrollAndList();
+    TestTreeView();
     TestBoundVectorTyping();
     TestUxmlAndBinding();
     if (g_failures == 0) std::printf("ui toolkit smoke test: OK\n");

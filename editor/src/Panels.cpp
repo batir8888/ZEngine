@@ -338,6 +338,79 @@ void EditorApp::DrawVisibilityToggles(GameObject& go, const ImVec2& rowMin, cons
     ImGui::SetCursorScreenPos(backup);
 }
 
+// Context menu items of a Hierarchy row (IMGUI popup, shared by both Hierarchy implementations). True: deleted.
+bool EditorApp::DrawHierarchyContextItems(GameObject& go) {
+    Engine& e = Engine::Get();
+    Transform* t = go.transform;
+    if (ImGui::MenuItem("Rename", "F2")) { renamingObject_ = go.id; focusRename_ = true; }
+    if (ImGui::MenuItem("Duplicate", "Ctrl+D")) DuplicateObject(go);
+    if (ImGui::MenuItem("Delete", "Del")) { DeleteSelected(); return true; }
+    ImGui::Separator();
+    if (ImGui::MenuItem("Create Empty Child")) {
+        GameObject* c = e.GetScene().Create("GameObject", t);
+        Select(c->id);
+        MarkChanged("Create Object");
+    }
+    if (PrefabSystem::IsInstance(go) && go.prefabRoot) {
+        std::string path;
+        if (ImGui::MenuItem("Save as Prefab Variant")) {
+            if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path, true)) { SetStatus("Created prefab variant " + path); MarkChanged("Create Prefab Variant"); }
+            else SetStatus("Could not create the variant");
+        }
+        if (ImGui::MenuItem("Save as New Original Prefab")) {
+            if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path)) { SetStatus("Created prefab " + path); MarkChanged("Create Prefab"); }
+        }
+    }
+    if (!PrefabSystem::IsInstance(go) && ImGui::MenuItem("Save as Prefab")) {
+        std::string path;
+        if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path)) {
+            SetStatus("Created prefab " + path);
+            MarkChanged("Create Prefab");
+        } else {
+            SetStatus("Could not create the prefab");
+        }
+    }
+    if (PrefabSystem::IsInstance(go) && go.prefabRoot) {
+        ImGui::Separator();
+        if (ImGui::MenuItem("Apply to Prefab")) { PrefabSystem::Apply(e.GetScene(), go); MarkChanged("Apply Prefab"); }
+        if (ImGui::MenuItem("Revert Prefab")) { PrefabSystem::Revert(e.GetScene(), go); MarkChanged("Revert Prefab"); }
+        if (ImGui::MenuItem("Unpack Prefab")) { PrefabSystem::Unpack(go); MarkChanged("Unpack Prefab"); }
+    }
+    DrawScriptMenuItems("GameObject/");
+    return false;
+}
+
+// Items of the Hierarchy "+" menu.
+void EditorApp::DrawHierarchyCreateItems() {
+    if (ImGui::MenuItem("Create Empty")) CreateObject("GameObject");
+    for (const char* n : {"Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"})
+        if (ImGui::MenuItem(n)) CreateObject(n, n);
+    if (ImGui::MenuItem("Camera")) { GameObject* go = CreateObject("Camera"); go->AddComponent("Camera"); go->transform->localPosition = {0, 1.5f, -6}; }
+    if (ImGui::MenuItem("Light")) { GameObject* go = CreateObject("Light"); go->AddComponent("Light"); go->transform->localRotation = Quat::Euler({50, -30, 0}); }
+}
+
+// Drop of a scene object or an asset onto a Hierarchy row: reparent, instantiate a prefab, assign a material / mesh.
+void EditorApp::DropOnHierarchyObject(GameObject* go, const std::string& type, const std::string& value) {
+    Scene& scene = Engine::Get().GetScene();
+    Transform* t = go ? go->transform : nullptr;
+    if (type == "PRISM_GO") {
+        GameObject* sg = scene.Find((ObjectId)std::strtoul(value.c_str(), nullptr, 10));
+        if (!sg) return;
+        if (!go) { sg->transform->SetParent(nullptr, true); MarkChanged("Unparent"); return; }
+        if (sg != go && !t->IsDescendantOf(sg->transform)) { sg->transform->SetParent(t, true); MarkChanged("Reparent"); }
+        return;
+    }
+    if (type == "PRISM_ASSET") {
+        if (IsPrefab(value)) { InstantiatePrefabAsset(value, t); return; }
+        if (!go) return;
+        if (auto* mr = go->GetComponent<MeshRenderer>()) {
+            const AssetRecord* r = AssetDatabase::Get().FindByPath(value);
+            if (r && r->type == AssetType::Material) { mr->material = r->guid.ToString(); MarkChanged("Assign Material"); }
+            else if (r && r->type == AssetType::Mesh) { mr->mesh = r->guid.ToString(); MarkChanged("Assign Mesh"); }
+        }
+    }
+}
+
 void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
     (void)filter;
     Engine& e = Engine::Get();
@@ -420,41 +493,7 @@ void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
     // Context menu.
     if (ImGui::BeginPopupContextItem("##ctx")) {
         Select(go.id);
-        if (ImGui::MenuItem("Rename", "F2")) { renamingObject_ = go.id; focusRename_ = true; }
-        if (ImGui::MenuItem("Duplicate", "Ctrl+D")) DuplicateObject(go);
-        if (ImGui::MenuItem("Delete", "Del")) { DeleteSelected(); ImGui::EndPopup(); if (open) ImGui::TreePop(); if (inactive) {} ImGui::PopID(); return; }
-        ImGui::Separator();
-        if (ImGui::MenuItem("Create Empty Child")) {
-            GameObject* c = e.GetScene().Create("GameObject", t);
-            Select(c->id);
-            MarkChanged("Create Object");
-        }
-        if (PrefabSystem::IsInstance(go) && go.prefabRoot) {
-            std::string path;
-            if (ImGui::MenuItem("Save as Prefab Variant")) {
-                if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path, true)) { SetStatus("Created prefab variant " + path); MarkChanged("Create Prefab Variant"); }
-                else SetStatus("Could not create the variant");
-            }
-            if (ImGui::MenuItem("Save as New Original Prefab")) {
-                if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path)) { SetStatus("Created prefab " + path); MarkChanged("Create Prefab"); }
-            }
-        }
-        if (!PrefabSystem::IsInstance(go) && ImGui::MenuItem("Save as Prefab")) {
-            std::string path;
-            if (PrefabSystem::CreateAsset(e.GetScene(), go, currentFolder_, path)) {
-                SetStatus("Created prefab " + path);
-                MarkChanged("Create Prefab");
-            } else {
-                SetStatus("Could not create the prefab");
-            }
-        }
-        if (PrefabSystem::IsInstance(go) && go.prefabRoot) {
-            ImGui::Separator();
-            if (ImGui::MenuItem("Apply to Prefab")) { PrefabSystem::Apply(e.GetScene(), go); MarkChanged("Apply Prefab"); }
-            if (ImGui::MenuItem("Revert Prefab")) { PrefabSystem::Revert(e.GetScene(), go); MarkChanged("Revert Prefab"); }
-            if (ImGui::MenuItem("Unpack Prefab")) { PrefabSystem::Unpack(go); MarkChanged("Unpack Prefab"); }
-        }
-        DrawScriptMenuItems("GameObject/");
+        if (DrawHierarchyContextItems(go)) { ImGui::EndPopup(); if (open) ImGui::TreePop(); ImGui::PopID(); return; }
         ImGui::EndPopup();
     }
 
@@ -471,6 +510,11 @@ void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
 void EditorApp::DrawHierarchy() {
     Engine& e = Engine::Get();
     if (!ImGui::Begin("Hierarchy", &showHierarchy_)) { ImGui::End(); return; }
+    if (uitkHierarchyEnabled_) {
+        DrawUITKHierarchy();
+        ImGui::End();
+        return;
+    }
     SyncSceneVisibility();
     hierarchyOrderPrev_.swap(hierarchyOrder_);
     hierarchyOrder_.clear();
@@ -482,11 +526,7 @@ void EditorApp::DrawHierarchy() {
     ImGui::SameLine();
     if (ImGui::Button("+", ImVec2(26, 0))) ImGui::OpenPopup("##createmenu");
     if (ImGui::BeginPopup("##createmenu")) {
-        if (ImGui::MenuItem("Create Empty")) CreateObject("GameObject");
-        for (const char* n : {"Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"})
-            if (ImGui::MenuItem(n)) CreateObject(n, n);
-        if (ImGui::MenuItem("Camera")) { GameObject* go = CreateObject("Camera"); go->AddComponent("Camera"); go->transform->localPosition = {0, 1.5f, -6}; }
-        if (ImGui::MenuItem("Light")) { GameObject* go = CreateObject("Light"); go->AddComponent("Light"); go->transform->localRotation = Quat::Euler({50, -30, 0}); }
+        DrawHierarchyCreateItems();
         ImGui::EndPopup();
     }
     ImGui::Separator();
@@ -1808,77 +1848,194 @@ void EditorApp::ImportExternalFiles(const std::vector<fs::path>& files) {
     db.Refresh();
 }
 
+// Items of the Project "+ Create" menu.
+void EditorApp::DrawProjectCreateItems() {
+    auto& db = AssetDatabase::Get();
+    if (ImGui::MenuItem("Folder")) {
+        std::string p = db.UniquePath(currentFolder_, "New Folder", "");
+        std::error_code ec;
+        fs::create_directories(db.AbsolutePath(p), ec);
+        db.Refresh();
+        renamingAsset_ = p;
+        focusRename_ = true;
+    }
+    if (ImGui::MenuItem("C# Script")) { std::string p = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selectedAsset_ = p; selected_ = 0; }
+    DrawScriptTemplateMenu();
+    if (ImGui::MenuItem("Material")) { std::string p = db.CreateMaterialAsset(currentFolder_, "New Material"); selectedAsset_ = p; selected_ = 0; }
+    if (ImGui::BeginMenu("Shader")) {
+        if (ImGui::MenuItem("Unlit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 0); selected_ = 0; }
+        if (ImGui::MenuItem("Lit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 1); selected_ = 0; }
+        if (ImGui::MenuItem("Compute Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 2); selected_ = 0; }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Lit Shader Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, false, "Lit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
+        if (ImGui::MenuItem("Unlit Shader Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, false, "Unlit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
+        if (ImGui::MenuItem("Sub Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, true, "Unlit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
+        ImGui::EndMenu();
+    }
+    if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
+    if (ImGui::BeginMenu("UI Toolkit")) {
+        if (ImGui::MenuItem("UI Document")) { selectedAsset_ = CreateUIDocumentAsset(currentFolder_); selected_ = 0; OpenUIBuilder(selectedAsset_); }
+        if (ImGui::MenuItem("Style Sheet")) {
+            std::string p = db.UniquePath(currentFolder_, "NewStyleSheet", ".uss");
+            WriteTextFile(db.AbsolutePath(p), ".my-class {\n    color: white;\n}\n");
+            db.Refresh();
+            selectedAsset_ = p;
+            selected_ = 0;
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("2D")) {
+        TileAsset t;
+        if (ImGui::MenuItem("Tile")) { selectedAsset_ = CreateTileAsset(currentFolder_, "New Tile", t); selected_ = 0; }
+        if (ImGui::MenuItem("Rule Tile")) { t.kind = TileAsset::Rule; selectedAsset_ = CreateTileAsset(currentFolder_, "New Rule Tile", t); selected_ = 0; }
+        if (ImGui::MenuItem("Animated Tile")) { t.kind = TileAsset::Animated; selectedAsset_ = CreateTileAsset(currentFolder_, "New Animated Tile", t); selected_ = 0; }
+        if (ImGui::MenuItem("Tile Palette")) {
+            selectedAsset_ = CreatePaletteAsset(currentFolder_, "New Palette");
+            selected_ = 0;
+            tiles_.palette = db.RefFromPath(selectedAsset_);
+            showTilePalette_ = true;
+        }
+        ImGui::EndMenu();
+    }
+    if (ImGui::MenuItem("Audio Mixer")) {
+        std::string p = db.CreateMixerAsset(currentFolder_, "New Mixer");
+        selectedAsset_ = p;
+        selected_ = 0;
+        if (Engine::Get().Settings().audioMixer.empty()) Engine::Get().MutableSettings().audioMixer = db.RefFromPath(p);
+    }
+    if (ImGui::MenuItem("Animation Clip")) { std::string p = db.CreateAnimationAsset(currentFolder_, "New Animation"); selectedAsset_ = p; selected_ = 0; }
+    if (ImGui::MenuItem("Animator Controller")) { std::string p = db.CreateControllerAsset(currentFolder_, "New Controller"); selectedAsset_ = p; selected_ = 0; }
+    if (ImGui::MenuItem("Scene")) {
+        std::string p = db.UniquePath(currentFolder_, "New Scene", ".scene");
+        Scene tmp;
+        tmp.name = "New Scene";
+        WriteTextFile(db.AbsolutePath(p), SceneSerializer::Save(tmp).dump(2) + "\n");
+        db.Refresh();
+        selectedAsset_ = p;
+        selected_ = 0;
+    }
+}
+
+// Context menu items of an asset in the Project window.
+void EditorApp::DrawAssetContextItems(const AssetRecord& rec, std::string& deleteRequest) {
+    auto& db = AssetDatabase::Get();
+    const AssetRecord* r = &rec;
+    if (r->type == AssetType::Scene && ImGui::MenuItem("Open")) RequestOpenScene(r->path);
+    if ((r->type == AssetType::Prefab || r->type == AssetType::Model) && ImGui::MenuItem("Instantiate")) {
+        InstantiatePrefabAsset(r->path, nullptr);
+    }
+    if (r->type == AssetType::Prefab && ImGui::MenuItem("Open Prefab")) OpenPrefabStage(r->path);
+    if (r->type == AssetType::Prefab && ImGui::MenuItem("Create Prefab Variant")) {
+        std::string out;
+        if (PrefabSystem::CreateVariant(r->guid.ToString(), out)) { selectedAsset_ = out; SetStatus("Created variant " + out); }
+        else SetStatus("Could not create the variant");
+    }
+    if (r->type == AssetType::Script && ImGui::MenuItem("Open in editor")) OpenScript(db.AbsolutePath(r->path));
+    if (ImGui::MenuItem("Rename", "F2")) { renamingAsset_ = r->path; focusRename_ = true; }
+    if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(r->path));
+    if (!r->isFolder && ImGui::MenuItem("Duplicate")) {
+        std::string copy = db.DuplicateAsset(r->path);
+        if (!copy.empty()) { selectedAsset_ = copy; SetStatus("Duplicated as " + copy); }
+    }
+    if (ImGui::MenuItem("Delete")) deleteRequest = r->path;
+    ImGui::Separator();
+    if (!r->isFolder && ImGui::MenuItem("Reimport")) ReimportAsset(r->path);
+    if (!r->isFolder && ImGui::MenuItem("Select Dependencies")) ShowAssetDependencies(r->path);
+    if (!r->isFolder && ImGui::MenuItem("Find References In Project")) ShowAssetReferences(r->path, false);
+    if (!r->isFolder && ImGui::MenuItem("Find References In Scene")) ShowAssetReferences(r->path, true);
+    if (ImGui::MenuItem("Export Package...")) OpenExportPackage({r->path});
+    DrawScriptMenuItems("Assets/");
+}
+
+// Context menu of the empty area of the Project window.
+void EditorApp::DrawProjectBackgroundItems() {
+    auto& db = AssetDatabase::Get();
+    if (ImGui::MenuItem("Create Folder")) {
+        std::string p = db.UniquePath(currentFolder_, "New Folder", "");
+        std::error_code ec;
+        fs::create_directories(db.AbsolutePath(p), ec);
+        db.Refresh();
+        renamingAsset_ = p;
+        focusRename_ = true;
+    }
+    if (ImGui::MenuItem("Create C# Script")) { selectedAsset_ = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selected_ = 0; }
+    if (ImGui::BeginMenu("Create")) { DrawScriptTemplateMenu(); ImGui::EndMenu(); }
+    if (ImGui::MenuItem("Create Material")) { selectedAsset_ = db.CreateMaterialAsset(currentFolder_, "New Material"); selected_ = 0; }
+    if (ImGui::MenuItem("Create Animation Clip")) { selectedAsset_ = db.CreateAnimationAsset(currentFolder_, "New Animation"); selected_ = 0; }
+    if (ImGui::MenuItem("Create Animator Controller")) { selectedAsset_ = db.CreateControllerAsset(currentFolder_, "New Controller"); selected_ = 0; }
+    if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(currentFolder_));
+    DrawScriptMenuItems("Assets/");
+}
+
+// Double-click on an asset: open it with the matching editor.
+void EditorApp::OpenAsset(const AssetRecord& rec) {
+    auto& db = AssetDatabase::Get();
+    const AssetRecord* r = &rec;
+    if (r->isFolder) currentFolder_ = r->path;
+    else if (r->type == AssetType::Scene) RequestOpenScene(r->path);
+    else if (r->type == AssetType::Prefab) OpenPrefabStage(r->path);
+    else if (r->path.ends_with(".shadergraph") || r->path.ends_with(".shadersubgraph")) OpenShaderGraph(r->path);
+    else if (r->type == AssetType::TilePalette) { tiles_.palette = r->guid.ToString(); showTilePalette_ = true; }
+    else if (r->type == AssetType::VisualTreeAsset) OpenUIBuilder(r->path);
+    else if (r->type == AssetType::Model || r->type == AssetType::Custom) InstantiatePrefabAsset(r->path, nullptr);
+    else if (r->type == AssetType::Animation) OpenClipInEditor(r->path);
+    else if (r->type == AssetType::Controller) OpenControllerInEditor(r->path);
+    else if (r->type == AssetType::Script) OpenScript(db.AbsolutePath(r->path));
+    else if (r->type == AssetType::Text) OpenWithShell(db.AbsolutePath(r->path));
+}
+
+// Renames an asset file or folder (keeps the extension and the .meta file).
+bool EditorApp::RenameAsset(const std::string& path, const std::string& newName) {
+    auto& db = AssetDatabase::Get();
+    if (newName.empty()) return false;
+    fs::path from = db.AbsolutePath(path);
+    std::error_code ec;
+    fs::path ext = fs::is_directory(from, ec) ? fs::path() : from.extension();
+    fs::path to = from.parent_path() / (Widen(newName) + ext.wstring());
+    if (to == from || fs::exists(to, ec)) return false;
+    fs::rename(from, to, ec);
+    if (ec) return false;
+    fs::path m1 = from, m2 = to;
+    m1 += ".meta";
+    m2 += ".meta";
+    if (fs::exists(m1, ec)) fs::rename(m1, m2, ec);
+    db.Refresh();
+    return true;
+}
+
+// Moves an asset (with its .meta) into a folder.
+bool EditorApp::MoveAssetToFolder(const std::string& src, const std::string& folder) {
+    auto& db = AssetDatabase::Get();
+    std::error_code ec;
+    fs::path from = db.AbsolutePath(src), to = db.AbsolutePath(folder) / from.filename();
+    if (from == to || fs::exists(to, ec) || folder == src || folder.rfind(src + "/", 0) == 0) return false;
+    fs::rename(from, to, ec);
+    if (ec) return false;
+    fs::path m1 = from, m2 = to;
+    m1 += ".meta";
+    m2 += ".meta";
+    if (fs::exists(m1, ec)) fs::rename(m1, m2, ec);
+    db.Refresh();
+    return true;
+}
+
+ImU32 ProjectAssetColor(AssetType t) { return AssetColor(t); }
+const char* ProjectAssetGlyph(AssetType t) { return AssetGlyph(t); }
+
 void EditorApp::DrawProject() {
     auto& db = AssetDatabase::Get();
     Engine& e = Engine::Get();
     if (!ImGui::Begin("Project", &showProject_)) { ImGui::End(); return; }
+    if (uitkProjectEnabled_) {
+        DrawUITKProject();
+        ImGui::End();
+        return;
+    }
 
     // Toolbar: create menu, breadcrumb, filter, size.
     if (ImGui::Button("+ Create")) ImGui::OpenPopup("##projcreate");
     if (ImGui::BeginPopup("##projcreate")) {
-        if (ImGui::MenuItem("Folder")) {
-            std::string p = db.UniquePath(currentFolder_, "New Folder", "");
-            std::error_code ec;
-            fs::create_directories(db.AbsolutePath(p), ec);
-            db.Refresh();
-            renamingAsset_ = p;
-            focusRename_ = true;
-        }
-        if (ImGui::MenuItem("C# Script")) { std::string p = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selectedAsset_ = p; selected_ = 0; }
-        DrawScriptTemplateMenu();
-        if (ImGui::MenuItem("Material")) { std::string p = db.CreateMaterialAsset(currentFolder_, "New Material"); selectedAsset_ = p; selected_ = 0; }
-        if (ImGui::BeginMenu("Shader")) {
-            if (ImGui::MenuItem("Unlit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 0); selected_ = 0; }
-            if (ImGui::MenuItem("Lit Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 1); selected_ = 0; }
-            if (ImGui::MenuItem("Compute Shader")) { selectedAsset_ = CreateShaderAsset(currentFolder_, 2); selected_ = 0; }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Lit Shader Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, false, "Lit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
-            if (ImGui::MenuItem("Unlit Shader Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, false, "Unlit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
-            if (ImGui::MenuItem("Sub Graph")) { selectedAsset_ = CreateShaderGraphAsset(currentFolder_, true, "Unlit"); selected_ = 0; OpenShaderGraph(selectedAsset_); }
-            ImGui::EndMenu();
-        }
-        if (ImGui::MenuItem("Input Actions")) { selectedAsset_ = CreateInputActionsAsset(currentFolder_); selected_ = 0; }
-        if (ImGui::BeginMenu("UI Toolkit")) {
-            if (ImGui::MenuItem("UI Document")) { selectedAsset_ = CreateUIDocumentAsset(currentFolder_); selected_ = 0; OpenUIBuilder(selectedAsset_); }
-            if (ImGui::MenuItem("Style Sheet")) {
-                std::string p = db.UniquePath(currentFolder_, "NewStyleSheet", ".uss");
-                WriteTextFile(db.AbsolutePath(p), ".my-class {\n    color: white;\n}\n");
-                db.Refresh();
-                selectedAsset_ = p;
-                selected_ = 0;
-            }
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu("2D")) {
-            TileAsset t;
-            if (ImGui::MenuItem("Tile")) { selectedAsset_ = CreateTileAsset(currentFolder_, "New Tile", t); selected_ = 0; }
-            if (ImGui::MenuItem("Rule Tile")) { t.kind = TileAsset::Rule; selectedAsset_ = CreateTileAsset(currentFolder_, "New Rule Tile", t); selected_ = 0; }
-            if (ImGui::MenuItem("Animated Tile")) { t.kind = TileAsset::Animated; selectedAsset_ = CreateTileAsset(currentFolder_, "New Animated Tile", t); selected_ = 0; }
-            if (ImGui::MenuItem("Tile Palette")) {
-                selectedAsset_ = CreatePaletteAsset(currentFolder_, "New Palette");
-                selected_ = 0;
-                tiles_.palette = db.RefFromPath(selectedAsset_);
-                showTilePalette_ = true;
-            }
-            ImGui::EndMenu();
-        }
-        if (ImGui::MenuItem("Audio Mixer")) {
-            std::string p = db.CreateMixerAsset(currentFolder_, "New Mixer");
-            selectedAsset_ = p;
-            selected_ = 0;
-            if (Engine::Get().Settings().audioMixer.empty()) Engine::Get().MutableSettings().audioMixer = db.RefFromPath(p);
-        }
-        if (ImGui::MenuItem("Animation Clip")) { std::string p = db.CreateAnimationAsset(currentFolder_, "New Animation"); selectedAsset_ = p; selected_ = 0; }
-        if (ImGui::MenuItem("Animator Controller")) { std::string p = db.CreateControllerAsset(currentFolder_, "New Controller"); selectedAsset_ = p; selected_ = 0; }
-        if (ImGui::MenuItem("Scene")) {
-            std::string p = db.UniquePath(currentFolder_, "New Scene", ".scene");
-            Scene tmp;
-            tmp.name = "New Scene";
-            WriteTextFile(db.AbsolutePath(p), SceneSerializer::Save(tmp).dump(2) + "\n");
-            db.Refresh();
-            selectedAsset_ = p;
-            selected_ = 0;
-        }
+        DrawProjectCreateItems();
         ImGui::EndPopup();
     }
     ImGui::SameLine();
@@ -2066,30 +2223,7 @@ void EditorApp::DrawProject() {
         if (ImGui::BeginPopupContextItem("##assetctx")) {
             selectedAsset_ = r->path;
             selected_ = 0;
-            if (r->type == AssetType::Scene && ImGui::MenuItem("Open")) RequestOpenScene(r->path);
-            if ((r->type == AssetType::Prefab || r->type == AssetType::Model) && ImGui::MenuItem("Instantiate")) {
-                InstantiatePrefabAsset(r->path, nullptr);
-            }
-            if (r->type == AssetType::Prefab && ImGui::MenuItem("Open Prefab")) OpenPrefabStage(r->path);
-            if (r->type == AssetType::Prefab && ImGui::MenuItem("Create Prefab Variant")) {
-                std::string out;
-                if (PrefabSystem::CreateVariant(r->guid.ToString(), out)) { selectedAsset_ = out; SetStatus("Created variant " + out); }
-                else SetStatus("Could not create the variant");
-            }
-            if (r->type == AssetType::Script && ImGui::MenuItem("Open in editor")) OpenScript(db.AbsolutePath(r->path));
-            if (ImGui::MenuItem("Rename", "F2")) { renamingAsset_ = r->path; focusRename_ = true; }
-            if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(r->path));
-            if (!r->isFolder && ImGui::MenuItem("Duplicate")) {
-                std::string copy = db.DuplicateAsset(r->path);
-                if (!copy.empty()) { selectedAsset_ = copy; SetStatus("Duplicated as " + copy); }
-            }
-            if (ImGui::MenuItem("Delete")) deleteRequest = r->path;
-            ImGui::Separator();
-            if (!r->isFolder && ImGui::MenuItem("Reimport")) ReimportAsset(r->path);
-            if (!r->isFolder && ImGui::MenuItem("Select Dependencies")) ShowAssetDependencies(r->path);
-            if (!r->isFolder && ImGui::MenuItem("Find References In Project")) ShowAssetReferences(r->path, false);
-            if (!r->isFolder && ImGui::MenuItem("Find References In Scene")) ShowAssetReferences(r->path, true);
-            if (ImGui::MenuItem("Export Package...")) OpenExportPackage({r->path});
+            DrawAssetContextItems(*r, deleteRequest);
             DrawScriptMenuItems("Assets/");
             ImGui::EndPopup();
         }
@@ -2124,20 +2258,7 @@ void EditorApp::DrawProject() {
     (void)contentMin;
     if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemHovered() && ImGui::IsMouseClicked(0)) selectedAsset_.clear();
     if (ImGui::BeginPopupContextWindow("##projbg", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
-        if (ImGui::MenuItem("Create Folder")) {
-            std::string p = db.UniquePath(currentFolder_, "New Folder", "");
-            std::error_code ec;
-            fs::create_directories(db.AbsolutePath(p), ec);
-            db.Refresh();
-            renamingAsset_ = p;
-            focusRename_ = true;
-        }
-        if (ImGui::MenuItem("Create C# Script")) { selectedAsset_ = db.CreateScriptAsset(currentFolder_, "NewBehaviour"); selected_ = 0; }
-        if (ImGui::BeginMenu("Create")) { DrawScriptTemplateMenu(); ImGui::EndMenu(); }
-        if (ImGui::MenuItem("Create Material")) { selectedAsset_ = db.CreateMaterialAsset(currentFolder_, "New Material"); selected_ = 0; }
-        if (ImGui::MenuItem("Create Animation Clip")) { selectedAsset_ = db.CreateAnimationAsset(currentFolder_, "New Animation"); selected_ = 0; }
-        if (ImGui::MenuItem("Create Animator Controller")) { selectedAsset_ = db.CreateControllerAsset(currentFolder_, "New Controller"); selected_ = 0; }
-        if (ImGui::MenuItem("Show in Explorer")) RevealInExplorer(db.AbsolutePath(currentFolder_));
+        DrawProjectBackgroundItems();
         DrawScriptMenuItems("Assets/");
         ImGui::EndPopup();
     }

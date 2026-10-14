@@ -1084,6 +1084,144 @@ bool ListView::SetAttribute(const std::string& attr, const std::string& value) {
     return VisualElement::SetAttribute(attr, value);
 }
 
+// ------------------------------------------------------------------ TreeView
+TreeView::TreeView() {
+    AddClass("unity-tree-view");
+    focusable = false;
+    list = static_cast<ListView*>(HierarchyAdd(std::make_unique<ListView>()));
+    list->AddClass("unity-tree-view__list");
+    list->makeItem = [this] {
+        auto row = std::make_unique<VisualElement>();
+        row->AddClass("unity-tree-view__item");
+        auto* arrow = row->AddNew<VisualElement>();
+        arrow->AddClass("unity-tree-view__item-toggle");
+        arrow->generateVisualContent = [arrow](Painter& p, const Rect& r) {
+            if (!(arrow->PseudoStates() & kHover) && arrow->userJson.value("leaf", true)) return;
+            if (arrow->userJson.value("leaf", true)) return;
+            Color c = arrow->Style().color;
+            float cx = r.w * 0.5f, cy = r.h * 0.5f, s = std::min(r.w, r.h) * 0.27f;
+            if (arrow->userJson.value("open", false)) p.Triangles({{cx - s, cy - s * 0.55f}, {cx + s, cy - s * 0.55f}, {cx, cy + s * 0.65f}}, {0, 1, 2}, c);
+            else p.Triangles({{cx - s * 0.55f, cy - s}, {cx + s * 0.65f, cy}, {cx - s * 0.55f, cy + s}}, {0, 1, 2}, c);
+        };
+        arrow->RegisterCallback(EventType::PointerDown, [this, arrow](Event& e) {
+            if (e.button != 0 || arrow->userJson.value("leaf", true)) return;
+            uint64_t id = arrow->Parent()->userJson.value("id", (uint64_t)0);
+            SetExpanded(id, !IsExpanded(id));
+            e.StopPropagation();   // toggling does not select
+        });
+        auto content = makeItem ? makeItem() : std::make_unique<Label>();
+        content->AddClass("unity-tree-view__item-content");
+        row->HierarchyAdd(std::move(content));
+        return row;
+    };
+    list->bindItem = [this](VisualElement* row, int i) {
+        if (i >= (int)rows_.size()) return;
+        const Row& r = rows_[(size_t)i];
+        row->userJson["id"] = r.id;
+        char b[32];
+        std::snprintf(b, sizeof(b), "%gpx", 2 + r.depth * indent);
+        row->SetStyle("padding-left", b);
+        VisualElement* arrow = row->ChildAt(0);
+        arrow->userJson["leaf"] = !r.hasChildren;
+        arrow->userJson["open"] = IsExpanded(r.id);
+        arrow->MarkDirtyRepaint();
+        if (bindItem) bindItem(row->ChildAt(1), r.id, r.depth);
+    };
+    list->onSelectionChanged = [this](const std::vector<int>&) {
+        if (!syncing_ && onSelectionChanged) onSelectionChanged(SelectedIds());
+    };
+    list->onItemsChosen = [this](const std::vector<int>& sel) {
+        std::vector<uint64_t> ids;
+        for (int i : sel) if (i < (int)rows_.size()) ids.push_back(rows_[(size_t)i].id);
+        if (onItemsChosen) onItemsChosen(ids);
+    };
+    list->RegisterCallback(EventType::KeyDown, [this](Event& e) {
+        int cur = list->SelectedIndex();
+        if (cur < 0 || cur >= (int)rows_.size()) return;
+        const Row& r = rows_[(size_t)cur];
+        if (e.key == Key::Right && r.hasChildren && !IsExpanded(r.id)) { SetExpanded(r.id, true); e.StopPropagation(); }
+        else if (e.key == Key::Left) {
+            if (r.hasChildren && IsExpanded(r.id)) SetExpanded(r.id, false);
+            else if (parentOf) {
+                uint64_t p = parentOf(r.id);
+                if (p) { SetSelectedIds({p}, true); ScrollToId(p); }
+            }
+            e.StopPropagation();
+        }
+    }, true);
+}
+
+void TreeView::SetItemHeight(float h) {
+    list->fixedItemHeight = h;
+    list->Rebuild();
+}
+
+bool TreeView::IsExpanded(uint64_t id) const {
+    bool toggled = std::find(toggled_.begin(), toggled_.end(), id) != toggled_.end();
+    return expandedByDefault != toggled;
+}
+
+void TreeView::SetExpanded(uint64_t id, bool open) {
+    if (IsExpanded(id) == open) return;
+    auto it = std::find(toggled_.begin(), toggled_.end(), id);
+    if (it != toggled_.end()) toggled_.erase(it);
+    else toggled_.push_back(id);
+    Rebuild();
+}
+
+void TreeView::ExpandTo(uint64_t id) {
+    if (!parentOf) return;
+    bool changed = false;
+    for (uint64_t p = parentOf(id); p; p = parentOf(p))
+        if (!IsExpanded(p)) {
+            auto it = std::find(toggled_.begin(), toggled_.end(), p);
+            if (it != toggled_.end()) toggled_.erase(it); else toggled_.push_back(p);
+            changed = true;
+        }
+    if (changed) Rebuild();
+}
+
+void TreeView::Flatten(uint64_t parent, int depth) {
+    if (!children || depth > 256) return;
+    for (uint64_t id : children(parent)) {
+        bool kids = !children(id).empty();
+        rows_.push_back({id, depth, kids});
+        if (kids && IsExpanded(id)) Flatten(id, depth + 1);
+    }
+}
+
+void TreeView::Rebuild() {
+    std::vector<uint64_t> sel = SelectedIds();
+    rows_.clear();
+    Flatten(0, 0);
+    syncing_ = true;
+    list->SetItemCount((int)rows_.size());
+    list->RefreshItems();
+    SetSelectedIds(sel, false);
+    syncing_ = false;
+}
+
+std::vector<uint64_t> TreeView::SelectedIds() const {
+    std::vector<uint64_t> out;
+    for (int i : list->SelectedIndices()) if (i < (int)rows_.size()) out.push_back(rows_[(size_t)i].id);
+    return out;
+}
+
+void TreeView::SetSelectedIds(const std::vector<uint64_t>& ids, bool notify) {
+    std::vector<int> idx;
+    for (size_t i = 0; i < rows_.size(); ++i)
+        if (std::find(ids.begin(), ids.end(), rows_[i].id) != ids.end()) idx.push_back((int)i);
+    bool wasSyncing = syncing_;
+    syncing_ = !notify;
+    list->SetSelection(idx, true);
+    syncing_ = wasSyncing;
+}
+
+void TreeView::ScrollToId(uint64_t id) {
+    for (size_t i = 0; i < rows_.size(); ++i)
+        if (rows_[i].id == id) { list->ScrollToItem((int)i); return; }
+}
+
 // ------------------------------------------------------------------ menus
 void CloseMenus(Panel& panel) {
     // Deferred: menus usually close from inside their own event handlers.
@@ -1450,6 +1588,7 @@ void RegisterBuiltinElements() {
     RegisterElement("Tab", [] { return std::make_unique<Tab>(); });
     RegisterElement("TabView", [] { return std::make_unique<TabView>(); });
     RegisterElement("IMGUIContainer", [] { return std::make_unique<IMGUIContainer>(); });
+    RegisterElement("TreeView", [] { return std::make_unique<TreeView>(); });
 }
 
 }  // namespace prism::uitk

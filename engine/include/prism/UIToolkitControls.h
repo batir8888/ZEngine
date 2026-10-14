@@ -352,6 +352,41 @@ private:
     int anchor_ = -1;
 };
 
+// Virtualised tree: items are ids (uint64, 0 is the invisible root) produced by `children`; rows are recycled
+// like ListView rows. Arrows / Left / Right expand and collapse; selection is by id.
+class TreeView : public VisualElement {
+public:
+    const char* TypeName() const override { return "TreeView"; }
+    TreeView();
+    struct Row { uint64_t id; int depth; bool hasChildren; };
+    std::function<std::vector<uint64_t>(uint64_t parent)> children;
+    std::function<uint64_t(uint64_t id)> parentOf;          // optional: ExpandTo / Left key to parent
+    std::function<std::unique_ptr<VisualElement>()> makeItem;
+    std::function<void(VisualElement* content, uint64_t id, int depth)> bindItem;
+    std::function<void(const std::vector<uint64_t>&)> onSelectionChanged;
+    std::function<void(const std::vector<uint64_t>&)> onItemsChosen;   // double click / Enter
+    bool expandedByDefault = true;
+    float indent = 14;
+    void SetItemHeight(float h);
+    void SetSelectionType(ListView::Selection s) { list->selectionType = s; }
+    void Rebuild();                  // re-reads the tree
+    void RefreshItems() { list->RefreshItems(); }
+    bool IsExpanded(uint64_t id) const;
+    void SetExpanded(uint64_t id, bool open);
+    void ExpandTo(uint64_t id);      // expands the ancestors (needs parentOf)
+    std::vector<uint64_t> SelectedIds() const;
+    void SetSelectedIds(const std::vector<uint64_t>& ids, bool notify = false);
+    void ScrollToId(uint64_t id);
+    const std::vector<Row>& Rows() const { return rows_; }
+    ListView* list = nullptr;
+
+private:
+    void Flatten(uint64_t parent, int depth);
+    std::vector<Row> rows_;
+    std::vector<uint64_t> toggled_;  // ids whose open state differs from expandedByDefault
+    bool syncing_ = false;
+};
+
 // A popup list in the panel overlay (dropdowns, context menus).
 struct MenuItem {
     std::string text;

@@ -258,6 +258,40 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     ImGui::InvisibleButton("##uitk", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     bool active = ImGui::IsItemActive();
     bool hovered = ImGui::IsItemHovered();
+    ImGuiIO& dio = ImGui::GetIO();
+    Vec2 dm{(dio.MousePos.x - origin.x) / p.scale, (dio.MousePos.y - origin.y) / p.scale};
+    auto payloadJson = [](const std::string& type, const void* data, int size) {
+        Json j;
+        if (type == "PRISM_ASSET") j = {{"type", "asset"}, {"path", std::string((const char*)data, (size_t)std::max(0, size - 1))}};
+        else if (type == "PRISM_GO" && size >= (int)sizeof(ObjectId)) j = {{"type", "gameObject"}, {"id", *(const ObjectId*)data}};
+        return j;
+    };
+    // Drags that start on toolkit elements (rows, tiles) become ImGui drags other windows understand.
+    if (ImGui::IsItemActivated()) {
+        uitk::VisualElement* pe = p.Pick(dm);
+        dragPressed_ = pe ? pe->Handle() : 0;
+        drag_ = {};
+        if (pe && dragSource && !dragSource(pe, drag_)) drag_ = {};
+    }
+    if (active && !drag_.type.empty() && ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload(drag_.type.c_str(), drag_.data.data(), drag_.data.size());
+        ImGui::TextUnformatted(drag_.label.c_str());
+        ImGui::EndDragDropSource();
+        dragOwn_ = true;
+    }
+    if (dragOwn_) {
+        // Drops inside the same panel are delivered here (ImGui never drops onto the source item).
+        bool inside = dio.MousePos.x >= origin.x && dio.MousePos.y >= origin.y && dio.MousePos.x < origin.x + size.x && dio.MousePos.y < origin.y + size.y;
+        uitk::VisualElement* target = inside ? p.Pick(dm) : nullptr;
+        if (target) {
+            uitk::Event e;
+            e.type = ImGui::IsMouseReleased(0) ? uitk::EventType::DragPerform : uitk::EventType::DragUpdated;
+            e.position = dm;
+            e.newValue = payloadJson(drag_.type, drag_.data.data(), (int)drag_.data.size());
+            if (!e.newValue.is_null()) target->SendEvent(e);
+        }
+        if (!ImGui::IsMouseDown(0)) { dragOwn_ = false; drag_ = {}; }
+    }
     // ImGui drag & drop (assets, scene objects) onto toolkit elements.
     if (ImGui::BeginDragDropTarget()) {
         ImGuiIO& io = ImGui::GetIO();

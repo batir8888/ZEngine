@@ -1495,6 +1495,8 @@ void EditorApp::DrawMenuBar() {
             ImGui::MenuItem("UI Builder", nullptr, &showUIBuilder_);
             ImGui::MenuItem("Inspector on UI Toolkit", nullptr, &uitkInspectorEnabled_);
             ImGui::MenuItem("Console on UI Toolkit", nullptr, &uitkConsoleEnabled_);
+            ImGui::MenuItem("Hierarchy on UI Toolkit", nullptr, &uitkHierarchyEnabled_);
+            ImGui::MenuItem("Project on UI Toolkit", nullptr, &uitkProjectEnabled_);
             ImGui::EndMenu();
         }
         ImGui::MenuItem("Timeline", nullptr, &showTimeline_);

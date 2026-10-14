@@ -467,6 +467,21 @@ private:
     bool uitkConsoleEnabled_ = true;
     std::unique_ptr<UIToolkitHost> uitkConsole_;
     void DrawUITKConsole();
+    // Hierarchy and Project on UI Toolkit (HierarchyUITK.cpp, ProjectUITK.cpp); IMGUI versions remain selectable.
+    bool uitkHierarchyEnabled_ = true, uitkProjectEnabled_ = true;
+    std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;
+    void DrawUITKHierarchy();
+    void DrawUITKProject();
+    // Shared IMGUI menus and actions of the Hierarchy and Project windows (used by both implementations).
+    bool DrawHierarchyContextItems(GameObject& go);
+    void DrawHierarchyCreateItems();
+    void DropOnHierarchyObject(GameObject* go, const std::string& type, const std::string& value);
+    void DrawProjectCreateItems();
+    void DrawAssetContextItems(const AssetRecord& rec, std::string& deleteRequest);
+    void DrawProjectBackgroundItems();
+    void OpenAsset(const AssetRecord& rec);
+    bool RenameAsset(const std::string& path, const std::string& newName);
+    bool MoveAssetToFolder(const std::string& src, const std::string& folder);
     static bool ScriptLocationIn(const std::string& text, std::string& path, int& line);
     // UI Builder (UIBuilderWindow.cpp)
     bool showUIBuilder_ = false;
