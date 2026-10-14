@@ -430,6 +430,7 @@ private:
     // gizmos
     void UpdateGizmo(UITKCanvas& input, GameObject& go, const Ray& mouseRay, const Mat4& view, float aspect, bool hovered);
     void DrawGizmo(UITKCanvas& dl, GameObject& go);
+    GameObject* DrawSceneIcons(UITKCanvas& dl, bool pickable);
     float GizmoSize(const Vec3& pos) const;
     bool ToolHas(int kind) const;
     void RectFrame(GameObject& go, RectInfo& r) const;
