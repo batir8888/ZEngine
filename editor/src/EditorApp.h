@@ -359,6 +359,10 @@ private:
     void ApplyScriptChanges(const Json& changes);
     void UpdateScriptGizmos();
     bool DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, int h, bool builtinHot);
+    static void RunToolkitGui(uitk::VisualElement* into, const std::function<void()>& pass);
+    void ScriptSettingsUI(UITKForm& f, int scope);
+    std::map<std::string, std::unique_ptr<UIToolkitHost>> overlayGuiHosts_;   // [Overlay] panels from scripts
+    std::map<std::string, float> overlayGuiHeights_;
     void DrawGizmoMenu();
     void LoadGizmoSettings();
     void SaveGizmoSettings();

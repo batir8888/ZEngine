@@ -417,6 +417,17 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     } else {
         Input(origin, hovered, active);
     }
+    // Immediate-mode containers (script GUI) rebuild before layout.
+    {
+        std::vector<ImmediateGui*> imm;
+        Root()->Visit([&](uitk::VisualElement* e) {
+            if (auto* g = dynamic_cast<ImmediateGui*>(e); g && g->build) {
+                for (uitk::VisualElement* a = g; a; a = a->Parent()) if (a->Style().displayNone) return;
+                imm.push_back(g);
+            }
+        });
+        for (ImmediateGui* g : imm) g->build(g);
+    }
     if (beforePaint) beforePaint();
     p.Update(ImGui::GetIO().DeltaTime);
     p.PaintRoot(list_);
