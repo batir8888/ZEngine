@@ -99,6 +99,20 @@ namespace PrismEngine
             get => Native.Api.TimeGetScale();
             set => Native.Api.TimeSetScale(value);
         }
+        // Time of the last fixed step (it advances by fixedDeltaTime per FixedUpdate).
+        public static float fixedTime => Native.ServiceFloat("time.fixedTime");
+        public static float fixedUnscaledDeltaTime => fixedDeltaTime;
+        // Real seconds since play started, ignoring the time scale and pauses.
+        public static float unscaledTime => Native.ServiceFloat("time.unscaledTime");
+        public static float timeSinceLevelLoad => time;
+        public static float smoothDeltaTime => deltaTime;
+        public static double timeAsDouble => time;
+
+        static readonly long s_startStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        static readonly double s_startOffset = (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds;
+        // Real seconds since the process started.
+        public static float realtimeSinceStartup
+            => (float)(s_startOffset + (double)(System.Diagnostics.Stopwatch.GetTimestamp() - s_startStamp) / System.Diagnostics.Stopwatch.Frequency);
     }
 
     // ------------------------------------------------------------------ Debug
@@ -313,6 +327,53 @@ namespace PrismEngine
             }
         }
         public static Vector3 onUnitSphere => insideUnitSphere.normalized;
+
+        public static Vector2 insideUnitCircle
+        {
+            get
+            {
+                while (true)
+                {
+                    var v = new Vector2(Range(-1f, 1f), Range(-1f, 1f));
+                    if (v.sqrMagnitude <= 1f) return v;
+                }
+            }
+        }
+
+        public static Vector2 onUnitCircle
+        {
+            get
+            {
+                float a = Range(0f, 2f * Mathf.PI);
+                return new Vector2(MathF.Cos(a), MathF.Sin(a));
+            }
+        }
+
+        // Uniformly distributed random rotation (Shoemake's method).
+        public static Quaternion rotationUniform
+        {
+            get
+            {
+                float u1 = value, u2 = value * 2f * Mathf.PI, u3 = value * 2f * Mathf.PI;
+                float a = MathF.Sqrt(1f - u1), b = MathF.Sqrt(u1);
+                return new Quaternion(a * MathF.Sin(u2), a * MathF.Cos(u2), b * MathF.Sin(u3), b * MathF.Cos(u3));
+            }
+        }
+        public static Quaternion rotation => rotationUniform;
+
+        public static Color ColorHSV() => ColorHSV(0f, 1f, 0f, 1f, 0f, 1f, 1f, 1f);
+        public static Color ColorHSV(float hueMin, float hueMax) => ColorHSV(hueMin, hueMax, 0f, 1f, 0f, 1f, 1f, 1f);
+        public static Color ColorHSV(float hueMin, float hueMax, float saturationMin, float saturationMax)
+            => ColorHSV(hueMin, hueMax, saturationMin, saturationMax, 0f, 1f, 1f, 1f);
+        public static Color ColorHSV(float hueMin, float hueMax, float saturationMin, float saturationMax, float valueMin, float valueMax)
+            => ColorHSV(hueMin, hueMax, saturationMin, saturationMax, valueMin, valueMax, 1f, 1f);
+        public static Color ColorHSV(float hueMin, float hueMax, float saturationMin, float saturationMax, float valueMin, float valueMax,
+                                     float alphaMin, float alphaMax)
+        {
+            Color c = Color.HSVToRGB(Range(hueMin, hueMax), Range(saturationMin, saturationMax), Range(valueMin, valueMax));
+            c.a = Range(alphaMin, alphaMax);
+            return c;
+        }
     }
 
     // ------------------------------------------------------------------ Input

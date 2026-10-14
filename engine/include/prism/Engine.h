@@ -166,6 +166,8 @@ public:
     float fixedDeltaTime = 0.02f;
     float timeScale = 1.0f;
     int frameCount = 0;
+    double unscaledTime = 0;   // real seconds played (Time.unscaledTime)
+    double fixedTime = 0;      // seconds of simulated fixed steps (Time.fixedTime)
 
     // --- input / screen (set by the host application) -----------------------------
     bool inputEnabled = true;

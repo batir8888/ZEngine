@@ -78,14 +78,86 @@ namespace PrismEngine
         public Transform GetChild(int index) => GameObject.FromId(Native.Api.TfGetChild(goId, index))!.transform;
         public int GetSiblingIndex() => Native.Api.TfSiblingIndex(goId);
 
+        // Child by name; "a/b/c" walks down a path of names.
         public Transform? Find(string childName)
         {
+            if (childName.Contains('/'))
+            {
+                Transform? t = this;
+                foreach (string part in childName.Split('/'))
+                {
+                    if (part.Length == 0) continue;
+                    t = t?.Find(part);
+                    if (t == null) return null;
+                }
+                return t;
+            }
             for (int i = 0; i < childCount; i++)
             {
                 Transform c = GetChild(i);
                 if (c.gameObject.name == childName) return c;
             }
             return null;
+        }
+
+        public bool IsChildOf(Transform? parent)
+        {
+            if (parent == null) return false;
+            for (Transform? t = this; t != null; t = t.parent)
+                if (t == parent) return true;
+            return false;
+        }
+
+        public void SetSiblingIndex(int index)
+            => Native.Service("tf.setSibling", goId.ToString(System.Globalization.CultureInfo.InvariantCulture), "", index);
+        public void SetAsFirstSibling() => SetSiblingIndex(0);
+        public void SetAsLastSibling() => SetSiblingIndex(int.MaxValue / 2);
+
+        // Unparents every child (they keep their world pose).
+        public void DetachChildren()
+        {
+            while (childCount > 0) GetChild(childCount - 1).SetParent(null, true);
+        }
+
+        public void SetPositionAndRotation(Vector3 position, Quaternion rotation) { this.position = position; this.rotation = rotation; }
+        public void GetPositionAndRotation(out Vector3 position, out Quaternion rotation) { position = this.position; rotation = this.rotation; }
+        public void SetLocalPositionAndRotation(Vector3 localPosition, Quaternion localRotation)
+        {
+            this.localPosition = localPosition;
+            this.localRotation = localRotation;
+        }
+        public void GetLocalPositionAndRotation(out Vector3 localPosition, out Quaternion localRotation)
+        {
+            localPosition = this.localPosition;
+            localRotation = this.localRotation;
+        }
+
+        public Matrix4x4 localToWorldMatrix => Matrix4x4.TRS(position, rotation, lossyScale);
+        public Matrix4x4 worldToLocalMatrix => localToWorldMatrix.inverse;
+
+        public Vector3 TransformDirection(float x, float y, float z) => TransformDirection(new Vector3(x, y, z));
+        public Vector3 TransformPoint(float x, float y, float z) => TransformPoint(new Vector3(x, y, z));
+        public Vector3 InverseTransformDirection(float x, float y, float z) => InverseTransformDirection(new Vector3(x, y, z));
+        public Vector3 InverseTransformPoint(float x, float y, float z) => InverseTransformPoint(new Vector3(x, y, z));
+
+        // Batch conversions (SIMD): one matrix setup for the whole span; the destination may alias the source.
+        public void TransformPoints(ReadOnlySpan<Vector3> positions, Span<Vector3> transformedPositions)
+            => localToWorldMatrix.MultiplyPoints3x4(positions, transformedPositions);
+        public void InverseTransformPoints(ReadOnlySpan<Vector3> positions, Span<Vector3> transformedPositions)
+            => worldToLocalMatrix.MultiplyPoints3x4(positions, transformedPositions);
+        public void TransformVectors(ReadOnlySpan<Vector3> vectors, Span<Vector3> transformedVectors)
+            => localToWorldMatrix.MultiplyVectors(vectors, transformedVectors);
+        public void InverseTransformVectors(ReadOnlySpan<Vector3> vectors, Span<Vector3> transformedVectors)
+            => worldToLocalMatrix.MultiplyVectors(vectors, transformedVectors);
+        public void TransformDirections(ReadOnlySpan<Vector3> directions, Span<Vector3> transformedDirections)
+        {
+            Matrix4x4 m = Matrix4x4.Rotate(rotation);
+            m.MultiplyVectors(directions, transformedDirections);
+        }
+        public void InverseTransformDirections(ReadOnlySpan<Vector3> directions, Span<Vector3> transformedDirections)
+        {
+            Matrix4x4 m = Matrix4x4.Rotate(Quaternion.Inverse(rotation));
+            m.MultiplyVectors(directions, transformedDirections);
         }
 
         public void SetParent(Transform? p, bool worldPositionStays = true)

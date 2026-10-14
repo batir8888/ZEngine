@@ -143,7 +143,99 @@ namespace PrismEngine
             return null;
         }
 
+        public Component[] GetComponents(Type type)
+        {
+            var list = new List<Component>();
+            int n = Native.Api.GoComponentCount(id);
+            for (int i = 0; i < n; i++)
+            {
+                Component? c = Component.FromId(Native.Api.GoComponentAt(id, i));
+                if (c != null && type.IsInstanceOfType(c)) list.Add(c);
+            }
+            return list.ToArray();
+        }
+
+        // Components of this object and its descendants in depth-first order; inactive objects only on request.
+        public T[] GetComponentsInChildren<T>(bool includeInactive = false) where T : Component
+        {
+            var list = new List<T>();
+            CollectInChildren(transform, includeInactive, list);
+            return list.ToArray();
+        }
+
+        static void CollectInChildren<T>(Transform tr, bool includeInactive, List<T> into) where T : Component
+        {
+            if (!includeInactive && !tr.gameObject.activeSelf) return;
+            into.AddRange(tr.gameObject.GetComponents<T>());
+            for (int i = 0; i < tr.childCount; i++) CollectInChildren(tr.GetChild(i), includeInactive, into);
+        }
+
+        // Components of this object and its ancestors, nearest first.
+        public T[] GetComponentsInParent<T>(bool includeInactive = false) where T : Component
+        {
+            var list = new List<T>();
+            for (Transform? t = transform; t != null; t = t.parent)
+            {
+                if (!includeInactive && !t.gameObject.activeSelf) continue;
+                list.AddRange(t.gameObject.GetComponents<T>());
+            }
+            return list.ToArray();
+        }
+
+        public T? GetComponentInChildren<T>(bool includeInactive) where T : Component
+        {
+            T[] all = GetComponentsInChildren<T>(includeInactive);
+            return all.Length > 0 ? all[0] : null;
+        }
+
+        public T? GetComponentInParent<T>(bool includeInactive) where T : Component
+        {
+            T[] all = GetComponentsInParent<T>(includeInactive);
+            return all.Length > 0 ? all[0] : null;
+        }
+
+        public Component? GetComponentInChildren(Type type, bool includeInactive = false)
+        {
+            if (includeInactive || activeSelf)
+            {
+                Component? self = GetComponent(type);
+                if (self != null) return self;
+                Transform tr = transform;
+                for (int i = 0; i < tr.childCount; i++)
+                {
+                    Component? c = tr.GetChild(i).gameObject.GetComponentInChildren(type, includeInactive);
+                    if (c != null) return c;
+                }
+            }
+            return null;
+        }
+
+        public Component? GetComponentInParent(Type type, bool includeInactive = false)
+        {
+            for (Transform? t = transform; t != null; t = t.parent)
+            {
+                if (!includeInactive && !t.gameObject.activeSelf) continue;
+                Component? c = t.gameObject.GetComponent(type);
+                if (c != null) return c;
+            }
+            return null;
+        }
+
         public T AddComponent<T>() where T : Component => (T)AddComponent(typeof(T));
+
+        // SendMessage on this object and every descendant.
+        public void BroadcastMessage(string methodName, object? value = null)
+        {
+            ScriptHost.SendMessage(id, methodName, value);
+            Transform tr = transform;
+            for (int i = 0; i < tr.childCount; i++) tr.GetChild(i).gameObject.BroadcastMessage(methodName, value);
+        }
+
+        // SendMessage on this object and every ancestor.
+        public void SendMessageUpwards(string methodName, object? value = null)
+        {
+            for (Transform? t = transform; t != null; t = t.parent) ScriptHost.SendMessage(t.gameObject.id, methodName, value);
+        }
 
         // Calls `methodName` on every script of this object (no parameter, or one matching `value`).
         public void SendMessage(string methodName, object? value = null) => ScriptHost.SendMessage(id, methodName, value);
@@ -179,6 +271,14 @@ namespace PrismEngine
         public static GameObject? FindWithTag(string tag)
         {
             fixed (byte* n = Native.Utf8(tag)) return FromId(Native.Api.GoFindWithTag(n));
+        }
+
+        public static GameObject[] FindGameObjectsWithTag(string tag)
+        {
+            var list = new List<GameObject>();
+            foreach (GameObject go in All())
+                if (go.activeInHierarchy && go.tag == tag) list.Add(go);
+            return list.ToArray();
         }
 
         public static GameObject CreatePrimitive(PrimitiveType type)

@@ -1,8 +1,11 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace PrismEngine
 {
-    // 4x4 matrix, column-vector convention (p' = M * p): m<row><column>, translation in m03/m13/m23.
+    // 4x4 matrix, column-vector convention (p' = M * p): m<row><column>, translation in m03/m13/m23. The fields are
+    // laid out row after row, so a row is one 128-bit register; products, transforms and batches use packed SIMD.
     public struct Matrix4x4 : IEquatable<Matrix4x4>
     {
         public float m00, m01, m02, m03;
@@ -41,50 +44,101 @@ namespace PrismEngine
 
         public static Matrix4x4 TRS(Vector3 pos, Quaternion q, Vector3 s)
         {
-            Vector3 x = q * new Vector3(s.x, 0, 0), y = q * new Vector3(0, s.y, 0), z = q * new Vector3(0, 0, s.z);
+            float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+            float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+            float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
             return new Matrix4x4
             {
-                m00 = x.x, m01 = y.x, m02 = z.x, m03 = pos.x,
-                m10 = x.y, m11 = y.y, m12 = z.y, m13 = pos.y,
-                m20 = x.z, m21 = y.z, m22 = z.z, m23 = pos.z,
-                m33 = 1,
+                m00 = (1f - 2f * (yy + zz)) * s.x, m01 = 2f * (xy - wz) * s.y, m02 = 2f * (xz + wy) * s.z, m03 = pos.x,
+                m10 = 2f * (xy + wz) * s.x, m11 = (1f - 2f * (xx + zz)) * s.y, m12 = 2f * (yz - wx) * s.z, m13 = pos.y,
+                m20 = 2f * (xz - wy) * s.x, m21 = 2f * (yz + wx) * s.y, m22 = (1f - 2f * (xx + yy)) * s.z, m23 = pos.z,
+                m33 = 1f,
             };
         }
+
+        public void SetTRS(Vector3 pos, Quaternion q, Vector3 s) { this = TRS(pos, q, s); }
+
         public static Matrix4x4 Translate(Vector3 v) => TRS(v, Quaternion.identity, Vector3.one);
         public static Matrix4x4 Rotate(Quaternion q) => TRS(Vector3.zero, q, Vector3.one);
         public static Matrix4x4 Scale(Vector3 v) => TRS(Vector3.zero, Quaternion.identity, v);
 
+        // Row i of a * b is the sum over k of a[i, k] times row k of b.
         public static Matrix4x4 operator *(Matrix4x4 a, Matrix4x4 b)
         {
+            Vector128<float> b0 = Vector128.LoadUnsafe(ref b.m00), b1 = Vector128.LoadUnsafe(ref b.m10);
+            Vector128<float> b2 = Vector128.LoadUnsafe(ref b.m20), b3 = Vector128.LoadUnsafe(ref b.m30);
             var r = new Matrix4x4();
-            for (int i = 0; i < 4; i++)
-                for (int j = 0; j < 4; j++)
-                    r[i, j] = a[i, 0] * b[0, j] + a[i, 1] * b[1, j] + a[i, 2] * b[2, j] + a[i, 3] * b[3, j];
+            RowTimes(ref a.m00, b0, b1, b2, b3).StoreUnsafe(ref r.m00);
+            RowTimes(ref a.m10, b0, b1, b2, b3).StoreUnsafe(ref r.m10);
+            RowTimes(ref a.m20, b0, b1, b2, b3).StoreUnsafe(ref r.m20);
+            RowTimes(ref a.m30, b0, b1, b2, b3).StoreUnsafe(ref r.m30);
             return r;
         }
 
-        public static Vector4 operator *(Matrix4x4 m, Vector4 v) => new(
-            m.m00 * v.x + m.m01 * v.y + m.m02 * v.z + m.m03 * v.w,
-            m.m10 * v.x + m.m11 * v.y + m.m12 * v.z + m.m13 * v.w,
-            m.m20 * v.x + m.m21 * v.y + m.m22 * v.z + m.m23 * v.w,
-            m.m30 * v.x + m.m31 * v.y + m.m32 * v.z + m.m33 * v.w);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static Vector128<float> RowTimes(ref float row, Vector128<float> b0, Vector128<float> b1, Vector128<float> b2, Vector128<float> b3)
+            => b0 * Vector128.Create(row) + b1 * Vector128.Create(Unsafe.Add(ref row, 1)) +
+               b2 * Vector128.Create(Unsafe.Add(ref row, 2)) + b3 * Vector128.Create(Unsafe.Add(ref row, 3));
 
-        public Vector3 MultiplyPoint3x4(Vector3 p) => new(
-            m00 * p.x + m01 * p.y + m02 * p.z + m03,
-            m10 * p.x + m11 * p.y + m12 * p.z + m13,
-            m20 * p.x + m21 * p.y + m22 * p.z + m23);
+        public static Vector4 operator *(Matrix4x4 m, Vector4 v)
+        {
+            Vector128<float> x = Vector128.Create(v.x, v.y, v.z, v.w);
+            return new Vector4(Vector128.Dot(Vector128.LoadUnsafe(ref m.m00), x), Vector128.Dot(Vector128.LoadUnsafe(ref m.m10), x),
+                               Vector128.Dot(Vector128.LoadUnsafe(ref m.m20), x), Vector128.Dot(Vector128.LoadUnsafe(ref m.m30), x));
+        }
+
+        public Vector3 MultiplyPoint3x4(Vector3 p)
+        {
+            Vector128<float> v = Vector128.Create(p.x, p.y, p.z, 1f);
+            return new Vector3(Vector128.Dot(Vector128.LoadUnsafe(ref m00), v), Vector128.Dot(Vector128.LoadUnsafe(ref m10), v),
+                               Vector128.Dot(Vector128.LoadUnsafe(ref m20), v));
+        }
 
         public Vector3 MultiplyPoint(Vector3 p)
         {
-            Vector3 r = MultiplyPoint3x4(p);
-            float w = m30 * p.x + m31 * p.y + m32 * p.z + m33;
-            return Math.Abs(w) > 1e-8f ? r / w : r;
+            Vector128<float> v = Vector128.Create(p.x, p.y, p.z, 1f);
+            float x = Vector128.Dot(Vector128.LoadUnsafe(ref m00), v), y = Vector128.Dot(Vector128.LoadUnsafe(ref m10), v);
+            float z = Vector128.Dot(Vector128.LoadUnsafe(ref m20), v), w = Vector128.Dot(Vector128.LoadUnsafe(ref m30), v);
+            if (Math.Abs(w) < 1e-8f) return new Vector3(x, y, z);
+            float iw = 1f / w;
+            return new Vector3(x * iw, y * iw, z * iw);
         }
 
-        public Vector3 MultiplyVector(Vector3 v) => new(
-            m00 * v.x + m01 * v.y + m02 * v.z,
-            m10 * v.x + m11 * v.y + m12 * v.z,
-            m20 * v.x + m21 * v.y + m22 * v.z);
+        public Vector3 MultiplyVector(Vector3 p)
+        {
+            Vector128<float> v = Vector128.Create(p.x, p.y, p.z, 0f);
+            return new Vector3(Vector128.Dot(Vector128.LoadUnsafe(ref m00), v), Vector128.Dot(Vector128.LoadUnsafe(ref m10), v),
+                               Vector128.Dot(Vector128.LoadUnsafe(ref m20), v));
+        }
+
+        // Transforms many points at once (affine part only): the columns stay in registers and every point costs
+        // three multiply-adds. `destination` may be the same span as `source`.
+        public void MultiplyPoints3x4(ReadOnlySpan<Vector3> source, Span<Vector3> destination)
+        {
+            int n = Math.Min(source.Length, destination.Length);
+            Vector128<float> c0 = Vector128.Create(m00, m10, m20, 0f), c1 = Vector128.Create(m01, m11, m21, 0f);
+            Vector128<float> c2 = Vector128.Create(m02, m12, m22, 0f), c3 = Vector128.Create(m03, m13, m23, 0f);
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 p = source[i];
+                Vector128<float> r = c0 * Vector128.Create(p.x) + c1 * Vector128.Create(p.y) + c2 * Vector128.Create(p.z) + c3;
+                destination[i] = new Vector3(r.GetElement(0), r.GetElement(1), r.GetElement(2));
+            }
+        }
+
+        // Rotates and scales many direction vectors (no translation).
+        public void MultiplyVectors(ReadOnlySpan<Vector3> source, Span<Vector3> destination)
+        {
+            int n = Math.Min(source.Length, destination.Length);
+            Vector128<float> c0 = Vector128.Create(m00, m10, m20, 0f), c1 = Vector128.Create(m01, m11, m21, 0f);
+            Vector128<float> c2 = Vector128.Create(m02, m12, m22, 0f);
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 p = source[i];
+                Vector128<float> r = c0 * Vector128.Create(p.x) + c1 * Vector128.Create(p.y) + c2 * Vector128.Create(p.z);
+                destination[i] = new Vector3(r.GetElement(0), r.GetElement(1), r.GetElement(2));
+            }
+        }
 
         public bool isIdentity => Equals(identity);
         public Vector3 lossyScale => new(new Vector3(m00, m10, m20).magnitude, new Vector3(m01, m11, m21).magnitude, new Vector3(m02, m12, m22).magnitude);
@@ -98,6 +152,79 @@ namespace PrismEngine
                 for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r[i, j] = this[j, i];
                 return r;
             }
+        }
+
+        public Vector3 GetPosition() => new(m03, m13, m23);
+
+        public float determinant
+        {
+            get
+            {
+                float s0 = m00 * m11 - m10 * m01, s1 = m00 * m12 - m10 * m02, s2 = m00 * m13 - m10 * m03;
+                float s3 = m01 * m12 - m11 * m02, s4 = m01 * m13 - m11 * m03, s5 = m02 * m13 - m12 * m03;
+                float c5 = m22 * m33 - m32 * m23, c4 = m21 * m33 - m31 * m23, c3 = m21 * m32 - m31 * m22;
+                float c2 = m20 * m33 - m30 * m23, c1 = m20 * m32 - m30 * m22, c0 = m20 * m31 - m30 * m21;
+                return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
+            }
+        }
+        public static float Determinant(Matrix4x4 m) => m.determinant;
+
+        // True when the matrix is translation * rotation * scale (no projection, no skew).
+        public bool ValidTRS()
+        {
+            if (Math.Abs(m30) > 1e-6f || Math.Abs(m31) > 1e-6f || Math.Abs(m32) > 1e-6f || Math.Abs(m33 - 1f) > 1e-6f) return false;
+            Vector3 x = new(m00, m10, m20), y = new(m01, m11, m21), z = new(m02, m12, m22);
+            float sx = x.magnitude, sy = y.magnitude, sz = z.magnitude;
+            if (sx < 1e-8f || sy < 1e-8f || sz < 1e-8f) return false;
+            return Math.Abs(Vector3.Dot(x, y)) <= 1e-4f * sx * sy && Math.Abs(Vector3.Dot(x, z)) <= 1e-4f * sx * sz &&
+                   Math.Abs(Vector3.Dot(y, z)) <= 1e-4f * sy * sz;
+        }
+
+        // Projection matrices follow the usual OpenGL conventions (the camera looks down -Z, clip depth -1..1), so that
+        // Camera.projectionMatrix and Camera.worldToCameraMatrix combine like they do elsewhere.
+        public static Matrix4x4 Perspective(float fov, float aspect, float zNear, float zFar)
+        {
+            float t = 1f / MathF.Tan(fov * Mathf.Deg2Rad * 0.5f);
+            return new Matrix4x4
+            {
+                m00 = t / aspect, m11 = t,
+                m22 = -(zFar + zNear) / (zFar - zNear), m23 = -2f * zFar * zNear / (zFar - zNear),
+                m32 = -1f,
+            };
+        }
+
+        public static Matrix4x4 Ortho(float left, float right, float bottom, float top, float zNear, float zFar)
+            => new()
+            {
+                m00 = 2f / (right - left), m03 = -(right + left) / (right - left),
+                m11 = 2f / (top - bottom), m13 = -(top + bottom) / (top - bottom),
+                m22 = -2f / (zFar - zNear), m23 = -(zFar + zNear) / (zFar - zNear),
+                m33 = 1f,
+            };
+
+        public static Matrix4x4 Frustum(float left, float right, float bottom, float top, float zNear, float zFar)
+            => new()
+            {
+                m00 = 2f * zNear / (right - left), m02 = (right + left) / (right - left),
+                m11 = 2f * zNear / (top - bottom), m12 = (top + bottom) / (top - bottom),
+                m22 = -(zFar + zNear) / (zFar - zNear), m23 = -2f * zFar * zNear / (zFar - zNear),
+                m32 = -1f,
+            };
+
+        // View matrix of a camera at `from` looking at `to` (gluLookAt: the camera looks down its -Z axis).
+        public static Matrix4x4 LookAt(Vector3 from, Vector3 to, Vector3 up)
+        {
+            Vector3 f = (to - from).normalized;
+            Vector3 r = Vector3.Cross(up, f).normalized;
+            if (r.sqrMagnitude < 1e-12f) r = Vector3.Cross(Vector3.right, f).normalized;
+            Vector3 u = Vector3.Cross(f, r);
+            return new Matrix4x4
+            {
+                m00 = r.x, m01 = r.y, m02 = r.z, m03 = -Vector3.Dot(r, from),
+                m10 = u.x, m11 = u.y, m12 = u.z, m13 = -Vector3.Dot(u, from),
+                m20 = -f.x, m21 = -f.y, m22 = -f.z, m23 = Vector3.Dot(f, from),
+                m33 = 1f,
+            };
         }
 
         public Matrix4x4 inverse => Inverse(this);

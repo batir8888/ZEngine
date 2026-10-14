@@ -179,6 +179,41 @@ namespace PrismEngine
             float* v = stackalloc float[3] { torque.x, torque.y, torque.z };
             Native.Api.RbAddTorque(goId, v, (int)mode);
         }
+
+        public Vector3 position { get => transform.position; set => transform.position = value; }
+        public Quaternion rotation { get => transform.rotation; set => transform.rotation = value; }
+        public Vector3 worldCenterOfMass => transform.position;
+
+        // Moves the body to the pose (for kinematic bodies this is the intended way of driving them).
+        public void MovePosition(Vector3 position) { transform.position = position; }
+        public void MoveRotation(Quaternion rot) { transform.rotation = rot; }
+
+        public void AddRelativeForce(Vector3 force, ForceMode mode = ForceMode.Force) => AddForce(transform.rotation * force, mode);
+        public void AddRelativeTorque(Vector3 torque, ForceMode mode = ForceMode.Force) => AddTorque(transform.rotation * torque, mode);
+
+        // Force applied at a world point: the push plus the torque it makes about the centre of mass.
+        public void AddForceAtPosition(Vector3 force, Vector3 position, ForceMode mode = ForceMode.Force)
+        {
+            AddForce(force, mode);
+            AddTorque(Vector3.Cross(position - worldCenterOfMass, force), mode);
+        }
+
+        // Pushes the body away from `explosionPosition`; the force falls off linearly to zero at the radius.
+        public void AddExplosionForce(float explosionForce, Vector3 explosionPosition, float explosionRadius, float upwardsModifier = 0f,
+                                      ForceMode mode = ForceMode.Force)
+        {
+            Vector3 dir = worldCenterOfMass - explosionPosition;
+            float dist = dir.magnitude;
+            if (explosionRadius > 0f && dist > explosionRadius) return;
+            float falloff = explosionRadius > 0f ? 1f - dist / explosionRadius : 1f;
+            dir.y += upwardsModifier;
+            if (dir.sqrMagnitude < 1e-10f) dir = Vector3.up;
+            AddForce(dir.normalized * (explosionForce * falloff), mode);
+        }
+
+        // Velocity of a world point of the body (linear + rotation about the centre of mass).
+        public Vector3 GetPointVelocity(Vector3 worldPoint) => velocity + Vector3.Cross(angularVelocity, worldPoint - worldCenterOfMass);
+        public Vector3 GetRelativePointVelocity(Vector3 relativePoint) => GetPointVelocity(transform.TransformPoint(relativePoint));
     }
 
     public struct ContactPoint
@@ -219,7 +254,10 @@ namespace PrismEngine
         public GameObject? gameObject;
         public Transform? transform => gameObject?.transform;
         public Collider? collider => gameObject?.GetComponent<Collider>();
+        public Rigidbody? rigidbody => gameObject?.GetComponent<Rigidbody>();
     }
+
+    public enum QueryTriggerInteraction { UseGlobal = 0, Ignore = 1, Collide = 2 }
 
     public static unsafe class Physics
     {
@@ -253,6 +291,30 @@ namespace PrismEngine
 
         public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance = float.PositiveInfinity)
             => Raycast(origin, direction, out _, maxDistance);
+
+        // Overloads that take no hit; the trigger mode is `queryTriggers`, or Collide for QueryTriggerInteraction.
+        public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, bool queryTriggers = false)
+            => Query(0, origin, direction, 0f, maxDistance, layerMask, queryTriggers, out _);
+
+        public static bool Raycast(Ray ray, float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+            => Query(0, ray.origin, ray.direction, 0f, maxDistance, layerMask, queryTriggers, out _);
+
+        public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance, int layerMask,
+                                   QueryTriggerInteraction queryTriggerInteraction)
+            => Query(0, origin, direction, 0f, maxDistance, layerMask, queryTriggerInteraction == QueryTriggerInteraction.Collide, out hit);
+
+        public static bool Raycast(Ray ray, out RaycastHit hit, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
+            => Query(0, ray.origin, ray.direction, 0f, maxDistance, layerMask, queryTriggerInteraction == QueryTriggerInteraction.Collide, out hit);
+
+        public static RaycastHit[] RaycastAll(Ray ray, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
+            => RaycastAll(ray.origin, ray.direction, maxDistance, layerMask, queryTriggerInteraction == QueryTriggerInteraction.Collide);
+
+        public static bool SphereCast(Ray ray, float radius, out RaycastHit hit, float maxDistance = float.PositiveInfinity,
+                                      int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+            => Query(1, ray.origin, ray.direction, radius, maxDistance, layerMask, queryTriggers, out hit);
+
+        public static Collider[] OverlapSphere(Vector3 position, float radius, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
+            => OverlapSphere(position, radius, layerMask, queryTriggerInteraction == QueryTriggerInteraction.Collide);
 
         public const int DefaultRaycastLayers = ~0;
 

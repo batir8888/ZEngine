@@ -807,6 +807,25 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
         return num(1);
     }
     if (s == "time.unscaledDelta") return num(e.lastRealDelta);
+    if (s == "time.unscaledTime") return num((float)e.unscaledTime);
+    if (s == "time.fixedTime") return num((float)e.fixedTime);
+    if (s == "tf.setSibling") {
+        Transform* t = TF((uint32_t)std::strtoul(k.c_str(), nullptr, 10));
+        if (!t) return 0;
+        t->SetParent(t->Parent(), true, std::max((int)f, 0));
+        return 1;
+    }
+    if (s == "layer.nameToLayer") {
+        const auto& names = e.Settings().layerNames;
+        for (int i = 0; i < 32; ++i)
+            if (!k.empty() && names[(size_t)i] == k) return num((float)i);
+        return num(-1.0f);
+    }
+    if (s == "layer.layerToName") {
+        int i = (int)std::strtol(k.c_str(), nullptr, 10);
+        if (i < 0 || i > 31) return str("");
+        return str(e.Settings().layerNames[(size_t)i]);
+    }
     // ---- UI Toolkit ----
     if (s.rfind("uitk.", 0) == 0) return UITKService(s, k, v, result, sbuf, scap);
     // ---- tilemaps ----

@@ -35,6 +35,16 @@ namespace PrismEngine
         public T? GetComponentInChildren<T>() where T : Component => gameObject.GetComponentInChildren<T>();
         public T? GetComponentInParent<T>() where T : Component => gameObject.GetComponentInParent<T>();
         public bool TryGetComponent<T>(out T? component) where T : Component => gameObject.TryGetComponent(out component);
+        public T[] GetComponentsInChildren<T>(bool includeInactive = false) where T : Component => gameObject.GetComponentsInChildren<T>(includeInactive);
+        public T[] GetComponentsInParent<T>(bool includeInactive = false) where T : Component => gameObject.GetComponentsInParent<T>(includeInactive);
+        public T? GetComponentInChildren<T>(bool includeInactive) where T : Component => gameObject.GetComponentInChildren<T>(includeInactive);
+        public T? GetComponentInParent<T>(bool includeInactive) where T : Component => gameObject.GetComponentInParent<T>(includeInactive);
+        public Component[] GetComponents(Type type) => gameObject.GetComponents(type);
+        public Component? GetComponentInChildren(Type type, bool includeInactive = false) => gameObject.GetComponentInChildren(type, includeInactive);
+        public Component? GetComponentInParent(Type type, bool includeInactive = false) => gameObject.GetComponentInParent(type, includeInactive);
+        public void SendMessage(string methodName, object? value = null) => gameObject.SendMessage(methodName, value);
+        public void BroadcastMessage(string methodName, object? value = null) => gameObject.BroadcastMessage(methodName, value);
+        public void SendMessageUpwards(string methodName, object? value = null) => gameObject.SendMessageUpwards(methodName, value);
 
         internal virtual void DestroyComponent() => Native.Api.CompDestroy(id);
 
@@ -162,7 +172,7 @@ namespace PrismEngine
         public bool isActiveAndEnabled => enabled && gameObject.activeInHierarchy;
     }
 
-    public sealed class Camera : Behaviour
+    public sealed partial class Camera : Behaviour
     {
         public static Camera? main
         {
