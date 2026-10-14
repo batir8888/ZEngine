@@ -1,6 +1,7 @@
 // Tilemaps in the editor (FR-2D-02): the Tile Palette window (palettes, brushes, tools), painting in the Scene view,
 // the tile asset inspector and tilemap creation.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "EditorUtil.h"
 #include "UIToolkitHost.h"
 #include "imgui.h"
@@ -262,7 +263,7 @@ bool EditorApp::TilemapSceneTool(const Ray& ray) {
 // ------------------------------------------------------------------ window
 void EditorApp::DrawTilePaletteWindow() {
     ImGui::SetNextWindowSize(ImVec2(420, 460), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Tile Palette", &showTilePalette_)) { ImGui::End(); return; }
+    if (!DockBegin("Tile Palette", &showTilePalette_)) { ImGui::End(); return; }
     auto& db = AssetDatabase::Get();
     Scene& scene = Engine::Get().GetScene();
 

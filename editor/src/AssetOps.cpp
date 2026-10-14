@@ -1,6 +1,7 @@
 // Asset operations (FR-AST-10, FR-AST-12): dependencies and references (project and open scene), duplicate, reimport,
 // export/import of asset packages.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 #include "prism/Engine.h"
@@ -38,7 +39,7 @@ void EditorApp::ShowAssetReferences(const std::string& path, bool inScene) {
 
 void EditorApp::DrawReferencesWindow() {
     ImGui::SetNextWindowSize(ImVec2(460, 320), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("References", &showReferences_)) { ImGui::End(); return; }
+    if (!DockBegin("References", &showReferences_)) { ImGui::End(); return; }
     if (ToolkitWindow("References", [this](UITKForm& f) { BuildReferencesUI(f); })) { ImGui::End(); return; }
     ImGui::TextWrapped("%s", refResults_.title.c_str());
     ImGui::Separator();
@@ -118,7 +119,7 @@ void EditorApp::RefreshExportDependencies() {
 
 void EditorApp::DrawExportPackage() {
     ImGui::SetNextWindowSize(ImVec2(520, 420), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Export Package", &showExportPackage_)) { ImGui::End(); return; }
+    if (!DockBegin("Export Package", &showExportPackage_)) { ImGui::End(); return; }
     if (ToolkitWindow("Export Package", [this](UITKForm& f) { BuildExportPackageUI(f); })) { ImGui::End(); return; }
     if (ImGui::Checkbox("Include dependencies", &exportIncludeDeps_)) RefreshExportDependencies();
     ImGui::BeginChild("##exportlist", ImVec2(0, -70), ImGuiChildFlags_Borders);
@@ -169,7 +170,7 @@ void EditorApp::OpenImportPackage(const fs::path& file) {
 
 void EditorApp::DrawImportPackage() {
     ImGui::SetNextWindowSize(ImVec2(520, 420), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Import Package", &showImportPackage_)) { ImGui::End(); return; }
+    if (!DockBegin("Import Package", &showImportPackage_)) { ImGui::End(); return; }
     if (ToolkitWindow("Import Package", [this](UITKForm& f) { BuildImportPackageUI(f); })) { ImGui::End(); return; }
     ImGui::TextDisabled("%s", Narrow(importPackagePath_.filename().wstring()).c_str());
     ImGui::BeginChild("##importlist", ImVec2(0, -40), ImGuiChildFlags_Borders);

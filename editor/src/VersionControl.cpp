@@ -1,6 +1,7 @@
 // Version control (FR-COL-02): status of project files (badges in Project, Inspector), commit, revert, pull/push,
 // history, diff and locks through the selected VcsProvider. Tool calls run in the background.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "imgui.h"
 
 namespace prism::editor {
@@ -192,7 +193,7 @@ void EditorApp::DrawVcsAssetInfo(const std::string& path) {
 
 void EditorApp::DrawVersionControl() {
     ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Version Control", &showVcs_)) { ImGui::End(); return; }
+    if (!DockBegin("Version Control", &showVcs_)) { ImGui::End(); return; }
     if (ToolkitWindow("Version Control", [this](UITKForm& f) { BuildVersionControlUI(f); })) { ImGui::End(); return; }
     fs::path root = AssetDatabase::Get().ProjectRoot();
 

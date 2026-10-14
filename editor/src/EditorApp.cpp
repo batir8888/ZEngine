@@ -1,4 +1,5 @@
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 
 #include <windows.h>
@@ -165,6 +166,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
 
     if (hasProject_) ClearSceneBackup();   // clean exit: nothing to recover
     if (hasProject_) SaveScriptWindows();
+    if (hasProject_) SaveDockTree();
     if (hasProject_) Engine::Get().Shutdown();
     projectLock_.Release();
     ShutdownImGui();
@@ -576,9 +578,13 @@ void EditorApp::MainLoop() {
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             UpdateScriptWindows();
+            if (ToolkitDocking()) {
+                Dock().EndFrame();
+                if (Dock().dirty && !ImGui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
+            }
             DrawMenuPopups();
             UpdateScriptGizmos();
-            if (!pendingFocusWindow_.empty()) { ImGui::SetWindowFocus(pendingFocusWindow_.c_str()); pendingFocusWindow_.clear(); }
+            if (!pendingFocusWindow_.empty()) { FocusWindow(pendingFocusWindow_); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
         } else {
             DrawStartScreen();
@@ -617,7 +623,7 @@ void EditorApp::MainLoop() {
         if (hasProject_ && frameCounter_ == 3) {
             if (!autoSelect_.empty())
                 if (GameObject* go = engine.GetScene().FindByName(autoSelect_)) Select(go->id);
-            ImGui::SetWindowFocus(autoFocus_.c_str());
+            FocusWindow(autoFocus_);
         }
         if (autoPlay_ && hasProject_ && frameCounter_ == 20) EnterPlay();
         if (finalFrame) break;
@@ -1259,7 +1265,7 @@ void EditorApp::EnterPlay() {
     StopAnimationPreview();
     if (prefs_.consoleClearOnPlay) Log::Clear();
     if (e.EnterPlay()) {
-        ImGui::SetWindowFocus("Game");
+        FocusWindow("Game");
         SetStatus("Play Mode");
     } else {
         SetStatus("Cannot enter Play Mode — check the Console");
@@ -1298,10 +1304,20 @@ void EditorApp::BuildDefaultLayout(unsigned dockId) {
     ImGui::DockBuilderFinish(dockId);
 }
 
+void EditorApp::FocusWindow(const std::string& name) {
+    if (ToolkitDocking()) Dock().Focus(name);
+    else ImGui::SetWindowFocus(name.c_str());
+}
+
 void EditorApp::BeginDockspace() {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     // The dock host starts below the toolbar; otherwise it sits on top of the toolbar and swallows its clicks.
     const float toolbarH = 40.0f;
+    if (ToolkitDocking()) {
+        EnsureDockTree();
+        Dock().BeginFrame(renderer_, ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH), ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+        return;
+    }
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
     ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
     ImGui::SetNextWindowViewport(vp->ID);
@@ -1532,6 +1548,8 @@ void EditorApp::BuildMainMenus() {
             menu::MenuItem("Hierarchy on UI Toolkit", nullptr, &uitkHierarchyEnabled_);
             menu::MenuItem("Project on UI Toolkit", nullptr, &uitkProjectEnabled_);
             menu::MenuItem("Other windows on UI Toolkit", nullptr, &uitkWindowsEnabled_);
+            bool docking = ToolkitDocking();
+            if (menu::MenuItem("Docking on UI Toolkit", nullptr, &docking)) SetToolkitDocking(docking);
             menu::EndMenu();
         }
         menu::MenuItem("Timeline", nullptr, &showTimeline_);
@@ -1995,7 +2013,7 @@ void EditorApp::SavePreferences() {
 
 void EditorApp::DrawPreferences() {
     ImGui::SetNextWindowSize(ImVec2(480, 260), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Preferences", &showPrefs_)) { ImGui::End(); return; }
+    if (!DockBegin("Preferences", &showPrefs_)) { ImGui::End(); return; }
     if (ToolkitWindow("Preferences", [this](UITKForm& f) { BuildPreferencesUI(f); })) { ImGui::End(); return; }
     bool changed = false;
     if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2017,7 +2035,7 @@ void EditorApp::DrawPreferences() {
 void EditorApp::DrawProjectSettings() {
     Engine& e = Engine::Get();
     ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Project Settings", &showSettings_)) { ImGui::End(); return; }
+    if (!DockBegin("Project Settings", &showSettings_)) { ImGui::End(); return; }
     if (ToolkitWindow("Project Settings", [this](UITKForm& f) { BuildProjectSettingsUI(f); })) { ImGui::End(); return; }
     ProjectSettings& s = e.MutableSettings();
     char buf[256];

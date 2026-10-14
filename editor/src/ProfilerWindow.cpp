@@ -2,13 +2,14 @@
 #include <imgui.h>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "prism/Profiler.h"
 
 namespace prism::editor {
 
 void EditorApp::DrawProfiler() {
     ImGui::SetNextWindowSize(ImVec2(560, 380), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Profiler", &showProfiler_)) {
+    if (!DockBegin("Profiler", &showProfiler_)) {
         ImGui::End();
         return;
     }

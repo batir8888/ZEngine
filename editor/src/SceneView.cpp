@@ -1,5 +1,6 @@
 // Scene view (editor camera, picking, gizmos) and Game view.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "prism/Physics2D.h"
 #include "prism/Picking.h"
 #include "prism/SceneSerializer.h"
@@ -727,7 +728,7 @@ void EditorApp::DrawPhysicsDebug() {
 
 void EditorApp::DrawPhysicsDebugger() {
     ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Physics Debugger", &showPhysicsDebugger_)) { ImGui::End(); return; }
+    if (!DockBegin("Physics Debugger", &showPhysicsDebugger_)) { ImGui::End(); return; }
     if (ToolkitWindow("Physics Debugger", [this](UITKForm& f) { BuildPhysicsDebuggerUI(f); })) { ImGui::End(); return; }
     ImGui::Checkbox("Show colliders", &physDebug_.colliders);
     ImGui::Checkbox("Show contacts", &physDebug_.contacts);
@@ -771,7 +772,7 @@ void EditorApp::DrawSnapMenu() {
 
 void EditorApp::DrawSceneView() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    bool open = ImGui::Begin("Scene", &showScene_);
+    bool open = DockBegin("Scene", &showScene_);
     ImGui::PopStyleVar();
     if (!open) { ImGui::End(); sceneHovered_ = sceneFocused_ = false; return; }
     SyncSceneVisibility();
@@ -1223,7 +1224,7 @@ void EditorApp::DrawGameView() {
                             ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
     } else {
-        open = ImGui::Begin("Game", &showGame_);
+        open = DockBegin("Game", &showGame_);
     }
     ImGui::PopStyleVar();
     if (!open) { ImGui::End(); gameHovered_ = gameFocused_ = false; return; }

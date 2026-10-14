@@ -549,6 +549,11 @@ private:
     void BuildFromDialog();
     void BuildScriptProgressUI(UITKForm& f);
     void BuildGameStatsUI(UITKForm& f);
+    // Docking on UI Toolkit (DockUITK.h): the tree is loaded from the user's saved layout or a preset.
+    void EnsureDockTree();
+    void SaveDockTree();
+    void FocusWindow(const std::string& name);
+    Json pendingDockTree_;
     // A modal dialog with UI Toolkit content (ImGui modal popup: blocks the editor, centred). It stays open while
     // `open` returns true; the content sizes the dialog (height 0: measured from the content).
     void ToolkitModal(const char* title, ImVec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open);

@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "EditorUtil.h"
 #include "prism/Packages.h"
 
@@ -281,7 +282,7 @@ bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
 // ------------------------------ Build Settings window ------------------------------
 void EditorApp::DrawBuildWindow() {
     ImGui::SetNextWindowSize(ImVec2(620, 560), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Build Settings", &showBuild_)) { ImGui::End(); return; }
+    if (!DockBegin("Build Settings", &showBuild_)) { ImGui::End(); return; }
     if (ToolkitWindow("Build Settings", [this](UITKForm& f) { BuildBuildSettingsUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     ProjectSettings& s = e.MutableSettings();

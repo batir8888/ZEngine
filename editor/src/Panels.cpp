@@ -4,6 +4,7 @@
 #include <regex>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "prism/Prefab.h"
@@ -510,7 +511,7 @@ void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
 
 void EditorApp::DrawHierarchy() {
     Engine& e = Engine::Get();
-    if (!ImGui::Begin("Hierarchy", &showHierarchy_)) { ImGui::End(); return; }
+    if (!DockBegin("Hierarchy", &showHierarchy_)) { ImGui::End(); return; }
     if (uitkHierarchyEnabled_) {
         DrawUITKHierarchy();
         ImGui::End();
@@ -1847,7 +1848,7 @@ void EditorApp::PingObject(ObjectId id) {
 }
 
 void EditorApp::DrawInspector() {
-    if (!ImGui::Begin("Inspector", &showInspector_)) { ImGui::End(); return; }
+    if (!DockBegin("Inspector", &showInspector_)) { ImGui::End(); return; }
     GameObject* go = SelectedObject();
     if (go && uitkInspectorEnabled_) {
         DrawUITKInspector(*go);
@@ -2051,7 +2052,7 @@ const char* ProjectAssetGlyph(AssetType t) { return AssetGlyph(t); }
 void EditorApp::DrawProject() {
     auto& db = AssetDatabase::Get();
     Engine& e = Engine::Get();
-    if (!ImGui::Begin("Project", &showProject_)) { ImGui::End(); return; }
+    if (!DockBegin("Project", &showProject_)) { ImGui::End(); return; }
     if (uitkProjectEnabled_) {
         DrawUITKProject();
         ImGui::End();
@@ -2326,7 +2327,7 @@ bool ContainsNoCase(const std::string& hay, const std::string& needleLower) {
 bool EditorApp::ScriptLocationIn(const std::string& text, std::string& path, int& line) { return FindScriptLocation(text, path, line); }
 
 void EditorApp::DrawConsole() {
-    if (!ImGui::Begin("Console", &showConsole_)) { ImGui::End(); return; }
+    if (!DockBegin("Console", &showConsole_)) { ImGui::End(); return; }
     if (uitkConsoleEnabled_) {
         DrawUITKConsole();
         ImGui::End();

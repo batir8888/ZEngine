@@ -2,12 +2,13 @@
 #include <imgui.h>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 
 namespace prism::editor {
 
 void EditorApp::DrawLighting() {
     ImGui::SetNextWindowSize(ImVec2(380, 460), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Lighting", &showLighting_)) {
+    if (!DockBegin("Lighting", &showLighting_)) {
         ImGui::End();
         return;
     }

@@ -1,6 +1,7 @@
 // Window layouts (FR-UI-03): built-in presets and named user layouts (dock state + open panels) that can be saved,
 // switched, deleted and reset. User layouts live in %APPDATA%\PrismEngine\Layouts.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
@@ -10,7 +11,56 @@ namespace prism::editor {
 
 namespace {
 const char* kPresets[] = {"Default", "2 by 3", "4 Split", "Tall", "Wide"};
+
+// Dock trees of the presets (DockManager::Load format).
+Json Tabs(std::initializer_list<const char*> t) {
+    Json a = Json::array();
+    for (const char* x : t) a.push_back(x);
+    return Json::object({{"tabs", a}, {"active", *t.begin()}});
+}
+Json Split(const char* dir, float ratio, Json a, Json b) { return Json::object({{"split", dir}, {"ratio", ratio}, {"a", a}, {"b", b}}); }
+
+Json PresetTree(const std::string& preset) {
+    Json views = Tabs({"Scene", "Game"});
+    if (preset == "2 by 3")
+        return Split("h", 0.55f, Split("v", 0.5f, Tabs({"Scene"}), Tabs({"Game"})),
+                     Split("h", 0.58f, Split("h", 0.5f, Tabs({"Hierarchy"}), Tabs({"Project", "Console"})), Tabs({"Inspector"})));
+    if (preset == "4 Split")
+        return Split("h", 0.5f, Split("v", 0.5f, Tabs({"Scene"}), Tabs({"Hierarchy", "Project"})),
+                     Split("v", 0.5f, Tabs({"Game"}), Tabs({"Inspector", "Console"})));
+    if (preset == "Tall")
+        return Split("h", 0.76f, Split("h", 0.72f, views, Split("v", 0.5f, Tabs({"Hierarchy"}), Tabs({"Project", "Console"}))), Tabs({"Inspector"}));
+    if (preset == "Wide")
+        return Split("h", 0.78f, Split("v", 0.62f, views, Split("h", 0.3f, Tabs({"Hierarchy"}), Tabs({"Project", "Console"}))), Tabs({"Inspector"}));
+    // Default: Hierarchy | (Scene/Game over Project/Console/Animation/Animator) | Inspector.
+    return Split("h", 0.17f, Tabs({"Hierarchy"}),
+                 Split("h", 0.78f, Split("v", 0.7f, views, Tabs({"Project", "Console", "Animation", "Animator"})), Tabs({"Inspector"})));
+}
 }  // namespace
+
+// UI Toolkit docking: the saved tree, or the current preset's.
+void EditorApp::EnsureDockTree() {
+    if (!ToolkitDocking()) return;
+    Dock().defaultNextTo = {{"Animation", "Project"}, {"Animator", "Project"}, {"Timeline", "Project"}, {"Profiler", "Project"}};
+    if (!pendingDockTree_.is_null()) {
+        Dock().Load(pendingDockTree_);
+        pendingDockTree_ = Json();
+        return;
+    }
+    if (!Dock().Empty()) return;
+    std::string text;
+    if (!ephemeral_ && ReadTextFile(UserDataDir() / "dock_layout.json", text)) {
+        Json j = Json::parse(text, nullptr, false);
+        if (j.is_object()) { Dock().Load(j); if (!Dock().Empty()) return; }
+    }
+    Dock().Load(PresetTree(currentLayout_.empty() ? "Default" : currentLayout_));
+    if (Dock().Empty()) Dock().Load(PresetTree("Default"));
+}
+
+void EditorApp::SaveDockTree() {
+    if (!ToolkitDocking() || ephemeral_ || Dock().Empty()) return;
+    WriteTextFile(UserDataDir() / "dock_layout.json", Dock().Save().dump(1));
+}
 
 // Scripted/batch runs keep their layouts in a temporary folder so they never touch the user's.
 fs::path EditorApp::LayoutDir() const {
@@ -54,6 +104,7 @@ void EditorApp::ApplyLayout(const std::string& name) {
         if (name == p) {
             layoutPreset_ = name;
             resetLayout_ = true;   // rebuilt by BeginDockspace with the preset's splits
+            pendingDockTree_ = PresetTree(name);
             ApplyPanelState(Json::object());
             currentLayout_ = name;
             SavePreferences();
@@ -65,6 +116,7 @@ void EditorApp::ApplyLayout(const std::string& name) {
     if (!j.is_object() || !j.contains("ini")) return;
     ApplyPanelState(j.value("panels", Json::object()));
     pendingLayoutIni_ = j["ini"].get<std::string>();   // loaded before the next frame starts
+    if (j.contains("dock")) pendingDockTree_ = j["dock"];
     currentLayout_ = name;
     SavePreferences();
 }
@@ -78,6 +130,7 @@ void EditorApp::SaveLayout(const std::string& name) {
     std::error_code ec;
     fs::create_directories(LayoutDir(), ec);
     Json j = Json::object({{"ini", std::string(ini, size)}, {"panels", PanelState()}});
+    if (ToolkitDocking() && !Dock().Empty()) j["dock"] = Dock().Save();
     WriteTextFile(LayoutDir() / (Widen(name) + L".json"), j.dump(1));
     currentLayout_ = name;
     SavePreferences();

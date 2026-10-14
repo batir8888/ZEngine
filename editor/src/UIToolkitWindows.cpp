@@ -1,5 +1,6 @@
 // Prism Engine editor — windows built with UI Toolkit: the control samples gallery.
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "UIToolkitHost.h"
 
 namespace prism::editor {
@@ -73,7 +74,7 @@ const char* kSamplesUxml = R"UXML(<ui:UXML xmlns:ui="UnityEngine.UIElements">
 
 void EditorApp::DrawUIToolkitSamples() {
     ImGui::SetNextWindowSize(ImVec2(460, 640), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("UI Toolkit Samples", &showUitkSamples_)) { ImGui::End(); return; }
+    if (!DockBegin("UI Toolkit Samples", &showUitkSamples_)) { ImGui::End(); return; }
     if (!uitkSamples_) {
         uitkSamples_ = std::make_unique<UIToolkitHost>(renderer_, "UI Toolkit Samples");
         auto doc = uitk::VisualTreeAsset::Parse(kSamplesUxml, "builtin:samples.uxml");

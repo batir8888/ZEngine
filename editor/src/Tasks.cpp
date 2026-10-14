@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "prism/Engine.h"
@@ -132,7 +133,7 @@ void EditorApp::DrawStatusBar() {
 
 void EditorApp::DrawBackgroundTasks() {
     ImGui::SetNextWindowSize(ImVec2(520, 260), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Background Tasks", &showTasks_)) { ImGui::End(); return; }
+    if (!DockBegin("Background Tasks", &showTasks_)) { ImGui::End(); return; }
     if (ToolkitWindow("Background Tasks", [this](UITKForm& f) { BuildBackgroundTasksUI(f); })) { ImGui::End(); return; }
     if (tasks_.empty()) ImGui::TextDisabled("No background tasks.");
     static const char* statusNames[] = {"Running", "Succeeded", "Failed", "Canceled", "Paused"};

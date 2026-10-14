@@ -2,6 +2,7 @@
 #include <regex>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 
 namespace prism::editor {
 
@@ -70,7 +71,7 @@ void EditorApp::UpdateTests() {
 
 void EditorApp::DrawTestRunner() {
     ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Test Runner", &showTestRunner_)) { ImGui::End(); return; }
+    if (!DockBegin("Test Runner", &showTestRunner_)) { ImGui::End(); return; }
     if (ToolkitWindow("Test Runner", [this](UITKForm& f) { BuildTestRunnerUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     std::error_code ec;

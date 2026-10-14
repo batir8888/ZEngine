@@ -5,6 +5,7 @@
 #include <map>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 #include "prism/Engine.h"
@@ -306,7 +307,7 @@ void EditorApp::DeleteShortcutProfile() {
 
 void EditorApp::DrawShortcutsWindow() {
     ImGui::SetNextWindowSize(ImVec2(720, 520), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Shortcuts", &showShortcuts_)) { ImGui::End(); capturingShortcut_ = false; return; }
+    if (!DockBegin("Shortcuts", &showShortcuts_)) { ImGui::End(); capturingShortcut_ = false; return; }
     if (ToolkitWindow("Shortcuts", [this](UITKForm& f) { BuildShortcutsUI(f); })) { ImGui::End(); return; }
     RefreshScriptMenus();
 

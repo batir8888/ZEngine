@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "EditorApp.h"
+#include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
@@ -1152,7 +1153,7 @@ void EditorApp::UpdateScriptWindows() {
         bool open = true;
         auto panel = scriptWindowPanels_.find(w.id);
         if (panel != scriptWindowPanels_.end()) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        bool visible = ImGui::Begin(name.c_str(), &open);
+        bool visible = DockBegin(name.c_str(), &open);
         if (panel != scriptWindowPanels_.end()) ImGui::PopStyleVar();
         if (visible) {
             ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
@@ -1222,7 +1223,7 @@ void EditorApp::DrawScriptWindowMenu() {
         std::string label = w.title + "##ewm" + std::to_string(w.id);
         if (menu::MenuItem(label.c_str())) {
             std::string name = w.title + "###ew_" + w.type + "_" + std::to_string(w.index);
-            ImGui::SetWindowFocus(name.c_str());
+            FocusWindow(name);
         }
     }
 }
