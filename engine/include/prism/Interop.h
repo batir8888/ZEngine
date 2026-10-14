@@ -224,6 +224,10 @@ struct ManagedApi {
 
     // Generic JSON commands (typeInfo, runtimeInit, editorInit); returns the reply length.
     int (*Call)(const char* json, char* reply, int replyCap);
+
+    // Per-frame work of the managed runtime without a JSON round trip: phase 0 = input actions (before Update),
+    // 1 = timelines and playable graphs (dt = scaled delta time).
+    void (*FrameUpdate)(int phase, float dt);
 };
 
 }  // namespace prism

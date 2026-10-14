@@ -627,7 +627,7 @@ struct Renderer::ComputeState {
 
 Renderer::ComputeState* Renderer::GetCompute(const std::string& ref) {
     auto& db = AssetDatabase::Get();
-    uint64_t stamp = db.AssetFileStamp(ref);
+    uint64_t stamp = db.CachedFileStamp(ref);
     auto it = compute_.find(ref);
     if (it != compute_.end() && it->second->stamp == stamp) return it->second.get();
     auto asset = db.LoadComputeShader(ref);
@@ -1599,7 +1599,7 @@ void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
         } else {
             context_->RSSetState(rsNoCull_.Get());
         }
-        if (!RecordEvent({"UI", b.texture ? b.texture->name : "untextured", "UI quads", "", "UI", "Alpha blend", "Off", "No cull",
+        if (capturing_ && !RecordEvent({"UI", b.texture ? b.texture->name : "untextured", "UI quads", "", "UI", "Alpha blend", "Off", "No cull",
                           (int)(b.count / 3), (int)b.count}))
             continue;
         context_->Draw(b.count, b.first);
@@ -1754,7 +1754,7 @@ void Renderer::RenderShadowDepth(Scene& scene, const Mat4& viewProj, ID3D11Depth
         if (!g) continue;
         // Alpha-blended objects do not cast shadows.
         if (auto mat = db.LoadMaterial(mr ? mr->material : sm ? sm->material : tr->material); mat && mat->blendMode == 2) continue;
-        if (!RecordEvent({"Shadows", go->name, mesh->name, "", "Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias",
+        if (capturing_ && !RecordEvent({"Shadows", go->name, mesh->name, "", "Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias",
                           (int)(mesh->indices.size() / 3), (int)mesh->vertices.size()}))
             continue;
         ObjectCB o{};
@@ -1903,6 +1903,7 @@ std::vector<Component*> Renderer::Draw2DOrder(Scene& scene, Vec3 camPos, Vec3 ca
 
 void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt) {
     PRISM_PROFILE("Render.Scene");
+    AssetDatabase::Get().NewStampEpoch();   // shader files are checked for changes once per rendered view
     stats_ = {};
     capturing_ = capture_;
     if (capturing_) recording_.clear();
@@ -2234,7 +2235,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     const char* currentPass = "Opaque";
     auto drawItem = [&](const Item& it) {
         const Material& mat = *it.mat;
-        {
+        if (capturing_) {   // frame debugger only: the event strings are not built for normal frames
             static const char* kBlendNames[] = {"Opaque", "Cutout (alpha test)", "Alpha blend"};
             FrameEvent ev{currentPass, it.go->name, it.mesh->name, mat.name, mat.shader + (it.skinned ? " (skinned)" : ""),
                           drawMode == (int)DrawMode::Overdraw ? "Additive" : kBlendNames[std::clamp(mat.blendMode, 0, 2)],
@@ -2533,7 +2534,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     bool point = sb.point || (sb.tex && sb.tex->filterMode == 0);
                     ID3D11SamplerState* bs = point ? samPoint_.Get() : samUi_.Get();
                     context_->PSSetSamplers(2, 1, &bs);
-                    if (RecordEvent({"Sprites", sb.tex ? sb.tex->name : "untextured", "sprite quads", "", "Particle/Sprite", "Alpha blend",
+                    if (!capturing_ || RecordEvent({"Sprites", sb.tex ? sb.tex->name : "untextured", "sprite quads", "", "Particle/Sprite", "Alpha blend",
                                      "Test, no write", "No cull", (int)(sb.count / 3), (int)sb.count})) {
                         context_->Draw((UINT)sb.count, first);
                         ++stats_.drawCalls;
@@ -2603,7 +2604,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     if (GpuTexture* gt = EnsureTexture(*tex)) srv = gt->srv.Get();
             }
             context_->PSSetShaderResources(0, 1, &srv);
-            if (RecordEvent({"Particles", sys->gameObject->name, "billboards", sys->texture.empty() ? "Soft (builtin)" : sys->texture, "Particle",
+            if (!capturing_ || RecordEvent({"Particles", sys->gameObject->name, "billboards", sys->texture.empty() ? "Soft (builtin)" : sys->texture, "Particle",
                              sys->blend == 1 ? "Additive" : "Alpha blend", "Test, no write", "No cull", (int)(verts.size() / 3), (int)verts.size()})) {
                 context_->Draw((UINT)verts.size(), 0);
                 ++stats_.drawCalls;

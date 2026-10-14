@@ -38,6 +38,7 @@ namespace PrismEngine.Interop
                 m->CompileProject = &CompileProject;
                 m->TestCommand = &TestCommand;
                 m->Call = &Call;
+                m->FrameUpdate = &FrameUpdate;
                 return 1;
             }
             catch (Exception)
@@ -92,6 +93,13 @@ namespace PrismEngine.Interop
         static void UnloadScripts()
         {
             try { ScriptHost.Unload(); }
+            catch (Exception e) { Report(e); }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static void FrameUpdate(int phase, float dt)
+        {
+            try { Lifecycle.FrameUpdate(phase, dt); }
             catch (Exception e) { Report(e); }
         }
 

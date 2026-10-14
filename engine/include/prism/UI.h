@@ -139,6 +139,11 @@ public:
     // Lays out every canvas for a `width` x `height` target and produces draw data.
     void Build(Scene& scene, int width, int height, UIDrawData& out);
 
+    // Builds so far, and the target size of the last one (the engine skips its own layout pass when a view was
+    // already built at the screen size since the previous tick).
+    uint64_t BuildCount() const { return buildCount_; }
+    bool LastBuildMatches(Scene& scene, int width, int height) const { return scene_ == &scene && builtW_ == width && builtH_ == height; }
+
     // Pointer interaction against the layout from the last Build (play mode).
     void Update(Scene& scene, Vec2 mouse, bool mouseDown, bool enabled);
     void Reset();
@@ -191,6 +196,8 @@ private:
     bool pointerOver_ = false;
     bool prevDown_ = false;
     Scene* scene_ = nullptr;
+    uint64_t buildCount_ = 0;
+    int builtW_ = 0, builtH_ = 0;
     UIDocumentSystem documents_;   // UI Toolkit documents, drawn after the canvases
 };
 

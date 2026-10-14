@@ -652,11 +652,7 @@ void Engine::Tick(float realDt) {
     time += dt;
 
     // Debug lines live for their requested duration (zero = one frame).
-    for (auto it = debugLines_.begin(); it != debugLines_.end();) {
-        it->remaining -= realDt;
-        if (it->remaining <= 0) it = debugLines_.erase(it);
-        else ++it;
-    }
+    std::erase_if(debugLines_, [&](DebugLine& l) { return (l.remaining -= realDt) <= 0; });
 
     if (scripts_.Ready()) {
         scripts_.FlushPending(scene_);
@@ -665,7 +661,11 @@ void Engine::Tick(float realDt) {
     // UI input: layout for the current screen size, then pointer interaction.
     {
         PRISM_PROFILE("UI.Input");
-        ui_.Build(scene_, screenWidth, screenHeight, uiScratch_);
+        // The views drawn since the last tick already laid the UI out at this size (and nothing ran in between):
+        // input uses that layout instead of building it again.
+        if (ui_.BuildCount() == uiBuildsAtTick_ || !ui_.LastBuildMatches(scene_, screenWidth, screenHeight))
+            ui_.Build(scene_, screenWidth, screenHeight, uiScratch_);
+        uiBuildsAtTick_ = ui_.BuildCount();
         Vec2 m = Input::MousePosition();
         float is = std::max(inputScale, 1e-3f);
         ui_.Update(scene_, {(m.x - inputOrigin.x) / is, (m.y - inputOrigin.y) / is}, Input::MouseDown(0), inputEnabled);
@@ -693,12 +693,12 @@ void Engine::Tick(float realDt) {
     if (steps == 8) fixedAccumulator_ = 0;
     if (scripts_.Ready()) {
         PRISM_PROFILE("Scripts.Update");
-        scripts_.Call(Json::object({{"cmd", "inputUpdate"}}));   // input actions: events fire before Update
+        scripts_.FrameUpdate(0, dt);   // input actions: events fire before Update
         scripts_.Update(scene_);
     }
     if (scripts_.Ready()) {
         PRISM_PROFILE("Playables");
-        scripts_.Call(Json::object({{"cmd", "playablesUpdate"}, {"dt", dt}}));
+        scripts_.FrameUpdate(1, dt);
     }
     {
         PRISM_PROFILE("Navigation");

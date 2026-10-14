@@ -244,6 +244,9 @@ struct AudioSystem::Impl {
     // Decoded PCM shared between voices playing the same clip.
     struct Pcm { std::vector<float> samples; ma_uint32 channels = 0, sampleRate = 0; ma_uint64 frames = 0; };
     std::unordered_map<std::string, std::shared_ptr<Pcm>> pcmCache;
+    // Import settings per clip path (read from the .meta once; dropped when the asset database changes).
+    std::unordered_map<std::string, AudioImportSettings> importCache;
+    uint64_t importVersion = ~0ull;
     std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> fileCache;
 
     struct Voice {
@@ -407,6 +410,8 @@ struct AudioSystem::Impl {
         auto pcm = std::make_shared<Pcm>();
         pcm->channels = dec.outputChannels;
         pcm->sampleRate = dec.outputSampleRate;
+        ma_uint64 length = 0;
+        if (ma_decoder_get_length_in_pcm_frames(&dec, &length) == MA_SUCCESS && length > 0) pcm->samples.reserve((size_t)(length * pcm->channels));
         std::vector<float> chunk(4096 * pcm->channels);
         for (;;) {
             ma_uint64 read = 0;
@@ -612,7 +617,13 @@ bool AudioSystem::Play(Scene& scene, ObjectId compId) {
     std::string rel = db.PathFromRef(src->clip);
     if (rel.empty()) { Log::Warn("AudioSource: clip not found"); return false; }
     fs::path file = db.AbsolutePath(rel);
-    AudioImportSettings import = db.GetAudioImportSettings(rel);
+    if (impl_->importVersion != db.Version()) {
+        impl_->importCache.clear();
+        impl_->importVersion = db.Version();
+    }
+    auto cached = impl_->importCache.find(rel);
+    if (cached == impl_->importCache.end()) cached = impl_->importCache.emplace(rel, db.GetAudioImportSettings(rel)).first;
+    AudioImportSettings import = cached->second;
 
     auto voice = std::make_unique<Impl::Voice>();
     ma_data_source* ds = nullptr;

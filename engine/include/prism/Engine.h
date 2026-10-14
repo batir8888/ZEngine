@@ -218,6 +218,7 @@ private:
     Physics2DWorld physics2D_;
     UISystem ui_;
     UIDrawData uiScratch_;
+    uint64_t uiBuildsAtTick_ = ~0ull;   // UISystem::BuildCount() after the previous tick's layout
     std::vector<PhysicsEvent> physicsEvents_;
     bool initialized_ = false;
     bool sceneDirty_ = false;
