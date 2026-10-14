@@ -272,6 +272,8 @@ private:
     void LoadShortcutProfile(const std::string& name);
     void SaveShortcutProfile();
     void SetBinding(const std::string& id, const KeyCombo& k);
+    void ShortcutCaptureTick();
+    void DeleteShortcutProfile();
     void DrawShortcutsWindow();
     void BuildAndRun();
     void ToggleSelectionVisibility();
@@ -488,6 +490,15 @@ private:
     void BuildProfilerUI(UITKForm& f);
     void BuildFrameDebuggerUI(UITKForm& f);
     void BuildBackgroundTasksUI(UITKForm& f);
+    void BuildBuildSettingsUI(UITKForm& f);
+    void BuildReferencesUI(UITKForm& f);
+    void BuildExportPackageUI(UITKForm& f);
+    void BuildImportPackageUI(UITKForm& f);
+    void BuildMemoryProfilerUI(UITKForm& f);
+    void BuildPackageManagerUI(UITKForm& f);
+    void BuildTestRunnerUI(UITKForm& f);
+    void BuildVersionControlUI(UITKForm& f);
+    void BuildShortcutsUI(UITKForm& f);
     ObjectField* SceneObjectField(UITKForm& f, const std::string& label, std::function<ObjectId()> get, std::function<void(ObjectId)> set);
     std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;
     void DrawUITKHierarchy();

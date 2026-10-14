@@ -282,6 +282,7 @@ bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
 void EditorApp::DrawBuildWindow() {
     ImGui::SetNextWindowSize(ImVec2(620, 560), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Build Settings", &showBuild_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Build Settings", [this](UITKForm& f) { BuildBuildSettingsUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     ProjectSettings& s = e.MutableSettings();
     AssetDatabase& db = AssetDatabase::Get();

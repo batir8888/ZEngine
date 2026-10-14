@@ -84,6 +84,12 @@ public:
     uitk::ColorField* ColorAt(const std::string& label, std::function<float*()> r, bool alpha, Changed changed = {});
     uitk::ProgressBar* Progress(std::function<float()> value01, std::function<std::string()> title);
 
+    // Virtualised list of count() rows: makeRow builds a recycled row, bindRow fills it for item i (visible rows are
+    // rebound every frame, so they follow the data). Handlers inside a row get its item with RowIndex(element).
+    uitk::ListView* List(std::function<int()> count, std::function<std::unique_ptr<uitk::VisualElement>()> makeRow,
+                         std::function<void(uitk::VisualElement*, int)> bindRow, const std::string& cls = "ed-list");
+    static int RowIndex(uitk::VisualElement* e);
+
     // Conditions evaluated every frame.
     void ShowIf(uitk::VisualElement* e, std::function<bool()> pred);
     void EnableIf(uitk::VisualElement* e, std::function<bool()> pred);

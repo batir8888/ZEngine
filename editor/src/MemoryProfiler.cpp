@@ -103,6 +103,7 @@ void EditorApp::CaptureMemorySnapshot() {
 void EditorApp::DrawMemoryProfiler() {
     ImGui::SetNextWindowSize(ImVec2(820, 520), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Memory Profiler", &showMemoryProfiler_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Memory Profiler", [this](UITKForm& f) { BuildMemoryProfilerUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     // Live numbers (refreshed twice a second).
     double t = ImGui::GetTime();
