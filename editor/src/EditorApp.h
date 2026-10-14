@@ -463,6 +463,11 @@ private:
     bool showUitkDebugger_ = false;
     std::unique_ptr<UIToolkitHost> uitkDebugger_;
     void DrawUIToolkitDebugger();
+    // Console on UI Toolkit (ConsoleUITK.cpp); the IMGUI console stays available as a fallback.
+    bool uitkConsoleEnabled_ = true;
+    std::unique_ptr<UIToolkitHost> uitkConsole_;
+    void DrawUITKConsole();
+    static bool ScriptLocationIn(const std::string& text, std::string& path, int& line);
     // UI Builder (UIBuilderWindow.cpp)
     bool showUIBuilder_ = false;
     std::unique_ptr<UIToolkitHost> uiBuilder_;

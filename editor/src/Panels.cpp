@@ -2176,8 +2176,15 @@ bool ContainsNoCase(const std::string& hay, const std::string& needleLower) {
 
 }  // namespace
 
+bool EditorApp::ScriptLocationIn(const std::string& text, std::string& path, int& line) { return FindScriptLocation(text, path, line); }
+
 void EditorApp::DrawConsole() {
     if (!ImGui::Begin("Console", &showConsole_)) { ImGui::End(); return; }
+    if (uitkConsoleEnabled_) {
+        DrawUITKConsole();
+        ImGui::End();
+        return;
+    }
     uint64_t v = Log::Version();
     if (v != logVersion_) {
         logCache_ = Log::Snapshot();
