@@ -113,6 +113,13 @@ const char* kCommon = R"(
 .unity-collection-view__item:hover { background-color: var(--row-hover); }
 .unity-collection-view__item--alternative-background { background-color: var(--row-alt); }
 .unity-collection-view__item--selected { background-color: var(--selection); }
+.unity-collection-view__item--selected:hover { background-color: var(--selection); }
+
+.unity-tree-view { flex-grow: 1; }
+.unity-tree-view__list { flex-grow: 1; }
+.unity-tree-view__item { flex-direction: row; align-items: center; }
+.unity-tree-view__item-toggle { width: 14px; height: 14px; flex-shrink: 0; color: var(--text); opacity: 0.75; }
+.unity-tree-view__item-content { flex-grow: 1; flex-shrink: 1; flex-direction: row; align-items: center; }
 
 .unity-base-popup-field__input {
     flex-direction: row; align-items: center; background-color: var(--button); border-width: 1px; border-color: var(--border);
