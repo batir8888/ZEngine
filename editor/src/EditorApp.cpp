@@ -502,6 +502,7 @@ void EditorApp::MainLoop() {
             DrawMenuPopups();
             UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
             UpdateScriptGizmos();
+            TrackSelectionHistory();
             if (!pendingFocusWindow_.empty()) { FocusWindow(pendingFocusWindow_); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
         } else {
@@ -855,6 +856,43 @@ void EditorApp::RunAutomation(int frame) {
             exitRequested_ = true;
             autoFrames_ = frameCounter_ + 1;
         }
+    }
+}
+
+// ------------------------------- selection history --------------------------
+// Selection is written in many places, so changes are found by comparing it with the last frame's.
+void EditorApp::TrackSelectionHistory() {
+    SelectionSnapshot now{selected_, extraSelection_, selectedAsset_};
+    if (now == selectionNow_) return;
+    if (!selectionNavigating_ && !selectionNow_.Empty()) {
+        selectionBack_.push_back(selectionNow_);
+        if (selectionBack_.size() > 50) selectionBack_.erase(selectionBack_.begin());
+        selectionForward_.clear();
+    }
+    selectionNavigating_ = false;
+    selectionNow_ = std::move(now);
+}
+
+// Goes back (or forward) to the nearest recorded selection that still exists (deleted objects are skipped).
+void EditorApp::SelectionStep(bool back) {
+    auto& from = back ? selectionBack_ : selectionForward_;
+    auto& to = back ? selectionForward_ : selectionBack_;
+    Scene& scene = Engine::Get().GetScene();
+    while (!from.empty()) {
+        SelectionSnapshot s = std::move(from.back());
+        from.pop_back();
+        if (s.object && !scene.Find(s.object)) s.object = 0;
+        std::erase_if(s.extra, [&](ObjectId id) { return !scene.Find(id); });
+        if (!s.asset.empty() && !AssetDatabase::Get().FindByPath(s.asset)) s.asset.clear();
+        if (s.object == 0 && !s.extra.empty()) { s.object = s.extra.back(); s.extra.pop_back(); }
+        if (s.Empty() || s == selectionNow_) continue;
+        if (!selectionNow_.Empty()) to.push_back(selectionNow_);
+        selected_ = s.object;
+        extraSelection_ = s.extra;
+        selectedAsset_ = s.asset;
+        selectionNow_ = s;
+        selectionNavigating_ = true;
+        return;
     }
 }
 
