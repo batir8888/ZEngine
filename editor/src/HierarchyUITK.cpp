@@ -20,6 +20,7 @@ const char* kHierarchyUss = R"USS(
 .hier-add { min-height: 19px; width: 26px; padding: 0; margin: 0; background-color: rgba(0, 0, 0, 0); border-width: 0; }
 .hier-add:hover { background-color: #464646; }
 .hier-tree { flex-grow: 1; }
+.hier-empty { position: absolute; left: 8px; right: 8px; top: 40px; -unity-text-align: upper-center; color: #7F7F7F; white-space: normal; }
 .hier-row { flex-direction: row; align-items: center; flex-grow: 1; }
 .hier-name { flex-grow: 1; flex-shrink: 1; padding: 0 0 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hier-row--inactive .hier-name { color: #7F7F7F; }
@@ -100,6 +101,11 @@ void EditorApp::DrawUITKHierarchy() {
         add->tooltip = "Create";
         ui::AddImmediate(root, [this] { DrawStageBar(true); })->name = "stagebar";
 
+        auto* empty = root->AddNew<Label>();
+        empty->name = "empty";
+        empty->AddClass("hier-empty");
+        empty->pickingMode = PickingMode::Ignore;
+        empty->SetStyle("display", "none");
         auto* tree = root->AddNew<TreeView>();
         tree->name = "tree";
         tree->AddClass("hier-tree");
@@ -268,6 +274,10 @@ void EditorApp::DrawUITKHierarchy() {
         g_h.structure = scene.StructureVersion();
         g_h.filter = hierarchyFilter_;
         tree->Rebuild();
+        auto* empty = root->Q<Label>("empty");
+        bool none = tree->children ? tree->children(0).empty() : false;
+        empty->SetText(hierarchyFilter_.empty() ? "The scene is empty. Use + to create objects." : "No objects match the search");
+        empty->SetStyle("display", none ? "" : "none");
     } else {
         tree->RefreshItems();
     }

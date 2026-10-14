@@ -52,6 +52,7 @@ public:
     // UI Toolkit Debugger support: the element outlined in its panel, and "pick an element" mode across panels.
     static uint32_t highlight;                                           // element handle (0: none)
     static bool pickMode;
+    static bool playMode;   // the editor is in Play mode: panel roots get the "play-mode" class (chrome tint)
     static std::function<void(uitk::Panel*, uitk::VisualElement*)> onPick;
 
 private:

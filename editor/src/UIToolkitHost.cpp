@@ -33,12 +33,18 @@ std::shared_ptr<uitk::StyleSheet> UIToolkitHost::EditorSheet() {
         css += ".unity-editor-panel .unity-button { min-height: 18px; }\n";
         css += ".unity-editor-panel .unity-text-input, .unity-editor-panel .unity-base-popup-field__input { min-height: 16px; }\n";
         css += ".unity-editor-panel .unity-toggle__checkmark { color: #D2D2D2; }\n";
+        // Play mode tints the editor's chrome (title bar, dock gaps and tab strips, status bar), like Unity's play mode tint.
+        css += ".play-mode.tb-root, .play-mode .tb-root { background-color: #1D2635; }\n";
+        css += ".play-mode.dock-root, .play-mode .dock-root { background-color: #1D2635; }\n";
+        css += ".play-mode .dock-bar { background-color: #26303F; }\n";
+        css += ".play-mode .sb { background-color: #1D2635; }\n";
         return uitk::StyleSheet::Parse(css, "builtin:editor.uss");
     }();
     return sheet;
 }
 
 uint32_t UIToolkitHost::highlight = 0;
+bool UIToolkitHost::playMode = false;
 bool UIToolkitHost::pickMode = false;
 std::function<void(uitk::Panel*, uitk::VisualElement*)> UIToolkitHost::onPick;
 
@@ -278,6 +284,7 @@ void UIToolkitHost::Draw(const char* id, Vec2 size) {
     uitk::Panel& p = *panel_;
     Vec2 logical{size.x / p.scale, size.y / p.scale};
     if (logical.x != p.Size().x || logical.y != p.Size().y) p.SetSize(logical.x, logical.y);
+    if (p.Root()->HasClass("play-mode") != playMode) p.Root()->EnableClass("play-mode", playMode);
     // The panel is one item: it owns mouse input inside its rectangle.
     gui::ItemState item = gui::Item(std::string(id) + "#" + std::to_string((uintptr_t)this), origin, size);
     bool active = item.active, hovered = item.hovered;
@@ -342,6 +349,8 @@ void UIToolkitHost::Draw(const char* id, Vec2 size) {
         }
         // A click outside the panel and its popups closes them (not the click that opened them).
         if (overlayFrames_ > 0 && !hovered && !active && (gui::IsMouseClicked(0) || gui::IsMouseClicked(1))) uitk::CloseMenus(p);
+        // Escape closes them too (the panel may not have the keyboard: menus of the title bar, popups of toolbars).
+        else if (overlayFrames_ > 0 && gui::IsKeyPressed(gui::KeyEscape, false)) uitk::CloseMenus(p);
         ++overlayFrames_;
     } else {
         overlayFrames_ = 0;
