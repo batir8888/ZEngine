@@ -4,6 +4,7 @@
 #include <regex>
 
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
@@ -128,7 +129,63 @@ std::string EditorApp::AssetDisplayName(const std::string& ref) const {
     return fs::path(p).stem().string();
 }
 
+std::vector<std::pair<std::string, std::string>> EditorApp::AssetPickerEntries(const std::string& t) {
+    std::vector<std::pair<std::string, std::string>> out;
+    auto& db = AssetDatabase::Get();
+    std::vector<std::string> builtins = t == "Mesh" ? AssetDatabase::BuiltinMeshes() : t == "Material" ? AssetDatabase::BuiltinMaterials()
+                                        : t == "Texture" ? AssetDatabase::BuiltinTextures() : std::vector<std::string>{};
+    for (auto& b : builtins) out.push_back({b + " (builtin)", "builtin:" + b});
+    AssetType want = WantedAssetType(t.c_str());
+    for (auto& rec : db.All()) {
+        std::string g = rec.guid.ToString(), base = fs::path(rec.path).stem().string();
+        if (rec.type == AssetType::Model && (want == AssetType::Mesh || want == AssetType::Material || want == AssetType::Animation)) {
+            auto m = db.LoadModel(g);
+            if (!m) continue;
+            if (want == AssetType::Mesh) {
+                for (size_t i = 0; i < m->meshes.size(); ++i)
+                    for (size_t j = 0; j < m->meshes[i].primitives.size(); ++j)
+                        out.push_back({base + "/" + m->meshes[i].name + (m->meshes[i].primitives.size() > 1 ? "." + std::to_string(j) : ""),
+                                       g + "#m" + std::to_string(i) + "." + std::to_string(j)});
+            } else if (want == AssetType::Material) {
+                for (size_t i = 0; i < m->materials.size(); ++i)
+                    if (m->materials[i]) out.push_back({base + "/" + m->materials[i]->name, g + "#mat" + std::to_string(i)});
+            } else {
+                for (size_t i = 0; i < m->clips.size(); ++i)
+                    if (m->clips[i]) out.push_back({base + "/" + m->clips[i]->name, g + "#anim" + std::to_string(i)});
+            }
+            continue;
+        }
+        if (rec.type == AssetType::Custom && (want == AssetType::Mesh || want == AssetType::Material || want == AssetType::Texture)) {
+            Json m = db.ImportManifest(g);
+            if (!m.is_object() || !m.contains("objects")) continue;
+            const char* kind = want == AssetType::Mesh ? "mesh" : want == AssetType::Material ? "material" : "texture";
+            for (auto& o : m["objects"])
+                if (o.value("kind", std::string()) == kind) out.push_back({base + "/" + o.value("id", std::string()), g + "#" + o.value("id", std::string())});
+            continue;
+        }
+        if (rec.type == want) out.push_back({base, g});
+    }
+    return out;
+}
+
 bool EditorApp::AssetPicker(const char* label, std::string& ref, const char* assetType) {
+    if (ui::Active()) {
+        // UI Toolkit: an object field listing the same entries as the popup below (sub-assets of models included).
+        std::string type = assetType;
+        Json value = ref.empty() ? Json() : Json(ref);
+        bool ch = ui::ObjectPicker(label, value, [this, type] {
+            std::vector<std::pair<std::string, Json>> out;
+            for (auto& [l, r] : AssetPickerEntries(type)) out.push_back({l, r});
+            return out;
+        }, [this](const Json& v) { return v.is_string() && !v.get<std::string>().empty() ? AssetDisplayName(v.get<std::string>()) : std::string(); },
+        [type](const Json& p) -> Json {
+            if (p.value("type", "") != "asset") return Json();
+            const AssetRecord* r = AssetDatabase::Get().FindByPath(p.value("path", ""));
+            return r && r->type == WantedAssetType(type.c_str()) ? Json(r->guid.ToString()) : Json();
+        });
+        if (ch) ref = value.is_string() ? value.get<std::string>() : std::string();
+        return ch;
+    }
     bool changed = false;
     BeginField(label);
     std::string display = AssetDisplayName(ref);
@@ -248,23 +305,8 @@ bool LayerMaskField(const char* id, int& mask) {
     if (mask == -1) preview = "Everything";
     else if (mask == 0) preview = "Nothing";
     else if (on == named) preview = "Mixed (all named)";
-    bool changed = false;
-    if (ImGui::BeginCombo(id, preview.c_str())) {
-        if (ImGui::Selectable("Nothing", mask == 0)) { mask = 0; changed = true; }
-        if (ImGui::Selectable("Everything", mask == -1)) { mask = -1; changed = true; }
-        ImGui::Separator();
-        for (int i = 0; i < 32; ++i) {
-            if (ps.layerNames[(size_t)i].empty()) continue;
-            bool bit = ((mask >> i) & 1) != 0;
-            std::string label = std::to_string(i) + ": " + ps.layerNames[(size_t)i];
-            if (ImGui::Checkbox(label.c_str(), &bit)) {
-                mask = bit ? (int)((unsigned)mask | (1u << i)) : (int)((unsigned)mask & ~(1u << i));
-                changed = true;
-            }
-        }
-        ImGui::EndCombo();
-    }
-    return changed;
+    std::vector<std::string> names(ps.layerNames.begin(), ps.layerNames.end());
+    return ui::MaskField(id, mask, names, preview);
 }
 
 // "Scripting" submenu: built-in and project script templates; the new file is selected and renamed in place.
@@ -812,21 +854,21 @@ float JsonFloat(const Json& j, size_t i, float def) {
 
 // Draws one serialized script value (recursively for lists and nested structs). Returns true when `out` changed.
 bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const Json& current, Json& out, Scene& scene) {
-    if (f.space > 0) ImGui::Dummy(ImVec2(0, f.space));
-    if (!f.header.empty()) { ImGui::Spacing(); ImGui::TextDisabled("%s", f.header.c_str()); }
+    if (f.space > 0) ui::Dummy(ImVec2(0, f.space));
+    if (!f.header.empty()) { ui::Spacing(); ui::TextDisabled("%s", f.header.c_str()); }
     bool changed = false;
     out = current;
 
     if (f.type == "list" && !f.element.empty()) {
         const ScriptFieldInfo& elem = f.element[0];
         Json items = current.is_array() ? current : Json::array();
-        ImGui::AlignTextToFramePadding();
-        bool open = ImGui::TreeNodeEx("##list", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_AllowOverlap, "%s", label.c_str());
-        if (!f.tooltip.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.tooltip.c_str());
-        ImGui::SameLine(kLabelWidth);
-        ImGui::SetNextItemWidth(90);
+        ui::AlignTextToFramePadding();
+        bool open = ui::TreeNodeEx("##list", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_AllowOverlap, "%s", label.c_str());
+        if (!f.tooltip.empty() && ui::IsItemHovered()) ui::SetTooltip("%s", f.tooltip.c_str());
+        ui::SameLine(kLabelWidth);
+        ui::SetNextItemWidth(90);
         int n = (int)items.size();
-        if (ImGui::InputInt("##size", &n, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue)) {
+        if (ui::InputInt("##size", &n, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue)) {
             n = std::clamp(n, 0, 100000);
             while ((int)items.size() > n) items.erase(items.size() - 1);
             while ((int)items.size() < n) items.push_back(items.empty() ? elem.value : items.back());   // new entries copy the last one
@@ -836,17 +878,17 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
             int removeAt = -1;
             for (int i = 0; i < (int)items.size(); ++i) {
                 ImGui::PushID(i);
-                if (ImGui::SmallButton("-")) removeAt = i;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove element");
-                ImGui::SameLine();
+                if (ui::SmallButton("-")) removeAt = i;
+                if (ui::IsItemHovered()) ui::SetTooltip("Remove element");
+                ui::SameLine();
                 Json v;
                 if (DrawScriptValue(elem, "Element " + std::to_string(i), items[i], v, scene)) { items[i] = v; changed = true; }
                 ImGui::PopID();
             }
             if (removeAt >= 0) { items.erase((size_t)removeAt); changed = true; }
-            if (ImGui::SmallButton("+")) { items.push_back(items.empty() ? elem.value : items.back()); changed = true; }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Add element");
-            ImGui::TreePop();
+            if (ui::SmallButton("+")) { items.push_back(items.empty() ? elem.value : items.back()); changed = true; }
+            if (ui::IsItemHovered()) ui::SetTooltip("Add element");
+            ui::TreePop();
         }
         if (changed) out = items;
         return changed;
@@ -855,8 +897,8 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
     if (f.type == "struct") {
         Json obj = current.is_object() ? current : f.value;
         if (!obj.is_object()) obj = Json::object();
-        bool open = ImGui::TreeNodeEx("##struct", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", label.c_str());
-        if (!f.tooltip.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.tooltip.c_str());
+        bool open = ui::TreeNodeEx("##struct", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", label.c_str());
+        if (!f.tooltip.empty() && ui::IsItemHovered()) ui::SetTooltip("%s", f.tooltip.c_str());
         if (open) {
             for (auto& c : f.fields) {
                 ImGui::PushID(c.name.c_str());
@@ -865,16 +907,16 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
                 if (DrawScriptValue(c, Pretty(c.name.c_str()), cur, v, scene)) { obj[c.name] = v; changed = true; }
                 ImGui::PopID();
             }
-            ImGui::TreePop();
+            ui::TreePop();
         }
         if (changed) out = obj;
         return changed;
     }
 
-    BeginField(label.c_str());
+    ui::BeginField(label.c_str());
     if (f.type == "int") {
         int v = current.is_number() ? current.get<int>() : 0;
-        bool c = f.hasRange ? ImGui::SliderInt("##v", &v, (int)f.rangeMin, (int)f.rangeMax) : ImGui::DragInt("##v", &v);
+        bool c = f.hasRange ? ui::SliderInt("##v", &v, (int)f.rangeMin, (int)f.rangeMax) : ui::DragInt("##v", &v);
         if (c) {
             if (f.hasMin) v = std::max(v, (int)std::ceil(f.minValue));
             out = v;
@@ -882,7 +924,7 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
         }
     } else if (f.type == "float") {
         float v = current.is_number() ? current.get<float>() : 0.0f;
-        bool c = f.hasRange ? ImGui::SliderFloat("##v", &v, f.rangeMin, f.rangeMax) : ImGui::DragFloat("##v", &v, 0.05f);
+        bool c = f.hasRange ? ui::SliderFloat("##v", &v, f.rangeMin, f.rangeMax) : ui::DragFloat("##v", &v, 0.05f);
         if (c) {
             if (f.hasMin) v = std::max(v, f.minValue);
             out = v;
@@ -890,35 +932,35 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
         }
     } else if (f.type == "bool") {
         bool v = current.is_boolean() && current.get<bool>();
-        if (ImGui::Checkbox("##v", &v)) { out = v; changed = true; }
+        if (ui::Checkbox("##v", &v)) { out = v; changed = true; }
     } else if (f.type == "string") {
         std::string v = current.is_string() ? current.get<std::string>() : "";
         if (f.lines > 0) {   // multi-line text goes below the label, full width
-            ImGui::NewLine();
-            ImGui::SetNextItemWidth(-FLT_MIN);
+            ui::NewLine();
+            ui::SetNextItemWidth(-FLT_MIN);
         }
-        if (InputString("##v", v, f.lines)) { out = v; changed = true; }
+        if (ui::InputString("##v", v, f.lines)) { out = v; changed = true; }
     } else if (f.type == "Vector2") {
         float v[2] = {JsonFloat(current, 0, 0), JsonFloat(current, 1, 0)};
-        if (ImGui::DragFloat2("##v", v, 0.05f)) { out = Json::array({v[0], v[1]}); changed = true; }
+        if (ui::DragFloat2("##v", v, 0.05f)) { out = Json::array({v[0], v[1]}); changed = true; }
     } else if (f.type == "Vector3") {
         float v[3] = {JsonFloat(current, 0, 0), JsonFloat(current, 1, 0), JsonFloat(current, 2, 0)};
-        if (ImGui::DragFloat3("##v", v, 0.05f)) { out = Json::array({v[0], v[1], v[2]}); changed = true; }
+        if (ui::DragFloat3("##v", v, 0.05f)) { out = Json::array({v[0], v[1], v[2]}); changed = true; }
     } else if (f.type == "Vector4") {
         float v[4] = {JsonFloat(current, 0, 0), JsonFloat(current, 1, 0), JsonFloat(current, 2, 0), JsonFloat(current, 3, 0)};
-        if (ImGui::DragFloat4("##v", v, 0.05f)) { out = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
+        if (ui::DragFloat4("##v", v, 0.05f)) { out = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
     } else if (f.type == "Color") {
         float v[4] = {JsonFloat(current, 0, 1), JsonFloat(current, 1, 1), JsonFloat(current, 2, 1), JsonFloat(current, 3, 1)};
-        if (ImGui::ColorEdit4("##v", v, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) {
+        if (ui::ColorEdit4("##v", v, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) {
             out = Json::array({v[0], v[1], v[2], v[3]});
             changed = true;
         }
     } else if (f.type == "enum") {
         std::string cur = current.is_string() ? current.get<std::string>() : "";
-        if (ImGui::BeginCombo("##v", cur.c_str())) {
+        if (ui::BeginCombo("##v", cur.c_str())) {
             for (auto& n : f.enumNames)
-                if (ImGui::Selectable(n.c_str(), n == cur)) { out = n; changed = true; }
-            ImGui::EndCombo();
+                if (ui::Selectable(n.c_str(), n == cur)) { out = n; changed = true; }
+            ui::EndCombo();
         }
     } else if (f.type == "asset") {
         // Project asset reference: a picker of assets of the field's type, or drop one from the Project panel.
@@ -928,51 +970,51 @@ bool DrawScriptValue(const ScriptFieldInfo& f, const std::string& label, const J
         std::string path = db.PathFromRef(ref);
         std::string display = ref.empty() ? "None" : path.empty() ? "(missing)" : fs::path(path).stem().string();
         display += " (" + f.assetType + ")";
-        if (ImGui::BeginCombo("##v", display.c_str())) {
-            if (ImGui::Selectable("None", ref.empty())) { out = Json::object({{"$asset", ""}}); changed = true; }
+        if (ui::BeginCombo("##v", display.c_str())) {
+            if (ui::Selectable("None", ref.empty())) { out = Json::object({{"$asset", ""}}); changed = true; }
             for (auto& rec : db.All()) {
                 if (rec.type != want || rec.isFolder) continue;
                 std::string g = rec.guid.ToString();
-                if (ImGui::Selectable((fs::path(rec.path).stem().string() + "##" + g).c_str(), g == ref)) {
+                if (ui::Selectable((fs::path(rec.path).stem().string() + "##" + g).c_str(), g == ref)) {
                     out = Json::object({{"$asset", g}});
                     changed = true;
                 }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rec.path.c_str());
+                if (ui::IsItemHovered()) ui::SetTooltip("%s", rec.path.c_str());
             }
-            ImGui::EndCombo();
+            ui::EndCombo();
         }
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_ASSET")) {
+        if (ui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* pl = ui::AcceptDragDropPayload("PRISM_ASSET")) {
                 const AssetRecord* r = db.FindByPath(std::string((const char*)pl->Data, pl->DataSize - 1));
                 if (r && r->type == want) { out = Json::object({{"$asset", r->guid.ToString()}}); changed = true; }
             }
-            ImGui::EndDragDropTarget();
+            ui::EndDragDropTarget();
         }
     } else if (f.type == "ref") {
         ObjectId id = current.is_object() ? current.value("$ref", 0u) : 0u;
         GameObject* target = id ? scene.Find(id) : nullptr;
         std::string display = target ? target->name : "None";
         if (!f.refType.empty() && f.refType != "GameObject") display += " (" + f.refType + ")";
-        if (ImGui::BeginCombo("##v", display.c_str())) {
-            if (ImGui::Selectable("None", id == 0)) { out = Json::object({{"$ref", 0}}); changed = true; }
+        if (ui::BeginCombo("##v", display.c_str())) {
+            if (ui::Selectable("None", id == 0)) { out = Json::object({{"$ref", 0}}); changed = true; }
             for (GameObject* go : scene.Objects())
-                if (ImGui::Selectable((go->name + "##" + std::to_string(go->id)).c_str(), go->id == id)) {
+                if (ui::Selectable((go->name + "##" + std::to_string(go->id)).c_str(), go->id == id)) {
                     out = Json::object({{"$ref", go->id}});
                     changed = true;
                 }
-            ImGui::EndCombo();
+            ui::EndCombo();
         }
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_GO")) {
+        if (ui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* pl = ui::AcceptDragDropPayload("PRISM_GO")) {
                 out = Json::object({{"$ref", *(const ObjectId*)pl->Data}});
                 changed = true;
             }
-            ImGui::EndDragDropTarget();
+            ui::EndDragDropTarget();
         }
     } else {
-        ImGui::TextDisabled("(unsupported)");
+        ui::TextDisabled("(unsupported)");
     }
-    if (!f.tooltip.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f.tooltip.c_str());
+    if (!f.tooltip.empty() && ui::IsItemHovered()) ui::SetTooltip("%s", f.tooltip.c_str());
     return changed;
 }
 
@@ -1006,33 +1048,33 @@ void EditorApp::DrawAssemblyDefinitionInspector(const std::string& path) {
     };
 
     if (isRef) {
-        ImGui::TextWrapped("Scripts in this folder are compiled into the referenced assembly.");
+        ui::TextWrapped("Scripts in this folder are compiled into the referenced assembly.");
         std::string cur = j.value("reference", std::string());
-        BeginField("Assembly");
-        if (ImGui::BeginCombo("##ref", cur.empty() ? "(none)" : cur.c_str())) {
+        ui::BeginField("Assembly");
+        if (ui::BeginCombo("##ref", cur.empty() ? "(none)" : cur.c_str())) {
             for (auto& n : names)
-                if (ImGui::Selectable(n.c_str(), n == cur)) j["reference"] = n;
-            ImGui::EndCombo();
+                if (ui::Selectable(n.c_str(), n == cur)) j["reference"] = n;
+            ui::EndCombo();
         }
     } else {
         std::string name = j.value("name", std::string());
-        BeginField("Name");
-        if (InputString("##name", name, 0)) j["name"] = name;
+        ui::BeginField("Name");
+        if (ui::InputString("##name", name, 0)) j["name"] = name;
         bool autoRef = j.value("autoReferenced", true), unsafeCode = j.value("allowUnsafeCode", false);
         std::vector<std::string> inc = strList("includePlatforms");
         bool editorOnly = inc.size() == 1 && inc[0] == "Editor";
-        BeginField("Auto Referenced");
-        if (ImGui::Checkbox("##auto", &autoRef)) j["autoReferenced"] = autoRef;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Assembly-CSharp references this assembly automatically.");
-        BeginField("Allow 'unsafe' Code");
-        if (ImGui::Checkbox("##unsafe", &unsafeCode)) j["allowUnsafeCode"] = unsafeCode;
-        BeginField("Editor Only");
-        if (ImGui::Checkbox("##editoronly", &editorOnly)) j["includePlatforms"] = editorOnly ? Json::array({"Editor"}) : Json::array();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compiled in the editor only; left out of player builds.");
+        ui::BeginField("Auto Referenced");
+        if (ui::Checkbox("##auto", &autoRef)) j["autoReferenced"] = autoRef;
+        if (ui::IsItemHovered()) ui::SetTooltip("Assembly-CSharp references this assembly automatically.");
+        ui::BeginField("Allow 'unsafe' Code");
+        if (ui::Checkbox("##unsafe", &unsafeCode)) j["allowUnsafeCode"] = unsafeCode;
+        ui::BeginField("Editor Only");
+        if (ui::Checkbox("##editoronly", &editorOnly)) j["includePlatforms"] = editorOnly ? Json::array({"Editor"}) : Json::array();
+        if (ui::IsItemHovered()) ui::SetTooltip("Compiled in the editor only; left out of player builds.");
         std::string constraints;
         for (auto& c : strList("defineConstraints")) constraints += (constraints.empty() ? "" : ";") + c;
-        BeginField("Define Constraints");
-        if (InputString("##constraints", constraints, 0)) {
+        ui::BeginField("Define Constraints");
+        if (ui::InputString("##constraints", constraints, 0)) {
             Json arr = Json::array();
             std::stringstream ss(constraints);
             for (std::string part; std::getline(ss, part, ';');) {
@@ -1042,38 +1084,38 @@ void EditorApp::DrawAssemblyDefinitionInspector(const std::string& path) {
             }
             j["defineConstraints"] = arr;
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Compiled only when every symbol is defined, e.g. FEATURE_X;!DEMO");
-        ImGui::SeparatorText("Assembly References");
+        if (ui::IsItemHovered()) ui::SetTooltip("Compiled only when every symbol is defined, e.g. FEATURE_X;!DEMO");
+        ui::SeparatorText("Assembly References");
         std::vector<std::string> refs = strList("references");
-        if (names.empty()) ImGui::TextDisabled("No other assembly definitions in the project.");
+        if (names.empty()) ui::TextDisabled("No other assembly definitions in the project.");
         for (auto& n : names) {
             bool on = std::find(refs.begin(), refs.end(), n) != refs.end();
-            if (ImGui::Checkbox(n.c_str(), &on)) {
+            if (ui::Checkbox(n.c_str(), &on)) {
                 if (on) refs.push_back(n);
                 else refs.erase(std::remove(refs.begin(), refs.end(), n), refs.end());
                 j["references"] = refs;
             }
         }
     }
-    ImGui::Spacing();
-    ImGui::BeginDisabled(j == asmdefApplied_);
-    if (ImGui::Button("Revert")) j = asmdefApplied_;
-    ImGui::SameLine();
-    if (ImGui::Button("Apply")) {
+    ui::Spacing();
+    ui::BeginDisabled(j == asmdefApplied_);
+    if (ui::Button("Revert")) j = asmdefApplied_;
+    ui::SameLine();
+    if (ui::Button("Apply")) {
         if (WriteTextFile(db.AbsolutePath(path), j.dump(4) + "\n")) {
             asmdefApplied_ = j;
             SetStatus("Saved " + path + "; scripts will be recompiled");
         }
     }
-    ImGui::EndDisabled();
+    ui::EndDisabled();
 }
 
 void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
     Engine& e = Engine::Get();
     ScriptSystem& scripts = e.Scripts();
     if (!scripts.HasType(sc.scriptType)) {
-        ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Script class '%s' was not found.", sc.scriptType.c_str());
-        ImGui::TextDisabled("Fix compile errors or restore the class.");
+        ui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Script class '%s' was not found.", sc.scriptType.c_str());
+        ui::TextDisabled("Fix compile errors or restore the class.");
         return;
     }
     if (HasManagedInspector(sc.scriptType)) {   // [CustomEditor] or property drawers
@@ -1081,7 +1123,7 @@ void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
         return;
     }
     const auto& fields = scripts.Describe(sc.scriptType);
-    if (fields.empty()) ImGui::TextDisabled("No serialized fields.");
+    if (fields.empty()) ui::TextDisabled("No serialized fields.");
 
     // While playing, show the live values; edits are applied to the running instance (and reverted on Stop).
     bool live = sc.managedHandle != 0;
@@ -1113,23 +1155,23 @@ void EditorApp::DrawComponentExtras(GameObject& go, Component& c) {
     if (auto* ns = dynamic_cast<NavMeshSurface*>(&c)) DrawNavSurfaceInspector(*ns);
     if (auto* tmc = dynamic_cast<Tilemap*>(&c)) DrawTilemapInspector(*tmc);
     if (auto* tr = dynamic_cast<Terrain*>(&c)) {
-        ImGui::Spacing();
-        ImGui::Checkbox("Sculpt in Scene view", &terrainSculpt_);
+        ui::Spacing();
+        ui::Checkbox("Sculpt in Scene view", &terrainSculpt_);
         if (terrainSculpt_) {
             const char* modes[] = {"Raise / Lower (Shift)", "Smooth", "Flatten"};
-            ImGui::Combo("Brush", &terrainMode_, modes, 3);
-            ImGui::SliderFloat("Radius", &terrainRadius_, 1.0f, 40.0f);
-            ImGui::SliderFloat("Strength", &terrainStrength_, 0.5f, 30.0f);
+            ui::Combo("Brush", &terrainMode_, modes, 3);
+            ui::SliderFloat("Radius", &terrainRadius_, 1.0f, 40.0f);
+            ui::SliderFloat("Strength", &terrainStrength_, 0.5f, 30.0f);
         }
-        if (ImGui::Button("Flatten All")) {
+        if (ui::Button("Flatten All")) {
             tr->EnsureData();
             std::fill(tr->data.begin(), tr->data.end(), (uint16_t)0);
             tr->meshDirty = true;
             ++tr->revision;
             MarkChanged("Flatten Terrain");
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Hills")) {
+        ui::SameLine();
+        if (ui::Button("Hills")) {
             tr->EnsureData();
             int n = tr->resolution;
             for (int j = 0; j < n; ++j)
@@ -1145,14 +1187,14 @@ void EditorApp::DrawComponentExtras(GameObject& go, Component& c) {
         }
     }
     if (auto* ps = dynamic_cast<ParticleSystem*>(&c)) {
-        ImGui::Spacing();
-        if (ImGui::Button("Play")) ps->Play();
-        ImGui::SameLine();
-        if (ImGui::Button("Stop")) ps->Stop(false);
-        ImGui::SameLine();
-        if (ImGui::Button("Restart")) { ps->Stop(true); ps->Play(); }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%zu particles", ps->particles.size());
+        ui::Spacing();
+        if (ui::Button("Play")) ps->Play();
+        ui::SameLine();
+        if (ui::Button("Stop")) ps->Stop(false);
+        ui::SameLine();
+        if (ui::Button("Restart")) { ps->Stop(true); ps->Play(); }
+        ui::SameLine();
+        ui::TextDisabled("%zu particles", ps->particles.size());
     }
 }
 
@@ -1376,22 +1418,22 @@ void EditorApp::DrawGameObjectInspector(GameObject& go) {
 void EditorApp::DrawAssetInspector() {
     auto& db = AssetDatabase::Get();
     const AssetRecord* rec = db.FindByPath(selectedAsset_);
-    if (!rec) { ImGui::TextDisabled("Nothing selected"); return; }
-    ImGui::TextUnformatted(fs::path(rec->path).filename().string().c_str());
-    ImGui::TextDisabled("%s — %s", AssetTypeName(rec->type), rec->path.c_str());
-    ImGui::TextDisabled("GUID %s", rec->guid.ToString().c_str());
+    if (!rec) { ui::TextDisabled("Nothing selected"); return; }
+    ui::TextUnformatted(fs::path(rec->path).filename().string().c_str());
+    ui::TextDisabled("%s — %s", AssetTypeName(rec->type), rec->path.c_str());
+    ui::TextDisabled("GUID %s", rec->guid.ToString().c_str());
     DrawVcsAssetInfo(rec->path);
-    ImGui::Separator();
+    ui::Separator();
 
     std::string ref = rec->guid.ToString();
     if (rec->type == AssetType::Tile) { DrawTileAssetInspector(ref); return; }
     if (rec->type == AssetType::VisualTreeAsset) {
-        if (ImGui::Button("Open in UI Builder")) OpenUIBuilder(rec->path);
-        ImGui::Spacing();
+        if (ui::Button("Open in UI Builder")) OpenUIBuilder(rec->path);
+        ui::Spacing();
     }
     if (rec->type == AssetType::TilePalette) {
-        if (auto p = TileLibrary::LoadPalette(ref)) ImGui::Text("%zu tiles", p->cells.size());
-        if (ImGui::Button("Open in Tile Palette")) { tiles_.palette = ref; showTilePalette_ = true; }
+        if (auto p = TileLibrary::LoadPalette(ref)) ui::Text("%zu tiles", p->cells.size());
+        if (ui::Button("Open in Tile Palette")) { tiles_.palette = ref; showTilePalette_ = true; }
         return;
     }
     switch (rec->type) {
@@ -1405,32 +1447,32 @@ void EditorApp::DrawAssetInspector() {
                 if (changed) db.SaveMaterial(ref, m);
                 break;
             }
-            BeginField("Color");
-            if (ImGui::ColorEdit4("##color", &m.color.r, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) changed = true;
+            ui::BeginField("Color");
+            if (ui::ColorEdit4("##color", &m.color.r, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) changed = true;
             changed |= AssetPicker("Albedo Map", m.albedoMap, "Texture");
             changed |= AssetPicker("Normal Map", m.normalMap, "Texture");
             if (!m.normalMap.empty()) {
-                BeginField("Normal Scale");
-                if (ImGui::SliderFloat("##nscale", &m.normalScale, 0.0f, 3.0f)) changed = true;
+                ui::BeginField("Normal Scale");
+                if (ui::SliderFloat("##nscale", &m.normalScale, 0.0f, 3.0f)) changed = true;
             }
-            BeginField("Emission");
-            if (ImGui::ColorEdit3("##em", &m.emission.r, ImGuiColorEditFlags_NoInputs)) changed = true;
-            BeginField("Specular");
-            if (ImGui::SliderFloat("##spec", &m.specular, 0, 2)) changed = true;
-            BeginField("Shininess");
-            if (ImGui::SliderFloat("##shin", &m.shininess, 1, 256, "%.0f", ImGuiSliderFlags_Logarithmic)) changed = true;
-            BeginField("Tiling");
-            if (ImGui::DragFloat2("##tile", &m.tiling.x, 0.05f)) changed = true;
-            BeginField("Double Sided");
-            if (ImGui::Checkbox("##ds", &m.doubleSided)) changed = true;
-            BeginField("Blend Mode");
+            ui::BeginField("Emission");
+            if (ui::ColorEdit3("##em", &m.emission.r, ImGuiColorEditFlags_NoInputs)) changed = true;
+            ui::BeginField("Specular");
+            if (ui::SliderFloat("##spec", &m.specular, 0, 2)) changed = true;
+            ui::BeginField("Shininess");
+            if (ui::SliderFloat("##shin", &m.shininess, 1, 256, "%.0f", ImGuiSliderFlags_Logarithmic)) changed = true;
+            ui::BeginField("Tiling");
+            if (ui::DragFloat2("##tile", &m.tiling.x, 0.05f)) changed = true;
+            ui::BeginField("Double Sided");
+            if (ui::Checkbox("##ds", &m.doubleSided)) changed = true;
+            ui::BeginField("Blend Mode");
             {
                 const char* modes[] = {"Opaque", "Cutout", "Transparent"};
-                if (ImGui::Combo("##blend", &m.blendMode, modes, 3)) changed = true;
+                if (ui::Combo("##blend", &m.blendMode, modes, 3)) changed = true;
             }
             if (m.blendMode == 1) {
-                BeginField("Alpha Cutoff");
-                if (ImGui::SliderFloat("##cutoff", &m.cutoff, 0.0f, 1.0f)) changed = true;
+                ui::BeginField("Alpha Cutoff");
+                if (ui::SliderFloat("##cutoff", &m.cutoff, 0.0f, 1.0f)) changed = true;
             }
             if (changed) db.SaveMaterial(ref, m);
             break;
@@ -1442,52 +1484,52 @@ void EditorApp::DrawAssetInspector() {
                 texSettings_ = texSettingsApplied_ = db.GetTextureImportSettings(rec->path);
             }
             TextureImportSettings& s = texSettings_;
-            ImGui::SeparatorText("Import Settings");
-            BeginField("Texture Type");
+            ui::SeparatorText("Import Settings");
+            ui::BeginField("Texture Type");
             {
                 const char* types[] = {"Default", "Normal Map", "Sprite (2D and UI)"};
                 int t = s.type;
-                if (ImGui::Combo("##ttype", &t, types, 3) && t != s.type) {
+                if (ui::Combo("##ttype", &t, types, 3) && t != s.type) {
                     s.type = t;
                     if (t == TextureImportSettings::Sprite) { s.mipmaps = false; s.wrap = 1; s.filter = 1; }   // usual sprite defaults
                     if (t == TextureImportSettings::NormalMap) s.srgb = false;
                 }
             }
             if (s.type != TextureImportSettings::NormalMap) {
-                BeginField("sRGB (Color)");
-                ImGui::Checkbox("##srgb", &s.srgb);
+                ui::BeginField("sRGB (Color)");
+                ui::Checkbox("##srgb", &s.srgb);
             }
-            BeginField("Generate Mip Maps");
-            ImGui::Checkbox("##mips", &s.mipmaps);
-            BeginField("Wrap Mode");
+            ui::BeginField("Generate Mip Maps");
+            ui::Checkbox("##mips", &s.mipmaps);
+            ui::BeginField("Wrap Mode");
             {
                 const char* wraps[] = {"Repeat", "Clamp", "Mirror"};
-                ImGui::Combo("##wrap", &s.wrap, wraps, 3);
+                ui::Combo("##wrap", &s.wrap, wraps, 3);
             }
-            BeginField("Filter Mode");
+            ui::BeginField("Filter Mode");
             {
                 const char* filters[] = {"Point (no filter)", "Bilinear", "Trilinear"};
-                ImGui::Combo("##filter", &s.filter, filters, 3);
+                ui::Combo("##filter", &s.filter, filters, 3);
             }
             if (s.filter == 2) {
-                BeginField("Aniso Level");
-                ImGui::SliderInt("##aniso", &s.aniso, 1, 16);
+                ui::BeginField("Aniso Level");
+                ui::SliderInt("##aniso", &s.aniso, 1, 16);
             }
-            BeginField("Max Size");
+            ui::BeginField("Max Size");
             {
                 static const int sizes[] = {32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384};
                 std::string cur = std::to_string(s.maxSize);
-                if (ImGui::BeginCombo("##maxsize", cur.c_str())) {
+                if (ui::BeginCombo("##maxsize", cur.c_str())) {
                     for (int v : sizes)
-                        if (ImGui::Selectable(std::to_string(v).c_str(), v == s.maxSize)) s.maxSize = v;
-                    ImGui::EndCombo();
+                        if (ui::Selectable(std::to_string(v).c_str(), v == s.maxSize)) s.maxSize = v;
+                    ui::EndCombo();
                 }
             }
             bool dirty = !(s == texSettingsApplied_);
-            ImGui::BeginDisabled(!dirty);
-            if (ImGui::Button("Revert")) s = texSettingsApplied_;
-            ImGui::SameLine();
-            if (ImGui::Button("Apply")) {
+            ui::BeginDisabled(!dirty);
+            if (ui::Button("Revert")) s = texSettingsApplied_;
+            ui::SameLine();
+            if (ui::Button("Apply")) {
                 if (db.SetTextureImportSettings(rec->path, s)) {
                     texSettingsApplied_ = s;
                     SetStatus("Reimported " + rec->path);
@@ -1495,24 +1537,24 @@ void EditorApp::DrawAssetInspector() {
                     SetStatus("Could not write import settings for " + rec->path);
                 }
             }
-            ImGui::EndDisabled();
-            ImGui::Spacing();
+            ui::EndDisabled();
+            ui::Spacing();
 
             if (auto tex = db.LoadTexture(ref)) {
                 if (tex->sourceWidth && (tex->sourceWidth != tex->width || tex->sourceHeight != tex->height))
-                    ImGui::Text("%d x %d (source %d x %d)", tex->width, tex->height, tex->sourceWidth, tex->sourceHeight);
+                    ui::Text("%d x %d (source %d x %d)", tex->width, tex->height, tex->sourceWidth, tex->sourceHeight);
                 else
-                    ImGui::Text("%d x %d", tex->width, tex->height);
+                    ui::Text("%d x %d", tex->width, tex->height);
                 if (auto* srv = renderer_.TextureView(*tex)) {
-                    float w = std::min(ImGui::GetContentRegionAvail().x, 256.0f);
+                    float w = std::min(ui::GetContentRegionAvail().x, 256.0f);
                     float h = w * (float)tex->height / (float)std::max(tex->width, 1);
-                    ImGui::Image((ImTextureID)(intptr_t)srv, ImVec2(w, h));
+                    ui::Image((ImTextureID)(intptr_t)srv, ImVec2(w, h));
                 }
             }
             break;
         }
         case AssetType::Script:
-            if (ImGui::Button("Open in editor")) OpenScript(db.AbsolutePath(rec->path));
+            if (ui::Button("Open in editor")) OpenScript(db.AbsolutePath(rec->path));
             break;
         case AssetType::AssemblyDefinition:
             DrawAssemblyDefinitionInspector(rec->path);
@@ -1527,20 +1569,20 @@ void EditorApp::DrawAssetInspector() {
             DrawAudioClipInspector(rec->path);
             break;
         case AssetType::Scene:
-            if (ImGui::Button("Open Scene")) RequestOpenScene(rec->path);
+            if (ui::Button("Open Scene")) RequestOpenScene(rec->path);
             break;
         case AssetType::Animation: {
             if (auto clip = db.LoadAnimationClip(ref)) {
-                ImGui::Text("%zu animated propert%s, %.2f s, %s", clip->bindings.size(), clip->bindings.size() == 1 ? "y" : "ies",
+                ui::Text("%zu animated propert%s, %.2f s, %s", clip->bindings.size(), clip->bindings.size() == 1 ? "y" : "ies",
                             clip->length, clip->loop ? "looping" : "once");
-                if (ImGui::Button("Open in Animation window")) OpenClipInEditor(rec->path);
+                if (ui::Button("Open in Animation window")) OpenClipInEditor(rec->path);
             }
             break;
         }
         case AssetType::Controller: {
             if (auto c = db.LoadAnimatorController(ref)) {
-                ImGui::Text("%zu states, %zu transitions, %zu parameters", c->states.size(), c->transitions.size(), c->params.size());
-                if (ImGui::Button("Open in Animator window")) OpenControllerInEditor(rec->path);
+                ui::Text("%zu states, %zu transitions, %zu parameters", c->states.size(), c->transitions.size(), c->params.size());
+                if (ui::Button("Open in Animator window")) OpenControllerInEditor(rec->path);
             }
             break;
         }
@@ -1550,29 +1592,29 @@ void EditorApp::DrawAssetInspector() {
         }
         case AssetType::Custom: {
             Json m = db.ImportManifest(ref);
-            ImGui::SeparatorText("Imported Objects");
-            if (!m.is_object()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Not imported (see Console).");
+            ui::SeparatorText("Imported Objects");
+            if (!m.is_object()) ui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Not imported (see Console).");
             else {
                 for (auto& o : m.value("objects", Json::array())) {
                     std::string id = o.value("id", std::string());
-                    ImGui::BulletText("%s  (%s)%s", id.c_str(), o.value("kind", std::string()).c_str(), id == m.value("main", std::string()) ? "  main" : "");
+                    ui::BulletText("%s  (%s)%s", id.c_str(), o.value("kind", std::string()).c_str(), id == m.value("main", std::string()) ? "  main" : "");
                 }
                 if (m.contains("deps") && !m["deps"].empty()) {
-                    ImGui::SeparatorText("Depends On");
-                    for (auto& d : m["deps"]) ImGui::BulletText("%s", d.value("path", std::string()).c_str());
+                    ui::SeparatorText("Depends On");
+                    for (auto& d : m["deps"]) ui::BulletText("%s", d.value("path", std::string()).c_str());
                 }
             }
             std::string ext = Narrow(fs::path(Widen(rec->path)).extension().wstring());
             for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
             auto imp = db.CustomImporters().find(ext);
-            if (imp != db.CustomImporters().end()) ImGui::TextDisabled("Importer version %d", imp->second);
-            if (ImGui::Button("Reimport")) db.ReimportCustom(rec->path);
-            ImGui::SameLine();
-            if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
+            if (imp != db.CustomImporters().end()) ui::TextDisabled("Importer version %d", imp->second);
+            if (ui::Button("Reimport")) db.ReimportCustom(rec->path);
+            ui::SameLine();
+            if (ui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
             break;
         }
         case AssetType::Mesh:
-            if (auto m = db.LoadMesh(ref)) ImGui::Text("%zu vertices, %zu triangles", m->vertices.size(), m->indices.size() / 3);
+            if (auto m = db.LoadMesh(ref)) ui::Text("%zu vertices, %zu triangles", m->vertices.size(), m->indices.size() / 3);
             break;
         case AssetType::Shader:
         case AssetType::ComputeShader:
@@ -1580,18 +1622,18 @@ void EditorApp::DrawAssetInspector() {
             break;
         case AssetType::Prefab: {
             std::string base = PrefabSystem::BaseOf(ref);
-            if (!base.empty()) ImGui::Text("Variant of %s", PrefabSystem::AssetName(base).c_str());
+            if (!base.empty()) ui::Text("Variant of %s", PrefabSystem::AssetName(base).c_str());
             auto nested = PrefabSystem::NestedOf(ref);
             if (!nested.empty()) {
                 std::string list;
                 for (auto& n : nested) list += (list.empty() ? "" : ", ") + PrefabSystem::AssetName(n);
-                ImGui::TextWrapped("Nested prefabs: %s", list.c_str());
+                ui::TextWrapped("Nested prefabs: %s", list.c_str());
             }
-            if (ImGui::Button("Open Prefab")) OpenPrefabStage(rec->path);
-            ImGui::SameLine();
-            if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
-            ImGui::SameLine();
-            if (ImGui::Button("Create Variant")) {
+            if (ui::Button("Open Prefab")) OpenPrefabStage(rec->path);
+            ui::SameLine();
+            if (ui::Button("Instantiate")) InstantiatePrefabAsset(rec->path, nullptr);
+            ui::SameLine();
+            if (ui::Button("Create Variant")) {
                 std::string out;
                 if (PrefabSystem::CreateVariant(ref, out)) { selectedAsset_ = out; SetStatus("Created variant " + out); }
             }
@@ -1625,44 +1667,44 @@ void EditorApp::DrawModelImportInspector(const AssetRecord& rec, const std::stri
     ModelImportSettings& s = modelSettings_;
     auto model = db.LoadModel(ref);
     if (!model) {
-        ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "The model could not be imported (see Console).");
+        ui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "The model could not be imported (see Console).");
         return;
     }
     size_t tris = 0, verts = 0;
     for (auto& mesh : model->meshes)
         for (auto& p : mesh.primitives) if (p.mesh) { tris += p.mesh->indices.size() / 3; verts += p.mesh->vertices.size(); }
-    ImGui::Text("%zu nodes, %zu meshes, %zu vertices, %zu triangles", model->nodes.size(), model->meshes.size(), verts, tris);
-    ImGui::Text("%zu materials, %zu textures, %zu skins", model->materials.size(), model->textures.size(), model->skins.size());
+    ui::Text("%zu nodes, %zu meshes, %zu vertices, %zu triangles", model->nodes.size(), model->meshes.size(), verts, tris);
+    ui::Text("%zu materials, %zu textures, %zu skins", model->materials.size(), model->textures.size(), model->skins.size());
 
-    if (ImGui::BeginTabBar("##modeltabs")) {
-        if (ImGui::BeginTabItem("Model")) {
-            BeginField("Scale Factor");
-            ImGui::DragFloat("##mscale", &s.scale, 0.01f, 0.0001f, 10000.0f, "%.4g");
-            BeginField("Normals");
+    if (ui::BeginTabBar("##modeltabs")) {
+        if (ui::BeginTabItem("Model")) {
+            ui::BeginField("Scale Factor");
+            ui::DragFloat("##mscale", &s.scale, 0.01f, 0.0001f, 10000.0f, "%.4g");
+            ui::BeginField("Normals");
             const char* nrm[] = {"Import", "Calculate"};
-            ImGui::Combo("##mnormals", &s.normals, nrm, 2);
+            ui::Combo("##mnormals", &s.normals, nrm, 2);
             if (s.normals == 1) {
-                BeginField("Smoothing Angle");
-                ImGui::SliderFloat("##msmooth", &s.smoothingAngle, 0.0f, 180.0f, "%.0f deg");
+                ui::BeginField("Smoothing Angle");
+                ui::SliderFloat("##msmooth", &s.smoothingAngle, 0.0f, 180.0f, "%.0f deg");
             }
-            BeginField("Weld Vertices");
-            ImGui::Checkbox("##mweld", &s.weldVertices);
-            BeginField("Generate Colliders");
-            ImGui::Checkbox("##mcoll", &s.generateColliders);
-            ImGui::EndTabItem();
+            ui::BeginField("Weld Vertices");
+            ui::Checkbox("##mweld", &s.weldVertices);
+            ui::BeginField("Generate Colliders");
+            ui::Checkbox("##mcoll", &s.generateColliders);
+            ui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Rig")) {
-            BeginField("Animation Type");
+        if (ui::BeginTabItem("Rig")) {
+            ui::BeginField("Animation Type");
             const char* rigs[] = {"None", "Generic"};
-            ImGui::Combo("##mrig", &s.rig, rigs, 2);
-            if (s.rig == 0) ImGui::TextDisabled("Skinning is removed: skinned meshes import as rigid meshes.");
-            ImGui::EndTabItem();
+            ui::Combo("##mrig", &s.rig, rigs, 2);
+            if (s.rig == 0) ui::TextDisabled("Skinning is removed: skinned meshes import as rigid meshes.");
+            ui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Animation")) {
-            BeginField("Import Animation");
-            ImGui::Checkbox("##manim", &s.importAnimation);
-            ImGui::BeginDisabled(!s.importAnimation);
-            if (modelClipNames_.empty()) ImGui::TextDisabled("The file has no animations.");
+        if (ui::BeginTabItem("Animation")) {
+            ui::BeginField("Import Animation");
+            ui::Checkbox("##manim", &s.importAnimation);
+            ui::BeginDisabled(!s.importAnimation);
+            if (modelClipNames_.empty()) ui::TextDisabled("The file has no animations.");
             for (size_t i = 0; i < modelClipNames_.size(); ++i) {
                 const std::string& name = modelClipNames_[i];
                 ModelImportSettings::Clip* c = nullptr;
@@ -1673,28 +1715,28 @@ void EditorApp::DrawModelImportInspector(const AssetRecord& rec, const std::stri
                 }
                 ModelImportSettings::Clip& e = c ? *c : tmp;
                 ImGui::PushID((int)i);
-                bool changed = ImGui::Checkbox("##imp", &e.import);
-                ImGui::SameLine();
+                bool changed = ui::Checkbox("##imp", &e.import);
+                ui::SameLine();
                 std::string label = name + (e.rename.empty() ? "" : "  ->  " + e.rename);
-                ImGui::TextUnformatted(label.c_str());
-                ImGui::Indent();
-                BeginField("Name");
-                changed |= InputString("##rename", e.rename);
-                BeginField("Loop Time");
-                changed |= ImGui::Checkbox("##loop", &e.loop);
-                ImGui::Unindent();
+                ui::TextUnformatted(label.c_str());
+                ui::Indent();
+                ui::BeginField("Name");
+                changed |= ui::InputString("##rename", e.rename);
+                ui::BeginField("Loop Time");
+                changed |= ui::Checkbox("##loop", &e.loop);
+                ui::Unindent();
                 if (changed && !c) s.clips.push_back(e);
                 ImGui::PopID();
             }
-            ImGui::EndDisabled();
-            ImGui::EndTabItem();
+            ui::EndDisabled();
+            ui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Materials")) {
-            BeginField("Material Creation");
+        if (ui::BeginTabItem("Materials")) {
+            ui::BeginField("Material Creation");
             const char* mats[] = {"Import (embedded)", "None (default material)"};
-            ImGui::Combo("##mmats", &s.materials, mats, 2);
+            ui::Combo("##mmats", &s.materials, mats, 2);
             if (s.materials == 0) {
-                ImGui::SeparatorText("Remapped Materials");
+                ui::SeparatorText("Remapped Materials");
                 for (auto& mat : model->materials) {
                     if (!mat) continue;
                     // Show the original name: a remapped slot already holds the external material.
@@ -1709,32 +1751,32 @@ void EditorApp::DrawModelImportInspector(const AssetRecord& rec, const std::stri
                     }
                     ImGui::PopID();
                 }
-                if (ImGui::Button("Extract Materials...")) {
+                if (ui::Button("Extract Materials...")) {
                     int n = db.ExtractModelMaterials(rec.path);
                     modelSettings_ = modelSettingsApplied_ = db.GetModelImportSettings(rec.path);
                     SetStatus(std::to_string(n) + " material(s) extracted next to " + rec.path);
                 }
-                ImGui::SameLine();
-                ImGui::TextDisabled("writes .mat files and remaps to them");
+                ui::SameLine();
+                ui::TextDisabled("writes .mat files and remaps to them");
             }
-            ImGui::EndTabItem();
+            ui::EndTabItem();
         }
-        ImGui::EndTabBar();
+        ui::EndTabBar();
     }
-    ImGui::Spacing();
+    ui::Spacing();
     bool dirty = !(s == modelSettingsApplied_);
-    ImGui::BeginDisabled(!dirty);
-    if (ImGui::Button("Revert")) s = modelSettingsApplied_;
-    ImGui::SameLine();
-    if (ImGui::Button("Apply")) {
+    ui::BeginDisabled(!dirty);
+    if (ui::Button("Revert")) s = modelSettingsApplied_;
+    ui::SameLine();
+    if (ui::Button("Apply")) {
         if (db.SetModelImportSettings(rec.path, s)) {
             modelSettingsApplied_ = s;
             SetStatus("Reimported " + rec.path);
         }
     }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Instantiate")) InstantiatePrefabAsset(rec.path, nullptr);
+    ui::EndDisabled();
+    ui::SameLine();
+    if (ui::Button("Instantiate")) InstantiatePrefabAsset(rec.path, nullptr);
 }
 
 // LOD Group (FR-GFX-10): level bar, heights, renderer lists (drop objects from the Hierarchy), auto setup.
@@ -1744,41 +1786,42 @@ void EditorApp::DrawLODGroupInspector(GameObject& go, LODGroup& lg) {
     static const ImU32 colors[] = {IM_COL32(70, 160, 90, 255), IM_COL32(60, 120, 180, 255), IM_COL32(170, 120, 50, 255),
                                    IM_COL32(150, 70, 150, 255), IM_COL32(120, 120, 60, 255), IM_COL32(60, 140, 140, 255)};
     // Bar: each level spans from its height up to the previous one (screen size 100% .. 0%), culled at the end.
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 p0 = ImGui::GetCursorScreenPos();
-    float w = ImGui::GetContentRegionAvail().x, h = 26;
-    float prev = 1.0f;
-    for (size_t i = 0; i < lg.lods.size(); ++i) {
-        float ht = std::clamp(lg.lods[i].value("height", 0.0f), 0.0f, 1.0f);
-        float x0 = p0.x + (1.0f - prev) * w, x1 = p0.x + (1.0f - ht) * w;
-        dl->AddRectFilled(ImVec2(x0, p0.y), ImVec2(std::max(x1, x0 + 1), p0.y + h), colors[i % 6]);
-        std::string label = "LOD " + std::to_string(i) + "\n" + std::to_string((int)std::lround(prev * 100)) + "%";
-        dl->AddText(ImVec2(x0 + 4, p0.y + 1), IM_COL32(255, 255, 255, 230), label.c_str());
-        prev = ht;
-    }
-    dl->AddRectFilled(ImVec2(p0.x + (1.0f - prev) * w, p0.y), ImVec2(p0.x + w, p0.y + h), IM_COL32(110, 40, 40, 255));
-    dl->AddText(ImVec2(p0.x + (1.0f - prev) * w + 4, p0.y + 6), IM_COL32(255, 255, 255, 200), "Culled");
-    if (lg.lastRelativeHeight > 0) {   // current size on screen (last rendered view)
-        float x = p0.x + (1.0f - std::clamp(lg.lastRelativeHeight, 0.0f, 1.0f)) * w;
-        dl->AddLine(ImVec2(x, p0.y - 2), ImVec2(x, p0.y + h + 2), IM_COL32(255, 255, 255, 255), 2);
-    }
-    ImGui::Dummy(ImVec2(w, h + 4));
-    ImGui::TextDisabled("Current: %s at %.0f%% of the view height", lg.lastLevel < 0 ? "culled" : ("LOD " + std::to_string(lg.lastLevel)).c_str(),
+    float w = ui::GetContentRegionAvail().x, h = 26;
+    std::vector<float> heights;
+    for (size_t i = 0; i < lg.lods.size(); ++i) heights.push_back(std::clamp(lg.lods[i].value("height", 0.0f), 0.0f, 1.0f));
+    float current = lg.lastRelativeHeight;
+    ui::Draw("##lodbar", ImVec2(w, h + 4), [heights, current, w, h](ui::Drawing& d) {
+        float prev = 1.0f;
+        for (size_t i = 0; i < heights.size(); ++i) {
+            float x0 = (1.0f - prev) * w, x1 = (1.0f - heights[i]) * w;
+            d.Rect(ImVec2(x0, 2), ImVec2(std::max(x1, x0 + 1), 2 + h), colors[i % 6]);
+            d.Text(ImVec2(x0 + 4, 3), IM_COL32(255, 255, 255, 230), "LOD " + std::to_string(i));
+            d.Text(ImVec2(x0 + 4, 14), IM_COL32(255, 255, 255, 200), std::to_string((int)std::lround(prev * 100)) + "%");
+            prev = heights[i];
+        }
+        d.Rect(ImVec2((1.0f - prev) * w, 2), ImVec2(w, 2 + h), IM_COL32(110, 40, 40, 255));
+        d.Text(ImVec2((1.0f - prev) * w + 4, 8), IM_COL32(255, 255, 255, 200), "Culled");
+        if (current > 0) {   // current size on screen (last rendered view)
+            float x = (1.0f - std::clamp(current, 0.0f, 1.0f)) * w;
+            d.Line(ImVec2(x, 0), ImVec2(x, h + 4), IM_COL32(255, 255, 255, 255), 2);
+        }
+    });
+    ui::TextDisabled("Current: %s at %.0f%% of the view height", lg.lastLevel < 0 ? "culled" : ("LOD " + std::to_string(lg.lastLevel)).c_str(),
                         lg.lastRelativeHeight * 100.0f);
     int removeLevel = -1;
     for (size_t i = 0; i < lg.lods.size(); ++i) {
         Json& l = lg.lods[i];
         ImGui::PushID((int)i);
-        ImGui::ColorButton("##c", ImGui::ColorConvertU32ToFloat4(colors[i % 6]), ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
-        ImGui::SameLine();
+        ui::ColorButton("##c", ImGui::ColorConvertU32ToFloat4(colors[i % 6]), ImGuiColorEditFlags_NoTooltip, ImVec2(12, 12));
+        ui::SameLine();
         float ht = l.value("height", 0.0f) * 100.0f;
-        ImGui::SetNextItemWidth(160);
-        if (ImGui::SliderFloat("##h", &ht, 0.0f, 100.0f, ("LOD " + std::to_string(i) + "  %.1f%%").c_str())) {
+        ui::SetNextItemWidth(160);
+        if (ui::SliderFloat("##h", &ht, 0.0f, 100.0f, ("LOD " + std::to_string(i) + "  %.1f%%").c_str())) {
             l["height"] = std::clamp(ht / 100.0f, 0.0f, 1.0f);
             MarkChanged("LOD Height");
         }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Remove")) removeLevel = (int)i;
+        ui::SameLine();
+        if (ui::SmallButton("Remove")) removeLevel = (int)i;
         Json& rs = l["renderers"];
         if (!rs.is_array()) rs = Json::array();
         int removeR = -1;
@@ -1786,35 +1829,35 @@ void EditorApp::DrawLODGroupInspector(GameObject& go, LODGroup& lg) {
             ObjectId id = rs[k].is_object() ? rs[k].value("$ref", 0u) : 0u;
             GameObject* ro = id ? scene.Find(id) : nullptr;
             ImGui::PushID((int)k);
-            ImGui::Indent();
-            ImGui::BulletText("%s", ro ? ro->name.c_str() : "(missing)");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("x")) removeR = (int)k;
-            ImGui::Unindent();
+            ui::Indent();
+            ui::BulletText("%s", ro ? ro->name.c_str() : "(missing)");
+            ui::SameLine();
+            if (ui::SmallButton("x")) removeR = (int)k;
+            ui::Unindent();
             ImGui::PopID();
         }
         if (removeR >= 0) { rs.erase((size_t)removeR); MarkChanged("LOD Renderers"); }
-        ImGui::Indent();
-        ImGui::TextDisabled("+ drop objects here");
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_GO")) {
+        ui::Indent();
+        ui::TextDisabled("+ drop objects here");
+        if (ui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* pl = ui::AcceptDragDropPayload("PRISM_GO")) {
                 ObjectId id = *(const ObjectId*)pl->Data;
                 rs.push_back(Json::object({{"$ref", id}}));
                 MarkChanged("LOD Renderers");
             }
-            ImGui::EndDragDropTarget();
+            ui::EndDragDropTarget();
         }
-        ImGui::Unindent();
+        ui::Unindent();
         ImGui::PopID();
     }
     if (removeLevel >= 0) { lg.lods.erase((size_t)removeLevel); MarkChanged("Remove LOD"); }
-    if (ImGui::Button("Add Level")) {
+    if (ui::Button("Add Level")) {
         float last = lg.lods.empty() ? 1.0f : lg.lods.back().value("height", 0.1f);
         lg.lods.push_back(Json::object({{"height", last * 0.5f}, {"renderers", Json::array()}}));
         MarkChanged("Add LOD");
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Auto From Children")) {
+    ui::SameLine();
+    if (ui::Button("Auto From Children")) {
         // Children named *LOD0, *LOD1 ... (or in order) become the renderers of the levels.
         std::vector<Transform*> kids = go.transform->Children();
         std::vector<std::pair<int, GameObject*>> found;
@@ -1858,7 +1901,14 @@ void EditorApp::DrawInspector() {
     if (go && !extraSelection_.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.4f, 1), "%zu objects selected (showing '%s')", extraSelection_.size() + 1, go->name.c_str());
     if (go) DrawGameObjectInspector(*go);
-    else if (!selectedAsset_.empty()) DrawAssetInspector();
+    else if (!selectedAsset_.empty() && uitkInspectorEnabled_) {
+        // Asset inspectors build UI Toolkit elements (ImTk) in a scrolling panel.
+        ToolkitPanel("Asset Inspector", [this](UITKForm& f) {
+            f.BeginScroll();
+            ui::AddImmediate(f.Current(), [this] { DrawAssetInspector(); });
+            f.End();
+        });
+    } else if (!selectedAsset_.empty()) DrawAssetInspector();
     else ImGui::TextDisabled("Select an object or an asset.");
     ImGui::End();
 }

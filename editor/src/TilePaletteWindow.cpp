@@ -1,6 +1,7 @@
 // Tilemaps in the editor (FR-2D-02): the Tile Palette window (palettes, brushes, tools), painting in the Scene view,
 // the tile asset inspector and tilemap creation.
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
@@ -60,10 +61,14 @@ bool EditorApp::DrawSheetCell(const std::string& sheet, int columns, int rows, i
         else dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), col);
         return true;
     }
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    if (srv) ImGui::GetWindowDrawList()->AddImage((ImTextureID)(intptr_t)srv, p, ImVec2(p.x + size.x, p.y + size.y), uv0, uv1, col);
-    else ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), col);
-    ImGui::Dummy(size);
+    // An item (UI Toolkit or ImGui): the cell, with an optional highlight outline.
+    ImU32 outline = sheetCellOutline_;
+    sheetCellOutline_ = 0;
+    ui::Draw("##cell", size, [srv, size, uv0, uv1, col, outline](ui::Drawing& d) {
+        if (srv) d.Image((ImTextureID)(intptr_t)srv, ImVec2(0, 0), size, uv0, uv1, col);
+        else d.Rect(ImVec2(0, 0), size, col);
+        if (outline) d.Rect(ImVec2(0, 0), size, outline, 0, false, 2.0f);
+    });
     return true;
 }
 
@@ -473,33 +478,33 @@ void EditorApp::DrawTilePaletteWindow() {
 
 // ------------------------------------------------------------------ inspectors
 void EditorApp::DrawTilemapInspector(Tilemap& tm) {
-    ImGui::TextDisabled("%zu tiles, %zu tile assets", tm.CellCount(), tm.TileRefs().size());
-    if (!tm.GetGrid()) ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Needs a Grid on this object or a parent.");
-    if (ImGui::Button("Open Tile Palette")) { showTilePalette_ = true; tiles_.target = tm.id; if (tiles_.tool == 0) tiles_.tool = 1; }
-    ImGui::SameLine();
-    if (ImGui::Button("Clear All Tiles")) { tm.ClearAll(); MarkChanged("Clear Tiles"); }
+    ui::TextDisabled("%zu tiles, %zu tile assets", tm.CellCount(), tm.TileRefs().size());
+    if (!tm.GetGrid()) ui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Needs a Grid on this object or a parent.");
+    if (ui::Button("Open Tile Palette")) { showTilePalette_ = true; tiles_.target = tm.id; if (tiles_.tool == 0) tiles_.tool = 1; }
+    ui::SameLine();
+    if (ui::Button("Clear All Tiles")) { tm.ClearAll(); MarkChanged("Clear Tiles"); }
 }
 
 void EditorApp::DrawTileAssetInspector(const std::string& ref) {
     auto cur = TileLibrary::Load(ref);
-    if (!cur) { ImGui::TextDisabled("Could not read this tile."); return; }
+    if (!cur) { ui::TextDisabled("Could not read this tile."); return; }
     TileAsset t = *cur;
     bool changed = false;
     // Preview.
     DrawTileSprite(ref, ImVec2(64, 64), -1);
-    ImGui::Spacing();
+    ui::Spacing();
     static const char* kKinds[] = {"Tile", "Rule Tile", "Animated Tile"};
-    BeginField("Kind");
-    if (ImGui::Combo("##kind", &t.kind, kKinds, 3)) changed = true;
+    ui::BeginField("Kind");
+    if (ui::Combo("##kind", &t.kind, kKinds, 3)) changed = true;
     changed |= AssetPicker("Sprite Sheet", t.sprite, "Texture");
-    BeginField("Sheet Cells");
+    ui::BeginField("Sheet Cells");
     int cr[2] = {t.columns, t.rows};
-    if (ImGui::InputInt2("##cr", cr)) { t.columns = std::clamp(cr[0], 1, 64); t.rows = std::clamp(cr[1], 1, 64); changed = true; }
-    BeginField("Color");
-    if (ImGui::ColorEdit4("##col", &t.color.r, ImGuiColorEditFlags_NoInputs)) changed = true;
+    if (ui::InputInt2("##cr", cr)) { t.columns = std::clamp(cr[0], 1, 64); t.rows = std::clamp(cr[1], 1, 64); changed = true; }
+    ui::BeginField("Color");
+    if (ui::ColorEdit4("##col", &t.color.r, ImGuiColorEditFlags_NoInputs)) changed = true;
     static const char* kColliders[] = {"None", "Sprite", "Grid"};
-    BeginField("Collider");
-    if (ImGui::Combo("##coll", &t.collider, kColliders, 3)) changed = true;
+    ui::BeginField("Collider");
+    if (ui::Combo("##coll", &t.collider, kColliders, 3)) changed = true;
 
     // Frame picker: the sheet with its cell grid; click selects (animated: click toggles frames in order).
     auto frameList = [](const std::vector<int>& f) {
@@ -515,15 +520,14 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
         return out;
     };
     auto sheetPicker = [&](std::vector<int>& frames, bool multi, const char* id) {
-        float cell = std::clamp(ImGui::GetContentRegionAvail().x / std::max(t.columns, 1), 14.0f, 40.0f);
+        float cell = std::clamp(ui::GetContentRegionAvail().x / std::max(t.columns, 1), 14.0f, 40.0f);
         ImGui::PushID(id);
         for (int i = 0; i < t.columns * t.rows; ++i) {
-            if (i % t.columns) ImGui::SameLine(0, 2);
-            ImVec2 p = ImGui::GetCursorScreenPos();
-            DrawSheetCell(t.sprite, t.columns, t.rows, i, ImVec2(cell, cell), {1, 1, 1, 1});
+            if (i % t.columns) ui::SameLine(0, 2);
             bool sel = std::find(frames.begin(), frames.end(), i) != frames.end();
-            if (sel) ImGui::GetWindowDrawList()->AddRect(p, ImVec2(p.x + cell, p.y + cell), IM_COL32(90, 200, 255, 255), 0, 0, 2.0f);
-            if (ImGui::IsItemClicked()) {
+            if (sel) sheetCellOutline_ = IM_COL32(90, 200, 255, 255);
+            DrawSheetCell(t.sprite, t.columns, t.rows, i, ImVec2(cell, cell), {1, 1, 1, 1});
+            if (ui::IsItemClicked()) {
                 if (!multi) frames = {i};
                 else if (sel && frames.size() > 1) frames.erase(std::find(frames.begin(), frames.end(), i));
                 else if (!sel) frames.push_back(i);
@@ -532,19 +536,19 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
         }
         ImGui::PopID();
     };
-    ImGui::SeparatorText(t.kind == TileAsset::Animated ? "Frames" : "Sprite");
+    ui::SeparatorText(t.kind == TileAsset::Animated ? "Frames" : "Sprite");
     sheetPicker(t.frames, t.kind == TileAsset::Animated, "main");
     if (t.kind == TileAsset::Animated) {
         std::string fl = frameList(t.frames);
-        BeginField("Frame Order");
-        if (InputString("##fo", fl)) { auto v = parseList(fl); if (!v.empty()) { t.frames = v; changed = true; } }
-        BeginField("Speed (fps)");
-        if (ImGui::DragFloat("##spd", &t.speed, 0.1f, 0.0f, 120.0f)) changed = true;
-        BeginField("Start Time");
-        if (ImGui::DragFloat("##st", &t.startTime, 0.01f, 0.0f, 100.0f)) changed = true;
+        ui::BeginField("Frame Order");
+        if (ui::InputString("##fo", fl)) { auto v = parseList(fl); if (!v.empty()) { t.frames = v; changed = true; } }
+        ui::BeginField("Speed (fps)");
+        if (ui::DragFloat("##spd", &t.speed, 0.1f, 0.0f, 120.0f)) changed = true;
+        ui::BeginField("Start Time");
+        if (ui::DragFloat("##st", &t.startTime, 0.01f, 0.0f, 100.0f)) changed = true;
     }
     if (t.kind == TileAsset::Rule) {
-        ImGui::SeparatorText("Rules (first match wins)");
+        ui::SeparatorText("Rules (first match wins)");
         static const char* kTf[] = {"Fixed", "Rotated", "Mirror X", "Mirror Y", "Mirror XY"};
         static const char* kOut[] = {"Single", "Random", "Animation"};
         static const char* kRuleColl[] = {"(tile)", "None", "Sprite", "Grid"};
@@ -552,57 +556,60 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
         for (size_t ri = 0; ri < t.rules.size(); ++ri) {
             auto& r = t.rules[ri];
             ImGui::PushID((int)ri);
-            ImGui::BeginGroup();
+            ui::BeginGroup();
             // 3x3 neighbour grid: green arrow = this tile, red cross = not this, empty = any.
             const int order[9] = {0, 1, 2, 3, -1, 4, 5, 6, 7};
             for (int g = 0; g < 9; ++g) {
-                if (g % 3) ImGui::SameLine(0, 2);
-                ImVec2 p = ImGui::GetCursorScreenPos();
+                if (g % 3) ui::SameLine(0, 2);
                 if (order[g] < 0) {
                     DrawSheetCell(t.sprite, t.columns, t.rows, r.frames.empty() ? 0 : r.frames[0], ImVec2(22, 22), {1, 1, 1, 1});
                     continue;
                 }
                 int& n = r.neighbors[order[g]];
                 ImGui::PushID(g);
-                if (ImGui::Button("##n", ImVec2(22, 22))) { n = (n + 1) % 3; changed = true; }
-                if (ImGui::IsItemClicked(1)) { n = 0; changed = true; }
+                // Neighbour cell: click cycles any / this / not this, right-click resets.
+                int state = n;
+                bool clicked = false;
+                ui::Draw("##n", ImVec2(22, 22), [state](ui::Drawing& d) {
+                    d.Rect(ImVec2(0, 0), ImVec2(22, 22), IM_COL32(52, 54, 60, 255), 3);
+                    if (state == TileAsset::This) d.Rect(ImVec2(6, 6), ImVec2(16, 16), IM_COL32(90, 220, 120, 255), 5);
+                    if (state == TileAsset::NotThis) {
+                        d.Line(ImVec2(6, 6), ImVec2(16, 16), IM_COL32(240, 90, 80, 255), 2);
+                        d.Line(ImVec2(16, 6), ImVec2(6, 16), IM_COL32(240, 90, 80, 255), 2);
+                    }
+                }, &clicked);
+                if (clicked) { n = (n + 1) % 3; changed = true; }
+                if (ui::IsItemClicked(1)) { n = 0; changed = true; }
                 ImGui::PopID();
-                ImDrawList* d = ImGui::GetWindowDrawList();
-                ImVec2 cpos(p.x + 11, p.y + 11);
-                if (n == TileAsset::This) d->AddCircleFilled(cpos, 5, IM_COL32(90, 220, 120, 255));
-                if (n == TileAsset::NotThis) {
-                    d->AddLine(ImVec2(p.x + 6, p.y + 6), ImVec2(p.x + 16, p.y + 16), IM_COL32(240, 90, 80, 255), 2);
-                    d->AddLine(ImVec2(p.x + 16, p.y + 6), ImVec2(p.x + 6, p.y + 16), IM_COL32(240, 90, 80, 255), 2);
-                }
             }
-            ImGui::EndGroup();
-            ImGui::SameLine(0, 12);
-            ImGui::BeginGroup();
-            ImGui::SetNextItemWidth(110);
-            if (ImGui::Combo("Transform", &r.transform, kTf, 5)) changed = true;
-            ImGui::SetNextItemWidth(110);
-            if (ImGui::Combo("Output", &r.output, kOut, 3)) changed = true;
+            ui::EndGroup();
+            ui::SameLine(0, 12);
+            ui::BeginGroup();
+            ui::SetNextItemWidth(110);
+            if (ui::Combo("Transform", &r.transform, kTf, 5)) changed = true;
+            ui::SetNextItemWidth(110);
+            if (ui::Combo("Output", &r.output, kOut, 3)) changed = true;
             std::string fl = frameList(r.frames);
-            ImGui::SetNextItemWidth(110);
-            if (InputString("Frames", fl)) { auto v = parseList(fl); if (!v.empty()) { r.frames = v; changed = true; } }
+            ui::SetNextItemWidth(110);
+            if (ui::InputString("Frames", fl)) { auto v = parseList(fl); if (!v.empty()) { r.frames = v; changed = true; } }
             if (r.output == TileAsset::Animation) {
-                ImGui::SetNextItemWidth(110);
-                if (ImGui::DragFloat("Speed", &r.speed, 0.1f, 0.0f, 120.0f)) changed = true;
+                ui::SetNextItemWidth(110);
+                if (ui::DragFloat("Speed", &r.speed, 0.1f, 0.0f, 120.0f)) changed = true;
             }
             int rc = r.collider + 1;
-            ImGui::SetNextItemWidth(110);
-            if (ImGui::Combo("Collider", &rc, kRuleColl, 4)) { r.collider = rc - 1; changed = true; }
-            if (ImGui::SmallButton("Up") && ri > 0) up = (int)ri;
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Remove")) remove = (int)ri;
-            ImGui::EndGroup();
-            ImGui::Separator();
+            ui::SetNextItemWidth(110);
+            if (ui::Combo("Collider", &rc, kRuleColl, 4)) { r.collider = rc - 1; changed = true; }
+            if (ui::SmallButton("Up") && ri > 0) up = (int)ri;
+            ui::SameLine();
+            if (ui::SmallButton("Remove")) remove = (int)ri;
+            ui::EndGroup();
+            ui::Separator();
             ImGui::PopID();
         }
         if (up > 0) { std::swap(t.rules[up], t.rules[up - 1]); changed = true; }
         if (remove >= 0) { t.rules.erase(t.rules.begin() + remove); changed = true; }
-        if (ImGui::Button("Add Rule")) { t.rules.push_back({}); t.rules.back().frames = {t.frames.empty() ? 0 : t.frames[0]}; changed = true; }
-        ImGui::TextDisabled("Neighbours: click cycles any / this tile / not this tile.");
+        if (ui::Button("Add Rule")) { t.rules.push_back({}); t.rules.back().frames = {t.frames.empty() ? 0 : t.frames[0]}; changed = true; }
+        ui::TextDisabled("Neighbours: click cycles any / this tile / not this tile.");
     }
     if (changed) TileLibrary::Save(ref, t);
 }

@@ -50,6 +50,7 @@ add_executable(prism_editor WIN32
   src/MenusUITK.cpp
   src/DockUITK.cpp
   src/CanvasUITK.cpp
+  src/ImTk.cpp
   src/HierarchyUITK.cpp
   src/ProjectUITK.cpp
   src/EditorUtil.cpp)

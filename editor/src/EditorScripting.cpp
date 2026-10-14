@@ -10,6 +10,7 @@
 
 #include "EditorApp.h"
 #include "CanvasUITK.h"
+#include "ImTk.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
@@ -25,14 +26,7 @@ namespace {
 
 // ------------------------------------------------------------------ GUI backend
 // Op codes mirror PrismEngine.GuiOp (managed/PrismEngine/EditorApi/Gui.cs).
-enum GuiOp {
-    OpLabel = 0, OpButton = 1, OpToggle = 2, OpFloatField = 3, OpIntField = 4, OpSlider = 5, OpIntSlider = 6,
-    OpTextField = 7, OpTextArea = 8, OpVector = 9, OpColor = 10, OpFoldout = 11, OpHelpBox = 12, OpPopup = 13,
-    OpSpace = 14, OpSeparator = 15, OpBeginHorizontal = 16, OpEndHorizontal = 17, OpBeginScroll = 18, OpEndScroll = 19,
-    OpBeginDisabled = 20, OpEndDisabled = 21, OpIndent = 22, OpLabelField = 23, OpWindowInfo = 25, OpProgressBar = 26,
-    OpObjectField = 27, OpNextWidth = 28, OpBeginVertical = 29, OpEndVertical = 30, OpToolbar = 31, OpBoldLabel = 32,
-    OpLastText = 99,
-};
+// GuiOp: ImTk.h.
 
 struct GuiState {
     bool active = false;             // inside a GUI pass (a window or inspector is being drawn)
@@ -81,468 +75,6 @@ std::string Prepare(const char* label, bool fieldLabel) {
     return l.empty() ? std::string("##f") : l;
 }
 
-// ------------------------------------------------------------------ GUI backend on UI Toolkit
-// The same ops can build UI Toolkit elements instead of ImGui widgets. A pass walks the containers in call order and
-// reuses the element at the same position when its op and key (label, choices) match; the rest of a container is
-// rebuilt. Edits made by the user are kept on the element (userJson "changed") and reported to the script by the
-// next pass: the op returns 1 with the element's value, as an IMGUI control does on the frame of the edit.
-struct TkFrame { uitk::VisualElement* parent; int next; bool horizontal; };
-struct TkGui {
-    uitk::VisualElement* root = nullptr;
-    std::vector<TkFrame> stack;
-    int disabled = 0;
-    float indent = 0, nextWidth = -2;
-    bool focused = false, hovered = false;
-};
-TkGui* g_tk = nullptr;                      // set: ops build toolkit elements
-uitk::VisualElement* g_tkInto = nullptr;    // set: the next GUI passes build into this container
-
-const char* kScriptGuiUss = R"USS(
-.sg-root { padding: 2px 2px 6px 2px; }
-.sg-row { flex-direction: row; align-items: center; flex-shrink: 0; }
-.sg-row > .unity-base-field { flex-grow: 1; flex-shrink: 1; min-width: 30px; }
-.sg-row > .unity-button { flex-shrink: 0; }
-.sg-col { flex-shrink: 0; }
-.sg-label { white-space: normal; padding: 1px 3px; flex-shrink: 0; }
-.sg-row > .sg-label { white-space: nowrap; }
-.sg-bold { -unity-font-style: bold; padding: 6px 3px 2px 3px; border-bottom-width: 1px; border-color: #3A3A40; margin-bottom: 2px; }
-.sg-separator { height: 1px; background-color: #3A3A40; margin: 4px 0; flex-shrink: 0; }
-.sg-info { flex-direction: row; align-items: center; min-height: 20px; margin: 1px 3px; flex-shrink: 0; }
-.sg-info__label { width: 42%; min-width: 90px; max-width: 280px; color: #B8B8C0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sg-info__value { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sg-toolbar { flex-direction: row; flex-shrink: 0; margin: 2px 3px; }
-.sg-toolbar > .unity-button { flex-grow: 1; margin: 0 1px; border-radius: 0; }
-.sg-toolbar > .sg-toolbar__on { background-color: var(--button-pressed); }
-.sg-foldout { flex-shrink: 0; }
-.sg-scroll { flex-shrink: 1; }
-.unity-base-field.sg-nolabel > .unity-base-field__label { display: none; }
-)USS";
-
-std::shared_ptr<uitk::StyleSheet> ScriptGuiSheet() {
-    static std::shared_ptr<uitk::StyleSheet> s = uitk::StyleSheet::Parse(kScriptGuiUss, "builtin:script-gui.uss");
-    return s;
-}
-
-void TkBegin(TkGui& t, uitk::VisualElement* root) {
-    t.root = root;
-    t.stack.clear();
-    t.stack.push_back({root->ContentContainer(), 0, false});
-    t.disabled = 0;
-    t.indent = 0;
-    t.nextWidth = -2;
-    if (!root->HasClass("sg-root")) {
-        root->AddClass("sg-root");
-        root->AddClass("ed-window");
-        root->AddStyleSheet(FormSheet());
-        root->AddStyleSheet(ScriptGuiSheet());
-    }
-}
-
-// Removes the children of a container that this pass did not reach.
-void TkTrim(const TkFrame& f) {
-    while (f.parent->ChildCount() > f.next) f.parent->ChildAt(f.parent->ChildCount() - 1)->RemoveFromHierarchy();
-}
-
-void TkEnd(TkGui& t) {
-    while (!t.stack.empty()) { TkTrim(t.stack.back()); t.stack.pop_back(); }
-}
-
-// The element at the current position of the open container: reused when op and key match, else created by `make`.
-template <class T>
-T* TkTake(int op, const std::string& key, const std::function<std::unique_ptr<T>()>& make) {
-    TkGui& t = *g_tk;
-    TkFrame& f = t.stack.back();
-    uitk::VisualElement* e = nullptr;
-    if (f.next < f.parent->ChildCount()) {
-        uitk::VisualElement* c = f.parent->ChildAt(f.next);
-        if (c->userJson.is_object() && c->userJson.value("op", -1) == op && c->userJson.value("key", std::string()) == key) e = c;
-        else while (f.parent->ChildCount() > f.next) f.parent->ChildAt(f.parent->ChildCount() - 1)->RemoveFromHierarchy();
-    }
-    if (!e) {
-        std::unique_ptr<T> made = make();
-        made->userJson = Json::object({{"op", op}, {"key", key}});
-        if (t.nextWidth >= 0) {
-            char b[32];
-            std::snprintf(b, sizeof(b), "%gpx", t.nextWidth);
-            made->SetStyle("width", b);
-            made->SetStyle("flex-grow", "0");
-        }
-        if (t.indent != 0 && !f.horizontal) {
-            char b[32];
-            std::snprintf(b, sizeof(b), "%gpx", t.indent);
-            made->SetStyle("margin-left", b);
-        }
-        e = f.parent->Add(std::move(made));
-    }
-    ++f.next;
-    e->SetEnabled(t.disabled == 0);
-    t.nextWidth = -2;
-    return static_cast<T*>(e);
-}
-
-// A change the user made since the last pass (cleared when reported).
-bool TkChanged(uitk::VisualElement* e) {
-    if (!e->userJson.value("changed", false)) return false;
-    e->userJson["changed"] = false;
-    return true;
-}
-
-void TkWatch(uitk::VisualElement* e) {
-    if (e->userJson.value("watched", false)) return;
-    e->userJson["watched"] = true;
-    e->RegisterCallback(uitk::EventType::Change, [e](uitk::Event& ev) { if (ev.target == e) e->userJson["changed"] = true; });
-}
-
-template <class T, class... A>
-std::function<std::unique_ptr<T>()> Make(A... a) {
-    return [=] { return std::make_unique<T>(a...); };
-}
-
-void TkLabelled(uitk::BaseField* f, const std::string& label) {
-    if (label.empty()) f->AddClass("sg-nolabel");
-    else f->SetLabel(label);
-}
-
-int TkCall(int op, const std::string& label, bool labelRight, const char* text, const float* in, int count, float* out) {
-    using namespace uitk;
-    TkGui& t = *g_tk;
-    auto In = [&](int i, float d = 0) { return in && i < count ? in[i] : d; };
-    int result = 0;
-    switch (op) {
-    case OpLabel: {
-        auto* l = TkTake<Label>(op, "", Make<Label>());
-        l->AddClass("sg-label");
-        if (l->Text() != label) l->SetText(label);
-        break;
-    }
-    case OpBoldLabel: {
-        auto* l = TkTake<Label>(op, "", Make<Label>());
-        l->AddClass("sg-bold");
-        if (l->Text() != label) l->SetText(label);
-        break;
-    }
-    case OpLabelField: {
-        auto* row = TkTake<VisualElement>(op, label, [label] {
-            auto r = std::make_unique<VisualElement>();
-            r->AddClass("sg-info");
-            r->AddNew<Label>(label)->AddClass("sg-info__label");
-            r->AddNew<Label>()->AddClass("sg-info__value");
-            return r;
-        });
-        auto* v = static_cast<Label*>(row->ChildAt(1));
-        std::string s = text ? text : "";
-        if (v->Text() != s) v->SetText(s);
-        break;
-    }
-    case OpButton: {
-        auto* b = TkTake<Button>(op, label, [label] {
-            auto btn = std::make_unique<Button>(label);
-            Button* raw = btn.get();
-            btn->clicked = [raw] { raw->userJson["changed"] = true; };
-            return btn;
-        });
-        result = TkChanged(b) ? 1 : 0;
-        break;
-    }
-    case OpToggle: {
-        auto* tg = TkTake<Toggle>(op, label + (labelRight ? "\x02" : ""), [label, labelRight] {
-            auto x = std::make_unique<Toggle>();
-            if (labelRight) { x->AddClass("unity-toggle--no-label"); x->SetText(label); }
-            else TkLabelled(x.get(), label);
-            return x;
-        });
-        TkWatch(tg);
-        if (TkChanged(tg)) result = 1;
-        else if (!UITKForm::Editing(tg) && tg->Value() != (In(0) != 0)) tg->SetValue(In(0) != 0, false);
-        if (out) out[0] = tg->Value() ? 1.0f : 0.0f;
-        break;
-    }
-    case OpFloatField:
-    case OpIntField: {
-        bool integer = op == OpIntField;
-        auto* f = TkTake<NumericField>(op, label, [label, integer] {
-            auto x = std::make_unique<NumericField>(integer);
-            TkLabelled(x.get(), label);
-            return x;
-        });
-        TkWatch(f);
-        if (TkChanged(f)) result = 1;
-        else if (!UITKForm::Editing(f) && f->Value() != (double)In(0)) f->SetValue(In(0), false);
-        if (out) out[0] = (float)f->Value();
-        break;
-    }
-    case OpSlider:
-    case OpIntSlider: {
-        bool integer = op == OpIntSlider;
-        auto* s = TkTake<Slider>(op, label, [label, integer] {
-            auto x = std::make_unique<Slider>(integer);
-            TkLabelled(x.get(), label);
-            x->ShowInputField(true);
-            return x;
-        });
-        s->lowValue = In(1);
-        s->highValue = In(2, 1);
-        TkWatch(s);
-        if (TkChanged(s)) result = 1;
-        else if (!UITKForm::Editing(s) && s->Value() != In(0)) s->SetValue(In(0), false);
-        if (out) out[0] = s->Value();
-        break;
-    }
-    case OpTextField:
-    case OpTextArea: {
-        bool area = op == OpTextArea;
-        int lines = area ? std::max(2, (int)In(0, 4)) : 0;
-        auto* f = TkTake<TextField>(op, label, [label, area, lines] {
-            auto x = std::make_unique<TextField>();
-            TkLabelled(x.get(), label);
-            if (area) {
-                x->input->multiline = true;
-                char b[32];
-                std::snprintf(b, sizeof(b), "%dpx", lines * 16 + 6);
-                x->input->SetStyle("height", b);
-            }
-            return x;
-        });
-        TkWatch(f);
-        std::string cur = text ? text : "";
-        if (TkChanged(f)) {
-            result = 1;
-            g_gui.lastText = f->Value();
-        } else if (!UITKForm::Editing(f) && f->Value() != cur) {
-            f->SetValue(cur, false);
-        }
-        break;
-    }
-    case OpVector: {
-        int n = std::clamp(count, 2, 4);
-        auto* f = TkTake<VectorField>(op, label + std::to_string(n), [label, n] {
-            auto x = std::make_unique<VectorField>(n);
-            TkLabelled(x.get(), label);
-            return x;
-        });
-        TkWatch(f);
-        if (TkChanged(f)) {
-            result = 1;
-        } else if (!UITKForm::Editing(f)) {
-            Json a = Json::array();
-            for (int i = 0; i < n; ++i) a.push_back(In(i));
-            if (a != f->GetValueJson()) f->SetValueJson(a, false);
-        }
-        Json a = f->GetValueJson();
-        if (out) for (int i = 0; i < n && i < (int)a.size(); ++i) out[i] = a[(size_t)i].get<float>();
-        break;
-    }
-    case OpColor: {
-        auto* f = TkTake<ColorField>(op, label, [label] {
-            auto x = std::make_unique<ColorField>();
-            TkLabelled(x.get(), label);
-            return x;
-        });
-        TkWatch(f);
-        Color c{In(0, 1), In(1, 1), In(2, 1), In(3, 1)};
-        if (TkChanged(f)) result = 1;
-        else if (!UITKForm::Editing(f)) {
-            Color v = f->Value();
-            if (v.r != c.r || v.g != c.g || v.b != c.b || v.a != c.a) f->SetValue(c, false);
-        }
-        Color v = f->Value();
-        if (out) { out[0] = v.r; out[1] = v.g; out[2] = v.b; out[3] = v.a; }
-        break;
-    }
-    case OpFoldout: {
-        auto* f = TkTake<Foldout>(op, label, [label] {
-            auto x = std::make_unique<Foldout>(label);
-            x->AddClass("sg-foldout");
-            return x;
-        });
-        TkWatch(f);
-        bool open = In(0) != 0;
-        if (TkChanged(f)) open = f->Value();
-        else if (f->Value() != open) f->SetValue(open, false);
-        result = open ? 1 : 0;
-        break;
-    }
-    case OpHelpBox: {
-        auto* h = TkTake<HelpBox>(op, "", Make<HelpBox>());
-        int type = std::clamp((int)In(0), 0, 3);
-        if (h->type != (HelpBox::Type)type) h->SetType((HelpBox::Type)type);
-        std::string s = text ? text : "";
-        if (h->label->Text() != s) h->SetText(s);
-        break;
-    }
-    case OpPopup: {
-        std::vector<std::string> items = SplitLines(text);
-        auto* d = TkTake<DropdownField>(op, label, [label] {
-            auto x = std::make_unique<DropdownField>();
-            TkLabelled(x.get(), label);
-            return x;
-        });
-        if (d->choices != items) { d->choices = items; d->SetIndex(-1, false); }
-        TkWatch(d);
-        int sel = (int)In(0);
-        if (TkChanged(d)) { result = d->Index() != sel ? 1 : 0; sel = d->Index(); }
-        else if (!UITKForm::Editing(d) && d->Index() != sel) d->SetIndex(sel, false);
-        if (out) out[0] = (float)sel;
-        break;
-    }
-    case OpToolbar: {
-        std::vector<std::string> items = SplitLines(text);
-        std::string key;
-        for (auto& s : items) key += s + "\n";
-        auto* row = TkTake<VisualElement>(op, key, [items] {
-            auto r = std::make_unique<VisualElement>();
-            r->AddClass("sg-toolbar");
-            VisualElement* raw = r.get();
-            for (int i = 0; i < (int)items.size(); ++i)
-                r->AddNew<Button>(items[(size_t)i], [raw, i] { raw->userJson["changed"] = true; raw->userJson["pick"] = i; });
-            return r;
-        });
-        int sel = (int)In(0);
-        if (TkChanged(row)) {
-            int pick = row->userJson.value("pick", sel);
-            if (pick != sel) { sel = pick; result = 1; }
-        }
-        for (int i = 0; i < row->ChildCount(); ++i) row->ChildAt(i)->EnableClass("sg-toolbar__on", i == sel);
-        if (out) out[0] = (float)sel;
-        break;
-    }
-    case OpSpace: {
-        float px = In(0, 6);
-        char key[32];
-        std::snprintf(key, sizeof(key), "%g", px);
-        bool h = t.stack.back().horizontal;
-        TkTake<VisualElement>(op, key, [px, h] {
-            auto s = std::make_unique<VisualElement>();
-            char b[64];
-            std::snprintf(b, sizeof(b), "%s: %gpx; flex-shrink: 0", h ? "width" : "height", px);
-            s->SetInlineStyle(b);
-            return s;
-        });
-        break;
-    }
-    case OpSeparator:
-        TkTake<VisualElement>(op, "", [] { auto s = std::make_unique<VisualElement>(); s->AddClass("sg-separator"); return s; });
-        break;
-    case OpBeginHorizontal:
-    case OpBeginVertical: {
-        bool h = op == OpBeginHorizontal;
-        auto* box = TkTake<VisualElement>(op, "", [h] {
-            auto b = std::make_unique<VisualElement>();
-            b->AddClass(h ? "sg-row" : "sg-col");
-            return b;
-        });
-        t.stack.push_back({box->ContentContainer(), 0, h});
-        break;
-    }
-    case OpEndHorizontal:
-    case OpEndVertical:
-        if (t.stack.size() > 1 && t.stack.back().horizontal == (op == OpEndHorizontal)) {
-            TkTrim(t.stack.back());
-            t.stack.pop_back();
-        }
-        break;
-    case OpBeginScroll: {
-        float h = In(2);
-        char key[32];
-        std::snprintf(key, sizeof(key), "%g", h);
-        Vec2 start{In(0), In(1)};
-        auto* sv = TkTake<ScrollView>(op, key, [h, start] {
-            auto s = std::make_unique<ScrollView>(ScrollView::VerticalAndHorizontal);
-            s->AddClass("sg-scroll");
-            if (h > 0) {
-                char b[32];
-                std::snprintf(b, sizeof(b), "%gpx", h);
-                s->SetStyle("height", b);
-            } else {
-                s->SetStyle("flex-grow", "1");
-            }
-            s->userData = nullptr;
-            return s;
-        });
-        if (!sv->userJson.value("placed", false)) { sv->userJson["placed"] = true; sv->SetScrollOffset(start); }
-        Vec2 o = sv->ScrollOffset();
-        if (out) { out[0] = o.x; out[1] = o.y; }
-        t.stack.push_back({sv->ContentContainer(), 0, false});
-        return 1;
-    }
-    case OpEndScroll:
-        if (t.stack.size() > 1) {
-            TkTrim(t.stack.back());
-            t.stack.pop_back();
-        }
-        break;
-    case OpBeginDisabled: ++t.disabled; return 1;
-    case OpEndDisabled: if (t.disabled > 0) --t.disabled; return 1;
-    case OpIndent: t.indent = std::max(0.0f, t.indent + In(0) * 15.0f); break;
-    case OpNextWidth: t.nextWidth = In(0) < 0 ? -2.0f : In(0); break;
-    case OpWindowInfo:
-        if (out && count >= 4) {
-            Rect r = t.root->Layout();
-            out[0] = r.w; out[1] = r.h;
-            out[2] = t.focused ? 1.0f : 0.0f;
-            out[3] = t.hovered ? 1.0f : 0.0f;
-        }
-        break;
-    case OpProgressBar: {
-        auto* p = TkTake<ProgressBar>(op, "", [] {
-            auto x = std::make_unique<ProgressBar>();
-            x->lowValue = 0;
-            x->highValue = 1;
-            return x;
-        });
-        p->SetValue(std::clamp(In(0), 0.0f, 1.0f));
-        p->SetTitle(text ? text : "");
-        break;
-    }
-    case OpObjectField: {
-        // A GameObject (or an object with the requested component) of the open scene; hierarchy rows can be dropped on it.
-        std::string type = text ? text : "GameObject";
-        auto matches = [type](GameObject& go) {
-            if (type == "GameObject") return true;
-            for (auto& c : go.Components()) {
-                if (type == c->TypeName()) return true;
-                if (auto* sc = dynamic_cast<ScriptComponent*>(c.get())) {
-                    const std::string& st = sc->scriptType;
-                    size_t dot = st.rfind('.');
-                    if (st == type || (dot != std::string::npos && st.substr(dot + 1) == type)) return true;
-                }
-            }
-            return false;
-        };
-        auto* of = TkTake<ObjectField>(op, label + "|" + type, [label, type, matches] {
-            auto x = std::make_unique<ObjectField>();
-            TkLabelled(x.get(), label);
-            x->describe = [type](const Json& v) {
-                GameObject* g = v.is_number() ? Engine::Get().GetScene().Find(v.get<ObjectId>()) : nullptr;
-                return g ? g->name + " (" + type + ")" : std::string();
-            };
-            x->choices = [matches] {
-                std::vector<std::pair<std::string, Json>> o;
-                for (GameObject* g : Engine::Get().GetScene().Objects()) if (g && matches(*g)) o.push_back({g->name, g->id});
-                return o;
-            };
-            x->acceptDrop = [matches](const Json& p) -> Json {
-                if (p.value("type", "") != "gameObject") return Json();
-                GameObject* g = Engine::Get().GetScene().Find(p.value("id", (ObjectId)0));
-                return g && matches(*g) ? Json(g->id) : Json();
-            };
-            return x;
-        });
-        TkWatch(of);
-        ObjectId cur = (ObjectId)In(0), picked = cur;
-        Json v = of->GetValueJson();
-        if (TkChanged(of)) picked = v.is_number() ? v.get<ObjectId>() : 0;
-        else if ((v.is_number() ? v.get<ObjectId>() : 0) != cur) of->SetValueJson(cur ? Json(cur) : Json(), false);
-        else of->Refresh();
-        result = picked != cur ? 1 : 0;
-        if (out) out[0] = (float)picked;
-        break;
-    }
-    default: break;
-    }
-    return result;
-}
-
 // ------------------------------------------------------------------ Scene view handles (Handles.* in C#)
 struct SceneCtx {
     bool active = false;
@@ -552,8 +84,8 @@ struct SceneCtx {
     ImVec2 min, size;
     UITKCanvas* dl = nullptr;   // the Scene view canvas (drawing and input)
     uitk::VisualElement* guiBox = nullptr;   // Handles.BeginGUI content (UI Toolkit, over the view)
-    TkGui guiTk;
-    TkGui* outerTk = nullptr;
+    imtk::Gui guiTk;
+    imtk::Gui* outerTk = nullptr;
     bool guiUsed = false;
     bool canInteract = false;   // mouse over the view, no camera drag or built-in gizmo
     int counter = 0;            // control ids, in call order
@@ -940,15 +472,15 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
     case 230:   // BeginGUI: the following GUI calls build UI Toolkit elements in a box over the view
         if (!g_scene.guiOpen && g_scene.guiBox) {
             g_scene.guiOpen = g_scene.guiUsed = true;
-            g_scene.outerTk = g_tk;
-            TkBegin(g_scene.guiTk, g_scene.guiBox);
-            g_tk = &g_scene.guiTk;
+            g_scene.outerTk = imtk::g_tk;
+            imtk::Begin(g_scene.guiTk, g_scene.guiBox, false);
+            imtk::g_tk = &g_scene.guiTk;
         }
         return 0;
     case 231:   // EndGUI
         if (g_scene.guiOpen) {
-            TkEnd(g_scene.guiTk);
-            g_tk = g_scene.outerTk;
+            imtk::End(g_scene.guiTk);
+            imtk::g_tk = g_scene.outerTk;
             g_scene.guiOpen = false;
         }
         return 0;
@@ -966,11 +498,13 @@ int GuiCall(int op, const char* label, const char* text, const float* in, int co
         }
         return (int)g_gui.lastText.size();
     }
-    if (g_tk) {
+    if (imtk::g_tk) {
         std::string tl = label ? label : "";
         bool right = !tl.empty() && tl[0] == '\x02';
         if (right) tl.erase(0, 1);
-        return TkCall(op, tl, right, text, in, count, out);
+        int r = imtk::Call(op, tl, right, text, in, count, out);
+        if (op == OpTextField || op == OpTextArea) g_gui.lastText = imtk::LastText();
+        return r;
     }
     if (!g_gui.active || !ImGui::GetCurrentContext()) return -1;
     auto In = [&](int i, float d = 0) { return in && i < count ? in[i] : d; };
@@ -1215,15 +749,15 @@ int GuiCall(int op, const char* label, const char* text, const float* in, int co
     return result;
 }
 
-TkGui g_passTk;
+imtk::Gui g_passTk;
 bool g_passFocused = false, g_passHovered = false;
 
 void BeginGuiPass() {
-    if (g_tkInto && !g_tk) {   // a toolkit pass (script windows, inspectors, settings pages)
-        TkBegin(g_passTk, g_tkInto);
+    if (imtk::g_into && !imtk::g_tk) {   // a toolkit pass (script windows, inspectors, settings pages)
+        imtk::Begin(g_passTk, imtk::g_into, false);
         g_passTk.focused = g_passFocused;
         g_passTk.hovered = g_passHovered;
-        g_tk = &g_passTk;
+        imtk::g_tk = &g_passTk;
         g_gui.active = true;
         return;
     }
@@ -1237,9 +771,9 @@ void BeginGuiPass() {
 
 // Closes whatever a script left open (exceptions in OnGUI, unbalanced Begin/End calls).
 void EndGuiPass() {
-    if (g_tk == &g_passTk) {
-        TkEnd(g_passTk);
-        g_tk = nullptr;
+    if (imtk::g_tk == &g_passTk) {
+        imtk::End(g_passTk);
+        imtk::g_tk = nullptr;
         g_gui.active = false;
         return;
     }
@@ -1736,10 +1270,10 @@ void EditorApp::BeginScriptGuiPass() { BeginGuiPass(); }
 // Runs `pass` (code that makes GUI passes: OnGUI, OnInspectorGUI, settings pages) so that it builds UI Toolkit
 // elements in `into` instead of ImGui widgets.
 void EditorApp::RunToolkitGui(uitk::VisualElement* into, const std::function<void()>& pass) {
-    uitk::VisualElement* saved = g_tkInto;
-    g_tkInto = into;
+    uitk::VisualElement* saved = imtk::g_into;
+    imtk::g_into = into;
     pass();
-    g_tkInto = saved;
+    imtk::g_into = saved;
 }
 void EditorApp::EndScriptGuiPass() { EndGuiPass(); }
 
@@ -2023,7 +1557,7 @@ void EditorApp::DrawManagedInspector(ScriptComponent& sc) {
     BeginGuiPass();
     Json r = e.Scripts().Call(cmd);
     if (r.is_object() && r.contains("multi") && !r.value("multi", true)) {   // editor without [CanEditMultipleObjects]
-        if (!g_tk) ImGui::TextDisabled("Multi-object editing is not supported by this inspector.");
+        if (!imtk::g_tk) ImGui::TextDisabled("Multi-object editing is not supported by this inspector.");
         cmd["targets"] = Json::array({target(sc)});
         r = e.Scripts().Call(cmd);
     }

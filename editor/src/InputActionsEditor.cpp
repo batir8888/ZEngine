@@ -1,5 +1,6 @@
 // Inspector for .inputactions assets (FR-INP-01): action maps, actions, bindings, composites, control schemes.
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "EditorUtil.h"
 
 namespace prism::editor {
@@ -89,22 +90,22 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
     Json& doc = inputActions_;
     Json& maps = doc["maps"];
     bool changed = false;
-    ImGui::TextDisabled("Scripts: InputActionAsset.Load(\"%s\")", path.c_str());
+    ui::TextDisabled("Scripts: InputActionAsset.Load(\"%s\")", path.c_str());
 
     // ---- maps ----
-    ImGui::SeparatorText("Action Maps");
+    ui::SeparatorText("Action Maps");
     for (int i = 0; i < (int)maps.size(); ++i) {
         ImGui::PushID(i);
-        if (i) ImGui::SameLine();
-        if (ImGui::Selectable(maps[(size_t)i].value("name", std::string("Map")).c_str(), inputMap_ == i, 0,
+        if (i) ui::SameLine();
+        if (ui::Selectable(maps[(size_t)i].value("name", std::string("Map")).c_str(), inputMap_ == i, 0,
                               ImVec2(ImGui::CalcTextSize(maps[(size_t)i].value("name", std::string("Map")).c_str()).x + 8, 0))) {
             inputMap_ = i;
             inputAction_ = 0;
         }
         ImGui::PopID();
     }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("+##map")) {
+    ui::SameLine();
+    if (ui::SmallButton("+##map")) {
         maps.push_back(Json::object({{"name", "Map" + std::to_string(maps.size() + 1)}, {"actions", Json::array()}, {"bindings", Json::array()}}));
         inputMap_ = (int)maps.size() - 1;
         changed = true;
@@ -113,20 +114,20 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
     if (inputMap_ >= 0) {
         Json& map = maps[(size_t)inputMap_];
         std::string mapName = map.value("name", std::string());
-        BeginField("Map Name");
-        if (InputString("##mapname", mapName)) { map["name"] = mapName; changed = true; }
-        if (ImGui::SmallButton("Delete Map")) { maps.erase((size_t)inputMap_); inputMap_ = 0; changed = true; }
+        ui::BeginField("Map Name");
+        if (ui::InputString("##mapname", mapName)) { map["name"] = mapName; changed = true; }
+        if (ui::SmallButton("Delete Map")) { maps.erase((size_t)inputMap_); inputMap_ = 0; changed = true; }
         else {
             Json& actions = map["actions"];
             Json& bindings = map["bindings"];
             // ---- actions ----
-            ImGui::SeparatorText("Actions");
+            ui::SeparatorText("Actions");
             for (int a = 0; a < (int)actions.size(); ++a) {
                 ImGui::PushID(1000 + a);
-                if (ImGui::Selectable(actions[(size_t)a].value("name", std::string()).c_str(), inputAction_ == a)) inputAction_ = a;
+                if (ui::Selectable(actions[(size_t)a].value("name", std::string()).c_str(), inputAction_ == a)) inputAction_ = a;
                 ImGui::PopID();
             }
-            if (ImGui::SmallButton("+ Action")) {
+            if (ui::SmallButton("+ Action")) {
                 actions.push_back(Json::object({{"name", "Action" + std::to_string(actions.size() + 1)}, {"type", "Button"}}));
                 inputAction_ = (int)actions.size() - 1;
                 changed = true;
@@ -134,9 +135,9 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
             if (inputAction_ >= 0 && inputAction_ < (int)actions.size()) {
                 Json& act = actions[(size_t)inputAction_];
                 std::string oldName = act.value("name", std::string()), name = oldName;
-                ImGui::SeparatorText(("Action: " + oldName).c_str());
-                BeginField("Name");
-                if (InputString("##an", name) && !name.empty()) {
+                ui::SeparatorText(("Action: " + oldName).c_str());
+                ui::BeginField("Name");
+                if (ui::InputString("##an", name) && !name.empty()) {
                     act["name"] = name;
                     for (auto& b : bindings) if (b.value("action", std::string()) == oldName) b["action"] = name;
                     changed = true;
@@ -145,52 +146,52 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
                 static const char* kControls[] = {"Button", "Axis", "Vector2"};
                 std::string t = act.value("type", std::string("Button")), ct = act.value("expectedControlType", std::string("Button"));
                 int ti = t == "Value" ? 0 : t == "PassThrough" ? 2 : 1, ci = ct == "Axis" ? 1 : ct == "Vector2" ? 2 : 0;
-                BeginField("Action Type");
-                if (ImGui::Combo("##at", &ti, kTypes, 3)) { act["type"] = kTypes[ti]; changed = true; }
-                BeginField("Control Type");
-                if (ImGui::Combo("##ct", &ci, kControls, 3)) { act["expectedControlType"] = kControls[ci]; changed = true; }
+                ui::BeginField("Action Type");
+                if (ui::Combo("##at", &ti, kTypes, 3)) { act["type"] = kTypes[ti]; changed = true; }
+                ui::BeginField("Control Type");
+                if (ui::Combo("##ct", &ci, kControls, 3)) { act["expectedControlType"] = kControls[ci]; changed = true; }
                 std::string inter = act.value("interactions", std::string()), proc = act.value("processors", std::string());
-                BeginField("Interactions");
-                if (InputString("##ai", inter)) { act["interactions"] = inter; changed = true; }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("press | hold(duration=0.4) | tap(duration=0.2)");
-                BeginField("Processors");
-                if (InputString("##ap", proc)) { act["processors"] = proc; changed = true; }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("invert; scale(factor=2); normalize; clamp(min=0,max=1); stickDeadzone; axisDeadzone");
+                ui::BeginField("Interactions");
+                if (ui::InputString("##ai", inter)) { act["interactions"] = inter; changed = true; }
+                if (ui::IsItemHovered()) ui::SetTooltip("press | hold(duration=0.4) | tap(duration=0.2)");
+                ui::BeginField("Processors");
+                if (ui::InputString("##ap", proc)) { act["processors"] = proc; changed = true; }
+                if (ui::IsItemHovered()) ui::SetTooltip("invert; scale(factor=2); normalize; clamp(min=0,max=1); stickDeadzone; axisDeadzone");
 
                 // ---- bindings of the action ----
-                ImGui::SeparatorText("Bindings");
+                ui::SeparatorText("Bindings");
                 int removeAt = -1;
                 for (size_t bi = 0; bi < bindings.size(); ++bi) {
                     Json& b = bindings[bi];
                     if (b.value("action", std::string()) != name) continue;
                     ImGui::PushID(2000 + (int)bi);
                     bool part = b.value("isPartOfComposite", false), composite = b.value("isComposite", false);
-                    if (part) ImGui::Indent(18);
-                    if (ImGui::SmallButton("x")) removeAt = (int)bi;
-                    ImGui::SameLine();
+                    if (part) ui::Indent(18);
+                    if (ui::SmallButton("x")) removeAt = (int)bi;
+                    ui::SameLine();
                     if (composite) {
-                        ImGui::Text("%s (composite)", b.value("path", std::string()).c_str());
+                        ui::Text("%s (composite)", b.value("path", std::string()).c_str());
                     } else {
-                        if (part) { ImGui::TextUnformatted(b.value("name", std::string()).c_str()); ImGui::SameLine(110); }
+                        if (part) { ui::TextUnformatted(b.value("name", std::string()).c_str()); ui::SameLine(110); }
                         std::string p = b.value("path", std::string());
-                        ImGui::SetNextItemWidth(170);
-                        if (ImGui::BeginCombo("##path", p.c_str())) {
+                        ui::SetNextItemWidth(170);
+                        if (ui::BeginCombo("##path", p.c_str())) {
                             for (auto& c : ControlPaths())
-                                if (ImGui::Selectable(c.c_str(), c == p)) { b["path"] = c; changed = true; }
-                            ImGui::EndCombo();
+                                if (ui::Selectable(c.c_str(), c == p)) { b["path"] = c; changed = true; }
+                            ui::EndCombo();
                         }
-                        ImGui::SameLine();
+                        ui::SameLine();
                         std::string groups = b.value("groups", std::string());
-                        ImGui::SetNextItemWidth(80);
-                        if (InputString("##groups", groups)) { b["groups"] = groups; changed = true; }
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Control schemes (';'-separated)");
+                        ui::SetNextItemWidth(80);
+                        if (ui::InputString("##groups", groups)) { b["groups"] = groups; changed = true; }
+                        if (ui::IsItemHovered()) ui::SetTooltip("Control schemes (';'-separated)");
                         std::string bp = b.value("processors", std::string());
-                        ImGui::SameLine();
-                        ImGui::SetNextItemWidth(-FLT_MIN);
-                        if (InputString("##bp", bp)) { b["processors"] = bp; changed = true; }
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Processors of this binding");
+                        ui::SameLine();
+                        ui::SetNextItemWidth(-FLT_MIN);
+                        if (ui::InputString("##bp", bp)) { b["processors"] = bp; changed = true; }
+                        if (ui::IsItemHovered()) ui::SetTooltip("Processors of this binding");
                     }
-                    if (part) ImGui::Unindent(18);
+                    if (part) ui::Unindent(18);
                     ImGui::PopID();
                 }
                 if (removeAt >= 0) {
@@ -201,14 +202,14 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
                     bindings.erase(bindings.begin() + removeAt, bindings.begin() + (ptrdiff_t)end);
                     changed = true;
                 }
-                if (ImGui::SmallButton("+ Binding")) { bindings.push_back(Binding(name, "<Keyboard>/space")); changed = true; }
-                ImGui::SameLine();
-                if (ImGui::BeginCombo("##addcomp", "+ Composite", ImGuiComboFlags_NoArrowButton)) {
+                if (ui::SmallButton("+ Binding")) { bindings.push_back(Binding(name, "<Keyboard>/space")); changed = true; }
+                ui::SameLine();
+                if (ui::BeginCombo("##addcomp", "+ Composite", ImGuiComboFlags_NoArrowButton)) {
                     for (const char* k : {"2DVector", "1DAxis", "ButtonWithOneModifier"})
-                        if (ImGui::Selectable(k)) { AddComposite(bindings, name, k); changed = true; }
-                    ImGui::EndCombo();
+                        if (ui::Selectable(k)) { AddComposite(bindings, name, k); changed = true; }
+                    ui::EndCombo();
                 }
-                if (ImGui::SmallButton("Delete Action")) {
+                if (ui::SmallButton("Delete Action")) {
                     bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const Json& b) { return b.value("action", std::string()) == name; }),
                                    bindings.end());
                     actions.erase((size_t)inputAction_);
@@ -220,23 +221,23 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
     }
 
     // ---- control schemes ----
-    ImGui::SeparatorText("Control Schemes");
+    ui::SeparatorText("Control Schemes");
     Json& schemes = doc["controlSchemes"];
     int removeScheme = -1;
     for (size_t si = 0; si < schemes.size(); ++si) {
         ImGui::PushID(3000 + (int)si);
-        if (ImGui::SmallButton("x")) removeScheme = (int)si;
-        ImGui::SameLine();
+        if (ui::SmallButton("x")) removeScheme = (int)si;
+        ui::SameLine();
         std::string n = schemes[si].value("name", std::string());
-        ImGui::SetNextItemWidth(110);
-        if (InputString("##sn", n)) { schemes[si]["name"] = n; changed = true; }
-        ImGui::SameLine();
+        ui::SetNextItemWidth(110);
+        if (ui::InputString("##sn", n)) { schemes[si]["name"] = n; changed = true; }
+        ui::SameLine();
         for (const char* dev : {"Keyboard", "Mouse", "Gamepad"}) {
             Json& devs = schemes[si]["devices"];
             if (!devs.is_array()) devs = Json::array();
             bool on = std::find(devs.begin(), devs.end(), Json(dev)) != devs.end();
-            ImGui::SameLine();
-            if (ImGui::Checkbox(dev, &on)) {
+            ui::SameLine();
+            if (ui::Checkbox(dev, &on)) {
                 if (on) devs.push_back(dev);
                 else devs.erase(std::remove(devs.begin(), devs.end(), Json(dev)), devs.end());
                 changed = true;
@@ -245,7 +246,7 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
         ImGui::PopID();
     }
     if (removeScheme >= 0) { schemes.erase((size_t)removeScheme); changed = true; }
-    if (ImGui::SmallButton("+ Scheme")) { schemes.push_back(Json::object({{"name", "Scheme"}, {"devices", Json::array()}})); changed = true; }
+    if (ui::SmallButton("+ Scheme")) { schemes.push_back(Json::object({{"name", "Scheme"}, {"devices", Json::array()}})); changed = true; }
 
     if (changed) WriteTextFile(db.AbsolutePath(path), doc.dump(2) + "\n");
 }

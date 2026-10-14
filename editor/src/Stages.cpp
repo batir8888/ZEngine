@@ -1,6 +1,7 @@
 // Editing stages (FR-SV-10): Prefab Mode edits a prefab asset in isolation (the open scene is kept aside and restored,
 // instances update when the prefab is saved), and the preview stage renders assets in the Inspector.
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "imgui.h"
 #include "prism/Engine.h"
 #include "prism/Model.h"
@@ -100,24 +101,32 @@ bool EditorApp::ClosePrefabStage(bool discard) {
 
 void EditorApp::DrawStageBar(bool compact) {
     if (!stage_.active) return;
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.24f, 0.36f, 1));
-    ImGui::BeginChild("##stagebar", ImVec2(0, ImGui::GetFrameHeight() + 8), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
-    ImGui::SetCursorPosY(4);
-    if (ImGui::SmallButton("< Back")) ClosePrefabStage(false);
-    ImGui::SameLine();
-    if (!compact) {
-        ImGui::TextDisabled("%s  >", stage_.outerName.empty() ? "Untitled" : stage_.outerName.c_str());
-        ImGui::SameLine();
+    const bool tk = ui::Active();
+    if (!tk) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.24f, 0.36f, 1));
+        ImGui::BeginChild("##stagebar", ImVec2(0, ImGui::GetFrameHeight() + 8), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+        ImGui::SetCursorPosY(4);
     }
-    ImGui::Text("%s (%s)%s", Engine::Get().GetScene().name.c_str(), PrefabSystem::BaseOf(stage_.assetRef).empty() ? "Prefab" : "Prefab Variant",
+    if (ui::SmallButton("< Back")) ClosePrefabStage(false);
+    ui::SameLine();
+    if (!compact) {
+        ui::TextDisabled("%s  >", stage_.outerName.empty() ? "Untitled" : stage_.outerName.c_str());
+        ui::SameLine();
+    }
+    ui::Text("%s (%s)%s", Engine::Get().GetScene().name.c_str(), PrefabSystem::BaseOf(stage_.assetRef).empty() ? "Prefab" : "Prefab Variant",
                 Engine::Get().SceneDirty() ? "*" : "");
-    if (compact) { ImGui::EndChild(); ImGui::PopStyleColor(); return; }
-    ImGui::SameLine(ImGui::GetWindowWidth() - 190);
-    if (ImGui::SmallButton("Save")) SavePrefabStage();
-    ImGui::SameLine();
-    ImGui::Checkbox("Auto Save", &stage_.autoSave);
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
+    if (compact) {
+        if (!tk) { ImGui::EndChild(); ImGui::PopStyleColor(); }
+        return;
+    }
+    ui::SameLine(tk ? 0.0f : ImGui::GetWindowWidth() - 190);
+    if (ui::SmallButton("Save")) SavePrefabStage();
+    ui::SameLine();
+    ui::Checkbox("Auto Save", &stage_.autoSave);
+    if (!tk) {
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
 }
 
 // ------------------------------------------------------------------ preview stage
@@ -161,7 +170,7 @@ void EditorApp::DrawAssetPreview(const AssetRecord& rec) {
         preview_.radius = b.IsValid() ? std::max(Length(b.Extents()), 0.1f) : 1.0f;
     }
     if (!preview_.scene) return;
-    float size = std::min(ImGui::GetContentRegionAvail().x, 256.0f);
+    float size = std::min(ui::GetContentRegionAvail().x, 256.0f);
     int px = std::max(32, (int)size);
     if (!previewRT_) previewRT_ = renderer_.CreateRenderTarget(px, px);
     else renderer_.ResizeRenderTarget(*previewRT_, px, px);
@@ -178,16 +187,13 @@ void EditorApp::DrawAssetPreview(const AssetRecord& rec) {
     RendererStats keep = renderer_.Stats();
     renderer_.RenderScene(*preview_.scene, vp, *previewRT_);
     renderer_.RestoreStats(keep);   // previews do not count in the views' statistics
-    ImGui::SeparatorText("Preview");
-    ImVec2 at = ImGui::GetCursorScreenPos();
-    ImGui::Image((ImTextureID)(intptr_t)previewRT_->srv.Get(), ImVec2(size, size));
-    ImGui::SetCursorScreenPos(at);
-    ImGui::InvisibleButton("##previewdrag", ImVec2(size, size));
-    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 0)) {
-        preview_.yaw += ImGui::GetIO().MouseDelta.x * 0.5f;
-        preview_.pitch = std::clamp(preview_.pitch + ImGui::GetIO().MouseDelta.y * 0.5f, -85.0f, 85.0f);
+    ui::SeparatorText("Preview");
+    ImVec2 d = ui::DragImage("##previewdrag", (ImTextureID)(intptr_t)previewRT_->srv.Get(), ImVec2(size, size));
+    if (d.x != 0 || d.y != 0) {
+        preview_.yaw += d.x * 0.5f;
+        preview_.pitch = std::clamp(preview_.pitch + d.y * 0.5f, -85.0f, 85.0f);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag to rotate");
+    if (ui::IsItemHovered()) ui::SetTooltip("Drag to rotate");
 }
 
 }  // namespace prism::editor

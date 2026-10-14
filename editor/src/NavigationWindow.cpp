@@ -1,6 +1,7 @@
 // Navigation in the editor (FR-WLD-04): baking NavMeshSurfaces into .navmesh assets, area names and costs, and the
 // navmesh / agent path overlay in the Scene view.
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "DockUITK.h"
 #include "imgui.h"
 
@@ -63,15 +64,15 @@ void EditorApp::ClearNavSurface(NavMeshSurface& s) {
 
 void EditorApp::DrawNavSurfaceInspector(NavMeshSurface& s) {
     auto data = SurfaceData(s);
-    if (data) ImGui::TextDisabled("%zu walkable cells, %dx%d grid, %.2f m", data->spans.size(), data->width, data->depth, data->cell);
-    else ImGui::TextDisabled("Not baked");
-    if (ImGui::Button("Bake")) BakeNavSurface(s);
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!data && s.navMeshData.empty());
-    if (ImGui::Button("Clear")) ClearNavSurface(s);
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::Checkbox("Show NavMesh", &showNavMesh_);
+    if (data) ui::TextDisabled("%zu walkable cells, %dx%d grid, %.2f m", data->spans.size(), data->width, data->depth, data->cell);
+    else ui::TextDisabled("Not baked");
+    if (ui::Button("Bake")) BakeNavSurface(s);
+    ui::SameLine();
+    ui::BeginDisabled(!data && s.navMeshData.empty());
+    if (ui::Button("Clear")) ClearNavSurface(s);
+    ui::EndDisabled();
+    ui::SameLine();
+    ui::Checkbox("Show NavMesh", &showNavMesh_);
 }
 
 void EditorApp::DrawNavigationWindow() {
