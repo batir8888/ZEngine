@@ -41,7 +41,7 @@ size_t NextWord(const std::string& s, size_t i) {
     return i;
 }
 bool IsIn(const VisualElement* root, const VisualElement* e) { return e && (e == root || root->IsAncestorOf(e)); }
-float Scale(const VisualElement* e) { return e->GetPanel() ? e->GetPanel()->scale : 1.0f; }
+float Scale(const VisualElement* e) { return e->GetPanel() ? e->GetPanel()->TextScale() : 1.0f; }
 bool ParseBool(const std::string& v) { return v == "true" || v == "True" || v == "1"; }
 std::vector<std::string> SplitList(const std::string& v) {
     std::vector<std::string> out;

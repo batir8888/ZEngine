@@ -964,6 +964,8 @@ private:
         int scriptChangesWhilePlaying = 1;   // 0 after finished playing, 1 recompile and continue, 2 stop playing
         bool autoRefresh = true;
         int theme = 0;                       // 0 dark, 1 light
+        float uiScale = 1.0f;                // editor UI scale (0.75 .. 2)
+        int frameLimit = 0;                  // 0 VSync, > 0 FPS cap (VSync off), -1 unlimited
         bool consoleCollapse = false, consoleClearOnPlay = false, consoleClearOnBuild = true, consoleErrorPause = false;
         std::string shortcutProfile = "Default", layout = "Default";
     } prefs_;
@@ -971,6 +973,7 @@ private:
     uint64_t errorPauseSeen_ = 0;   // Log::ErrorCount() already handled by Error Pause
     void LoadPreferences();
     void SavePreferences();
+    void LimitFrameRate();   // waits out the rest of the frame when an FPS cap is set (Preferences > Frame rate limit)
     void DrawPreferences();
     bool showAnimation_ = false, showAnimator_ = false, showProfiler_ = false, profilerPaused_ = false, showLighting_ = false;
     int uiDragMode_ = 0;            // 0 none, 1 move, 2 resize (Game view, edit mode)

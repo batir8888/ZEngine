@@ -65,6 +65,12 @@ void AddFocusEvent(bool focused);
 // Win32 messages: returns true when consumed (result in `result`).
 bool ProcessMessage(void* hwnd, unsigned msg, uintptr_t wparam, intptr_t lparam, intptr_t& result);
 
+// UI scale: the editor is laid out in units that are `scale` back-buffer pixels each. NewFrame takes the size of the
+// back buffer in device pixels; IO.DisplaySize, mouse positions and everything drawn are in UI units. Takes effect
+// at the next NewFrame. GetUIScale / GetPixelRatio: device pixels per UI unit of the current frame.
+void SetUIScale(float scale);
+float GetUIScale();
+Vec2 GetPixelRatio();
 void NewFrame(float DeltaTime, Vec2 DisplaySize);
 // Draws the windows of this frame (back to front) into the back buffer.
 void Render(Renderer& renderer);

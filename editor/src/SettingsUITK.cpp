@@ -166,6 +166,49 @@ void EditorApp::BuildPreferencesUI(UITKForm& f) {
     f.Tip("Continue playing: running scripts switch to the new code and keep their serialized fields\n"
           "(OnDisable / OnEnable are called; coroutines and non-serialized state are lost).");
     f.End();
+
+    // Display: the interface scale and the FPS lock apply immediately and are stored per user.
+    f.BeginSection("Display");
+    static const float kScales[] = {0.75f, 0.9f, 1.0f, 1.1f, 1.25f, 1.5f, 1.75f, 2.0f};
+    f.Choice("UI scale", [] {
+                 std::vector<std::string> names;
+                 for (float s : kScales) names.push_back(std::to_string((int)std::lround(s * 100)) + "%");
+                 return names;
+             },
+             [this] {
+                 int best = 0;
+                 for (int i = 1; i < (int)std::size(kScales); ++i)
+                     if (std::fabs(kScales[i] - prefs_.uiScale) < std::fabs(kScales[best] - prefs_.uiScale)) best = i;
+                 return best;
+             },
+             [this](int i) {
+                 prefs_.uiScale = kScales[std::clamp(i, 0, (int)std::size(kScales) - 1)];
+                 SavePreferences();
+             });
+    f.Tip("Scales the whole editor interface (text, panels, menus). 3D views keep their sharpness.");
+    static const int kLimits[] = {0, 30, 60, 90, 120, 144, 165, 240, -1};
+    f.Choice("Frame rate limit", [] {
+                 std::vector<std::string> names;
+                 for (int l : kLimits) names.push_back(l == 0 ? "VSync" : l < 0 ? "Unlimited" : std::to_string(l) + " FPS");
+                 return names;
+             },
+             [this] {
+                 int best = 0;
+                 for (int i = 0; i < (int)std::size(kLimits); ++i) {
+                     if (kLimits[i] == prefs_.frameLimit) return i;
+                     if (kLimits[i] > 0 && prefs_.frameLimit > 0 &&
+                         std::abs(kLimits[i] - prefs_.frameLimit) < std::abs(kLimits[best] - prefs_.frameLimit)) best = i;
+                 }
+                 return best;
+             },
+             [this](int i) {
+                 prefs_.frameLimit = kLimits[std::clamp(i, 0, (int)std::size(kLimits) - 1)];
+                 SavePreferences();
+             });
+    f.Tip("VSync: one frame per monitor refresh.\n"
+          "A number caps the editor at that many frames per second (VSync off).\n"
+          "Unlimited renders as fast as possible and keeps a CPU core busy.");
+    f.End();
     ScriptSettingsUI(f, 0);   // [SettingsProvider] pages with SettingsScope.User
     f.End();
 }

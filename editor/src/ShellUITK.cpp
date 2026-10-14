@@ -334,8 +334,10 @@ int EditorApp::TitleBarHitTest(int x, int y) {
     UIToolkitHost* host = it->second->Host();
     Panel& p = host->Panel();
     Vec2 o = host->Origin();
+    Vec2 ratio = gui::GetPixelRatio();   // x, y: client pixels; the panel works in UI units
+    float ux = x / ratio.x, uy = y / ratio.y;
     // Buttons (menus, play controls, window buttons) and open menus keep the mouse; everything else is caption.
-    for (VisualElement* e = p.Pick({(x - o.x) / p.scale, (y - o.y) / p.scale}); e; e = e->Parent())
+    for (VisualElement* e = p.Pick({(ux - o.x) / p.scale, (uy - o.y) / p.scale}); e; e = e->Parent())
         if (dynamic_cast<Button*>(e) || e->HasClass("unity-menu-layer")) return HTCLIENT;
     return HTCAPTION;
 }
@@ -373,7 +375,7 @@ bool EditorApp::FrameMessage(void* hwndPtr, unsigned msg, uintptr_t wp, intptr_t
                     return true;
                 }
             }
-            result = pt.y < (LONG)kMenuBarHeight ? TitleBarHitTest(pt.x, pt.y) : HTCLIENT;
+            result = pt.y < (LONG)(kMenuBarHeight * gui::GetPixelRatio().y) ? TitleBarHitTest(pt.x, pt.y) : HTCLIENT;
             return true;
         }
         case WM_NCMOUSEMOVE:

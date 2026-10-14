@@ -630,7 +630,8 @@ void Painter::Text(const TextLayout& t, Vec2 origin, Color c) {
     Affine xf = transform;
     if (xf.b == 0 && xf.c == 0) {
         Vec2 o = xf.Apply(origin);
-        Vec2 snapped{std::round(o.x), std::round(o.y)};
+        float pr = std::max(pixelRatio, 0.01f);
+        Vec2 snapped{std::round(o.x * pr) / pr, std::round(o.y * pr) / pr};
         xf.tx += snapped.x - o.x;
         xf.ty += snapped.y - o.y;
     }
@@ -953,7 +954,7 @@ bool TextElement::SetAttribute(const std::string& attr, const std::string& value
 
 Vec2 TextElement::Measure(float width, int widthMode, float, int) {
     const ComputedStyle& s = Style();
-    float scale = GetPanel() ? GetPanel()->scale : 1.0f;
+    float scale = GetPanel() ? GetPanel()->TextScale() : 1.0f;
     bool wrap = !s.noWrap && widthMode != 0;
     Vec2 m = MeasureText(text_.empty() ? std::string(" ") : text_, s.font, s.fontSize, scale, widthMode != 0 ? width : 0.0f, wrap);
     if (text_.empty()) m.x = 0;
@@ -966,7 +967,7 @@ void TextElement::PaintContent(Painter& p) {
     if (text_.empty()) return;
     const ComputedStyle& s = Style();
     Rect cr = ContentRect();
-    float scale = GetPanel() ? GetPanel()->scale : 1.0f;
+    float scale = GetPanel() ? GetPanel()->TextScale() : 1.0f;
     std::string shown = text_;
     TextLayout t = LayoutText(shown, s.font, s.fontSize, scale, cr.w, !s.noWrap, s.textAlign, cr.w, s.letterSpacing);
     if (s.ellipsis && s.noWrap && t.width > cr.w + 0.5f && cr.w > 0) {
@@ -1220,6 +1221,7 @@ void Panel::Update(float dt) {
 void Panel::Paint(DrawList& out) {
     out.Clear();
     Painter p(out);
+    p.pixelRatio = renderScale;
     root_->Paint(p);
     overlay_->Paint(p);
     repaint_ = false;
@@ -1228,6 +1230,7 @@ void Panel::Paint(DrawList& out) {
 void Panel::PaintRoot(DrawList& out) {
     out.Clear();
     Painter p(out);
+    p.pixelRatio = renderScale;
     root_->Paint(p);
     repaint_ = false;
 }
@@ -1235,6 +1238,7 @@ void Panel::PaintRoot(DrawList& out) {
 void Panel::PaintOverlay(DrawList& out) {
     out.Clear();
     Painter p(out);
+    p.pixelRatio = renderScale;
     overlay_->Paint(p);
 }
 

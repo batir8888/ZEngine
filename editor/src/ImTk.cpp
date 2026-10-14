@@ -1508,7 +1508,7 @@ void Draw(const char* id, const Vec2& size, const std::function<void(Drawing&)>&
             d.p = &p;
             d.font = raw->Style().font;
             d.fontSize = raw->Style().fontSize > 0 ? raw->Style().fontSize : 13.0f;
-            d.scale = raw->GetPanel() ? raw->GetPanel()->scale : 1.0f;
+            d.scale = raw->GetPanel() ? raw->GetPanel()->TextScale() : 1.0f;
             it->second(d);
         };
         x->RegisterCallback(EventType::PointerDown, [raw](Event& ev) { if (ev.button == 0) raw->userJson["changed"] = true; });

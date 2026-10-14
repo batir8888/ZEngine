@@ -282,6 +282,7 @@ void UIToolkitHost::Draw(const char* id, Vec2 size) {
     Vec2 origin = gui::GetCursorScreenPos();
     origin_ = origin;
     uitk::Panel& p = *panel_;
+    p.SetRenderScale(gui::GetPixelRatio().x);   // text is rasterized for the UI scale the gui layer stretches by
     Vec2 logical{size.x / p.scale, size.y / p.scale};
     if (logical.x != p.Size().x || logical.y != p.Size().y) p.SetSize(logical.x, logical.y);
     if (p.Root()->HasClass("play-mode") != playMode) p.Root()->EnableClass("play-mode", playMode);

@@ -210,6 +210,7 @@ public:
     Affine transform;
     float opacity = 1;
     Rect clip{-1e6f, -1e6f, 2e6f, 2e6f};
+    float pixelRatio = 1;   // device pixels per painted unit (Panel::renderScale): text origins snap to this grid
 
     void FillRect(const Rect& r, Color c, const float radii[4] = nullptr);
     void Border(const Rect& r, const float widths[4], const Color colors[4], const float radii[4]);
@@ -465,6 +466,11 @@ public:
     Rect popupArea{0, 0, 0, 0};
     Rect PopupArea() const { return popupArea.w > 0 && popupArea.h > 0 ? popupArea : Rect{0, 0, size_.x, size_.y}; }
     float scale = 1;                                      // physical pixels per logical pixel
+    // Device pixels per drawn unit when the host stretches the painted panel (the editor's UI scale): text atlases are
+    // rasterized at scale * renderScale and glyphs snap to that pixel grid. 1: the panel is drawn 1:1.
+    float renderScale = 1;
+    float TextScale() const { return scale * renderScale; }
+    void SetRenderScale(float s) { if (s > 0 && s != renderScale) { renderScale = s; MarkAllDirty(); } }
     void AddThemeSheet(std::shared_ptr<StyleSheet> s);
     void ClearThemeSheets() { theme_.clear(); MarkAllDirty(); }
     const std::vector<std::shared_ptr<StyleSheet>>& ThemeSheets() const { return theme_; }

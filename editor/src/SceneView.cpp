@@ -827,8 +827,11 @@ void EditorApp::DrawSceneView() {
     Vec2 avail = gui::GetContentRegionAvail();
     if (avail.x < 8 || avail.y < 8) { gui::End(); return; }
     int w = (int)avail.x, h = (int)avail.y;
-    if (!sceneRT_) sceneRT_ = renderer_.CreateRenderTarget(w, h);
-    else renderer_.ResizeRenderTarget(*sceneRT_, w, h);
+    // The target has device resolution: the UI is drawn stretched by the UI scale, the image stays sharp.
+    Vec2 ratio = gui::GetPixelRatio();
+    int rtw = std::max(1, (int)std::lround(avail.x * ratio.x)), rth = std::max(1, (int)std::lround(avail.y * ratio.y));
+    if (!sceneRT_) sceneRT_ = renderer_.CreateRenderTarget(rtw, rth);
+    else renderer_.ResizeRenderTarget(*sceneRT_, rtw, rth);
     sceneSize_ = Vec2((float)w, (float)h);
     sceneImageSize_ = {(float)w, (float)h};
 
@@ -1322,7 +1325,13 @@ void EditorApp::DrawGameView() {
     if (size.w == 0) gameFitScale_ = std::min(gameFitScale_, 1.0f);
     float scale = gameScale_ > 0 ? gameScale_ : gameFitScale_;
     // Aspect/free sizes render at the displayed size (sharp), fixed resolutions at their own size.
-    if (size.w == 0) { rw *= scale; rh *= scale; scale = 1.0f; }
+    // (at the device resolution of the displayed size: the UI is stretched by the UI scale)
+    if (size.w == 0) {
+        Vec2 ratio = gui::GetPixelRatio();
+        rw *= scale * ratio.x;
+        rh *= scale * ratio.y;
+        scale = 1.0f / ratio.x;
+    }
     int iw = std::max(1, (int)rw), ih = std::max(1, (int)rh);
     if (!gameRT_) gameRT_ = renderer_.CreateRenderTarget(iw, ih);
     else if (gameRT_->width != iw || gameRT_->height != ih) renderer_.ResizeRenderTarget(*gameRT_, iw, ih);
@@ -1358,8 +1367,9 @@ void EditorApp::DrawGameView() {
     gameFocused_ = gui::IsWindowFocused();
 
     // Input mapping for scripts (pixels of the render target).
-    e.inputOrigin = {imgMin.x, imgMin.y};
-    e.inputScale = scale;
+    Vec2 ratio = gui::GetPixelRatio();   // window client pixels per UI unit
+    e.inputOrigin = {imgMin.x * ratio.x, imgMin.y * ratio.y};
+    e.inputScale = scale * ratio.x;
     e.screenWidth = iw;
     e.screenHeight = ih;
 
