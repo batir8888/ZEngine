@@ -25,6 +25,7 @@ const char* kConsoleUss = R"USS(
 .con-filter:hover { background-color: #464646; }
 .con-filter:checked { background-color: #505050; }
 .con-list { flex-grow: 1; }
+.con-empty { position: absolute; left: 0; right: 0; top: 46px; -unity-text-align: upper-center; color: #7F7F7F; }
 .con-row { flex-direction: row; align-items: center; height: 20px; padding-right: 6px; }
 .con-icon { width: 14px; height: 14px; margin: 0 5px 0 2px; flex-shrink: 0; }
 .con-row__text { flex-grow: 1; flex-shrink: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -102,6 +103,10 @@ void EditorApp::DrawUITKConsole() {
         auto* list = root->AddNew<ListView>();
         list->name = "list";
         list->AddClass("con-list");
+        auto* empty = root->AddNew<Label>();
+        empty->name = "empty";
+        empty->AddClass("con-empty");
+        empty->pickingMode = PickingMode::Ignore;
         list->fixedItemHeight = 20;
         list->makeItem = [] {
             auto row = std::make_unique<VisualElement>();
@@ -207,6 +212,9 @@ void EditorApp::DrawUITKConsole() {
         list->RefreshItems();
         if (autoScroll_ && atBottom && g_con.rows.size() > g_con.lastCount && !g_con.rows.empty()) list->ScrollToItem((int)g_con.rows.size() - 1);
         g_con.lastCount = g_con.rows.size();
+        auto* empty = root->Q<Label>("empty");
+        empty->SetText(logCache_.empty() ? "No messages" : "No messages match the search and level filters");
+        empty->SetStyle("display", g_con.rows.empty() ? "" : "none");
         int sel = -1;
         for (size_t i = 0; i < g_con.rows.size(); ++i) if ((int)g_con.rows[i].index == selectedLog_) sel = (int)i;
         list->SetSelection(sel >= 0 ? std::vector<int>{sel} : std::vector<int>{}, false);

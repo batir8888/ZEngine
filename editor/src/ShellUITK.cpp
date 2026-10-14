@@ -23,6 +23,10 @@ const char* kShellUss = R"USS(
 .tb-side--right { justify-content: flex-end; }
 .tb-center { flex-direction: row; align-items: center; flex-shrink: 0; margin: 0 10px; }
 .tb-logo { width: 38px; height: 100%; flex-shrink: 0; }
+.tb-burger { display: none; }
+.tb--narrow .tb-burger { display: flex; }
+.tb--narrow .tb-menus, .tb--narrow .tb-title { display: none; }
+.tb--narrow .tb-side { flex-basis: auto; }
 .tb-title { color: #808080; padding: 0 10px 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; min-width: 0; }
 .tb .unity-button {
     min-height: 0; height: 22px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: 3px;
@@ -136,12 +140,25 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
         Tri(p, {cx, cy - 9}, {cx + 8, cy + 6}, {cx - 8, cy + 6}, {0.86f, 0.86f, 0.90f, 1});
         Tri(p, {cx, cy - 5.2f}, {cx + 4.9f, cy + 4}, {cx - 4.9f, cy + 4}, {0.098f, 0.098f, 0.098f, 1});
     };
+    Button* burger = IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, icons::Id::Menu, c);
+    }, nullptr, "tb-icon tb-burger");
+    burger->tooltip = "Menu";
+    burger->clicked = [this, burger] {
+        Rect wb = burger->WorldBound();
+        OpenMenu([this] { BuildMainMenus(); }, ToScreen(burger, {wb.x, wb.Bottom() + 2}));
+    };
     VisualElement* menus = f.BeginBox("tb-menus");
     menus->SetStyle("flex-direction", "row");
     menus->SetStyle("height", "100%");
     if (hasProject_) BuildMenuBarUI(f);
     f.End();
     Label* title = f.Text("", "tb-title");
+    f.OnSync([this, root = f.Root()] {
+        float w = root->Layout().w;
+        bool narrow = hasProject_ && w > 0 && w < 960;   // below this the menus and the right-hand tools collide
+        if (root->HasClass("tb--narrow") != narrow) root->EnableClass("tb--narrow", narrow);
+    });
     f.OnSync([this, title, &e] {
         std::string t = "Prism Editor";
         if (hasProject_) t = Narrow(projectRoot_.filename().wstring()) + "  \xC2\xB7  " + e.GetScene().name + (e.SceneDirty() ? "*" : "");

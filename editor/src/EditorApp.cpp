@@ -441,6 +441,7 @@ void EditorApp::MainLoop() {
         }
         gui::NewFrame(deltaTime_, Vec2((float)window_.Width(), (float)window_.Height()));
         gui::SetWorkInsets(kMenuBarHeight + (hasProject_ && safeMode_ ? kSafeModeBarHeight : 0.0f), hasProject_ ? kStatusBarHeight : 0.0f);
+        UIToolkitHost::playMode = hasProject_ && Engine::Get().State() != PlayState::Edit;
 
         if (hasProject_) {
             UpdateBackgroundTasks();
