@@ -49,6 +49,7 @@ GameObject* EditorApp::PickObject(const Ray& ray, const Mat4& view, float viewHe
     float bestDist = 1e30f;
     pickIgnore_ = sceneHidden_;
     pickIgnore_.insert(scenePickLocked_.begin(), scenePickLocked_.end());
+    AddLayerIgnores(pickIgnore_, true);
     if (Raycast(scene, ray, hit, 0.0f, &pickIgnore_)) {
         best = hit.object;
         bestDist = hit.distance;
@@ -56,7 +57,7 @@ GameObject* EditorApp::PickObject(const Ray& ray, const Mat4& view, float viewHe
     // Cameras and lights have no mesh: pick them through a small sphere around their position.
     for (GameObject* go : scene.Objects()) {
         if (!go->GetComponent<Camera>() && !go->GetComponent<Light>()) continue;
-        if (!go->ActiveInHierarchy() || !IsPickable(go->id)) continue;
+        if (!go->ActiveInHierarchy() || !IsScenePickable(*go)) continue;
         Vec3 p = go->transform->Position();
         float radius = std::max(Length(p - cam_.position) * 0.035f, 0.05f);
         Vec3 oc = p - ray.origin;
@@ -144,7 +145,7 @@ bool EditorApp::NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, 
     float W = sceneImageSize_.x, H = sceneImageSize_.y, best = maxPx * maxPx;
     bool found = false;
     for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+        if (!go->ActiveInHierarchy() || !IsSceneVisible(*go)) continue;
         bool inSel = false;
         for (Transform* t = go->transform; t; t = t->Parent()) if (only ? t->gameObject == only : IsSelected(t->gameObject->id)) inSel = true;
         if (only ? !inSel : inSel) continue;   // vertex grab: the selection only; target: everything else
@@ -165,9 +166,28 @@ bool EditorApp::NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, 
     return found;
 }
 
+void EditorApp::AddLayerIgnores(std::unordered_set<ObjectId>& set, bool locked) const {
+    uint32_t mask = layerHidden_ | (locked ? layerLocked_ : 0u);
+    if (!mask) return;
+    for (GameObject* go : Engine::Get().GetScene().Objects())
+        if ((mask >> (go->layer & 31)) & 1u) set.insert(go->id);
+}
+
+// Pivot: the active object's position. Center: the centre of the selected objects' bounds (positions without bounds).
+Vec3 EditorApp::HandlePosition(GameObject& go) {
+    if (!handleCenter_) return go.transform->Position();
+    AABB box;
+    for (GameObject* g : SelectedObjects()) {
+        AABB b;
+        if (GetObjectBounds(*g, b)) box.Encapsulate(b);
+        else box.Encapsulate(g->transform->Position());
+    }
+    return box.IsValid() ? (box.min + box.max) * 0.5f : go.transform->Position();
+}
+
 void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, const Mat4& view, float aspect, bool hovered) {
     Transform* t = go.transform;
-    Vec3 pos = t->Position();
+    Vec3 pos = HandlePosition(go);
     float size = GizmoSize(pos);
     Mat4 viewProj = view * sceneProj_;
     float W = sceneImageSize_.x, H = sceneImageSize_.y;
@@ -186,10 +206,8 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
     float scaleAt = transformTool ? size * 0.55f : size;
 
     auto applyToGroup = [&](const Vec3& delta) {
-        for (auto& gs : groupStart_) {
-            if (gs.id == go.id) continue;
+        for (auto& gs : groupStart_)
             if (GameObject* g = scene.Find(gs.id)) g->transform->SetPosition(gs.pos + delta);
-        }
     };
 
     if (!gizmo_.dragging) {
@@ -337,7 +355,6 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
             if (inc) delta = std::round(delta / snap_.move) * snap_.move;
             Vec3 np = gizmo_.startPos + gizmo_.axisDir * delta;
             if (!localSpace_ && snap_.grid) np = snapGrid(np, gizmo_.activeAxis);
-            t->SetPosition(np);
             applyToGroup(np - gizmo_.startPos);
             MarkChanged("Move");
             break;
@@ -346,6 +363,7 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
             Vec3 np = gizmo_.startPos;
             if (io.ctrl && io.shift) {   // surface snapping
                 std::unordered_set<ObjectId> ignore = sceneHidden_;
+                AddLayerIgnores(ignore, false);
                 for (auto& gs : groupStart_) {
                     if (GameObject* g = scene.Find(gs.id)) {
                         std::vector<Transform*> stack{g->transform};
@@ -367,7 +385,6 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
                     np = snapGrid(gizmo_.startPos + d, -1);
                 }
             }
-            t->SetPosition(np);
             applyToGroup(np - gizmo_.startPos);
             MarkChanged("Move");
             break;
@@ -378,13 +395,13 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
             bool ok = NearestVertex(nullptr, m, 14.0f, target);
             if (!ok) {
                 std::unordered_set<ObjectId> ignore = sceneHidden_;
+                AddLayerIgnores(ignore, false);
                 for (auto& gs : groupStart_) ignore.insert(gs.id);
                 RaycastHit hit;
                 if (Raycast(scene, ray, hit, 0.0f, &ignore)) { target = hit.point; ok = true; }
             }
             if (ok) {
                 Vec3 np = target - gizmo_.grabOffset;
-                t->SetPosition(np);
                 applyToGroup(np - gizmo_.startPos);
                 gizmo_.vertexMarker = true;
                 gizmo_.vertexPos = target;
@@ -400,8 +417,9 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
             if (inc) ang = std::round(ang / snap_.rotate) * snap_.rotate;
             Quat dq = Quat::AngleAxis(ang, gizmo_.axisDir);
             t->SetRotation(dq * gizmo_.startRot);
+            // Pivot: the others turn around the active object; Center: everything turns around the centre.
             for (auto& gs : groupStart_) {
-                if (gs.id == go.id) continue;
+                if (gs.id == go.id && !handleCenter_) continue;
                 if (GameObject* g = scene.Find(gs.id)) {
                     g->transform->SetPosition(gizmo_.startPos + dq.Rotate(gs.pos - gizmo_.startPos));
                     g->transform->SetRotation(dq * gs.rot);
@@ -429,9 +447,15 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
             t->localScale = scaled(gizmo_.startScale);
             t->MarkDirty();
             for (auto& gs : groupStart_) {
-                if (gs.id == go.id) continue;
+                if (gs.id == go.id && !handleCenter_) continue;
                 if (GameObject* g = scene.Find(gs.id)) {
                     g->transform->localScale = scaled(gs.scale);
+                    if (handleCenter_) {   // Center: the offsets from the centre scale too
+                        Vec3 off = gs.pos - gizmo_.startPos;
+                        if (gizmo_.activeKind == kScaleAll) off = off * factor;
+                        else off = off + gizmo_.axisDir * (Dot(off, gizmo_.axisDir) * (factor - 1.0f));
+                        g->transform->SetPosition(gizmo_.startPos + off);
+                    }
                     g->transform->MarkDirty();
                 }
             }
@@ -448,7 +472,6 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
             if (inc) { du = std::round(du / snap_.move) * snap_.move; dv = std::round(dv / snap_.move) * snap_.move; }
             if (gizmo_.activeKind == kRectMove) {
                 Vec3 np = snapGrid(gizmo_.startPos + r.u * du + r.v * dv, -1);
-                t->SetPosition(np);
                 applyToGroup(np - gizmo_.startPos);
                 MarkChanged("Move");
                 break;
@@ -484,7 +507,7 @@ void EditorApp::UpdateGizmo(UITKCanvas& io, GameObject& go, const Ray& ray, cons
 // The transform tools' handles, drawn on the Scene view canvas as screen-space vector shapes (anti-aliased strokes,
 // cones, caps), like Unity's Handles over the scene.
 void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
-    Vec3 pos = go.transform->Position();
+    Vec3 pos = HandlePosition(go);
     float size = GizmoSize(pos);
     const Vec3 camPos = cam_.position, camFwd = cam_.Forward(), camRight = cam_.Right(), camUp = cam_.Up();
     const Mat4 viewProj = sceneView_ * sceneProj_;
@@ -741,7 +764,7 @@ void EditorApp::DrawPhysicsDebug() {
     physDebugStats_ = {};
     if (physDebug_.colliders) {
         for (GameObject* go : scene.Objects()) {
-            if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+            if (!go->ActiveInHierarchy() || !IsSceneVisible(*go)) continue;
             bool hasCollider = false;
             for (auto& c : go->Components())
                 if (dynamic_cast<Collider*>(c.get()) || dynamic_cast<CharacterController*>(c.get())) hasCollider = true;
@@ -1006,7 +1029,7 @@ GameObject* EditorApp::DrawSceneIcons(UITKCanvas& dl, bool pickable) {
     struct Icon { GameObject* go; Vec2 p; float depth; int kind; bool selected; Color tint; };
     std::vector<Icon> icons;
     for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+        if (!go->ActiveInHierarchy() || !IsSceneVisible(*go)) continue;
         Vec3 p = go->transform->Position();
         float depth = Dot(p - camPos, camFwd);
         if (!cam_.ortho && depth < 0.05f) continue;
@@ -1203,7 +1226,7 @@ void EditorApp::BoxSelect(const Vec2& a, const Vec2& b, const Vec2& imgMin, cons
     Mat4 viewProj = sceneView_ * sceneProj_;
     std::vector<ObjectId> hits;
     for (GameObject* go : Engine::Get().GetScene().Objects()) {
-        if (!go->ActiveInHierarchy() || !IsPickable(go->id)) continue;
+        if (!go->ActiveInHierarchy() || !IsScenePickable(*go)) continue;
         AABB bounds;
         Vec3 p = GetObjectBounds(*go, bounds) ? (bounds.min + bounds.max) * 0.5f : go->transform->Position();
         Vec3 viewPos = sceneView_.TransformPoint(p);
@@ -1393,7 +1416,7 @@ void EditorApp::BuildSceneOverlays() {
         for (const auto& l : e.GizmoLines()) renderer_.DrawLine(l.a, l.b, l.color, true);   // OnDrawGizmos...
         // Cameras and lights.
         for (GameObject* go : scene.Objects()) {
-            if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+            if (!go->ActiveInHierarchy() || !IsSceneVisible(*go)) continue;
             bool selected = IsSelected(go->id);
             Vec3 p = go->transform->Position();
             float s = GizmoSize(p) * 0.12f;
@@ -1552,6 +1575,7 @@ void EditorApp::RenderViews() {
         vp.useSkybox = sceneFx_.skybox && drawMode_ != (int)DrawMode::Overdraw;
         if (drawMode_ == (int)DrawMode::Overdraw) vp.clearColor = {0, 0, 0, 1};
         vp.hidden = sceneHidden_.empty() ? nullptr : &sceneHidden_;
+        vp.cullingMask = (int)~layerHidden_;
         // Toolbar switches: scene lights or a light from behind the camera, fog, particles, post-processing.
         vp.sceneLighting = sceneFx_.lighting;
         vp.defaultLightDir = Normalize(cam_.Forward() + Vec3(0, -0.6f, 0) + cam_.Right() * 0.3f);

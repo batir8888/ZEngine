@@ -647,6 +647,9 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "redo") DoRedo();
             else if (c == "save") SaveCurrentScene(false);
             else if (c == "backup") BackupScene();
+            else if (c.rfind("select-add:", 0) == 0) {   // adds an object to the selection (Ctrl+click)
+                if (GameObject* go = Engine::Get().GetScene().FindByName(c.substr(11))) ToggleSelect(go->id);
+            }
             else if (c == "tool-move") tool_ = Tool::Move;
             else if (c == "tool-rotate") tool_ = Tool::Rotate;
             else if (c == "tool-scale") tool_ = Tool::Scale;

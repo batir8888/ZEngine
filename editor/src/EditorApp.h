@@ -228,6 +228,18 @@ private:
     void SetSceneFlag(std::unordered_set<ObjectId>& set, GameObject& go, bool on, bool recursive);
     bool IsSceneHidden(ObjectId id) const { return sceneHidden_.count(id) != 0; }
     bool IsPickable(ObjectId id) const { return !sceneHidden_.count(id) && !scenePickLocked_.count(id); }
+    // Scene view visibility and picking of an object: its own flags and its layer's (the Scene toolbar's Layers menu).
+    bool IsSceneVisible(const GameObject& go) const { return !sceneHidden_.count(go.id) && !((layerHidden_ >> (go.layer & 31)) & 1u); }
+    bool IsScenePickable(const GameObject& go) const {
+        return IsSceneVisible(go) && !scenePickLocked_.count(go.id) && !((layerLocked_ >> (go.layer & 31)) & 1u);
+    }
+    // Adds the objects on hidden (and, with `locked`, pick-locked) layers to a raycast ignore set.
+    void AddLayerIgnores(std::unordered_set<ObjectId>& set, bool locked) const;
+    void DrawLayersMenu();
+    uint32_t layerHidden_ = 0, layerLocked_ = 0;   // Scene view: layers not drawn / not pickable (bit = layer index)
+    // Tool handle position: the active object's pivot, or the centre of the selection's bounds.
+    bool handleCenter_ = false;
+    Vec3 HandlePosition(GameObject& go);
     void BoxSelect(const Vec2& a, const Vec2& b, const Vec2& imgMin, const Vec2& imgSize, bool additive);
     void AlignSceneView(const Vec3& forward);
     void DrawGameView();
