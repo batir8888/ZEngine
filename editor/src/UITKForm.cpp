@@ -111,9 +111,9 @@ void ShowSearchPopup(Panel& panel, Vec2 pos, float width, std::vector<std::pair<
     layer->RegisterCallback(EventType::PointerDown, [pp](Event& e) { if (e.target == e.currentTarget) { CloseMenus(*pp); e.StopPropagation(); } });
     auto box = std::make_unique<VisualElement>();
     box->AddClass("prism-search-popup");
-    Vec2 sz = panel.Size();
+    Rect area = panel.PopupArea();
     float w = std::max(width, 220.0f), h = 262;
-    float x = std::min(pos.x, std::max(0.0f, sz.x - w)), y = pos.y + h > sz.y ? std::max(0.0f, pos.y - h - 22) : pos.y;
+    float x = std::max(area.x, std::min(pos.x, area.Right() - w)), y = pos.y + h > area.Bottom() ? std::max(area.y, pos.y - h - 22) : pos.y;
     char b[160];
     std::snprintf(b, sizeof(b), "position: absolute; left: %gpx; top: %gpx; width: %gpx", x, y, w);
     box->SetInlineStyle(b);
@@ -615,7 +615,7 @@ void UITKForm::Sync() {
 }
 
 // ------------------------------------------------------------------ window
-void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss) {
+void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height) {
     if (!host_) {
         host_ = std::make_unique<UIToolkitHost>(renderer, name);
         if (uss) host_->Panel().AddThemeSheet(StyleSheet::Parse(uss, std::string("builtin:") + name + ".uss"));
@@ -624,7 +624,7 @@ void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<
         build(*form_);
     }
     form_->Sync();
-    host_->Draw(name);
+    host_->Draw(name, ImVec2(0, height));
 }
 
 void UITKWindow::Reset() {

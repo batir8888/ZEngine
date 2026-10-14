@@ -104,6 +104,8 @@ void UIToolkitHost::Input(ImVec2 origin, bool hovered, bool active) {
         if (ImGui::IsMouseReleased(b) && (hovered || active || captured || p.PointerCapture())) p.PointerUp(m, b, mods);
     }
     if (hovered && (io.MouseWheel != 0 || io.MouseWheelH != 0)) p.Wheel(m, {-io.MouseWheelH, -io.MouseWheel}, mods);
+    // An element focused from code (e.g. a search box) takes the keyboard while its window is focused.
+    if (!focused_ && p.Focused() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) focused_ = true;
     if (focused_ && p.Focused() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
         for (ImGuiKey k : kKeys) {
             if (ImGui::IsKeyPressed(k, true)) p.KeyDown(MapKey(k), mods);
@@ -327,6 +329,45 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     }
     // ImGui widgets of IMGUIContainers take the mouse when they are hovered or in use.
     if (ImGui::IsAnyItemActive() && !active) hovered = false;
+    // Popups may reach outside the panel (toolbar dropdowns, lists near a window's edge): they get an input window
+    // of their own on top and are painted in the foreground.
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    p.popupArea = {(vp->WorkPos.x - origin.x) / p.scale, (vp->WorkPos.y - origin.y) / p.scale, vp->WorkSize.x / p.scale, vp->WorkSize.y / p.scale};
+    bool escaping = false;
+    if (p.Overlay()->ChildCount() > 0) {
+        uitk::Rect u{0, 0, 0, 0};
+        bool any = false;
+        for (int i = 0; i < p.Overlay()->ChildCount(); ++i) {
+            uitk::VisualElement* layer = p.Overlay()->ChildAt(i);
+            for (int j = 0; j < layer->ChildCount(); ++j) {
+                uitk::Rect r = layer->ChildAt(j)->WorldBound();
+                if (!any) { u = r; any = true; continue; }
+                float x0 = std::min(u.x, r.x), y0 = std::min(u.y, r.y);
+                u = {x0, y0, std::max(u.Right(), r.Right()) - x0, std::max(u.Bottom(), r.Bottom()) - y0};
+            }
+        }
+        escaping = any && (u.x < 0 || u.y < 0 || u.Right() > p.Size().x + 0.5f || u.Bottom() > p.Size().y + 0.5f);
+        if (escaping) {
+            ImVec2 a(origin.x + u.x * p.scale, origin.y + u.y * p.scale), sz(u.w * p.scale, u.h * p.scale);
+            ImGui::SetNextWindowPos(a);
+            ImGui::SetNextWindowSize(sz);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+            std::string wid = std::string("##uitkpopup_") + id + std::to_string((uintptr_t)this);
+            ImGui::Begin(wid.c_str(), nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
+                                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking |
+                                                   ImGuiWindowFlags_NoMove);
+            ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+            ImGui::InvisibleButton("##hit", sz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+            bool ph = ImGui::IsItemHovered(), pa = ImGui::IsItemActive();
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            hovered = hovered || ph;
+            active = active || pa;
+        }
+        // A click outside the panel and its popups closes them.
+        if (!hovered && !active && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) uitk::CloseMenus(p);
+    }
     // Pick mode (UI Toolkit Debugger): clicks select elements instead of reaching the panel.
     if (pickMode && hovered) {
         if (ImGui::IsMouseClicked(0)) {
@@ -349,7 +390,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     if (popup) ImGui::PopItemFlag();
     if (popup) {
         p.PaintOverlay(list_);
-        Emit(ImGui::GetWindowDrawList(), origin);
+        Emit(escaping ? ImGui::GetForegroundDrawList() : ImGui::GetWindowDrawList(), origin);
     }
     DrawDebugOverlay(origin, hovered);
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + size.y));

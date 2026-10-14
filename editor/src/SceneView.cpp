@@ -777,49 +777,59 @@ void EditorApp::DrawSceneView() {
     SyncSceneVisibility();
     DrawStageBar();
 
-    // Compact options row.
-    ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
-    static const char* kDrawModes[] = {"Shaded", "Wireframe", "Shaded Wireframe", "Unlit", "Lighting Only", "Normals", "UV Checker", "Overdraw", "Mipmaps"};
-    ImGui::SetNextItemWidth(130);
-    if (ImGui::BeginCombo("##drawmode", kDrawModes[std::clamp(drawMode_, 0, 8)])) {
-        for (int m = 0; m < 9; ++m) {
-            if (m == 3 || m == 5) ImGui::Separator();
-            if (ImGui::Selectable(kDrawModes[m], m == drawMode_)) drawMode_ = m;
+    // Options row: a UI Toolkit strip (the IMGUI row when toolkit windows are off); its menus stay ImGui popups.
+    if (uitkWindowsEnabled_) {
+        ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 28);
+        if (snapMenuRequest_) { scenePopup_ = "##snapmenu"; snapMenuRequest_ = false; }
+        if (!scenePopup_.empty()) { ImGui::OpenPopup(scenePopup_.c_str()); scenePopup_.clear(); }
+        if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
+        if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }
+        if (ImGui::BeginPopup("##overlaymenu")) { DrawOverlayMenu(); ImGui::EndPopup(); }
+    } else {
+        // Compact options row.
+        ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
+        static const char* kDrawModes[] = {"Shaded", "Wireframe", "Shaded Wireframe", "Unlit", "Lighting Only", "Normals", "UV Checker", "Overdraw", "Mipmaps"};
+        ImGui::SetNextItemWidth(130);
+        if (ImGui::BeginCombo("##drawmode", kDrawModes[std::clamp(drawMode_, 0, 8)])) {
+            for (int m = 0; m < 9; ++m) {
+                if (m == 3 || m == 5) ImGui::Separator();
+                if (ImGui::Selectable(kDrawModes[m], m == drawMode_)) drawMode_ = m;
+            }
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    ImGui::Checkbox("Grid", &showGrid_);
-    ImGui::SameLine();
-    ImGui::Checkbox("Gizmos", &showGizmos_);
-    ImGui::SameLine(0, 2);
-    if (ImGui::ArrowButton("##gizmocats", ImGuiDir_Down)) ImGui::OpenPopup("##gizmomenu");
-    if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
-    ImGui::SameLine();
-    if (ImGui::Button(snap_.grid ? "Snap: Grid" : "Snap") || snapMenuRequest_) { ImGui::OpenPopup("##snapmenu"); snapMenuRequest_ = false; }
-    if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }
-    ImGui::SameLine();
-    if (ImGui::Button("Overlays")) ImGui::OpenPopup("##overlaymenu");
-    if (ImGui::BeginPopup("##overlaymenu")) { DrawOverlayMenu(); ImGui::EndPopup(); }
-    ImGui::SameLine();
-    bool mode2D = cam_.mode2D;
-    if (ImGui::Checkbox("2D", &mode2D)) {
-        cam_.mode2D = mode2D;
-        viewAnim_ = false;
-        if (mode2D) {
-            cam_.ortho3D = cam_.ortho;
-            cam_.ortho = true;
-            cam_.yaw = 0;
-            cam_.pitch = 0;
-        } else {
-            cam_.ortho = cam_.ortho3D;
+        ImGui::SameLine();
+        ImGui::Checkbox("Grid", &showGrid_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Gizmos", &showGizmos_);
+        ImGui::SameLine(0, 2);
+        if (ImGui::ArrowButton("##gizmocats", ImGuiDir_Down)) ImGui::OpenPopup("##gizmomenu");
+        if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button(snap_.grid ? "Snap: Grid" : "Snap") || snapMenuRequest_) { ImGui::OpenPopup("##snapmenu"); snapMenuRequest_ = false; }
+        if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }
+        ImGui::SameLine();
+        if (ImGui::Button("Overlays")) ImGui::OpenPopup("##overlaymenu");
+        if (ImGui::BeginPopup("##overlaymenu")) { DrawOverlayMenu(); ImGui::EndPopup(); }
+        ImGui::SameLine();
+        bool mode2D = cam_.mode2D;
+        if (ImGui::Checkbox("2D", &mode2D)) {
+            cam_.mode2D = mode2D;
+            viewAnim_ = false;
+            if (mode2D) {
+                cam_.ortho3D = cam_.ortho;
+                cam_.ortho = true;
+                cam_.yaw = 0;
+                cam_.pitch = 0;
+            } else {
+                cam_.ortho = cam_.ortho3D;
+            }
         }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(70);
+        ImGui::DragFloat("FOV", &cam_.fov, 0.5f, 20, 110, "%.0f");
+        ImGui::PopStyleVar();
     }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(70);
-    ImGui::DragFloat("FOV", &cam_.fov, 0.5f, 20, 110, "%.0f");
-    ImGui::PopStyleVar();
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -1219,66 +1229,72 @@ void EditorApp::DrawGameView() {
     if (!open) { ImGui::End(); gameHovered_ = gameFocused_ = false; return; }
     if (gameSizes_.empty()) LoadGameViewSettings();
 
-    // ---- toolbar
-    bool changed = false;
-    ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
-    ImGui::SetNextItemWidth(150);
-    gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
-    if (ImGui::BeginCombo("##gamesize", gameSizes_[(size_t)gameSizeIndex_].name.c_str())) {
-        for (int i = 0; i < (int)gameSizes_.size(); ++i) {
-            if (i == builtinGameSizes_) ImGui::Separator();
-            ImGui::PushID(i);
-            if (ImGui::Selectable(gameSizes_[(size_t)i].name.c_str(), i == gameSizeIndex_)) { gameSizeIndex_ = i; changed = true; }
-            if (i >= builtinGameSizes_ && ImGui::BeginPopupContextItem("##custom")) {
-                if (ImGui::MenuItem("Remove")) {
-                    gameSizes_.erase(gameSizes_.begin() + i);
-                    if (gameSizeIndex_ >= (int)gameSizes_.size()) gameSizeIndex_ = 0;
-                    changed = true;
+    // ---- toolbar (UI Toolkit; the IMGUI row when toolkit windows are off)
+    if (uitkWindowsEnabled_) {
+        gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
+        ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 56.0f : 28.0f);
+    } else {
+        bool changed = false;
+        ImGui::SetCursorPos(ImVec2(6, ImGui::GetCursorPosY() + 4));   // below the dock tab bar
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
+        ImGui::SetNextItemWidth(150);
+        gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
+        if (ImGui::BeginCombo("##gamesize", gameSizes_[(size_t)gameSizeIndex_].name.c_str())) {
+            for (int i = 0; i < (int)gameSizes_.size(); ++i) {
+                if (i == builtinGameSizes_) ImGui::Separator();
+                ImGui::PushID(i);
+                if (ImGui::Selectable(gameSizes_[(size_t)i].name.c_str(), i == gameSizeIndex_)) { gameSizeIndex_ = i; changed = true; }
+                if (i >= builtinGameSizes_ && ImGui::BeginPopupContextItem("##custom")) {
+                    if (ImGui::MenuItem("Remove")) {
+                        gameSizes_.erase(gameSizes_.begin() + i);
+                        if (gameSizeIndex_ >= (int)gameSizes_.size()) gameSizeIndex_ = 0;
+                        changed = true;
+                        ImGui::EndPopup();
+                        ImGui::PopID();
+                        break;
+                    }
                     ImGui::EndPopup();
-                    ImGui::PopID();
-                    break;
                 }
-                ImGui::EndPopup();
+                ImGui::PopID();
             }
-            ImGui::PopID();
+            ImGui::Separator();
+            ImGui::TextDisabled("Custom size");
+            ImGui::SetNextItemWidth(70);
+            ImGui::InputInt("##cw", &customGameW_, 0);
+            ImGui::SameLine();
+            ImGui::TextUnformatted("x");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70);
+            ImGui::InputInt("##ch", &customGameH_, 0);
+            ImGui::SameLine();
+            if (ImGui::Button("Add") && customGameW_ > 0 && customGameH_ > 0) {
+                gameSizes_.push_back({std::to_string(customGameW_) + "x" + std::to_string(customGameH_), customGameW_, customGameH_, 0});
+                gameSizeIndex_ = (int)gameSizes_.size() - 1;
+                changed = true;
+            }
+            ImGui::EndCombo();
         }
-        ImGui::Separator();
-        ImGui::TextDisabled("Custom size");
-        ImGui::SetNextItemWidth(70);
-        ImGui::InputInt("##cw", &customGameW_, 0);
         ImGui::SameLine();
-        ImGui::TextUnformatted("x");
+        ImGui::SetNextItemWidth(110);
+        float shownScale = gameScale_ > 0 ? gameScale_ : gameFitScale_;
+        if (ImGui::SliderFloat("##scale", &shownScale, 0.1f, 4.0f, "Scale %.2fx", ImGuiSliderFlags_Logarithmic)) { gameScale_ = shownScale; changed = true; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Double-click: fit to the window");
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) { gameScale_ = 0; changed = true; }
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(70);
-        ImGui::InputInt("##ch", &customGameH_, 0);
+        changed |= ImGui::Checkbox("Maximize On Play", &maximizeOnPlay_);
         ImGui::SameLine();
-        if (ImGui::Button("Add") && customGameW_ > 0 && customGameH_ > 0) {
-            gameSizes_.push_back({std::to_string(customGameW_) + "x" + std::to_string(customGameH_), customGameW_, customGameH_, 0});
-            gameSizeIndex_ = (int)gameSizes_.size() - 1;
-            changed = true;
-        }
-        ImGui::EndCombo();
+        if (ImGui::Checkbox("Mute Audio", &muteAudio_)) changed = true;
+        ImGui::SameLine();
+        changed |= ImGui::Checkbox("Stats", &showStats_);
+        ImGui::SameLine();
+        changed |= ImGui::Checkbox("Gizmos", &gameGizmos_);
+        ImGui::SameLine();
+        changed |= ImGui::Checkbox("Render", &gameRender_);
+        ImGui::PopStyleVar();
+        if (changed) SaveGameViewSettings();
     }
+    gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
     const GameViewSize& size = gameSizes_[(size_t)gameSizeIndex_];
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(110);
-    float shownScale = gameScale_ > 0 ? gameScale_ : gameFitScale_;
-    if (ImGui::SliderFloat("##scale", &shownScale, 0.1f, 4.0f, "Scale %.2fx", ImGuiSliderFlags_Logarithmic)) { gameScale_ = shownScale; changed = true; }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Double-click: fit to the window");
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) { gameScale_ = 0; changed = true; }
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Maximize On Play", &maximizeOnPlay_);
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Mute Audio", &muteAudio_)) changed = true;
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Stats", &showStats_);
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Gizmos", &gameGizmos_);
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Render", &gameRender_);
-    ImGui::PopStyleVar();
-    if (changed) SaveGameViewSettings();
     e.Audio().SetMuted(muteAudio_);
 
     // ---- size of the render target and of its display

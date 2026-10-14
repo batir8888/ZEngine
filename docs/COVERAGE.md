@@ -156,7 +156,7 @@
 | FR-UIS-01 | ◐ | Canvas (экранный оверлей), RectTransform с якорями/опорной точкой/поворотом, масштабирование по разрешению |
 | FR-UIS-01 (элементы) | ◐ | Image (+fill), Text (шрифты .ttf, кириллица, перенос, выравнивание), Button, Toggle, Slider; без InputField, ScrollView, раскладок |
 | FR-UIS-01 (события) | ◐ | События onClick/onValueChanged в C#, `EventSystem.isPointerOverGameObject`; редактирование прямоугольников в Game view |
-| FR-UIS-02 | ◐ | Собственный UI Toolkit на C++ (для игр и редактора): дерево VisualElement, USS (селекторы по типу/классу/имени/псевдосостояниям, специфичность, переменные, сокращённые свойства, переходы), flex-вёрстка на Yoga, UXML (`Style`, `Template`/`Instance`, переопределение атрибутов), события с погружением и всплытием, фокус, захват указателя, Tab-навигация, двусторонняя привязка данных, темы (тёмная для редактора, светлая для игр), элементы: Label, Button, Image, Toggle, TextField, Integer/FloatField, Slider, ProgressBar, Foldout, ScrollView, виртуализированные ListView и TreeView (раскрытие стрелкой и клавишами, множественный выбор по id), DropdownField, RadioButtonGroup, Vector/ColorField, HelpBox, GroupBox, TabView, IMGUIContainer. Компонент UIDocument (масштабирование как PanelSettings), C# API `PrismEngine.UIElements`. Редактор: панели UI Toolkit внутри окон (IMGUIContainer для ещё не переведённых частей), на UI Toolkit переписаны Inspector, Hierarchy (дерево сцены, поиск, переименование, перетаскивание для смены родителя и префабов, переключатели видимости и выбора), Project (дерево папок, «хлебные крошки», плитки с миниатюрами и значками VCS, перетаскивание ассетов и перенос в папки, переименование), Console, Preferences, Project Settings (теги, слои сортировки, порядок выполнения скриптов, матрица столкновений), Lighting, Navigation, Physics Debugger, Profiler, Frame Debugger, Background Tasks, Build Settings, Package Manager, Test Runner, Version Control, Shortcuts, Memory Profiler, References, Export/Import Package, UI Builder, UI Toolkit Debugger и Samples; окна-формы строятся через общий построитель `UITKForm` с двусторонней привязкой полей к данным редактора (Window → UI Toolkit; прежние IMGUI-версии окон включаются там же). Нет: собственных элементов из UXML для C#-классов, generateVisualContent из C#, перевода остальных окон редактора |
+| FR-UIS-02 | ◐ | Собственный UI Toolkit на C++ (для игр и редактора): дерево VisualElement, USS (селекторы по типу/классу/имени/псевдосостояниям, специфичность, переменные, сокращённые свойства, переходы), flex-вёрстка на Yoga, UXML (`Style`, `Template`/`Instance`, переопределение атрибутов), события с погружением и всплытием, фокус, захват указателя, Tab-навигация, двусторонняя привязка данных, темы (тёмная для редактора, светлая для игр), элементы: Label, Button, Image, Toggle, TextField, Integer/FloatField, Slider, ProgressBar, Foldout, ScrollView, виртуализированные ListView и TreeView (раскрытие стрелкой и клавишами, множественный выбор по id), DropdownField, RadioButtonGroup, Vector/ColorField, HelpBox, GroupBox, TabView, IMGUIContainer. Компонент UIDocument (масштабирование как PanelSettings), C# API `PrismEngine.UIElements`. Редактор: панели UI Toolkit внутри окон (IMGUIContainer для ещё не переведённых частей), на UI Toolkit переписаны Inspector, Hierarchy (дерево сцены, поиск, переименование, перетаскивание для смены родителя и префабов, переключатели видимости и выбора), Project (дерево папок, «хлебные крошки», плитки с миниатюрами и значками VCS, перетаскивание ассетов и перенос в папки, переименование), Console, Preferences, Project Settings (теги, слои сортировки, порядок выполнения скриптов, матрица столкновений), Lighting, Navigation, Physics Debugger, Profiler, Frame Debugger, Background Tasks, Build Settings, Package Manager, Test Runner, Version Control, Shortcuts, Memory Profiler, References, Export/Import Package, главная панель инструментов, экран Start, Safe Mode, поиск (Ctrl+K), панели параметров окон Scene и Game (сами виды — рендер-текстуры с гизмо, как в Unity), UI Builder, UI Toolkit Debugger и Samples; окна-формы строятся через общий построитель `UITKForm` с двусторонней привязкой полей к данным редактора (Window → UI Toolkit; прежние IMGUI-версии окон включаются там же). Всплывающие меню и выпадающие списки выходят за пределы своей панели. Нет: собственных элементов из UXML для C#-классов, generateVisualContent из C#, перевода остальных окон редактора |
 | FR-UIS-03 | ✓ | Window → UI Toolkit → UI Builder (построен на UI Toolkit; открывается двойным щелчком по `.uxml`, Assets → Create → UI Toolkit → UI Document): библиотека элементов, иерархия (вверх/вниз, дублирование, удаление), холст с живым предпросмотром в теме Runtime или Dark и выбором элемента щелчком, инспектор атрибутов (имя, классы, привязка `binding-path`, атрибуты по типу элемента) и inline-стилей, редактирование подключённого `.uss` текстом, отмена (Ctrl+Z), сохранение в `.uxml`/`.uss` (Ctrl+S) |
 | FR-UIS-04 | ✓ | Window → UI Toolkit → Debugger (сам построен на UI Toolkit): список живых панелей (окна редактора, UIDocument), дерево элементов, выбор элемента кликом в любом окне (Pick Element) с подсветкой, раскладка и схема box model (margin/border/padding/content), классы и псевдосостояния, редактируемый inline-стиль, совпавшие правила USS с файлом, строкой и специфичностью, вычисленный стиль и переменные |
 | FR-UIS-05 | ✓ | IMGUI для редакторских инструментов: `GUI`, `GUILayout`, `EditorGUI`, `EditorGUILayout`, окна, инспекторы, оверлеи |
@@ -253,6 +253,32 @@
 | FR-CLI-02 | ◐ | `--project`, `--scene`, `--frames`, `--screenshot`, `--build`, `--create-project`, `--test-script`, `--run-tests`, `--test-platform`, `--test-filter`, `--test-results`, `--execute-method` |
 | FR-CLI-03 | ✓ | Код выхода 0/1/2 |
 | FR-CLI-04, 05 | ✗ | |
+
+## 4.27 Совместимость C# API с Unity
+
+Анализ выполнен 2026-10-14 по XML-документации Unity 6000.6.0f1; перечень пробелов — [API_GAP.md](API_GAP.md). Совпадение считается по именам типов и членов (оптимистично).
+
+| ID | Статус | Комментарий |
+|---|---|---|
+| FR-API-00 | ✗ | Пространства имён `PrismEngine`/`PrismEditor`; `using UnityEngine;` не компилируется |
+| FR-API-01 | ◐ | 13 из 29 типов, 212 из 597 членов |
+| FR-API-02…04 | ◐ | Ядро, ресурсы, система: 57 из 433 типов, 200 из 1 301 члена (в т. ч. `AssetBundle`, `SystemInfo`) |
+| FR-API-05, 06 | ◐ | 16 из 456 типов, 80 из 4 178 членов; нет `ScreenPointToRay`, `CommandBuffer`, SRP-API |
+| FR-API-07 | ◐ | 20 из 79 типов, 87 из 750 членов |
+| FR-API-08 | ◐ | 32 из 233 типов, 103 из 2 288 членов |
+| FR-API-09 | ◐ | 19 из 113 типов, 91 из 1 004 членов |
+| FR-API-10 | ◐ | 8 из 67 типов, 28 из 333 членов |
+| FR-API-11 | ◐ | 1 из 106 типов, 11 из 1 026 членов |
+| FR-API-12 | ◐ | 11 из 80 типов, 69 из 729 членов |
+| FR-API-13 | ◐ | 72 из 437 типов, 133 из 2 207 членов |
+| FR-API-14 | ◐ | 7 из 25 типов, 137 из 546 членов |
+| FR-API-15 | ◐ | 8 из 99 типов, 64 из 693 членов |
+| FR-API-16 | ◐ | 6 из 95 типов, 28 из 771 члена |
+| FR-API-17 | ◐ | 7 из 70 типов, 15 из 443 членов |
+| FR-API-18 | ✗ | Jobs/Burst/Collections/Mathematics: 2 из 350 типов |
+| FR-API-19…22 | ◐ | Редактор: 67 из 1 553 типов, 389 из 9 588 членов |
+| FR-API-23 | ✗ | Платформенные API — вне объёма текущей платформы |
+| FR-API-24…26 | ✗ | |
 
 ## Нефункциональные требования
 

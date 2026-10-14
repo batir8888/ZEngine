@@ -1538,6 +1538,7 @@ void EditorApp::DrawToolbar() {
     ImGui::Begin("##Toolbar", nullptr, flags);
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
+    if (ToolkitWindow("Toolbar", [this](UITKForm& f) { BuildToolbarUI(f); })) { ImGui::End(); return; }
 
     auto toolButton = [&](const char* label, Tool t, const char* tip) {
         bool active = tool_ == t;
@@ -1649,6 +1650,7 @@ void EditorApp::DrawSafeModeBar() {
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.45f, 0.16f, 0.14f, 1));
     ImGui::Begin("##safemode", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                             ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    if (ToolkitWindow("Safe Mode", [this](UITKForm& f) { BuildSafeModeUI(f); })) { ImGui::End(); ImGui::PopStyleColor(); return; }
     ImGui::SetCursorPos(ImVec2(12, 10));
     ImGui::TextUnformatted("SAFE MODE");
     ImGui::SameLine();
@@ -1856,6 +1858,11 @@ void EditorApp::DrawStartScreen() {
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
     ImGui::Begin("##Start", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    if (ToolkitWindow("Start", [this](UITKForm& f) { BuildStartUI(f); })) {
+        ImGui::End();
+        DrawDialogs();   // "New Project"
+        return;
+    }
     float w = std::min(640.0f, vp->WorkSize.x - 40);
     ImGui::SetCursorPosX((vp->WorkSize.x - w) * 0.5f);
     ImGui::SetCursorPosY(60);

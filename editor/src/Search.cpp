@@ -53,28 +53,8 @@ void EditorApp::OpenSearch() {
     searchSelected_ = 0;
 }
 
-void EditorApp::DrawSearch() {
-    if (!showSearch_) return;
+std::vector<EditorApp::SearchHit> EditorApp::SearchHits() {
     Engine& e = Engine::Get();
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 70), ImGuiCond_Always, ImVec2(0.5f, 0));
-    ImGui::SetNextWindowSize(ImVec2(std::min(640.0f, vp->WorkSize.x - 40), 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, vp->WorkSize.y * 0.7f));
-    ImGui::SetNextWindowFocus();
-    if (!ImGui::Begin("##search", &showSearch_, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
-                                                    ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::End();
-        return;
-    }
-    if (searchFocus_) { ImGui::SetKeyboardFocusHere(); searchFocus_ = false; }
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    if (InputString("##searchbox", searchText_)) searchSelected_ = 0;
-    if (searchText_.empty()) {
-        ImVec2 r = ImGui::GetItemRectMin();
-        ImGui::GetWindowDrawList()->AddText(ImVec2(r.x + 6, r.y + 3), ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                                            "Search everything   (> commands, h: scene, p: assets, s: settings, t:Type, tag:Name)");
-    }
-
     // Parse filters.
     bool onlyScene = false, onlyAssets = false, onlyCommands = false, onlySettings = false;
     std::string type, tag, words;
@@ -100,8 +80,7 @@ void EditorApp::DrawSearch() {
     bool any = !onlyScene && !onlyAssets && !onlyCommands && !onlySettings;
     bool filtersOnly = words.empty() && (!type.empty() || !tag.empty());
 
-    struct Hit { int score; int kind; std::string label, detail, key; ObjectId id = 0; };   // kind: 0 command, 1 object, 2 asset, 3 setting
-    std::vector<Hit> hits;
+    std::vector<SearchHit> hits;
     if ((any || onlyCommands) && type.empty() && tag.empty() && (!words.empty() || onlyCommands)) {
         for (auto& c : commands_) {
             int s = FuzzyScore(c.id, words);
@@ -159,8 +138,64 @@ void EditorApp::DrawSearch() {
             if (s >= 0) hits.push_back({s, 3, p, "", "prefs"});
         }
     }
-    std::stable_sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.score > b.score; });
+    std::stable_sort(hits.begin(), hits.end(), [](const SearchHit& a, const SearchHit& b) { return a.score > b.score; });
     if (hits.size() > 60) hits.resize(60);
+    return hits;
+}
+
+void EditorApp::ActivateSearchHit(const SearchHit& hit) {
+    showSearch_ = false;
+    switch (hit.kind) {
+    case 0: RunCommand(hit.key); break;
+    case 1:
+        Select(hit.id);
+        FocusSelection();
+        break;
+    case 2: {
+        const AssetRecord* r = AssetDatabase::Get().FindByPath(hit.key);
+        if (r && r->type == AssetType::Scene) RequestOpenScene(hit.key);
+        else {
+            selectedAsset_ = hit.key;
+            selected_ = 0;
+            extraSelection_.clear();
+            std::string folder = hit.key.substr(0, hit.key.rfind('/'));
+            if (!folder.empty()) currentFolder_ = folder;
+            showProject_ = showInspector_ = true;
+        }
+        break;
+    }
+    case 3:
+        if (hit.key == "prefs") { if (hit.label.find("Shortcuts") != std::string::npos) showShortcuts_ = true; else showPrefs_ = true; }
+        else { showSettings_ = true; settingsSection_ = hit.key; }
+        break;
+    }
+    searchText_.clear();
+}
+
+void EditorApp::DrawSearch() {
+    if (!showSearch_) return;
+    if (uitkWindowsEnabled_) { DrawSearchUITK(); return; }
+    Engine& e = Engine::Get();
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 70), ImGuiCond_Always, ImVec2(0.5f, 0));
+    ImGui::SetNextWindowSize(ImVec2(std::min(640.0f, vp->WorkSize.x - 40), 0));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, vp->WorkSize.y * 0.7f));
+    ImGui::SetNextWindowFocus();
+    if (!ImGui::Begin("##search", &showSearch_, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+                                                    ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::End();
+        return;
+    }
+    if (searchFocus_) { ImGui::SetKeyboardFocusHere(); searchFocus_ = false; }
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (InputString("##searchbox", searchText_)) searchSelected_ = 0;
+    if (searchText_.empty()) {
+        ImVec2 r = ImGui::GetItemRectMin();
+        ImGui::GetWindowDrawList()->AddText(ImVec2(r.x + 6, r.y + 3), ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                                            "Search everything   (> commands, h: scene, p: assets, s: settings, t:Type, tag:Name)");
+    }
+
+    std::vector<SearchHit> hits = SearchHits();
 
     ImGuiIO& io = ImGui::GetIO();
     if (!hits.empty()) {
@@ -178,7 +213,7 @@ void EditorApp::DrawSearch() {
         float h = std::min((float)hits.size() * ImGui::GetTextLineHeightWithSpacing() + 8, vp->WorkSize.y * 0.55f);
         ImGui::BeginChild("##hits", ImVec2(0, h));
         for (int i = 0; i < (int)hits.size(); ++i) {
-            const Hit& hit = hits[(size_t)i];
+            const SearchHit& hit = hits[(size_t)i];
             ImGui::PushID(i);
             bool sel = i == searchSelected_;
             if (ImGui::Selectable("##hit", sel, ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_AllowOverlap)) activate = i;
@@ -201,35 +236,7 @@ void EditorApp::DrawSearch() {
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsWindowAppearing() && io.MouseClicked[0]) showSearch_ = false;
     ImGui::End();
 
-    if (activate >= 0 && activate < (int)hits.size()) {
-        const Hit& hit = hits[(size_t)activate];
-        showSearch_ = false;
-        switch (hit.kind) {
-        case 0: RunCommand(hit.key); break;
-        case 1:
-            Select(hit.id);
-            FocusSelection();
-            break;
-        case 2: {
-            const AssetRecord* r = AssetDatabase::Get().FindByPath(hit.key);
-            if (r && r->type == AssetType::Scene) RequestOpenScene(hit.key);
-            else {
-                selectedAsset_ = hit.key;
-                selected_ = 0;
-                extraSelection_.clear();
-                std::string folder = hit.key.substr(0, hit.key.rfind('/'));
-                if (!folder.empty()) currentFolder_ = folder;
-                showProject_ = showInspector_ = true;
-            }
-            break;
-        }
-        case 3:
-            if (hit.key == "prefs") { if (hit.label.find("Shortcuts") != std::string::npos) showShortcuts_ = true; else showPrefs_ = true; }
-            else { showSettings_ = true; settingsSection_ = hit.key; }
-            break;
-        }
-        searchText_.clear();
-    }
+    if (activate >= 0 && activate < (int)hits.size()) ActivateSearchHit(hits[(size_t)activate]);
 }
 
 }  // namespace prism::editor

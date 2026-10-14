@@ -175,7 +175,8 @@ std::shared_ptr<uitk::StyleSheet> FormSheet();
 // current ImGui window.
 class UITKWindow {
 public:
-    void Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr);
+    // height > 0: a strip of that height (toolbars) instead of all the available space.
+    void Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0);
     UIToolkitHost* Host() { return host_.get(); }
     UITKForm* Form() { return form_.get(); }
     void Reset();
