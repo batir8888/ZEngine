@@ -35,6 +35,9 @@ const char* kShellUss = R"USS(
 .tb .unity-button:hover { background-color: #424242; }
 .tb .unity-button:active { background-color: #6A6A6A; }
 .tb .tb-icon { width: 28px; padding: 0; }
+.tb .tb-nav { width: 24px; background-color: rgba(0, 0, 0, 0); }
+.tb .tb-nav:hover { background-color: #383838; }
+.tb .tb-nav:disabled { opacity: 0.35; }
 .tb-group { flex-direction: row; flex-shrink: 0; }
 .tb .tb-play { width: 32px; padding: 0; margin: 0 1px 0 0; border-radius: 0; }
 .tb .tb-play--first { border-top-left-radius: 3px; border-bottom-left-radius: 3px; }
@@ -208,6 +211,18 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
     f.BeginBox("tb-side tb-side--right");
     VisualElement* tools = f.BeginBox("tb-group");
     f.ShowIf(tools, [this] { return hasProject_; });
+    // Selection history.
+    Button* back = IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, icons::Id::Back, c);
+    }, [this] { SelectionStep(true); }, "tb-icon tb-nav");
+    back->tooltip = "Previous selection";
+    Button* forward = IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, icons::Id::Forward, c);
+    }, [this] { SelectionStep(false); }, "tb-icon tb-nav");
+    forward->tooltip = "Next selection";
+    f.EnableIf(back, [this] { return !selectionBack_.empty(); });
+    f.EnableIf(forward, [this] { return !selectionForward_.empty(); });
+    f.Space(4);
     Button* history = IconButton(f, [](Painter& p, const Rect& r, Color c) {
         icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, icons::Id::History, c);
     }, nullptr);

@@ -885,6 +885,19 @@ private:
     struct GroupStart { ObjectId id; Vec3 pos; Quat rot; Vec3 scale; };
     std::vector<GroupStart> groupStart_;       // transforms of the selection when a gizmo drag began
     std::string selectedAsset_;
+    // Selection history (the title bar's back / forward buttons): selections are compared once per frame.
+    struct SelectionSnapshot {
+        ObjectId object = 0;
+        std::vector<ObjectId> extra;
+        std::string asset;
+        bool operator==(const SelectionSnapshot&) const = default;
+        bool Empty() const { return object == 0 && extra.empty() && asset.empty(); }
+    };
+    std::vector<SelectionSnapshot> selectionBack_, selectionForward_;
+    SelectionSnapshot selectionNow_;
+    bool selectionNavigating_ = false;
+    void TrackSelectionHistory();
+    void SelectionStep(bool back);
     std::string currentFolder_ = "Assets";
     std::string renamingAsset_;
     ObjectId renamingObject_ = 0;
