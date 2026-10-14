@@ -1,6 +1,7 @@
 // Window layouts (FR-UI-03): built-in presets and named user layouts (dock state + open panels) that can be saved,
 // switched, deleted and reset. User layouts live in %APPDATA%\PrismEngine\Layouts.
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -157,25 +158,25 @@ void EditorApp::BuildLayout(unsigned dockId) {
 }
 
 void EditorApp::DrawLayoutMenu() {
-    if (!ImGui::BeginMenu("Layouts")) return;
+    if (!menu::BeginMenu("Layouts")) return;
     for (const char* p : kPresets)
-        if (ImGui::MenuItem(p, nullptr, currentLayout_ == p)) ApplyLayout(p);
+        if (menu::MenuItem(p, nullptr, currentLayout_ == p)) ApplyLayout(p);
     auto user = UserLayouts();
-    if (!user.empty()) ImGui::Separator();
+    if (!user.empty()) menu::Separator();
     for (auto& n : user)
-        if (ImGui::MenuItem(n.c_str(), nullptr, currentLayout_ == n)) ApplyLayout(n);
-    ImGui::Separator();
-    if (ImGui::MenuItem("Save Layout...")) {
+        if (menu::MenuItem(n.c_str(), nullptr, currentLayout_ == n)) ApplyLayout(n);
+    menu::Separator();
+    if (menu::MenuItem("Save Layout...")) {
         dialog_ = Dialog::SaveLayout;
         std::snprintf(nameBuf_, sizeof(nameBuf_), "%s", currentLayout_.empty() || currentLayout_ == "Default" ? "My Layout" : currentLayout_.c_str());
     }
-    if (ImGui::BeginMenu("Delete Layout", !user.empty())) {
+    if (menu::BeginMenu("Delete Layout", !user.empty())) {
         for (auto& n : user)
-            if (ImGui::MenuItem(n.c_str())) DeleteLayout(n);
-        ImGui::EndMenu();
+            if (menu::MenuItem(n.c_str())) DeleteLayout(n);
+        menu::EndMenu();
     }
-    if (ImGui::MenuItem("Revert Factory Settings")) ApplyLayout("Default");
-    ImGui::EndMenu();
+    if (menu::MenuItem("Revert Factory Settings")) ApplyLayout("Default");
+    menu::EndMenu();
 }
 
 }  // namespace prism::editor

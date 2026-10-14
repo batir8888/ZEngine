@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 #include "prism/Assets.h"
@@ -1028,15 +1029,15 @@ bool EditorApp::DrawScriptMenuItems(const std::string& prefix, uint32_t contextC
         size_t slash = rest.find('/');
         std::string sub = slash == std::string::npos ? std::string() : rest.substr(0, slash);
         if (!sub.empty() && std::find(submenus.begin(), submenus.end(), sub) != submenus.end()) continue;
-        if (!any && separatorFirst) ImGui::Separator();
-        else if (any && item.priority - lastPriority > 10) ImGui::Separator();   // priority gap = group separator
+        if (!any && separatorFirst) menu::Separator();
+        else if (any && item.priority - lastPriority > 10) menu::Separator();   // priority gap = group separator
         any = true;
         lastPriority = item.priority;
         if (!sub.empty()) {
             submenus.push_back(sub);
-            if (ImGui::BeginMenu(sub.c_str())) {
+            if (menu::BeginMenu(sub.c_str())) {
                 DrawScriptMenuItems(prefix + sub + "/", contextComp, false);
-                ImGui::EndMenu();
+                menu::EndMenu();
             }
             continue;
         }
@@ -1047,7 +1048,7 @@ bool EditorApp::DrawScriptMenuItems(const std::string& prefix, uint32_t contextC
             Json r = e.Scripts().Call(cmd);
             enabled = r.is_object() && r.value("ok", false);
         }
-        if (ImGui::MenuItem(rest.c_str(), ShortcutText("Menu/" + item.path), false, enabled))
+        if (menu::MenuItem(rest.c_str(), ShortcutText("Menu/" + item.path), false, enabled))
             pendingMenu_.push_back({item.path, contextComp});   // run after the menu closes (scripts may open windows)
     }
     return any;
@@ -1066,9 +1067,9 @@ void EditorApp::DrawScriptTopMenus() {
         if (!isBuiltin && std::find(tops.begin(), tops.end(), top) == tops.end()) tops.push_back(top);
     }
     for (auto& top : tops)
-        if (ImGui::BeginMenu(top.c_str())) {
+        if (menu::BeginMenu(top.c_str())) {
             DrawScriptMenuItems(top + "/", 0, false);
-            ImGui::EndMenu();
+            menu::EndMenu();
         }
 }
 
@@ -1216,10 +1217,10 @@ uitk::VisualElement* EditorApp::ScriptWindowRoot(int id) {
 
 void EditorApp::DrawScriptWindowMenu() {
     if (scriptWindows_.empty()) return;
-    ImGui::Separator();
+    menu::Separator();
     for (auto& w : scriptWindows_) {
         std::string label = w.title + "##ewm" + std::to_string(w.id);
-        if (ImGui::MenuItem(label.c_str())) {
+        if (menu::MenuItem(label.c_str())) {
             std::string name = w.title + "###ew_" + w.type + "_" + std::to_string(w.index);
             ImGui::SetWindowFocus(name.c_str());
         }
@@ -1424,25 +1425,21 @@ bool EditorApp::DrawSceneHandles(const ImVec2& imgMin, int w, int h, bool builti
 
 void EditorApp::DrawGizmoMenu() {
     bool changed = false;
-    changed |= ImGui::Checkbox("Cameras", &gizmoCats_.cameras);
-    changed |= ImGui::Checkbox("Lights", &gizmoCats_.lights);
-    changed |= ImGui::Checkbox("Colliders", &gizmoCats_.colliders);
-    changed |= ImGui::Checkbox("Audio", &gizmoCats_.audio);
-    ImGui::Separator();
-    changed |= ImGui::Checkbox("Scripts", &gizmoCats_.scripts);
-    ImGui::BeginDisabled(!gizmoCats_.scripts);
-    ImGui::Indent();
+    changed |= menu::Checkbox("Cameras", &gizmoCats_.cameras);
+    changed |= menu::Checkbox("Lights", &gizmoCats_.lights);
+    changed |= menu::Checkbox("Colliders", &gizmoCats_.colliders);
+    changed |= menu::Checkbox("Audio", &gizmoCats_.audio);
+    menu::Separator();
+    changed |= menu::Checkbox("Scripts", &gizmoCats_.scripts);
     for (auto& t : gizmoTypes_) {
         bool on = !gizmoCats_.hiddenScripts.count(t);
-        if (ImGui::Checkbox(t.c_str(), &on)) {
+        if (menu::MenuItem(("    " + t + "##gz").c_str(), nullptr, &on, gizmoCats_.scripts)) {
             if (on) gizmoCats_.hiddenScripts.erase(t);
             else gizmoCats_.hiddenScripts.insert(t);
             changed = true;
         }
     }
-    if (gizmoTypes_.empty()) ImGui::TextDisabled("(no script gizmos)");
-    ImGui::Unindent();
-    ImGui::EndDisabled();
+    if (gizmoTypes_.empty()) menu::Caption("    (no script gizmos)");
     if (changed) SaveGizmoSettings();
 }
 

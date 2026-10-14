@@ -1,4 +1,5 @@
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -527,6 +528,7 @@ void EditorApp::MainLoop() {
             UpdateAnimationPreview();
             UpdateParticlePreview();
             BeginDockspace();
+            RunMenuActivations();
             DrawMenuBar();
             if (safeMode_) DrawSafeModeBar();
             else DrawToolbar();
@@ -574,6 +576,7 @@ void EditorApp::MainLoop() {
             if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             UpdateScriptWindows();
+            DrawMenuPopups();
             UpdateScriptGizmos();
             if (!pendingFocusWindow_.empty()) { ImGui::SetWindowFocus(pendingFocusWindow_.c_str()); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
@@ -1324,79 +1327,103 @@ void EditorApp::DrawMenuBar() {
     DispatchShortcuts();   // Edit > Shortcuts... (profiles, contexts, conflicts)
 
     if (!ImGui::BeginMainMenuBar()) return;
-    if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("New Scene", ShortcutText("File/New Scene"), false, editing)) {
+    if (uitkWindowsEnabled_) {
+        // A UI Toolkit menu bar inside ImGui's main menu bar window (which keeps the space reserved).
+        ImGuiWindow* bar = ImGui::GetCurrentWindow();
+        ImGui::SetCursorScreenPos(bar->Pos);
+        menuBarOrigin_ = bar->Pos;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        ToolkitWindow("Menu Bar", [this](UITKForm& f) { BuildMenuBarUI(f); }, nullptr, bar->Size.y, bar->Size.x);
+        ImGui::PopStyleVar();
+        ImGui::EndMainMenuBar();
+        return;
+    }
+    BuildMainMenus();
+    // Right-aligned scene name.
+    std::string right = e.GetScene().name + (e.SceneDirty() ? "*" : "");
+    float w = ImGui::CalcTextSize(right.c_str()).x;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - w - 16);
+    ImGui::TextDisabled("%s", right.c_str());
+    ImGui::EndMainMenuBar();
+}
+
+// The main menus (File, Edit, GameObject, Assets, Window, script menus, Help) in menu-adapter calls.
+void EditorApp::BuildMainMenus() {
+    Engine& e = Engine::Get();
+    bool editing = e.State() == PlayState::Edit;
+    if (menu::BeginMenu("File")) {
+        if (menu::MenuItem("New Scene", ShortcutText("File/New Scene"), false, editing)) {
             if (e.SceneDirty()) { pendingOpenScene_ = "<new>"; dialog_ = Dialog::UnsavedChanges; }
             else NewSceneWithDefaults();
         }
-        if (ImGui::BeginMenu("Open Scene", editing)) {
+        if (menu::BeginMenu("Open Scene", editing)) {
             for (auto& r : AssetDatabase::Get().All())
-                if (r.type == AssetType::Scene && ImGui::MenuItem(r.path.c_str())) RequestOpenScene(r.path);
-            ImGui::EndMenu();
+                if (r.type == AssetType::Scene && menu::MenuItem(r.path.c_str())) RequestOpenScene(r.path);
+            menu::EndMenu();
         }
-        if (ImGui::MenuItem("Save", ShortcutText("File/Save"), false, editing)) SaveCurrentScene(false);
-        if (ImGui::MenuItem("Save As...", ShortcutText("File/Save As..."), false, editing)) SaveCurrentScene(true);
-        ImGui::Separator();
-        if (ImGui::MenuItem("Open Project...")) {
+        if (menu::MenuItem("Save", ShortcutText("File/Save"), false, editing)) SaveCurrentScene(false);
+        if (menu::MenuItem("Save As...", ShortcutText("File/Save As..."), false, editing)) SaveCurrentScene(true);
+        menu::Separator();
+        if (menu::MenuItem("Open Project...")) {
             if (auto p = PickFolder(window_.Handle(), L"Open Prism project folder")) {
                 if (IsProjectDirectory(*p)) RelaunchWithProject(*p);
                 else SetStatus("Not a Prism project (ProjectSettings/ProjectSettings.json missing)");
             }
         }
-        if (ImGui::MenuItem("New Project...")) {
+        if (menu::MenuItem("New Project...")) {
             dialog_ = Dialog::NewProject;
             std::snprintf(nameBuf_, sizeof(nameBuf_), "My Project");
             std::string dir = Narrow(DefaultProjectsDir().wstring());
             std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", dir.c_str());
         }
-        ImGui::Separator();
-        if (ImGui::MenuItem("Build Settings...", ShortcutText("File/Build Settings..."))) showBuild_ = true;
-        if (ImGui::MenuItem("Build And Run", ShortcutText("File/Build And Run"), false, editing)) BuildAndRun();
+        menu::Separator();
+        if (menu::MenuItem("Build Settings...", ShortcutText("File/Build Settings..."))) showBuild_ = true;
+        if (menu::MenuItem("Build And Run", ShortcutText("File/Build And Run"), false, editing)) BuildAndRun();
         DrawScriptMenuItems("File/");
-        ImGui::Separator();
-        if (ImGui::MenuItem("Exit", "Alt+F4")) window_.RequestClose();
-        ImGui::EndMenu();
+        menu::Separator();
+        if (menu::MenuItem("Exit", "Alt+F4")) window_.RequestClose();
+        menu::EndMenu();
     }
-    if (ImGui::BeginMenu("Edit")) {
+    if (menu::BeginMenu("Edit")) {
         std::string undoLabel = undo_.CanUndo() ? "Undo " + undo_.UndoLabel() : "Undo";
-        if (ImGui::MenuItem(undoLabel.c_str(), ShortcutText("Edit/Undo"), false, editing && undo_.CanUndo())) DoUndo();
-        if (ImGui::MenuItem("Redo", ShortcutText("Edit/Redo"), false, editing && undo_.CanRedo())) DoRedo();
-        ImGui::Separator();
-        if (ImGui::MenuItem("Duplicate", ShortcutText("Edit/Duplicate"), false, SelectedObject() != nullptr)) DuplicateSelection();
-        if (ImGui::MenuItem("Delete", ShortcutText("Edit/Delete"), false, SelectedObject() != nullptr)) DeleteSelected();
-        ImGui::Separator();
-        if (ImGui::MenuItem("Frame Selected", ShortcutText("Scene View/Frame Selected"), false, SelectedObject() != nullptr)) FocusSelection();
-        if (ImGui::MenuItem("Search...", ShortcutText("Edit/Search..."))) OpenSearch();
-        ImGui::Separator();
-        if (ImGui::MenuItem("Play", ShortcutText("Edit/Play"), !editing)) RunCommand("Edit/Play");
-        if (ImGui::MenuItem("Pause", ShortcutText("Edit/Pause"), e.State() == PlayState::Paused, !editing)) RunCommand("Edit/Pause");
-        if (ImGui::MenuItem("Step", ShortcutText("Edit/Step"), false, !editing)) RunCommand("Edit/Step");
-        ImGui::Separator();
-        if (ImGui::MenuItem("Project Settings...")) showSettings_ = true;
-        if (ImGui::MenuItem("Preferences...")) showPrefs_ = true;
-        if (ImGui::MenuItem("Shortcuts...")) showShortcuts_ = true;
+        if (menu::MenuItem(undoLabel.c_str(), ShortcutText("Edit/Undo"), false, editing && undo_.CanUndo())) DoUndo();
+        if (menu::MenuItem("Redo", ShortcutText("Edit/Redo"), false, editing && undo_.CanRedo())) DoRedo();
+        menu::Separator();
+        if (menu::MenuItem("Duplicate", ShortcutText("Edit/Duplicate"), false, SelectedObject() != nullptr)) DuplicateSelection();
+        if (menu::MenuItem("Delete", ShortcutText("Edit/Delete"), false, SelectedObject() != nullptr)) DeleteSelected();
+        menu::Separator();
+        if (menu::MenuItem("Frame Selected", ShortcutText("Scene View/Frame Selected"), false, SelectedObject() != nullptr)) FocusSelection();
+        if (menu::MenuItem("Search...", ShortcutText("Edit/Search..."))) OpenSearch();
+        menu::Separator();
+        if (menu::MenuItem("Play", ShortcutText("Edit/Play"), !editing)) RunCommand("Edit/Play");
+        if (menu::MenuItem("Pause", ShortcutText("Edit/Pause"), e.State() == PlayState::Paused, !editing)) RunCommand("Edit/Pause");
+        if (menu::MenuItem("Step", ShortcutText("Edit/Step"), false, !editing)) RunCommand("Edit/Step");
+        menu::Separator();
+        if (menu::MenuItem("Project Settings...")) showSettings_ = true;
+        if (menu::MenuItem("Preferences...")) showPrefs_ = true;
+        if (menu::MenuItem("Shortcuts...")) showShortcuts_ = true;
         DrawScriptMenuItems("Edit/");
-        ImGui::EndMenu();
+        menu::EndMenu();
     }
-    if (ImGui::BeginMenu("GameObject")) {
-        if (ImGui::MenuItem("Create Empty", ShortcutText("GameObject/Create Empty"))) CreateObject("GameObject");
-        if (ImGui::MenuItem("Group Selection", ShortcutText("GameObject/Group Selection"), false, editing && SelectedObject())) GroupSelection();
-        if (ImGui::BeginMenu("3D Object")) {
+    if (menu::BeginMenu("GameObject")) {
+        if (menu::MenuItem("Create Empty", ShortcutText("GameObject/Create Empty"))) CreateObject("GameObject");
+        if (menu::MenuItem("Group Selection", ShortcutText("GameObject/Group Selection"), false, editing && SelectedObject())) GroupSelection();
+        if (menu::BeginMenu("3D Object")) {
             for (const char* n : {"Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"})
-                if (ImGui::MenuItem(n)) CreateObject(n, n);
-            if (ImGui::MenuItem("Terrain")) {
+                if (menu::MenuItem(n)) CreateObject(n, n);
+            if (menu::MenuItem("Terrain")) {
                 GameObject* go = CreateObject("Terrain");
                 go->AddComponent("Terrain");
                 go->transform->localPosition = {-50, 0, -50};   // centred on the origin
                 go->transform->MarkDirty();
                 terrainSculpt_ = true;
             }
-            ImGui::EndMenu();
+            menu::EndMenu();
         }
-        if (ImGui::BeginMenu("Light")) {
+        if (menu::BeginMenu("Light")) {
             const char* names[] = {"Directional Light", "Point Light", "Spot Light"};
             for (int i = 0; i < 3; ++i)
-                if (ImGui::MenuItem(names[i])) {
+                if (menu::MenuItem(names[i])) {
                     GameObject* go = CreateObject(names[i]);
                     auto* l = static_cast<Light*>(go->AddComponent("Light"));
                     l->type = i;
@@ -1404,123 +1431,117 @@ void EditorApp::DrawMenuBar() {
                     else go->transform->localPosition = {0, 3, 0};
                     if (i == 2) go->transform->localRotation = Quat::Euler({90, 0, 0});
                 }
-            ImGui::EndMenu();
+            menu::EndMenu();
         }
-        if (ImGui::MenuItem("Camera")) {
+        if (menu::MenuItem("Camera")) {
             GameObject* go = CreateObject("Camera");
             go->AddComponent("Camera");
             go->transform->localPosition = {0, 1.5f, -6};
         }
-        if (ImGui::BeginMenu("2D Object")) {
-            if (ImGui::MenuItem("Sprite")) {
+        if (menu::BeginMenu("2D Object")) {
+            if (menu::MenuItem("Sprite")) {
                 GameObject* go = CreateObject("Sprite");
                 go->AddComponent("SpriteRenderer");
             }
-            if (ImGui::BeginMenu("Tilemap")) {
-                if (ImGui::MenuItem("Rectangular")) CreateTilemapObject((int)GridLayout::Rectangle);
-                if (ImGui::MenuItem("Hexagonal (pointy top)")) CreateTilemapObject((int)GridLayout::Hexagon);
-                if (ImGui::MenuItem("Hexagonal (flat top)")) CreateTilemapObject((int)GridLayout::HexagonFlat);
-                if (ImGui::MenuItem("Isometric")) CreateTilemapObject((int)GridLayout::Isometric);
-                ImGui::EndMenu();
+            if (menu::BeginMenu("Tilemap")) {
+                if (menu::MenuItem("Rectangular")) CreateTilemapObject((int)GridLayout::Rectangle);
+                if (menu::MenuItem("Hexagonal (pointy top)")) CreateTilemapObject((int)GridLayout::Hexagon);
+                if (menu::MenuItem("Hexagonal (flat top)")) CreateTilemapObject((int)GridLayout::HexagonFlat);
+                if (menu::MenuItem("Isometric")) CreateTilemapObject((int)GridLayout::Isometric);
+                menu::EndMenu();
             }
-            ImGui::EndMenu();
+            menu::EndMenu();
         }
-        if (ImGui::MenuItem("Sprite")) {
+        if (menu::MenuItem("Sprite")) {
             GameObject* go = CreateObject("Sprite");
             go->AddComponent("SpriteRenderer");
         }
-        if (ImGui::MenuItem("Particle System")) {
+        if (menu::MenuItem("Particle System")) {
             GameObject* go = CreateObject("Particle System");
             go->AddComponent("ParticleSystem");
             go->transform->localPosition = {0, 0.5f, 0};
             go->transform->localRotation = Quat::Euler({-90, 0, 0});   // emit upwards
             go->transform->MarkDirty();
         }
-        if (ImGui::BeginMenu("UI")) {
+        if (menu::BeginMenu("UI")) {
             for (const char* n : {"Canvas", "Panel", "Text", "Image", "Button", "Toggle", "Slider"})
-                if (ImGui::MenuItem(n)) CreateUIElement(n);
-            ImGui::EndMenu();
+                if (menu::MenuItem(n)) CreateUIElement(n);
+            menu::EndMenu();
         }
         DrawScriptMenuItems("GameObject/");
-        ImGui::EndMenu();
+        menu::EndMenu();
     }
-    if (ImGui::BeginMenu("Assets")) {
+    if (menu::BeginMenu("Assets")) {
         auto& db = AssetDatabase::Get();
-        if (ImGui::MenuItem("Create Material")) { db.CreateMaterialAsset(currentFolder_, "New Material"); }
-        if (ImGui::MenuItem("Create C# Script")) { db.CreateScriptAsset(currentFolder_, "NewBehaviour"); }
-        if (ImGui::MenuItem("Create Animation Clip")) { db.CreateAnimationAsset(currentFolder_, "New Animation"); }
-        if (ImGui::MenuItem("Create Animator Controller")) { db.CreateControllerAsset(currentFolder_, "New Controller"); }
-        if (ImGui::MenuItem("Create Folder")) {
+        if (menu::MenuItem("Create Material")) { db.CreateMaterialAsset(currentFolder_, "New Material"); }
+        if (menu::MenuItem("Create C# Script")) { db.CreateScriptAsset(currentFolder_, "NewBehaviour"); }
+        if (menu::MenuItem("Create Animation Clip")) { db.CreateAnimationAsset(currentFolder_, "New Animation"); }
+        if (menu::MenuItem("Create Animator Controller")) { db.CreateControllerAsset(currentFolder_, "New Controller"); }
+        if (menu::MenuItem("Create Folder")) {
             std::string p = db.UniquePath(currentFolder_, "New Folder", "");
             std::error_code ec;
             fs::create_directories(db.AbsolutePath(p), ec);
             db.Refresh();
         }
-        ImGui::Separator();
-        if (ImGui::MenuItem("Refresh")) { db.Refresh(); if (editing) e.RebuildScripts(); }
-        if (ImGui::MenuItem("Reimport All")) { db.InvalidateCaches(); db.Refresh(); SetStatus("All assets reimported"); }
-        ImGui::Separator();
-        if (ImGui::MenuItem("Import Package...")) {
+        menu::Separator();
+        if (menu::MenuItem("Refresh")) { db.Refresh(); if (editing) e.RebuildScripts(); }
+        if (menu::MenuItem("Reimport All")) { db.InvalidateCaches(); db.Refresh(); SetStatus("All assets reimported"); }
+        menu::Separator();
+        if (menu::MenuItem("Import Package...")) {
             if (auto f = PickOpenFile(window_.Handle(), L"Import package", L"prismpackage")) OpenImportPackage(*f);
         }
-        if (ImGui::MenuItem("Export Package...", nullptr, false, !selectedAsset_.empty() || currentFolder_ != "Assets"))
+        if (menu::MenuItem("Export Package...", nullptr, false, !selectedAsset_.empty() || currentFolder_ != "Assets"))
             OpenExportPackage({selectedAsset_.empty() ? currentFolder_ : selectedAsset_});
-        if (ImGui::MenuItem("Open C# Project")) OpenCSharpProject();
+        if (menu::MenuItem("Open C# Project")) OpenCSharpProject();
         DrawScriptMenuItems("Assets/");
-        ImGui::EndMenu();
+        menu::EndMenu();
     }
-    if (ImGui::BeginMenu("Window")) {
+    if (menu::BeginMenu("Window")) {
         DrawLayoutMenu();
-        ImGui::Separator();
-        ImGui::MenuItem("Hierarchy", ShortcutText("Window/Hierarchy"), &showHierarchy_);
-        ImGui::MenuItem("Inspector", ShortcutText("Window/Inspector"), &showInspector_);
-        ImGui::MenuItem("Project", ShortcutText("Window/Project"), &showProject_);
-        ImGui::MenuItem("Console", ShortcutText("Window/Console"), &showConsole_);
-        ImGui::MenuItem("Scene", ShortcutText("Window/Scene"), &showScene_);
-        ImGui::MenuItem("Game", ShortcutText("Window/Game"), &showGame_);
-        ImGui::MenuItem("Animation", ShortcutText("Window/Animation"), &showAnimation_);
-        ImGui::MenuItem("Animator", nullptr, &showAnimator_);
-        ImGui::MenuItem("Profiler", ShortcutText("Window/Profiler"), &showProfiler_);
-        ImGui::MenuItem("Background Tasks", nullptr, &showTasks_);
-        ImGui::MenuItem("Physics Debugger", nullptr, &showPhysicsDebugger_);
-        ImGui::MenuItem("Frame Debugger", nullptr, &showFrameDebugger_);
-        ImGui::MenuItem("Memory Profiler", nullptr, &showMemoryProfiler_);
-        ImGui::MenuItem("Version Control", nullptr, &showVcs_);
-        ImGui::MenuItem("Package Manager", nullptr, &showPackages_);
-        ImGui::MenuItem("Navigation", nullptr, &showNavigation_);
-        ImGui::MenuItem("Tile Palette", nullptr, &showTilePalette_);
-        if (ImGui::BeginMenu("UI Toolkit")) {
-            ImGui::MenuItem("Samples", nullptr, &showUitkSamples_);
-            ImGui::MenuItem("Debugger", nullptr, &showUitkDebugger_);
-            ImGui::MenuItem("UI Builder", nullptr, &showUIBuilder_);
-            ImGui::MenuItem("Inspector on UI Toolkit", nullptr, &uitkInspectorEnabled_);
-            ImGui::MenuItem("Console on UI Toolkit", nullptr, &uitkConsoleEnabled_);
-            ImGui::MenuItem("Hierarchy on UI Toolkit", nullptr, &uitkHierarchyEnabled_);
-            ImGui::MenuItem("Project on UI Toolkit", nullptr, &uitkProjectEnabled_);
-            ImGui::MenuItem("Other windows on UI Toolkit", nullptr, &uitkWindowsEnabled_);
-            ImGui::EndMenu();
+        menu::Separator();
+        menu::MenuItem("Hierarchy", ShortcutText("Window/Hierarchy"), &showHierarchy_);
+        menu::MenuItem("Inspector", ShortcutText("Window/Inspector"), &showInspector_);
+        menu::MenuItem("Project", ShortcutText("Window/Project"), &showProject_);
+        menu::MenuItem("Console", ShortcutText("Window/Console"), &showConsole_);
+        menu::MenuItem("Scene", ShortcutText("Window/Scene"), &showScene_);
+        menu::MenuItem("Game", ShortcutText("Window/Game"), &showGame_);
+        menu::MenuItem("Animation", ShortcutText("Window/Animation"), &showAnimation_);
+        menu::MenuItem("Animator", nullptr, &showAnimator_);
+        menu::MenuItem("Profiler", ShortcutText("Window/Profiler"), &showProfiler_);
+        menu::MenuItem("Background Tasks", nullptr, &showTasks_);
+        menu::MenuItem("Physics Debugger", nullptr, &showPhysicsDebugger_);
+        menu::MenuItem("Frame Debugger", nullptr, &showFrameDebugger_);
+        menu::MenuItem("Memory Profiler", nullptr, &showMemoryProfiler_);
+        menu::MenuItem("Version Control", nullptr, &showVcs_);
+        menu::MenuItem("Package Manager", nullptr, &showPackages_);
+        menu::MenuItem("Navigation", nullptr, &showNavigation_);
+        menu::MenuItem("Tile Palette", nullptr, &showTilePalette_);
+        if (menu::BeginMenu("UI Toolkit")) {
+            menu::MenuItem("Samples", nullptr, &showUitkSamples_);
+            menu::MenuItem("Debugger", nullptr, &showUitkDebugger_);
+            menu::MenuItem("UI Builder", nullptr, &showUIBuilder_);
+            menu::MenuItem("Inspector on UI Toolkit", nullptr, &uitkInspectorEnabled_);
+            menu::MenuItem("Console on UI Toolkit", nullptr, &uitkConsoleEnabled_);
+            menu::MenuItem("Hierarchy on UI Toolkit", nullptr, &uitkHierarchyEnabled_);
+            menu::MenuItem("Project on UI Toolkit", nullptr, &uitkProjectEnabled_);
+            menu::MenuItem("Other windows on UI Toolkit", nullptr, &uitkWindowsEnabled_);
+            menu::EndMenu();
         }
-        ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
-        ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
-        ImGui::MenuItem("Lighting", nullptr, &showLighting_);
-        ImGui::Separator();
-        ImGui::MenuItem("ImGui Demo", nullptr, &showDemo_);
+        menu::MenuItem("Timeline", nullptr, &showTimeline_);
+        menu::MenuItem("Test Runner", nullptr, &showTestRunner_);
+        menu::MenuItem("Lighting", nullptr, &showLighting_);
+        menu::Separator();
+        menu::MenuItem("ImGui Demo", nullptr, &showDemo_);
         DrawScriptMenuItems("Window/");
         DrawScriptWindowMenu();
-        ImGui::EndMenu();
+        menu::EndMenu();
     }
     DrawScriptTopMenus();
-    if (ImGui::BeginMenu("Help")) {
-        ImGui::MenuItem("Prism Engine — C++20 core, .NET 10 / C# 14 scripting on CoreCLR", nullptr, false, false);
-        ImGui::EndMenu();
+    if (menu::BeginMenu("Help")) {
+        menu::MenuItem("Prism Engine — C++20 core, .NET 10 / C# 14 scripting on CoreCLR", nullptr, false, false);
+        menu::EndMenu();
     }
 
-    // Right-aligned scene name.
-    std::string right = e.GetScene().name + (e.SceneDirty() ? "*" : "");
-    float w = ImGui::CalcTextSize(right.c_str()).x;
-    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - w - 16);
-    ImGui::TextDisabled("%s", right.c_str());
-    ImGui::EndMainMenuBar();
 }
 
 // -------------------------------- toolbar ------------------------------------

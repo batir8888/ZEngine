@@ -516,6 +516,8 @@ private:
     void BuildStartUI(UITKForm& f);
     void BuildSceneToolbarUI(UITKForm& f);
     void BuildGameToolbarUI(UITKForm& f);
+    ImVec2 ToScreen(uitk::VisualElement* e, Vec2 p);
+    void OpenSnapPopup(ImVec2 at);
     std::string scenePopup_;          // ImGui popup the Scene toolbar asked for
     bool gameCustomRow_ = false;      // Game toolbar: custom size row shown
     void BuildAnimationToolbarUI(UITKForm& f);
@@ -544,6 +546,28 @@ private:
     void BuildFromDialog();
     void BuildScriptProgressUI(UITKForm& f);
     void BuildGameStatsUI(UITKForm& f);
+    // Menus on UI Toolkit (MenusUITK.cpp): menu code recorded through the menu adapter (MenuAdapter.h) and shown as
+    // toolkit menus; the chosen item runs at the start of the next frame by replaying the menu code.
+    void BuildMainMenus();
+    void BuildMenuBarUI(UITKForm& f);
+    // Opens a context menu built by `build` at a screen position (the mouse when omitted).
+    void OpenMenu(std::function<void()> build, ImVec2 screenPos = ImVec2(-1, -1));
+    void RunMenuActivations();
+    // A small settings form in a popup at a screen position (closes on Escape or a click outside).
+    void OpenPopupForm(std::function<void(UITKForm&)> build, ImVec2 screenPos, float width);
+    // A searchable list popup; `pick` runs at the start of the next frame.
+    void OpenSearchList(std::vector<std::pair<std::string, Json>> items, std::function<void(const Json&)> pick, ImVec2 screenPos, float width = 280);
+    UIToolkitHost& MenuPopupHost();
+    std::unique_ptr<UITKForm> popupForm_;
+    uint32_t popupFormLayer_ = 0;
+    std::vector<std::function<void()>> menuDeferred_;
+    void AddComponentByName(GameObject& go, const std::string& name, bool script);
+    void DrawMenuPopups();
+    std::unique_ptr<UIToolkitHost> menuPopups_;
+    std::vector<std::pair<std::function<void()>, std::vector<int>>> menuActivations_;
+    int menuBarOpen_ = -1;            // index of the open main menu (-1: none)
+    ImVec2 menuBarOrigin_{0, 0};
+    bool menuPopupFocus_ = false;
     ImVec2 OverlayContentSize(const std::string& id);   // built-in overlays on UI Toolkit (OverlaysUITK.cpp)
     void BuildOverlayUI(UITKForm& f, const std::string& id);
     std::pair<int, int> gameStatsScreen_{0, 0};
@@ -746,6 +770,7 @@ private:
         bool available = true;
         ImVec2 lastSize{120, 60};
     };
+    bool OverlayContextItems(OverlayState& o);   // overlay header menu (Overlays.cpp)
     std::vector<OverlayState> overlays_;
     int overlaysGen_ = -1;
     bool overlayDragging_ = false;

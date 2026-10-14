@@ -474,18 +474,33 @@ void EditorApp::DrawUITKInspector(GameObject& go) {
     });
     uitkInspector_->Draw("inspector");
     // Menus that stay immediate-mode popups.
-    if (uitkAddComponent_) { ImGui::OpenPopup("##addcomp"); uitkAddComponent_ = false; }
-    AddComponentPopup(go);
-    if (uitkComponentMenu_) { ImGui::OpenPopup("##uitkcompmenu"); uitkComponentMenuOpen_ = uitkComponentMenu_; uitkComponentMenu_ = 0; }
-    if (ImGui::BeginPopup("##uitkcompmenu")) {
-        Component* c = go.scene ? go.scene->FindComponent(uitkComponentMenuOpen_) : nullptr;
-        bool remove = false;
-        if (c) DrawComponentMenuItems(go, *c, remove);
-        ImGui::EndPopup();
-        if (remove && c) {
-            go.RemoveComponent(c);
-            MarkChanged("Remove Component");
-        }
+    if (uitkAddComponent_) {
+        uitkAddComponent_ = false;
+        std::vector<std::pair<std::string, Json>> items;
+        for (auto& n : ComponentRegistry::AddableNames()) items.push_back({n, Json::object({{"name", n}, {"script", false}})});
+        for (auto& n : Engine::Get().Scripts().ScriptTypes()) items.push_back({n + "  (script)", Json::object({{"name", n}, {"script", true}})});
+        ObjectId goId = go.id;
+        ImVec2 m = ImGui::GetIO().MousePos;
+        OpenSearchList(std::move(items), [this, goId](const Json& v) {
+            if (GameObject* g = Engine::Get().GetScene().Find(goId); g && v.is_object())
+                AddComponentByName(*g, v.value("name", std::string()), v.value("script", false));
+        }, ImVec2(m.x - 140, m.y + 12), 280);
+    }
+    if (uitkComponentMenu_) {
+        uint32_t compId = uitkComponentMenu_;
+        ObjectId goId = go.id;
+        uitkComponentMenu_ = 0;
+        OpenMenu([this, compId, goId] {
+            GameObject* g = Engine::Get().GetScene().Find(goId);
+            Component* c = g && g->scene ? g->scene->FindComponent(compId) : nullptr;
+            if (!g || !c) return;
+            bool remove = false;
+            DrawComponentMenuItems(*g, *c, remove);
+            if (remove) {
+                g->RemoveComponent(c);
+                MarkChanged("Remove Component");
+            }
+        });
     }
 }
 

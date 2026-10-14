@@ -378,21 +378,22 @@ void EditorApp::DrawUITKProject() {
 
     host.Draw("project");
 
-    // Menus (immediate-mode popups, they include script-registered items).
-    if (g_p.pendingCreate) { ImGui::OpenPopup("##uitkprojcreate"); g_p.pendingCreate = false; }
-    if (ImGui::BeginPopup("##uitkprojcreate")) { DrawProjectCreateItems(); ImGui::EndPopup(); }
-    if (g_p.pendingContext) { ImGui::OpenPopup("##uitkprojctx"); g_p.pendingContext = false; }
-    std::string deleteRequest;
-    if (ImGui::BeginPopup("##uitkprojctx")) {
-        if (const AssetRecord* r = db.FindByPath(g_p.contextPath)) DrawAssetContextItems(*r, deleteRequest);
-        ImGui::EndPopup();
+    // Menus: toolkit menus recorded from the shared menu code (it includes script-registered items).
+    if (g_p.pendingCreate) { g_p.pendingCreate = false; OpenMenu([this] { DrawProjectCreateItems(); }); }
+    if (g_p.pendingContext) {
+        g_p.pendingContext = false;
+        std::string path = g_p.contextPath;
+        OpenMenu([this, path] {
+            std::string deleteRequest;
+            if (const AssetRecord* r = AssetDatabase::Get().FindByPath(path)) DrawAssetContextItems(*r, deleteRequest);
+            if (!deleteRequest.empty()) {
+                dialogText_ = deleteRequest;
+                dialog_ = Dialog::DeleteAsset;
+            }
+        });
     }
-    if (g_p.pendingBackground) { ImGui::OpenPopup("##uitkprojbg"); g_p.pendingBackground = false; }
-    if (ImGui::BeginPopup("##uitkprojbg")) { DrawProjectBackgroundItems(); ImGui::EndPopup(); }
-    if (!deleteRequest.empty()) {
-        dialogText_ = deleteRequest;
-        dialog_ = Dialog::DeleteAsset;
-    }
+    if (g_p.pendingBackground) { g_p.pendingBackground = false; OpenMenu([this] { DrawProjectBackgroundItems(); }); }
+    (void)db;
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !host.Panel().WantsTextInput() && ImGui::IsKeyPressed(ImGuiKey_F2) &&
         !selectedAsset_.empty()) {
         renamingAsset_ = selectedAsset_;

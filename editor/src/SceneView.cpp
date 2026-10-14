@@ -780,7 +780,7 @@ void EditorApp::DrawSceneView() {
     // Options row: a UI Toolkit strip (the IMGUI row when toolkit windows are off); its menus stay ImGui popups.
     if (uitkWindowsEnabled_) {
         ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 28);
-        if (snapMenuRequest_) { scenePopup_ = "##snapmenu"; snapMenuRequest_ = false; }
+        if (snapMenuRequest_) { OpenSnapPopup(ImGui::GetIO().MousePos); snapMenuRequest_ = false; }
         if (!scenePopup_.empty()) { ImGui::OpenPopup(scenePopup_.c_str()); scenePopup_.clear(); }
         if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
         if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }

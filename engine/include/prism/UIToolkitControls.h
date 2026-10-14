@@ -388,12 +388,18 @@ private:
 };
 
 // A popup list in the panel overlay (dropdowns, context menus).
+// Items with children open a submenu on hover (or Right / Enter); `shortcut` is shown right-aligned. Keyboard:
+// Up / Down move, Right / Enter open or choose, Left closes a submenu, Escape closes the menu.
 struct MenuItem {
     std::string text;
     std::function<void()> action;
     bool enabled = true, checked = false, separator = false;
+    std::string shortcut;
+    std::vector<MenuItem> children;
 };
 VisualElement* ShowMenu(Panel& panel, Vec2 position, const std::vector<MenuItem>& items, float minWidth = 0);
+// Called when the menu shown by ShowMenu closes (chosen, Escape or a click outside).
+void OnMenuClosed(VisualElement* menu, std::function<void()> fn);
 void CloseMenus(Panel& panel);
 
 class DropdownField : public BaseField {
