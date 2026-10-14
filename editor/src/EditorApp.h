@@ -460,6 +460,9 @@ private:
     bool showUitkSamples_ = false;
     std::unique_ptr<UIToolkitHost> uitkSamples_;
     void DrawUIToolkitSamples();
+    bool showUitkDebugger_ = false;
+    std::unique_ptr<UIToolkitHost> uitkDebugger_;
+    void DrawUIToolkitDebugger();
 
     // Inspector on UI Toolkit (InspectorUITK.cpp); the IMGUI inspector stays available as a fallback.
     bool uitkInspectorEnabled_ = true;

@@ -37,6 +37,7 @@ UIDocumentSystem::Doc* UIDocumentSystem::Ensure(UIDocument& d) {
     }
     if (!doc.panel) {
         doc.panel = std::make_unique<uitk::Panel>(false);
+        doc.panel->debugName = "UIDocument: " + (d.gameObject ? d.gameObject->name : std::string("?"));
         doc.panel->Root()->pickingMode = uitk::PickingMode::Ignore;
         doc.panel->loadTexture = [&doc](const std::string& path) -> const Texture* {
             auto it = doc.textures.find(path);

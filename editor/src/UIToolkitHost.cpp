@@ -24,8 +24,13 @@ std::shared_ptr<uitk::StyleSheet> UIToolkitHost::EditorSheet() {
     return sheet;
 }
 
-UIToolkitHost::UIToolkitHost(Renderer& renderer) : renderer_(renderer) {
+uint32_t UIToolkitHost::highlight = 0;
+bool UIToolkitHost::pickMode = false;
+std::function<void(uitk::Panel*, uitk::VisualElement*)> UIToolkitHost::onPick;
+
+UIToolkitHost::UIToolkitHost(Renderer& renderer, const std::string& debugName) : renderer_(renderer) {
     panel_ = std::make_unique<uitk::Panel>(true);
+    panel_->debugName = debugName;
     panel_->AddThemeSheet(uitk::DefaultTheme("dark"));
     panel_->AddThemeSheet(EditorSheet());
     panel_->getClipboard = [] { const char* t = ImGui::GetClipboardText(); return std::string(t ? t : ""); };
@@ -212,6 +217,31 @@ void UIToolkitHost::RunIMGUI(ImVec2 origin) {
     ImGui::SetCursorScreenPos(savedCursor);
 }
 
+void UIToolkitHost::DrawDebugOverlay(ImVec2 origin, bool hovered) {
+    uitk::Panel& p = *panel_;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    float s = p.scale;
+    auto box = [&](uitk::VisualElement* e, ImU32 fill, ImU32 line) {
+        uitk::Rect r = e->WorldBound();
+        ImVec2 a(origin.x + r.x * s, origin.y + r.y * s), b(origin.x + r.Right() * s, origin.y + r.Bottom() * s);
+        dl->AddRectFilled(a, b, fill);
+        dl->AddRect(a, b, line);
+        uitk::Rect c = e->ContentRect();   // content box (inside padding and border)
+        ImVec2 ca(a.x + c.x * s, a.y + c.y * s), cb(ca.x + c.w * s, ca.y + c.h * s);
+        if (c.w < r.w || c.h < r.h) dl->AddRect(ca, cb, IM_COL32(110, 220, 120, 200));
+    };
+    if (pickMode && hovered) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (uitk::VisualElement* e = p.Pick({(io.MousePos.x - origin.x) / s, (io.MousePos.y - origin.y) / s})) {
+            box(e, IM_COL32(80, 150, 255, 50), IM_COL32(80, 150, 255, 255));
+            ImGui::SetTooltip("%s%s%s", e->TypeName(), e->name.empty() ? "" : " #", e->name.c_str());
+        }
+    }
+    if (highlight)
+        if (uitk::VisualElement* e = uitk::VisualElement::FromHandle(highlight); e && e->GetPanel() == &p)
+            box(e, IM_COL32(255, 170, 60, 45), IM_COL32(255, 170, 60, 255));
+}
+
 void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
     if (size.x <= 0) size.x = avail.x;
@@ -260,7 +290,17 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     }
     // ImGui widgets of IMGUIContainers take the mouse when they are hovered or in use.
     if (ImGui::IsAnyItemActive() && !active) hovered = false;
-    Input(origin, hovered, active);
+    // Pick mode (UI Toolkit Debugger): clicks select elements instead of reaching the panel.
+    if (pickMode && hovered) {
+        if (ImGui::IsMouseClicked(0)) {
+            ImGuiIO& io = ImGui::GetIO();
+            uitk::VisualElement* e = p.Pick({(io.MousePos.x - origin.x) / p.scale, (io.MousePos.y - origin.y) / p.scale});
+            pickMode = false;
+            if (e && onPick) onPick(&p, e);
+        }
+    } else {
+        Input(origin, hovered, active);
+    }
     p.Update(ImGui::GetIO().DeltaTime);
     p.PaintRoot(list_);
     Emit(ImGui::GetWindowDrawList(), origin);
@@ -274,6 +314,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
         p.PaintOverlay(list_);
         Emit(ImGui::GetWindowDrawList(), origin);
     }
+    DrawDebugOverlay(origin, hovered);
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + size.y));
     ImGui::Dummy(ImVec2(0, 0));
     ImGui::PopID();

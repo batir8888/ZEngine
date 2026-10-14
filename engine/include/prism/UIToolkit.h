@@ -504,6 +504,11 @@ public:
     std::function<const Texture*(const std::string&)> loadTexture;
 
     bool NeedsRepaint() const { return repaint_; }
+    // Debugging (UI Toolkit Debugger): every live panel, a name, and a counter bumped on hierarchy changes.
+    static const std::vector<Panel*>& All();
+    std::string debugName;
+    uint64_t StructureVersion() const { return structureVersion_; }
+    void BumpStructure() { ++structureVersion_; }
     int LayoutPasses() const { return layoutPasses_; }
     int StylePasses() const { return stylePasses_; }
 
@@ -548,7 +553,17 @@ private:
     struct Binding { VisualElement* root; std::shared_ptr<BindingSource> source; std::unordered_map<VisualElement*, Json> last; };
     std::vector<Binding> bindings_;
     std::vector<VisualElement*> geometryChanged_;
+    uint64_t structureVersion_ = 1;
 };
+
+// Style rules that apply to an element (cascade order), for debugging tools.
+struct MatchedRule {
+    std::string selector, sheet;     // selector text and the sheet's path ("" for inline)
+    int line = 0, specificity = 0;
+    std::vector<std::string> declarations;   // "property: value"
+};
+std::vector<MatchedRule> MatchedRules(VisualElement& e);
+std::string TokensText(const std::vector<Token>& tokens);   // USS text of a parsed value
 
 // ------------------------------------------------------------------ UXML
 class VisualTreeAsset {

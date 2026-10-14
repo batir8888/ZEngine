@@ -563,6 +563,7 @@ void EditorApp::MainLoop() {
             if (showTimeline_) DrawTimelineWindow();
             if (showTilePalette_) DrawTilePaletteWindow();
             if (showUitkSamples_) DrawUIToolkitSamples();
+            if (showUitkDebugger_) DrawUIToolkitDebugger();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -729,6 +730,8 @@ void EditorApp::RunAutomation(int frame) {
             else if (c.rfind("open-graph:", 0) == 0) OpenShaderGraph(c.substr(11));
             else if (TileTestCommand(c)) {}
             else if (c == "uitk-samples") showUitkSamples_ = true;
+            else if (c == "uitk-debugger") showUitkDebugger_ = true;
+            else if (c == "uitk-pick") UIToolkitHost::pickMode = true;
             else if (c.rfind("uitk-inspector:", 0) == 0) uitkInspectorEnabled_ = c.substr(15) == "1";
             else if (c == "timeline") showTimeline_ = true;
             else if (c.rfind("timeline-time:", 0) == 0) { showTimeline_ = true; timeline_.time = std::atof(c.c_str() + 14); TimelinePreviewAt(timeline_.time, false); }
@@ -1486,6 +1489,7 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Tile Palette", nullptr, &showTilePalette_);
         if (ImGui::BeginMenu("UI Toolkit")) {
             ImGui::MenuItem("Samples", nullptr, &showUitkSamples_);
+            ImGui::MenuItem("Debugger", nullptr, &showUitkDebugger_);
             ImGui::MenuItem("Inspector on UI Toolkit", nullptr, &uitkInspectorEnabled_);
             ImGui::EndMenu();
         }

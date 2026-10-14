@@ -88,6 +88,7 @@ VisualElement* VisualElement::HierarchyAdd(std::unique_ptr<VisualElement> child,
     children_.insert(children_.begin() + index, std::move(child));
     raw->MarkDirtyStyle();
     if (panel_) raw->SetPanel(panel_);
+    if (panel_) panel_->BumpStructure();
     MarkDirtyLayout();
     return raw;
 }
@@ -101,6 +102,7 @@ std::unique_ptr<VisualElement> VisualElement::RemoveFromHierarchy() {
     p->children_.erase(it);
     YGNodeRemoveChild(p->yoga_, yoga_);
     parent_ = nullptr;
+    if (p->panel_) p->panel_->BumpStructure();
     if (panel_) SetPanel(nullptr);
     p->MarkDirtyLayout();
     if (p->children_.empty() && p->HasMeasure()) YGNodeSetMeasureFunc(p->yoga_, MeasureThunk);
@@ -198,7 +200,14 @@ void VisualElement::SetInlineStyle(const std::string& css) {
 }
 
 std::string VisualElement::InlineStyleText() const {
-    // Re-serialized from tokens (good enough for UXML round trips).
+    std::string out;
+    for (auto& d : inline_) out += d.name + ": " + TokensText(d.value) + "; ";
+    if (!out.empty()) out.pop_back();
+    return out;
+}
+
+// Re-serialized from tokens (good enough for UXML round trips and debugging views).
+std::string TokensText(const std::vector<Token>& tokens) {
     std::function<std::string(const std::vector<Token>&)> ser = [&](const std::vector<Token>& v) {
         std::string s;
         for (auto& t : v) {
@@ -217,10 +226,7 @@ std::string VisualElement::InlineStyleText() const {
         }
         return s;
     };
-    std::string out;
-    for (auto& d : inline_) out += d.name + ": " + ser(d.value) + "; ";
-    if (!out.empty()) out.pop_back();
-    return out;
+    return ser(tokens);
 }
 
 void VisualElement::AddStyleSheet(std::shared_ptr<StyleSheet> s) {
@@ -983,7 +989,17 @@ void TextElement::PaintContent(Painter& p) {
 }
 
 // ------------------------------------------------------------------ panel
+namespace {
+std::vector<Panel*>& PanelList() {
+    static auto* l = new std::vector<Panel*>();
+    return *l;
+}
+}  // namespace
+
+const std::vector<Panel*>& Panel::All() { return PanelList(); }
+
 Panel::Panel(bool editorPanel) : editor_(editorPanel) {
+    PanelList().push_back(this);
     yogaConfig_ = SharedConfig();
     root_ = std::make_unique<VisualElement>();
     root_->name = "root";
@@ -1003,6 +1019,7 @@ Panel::Panel(bool editorPanel) : editor_(editorPanel) {
 }
 
 Panel::~Panel() {
+    PanelList().erase(std::remove(PanelList().begin(), PanelList().end(), this), PanelList().end());
     hovered_ = focused_ = capture_ = pressed_ = nullptr;
     bindings_.clear();
     scheduled_.clear();
