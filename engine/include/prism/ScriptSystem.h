@@ -52,12 +52,18 @@ public:
     const std::vector<std::string>& RequiredComponents(const std::string& type) const;   // native type or script class names
     int ExecutionOrder(const std::string& type) const;   // override, else [DefaultExecutionOrder], else 0
     int DefaultExecutionOrder(const std::string& type) const;
-    void SetExecutionOrder(const std::map<std::string, int>& overrides) { orderOverrides_ = overrides; }
+    void SetExecutionOrder(const std::map<std::string, int>& overrides) {
+        if (overrides == orderOverrides_) return;   // called every editor frame
+        ++orderGeneration_;
+        orderOverrides_ = overrides;
+    }
     void SetEditor(bool editor) { editor_ = editor; }
     bool IsEditor() const { return editor_; }
     // Changes every time script code is loaded or unloaded (editor caches of menus, windows, inspectors).
     int CodeGeneration() const { return codeGeneration_; }
-    Json Call(const Json& command);      // ManagedApi::Call
+    Json Call(const Json& command);
+    // Per-frame managed work (ManagedApi::FrameUpdate): 0 = input actions, 1 = timelines / playables.
+    void FrameUpdate(int phase, float dt);      // ManagedApi::Call
     // Code lifecycle / mode transition callbacks ([OnCodeLoaded], [OnEnteringPlayMode], ...).
     void Lifecycle(const char* event);
 
@@ -100,9 +106,29 @@ private:
     void DestroyInstance(ScriptComponent& sc);
     bool Send(ScriptComponent& sc, ScriptMessage msg);
     std::vector<ObjectId> CollectScripts(Scene& scene) const;
+    // Script components in execution order (Script Execution Order / [DefaultExecutionOrder], then scene order),
+    // cached until the scene's structure or the execution order changes.
+    struct OrderedScript { ObjectId id; ScriptComponent* sc; };
+    const std::vector<OrderedScript>& OrderedScripts(Scene& scene) const;
+    // Calls fn for every script component of the snapshot taken at the start; components destroyed by an earlier
+    // call are skipped.
+    template <class F> void ForEachScript(Scene& scene, F&& fn) {
+        std::vector<OrderedScript> list = OrderedScripts(scene);   // copy: scripts may change the scene meanwhile
+        const uint64_t version = scene.StructureVersion();
+        for (const OrderedScript& e : list) {
+            if (scene.StructureVersion() != version && scene.FindComponent(e.id) != e.sc) continue;
+            fn(*e.sc);
+        }
+    }
+    mutable std::vector<OrderedScript> ordered_;
+    mutable const Scene* orderedScene_ = nullptr;
+    mutable uint64_t orderedVersion_ = ~0ull, orderedGeneration_ = ~0ull;
+    uint64_t orderGeneration_ = 0;   // bumped when execution orders change (settings, reloaded code)
     void RefreshTypes();
 
     ManagedRuntime runtime_;
+    std::string callBuffer_;   // reply buffer of Call (reused; nested calls use their own)
+    int callDepth_ = 0;
     bool playing_ = false;
     Scene* scene_ = nullptr;
     std::vector<ObjectId> pending_;

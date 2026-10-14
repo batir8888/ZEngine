@@ -1,10 +1,12 @@
 #include "prism/Core.h"
 
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -50,13 +52,61 @@ Guid Guid::Generate() {
 
 // ------------------------------- Log --------------------------------------
 namespace {
+// Entries for the Console live in memory; the text output (stdout, debugger, log file) is written by a background
+// thread, so logging never waits for the console or the disk. Errors are written out before Write returns.
 struct LogState {
     std::mutex mutex;
     std::deque<LogEntry> entries;
     uint64_t version = 0;
     uint64_t errors = 0;
-    std::ofstream file;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+    std::mutex ioMutex;                  // pending, counters, stop
+    std::condition_variable wake, drained;
+    std::string pending;                 // lines not written yet
+    uint64_t queued = 0, written = 0;
+    bool stop = false;
+    std::mutex fileMutex;
+    std::ofstream file;
+    std::thread writer;
+
+    LogState() { writer = std::thread([this] { Run(); }); }
+    ~LogState() {
+        {
+            std::lock_guard<std::mutex> lock(ioMutex);
+            stop = true;
+        }
+        wake.notify_all();
+        if (writer.joinable()) writer.join();
+    }
+    void Run() {
+        std::unique_lock<std::mutex> lock(ioMutex);
+        for (;;) {
+            wake.wait(lock, [&] { return stop || !pending.empty(); });
+            if (pending.empty()) break;   // stopping and drained
+            std::string batch;
+            batch.swap(pending);
+            uint64_t upTo = queued;
+            lock.unlock();
+            std::fwrite(batch.data(), 1, batch.size(), stdout);
+            std::fflush(stdout);
+            OutputDebugStringA(batch.c_str());
+            {
+                std::lock_guard<std::mutex> f(fileMutex);
+                if (file.is_open()) { file << batch; file.flush(); }
+            }
+            lock.lock();
+            written = upTo;
+            drained.notify_all();
+        }
+    }
+    // Waits (bounded) until everything queued so far is written.
+    void Flush() {
+        std::unique_lock<std::mutex> lock(ioMutex);
+        uint64_t target = queued;
+        wake.notify_one();
+        drained.wait_for(lock, std::chrono::milliseconds(500), [&] { return written >= target; });
+    }
 };
 LogState& State() {
     static LogState s;
@@ -70,14 +120,19 @@ void Log::Write(LogLevel level, std::string message) {
     double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.start).count();
     const char* tag = level == LogLevel::Info ? "[info] " : level == LogLevel::Warning ? "[warn] "
                     : level == LogLevel::Exception ? "[exception] " : "[error] ";
+    const bool error = level == LogLevel::Error || level == LogLevel::Exception;
+    {
+        std::lock_guard<std::mutex> io(s.ioMutex);
+        s.pending += tag;
+        s.pending += message;
+        s.pending += '\n';
+        ++s.queued;
+    }
+    s.wake.notify_one();
+    if (error) s.Flush();   // errors reach the file before anything else can go wrong
     {
         std::lock_guard<std::mutex> lock(s.mutex);
-        std::string line = std::string(tag) + message + "\n";
-        std::fputs(line.c_str(), stdout);
-        std::fflush(stdout);
-        OutputDebugStringA(line.c_str());
-        if (s.file.is_open()) { s.file << line; s.file.flush(); }
-        if (level == LogLevel::Error || level == LogLevel::Exception) ++s.errors;
+        if (error) ++s.errors;
         s.entries.push_back({level, std::move(message), t});
         if (s.entries.size() > kMaxEntries) s.entries.pop_front();
         ++s.version;
@@ -108,12 +163,16 @@ void Log::Clear() {
 }
 void Log::SetFile(const fs::path& path) {
     LogState& s = State();
-    std::lock_guard<std::mutex> lock(s.mutex);
+    s.Flush();   // earlier lines belong to the previous file
+    std::lock_guard<std::mutex> lock(s.fileMutex);
     if (s.file.is_open()) s.file.close();
+    if (path.empty()) return;
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     s.file.open(path, std::ios::trunc);
 }
+
+void Log::Flush() { State().Flush(); }
 
 // ------------------------------- UTF --------------------------------------
 std::wstring Widen(std::string_view s) {

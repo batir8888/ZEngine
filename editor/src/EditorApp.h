@@ -974,7 +974,7 @@ private:
     uint64_t errorPauseSeen_ = 0;   // Log::ErrorCount() already handled by Error Pause
     void LoadPreferences();
     void SavePreferences();
-    std::chrono::steady_clock::time_point frameDeadline_{};   // FPS lock: end of the current frame slot
+    FrameLimiter frameLimiter_;   // FPS lock (Preferences > Frame rate limit)
     void LimitFrameRate();   // waits out the rest of the frame when an FPS cap is set (Preferences > Frame rate limit)
     void DrawPreferences();
     bool showAnimation_ = false, showAnimator_ = false, showProfiler_ = false, profilerPaused_ = false, showLighting_ = false;

@@ -174,8 +174,12 @@ public:
     std::shared_ptr<struct ShaderAsset> LoadShader(const std::string& ref);
     std::shared_ptr<struct ComputeShaderAsset> LoadComputeShader(const std::string& ref);
     uint64_t AssetFileStamp(const std::string& ref);   // last write time of an asset file (0 if unknown)
-    // Changes when a shader or anything it is generated from (sub graphs of a shader graph) changes.
+    // Changes when a shader or anything it is generated from (sub graphs of a shader graph) changes. Files are checked
+    // once per stamp epoch (NewStampEpoch: every rendered view, every Refresh), not on every call.
     uint64_t ShaderStamp(const std::string& ref);
+    // Same caching for any asset file (compute shaders and other assets polled while running).
+    uint64_t CachedFileStamp(const std::string& ref);
+    void NewStampEpoch() { ++stampEpoch_; }
     // In-memory shaders and materials (editor previews): looked up before files; `ref` is a 32-character id.
     void RegisterTransientShader(const std::string& ref, std::shared_ptr<struct ShaderAsset> shader, uint64_t version);
     void RegisterTransientMaterial(const std::string& ref, std::shared_ptr<Material> material);
@@ -289,6 +293,11 @@ private:
     std::unordered_map<std::string, PrefabEntry> prefabCache_, resolvedPrefabCache_;
     std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ShaderAsset>>> shaderCache_;
     std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ComputeShaderAsset>>> computeCache_;
+    uint64_t ComputeShaderStamp(const std::string& ref);
+    struct StampEntry { uint64_t epoch = ~0ull, stamp = 0; };
+    uint64_t stampEpoch_ = 0;
+    std::unordered_map<std::string, StampEntry> shaderStamps_, fileStamps_;
+    std::unordered_map<std::string, std::pair<uint64_t, std::vector<std::string>>> graphDeps_;   // file stamp -> sub graph refs
     std::unordered_map<std::string, std::pair<uint64_t, std::shared_ptr<struct ShaderAsset>>> transientShaders_;
     std::unordered_map<std::string, std::shared_ptr<Material>> transientMaterials_;
     uint64_t PrefabStampRec(const std::string& ref, std::vector<std::string>& visiting);

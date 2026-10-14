@@ -270,6 +270,7 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
 }
 
 bool AssetDatabase::Refresh() {
+    NewStampEpoch();
     if (root_.empty()) return false;
     std::vector<AssetRecord> fresh;
     std::error_code ec;
@@ -902,24 +903,51 @@ void AssetDatabase::RegisterTransientMaterial(const std::string& ref, std::share
 
 uint64_t AssetDatabase::ShaderStamp(const std::string& ref) {
     if (auto t = transientShaders_.find(ref); t != transientShaders_.end()) return t->second.first;
+    StampEntry& e = shaderStamps_[ref];
+    if (e.epoch != stampEpoch_) {
+        e.stamp = ComputeShaderStamp(ref);
+        e.epoch = stampEpoch_;
+    }
+    return e.stamp;
+}
+
+uint64_t AssetDatabase::CachedFileStamp(const std::string& ref) {
+    StampEntry& e = fileStamps_[ref];
+    if (e.epoch != stampEpoch_) {
+        e.stamp = AssetFileStamp(ref);
+        e.epoch = stampEpoch_;
+    }
+    return e.stamp;
+}
+
+uint64_t AssetDatabase::ComputeShaderStamp(const std::string& ref) {
     uint64_t stamp = AssetFileStamp(ref);
     std::string path = PathFromRef(ref);
     auto endsWith = [&](const char* ext) { size_t n = std::strlen(ext); return path.size() >= n && path.compare(path.size() - n, n, ext) == 0; };
     if (stamp == 0 || (!endsWith(".shadergraph") && !endsWith(".shadersubgraph"))) return stamp;
-    // Graphs: also the sub graphs they call (recursively, at most a few levels).
+    // Graphs: also the sub graphs they call (recursively, at most a few levels). A graph's sub graph list is parsed
+    // again only when its file changed.
     std::vector<std::string> todo{ref};
     std::set<std::string> seen;
     while (!todo.empty() && seen.size() < 64) {
         std::string cur = todo.back();
         todo.pop_back();
         if (!seen.insert(cur).second) continue;
-        if (cur != ref) stamp = stamp * 1099511628211ull ^ AssetFileStamp(cur);
-        std::string text;
-        if (!ReadTextFile(AbsolutePath(PathFromRef(cur)), text)) continue;
-        Json j = Json::parse(text, nullptr, false);
-        if (j.is_object() && j.contains("nodes"))
-            for (auto& n : j["nodes"])
-                if (n.value("type", std::string()) == "SubGraph" && n.contains("params")) todo.push_back(n["params"].value("asset", std::string()));
+        uint64_t own = cur == ref ? stamp : AssetFileStamp(cur);
+        if (cur != ref) stamp = stamp * 1099511628211ull ^ own;
+        auto& deps = graphDeps_[cur];
+        if (deps.first != own || own == 0) {
+            deps = {own, {}};
+            std::string text;
+            if (ReadTextFile(AbsolutePath(PathFromRef(cur)), text)) {
+                Json j = Json::parse(text, nullptr, false);
+                if (j.is_object() && j.contains("nodes"))
+                    for (auto& n : j["nodes"])
+                        if (n.value("type", std::string()) == "SubGraph" && n.contains("params"))
+                            deps.second.push_back(n["params"].value("asset", std::string()));
+            }
+        }
+        for (const std::string& d : deps.second) todo.push_back(d);
     }
     return stamp;
 }

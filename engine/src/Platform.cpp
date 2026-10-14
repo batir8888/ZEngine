@@ -5,6 +5,37 @@
 
 namespace prism {
 
+FrameLimiter::~FrameLimiter() {
+    if (timer_) CloseHandle(timer_);
+}
+
+void FrameLimiter::Wait(double fps) {
+    using clock = std::chrono::steady_clock;
+    if (fps <= 0) { deadline_ = {}; return; }
+    auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
+    auto now0 = clock::now();
+    if (deadline_ == clock::time_point{} || now0 - deadline_ > period * 2) deadline_ = now0;
+    deadline_ += period;
+    if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        auto left = deadline_ - clock::now();
+        if (left <= clock::duration::zero()) break;
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(left).count();
+        if (us > 1500) {
+            if (timer_) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)(us - 1000) * 10;   // 100 ns units, relative
+                SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer_, 100);
+            } else {
+                Sleep((DWORD)((us - 1000) / 1000));
+            }
+        } else {
+            YieldProcessor();
+        }
+    }
+}
+
 namespace {
 const wchar_t* kClassName = L"PrismEngineWindow";
 bool g_classRegistered = false;

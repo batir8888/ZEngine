@@ -326,6 +326,9 @@ void UISystem::EmitNode(GameObject& go, UIDrawData& out) {
 
 void UISystem::Build(Scene& scene, int width, int height, UIDrawData& out) {
     scene_ = &scene;
+    ++buildCount_;
+    builtW_ = width;
+    builtH_ = height;
     nodes_.clear();
     drawOrder_.clear();
     out.width = width;
@@ -415,6 +418,7 @@ bool UISystem::SliderValueFromMouse(Scene& scene, ObjectId id, Vec2 mouse, float
 
 void UISystem::Reset() {
     documents_.Reset();
+    builtW_ = builtH_ = 0;
     events_.clear();
     hovered_ = pressed_ = 0;
     pointerOver_ = false;

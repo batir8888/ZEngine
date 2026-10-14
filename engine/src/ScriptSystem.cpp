@@ -31,6 +31,7 @@ void ScriptSystem::Shutdown() {
 }
 
 void ScriptSystem::RefreshTypes() {
+    ++orderGeneration_;   // [DefaultExecutionOrder] may have changed with the code
     types_.clear();
     descriptors_.clear();
     warnedMissing_.clear();
@@ -54,15 +55,26 @@ void ScriptSystem::RefreshTypes() {
 Json ScriptSystem::Call(const Json& command) {
     if (!Ready() || !runtime_.Api().Call) return Json();
     std::string in = command.dump();
-    std::string buf(16 * 1024, '\0');
+    // The reply buffer is kept between calls; a call made while another one runs (managed code calling back into
+    // the engine) gets its own.
+    std::string local;
+    std::string& buf = callDepth_ == 0 ? callBuffer_ : local;
+    struct Depth { int& d; Depth(int& x) : d(x) { ++d; } ~Depth() { --d; } } depth(callDepth_);
+    if (buf.size() < 16 * 1024) buf.resize(16 * 1024);
     int n = runtime_.Api().Call(in.c_str(), buf.data(), (int)buf.size());
     if (n >= (int)buf.size()) {   // fetch the same reply again with room for it
-        buf.assign((size_t)n + 1, '\0');
+        buf.resize((size_t)n + 1);
         n = runtime_.Api().Call("{\"cmd\":\"fetch\"}", buf.data(), (int)buf.size());
     }
-    buf.resize((size_t)std::clamp(n, 0, (int)buf.size()));
-    Json j = Json::parse(buf, nullptr, false);
+    Json j = Json::parse(std::string_view(buf.data(), (size_t)std::clamp(n, 0, (int)buf.size())), nullptr, false);
     return j.is_discarded() ? Json() : j;
+}
+
+void ScriptSystem::FrameUpdate(int phase, float dt) {
+    if (!Ready()) return;
+    if (runtime_.Api().FrameUpdate) runtime_.Api().FrameUpdate(phase, dt);
+    else if (phase == 0) Call(Json::object({{"cmd", "inputUpdate"}}));
+    else Call(Json::object({{"cmd", "playablesUpdate"}, {"dt", dt}}));
 }
 
 bool ScriptSystem::DisallowsMultiple(const std::string& type) const {
@@ -114,10 +126,8 @@ void ScriptSystem::EditUpdate(Scene& scene) {
         it = editInstances_.erase(it);
     }
     std::vector<ObjectId> ids;
-    for (ObjectId id : CollectScripts(scene)) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (sc && ExecutesAlways(sc->scriptType)) ids.push_back(id);
-    }
+    for (const OrderedScript& e : OrderedScripts(scene))
+        if (ExecutesAlways(e.sc->scriptType)) ids.push_back(e.id);
     if (ids.empty()) return;
     for (ObjectId id : ids) {
         auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
@@ -321,15 +331,24 @@ const std::vector<ScriptFieldInfo>& ScriptSystem::Describe(const std::string& ty
 
 // ------------------------------ lifecycle ----------------------------------
 // Script components in execution order (Script Execution Order / [DefaultExecutionOrder]), then scene order.
-std::vector<ObjectId> ScriptSystem::CollectScripts(Scene& scene) const {
-    std::vector<std::pair<int, ObjectId>> ordered;
-    for (GameObject* go : scene.Objects())
-        for (auto& c : go->Components())
-            if (auto* sc = dynamic_cast<ScriptComponent*>(c.get()); sc && c->id) ordered.emplace_back(ExecutionOrder(sc->scriptType), c->id);
+const std::vector<ScriptSystem::OrderedScript>& ScriptSystem::OrderedScripts(Scene& scene) const {
+    if (orderedScene_ == &scene && orderedVersion_ == scene.StructureVersion() && orderedGeneration_ == orderGeneration_) return ordered_;
+    std::vector<std::pair<int, OrderedScript>> ordered;
+    for (ScriptComponent* sc : scene.View<ScriptComponent>())
+        if (sc->id) ordered.push_back({ExecutionOrder(sc->scriptType), {sc->id, sc}});
     std::stable_sort(ordered.begin(), ordered.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    ordered_.clear();
+    ordered_.reserve(ordered.size());
+    for (auto& [order, e] : ordered) ordered_.push_back(e);
+    orderedScene_ = &scene;
+    orderedVersion_ = scene.StructureVersion();
+    orderedGeneration_ = orderGeneration_;
+    return ordered_;
+}
+
+std::vector<ObjectId> ScriptSystem::CollectScripts(Scene& scene) const {
     std::vector<ObjectId> ids;
-    ids.reserve(ordered.size());
-    for (auto& [order, id] : ordered) ids.push_back(id);
+    for (const OrderedScript& e : OrderedScripts(scene)) ids.push_back(e.id);
     return ids;
 }
 
@@ -393,32 +412,27 @@ void ScriptSystem::EndPlay(Scene& scene) {
 
 void ScriptSystem::Prepare(Scene& scene) {
     if (!playing_) return;
-    std::vector<ObjectId> ids = CollectScripts(scene);
     // Pass 0: create managed instances, so that Awake can resolve sibling scripts.
-    for (ObjectId id : ids) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (!sc || sc->created) continue;
-        if (sc->enabled && sc->gameObject->ActiveInHierarchy()) CreateInstance(scene, *sc);
-    }
+    ForEachScript(scene, [&](ScriptComponent& sc) {
+        if (!sc.created && sc.enabled && sc.gameObject->ActiveInHierarchy()) CreateInstance(scene, sc);
+    });
     // Pass 1: Awake, then OnEnable/OnDisable transitions.
-    for (ObjectId id : ids) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (!sc || !sc->created) continue;
-        if (!sc->awoken) { sc->awoken = true; Send(*sc, ScriptMessage::Awake); }
-        bool active = sc->enabled && sc->gameObject->ActiveInHierarchy();
-        if (active && !sc->enabledCalled) { sc->enabledCalled = true; Send(*sc, ScriptMessage::OnEnable); }
-        else if (!active && sc->enabledCalled) { sc->enabledCalled = false; Send(*sc, ScriptMessage::OnDisable); }
-    }
+    ForEachScript(scene, [&](ScriptComponent& sc) {
+        if (!sc.created) return;
+        if (!sc.awoken) { sc.awoken = true; Send(sc, ScriptMessage::Awake); }
+        bool active = sc.enabled && sc.gameObject->ActiveInHierarchy();
+        if (active && !sc.enabledCalled) { sc.enabledCalled = true; Send(sc, ScriptMessage::OnEnable); }
+        else if (!active && sc.enabledCalled) { sc.enabledCalled = false; Send(sc, ScriptMessage::OnDisable); }
+    });
     if (afterSceneLoadPending_) {   // AfterSceneLoad: after Awake/OnEnable of the first scene, before Start
         afterSceneLoadPending_ = false;
         RunRuntimeInit(0);
     }
     // Pass 2: Start.
-    for (ObjectId id : ids) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (!sc || !sc->created || sc->started) continue;
-        if (sc->enabled && sc->gameObject->ActiveInHierarchy()) { sc->started = true; Send(*sc, ScriptMessage::Start); }
-    }
+    ForEachScript(scene, [&](ScriptComponent& sc) {
+        if (!sc.created || sc.started) return;
+        if (sc.enabled && sc.gameObject->ActiveInHierarchy()) { sc.started = true; Send(sc, ScriptMessage::Start); }
+    });
 }
 
 void ScriptSystem::FlushPending(Scene& scene) {
@@ -440,26 +454,23 @@ void ScriptSystem::FlushPending(Scene& scene) {
 
 void ScriptSystem::Update(Scene& scene) {
     if (!playing_) return;
-    for (ObjectId id : CollectScripts(scene)) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (sc && sc->created && sc->started && sc->enabled && sc->gameObject->ActiveInHierarchy()) Send(*sc, ScriptMessage::Update);
-    }
+    ForEachScript(scene, [&](ScriptComponent& sc) {
+        if (sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::Update);
+    });
 }
 
 void ScriptSystem::LateUpdate(Scene& scene) {
     if (!playing_) return;
-    for (ObjectId id : CollectScripts(scene)) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (sc && sc->created && sc->started && sc->enabled && sc->gameObject->ActiveInHierarchy()) Send(*sc, ScriptMessage::LateUpdate);
-    }
+    ForEachScript(scene, [&](ScriptComponent& sc) {
+        if (sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::LateUpdate);
+    });
 }
 
 void ScriptSystem::FixedUpdate(Scene& scene) {
     if (!playing_) return;
-    for (ObjectId id : CollectScripts(scene)) {
-        auto* sc = dynamic_cast<ScriptComponent*>(scene.FindComponent(id));
-        if (sc && sc->created && sc->started && sc->enabled && sc->gameObject->ActiveInHierarchy()) Send(*sc, ScriptMessage::FixedUpdate);
-    }
+    ForEachScript(scene, [&](ScriptComponent& sc) {
+        if (sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::FixedUpdate);
+    });
 }
 
 void ScriptSystem::DispatchPhysicsEvents(Scene& scene, const std::vector<PhysicsEvent>& events) {

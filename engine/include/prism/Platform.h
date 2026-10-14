@@ -80,6 +80,23 @@ struct PointerSample {
 };
 
 // Global input state, fed from the window procedure. Key codes are Win32 virtual-key codes.
+// Frame-rate cap: frame slots sit on a fixed grid of deadlines, so time spent outside Wait does not stretch the period
+// (after a long frame or a change of the rate the grid restarts). The wait sleeps on a high-resolution timer and spins
+// only the last fraction of a millisecond, so the cap holds without the 15 ms granularity of Sleep.
+class FrameLimiter {
+public:
+    FrameLimiter() = default;
+    FrameLimiter(const FrameLimiter&) = delete;
+    FrameLimiter& operator=(const FrameLimiter&) = delete;
+    ~FrameLimiter();
+    void Wait(double fps);   // fps <= 0: no cap
+    void Reset() { deadline_ = {}; }
+
+private:
+    std::chrono::steady_clock::time_point deadline_{};
+    void* timer_ = nullptr;
+};
+
 class Input {
 public:
     static void NewFrame();  // clears per-frame edges / deltas

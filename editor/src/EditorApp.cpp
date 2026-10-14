@@ -618,37 +618,9 @@ void EditorApp::BenchFrame() {
               result["frame"].value("p95", 0.0), Narrow(out.wstring()));
 }
 
-// FPS lock (Preferences > Frame rate limit): the rest of the frame is slept off on a high-resolution timer and the
-// last fraction of a millisecond is spun, so the cap holds without the 15 ms granularity of Sleep.
+// FPS lock (Preferences > Frame rate limit).
 void EditorApp::LimitFrameRate() {
-    int fps = prefs_.frameLimit;
-    using clock = std::chrono::steady_clock;
-    if (fps <= 0 || automation_) { frameDeadline_ = {}; return; }
-    // Frame slots sit on a fixed grid, so the time spent outside this function does not stretch the period; after
-    // a long frame (or a change of the limit) the grid restarts from now.
-    auto period = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
-    auto now0 = clock::now();
-    if (frameDeadline_ == clock::time_point{} || now0 - frameDeadline_ > period * 2) frameDeadline_ = now0;
-    frameDeadline_ += period;
-    auto target = frameDeadline_;
-    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    for (;;) {
-        auto left = target - clock::now();
-        if (left <= clock::duration::zero()) break;
-        auto ms = std::chrono::duration_cast<std::chrono::microseconds>(left).count();
-        if (ms > 1500) {
-            if (timer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -(LONGLONG)(ms - 1000) * 10;   // 100 ns units, relative
-                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-                WaitForSingleObject(timer, 100);
-            } else {
-                Sleep((DWORD)((ms - 1000) / 1000));
-            }
-        } else {
-            YieldProcessor();
-        }
-    }
+    frameLimiter_.Wait(automation_ ? 0 : prefs_.frameLimit);
 }
 
 // ------------------------------ automation ----------------------------------

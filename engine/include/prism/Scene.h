@@ -1,6 +1,8 @@
 // Prism Engine — scene model: GameObject, Component, Transform, Scene.
 #pragma once
 
+#include <typeindex>
+
 #include "prism/Archive.h"
 #include "prism/Core.h"
 #include "prism/Math.h"
@@ -135,6 +137,7 @@ private:
     friend class Scene;
     std::vector<std::unique_ptr<Component>> components_;
     bool pendingDestroy_ = false;
+    bool unlinked_ = false;   // being destroyed: already detached, freed at the end of the batch
 };
 
 // ---------------------------------------------------------------------------
@@ -191,11 +194,21 @@ public:
     // Objects in creation order (stable; used by systems).
     const std::vector<GameObject*>& Objects() const { return order_; }
 
-    template <class T> std::vector<T*> FindAll() const {
-        std::vector<T*> out;
-        for (GameObject* go : order_)
-            for (auto& c : go->components_) if (auto* t = dynamic_cast<T*>(c.get())) out.push_back(t);
-        return out;
+    // Every component of type T (subclasses included) in object order. A copy, safe to keep while the scene changes.
+    template <class T> std::vector<T*> FindAll() const { return View<T>(); }
+    // The same list without copying: cached per type until the next structural change. Any create / destroy /
+    // reparent / component add or remove invalidates the reference, so loops that may change the scene use FindAll.
+    template <class T> const std::vector<T*>& View() const {
+        auto& slot = typeCache_[std::type_index(typeid(T))];
+        if (!slot) slot = std::make_unique<TypeCache<T>>();
+        auto& cache = static_cast<TypeCache<T>&>(*slot);
+        if (cache.version != structureVersion_) {
+            cache.items.clear();
+            for (GameObject* go : order_)
+                for (auto& c : go->components_) if (auto* t = dynamic_cast<T*>(c.get())) cache.items.push_back(t);
+            cache.version = structureVersion_;
+        }
+        return cache.items;
     }
 
     // Incremented on any structural change (create/destroy/reparent/component add/remove).
@@ -213,6 +226,10 @@ private:
     friend class GameObject;
     friend class Transform;
     void DestroyRecursive(GameObject* go);
+    // Detaches `go` and its subtree (children first, listeners notified) and appends them to `out`; `clearing` skips
+    // the root list (Clear empties it at once).
+    void Unlink(GameObject* go, std::vector<GameObject*>& out, bool clearing);
+    void FreeUnlinked(const std::vector<GameObject*>& objects);   // one pass over the lists for the whole batch
     void RegisterComponent(Component& c);
 
     std::unordered_map<ObjectId, std::unique_ptr<GameObject>> objects_;
@@ -222,6 +239,12 @@ private:
     std::vector<GameObject*> pendingDestroy_;
     uint64_t structureVersion_ = 0;
     ObjectId nextId_ = 1;
+    struct TypeCacheBase {
+        uint64_t version = ~0ull;
+        virtual ~TypeCacheBase() = default;
+    };
+    template <class T> struct TypeCache : TypeCacheBase { std::vector<T*> items; };
+    mutable std::unordered_map<std::type_index, std::unique_ptr<TypeCacheBase>> typeCache_;
     SceneListener* listener_ = nullptr;
 };
 

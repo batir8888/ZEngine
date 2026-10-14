@@ -161,6 +161,8 @@ public class BenchMover : MonoBehaviour
     }
 }
 )");
+    WriteTextFile(project / "Assets" / "Scripts" / "BenchLogger.cs",
+                  "using PrismEngine;\npublic class BenchLogger : MonoBehaviour { void Update() { for (int i = 0; i < 100; i++) Debug.Log(\"bench message \" + i); } }\n");
     WriteTextFile(project / "Assets" / "Scripts" / "BenchEmpty.cs", "using PrismEngine;\npublic class BenchEmpty : MonoBehaviour { void Update() { } }\n");
     Engine::Config cfg;
     cfg.projectRoot = project;
@@ -193,6 +195,22 @@ public class BenchMover : MonoBehaviour
         Record("scripts.gen0PerKTicks", (after["gen0"].get<int>() - before["gen0"].get<int>()) * 1000.0 / ticks, "collections");
     }
     engine.ExitPlay();
+
+    // Debug.Log from a script: the same scene plus one object logging 100 messages per Update.
+    GameObject* logger = scene.Create("Logger");
+    static_cast<ScriptComponent*>(logger->AddComponent("Script"))->scriptType = "BenchLogger";
+    Log::SetFile(dir / "scripts.log");
+    if (engine.EnterPlay()) {
+        for (int i = 0; i < 10; ++i) engine.Tick(1.0f / 60.0f);
+        auto t0 = Clock::now();
+        const int logTicks = 20;
+        for (int i = 0; i < logTicks; ++i) engine.Tick(1.0f / 60.0f);
+        Log::Flush();
+        double perTick = Ms(t0, Clock::now()) / logTicks;
+        Record("scripts.debugLog", (perTick - g_results["scripts.tick2k"]["value"].get<double>()) / 100.0, "ms/message");
+        engine.ExitPlay();
+    }
+    Log::SetFile({});
     engine.Shutdown();
 }
 

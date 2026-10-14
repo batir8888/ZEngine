@@ -64,7 +64,9 @@ public:
     static std::vector<LogEntry> Snapshot();
     static uint64_t Version();
     static void Clear();
-    static void SetFile(const fs::path& path);
+    static void SetFile(const fs::path& path);   // empty: no log file
+    // Waits until every message so far reached stdout and the log file (they are written on a background thread).
+    static void Flush();
     // Number of errors and exceptions written since start (not reset by Clear); used for "Error Pause".
     static uint64_t ErrorCount();
 };

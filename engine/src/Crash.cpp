@@ -129,6 +129,7 @@ CrashReport Write(const std::string& reason, EXCEPTION_POINTERS* info) {
         text += "Working set: " + std::to_string(pmc.WorkingSetSize / (1024 * 1024)) + " MB\n";
     r.summary = text;
     text += "\nLast log messages:\n";
+    Log::Flush();
     std::vector<LogEntry> log = Log::Snapshot();
     for (size_t i = log.size() > 40 ? log.size() - 40 : 0; i < log.size(); ++i) text += log[i].message + "\n";
     WriteTextFile(r.folder / "crash.txt", text);

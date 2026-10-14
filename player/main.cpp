@@ -200,6 +200,8 @@ int wmain(int argc, wchar_t** argv) {
 
     auto last = std::chrono::steady_clock::now();
     int frame = 0;
+    FrameLimiter limiter;
+    UIDrawData ui;   // reused every frame
     while (true) {
         if (!args.headless) {
             if (!window.PumpMessages()) break;
@@ -233,11 +235,8 @@ int wmain(int argc, wchar_t** argv) {
 
         RenderTarget& rt = args.headless ? *offscreen : renderer.Backbuffer();
         RenderFrame(renderer, engine.GetScene(), rt);
-        {
-            UIDrawData ui;
-            engine.UI().Build(engine.GetScene(), rt.width, rt.height, ui);
-            renderer.DrawUI(ui, rt);
-        }
+        engine.UI().Build(engine.GetScene(), rt.width, rt.height, ui);
+        renderer.DrawUI(ui, rt);
 
         ++frame;
         bool lastFrame = !benchmark && args.frames > 0 && frame >= args.frames;
@@ -249,15 +248,8 @@ int wmain(int argc, wchar_t** argv) {
             else Log::Error("Screenshot readback failed");
         }
         if (!args.headless) renderer.Present(engine.vSyncCount > 0 && !benchmark);
-        if (!args.headless && engine.targetFrameRate > 0 && !benchmark) {
-            // Frame cap: sleep for the remainder of the frame, spin for the last millisecond.
-            const double target = 1.0 / engine.targetFrameRate;
-            while (true) {
-                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - now).count();
-                if (el >= target) break;
-                if (target - el > 0.002) Sleep(1);
-            }
-        }
+        // Application.targetFrameRate: precise cap (high-resolution timer instead of Sleep's 15 ms steps).
+        if (!args.headless && !benchmark) limiter.Wait(engine.targetFrameRate);
         Profiler::Get().Add("Frame", dt * 1000.0f);
         Profiler::Get().NextFrame();
         Input::NewFrame();

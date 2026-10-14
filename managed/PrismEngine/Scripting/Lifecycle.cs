@@ -71,6 +71,20 @@ namespace PrismEngine
     // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n} | {"cmd":"editorInit"}
     internal static class Lifecycle
     {
+        // Per-frame host work (ManagedApi.FrameUpdate): 0 = input actions (before Update), 1 = timelines and playables.
+        internal static void FrameUpdate(int phase, float dt)
+        {
+            if (phase == 0)
+            {
+                InputSystem.InputSystem.Update();
+            }
+            else
+            {
+                Timeline.TimelineRuntime.Update(dt);
+                Playables.PlayableGraphRegistry.Update(dt);
+            }
+        }
+
         internal static string Call(string json)
         {
             using JsonDocument doc = JsonDocument.Parse(json);
@@ -107,15 +121,11 @@ namespace PrismEngine
                 case "buildCallback":
                     return Build.BuildHooks.Run(root.GetProperty("phase").GetString() ?? "", root.GetProperty("report"));
                 case "inputUpdate":
-                    InputSystem.InputSystem.Update();
+                    FrameUpdate(0, Time.deltaTime);
                     return "{}";
                 case "playablesUpdate":
-                {
-                    float dt = root.TryGetProperty("dt", out JsonElement pdt) ? pdt.GetSingle() : Time.deltaTime;
-                    Timeline.TimelineRuntime.Update(dt);
-                    Playables.PlayableGraphRegistry.Update(dt);
+                    FrameUpdate(1, root.TryGetProperty("dt", out JsonElement pdt) ? pdt.GetSingle() : Time.deltaTime);
                     return "{}";
-                }
                 case "uitkEvent":
                     return UIElements.UITK.DispatchEvent(root);
                 case "uitkMakeItem":

@@ -214,7 +214,7 @@ GameObject* Scene::CreateWithId(const std::string& nm, ObjectId wanted) {
 
 GameObject* Scene::Find(ObjectId id) const {
     auto it = objects_.find(id);
-    return it == objects_.end() ? nullptr : it->second.get();
+    return it == objects_.end() || it->second->unlinked_ ? nullptr : it->second.get();
 }
 
 Component* Scene::FindComponent(ObjectId id) const {
@@ -223,7 +223,7 @@ Component* Scene::FindComponent(ObjectId id) const {
 }
 
 GameObject* Scene::FindByName(std::string_view n) const {
-    for (GameObject* go : order_) if (go->name == n && go->ActiveInHierarchy()) return go;
+    for (GameObject* go : order_) if (!go->unlinked_ && go->name == n && go->ActiveInHierarchy()) return go;
     return nullptr;
 }
 
@@ -244,14 +244,23 @@ void Scene::FlushDestroyed() {
     ids.reserve(pendingDestroy_.size());
     for (GameObject* go : pendingDestroy_) ids.push_back(go->id);
     pendingDestroy_.clear();
+    std::vector<GameObject*> removed;
     for (ObjectId id : ids)
-        if (GameObject* go = Find(id)) DestroyRecursive(go);
+        if (GameObject* go = Find(id); go && !go->unlinked_) Unlink(go, removed, false);
+    FreeUnlinked(removed);
 }
 
 void Scene::DestroyRecursive(GameObject* go) {
+    std::vector<GameObject*> removed;
+    Unlink(go, removed, false);
+    FreeUnlinked(removed);
+}
+
+void Scene::Unlink(GameObject* go, std::vector<GameObject*>& out, bool clearing) {
+    if (go->unlinked_) return;   // e.g. destroyed again by an OnDestroy of the same batch
     // Destroy children first.
     std::vector<Transform*> kids = go->transform->children_;
-    for (Transform* k : kids) DestroyRecursive(k->gameObject);
+    for (Transform* k : kids) Unlink(k->gameObject, out, clearing);
 
     if (listener_) {
         for (auto& c : go->components_) listener_->OnComponentRemoving(*c);
@@ -259,19 +268,37 @@ void Scene::DestroyRecursive(GameObject* go) {
     }
     // Unlink from hierarchy.
     Transform* tr = go->transform;
-    auto& list = tr->parent_ ? tr->parent_->children_ : roots_;
-    list.erase(std::remove(list.begin(), list.end(), tr), list.end());
+    if (tr->parent_ || !clearing) {
+        auto& list = tr->parent_ ? tr->parent_->children_ : roots_;
+        list.erase(std::remove(list.begin(), list.end(), tr), list.end());
+    }
     for (auto& c : go->components_) components_.erase(c->id);
-    order_.erase(std::remove(order_.begin(), order_.end(), go), order_.end());
-    pendingDestroy_.erase(std::remove(pendingDestroy_.begin(), pendingDestroy_.end(), go), pendingDestroy_.end());
-    ObjectId id = go->id;
-    objects_.erase(id);
+    go->unlinked_ = true;
+    out.push_back(go);
+}
+
+void Scene::FreeUnlinked(const std::vector<GameObject*>& objects) {
+    if (objects.empty()) return;
+    if (objects.size() == 1) {
+        GameObject* go = objects[0];
+        order_.erase(std::remove(order_.begin(), order_.end(), go), order_.end());
+        pendingDestroy_.erase(std::remove(pendingDestroy_.begin(), pendingDestroy_.end(), go), pendingDestroy_.end());
+    } else {
+        auto gone = [](GameObject* g) { return g->unlinked_; };
+        std::erase_if(order_, gone);
+        std::erase_if(pendingDestroy_, gone);
+    }
+    for (GameObject* go : objects) objects_.erase(go->id);
     BumpStructure();
 }
 
 void Scene::Clear() {
     std::vector<Transform*> roots = roots_;
-    for (Transform* r : roots) DestroyRecursive(r->gameObject);
+    std::vector<GameObject*> removed;
+    removed.reserve(order_.size());
+    for (Transform* r : roots) Unlink(r->gameObject, removed, true);
+    roots_.clear();
+    FreeUnlinked(removed);
     pendingDestroy_.clear();
     settings = SceneSettings{};
     BumpStructure();
