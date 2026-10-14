@@ -66,6 +66,13 @@ void CloseGlyph(VisualElement* close) {
     };
 }
 
+// The frame's own ImGui window ("###" in a key would make it the content window's ID).
+std::string FrameWindowName(const std::string& key) {
+    std::string n = "##Float_" + key;
+    std::replace(n.begin() + 8, n.end(), '#', '_');
+    return n;
+}
+
 void Place(VisualElement* e, float x, float y, float w, float h) {
     e->SetStyle("left", Px(x));
     e->SetStyle("top", Px(y));
@@ -451,7 +458,12 @@ bool DockManager::Begin(const char* name, bool* open, ImGuiWindowFlags flags) {
             info.framePos = ImVec2(old->Pos.x - kBorder, old->Pos.y - kTitleH);
             info.frameSize = ImVec2(old->Size.x + kBorder * 2, old->Size.y + kTitleH + kBorder);
         } else {
-            info.frameSize = ImVec2(info.lastSize.x + kBorder * 2, info.lastSize.y + kTitleH + kBorder);
+            // A size the window asked for (SetNextWindowSize before DockBegin), else the last known one.
+            ImGuiContext& gc = *ImGui::GetCurrentContext();
+            ImVec2 want = (gc.NextWindowData.HasFlags & ImGuiNextWindowDataFlags_HasSize) ? gc.NextWindowData.SizeVal : info.lastSize;
+            want.x = std::min(want.x, size_.x * 0.9f);
+            want.y = std::min(want.y, size_.y * 0.9f);
+            info.frameSize = ImVec2(want.x + kBorder * 2, want.y + kTitleH + kBorder);
             info.framePos = ImVec2(pos_.x + (size_.x - info.frameSize.x) * 0.5f, pos_.y + (size_.y - info.frameSize.y) * 0.4f);
         }
     }
@@ -460,7 +472,7 @@ bool DockManager::Begin(const char* name, bool* open, ImGuiWindowFlags flags) {
     if (info.floatRequest || firstSeen || !info.frame) raise = true;
     info.floatRequest = false;
     BeginFloatFrame(key, info);
-    ImGuiWindow* frameWin = ImGui::FindWindowByName(("##Float" + key).c_str());
+    ImGuiWindow* frameWin = ImGui::FindWindowByName(FrameWindowName(key).c_str());
     ImVec2 cp(info.framePos.x + kBorder, info.framePos.y + kTitleH);
     ImVec2 cs(std::max(1.0f, info.frameSize.x - kBorder * 2), std::max(1.0f, info.frameSize.y - kTitleH - kBorder));
     ImGui::SetNextWindowPos(cp, ImGuiCond_Always);
@@ -573,7 +585,7 @@ void DockManager::BeginFloatFrame(const std::string& key, WindowInfo& info) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::Begin(("##Float" + key).c_str(), nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+    ImGui::Begin(FrameWindowName(key).c_str(), nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                                          ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav |
                                                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing);
     ImGui::PopStyleVar(3);

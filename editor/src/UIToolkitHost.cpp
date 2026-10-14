@@ -299,6 +299,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
         Json j;
         if (type == "PRISM_ASSET") j = {{"type", "asset"}, {"path", std::string((const char*)data, (size_t)std::max(0, size - 1))}};
         else if (type == "PRISM_GO" && size >= (int)sizeof(ObjectId)) j = {{"type", "gameObject"}, {"id", *(const ObjectId*)data}};
+        else if (type == "SG_PROPERTY") j = {{"type", "sgProperty"}, {"name", std::string((const char*)data, (size_t)std::max(0, size - 1))}};
         return j;
     };
     // Drags that start on toolkit elements (rows, tiles) become ImGui drags other windows understand.
@@ -337,6 +338,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
                 Json j;
                 if (pl->IsDataType("PRISM_ASSET")) j = {{"type", "asset"}, {"path", std::string((const char*)pl->Data, (size_t)std::max(0, pl->DataSize - 1))}};
                 else if (pl->IsDataType("PRISM_GO")) j = {{"type", "gameObject"}, {"id", *(const ObjectId*)pl->Data}};
+                else if (pl->IsDataType("SG_PROPERTY")) j = {{"type", "sgProperty"}, {"name", std::string((const char*)pl->Data, (size_t)std::max(0, pl->DataSize - 1))}};
                 return j;
             };
             if (peek) {
@@ -346,7 +348,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
                 e.newValue = payloadJson(peek);
                 if (!e.newValue.is_null()) target->SendEvent(e);
             }
-            for (const char* type : {"PRISM_ASSET", "PRISM_GO"})
+            for (const char* type : {"PRISM_ASSET", "PRISM_GO", "SG_PROPERTY"})
                 if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload(type, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
                     uitk::Event e;
                     e.type = uitk::EventType::DragPerform;
