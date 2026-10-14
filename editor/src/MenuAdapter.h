@@ -21,6 +21,16 @@ void Separator();
 // Grey caption row (not selectable).
 void Caption(const std::string& text);
 
+// Popup menus written like ImGui popups (OpenPopup / BeginPopup / EndPopup, ids on the ImGui ID stack). With a toolkit
+// handler installed, the frame a popup opens records its body into a toolkit menu (in place, so the body's locals are
+// available); after the user chooses an item, the next frame replays the same body to run it.
+void OpenPopup(const char* id);
+bool BeginPopup(const char* id);
+bool BeginPopupContextItem(const char* id);   // opens on a right click of the last item
+void EndPopup();
+// `enabled` decides per frame whether popups are toolkit menus; `show` displays a recorded menu at the mouse.
+void SetToolkitPopups(std::function<bool()> enabled, std::function<void(std::vector<uitk::MenuItem>)> show);
+
 // True when the menu code draws with ImGui (not recording or replaying).
 bool Direct();
 

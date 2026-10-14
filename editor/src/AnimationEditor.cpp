@@ -5,6 +5,7 @@
 #include <format>
 
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
 #include "ScriptIde.h"
@@ -84,6 +85,7 @@ struct EditorApp::AnimEdit {
     int linkFrom = -2;          // -2 none, -1 any state, >=0 state index
     ImVec2 pan{40, 40};
     int dragState = -1;
+    ImVec2 ctxMouse{0, 0};     // where the graph's context menu was opened
     bool ctlDirty = false;
 };
 
@@ -534,27 +536,27 @@ void EditorApp::DrawAnimationWindow() {
     // ---- add property ---------------------------------------------------------
     if (!uitk) {
         ImGui::SameLine();
-        if (ImGui::Button("Add Property") && editing) ImGui::OpenPopup("##addprop");
+        if (ImGui::Button("Add Property") && editing) menu::OpenPopup("##addprop");
     } else if (animAddProperty_) {
-        ImGui::OpenPopup("##addprop");
+        menu::OpenPopup("##addprop");
         animAddProperty_ = false;
     }
-    if (ImGui::BeginPopup("##addprop")) {
+    if (menu::BeginPopup("##addprop")) {
         GameObject* target = SelectedObject();
         if (!target || (target != root && !target->transform->IsDescendantOf(&rootT))) target = root;
         auto path = AnimationPathOf(rootT, *target->transform);
-        ImGui::TextDisabled("%s", target->name.c_str());
+        menu::Caption(target->name);
         std::vector<AnimatableProperty> props;
         CollectAnimatable(*target, props);
         std::string lastComp;
         for (auto& p : props) {
             if (clip.Find(*path, p.component, p.property)) continue;
             if (p.component != lastComp) {
-                if (!lastComp.empty()) ImGui::Separator();
-                ImGui::TextDisabled("%s", p.component.c_str());
+                if (!lastComp.empty()) menu::Separator();
+                menu::Caption(p.component);
                 lastComp = p.component;
             }
-            if (ImGui::Selectable(p.property.c_str())) {
+            if (menu::MenuItem(p.property.c_str())) {
                 AnimationBinding& b = clip.GetOrAdd(*path, p.component, p.property);
                 if (a.time > 1e-4f) b.curve.SetKey(0, p.value);
                 b.curve.SetKey(a.time, p.value);
@@ -564,7 +566,7 @@ void EditorApp::DrawAnimationWindow() {
                 a.selKey = -1;
             }
         }
-        ImGui::EndPopup();
+        menu::EndPopup();
     }
 
     // ---- selected key ------------------------------------------------------------
@@ -612,17 +614,17 @@ void EditorApp::DrawAnimationWindow() {
                 if (ImGui::Selectable(label.c_str(), sel, 0, ImVec2(listW - 80, rowH))) { a.selBinding = (int)i; a.selKey = -1; }
                 if (!target) ImGui::PopStyleColor();
                 if (ImGui::IsItemHovered() && !target) ImGui::SetTooltip("Object '%s' was not found under the root", b.path.c_str());
-                if (ImGui::BeginPopupContextItem("##bctx")) {
-                    if (ImGui::MenuItem("Remove Property") && editing) {
+                if (menu::BeginPopupContextItem("##bctx")) {
+                    if (menu::MenuItem("Remove Property") && editing) {
                         clip.Remove(i);
                         clip.RecalculateLength();
                         a.clipDirty = true;
                         a.selBinding = a.selKey = -1;
-                        ImGui::EndPopup();
+                        menu::EndPopup();
                         ImGui::PopID();
                         break;
                     }
-                    ImGui::EndPopup();
+                    menu::EndPopup();
                 }
                 ImGui::SameLine(listW - 70);
                 ImGui::TextDisabled("%.2f", b.curve.Evaluate(a.time));
@@ -816,7 +818,7 @@ void EditorApp::DrawAnimationWindow() {
             if (ImGui::IsMouseClicked(1) && hitBinding >= 0) {
                 a.selBinding = hitBinding;
                 a.selKey = hitKey;
-                ImGui::OpenPopup("##keyctx");
+                menu::OpenPopup("##keyctx");
             }
         }
         if (a.drag != AnimEdit::Drag::None) {
@@ -844,24 +846,24 @@ void EditorApp::DrawAnimationWindow() {
                 }
             }
         }
-        if (ImGui::BeginPopup("##keyctx")) {
+        if (menu::BeginPopup("##keyctx")) {
             if (a.selBinding >= 0 && a.selBinding < (int)clip.bindings.size() && a.selKey >= 0) {
                 auto& curve = clip.bindings[(size_t)a.selBinding].curve;
                 if (a.selKey < (int)curve.keys.size()) {
                     for (int m = 0; m < 3; ++m)
-                        if (ImGui::MenuItem(kKeyModes[m], nullptr, curve.keys[(size_t)a.selKey].mode == m)) {
+                        if (menu::MenuItem(kKeyModes[m], nullptr, curve.keys[(size_t)a.selKey].mode == m)) {
                             curve.keys[(size_t)a.selKey].mode = m;
                             commitKeys();
                         }
-                    ImGui::Separator();
-                    if (ImGui::MenuItem("Delete Key")) {
+                    menu::Separator();
+                    if (menu::MenuItem("Delete Key")) {
                         curve.RemoveKey(a.selKey);
                         a.selKey = -1;
                         commitKeys();
                     }
                 }
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
         if (ImGui::IsWindowFocused() && editing && ImGui::IsKeyPressed(ImGuiKey_Delete) && a.selBinding >= 0 &&
             a.selBinding < (int)clip.bindings.size() && a.selKey >= 0) {
@@ -1023,10 +1025,10 @@ void EditorApp::DrawAnimatorWindow() {
     if (!uitk) {
         ImGui::TextDisabled("Parameters");
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 20);
-        if (ImGui::SmallButton("+")) ImGui::OpenPopup("##addparam");
-        if (ImGui::BeginPopup("##addparam")) {
+        if (ImGui::SmallButton("+")) menu::OpenPopup("##addparam");
+        if (menu::BeginPopup("##addparam")) {
             for (int t = 0; t < 4; ++t) {
-                if (ImGui::Selectable(kParamTypeNames[t])) {
+                if (menu::MenuItem(kParamTypeNames[t])) {
                     AnimParam p;
                     p.type = t;
                     std::string base = std::string("New") + kParamTypeNames[t];
@@ -1036,7 +1038,7 @@ void EditorApp::DrawAnimatorWindow() {
                     changed = true;
                 }
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
         ImGui::Separator();
         for (size_t i = 0; i < ctl.params.size(); ++i) {
@@ -1212,7 +1214,8 @@ void EditorApp::DrawAnimatorWindow() {
             }
             if (ImGui::IsMouseClicked(1)) {
                 a.selState = hitNode >= 0 ? hitNode : a.selState;
-                ImGui::OpenPopup(hitNode >= 0 ? "##statectx" : hitNode == -1 ? "##anyctx" : "##canvasctx");
+                a.ctxMouse = mouse;
+                menu::OpenPopup(hitNode >= 0 ? "##statectx" : hitNode == -1 ? "##anyctx" : "##canvasctx");
             }
         }
         if (a.dragState >= 0) {
@@ -1229,24 +1232,24 @@ void EditorApp::DrawAnimatorWindow() {
             a.pan.x += io.MouseDelta.x;
             a.pan.y += io.MouseDelta.y;
         }
-        if (ImGui::BeginPopup("##canvasctx")) {
-            if (ImGui::MenuItem("Create State") && editing) {
+        if (menu::BeginPopup("##canvasctx")) {
+            if (menu::MenuItem("Create State") && editing) {
                 AnimState s;
                 s.name = "New State";
                 for (int n = 1; ctl.FindState(s.name) >= 0; ++n) s.name = "New State " + std::to_string(n);
-                s.position = {mouse.x - p0.x - a.pan.x - nodeSize.x * 0.5f, mouse.y - p0.y - a.pan.y - nodeSize.y * 0.5f};
+                s.position = {a.ctxMouse.x - p0.x - a.pan.x - nodeSize.x * 0.5f, a.ctxMouse.y - p0.y - a.pan.y - nodeSize.y * 0.5f};
                 ctl.states.push_back(s);
                 if (ctl.defaultState.empty()) ctl.defaultState = s.name;
                 a.selState = (int)ctl.states.size() - 1;
                 changed = true;
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
-        if (ImGui::BeginPopup("##statectx")) {
+        if (menu::BeginPopup("##statectx")) {
             if (a.selState >= 0 && a.selState < (int)ctl.states.size() && editing) {
-                if (ImGui::MenuItem("Set as Default State")) { ctl.defaultState = ctl.states[(size_t)a.selState].name; changed = true; }
-                if (ImGui::MenuItem("Make Transition")) a.linkFrom = a.selState;
-                if (ImGui::MenuItem("Delete State")) {
+                if (menu::MenuItem("Set as Default State")) { ctl.defaultState = ctl.states[(size_t)a.selState].name; changed = true; }
+                if (menu::MenuItem("Make Transition")) a.linkFrom = a.selState;
+                if (menu::MenuItem("Delete State")) {
                     std::string n = ctl.states[(size_t)a.selState].name;
                     ctl.states.erase(ctl.states.begin() + a.selState);
                     ctl.transitions.erase(std::remove_if(ctl.transitions.begin(), ctl.transitions.end(),
@@ -1257,11 +1260,11 @@ void EditorApp::DrawAnimatorWindow() {
                     changed = true;
                 }
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
-        if (ImGui::BeginPopup("##anyctx")) {
-            if (ImGui::MenuItem("Make Transition") && editing) a.linkFrom = -1;
-            ImGui::EndPopup();
+        if (menu::BeginPopup("##anyctx")) {
+            if (menu::MenuItem("Make Transition") && editing) a.linkFrom = -1;
+            menu::EndPopup();
         }
         if (ImGui::IsWindowFocused() && editing && ImGui::IsKeyPressed(ImGuiKey_Delete) && a.selTransition >= 0 &&
             a.selTransition < (int)ctl.transitions.size()) {

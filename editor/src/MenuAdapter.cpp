@@ -3,6 +3,10 @@
 
 #include <imgui.h>
 
+
+#include <map>
+#include <set>
+
 namespace prism::editor::menu {
 
 namespace {
@@ -76,6 +80,70 @@ bool Leaf(const char* label, const char* shortcut, bool checked, bool enabled, b
 }  // namespace
 
 bool Direct() { return g == nullptr; }
+
+namespace {
+std::function<bool()> g_toolkit;
+std::function<void(std::vector<uitk::MenuItem>)> g_show;
+std::set<ImGuiID> g_openRequests;
+std::map<ImGuiID, std::vector<int>> g_pending;
+struct PopupFrame { State* prev; std::unique_ptr<State> st; std::vector<uitk::MenuItem> root; bool recording; };
+std::vector<std::unique_ptr<PopupFrame>> g_popups;
+bool Toolkit() { return g_toolkit && g_toolkit(); }
+}  // namespace
+
+void SetToolkitPopups(std::function<bool()> enabled, std::function<void(std::vector<uitk::MenuItem>)> show) {
+    g_toolkit = std::move(enabled);
+    g_show = std::move(show);
+}
+
+void OpenPopup(const char* id) {
+    if (!Toolkit()) { ImGui::OpenPopup(id); return; }
+    g_openRequests.insert(ImGui::GetID(id));
+}
+
+bool BeginPopup(const char* id) {
+    if (!Toolkit()) return ImGui::BeginPopup(id);
+    ImGuiID key = ImGui::GetID(id);
+    auto frame = std::make_unique<PopupFrame>();
+    frame->st = std::make_unique<State>();
+    if (g_openRequests.erase(key)) {
+        // Record the body as a toolkit menu; choosing an item queues its path for this popup.
+        frame->recording = true;
+        frame->st->mode = Mode::Record;
+        frame->st->lists.push_back(&frame->root);
+        frame->st->path.push_back(0);
+        frame->st->activate = [key](const std::vector<int>& path) { g_pending[key] = path; };
+    } else if (auto it = g_pending.find(key); it != g_pending.end()) {
+        frame->recording = false;
+        frame->st->mode = Mode::Activate;
+        frame->st->path.push_back(0);
+        frame->st->target = it->second;
+        g_pending.erase(it);
+    } else {
+        return false;
+    }
+    frame->prev = g;
+    g = frame->st.get();
+    g_popups.push_back(std::move(frame));
+    return true;
+}
+
+bool BeginPopupContextItem(const char* id) {
+    if (!Toolkit()) return ImGui::BeginPopupContextItem(id);
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenPopup(id);
+    return BeginPopup(id);
+}
+
+void EndPopup() {
+    if (g_popups.empty()) { ImGui::EndPopup(); return; }
+    std::unique_ptr<PopupFrame> frame = std::move(g_popups.back());
+    g_popups.pop_back();
+    g = frame->prev;
+    if (frame->recording) {
+        while (!frame->root.empty() && frame->root.back().separator) frame->root.pop_back();
+        if (!frame->root.empty() && g_show) g_show(std::move(frame->root));
+    }
+}
 
 bool BeginMenu(const char* label, bool enabled) {
     if (!g) return ImGui::BeginMenu(label, enabled);

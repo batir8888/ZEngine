@@ -1,6 +1,7 @@
 // Timeline editor (FR-ANM-05): tracks with bindings, clips (move, trim, ease, assets, custom fields), markers,
 // time ruler and scrubbing with edit-mode preview (the scene is restored when the preview ends).
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 
@@ -230,18 +231,18 @@ void EditorApp::DrawTimelineWindow() {
         ImGui::Checkbox("Lock", &timeline_.locked);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep showing this director when the selection changes");
         ImGui::SameLine();
-        if (ImGui::Button("+ Track")) ImGui::OpenPopup("##addtrack");
-        if (ImGui::BeginPopup("##addtrack")) {
+        if (ImGui::Button("+ Track")) menu::OpenPopup("##addtrack");
+        if (menu::BeginPopup("##addtrack")) {
             std::vector<std::string> types = {"Animation", "Audio", "Activation", "Control", "Signal"};
             if (timeline_.customTypes.is_array()) for (auto& c : timeline_.customTypes) types.push_back(c.value("name", std::string()));
             for (auto& tt : types) {
-                if (tt.empty() || !ImGui::MenuItem(tt.c_str())) continue;
+                if (tt.empty() || !menu::MenuItem(tt.c_str())) continue;
                 int id = 1;
                 for (auto& tr : tracks) id = std::max(id, tr.value("id", 0) + 1);
                 tracks.push_back(Json::object({{"id", id}, {"type", tt}, {"name", tt + " Track"}, {"clips", Json::array()}, {"markers", Json::array()}}));
                 changed = true;
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
         ImGui::SameLine();
         ImGui::TextDisabled("%s%s", db.PathFromRef(timeline_.assetRef).c_str(), dir ? ("  ->  " + dir->gameObject->name).c_str() : "  (no director: bindings unavailable)");
@@ -347,7 +348,7 @@ void EditorApp::DrawTimelineWindow() {
         dl->AddRectFilled(ImVec2(laneX, y), ImVec2(o.x + width, y + kTrackH - 2), muted ? IM_COL32(30, 30, 33, 255) : IM_COL32(34, 36, 41, 255));
         ImGui::SetCursorScreenPos(ImVec2(laneX, y));
         ImGui::InvisibleButton("##lane", ImVec2(width - kHeaderW, kTrackH - 2), ImGuiButtonFlags_MouseButtonRight);
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) { timeline_.addTime = SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap); ImGui::OpenPopup("##lanectx"); }
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) { timeline_.addTime = SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap); menu::OpenPopup("##lanectx"); }
         if (ImGui::BeginDragDropTarget()) {
             if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_ASSET")) {
                 std::string path((const char*)pl->Data);
@@ -364,16 +365,16 @@ void EditorApp::DrawTimelineWindow() {
             }
             ImGui::EndDragDropTarget();
         }
-        if (ImGui::BeginPopup("##lanectx")) {
+        if (menu::BeginPopup("##lanectx")) {
             double at = timeline_.addTime;
             if (type == "Signal") {
-                if (ImGui::MenuItem("Add Marker")) { tr["markers"].push_back(Json::object({{"time", at}, {"name", "Signal"}, {"method", ""}})); changed = true; }
+                if (menu::MenuItem("Add Marker")) { tr["markers"].push_back(Json::object({{"time", at}, {"name", "Signal"}, {"method", ""}})); changed = true; }
             } else if (type == "Animation" || type == "Audio") {
                 AssetType want2 = type == "Animation" ? AssetType::Animation : AssetType::Audio;
-                ImGui::TextDisabled("Add clip:");
+                menu::Caption("Add clip:");
                 for (auto& r : db.All()) {
                     if (r.type != want2) continue;
-                    if (ImGui::MenuItem(r.path.c_str())) {
+                    if (menu::MenuItem(r.path.c_str())) {
                         double len = 1;
                         if (want2 == AssetType::Animation) if (auto c = db.LoadAnimationClip(r.guid.ToString())) len = std::max(0.1f, c->length);
                         tr["clips"].push_back(Json::object({{"start", at}, {"duration", len}, {"asset", r.guid.ToString()},
@@ -382,12 +383,12 @@ void EditorApp::DrawTimelineWindow() {
                     }
                 }
             } else {
-                if (ImGui::MenuItem("Add Clip")) {
+                if (menu::MenuItem("Add Clip")) {
                     tr["clips"].push_back(Json::object({{"start", at}, {"duration", 1.0}, {"name", type == "Activation" ? "Active" : type}, {"data", Json::object()}}));
                     changed = true;
                 }
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
         // Clips.
         Json& clips = tr["clips"];
