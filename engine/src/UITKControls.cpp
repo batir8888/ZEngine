@@ -1393,6 +1393,26 @@ void OpenLevel(MenuState& st, std::vector<MenuItem> items, Vec2 position, float 
         lvl->rows.push_back(menu->HierarchyAdd(std::move(row)));
     }
     lvl->box = st.layer->HierarchyAdd(std::move(menu));
+    // Once laid out, keep the menu inside the popup area with its real size (submenus flip to the left side).
+    VisualElement* box = lvl->box;
+    Panel* pn = st.panel;
+    box->RegisterCallback(EventType::GeometryChanged, [box, pn, level, anchorLeft, position](Event&) {
+        Rect r = box->Layout();
+        Rect area = pn->PopupArea();
+        float nx = r.x, ny = r.y;
+        if (r.Right() > area.Right()) nx = level > 0 ? anchorLeft - r.w - 2 : area.Right() - r.w;
+        else if (level == 0 && position.x + r.w <= area.Right()) nx = position.x;   // the estimate was too wide
+        if (r.Bottom() > area.Bottom()) ny = area.Bottom() - r.h;
+        nx = std::max(area.x, nx);
+        ny = std::max(area.y, ny);
+        if (nx != r.x || ny != r.y) {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%gpx", nx);
+            box->SetStyle("left", b);
+            std::snprintf(b, sizeof(b), "%gpx", ny);
+            box->SetStyle("top", b);
+        }
+    });
     st.levels.push_back(std::move(lvl));
 }
 }  // namespace
