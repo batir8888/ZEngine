@@ -223,11 +223,15 @@ fs::path AssetDatabase::AbsolutePath(std::string_view rel) const {
     return root_ / fs::path(std::u8string(rel.begin(), rel.end()));
 }
 
-void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const fs::path& base, const std::string& prefix) {
+void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const std::string& rel) {
     std::error_code ec;
     std::vector<fs::directory_entry> entries;
     for (auto& e : fs::directory_iterator(dir, ec)) entries.push_back(e);
     std::sort(entries.begin(), entries.end(), [](auto& a, auto& b) { return a.path().filename() < b.path().filename(); });
+    // Write times of the .meta files come with the directory listing (no extra file system calls).
+    std::unordered_map<std::wstring, fs::file_time_type> metaTimes;
+    for (auto& e : entries)
+        if (e.path().extension() == ".meta") metaTimes[e.path().filename().wstring()] = e.last_write_time(ec);
     for (auto& e : entries) {
         fs::path p = e.path();
         std::string fname = Narrow(p.filename().wstring());
@@ -237,7 +241,7 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
 
         AssetRecord rec;
         rec.isFolder = isDir;
-        rec.path = prefix + ToGeneric(fs::relative(p, base.empty() ? root_ : base, ec));
+        rec.path = rel + fname;
         rec.type = isDir ? AssetType::Folder : TypeFromExtension(Narrow(p.extension().wstring()));
         if (rec.type == AssetType::Unknown && !customImporters_.empty()) {
             std::string ext = Narrow(p.extension().wstring());
@@ -247,14 +251,22 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
 
         fs::path meta = p;
         meta += ".meta";
-        std::string text;
         bool haveGuid = false;
-        if (ReadTextFile(meta, text)) {
-            Json j = Json::parse(text, nullptr, false);
-            if (j.is_object() && j.contains("guid") && j["guid"].is_string()) {
-                rec.guid = Guid::Parse(j["guid"].get<std::string>());
-                haveGuid = !rec.guid.IsNull();
+        auto mt = metaTimes.find(p.filename().wstring() + L".meta");
+        auto cached = mt != metaTimes.end() ? metaGuids_.find(meta.wstring()) : metaGuids_.end();
+        if (cached != metaGuids_.end() && cached->second.time == mt->second) {
+            rec.guid = cached->second.guid;
+            haveGuid = true;
+        } else {
+            std::string text;
+            if (ReadTextFile(meta, text)) {
+                Json j = Json::parse(text, nullptr, false);
+                if (j.is_object() && j.contains("guid") && j["guid"].is_string()) {
+                    rec.guid = Guid::Parse(j["guid"].get<std::string>());
+                    haveGuid = !rec.guid.IsNull();
+                }
             }
+            if (haveGuid && mt != metaTimes.end()) metaGuids_[meta.wstring()] = {mt->second, rec.guid};
         }
         if (!haveGuid) {
             rec.guid = Guid::Generate();
@@ -265,7 +277,7 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
             WriteTextFile(meta, j.dump(2) + "\n");
         }
         out.push_back(rec);
-        if (isDir) ScanDirectory(p, out, base, prefix);
+        if (isDir) ScanDirectory(p, out, rec.path + "/");
     }
 }
 
@@ -297,7 +309,7 @@ bool AssetDatabase::Refresh() {
         }
         fresh.push_back(rec);
     }
-    ScanDirectory(AssetsRoot(), fresh);
+    ScanDirectory(AssetsRoot(), fresh, "Assets/");
     // Packages: a "Packages" root and one folder per package (fixed GUIDs derived from the names; package folders
     // have no .meta of their own).
     if (!mounts_.empty()) {
@@ -321,7 +333,7 @@ bool AssetDatabase::Refresh() {
             r.type = AssetType::Folder;
             r.guid = folderGuid("Packages/" + name);
             fresh.push_back(r);
-            ScanDirectory(dir, fresh, dir, r.path + "/");
+            ScanDirectory(dir, fresh, r.path + "/");
         }
     }
 

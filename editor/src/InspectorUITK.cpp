@@ -312,14 +312,21 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
         for (auto& en : schema.entries) (*kinds)[en.name] = en.kind;
         auto eulerCache = std::make_shared<std::unordered_map<std::string, std::pair<Json, Json>>>();   // path -> (quat, euler)
         auto src = std::make_shared<FnSource>();
-        src->get = [findComp, kinds, eulerCache](const std::string& path) -> Json {
+        // The component is serialized once per frame for all of its bound fields (a write drops the snapshot).
+        auto snapshot = std::make_shared<std::pair<int, Json>>(-1, Json());
+        src->get = [findComp, kinds, eulerCache, snapshot](const std::string& path) -> Json {
             Component* comp = findComp();
             if (!comp) return Json();
-            Json j = Json::object();
-            JsonWriter w(j);
-            comp->Describe(w);
-            if (!j.contains(path)) return Json();
-            Json v = j[path];
+            if (snapshot->first != gui::GetFrameCount()) {
+                snapshot->second = Json::object();
+                JsonWriter w(snapshot->second);
+                comp->Describe(w);
+                snapshot->first = gui::GetFrameCount();
+            }
+            const Json& j = snapshot->second;
+            auto found = j.find(path);
+            if (found == j.end()) return Json();
+            const Json& v = *found;
             auto k = kinds->find(path);
             if (k == kinds->end()) return v;
             if (k->second == SchemaEntry::Rotation && v.is_array() && v.size() == 4) {
@@ -334,9 +341,10 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
             if (k->second == SchemaEntry::Choice && v.is_string()) return v;
             return v;
         };
-        src->set = [this, findComp, kinds, eulerCache](const std::string& path, const Json& value) {
+        src->set = [this, findComp, kinds, eulerCache, snapshot](const std::string& path, const Json& value) {
             Component* comp = findComp();
             if (!comp) return false;
+            snapshot->first = -1;
             Json v = value;
             auto k = kinds->find(path);
             if (k != kinds->end()) {
@@ -549,18 +557,27 @@ void EditorApp::DrawUITKInspector(GameObject& go) {
     std::string sig = InspectorSignature(go);
     // Clearing or starting a search rebuilds the panel: components get their fold state back (a search opens them).
     if (inspectorFilter_.empty() != inspectorFilterApplied_.empty()) uitkInspectorSig_.clear();
-    if (sig != uitkInspectorSig_) {
+    bool rebuilt = sig != uitkInspectorSig_;
+    if (rebuilt) {
         uitkInspectorSig_ = sig;
         BuildUITKInspector(go);
     }
-    // Prefab overrides: highlight the labels of overridden properties.
-    inspectorOverrides_.clear();
-    if (PrefabSystem::IsInstance(go)) inspectorOverrides_ = PrefabSystem::Overrides(go);
-    uitkInspector_->Root()->Visit([this](VisualElement* e) {
-        if (e->userJson.is_object() && e->userJson.contains("override"))
-            e->EnableClass("prism-field--overridden", inspectorOverrides_.contains(e->userJson["override"].get<std::string>()));
-    });
-    ApplyInspectorFilter();
+    // Prefab overrides: highlight the labels of overridden properties. Diffing against the prefab serializes every
+    // component, so it runs on rebuilds and a few times a second rather than every frame.
+    int frame = gui::GetFrameCount();
+    if (rebuilt || go.id != inspectorOverridesGo_ || frame - inspectorOverridesFrame_ >= 10 || frame < inspectorOverridesFrame_) {
+        inspectorOverridesFrame_ = frame;
+        inspectorOverridesGo_ = go.id;
+        inspectorOverrides_.clear();
+        if (PrefabSystem::IsInstance(go)) inspectorOverrides_ = PrefabSystem::Overrides(go);
+        uitkInspector_->Root()->Visit([this](VisualElement* e) {
+            if (!e->userJson.is_object()) return;
+            auto o = e->userJson.find("override");
+            if (o != e->userJson.end() && o->is_string()) e->EnableClass("prism-field--overridden", inspectorOverrides_.contains(o->get_ref<const std::string&>()));
+        });
+    }
+    // The search filter is applied when it or the panel changes.
+    if (rebuilt || inspectorFilter_ != inspectorFilterApplied_) ApplyInspectorFilter();
     uitkInspector_->Draw("inspector");
     // Menus that stay immediate-mode popups.
     if (uitkAddComponent_) {

@@ -259,7 +259,11 @@ public:
     static std::shared_ptr<Mesh> CreateBuiltinMesh(const std::string& name);
 
 private:
-    void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const fs::path& base = {}, const std::string& prefix = {});
+    // Records for everything below `dir`, whose project path is `rel` ("Assets/", "Packages/<name>/", ...).
+    void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const std::string& rel);
+    // GUIDs read from .meta files, by meta path; re-read only when the file's write time changes.
+    struct MetaGuid { fs::file_time_type time; Guid guid; };
+    std::unordered_map<std::wstring, MetaGuid> metaGuids_;
     std::vector<std::pair<std::string, fs::path>> mounts_;
     bool NeedsCustomImport(const AssetRecord& rec) const;
     bool ImportCustom(const AssetRecord& rec, std::string& error);

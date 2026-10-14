@@ -448,6 +448,18 @@ public:
 protected:
     void PaintContent(Painter& p) override;
     std::string text_;
+
+private:
+    // Layout of the painted text (ellipsis applied), kept until the text, style, box or font atlas changes.
+    struct PaintLayout {
+        std::string text, font;
+        float fontSize = -1, scale = 0, width = -1, letterSpacing = 0;
+        int align = -1;
+        bool wrap = false, ellipsis = false;
+        size_t glyphs = 0;            // glyphs in the atlas when laid out (a grown atlas may have moved them)
+        TextLayout layout;
+    };
+    PaintLayout paint_;
 };
 
 // ------------------------------------------------------------------ panel

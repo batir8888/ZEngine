@@ -895,6 +895,34 @@ struct AnimationSystem::Impl {
     };
     using ValueMap = std::unordered_map<std::string, Value>;
 
+    // Bound objects of binding paths below a root, kept until the scene's structure changes (or the object found is
+    // renamed): resolving a path walks the hierarchy comparing names.
+    struct PathEntry { uint64_t version = 0; std::string path; GameObject* go = nullptr; };
+    struct PathKeyHash {
+        size_t operator()(const std::pair<const Transform*, const std::string*>& k) const {
+            return std::hash<const void*>()(k.first) * 31 ^ std::hash<const void*>()(k.second);
+        }
+    };
+    static GameObject* ResolveCached(Transform& root, const std::string& path) {
+        static std::unordered_map<std::pair<const Transform*, const std::string*>, PathEntry, PathKeyHash> cache;
+        Scene* scene = root.gameObject ? root.gameObject->scene : nullptr;
+        if (!scene) return ResolveAnimationPath(root, path);
+        if (cache.size() > 65536) cache.clear();
+        PathEntry& e = cache[{&root, &path}];
+        bool valid = e.version == scene->StructureVersion() && e.path == path;
+        if (valid && e.go) {   // still the same name (renames do not change the structure version)
+            size_t slash = path.rfind('/');
+            std::string_view last = slash == std::string::npos ? std::string_view(path) : std::string_view(path).substr(slash + 1);
+            valid = path.empty() || last.empty() || e.go->name == last;
+        }
+        if (!valid) {
+            e.version = scene->StructureVersion();
+            e.path = path;
+            e.go = ResolveAnimationPath(root, path);
+        }
+        return e.go;
+    }
+
     static void Evaluate(Transform& root, const std::vector<Sample>& samples, ValueMap& out) {
         for (const Sample& s : samples) {
             if (!s.clip || s.weight <= 0.0f) continue;
@@ -903,7 +931,7 @@ struct AnimationSystem::Impl {
             else time = std::min(time, s.clip->length);
             for (const AnimationBinding& b : s.clip->bindings) {
                 if (b.curve.Empty()) continue;
-                GameObject* go = ResolveAnimationPath(root, b.path);
+                GameObject* go = ResolveCached(root, b.path);
                 if (!go) continue;
                 std::string key = std::to_string(go->id) + '|' + b.component + '|' + b.property;
                 Value& v = out[key];
@@ -924,9 +952,16 @@ struct AnimationSystem::Impl {
             float v = a.Get();
             const AnimationBinding& b = *a.binding;
             if (b.component == "Transform") {
-                std::string base;
-                int sub;
-                SplitProperty(b.property, base, sub);
+                // Property names split once ("localEulerAngles.y" -> base + component index).
+                static std::unordered_map<std::string, std::pair<std::string, int>> split;
+                auto sp = split.find(b.property);
+                if (sp == split.end()) {
+                    std::pair<std::string, int> parts;
+                    SplitProperty(b.property, parts.first, parts.second);
+                    sp = split.emplace(b.property, std::move(parts)).first;
+                }
+                const std::string& base = sp->second.first;
+                int sub = sp->second.second;
                 if (base == "localEulerAngles" && sub >= 0 && sub < 3) {
                     RotWrite& r = rot[a.go->id];
                     if (!r.hasEuler) { r.go = a.go; r.euler = a.go->transform->EulerAngles(); r.hasEuler = true; r.q = a.go->transform->localRotation; }

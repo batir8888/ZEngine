@@ -555,7 +555,14 @@ void EditorApp::MainLoop() {
             PRISM_PROFILE("Present");
             renderer_.Present((prefs_.frameLimit == 0 || automation_) && !bench_);   // VSync unless an FPS cap or "Unlimited" is set
         }
-        if (!bench_) LimitFrameRate();
+        if (!bench_) {
+            // In the background (another application has focus) the editor only needs to keep up with file changes
+            // and background work: edit mode then runs at a low rate instead of drawing every frame.
+            HWND fg = GetForegroundWindow();
+            bool focused = fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle());
+            if (!focused && hasProject_ && engine.State() == PlayState::Edit && !automation_) frameLimiter_.Wait(kBackgroundFps);
+            else LimitFrameRate();
+        }
         if (!profilerPaused_ || bench_) {
             Profiler::Get().Add("Frame", deltaTime_ * 1000.0);
             Profiler::Get().NextFrame();

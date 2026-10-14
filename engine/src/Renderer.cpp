@@ -373,16 +373,56 @@ struct BoneCBData {
 void CopyMat(float* dst, const Mat4& m) { std::memcpy(dst, &m.m[0][0], 16 * sizeof(float)); }
 void CopyColor(float* dst, const Color& c) { dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a; }
 
+// Compiled shaders are kept in %LOCALAPPDATA%/PrismEngine/ShaderCache, keyed by a hash of the (preprocessed) source,
+// entry point, profile, flags and compiler version, so later starts and reloads skip D3DCompile.
+uint64_t ShaderCacheKey(std::string_view source, const char* entry, const char* profile, UINT flags) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](std::string_view s) {
+        for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+        h = (h ^ 0xFF) * 1099511628211ull;
+    };
+    mix(source);
+    mix(entry);
+    mix(profile);
+    mix(std::to_string(flags) + "|" + std::to_string(D3D_COMPILER_VERSION));
+    return h;
+}
+
+fs::path ShaderCacheFile(uint64_t key) {
+    static const fs::path dir = [] {
+        wchar_t buf[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        return (n && n < MAX_PATH ? fs::path(buf) : fs::temp_directory_path()) / "PrismEngine" / "ShaderCache";
+    }();
+    char name[40];
+    std::snprintf(name, sizeof(name), "%016llx.cso", (unsigned long long)key);
+    return dir / name;
+}
+
+bool LoadCachedShader(uint64_t key, ComPtr<ID3DBlob>& code) {
+    std::string bytes;
+    if (!ReadTextFile(ShaderCacheFile(key), bytes) || bytes.empty() || FAILED(D3DCreateBlob(bytes.size(), &code))) return false;
+    std::memcpy(code->GetBufferPointer(), bytes.data(), bytes.size());
+    return true;
+}
+
+void StoreCachedShader(uint64_t key, ID3DBlob* code) {
+    WriteTextFile(ShaderCacheFile(key), std::string_view((const char*)code->GetBufferPointer(), code->GetBufferSize()));
+}
+
 ComPtr<ID3DBlob> Compile(const char* entry, const char* profile) {
     ComPtr<ID3DBlob> code, err;
     UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
     static const std::string source = std::string(PrismShaderLibrary()) + kShaderSource;
+    uint64_t key = ShaderCacheKey(source, entry, profile, flags);
+    if (LoadCachedShader(key, code)) return code;
     HRESULT hr = D3DCompile(source.data(), source.size(), "prism_builtin.hlsl", nullptr, nullptr, entry, profile,
                             flags, 0, &code, &err);
     if (FAILED(hr)) {
         Log::Error("Shader compile failed ({}): {}", entry, err ? (const char*)err->GetBufferPointer() : "unknown error");
         return nullptr;
     }
+    StoreCachedShader(key, code.Get());
     return code;
 }
 
@@ -441,9 +481,17 @@ std::string Renderer::CompileShaderVariant(const ShaderAsset& s, const std::vect
     macros.push_back({nullptr, nullptr});
     IncludeHandler inc(s.path);
     ComPtr<ID3DBlob> err;
-    HRESULT hr = D3DCompile(src.data(), src.size(), s.path.c_str(), macros.data(), &inc, entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                            0, &code, &err);
+    const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    // The cache key covers the preprocessed text, so changes to included files are seen too.
+    ComPtr<ID3DBlob> pre;
+    uint64_t key = 0;
+    if (SUCCEEDED(D3DPreprocess(src.data(), src.size(), s.path.c_str(), macros.data(), &inc, &pre, nullptr))) {
+        key = ShaderCacheKey(std::string_view((const char*)pre->GetBufferPointer(), pre->GetBufferSize()), entry, profile, flags);
+        if (LoadCachedShader(key, code)) return {};
+    }
+    HRESULT hr = D3DCompile(src.data(), src.size(), s.path.c_str(), macros.data(), &inc, entry, profile, flags, 0, &code, &err);
     if (FAILED(hr)) return err ? std::string((const char*)err->GetBufferPointer(), err->GetBufferSize()) : std::string("compilation failed");
+    if (key) StoreCachedShader(key, code.Get());
     return {};
 }
 
@@ -975,6 +1023,8 @@ void Renderer::Shutdown() {
     psMesh_.Reset(); psSky_.Reset(); psLine_.Reset(); psUi_.Reset();
     layoutUi_.Reset(); cbUi_.Reset(); samUi_.Reset(); samPoint_.Reset(); uiVb_.Reset();
     samplerCache_.clear();
+    frameDraws_.clear();
+    tilemapCache_.clear();
     gpuTimers_.clear();
     gpuStack_.clear();
     vsSkinned_.Reset(); layoutSkinned_.Reset(); cbBones_.Reset();
@@ -1698,16 +1748,201 @@ bool Renderer::EnsureLocalShadowMap() {
     return true;
 }
 
-void Renderer::RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outVP) {
+void Renderer::RenderShadowMap(const Vec3& lightDir, const Vec3& center, float radius, Mat4& outVP) {
     Vec3 up = std::fabs(lightDir.y) > 0.98f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
     Vec3 eye = center - lightDir * (radius * 2.0f);
     Mat4 view = Mat4::LookAtLH(eye, center, up);
     Mat4 proj = Mat4::OrthoLH(radius * 2.0f, radius * 2.0f, 0.1f, radius * 4.0f);
     outVP = view * proj;
-    RenderShadowDepth(scene, outVP, shadowDsv_.Get(), kShadowSize, nullptr, 0.0f);
+    RenderShadowDepth(outVP, shadowDsv_.Get(), kShadowSize, nullptr, 0.0f);
 }
 
-void Renderer::RenderShadowDepth(Scene& scene, const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius) {
+namespace {
+// Clip planes of a row-vector view-projection (clip = p * viewProj, depth 0..1); a point is inside when
+// dot(plane.xyz, p) + plane.w >= 0 for all six.
+void FrustumPlanes(const Mat4& m, Vec4 planes[6]) {
+    auto col = [&](int j) { return Vec4{m.m[0][j], m.m[1][j], m.m[2][j], m.m[3][j]}; };
+    auto add = [](const Vec4& a, const Vec4& b) { return Vec4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; };
+    auto sub = [](const Vec4& a, const Vec4& b) { return Vec4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; };
+    Vec4 c0 = col(0), c1 = col(1), c2 = col(2), c3 = col(3);
+    planes[0] = add(c3, c0); planes[1] = sub(c3, c0); planes[2] = add(c3, c1); planes[3] = sub(c3, c1); planes[4] = c2; planes[5] = sub(c3, c2);
+}
+
+bool BoxInPlanes(const Vec4 planes[6], const AABB& b) {
+    for (int i = 0; i < 6; ++i) {
+        const Vec4& p = planes[i];
+        Vec3 v{p.x >= 0 ? b.max.x : b.min.x, p.y >= 0 ? b.max.y : b.min.y, p.z >= 0 ? b.max.z : b.min.z};
+        if (p.x * v.x + p.y * v.y + p.z * v.z + p.w < 0) return false;
+    }
+    return true;
+}
+}  // namespace
+
+// Gathers this view's renderers once; the shadow passes and the main pass then work from the list instead of
+// looking components, meshes and materials up again for every pass.
+void Renderer::GatherDraws(Scene& scene) {
+    AssetDatabase& db = AssetDatabase::Get();
+    frameDraws_.clear();
+    for (GameObject* go : scene.Objects()) {
+        if (!go->ActiveInHierarchy() || IsHidden(go)) continue;
+        DrawRec r;
+        r.go = go;
+        std::string_view meshRef, matRef;
+        if (auto* mr = go->GetComponent<MeshRenderer>(); mr && mr->enabled) {
+            r.mr = mr;
+            meshRef = mr->mesh;
+            matRef = mr->material;
+            r.tint = mr->tint;
+            r.castShadows = mr->castShadows;
+            r.receiveShadows = mr->receiveShadows;
+        } else if (auto* sm = go->GetComponent<SkinnedMeshRenderer>(); sm && sm->enabled) {
+            r.sm = sm;
+            meshRef = sm->mesh;
+            matRef = sm->material;
+            r.tint = sm->tint;
+            r.castShadows = sm->castShadows;
+            r.receiveShadows = sm->receiveShadows;
+        } else if (auto* tr = go->GetComponent<Terrain>(); tr && tr->enabled) {
+            r.terrain = tr;
+            matRef = tr->material;
+            r.castShadows = true;
+        } else {
+            continue;
+        }
+        r.mesh = r.terrain ? r.terrain->GetMesh() : db.LoadMesh(std::string(meshRef));
+        if (!r.mesh) continue;
+        r.gpu = EnsureMesh(*r.mesh);
+        if (!r.gpu) continue;
+        if (r.sm && !r.gpu->skinVb) continue;   // mesh without skin data cannot be deformed
+        r.mat = db.LoadMaterial(std::string(matRef));
+        if (r.mat && r.mat->blendMode == 2) r.castShadows = false;   // alpha-blended objects do not cast shadows
+        if (r.sm) {
+            // Bone palette (computed once, uploaded by every pass) and bounds from the bone positions.
+            if (!r.sm->bones.is_array() || r.mesh->bindPoses.empty()) continue;
+            size_t joints = std::min<size_t>(r.mesh->bindPoses.size(), 256), n = std::min(r.sm->bones.size(), joints);
+            r.skin.assign(joints, Mat4::Identity());
+            for (size_t i = 0; i < n; ++i) {
+                const Json& b = r.sm->bones[i];
+                ObjectId id = b.is_object() && b.contains("$ref") ? b["$ref"].get<ObjectId>() : 0;
+                if (GameObject* bone = id ? scene.Find(id) : nullptr) {
+                    r.skin[i] = r.mesh->bindPoses[i] * bone->transform->LocalToWorld();
+                    r.bounds.Encapsulate(bone->transform->Position());
+                }
+            }
+            if (r.bounds.IsValid() && r.mesh->bounds.IsValid()) {
+                float pad = std::max(Length(r.mesh->bounds.Extents()) * 0.35f, 0.05f);
+                r.bounds.Encapsulate(r.bounds.min - Vec3{pad, pad, pad});
+                r.bounds.Encapsulate(r.bounds.max + Vec3{pad, pad, pad});
+            }
+        } else if (r.mesh->bounds.IsValid()) {
+            r.bounds = r.mesh->bounds.Transformed(go->transform->LocalToWorld());
+        }
+        frameDraws_.push_back(std::move(r));
+    }
+}
+
+void Renderer::AppendTilemap(TilemapRenderer& tr, Tilemap& map, Grid& grid, float now, const Vec4* frustum,
+                             std::vector<SpriteVert>& verts, std::vector<SpriteBatch>& batches) {
+    constexpr int kChunk = 16;
+    AssetDatabase& db = AssetDatabase::Get();
+    TilemapCache& cache = tilemapCache_[tr.id];
+    cache.lastFrame = renderFrame_;
+    const Mat4& toWorld = map.gameObject->transform->LocalToWorld();
+    float key[24];
+    std::memcpy(key, &toWorld.m[0][0], 16 * sizeof(float));
+    key[16] = map.color.r; key[17] = map.color.g; key[18] = map.color.b; key[19] = map.color.a;
+    key[20] = map.tileAnchor.x * 7.0f + map.tileAnchor.y;
+    key[21] = grid.cellSize.x * 7.0f + grid.cellSize.y;
+    key[22] = grid.cellGap.x * 7.0f + grid.cellGap.y;
+    key[23] = tr.pointFilter ? 1.0f : 0.0f;
+    auto lin = [](float c) { return std::pow(std::max(c, 0.0f), 2.2f); };
+    auto texOf = [&](const std::string& ref) -> Texture* {
+        if (ref.empty()) return nullptr;
+        auto t = db.LoadTexture(ref);
+        if (!t) return nullptr;
+        if (std::find(cache.textures.begin(), cache.textures.end(), t) == cache.textures.end()) cache.textures.push_back(t);
+        return t.get();
+    };
+    Vec2 cs{grid.cellSize.x, grid.cellSize.y};
+    // Quads of one cell (same layout as the general tilemap path below).
+    auto emit = [&](TileChunk& ch, int cx, int cy) {
+        const Tilemap::Resolved* r = map.Resolve(cx, cy);
+        const Tilemap::Cell* cell = map.GetCell(cx, cy);
+        if (!r || !cell) return;
+        const TileAsset& ta = *r->asset;
+        if (r->frames && r->frames->size() > 1) ch.animated = true;
+        Texture* tex = texOf(ta.sprite);
+        int cols = std::max(ta.columns, 1), rows = std::max(ta.rows, 1);
+        int frame = std::clamp(map.FrameAt(*r, now), 0, cols * rows - 1);
+        float u0 = (float)(frame % cols) / cols, u1 = u0 + 1.0f / cols;
+        float v0 = (float)(frame / cols) / rows, v1 = v0 + 1.0f / rows;
+        if (tex) {
+            float iu = 0.5f / (float)tex->width, iv = 0.5f / (float)tex->height;
+            u0 += iu; u1 -= iu; v0 += iv; v1 -= iv;
+        }
+        Vec3 c = grid.CellCenterLocal(cx, cy);
+        float w = cs.x, h = cs.y;
+        float ox = (map.tileAnchor.x - 0.5f) * cs.x, oy = (map.tileAnchor.y - 0.5f) * cs.y;
+        float uv[4][2] = {{u0, v0}, {u1, v0}, {u1, v1}, {u0, v1}};
+        if (r->flags & kTileFlipX) { std::swap(uv[0], uv[1]); std::swap(uv[2], uv[3]); }
+        if (r->flags & kTileFlipY) { std::swap(uv[0], uv[3]); std::swap(uv[1], uv[2]); }
+        for (int s = 0; s < (r->flags & kTileRotMask); ++s) {   // rotate the image counter-clockwise
+            float t0u = uv[0][0], t0v = uv[0][1];
+            for (int q = 0; q < 3; ++q) { uv[q][0] = uv[q + 1][0]; uv[q][1] = uv[q + 1][1]; }
+            uv[3][0] = t0u; uv[3][1] = t0v;
+        }
+        float x = c.x + ox, y = c.y + oy;
+        Vec3 q[4] = {toWorld.TransformPoint({x - w * 0.5f, y + h * 0.5f, c.z}), toWorld.TransformPoint({x + w * 0.5f, y + h * 0.5f, c.z}),
+                     toWorld.TransformPoint({x + w * 0.5f, y - h * 0.5f, c.z}), toWorld.TransformPoint({x - w * 0.5f, y - h * 0.5f, c.z})};
+        for (const Vec3& p : q) ch.bounds.Encapsulate(p);
+        Color col{ta.color.r * map.color.r * cell->color.r, ta.color.g * map.color.g * cell->color.g,
+                  ta.color.b * map.color.b * cell->color.b, ta.color.a * map.color.a * cell->color.a};
+        float rr = lin(col.r), gg = lin(col.g), bb = lin(col.b);
+        for (int kk : {0, 1, 2, 0, 2, 3}) ch.verts.push_back({q[kk].x, q[kk].y, q[kk].z, uv[kk][0], uv[kk][1], rr, gg, bb, col.a});
+        if (!ch.batches.empty() && ch.batches.back().tex == tex && ch.batches.back().point == tr.pointFilter) ch.batches.back().count += 6;
+        else ch.batches.push_back({tex, tr.pointFilter, 6});
+    };
+    auto rebuildChunk = [&](TileChunk& ch) {
+        ch.verts.clear();
+        ch.batches.clear();
+        ch.bounds = AABB{};
+        ch.animated = false;
+        for (int64_t k : ch.cells) emit(ch, Tilemap::KeyX(k), Tilemap::KeyY(k));
+    };
+    if (cache.map != &map || cache.revision != map.Revision() || cache.tiles != TileLibrary::Generation() || cache.assets != db.Version() ||
+        std::memcmp(cache.key, key, sizeof(key)) != 0) {
+        cache.map = &map;
+        cache.revision = map.Revision();
+        cache.tiles = TileLibrary::Generation();
+        cache.assets = db.Version();
+        std::memcpy(cache.key, key, sizeof(key));
+        cache.textures.clear();
+        cache.chunks.clear();
+        std::unordered_map<int64_t, size_t> index;
+        auto floorDiv = [](int v) { return v >= 0 ? v / kChunk : -((-v + kChunk - 1) / kChunk); };
+        for (auto& [k, cell] : map.Cells()) {
+            int64_t ck = Tilemap::Key(floorDiv(Tilemap::KeyX(k)), floorDiv(Tilemap::KeyY(k)));
+            auto [it, fresh] = index.try_emplace(ck, cache.chunks.size());
+            if (fresh) cache.chunks.emplace_back();
+            cache.chunks[it->second].cells.push_back(k);
+        }
+        for (TileChunk& ch : cache.chunks) {
+            std::sort(ch.cells.begin(), ch.cells.end());   // stable order between rebuilds
+            rebuildChunk(ch);
+        }
+    }
+    for (TileChunk& ch : cache.chunks) {
+        if (ch.bounds.IsValid() && !BoxInPlanes(frustum, ch.bounds)) continue;
+        if (ch.animated) rebuildChunk(ch);
+        verts.insert(verts.end(), ch.verts.begin(), ch.verts.end());
+        for (const SpriteBatch& b : ch.batches) {
+            if (!batches.empty() && batches.back().tex == b.tex && batches.back().point == b.point) batches.back().count += b.count;
+            else batches.push_back(b);
+        }
+    }
+}
+
+void Renderer::RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius) {
     FrameCB f{};
     CopyMat(f.viewProj, viewProj);
     UpdateCB(cbFrame_.Get(), &f, sizeof(f));
@@ -1729,72 +1964,72 @@ void Renderer::RenderShadowDepth(Scene& scene, const Mat4& viewProj, ID3D11Depth
         ID3D11Buffer* boneCb = cbBones_.Get();
         context_->VSSetConstantBuffers(4, 1, &boneCb);
     }
-    AssetDatabase& db = AssetDatabase::Get();
-    for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy() || IsHidden(go)) continue;
-        auto* mr = go->GetComponent<MeshRenderer>();
-        auto* sm = mr ? nullptr : go->GetComponent<SkinnedMeshRenderer>();
-        auto* tr = (mr || sm) ? nullptr : go->GetComponent<Terrain>();
-        if (mr && (!mr->enabled || !mr->castShadows)) continue;
-        if (sm && (!sm->enabled || !sm->castShadows)) continue;
-        if (tr && !tr->enabled) continue;
-        if (!mr && !sm && !tr) continue;
-        if (cullCenter) {
-            // Casters farther from the light than its range cannot shadow anything it lights.
-            AABB b;
-            if (GetObjectBounds(*go, b) && b.IsValid()) {
+    // Casters outside the light's frustum, or farther from a local light than its range, are skipped.
+    Vec4 planes[6];
+    FrustumPlanes(viewProj, planes);
+    int boundLayout = -1;            // 0 mesh, 1 skinned
+    const GpuMesh* boundMesh = nullptr;
+    for (const DrawRec& r : frameDraws_) {
+        if (!r.castShadows) continue;
+        if (r.bounds.IsValid()) {
+            if (!BoxInPlanes(planes, r.bounds)) continue;
+            if (cullCenter) {
                 const Vec3& c = *cullCenter;
+                const AABB& b = r.bounds;
                 Vec3 q{std::clamp(c.x, b.min.x, b.max.x), std::clamp(c.y, b.min.y, b.max.y), std::clamp(c.z, b.min.z, b.max.z)};
                 if (Length(q - c) > cullRadius) continue;
             }
         }
-        std::shared_ptr<Mesh> mesh = tr ? tr->GetMesh() : db.LoadMesh(mr ? mr->mesh : sm->mesh);
-        if (!mesh) continue;
-        GpuMesh* g = EnsureMesh(*mesh);
-        if (!g) continue;
-        // Alpha-blended objects do not cast shadows.
-        if (auto mat = db.LoadMaterial(mr ? mr->material : sm ? sm->material : tr->material); mat && mat->blendMode == 2) continue;
-        if (capturing_ && !RecordEvent({"Shadows", go->name, mesh->name, "", "Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias",
-                          (int)(mesh->indices.size() / 3), (int)mesh->vertices.size()}))
+        const GpuMesh* g = r.gpu;
+        if (capturing_ && !RecordEvent({"Shadows", r.go->name, r.mesh->name, "", "Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias",
+                          (int)(r.mesh->indices.size() / 3), (int)r.mesh->vertices.size()}))
             continue;
         ObjectCB o{};
-        if (sm) {
-            if (!g->skinVb || !UploadBones(scene, *sm, *mesh)) continue;
+        if (r.sm) {
+            if (!UploadBones(r)) continue;
             CopyMat(o.world, Mat4::Identity());
-            context_->IASetInputLayout(layoutSkinned_.Get());
-            context_->VSSetShader(vsSkinned_.Get(), nullptr, 0);
+            if (boundLayout != 1) {
+                context_->IASetInputLayout(layoutSkinned_.Get());
+                context_->VSSetShader(vsSkinned_.Get(), nullptr, 0);
+                boundLayout = 1;
+                boundMesh = nullptr;
+            }
             UpdateCB(cbObject_.Get(), &o, sizeof(o));
-            UINT strides[2] = {sizeof(Vertex), sizeof(SkinWeight)}, offsets[2] = {0, 0};
-            ID3D11Buffer* vbs[2] = {g->vb.Get(), g->skinVb.Get()};
-            context_->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+            if (boundMesh != g) {
+                UINT strides[2] = {sizeof(Vertex), sizeof(SkinWeight)}, offsets[2] = {0, 0};
+                ID3D11Buffer* vbs[2] = {g->vb.Get(), g->skinVb.Get()};
+                context_->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+            }
         } else {
-            CopyMat(o.world, go->transform->LocalToWorld());
-            context_->IASetInputLayout(layoutMesh_.Get());
-            context_->VSSetShader(vsMesh_.Get(), nullptr, 0);
+            CopyMat(o.world, r.go->transform->LocalToWorld());
+            if (boundLayout != 0) {
+                context_->IASetInputLayout(layoutMesh_.Get());
+                context_->VSSetShader(vsMesh_.Get(), nullptr, 0);
+                boundLayout = 0;
+                boundMesh = nullptr;
+            }
             UpdateCB(cbObject_.Get(), &o, sizeof(o));
-            UINT stride = sizeof(Vertex), offset = 0;
-            ID3D11Buffer* vb = g->vb.Get();
-            context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            if (boundMesh != g) {
+                UINT stride = sizeof(Vertex), offset = 0;
+                ID3D11Buffer* vb = g->vb.Get();
+                context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            }
         }
-        context_->IASetIndexBuffer(g->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+        if (boundMesh != g) {
+            context_->IASetIndexBuffer(g->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+            boundMesh = g;
+        }
         context_->DrawIndexed(g->indexCount, 0, 0);
     }
 }
 
-bool Renderer::UploadBones(Scene& scene, SkinnedMeshRenderer& smr, const Mesh& mesh) {
-    if (!cbBones_ || !smr.bones.is_array() || mesh.bindPoses.empty()) return false;
-    static BoneCBData data;
-    size_t n = std::min<size_t>({smr.bones.size(), mesh.bindPoses.size(), 256});
-    for (size_t i = 0; i < 256; ++i) {
-        Mat4 m = Mat4::Identity();
-        if (i < n) {
-            const Json& b = smr.bones[i];
-            ObjectId id = b.is_object() && b.contains("$ref") ? b["$ref"].get<ObjectId>() : 0;
-            if (GameObject* bone = id ? scene.Find(id) : nullptr) m = mesh.bindPoses[i] * bone->transform->LocalToWorld();
-        }
-        CopyMat(data.bones[i], m);
-    }
-    UpdateCB(cbBones_.Get(), &data, sizeof(data));
+bool Renderer::UploadBones(const DrawRec& rec) {
+    if (!cbBones_ || rec.skin.empty()) return false;
+    // Only the joints the mesh uses are written (the rest of the buffer is never read).
+    D3D11_MAPPED_SUBRESOURCE ms{};
+    if (FAILED(context_->Map(cbBones_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return false;
+    std::memcpy(ms.pData, rec.skin.data(), rec.skin.size() * sizeof(Mat4));
+    context_->Unmap(cbBones_.Get(), 0);
     return true;
 }
 
@@ -1805,9 +2040,9 @@ void Renderer::ComputeLods(Scene& scene, const ViewParams& vp) {
     lodHidden_.clear();
     bool ortho = std::fabs(vp.proj.m[2][3]) < 1e-6f;
     float projY = std::fabs(vp.proj.m[1][1]);
-    for (GameObject* go : scene.Objects()) {
-        auto* lg = go->GetComponent<LODGroup>();
-        if (!lg || !lg->enabled || !go->ActiveInHierarchy() || !lg->lods.is_array() || lg->lods.empty()) continue;
+    for (LODGroup* lg : scene.View<LODGroup>()) {
+        GameObject* go = lg->gameObject;
+        if (!lg->enabled || !go->ActiveInHierarchy() || !lg->lods.is_array() || lg->lods.empty()) continue;
         // Objects of each level (referenced objects and their children).
         std::vector<std::vector<GameObject*>> levels;
         std::vector<float> heights;
@@ -1863,31 +2098,46 @@ void Renderer::ComputeLods(Scene& scene, const ViewParams& vp) {
 std::vector<Component*> Renderer::Draw2DOrder(Scene& scene, Vec3 camPos, Vec3 camFwd, const ProjectSettings& ps) {
     struct Item { Component* sp; float dist; int gLayer, gOrder, layer, order; };
     std::vector<Item> items;
-    for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy()) continue;
-        Component* sp = nullptr;
-        std::string sortingLayer;
-        int sortingOrder = 0;
-        if (auto* s = go->GetComponent<SpriteRenderer>(); s && s->enabled) { sp = s; sortingLayer = s->sortingLayer; sortingOrder = s->sortingOrder; }
-        else if (auto* t = go->GetComponent<TilemapRenderer>(); t && t->enabled && go->GetComponent<Tilemap>()) {
-            sp = t;
-            sortingLayer = t->sortingLayer;
-            sortingOrder = t->sortingOrder;
-        }
-        if (!sp) continue;
+    const auto& sprites = scene.View<SpriteRenderer>();
+    const auto& tilemaps = scene.View<TilemapRenderer>();
+    if (sprites.empty() && tilemaps.empty()) return {};
+    const bool groups = !scene.View<SortingGroup>().empty();
+    items.reserve(sprites.size() + tilemaps.size());
+    // Scene object order (ties keep it); a sprite wins over a tilemap renderer on the same object.
+    auto add = [&](Component* sp, const std::string& sortingLayer, int sortingOrder) {
+        GameObject* go = sp->gameObject;
+        if (!go->ActiveInHierarchy()) return;
         Vec3 pos = go->transform->Position();
         float dist = ps.transparencySortMode == 1 ? Length(pos - camPos)
                    : ps.transparencySortMode == 3 ? Dot(pos, ps.transparencySortAxis)
                                                   : Dot(pos - camPos, camFwd);
         int layer = ps.SortingLayerIndex(sortingLayer);
         Item item{sp, dist, layer, sortingOrder, layer, sortingOrder};
-        for (Transform* t = go->transform; t; t = t->Parent())
-            if (auto* g = t->gameObject->GetComponent<SortingGroup>(); g && g->enabled) {
-                item.gLayer = ps.SortingLayerIndex(g->sortingLayer);
-                item.gOrder = g->sortingOrder;
-                break;
-            }
+        if (groups)
+            for (Transform* t = go->transform; t; t = t->Parent())
+                if (auto* g = t->gameObject->GetComponent<SortingGroup>(); g && g->enabled) {
+                    item.gLayer = ps.SortingLayerIndex(g->sortingLayer);
+                    item.gOrder = g->sortingOrder;
+                    break;
+                }
         items.push_back(item);
+    };
+    // Both lists are in object order: walk the objects once and take each object's renderers from the lists' fronts.
+    size_t si = 0, ti = 0;
+    for (GameObject* go : scene.Objects()) {
+        if (si >= sprites.size() && ti >= tilemaps.size()) break;
+        bool taken = false;
+        for (; si < sprites.size() && sprites[si]->gameObject == go; ++si) {
+            SpriteRenderer* s = sprites[si];
+            if (!taken && s->enabled && go->GetComponent<SpriteRenderer>() == s) { add(s, s->sortingLayer, s->sortingOrder); taken = true; }
+        }
+        for (; ti < tilemaps.size() && tilemaps[ti]->gameObject == go; ++ti) {
+            TilemapRenderer* t = tilemaps[ti];
+            if (!taken && t->enabled && go->GetComponent<Tilemap>() && go->GetComponent<TilemapRenderer>() == t) {
+                add(t, t->sortingLayer, t->sortingOrder);
+                taken = true;
+            }
+        }
     }
     std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
         if (a.gLayer != b.gLayer) return a.gLayer < b.gLayer;
@@ -1904,6 +2154,8 @@ std::vector<Component*> Renderer::Draw2DOrder(Scene& scene, Vec3 camPos, Vec3 ca
 void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt) {
     PRISM_PROFILE("Render.Scene");
     AssetDatabase::Get().NewStampEpoch();   // shader files are checked for changes once per rendered view
+    ++renderFrame_;
+    std::erase_if(tilemapCache_, [&](const auto& e) { return renderFrame_ - e.second.lastFrame > 600; });   // gone tilemaps
     stats_ = {};
     capturing_ = capture_;
     if (capturing_) recording_.clear();
@@ -1924,9 +2176,9 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         float texelPerDist = 0.0f;                            // world size of one shadow texel per unit of distance
     };
     std::vector<L> lights;
-    for (GameObject* go : scene.Objects()) {
-        auto* l = go->GetComponent<Light>();
-        if (!l || !l->enabled || !go->ActiveInHierarchy()) continue;
+    for (Light* l : scene.View<Light>()) {
+        GameObject* go = l->gameObject;
+        if (!l->enabled || !go->ActiveInHierarchy()) continue;
         L e;
         e.type = l->type;
         e.pos = go->transform->Position();
@@ -1960,14 +2212,12 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     stats_.lights = (int)lights.size();
 
     ComputeLods(scene, vp);
+    GatherDraws(scene);
 
     // ---- scene bounds for shadows -----------------------------------------
     AABB sceneBounds;
-    for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy() || IsHidden(go)) continue;
-        AABB b;
-        if (GetObjectBounds(*go, b)) sceneBounds.Encapsulate(b);
-    }
+    for (const DrawRec& r : frameDraws_)
+        if (r.bounds.IsValid()) sceneBounds.Encapsulate(r.bounds);
 
     // Camera frustum planes (row-vector convention: clip = p * viewProj, depth 0..1).
     Mat4 viewProj = vp.view * vp.proj;
@@ -2002,7 +2252,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         ID3D11ShaderResourceView* nullSrv[2] = {nullptr, nullptr};
         context_->PSSetShaderResources(0, 2, nullSrv);
         Marker(L"Shadows");
-        RenderShadowMap(scene, Normalize(lights[0].dir), sceneBounds.Center(), r, lightVP);
+        RenderShadowMap(Normalize(lights[0].dir), sceneBounds.Center(), r, lightVP);
         EndMarker();
     }
 
@@ -2041,7 +2291,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     l.texelPerDist = 2.0f * kMargin / kLocalShadowSize;
                     for (int face = 0; face < 6; ++face) {
                         localVP[l.slice + face] = Mat4::LookAtLH(l.pos, l.pos + dirs[face], ups[face]) * proj;
-                        RenderShadowDepth(scene, localVP[l.slice + face], localShadowDsv_[l.slice + face].Get(), kLocalShadowSize, &l.pos, l.range);
+                        RenderShadowDepth(localVP[l.slice + face], localShadowDsv_[l.slice + face].Get(), kLocalShadowSize, &l.pos, l.range);
                     }
                 } else {
                     Vec3 dir = Normalize(l.dir);
@@ -2050,7 +2300,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     Mat4 proj = Mat4::PerspectiveFovLH(2.0f * std::atan(tanHalf), 1.0f, 0.05f, l.range);
                     l.texelPerDist = 2.0f * tanHalf / kLocalShadowSize;
                     localVP[l.slice] = Mat4::LookAtLH(l.pos, l.pos + dir, up) * proj;
-                    RenderShadowDepth(scene, localVP[l.slice], localShadowDsv_[l.slice].Get(), kLocalShadowSize, &l.pos, l.range);
+                    RenderShadowDepth(localVP[l.slice], localShadowDsv_[l.slice].Get(), kLocalShadowSize, &l.pos, l.range);
                 }
             }
             EndMarker();
@@ -2175,8 +2425,9 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         GameObject* go;
         Mesh* mesh;
         GpuMesh* gpu;
-        std::shared_ptr<Material> mat;
+        Material* mat;
         Color tint;
+        const DrawRec* rec;
         SkinnedMeshRenderer* skinned;
         float dist;
         float fade = 1.0f;
@@ -2186,53 +2437,60 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         std::shared_ptr<ShaderAsset> shader;   // custom shader (null: built-in Standard/Unlit)
     };
     std::vector<Item> opaque, transparent;
+    opaque.reserve(frameDraws_.size());
     auto defaultMat = db.LoadMaterial("builtin:Default");
-    std::vector<std::shared_ptr<Mesh>> keepAlive;   // meshes stay referenced while the frame is drawn
-    for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy() || IsHidden(go)) continue;
+    for (const DrawRec& r : frameDraws_) {
+        if (!r.sm && r.bounds.IsValid() && !inFrustum(r.bounds)) { ++stats_.culled; continue; }
         Item it{};
-        it.go = go;
-        std::string meshRef, matRef;
-        if (auto* mr = go->GetComponent<MeshRenderer>(); mr && mr->enabled) {
-            meshRef = mr->mesh;
-            matRef = mr->material;
-            it.tint = mr->tint;
-            it.renderer = mr;
-            it.noReceive = !mr->receiveShadows;
-        } else if (auto* sm = go->GetComponent<SkinnedMeshRenderer>(); sm && sm->enabled) {
-            meshRef = sm->mesh;
-            matRef = sm->material;
-            it.tint = sm->tint;
-            it.skinned = sm;
-            it.noReceive = !sm->receiveShadows;
-        } else if (auto* tr = go->GetComponent<Terrain>(); tr && tr->enabled) {
-            matRef = tr->material;
-            it.tint = {1, 1, 1, 1};
-        } else {
-            continue;
-        }
-        std::shared_ptr<Mesh> mesh;
-        if (auto* tr = go->GetComponent<Terrain>(); tr && tr->enabled && meshRef.empty()) mesh = tr->GetMesh();
-        else mesh = db.LoadMesh(meshRef);
-        if (!mesh) continue;
-        keepAlive.push_back(mesh);
-        it.mesh = mesh.get();
-        it.gpu = EnsureMesh(*mesh);
-        if (!it.gpu) continue;
-        if (it.skinned && !it.gpu->skinVb) continue;   // mesh without skin data cannot be deformed
-        if (!it.skinned && !inFrustum(mesh->bounds.Transformed(go->transform->LocalToWorld()))) { ++stats_.culled; continue; }
-        if (auto f = lodFade_.find(go->id); f != lodFade_.end()) { it.fade = f->second.first; it.fadeInvert = f->second.second; }
-        it.mat = db.LoadMaterial(matRef);
-        if (!it.mat) it.mat = defaultMat;
-        Vec3 p = go->transform->Position();
-        it.dist = Length(p - vp.cameraPos);
+        it.go = r.go;
+        it.rec = &r;
+        it.mesh = r.mesh.get();
+        it.gpu = r.gpu;
+        it.tint = r.tint;
+        it.skinned = r.sm;
+        it.renderer = r.mr;
+        it.noReceive = !r.receiveShadows;
+        if (auto f = lodFade_.find(r.go->id); f != lodFade_.end()) { it.fade = f->second.first; it.fadeInvert = f->second.second; }
+        it.mat = r.mat ? r.mat.get() : defaultMat.get();
+        it.dist = Length(r.go->transform->Position() - vp.cameraPos);
         if (Material::IsCustomShader(it.mat->shader) && !it.skinned) it.shader = db.LoadShader(it.mat->shader);
-        (it.mat->blendMode == 2 || (it.shader && it.shader->Transparent()) ? transparent : opaque).push_back(it);
+        (it.mat->blendMode == 2 || (it.shader && it.shader->Transparent()) ? transparent : opaque).push_back(std::move(it));
     }
     std::stable_sort(transparent.begin(), transparent.end(), [](const Item& x, const Item& y) { return x.dist > y.dist; });
+    // Opaque objects grouped by shader, material and mesh (fewer state changes), near to far within a group.
+    std::sort(opaque.begin(), opaque.end(), [](const Item& x, const Item& y) {
+        if (x.shader != y.shader) return x.shader < y.shader;
+        if (x.mat != y.mat) return x.mat < y.mat;
+        if (x.gpu != y.gpu) return x.gpu < y.gpu;
+        return x.dist < y.dist;
+    });
+    // State of the previous draw: unchanged material / mesh / vertex layout are not bound again.
+    const Material* boundMat = nullptr;
+    const GpuMesh* boundMesh = nullptr;
+    int boundLayout = -1;
+    auto forgetBound = [&] { boundMat = nullptr; boundMesh = nullptr; boundLayout = -1; };
 
     ID3D11RasterizerState* forcedRs = nullptr;
     const char* currentPass = "Opaque";
+    auto drawBound = [&](const Item& it) {
+        if (boundMesh != it.gpu) {
+            if (it.skinned) {
+                UINT strides[2] = {sizeof(Vertex), sizeof(SkinWeight)}, offsets[2] = {0, 0};
+                ID3D11Buffer* vbs[2] = {it.gpu->vb.Get(), it.gpu->skinVb.Get()};
+                context_->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+            } else {
+                UINT stride = sizeof(Vertex), offset = 0;
+                ID3D11Buffer* vb = it.gpu->vb.Get();
+                context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            }
+            context_->IASetIndexBuffer(it.gpu->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+            boundMesh = it.gpu;
+        }
+        context_->DrawIndexed(it.gpu->indexCount, 0, 0);
+        ++stats_.drawCalls;
+        ++stats_.objects;
+        stats_.triangles += (int)(it.gpu->indexCount / 3);
+    };
     auto drawItem = [&](const Item& it) {
         const Material& mat = *it.mat;
         if (capturing_) {   // frame debugger only: the event strings are not built for normal frames
@@ -2247,18 +2505,26 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         }
         ObjectCB o{};
         if (it.skinned) {
-            if (!UploadBones(scene, *it.skinned, *it.mesh)) return;
+            if (!UploadBones(*it.rec)) return;
             // Skinned vertices are already in world space.
             CopyMat(o.world, Mat4::Identity());
             CopyMat(o.worldInvT, Mat4::Identity());
-            context_->IASetInputLayout(layoutSkinned_.Get());
-            context_->VSSetShader(vsSkinned_.Get(), nullptr, 0);
+            if (boundLayout != 1) {
+                context_->IASetInputLayout(layoutSkinned_.Get());
+                context_->VSSetShader(vsSkinned_.Get(), nullptr, 0);
+                boundLayout = 1;
+                boundMesh = nullptr;
+            }
         } else {
             const Mat4& w = it.go->transform->LocalToWorld();
             CopyMat(o.world, w);
             CopyMat(o.worldInvT, w.Inverse().Transposed());
-            context_->IASetInputLayout(layoutMesh_.Get());
-            context_->VSSetShader(vsMesh_.Get(), nullptr, 0);
+            if (boundLayout != 0) {
+                context_->IASetInputLayout(layoutMesh_.Get());
+                context_->VSSetShader(vsMesh_.Get(), nullptr, 0);
+                boundLayout = 0;
+                boundMesh = nullptr;
+            }
         }
         CopyColor(o.tint, it.tint);
         o.lodFade[0] = it.fade;
@@ -2266,6 +2532,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         o.lodFade[2] = it.noReceive ? 1.0f : 0.0f;
         UpdateCB(cbObject_.Get(), &o, sizeof(o));
         if (it.shader && !forcedRs && drawMode != (int)DrawMode::Wireframe && drawMode != (int)DrawMode::Overdraw && DrawCustom(it.shader, mat, it.renderer)) {
+            forgetBound();   // the custom shader changed the pipeline state
             UINT stride = sizeof(Vertex), offset = 0;
             ID3D11Buffer* vb = it.gpu->vb.Get();
             context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
@@ -2286,6 +2553,10 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             return;
         }
 
+        if (&mat == boundMat) {   // same material as the previous draw: textures, constants and states are bound
+            drawBound(it);
+            return;
+        }
         MaterialCB m{};
         CopyColor(m.color, mat.color);
         CopyColor(m.emission, mat.emission);
@@ -2330,34 +2601,24 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->PSSetShaderResources(2, 1, &nrmSrv);
         context_->PSSetShader(psMesh_.Get(), nullptr, 0);
         context_->RSSetState(forcedRs ? forcedRs : drawMode == (int)DrawMode::Wireframe ? rsWire_.Get() : (mat.doubleSided ? rsNoCull_.Get() : rsSolid_.Get()));
-
-        if (it.skinned) {
-            UINT strides[2] = {sizeof(Vertex), sizeof(SkinWeight)}, offsets[2] = {0, 0};
-            ID3D11Buffer* vbs[2] = {it.gpu->vb.Get(), it.gpu->skinVb.Get()};
-            context_->IASetVertexBuffers(0, 2, vbs, strides, offsets);
-        } else {
-            UINT stride = sizeof(Vertex), offset = 0;
-            ID3D11Buffer* vb = it.gpu->vb.Get();
-            context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
-        }
-        context_->IASetIndexBuffer(it.gpu->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-        context_->DrawIndexed(it.gpu->indexCount, 0, 0);
-        ++stats_.drawCalls;
-        ++stats_.objects;
-        stats_.triangles += (int)(it.gpu->indexCount / 3);
+        boundMat = &mat;
+        drawBound(it);
     };
     if (drawMode == (int)DrawMode::Overdraw) {
         // Every layer adds the same amount: bright areas are drawn many times.
         context_->OMSetBlendState(bsAdditive_.Get(), bf, 0xFFFFFFFF);
         context_->OMSetDepthStencilState(dsOff_.Get(), 0);
         forcedRs = rsNoCull_.Get();
+        forgetBound();
         for (const Item& it : opaque) drawItem(it);
+        forgetBound();
         for (const Item& it : transparent) drawItem(it);
         forcedRs = nullptr;
         context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
         context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
     } else {
         Marker(L"Opaque");
+        forgetBound();
         for (const Item& it : opaque) drawItem(it);
         EndMarker();
         if (!transparent.empty()) {
@@ -2365,6 +2626,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             currentPass = "Transparent";
             context_->OMSetBlendState(bsAlpha_.Get(), bf, 0xFFFFFFFF);
             context_->OMSetDepthStencilState(dsLines_.Get(), 0);   // depth test, no depth write
+            forgetBound();
             for (const Item& it : transparent) drawItem(it);
             context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
             context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
@@ -2377,6 +2639,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         UpdateCB(cbFrame_.Get(), &f, sizeof(f));
         forcedRs = rsWireOverlay_.Get();
         context_->OMSetDepthStencilState(dsLines_.Get(), 0);
+        forgetBound();
         for (const Item& it : opaque) drawItem(it);
         forcedRs = nullptr;
         context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
@@ -2385,7 +2648,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     }
     // Sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written.
     {
-        struct PVert { float x, y, z, u, v, r, g, b, a; };
+        using PVert = SpriteVert;
         struct SpriteItem { SpriteRenderer* sp; Texture* tex; TilemapRenderer* tm; };
         std::vector<SpriteItem> sprites;
         std::vector<std::shared_ptr<Texture>> texKeep;
@@ -2417,7 +2680,6 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             ID3D11SamplerState* sam = samUi_.Get();
             context_->PSSetSamplers(2, 1, &sam);
             std::vector<PVert> verts;
-            struct SpriteBatch { Texture* tex; bool point; size_t count; };
             std::vector<SpriteBatch> batches;
             static const auto t0 = std::chrono::steady_clock::now();
             float now = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
@@ -2427,6 +2689,10 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     auto* map = it.tm->gameObject->GetComponent<Tilemap>();
                     Grid* grid = map ? map->GetGrid() : nullptr;
                     if (!grid) continue;
+                    if (grid->cellLayout == (int)GridLayout::Rectangle) {
+                        AppendTilemap(*it.tm, *map, *grid, now, planes, verts, batches);
+                        continue;
+                    }
                     const Mat4& toWorld = map->gameObject->transform->LocalToWorld();   // cells live in the tilemap's own space
                     std::vector<int64_t> keys;
                     keys.reserve(map->Cells().size());
