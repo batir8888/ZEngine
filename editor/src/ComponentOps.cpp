@@ -1,6 +1,7 @@
 // Component and object operations of the Inspector/Hierarchy: reset, copy/paste, dependencies, static flags,
 // grouping (FR-SCN-02, FR-SCN-03).
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 
 #include "prism/Archive.h"
 
@@ -127,20 +128,20 @@ void EditorApp::DrawStaticFlags(GameObject& go) {
         MarkChanged("Static Flags");
     }
     if (some) ImGui::PopItemFlag();
-    if (ImGui::IsItemClicked(1)) ImGui::OpenPopup("##staticflags");
+    if (ImGui::IsItemClicked(1)) menu::OpenPopup("##staticflags");
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Static editor flags (right-click for individual flags)");
-    if (ImGui::BeginPopup("##staticflags")) {
+    if (menu::BeginPopup("##staticflags")) {
         static const std::pair<int, const char*> flags[] = {
             {kStaticContributeGI, "Contribute GI"}, {kStaticOccluder, "Occluder Static"}, {kStaticBatching, "Batching Static"},
             {kStaticNavigation, "Navigation Static"}, {kStaticOccludee, "Occludee Static"}, {kStaticReflectionProbe, "Reflection Probe Static"}};
         for (auto& [bit, name] : flags) {
             bool on = (go.staticFlags & bit) != 0;
-            if (ImGui::Checkbox(name, &on)) {
+            if (menu::Checkbox(name, &on)) {
                 go.staticFlags = on ? (go.staticFlags | bit) : (go.staticFlags & ~bit);
                 MarkChanged("Static Flags");
             }
         }
-        ImGui::EndPopup();
+        menu::EndPopup();
     }
 }
 

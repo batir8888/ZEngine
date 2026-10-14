@@ -50,6 +50,7 @@ private:
     uint32_t dragPressed_ = 0;
     bool dragOwn_ = false;
     int overlayFrames_ = 0;
+    uint32_t overlayFirst_ = 0;      // first popup of the overlay (a new popup restarts overlayFrames_)
     ImVec2 origin_{0, 0};          // frames the current popups have been shown (a popup ignores the click that opened it)           // a drag this panel started (ImGui does not drop onto the source item)
     DragPayload drag_;
 };

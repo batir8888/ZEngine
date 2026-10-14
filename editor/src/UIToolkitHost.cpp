@@ -336,6 +336,8 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     p.popupArea = {(vp->WorkPos.x - origin.x) / p.scale, (vp->WorkPos.y - origin.y) / p.scale, vp->WorkSize.x / p.scale, vp->WorkSize.y / p.scale};
     bool escaping = false;
     if (p.Overlay()->ChildCount() > 0) {
+        uint32_t first = p.Overlay()->ChildAt(0)->Handle();
+        if (first != overlayFirst_) { overlayFirst_ = first; overlayFrames_ = 0; }
         uitk::Rect u{0, 0, 0, 0};
         bool any = false;
         for (int i = 0; i < p.Overlay()->ChildCount(); ++i) {
@@ -371,6 +373,7 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
         ++overlayFrames_;
     } else {
         overlayFrames_ = 0;
+        overlayFirst_ = 0;
     }
     // Pick mode (UI Toolkit Debugger): clicks select elements instead of reaching the panel.
     if (pickMode && hovered) {
