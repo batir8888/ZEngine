@@ -78,6 +78,19 @@ ctest --test-dir build\Release   rem то же одним запуском
 ```
 
 Установка в переносимую папку: `cmake --install build\Release --prefix dist`.
+Для поставочной сборки можно включить оптимизацию при компоновке: `-DPRISM_LTO=ON` (сборка заметно дольше).
+
+Бенчмарки:
+
+```bat
+scripts\bench.cmd before              rem полный прогон → build\bench\before\*.json (quick вторым аргументом — короткий)
+python tools\bench\compare.py build\bench\before build\bench\after
+```
+
+Набор генерирует проект со стресс-сценами (`prism_bench_gen`), собирает плеер и меряет кадры плеера и редактора
+(`--bench out.json [--warmup N] [--frames N]`: перцентили, треки профайлера CPU/GPU, draw calls, аллокации C#,
+время старта и загрузки сцены), а также микробенчмарки подсистем (`prism_bench_micro`). GPU-треки — время между
+таймстемпами прохода, в CPU-bound кадре они включают простой GPU.
 
 ## Запуск
 
