@@ -1,0 +1,40 @@
+// Prism Engine editor — hosts a UI Toolkit panel inside an ImGui window: forwards input, paints the panel's draw
+// list into the window's ImDrawList and runs IMGUIContainer regions (existing ImGui code inside toolkit layouts).
+#pragma once
+
+#include <imgui.h>
+
+#include <memory>
+#include <unordered_map>
+
+#include "prism/Renderer.h"
+#include "prism/UIToolkitControls.h"
+
+namespace prism::editor {
+
+class UIToolkitHost {
+public:
+    explicit UIToolkitHost(Renderer& renderer);
+    uitk::Panel& Panel() { return *panel_; }
+    uitk::VisualElement* Root() { return panel_->Root(); }
+
+    // Lays out, handles input for and draws the panel in a `size` region at the cursor (0: all available space).
+    void Draw(const char* id, ImVec2 size = ImVec2(0, 0));
+    bool HasFocus() const { return focused_; }
+    // Editor-wide style sheet (font, sizes) shared by every hosted panel.
+    static std::shared_ptr<uitk::StyleSheet> EditorSheet();
+
+private:
+    void Input(ImVec2 origin, bool hovered, bool active);
+    void Emit(ImDrawList* dl, ImVec2 origin);
+    void RunIMGUI(ImVec2 origin);
+
+    Renderer& renderer_;
+    std::unique_ptr<uitk::Panel> panel_;
+    uitk::DrawList list_;
+    std::unordered_map<std::string, std::shared_ptr<Texture>> textures_;
+    bool focused_ = false, wasHovered_ = false;
+    ImVec2 lastMouse_{-1e9f, -1e9f};
+};
+
+}  // namespace prism::editor

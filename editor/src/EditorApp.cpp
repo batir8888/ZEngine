@@ -562,6 +562,7 @@ void EditorApp::MainLoop() {
             if (graph_.open) DrawShaderGraphWindow();
             if (showTimeline_) DrawTimelineWindow();
             if (showTilePalette_) DrawTilePaletteWindow();
+            if (showUitkSamples_) DrawUIToolkitSamples();
             DrawVcsPopups();
             if (showReferences_) DrawReferencesWindow();
             if (showExportPackage_) DrawExportPackage();
@@ -666,6 +667,7 @@ void EditorApp::LoadAutomation(const fs::path& file) {
         if (s.contains("wheel")) add(frame, "wheel", s["wheel"]);
         if (s.contains("down")) add(frame, "down", s["down"]);
         if (s.contains("up")) add(frame, "up", s["up"]);
+        if (s.contains("type")) add(frame, "type", s["type"]);
         if (s.contains("select")) add(frame, "select", s["select"]);
         if (s.contains("command")) add(frame, "command", s["command"]);
         if (s.contains("screenshot")) add(frame, "screenshot", s["screenshot"]);
@@ -686,6 +688,7 @@ void EditorApp::RunAutomation(int frame) {
         else if (s.op == "down") io.AddMouseButtonEvent(s.arg.get<int>(), true);
         else if (s.op == "up") io.AddMouseButtonEvent(s.arg.get<int>(), false);
         else if (s.op == "wheel") io.AddMouseWheelEvent(0, s.arg.get<float>());
+        else if (s.op == "type") io.AddInputCharactersUTF8(s.arg.get<std::string>().c_str());
         else if (s.op == "keydown" || s.op == "keyup") {
             bool down = s.op == "keydown";
             auto it = keys.find(s.arg.get<std::string>());
@@ -725,6 +728,8 @@ void EditorApp::RunAutomation(int frame) {
             else if (c.rfind("vcs-mode:", 0) == 0) { vcs_.loaded = true; vcs_.mode = c.substr(9); showVcs_ = true; VcsRefresh(); }
             else if (c.rfind("open-graph:", 0) == 0) OpenShaderGraph(c.substr(11));
             else if (TileTestCommand(c)) {}
+            else if (c == "uitk-samples") showUitkSamples_ = true;
+            else if (c.rfind("uitk-inspector:", 0) == 0) uitkInspectorEnabled_ = c.substr(15) == "1";
             else if (c == "timeline") showTimeline_ = true;
             else if (c.rfind("timeline-time:", 0) == 0) { showTimeline_ = true; timeline_.time = std::atof(c.c_str() + 14); TimelinePreviewAt(timeline_.time, false); }
             else if (c.rfind("timeline-select:", 0) == 0) {   // timeline-select:<track index> <clip index>
@@ -1475,6 +1480,11 @@ void EditorApp::DrawMenuBar() {
         ImGui::MenuItem("Package Manager", nullptr, &showPackages_);
         ImGui::MenuItem("Navigation", nullptr, &showNavigation_);
         ImGui::MenuItem("Tile Palette", nullptr, &showTilePalette_);
+        if (ImGui::BeginMenu("UI Toolkit")) {
+            ImGui::MenuItem("Samples", nullptr, &showUitkSamples_);
+            ImGui::MenuItem("Inspector on UI Toolkit", nullptr, &uitkInspectorEnabled_);
+            ImGui::EndMenu();
+        }
         ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
         ImGui::MenuItem("Test Runner", nullptr, &showTestRunner_);
         ImGui::MenuItem("Lighting", nullptr, &showLighting_);

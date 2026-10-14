@@ -1449,6 +1449,7 @@ void RegisterBuiltinElements() {
     RegisterElement("ColorField", [] { return std::make_unique<ColorField>(); });
     RegisterElement("Tab", [] { return std::make_unique<Tab>(); });
     RegisterElement("TabView", [] { return std::make_unique<TabView>(); });
+    RegisterElement("IMGUIContainer", [] { return std::make_unique<IMGUIContainer>(); });
 }
 
 }  // namespace prism::uitk

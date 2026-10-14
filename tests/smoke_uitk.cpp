@@ -284,6 +284,42 @@ static void TestControls() {
     CHECK(dd->Value() == "High" && panel.Overlay()->ChildCount() == 0);
 }
 
+
+// A bound Vector3Field edited by typing: the bound source and the field must agree.
+static void TestBoundVectorTyping() {
+    Panel panel;
+    panel.SetSize(300, 100);
+    panel.AddThemeSheet(DefaultTheme("dark"));
+    auto* vf = panel.Root()->AddNew<VectorField>(3);
+    vf->SetLabel("Position");
+    vf->bindingPath = "position";
+    struct Src : BindingSource {
+        Json v = Json::array({-2.0, 0.5, 0.0});
+        int sets = 0;
+        Json Get(const std::string&) override { return v; }
+        bool Set(const std::string&, const Json& n) override { v = n; ++sets; return true; }
+    };
+    auto src = std::make_shared<Src>();
+    panel.Bind(panel.Root(), src);
+    panel.Update(0);
+    CHECK(vf->fields[0]->input->text == "-2");
+    Rect r = vf->fields[0]->input->WorldBound();
+    Vec2 at{r.x + 4, r.y + r.h * 0.5f};
+    panel.PointerMove(at);
+    panel.PointerDown(at, 0);
+    panel.PointerUp(at, 0);
+    panel.Update(0.016f);
+    panel.KeyDown(Key::A, kCtrl);
+    panel.Update(0.016f);
+    for (char ch : std::string("3.5")) { panel.TextInput((uint32_t)ch); panel.Update(0.016f); }
+    panel.KeyDown(Key::Enter, 0);
+    panel.Update(0.016f);
+    std::printf("typed: text '%s', value %g, source %s, sets %d\n", vf->fields[0]->input->text.c_str(), vf->fields[0]->Value(),
+                src->v.dump().c_str(), src->sets);
+    CHECK(vf->fields[0]->input->text == "3.5");
+    CHECK(Near(src->v[0].get<float>(), 3.5f, 1e-4f));
+}
+
 static void TestScrollAndList() {
     Panel panel;
     panel.SetSize(200, 200);
@@ -443,6 +479,7 @@ int main(int, char** argv) {
     TestTransitions();
     TestControls();
     TestScrollAndList();
+    TestBoundVectorTyping();
     TestUxmlAndBinding();
     if (g_failures == 0) std::printf("ui toolkit smoke test: OK\n");
     else std::printf("ui toolkit smoke test: %d failure(s)\n", g_failures);

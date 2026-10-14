@@ -455,6 +455,18 @@ private:
     int selected_ = 0;
 };
 
+// A region drawn by immediate-mode code of the host (the editor's ImGui), like Unity's IMGUIContainer. The host runs
+// onGUI inside the element's rectangle after painting the panel and reports the content height back.
+class IMGUIContainer : public VisualElement {
+public:
+    const char* TypeName() const override { return "IMGUIContainer"; }
+    IMGUIContainer() { AddClass("unity-imgui-container"); }
+    explicit IMGUIContainer(std::function<void()> gui) : IMGUIContainer() { onGUI = std::move(gui); }
+    std::function<void()> onGUI;
+    bool autoHeight = true;          // the element's height follows the drawn content
+    float contentHeight = 0;
+};
+
 void RegisterBuiltinElements();
 
 }  // namespace prism::uitk

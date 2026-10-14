@@ -241,7 +241,9 @@ private:
 enum class EventType : uint8_t {
     PointerDown, PointerUp, PointerMove, PointerEnter, PointerLeave, Click, Wheel,
     KeyDown, KeyUp, TextInput, FocusIn, FocusOut, Change, AttachToPanel, DetachFromPanel, GeometryChanged,
-    ContextClick, Submit, Count
+    ContextClick, Submit,
+    DragUpdated, DragPerform,        // host drag & drop over an element (payload in newValue: {"type", "path" | "id"})
+    Count
 };
 enum Modifiers : uint32_t { kShift = 1, kCtrl = 2, kAlt = 4 };
 enum class Key : int {
@@ -464,6 +466,9 @@ public:
     // Runs scheduled items and transitions, restyles and lays out what changed. dt in seconds.
     void Update(float dt);
     void Paint(DrawList& out);
+    // Separate passes for hosts that draw their own content between the tree and the popups (IMGUIContainers).
+    void PaintRoot(DrawList& out);
+    void PaintOverlay(DrawList& out);
     double Time() const { return time_; }
 
     // Input in panel (logical) coordinates. Return true when the panel used the event.
