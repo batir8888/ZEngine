@@ -32,11 +32,11 @@ const char* kUss = R"USS(
 .sg-col { flex-shrink: 0; }
 .sg-label { white-space: normal; padding: 1px 3px; flex-shrink: 0; }
 .sg-row > .sg-label { white-space: nowrap; }
-.sg-bold { -unity-font-style: bold; padding: 6px 3px 2px 3px; border-bottom-width: 1px; border-color: #3A3A40; margin-bottom: 2px; }
-.sg-separator { height: 1px; background-color: #3A3A40; margin: 4px 0; flex-shrink: 0; }
+.sg-bold { -unity-font-style: bold; padding: 6px 3px 2px 3px; border-bottom-width: 1px; border-color: #232323; margin-bottom: 2px; }
+.sg-separator { height: 1px; background-color: #232323; margin: 4px 0; flex-shrink: 0; }
 .imtk-line > .sg-bold, .imtk-line > .sg-separator { flex-grow: 1; }
 .sg-info { flex-direction: row; align-items: center; min-height: 20px; margin: 1px 3px; flex-shrink: 0; }
-.sg-info__label { width: 42%; min-width: 90px; max-width: 280px; color: #B8B8C0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sg-info__label { width: 42%; min-width: 90px; max-width: 280px; color: #B8B8B8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sg-info__value { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sg-toolbar { flex-direction: row; flex-shrink: 0; margin: 2px 3px; }
 .sg-toolbar > .unity-button { flex-grow: 1; margin: 0 1px; border-radius: 0; }
@@ -50,11 +50,11 @@ const char* kUss = R"USS(
 .imtk-line > .unity-button { flex-shrink: 0; margin: 1px 2px; }
 .imtk-line > .sg-label { white-space: nowrap; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
 .imtk-wrap { white-space: normal; flex-shrink: 1; flex-grow: 1; }
-.imtk-dim { color: #8A8A94; }
+.imtk-dim { color: #8A8A8A; }
 .imtk-field-label { width: 42%; min-width: 110px; max-width: 280px; padding: 0 4px 0 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
 .imtk-small { min-height: 18px; padding: 0 6px; }
 .imtk-selectable { padding: 1px 4px; flex-grow: 1; border-radius: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.imtk-selectable:hover { background-color: #34343A; }
+.imtk-selectable:hover { background-color: #474747; }
 .imtk-selectable--on { background-color: #2C5D87; }
 .imtk-combo { flex-grow: 1; flex-shrink: 1; min-width: 60px; }
 .imtk-combo__button { flex-direction: row; align-items: center; background-color: var(--input); border-width: 1px; border-color: var(--input-border); border-radius: 3px; padding: 0 4px 0 6px; min-height: 18px; flex-grow: 1; }
@@ -65,17 +65,17 @@ const char* kUss = R"USS(
 .imtk-tree { flex-shrink: 0; flex-grow: 1; }
 .imtk-tree > .unity-foldout__content { margin-left: 12px; }
 .imtk-header { flex-grow: 1; flex-shrink: 0; margin: 2px 0; }
-.imtk-header > .unity-foldout__toggle { background-color: #2C2C31; padding: 1px 2px; min-height: 22px; }
+.imtk-header > .unity-foldout__toggle { background-color: #3E3E3E; padding: 1px 2px; min-height: 22px; }
 .imtk-tabs { flex-grow: 1; flex-shrink: 0; }
-.imtk-tabs__bar { flex-direction: row; border-bottom-width: 1px; border-color: #3A3A40; margin-bottom: 4px; flex-shrink: 0; }
+.imtk-tabs__bar { flex-direction: row; border-bottom-width: 1px; border-color: #232323; margin-bottom: 4px; flex-shrink: 0; }
 .imtk-tabs__bar > .unity-button { margin: 0 1px 0 0; border-radius: 3px 3px 0 0; min-height: 20px; }
 .imtk-tabs__bar > .imtk-tab--on { background-color: var(--button-pressed); }
 .imtk-table { flex-grow: 1; flex-shrink: 0; }
 .imtk-table__row { flex-direction: row; align-items: center; flex-shrink: 0; min-height: 20px; }
 .imtk-table__row--odd { background-color: rgba(255, 255, 255, 0.03); }
-.imtk-table__head { -unity-font-style: bold; color: #C8C8D0; }
+.imtk-table__head { -unity-font-style: bold; color: #C8C8C8; }
 .imtk-cell { flex-grow: 1; flex-basis: 0; flex-shrink: 1; min-width: 0; overflow: hidden; }
-.imtk-swatch { border-width: 1px; border-color: #1A1A1C; border-radius: 2px; flex-shrink: 0; }
+.imtk-swatch { border-width: 1px; border-color: #232323; border-radius: 2px; flex-shrink: 0; }
 .imtk-image { flex-shrink: 0; }
 .imtk-mask { flex-grow: 1; flex-shrink: 1; }
 )USS";

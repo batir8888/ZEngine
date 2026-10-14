@@ -87,6 +87,8 @@ public:
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
     const std::string& UndoLabel() const { return undoLabels_.back(); }
+    const std::vector<std::string>& UndoLabels() const { return undoLabels_; }   // oldest first
+    const std::vector<std::string>& RedoLabels() const { return redoLabels_; }   // the next redo last
     const Json* Undo();
     const Json* Redo();
 
@@ -137,8 +139,9 @@ struct SnapSettings {
     float gridSize = 1.0f;
 };
 
-// Heights of the main menu bar and the status bar (the work area lies between them).
-constexpr float kMenuBarHeight = 25.0f, kStatusBarHeight = 25.0f;
+// Heights of the title bar (window caption, main menu and main toolbar in one row), the Safe Mode bar and the status
+// bar (the work area lies between them).
+constexpr float kMenuBarHeight = 32.0f, kSafeModeBarHeight = 30.0f, kStatusBarHeight = 22.0f;
 
 class EditorApp {
 public:
@@ -157,8 +160,7 @@ private:
 
     // UI
     void BeginDockspace();
-    void DrawMenuBar();
-    void DrawToolbar();
+    void DrawMenuBar();   // the title bar
     void DrawHierarchy();
     void DrawHierarchyNode(Transform* t, const std::string& filter);
     void DrawInspector();
@@ -302,7 +304,7 @@ private:
     void ApplyLayout(const std::string& name);
     void SaveLayout(const std::string& name);
     void DeleteLayout(const std::string& name);
-    void DrawLayoutMenu();
+    void DrawLayoutMenu(bool submenu = true);   // Window > Layouts, or its items alone (the toolbar's Layout dropdown)
     // Status bar and background tasks (Tasks.cpp).
     struct BackgroundTask {
         int id = 0, status = 0;   // status: 0 running, 1 succeeded, 2 failed, 3 canceled
@@ -519,7 +521,12 @@ private:
     void BuildTestRunnerUI(UITKForm& f);
     void BuildVersionControlUI(UITKForm& f);
     void BuildShortcutsUI(UITKForm& f);
-    void BuildToolbarUI(UITKForm& f);
+    // Title bar (ShellUITK.cpp): logo, main menus, project and scene, play controls, undo history, search, layout and
+    // the window buttons. The window has no system caption: FrameMessage handles WM_NCCALCSIZE / WM_NCHITTEST.
+    void BuildTitleBarUI(UITKForm& f);
+    void DrawUndoHistoryMenu();
+    int TitleBarHitTest(int x, int y);
+    bool FrameMessage(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result);
     void BuildSafeModeUI(UITKForm& f);
     void BuildStartUI(UITKForm& f);
     void BuildSceneToolbarUI(UITKForm& f);

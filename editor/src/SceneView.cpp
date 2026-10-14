@@ -797,7 +797,7 @@ void EditorApp::DrawSceneView() {
         }, nullptr, 30);
 
     // Options row: a UI Toolkit strip; its menus are toolkit popups.
-    ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 28);
+    ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 24);
     if (snapMenuRequest_) { OpenSnapPopup(gui::GetIO().MousePos); snapMenuRequest_ = false; }
 
     Vec2 pos = gui::GetCursorScreenPos();
@@ -1265,16 +1265,14 @@ void EditorApp::DrawGameView() {
     if (maximized) {
         // Covers the whole dock area while playing; the docked windows keep their places.
         const gui::Viewport* vp = gui::GetMainViewport();
-        const float toolbarH = 40.0f;
-        gui::SetNextWindowPos(Vec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
-        gui::SetNextWindowSize(Vec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+        gui::SetNextWindowPos(vp->WorkPos);
+        gui::SetNextWindowSize(vp->WorkSize);
         open = gui::Begin("##GameMax", gui::WindowNoBringToFrontOnFocus);
         gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
         ToolkitWindow("Game Maximized Title", [](UITKForm& f) {
-                f.Root()->SetInlineStyle("background-color: #202023; flex-direction: row; align-items: flex-end");
+                f.Root()->SetInlineStyle("background-color: #282828; flex-direction: row; align-items: flex-end");
                 auto* tab = f.Text("Game (Maximized)");
-                tab->SetInlineStyle("height: 22px; padding: 2px 12px; background-color: #2E2E33; border-top-width: 2px; "
-                                    "border-color: #4C8BF5; border-radius: 4px 4px 0 0; color: #E8E8EE");
+                tab->SetInlineStyle("height: 23px; padding: 2px 12px; background-color: #3C3C3C; border-radius: 2px 2px 0 0; color: #D2D2D2");
             }, nullptr, 24);
     } else {
         open = DockBegin("Game", &showGame_);
@@ -1284,7 +1282,7 @@ void EditorApp::DrawGameView() {
 
     // ---- toolbar (UI Toolkit)
     gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
-    ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 56.0f : 28.0f);
+    ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 48.0f : 24.0f);
     gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
     const GameViewSize& size = gameSizes_[(size_t)gameSizeIndex_];
     e.Audio().SetMuted(muteAudio_);

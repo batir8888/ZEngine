@@ -177,10 +177,14 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
 
 bool EditorApp::InitGraphics() {
     if (!window_.Create("Prism Editor", 1600, 900)) return false;
-    if (!renderer_.Init(window_.Handle(), window_.Width(), window_.Height())) return false;
-    window_.SetMessageHook([](void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
+    window_.SetMessageHook([this](void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
+        if (FrameMessage(hwnd, msg, wp, lp, result)) return true;
         return gui::ProcessMessage(hwnd, msg, wp, lp, result);
     });
+    // Drop the system caption (the title bar is drawn by the editor).
+    SetWindowPos(window_.Handle(), nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    window_.ConsumeResize();
+    if (!renderer_.Init(window_.Handle(), window_.Width(), window_.Height())) return false;
     return true;
 }
 
@@ -436,7 +440,7 @@ void EditorApp::MainLoop() {
             RunAutomation(frameCounter_);
         }
         gui::NewFrame(deltaTime_, Vec2((float)window_.Width(), (float)window_.Height()));
-        gui::SetWorkInsets(hasProject_ ? kMenuBarHeight : 0.0f, hasProject_ ? kStatusBarHeight : 0.0f);
+        gui::SetWorkInsets(kMenuBarHeight + (hasProject_ && safeMode_ ? kSafeModeBarHeight : 0.0f), hasProject_ ? kStatusBarHeight : 0.0f);
 
         if (hasProject_) {
             UpdateBackgroundTasks();
@@ -447,7 +451,6 @@ void EditorApp::MainLoop() {
             RunMenuActivations();
             DrawMenuBar();
             if (safeMode_) DrawSafeModeBar();
-            else DrawToolbar();
             // Maximize On Play shows only the Game view; Safe Mode only Console, Project and Inspector.
             bool full = !GameMaximized() && !safeMode_;
             if (showHierarchy_ && full) DrawHierarchy();
@@ -509,7 +512,7 @@ void EditorApp::MainLoop() {
             RenderViews();
         }
 
-        const float clear[4] = {0.07f, 0.07f, 0.08f, 1.0f};
+        const float clear[4] = {0.098f, 0.098f, 0.098f, 1.0f};   // #191919
         renderer_.BeginBackbuffer(clear);
         gui::Render(renderer_);
 
@@ -1221,21 +1224,19 @@ void EditorApp::FocusWindow(const std::string& name) {
 
 void EditorApp::BeginDockspace() {
     const gui::Viewport* vp = gui::GetMainViewport();
-    // The dock area starts below the toolbar.
-    const float toolbarH = 40.0f;
     EnsureDockTree();
-    Dock().BeginFrame(renderer_, Vec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH), Vec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+    Dock().BeginFrame(renderer_, vp->WorkPos, vp->WorkSize);
 }
 
 // --------------------------------- menu --------------------------------------
 void EditorApp::DrawMenuBar() {
-    DispatchShortcuts();   // Edit > Shortcuts... (profiles, contexts, conflicts)
+    if (hasProject_) DispatchShortcuts();   // Edit > Shortcuts... (profiles, contexts, conflicts)
     const gui::Viewport* vp = gui::GetMainViewport();
     gui::SetNextWindowPos(vp->Pos);
     gui::SetNextWindowSize(Vec2(vp->Size.x, kMenuBarHeight));
     gui::Begin("##MainMenuBar", gui::WindowNoBringToFrontOnFocus);
     menuBarOrigin_ = vp->Pos;
-    ToolkitWindow("Menu Bar", [this](UITKForm& f) { BuildMenuBarUI(f); }, nullptr, kMenuBarHeight, vp->Size.x);
+    ToolkitWindow("Title Bar", [this](UITKForm& f) { BuildTitleBarUI(f); }, nullptr, kMenuBarHeight, vp->Size.x);
     gui::End();
 }
 
@@ -1430,16 +1431,6 @@ void EditorApp::BuildMainMenus() {
 
 }
 
-// -------------------------------- toolbar ------------------------------------
-void EditorApp::DrawToolbar() {
-    const gui::Viewport* vp = gui::GetMainViewport();
-    gui::SetNextWindowPos(vp->WorkPos);
-    gui::SetNextWindowSize(Vec2(vp->WorkSize.x, 40.0f));
-    gui::Begin("##Toolbar", gui::WindowNoBringToFrontOnFocus);
-    ToolkitWindow("Toolbar", [this](UITKForm& f) { BuildToolbarUI(f); });
-    gui::End();
-}
-
 void EditorApp::EnterSafeMode() {
     safeMode_ = true;
     showConsole_ = showProject_ = showInspector_ = true;
@@ -1456,8 +1447,8 @@ void EditorApp::ExitSafeMode(const char* why) {
 
 void EditorApp::DrawSafeModeBar() {
     const gui::Viewport* vp = gui::GetMainViewport();
-    gui::SetNextWindowPos(vp->WorkPos);
-    gui::SetNextWindowSize(Vec2(vp->WorkSize.x, 40.0f));
+    gui::SetNextWindowPos(Vec2(vp->Pos.x, vp->Pos.y + kMenuBarHeight));
+    gui::SetNextWindowSize(Vec2(vp->Size.x, kSafeModeBarHeight));
     gui::Begin("##safemode", gui::WindowNoBringToFrontOnFocus);
     ToolkitWindow("Safe Mode", [this](UITKForm& f) { BuildSafeModeUI(f); });
     gui::End();
@@ -1513,6 +1504,7 @@ void EditorApp::DrawDialogs() {
 
 // ------------------------------ start screen ---------------------------------
 void EditorApp::DrawStartScreen() {
+    DrawMenuBar();   // the title bar (window caption)
     const gui::Viewport* vp = gui::GetMainViewport();
     gui::SetNextWindowPos(vp->WorkPos);
     gui::SetNextWindowSize(vp->WorkSize);

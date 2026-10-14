@@ -41,17 +41,18 @@ const char* kInspectorUss = R"USS(
 }
 .prism-prefab-bar__title { flex-grow: 1; color: #8CC2FF; padding: 0 4px 0 2px; }
 .prism-prefab-bar .unity-button { min-height: 18px; padding: 0 8px; }
-.prism-component { border-top-width: 1px; border-color: #1A1A1C; flex-shrink: 0; }
-.prism-component__header { flex-direction: row; align-items: center; height: 26px; padding: 0 4px 0 2px; background-color: #2C2C31; }
-.prism-component__header:hover { background-color: #34343A; }
-.prism-component__arrow { width: 16px; height: 16px; color: #A8A8B0; flex-shrink: 0; }
+.prism-component { border-top-width: 1px; border-color: #1A1A1A; flex-shrink: 0; }
+.prism-component__header { flex-direction: row; align-items: center; height: 24px; padding: 0 4px 0 2px; background-color: #3E3E3E; border-bottom-width: 1px; border-color: #303030; }
+.prism-component__header:hover { background-color: #474747; }
+.prism-component__arrow { width: 16px; height: 16px; color: #A8A8A8; flex-shrink: 0; }
 .prism-component__enabled { margin: 0 2px 0 0; min-height: 16px; }
 .prism-component__enabled .unity-toggle__input { flex-grow: 0; }
 .prism-component__title { flex-grow: 1; -unity-font-style: bold; padding: 0 0 0 3px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.prism-component__menu { min-height: 18px; padding: 0 6px; margin: 0; }
+.prism-component__menu { min-height: 18px; padding: 0 6px; margin: 0; background-color: rgba(0, 0, 0, 0); border-width: 0; }
+.prism-component__menu:hover { background-color: #555555; }
 .prism-component__body { padding: 3px 2px 6px 14px; }
 .prism-field--overridden > .unity-base-field__label { color: #73B3FF; -unity-font-style: bold; }
-.prism-add-component { margin: 10px 15% 4px 15%; min-height: 26px; }
+.prism-add-component { margin: 12px 20% 4px 20%; min-height: 24px; }
 )USS";
 
 // Collects the inspectable properties a component describes.

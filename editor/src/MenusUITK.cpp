@@ -12,13 +12,10 @@ namespace prism::editor {
 using namespace uitk;
 
 namespace {
+// The titles sit in the title bar (ShellUITK.cpp styles them there).
 const char* kMenuBarUss = R"USS(
-.mb { flex-direction: row; align-items: center; flex-grow: 1; background-color: #1E1E21; padding: 0 2px; }
-.mb-title { min-height: 0; height: 100%; padding: 0 9px; margin: 0; border-width: 0; border-radius: 0; background-color: rgba(0, 0, 0, 0); }
-.mb-title:hover { background-color: #3B3B42; }
-.mb-title--open { background-color: #3B5E9C; }
-.mb-title:disabled { opacity: 0.45; }
-.mb-scene { color: #8A8A94; padding: 0 12px; }
+.mb { flex-direction: row; align-items: center; flex-shrink: 0; }
+.mb-title { min-height: 0; padding: 0 7px; margin: 0; border-width: 0; border-radius: 3px; background-color: rgba(0, 0, 0, 0); }
 )USS";
 }  // namespace
 
@@ -81,11 +78,6 @@ void EditorApp::BuildMenuBarUI(UITKForm& f) {
             t->clicked = [open, index] { (*open)(index); };
         }
     });
-    f.Flex();
-    f.Dyn([] {
-        Engine& e = Engine::Get();
-        return e.GetScene().name + (e.SceneDirty() ? "*" : "");
-    }, "mb-scene");
     f.End();
 }
 

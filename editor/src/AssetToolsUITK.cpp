@@ -16,20 +16,20 @@ using namespace uitk;
 
 namespace {
 const char* kAssetToolsUss = R"USS(
-.bs-scenes { height: 160px; flex-shrink: 0; margin: 2px 4px; border-width: 1px; border-color: #1A1A1C; background-color: #1E1E21; border-radius: 3px; }
-.bs-scenes--drop { border-color: #4C8BF5; background-color: #22314B; }
+.bs-scenes { height: 160px; flex-shrink: 0; margin: 2px 4px; border-width: 1px; border-color: #232323; background-color: #282828; border-radius: 3px; }
+.bs-scenes--drop { border-color: #3A79BB; background-color: #22314B; }
 .bs-missing { color: #FF7B76; }
-.bs-index { width: 30px; color: #8A8A94; -unity-text-align: middle-right; padding-right: 6px; }
+.bs-index { width: 30px; color: #8A8A8A; -unity-text-align: middle-right; padding-right: 6px; }
 .ed-check-row .unity-toggle { margin: 0 2px 0 4px; flex-grow: 0; }
 .bs-cat .unity-progress-bar { width: 220px; flex-grow: 0; margin: 1px 6px 1px 4px; }
 .pkg-status-0 { color: #7BD88F; }
 .pkg-status-1 { color: #FFCC59; }
 .pkg-status-2 { color: #99BFFF; }
 .mem-split { flex-direction: row; flex-grow: 1; min-height: 160px; }
-.mem-items { width: 62%; flex-shrink: 0; border-right-width: 1px; border-color: #1A1A1C; }
+.mem-items { width: 62%; flex-shrink: 0; border-right-width: 1px; border-color: #232323; }
 .mem-refs { flex-grow: 1; }
 .mem-table { flex-shrink: 0; margin: 0 4px 4px 4px; }
-.mem-sel { background-color: #3B5E9C; }
+.mem-sel { background-color: #2C5D87; }
 )USS";
 
 void UseStyles(UITKForm& f) {

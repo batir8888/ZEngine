@@ -12,14 +12,15 @@ namespace {
 using namespace uitk;
 
 const char* kHierarchyUss = R"USS(
-.hier-toolbar { flex-direction: row; align-items: center; padding: 3px; flex-shrink: 0; }
+.hier-toolbar { flex-direction: row; align-items: center; padding: 1px 3px; flex-shrink: 0; background-color: #3C3C3C; border-bottom-width: 1px; border-color: #232323; }
 .hier-search { flex-grow: 1; margin: 0 4px 0 0; }
-.hier-add { min-height: 20px; width: 26px; padding: 0; margin: 0; }
+.hier-add { min-height: 19px; width: 26px; padding: 0; margin: 0; background-color: rgba(0, 0, 0, 0); border-width: 0; }
+.hier-add:hover { background-color: #464646; }
 .hier-tree { flex-grow: 1; }
 .hier-row { flex-direction: row; align-items: center; flex-grow: 1; }
 .hier-name { flex-grow: 1; flex-shrink: 1; padding: 0 0 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.hier-row--inactive .hier-name { color: #7A7A84; }
-.hier-row--prefab .hier-name { color: #8CC7FF; }
+.hier-row--inactive .hier-name { color: #7F7F7F; }
+.hier-row--prefab .hier-name { color: #7BAEFA; }
 .hier-row--inactive.hier-row--prefab .hier-name { color: #5C7C9C; }
 .hier-row--drop { background-color: rgba(76, 139, 245, 0.35); border-radius: 3px; }
 .hier-toggle { width: 20px; height: 18px; flex-shrink: 0; opacity: 0; }

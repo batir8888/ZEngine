@@ -1,9 +1,13 @@
-// Prism Engine editor — the editor shell on UI Toolkit: main toolbar (tools, custom tools, gizmo space, play
-// controls, status), Safe Mode bar, Start screen and the Search popup.
+// Prism Engine editor — the editor shell on UI Toolkit: the title bar (the window caption merged with the main menu
+// and the main toolbar, like Unreal's), Safe Mode bar, Start screen and the Search popup.
+#include <windows.h>
+#include <windowsx.h>
+
 #include <format>
 
 #include "EditorApp.h"
 #include "EditorUtil.h"
+#include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 
 namespace prism::editor {
@@ -12,32 +16,55 @@ using namespace uitk;
 
 namespace {
 const char* kShellUss = R"USS(
-.tb-root { background-color: rgba(0, 0, 0, 0); }
-.tb { flex-direction: row; align-items: center; flex-grow: 1; }
-.tb-side { flex-grow: 1; flex-basis: 0; flex-direction: row; align-items: center; }
+.tb-root { background-color: #191919; }
+.tb { flex-direction: row; align-items: center; flex-grow: 1; height: 100%; }
+.tb-side { flex-grow: 1; flex-basis: 0; flex-shrink: 1; min-width: 0; flex-direction: row; align-items: center; height: 100%; overflow: hidden; }
 .tb-side--right { justify-content: flex-end; }
-.tb-center { flex-direction: row; align-items: center; flex-shrink: 0; }
-.tb .unity-button { min-height: 26px; margin: 0 3px 0 0; padding: 0 10px; flex-shrink: 0; }
-.tb-tool--on { background-color: #47709F; }
-.tb-tool--on:hover { background-color: #5582B5; }
-.tb-icon { width: 48px; padding: 0; }
-.tb-play--on { background-color: #3380E6; }
-.tb-pause--on { background-color: #CC8C1A; }
-.tb-status { color: #B3B3BF; padding: 0 6px; white-space: nowrap; }
-.tb-status--error { color: #FF7366; }
-.safe { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 8px; }
-.safe .unity-button { min-height: 24px; margin: 0 3px; flex-shrink: 0; }
+.tb-center { flex-direction: row; align-items: center; flex-shrink: 0; margin: 0 10px; }
+.tb-logo { width: 38px; height: 100%; flex-shrink: 0; }
+.tb-title { color: #808080; padding: 0 10px 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; min-width: 0; }
+.tb .unity-button {
+    min-height: 0; height: 22px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: 3px;
+    background-color: #383838; color: #C4C4C4; flex-shrink: 0;
+}
+.tb .unity-button:hover { background-color: #424242; }
+.tb .unity-button:active { background-color: #6A6A6A; }
+.tb .tb-icon { width: 28px; padding: 0; }
+.tb-group { flex-direction: row; flex-shrink: 0; }
+.tb .tb-play { width: 32px; padding: 0; margin: 0 1px 0 0; border-radius: 0; }
+.tb .tb-play--first { border-top-left-radius: 3px; border-bottom-left-radius: 3px; }
+.tb .tb-play--last { border-top-right-radius: 3px; border-bottom-right-radius: 3px; margin-right: 0; }
+.tb .tb-play--on { background-color: #46607C; }
+.tb .tb-play--on:hover { background-color: #4F6D8E; }
+.tb .tb-pause--on { background-color: #6A6A6A; }
+.tb .tb-drop { flex-direction: row; align-items: center; padding: 0 4px 0 8px; }
+.tb-arrow { width: 12px; height: 12px; margin-left: 4px; }
+.tb .tb-more { width: 18px; padding: 0; margin: 0 6px 0 0; background-color: rgba(0, 0, 0, 0); }
+.tb .tb-cap { width: 46px; height: 100%; margin: 0; padding: 0; border-radius: 0; background-color: rgba(0, 0, 0, 0); color: #BDBDBD; }
+.tb .tb-cap:hover { background-color: #333333; color: #FFFFFF; }
+.tb .tb-cap:active { background-color: #444444; }
+.tb .tb-cap--close:hover { background-color: #C42B1C; }
+.tb .tb-cap--close:active { background-color: #9E2418; }
+.tb .mb { flex-direction: row; align-items: center; height: 100%; flex-shrink: 0; }
+.tb .mb .mb-title {
+    height: 24px; padding: 0 7px; margin: 0; border-radius: 3px; background-color: rgba(0, 0, 0, 0); color: #C4C4C4;
+}
+.tb .mb .mb-title:hover { background-color: #383838; }
+.tb .mb .mb-title--open { background-color: #2C5D87; color: #FFFFFF; }
+.tb .mb .mb-title:disabled { opacity: 0.45; }
+.safe { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 8px; background-color: #6B2420; }
+.safe .unity-button { min-height: 22px; margin: 0 3px; flex-shrink: 0; }
 .safe-title { -unity-font-style: bold; padding-right: 10px; }
-.start { align-items: center; padding-top: 60px; flex-grow: 1; }
+.start { align-items: center; padding-top: 60px; flex-grow: 1; background-color: #282828; }
 .start-col { width: 640px; max-width: 95%; flex-grow: 1; }
 .start-title { font-size: 34px; padding: 0; }
-.start-sub { color: #8A8A94; padding: 2px 0 18px 0; }
+.start-sub { color: #8A8A8A; padding: 2px 0 18px 0; }
 .start-buttons { flex-direction: row; margin-bottom: 12px; }
 .start-buttons .unity-button { width: 150px; min-height: 34px; margin: 0 8px 0 0; }
-.start-recent { height: 300px; flex-grow: 0; border-width: 1px; border-color: #1A1A1C; background-color: #1E1E21; border-radius: 3px; }
+.start-recent { height: 300px; flex-grow: 0; border-width: 1px; border-color: #191919; background-color: #383838; border-radius: 3px; }
 .start-row { flex-direction: column; justify-content: center; padding: 0 8px; flex-grow: 1; }
 .start-row__name { padding: 0; }
-.start-row__path { padding: 0; color: #8C8C96; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.start-row__path { padding: 0; color: #8C8C8C; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .start-status { color: #FF9966; padding: 6px 0; }
 .search { padding: 4px; flex-grow: 1; }
 .search .unity-text-field { margin: 0 0 4px 0; }
@@ -48,7 +75,7 @@ const char* kShellUss = R"USS(
 .search-kind--2 { color: #F2CC73; }
 .search-kind--3 { color: #CCA6FF; }
 .search-label { padding: 0 6px 0 0; white-space: nowrap; flex-shrink: 0; }
-.search-detail { color: #8A8A94; flex-shrink: 1; flex-grow: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search-detail { color: #8A8A8A; flex-shrink: 1; flex-grow: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 )USS";
 
 void UseStyles(UITKForm& f) {
@@ -56,20 +83,47 @@ void UseStyles(UITKForm& f) {
     f.Root()->AddStyleSheet(sheet);
 }
 
-// A 48 px toolbar button drawing a vector icon.
-Button* IconButton(UITKForm& f, std::function<void(Painter&, const Rect&)> icon, std::function<void()> click) {
-    Button* b = f.Btn("", std::move(click), "tb-icon");
-    b->generateVisualContent = std::move(icon);
+// A toolbar button drawing a vector icon in the button's text colour.
+Button* IconButton(UITKForm& f, std::function<void(Painter&, const Rect&, Color)> icon, std::function<void()> click, const char* cls = "tb-icon") {
+    Button* b = f.Btn("", std::move(click), cls);
+    b->generateVisualContent = [b, icon = std::move(icon)](Painter& p, const Rect& r) { icon(p, r, b->Style().color); };
     return b;
+}
+
+void Line(Painter& p, Vec2 a, Vec2 b, Color c, float w = 1.2f) {
+    p.BeginPath();
+    p.MoveTo(a);
+    p.LineTo(b);
+    p.Stroke(c, w);
+}
+
+void Tri(Painter& p, Vec2 a, Vec2 b, Vec2 c, Color col) {
+    p.BeginPath();
+    p.MoveTo(a);
+    p.LineTo(b);
+    p.LineTo(c);
+    p.Fill(col);
+}
+
+// A small down arrow after a dropdown's text.
+void DropArrow(UITKForm& f) {
+    auto* a = f.Add<VisualElement>();
+    a->AddClass("tb-arrow");
+    a->pickingMode = PickingMode::Ignore;
+    a->generateVisualContent = [a](Painter& p, const Rect& r) {
+        float cx = r.w * 0.5f, cy = r.h * 0.5f + 1;
+        p.Triangles({{cx - 3.5f, cy - 2}, {cx + 3.5f, cy - 2}, {cx, cy + 2}}, {0, 1, 2}, a->Style().color);
+    };
 }
 }  // namespace
 
-// ------------------------------------------------------------------ main toolbar
-void EditorApp::BuildToolbarUI(UITKForm& f) {
+// ------------------------------------------------------------------ title bar
+void EditorApp::BuildTitleBarUI(UITKForm& f) {
     UseStyles(f);
     f.Root()->AddClass("tb-root");
     Engine& e = Engine::Get();
     f.OnSync([this] {
+        if (!hasProject_) return;
         RefreshCustomTools();
         if (tool_ == Tool::Custom) {   // a component tool whose target left the selection falls back
             bool ok = false;
@@ -78,64 +132,60 @@ void EditorApp::BuildToolbarUI(UITKForm& f) {
         }
     });
     f.BeginBox("tb");
+
+    // Left: logo, main menus, project and scene.
     f.BeginBox("tb-side");
-    auto tool = [&](const char* label, Tool t, const char* tip) {
-        Button* b = f.Btn(label, [this, t] { tool_ = t; });
-        b->tooltip = tip;
-        f.OnSync([this, b, t] { b->EnableClass("tb-tool--on", tool_ == t); });
+    auto* logo = f.Add<VisualElement>();
+    logo->AddClass("tb-logo");
+    logo->generateVisualContent = [](Painter& p, const Rect& r) {
+        // A prism splitting a ray into a spectrum.
+        float cx = r.w * 0.5f, cy = r.h * 0.5f + 1;
+        Line(p, {cx - 15, cy + 3}, {cx - 3, cy - 0.5f}, {0.80f, 0.80f, 0.82f, 1}, 1.3f);
+        const Color spectrum[3] = {{0.95f, 0.36f, 0.32f, 1}, {0.98f, 0.82f, 0.30f, 1}, {0.36f, 0.62f, 1.0f, 1}};
+        for (int i = 0; i < 3; ++i) Line(p, {cx + 2, cy}, {cx + 14, cy + 1.0f + i * 2.6f}, spectrum[i], 1.4f);
+        Tri(p, {cx, cy - 9}, {cx + 8, cy + 6}, {cx - 8, cy + 6}, {0.86f, 0.86f, 0.90f, 1});
+        Tri(p, {cx, cy - 5.2f}, {cx + 4.9f, cy + 4}, {cx - 4.9f, cy + 4}, {0.098f, 0.098f, 0.098f, 1});
     };
-    tool("Hand", Tool::Hand, "Hand tool (Q)");
-    tool("Move", Tool::Move, "Move tool (W)");
-    tool("Rotate", Tool::Rotate, "Rotate tool (E)");
-    tool("Scale", Tool::Scale, "Scale tool (R)");
-    tool("Rect", Tool::Rect, "Rect tool (T)");
-    tool("Transform", Tool::Transform, "Move, rotate and scale (Y)");
-    // Custom tools from scripts ([EditorTool]); component tools appear when the selection has the component.
-    f.Rebuilding([this] {
-        std::string k;
-        for (auto& ct : customTools_) if (CustomToolAvailable(ct)) k += ct.type + "\n";
-        return k;
-    }, [this](UITKForm& b) {
-        b.Current()->SetStyle("flex-direction", "row");
-        for (auto& ct : customTools_) {
-            if (!CustomToolAvailable(ct)) continue;
-            std::string type = ct.type;
-            Button* btn = b.Btn(ct.name, [this, type] { SetCustomTool(type); });
-            btn->tooltip = ct.target.empty() ? ct.type : ct.type + " (" + ct.target + ")";
-            b.OnSync([this, btn, type] { btn->EnableClass("tb-tool--on", tool_ == Tool::Custom && customTool_ == type); });
-        }
+    VisualElement* menus = f.BeginBox("tb-menus");
+    menus->SetStyle("flex-direction", "row");
+    menus->SetStyle("height", "100%");
+    if (hasProject_) BuildMenuBarUI(f);
+    f.End();
+    Label* title = f.Text("", "tb-title");
+    f.OnSync([this, title, &e] {
+        std::string t = "Prism Editor";
+        if (hasProject_) t = Narrow(projectRoot_.filename().wstring()) + "  \xC2\xB7  " + e.GetScene().name + (e.SceneDirty() ? "*" : "");
+        if (title->Text() != t) title->SetText(t);
     });
-    f.Space(8);
-    Button* space = f.Btn("Global", [this] { localSpace_ = !localSpace_; });
-    space->tooltip = "Gizmo space (hold Ctrl while dragging to snap)";
-    f.OnSync([this, space] { space->SetText(localSpace_ ? "Local" : "Global"); });
     f.End();
 
-    // Play controls, centred.
-    f.BeginBox("tb-center");
+    // Centre: play controls.
+    VisualElement* center = f.BeginBox("tb-center");
+    f.ShowIf(center, [this] { return hasProject_; });
+    f.BeginBox("tb-group");
     auto playing = [&e] { return e.State() != PlayState::Edit; };
     auto paused = [&e] { return e.State() == PlayState::Paused; };
-    Color white{0.92f, 0.92f, 0.94f, 1};
-    Button* play = IconButton(f, [playing, white](Painter& p, const Rect& r) {
+    Button* play = IconButton(f, [playing](Painter& p, const Rect& r, Color c) {
         float cx = r.w * 0.5f, cy = r.h * 0.5f;
-        if (playing()) p.FillRect({cx - 6, cy - 6, 12, 12}, white);
-        else p.Triangles({{cx - 5, cy - 7}, {cx - 5, cy + 7}, {cx + 7, cy}}, {0, 1, 2}, white);
-    }, [this, playing] { if (playing()) ExitPlay(); else EnterPlay(); });
-    Button* pause = IconButton(f, [white](Painter& p, const Rect& r) {
+        if (playing()) p.FillRect({cx - 5, cy - 5, 10, 10}, c);
+        else p.Triangles({{cx - 4, cy - 6}, {cx - 4, cy + 6}, {cx + 6, cy}}, {0, 1, 2}, c);
+    }, [this, playing] { if (playing()) ExitPlay(); else EnterPlay(); }, "tb-play tb-play--first");
+    Button* pause = IconButton(f, [](Painter& p, const Rect& r, Color c) {
         float cx = r.w * 0.5f, cy = r.h * 0.5f;
-        p.FillRect({cx - 6, cy - 6, 4, 12}, white);
-        p.FillRect({cx + 2, cy - 6, 4, 12}, white);
-    }, [&e, paused] { e.SetPaused(!paused()); });
-    pause->tooltip = "Pause";
-    Button* step = IconButton(f, [white](Painter& p, const Rect& r) {
+        p.FillRect({cx - 5, cy - 5, 3.5f, 10}, c);
+        p.FillRect({cx + 1.5f, cy - 5, 3.5f, 10}, c);
+    }, [&e, paused] { e.SetPaused(!paused()); }, "tb-play");
+    pause->tooltip = "Pause (Ctrl+Shift+P)";
+    Button* step = IconButton(f, [](Painter& p, const Rect& r, Color c) {
         float cx = r.w * 0.5f, cy = r.h * 0.5f;
-        p.Triangles({{cx - 6, cy - 6}, {cx - 6, cy + 6}, {cx + 3, cy}}, {0, 1, 2}, white);
-        p.FillRect({cx + 4, cy - 6, 3, 12}, white);
+        p.Triangles({{cx - 5, cy - 5}, {cx - 5, cy + 5}, {cx + 2, cy}}, {0, 1, 2}, c);
+        p.FillRect({cx + 3, cy - 5, 2.5f, 10}, c);
     }, [&e, paused] {
         if (!paused()) e.SetPaused(true);
         e.RequestStep();
-    });
-    step->tooltip = "Step";
+    }, "tb-play tb-play--last");
+    step->tooltip = "Step (Ctrl+Alt+P)";
+    f.EnableIf(play, [this] { return !safeMode_; });
     f.EnableIf(pause, playing);
     f.EnableIf(step, playing);
     f.OnSync([play, pause, playing, paused] {
@@ -145,20 +195,182 @@ void EditorApp::BuildToolbarUI(UITKForm& f) {
         play->MarkDirtyRepaint();
     });
     f.End();
+    f.End();
 
-    // Status, right-aligned.
+    // Right: undo history, search, layout, more, then the window buttons.
     f.BeginBox("tb-side tb-side--right");
-    Label* status = f.Text("", "tb-status");
-    f.OnSync([this, status, &e] {
-        std::string right;
-        if (gui::GetTime() < statusUntil_) right = status_;
-        else if (!e.ScriptsOk()) right = "Script errors — fix them to enter Play Mode";
-        else right = std::format("{:.0f} FPS", fpsSmooth_);
-        status->SetText(right);
-        status->EnableClass("tb-status--error", !e.ScriptsOk());
+    VisualElement* tools = f.BeginBox("tb-group");
+    f.ShowIf(tools, [this] { return hasProject_; });
+    Button* history = IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        float cx = r.w * 0.5f, cy = r.h * 0.5f;
+        p.BeginPath();
+        p.ArcTo({cx, cy}, 6, -150, 170);
+        p.Stroke(c, 1.3f);
+        Tri(p, {cx - 9, cy - 6}, {cx - 3, cy - 5.5f}, {cx - 7, cy - 0.5f}, c);
+        Line(p, {cx, cy - 3.5f}, {cx, cy}, c);
+        Line(p, {cx, cy}, {cx + 2.5f, cy + 1.5f}, c);
+    }, nullptr);
+    history->tooltip = "Undo History";
+    history->clicked = [this, history] {
+        Rect wb = history->WorldBound();
+        OpenMenu([this] { DrawUndoHistoryMenu(); }, ToScreen(history, {wb.x, wb.Bottom() + 2}));
+    };
+    Button* search = IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        float cx = r.w * 0.5f - 1, cy = r.h * 0.5f - 1;
+        p.BeginPath();
+        p.ArcTo({cx, cy}, 4.5f, 0, 360);
+        p.Stroke(c, 1.4f);
+        Line(p, {cx + 3.3f, cy + 3.3f}, {cx + 7, cy + 7}, c, 1.8f);
+    }, [this] { OpenSearch(); });
+    search->tooltip = "Search (Ctrl+K)";
+    Button* layout = f.Btn("", nullptr, "tb-drop");
+    layout->tooltip = "Layout";
+    f.Push(layout);
+    f.Text("Layout")->pickingMode = PickingMode::Ignore;
+    DropArrow(f);
+    f.End();
+    layout->clicked = [this, layout] {
+        Rect wb = layout->WorldBound();
+        OpenMenu([this] { DrawLayoutMenu(false); }, ToScreen(layout, {wb.x, wb.Bottom() + 2}));
+    };
+    Button* more = IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        float cx = r.w * 0.5f, cy = r.h * 0.5f;
+        float rad[4] = {1.2f, 1.2f, 1.2f, 1.2f};
+        for (int i = -1; i <= 1; ++i) p.FillRect({cx - 1.2f, cy - 1.2f + i * 5.0f, 2.4f, 2.4f}, c, rad);
+    }, nullptr, "tb-more");
+    more->tooltip = "More";
+    more->clicked = [this, more] {
+        Rect wb = more->WorldBound();
+        OpenMenu([this] {
+            if (menu::MenuItem("Project Settings...")) showSettings_ = true;
+            if (menu::MenuItem("Preferences...")) showPrefs_ = true;
+            if (menu::MenuItem("Shortcuts...")) showShortcuts_ = true;
+            menu::Separator();
+            if (menu::MenuItem("Background Tasks")) showTasks_ = true;
+        }, ToScreen(more, {wb.x, wb.Bottom() + 2}));
+    };
+    f.End();
+
+    // Window buttons (the caption is ours: WM_NCCALCSIZE gives the whole window to the client area).
+    HWND hwnd = window_.Handle();
+    IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        float cx = std::floor(r.w * 0.5f), cy = std::floor(r.h * 0.5f) + 0.5f;
+        Line(p, {cx - 5, cy}, {cx + 5, cy}, c, 1.0f);
+    }, [hwnd] { PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0); }, "tb-cap")->tooltip = "Minimize";
+    Button* max = IconButton(f, [hwnd](Painter& p, const Rect& r, Color c) {
+        float cx = std::floor(r.w * 0.5f) + 0.5f, cy = std::floor(r.h * 0.5f) + 0.5f;
+        auto box = [&](float x, float y, float s) {
+            p.BeginPath();
+            p.MoveTo({x, y}); p.LineTo({x + s, y}); p.LineTo({x + s, y + s}); p.LineTo({x, y + s});
+            p.ClosePath();
+            p.Stroke(c, 1.0f);
+        };
+        if (IsZoomed(hwnd)) {
+            box(cx - 5, cy - 3, 8);
+            Line(p, {cx - 3, cy - 3}, {cx - 3, cy - 5}, c, 1.0f);
+            Line(p, {cx - 3, cy - 5}, {cx + 5, cy - 5}, c, 1.0f);
+            Line(p, {cx + 5, cy - 5}, {cx + 5, cy + 3}, c, 1.0f);
+            Line(p, {cx + 5, cy + 3}, {cx + 3, cy + 3}, c, 1.0f);
+        } else {
+            box(cx - 5, cy - 5, 10);
+        }
+    }, [hwnd] { PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0); }, "tb-cap");
+    f.OnSync([max, hwnd] {
+        bool z = IsZoomed(hwnd) != 0;
+        max->tooltip = z ? "Restore Down" : "Maximize";
+        max->MarkDirtyRepaint();
     });
+    IconButton(f, [](Painter& p, const Rect& r, Color c) {
+        float cx = std::floor(r.w * 0.5f) + 0.5f, cy = std::floor(r.h * 0.5f) + 0.5f;
+        Line(p, {cx - 5, cy - 5}, {cx + 5, cy + 5}, c, 1.1f);
+        Line(p, {cx + 5, cy - 5}, {cx - 5, cy + 5}, c, 1.1f);
+    }, [hwnd] { PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0); }, "tb-cap tb-cap--close")->tooltip = "Close";
     f.End();
     f.End();
+}
+
+// Undo History (main toolbar): the scene's undo steps, oldest first; choosing one undoes or redoes up to it.
+void EditorApp::DrawUndoHistoryMenu() {
+    const std::vector<std::string>& u = undo_.UndoLabels();
+    const std::vector<std::string>& r = undo_.RedoLabels();
+    bool editing = Engine::Get().State() == PlayState::Edit;
+    if (u.empty() && r.empty()) {
+        menu::MenuItem("Nothing to undo", nullptr, false, false);
+        return;
+    }
+    const int cur = (int)u.size(), total = (int)(u.size() + r.size());
+    auto label = [&](int i) -> std::string {
+        if (i == 0) return "Scene loaded";
+        return i <= cur ? u[(size_t)i - 1] : r[r.size() - (size_t)(i - cur)];
+    };
+    const int kShown = 40;
+    int first = std::max(0, total - kShown);
+    if (first > 0) menu::MenuItem(std::format("({} older steps)", first).c_str(), nullptr, false, false);
+    for (int i = first; i <= total; ++i) {
+        std::string text = std::format("{}##{}", label(i), i);
+        if (menu::MenuItem(text.c_str(), nullptr, i == cur, editing && i != cur)) {
+            for (int k = cur; k > i; --k) DoUndo();
+            for (int k = cur; k < i; ++k) DoRedo();
+        }
+    }
+}
+
+// WM_NCHITTEST in the title bar: its empty parts move the window like a native caption.
+int EditorApp::TitleBarHitTest(int x, int y) {
+    auto it = uitkWindows_.find("Title Bar");
+    if (it == uitkWindows_.end() || !it->second || !it->second->Host()) return HTCAPTION;
+    UIToolkitHost* host = it->second->Host();
+    Panel& p = host->Panel();
+    Vec2 o = host->Origin();
+    // Buttons (menus, play controls, window buttons) and open menus keep the mouse; everything else is caption.
+    for (VisualElement* e = p.Pick({(x - o.x) / p.scale, (y - o.y) / p.scale}); e; e = e->Parent())
+        if (dynamic_cast<Button*>(e) || e->HasClass("unity-menu-layer")) return HTCLIENT;
+    return HTCAPTION;
+}
+
+// The custom window frame: no system caption (the title bar is ours), native resize borders, snapping and the
+// system menu stay.
+bool EditorApp::FrameMessage(void* hwndPtr, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
+    HWND hwnd = (HWND)hwndPtr;
+    switch (msg) {
+        case WM_NCCALCSIZE: {
+            if (!wp) return false;
+            auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+            LONG top = params->rgrc[0].top;
+            DefWindowProcW(hwnd, msg, wp, lp);   // left, right and bottom borders
+            params->rgrc[0].top = top;
+            if (IsZoomed(hwnd)) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                params->rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            }
+            result = 0;
+            return true;
+        }
+        case WM_NCHITTEST: {
+            LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
+            if (hit != HTCLIENT) { result = hit; return true; }
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            if (!IsZoomed(hwnd)) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                int frame = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                if (pt.y < frame) {
+                    result = pt.x < frame * 2 ? HTTOPLEFT : pt.x >= rc.right - frame * 2 ? HTTOPRIGHT : HTTOP;
+                    return true;
+                }
+            }
+            result = pt.y < (LONG)kMenuBarHeight ? TitleBarHitTest(pt.x, pt.y) : HTCLIENT;
+            return true;
+        }
+        case WM_NCMOUSEMOVE:
+        case WM_NCMOUSELEAVE:
+            gui::AddMousePosEvent(-1e6f, -1e6f);   // over the caption: nothing in the window is hovered
+            return false;
+        default:
+            return false;
+    }
 }
 
 // ------------------------------------------------------------------ Safe Mode bar

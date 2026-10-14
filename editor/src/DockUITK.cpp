@@ -13,36 +13,38 @@ namespace prism::editor {
 using namespace uitk;
 
 namespace {
-const float kTabBarH = 24.0f, kSplitter = 4.0f;
+const float kTabBarH = 24.0f, kSplitter = 3.0f;
 const float kTitleH = 24.0f, kBorder = 4.0f, kMinW = 160.0f, kMinH = 90.0f;   // floating frames
+const gui::Col32 kWindowBg = gui::Rgba(56, 56, 56);   // #383838, Unity's window background
 
 const char* kDockUss = R"USS(
-.dock-root { background-color: #19191B; }
-.dock-bar { position: absolute; flex-direction: row; align-items: flex-end; background-color: #202023; overflow: hidden; }
+.dock-root { background-color: #191919; }
+.dock-bar { position: absolute; flex-direction: row; align-items: flex-end; background-color: #282828; overflow: hidden; }
 .dock-tab {
-    flex-direction: row; align-items: center; height: 22px; padding: 0 4px 0 10px; margin: 0 1px 0 0; flex-shrink: 1;
-    background-color: #29292D; border-radius: 4px 4px 0 0; min-width: 40px;
+    flex-direction: row; align-items: center; height: 23px; padding: 0 3px 0 10px; margin: 0 1px 0 0; flex-shrink: 1;
+    background-color: #353535; border-radius: 2px 2px 0 0; min-width: 50px; max-width: 180px;
 }
-.dock-tab:hover { background-color: #34343A; }
-.dock-tab--active { background-color: #2E2E33; border-top-width: 2px; border-color: #4C8BF5; }
-.dock-tab__title { padding: 0 4px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; color: #A8A8B0; }
-.dock-tab--active .dock-tab__title { color: #E8E8EE; }
-.dock-tab__close { width: 16px; height: 16px; border-radius: 3px; flex-shrink: 0; color: #8A8A94; }
-.dock-tab__close:hover { background-color: #4A4A52; color: #F0F0F2; }
+.dock-tab:hover { background-color: #303030; }
+.dock-tab--active, .dock-tab--active:hover { background-color: #3C3C3C; }
+.dock-tab__title { padding: 0 4px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; color: #A0A0A0; }
+.dock-tab--active .dock-tab__title { color: #D2D2D2; }
+.dock-tab__close { width: 16px; height: 16px; border-radius: 2px; flex-shrink: 0; color: #7A7A7A; opacity: 0; }
+.dock-tab:hover .dock-tab__close, .dock-tab--active .dock-tab__close { opacity: 1; }
+.dock-tab__close:hover { background-color: #555555; color: #EEEEEE; }
 .dock-splitter { position: absolute; }
-.dock-splitter:hover { background-color: #3B5E9C; }
+.dock-splitter:hover { background-color: #2C5D87; }
 .dock-splitter--h { cursor: resize-horizontal; }
 .dock-splitter--v { cursor: resize-vertical; }
-.dock-drop { position: absolute; background-color: rgba(76, 139, 245, 0.28); border-width: 2px; border-color: #4C8BF5; border-radius: 3px; }
-.dock-ghost { position: absolute; background-color: #3B5E9C; border-radius: 3px; padding: 2px 8px; color: #F0F0F2; }
-.float-frame { background-color: #202023; border-width: 1px; border-color: #3A3A40; }
-.float-frame--focused { border-color: #4C8BF5; }
+.dock-drop { position: absolute; background-color: rgba(76, 139, 245, 0.28); border-width: 2px; border-color: #3A79BB; border-radius: 3px; }
+.dock-ghost { position: absolute; background-color: #2C5D87; border-radius: 3px; padding: 2px 8px; color: #F0F0F2; }
+.float-frame { background-color: #282828; border-width: 1px; border-color: #191919; }
+.float-frame--focused { border-color: #3A79BB; }
 .float-title {
-    position: absolute; flex-direction: row; align-items: center; padding: 0 4px 0 10px; background-color: #26262A;
+    position: absolute; flex-direction: row; align-items: center; padding: 0 4px 0 10px; background-color: #3C3C3C;
 }
-.float-frame--focused .float-title { background-color: #2B3448; }
-.float-title__text { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #A8A8B0; }
-.float-frame--focused .float-title__text { color: #E8E8EE; }
+.float-frame--focused .float-title { background-color: #3C3C3C; }
+.float-title__text { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #A8A8A8; }
+.float-frame--focused .float-title__text { color: #E4E4E4; }
 .float-edge { position: absolute; }
 .float-edge--h { cursor: resize-horizontal; }
 .float-edge--v { cursor: resize-vertical; }
@@ -422,6 +424,7 @@ bool DockManager::Begin(const char* name, bool* open, int flags) {
         gui::SetNextWindowSize(s);
         info.lastSize = s;
         bool r = gui::Begin(name, flags | gui::WindowNoBringToFrontOnFocus);
+        gui::AddRectFilled(p, Vec2(p.x + s.x, p.y + s.y), kWindowBg);   // the window background under its panels
         // Docked windows stay right above the dock host (below floating windows and popups).
         if (gui::Window* host = gui::FindWindowByName("##DockHost")) {
             gui::BringWindowToDisplayBack(gui::GetCurrentWindow());
@@ -461,6 +464,7 @@ bool DockManager::Begin(const char* name, bool* open, int flags) {
     gui::SetNextWindowPos(cp);
     gui::SetNextWindowSize(cs);
     bool r = gui::Begin(name, flags);
+    gui::AddRectFilled(cp, Vec2(cp.x + cs.x, cp.y + cs.y), kWindowBg);
     gui::Window* content = gui::GetCurrentWindow();
     if (raise) gui::BringWindowToDisplayFront(content);
     if (frameWin && frameWin != content) gui::BringWindowToDisplayBehind(frameWin, content);

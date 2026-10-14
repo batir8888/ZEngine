@@ -18,7 +18,7 @@ std::shared_ptr<uitk::StyleSheet> UIToolkitHost::EditorSheet() {
         std::string css = ".unity-editor-panel { font-size: 16px; }\n";
         if (!font.empty()) css = ".unity-editor-panel { font-size: 16px; -unity-font: url('file:" + font + "'); }\n";
         css += ".unity-editor-panel .unity-base-field { min-height: 22px; }\n";
-        css += ".unity-editor-panel .unity-toggle__checkmark { color: #73B3FF; }\n";
+        css += ".unity-editor-panel .unity-toggle__checkmark { color: #D2D2D2; }\n";
         return uitk::StyleSheet::Parse(css, "builtin:editor.uss");
     }();
     return sheet;
@@ -119,8 +119,8 @@ void UIToolkitHost::DrawTooltipLayer(Renderer& renderer) {
         host = new UIToolkitHost(renderer, "Tooltips");   // leaked: lives for the editor's lifetime
         host->Root()->SetInlineStyle("background-color: rgba(0, 0, 0, 0); align-items: flex-start");
         label = host->Root()->AddNew<uitk::Label>();
-        label->SetInlineStyle("background-color: #2B2B30; border-width: 1px; border-color: #505058; border-radius: 3px; "
-                              "padding: 3px 7px; color: #E8E8EE; white-space: nowrap; align-self: flex-start; flex-grow: 0");
+        label->SetInlineStyle("background-color: #373737; border-width: 1px; border-color: #191919; border-radius: 3px; "
+                              "padding: 3px 7px; color: #E4E4E4; white-space: nowrap; align-self: flex-start; flex-grow: 0");
     }
     if (label->Text() != text) label->SetText(text);
     uitk::Rect r = label->Layout();

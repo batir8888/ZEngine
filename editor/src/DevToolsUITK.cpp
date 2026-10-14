@@ -18,17 +18,17 @@ using namespace uitk;
 namespace {
 const char* kDevToolsUss = R"USS(
 .pkg-split { flex-direction: row; flex-grow: 1; }
-.pkg-list { width: 300px; flex-shrink: 0; border-right-width: 1px; border-color: #1A1A1C; }
+.pkg-list { width: 300px; flex-shrink: 0; border-right-width: 1px; border-color: #232323; }
 .pkg-row { flex-direction: column; justify-content: center; padding: 0 6px; flex-grow: 1; }
 .pkg-row__top, .pkg-row__bottom { flex-direction: row; }
 .pkg-row__title { flex-grow: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pkg-row__name { flex-grow: 1; padding: 0; color: #8C8C96; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pkg-row__name { flex-grow: 1; padding: 0; color: #8C8C8C; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pkg-row__version { padding: 0; color: #AAAAB4; }
 .pkg-row__state { padding: 0; font-size: 13px; color: #6EC878; }
 .pkg-row__state--update { color: #6EAAF0; }
 .pkg-details { flex-grow: 1; }
 .pkg-title { font-size: 21px; -unity-font-style: bold; padding: 6px 4px 0 4px; }
-.pkg-changelog { height: 140px; flex-shrink: 0; margin: 4px; border-width: 1px; border-color: #1A1A1C; background-color: #1E1E21; }
+.pkg-changelog { height: 140px; flex-shrink: 0; margin: 4px; border-width: 1px; border-color: #232323; background-color: #282828; }
 .pkg-error { color: #FF7B76; padding: 1px 6px; }
 .test-tree { flex-grow: 1; }
 .test-row { flex-direction: row; align-items: center; flex-grow: 1; }
@@ -37,19 +37,19 @@ const char* kDevToolsUss = R"USS(
 .test-dot--Failed { background-color: #F05A54; }
 .test-dot--Skipped, .test-dot--Inconclusive { background-color: #E8C04A; }
 .test-dot--Running { background-color: #5AA0F0; }
-.test-detail { height: 190px; flex-shrink: 0; border-top-width: 1px; border-color: #1A1A1C; background-color: #1E1E21; }
+.test-detail { height: 190px; flex-shrink: 0; border-top-width: 1px; border-color: #232323; background-color: #282828; }
 .test-link { color: #8CC2FF; cursor: link; }
 .test-link:hover { color: #B5D8FF; }
 .mono { white-space: pre; padding: 0 4px; }
 .vcs-files { height: 40%; flex-shrink: 0; }
-.vcs-diff { flex-grow: 1; margin: 4px 0; border-width: 1px; border-color: #1A1A1C; background-color: #1E1E21; }
+.vcs-diff { flex-grow: 1; margin: 4px 0; border-width: 1px; border-color: #232323; background-color: #282828; }
 .diff-add { color: #73D980; }
 .diff-del { color: #F27373; }
 .diff-hunk { color: #80B3FF; }
 .vcs-message .unity-text-input { min-height: 54px; }
 .sc-key { width: 170px; flex-shrink: 0; margin: 0 4px; min-height: 18px; }
 .sc-key--conflict { color: #FF7366; }
-.sc-key--capturing { border-color: #4C8BF5; background-color: #22314B; }
+.sc-key--capturing { border-color: #3A79BB; background-color: #22314B; }
 )USS";
 
 void UseStyles(UITKForm& f) {
