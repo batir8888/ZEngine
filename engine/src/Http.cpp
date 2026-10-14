@@ -30,7 +30,21 @@ struct Request {
 };
 
 std::mutex g_mutex;
-std::unordered_map<int, std::shared_ptr<Request>> g_requests;
+// Requests never released (e.g. a script dropped its request) still own a joinable worker at process exit:
+// abort them and let the workers finish detached (each keeps its Request alive) instead of std::terminate.
+struct RequestTable : std::unordered_map<int, std::shared_ptr<Request>> {
+    ~RequestTable() {
+        for (auto& [id, r] : *this) {
+            r->aborted = true;
+            {
+                std::lock_guard lock(r->handleMutex);
+                if (r->handle) { WinHttpCloseHandle(r->handle); r->handle = nullptr; }
+            }
+            if (r->worker.joinable()) r->worker.detach();
+        }
+    }
+};
+RequestTable g_requests;
 int g_nextId = 1;
 
 HINTERNET Session() {

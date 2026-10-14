@@ -453,6 +453,8 @@ bool AudioSystem::EnsureStarted() {
 
 void AudioSystem::Shutdown() {
     if (!impl_) return;
+    // Stop the device first: its thread mixes through the voices and effect nodes freed below.
+    if (impl_->started) ma_engine_stop(&impl_->engine);
     for (auto& [id, v] : impl_->voices) impl_->FreeVoice(*v);
     impl_->voices.clear();
     impl_->FreeGroups();
