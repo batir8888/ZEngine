@@ -953,6 +953,8 @@ private:
 
     UndoStack undo_;
     std::unordered_set<std::string> inspectorOverrides_;   // prefab overrides of the inspected object
+    int inspectorOverridesFrame_ = -1000;                   // when they were last computed
+    ObjectId inspectorOverridesGo_ = 0;
     bool changedThisFrame_ = false;
     std::string changeLabel_;
     bool pendingCommit_ = false;
@@ -975,6 +977,7 @@ private:
     void LoadPreferences();
     void SavePreferences();
     FrameLimiter frameLimiter_;   // FPS lock (Preferences > Frame rate limit)
+    static constexpr double kBackgroundFps = 10;   // edit mode while another application has focus
     void LimitFrameRate();   // waits out the rest of the frame when an FPS cap is set (Preferences > Frame rate limit)
     void DrawPreferences();
     bool showAnimation_ = false, showAnimator_ = false, showProfiler_ = false, profilerPaused_ = false, showLighting_ = false;

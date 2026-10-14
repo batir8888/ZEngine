@@ -968,19 +968,43 @@ void TextElement::PaintContent(Painter& p) {
     const ComputedStyle& s = Style();
     Rect cr = ContentRect();
     float scale = GetPanel() ? GetPanel()->TextScale() : 1.0f;
-    std::string shown = text_;
-    TextLayout t = LayoutText(shown, s.font, s.fontSize, scale, cr.w, !s.noWrap, s.textAlign, cr.w, s.letterSpacing);
-    if (s.ellipsis && s.noWrap && t.width > cr.w + 0.5f && cr.w > 0) {
-        // Drop code points until "text…" fits.
-        std::string base = text_;
-        while (!base.empty()) {
-            size_t cut = base.size() - 1;
-            while (cut > 0 && ((unsigned char)base[cut] & 0xC0) == 0x80) --cut;
-            base.resize(cut);
-            t = LayoutText(base + "\xE2\x80\xA6", s.font, s.fontSize, scale, cr.w, false, s.textAlign, cr.w, s.letterSpacing);
-            if (t.width <= cr.w + 0.5f) break;
+    PaintLayout& c = paint_;
+    bool ellipsis = s.ellipsis && s.noWrap;
+    if (c.text != text_ || c.font != s.font || c.fontSize != s.fontSize || c.scale != scale || c.width != cr.w ||
+        c.letterSpacing != s.letterSpacing || c.align != (int)s.textAlign || c.wrap != !s.noWrap || c.ellipsis != ellipsis ||
+        (c.layout.atlas && c.layout.atlas->glyphs.size() != c.glyphs)) {
+        TextLayout t = LayoutText(text_, s.font, s.fontSize, scale, cr.w, !s.noWrap, s.textAlign, cr.w, s.letterSpacing);
+        if (ellipsis && t.width > cr.w + 0.5f && cr.w > 0) {
+            // Longest prefix for which "text…" fits (binary search over code point boundaries).
+            std::vector<size_t> cuts;   // byte offsets of code point starts, after the first code point
+            for (size_t i = 1; i < text_.size(); ++i)
+                if (((unsigned char)text_[i] & 0xC0) != 0x80) cuts.push_back(i);
+            auto fit = [&](size_t len) {
+                return LayoutText(text_.substr(0, len) + "\xE2\x80\xA6", s.font, s.fontSize, scale, cr.w, false, s.textAlign, cr.w, s.letterSpacing);
+            };
+            size_t lo = 0, hi = cuts.size();   // candidates: cuts[0..hi), then the empty prefix
+            TextLayout best = fit(0);
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                TextLayout m = fit(cuts[mid]);
+                if (m.width <= cr.w + 0.5f) { best = std::move(m); lo = mid + 1; }
+                else hi = mid;
+            }
+            t = std::move(best);
         }
+        c.text = text_;
+        c.font = s.font;
+        c.fontSize = s.fontSize;
+        c.scale = scale;
+        c.width = cr.w;
+        c.letterSpacing = s.letterSpacing;
+        c.align = (int)s.textAlign;
+        c.wrap = !s.noWrap;
+        c.ellipsis = ellipsis;
+        c.layout = std::move(t);
+        c.glyphs = c.layout.atlas ? c.layout.atlas->glyphs.size() : 0;
     }
+    const TextLayout& t = c.layout;
     int row = (int)s.textAlign / 3;
     float y = cr.y;
     if (row == 1) y += std::floor((cr.h - t.height) * 0.5f);

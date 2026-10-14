@@ -184,12 +184,56 @@ private:
         return (hidden_ && hidden_->count(go->id) != 0) || ((cullingMask_ >> (go->layer & 31)) & 1) == 0 || lodHidden_.count(go->id) != 0;
     }
     void FlushLines(const ViewParams& view);
-    void RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
+    void RenderShadowMap(const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
     // Depth-only pass of the shadow casters into `dsv`; casters outside the sphere (when given) are skipped.
-    void RenderShadowDepth(Scene& scene, const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius);
+    void RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius);
     bool EnsureLocalShadowMap();
     // Uploads bone matrices of a skinned renderer; returns false when the mesh cannot be skinned.
-    bool UploadBones(Scene& scene, class SkinnedMeshRenderer& smr, const Mesh& mesh);
+    // Renderable objects of the view being drawn: gathered once per RenderScene (renderer, mesh, material, world
+    // bounds, skinning palette) and shared by the shadow passes and the main pass.
+    struct DrawRec {
+        GameObject* go = nullptr;
+        class MeshRenderer* mr = nullptr;
+        class SkinnedMeshRenderer* sm = nullptr;
+        class Terrain* terrain = nullptr;
+        std::shared_ptr<Mesh> mesh;
+        GpuMesh* gpu = nullptr;
+        std::shared_ptr<class Material> mat;     // null: default material
+        AABB bounds;                             // world space (invalid: unknown, never culled)
+        Color tint{1, 1, 1, 1};
+        bool castShadows = false;                // shadow caster (an opaque material)
+        bool receiveShadows = true;
+        std::vector<Mat4> skin;                  // skinned: bone palette (bind pose * bone world)
+    };
+    std::vector<DrawRec> frameDraws_;
+
+    // Sprite / tilemap / particle vertices (world space, linear colour) and texture batches of the 2D pass.
+    struct SpriteVert { float x, y, z, u, v, r, g, b, a; };
+    struct SpriteBatch { Texture* tex; bool point; size_t count; };
+    // Rectangle tilemaps keep their quads between frames in 16x16-cell chunks (rebuilt when the tilemap, its
+    // transform or the tile assets change; chunks with animated tiles every frame); chunks outside the view are
+    // skipped.
+    struct TileChunk {
+        AABB bounds;
+        std::vector<int64_t> cells;
+        std::vector<SpriteVert> verts;
+        std::vector<SpriteBatch> batches;
+        bool animated = false;
+    };
+    struct TilemapCache {
+        const void* map = nullptr;
+        uint64_t revision = 0, tiles = 0, assets = 0, lastFrame = 0;
+        float key[24] = {};            // transform, colours, anchor, cell size / gap, filter
+        std::vector<std::shared_ptr<Texture>> textures;
+        std::vector<TileChunk> chunks;
+    };
+    std::unordered_map<ObjectId, TilemapCache> tilemapCache_;
+    uint64_t renderFrame_ = 0;
+    void AppendTilemap(class TilemapRenderer& tr, class Tilemap& map, class Grid& grid, float now, const Vec4* frustum,
+                       std::vector<SpriteVert>& verts, std::vector<SpriteBatch>& batches);
+    void GatherDraws(Scene& scene);
+    // Uploads the bone palette of a skinned record; false when it cannot be skinned.
+    bool UploadBones(const DrawRec& rec);
 
     const std::unordered_set<ObjectId>* hidden_ = nullptr;   // ViewParams::hidden of the frame being drawn
     int cullingMask_ = -1;

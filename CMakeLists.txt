@@ -9,8 +9,12 @@ get_property(PRISM_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(NOT PRISM_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
-# Release: whole-program optimization (/GL + /LTCG) across the engine, editor and player.
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+# Whole-program optimization (/GL + /LTCG) for shipping builds. Off by default: every executable linking the engine
+# (editor, player, each test) then runs the whole code generation at link time, which multiplies build times.
+option(PRISM_LTO "Link-time optimization in Release builds" OFF)
+if(PRISM_LTO)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
