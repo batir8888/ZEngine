@@ -55,6 +55,11 @@ Json Material::ToJson() const {
     j["emission"] = Json::array({emission.r, emission.g, emission.b, emission.a});
     j["specular"] = specular;
     j["shininess"] = shininess;
+    j["metallic"] = metallic;
+    j["roughness"] = roughness;
+    j["metallicRoughnessMap"] = metallicRoughnessMap;
+    j["occlusionMap"] = occlusionMap;
+    j["occlusionStrength"] = occlusionStrength;
     j["tiling"] = Json::array({tiling.x, tiling.y});
     j["doubleSided"] = doubleSided;
     static const char* kBlend[] = {"Opaque", "Cutout", "Transparent"};
@@ -81,6 +86,14 @@ std::shared_ptr<Material> Material::FromJson(const Json& j, const std::string& n
     m->normalScale = j.value("normalScale", 1.0f);
     m->specular = j.value("specular", m->specular);
     m->shininess = j.value("shininess", m->shininess);
+    m->metallic = std::clamp(j.value("metallic", 0.0f), 0.0f, 1.0f);
+    // Materials saved before physically based shading only have a Blinn-Phong exponent: alpha = sqrt(2 / (n + 2)),
+    // perceptual roughness = sqrt(alpha).
+    if (j.contains("roughness")) m->roughness = std::clamp(j.value("roughness", 0.5f), 0.0f, 1.0f);
+    else m->roughness = std::clamp(std::sqrt(std::sqrt(2.0f / (std::max(m->shininess, 0.0f) + 2.0f))), 0.0f, 1.0f);
+    m->metallicRoughnessMap = j.value("metallicRoughnessMap", std::string());
+    m->occlusionMap = j.value("occlusionMap", std::string());
+    m->occlusionStrength = std::clamp(j.value("occlusionStrength", 1.0f), 0.0f, 1.0f);
     if (j.contains("tiling") && j["tiling"].is_array() && j["tiling"].size() >= 2)
         m->tiling = {j["tiling"][0].get<float>(), j["tiling"][1].get<float>()};
     m->doubleSided = j.value("doubleSided", false);

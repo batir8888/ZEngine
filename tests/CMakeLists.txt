@@ -81,3 +81,7 @@ add_test(NAME tilemap COMMAND prism_tilemap_smoke WORKING_DIRECTORY ${CMAKE_BINA
 add_executable(prism_uitk_smoke smoke_uitk.cpp)
 target_link_libraries(prism_uitk_smoke PRIVATE prism_core)
 add_test(NAME uitoolkit COMMAND prism_uitk_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+add_executable(prism_lighting_smoke smoke_lighting.cpp)
+target_link_libraries(prism_lighting_smoke PRIVATE prism_core)
+add_test(NAME lighting COMMAND prism_lighting_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

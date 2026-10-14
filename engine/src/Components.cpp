@@ -176,6 +176,8 @@ void Light::Describe(IArchive& ar) {
     ar.Float(P("range"), range);
     ar.Float(PRange("spotAngle", 1, 179), spotAngle);
     ar.Bool(P("shadows"), shadows);
+    ar.Float(PRange("shadowStrength", 0, 1), shadowStrength);
+    ar.Float(PRange("shadowBias", 0, 4), shadowBias);
 }
 
 void MeshRenderer::Describe(IArchive& ar) {

@@ -131,6 +131,7 @@ namespace PrismEngine
         public Texture2D? mainTexture;
         public Color emission = Color.black;
         public float specular = 0.25f, shininess = 32f;
+        public float metallic, roughness = 0.5f;
         public bool doubleSided;
         public Material() { }
         public Material(string shaderName) { shader = shaderName; }

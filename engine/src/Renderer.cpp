@@ -29,6 +29,8 @@ cbuffer MaterialCB : register(b2) {
     float4 tiling;          // xy
     float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff
     float4 misc3;           // x: has normal map, y: normal scale
+    float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
+    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map
 };
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
@@ -115,10 +117,16 @@ float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     float fog = FogFactor(length(cameraPos.xyz - i.wpos));
     if (misc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
 
-    float3 diffuse, spec;
-    PrismLights(N, V, i.wpos, misc.x, misc.y, diffuse, spec);
-    float3 amb = PrismAmbient(N);
-    float3 lit = albedo * (amb + diffuse) + spec + em;
+    float metallic = misc4.x, roughness = misc4.y, ao = 1.0;
+    float2 muv = i.uv * tiling.xy;
+    if (misc5.x > 0.5) {
+        float3 mr = metalRoughTex.Sample(samLinear, muv).rgb;   // glTF layout: G roughness, B metallic
+        roughness *= mr.g;
+        metallic *= mr.b;
+    }
+    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.Sample(samLinear, muv).r, misc4.z);
+    if (dm == 4) metallic = 0.0;
+    float3 lit = PrismPBR(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos) + em;
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
 }
 
@@ -338,6 +346,9 @@ struct FrameCB {
     float skyParams[4];
     float debugParams[4];
     float timeParams[4];
+    float lightShadow[8][4];
+    float shadowParams[4];
+    float localShadowVP[16][16];
 };
 struct ObjectCB {
     float world[16];
@@ -352,6 +363,8 @@ struct MaterialCB {
     float tiling[4];
     float misc2[4];
     float misc3[4];
+    float misc4[4];
+    float misc5[4];
 };
 struct BoneCBData {
     float bones[256][16];
@@ -939,6 +952,8 @@ void Renderer::Shutdown() {
     computeBuffers_.clear();
     if (g_current == this) g_current = nullptr;
     shadowSrv_.Reset(); shadowDsv_.Reset(); shadowTex_.Reset();
+    localShadowSrv_.Reset(); localShadowTex_.Reset();
+    for (auto& d : localShadowDsv_) d.Reset();
     samLinear_.Reset(); samShadow_.Reset();
     bsOpaque_.Reset(); bsAlpha_.Reset();
     dsDefault_.Reset(); dsLines_.Reset(); dsOff_.Reset();
@@ -1244,6 +1259,10 @@ void Renderer::MemoryItems(std::vector<MemoryItem>& out) {
     post(dofB_, "Depth of field B");
     if (shadowTex_) out.push_back({"Render Target", "Shadow map (" + std::to_string(kShadowSize) + "x" + std::to_string(kShadowSize) + ")", "shadow", 0,
                                    (uint64_t)kShadowSize * kShadowSize * 4});
+    if (localShadowTex_)
+        out.push_back({"Render Target", "Spot/point shadow maps (" + std::to_string(kLocalShadowSize) + "x" + std::to_string(kLocalShadowSize) + " x " +
+                                            std::to_string(kLocalShadowSlices) + ")", "localshadow", 0,
+                       (uint64_t)kLocalShadowSize * kLocalShadowSize * 4 * kLocalShadowSlices});
     out.push_back({"Buffers", "Dynamic vertex buffers (lines, particles, UI)", "buffers", 0,
                    (uint64_t)(lineVbCapacity_ * sizeof(LineVertex) + particleVbCapacity_ * 36 + uiVbCapacity_ * sizeof(UIVertex))});
 }
@@ -1588,20 +1607,50 @@ bool Renderer::RecordEvent(FrameEvent ev) {
 void Renderer::Marker(const wchar_t* name) { if (annotation_) annotation_->BeginEvent(name); }
 void Renderer::EndMarker() { if (annotation_) annotation_->EndEvent(); }
 
+bool Renderer::EnsureLocalShadowMap() {
+    if (localShadowTex_) return true;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = kLocalShadowSize;
+    td.MipLevels = 1;
+    td.ArraySize = kLocalShadowSlices;
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.SampleDesc.Count = 1;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&td, nullptr, &localShadowTex_))) return false;
+    for (int i = 0; i < kLocalShadowSlices; ++i) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+        dv.Format = DXGI_FORMAT_D32_FLOAT;
+        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        dv.Texture2DArray.FirstArraySlice = (UINT)i;
+        dv.Texture2DArray.ArraySize = 1;
+        if (FAILED(device_->CreateDepthStencilView(localShadowTex_.Get(), &dv, &localShadowDsv_[i]))) { localShadowTex_.Reset(); return false; }
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sv.Texture2DArray.MipLevels = 1;
+    sv.Texture2DArray.ArraySize = kLocalShadowSlices;
+    if (FAILED(device_->CreateShaderResourceView(localShadowTex_.Get(), &sv, &localShadowSrv_))) { localShadowTex_.Reset(); return false; }
+    return true;
+}
+
 void Renderer::RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outVP) {
     Vec3 up = std::fabs(lightDir.y) > 0.98f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
     Vec3 eye = center - lightDir * (radius * 2.0f);
     Mat4 view = Mat4::LookAtLH(eye, center, up);
     Mat4 proj = Mat4::OrthoLH(radius * 2.0f, radius * 2.0f, 0.1f, radius * 4.0f);
     outVP = view * proj;
+    RenderShadowDepth(scene, outVP, shadowDsv_.Get(), kShadowSize, nullptr, 0.0f);
+}
 
+void Renderer::RenderShadowDepth(Scene& scene, const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius) {
     FrameCB f{};
-    CopyMat(f.viewProj, outVP);
+    CopyMat(f.viewProj, viewProj);
     UpdateCB(cbFrame_.Get(), &f, sizeof(f));
 
-    context_->OMSetRenderTargets(0, nullptr, shadowDsv_.Get());
-    context_->ClearDepthStencilView(shadowDsv_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-    D3D11_VIEWPORT vp{0, 0, (float)kShadowSize, (float)kShadowSize, 0, 1};
+    context_->OMSetRenderTargets(0, nullptr, dsv);
+    context_->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    D3D11_VIEWPORT vp{0, 0, (float)size, (float)size, 0, 1};
     context_->RSSetViewports(1, &vp);
     context_->RSSetState(rsShadow_.Get());
     context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
@@ -1626,6 +1675,15 @@ void Renderer::RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& c
         if (sm && (!sm->enabled || !sm->castShadows)) continue;
         if (tr && !tr->enabled) continue;
         if (!mr && !sm && !tr) continue;
+        if (cullCenter) {
+            // Casters farther from the light than its range cannot shadow anything it lights.
+            AABB b;
+            if (GetObjectBounds(*go, b) && b.IsValid()) {
+                const Vec3& c = *cullCenter;
+                Vec3 q{std::clamp(c.x, b.min.x, b.max.x), std::clamp(c.y, b.min.y, b.max.y), std::clamp(c.z, b.min.z, b.max.z)};
+                if (Length(q - c) > cullRadius) continue;
+            }
+        }
         std::shared_ptr<Mesh> mesh = tr ? tr->GetMesh() : db.LoadMesh(mr ? mr->mesh : sm->mesh);
         if (!mesh) continue;
         GpuMesh* g = EnsureMesh(*mesh);
@@ -1790,7 +1848,16 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     const float bf[4] = {0, 0, 0, 0};
 
     // ---- gather lights ---------------------------------------------------
-    struct L { Vec3 pos, dir; Color color; float range, cosHalf; int type; bool shadows; };
+    struct L {
+        Vec3 pos, dir;
+        Color color;
+        float range, cosHalf;
+        int type;
+        bool shadows;
+        float strength = 1.0f, bias = 1.0f, spotHalf = 0.0f;   // spotHalf: radians
+        int slice = -1;                                       // first slice of the local shadow map (-1: no shadow)
+        float texelPerDist = 0.0f;                            // world size of one shadow texel per unit of distance
+    };
     std::vector<L> lights;
     for (GameObject* go : scene.Objects()) {
         auto* l = go->GetComponent<Light>();
@@ -1803,6 +1870,9 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         e.range = l->range;
         e.cosHalf = std::cos(l->spotAngle * 0.5f * kDeg2Rad);
         e.shadows = l->shadows;
+        e.strength = l->shadowStrength;
+        e.bias = l->shadowBias;
+        e.spotHalf = std::clamp(l->spotAngle * 0.5f, 0.5f, 85.0f) * kDeg2Rad;
         lights.push_back(e);
     }
     std::stable_sort(lights.begin(), lights.end(), [](const L& a, const L& b) {
@@ -1823,6 +1893,32 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         if (GetObjectBounds(*go, b)) sceneBounds.Encapsulate(b);
     }
 
+    // Camera frustum planes (row-vector convention: clip = p * viewProj, depth 0..1).
+    Mat4 viewProj = vp.view * vp.proj;
+    Vec4 planes[6];
+    {
+        const Mat4& m = viewProj;
+        auto col = [&](int j) { return Vec4{m.m[0][j], m.m[1][j], m.m[2][j], m.m[3][j]}; };
+        auto add = [](const Vec4& a, const Vec4& b) { return Vec4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; };
+        auto sub = [](const Vec4& a, const Vec4& b) { return Vec4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; };
+        Vec4 c0 = col(0), c1 = col(1), c2 = col(2), c3 = col(3);
+        planes[0] = add(c3, c0); planes[1] = sub(c3, c0); planes[2] = add(c3, c1); planes[3] = sub(c3, c1); planes[4] = c2; planes[5] = sub(c3, c2);
+    }
+    auto inFrustum = [&](const AABB& b) {
+        for (const Vec4& p : planes) {
+            Vec3 v{p.x >= 0 ? b.max.x : b.min.x, p.y >= 0 ? b.max.y : b.min.y, p.z >= 0 ? b.max.z : b.min.z};
+            if (p.x * v.x + p.y * v.y + p.z * v.z + p.w < 0) return false;
+        }
+        return true;
+    };
+    auto sphereInFrustum = [&](const Vec3& c, float r) {
+        for (const Vec4& p : planes) {
+            float len = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+            if (len > 1e-8f && (p.x * c.x + p.y * c.y + p.z * c.z + p.w) / len < -r) return false;
+        }
+        return true;
+    };
+
     bool doShadow = vp.shadows && !lights.empty() && lights[0].type == 0 && lights[0].shadows && sceneBounds.IsValid();
     Mat4 lightVP;
     if (doShadow) {
@@ -1832,6 +1928,60 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         Marker(L"Shadows");
         RenderShadowMap(scene, Normalize(lights[0].dir), sceneBounds.Center(), r, lightVP);
         EndMarker();
+    }
+
+    // ---- spot and point light shadows -----------------------------------------------------------------------
+    // The lights nearest to the camera get slices of the local shadow map while slices last (spot 1, point 6).
+    Mat4 localVP[kLocalShadowSlices];
+    int sliceCount = 0;
+    if (vp.shadows && sceneBounds.IsValid()) {
+        std::vector<int> candidates;
+        for (size_t i = 0; i < lights.size(); ++i) {
+            const L& l = lights[i];
+            if (l.type == 0 || !l.shadows || l.strength <= 0.0f || l.range <= 0.0f || !sphereInFrustum(l.pos, l.range)) continue;
+            candidates.push_back((int)i);
+        }
+        std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+            return Length(lights[(size_t)a].pos - vp.cameraPos) < Length(lights[(size_t)b].pos - vp.cameraPos);
+        });
+        for (int i : candidates) {
+            L& l = lights[(size_t)i];
+            int need = l.type == 1 ? 6 : 1;
+            if (sliceCount + need > kLocalShadowSlices) continue;
+            l.slice = sliceCount;
+            sliceCount += need;
+        }
+        if (sliceCount > 0 && EnsureLocalShadowMap()) {
+            ID3D11ShaderResourceView* noLocal = nullptr;
+            context_->PSSetShaderResources(18, 1, &noLocal);
+            Marker(L"Local shadows");
+            for (L& l : lights) {
+                if (l.slice < 0) continue;
+                const float kMargin = 1.02f;   // the faces overlap a little so that filtering stays inside them
+                if (l.type == 1) {
+                    static const Vec3 dirs[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+                    static const Vec3 ups[6] = {{0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}};
+                    Mat4 proj = Mat4::PerspectiveFovLH(2.0f * std::atan(kMargin), 1.0f, 0.05f, l.range);
+                    l.texelPerDist = 2.0f * kMargin / kLocalShadowSize;
+                    for (int face = 0; face < 6; ++face) {
+                        localVP[l.slice + face] = Mat4::LookAtLH(l.pos, l.pos + dirs[face], ups[face]) * proj;
+                        RenderShadowDepth(scene, localVP[l.slice + face], localShadowDsv_[l.slice + face].Get(), kLocalShadowSize, &l.pos, l.range);
+                    }
+                } else {
+                    Vec3 dir = Normalize(l.dir);
+                    Vec3 up = std::fabs(dir.y) > 0.98f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
+                    float tanHalf = std::tan(l.spotHalf) * kMargin;
+                    Mat4 proj = Mat4::PerspectiveFovLH(2.0f * std::atan(tanHalf), 1.0f, 0.05f, l.range);
+                    l.texelPerDist = 2.0f * tanHalf / kLocalShadowSize;
+                    localVP[l.slice] = Mat4::LookAtLH(l.pos, l.pos + dir, up) * proj;
+                    RenderShadowDepth(scene, localVP[l.slice], localShadowDsv_[l.slice].Get(), kLocalShadowSize, &l.pos, l.range);
+                }
+            }
+            EndMarker();
+        } else {
+            sliceCount = 0;
+            for (L& l : lights) l.slice = -1;
+        }
     }
 
     // ---- main pass ----------------------------------------------------------
@@ -1850,7 +2000,6 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
 
     FrameCB f{};
-    Mat4 viewProj = vp.view * vp.proj;
     CopyMat(f.viewProj, viewProj);
     CopyMat(f.invViewProj, viewProj.Inverse());
     CopyMat(f.lightViewProj, lightVP);
@@ -1874,6 +2023,18 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     f.params[0] = (float)lights.size();
     f.params[1] = doShadow ? 1.0f : 0.0f;
     f.params[2] = 1.0f / kShadowSize;
+    for (int i = 0; i < 8; ++i) f.lightShadow[i][0] = -1.0f;
+    if (doShadow) f.lightShadow[0][1] = std::clamp(lights[0].strength, 0.0f, 1.0f);   // strength of the directional shadow
+    for (size_t i = 0; i < lights.size(); ++i) {
+        const L& l = lights[i];
+        if (l.slice < 0) continue;
+        f.lightShadow[i][0] = (float)l.slice;
+        f.lightShadow[i][1] = std::clamp(l.strength, 0.0f, 1.0f);
+        f.lightShadow[i][2] = l.texelPerDist * l.bias;
+        f.lightShadow[i][3] = l.type == 1 ? 6.0f : 1.0f;
+    }
+    f.shadowParams[0] = 1.0f / kLocalShadowSize;
+    for (int s = 0; s < sliceCount; ++s) CopyMat(f.localShadowVP[s], localVP[s]);
     CopyColor(f.fogColor, scene.settings.fogColor);
     f.fogParams[0] = (float)scene.settings.fogMode;
     f.fogParams[1] = scene.settings.fogDensity;
@@ -1891,6 +2052,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     }
     f.skyParams[0] = skySrv ? 1.0f : 0.0f;
     f.skyParams[1] = scene.settings.skyExposure;
+    f.skyParams[2] = scene.settings.ambientIntensity;   // scales the environment reflections of the Standard material
     int drawMode = vp.wireframe ? (int)DrawMode::Wireframe : (int)vp.drawMode;
     f.debugParams[0] = (float)drawMode;
     {
@@ -1908,7 +2070,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     ID3D11SamplerState* sams[] = {samLinear_.Get(), samShadow_.Get()};
     context_->PSSetSamplers(0, 2, sams);
 
-    // Sky.
+    // Sky. The panorama stays bound for the reflections of the mesh passes.
+    context_->PSSetShaderResources(3, 1, &skySrv);
     if (vp.useSkybox && RecordEvent({"Sky", "Skybox", "fullscreen triangle", "", skySrv ? "Sky (panorama)" : "Sky (gradient)", "Opaque", "Off", "No cull", 1, 3})) {
         context_->IASetInputLayout(nullptr);
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1918,8 +2081,6 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->OMSetDepthStencilState(dsOff_.Get(), 0);
         context_->PSSetShaderResources(3, 1, &skySrv);
         context_->Draw(3, 0);
-        ID3D11ShaderResourceView* noSky = nullptr;
-        context_->PSSetShaderResources(3, 1, &noSky);
     }
 
     // Mesh passes: opaque + cutout first, then transparent objects back to front.
@@ -1927,6 +2088,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
     ID3D11ShaderResourceView* shadowSrv = doShadow ? shadowSrv_.Get() : nullptr;
     context_->PSSetShaderResources(1, 1, &shadowSrv);
+    ID3D11ShaderResourceView* localShadowSrv = sliceCount > 0 ? localShadowSrv_.Get() : nullptr;
+    context_->PSSetShaderResources(18, 1, &localShadowSrv);
     {
         ID3D11Buffer* boneCb = cbBones_.Get();
         context_->VSSetConstantBuffers(4, 1, &boneCb);
@@ -1942,28 +2105,12 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         float dist;
         float fade = 1.0f;
         bool fadeInvert = false;
+        bool noReceive = false;   // the renderer does not receive shadows
         MeshRenderer* renderer = nullptr;
         std::shared_ptr<ShaderAsset> shader;   // custom shader (null: built-in Standard/Unlit)
     };
     std::vector<Item> opaque, transparent;
     auto defaultMat = db.LoadMaterial("builtin:Default");
-    // Camera frustum planes (row-vector convention: clip = p * viewProj, depth 0..1).
-    Vec4 planes[6];
-    {
-        const Mat4& m = viewProj;
-        auto col = [&](int j) { return Vec4{m.m[0][j], m.m[1][j], m.m[2][j], m.m[3][j]}; };
-        auto add = [](const Vec4& a, const Vec4& b) { return Vec4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; };
-        auto sub = [](const Vec4& a, const Vec4& b) { return Vec4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; };
-        Vec4 c0 = col(0), c1 = col(1), c2 = col(2), c3 = col(3);
-        planes[0] = add(c3, c0); planes[1] = sub(c3, c0); planes[2] = add(c3, c1); planes[3] = sub(c3, c1); planes[4] = c2; planes[5] = sub(c3, c2);
-    }
-    auto inFrustum = [&](const AABB& b) {
-        for (const Vec4& p : planes) {
-            Vec3 v{p.x >= 0 ? b.max.x : b.min.x, p.y >= 0 ? b.max.y : b.min.y, p.z >= 0 ? b.max.z : b.min.z};
-            if (p.x * v.x + p.y * v.y + p.z * v.z + p.w < 0) return false;
-        }
-        return true;
-    };
     std::vector<std::shared_ptr<Mesh>> keepAlive;   // meshes stay referenced while the frame is drawn
     for (GameObject* go : scene.Objects()) {
         if (!go->ActiveInHierarchy() || IsHidden(go)) continue;
@@ -1975,11 +2122,13 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             matRef = mr->material;
             it.tint = mr->tint;
             it.renderer = mr;
+            it.noReceive = !mr->receiveShadows;
         } else if (auto* sm = go->GetComponent<SkinnedMeshRenderer>(); sm && sm->enabled) {
             meshRef = sm->mesh;
             matRef = sm->material;
             it.tint = sm->tint;
             it.skinned = sm;
+            it.noReceive = !sm->receiveShadows;
         } else if (auto* tr = go->GetComponent<Terrain>(); tr && tr->enabled) {
             matRef = tr->material;
             it.tint = {1, 1, 1, 1};
@@ -2038,6 +2187,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         CopyColor(o.tint, it.tint);
         o.lodFade[0] = it.fade;
         o.lodFade[1] = it.fadeInvert ? 1.0f : 0.0f;
+        o.lodFade[2] = it.noReceive ? 1.0f : 0.0f;
         UpdateCB(cbObject_.Get(), &o, sizeof(o));
         if (it.shader && !forcedRs && drawMode != (int)DrawMode::Wireframe && drawMode != (int)DrawMode::Overdraw && DrawCustom(it.shader, mat, it.renderer)) {
             UINT stride = sizeof(Vertex), offset = 0;
@@ -2082,6 +2232,17 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         m.tiling[1] = mat.tiling.y;
         m.misc2[0] = (float)mat.blendMode;
         m.misc2[1] = mat.cutoff;
+        m.misc4[0] = std::clamp(mat.metallic, 0.0f, 1.0f);
+        m.misc4[1] = std::clamp(mat.roughness, 0.0f, 1.0f);
+        m.misc4[2] = std::clamp(mat.occlusionStrength, 0.0f, 1.0f);
+        ID3D11ShaderResourceView* pbrSrvs[2] = {whiteSrv_.Get(), whiteSrv_.Get()};
+        if (!mat.metallicRoughnessMap.empty())
+            if (auto t = db.LoadTexture(mat.metallicRoughnessMap))
+                if (GpuTexture* gt = EnsureTexture(*t)) { pbrSrvs[0] = gt->srvLinear.Get(); m.misc5[0] = 1.0f; }
+        if (!mat.occlusionMap.empty())
+            if (auto t = db.LoadTexture(mat.occlusionMap))
+                if (GpuTexture* gt = EnsureTexture(*t)) { pbrSrvs[1] = gt->srvLinear.Get(); m.misc5[1] = 1.0f; }
+        context_->PSSetShaderResources(16, 2, pbrSrvs);
         ID3D11ShaderResourceView* nrmSrv = nullptr;
         if (!mat.normalMap.empty()) {
             if (auto nt = db.LoadTexture(mat.normalMap)) {
@@ -2385,6 +2546,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     // Unbind shadow SRV so it can be written next frame.
     ID3D11ShaderResourceView* nullSrv[4] = {nullptr, nullptr, nullptr, nullptr};
     context_->PSSetShaderResources(0, 4, nullSrv);
+    ID3D11ShaderResourceView* nullHigh[3] = {nullptr, nullptr, nullptr};   // metallic/roughness, occlusion, local shadows
+    context_->PSSetShaderResources(16, 3, nullHigh);
 
     if (linesDepth_.size() + linesOverlay_.size() > 0 &&
         !RecordEvent({"Lines", "Gizmos and debug lines", "line list", "", "Line", "Alpha blend", "Test / off", "No cull", 0,

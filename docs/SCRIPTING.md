@@ -222,7 +222,7 @@ HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
 #pragma multi_compile _ GLOW_ON
-#include "Prism.hlsl"            // PrismObjectToClip, PrismLit, PrismApplyFog, _Time, tint, ...
+#include "Prism.hlsl"            // PrismObjectToClip, PrismLit, PrismPBR, PrismApplyFog, _Time, tint, ...
 struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 V2F vert(PrismAttributes v) { V2F o; o.pos = PrismObjectToClip(v.positionOS); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }
 float4 frag(V2F i) : SV_Target {
@@ -234,6 +234,11 @@ float4 frag(V2F i) : SV_Target {
 }
 ENDHLSL
 ```
+
+Освещение в `Prism.hlsl`: `PrismPBR(albedo, metallic, roughness, ao, specularScale, N, wpos)` — физически основанная модель
+(как у материала Standard, с тенями направленного, spot и point света, отражениями неба и туманом отдельно через
+`PrismApplyFog`); `PrismLit(albedo, N, wpos, specular, shininess)` — прежняя сигнатура, `shininess` пересчитывается в
+шероховатость; `PrismLights` остаётся моделью Блинна–Фонга (диффузная и зеркальная части раздельно) для старых шейдеров.
 
 Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
 `meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
@@ -659,7 +664,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction` |
 | `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke` |
 | `Camera` | `main, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, backgroundColor, depth` |
-| `Light` | `type, color, intensity, range, spotAngle, shadows` |
+| `Light` | `type, color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias` |
 | `MeshRenderer` | `color (tint), castShadows, receiveShadows, mesh, material` (ссылки на ассеты строкой) |
 | `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, AddForce, AddTorque` |
 | `BoxCollider / SphereCollider / CapsuleCollider / MeshCollider` | `isTrigger, friction, bounciness, size/radius/height, sharedMesh, convex` |

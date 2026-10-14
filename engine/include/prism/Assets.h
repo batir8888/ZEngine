@@ -76,14 +76,19 @@ public:
 class Material {
 public:
     std::string name;
-    std::string shader = "Standard";  // "Standard" (Blinn-Phong lit) or "Unlit"
+    std::string shader = "Standard";  // "Standard" (physically based, metallic/roughness) or "Unlit"
     Color color{1, 1, 1, 1};
     std::string albedoMap;            // texture asset reference, empty = none
     std::string normalMap;            // tangent-space normal map (+Y up), empty = none
     float normalScale = 1.0f;
     Color emission{0, 0, 0, 1};
-    float specular = 0.25f;
-    float shininess = 32.0f;
+    float specular = 0.25f;           // dielectric reflectance scale: F0 = 0.16 * specular (0.25 -> 4%)
+    float shininess = 32.0f;          // legacy Blinn-Phong exponent; roughness is derived from it for old materials
+    float metallic = 0.0f;
+    float roughness = 0.5f;           // perceptual roughness (0 mirror .. 1 diffuse)
+    std::string metallicRoughnessMap; // glTF layout: G = roughness, B = metallic (linear), empty = none
+    std::string occlusionMap;         // R = ambient occlusion (linear), empty = none
+    float occlusionStrength = 1.0f;
     Vec2 tiling{1, 1};
     bool doubleSided = false;
     int blendMode = 0;                // 0 opaque, 1 cutout (alpha test), 2 transparent (alpha blend)

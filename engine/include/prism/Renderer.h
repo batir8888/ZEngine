@@ -145,6 +145,8 @@ public:
     int BackbufferHeight() const { return bbHeight_; }
 
 private:
+    // Spot and point light shadows: one depth slice per spot light, six per point light, allocated on first use.
+    static constexpr int kLocalShadowSize = 1024, kLocalShadowSlices = 16;
     struct GpuMesh;
     struct GpuTexture;
     struct LineVertex { Vec3 pos; Color color; };
@@ -169,6 +171,9 @@ private:
     }
     void FlushLines(const ViewParams& view);
     void RenderShadowMap(Scene& scene, const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
+    // Depth-only pass of the shadow casters into `dsv`; casters outside the sphere (when given) are skipped.
+    void RenderShadowDepth(Scene& scene, const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius);
+    bool EnsureLocalShadowMap();
     // Uploads bone matrices of a skinned renderer; returns false when the mesh cannot be skinned.
     bool UploadBones(Scene& scene, class SkinnedMeshRenderer& smr, const Mesh& mesh);
 
@@ -195,6 +200,9 @@ private:
     ComPtr<ID3D11Texture2D> shadowTex_;
     ComPtr<ID3D11DepthStencilView> shadowDsv_;
     ComPtr<ID3D11ShaderResourceView> shadowSrv_;
+    ComPtr<ID3D11Texture2D> localShadowTex_;
+    ComPtr<ID3D11DepthStencilView> localShadowDsv_[kLocalShadowSlices];
+    ComPtr<ID3D11ShaderResourceView> localShadowSrv_;
     ComPtr<ID3D11ShaderResourceView> whiteSrv_, blackSrv_, graySrv_, bumpSrv_;
     // Custom shaders (.shader assets): compiled variants by shader + file stamp + keywords.
     struct CustomProgram;

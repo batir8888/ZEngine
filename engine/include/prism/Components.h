@@ -126,6 +126,8 @@ public:
     float range = 10.0f;
     float spotAngle = 40.0f;
     bool shadows = true;
+    float shadowStrength = 1.0f;   // 0 = no darkening .. 1 = fully dark
+    float shadowBias = 1.0f;       // normal-offset scale of point and spot shadows (texels of the shadow map)
 };
 
 class MeshRenderer final : public Component {

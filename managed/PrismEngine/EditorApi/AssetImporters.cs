@@ -320,6 +320,8 @@ namespace PrismEditor.AssetImporters
                             ["emission"] = new JsonArray(mat.emission.r, mat.emission.g, mat.emission.b, mat.emission.a),
                             ["specular"] = mat.specular,
                             ["shininess"] = mat.shininess,
+                            ["metallic"] = mat.metallic,
+                            ["roughness"] = mat.roughness,
                             ["doubleSided"] = mat.doubleSided,
                         };
                         File.WriteAllText(Path.Combine(ctx.outDir, file), j.ToJsonString());
