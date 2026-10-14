@@ -2,6 +2,7 @@
 // multi-selection synced with the editor, rename in place, drag & drop (reparent, prefabs, materials), context
 // menus, Scene-view visibility / picking toggles and the prefab stage bar.
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "UIToolkitHost.h"
 #include "ImTk.h"
 #include "prism/Prefab.h"
@@ -9,6 +10,8 @@
 namespace prism::editor {
 
 namespace {
+// Children of a Hierarchy row.
+enum { kRowIcon, kRowName, kRowEye, kRowPick };
 using namespace uitk;
 
 const char* kHierarchyUss = R"USS(
@@ -24,6 +27,7 @@ const char* kHierarchyUss = R"USS(
 .hier-row--inactive.hier-row--prefab .hier-name { color: #5C7C9C; }
 .hier-row--drop { background-color: rgba(76, 139, 245, 0.35); border-radius: 3px; }
 .hier-toggle { width: 18px; height: 16px; flex-shrink: 0; opacity: 0; }
+.hier-icon { width: 16px; height: 16px; flex-shrink: 0; margin-right: 3px; }
 .hier-toggle--visible { opacity: 1; }
 .hier-rename { position: absolute; }
 )USS";
@@ -132,6 +136,8 @@ void EditorApp::DrawUITKHierarchy() {
         tree->makeItem = [this] {
             auto row = std::make_unique<VisualElement>();
             row->AddClass("hier-row");
+            auto* icon = row->AddNew<VisualElement>();
+            icon->AddClass("hier-icon");
             row->AddNew<Label>()->AddClass("hier-name");
             auto* eye = row->AddNew<VisualElement>();
             eye->AddClass("hier-toggle");
@@ -140,6 +146,10 @@ void EditorApp::DrawUITKHierarchy() {
             pick->AddClass("hier-toggle");
             pick->name = "pick";
             VisualElement* rowRaw = row.get();
+            icon->generateVisualContent = [rowRaw](Painter& p, const Rect& r) {
+                GameObject* go = Engine::Get().GetScene().Find(rowRaw->userJson.value("id", 0u));
+                if (go) icons::Draw(p, r, icons::ForGameObject(*go), {0.77f, 0.77f, 0.77f, go->ActiveInHierarchy() ? 1.0f : 0.45f});
+            };
             eye->generateVisualContent = [this, eye, rowRaw](Painter& p, const Rect& r) {
                 ObjectId id = rowRaw->userJson.value("id", 0u);
                 bool hidden = IsSceneHidden(id);
@@ -183,13 +193,14 @@ void EditorApp::DrawUITKHierarchy() {
             GameObject* go = Engine::Get().GetScene().Find((ObjectId)id);
             row->userJson["id"] = (ObjectId)id;
             if (!go) return;
-            static_cast<Label*>(row->ChildAt(0))->SetText(go->name);
+            static_cast<Label*>(row->ChildAt(kRowName))->SetText(go->name);
+            row->ChildAt(kRowIcon)->MarkDirtyRepaint();
             row->EnableClass("hier-row--inactive", !go->ActiveInHierarchy());
             row->EnableClass("hier-row--prefab", PrefabSystem::IsInstance(*go));
             bool hovered = g_h.hoveredRow == row->Handle();
-            row->ChildAt(1)->EnableClass("hier-toggle--visible", hovered || IsSceneHidden(go->id));
-            row->ChildAt(2)->EnableClass("hier-toggle--visible", hovered || scenePickLocked_.count(go->id) != 0);
-            row->ChildAt(1)->MarkDirtyRepaint();
+            row->ChildAt(kRowEye)->EnableClass("hier-toggle--visible", hovered || IsSceneHidden(go->id));
+            row->ChildAt(kRowPick)->EnableClass("hier-toggle--visible", hovered || scenePickLocked_.count(go->id) != 0);
+            row->ChildAt(kRowEye)->MarkDirtyRepaint();
         };
         tree->onSelectionChanged = [this](const std::vector<uint64_t>& ids) {
             // The most recently added id becomes the primary selection.
@@ -287,7 +298,7 @@ void EditorApp::DrawUITKHierarchy() {
         tree->Visit([&](VisualElement* v) { if (v->HasClass("hier-row") && v->userJson.value("id", 0u) == renamingObject_ && !v->Style().displayNone) rowEl = v; });
         GameObject* go = scene.Find(renamingObject_);
         if (rowEl && go) {
-            Rect wb = rowEl->ChildAt(0)->WorldBound();
+            Rect wb = rowEl->ChildAt(kRowName)->WorldBound();
             auto field = std::make_unique<TextField>();
             field->AddClass("hier-rename");
             char b[128];

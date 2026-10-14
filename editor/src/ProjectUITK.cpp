@@ -2,6 +2,7 @@
 // asset tiles with thumbnails (textures, material colours, type glyphs, version-control badges), selection,
 // double-click to open, rename in place, drag & drop (assets out, moves into folders), context menus.
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "UIToolkitHost.h"
 #include "prism/Vcs.h"
 
@@ -67,16 +68,10 @@ Color ToColor(gui::Col32 c) {
             ((c >> 24) & 0xFF) / 255.0f};
 }
 
-void DrawFolderShape(Painter& p, const Rect& r, Color c) {
-    float rad[4] = {3, 3, 3, 3}, tab[4] = {2, 2, 0, 0};
-    p.FillRect({r.x, r.y + r.h * 0.18f, r.w, r.h * 0.82f}, c, rad);
-    p.FillRect({r.x, r.y, r.w * 0.45f, r.h * 0.3f}, c, tab);
-}
 }  // namespace
 
-// Colour and glyph per asset type (Panels.cpp).
+// Colour per asset type (Panels.cpp).
 gui::Col32 ProjectAssetColor(AssetType t);
-const char* ProjectAssetGlyph(AssetType t);
 
 void EditorApp::DrawUITKProject() {
     auto& db = AssetDatabase::Get();
@@ -135,7 +130,7 @@ void EditorApp::DrawUITKProject() {
             row->AddClass("proj-folder");
             auto* icon = row->AddNew<VisualElement>();
             icon->AddClass("proj-folder-icon");
-            icon->generateVisualContent = [](Painter& p, const Rect& r) { DrawFolderShape(p, r, ToColor(gui::Rgba(222, 178, 80, 255))); };
+            icon->generateVisualContent = [](Painter& p, const Rect& r) { icons::Draw(p, r, icons::Id::Folder, ToColor(ProjectAssetColor(AssetType::Folder))); };
             row->AddNew<Label>()->AddClass("proj-folder-name");
             VisualElement* raw = row.get();
             row->RegisterCallback(EventType::DragUpdated, [raw](Event&) {
@@ -283,23 +278,12 @@ void EditorApp::DrawUITKProject() {
                 Color matColor{0, 0, 0, 0};
                 if (type == AssetType::Material)
                     if (auto m = db.LoadMaterial(r->guid.ToString())) matColor = {std::clamp(m->color.r, 0.0f, 1.0f), std::clamp(m->color.g, 0.0f, 1.0f), std::clamp(m->color.b, 0.0f, 1.0f), 1};
-                std::string glyph = ProjectAssetGlyph(type);
-                icon->generateVisualContent = [folder, type, col, matColor, glyph](Painter& p, const Rect& r0) {
-                    float s = std::min(r0.w, r0.h);
+                // The type's icon (a material shows its colour as a sphere).
+                icon->generateVisualContent = [folder, type, col, matColor](Painter& p, const Rect& r0) {
+                    float s = std::min(r0.w, r0.h) * (folder ? 1.0f : 0.86f);
                     Rect r{(r0.w - s) * 0.5f, (r0.h - s) * 0.5f, s, s};
-                    if (folder) { DrawFolderShape(p, r, col); return; }
-                    if (type == AssetType::Material) {
-                        float a = s * 0.42f, b = s * 0.34f, ra[4] = {a, a, a, a}, rb[4] = {b, b, b, b};
-                        p.FillRect({r.x + s * 0.5f - a, r.y + s * 0.5f - a, a * 2, a * 2}, col, ra);
-                        p.FillRect({r.x + s * 0.5f - b, r.y + s * 0.5f - b, b * 2, b * 2}, matColor, rb);
-                        return;
-                    }
-                    float rad[4] = {6, 6, 6, 6}, w[4] = {2, 2, 2, 2};
-                    Color cs[4] = {col, col, col, col};
-                    p.FillRect(r, {0.157f, 0.165f, 0.188f, 1}, rad);
-                    p.Border(r, w, cs, rad);
-                    TextLayout t = LayoutText(glyph, "", std::max(11.0f, s * 0.22f), 1.0f, 0, false, TextAnchor::UpperLeft, 0);
-                    p.Text(t, {r.x + (s - t.width) * 0.5f, r.y + (s - t.height) * 0.5f}, col);
+                    icons::Id id = icons::ForAsset(type, folder);
+                    icons::Draw(p, r, id, id == icons::Id::Material ? matColor : col);
                 };
             }
             // Version-control badge.

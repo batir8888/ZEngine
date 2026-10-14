@@ -3,6 +3,7 @@
 #include <format>
 
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "UIToolkitHost.h"
 #include "CanvasUITK.h"
 #include "prism/Engine.h"
@@ -37,20 +38,9 @@ void UseStyles(UITKForm& f) {
     f.Root()->AddStyleSheet(sheet);
 }
 
-void Line(Painter& p, Vec2 a, Vec2 b, Color c, float w = 1.3f) {
-    p.BeginPath();
-    p.MoveTo(a);
-    p.LineTo(b);
-    p.Stroke(c, w);
-}
+using icons::Line;
 
-void Tri(Painter& p, Vec2 a, Vec2 b, Vec2 c, Color col) {
-    p.BeginPath();
-    p.MoveTo(a);
-    p.LineTo(b);
-    p.LineTo(c);
-    p.Fill(col);
-}
+using icons::Tri;
 
 // An arrow from `a` to `b` with a filled head.
 void ArrowLine(Painter& p, Vec2 a, Vec2 b, Color c) {

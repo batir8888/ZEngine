@@ -4,6 +4,7 @@
 // each component's Describe() schema and bound two-way to the component; immediate-mode parts (script fields, custom
 // editors, LOD / navmesh / terrain tools, static flags) build toolkit elements through ImTk (ui::).
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "UIToolkitHost.h"
 #include "UITKForm.h"
 #include "ImTk.h"
@@ -32,6 +33,8 @@ const char* kInspectorUss = R"USS(
 .prism-inspector .unity-composite-field__field > .unity-base-field__label { width: auto; min-width: 12px; }
 .prism-selection-note { color: #FFD166; padding: 2px 6px; }
 .prism-go-header { flex-direction: row; align-items: center; padding: 4px 4px 2px 4px; }
+.prism-go-header__icon { width: 22px; height: 22px; flex-shrink: 0; margin-right: 4px; }
+.prism-component__icon { width: 16px; height: 16px; flex-shrink: 0; margin: 0 3px 0 1px; }
 .prism-go-header__active { margin: 0 2px 0 0; }
 .prism-go-header__name { flex-grow: 1; margin: 0 4px 0 0; }
 .prism-go-header__static { width: 96px; }
@@ -48,7 +51,7 @@ const char* kInspectorUss = R"USS(
 .prism-component__enabled { margin: 0 2px 0 0; min-height: 16px; }
 .prism-component__enabled .unity-toggle__input { flex-grow: 0; }
 .prism-component__title { flex-grow: 1; -unity-font-style: bold; padding: 0 0 0 3px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.prism-component__menu { min-height: 18px; padding: 0 6px; margin: 0; background-color: rgba(0, 0, 0, 0); border-width: 0; }
+.prism-component__menu { min-height: 18px; width: 16px; padding: 0; margin: 0; background-color: rgba(0, 0, 0, 0); border-width: 0; }
 .prism-component__menu:hover { background-color: #555555; }
 .prism-component__body { padding: 3px 2px 6px 14px; }
 .prism-field--overridden > .unity-base-field__label { color: #73B3FF; -unity-font-style: bold; }
@@ -165,6 +168,11 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
     // Header: active, name, static flags, tag, layer.
     auto* header = scroll->AddNew<VisualElement>();
     header->AddClass("prism-go-header");
+    auto* goIcon = header->AddNew<VisualElement>();
+    goIcon->AddClass("prism-go-header__icon");
+    goIcon->generateVisualContent = [findGo](Painter& p, const Rect& r) {
+        if (GameObject* g = findGo()) icons::Draw(p, r, icons::ForGameObject(*g));
+    };
     auto* active = header->AddNew<Toggle>();
     active->AddClass("prism-go-header__active");
     active->bindingPath = "active";
@@ -245,6 +253,9 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
         arrow->generateVisualContent = [this, foldKey, arrow](Painter& p, const Rect& r) {
             Arrow(p, r, !uitkFolds_.contains(foldKey) || uitkFolds_[foldKey], arrow->Style().color);
         };
+        auto* icon = hdr->AddNew<VisualElement>();
+        icon->AddClass("prism-component__icon");
+        icon->generateVisualContent = [kind = icons::ForComponent(c.TypeName())](Painter& p, const Rect& r) { icons::Draw(p, r, kind); };
         if (c.CanDisable()) {
             auto* en = hdr->AddNew<Toggle>();
             en->AddClass("prism-component__enabled");
@@ -258,8 +269,12 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
         }
         hdr->AddNew<Label>(title)->AddClass("prism-component__title");
         if (&c != go.transform) {
-            auto* menu = hdr->AddNew<Button>("...", [this, compId] { uitkComponentMenu_ = compId; });
+            auto* menu = hdr->AddNew<Button>("", [this, compId] { uitkComponentMenu_ = compId; });
             menu->AddClass("prism-component__menu");
+            menu->generateVisualContent = [menu](Painter& p, const Rect& r) {   // a vertical "more" mark, like Unity's
+                float rad[4] = {1.1f, 1.1f, 1.1f, 1.1f};
+                for (int i = -1; i <= 1; ++i) p.FillRect({r.w * 0.5f - 1.1f, r.h * 0.5f - 1.1f + i * 4.5f, 2.2f, 2.2f}, menu->Style().color, rad);
+            };
             menu->tooltip = "Component menu";
         }
         hdr->RegisterCallback(EventType::PointerDown, [this, foldKey, body, arrow](Event& e) {

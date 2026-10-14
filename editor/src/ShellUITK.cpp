@@ -6,6 +6,7 @@
 #include <format>
 
 #include "EditorApp.h"
+#include "EditorIcons.h"
 #include "EditorUtil.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
@@ -90,20 +91,9 @@ Button* IconButton(UITKForm& f, std::function<void(Painter&, const Rect&, Color)
     return b;
 }
 
-void Line(Painter& p, Vec2 a, Vec2 b, Color c, float w = 1.2f) {
-    p.BeginPath();
-    p.MoveTo(a);
-    p.LineTo(b);
-    p.Stroke(c, w);
-}
+using icons::Line;
 
-void Tri(Painter& p, Vec2 a, Vec2 b, Vec2 c, Color col) {
-    p.BeginPath();
-    p.MoveTo(a);
-    p.LineTo(b);
-    p.LineTo(c);
-    p.Fill(col);
-}
+using icons::Tri;
 
 // A small down arrow after a dropdown's text.
 void DropArrow(UITKForm& f) {
@@ -202,13 +192,7 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
     VisualElement* tools = f.BeginBox("tb-group");
     f.ShowIf(tools, [this] { return hasProject_; });
     Button* history = IconButton(f, [](Painter& p, const Rect& r, Color c) {
-        float cx = r.w * 0.5f, cy = r.h * 0.5f;
-        p.BeginPath();
-        p.ArcTo({cx, cy}, 6, -150, 170);
-        p.Stroke(c, 1.3f);
-        Tri(p, {cx - 9, cy - 6}, {cx - 3, cy - 5.5f}, {cx - 7, cy - 0.5f}, c);
-        Line(p, {cx, cy - 3.5f}, {cx, cy}, c);
-        Line(p, {cx, cy}, {cx + 2.5f, cy + 1.5f}, c);
+        icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, icons::Id::History, c);
     }, nullptr);
     history->tooltip = "Undo History";
     history->clicked = [this, history] {
@@ -216,11 +200,7 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
         OpenMenu([this] { DrawUndoHistoryMenu(); }, ToScreen(history, {wb.x, wb.Bottom() + 2}));
     };
     Button* search = IconButton(f, [](Painter& p, const Rect& r, Color c) {
-        float cx = r.w * 0.5f - 1, cy = r.h * 0.5f - 1;
-        p.BeginPath();
-        p.ArcTo({cx, cy}, 4.5f, 0, 360);
-        p.Stroke(c, 1.4f);
-        Line(p, {cx + 3.3f, cy + 3.3f}, {cx + 7, cy + 7}, c, 1.8f);
+        icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, icons::Id::Search, c);
     }, [this] { OpenSearch(); });
     search->tooltip = "Search (Ctrl+K)";
     Button* layout = f.Btn("", nullptr, "tb-drop");
