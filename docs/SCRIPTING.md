@@ -671,6 +671,58 @@ public class Hero : MonoBehaviour
 }
 ```
 
+## UI Toolkit (`PrismEngine.UIElements`)
+
+Интерфейс описывается разметкой `.uxml` и стилями `.uss` (как в Unity UI Toolkit) и показывается компонентом
+**UIDocument** (Source Asset — `.uxml`, Style Sheet — дополнительный `.uss`, Sorting Order, масштаб под экран).
+Вёрстка — flexbox, стили — CSS-подобные селекторы (`Button`, `.class`, `#name`, `:hover`, `:active`, `:focus`,
+`:checked`, `:disabled`), переменные `--name`/`var()` и переходы `transition`.
+
+```xml
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:Style src="Menu.uss" />
+    <ui:VisualElement class="menu">
+        <ui:Label name="title" text="Main menu" />
+        <ui:Button name="play" text="Play" />
+        <ui:TextField name="player" label="Player" />
+    </ui:VisualElement>
+</ui:UXML>
+```
+
+```csharp
+using PrismEngine.UIElements;
+
+public class Menu : MonoBehaviour
+{
+    public UIDocument document;          // или GetComponent<UIDocument>()
+    public VisualTreeAsset rowTemplate;  // .uxml можно назначить в Inspector
+
+    void Start()
+    {
+        VisualElement root = document.rootVisualElement;
+        root.Q<Button>("play").clicked += () => Debug.Log("Play");
+        root.Q<TextField>("player").RegisterValueChangedCallback(e => Debug.Log(e.newValue));
+        root.RegisterCallback<KeyDownEvent>(e => { if (e.keyCode == KeyCode.Escape) e.StopPropagation(); });
+
+        var box = new VisualElement();
+        box.AddToClassList("card");
+        box.style.width = 200;
+        box.style.backgroundColor = Color.gray;
+        root.Add(box);
+
+        var items = new List<string> { "a", "b", "c" };
+        var list = new ListView(items, 20, () => new Label(), (e, i) => ((Label)e).text = items[i]);
+        list.selectionChanged += sel => Debug.Log(string.Join(",", sel));
+        root.Add(list);
+        root.schedule.Execute(() => box.ToggleInClassList("blink")).Every(500);
+    }
+}
+```
+
+События вызываются синхронно: `StopPropagation()` и `PreventDefault()` действуют, обработчики с
+`TrickleDown.TrickleDown` получают событие на пути вниз. Доступны `PointerDown/Up/Move/Enter/Leave`, `Click`,
+`Wheel`, `KeyDown/KeyUp`, `FocusIn/Out`, `ChangeEvent<T>`, `GeometryChanged`, `AttachToPanel`.
+
 ## Интерфейс (UI)
 
 Элементы — обычные объекты с `RectTransform` под `Canvas`. Меню **GameObject → UI** создаёт Canvas, Panel, Text,
