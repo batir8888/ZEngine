@@ -53,6 +53,8 @@ std::shared_ptr<FontLibrary::FontData> FontLibrary::Load(const std::string& ref)
     fs::path file;
     if (key == "builtin:Default") {
         file = defaultPath_;
+    } else if (key.starts_with("file:")) {   // absolute font file (editor UI fonts)
+        file = fs::u8path(key.substr(5));
     } else if (!key.starts_with("builtin:")) {
         std::string rel = AssetDatabase::Get().PathFromRef(key);
         if (!rel.empty()) file = AssetDatabase::Get().AbsolutePath(rel);

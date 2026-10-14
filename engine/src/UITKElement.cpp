@@ -978,6 +978,7 @@ void TextElement::PaintContent(Painter& p) {
     if (row == 1) y += std::floor((cr.h - t.height) * 0.5f);
     if (row == 2) y += cr.h - t.height;
     p.Text(t, {cr.x, y}, s.color);
+    if (s.fontStyle & 1) p.Text(t, {cr.x + 0.6f / scale, y}, s.color);   // faux bold: no bold face in the atlas
 }
 
 // ------------------------------------------------------------------ panel
@@ -994,6 +995,7 @@ Panel::Panel(bool editorPanel) : editor_(editorPanel) {
     overlay_->SetPseudo(kRoot, true);
     overlay_->AddClass("unity-panel");
     overlay_->AddClass("unity-panel-overlay");
+    overlay_->AddClass(editorPanel ? "unity-editor-panel" : "unity-runtime-panel");
     root_->SetPanel(this);
     overlay_->SetPanel(this);
     SetSize(size_.x, size_.y);
@@ -1205,6 +1207,19 @@ void Panel::Paint(DrawList& out) {
     repaint_ = false;
 }
 
+void Panel::PaintRoot(DrawList& out) {
+    out.Clear();
+    Painter p(out);
+    root_->Paint(p);
+    repaint_ = false;
+}
+
+void Panel::PaintOverlay(DrawList& out) {
+    out.Clear();
+    Painter p(out);
+    overlay_->Paint(p);
+}
+
 VisualElement* Panel::PickIn(VisualElement* e, Vec2 p) {
     const ComputedStyle& s = e->style_;
     if (s.displayNone) return nullptr;
@@ -1233,7 +1248,8 @@ bool Bubbles(EventType t) {
 bool IsInput(EventType t) {
     switch (t) {
         case EventType::PointerDown: case EventType::PointerUp: case EventType::Click: case EventType::Wheel: case EventType::KeyDown:
-        case EventType::KeyUp: case EventType::TextInput: case EventType::ContextClick: case EventType::Submit: return true;
+        case EventType::KeyUp: case EventType::TextInput: case EventType::ContextClick: case EventType::Submit:
+        case EventType::DragUpdated: case EventType::DragPerform: return true;
         default: return false;
     }
 }

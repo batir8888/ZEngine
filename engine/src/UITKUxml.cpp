@@ -44,7 +44,7 @@ std::string ResolveAssetPath(const std::string& base, const std::string& urlIn) 
     size_t q = url.find_first_of("?#");
     if (q != std::string::npos) url.resize(q);
     if (url.rfind("project://database/", 0) == 0) url = url.substr(19);
-    if (url.rfind("builtin:", 0) == 0 || url.rfind("resource:", 0) == 0) return url;
+    if (url.rfind("builtin:", 0) == 0 || url.rfind("resource:", 0) == 0 || url.rfind("file:", 0) == 0) return url;
     if (!url.empty() && url[0] == '/') url = url.substr(1);
     if (url.rfind("Assets/", 0) == 0 || url.rfind("Packages/", 0) == 0 || base.empty()) return url;
     std::string dir = base;

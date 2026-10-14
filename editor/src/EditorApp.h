@@ -24,6 +24,7 @@
 #include "prism/ShaderGraph.h"
 #include "prism/Renderer.h"
 #include "prism/Tilemap.h"
+#include "UIToolkitHost.h"
 
 namespace prism::editor {
 
@@ -454,6 +455,29 @@ private:
     void TimelinePreviewAt(double time, bool rebuild);
     void StopTimelinePreview();
     void DrawTimelineWindow();
+
+    // UI Toolkit windows (UIToolkitWindows.cpp)
+    bool showUitkSamples_ = false;
+    std::unique_ptr<UIToolkitHost> uitkSamples_;
+    void DrawUIToolkitSamples();
+
+    // Inspector on UI Toolkit (InspectorUITK.cpp); the IMGUI inspector stays available as a fallback.
+    bool uitkInspectorEnabled_ = true;
+    std::unique_ptr<UIToolkitHost> uitkInspector_;
+    std::string uitkInspectorSig_;
+    std::unordered_map<std::string, bool> uitkFolds_;
+    ObjectId uitkComponentMenu_ = 0, uitkComponentMenuOpen_ = 0;
+    bool uitkAddComponent_ = false;
+    std::string InspectorSignature(GameObject& go);
+    void BuildUITKInspector(GameObject& go);
+    void DrawUITKInspector(GameObject& go);
+    static AssetType AssetTypeForPicker(const std::string& t);
+    bool LayerMaskPicker(const char* id, int& mask);
+    void DrawComponentMenuItems(GameObject& go, Component& c, bool& remove);
+    bool HasComponentExtras(Component& c);
+    void DrawComponentExtras(GameObject& go, Component& c);
+    void PingAsset(const std::string& path);
+    void PingObject(ObjectId id);
 
     // Tilemaps (TilePaletteWindow.cpp)
     bool showTilePalette_ = false;

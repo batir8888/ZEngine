@@ -1033,6 +1033,107 @@ void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
     }
 }
 
+// Component-specific tools under the generic fields (LOD, navmesh baking, terrain brushes, particle playback...).
+bool EditorApp::HasComponentExtras(Component& c) {
+    return dynamic_cast<LODGroup*>(&c) || dynamic_cast<NavMeshSurface*>(&c) || dynamic_cast<Tilemap*>(&c) || dynamic_cast<Terrain*>(&c) ||
+           dynamic_cast<ParticleSystem*>(&c);
+}
+
+void EditorApp::DrawComponentExtras(GameObject& go, Component& c) {
+    if (auto* lg = dynamic_cast<LODGroup*>(&c)) DrawLODGroupInspector(go, *lg);
+    if (auto* ns = dynamic_cast<NavMeshSurface*>(&c)) DrawNavSurfaceInspector(*ns);
+    if (auto* tmc = dynamic_cast<Tilemap*>(&c)) DrawTilemapInspector(*tmc);
+    if (auto* tr = dynamic_cast<Terrain*>(&c)) {
+        ImGui::Spacing();
+        ImGui::Checkbox("Sculpt in Scene view", &terrainSculpt_);
+        if (terrainSculpt_) {
+            const char* modes[] = {"Raise / Lower (Shift)", "Smooth", "Flatten"};
+            ImGui::Combo("Brush", &terrainMode_, modes, 3);
+            ImGui::SliderFloat("Radius", &terrainRadius_, 1.0f, 40.0f);
+            ImGui::SliderFloat("Strength", &terrainStrength_, 0.5f, 30.0f);
+        }
+        if (ImGui::Button("Flatten All")) {
+            tr->EnsureData();
+            std::fill(tr->data.begin(), tr->data.end(), (uint16_t)0);
+            tr->meshDirty = true;
+            ++tr->revision;
+            MarkChanged("Flatten Terrain");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Hills")) {
+            tr->EnsureData();
+            int n = tr->resolution;
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < n; ++i) {
+                    float x = (float)i / (float)(n - 1), z = (float)j / (float)(n - 1);
+                    float h = 0.5f + 0.25f * std::sin(x * 9.0f) * std::cos(z * 7.0f) + 0.15f * std::sin(x * 23.0f + z * 11.0f) +
+                              0.08f * std::sin(x * 51.0f) * std::sin(z * 47.0f);
+                    tr->data[(size_t)j * (size_t)n + (size_t)i] = (uint16_t)(Clamp(h * 0.15f, 0.0f, 1.0f) * 65535.0f);
+                }
+            tr->meshDirty = true;
+            ++tr->revision;
+            MarkChanged("Generate Hills");
+        }
+    }
+    if (auto* ps = dynamic_cast<ParticleSystem*>(&c)) {
+        ImGui::Spacing();
+        if (ImGui::Button("Play")) ps->Play();
+        ImGui::SameLine();
+        if (ImGui::Button("Stop")) ps->Stop(false);
+        ImGui::SameLine();
+        if (ImGui::Button("Restart")) { ps->Stop(true); ps->Play(); }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu particles", ps->particles.size());
+    }
+}
+
+// Items of a component's "..." menu (shared by the IMGUI and UI Toolkit inspectors).
+void EditorApp::DrawComponentMenuItems(GameObject& go, Component& c, bool& remove) {
+    std::string dependent = ComponentDependent(go, c);
+    if (ImGui::MenuItem("Remove Component", nullptr, false, dependent.empty())) remove = true;
+    if (!dependent.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Can't remove: %s depends on it", dependent.c_str());
+    if (ImGui::MenuItem("Reset")) {
+        ResetComponent(c);
+        MarkChanged("Reset Component");
+    }
+    ImGui::Separator();
+    if (ImGui::MenuItem("Move Up", nullptr, false, true) && go.MoveComponent(&c, -1)) MarkChanged("Move Component");
+    if (ImGui::MenuItem("Move Down", nullptr, false, true) && go.MoveComponent(&c, +1)) MarkChanged("Move Component");
+    ImGui::Separator();
+    if (ImGui::MenuItem("Copy Component")) CopyComponent(c);
+    std::string pasteType = ComponentKey(c);
+    if (ImGui::MenuItem("Paste Component Values", nullptr, false, componentClipboardType_ == pasteType)) {
+        PasteComponentValues(c);
+        MarkChanged("Paste Component Values");
+    }
+    if (ImGui::MenuItem("Paste Component As New", nullptr, false, !componentClipboardType_.empty())) {
+        PasteComponentAsNew(go);
+        MarkChanged("Paste Component");
+    }
+    if (PrefabSystem::IsInstance(go) && go.prefabSource != 0) {
+        ImGui::Separator();
+        if (ImGui::MenuItem("Apply Component to Prefab")) {
+            PrefabSystem::ApplyComponent(go.scene ? *go.scene : Engine::Get().GetScene(), go, c);
+            MarkChanged("Apply Component to Prefab");
+        }
+        if (ImGui::MenuItem("Revert Component")) {
+            PrefabSystem::RevertComponent(*go.scene, go, c);
+            MarkChanged("Revert Component");
+        }
+    }
+    // [MenuItem("CONTEXT/<Component>/...")]: native type name, or the script class (short or full name).
+    if (auto* sc = dynamic_cast<ScriptComponent*>(&c)) {
+        size_t dot = sc->scriptType.rfind('.');
+        if (!DrawScriptMenuItems("CONTEXT/" + sc->scriptType + "/", c.id) && dot != std::string::npos)
+            DrawScriptMenuItems("CONTEXT/" + sc->scriptType.substr(dot + 1) + "/", c.id);
+        DrawScriptMenuItems("CONTEXT/MonoBehaviour/", c.id);
+    } else {
+        DrawScriptMenuItems(std::string("CONTEXT/") + c.TypeName() + "/", c.id);
+    }
+    DrawScriptMenuItems("CONTEXT/Component/", c.id);
+}
+
 void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
     Engine& e = Engine::Get();
     ImGui::PushID((int)c.id);
@@ -1056,49 +1157,7 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
         ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 24);
         if (ImGui::SmallButton("...")) ImGui::OpenPopup("##compmenu");
         if (ImGui::BeginPopup("##compmenu")) {
-            std::string dependent = ComponentDependent(go, c);
-            if (ImGui::MenuItem("Remove Component", nullptr, false, dependent.empty())) remove = true;
-            if (!dependent.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("Can't remove: %s depends on it", dependent.c_str());
-            if (ImGui::MenuItem("Reset")) {
-                ResetComponent(c);
-                MarkChanged("Reset Component");
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Move Up", nullptr, false, true) && go.MoveComponent(&c, -1)) MarkChanged("Move Component");
-            if (ImGui::MenuItem("Move Down", nullptr, false, true) && go.MoveComponent(&c, +1)) MarkChanged("Move Component");
-            ImGui::Separator();
-            if (ImGui::MenuItem("Copy Component")) CopyComponent(c);
-            std::string pasteType = ComponentKey(c);
-            if (ImGui::MenuItem("Paste Component Values", nullptr, false, componentClipboardType_ == pasteType)) {
-                PasteComponentValues(c);
-                MarkChanged("Paste Component Values");
-            }
-            if (ImGui::MenuItem("Paste Component As New", nullptr, false, !componentClipboardType_.empty())) {
-                PasteComponentAsNew(go);
-                MarkChanged("Paste Component");
-            }
-            if (PrefabSystem::IsInstance(go) && go.prefabSource != 0) {
-                ImGui::Separator();
-                if (ImGui::MenuItem("Apply Component to Prefab")) {
-                    PrefabSystem::ApplyComponent(go.scene ? *go.scene : Engine::Get().GetScene(), go, c);
-                    MarkChanged("Apply Component to Prefab");
-                }
-                if (ImGui::MenuItem("Revert Component")) {
-                    PrefabSystem::RevertComponent(*go.scene, go, c);
-                    MarkChanged("Revert Component");
-                }
-            }
-            // [MenuItem("CONTEXT/<Component>/...")]: native type name, or the script class (short or full name).
-            if (auto* sc = dynamic_cast<ScriptComponent*>(&c)) {
-                size_t dot = sc->scriptType.rfind('.');
-                if (!DrawScriptMenuItems("CONTEXT/" + sc->scriptType + "/", c.id) && dot != std::string::npos)
-                    DrawScriptMenuItems("CONTEXT/" + sc->scriptType.substr(dot + 1) + "/", c.id);
-                DrawScriptMenuItems("CONTEXT/MonoBehaviour/", c.id);
-            } else {
-                DrawScriptMenuItems(std::string("CONTEXT/") + c.TypeName() + "/", c.id);
-            }
-            DrawScriptMenuItems("CONTEXT/Component/", c.id);
+            DrawComponentMenuItems(go, c, remove);
             ImGui::EndPopup();
         }
     }
@@ -1142,51 +1201,7 @@ void EditorApp::DrawComponentInspector(GameObject& go, Component& c) {
             c.Describe(ar);
             if (ar.addSortingLayerRequest) { showSettings_ = true; settingsSection_ = "Sorting Layers"; }
             if (ar.changed) MarkChanged("Edit Component");
-            if (auto* lg = dynamic_cast<LODGroup*>(&c)) DrawLODGroupInspector(go, *lg);
-            if (auto* ns = dynamic_cast<NavMeshSurface*>(&c)) DrawNavSurfaceInspector(*ns);
-            if (auto* tmc = dynamic_cast<Tilemap*>(&c)) DrawTilemapInspector(*tmc);
-            if (auto* tr = dynamic_cast<Terrain*>(&c)) {
-                ImGui::Spacing();
-                ImGui::Checkbox("Sculpt in Scene view", &terrainSculpt_);
-                if (terrainSculpt_) {
-                    const char* modes[] = {"Raise / Lower (Shift)", "Smooth", "Flatten"};
-                    ImGui::Combo("Brush", &terrainMode_, modes, 3);
-                    ImGui::SliderFloat("Radius", &terrainRadius_, 1.0f, 40.0f);
-                    ImGui::SliderFloat("Strength", &terrainStrength_, 0.5f, 30.0f);
-                }
-                if (ImGui::Button("Flatten All")) {
-                    tr->EnsureData();
-                    std::fill(tr->data.begin(), tr->data.end(), (uint16_t)0);
-                    tr->meshDirty = true;
-                    ++tr->revision;
-                    MarkChanged("Flatten Terrain");
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Hills")) {
-                    tr->EnsureData();
-                    int n = tr->resolution;
-                    for (int j = 0; j < n; ++j)
-                        for (int i = 0; i < n; ++i) {
-                            float x = (float)i / (float)(n - 1), z = (float)j / (float)(n - 1);
-                            float h = 0.5f + 0.25f * std::sin(x * 9.0f) * std::cos(z * 7.0f) + 0.15f * std::sin(x * 23.0f + z * 11.0f) +
-                                      0.08f * std::sin(x * 51.0f) * std::sin(z * 47.0f);
-                            tr->data[(size_t)j * (size_t)n + (size_t)i] = (uint16_t)(Clamp(h * 0.15f, 0.0f, 1.0f) * 65535.0f);
-                        }
-                    tr->meshDirty = true;
-                    ++tr->revision;
-                    MarkChanged("Generate Hills");
-                }
-            }
-            if (auto* ps = dynamic_cast<ParticleSystem*>(&c)) {
-                ImGui::Spacing();
-                if (ImGui::Button("Play")) ps->Play();
-                ImGui::SameLine();
-                if (ImGui::Button("Stop")) ps->Stop(false);
-                ImGui::SameLine();
-                if (ImGui::Button("Restart")) { ps->Stop(true); ps->Play(); }
-                ImGui::SameLine();
-                ImGui::TextDisabled("%zu particles", ps->particles.size());
-            }
+            DrawComponentExtras(go, c);
         }
         ImGui::Unindent(4);
         ImGui::TreePop();
@@ -1747,9 +1762,26 @@ void EditorApp::DrawLODGroupInspector(GameObject& go, LODGroup& lg) {
     }
 }
 
+bool EditorApp::LayerMaskPicker(const char* id, int& mask) { return LayerMaskField(id, mask); }
+
+void EditorApp::PingAsset(const std::string& path) {
+    std::string parent = fs::path(path).parent_path().generic_string();
+    if (!parent.empty()) currentFolder_ = parent;
+    SetStatus("Located " + path);
+}
+
+void EditorApp::PingObject(ObjectId id) {
+    if (GameObject* g = Engine::Get().GetScene().Find(id)) SetStatus("Object '" + g->name + "'");
+}
+
 void EditorApp::DrawInspector() {
     if (!ImGui::Begin("Inspector", &showInspector_)) { ImGui::End(); return; }
     GameObject* go = SelectedObject();
+    if (go && uitkInspectorEnabled_) {
+        DrawUITKInspector(*go);
+        ImGui::End();
+        return;
+    }
     if (go && !extraSelection_.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.4f, 1), "%zu objects selected (showing '%s')", extraSelection_.size() + 1, go->name.c_str());
     if (go) DrawGameObjectInspector(*go);
