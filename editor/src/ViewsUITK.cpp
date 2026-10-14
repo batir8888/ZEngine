@@ -179,6 +179,33 @@ void EditorApp::OpenSnapPopup(Vec2 at) {
     }, at, 260);
 }
 
+// The Scene view's Layers menu: per layer, visibility (checked = drawn) and picking (Lock Picking submenu).
+void EditorApp::DrawLayersMenu() {
+    const auto& names = Engine::Get().Settings().layerNames;
+    const uint32_t hidden0 = layerHidden_, locked0 = layerLocked_;
+    if (menu::MenuItem("Everything", nullptr, layerHidden_ == 0)) layerHidden_ = 0;
+    if (menu::MenuItem("Nothing", nullptr, layerHidden_ == ~0u)) layerHidden_ = ~0u;
+    menu::Separator();
+    for (int i = 0; i < 32; ++i) {
+        if (names[(size_t)i].empty()) continue;
+        std::string label = std::to_string(i) + ": " + names[(size_t)i];
+        bool visible = !((layerHidden_ >> i) & 1u);
+        if (menu::MenuItem(label.c_str(), nullptr, visible)) layerHidden_ ^= 1u << i;
+    }
+    menu::Separator();
+    if (menu::BeginMenu("Lock Picking")) {
+        if (menu::MenuItem("Nothing Locked", nullptr, layerLocked_ == 0)) layerLocked_ = 0;
+        menu::Separator();
+        for (int i = 0; i < 32; ++i) {
+            if (names[(size_t)i].empty()) continue;
+            std::string label = std::to_string(i) + ": " + names[(size_t)i];
+            if (menu::MenuItem(label.c_str(), nullptr, (layerLocked_ >> i) & 1u)) layerLocked_ ^= 1u << i;
+        }
+        menu::EndMenu();
+    }
+    if (layerHidden_ != hidden0 || layerLocked_ != locked0) SaveGizmoSettings();
+}
+
 // ------------------------------------------------------------------ Scene view
 void EditorApp::BuildSceneToolbarUI(UITKForm& f) {
     UseStyles(f);
@@ -207,6 +234,20 @@ void EditorApp::BuildSceneToolbarUI(UITKForm& f) {
     f.OnSync([this, space, spaceText] {
         const char* t = localSpace_ ? "Local" : "Global";
         if (spaceText->Text() != t) { spaceText->SetText(t); space->MarkDirtyRepaint(); }
+    });
+    // Tool handle position: the active object's pivot or the selection's centre.
+    Label* pivotText = nullptr;
+    Button* pivot = DropBtn(f, "Pivot", &pivotText);
+    pivot->tooltip = "Tool handle position";
+    pivot->clicked = [this, pivot, below] {
+        OpenMenu([this] {
+            if (menu::MenuItem("Pivot", nullptr, !handleCenter_)) { handleCenter_ = false; SaveGizmoSettings(); }
+            if (menu::MenuItem("Center", nullptr, handleCenter_)) { handleCenter_ = true; SaveGizmoSettings(); }
+        }, below(pivot));
+    };
+    f.OnSync([this, pivotText] {
+        const char* t = handleCenter_ ? "Center" : "Pivot";
+        if (pivotText->Text() != t) pivotText->SetText(t);
     });
     Sep(f);
 
@@ -280,6 +321,14 @@ void EditorApp::BuildSceneToolbarUI(UITKForm& f) {
             item("Post Processing", sceneFx_.post);
         }, below(fx));
     };
+    Label* layersText = nullptr;
+    Button* layers = DropBtn(f, "Layers", &layersText);
+    layers->tooltip = "Layers visible and pickable in the Scene view";
+    layers->clicked = [this, layers, below] { OpenMenu([this] { DrawLayersMenu(); }, below(layers)); };
+    f.OnSync([this, layersText] {
+        const char* t = layerHidden_ || layerLocked_ ? "Layers*" : "Layers";
+        if (layersText->Text() != t) layersText->SetText(t);
+    });
     Sep(f);
     Button* camera = GlyphBtn(f, CameraGlyph, nullptr);
     camera->tooltip = "Scene camera settings";

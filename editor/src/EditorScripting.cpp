@@ -1076,7 +1076,7 @@ void EditorApp::UpdateScriptGizmos() {
     Scene& scene = e.GetScene();
     Json items = Json::array();
     for (GameObject* go : scene.Objects()) {
-        if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+        if (!go->ActiveInHierarchy() || !IsSceneVisible(*go)) continue;
         bool inSelection = false;
         for (Transform* t = go->transform; t && !inSelection; t = t->Parent()) inSelection = IsSelected(t->gameObject->id);
         for (auto& c : go->Components()) {
@@ -1191,6 +1191,8 @@ void EditorApp::LoadGizmoSettings() {
     gizmoCats_ = {};
     snap_ = {};
     sceneFx_ = {};
+    layerHidden_ = layerLocked_ = 0;
+    handleCenter_ = false;
     std::string text;
     if (!ReadTextFile(projectRoot_ / "Library" / "GizmoSettings.json", text)) return;
     Json j = Json::parse(text, nullptr, false);
@@ -1218,6 +1220,9 @@ void EditorApp::LoadGizmoSettings() {
         sceneFx_.post = s.value("post", false);
         sceneFx_.particles = s.value("particles", true);
     }
+    layerHidden_ = j.value("layerHidden", 0u);
+    layerLocked_ = j.value("layerLocked", 0u);
+    handleCenter_ = j.value("handleCenter", false);
 }
 
 void EditorApp::SaveGizmoSettings() {
@@ -1229,7 +1234,8 @@ void EditorApp::SaveGizmoSettings() {
                            {"snap", Json::object({{"move", snap_.move}, {"rotate", snap_.rotate}, {"scale", snap_.scale},
                                                   {"grid", snap_.grid}, {"gridSize", snap_.gridSize}})},
                            {"sceneFx", Json::object({{"lighting", sceneFx_.lighting}, {"skybox", sceneFx_.skybox}, {"fog", sceneFx_.fog},
-                                                     {"post", sceneFx_.post}, {"particles", sceneFx_.particles}})}});
+                                                     {"post", sceneFx_.post}, {"particles", sceneFx_.particles}})},
+                           {"layerHidden", layerHidden_}, {"layerLocked", layerLocked_}, {"handleCenter", handleCenter_}});
     WriteTextFile(projectRoot_ / "Library" / "GizmoSettings.json", j.dump(2));
 }
 
