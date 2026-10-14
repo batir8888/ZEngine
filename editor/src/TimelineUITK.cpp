@@ -1,5 +1,5 @@
-// Prism Engine editor — the Timeline window's toolbar, empty states and clip / marker inspector on UI Toolkit;
-// the track headers and lanes stay an immediate-mode canvas.
+// Prism Engine editor — the Timeline window's toolbar, empty states, track headers and clip / marker inspector on
+// UI Toolkit (the lanes are a UI Toolkit canvas, TimelineWindow.cpp).
 #include <format>
 
 #include "EditorApp.h"
@@ -24,6 +24,19 @@ const char* kTimelineUss = R"USS(
 .tl-grid { flex-direction: row; flex-wrap: wrap; flex-shrink: 0; }
 .tl-grid > .unity-base-field { width: 210px; flex-grow: 0; }
 .tl-grid .unity-base-field__label { width: 80px; }
+.tl-tracks { flex-grow: 1; background-color: #1E1E21; overflow: hidden; }
+.tl-tracks__ruler { height: 24px; flex-direction: row; align-items: center; padding: 0 8px; background-color: #28292E; }
+.tl-tracks__body { position: absolute; left: 0; right: 0; }
+.tl-track { flex-direction: row; height: 44px; margin-bottom: 2px; background-color: #2D2F35; }
+.tl-track--sel { background-color: #34405A; }
+.tl-track__strip { width: 4px; flex-shrink: 0; }
+.tl-track__col { flex-grow: 1; flex-shrink: 1; padding: 1px 4px; }
+.tl-track__line { flex-direction: row; align-items: center; height: 21px; }
+.tl-track__line .unity-text-field { width: 96px; flex-shrink: 0; margin: 0 3px 0 0; }
+.tl-track__line .prism-object-field { flex-grow: 1; flex-shrink: 1; margin: 0; }
+.tl-track__line .unity-base-field__label { display: none; }
+.tl-mini { min-height: 17px; height: 17px; padding: 0 6px; margin: 0 3px 0 0; flex-shrink: 0; }
+.tl-mini--on { background-color: #8C5A1E; }
 )USS";
 
 void UseStyles(UITKForm& f) {
@@ -67,6 +80,106 @@ void EditorApp::BuildTimelineEmptyUI(UITKForm& f) {
         MarkChanged("Create Timeline");
     }), [this] { return TimelineDirector() != nullptr; });
     f.Last()->SetStyle("align-self", "flex-start");
+    f.End();
+}
+
+// Track headers beside the lanes canvas: name, binding (pick or drop an object from the Hierarchy), mute and delete.
+// The rows scroll with the lanes (timeline_.scrollY; the wheel scrolls both).
+void EditorApp::BuildTimelineTracksUI(UITKForm& f) {
+    UseStyles(f);
+    f.Root()->AddClass("tl-tracks");
+    f.Root()->RegisterCallback(EventType::Wheel, [this](Event& e) { timeline_.scrollY = std::max(0.0f, timeline_.scrollY + e.delta.y * 40.0f); });
+    f.BeginBox("tl-tracks__ruler");
+    f.Text("Tracks", "tl-dim");
+    f.End();
+    VisualElement* body = f.BeginBox("tl-tracks__body");
+    f.OnSync([this, body] {
+        char b[32];
+        std::snprintf(b, sizeof(b), "%gpx", 24.0f - std::round(timeline_.scrollY));
+        body->SetStyle("top", b);
+    });
+    f.Rebuilding([this] {
+        std::string k;
+        const Json& tr = timeline_.doc.is_object() ? timeline_.doc["tracks"] : Json();
+        if (tr.is_array())
+            for (auto& t : tr) k += std::to_string(t.value("id", 0)) + t.value("type", std::string()) + ";";
+        return k + (TimelineDirector() ? "d" : "");
+    }, [this](UITKForm& b) {
+        const Json& all = timeline_.doc["tracks"];
+        for (size_t ti = 0; all.is_array() && ti < all.size(); ++ti) {
+            auto track = [this, ti]() -> Json& {
+                static Json dummy = Json::object();
+                Json& t = timeline_.doc["tracks"];
+                return t.is_array() && ti < t.size() ? t[ti] : dummy;
+            };
+            std::string type = track().value("type", std::string("Animation"));
+            VisualElement* row = b.BeginBox("tl-track");
+            row->RegisterCallback(EventType::PointerDown, [this, ti](Event&) {
+                timeline_.selTrack = (int)ti;
+                timeline_.selClip = timeline_.selMarker = -1;
+            });
+            b.OnSync([this, row, ti] { row->EnableClass("tl-track--sel", timeline_.selTrack == (int)ti); });
+            auto* strip = b.Add<VisualElement>();
+            strip->AddClass("tl-track__strip");
+            ImU32 c = TrackColorOf(type);
+            char cs[32];
+            std::snprintf(cs, sizeof(cs), "#%02X%02X%02X", (int)(c & 0xFF), (int)((c >> 8) & 0xFF), (int)((c >> 16) & 0xFF));
+            strip->SetStyle("background-color", cs);
+            b.BeginBox("tl-track__col");
+            b.BeginBox("tl-track__line");
+            b.TextIn("", [track, type] { return track().value("name", type); },
+                     [this, track](const std::string& v) { track()["name"] = v; timelineChanged_ = true; });
+            std::string want = TrackBindingComponent(type);
+            std::string key = std::to_string(track().value("id", 0));
+            ObjectField* of = SceneObjectField(b, "", [this, key] {
+                PlayableDirector* dir = TimelineDirector();
+                if (dir && dir->bindings.contains(key) && dir->bindings[key].contains("$ref")) return dir->bindings[key]["$ref"].get<ObjectId>();
+                return (ObjectId)0;
+            }, [this, key](ObjectId id) {
+                PlayableDirector* dir = TimelineDirector();
+                if (!dir) return;
+                if (id) dir->bindings[key] = Json::object({{"$ref", id}});
+                else dir->bindings.erase(key);
+                StopTimelinePreview();
+                MarkChanged("Timeline Binding");
+            });
+            of->choices = [want] {
+                std::vector<std::pair<std::string, Json>> out;
+                for (GameObject* g : Engine::Get().GetScene().Objects())
+                    if (want.empty() || g->FindComponent(want)) out.push_back({g->name, g->id});
+                return out;
+            };
+            of->acceptDrop = [want](const Json& payload) -> Json {
+                if (payload.value("type", "") != "gameObject") return Json();
+                GameObject* g = Engine::Get().GetScene().Find(payload.value("id", (ObjectId)0));
+                return g && (want.empty() || g->FindComponent(want)) ? Json(g->id) : Json();
+            };
+            of->tooltip = type + " track bound to " + (want.empty() ? std::string("a GameObject") : want);
+            b.EnableIf(of, [this] { return TimelineDirector() != nullptr; });
+            b.End();
+            b.BeginBox("tl-track__line");
+            Button* mute = b.Btn("m", [this, track] { track()["muted"] = !track().value("muted", false); timelineChanged_ = true; }, "tl-mini");
+            b.OnSync([mute, track] {
+                bool m = track().value("muted", false);
+                mute->SetText(m ? "M" : "m");
+                mute->EnableClass("tl-mini--on", m);
+                mute->tooltip = m ? "Muted (click to unmute)" : "Mute";
+            });
+            b.Btn("x", [this, ti] {
+                Json& t = timeline_.doc["tracks"];
+                if (!t.is_array() || ti >= t.size()) return;
+                if (PlayableDirector* dir = TimelineDirector()) dir->bindings.erase(std::to_string(t[ti].value("id", 0)));
+                t.erase(ti);
+                timeline_.selTrack = timeline_.selClip = timeline_.selMarker = -1;
+                timelineChanged_ = true;
+            }, "tl-mini");
+            b.Tip("Delete track");
+            b.Text(type, "tl-dim");
+            b.End();
+            b.End();
+            b.End();
+        }
+    });
     f.End();
 }
 

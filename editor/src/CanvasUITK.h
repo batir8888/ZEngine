@@ -77,6 +77,9 @@ public:
     void SetTooltip(const std::string& text) { tooltip_ = text; }
     void SetCursor(uitk::Cursor c) { cursor_ = c; }
     UIToolkitHost& Host() { return *host_; }
+    // True while a canvas has the keyboard (its element and window are focused): plain keys (no Ctrl / Alt) belong
+    // to the canvas, not to the editor's global shortcuts.
+    static bool AnyHasKeyboard();
     uitk::VisualElement* Element() { return element_; }
 
 private:

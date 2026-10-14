@@ -46,6 +46,12 @@ const Texture* ViewTexture(void* srv) {
 }
 }  // namespace
 
+namespace {
+int g_keyboardFrame = -10;
+}
+
+bool UITKCanvas::AnyHasKeyboard() { return g_keyboardFrame >= ImGui::GetFrameCount() - 1; }
+
 UITKCanvas::UITKCanvas(const char* debugName) {
     (void)debugName;
 }
@@ -164,6 +170,7 @@ void UITKCanvas::Draw(Renderer& renderer, const char* id, ImVec2 size, const std
         const ComputedStyle& st = element_->Style();
         fontSize_ = st.fontSize > 0 ? st.fontSize : 13.0f;
         font_ = st.font;
+        if (focused && host_->HasFocus() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) g_keyboardFrame = ImGui::GetFrameCount();
         draw(*this);
         hovered = wasHovered;
         element_->tooltip = tooltip_;

@@ -5,6 +5,7 @@
 #include <map>
 
 #include "EditorApp.h"
+#include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
 #include "imgui.h"
@@ -194,11 +195,14 @@ void EditorApp::DispatchShortcuts() {
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput || capturingShortcut_ || !hasProject_ || safeMode_) return;
     bool sceneActive = (sceneHovered_ || sceneFocused_) && cameraDrag_ == 0;
+    const bool canvasKeys = UITKCanvas::AnyHasKeyboard() && !sceneActive;
     const Command* best = nullptr;
     std::string bestMenu;
     for (auto& c : commands_) {
         if (c.context == "Scene View" && !sceneActive) continue;
-        if (!ShortcutBinding(c.id).Pressed()) continue;
+        KeyCombo k = ShortcutBinding(c.id);
+        if (!k.Pressed()) continue;
+        if (canvasKeys && !k.ctrl && !k.alt) continue;   // a focused canvas (dope sheet, graph, timeline) uses plain keys
         if (!best || (best->context == "Global" && c.context != "Global")) best = &c;
     }
     if (!best) {
