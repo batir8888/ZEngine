@@ -1,19 +1,19 @@
 // Lighting window: ambient light, sky and fog of the open scene.
-#include <imgui.h>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 
 namespace prism::editor {
 
 void EditorApp::DrawLighting() {
-    ImGui::SetNextWindowSize(ImVec2(380, 460), ImGuiCond_FirstUseEver);
+    gui::SetNextWindowSize(Vec2(380, 460));
     if (!DockBegin("Lighting", &showLighting_)) {
-        ImGui::End();
+        gui::End();
         return;
     }
     ToolkitWindow("Lighting", [this](UITKForm& f) { BuildLightingUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

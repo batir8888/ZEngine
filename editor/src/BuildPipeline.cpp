@@ -281,10 +281,10 @@ bool EditorApp::BuildPlayer(const fs::path& outDir, std::string& message) {
 
 // ------------------------------ Build Settings window ------------------------------
 void EditorApp::DrawBuildWindow() {
-    ImGui::SetNextWindowSize(ImVec2(620, 560), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Build Settings", &showBuild_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(620, 560));
+    if (!DockBegin("Build Settings", &showBuild_)) { gui::End(); return; }
     ToolkitWindow("Build Settings", [this](UITKForm& f) { BuildBuildSettingsUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

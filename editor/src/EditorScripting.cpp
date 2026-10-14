@@ -1,5 +1,5 @@
 // C# editor extensions (FR-EXT-01/05, FR-UI-06): [MenuItem] entries in the main and context menus with shortcuts and
-// validation, EditorWindow instances drawn as dockable ImGui windows, the immediate-mode GUI backend used by
+// validation, EditorWindow instances drawn as dockable windows, the immediate-mode GUI backend used by
 // GUILayout/EditorGUILayout, editor services ("editor.*" engine calls) and --execute-method.
 #include <windows.h>
 #include <shellapi.h>
@@ -9,13 +9,13 @@
 #include <cstring>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "CanvasUITK.h"
 #include "ImTk.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/Assets.h"
 #include "prism/Engine.h"
 #include "prism/SceneSerializer.h"
@@ -30,14 +30,7 @@ namespace {
 
 struct GuiState {
     bool active = false;             // inside a GUI pass (a window or inspector is being drawn)
-    int widget = 0;                  // per-pass widget counter (ImGui ids)
-    struct Layout { bool horizontal; bool first; };
-    std::vector<Layout> layouts;     // open BeginHorizontal/BeginVertical groups
-    int scrolls = 0, disabled = 0;
-    float indent = 0;
-    float nextWidth = -2;            // -2 none, -1 stretch, else pixels
-    std::string lastText;
-    std::string text;                // edit buffer
+    std::string lastText;            // the text of the last edited text field (GUILayout.TextField's result)
 };
 GuiState g_gui;
 
@@ -52,28 +45,6 @@ std::vector<std::string> SplitLines(const char* s) {
     return out;
 }
 
-bool InRow() { return !g_gui.layouts.empty() && g_gui.layouts.back().horizontal; }
-
-// Starts a widget: row placement, width and a field label on the left (unless inside a horizontal group).
-// Returns the ImGui label to use for the widget itself.
-std::string Prepare(const char* label, bool fieldLabel) {
-    if (InRow()) {
-        if (!g_gui.layouts.back().first) ImGui::SameLine();
-        g_gui.layouts.back().first = false;
-    }
-    std::string l = label ? label : "";
-    if (g_gui.nextWidth >= 0) ImGui::SetNextItemWidth(g_gui.nextWidth);
-    else if (g_gui.nextWidth == -1) ImGui::SetNextItemWidth(-FLT_MIN);
-    bool widthSet = g_gui.nextWidth != -2;
-    g_gui.nextWidth = -2;
-    if (!fieldLabel) return l;
-    if (!l.empty() && !InRow()) {
-        BeginField(l.c_str());
-        return "##f";
-    }
-    if (!widthSet) ImGui::SetNextItemWidth(InRow() ? 120.0f : -FLT_MIN);
-    return l.empty() ? std::string("##f") : l;
-}
 
 // ------------------------------------------------------------------ Scene view handles (Handles.* in C#)
 struct SceneCtx {
@@ -81,7 +52,7 @@ struct SceneCtx {
     Mat4 viewProj;
     Vec3 camPos, camFwd, camRight, camUp;
     bool ortho = false;
-    ImVec2 min, size;
+    Vec2 min, size;
     UITKCanvas* dl = nullptr;   // the Scene view canvas (drawing and input)
     uitk::VisualElement* guiBox = nullptr;   // Handles.BeginGUI content (UI Toolkit, over the view)
     imtk::Gui guiTk;
@@ -94,32 +65,32 @@ struct SceneCtx {
     float nextHotDist = 1e9f;
     int activeId = 0;
     bool activeSeen = false;
-    ImVec2 startMouse;
+    Vec2 startMouse;
     Vec3 startPos;
     float startRadius = 0, lastAngle = 0, pxPerUnit = 1;
-    ImVec2 dragScreenDir;
+    Vec2 dragScreenDir;
     bool guiOpen = false, guiHovered = false;
 };
 SceneCtx g_scene;
 
-ImU32 ColorAt(const float* in, int i, float alphaMul = 1.0f) {
+gui::Col32 ColorAt(const float* in, int i, float alphaMul = 1.0f) {
     auto c = [&](int k) { return (int)std::clamp(in[i + k] * 255.0f, 0.0f, 255.0f); };
-    return IM_COL32(c(0), c(1), c(2), (int)std::clamp(in[i + 3] * alphaMul * 255.0f, 0.0f, 255.0f));
+    return gui::Rgba(c(0), c(1), c(2), (int)std::clamp(in[i + 3] * alphaMul * 255.0f, 0.0f, 255.0f));
 }
 Vec3 V3(const float* in, int i) { return {in[i], in[i + 1], in[i + 2]}; }
 
 float Depth(const Vec3& p) { return Dot(p - g_scene.camPos, g_scene.camFwd); }
 
-bool ToScreen(const Vec3& p, ImVec2& s) {
+bool ToScreen(const Vec3& p, Vec2& s) {
     if (!g_scene.ortho && Depth(p) < 0.02f) return false;
     Vec3 n = g_scene.viewProj.Project(p);
-    s = ImVec2(g_scene.min.x + (n.x * 0.5f + 0.5f) * g_scene.size.x, g_scene.min.y + (0.5f - n.y * 0.5f) * g_scene.size.y);
+    s = Vec2(g_scene.min.x + (n.x * 0.5f + 0.5f) * g_scene.size.x, g_scene.min.y + (0.5f - n.y * 0.5f) * g_scene.size.y);
     return true;
 }
 
 // Pixels per world unit at `p` (screen-parallel).
 float PxPerUnit(const Vec3& p) {
-    ImVec2 a, b;
+    Vec2 a, b;
     if (!ToScreen(p, a) || !ToScreen(p + g_scene.camRight, b)) return 1.0f;
     float d = std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
     return d > 1e-4f ? d : 1.0f;
@@ -127,7 +98,7 @@ float PxPerUnit(const Vec3& p) {
 
 float HandleSizeAt(const Vec3& p) { return 80.0f / PxPerUnit(p); }
 
-void Segment(Vec3 a, Vec3 b, ImU32 col, float thickness) {
+void Segment(Vec3 a, Vec3 b, gui::Col32 col, float thickness) {
     if (!g_scene.ortho) {
         const float nearD = 0.02f;
         float da = Depth(a), db = Depth(b);
@@ -135,7 +106,7 @@ void Segment(Vec3 a, Vec3 b, ImU32 col, float thickness) {
         if (da < nearD) a = a + (b - a) * ((nearD - da) / (db - da));
         else if (db < nearD) b = b + (a - b) * ((nearD - db) / (da - db));
     }
-    ImVec2 sa, sb;
+    Vec2 sa, sb;
     if (ToScreen(a, sa) && ToScreen(b, sb)) g_scene.dl->AddLine(sa, sb, col, std::max(1.0f, thickness));
 }
 
@@ -160,20 +131,20 @@ std::vector<Vec3> CirclePoints(const Vec3& c, const Vec3& n, float r, int segmen
     return ArcPoints(c, n, u, 360.0f, r, segments);
 }
 
-void Polyline(const std::vector<Vec3>& pts, ImU32 col, float thickness) {
+void Polyline(const std::vector<Vec3>& pts, gui::Col32 col, float thickness) {
     for (size_t i = 0; i + 1 < pts.size(); ++i) Segment(pts[i], pts[i + 1], col, thickness);
 }
 
-void FilledFan(const Vec3& c, const std::vector<Vec3>& rim, ImU32 col) {
-    ImVec2 sc;
+void FilledFan(const Vec3& c, const std::vector<Vec3>& rim, gui::Col32 col) {
+    Vec2 sc;
     if (!ToScreen(c, sc)) return;
     for (size_t i = 0; i + 1 < rim.size(); ++i) {
-        ImVec2 a, b;
+        Vec2 a, b;
         if (ToScreen(rim[i], a) && ToScreen(rim[i + 1], b)) g_scene.dl->AddTriangleFilled(sc, a, b, col);
     }
 }
 
-float DistToSegment(ImVec2 p, ImVec2 a, ImVec2 b) {
+float DistToSegment(Vec2 p, Vec2 a, Vec2 b) {
     float vx = b.x - a.x, vy = b.y - a.y, wx = p.x - a.x, wy = p.y - a.y;
     float l2 = vx * vx + vy * vy;
     float t = l2 > 1e-6f ? std::clamp((wx * vx + wy * vy) / l2, 0.0f, 1.0f) : 0.0f;
@@ -181,10 +152,10 @@ float DistToSegment(ImVec2 p, ImVec2 a, ImVec2 b) {
     return std::sqrt(dx * dx + dy * dy);
 }
 
-float DistToPolyline(ImVec2 m, const std::vector<Vec3>& pts) {
+float DistToPolyline(Vec2 m, const std::vector<Vec3>& pts) {
     float best = 1e9f;
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
-        ImVec2 a, b;
+        Vec2 a, b;
         if (ToScreen(pts[i], a) && ToScreen(pts[i + 1], b)) best = std::min(best, DistToSegment(m, a, b));
     }
     return best;
@@ -215,49 +186,49 @@ bool Dragging(int id) {
     return true;
 }
 
-void DrawCap(int kind, ImVec2 s, float px, ImU32 col) {
+void DrawCap(int kind, Vec2 s, float px, gui::Col32 col) {
     float h = std::max(3.0f, px * 0.5f);
     UITKCanvas* dl = g_scene.dl;
     switch (kind) {
-    case 1: dl->AddRect(ImVec2(s.x - h, s.y - h), ImVec2(s.x + h, s.y + h), col, 0, 0, 1.5f); break;
+    case 1: dl->AddRect(Vec2(s.x - h, s.y - h), Vec2(s.x + h, s.y + h), col, 0, 0, 1.5f); break;
     case 2: dl->AddCircle(s, h, col, 24, 1.5f); break;
     case 3: case 6: dl->AddCircleFilled(s, h, col, 20); break;
-    default: dl->AddRectFilled(ImVec2(s.x - h, s.y - h), ImVec2(s.x + h, s.y + h), col); break;
+    default: dl->AddRectFilled(Vec2(s.x - h, s.y - h), Vec2(s.x + h, s.y + h), col); break;
     }
 }
 
-const ImU32 kHotColor = IM_COL32(255, 220, 80, 255);
-const ImU32 kAxisColors[3] = {IM_COL32(220, 64, 56, 255), IM_COL32(140, 210, 74, 255), IM_COL32(60, 135, 235, 255)};
+const gui::Col32 kHotColor = gui::Rgba(255, 220, 80, 255);
+const gui::Col32 kAxisColors[3] = {gui::Rgba(220, 64, 56, 255), gui::Rgba(140, 210, 74, 255), gui::Rgba(60, 135, 235, 255)};
 
 // One axis slider: line from p along dir (world length `len`) with a cap. Writes the dragged position to `out`.
-bool SliderHandle(int id, const Vec3& p, const Vec3& dir, float len, ImU32 col, int cap, float* out) {
+bool SliderHandle(int id, const Vec3& p, const Vec3& dir, float len, gui::Col32 col, int cap, float* out) {
     Vec3 tip = p + dir * len;
-    ImVec2 sp, st;
+    Vec2 sp, st;
     bool vis = ToScreen(p, sp) && ToScreen(tip, st);
-    ImVec2 m = g_scene.dl->mouse;
+    Vec2 m = g_scene.dl->mouse;
     bool hot = vis && Hover(id, DistToSegment(m, sp, st), 7.0f);
     if (BeginDrag(id) && vis) {
         g_scene.startPos = p;
         float dx = st.x - sp.x, dy = st.y - sp.y, l = std::sqrt(dx * dx + dy * dy);
-        g_scene.dragScreenDir = l > 1e-4f ? ImVec2(dx / l, dy / l) : ImVec2(1, 0);
+        g_scene.dragScreenDir = l > 1e-4f ? Vec2(dx / l, dy / l) : Vec2(1, 0);
         g_scene.pxPerUnit = l > 1e-4f ? l / len : PxPerUnit(p);
     }
     bool changed = false;
     if (Dragging(id)) {
-        ImVec2 cur = g_scene.dl->mouse;
+        Vec2 cur = g_scene.dl->mouse;
         float along = ((cur.x - g_scene.startMouse.x) * g_scene.dragScreenDir.x + (cur.y - g_scene.startMouse.y) * g_scene.dragScreenDir.y) / g_scene.pxPerUnit;
         Vec3 r = g_scene.startPos + dir * along;
         out[0] = r.x; out[1] = r.y; out[2] = r.z;
         changed = true;
     }
     if (vis) {
-        ImU32 c = hot ? kHotColor : col;
+        gui::Col32 c = hot ? kHotColor : col;
         Segment(p, tip, c, 2.0f);
         if (cap == 5 || cap == 6 || cap == 0) {   // arrow head as a small filled triangle
             float dx = st.x - sp.x, dy = st.y - sp.y, l = std::sqrt(dx * dx + dy * dy);
             if (l > 1e-3f) {
                 dx /= l; dy /= l;
-                g_scene.dl->AddTriangleFilled(ImVec2(st.x + dx * 10, st.y + dy * 10), ImVec2(st.x - dy * 5, st.y + dx * 5), ImVec2(st.x + dy * 5, st.y - dx * 5), c);
+                g_scene.dl->AddTriangleFilled(Vec2(st.x + dx * 10, st.y + dy * 10), Vec2(st.x - dy * 5, st.y + dx * 5), Vec2(st.x + dy * 5, st.y - dx * 5), c);
             }
         } else {
             DrawCap(cap, st, 9.0f, c);
@@ -291,21 +262,21 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         if (need(15)) FilledFan(V3(in, 4), ArcPoints(V3(in, 4), V3(in, 7), V3(in, 10), in[13], in[14], std::max(4, (int)std::fabs(in[13]) / 6)), ColorAt(in, 0));
         return 0;
     case 205: {   // Label: rgba p
-        ImVec2 s;
+        Vec2 s;
         if (need(7) && ToScreen(V3(in, 4), s) && text) {
-            g_scene.dl->AddText(ImVec2(s.x + 7, s.y - 7), IM_COL32(0, 0, 0, 180), text);
-            g_scene.dl->AddText(ImVec2(s.x + 6, s.y - 8), ColorAt(in, 0), text);
+            g_scene.dl->AddText(Vec2(s.x + 7, s.y - 7), gui::Rgba(0, 0, 0, 180), text);
+            g_scene.dl->AddText(Vec2(s.x + 6, s.y - 8), ColorAt(in, 0), text);
         }
         return 0;
     }
     case 206: {   // DottedLine: rgba a b dash
-        ImVec2 a, b;
+        Vec2 a, b;
         if (!need(10) || !ToScreen(V3(in, 4), a) || !ToScreen(V3(in, 7), b)) return 0;
         float dash = std::max(2.0f, count > 10 ? in[10] : 4.0f);
         float dx = b.x - a.x, dy = b.y - a.y, l = std::sqrt(dx * dx + dy * dy);
         for (float t = 0; t < l; t += dash * 2) {
             float t1 = std::min(l, t + dash);
-            g_scene.dl->AddLine(ImVec2(a.x + dx * t / l, a.y + dy * t / l), ImVec2(a.x + dx * t1 / l, a.y + dy * t1 / l), ColorAt(in, 0), 1.0f);
+            g_scene.dl->AddLine(Vec2(a.x + dx * t / l, a.y + dy * t / l), Vec2(a.x + dx * t1 / l, a.y + dy * t1 / l), ColorAt(in, 0), 1.0f);
         }
         return 0;
     }
@@ -319,10 +290,10 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
     case 210: {   // FreeMoveHandle: rgba p size cap -> p
         if (!need(9)) return 0;
         Vec3 p = V3(in, 4);
-        ImVec2 s;
+        Vec2 s;
         if (!ToScreen(p, s)) return 0;
         float ppu = PxPerUnit(p), px = std::max(8.0f, in[7] * ppu);
-        ImVec2 m = io.mouse;
+        Vec2 m = io.mouse;
         float d = std::sqrt((m.x - s.x) * (m.x - s.x) + (m.y - s.y) * (m.y - s.y));
         bool hot = Hover(id, d, std::max(7.0f, px * 0.6f));
         if (BeginDrag(id)) { g_scene.startPos = p; g_scene.pxPerUnit = ppu; }
@@ -357,9 +328,9 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         }
         // Centre: free move in the view plane.
         int cid = ++g_scene.counter;
-        ImVec2 s;
+        Vec2 s;
         if (ToScreen(p, s)) {
-            ImVec2 m = io.mouse;
+            Vec2 m = io.mouse;
             float d = std::max(std::fabs(m.x - s.x), std::fabs(m.y - s.y));
             bool hot = Hover(cid, d, 7.0f);
             if (BeginDrag(cid)) { g_scene.startPos = p; g_scene.pxPerUnit = PxPerUnit(p); }
@@ -369,7 +340,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
                 tmp[0] = r.x; tmp[1] = r.y; tmp[2] = r.z;
                 changed = true;
             }
-            g_scene.dl->AddRect(ImVec2(s.x - 5, s.y - 5), ImVec2(s.x + 5, s.y + 5), hot ? kHotColor : IM_COL32(220, 220, 220, 230), 0, 0, 1.5f);
+            g_scene.dl->AddRect(Vec2(s.x - 5, s.y - 5), Vec2(s.x + 5, s.y + 5), hot ? kHotColor : gui::Rgba(220, 220, 220, 230), 0, 0, 1.5f);
         }
         if (changed && out) { out[0] = tmp[0]; out[1] = tmp[1]; out[2] = tmp[2]; }
         return changed ? 1 : 0;
@@ -380,7 +351,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         Quat q{in[3], in[4], in[5], in[6]};
         float r = HandleSizeAt(p);
         const Vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
-        ImVec2 c;
+        Vec2 c;
         bool vis = ToScreen(p, c);
         int result = 0;
         for (int a = 0; a < 3; ++a) {
@@ -400,7 +371,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
             }
             Polyline(ring, hot ? kHotColor : kAxisColors[a], 2.0f);
         }
-        if (vis) g_scene.dl->AddCircle(c, 80.0f * 1.1f, IM_COL32(200, 200, 200, 120), 64, 1.0f);
+        if (vis) g_scene.dl->AddCircle(c, 80.0f * 1.1f, gui::Rgba(200, 200, 200, 120), 64, 1.0f);
         return result;
     }
     case 214: {   // RadiusHandle: rgba p q r -> r
@@ -408,26 +379,26 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         Vec3 p = V3(in, 4);
         Quat q{in[7], in[8], in[9], in[10]};
         float radius = std::max(in[11], 0.0f);
-        ImU32 col = ColorAt(in, 0);
+        gui::Col32 col = ColorAt(in, 0);
         Polyline(CirclePoints(p, q.Rotate({1, 0, 0}), radius), col, 1.0f);
         Polyline(CirclePoints(p, q.Rotate({0, 1, 0}), radius), col, 1.0f);
         Polyline(CirclePoints(p, q.Rotate({0, 0, 1}), radius), col, 1.0f);
         Polyline(CirclePoints(p, g_scene.camFwd, radius), col, 1.5f);
         const Vec3 dirs[4] = {g_scene.camRight, g_scene.camRight * -1.0f, g_scene.camUp, g_scene.camUp * -1.0f};
         int result = 0;
-        ImVec2 sp;
+        Vec2 sp;
         bool visP = ToScreen(p, sp);
         for (int k = 0; k < 4; ++k) {
             int hid = k == 0 ? id : ++g_scene.counter;
             Vec3 h = p + dirs[k] * radius;
-            ImVec2 sh;
+            Vec2 sh;
             if (!visP || !ToScreen(h, sh)) continue;
             float d = std::sqrt((io.mouse.x - sh.x) * (io.mouse.x - sh.x) + (io.mouse.y - sh.y) * (io.mouse.y - sh.y));
             bool hot = Hover(hid, d, 7.0f);
             if (BeginDrag(hid)) {
                 g_scene.startRadius = radius;
                 float dx = sh.x - sp.x, dy = sh.y - sp.y, l = std::sqrt(dx * dx + dy * dy);
-                g_scene.dragScreenDir = l > 1e-3f ? ImVec2(dx / l, dy / l) : ImVec2(1, 0);
+                g_scene.dragScreenDir = l > 1e-3f ? Vec2(dx / l, dy / l) : Vec2(1, 0);
                 g_scene.pxPerUnit = l > 1e-3f && radius > 1e-4f ? l / radius : PxPerUnit(p);
             }
             if (Dragging(hid)) {
@@ -442,7 +413,7 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
     case 215: {   // Button: rgba p size pickSize cap -> clicked
         if (!need(10)) return 0;
         Vec3 p = V3(in, 4);
-        ImVec2 s;
+        Vec2 s;
         if (!ToScreen(p, s)) return 0;
         float ppu = PxPerUnit(p), px = std::max(6.0f, in[7] * ppu), pick = std::max(6.0f, in[8] * ppu);
         float d = std::sqrt((io.mouse.x - s.x) * (io.mouse.x - s.x) + (io.mouse.y - s.y) * (io.mouse.y - s.y));
@@ -460,12 +431,12 @@ int SceneOp(int op, const char* text, const float* in, int count, float* out) {
         if (need(3) && out) out[0] = HandleSizeAt(V3(in, 0));
         return 0;
     case 217: {   // WorldToGUIPoint: p -> xy
-        ImVec2 s(0, 0);
+        Vec2 s(0, 0);
         if (need(3) && ToScreen(V3(in, 0), s) && out) { out[0] = s.x - g_scene.min.x; out[1] = s.y - g_scene.min.y; }
         return 0;
     }
     case 219: {   // Cap: rgba p size kind
-        ImVec2 s;
+        Vec2 s;
         if (need(9) && ToScreen(V3(in, 4), s)) DrawCap((int)in[8], s, std::max(6.0f, in[7] * PxPerUnit(V3(in, 4))), ColorAt(in, 0));
         return 0;
     }
@@ -506,247 +477,7 @@ int GuiCall(int op, const char* label, const char* text, const float* in, int co
         if (op == OpTextField || op == OpTextArea) g_gui.lastText = imtk::LastText();
         return r;
     }
-    if (!g_gui.active || !ImGui::GetCurrentContext()) return -1;
-    auto In = [&](int i, float d = 0) { return in && i < count ? in[i] : d; };
-    std::string lbl = label ? label : "";
-    bool labelRight = !lbl.empty() && lbl[0] == '\x02';   // GUILayout.Toggle / ToggleLeft: checkbox with the text on the right
-    if (labelRight) lbl.erase(0, 1);
-    ImGui::PushID(g_gui.widget++);
-    int result = 0;
-    switch (op) {
-    case OpLabel: Prepare(nullptr, false); ImGui::TextWrapped("%s", lbl.c_str()); break;
-    case OpBoldLabel:
-        Prepare(nullptr, false);
-        ImGui::SeparatorText(lbl.c_str());
-        break;
-    case OpLabelField: {
-        std::string l = Prepare(label, true);
-        (void)l;
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(text ? text : "");
-        break;
-    }
-    case OpButton: {
-        Prepare(nullptr, false);
-        bool stretch = !InRow();
-        result = ImGui::Button(lbl.c_str(), ImVec2(stretch ? -FLT_MIN : 0, 0)) ? 1 : 0;
-        break;
-    }
-    case OpToggle: {
-        bool v = In(0) != 0;
-        if (labelRight || lbl.empty()) { Prepare(nullptr, false); result = ImGui::Checkbox((labelRight ? lbl : std::string("##t")).c_str(), &v); }
-        else { std::string l = Prepare(label, true); result = ImGui::Checkbox(l.c_str(), &v); }
-        if (out) out[0] = v ? 1.0f : 0.0f;
-        break;
-    }
-    case OpFloatField: {
-        float v = In(0);
-        std::string l = Prepare(label, true);
-        result = ImGui::DragFloat(l.c_str(), &v, 0.05f, 0, 0, "%.3f");
-        if (out) out[0] = v;
-        break;
-    }
-    case OpIntField: {
-        int v = (int)In(0);
-        std::string l = Prepare(label, true);
-        result = ImGui::DragInt(l.c_str(), &v, 0.2f);
-        if (out) out[0] = (float)v;
-        break;
-    }
-    case OpSlider: {
-        float v = In(0);
-        std::string l = Prepare(label, true);
-        result = ImGui::SliderFloat(l.c_str(), &v, In(1), In(2, 1));
-        if (out) out[0] = v;
-        break;
-    }
-    case OpIntSlider: {
-        int v = (int)In(0);
-        std::string l = Prepare(label, true);
-        result = ImGui::SliderInt(l.c_str(), &v, (int)In(1), (int)In(2, 1));
-        if (out) out[0] = (float)v;
-        break;
-    }
-    case OpTextField:
-    case OpTextArea: {
-        g_gui.text = text ? text : "";
-        std::string l = Prepare(label, true);
-        result = InputString(l.c_str(), g_gui.text, op == OpTextArea ? std::max(2, (int)In(0, 4)) : 0) ? 1 : 0;
-        if (result) g_gui.lastText = g_gui.text;
-        break;
-    }
-    case OpVector: {
-        float v[4] = {In(0), In(1), In(2), In(3)};
-        std::string l = Prepare(label, true);
-        int n = std::clamp(count, 2, 4);
-        result = (n == 2 ? ImGui::DragFloat2(l.c_str(), v, 0.05f) : n == 3 ? ImGui::DragFloat3(l.c_str(), v, 0.05f)
-                                                                     : ImGui::DragFloat4(l.c_str(), v, 0.05f)) ? 1 : 0;
-        if (out) for (int i = 0; i < n; ++i) out[i] = v[i];
-        break;
-    }
-    case OpColor: {
-        float c[4] = {In(0, 1), In(1, 1), In(2, 1), In(3, 1)};
-        std::string l = Prepare(label, true);
-        result = ImGui::ColorEdit4(l.c_str(), c, ImGuiColorEditFlags_Float) ? 1 : 0;
-        if (out) for (int i = 0; i < 4; ++i) out[i] = c[i];
-        break;
-    }
-    case OpFoldout: {
-        Prepare(nullptr, false);
-        ImGui::SetNextItemOpen(In(0) != 0, ImGuiCond_Always);
-        result = ImGui::TreeNodeEx(lbl.c_str(), ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth) ? 1 : 0;
-        break;
-    }
-    case OpHelpBox: {
-        Prepare(nullptr, false);
-        int type = (int)In(0);
-        ImVec4 col = type == 3 ? ImVec4(0.95f, 0.35f, 0.3f, 1) : type == 2 ? ImVec4(0.95f, 0.75f, 0.25f, 1) : ImVec4(0.55f, 0.75f, 0.95f, 1);
-        const char* icon = type == 3 ? "[!]" : type == 2 ? "[?]" : type == 1 ? "[i]" : "";
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-        const ImGuiStyle& st = ImGui::GetStyle();
-        float iconW = *icon ? ImGui::CalcTextSize(icon).x + st.ItemSpacing.x : 0.0f;
-        float wrapW = ImGui::GetContentRegionAvail().x - st.WindowPadding.x * 2 - iconW - 2;
-        float h = ImGui::CalcTextSize(text ? text : "", nullptr, false, wrapW).y + st.WindowPadding.y * 2 + 2;
-        ImGui::BeginChild("##help", ImVec2(-FLT_MIN, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
-        if (*icon) { ImGui::TextColored(col, "%s", icon); ImGui::SameLine(); }
-        ImGui::TextWrapped("%s", text ? text : "");
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-        break;
-    }
-    case OpPopup: {
-        std::vector<std::string> items = SplitLines(text);
-        int sel = (int)In(0);
-        std::string l = Prepare(label, true);
-        const char* preview = sel >= 0 && sel < (int)items.size() ? items[(size_t)sel].c_str() : "";
-        if (ImGui::BeginCombo(l.c_str(), preview)) {
-            for (int i = 0; i < (int)items.size(); ++i)
-                if (ImGui::Selectable(items[(size_t)i].c_str(), i == sel) && i != sel) { sel = i; result = 1; }
-            ImGui::EndCombo();
-        }
-        if (out) out[0] = (float)sel;
-        break;
-    }
-    case OpToolbar: {
-        std::vector<std::string> items = SplitLines(text);
-        int sel = (int)In(0);
-        Prepare(nullptr, false);
-        for (int i = 0; i < (int)items.size(); ++i) {
-            if (i) ImGui::SameLine(0, 2);
-            bool on = i == sel;
-            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-            if (ImGui::Button(items[(size_t)i].c_str()) && !on) { sel = i; result = 1; }
-            if (on) ImGui::PopStyleColor();
-        }
-        if (out) out[0] = (float)sel;
-        break;
-    }
-    case OpSpace:
-        if (InRow()) { ImGui::SameLine(); ImGui::Dummy(ImVec2(In(0, 6), 0)); }
-        else ImGui::Dummy(ImVec2(0, In(0, 6)));
-        break;
-    case OpSeparator: Prepare(nullptr, false); ImGui::Separator(); break;
-    case OpBeginHorizontal:
-    case OpBeginVertical:
-        Prepare(nullptr, false);
-        ImGui::BeginGroup();
-        g_gui.layouts.push_back({op == OpBeginHorizontal, true});
-        break;
-    case OpEndHorizontal:
-    case OpEndVertical:
-        if (!g_gui.layouts.empty() && g_gui.layouts.back().horizontal == (op == OpEndHorizontal)) {
-            g_gui.layouts.pop_back();
-            ImGui::EndGroup();
-        }
-        break;
-    case OpBeginScroll: {
-        Prepare(nullptr, false);
-        float h = In(2);
-        ImGui::BeginChild("##scroll", ImVec2(-FLT_MIN, h > 0 ? h : -FLT_MIN), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-        if (ImGui::IsWindowAppearing()) { ImGui::SetScrollX(In(0)); ImGui::SetScrollY(In(1)); }
-        if (out) { out[0] = ImGui::GetScrollX(); out[1] = ImGui::GetScrollY(); }
-        ++g_gui.scrolls;
-        ImGui::PopID();
-        return 1;   // the child window keeps its own id scope until EndScroll
-    }
-    case OpEndScroll:
-        if (g_gui.scrolls > 0) { --g_gui.scrolls; ImGui::EndChild(); }
-        break;
-    case OpBeginDisabled:
-        ImGui::PopID();
-        ImGui::BeginDisabled(In(0, 1) != 0);
-        ++g_gui.disabled;
-        return 1;
-    case OpEndDisabled:
-        ImGui::PopID();
-        if (g_gui.disabled > 0) { --g_gui.disabled; ImGui::EndDisabled(); }
-        return 1;
-    case OpIndent: {
-        float d = In(0) * 16.0f;
-        if (d > 0) ImGui::Indent(d);
-        else if (d < 0) ImGui::Unindent(-d);
-        g_gui.indent += d;
-        break;
-    }
-    case OpNextWidth: g_gui.nextWidth = In(0) < 0 ? -1.0f : In(0); break;
-    case OpWindowInfo:
-        if (out && count >= 4) {
-            ImVec2 a = ImGui::GetContentRegionAvail();
-            out[0] = a.x; out[1] = a.y;
-            out[2] = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ? 1.0f : 0.0f;
-            out[3] = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows) ? 1.0f : 0.0f;
-        }
-        break;
-    case OpProgressBar:
-        Prepare(nullptr, false);
-        ImGui::ProgressBar(std::clamp(In(0), 0.0f, 1.0f), ImVec2(-FLT_MIN, 0), text && *text ? text : nullptr);
-        break;
-    case OpObjectField: {
-        // A GameObject (or an object with the requested component) of the open scene; hierarchy rows can be dropped on it.
-        std::string type = text ? text : "GameObject";
-        ObjectId cur = (ObjectId)In(0);
-        Scene& scene = Engine::Get().GetScene();
-        auto matches = [&](GameObject& go) {
-            if (type == "GameObject") return true;
-            for (auto& c : go.Components()) {
-                if (type == c->TypeName()) return true;
-                if (auto* sc = dynamic_cast<ScriptComponent*>(c.get())) {
-                    const std::string& st = sc->scriptType;
-                    size_t dot = st.rfind('.');
-                    if (st == type || (dot != std::string::npos && st.substr(dot + 1) == type)) return true;
-                }
-            }
-            return false;
-        };
-        GameObject* curGo = cur ? scene.Find(cur) : nullptr;
-        std::string preview = curGo ? curGo->name + " (" + type + ")" : "None (" + type + ")";
-        std::string l = Prepare(label, true);
-        ObjectId picked = cur;
-        if (ImGui::BeginCombo(l.c_str(), preview.c_str())) {
-            if (ImGui::Selectable("None", cur == 0)) picked = 0;
-            for (GameObject* go : scene.Objects())
-                if (go && matches(*go)) {
-                    ImGui::PushID((int)go->id);
-                    if (ImGui::Selectable(go->name.c_str(), go->id == cur)) picked = go->id;
-                    ImGui::PopID();
-                }
-            ImGui::EndCombo();
-        }
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_GO")) {
-                ObjectId id = *(const ObjectId*)pl->Data;
-                if (GameObject* go = scene.Find(id); go && matches(*go)) picked = id;
-            }
-            ImGui::EndDragDropTarget();
-        }
-        result = picked != cur ? 1 : 0;
-        if (out) out[0] = (float)picked;
-        break;
-    }
-    default: break;
-    }
-    ImGui::PopID();
-    return result;
+    return -1;   // no GUI pass
 }
 
 imtk::Gui g_passTk;
@@ -759,14 +490,7 @@ void BeginGuiPass() {
         g_passTk.hovered = g_passHovered;
         imtk::g_tk = &g_passTk;
         g_gui.active = true;
-        return;
     }
-    g_gui.active = true;
-    g_gui.widget = 0;
-    g_gui.layouts.clear();
-    g_gui.scrolls = g_gui.disabled = 0;
-    g_gui.indent = 0;
-    g_gui.nextWidth = -2;
 }
 
 // Closes whatever a script left open (exceptions in OnGUI, unbalanced Begin/End calls).
@@ -775,19 +499,11 @@ void EndGuiPass() {
         imtk::End(g_passTk);
         imtk::g_tk = nullptr;
         g_gui.active = false;
-        return;
     }
-    while (!g_gui.layouts.empty()) { g_gui.layouts.pop_back(); ImGui::EndGroup(); }
-    while (g_gui.scrolls > 0) { --g_gui.scrolls; ImGui::EndChild(); }
-    while (g_gui.disabled > 0) { --g_gui.disabled; ImGui::EndDisabled(); }
-    if (g_gui.indent > 0) ImGui::Unindent(g_gui.indent);
-    else if (g_gui.indent < 0) ImGui::Indent(-g_gui.indent);
-    g_gui.indent = 0;
-    g_gui.active = false;
 }
 
-// "%#&_" shortcut spec -> modifiers + ImGui key.
-struct Shortcut { bool ctrl = false, shift = false, alt = false; ImGuiKey key = ImGuiKey_None; std::string display; };
+// "%#&_" shortcut spec -> modifiers + key (virtual-key code).
+struct Shortcut { bool ctrl = false, shift = false, alt = false; int key = gui::KeyNone; std::string display; };
 
 Shortcut ParseShortcut(const std::string& spec) {
     Shortcut s;
@@ -802,24 +518,24 @@ Shortcut ParseShortcut(const std::string& spec) {
     }
     std::string k = spec.substr(i);
     for (auto& ch : k) ch = (char)toupper((unsigned char)ch);
-    if (k.size() == 1 && k[0] >= 'A' && k[0] <= 'Z') s.key = (ImGuiKey)(ImGuiKey_A + (k[0] - 'A'));
-    else if (k.size() == 1 && k[0] >= '0' && k[0] <= '9') s.key = (ImGuiKey)(ImGuiKey_0 + (k[0] - '0'));
+    if (k.size() == 1 && k[0] >= 'A' && k[0] <= 'Z') s.key = (gui::Letter('A') + (k[0] - 'A'));
+    else if (k.size() == 1 && k[0] >= '0' && k[0] <= '9') s.key = (gui::Digit(0) + (k[0] - '0'));
     else if (k.size() >= 2 && k[0] == 'F' && std::isdigit((unsigned char)k[1])) {
         int n = std::atoi(k.c_str() + 1);
-        if (n >= 1 && n <= 12) s.key = (ImGuiKey)(ImGuiKey_F1 + (n - 1));
+        if (n >= 1 && n <= 12) s.key = (gui::Function(1) + (n - 1));
     } else {
-        static const std::pair<const char*, ImGuiKey> named[] = {
-            {"LEFT", ImGuiKey_LeftArrow}, {"RIGHT", ImGuiKey_RightArrow}, {"UP", ImGuiKey_UpArrow}, {"DOWN", ImGuiKey_DownArrow},
-            {"HOME", ImGuiKey_Home}, {"END", ImGuiKey_End}, {"PGUP", ImGuiKey_PageUp}, {"PGDN", ImGuiKey_PageDown},
-            {"INS", ImGuiKey_Insert}, {"DEL", ImGuiKey_Delete}, {"TAB", ImGuiKey_Tab}, {"SPACE", ImGuiKey_Space},
-            {"BACKSPACE", ImGuiKey_Backspace}};
+        static const std::pair<const char*, int> named[] = {
+            {"LEFT", gui::KeyLeft}, {"RIGHT", gui::KeyRight}, {"UP", gui::KeyUp}, {"DOWN", gui::KeyDown},
+            {"HOME", gui::KeyHome}, {"END", gui::KeyEnd}, {"PGUP", gui::KeyPageUp}, {"PGDN", gui::KeyPageDown},
+            {"INS", gui::KeyInsert}, {"DEL", gui::KeyDelete}, {"TAB", gui::KeyTab}, {"SPACE", gui::KeySpace},
+            {"BACKSPACE", gui::KeyBackspace}};
         for (auto& [name, key] : named) if (k == name) s.key = key;
     }
-    if (s.key == ImGuiKey_None) return s;
+    if (s.key == gui::KeyNone) return s;
     if (s.ctrl) s.display += "Ctrl+";
     if (s.shift) s.display += "Shift+";
     if (s.alt) s.display += "Alt+";
-    s.display += ImGui::GetKeyName(s.key);
+    s.display += gui::KeyName(s.key);
     return s;
 }
 
@@ -1099,12 +815,12 @@ void EditorApp::DrawScriptTopMenus() {
 
 void EditorApp::HandleScriptShortcuts() {
     RefreshScriptMenus();
-    ImGuiIO& io = ImGui::GetIO();
+    gui::IO& io = gui::GetIO();
     if (io.WantTextInput) return;
     for (auto& item : scriptMenus_) {
         if (item.key == 0 || item.path.rfind("CONTEXT/", 0) == 0) continue;
         if (item.ctrl != io.KeyCtrl || item.shift != io.KeyShift || item.alt != io.KeyAlt) continue;
-        if (ImGui::IsKeyPressed((ImGuiKey)item.key, false)) pendingMenu_.push_back({item.path, 0});
+        if (gui::IsKeyPressed(item.key, false)) pendingMenu_.push_back({item.path, 0});
     }
 }
 
@@ -1160,50 +876,44 @@ void EditorApp::UpdateScriptWindows() {
     // Panels of closed windows go away with them.
     for (auto it = scriptWindowPanels_.begin(); it != scriptWindowPanels_.end();)
         it = std::any_of(scriptWindows_.begin(), scriptWindows_.end(), [&](auto& w) { return w.id == it->first; }) ? std::next(it) : scriptWindowPanels_.erase(it);
-    if (!imguiReady_) return;
+    if (!guiReady_) return;
 
     for (auto& w : scriptWindows_) {
         std::string name = w.title + "###ew_" + w.type + "_" + std::to_string(w.index);
-        ImGuiViewport* vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.45f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(std::max(w.minW, 440.0f), std::max(w.minH, 480.0f)), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSizeConstraints(ImVec2(w.minW, w.minH), ImVec2(FLT_MAX, FLT_MAX));
+        const gui::Viewport* vp = gui::GetMainViewport();
+        gui::SetNextWindowPos(Vec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.45f));
+        gui::SetNextWindowSize(Vec2(std::max(w.minW, 440.0f), std::max(w.minH, 480.0f)));
         if (w.hasRect) {
-            ImGui::SetNextWindowPos(ImVec2(w.rect[0], w.rect[1]), ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(w.rect[2], w.rect[3]), ImGuiCond_Always);
+            gui::SetNextWindowPos(Vec2(w.rect[0], w.rect[1]));
+            gui::SetNextWindowSize(Vec2(w.rect[2], w.rect[3]));
         }
-        if (w.focus) ImGui::SetNextWindowFocus();
+        if (w.focus) gui::SetNextWindowFocus();
         bool open = true;
         ScriptWindowRoot(w.id);   // every script window is a UI Toolkit panel
         auto panel = scriptWindowPanels_.find(w.id);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         bool visible = DockBegin(name.c_str(), &open);
-        ImGui::PopStyleVar();
         if (visible) {
-            ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+            Vec2 pos = gui::GetWindowPos(), size = gui::GetWindowSize();
             Json cmd = Json::object({{"cmd", "windowGUI"}, {"id", w.id},
                                      {"rect", Json::array({pos.x, pos.y, size.x, size.y})},
-                                     {"focused", ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)}});
+                                     {"focused", gui::IsWindowFocused()}});
             // OnGUI builds UI Toolkit elements at the top of the root (above CreateGUI's content).
             scriptWindowCmd_ = cmd;
-            g_passHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows);
+            g_passHovered = gui::IsWindowHovered();
             panel->second->Draw(name.c_str());
             scriptWindowCmd_ = Json();
         }
-        ImGui::End();
+        gui::End();
         if (!open) e.Scripts().Call(Json::object({{"cmd", "windowClose"}, {"id", w.id}}));
     }
 
     if (progress_ >= 0) {   // EditorUtility.DisplayProgressBar
-        ImGuiViewport* vp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(420, 70.0f));
-        ImGui::Begin("##scriptprogress", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking);
-        if (!ToolkitWindow("Progress", [this](UITKForm& f) { BuildScriptProgressUI(f); })) {
-            ImGui::TextUnformatted(progressText_.c_str());
-            ImGui::ProgressBar(progress_, ImVec2(-FLT_MIN, 0));
-        }
-        ImGui::End();
+        const gui::Viewport* vp = gui::GetMainViewport();
+        gui::SetNextWindowPos(Vec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f - 210, vp->WorkPos.y + vp->WorkSize.y * 0.5f - 35));
+        gui::SetNextWindowSize(Vec2(420, 70.0f));
+        gui::Begin("##scriptprogress", gui::WindowTopmost);
+        ToolkitWindow("Progress", [this](UITKForm& f) { BuildScriptProgressUI(f); });
+        gui::End();
     }
 }
 
@@ -1268,7 +978,7 @@ void EditorApp::RestoreScriptWindows() {
 void EditorApp::BeginScriptGuiPass() { BeginGuiPass(); }
 
 // Runs `pass` (code that makes GUI passes: OnGUI, OnInspectorGUI, settings pages) so that it builds UI Toolkit
-// elements in `into` instead of ImGui widgets.
+// elements in `into`.
 void EditorApp::RunToolkitGui(uitk::VisualElement* into, const std::function<void()>& pass) {
     uitk::VisualElement* saved = imtk::g_into;
     imtk::g_into = into;
@@ -1297,18 +1007,6 @@ void EditorApp::RefreshScriptExtras() {
         }
 }
 
-void EditorApp::DrawScriptSettings(int scope) {
-    RefreshScriptExtras();
-    if (!scriptSettings_.is_array()) return;
-    for (auto& p : scriptSettings_) {
-        if (p.value("scope", 1) != scope) continue;
-        std::string label = p.value("label", std::string("Settings")) + "##sp" + std::to_string(p.value("index", 0));
-        if (!ImGui::CollapsingHeader(label.c_str())) continue;
-        BeginGuiPass();
-        Engine::Get().Scripts().Call(Json::object({{"cmd", "settingsGUI"}, {"index", p.value("index", 0)}, {"search", ""}}));
-        EndGuiPass();
-    }
-}
 
 // ------------------------------------------------------------------ custom tools
 void EditorApp::RefreshCustomTools() {
@@ -1394,7 +1092,7 @@ void EditorApp::UpdateScriptGizmos() {
 
 // Editor.OnSceneGUI of the selected objects' scripts and SceneView.duringSceneGui. True when a handle or the
 // scene GUI owns the mouse (the Scene view then skips picking).
-bool EditorApp::DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, int h, bool builtinHot) {
+bool EditorApp::DrawSceneHandles(UITKCanvas& view, const Vec2& imgMin, int w, int h, bool builtinHot) {
     Engine& e = Engine::Get();
     if (!e.Scripts().Ready()) return false;
     UITKCanvas& io = view;
@@ -1406,7 +1104,7 @@ bool EditorApp::DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, 
     g_scene.camUp = cam_.Up();
     g_scene.ortho = cam_.ortho;
     g_scene.min = imgMin;
-    g_scene.size = ImVec2((float)w, (float)h);
+    g_scene.size = Vec2((float)w, (float)h);
     g_scene.dl = &view;
     if (!g_scene.guiBox) {
         auto box = std::make_unique<uitk::VisualElement>();
@@ -1420,7 +1118,7 @@ bool EditorApp::DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, 
     g_scene.counter = 0;
     g_scene.guiHovered = false;
     g_scene.activeSeen = false;
-    g_scene.dl->PushClipRect(imgMin, ImVec2(imgMin.x + (float)w, imgMin.y + (float)h));
+    g_scene.dl->PushClipRect(imgMin, Vec2(imgMin.x + (float)w, imgMin.y + (float)h));
 
     Json comps = Json::array();
     for (GameObject* go : SelectedObjects())
@@ -1453,7 +1151,7 @@ bool EditorApp::DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, 
     if (g_scene.guiUsed) {
         uitk::Rect r = g_scene.guiBox->WorldBound();
         float sc = view.Host().Panel().scale;
-        ImVec2 o = view.Origin();
+        Vec2 o = view.Origin();
         g_scene.guiHovered = io.mouse.x >= o.x + r.x * sc && io.mouse.y >= o.y + r.y * sc && io.mouse.x < o.x + r.Right() * sc && io.mouse.y < o.y + r.Bottom() * sc;
     }
     EndGuiPass();
@@ -1557,7 +1255,6 @@ void EditorApp::DrawManagedInspector(ScriptComponent& sc) {
     BeginGuiPass();
     Json r = e.Scripts().Call(cmd);
     if (r.is_object() && r.contains("multi") && !r.value("multi", true)) {   // editor without [CanEditMultipleObjects]
-        if (!imtk::g_tk) ImGui::TextDisabled("Multi-object editing is not supported by this inspector.");
         cmd["targets"] = Json::array({target(sc)});
         r = e.Scripts().Call(cmd);
     }

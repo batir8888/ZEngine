@@ -1,6 +1,6 @@
 // Prism Engine editor — modal dialogs (unsaved changes, delete asset, new project, build, save layout, Safe Mode,
-// unsaved prefab), the script progress bar and the Game view statistics on UI Toolkit. Dialogs stay ImGui modal
-// popups (they block the editor and centre themselves); their content is a toolkit panel.
+// unsaved prefab), the script progress bar and the Game view statistics on UI Toolkit. Dialogs are modal windows
+// (they block the editor and centre themselves) with a title strip; their content is a toolkit panel.
 #include <format>
 
 #include "EditorApp.h"
@@ -44,6 +44,8 @@ const char* kDialogUss = R"USS(
 .ed-modal > .dlg { flex-grow: 0; }
 .dlg-list .unity-label { padding: 0; }
 .progress .unity-progress-bar { margin: 6px 0 0 0; }
+.dlg-title { flex-grow: 1; padding: 0 10px; -unity-text-align: middle-left; -unity-font-style: bold; background-color: #2B2B30;
+             border-bottom-width: 1px; border-color: #141416; white-space: nowrap; }
 )USS";
 
 void UseStyles(UITKForm& f) {
@@ -56,28 +58,43 @@ std::string Buf(const char* b) { return b; }
 
 void EditorApp::DrawDialogsUITK() {
     const char* name = "##Dialog";
-    ImVec2 size(460, 150);
+    Vec2 size(460, 150);
     switch (dialog_) {
         case Dialog::UnsavedChanges: name = "Unsaved Changes##dlg"; size = {440, 84}; break;
         case Dialog::DeleteAsset: name = "Delete Asset##dlg"; size = {460, 106}; break;
         case Dialog::NewProject: name = "New Project##dlg"; size = {560, 136}; break;
-        case Dialog::BuildResult: name = "Build Player##dlg"; size = dialogText_.empty() ? ImVec2(560, 140) : ImVec2(600, 300); break;
+        case Dialog::BuildResult: name = "Build Player##dlg"; size = dialogText_.empty() ? Vec2(560, 140) : Vec2(600, 300); break;
         case Dialog::Rename: name = "Rename##dlg"; break;
         case Dialog::SaveLayout: name = "Save Layout##dlg"; size = {440, 112}; break;
         case Dialog::SafeMode: name = "Script Compilation Errors##dlg"; size = {600, 140}; break;
         case Dialog::PrefabUnsaved: name = "Unsaved Prefab##dlg"; size = {460, 84}; break;
         default: break;
     }
-    ImGui::OpenPopup(name);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(size.x, size.y + ImGui::GetFrameHeight()));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    bool open = ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
-    ImGui::PopStyleVar();
-    if (!open) return;
+    BeginModal(name, size);
     ToolkitWindow("Dialog", [this](UITKForm& f) { BuildDialogUI(f); });
-    if (dialog_ == Dialog::None) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
+    gui::End();
+}
+
+// A modal window centred on the main window above the dimmed editor, with a title strip (the text before "##").
+// The caller fills it at the cursor and ends it with gui::End().
+void EditorApp::BeginModal(const char* title, Vec2 contentSize) {
+    const float titleH = 26.0f;
+    const gui::Viewport* vp = gui::GetMainViewport();
+    gui::SetNextWindowPos(vp->Pos);
+    gui::SetNextWindowSize(vp->Size);
+    gui::Begin("##modaldim", gui::WindowNoInputs | gui::WindowTopmost);
+    gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
+    gui::AddRectFilled(vp->Pos, Vec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), gui::Rgba(0, 0, 0, 100));
+    gui::End();
+    Vec2 size(contentSize.x, contentSize.y + titleH);
+    Vec2 c = vp->GetCenter();
+    gui::SetNextWindowPos(Vec2(std::floor(c.x - size.x * 0.5f), std::floor(c.y - size.y * 0.5f)));
+    gui::SetNextWindowSize(size);
+    gui::Begin(title, gui::WindowModal | gui::WindowTopmost);
+    gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
+    std::string text = title;
+    if (size_t h = text.find("##"); h != std::string::npos) text.resize(h);
+    ToolkitWindow(("Modal Title " + text).c_str(), [text](UITKForm& f) { UseStyles(f); f.Text(text, "dlg-title"); }, nullptr, titleH);
 }
 
 void EditorApp::BuildDialogUI(UITKForm& f) {
@@ -208,16 +225,11 @@ void EditorApp::BuildDialogUI(UITKForm& f) {
     });
 }
 
-void EditorApp::ToolkitModal(const char* title, ImVec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open) {
-    if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+void EditorApp::ToolkitModal(const char* title, Vec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open) {
+    (void)open;   // the caller stops calling when the modal closes
     // Content height from the last frame's layout (the first frame uses a guess).
     float h = size.y > 0 ? size.y : (modalHeights_.count(title) ? modalHeights_[title] : 120.0f);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(size.x, h + ImGui::GetFrameHeight()));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    bool visible = ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
-    ImGui::PopStyleVar();
-    if (!visible) return;
+    BeginModal(title, Vec2(size.x, h));
     std::string key = std::string("Modal ") + title;
     ToolkitWindow(key.c_str(), build);
     if (size.y <= 0)
@@ -228,8 +240,7 @@ void EditorApp::ToolkitModal(const char* title, ImVec2 size, const std::function
             float want = std::ceil(content->Layout().h * w->Host()->Panel().scale);
             if (want > 0) modalHeights_[title] = want;
         }
-    if (!open()) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
+    gui::End();
 }
 
 void EditorApp::BuildStatusBarUI(UITKForm& f) {
@@ -260,7 +271,7 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
     icon->generateVisualContent = [running](Painter& p, const Rect& r) {
         float cx = r.w * 0.5f, cy = r.h * 0.5f;
         if (running() > 0) {   // spinner
-            float a0 = (float)ImGui::GetTime() * 6.0f;
+            float a0 = (float)gui::GetTime() * 6.0f;
             p.BeginPath();
             for (int i = 0; i <= 12; ++i) {
                 float a = a0 + i * 0.4f;
@@ -286,7 +297,7 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
         float rad[4] = {3, 3, 3, 3};
         Color c{0.3f, 0.55f, 0.95f, 1};
         if (t->progress < 0 && t->status == 0) {   // indeterminate: a sliding segment
-            float frac = std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f);
+            float frac = std::fmod((float)gui::GetTime() * 0.6f, 1.0f);
             float x0 = std::max(0.0f, frac - 0.3f) * r.w, x1 = std::min(1.0f, frac) * r.w;
             p.FillRect({x0, 0, x1 - x0, r.h}, c, rad);
         } else {

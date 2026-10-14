@@ -1,11 +1,10 @@
 // Window layouts (FR-UI-03): built-in presets and named user layouts (dock state + open panels) that can be saved,
 // switched, deleted and reset. User layouts live in %APPDATA%\PrismEngine\Layouts.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
-#include "imgui.h"
-#include "imgui_internal.h"
 
 namespace prism::editor {
 
@@ -102,7 +101,6 @@ void EditorApp::ApplyLayout(const std::string& name) {
     for (const char* p : kPresets)
         if (name == p) {
             layoutPreset_ = name;
-            resetLayout_ = true;   // rebuilt by BeginDockspace with the preset's splits
             pendingDockTree_ = PresetTree(name);
             ApplyPanelState(Json::object());
             currentLayout_ = name;
@@ -112,9 +110,8 @@ void EditorApp::ApplyLayout(const std::string& name) {
     std::string text;
     if (!ReadTextFile(LayoutDir() / (Widen(name) + L".json"), text)) { SetStatus("Layout '" + name + "' not found"); return; }
     Json j = Json::parse(text, nullptr, false);
-    if (!j.is_object() || !j.contains("ini")) return;
+    if (!j.is_object()) return;
     ApplyPanelState(j.value("panels", Json::object()));
-    pendingLayoutIni_ = j["ini"].get<std::string>();   // loaded before the next frame starts
     if (j.contains("dock")) pendingDockTree_ = j["dock"];
     currentLayout_ = name;
     SavePreferences();
@@ -124,11 +121,9 @@ void EditorApp::SaveLayout(const std::string& name) {
     if (name.empty()) return;
     for (const char* p : kPresets)
         if (name == p) { SetStatus("'" + name + "' is a built-in layout; choose another name"); return; }
-    size_t size = 0;
-    const char* ini = ImGui::SaveIniSettingsToMemory(&size);
     std::error_code ec;
     fs::create_directories(LayoutDir(), ec);
-    Json j = Json::object({{"ini", std::string(ini, size)}, {"panels", PanelState()}});
+    Json j = Json::object({{"panels", PanelState()}});
     if (!Dock().Empty()) j["dock"] = Dock().Save();
     WriteTextFile(LayoutDir() / (Widen(name) + L".json"), j.dump(1));
     currentLayout_ = name;
@@ -143,71 +138,7 @@ void EditorApp::DeleteLayout(const std::string& name) {
     SavePreferences();
 }
 
-// Called between frames: applying .ini data inside a frame would fight the windows being submitted.
-void EditorApp::ApplyPendingLayout() {
-    if (pendingLayoutIni_.empty()) return;
-    ImGui::ClearIniSettings();
-    ImGui::LoadIniSettingsFromMemory(pendingLayoutIni_.c_str(), pendingLayoutIni_.size());
-    pendingLayoutIni_.clear();
-}
 
-void EditorApp::BuildLayout(unsigned dockId) {
-    const std::string preset = layoutPreset_.empty() ? std::string("Default") : layoutPreset_;
-    layoutPreset_.clear();
-    if (preset == "Default") { BuildDefaultLayout(dockId); return; }
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::DockBuilderRemoveNode(dockId);
-    ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
-    ImGui::DockBuilderSetNodeSize(dockId, ImVec2(vp->WorkSize.x, vp->WorkSize.y - 40.0f));
-    ImGuiID rest = dockId;
-    if (preset == "2 by 3") {
-        // Scene over Game on the left; Hierarchy, Project and Inspector as columns.
-        ImGuiID views = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.55f, nullptr, &rest);
-        ImGuiID game = ImGui::DockBuilderSplitNode(views, ImGuiDir_Down, 0.5f, nullptr, &views);
-        ImGuiID inspector = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.42f, nullptr, &rest);
-        ImGuiID project = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.5f, nullptr, &rest);
-        ImGui::DockBuilderDockWindow("Scene", views);
-        ImGui::DockBuilderDockWindow("Game", game);
-        ImGui::DockBuilderDockWindow("Hierarchy", rest);
-        ImGui::DockBuilderDockWindow("Project", project);
-        ImGui::DockBuilderDockWindow("Console", project);
-        ImGui::DockBuilderDockWindow("Inspector", inspector);
-    } else if (preset == "4 Split") {
-        // Four quadrants: Scene, Game / Hierarchy+Project, Inspector+Console.
-        ImGuiID right = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.5f, nullptr, &rest);
-        ImGuiID bottomLeft = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.5f, nullptr, &rest);
-        ImGuiID bottomRight = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.5f, nullptr, &right);
-        ImGui::DockBuilderDockWindow("Scene", rest);
-        ImGui::DockBuilderDockWindow("Game", right);
-        ImGui::DockBuilderDockWindow("Hierarchy", bottomLeft);
-        ImGui::DockBuilderDockWindow("Project", bottomLeft);
-        ImGui::DockBuilderDockWindow("Inspector", bottomRight);
-        ImGui::DockBuilderDockWindow("Console", bottomRight);
-    } else if (preset == "Tall") {
-        // Tall Scene/Game; Hierarchy over Project in one column; Inspector on the right.
-        ImGuiID inspector = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.24f, nullptr, &rest);
-        ImGuiID column = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.28f, nullptr, &rest);
-        ImGuiID project = ImGui::DockBuilderSplitNode(column, ImGuiDir_Down, 0.5f, nullptr, &column);
-        ImGui::DockBuilderDockWindow("Scene", rest);
-        ImGui::DockBuilderDockWindow("Game", rest);
-        ImGui::DockBuilderDockWindow("Hierarchy", column);
-        ImGui::DockBuilderDockWindow("Project", project);
-        ImGui::DockBuilderDockWindow("Console", project);
-        ImGui::DockBuilderDockWindow("Inspector", inspector);
-    } else {   // Wide
-        // Wide Scene/Game on top; Hierarchy, Project, Console below; Inspector on the right.
-        ImGuiID inspector = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.22f, nullptr, &rest);
-        ImGuiID bottom = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.38f, nullptr, &rest);
-        ImGuiID project = ImGui::DockBuilderSplitNode(bottom, ImGuiDir_Right, 0.7f, nullptr, &bottom);
-        ImGui::DockBuilderDockWindow("Scene", rest);
-        ImGui::DockBuilderDockWindow("Game", rest);
-        ImGui::DockBuilderDockWindow("Hierarchy", bottom);
-        ImGui::DockBuilderDockWindow("Project", project);
-        ImGui::DockBuilderDockWindow("Console", project);
-        ImGui::DockBuilderDockWindow("Inspector", inspector);
-    }
-    ImGui::DockBuilderFinish(dockId);
-}
 
 void EditorApp::DrawLayoutMenu() {
     if (!menu::BeginMenu("Layouts")) return;

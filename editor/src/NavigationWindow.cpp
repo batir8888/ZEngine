@@ -1,9 +1,9 @@
 // Navigation in the editor (FR-WLD-04): baking NavMeshSurfaces into .navmesh assets, area names and costs, and the
 // navmesh / agent path overlay in the Scene view.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "ImTk.h"
 #include "DockUITK.h"
-#include "imgui.h"
 
 namespace prism::editor {
 
@@ -76,10 +76,10 @@ void EditorApp::DrawNavSurfaceInspector(NavMeshSurface& s) {
 }
 
 void EditorApp::DrawNavigationWindow() {
-    ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Navigation", &showNavigation_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(520, 460));
+    if (!DockBegin("Navigation", &showNavigation_)) { gui::End(); return; }
     ToolkitWindow("Navigation", [this](UITKForm& f) { BuildNavigationUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 // Navmesh outline (bright) and cell connections (faint) in the Scene view; agents' paths on top.

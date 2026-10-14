@@ -116,6 +116,7 @@ struct UIBatch {
     uint32_t first = 0, count = 0;
     bool clipped = false;         // clip to (x0, y0, x1, y1) pixels
     float clip[4] = {0, 0, 0, 0};
+    void* view = nullptr;         // a GPU view (ID3D11ShaderResourceView*) used instead of `texture`
 };
 
 struct UIDrawData {

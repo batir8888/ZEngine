@@ -172,7 +172,7 @@ void ShowSearchPopup(uitk::Panel& panel, Vec2 pos, float width, std::vector<std:
 std::shared_ptr<uitk::StyleSheet> FormSheet();
 
 // An editor window drawn with a toolkit panel: built on first use, then synced and drawn every frame inside the
-// current ImGui window.
+// current window.
 class UITKWindow {
 public:
     // height > 0: a strip of that height (toolbars) instead of all the available space.

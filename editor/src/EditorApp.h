@@ -1,7 +1,6 @@
 // Prism Editor — application state and panels.
 #pragma once
 
-#include <imgui.h>
 
 #include <deque>
 #include <functional>
@@ -10,6 +9,7 @@
 #include <set>
 
 #include "prism/Engine.h"
+#include "Gui.h"
 #include "prism/Model.h"
 #include "prism/Picking.h"
 #include "prism/Prefab.h"
@@ -99,7 +99,7 @@ private:
 
 // A key with modifiers ("Ctrl+Shift+S").
 struct KeyCombo {
-    int key = 0;   // ImGuiKey, 0 = none
+    int key = 0;   // virtual-key code, 0 = none
     bool ctrl = false, shift = false, alt = false;
     bool Empty() const { return key == 0; }
     bool operator==(const KeyCombo& o) const { return key == o.key && ctrl == o.ctrl && shift == o.shift && alt == o.alt; }
@@ -137,6 +137,9 @@ struct SnapSettings {
     float gridSize = 1.0f;
 };
 
+// Heights of the main menu bar and the status bar (the work area lies between them).
+constexpr float kMenuBarHeight = 25.0f, kStatusBarHeight = 25.0f;
+
 class EditorApp {
 public:
     int Run(const std::vector<std::wstring>& args);
@@ -144,8 +147,8 @@ public:
 private:
     // lifecycle
     bool InitGraphics();
-    void InitImGui();
-    void ShutdownImGui();
+    void InitGui();
+    void ShutdownGui();
     bool OpenProject(const fs::path& root);
     void RelaunchWithProject(const fs::path& root);
     void MainLoop();
@@ -215,15 +218,15 @@ private:
     void DrawProject();
     void DrawConsole();
     void DrawSceneView();
-    bool DrawOrientationGizmo(UITKCanvas& dl, const ImVec2& imgMin, float width);   // true while the mouse is over it
+    bool DrawOrientationGizmo(UITKCanvas& dl, const Vec2& imgMin, float width);   // true while the mouse is over it
     // Scene visibility / pickability (editor only; persisted per scene in Library/SceneVisibility.json).
     void SyncSceneVisibility();
-    void DrawVisibilityToggles(GameObject& go, const ImVec2& rowMin, const ImVec2& rowMax);
+    void DrawVisibilityToggles(GameObject& go, const Vec2& rowMin, const Vec2& rowMax);
     void SaveSceneVisibility();
     void SetSceneFlag(std::unordered_set<ObjectId>& set, GameObject& go, bool on, bool recursive);
     bool IsSceneHidden(ObjectId id) const { return sceneHidden_.count(id) != 0; }
     bool IsPickable(ObjectId id) const { return !sceneHidden_.count(id) && !scenePickLocked_.count(id); }
-    void BoxSelect(const ImVec2& a, const ImVec2& b, const ImVec2& imgMin, const ImVec2& imgSize, bool additive);
+    void BoxSelect(const Vec2& a, const Vec2& b, const Vec2& imgMin, const Vec2& imgSize, bool additive);
     void AlignSceneView(const Vec3& forward);
     void DrawGameView();
     void DrawStartScreen();
@@ -245,9 +248,8 @@ private:
     void OpenControllerInEditor(const std::string& path);
     bool AnimationAutomation(const std::string& command);   // test driver hooks
     GameObject* CreateUIElement(const std::string& kind);
-    void UpdateUIEditing(ImVec2 imgMin, int iw, int ih, float scale = 1.0f);
+    void UpdateUIEditing(Vec2 imgMin, int iw, int ih, float scale = 1.0f);
     void DrawDialogs();
-    void BuildDefaultLayout(unsigned dockId);
 
     // Commands and shortcuts (Shortcuts.cpp).
     struct Command {
@@ -292,7 +294,7 @@ private:
     void OpenSearch();
     void DrawSearch();
     // Layouts (Layouts.cpp).
-    std::string currentLayout_ = "Default", layoutPreset_, pendingLayoutIni_;
+    std::string currentLayout_ = "Default", layoutPreset_;
     std::vector<std::string> UserLayouts() const;
     fs::path LayoutDir() const;
     Json PanelState() const;
@@ -300,8 +302,6 @@ private:
     void ApplyLayout(const std::string& name);
     void SaveLayout(const std::string& name);
     void DeleteLayout(const std::string& name);
-    void ApplyPendingLayout();
-    void BuildLayout(unsigned dockId);
     void DrawLayoutMenu();
     // Status bar and background tasks (Tasks.cpp).
     struct BackgroundTask {
@@ -327,7 +327,7 @@ private:
         std::string path, shortcut;   // shortcut: display text ("Ctrl+Shift+T")
         int priority = 1000;
         bool validate = false;
-        int key = 0;                  // ImGuiKey, 0 = none
+        int key = 0;                  // virtual-key code, 0 = none
         bool ctrl = false, shift = false, alt = false;
     };
     std::vector<ScriptMenuItem> scriptMenus_;
@@ -358,7 +358,7 @@ private:
     bool HasManagedInspector(const std::string& scriptType);
     void ApplyScriptChanges(const Json& changes);
     void UpdateScriptGizmos();
-    bool DrawSceneHandles(UITKCanvas& view, const ImVec2& imgMin, int w, int h, bool builtinHot);
+    bool DrawSceneHandles(UITKCanvas& view, const Vec2& imgMin, int w, int h, bool builtinHot);
     static void RunToolkitGui(uitk::VisualElement* into, const std::function<void()>& pass);
     void ScriptSettingsUI(UITKForm& f, int scope);
     std::map<std::string, std::unique_ptr<UIToolkitHost>> overlayGuiHosts_;   // [Overlay] panels from scripts
@@ -421,7 +421,7 @@ private:
     bool showBuild_ = false, lastBuildLoaded_ = false;
     BuildReport lastBuild_;
     void AddComponentPopup(GameObject& go);
-    ImU32 sheetCellOutline_ = 0;   // outline of the next DrawSheetCell item
+    gui::Col32 sheetCellOutline_ = 0;   // outline of the next DrawSheetCell item
     std::vector<std::pair<std::string, std::string>> AssetPickerEntries(const std::string& assetType);
     bool AssetPicker(const char* label, std::string& ref, const char* assetType);
     std::string AssetDisplayName(const std::string& ref) const;
@@ -437,7 +437,6 @@ private:
     bool ToolHas(int kind) const;
     void RectFrame(GameObject& go, RectInfo& r) const;
     bool NearestVertex(GameObject* only, const Vec2& mouse, float maxPx, Vec3& out);
-    void DrawSnapMenu();
     // Physics debugger (FR-PHY-04).
     struct PhysicsDebugOptions { bool colliders = false, contacts = false, selectedOnly = false; } physDebug_;
     struct PhysicsDebugStats { int colliders = 0, awake = 0, sleeping = 0, contacts = 0; } physDebugStats_;
@@ -491,14 +490,13 @@ private:
     bool showUitkDebugger_ = false;
     std::unique_ptr<UIToolkitHost> uitkDebugger_;
     void DrawUIToolkitDebugger();
-    // Console on UI Toolkit (ConsoleUITK.cpp); the IMGUI console stays available as a fallback.
+    // Console on UI Toolkit (ConsoleUITK.cpp).
     std::unique_ptr<UIToolkitHost> uitkConsole_;
     void DrawUITKConsole();
-    // Hierarchy and Project on UI Toolkit (HierarchyUITK.cpp, ProjectUITK.cpp); IMGUI versions remain selectable.
+    // Hierarchy and Project on UI Toolkit (HierarchyUITK.cpp, ProjectUITK.cpp).
     // Other editor windows on UI Toolkit (UITKForm.h): one panel per window, built on first use.
     std::map<std::string, std::unique_ptr<UITKWindow>> uitkWindows_;
-    // Draws the current ImGui window's content with a toolkit panel made by `build`; false when the IMGUI version
-    // is selected (Window > UI Toolkit).
+    // Draws the current window's content with a toolkit panel made by `build`.
     bool ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0, float width = 0);
     // Asset reference field (picker, drag & drop, ping) for toolkit forms; refs are GUIDs or "builtin:..." names.
     ObjectField* AssetField(UITKForm& f, const std::string& label, std::function<std::string()> get,
@@ -526,9 +524,8 @@ private:
     void BuildStartUI(UITKForm& f);
     void BuildSceneToolbarUI(UITKForm& f);
     void BuildGameToolbarUI(UITKForm& f);
-    ImVec2 ToScreen(uitk::VisualElement* e, Vec2 p);
-    void OpenSnapPopup(ImVec2 at);
-    std::string scenePopup_;          // ImGui popup the Scene toolbar asked for
+    Vec2 ToScreen(uitk::VisualElement* e, Vec2 p);
+    void OpenSnapPopup(Vec2 at);
     bool gameCustomRow_ = false;      // Game toolbar: custom size row shown
     void BuildAnimationToolbarUI(UITKForm& f);
     void BuildAnimationPropertiesUI(UITKForm& f);
@@ -541,9 +538,9 @@ private:
     void BuildTimelineInspectorUI(UITKForm& f);
     bool timelineChanged_ = false, timelineEdited_ = false;
     void BuildTimelineTracksUI(UITKForm& f);
-    ImU32 TrackColorOf(const std::string& type) const;
+    gui::Col32 TrackColorOf(const std::string& type) const;
     std::string TrackBindingComponent(const std::string& type) const;
-    // Like ToolkitWindow, also when the IMGUI fallbacks are selected (parts that have no IMGUI version).
+    // Like ToolkitWindow (a panel inside a window that has other parts).
     bool ToolkitPanel(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0, float width = 0);   // set by the toolkit Timeline panels
     void BuildTilePaletteHeaderUI(UITKForm& f);
     void BuildTilePaletteStatusUI(UITKForm& f);
@@ -555,7 +552,7 @@ private:
     void DrawShaderGraphPreviews();
     void CreateGraphNode(const std::string& created);
     void OpenAddNodeMenu();
-    void ShowMenuItems(std::vector<uitk::MenuItem> items, ImVec2 screenPos);
+    void ShowMenuItems(std::vector<uitk::MenuItem> items, Vec2 screenPos);
     // Modal dialogs on UI Toolkit (DialogsUITK.cpp) and their shared actions.
     void DrawDialogsUITK();
     void BuildDialogUI(UITKForm& f);
@@ -569,9 +566,10 @@ private:
     void SaveDockTree();
     void FocusWindow(const std::string& name);
     Json pendingDockTree_;
-    // A modal dialog with UI Toolkit content (ImGui modal popup: blocks the editor, centred). It stays open while
+    void BeginModal(const char* title, Vec2 contentSize);
+    // A modal dialog with UI Toolkit content (a modal window: blocks the editor, centred). It stays open while
     // `open` returns true; the content sizes the dialog (height 0: measured from the content).
-    void ToolkitModal(const char* title, ImVec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open);
+    void ToolkitModal(const char* title, Vec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open);
     std::map<std::string, float> modalHeights_;
     void BuildStatusBarUI(UITKForm& f);
     void UpdateLastLog();
@@ -583,12 +581,12 @@ private:
     void BuildMainMenus();
     void BuildMenuBarUI(UITKForm& f);
     // Opens a context menu built by `build` at a screen position (the mouse when omitted).
-    void OpenMenu(std::function<void()> build, ImVec2 screenPos = ImVec2(-1, -1));
+    void OpenMenu(std::function<void()> build, Vec2 screenPos = Vec2(-1, -1));
     void RunMenuActivations();
     // A small settings form in a popup at a screen position (closes on Escape or a click outside).
-    void OpenPopupForm(std::function<void(UITKForm&)> build, ImVec2 screenPos, float width);
+    void OpenPopupForm(std::function<void(UITKForm&)> build, Vec2 screenPos, float width);
     // A searchable list popup; `pick` runs at the start of the next frame.
-    void OpenSearchList(std::vector<std::pair<std::string, Json>> items, std::function<void(const Json&)> pick, ImVec2 screenPos, float width = 280);
+    void OpenSearchList(std::vector<std::pair<std::string, Json>> items, std::function<void(const Json&)> pick, Vec2 screenPos, float width = 280);
     UIToolkitHost& MenuPopupHost();
     std::unique_ptr<UITKForm> popupForm_;
     uint32_t popupFormLayer_ = 0;
@@ -598,9 +596,9 @@ private:
     std::unique_ptr<UIToolkitHost> menuPopups_;
     std::vector<std::pair<std::function<void()>, std::vector<int>>> menuActivations_;
     int menuBarOpen_ = -1;            // index of the open main menu (-1: none)
-    ImVec2 menuBarOrigin_{0, 0};
+    Vec2 menuBarOrigin_{0, 0};
     bool menuPopupFocus_ = false;
-    ImVec2 OverlayContentSize(const std::string& id);   // built-in overlays on UI Toolkit (OverlaysUITK.cpp)
+    Vec2 OverlayContentSize(const std::string& id);   // built-in overlays on UI Toolkit (OverlaysUITK.cpp)
     void BuildOverlayUI(UITKForm& f, const std::string& id);
     std::pair<int, int> gameStatsScreen_{0, 0};
     float gameStatsScale_ = 1;
@@ -610,7 +608,7 @@ private:
     std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;
     void DrawUITKHierarchy();
     void DrawUITKProject();
-    // Shared IMGUI menus and actions of the Hierarchy and Project windows (used by both implementations).
+    // Menus and actions of the Hierarchy and Project windows.
     bool DrawHierarchyContextItems(GameObject& go);
     void DrawHierarchyCreateItems();
     void DropOnHierarchyObject(GameObject* go, const std::string& type, const std::string& value);
@@ -630,7 +628,7 @@ private:
     void DrawUIBuilder();
     bool UIBuilderTestCommand(const std::string& c);
 
-    // Inspector on UI Toolkit (InspectorUITK.cpp); the IMGUI inspector stays available as a fallback.
+    // Inspector on UI Toolkit (InspectorUITK.cpp).
     std::unique_ptr<UIToolkitHost> uitkInspector_;
     std::string uitkInspectorSig_;
     std::unordered_map<std::string, bool> uitkFolds_;
@@ -669,9 +667,8 @@ private:
         int sliceCols = 1, sliceRows = 1;
     } tiles_;
     Tilemap* TileTarget();
-    bool DrawTileSprite(const std::string& tileRef, ImVec2 size, int frameOverride);
-    bool DrawSheetCell(const std::string& sheet, int columns, int rows, int frame, ImVec2 size, Color tint, ImDrawList* dl = nullptr,
-                       ImVec2 at = ImVec2(0, 0));
+    bool DrawTileSprite(const std::string& tileRef, Vec2 size, int frameOverride);
+    bool DrawSheetCell(const std::string& sheet, int columns, int rows, int frame, Vec2 size, Color tint);
     std::string CreateTileAsset(const std::string& folder, const std::string& name, const TileAsset& t);
     std::string CreatePaletteAsset(const std::string& folder, const std::string& name);
     int SliceSheetIntoPalette(const std::string& paletteRef, const std::string& sheetPath, int columns, int rows);
@@ -691,7 +688,7 @@ private:
         ShaderGraph graph;
         Json lastSaved, lastState;
         std::vector<Json> undo, redo;
-        ImVec2 pan{40, 40}, addAt{0, 0};
+        Vec2 pan{40, 40}, addAt{0, 0};
         int selected = -1, dragFromNode = -1, dragFromPort = 0, connectFromNode = -1, connectFromPort = 0, previewNode = -1, previewPort = 0;
         // Canvas interaction: node being moved, inline field being dragged, node of the context menu.
         int dragNode = -1, fieldNode = -1, fieldPort = 0, fieldComp = 0, ctxNode = -1;
@@ -767,7 +764,6 @@ private:
     void VcsRun(const std::string& label, std::function<VcsResult(VcsProvider&, const fs::path&)> op, std::vector<std::string> touched = {});
     void VcsRequestRevert(const std::vector<std::string>& paths);
     const VcsState* VcsStateOf(const std::string& path) const;
-    void DrawVcsBadge(ImDrawList* dl, const std::string& path, ImVec2 corner);
     void DrawVcsAssetInfo(const std::string& path);
     void DrawVcsPopups();
     void DrawVersionControl();
@@ -800,11 +796,11 @@ private:
         std::string id, title;
         bool visible = true, collapsed = false;
         int dock = 1;                 // 0 floating, 1 top left, 2 top right, 3 bottom left, 4 bottom right
-        ImVec2 pos{20, 60};           // floating position relative to the view
+        Vec2 pos{20, 60};           // floating position relative to the view
         bool custom = false;          // [Overlay] from scripts
         std::string type;
         bool available = true;
-        ImVec2 lastSize{120, 60};
+        Vec2 lastSize{120, 60};
     };
     bool OverlayContextItems(OverlayState& o);   // overlay header menu (Overlays.cpp)
     // Overlays as elements of the Scene view canvas panel (OverlaysUITK.cpp).
@@ -817,7 +813,7 @@ private:
     std::map<std::string, SceneOverlayUI> sceneOverlayUI_;
     uitk::VisualElement* sceneOverlayLayer_ = nullptr;
     std::string overlayDragId_;
-    ImVec2 overlayDragOffset_{0, 0};
+    Vec2 overlayDragOffset_{0, 0};
     bool UpdateSceneOverlaysUITK(UITKCanvas& view);
     std::vector<OverlayState> overlays_;
     int overlaysGen_ = -1;
@@ -827,14 +823,11 @@ private:
     void LoadOverlays();
     void SaveOverlays();
     void DrawOverlayMenu();
-    void DrawOverlayContent(OverlayState& o);
-    bool DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize);
     void BeginScriptGuiPass();
     // [SettingsProvider] pages and [Shortcut] commands from scripts.
     Json scriptSettings_ = Json::array();
     int scriptExtrasGen_ = -1;
     void RefreshScriptExtras();
-    void DrawScriptSettings(int scope);
     void EndScriptGuiPass();
     SnapSettings snap_;
     bool snapMenuRequest_ = false;
@@ -853,8 +846,9 @@ private:
     Window window_;
     Renderer renderer_;
     std::shared_ptr<RenderTarget> sceneRT_, gameRT_;
-    ImVec2 sceneSize_{0, 0}, gameSize_{0, 0};
-    bool imguiReady_ = false;
+    Vec2 sceneSize_{0, 0}, gameSize_{0, 0};
+    bool guiReady_ = false;
+    bool searchShown_ = false;   // the search window was shown last frame
 
     fs::path exeDir_;
     fs::path projectRoot_;
@@ -884,7 +878,7 @@ private:
     bool visibilityLoaded_ = false;
     // Rectangle selection in the Scene view.
     bool boxArmed_ = false, boxActive_ = false;
-    ImVec2 boxStart_{0, 0};
+    Vec2 boxStart_{0, 0};
     // Animated view alignment (orientation gizmo).
     bool viewAnim_ = false;
     float viewAnimT_ = 0;
@@ -896,7 +890,7 @@ private:
     bool showGizmos_ = true;
     GizmoState gizmo_;
     int cameraDrag_ = 0;   // 0 none, 1 fly, 2 pan, 3 orbit
-    ImVec2 sceneImageMin_{0, 0};
+    Vec2 sceneImageMin_{0, 0};
     bool sceneHovered_ = false, sceneFocused_ = false;
     bool gameHovered_ = false, gameFocused_ = false;
     // Game view (FR-PLY-02).
@@ -972,7 +966,7 @@ private:
     double statusUntil_ = 0;
     void SetStatus(const std::string& s);
 
-    // UI test driver: replays scripted input through ImGui (no real mouse involved).
+    // UI test driver: replays scripted input through the window layer (no real mouse involved).
     struct AutoStep { int frame; std::string op; Json arg; };
     std::vector<AutoStep> autoSteps_;
     fs::path autoScript_;

@@ -5,8 +5,8 @@
 #include <cctype>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/Assets.h"
 #include "prism/Engine.h"
 
@@ -173,70 +173,7 @@ void EditorApp::ActivateSearchHit(const SearchHit& hit) {
 }
 
 void EditorApp::DrawSearch() {
-    if (!showSearch_) return;
-    { DrawSearchUITK(); return; }
-    Engine& e = Engine::Get();
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 70), ImGuiCond_Always, ImVec2(0.5f, 0));
-    ImGui::SetNextWindowSize(ImVec2(std::min(640.0f, vp->WorkSize.x - 40), 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(300, 0), ImVec2(FLT_MAX, vp->WorkSize.y * 0.7f));
-    ImGui::SetNextWindowFocus();
-    if (!ImGui::Begin("##search", &showSearch_, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
-                                                    ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::End();
-        return;
-    }
-    if (searchFocus_) { ImGui::SetKeyboardFocusHere(); searchFocus_ = false; }
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    if (InputString("##searchbox", searchText_)) searchSelected_ = 0;
-    if (searchText_.empty()) {
-        ImVec2 r = ImGui::GetItemRectMin();
-        ImGui::GetWindowDrawList()->AddText(ImVec2(r.x + 6, r.y + 3), ImGui::GetColorU32(ImGuiCol_TextDisabled),
-                                            "Search everything   (> commands, h: scene, p: assets, s: settings, t:Type, tag:Name)");
-    }
-
-    std::vector<SearchHit> hits = SearchHits();
-
-    ImGuiIO& io = ImGui::GetIO();
-    if (!hits.empty()) {
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) searchSelected_ = std::min(searchSelected_ + 1, (int)hits.size() - 1);
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) searchSelected_ = std::max(searchSelected_ - 1, 0);
-    }
-    searchSelected_ = std::clamp(searchSelected_, 0, std::max(0, (int)hits.size() - 1));
-    int activate = -1;
-    if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) activate = searchSelected_;
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) showSearch_ = false;
-
-    if (!hits.empty()) {
-        static const char* kinds[] = {"Command", "Scene", "Asset", "Settings"};
-        static const ImVec4 colors[] = {{0.55f, 0.75f, 1, 1}, {0.6f, 0.9f, 0.6f, 1}, {0.95f, 0.8f, 0.45f, 1}, {0.8f, 0.65f, 1, 1}};
-        float h = std::min((float)hits.size() * ImGui::GetTextLineHeightWithSpacing() + 8, vp->WorkSize.y * 0.55f);
-        ImGui::BeginChild("##hits", ImVec2(0, h));
-        for (int i = 0; i < (int)hits.size(); ++i) {
-            const SearchHit& hit = hits[(size_t)i];
-            ImGui::PushID(i);
-            bool sel = i == searchSelected_;
-            if (ImGui::Selectable("##hit", sel, ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_AllowOverlap)) activate = i;
-            if (sel && ImGui::IsWindowAppearing()) ImGui::SetScrollHereY();
-            if (sel && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow))) ImGui::SetScrollHereY();
-            ImGui::SameLine(6);
-            ImGui::TextColored(colors[hit.kind], "%-8s", kinds[hit.kind]);
-            ImGui::SameLine(80);
-            ImGui::TextUnformatted(hit.label.c_str());
-            if (!hit.detail.empty()) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s", hit.detail.c_str());
-            }
-            ImGui::PopID();
-        }
-        ImGui::EndChild();
-    } else if (!searchText_.empty()) {
-        ImGui::TextDisabled("No results");
-    }
-    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsWindowAppearing() && io.MouseClicked[0]) showSearch_ = false;
-    ImGui::End();
-
-    if (activate >= 0 && activate < (int)hits.size()) ActivateSearchHit(hits[(size_t)activate]);
+    if (showSearch_) DrawSearchUITK();
 }
 
 }  // namespace prism::editor

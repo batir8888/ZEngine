@@ -151,7 +151,7 @@ void EditorApp::BuildToolbarUI(UITKForm& f) {
     Label* status = f.Text("", "tb-status");
     f.OnSync([this, status, &e] {
         std::string right;
-        if (ImGui::GetTime() < statusUntil_) right = status_;
+        if (gui::GetTime() < statusUntil_) right = status_;
         else if (!e.ScriptsOk()) right = "Script errors — fix them to enter Play Mode";
         else right = std::format("{:.0f} FPS", fpsSmooth_);
         status->SetText(right);
@@ -214,35 +214,33 @@ void EditorApp::BuildStartUI(UITKForm& f) {
         if (!sel.empty() && sel[0] < (int)recentProjects_.size()) RelaunchWithProject(recentProjects_[(size_t)sel[0]]);
     };
     f.ShowIf(f.Note("No recent projects yet."), [this] { return recentProjects_.empty(); });
-    f.ShowIf(f.Dyn([this] { return status_; }, "start-status"), [this] { return ImGui::GetTime() < statusUntil_; });
+    f.ShowIf(f.Dyn([this] { return status_; }, "start-status"), [this] { return gui::GetTime() < statusUntil_; });
     f.End();
     f.End();
 }
 
 // ------------------------------------------------------------------ Search
 void EditorApp::DrawSearchUITK() {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
+    const gui::Viewport* vp = gui::GetMainViewport();
     searchHits_ = SearchHits();
     float listH = searchHits_.empty() ? (searchText_.empty() ? 0.0f : 24.0f) : std::min((float)searchHits_.size() * 22.0f + 8, vp->WorkSize.y * 0.55f);
     float w = std::min(640.0f, vp->WorkSize.x - 40);
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 70), ImGuiCond_Always, ImVec2(0.5f, 0));
-    ImGui::SetNextWindowSize(ImVec2(w, 46 + listH));
-    ImGui::SetNextWindowFocus();
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    bool open = ImGui::Begin("##search", &showSearch_, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
-                                                           ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
-    ImGui::PopStyleVar();
-    if (!open) { ImGui::End(); return; }
+    gui::SetNextWindowPos(Vec2(vp->WorkPos.x + (vp->WorkSize.x - w) * 0.5f, vp->WorkPos.y + 70));
+    gui::SetNextWindowSize(Vec2(w, 46 + listH));
+    gui::SetNextWindowFocus();
+    gui::Begin("##search", gui::WindowTopmost);
+    bool appearing = !searchShown_;
+    searchShown_ = true;
 
     // Keyboard: arrows move the selection, Enter opens it, Escape closes.
     int activate = -1;
     if (!searchHits_.empty()) {
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) searchSelected_ = std::min(searchSelected_ + 1, (int)searchHits_.size() - 1);
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) searchSelected_ = std::max(searchSelected_ - 1, 0);
+        if (gui::IsKeyPressed(gui::KeyDown)) searchSelected_ = std::min(searchSelected_ + 1, (int)searchHits_.size() - 1);
+        if (gui::IsKeyPressed(gui::KeyUp)) searchSelected_ = std::max(searchSelected_ - 1, 0);
     }
     searchSelected_ = std::clamp(searchSelected_, 0, std::max(0, (int)searchHits_.size() - 1));
-    if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) activate = searchSelected_;
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) showSearch_ = false;
+    if (gui::IsKeyPressed(gui::KeyEnter, false)) activate = searchSelected_;
+    if (gui::IsKeyPressed(gui::KeyEscape, false)) showSearch_ = false;
 
     ToolkitWindow("Search", [this](UITKForm& f) {
         UseStyles(f);
@@ -285,8 +283,9 @@ void EditorApp::DrawSearchUITK() {
         f.End();
     });
     if (searchActivate_ >= 0) { activate = searchActivate_; searchActivate_ = -1; }
-    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsWindowAppearing() && ImGui::GetIO().MouseClicked[0]) showSearch_ = false;
-    ImGui::End();
+    if (!appearing && !gui::IsWindowHovered() && gui::IsMouseClicked(0)) showSearch_ = false;
+    if (!showSearch_) searchShown_ = false;
+    gui::End();
     if (activate >= 0 && activate < (int)searchHits_.size()) ActivateSearchHit(searchHits_[(size_t)activate]);
 }
 

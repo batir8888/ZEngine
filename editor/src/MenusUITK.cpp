@@ -2,10 +2,10 @@
 // (MenuAdapter.h): it is recorded into toolkit menus when shown, and the chosen item is run by replaying the code at
 // the start of the next frame (so actions run outside event dispatch and may open windows, dialogs and pickers).
 #include "EditorApp.h"
+#include "Gui.h"
 #include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 
-#include <imgui_internal.h>
 
 namespace prism::editor {
 
@@ -69,7 +69,7 @@ void EditorApp::BuildMenuBarUI(UITKForm& f) {
             return -1;
         }] {
             if (menuBarOpen_ < 0) return;
-            ImVec2 m = ImGui::GetIO().MousePos;
+            Vec2 m = gui::GetIO().MousePos;
             int i = titleAt({m.x - menuBarOrigin_.x, m.y - menuBarOrigin_.y});
             if (i >= 0 && i != menuBarOpen_) (*open)(i);
         });
@@ -94,31 +94,31 @@ UIToolkitHost& EditorApp::MenuPopupHost() {
         menuPopups_ = std::make_unique<UIToolkitHost>(renderer_, "Menus");
         menuPopups_->Root()->SetInlineStyle("background-color: rgba(0, 0, 0, 0)");
     }
-    ImGuiViewport* vp = ImGui::GetMainViewport();
+    const gui::Viewport* vp = gui::GetMainViewport();
     Panel& p = menuPopups_->Panel();
     p.SetSize(vp->Size.x / p.scale, vp->Size.y / p.scale);
     return *menuPopups_;
 }
 
-void EditorApp::OpenMenu(std::function<void()> build, ImVec2 screenPos) {
+void EditorApp::OpenMenu(std::function<void()> build, Vec2 screenPos) {
     std::vector<MenuItem> items = menu::Record(build, [this, build](const std::vector<int>& path) { menuActivations_.push_back({build, path}); });
     ShowMenuItems(std::move(items), screenPos);
 }
 
-void EditorApp::ShowMenuItems(std::vector<MenuItem> items, ImVec2 screenPos) {
+void EditorApp::ShowMenuItems(std::vector<MenuItem> items, Vec2 screenPos) {
     if (items.empty()) return;
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    if (screenPos.x < 0) screenPos = ImGui::GetIO().MousePos;
+    const gui::Viewport* vp = gui::GetMainViewport();
+    if (screenPos.x < 0) screenPos = gui::GetIO().MousePos;
     Panel& p = MenuPopupHost().Panel();
     CloseMenus(p);
     ShowMenu(p, {(screenPos.x - vp->Pos.x) / p.scale, (screenPos.y - vp->Pos.y) / p.scale}, items);
     menuPopupFocus_ = true;
 }
 
-void EditorApp::OpenPopupForm(std::function<void(UITKForm&)> build, ImVec2 screenPos, float width) {
+void EditorApp::OpenPopupForm(std::function<void(UITKForm&)> build, Vec2 screenPos, float width) {
     Panel& p = MenuPopupHost().Panel();
     CloseMenus(p);
-    ImGuiViewport* vp = ImGui::GetMainViewport();
+    const gui::Viewport* vp = gui::GetMainViewport();
     auto layer = std::make_unique<VisualElement>();
     layer->AddClass("unity-menu-layer");
     layer->SetInlineStyle("position: absolute; left: 0; top: 0; right: 0; bottom: 0");
@@ -146,10 +146,10 @@ void EditorApp::OpenPopupForm(std::function<void(UITKForm&)> build, ImVec2 scree
     menuPopupFocus_ = true;
 }
 
-void EditorApp::OpenSearchList(std::vector<std::pair<std::string, Json>> items, std::function<void(const Json&)> pick, ImVec2 screenPos, float width) {
+void EditorApp::OpenSearchList(std::vector<std::pair<std::string, Json>> items, std::function<void(const Json&)> pick, Vec2 screenPos, float width) {
     Panel& p = MenuPopupHost().Panel();
     CloseMenus(p);
-    ImGuiViewport* vp = ImGui::GetMainViewport();
+    const gui::Viewport* vp = gui::GetMainViewport();
     ShowSearchPopup(p, {(screenPos.x - vp->Pos.x) / p.scale, (screenPos.y - vp->Pos.y) / p.scale}, width, std::move(items),
                     [this, pick](const Json& v) { menuDeferred_.push_back([pick, v] { pick(v); }); });
     menuPopupFocus_ = true;
@@ -161,7 +161,7 @@ void EditorApp::RunMenuActivations() {
         installed = true;
         // Popup menus of canvases (menu::BeginPopup) become toolkit menus when toolkit windows are on.
         menu::SetToolkitPopups([] { return true; },
-                               [this](std::vector<MenuItem> items) { ShowMenuItems(std::move(items), ImVec2(-1, -1)); });
+                               [this](std::vector<MenuItem> items) { ShowMenuItems(std::move(items), Vec2(-1, -1)); });
     }
     // Run after the menu closed: actions may open windows, dialogs and file pickers.
     auto pending = std::move(menuActivations_);
@@ -183,22 +183,17 @@ void EditorApp::DrawMenuPopups() {
     }
     // Closing is deferred by a frame: keep drawing until the overlay is empty.
     if (p.Overlay()->ChildCount() == 0) {
-        p.Update(ImGui::GetIO().DeltaTime);
+        p.Update(gui::GetIO().DeltaTime);
         return;
     }
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->Pos);
-    ImGui::SetNextWindowSize(vp->Size);
-    ImGui::SetNextWindowViewport(vp->ID);
-    if (menuPopupFocus_) { ImGui::SetNextWindowFocus(); menuPopupFocus_ = false; }
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::Begin("##menupopups", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
-                                              ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav);
-    ImGui::PopStyleVar(2);
-    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    const gui::Viewport* vp = gui::GetMainViewport();
+    gui::SetNextWindowPos(vp->Pos);
+    gui::SetNextWindowSize(vp->Size);
+    if (menuPopupFocus_) { gui::SetNextWindowFocus(); menuPopupFocus_ = false; }
+    gui::Begin("##menupopups", gui::WindowTopmost);
+    gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
     menuPopups_->Draw("menus");
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

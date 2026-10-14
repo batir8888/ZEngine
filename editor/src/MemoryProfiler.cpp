@@ -8,9 +8,9 @@
 #include <set>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/Engine.h"
 #include "prism/SceneSerializer.h"
 
@@ -102,10 +102,10 @@ void EditorApp::CaptureMemorySnapshot() {
 }
 
 void EditorApp::DrawMemoryProfiler() {
-    ImGui::SetNextWindowSize(ImVec2(820, 520), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Memory Profiler", &showMemoryProfiler_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(820, 520));
+    if (!DockBegin("Memory Profiler", &showMemoryProfiler_)) { gui::End(); return; }
     ToolkitWindow("Memory Profiler", [this](UITKForm& f) { BuildMemoryProfilerUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

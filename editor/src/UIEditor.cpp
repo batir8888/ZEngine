@@ -1,7 +1,7 @@
 // Editing support for the runtime UI: creation menu and rectangle manipulation in the Game view.
-#include <imgui.h>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "prism/UI.h"
 
 namespace prism::editor {
@@ -89,13 +89,12 @@ GameObject* EditorApp::CreateUIElement(const std::string& kind) {
     return created;
 }
 
-void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih, float s) {
+void EditorApp::UpdateUIEditing(Vec2 imgMin, int iw, int ih, float s) {
     Engine& e = Engine::Get();
     if (e.State() != PlayState::Edit) { uiDragMode_ = 0; return; }
     Scene& scene = e.GetScene();
     UISystem& ui = e.UI();
-    ImGuiIO& io = ImGui::GetIO();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
+    gui::IO& io = gui::GetIO();
     s = std::max(s, 1e-3f);   // display pixels per render-target pixel
     Vec2 mouse{(io.MousePos.x - imgMin.x) / s, (io.MousePos.y - imgMin.y) / s};
     const bool inside = gameHovered_ && mouse.x >= 0 && mouse.y >= 0 && mouse.x < (float)iw && mouse.y < (float)ih;
@@ -106,21 +105,21 @@ void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih, float s) {
     bool haveRect = rt && ui.ScreenCorners(sel->id, corners);
 
     // Handles: 8 points (corners + edge midpoints) as (hx, hy) in {-1,0,1}.
-    struct Handle { int hx, hy; ImVec2 pos; };
+    struct Handle { int hx, hy; Vec2 pos; };
     std::vector<Handle> handles;
     if (haveRect) {
         // corners: 0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left (pixels, y down)
-        auto P = [&](Vec2 v) { return ImVec2(imgMin.x + v.x * s, imgMin.y + v.y * s); };
+        auto P = [&](Vec2 v) { return Vec2(imgMin.x + v.x * s, imgMin.y + v.y * s); };
         auto mid = [&](Vec2 a, Vec2 b) { return Vec2{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f}; };
         handles = {{-1, 1, P(corners[0])},  {1, 1, P(corners[1])},  {1, -1, P(corners[2])},  {-1, -1, P(corners[3])},
                    {0, 1, P(mid(corners[0], corners[1]))},  {1, 0, P(mid(corners[1], corners[2]))},
                    {0, -1, P(mid(corners[2], corners[3]))}, {-1, 0, P(mid(corners[3], corners[0]))}};
-        ImU32 col = IM_COL32(255, 210, 70, 255);
-        for (int i = 0; i < 4; ++i) dl->AddLine(P(corners[i]), P(corners[(i + 1) % 4]), col, 1.5f);
-        for (auto& h : handles) dl->AddRectFilled(ImVec2(h.pos.x - 4, h.pos.y - 4), ImVec2(h.pos.x + 4, h.pos.y + 4), col);
+        gui::Col32 col = gui::Rgba(255, 210, 70, 255);
+        for (int i = 0; i < 4; ++i) gui::AddLine(P(corners[i]), P(corners[(i + 1) % 4]), col, 1.5f);
+        for (auto& h : handles) gui::AddRectFilled(Vec2(h.pos.x - 4, h.pos.y - 4), Vec2(h.pos.x + 4, h.pos.y + 4), col);
     }
 
-    if (uiDragMode_ == 0 && inside && ImGui::IsMouseClicked(0)) {
+    if (uiDragMode_ == 0 && inside && gui::IsMouseClicked(0)) {
         int hit = -1;
         for (size_t i = 0; i < handles.size(); ++i) {
             float dx = io.MousePos.x - handles[i].pos.x, dy = io.MousePos.y - handles[i].pos.y;
@@ -140,7 +139,7 @@ void EditorApp::UpdateUIEditing(ImVec2 imgMin, int iw, int ih, float s) {
     }
 
     if (uiDragMode_ != 0) {
-        if (!ImGui::IsMouseDown(0) || !rt) {
+        if (!gui::IsMouseDown(0) || !rt) {
             uiDragMode_ = 0;
         } else if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) {
             float ppu = std::max(ui.PixelsPerUnit(sel->id), 1e-4f);

@@ -1,7 +1,7 @@
 // Prism Engine editor — window docking on UI Toolkit (see DockUITK.h).
 #include "DockUITK.h"
+#include "Gui.h"
 
-#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cmath>
@@ -65,7 +65,7 @@ void CloseGlyph(VisualElement* close) {
     };
 }
 
-// The frame's own ImGui window ("###" in a key would make it the content window's ID).
+// The frame's own window ("###" in a key would make it the content window's ID).
 std::string FrameWindowName(const std::string& key) {
     std::string n = "##Float_" + key;
     std::replace(n.begin() + 8, n.end(), '#', '_');
@@ -85,7 +85,7 @@ DockManager& Dock() {
     return *d;
 }
 
-bool DockBegin(const char* name, bool* open, ImGuiWindowFlags flags) {
+bool DockBegin(const char* name, bool* open, int flags) {
     return Dock().Begin(name, open, flags);
 }
 
@@ -134,8 +134,8 @@ void DockManager::Load(const Json& j) {
             if (!r.is_array() || r.size() != 4) continue;
             WindowInfo& w = windows_[k];
             w.hasFrame = true;
-            w.framePos = ImVec2(r[0].get<float>(), r[1].get<float>());
-            w.frameSize = ImVec2(r[2].get<float>(), r[3].get<float>());
+            w.framePos = Vec2(r[0].get<float>(), r[1].get<float>());
+            w.frameSize = Vec2(r[2].get<float>(), r[3].get<float>());
         }
     splitDrag_ = nullptr;
     dropLeaf_ = nullptr;
@@ -192,7 +192,7 @@ void DockManager::Dock(const std::string& name, const std::string& target, Zone 
         Remove(key);
         WindowInfo& w = windows_[key];
         w.floatRequest = true;
-        w.floatPos = ImGui::GetIO().MousePos;
+        w.floatPos = gui::GetIO().MousePos;
         dirty = true;
         return;
     }
@@ -239,11 +239,11 @@ void DockManager::Focus(const std::string& name) {
     if (Node* leaf = FindLeaf(root_.get(), key)) {
         leaf->active = key;
         auto it = windows_.find(key);
-        ImGui::SetWindowFocus(it != windows_.end() ? it->second.name.c_str() : name.c_str());
+        gui::SetWindowFocus(it != windows_.end() ? it->second.name.c_str() : name.c_str());
         return;
     }
     auto it = windows_.find(key);
-    ImGui::SetWindowFocus(it != windows_.end() ? it->second.name.c_str() : name.c_str());
+    gui::SetWindowFocus(it != windows_.end() ? it->second.name.c_str() : name.c_str());
 }
 
 // ------------------------------------------------------------------ layout
@@ -339,9 +339,9 @@ void DockManager::BuildChrome() {
                 if (e.button == 0) {
                     n->active = k;
                     auto it = windows_.find(k);
-                    if (it != windows_.end()) ImGui::SetWindowFocus(it->second.name.c_str());
+                    if (it != windows_.end()) gui::SetWindowFocus(it->second.name.c_str());
                     tabPress_ = k;
-                    pressAt_ = ImGui::GetIO().MousePos;
+                    pressAt_ = gui::GetIO().MousePos;
                     chromeSig_.clear();
                 } else if (e.button == 2) {   // middle click closes
                     auto it = windows_.find(k);
@@ -365,7 +365,7 @@ void DockManager::BuildChrome() {
     walk(root_.get());
 }
 
-void DockManager::BeginFrame(Renderer& renderer, ImVec2 pos, ImVec2 size) {
+void DockManager::BeginFrame(Renderer& renderer, Vec2 pos, Vec2 size) {
     ++frame_;
     renderer_ = &renderer;
     pos_ = pos;
@@ -385,21 +385,16 @@ void DockManager::BeginFrame(Renderer& renderer, ImVec2 pos, ImVec2 size) {
         BuildChrome();
     }
     // The chrome lives in a background window behind the docked windows.
-    ImGui::SetNextWindowPos(pos);
-    ImGui::SetNextWindowSize(size);
-    ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::Begin("##DockHost", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus |
-                                            ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::PopStyleVar(3);
-    ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
+    gui::SetNextWindowPos(pos);
+    gui::SetNextWindowSize(size);
+    gui::Begin("##DockHost", gui::WindowNoBringToFrontOnFocus);
+    gui::BringWindowToDisplayBack(gui::GetCurrentWindow());
     chrome_->Draw("dock");
-    ImGui::End();
+    gui::End();
+    
 }
 
-bool DockManager::Begin(const char* name, bool* open, ImGuiWindowFlags flags) {
+bool DockManager::Begin(const char* name, bool* open, int flags) {
     std::string key = KeyOf(name);
     WindowInfo& info = windows_[key];
     info.name = name;
@@ -414,53 +409,45 @@ bool DockManager::Begin(const char* name, bool* open, ImGuiWindowFlags flags) {
         if (!FindLeaf(root_.get(), key) && it != defaultNextTo.end() && FindLeaf(root_.get(), it->second)) Dock(key, it->second, Center);
     }
     Node* leaf = FindLeaf(root_.get(), key);
-    const ImGuiWindowFlags dockedFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-                                         ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings;
     if (leaf) {
         bool shown = leaf->visible && leaf->active == key && leaf->w > 0 && !firstSeen;
         if (!shown) {
-            // Inactive tab (or just opened: laid out next frame): a collapsed window off-screen, Begin returns false.
-            ImGui::SetNextWindowPos(ImVec2(-30000, -30000), ImGuiCond_Always);
-            ImGui::SetNextWindowCollapsed(true, ImGuiCond_Always);
-            ImGuiWindowFlags hidden = (flags & ~(ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_MenuBar)) |
-                                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-                                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings;
-            return ImGui::Begin(name, nullptr, hidden);
+            // Inactive tab (or just opened: laid out next frame): a hidden window, Begin returns false.
+            gui::SetNextWindowSize(Vec2(0, 0));
+            return gui::Begin(name, flags | gui::WindowHidden | gui::WindowNoInputs | gui::WindowNoBringToFrontOnFocus);
         }
-        ImVec2 p(pos_.x + leaf->x, pos_.y + leaf->y + kTabBarH);
-        ImVec2 s(leaf->w, std::max(1.0f, leaf->h - kTabBarH));
-        ImGui::SetNextWindowPos(p, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(s, ImGuiCond_Always);
-        ImGui::SetNextWindowCollapsed(false, ImGuiCond_Always);
+        Vec2 p(pos_.x + leaf->x, pos_.y + leaf->y + kTabBarH);
+        Vec2 s(leaf->w, std::max(1.0f, leaf->h - kTabBarH));
+        gui::SetNextWindowPos(p);
+        gui::SetNextWindowSize(s);
         info.lastSize = s;
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-        bool r = ImGui::Begin(name, nullptr, flags | dockedFlags);
-        ImGui::PopStyleVar();
+        bool r = gui::Begin(name, flags | gui::WindowNoBringToFrontOnFocus);
+        // Docked windows stay right above the dock host (below floating windows and popups).
+        if (gui::Window* host = gui::FindWindowByName("##DockHost")) {
+            gui::BringWindowToDisplayBack(gui::GetCurrentWindow());
+            gui::BringWindowToDisplayBack(host);
+        }
         return r;
     }
     // Floating: the toolkit frame in its own window, the content window inside it and drawn right above it.
     if (info.floatRequest) {
         info.hasFrame = true;
-        info.framePos = ImVec2(info.floatPos.x - 60, info.floatPos.y - kTitleH * 0.5f);
-        info.frameSize = ImVec2(std::min(info.lastSize.x + kBorder * 2, size_.x * 0.6f), std::min(info.lastSize.y + kTitleH + kBorder, size_.y * 0.7f));
+        info.framePos = Vec2(info.floatPos.x - 60, info.floatPos.y - kTitleH * 0.5f);
+        info.frameSize = Vec2(std::min(info.lastSize.x + kBorder * 2, size_.x * 0.6f), std::min(info.lastSize.y + kTitleH + kBorder, size_.y * 0.7f));
         // Fully inside the viewport where possible.
-        ImGuiViewport* vp = ImGui::GetMainViewport();
-        info.framePos.x = std::max(vp->Pos.x, std::min(info.framePos.x, vp->Pos.x + vp->Size.x - info.frameSize.x));
-        info.framePos.y = std::max(vp->Pos.y, std::min(info.framePos.y, vp->Pos.y + vp->Size.y - info.frameSize.y));
+        Vec2 vs = gui::ViewportSize();
+        info.framePos.x = std::max(0.0f, std::min(info.framePos.x, vs.x - info.frameSize.x));
+        info.framePos.y = std::max(0.0f, std::min(info.framePos.y, vs.y - info.frameSize.y));
     } else if (!info.hasFrame) {
         info.hasFrame = true;
-        ImGuiWindow* old = ImGui::FindWindowByName(name);
-        if (old && old->Pos.x > -10000 && old->Size.x > 50) {
-            info.framePos = ImVec2(old->Pos.x - kBorder, old->Pos.y - kTitleH);
-            info.frameSize = ImVec2(old->Size.x + kBorder * 2, old->Size.y + kTitleH + kBorder);
-        } else {
+        {
             // A size the window asked for (SetNextWindowSize before DockBegin), else the last known one.
-            ImGuiContext& gc = *ImGui::GetCurrentContext();
-            ImVec2 want = (gc.NextWindowData.HasFlags & ImGuiNextWindowDataFlags_HasSize) ? gc.NextWindowData.SizeVal : info.lastSize;
+            Vec2 want = info.lastSize;
+            gui::PeekNextWindowSize(want);
             want.x = std::min(want.x, size_.x * 0.9f);
             want.y = std::min(want.y, size_.y * 0.9f);
-            info.frameSize = ImVec2(want.x + kBorder * 2, want.y + kTitleH + kBorder);
-            info.framePos = ImVec2(pos_.x + (size_.x - info.frameSize.x) * 0.5f, pos_.y + (size_.y - info.frameSize.y) * 0.4f);
+            info.frameSize = Vec2(want.x + kBorder * 2, want.y + kTitleH + kBorder);
+            info.framePos = Vec2(pos_.x + (size_.x - info.frameSize.x) * 0.5f, pos_.y + (size_.y - info.frameSize.y) * 0.4f);
         }
     }
     // A window that just became floating starts above the docked windows (it may keep a docked window's place).
@@ -468,24 +455,18 @@ bool DockManager::Begin(const char* name, bool* open, ImGuiWindowFlags flags) {
     if (info.floatRequest || firstSeen || !info.frame) raise = true;
     info.floatRequest = false;
     BeginFloatFrame(key, info);
-    ImGuiWindow* frameWin = ImGui::FindWindowByName(FrameWindowName(key).c_str());
-    ImVec2 cp(info.framePos.x + kBorder, info.framePos.y + kTitleH);
-    ImVec2 cs(std::max(1.0f, info.frameSize.x - kBorder * 2), std::max(1.0f, info.frameSize.y - kTitleH - kBorder));
-    ImGui::SetNextWindowPos(cp, ImGuiCond_Always);
-    ImGui::SetNextWindowSize(cs, ImGuiCond_Always);
-    ImGui::SetNextWindowCollapsed(false, ImGuiCond_Always);
-    const ImGuiWindowFlags floatFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                                        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    bool r = ImGui::Begin(name, nullptr, flags | floatFlags);
-    ImGui::PopStyleVar(2);
-    ImGuiWindow* content = ImGui::GetCurrentWindow();
-    if (raise) ImGui::BringWindowToDisplayFront(content);
-    if (frameWin && frameWin != content) ImGui::BringWindowToDisplayBehind(frameWin, content);
+    gui::Window* frameWin = gui::FindWindowByName(FrameWindowName(key));
+    Vec2 cp(info.framePos.x + kBorder, info.framePos.y + kTitleH);
+    Vec2 cs(std::max(1.0f, info.frameSize.x - kBorder * 2), std::max(1.0f, info.frameSize.y - kTitleH - kBorder));
+    gui::SetNextWindowPos(cp);
+    gui::SetNextWindowSize(cs);
+    bool r = gui::Begin(name, flags);
+    gui::Window* content = gui::GetCurrentWindow();
+    if (raise) gui::BringWindowToDisplayFront(content);
+    if (frameWin && frameWin != content) gui::BringWindowToDisplayBehind(frameWin, content);
     // A click on the frame focuses the frame window: hand the focus to the content.
-    if (frameWin && ImGui::GetCurrentContext()->NavWindow == frameWin) ImGui::FocusWindow(content);
-    info.focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    if (frameWin && gui::IsWindowFocused(frameWin)) gui::FocusWindow(content);
+    info.focused = gui::IsWindowFocused();
     info.lastSize = cs;
     return r;
 }
@@ -505,10 +486,10 @@ void DockManager::BuildFrame(const std::string& key, WindowInfo& info) {
     title->RegisterCallback(EventType::PointerDown, [this, k](Event& e) {
         if (e.button != 0) return;
         WindowInfo& wi = windows_[k];
-        ImGui::SetWindowFocus(wi.name.c_str());
+        gui::SetWindowFocus(wi.name.c_str());
         moveDrag_ = k;
-        pressAt_ = ImGui::GetIO().MousePos;
-        moveOffset_ = ImVec2(pressAt_.x - wi.framePos.x, pressAt_.y - wi.framePos.y);
+        pressAt_ = gui::GetIO().MousePos;
+        moveOffset_ = Vec2(pressAt_.x - wi.framePos.x, pressAt_.y - wi.framePos.y);
     });
     if (info.open) {
         auto* close = title->AddNew<VisualElement>();
@@ -541,10 +522,10 @@ void DockManager::BuildFrame(const std::string& key, WindowInfo& info) {
             ev.StopPropagation();
             if (ev.button != 0) return;
             WindowInfo& wi = windows_[k];
-            ImGui::SetWindowFocus(wi.name.c_str());
+            gui::SetWindowFocus(wi.name.c_str());
             resizeDrag_ = k;
             resizeEdges_ = mask;
-            resizeMouse_ = ImGui::GetIO().MousePos;
+            resizeMouse_ = gui::GetIO().MousePos;
             resizePos_ = wi.framePos;
             resizeSize_ = wi.frameSize;
         });
@@ -552,17 +533,17 @@ void DockManager::BuildFrame(const std::string& key, WindowInfo& info) {
     // A click anywhere on the frame brings the window to the front.
     root->RegisterCallback(EventType::PointerDown, [this, k](Event&) {
         auto it = windows_.find(k);
-        if (it != windows_.end()) ImGui::SetWindowFocus(it->second.name.c_str());
+        if (it != windows_.end()) gui::SetWindowFocus(it->second.name.c_str());
     });
 }
 
 void DockManager::BeginFloatFrame(const std::string& key, WindowInfo& info) {
     // Keep the title bar reachable inside the main viewport.
-    ImGuiViewport* vp = ImGui::GetMainViewport();
+    Vec2 vpPos = gui::ViewportPos(), vpSize = gui::ViewportSize();
     info.frameSize.x = std::max(info.frameSize.x, kMinW);
     info.frameSize.y = std::max(info.frameSize.y, kMinH);
-    info.framePos.x = std::clamp(info.framePos.x, vp->Pos.x - info.frameSize.x + 80, vp->Pos.x + vp->Size.x - 80);
-    info.framePos.y = std::clamp(info.framePos.y, vp->Pos.y, vp->Pos.y + vp->Size.y - kTitleH);
+    info.framePos.x = std::clamp(info.framePos.x, vpPos.x - info.frameSize.x + 80, vpPos.x + vpSize.x - 80);
+    info.framePos.y = std::clamp(info.framePos.y, vpPos.y, vpPos.y + vpSize.y - kTitleH);
     if (!info.frame && renderer_) {
         info.frame = std::make_shared<UIToolkitHost>(*renderer_, "Floating Window Frame");
         info.frame->Panel().AddThemeSheet(StyleSheet::Parse(kDockUss, "builtin:dock.uss"));
@@ -575,18 +556,11 @@ void DockManager::BeginFloatFrame(const std::string& key, WindowInfo& info) {
         info.frameSig = sig;
         BuildFrame(key, info);
     }
-    ImGui::SetNextWindowPos(info.framePos, ImGuiCond_Always);
-    ImGui::SetNextWindowSize(info.frameSize, ImGuiCond_Always);
-    ImGui::SetNextWindowViewport(vp->ID);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::Begin(FrameWindowName(key).c_str(), nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                                                         ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNav |
-                                                         ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::PopStyleVar(3);
+    gui::SetNextWindowPos(info.framePos);
+    gui::SetNextWindowSize(info.frameSize);
+    gui::Begin(FrameWindowName(key), gui::WindowNoBringToFrontOnFocus | gui::WindowNoFocusOnAppearing);
     info.frame->Draw("frame", info.frameSize);
-    ImGui::End();
+    gui::End();
 }
 
 // ------------------------------------------------------------------ drag & drop
@@ -597,7 +571,7 @@ std::string DockManager::TargetIn(const Node* leaf) const {
 }
 
 
-void DockManager::ComputeDrop(ImVec2 mouse) {
+void DockManager::ComputeDrop(Vec2 mouse) {
     float x = mouse.x - pos_.x, y = mouse.y - pos_.y;
     dropZone_ = None;
     dropLeaf_ = nullptr;
@@ -643,10 +617,10 @@ void DockManager::ComputeDrop(ImVec2 mouse) {
 }
 
 void DockManager::EndFrame() {
-    ImGuiIO& io = ImGui::GetIO();
+    gui::IO& io = gui::GetIO();
     // Splitters.
     if (splitDrag_) {
-        if (!ImGui::IsMouseDown(0)) {
+        if (!gui::IsMouseDown(0)) {
             splitDrag_ = nullptr;
             dirty = true;
         } else {
@@ -658,7 +632,7 @@ void DockManager::EndFrame() {
     }
     // A pressed tab becomes a drag after a few pixels.
     if (!tabPress_.empty()) {
-        if (!ImGui::IsMouseDown(0)) tabPress_.clear();
+        if (!gui::IsMouseDown(0)) tabPress_.clear();
         else if (std::fabs(io.MousePos.x - pressAt_.x) + std::fabs(io.MousePos.y - pressAt_.y) > 8) {
             dragging_ = tabPress_;
             draggingFloating_ = false;
@@ -668,11 +642,11 @@ void DockManager::EndFrame() {
     // Floating frames: moved by the title (a drag over the dock area docks after a few pixels), resized by the edges.
     if (!moveDrag_.empty()) {
         WindowInfo& w = windows_[moveDrag_];
-        if (!ImGui::IsMouseDown(0)) {
+        if (!gui::IsMouseDown(0)) {
             moveDrag_.clear();
             dirty = true;
         } else {
-            w.framePos = ImVec2(io.MousePos.x - moveOffset_.x, io.MousePos.y - moveOffset_.y);
+            w.framePos = Vec2(io.MousePos.x - moveOffset_.x, io.MousePos.y - moveOffset_.y);
             if (dragging_.empty() && std::fabs(io.MousePos.x - pressAt_.x) + std::fabs(io.MousePos.y - pressAt_.y) > 6) {
                 dragging_ = moveDrag_;
                 draggingFloating_ = true;
@@ -680,13 +654,13 @@ void DockManager::EndFrame() {
         }
     }
     if (!resizeDrag_.empty()) {
-        if (!ImGui::IsMouseDown(0)) {
+        if (!gui::IsMouseDown(0)) {
             resizeDrag_.clear();
             dirty = true;
         } else {
             WindowInfo& w = windows_[resizeDrag_];
             float dx = io.MousePos.x - resizeMouse_.x, dy = io.MousePos.y - resizeMouse_.y;
-            ImVec2 p = resizePos_, s = resizeSize_;
+            Vec2 p = resizePos_, s = resizeSize_;
             if (resizeEdges_ & 1) { float nw = std::max(kMinW, s.x - dx); p.x += s.x - nw; s.x = nw; }
             if (resizeEdges_ & 2) s.x = std::max(kMinW, s.x + dx);
             if (resizeEdges_ & 4) { float nh = std::max(kMinH, s.y - dy); p.y += s.y - nh; s.y = nh; }
@@ -697,7 +671,7 @@ void DockManager::EndFrame() {
     }
     if (draggingFloating_ && !dragging_.empty()) {
         bool moving = !moveDrag_.empty();
-        if (!moving && !ImGui::IsMouseDown(0)) {
+        if (!moving && !gui::IsMouseDown(0)) {
             // Released: dock where it was dropped (a floating window needs a zone over a group).
             ComputeDrop(io.MousePos);
             if (dropZone_ != None && dropZone_ != Float) {
@@ -711,7 +685,7 @@ void DockManager::EndFrame() {
             draggingFloating_ = false;
         }
     }
-    if (!draggingFloating_ && !dragging_.empty() && !ImGui::IsMouseDown(0)) {
+    if (!draggingFloating_ && !dragging_.empty() && !gui::IsMouseDown(0)) {
         ComputeDrop(io.MousePos);
         if (dropZone_ == Float) Dock(dragging_, "", Float);
         else if (dropZone_ != None && dropLeaf_) Dock(dragging_, TargetIn(dropLeaf_), dropZone_);
@@ -734,17 +708,11 @@ void DockManager::EndFrame() {
     ghost->SetStyle("left", Px(io.MousePos.x - pos_.x + 12));
     ghost->SetStyle("top", Px(io.MousePos.y - pos_.y + 12));
     if (draggingFloating_) ghost->SetStyle("display", "none");
-    ImGui::SetNextWindowPos(pos_);
-    ImGui::SetNextWindowSize(size_);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::Begin("##DockOverlay", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground |
-                                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoNav |
-                                               ImGuiWindowFlags_NoFocusOnAppearing);
-    ImGui::PopStyleVar(2);
-    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    gui::SetNextWindowPos(pos_);
+    gui::SetNextWindowSize(size_);
+    gui::Begin("##DockOverlay", gui::WindowNoInputs | gui::WindowTopmost);
     overlay_->Draw("dockoverlay");
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

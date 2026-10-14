@@ -1,9 +1,9 @@
 // Asset operations (FR-AST-10, FR-AST-12): dependencies and references (project and open scene), duplicate, reimport,
 // export/import of asset packages.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/Engine.h"
 #include "prism/SceneSerializer.h"
 
@@ -38,10 +38,10 @@ void EditorApp::ShowAssetReferences(const std::string& path, bool inScene) {
 }
 
 void EditorApp::DrawReferencesWindow() {
-    ImGui::SetNextWindowSize(ImVec2(460, 320), ImGuiCond_FirstUseEver);
-    if (!DockBegin("References", &showReferences_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(460, 320));
+    if (!DockBegin("References", &showReferences_)) { gui::End(); return; }
     ToolkitWindow("References", [this](UITKForm& f) { BuildReferencesUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 void EditorApp::ReimportAsset(const std::string& path) {
@@ -95,10 +95,10 @@ void EditorApp::RefreshExportDependencies() {
 }
 
 void EditorApp::DrawExportPackage() {
-    ImGui::SetNextWindowSize(ImVec2(520, 420), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Export Package", &showExportPackage_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(520, 420));
+    if (!DockBegin("Export Package", &showExportPackage_)) { gui::End(); return; }
     ToolkitWindow("Export Package", [this](UITKForm& f) { BuildExportPackageUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 void EditorApp::OpenImportPackage(const fs::path& file) {
@@ -110,10 +110,10 @@ void EditorApp::OpenImportPackage(const fs::path& file) {
 }
 
 void EditorApp::DrawImportPackage() {
-    ImGui::SetNextWindowSize(ImVec2(520, 420), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Import Package", &showImportPackage_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(520, 420));
+    if (!DockBegin("Import Package", &showImportPackage_)) { gui::End(); return; }
     ToolkitWindow("Import Package", [this](UITKForm& f) { BuildImportPackageUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

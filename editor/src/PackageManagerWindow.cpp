@@ -5,9 +5,9 @@
 #include <shellapi.h>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 
 namespace prism::editor {
 
@@ -44,10 +44,10 @@ struct Row {
 }  // namespace
 
 void EditorApp::DrawPackageManager() {
-    ImGui::SetNextWindowSize(ImVec2(900, 560), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Package Manager", &showPackages_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(900, 560));
+    if (!DockBegin("Package Manager", &showPackages_)) { gui::End(); return; }
     ToolkitWindow("Package Manager", [this](UITKForm& f) { BuildPackageManagerUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

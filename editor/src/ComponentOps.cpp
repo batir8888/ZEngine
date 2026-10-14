@@ -78,7 +78,7 @@ void EditorApp::ResetComponent(Component& c) {
 void EditorApp::CopyComponent(Component& c) {
     componentClipboardType_ = ComponentKey(c);
     componentClipboard_ = Props(c);
-    ImGui::SetClipboardText(componentClipboard_.dump(2).c_str());
+    gui::SetClipboardText(componentClipboard_.dump(2).c_str());
     SetStatus("Copied " + componentClipboardType_);
 }
 
@@ -123,12 +123,10 @@ ScriptComponent* EditorApp::AddScriptWithRequirements(GameObject& go, const std:
 void EditorApp::DrawStaticFlags(GameObject& go) {
     bool all = go.staticFlags == kStaticAll;
     bool some = go.staticFlags != 0 && !all;
-    if (some) ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
     if (ui::CheckboxRight("Static", &all)) {
         go.staticFlags = all ? kStaticAll : 0;
         MarkChanged("Static Flags");
     }
-    if (some) ImGui::PopItemFlag();
     if (ui::IsItemClicked(1)) menu::OpenPopup("##staticflags");
     if (ui::IsItemHovered()) ui::SetTooltip("Static editor flags (right-click for individual flags)");
     if (menu::BeginPopup("##staticflags")) {

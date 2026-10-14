@@ -1,7 +1,8 @@
-// Prism Engine editor — menu adapter: ImGui-style menu code drawn directly, recorded as toolkit menus or replayed.
+// Prism Engine editor — menu adapter: immediate-mode menu code recorded as toolkit menus or replayed.
 #include "MenuAdapter.h"
+#include "ImTk.h"
+#include "Gui.h"
 
-#include <imgui.h>
 
 
 #include <map>
@@ -28,7 +29,7 @@ struct State {
 State* g = nullptr;   // non-null while recording / activating (Direct otherwise)
 
 std::string Text(const char* label) {
-    // ImGui IDs after "##" are not shown.
+    // IDs after "##" are not shown.
     std::string s = label ? label : "";
     size_t h = s.find("##");
     return h == std::string::npos ? s : s.substr(0, h);
@@ -54,10 +55,7 @@ bool AtTarget(int index) {
 }
 
 bool Leaf(const char* label, const char* shortcut, bool checked, bool enabled, bool* toggle) {
-    if (!g) {
-        if (toggle) return ImGui::MenuItem(label, shortcut, toggle, enabled);
-        return ImGui::MenuItem(label, shortcut, checked, enabled);
-    }
+    if (!g) return false;
     if (g->mode == Mode::Titles) return false;
     int index = NextIndex();
     if (g->mode == Mode::Record) {
@@ -86,11 +84,10 @@ bool Direct() { return g == nullptr; }
 namespace {
 std::function<bool()> g_toolkit;
 std::function<void(std::vector<uitk::MenuItem>)> g_show;
-std::set<ImGuiID> g_openRequests;
-std::map<ImGuiID, std::vector<int>> g_pending;
+std::set<std::string> g_openRequests;
+std::map<std::string, std::vector<int>> g_pending;
 struct PopupFrame { State* prev; std::unique_ptr<State> st; std::vector<uitk::MenuItem> root; bool recording; };
 std::vector<std::unique_ptr<PopupFrame>> g_popups;
-bool Toolkit() { return g_toolkit && g_toolkit(); }
 }  // namespace
 
 void SetToolkitPopups(std::function<bool()> enabled, std::function<void(std::vector<uitk::MenuItem>)> show) {
@@ -99,13 +96,11 @@ void SetToolkitPopups(std::function<bool()> enabled, std::function<void(std::vec
 }
 
 void OpenPopup(const char* id) {
-    if (!Toolkit()) { ImGui::OpenPopup(id); return; }
-    g_openRequests.insert(ImGui::GetID(id));
+    g_openRequests.insert(id);
 }
 
 bool BeginPopup(const char* id) {
-    if (!Toolkit()) return ImGui::BeginPopup(id);
-    ImGuiID key = ImGui::GetID(id);
+    std::string key = id;
     auto frame = std::make_unique<PopupFrame>();
     frame->st = std::make_unique<State>();
     if (g_openRequests.erase(key)) {
@@ -131,13 +126,12 @@ bool BeginPopup(const char* id) {
 }
 
 bool BeginPopupContextItem(const char* id) {
-    if (!Toolkit()) return ImGui::BeginPopupContextItem(id);
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) OpenPopup(id);
+    if (ui::IsItemClicked(1)) OpenPopup(id);
     return BeginPopup(id);
 }
 
 void EndPopup() {
-    if (g_popups.empty()) { ImGui::EndPopup(); return; }
+    if (g_popups.empty()) return;
     std::unique_ptr<PopupFrame> frame = std::move(g_popups.back());
     g_popups.pop_back();
     g = frame->prev;
@@ -148,7 +142,7 @@ void EndPopup() {
 }
 
 bool BeginMenu(const char* label, bool enabled) {
-    if (!g) return ImGui::BeginMenu(label, enabled);
+    if (!g) return false;
     if (g->mode == Mode::Titles) {
         if (g->depth == 0) g->titles.push_back({Text(label), enabled});
         return false;
@@ -175,7 +169,7 @@ bool BeginMenu(const char* label, bool enabled) {
 }
 
 void EndMenu() {
-    if (!g) { ImGui::EndMenu(); return; }
+    if (!g) return;
     if (g->mode == Mode::Titles) return;
     if (g->mode == Mode::Record) g->lists.pop_back();
     g->path.pop_back();
@@ -187,12 +181,12 @@ bool MenuItem(const char* label, const char* shortcut, bool selected, bool enabl
 bool MenuItem(const char* label, const char* shortcut, bool* selected, bool enabled) { return Leaf(label, shortcut, false, enabled, selected); }
 
 bool Checkbox(const char* label, bool* value) {
-    if (!g) return ImGui::Checkbox(label, value);
+    if (!g) return false;
     return Leaf(label, nullptr, false, true, value);
 }
 
 void Separator() {
-    if (!g) { ImGui::Separator(); return; }
+    if (!g) return;
     if (g->mode != Mode::Record) return;
     auto& list = *g->lists.back();
     if (!list.empty() && !list.back().separator) {
@@ -203,7 +197,7 @@ void Separator() {
 }
 
 void Caption(const std::string& text) {
-    if (!g) { ImGui::TextDisabled("%s", text.c_str()); return; }
+    if (!g) return;
     if (g->mode != Mode::Record) return;
     uitk::MenuItem it;
     it.text = text;

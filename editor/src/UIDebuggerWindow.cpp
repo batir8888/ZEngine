@@ -92,9 +92,9 @@ std::string Col(const Color& c) {
 }  // namespace
 
 void EditorApp::DrawUIToolkitDebugger() {
-    ImGui::SetNextWindowPos(ImVec2(520, 90), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(760, 560), ImGuiCond_FirstUseEver);
-    if (!DockBegin("UI Toolkit Debugger", &showUitkDebugger_)) { ImGui::End(); return; }
+    gui::SetNextWindowPos(Vec2(520, 90));
+    gui::SetNextWindowSize(Vec2(760, 560));
+    if (!DockBegin("UI Toolkit Debugger", &showUitkDebugger_)) { gui::End(); return; }
     bool fresh = !uitkDebugger_;
     if (fresh) {
         uitkDebugger_ = std::make_unique<UIToolkitHost>(renderer_, "UI Toolkit Debugger");
@@ -232,7 +232,7 @@ void EditorApp::DrawUIToolkitDebugger() {
     UIToolkitHost::highlight = sel ? sel->Handle() : 0;
 
     // Details (rebuilt on selection change and twice a second for live values).
-    double now = ImGui::GetTime();
+    double now = gui::GetTime();
     if (g_dbg.detailsFor != g_dbg.selected || now - g_dbg.lastDetails > 0.5) {
         g_dbg.detailsFor = g_dbg.selected;
         g_dbg.lastDetails = now;
@@ -351,7 +351,7 @@ void EditorApp::DrawUIToolkitDebugger() {
         }
     }
     uitkDebugger_->Draw("debugger");
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

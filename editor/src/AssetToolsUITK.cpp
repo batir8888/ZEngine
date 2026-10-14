@@ -314,7 +314,7 @@ void EditorApp::BuildMemoryProfilerUI(UITKForm& f) {
         return j.is_object() ? j : Json();
     };
     f.OnSync([this] {
-        double t = ImGui::GetTime();
+        double t = gui::GetTime();
         if (t - memLiveTime_ > 0.5) {   // live numbers twice a second
             memLiveTime_ = t;
             PROCESS_MEMORY_COUNTERS_EX pmc{};

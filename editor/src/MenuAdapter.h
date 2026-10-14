@@ -1,6 +1,6 @@
-// Prism Engine editor — immediate-mode menu code (BeginMenu / MenuItem / Separator, the ImGui signatures) that can be
-// drawn three ways: directly with ImGui (IMGUI windows and fallbacks), recorded into a uitk::MenuItem tree (UI Toolkit
-// menus), or replayed to activate the item the user chose in a recorded menu (its path of item indices).
+// Prism Engine editor — immediate-mode menu code (BeginMenu / MenuItem / Separator) that is recorded into a
+// uitk::MenuItem tree (UI Toolkit menus), or replayed to activate the item the user chose in a recorded menu (its
+// path of item indices). Outside a recording or a replay the calls do nothing.
 #pragma once
 
 #include <functional>
@@ -21,7 +21,7 @@ void Separator();
 // Grey caption row (not selectable).
 void Caption(const std::string& text);
 
-// Popup menus written like ImGui popups (OpenPopup / BeginPopup / EndPopup, ids on the ImGui ID stack). With a toolkit
+// Popup menus (OpenPopup / BeginPopup / EndPopup, string ids). With a toolkit
 // handler installed, the frame a popup opens records its body into a toolkit menu (in place, so the body's locals are
 // available); after the user chooses an item, the next frame replays the same body to run it.
 void OpenPopup(const char* id);
@@ -31,7 +31,7 @@ void EndPopup();
 // `enabled` decides per frame whether popups are toolkit menus; `show` displays a recorded menu at the mouse.
 void SetToolkitPopups(std::function<bool()> enabled, std::function<void(std::vector<uitk::MenuItem>)> show);
 
-// True when the menu code draws with ImGui (not recording or replaying).
+// True outside a recording or a replay.
 bool Direct();
 
 // Records `build` (which uses the functions above) as menu items. `activate` is called with the chosen item's path;

@@ -54,28 +54,8 @@ if(NOT EXISTS ${PRISM_EXTERN_DIR}/stb/stb_truetype.h)
   endif()
 endif()
 
-# --- Dear ImGui, docking branch (MIT), editor UI only ----------------------
-FetchContent_Declare(imgui
-  GIT_REPOSITORY https://github.com/ocornut/imgui.git
-  GIT_TAG docking
-  GIT_SHALLOW TRUE)
-FetchContent_GetProperties(imgui)
-if(NOT imgui_POPULATED)
-  FetchContent_Populate(imgui)
-endif()
-
-# Default UI font shipped with ImGui (Roboto, Apache-2.0): used by the runtime UI system.
-set(PRISM_DEFAULT_FONT ${imgui_SOURCE_DIR}/misc/fonts/Roboto-Medium.ttf)
-
-add_library(imgui STATIC
-  ${imgui_SOURCE_DIR}/imgui.cpp
-  ${imgui_SOURCE_DIR}/imgui_draw.cpp
-  ${imgui_SOURCE_DIR}/imgui_tables.cpp
-  ${imgui_SOURCE_DIR}/imgui_widgets.cpp
-  ${imgui_SOURCE_DIR}/imgui_demo.cpp
-  ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
-  ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
-target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+# Default UI font (Roboto, Apache-2.0, engine/assets/fonts): used by the runtime UI system.
+set(PRISM_DEFAULT_FONT ${CMAKE_SOURCE_DIR}/engine/assets/fonts/Roboto-Medium.ttf)
 
 # --- Box3D (MIT, Erin Catto): rigid bodies, colliders, sensors, joints, queries, character mover ------------
 # The library is a handful of C17 files; they are compiled here instead of through the upstream CMake project

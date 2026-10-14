@@ -61,9 +61,9 @@ uint64_t FolderId(const std::string& path) {
 
 std::string ParentOf(const std::string& p) { return fs::path(p).parent_path().generic_string(); }
 
-Color ToColor(ImU32 c) {
-    return {((c >> IM_COL32_R_SHIFT) & 0xFF) / 255.0f, ((c >> IM_COL32_G_SHIFT) & 0xFF) / 255.0f, ((c >> IM_COL32_B_SHIFT) & 0xFF) / 255.0f,
-            ((c >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f};
+Color ToColor(gui::Col32 c) {
+    return {((c >> 0) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f,
+            ((c >> 24) & 0xFF) / 255.0f};
 }
 
 void DrawFolderShape(Painter& p, const Rect& r, Color c) {
@@ -74,7 +74,7 @@ void DrawFolderShape(Painter& p, const Rect& r, Color c) {
 }  // namespace
 
 // Colour and glyph per asset type (Panels.cpp).
-ImU32 ProjectAssetColor(AssetType t);
+gui::Col32 ProjectAssetColor(AssetType t);
 const char* ProjectAssetGlyph(AssetType t);
 
 void EditorApp::DrawUITKProject() {
@@ -133,7 +133,7 @@ void EditorApp::DrawUITKProject() {
             row->AddClass("proj-folder");
             auto* icon = row->AddNew<VisualElement>();
             icon->AddClass("proj-folder-icon");
-            icon->generateVisualContent = [](Painter& p, const Rect& r) { DrawFolderShape(p, r, ToColor(IM_COL32(222, 178, 80, 255))); };
+            icon->generateVisualContent = [](Painter& p, const Rect& r) { DrawFolderShape(p, r, ToColor(gui::Rgba(222, 178, 80, 255))); };
             row->AddNew<Label>()->AddClass("proj-folder-name");
             VisualElement* raw = row.get();
             row->RegisterCallback(EventType::DragUpdated, [raw](Event&) {
@@ -305,14 +305,14 @@ void EditorApp::DrawUITKProject() {
             bool locked = vcs_.locks.contains(r->path);
             if (vs || locked) {
                 const char* g = "M";
-                Color bc = ToColor(IM_COL32(240, 170, 60, 255));
-                if (locked) { g = "L"; bc = ToColor(IM_COL32(220, 90, 90, 255)); }
+                Color bc = ToColor(gui::Rgba(240, 170, 60, 255));
+                if (locked) { g = "L"; bc = ToColor(gui::Rgba(220, 90, 90, 255)); }
                 else switch (*vs) {
-                    case VcsState::Added: g = "+"; bc = ToColor(IM_COL32(90, 200, 110, 255)); break;
-                    case VcsState::Untracked: g = "?"; bc = ToColor(IM_COL32(150, 150, 160, 255)); break;
-                    case VcsState::Deleted: g = "-"; bc = ToColor(IM_COL32(230, 80, 80, 255)); break;
-                    case VcsState::Conflicted: g = "!"; bc = ToColor(IM_COL32(230, 80, 220, 255)); break;
-                    case VcsState::Renamed: g = "R"; bc = ToColor(IM_COL32(110, 170, 240, 255)); break;
+                    case VcsState::Added: g = "+"; bc = ToColor(gui::Rgba(90, 200, 110, 255)); break;
+                    case VcsState::Untracked: g = "?"; bc = ToColor(gui::Rgba(150, 150, 160, 255)); break;
+                    case VcsState::Deleted: g = "-"; bc = ToColor(gui::Rgba(230, 80, 80, 255)); break;
+                    case VcsState::Conflicted: g = "!"; bc = ToColor(gui::Rgba(230, 80, 220, 255)); break;
+                    case VcsState::Renamed: g = "R"; bc = ToColor(gui::Rgba(110, 170, 240, 255)); break;
                     default: break;
                 }
                 std::string glyph = g;
@@ -394,7 +394,7 @@ void EditorApp::DrawUITKProject() {
     }
     if (g_p.pendingBackground) { g_p.pendingBackground = false; OpenMenu([this] { DrawProjectBackgroundItems(); }); }
     (void)db;
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !host.Panel().WantsTextInput() && ImGui::IsKeyPressed(ImGuiKey_F2) &&
+    if (gui::IsWindowFocused() && !host.Panel().WantsTextInput() && gui::IsKeyPressed(gui::Function(2)) &&
         !selectedAsset_.empty()) {
         renamingAsset_ = selectedAsset_;
         focusRename_ = true;

@@ -274,7 +274,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
 
         if (script) {
             // [CustomEditor] / property drawers: OnInspectorGUI builds UI Toolkit elements. Plain script fields keep
-            // the IMGUI drawer (live values while playing).
+            // the immediate-mode drawer (live values while playing).
             auto* sc0 = dynamic_cast<ScriptComponent*>(&c);
             if (sc0 && Engine::Get().Scripts().HasType(sc0->scriptType) && HasManagedInspector(sc0->scriptType)) {
                 body->AddNew<ImmediateGui>([this, findComp](ImmediateGui* self) {
@@ -486,11 +486,11 @@ void EditorApp::DrawUITKInspector(GameObject& go) {
         for (auto& n : ComponentRegistry::AddableNames()) items.push_back({n, Json::object({{"name", n}, {"script", false}})});
         for (auto& n : Engine::Get().Scripts().ScriptTypes()) items.push_back({n + "  (script)", Json::object({{"name", n}, {"script", true}})});
         ObjectId goId = go.id;
-        ImVec2 m = ImGui::GetIO().MousePos;
+        Vec2 m = gui::GetIO().MousePos;
         OpenSearchList(std::move(items), [this, goId](const Json& v) {
             if (GameObject* g = Engine::Get().GetScene().Find(goId); g && v.is_object())
                 AddComponentByName(*g, v.value("name", std::string()), v.value("script", false));
-        }, ImVec2(m.x - 140, m.y + 12), 280);
+        }, Vec2(m.x - 140, m.y + 12), 280);
     }
     if (uitkComponentMenu_) {
         uint32_t compId = uitkComponentMenu_;

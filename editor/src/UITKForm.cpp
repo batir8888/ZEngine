@@ -626,7 +626,7 @@ void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<
         build(*form_);
     }
     form_->Sync();
-    host_->Draw(name, ImVec2(width, height));
+    host_->Draw(name, Vec2(width, height));
 }
 
 void UITKWindow::Reset() {

@@ -1,9 +1,9 @@
 // Shaders in the editor (FR-GFX-04): material inspector for custom shaders (properties, keywords), shader asset
 // inspector (properties, variants, render states, compile errors) and new-shader templates.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "ImTk.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/Shader.h"
 
 namespace prism::editor {
@@ -149,11 +149,10 @@ bool EditorApp::DrawMaterialShaderPicker(Material& m) {
 bool EditorApp::DrawShaderMaterialInspector(Material& m) {
     auto& db = AssetDatabase::Get();
     auto s = db.LoadShader(m.shader);
-    if (!s) { ui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "The shader asset is missing."); return false; }
+    if (!s) { ui::TextColored(Vec4(1, 0.5f, 0.4f, 1), "The shader asset is missing."); return false; }
     bool changed = false;
     if (!m.shaderProperties.is_object()) m.shaderProperties = Json::object();
     for (const ShaderProperty& p : s->properties) {
-        ImGui::PushID(p.name.c_str());
         Json& props = m.shaderProperties;
         bool overridden = props.contains(p.name);
         float v[4];
@@ -166,7 +165,7 @@ bool EditorApp::DrawShaderMaterialInspector(Material& m) {
         if (p.type != ShaderProperty::Texture) ui::BeginField(p.display.empty() ? p.name.c_str() : p.display.c_str());
         switch (p.type) {
             case ShaderProperty::Color:
-                if (ui::ColorEdit4("##v", v, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaPreviewHalf)) { props[p.name] = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
+                if (ui::ColorEdit4("##v", v, 0)) { props[p.name] = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
                 break;
             case ShaderProperty::Vector:
                 if (ui::DragFloat4("##v", v, 0.01f)) { props[p.name] = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
@@ -202,13 +201,11 @@ bool EditorApp::DrawShaderMaterialInspector(Material& m) {
             ui::SameLine();
             if (ui::SmallButton("Reset")) { props.erase(p.name); changed = true; }
         }
-        ImGui::PopID();
     }
     if (!s->keywordSets.empty()) {
         ui::SeparatorText("Keywords");
         for (size_t si = 0; si < s->keywordSets.size(); ++si) {
             const auto& set = s->keywordSets[si];
-            ImGui::PushID((int)si + 5000);
             auto has = [&](const std::string& k) { return std::find(m.keywords.begin(), m.keywords.end(), k) != m.keywords.end(); };
             auto setOnly = [&](const std::string& k) {
                 for (auto& w : set) m.keywords.erase(std::remove(m.keywords.begin(), m.keywords.end(), w), m.keywords.end());
@@ -229,14 +226,13 @@ bool EditorApp::DrawShaderMaterialInspector(Material& m) {
                     ui::EndCombo();
                 }
             }
-            ImGui::PopID();
         }
     }
     std::string err = renderer_.ShaderError(s->path);
     if (!err.empty() || !s->errors.empty()) {
         ui::SeparatorText("Errors");
-        for (auto& e : s->errors) ui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", e.c_str());
-        if (!err.empty()) ui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", err.c_str());
+        for (auto& e : s->errors) ui::TextColored(Vec4(1, 0.45f, 0.4f, 1), "%s", e.c_str());
+        if (!err.empty()) ui::TextColored(Vec4(1, 0.45f, 0.4f, 1), "%s", err.c_str());
     }
     return changed;
 }
@@ -277,7 +273,7 @@ void EditorApp::DrawShaderAssetInspector(const AssetRecord& rec) {
         ui::TextDisabled("Cull %s, ZWrite %s, ZTest %s, Blend %s, Queue %d", kCull[s->cull], s->zwrite ? "On" : "Off", s->ztest ? "Always" : "LEqual",
                             kBlend[std::clamp(s->blend, 0, 3)], s->queue);
         ui::TextDisabled("Entry points: %s / %s", s->vertexEntry.c_str(), s->fragmentEntry.c_str());
-        if (ui::BeginTable("##props", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+        if (ui::BeginTable("##props", 3, 0)) {
             ui::TableSetupColumn("Property");
             ui::TableSetupColumn("Type");
             ui::TableSetupColumn("Default");
@@ -304,12 +300,12 @@ void EditorApp::DrawShaderAssetInspector(const AssetRecord& rec) {
                 ui::BulletText("%s", line.c_str());
             }
         }
-        for (auto& e : s->errors) ui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", e.c_str());
+        for (auto& e : s->errors) ui::TextColored(Vec4(1, 0.45f, 0.4f, 1), "%s", e.c_str());
     }
     std::string err = renderer_.ShaderError(rec.path);
     if (!err.empty()) {
         ui::SeparatorText("Compile errors");
-        ui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", err.c_str());
+        ui::TextColored(Vec4(1, 0.45f, 0.4f, 1), "%s", err.c_str());
     }
     if (ui::Button("Open in editor")) OpenWithShell(db.AbsolutePath(rec.path));
 }

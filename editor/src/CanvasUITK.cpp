@@ -13,9 +13,9 @@ namespace prism::editor {
 using namespace uitk;
 
 namespace {
-Color Col(ImU32 c) {
-    return {(float)((c >> IM_COL32_R_SHIFT) & 0xFF) / 255.0f, (float)((c >> IM_COL32_G_SHIFT) & 0xFF) / 255.0f,
-            (float)((c >> IM_COL32_B_SHIFT) & 0xFF) / 255.0f, (float)((c >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f};
+Color Col(gui::Col32 c) {
+    return {(float)((c >> 0) & 0xFF) / 255.0f, (float)((c >> 8) & 0xFF) / 255.0f,
+            (float)((c >> 16) & 0xFF) / 255.0f, (float)((c >> 24) & 0xFF) / 255.0f};
 }
 
 const char* CursorName(Cursor c) {
@@ -50,7 +50,7 @@ namespace {
 int g_keyboardFrame = -10;
 }
 
-bool UITKCanvas::AnyHasKeyboard() { return g_keyboardFrame >= ImGui::GetFrameCount() - 1; }
+bool UITKCanvas::AnyHasKeyboard() { return g_keyboardFrame >= gui::GetFrameCount() - 1; }
 
 UITKCanvas::UITKCanvas(const char* debugName) {
     (void)debugName;
@@ -58,7 +58,7 @@ UITKCanvas::UITKCanvas(const char* debugName) {
 
 UITKCanvas::~UITKCanvas() = default;
 
-Vec2 UITKCanvas::L(ImVec2 p) const {
+Vec2 UITKCanvas::L(Vec2 p) const {
     float s = host_ ? host_->Panel().scale : 1.0f;
     return {(p.x - origin_.x) / s, (p.y - origin_.y) / s};
 }
@@ -82,7 +82,7 @@ void UITKCanvas::Reset() {
     droppedAcc_ = Json();
 }
 
-void UITKCanvas::Draw(Renderer& renderer, const char* id, ImVec2 size, const std::function<void(UITKCanvas&)>& draw) {
+void UITKCanvas::Draw(Renderer& renderer, const char* id, Vec2 size, const std::function<void(UITKCanvas&)>& draw) {
     if (!host_) {
         host_ = std::make_unique<UIToolkitHost>(renderer, "Canvas");
         VisualElement* root = host_->Root();
@@ -99,7 +99,7 @@ void UITKCanvas::Draw(Renderer& renderer, const char* id, ImVec2 size, const std
         };
         auto screen = [this](const Event& e) {
             float s = host_->Panel().scale;
-            return ImVec2(origin_.x + e.position.x * s, origin_.y + e.position.y * s);
+            return Vec2(origin_.x + e.position.x * s, origin_.y + e.position.y * s);
         };
         element_->RegisterCallback(EventType::PointerDown, [this, mods, screen](Event& e) {
             mods(e);
@@ -150,17 +150,17 @@ void UITKCanvas::Draw(Renderer& renderer, const char* id, ImVec2 size, const std
         element_->RegisterCallback(EventType::DragUpdated, [this](Event& e) { dragOverAcc_ = e.newValue; });
         element_->RegisterCallback(EventType::DragPerform, [this](Event& e) { droppedAcc_ = e.newValue; });
     }
-    if (size.x <= 0) size.x = ImGui::GetContentRegionAvail().x;
-    if (size.y <= 0) size.y = ImGui::GetContentRegionAvail().y;
+    if (size.x <= 0) size.x = gui::GetContentRegionAvail().x;
+    if (size.y <= 0) size.y = gui::GetContentRegionAvail().y;
     size.x = std::max(size.x, 1.0f);
     size.y = std::max(size.y, 1.0f);
-    ImVec2 at = ImGui::GetCursorScreenPos();
+    Vec2 at = gui::GetCursorScreenPos();
     host_->beforePaint = [this, at, size, &draw]() {
         // Coordinates follow the window (it may move between frames: keep the mouse where it is on screen).
         origin_ = at;
         size_ = size;
-        if (!haveMouse_) mouse = ImGui::GetIO().MousePos;
-        mouseDelta = ImVec2(mouse.x - lastMouse_.x, mouse.y - lastMouse_.y);
+        if (!haveMouse_) mouse = gui::GetIO().MousePos;
+        mouseDelta = Vec2(mouse.x - lastMouse_.x, mouse.y - lastMouse_.y);
         lastMouse_ = mouse;
         wheel = wheelAcc_;
         dragOver_ = dragOverAcc_;
@@ -175,7 +175,7 @@ void UITKCanvas::Draw(Renderer& renderer, const char* id, ImVec2 size, const std
         const ComputedStyle& st = element_->Style();
         fontSize_ = st.fontSize > 0 ? st.fontSize : 13.0f;
         font_ = st.font;
-        if (focused && host_->HasFocus() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) g_keyboardFrame = ImGui::GetFrameCount();
+        if (focused && host_->HasFocus() && gui::IsWindowFocused()) g_keyboardFrame = gui::GetFrameCount();
         draw(*this);
         hovered = wasHovered;
         element_->tooltip = tooltip_;
@@ -198,7 +198,7 @@ void UITKCanvas::Paint(Painter& p) {
 }
 
 // ------------------------------------------------------------------ shapes
-void UITKCanvas::AddLine(ImVec2 a, ImVec2 b, ImU32 col, float th) {
+void UITKCanvas::AddLine(Vec2 a, Vec2 b, gui::Col32 col, float th) {
     Vec2 la = L(a), lb = L(b);
     float w = S(th);
     Color c = Col(col);
@@ -210,7 +210,7 @@ void UITKCanvas::AddLine(ImVec2 a, ImVec2 b, ImU32 col, float th) {
     });
 }
 
-void UITKCanvas::AddPolyline(const std::vector<ImVec2>& pts, ImU32 col, float th) {
+void UITKCanvas::AddPolyline(const std::vector<Vec2>& pts, gui::Col32 col, float th) {
     if (pts.size() < 2) return;
     std::vector<Vec2> lp;
     lp.reserve(pts.size());
@@ -225,7 +225,7 @@ void UITKCanvas::AddPolyline(const std::vector<ImVec2>& pts, ImU32 col, float th
     });
 }
 
-void UITKCanvas::AddRectFilled(ImVec2 a, ImVec2 b, ImU32 col, float rounding) {
+void UITKCanvas::AddRectFilled(Vec2 a, Vec2 b, gui::Col32 col, float rounding) {
     Vec2 la = L(a), lb = L(b);
     Rect r{std::min(la.x, lb.x), std::min(la.y, lb.y), std::fabs(lb.x - la.x), std::fabs(lb.y - la.y)};
     float rr = S(rounding);
@@ -236,7 +236,7 @@ void UITKCanvas::AddRectFilled(ImVec2 a, ImVec2 b, ImU32 col, float rounding) {
     });
 }
 
-void UITKCanvas::AddRect(ImVec2 a, ImVec2 b, ImU32 col, float rounding, float th) {
+void UITKCanvas::AddRect(Vec2 a, Vec2 b, gui::Col32 col, float rounding, float th) {
     Vec2 la = L(a), lb = L(b);
     Rect r{std::min(la.x, lb.x), std::min(la.y, lb.y), std::fabs(lb.x - la.x), std::fabs(lb.y - la.y)};
     float rr = S(rounding), w = S(th);
@@ -249,7 +249,7 @@ void UITKCanvas::AddRect(ImVec2 a, ImVec2 b, ImU32 col, float rounding, float th
     });
 }
 
-void UITKCanvas::AddTriangleFilled(ImVec2 a, ImVec2 b, ImVec2 c3, ImU32 col) {
+void UITKCanvas::AddTriangleFilled(Vec2 a, Vec2 b, Vec2 c3, gui::Col32 col) {
     Vec2 la = L(a), lb = L(b), lc = L(c3);
     Color c = Col(col);
     cmds_.push_back([la, lb, lc, c](Painter& p) {
@@ -262,7 +262,7 @@ void UITKCanvas::AddTriangleFilled(ImVec2 a, ImVec2 b, ImVec2 c3, ImU32 col) {
     });
 }
 
-void UITKCanvas::AddQuadFilled(ImVec2 a, ImVec2 b, ImVec2 c3, ImVec2 d, ImU32 col) {
+void UITKCanvas::AddQuadFilled(Vec2 a, Vec2 b, Vec2 c3, Vec2 d, gui::Col32 col) {
     Vec2 la = L(a), lb = L(b), lc = L(c3), ld = L(d);
     Color c = Col(col);
     cmds_.push_back([la, lb, lc, ld, c](Painter& p) {
@@ -276,7 +276,7 @@ void UITKCanvas::AddQuadFilled(ImVec2 a, ImVec2 b, ImVec2 c3, ImVec2 d, ImU32 co
     });
 }
 
-void UITKCanvas::AddQuad(ImVec2 a, ImVec2 b, ImVec2 c3, ImVec2 d, ImU32 col, float th) {
+void UITKCanvas::AddQuad(Vec2 a, Vec2 b, Vec2 c3, Vec2 d, gui::Col32 col, float th) {
     Vec2 la = L(a), lb = L(b), lc = L(c3), ld = L(d);
     float w = S(th);
     Color c = Col(col);
@@ -291,7 +291,7 @@ void UITKCanvas::AddQuad(ImVec2 a, ImVec2 b, ImVec2 c3, ImVec2 d, ImU32 col, flo
     });
 }
 
-void UITKCanvas::AddCircleFilled(ImVec2 center, float r, ImU32 col) {
+void UITKCanvas::AddCircleFilled(Vec2 center, float r, gui::Col32 col) {
     Vec2 lc = L(center);
     float lr = S(r);
     Color c = Col(col);
@@ -303,7 +303,7 @@ void UITKCanvas::AddCircleFilled(ImVec2 center, float r, ImU32 col) {
     });
 }
 
-void UITKCanvas::AddCircle(ImVec2 center, float r, ImU32 col, float th) {
+void UITKCanvas::AddCircle(Vec2 center, float r, gui::Col32 col, float th) {
     Vec2 lc = L(center);
     float lr = S(r), w = S(th);
     Color c = Col(col);
@@ -315,7 +315,7 @@ void UITKCanvas::AddCircle(ImVec2 center, float r, ImU32 col, float th) {
     });
 }
 
-void UITKCanvas::AddBezierCubic(ImVec2 p0, ImVec2 p1, ImVec2 p2, ImVec2 p3, ImU32 col, float th) {
+void UITKCanvas::AddBezierCubic(Vec2 p0, Vec2 p1, Vec2 p2, Vec2 p3, gui::Col32 col, float th) {
     Vec2 a = L(p0), b = L(p1), c2 = L(p2), d = L(p3);
     float w = S(th);
     Color c = Col(col);
@@ -327,7 +327,7 @@ void UITKCanvas::AddBezierCubic(ImVec2 p0, ImVec2 p1, ImVec2 p2, ImVec2 p3, ImU3
     });
 }
 
-void UITKCanvas::AddText(ImVec2 pos, ImU32 col, const std::string& text, float fontSize) {
+void UITKCanvas::AddText(Vec2 pos, gui::Col32 col, const std::string& text, float fontSize) {
     if (text.empty()) return;
     Vec2 lp = L(pos);
     float fs = fontSize > 0 ? S(fontSize) : fontSize_;
@@ -337,14 +337,14 @@ void UITKCanvas::AddText(ImVec2 pos, ImU32 col, const std::string& text, float f
     cmds_.push_back([t = std::move(t), lp, c](Painter& p) { p.Text(t, lp, c); });
 }
 
-ImVec2 UITKCanvas::CalcTextSize(const std::string& text, float fontSize) const {
+Vec2 UITKCanvas::CalcTextSize(const std::string& text, float fontSize) const {
     float fs = fontSize > 0 ? S(fontSize) : fontSize_;
     float scale = host_ ? host_->Panel().scale : 1.0f;
     Vec2 m = MeasureText(text, font_, fs, scale, 0, false);
-    return ImVec2(m.x * scale, m.y * scale);
+    return Vec2(m.x * scale, m.y * scale);
 }
 
-void UITKCanvas::AddImage(const Texture* tex, ImVec2 a, ImVec2 b, ImVec2 uv0, ImVec2 uv1, ImU32 tint) {
+void UITKCanvas::AddImage(const Texture* tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, gui::Col32 tint) {
     if (!tex) return;
     Vec2 la = L(a), lb = L(b);
     Rect r{la.x, la.y, lb.x - la.x, lb.y - la.y};
@@ -353,12 +353,12 @@ void UITKCanvas::AddImage(const Texture* tex, ImVec2 a, ImVec2 b, ImVec2 uv0, Im
     cmds_.push_back([tex, r, uv, c](Painter& p) { p.Image(r, tex, uv, c); });
 }
 
-void UITKCanvas::AddImage(void* srv, ImVec2 a, ImVec2 b, ImVec2 uv0, ImVec2 uv1, ImU32 tint) {
+void UITKCanvas::AddImage(void* srv, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, gui::Col32 tint) {
     if (!srv) return;
     AddImage(ViewTexture(srv), a, b, uv0, uv1, tint);
 }
 
-void UITKCanvas::PushClipRect(ImVec2 a, ImVec2 b) {
+void UITKCanvas::PushClipRect(Vec2 a, Vec2 b) {
     Vec2 la = L(a), lb = L(b);
     cmds_.push_back([this, la, lb](Painter& p) {
         clipStack_.push_back(p.clip);
