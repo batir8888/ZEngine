@@ -156,7 +156,8 @@
 | FR-UIS-01 | ◐ | Canvas (экранный оверлей), RectTransform с якорями/опорной точкой/поворотом, масштабирование по разрешению |
 | FR-UIS-01 (элементы) | ◐ | Image (+fill), Text (шрифты .ttf, кириллица, перенос, выравнивание), Button, Toggle, Slider; без InputField, ScrollView, раскладок |
 | FR-UIS-01 (события) | ◐ | События onClick/onValueChanged в C#, `EventSystem.isPointerOverGameObject`; редактирование прямоугольников в Game view |
-| FR-UIS-02…04 | ✗ | UI Toolkit (UXML/USS, flex), визуальный редактор разметки и отладчик UI не реализованы |
+| FR-UIS-02 | ◐ | Собственный UI Toolkit на C++ (для игр и редактора): дерево VisualElement, USS (селекторы по типу/классу/имени/псевдосостояниям, специфичность, переменные, сокращённые свойства, переходы), flex-вёрстка на Yoga, UXML (`Style`, `Template`/`Instance`, переопределение атрибутов), события с погружением и всплытием, фокус, захват указателя, Tab-навигация, двусторонняя привязка данных, темы (тёмная для редактора, светлая для игр), элементы: Label, Button, Image, Toggle, TextField, Integer/FloatField, Slider, ProgressBar, Foldout, ScrollView, виртуализированный ListView, DropdownField, RadioButtonGroup, Vector/ColorField, HelpBox, GroupBox, TabView, IMGUIContainer. Компонент UIDocument (масштабирование как PanelSettings), C# API `PrismEngine.UIElements`. Редактор: панели UI Toolkit внутри окон, Inspector переписан на UI Toolkit, окно Window → UI Toolkit → Samples. Нет: собственных элементов из UXML для C#-классов, generateVisualContent из C#, перевода остальных окон редактора |
+| FR-UIS-03, 04 | ✗ | Визуальный редактор разметки (UI Builder) и отладчик UI — следующие этапы |
 | FR-UIS-05 | ✓ | IMGUI для редакторских инструментов: `GUI`, `GUILayout`, `EditorGUI`, `EditorGUILayout`, окна, инспекторы, оверлеи |
 | FR-UIS-06 | ◐ | Шрифты .ttf (растровые атласы, кириллица, перенос, выравнивание); без SDF, rich text, цепочек резервных шрифтов, RTL |
 | FR-UIS-07…10 | ✗ | |
