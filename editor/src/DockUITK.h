@@ -1,8 +1,9 @@
 // Prism Engine editor — window docking on UI Toolkit. A dock tree (splits and tab groups) is drawn by a toolkit panel
 // (tab bars, splitters, drop-zone overlay); window contents stay in their ImGui windows, which DockBegin() places in
 // the tree's cells (an inactive tab is a collapsed window off-screen, so its Begin returns false). Tabs are dragged to
-// other groups, to a group's side (split) or out of the dock area (floating); floating windows dragged by the title
-// over the dock area dock the same way.
+// other groups, to a group's side (split) or onto their own content (floating). A floating window is a toolkit frame
+// (title bar, close button, resize edges) in a window drawn right behind the window's content; dragged by the title
+// over the dock area it docks the same way.
 #pragma once
 
 #include <imgui.h>
@@ -68,7 +69,14 @@ private:
         ImVec2 lastSize{480, 360};
         bool floatRequest = false, placed = false;
         ImVec2 floatPos{0, 0};
+        // Floating frame (screen rectangle of the whole frame, title bar included).
+        bool hasFrame = false, focused = false;
+        ImVec2 framePos{0, 0}, frameSize{0, 0};
+        std::shared_ptr<UIToolkitHost> frame;
+        std::string frameSig;
     };
+    void BeginFloatFrame(const std::string& key, WindowInfo& info);
+    void BuildFrame(const std::string& key, WindowInfo& info);
     Node* FindLeaf(Node* n, const std::string& key) const;
     Node* LeafAt(Node* n, float x, float y) const;
     void Remove(const std::string& key);
@@ -84,6 +92,7 @@ private:
     std::unique_ptr<Node> root_;
     std::map<std::string, WindowInfo> windows_;
     std::unique_ptr<UIToolkitHost> chrome_, overlay_;
+    Renderer* renderer_ = nullptr;
     std::string chromeSig_;
     ImVec2 pos_{0, 0}, size_{0, 0};
     int frame_ = 0;
@@ -96,6 +105,10 @@ private:
     Zone dropZone_ = None;
     Node* dropLeaf_ = nullptr;
     float dropRect_[4] = {0, 0, 0, 0};
+    // Floating frames: moved by the title, resized by the edges (L=1 R=2 T=4 B=8).
+    std::string moveDrag_, resizeDrag_;
+    ImVec2 moveOffset_{0, 0}, resizeMouse_{0, 0}, resizePos_{0, 0}, resizeSize_{0, 0};
+    int resizeEdges_ = 0;
 };
 
 DockManager& Dock();
