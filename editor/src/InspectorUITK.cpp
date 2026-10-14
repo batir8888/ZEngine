@@ -272,7 +272,15 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
         hdr->RegisterCallback(EventType::ContextClick, [this, compId](Event&) { uitkComponentMenu_ = compId; });
 
         if (script) {
-            // Script fields keep the IMGUI drawer for now (custom editors, property drawers, live values).
+            // [CustomEditor] / property drawers: OnInspectorGUI builds UI Toolkit elements. Plain script fields keep
+            // the IMGUI drawer (live values while playing).
+            auto* sc0 = dynamic_cast<ScriptComponent*>(&c);
+            if (sc0 && Engine::Get().Scripts().HasType(sc0->scriptType) && HasManagedInspector(sc0->scriptType)) {
+                body->AddNew<ImmediateGui>([this, findComp](ImmediateGui* self) {
+                    if (auto* sc = dynamic_cast<ScriptComponent*>(findComp())) RunToolkitGui(self, [this, sc] { DrawManagedInspector(*sc); });
+                });
+                continue;
+            }
             body->AddNew<IMGUIContainer>([this, findComp] {
                 if (auto* sc = dynamic_cast<ScriptComponent*>(findComp())) DrawScriptInspector(*sc);
             });

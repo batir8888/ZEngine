@@ -44,6 +44,32 @@ bool EditorApp::ToolkitWindow(const char* name, const std::function<void(UITKFor
     return true;
 }
 
+// [SettingsProvider] pages from scripts: a section per page whose guiHandler builds UI Toolkit elements.
+void EditorApp::ScriptSettingsUI(UITKForm& f, int scope) {
+    f.Rebuilding([this, scope] {
+        RefreshScriptExtras();
+        std::string k = std::to_string(scriptExtrasGen_);
+        if (scriptSettings_.is_array())
+            for (auto& p : scriptSettings_) if (p.value("scope", 1) == scope) k += "|" + p.value("label", std::string());
+        return k;
+    }, [this, scope](UITKForm& b) {
+        if (!scriptSettings_.is_array()) return;
+        for (auto& p : scriptSettings_) {
+            if (p.value("scope", 1) != scope) continue;
+            int index = p.value("index", 0);
+            b.BeginSection(p.value("label", std::string("Settings")), false);
+            b.Add<ImmediateGui>([this, index](ImmediateGui* self) {
+                RunToolkitGui(self, [this, index] {
+                    BeginScriptGuiPass();
+                    Engine::Get().Scripts().Call(Json::object({{"cmd", "settingsGUI"}, {"index", index}, {"search", ""}}));
+                    EndScriptGuiPass();
+                });
+            });
+            b.End();
+        }
+    });
+}
+
 bool EditorApp::ToolkitPanel(const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height, float width) {
     auto& w = uitkWindows_[name];
     if (!w) w = std::make_unique<UITKWindow>();
@@ -149,7 +175,7 @@ void EditorApp::BuildPreferencesUI(UITKForm& f) {
     f.Bool("Other windows", uitkWindowsEnabled_);
     f.Note("Off: the window uses its immediate-mode (IMGUI) version.");
     f.End();
-    f.Imgui([this] { DrawScriptSettings(0); });   // [SettingsProvider] pages with SettingsScope.User
+    ScriptSettingsUI(f, 0);   // [SettingsProvider] pages with SettingsScope.User
     f.End();
 }
 
@@ -337,7 +363,7 @@ void EditorApp::BuildProjectSettingsUI(UITKForm& f) {
     });
     f.End();
 
-    f.Imgui([this] { DrawScriptSettings(1); });   // [SettingsProvider] pages with SettingsScope.Project
+    ScriptSettingsUI(f, 1);   // [SettingsProvider] pages with SettingsScope.Project
     f.End();
     f.BeginBox("ed-footer");
     f.Btn("Save", [this] { if (Engine::Get().SaveProjectSettings()) SetStatus("Project settings saved"); });

@@ -12,6 +12,16 @@
 
 namespace prism::editor {
 
+// A container filled by immediate-mode code (script OnGUI): `build` runs every frame after the panel received its
+// input and before it is laid out, so elements created or changed by the pass are shown in the same frame.
+class ImmediateGui : public uitk::VisualElement {
+public:
+    const char* TypeName() const override { return "ImmediateGUI"; }
+    ImmediateGui() { AddClass("prism-immediate-gui"); }
+    explicit ImmediateGui(std::function<void(ImmediateGui*)> b) : ImmediateGui() { build = std::move(b); }
+    std::function<void(ImmediateGui*)> build;
+};
+
 class UIToolkitHost {
 public:
     explicit UIToolkitHost(Renderer& renderer, const std::string& debugName = "Editor Panel");

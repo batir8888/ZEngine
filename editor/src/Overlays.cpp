@@ -1,6 +1,7 @@
 // Scene view overlays (FR-UI-04): small panels inside the view that dock to its corners or float, collapse, hide and
 // keep their layout (Library/Overlays.json). Scripts add their own with [Overlay] (PrismEditor.Overlays).
 #include "EditorApp.h"
+#include "UIToolkitHost.h"
 #include "MenuAdapter.h"
 #include "EditorUtil.h"
 #include "imgui.h"
@@ -224,7 +225,28 @@ bool EditorApp::DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize)
         }
         if (!o.collapsed) {
             ImVec2 sz = o.custom ? ImVec2(0, 0) : OverlayContentSize(o.id);
-            if (uitkWindowsEnabled_ && sz.x > 0) {
+            if (uitkWindowsEnabled_ && o.custom) {
+                // [Overlay] from a script: its OnGUI builds UI Toolkit elements in a panel sized to its content.
+                auto& host = overlayGuiHosts_[o.type];
+                auto& height = overlayGuiHeights_[o.type];
+                if (!host) {
+                    host = std::make_unique<UIToolkitHost>(renderer_, "Overlay " + o.title);
+                    std::string type = o.type;
+                    auto* gui = host->Root()->AddNew<ImmediateGui>([this, type](ImmediateGui* self) {
+                        RunToolkitGui(self, [this, type] {
+                            BeginScriptGuiPass();
+                            Engine::Get().Scripts().Call(Json::object({{"cmd", "overlayGUI"}, {"type", type}}));
+                            EndScriptGuiPass();
+                        });
+                    });
+                    gui->SetInlineStyle("flex-shrink: 0; padding: 0");
+                    host->Root()->SetInlineStyle("background-color: rgba(0, 0, 0, 0)");
+                }
+                if (height <= 0) height = 40;
+                host->Draw(("ov_" + o.type).c_str(), ImVec2(220, height));
+                float h = host->Root()->ChildAt(0)->Layout().h * host->Panel().scale;
+                if (h > 1 && std::fabs(h - height) > 0.5f) height = h;
+            } else if (uitkWindowsEnabled_ && sz.x > 0) {
                 std::string id = o.id;
                 ToolkitWindow(("Overlay " + id).c_str(), [this, id](UITKForm& f) { BuildOverlayUI(f, id); }, nullptr, sz.y, sz.x);
             } else {
