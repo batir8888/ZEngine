@@ -615,7 +615,7 @@ void UITKForm::Sync() {
 }
 
 // ------------------------------------------------------------------ window
-void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height) {
+void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height, float width) {
     if (!host_) {
         host_ = std::make_unique<UIToolkitHost>(renderer, name);
         if (uss) host_->Panel().AddThemeSheet(StyleSheet::Parse(uss, std::string("builtin:") + name + ".uss"));
@@ -624,7 +624,7 @@ void UITKWindow::Draw(Renderer& renderer, const char* name, const std::function<
         build(*form_);
     }
     form_->Sync();
-    host_->Draw(name, ImVec2(0, height));
+    host_->Draw(name, ImVec2(width, height));
 }
 
 void UITKWindow::Reset() {

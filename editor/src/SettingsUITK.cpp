@@ -36,11 +36,11 @@ void AddNameRow(UITKForm& f, const std::string& placeholder, const std::string& 
 }  // namespace
 
 // ------------------------------------------------------------------ helpers
-bool EditorApp::ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height) {
+bool EditorApp::ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height, float width) {
     if (!uitkWindowsEnabled_) return false;
     auto& w = uitkWindows_[name];
     if (!w) w = std::make_unique<UITKWindow>();
-    w->Draw(renderer_, name, build, uss, height);
+    w->Draw(renderer_, name, build, uss, height, width);
     return true;
 }
 
