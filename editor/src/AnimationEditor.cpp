@@ -967,7 +967,7 @@ void EditorApp::DrawAnimatorWindow() {
 // ============================================================================
 namespace {
 const char* kAnimUss = R"USS(
-.an { flex-direction: column; flex-grow: 1; background-color: #26262A; padding: 0 4px; }
+.an { flex-direction: column; flex-grow: 1; background-color: #3C3C3C; padding: 0 4px; }
 .an-row { flex-direction: row; align-items: center; height: 30px; flex-shrink: 0; }
 .an-row .unity-button { min-height: 20px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
 .an-row .unity-toggle { margin: 0 6px 0 2px; flex-shrink: 0; flex-grow: 0; }
@@ -977,15 +977,15 @@ const char* kAnimUss = R"USS(
 .an-num { width: 74px; }
 .an-text { width: 150px; }
 .an-record--on { background-color: #BF2626; }
-.an-chip { min-height: 18px; padding: 0 6px; margin: 0 2px; background-color: #34343A; border-radius: 3px; }
-.an-chip--on { background-color: #3B5E9C; }
-.an-dim { color: #8A8A94; padding: 0 4px; }
+.an-chip { min-height: 18px; padding: 0 6px; margin: 0 2px; background-color: #474747; border-radius: 3px; }
+.an-chip--on { background-color: #2C5D87; }
+.an-dim { color: #8A8A8A; padding: 0 4px; }
 .an-warn { color: #FFB34D; padding: 0 4px; }
-.an-props { flex-grow: 1; background-color: #1E1E21; border-right-width: 1px; border-color: #1A1A1C; }
+.an-props { flex-grow: 1; background-color: #282828; border-right-width: 1px; border-color: #232323; }
 .an-prop { flex-direction: row; align-items: center; flex-grow: 1; }
 .an-prop__name { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .an-prop__name--missing { color: #FF6659; }
-.an-prop__value { width: 60px; flex-shrink: 0; color: #8A8A94; -unity-text-align: middle-right; padding-right: 6px; }
+.an-prop__value { width: 60px; flex-shrink: 0; color: #8A8A8A; -unity-text-align: middle-right; padding-right: 6px; }
 )USS";
 
 void UseAnimStyles(UITKForm& f) {
@@ -1249,14 +1249,14 @@ void EditorApp::BuildAnimationPropertiesUI(UITKForm& f) {
 // ============================================================================
 namespace {
 const char* kAnimatorUss = R"USS(
-.am-panel { flex-grow: 1; background-color: #1E1E21; border-width: 1px; border-color: #1A1A1C; }
+.am-panel { flex-grow: 1; background-color: #282828; border-width: 1px; border-color: #232323; }
 .am-head { flex-direction: row; align-items: center; height: 24px; flex-shrink: 0; padding: 0 4px; }
-.am-head__title { flex-grow: 1; color: #8A8A94; padding: 0; }
+.am-head__title { flex-grow: 1; color: #8A8A8A; padding: 0; }
 .am-layer { min-height: 20px; margin: 0 4px; -unity-text-align: middle-left; background-color: rgba(0, 0, 0, 0); border-width: 0; }
-.am-layer--on { background-color: #3B5E9C; }
+.am-layer--on { background-color: #2C5D87; }
 .am-param { flex-direction: row; align-items: center; flex-shrink: 0; margin: 1px 2px; }
 .am-param > .unity-base-field { flex-grow: 1; flex-shrink: 1; margin: 0 2px; min-width: 30px; }
-.am-type { width: 44px; color: #8A8A94; flex-shrink: 0; padding: 0 2px; }
+.am-type { width: 44px; color: #8A8A8A; flex-shrink: 0; padding: 0 2px; }
 .am-default { margin: 0 2px 4px 6px; }
 .am-details .unity-base-field__label { width: 90px; min-width: 60px; }
 .am-cond { flex-direction: row; align-items: center; flex-shrink: 0; margin: 1px 0; }

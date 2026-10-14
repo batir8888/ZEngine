@@ -140,8 +140,8 @@ void EditorApp::DeleteLayout(const std::string& name) {
 
 
 
-void EditorApp::DrawLayoutMenu() {
-    if (!menu::BeginMenu("Layouts")) return;
+void EditorApp::DrawLayoutMenu(bool submenu) {
+    if (submenu && !menu::BeginMenu("Layouts")) return;
     for (const char* p : kPresets)
         if (menu::MenuItem(p, nullptr, currentLayout_ == p)) ApplyLayout(p);
     auto user = UserLayouts();
@@ -159,7 +159,7 @@ void EditorApp::DrawLayoutMenu() {
         menu::EndMenu();
     }
     if (menu::MenuItem("Revert Factory Settings")) ApplyLayout("Default");
-    menu::EndMenu();
+    if (submenu) menu::EndMenu();
 }
 
 }  // namespace prism::editor

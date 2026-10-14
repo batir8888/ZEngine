@@ -7,12 +7,12 @@ namespace prism::uitk {
 namespace {
 const char* kDarkVars = R"(
 .unity-panel {
-    --text: #D8D8DC; --text-strong: #F0F0F2; --window: #242426; --border: #1A1A1C;
-    --button: #3D4047; --button-hover: #52617F; --button-pressed: #4770B8;
-    --input: #333338; --input-border: #2A2A2E; --input-hover: #5A5A66; --focus: #4C8BF5;
-    --selection: #3B5E9C; --row-hover: rgba(255, 255, 255, 0.05); --row-alt: rgba(255, 255, 255, 0.025);
-    --menu: #2E2E33; --menu-hover: #3B5E9C; --scroller: rgba(0, 0, 0, 0.18); --thumb: #4E4E57; --thumb-hover: #6A6A75;
-    --track: #4A4A52; --dragger: #A8A8B0; --dragger-hover: #D0D0D6; --box: #2C2C30; --header: #2A2A2E;
+    --text: #C4C4C4; --text-strong: #EEEEEE; --window: #383838; --border: #232323;
+    --button: #585858; --button-hover: #676767; --button-pressed: #46607C;
+    --input: #2A2A2A; --input-border: #212121; --input-hover: #656565; --focus: #3A79BB;
+    --selection: #2C5D87; --row-hover: rgba(255, 255, 255, 0.063); --row-alt: rgba(255, 255, 255, 0.028);
+    --menu: #313131; --menu-hover: #2C5D87; --scroller: rgba(0, 0, 0, 0.12); --thumb: #5F5F5F; --thumb-hover: #686868;
+    --track: #5E5E5E; --dragger: #999999; --dragger-hover: #B4B4B4; --box: #3F3F3F; --header: #3C3C3C;
 }
 )";
 

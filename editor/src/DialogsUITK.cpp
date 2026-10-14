@@ -27,25 +27,27 @@ const char* kDialogUss = R"USS(
 .stats { padding: 6px 10px; flex-grow: 1; background-color: rgba(30, 30, 33, 0.85); }
 .stats .unity-label { padding: 0; white-space: nowrap; }
 .stats-row { margin: 0; }
-.stats-label { width: 84px; color: #A8A8B0; }
-.stats-title { -unity-font-style: bold; border-bottom-width: 1px; border-color: #4A4A52; margin-bottom: 3px; }
+.stats-label { width: 84px; color: #A8A8A8; }
+.stats-title { -unity-font-style: bold; border-bottom-width: 1px; border-color: #4A4A4A; margin-bottom: 3px; }
 .progress { padding: 8px 10px; flex-grow: 1; }
-.sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: #1E1E21; border-top-width: 1px; border-color: #141416; padding: 0 6px; }
-.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #BFBFC8; border-radius: 3px; }
-.sb-log:hover { background-color: #2E2E34; }
-.sb-log--warn { color: #FFCC59; }
-.sb-log--error { color: #FF7366; }
-.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 3px; }
-.sb-task:hover { background-color: #2E2E34; }
+.sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: #191919; padding: 0 4px; }
+.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #C4C4C4; border-radius: 2px; }
+.sb-log:hover { background-color: #2B2B2B; }
+.sb-log--warn { color: #F4BC02; }
+.sb-log--error { color: #FF6B60; }
+.sb-right { flex-shrink: 0; padding: 0 6px; white-space: nowrap; color: #8F8F8F; }
+.sb-right--error { color: #FF6B60; }
+.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 2px; }
+.sb-task:hover { background-color: #2B2B2B; }
 .sb-task__icon { width: 14px; height: 14px; margin-right: 6px; }
 .sb-task__name { width: 160px; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sb-task__bar { width: 100px; height: 8px; border-radius: 3px; background-color: #333338; }
+.sb-task__bar { width: 100px; height: 6px; border-radius: 3px; background-color: #383838; }
 .dlg-list { padding: 2px 0 2px 10px; }
 .ed-modal > .dlg { flex-grow: 0; }
 .dlg-list .unity-label { padding: 0; }
 .progress .unity-progress-bar { margin: 6px 0 0 0; }
-.dlg-title { flex-grow: 1; padding: 0 10px; -unity-text-align: middle-left; -unity-font-style: bold; background-color: #2B2B30;
-             border-bottom-width: 1px; border-color: #141416; white-space: nowrap; }
+.dlg-title { flex-grow: 1; padding: 0 10px; -unity-text-align: middle-left; -unity-font-style: bold; background-color: #373737;
+             border-bottom-width: 1px; border-color: #191919; white-space: nowrap; }
 )USS";
 
 void UseStyles(UITKForm& f) {
@@ -307,6 +309,17 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
     };
     f.OnSync([icon, bar] { icon->MarkDirtyRepaint(); bar->MarkDirtyRepaint(); });
     f.End();
+    // Editor status (short messages, script errors) or the frame rate.
+    Label* right = f.Text("", "sb-right");
+    f.OnSync([this, right] {
+        Engine& e = Engine::Get();
+        std::string text;
+        if (gui::GetTime() < statusUntil_) text = status_;
+        else if (!e.ScriptsOk()) text = "Script errors — fix them to enter Play Mode";
+        else text = std::format("{:.0f} FPS", fpsSmooth_);
+        if (right->Text() != text) right->SetText(text);
+        right->EnableClass("sb-right--error", !e.ScriptsOk());
+    });
     f.End();
 }
 

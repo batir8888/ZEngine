@@ -17,19 +17,102 @@ namespace {
 const char* kOverlayUss = R"USS(
 .ov { flex-grow: 1; background-color: rgba(0, 0, 0, 0); padding: 1px 0; }
 .ov .unity-button { min-height: 22px; margin: 1px 0; }
-.ov-tool--on { background-color: #47709F; }
+.ov .ov-tool {
+    width: 28px; height: 28px; min-height: 0; margin: 1px 0 0 0; padding: 0; border-width: 0; border-radius: 3px;
+    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; font-size: 12px;
+}
+.ov .ov-tool:hover { background-color: #464646; }
+.ov .ov-tool--on, .ov .ov-tool--on:hover { background-color: #46607C; color: #FFFFFF; }
 .ov .unity-base-field { margin: 1px 0; }
 .ov .unity-base-field__label { width: 70px; min-width: 40px; }
 .ov .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .ov-stat { flex-direction: row; }
 .ov-stat .unity-label { padding: 0; white-space: nowrap; }
-.ov-stat__label { width: 80px; color: #A8A8B0; }
-.ov-note { color: #8A8A94; padding: 0; white-space: normal; font-size: 13px; }
+.ov-stat__label { width: 80px; color: #A8A8A8; }
+.ov-note { color: #8A8A8A; padding: 0; white-space: normal; font-size: 13px; }
 )USS";
 
 void UseStyles(UITKForm& f) {
     static std::shared_ptr<StyleSheet> sheet = StyleSheet::Parse(kOverlayUss, "builtin:overlays.uss");
     f.Root()->AddStyleSheet(sheet);
+}
+
+void Line(Painter& p, Vec2 a, Vec2 b, Color c, float w = 1.3f) {
+    p.BeginPath();
+    p.MoveTo(a);
+    p.LineTo(b);
+    p.Stroke(c, w);
+}
+
+void Tri(Painter& p, Vec2 a, Vec2 b, Vec2 c, Color col) {
+    p.BeginPath();
+    p.MoveTo(a);
+    p.LineTo(b);
+    p.LineTo(c);
+    p.Fill(col);
+}
+
+// An arrow from `a` to `b` with a filled head.
+void ArrowLine(Painter& p, Vec2 a, Vec2 b, Color c) {
+    Vec2 d{b.x - a.x, b.y - a.y};
+    float len = std::sqrt(d.x * d.x + d.y * d.y);
+    if (len <= 0) return;
+    d = {d.x / len, d.y / len};
+    Vec2 n{-d.y, d.x};
+    Vec2 base{b.x - d.x * 3.5f, b.y - d.y * 3.5f};
+    Line(p, a, base, c);
+    Tri(p, b, {base.x + n.x * 2.8f, base.y + n.y * 2.8f}, {base.x - n.x * 2.8f, base.y - n.y * 2.8f}, c);
+}
+
+// Unity-style icons of the transform tools (28 x 28 buttons).
+void ToolGlyph(Painter& p, const uitk::Rect& r, Color c, Tool t) {
+    float cx = r.w * 0.5f, cy = r.h * 0.5f;
+    switch (t) {
+        case Tool::Hand: {
+            float fx[4] = {-4.5f, -1.5f, 1.5f, 4.5f}, top[4] = {-4.0f, -7.0f, -7.0f, -5.0f};
+            for (int i = 0; i < 4; ++i) Line(p, {cx + fx[i], cy + top[i]}, {cx + fx[i], cy + 1}, c, 2.0f);
+            float rad[4] = {2, 2, 4, 4};
+            p.FillRect({cx - 5.5f, cy - 1, 11.5f, 7.5f}, c, rad);
+            Line(p, {cx - 5.5f, cy + 2}, {cx - 8.5f, cy - 1.5f}, c, 2.0f);
+            break;
+        }
+        case Tool::Move:
+            ArrowLine(p, {cx, cy}, {cx, cy - 8}, c);
+            ArrowLine(p, {cx, cy}, {cx, cy + 8}, c);
+            ArrowLine(p, {cx, cy}, {cx - 8, cy}, c);
+            ArrowLine(p, {cx, cy}, {cx + 8, cy}, c);
+            break;
+        case Tool::Rotate:
+            p.BeginPath();
+            p.ArcTo({cx, cy}, 6.5f, -60, 230);
+            p.Stroke(c, 1.4f);
+            Tri(p, {cx + 7, cy - 9.5f}, {cx + 7.5f, cy - 2.5f}, {cx + 1.5f, cy - 5}, c);
+            break;
+        case Tool::Scale: {
+            Line(p, {cx - 7, cy - 1}, {cx - 7, cy + 7.6f}, c);
+            Line(p, {cx - 7.6f, cy + 7}, {cx + 1, cy + 7}, c);
+            Line(p, {cx - 6, cy + 6}, {cx + 4, cy - 4}, c);
+            p.FillRect({cx + 2.5f, cy - 7.5f, 5, 5}, c);
+            break;
+        }
+        case Tool::Rect:
+            Line(p, {cx - 6, cy - 5}, {cx + 6, cy - 5}, c, 1.0f);
+            Line(p, {cx - 6, cy + 5}, {cx + 6, cy + 5}, c, 1.0f);
+            Line(p, {cx - 6, cy - 5}, {cx - 6, cy + 5}, c, 1.0f);
+            Line(p, {cx + 6, cy - 5}, {cx + 6, cy + 5}, c, 1.0f);
+            for (int i = 0; i < 4; ++i) p.FillRect({cx + (i & 1 ? 6 : -6) - 1.75f, cy + (i & 2 ? 5 : -5) - 1.75f, 3.5f, 3.5f}, c);
+            break;
+        case Tool::Transform:
+            p.BeginPath();
+            p.ArcTo({cx, cy}, 5, 0, 360);
+            p.Stroke(c, 1.2f);
+            ArrowLine(p, {cx, cy - 4}, {cx, cy - 9}, c);
+            ArrowLine(p, {cx + 4, cy}, {cx + 9, cy}, c);
+            p.FillRect({cx - 9, cy + 5.5f, 3.5f, 3.5f}, c);
+            Line(p, {cx - 6.5f, cy + 6.5f}, {cx - 3.5f, cy + 3.5f}, c);
+            break;
+        default: break;
+    }
 }
 }  // namespace
 
@@ -37,7 +120,7 @@ Vec2 EditorApp::OverlayContentSize(const std::string& id) {
     if (id == "tools") {
         int n = 6;
         for (auto& ct : customTools_) if (CustomToolAvailable(ct)) ++n;
-        return Vec2(84, n * 24.0f + 2);
+        return Vec2(28, n * 29.0f + 1);
     }
     if (id == "view") return Vec2(180, 4 * 24.0f + 2);
     if (id == "snapping") return Vec2(220, 6 * 24.0f + 40);
@@ -50,16 +133,18 @@ void EditorApp::BuildOverlayUI(UITKForm& f, const std::string& id) {
     UseStyles(f);
     f.BeginBox("ov");
     if (id == "tools") {
-        auto tool = [&](const char* label, Tool t) {
-            Button* b = f.Btn(label, [this, t] { tool_ = t; });
+        auto tool = [&](const char* tip, Tool t) {
+            Button* b = f.Btn("", [this, t] { tool_ = t; }, "ov-tool");
+            b->tooltip = tip;
+            b->generateVisualContent = [b, t](Painter& p, const uitk::Rect& r) { ToolGlyph(p, r, b->Style().color, t); };
             f.OnSync([this, b, t] { b->EnableClass("ov-tool--on", tool_ == t); });
         };
-        tool("Hand", Tool::Hand);
-        tool("Move", Tool::Move);
-        tool("Rotate", Tool::Rotate);
-        tool("Scale", Tool::Scale);
-        tool("Rect", Tool::Rect);
-        tool("Transform", Tool::Transform);
+        tool("View Tool (Q)", Tool::Hand);
+        tool("Move Tool (W)", Tool::Move);
+        tool("Rotate Tool (E)", Tool::Rotate);
+        tool("Scale Tool (R)", Tool::Scale);
+        tool("Rect Tool (T)", Tool::Rect);
+        tool("Transform Tool (Y)", Tool::Transform);
         f.Rebuilding([this] {
             std::string k;
             for (auto& ct : customTools_) if (CustomToolAvailable(ct)) k += ct.type + "\n";
@@ -68,7 +153,12 @@ void EditorApp::BuildOverlayUI(UITKForm& f, const std::string& id) {
             for (auto& ct : customTools_) {
                 if (!CustomToolAvailable(ct)) continue;
                 std::string type = ct.type;
-                Button* btn = b.Btn(ct.name, [this, type] { SetCustomTool(type); });
+                // Custom tools show their initials (the name is the tooltip).
+                std::string initials;
+                for (size_t i = 0; i < ct.name.size() && initials.size() < 2; ++i)
+                    if (std::isupper((unsigned char)ct.name[i]) || (i == 0 && std::isalnum((unsigned char)ct.name[i]))) initials += ct.name[i];
+                Button* btn = b.Btn(initials, [this, type] { SetCustomTool(type); }, "ov-tool");
+                btn->tooltip = ct.name;
                 b.OnSync([this, btn, type] { btn->EnableClass("ov-tool--on", tool_ == Tool::Custom && customTool_ == type); });
             }
         });
@@ -130,10 +220,13 @@ void EditorApp::BuildOverlayUI(UITKForm& f, const std::string& id) {
 namespace {
 const char* kOverlayFrameUss = R"USS(
 .scene-ovs { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
-.scene-ov { position: absolute; background-color: rgba(33, 34, 38, 0.93); border-width: 1px; border-color: #3A3A40; border-radius: 4px; padding: 2px 6px 4px 6px; min-width: 70px; }
+.scene-ov { position: absolute; background-color: rgba(42, 42, 42, 0.95); border-width: 1px; border-color: #191919; border-radius: 4px; padding: 2px 6px 4px 6px; min-width: 70px; }
 .scene-ov__head { flex-direction: row; align-items: center; min-height: 20px; cursor: move-arrow; }
 .scene-ov__arrow { width: 14px; height: 14px; flex-shrink: 0; margin-right: 4px; }
 .scene-ov__title { white-space: nowrap; -unity-font-style: bold; padding: 0; }
+.scene-ov--toolbar { padding: 0 2px 2px 2px; min-width: 0; }
+.scene-ov--toolbar > .scene-ov__head { min-height: 0; height: 8px; }
+.scene-ov--toolbar .scene-ov__arrow, .scene-ov--toolbar .scene-ov__title { display: none; }
 .scene-ov__content { flex-shrink: 0; }
 )USS";
 }  // namespace
@@ -167,6 +260,13 @@ bool EditorApp::UpdateSceneOverlaysUITK(UITKCanvas& view) {
             box->AddClass("scene-ov");
             auto* head = box->AddNew<VisualElement>();
             head->AddClass("scene-ov__head");
+            if (o.id == "tools") {
+                // Toolbar-style overlay (Unity's Tools strip): a grip instead of the title.
+                box->AddClass("scene-ov--toolbar");
+                head->generateVisualContent = [](Painter& p, const uitk::Rect& r) {
+                    for (int i = -1; i <= 1; ++i) p.FillRect({r.w * 0.5f + i * 4.0f - 1, r.h * 0.5f - 1, 2, 2}, {0.55f, 0.55f, 0.55f, 1});
+                };
+            }
             auto* arrow = head->AddNew<VisualElement>();
             arrow->AddClass("scene-ov__arrow");
             std::string id = o.id;

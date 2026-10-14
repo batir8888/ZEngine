@@ -1110,7 +1110,7 @@ bool EditorApp::DrawSceneHandles(UITKCanvas& view, const Vec2& imgMin, int w, in
         auto box = std::make_unique<uitk::VisualElement>();
         box->name = "scene-gui";
         box->SetInlineStyle("position: absolute; left: 110px; top: 8px; width: 270px; background-color: rgba(30, 31, 36, 0.9); "
-                            "border-width: 1px; border-color: #3A3A40; border-radius: 4px; padding: 4px");
+                            "border-width: 1px; border-color: #232323; border-radius: 4px; padding: 4px");
         g_scene.guiBox = view.Host().Root()->Add(std::move(box));
     }
     g_scene.guiUsed = false;

@@ -12,19 +12,19 @@ using namespace uitk;
 
 namespace {
 const char* kTimelineUss = R"USS(
-.tl { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #26262A; }
+.tl { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #3C3C3C; }
 .tl .unity-button { min-height: 20px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
 .tl .unity-toggle { margin: 0 6px 0 2px; flex-shrink: 0; flex-grow: 0; }
 .tl .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .tl > .unity-base-field { flex-grow: 0; flex-shrink: 0; margin: 0 3px; }
 .tl .unity-base-field > .unity-base-field__label { width: auto; min-width: 0; max-width: none; padding-right: 3px; flex-shrink: 0; }
-.tl-dim { color: #8A8A94; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; }
-.tl-insp { flex-grow: 1; background-color: #1E1E21; border-width: 1px; border-color: #1A1A1C; }
+.tl-dim { color: #8A8A8A; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; }
+.tl-insp { flex-grow: 1; background-color: #282828; border-width: 1px; border-color: #232323; }
 .tl-insp .unity-base-field__label { width: 120px; min-width: 60px; }
 .tl-grid { flex-direction: row; flex-wrap: wrap; flex-shrink: 0; }
 .tl-grid > .unity-base-field { width: 210px; flex-grow: 0; }
 .tl-grid .unity-base-field__label { width: 80px; }
-.tl-tracks { flex-grow: 1; background-color: #1E1E21; overflow: hidden; }
+.tl-tracks { flex-grow: 1; background-color: #282828; overflow: hidden; }
 .tl-tracks__ruler { height: 24px; flex-direction: row; align-items: center; padding: 0 8px; background-color: #28292E; }
 .tl-tracks__body { position: absolute; left: 0; right: 0; }
 .tl-track { flex-direction: row; height: 44px; margin-bottom: 2px; background-color: #2D2F35; }

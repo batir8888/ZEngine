@@ -11,16 +11,17 @@ namespace {
 using namespace uitk;
 
 const char* kProjectUss = R"USS(
-.proj-toolbar { flex-direction: row; align-items: center; padding: 3px; flex-shrink: 0; border-bottom-width: 1px; border-color: #1A1A1C; }
-.proj-toolbar .unity-button { min-height: 20px; margin: 0 2px; }
+.proj-toolbar { flex-direction: row; align-items: center; padding: 1px 3px; flex-shrink: 0; border-bottom-width: 1px; border-color: #232323; background-color: #3C3C3C; }
+.proj-toolbar .unity-button { min-height: 19px; margin: 0 2px; background-color: rgba(0, 0, 0, 0); border-width: 0; }
+.proj-toolbar .unity-button:hover { background-color: #464646; }
 .proj-crumbs { flex-direction: row; align-items: center; flex-grow: 1; flex-shrink: 1; overflow: hidden; margin-left: 6px; }
 .proj-crumb { min-height: 18px; padding: 0 5px; margin: 0; background-color: rgba(0, 0, 0, 0); border-width: 0; }
 .proj-crumb:hover { background-color: var(--button-hover); }
-.proj-sep { padding: 0 1px; color: #7A7A84; }
+.proj-sep { padding: 0 1px; color: #7F7F7F; }
 .proj-search { width: 140px; margin: 0 4px; }
 .proj-size { width: 100px; margin: 0; }
 .proj-main { flex-direction: row; flex-grow: 1; }
-.proj-folders { width: 190px; flex-grow: 0; flex-shrink: 0; border-right-width: 1px; border-color: #1A1A1C; }
+.proj-folders { width: 190px; flex-grow: 0; flex-shrink: 0; border-right-width: 1px; border-color: #232323; }
 .proj-folder { flex-direction: row; align-items: center; flex-grow: 1; }
 .proj-folder-icon { width: 14px; height: 11px; margin-right: 4px; flex-shrink: 0; }
 .proj-folder-name { padding: 0; white-space: nowrap; }
@@ -29,12 +30,12 @@ const char* kProjectUss = R"USS(
 .proj-grid { flex-direction: row; flex-wrap: wrap; padding: 6px; }
 .proj-tile { margin: 3px; border-radius: 4px; }
 .proj-tile:hover { background-color: rgba(255, 255, 255, 0.06); }
-.proj-tile--selected { background-color: rgba(60, 95, 150, 0.8); }
-.proj-tile--selected:hover { background-color: rgba(70, 110, 170, 0.85); }
+.proj-tile--selected { background-color: #2C5D87; }
+.proj-tile--selected:hover { background-color: #33699A; }
 .proj-tile--drop { background-color: rgba(76, 139, 245, 0.45); }
 .proj-icon { margin: 6px 6px 0 6px; flex-grow: 1; }
 .proj-label { -unity-text-align: upper-center; padding: 2px 2px 3px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
-.proj-empty { color: #7A7A84; padding: 12px; }
+.proj-empty { color: #7F7F7F; padding: 12px; }
 .proj-rename { position: absolute; }
 )USS";
 
