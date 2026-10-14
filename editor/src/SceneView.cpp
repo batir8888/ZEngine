@@ -1357,11 +1357,20 @@ void EditorApp::DrawGameView() {
         // Statistics panel (top-right of the view).
         const RendererStats& s = renderer_.Stats();
         ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-        ImGui::SetNextWindowPos(ImVec2(wp.x + ws.x - 10, wp.y + 34), ImGuiCond_Always, ImVec2(1, 0));
+        ImGui::SetNextWindowPos(ImVec2(wp.x + ws.x - 10, wp.y + (uitkWindowsEnabled_ ? 66.0f : 34.0f)), ImGuiCond_Always, ImVec2(1, 0));
         ImGui::SetNextWindowBgAlpha(0.78f);
-        if (ImGui::Begin("##gamestats", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-                                                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking |
-                                                     ImGuiWindowFlags_NoInputs)) {
+        if (uitkWindowsEnabled_) {
+            gameStatsScreen_ = {iw, ih};
+            gameStatsScale_ = scale;
+            ImGui::SetNextWindowSize(ImVec2(220, 162));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        }
+        bool statsOpen = ImGui::Begin("##gamestats", nullptr, (uitkWindowsEnabled_ ? 0 : ImGuiWindowFlags_AlwaysAutoResize) | ImGuiWindowFlags_NoDecoration |
+                                                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                                                                  ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoInputs);
+        if (uitkWindowsEnabled_) ImGui::PopStyleVar();
+        if (statsOpen && ToolkitWindow("Game Statistics", [this](UITKForm& f) { BuildGameStatsUI(f); })) {
+        } else if (statsOpen) {
             ImGui::TextUnformatted("Statistics");
             ImGui::Separator();
             ImGui::Text("FPS          %.0f (%.1f ms)", fpsSmooth_, 1000.0f / std::max(fpsSmooth_, 1.0f));

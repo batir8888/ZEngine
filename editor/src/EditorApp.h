@@ -530,6 +530,18 @@ private:
     void BuildShaderGraphInspectorUI(UITKForm& f);
     void BuildShaderCodeUI(UITKForm& f);
     void DrawShaderGraphPreviews();
+    // Modal dialogs on UI Toolkit (DialogsUITK.cpp) and their shared actions.
+    void DrawDialogsUITK();
+    void BuildDialogUI(UITKForm& f);
+    void ProceedAfterUnsaved();
+    void DeleteDialogAsset();
+    void BuildFromDialog();
+    void BuildScriptProgressUI(UITKForm& f);
+    void BuildGameStatsUI(UITKForm& f);
+    ImVec2 OverlayContentSize(const std::string& id);   // built-in overlays on UI Toolkit (OverlaysUITK.cpp)
+    void BuildOverlayUI(UITKForm& f, const std::string& id);
+    std::pair<int, int> gameStatsScreen_{0, 0};
+    float gameStatsScale_ = 1;
     bool graphValueEdit_ = false;     // a value edit in a toolkit Shader Graph panel (one undo step on mouse release)
     bool animAddProperty_ = false;    // the toolkit "Add Property" button asked for the property popup
     ObjectField* SceneObjectField(UITKForm& f, const std::string& label, std::function<ObjectId()> get, std::function<void(ObjectId)> set);
