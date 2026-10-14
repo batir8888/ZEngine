@@ -38,6 +38,21 @@ const char* kDialogUss = R"USS(
 .sb-log--warn { color: #F4BC02; }
 .sb-log--error { color: #FF6B60; }
 .sb-right { flex-shrink: 0; padding: 0 6px; white-space: nowrap; color: #8F8F8F; }
+.sb-btn {
+    flex-direction: row; align-items: center; flex-shrink: 0; min-height: 0; height: 18px; margin: 0 2px 0 0; padding: 0 8px;
+    border-width: 0; border-radius: 2px; background-color: rgba(0, 0, 0, 0); color: #C4C4C4;
+}
+.sb-btn:hover { background-color: #2B2B2B; }
+.sb-btn--on { background-color: #383838; }
+.sb-count { padding: 0 0 0 17px; margin-left: 6px; }
+.sb-sep { width: 1px; height: 12px; margin: 0 6px 0 4px; background-color: #383838; flex-shrink: 0; }
+.toast-root { flex-direction: column; align-items: flex-end; justify-content: flex-end; background-color: rgba(0, 0, 0, 0); }
+.toast {
+    flex-direction: row; align-items: center; min-width: 240px; max-width: 420px; height: 32px; margin-top: 6px; padding: 0 12px 0 34px;
+    background-color: #2B2B2B; border-width: 1px; border-color: #191919; border-radius: 4px;
+}
+.toast:hover { background-color: #333333; }
+.toast__text { padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #DADADA; flex-shrink: 1; }
 .sb-right--error { color: #FF6B60; }
 .sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 2px; }
 .sb-task:hover { background-color: #2B2B2B; }
@@ -247,9 +262,81 @@ void EditorApp::ToolkitModal(const char* title, Vec2 size, const std::function<v
     gui::End();
 }
 
+// Toasts: short editor messages stacked above the status bar's right end; they fade out after a few seconds and a
+// click opens the Console.
+void EditorApp::DrawToasts() {
+    const double now = gui::GetTime(), life = 4.5;
+    std::erase_if(toasts_, [&](const Toast& t) { return now - t.t0 > life; });
+    if (toasts_.empty()) return;
+    if (!toastHost_) {
+        toastHost_ = std::make_unique<UIToolkitHost>(renderer_, "Toasts");
+        static std::shared_ptr<StyleSheet> sheet = StyleSheet::Parse(kDialogUss, "builtin:dialogs.uss");
+        toastHost_->Root()->AddStyleSheet(sheet);
+        toastHost_->Root()->AddClass("toast-root");
+    }
+    VisualElement* root = toastHost_->Root();
+    std::string sig;
+    for (auto& t : toasts_) sig += std::to_string(t.level) + t.text + "\n";
+    if (sig != toastSig_) {
+        toastSig_ = sig;
+        root->Clear();
+        for (auto& t : toasts_) {
+            auto* box = root->AddNew<VisualElement>();
+            box->AddClass("toast");
+            int level = t.level;
+            box->generateVisualContent = [level](Painter& p, const Rect& r) {
+                icons::Draw(p, {11, (r.h - 16) * 0.5f, 16, 16}, level >= 2 ? icons::Id::Error : level == 1 ? icons::Id::Warning : icons::Id::Info);
+            };
+            box->RegisterCallback(EventType::Click, [this](Event&) {
+                showConsole_ = true;
+                pendingFocusWindow_ = "Console";
+            });
+            box->AddNew<Label>(t.text)->AddClass("toast__text");
+        }
+    }
+    // Fade in quickly, out over the last second.
+    for (size_t i = 0; i < toasts_.size() && i < (size_t)root->ChildCount(); ++i) {
+        double age = now - toasts_[i].t0;
+        float a = (float)std::clamp(std::min(age / 0.15, (life - age) / 1.0), 0.0, 1.0);
+        char b[16];
+        std::snprintf(b, sizeof(b), "%.2f", a);
+        root->ChildAt((int)i)->SetStyle("opacity", b);
+    }
+    const gui::Viewport* vp = gui::GetMainViewport();
+    float w = 440, h = (float)toasts_.size() * 38.0f + 4;
+    gui::SetNextWindowPos(Vec2(vp->Pos.x + vp->Size.x - w - 10, vp->Pos.y + vp->Size.y - kStatusBarHeight - h - 8));
+    gui::SetNextWindowSize(Vec2(w, h));
+    gui::Begin("##Toasts", gui::WindowTopmost | gui::WindowNoFocusOnAppearing | gui::WindowNoBringToFrontOnFocus);
+    toastHost_->Draw("toasts", Vec2(w, h));
+    gui::End();
+}
+
 void EditorApp::BuildStatusBarUI(UITKForm& f) {
     UseStyles(f);
     f.BeginBox("sb");
+    // Console button with the warning and error counts (like Unreal's Output Log button).
+    Button* console = f.Btn("", [this] {
+        showConsole_ = true;
+        pendingFocusWindow_ = "Console";
+    }, "sb-btn");
+    console->tooltip = "Console";
+    f.Push(console);
+    f.Text("Console")->pickingMode = PickingMode::Ignore;
+    Label* warns = f.Text("0", "sb-count");
+    Label* errs = f.Text("0", "sb-count");
+    warns->pickingMode = errs->pickingMode = PickingMode::Ignore;
+    auto countIcon = [](Label* l, icons::Id id) {
+        l->generateVisualContent = [id](Painter& p, const Rect& r) { icons::Draw(p, {1, (r.h - 13) * 0.5f, 13, 13}, id); };
+    };
+    countIcon(warns, icons::Id::Warning);
+    countIcon(errs, icons::Id::Error);
+    f.End();
+    f.OnSync([this, warns, errs] {
+        std::string w = std::to_string(logWarnings_), e = std::to_string(logErrors_);
+        if (warns->Text() != w) warns->SetText(w);
+        if (errs->Text() != e) errs->SetText(e);
+    });
+    f.Add<VisualElement>()->AddClass("sb-sep");
     // Last console message (click: open the Console).
     Label* log = f.Dyn([this] { return lastLog_; }, "sb-log");
     log->RegisterCallback(EventType::Click, [this](Event&) {
@@ -323,8 +410,7 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
     f.OnSync([this, right] {
         Engine& e = Engine::Get();
         std::string text;
-        if (gui::GetTime() < statusUntil_) text = status_;
-        else if (!e.ScriptsOk()) text = "Script errors — fix them to enter Play Mode";
+        if (!e.ScriptsOk()) text = "Script errors — fix them to enter Play Mode";
         else text = std::format("{:.0f} FPS", fpsSmooth_);
         if (right->Text() != text) right->SetText(text);
         right->EnableClass("sb-right--error", !e.ScriptsOk());

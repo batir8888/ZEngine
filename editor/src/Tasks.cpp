@@ -48,6 +48,11 @@ void EditorApp::UpdateLastLog() {
     if (Log::Version() == statusLogVersion_) return;
     statusLogVersion_ = Log::Version();
     auto all = Log::Snapshot();
+    logWarnings_ = logErrors_ = 0;
+    for (auto& e : all) {
+        if (e.level == LogLevel::Warning) ++logWarnings_;
+        else if (e.level == LogLevel::Error || e.level == LogLevel::Exception) ++logErrors_;
+    }
     if (!all.empty()) {
         lastLog_ = all.back().message;
         size_t nl = lastLog_.find('\n');
