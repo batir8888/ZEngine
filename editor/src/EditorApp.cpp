@@ -61,9 +61,15 @@ const Json* UndoStack::Redo() {
 }
 
 // ------------------------------ lifecycle ----------------------------------
-void EditorApp::SetStatus(const std::string& s) {
+void EditorApp::SetStatus(const std::string& s, int level) {
     status_ = s;
     statusUntil_ = gui::GetTime() + 5.0;
+    if (s.empty()) return;
+    // The same message again refreshes its toast instead of stacking another.
+    for (auto& t : toasts_)
+        if (t.text == s) { t.t0 = gui::GetTime(); t.level = level; return; }
+    toasts_.push_back({s, level, gui::GetTime()});
+    if (toasts_.size() > 4) toasts_.erase(toasts_.begin());
 }
 
 GameObject* EditorApp::SelectedObject() {
@@ -384,7 +390,7 @@ void EditorApp::MainLoop() {
                 if (!engine.ScriptRebuildRunning() && engine.ScriptSourcesChanged()) engine.BeginRebuildScriptsAsync();
             }
             if (engine.PollScriptRebuild()) {
-                SetStatus(engine.ScriptsOk() ? "Scripts compiled" : "Script compilation failed — see Console");
+                SetStatus(engine.ScriptsOk() ? "Scripts compiled" : "Script compilation failed — see Console", engine.ScriptsOk() ? 0 : 2);
                 if (safeMode_ && engine.ScriptsOk()) ExitSafeMode("the scripts compile again");
             }
             // Periodic backup of unsaved scene changes (crash recovery).
@@ -404,7 +410,8 @@ void EditorApp::MainLoop() {
                 if (engine.ScriptSourcesChanged()) {
                     if (prefs_.scriptChangesWhilePlaying == 1) {
                         SetStatus("Reloading scripts...");
-                        SetStatus(engine.HotReloadScripts() ? "Scripts reloaded" : "Script compilation failed — the previous code keeps running");
+                        bool reloaded = engine.HotReloadScripts();
+                        SetStatus(reloaded ? "Scripts reloaded" : "Script compilation failed — the previous code keeps running", reloaded ? 0 : 2);
                     } else {
                         ExitPlay();
                         SetStatus("Play mode stopped: scripts changed");
@@ -500,6 +507,7 @@ void EditorApp::MainLoop() {
                 if (Dock().dirty && !gui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
             }
             DrawMenuPopups();
+            if (hasProject_) DrawToasts();
             UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
             UpdateScriptGizmos();
             TrackSelectionHistory();

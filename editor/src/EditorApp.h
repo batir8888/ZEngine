@@ -330,6 +330,7 @@ private:
     uint64_t statusLogVersion_ = ~0ull;
     std::string lastLog_;
     int lastLogLevel_ = 0;
+    int logWarnings_ = 0, logErrors_ = 0;   // console counts for the status bar
     void UpdateBackgroundTasks();
     void DrawStatusBar();
     void DrawBackgroundTasks();
@@ -1000,7 +1001,17 @@ private:
     // status
     std::string status_;
     double statusUntil_ = 0;
-    void SetStatus(const std::string& s);
+    // A short editor message: a toast in the bottom-right corner (level: 0 info, 1 warning, 2 error).
+    void SetStatus(const std::string& s, int level = 0);
+    struct Toast {
+        std::string text;
+        int level = 0;
+        double t0 = 0;
+    };
+    std::vector<Toast> toasts_;
+    std::unique_ptr<UIToolkitHost> toastHost_;
+    std::string toastSig_;
+    void DrawToasts();
 
     // UI test driver: replays scripted input through the window layer (no real mouse involved).
     struct AutoStep { int frame; std::string op; Json arg; };
