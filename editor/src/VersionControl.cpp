@@ -130,16 +130,25 @@ void EditorApp::VcsRequestRevert(const std::vector<std::string>& paths) {
     vcs_.confirmRevert = Vcs::WithMetaFiles(AssetDatabase::Get().ProjectRoot(), paths);
 }
 
+void EditorApp::VcsConfirmRevert() {
+    auto files = vcs_.confirmRevert;
+    VcsRun("Revert", [files](VcsProvider& p, const fs::path& root) { return p.Revert(root, files); }, files);
+    vcs_.confirmRevert.clear();
+}
+
 void EditorApp::DrawVcsPopups() {
+    if (uitkWindowsEnabled_) {
+        if (!vcs_.confirmRevert.empty())
+            ToolkitModal("Revert Changes##vcs", ImVec2(520, 0), [this](UITKForm& f) { BuildVcsRevertUI(f); }, [this] { return !vcs_.confirmRevert.empty(); });
+        return;
+    }
     if (!vcs_.confirmRevert.empty() && !ImGui::IsPopupOpen("Revert Changes##vcs")) ImGui::OpenPopup("Revert Changes##vcs");
     if (ImGui::BeginPopupModal("Revert Changes##vcs", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Discard local changes to %zu file(s)? This cannot be undone.", vcs_.confirmRevert.size());
         for (size_t i = 0; i < vcs_.confirmRevert.size() && i < 8; ++i) ImGui::BulletText("%s", vcs_.confirmRevert[i].c_str());
         if (vcs_.confirmRevert.size() > 8) ImGui::TextDisabled("...");
         if (ImGui::Button("Revert", ImVec2(110, 0))) {
-            auto files = vcs_.confirmRevert;
-            VcsRun("Revert", [files](VcsProvider& p, const fs::path& root) { return p.Revert(root, files); }, files);
-            vcs_.confirmRevert.clear();
+            VcsConfirmRevert();
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();

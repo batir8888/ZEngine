@@ -549,6 +549,15 @@ private:
     void BuildFromDialog();
     void BuildScriptProgressUI(UITKForm& f);
     void BuildGameStatsUI(UITKForm& f);
+    // A modal dialog with UI Toolkit content (ImGui modal popup: blocks the editor, centred). It stays open while
+    // `open` returns true; the content sizes the dialog (height 0: measured from the content).
+    void ToolkitModal(const char* title, ImVec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open);
+    std::map<std::string, float> modalHeights_;
+    void BuildStatusBarUI(UITKForm& f);
+    void UpdateLastLog();
+    void BuildVcsRevertUI(UITKForm& f);
+    void VcsConfirmRevert();
+    void BuildSliceSheetUI(UITKForm& f);
     // Menus on UI Toolkit (MenusUITK.cpp): menu code recorded through the menu adapter (MenuAdapter.h) and shown as
     // toolkit menus; the chosen item runs at the start of the next frame by replaying the menu code.
     void BuildMainMenus();
@@ -634,6 +643,7 @@ private:
         bool palDrag = false;
         int palX0 = 0, palY0 = 0;
         bool editPalette = false;
+        bool sliceOpen = false;              // the Slice Sprite Sheet dialog (UI Toolkit version)
         float zoom = 40;
         struct { float x = 0, y = 0; } pan;
         std::string slicePath;

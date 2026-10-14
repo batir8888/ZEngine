@@ -30,6 +30,19 @@ const char* kDialogUss = R"USS(
 .stats-label { width: 84px; color: #A8A8B0; }
 .stats-title { -unity-font-style: bold; border-bottom-width: 1px; border-color: #4A4A52; margin-bottom: 3px; }
 .progress { padding: 8px 10px; flex-grow: 1; }
+.sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: #1E1E21; border-top-width: 1px; border-color: #141416; padding: 0 6px; }
+.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #BFBFC8; border-radius: 3px; }
+.sb-log:hover { background-color: #2E2E34; }
+.sb-log--warn { color: #FFCC59; }
+.sb-log--error { color: #FF7366; }
+.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 3px; }
+.sb-task:hover { background-color: #2E2E34; }
+.sb-task__icon { width: 14px; height: 14px; margin-right: 6px; }
+.sb-task__name { width: 160px; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-task__bar { width: 100px; height: 8px; border-radius: 3px; background-color: #333338; }
+.dlg-list { padding: 2px 0 2px 10px; }
+.ed-modal > .dlg { flex-grow: 0; }
+.dlg-list .unity-label { padding: 0; }
 .progress .unity-progress-bar { margin: 6px 0 0 0; }
 )USS";
 
@@ -193,6 +206,131 @@ void EditorApp::BuildDialogUI(UITKForm& f) {
         }
         b.End();
     });
+}
+
+void EditorApp::ToolkitModal(const char* title, ImVec2 size, const std::function<void(UITKForm&)>& build, const std::function<bool()>& open) {
+    if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+    // Content height from the last frame's layout (the first frame uses a guess).
+    float h = size.y > 0 ? size.y : (modalHeights_.count(title) ? modalHeights_[title] : 120.0f);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(size.x, h + ImGui::GetFrameHeight()));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    bool visible = ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    if (!visible) return;
+    std::string key = std::string("Modal ") + title;
+    ToolkitWindow(key.c_str(), build);
+    if (size.y <= 0)
+        if (UITKWindow* w = uitkWindows_[key].get(); w && w->Host() && w->Host()->Root()->ChildCount() > 0) {
+            // Measured: the content box's natural height (the root fills the window).
+            w->Host()->Root()->AddClass("ed-modal");
+            uitk::VisualElement* content = w->Host()->Root()->ChildAt(0);
+            float want = std::ceil(content->Layout().h * w->Host()->Panel().scale);
+            if (want > 0) modalHeights_[title] = want;
+        }
+    if (!open()) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void EditorApp::BuildStatusBarUI(UITKForm& f) {
+    UseStyles(f);
+    f.BeginBox("sb");
+    // Last console message (click: open the Console).
+    Label* log = f.Dyn([this] { return lastLog_; }, "sb-log");
+    log->RegisterCallback(EventType::Click, [this](Event&) {
+        showConsole_ = true;
+        pendingFocusWindow_ = "Console";
+    });
+    f.OnSync([this, log] {
+        log->EnableClass("sb-log--warn", lastLogLevel_ == 1);
+        log->EnableClass("sb-log--error", lastLogLevel_ >= 2);
+    });
+    // Tasks summary (click: Background Tasks window).
+    auto main = [this]() -> const BackgroundTask* {
+        if (tasks_.empty()) return nullptr;
+        for (auto& t : tasks_) if (t.status == 0) return &t;
+        return &tasks_.front();
+    };
+    auto running = [this] { int n = 0; for (auto& t : tasks_) n += t.status == 0; return n; };
+    VisualElement* task = f.BeginBox("sb-task");
+    f.ShowIf(task, [this] { return !tasks_.empty(); });
+    task->RegisterCallback(EventType::Click, [this](Event&) { showTasks_ = true; });
+    auto* icon = f.Add<VisualElement>();
+    icon->AddClass("sb-task__icon");
+    icon->generateVisualContent = [running](Painter& p, const Rect& r) {
+        float cx = r.w * 0.5f, cy = r.h * 0.5f;
+        if (running() > 0) {   // spinner
+            float a0 = (float)ImGui::GetTime() * 6.0f;
+            p.BeginPath();
+            for (int i = 0; i <= 12; ++i) {
+                float a = a0 + i * 0.4f;
+                Vec2 pt{cx + std::cos(a) * 5.5f, cy + std::sin(a) * 5.5f};
+                if (i == 0) p.MoveTo(pt); else p.LineTo(pt);
+            }
+            p.Stroke({0.45f, 0.7f, 1.0f, 1}, 2.0f);
+        } else {
+            float rad[4] = {4, 4, 4, 4};
+            p.FillRect({cx - 4, cy - 4, 8, 8}, {0.43f, 0.78f, 0.43f, 1}, rad);
+        }
+    };
+    f.Dyn([main, running] {
+        const BackgroundTask* t = main();
+        int n = running();
+        return t ? t->name + (n > 1 ? " (+" + std::to_string(n - 1) + ")" : std::string()) : std::string();
+    }, "sb-task__name");
+    auto* bar = f.Add<VisualElement>();
+    bar->AddClass("sb-task__bar");
+    bar->generateVisualContent = [main](Painter& p, const Rect& r) {
+        const BackgroundTask* t = main();
+        if (!t) return;
+        float rad[4] = {3, 3, 3, 3};
+        Color c{0.3f, 0.55f, 0.95f, 1};
+        if (t->progress < 0 && t->status == 0) {   // indeterminate: a sliding segment
+            float frac = std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f);
+            float x0 = std::max(0.0f, frac - 0.3f) * r.w, x1 = std::min(1.0f, frac) * r.w;
+            p.FillRect({x0, 0, x1 - x0, r.h}, c, rad);
+        } else {
+            float v = t->status == 0 ? std::clamp(t->progress, 0.0f, 1.0f) : 1.0f;
+            p.FillRect({0, 0, r.w * v, r.h}, c, rad);
+        }
+    };
+    f.OnSync([icon, bar] { icon->MarkDirtyRepaint(); bar->MarkDirtyRepaint(); });
+    f.End();
+    f.End();
+}
+
+void EditorApp::BuildVcsRevertUI(UITKForm& f) {
+    UseStyles(f);
+    f.Rebuilding([this] { std::string k; for (auto& p : vcs_.confirmRevert) k += p + "\n"; return k; }, [this](UITKForm& b) {
+        b.BeginBox("dlg");
+        b.Text(std::format("Discard local changes to {} file(s)? This cannot be undone.", vcs_.confirmRevert.size()), "dlg-text");
+        b.BeginBox("dlg-list");
+        for (size_t i = 0; i < vcs_.confirmRevert.size() && i < 8; ++i) b.Text("• " + vcs_.confirmRevert[i]);
+        if (vcs_.confirmRevert.size() > 8) b.Note("...");
+        b.End();
+        b.BeginBox("dlg-buttons");
+        b.Btn("Revert", [this] { VcsConfirmRevert(); });
+        b.Btn("Cancel", [this] { vcs_.confirmRevert.clear(); });
+        b.End();
+        b.End();
+    });
+}
+
+void EditorApp::BuildSliceSheetUI(UITKForm& f) {
+    UseStyles(f);
+    f.BeginBox("dlg");
+    f.Dyn([this] { return tiles_.slicePath; }, "dlg-text");
+    f.Int("Columns", tiles_.sliceCols, {}, 1, 64);
+    f.Int("Rows", tiles_.sliceRows, {}, 1, 64);
+    f.BeginBox("dlg-buttons");
+    f.Btn("Create Tiles", [this] {
+        int n = SliceSheetIntoPalette(tiles_.palette, tiles_.slicePath, tiles_.sliceCols, tiles_.sliceRows);
+        SetStatus("Created " + std::to_string(n) + " tiles from " + tiles_.slicePath);
+        tiles_.sliceOpen = false;
+    });
+    f.Btn("Cancel", [this] { tiles_.sliceOpen = false; });
+    f.End();
+    f.End();
 }
 
 void EditorApp::BuildScriptProgressUI(UITKForm& f) {

@@ -791,6 +791,13 @@ void EditorApp::RunAutomation(int frame) {
             else if (c.rfind("pkg-filter:", 0) == 0) { showPackages_ = true; pkg_.filter = std::atoi(c.substr(11).c_str()); }
             else if (c == "vcs-init") VcsRun("Init", [](VcsProvider& p, const fs::path& r) { return p.Init(r); });
             else if (c == "vcs-refresh") VcsRefresh();
+            else if (c.rfind("vcs-revert-request:", 0) == 0) VcsRequestRevert({c.substr(19)});   // opens the confirmation only
+            else if (c.rfind("slice-dialog:", 0) == 0) {   // opens the Slice Sprite Sheet dialog (UI Toolkit version)
+                tiles_.slicePath = c.substr(13);
+                tiles_.sliceCols = tiles_.sliceRows = 4;
+                tiles_.sliceOpen = true;
+                showTilePalette_ = true;
+            }
             else if (c == "vcs-select-all") { vcs_.selected.clear(); for (auto& f : vcs_.files) vcs_.selected.push_back(f.path); }
             else if (c.rfind("vcs-diff:", 0) == 0) {
                 vcs_.diffPath = c.substr(9);
