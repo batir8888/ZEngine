@@ -137,6 +137,7 @@ void EditorApp::RegisterCommands() {
     AddCommand("Window/Inspector", "Global", "Ctrl+3", panel(showInspector_, "Inspector"));
     AddCommand("Window/Hierarchy", "Global", "Ctrl+4", panel(showHierarchy_, "Hierarchy"));
     AddCommand("Window/Project", "Global", "Ctrl+5", panel(showProject_, "Project"));
+    AddCommand("Window/Content Drawer", "Global", "Ctrl+Space", [this] { ToggleContentDrawer(); });
     AddCommand("Window/Animation", "Global", "Ctrl+6", panel(showAnimation_, "Animation"));
     AddCommand("Window/Profiler", "Global", "Ctrl+7", panel(showProfiler_, "Profiler"));
     AddCommand("Window/Console", "Global", "Ctrl+Shift+C", panel(showConsole_, "Console"));

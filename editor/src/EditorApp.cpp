@@ -507,6 +507,7 @@ void EditorApp::MainLoop() {
                 if (Dock().dirty && !gui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
             }
             DrawMenuPopups();
+            if (hasProject_) DrawContentDrawer();
             if (hasProject_) DrawToasts();
             UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
             UpdateScriptGizmos();
