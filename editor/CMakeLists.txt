@@ -41,6 +41,8 @@ add_executable(prism_editor WIN32
   src/DiagnosticsUITK.cpp
   src/AssetToolsUITK.cpp
   src/DevToolsUITK.cpp
+  src/ShellUITK.cpp
+  src/ViewsUITK.cpp
   src/HierarchyUITK.cpp
   src/ProjectUITK.cpp
   src/EditorUtil.cpp)

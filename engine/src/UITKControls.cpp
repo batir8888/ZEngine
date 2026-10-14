@@ -1245,9 +1245,9 @@ VisualElement* ShowMenu(Panel& panel, Vec2 position, const std::vector<MenuItem>
     menu->AddClass("unity-base-dropdown__container-outer");
     float itemH = 20, h = 6;
     for (auto& it : items) h += it.separator ? 7 : itemH;
-    Vec2 sz = panel.Size();
-    float x = std::min(position.x, std::max(0.0f, sz.x - std::max(minWidth, 120.0f)));
-    float y = position.y + h > sz.y ? std::max(0.0f, position.y - h) : position.y;
+    Rect area = panel.PopupArea();
+    float x = std::max(area.x, std::min(position.x, area.Right() - std::max(minWidth, 120.0f)));
+    float y = position.y + h > area.Bottom() ? std::max(area.y, position.y - h) : position.y;
     char b[160];
     std::snprintf(b, sizeof(b), "position: absolute; left: %gpx; top: %gpx; min-width: %gpx", x, y, minWidth);
     menu->SetInlineStyle(b);

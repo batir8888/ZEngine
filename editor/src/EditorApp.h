@@ -279,6 +279,12 @@ private:
     void ToggleSelectionVisibility();
     // Search (Search.cpp).
     bool showSearch_ = false, searchFocus_ = false;
+    struct SearchHit { int score; int kind; std::string label, detail, key; ObjectId id = 0; };   // kind: 0 command, 1 object, 2 asset, 3 setting
+    std::vector<SearchHit> SearchHits();              // for searchText_, best first
+    void ActivateSearchHit(const SearchHit& hit);
+    std::vector<SearchHit> searchHits_;
+    int searchActivate_ = -1;
+    void DrawSearchUITK();
     int searchSelected_ = 0;
     std::string searchText_;
     void OpenSearch();
@@ -477,7 +483,7 @@ private:
     std::map<std::string, std::unique_ptr<UITKWindow>> uitkWindows_;
     // Draws the current ImGui window's content with a toolkit panel made by `build`; false when the IMGUI version
     // is selected (Window > UI Toolkit).
-    bool ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr);
+    bool ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0);
     // Asset reference field (picker, drag & drop, ping) for toolkit forms; refs are GUIDs or "builtin:..." names.
     ObjectField* AssetField(UITKForm& f, const std::string& label, std::function<std::string()> get,
                             std::function<void(const std::string&)> set, const std::string& assetType);
@@ -499,6 +505,13 @@ private:
     void BuildTestRunnerUI(UITKForm& f);
     void BuildVersionControlUI(UITKForm& f);
     void BuildShortcutsUI(UITKForm& f);
+    void BuildToolbarUI(UITKForm& f);
+    void BuildSafeModeUI(UITKForm& f);
+    void BuildStartUI(UITKForm& f);
+    void BuildSceneToolbarUI(UITKForm& f);
+    void BuildGameToolbarUI(UITKForm& f);
+    std::string scenePopup_;          // ImGui popup the Scene toolbar asked for
+    bool gameCustomRow_ = false;      // Game toolbar: custom size row shown
     ObjectField* SceneObjectField(UITKForm& f, const std::string& label, std::function<ObjectId()> get, std::function<void(ObjectId)> set);
     std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;
     void DrawUITKHierarchy();

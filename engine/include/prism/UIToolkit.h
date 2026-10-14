@@ -458,6 +458,10 @@ public:
 
     void SetSize(float width, float height);              // logical pixels
     Vec2 Size() const { return size_; }
+    // Where popups (menus, dropdown lists) may go, in panel coordinates; empty: the panel. Hosts whose popups can
+    // leave the panel (editor toolbars, docked windows) set a larger area, e.g. the whole window.
+    Rect popupArea{0, 0, 0, 0};
+    Rect PopupArea() const { return popupArea.w > 0 && popupArea.h > 0 ? popupArea : Rect{0, 0, size_.x, size_.y}; }
     float scale = 1;                                      // physical pixels per logical pixel
     void AddThemeSheet(std::shared_ptr<StyleSheet> s);
     void ClearThemeSheets() { theme_.clear(); MarkAllDirty(); }
