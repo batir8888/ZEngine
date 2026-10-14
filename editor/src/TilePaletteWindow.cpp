@@ -1,12 +1,12 @@
 // Tilemaps in the editor (FR-2D-02): the Tile Palette window (palettes, brushes, tools), painting in the Scene view,
 // the tile asset inspector and tilemap creation.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "ImTk.h"
 #include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
 #include "UIToolkitHost.h"
-#include "imgui.h"
 #include "prism/Tilemap.h"
 
 namespace prism::editor {
@@ -41,33 +41,28 @@ Tilemap* EditorApp::TileTarget() {
     return tm;
 }
 
-bool EditorApp::DrawTileSprite(const std::string& tileRef, ImVec2 size, int frameOverride) {
+bool EditorApp::DrawTileSprite(const std::string& tileRef, Vec2 size, int frameOverride) {
     auto t = TileLibrary::Load(tileRef);
     if (!t) return false;
     int frame = frameOverride >= 0 ? frameOverride : (t->frames.empty() ? 0 : t->frames[0]);
     return DrawSheetCell(t->sprite, t->columns, t->rows, frame, size, t->color);
 }
 
-bool EditorApp::DrawSheetCell(const std::string& sheet, int columns, int rows, int frame, ImVec2 size, Color tint, ImDrawList* dl, ImVec2 at) {
+bool EditorApp::DrawSheetCell(const std::string& sheet, int columns, int rows, int frame, Vec2 size, Color tint) {
     int cols = std::max(columns, 1), rws = std::max(rows, 1);
     frame = std::clamp(frame, 0, cols * rws - 1);
-    ImVec2 uv0((float)(frame % cols) / cols, (float)(frame / cols) / rws), uv1(uv0.x + 1.0f / cols, uv0.y + 1.0f / rws);
-    ImU32 col = ImGui::ColorConvertFloat4ToU32(ImVec4(tint.r, tint.g, tint.b, tint.a));
+    Vec2 uv0((float)(frame % cols) / cols, (float)(frame / cols) / rws), uv1(uv0.x + 1.0f / cols, uv0.y + 1.0f / rws);
+    gui::Col32 col = gui::FromColor(tint);
     void* srv = nullptr;
     if (!sheet.empty())
         if (auto tex = AssetDatabase::Get().LoadTexture(sheet)) srv = renderer_.TextureView(*tex);
-    if (dl) {
-        if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, at, ImVec2(at.x + size.x, at.y + size.y), uv0, uv1, col);
-        else dl->AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), col);
-        return true;
-    }
-    // An item (UI Toolkit or ImGui): the cell, with an optional highlight outline.
-    ImU32 outline = sheetCellOutline_;
+    // An item: the cell, with an optional highlight outline.
+    gui::Col32 outline = sheetCellOutline_;
     sheetCellOutline_ = 0;
     ui::Draw("##cell", size, [srv, size, uv0, uv1, col, outline](ui::Drawing& d) {
-        if (srv) d.Image((ImTextureID)(intptr_t)srv, ImVec2(0, 0), size, uv0, uv1, col);
-        else d.Rect(ImVec2(0, 0), size, col);
-        if (outline) d.Rect(ImVec2(0, 0), size, outline, 0, false, 2.0f);
+        if (srv) d.Image((void*)srv, Vec2(0, 0), size, uv0, uv1, col);
+        else d.Rect(Vec2(0, 0), size, col);
+        if (outline) d.Rect(Vec2(0, 0), size, outline, 0, false, 2.0f);
     });
     return true;
 }
@@ -183,12 +178,12 @@ bool EditorApp::TilemapSceneTool(const Ray& ray) {
     Tilemap* tm = TileTarget();
     Grid* grid = tm ? tm->GetGrid() : nullptr;
     if (!tm || !grid) return false;
-    ImGuiIO& io = ImGui::GetIO();
+    gui::IO& io = gui::GetIO();
     if (sceneHovered_ && !io.WantTextInput) {
         for (int i = 0; i < 6; ++i)
-            if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_A + (kToolKeys[i][0] - 'A')), false) && !io.KeyCtrl) tiles_.tool = i;
-        if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, false)) tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 1) & kTileRotMask));
-        if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, false)) tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 3) & kTileRotMask));
+            if (gui::IsKeyPressed((gui::Letter('A') + (kToolKeys[i][0] - 'A')), false) && !io.KeyCtrl) tiles_.tool = i;
+        if (gui::IsKeyPressed(gui::KeyLeftBracket, false)) tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 1) & kTileRotMask));
+        if (gui::IsKeyPressed(gui::KeyRightBracket, false)) tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 3) & kTileRotMask));
         if (tiles_.tool == 0) return false;
     }
     // Mouse ray against the tilemap plane (z = 0 in the tilemap's space).
@@ -234,7 +229,7 @@ bool EditorApp::TilemapSceneTool(const Ray& ray) {
 
     if (!sceneHovered_ || cameraDrag_ != 0 || io.KeyAlt) return true;
     bool changed = false;
-    if (ImGui::IsMouseClicked(0)) {
+    if (gui::IsMouseClicked(0)) {
         tiles_.stroking = true;
         tiles_.lastX = INT32_MIN;
         if (tiles_.tool == 2) { tiles_.boxing = true; tiles_.boxX = cx; tiles_.boxY = cy; }
@@ -248,13 +243,13 @@ bool EditorApp::TilemapSceneTool(const Ray& ray) {
             tiles_.tool = 1;
         }
     }
-    if (tiles_.stroking && ImGui::IsMouseDown(0) && (cx != tiles_.lastX || cy != tiles_.lastY)) {
+    if (tiles_.stroking && gui::IsMouseDown(0) && (cx != tiles_.lastX || cy != tiles_.lastY)) {
         if (tiles_.tool == 1 && !tiles_.brush.empty()) { PaintBrushAt(*tm, cx, cy); changed = true; }
         if (tiles_.tool == 4) { EraseBrushAt(*tm, cx, cy); changed = true; }
         tiles_.lastX = cx;
         tiles_.lastY = cy;
     }
-    if (ImGui::IsMouseReleased(0)) {
+    if (gui::IsMouseReleased(0)) {
         if (tiles_.boxing) {
             BoxFillBrush(*tm, tiles_.boxX, tiles_.boxY, cx, cy, io.KeyShift);
             changed = true;
@@ -268,12 +263,12 @@ bool EditorApp::TilemapSceneTool(const Ray& ray) {
 
 // ------------------------------------------------------------------ window
 void EditorApp::DrawTilePaletteWindow() {
-    ImGui::SetNextWindowSize(ImVec2(420, 460), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Tile Palette", &showTilePalette_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(420, 460));
+    if (!DockBegin("Tile Palette", &showTilePalette_)) { gui::End(); return; }
     auto& db = AssetDatabase::Get();
     Scene& scene = Engine::Get().GetScene();
 
-    // Header: a UI Toolkit strip (below, the IMGUI version).
+    // Header: a UI Toolkit strip.
     {
         ToolkitWindow("Tile Palette Header", [this](UITKForm& f) { BuildTilePaletteHeaderUI(f); }, nullptr, TilePaletteHeaderHeight());
     }
@@ -282,17 +277,17 @@ void EditorApp::DrawTilePaletteWindow() {
     auto pal = TileLibrary::LoadPalette(tiles_.palette);
 
     // Palette canvas (a UI Toolkit canvas).
-    ImVec2 avail = ImGui::GetContentRegionAvail();
+    Vec2 avail = gui::GetContentRegionAvail();
     float infoH = 54;
-    ImVec2 c0 = ImGui::GetCursorScreenPos();
-    ImVec2 csz(std::max(avail.x, 50.0f), std::max(avail.y - infoH, 60.0f));
-    ImVec2 c1(c0.x + csz.x, c0.y + csz.y);
+    Vec2 c0 = gui::GetCursorScreenPos();
+    Vec2 csz(std::max(avail.x, 50.0f), std::max(avail.y - infoH, 60.0f));
+    Vec2 c1(c0.x + csz.x, c0.y + csz.y);
     bool openSlice = false;
     static UITKCanvas* palette = new UITKCanvas("Tile Palette");
     palette->Draw(renderer_, "##palcanvas", csz, [&](UITKCanvas& dl) {
         const bool hovered = dl.hovered;
-        const ImVec2 p0 = dl.Origin(), p1 = dl.Max();
-        dl.AddRectFilled(p0, p1, IM_COL32(32, 33, 37, 255));
+        const Vec2 p0 = dl.Origin(), p1 = dl.Max();
+        dl.AddRectFilled(p0, p1, gui::Rgba(32, 33, 37, 255));
         dl.PushClipRect(p0, p1);
         float z = tiles_.zoom;
         if (hovered && dl.wheel != 0) tiles_.zoom = std::clamp(z * (dl.wheel > 0 ? 1.15f : 1 / 1.15f), 16.0f, 128.0f);
@@ -300,47 +295,47 @@ void EditorApp::DrawTilePaletteWindow() {
             tiles_.pan.x += dl.mouseDelta.x;
             tiles_.pan.y += dl.mouseDelta.y;
         }
-        ImVec2 origin(p0.x + 12 + tiles_.pan.x, p0.y + 12 + tiles_.pan.y);
-        auto cellPos = [&](int x, int y) { return ImVec2(origin.x + x * z, origin.y + (-y) * z); };   // palette y grows upwards
-        ImVec2 m = dl.mouse;
+        Vec2 origin(p0.x + 12 + tiles_.pan.x, p0.y + 12 + tiles_.pan.y);
+        auto cellPos = [&](int x, int y) { return Vec2(origin.x + x * z, origin.y + (-y) * z); };   // palette y grows upwards
+        Vec2 m = dl.mouse;
         int mx = (int)std::floor((m.x - origin.x) / z), my = -(int)std::floor((m.y - origin.y) / z);
         // One cell of a sprite sheet (the tile's first frame), or its tint when it has no sheet.
-        auto sheetCell = [&](const TileAsset& t, ImVec2 at, ImVec2 size) {
+        auto sheetCell = [&](const TileAsset& t, Vec2 at, Vec2 size) {
             int cols = std::max(t.columns, 1), rws = std::max(t.rows, 1);
             int frame = std::clamp(t.frames.empty() ? 0 : t.frames[0], 0, cols * rws - 1);
-            ImVec2 uv0((float)(frame % cols) / cols, (float)(frame / cols) / rws), uv1(uv0.x + 1.0f / cols, uv0.y + 1.0f / rws);
-            ImU32 col = ImGui::ColorConvertFloat4ToU32(ImVec4(t.color.r, t.color.g, t.color.b, t.color.a));
+            Vec2 uv0((float)(frame % cols) / cols, (float)(frame / cols) / rws), uv1(uv0.x + 1.0f / cols, uv0.y + 1.0f / rws);
+            gui::Col32 col = gui::FromColor(t.color);
             std::shared_ptr<Texture> tex = t.sprite.empty() ? nullptr : db.LoadTexture(t.sprite);
-            if (tex) dl.AddImage(tex.get(), at, ImVec2(at.x + size.x, at.y + size.y), uv0, uv1, col);
-            else dl.AddRectFilled(at, ImVec2(at.x + size.x, at.y + size.y), col);
+            if (tex) dl.AddImage(tex.get(), at, Vec2(at.x + size.x, at.y + size.y), uv0, uv1, col);
+            else dl.AddRectFilled(at, Vec2(at.x + size.x, at.y + size.y), col);
         };
         if (pal) {
             for (auto& c : pal->cells) {
-                ImVec2 p = cellPos(c.x, c.y);
+                Vec2 p = cellPos(c.x, c.y);
                 auto t = TileLibrary::Load(c.tile);
-                if (t) sheetCell(*t, ImVec2(p.x + 1, p.y + 1), ImVec2(z - 2, z - 2));
-                else dl.AddRect(p, ImVec2(p.x + z, p.y + z), IM_COL32(200, 80, 80, 255));
+                if (t) sheetCell(*t, Vec2(p.x + 1, p.y + 1), Vec2(z - 2, z - 2));
+                else dl.AddRect(p, Vec2(p.x + z, p.y + z), gui::Rgba(200, 80, 80, 255));
                 if (t && t->kind != TileAsset::Simple)
-                    dl.AddText(ImVec2(p.x + 3, p.y + 2), IM_COL32(255, 255, 255, 220), t->kind == TileAsset::Rule ? "R" : "A");
+                    dl.AddText(Vec2(p.x + 3, p.y + 2), gui::Rgba(255, 255, 255, 220), t->kind == TileAsset::Rule ? "R" : "A");
             }
             // Brush highlight.
             for (auto& c : pal->cells)
                 for (auto& b : tiles_.brush)
                     if (b.tile == c.tile && tiles_.brushFromPalette) {
-                        ImVec2 p = cellPos(c.x, c.y);
-                        dl.AddRect(p, ImVec2(p.x + z, p.y + z), IM_COL32(90, 200, 255, 255), 0, 2.0f);
+                        Vec2 p = cellPos(c.x, c.y);
+                        dl.AddRect(p, Vec2(p.x + z, p.y + z), gui::Rgba(90, 200, 255, 255), 0, 2.0f);
                     }
             // Hovered cell.
-            if (hovered && !tiles_.palDrag) dl.AddRect(cellPos(mx, my), ImVec2(cellPos(mx, my).x + z, cellPos(mx, my).y + z), IM_COL32(255, 255, 255, 60));
+            if (hovered && !tiles_.palDrag) dl.AddRect(cellPos(mx, my), Vec2(cellPos(mx, my).x + z, cellPos(mx, my).y + z), gui::Rgba(255, 255, 255, 60));
         } else {
-            dl.AddText(ImVec2(p0.x + 12, p0.y + 12), IM_COL32(170, 170, 170, 255), "No palette. Choose or create one above,");
-            dl.AddText(ImVec2(p0.x + 12, p0.y + 30), IM_COL32(170, 170, 170, 255), "then drop a sprite sheet or tiles here.");
+            dl.AddText(Vec2(p0.x + 12, p0.y + 12), gui::Rgba(170, 170, 170, 255), "No palette. Choose or create one above,");
+            dl.AddText(Vec2(p0.x + 12, p0.y + 30), gui::Rgba(170, 170, 170, 255), "then drop a sprite sheet or tiles here.");
         }
         // Selection: click picks one tile, drag picks a block (the brush keeps its layout).
         if (pal && dl.Clicked(0)) { tiles_.palDrag = true; tiles_.palX0 = mx; tiles_.palY0 = my; }
         if (tiles_.palDrag) {
             int x0 = std::min(tiles_.palX0, mx), x1 = std::max(tiles_.palX0, mx), y0 = std::min(tiles_.palY0, my), y1 = std::max(tiles_.palY0, my);
-            dl.AddRect(cellPos(x0, y1), ImVec2(cellPos(x1, y0).x + z, cellPos(x1, y0).y + z), IM_COL32(255, 220, 90, 255), 0, 1.5f);
+            dl.AddRect(cellPos(x0, y1), Vec2(cellPos(x1, y0).x + z, cellPos(x1, y0).y + z), gui::Rgba(255, 220, 90, 255), 0, 1.5f);
             if (!dl.Down(0) || !pal) {
                 tiles_.palDrag = false;
                 std::vector<TilesState::BrushCell> brush;
@@ -362,7 +357,7 @@ void EditorApp::DrawTilePaletteWindow() {
             p.cells.erase(std::remove_if(p.cells.begin(), p.cells.end(), [&](auto& c) { return c.x == mx && c.y == my; }), p.cells.end());
             TileLibrary::SavePalette(tiles_.palette, p);
         }
-        if (pal && dl.DragOver().is_object()) dl.AddRect(cellPos(mx, my), ImVec2(cellPos(mx, my).x + z, cellPos(mx, my).y + z), IM_COL32(90, 200, 255, 200), 0, 2.0f);
+        if (pal && dl.DragOver().is_object()) dl.AddRect(cellPos(mx, my), Vec2(cellPos(mx, my).x + z, cellPos(mx, my).y + z), gui::Rgba(90, 200, 255, 200), 0, 2.0f);
         dl.PopClipRect();
         const Json& drop = dl.Dropped();
         if (pal && drop.is_object() && drop.value("type", std::string()) == "asset") {
@@ -387,20 +382,20 @@ void EditorApp::DrawTilePaletteWindow() {
     if (openSlice) {
         tiles_.sliceOpen = true;
     }
-    if (tiles_.sliceOpen) ToolkitModal("Slice Sprite Sheet", ImVec2(460, 0), [this](UITKForm& f) { BuildSliceSheetUI(f); }, [this] { return tiles_.sliceOpen; });
+    if (tiles_.sliceOpen) ToolkitModal("Slice Sprite Sheet", Vec2(460, 0), [this](UITKForm& f) { BuildSliceSheetUI(f); }, [this] { return tiles_.sliceOpen; });
 
     // Status line: brush and hovered cell.
-    ImGui::SetCursorScreenPos(ImVec2(c0.x, c1.y + 4));
+    gui::SetCursorScreenPos(Vec2(c0.x, c1.y + 4));
     {
-        ToolkitWindow("Tile Palette Status", [this](UITKForm& f) { BuildTilePaletteStatusUI(f); }, nullptr, std::max(20.0f, ImGui::GetContentRegionAvail().y), csz.x);
+        ToolkitWindow("Tile Palette Status", [this](UITKForm& f) { BuildTilePaletteStatusUI(f); }, nullptr, std::max(20.0f, gui::GetContentRegionAvail().y), csz.x);
     }
-    ImGui::End();
+    gui::End();
 }
 
 // ------------------------------------------------------------------ inspectors
 void EditorApp::DrawTilemapInspector(Tilemap& tm) {
     ui::TextDisabled("%zu tiles, %zu tile assets", tm.CellCount(), tm.TileRefs().size());
-    if (!tm.GetGrid()) ui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Needs a Grid on this object or a parent.");
+    if (!tm.GetGrid()) ui::TextColored(Vec4(1, 0.6f, 0.3f, 1), "Needs a Grid on this object or a parent.");
     if (ui::Button("Open Tile Palette")) { showTilePalette_ = true; tiles_.target = tm.id; if (tiles_.tool == 0) tiles_.tool = 1; }
     ui::SameLine();
     if (ui::Button("Clear All Tiles")) { tm.ClearAll(); MarkChanged("Clear Tiles"); }
@@ -412,7 +407,7 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
     TileAsset t = *cur;
     bool changed = false;
     // Preview.
-    DrawTileSprite(ref, ImVec2(64, 64), -1);
+    DrawTileSprite(ref, Vec2(64, 64), -1);
     ui::Spacing();
     static const char* kKinds[] = {"Tile", "Rule Tile", "Animated Tile"};
     ui::BeginField("Kind");
@@ -422,7 +417,7 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
     int cr[2] = {t.columns, t.rows};
     if (ui::InputInt2("##cr", cr)) { t.columns = std::clamp(cr[0], 1, 64); t.rows = std::clamp(cr[1], 1, 64); changed = true; }
     ui::BeginField("Color");
-    if (ui::ColorEdit4("##col", &t.color.r, ImGuiColorEditFlags_NoInputs)) changed = true;
+    if (ui::ColorEdit4("##col", &t.color.r, 0)) changed = true;
     static const char* kColliders[] = {"None", "Sprite", "Grid"};
     ui::BeginField("Collider");
     if (ui::Combo("##coll", &t.collider, kColliders, 3)) changed = true;
@@ -442,12 +437,11 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
     };
     auto sheetPicker = [&](std::vector<int>& frames, bool multi, const char* id) {
         float cell = std::clamp(ui::GetContentRegionAvail().x / std::max(t.columns, 1), 14.0f, 40.0f);
-        ImGui::PushID(id);
         for (int i = 0; i < t.columns * t.rows; ++i) {
             if (i % t.columns) ui::SameLine(0, 2);
             bool sel = std::find(frames.begin(), frames.end(), i) != frames.end();
-            if (sel) sheetCellOutline_ = IM_COL32(90, 200, 255, 255);
-            DrawSheetCell(t.sprite, t.columns, t.rows, i, ImVec2(cell, cell), {1, 1, 1, 1});
+            if (sel) sheetCellOutline_ = gui::Rgba(90, 200, 255, 255);
+            DrawSheetCell(t.sprite, t.columns, t.rows, i, Vec2(cell, cell), {1, 1, 1, 1});
             if (ui::IsItemClicked()) {
                 if (!multi) frames = {i};
                 else if (sel && frames.size() > 1) frames.erase(std::find(frames.begin(), frames.end(), i));
@@ -455,7 +449,6 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
                 changed = true;
             }
         }
-        ImGui::PopID();
     };
     ui::SeparatorText(t.kind == TileAsset::Animated ? "Frames" : "Sprite");
     sheetPicker(t.frames, t.kind == TileAsset::Animated, "main");
@@ -476,32 +469,29 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
         int remove = -1, up = -1;
         for (size_t ri = 0; ri < t.rules.size(); ++ri) {
             auto& r = t.rules[ri];
-            ImGui::PushID((int)ri);
             ui::BeginGroup();
             // 3x3 neighbour grid: green arrow = this tile, red cross = not this, empty = any.
             const int order[9] = {0, 1, 2, 3, -1, 4, 5, 6, 7};
             for (int g = 0; g < 9; ++g) {
                 if (g % 3) ui::SameLine(0, 2);
                 if (order[g] < 0) {
-                    DrawSheetCell(t.sprite, t.columns, t.rows, r.frames.empty() ? 0 : r.frames[0], ImVec2(22, 22), {1, 1, 1, 1});
+                    DrawSheetCell(t.sprite, t.columns, t.rows, r.frames.empty() ? 0 : r.frames[0], Vec2(22, 22), {1, 1, 1, 1});
                     continue;
                 }
                 int& n = r.neighbors[order[g]];
-                ImGui::PushID(g);
                 // Neighbour cell: click cycles any / this / not this, right-click resets.
                 int state = n;
                 bool clicked = false;
-                ui::Draw("##n", ImVec2(22, 22), [state](ui::Drawing& d) {
-                    d.Rect(ImVec2(0, 0), ImVec2(22, 22), IM_COL32(52, 54, 60, 255), 3);
-                    if (state == TileAsset::This) d.Rect(ImVec2(6, 6), ImVec2(16, 16), IM_COL32(90, 220, 120, 255), 5);
+                ui::Draw("##n", Vec2(22, 22), [state](ui::Drawing& d) {
+                    d.Rect(Vec2(0, 0), Vec2(22, 22), gui::Rgba(52, 54, 60, 255), 3);
+                    if (state == TileAsset::This) d.Rect(Vec2(6, 6), Vec2(16, 16), gui::Rgba(90, 220, 120, 255), 5);
                     if (state == TileAsset::NotThis) {
-                        d.Line(ImVec2(6, 6), ImVec2(16, 16), IM_COL32(240, 90, 80, 255), 2);
-                        d.Line(ImVec2(16, 6), ImVec2(6, 16), IM_COL32(240, 90, 80, 255), 2);
+                        d.Line(Vec2(6, 6), Vec2(16, 16), gui::Rgba(240, 90, 80, 255), 2);
+                        d.Line(Vec2(16, 6), Vec2(6, 16), gui::Rgba(240, 90, 80, 255), 2);
                     }
                 }, &clicked);
                 if (clicked) { n = (n + 1) % 3; changed = true; }
                 if (ui::IsItemClicked(1)) { n = 0; changed = true; }
-                ImGui::PopID();
             }
             ui::EndGroup();
             ui::SameLine(0, 12);
@@ -525,7 +515,6 @@ void EditorApp::DrawTileAssetInspector(const std::string& ref) {
             if (ui::SmallButton("Remove")) remove = (int)ri;
             ui::EndGroup();
             ui::Separator();
-            ImGui::PopID();
         }
         if (up > 0) { std::swap(t.rules[up], t.rules[up - 1]); changed = true; }
         if (remove >= 0) { t.rules.erase(t.rules.begin() + remove); changed = true; }

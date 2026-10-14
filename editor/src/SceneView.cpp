@@ -1,5 +1,6 @@
 // Scene view (editor camera, picking, gizmos) and Game view.
 #include "EditorApp.h"
+#include "ImTk.h"
 #include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "prism/Physics2D.h"
@@ -487,21 +488,21 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
     float size = GizmoSize(pos);
     const Vec3 camPos = cam_.position, camFwd = cam_.Forward(), camRight = cam_.Right(), camUp = cam_.Up();
     const Mat4 viewProj = sceneView_ * sceneProj_;
-    const ImVec2 o = sceneImageMin_;
+    const Vec2 o = sceneImageMin_;
     const float W = sceneImageSize_.x, H = sceneImageSize_.y;
     bool transformTool = tool_ == Tool::Transform;
     auto depth = [&](const Vec3& p) { return Dot(p - camPos, camFwd); };
     auto proj = [&](const Vec3& p) {
         Vec3 n = viewProj.Project(p);
-        return ImVec2(o.x + (n.x * 0.5f + 0.5f) * W, o.y + (0.5f - n.y * 0.5f) * H);
+        return Vec2(o.x + (n.x * 0.5f + 0.5f) * W, o.y + (0.5f - n.y * 0.5f) * H);
     };
     auto visible = [&](const Vec3& p) { return cam_.ortho || depth(p) > 0.02f; };
     auto col = [](const Color& c, float alpha = 1.0f) {
         auto b = [](float v) { return (int)std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f); };
-        return IM_COL32(b(c.r), b(c.g), b(c.b), b(c.a * alpha));
+        return gui::Rgba(b(c.r), b(c.g), b(c.b), b(c.a * alpha));
     };
     // A world segment clipped to the near plane.
-    auto seg = [&](Vec3 a, Vec3 b, ImU32 c, float th) {
+    auto seg = [&](Vec3 a, Vec3 b, gui::Col32 c, float th) {
         if (!cam_.ortho) {
             const float nearD = 0.02f;
             float da = depth(a), db = depth(b);
@@ -513,7 +514,7 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
     };
     // Pixels covered by a world length at p (screen-parallel).
     auto px = [&](const Vec3& p, float len) {
-        ImVec2 a = proj(p), b = proj(p + camRight * len);
+        Vec2 a = proj(p), b = proj(p + camRight * len);
         return std::sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y));
     };
     auto hot = [&](int kind, int axis) {
@@ -538,15 +539,15 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
         }
     };
     // An arrow cone: tip at `tip`, pointing along `dir`.
-    auto cone = [&](const Vec3& tip, const Vec3& dir, float len, float radius, ImU32 c) {
+    auto cone = [&](const Vec3& tip, const Vec3& dir, float len, float radius, gui::Col32 c) {
         Vec3 base = tip - dir * len;
         if (!visible(tip) || !visible(base)) return;
-        ImVec2 t = proj(tip), b = proj(base);
+        Vec2 t = proj(tip), b = proj(base);
         float r = px(base, radius);
         float dx = t.x - b.x, dy = t.y - b.y, l = std::sqrt(dx * dx + dy * dy);
         if (l < r * 0.6f) { dl.AddCircleFilled(b, r, c); return; }   // seen along the axis
         float nx = -dy / l * r, ny = dx / l * r;
-        dl.AddTriangleFilled(t, ImVec2(b.x + nx, b.y + ny), ImVec2(b.x - nx, b.y - ny), c);
+        dl.AddTriangleFilled(t, Vec2(b.x + nx, b.y + ny), Vec2(b.x - nx, b.y - ny), c);
     };
     if (gizmo_.vertexMarker) cube(gizmo_.vertexPos, size * 0.03f, kHighlight);
     if (tool_ == Tool::Rect) {
@@ -562,9 +563,9 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
             float vv = hy[k] < 0 ? r.vmin : hy[k] > 0 ? r.vmax : (r.vmin + r.vmax) * 0.5f;
             Vec3 p = r.origin + r.u * uu + r.v * vv;
             if (!visible(p)) continue;
-            ImVec2 sp = proj(p);
+            Vec2 sp = proj(p);
             dl.AddCircleFilled(sp, 4.5f, col(hot(kRect, k) ? kHighlight : Color{0.35f, 0.6f, 1.0f, 1}));
-            dl.AddCircle(sp, 4.5f, IM_COL32(20, 20, 24, 200), 1.0f);
+            dl.AddCircle(sp, 4.5f, gui::Rgba(20, 20, 24, 200), 1.0f);
         }
         if (visible(pos)) dl.AddCircle(proj(pos), 4.0f, col(c), 1.5f);   // pivot
         return;
@@ -573,8 +574,8 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
     // Rotation rings first (the halves behind the pivot are dimmed), then axes and caps on top.
     for (int i = 0; i < 3 && ToolHas(kRotate); ++i) {
         Vec3 dir = GizmoAxis(go, i);
-        ImU32 front = col(hot(kRotate, i) ? kHighlight : kAxisColors[i]);
-        ImU32 back = col(hot(kRotate, i) ? kHighlight : kAxisColors[i], 0.28f);
+        gui::Col32 front = col(hot(kRotate, i) ? kHighlight : kAxisColors[i]);
+        gui::Col32 back = col(hot(kRotate, i) ? kHighlight : kAxisColors[i], 0.28f);
         float rr = transformTool ? size * 1.4f : size * 0.9f;
         Vec3 u, v;
         PerpBasis(dir, u, v);
@@ -589,7 +590,7 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
         }
     }
     if (ToolHas(kRotate) && visible(pos))   // the view-aligned outline, like Unity's
-        dl.AddCircle(proj(pos), px(pos, (transformTool ? size * 1.4f : size * 0.9f)) + 1.0f, IM_COL32(255, 255, 255, 50), 1.0f);
+        dl.AddCircle(proj(pos), px(pos, (transformTool ? size * 1.4f : size * 0.9f)) + 1.0f, gui::Rgba(255, 255, 255, 50), 1.0f);
     // Axes drawn far to near, so the nearest one stays on top.
     int order[3] = {0, 1, 2};
     std::sort(order, order + 3, [&](int a, int b) { return depth(pos + GizmoAxis(go, a)) > depth(pos + GizmoAxis(go, b)); });
@@ -597,7 +598,7 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
         int i = order[oi];
         Vec3 dir = GizmoAxis(go, i);
         if (ToolHas(kMove)) {
-            ImU32 c = col(hot(kMove, i) ? kHighlight : kAxisColors[i]);
+            gui::Col32 c = col(hot(kMove, i) ? kHighlight : kAxisColors[i]);
             seg(pos, pos + dir * size, c, axisW);
             cone(pos + dir * size * 1.18f, dir, size * 0.22f, size * 0.07f, c);
         }
@@ -611,7 +612,7 @@ void EditorApp::DrawGizmo(UITKCanvas& dl, GameObject& go) {
     if (ToolHas(kScaleAll)) cube(pos, size * 0.05f, hot(kScaleAll, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
     else if (ToolHas(kFree) && visible(pos)) {
         Vec3 u = camRight * (size * 0.05f), v = camUp * (size * 0.05f);
-        ImU32 c = col(hot(kFree, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
+        gui::Col32 c = col(hot(kFree, 3) ? kHighlight : Color{0.85f, 0.85f, 0.85f, 1});
         dl.AddQuad(proj(pos - u - v), proj(pos + u - v), proj(pos + u + v), proj(pos - u + v), c, 1.5f);
     }
 }
@@ -778,71 +779,46 @@ void EditorApp::DrawPhysicsDebug() {
 }
 
 void EditorApp::DrawPhysicsDebugger() {
-    ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Physics Debugger", &showPhysicsDebugger_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(300, 260));
+    if (!DockBegin("Physics Debugger", &showPhysicsDebugger_)) { gui::End(); return; }
     ToolkitWindow("Physics Debugger", [this](UITKForm& f) { BuildPhysicsDebuggerUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
-void EditorApp::DrawSnapMenu() {
-    bool changed = false;
-    changed |= ImGui::Checkbox("Grid snapping", &snap_.grid);
-    ImGui::SetNextItemWidth(120);
-    changed |= ImGui::DragFloat("Grid size", &snap_.gridSize, 0.05f, 0.01f, 100.0f, "%.2f");
-    ImGui::Separator();
-    ImGui::TextDisabled("Increments (hold Ctrl)");
-    ImGui::SetNextItemWidth(120);
-    changed |= ImGui::DragFloat("Move", &snap_.move, 0.05f, 0.01f, 100.0f, "%.2f");
-    ImGui::SetNextItemWidth(120);
-    changed |= ImGui::DragFloat("Rotate", &snap_.rotate, 0.5f, 0.1f, 180.0f, "%.1f deg");
-    ImGui::SetNextItemWidth(120);
-    changed |= ImGui::DragFloat("Scale", &snap_.scale, 0.01f, 0.01f, 10.0f, "%.2f");
-    ImGui::Separator();
-    ImGui::TextDisabled("V + drag: vertex snapping\nCtrl+Shift + drag the centre: surface snapping");
-    snap_.gridSize = std::max(snap_.gridSize, 0.01f);
-    snap_.move = std::max(snap_.move, 0.01f);
-    snap_.rotate = std::max(snap_.rotate, 0.1f);
-    snap_.scale = std::max(snap_.scale, 0.01f);
-    if (changed) SaveGizmoSettings();
-}
 
 void EditorApp::DrawSceneView() {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     bool open = DockBegin("Scene", &showScene_);
-    ImGui::PopStyleVar();
-    if (!open) { ImGui::End(); sceneHovered_ = sceneFocused_ = false; return; }
+    if (!open) { gui::End(); sceneHovered_ = sceneFocused_ = false; return; }
     SyncSceneVisibility();
-    DrawStageBar();
+    if (stage_.active)
+        ToolkitPanel("Prefab Stage Bar", [this](UITKForm& f) {
+            f.Root()->SetInlineStyle("background-color: #293D5C; padding: 3px 6px");
+            ui::AddImmediate(f.Root(), [this] { DrawStageBar(false); });
+        }, nullptr, 30);
 
-    // Options row: a UI Toolkit strip (the IMGUI row when toolkit windows are off); its menus stay ImGui popups.
-    {
-        ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 28);
-        if (snapMenuRequest_) { OpenSnapPopup(ImGui::GetIO().MousePos); snapMenuRequest_ = false; }
-        if (!scenePopup_.empty()) { ImGui::OpenPopup(scenePopup_.c_str()); scenePopup_.clear(); }
-        if (ImGui::BeginPopup("##gizmomenu")) { DrawGizmoMenu(); ImGui::EndPopup(); }
-        if (ImGui::BeginPopup("##snapmenu")) { DrawSnapMenu(); ImGui::EndPopup(); }
-        if (ImGui::BeginPopup("##overlaymenu")) { DrawOverlayMenu(); ImGui::EndPopup(); }
-    }
+    // Options row: a UI Toolkit strip; its menus are toolkit popups.
+    ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 28);
+    if (snapMenuRequest_) { OpenSnapPopup(gui::GetIO().MousePos); snapMenuRequest_ = false; }
 
-    ImVec2 pos = ImGui::GetCursorScreenPos();
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    if (avail.x < 8 || avail.y < 8) { ImGui::End(); return; }
+    Vec2 pos = gui::GetCursorScreenPos();
+    Vec2 avail = gui::GetContentRegionAvail();
+    if (avail.x < 8 || avail.y < 8) { gui::End(); return; }
     int w = (int)avail.x, h = (int)avail.y;
     if (!sceneRT_) sceneRT_ = renderer_.CreateRenderTarget(w, h);
     else renderer_.ResizeRenderTarget(*sceneRT_, w, h);
-    sceneSize_ = ImVec2((float)w, (float)h);
+    sceneSize_ = Vec2((float)w, (float)h);
     sceneImageSize_ = {(float)w, (float)h};
 
     sceneImageMin_ = pos;
-    sceneFocused_ = ImGui::IsWindowFocused();
-    ImGuiIO& io = ImGui::GetIO();
+    sceneFocused_ = gui::IsWindowFocused();
+    gui::IO& io = gui::GetIO();
     float dt = io.DeltaTime;
     float aspect = (float)w / (float)h;
     // The view is a UI Toolkit canvas: the rendered image, camera navigation, picking and box selection, the
     // transform gizmo, script Handles, orientation gizmo and labels. The overlays are drawn over it afterwards.
     static UITKCanvas* view = new UITKCanvas("Scene View");
-    view->Draw(renderer_, "##sceneview", ImVec2((float)w, (float)h), [&](UITKCanvas& dl) {
-    dl.AddImage(sceneRT_->srv.Get(), pos, ImVec2(pos.x + (float)w, pos.y + (float)h));
+    view->Draw(renderer_, "##sceneview", Vec2((float)w, (float)h), [&](UITKCanvas& dl) {
+    dl.AddImage(sceneRT_->srv.Get(), pos, Vec2(pos.x + (float)w, pos.y + (float)h));
     UpdateSceneOverlaysUITK(dl);   // overlay panels: elements over the view
     sceneHovered_ = dl.hovered;
 
@@ -876,7 +852,7 @@ void EditorApp::DrawSceneView() {
         if (!dl.Down(btn)) {
             cameraDrag_ = 0;
         } else {
-            ImVec2 d = dl.mouseDelta;
+            Vec2 d = dl.mouseDelta;
             if (cameraDrag_ == 1) {
                 cam_.yaw += d.x * 0.15f;
                 cam_.pitch = Clamp(cam_.pitch + d.y * 0.15f, -89.0f, 89.0f);
@@ -985,16 +961,16 @@ void EditorApp::DrawSceneView() {
             float dx = dl.mouse.x - boxStart_.x, dy = dl.mouse.y - boxStart_.y;
             if (!boxActive_ && dx * dx + dy * dy > 25.0f) boxActive_ = true;
             if (boxActive_) {
-                ImVec2 a(std::min(boxStart_.x, dl.mouse.x), std::min(boxStart_.y, dl.mouse.y));
-                ImVec2 b(std::max(boxStart_.x, dl.mouse.x), std::max(boxStart_.y, dl.mouse.y));
-                dl.PushClipRect(pos, ImVec2(pos.x + (float)w, pos.y + (float)h));
-                dl.AddRectFilled(a, b, IM_COL32(90, 140, 230, 40));
-                dl.AddRect(a, b, IM_COL32(120, 170, 255, 200));
+                Vec2 a(std::min(boxStart_.x, dl.mouse.x), std::min(boxStart_.y, dl.mouse.y));
+                Vec2 b(std::max(boxStart_.x, dl.mouse.x), std::max(boxStart_.y, dl.mouse.y));
+                dl.PushClipRect(pos, Vec2(pos.x + (float)w, pos.y + (float)h));
+                dl.AddRectFilled(a, b, gui::Rgba(90, 140, 230, 40));
+                dl.AddRect(a, b, gui::Rgba(120, 170, 255, 200));
                 dl.PopClipRect();
             }
         } else {
             if (boxActive_) {
-                BoxSelect(boxStart_, dl.mouse, pos, ImVec2((float)w, (float)h), dl.shift || dl.ctrl);
+                BoxSelect(boxStart_, dl.mouse, pos, Vec2((float)w, (float)h), dl.shift || dl.ctrl);
             } else {
                 GameObject* hit = iconHit ? iconHit : PickObject(ray, sceneView_, (float)h);   // icons win over geometry
                 if (dl.ctrl && hit) ToggleSelect(hit->id);
@@ -1012,11 +988,11 @@ void EditorApp::DrawSceneView() {
     if (!statsOverlay) {
         const RendererStats& s = renderer_.Stats();
         std::string txt = std::format("{} draw calls   {} tris   {} lights", s.drawCalls, s.triangles, s.lights);
-        ImVec2 ts = dl.CalcTextSize(txt);
-        dl.AddText(ImVec2(pos.x + (float)w - ts.x - 8, pos.y + 6), IM_COL32(220, 220, 225, 170), txt);
+        Vec2 ts = dl.CalcTextSize(txt);
+        dl.AddText(Vec2(pos.x + (float)w - ts.x - 8, pos.y + 6), gui::Rgba(220, 220, 225, 170), txt);
     }
     });
-    ImGui::End();
+    gui::End();
 }
 
 // Scene icons of cameras, lights and audio sources: flat screen-space symbols on the Scene view canvas (like
@@ -1024,10 +1000,10 @@ void EditorApp::DrawSceneView() {
 GameObject* EditorApp::DrawSceneIcons(UITKCanvas& dl, bool pickable) {
     Scene& scene = Engine::Get().GetScene();
     const Mat4 viewProj = sceneView_ * sceneProj_;
-    const ImVec2 o = sceneImageMin_;
+    const Vec2 o = sceneImageMin_;
     const float W = sceneImageSize_.x, H = sceneImageSize_.y;
     const Vec3 camPos = cam_.position, camFwd = cam_.Forward();
-    struct Icon { GameObject* go; ImVec2 p; float depth; int kind; bool selected; Color tint; };
+    struct Icon { GameObject* go; Vec2 p; float depth; int kind; bool selected; Color tint; };
     std::vector<Icon> icons;
     for (GameObject* go : scene.Objects()) {
         if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
@@ -1035,7 +1011,7 @@ GameObject* EditorApp::DrawSceneIcons(UITKCanvas& dl, bool pickable) {
         float depth = Dot(p - camPos, camFwd);
         if (!cam_.ortho && depth < 0.05f) continue;
         Vec3 n = viewProj.Project(p);
-        ImVec2 sp(o.x + (n.x * 0.5f + 0.5f) * W, o.y + (0.5f - n.y * 0.5f) * H);
+        Vec2 sp(o.x + (n.x * 0.5f + 0.5f) * W, o.y + (0.5f - n.y * 0.5f) * H);
         if (sp.x < o.x - 20 || sp.y < o.y - 20 || sp.x > o.x + W + 20 || sp.y > o.y + H + 20) continue;
         bool sel = IsSelected(go->id);
         if (auto* cam = go->GetComponent<Camera>(); cam && gizmoCats_.cameras) icons.push_back({go, sp, depth, 0, sel, {0.75f, 0.82f, 0.95f, 1}});
@@ -1053,45 +1029,45 @@ GameObject* EditorApp::DrawSceneIcons(UITKCanvas& dl, bool pickable) {
             if (std::fabs(dl.mouse.x - it->p.x) <= 12 && std::fabs(dl.mouse.y - it->p.y) <= 12) { hover = it->go; break; }
     auto col = [](const Color& c, float a = 1.0f) {
         auto b = [](float v) { return (int)std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f); };
-        return IM_COL32(b(c.r), b(c.g), b(c.b), b(c.a * a));
+        return gui::Rgba(b(c.r), b(c.g), b(c.b), b(c.a * a));
     };
     for (const Icon& ic : icons) {
         bool hot = ic.go == hover;
         // Far icons fade a little.
         float fade = cam_.ortho ? 1.0f : std::clamp(1.15f - ic.depth / 80.0f, 0.45f, 1.0f);
         Color base = ic.selected ? Color{1.0f, 0.86f, 0.35f, 1} : ic.tint;
-        ImU32 fg = col(base, fade), bg = IM_COL32(24, 25, 30, (int)(170 * fade)), edge = hot ? IM_COL32(255, 255, 255, 230) : IM_COL32(10, 10, 12, (int)(200 * fade));
-        ImVec2 c = ic.p;
+        gui::Col32 fg = col(base, fade), bg = gui::Rgba(24, 25, 30, (int)(170 * fade)), edge = hot ? gui::Rgba(255, 255, 255, 230) : gui::Rgba(10, 10, 12, (int)(200 * fade));
+        Vec2 c = ic.p;
         dl.AddCircleFilled(c, 11.0f, bg);
         dl.AddCircle(c, 11.0f, edge, hot ? 1.5f : 1.0f);
         switch (ic.kind) {
             case 0: {   // camera: body + lens
-                dl.AddRectFilled(ImVec2(c.x - 6.5f, c.y - 4.0f), ImVec2(c.x + 2.5f, c.y + 4.0f), fg, 1.5f);
-                dl.AddTriangleFilled(ImVec2(c.x + 2.5f, c.y), ImVec2(c.x + 7.0f, c.y - 4.0f), ImVec2(c.x + 7.0f, c.y + 4.0f), fg);
-                dl.AddCircleFilled(ImVec2(c.x - 4.0f, c.y - 5.5f), 2.0f, fg);
-                dl.AddCircleFilled(ImVec2(c.x + 0.5f, c.y - 5.5f), 2.0f, fg);
+                dl.AddRectFilled(Vec2(c.x - 6.5f, c.y - 4.0f), Vec2(c.x + 2.5f, c.y + 4.0f), fg, 1.5f);
+                dl.AddTriangleFilled(Vec2(c.x + 2.5f, c.y), Vec2(c.x + 7.0f, c.y - 4.0f), Vec2(c.x + 7.0f, c.y + 4.0f), fg);
+                dl.AddCircleFilled(Vec2(c.x - 4.0f, c.y - 5.5f), 2.0f, fg);
+                dl.AddCircleFilled(Vec2(c.x + 0.5f, c.y - 5.5f), 2.0f, fg);
                 break;
             }
             case 1: case 3: {   // directional / spot: sun with rays
                 dl.AddCircleFilled(c, 3.6f, fg);
                 for (int i = 0; i < 8; ++i) {
                     float a = (float)i / 8 * 2 * kPi;
-                    ImVec2 d(std::cos(a), std::sin(a));
-                    dl.AddLine(ImVec2(c.x + d.x * 5.5f, c.y + d.y * 5.5f), ImVec2(c.x + d.x * 8.0f, c.y + d.y * 8.0f), fg, 1.4f);
+                    Vec2 d(std::cos(a), std::sin(a));
+                    dl.AddLine(Vec2(c.x + d.x * 5.5f, c.y + d.y * 5.5f), Vec2(c.x + d.x * 8.0f, c.y + d.y * 8.0f), fg, 1.4f);
                 }
                 if (ic.kind == 3) dl.AddCircle(c, 5.0f, fg, 1.0f);
                 break;
             }
             case 2: {   // point: bulb
-                dl.AddCircleFilled(ImVec2(c.x, c.y - 1.5f), 4.8f, fg);
-                dl.AddRectFilled(ImVec2(c.x - 2.5f, c.y + 3.0f), ImVec2(c.x + 2.5f, c.y + 6.5f), fg, 1.0f);
+                dl.AddCircleFilled(Vec2(c.x, c.y - 1.5f), 4.8f, fg);
+                dl.AddRectFilled(Vec2(c.x - 2.5f, c.y + 3.0f), Vec2(c.x + 2.5f, c.y + 6.5f), fg, 1.0f);
                 break;
             }
             case 4: {   // audio: speaker
-                dl.AddRectFilled(ImVec2(c.x - 6.0f, c.y - 2.5f), ImVec2(c.x - 3.0f, c.y + 2.5f), fg);
-                dl.AddQuadFilled(ImVec2(c.x - 3.0f, c.y - 2.5f), ImVec2(c.x + 1.5f, c.y - 6.0f), ImVec2(c.x + 1.5f, c.y + 6.0f), ImVec2(c.x - 3.0f, c.y + 2.5f), fg);
-                dl.AddLine(ImVec2(c.x + 4.0f, c.y - 3.0f), ImVec2(c.x + 5.5f, c.y), fg, 1.2f);
-                dl.AddLine(ImVec2(c.x + 5.5f, c.y), ImVec2(c.x + 4.0f, c.y + 3.0f), fg, 1.2f);
+                dl.AddRectFilled(Vec2(c.x - 6.0f, c.y - 2.5f), Vec2(c.x - 3.0f, c.y + 2.5f), fg);
+                dl.AddQuadFilled(Vec2(c.x - 3.0f, c.y - 2.5f), Vec2(c.x + 1.5f, c.y - 6.0f), Vec2(c.x + 1.5f, c.y + 6.0f), Vec2(c.x - 3.0f, c.y + 2.5f), fg);
+                dl.AddLine(Vec2(c.x + 4.0f, c.y - 3.0f), Vec2(c.x + 5.5f, c.y), fg, 1.2f);
+                dl.AddLine(Vec2(c.x + 5.5f, c.y), Vec2(c.x + 4.0f, c.y + 3.0f), fg, 1.2f);
                 break;
             }
         }
@@ -1101,24 +1077,24 @@ GameObject* EditorApp::DrawSceneIcons(UITKCanvas& dl, bool pickable) {
 }
 
 // Orientation gizmo (top-right corner): axis handles align the view, the centre toggles perspective/orthographic.
-bool EditorApp::DrawOrientationGizmo(UITKCanvas& dl, const ImVec2& imgMin, float width) {
+bool EditorApp::DrawOrientationGizmo(UITKCanvas& dl, const Vec2& imgMin, float width) {
     const float r = 32.0f;
-    const ImVec2 c(imgMin.x + width - r - 22.0f, imgMin.y + r + 40.0f);
+    const Vec2 c(imgMin.x + width - r - 22.0f, imgMin.y + r + 40.0f);
     Vec3 right = cam_.Right(), up = cam_.Up(), fwd = cam_.Forward();
 
-    struct Axis { Vec3 dir; ImU32 color; const char* label; ImVec2 p; float depth; };
-    const ImU32 cx = IM_COL32(226, 82, 76, 255), cy = IM_COL32(140, 208, 74, 255), cz = IM_COL32(74, 138, 232, 255);
+    struct Axis { Vec3 dir; gui::Col32 color; const char* label; Vec2 p; float depth; };
+    const gui::Col32 cx = gui::Rgba(226, 82, 76, 255), cy = gui::Rgba(140, 208, 74, 255), cz = gui::Rgba(74, 138, 232, 255);
     Axis axes[6] = {{{1, 0, 0}, cx, "X"}, {{-1, 0, 0}, cx, nullptr}, {{0, 1, 0}, cy, "Y"},
                     {{0, -1, 0}, cy, nullptr}, {{0, 0, 1}, cz, "Z"}, {{0, 0, -1}, cz, nullptr}};
     for (Axis& a : axes) {
-        a.p = ImVec2(c.x + Dot(a.dir, right) * r, c.y - Dot(a.dir, up) * r);
+        a.p = Vec2(c.x + Dot(a.dir, right) * r, c.y - Dot(a.dir, up) * r);
         a.depth = Dot(a.dir, fwd);   // > 0: points away from the viewer
     }
     int order[6] = {0, 1, 2, 3, 4, 5};
     std::sort(order, order + 6, [&](int a, int b) { return axes[a].depth > axes[b].depth; });   // far to near
 
-    ImVec2 m = dl.mouse;
-    auto dist2 = [&](ImVec2 p) { return (m.x - p.x) * (m.x - p.x) + (m.y - p.y) * (m.y - p.y); };
+    Vec2 m = dl.mouse;
+    auto dist2 = [&](Vec2 p) { return (m.x - p.x) * (m.x - p.x) + (m.y - p.y) * (m.y - p.y); };
     int hovered = -1;
     for (int k = 5; k >= 0 && hovered < 0; --k) {   // nearest handle wins
         const Axis& a = axes[order[k]];
@@ -1126,32 +1102,32 @@ bool EditorApp::DrawOrientationGizmo(UITKCanvas& dl, const ImVec2& imgMin, float
         if (off > r * 0.3f && dist2(a.p) < 9.0f * 9.0f) hovered = order[k];   // axes along the view line overlap the centre
     }
     const char* projLabel = cam_.ortho ? "Iso" : "Persp";
-    ImVec2 ls = dl.CalcTextSize(projLabel);
-    ImVec2 lp(c.x - ls.x * 0.5f, c.y + r + 12.0f);
+    Vec2 ls = dl.CalcTextSize(projLabel);
+    Vec2 lp(c.x - ls.x * 0.5f, c.y + r + 12.0f);
     bool overLabel = m.x >= lp.x - 4 && m.x <= lp.x + ls.x + 4 && m.y >= lp.y - 2 && m.y <= lp.y + ls.y + 2;
     bool overCenter = hovered < 0 && dist2(c) < 10.0f * 10.0f;
     bool over = dl.hovered && (dist2(c) < (r + 12.0f) * (r + 12.0f) || overLabel);
 
-    dl.AddCircleFilled(c, r + 12.0f, IM_COL32(30, 31, 36, over ? 200 : 150));
+    dl.AddCircleFilled(c, r + 12.0f, gui::Rgba(30, 31, 36, over ? 200 : 150));
     for (int k = 0; k < 6; ++k) {
         const Axis& a = axes[order[k]];
         bool hot = over && hovered == order[k];
         if (a.label) {
             dl.AddLine(c, a.p, a.color, 2.0f);
             dl.AddCircleFilled(a.p, 8.5f, a.color);
-            ImVec2 ts = dl.CalcTextSize(a.label);
-            dl.AddText(ImVec2(a.p.x - ts.x * 0.5f, a.p.y - ts.y * 0.5f), IM_COL32(20, 20, 24, 255), a.label);
+            Vec2 ts = dl.CalcTextSize(a.label);
+            dl.AddText(Vec2(a.p.x - ts.x * 0.5f, a.p.y - ts.y * 0.5f), gui::Rgba(20, 20, 24, 255), a.label);
         } else {
-            ImU32 faded = (a.color & 0x00FFFFFF) | (110u << 24);
+            gui::Col32 faded = (a.color & 0x00FFFFFF) | (110u << 24);
             dl.AddCircleFilled(a.p, 6.5f, faded);
         }
-        if (hot) dl.AddCircle(a.p, 10.0f, IM_COL32(255, 255, 255, 230), 1.5f);
+        if (hot) dl.AddCircle(a.p, 10.0f, gui::Rgba(255, 255, 255, 230), 1.5f);
     }
-    ImU32 centerCol = over && overCenter ? IM_COL32(255, 255, 255, 255) : IM_COL32(205, 205, 212, 230);
-    if (cam_.ortho) dl.AddRect(ImVec2(c.x - 5, c.y - 5), ImVec2(c.x + 5, c.y + 5), centerCol, 1.0f, 0, 2.0f);
-    else dl.AddRectFilled(ImVec2(c.x - 5, c.y - 5), ImVec2(c.x + 5, c.y + 5), centerCol, 1.0f);
-    dl.AddRectFilled(ImVec2(lp.x - 4, lp.y - 1), ImVec2(lp.x + ls.x + 4, lp.y + ls.y + 1), IM_COL32(30, 31, 36, 170), 3.0f);
-    dl.AddText(lp, over && overLabel ? IM_COL32(255, 255, 255, 255) : IM_COL32(215, 215, 222, 200), projLabel);
+    gui::Col32 centerCol = over && overCenter ? gui::Rgba(255, 255, 255, 255) : gui::Rgba(205, 205, 212, 230);
+    if (cam_.ortho) dl.AddRect(Vec2(c.x - 5, c.y - 5), Vec2(c.x + 5, c.y + 5), centerCol, 1.0f, 0, 2.0f);
+    else dl.AddRectFilled(Vec2(c.x - 5, c.y - 5), Vec2(c.x + 5, c.y + 5), centerCol, 1.0f);
+    dl.AddRectFilled(Vec2(lp.x - 4, lp.y - 1), Vec2(lp.x + ls.x + 4, lp.y + ls.y + 1), gui::Rgba(30, 31, 36, 170), 3.0f);
+    dl.AddText(lp, over && overLabel ? gui::Rgba(255, 255, 255, 255) : gui::Rgba(215, 215, 222, 200), projLabel);
 
     if (over && dl.Clicked(0) && !dl.alt) {
         if (hovered >= 0) AlignSceneView(-axes[hovered].dir);   // look from the clicked axis towards the pivot
@@ -1221,7 +1197,7 @@ void EditorApp::SetSceneFlag(std::unordered_set<ObjectId>& set, GameObject& go, 
         for (Transform* c : go.transform->Children()) SetSceneFlag(set, *c->gameObject, on, true);
 }
 
-void EditorApp::BoxSelect(const ImVec2& a, const ImVec2& b, const ImVec2& imgMin, const ImVec2& imgSize, bool additive) {
+void EditorApp::BoxSelect(const Vec2& a, const Vec2& b, const Vec2& imgMin, const Vec2& imgSize, bool additive) {
     float x0 = (std::min(a.x, b.x) - imgMin.x) / imgSize.x * 2.0f - 1.0f, x1 = (std::max(a.x, b.x) - imgMin.x) / imgSize.x * 2.0f - 1.0f;
     float y0 = 1.0f - (std::max(a.y, b.y) - imgMin.y) / imgSize.y * 2.0f, y1 = 1.0f - (std::min(a.y, b.y) - imgMin.y) / imgSize.y * 2.0f;
     Mat4 viewProj = sceneView_ * sceneProj_;
@@ -1285,21 +1261,16 @@ void EditorApp::SaveGameViewSettings() {
 void EditorApp::DrawGameView() {
     Engine& e = Engine::Get();
     bool maximized = maximizeOnPlay_ && e.State() != PlayState::Edit;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     bool open;
     if (maximized) {
         // Covers the whole dock area while playing; the docked windows keep their places.
-        ImGuiViewport* vp = ImGui::GetMainViewport();
+        const gui::Viewport* vp = gui::GetMainViewport();
         const float toolbarH = 40.0f;
-        ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
-        ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        open = ImGui::Begin("Game (Maximized)###GameMax", nullptr,
-                            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
-                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
-                                (ImGuiWindowFlags_NoTitleBar));
-        ImGui::PopStyleVar();
-        if (open) ToolkitWindow("Game Maximized Title", [](UITKForm& f) {
+        gui::SetNextWindowPos(Vec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
+        gui::SetNextWindowSize(Vec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+        open = gui::Begin("##GameMax", gui::WindowNoBringToFrontOnFocus);
+        gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
+        ToolkitWindow("Game Maximized Title", [](UITKForm& f) {
                 f.Root()->SetInlineStyle("background-color: #202023; flex-direction: row; align-items: flex-end");
                 auto* tab = f.Text("Game (Maximized)");
                 tab->SetInlineStyle("height: 22px; padding: 2px 12px; background-color: #2E2E33; border-top-width: 2px; "
@@ -1308,22 +1279,19 @@ void EditorApp::DrawGameView() {
     } else {
         open = DockBegin("Game", &showGame_);
     }
-    ImGui::PopStyleVar();
-    if (!open) { ImGui::End(); gameHovered_ = gameFocused_ = false; return; }
+    if (!open) { gui::End(); gameHovered_ = gameFocused_ = false; return; }
     if (gameSizes_.empty()) LoadGameViewSettings();
 
-    // ---- toolbar (UI Toolkit; the IMGUI row when toolkit windows are off)
-    {
-        gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
-        ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 56.0f : 28.0f);
-    }
+    // ---- toolbar (UI Toolkit)
+    gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
+    ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 56.0f : 28.0f);
     gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
     const GameViewSize& size = gameSizes_[(size_t)gameSizeIndex_];
     e.Audio().SetMuted(muteAudio_);
 
     // ---- size of the render target and of its display
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    if (avail.x < 8 || avail.y < 8) { ImGui::End(); return; }
+    Vec2 avail = gui::GetContentRegionAvail();
+    if (avail.x < 8 || avail.y < 8) { gui::End(); return; }
     float rw = avail.x, rh = avail.y;   // render target size
     if (size.w > 0 && size.h > 0) { rw = (float)size.w; rh = (float)size.h; }
     else if (size.aspect > 0) {
@@ -1337,38 +1305,36 @@ void EditorApp::DrawGameView() {
     int iw = std::max(1, (int)rw), ih = std::max(1, (int)rh);
     if (!gameRT_) gameRT_ = renderer_.CreateRenderTarget(iw, ih);
     else if (gameRT_->width != iw || gameRT_->height != ih) renderer_.ResizeRenderTarget(*gameRT_, iw, ih);
-    gameSize_ = ImVec2((float)iw, (float)ih);
+    gameSize_ = Vec2((float)iw, (float)ih);
     float dw = iw * scale, dh = ih * scale;
 
-    ImGui::BeginChild("##gameimage", ImVec2(0, 0), ImGuiChildFlags_None,
-                      (dw > avail.x + 1 || dh > avail.y + 1) ? ImGuiWindowFlags_HorizontalScrollbar : ImGuiWindowFlags_NoScrollbar);
-    ImVec2 start = ImGui::GetCursorScreenPos();
+    Vec2 start = gui::GetCursorScreenPos();
     float offX = std::max(0.0f, (avail.x - dw) * 0.5f), offY = std::max(0.0f, (avail.y - dh) * 0.5f);
-    ImGui::SetCursorScreenPos(ImVec2(start.x + offX, start.y + offY));
-    ImVec2 imgMin = ImGui::GetCursorScreenPos();
+    gui::SetCursorScreenPos(Vec2(start.x + offX, start.y + offY));
+    Vec2 imgMin = gui::GetCursorScreenPos();
     // The view is a UI Toolkit canvas (the rendered image and its labels); UI editing draws over it afterwards.
     static UITKCanvas* view = new UITKCanvas("Game View");
-    view->Draw(renderer_, "##gameview", ImVec2(dw, dh), [&](UITKCanvas& dl) {
+    view->Draw(renderer_, "##gameview", Vec2(dw, dh), [&](UITKCanvas& dl) {
         gameHovered_ = dl.hovered;
         if (gameRender_) {
-            dl.AddImage(gameRT_->srv.Get(), imgMin, ImVec2(imgMin.x + dw, imgMin.y + dh));
+            dl.AddImage(gameRT_->srv.Get(), imgMin, Vec2(imgMin.x + dw, imgMin.y + dh));
         } else {
-            dl.AddRectFilled(imgMin, ImVec2(imgMin.x + dw, imgMin.y + dh), IM_COL32(24, 25, 29, 255));
+            dl.AddRectFilled(imgMin, Vec2(imgMin.x + dw, imgMin.y + dh), gui::Rgba(24, 25, 29, 255));
             const char* msg = "Rendering disabled";
-            ImVec2 ts = dl.CalcTextSize(msg);
-            dl.AddText(ImVec2(imgMin.x + (dw - ts.x) * 0.5f, imgMin.y + dh * 0.5f), IM_COL32(170, 170, 180, 255), msg);
+            Vec2 ts = dl.CalcTextSize(msg);
+            dl.AddText(Vec2(imgMin.x + (dw - ts.x) * 0.5f, imgMin.y + dh * 0.5f), gui::Rgba(170, 170, 180, 255), msg);
         }
         if (e.State() != PlayState::Edit) {
-            ImU32 col = e.State() == PlayState::Paused ? IM_COL32(230, 160, 40, 255) : IM_COL32(60, 130, 230, 255);
-            dl.AddRect(imgMin, ImVec2(imgMin.x + dw, imgMin.y + dh), col, 0, 2.0f);
+            gui::Col32 col = e.State() == PlayState::Paused ? gui::Rgba(230, 160, 40, 255) : gui::Rgba(60, 130, 230, 255);
+            dl.AddRect(imgMin, Vec2(imgMin.x + dw, imgMin.y + dh), col, 0, 2.0f);
         }
         if (gameRender_ && !FindMainCamera(e.GetScene())) {
             const char* msg = "No camera rendering";
-            ImVec2 ts = dl.CalcTextSize(msg);
-            dl.AddText(ImVec2(imgMin.x + (dw - ts.x) * 0.5f, imgMin.y + dh * 0.5f), IM_COL32(240, 200, 120, 255), msg);
+            Vec2 ts = dl.CalcTextSize(msg);
+            dl.AddText(Vec2(imgMin.x + (dw - ts.x) * 0.5f, imgMin.y + dh * 0.5f), gui::Rgba(240, 200, 120, 255), msg);
         }
     });
-    gameFocused_ = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    gameFocused_ = gui::IsWindowFocused();
 
     // Input mapping for scripts (pixels of the render target).
     e.inputOrigin = {imgMin.x, imgMin.y};
@@ -1378,39 +1344,19 @@ void EditorApp::DrawGameView() {
 
     UpdateUIEditing(imgMin, iw, ih, scale);
 
-    ImGui::EndChild();
-
     if (showStats_) {
-        // Statistics panel (top-right of the view).
-        const RendererStats& s = renderer_.Stats();
-        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
-        ImGui::SetNextWindowPos(ImVec2(wp.x + ws.x - 10, wp.y + (66.0f)), ImGuiCond_Always, ImVec2(1, 0));
-        ImGui::SetNextWindowBgAlpha(0.78f);
-        {
-            gameStatsScreen_ = {iw, ih};
-            gameStatsScale_ = scale;
-            ImGui::SetNextWindowSize(ImVec2(220, 162));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        }
-        bool statsOpen = ImGui::Begin("##gamestats", nullptr, (0) | ImGuiWindowFlags_NoDecoration |
-                                                                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
-                                                                  ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoInputs);
-        ImGui::PopStyleVar();
-        if (statsOpen && ToolkitWindow("Game Statistics", [this](UITKForm& f) { BuildGameStatsUI(f); })) {
-        } else if (statsOpen) {
-            ImGui::TextUnformatted("Statistics");
-            ImGui::Separator();
-            ImGui::Text("FPS          %.0f (%.1f ms)", fpsSmooth_, 1000.0f / std::max(fpsSmooth_, 1.0f));
-            ImGui::Text("Draw calls   %d", (int)s.drawCalls);
-            ImGui::Text("Triangles    %d", (int)s.triangles);
-            ImGui::Text("Lights       %d", (int)s.lights);
-            ImGui::Text("Screen       %dx%d (x%.2f)", iw, ih, scale);
-            ImGui::Text("Objects      %d", (int)e.GetScene().Objects().size());
-            ImGui::Text("Audio        %s", muteAudio_ ? "muted" : "on");
-        }
-        ImGui::End();
+        // Statistics panel (top-right of the view), above the Game window.
+        Vec2 wp = gui::GetWindowPos(), ws = gui::GetWindowSize();
+        gameStatsScreen_ = {iw, ih};
+        gameStatsScale_ = scale;
+        gui::SetNextWindowPos(Vec2(wp.x + ws.x - 10 - 220, wp.y + 66.0f));
+        gui::SetNextWindowSize(Vec2(220, 162));
+        gui::Begin("##gamestats", gui::WindowNoFocusOnAppearing);
+        gui::BringWindowToDisplayFront(gui::GetCurrentWindow());
+        ToolkitWindow("Game Statistics", [this](UITKForm& f) { BuildGameStatsUI(f); });
+        gui::End();
     }
-    ImGui::End();
+    gui::End();
 }
 
 // ------------------------------- rendering -----------------------------------
@@ -1432,7 +1378,7 @@ void EditorApp::BuildSceneOverlays() {
         float extent = n * step;
         for (int i = -n; i <= n; ++i) {
             float x = cx + i * step, z = cz + i * step;
-            float fadeX = 1.0f - std::fabs(i) / (float)n;
+            float fadeX = 1.0f - std::fabs((float)i) / (float)n;
             Color cX{0.5f, 0.5f, 0.52f, 0.28f * fadeX};
             Color cZ = cX;
             bool major = (std::lround(x / step) % 10) == 0;

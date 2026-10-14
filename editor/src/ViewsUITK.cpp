@@ -30,19 +30,19 @@ void UseStyles(UITKForm& f) {
 }
 }  // namespace
 
-// Screen position of a point of a toolkit element (its panel's ImGui host origin is recorded every frame).
-ImVec2 EditorApp::ToScreen(uitk::VisualElement* e, Vec2 p) {
+// Screen position of a point of a toolkit element (its panel's origin is recorded every frame).
+Vec2 EditorApp::ToScreen(uitk::VisualElement* e, Vec2 p) {
     for (auto& [name, w] : uitkWindows_)
         if (w && w->Host() && e->GetPanel() == &w->Host()->Panel()) {
-            ImVec2 o = w->Host()->Origin();
+            Vec2 o = w->Host()->Origin();
             float s = w->Host()->Panel().scale;
-            return ImVec2(o.x + p.x * s, o.y + p.y * s);
+            return Vec2(o.x + p.x * s, o.y + p.y * s);
         }
-    return ImGui::GetIO().MousePos;
+    return gui::GetIO().MousePos;
 }
 
 // The Snap settings as a toolkit popup form.
-void EditorApp::OpenSnapPopup(ImVec2 at) {
+void EditorApp::OpenSnapPopup(Vec2 at) {
     OpenPopupForm([this](UITKForm& f) {
         auto save = [this] {
             snap_.gridSize = std::max(snap_.gridSize, 0.01f);

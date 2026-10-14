@@ -135,7 +135,7 @@ void EditorApp::DrawUITKConsole() {
             size_t idx = rowEl->userJson["log"].get<size_t>();
             if (idx >= logCache_.size()) return;
             std::string msg = logCache_[idx].message;
-            ShowMenu(*list->GetPanel(), ev.position, {{"Copy", [msg] { ImGui::SetClipboardText(msg.c_str()); }}});
+            ShowMenu(*list->GetPanel(), ev.position, {{"Copy", [msg] { gui::SetClipboardText(msg.c_str()); }}});
         });
         auto* detail = root->AddNew<ScrollView>(ScrollView::VerticalAndHorizontal);
         detail->name = "detail";

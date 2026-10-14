@@ -1,11 +1,11 @@
 // Timeline editor (FR-ANM-05): tracks with bindings, clips (move, trim, ease, assets, custom fields), markers,
 // time ruler and scrubbing with edit-mode preview (the scene is restored when the preview ends).
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "CanvasUITK.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 
 #include <cmath>
 
@@ -14,17 +14,17 @@ namespace prism::editor {
 namespace {
 constexpr float kHeaderW = 230.0f, kTrackH = 46.0f, kRulerH = 24.0f;
 
-ImU32 TrackColor(const std::string& type, const Json& custom) {
-    if (type == "Animation") return IM_COL32(70, 120, 200, 255);
-    if (type == "Audio") return IM_COL32(220, 150, 50, 255);
-    if (type == "Activation") return IM_COL32(80, 170, 90, 255);
-    if (type == "Control") return IM_COL32(150, 90, 190, 255);
-    if (type == "Signal") return IM_COL32(200, 80, 80, 255);
+gui::Col32 TrackColor(const std::string& type, const Json& custom) {
+    if (type == "Animation") return gui::Rgba(70, 120, 200, 255);
+    if (type == "Audio") return gui::Rgba(220, 150, 50, 255);
+    if (type == "Activation") return gui::Rgba(80, 170, 90, 255);
+    if (type == "Control") return gui::Rgba(150, 90, 190, 255);
+    if (type == "Signal") return gui::Rgba(200, 80, 80, 255);
     if (custom.is_array())
         for (auto& t : custom)
             if (t.value("name", std::string()) == type && t.contains("color"))
-                return IM_COL32((int)(t["color"][0].get<float>() * 255), (int)(t["color"][1].get<float>() * 255), (int)(t["color"][2].get<float>() * 255), 255);
-    return IM_COL32(120, 120, 140, 255);
+                return gui::Rgba((int)(t["color"][0].get<float>() * 255), (int)(t["color"][1].get<float>() * 255), (int)(t["color"][2].get<float>() * 255), 255);
+    return gui::Rgba(120, 120, 140, 255);
 }
 
 // The component a track binds to (empty: any GameObject).
@@ -47,7 +47,7 @@ double SnapTime(double t, double fps, bool snap) {
 }
 }  // namespace
 
-ImU32 EditorApp::TrackColorOf(const std::string& type) const { return TrackColor(type, timeline_.customTypes); }
+gui::Col32 EditorApp::TrackColorOf(const std::string& type) const { return TrackColor(type, timeline_.customTypes); }
 std::string EditorApp::TrackBindingComponent(const std::string& type) const { return BindingComponent(type, timeline_.customTypes); }
 
 PlayableDirector* EditorApp::TimelineDirector() {
@@ -137,16 +137,16 @@ void EditorApp::StopTimelinePreview() {
 }
 
 void EditorApp::DrawTimelineWindow() {
-    ImGui::SetNextWindowSize(ImVec2(1100, 420), ImGuiCond_FirstUseEver);
+    gui::SetNextWindowSize(Vec2(1100, 420));
     if (!DockBegin("Timeline", &showTimeline_)) {
-        ImGui::End();
+        gui::End();
         if (!showTimeline_) StopTimelinePreview();
         return;
     }
     Engine& e = Engine::Get();
     Scene& scene = e.GetScene();
     auto& db = AssetDatabase::Get();
-    ImGuiIO& io = ImGui::GetIO();
+    gui::IO& io = gui::GetIO();
 
     // Follow the selection: a GameObject with a PlayableDirector, or a .timeline asset.
     if (GameObject* sel = scene.Find(selected_); sel && sel->GetComponent<PlayableDirector>() && sel->id != timeline_.directorObject && !timeline_.locked) {
@@ -159,39 +159,12 @@ void EditorApp::DrawTimelineWindow() {
         if (const AssetRecord* r = db.FindByPath(selectedAsset_); r && r->type == AssetType::Timeline) wantRef = r->guid.ToString();
     if (wantRef.empty()) {
         ToolkitWindow("Timeline Start", [this](UITKForm& f) { BuildTimelineEmptyUI(f); });
-        ImGui::End();
-        return;
-    }
-    if (wantRef.empty() && !dir) {
-        ImGui::TextDisabled("Select a GameObject with a PlayableDirector (or a .timeline asset).");
-        if (GameObject* sel = scene.Find(selected_)) {
-            if (ImGui::Button(("Create Director and Timeline for '" + sel->name + "'").c_str())) {
-                std::string path = db.UniquePath(currentFolder_, sel->name + " Timeline", ".timeline");
-                WriteTextFile(db.AbsolutePath(path), "{\n  \"format\": \"prism.timeline\",\n  \"version\": 1,\n  \"frameRate\": 60,\n  \"tracks\": []\n}\n");
-                db.Refresh();
-                auto* d = static_cast<PlayableDirector*>(sel->AddComponent("PlayableDirector"));
-                d->timeline = db.RefFromPath(path);
-                timeline_.directorObject = sel->id;
-                MarkChanged("Create Timeline");
-            }
-        }
-        ImGui::End();
-        return;
-    }
-    if (dir && wantRef.empty()) {
-        if (ImGui::Button("Create Timeline Asset")) {
-            std::string path = db.UniquePath(currentFolder_, dir->gameObject->name + " Timeline", ".timeline");
-            WriteTextFile(db.AbsolutePath(path), "{\n  \"format\": \"prism.timeline\",\n  \"version\": 1,\n  \"frameRate\": 60,\n  \"tracks\": []\n}\n");
-            db.Refresh();
-            dir->timeline = db.RefFromPath(path);
-            MarkChanged("Create Timeline");
-        }
-        ImGui::End();
+        gui::End();
         return;
     }
     timeline_.assetRef = wantRef;
     if (timeline_.loadedRef != timeline_.assetRef) { StopTimelinePreview(); TimelineLoad(); }
-    if (!timeline_.doc.is_object()) { ImGui::End(); return; }
+    if (!timeline_.doc.is_object()) { gui::End(); return; }
     if (e.Scripts().Ready() && timeline_.typesGen != e.Scripts().CodeGeneration()) {
         timeline_.typesGen = e.Scripts().CodeGeneration();
         timeline_.customTypes = e.Scripts().Call(Json::object({{"cmd", "timelineTypes"}}));
@@ -203,7 +176,7 @@ void EditorApp::DrawTimelineWindow() {
     bool editMode = e.State() == PlayState::Edit;
     bool changed = false;
 
-    // ---- toolbar (a UI Toolkit strip; below, the IMGUI version)
+    // ---- toolbar (a UI Toolkit strip)
     ToolkitWindow("Timeline Toolbar", [this](UITKForm& f) { BuildTimelineToolbarUI(f); }, nullptr, 30);
     if (timeline_.playing && timeline_.preview) {
         timeline_.time += io.DeltaTime;
@@ -213,16 +186,16 @@ void EditorApp::DrawTimelineWindow() {
 
     // ---- tracks and lanes: the track headers (a UI Toolkit panel) beside the lanes (a UI Toolkit canvas) ----
     const float bottomH = 176;
-    const ImVec2 areaAt = ImGui::GetCursorScreenPos(), areaAvail = ImGui::GetContentRegionAvail();
+    const Vec2 areaAt = gui::GetCursorScreenPos(), areaAvail = gui::GetContentRegionAvail();
     const float areaH = std::max(60.0f, areaAvail.y - bottomH);
     const float contentH = kRulerH + tracks.size() * kTrackH + 40;
     timeline_.scrollY = std::clamp(timeline_.scrollY, 0.0f, std::max(0.0f, contentH - areaH));
     ToolkitPanel("Timeline Tracks", [this](UITKForm& f) { BuildTimelineTracksUI(f); }, nullptr, areaH, kHeaderW);
-    ImGui::SetCursorScreenPos(ImVec2(areaAt.x + kHeaderW + 2, areaAt.y));
+    gui::SetCursorScreenPos(Vec2(areaAt.x + kHeaderW + 2, areaAt.y));
     static UITKCanvas* lanes = new UITKCanvas("Timeline Lanes");
-    lanes->Draw(renderer_, "##tl", ImVec2(std::max(50.0f, areaAvail.x - kHeaderW - 2), areaH), [&](UITKCanvas& dl) {
-        const ImVec2 o = dl.Origin(), o1 = dl.Max();
-        const ImVec2 m = dl.mouse;
+    lanes->Draw(renderer_, "##tl", Vec2(std::max(50.0f, areaAvail.x - kHeaderW - 2), areaH), [&](UITKCanvas& dl) {
+        const Vec2 o = dl.Origin(), o1 = dl.Max();
+        const Vec2 m = dl.mouse;
         float pps = timeline_.pixelsPerSecond;
         float laneX = o.x - timeline_.scrollX;
         auto timeToX = [&](double tt) { return laneX + (float)tt * pps; };
@@ -281,19 +254,19 @@ void EditorApp::DrawTimelineWindow() {
         }
 
         // ---- drawing
-        dl.AddRectFilled(o, o1, IM_COL32(28, 29, 32, 255));
-        dl.PushClipRect(ImVec2(o.x, o.y + kRulerH), o1);
+        dl.AddRectFilled(o, o1, gui::Rgba(28, 29, 32, 255));
+        dl.PushClipRect(Vec2(o.x, o.y + kRulerH), o1);
         for (size_t ti = 0; ti < tracks.size(); ++ti) {
             Json& tr = tracks[ti];
             float y = trackY(ti);
             if (y > o1.y) break;
             if (y + kTrackH < o.y + kRulerH) continue;
             std::string type = tr.value("type", std::string("Animation"));
-            ImU32 col = TrackColor(type, timeline_.customTypes);
+            gui::Col32 col = TrackColor(type, timeline_.customTypes);
             bool muted = tr.value("muted", false);
-            dl.AddRectFilled(ImVec2(o.x, y), ImVec2(o1.x, y + kTrackH - 2), muted ? IM_COL32(30, 30, 33, 255) : IM_COL32(34, 36, 41, 255));
+            dl.AddRectFilled(Vec2(o.x, y), Vec2(o1.x, y + kTrackH - 2), muted ? gui::Rgba(30, 30, 33, 255) : gui::Rgba(34, 36, 41, 255));
             if (timeline_.selTrack == (int)ti && timeline_.selClip < 0 && timeline_.selMarker < 0)
-                dl.AddRect(ImVec2(o.x, y), ImVec2(o1.x, y + kTrackH - 2), IM_COL32(90, 120, 180, 255));
+                dl.AddRect(Vec2(o.x, y), Vec2(o1.x, y + kTrackH - 2), gui::Rgba(90, 120, 180, 255));
             const Json& clips = tr["clips"];
             for (size_t ci = 0; clips.is_array() && ci < clips.size(); ++ci) {
                 const Json& c = clips[ci];
@@ -302,14 +275,14 @@ void EditorApp::DrawTimelineWindow() {
                 if (x1 < o.x || x0 > o1.x) continue;
                 bool sel = timeline_.selTrack == (int)ti && timeline_.selClip == (int)ci;
                 bool hot = hitTrack == (int)ti && hitClip == (int)ci;
-                ImU32 fill = sel ? IM_COL32(120, 160, 230, 255) : (col & 0x00FFFFFF) | (hot ? 0xE0000000 : 0xC0000000);
-                dl.AddRectFilled(ImVec2(x0, y + 3), ImVec2(x1, y + kTrackH - 5), fill, 4);
+                gui::Col32 fill = sel ? gui::Rgba(120, 160, 230, 255) : (col & 0x00FFFFFF) | (hot ? 0xE0000000 : 0xC0000000);
+                dl.AddRectFilled(Vec2(x0, y + 3), Vec2(x1, y + kTrackH - 5), fill, 4);
                 // Ease in / out ramps.
                 double ei = c.value("easeIn", 0.0), eo = c.value("easeOut", 0.0);
-                if (ei > 0) dl.AddTriangleFilled(ImVec2(x0, y + 3), ImVec2(timeToX(cs + ei), y + 3), ImVec2(x0, y + kTrackH - 5), IM_COL32(0, 0, 0, 70));
-                if (eo > 0) dl.AddTriangleFilled(ImVec2(x1, y + 3), ImVec2(timeToX(cs + cd - eo), y + 3), ImVec2(x1, y + kTrackH - 5), IM_COL32(0, 0, 0, 70));
-                dl.PushClipRect(ImVec2(std::max(x0, o.x), std::max(y, o.y + kRulerH)), ImVec2(std::min(x1, o1.x), std::min(y + kTrackH, o1.y)));
-                dl.AddText(ImVec2(x0 + 5, y + 9), IM_COL32(245, 245, 250, 255), c.value("name", std::string("Clip")));
+                if (ei > 0) dl.AddTriangleFilled(Vec2(x0, y + 3), Vec2(timeToX(cs + ei), y + 3), Vec2(x0, y + kTrackH - 5), gui::Rgba(0, 0, 0, 70));
+                if (eo > 0) dl.AddTriangleFilled(Vec2(x1, y + 3), Vec2(timeToX(cs + cd - eo), y + 3), Vec2(x1, y + kTrackH - 5), gui::Rgba(0, 0, 0, 70));
+                dl.PushClipRect(Vec2(std::max(x0, o.x), std::max(y, o.y + kRulerH)), Vec2(std::min(x1, o1.x), std::min(y + kTrackH, o1.y)));
+                dl.AddText(Vec2(x0 + 5, y + 9), gui::Rgba(245, 245, 250, 255), c.value("name", std::string("Clip")));
                 dl.PopClipRect();
             }
             const Json& markers = tr["markers"];
@@ -317,30 +290,30 @@ void EditorApp::DrawTimelineWindow() {
                 const Json& mk = markers[mi];
                 float x = timeToX(mk.value("time", 0.0)), cy = y + kTrackH * 0.5f;
                 bool sel = timeline_.selTrack == (int)ti && timeline_.selMarker == (int)mi;
-                dl.AddQuadFilled(ImVec2(x, cy - 8), ImVec2(x + 7, cy), ImVec2(x, cy + 8), ImVec2(x - 7, cy), sel ? IM_COL32(255, 220, 120, 255) : IM_COL32(230, 110, 110, 255));
-                dl.AddText(ImVec2(x + 9, cy - 7), IM_COL32(220, 220, 225, 255), mk.value("name", std::string()));
+                dl.AddQuadFilled(Vec2(x, cy - 8), Vec2(x + 7, cy), Vec2(x, cy + 8), Vec2(x - 7, cy), sel ? gui::Rgba(255, 220, 120, 255) : gui::Rgba(230, 110, 110, 255));
+                dl.AddText(Vec2(x + 9, cy - 7), gui::Rgba(220, 220, 225, 255), mk.value("name", std::string()));
             }
         }
         dl.PopClipRect();
         // Ruler.
-        dl.AddRectFilled(o, ImVec2(o1.x, o.y + kRulerH), IM_COL32(40, 42, 48, 255));
+        dl.AddRectFilled(o, Vec2(o1.x, o.y + kRulerH), gui::Rgba(40, 42, 48, 255));
         double step = pps > 200 ? 0.1 : pps > 80 ? 0.5 : 1.0;
         for (double tt = std::floor(timeline_.scrollX / pps / step) * step; timeToX(tt) < o1.x; tt += step) {
             float x = timeToX(tt);
             bool major = std::fabs(std::fmod(tt + 1e-6, 1.0)) < 1e-3;
-            dl.AddLine(ImVec2(x, o.y + (major ? 6 : 14)), ImVec2(x, o.y + kRulerH), IM_COL32(120, 120, 130, 255));
+            dl.AddLine(Vec2(x, o.y + (major ? 6 : 14)), Vec2(x, o.y + kRulerH), gui::Rgba(120, 120, 130, 255));
             if (major) {
                 char b[16];
                 std::snprintf(b, sizeof(b), "%gs", std::round(tt));
-                dl.AddText(ImVec2(x + 3, o.y + 2), IM_COL32(170, 170, 180, 255), b);
+                dl.AddText(Vec2(x + 3, o.y + 2), gui::Rgba(170, 170, 180, 255), b);
             }
         }
         // Timeline end and playhead.
         float ex = timeToX(TimelineDuration());
-        dl.AddLine(ImVec2(ex, o.y + kRulerH), ImVec2(ex, o1.y), IM_COL32(220, 160, 60, 90));
+        dl.AddLine(Vec2(ex, o.y + kRulerH), Vec2(ex, o1.y), gui::Rgba(220, 160, 60, 90));
         float px = timeToX(timeline_.time);
-        dl.AddLine(ImVec2(px, o.y), ImVec2(px, o1.y), IM_COL32(255, 80, 80, 255), 1.5f);
-        dl.AddTriangleFilled(ImVec2(px - 6, o.y), ImVec2(px + 6, o.y), ImVec2(px, o.y + 8), IM_COL32(255, 80, 80, 255));
+        dl.AddLine(Vec2(px, o.y), Vec2(px, o1.y), gui::Rgba(255, 80, 80, 255), 1.5f);
+        dl.AddTriangleFilled(Vec2(px - 6, o.y), Vec2(px + 6, o.y), Vec2(px, o.y + 8), gui::Rgba(255, 80, 80, 255));
 
         // ---- interaction
         if (hitPart == 2 || hitPart == 3 || timeline_.dragKind == TimelineState::DragTrimL || timeline_.dragKind == TimelineState::DragTrimR)
@@ -460,21 +433,21 @@ void EditorApp::DrawTimelineWindow() {
         }
         if (timeline_.dragging && !dl.Down(0)) { timeline_.dragging = false; changed = true; }
     });
-    ImGui::SetCursorScreenPos(ImVec2(areaAt.x, areaAt.y + areaH + ImGui::GetStyle().ItemSpacing.y));
+    gui::SetCursorScreenPos(Vec2(areaAt.x, areaAt.y + areaH + 6.0f));
 
     // ---- inspector for the selected clip / marker ----
     bool edited = false;
     {
-        ImVec2 avail = ImGui::GetContentRegionAvail();
+        Vec2 avail = gui::GetContentRegionAvail();
         ToolkitWindow("Timeline Inspector", [this](UITKForm& f) { BuildTimelineInspectorUI(f); }, nullptr, avail.y, avail.x);
     }
     if (timelineChanged_) { changed = true; timelineChanged_ = false; }
     if (timelineEdited_) { edited = true; timelineEdited_ = false; }
     if (edited) { timeline_.dirtyDoc = true; timeline_.editPending = true; }
-    if (timeline_.editPending && !ImGui::IsMouseDown(0) && !io.WantTextInput) { timeline_.editPending = false; changed = true; }
+    if (timeline_.editPending && !gui::IsMouseDown(0) && !io.WantTextInput) { timeline_.editPending = false; changed = true; }
     if (changed) TimelineSave();
     else if (edited && timeline_.preview) TimelinePreviewAt(timeline_.time, true);
-    ImGui::End();
+    gui::End();
     if (!showTimeline_) StopTimelinePreview();
 }
 

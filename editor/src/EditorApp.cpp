@@ -1,13 +1,11 @@
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 
 #include <windows.h>
 #include <shellapi.h>
 
-#include <imgui_impl_dx11.h>
-#include <imgui_impl_win32.h>
-#include <imgui_internal.h>
 
 #include "EditorUtil.h"
 #include "ScriptIde.h"
@@ -16,7 +14,6 @@
 #include "prism/Profiler.h"
 #include "prism/SceneSerializer.h"
 
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace prism::editor {
 
@@ -66,7 +63,7 @@ const Json* UndoStack::Redo() {
 // ------------------------------ lifecycle ----------------------------------
 void EditorApp::SetStatus(const std::string& s) {
     status_ = s;
-    statusUntil_ = ImGui::GetTime() + 5.0;
+    statusUntil_ = gui::GetTime() + 5.0;
 }
 
 GameObject* EditorApp::SelectedObject() {
@@ -154,7 +151,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     RegisterCommands();
     LoadShortcutProfile(prefs_.shortcutProfile);
     currentLayout_ = prefs_.layout;
-    InitImGui();
+    InitGui();
     LoadRecent();
 
     if (!projectArg.empty()) {
@@ -171,7 +168,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     if (hasProject_) SaveDockTree();
     if (hasProject_) Engine::Get().Shutdown();
     projectLock_.Release();
-    ShutdownImGui();
+    ShutdownGui();
     renderer_.Shutdown();
     window_.Destroy();
     CoUninitialize();
@@ -182,101 +179,22 @@ bool EditorApp::InitGraphics() {
     if (!window_.Create("Prism Editor", 1600, 900)) return false;
     if (!renderer_.Init(window_.Handle(), window_.Width(), window_.Height())) return false;
     window_.SetMessageHook([](void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
-        LRESULT r = ImGui_ImplWin32_WndProcHandler((HWND)hwnd, msg, wp, lp);
-        if (r) { result = r; return true; }
-        return false;
+        return gui::ProcessMessage(hwnd, msg, wp, lp, result);
     });
     return true;
 }
 
 // theme: 0 dark, 1 light.
 void ApplyStyle(int theme) {
-    ImGuiStyle& s = ImGui::GetStyle();
-    ImGui::StyleColorsDark(&s);
-    s.WindowRounding = 3;
-    s.FrameRounding = 3;
-    s.GrabRounding = 3;
-    s.TabRounding = 3;
-    s.PopupRounding = 3;
-    s.ScrollbarRounding = 3;
-    s.WindowBorderSize = 1;
-    s.FrameBorderSize = 0;
-    s.WindowPadding = {8, 8};
-    s.FramePadding = {6, 4};
-    s.ItemSpacing = {6, 5};
-    s.IndentSpacing = 16;
-    s.DockingSeparatorSize = 2;
-    if (theme == 1) {
-        ImGui::StyleColorsLight(&s);
-        ImVec4* l = s.Colors;
-        l[ImGuiCol_WindowBg] = {0.93f, 0.93f, 0.94f, 1};
-        l[ImGuiCol_ChildBg] = {0.89f, 0.89f, 0.90f, 1};
-        l[ImGuiCol_TitleBg] = l[ImGuiCol_TitleBgActive] = {0.82f, 0.82f, 0.84f, 1};
-        l[ImGuiCol_TabSelected] = {0.70f, 0.80f, 0.95f, 1};
-        l[ImGuiCol_Header] = {0.62f, 0.75f, 0.95f, 0.65f};
-        l[ImGuiCol_DockingPreview] = {0.30f, 0.50f, 0.90f, 0.5f};
-        return;
-    }
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg] = {0.14f, 0.14f, 0.15f, 1};
-    c[ImGuiCol_ChildBg] = {0.12f, 0.12f, 0.13f, 1};
-    c[ImGuiCol_PopupBg] = {0.15f, 0.15f, 0.16f, 0.98f};
-    c[ImGuiCol_TitleBg] = {0.10f, 0.10f, 0.11f, 1};
-    c[ImGuiCol_TitleBgActive] = {0.10f, 0.10f, 0.11f, 1};
-    c[ImGuiCol_Tab] = {0.17f, 0.17f, 0.19f, 1};
-    c[ImGuiCol_TabHovered] = {0.30f, 0.45f, 0.70f, 1};
-    c[ImGuiCol_TabSelected] = {0.22f, 0.32f, 0.50f, 1};
-    c[ImGuiCol_TabDimmed] = {0.13f, 0.13f, 0.14f, 1};
-    c[ImGuiCol_TabDimmedSelected] = {0.18f, 0.21f, 0.28f, 1};
-    c[ImGuiCol_Header] = {0.22f, 0.32f, 0.50f, 0.65f};
-    c[ImGuiCol_HeaderHovered] = {0.28f, 0.42f, 0.66f, 0.80f};
-    c[ImGuiCol_HeaderActive] = {0.30f, 0.46f, 0.72f, 1.0f};
-    c[ImGuiCol_FrameBg] = {0.20f, 0.20f, 0.22f, 1};
-    c[ImGuiCol_FrameBgHovered] = {0.26f, 0.26f, 0.29f, 1};
-    c[ImGuiCol_FrameBgActive] = {0.30f, 0.30f, 0.34f, 1};
-    c[ImGuiCol_Button] = {0.24f, 0.25f, 0.28f, 1};
-    c[ImGuiCol_ButtonHovered] = {0.32f, 0.38f, 0.50f, 1};
-    c[ImGuiCol_ButtonActive] = {0.28f, 0.44f, 0.72f, 1};
-    c[ImGuiCol_CheckMark] = {0.45f, 0.70f, 1.0f, 1};
-    c[ImGuiCol_SliderGrab] = {0.40f, 0.60f, 0.95f, 1};
-    c[ImGuiCol_DockingPreview] = {0.30f, 0.50f, 0.90f, 0.5f};
+    (void)theme;   // the editor's panels use the dark UI Toolkit theme
 }
 
-void EditorApp::InitImGui() {
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
-    io.ConfigWindowsMoveFromTitleBarOnly = true;
-
-    iniPath_ = UserDataDir() / "editor_layout.ini";
-    iniPathUtf8_ = Narrow(iniPath_.wstring());
-    io.IniFilename = ephemeral_ ? nullptr : iniPathUtf8_.c_str();
-
-    // UI font with Cyrillic support (falls back to the built-in font).
-    const char* fonts[] = {"C:\\Windows\\Fonts\\segoeui.ttf", "C:\\Windows\\Fonts\\arial.ttf"};
-    bool loaded = false;
-    for (const char* f : fonts) {
-        if (fs::exists(f)) {
-            io.Fonts->AddFontFromFileTTF(f, 17.0f, nullptr, io.Fonts->GetGlyphRangesCyrillic());
-            loaded = true;
-            break;
-        }
-    }
-    if (!loaded) io.Fonts->AddFontDefault();
-
-    ApplyStyle(prefs_.theme);
-    ImGui_ImplWin32_Init(window_.Handle());
-    ImGui_ImplDX11_Init(renderer_.Device(), renderer_.Context());
-    imguiReady_ = true;
+void EditorApp::InitGui() {
+    guiReady_ = true;   // the window layer (Gui.h) needs no setup
 }
 
-void EditorApp::ShutdownImGui() {
-    if (!imguiReady_) return;
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
-    imguiReady_ = false;
+void EditorApp::ShutdownGui() {
+    guiReady_ = false;
 }
 
 bool EditorApp::OpenProject(const fs::path& root) {
@@ -454,7 +372,7 @@ void EditorApp::MainLoop() {
 
         if (hasProject_) {
             // Script hot reload (edit mode only).
-            double t = ImGui::GetTime();
+            double t = gui::GetTime();
             if (engine.State() == PlayState::Edit && prefs_.autoRefresh && t - lastScriptPoll > 0.5) {
                 lastScriptPoll = t;
                 AssetDatabase::Get().Refresh();
@@ -494,7 +412,7 @@ void EditorApp::MainLoop() {
                 // Cursor requests of the running game apply only while the Game view has focus.
                 bool active = engine.inputEnabled;
                 int wantVisible = active ? engine.cursorVisible : 1, wantLock = active ? engine.cursorLock : 0;
-                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && wantLock != 0) { engine.cursorLock = 0; engine.cursorVisible = 1; wantLock = 0; wantVisible = 1; }
+                if (gui::IsKeyPressed(gui::KeyEscape, false) && wantLock != 0) { engine.cursorLock = 0; engine.cursorVisible = 1; wantLock = 0; wantVisible = 1; }
                 if (wantVisible != appliedCursorVisible_ || wantLock != appliedCursorLock_) {
                     Input::SetCursorState(window_.Handle(), wantVisible != 0, wantLock);
                     appliedCursorVisible_ = wantVisible;
@@ -512,19 +430,13 @@ void EditorApp::MainLoop() {
             }
         }
 
-        ImGui_ImplDX11_NewFrame();
         if (automation_) {
             // Deterministic frame: scripted input only, fixed time step.
-            ImGuiIO& io = ImGui::GetIO();
-            io.DisplaySize = ImVec2((float)window_.Width(), (float)window_.Height());
-            io.DeltaTime = 1.0f / 60.0f;
             deltaTime_ = 1.0f / 60.0f;
             RunAutomation(frameCounter_);
-        } else {
-            ImGui_ImplWin32_NewFrame();
         }
-        ApplyPendingLayout();   // a layout switch requested last frame
-        ImGui::NewFrame();
+        gui::NewFrame(deltaTime_, Vec2((float)window_.Width(), (float)window_.Height()));
+        gui::SetWorkInsets(hasProject_ ? kMenuBarHeight : 0.0f, hasProject_ ? kStatusBarHeight : 0.0f);
 
         if (hasProject_) {
             UpdateBackgroundTasks();
@@ -577,12 +489,11 @@ void EditorApp::MainLoop() {
             if (showImportPackage_) DrawImportPackage();
             if (showTasks_) DrawBackgroundTasks();
             DrawSearch();
-            if (showDemo_) ImGui::ShowDemoWindow(&showDemo_);
             DrawDialogs();
             UpdateScriptWindows();
             {
                 Dock().EndFrame();
-                if (Dock().dirty && !ImGui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
+                if (Dock().dirty && !gui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
             }
             DrawMenuPopups();
             UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
@@ -593,7 +504,6 @@ void EditorApp::MainLoop() {
             DrawStartScreen();
         }
 
-        ImGui::Render();
         if (hasProject_) {
             PRISM_PROFILE("Render.Views");
             RenderViews();
@@ -601,7 +511,7 @@ void EditorApp::MainLoop() {
 
         const float clear[4] = {0.07f, 0.07f, 0.08f, 1.0f};
         renderer_.BeginBackbuffer(clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        gui::Render(renderer_);
 
         ++frameCounter_;
         bool finalFrame = autoFrames_ > 0 && frameCounter_ >= autoFrames_;
@@ -688,36 +598,39 @@ void EditorApp::LoadAutomation(const fs::path& file) {
         if (s.contains("quit")) add(frame, "quit");
     }
     automation_ = true;
-    ImGui::GetIO().AddFocusEvent(true);
+    gui::AddFocusEvent(true);
 }
 
 void EditorApp::RunAutomation(int frame) {
-    ImGuiIO& io = ImGui::GetIO();
-    static const std::unordered_map<std::string, ImGuiKey> keys = {
-        {"Delete", ImGuiKey_Delete}, {"F2", ImGuiKey_F2}, {"F", ImGuiKey_F}, {"W", ImGuiKey_W}, {"E", ImGuiKey_E},
-        {"R", ImGuiKey_R}, {"Q", ImGuiKey_Q}, {"Enter", ImGuiKey_Enter}, {"Escape", ImGuiKey_Escape}};
+    gui::IO& io = gui::GetIO();
+    static const std::unordered_map<std::string, int> keys = {
+        {"Delete", gui::KeyDelete}, {"F2", gui::Function(2)}, {"F", gui::Letter('F')}, {"W", gui::Letter('W')}, {"E", gui::Letter('E')},
+        {"R", gui::Letter('R')}, {"Q", gui::Letter('Q')}, {"Enter", gui::KeyEnter}, {"Escape", gui::KeyEscape}};
     for (auto& s : autoSteps_) {
         if (s.frame != frame) continue;
-        if (s.op == "mouse") io.AddMousePosEvent(s.arg[0].get<float>(), s.arg[1].get<float>());
-        else if (s.op == "down") io.AddMouseButtonEvent(s.arg.get<int>(), true);
-        else if (s.op == "up") io.AddMouseButtonEvent(s.arg.get<int>(), false);
-        else if (s.op == "wheel") io.AddMouseWheelEvent(0, s.arg.get<float>());
-        else if (s.op == "type") io.AddInputCharactersUTF8(s.arg.get<std::string>().c_str());
+        if (s.op == "mouse") gui::AddMousePosEvent(s.arg[0].get<float>(), s.arg[1].get<float>());
+        else if (s.op == "down") gui::AddMouseButtonEvent(s.arg.get<int>(), true);
+        else if (s.op == "up") gui::AddMouseButtonEvent(s.arg.get<int>(), false);
+        else if (s.op == "wheel") gui::AddMouseWheelEvent(0, s.arg.get<float>());
+        else if (s.op == "type") {
+            std::wstring w = Widen(s.arg.get<std::string>());
+            for (wchar_t ch : w) gui::AddInputCharacter((uint32_t)ch);
+        }
         else if (s.op == "keydown" || s.op == "keyup") {
             bool down = s.op == "keydown";
             auto it = keys.find(s.arg.get<std::string>());
-            if (it != keys.end()) io.AddKeyEvent(it->second, down);
+            if (it != keys.end()) gui::AddKeyEvent(it->second, down);
             else if (KeyCombo k = KeyCombo::Parse(s.arg.get<std::string>()); !k.Empty()) {
                 if (down) {
-                    if (k.ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, true);
-                    if (k.shift) io.AddKeyEvent(ImGuiMod_Shift, true);
-                    if (k.alt) io.AddKeyEvent(ImGuiMod_Alt, true);
-                    io.AddKeyEvent((ImGuiKey)k.key, true);
+                    if (k.ctrl) gui::AddKeyEvent(0x11, true);    // VK_CONTROL
+                    if (k.shift) gui::AddKeyEvent(0x10, true);   // VK_SHIFT
+                    if (k.alt) gui::AddKeyEvent(0x12, true);     // VK_MENU
+                    gui::AddKeyEvent(k.key, true);
                 } else {
-                    io.AddKeyEvent((ImGuiKey)k.key, false);
-                    io.AddKeyEvent(ImGuiMod_Ctrl, false);
-                    io.AddKeyEvent(ImGuiMod_Shift, false);
-                    io.AddKeyEvent(ImGuiMod_Alt, false);
+                    gui::AddKeyEvent(k.key, false);
+                    gui::AddKeyEvent(0x11, false);
+                    gui::AddKeyEvent(0x10, false);
+                    gui::AddKeyEvent(0x12, false);
                 }
             }
         } else if (s.op == "select") {
@@ -927,7 +840,7 @@ void EditorApp::RunAutomation(int frame) {
                 Log::Info("[dump] selected={} extra={} hidden={} dirty={} objects={}", selected_, extraSelection_.size(), sceneHidden_.size(),
                           Engine::Get().SceneDirty(), sc.Objects().size());
                 Log::Info("[dump] gizmo hoverKind={} hoverAxis={} mouse=({:.0f},{:.0f}) img=({:.0f},{:.0f})", gizmo_.hoverKind, gizmo_.hoverAxis,
-                          ImGui::GetIO().MousePos.x, ImGui::GetIO().MousePos.y, sceneImageMin_.x, sceneImageMin_.y);
+                          gui::GetIO().MousePos.x, gui::GetIO().MousePos.y, sceneImageMin_.x, sceneImageMin_.y);
             }
         } else if (s.op == "screenshot") {
             pendingShot_ = fs::path(Widen(s.arg.get<std::string>()));
@@ -953,7 +866,7 @@ void EditorApp::CommitUndoIfNeeded() {
         pendingCommit_ = true;
         changedThisFrame_ = false;
     }
-    if (pendingCommit_ && e.State() == PlayState::Edit && !ImGui::IsMouseDown(0) && !ImGui::IsAnyItemActive()) {
+    if (pendingCommit_ && e.State() == PlayState::Edit && !gui::IsMouseDown(0) && !gui::IsAnyItemActive()) {
         undo_.Commit(SceneSerializer::Save(e.GetScene()), changeLabel_);
         pendingCommit_ = false;
         if (stage_.active && stage_.autoSave && e.SceneDirty()) SavePrefabStage();
@@ -1301,92 +1214,29 @@ void EditorApp::ExitPlay() {
     pendingCommit_ = false;
 }
 
-// -------------------------------- layout ------------------------------------
-void EditorApp::BuildDefaultLayout(unsigned dockId) {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::DockBuilderRemoveNode(dockId);
-    ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
-    ImGui::DockBuilderSetNodeSize(dockId, ImVec2(vp->WorkSize.x, vp->WorkSize.y - 40.0f));
-
-    ImGuiID center = dockId, left, right, bottom;
-    left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.17f, nullptr, &center);
-    right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.22f, nullptr, &center);
-    bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.30f, nullptr, &center);
-
-    ImGui::DockBuilderDockWindow("Hierarchy", left);
-    ImGui::DockBuilderDockWindow("Inspector", right);
-    ImGui::DockBuilderDockWindow("Project", bottom);
-    ImGui::DockBuilderDockWindow("Console", bottom);
-    ImGui::DockBuilderDockWindow("Animation", bottom);
-    ImGui::DockBuilderDockWindow("Animator", bottom);
-    ImGui::DockBuilderDockWindow("Scene", center);
-    ImGui::DockBuilderDockWindow("Game", center);
-    ImGui::DockBuilderFinish(dockId);
-}
 
 void EditorApp::FocusWindow(const std::string& name) {
     Dock().Focus(name);
 }
 
 void EditorApp::BeginDockspace() {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    // The dock host starts below the toolbar; otherwise it sits on top of the toolbar and swallows its clicks.
+    const gui::Viewport* vp = gui::GetMainViewport();
+    // The dock area starts below the toolbar.
     const float toolbarH = 40.0f;
-    {
-        EnsureDockTree();
-        Dock().BeginFrame(renderer_, ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH), ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
-        return;
-    }
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
-    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
-    ImGui::SetNextWindowViewport(vp->ID);
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
-                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus |
-                             ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBackground;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::Begin("##DockHost", nullptr, flags);
-    ImGui::PopStyleVar(3);
-
-    ImGuiID id = ImGui::GetID("PrismDockSpace");
-    bool needLayout = resetLayout_ || ImGui::DockBuilderGetNode(id) == nullptr;
-    if (needLayout) {
-        resetLayout_ = false;
-        BuildLayout(id);
-    }
-    ImGui::DockSpace(id, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
-    ImGui::End();
+    EnsureDockTree();
+    Dock().BeginFrame(renderer_, Vec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH), Vec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
 }
 
 // --------------------------------- menu --------------------------------------
 void EditorApp::DrawMenuBar() {
-    Engine& e = Engine::Get();
-    bool editing = e.State() == PlayState::Edit;
-    ImGuiIO& io = ImGui::GetIO();
-
-    (void)io;
     DispatchShortcuts();   // Edit > Shortcuts... (profiles, contexts, conflicts)
-
-    if (!ImGui::BeginMainMenuBar()) return;
-    {
-        // A UI Toolkit menu bar inside ImGui's main menu bar window (which keeps the space reserved).
-        ImGuiWindow* bar = ImGui::GetCurrentWindow();
-        ImGui::SetCursorScreenPos(bar->Pos);
-        menuBarOrigin_ = bar->Pos;
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-        ToolkitWindow("Menu Bar", [this](UITKForm& f) { BuildMenuBarUI(f); }, nullptr, bar->Size.y, bar->Size.x);
-        ImGui::PopStyleVar();
-        ImGui::EndMainMenuBar();
-        return;
-    }
-    BuildMainMenus();
-    // Right-aligned scene name.
-    std::string right = e.GetScene().name + (e.SceneDirty() ? "*" : "");
-    float w = ImGui::CalcTextSize(right.c_str()).x;
-    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - w - 16);
-    ImGui::TextDisabled("%s", right.c_str());
-    ImGui::EndMainMenuBar();
+    const gui::Viewport* vp = gui::GetMainViewport();
+    gui::SetNextWindowPos(vp->Pos);
+    gui::SetNextWindowSize(Vec2(vp->Size.x, kMenuBarHeight));
+    gui::Begin("##MainMenuBar", gui::WindowNoBringToFrontOnFocus);
+    menuBarOrigin_ = vp->Pos;
+    ToolkitWindow("Menu Bar", [this](UITKForm& f) { BuildMenuBarUI(f); }, nullptr, kMenuBarHeight, vp->Size.x);
+    gui::End();
 }
 
 // The main menus (File, Edit, GameObject, Assets, Window, script menus, Help) in menu-adapter calls.
@@ -1568,7 +1418,6 @@ void EditorApp::BuildMainMenus() {
         menu::MenuItem("Test Runner", nullptr, &showTestRunner_);
         menu::MenuItem("Lighting", nullptr, &showLighting_);
         menu::Separator();
-        menu::MenuItem("ImGui Demo", nullptr, &showDemo_);
         DrawScriptMenuItems("Window/");
         DrawScriptWindowMenu();
         menu::EndMenu();
@@ -1583,21 +1432,12 @@ void EditorApp::BuildMainMenus() {
 
 // -------------------------------- toolbar ------------------------------------
 void EditorApp::DrawToolbar() {
-    Engine& e = Engine::Get();
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float h = 40.0f;
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, h));
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoDocking |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBringToFrontOnFocus;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 6));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.11f, 0.11f, 0.12f, 1));
-    ImGui::Begin("##Toolbar", nullptr, flags);
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    const gui::Viewport* vp = gui::GetMainViewport();
+    gui::SetNextWindowPos(vp->WorkPos);
+    gui::SetNextWindowSize(Vec2(vp->WorkSize.x, 40.0f));
+    gui::Begin("##Toolbar", gui::WindowNoBringToFrontOnFocus);
     ToolkitWindow("Toolbar", [this](UITKForm& f) { BuildToolbarUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 void EditorApp::EnterSafeMode() {
@@ -1615,28 +1455,12 @@ void EditorApp::ExitSafeMode(const char* why) {
 }
 
 void EditorApp::DrawSafeModeBar() {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y));
-    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, 40));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.45f, 0.16f, 0.14f, 1));
-    ImGui::Begin("##safemode", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                                            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBringToFrontOnFocus);
-    if (ToolkitWindow("Safe Mode", [this](UITKForm& f) { BuildSafeModeUI(f); })) { ImGui::End(); ImGui::PopStyleColor(); return; }
-    ImGui::SetCursorPos(ImVec2(12, 10));
-    ImGui::TextUnformatted("SAFE MODE");
-    ImGui::SameLine();
-    Engine& e = Engine::Get();
-    ImGui::TextDisabled("Fix the script compilation errors (see Console). Project code does not run.");
-    ImGui::SameLine(ImGui::GetWindowWidth() - 400);
-    if (ImGui::Button("Open C# Project")) OpenCSharpProject();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(e.ScriptRebuildRunning());
-    if (ImGui::Button(e.ScriptRebuildRunning() ? "Compiling..." : "Recompile")) e.BeginRebuildScriptsAsync();
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Exit Safe Mode")) ExitSafeMode("closed by the user");
-    ImGui::End();
-    ImGui::PopStyleColor();
+    const gui::Viewport* vp = gui::GetMainViewport();
+    gui::SetNextWindowPos(vp->WorkPos);
+    gui::SetNextWindowSize(Vec2(vp->WorkSize.x, 40.0f));
+    gui::Begin("##safemode", gui::WindowNoBringToFrontOnFocus);
+    ToolkitWindow("Safe Mode", [this](UITKForm& f) { BuildSafeModeUI(f); });
+    gui::End();
 }
 
 void EditorApp::BuildAndRun() {
@@ -1684,214 +1508,18 @@ void EditorApp::BuildFromDialog() {
 
 void EditorApp::DrawDialogs() {
     Engine& e = Engine::Get();
-    if (dialog_ != Dialog::None) { DrawDialogsUITK(); return; }
-    if (dialog_ != Dialog::None) {
-        const char* name = "##Dialog";
-        switch (dialog_) {
-            case Dialog::UnsavedChanges: name = "Unsaved Changes##dlg"; break;
-            case Dialog::DeleteAsset: name = "Delete Asset##dlg"; break;
-            case Dialog::NewProject: name = "New Project##dlg"; break;
-            case Dialog::BuildResult: name = "Build Player##dlg"; break;
-            case Dialog::Rename: name = "Rename##dlg"; break;
-            case Dialog::SaveLayout: name = "Save Layout##dlg"; break;
-            case Dialog::SafeMode: name = "Script Compilation Errors##dlg"; break;
-            case Dialog::PrefabUnsaved: name = "Unsaved Prefab##dlg"; break;
-            default: break;
-        }
-        ImGui::OpenPopup(name);
-        ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-        ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-        if (ImGui::BeginPopupModal(name, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            switch (dialog_) {
-                case Dialog::UnsavedChanges: {
-                    ImGui::Text("The scene has unsaved changes. Save them?");
-                    ImGui::Spacing();
-                    auto proceed = [&]() {
-                        ProceedAfterUnsaved();
-                        ImGui::CloseCurrentPopup();
-                    };
-                    if (ImGui::Button("Save", ImVec2(110, 0))) {
-                        SaveCurrentScene(false);
-                        if (!e.SceneDirty()) proceed();
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Don't Save", ImVec2(110, 0))) { e.ClearSceneDirty(); proceed(); }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(110, 0))) {
-                        pendingOpenScene_.clear();
-                        pendingExit_ = false;
-                        dialog_ = Dialog::None;
-                        ImGui::CloseCurrentPopup();
-                    }
-                    break;
-                }
-                case Dialog::PrefabUnsaved: {
-                    ImGui::Text("The prefab '%s' has unsaved changes.", stage_.path.c_str());
-                    ImGui::Spacing();
-                    if (ImGui::Button("Save", ImVec2(110, 0))) { SavePrefabStage(); dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); ClosePrefabStage(true); }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Discard", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); ClosePrefabStage(true); }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    break;
-                }
-                case Dialog::SafeMode: {
-                    ImGui::TextUnformatted("This project's scripts have compilation errors.");
-                    ImGui::TextUnformatted("Safe Mode opens only the Console, Project and Inspector and runs no project code,\n"
-                                           "so you can fix the errors. It ends by itself once the scripts compile.");
-                    ImGui::Spacing();
-                    if (ImGui::Button("Enter Safe Mode", ImVec2(140, 0))) { EnterSafeMode(); dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Ignore", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Quit", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); window_.RequestClose(); }
-                    break;
-                }
-                case Dialog::SaveLayout: {
-                    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-                    bool enter = ImGui::InputText("Name", nameBuf_, sizeof(nameBuf_), ImGuiInputTextFlags_EnterReturnsTrue);
-                    auto users = UserLayouts();
-                    if (std::find(users.begin(), users.end(), std::string(nameBuf_)) != users.end())
-                        ImGui::TextColored(ImVec4(1, 0.8f, 0.35f, 1), "A layout with this name is replaced.");
-                    ImGui::Spacing();
-                    ImGui::BeginDisabled(!nameBuf_[0]);
-                    if (ImGui::Button("Save", ImVec2(110, 0)) || (enter && nameBuf_[0])) {
-                        SaveLayout(nameBuf_);
-                        dialog_ = Dialog::None;
-                        ImGui::CloseCurrentPopup();
-                    }
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    break;
-                }
-                case Dialog::DeleteAsset: {
-                    ImGui::Text("Delete '%s'?\nIt is moved to the Recycle Bin.", dialogText_.c_str());
-                    ImGui::Spacing();
-                    if (ImGui::Button("Delete", ImVec2(110, 0))) {
-                        DeleteDialogAsset();
-                        ImGui::CloseCurrentPopup();
-                    }
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    break;
-                }
-                case Dialog::NewProject: {
-                    ImGui::InputText("Name", nameBuf_, sizeof(nameBuf_));
-                    ImGui::InputText("Location", pathBuf_, sizeof(pathBuf_));
-                    ImGui::SameLine();
-                    if (ImGui::Button("...")) {
-                        if (auto p = PickFolder(window_.Handle(), L"Select the parent folder")) {
-                            std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", Narrow(p->wstring()).c_str());
-                        }
-                    }
-                    ImGui::Spacing();
-                    fs::path target = fs::path(Widen(pathBuf_)) / Widen(nameBuf_);
-                    ImGui::TextDisabled("%s", Narrow(target.wstring()).c_str());
-                    bool valid = nameBuf_[0] && pathBuf_[0] && !fs::exists(target);
-                    ImGui::BeginDisabled(!valid);
-                    if (ImGui::Button("Create", ImVec2(110, 0))) {
-                        if (CreateProjectOnDisk(target, nameBuf_)) {
-                            dialog_ = Dialog::None;
-                            ImGui::CloseCurrentPopup();
-                            RelaunchWithProject(target);
-                        } else {
-                            SetStatus("Failed to create project");
-                        }
-                    }
-                    ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    break;
-                }
-                case Dialog::BuildResult: {
-                    if (dialogText_.empty()) {
-                        ImGui::InputText("Output folder", pathBuf_, sizeof(pathBuf_));
-                        ImGui::SameLine();
-                        if (ImGui::Button("...")) {
-                            if (auto p = PickFolder(window_.Handle(), L"Select the output folder"))
-                                std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", Narrow(p->wstring()).c_str());
-                        }
-                        ImGui::TextDisabled("The folder is replaced. Scripts are compiled into the player assembly.");
-                        ImGui::Spacing();
-                        if (ImGui::Button("Build", ImVec2(110, 0))) BuildFromDialog();
-                        ImGui::SameLine();
-                        if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
-                    } else {
-                        ImGui::TextUnformatted(dialogText_.c_str());
-                        ImGui::Spacing();
-                        if (ImGui::Button("Run", ImVec2(110, 0)) && !lastBuildExe_.empty()) OpenWithShell(lastBuildExe_);
-                        ImGui::SameLine();
-                        if (ImGui::Button("Open Folder", ImVec2(110, 0))) OpenWithShell(fs::path(Widen(pathBuf_)));
-                        ImGui::SameLine();
-                        if (ImGui::Button("Close", ImVec2(110, 0))) { dialog_ = Dialog::None; dialogText_.clear(); ImGui::CloseCurrentPopup(); }
-                    }
-                    break;
-                }
-                default: break;
-            }
-            ImGui::EndPopup();
-        }
-    }
+    if (dialog_ != Dialog::None) DrawDialogsUITK();
 }
 
 // ------------------------------ start screen ---------------------------------
 void EditorApp::DrawStartScreen() {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
-    ImGui::Begin("##Start", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    if (ToolkitWindow("Start", [this](UITKForm& f) { BuildStartUI(f); })) {
-        ImGui::End();
-        DrawDialogs();   // "New Project"
-        return;
-    }
-    float w = std::min(640.0f, vp->WorkSize.x - 40);
-    ImGui::SetCursorPosX((vp->WorkSize.x - w) * 0.5f);
-    ImGui::SetCursorPosY(60);
-    ImGui::BeginGroup();
-    ImGui::PushFont(nullptr, 34.0f);
-    ImGui::TextUnformatted("Prism Editor");
-    ImGui::PopFont();
-    ImGui::TextDisabled("C++20 engine core  •  .NET 10 / C# 14 scripting on CoreCLR");
-    ImGui::Spacing();
-    ImGui::Spacing();
-
-    if (ImGui::Button("New Project", ImVec2(150, 34))) {
-        dialog_ = Dialog::NewProject;
-        std::snprintf(nameBuf_, sizeof(nameBuf_), "My Project");
-        std::snprintf(pathBuf_, sizeof(pathBuf_), "%s", Narrow(DefaultProjectsDir().wstring()).c_str());
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Open Project...", ImVec2(150, 34))) {
-        if (auto p = PickFolder(window_.Handle(), L"Open Prism project folder")) {
-            if (IsProjectDirectory(*p)) RelaunchWithProject(*p);
-            else SetStatus("Not a Prism project");
-        }
-    }
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Text("Recent projects");
-    ImGui::BeginChild("recent", ImVec2(w, 280), true);
-    if (recentProjects_.empty()) ImGui::TextDisabled("No recent projects yet.");
-    for (auto& p : recentProjects_) {
-        std::string name = Narrow(p.filename().wstring());
-        std::string full = Narrow(p.wstring());
-        ImGui::PushID(full.c_str());
-        if (ImGui::Selectable(name.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, 38))) {
-            if (ImGui::IsMouseDoubleClicked(0)) RelaunchWithProject(p);
-        }
-        ImVec2 mn = ImGui::GetItemRectMin();
-        ImGui::GetWindowDrawList()->AddText(ImVec2(mn.x + 8, mn.y + 20), IM_COL32(150, 150, 160, 255), full.c_str());
-        ImGui::PopID();
-    }
-    ImGui::EndChild();
-    if (ImGui::GetTime() < statusUntil_) ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%s", status_.c_str());
-    ImGui::EndGroup();
-    ImGui::End();
-
-    // Reuse the dialog machinery for "New Project".
-    DrawDialogs();
+    const gui::Viewport* vp = gui::GetMainViewport();
+    gui::SetNextWindowPos(vp->WorkPos);
+    gui::SetNextWindowSize(vp->WorkSize);
+    gui::Begin("##Start", gui::WindowNoBringToFrontOnFocus);
+    ToolkitWindow("Start", [this](UITKForm& f) { BuildStartUI(f); });
+    gui::End();
+    DrawDialogs();   // "New Project"
 }
 
 void EditorApp::OpenScript(const fs::path& absolute, int line) {
@@ -1937,18 +1565,18 @@ void EditorApp::SavePreferences() {
 }
 
 void EditorApp::DrawPreferences() {
-    ImGui::SetNextWindowSize(ImVec2(480, 260), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Preferences", &showPrefs_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(480, 260));
+    if (!DockBegin("Preferences", &showPrefs_)) { gui::End(); return; }
     ToolkitWindow("Preferences", [this](UITKForm& f) { BuildPreferencesUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 void EditorApp::DrawProjectSettings() {
     Engine& e = Engine::Get();
-    ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Project Settings", &showSettings_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(520, 460));
+    if (!DockBegin("Project Settings", &showSettings_)) { gui::End(); return; }
     ToolkitWindow("Project Settings", [this](UITKForm& f) { BuildProjectSettingsUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

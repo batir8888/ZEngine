@@ -121,7 +121,7 @@ void EditorApp::BuildTimelineTracksUI(UITKForm& f) {
             b.OnSync([this, row, ti] { row->EnableClass("tl-track--sel", timeline_.selTrack == (int)ti); });
             auto* strip = b.Add<VisualElement>();
             strip->AddClass("tl-track__strip");
-            ImU32 c = TrackColorOf(type);
+            gui::Col32 c = TrackColorOf(type);
             char cs[32];
             std::snprintf(cs, sizeof(cs), "#%02X%02X%02X", (int)(c & 0xFF), (int)((c >> 8) & 0xFF), (int)((c >> 16) & 0xFF));
             strip->SetStyle("background-color", cs);

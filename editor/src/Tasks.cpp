@@ -3,25 +3,14 @@
 #include <cmath>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
-#include "imgui.h"
-#include "imgui_internal.h"
 #include "prism/Engine.h"
 
 namespace prism::editor {
 
 namespace {
 
-void Spinner(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
-    float t = (float)ImGui::GetTime() * 6.0f;
-    const int n = 18;
-    dl->PathClear();
-    for (int i = 0; i <= n; ++i) {
-        float a = t + (float)i / n * 4.2f;
-        dl->PathLineTo(ImVec2(c.x + std::cos(a) * r, c.y + std::sin(a) * r));
-    }
-    dl->PathStroke(col, 0, 2.0f);
-}
 
 }  // namespace
 
@@ -70,72 +59,21 @@ void EditorApp::UpdateLastLog() {
 }
 
 void EditorApp::DrawStatusBar() {
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float h = ImGui::GetFrameHeight();
-    ImGuiWindowFlags flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_MenuBar;
+    // A UI Toolkit strip along the bottom of the main window (the work area ends above it).
+    const gui::Viewport* vp = gui::GetMainViewport();
     UpdateLastLog();
-    {
-        // A UI Toolkit strip in the viewport side bar (which keeps the space reserved for it).
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        bool open = ImGui::BeginViewportSideBar("##StatusBar", vp, ImGuiDir_Down, h, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings);
-        ImGui::PopStyleVar();
-        if (open) ToolkitWindow("Status Bar", [this](UITKForm& f) { BuildStatusBarUI(f); });
-        ImGui::End();
-        return;
-    }
-    if (!ImGui::BeginViewportSideBar("##StatusBar", vp, ImGuiDir_Down, h, flags)) { ImGui::End(); return; }
-    if (ImGui::BeginMenuBar()) {
-        // Last console message (click: open the Console).
-        ImVec4 col = lastLogLevel_ >= 2 ? ImVec4(1, 0.45f, 0.4f, 1) : lastLogLevel_ == 1 ? ImVec4(1, 0.8f, 0.35f, 1) : ImVec4(0.75f, 0.75f, 0.8f, 1);
-        float tasksW = 0;
-        int running = 0;
-        for (auto& t : tasks_) if (t.status == 0) ++running;
-        if (!tasks_.empty()) tasksW = 300;
-        ImGui::PushStyleColor(ImGuiCol_Text, col);
-        ImGui::PushClipRect(ImGui::GetCursorScreenPos(), ImVec2(vp->Pos.x + vp->Size.x - tasksW - 20, vp->Pos.y + vp->Size.y), true);
-        if (ImGui::Selectable(lastLog_.empty() ? " " : lastLog_.c_str(), false, 0, ImVec2(vp->Size.x - tasksW - 30, 0))) {
-            showConsole_ = true;
-            pendingFocusWindow_ = "Console";
-        }
-        ImGui::PopClipRect();
-        ImGui::PopStyleColor();
-
-        // Tasks summary (click: Background Tasks window).
-        if (!tasks_.empty()) {
-            const BackgroundTask* main = &tasks_.front();
-            for (auto& t : tasks_) if (t.status == 0) { main = &t; break; }
-            ImGui::SetCursorPosX(ImGui::GetWindowWidth() - tasksW - 8);
-            ImVec2 p = ImGui::GetCursorScreenPos();
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            if (running > 0) Spinner(dl, ImVec2(p.x + 8, p.y + h * 0.5f), 5.5f, ImGui::GetColorU32(ImGuiCol_CheckMark));
-            else dl->AddCircleFilled(ImVec2(p.x + 8, p.y + h * 0.5f), 4, IM_COL32(110, 200, 110, 255));
-            ImGui::SetCursorScreenPos(ImVec2(p.x + 20, p.y));
-            std::string label = main->name + (running > 1 ? " (+" + std::to_string(running - 1) + ")" : "");
-            if (ImGui::Selectable(label.c_str(), false, 0, ImVec2(160, 0))) showTasks_ = true;
-            ImGui::SameLine();
-            float frac = main->progress < 0 ? std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f) : main->progress;
-            ImVec2 b0 = ImGui::GetCursorScreenPos();
-            b0.y += h * 0.3f;
-            ImVec2 b1(b0.x + 100, b0.y + h * 0.4f);
-            dl->AddRectFilled(b0, b1, ImGui::GetColorU32(ImGuiCol_FrameBg), 3);
-            if (main->progress < 0 && main->status == 0) {
-                float x0 = b0.x + std::max(0.0f, frac - 0.3f) * 100, x1 = b0.x + std::min(1.0f, frac) * 100;
-                dl->AddRectFilled(ImVec2(x0, b0.y), ImVec2(x1, b1.y), ImGui::GetColorU32(ImGuiCol_PlotHistogram), 3);
-            } else {
-                dl->AddRectFilled(b0, ImVec2(b0.x + 100 * std::clamp(main->status == 0 ? frac : 1.0f, 0.0f, 1.0f), b1.y),
-                                  ImGui::GetColorU32(ImGuiCol_PlotHistogram), 3);
-            }
-        }
-        ImGui::EndMenuBar();
-    }
-    ImGui::End();
+    gui::SetNextWindowPos(Vec2(vp->Pos.x, vp->Pos.y + vp->Size.y - kStatusBarHeight));
+    gui::SetNextWindowSize(Vec2(vp->Size.x, kStatusBarHeight));
+    gui::Begin("##StatusBar", gui::WindowNoBringToFrontOnFocus);
+    ToolkitWindow("Status Bar", [this](UITKForm& f) { BuildStatusBarUI(f); });
+    gui::End();
 }
 
 void EditorApp::DrawBackgroundTasks() {
-    ImGui::SetNextWindowSize(ImVec2(520, 260), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Background Tasks", &showTasks_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(520, 260));
+    if (!DockBegin("Background Tasks", &showTasks_)) { gui::End(); return; }
     ToolkitWindow("Background Tasks", [this](UITKForm& f) { BuildBackgroundTasksUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

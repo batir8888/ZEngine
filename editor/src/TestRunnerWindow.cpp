@@ -8,24 +8,6 @@ namespace prism::editor {
 
 namespace {
 
-ImVec4 StatusColor(const std::string& status) {
-    if (status == "Passed") return ImVec4(0.35f, 0.82f, 0.40f, 1);
-    if (status == "Failed") return ImVec4(0.95f, 0.36f, 0.33f, 1);
-    if (status == "Inconclusive") return ImVec4(0.95f, 0.80f, 0.30f, 1);
-    if (status == "Skipped") return ImVec4(0.60f, 0.60f, 0.65f, 1);
-    return ImVec4(0.45f, 0.45f, 0.50f, 1);   // not run
-}
-
-void StatusDot(const std::string& status) {
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    float h = ImGui::GetTextLineHeight();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImU32 col = ImGui::GetColorU32(StatusColor(status));
-    if (status.empty()) dl->AddCircle(ImVec2(p.x + 6, p.y + h * 0.5f + 2), 4.5f, col, 12, 1.5f);
-    else dl->AddCircleFilled(ImVec2(p.x + 6, p.y + h * 0.5f + 2), 5.0f, col, 12);
-    ImGui::Dummy(ImVec2(14, h));
-    ImGui::SameLine();
-}
 
 // Worst status of a group: failed > inconclusive > passed > skipped > not run.
 std::string Aggregate(const std::vector<std::string>& statuses) {
@@ -70,10 +52,10 @@ void EditorApp::UpdateTests() {
 }
 
 void EditorApp::DrawTestRunner() {
-    ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Test Runner", &showTestRunner_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(620, 520));
+    if (!DockBegin("Test Runner", &showTestRunner_)) { gui::End(); return; }
     ToolkitWindow("Test Runner", [this](UITKForm& f) { BuildTestRunnerUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

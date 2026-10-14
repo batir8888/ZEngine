@@ -221,13 +221,15 @@ void EditorApp::SaveUIBuilder() {
 }
 
 void EditorApp::DrawUIBuilder() {
-    ImGui::SetNextWindowSize(ImVec2(1100, 680), ImGuiCond_FirstUseEver);
+    gui::SetNextWindowSize(Vec2(1100, 680));
     std::string title = "UI Builder###UIBuilder";
-    if (!DockBegin(title.c_str(), &showUIBuilder_)) { ImGui::End(); return; }
+    if (!DockBegin(title.c_str(), &showUIBuilder_)) { gui::End(); return; }
     if (!g_ub.doc) {
-        ImGui::TextDisabled("Open a .uxml document (double-click it in the Project window) or create one:");
-        if (ImGui::Button("Create UI Document")) OpenUIBuilder(CreateUIDocumentAsset(currentFolder_));
-        ImGui::End();
+        ToolkitPanel("UI Builder Empty", [this](UITKForm& f) {
+            f.Note("Open a .uxml document (double-click it in the Project window) or create one:");
+            f.Btn("Create UI Document", [this] { OpenUIBuilder(CreateUIDocumentAsset(currentFolder_)); })->SetStyle("align-self", "flex-start");
+        });
+        gui::End();
         return;
     }
     if (!uiBuilder_) {
@@ -524,9 +526,9 @@ void EditorApp::DrawUIBuilder() {
     }
     uiBuilder_->Draw("builder");
     // Keyboard shortcuts.
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !uiBuilder_->Panel().WantsTextInput()) {
-        if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveUIBuilder();
-        if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false) && !g_ub.undo.empty()) {
+    if (gui::IsWindowFocused() && !uiBuilder_->Panel().WantsTextInput()) {
+        if (gui::GetIO().KeyCtrl && gui::IsKeyPressed(gui::Letter('S'), false)) SaveUIBuilder();
+        if (gui::GetIO().KeyCtrl && gui::IsKeyPressed(gui::Letter('Z'), false) && !g_ub.undo.empty()) {
             g_ub.doc->root = g_ub.undo.back();
             g_ub.undo.pop_back();
             g_ub.selected.clear();
@@ -534,7 +536,7 @@ void EditorApp::DrawUIBuilder() {
             g_ub.rebuildInspector = true;
         }
     }
-    ImGui::End();
+    gui::End();
 }
 
 // Automation (tests): ub-open:<path>, ub-select:<preorder index>, ub-add:<type>, ub-attr:<name>=<value>,

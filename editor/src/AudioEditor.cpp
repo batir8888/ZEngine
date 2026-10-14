@@ -34,7 +34,7 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
     Engine& e = Engine::Get();
     bool isProjectMixer = e.Settings().audioMixer == ref;
     if (!isProjectMixer) {
-        ui::TextColored(ImVec4(1, 0.75f, 0.35f, 1), "Not the project's mixer.");
+        ui::TextColored(Vec4(1, 0.75f, 0.35f, 1), "Not the project's mixer.");
         ui::SameLine();
         if (ui::SmallButton("Use for project")) e.MutableSettings().audioMixer = ref;
     }
@@ -44,8 +44,7 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
     int removeGroup = -1;
     for (size_t gi = 0; gi < m.groups.size(); ++gi) {
         AudioMixerGroup& g = m.groups[gi];
-        ImGui::PushID((int)gi);
-        bool open = ui::TreeNodeEx("##g", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth, "%s", g.name.c_str());
+        bool open = ui::TreeNodeEx("##g", ui::kDefaultOpen | 0, "%s", g.name.c_str());
         if (open) {
             ui::BeginField("Name");
             std::string name = g.name;
@@ -67,7 +66,6 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
             int removeFx = -1;
             for (size_t fi = 0; fi < g.effects.size(); ++fi) {
                 AudioEffect& fx = g.effects[fi];
-                ImGui::PushID((int)fi);
                 bool on = !fx.bypass;
                 if (ui::Checkbox("##on", &on)) { fx.bypass = !on; changed = true; }
                 if (ui::IsItemHovered()) ui::SetTooltip("Enabled (unchecked = bypass)");
@@ -80,11 +78,8 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
                     const char* fmt;
                     ParamRange(pname, lo, hi, fmt);
                     ui::BeginField(("  " + pname).c_str());
-                    ImGui::PushID(pname.c_str());
-                    changed |= ui::SliderFloat("##p", &value, lo, hi, fmt, pname == "cutoff" || pname == "frequency" ? ImGuiSliderFlags_Logarithmic : 0);
-                    ImGui::PopID();
+                    changed |= ui::SliderFloat("##p", &value, lo, hi, fmt, pname == "cutoff" || pname == "frequency" ? 0 : 0);
                 }
-                ImGui::PopID();
             }
             if (removeFx >= 0) { g.effects.erase(g.effects.begin() + removeFx); changed = true; }
             if (ui::BeginCombo("##addfx", "Add Effect...")) {
@@ -95,7 +90,6 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
             if (g.name != "Master" && ui::SmallButton("Delete Group")) removeGroup = (int)gi;
             ui::TreePop();
         }
-        ImGui::PopID();
     }
     if (removeGroup >= 0) {
         std::string gone = m.groups[(size_t)removeGroup].name;
@@ -115,7 +109,6 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
     int removeSnap = -1;
     for (size_t si = 0; si < m.snapshots.size(); ++si) {
         AudioSnapshot& s = m.snapshots[si];
-        ImGui::PushID((int)si);
         std::string name = s.name;
         ui::SetNextItemWidth(140);
         if (ui::InputString("##sn", name)) { s.name = name; changed = true; }
@@ -131,7 +124,6 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
         if (ui::SmallButton("x")) removeSnap = (int)si;
         ui::SameLine();
         ui::TextDisabled("%zu values", s.values.size());
-        ImGui::PopID();
     }
     if (removeSnap >= 0) { m.snapshots.erase(m.snapshots.begin() + removeSnap); changed = true; }
     if (ui::Button("Add Snapshot")) {
@@ -144,11 +136,9 @@ void EditorApp::DrawAudioMixerInspector(const std::string& path) {
     ui::TextDisabled("Scripts: AudioMixer.SetFloat(name, value)");
     std::string removeExposed;
     for (auto& [name, key] : m.exposed) {
-        ImGui::PushID(name.c_str());
         if (ui::SmallButton("x")) removeExposed = name;
         ui::SameLine();
         ui::Text("%s  ->  %s", name.c_str(), key.c_str());
-        ImGui::PopID();
     }
     if (!removeExposed.empty()) { m.exposed.erase(removeExposed); changed = true; }
     if (ui::BeginCombo("##expose", "Expose...")) {

@@ -327,7 +327,7 @@ void EditorApp::BuildBackgroundTasksUI(UITKForm& f) {
                 const BackgroundTask* t = find();
                 if (!t) return 0.0f;
                 if (t->progress >= 0) return t->progress;
-                return t->status != 0 ? 1.0f : std::fmod((float)ImGui::GetTime() * 0.6f, 1.0f);
+                return t->status != 0 ? 1.0f : std::fmod((float)gui::GetTime() * 0.6f, 1.0f);
             }, [find] {
                 const BackgroundTask* t = find();
                 if (!t) return std::string();

@@ -1,10 +1,9 @@
 // Animation window (dope sheet + curves, preview, recording) and Animator controller graph.
-#include <imgui.h>
-#include <imgui_internal.h>
 
 #include <format>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "CanvasUITK.h"
@@ -19,13 +18,6 @@ namespace prism::editor {
 
 namespace {
 
-void FieldLabel(const char* label, float width = 110.0f) {
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    ImGui::SameLine(width);
-    ImGui::SetNextItemWidth(-FLT_MIN);
-}
-
 std::string KeyFor(ObjectId go, const std::string& comp, const std::string& prop) {
     return std::to_string(go) + '|' + comp + '|' + prop;
 }
@@ -37,9 +29,7 @@ void CollectSubtree(Transform& t, std::vector<GameObject*>& out) {
 
 // New tool windows open as tabs next to the Project panel.
 void DockNextToProject() {
-    ImGui::SetNextWindowSize(ImVec2(900, 320), ImGuiCond_FirstUseEver);
-    if (ImGuiWindow* w = ImGui::FindWindowByName("Project"))
-        if (w->DockId) ImGui::SetNextWindowDockID(w->DockId, ImGuiCond_FirstUseEver);
+    gui::SetNextWindowSize(Vec2(900, 320));
 }
 
 const char* kKeyModes[] = {"Smooth", "Linear", "Constant"};
@@ -85,9 +75,9 @@ struct EditorApp::AnimEdit {
     int layer = 0;             // layer shown in the graph (0 = base); extra layers are swapped into the base fields
     int selEvent = -1;         // selected animation event of the clip
     int linkFrom = -2;          // -2 none, -1 any state, >=0 state index
-    ImVec2 pan{40, 40};
+    Vec2 pan{40, 40};
     int dragState = -1;
-    ImVec2 ctxMouse{0, 0};     // where the graph's context menu was opened
+    Vec2 ctxMouse{0, 0};     // where the graph's context menu was opened
     bool ctlDirty = false;
 };
 
@@ -357,7 +347,7 @@ void EditorApp::UpdateAnimationPreview() {
 void EditorApp::DrawAnimationWindow() {
     DockNextToProject();
     if (!DockBegin("Animation", &showAnimation_)) {
-        ImGui::End();
+        gui::End();
         return;
     }
     Engine& e = Engine::Get();
@@ -399,16 +389,15 @@ void EditorApp::DrawAnimationWindow() {
         }
     }
 
-    // ---- header (a UI Toolkit strip with the event and key rows; below, the IMGUI version)
+    // ---- header (a UI Toolkit strip with the event and key rows)
     ToolkitWindow("Animation Toolbar", [this](UITKForm& f) { BuildAnimationToolbarUI(f); }, nullptr, AnimationStripHeight());
 
     if (!a.clip) {
-        ImGui::Spacing();
-        ImGui::End();
+        gui::End();
         return;
     }
     if (!root) {
-        ImGui::End();
+        gui::End();
         return;
     }
 
@@ -455,20 +444,20 @@ void EditorApp::DrawAnimationWindow() {
     // ---- body: property list + timeline ----------------------------------------
     const float listW = 230.0f;
     {
-        ImVec2 at = ImGui::GetCursorScreenPos();
-        ToolkitWindow("Animation Properties", [this](UITKForm& f) { BuildAnimationPropertiesUI(f); }, nullptr, ImGui::GetContentRegionAvail().y, listW);
-        ImGui::SetCursorScreenPos(ImVec2(at.x + listW + ImGui::GetStyle().ItemSpacing.x, at.y));
+        Vec2 at = gui::GetCursorScreenPos();
+        ToolkitWindow("Animation Properties", [this](UITKForm& f) { BuildAnimationPropertiesUI(f); }, nullptr, gui::GetContentRegionAvail().y, listW);
+        gui::SetCursorScreenPos(Vec2(at.x + listW + 6.0f, at.y));
     }
 
     // Dope sheet / curves: a UI Toolkit canvas.
     static UITKCanvas* sheet = new UITKCanvas("Animation Dope Sheet");
-    sheet->Draw(renderer_, "##timeline", ImVec2(0, 0), [&](UITKCanvas& dl) {
-        ImVec2 p0 = dl.Origin();
-        ImVec2 avail = dl.Size();
+    sheet->Draw(renderer_, "##timeline", Vec2(0, 0), [&](UITKCanvas& dl) {
+        Vec2 p0 = dl.Origin();
+        Vec2 avail = dl.Size();
         const float rulerH = 24.0f, rowH = 22.0f;
-        ImVec2 p1(p0.x + avail.x, p0.y + avail.y);
+        Vec2 p1(p0.x + avail.x, p0.y + avail.y);
         const bool hovered = dl.hovered;
-        ImVec2 mouse = dl.mouse;
+        Vec2 mouse = dl.mouse;
 
         auto tToX = [&](float t) { return p0.x + (t - a.scroll) * a.zoom; };
         auto xToT = [&](float x) { return (x - p0.x) / a.zoom + a.scroll; };
@@ -501,7 +490,7 @@ void EditorApp::DrawAnimationWindow() {
         }
 
         dl.PushClipRect(p0, p1);
-        dl.AddRectFilled(p0, p1, IM_COL32(30, 31, 34, 255));
+        dl.AddRectFilled(p0, p1, gui::Rgba(30, 31, 34, 255));
 
         // Grid.
         float step = 1.0f;
@@ -509,30 +498,30 @@ void EditorApp::DrawAnimationWindow() {
             if (s * a.zoom >= 50.0f) { step = s; break; }
         for (float t = std::floor(a.scroll / step) * step; tToX(t) < p1.x; t += step) {
             float x = tToX(t);
-            dl.AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), IM_COL32(255, 255, 255, 18));
+            dl.AddLine(Vec2(x, p0.y + rulerH), Vec2(x, p1.y), gui::Rgba(255, 255, 255, 18));
             char lbl[24];
             std::snprintf(lbl, sizeof(lbl), "%.2g", t);
-            dl.AddText(ImVec2(x + 3, p0.y + 5), IM_COL32(170, 172, 180, 255), lbl);
+            dl.AddText(Vec2(x + 3, p0.y + 5), gui::Rgba(170, 172, 180, 255), lbl);
         }
-        dl.AddRectFilled(p0, ImVec2(p1.x, p0.y + rulerH), IM_COL32(40, 41, 46, 255));
+        dl.AddRectFilled(p0, Vec2(p1.x, p0.y + rulerH), gui::Rgba(40, 41, 46, 255));
         for (float t = std::floor(a.scroll / step) * step; tToX(t) < p1.x; t += step) {
             float x = tToX(t);
-            dl.AddLine(ImVec2(x, p0.y + rulerH - 8), ImVec2(x, p0.y + rulerH), IM_COL32(200, 200, 205, 255));
+            dl.AddLine(Vec2(x, p0.y + rulerH - 8), Vec2(x, p0.y + rulerH), gui::Rgba(200, 200, 205, 255));
             char lbl[24];
             std::snprintf(lbl, sizeof(lbl), "%.2g", t);
-            dl.AddText(ImVec2(x + 3, p0.y + 5), IM_COL32(170, 172, 180, 255), lbl);
+            dl.AddText(Vec2(x + 3, p0.y + 5), gui::Rgba(170, 172, 180, 255), lbl);
         }
         // Clip end marker.
         {
             float x = tToX(clip.length);
-            dl.AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), IM_COL32(220, 160, 60, 140), 1.5f);
+            dl.AddLine(Vec2(x, p0.y + rulerH), Vec2(x, p1.y), gui::Rgba(220, 160, 60, 140), 1.5f);
         }
         // Animation event markers on the ruler.
         for (size_t i = 0; i < clip.events.size(); ++i) {
             float x = tToX(clip.events[i].time);
-            ImU32 col = (int)i == a.selEvent ? IM_COL32(255, 220, 120, 255) : IM_COL32(235, 235, 240, 220);
-            dl.AddTriangleFilled(ImVec2(x - 5, p0.y + rulerH - 10), ImVec2(x + 5, p0.y + rulerH - 10), ImVec2(x, p0.y + rulerH), col);
-            dl.AddLine(ImVec2(x, p0.y + rulerH), ImVec2(x, p1.y), (col & 0x00FFFFFF) | (60u << 24));
+            gui::Col32 col = (int)i == a.selEvent ? gui::Rgba(255, 220, 120, 255) : gui::Rgba(235, 235, 240, 220);
+            dl.AddTriangleFilled(Vec2(x - 5, p0.y + rulerH - 10), Vec2(x + 5, p0.y + rulerH - 10), Vec2(x, p0.y + rulerH), col);
+            dl.AddLine(Vec2(x, p0.y + rulerH), Vec2(x, p1.y), (col & 0x00FFFFFF) | (60u << 24));
         }
 
         // Hit testing of keys.
@@ -540,7 +529,7 @@ void EditorApp::DrawAnimationWindow() {
         auto keyPos = [&](int bi, int ki) {
             const Keyframe& k = clip.bindings[(size_t)bi].curve.keys[(size_t)ki];
             float y = a.curves ? vToY(k.value) : p0.y + rulerH + rowH * (float)bi + rowH * 0.5f;
-            return ImVec2(tToX(k.time), y);
+            return Vec2(tToX(k.time), y);
         };
         if (hovered && a.drag == AnimEdit::Drag::None) {
             float best = 8.0f * 8.0f;
@@ -548,7 +537,7 @@ void EditorApp::DrawAnimationWindow() {
                 if (a.curves && bi != a.selBinding) continue;
                 auto& keys = clip.bindings[(size_t)bi].curve.keys;
                 for (int ki = 0; ki < (int)keys.size(); ++ki) {
-                    ImVec2 kp = keyPos(bi, ki);
+                    Vec2 kp = keyPos(bi, ki);
                     float d = (kp.x - mouse.x) * (kp.x - mouse.x) + (kp.y - mouse.y) * (kp.y - mouse.y);
                     if (d < best) { best = d; hitBinding = bi; hitKey = ki; }
                 }
@@ -560,17 +549,17 @@ void EditorApp::DrawAnimationWindow() {
             for (int bi = 0; bi < (int)clip.bindings.size(); ++bi) {
                 float y = p0.y + rulerH + rowH * (float)bi;
                 if (y > p1.y) break;
-                if (bi == a.selBinding) dl.AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + rowH), IM_COL32(60, 95, 150, 60));
-                else if (bi & 1) dl.AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + rowH), IM_COL32(255, 255, 255, 6));
+                if (bi == a.selBinding) dl.AddRectFilled(Vec2(p0.x, y), Vec2(p1.x, y + rowH), gui::Rgba(60, 95, 150, 60));
+                else if (bi & 1) dl.AddRectFilled(Vec2(p0.x, y), Vec2(p1.x, y + rowH), gui::Rgba(255, 255, 255, 6));
                 auto& keys = clip.bindings[(size_t)bi].curve.keys;
                 for (int ki = 0; ki < (int)keys.size(); ++ki) {
-                    ImVec2 c = keyPos(bi, ki);
+                    Vec2 c = keyPos(bi, ki);
                     bool sel = bi == a.selBinding && ki == a.selKey;
                     bool hot = bi == hitBinding && ki == hitKey;
-                    ImU32 col = sel ? IM_COL32(255, 200, 70, 255) : hot ? IM_COL32(255, 255, 255, 255) : IM_COL32(150, 200, 255, 255);
+                    gui::Col32 col = sel ? gui::Rgba(255, 200, 70, 255) : hot ? gui::Rgba(255, 255, 255, 255) : gui::Rgba(150, 200, 255, 255);
                     float r = 5.5f;
-                    dl.AddQuadFilled(ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y), col);
-                    dl.AddQuad(ImVec2(c.x, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - r, c.y), IM_COL32(0, 0, 0, 160));
+                    dl.AddQuadFilled(Vec2(c.x, c.y - r), Vec2(c.x + r, c.y), Vec2(c.x, c.y + r), Vec2(c.x - r, c.y), col);
+                    dl.AddQuad(Vec2(c.x, c.y - r), Vec2(c.x + r, c.y), Vec2(c.x, c.y + r), Vec2(c.x - r, c.y), gui::Rgba(0, 0, 0, 160));
                 }
             }
         } else if (a.selBinding >= 0 && a.selBinding < (int)clip.bindings.size()) {
@@ -578,33 +567,33 @@ void EditorApp::DrawAnimationWindow() {
             for (int i = 0; i <= 4; ++i) {
                 float v = vmin + (vmax - vmin) * (float)i / 4.0f;
                 float y = vToY(v);
-                dl.AddLine(ImVec2(p0.x, y), ImVec2(p1.x, y), IM_COL32(255, 255, 255, 18));
+                dl.AddLine(Vec2(p0.x, y), Vec2(p1.x, y), gui::Rgba(255, 255, 255, 18));
                 char lbl[24];
                 std::snprintf(lbl, sizeof(lbl), "%.3g", v);
-                dl.AddText(ImVec2(p0.x + 4, y - 14), IM_COL32(150, 152, 160, 255), lbl);
+                dl.AddText(Vec2(p0.x + 4, y - 14), gui::Rgba(150, 152, 160, 255), lbl);
             }
             auto& curve = clip.bindings[(size_t)a.selBinding].curve;
             const int samples = std::max(2, (int)((p1.x - p0.x) / 3));
-            ImVec2 prev;
+            Vec2 prev;
             for (int i = 0; i < samples; ++i) {
                 float t = xToT(p0.x + (p1.x - p0.x) * (float)i / (float)(samples - 1));
-                ImVec2 pt(tToX(t), vToY(curve.Evaluate(t)));
-                if (i > 0) dl.AddLine(prev, pt, IM_COL32(110, 220, 140, 255), 2.0f);
+                Vec2 pt(tToX(t), vToY(curve.Evaluate(t)));
+                if (i > 0) dl.AddLine(prev, pt, gui::Rgba(110, 220, 140, 255), 2.0f);
                 prev = pt;
             }
             for (int ki = 0; ki < (int)curve.keys.size(); ++ki) {
-                ImVec2 c = keyPos(a.selBinding, ki);
+                Vec2 c = keyPos(a.selBinding, ki);
                 bool sel = ki == a.selKey;
-                dl.AddCircleFilled(c, 5.0f, sel ? IM_COL32(255, 200, 70, 255) : IM_COL32(230, 235, 245, 255));
-                dl.AddCircle(c, 5.0f, IM_COL32(0, 0, 0, 180));
+                dl.AddCircleFilled(c, 5.0f, sel ? gui::Rgba(255, 200, 70, 255) : gui::Rgba(230, 235, 245, 255));
+                dl.AddCircle(c, 5.0f, gui::Rgba(0, 0, 0, 180));
             }
         }
 
         // Time cursor.
         {
             float x = tToX(a.time);
-            dl.AddLine(ImVec2(x, p0.y), ImVec2(x, p1.y), IM_COL32(235, 70, 60, 255), 2.0f);
-            dl.AddTriangleFilled(ImVec2(x - 6, p0.y), ImVec2(x + 6, p0.y), ImVec2(x, p0.y + 10), IM_COL32(235, 70, 60, 255));
+            dl.AddLine(Vec2(x, p0.y), Vec2(x, p1.y), gui::Rgba(235, 70, 60, 255), 2.0f);
+            dl.AddTriangleFilled(Vec2(x - 6, p0.y), Vec2(x + 6, p0.y), Vec2(x, p0.y + 10), gui::Rgba(235, 70, 60, 255));
         }
         dl.PopClipRect();
 
@@ -696,12 +685,12 @@ void EditorApp::DrawAnimationWindow() {
     });
 
     // Persist edits when no drag is in progress.
-    if (a.clipDirty && a.drag == AnimEdit::Drag::None && !ImGui::IsMouseDown(0)) {
+    if (a.clipDirty && a.drag == AnimEdit::Drag::None && !gui::IsMouseDown(0)) {
         clip.RecalculateLength();
         db.SaveAnimationClip(a.clipRef, clip);
         a.clipDirty = false;
     }
-    ImGui::End();
+    gui::End();
 }
 
 // ============================================================================
@@ -710,7 +699,7 @@ void EditorApp::DrawAnimationWindow() {
 void EditorApp::DrawAnimatorWindow() {
     DockNextToProject();
     if (!DockBegin("Animator", &showAnimator_)) {
-        ImGui::End();
+        gui::End();
         return;
     }
     Engine& e = Engine::Get();
@@ -728,10 +717,10 @@ void EditorApp::DrawAnimatorWindow() {
                     }
     }
 
-    // ---- header (a UI Toolkit strip; below, the IMGUI version)
+    // ---- header (a UI Toolkit strip)
     ToolkitWindow("Animator Toolbar", [this](UITKForm& f) { BuildAnimatorToolbarUI(f); }, nullptr, 30);
     if (!a.ctl) {
-        ImGui::End();
+        gui::End();
         return;
     }
     AnimatorController& ctl = *a.ctl;
@@ -751,11 +740,11 @@ void EditorApp::DrawAnimatorWindow() {
     }
 
     // ---- left: layers and parameters ----------------------------------------------
-    // Layers and parameters: a UI Toolkit panel (drawn before the layer swap, like the IMGUI layer list).
+    // Layers and parameters: a UI Toolkit panel (drawn before the layer swap).
     {
-        ImVec2 at = ImGui::GetCursorScreenPos();
-        ToolkitWindow("Animator Parameters", [this](UITKForm& f) { BuildAnimatorParamsUI(f); }, nullptr, ImGui::GetContentRegionAvail().y, 210);
-        ImGui::SetCursorScreenPos(ImVec2(at.x + 210 + ImGui::GetStyle().ItemSpacing.x, at.y));
+        Vec2 at = gui::GetCursorScreenPos();
+        ToolkitWindow("Animator Parameters", [this](UITKForm& f) { BuildAnimatorParamsUI(f); }, nullptr, gui::GetContentRegionAvail().y, 210);
+        gui::SetCursorScreenPos(Vec2(at.x + 210 + 6.0f, at.y));
     }
     // Extra layers are edited through the base-layer fields: swap in now, swap back before saving.
     int swapped = a.layer;
@@ -764,37 +753,37 @@ void EditorApp::DrawAnimatorWindow() {
     // ---- right: graph + details ---------------------------------------------------
     // State graph: a UI Toolkit canvas.
     static UITKCanvas* graph = new UITKCanvas("Animator Graph");
-    const ImVec2 graphAt = ImGui::GetCursorScreenPos();
-    const float graphW = std::max(50.0f, ImGui::GetContentRegionAvail().x - 310.0f);
-    graph->Draw(renderer_, "##graph", ImVec2(graphW, 0), [&](UITKCanvas& dl) {
-        ImVec2 p0 = dl.Origin();
-        ImVec2 avail = dl.Size();
-        ImVec2 p1(p0.x + avail.x, p0.y + avail.y);
+    const Vec2 graphAt = gui::GetCursorScreenPos();
+    const float graphW = std::max(50.0f, gui::GetContentRegionAvail().x - 310.0f);
+    graph->Draw(renderer_, "##graph", Vec2(graphW, 0), [&](UITKCanvas& dl) {
+        Vec2 p0 = dl.Origin();
+        Vec2 avail = dl.Size();
+        Vec2 p1(p0.x + avail.x, p0.y + avail.y);
         const bool hovered = dl.hovered;
-        ImVec2 mouse = dl.mouse;
+        Vec2 mouse = dl.mouse;
 
         dl.PushClipRect(p0, p1);
-        dl.AddRectFilled(p0, p1, IM_COL32(28, 29, 32, 255));
+        dl.AddRectFilled(p0, p1, gui::Rgba(28, 29, 32, 255));
         for (float x = std::fmod(a.pan.x, 24.0f); x < avail.x; x += 24.0f)
-            dl.AddLine(ImVec2(p0.x + x, p0.y), ImVec2(p0.x + x, p1.y), IM_COL32(255, 255, 255, 10));
+            dl.AddLine(Vec2(p0.x + x, p0.y), Vec2(p0.x + x, p1.y), gui::Rgba(255, 255, 255, 10));
         for (float y = std::fmod(a.pan.y, 24.0f); y < avail.y; y += 24.0f)
-            dl.AddLine(ImVec2(p0.x, p0.y + y), ImVec2(p1.x, p0.y + y), IM_COL32(255, 255, 255, 10));
+            dl.AddLine(Vec2(p0.x, p0.y + y), Vec2(p1.x, p0.y + y), gui::Rgba(255, 255, 255, 10));
 
-        const ImVec2 nodeSize(140, 36);
+        const Vec2 nodeSize(140, 36);
         auto nodePos = [&](int idx) {
-            if (idx < 0) return ImVec2(p0.x + a.pan.x, p0.y + a.pan.y + 220);  // Any State
+            if (idx < 0) return Vec2(p0.x + a.pan.x, p0.y + a.pan.y + 220);  // Any State
             const AnimState& s = ctl.states[(size_t)idx];
-            return ImVec2(p0.x + a.pan.x + s.position.x, p0.y + a.pan.y + s.position.y);
+            return Vec2(p0.x + a.pan.x + s.position.x, p0.y + a.pan.y + s.position.y);
         };
-        auto nodeCenter = [&](int idx) { ImVec2 p = nodePos(idx); return ImVec2(p.x + nodeSize.x * 0.5f, p.y + nodeSize.y * 0.5f); };
-        auto edgePoint = [&](ImVec2 c, ImVec2 toward) {
+        auto nodeCenter = [&](int idx) { Vec2 p = nodePos(idx); return Vec2(p.x + nodeSize.x * 0.5f, p.y + nodeSize.y * 0.5f); };
+        auto edgePoint = [&](Vec2 c, Vec2 toward) {
             // Intersection of the ray center->toward with the node rectangle.
             float dx = toward.x - c.x, dy = toward.y - c.y;
             float hx = nodeSize.x * 0.5f, hy = nodeSize.y * 0.5f;
             float s = std::min(std::fabs(dx) > 1e-4f ? hx / std::fabs(dx) : 1e9f, std::fabs(dy) > 1e-4f ? hy / std::fabs(dy) : 1e9f);
-            return ImVec2(c.x + dx * s, c.y + dy * s);
+            return Vec2(c.x + dx * s, c.y + dy * s);
         };
-        auto distToSegment = [](ImVec2 p, ImVec2 a0, ImVec2 b0) {
+        auto distToSegment = [](Vec2 p, Vec2 a0, Vec2 b0) {
             float vx = b0.x - a0.x, vy = b0.y - a0.y;
             float wx = p.x - a0.x, wy = p.y - a0.y;
             float l2 = vx * vx + vy * vy;
@@ -810,56 +799,56 @@ void EditorApp::DrawAnimatorWindow() {
             int from = t.from.empty() ? -1 : ctl.FindState(t.from);
             int to = ctl.FindState(t.to);
             if (to < 0 || (from == -2) || (!t.from.empty() && from < 0)) continue;
-            ImVec2 c0 = nodeCenter(from), c1 = nodeCenter(to);
-            ImVec2 dir(c1.x - c0.x, c1.y - c0.y);
+            Vec2 c0 = nodeCenter(from), c1 = nodeCenter(to);
+            Vec2 dir(c1.x - c0.x, c1.y - c0.y);
             float len = std::max(1.0f, std::sqrt(dir.x * dir.x + dir.y * dir.y));
-            ImVec2 off(-dir.y / len * 7.0f, dir.x / len * 7.0f);  // separate opposite arrows
-            ImVec2 s0 = edgePoint(ImVec2(c0.x + off.x, c0.y + off.y), ImVec2(c1.x + off.x, c1.y + off.y));
-            ImVec2 s1 = edgePoint(ImVec2(c1.x + off.x, c1.y + off.y), ImVec2(c0.x + off.x, c0.y + off.y));
+            Vec2 off(-dir.y / len * 7.0f, dir.x / len * 7.0f);  // separate opposite arrows
+            Vec2 s0 = edgePoint(Vec2(c0.x + off.x, c0.y + off.y), Vec2(c1.x + off.x, c1.y + off.y));
+            Vec2 s1 = edgePoint(Vec2(c1.x + off.x, c1.y + off.y), Vec2(c0.x + off.x, c0.y + off.y));
             bool sel = (int)i == a.selTransition;
             if (hovered && distToSegment(mouse, s0, s1) < 6.0f) hitTransition = (int)i;
-            ImU32 col = sel ? IM_COL32(255, 200, 70, 255) : (int)i == hitTransition ? IM_COL32(255, 255, 255, 255) : IM_COL32(170, 175, 190, 255);
+            gui::Col32 col = sel ? gui::Rgba(255, 200, 70, 255) : (int)i == hitTransition ? gui::Rgba(255, 255, 255, 255) : gui::Rgba(170, 175, 190, 255);
             dl.AddLine(s0, s1, col, 2.0f);
-            ImVec2 d(s1.x - s0.x, s1.y - s0.y);
+            Vec2 d(s1.x - s0.x, s1.y - s0.y);
             float dl2 = std::max(1.0f, std::sqrt(d.x * d.x + d.y * d.y));
-            ImVec2 u(d.x / dl2, d.y / dl2), n(-u.y, u.x);
-            ImVec2 tip = s1;
-            dl.AddTriangleFilled(tip, ImVec2(tip.x - u.x * 10 + n.x * 5, tip.y - u.y * 10 + n.y * 5),
-                                  ImVec2(tip.x - u.x * 10 - n.x * 5, tip.y - u.y * 10 - n.y * 5), col);
+            Vec2 u(d.x / dl2, d.y / dl2), n(-u.y, u.x);
+            Vec2 tip = s1;
+            dl.AddTriangleFilled(tip, Vec2(tip.x - u.x * 10 + n.x * 5, tip.y - u.y * 10 + n.y * 5),
+                                  Vec2(tip.x - u.x * 10 - n.x * 5, tip.y - u.y * 10 - n.y * 5), col);
         }
 
         // Link being created.
         if (a.linkFrom != -2) {
-            ImVec2 c0 = nodeCenter(a.linkFrom);
-            dl.AddLine(edgePoint(c0, mouse), mouse, IM_COL32(120, 200, 255, 255), 2.0f);
+            Vec2 c0 = nodeCenter(a.linkFrom);
+            dl.AddLine(edgePoint(c0, mouse), mouse, gui::Rgba(120, 200, 255, 255), 2.0f);
         }
 
         // Nodes (index -1 is the Any State node).
         int hitNode = -2;
         for (int idx = (int)ctl.states.size() - 1; idx >= -1; --idx) {
-            ImVec2 np = nodePos(idx);
+            Vec2 np = nodePos(idx);
             if (hovered && mouse.x >= np.x && mouse.x <= np.x + nodeSize.x && mouse.y >= np.y && mouse.y <= np.y + nodeSize.y) {
                 hitNode = idx;
                 break;
             }
         }
         for (int idx = -1; idx < (int)ctl.states.size(); ++idx) {
-            ImVec2 np = nodePos(idx);
-            ImVec2 np1(np.x + nodeSize.x, np.y + nodeSize.y);
+            Vec2 np = nodePos(idx);
+            Vec2 np1(np.x + nodeSize.x, np.y + nodeSize.y);
             bool isAny = idx < 0;
             bool isDefault = !isAny && ctl.states[(size_t)idx].name == ctl.defaultState;
             bool isLive = !isAny && !liveState.empty() && ctl.states[(size_t)idx].name == liveState;
-            ImU32 fill = isAny ? IM_COL32(60, 150, 160, 255) : isDefault ? IM_COL32(205, 120, 40, 255) : IM_COL32(70, 74, 84, 255);
+            gui::Col32 fill = isAny ? gui::Rgba(60, 150, 160, 255) : isDefault ? gui::Rgba(205, 120, 40, 255) : gui::Rgba(70, 74, 84, 255);
             dl.AddRectFilled(np, np1, fill, 6.0f);
             if (isLive) {
                 float w = nodeSize.x * Clamp(liveNorm - std::floor(liveNorm), 0.0f, 1.0f);
-                dl.AddRectFilled(ImVec2(np.x, np1.y - 5), ImVec2(np.x + w, np1.y), IM_COL32(110, 220, 140, 255), 2.0f);
+                dl.AddRectFilled(Vec2(np.x, np1.y - 5), Vec2(np.x + w, np1.y), gui::Rgba(110, 220, 140, 255), 2.0f);
             }
             bool sel = idx == a.selState && a.selTransition < 0;
-            dl.AddRect(np, np1, sel ? IM_COL32(255, 220, 90, 255) : IM_COL32(0, 0, 0, 200), 6.0f, 0, sel ? 3.0f : 1.5f);
+            dl.AddRect(np, np1, sel ? gui::Rgba(255, 220, 90, 255) : gui::Rgba(0, 0, 0, 200), 6.0f, 0, sel ? 3.0f : 1.5f);
             std::string label = isAny ? "Any State" : ctl.states[(size_t)idx].name;
-            ImVec2 ts = dl.CalcTextSize(label.c_str());
-            dl.AddText(ImVec2(np.x + (nodeSize.x - ts.x) * 0.5f, np.y + (nodeSize.y - ts.y) * 0.5f - 2), IM_COL32(245, 245, 250, 255), label.c_str());
+            Vec2 ts = dl.CalcTextSize(label.c_str());
+            dl.AddText(Vec2(np.x + (nodeSize.x - ts.x) * 0.5f, np.y + (nodeSize.y - ts.y) * 0.5f - 2), gui::Rgba(245, 245, 250, 255), label.c_str());
         }
         dl.PopClipRect();
 
@@ -955,21 +944,21 @@ void EditorApp::DrawAnimatorWindow() {
             changed = true;
         }
     });
-    ImGui::SetCursorScreenPos(ImVec2(graphAt.x + graphW + ImGui::GetStyle().ItemSpacing.x, graphAt.y));
+    gui::SetCursorScreenPos(Vec2(graphAt.x + graphW + 6.0f, graphAt.y));
 
     // ---- details ---------------------------------------------------------------------
     {
-        ImVec2 avail = ImGui::GetContentRegionAvail();
+        Vec2 avail = gui::GetContentRegionAvail();
         ToolkitWindow("Animator Details", [this](UITKForm& f) { BuildAnimatorDetailsUI(f); }, nullptr, avail.y, avail.x);
     }
 
     ctl.SwapWithBase(swapped);
     if (changed) a.ctlDirty = true;
-    if (a.ctlDirty && !ImGui::IsMouseDown(0)) {
+    if (a.ctlDirty && !gui::IsMouseDown(0)) {
         db.SaveAnimatorController(a.ctlRef, ctl);
         a.ctlDirty = false;
     }
-    ImGui::End();
+    gui::End();
 }
 
 // ============================================================================
@@ -1210,7 +1199,7 @@ void EditorApp::BuildAnimationPropertiesUI(UITKForm& f) {
     f.BeginBox("an-props");
     // Aligns the rows with the timeline lanes (ruler plus the canvas padding).
     VisualElement* spacer = f.Space(24);
-    f.OnSync([spacer] { spacer->SetStyle("height", std::to_string((int)(24 + ImGui::GetStyle().WindowPadding.y + 1)) + "px"); });
+    f.OnSync([spacer] { spacer->SetStyle("height", std::to_string((int)(24 + 1)) + "px"); });
     ListView* list = f.List([this] { return Anim().clip ? (int)Anim().clip->bindings.size() : 0; }, [this] {
         auto row = std::make_unique<VisualElement>();
         row->AddClass("an-prop");
@@ -1256,7 +1245,7 @@ void EditorApp::BuildAnimationPropertiesUI(UITKForm& f) {
 // ============================================================================
 // Animator window on UI Toolkit: header strip, layers & parameters panel and the state / transition details
 // panel; the state graph stays immediate-mode. The details panel is drawn while the shown layer is swapped into
-// the base fields (like the IMGUI version), so it edits that layer's states and transitions.
+// the base fields, so it edits that layer's states and transitions.
 // ============================================================================
 namespace {
 const char* kAnimatorUss = R"USS(

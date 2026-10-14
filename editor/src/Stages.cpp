@@ -1,8 +1,8 @@
 // Editing stages (FR-SV-10): Prefab Mode edits a prefab asset in isolation (the open scene is kept aside and restored,
 // instances update when the prefab is saved), and the preview stage renders assets in the Inspector.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "ImTk.h"
-#include "imgui.h"
 #include "prism/Engine.h"
 #include "prism/Model.h"
 #include "prism/Prefab.h"
@@ -100,13 +100,7 @@ bool EditorApp::ClosePrefabStage(bool discard) {
 }
 
 void EditorApp::DrawStageBar(bool compact) {
-    if (!stage_.active) return;
-    const bool tk = ui::Active();
-    if (!tk) {
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.24f, 0.36f, 1));
-        ImGui::BeginChild("##stagebar", ImVec2(0, ImGui::GetFrameHeight() + 8), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
-        ImGui::SetCursorPosY(4);
-    }
+    if (!stage_.active || !ui::Active()) return;
     if (ui::SmallButton("< Back")) ClosePrefabStage(false);
     ui::SameLine();
     if (!compact) {
@@ -114,19 +108,12 @@ void EditorApp::DrawStageBar(bool compact) {
         ui::SameLine();
     }
     ui::Text("%s (%s)%s", Engine::Get().GetScene().name.c_str(), PrefabSystem::BaseOf(stage_.assetRef).empty() ? "Prefab" : "Prefab Variant",
-                Engine::Get().SceneDirty() ? "*" : "");
-    if (compact) {
-        if (!tk) { ImGui::EndChild(); ImGui::PopStyleColor(); }
-        return;
-    }
-    ui::SameLine(tk ? 0.0f : ImGui::GetWindowWidth() - 190);
+             Engine::Get().SceneDirty() ? "*" : "");
+    if (compact) return;
+    ui::SameLine();
     if (ui::SmallButton("Save")) SavePrefabStage();
     ui::SameLine();
     ui::Checkbox("Auto Save", &stage_.autoSave);
-    if (!tk) {
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-    }
 }
 
 // ------------------------------------------------------------------ preview stage
@@ -188,7 +175,7 @@ void EditorApp::DrawAssetPreview(const AssetRecord& rec) {
     renderer_.RenderScene(*preview_.scene, vp, *previewRT_);
     renderer_.RestoreStats(keep);   // previews do not count in the views' statistics
     ui::SeparatorText("Preview");
-    ImVec2 d = ui::DragImage("##previewdrag", (ImTextureID)(intptr_t)previewRT_->srv.Get(), ImVec2(size, size));
+    Vec2 d = ui::DragImage("##previewdrag", (void*)previewRT_->srv.Get(), Vec2(size, size));
     if (d.x != 0 || d.y != 0) {
         preview_.yaw += d.x * 0.5f;
         preview_.pitch = std::clamp(preview_.pitch + d.y * 0.5f, -85.0f, 85.0f);

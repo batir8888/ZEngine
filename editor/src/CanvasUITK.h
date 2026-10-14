@@ -2,11 +2,10 @@
 // tracks, tile palette, Scene and Game views). A canvas is a toolkit element in its own panel: each frame the canvas
 // code runs between the panel's input and its paint, reads the input the element received through toolkit events
 // (pointer with capture, wheel, keys, drag & drop) and records shapes that the element paints with the toolkit
-// Painter (like generateVisualContent / Painter2D in Unity). The shape and input calls mirror ImDrawList and ImGui
-// (screen coordinates, ImU32 colours), so canvas code reads the same in both versions of the editor.
+// Painter (like generateVisualContent / Painter2D in Unity). The shape and input calls take screen coordinates and
+// gui::Col32 colours.
 #pragma once
 
-#include <imgui.h>
 
 #include <cstdio>
 #include <functional>
@@ -15,6 +14,7 @@
 #include <vector>
 
 #include "prism/Core.h"
+#include "Gui.h"
 #include "prism/UIToolkit.h"
 
 namespace prism {
@@ -30,24 +30,24 @@ public:
     explicit UITKCanvas(const char* debugName = "Canvas");
     ~UITKCanvas();
 
-    // Shows the canvas in a `size` region at the ImGui cursor (0: the available space); `draw` runs this frame.
-    void Draw(Renderer& renderer, const char* id, ImVec2 size, const std::function<void(UITKCanvas&)>& draw);
+    // Shows the canvas in a `size` region at the window cursor (0: the available space); `draw` runs this frame.
+    void Draw(Renderer& renderer, const char* id, Vec2 size, const std::function<void(UITKCanvas&)>& draw);
 
     // ---- input of this frame (screen coordinates)
-    ImVec2 Origin() const { return origin_; }
-    ImVec2 Size() const { return size_; }
-    ImVec2 Max() const { return ImVec2(origin_.x + size_.x, origin_.y + size_.y); }
-    ImVec2 mouse{0, 0}, mouseDelta{0, 0};
+    Vec2 Origin() const { return origin_; }
+    Vec2 Size() const { return size_; }
+    Vec2 Max() const { return Vec2(origin_.x + size_.x, origin_.y + size_.y); }
+    Vec2 mouse{0, 0}, mouseDelta{0, 0};
     bool hovered = false, focused = false;
-    float wheel = 0;                 // + away from the user (ImGui's MouseWheel)
+    float wheel = 0;                 // + away from the user
     bool ctrl = false, shift = false, alt = false;
     bool Clicked(int b) const { return clicked_[b]; }
     bool DoubleClicked(int b) const { return double_[b]; }
     bool Released(int b) const { return released_[b]; }
     bool Down(int b) const { return down_[b]; }
-    // Held and moved more than `threshold` pixels since the press (ImGui::IsMouseDragging).
+    // Held and moved more than `threshold` pixels since the press.
     bool Dragging(int b, float threshold = 6.0f) const;
-    ImVec2 PressPos(int b) const { return press_[b]; }
+    Vec2 PressPos(int b) const { return press_[b]; }
     bool KeyPressed(uitk::Key k) const;
     bool KeyHeld(uitk::Key k) const;   // held down while the canvas has the keyboard
     // Host drag & drop over the canvas ({"type":"asset","path"} or {"type":"gameObject","id"}): hovering and dropped.
@@ -55,27 +55,27 @@ public:
     const Json& Dropped() const { return dropped_; }
 
     // ---- shapes (screen coordinates)
-    void AddLine(ImVec2 a, ImVec2 b, ImU32 col, float thickness = 1.0f);
-    void AddPolyline(const std::vector<ImVec2>& pts, ImU32 col, float thickness = 1.0f);
-    void AddRectFilled(ImVec2 a, ImVec2 b, ImU32 col, float rounding = 0.0f);
-    void AddRect(ImVec2 a, ImVec2 b, ImU32 col, float rounding = 0.0f, float thickness = 1.0f);
-    void AddRect(ImVec2 a, ImVec2 b, ImU32 col, float rounding, int /*ImDrawFlags*/, float thickness) { AddRect(a, b, col, rounding, thickness); }
-    void AddTriangleFilled(ImVec2 a, ImVec2 b, ImVec2 c, ImU32 col);
-    void AddQuadFilled(ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d, ImU32 col);
-    void AddQuad(ImVec2 a, ImVec2 b, ImVec2 c, ImVec2 d, ImU32 col, float thickness = 1.0f);
-    void AddCircleFilled(ImVec2 c, float r, ImU32 col);
-    void AddCircle(ImVec2 c, float r, ImU32 col, float thickness = 1.0f);
+    void AddLine(Vec2 a, Vec2 b, gui::Col32 col, float thickness = 1.0f);
+    void AddPolyline(const std::vector<Vec2>& pts, gui::Col32 col, float thickness = 1.0f);
+    void AddRectFilled(Vec2 a, Vec2 b, gui::Col32 col, float rounding = 0.0f);
+    void AddRect(Vec2 a, Vec2 b, gui::Col32 col, float rounding = 0.0f, float thickness = 1.0f);
+    void AddRect(Vec2 a, Vec2 b, gui::Col32 col, float rounding, int /*ImDrawFlags*/, float thickness) { AddRect(a, b, col, rounding, thickness); }
+    void AddTriangleFilled(Vec2 a, Vec2 b, Vec2 c, gui::Col32 col);
+    void AddQuadFilled(Vec2 a, Vec2 b, Vec2 c, Vec2 d, gui::Col32 col);
+    void AddQuad(Vec2 a, Vec2 b, Vec2 c, Vec2 d, gui::Col32 col, float thickness = 1.0f);
+    void AddCircleFilled(Vec2 c, float r, gui::Col32 col);
+    void AddCircle(Vec2 c, float r, gui::Col32 col, float thickness = 1.0f);
     // ImDrawList signatures with a segment count (the canvas tessellates by itself).
-    void AddCircle(ImVec2 c, float r, ImU32 col, int /*segments*/, float thickness) { AddCircle(c, r, col, thickness); }
-    void AddCircleFilled(ImVec2 c, float r, ImU32 col, int /*segments*/) { AddCircleFilled(c, r, col); }
-    void PushClipRect(ImVec2 a, ImVec2 b, bool /*intersect*/) { PushClipRect(a, b); }
-    void AddBezierCubic(ImVec2 p0, ImVec2 p1, ImVec2 p2, ImVec2 p3, ImU32 col, float thickness = 1.0f);
-    void AddText(ImVec2 p, ImU32 col, const std::string& text, float fontSize = 0);
-    ImVec2 CalcTextSize(const std::string& text, float fontSize = 0) const;
+    void AddCircle(Vec2 c, float r, gui::Col32 col, int /*segments*/, float thickness) { AddCircle(c, r, col, thickness); }
+    void AddCircleFilled(Vec2 c, float r, gui::Col32 col, int /*segments*/) { AddCircleFilled(c, r, col); }
+    void PushClipRect(Vec2 a, Vec2 b, bool /*intersect*/) { PushClipRect(a, b); }
+    void AddBezierCubic(Vec2 p0, Vec2 p1, Vec2 p2, Vec2 p3, gui::Col32 col, float thickness = 1.0f);
+    void AddText(Vec2 p, gui::Col32 col, const std::string& text, float fontSize = 0);
+    Vec2 CalcTextSize(const std::string& text, float fontSize = 0) const;
     // A GPU texture (a render target's shader resource view) or an asset texture.
-    void AddImage(void* srv, ImVec2 a, ImVec2 b, ImVec2 uv0 = ImVec2(0, 0), ImVec2 uv1 = ImVec2(1, 1), ImU32 tint = IM_COL32_WHITE);
-    void AddImage(const Texture* tex, ImVec2 a, ImVec2 b, ImVec2 uv0 = ImVec2(0, 0), ImVec2 uv1 = ImVec2(1, 1), ImU32 tint = IM_COL32_WHITE);
-    void PushClipRect(ImVec2 a, ImVec2 b);
+    void AddImage(void* srv, Vec2 a, Vec2 b, Vec2 uv0 = Vec2(0, 0), Vec2 uv1 = Vec2(1, 1), gui::Col32 tint = gui::kWhite);
+    void AddImage(const Texture* tex, Vec2 a, Vec2 b, Vec2 uv0 = Vec2(0, 0), Vec2 uv1 = Vec2(1, 1), gui::Col32 tint = gui::kWhite);
+    void PushClipRect(Vec2 a, Vec2 b);
     void PopClipRect();
 
     // ---- feedback
@@ -89,7 +89,7 @@ public:
 
 private:
     using Cmd = std::function<void(uitk::Painter&)>;
-    Vec2 L(ImVec2 p) const;                  // screen -> element-local logical pixels
+    Vec2 L(Vec2 p) const;                  // screen -> element-local logical pixels
     float S(float v) const;                  // screen length -> logical
     void Reset();
     void Paint(uitk::Painter& p);
@@ -98,11 +98,11 @@ private:
     uitk::VisualElement* element_ = nullptr;
     std::vector<Cmd> cmds_;
     std::vector<uitk::Rect> clipStack_;
-    ImVec2 origin_{0, 0}, size_{0, 0}, lastMouse_{0, 0};
+    Vec2 origin_{0, 0}, size_{0, 0}, lastMouse_{0, 0};
     bool haveMouse_ = false;
     // Raw input gathered from the element's events since the last frame.
     bool clicked_[3] = {}, double_[3] = {}, released_[3] = {}, down_[3] = {};
-    ImVec2 press_[3] = {};
+    Vec2 press_[3] = {};
     std::vector<uitk::Key> keys_, held_;
     float wheelAcc_ = 0;
     Json dragOver_, dropped_, dragOverAcc_, droppedAcc_;
@@ -115,7 +115,7 @@ private:
 }  // namespace prism::editor
 
 namespace prism::editor {
-// ImGui::SetTooltip for canvases (printf-style).
+// A tooltip for canvases (printf-style).
 template <class... A>
 void CanvasTooltip(UITKCanvas& c, const char* fmt, A... args) {
     char b[512];

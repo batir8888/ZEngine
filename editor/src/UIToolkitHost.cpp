@@ -1,12 +1,10 @@
-// Prism Engine editor — UI Toolkit panels hosted in ImGui windows.
+// Prism Engine editor — UI Toolkit panels hosted in the editor's windows (Gui.h).
 #include "UIToolkitHost.h"
 
 #include "UITKForm.h"
 
 #include <algorithm>
 #include <cmath>
-
-#include <imgui_internal.h>
 
 #include "prism/Assets.h"
 
@@ -36,8 +34,8 @@ UIToolkitHost::UIToolkitHost(Renderer& renderer, const std::string& debugName) :
     panel_->AddThemeSheet(uitk::DefaultTheme("dark"));
     panel_->AddThemeSheet(EditorSheet());
     panel_->AddThemeSheet(FormSheet());   // shared editor elements (object fields, forms, toolbars)
-    panel_->getClipboard = [] { const char* t = ImGui::GetClipboardText(); return std::string(t ? t : ""); };
-    panel_->setClipboard = [](const std::string& s) { ImGui::SetClipboardText(s.c_str()); };
+    panel_->getClipboard = [] { return gui::GetClipboardText(); };
+    panel_->setClipboard = [](const std::string& s) { gui::SetClipboardText(s); };
     panel_->loadTexture = [this](const std::string& path) -> const Texture* {
         auto it = textures_.find(path);
         if (it != textures_.end()) return it->second.get();
@@ -50,62 +48,41 @@ UIToolkitHost::UIToolkitHost(Renderer& renderer, const std::string& debugName) :
 }
 
 namespace {
-uitk::Key MapKey(ImGuiKey k) {
+uitk::Key MapKey(int k) {
     switch (k) {
-        case ImGuiKey_Tab: return uitk::Key::Tab;
-        case ImGuiKey_LeftArrow: return uitk::Key::Left;
-        case ImGuiKey_RightArrow: return uitk::Key::Right;
-        case ImGuiKey_UpArrow: return uitk::Key::Up;
-        case ImGuiKey_DownArrow: return uitk::Key::Down;
-        case ImGuiKey_Home: return uitk::Key::Home;
-        case ImGuiKey_End: return uitk::Key::End;
-        case ImGuiKey_PageUp: return uitk::Key::PageUp;
-        case ImGuiKey_PageDown: return uitk::Key::PageDown;
-        case ImGuiKey_Backspace: return uitk::Key::Backspace;
-        case ImGuiKey_Delete: return uitk::Key::Delete;
-        case ImGuiKey_Enter: case ImGuiKey_KeypadEnter: return uitk::Key::Enter;
-        case ImGuiKey_Escape: return uitk::Key::Escape;
-        case ImGuiKey_Space: return uitk::Key::Space;
-        case ImGuiKey_A: return uitk::Key::A;
-        case ImGuiKey_C: return uitk::Key::C;
-        case ImGuiKey_V: return uitk::Key::V;
-        case ImGuiKey_X: return uitk::Key::X;
-        case ImGuiKey_Z: return uitk::Key::Z;
-        case ImGuiKey_Y: return uitk::Key::Y;
-        case ImGuiKey_F2: return uitk::Key::F2;
-        case ImGuiKey_B: return uitk::Key::B;
-        case ImGuiKey_D: return uitk::Key::D;
-        case ImGuiKey_E: return uitk::Key::E;
-        case ImGuiKey_F: return uitk::Key::F;
-        case ImGuiKey_G: return uitk::Key::G;
-        case ImGuiKey_H: return uitk::Key::H;
-        case ImGuiKey_I: return uitk::Key::I;
-        case ImGuiKey_J: return uitk::Key::J;
-        case ImGuiKey_K: return uitk::Key::K;
-        case ImGuiKey_L: return uitk::Key::L;
-        case ImGuiKey_M: return uitk::Key::M;
-        case ImGuiKey_N: return uitk::Key::N;
-        case ImGuiKey_O: return uitk::Key::O;
-        case ImGuiKey_P: return uitk::Key::P;
-        case ImGuiKey_Q: return uitk::Key::Q;
-        case ImGuiKey_R: return uitk::Key::R;
-        case ImGuiKey_S: return uitk::Key::S;
-        case ImGuiKey_T: return uitk::Key::T;
-        case ImGuiKey_U: return uitk::Key::U;
-        case ImGuiKey_W: return uitk::Key::W;
-        case ImGuiKey_LeftBracket: return uitk::Key::LeftBracket;
-        case ImGuiKey_RightBracket: return uitk::Key::RightBracket;
-        default: return uitk::Key::None;
+        case gui::KeyTab: return uitk::Key::Tab;
+        case gui::KeyLeft: return uitk::Key::Left;
+        case gui::KeyRight: return uitk::Key::Right;
+        case gui::KeyUp: return uitk::Key::Up;
+        case gui::KeyDown: return uitk::Key::Down;
+        case gui::KeyHome: return uitk::Key::Home;
+        case gui::KeyEnd: return uitk::Key::End;
+        case gui::KeyPageUp: return uitk::Key::PageUp;
+        case gui::KeyPageDown: return uitk::Key::PageDown;
+        case gui::KeyBackspace: return uitk::Key::Backspace;
+        case gui::KeyDelete: return uitk::Key::Delete;
+        case gui::KeyEnter: return uitk::Key::Enter;
+        case gui::KeyEscape: return uitk::Key::Escape;
+        case gui::KeySpace: return uitk::Key::Space;
+        case gui::KeyF1 + 1: return uitk::Key::F2;
+        case gui::KeyLeftBracket: return uitk::Key::LeftBracket;
+        case gui::KeyRightBracket: return uitk::Key::RightBracket;
+        default: break;
     }
+    if (k >= gui::KeyA && k <= gui::KeyA + 25) {
+        static const uitk::Key letters[26] = {uitk::Key::A, uitk::Key::B, uitk::Key::C, uitk::Key::D, uitk::Key::E, uitk::Key::F, uitk::Key::G,
+                                              uitk::Key::H, uitk::Key::I, uitk::Key::J, uitk::Key::K, uitk::Key::L, uitk::Key::M, uitk::Key::N,
+                                              uitk::Key::O, uitk::Key::P, uitk::Key::Q, uitk::Key::R, uitk::Key::S, uitk::Key::T, uitk::Key::U,
+                                              uitk::Key::V, uitk::Key::W, uitk::Key::X, uitk::Key::Y, uitk::Key::Z};
+        return letters[k - gui::KeyA];
+    }
+    return uitk::Key::None;
 }
-const ImGuiKey kKeys[] = {ImGuiKey_Tab, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_Home,
-                          ImGuiKey_End, ImGuiKey_PageUp, ImGuiKey_PageDown, ImGuiKey_Backspace, ImGuiKey_Delete, ImGuiKey_Enter,
-                          ImGuiKey_KeypadEnter, ImGuiKey_Escape, ImGuiKey_Space, ImGuiKey_A, ImGuiKey_C, ImGuiKey_V, ImGuiKey_X,
-                          ImGuiKey_Z, ImGuiKey_Y, ImGuiKey_F2, ImGuiKey_B, ImGuiKey_D, ImGuiKey_E, ImGuiKey_F, ImGuiKey_G, ImGuiKey_H, ImGuiKey_I, ImGuiKey_J, ImGuiKey_K, ImGuiKey_L, ImGuiKey_M, ImGuiKey_N, ImGuiKey_O, ImGuiKey_P, ImGuiKey_Q, ImGuiKey_R, ImGuiKey_S, ImGuiKey_T, ImGuiKey_U, ImGuiKey_W,
-                          ImGuiKey_LeftBracket, ImGuiKey_RightBracket};
-}  // namespace
+const int kKeys[] = {gui::KeyTab, gui::KeyLeft, gui::KeyRight, gui::KeyUp, gui::KeyDown, gui::KeyHome, gui::KeyEnd, gui::KeyPageUp,
+                     gui::KeyPageDown, gui::KeyBackspace, gui::KeyDelete, gui::KeyEnter, gui::KeyEscape, gui::KeySpace, gui::KeyF1 + 1,
+                     gui::KeyLeftBracket, gui::KeyRightBracket, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N',
+                     'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'};
 
-namespace {
 struct TipState {
     std::string text, shown, drag;
     float hoverTime = 0;
@@ -117,24 +94,25 @@ TipState g_tip;
 void UIToolkitHost::ShowTooltip(const std::string& text) {
     if (text.empty()) return;
     g_tip.text = text;
-    g_tip.frame = ImGui::GetFrameCount();
+    g_tip.frame = gui::GetFrameCount();
 }
 
 void UIToolkitHost::ShowDragLabel(const std::string& text) { g_tip.drag = text; }
 
-// The layer: a small panel in a foreground window at the mouse; a tooltip appears after the pointer rests on the
-// same element for a moment, a drag label at once.
+// The layer: a small panel in a topmost window at the mouse; a tooltip appears after the pointer rests on the same
+// element for a moment, a drag label at once.
 void UIToolkitHost::DrawTooltipLayer(Renderer& renderer) {
     static UIToolkitHost* host = nullptr;
     static uitk::Label* label = nullptr;
-    ImGuiIO& io = ImGui::GetIO();
-    bool fresh = g_tip.frame >= ImGui::GetFrameCount() - 1;
+    gui::IO& io = gui::GetIO();
+    bool fresh = g_tip.frame >= gui::GetFrameCount() - 1;
     std::string drag = std::move(g_tip.drag);
     g_tip.drag.clear();
+    if (const gui::Payload* pl = gui::GetDragPayload(); pl && drag.empty()) drag = pl->label;
     if (!fresh) { g_tip.text.clear(); g_tip.shown.clear(); g_tip.hoverTime = 0; }
     if (fresh && g_tip.text != g_tip.shown) { g_tip.shown = g_tip.text; g_tip.hoverTime = 0; }
     if (fresh) g_tip.hoverTime += io.DeltaTime;
-    if (ImGui::IsMouseDown(0) && drag.empty()) g_tip.hoverTime = 0;
+    if (gui::IsMouseDown(0) && drag.empty()) g_tip.hoverTime = 0;
     std::string text = !drag.empty() ? drag : (fresh && g_tip.hoverTime > 0.45f ? g_tip.shown : std::string());
     if (text.empty()) return;
     if (!host) {
@@ -147,22 +125,16 @@ void UIToolkitHost::DrawTooltipLayer(Renderer& renderer) {
     if (label->Text() != text) label->SetText(text);
     uitk::Rect r = label->Layout();
     float s = host->Panel().scale;
-    ImVec2 size(std::max(r.w * s, 20.0f) + 2, std::max(r.h * s, 18.0f) + 2);
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImVec2 at(io.MousePos.x + 14, io.MousePos.y + 20);
-    at.x = std::min(at.x, vp->Pos.x + vp->Size.x - size.x - 4);
-    if (at.y + size.y > vp->Pos.y + vp->Size.y) at.y = io.MousePos.y - size.y - 6;
-    ImGui::SetNextWindowPos(at);
-    ImGui::SetNextWindowSize(ImVec2(440, size.y));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::Begin("##uitktooltips", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground |
-                                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
-                                                ImGuiWindowFlags_NoDocking);
-    ImGui::PopStyleVar(2);
-    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-    host->Draw("tips", ImVec2(440, size.y));
-    ImGui::End();
+    Vec2 size(std::max(r.w * s, 20.0f) + 2, std::max(r.h * s, 18.0f) + 2);
+    Vec2 vs = gui::ViewportSize();
+    Vec2 at(io.MousePos.x + 14, io.MousePos.y + 20);
+    at.x = std::min(at.x, vs.x - size.x - 4);
+    if (at.y + size.y > vs.y) at.y = io.MousePos.y - size.y - 6;
+    gui::SetNextWindowPos(at);
+    gui::SetNextWindowSize(Vec2(440, size.y));
+    gui::Begin("##uitktooltips", gui::WindowNoInputs | gui::WindowTopmost);
+    host->Draw("tips", Vec2(440, size.y));
+    gui::End();
 }
 
 std::unordered_map<const Texture*, void*>& UIToolkitHost::ExternalViews() {
@@ -170,8 +142,8 @@ std::unordered_map<const Texture*, void*>& UIToolkitHost::ExternalViews() {
     return *m;
 }
 
-void UIToolkitHost::Input(ImVec2 origin, bool hovered, bool active) {
-    ImGuiIO& io = ImGui::GetIO();
+void UIToolkitHost::Input(Vec2 origin, bool hovered, bool active) {
+    gui::IO& io = gui::GetIO();
     uitk::Panel& p = *panel_;
     float s = p.scale;
     Vec2 m{(io.MousePos.x - origin.x) / s, (io.MousePos.y - origin.y) / s};
@@ -182,38 +154,40 @@ void UIToolkitHost::Input(ImVec2 origin, bool hovered, bool active) {
     if (!hovered && !active && !captured && wasHovered_) p.PointerLeftPanel();
     wasHovered_ = hovered;
     for (int b = 0; b < 3; ++b) {
-        if (ImGui::IsMouseClicked(b) && hovered) {
-            p.PointerDown(m, b, std::max(1, (int)io.MouseClickedCount[b]), mods);
+        if (gui::IsMouseClicked(b) && hovered) {
+            p.PointerDown(m, b, std::max(1, io.MouseClickedCount[b]), mods);
             focused_ = true;
-        } else if (ImGui::IsMouseClicked(b) && !hovered) {
+        } else if (gui::IsMouseClicked(b) && !hovered) {
             if (focused_) p.SetFocus(nullptr);
             focused_ = false;
         }
-        if (ImGui::IsMouseReleased(b) && (hovered || active || captured || p.PointerCapture())) p.PointerUp(m, b, mods);
+        if (gui::IsMouseReleased(b) && (hovered || active || captured || p.PointerCapture())) p.PointerUp(m, b, mods);
     }
     if (hovered && (io.MouseWheel != 0 || io.MouseWheelH != 0)) p.Wheel(m, {-io.MouseWheelH, -io.MouseWheel}, mods);
     // An element focused from code (e.g. a search box) takes the keyboard while its window is focused.
-    if (!focused_ && p.Focused() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) focused_ = true;
-    if (focused_ && p.Focused() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-        for (ImGuiKey k : kKeys) {
-            if (ImGui::IsKeyPressed(k, true)) p.KeyDown(MapKey(k), mods);
-            if (ImGui::IsKeyReleased(k)) p.KeyUp(MapKey(k), mods);
+    bool windowFocused = gui::IsWindowFocused();
+    if (!focused_ && p.Focused() && windowFocused) focused_ = true;
+    if (focused_ && p.Focused() && windowFocused) {
+        for (int k : kKeys) {
+            if (gui::IsKeyPressed(k, true)) p.KeyDown(MapKey(k), mods);
+            if (gui::IsKeyReleased(k)) p.KeyUp(MapKey(k), mods);
         }
         if (p.WantsTextInput()) {
-            for (int i = 0; i < io.InputQueueCharacters.Size; ++i) p.TextInput(io.InputQueueCharacters[i]);
-            io.InputQueueCharacters.resize(0);
+            io.WantTextInput = true;
+            for (uint32_t c : io.InputQueueCharacters) p.TextInput(c);
+            io.InputQueueCharacters.clear();
         }
     }
     if (hovered || captured) {
         switch (p.CurrentCursor()) {
-            case uitk::Cursor::Text: ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput); break;
-            case uitk::Cursor::ResizeHorizontal: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW); break;
-            case uitk::Cursor::ResizeVertical: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS); break;
-            case uitk::Cursor::Link: ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); break;
-            case uitk::Cursor::Move: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll); break;
-            case uitk::Cursor::NotAllowed: ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed); break;
-            case uitk::Cursor::ResizeUpLeft: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE); break;
-            case uitk::Cursor::ResizeUpRight: ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW); break;
+            case uitk::Cursor::Text: gui::SetMouseCursor(gui::Cursor::Text); break;
+            case uitk::Cursor::ResizeHorizontal: gui::SetMouseCursor(gui::Cursor::ResizeEW); break;
+            case uitk::Cursor::ResizeVertical: gui::SetMouseCursor(gui::Cursor::ResizeNS); break;
+            case uitk::Cursor::Link: gui::SetMouseCursor(gui::Cursor::Hand); break;
+            case uitk::Cursor::Move: gui::SetMouseCursor(gui::Cursor::ResizeAll); break;
+            case uitk::Cursor::NotAllowed: gui::SetMouseCursor(gui::Cursor::NotAllowed); break;
+            case uitk::Cursor::ResizeUpLeft: gui::SetMouseCursor(gui::Cursor::ResizeNWSE); break;
+            case uitk::Cursor::ResizeUpRight: gui::SetMouseCursor(gui::Cursor::ResizeNESW); break;
             default: break;
         }
         std::string tip = p.ActiveTooltip();
@@ -221,246 +195,139 @@ void UIToolkitHost::Input(ImVec2 origin, bool hovered, bool active) {
     }
 }
 
-void UIToolkitHost::Emit(ImDrawList* dl, ImVec2 origin) {
-    ImGuiIO& io = ImGui::GetIO();
-    ImVec2 white = ImGui::GetFontTexUvWhitePixel();
-    ImVec2 clipMin = dl->GetClipRectMin(), clipMax = dl->GetClipRectMax();
-    std::vector<uint32_t> remap(list_.vertices.size(), UINT32_MAX);
-    std::vector<uint32_t> used;
+void UIToolkitHost::Emit(Vec2 origin) {
+    std::vector<gui::Vertex> tri;
     for (const uitk::DrawCommand& c : list_.commands) {
         if (c.indexCount == 0) continue;
-        ImVec2 a(std::max(clipMin.x, origin.x + c.clip.x), std::max(clipMin.y, origin.y + c.clip.y));
-        ImVec2 b(std::min(clipMax.x, origin.x + c.clip.Right()), std::min(clipMax.y, origin.y + c.clip.Bottom()));
-        if (b.x <= a.x || b.y <= a.y) continue;
-        dl->PushClipRect(a, b, false);
-        ImTextureRef tex = io.Fonts->TexRef;
-        bool solid = c.texture == nullptr;
-        if (!solid) {
+        gui::PushClipRect(Vec2(origin.x + c.clip.x, origin.y + c.clip.y), Vec2(origin.x + c.clip.Right(), origin.y + c.clip.Bottom()));
+        void* view = nullptr;
+        if (c.texture) {
             auto ext = ExternalViews().find(c.texture);
-            void* srv = ext != ExternalViews().end() ? ext->second : renderer_.TextureView(const_cast<Texture&>(*c.texture));
-            if (srv) tex = ImTextureRef((ImTextureID)(intptr_t)srv);
-            else solid = true;
+            if (ext != ExternalViews().end()) view = ext->second;
         }
-        dl->PushTexture(tex);
-        // Chunks under the 16-bit index limit.
-        uint32_t i = c.firstIndex, end = c.firstIndex + c.indexCount;
-        while (i < end) {
-            used.clear();
-            uint32_t chunkEnd = i;
-            while (chunkEnd < end && used.size() < 60000) {
-                for (int k = 0; k < 3; ++k) {
-                    uint32_t v = list_.indices[chunkEnd + k];
-                    if (remap[v] == UINT32_MAX) { remap[v] = (uint32_t)used.size(); used.push_back(v); }
-                }
-                chunkEnd += 3;
-            }
-            dl->PrimReserve((int)(chunkEnd - i), (int)used.size());
-            ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
-            for (uint32_t v : used) {
-                const uitk::DrawVertex& dv = list_.vertices[v];
-                ImU32 col = IM_COL32((int)std::clamp(dv.r * 255.0f + 0.5f, 0.0f, 255.0f), (int)std::clamp(dv.g * 255.0f + 0.5f, 0.0f, 255.0f),
-                                     (int)std::clamp(dv.b * 255.0f + 0.5f, 0.0f, 255.0f), (int)std::clamp(dv.a * 255.0f + 0.5f, 0.0f, 255.0f));
-                ImVec2 uv = solid ? white : ImVec2(dv.u, dv.v);
-                dl->PrimWriteVtx(ImVec2(origin.x + dv.x, origin.y + dv.y), uv, col);
-            }
-            for (uint32_t k = i; k < chunkEnd; ++k) dl->PrimWriteIdx((ImDrawIdx)(base + remap[list_.indices[k]]));
-            for (uint32_t v : used) remap[v] = UINT32_MAX;
-            i = chunkEnd;
+        tri.clear();
+        tri.reserve(c.indexCount);
+        for (uint32_t i = c.firstIndex; i < c.firstIndex + c.indexCount; ++i) {
+            const uitk::DrawVertex& dv = list_.vertices[list_.indices[i]];
+            tri.push_back({origin.x + dv.x, origin.y + dv.y, dv.u, dv.v, gui::FromColor({dv.r, dv.g, dv.b, dv.a})});
         }
-        dl->PopTexture();
-        dl->PopClipRect();
+        gui::AddTriangles(tri.data(), tri.size(), view ? nullptr : c.texture, view);
+        gui::PopClipRect();
     }
 }
 
-void UIToolkitHost::RunIMGUI(ImVec2 origin) {
-    std::vector<uitk::IMGUIContainer*> regions;
-    Root()->Visit([&](uitk::VisualElement* e) {
-        if (auto* c = dynamic_cast<uitk::IMGUIContainer*>(e); c && c->onGUI && !c->Style().displayNone) {
-            for (uitk::VisualElement* a = c; a; a = a->Parent()) if (a->Style().displayNone) return;
-            regions.push_back(c);
-        }
-    });
-    float s = panel_->scale;
-    ImVec2 savedCursor = ImGui::GetCursorScreenPos();
-    for (uitk::IMGUIContainer* c : regions) {
-        uitk::Rect r = c->WorldBound();
-        // Clip to the visible part of scrolling ancestors.
-        uitk::Rect vis = r;
-        for (uitk::VisualElement* a = c->Parent(); a; a = a->Parent())
-            if (a->Style().overflowHidden) vis = vis.Intersect(a->WorldBound());
-        // Unmeasured regions (height 0) still run once so their content height is known.
-        if (vis.w <= 0 || (r.h > 0 && vis.h <= 0)) continue;
-        ImGui::PushID(c);
-        ImGui::SetCursorScreenPos(ImVec2(origin.x + r.x * s, origin.y + r.y * s));
-        ImGui::PushClipRect(ImVec2(origin.x + vis.x * s, origin.y + vis.y * s), ImVec2(origin.x + vis.Right() * s, origin.y + vis.Bottom() * s), true);
-        ImGui::BeginGroup();
-        ImGui::PushItemWidth(r.w * s * 0.6f);
-        c->onGUI();
-        ImGui::PopItemWidth();
-        ImGui::EndGroup();
-        ImGui::PopClipRect();
-        float h = ImGui::GetItemRectSize().y / s;
-        if (c->autoHeight && std::fabs(h - c->contentHeight) > 0.5f) {
-            c->contentHeight = h;
-            char b[32];
-            std::snprintf(b, sizeof(b), "%gpx", std::ceil(h));
-            c->SetStyle("height", b);
-        }
-        ImGui::PopID();
-    }
-    ImGui::SetCursorScreenPos(savedCursor);
-}
-
-void UIToolkitHost::DrawDebugOverlay(ImVec2 origin, bool hovered) {
+void UIToolkitHost::DrawDebugOverlay(Vec2 origin, bool hovered) {
     uitk::Panel& p = *panel_;
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
     float s = p.scale;
-    auto box = [&](uitk::VisualElement* e, ImU32 fill, ImU32 line) {
+    bool any = false;
+    auto box = [&](uitk::VisualElement* e, gui::Col32 fill, gui::Col32 line) {
+        if (!any) { gui::BeginForeground(); any = true; }
         uitk::Rect r = e->WorldBound();
-        ImVec2 a(origin.x + r.x * s, origin.y + r.y * s), b(origin.x + r.Right() * s, origin.y + r.Bottom() * s);
-        dl->AddRectFilled(a, b, fill);
-        dl->AddRect(a, b, line);
+        Vec2 a(origin.x + r.x * s, origin.y + r.y * s), b(origin.x + r.Right() * s, origin.y + r.Bottom() * s);
+        gui::AddRectFilled(a, b, fill);
+        gui::AddRect(a, b, line);
         uitk::Rect c = e->ContentRect();   // content box (inside padding and border)
-        ImVec2 ca(a.x + c.x * s, a.y + c.y * s), cb(ca.x + c.w * s, ca.y + c.h * s);
-        if (c.w < r.w || c.h < r.h) dl->AddRect(ca, cb, IM_COL32(110, 220, 120, 200));
+        Vec2 ca(a.x + c.x * s, a.y + c.y * s), cb(ca.x + c.w * s, ca.y + c.h * s);
+        if (c.w < r.w || c.h < r.h) gui::AddRect(ca, cb, gui::Rgba(110, 220, 120, 200));
     };
     if (pickMode && hovered) {
-        ImGuiIO& io = ImGui::GetIO();
+        gui::IO& io = gui::GetIO();
         if (uitk::VisualElement* e = p.Pick({(io.MousePos.x - origin.x) / s, (io.MousePos.y - origin.y) / s})) {
-            box(e, IM_COL32(80, 150, 255, 50), IM_COL32(80, 150, 255, 255));
+            box(e, gui::Rgba(80, 150, 255, 50), gui::Rgba(80, 150, 255, 255));
             ShowTooltip(std::string(e->TypeName()) + (e->name.empty() ? "" : " #") + e->name);
         }
     }
     if (highlight)
         if (uitk::VisualElement* e = uitk::VisualElement::FromHandle(highlight); e && e->GetPanel() == &p)
-            box(e, IM_COL32(255, 170, 60, 45), IM_COL32(255, 170, 60, 255));
+            box(e, gui::Rgba(255, 170, 60, 45), gui::Rgba(255, 170, 60, 255));
+    if (any) gui::EndForeground();
 }
 
-void UIToolkitHost::Draw(const char* id, ImVec2 size) {
-    ImVec2 avail = ImGui::GetContentRegionAvail();
+namespace {
+Json PayloadJson(const std::string& type, const uint8_t* data, size_t size) {
+    Json j;
+    if (type == "PRISM_ASSET") j = {{"type", "asset"}, {"path", std::string((const char*)data, size ? size - 1 : 0)}};
+    else if (type == "PRISM_GO" && size >= sizeof(ObjectId)) j = {{"type", "gameObject"}, {"id", *(const ObjectId*)data}};
+    else if (type == "SG_PROPERTY") j = {{"type", "sgProperty"}, {"name", std::string((const char*)data, size ? size - 1 : 0)}};
+    return j;
+}
+}  // namespace
+
+void UIToolkitHost::Draw(const char* id, Vec2 size) {
+    Vec2 avail = gui::GetContentRegionAvail();
     if (size.x <= 0) size.x = avail.x;
     if (size.y <= 0) size.y = avail.y;
     size.x = std::max(size.x, 1.0f);
     size.y = std::max(size.y, 1.0f);
-    ImVec2 origin = ImGui::GetCursorScreenPos();
+    Vec2 origin = gui::GetCursorScreenPos();
     origin_ = origin;
     uitk::Panel& p = *panel_;
     Vec2 logical{size.x / p.scale, size.y / p.scale};
     if (logical.x != p.Size().x || logical.y != p.Size().y) p.SetSize(logical.x, logical.y);
-    ImGui::PushID(id);
-    // The panel is one ImGui item: it owns mouse input inside its rectangle (IMGUIContainers overlap it).
-    ImGui::SetNextItemAllowOverlap();
-    ImGui::InvisibleButton("##uitk", size, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-    bool active = ImGui::IsItemActive();
-    bool hovered = ImGui::IsItemHovered();
-    ImGuiIO& dio = ImGui::GetIO();
-    Vec2 dm{(dio.MousePos.x - origin.x) / p.scale, (dio.MousePos.y - origin.y) / p.scale};
-    auto payloadJson = [](const std::string& type, const void* data, int size) {
-        Json j;
-        if (type == "PRISM_ASSET") j = {{"type", "asset"}, {"path", std::string((const char*)data, (size_t)std::max(0, size - 1))}};
-        else if (type == "PRISM_GO" && size >= (int)sizeof(ObjectId)) j = {{"type", "gameObject"}, {"id", *(const ObjectId*)data}};
-        else if (type == "SG_PROPERTY") j = {{"type", "sgProperty"}, {"name", std::string((const char*)data, (size_t)std::max(0, size - 1))}};
-        return j;
-    };
-    // Drags that start on toolkit elements (rows, tiles) become ImGui drags other windows understand.
-    if (ImGui::IsItemActivated()) {
+    // The panel is one item: it owns mouse input inside its rectangle.
+    gui::ItemState item = gui::Item(std::string(id) + "#" + std::to_string((uintptr_t)this), origin, size);
+    bool active = item.active, hovered = item.hovered;
+    gui::IO& io = gui::GetIO();
+    Vec2 dm{(io.MousePos.x - origin.x) / p.scale, (io.MousePos.y - origin.y) / p.scale};
+    // Drags that start on toolkit elements (rows, tiles) carry a payload other panels understand.
+    if (item.activated && gui::IsMouseClicked(0)) {
         uitk::VisualElement* pe = p.Pick(dm);
         dragPressed_ = pe ? pe->Handle() : 0;
         drag_ = {};
         if (pe && dragSource && !dragSource(pe, drag_)) drag_ = {};
     }
-    if (active && !drag_.type.empty() && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoPreviewTooltip)) {
-        ImGui::SetDragDropPayload(drag_.type.c_str(), drag_.data.data(), drag_.data.size());
-        ShowDragLabel(drag_.label);
-        ImGui::EndDragDropSource();
+    if (active && !drag_.type.empty() && gui::IsMouseDragging(0)) {
+        gui::SetDragPayload({drag_.type, drag_.data, drag_.label});
         dragOwn_ = true;
     }
-    if (dragOwn_) {
-        // Drops inside the same panel are delivered here (ImGui never drops onto the source item).
-        bool inside = dio.MousePos.x >= origin.x && dio.MousePos.y >= origin.y && dio.MousePos.x < origin.x + size.x && dio.MousePos.y < origin.y + size.y;
-        uitk::VisualElement* target = inside ? p.Pick(dm) : nullptr;
-        if (target) {
-            uitk::Event e;
-            e.type = ImGui::IsMouseReleased(0) ? uitk::EventType::DragPerform : uitk::EventType::DragUpdated;
-            e.position = dm;
-            e.newValue = payloadJson(drag_.type, drag_.data.data(), (int)drag_.data.size());
-            if (!e.newValue.is_null()) target->SendEvent(e);
-        }
-        if (!ImGui::IsMouseDown(0)) { dragOwn_ = false; drag_ = {}; }
-    }
-    // ImGui drag & drop (assets, scene objects) onto toolkit elements.
-    if (ImGui::BeginDragDropTarget()) {
-        ImGuiIO& io = ImGui::GetIO();
-        Vec2 m{(io.MousePos.x - origin.x) / p.scale, (io.MousePos.y - origin.y) / p.scale};
-        if (uitk::VisualElement* target = p.Pick(m)) {
-            const ImGuiPayload* peek = ImGui::GetDragDropPayload();
-            auto payloadJson = [](const ImGuiPayload* pl) {
-                Json j;
-                if (pl->IsDataType("PRISM_ASSET")) j = {{"type", "asset"}, {"path", std::string((const char*)pl->Data, (size_t)std::max(0, pl->DataSize - 1))}};
-                else if (pl->IsDataType("PRISM_GO")) j = {{"type", "gameObject"}, {"id", *(const ObjectId*)pl->Data}};
-                else if (pl->IsDataType("SG_PROPERTY")) j = {{"type", "sgProperty"}, {"name", std::string((const char*)pl->Data, (size_t)std::max(0, pl->DataSize - 1))}};
-                return j;
-            };
-            if (peek) {
+    if (dragOwn_ && !gui::GetDragPayload()) { dragOwn_ = false; drag_ = {}; }
+    // Payloads over the panel: DragUpdated while hovering, DragPerform on release.
+    if (const gui::Payload* pl = gui::GetDragPayload()) {
+        bool inside = io.MousePos.x >= origin.x && io.MousePos.y >= origin.y && io.MousePos.x < origin.x + size.x && io.MousePos.y < origin.y + size.y;
+        bool topmost = hovered || (dragOwn_ && inside);
+        if (!topmost && inside && !gui::IsAnyItemActive()) topmost = gui::IsWindowHovered();
+        if (inside && topmost)
+            if (uitk::VisualElement* target = p.Pick(dm)) {
                 uitk::Event e;
-                e.type = uitk::EventType::DragUpdated;
-                e.position = m;
-                e.newValue = payloadJson(peek);
+                e.type = gui::IsDragDropped() ? uitk::EventType::DragPerform : uitk::EventType::DragUpdated;
+                e.position = dm;
+                e.newValue = PayloadJson(pl->type, pl->data.data(), pl->data.size());
                 if (!e.newValue.is_null()) target->SendEvent(e);
             }
-            for (const char* type : {"PRISM_ASSET", "PRISM_GO", "SG_PROPERTY"})
-                if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload(type, ImGuiDragDropFlags_AcceptNoDrawDefaultRect)) {
-                    uitk::Event e;
-                    e.type = uitk::EventType::DragPerform;
-                    e.position = m;
-                    e.newValue = payloadJson(pl);
-                    target->SendEvent(e);
-                }
-        }
-        ImGui::EndDragDropTarget();
     }
-    // ImGui widgets of IMGUIContainers take the mouse when they are hovered or in use.
-    if (ImGui::IsAnyItemActive() && !active) hovered = false;
-    // Popups may reach outside the panel (toolbar dropdowns, lists near a window's edge): they get an input window
-    // of their own on top and are painted in the foreground.
-    ImGuiViewport* vp = ImGui::GetMainViewport();
-    p.popupArea = {(vp->WorkPos.x - origin.x) / p.scale, (vp->WorkPos.y - origin.y) / p.scale, vp->WorkSize.x / p.scale, vp->WorkSize.y / p.scale};
+    // Popups may reach outside the panel (toolbar dropdowns, lists near a window's edge): they get a topmost window
+    // of their own for input and painting.
+    Vec2 vs = gui::ViewportSize();
+    p.popupArea = {(0 - origin.x) / p.scale, (0 - origin.y) / p.scale, vs.x / p.scale, vs.y / p.scale};
     bool escaping = false;
+    uitk::Rect popupRect{0, 0, 0, 0};
     if (p.Overlay()->ChildCount() > 0) {
         uint32_t first = p.Overlay()->ChildAt(0)->Handle();
         if (first != overlayFirst_) { overlayFirst_ = first; overlayFrames_ = 0; }
-        uitk::Rect u{0, 0, 0, 0};
         bool any = false;
         for (int i = 0; i < p.Overlay()->ChildCount(); ++i) {
             uitk::VisualElement* layer = p.Overlay()->ChildAt(i);
             for (int j = 0; j < layer->ChildCount(); ++j) {
                 uitk::Rect r = layer->ChildAt(j)->WorldBound();
-                if (!any) { u = r; any = true; continue; }
-                float x0 = std::min(u.x, r.x), y0 = std::min(u.y, r.y);
-                u = {x0, y0, std::max(u.Right(), r.Right()) - x0, std::max(u.Bottom(), r.Bottom()) - y0};
+                if (!any) { popupRect = r; any = true; continue; }
+                float x0 = std::min(popupRect.x, r.x), y0 = std::min(popupRect.y, r.y);
+                popupRect = {x0, y0, std::max(popupRect.Right(), r.Right()) - x0, std::max(popupRect.Bottom(), r.Bottom()) - y0};
             }
         }
-        escaping = any && (u.x < 0 || u.y < 0 || u.Right() > p.Size().x + 0.5f || u.Bottom() > p.Size().y + 0.5f);
+        escaping = any && (popupRect.x < 0 || popupRect.y < 0 || popupRect.Right() > p.Size().x + 0.5f || popupRect.Bottom() > p.Size().y + 0.5f);
         if (escaping) {
-            ImVec2 a(origin.x + u.x * p.scale, origin.y + u.y * p.scale), sz(u.w * p.scale, u.h * p.scale);
-            ImGui::SetNextWindowPos(a);
-            ImGui::SetNextWindowSize(sz);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+            Vec2 a(origin.x + popupRect.x * p.scale, origin.y + popupRect.y * p.scale), sz(popupRect.w * p.scale, popupRect.h * p.scale);
+            gui::SetNextWindowPos(a);
+            gui::SetNextWindowSize(sz);
             std::string wid = std::string("##uitkpopup_") + id + std::to_string((uintptr_t)this);
-            ImGui::Begin(wid.c_str(), nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings |
-                                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking |
-                                                   ImGuiWindowFlags_NoMove);
-            ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-            ImGui::InvisibleButton("##hit", sz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-            bool ph = ImGui::IsItemHovered(), pa = ImGui::IsItemActive();
-            ImGui::End();
-            ImGui::PopStyleVar(2);
-            hovered = hovered || ph;
-            active = active || pa;
+            gui::Begin(wid, gui::WindowTopmost | gui::WindowNoFocusOnAppearing);
+            gui::ItemState pi = gui::Item("##hit", a, sz);
+            gui::End();
+            hovered = hovered || pi.hovered;
+            active = active || pi.active;
         }
         // A click outside the panel and its popups closes them (not the click that opened them).
-        if (overlayFrames_ > 0 && !hovered && !active && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) uitk::CloseMenus(p);
+        if (overlayFrames_ > 0 && !hovered && !active && (gui::IsMouseClicked(0) || gui::IsMouseClicked(1))) uitk::CloseMenus(p);
         ++overlayFrames_;
     } else {
         overlayFrames_ = 0;
@@ -468,9 +335,8 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
     }
     // Pick mode (UI Toolkit Debugger): clicks select elements instead of reaching the panel.
     if (pickMode && hovered) {
-        if (ImGui::IsMouseClicked(0)) {
-            ImGuiIO& io = ImGui::GetIO();
-            uitk::VisualElement* e = p.Pick({(io.MousePos.x - origin.x) / p.scale, (io.MousePos.y - origin.y) / p.scale});
+        if (gui::IsMouseClicked(0)) {
+            uitk::VisualElement* e = p.Pick(dm);
             pickMode = false;
             if (e && onPick) onPick(&p, e);
         }
@@ -489,30 +355,29 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
         for (ImmediateGui* g : imm) g->build(g);
     }
     if (beforePaint) beforePaint();
-    p.Update(ImGui::GetIO().DeltaTime);
+    p.Update(io.DeltaTime);
     p.PaintRoot(list_);
-    // Toolkit content never paints outside its panel (escaping popups go to the foreground list below).
-    ImGui::PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
-    Emit(ImGui::GetWindowDrawList(), origin);
-    ImGui::SetCursorScreenPos(origin);
-    // While a popup is open, immediate-mode widgets below it must not take the mouse.
+    // Toolkit content never paints outside its panel (escaping popups go to their own window).
+    gui::PushClipRect(origin, Vec2(origin.x + size.x, origin.y + size.y));
+    Emit(origin);
     bool popup = p.Overlay()->ChildCount() > 0;
-    if (popup) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
-    RunIMGUI(origin);
-    if (popup) ImGui::PopItemFlag();
     if (popup && !escaping) {
         p.PaintOverlay(list_);
-        Emit(ImGui::GetWindowDrawList(), origin);
+        Emit(origin);
     }
-    ImGui::PopClipRect();
+    gui::PopClipRect();
     if (popup && escaping) {
+        std::string wid = std::string("##uitkpopup_") + id + std::to_string((uintptr_t)this);
+        Vec2 a(origin.x + popupRect.x * p.scale, origin.y + popupRect.y * p.scale);
+        gui::SetNextWindowPos(a);
+        gui::SetNextWindowSize(Vec2(popupRect.w * p.scale, popupRect.h * p.scale));
+        gui::Begin(wid, gui::WindowTopmost | gui::WindowNoFocusOnAppearing);
         p.PaintOverlay(list_);
-        Emit(ImGui::GetForegroundDrawList(), origin);
+        Emit(origin);
+        gui::End();
     }
     DrawDebugOverlay(origin, hovered);
-    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + size.y));
-    ImGui::Dummy(ImVec2(0, 0));
-    ImGui::PopID();
+    gui::SetCursorScreenPos(Vec2(origin.x, origin.y + size.y));
 }
 
 }  // namespace prism::editor

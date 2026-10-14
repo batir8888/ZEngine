@@ -73,8 +73,8 @@ const char* kSamplesUxml = R"UXML(<ui:UXML xmlns:ui="UnityEngine.UIElements">
 }  // namespace
 
 void EditorApp::DrawUIToolkitSamples() {
-    ImGui::SetNextWindowSize(ImVec2(460, 640), ImGuiCond_FirstUseEver);
-    if (!DockBegin("UI Toolkit Samples", &showUitkSamples_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(460, 640));
+    if (!DockBegin("UI Toolkit Samples", &showUitkSamples_)) { gui::End(); return; }
     if (!uitkSamples_) {
         uitkSamples_ = std::make_unique<UIToolkitHost>(renderer_, "UI Toolkit Samples");
         auto doc = uitk::VisualTreeAsset::Parse(kSamplesUxml, "builtin:samples.uxml");
@@ -116,7 +116,7 @@ void EditorApp::DrawUIToolkitSamples() {
         list->SetItemCount(10000);
     }
     uitkSamples_->Draw("samples");
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

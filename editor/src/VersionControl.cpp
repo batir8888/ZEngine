@@ -1,8 +1,9 @@
 // Version control (FR-COL-02): status of project files (badges in Project, Inspector), commit, revert, pull/push,
 // history, diff and locks through the selected VcsProvider. Tool calls run in the background.
 #include "EditorApp.h"
+#include "ImTk.h"
+#include "Gui.h"
 #include "DockUITK.h"
-#include "imgui.h"
 
 namespace prism::editor {
 
@@ -84,7 +85,7 @@ void EditorApp::VcsTick() {
         vcs_.selected.erase(std::remove_if(vcs_.selected.begin(), vcs_.selected.end(),
                                            [&](const std::string& s2) { return !vcs_.badges.contains(s2); }), vcs_.selected.end());
     }
-    double now = ImGui::GetTime();
+    double now = gui::GetTime();
     if (!vcs_.status.valid() && !vcs_.op.valid() && now >= vcs_.nextRefresh) {
         vcs_.nextRefresh = now + (showVcs_ ? 4.0 : 10.0);
         fs::path root = AssetDatabase::Get().ProjectRoot();
@@ -104,27 +105,6 @@ const VcsState* EditorApp::VcsStateOf(const std::string& path) const {
     return it == vcs_.badges.end() ? nullptr : &it->second;
 }
 
-void EditorApp::DrawVcsBadge(ImDrawList* dl, const std::string& path, ImVec2 corner) {
-    const VcsState* s = VcsStateOf(path);
-    bool locked = vcs_.locks.contains(path);
-    if (!s && !locked) return;
-    const char* g = "M";
-    ImU32 col = IM_COL32(240, 170, 60, 255);
-    if (locked) { g = "L"; col = IM_COL32(220, 90, 90, 255); }
-    else switch (*s) {
-        case VcsState::Added: g = "+"; col = IM_COL32(90, 200, 110, 255); break;
-        case VcsState::Untracked: g = "?"; col = IM_COL32(150, 150, 160, 255); break;
-        case VcsState::Deleted: g = "-"; col = IM_COL32(230, 80, 80, 255); break;
-        case VcsState::Conflicted: g = "!"; col = IM_COL32(230, 80, 220, 255); break;
-        case VcsState::Renamed: g = "R"; col = IM_COL32(110, 170, 240, 255); break;
-        default: break;
-    }
-    float r = 8;
-    ImVec2 c(corner.x - r, corner.y - r);
-    dl->AddCircleFilled(c, r, col, 16);
-    ImVec2 ts = ImGui::CalcTextSize(g);
-    dl->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), IM_COL32(20, 20, 24, 255), g);
-}
 
 void EditorApp::VcsRequestRevert(const std::vector<std::string>& paths) {
     if (paths.empty()) return;
@@ -138,24 +118,8 @@ void EditorApp::VcsConfirmRevert() {
 }
 
 void EditorApp::DrawVcsPopups() {
-    {
-        if (!vcs_.confirmRevert.empty())
-            ToolkitModal("Revert Changes##vcs", ImVec2(520, 0), [this](UITKForm& f) { BuildVcsRevertUI(f); }, [this] { return !vcs_.confirmRevert.empty(); });
-        return;
-    }
-    if (!vcs_.confirmRevert.empty() && !ImGui::IsPopupOpen("Revert Changes##vcs")) ImGui::OpenPopup("Revert Changes##vcs");
-    if (ImGui::BeginPopupModal("Revert Changes##vcs", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Discard local changes to %zu file(s)? This cannot be undone.", vcs_.confirmRevert.size());
-        for (size_t i = 0; i < vcs_.confirmRevert.size() && i < 8; ++i) ImGui::BulletText("%s", vcs_.confirmRevert[i].c_str());
-        if (vcs_.confirmRevert.size() > 8) ImGui::TextDisabled("...");
-        if (ImGui::Button("Revert", ImVec2(110, 0))) {
-            VcsConfirmRevert();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(110, 0))) { vcs_.confirmRevert.clear(); ImGui::CloseCurrentPopup(); }
-        ImGui::EndPopup();
-    }
+    if (!vcs_.confirmRevert.empty())
+        ToolkitModal("Revert Changes##vcs", Vec2(520, 0), [this](UITKForm& f) { BuildVcsRevertUI(f); }, [this] { return !vcs_.confirmRevert.empty(); });
 }
 
 // Inspector section for the selected asset.
@@ -164,16 +128,16 @@ void EditorApp::DrawVcsAssetInfo(const std::string& path) {
     if (!p || !vcs_.isRepo) return;
     const VcsState* s = VcsStateOf(path);
     auto lk = vcs_.locks.find(path);
-    ImGui::TextDisabled("%s: %s%s%s", p->Name(), s ? VcsStateName(*s) : "Unchanged", lk != vcs_.locks.end() ? ", locked by " : "",
+    ui::TextDisabled("%s: %s%s%s", p->Name(), s ? VcsStateName(*s) : "Unchanged", lk != vcs_.locks.end() ? ", locked by " : "",
                         lk != vcs_.locks.end() ? lk->second.c_str() : "");
     bool busy = vcs_.op.valid();
-    ImGui::BeginDisabled(busy);
+    ui::BeginDisabled(busy);
     if (s && *s != VcsState::Untracked) {
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Revert##vcsasset")) VcsRequestRevert({path});
+        ui::SameLine();
+        if (ui::SmallButton("Revert##vcsasset")) VcsRequestRevert({path});
     }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("History##vcsasset")) {
+    ui::SameLine();
+    if (ui::SmallButton("History##vcsasset")) {
         showVcs_ = true;
         vcs_.tab = 1;
         vcs_.historyPath = path;
@@ -181,21 +145,21 @@ void EditorApp::DrawVcsAssetInfo(const std::string& path) {
         pendingFocusWindow_ = "Version Control";
     }
     if (vcs_.locksSupported) {
-        ImGui::SameLine();
+        ui::SameLine();
         bool locked = lk != vcs_.locks.end();
-        if (ImGui::SmallButton(locked ? "Unlock##vcsasset" : "Lock##vcsasset")) {
+        if (ui::SmallButton(locked ? "Unlock##vcsasset" : "Lock##vcsasset")) {
             auto files = Vcs::WithMetaFiles(AssetDatabase::Get().ProjectRoot(), {path});
             VcsRun(locked ? "Unlock" : "Lock", [files, locked](VcsProvider& pr, const fs::path& root) { return pr.Lock(root, files, !locked); });
         }
     }
-    ImGui::EndDisabled();
+    ui::EndDisabled();
 }
 
 void EditorApp::DrawVersionControl() {
-    ImGui::SetNextWindowSize(ImVec2(760, 520), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Version Control", &showVcs_)) { ImGui::End(); return; }
+    gui::SetNextWindowSize(Vec2(760, 520));
+    if (!DockBegin("Version Control", &showVcs_)) { gui::End(); return; }
     ToolkitWindow("Version Control", [this](UITKForm& f) { BuildVersionControlUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

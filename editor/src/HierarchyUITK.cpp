@@ -151,7 +151,7 @@ void EditorApp::DrawUITKHierarchy() {
             auto toggleFlag = [this, rowRaw](bool eyeToggle) {
                 GameObject* go = Engine::Get().GetScene().Find(rowRaw->userJson.value("id", 0u));
                 if (!go) return;
-                bool alt = ImGui::GetIO().KeyAlt;
+                bool alt = gui::GetIO().KeyAlt;
                 if (eyeToggle) SetSceneFlag(sceneHidden_, *go, !IsSceneHidden(go->id), !alt);
                 else SetSceneFlag(scenePickLocked_, *go, scenePickLocked_.count(go->id) == 0, !alt);
                 SaveSceneVisibility();
@@ -329,9 +329,9 @@ void EditorApp::DrawUITKHierarchy() {
             if (GameObject* go = Engine::Get().GetScene().Find(id)) DrawHierarchyContextItems(*go);
         });
     }
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !uitkHierarchy_->Panel().WantsTextInput()) {
-        if (ImGui::IsKeyPressed(ImGuiKey_F2) && selected_) { renamingObject_ = selected_; focusRename_ = true; }
-        if (ImGui::IsKeyPressed(ImGuiKey_F) && selected_) FocusSelection();
+    if (gui::IsWindowFocused() && !uitkHierarchy_->Panel().WantsTextInput()) {
+        if (gui::IsKeyPressed(gui::Function(2)) && selected_) { renamingObject_ = selected_; focusRename_ = true; }
+        if (gui::IsKeyPressed(gui::Letter('F')) && selected_) FocusSelection();
     }
 }
 

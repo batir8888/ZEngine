@@ -1502,6 +1502,13 @@ void Renderer::FlushLines(const ViewParams& vp) {
 }
 
 // --------------------------------- UI ----------------------------------------
+void Renderer::DrawUIGamma(const UIDrawData& data) {
+    // The UNORM view of the back buffer: colours and blending in gamma space (as UI toolkits expect).
+    RenderTarget t = bbTarget_;
+    t.rtv = bbRtv_;
+    DrawUI(data, t);
+}
+
 void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
     if (data.vertices.empty() || !rt.rtv) return;
     PRISM_PROFILE("Render.UI");
@@ -1544,7 +1551,8 @@ void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
     context_->OMSetDepthStencilState(dsOff_.Get(), 0);
     for (const UIBatch& b : data.batches) {
         ID3D11ShaderResourceView* srv = whiteSrv_.Get();
-        if (b.texture) {
+        if (b.view) srv = (ID3D11ShaderResourceView*)b.view;
+        else if (b.texture) {
             if (ID3D11ShaderResourceView* t = TextureView(*b.texture)) srv = t;
         }
         context_->PSSetShaderResources(0, 1, &srv);

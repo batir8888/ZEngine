@@ -2,13 +2,13 @@
 // properties, keywords), node inspector, main / node previews, undo, generated code. Opens .shadergraph and
 // .shadersubgraph assets.
 #include "EditorApp.h"
+#include "Gui.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 #include "ImTk.h"
 #include "CanvasUITK.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/ShaderGraph.h"
 
 #include <cmath>
@@ -22,27 +22,27 @@ const char* kMainMaterialRef = "5ead0000000000000000000000000002";
 const char* kNodeShaderRef = "5ead0000000000000000000000000003";
 const char* kNodeMaterialRef = "5ead0000000000000000000000000004";
 
-ImU32 CategoryColor(const std::string& type) {
+gui::Col32 CategoryColor(const std::string& type) {
     for (auto& t : ShaderGraphNodeTypes()) {
         if (t.type != type) continue;
-        if (t.category == "Input") return IM_COL32(60, 120, 70, 255);
-        if (t.category == "Texture") return IM_COL32(110, 70, 140, 255);
-        if (t.category == "Math") return IM_COL32(55, 90, 150, 255);
-        if (t.category == "Channel") return IM_COL32(150, 100, 40, 255);
-        if (t.category == "Procedural") return IM_COL32(40, 120, 120, 255);
-        return IM_COL32(90, 90, 100, 255);
+        if (t.category == "Input") return gui::Rgba(60, 120, 70, 255);
+        if (t.category == "Texture") return gui::Rgba(110, 70, 140, 255);
+        if (t.category == "Math") return gui::Rgba(55, 90, 150, 255);
+        if (t.category == "Channel") return gui::Rgba(150, 100, 40, 255);
+        if (t.category == "Procedural") return gui::Rgba(40, 120, 120, 255);
+        return gui::Rgba(90, 90, 100, 255);
     }
-    return IM_COL32(150, 60, 60, 255);   // outputs
+    return gui::Rgba(150, 60, 60, 255);   // outputs
 }
 
-ImU32 PortColor(int dims) {
+gui::Col32 PortColor(int dims) {
     switch (dims) {
-        case 0: return IM_COL32(220, 120, 220, 255);
-        case 1: return IM_COL32(130, 200, 255, 255);
-        case 2: return IM_COL32(140, 230, 140, 255);
-        case 3: return IM_COL32(250, 230, 120, 255);
-        case 4: return IM_COL32(250, 160, 200, 255);
-        default: return IM_COL32(200, 200, 200, 255);
+        case 0: return gui::Rgba(220, 120, 220, 255);
+        case 1: return gui::Rgba(130, 200, 255, 255);
+        case 2: return gui::Rgba(140, 230, 140, 255);
+        case 3: return gui::Rgba(250, 230, 120, 255);
+        case 4: return gui::Rgba(250, 160, 200, 255);
+        default: return gui::Rgba(200, 200, 200, 255);
     }
 }
 
@@ -201,26 +201,26 @@ void EditorApp::OpenAddNodeMenu() {
         for (auto& t : ShaderGraphNodeTypes())
             if (t.category == cat) items.push_back({std::string(cat) + " / " + t.type, t.type});
     for (auto& p : graph_.graph.properties) items.push_back({"Property / " + p.name, "Property:" + p.name});
-    OpenSearchList(std::move(items), [this](const Json& v) { if (v.is_string()) CreateGraphNode(v.get<std::string>()); }, ImGui::GetIO().MousePos, 300);
+    OpenSearchList(std::move(items), [this](const Json& v) { if (v.is_string()) CreateGraphNode(v.get<std::string>()); }, gui::GetIO().MousePos, 300);
 }
 
 void EditorApp::DrawShaderGraphWindow() {
-    ImGui::SetNextWindowSize(ImVec2(1200, 720), ImGuiCond_FirstUseEver);
+    gui::SetNextWindowSize(Vec2(1200, 720));
     std::string title = "Shader Graph###ShaderGraph";
-    if (!DockBegin(title.c_str(), &graph_.open, (graph_.dirty ? ImGuiWindowFlags_UnsavedDocument : 0))) {
-        ImGui::End();
+    if (!DockBegin(title.c_str(), &graph_.open, (graph_.dirty ? 0 : 0))) {
+        gui::End();
         return;
     }
     ShaderGraph& g = graph_.graph;
     if (graph_.lastState.is_null()) graph_.lastState = g.ToJson();
-    bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-    ImGuiIO& io = ImGui::GetIO();
+    bool focused = gui::IsWindowFocused();
+    gui::IO& io = gui::GetIO();
 
-    // ---- toolbar: a UI Toolkit strip (the IMGUI version is a menu bar)
+    // ---- toolbar: a UI Toolkit strip
     ToolkitWindow("Shader Graph Toolbar", [this](UITKForm& f) { BuildShaderGraphToolbarUI(f); }, nullptr, 30);
-    if (focused && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) SaveShaderGraph();
-    if (focused && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false) && !io.WantTextInput) graph_.wantUndo = true;
-    if (focused && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false) && !io.WantTextInput) graph_.wantRedo = true;
+    if (focused && io.KeyCtrl && gui::IsKeyPressed(gui::Letter('S'), false)) SaveShaderGraph();
+    if (focused && io.KeyCtrl && gui::IsKeyPressed(gui::Letter('Z'), false) && !io.WantTextInput) graph_.wantUndo = true;
+    if (focused && io.KeyCtrl && gui::IsKeyPressed(gui::Letter('Y'), false) && !io.WantTextInput) graph_.wantRedo = true;
     if (graph_.wantUndo && !graph_.undo.empty()) {
         graph_.redo.push_back(g.ToJson());
         ShaderGraph::FromJson(graph_.undo.back(), g);
@@ -242,37 +242,37 @@ void EditorApp::DrawShaderGraphWindow() {
 
     // ---- blackboard ----
     {
-        ImVec2 at = ImGui::GetCursorScreenPos();
-        ToolkitWindow("Shader Graph Blackboard", [this](UITKForm& f) { BuildShaderGraphBlackboardUI(f); }, nullptr, ImGui::GetContentRegionAvail().y, 250);
-        ImGui::SetCursorScreenPos(ImVec2(at.x + 250 + ImGui::GetStyle().ItemSpacing.x, at.y));
+        Vec2 at = gui::GetCursorScreenPos();
+        ToolkitWindow("Shader Graph Blackboard", [this](UITKForm& f) { BuildShaderGraphBlackboardUI(f); }, nullptr, gui::GetContentRegionAvail().y, 250);
+        gui::SetCursorScreenPos(Vec2(at.x + 250 + 8.0f, at.y));
     }
 
     // ---- canvas (a UI Toolkit canvas) ----
     float rightW = 290;
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    const ImVec2 canvasAt = ImGui::GetCursorScreenPos();
+    Vec2 avail = gui::GetContentRegionAvail();
+    const Vec2 canvasAt = gui::GetCursorScreenPos();
     const float canvasW = std::max(100.0f, avail.x - rightW - 8);
     int deleteNode = -1;
     bool openAddMenu = false;
     static UITKCanvas* canvas = new UITKCanvas("Shader Graph");
-    canvas->Draw(renderer_, "##canvas", ImVec2(canvasW, avail.y), [&](UITKCanvas& dl) {
-        const ImVec2 c0 = dl.Origin(), csize = dl.Size();
-        const ImVec2 m = dl.mouse;
+    canvas->Draw(renderer_, "##canvas", Vec2(canvasW, avail.y), [&](UITKCanvas& dl) {
+        const Vec2 c0 = dl.Origin(), csize = dl.Size();
+        const Vec2 m = dl.mouse;
         // Pan: middle drag, or right drag that did not start a link.
         if (dl.Dragging(2) || (dl.Dragging(1) && graph_.dragFromNode < 0)) {
             graph_.pan.x += dl.mouseDelta.x;
             graph_.pan.y += dl.mouseDelta.y;
             graph_.panned = true;
         }
-        ImVec2 origin(c0.x + graph_.pan.x, c0.y + graph_.pan.y);
+        Vec2 origin(c0.x + graph_.pan.x, c0.y + graph_.pan.y);
         auto portPos = [&](const SGNode& n, int port, bool output) {
-            return ImVec2(origin.x + n.x + (output ? kNodeWidth : 0), origin.y + n.y + kTitleH + port * kRowH + kRowH * 0.5f + 3);
+            return Vec2(origin.x + n.x + (output ? kNodeWidth : 0), origin.y + n.y + kTitleH + port * kRowH + kRowH * 0.5f + 3);
         };
         // Inline default of an unconnected input: the field's span (empty when the row has no room).
         struct Field { float x0 = 0, x1 = 0, y = 0; int dims = 0; float v[4] = {0, 0, 0, 0}; };
         auto fieldOf = [&](const SGNode& n, const std::vector<SGPort>& ins, size_t outsCount, size_t i, Field& f) {
             if (g.InputEdge(n.id, (int)i) || ins[i].dims <= 0 || !ins[i].special.empty()) return false;
-            ImVec2 pp = portPos(n, (int)i, false);
+            Vec2 pp = portPos(n, (int)i, false);
             f.dims = ins[i].dims < 0 ? 1 : ins[i].dims;
             std::memcpy(f.v, ins[i].def, sizeof(f.v));
             std::string key = "in." + ins[i].name;
@@ -294,7 +294,7 @@ void EditorApp::DrawShaderGraphWindow() {
                 auto ins = g.Inputs(n);
                 auto outs = g.Outputs(n);
                 for (size_t i = 0; i < ins.size() && hitKind == HitNone; ++i) {
-                    ImVec2 pp = portPos(n, (int)i, false);
+                    Vec2 pp = portPos(n, (int)i, false);
                     if (std::fabs(m.x - pp.x) <= 7 && std::fabs(m.y - pp.y) <= 7) { hitKind = HitIn; hitNode = n.id; hitPort = (int)i; }
                     Field f;
                     if (hitKind == HitNone && fieldOf(n, ins, outs.size(), i, f) && m.x >= f.x0 && m.x < f.x1 && std::fabs(m.y - f.y) <= 8) {
@@ -305,7 +305,7 @@ void EditorApp::DrawShaderGraphWindow() {
                     }
                 }
                 for (size_t o = 0; o < outs.size() && hitKind == HitNone; ++o) {
-                    ImVec2 pp = portPos(n, (int)o, true);
+                    Vec2 pp = portPos(n, (int)o, true);
                     if (std::fabs(m.x - pp.x) <= 7 && std::fabs(m.y - pp.y) <= 7) { hitKind = HitOut; hitNode = n.id; hitPort = (int)o; }
                 }
                 if (hitKind != HitNone) break;
@@ -319,19 +319,19 @@ void EditorApp::DrawShaderGraphWindow() {
         }
 
         // ---- drawing
-        dl.AddRectFilled(c0, ImVec2(c0.x + csize.x, c0.y + csize.y), IM_COL32(28, 29, 33, 255));
-        for (float x = std::fmod(graph_.pan.x, 32.0f); x < csize.x; x += 32) dl.AddLine(ImVec2(c0.x + x, c0.y), ImVec2(c0.x + x, c0.y + csize.y), IM_COL32(40, 42, 47, 255));
-        for (float y = std::fmod(graph_.pan.y, 32.0f); y < csize.y; y += 32) dl.AddLine(ImVec2(c0.x, c0.y + y), ImVec2(c0.x + csize.x, c0.y + y), IM_COL32(40, 42, 47, 255));
+        dl.AddRectFilled(c0, Vec2(c0.x + csize.x, c0.y + csize.y), gui::Rgba(28, 29, 33, 255));
+        for (float x = std::fmod(graph_.pan.x, 32.0f); x < csize.x; x += 32) dl.AddLine(Vec2(c0.x + x, c0.y), Vec2(c0.x + x, c0.y + csize.y), gui::Rgba(40, 42, 47, 255));
+        for (float y = std::fmod(graph_.pan.y, 32.0f); y < csize.y; y += 32) dl.AddLine(Vec2(c0.x, c0.y + y), Vec2(c0.x + csize.x, c0.y + y), gui::Rgba(40, 42, 47, 255));
         // Links.
         for (const SGEdge& e : g.edges) {
             const SGNode* a = g.Find(e.fromNode);
             const SGNode* b = g.Find(e.toNode);
             if (!a || !b) continue;
-            ImVec2 p0 = portPos(*a, e.fromPort, true), p1 = portPos(*b, e.toPort, false);
+            Vec2 p0 = portPos(*a, e.fromPort, true), p1 = portPos(*b, e.toPort, false);
             auto outs = g.Outputs(*a);
-            ImU32 col = e.fromPort < (int)outs.size() ? PortColor(outs[e.fromPort].dims) : IM_COL32(200, 200, 200, 255);
+            gui::Col32 col = e.fromPort < (int)outs.size() ? PortColor(outs[e.fromPort].dims) : gui::Rgba(200, 200, 200, 255);
             float dx = std::max(40.0f, std::fabs(p1.x - p0.x) * 0.5f);
-            dl.AddBezierCubic(p0, ImVec2(p0.x + dx, p0.y), ImVec2(p1.x - dx, p1.y), p1, col, 2.5f);
+            dl.AddBezierCubic(p0, Vec2(p0.x + dx, p0.y), Vec2(p1.x - dx, p1.y), p1, col, 2.5f);
         }
         // Nodes.
         for (size_t ni = 0; ni < g.nodes.size(); ++ni) {
@@ -339,60 +339,60 @@ void EditorApp::DrawShaderGraphWindow() {
             auto ins = g.Inputs(n);
             auto outs = g.Outputs(n);
             float h = NodeHeight(g, n);
-            ImVec2 a(origin.x + n.x, origin.y + n.y), b(a.x + kNodeWidth, a.y + h);
+            Vec2 a(origin.x + n.x, origin.y + n.y), b(a.x + kNodeWidth, a.y + h);
             if (b.x < c0.x || a.x > c0.x + csize.x || b.y < c0.y || a.y > c0.y + csize.y) continue;
             bool sel = graph_.selected == n.id;
-            dl.AddRectFilled(a, b, IM_COL32(48, 50, 56, 245), 6);
-            dl.AddRectFilled(a, ImVec2(b.x, a.y + kTitleH), CategoryColor(n.type), 6);
-            dl.AddRectFilled(ImVec2(a.x, a.y + kTitleH - 6), ImVec2(b.x, a.y + kTitleH), CategoryColor(n.type));   // square lower corners
-            dl.AddRect(a, b, sel ? IM_COL32(255, 200, 80, 255) : IM_COL32(20, 20, 24, 255), 6, sel ? 2.0f : 1.0f);
-            dl.AddText(ImVec2(a.x + 8, a.y + 4), IM_COL32(240, 240, 245, 255), NodeTitle(g, n));
-            if (graph_.previewNode == n.id) dl.AddText(ImVec2(b.x - 18, a.y + 4), IM_COL32(255, 220, 120, 255), "P");
+            dl.AddRectFilled(a, b, gui::Rgba(48, 50, 56, 245), 6);
+            dl.AddRectFilled(a, Vec2(b.x, a.y + kTitleH), CategoryColor(n.type), 6);
+            dl.AddRectFilled(Vec2(a.x, a.y + kTitleH - 6), Vec2(b.x, a.y + kTitleH), CategoryColor(n.type));   // square lower corners
+            dl.AddRect(a, b, sel ? gui::Rgba(255, 200, 80, 255) : gui::Rgba(20, 20, 24, 255), 6, sel ? 2.0f : 1.0f);
+            dl.AddText(Vec2(a.x + 8, a.y + 4), gui::Rgba(240, 240, 245, 255), NodeTitle(g, n));
+            if (graph_.previewNode == n.id) dl.AddText(Vec2(b.x - 18, a.y + 4), gui::Rgba(255, 220, 120, 255), "P");
             // Inputs (with inline defaults when not connected).
             for (size_t i = 0; i < ins.size(); ++i) {
-                ImVec2 pp = portPos(n, (int)i, false);
+                Vec2 pp = portPos(n, (int)i, false);
                 bool connected = g.InputEdge(n.id, (int)i) != nullptr;
                 bool hot = (hitKind == HitIn && hitNode == n.id && hitPort == (int)i);
-                ImU32 pc = PortColor(ins[i].dims);
+                gui::Col32 pc = PortColor(ins[i].dims);
                 if (connected) dl.AddCircleFilled(pp, 5, pc);
                 else dl.AddCircle(pp, 5, pc, 1.5f);
-                if (hot) dl.AddCircle(pp, 7.5f, IM_COL32(255, 255, 255, 160), 1.0f);
-                dl.AddText(ImVec2(pp.x + 9, pp.y - 7), IM_COL32(210, 210, 215, 255), ins[i].name);
+                if (hot) dl.AddCircle(pp, 7.5f, gui::Rgba(255, 255, 255, 160), 1.0f);
+                dl.AddText(Vec2(pp.x + 9, pp.y - 7), gui::Rgba(210, 210, 215, 255), ins[i].name);
                 Field f;
                 if (!fieldOf(n, ins, outs.size(), i, f)) continue;
                 float cw = (f.x1 - f.x0) / f.dims;
                 for (int c = 0; c < f.dims; ++c) {
-                    ImVec2 fa(f.x0 + c * cw, f.y - 8), fb(f.x0 + (c + 1) * cw - 2, f.y + 8);
+                    Vec2 fa(f.x0 + c * cw, f.y - 8), fb(f.x0 + (c + 1) * cw - 2, f.y + 8);
                     bool active = graph_.fieldNode == n.id && graph_.fieldPort == (int)i && graph_.fieldComp == c;
                     bool over = hitKind == HitField && hitNode == n.id && hitPort == (int)i && hitComp == c;
-                    dl.AddRectFilled(fa, fb, active ? IM_COL32(58, 74, 105, 255) : over ? IM_COL32(44, 46, 54, 255) : IM_COL32(32, 33, 38, 255), 3);
+                    dl.AddRectFilled(fa, fb, active ? gui::Rgba(58, 74, 105, 255) : over ? gui::Rgba(44, 46, 54, 255) : gui::Rgba(32, 33, 38, 255), 3);
                     char txt[32];
                     std::snprintf(txt, sizeof(txt), f.dims == 1 ? "%.2f" : "%.1f", f.v[c]);
-                    ImVec2 ts = dl.CalcTextSize(txt);
+                    Vec2 ts = dl.CalcTextSize(txt);
                     dl.PushClipRect(fa, fb);
-                    dl.AddText(ImVec2((fa.x + fb.x - ts.x) * 0.5f, f.y - ts.y * 0.5f), IM_COL32(200, 202, 210, 255), txt);
+                    dl.AddText(Vec2((fa.x + fb.x - ts.x) * 0.5f, f.y - ts.y * 0.5f), gui::Rgba(200, 202, 210, 255), txt);
                     dl.PopClipRect();
                 }
             }
             // Outputs.
             for (size_t o = 0; o < outs.size(); ++o) {
-                ImVec2 pp = portPos(n, (int)o, true);
+                Vec2 pp = portPos(n, (int)o, true);
                 dl.AddCircleFilled(pp, 5, PortColor(outs[o].dims));
-                if (hitKind == HitOut && hitNode == n.id && hitPort == (int)o) dl.AddCircle(pp, 7.5f, IM_COL32(255, 255, 255, 160), 1.0f);
-                ImVec2 ts = dl.CalcTextSize(outs[o].name);
-                dl.AddText(ImVec2(pp.x - 9 - ts.x, pp.y - 7), IM_COL32(210, 210, 215, 255), outs[o].name);
+                if (hitKind == HitOut && hitNode == n.id && hitPort == (int)o) dl.AddCircle(pp, 7.5f, gui::Rgba(255, 255, 255, 160), 1.0f);
+                Vec2 ts = dl.CalcTextSize(outs[o].name);
+                dl.AddText(Vec2(pp.x - 9 - ts.x, pp.y - 7), gui::Rgba(210, 210, 215, 255), outs[o].name);
             }
         }
         // Link being dragged.
         if (graph_.dragFromNode >= 0)
             if (const SGNode* a = g.Find(graph_.dragFromNode)) {
-                ImVec2 p0 = portPos(*a, graph_.dragFromPort, true), p1 = m;
+                Vec2 p0 = portPos(*a, graph_.dragFromPort, true), p1 = m;
                 float dx = std::max(40.0f, std::fabs(p1.x - p0.x) * 0.5f);
-                dl.AddBezierCubic(p0, ImVec2(p0.x + dx, p0.y), ImVec2(p1.x - dx, p1.y), p1, IM_COL32(255, 255, 255, 200), 2.0f);
+                dl.AddBezierCubic(p0, Vec2(p0.x + dx, p0.y), Vec2(p1.x - dx, p1.y), p1, gui::Rgba(255, 255, 255, 200), 2.0f);
             }
         if (dl.DragOver().is_object() && dl.DragOver().value("type", std::string()) == "sgProperty")
-            dl.AddRect(c0, ImVec2(c0.x + csize.x, c0.y + csize.y), IM_COL32(90, 160, 255, 200), 0, 2.0f);
-        dl.AddText(ImVec2(c0.x + 8, c0.y + csize.y - 20), IM_COL32(120, 120, 130, 255),
+            dl.AddRect(c0, Vec2(c0.x + csize.x, c0.y + csize.y), gui::Rgba(90, 160, 255, 200), 0, 2.0f);
+        dl.AddText(Vec2(c0.x + 8, c0.y + csize.y - 20), gui::Rgba(120, 120, 130, 255),
                    "Right-click: add node   Drag output -> input: connect   Drag a field: edit   Middle/right drag: pan   Del: delete");
         if (hitKind == HitField || graph_.fieldNode >= 0) dl.SetCursor(uitk::Cursor::ResizeHorizontal);
         if (hitKind == HitIn || hitKind == HitOut)
@@ -475,7 +475,7 @@ void EditorApp::DrawShaderGraphWindow() {
         }
         if (dl.Released(1)) {
             if (graph_.rightPending && !graph_.panned) {
-                graph_.addAt = ImVec2(m.x - origin.x, m.y - origin.y);
+                graph_.addAt = Vec2(m.x - origin.x, m.y - origin.y);
                 graph_.search[0] = 0;
                 openAddMenu = true;
             }
@@ -489,7 +489,7 @@ void EditorApp::DrawShaderGraphWindow() {
                 if (g.Connect(graph_.dragFromNode, graph_.dragFromPort, hitNode, hitPort)) GraphCommit();
                 else SetStatus("Cannot connect these ports (type mismatch or cycle)");
             } else if (hitKind != HitOut) {
-                graph_.addAt = ImVec2(m.x - origin.x, m.y - origin.y);
+                graph_.addAt = Vec2(m.x - origin.x, m.y - origin.y);
                 graph_.connectFromNode = graph_.dragFromNode;
                 graph_.connectFromPort = graph_.dragFromPort;
                 graph_.search[0] = 0;
@@ -533,53 +533,11 @@ void EditorApp::DrawShaderGraphWindow() {
             GraphCommit();
         }
     }
-    // Add-node menu with search.
-    if (ImGui::BeginPopup("##addnode")) {
-        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        ImGui::SetNextItemWidth(220);
-        ImGui::InputTextWithHint("##search", "Search nodes", graph_.search, sizeof(graph_.search));
-        std::string q = graph_.search;
-        std::transform(q.begin(), q.end(), q.begin(), ::tolower);
-        std::string created;
-        auto matches = [&](const SGNodeType& t) {
-            if (q.empty()) return true;
-            std::string hay = t.type + " " + t.category + " " + t.description;
-            std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
-            return hay.find(q) != std::string::npos;
-        };
-        ImGui::BeginChild("##list", ImVec2(260, 320));
-        for (const char* cat : {"Input", "Texture", "Math", "Channel", "Procedural", "Utility"}) {
-            bool any = false;
-            for (auto& t : ShaderGraphNodeTypes()) if (t.category == cat && matches(t)) any = true;
-            if (!any) continue;
-            if (!q.empty() || ImGui::TreeNodeEx(cat, ImGuiTreeNodeFlags_DefaultOpen * 0)) {
-                for (auto& t : ShaderGraphNodeTypes()) {
-                    if (t.category != cat || !matches(t)) continue;
-                    if (ImGui::Selectable(t.type.c_str())) created = t.type;
-                    if (ImGui::IsItemHovered() && !t.description.empty()) ImGui::SetTooltip("%s", t.description.c_str());
-                }
-                if (q.empty()) ImGui::TreePop();
-            }
-        }
-        if (!g.properties.empty() && (q.empty() || std::string("property").find(q) != std::string::npos)) {
-            ImGui::SeparatorText("Properties");
-            for (auto& p : g.properties)
-                if (ImGui::Selectable(p.name.c_str())) created = "Property:" + p.name;
-        }
-        ImGui::EndChild();
-        if (!created.empty()) {
-            CreateGraphNode(created);
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    } else {
-        graph_.connectFromNode = -1;
-    }
-    ImGui::SetCursorScreenPos(ImVec2(canvasAt.x + canvasW + ImGui::GetStyle().ItemSpacing.x, canvasAt.y));
+    gui::SetCursorScreenPos(Vec2(canvasAt.x + canvasW + 8.0f, canvasAt.y));
 
     // ---- inspector and previews ----
     {
-        ImVec2 sideAvail = ImGui::GetContentRegionAvail();
+        Vec2 sideAvail = gui::GetContentRegionAvail();
         ToolkitWindow("Shader Graph Inspector", [this](UITKForm& f) { BuildShaderGraphInspectorUI(f); }, nullptr, sideAvail.y, sideAvail.x);
     }
     if (graphValueEdit_) { changed = true; graphValueEdit_ = false; }
@@ -587,21 +545,16 @@ void EditorApp::DrawShaderGraphWindow() {
     if (changed || graph_.pendingCommit) {
         // Value edits become one undo step when the mouse is released.
         graph_.pendingCommit = true;
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !io.WantTextInput) { graph_.pendingCommit = false; GraphCommit(); }
+        if (!gui::IsMouseDown(0) && !io.WantTextInput) { graph_.pendingCommit = false; GraphCommit(); }
     }
 
-    ImGui::End();
+    gui::End();
 
     if (graph_.showCode) {
-        ImGui::SetNextWindowSize(ImVec2(640, 560), ImGuiCond_FirstUseEver);
-        if (DockBegin("Generated Shader Code", &graph_.showCode) &&
-            !ToolkitWindow("Generated Shader Code", [this](UITKForm& f) { BuildShaderCodeUI(f); })) {
-            if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(graph_.code.c_str());
-            ImGui::BeginChild("##code", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-            ImGui::TextUnformatted(graph_.code.c_str());
-            ImGui::EndChild();
-        }
-        ImGui::End();
+        gui::SetNextWindowSize(Vec2(640, 560));
+        if (DockBegin("Generated Shader Code", &graph_.showCode))
+            ToolkitWindow("Generated Shader Code", [this](UITKForm& f) { BuildShaderCodeUI(f); });
+        gui::End();
     }
     if (!graph_.open && graph_.dirty) SaveShaderGraph();   // closing keeps the work
 }
@@ -989,7 +942,7 @@ void EditorApp::BuildShaderCodeUI(UITKForm& f) {
     using namespace uitk;
     UseGraphStyles(f);
     f.BeginToolbar();
-    f.Btn("Copy", [this] { ImGui::SetClipboardText(graph_.code.c_str()); });
+    f.Btn("Copy", [this] { gui::SetClipboardText(graph_.code.c_str()); });
     f.End();
     f.BeginScroll("sg-code");
     f.Dyn([this] { return graph_.code; }, "sg-code__text");
@@ -1003,7 +956,7 @@ void EditorApp::DrawShaderGraphPreviews() {
     if (ps < 16) return;
     ui::SeparatorText("Main Preview");
     RenderGraphPreview(false, graph_.mainRT, (int)ps);
-    ImVec2 d = ui::DragImage("##orbit", (ImTextureID)(intptr_t)graph_.mainRT->srv.Get(), ImVec2(ps, ps));   // drag to orbit
+    Vec2 d = ui::DragImage("##orbit", (void*)graph_.mainRT->srv.Get(), Vec2(ps, ps));   // drag to orbit
     if (d.x != 0 || d.y != 0) {
         graph_.yaw += d.x * 0.5f;
         graph_.pitch = std::clamp(graph_.pitch + d.y * 0.5f, -80.0f, 80.0f);
@@ -1012,7 +965,7 @@ void EditorApp::DrawShaderGraphPreviews() {
         ui::SeparatorText(("Node Preview: " + NodeTitle(g, *g.Find(graph_.previewNode))).c_str());
         float s2 = ps * 0.6f;
         RenderGraphPreview(true, graph_.nodeRT, (int)s2);
-        ui::Image((ImTextureID)(intptr_t)graph_.nodeRT->srv.Get(), ImVec2(s2, s2));
+        ui::Image((void*)graph_.nodeRT->srv.Get(), Vec2(s2, s2));
         ui::SameLine();
         if (ui::SmallButton("Close##np")) graph_.previewNode = -1;
     }

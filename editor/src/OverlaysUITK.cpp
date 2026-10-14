@@ -33,17 +33,17 @@ void UseStyles(UITKForm& f) {
 }
 }  // namespace
 
-ImVec2 EditorApp::OverlayContentSize(const std::string& id) {
+Vec2 EditorApp::OverlayContentSize(const std::string& id) {
     if (id == "tools") {
         int n = 6;
         for (auto& ct : customTools_) if (CustomToolAvailable(ct)) ++n;
-        return ImVec2(84, n * 24.0f + 2);
+        return Vec2(84, n * 24.0f + 2);
     }
-    if (id == "view") return ImVec2(180, 4 * 24.0f + 2);
-    if (id == "snapping") return ImVec2(220, 6 * 24.0f + 40);
-    if (id == "camera") return ImVec2(230, 4 * 24.0f + 2);
-    if (id == "stats") return ImVec2(220, 5 * 18.0f + 4);
-    return ImVec2(0, 0);
+    if (id == "view") return Vec2(180, 4 * 24.0f + 2);
+    if (id == "snapping") return Vec2(220, 6 * 24.0f + 40);
+    if (id == "camera") return Vec2(230, 4 * 24.0f + 2);
+    if (id == "stats") return Vec2(220, 5 * 18.0f + 4);
+    return Vec2(0, 0);
 }
 
 void EditorApp::BuildOverlayUI(UITKForm& f, const std::string& id) {
@@ -153,7 +153,7 @@ bool EditorApp::UpdateSceneOverlaysUITK(UITKCanvas& view) {
     }
     // Keep the layer above the view (the Handles GUI box is added later and stays on top).
     float s = view.Host().Panel().scale;
-    ImVec2 vs(view.Size().x / s, view.Size().y / s);
+    Vec2 vs(view.Size().x / s, view.Size().y / s);
     bool changed = false;
     float stackY[5] = {0, 0, 0, 0, 0};
     const float margin = 8, spacing = 6;
@@ -203,8 +203,8 @@ bool EditorApp::UpdateSceneOverlaysUITK(UITKCanvas& view) {
                 uitk::Rect b = boxRaw->Layout();
                 for (auto& ov : overlays_)
                     if (ov.id == id) {
-                        ov.pos = ImVec2(b.x, b.y);
-                        overlayDragOffset_ = ImVec2(e.position.x - b.x, e.position.y - b.y);
+                        ov.pos = Vec2(b.x, b.y);
+                        overlayDragOffset_ = Vec2(e.position.x - b.x, e.position.y - b.y);
                     }
                 overlayDragId_ = id;
                 e.StopPropagation();
@@ -214,7 +214,7 @@ bool EditorApp::UpdateSceneOverlaysUITK(UITKCanvas& view) {
                 for (auto& ov : overlays_)
                     if (ov.id == id) {
                         ov.dock = 0;
-                        ov.pos = ImVec2(e.position.x - overlayDragOffset_.x, e.position.y - overlayDragOffset_.y);
+                        ov.pos = Vec2(e.position.x - overlayDragOffset_.x, e.position.y - overlayDragOffset_.y);
                     }
                 overlayDragging_ = true;
             });
@@ -262,13 +262,13 @@ bool EditorApp::UpdateSceneOverlaysUITK(UITKCanvas& view) {
         if (ui.form && !o.collapsed) ui.form->Sync();
         // Placement from the last layout (corner stacks, or the floating position).
         uitk::Rect b = ui.box->Layout();
-        ImVec2 size(std::max(b.w, 40.0f), std::max(b.h, 20.0f));
-        ImVec2 p;
+        Vec2 size(std::max(b.w, 40.0f), std::max(b.h, 20.0f));
+        Vec2 p;
         switch (o.dock) {
-            case 1: p = ImVec2(margin, margin + stackY[1]); stackY[1] += size.y + spacing; break;
-            case 2: p = ImVec2(vs.x - size.x - margin - 90, margin + stackY[2]); stackY[2] += size.y + spacing; break;
-            case 3: p = ImVec2(margin, vs.y - size.y - margin - stackY[3]); stackY[3] += size.y + spacing; break;
-            case 4: p = ImVec2(vs.x - size.x - margin, vs.y - size.y - margin - stackY[4]); stackY[4] += size.y + spacing; break;
+            case 1: p = Vec2(margin, margin + stackY[1]); stackY[1] += size.y + spacing; break;
+            case 2: p = Vec2(vs.x - size.x - margin - 90, margin + stackY[2]); stackY[2] += size.y + spacing; break;
+            case 3: p = Vec2(margin, vs.y - size.y - margin - stackY[3]); stackY[3] += size.y + spacing; break;
+            case 4: p = Vec2(vs.x - size.x - margin, vs.y - size.y - margin - stackY[4]); stackY[4] += size.y + spacing; break;
             default: p = o.pos; break;
         }
         p.x = std::clamp(p.x, 0.0f, std::max(0.0f, vs.x - 40));

@@ -5,38 +5,36 @@
 #include <map>
 
 #include "EditorApp.h"
+#include "Gui.h"
 #include "CanvasUITK.h"
 #include "DockUITK.h"
 #include "EditorUtil.h"
-#include "imgui.h"
 #include "prism/Engine.h"
 
 namespace prism::editor {
 
 namespace {
 
-const std::pair<const char*, ImGuiKey> kNamedKeys[] = {
-    {"Delete", ImGuiKey_Delete}, {"Backspace", ImGuiKey_Backspace}, {"Enter", ImGuiKey_Enter}, {"Escape", ImGuiKey_Escape},
-    {"Space", ImGuiKey_Space}, {"Tab", ImGuiKey_Tab}, {"Insert", ImGuiKey_Insert}, {"Home", ImGuiKey_Home}, {"End", ImGuiKey_End},
-    {"PageUp", ImGuiKey_PageUp}, {"PageDown", ImGuiKey_PageDown}, {"Left", ImGuiKey_LeftArrow}, {"Right", ImGuiKey_RightArrow},
-    {"Up", ImGuiKey_UpArrow}, {"Down", ImGuiKey_DownArrow}, {"Minus", ImGuiKey_Minus}, {"Equal", ImGuiKey_Equal},
-    {"Comma", ImGuiKey_Comma}, {"Period", ImGuiKey_Period}, {"Slash", ImGuiKey_Slash}, {"Backquote", ImGuiKey_GraveAccent},
-    {"LeftBracket", ImGuiKey_LeftBracket}, {"RightBracket", ImGuiKey_RightBracket}, {"Semicolon", ImGuiKey_Semicolon},
+const std::pair<const char*, int> kNamedKeys[] = {
+    {"Delete", gui::KeyDelete}, {"Backspace", gui::KeyBackspace}, {"Enter", gui::KeyEnter}, {"Escape", gui::KeyEscape},
+    {"Space", gui::KeySpace}, {"Tab", gui::KeyTab}, {"Insert", gui::KeyInsert}, {"Home", gui::KeyHome}, {"End", gui::KeyEnd},
+    {"PageUp", gui::KeyPageUp}, {"PageDown", gui::KeyPageDown}, {"Left", gui::KeyLeft}, {"Right", gui::KeyRight},
+    {"Up", gui::KeyUp}, {"Down", gui::KeyDown}, {"Minus", gui::KeyMinus}, {"Equal", gui::KeyEqual},
+    {"Comma", gui::KeyComma}, {"Period", gui::KeyPeriod}, {"Slash", gui::KeySlash}, {"Backquote", gui::KeyGrave},
+    {"LeftBracket", gui::KeyLeftBracket}, {"RightBracket", gui::KeyRightBracket}, {"Semicolon", gui::KeySemicolon},
 };
 
 std::string KeyName(int key) {
-    if (key >= ImGuiKey_A && key <= ImGuiKey_Z) return std::string(1, (char)('A' + (key - ImGuiKey_A)));
-    if (key >= ImGuiKey_0 && key <= ImGuiKey_9) return std::string(1, (char)('0' + (key - ImGuiKey_0)));
-    if (key >= ImGuiKey_F1 && key <= ImGuiKey_F12) return "F" + std::to_string(key - ImGuiKey_F1 + 1);
+    if (key >= gui::Letter('A') && key <= gui::Letter('Z')) return std::string(1, (char)('A' + (key - gui::Letter('A'))));
+    if (key >= gui::Digit(0) && key <= gui::Digit(9)) return std::string(1, (char)('0' + (key - gui::Digit(0))));
+    if (key >= gui::Function(1) && key <= gui::Function(12)) return "F" + std::to_string(key - gui::Function(1) + 1);
     for (auto& [n, k] : kNamedKeys) if (k == key) return n;
     return "";
 }
 
-bool IsModifierKey(ImGuiKey k) {
-    return k == ImGuiKey_LeftCtrl || k == ImGuiKey_RightCtrl || k == ImGuiKey_LeftShift || k == ImGuiKey_RightShift ||
-           k == ImGuiKey_LeftAlt || k == ImGuiKey_RightAlt || k == ImGuiKey_LeftSuper || k == ImGuiKey_RightSuper ||
-           k == ImGuiKey_ReservedForModCtrl || k == ImGuiKey_ReservedForModShift || k == ImGuiKey_ReservedForModAlt ||
-           k == ImGuiKey_ReservedForModSuper;
+// Ctrl, Shift, Alt (generic, left and right) and the Windows keys (virtual-key codes).
+bool IsModifierKey(int k) {
+    return (k >= 0x10 && k <= 0x12) || (k >= 0xA0 && k <= 0xA5) || k == 0x5B || k == 0x5C;
 }
 
 }  // namespace
@@ -65,16 +63,16 @@ KeyCombo KeyCombo::Parse(const std::string& text) {
         else if (!part.empty()) {
             std::string up = part;
             for (auto& ch : up) ch = (char)std::toupper((unsigned char)ch);
-            if (up.size() == 1 && up[0] >= 'A' && up[0] <= 'Z') c.key = ImGuiKey_A + (up[0] - 'A');
-            else if (up.size() == 1 && up[0] >= '0' && up[0] <= '9') c.key = ImGuiKey_0 + (up[0] - '0');
+            if (up.size() == 1 && up[0] >= 'A' && up[0] <= 'Z') c.key = gui::Letter('A') + (up[0] - 'A');
+            else if (up.size() == 1 && up[0] >= '0' && up[0] <= '9') c.key = gui::Digit(0) + (up[0] - '0');
             else if (up.size() >= 2 && up[0] == 'F' && std::isdigit((unsigned char)up[1])) {
                 int n = std::atoi(up.c_str() + 1);
-                if (n >= 1 && n <= 12) c.key = ImGuiKey_F1 + (n - 1);
+                if (n >= 1 && n <= 12) c.key = gui::Function(1) + (n - 1);
             } else {
                 for (auto& [n, k] : kNamedKeys) {
                     std::string nu = n;
                     for (auto& ch : nu) ch = (char)std::toupper((unsigned char)ch);
-                    if (nu == up || (up == "DEL" && k == ImGuiKey_Delete) || (up == "ESC" && k == ImGuiKey_Escape)) c.key = k;
+                    if (nu == up || (up == "DEL" && k == gui::KeyDelete) || (up == "ESC" && k == gui::KeyEscape)) c.key = k;
                 }
             }
         }
@@ -86,8 +84,8 @@ KeyCombo KeyCombo::Parse(const std::string& text) {
 
 bool KeyCombo::Pressed() const {
     if (!key) return false;
-    ImGuiIO& io = ImGui::GetIO();
-    return io.KeyCtrl == ctrl && io.KeyShift == shift && io.KeyAlt == alt && ImGui::IsKeyPressed((ImGuiKey)key, false);
+    gui::IO& io = gui::GetIO();
+    return io.KeyCtrl == ctrl && io.KeyShift == shift && io.KeyAlt == alt && gui::IsKeyPressed(key, false);
 }
 
 // ------------------------------------------------------------------ registry
@@ -119,7 +117,7 @@ void EditorApp::RegisterCommands() {
     AddCommand("Edit/Redo (Alternate)", "Global", "Ctrl+Shift+Z", [this] { DoRedo(); });
     AddCommand("Edit/Duplicate", "Global", "Ctrl+D", [this] { if (SelectedObject()) DuplicateSelection(); });
     AddCommand("Edit/Delete", "Global", "Delete", [this] {
-        if (SelectedObject() && selectedAsset_.empty() && (sceneFocused_ || ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))) DeleteSelected();
+        if (SelectedObject() && selectedAsset_.empty() && (sceneFocused_ || gui::IsWindowFocused())) DeleteSelected();
     });
     AddCommand("Edit/Play", "Global", "Ctrl+P", [this, editing] { if (editing()) EnterPlay(); else ExitPlay(); });
     AddCommand("Edit/Pause", "Global", "Ctrl+Shift+P", [&e] { if (e.State() != PlayState::Edit) e.SetPaused(e.State() != PlayState::Paused); });
@@ -192,7 +190,7 @@ bool EditorApp::RunCommand(const std::string& id) {
 // Runs the command bound to a pressed key; commands of an active narrower context win over global ones.
 void EditorApp::DispatchShortcuts() {
     RefreshScriptExtras();
-    ImGuiIO& io = ImGui::GetIO();
+    gui::IO& io = gui::GetIO();
     if (io.WantTextInput || capturingShortcut_ || !hasProject_ || safeMode_) return;
     bool sceneActive = (sceneHovered_ || sceneFocused_) && cameraDrag_ == 0;
     const bool canvasKeys = UITKCanvas::AnyHasKeyboard() && !sceneActive;
@@ -285,15 +283,14 @@ void EditorApp::SetBinding(const std::string& id, const KeyCombo& k) {
 // Key capture for the binding being edited (Esc cancels, Backspace clears).
 void EditorApp::ShortcutCaptureTick() {
     if (capturingShortcut_) {
-        ImGuiIO& io = ImGui::GetIO();
-        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) capturingShortcut_ = false;
-        else if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false) && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) {
+        gui::IO& io = gui::GetIO();
+        if (gui::IsKeyPressed(gui::KeyEscape, false)) capturingShortcut_ = false;
+        else if (gui::IsKeyPressed(gui::KeyBackspace, false) && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt) {
             SetBinding(captureId_, {});
             capturingShortcut_ = false;
         } else {
-            for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k) {
-                if (IsModifierKey((ImGuiKey)k) || !ImGui::IsKeyPressed((ImGuiKey)k, false) || KeyName(k).empty()) continue;
-                if (k >= ImGuiKey_MouseLeft && k <= ImGuiKey_MouseWheelY) continue;
+            for (int k = 0x08; k < gui::KeyCount; ++k) {
+                if (IsModifierKey(k) || !gui::IsKeyPressed(k, false) || KeyName(k).empty()) continue;
                 SetBinding(captureId_, {k, io.KeyCtrl, io.KeyShift, io.KeyAlt});
                 capturingShortcut_ = false;
                 break;
@@ -310,10 +307,10 @@ void EditorApp::DeleteShortcutProfile() {
 }
 
 void EditorApp::DrawShortcutsWindow() {
-    ImGui::SetNextWindowSize(ImVec2(720, 520), ImGuiCond_FirstUseEver);
-    if (!DockBegin("Shortcuts", &showShortcuts_)) { ImGui::End(); capturingShortcut_ = false; return; }
+    gui::SetNextWindowSize(Vec2(720, 520));
+    if (!DockBegin("Shortcuts", &showShortcuts_)) { gui::End(); capturingShortcut_ = false; return; }
     ToolkitWindow("Shortcuts", [this](UITKForm& f) { BuildShortcutsUI(f); });
-    ImGui::End();
+    gui::End();
 }
 
 }  // namespace prism::editor

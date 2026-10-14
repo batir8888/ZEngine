@@ -95,14 +95,12 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
     // ---- maps ----
     ui::SeparatorText("Action Maps");
     for (int i = 0; i < (int)maps.size(); ++i) {
-        ImGui::PushID(i);
         if (i) ui::SameLine();
         if (ui::Selectable(maps[(size_t)i].value("name", std::string("Map")).c_str(), inputMap_ == i, 0,
-                              ImVec2(ImGui::CalcTextSize(maps[(size_t)i].value("name", std::string("Map")).c_str()).x + 8, 0))) {
+                              Vec2(0, 0))) {
             inputMap_ = i;
             inputAction_ = 0;
         }
-        ImGui::PopID();
     }
     ui::SameLine();
     if (ui::SmallButton("+##map")) {
@@ -123,9 +121,7 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
             // ---- actions ----
             ui::SeparatorText("Actions");
             for (int a = 0; a < (int)actions.size(); ++a) {
-                ImGui::PushID(1000 + a);
                 if (ui::Selectable(actions[(size_t)a].value("name", std::string()).c_str(), inputAction_ == a)) inputAction_ = a;
-                ImGui::PopID();
             }
             if (ui::SmallButton("+ Action")) {
                 actions.push_back(Json::object({{"name", "Action" + std::to_string(actions.size() + 1)}, {"type", "Button"}}));
@@ -164,7 +160,6 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
                 for (size_t bi = 0; bi < bindings.size(); ++bi) {
                     Json& b = bindings[bi];
                     if (b.value("action", std::string()) != name) continue;
-                    ImGui::PushID(2000 + (int)bi);
                     bool part = b.value("isPartOfComposite", false), composite = b.value("isComposite", false);
                     if (part) ui::Indent(18);
                     if (ui::SmallButton("x")) removeAt = (int)bi;
@@ -192,7 +187,6 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
                         if (ui::IsItemHovered()) ui::SetTooltip("Processors of this binding");
                     }
                     if (part) ui::Unindent(18);
-                    ImGui::PopID();
                 }
                 if (removeAt >= 0) {
                     // Removing a composite removes its parts.
@@ -204,7 +198,7 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
                 }
                 if (ui::SmallButton("+ Binding")) { bindings.push_back(Binding(name, "<Keyboard>/space")); changed = true; }
                 ui::SameLine();
-                if (ui::BeginCombo("##addcomp", "+ Composite", ImGuiComboFlags_NoArrowButton)) {
+                if (ui::BeginCombo("##addcomp", "+ Composite", 0)) {
                     for (const char* k : {"2DVector", "1DAxis", "ButtonWithOneModifier"})
                         if (ui::Selectable(k)) { AddComposite(bindings, name, k); changed = true; }
                     ui::EndCombo();
@@ -225,7 +219,6 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
     Json& schemes = doc["controlSchemes"];
     int removeScheme = -1;
     for (size_t si = 0; si < schemes.size(); ++si) {
-        ImGui::PushID(3000 + (int)si);
         if (ui::SmallButton("x")) removeScheme = (int)si;
         ui::SameLine();
         std::string n = schemes[si].value("name", std::string());
@@ -243,7 +236,6 @@ void EditorApp::DrawInputActionsInspector(const std::string& path) {
                 changed = true;
             }
         }
-        ImGui::PopID();
     }
     if (removeScheme >= 0) { schemes.erase((size_t)removeScheme); changed = true; }
     if (ui::SmallButton("+ Scheme")) { schemes.push_back(Json::object({{"name", "Scheme"}, {"devices", Json::array()}})); changed = true; }

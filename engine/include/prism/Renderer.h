@@ -94,6 +94,8 @@ public:
 
     // Draws UI geometry (pixel coordinates) on top of `target`.
     void DrawUI(const UIDrawData& data, RenderTarget& target);
+    // Draws UI geometry with gamma-space colours straight into the back buffer (the editor's interface).
+    void DrawUIGamma(const UIDrawData& data);
     // Frame debugger: while on, the next RenderScene (+ DrawUI) of a view is recorded.
     void SetFrameCapture(bool on, int limit = -1) { capture_ = on; captureLimit_ = limit; }
     const std::vector<FrameEvent>& FrameEvents() const { return frameEvents_; }

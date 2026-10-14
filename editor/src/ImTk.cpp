@@ -1,7 +1,7 @@
 // Prism Engine editor — immediate-mode GUI on UI Toolkit (see ImTk.h).
 #include "ImTk.h"
+#include "Gui.h"
 
-#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cmath>
@@ -206,7 +206,7 @@ VisualElement* Take(int op, const std::string& key, const std::function<std::uni
         auto* field = dynamic_cast<BaseField*>(e);
         bool labelled = field && field->labelElement && !field->HasClass("sg-nolabel") && !field->labelElement->Text().empty();
         if (t.nextWidth >= 0 && labelled) {
-            // ImGui's item width is the input's: the label keeps its own width.
+            // The item width is the input's: the label keeps its own width.
             char b[32];
             std::snprintf(b, sizeof(b), "%gpx", t.nextWidth);
             field->inputElement->SetStyle("width", b);
@@ -595,7 +595,7 @@ int Call(int op, const std::string& label, bool labelRight, const char* text, co
 
 }  // namespace imtk
 
-// ============================================================================ ui:: (ImGui signatures)
+// ============================================================================ ui:: (immediate-mode calls)
 namespace ui {
 
 using imtk::g_tk;
@@ -654,9 +654,9 @@ const Texture* ViewTexture(void* srv) {
     return t.get();
 }
 
-Color Col(ImU32 c) {
-    return {(float)((c >> IM_COL32_R_SHIFT) & 0xFF) / 255.0f, (float)((c >> IM_COL32_G_SHIFT) & 0xFF) / 255.0f,
-            (float)((c >> IM_COL32_B_SHIFT) & 0xFF) / 255.0f, (float)((c >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f};
+Color Col(gui::Col32 c) {
+    return {(float)((c >> 0) & 0xFF) / 255.0f, (float)((c >> 8) & 0xFF) / 255.0f,
+            (float)((c >> 16) & 0xFF) / 255.0f, (float)((c >> 24) & 0xFF) / 255.0f};
 }
 
 std::string Px(float v) {
@@ -665,7 +665,7 @@ std::string Px(float v) {
     return b;
 }
 
-Label* TextItem(const std::string& text, const char* cls, const ImVec4* color = nullptr) {
+Label* TextItem(const std::string& text, const char* cls, const Vec4* color = nullptr) {
     auto* l = Take<Label>(KText, cls, [cls] {
         auto x = std::make_unique<Label>();
         x->AddClass("sg-label");
@@ -766,7 +766,7 @@ struct PainterDrawing : Drawing {
     Painter* p = nullptr;
     std::string font;
     float fontSize = 13, scale = 1;
-    void Rect(ImVec2 a, ImVec2 b, ImU32 col, float rounding, bool filled, float thickness) override {
+    void Rect(Vec2 a, Vec2 b, gui::Col32 col, float rounding, bool filled, float thickness) override {
         uitk::Rect r{std::min(a.x, b.x), std::min(a.y, b.y), std::fabs(b.x - a.x), std::fabs(b.y - a.y)};
         float radii[4] = {rounding, rounding, rounding, rounding};
         if (filled) { p->FillRect(r, Col(col), rounding > 0 ? radii : nullptr); return; }
@@ -774,38 +774,24 @@ struct PainterDrawing : Drawing {
         Color c = Col(col), cs[4] = {c, c, c, c};
         p->Border(r, w, cs, radii);
     }
-    void Line(ImVec2 a, ImVec2 b, ImU32 col, float thickness) override {
+    void Line(Vec2 a, Vec2 b, gui::Col32 col, float thickness) override {
         p->BeginPath();
         p->MoveTo({a.x, a.y});
         p->LineTo({b.x, b.y});
         p->Stroke(Col(col), thickness);
     }
-    void Text(ImVec2 at, ImU32 col, const std::string& text) override {
+    void Text(Vec2 at, gui::Col32 col, const std::string& text) override {
         TextLayout t = LayoutText(text, font, fontSize, scale, 0, false, TextAnchor::UpperLeft, 0);
         p->Text(t, {at.x, at.y}, Col(col));
     }
-    void Image(ImTextureID tex, ImVec2 a, ImVec2 b, ImVec2 uv0, ImVec2 uv1, ImU32 tint) override {
+    void Image(void* tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, gui::Col32 tint) override {
         if (!tex) return;
         p->Image({a.x, a.y, b.x - a.x, b.y - a.y}, ViewTexture((void*)(intptr_t)tex), {uv0.x, uv0.y, uv1.x - uv0.x, uv1.y - uv0.y}, Col(tint));
     }
 };
 
-// ImDrawList-backed drawing (screen coordinates = origin + local).
-struct ListDrawing : Drawing {
-    ImDrawList* dl = nullptr;
-    ImVec2 S(ImVec2 v) const { return ImVec2(origin.x + v.x, origin.y + v.y); }
-    void Rect(ImVec2 a, ImVec2 b, ImU32 col, float rounding, bool filled, float thickness) override {
-        if (filled) dl->AddRectFilled(S(a), S(b), col, rounding);
-        else dl->AddRect(S(a), S(b), col, rounding, 0, thickness);
-    }
-    void Line(ImVec2 a, ImVec2 b, ImU32 col, float thickness) override { dl->AddLine(S(a), S(b), col, thickness); }
-    void Text(ImVec2 p, ImU32 col, const std::string& text) override { dl->AddText(S(p), col, text.c_str()); }
-    void Image(ImTextureID tex, ImVec2 a, ImVec2 b, ImVec2 uv0, ImVec2 uv1, ImU32 tint) override {
-        if (tex) dl->AddImage(ImTextureRef(tex), S(a), S(b), uv0, uv1, tint);
-    }
-};
 
-void SetSize(VisualElement* e, ImVec2 size) {
+void SetSize(VisualElement* e, Vec2 size) {
     if (size.x > 0) { e->SetStyle("width", Px(size.x)); e->SetStyle("flex-grow", "0"); }
     else if (size.x < 0) e->SetStyle("flex-grow", "1");
     if (size.y > 0) e->SetStyle("height", Px(size.y));
@@ -845,7 +831,7 @@ VisualElement* AddImmediate(VisualElement* parent, std::function<void()> gui) {
 void Text(const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    if (!Active()) { ImGui::TextV(fmt, a); va_end(a); return; }
+    if (!Active()) { va_end(a); return; }
     std::string s = Format(fmt, a);
     va_end(a);
     if (Recording()) { RecordItem(s, false, false); return; }
@@ -855,17 +841,17 @@ void Text(const char* fmt, ...) {
 void TextDisabled(const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    if (!Active()) { ImGui::TextDisabledV(fmt, a); va_end(a); return; }
+    if (!Active()) { va_end(a); return; }
     std::string s = Format(fmt, a);
     va_end(a);
     if (Recording()) { RecordItem(s, false, false); return; }
     TextItem(s, "imtk-dim");
 }
 
-void TextColored(const ImVec4& col, const char* fmt, ...) {
+void TextColored(const Vec4& col, const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    if (!Active()) { ImGui::TextColoredV(col, fmt, a); va_end(a); return; }
+    if (!Active()) { va_end(a); return; }
     std::string s = Format(fmt, a);
     va_end(a);
     if (Recording()) { RecordItem(s, false, false); return; }
@@ -875,14 +861,14 @@ void TextColored(const ImVec4& col, const char* fmt, ...) {
 void TextWrapped(const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    if (!Active()) { ImGui::TextWrappedV(fmt, a); va_end(a); return; }
+    if (!Active()) { va_end(a); return; }
     std::string s = Format(fmt, a);
     va_end(a);
     TextItem(s, "imtk-wrap");
 }
 
 void TextUnformatted(const char* text, const char* end) {
-    if (!Active()) { ImGui::TextUnformatted(text, end); return; }
+    if (!Active()) return;
     std::string s = end ? std::string(text, end) : std::string(text ? text : "");
     if (Recording()) { RecordItem(s, false, false); return; }
     TextItem(s, "");
@@ -891,58 +877,57 @@ void TextUnformatted(const char* text, const char* end) {
 void BulletText(const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    if (!Active()) { ImGui::BulletTextV(fmt, a); va_end(a); return; }
+    if (!Active()) { va_end(a); return; }
     std::string s = Format(fmt, a);
     va_end(a);
     TextItem("\xE2\x80\xA2 " + s, "");
 }
 
 void SeparatorText(const char* label) {
-    if (!Active()) { ImGui::SeparatorText(label); return; }
+    if (!Active()) return;
     TextItem(Display(label), "sg-bold");
 }
 
 void Separator() {
-    if (!Active()) { ImGui::Separator(); return; }
+    if (!Active()) return;
     if (Recording()) { RecordItem("", false, true, true); return; }
     Take<VisualElement>(KSpacer, "sep", [] { auto s = std::make_unique<VisualElement>(); s->AddClass("sg-separator"); return s; });
 }
 
 void Spacing() {
-    if (!Active()) { ImGui::Spacing(); return; }
-    Dummy(ImVec2(0, 4));
+    if (!Active()) return;
+    Dummy(Vec2(0, 4));
 }
 
 void NewLine() {
-    if (!Active()) { ImGui::NewLine(); return; }
+    if (!Active()) return;
     g_tk->sameLine = false;
-    Dummy(ImVec2(0, 6));
+    Dummy(Vec2(0, 6));
 }
 
 void SameLine(float offset, float spacing) {
-    if (!Active()) { ImGui::SameLine(offset, spacing); return; }
+    if (!Active()) return;
     g_tk->sameLine = true;
 }
 
 void Indent(float w) {
-    if (!Active()) { ImGui::Indent(w); return; }
+    if (!Active()) return;
     g_tk->indent += w > 0 ? w : 16.0f;
 }
 
 void Unindent(float w) {
-    if (!Active()) { ImGui::Unindent(w); return; }
+    if (!Active()) return;
     g_tk->indent = std::max(0.0f, g_tk->indent - (w > 0 ? w : 16.0f));
 }
 
 void AlignTextToFramePadding() {
-    if (!Active()) ImGui::AlignTextToFramePadding();
 }
 
-void Dummy(const ImVec2& size) {
-    if (!Active()) { ImGui::Dummy(size); return; }
+void Dummy(const Vec2& size) {
+    if (!Active()) return;
     char key[48];
     std::snprintf(key, sizeof(key), "%gx%g", size.x, size.y);
-    ImVec2 s = size;
+    Vec2 s = size;
     Take<VisualElement>(KSpacer, key, [s] {
         auto e = std::make_unique<VisualElement>();
         e->SetStyle("width", Px(s.x));
@@ -953,8 +938,8 @@ void Dummy(const ImVec2& size) {
 }
 
 // ---------------------------------------------------------------- buttons and choices
-bool Button(const char* label, const ImVec2& size) {
-    if (!Active()) return ImGui::Button(label, size);
+bool Button(const char* label, const Vec2& size) {
+    if (!Active()) return {};
     std::string d = Display(label);
     auto* b = Take<uitk::Button>(KButton, label, [d] {
         auto x = std::make_unique<uitk::Button>(d);
@@ -967,14 +952,14 @@ bool Button(const char* label, const ImVec2& size) {
 }
 
 bool SmallButton(const char* label) {
-    if (!Active()) return ImGui::SmallButton(label);
+    if (!Active()) return {};
     bool r = Button(label);
     g_tk->last->AddClass("imtk-small");
     return r;
 }
 
 bool Checkbox(const char* label, bool* v) {
-    if (!Active()) return ImGui::Checkbox(label, v);
+    if (!Active()) return {};
     if (Recording()) {
         ComboState& c = g_combos.back();
         bool hit = c.index == c.pick;
@@ -998,7 +983,7 @@ bool CheckboxRight(const char* label, bool* v) {
 }
 
 bool Combo(const char* label, int* current, const char* const items[], int count, int) {
-    if (!Active()) return ImGui::Combo(label, current, items, count);
+    if (!Active()) return {};
     std::string text;
     for (int i = 0; i < count; ++i) { if (i) text += "\n"; text += items[i]; }
     float in = (float)*current, out = in;
@@ -1007,8 +992,8 @@ bool Combo(const char* label, int* current, const char* const items[], int count
     return r != 0;
 }
 
-bool BeginCombo(const char* label, const char* preview, ImGuiComboFlags flags) {
-    if (!Active()) return ImGui::BeginCombo(label, preview, flags);
+bool BeginCombo(const char* label, const char* preview, int flags) {
+    if (!Active()) return {};
     VisualElement* f = MenuField(KCombo, label, Display(label), preview ? preview : "", nullptr);
     ComboState c;
     c.el = f;
@@ -1018,7 +1003,7 @@ bool BeginCombo(const char* label, const char* preview, ImGuiComboFlags flags) {
 }
 
 void EndCombo() {
-    if (!Active()) { ImGui::EndCombo(); return; }
+    if (!Active()) return;
     if (g_combos.empty()) return;
     ComboState c = std::move(g_combos.back());
     g_combos.pop_back();
@@ -1027,8 +1012,8 @@ void EndCombo() {
     g_tk->last = c.el;
 }
 
-bool Selectable(const char* label, bool selected, ImGuiSelectableFlags flags, const ImVec2& size) {
-    if (!Active()) return ImGui::Selectable(label, selected, flags, size);
+bool Selectable(const char* label, bool selected, int flags, const Vec2& size) {
+    if (!Active()) return {};
     if (Recording()) {
         ComboState& c = g_combos.back();
         bool hit = c.index == c.pick;
@@ -1049,7 +1034,6 @@ bool Selectable(const char* label, bool selected, ImGuiSelectableFlags flags, co
 }
 
 void CloseCurrentPopup() {
-    if (!Active()) ImGui::CloseCurrentPopup();
 }
 
 // ---------------------------------------------------------------- numbers and text
@@ -1070,74 +1054,74 @@ bool Numeric(int op, const char* label, float* v, int n, float lo, float hi) {
 }
 }  // namespace
 
-bool DragFloat(const char* label, float* v, float speed, float min, float max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::DragFloat(label, v, speed, min, max, format, flags);
+bool DragFloat(const char* label, float* v, float speed, float min, float max, const char* format, int flags) {
+    if (!Active()) return {};
     return Numeric(OpFloatField, label, v, 1, min, max);
 }
-bool DragFloat2(const char* label, float v[2], float speed, float min, float max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::DragFloat2(label, v, speed, min, max, format, flags);
+bool DragFloat2(const char* label, float v[2], float speed, float min, float max, const char* format, int flags) {
+    if (!Active()) return {};
     return Numeric(OpVector, label, v, 2, min, max);
 }
-bool DragFloat3(const char* label, float v[3], float speed, float min, float max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::DragFloat3(label, v, speed, min, max, format, flags);
+bool DragFloat3(const char* label, float v[3], float speed, float min, float max, const char* format, int flags) {
+    if (!Active()) return {};
     return Numeric(OpVector, label, v, 3, min, max);
 }
-bool DragFloat4(const char* label, float v[4], float speed, float min, float max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::DragFloat4(label, v, speed, min, max, format, flags);
+bool DragFloat4(const char* label, float v[4], float speed, float min, float max, const char* format, int flags) {
+    if (!Active()) return {};
     return Numeric(OpVector, label, v, 4, min, max);
 }
-bool DragInt(const char* label, int* v, float speed, int min, int max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::DragInt(label, v, speed, min, max, format, flags);
+bool DragInt(const char* label, int* v, float speed, int min, int max, const char* format, int flags) {
+    if (!Active()) return {};
     float f = (float)*v;
     if (!Numeric(OpIntField, label, &f, 1, (float)min, (float)max)) return false;
     *v = (int)std::lround(f);
     return true;
 }
-bool SliderFloat(const char* label, float* v, float min, float max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::SliderFloat(label, v, min, max, format, flags);
+bool SliderFloat(const char* label, float* v, float min, float max, const char* format, int flags) {
+    if (!Active()) return {};
     return Numeric(OpSlider, label, v, 1, min, max);
 }
-bool SliderInt(const char* label, int* v, int min, int max, const char* format, ImGuiSliderFlags flags) {
-    if (!Active()) return ImGui::SliderInt(label, v, min, max, format, flags);
+bool SliderInt(const char* label, int* v, int min, int max, const char* format, int flags) {
+    if (!Active()) return {};
     float f = (float)*v;
     if (!Numeric(OpIntSlider, label, &f, 1, (float)min, (float)max)) return false;
     *v = (int)std::lround(f);
     return true;
 }
-bool InputInt(const char* label, int* v, int step, int stepFast, ImGuiInputTextFlags flags) {
-    if (!Active()) return ImGui::InputInt(label, v, step, stepFast, flags);
+bool InputInt(const char* label, int* v, int step, int stepFast, int flags) {
+    if (!Active()) return {};
     return DragInt(label, v);
 }
-bool InputInt2(const char* label, int v[2], ImGuiInputTextFlags flags) {
-    if (!Active()) return ImGui::InputInt2(label, v, flags);
+bool InputInt2(const char* label, int v[2], int flags) {
+    if (!Active()) return {};
     float f[2] = {(float)v[0], (float)v[1]};
     if (!Numeric(OpVector, label, f, 2, 0, 0)) return false;
     v[0] = (int)std::lround(f[0]);
     v[1] = (int)std::lround(f[1]);
     return true;
 }
-bool InputFloat(const char* label, float* v, float step, float stepFast, const char* format, ImGuiInputTextFlags flags) {
-    if (!Active()) return ImGui::InputFloat(label, v, step, stepFast, format, flags);
+bool InputFloat(const char* label, float* v, float step, float stepFast, const char* format, int flags) {
+    if (!Active()) return {};
     return Numeric(OpFloatField, label, v, 1, 0, 0);
 }
 
-bool InputText(const char* label, char* buf, size_t size, ImGuiInputTextFlags flags) {
-    if (!Active()) return ImGui::InputText(label, buf, size, flags);
+bool InputText(const char* label, char* buf, size_t size, int flags) {
+    if (!Active()) return {};
     int r = imtk::Call(OpTextField, Display(label), false, buf, nullptr, 0, nullptr);
     if (!r) return false;
     std::snprintf(buf, size, "%s", imtk::LastText().c_str());
     return true;
 }
 
-bool InputTextWithHint(const char* label, const char* hint, char* buf, size_t size, ImGuiInputTextFlags flags) {
-    if (!Active()) return ImGui::InputTextWithHint(label, hint, buf, size, flags);
+bool InputTextWithHint(const char* label, const char* hint, char* buf, size_t size, int flags) {
+    if (!Active()) return {};
     bool r = InputText(label, buf, size, flags);
     if (auto* f = dynamic_cast<TextField*>(g_tk->last); f && hint && f->input->placeholder != hint) f->input->placeholder = hint;
     return r;
 }
 
 bool InputString(const char* label, std::string& s, int lines) {
-    if (!Active()) return editor::InputString(label, s, lines);
+    if (!Active()) return false;
     float in = (float)std::max(lines, 2);
     int r = imtk::Call(lines > 0 ? OpTextArea : OpTextField, Display(label), false, s.c_str(), &in, 1, nullptr);
     if (r) s = imtk::LastText();
@@ -1145,13 +1129,13 @@ bool InputString(const char* label, std::string& s, int lines) {
 }
 
 void BeginField(const char* label, float labelWidth) {
-    if (!Active()) { editor::BeginField(label, labelWidth); return; }
+    if (!Active()) return;
     TextItem(Display(label), "imtk-field-label");
     g_tk->sameLine = true;
 }
 
-bool ColorEdit3(const char* label, float col[3], ImGuiColorEditFlags flags) {
-    if (!Active()) return ImGui::ColorEdit3(label, col, flags);
+bool ColorEdit3(const char* label, float col[3], int flags) {
+    if (!Active()) return {};
     float in[4] = {col[0], col[1], col[2], 1}, out[4];
     int r = imtk::Call(OpColor, Display(label), false, nullptr, in, 4, out);
     if (auto* f = dynamic_cast<ColorField*>(g_tk->last)) f->showAlpha = false;
@@ -1159,16 +1143,16 @@ bool ColorEdit3(const char* label, float col[3], ImGuiColorEditFlags flags) {
     return r != 0;
 }
 
-bool ColorEdit4(const char* label, float col[4], ImGuiColorEditFlags flags) {
-    if (!Active()) return ImGui::ColorEdit4(label, col, flags);
+bool ColorEdit4(const char* label, float col[4], int flags) {
+    if (!Active()) return {};
     float out[4];
     int r = imtk::Call(OpColor, Display(label), false, nullptr, col, 4, out);
     if (r) for (int i = 0; i < 4; ++i) col[i] = out[i];
     return r != 0;
 }
 
-bool ColorButton(const char* id, const ImVec4& col, ImGuiColorEditFlags flags, const ImVec2& size) {
-    if (!Active()) return ImGui::ColorButton(id, col, flags, size);
+bool ColorButton(const char* id, const Vec4& col, int flags, const Vec2& size) {
+    if (!Active()) return {};
     auto* e = Take<VisualElement>(KSwatch, id, [] {
         auto x = std::make_unique<VisualElement>();
         x->AddClass("imtk-swatch");
@@ -1176,7 +1160,7 @@ bool ColorButton(const char* id, const ImVec4& col, ImGuiColorEditFlags flags, c
         x->RegisterCallback(EventType::PointerDown, [raw](Event& ev) { if (ev.button == 0) raw->userJson["changed"] = true; });
         return x;
     });
-    ImVec2 s(size.x > 0 ? size.x : 16, size.y > 0 ? size.y : 16);
+    Vec2 s(size.x > 0 ? size.x : 16, size.y > 0 ? size.y : 16);
     e->SetStyle("width", Px(s.x));
     e->SetStyle("height", Px(s.y));
     char b[64];
@@ -1186,10 +1170,10 @@ bool ColorButton(const char* id, const ImVec4& col, ImGuiColorEditFlags flags, c
 }
 
 // ---------------------------------------------------------------- sections
-bool CollapsingHeader(const char* label, ImGuiTreeNodeFlags flags) {
-    if (!Active()) return ImGui::CollapsingHeader(label, flags);
+bool CollapsingHeader(const char* label, int flags) {
+    if (!Active()) return {};
     std::string d = Display(label);
-    bool open0 = (flags & ImGuiTreeNodeFlags_DefaultOpen) != 0;
+    bool open0 = (flags & kDefaultOpen) != 0;
     auto* f = Take<Foldout>(KHeader, label, [d, open0] {
         auto x = std::make_unique<Foldout>(d);
         x->AddClass("imtk-header");
@@ -1200,19 +1184,19 @@ bool CollapsingHeader(const char* label, ImGuiTreeNodeFlags flags) {
     return f->Value();
 }
 
-bool TreeNodeEx(const char* id, ImGuiTreeNodeFlags flags, const char* fmt, ...) {
+bool TreeNodeEx(const char* id, int flags, const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
     std::string text = Format(fmt, a);
     va_end(a);
-    if (!Active()) return ImGui::TreeNodeEx(id, flags, "%s", text.c_str());
+    if (!Active()) return {};
     return TreeNodeEx((text + "##" + id).c_str(), flags);
 }
 
-bool TreeNodeEx(const char* label, ImGuiTreeNodeFlags flags) {
-    if (!Active()) return ImGui::TreeNodeEx(label, flags);
+bool TreeNodeEx(const char* label, int flags) {
+    if (!Active()) return {};
     std::string d = Display(label);
-    bool open0 = (flags & ImGuiTreeNodeFlags_DefaultOpen) != 0;
+    bool open0 = (flags & kDefaultOpen) != 0;
     auto* f = Take<Foldout>(KTree, label, [d, open0] {
         auto x = std::make_unique<Foldout>(d);
         x->AddClass("imtk-tree");
@@ -1220,19 +1204,19 @@ bool TreeNodeEx(const char* label, ImGuiTreeNodeFlags flags) {
         return x;
     });
     bool open = f->Value();
-    if (open && !(flags & ImGuiTreeNodeFlags_NoTreePushOnOpen)) imtk::Push(f->ContentContainer(), true);
+    if (open && !(flags & kNoTreePush)) imtk::Push(f->ContentContainer(), true);
     return open;
 }
 
 bool TreeNode(const char* label) { return TreeNodeEx(label, 0); }
 
 void TreePop() {
-    if (!Active()) { ImGui::TreePop(); return; }
+    if (!Active()) return;
     imtk::Pop();
 }
 
-bool BeginTabBar(const char* id, ImGuiTabBarFlags flags) {
-    if (!Active()) return ImGui::BeginTabBar(id, flags);
+bool BeginTabBar(const char* id, int flags) {
+    if (!Active()) return {};
     auto* e = Take<VisualElement>(KTabs, id, [] {
         auto x = std::make_unique<VisualElement>();
         x->AddClass("imtk-tabs");
@@ -1250,7 +1234,7 @@ bool BeginTabBar(const char* id, ImGuiTabBarFlags flags) {
 }
 
 void EndTabBar() {
-    if (!Active()) { ImGui::EndTabBar(); return; }
+    if (!Active()) return;
     if (g_tabs.empty()) return;
     TabState s = g_tabs.back();
     g_tabs.pop_back();
@@ -1258,8 +1242,8 @@ void EndTabBar() {
     if (s.selected >= s.index && s.index > 0) s.el->userJson["tab"] = 0;
 }
 
-bool BeginTabItem(const char* label, bool* open, ImGuiTabItemFlags flags) {
-    if (!Active()) return ImGui::BeginTabItem(label, open, flags);
+bool BeginTabItem(const char* label, bool* open, int flags) {
+    if (!Active()) return {};
     if (g_tabs.empty()) return false;
     TabState& s = g_tabs.back();
     int idx = s.index++;
@@ -1279,12 +1263,12 @@ bool BeginTabItem(const char* label, bool* open, ImGuiTabItemFlags flags) {
 }
 
 void EndTabItem() {
-    if (!Active()) { ImGui::EndTabItem(); return; }
+    if (!Active()) return;
     imtk::Pop();
 }
 
-bool BeginTable(const char* id, int columns, ImGuiTableFlags flags, const ImVec2& outerSize, float innerWidth) {
-    if (!Active()) return ImGui::BeginTable(id, columns, flags, outerSize, innerWidth);
+bool BeginTable(const char* id, int columns, int flags, const Vec2& outerSize, float innerWidth) {
+    if (!Active()) return {};
     auto* e = Take<VisualElement>(KTable, std::string(id) + std::to_string(columns), [] {
         auto x = std::make_unique<VisualElement>();
         x->AddClass("imtk-table");
@@ -1297,13 +1281,13 @@ bool BeginTable(const char* id, int columns, ImGuiTableFlags flags, const ImVec2
     return true;
 }
 
-void TableSetupColumn(const char* label, ImGuiTableColumnFlags flags, float initWidth, ImGuiID userId) {
-    if (!Active()) { ImGui::TableSetupColumn(label, flags, initWidth, userId); return; }
+void TableSetupColumn(const char* label, int flags, float initWidth, unsigned userId) {
+    if (!Active()) return;
     if (!g_tables.empty()) g_tables.back().headers.push_back(Display(label));
 }
 
-void TableNextRow(ImGuiTableRowFlags flags, float minHeight) {
-    if (!Active()) { ImGui::TableNextRow(flags, minHeight); return; }
+void TableNextRow(int flags, float minHeight) {
+    if (!Active()) return;
     if (g_tables.empty()) return;
     TableState& s = g_tables.back();
     if (s.inCell) { imtk::Pop(); s.inCell = false; }
@@ -1320,7 +1304,7 @@ void TableNextRow(ImGuiTableRowFlags flags, float minHeight) {
 }
 
 bool TableNextColumn() {
-    if (!Active()) return ImGui::TableNextColumn();
+    if (!Active()) return {};
     if (g_tables.empty()) return false;
     TableState& s = g_tables.back();
     if (s.inCell) { imtk::Pop(); s.inCell = false; }
@@ -1336,7 +1320,7 @@ bool TableNextColumn() {
 }
 
 void TableHeadersRow() {
-    if (!Active()) { ImGui::TableHeadersRow(); return; }
+    if (!Active()) return;
     if (g_tables.empty()) return;
     std::vector<std::string> headers = g_tables.back().headers;
     TableNextRow();
@@ -1347,7 +1331,7 @@ void TableHeadersRow() {
 }
 
 void EndTable() {
-    if (!Active()) { ImGui::EndTable(); return; }
+    if (!Active()) return;
     if (g_tables.empty()) return;
     TableState& s = g_tables.back();
     if (s.inCell) imtk::Pop();
@@ -1357,7 +1341,7 @@ void EndTable() {
 }
 
 void BeginGroup() {
-    if (!Active()) { ImGui::BeginGroup(); return; }
+    if (!Active()) return;
     auto* e = Take<VisualElement>(KGroup, "", [] {
         auto x = std::make_unique<VisualElement>();
         x->AddClass("imtk-group");
@@ -1367,20 +1351,20 @@ void BeginGroup() {
 }
 
 void EndGroup() {
-    if (!Active()) { ImGui::EndGroup(); return; }
+    if (!Active()) return;
     VisualElement* group = g_tk->stack.back().parent;
     imtk::Pop();
     g_tk->last = group;
 }
 
 void BeginDisabled(bool disabled) {
-    if (!Active()) { ImGui::BeginDisabled(disabled); return; }
+    if (!Active()) return;
     g_disabledStack.push_back(disabled);
     if (disabled) ++g_tk->disabled;
 }
 
 void EndDisabled() {
-    if (!Active()) { ImGui::EndDisabled(); return; }
+    if (!Active()) return;
     if (g_disabledStack.empty()) return;
     if (g_disabledStack.back()) --g_tk->disabled;
     g_disabledStack.pop_back();
@@ -1388,17 +1372,17 @@ void EndDisabled() {
 
 // ---------------------------------------------------------------- items
 void SetNextItemWidth(float w) {
-    if (!Active()) { ImGui::SetNextItemWidth(w); return; }
+    if (!Active()) return;
     g_tk->nextWidth = w < 0 ? -1.0f : w;
 }
 
-bool IsItemHovered(ImGuiHoveredFlags flags) {
-    if (!Active()) return ImGui::IsItemHovered(flags);
+bool IsItemHovered(int flags) {
+    if (!Active()) return {};
     return g_tk->last && (g_tk->last->PseudoStates() & kHover);
 }
 
-bool IsItemClicked(ImGuiMouseButton button) {
-    if (!Active()) return ImGui::IsItemClicked(button);
+bool IsItemClicked(int button) {
+    if (!Active()) return {};
     VisualElement* e = g_tk->last;
     if (!e) return false;
     HookClicks(e);
@@ -1411,21 +1395,21 @@ bool IsItemClicked(ImGuiMouseButton button) {
 void SetTooltip(const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
-    if (!Active()) { ImGui::SetTooltipV(fmt, a); va_end(a); return; }
+    if (!Active()) { va_end(a); return; }
     std::string s = Format(fmt, a);
     va_end(a);
     if (g_tk->last && g_tk->last->tooltip != s) g_tk->last->tooltip = s;
 }
 
-ImVec2 GetContentRegionAvail() {
-    if (!Active()) return ImGui::GetContentRegionAvail();
+Vec2 GetContentRegionAvail() {
+    if (!Active()) return {};
     uitk::Rect r = g_tk->stack.back().parent->Layout();
     if (r.w <= 0) r = g_tk->root->Layout();
-    return ImVec2(std::max(r.w - 8, 40.0f), std::max(r.h, 0.0f));
+    return Vec2(std::max(r.w - 8, 40.0f), std::max(r.h, 0.0f));
 }
 
 bool BeginDragDropTarget() {
-    if (!Active()) return ImGui::BeginDragDropTarget();
+    if (!Active()) return {};
     VisualElement* e = g_tk->last;
     if (!e) return false;
     if (!e->userJson.value("dropHooked", false)) {
@@ -1435,12 +1419,12 @@ bool BeginDragDropTarget() {
     return e->userJson.contains("drop") && !e->userJson["drop"].is_null();
 }
 
-const ImGuiPayload* AcceptDragDropPayload(const char* type, ImGuiDragDropFlags flags) {
-    if (!Active()) return ImGui::AcceptDragDropPayload(type, flags);
+const Payload* AcceptDragDropPayload(const char* type, int flags) {
+    if (!Active()) return {};
     VisualElement* e = g_tk->last;
     if (!e || !e->userJson.contains("drop")) return nullptr;
     const Json& d = e->userJson["drop"];
-    static ImGuiPayload payload;
+    static Payload payload;
     static std::vector<char> data;
     std::string t = d.value("type", std::string());
     if (std::strcmp(type, "PRISM_ASSET") == 0 && t == "asset") {
@@ -1459,7 +1443,7 @@ const ImGuiPayload* AcceptDragDropPayload(const char* type, ImGuiDragDropFlags f
         return nullptr;
     }
     e->userJson.erase("drop");
-    payload = ImGuiPayload();
+    payload = Payload();
     payload.Data = data.data();
     payload.DataSize = (int)data.size();
     std::snprintf(payload.DataType, sizeof(payload.DataType), "%s", type);
@@ -1468,25 +1452,17 @@ const ImGuiPayload* AcceptDragDropPayload(const char* type, ImGuiDragDropFlags f
 }
 
 void EndDragDropTarget() {
-    if (!Active()) ImGui::EndDragDropTarget();
 }
 
-void Image(ImTextureID tex, const ImVec2& size, const ImVec2& uv0, const ImVec2& uv1) {
-    if (!Active()) { ImGui::Image(ImTextureRef(tex), size, uv0, uv1); return; }
-    ImVec2 a = uv0, b = uv1;
-    Draw("##image", size, [tex, size, a, b](Drawing& d) { d.Image(tex, ImVec2(0, 0), size, a, b, IM_COL32_WHITE); });
+void Image(void* tex, const Vec2& size, const Vec2& uv0, const Vec2& uv1) {
+    if (!Active()) return;
+    Vec2 a = uv0, b = uv1;
+    Draw("##image", size, [tex, size, a, b](Drawing& d) { d.Image(tex, Vec2(0, 0), size, a, b, gui::kWhite); });
 }
 
-ImVec2 DragImage(const char* id, ImTextureID tex, const ImVec2& size) {
-    if (!Active()) {
-        ImVec2 at = ImGui::GetCursorScreenPos();
-        ImGui::Image(ImTextureRef(tex), size);
-        ImGui::SetCursorScreenPos(at);
-        ImGui::InvisibleButton(id, size);
-        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 0)) return ImGui::GetIO().MouseDelta;
-        return ImVec2(0, 0);
-    }
-    Draw(id, size, [tex, size](Drawing& d) { d.Image(tex, ImVec2(0, 0), size, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE); });
+Vec2 DragImage(const char* id, void* tex, const Vec2& size) {
+    if (!Active()) return Vec2(0, 0);
+    Draw(id, size, [tex, size](Drawing& d) { d.Image(tex, Vec2(0, 0), size, Vec2(0, 0), Vec2(1, 1), gui::kWhite); });
     VisualElement* e = g_tk->last;
     if (!e->userJson.value("dragHooked", false)) {
         e->userJson["dragHooked"] = true;
@@ -1510,20 +1486,15 @@ ImVec2 DragImage(const char* id, ImTextureID tex, const ImVec2& size) {
             e->userJson.erase("dragAt");
         });
     }
-    ImVec2 d(e->userJson.value("dx", 0.0f), e->userJson.value("dy", 0.0f));
+    Vec2 d(e->userJson.value("dx", 0.0f), e->userJson.value("dy", 0.0f));
     e->userJson["dx"] = 0.0f;
     e->userJson["dy"] = 0.0f;
     return d;
 }
 
-void Draw(const char* id, const ImVec2& size, const std::function<void(Drawing&)>& draw, bool* clicked) {
+void Draw(const char* id, const Vec2& size, const std::function<void(Drawing&)>& draw, bool* clicked) {
     if (!Active()) {
-        ListDrawing d;
-        d.dl = ImGui::GetWindowDrawList();
-        d.origin = ImGui::GetCursorScreenPos();
-        draw(d);
-        ImGui::InvisibleButton(id, ImVec2(std::max(size.x, 1.0f), std::max(size.y, 1.0f)));
-        if (clicked) *clicked = ImGui::IsItemClicked();
+        if (clicked) *clicked = false;
         return;
     }
     auto* e = Take<VisualElement>(KDraw, id, [] {
@@ -1553,25 +1524,7 @@ void Draw(const char* id, const ImVec2& size, const std::function<void(Drawing&)
 }
 
 bool MaskField(const char* label, int& mask, const std::vector<std::string>& names, const std::string& preview) {
-    if (!Active()) {
-        bool changed = false;
-        if (ImGui::BeginCombo(label, preview.c_str())) {
-            if (ImGui::Selectable("Nothing", mask == 0)) { mask = 0; changed = true; }
-            if (ImGui::Selectable("Everything", mask == -1)) { mask = -1; changed = true; }
-            ImGui::Separator();
-            for (int i = 0; i < (int)names.size() && i < 32; ++i) {
-                if (names[(size_t)i].empty()) continue;
-                bool bit = ((mask >> i) & 1) != 0;
-                std::string l = std::to_string(i) + ": " + names[(size_t)i];
-                if (ImGui::Checkbox(l.c_str(), &bit)) {
-                    mask = bit ? (int)((unsigned)mask | (1u << i)) : (int)((unsigned)mask & ~(1u << i));
-                    changed = true;
-                }
-            }
-            ImGui::EndCombo();
-        }
-        return changed;
-    }
+    if (!Active()) return false;
     VisualElement* f = MenuField(KMask, label, Display(label), preview, nullptr);
     f->AddClass("imtk-mask");
     bool changed = false;
