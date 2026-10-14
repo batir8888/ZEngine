@@ -44,6 +44,13 @@ bool EditorApp::ToolkitWindow(const char* name, const std::function<void(UITKFor
     return true;
 }
 
+bool EditorApp::ToolkitPanel(const char* name, const std::function<void(UITKForm&)>& build, const char* uss, float height, float width) {
+    auto& w = uitkWindows_[name];
+    if (!w) w = std::make_unique<UITKWindow>();
+    w->Draw(renderer_, name, build, uss, height, width);
+    return true;
+}
+
 ObjectField* EditorApp::AssetField(UITKForm& f, const std::string& label, std::function<std::string()> get,
                                    std::function<void(const std::string&)> set, const std::string& assetType) {
     auto* of = f.Add<ObjectField>();

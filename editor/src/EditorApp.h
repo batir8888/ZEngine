@@ -459,6 +459,10 @@ private:
         float dragMouse = 0, pixelsPerSecond = 120;
         bool preview = false, playing = false, snap = true, locked = false, dragging = false, dirtyDoc = false, editPending = false, wasDirty = false;
         int selTrack = -1, selClip = -1, selMarker = -1;
+        // Lanes canvas: scroll, the drag in progress and the track of the lane context menu.
+        enum Drag { DragNone, DragScrub, DragMove, DragTrimL, DragTrimR, DragMarker, DragPan };
+        float scrollX = 0, scrollY = 0;
+        int dragKind = DragNone, dragTrack = -1, dragItem = -1, ctxTrack = -1;
         struct Snap { bool active = true; std::unordered_map<ObjectId, Json> props; };
         std::unordered_map<ObjectId, Snap> snapshot;
     } timeline_;
@@ -529,7 +533,12 @@ private:
     void BuildTimelineEmptyUI(UITKForm& f);
     void BuildTimelineToolbarUI(UITKForm& f);
     void BuildTimelineInspectorUI(UITKForm& f);
-    bool timelineChanged_ = false, timelineEdited_ = false;   // set by the toolkit Timeline panels
+    bool timelineChanged_ = false, timelineEdited_ = false;
+    void BuildTimelineTracksUI(UITKForm& f);
+    ImU32 TrackColorOf(const std::string& type) const;
+    std::string TrackBindingComponent(const std::string& type) const;
+    // Like ToolkitWindow, also when the IMGUI fallbacks are selected (parts that have no IMGUI version).
+    bool ToolkitPanel(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr, float height = 0, float width = 0);   // set by the toolkit Timeline panels
     void BuildTilePaletteHeaderUI(UITKForm& f);
     void BuildTilePaletteStatusUI(UITKForm& f);
     float TilePaletteHeaderHeight();

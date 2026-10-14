@@ -3,6 +3,7 @@
 #include "EditorApp.h"
 #include "DockUITK.h"
 #include "MenuAdapter.h"
+#include "CanvasUITK.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 
@@ -45,6 +46,9 @@ double SnapTime(double t, double fps, bool snap) {
     return std::max(0.0, std::round(t * fps) / fps);
 }
 }  // namespace
+
+ImU32 EditorApp::TrackColorOf(const std::string& type) const { return TrackColor(type, timeline_.customTypes); }
+std::string EditorApp::TrackBindingComponent(const std::string& type) const { return BindingComponent(type, timeline_.customTypes); }
 
 PlayableDirector* EditorApp::TimelineDirector() {
     Scene& scene = Engine::Get().GetScene();
@@ -254,218 +258,256 @@ void EditorApp::DrawTimelineWindow() {
         TimelinePreviewAt(timeline_.time, false);
     }
 
-    // ---- tracks and lanes ----
-    float bottomH = 176;
-    ImGui::BeginChild("##tl", ImVec2(0, -bottomH), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 o = ImGui::GetCursorScreenPos();
-    float pps = timeline_.pixelsPerSecond;
-    float laneX = o.x + kHeaderW;
-    float width = std::max(ImGui::GetContentRegionAvail().x, kHeaderW + (float)(duration + 2) * pps);
-    float height = kRulerH + tracks.size() * kTrackH + 40;
-    ImGui::Dummy(ImVec2(width, height));
-    auto timeToX = [&](double tt) { return laneX + (float)tt * pps; };
-    auto xToTime = [&](float x) { return std::max(0.0, (double)(x - laneX) / pps); };
-    // Ruler.
-    dl->AddRectFilled(ImVec2(laneX, o.y), ImVec2(o.x + width, o.y + kRulerH), IM_COL32(40, 42, 48, 255));
-    double step = pps > 200 ? 0.1 : pps > 80 ? 0.5 : 1.0;
-    for (double tt = 0; tt <= duration + 2; tt += step) {
-        float x = timeToX(tt);
-        bool major = std::fabs(std::fmod(tt + 1e-6, 1.0)) < 1e-3;
-        dl->AddLine(ImVec2(x, o.y + (major ? 6 : 14)), ImVec2(x, o.y + kRulerH), IM_COL32(120, 120, 130, 255));
-        if (major) {
-            char b[16];
-            std::snprintf(b, sizeof(b), "%gs", tt);
-            dl->AddText(ImVec2(x + 3, o.y + 2), IM_COL32(170, 170, 180, 255), b);
-        }
-    }
-    ImGui::SetCursorScreenPos(ImVec2(laneX, o.y));
-    ImGui::InvisibleButton("##ruler", ImVec2(width - kHeaderW, kRulerH));
-    if (ImGui::IsItemActive()) {
-        timeline_.time = SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap && !io.KeyAlt);
-        if (dir && editMode) TimelinePreviewAt(timeline_.time, false);   // scrubbing previews
-    }
-    int removeTrack = -1;
-    for (size_t ti = 0; ti < tracks.size(); ++ti) {
-        Json& tr = tracks[ti];
-        ImGui::PushID((int)ti);
-        std::string type = tr.value("type", std::string("Animation"));
-        float y = o.y + kRulerH + ti * kTrackH;
-        ImU32 col = TrackColor(type, timeline_.customTypes);
-        bool muted = tr.value("muted", false);
-        // Header.
-        dl->AddRectFilled(ImVec2(o.x, y), ImVec2(laneX - 2, y + kTrackH - 2), IM_COL32(45, 47, 53, 255));
-        dl->AddRectFilled(ImVec2(o.x, y), ImVec2(o.x + 4, y + kTrackH - 2), col);
-        ImGui::SetCursorScreenPos(ImVec2(o.x + 8, y + 2));
-        ImGui::SetNextItemWidth(90);
-        char nb[64];
-        std::snprintf(nb, sizeof(nb), "%s", tr.value("name", type).c_str());
-        if (ImGui::InputText("##name", nb, sizeof(nb), ImGuiInputTextFlags_EnterReturnsTrue)) { tr["name"] = nb; changed = true; }
-        ImGui::SameLine();
-        // Binding.
-        std::string want = BindingComponent(type, timeline_.customTypes);
-        std::string key = std::to_string(tr.value("id", 0));
-        ObjectId bound = 0;
-        if (dir && dir->bindings.contains(key) && dir->bindings[key].contains("$ref")) bound = dir->bindings[key]["$ref"].get<ObjectId>();
-        GameObject* bgo = scene.Find(bound);
-        ImGui::SetNextItemWidth(92);
-        ImGui::BeginDisabled(!dir);
-        if (ImGui::BeginCombo("##bind", bgo ? bgo->name.c_str() : "(none)")) {
-            if (ImGui::Selectable("(none)", !bgo) && dir) { dir->bindings.erase(key); StopTimelinePreview(); MarkChanged("Timeline Binding"); }
-            for (GameObject* go : scene.Objects()) {
-                if (!want.empty() && !go->FindComponent(want)) continue;
-                ImGui::PushID((int)go->id);
-                if (ImGui::Selectable(go->name.c_str(), go == bgo) && dir) {
-                    dir->bindings[key] = Json::object({{"$ref", go->id}});
-                    StopTimelinePreview();
-                    MarkChanged("Timeline Binding");
-                }
-                ImGui::PopID();
+    // ---- tracks and lanes: the track headers (a UI Toolkit panel) beside the lanes (a UI Toolkit canvas) ----
+    const float bottomH = 176;
+    const ImVec2 areaAt = ImGui::GetCursorScreenPos(), areaAvail = ImGui::GetContentRegionAvail();
+    const float areaH = std::max(60.0f, areaAvail.y - bottomH);
+    const float contentH = kRulerH + tracks.size() * kTrackH + 40;
+    timeline_.scrollY = std::clamp(timeline_.scrollY, 0.0f, std::max(0.0f, contentH - areaH));
+    ToolkitPanel("Timeline Tracks", [this](UITKForm& f) { BuildTimelineTracksUI(f); }, nullptr, areaH, kHeaderW);
+    ImGui::SetCursorScreenPos(ImVec2(areaAt.x + kHeaderW + 2, areaAt.y));
+    static UITKCanvas* lanes = new UITKCanvas("Timeline Lanes");
+    lanes->Draw(renderer_, "##tl", ImVec2(std::max(50.0f, areaAvail.x - kHeaderW - 2), areaH), [&](UITKCanvas& dl) {
+        const ImVec2 o = dl.Origin(), o1 = dl.Max();
+        const ImVec2 m = dl.mouse;
+        float pps = timeline_.pixelsPerSecond;
+        float laneX = o.x - timeline_.scrollX;
+        auto timeToX = [&](double tt) { return laneX + (float)tt * pps; };
+        auto xToTime = [&](float x) { return std::max(0.0, (double)(x - laneX) / pps); };
+        auto trackY = [&](size_t ti) { return o.y + kRulerH + ti * kTrackH - timeline_.scrollY; };
+        const bool snapOn = timeline_.snap && !dl.alt;
+
+        // Wheel: scrolls the tracks; Shift scrolls in time, Ctrl zooms around the mouse. Middle drag pans.
+        if (dl.hovered && dl.wheel != 0) {
+            if (dl.ctrl) {
+                double tUnder = xToTime(m.x);
+                timeline_.pixelsPerSecond = std::clamp(pps * (dl.wheel > 0 ? 1.15f : 1.0f / 1.15f), 30.0f, 600.0f);
+                pps = timeline_.pixelsPerSecond;
+                timeline_.scrollX = std::max(0.0f, (float)tUnder * pps - (m.x - o.x));
+            } else if (dl.shift) {
+                timeline_.scrollX = std::max(0.0f, timeline_.scrollX - dl.wheel * 60.0f);
+            } else {
+                timeline_.scrollY = std::clamp(timeline_.scrollY - dl.wheel * 40.0f, 0.0f, std::max(0.0f, contentH - areaH));
             }
-            ImGui::EndCombo();
+            laneX = o.x - timeline_.scrollX;
         }
-        if (dir && ImGui::BeginDragDropTarget()) {   // drop an object from the Hierarchy to bind it
-            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_GO")) {
-                ObjectId id = *(const ObjectId*)pl->Data;
-                GameObject* go = scene.Find(id);
-                if (go && (want.empty() || go->FindComponent(want))) {
-                    dir->bindings[key] = Json::object({{"$ref", id}});
-                    StopTimelinePreview();
-                    MarkChanged("Timeline Binding");
-                }
+        if (dl.Clicked(2)) timeline_.dragKind = TimelineState::DragPan;
+        if (timeline_.dragKind == TimelineState::DragPan) {
+            if (!dl.Down(2)) timeline_.dragKind = TimelineState::DragNone;
+            else {
+                timeline_.scrollX = std::max(0.0f, timeline_.scrollX - dl.mouseDelta.x);
+                timeline_.scrollY = std::clamp(timeline_.scrollY - dl.mouseDelta.y, 0.0f, std::max(0.0f, contentH - areaH));
+                laneX = o.x - timeline_.scrollX;
             }
-            ImGui::EndDragDropTarget();
         }
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s track bound to %s", type.c_str(), want.empty() ? "a GameObject" : want.c_str());
-        ImGui::SetCursorScreenPos(ImVec2(o.x + 8, y + 24));
-        if (ImGui::SmallButton(muted ? "M##m" : "m##m")) { tr["muted"] = !muted; changed = true; }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip(muted ? "Muted (click to unmute)" : "Mute");
-        ImGui::SameLine();
-        if (ImGui::SmallButton("x##del")) removeTrack = (int)ti;
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", type.c_str());
-        // Lane.
-        dl->AddRectFilled(ImVec2(laneX, y), ImVec2(o.x + width, y + kTrackH - 2), muted ? IM_COL32(30, 30, 33, 255) : IM_COL32(34, 36, 41, 255));
-        ImGui::SetCursorScreenPos(ImVec2(laneX, y));
-        ImGui::InvisibleButton("##lane", ImVec2(width - kHeaderW, kTrackH - 2), ImGuiButtonFlags_MouseButtonRight);
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) { timeline_.addTime = SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap); menu::OpenPopup("##lanectx"); }
-        if (ImGui::BeginDragDropTarget()) {
-            if (const ImGuiPayload* pl = ImGui::AcceptDragDropPayload("PRISM_ASSET")) {
-                std::string path((const char*)pl->Data);
-                if (const AssetRecord* r = db.FindByPath(path)) {
-                    double start = SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap);
-                    if ((type == "Animation" && r->type == AssetType::Animation) || (type == "Audio" && r->type == AssetType::Audio)) {
-                        double len = 1;
-                        if (r->type == AssetType::Animation) if (auto c = db.LoadAnimationClip(r->guid.ToString())) len = std::max(0.1f, c->length);
-                        tr["clips"].push_back(Json::object({{"start", start}, {"duration", len}, {"asset", r->guid.ToString()},
-                                                            {"name", Narrow(fs::path(Widen(path)).stem().wstring())}}));
-                        changed = true;
-                    }
+
+        // Hit testing: the marker, clip (body or trim edge) or lane under the mouse.
+        int hitTrack = -1, hitClip = -1, hitMarker = -1, hitPart = 0;   // part: 1 body, 2 left edge, 3 right edge
+        if (dl.hovered && m.y >= o.y + kRulerH) {
+            for (size_t ti = 0; ti < tracks.size(); ++ti) {
+                float y = trackY(ti);
+                if (m.y < y || m.y >= y + kTrackH) continue;
+                hitTrack = (int)ti;
+                Json& tr = tracks[ti];
+                const Json& markers = tr["markers"];
+                for (size_t mi = 0; markers.is_array() && mi < markers.size(); ++mi) {
+                    float x = timeToX(markers[mi].value("time", 0.0)), cy = y + kTrackH * 0.5f;
+                    if (std::fabs(m.x - x) <= 8 && std::fabs(m.y - cy) <= 9) hitMarker = (int)mi;
                 }
+                const Json& clips = tr["clips"];
+                for (size_t ci = 0; hitMarker < 0 && clips.is_array() && ci < clips.size(); ++ci) {
+                    double cs = clips[ci].value("start", 0.0), cd = clips[ci].value("duration", 1.0);
+                    float x0 = timeToX(cs), x1 = timeToX(cs + cd);
+                    if (m.x < x0 || m.x > x1 || m.y < y + 3 || m.y > y + kTrackH - 5) continue;
+                    float edge = std::min(6.0f, (x1 - x0) * 0.25f);
+                    hitClip = (int)ci;
+                    hitPart = m.x < x0 + edge ? 2 : m.x > x1 - edge ? 3 : 1;
+                }
+                break;
             }
-            ImGui::EndDragDropTarget();
         }
-        if (menu::BeginPopup("##lanectx")) {
-            double at = timeline_.addTime;
-            if (type == "Signal") {
-                if (menu::MenuItem("Add Marker")) { tr["markers"].push_back(Json::object({{"time", at}, {"name", "Signal"}, {"method", ""}})); changed = true; }
-            } else if (type == "Animation" || type == "Audio") {
-                AssetType want2 = type == "Animation" ? AssetType::Animation : AssetType::Audio;
-                menu::Caption("Add clip:");
-                for (auto& r : db.All()) {
-                    if (r.type != want2) continue;
-                    if (menu::MenuItem(r.path.c_str())) {
-                        double len = 1;
-                        if (want2 == AssetType::Animation) if (auto c = db.LoadAnimationClip(r.guid.ToString())) len = std::max(0.1f, c->length);
-                        tr["clips"].push_back(Json::object({{"start", at}, {"duration", len}, {"asset", r.guid.ToString()},
-                                                            {"name", Narrow(fs::path(Widen(r.path)).stem().wstring())}}));
-                        changed = true;
-                    }
+
+        // ---- drawing
+        dl.AddRectFilled(o, o1, IM_COL32(28, 29, 32, 255));
+        dl.PushClipRect(ImVec2(o.x, o.y + kRulerH), o1);
+        for (size_t ti = 0; ti < tracks.size(); ++ti) {
+            Json& tr = tracks[ti];
+            float y = trackY(ti);
+            if (y > o1.y) break;
+            if (y + kTrackH < o.y + kRulerH) continue;
+            std::string type = tr.value("type", std::string("Animation"));
+            ImU32 col = TrackColor(type, timeline_.customTypes);
+            bool muted = tr.value("muted", false);
+            dl.AddRectFilled(ImVec2(o.x, y), ImVec2(o1.x, y + kTrackH - 2), muted ? IM_COL32(30, 30, 33, 255) : IM_COL32(34, 36, 41, 255));
+            if (timeline_.selTrack == (int)ti && timeline_.selClip < 0 && timeline_.selMarker < 0)
+                dl.AddRect(ImVec2(o.x, y), ImVec2(o1.x, y + kTrackH - 2), IM_COL32(90, 120, 180, 255));
+            const Json& clips = tr["clips"];
+            for (size_t ci = 0; clips.is_array() && ci < clips.size(); ++ci) {
+                const Json& c = clips[ci];
+                double cs = c.value("start", 0.0), cd = c.value("duration", 1.0);
+                float x0 = timeToX(cs), x1 = timeToX(cs + cd);
+                if (x1 < o.x || x0 > o1.x) continue;
+                bool sel = timeline_.selTrack == (int)ti && timeline_.selClip == (int)ci;
+                bool hot = hitTrack == (int)ti && hitClip == (int)ci;
+                ImU32 fill = sel ? IM_COL32(120, 160, 230, 255) : (col & 0x00FFFFFF) | (hot ? 0xE0000000 : 0xC0000000);
+                dl.AddRectFilled(ImVec2(x0, y + 3), ImVec2(x1, y + kTrackH - 5), fill, 4);
+                // Ease in / out ramps.
+                double ei = c.value("easeIn", 0.0), eo = c.value("easeOut", 0.0);
+                if (ei > 0) dl.AddTriangleFilled(ImVec2(x0, y + 3), ImVec2(timeToX(cs + ei), y + 3), ImVec2(x0, y + kTrackH - 5), IM_COL32(0, 0, 0, 70));
+                if (eo > 0) dl.AddTriangleFilled(ImVec2(x1, y + 3), ImVec2(timeToX(cs + cd - eo), y + 3), ImVec2(x1, y + kTrackH - 5), IM_COL32(0, 0, 0, 70));
+                dl.PushClipRect(ImVec2(std::max(x0, o.x), std::max(y, o.y + kRulerH)), ImVec2(std::min(x1, o1.x), std::min(y + kTrackH, o1.y)));
+                dl.AddText(ImVec2(x0 + 5, y + 9), IM_COL32(245, 245, 250, 255), c.value("name", std::string("Clip")));
+                dl.PopClipRect();
+            }
+            const Json& markers = tr["markers"];
+            for (size_t mi = 0; markers.is_array() && mi < markers.size(); ++mi) {
+                const Json& mk = markers[mi];
+                float x = timeToX(mk.value("time", 0.0)), cy = y + kTrackH * 0.5f;
+                bool sel = timeline_.selTrack == (int)ti && timeline_.selMarker == (int)mi;
+                dl.AddQuadFilled(ImVec2(x, cy - 8), ImVec2(x + 7, cy), ImVec2(x, cy + 8), ImVec2(x - 7, cy), sel ? IM_COL32(255, 220, 120, 255) : IM_COL32(230, 110, 110, 255));
+                dl.AddText(ImVec2(x + 9, cy - 7), IM_COL32(220, 220, 225, 255), mk.value("name", std::string()));
+            }
+        }
+        dl.PopClipRect();
+        // Ruler.
+        dl.AddRectFilled(o, ImVec2(o1.x, o.y + kRulerH), IM_COL32(40, 42, 48, 255));
+        double step = pps > 200 ? 0.1 : pps > 80 ? 0.5 : 1.0;
+        for (double tt = std::floor(timeline_.scrollX / pps / step) * step; timeToX(tt) < o1.x; tt += step) {
+            float x = timeToX(tt);
+            bool major = std::fabs(std::fmod(tt + 1e-6, 1.0)) < 1e-3;
+            dl.AddLine(ImVec2(x, o.y + (major ? 6 : 14)), ImVec2(x, o.y + kRulerH), IM_COL32(120, 120, 130, 255));
+            if (major) {
+                char b[16];
+                std::snprintf(b, sizeof(b), "%gs", std::round(tt));
+                dl.AddText(ImVec2(x + 3, o.y + 2), IM_COL32(170, 170, 180, 255), b);
+            }
+        }
+        // Timeline end and playhead.
+        float ex = timeToX(TimelineDuration());
+        dl.AddLine(ImVec2(ex, o.y + kRulerH), ImVec2(ex, o1.y), IM_COL32(220, 160, 60, 90));
+        float px = timeToX(timeline_.time);
+        dl.AddLine(ImVec2(px, o.y), ImVec2(px, o1.y), IM_COL32(255, 80, 80, 255), 1.5f);
+        dl.AddTriangleFilled(ImVec2(px - 6, o.y), ImVec2(px + 6, o.y), ImVec2(px, o.y + 8), IM_COL32(255, 80, 80, 255));
+
+        // ---- interaction
+        if (hitPart == 2 || hitPart == 3 || timeline_.dragKind == TimelineState::DragTrimL || timeline_.dragKind == TimelineState::DragTrimR)
+            dl.SetCursor(uitk::Cursor::ResizeHorizontal);
+        if (hitClip >= 0) {
+            const Json& c = tracks[(size_t)hitTrack]["clips"][(size_t)hitClip];
+            CanvasTooltip(dl, "%s  (%.2f s - %.2f s)", c.value("name", std::string("Clip")).c_str(), c.value("start", 0.0), c.value("start", 0.0) + c.value("duration", 1.0));
+        }
+        if (dl.Clicked(0)) {
+            if (m.y < o.y + kRulerH) {
+                timeline_.dragKind = TimelineState::DragScrub;
+            } else if (hitTrack >= 0) {
+                timeline_.selTrack = hitTrack;
+                timeline_.selClip = hitClip;
+                timeline_.selMarker = hitMarker;
+                timeline_.dragItem = hitMarker >= 0 ? hitMarker : hitClip;
+                timeline_.dragTrack = hitTrack;
+                timeline_.dragMouse = m.x;
+                if (hitMarker >= 0) timeline_.dragKind = TimelineState::DragMarker;
+                else if (hitClip >= 0) {
+                    timeline_.dragStart = tracks[(size_t)hitTrack]["clips"][(size_t)hitClip].value("start", 0.0);
+                    timeline_.dragKind = hitPart == 2 ? TimelineState::DragTrimL : hitPart == 3 ? TimelineState::DragTrimR : TimelineState::DragMove;
                 }
             } else {
-                if (menu::MenuItem("Add Clip")) {
-                    tr["clips"].push_back(Json::object({{"start", at}, {"duration", 1.0}, {"name", type == "Activation" ? "Active" : type}, {"data", Json::object()}}));
+                timeline_.selTrack = timeline_.selClip = timeline_.selMarker = -1;
+            }
+        }
+        if (dl.Clicked(1) && hitTrack >= 0) {
+            timeline_.ctxTrack = hitTrack;
+            timeline_.addTime = SnapTime(xToTime(m.x), fps, timeline_.snap);
+            menu::OpenPopup("##lanectx");
+        }
+        if (timeline_.dragKind != TimelineState::DragNone && timeline_.dragKind != TimelineState::DragPan) {
+            bool valid = timeline_.dragKind == TimelineState::DragScrub ||
+                         (timeline_.dragTrack >= 0 && timeline_.dragTrack < (int)tracks.size());
+            if (!dl.Down(0) || !valid) {
+                timeline_.dragKind = TimelineState::DragNone;
+            } else if (timeline_.dragKind == TimelineState::DragScrub) {
+                timeline_.time = SnapTime(xToTime(m.x), fps, snapOn);
+                if (dir && editMode) TimelinePreviewAt(timeline_.time, false);   // scrubbing previews
+            } else if (dl.Dragging(0, 1)) {
+                Json& tr = tracks[(size_t)timeline_.dragTrack];
+                Json& list = tr[timeline_.dragKind == TimelineState::DragMarker ? "markers" : "clips"];
+                if (list.is_array() && timeline_.dragItem >= 0 && timeline_.dragItem < (int)list.size()) {
+                    Json& c = list[(size_t)timeline_.dragItem];
+                    double cs = c.value("start", 0.0), cd = c.value("duration", 1.0);
+                    switch (timeline_.dragKind) {
+                        case TimelineState::DragMarker: c["time"] = SnapTime(xToTime(m.x), fps, snapOn); break;
+                        case TimelineState::DragMove:
+                            if (!tr.value("locked", false)) c["start"] = SnapTime(timeline_.dragStart + (m.x - timeline_.dragMouse) / pps, fps, snapOn);
+                            break;
+                        case TimelineState::DragTrimL: {
+                            double ns = std::min(SnapTime(xToTime(m.x), fps, snapOn), cs + cd - 1.0 / fps);
+                            c["clipIn"] = std::max(0.0, c.value("clipIn", 0.0) + (ns - cs) * c.value("speed", 1.0));
+                            c["duration"] = cd + (cs - ns);
+                            c["start"] = ns;
+                            break;
+                        }
+                        case TimelineState::DragTrimR: c["duration"] = std::max(1.0 / fps, SnapTime(xToTime(m.x), fps, snapOn) - cs); break;
+                        default: break;
+                    }
+                    timeline_.dragging = true;
+                }
+            }
+        }
+        // Assets dropped on a lane become clips (Animation and Audio tracks).
+        const Json& drop = dl.Dropped();
+        if (drop.is_object() && drop.value("type", std::string()) == "asset" && hitTrack >= 0) {
+            Json& tr = tracks[(size_t)hitTrack];
+            std::string type = tr.value("type", std::string("Animation"));
+            std::string path = drop.value("path", std::string());
+            if (const AssetRecord* r = db.FindByPath(path)) {
+                double start = SnapTime(xToTime(m.x), fps, timeline_.snap);
+                if ((type == "Animation" && r->type == AssetType::Animation) || (type == "Audio" && r->type == AssetType::Audio)) {
+                    double len = 1;
+                    if (r->type == AssetType::Animation) if (auto c = db.LoadAnimationClip(r->guid.ToString())) len = std::max(0.1f, c->length);
+                    tr["clips"].push_back(Json::object({{"start", start}, {"duration", len}, {"asset", r->guid.ToString()},
+                                                        {"name", Narrow(fs::path(Widen(path)).stem().wstring())}}));
                     changed = true;
+                }
+            }
+        }
+        if (dl.focused && editMode && dl.KeyPressed(uitk::Key::Delete) && timeline_.selTrack >= 0 && timeline_.selTrack < (int)tracks.size()) {
+            Json& tr = tracks[(size_t)timeline_.selTrack];
+            if (timeline_.selClip >= 0 && timeline_.selClip < (int)tr["clips"].size()) { tr["clips"].erase((size_t)timeline_.selClip); timeline_.selClip = -1; changed = true; }
+            else if (timeline_.selMarker >= 0 && timeline_.selMarker < (int)tr["markers"].size()) { tr["markers"].erase((size_t)timeline_.selMarker); timeline_.selMarker = -1; changed = true; }
+        }
+        // Lane context menu.
+        if (menu::BeginPopup("##lanectx")) {
+            if (timeline_.ctxTrack >= 0 && timeline_.ctxTrack < (int)tracks.size()) {
+                Json& tr = tracks[(size_t)timeline_.ctxTrack];
+                std::string type = tr.value("type", std::string("Animation"));
+                double at = timeline_.addTime;
+                if (type == "Signal") {
+                    if (menu::MenuItem("Add Marker")) { tr["markers"].push_back(Json::object({{"time", at}, {"name", "Signal"}, {"method", ""}})); changed = true; }
+                } else if (type == "Animation" || type == "Audio") {
+                    AssetType want2 = type == "Animation" ? AssetType::Animation : AssetType::Audio;
+                    menu::Caption("Add clip:");
+                    for (auto& r : db.All()) {
+                        if (r.type != want2) continue;
+                        if (menu::MenuItem(r.path.c_str())) {
+                            double len = 1;
+                            if (want2 == AssetType::Animation) if (auto c = db.LoadAnimationClip(r.guid.ToString())) len = std::max(0.1f, c->length);
+                            tr["clips"].push_back(Json::object({{"start", at}, {"duration", len}, {"asset", r.guid.ToString()},
+                                                                {"name", Narrow(fs::path(Widen(r.path)).stem().wstring())}}));
+                            changed = true;
+                        }
+                    }
+                } else {
+                    if (menu::MenuItem("Add Clip")) {
+                        tr["clips"].push_back(Json::object({{"start", at}, {"duration", 1.0}, {"name", type == "Activation" ? "Active" : type}, {"data", Json::object()}}));
+                        changed = true;
+                    }
                 }
             }
             menu::EndPopup();
         }
-        // Clips.
-        Json& clips = tr["clips"];
-        for (size_t ci = 0; clips.is_array() && ci < clips.size(); ++ci) {
-            Json& c = clips[ci];
-            ImGui::PushID((int)ci);
-            double cs = c.value("start", 0.0), cd = c.value("duration", 1.0);
-            float x0 = timeToX(cs), x1 = timeToX(cs + cd);
-            bool sel = timeline_.selTrack == (int)ti && timeline_.selClip == (int)ci;
-            ImU32 fill = sel ? IM_COL32(120, 160, 230, 255) : (col & 0x00FFFFFF) | 0xC0000000;
-            dl->AddRectFilled(ImVec2(x0, y + 3), ImVec2(x1, y + kTrackH - 5), fill, 4);
-            // Ease in / out ramps.
-            double ei = c.value("easeIn", 0.0), eo = c.value("easeOut", 0.0);
-            if (ei > 0) dl->AddTriangleFilled(ImVec2(x0, y + 3), ImVec2(timeToX(cs + ei), y + 3), ImVec2(x0, y + kTrackH - 5), IM_COL32(0, 0, 0, 70));
-            if (eo > 0) dl->AddTriangleFilled(ImVec2(x1, y + 3), ImVec2(timeToX(cs + cd - eo), y + 3), ImVec2(x1, y + kTrackH - 5), IM_COL32(0, 0, 0, 70));
-            dl->PushClipRect(ImVec2(x0, y), ImVec2(x1, y + kTrackH), true);
-            dl->AddText(ImVec2(x0 + 5, y + 9), IM_COL32(245, 245, 250, 255), c.value("name", std::string("Clip")).c_str());
-            dl->PopClipRect();
-            // Body: move. Edges: trim.
-            float edge = std::min(6.0f, (x1 - x0) * 0.25f);
-            ImGui::SetCursorScreenPos(ImVec2(x0 + edge, y + 3));
-            ImGui::InvisibleButton("##body", ImVec2(std::max(1.0f, x1 - x0 - edge * 2), kTrackH - 8));
-            if (ImGui::IsItemActivated()) { timeline_.selTrack = (int)ti; timeline_.selClip = (int)ci; timeline_.selMarker = -1; timeline_.dragStart = cs; timeline_.dragMouse = io.MousePos.x; }
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 1) && !tr.value("locked", false)) {
-                c["start"] = SnapTime(timeline_.dragStart + (io.MousePos.x - timeline_.dragMouse) / pps, fps, timeline_.snap && !io.KeyAlt);
-                timeline_.dragging = true;
-            }
-            ImGui::SetCursorScreenPos(ImVec2(x0, y + 3));
-            ImGui::InvisibleButton("##l", ImVec2(edge, kTrackH - 8));
-            if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 1)) {
-                double ns = std::min(SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap && !io.KeyAlt), cs + cd - 1.0 / fps);
-                c["clipIn"] = std::max(0.0, c.value("clipIn", 0.0) + (ns - cs) * c.value("speed", 1.0));
-                c["duration"] = cd + (cs - ns);
-                c["start"] = ns;
-                timeline_.dragging = true;
-            }
-            ImGui::SetCursorScreenPos(ImVec2(x1 - edge, y + 3));
-            ImGui::InvisibleButton("##r", ImVec2(edge, kTrackH - 8));
-            if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 1)) {
-                c["duration"] = std::max(1.0 / fps, SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap && !io.KeyAlt) - cs);
-                timeline_.dragging = true;
-            }
-            ImGui::PopID();
-        }
-        // Markers.
-        Json& markers = tr["markers"];
-        for (size_t mi = 0; markers.is_array() && mi < markers.size(); ++mi) {
-            Json& m = markers[mi];
-            ImGui::PushID((int)mi + 10000);
-            float x = timeToX(m.value("time", 0.0));
-            float cy = y + kTrackH * 0.5f;
-            bool sel = timeline_.selTrack == (int)ti && timeline_.selMarker == (int)mi;
-            dl->AddQuadFilled(ImVec2(x, cy - 8), ImVec2(x + 7, cy), ImVec2(x, cy + 8), ImVec2(x - 7, cy), sel ? IM_COL32(255, 220, 120, 255) : IM_COL32(230, 110, 110, 255));
-            dl->AddText(ImVec2(x + 9, cy - 7), IM_COL32(220, 220, 225, 255), m.value("name", std::string()).c_str());
-            ImGui::SetCursorScreenPos(ImVec2(x - 8, cy - 9));
-            ImGui::InvisibleButton("##mk", ImVec2(16, 18));
-            if (ImGui::IsItemActivated()) { timeline_.selTrack = (int)ti; timeline_.selMarker = (int)mi; timeline_.selClip = -1; }
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 1)) { m["time"] = SnapTime(xToTime(io.MousePos.x), fps, timeline_.snap && !io.KeyAlt); timeline_.dragging = true; }
-            ImGui::PopID();
-        }
-        ImGui::PopID();
-    }
-    if (removeTrack >= 0) {
-        if (dir) dir->bindings.erase(std::to_string(tracks[(size_t)removeTrack].value("id", 0)));
-        tracks.erase((size_t)removeTrack);
-        timeline_.selTrack = timeline_.selClip = timeline_.selMarker = -1;
-        changed = true;
-    }
-    // Playhead.
-    float px = timeToX(timeline_.time);
-    dl->AddLine(ImVec2(px, o.y), ImVec2(px, o.y + height), IM_COL32(255, 80, 80, 255), 1.5f);
-    dl->AddTriangleFilled(ImVec2(px - 6, o.y), ImVec2(px + 6, o.y), ImVec2(px, o.y + 8), IM_COL32(255, 80, 80, 255));
-    if (timeline_.dragging && !ImGui::IsMouseDown(0)) { timeline_.dragging = false; changed = true; }
-    ImGui::EndChild();
+        if (timeline_.dragging && !dl.Down(0)) { timeline_.dragging = false; changed = true; }
+    });
+    ImGui::SetCursorScreenPos(ImVec2(areaAt.x, areaAt.y + areaH + ImGui::GetStyle().ItemSpacing.y));
 
     // ---- inspector for the selected clip / marker ----
     bool edited = false;
