@@ -53,6 +53,9 @@ struct Context {
     double mouseClickedTime[3] = {-10, -10, -10};
     int mouseClickCount[3] = {};
     Vec2 prevMouse{-1e6f, -1e6f};
+    Vec2 rawMouse{-1e6f, -1e6f};        // last mouse position in device pixels
+    float uiScale = 1.0f;               // requested UI scale (SetUIScale)
+    Vec2 pixelRatio{1.0f, 1.0f};        // device pixels per UI unit this frame
     // Event queue (applied at NewFrame, mouse buttons one change per frame so quick clicks are seen).
     struct Ev { int kind; float a, b; int key; bool down; uint32_t ch; };
     std::vector<Ev> queue;
@@ -199,7 +202,12 @@ void NewFrame(float deltaTime, Vec2 displaySize) {
     IO& io = c.io;
     ++c.frame;
     io.DeltaTime = deltaTime > 0 ? deltaTime : 1.0f / 60.0f;
-    io.DisplaySize = displaySize;
+    // The UI is laid out in units that the renderer stretches over the back buffer: DisplaySize is the back buffer
+    // divided by the UI scale (rounded to whole units, so the ratio per axis is not exactly the scale).
+    float us = std::clamp(c.uiScale, 0.5f, 4.0f);
+    Vec2 units{std::max(1.0f, std::round(displaySize.x / us)), std::max(1.0f, std::round(displaySize.y / us))};
+    c.pixelRatio = {displaySize.x / units.x, displaySize.y / units.y};
+    io.DisplaySize = units;
     c.time += io.DeltaTime;
     io.MouseWheel = io.MouseWheelH = 0;
     io.InputQueueCharacters.clear();
@@ -210,7 +218,7 @@ void NewFrame(float deltaTime, Vec2 displaySize) {
     size_t i = 0;
     for (; i < c.queue.size(); ++i) {
         const Context::Ev& e = c.queue[i];
-        if (e.kind == 0) io.MousePos = {e.a, e.b};
+        if (e.kind == 0) c.rawMouse = {e.a, e.b};
         else if (e.kind == 1 && e.key >= 0 && e.key < 3) {
             if (buttonChanged[e.key]) break;
             io.MouseDown[e.key] = e.down;
@@ -224,6 +232,7 @@ void NewFrame(float deltaTime, Vec2 displaySize) {
         }
     }
     c.queue.erase(c.queue.begin(), c.queue.begin() + (std::ptrdiff_t)i);
+    io.MousePos = c.rawMouse.x > -1e5f ? Vec2{c.rawMouse.x / c.pixelRatio.x, c.rawMouse.y / c.pixelRatio.y} : c.rawMouse;
     io.KeyCtrl = c.keyDown[VK_CONTROL] || c.keyDown[VK_LCONTROL] || c.keyDown[VK_RCONTROL];
     io.KeyShift = c.keyDown[VK_SHIFT] || c.keyDown[VK_LSHIFT] || c.keyDown[VK_RSHIFT];
     io.KeyAlt = c.keyDown[VK_MENU] || c.keyDown[VK_LMENU] || c.keyDown[VK_RMENU];
@@ -280,6 +289,10 @@ void NewFrame(float deltaTime, Vec2 displaySize) {
     c.cursor = Cursor::Arrow;
     c.foreground = nullptr;
 }
+
+void SetUIScale(float s) { C().uiScale = std::clamp(s, 0.5f, 4.0f); }
+float GetUIScale() { return C().pixelRatio.x; }
+Vec2 GetPixelRatio() { return C().pixelRatio; }
 
 double GetTime() { return C().time; }
 int GetFrameCount() { return C().frame; }

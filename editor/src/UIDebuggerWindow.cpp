@@ -279,7 +279,7 @@ void EditorApp::DrawUIToolkitDebugger() {
                     const Color fills[4] = {{0.85f, 0.6f, 0.3f, 0.35f}, {0.95f, 0.85f, 0.4f, 0.35f}, {0.45f, 0.75f, 0.45f, 0.35f}, {0.35f, 0.6f, 0.9f, 0.45f}};
                     const char* names[3] = {"margin", "border", "padding"};
                     const std::vector<float>* vals[3] = {&m, &b, &pd};
-                    float scale = bm->GetPanel() ? bm->GetPanel()->scale : 1.0f;
+                    float scale = bm->GetPanel() ? bm->GetPanel()->TextScale() : 1.0f;
                     Rect cur{2, 2, r.w - 4, r.h - 4};
                     auto text = [&](const std::string& t, float x, float y, bool center) {
                         TextLayout tl = LayoutText(t, "", 11, scale, 0, false, TextAnchor::UpperLeft, 0);

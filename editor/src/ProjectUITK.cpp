@@ -310,7 +310,7 @@ void EditorApp::DrawUITKProject() {
                 badge->generateVisualContent = [bc, glyph](Painter& p, const Rect& r) {
                     float rad[4] = {8, 8, 8, 8};
                     p.FillRect(r, bc, rad);
-                    TextLayout t = LayoutText(glyph, "", 11, 1.0f, 0, false, TextAnchor::UpperLeft, 0);
+                    TextLayout t = LayoutText(glyph, "", 11, p.pixelRatio, 0, false, TextAnchor::UpperLeft, 0);
                     p.Text(t, {(r.w - t.width) * 0.5f, (r.h - t.height) * 0.5f}, {0.08f, 0.08f, 0.1f, 1});
                 };
             }

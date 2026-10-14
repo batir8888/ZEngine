@@ -446,6 +446,7 @@ void EditorApp::MainLoop() {
             deltaTime_ = 1.0f / 60.0f;
             RunAutomation(frameCounter_);
         }
+        gui::SetUIScale(prefs_.uiScale);
         gui::NewFrame(deltaTime_, Vec2((float)window_.Width(), (float)window_.Height()));
         gui::SetWorkInsets(kMenuBarHeight + (hasProject_ && safeMode_ ? kSafeModeBarHeight : 0.0f), hasProject_ ? kStatusBarHeight : 0.0f);
         UIToolkitHost::playMode = hasProject_ && Engine::Get().State() != PlayState::Edit;
@@ -539,8 +540,9 @@ void EditorApp::MainLoop() {
         }
         {
             PRISM_PROFILE("Present");
-            renderer_.Present(true);
+            renderer_.Present(prefs_.frameLimit == 0 || automation_);   // VSync unless an FPS cap or "Unlimited" is set
         }
+        LimitFrameRate();
         if (!profilerPaused_) {
             Profiler::Get().Add("Frame", deltaTime_ * 1000.0);
             Profiler::Get().NextFrame();
@@ -562,6 +564,33 @@ void EditorApp::MainLoop() {
             pendingExit_ = true;
         }
         if (exitRequested_ && window_.IsClosed()) break;
+    }
+}
+
+// FPS lock (Preferences > Frame rate limit): the rest of the frame is slept off on a high-resolution timer and the
+// last fraction of a millisecond is spun, so the cap holds without the 15 ms granularity of Sleep.
+void EditorApp::LimitFrameRate() {
+    int fps = prefs_.frameLimit;
+    if (fps <= 0 || automation_) return;
+    using clock = std::chrono::steady_clock;
+    auto target = lastFrame_ + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        auto left = target - clock::now();
+        if (left <= clock::duration::zero()) break;
+        auto ms = std::chrono::duration_cast<std::chrono::microseconds>(left).count();
+        if (ms > 1500) {
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(LONGLONG)(ms - 1000) * 10;   // 100 ns units, relative
+                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                WaitForSingleObject(timer, 100);
+            } else {
+                Sleep((DWORD)((ms - 1000) / 1000));
+            }
+        } else {
+            YieldProcessor();
+        }
     }
 }
 
@@ -818,6 +847,7 @@ void EditorApp::RunAutomation(int frame) {
             else if (c.rfind("layout:", 0) == 0) ApplyLayout(c.substr(7));
             else if (c.rfind("save-layout:", 0) == 0) SaveLayout(c.substr(12));
             else if (c == "shortcuts") showShortcuts_ = true;
+            else if (c == "prefs") showPrefs_ = true;
             else if (c == "safe-mode") { dialog_ = Dialog::None; EnterSafeMode(); }
             else if (c.rfind("game-size:", 0) == 0) {
                 for (int i = 0; i < (int)gameSizes_.size(); ++i) if (gameSizes_[(size_t)i].name == c.substr(10)) gameSizeIndex_ = i;
@@ -1585,6 +1615,9 @@ void EditorApp::LoadPreferences() {
     prefs_.scriptChangesWhilePlaying = std::clamp(j.value("scriptChangesWhilePlaying", prefs_.scriptChangesWhilePlaying), 0, 2);
     prefs_.autoRefresh = j.value("autoRefresh", prefs_.autoRefresh);
     prefs_.theme = std::clamp(j.value("theme", prefs_.theme), 0, 1);
+    prefs_.uiScale = std::clamp(j.value("uiScale", prefs_.uiScale), 0.75f, 2.0f);
+    prefs_.frameLimit = j.value("frameLimit", prefs_.frameLimit);
+    if (prefs_.frameLimit != -1 && prefs_.frameLimit != 0) prefs_.frameLimit = std::clamp(prefs_.frameLimit, 15, 1000);
     prefs_.consoleCollapse = j.value("consoleCollapse", prefs_.consoleCollapse);
     prefs_.consoleClearOnPlay = j.value("consoleClearOnPlay", prefs_.consoleClearOnPlay);
     prefs_.consoleClearOnBuild = j.value("consoleClearOnBuild", prefs_.consoleClearOnBuild);
@@ -1598,6 +1631,8 @@ void EditorApp::SavePreferences() {
     Json j = Json::object({{"scriptChangesWhilePlaying", prefs_.scriptChangesWhilePlaying},
                            {"autoRefresh", prefs_.autoRefresh},
                            {"theme", prefs_.theme},
+                           {"uiScale", prefs_.uiScale},
+                           {"frameLimit", prefs_.frameLimit},
                            {"consoleCollapse", prefs_.consoleCollapse},
                            {"consoleClearOnPlay", prefs_.consoleClearOnPlay},
                            {"consoleClearOnBuild", prefs_.consoleClearOnBuild},

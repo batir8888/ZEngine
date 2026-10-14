@@ -331,7 +331,7 @@ void UITKCanvas::AddText(Vec2 pos, gui::Col32 col, const std::string& text, floa
     if (text.empty()) return;
     Vec2 lp = L(pos);
     float fs = fontSize > 0 ? S(fontSize) : fontSize_;
-    float scale = host_ ? host_->Panel().scale : 1.0f;
+    float scale = host_ ? host_->Panel().TextScale() : 1.0f;
     TextLayout t = LayoutText(text, font_, fs, scale, 0, false, TextAnchor::UpperLeft, 0);
     Color c = Col(col);
     cmds_.push_back([t = std::move(t), lp, c](Painter& p) { p.Text(t, lp, c); });
@@ -340,7 +340,7 @@ void UITKCanvas::AddText(Vec2 pos, gui::Col32 col, const std::string& text, floa
 Vec2 UITKCanvas::CalcTextSize(const std::string& text, float fontSize) const {
     float fs = fontSize > 0 ? S(fontSize) : fontSize_;
     float scale = host_ ? host_->Panel().scale : 1.0f;
-    Vec2 m = MeasureText(text, font_, fs, scale, 0, false);
+    Vec2 m = MeasureText(text, font_, fs, host_ ? host_->Panel().TextScale() : 1.0f, 0, false);
     return Vec2(m.x * scale, m.y * scale);
 }
 
