@@ -40,7 +40,6 @@ Json PresetTree(const std::string& preset) {
 
 // UI Toolkit docking: the saved tree, or the current preset's.
 void EditorApp::EnsureDockTree() {
-    if (!ToolkitDocking()) return;
     Dock().defaultNextTo = {{"Animation", "Project"}, {"Animator", "Project"}, {"Timeline", "Project"}, {"Profiler", "Project"}};
     if (!pendingDockTree_.is_null()) {
         Dock().Load(pendingDockTree_);
@@ -58,7 +57,7 @@ void EditorApp::EnsureDockTree() {
 }
 
 void EditorApp::SaveDockTree() {
-    if (!ToolkitDocking() || ephemeral_ || Dock().Empty()) return;
+    if (ephemeral_ || Dock().Empty()) return;
     WriteTextFile(UserDataDir() / "dock_layout.json", Dock().Save().dump(1));
 }
 
@@ -130,7 +129,7 @@ void EditorApp::SaveLayout(const std::string& name) {
     std::error_code ec;
     fs::create_directories(LayoutDir(), ec);
     Json j = Json::object({{"ini", std::string(ini, size)}, {"panels", PanelState()}});
-    if (ToolkitDocking() && !Dock().Empty()) j["dock"] = Dock().Save();
+    if (!Dock().Empty()) j["dock"] = Dock().Save();
     WriteTextFile(LayoutDir() / (Widen(name) + L".json"), j.dump(1));
     currentLayout_ = name;
     SavePreferences();

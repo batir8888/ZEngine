@@ -138,7 +138,7 @@ void EditorApp::VcsConfirmRevert() {
 }
 
 void EditorApp::DrawVcsPopups() {
-    if (uitkWindowsEnabled_) {
+    {
         if (!vcs_.confirmRevert.empty())
             ToolkitModal("Revert Changes##vcs", ImVec2(520, 0), [this](UITKForm& f) { BuildVcsRevertUI(f); }, [this] { return !vcs_.confirmRevert.empty(); });
         return;

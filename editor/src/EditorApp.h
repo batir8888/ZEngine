@@ -492,13 +492,10 @@ private:
     std::unique_ptr<UIToolkitHost> uitkDebugger_;
     void DrawUIToolkitDebugger();
     // Console on UI Toolkit (ConsoleUITK.cpp); the IMGUI console stays available as a fallback.
-    bool uitkConsoleEnabled_ = true;
     std::unique_ptr<UIToolkitHost> uitkConsole_;
     void DrawUITKConsole();
     // Hierarchy and Project on UI Toolkit (HierarchyUITK.cpp, ProjectUITK.cpp); IMGUI versions remain selectable.
-    bool uitkHierarchyEnabled_ = true, uitkProjectEnabled_ = true;
     // Other editor windows on UI Toolkit (UITKForm.h): one panel per window, built on first use.
-    bool uitkWindowsEnabled_ = true;
     std::map<std::string, std::unique_ptr<UITKWindow>> uitkWindows_;
     // Draws the current ImGui window's content with a toolkit panel made by `build`; false when the IMGUI version
     // is selected (Window > UI Toolkit).
@@ -634,7 +631,6 @@ private:
     bool UIBuilderTestCommand(const std::string& c);
 
     // Inspector on UI Toolkit (InspectorUITK.cpp); the IMGUI inspector stays available as a fallback.
-    bool uitkInspectorEnabled_ = true;
     std::unique_ptr<UIToolkitHost> uitkInspector_;
     std::string uitkInspectorSig_;
     std::unordered_map<std::string, bool> uitkFolds_;

@@ -174,7 +174,7 @@ void EditorApp::ActivateSearchHit(const SearchHit& hit) {
 
 void EditorApp::DrawSearch() {
     if (!showSearch_) return;
-    if (uitkWindowsEnabled_) { DrawSearchUITK(); return; }
+    { DrawSearchUITK(); return; }
     Engine& e = Engine::Get();
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 70), ImGuiCond_Always, ImVec2(0.5f, 0));

@@ -114,8 +114,5 @@ private:
 DockManager& Dock();
 // ImGui::Begin for dockable editor windows (docking on UI Toolkit, or plain ImGui when it is off).
 bool DockBegin(const char* name, bool* open = nullptr, ImGuiWindowFlags flags = 0);
-// Turns UI Toolkit docking on or off (off: windows use ImGui's own docking).
-void SetToolkitDocking(bool on);
-bool ToolkitDocking();
 
 }  // namespace prism::editor

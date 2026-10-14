@@ -211,7 +211,7 @@ bool EditorApp::DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize)
             else if (right < snap && bottom < snap) o.dock = 4;
             changed = true;
         }
-        if (uitkWindowsEnabled_) {
+        {
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                 std::string id = o.id;
                 OpenMenu([this, id] {
@@ -219,13 +219,10 @@ bool EditorApp::DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize)
                         if (ov.id == id && OverlayContextItems(ov)) SaveOverlays();
                 });
             }
-        } else if (ImGui::BeginPopupContextItem("##overlayctx")) {
-            changed |= OverlayContextItems(o);
-            ImGui::EndPopup();
         }
         if (!o.collapsed) {
             ImVec2 sz = o.custom ? ImVec2(0, 0) : OverlayContentSize(o.id);
-            if (uitkWindowsEnabled_ && o.custom) {
+            if (o.custom) {
                 // [Overlay] from a script: its OnGUI builds UI Toolkit elements in a panel sized to its content.
                 auto& host = overlayGuiHosts_[o.type];
                 auto& height = overlayGuiHeights_[o.type];
@@ -246,7 +243,7 @@ bool EditorApp::DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize)
                 host->Draw(("ov_" + o.type).c_str(), ImVec2(220, height));
                 float h = host->Root()->ChildAt(0)->Layout().h * host->Panel().scale;
                 if (h > 1 && std::fabs(h - height) > 0.5f) height = h;
-            } else if (uitkWindowsEnabled_ && sz.x > 0) {
+            } else if (sz.x > 0) {
                 std::string id = o.id;
                 ToolkitWindow(("Overlay " + id).c_str(), [this, id](UITKForm& f) { BuildOverlayUI(f, id); }, nullptr, sz.y, sz.x);
             } else {

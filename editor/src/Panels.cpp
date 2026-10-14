@@ -554,7 +554,7 @@ void EditorApp::DrawHierarchyNode(Transform* t, const std::string& filter) {
 void EditorApp::DrawHierarchy() {
     Engine& e = Engine::Get();
     if (!DockBegin("Hierarchy", &showHierarchy_)) { ImGui::End(); return; }
-    if (uitkHierarchyEnabled_) {
+    {
         DrawUITKHierarchy();
         ImGui::End();
         return;
@@ -1893,7 +1893,7 @@ void EditorApp::PingObject(ObjectId id) {
 void EditorApp::DrawInspector() {
     if (!DockBegin("Inspector", &showInspector_)) { ImGui::End(); return; }
     GameObject* go = SelectedObject();
-    if (go && uitkInspectorEnabled_) {
+    if (go) {
         DrawUITKInspector(*go);
         ImGui::End();
         return;
@@ -1901,7 +1901,7 @@ void EditorApp::DrawInspector() {
     if (go && !extraSelection_.empty())
         ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.4f, 1), "%zu objects selected (showing '%s')", extraSelection_.size() + 1, go->name.c_str());
     if (go) DrawGameObjectInspector(*go);
-    else if (!selectedAsset_.empty() && uitkInspectorEnabled_) {
+    else if (!selectedAsset_.empty()) {
         // Asset inspectors build UI Toolkit elements (ImTk) in a scrolling panel.
         ToolkitPanel("Asset Inspector", [this](UITKForm& f) {
             f.BeginScroll();
@@ -1909,8 +1909,7 @@ void EditorApp::DrawInspector() {
             f.End();
         });
     } else if (!selectedAsset_.empty()) DrawAssetInspector();
-    else if (uitkInspectorEnabled_) ToolkitPanel("Inspector Empty", [](UITKForm& f) { f.Note("Select an object or an asset."); });
-    else ImGui::TextDisabled("Select an object or an asset.");
+    else ToolkitPanel("Inspector Empty", [](UITKForm& f) { f.Note("Select an object or an asset."); });
     ImGui::End();
 }
 
@@ -2104,7 +2103,7 @@ void EditorApp::DrawProject() {
     auto& db = AssetDatabase::Get();
     Engine& e = Engine::Get();
     if (!DockBegin("Project", &showProject_)) { ImGui::End(); return; }
-    if (uitkProjectEnabled_) {
+    {
         DrawUITKProject();
         ImGui::End();
         return;
@@ -2379,7 +2378,7 @@ bool EditorApp::ScriptLocationIn(const std::string& text, std::string& path, int
 
 void EditorApp::DrawConsole() {
     if (!DockBegin("Console", &showConsole_)) { ImGui::End(); return; }
-    if (uitkConsoleEnabled_) {
+    {
         DrawUITKConsole();
         ImGui::End();
         return;

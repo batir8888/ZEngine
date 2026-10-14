@@ -160,7 +160,7 @@ void EditorApp::RunMenuActivations() {
     if (!installed) {
         installed = true;
         // Popup menus of canvases (menu::BeginPopup) become toolkit menus when toolkit windows are on.
-        menu::SetToolkitPopups([this] { return uitkWindowsEnabled_; },
+        menu::SetToolkitPopups([] { return true; },
                                [this](std::vector<MenuItem> items) { ShowMenuItems(std::move(items), ImVec2(-1, -1)); });
     }
     // Run after the menu closed: actions may open windows, dialogs and file pickers.
