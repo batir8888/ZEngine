@@ -41,7 +41,9 @@ int NextIndex() {
 }
 
 std::vector<int> PathTo(int index) {
-    std::vector<int> p(g->path.begin(), g->path.end() - 1);
+    // The counters of the enclosing levels have moved past their submenu (NextIndex post-increments).
+    std::vector<int> p;
+    for (size_t i = 0; i + 1 < g->path.size(); ++i) p.push_back(g->path[i] - 1);
     p.push_back(index);
     return p;
 }

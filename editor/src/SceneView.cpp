@@ -1353,9 +1353,19 @@ void EditorApp::DrawGameView() {
         const float toolbarH = 40.0f;
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, vp->WorkPos.y + toolbarH));
         ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, vp->WorkSize.y - toolbarH));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, uitkWindowsEnabled_ ? 0.0f : ImGui::GetStyle().WindowBorderSize);
         open = ImGui::Begin("Game (Maximized)###GameMax", nullptr,
                             ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
-                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                (uitkWindowsEnabled_ ? ImGuiWindowFlags_NoTitleBar : 0));
+        ImGui::PopStyleVar();
+        if (open && uitkWindowsEnabled_)   // the title: a toolkit tab strip like the docked windows'
+            ToolkitWindow("Game Maximized Title", [](UITKForm& f) {
+                f.Root()->SetInlineStyle("background-color: #202023; flex-direction: row; align-items: flex-end");
+                auto* tab = f.Text("Game (Maximized)");
+                tab->SetInlineStyle("height: 22px; padding: 2px 12px; background-color: #2E2E33; border-top-width: 2px; "
+                                    "border-color: #4C8BF5; border-radius: 4px 4px 0 0; color: #E8E8EE");
+            }, nullptr, 24);
     } else {
         open = DockBegin("Game", &showGame_);
     }

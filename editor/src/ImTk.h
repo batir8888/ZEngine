@@ -108,6 +108,8 @@ void Dummy(const ImVec2& size);
 bool Button(const char* label, const ImVec2& size = ImVec2(0, 0));
 bool SmallButton(const char* label);
 bool Checkbox(const char* label, bool* v);
+// A checkbox with its text on the right (ImGui's layout) also in a toolkit pass.
+bool CheckboxRight(const char* label, bool* v);
 bool Combo(const char* label, int* current, const char* const items[], int count, int popupMaxHeight = -1);
 bool BeginCombo(const char* label, const char* preview, ImGuiComboFlags flags = 0);
 void EndCombo();

@@ -144,10 +144,12 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     if (!InitGraphics()) return 1;
     // Crash reports stay on this machine (nothing is sent); unsaved scene changes are backed up on the way down.
     static EditorApp* s_app = this;
-    InstallCrashHandler(UserDataDir() / "Crashes", "Prism Editor " + std::string(kEditorVersion), [] {
+    // Scripted / ephemeral runs keep their crash reports in the temp folder (they must not touch the user's data).
+    fs::path crashDir = ephemeral_ ? fs::temp_directory_path() / "PrismEngine" / "Crashes" : UserDataDir() / "Crashes";
+    InstallCrashHandler(crashDir, "Prism Editor " + std::string(kEditorVersion), [] {
         if (s_app && s_app->hasProject_ && Engine::Get().State() == PlayState::Edit && Engine::Get().SceneDirty()) s_app->BackupScene();
     });
-    ShowPendingCrashReports();
+    if (!ephemeral_) ShowPendingCrashReports();
     LoadPreferences();
     RegisterCommands();
     LoadShortcutProfile(prefs_.shortcutProfile);
@@ -866,6 +868,24 @@ void EditorApp::RunAutomation(int frame) {
             else if (c == "test-runner") showTestRunner_ = true;
             else if (c.rfind("select-asset:", 0) == 0) { selectedAsset_ = c.substr(13); selected_ = 0; extraSelection_.clear(); }
             else if (c.rfind("menu:", 0) == 0) pendingMenu_.push_back({c.substr(5), 0});   // a [MenuItem] by path
+            else if (c.rfind("project-create:", 0) == 0) {   // an item of the Project "+ Create" menu, e.g. "2D/Rule Tile"
+                std::function<void()> build = [this] { DrawProjectCreateItems(); };
+                std::vector<int> chosen;
+                auto items = menu::Record(build, [&chosen](const std::vector<int>& path) { chosen = path; });
+                std::string rest = c.substr(15);
+                const std::vector<uitk::MenuItem>* list = &items;
+                while (list) {
+                    size_t slash = rest.find('/');
+                    std::string head = rest.substr(0, slash);
+                    const uitk::MenuItem* hit = nullptr;
+                    for (auto& it : *list) if (it.text == head) hit = &it;
+                    if (!hit) break;
+                    if (slash == std::string::npos) { if (hit->action) hit->action(); break; }
+                    rest = rest.substr(slash + 1);
+                    list = &hit->children;
+                }
+                if (!chosen.empty()) menu::Activate(build, chosen);
+            }
             else if (c.rfind("layout:", 0) == 0) ApplyLayout(c.substr(7));
             else if (c.rfind("save-layout:", 0) == 0) SaveLayout(c.substr(12));
             else if (c == "shortcuts") showShortcuts_ = true;
