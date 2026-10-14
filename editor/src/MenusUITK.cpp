@@ -102,6 +102,10 @@ UIToolkitHost& EditorApp::MenuPopupHost() {
 
 void EditorApp::OpenMenu(std::function<void()> build, ImVec2 screenPos) {
     std::vector<MenuItem> items = menu::Record(build, [this, build](const std::vector<int>& path) { menuActivations_.push_back({build, path}); });
+    ShowMenuItems(std::move(items), screenPos);
+}
+
+void EditorApp::ShowMenuItems(std::vector<MenuItem> items, ImVec2 screenPos) {
     if (items.empty()) return;
     ImGuiViewport* vp = ImGui::GetMainViewport();
     if (screenPos.x < 0) screenPos = ImGui::GetIO().MousePos;
@@ -152,6 +156,13 @@ void EditorApp::OpenSearchList(std::vector<std::pair<std::string, Json>> items, 
 }
 
 void EditorApp::RunMenuActivations() {
+    static bool installed = false;
+    if (!installed) {
+        installed = true;
+        // Popup menus of canvases (menu::BeginPopup) become toolkit menus when toolkit windows are on.
+        menu::SetToolkitPopups([this] { return uitkWindowsEnabled_; },
+                               [this](std::vector<MenuItem> items) { ShowMenuItems(std::move(items), ImVec2(-1, -1)); });
+    }
     // Run after the menu closed: actions may open windows, dialogs and file pickers.
     auto pending = std::move(menuActivations_);
     menuActivations_.clear();

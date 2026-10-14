@@ -2,6 +2,7 @@
 // properties, keywords), node inspector, main / node previews, undo, generated code. Opens .shadergraph and
 // .shadersubgraph assets.
 #include "EditorApp.h"
+#include "MenuAdapter.h"
 #include "UIToolkitHost.h"
 #include "EditorUtil.h"
 #include "imgui.h"
@@ -173,6 +174,34 @@ void EditorApp::RenderGraphPreview(bool node, std::shared_ptr<RenderTarget>& rt,
     renderer_.RestoreStats(keep);
 }
 
+// Adds a node chosen in the add-node menu ("Type" or "Property:<name>") at graph_.addAt, connected to the dragged
+// output when there is one.
+void EditorApp::CreateGraphNode(const std::string& created) {
+    ShaderGraph& g = graph_.graph;
+    std::string type = created.rfind("Property:", 0) == 0 ? "Property" : created;
+    int id = g.AddNode(type, graph_.addAt.x, graph_.addAt.y);
+    SGNode* nn = g.Find(id);
+    if (type == "Property") nn->params["property"] = created.substr(9);
+    if (type == "Custom Function")
+        nn->params = Json::object({{"function", "MyFunction"}, {"mode", "String"}, {"body", "Out = In;"},
+                                   {"inputs", Json::array({Json::object({{"name", "In"}, {"dims", 3}})})},
+                                   {"outputs", Json::array({Json::object({{"name", "Out"}, {"dims", 3}})})}});
+    if (graph_.connectFromNode >= 0 && !g.Inputs(*nn).empty()) g.Connect(graph_.connectFromNode, graph_.connectFromPort, id, 0);
+    graph_.connectFromNode = -1;
+    graph_.selected = id;
+    GraphCommit();
+}
+
+void EditorApp::OpenAddNodeMenu() {
+    if (!uitkWindowsEnabled_) { ImGui::OpenPopup("##addnode"); return; }
+    std::vector<std::pair<std::string, Json>> items;
+    for (const char* cat : {"Input", "Texture", "Math", "Channel", "Procedural", "Utility"})
+        for (auto& t : ShaderGraphNodeTypes())
+            if (t.category == cat) items.push_back({std::string(cat) + " / " + t.type, t.type});
+    for (auto& p : graph_.graph.properties) items.push_back({"Property / " + p.name, "Property:" + p.name});
+    OpenSearchList(std::move(items), [this](const Json& v) { if (v.is_string()) CreateGraphNode(v.get<std::string>()); }, ImGui::GetIO().MousePos, 300);
+}
+
 void EditorApp::DrawShaderGraphWindow() {
     ImGui::SetNextWindowSize(ImVec2(1200, 720), ImGuiCond_FirstUseEver);
     std::string title = "Shader Graph###ShaderGraph";
@@ -290,10 +319,10 @@ void EditorApp::DrawShaderGraphWindow() {
             ImGui::PopID();
         }
         if (removeProp >= 0) { g.properties.erase(g.properties.begin() + removeProp); GraphCommit(); }
-        if (ImGui::Button("+ Property")) ImGui::OpenPopup("##addprop");
-        if (ImGui::BeginPopup("##addprop")) {
+        if (ImGui::Button("+ Property")) menu::OpenPopup("##addprop");
+        if (menu::BeginPopup("##addprop")) {
             for (int t = 0; t < (g.subgraph ? 5 : 6); ++t)
-                if (ImGui::MenuItem(kTypes[t])) {
+                if (menu::MenuItem(kTypes[t])) {
                     SGProperty p;
                     std::string base = g.subgraph ? "In" : std::string("_") + kTypes[t];
                     p.name = base;
@@ -304,7 +333,7 @@ void EditorApp::DrawShaderGraphWindow() {
                     g.properties.push_back(p);
                     GraphCommit();
                 }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
         ImGui::SeparatorText("Keywords");
         int removeKw = -1;
@@ -364,7 +393,7 @@ void EditorApp::DrawShaderGraphWindow() {
     if (canvasHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !graph_.panned) {
         graph_.addAt = ImVec2(io.MousePos.x - origin.x, io.MousePos.y - origin.y);
         graph_.search[0] = 0;
-        ImGui::OpenPopup("##addnode");
+        OpenAddNodeMenu();
     }
     if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) graph_.panned = false;
 
@@ -405,19 +434,19 @@ void EditorApp::DrawShaderGraphWindow() {
         if (ImGui::IsItemActivated()) graph_.selected = n.id;
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) { n.x += io.MouseDelta.x; n.y += io.MouseDelta.y; graph_.moved = true; }
         if (ImGui::IsItemDeactivated() && graph_.moved) { graph_.moved = false; GraphCommit(); }
-        if (ImGui::BeginPopupContextItem("##nodectx")) {
+        if (menu::BeginPopupContextItem("##nodectx")) {
             graph_.selected = n.id;
-            if (!outs.empty() && ImGui::MenuItem("Preview this node")) { graph_.previewNode = n.id; graph_.previewPort = 0; }
-            if (n.type != "Master" && n.type != "SubgraphOutput" && ImGui::MenuItem("Delete", "Del")) deleteNode = n.id;
-            if (n.type != "Master" && n.type != "SubgraphOutput" && ImGui::MenuItem("Duplicate")) {
+            if (!outs.empty() && menu::MenuItem("Preview this node")) { graph_.previewNode = n.id; graph_.previewPort = 0; }
+            if (n.type != "Master" && n.type != "SubgraphOutput" && menu::MenuItem("Delete", "Del")) deleteNode = n.id;
+            if (n.type != "Master" && n.type != "SubgraphOutput" && menu::MenuItem("Duplicate")) {
                 int id = g.AddNode(n.type, n.x + 30, n.y + 30);
                 g.Find(id)->params = g.nodes[ni].params;
                 GraphCommit();
-                ImGui::EndPopup();
+                menu::EndPopup();
                 ImGui::PopID();
                 break;   // nodes moved in memory
             }
-            ImGui::EndPopup();
+            menu::EndPopup();
         }
         // Inputs (with inline defaults when not connected).
         for (size_t i = 0; i < ins.size(); ++i) {
@@ -493,7 +522,7 @@ void EditorApp::DrawShaderGraphWindow() {
                 graph_.connectFromNode = graph_.dragFromNode;
                 graph_.connectFromPort = graph_.dragFromPort;
                 graph_.search[0] = 0;
-                ImGui::OpenPopup("##addnode");
+                OpenAddNodeMenu();
             }
             graph_.dragFromNode = -1;
         }
@@ -543,18 +572,7 @@ void EditorApp::DrawShaderGraphWindow() {
         }
         ImGui::EndChild();
         if (!created.empty()) {
-            std::string type = created.rfind("Property:", 0) == 0 ? "Property" : created;
-            int id = g.AddNode(type, graph_.addAt.x, graph_.addAt.y);
-            SGNode* nn = g.Find(id);
-            if (type == "Property") nn->params["property"] = created.substr(9);
-            if (type == "Custom Function")
-                nn->params = Json::object({{"function", "MyFunction"}, {"mode", "String"}, {"body", "Out = In;"},
-                                           {"inputs", Json::array({Json::object({{"name", "In"}, {"dims", 3}})})},
-                                           {"outputs", Json::array({Json::object({{"name", "Out"}, {"dims", 3}})})}});
-            if (graph_.connectFromNode >= 0 && !g.Inputs(*nn).empty()) g.Connect(graph_.connectFromNode, graph_.connectFromPort, id, 0);
-            graph_.connectFromNode = -1;
-            graph_.selected = id;
-            GraphCommit();
+            CreateGraphNode(created);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

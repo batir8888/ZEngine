@@ -538,6 +538,9 @@ private:
     void BuildShaderGraphInspectorUI(UITKForm& f);
     void BuildShaderCodeUI(UITKForm& f);
     void DrawShaderGraphPreviews();
+    void CreateGraphNode(const std::string& created);
+    void OpenAddNodeMenu();
+    void ShowMenuItems(std::vector<uitk::MenuItem> items, ImVec2 screenPos);
     // Modal dialogs on UI Toolkit (DialogsUITK.cpp) and their shared actions.
     void DrawDialogsUITK();
     void BuildDialogUI(UITKForm& f);
