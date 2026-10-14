@@ -1026,6 +1026,7 @@ void EditorApp::DrawSceneView() {
         gizmo_.activeAxis = -1;
     }
 
+    GameObject* iconHit = showGizmos_ ? DrawSceneIcons(dl, !gizmoHot) : nullptr;
     if (sel && showGizmos_ && tool_ != Tool::Hand) DrawGizmo(dl, *sel);
     if (showGizmos_ && DrawSceneHandles(dl, pos, w, h, gizmoHot)) gizmoHot = true;   // Editor.OnSceneGUI / Handles
     if (!cam_.mode2D && DrawOrientationGizmo(dl, pos, (float)w)) gizmoHot = true;
@@ -1053,7 +1054,7 @@ void EditorApp::DrawSceneView() {
             if (boxActive_) {
                 BoxSelect(boxStart_, dl.mouse, pos, ImVec2((float)w, (float)h), dl.shift || dl.ctrl);
             } else {
-                GameObject* hit = PickObject(ray, sceneView_, (float)h);
+                GameObject* hit = iconHit ? iconHit : PickObject(ray, sceneView_, (float)h);   // icons win over geometry
                 if (dl.ctrl && hit) ToggleSelect(hit->id);
                 else if (dl.shift && hit) { if (!IsSelected(hit->id)) extraSelection_.push_back(hit->id); }
                 else Select(hit ? hit->id : 0);
@@ -1075,6 +1076,87 @@ void EditorApp::DrawSceneView() {
     });
     DrawSceneOverlays(pos, ImVec2((float)w, (float)h));
     ImGui::End();
+}
+
+// Scene icons of cameras, lights and audio sources: flat screen-space symbols on the Scene view canvas (like
+// Unity's gizmo icons); clicking one selects its object. Returns the object under the mouse.
+GameObject* EditorApp::DrawSceneIcons(UITKCanvas& dl, bool pickable) {
+    Scene& scene = Engine::Get().GetScene();
+    const Mat4 viewProj = sceneView_ * sceneProj_;
+    const ImVec2 o = sceneImageMin_;
+    const float W = sceneImageSize_.x, H = sceneImageSize_.y;
+    const Vec3 camPos = cam_.position, camFwd = cam_.Forward();
+    struct Icon { GameObject* go; ImVec2 p; float depth; int kind; bool selected; Color tint; };
+    std::vector<Icon> icons;
+    for (GameObject* go : scene.Objects()) {
+        if (!go->ActiveInHierarchy() || IsSceneHidden(go->id)) continue;
+        Vec3 p = go->transform->Position();
+        float depth = Dot(p - camPos, camFwd);
+        if (!cam_.ortho && depth < 0.05f) continue;
+        Vec3 n = viewProj.Project(p);
+        ImVec2 sp(o.x + (n.x * 0.5f + 0.5f) * W, o.y + (0.5f - n.y * 0.5f) * H);
+        if (sp.x < o.x - 20 || sp.y < o.y - 20 || sp.x > o.x + W + 20 || sp.y > o.y + H + 20) continue;
+        bool sel = IsSelected(go->id);
+        if (auto* cam = go->GetComponent<Camera>(); cam && gizmoCats_.cameras) icons.push_back({go, sp, depth, 0, sel, {0.75f, 0.82f, 0.95f, 1}});
+        else if (auto* l = go->GetComponent<Light>(); l && gizmoCats_.lights) {
+            Color c = l->color;
+            icons.push_back({go, sp, depth, l->type == (int)LightType::Point ? 2 : l->type == (int)LightType::Spot ? 3 : 1, sel,
+                             {0.55f + c.r * 0.45f, 0.55f + c.g * 0.45f, 0.45f + c.b * 0.35f, 1}});
+        } else if (gizmoCats_.audio && (go->GetComponent<AudioSource>() || go->GetComponent<AudioReverbZone>()))
+            icons.push_back({go, sp, depth, 4, sel, {0.6f, 0.78f, 1.0f, 1}});
+    }
+    std::sort(icons.begin(), icons.end(), [](const Icon& a, const Icon& b) { return a.depth > b.depth; });   // far first
+    GameObject* hover = nullptr;
+    if (pickable && dl.hovered && cameraDrag_ == 0)
+        for (auto it = icons.rbegin(); it != icons.rend(); ++it)
+            if (std::fabs(dl.mouse.x - it->p.x) <= 12 && std::fabs(dl.mouse.y - it->p.y) <= 12) { hover = it->go; break; }
+    auto col = [](const Color& c, float a = 1.0f) {
+        auto b = [](float v) { return (int)std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f); };
+        return IM_COL32(b(c.r), b(c.g), b(c.b), b(c.a * a));
+    };
+    for (const Icon& ic : icons) {
+        bool hot = ic.go == hover;
+        // Far icons fade a little.
+        float fade = cam_.ortho ? 1.0f : std::clamp(1.15f - ic.depth / 80.0f, 0.45f, 1.0f);
+        Color base = ic.selected ? Color{1.0f, 0.86f, 0.35f, 1} : ic.tint;
+        ImU32 fg = col(base, fade), bg = IM_COL32(24, 25, 30, (int)(170 * fade)), edge = hot ? IM_COL32(255, 255, 255, 230) : IM_COL32(10, 10, 12, (int)(200 * fade));
+        ImVec2 c = ic.p;
+        dl.AddCircleFilled(c, 11.0f, bg);
+        dl.AddCircle(c, 11.0f, edge, hot ? 1.5f : 1.0f);
+        switch (ic.kind) {
+            case 0: {   // camera: body + lens
+                dl.AddRectFilled(ImVec2(c.x - 6.5f, c.y - 4.0f), ImVec2(c.x + 2.5f, c.y + 4.0f), fg, 1.5f);
+                dl.AddTriangleFilled(ImVec2(c.x + 2.5f, c.y), ImVec2(c.x + 7.0f, c.y - 4.0f), ImVec2(c.x + 7.0f, c.y + 4.0f), fg);
+                dl.AddCircleFilled(ImVec2(c.x - 4.0f, c.y - 5.5f), 2.0f, fg);
+                dl.AddCircleFilled(ImVec2(c.x + 0.5f, c.y - 5.5f), 2.0f, fg);
+                break;
+            }
+            case 1: case 3: {   // directional / spot: sun with rays
+                dl.AddCircleFilled(c, 3.6f, fg);
+                for (int i = 0; i < 8; ++i) {
+                    float a = (float)i / 8 * 2 * kPi;
+                    ImVec2 d(std::cos(a), std::sin(a));
+                    dl.AddLine(ImVec2(c.x + d.x * 5.5f, c.y + d.y * 5.5f), ImVec2(c.x + d.x * 8.0f, c.y + d.y * 8.0f), fg, 1.4f);
+                }
+                if (ic.kind == 3) dl.AddCircle(c, 5.0f, fg, 1.0f);
+                break;
+            }
+            case 2: {   // point: bulb
+                dl.AddCircleFilled(ImVec2(c.x, c.y - 1.5f), 4.8f, fg);
+                dl.AddRectFilled(ImVec2(c.x - 2.5f, c.y + 3.0f), ImVec2(c.x + 2.5f, c.y + 6.5f), fg, 1.0f);
+                break;
+            }
+            case 4: {   // audio: speaker
+                dl.AddRectFilled(ImVec2(c.x - 6.0f, c.y - 2.5f), ImVec2(c.x - 3.0f, c.y + 2.5f), fg);
+                dl.AddQuadFilled(ImVec2(c.x - 3.0f, c.y - 2.5f), ImVec2(c.x + 1.5f, c.y - 6.0f), ImVec2(c.x + 1.5f, c.y + 6.0f), ImVec2(c.x - 3.0f, c.y + 2.5f), fg);
+                dl.AddLine(ImVec2(c.x + 4.0f, c.y - 3.0f), ImVec2(c.x + 5.5f, c.y), fg, 1.2f);
+                dl.AddLine(ImVec2(c.x + 5.5f, c.y), ImVec2(c.x + 4.0f, c.y + 3.0f), fg, 1.2f);
+                break;
+            }
+        }
+    }
+    if (hover) CanvasTooltip(dl, "%s", hover->name.c_str());
+    return hover;
 }
 
 // Orientation gizmo (top-right corner): axis handles align the view, the centre toggles perspective/orthographic.
@@ -1495,13 +1577,7 @@ void EditorApp::BuildSceneOverlays() {
             if (auto* l = go->GetComponent<Light>(); l && gizmoCats_.lights) {
                 Color c = selected ? Color{1.0f, 0.9f, 0.3f, 1} : Color{0.95f, 0.85f, 0.45f, 0.9f};
                 Quat r = go->transform->Rotation();
-                Vec3 u = cam_.Right(), v = cam_.Up();
-                renderer_.DrawCircle(p, u, v, s, c, false, 20);
-                for (int i = 0; i < 8; ++i) {
-                    float a = (float)i / 8 * 2 * kPi;
-                    Vec3 d = u * std::cos(a) + v * std::sin(a);
-                    renderer_.DrawLine(p + d * (s * 1.3f), p + d * (s * 1.9f), c, false);
-                }
+                // (the sun / bulb icon is drawn on the Scene view canvas, DrawSceneIcons)
                 if (l->type != (int)LightType::Point) {
                     Vec3 dir = r.Rotate({0, 0, 1});
                     renderer_.DrawLine(p, p + dir * (s * 8.0f), c, false);

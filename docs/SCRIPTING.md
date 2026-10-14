@@ -469,7 +469,12 @@ public class StatsWindow : EditorWindow
 
 Окно можно построить и на UI Toolkit, как в Unity: `CreateGUI()` вызывается один раз перед первым `OnGUI`, элементы
 добавляются в `rootVisualElement` (API `PrismEngine.UIElements`, см. раздел UI Toolkit). Если у окна есть и `OnGUI`, его
-IMGUI-содержимое рисуется над элементами (в `IMGUIContainer` первой строкой корня).
+содержимое выводится над элементами `CreateGUI`.
+
+Вызовы `GUILayout`/`EditorGUILayout` в `OnGUI`, `OnInspectorGUI`, `Handles.BeginGUI`, оверлеях и страницах настроек
+редактор показывает элементами UI Toolkit (поля, кнопки, списки, фолдауты, прокрутка): каждый кадр элементы
+сопоставляются с вызовами по порядку, а изменения пользователя возвращаются скрипту как результат соответствующего
+вызова — код в стиле IMGUI менять не нужно.
 
 ```csharp
 using PrismEngine.UIElements;
