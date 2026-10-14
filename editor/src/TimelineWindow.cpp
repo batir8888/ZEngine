@@ -177,7 +177,7 @@ void EditorApp::DrawTimelineWindow() {
     bool changed = false;
 
     // ---- toolbar (a UI Toolkit strip)
-    ToolkitWindow("Timeline Toolbar", [this](UITKForm& f) { BuildTimelineToolbarUI(f); }, nullptr, 30);
+    ToolkitWindow("Timeline Toolbar", [this](UITKForm& f) { BuildTimelineToolbarUI(f); }, nullptr, 24);
     if (timeline_.playing && timeline_.preview) {
         timeline_.time += io.DeltaTime;
         if (timeline_.time > TimelineDuration()) timeline_.time = 0;

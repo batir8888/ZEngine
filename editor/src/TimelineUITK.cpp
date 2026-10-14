@@ -13,7 +13,7 @@ using namespace uitk;
 namespace {
 const char* kTimelineUss = R"USS(
 .tl { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #3C3C3C; }
-.tl .unity-button { min-height: 20px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
+.tl .unity-button { min-height: 18px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
 .tl .unity-toggle { margin: 0 6px 0 2px; flex-shrink: 0; flex-grow: 0; }
 .tl .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .tl > .unity-base-field { flex-grow: 0; flex-shrink: 0; margin: 0 3px; }

@@ -797,7 +797,7 @@ void EditorApp::DrawSceneView() {
         }, nullptr, 30);
 
     // Options row: a UI Toolkit strip; its menus are toolkit popups.
-    ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 24);
+    ToolkitWindow("Scene Toolbar", [this](UITKForm& f) { BuildSceneToolbarUI(f); }, nullptr, 22);
     if (snapMenuRequest_) { OpenSnapPopup(gui::GetIO().MousePos); snapMenuRequest_ = false; }
 
     Vec2 pos = gui::GetCursorScreenPos();
@@ -1272,8 +1272,8 @@ void EditorApp::DrawGameView() {
         ToolkitWindow("Game Maximized Title", [](UITKForm& f) {
                 f.Root()->SetInlineStyle("background-color: #282828; flex-direction: row; align-items: flex-end");
                 auto* tab = f.Text("Game (Maximized)");
-                tab->SetInlineStyle("height: 23px; padding: 2px 12px; background-color: #3C3C3C; border-radius: 2px 2px 0 0; color: #D2D2D2");
-            }, nullptr, 24);
+                tab->SetInlineStyle("height: 21px; padding: 2px 12px; background-color: #3C3C3C; border-radius: 2px 2px 0 0; color: #D2D2D2");
+            }, nullptr, 22);
     } else {
         open = DockBegin("Game", &showGame_);
     }
@@ -1282,7 +1282,7 @@ void EditorApp::DrawGameView() {
 
     // ---- toolbar (UI Toolkit)
     gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
-    ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 48.0f : 24.0f);
+    ToolkitWindow("Game Toolbar", [this](UITKForm& f) { BuildGameToolbarUI(f); }, nullptr, gameCustomRow_ ? 44.0f : 22.0f);
     gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
     const GameViewSize& size = gameSizes_[(size_t)gameSizeIndex_];
     e.Audio().SetMuted(muteAudio_);

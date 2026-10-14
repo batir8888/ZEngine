@@ -3,6 +3,8 @@
 
 #include "UITKForm.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -12,12 +14,24 @@ namespace prism::editor {
 
 std::shared_ptr<uitk::StyleSheet> UIToolkitHost::EditorSheet() {
     static std::shared_ptr<uitk::StyleSheet> sheet = [] {
-        std::string font;
+        // The editor font: Roboto shipped next to the editor (fonts/DefaultFont.ttf), else Segoe UI. Font sizes are
+        // ascent-to-descent heights: Roboto at 14px matches Segoe UI at 16px (about 12px em, Unity's editor size).
+        std::string font, size = "16px";
+        wchar_t exe[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        fs::path roboto = fs::path(exe).parent_path() / "fonts" / "DefaultFont.ttf";
+        if (fs::exists(roboto)) {
+            font = roboto.generic_string();
+            size = "14px";
+        }
         for (const char* f : {"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"})
-            if (fs::exists(f)) { font = f; break; }
-        std::string css = ".unity-editor-panel { font-size: 16px; }\n";
-        if (!font.empty()) css = ".unity-editor-panel { font-size: 16px; -unity-font: url('file:" + font + "'); }\n";
-        css += ".unity-editor-panel .unity-base-field { min-height: 22px; }\n";
+            if (font.empty() && fs::exists(f)) font = f;
+        std::string css = ".unity-editor-panel { font-size: " + size + "; }\n";
+        if (!font.empty()) css = ".unity-editor-panel { font-size: " + size + "; -unity-font: url('file:" + font + "'); }\n";
+        // Unity 6 density: 18 px fields and buttons, 1 px spacing.
+        css += ".unity-editor-panel .unity-base-field { min-height: 18px; }\n";
+        css += ".unity-editor-panel .unity-button { min-height: 18px; }\n";
+        css += ".unity-editor-panel .unity-text-input, .unity-editor-panel .unity-base-popup-field__input { min-height: 16px; }\n";
         css += ".unity-editor-panel .unity-toggle__checkmark { color: #D2D2D2; }\n";
         return uitk::StyleSheet::Parse(css, "builtin:editor.uss");
     }();

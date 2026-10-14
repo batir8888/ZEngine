@@ -57,14 +57,14 @@ const char* kShellUss = R"USS(
 .safe-title { -unity-font-style: bold; padding-right: 10px; }
 .start { align-items: center; padding-top: 60px; flex-grow: 1; background-color: #282828; }
 .start-col { width: 640px; max-width: 95%; flex-grow: 1; }
-.start-title { font-size: 34px; padding: 0; }
+.start-title { font-size: 30px; padding: 0; }
 .start-sub { color: #8A8A8A; padding: 2px 0 18px 0; }
 .start-buttons { flex-direction: row; margin-bottom: 12px; }
 .start-buttons .unity-button { width: 150px; min-height: 34px; margin: 0 8px 0 0; }
 .start-recent { height: 300px; flex-grow: 0; border-width: 1px; border-color: #191919; background-color: #383838; border-radius: 3px; }
 .start-row { flex-direction: column; justify-content: center; padding: 0 8px; flex-grow: 1; }
 .start-row__name { padding: 0; }
-.start-row__path { padding: 0; color: #8C8C8C; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.start-row__path { padding: 0; color: #8C8C8C; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .start-status { color: #FF9966; padding: 6px 0; }
 .search { padding: 4px; flex-grow: 1; }
 .search .unity-text-field { margin: 0 0 4px 0; }
@@ -435,7 +435,7 @@ void EditorApp::BuildStartUI(UITKForm& f) {
 void EditorApp::DrawSearchUITK() {
     const gui::Viewport* vp = gui::GetMainViewport();
     searchHits_ = SearchHits();
-    float listH = searchHits_.empty() ? (searchText_.empty() ? 0.0f : 24.0f) : std::min((float)searchHits_.size() * 22.0f + 8, vp->WorkSize.y * 0.55f);
+    float listH = searchHits_.empty() ? (searchText_.empty() ? 0.0f : 24.0f) : std::min((float)searchHits_.size() * 20.0f + 8, vp->WorkSize.y * 0.55f);
     float w = std::min(640.0f, vp->WorkSize.x - 40);
     gui::SetNextWindowPos(Vec2(vp->WorkPos.x + (vp->WorkSize.x - w) * 0.5f, vp->WorkPos.y + 70));
     gui::SetNextWindowSize(Vec2(w, 46 + listH));

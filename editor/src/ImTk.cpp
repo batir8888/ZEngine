@@ -35,7 +35,7 @@ const char* kUss = R"USS(
 .sg-bold { -unity-font-style: bold; padding: 6px 3px 2px 3px; border-bottom-width: 1px; border-color: #232323; margin-bottom: 2px; }
 .sg-separator { height: 1px; background-color: #232323; margin: 4px 0; flex-shrink: 0; }
 .imtk-line > .sg-bold, .imtk-line > .sg-separator { flex-grow: 1; }
-.sg-info { flex-direction: row; align-items: center; min-height: 20px; margin: 1px 3px; flex-shrink: 0; }
+.sg-info { flex-direction: row; align-items: center; min-height: 18px; margin: 1px 3px; flex-shrink: 0; }
 .sg-info__label { width: 42%; min-width: 90px; max-width: 280px; color: #B8B8B8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sg-info__value { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sg-toolbar { flex-direction: row; flex-shrink: 0; margin: 2px 3px; }
@@ -44,7 +44,7 @@ const char* kUss = R"USS(
 .sg-foldout { flex-shrink: 0; }
 .sg-scroll { flex-shrink: 1; }
 .unity-base-field.sg-nolabel > .unity-base-field__label { display: none; }
-.imtk-line { flex-direction: row; align-items: center; flex-shrink: 0; min-height: 20px; flex-wrap: nowrap; }
+.imtk-line { flex-direction: row; align-items: center; flex-shrink: 0; min-height: 18px; flex-wrap: nowrap; }
 .imtk-line > .unity-base-field { flex-grow: 1; flex-shrink: 1; min-width: 40px; }
 .unity-base-field.imtk-inline > .unity-base-field__label { width: auto; min-width: 0; padding-right: 4px; }
 .imtk-line > .unity-button { flex-shrink: 0; margin: 1px 2px; }
@@ -65,13 +65,13 @@ const char* kUss = R"USS(
 .imtk-tree { flex-shrink: 0; flex-grow: 1; }
 .imtk-tree > .unity-foldout__content { margin-left: 12px; }
 .imtk-header { flex-grow: 1; flex-shrink: 0; margin: 2px 0; }
-.imtk-header > .unity-foldout__toggle { background-color: #3E3E3E; padding: 1px 2px; min-height: 22px; }
+.imtk-header > .unity-foldout__toggle { background-color: #3E3E3E; padding: 0 2px; min-height: 20px; }
 .imtk-tabs { flex-grow: 1; flex-shrink: 0; }
 .imtk-tabs__bar { flex-direction: row; border-bottom-width: 1px; border-color: #232323; margin-bottom: 4px; flex-shrink: 0; }
-.imtk-tabs__bar > .unity-button { margin: 0 1px 0 0; border-radius: 3px 3px 0 0; min-height: 20px; }
+.imtk-tabs__bar > .unity-button { margin: 0 1px 0 0; border-radius: 3px 3px 0 0; min-height: 18px; }
 .imtk-tabs__bar > .imtk-tab--on { background-color: var(--button-pressed); }
 .imtk-table { flex-grow: 1; flex-shrink: 0; }
-.imtk-table__row { flex-direction: row; align-items: center; flex-shrink: 0; min-height: 20px; }
+.imtk-table__row { flex-direction: row; align-items: center; flex-shrink: 0; min-height: 18px; }
 .imtk-table__row--odd { background-color: rgba(255, 255, 255, 0.03); }
 .imtk-table__head { -unity-font-style: bold; color: #C8C8C8; }
 .imtk-cell { flex-grow: 1; flex-basis: 0; flex-shrink: 1; min-width: 0; overflow: hidden; }
@@ -765,7 +765,7 @@ std::vector<bool> g_disabledStack;
 struct PainterDrawing : Drawing {
     Painter* p = nullptr;
     std::string font;
-    float fontSize = 13, scale = 1;
+    float fontSize = 11.5f, scale = 1;
     void Rect(Vec2 a, Vec2 b, gui::Col32 col, float rounding, bool filled, float thickness) override {
         uitk::Rect r{std::min(a.x, b.x), std::min(a.y, b.y), std::fabs(b.x - a.x), std::fabs(b.y - a.y)};
         float radii[4] = {rounding, rounding, rounding, rounding};

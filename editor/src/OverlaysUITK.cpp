@@ -16,10 +16,10 @@ using namespace uitk;
 namespace {
 const char* kOverlayUss = R"USS(
 .ov { flex-grow: 1; background-color: rgba(0, 0, 0, 0); padding: 1px 0; }
-.ov .unity-button { min-height: 22px; margin: 1px 0; }
+.ov .unity-button { min-height: 18px; margin: 1px 0; }
 .ov .ov-tool {
     width: 28px; height: 28px; min-height: 0; margin: 1px 0 0 0; padding: 0; border-width: 0; border-radius: 3px;
-    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; font-size: 12px;
+    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; font-size: 10.5px;
 }
 .ov .ov-tool:hover { background-color: #464646; }
 .ov .ov-tool--on, .ov .ov-tool--on:hover { background-color: #46607C; color: #FFFFFF; }
@@ -29,7 +29,7 @@ const char* kOverlayUss = R"USS(
 .ov-stat { flex-direction: row; }
 .ov-stat .unity-label { padding: 0; white-space: nowrap; }
 .ov-stat__label { width: 80px; color: #A8A8A8; }
-.ov-note { color: #8A8A8A; padding: 0; white-space: normal; font-size: 13px; }
+.ov-note { color: #8A8A8A; padding: 0; white-space: normal; font-size: 11.5px; }
 )USS";
 
 void UseStyles(UITKForm& f) {
@@ -122,10 +122,11 @@ Vec2 EditorApp::OverlayContentSize(const std::string& id) {
         for (auto& ct : customTools_) if (CustomToolAvailable(ct)) ++n;
         return Vec2(28, n * 29.0f + 1);
     }
-    if (id == "view") return Vec2(180, 4 * 24.0f + 2);
-    if (id == "snapping") return Vec2(220, 6 * 24.0f + 40);
-    if (id == "camera") return Vec2(230, 4 * 24.0f + 2);
-    if (id == "stats") return Vec2(220, 5 * 18.0f + 4);
+    const float kOvRow = 20;   // an 18 px field or button and its margins
+    if (id == "view") return Vec2(180, 4 * kOvRow + 2);
+    if (id == "snapping") return Vec2(220, 6 * kOvRow + 40);
+    if (id == "camera") return Vec2(230, 4 * kOvRow + 2);
+    if (id == "stats") return Vec2(220, 5 * 16.0f + 4);
     return Vec2(0, 0);
 }
 
