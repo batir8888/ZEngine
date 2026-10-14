@@ -1678,8 +1678,42 @@ void EditorApp::BuildAndRun() {
 }
 
 // ------------------------------- dialogs -------------------------------------
+void EditorApp::ProceedAfterUnsaved() {
+    Engine& e = Engine::Get();
+    if (pendingExit_) { exitRequested_ = true; window_.RequestClose(); }
+    else if (pendingOpenScene_ == "<new>") NewSceneWithDefaults();
+    else if (!pendingOpenScene_.empty() && e.OpenScene(pendingOpenScene_)) {
+        selected_ = 0;
+        undo_.Reset(SceneSerializer::Save(e.GetScene()));
+    }
+    pendingOpenScene_.clear();
+    pendingExit_ = false;
+    dialog_ = Dialog::None;
+}
+
+void EditorApp::DeleteDialogAsset() {
+    auto& db = AssetDatabase::Get();
+    std::error_code ec;
+    fs::path p = db.AbsolutePath(dialogText_);
+    fs::path meta = p;
+    meta += ".meta";
+    if (!MoveToRecycleBin(p)) fs::remove_all(p, ec);   // no Recycle Bin (e.g. network drive): delete
+    if (fs::exists(meta, ec) && !MoveToRecycleBin(meta)) fs::remove(meta, ec);
+    db.Refresh();
+    if (selectedAsset_ == dialogText_) selectedAsset_.clear();
+    dialog_ = Dialog::None;
+}
+
+void EditorApp::BuildFromDialog() {
+    std::string msg;
+    bool ok = BuildPlayer(fs::path(Widen(pathBuf_)), msg);
+    dialogText_ = (ok ? "" : "Build FAILED\n\n") + msg;
+    if (ok) SetStatus("Build succeeded");
+}
+
 void EditorApp::DrawDialogs() {
     Engine& e = Engine::Get();
+    if (dialog_ != Dialog::None && uitkWindowsEnabled_) { DrawDialogsUITK(); return; }
     if (dialog_ != Dialog::None) {
         const char* name = "##Dialog";
         switch (dialog_) {
@@ -1702,15 +1736,7 @@ void EditorApp::DrawDialogs() {
                     ImGui::Text("The scene has unsaved changes. Save them?");
                     ImGui::Spacing();
                     auto proceed = [&]() {
-                        if (pendingExit_) { exitRequested_ = true; window_.RequestClose(); }
-                        else if (pendingOpenScene_ == "<new>") NewSceneWithDefaults();
-                        else if (!pendingOpenScene_.empty() && e.OpenScene(pendingOpenScene_)) {
-                            selected_ = 0;
-                            undo_.Reset(SceneSerializer::Save(e.GetScene()));
-                        }
-                        pendingOpenScene_.clear();
-                        pendingExit_ = false;
-                        dialog_ = Dialog::None;
+                        ProceedAfterUnsaved();
                         ImGui::CloseCurrentPopup();
                     };
                     if (ImGui::Button("Save", ImVec2(110, 0))) {
@@ -1772,16 +1798,7 @@ void EditorApp::DrawDialogs() {
                     ImGui::Text("Delete '%s'?\nIt is moved to the Recycle Bin.", dialogText_.c_str());
                     ImGui::Spacing();
                     if (ImGui::Button("Delete", ImVec2(110, 0))) {
-                        auto& db = AssetDatabase::Get();
-                        std::error_code ec;
-                        fs::path p = db.AbsolutePath(dialogText_);
-                        fs::path meta = p;
-                        meta += ".meta";
-                        if (!MoveToRecycleBin(p)) fs::remove_all(p, ec);   // no Recycle Bin (e.g. network drive): delete
-                        if (fs::exists(meta, ec) && !MoveToRecycleBin(meta)) fs::remove(meta, ec);
-                        db.Refresh();
-                        if (selectedAsset_ == dialogText_) selectedAsset_.clear();
-                        dialog_ = Dialog::None;
+                        DeleteDialogAsset();
                         ImGui::CloseCurrentPopup();
                     }
                     ImGui::SameLine();
@@ -1826,12 +1843,7 @@ void EditorApp::DrawDialogs() {
                         }
                         ImGui::TextDisabled("The folder is replaced. Scripts are compiled into the player assembly.");
                         ImGui::Spacing();
-                        if (ImGui::Button("Build", ImVec2(110, 0))) {
-                            std::string msg;
-                            bool ok = BuildPlayer(fs::path(Widen(pathBuf_)), msg);
-                            dialogText_ = (ok ? "" : "Build FAILED\n\n") + msg;
-                            if (ok) SetStatus("Build succeeded");
-                        }
+                        if (ImGui::Button("Build", ImVec2(110, 0))) BuildFromDialog();
                         ImGui::SameLine();
                         if (ImGui::Button("Cancel", ImVec2(110, 0))) { dialog_ = Dialog::None; ImGui::CloseCurrentPopup(); }
                     } else {

@@ -207,7 +207,15 @@ bool EditorApp::DrawSceneOverlays(const ImVec2& viewMin, const ImVec2& viewSize)
             if (ImGui::MenuItem("Hide")) { o.visible = false; changed = true; }
             ImGui::EndPopup();
         }
-        if (!o.collapsed) DrawOverlayContent(o);
+        if (!o.collapsed) {
+            ImVec2 sz = o.custom ? ImVec2(0, 0) : OverlayContentSize(o.id);
+            if (uitkWindowsEnabled_ && sz.x > 0) {
+                std::string id = o.id;
+                ToolkitWindow(("Overlay " + id).c_str(), [this, id](UITKForm& f) { BuildOverlayUI(f, id); }, nullptr, sz.y, sz.x);
+            } else {
+                DrawOverlayContent(o);
+            }
+        }
         if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) hot = true;
         ImGui::EndChild();
         o.lastSize = ImGui::GetItemRectSize();

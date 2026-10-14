@@ -44,6 +44,8 @@ add_executable(prism_editor WIN32
   src/ShellUITK.cpp
   src/ViewsUITK.cpp
   src/TimelineUITK.cpp
+  src/DialogsUITK.cpp
+  src/OverlaysUITK.cpp
   src/HierarchyUITK.cpp
   src/ProjectUITK.cpp
   src/EditorUtil.cpp)

@@ -1157,10 +1157,12 @@ void EditorApp::UpdateScriptWindows() {
     if (progress_ >= 0) {   // EditorUtility.DisplayProgressBar
         ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(ImVec2(420, 0));
+        ImGui::SetNextWindowSize(ImVec2(420, uitkWindowsEnabled_ ? 70.0f : 0.0f));
         ImGui::Begin("##scriptprogress", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking);
-        ImGui::TextUnformatted(progressText_.c_str());
-        ImGui::ProgressBar(progress_, ImVec2(-FLT_MIN, 0));
+        if (!ToolkitWindow("Progress", [this](UITKForm& f) { BuildScriptProgressUI(f); })) {
+            ImGui::TextUnformatted(progressText_.c_str());
+            ImGui::ProgressBar(progress_, ImVec2(-FLT_MIN, 0));
+        }
         ImGui::End();
     }
 }
