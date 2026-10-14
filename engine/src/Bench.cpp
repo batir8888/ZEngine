@@ -1,0 +1,84 @@
+#include "prism/Bench.h"
+
+#include <windows.h>
+
+#include <algorithm>
+
+#include "prism/Engine.h"
+#include "prism/Profiler.h"
+
+namespace prism {
+
+BenchRecorder::BenchRecorder(std::string name, int warmupFrames, int measuredFrames)
+    : name_(std::move(name)), warmup_(std::max(warmupFrames, 0)), measured_(std::max(measuredFrames, 1)) {
+    frameMs_.reserve((size_t)measured_);
+}
+
+void BenchRecorder::EndFrame() {
+    auto now = std::chrono::steady_clock::now();
+    if (!started_) {
+        started_ = true;
+        last_ = now;
+        ++frame_;
+        return;
+    }
+    float ms = std::chrono::duration<float, std::milli>(now - last_).count();
+    last_ = now;
+    if (Measuring() && !Done()) {
+        frameMs_.push_back(ms);
+        for (const Profiler::Track* t : Profiler::Get().Tracks()) tracks_[t->name].values.push_back(t->last);
+    }
+    ++frame_;
+}
+
+namespace {
+Json Summary(std::vector<float> v) {
+    Json j = Json::object();
+    if (v.empty()) return j;
+    std::sort(v.begin(), v.end());
+    double sum = 0;
+    for (float x : v) sum += x;
+    auto pct = [&](double p) { return v[std::min(v.size() - 1, (size_t)(p * (double)(v.size() - 1) + 0.5))]; };
+    j["avg"] = sum / (double)v.size();
+    j["p50"] = pct(0.50);
+    j["p95"] = pct(0.95);
+    j["p99"] = pct(0.99);
+    j["max"] = v.back();
+    return j;
+}
+}  // namespace
+
+Json BenchRecorder::Result() const {
+    Json r = Json::object();
+    r["name"] = name_;
+    r["frames"] = frameMs_.size();
+    Json frame = Summary(frameMs_);
+    if (frame.contains("avg") && frame["avg"].get<double>() > 0) frame["fps"] = 1000.0 / frame["avg"].get<double>();
+    r["frame"] = frame;
+    Json tracks = Json::object();
+    for (auto& [name, s] : tracks_) {
+        if (name == "Frame") continue;   // the loop's own dt; "frame" above is measured here
+        Json t = Summary(s.values);
+        if (t.contains("avg")) tracks[name] = Json::object({{"avg", t["avg"]}, {"p95", t["p95"]}});
+    }
+    r["tracks"] = tracks;
+    for (auto& [k, v] : extra_.items()) r[k] = v;
+    return r;
+}
+
+double BenchRecorder::ProcessUptimeMs() {
+    FILETIME created, exited, kernel, user, now;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    GetSystemTimePreciseAsFileTime(&now);
+    auto ticks = [](const FILETIME& f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; };
+    return (double)(ticks(now) - ticks(created)) / 10000.0;
+}
+
+Json BenchRecorder::ManagedGcStats() {
+    Engine& e = Engine::Get();
+    if (!e.Scripts().Ready()) return Json::object();
+    Json j = e.Scripts().Call(Json::object({{"cmd", "gcStats"}}));
+    return j.is_object() ? j : Json::object();
+}
+
+}  // namespace prism

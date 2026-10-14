@@ -22,7 +22,7 @@ public:
 
     // Call once per frame (editor main loop / player loop); closes the current frame.
     void NextFrame();
-    void Add(const char* name, double ms);
+    void Add(const char* name, double ms);   // `name` must stay valid (a string literal)
     const std::deque<Track*>& Tracks() const { return order_; }   // stable order of first use
     int WriteIndex() const { return writeIndex_; }
     uint64_t Frames() const { return frames_; }
@@ -38,6 +38,8 @@ public:
     };
 
 private:
+    Track* FindOrCreate(const char* name);
+    std::unordered_map<const char*, Track*> byPointer_;   // scope names are string literals: pointer lookup first
     std::unordered_map<std::string, std::unique_ptr<Track>> tracks_;
     std::deque<Track*> order_;
     int writeIndex_ = 0;

@@ -85,3 +85,8 @@ add_test(NAME uitoolkit COMMAND prism_uitk_smoke WORKING_DIRECTORY ${CMAKE_BINAR
 add_executable(prism_lighting_smoke smoke_lighting.cpp)
 target_link_libraries(prism_lighting_smoke PRIVATE prism_core)
 add_test(NAME lighting COMMAND prism_lighting_smoke WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# Micro benchmarks (run by scripts/bench.cmd, not by ctest).
+add_executable(prism_bench_micro bench_micro.cpp)
+target_link_libraries(prism_bench_micro PRIVATE prism_core)
+add_dependencies(prism_bench_micro prism_managed)

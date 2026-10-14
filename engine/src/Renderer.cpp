@@ -975,6 +975,8 @@ void Renderer::Shutdown() {
     psMesh_.Reset(); psSky_.Reset(); psLine_.Reset(); psUi_.Reset();
     layoutUi_.Reset(); cbUi_.Reset(); samUi_.Reset(); samPoint_.Reset(); uiVb_.Reset();
     samplerCache_.clear();
+    gpuTimers_.clear();
+    gpuStack_.clear();
     vsSkinned_.Reset(); layoutSkinned_.Reset(); cbBones_.Reset();
     vsParticle_.Reset(); psParticle_.Reset(); layoutParticle_.Reset(); bsAdditive_.Reset(); particleVb_.Reset();
     vsFull_.Reset(); psBright_.Reset(); psBlur_.Reset(); psComposite_.Reset(); cbPost_.Reset(); psSsao_.Reset();
@@ -1557,6 +1559,7 @@ void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
     if (!uiVb_ || FAILED(context_->Map(uiVb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
     std::memcpy(ms.pData, data.vertices.data(), data.vertices.size() * sizeof(UIVertex));
     context_->Unmap(uiVb_.Get(), 0);
+    Marker(L"UI");
 
     float screen[4] = {(float)std::max(data.width, 1), (float)std::max(data.height, 1), 0, 0};
     UpdateCB(cbUi_.Get(), screen, sizeof(screen));
@@ -1606,6 +1609,7 @@ void Renderer::DrawUI(const UIDrawData& data, RenderTarget& rt) {
     ID3D11ShaderResourceView* none = nullptr;
     context_->PSSetShaderResources(0, 1, &none);
     context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
+    EndMarker();
 }
 
 // ------------------------------ shadows ------------------------------------
@@ -1616,8 +1620,56 @@ bool Renderer::RecordEvent(FrameEvent ev) {
     return captureLimit_ < 0 || index <= captureLimit_;
 }
 
-void Renderer::Marker(const wchar_t* name) { if (annotation_) annotation_->BeginEvent(name); }
-void Renderer::EndMarker() { if (annotation_) annotation_->EndEvent(); }
+void Renderer::Marker(const wchar_t* name) {
+    if (annotation_) annotation_->BeginEvent(name);
+    if (!device_) return;
+    auto& timer = gpuTimers_[name];
+    if (!timer) {
+        timer = std::make_unique<GpuTimer>();
+        // Track names live forever (the profiler keys tracks by name pointer).
+        static auto* names = new std::unordered_map<std::wstring, std::string>();
+        auto it = names->try_emplace(name, "GPU." + Narrow(name)).first;
+        timer->track = it->second.c_str();
+    }
+    GpuQuery& q = timer->ring[timer->next];
+    if (!q.disjoint) {
+        D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        D3D11_QUERY_DESC t{D3D11_QUERY_TIMESTAMP, 0};
+        if (FAILED(device_->CreateQuery(&d, &q.disjoint)) || FAILED(device_->CreateQuery(&t, &q.begin)) || FAILED(device_->CreateQuery(&t, &q.end))) {
+            q = {};
+            gpuStack_.push_back(nullptr);
+            return;
+        }
+    }
+    if (q.pending) {
+        // Results of the pass timed ring-size invocations ago; never wait for the GPU.
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+        UINT64 t0 = 0, t1 = 0;
+        if (context_->GetData(q.disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+            context_->GetData(q.begin.Get(), &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+            context_->GetData(q.end.Get(), &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+            gpuStack_.push_back(nullptr);
+            return;
+        }
+        q.pending = false;
+        if (!dj.Disjoint && dj.Frequency > 0 && t1 >= t0) Profiler::Get().Add(timer->track, (double)(t1 - t0) * 1000.0 / (double)dj.Frequency);
+    }
+    timer->next = (timer->next + 1) % (int)std::size(timer->ring);
+    context_->Begin(q.disjoint.Get());
+    context_->End(q.begin.Get());
+    gpuStack_.push_back(&q);
+}
+
+void Renderer::EndMarker() {
+    if (annotation_) annotation_->EndEvent();
+    if (gpuStack_.empty()) return;
+    GpuQuery* q = gpuStack_.back();
+    gpuStack_.pop_back();
+    if (!q) return;
+    context_->End(q->end.Get());
+    context_->End(q->disjoint.Get());
+    q->pending = true;
+}
 
 bool Renderer::EnsureLocalShadowMap() {
     if (localShadowTex_) return true;

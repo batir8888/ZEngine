@@ -28,6 +28,7 @@ add_subdirectory(managed)
 add_subdirectory(editor)
 add_subdirectory(player)
 add_subdirectory(tests)
+add_subdirectory(tools/bench)
 
 # The editor's offline package cache (a folder registry): packages/<name>/<version>/package.json.
 file(GLOB_RECURSE PRISM_PACKAGE_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/packages/*)

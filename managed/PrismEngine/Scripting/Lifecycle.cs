@@ -186,6 +186,9 @@ namespace PrismEngine
                 case "overlayGUI":
                     PrismEditor.Overlays.OverlayHost.OnGUI(root.GetProperty("type").GetString() ?? "");
                     return "{}";
+                case "gcStats":   // benchmarks: exact allocation and collection counters
+                    return "{\"allocated\":" + GC.GetTotalAllocatedBytes(true) + ",\"gen0\":" + GC.CollectionCount(0) +
+                           ",\"gen1\":" + GC.CollectionCount(1) + ",\"gen2\":" + GC.CollectionCount(2) + "}";
                 case "memoryReport":
                 {
                     var info = GC.GetGCMemoryInfo();
