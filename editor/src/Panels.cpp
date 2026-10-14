@@ -1909,6 +1909,7 @@ void EditorApp::DrawInspector() {
             f.End();
         });
     } else if (!selectedAsset_.empty()) DrawAssetInspector();
+    else if (uitkInspectorEnabled_) ToolkitPanel("Inspector Empty", [](UITKForm& f) { f.Note("Select an object or an asset."); });
     else ImGui::TextDisabled("Select an object or an asset.");
     ImGui::End();
 }

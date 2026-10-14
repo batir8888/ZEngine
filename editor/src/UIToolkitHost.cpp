@@ -105,6 +105,66 @@ const ImGuiKey kKeys[] = {ImGuiKey_Tab, ImGuiKey_LeftArrow, ImGuiKey_RightArrow,
                           ImGuiKey_LeftBracket, ImGuiKey_RightBracket};
 }  // namespace
 
+namespace {
+struct TipState {
+    std::string text, shown, drag;
+    float hoverTime = 0;
+    int frame = -1;
+};
+TipState g_tip;
+}  // namespace
+
+void UIToolkitHost::ShowTooltip(const std::string& text) {
+    if (text.empty()) return;
+    g_tip.text = text;
+    g_tip.frame = ImGui::GetFrameCount();
+}
+
+void UIToolkitHost::ShowDragLabel(const std::string& text) { g_tip.drag = text; }
+
+// The layer: a small panel in a foreground window at the mouse; a tooltip appears after the pointer rests on the
+// same element for a moment, a drag label at once.
+void UIToolkitHost::DrawTooltipLayer(Renderer& renderer) {
+    static UIToolkitHost* host = nullptr;
+    static uitk::Label* label = nullptr;
+    ImGuiIO& io = ImGui::GetIO();
+    bool fresh = g_tip.frame >= ImGui::GetFrameCount() - 1;
+    std::string drag = std::move(g_tip.drag);
+    g_tip.drag.clear();
+    if (!fresh) { g_tip.text.clear(); g_tip.shown.clear(); g_tip.hoverTime = 0; }
+    if (fresh && g_tip.text != g_tip.shown) { g_tip.shown = g_tip.text; g_tip.hoverTime = 0; }
+    if (fresh) g_tip.hoverTime += io.DeltaTime;
+    if (ImGui::IsMouseDown(0) && drag.empty()) g_tip.hoverTime = 0;
+    std::string text = !drag.empty() ? drag : (fresh && g_tip.hoverTime > 0.45f ? g_tip.shown : std::string());
+    if (text.empty()) return;
+    if (!host) {
+        host = new UIToolkitHost(renderer, "Tooltips");   // leaked: lives for the editor's lifetime
+        host->Root()->SetInlineStyle("background-color: rgba(0, 0, 0, 0); align-items: flex-start");
+        label = host->Root()->AddNew<uitk::Label>();
+        label->SetInlineStyle("background-color: #2B2B30; border-width: 1px; border-color: #505058; border-radius: 3px; "
+                              "padding: 3px 7px; color: #E8E8EE; white-space: nowrap; align-self: flex-start; flex-grow: 0");
+    }
+    if (label->Text() != text) label->SetText(text);
+    uitk::Rect r = label->Layout();
+    float s = host->Panel().scale;
+    ImVec2 size(std::max(r.w * s, 20.0f) + 2, std::max(r.h * s, 18.0f) + 2);
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImVec2 at(io.MousePos.x + 14, io.MousePos.y + 20);
+    at.x = std::min(at.x, vp->Pos.x + vp->Size.x - size.x - 4);
+    if (at.y + size.y > vp->Pos.y + vp->Size.y) at.y = io.MousePos.y - size.y - 6;
+    ImGui::SetNextWindowPos(at);
+    ImGui::SetNextWindowSize(ImVec2(440, size.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin("##uitktooltips", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBackground |
+                                                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                                                ImGuiWindowFlags_NoDocking);
+    ImGui::PopStyleVar(2);
+    ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+    host->Draw("tips", ImVec2(440, size.y));
+    ImGui::End();
+}
+
 std::unordered_map<const Texture*, void*>& UIToolkitHost::ExternalViews() {
     static auto* m = new std::unordered_map<const Texture*, void*>();
     return *m;
@@ -157,7 +217,7 @@ void UIToolkitHost::Input(ImVec2 origin, bool hovered, bool active) {
             default: break;
         }
         std::string tip = p.ActiveTooltip();
-        if (!tip.empty() && hovered) ImGui::SetTooltip("%s", tip.c_str());
+        if (!tip.empty() && hovered) ShowTooltip(tip);
     }
 }
 
@@ -268,7 +328,7 @@ void UIToolkitHost::DrawDebugOverlay(ImVec2 origin, bool hovered) {
         ImGuiIO& io = ImGui::GetIO();
         if (uitk::VisualElement* e = p.Pick({(io.MousePos.x - origin.x) / s, (io.MousePos.y - origin.y) / s})) {
             box(e, IM_COL32(80, 150, 255, 50), IM_COL32(80, 150, 255, 255));
-            ImGui::SetTooltip("%s%s%s", e->TypeName(), e->name.empty() ? "" : " #", e->name.c_str());
+            ShowTooltip(std::string(e->TypeName()) + (e->name.empty() ? "" : " #") + e->name);
         }
     }
     if (highlight)
@@ -309,9 +369,9 @@ void UIToolkitHost::Draw(const char* id, ImVec2 size) {
         drag_ = {};
         if (pe && dragSource && !dragSource(pe, drag_)) drag_ = {};
     }
-    if (active && !drag_.type.empty() && ImGui::BeginDragDropSource()) {
+    if (active && !drag_.type.empty() && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoPreviewTooltip)) {
         ImGui::SetDragDropPayload(drag_.type.c_str(), drag_.data.data(), drag_.data.size());
-        ImGui::TextUnformatted(drag_.label.c_str());
+        ShowDragLabel(drag_.label);
         ImGui::EndDragDropSource();
         dragOwn_ = true;
     }
