@@ -378,6 +378,7 @@ namespace PrismEngine.Timeline
         static readonly Dictionary<uint, DirectorRuntime> s_directors = new();
         static readonly Dictionary<uint, DirectorRuntime> s_previews = new();
         static int s_lastScanFrame = -1;
+        static string s_lastDirectorList = "";
         internal static bool previewing;
 
         internal static TrackAsset? CreateTrack(string type)
@@ -475,6 +476,8 @@ namespace PrismEngine.Timeline
             {
                 s_lastScanFrame = frame;
                 string list = Native.ServiceStringLarge("timeline.directors");
+                if (list == s_lastDirectorList && list.Length == 0 && s_directors.Count == 0) return;   // no timelines
+                s_lastDirectorList = list;
                 var alive = new HashSet<uint>();
                 foreach (string s in list.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
@@ -492,6 +495,7 @@ namespace PrismEngine.Timeline
                     s_directors.Remove(gone);
                 }
             }
+            if (s_directors.Count == 0) return;
             foreach (DirectorRuntime d in s_directors.Values.ToList())
             {
                 if (!d.playing || d.paused || d.mode == DirectorUpdateMode.Manual || d.asset == null) continue;

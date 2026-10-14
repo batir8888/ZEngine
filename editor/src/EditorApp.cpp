@@ -397,6 +397,7 @@ void EditorApp::MainLoop() {
             // Script hot reload (edit mode only).
             double t = gui::GetTime();
             if (engine.State() == PlayState::Edit && prefs_.autoRefresh && t - lastScriptPoll > 0.5) {
+                PRISM_PROFILE("Editor.AssetRefresh");
                 lastScriptPoll = t;
                 AssetDatabase::Get().Refresh();
                 if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
@@ -465,6 +466,7 @@ void EditorApp::MainLoop() {
         UIToolkitHost::playMode = hasProject_ && Engine::Get().State() != PlayState::Edit;
 
         if (hasProject_) {
+            PRISM_PROFILE("Editor.UI");
             UpdateBackgroundTasks();
             DrawStatusBar();
             UpdateAnimationPreview();
@@ -475,12 +477,12 @@ void EditorApp::MainLoop() {
             if (safeMode_) DrawSafeModeBar();
             // Maximize On Play shows only the Game view; Safe Mode only Console, Project and Inspector.
             bool full = !GameMaximized() && !safeMode_;
-            if (showHierarchy_ && full) DrawHierarchy();
-            if (showInspector_ && !GameMaximized()) DrawInspector();
-            if (showProject_ && !GameMaximized()) DrawProject();
-            if (showConsole_ && !GameMaximized()) DrawConsole();
-            if (showScene_ && full) DrawSceneView();
-            if ((showGame_ || GameMaximized()) && !safeMode_) DrawGameView();
+            if (showHierarchy_ && full) { PRISM_PROFILE("Editor.Hierarchy"); DrawHierarchy(); }
+            if (showInspector_ && !GameMaximized()) { PRISM_PROFILE("Editor.Inspector"); DrawInspector(); }
+            if (showProject_ && !GameMaximized()) { PRISM_PROFILE("Editor.Project"); DrawProject(); }
+            if (showConsole_ && !GameMaximized()) { PRISM_PROFILE("Editor.Console"); DrawConsole(); }
+            if (showScene_ && full) { PRISM_PROFILE("Editor.SceneView"); DrawSceneView(); }
+            if ((showGame_ || GameMaximized()) && !safeMode_) { PRISM_PROFILE("Editor.GameView"); DrawGameView(); }
             if (showAnimation_ && full) DrawAnimationWindow();
             if (showAnimator_ && full) DrawAnimatorWindow();
             if (showProfiler_) DrawProfiler();
@@ -515,7 +517,7 @@ void EditorApp::MainLoop() {
             if (showTasks_) DrawBackgroundTasks();
             DrawSearch();
             DrawDialogs();
-            UpdateScriptWindows();
+            { PRISM_PROFILE("Editor.ScriptWindows"); UpdateScriptWindows(); }
             {
                 Dock().EndFrame();
                 if (Dock().dirty && !gui::IsMouseDown(0)) { Dock().dirty = false; SaveDockTree(); }
@@ -524,7 +526,7 @@ void EditorApp::MainLoop() {
             if (hasProject_) DrawContentDrawer();
             if (hasProject_) DrawToasts();
             UIToolkitHost::DrawTooltipLayer(renderer_);   // tooltips and drag labels
-            UpdateScriptGizmos();
+            { PRISM_PROFILE("Editor.ScriptGizmos"); UpdateScriptGizmos(); }
             TrackSelectionHistory();
             if (!pendingFocusWindow_.empty()) { FocusWindow(pendingFocusWindow_); pendingFocusWindow_.clear(); }
             CommitUndoIfNeeded();
@@ -539,7 +541,10 @@ void EditorApp::MainLoop() {
 
         const float clear[4] = {0.098f, 0.098f, 0.098f, 1.0f};   // #191919
         renderer_.BeginBackbuffer(clear);
-        gui::Render(renderer_);
+        {
+            PRISM_PROFILE("Editor.GuiRender");
+            gui::Render(renderer_);
+        }
 
         ++frameCounter_;
         bool finalFrame = autoFrames_ > 0 && frameCounter_ >= autoFrames_;

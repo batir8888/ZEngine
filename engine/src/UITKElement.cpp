@@ -185,12 +185,29 @@ void VisualElement::ClearClasses() {
     MarkDirtyStyle();
 }
 
+namespace {
+bool SameTokens(const std::vector<Token>& a, const std::vector<Token>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].type != b[i].type || a[i].text != b[i].text || a[i].num != b[i].num || !SameTokens(a[i].args, b[i].args)) return false;
+    return true;
+}
+}  // namespace
+
 void VisualElement::SetStyle(const std::string& property, const std::string& value) {
-    inline_.erase(std::remove_if(inline_.begin(), inline_.end(), [&](const Declaration& d) { return d.name == property; }), inline_.end());
-    if (!value.empty()) {
-        auto d = ParseDeclarations(property + ":" + value);
-        for (auto& x : d) inline_.push_back(std::move(x));
+    std::vector<Declaration> d;
+    if (!value.empty()) d = ParseDeclarations(property + ":" + value);
+    // Setting the value it already has changes nothing: no restyle (controls set styles on every refresh).
+    {
+        std::vector<const Declaration*> cur;
+        for (const Declaration& x : inline_) if (x.name == property) cur.push_back(&x);
+        bool same = cur.size() == d.size();
+        for (size_t i = 0; same && i < d.size(); ++i)
+            same = d[i].name == property && cur[i]->prop == d[i].prop && cur[i]->hasVar == d[i].hasVar && SameTokens(cur[i]->value, d[i].value);
+        if (same) return;
     }
+    inline_.erase(std::remove_if(inline_.begin(), inline_.end(), [&](const Declaration& x) { return x.name == property; }), inline_.end());
+    for (auto& x : d) inline_.push_back(std::move(x));
     MarkDirtyStyle();
 }
 

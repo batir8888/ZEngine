@@ -22,7 +22,8 @@ namespace PrismEngine.Interop
             return b;
         }
 
-        internal static byte[] Utf8(string s) => Encoding.UTF8.GetBytes(s + "\0");
+        static readonly byte[] s_empty = { 0 };
+        internal static byte[] Utf8(string s) => s.Length == 0 ? s_empty : Encoding.UTF8.GetBytes(s + "\0");
 
         internal static string Read(delegate* unmanaged[Cdecl]<uint, byte*, int, int> fn, uint id)
         {
@@ -94,23 +95,23 @@ namespace PrismEngine.Interop
         // Engine services by name (see N_EngineCall in the native bridge).
         internal static bool Service(string service, string a1 = "", string a2 = "", float f = 0f)
         {
-            fixed (byte* s = Utf8(service))
+            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2)) return Api.EngineCall(s, x, y, f, null, null, 0) != 0;
         }
         internal static float ServiceFloat(string service, string a1 = "", float f = 0f)
         {
             float r = f;
-            fixed (byte* s = Utf8(service))
+            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
-            fixed (byte* y = Utf8("")) Api.EngineCall(s, x, y, f, &r, null, 0);
+            fixed (byte* y = s_empty) Api.EngineCall(s, x, y, f, &r, null, 0);
             return r;
         }
         internal static string ServiceString(string service, string a1 = "", string a2 = "")
         {
             byte* buf = stackalloc byte[1024];
             int n;
-            fixed (byte* s = Utf8(service))
+            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2)) n = Api.EngineCall(s, x, y, 0f, null, buf, 1024);
             if (n == 0) return a2;
@@ -121,13 +122,16 @@ namespace PrismEngine.Interop
 
         // String service whose reply may be long (editor queries). The service must be idempotent: a reply that did
         // not fit is requested again with a larger buffer. Editor services return the reply length + 1.
+        [ThreadStatic] static byte[]? s_largeReply;
+
         internal static string ServiceStringLarge(string service, string a1 = "", string a2 = "")
         {
-            byte[] s = Utf8(service), x = Utf8(a1), y = Utf8(a2);
-            int cap = 4096;
+            byte[] s = Id(service), x = Utf8(a1), y = Utf8(a2);
+            byte[] buf = s_largeReply ??= new byte[4096];   // reused between calls (grows to the largest reply)
             while (true)
             {
-                byte[] buf = new byte[cap];
+                int cap = buf.Length;
+                buf[0] = 0;   // a reply that writes nothing reads as empty
                 int n;
                 fixed (byte* ps = s)
                 fixed (byte* px = x)
@@ -135,7 +139,7 @@ namespace PrismEngine.Interop
                 fixed (byte* pb = buf) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
                 if (n == 0) return "";
                 if (n <= cap || cap >= (64 << 20)) return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
-                cap = n + 1;
+                buf = s_largeReply = new byte[n + 1];
             }
         }
 
@@ -155,7 +159,7 @@ namespace PrismEngine.Interop
         internal static float ServiceValue(string service, string a1, string a2, float fallback = 0f)
         {
             float r = fallback;
-            fixed (byte* s = Utf8(service))
+            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
             fixed (byte* y = Utf8(a2)) Api.EngineCall(s, x, y, 0f, &r, null, 0);
             return r;
