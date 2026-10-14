@@ -109,6 +109,20 @@ if(MSVC)
   target_compile_options(box2d PRIVATE /W3 /wd4244 /wd4267 /wd4996)
 endif()
 
+# --- Yoga 3 (MIT, Meta): flexbox layout for UI Toolkit (the same engine Unity's UI Toolkit uses) ---------------
+FetchContent_Declare(yoga
+  URL https://github.com/facebook/yoga/archive/refs/tags/v3.2.1.zip
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  SOURCE_SUBDIR prism-no-cmake)   # download only; built below
+FetchContent_MakeAvailable(yoga)
+file(GLOB_RECURSE YOGA_SOURCES CONFIGURE_DEPENDS "${yoga_SOURCE_DIR}/yoga/*.cpp")
+add_library(yogacore STATIC ${YOGA_SOURCES})
+target_include_directories(yogacore PUBLIC "${yoga_SOURCE_DIR}")
+set_target_properties(yogacore PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES)
+if(MSVC)
+  target_compile_options(yogacore PRIVATE /W3 /wd4244 /wd4267)
+endif()
+
 # --- .NET hosting (nethost) from the installed apphost pack ----------------
 if(DEFINED ENV{DOTNET_ROOT})
   set(_dotnet_root "$ENV{DOTNET_ROOT}")
