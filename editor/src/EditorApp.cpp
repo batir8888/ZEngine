@@ -185,7 +185,7 @@ bool EditorApp::InitGraphics() {
 }
 
 // theme: 0 dark, 1 light.
-static void ApplyStyle(int theme) {
+void ApplyStyle(int theme) {
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark(&s);
     s.WindowRounding = 3;
@@ -1497,6 +1497,7 @@ void EditorApp::DrawMenuBar() {
             ImGui::MenuItem("Console on UI Toolkit", nullptr, &uitkConsoleEnabled_);
             ImGui::MenuItem("Hierarchy on UI Toolkit", nullptr, &uitkHierarchyEnabled_);
             ImGui::MenuItem("Project on UI Toolkit", nullptr, &uitkProjectEnabled_);
+            ImGui::MenuItem("Other windows on UI Toolkit", nullptr, &uitkWindowsEnabled_);
             ImGui::EndMenu();
         }
         ImGui::MenuItem("Timeline", nullptr, &showTimeline_);
@@ -1948,6 +1949,7 @@ void EditorApp::SavePreferences() {
 void EditorApp::DrawPreferences() {
     ImGui::SetNextWindowSize(ImVec2(480, 260), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Preferences", &showPrefs_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Preferences", [this](UITKForm& f) { BuildPreferencesUI(f); })) { ImGui::End(); return; }
     bool changed = false;
     if (ImGui::CollapsingHeader("General", ImGuiTreeNodeFlags_DefaultOpen)) {
         static const char* kThemes[] = {"Dark", "Light"};
@@ -1969,6 +1971,7 @@ void EditorApp::DrawProjectSettings() {
     Engine& e = Engine::Get();
     ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Project Settings", &showSettings_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Project Settings", [this](UITKForm& f) { BuildProjectSettingsUI(f); })) { ImGui::End(); return; }
     ProjectSettings& s = e.MutableSettings();
     char buf[256];
     auto textField = [&](const char* label, std::string& v) {

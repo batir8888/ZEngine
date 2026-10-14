@@ -29,6 +29,8 @@ std::shared_ptr<NavMeshData> SurfaceData(NavMeshSurface& s) {
 }
 }  // namespace
 
+std::shared_ptr<NavMeshData> NavSurfaceData(NavMeshSurface& s) { return SurfaceData(s); }
+
 bool EditorApp::BakeNavSurface(NavMeshSurface& s) {
     Engine& e = Engine::Get();
     Scene& scene = e.GetScene();
@@ -74,6 +76,7 @@ void EditorApp::DrawNavSurfaceInspector(NavMeshSurface& s) {
 void EditorApp::DrawNavigationWindow() {
     ImGui::SetNextWindowSize(ImVec2(520, 460), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Navigation", &showNavigation_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Navigation", [this](UITKForm& f) { BuildNavigationUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     Scene& scene = e.GetScene();
     ImGui::Checkbox("Show NavMesh", &showNavMesh_);

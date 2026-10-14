@@ -1,6 +1,8 @@
 // Prism Engine editor — UI Toolkit panels hosted in ImGui windows.
 #include "UIToolkitHost.h"
 
+#include "UITKForm.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -33,6 +35,7 @@ UIToolkitHost::UIToolkitHost(Renderer& renderer, const std::string& debugName) :
     panel_->debugName = debugName;
     panel_->AddThemeSheet(uitk::DefaultTheme("dark"));
     panel_->AddThemeSheet(EditorSheet());
+    panel_->AddThemeSheet(FormSheet());   // shared editor elements (object fields, forms, toolbars)
     panel_->getClipboard = [] { const char* t = ImGui::GetClipboardText(); return std::string(t ? t : ""); };
     panel_->setClipboard = [](const std::string& s) { ImGui::SetClipboardText(s.c_str()); };
     panel_->loadTexture = [this](const std::string& path) -> const Texture* {

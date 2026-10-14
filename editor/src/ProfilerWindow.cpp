@@ -12,6 +12,7 @@ void EditorApp::DrawProfiler() {
         ImGui::End();
         return;
     }
+    if (ToolkitWindow("Profiler", [this](UITKForm& f) { BuildProfilerUI(f); })) { ImGui::End(); return; }
     Engine& e = Engine::Get();
     Profiler& prof = Profiler::Get();
 

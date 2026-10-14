@@ -25,6 +25,7 @@
 #include "prism/Renderer.h"
 #include "prism/Tilemap.h"
 #include "UIToolkitHost.h"
+#include "UITKForm.h"
 
 namespace prism::editor {
 
@@ -469,6 +470,25 @@ private:
     void DrawUITKConsole();
     // Hierarchy and Project on UI Toolkit (HierarchyUITK.cpp, ProjectUITK.cpp); IMGUI versions remain selectable.
     bool uitkHierarchyEnabled_ = true, uitkProjectEnabled_ = true;
+    // Other editor windows on UI Toolkit (UITKForm.h): one panel per window, built on first use.
+    bool uitkWindowsEnabled_ = true;
+    std::map<std::string, std::unique_ptr<UITKWindow>> uitkWindows_;
+    // Draws the current ImGui window's content with a toolkit panel made by `build`; false when the IMGUI version
+    // is selected (Window > UI Toolkit).
+    bool ToolkitWindow(const char* name, const std::function<void(UITKForm&)>& build, const char* uss = nullptr);
+    // Asset reference field (picker, drag & drop, ping) for toolkit forms; refs are GUIDs or "builtin:..." names.
+    ObjectField* AssetField(UITKForm& f, const std::string& label, std::function<std::string()> get,
+                            std::function<void(const std::string&)> set, const std::string& assetType);
+    // Window contents on UI Toolkit (SettingsUITK.cpp, DiagnosticsUITK.cpp, ...).
+    void BuildPreferencesUI(UITKForm& f);
+    void BuildProjectSettingsUI(UITKForm& f);
+    void BuildLightingUI(UITKForm& f);
+    void BuildNavigationUI(UITKForm& f);
+    void BuildPhysicsDebuggerUI(UITKForm& f);
+    void BuildProfilerUI(UITKForm& f);
+    void BuildFrameDebuggerUI(UITKForm& f);
+    void BuildBackgroundTasksUI(UITKForm& f);
+    ObjectField* SceneObjectField(UITKForm& f, const std::string& label, std::function<ObjectId()> get, std::function<void(ObjectId)> set);
     std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;
     void DrawUITKHierarchy();
     void DrawUITKProject();

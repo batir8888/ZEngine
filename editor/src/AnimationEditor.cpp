@@ -167,11 +167,15 @@ bool EditorApp::AnimationAutomation(const std::string& c) {
         return true;
     }
     if (auto p = arg("window:")) {
-        if (*p == "Profiler") showProfiler_ = true;
-        else if (*p == "Animation") showAnimation_ = true;
-        else if (*p == "Animator") showAnimator_ = true;
-        else if (*p == "Settings") showSettings_ = true;
-        else if (*p == "Lighting") showLighting_ = true;
+        const std::pair<const char*, bool*> windows[] = {
+            {"Profiler", &showProfiler_}, {"Animation", &showAnimation_}, {"Animator", &showAnimator_}, {"Settings", &showSettings_},
+            {"Project Settings", &showSettings_}, {"Lighting", &showLighting_}, {"Preferences", &showPrefs_}, {"Build Settings", &showBuild_},
+            {"Shortcuts", &showShortcuts_}, {"Physics Debugger", &showPhysicsDebugger_}, {"Frame Debugger", &showFrameDebugger_},
+            {"Memory Profiler", &showMemoryProfiler_}, {"Version Control", &showVcs_}, {"Package Manager", &showPackages_},
+            {"Navigation", &showNavigation_}, {"Timeline", &showTimeline_}, {"Tile Palette", &showTilePalette_}, {"Test Runner", &showTestRunner_},
+            {"References", &showReferences_}, {"Export Package", &showExportPackage_}, {"Import Package", &showImportPackage_},
+            {"Background Tasks", &showTasks_}, {"UI Builder", &showUIBuilder_}, {"Console", &showConsole_}, {"Game", &showGame_}, {"Scene", &showScene_}};
+        for (auto& [name, flag] : windows) if (*p == name) *flag = true;
         ImGui::SetWindowFocus(p->c_str());
         return true;
     }

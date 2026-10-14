@@ -5,6 +5,7 @@
 // (script fields with custom editors, LOD / navmesh / terrain tools, static flags) run inside IMGUIContainers.
 #include "EditorApp.h"
 #include "UIToolkitHost.h"
+#include "UITKForm.h"
 #include "prism/Prefab.h"
 
 namespace prism::editor {
@@ -49,19 +50,6 @@ const char* kInspectorUss = R"USS(
 .prism-component__menu { min-height: 18px; padding: 0 6px; margin: 0; }
 .prism-component__body { padding: 3px 2px 6px 14px; }
 .prism-field--overridden > .unity-base-field__label { color: #73B3FF; -unity-font-style: bold; }
-.prism-object-field__input {
-    flex-direction: row; align-items: center; background-color: var(--input); border-width: 1px; border-color: var(--input-border);
-    border-radius: 3px; padding: 0 0 0 5px; min-height: 18px;
-}
-.prism-object-field__input:hover { border-color: var(--input-hover); }
-.prism-object-field--drop .prism-object-field__input { border-color: var(--focus); background-color: #2A3A55; }
-.prism-object-field__value { flex-grow: 1; flex-shrink: 1; padding: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.prism-object-field__value--none { color: #8A8A94; }
-.prism-object-field__picker { width: 20px; height: 18px; flex-shrink: 0; border-left-width: 1px; border-color: var(--input-border); }
-.prism-object-field__picker:hover { background-color: var(--button-hover); }
-.prism-search-popup { background-color: var(--menu); border-width: 1px; border-color: var(--border); border-radius: 3px; padding: 4px; }
-.prism-search-popup .unity-text-field { margin: 0 0 4px 0; }
-.prism-search-popup .unity-list-view { height: 220px; }
 .prism-add-component { margin: 10px 15% 4px 15%; min-height: 26px; }
 )USS";
 
@@ -109,139 +97,6 @@ struct FnSource : BindingSource {
     bool Set(const std::string& p, const Json& v) override { return set && set(p, v); }
 };
 
-// Object reference field: shows the referenced asset / object, opens a searchable picker, accepts drag & drop.
-class ObjectField : public BaseField {
-public:
-    const char* TypeName() const override { return "ObjectField"; }
-    ObjectField() {
-        AddClass("prism-object-field");
-        inputElement->AddClass("prism-object-field__input");
-        valueLabel = static_cast<Label*>(inputElement->HierarchyAdd(std::make_unique<Label>()));
-        valueLabel->AddClass("prism-object-field__value");
-        picker = inputElement->HierarchyAdd(std::make_unique<VisualElement>());
-        picker->AddClass("prism-object-field__picker");
-        picker->tooltip = "Select";
-        picker->generateVisualContent = [](Painter& p, const Rect& r) {
-            float c = std::min(r.w, r.h) * 0.22f, rad[4] = {c, c, c, c};
-            p.FillRect({r.w * 0.5f - c, r.h * 0.5f - c, c * 2, c * 2}, {0.75f, 0.75f, 0.8f, 1}, rad);
-        };
-        Refresh();
-    }
-    std::function<std::vector<std::pair<std::string, Json>>()> choices;   // (label, value)
-    std::function<std::string(const Json&)> describe;
-    std::function<Json(const Json&)> acceptDrop;   // payload -> value, null when the payload does not fit
-    std::function<void(const Json&)> ping;
-    Json GetValueJson() const override { return value_; }
-    void SetValueJson(const Json& v, bool notify) override {
-        if (v == value_) return;
-        Json prev = value_;
-        value_ = v;
-        Refresh();
-        if (notify) SendChange(prev, v);
-    }
-    void Refresh() {
-        std::string d = describe ? describe(value_) : value_.dump();
-        bool none = d.empty();
-        valueLabel->SetText(none ? "None" : d);
-        valueLabel->EnableClass("prism-object-field__value--none", none);
-    }
-    Label* valueLabel = nullptr;
-    VisualElement* picker = nullptr;
-
-protected:
-    void HandleEvent(Event& e) override;
-
-private:
-    Json value_;
-};
-
-// Searchable list popup in the panel overlay.
-void ShowSearchPopup(Panel& panel, Vec2 pos, float width, std::vector<std::pair<std::string, Json>> items, std::function<void(const Json&)> pick) {
-    auto layer = std::make_unique<VisualElement>();
-    layer->AddClass("unity-menu-layer");
-    layer->SetInlineStyle("position: absolute; left: 0; top: 0; right: 0; bottom: 0");
-    Panel* pp = &panel;
-    layer->RegisterCallback(EventType::PointerDown, [pp](Event& e) { if (e.target == e.currentTarget) { CloseMenus(*pp); e.StopPropagation(); } });
-    auto box = std::make_unique<VisualElement>();
-    box->AddClass("prism-search-popup");
-    Vec2 sz = panel.Size();
-    float w = std::max(width, 220.0f), h = 262;
-    float x = std::min(pos.x, std::max(0.0f, sz.x - w)), y = pos.y + h > sz.y ? std::max(0.0f, pos.y - h - 22) : pos.y;
-    char b[160];
-    std::snprintf(b, sizeof(b), "position: absolute; left: %gpx; top: %gpx; width: %gpx", x, y, w);
-    box->SetInlineStyle(b);
-    auto* filter = static_cast<TextField*>(box->HierarchyAdd(std::make_unique<TextField>()));
-    filter->input->placeholder = "Search";
-    auto* list = static_cast<ListView*>(box->HierarchyAdd(std::make_unique<ListView>()));
-    auto shown = std::make_shared<std::vector<int>>();
-    auto all = std::make_shared<std::vector<std::pair<std::string, Json>>>(std::move(items));
-    auto refilter = [shown, all, list, filter] {
-        shown->clear();
-        std::string f = filter->Value();
-        std::transform(f.begin(), f.end(), f.begin(), ::tolower);
-        for (int i = 0; i < (int)all->size(); ++i) {
-            std::string l = (*all)[(size_t)i].first;
-            std::transform(l.begin(), l.end(), l.begin(), ::tolower);
-            if (f.empty() || l.find(f) != std::string::npos) shown->push_back(i);
-        }
-        list->SetItemCount((int)shown->size());
-        list->SetSelection(shown->empty() ? std::vector<int>{} : std::vector<int>{0}, false);
-    };
-    list->bindItem = [shown, all](VisualElement* e, int i) { static_cast<Label*>(e)->SetText((*all)[(size_t)(*shown)[(size_t)i]].first); };
-    auto choose = [pp, shown, all, pick](const std::vector<int>& sel) {
-        if (sel.empty()) return;
-        Json v = (*all)[(size_t)(*shown)[(size_t)sel[0]]].second;
-        CloseMenus(*pp);
-        if (pick) pick(v);
-    };
-    list->onItemsChosen = choose;
-    list->RegisterCallback(EventType::Click, [list, choose](Event&) { choose(list->SelectedIndices()); });
-    filter->RegisterCallback(EventType::Change, [refilter](Event& e) { e.StopPropagation(); refilter(); });
-    filter->RegisterCallback(EventType::KeyDown, [list, choose, pp](Event& e) {
-        if (e.key == Key::Enter) { choose(list->SelectedIndices()); e.PreventDefault(); e.StopPropagation(); }
-        if (e.key == Key::Escape) { CloseMenus(*pp); e.PreventDefault(); e.StopPropagation(); }
-        if (e.key == Key::Down || e.key == Key::Up) {
-            int n = list->itemCount, cur = list->SelectedIndex();
-            if (n > 0) {
-                int next = std::clamp(cur + (e.key == Key::Down ? 1 : -1), 0, n - 1);
-                list->SetSelection({next}, false);
-                list->ScrollToItem(next);
-            }
-            e.PreventDefault();
-            e.StopPropagation();
-        }
-    }, true);
-    layer->HierarchyAdd(std::move(box));
-    panel.Overlay()->HierarchyAdd(std::move(layer));
-    refilter();
-    filter->input->Focus();
-}
-
-void ObjectField::HandleEvent(Event& e) {
-    if (e.currentTarget != this) return;
-    if (e.type == EventType::PointerDown && e.button == 0 && (e.target == picker || picker->IsAncestorOf(e.target)) && GetPanel()) {
-        Rect wb = inputElement->WorldBound();
-        std::vector<std::pair<std::string, Json>> items{{"None", Json()}};
-        if (choices) for (auto& c : choices()) items.push_back(c);
-        ShowSearchPopup(*GetPanel(), {wb.x, wb.Bottom() + 1}, wb.w, std::move(items), [this](const Json& v) { SetValueJson(v, true); });
-        e.StopPropagation();
-    } else if (e.type == EventType::PointerDown && e.button == 0 && (e.target == inputElement || inputElement->IsAncestorOf(e.target))) {
-        if (ping) ping(value_);
-        e.StopPropagation();
-    } else if (e.type == EventType::DragUpdated) {
-        bool ok = acceptDrop && !acceptDrop(e.newValue).is_null();
-        EnableClass("prism-object-field--drop", ok);
-        if (GetPanel()) {
-            // Clear the highlight shortly after the drag leaves.
-            Schedule([this] { RemoveClass("prism-object-field--drop"); }, 120);
-        }
-    } else if (e.type == EventType::DragPerform) {
-        RemoveClass("prism-object-field--drop");
-        Json v = acceptDrop ? acceptDrop(e.newValue) : Json();
-        if (!v.is_null()) SetValueJson(v, true);
-        e.StopPropagation();
-    }
-}
 
 void Arrow(Painter& p, const Rect& r, bool open, Color c) {
     float cx = r.w * 0.5f, cy = r.h * 0.5f, s = std::min(r.w, r.h) * 0.28f;

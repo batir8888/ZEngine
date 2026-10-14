@@ -728,6 +728,7 @@ void EditorApp::DrawPhysicsDebug() {
 void EditorApp::DrawPhysicsDebugger() {
     ImGui::SetNextWindowSize(ImVec2(300, 260), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Physics Debugger", &showPhysicsDebugger_)) { ImGui::End(); return; }
+    if (ToolkitWindow("Physics Debugger", [this](UITKForm& f) { BuildPhysicsDebuggerUI(f); })) { ImGui::End(); return; }
     ImGui::Checkbox("Show colliders", &physDebug_.colliders);
     ImGui::Checkbox("Show contacts", &physDebug_.contacts);
     ImGui::Checkbox("Selected objects only", &physDebug_.selectedOnly);
