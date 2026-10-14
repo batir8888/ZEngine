@@ -42,7 +42,7 @@ const char* kInspectorUss = R"USS(
 .prism-prefab-bar__title { flex-grow: 1; color: #8CC2FF; padding: 0 4px 0 2px; }
 .prism-prefab-bar .unity-button { min-height: 18px; padding: 0 8px; }
 .prism-component { border-top-width: 1px; border-color: #1A1A1A; flex-shrink: 0; }
-.prism-component__header { flex-direction: row; align-items: center; height: 24px; padding: 0 4px 0 2px; background-color: #3E3E3E; border-bottom-width: 1px; border-color: #303030; }
+.prism-component__header { flex-direction: row; align-items: center; height: 22px; padding: 0 4px 0 2px; background-color: #3E3E3E; border-bottom-width: 1px; border-color: #303030; }
 .prism-component__header:hover { background-color: #474747; }
 .prism-component__arrow { width: 16px; height: 16px; color: #A8A8A8; flex-shrink: 0; }
 .prism-component__enabled { margin: 0 2px 0 0; min-height: 16px; }

@@ -26,7 +26,7 @@ const char* kDebuggerUss = R"USS(
 .dbg-row__label { padding: 0; white-space: nowrap; }
 .dbg-details { flex-grow: 1; }
 .dbg-details__content { padding: 4px 6px; }
-.dbg-title { -unity-font-style: bold; font-size: 15px; padding: 2px 0 4px 0; }
+.dbg-title { -unity-font-style: bold; font-size: 13px; padding: 2px 0 4px 0; }
 .dbg-line { padding: 0 0 0 2px; white-space: nowrap; }
 .dbg-dim { color: #8A8A8A; }
 .dbg-rule { margin: 2px 0 6px 0; padding: 3px 5px; background-color: #3E3E3E; border-radius: 3px; }

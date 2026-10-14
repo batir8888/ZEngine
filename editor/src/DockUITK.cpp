@@ -13,7 +13,7 @@ namespace prism::editor {
 using namespace uitk;
 
 namespace {
-const float kTabBarH = 24.0f, kSplitter = 3.0f;
+const float kTabBarH = 22.0f, kSplitter = 3.0f;
 const float kTitleH = 24.0f, kBorder = 4.0f, kMinW = 160.0f, kMinH = 90.0f;   // floating frames
 const gui::Col32 kWindowBg = gui::Rgba(56, 56, 56);   // #383838, Unity's window background
 
@@ -21,7 +21,7 @@ const char* kDockUss = R"USS(
 .dock-root { background-color: #191919; }
 .dock-bar { position: absolute; flex-direction: row; align-items: flex-end; background-color: #282828; overflow: hidden; }
 .dock-tab {
-    flex-direction: row; align-items: center; height: 23px; padding: 0 3px 0 10px; margin: 0 1px 0 0; flex-shrink: 1;
+    flex-direction: row; align-items: center; height: 21px; padding: 0 3px 0 10px; margin: 0 1px 0 0; flex-shrink: 1;
     background-color: #353535; border-radius: 2px 2px 0 0; min-width: 50px; max-width: 180px;
 }
 .dock-tab:hover { background-color: #303030; }

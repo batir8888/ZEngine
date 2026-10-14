@@ -18,6 +18,9 @@ namespace prism::editor {
 
 namespace {
 
+// Row height of the property list and the dope sheet rows next to it (they line up).
+constexpr float kAnimRowH = 20.0f;
+
 std::string KeyFor(ObjectId go, const std::string& comp, const std::string& prop) {
     return std::to_string(go) + '|' + comp + '|' + prop;
 }
@@ -454,7 +457,7 @@ void EditorApp::DrawAnimationWindow() {
     sheet->Draw(renderer_, "##timeline", Vec2(0, 0), [&](UITKCanvas& dl) {
         Vec2 p0 = dl.Origin();
         Vec2 avail = dl.Size();
-        const float rulerH = 24.0f, rowH = 22.0f;
+        const float rulerH = 22.0f, rowH = kAnimRowH;
         Vec2 p1(p0.x + avail.x, p0.y + avail.y);
         const bool hovered = dl.hovered;
         Vec2 mouse = dl.mouse;
@@ -718,7 +721,7 @@ void EditorApp::DrawAnimatorWindow() {
     }
 
     // ---- header (a UI Toolkit strip)
-    ToolkitWindow("Animator Toolbar", [this](UITKForm& f) { BuildAnimatorToolbarUI(f); }, nullptr, 30);
+    ToolkitWindow("Animator Toolbar", [this](UITKForm& f) { BuildAnimatorToolbarUI(f); }, nullptr, 24);
     if (!a.ctl) {
         gui::End();
         return;
@@ -969,7 +972,7 @@ namespace {
 const char* kAnimUss = R"USS(
 .an { flex-direction: column; flex-grow: 1; background-color: #3C3C3C; padding: 0 4px; }
 .an-row { flex-direction: row; align-items: center; height: 30px; flex-shrink: 0; }
-.an-row .unity-button { min-height: 20px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
+.an-row .unity-button { min-height: 18px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
 .an-row .unity-toggle { margin: 0 6px 0 2px; flex-shrink: 0; flex-grow: 0; }
 .an-row .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .an-row > .unity-base-field { flex-grow: 0; flex-shrink: 0; margin: 0 3px; }
@@ -1230,7 +1233,7 @@ void EditorApp::BuildAnimationPropertiesUI(UITKForm& f) {
         name->tooltip = target ? std::string() : "Object '" + b.path + "' was not found under the root";
         static_cast<Label*>(row->ChildAt(1))->SetText(std::format("{:.2f}", b.curve.Evaluate(a.time)));
     });
-    list->fixedItemHeight = 22;
+    list->fixedItemHeight = kAnimRowH;
     f.OnSync([this, list] {
         int s = Anim().selBinding;
         if (list->SelectedIndex() != s) list->SetSelection(s >= 0 && s < list->itemCount ? std::vector<int>{s} : std::vector<int>{}, false);

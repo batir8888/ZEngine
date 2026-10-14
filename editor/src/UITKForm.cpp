@@ -20,7 +20,7 @@ const char* kFormUss = R"USS(
 .ed-window .unity-toggle--no-label .unity-toggle__input { flex-grow: 0; }
 .ed-section { margin: 1px 0 3px 0; }
 .ed-section > .unity-foldout__toggle {
-    background-color: #3E3E3E; margin: 0; padding: 0 2px; min-height: 22px; border-top-width: 1px; border-bottom-width: 1px; border-color: #1A1A1A;
+    background-color: #3E3E3E; margin: 0; padding: 0 2px; min-height: 20px; border-top-width: 1px; border-bottom-width: 1px; border-color: #1A1A1A;
 }
 .ed-section > .unity-foldout__toggle:hover { background-color: #474747; }
 .ed-section > .unity-foldout__content { margin-left: 8px; padding: 3px 0 2px 0; }
@@ -31,16 +31,16 @@ const char* kFormUss = R"USS(
 .ed-row > .unity-button { margin: 1px 2px; }
 .ed-toolbar {
     flex-direction: row; align-items: center; padding: 1px 3px; border-bottom-width: 1px; border-color: #232323;
-    flex-shrink: 0; background-color: #3C3C3C; flex-wrap: wrap; min-height: 22px;
+    flex-shrink: 0; background-color: #3C3C3C; flex-wrap: wrap; min-height: 21px;
 }
-.ed-toolbar .unity-button { min-height: 20px; margin: 1px 2px; padding: 0 8px; }
+.ed-toolbar .unity-button { min-height: 18px; margin: 1px 2px; padding: 0 8px; }
 .ed-toolbar .unity-base-field { margin: 1px 3px; }
 .ed-toolbar .unity-base-field__label { width: auto; min-width: 0; max-width: none; }
 .ed-toolbar .unity-toggle__input { flex-grow: 0; }
 .ed-tool-toggle { margin: 1px 2px; }
 .ed-tool-toggle .unity-toggle__checkmark { width: 0; height: 0; border-width: 0; margin: 0; }
 .ed-tool-toggle .unity-toggle__input {
-    background-color: var(--button); border-radius: 3px; padding: 0 8px; min-height: 20px; border-width: 1px; border-color: #1E1E22;
+    background-color: var(--button); border-radius: 3px; padding: 0 8px; min-height: 18px; border-width: 1px; border-color: #232323;
 }
 .ed-tool-toggle .unity-toggle__input:hover { background-color: var(--button-hover); }
 .ed-tool-toggle:checked .unity-toggle__input { background-color: var(--button-pressed); }
@@ -50,7 +50,7 @@ const char* kFormUss = R"USS(
 .ed-block { flex-shrink: 0; }
 .ed-note { color: #8A8A8A; white-space: normal; padding: 2px 4px; }
 .ed-header { -unity-font-style: bold; padding: 4px 4px 2px 4px; }
-.ed-info { flex-direction: row; align-items: center; margin: 1px 3px; min-height: 20px; flex-shrink: 0; }
+.ed-info { flex-direction: row; align-items: center; margin: 1px 3px; min-height: 18px; flex-shrink: 0; }
 .ed-info__label { width: 42%; min-width: 110px; max-width: 280px; padding: 0 4px 0 2px; color: #B8B8B8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ed-info__value { flex-grow: 1; flex-shrink: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ed-split { flex-direction: row; flex-grow: 1; }
@@ -62,7 +62,7 @@ const char* kFormUss = R"USS(
 .ed-cell--grow { flex-grow: 1; flex-shrink: 1; }
 .ed-cell--right { -unity-text-align: middle-right; }
 .ed-cell--dim { color: #8A8A8A; }
-.ed-table-header { flex-direction: row; align-items: center; background-color: #3E3E3E; border-bottom-width: 1px; border-color: #232323; min-height: 22px; flex-shrink: 0; padding: 0 14px 0 4px; margin: 0; }
+.ed-table-header { flex-direction: row; align-items: center; background-color: #3E3E3E; border-bottom-width: 1px; border-color: #232323; min-height: 20px; flex-shrink: 0; padding: 0 14px 0 4px; margin: 0; }
 .ed-toolbar .unity-dropdown-field { min-width: 160px; }
 .ed-table-header .ed-cell { -unity-font-style: bold; color: #C8C8C8; }
 .ed-ok { color: #7BD88F; }
@@ -72,10 +72,10 @@ const char* kFormUss = R"USS(
 .ed-footer { flex-direction: row; align-items: center; padding: 4px; border-top-width: 1px; border-color: #232323; flex-shrink: 0; }
 .ed-matrix-head, .ed-matrix-row { flex-direction: row; align-items: center; flex-shrink: 0; }
 .ed-matrix-name { width: 120px; flex-shrink: 0; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ed-matrix-col { width: 58px; flex-shrink: 0; font-size: 12px; color: #A8A8A8; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -unity-text-align: middle-center; }
+.ed-matrix-col { width: 58px; flex-shrink: 0; font-size: 10.5px; color: #A8A8A8; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -unity-text-align: middle-center; }
 .ed-window .ed-matrix-cell { width: 58px; flex-grow: 0; margin: 0; justify-content: center; }
 .ed-matrix-cell .unity-toggle__input { flex-grow: 0; }
-.ed-footer .unity-button { min-height: 22px; padding: 0 12px; }
+.ed-footer .unity-button { min-height: 20px; padding: 0 12px; }
 .prism-object-field__input {
     flex-direction: row; align-items: center; background-color: var(--input); border-width: 1px; border-color: var(--input-border);
     border-radius: 3px; padding: 0 0 0 5px; min-height: 18px;
@@ -547,6 +547,7 @@ ListView* UITKForm::List(std::function<int()> count, std::function<std::unique_p
                          std::function<void(VisualElement*, int)> bindRow, const std::string& cls) {
     auto* list = Add<ListView>();
     AddClasses(list, cls);
+    list->fixedItemHeight = 20;   // editor list rows (Unity's density)
     list->makeItem = std::move(makeRow);
     list->bindItem = [bindRow](VisualElement* row, int i) {
         row->userJson["i"] = i;

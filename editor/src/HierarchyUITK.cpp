@@ -23,7 +23,7 @@ const char* kHierarchyUss = R"USS(
 .hier-row--prefab .hier-name { color: #7BAEFA; }
 .hier-row--inactive.hier-row--prefab .hier-name { color: #5C7C9C; }
 .hier-row--drop { background-color: rgba(76, 139, 245, 0.35); border-radius: 3px; }
-.hier-toggle { width: 20px; height: 18px; flex-shrink: 0; opacity: 0; }
+.hier-toggle { width: 18px; height: 16px; flex-shrink: 0; opacity: 0; }
 .hier-toggle--visible { opacity: 1; }
 .hier-rename { position: absolute; }
 )USS";
@@ -99,6 +99,7 @@ void EditorApp::DrawUITKHierarchy() {
         auto* tree = root->AddNew<TreeView>();
         tree->name = "tree";
         tree->AddClass("hier-tree");
+        tree->SetItemHeight(18);
         tree->SetSelectionType(ListView::Multiple);
         tree->children = [this](uint64_t parent) {
             std::vector<uint64_t> out;

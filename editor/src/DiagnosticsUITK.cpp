@@ -13,7 +13,7 @@ using namespace uitk;
 namespace {
 const char* kDiagnosticsUss = R"USS(
 .prof-graph { height: 96px; margin: 4px; background-color: #282828; border-width: 1px; border-color: #232323; border-radius: 3px; flex-shrink: 0; }
-.prof-graph__title { position: absolute; left: 6px; top: 2px; color: #A8A8A8; font-size: 13px; }
+.prof-graph__title { position: absolute; left: 6px; top: 2px; color: #A8A8A8; font-size: 11.5px; }
 .prof-bar { width: 140px; height: 10px; margin: 0 6px; flex-shrink: 0; background-color: #2A2A2A; border-radius: 3px; }
 .fd-split { flex-direction: row; flex-grow: 1; }
 .fd-events { width: 45%; flex-shrink: 0; border-right-width: 1px; border-color: #232323; }

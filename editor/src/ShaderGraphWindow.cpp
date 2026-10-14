@@ -217,7 +217,7 @@ void EditorApp::DrawShaderGraphWindow() {
     gui::IO& io = gui::GetIO();
 
     // ---- toolbar: a UI Toolkit strip
-    ToolkitWindow("Shader Graph Toolbar", [this](UITKForm& f) { BuildShaderGraphToolbarUI(f); }, nullptr, 30);
+    ToolkitWindow("Shader Graph Toolbar", [this](UITKForm& f) { BuildShaderGraphToolbarUI(f); }, nullptr, 24);
     if (focused && io.KeyCtrl && gui::IsKeyPressed(gui::Letter('S'), false)) SaveShaderGraph();
     if (focused && io.KeyCtrl && gui::IsKeyPressed(gui::Letter('Z'), false) && !io.WantTextInput) graph_.wantUndo = true;
     if (focused && io.KeyCtrl && gui::IsKeyPressed(gui::Letter('Y'), false) && !io.WantTextInput) graph_.wantRedo = true;
@@ -566,7 +566,7 @@ void EditorApp::DrawShaderGraphWindow() {
 namespace {
 const char* kGraphUss = R"USS(
 .sg-bar { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #3C3C3C; }
-.sg-bar .unity-button { min-height: 20px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
+.sg-bar .unity-button { min-height: 18px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
 .sg-bar .unity-toggle { margin: 0 6px 0 4px; flex-grow: 0; flex-shrink: 0; }
 .sg-bar .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .sg-path { color: #B8B8B8; padding: 0 8px 0 2px; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

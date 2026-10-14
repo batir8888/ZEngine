@@ -34,7 +34,7 @@ const char* kProjectUss = R"USS(
 .proj-tile--selected:hover { background-color: #33699A; }
 .proj-tile--drop { background-color: rgba(76, 139, 245, 0.45); }
 .proj-icon { margin: 6px 6px 0 6px; flex-grow: 1; }
-.proj-label { -unity-text-align: upper-center; padding: 2px 2px 3px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+.proj-label { -unity-text-align: upper-center; padding: 2px 2px 3px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11.5px; }
 .proj-empty { color: #7F7F7F; padding: 12px; }
 .proj-rename { position: absolute; }
 )USS";
@@ -108,6 +108,7 @@ void EditorApp::DrawUITKProject() {
         auto* folders = main->AddNew<TreeView>();
         folders->name = "folders";
         folders->AddClass("proj-folders");
+        folders->SetItemHeight(18);
         folders->children = [](uint64_t parent) {
             std::vector<uint64_t> out;
             auto& adb = AssetDatabase::Get();

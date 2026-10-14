@@ -12,9 +12,9 @@ using namespace uitk;
 namespace {
 const char* kViewsUss = R"USS(
 .vt { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 3px; background-color: #3C3C3C; border-bottom-width: 1px; border-color: #232323; }
-.vt-row { flex-direction: row; align-items: center; height: 23px; flex-shrink: 0; }
+.vt-row { flex-direction: row; align-items: center; height: 21px; flex-shrink: 0; }
 .vt .unity-button {
-    min-height: 0; height: 19px; margin: 0 1px; padding: 0 6px; flex-shrink: 0; border-width: 0; border-radius: 2px;
+    min-height: 0; height: 18px; margin: 0 1px; padding: 0 6px; flex-shrink: 0; border-width: 0; border-radius: 2px;
     background-color: rgba(0, 0, 0, 0); color: #C4C4C4;
 }
 .vt .unity-button:hover { background-color: #464646; }
@@ -31,7 +31,7 @@ const char* kViewsUss = R"USS(
 .vt .unity-toggle { margin: 0 6px 0 2px; flex-shrink: 0; }
 .vt .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .vt .unity-dropdown-field { margin: 0 2px 0 0; flex-shrink: 0; }
-.vt .unity-base-popup-field__input { background-color: rgba(0, 0, 0, 0); border-width: 0; min-height: 19px; }
+.vt .unity-base-popup-field__input { background-color: rgba(0, 0, 0, 0); border-width: 0; min-height: 18px; }
 .vt .unity-base-popup-field__input:hover { background-color: #464646; }
 .vt .unity-base-field > .unity-base-field__label { width: auto; min-width: 0; max-width: none; padding-right: 4px; }
 .vt-num { flex-shrink: 0; flex-grow: 0; }
