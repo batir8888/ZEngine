@@ -467,6 +467,30 @@ public class StatsWindow : EditorWindow
 (объекты сцены, можно перетащить строку Hierarchy), foldout, HelpBox, прокрутка, горизонтальные/вертикальные группы,
 `EditorGUI.indentLevel`, `BeginChangeCheck`/`EndChangeCheck`, `DisabledScope`.
 
+Окно можно построить и на UI Toolkit, как в Unity: `CreateGUI()` вызывается один раз перед первым `OnGUI`, элементы
+добавляются в `rootVisualElement` (API `PrismEngine.UIElements`, см. раздел UI Toolkit). Если у окна есть и `OnGUI`, его
+IMGUI-содержимое рисуется над элементами (в `IMGUIContainer` первой строкой корня).
+
+```csharp
+using PrismEngine.UIElements;
+
+public class ToolkitWindow : EditorWindow
+{
+    int clicks;
+    [MenuItem("Tools/Toolkit Window")] static void Open() => GetWindow<ToolkitWindow>("Toolkit");
+
+    public void CreateGUI()
+    {
+        var count = new Label("Clicks: 0");
+        rootVisualElement.Add(count);
+        rootVisualElement.Add(new Button(() => count.text = "Clicks: " + ++clicks) { text = "Click me" });
+        var toggle = new Toggle("Enabled") { value = true };
+        toggle.RegisterValueChangedCallback(e => Debug.Log(e.newValue));
+        rootVisualElement.Add(toggle);
+    }
+}
+```
+
 ### Инспекторы, `SerializedObject`, рисовальщики
 
 ```csharp

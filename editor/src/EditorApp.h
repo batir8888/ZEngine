@@ -346,6 +346,12 @@ private:
         float rect[4] = {};
     };
     std::vector<ScriptWindow> scriptWindows_;
+    // UI Toolkit panels of script windows (EditorWindow.rootVisualElement), by window id; the first child of the root
+    // is an IMGUIContainer running the window's OnGUI.
+    std::map<int, std::unique_ptr<UIToolkitHost>> scriptWindowPanels_;
+    int scriptWindowPanelsGen_ = -1;
+    uitk::VisualElement* ScriptWindowRoot(int id);
+    Json scriptWindowCmd_;            // the windowGUI call run by the panel's IMGUIContainer this frame
     void UpdateScriptWindows();
     bool HasManagedInspector(const std::string& scriptType);
     void ApplyScriptChanges(const Json& changes);

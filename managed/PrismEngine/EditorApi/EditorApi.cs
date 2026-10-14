@@ -102,6 +102,24 @@ namespace PrismEditor
         public static T? GetWindowIfOpen<T>() where T : EditorWindow => (T?)EditorHost.Windows.FirstOrDefault(x => x is T);
         public static bool HasOpenInstances<T>() where T : EditorWindow => EditorHost.Windows.Any(x => x is T);
 
+        // UI Toolkit content of the window (like Unity): CreateGUI() is called once before the first OnGUI; build the
+        // window there by adding elements to rootVisualElement. OnGUI, if any, still runs (in an IMGUIContainer at the
+        // top of the root).
+        internal bool guiCreated;
+        PrismEngine.UIElements.VisualElement? m_root;
+        public PrismEngine.UIElements.VisualElement rootVisualElement
+        {
+            get
+            {
+                if (m_root == null)
+                {
+                    uint h = (uint)Native.ServiceValue("editor.window.root", windowId.ToString(CultureInfo.InvariantCulture), "");
+                    m_root = PrismEngine.UIElements.UITK.Wrap(h) ?? throw new InvalidOperationException("The window has no UI Toolkit panel");
+                }
+                return m_root;
+            }
+        }
+
         public void Show() { if (!EditorHost.Windows.Contains(this)) EditorHost.Attach(this); }
         public void ShowUtility() => Show();
         public void ShowPopup() => Show();
@@ -564,6 +582,11 @@ namespace PrismEditor
             {
                 w.hasFocus = focused;
                 Message(w, focused ? "OnFocus" : "OnLostFocus");
+            }
+            if (!w.guiCreated)
+            {
+                w.guiCreated = true;
+                Message(w, "CreateGUI");
             }
             EditorGUI.ResetState();
             Message(w, "OnGUI");

@@ -816,6 +816,11 @@ int EditorApp::EditorService(const std::string& s, const std::string& a1, const 
     bool editing = e.State() == PlayState::Edit;
 
     if (s == "editor.selection.active") { out = selected_ ? std::to_string(selected_) : ""; return 1; }
+    if (s == "editor.window.root") {   // EditorWindow.rootVisualElement
+        uitk::VisualElement* root = ScriptWindowRoot(std::atoi(a1.c_str()));
+        r = root ? (float)root->Handle() : 0.0f;
+        return 1;
+    }
     if (s == "editor.selection.all") {
         for (GameObject* go : SelectedObjects()) out += (out.empty() ? "" : ",") + std::to_string(go->id);
         return 1;
@@ -1127,6 +1132,9 @@ void EditorApp::UpdateScriptWindows() {
             }
             scriptWindows_.push_back(sw);
         }
+    // Panels of closed windows go away with them.
+    for (auto it = scriptWindowPanels_.begin(); it != scriptWindowPanels_.end();)
+        it = std::any_of(scriptWindows_.begin(), scriptWindows_.end(), [&](auto& w) { return w.id == it->first; }) ? std::next(it) : scriptWindowPanels_.erase(it);
     if (!imguiReady_) return;
 
     for (auto& w : scriptWindows_) {
@@ -1141,14 +1149,24 @@ void EditorApp::UpdateScriptWindows() {
         }
         if (w.focus) ImGui::SetNextWindowFocus();
         bool open = true;
-        if (ImGui::Begin(name.c_str(), &open)) {
+        auto panel = scriptWindowPanels_.find(w.id);
+        if (panel != scriptWindowPanels_.end()) ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        bool visible = ImGui::Begin(name.c_str(), &open);
+        if (panel != scriptWindowPanels_.end()) ImGui::PopStyleVar();
+        if (visible) {
             ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
             Json cmd = Json::object({{"cmd", "windowGUI"}, {"id", w.id},
                                      {"rect", Json::array({pos.x, pos.y, size.x, size.y})},
                                      {"focused", ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)}});
-            BeginGuiPass();
-            e.Scripts().Call(cmd);
-            EndGuiPass();
+            if (panel != scriptWindowPanels_.end()) {
+                // UI Toolkit window: OnGUI runs inside the IMGUIContainer at the top of the root.
+                scriptWindowCmd_ = cmd;
+                panel->second->Draw(name.c_str());
+            } else {
+                BeginGuiPass();
+                e.Scripts().Call(cmd);
+                EndGuiPass();
+            }
         }
         ImGui::End();
         if (!open) e.Scripts().Call(Json::object({{"cmd", "windowClose"}, {"id", w.id}}));
@@ -1165,6 +1183,35 @@ void EditorApp::UpdateScriptWindows() {
         }
         ImGui::End();
     }
+}
+
+uitk::VisualElement* EditorApp::ScriptWindowRoot(int id) {
+    Engine& e = Engine::Get();
+    // Code reloads recreate the windows (and their managed callbacks): drop the old panels.
+    if (scriptWindowPanelsGen_ != e.Scripts().CodeGeneration()) {
+        scriptWindowPanels_.clear();
+        scriptWindowPanelsGen_ = e.Scripts().CodeGeneration();
+    }
+    auto& host = scriptWindowPanels_[id];
+    if (!host) {
+        std::string title = "Script Window";
+        for (auto& w : scriptWindows_) if (w.id == id) title = w.title;
+        host = std::make_unique<UIToolkitHost>(renderer_, title);
+        host->Root()->AddClass("ed-window");
+        auto* gui = host->Root()->AddNew<uitk::IMGUIContainer>([this] {
+            if (scriptWindowCmd_.is_null()) return;
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
+            ImGui::Indent(8);
+            BeginGuiPass();
+            Engine::Get().Scripts().Call(scriptWindowCmd_);
+            EndGuiPass();
+            ImGui::Unindent(8);
+            ImGui::PopStyleVar();
+            scriptWindowCmd_ = Json();
+        });
+        gui->name = "imgui";
+    }
+    return host->Root();
 }
 
 void EditorApp::DrawScriptWindowMenu() {
