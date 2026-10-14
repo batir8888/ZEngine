@@ -1193,6 +1193,12 @@ void EditorApp::PingObject(ObjectId id) {
 void EditorApp::DrawInspector() {
     if (!DockBegin("Inspector", &showInspector_)) { gui::End(); return; }
     if (GameObject* go = SelectedObject()) {
+        ToolkitWindow("Inspector Search", [this](UITKForm& f) {
+            f.Root()->SetInlineStyle("padding: 2px 4px 1px 4px");
+            uitk::TextField* search = f.TextIn("", inspectorFilter_, {}, false);
+            search->input->placeholder = "Search properties";
+            search->tooltip = "Show the components and fields whose names contain this text";
+        }, nullptr, 24);
         DrawUITKInspector(*go);
     } else if (!selectedAsset_.empty()) {
         // Asset inspectors build UI Toolkit elements (ImTk) in a scrolling panel.

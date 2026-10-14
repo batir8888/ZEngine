@@ -55,6 +55,7 @@ const char* kInspectorUss = R"USS(
 .prism-component__menu:hover { background-color: #555555; }
 .prism-component__body { padding: 3px 2px 6px 14px; }
 .prism-field--overridden > .unity-base-field__label { color: #73B3FF; -unity-font-style: bold; }
+.insp-hidden { display: none; }
 .prism-add-component { margin: 12px 20% 4px 20%; min-height: 24px; }
 )USS";
 
@@ -476,6 +477,69 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
     add->AddClass("prism-add-component");
 }
 
+namespace {
+std::string Lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
+}
+
+// A row the search shows or hides as a whole (a field with its sub-fields, an immediate-mode line, an info row).
+bool IsFilterRow(VisualElement* e) {
+    return e->HasClass("unity-base-field") || e->HasClass("imtk-line") || e->HasClass("ed-info") || e->HasClass("prism-object-field") ||
+           e->HasClass("unity-help-box") || e->HasClass("unity-button");
+}
+
+// Whether any label in the subtree contains the (lower-case) text.
+bool SubtreeMatches(VisualElement* e, const std::string& f) {
+    bool hit = false;
+    e->Visit([&](VisualElement* v) {
+        if (hit) return;
+        if (auto* l = dynamic_cast<Label*>(v); l && Lower(l->Text()).find(f) != std::string::npos) hit = true;
+    });
+    return hit;
+}
+
+// Shows the matching rows under `e` (all of them when `all`); returns how many are shown.
+int FilterRows(VisualElement* e, const std::string& f, bool all) {
+    int shown = 0;
+    std::vector<VisualElement*> rows;
+    e->Visit([&](VisualElement* v) {
+        if (v == e || !IsFilterRow(v)) return;
+        for (VisualElement* p = v->Parent(); p && p != e; p = p->Parent())
+            if (IsFilterRow(p)) return;   // nested in another row
+        rows.push_back(v);
+    });
+    for (VisualElement* r : rows) {
+        bool on = all || SubtreeMatches(r, f);
+        if (r->HasClass("insp-hidden") == on) r->EnableClass("insp-hidden", !on);
+        shown += on;
+    }
+    return shown;
+}
+}  // namespace
+
+void EditorApp::ApplyInspectorFilter() {
+    inspectorFilterApplied_ = inspectorFilter_;
+    VisualElement* root = uitkInspector_ ? uitkInspector_->Root() : nullptr;
+    if (!root || inspectorFilter_.empty()) return;   // the rebuild cleared every mark
+    std::string f = Lower(inspectorFilter_);
+    root->Visit([&](VisualElement* box) {
+        if (!box->HasClass("prism-component")) return;
+        VisualElement* title = nullptr;
+        VisualElement* body = nullptr;
+        box->Visit([&](VisualElement* v) {
+            if (!title && v->HasClass("prism-component__title")) title = v;
+            if (!body && v->HasClass("prism-component__body")) body = v;
+        });
+        if (!body) return;
+        bool titleHit = title && SubtreeMatches(title, f);
+        int shown = FilterRows(body, f, titleHit);
+        bool on = titleHit || shown > 0;
+        if (box->HasClass("insp-hidden") == on) box->EnableClass("insp-hidden", !on);
+        if (on && body->Style().displayNone) body->SetStyle("display", "");   // a search opens folded components
+    });
+}
+
 void EditorApp::DrawUITKInspector(GameObject& go) {
     if (!uitkInspector_) {
         uitkInspector_ = std::make_unique<UIToolkitHost>(renderer_, "Inspector");
@@ -483,6 +547,8 @@ void EditorApp::DrawUITKInspector(GameObject& go) {
         uitkInspector_->Panel().AddThemeSheet(StyleSheet::Parse(kInspectorUss, "builtin:inspector.uss"));
     }
     std::string sig = InspectorSignature(go);
+    // Clearing or starting a search rebuilds the panel: components get their fold state back (a search opens them).
+    if (inspectorFilter_.empty() != inspectorFilterApplied_.empty()) uitkInspectorSig_.clear();
     if (sig != uitkInspectorSig_) {
         uitkInspectorSig_ = sig;
         BuildUITKInspector(go);
@@ -494,6 +560,7 @@ void EditorApp::DrawUITKInspector(GameObject& go) {
         if (e->userJson.is_object() && e->userJson.contains("override"))
             e->EnableClass("prism-field--overridden", inspectorOverrides_.contains(e->userJson["override"].get<std::string>()));
     });
+    ApplyInspectorFilter();
     uitkInspector_->Draw("inspector");
     // Menus that stay immediate-mode popups.
     if (uitkAddComponent_) {

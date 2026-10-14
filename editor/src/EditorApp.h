@@ -1012,6 +1012,9 @@ private:
     std::unique_ptr<UIToolkitHost> toastHost_;
     std::string toastSig_;
     void DrawToasts();
+    // Inspector property search (like Unreal's Details search): hides components and fields that do not match.
+    std::string inspectorFilter_, inspectorFilterApplied_;
+    void ApplyInspectorFilter();
     // Content Drawer (Unreal): the Project browser sliding up over the bottom of the dock area (Ctrl+Space, or the
     // status bar's button); it closes on Escape or a click outside. The docked Project window waits meanwhile.
     bool drawerOpen_ = false;
