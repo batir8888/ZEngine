@@ -1549,9 +1549,20 @@ void EditorApp::RenderViews() {
         vp.cameraPos = cam_.position;
         vp.clearColor = {0.18f, 0.2f, 0.24f, 1};
         vp.drawMode = (DrawMode)drawMode_;
-        vp.useSkybox = drawMode_ != (int)DrawMode::Overdraw;
+        vp.useSkybox = sceneFx_.skybox && drawMode_ != (int)DrawMode::Overdraw;
         if (drawMode_ == (int)DrawMode::Overdraw) vp.clearColor = {0, 0, 0, 1};
         vp.hidden = sceneHidden_.empty() ? nullptr : &sceneHidden_;
+        // Toolbar switches: scene lights or a light from behind the camera, fog, particles, post-processing.
+        vp.sceneLighting = sceneFx_.lighting;
+        vp.defaultLightDir = Normalize(cam_.Forward() + Vec3(0, -0.6f, 0) + cam_.Right() * 0.3f);
+        vp.fog = sceneFx_.fog;
+        vp.particles = sceneFx_.particles;
+        if (sceneFx_.post && drawMode_ == (int)DrawMode::Shaded) {
+            Camera* mainCam = nullptr;
+            for (Camera* c : scene.FindAll<Camera>())
+                if (c->enabled && c->gameObject->ActiveInHierarchy() && (!mainCam || c->depth < mainCam->depth)) mainCam = c;
+            vp.post = ResolvePostSettings(scene, mainCam ? mainCam->gameObject : nullptr, vp.cameraPos);
+        }
         renderer_.RenderScene(scene, vp, *sceneRT_);
     }
 }

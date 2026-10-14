@@ -1190,6 +1190,7 @@ void EditorApp::DrawGizmoMenu() {
 void EditorApp::LoadGizmoSettings() {
     gizmoCats_ = {};
     snap_ = {};
+    sceneFx_ = {};
     std::string text;
     if (!ReadTextFile(projectRoot_ / "Library" / "GizmoSettings.json", text)) return;
     Json j = Json::parse(text, nullptr, false);
@@ -1209,6 +1210,14 @@ void EditorApp::LoadGizmoSettings() {
     }
     if (j.contains("hiddenScripts") && j["hiddenScripts"].is_array())
         for (auto& s : j["hiddenScripts"]) if (s.is_string()) gizmoCats_.hiddenScripts.insert(s.get<std::string>());
+    if (j.contains("sceneFx") && j["sceneFx"].is_object()) {
+        const Json& s = j["sceneFx"];
+        sceneFx_.lighting = s.value("lighting", true);
+        sceneFx_.skybox = s.value("skybox", true);
+        sceneFx_.fog = s.value("fog", true);
+        sceneFx_.post = s.value("post", false);
+        sceneFx_.particles = s.value("particles", true);
+    }
 }
 
 void EditorApp::SaveGizmoSettings() {
@@ -1218,7 +1227,9 @@ void EditorApp::SaveGizmoSettings() {
     Json j = Json::object({{"cameras", gizmoCats_.cameras}, {"lights", gizmoCats_.lights}, {"colliders", gizmoCats_.colliders},
                            {"audio", gizmoCats_.audio}, {"scripts", gizmoCats_.scripts}, {"hiddenScripts", hidden},
                            {"snap", Json::object({{"move", snap_.move}, {"rotate", snap_.rotate}, {"scale", snap_.scale},
-                                                  {"grid", snap_.grid}, {"gridSize", snap_.gridSize}})}});
+                                                  {"grid", snap_.grid}, {"gridSize", snap_.gridSize}})},
+                           {"sceneFx", Json::object({{"lighting", sceneFx_.lighting}, {"skybox", sceneFx_.skybox}, {"fog", sceneFx_.fog},
+                                                     {"post", sceneFx_.post}, {"particles", sceneFx_.particles}})}});
     WriteTextFile(projectRoot_ / "Library" / "GizmoSettings.json", j.dump(2));
 }
 

@@ -253,6 +253,33 @@ void EditorApp::BuildSceneToolbarUI(UITKForm& f) {
             cam_.ortho = cam_.ortho3D;
         }
     })->tooltip = "2D view";
+    // Scene lighting, audio and effects (like Unity's View Options).
+    auto icon = [](icons::Id id) {
+        return [id](Painter& p, const Rect& r, Color c) { icons::Draw(p, {r.w * 0.5f - 7, r.h * 0.5f - 7, 14, 14}, id, c); };
+    };
+    auto saveFx = [this] { SaveGizmoSettings(); };
+    Tog(f, "", sceneFx_.lighting, saveFx, icon(icons::Id::LightPoint))->tooltip = "Scene lighting (off: a default light from the camera)";
+    Tog(f, "", [this] { return !muteAudio_; }, [this](bool on) { muteAudio_ = !on; SaveGameViewSettings(); }, icon(icons::Id::Audio))->tooltip =
+        "Audio (also the Game view's Mute Audio)";
+    auto allFx = [this] { return sceneFx_.skybox && sceneFx_.fog && sceneFx_.particles; };
+    Tog(f, "", allFx, [this, saveFx](bool on) {
+        sceneFx_.skybox = sceneFx_.fog = sceneFx_.particles = on;
+        saveFx();
+    }, icon(icons::Id::Particles))->tooltip = "Effects: skybox, fog, particles, post-processing";
+    Button* fx = GlyphBtn(f, [](Painter& p, const Rect& r, Color c) {
+        float cx = r.w * 0.5f, cy = r.h * 0.5f + 1;
+        p.Triangles({{cx - 3.5f, cy - 2}, {cx + 3.5f, cy - 2}, {cx, cy + 2}}, {0, 1, 2}, c);
+    }, nullptr, "vt-split");
+    fx->tooltip = "Effects";
+    fx->clicked = [this, fx, below, saveFx] {
+        OpenMenu([this, saveFx] {
+            auto item = [&](const char* label, bool& v) { if (menu::MenuItem(label, nullptr, v)) { v = !v; saveFx(); } };
+            item("Skybox", sceneFx_.skybox);
+            item("Fog", sceneFx_.fog);
+            item("Particles", sceneFx_.particles);
+            item("Post Processing", sceneFx_.post);
+        }, below(fx));
+    };
     Sep(f);
     Button* camera = GlyphBtn(f, CameraGlyph, nullptr);
     camera->tooltip = "Scene camera settings";

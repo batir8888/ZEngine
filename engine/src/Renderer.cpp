@@ -1875,6 +1875,17 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         e.spotHalf = std::clamp(l->spotAngle * 0.5f, 0.5f, 85.0f) * kDeg2Rad;
         lights.push_back(e);
     }
+    if (!vp.sceneLighting) {   // Scene view with lighting off: a default light that follows the camera
+        lights.clear();
+        L e{};
+        e.type = 0;
+        e.dir = Normalize(vp.defaultLightDir);
+        e.color = {1, 1, 1, 1};
+        e.range = 0;
+        e.cosHalf = 0;
+        e.shadows = false;
+        lights.push_back(e);
+    }
     std::stable_sort(lights.begin(), lights.end(), [](const L& a, const L& b) {
         bool da = a.type == 0, db_ = b.type == 0;
         if (da != db_) return da;                      // directional first
@@ -2036,7 +2047,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     f.shadowParams[0] = 1.0f / kLocalShadowSize;
     for (int s = 0; s < sliceCount; ++s) CopyMat(f.localShadowVP[s], localVP[s]);
     CopyColor(f.fogColor, scene.settings.fogColor);
-    f.fogParams[0] = (float)scene.settings.fogMode;
+    f.fogParams[0] = vp.fog ? (float)scene.settings.fogMode : 0.0f;
     f.fogParams[1] = scene.settings.fogDensity;
     f.fogParams[2] = scene.settings.fogStart;
     f.fogParams[3] = scene.settings.fogEnd;
@@ -2486,7 +2497,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->PSSetSamplers(2, 1, &ps);
         std::vector<PVert> verts;
         for (ParticleSystem* sys : scene.FindAll<ParticleSystem>()) {
-            if (!sys->enabled || !sys->gameObject->ActiveInHierarchy() || sys->particles.empty() || IsHidden(sys->gameObject)) continue;
+            if (!vp.particles || !sys->enabled || !sys->gameObject->ActiveInHierarchy() || sys->particles.empty() || IsHidden(sys->gameObject)) continue;
             verts.clear();
             const Mat4& world = sys->gameObject->transform->LocalToWorld();
             for (const auto& p : sys->particles) {
