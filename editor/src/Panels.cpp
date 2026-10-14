@@ -311,11 +311,11 @@ bool LayerMaskField(const char* id, int& mask) {
 
 // "Scripting" submenu: built-in and project script templates; the new file is selected and renamed in place.
 void EditorApp::DrawScriptTemplateMenu() {
-    if (!ImGui::BeginMenu("Scripting")) return;
+    if (!menu::BeginMenu("Scripting")) return;
     bool customSeen = false;
     for (const ScriptTemplate& t : ScriptTemplates(projectRoot_)) {
-        if (t.custom && !customSeen) { ImGui::Separator(); customSeen = true; }
-        if (!ImGui::MenuItem(t.menu.c_str())) continue;
+        if (t.custom && !customSeen) { menu::Separator(); customSeen = true; }
+        if (!menu::MenuItem(t.menu.c_str())) continue;
         std::string name = t.defaultName;
         if (t.extension == ".asmdef" && t.menu == "Assembly Definition") {
             // Named after the folder; scripts below it compile into their own assembly.
@@ -329,10 +329,10 @@ void EditorApp::DrawScriptTemplateMenu() {
         focusRename_ = true;
     }
     if (customSeen == false) {
-        ImGui::Separator();
-        ImGui::TextDisabled("Own templates: Assets/ScriptTemplates/<order>-<Menu>-<Name>.cs.txt");
+        menu::Separator();
+        menu::Caption("Own templates: Assets/ScriptTemplates/<order>-<Menu>-<Name>.cs.txt");
     }
-    ImGui::EndMenu();
+    menu::EndMenu();
 }
 
 // ------------------------------- hierarchy -----------------------------------

@@ -50,6 +50,50 @@ const char* CodeName(DWORD code) {
     }
 }
 
+// The crashing thread's stack, with function names and source lines when the .pdb files are next to the binaries.
+std::string StackTrace(EXCEPTION_POINTERS* info) {
+    if (!info || !info->ContextRecord) return std::string();
+    HANDLE proc = GetCurrentProcess(), thread = GetCurrentThread();
+    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+    SymInitialize(proc, nullptr, TRUE);
+    CONTEXT ctx = *info->ContextRecord;
+    STACKFRAME64 frame{};
+    frame.AddrPC.Offset = ctx.Rip;
+    frame.AddrPC.Mode = AddrModeFlat;
+    frame.AddrFrame.Offset = ctx.Rbp;
+    frame.AddrFrame.Mode = AddrModeFlat;
+    frame.AddrStack.Offset = ctx.Rsp;
+    frame.AddrStack.Mode = AddrModeFlat;
+    std::string out;
+    alignas(SYMBOL_INFO) char symBuf[sizeof(SYMBOL_INFO) + 512];
+    for (int i = 0; i < 48; ++i) {
+        if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, proc, thread, &frame, &ctx, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) break;
+        DWORD64 pc = frame.AddrPC.Offset;
+        if (!pc) break;
+        uintptr_t off = 0;
+        std::string mod = ModuleOf((void*)pc, off);
+        auto* sym = reinterpret_cast<SYMBOL_INFO*>(symBuf);
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = 511;
+        DWORD64 disp = 0;
+        char line[1024];
+        if (SymFromAddr(proc, pc, &disp, sym)) {
+            IMAGEHLP_LINE64 li{};
+            li.SizeOfStruct = sizeof(li);
+            DWORD ld = 0;
+            if (SymGetLineFromAddr64(proc, pc, &ld, &li))
+                std::snprintf(line, sizeof(line), "  %s!%s (%s:%lu)\n", mod.c_str(), sym->Name, li.FileName, li.LineNumber);
+            else
+                std::snprintf(line, sizeof(line), "  %s!%s+0x%llX\n", mod.c_str(), sym->Name, (unsigned long long)disp);
+        } else {
+            std::snprintf(line, sizeof(line), "  %s+0x%llX\n", mod.c_str(), (unsigned long long)off);
+        }
+        out += line;
+    }
+    SymCleanup(proc);
+    return out;
+}
+
 CrashReport Write(const std::string& reason, EXCEPTION_POINTERS* info) {
     CrashReport r;
     std::error_code ec;
@@ -78,6 +122,8 @@ CrashReport Write(const std::string& reason, EXCEPTION_POINTERS* info) {
                       CodeName(info->ExceptionRecord->ExceptionCode), mod.c_str(), (unsigned long long)off);
         text += buf;
     }
+    std::string stack = StackTrace(info);
+    if (!stack.empty()) text += "Stack:\n" + stack;
     PROCESS_MEMORY_COUNTERS pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
         text += "Working set: " + std::to_string(pmc.WorkingSetSize / (1024 * 1024)) + " MB\n";

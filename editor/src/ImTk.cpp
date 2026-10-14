@@ -46,7 +46,7 @@ const char* kUss = R"USS(
 .unity-base-field.sg-nolabel > .unity-base-field__label { display: none; }
 .imtk-line { flex-direction: row; align-items: center; flex-shrink: 0; min-height: 20px; flex-wrap: nowrap; }
 .imtk-line > .unity-base-field { flex-grow: 1; flex-shrink: 1; min-width: 40px; }
-.imtk-line > .unity-base-field.imtk-inline > .unity-base-field__label { width: auto; min-width: 0; padding-right: 4px; }
+.unity-base-field.imtk-inline > .unity-base-field__label { width: auto; min-width: 0; padding-right: 4px; }
 .imtk-line > .unity-button { flex-shrink: 0; margin: 1px 2px; }
 .imtk-line > .sg-label { white-space: nowrap; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
 .imtk-wrap { white-space: normal; flex-shrink: 1; flex-grow: 1; }
@@ -203,7 +203,17 @@ VisualElement* Take(int op, const std::string& key, const std::function<std::uni
     t.sameLine = false;
     VisualElement* e = Slot(parent, *next, op, key, make, made);
     if (made) {
-        if (t.nextWidth >= 0) {
+        auto* field = dynamic_cast<BaseField*>(e);
+        bool labelled = field && field->labelElement && !field->HasClass("sg-nolabel") && !field->labelElement->Text().empty();
+        if (t.nextWidth >= 0 && labelled) {
+            // ImGui's item width is the input's: the label keeps its own width.
+            char b[32];
+            std::snprintf(b, sizeof(b), "%gpx", t.nextWidth);
+            field->inputElement->SetStyle("width", b);
+            field->inputElement->SetStyle("flex-grow", "0");
+            field->AddClass("imtk-inline");
+            e->SetStyle("flex-grow", "0");
+        } else if (t.nextWidth >= 0) {
             char b[32];
             std::snprintf(b, sizeof(b), "%gpx", t.nextWidth);
             e->SetStyle("width", b);
@@ -975,6 +985,14 @@ bool Checkbox(const char* label, bool* v) {
     }
     float in = *v ? 1.0f : 0.0f, out = in;
     int r = imtk::Call(OpToggle, Display(label), false, nullptr, &in, 1, &out);
+    if (r) *v = out != 0;
+    return r != 0;
+}
+
+bool CheckboxRight(const char* label, bool* v) {
+    if (!Active() || Recording()) return Checkbox(label, v);
+    float in = *v ? 1.0f : 0.0f, out = in;
+    int r = imtk::Call(OpToggle, Display(label), true, nullptr, &in, 1, &out);
     if (r) *v = out != 0;
     return r != 0;
 }

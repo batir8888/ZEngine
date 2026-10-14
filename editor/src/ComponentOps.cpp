@@ -124,7 +124,7 @@ void EditorApp::DrawStaticFlags(GameObject& go) {
     bool all = go.staticFlags == kStaticAll;
     bool some = go.staticFlags != 0 && !all;
     if (some) ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
-    if (ui::Checkbox("Static", &all)) {
+    if (ui::CheckboxRight("Static", &all)) {
         go.staticFlags = all ? kStaticAll : 0;
         MarkChanged("Static Flags");
     }

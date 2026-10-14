@@ -15,6 +15,9 @@ endif()
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 if(MSVC)
   add_compile_options(/W3 /utf-8 /permissive- /Zc:__cplusplus /MP)
+  # Release builds carry symbols (.pdb next to the binaries) so crash reports and dumps can be read.
+  add_compile_options($<$<CONFIG:Release>:/Zi>)
+  add_link_options($<$<CONFIG:Release>:/DEBUG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 endif()
 
 include(cmake/Dependencies.cmake)
