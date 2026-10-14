@@ -280,9 +280,19 @@ std::shared_ptr<ModelData> LoadGltf(const fs::path& file, const std::string& mod
                         m->normalScale = mj["normalTexture"].value("scale", 1.0f);
                     }
                 }
-                float rough = pbr.value("roughnessFactor", 1.0f);
-                m->specular = 0.1f + 0.3f * (1.0f - rough);
-                m->shininess = 8.0f + (1.0f - rough) * 100.0f;
+                m->metallic = std::clamp(pbr.value("metallicFactor", 1.0f), 0.0f, 1.0f);
+                m->roughness = std::clamp(pbr.value("roughnessFactor", 1.0f), 0.0f, 1.0f);
+                if (pbr.contains("metallicRoughnessTexture")) {
+                    int mi = pbr["metallicRoughnessTexture"].value("index", -1);
+                    if (mi >= 0 && mi < (int)model->textures.size() && model->textures[(size_t)mi]) m->metallicRoughnessMap = texRef(mi);
+                }
+            }
+            if (mj.contains("occlusionTexture")) {
+                int oi = mj["occlusionTexture"].value("index", -1);
+                if (oi >= 0 && oi < (int)model->textures.size() && model->textures[(size_t)oi]) {
+                    m->occlusionMap = texRef(oi);
+                    m->occlusionStrength = std::clamp(mj["occlusionTexture"].value("strength", 1.0f), 0.0f, 1.0f);
+                }
             }
             if (mj.contains("emissiveFactor") && mj["emissiveFactor"].size() >= 3)
                 m->emission = {mj["emissiveFactor"][0].get<float>(), mj["emissiveFactor"][1].get<float>(), mj["emissiveFactor"][2].get<float>(), 1};

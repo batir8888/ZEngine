@@ -780,10 +780,18 @@ void EditorApp::DrawAssetInspector() {
             }
             ui::BeginField("Emission");
             if (ui::ColorEdit3("##em", &m.emission.r, 0)) changed = true;
+            ui::BeginField("Metallic");
+            if (ui::SliderFloat("##metal", &m.metallic, 0.0f, 1.0f)) changed = true;
+            ui::BeginField("Roughness");
+            if (ui::SliderFloat("##rough", &m.roughness, 0.0f, 1.0f)) changed = true;
+            changed |= AssetPicker("Metallic/Roughness Map", m.metallicRoughnessMap, "Texture");
+            changed |= AssetPicker("Occlusion Map", m.occlusionMap, "Texture");
+            if (!m.occlusionMap.empty()) {
+                ui::BeginField("Occlusion Strength");
+                if (ui::SliderFloat("##occ", &m.occlusionStrength, 0.0f, 1.0f)) changed = true;
+            }
             ui::BeginField("Specular");
             if (ui::SliderFloat("##spec", &m.specular, 0, 2)) changed = true;
-            ui::BeginField("Shininess");
-            if (ui::SliderFloat("##shin", &m.shininess, 1, 256, "%.0f", 0)) changed = true;
             ui::BeginField("Tiling");
             if (ui::DragFloat2("##tile", &m.tiling.x, 0.05f)) changed = true;
             ui::BeginField("Double Sided");

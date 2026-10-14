@@ -48,6 +48,10 @@ cbuffer FrameCB : register(b0) {
     float4 skyParams;       // x: has sky texture, y: exposure
     float4 debugParams;     // x: draw mode (see DrawMode)
     float4 timeParams;      // t / 20, t, 2t, 3t (seconds)
+    float4 lightShadow[8];  // per light: x first slice of localShadowMap (< 0: no shadow), y strength,
+                            // z texel size per unit distance (normal offset), w faces (1 spot, 6 point)
+    float4 shadowParams;    // x: 1 / local shadow map size
+    row_major float4x4 localShadowVP[16];   // one view-projection per slice (point lights use six: +X -X +Y -Y +Z -Z)
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -63,6 +67,9 @@ Texture2D albedoTex : register(t0);
 Texture2D<float> shadowMap : register(t1);
 Texture2D normalTex : register(t2);
 Texture2D skyTex : register(t3);
+Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
+Texture2D occlusionTex : register(t17);               // R occlusion
+Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
 SamplerState samLinear : register(s0);
 SamplerComparisonState samShadow : register(s1);
 
@@ -110,33 +117,69 @@ float SampleShadow(float3 wpos, float3 N) {
     return sum / 9.0;
 }
 
-// Diffuse and Blinn-Phong specular light reaching a surface (all lights, shadow of the main light).
+// Cube face (+X -X +Y -Y +Z -Z) a direction falls on.
+int PrismCubeFace(float3 d) {
+    float3 a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) return d.x > 0 ? 0 : 1;
+    if (a.y >= a.z) return d.y > 0 ? 2 : 3;
+    return d.z > 0 ? 4 : 5;
+}
+
+// Shadow of a spot or point light k (1 = lit). L points from the surface to the light.
+float PrismLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
+    float4 ls = lightShadow[k];
+    if (ls.x < -0.5) return 1.0;
+    int slice = (int)(ls.x + 0.5) + (ls.w > 1.5 ? PrismCubeFace(wpos - lightPos[k].xyz) : 0);
+    float texel = dist * ls.z;
+    float ndl = saturate(dot(N, L));
+    float3 p = wpos + N * (texel * (1.0 + 2.0 * (1.0 - ndl))) + L * (texel * 0.5);
+    float4 c = mul(float4(p, 1.0), localShadowVP[slice]);
+    if (c.w <= 1e-4) return 1.0;
+    float3 ndc = c.xyz / c.w;
+    float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
+    if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ndc.z > 1.0) return 1.0;
+    float t = shadowParams.x;
+    float sum = 0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x)
+            sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(uv + float2(x, y) * t, slice), ndc.z - 0.00005);
+    return lerp(1.0, sum / 9.0, ls.y);
+}
+
+// Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
+float3 PrismLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
+    float type = lightColor[k].w;
+    float att = 1.0, s = 1.0;
+    bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
+    if (type < 0.5) {
+        L = normalize(lightPos[k].xyz);
+        if (k == 0 && params.y > 0.5 && receive) s = lerp(1.0, SampleShadow(wpos, N), lightShadow[0].y);   // y: strength
+    } else {
+        float3 d = lightPos[k].xyz - wpos;
+        float dist = length(d);
+        L = d / max(dist, 1e-4);
+        att = saturate(1.0 - dist / max(lightPos[k].w, 1e-3));
+        att *= att;
+        if (type > 1.5) {
+            float c = dot(-L, lightDir[k].xyz);
+            att *= smoothstep(lightDir[k].w, lightDir[k].w + 0.08, c);
+        }
+        if (att > 0.0 && receive) s = PrismLocalShadow(k, wpos, N, L, dist);
+    }
+    return lightColor[k].rgb * (att * s);
+}
+
+// Diffuse and Blinn-Phong specular light reaching a surface (all lights, with shadows). Kept for shaders written
+// against the old lighting; PrismLit and the Standard material use PrismPBR.
 void PrismLights(float3 N, float3 V, float3 wpos, float specular, float shininess, out float3 diffuse, out float3 spec) {
     diffuse = 0;
     spec = 0;
     int count = (int)params.x;
     for (int k = 0; k < count; ++k) {
-        float type = lightColor[k].w;
         float3 L;
-        float att = 1.0;
-        if (type < 0.5) {
-            L = normalize(lightPos[k].xyz);
-        } else {
-            float3 d = lightPos[k].xyz - wpos;
-            float dist = length(d);
-            L = d / max(dist, 1e-4);
-            att = saturate(1.0 - dist / max(lightPos[k].w, 1e-3));
-            att *= att;
-            if (type > 1.5) {
-                float c = dot(-L, lightDir[k].xyz);
-                att *= smoothstep(lightDir[k].w, lightDir[k].w + 0.08, c);
-            }
-        }
+        float3 lc = PrismLightRadiance(k, N, wpos, L);
         float ndl = saturate(dot(N, L));
-        float s = 1.0;
-        if (k == 0 && type < 0.5 && params.y > 0.5) s = SampleShadow(wpos, N);
         float3 H = normalize(L + V);
-        float3 lc = lightColor[k].rgb * att * s;
         diffuse += lc * ndl;
         if (ndl > 0) spec += lc * pow(saturate(dot(N, H)), max(shininess, 1.0)) * specular;
     }
@@ -147,12 +190,72 @@ float3 PrismAmbient(float3 N) {
     return ToLinear(ambient.rgb) * (0.6 + 0.4 * hemi);
 }
 
-// Lit color of a surface (albedo in linear space) with ambient, lights and shadows; fog is applied separately.
-float3 PrismLit(float3 albedo, float3 N, float3 wpos, float specular, float shininess) {
+// ---- physically based shading (metallic / roughness, GGX) -----------------------------------------------
+static const float PRISM_PI = 3.14159265;
+
+// What the sky looks like in direction dir, blurred with roughness (linear colour).
+float3 PrismEnvironment(float3 dir, float roughness) {
+    if (skyParams.x > 0.5) {
+        float u = atan2(dir.x, dir.z) / 6.2831853 + 0.5;
+        float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.1415927;
+        uint w, h, levels;
+        skyTex.GetDimensions(0, w, h, levels);
+        return skyTex.SampleLevel(samLinear, float2(u, v), roughness * (levels - 1)).rgb * skyParams.y;
+    }
+    float t = dir.y;
+    float3 c = t > 0 ? lerp(skyHorizon.rgb, skyTop.rgb, pow(saturate(t), 0.55))
+                     : lerp(skyHorizon.rgb, skyGround.rgb, pow(saturate(-t), 0.45));
+    float3 avg = (skyTop.rgb + skyHorizon.rgb + skyGround.rgb) * (1.0 / 3.0);
+    return ToLinear(lerp(c, avg, roughness * roughness));
+}
+
+// Split-sum environment BRDF (analytic fit): scale and bias applied to F0.
+float3 PrismEnvBRDF(float3 F0, float roughness, float NdV) {
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdV)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return F0 * ab.x + ab.y;
+}
+
+// Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
+// reflectance scale (0.25 = 4%) and a world-space normal.
+float3 PrismPBR(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N, float3 wpos) {
     float3 V = normalize(cameraPos.xyz - wpos);
-    float3 diffuse, spec;
-    PrismLights(N, V, wpos, specular, shininess, diffuse, spec);
-    return albedo * (PrismAmbient(N) + diffuse) + spec;
+    float NdV = max(dot(N, V), 1e-3);
+    roughness = clamp(roughness, 0.0, 1.0);
+    float lr = max(roughness, 0.08);   // punctual highlights of a perfect mirror would be a single pixel
+    float a = lr * lr, a2 = a * a;
+    float k = (lr + 1.0) * (lr + 1.0) * 0.125;
+    float3 F0 = lerp((0.16 * specularScale).xxx, albedo, metallic);
+    float3 diffuse = 0, spec = 0;
+    int count = (int)params.x;
+    for (int i = 0; i < count; ++i) {
+        float3 L;
+        float3 radiance = PrismLightRadiance(i, N, wpos, L);
+        float NdL = saturate(dot(N, L));
+        if (NdL <= 0.0) continue;
+        float3 H = normalize(L + V);
+        float NdH = saturate(dot(N, H)), VdH = saturate(dot(V, H));
+        float d = NdH * NdH * (a2 - 1.0) + 1.0;
+        float D = a2 / (PRISM_PI * d * d);
+        float vis = 0.25 / ((NdL * (1.0 - k) + k) * (NdV * (1.0 - k) + k));
+        float3 F = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
+        diffuse += radiance * NdL * (1.0 - F);
+        spec += radiance * NdL * F * (D * vis * PRISM_PI);   // PI: lights are specified as radiance, not irradiance
+    }
+    float3 R = reflect(-V, N);
+    float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
+    float3 ambientSpec = PrismEnvironment(R, roughness) * skyParams.z * PrismEnvBRDF(F0, roughness, NdV) * specOcc;
+    return albedo * (1.0 - metallic) * (PrismAmbient(N) * ao + diffuse) + spec + ambientSpec;
+}
+
+// Lit color of a surface (albedo in linear space) with ambient, lights and shadows; fog is applied separately.
+// specular scales the dielectric reflectance, shininess (Blinn-Phong exponent) is converted to roughness.
+float3 PrismLit(float3 albedo, float3 N, float3 wpos, float specular, float shininess) {
+    float roughness = sqrt(sqrt(2.0 / (max(shininess, 0.0) + 2.0)));
+    return PrismPBR(albedo, 0.0, roughness, 1.0, specular, N, wpos);
 }
 
 float3 PrismApplyFog(float3 color, float3 wpos) {
