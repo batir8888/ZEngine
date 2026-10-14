@@ -396,6 +396,7 @@ DropdownField* UITKForm::Choice(const std::string& label, std::function<std::vec
         int i = get();
         if (c != d->choices) { d->choices = std::move(c); d->SetIndex(-1, false); }
         if (i != d->Index()) d->SetIndex(i, false);
+        if (d->Index() < 0 && d->textElement->Text().empty()) d->textElement->SetText("(none)");
     });
     return d;
 }

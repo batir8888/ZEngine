@@ -518,6 +518,19 @@ private:
     void BuildAnimatorToolbarUI(UITKForm& f);
     void BuildAnimatorParamsUI(UITKForm& f);
     void BuildAnimatorDetailsUI(UITKForm& f);
+    void BuildTimelineEmptyUI(UITKForm& f);
+    void BuildTimelineToolbarUI(UITKForm& f);
+    void BuildTimelineInspectorUI(UITKForm& f);
+    bool timelineChanged_ = false, timelineEdited_ = false;   // set by the toolkit Timeline panels
+    void BuildTilePaletteHeaderUI(UITKForm& f);
+    void BuildTilePaletteStatusUI(UITKForm& f);
+    float TilePaletteHeaderHeight();
+    void BuildShaderGraphToolbarUI(UITKForm& f);
+    void BuildShaderGraphBlackboardUI(UITKForm& f);
+    void BuildShaderGraphInspectorUI(UITKForm& f);
+    void BuildShaderCodeUI(UITKForm& f);
+    void DrawShaderGraphPreviews();
+    bool graphValueEdit_ = false;     // a value edit in a toolkit Shader Graph panel (one undo step on mouse release)
     bool animAddProperty_ = false;    // the toolkit "Add Property" button asked for the property popup
     ObjectField* SceneObjectField(UITKForm& f, const std::string& label, std::function<ObjectId()> get, std::function<void(ObjectId)> set);
     std::unique_ptr<UIToolkitHost> uitkHierarchy_, uitkProject_;

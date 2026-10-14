@@ -2,6 +2,7 @@
 // the tile asset inspector and tilemap creation.
 #include "EditorApp.h"
 #include "EditorUtil.h"
+#include "UIToolkitHost.h"
 #include "imgui.h"
 #include "prism/Tilemap.h"
 
@@ -265,51 +266,61 @@ void EditorApp::DrawTilePaletteWindow() {
     auto& db = AssetDatabase::Get();
     Scene& scene = Engine::Get().GetScene();
 
-    // Tools.
-    for (int i = 0; i < 6; ++i) {
-        if (i) ImGui::SameLine(0, 3);
-        bool on = tiles_.tool == i;
-        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-        if (ImGui::Button(kToolNames[i])) tiles_.tool = i;
-        if (on) ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s (%s)", kToolNames[i], kToolKeys[i]);
-    }
-    ImGui::SameLine(0, 10);
-    if (ImGui::Button("Rot")) tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 1) & kTileRotMask));
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rotate the brush 90 degrees ([ / ])");
-    ImGui::SameLine(0, 3);
-    bool fx = tiles_.flags & kTileFlipX, fy = tiles_.flags & kTileFlipY;
-    if (ImGui::Checkbox("X", &fx)) tiles_.flags ^= kTileFlipX;
-    ImGui::SameLine(0, 3);
-    if (ImGui::Checkbox("Y", &fy)) tiles_.flags ^= kTileFlipY;
+    // Header: a UI Toolkit strip (below, the IMGUI version).
+    const bool uitk = uitkWindowsEnabled_;
+    if (uitk) {
+        ToolkitWindow("Tile Palette Header", [this](UITKForm& f) { BuildTilePaletteHeaderUI(f); }, nullptr, TilePaletteHeaderHeight());
+    } else {
+        // Tools.
+        for (int i = 0; i < 6; ++i) {
+            if (i) ImGui::SameLine(0, 3);
+            bool on = tiles_.tool == i;
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+            if (ImGui::Button(kToolNames[i])) tiles_.tool = i;
+            if (on) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s (%s)", kToolNames[i], kToolKeys[i]);
+        }
+        ImGui::SameLine(0, 10);
+        if (ImGui::Button("Rot")) tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 1) & kTileRotMask));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Rotate the brush 90 degrees ([ / ])");
+        ImGui::SameLine(0, 3);
+        bool fx = tiles_.flags & kTileFlipX, fy = tiles_.flags & kTileFlipY;
+        if (ImGui::Checkbox("X", &fx)) tiles_.flags ^= kTileFlipX;
+        ImGui::SameLine(0, 3);
+        if (ImGui::Checkbox("Y", &fy)) tiles_.flags ^= kTileFlipY;
 
-    // Active tilemap.
+        // Active tilemap.
+        Tilemap* target = TileTarget();
+        ImGui::SetNextItemWidth(-90);
+        std::string tname = target ? target->gameObject->name : std::string("(none)");
+        if (ImGui::BeginCombo("Tilemap", tname.c_str())) {
+            for (Tilemap* t : scene.FindAll<Tilemap>())
+                if (ImGui::Selectable((t->gameObject->name + "##" + std::to_string(t->id)).c_str(), target == t)) tiles_.target = t->id;
+            ImGui::EndCombo();
+        }
+        if (!target) ImGui::TextDisabled("Create one: GameObject > 2D Object > Tilemap");
+
+        // Palette.
+        std::string palPath = db.PathFromRef(tiles_.palette);
+        std::string pname = palPath.empty() ? std::string("(none)") : fs::path(palPath).stem().string();
+        ImGui::SetNextItemWidth(-90);
+        if (ImGui::BeginCombo("Palette", pname.c_str())) {
+            for (auto& r : db.All())
+                if (r.type == AssetType::TilePalette && ImGui::Selectable(fs::path(r.path).stem().string().c_str(), r.guid.ToString() == tiles_.palette))
+                    tiles_.palette = r.guid.ToString();
+            ImGui::Separator();
+            if (ImGui::Selectable("Create New Palette...")) tiles_.palette = db.RefFromPath(CreatePaletteAsset(currentFolder_, "New Palette"));
+            ImGui::EndCombo();
+        }
+    }
     Tilemap* target = TileTarget();
-    ImGui::SetNextItemWidth(-90);
-    std::string tname = target ? target->gameObject->name : std::string("(none)");
-    if (ImGui::BeginCombo("Tilemap", tname.c_str())) {
-        for (Tilemap* t : scene.FindAll<Tilemap>())
-            if (ImGui::Selectable((t->gameObject->name + "##" + std::to_string(t->id)).c_str(), target == t)) tiles_.target = t->id;
-        ImGui::EndCombo();
-    }
-    if (!target) ImGui::TextDisabled("Create one: GameObject > 2D Object > Tilemap");
-
-    // Palette.
-    std::string palPath = db.PathFromRef(tiles_.palette);
-    std::string pname = palPath.empty() ? std::string("(none)") : fs::path(palPath).stem().string();
-    ImGui::SetNextItemWidth(-90);
-    if (ImGui::BeginCombo("Palette", pname.c_str())) {
-        for (auto& r : db.All())
-            if (r.type == AssetType::TilePalette && ImGui::Selectable(fs::path(r.path).stem().string().c_str(), r.guid.ToString() == tiles_.palette))
-                tiles_.palette = r.guid.ToString();
-        ImGui::Separator();
-        if (ImGui::Selectable("Create New Palette...")) tiles_.palette = db.RefFromPath(CreatePaletteAsset(currentFolder_, "New Palette"));
-        ImGui::EndCombo();
-    }
+    (void)target;
     auto pal = TileLibrary::LoadPalette(tiles_.palette);
-    ImGui::SameLine();
-    ImGui::Checkbox("Edit", &tiles_.editPalette);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edit the palette: drop tiles or sprite sheets, right-click a tile to remove it");
+    if (!uitk) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Edit", &tiles_.editPalette);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edit the palette: drop tiles or sprite sheets, right-click a tile to remove it");
+    }
 
     // Palette canvas.
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -419,18 +430,22 @@ void EditorApp::DrawTilePaletteWindow() {
 
     // Status line: brush and hovered cell.
     ImGui::SetCursorScreenPos(ImVec2(c0.x, c1.y + 4));
-    if (!tiles_.brush.empty()) {
-        DrawTileSprite(tiles_.brush[0].tile, ImVec2(36, 36), -1);
-        ImGui::SameLine();
-        std::string bp = db.PathFromRef(tiles_.brush[0].tile);
-        ImGui::BeginGroup();
-        ImGui::Text("%s%s", bp.empty() ? "(runtime tile)" : fs::path(bp).stem().string().c_str(),
-                    tiles_.brush.size() > 1 ? (" +" + std::to_string(tiles_.brush.size() - 1)).c_str() : "");
-        ImGui::TextDisabled("rot %d%s%s   cell (%d, %d)", (tiles_.flags & kTileRotMask) * 90, (tiles_.flags & kTileFlipX) ? " flipX" : "",
-                            (tiles_.flags & kTileFlipY) ? " flipY" : "", tiles_.hoverX, tiles_.hoverY);
-        ImGui::EndGroup();
+    if (uitk) {
+        ToolkitWindow("Tile Palette Status", [this](UITKForm& f) { BuildTilePaletteStatusUI(f); }, nullptr, std::max(20.0f, ImGui::GetContentRegionAvail().y), csz.x);
     } else {
-        ImGui::TextDisabled("Pick a tile in the palette, then paint in the Scene view.");
+        if (!tiles_.brush.empty()) {
+            DrawTileSprite(tiles_.brush[0].tile, ImVec2(36, 36), -1);
+            ImGui::SameLine();
+            std::string bp = db.PathFromRef(tiles_.brush[0].tile);
+            ImGui::BeginGroup();
+            ImGui::Text("%s%s", bp.empty() ? "(runtime tile)" : fs::path(bp).stem().string().c_str(),
+                        tiles_.brush.size() > 1 ? (" +" + std::to_string(tiles_.brush.size() - 1)).c_str() : "");
+            ImGui::TextDisabled("rot %d%s%s   cell (%d, %d)", (tiles_.flags & kTileRotMask) * 90, (tiles_.flags & kTileFlipX) ? " flipX" : "",
+                                (tiles_.flags & kTileFlipY) ? " flipY" : "", tiles_.hoverX, tiles_.hoverY);
+            ImGui::EndGroup();
+        } else {
+            ImGui::TextDisabled("Pick a tile in the palette, then paint in the Scene view.");
+        }
     }
     ImGui::End();
 }
@@ -670,6 +685,133 @@ bool EditorApp::TileTestCommand(const std::string& c) {
         return true;
     }
     return false;
+}
+
+// ------------------------------------------------------------------ UI Toolkit header and status strips
+namespace {
+const char* kTilesUss = R"USS(
+.tp { flex-direction: column; flex-grow: 1; padding: 2px 4px; background-color: #26262A; }
+.tp-row { flex-direction: row; align-items: center; height: 28px; flex-shrink: 0; }
+.tp-row .unity-button { min-height: 20px; margin: 0 2px 0 0; padding: 0 8px; flex-shrink: 0; }
+.tp-tool--on { background-color: #47709F; }
+.tp-row .unity-toggle { margin: 0 6px 0 2px; flex-grow: 0; flex-shrink: 0; }
+.tp-row .unity-toggle .unity-toggle__input { flex-grow: 0; }
+.tp-row > .unity-base-field { flex-grow: 1; flex-shrink: 1; margin: 0 4px 0 0; }
+.tp-row .unity-base-field > .unity-base-field__label { width: 70px; min-width: 0; }
+.tp-dim { color: #8A8A94; padding: 0 2px; }
+.tp-status { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #26262A; }
+.tp-brush { width: 36px; height: 36px; margin-right: 8px; flex-shrink: 0; }
+.tp-status__text { flex-direction: column; flex-grow: 1; }
+.tp-status__text .unity-label { padding: 0; }
+)USS";
+
+void UseTilesStyles(UITKForm& f) {
+    static std::shared_ptr<uitk::StyleSheet> sheet = uitk::StyleSheet::Parse(kTilesUss, "builtin:tiles.uss");
+    f.Root()->AddStyleSheet(sheet);
+}
+}  // namespace
+
+float EditorApp::TilePaletteHeaderHeight() { return TileTarget() ? 92.0f : 112.0f; }
+
+void EditorApp::BuildTilePaletteHeaderUI(UITKForm& f) {
+    using namespace uitk;
+    UseTilesStyles(f);
+    auto& db = AssetDatabase::Get();
+    f.BeginBox("tp");
+    f.BeginRow("tp-row");
+    for (int i = 0; i < 6; ++i) {
+        Button* b = f.Btn(kToolNames[i], [this, i] { tiles_.tool = i; });
+        b->tooltip = std::string(kToolNames[i]) + " (" + kToolKeys[i] + ")";
+        f.OnSync([this, b, i] { b->EnableClass("tp-tool--on", tiles_.tool == i); });
+    }
+    f.Space(8);
+    f.Btn("Rot", [this] { tiles_.flags = (uint8_t)((tiles_.flags & ~kTileRotMask) | ((tiles_.flags + 1) & kTileRotMask)); })->tooltip =
+        "Rotate the brush 90 degrees ([ / ])";
+    f.Bool("", [this] { return (tiles_.flags & kTileFlipX) != 0; }, [this](bool) { tiles_.flags ^= kTileFlipX; })->SetText("X");
+    f.Bool("", [this] { return (tiles_.flags & kTileFlipY) != 0; }, [this](bool) { tiles_.flags ^= kTileFlipY; })->SetText("Y");
+    f.End();
+
+    f.BeginRow("tp-row");
+    auto maps = [] { return Engine::Get().GetScene().FindAll<Tilemap>(); };
+    f.Choice("Tilemap", [maps] {
+        std::vector<std::string> n;
+        for (Tilemap* t : maps()) n.push_back(t->gameObject->name);
+        return n;
+    }, [this, maps] {
+        auto m = maps();
+        Tilemap* t = TileTarget();
+        auto it = std::find(m.begin(), m.end(), t);
+        return it == m.end() ? -1 : (int)(it - m.begin());
+    }, [this, maps](int i) {
+        auto m = maps();
+        if (i >= 0 && i < (int)m.size()) tiles_.target = m[(size_t)i]->id;
+    });
+    f.End();
+    f.ShowIf(f.Text("Create one: GameObject > 2D Object > Tilemap", "tp-dim"), [this] { return !TileTarget(); });
+
+    f.BeginRow("tp-row");
+    auto palettes = [&db] {
+        std::vector<std::pair<std::string, std::string>> out;   // name, ref
+        for (auto& r : db.All())
+            if (r.type == AssetType::TilePalette) out.push_back({fs::path(r.path).stem().string(), r.guid.ToString()});
+        return out;
+    };
+    f.Choice("Palette", [palettes] {
+        std::vector<std::string> n;
+        for (auto& p : palettes()) n.push_back(p.first);
+        n.push_back("Create New Palette...");
+        return n;
+    }, [this, palettes] {
+        auto p = palettes();
+        for (size_t i = 0; i < p.size(); ++i) if (p[i].second == tiles_.palette) return (int)i;
+        return -1;
+    }, [this, palettes, &db](int i) {
+        auto p = palettes();
+        if (i >= 0 && i < (int)p.size()) tiles_.palette = p[(size_t)i].second;
+        else if (i == (int)p.size()) tiles_.palette = db.RefFromPath(CreatePaletteAsset(currentFolder_, "New Palette"));
+    });
+    Toggle* edit = f.BoolAt("", [this]() -> bool& { return tiles_.editPalette; });
+    edit->SetText("Edit");
+    edit->tooltip = "Edit the palette: drop tiles or sprite sheets, right-click a tile to remove it";
+    f.End();
+    f.End();
+}
+
+void EditorApp::BuildTilePaletteStatusUI(UITKForm& f) {
+    using namespace uitk;
+    UseTilesStyles(f);
+    auto& db = AssetDatabase::Get();
+    f.BeginBox("tp-status");
+    auto* brush = f.Add<VisualElement>();
+    brush->AddClass("tp-brush");
+    brush->generateVisualContent = [this, &db](Painter& p, const Rect& r) {
+        if (tiles_.brush.empty()) return;
+        auto t = TileLibrary::Load(tiles_.brush[0].tile);
+        if (!t) return;
+        int cols = std::max(t->columns, 1), rows = std::max(t->rows, 1);
+        int frame = std::clamp(t->frames.empty() ? 0 : t->frames[0], 0, cols * rows - 1);
+        Color tint{t->color.r, t->color.g, t->color.b, t->color.a};
+        auto tex = t->sprite.empty() ? nullptr : db.LoadTexture(t->sprite);
+        if (tex) p.Image({0, 0, r.w, r.h}, tex.get(), {(float)(frame % cols) / cols, (float)(frame / cols) / rows, 1.0f / cols, 1.0f / rows}, tint);
+        else p.FillRect({0, 0, r.w, r.h}, tint);
+    };
+    f.ShowIf(brush, [this] { return !tiles_.brush.empty(); });
+    f.OnSync([brush] { brush->MarkDirtyRepaint(); });
+    f.BeginBox("tp-status__text");
+    f.Dyn([this, &db] {
+        if (tiles_.brush.empty()) return std::string("Pick a tile in the palette, then paint in the Scene view.");
+        std::string bp = db.PathFromRef(tiles_.brush[0].tile);
+        return (bp.empty() ? std::string("(runtime tile)") : fs::path(bp).stem().string()) +
+               (tiles_.brush.size() > 1 ? " +" + std::to_string(tiles_.brush.size() - 1) : std::string());
+    });
+    f.ShowIf(f.Dyn([this] {
+        char b[128];
+        std::snprintf(b, sizeof(b), "rot %d%s%s   cell (%d, %d)", (tiles_.flags & kTileRotMask) * 90, (tiles_.flags & kTileFlipX) ? " flipX" : "",
+                      (tiles_.flags & kTileFlipY) ? " flipY" : "", tiles_.hoverX, tiles_.hoverY);
+        return std::string(b);
+    }, "tp-dim"), [this] { return !tiles_.brush.empty(); });
+    f.End();
+    f.End();
 }
 
 }  // namespace prism::editor

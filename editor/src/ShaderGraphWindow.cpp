@@ -2,6 +2,7 @@
 // properties, keywords), node inspector, main / node previews, undo, generated code. Opens .shadergraph and
 // .shadersubgraph assets.
 #include "EditorApp.h"
+#include "UIToolkitHost.h"
 #include "EditorUtil.h"
 #include "imgui.h"
 #include "prism/ShaderGraph.h"
@@ -175,7 +176,8 @@ void EditorApp::RenderGraphPreview(bool node, std::shared_ptr<RenderTarget>& rt,
 void EditorApp::DrawShaderGraphWindow() {
     ImGui::SetNextWindowSize(ImVec2(1200, 720), ImGuiCond_FirstUseEver);
     std::string title = "Shader Graph###ShaderGraph";
-    if (!ImGui::Begin(title.c_str(), &graph_.open, ImGuiWindowFlags_MenuBar | (graph_.dirty ? ImGuiWindowFlags_UnsavedDocument : 0))) {
+    const bool uitk = uitkWindowsEnabled_;
+    if (!ImGui::Begin(title.c_str(), &graph_.open, (uitk ? 0 : ImGuiWindowFlags_MenuBar) | (graph_.dirty ? ImGuiWindowFlags_UnsavedDocument : 0))) {
         ImGui::End();
         return;
     }
@@ -184,8 +186,9 @@ void EditorApp::DrawShaderGraphWindow() {
     bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     ImGuiIO& io = ImGui::GetIO();
 
-    // ---- menu bar ----
-    if (ImGui::BeginMenuBar()) {
+    // ---- toolbar: a UI Toolkit strip (the IMGUI version is a menu bar)
+    if (uitk) ToolkitWindow("Shader Graph Toolbar", [this](UITKForm& f) { BuildShaderGraphToolbarUI(f); }, nullptr, 30);
+    if (!uitk && ImGui::BeginMenuBar()) {
         ImGui::TextUnformatted(graph_.path.c_str());
         ImGui::SameLine();
         if (ImGui::SmallButton("Save")) SaveShaderGraph();
@@ -221,110 +224,116 @@ void EditorApp::DrawShaderGraphWindow() {
     bool changed = false;   // a value edit this frame (committed to undo when the mouse is released)
 
     // ---- blackboard ----
-    ImGui::BeginChild("##blackboard", ImVec2(250, 0), ImGuiChildFlags_Borders);
-    if (!g.subgraph) {
-        ImGui::SeparatorText("Graph");
-        int target = g.target == "Unlit" ? 1 : 0;
-        const char* targets[] = {"Lit", "Unlit"};
-        ImGui::SetNextItemWidth(120);
-        if (ImGui::Combo("Target", &target, targets, 2)) { g.target = targets[target]; GraphCommit(); }
-        const char* culls[] = {"Off", "Front", "Back"};
-        ImGui::SetNextItemWidth(120);
-        if (ImGui::Combo("Cull", &g.cull, culls, 3)) GraphCommit();
-        if (ImGui::Checkbox("Transparent", &g.transparent)) GraphCommit();
-        if (ImGui::Checkbox("Alpha Clip", &g.alphaClip)) GraphCommit();
-        ImGui::TextDisabled("Pipeline: built-in forward");
-    }
-    ImGui::SeparatorText(g.subgraph ? "Inputs" : "Properties");
-    int removeProp = -1;
-    static const char* kTypes[] = {"Float", "Range", "Int", "Color", "Vector", "Texture"};
-    for (size_t i = 0; i < g.properties.size(); ++i) {
-        SGProperty& p = g.properties[i];
-        ImGui::PushID((int)i);
-        bool openProp = ImGui::TreeNodeEx("##p", ImGuiTreeNodeFlags_SpanAvailWidth, "%s  (%s)", p.name.c_str(), kTypes[p.type]);
-        if (ImGui::BeginDragDropSource()) {   // drag onto the canvas to create a Property node
-            ImGui::SetDragDropPayload("SG_PROPERTY", p.name.c_str(), p.name.size() + 1);
-            ImGui::Text("%s", p.name.c_str());
-            ImGui::EndDragDropSource();
+    if (uitk) {
+        ImVec2 at = ImGui::GetCursorScreenPos();
+        ToolkitWindow("Shader Graph Blackboard", [this](UITKForm& f) { BuildShaderGraphBlackboardUI(f); }, nullptr, ImGui::GetContentRegionAvail().y, 250);
+        ImGui::SetCursorScreenPos(ImVec2(at.x + 250 + ImGui::GetStyle().ItemSpacing.x, at.y));
+    } else {
+        ImGui::BeginChild("##blackboard", ImVec2(250, 0), ImGuiChildFlags_Borders);
+        if (!g.subgraph) {
+            ImGui::SeparatorText("Graph");
+            int target = g.target == "Unlit" ? 1 : 0;
+            const char* targets[] = {"Lit", "Unlit"};
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::Combo("Target", &target, targets, 2)) { g.target = targets[target]; GraphCommit(); }
+            const char* culls[] = {"Off", "Front", "Back"};
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::Combo("Cull", &g.cull, culls, 3)) GraphCommit();
+            if (ImGui::Checkbox("Transparent", &g.transparent)) GraphCommit();
+            if (ImGui::Checkbox("Alpha Clip", &g.alphaClip)) GraphCommit();
+            ImGui::TextDisabled("Pipeline: built-in forward");
         }
-        if (openProp) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%s", p.name.c_str());
-            if (ImGui::InputText("Name", buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue) && buf[0]) {
-                for (auto& n : g.nodes)
-                    if (n.type == "Property" && n.params.value("property", std::string()) == p.name) n.params["property"] = buf;
-                p.name = buf;
-                GraphCommit();
+        ImGui::SeparatorText(g.subgraph ? "Inputs" : "Properties");
+        int removeProp = -1;
+        static const char* kTypes[] = {"Float", "Range", "Int", "Color", "Vector", "Texture"};
+        for (size_t i = 0; i < g.properties.size(); ++i) {
+            SGProperty& p = g.properties[i];
+            ImGui::PushID((int)i);
+            bool openProp = ImGui::TreeNodeEx("##p", ImGuiTreeNodeFlags_SpanAvailWidth, "%s  (%s)", p.name.c_str(), kTypes[p.type]);
+            if (ImGui::BeginDragDropSource()) {   // drag onto the canvas to create a Property node
+                ImGui::SetDragDropPayload("SG_PROPERTY", p.name.c_str(), p.name.size() + 1);
+                ImGui::Text("%s", p.name.c_str());
+                ImGui::EndDragDropSource();
             }
-            std::snprintf(buf, sizeof(buf), "%s", p.display.c_str());
-            if (ImGui::InputText("Display", buf, sizeof(buf))) { p.display = buf; changed = true; }
-            int t = p.type;
-            if (ImGui::Combo("Type", &t, kTypes, g.subgraph ? 5 : 6)) { p.type = (ShaderProperty::Type)t; GraphCommit(); }
-            switch (p.type) {
-                case ShaderProperty::Color: changed |= ImGui::ColorEdit4("Default", p.value); break;
-                case ShaderProperty::Vector: changed |= ImGui::DragFloat4("Default", p.value, 0.01f); break;
-                case ShaderProperty::Range:
-                    changed |= ImGui::DragFloat2("Min / Max", &p.min, 0.01f);
-                    changed |= ImGui::SliderFloat("Default", &p.value[0], p.min, p.max);
-                    break;
-                case ShaderProperty::Texture: {
-                    const char* defs[] = {"white", "black", "gray", "bump"};
-                    int d = 0;
-                    for (int k = 0; k < 4; ++k) if (p.texture == defs[k]) d = k;
-                    if (ImGui::Combo("Default", &d, defs, 4)) { p.texture = defs[d]; GraphCommit(); }
-                    break;
+            if (openProp) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%s", p.name.c_str());
+                if (ImGui::InputText("Name", buf, sizeof(buf), ImGuiInputTextFlags_EnterReturnsTrue) && buf[0]) {
+                    for (auto& n : g.nodes)
+                        if (n.type == "Property" && n.params.value("property", std::string()) == p.name) n.params["property"] = buf;
+                    p.name = buf;
+                    GraphCommit();
                 }
-                default: changed |= ImGui::DragFloat("Default", &p.value[0], 0.01f); break;
+                std::snprintf(buf, sizeof(buf), "%s", p.display.c_str());
+                if (ImGui::InputText("Display", buf, sizeof(buf))) { p.display = buf; changed = true; }
+                int t = p.type;
+                if (ImGui::Combo("Type", &t, kTypes, g.subgraph ? 5 : 6)) { p.type = (ShaderProperty::Type)t; GraphCommit(); }
+                switch (p.type) {
+                    case ShaderProperty::Color: changed |= ImGui::ColorEdit4("Default", p.value); break;
+                    case ShaderProperty::Vector: changed |= ImGui::DragFloat4("Default", p.value, 0.01f); break;
+                    case ShaderProperty::Range:
+                        changed |= ImGui::DragFloat2("Min / Max", &p.min, 0.01f);
+                        changed |= ImGui::SliderFloat("Default", &p.value[0], p.min, p.max);
+                        break;
+                    case ShaderProperty::Texture: {
+                        const char* defs[] = {"white", "black", "gray", "bump"};
+                        int d = 0;
+                        for (int k = 0; k < 4; ++k) if (p.texture == defs[k]) d = k;
+                        if (ImGui::Combo("Default", &d, defs, 4)) { p.texture = defs[d]; GraphCommit(); }
+                        break;
+                    }
+                    default: changed |= ImGui::DragFloat("Default", &p.value[0], 0.01f); break;
+                }
+                if (ImGui::SmallButton("Remove")) removeProp = (int)i;
+                ImGui::TreePop();
             }
-            if (ImGui::SmallButton("Remove")) removeProp = (int)i;
-            ImGui::TreePop();
+            ImGui::PopID();
         }
-        ImGui::PopID();
-    }
-    if (removeProp >= 0) { g.properties.erase(g.properties.begin() + removeProp); GraphCommit(); }
-    if (ImGui::Button("+ Property")) ImGui::OpenPopup("##addprop");
-    if (ImGui::BeginPopup("##addprop")) {
-        for (int t = 0; t < (g.subgraph ? 5 : 6); ++t)
-            if (ImGui::MenuItem(kTypes[t])) {
-                SGProperty p;
-                std::string base = g.subgraph ? "In" : std::string("_") + kTypes[t];
-                p.name = base;
-                for (int k = 1; std::any_of(g.properties.begin(), g.properties.end(), [&](auto& q) { return q.name == p.name; }); ++k) p.name = base + std::to_string(k);
-                p.display = p.name;
-                p.type = (ShaderProperty::Type)t;
-                if (t == ShaderProperty::Color) p.value[0] = p.value[1] = p.value[2] = p.value[3] = 1;
-                g.properties.push_back(p);
-                GraphCommit();
+        if (removeProp >= 0) { g.properties.erase(g.properties.begin() + removeProp); GraphCommit(); }
+        if (ImGui::Button("+ Property")) ImGui::OpenPopup("##addprop");
+        if (ImGui::BeginPopup("##addprop")) {
+            for (int t = 0; t < (g.subgraph ? 5 : 6); ++t)
+                if (ImGui::MenuItem(kTypes[t])) {
+                    SGProperty p;
+                    std::string base = g.subgraph ? "In" : std::string("_") + kTypes[t];
+                    p.name = base;
+                    for (int k = 1; std::any_of(g.properties.begin(), g.properties.end(), [&](auto& q) { return q.name == p.name; }); ++k) p.name = base + std::to_string(k);
+                    p.display = p.name;
+                    p.type = (ShaderProperty::Type)t;
+                    if (t == ShaderProperty::Color) p.value[0] = p.value[1] = p.value[2] = p.value[3] = 1;
+                    g.properties.push_back(p);
+                    GraphCommit();
+                }
+            ImGui::EndPopup();
+        }
+        ImGui::SeparatorText("Keywords");
+        int removeKw = -1;
+        for (size_t i = 0; i < g.keywords.size(); ++i) {
+            ImGui::PushID((int)i + 1000);
+            bool on = std::find(graph_.previewKeywords.begin(), graph_.previewKeywords.end(), g.keywords[i].name) != graph_.previewKeywords.end();
+            if (ImGui::Checkbox("##prev", &on)) {
+                if (on) graph_.previewKeywords.push_back(g.keywords[i].name);
+                else graph_.previewKeywords.erase(std::remove(graph_.previewKeywords.begin(), graph_.previewKeywords.end(), g.keywords[i].name), graph_.previewKeywords.end());
+                ++graph_.version;
             }
-        ImGui::EndPopup();
-    }
-    ImGui::SeparatorText("Keywords");
-    int removeKw = -1;
-    for (size_t i = 0; i < g.keywords.size(); ++i) {
-        ImGui::PushID((int)i + 1000);
-        bool on = std::find(graph_.previewKeywords.begin(), graph_.previewKeywords.end(), g.keywords[i].name) != graph_.previewKeywords.end();
-        if (ImGui::Checkbox("##prev", &on)) {
-            if (on) graph_.previewKeywords.push_back(g.keywords[i].name);
-            else graph_.previewKeywords.erase(std::remove(graph_.previewKeywords.begin(), graph_.previewKeywords.end(), g.keywords[i].name), graph_.previewKeywords.end());
-            ++graph_.version;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enabled in the preview");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(g.keywords[i].name.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("x")) removeKw = (int)i;
+            ImGui::PopID();
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Enabled in the preview");
+        if (removeKw >= 0) { g.keywords.erase(g.keywords.begin() + removeKw); GraphCommit(); }
+        static char kwBuf[64] = "";
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::InputTextWithHint("##kw", "NEW_KEYWORD", kwBuf, sizeof(kwBuf), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase) && kwBuf[0]) {
+            g.keywords.push_back({kwBuf, false});
+            kwBuf[0] = 0;
+            GraphCommit();
+        }
+        ImGui::EndChild();
         ImGui::SameLine();
-        ImGui::TextUnformatted(g.keywords[i].name.c_str());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("x")) removeKw = (int)i;
-        ImGui::PopID();
     }
-    if (removeKw >= 0) { g.keywords.erase(g.keywords.begin() + removeKw); GraphCommit(); }
-    static char kwBuf[64] = "";
-    ImGui::SetNextItemWidth(150);
-    if (ImGui::InputTextWithHint("##kw", "NEW_KEYWORD", kwBuf, sizeof(kwBuf), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase) && kwBuf[0]) {
-        g.keywords.push_back({kwBuf, false});
-        kwBuf[0] = 0;
-        GraphCommit();
-    }
-    ImGui::EndChild();
-    ImGui::SameLine();
 
     // ---- canvas ----
     float rightW = 290;
@@ -558,117 +567,123 @@ void EditorApp::DrawShaderGraphWindow() {
     ImGui::SameLine();
 
     // ---- inspector and previews ----
-    ImGui::BeginChild("##side", ImVec2(rightW, 0), ImGuiChildFlags_Borders);
-    if (SGNode* n = g.Find(graph_.selected)) {
-        ImGui::SeparatorText(NodeTitle(g, *n).c_str());
-        ImGui::TextDisabled("%s (node %d)", n->type.c_str(), n->id);
-        auto edit4 = [&](const char* label, int dims, float d0) {
-            float v[4] = {d0, d0, d0, 1};
-            if (n->params.contains("value") && n->params["value"].is_array())
-                for (size_t i = 0; i < 4 && i < n->params["value"].size(); ++i) v[i] = n->params["value"][i].get<float>();
-            bool e = dims == 4 && n->type == "Color" ? ImGui::ColorEdit4(label, v) : dims == 2 ? ImGui::DragFloat2(label, v, 0.01f)
-                   : dims == 3 ? ImGui::DragFloat3(label, v, 0.01f) : ImGui::DragFloat4(label, v, 0.01f);
-            if (e) { n->params["value"] = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
-        };
-        if (n->type == "Float") {
-            float v = n->params.value("value", 0.0f);
-            if (ImGui::DragFloat("Value", &v, 0.01f)) { n->params["value"] = v; changed = true; }
-        } else if (n->type == "Vector 2") edit4("Value", 2, 0);
-        else if (n->type == "Vector 3") edit4("Value", 3, 0);
-        else if (n->type == "Vector 4") edit4("Value", 4, 0);
-        else if (n->type == "Color") edit4("Value", 4, 1);
-        else if (n->type == "Position" || n->type == "Normal") {
-            int sp = n->params.value("space", std::string("World")) == "Object" ? 1 : 0;
-            const char* spaces[] = {"World", "Object"};
-            if (ImGui::Combo("Space", &sp, spaces, 2)) { n->params["space"] = spaces[sp]; GraphCommit(); }
-        } else if (n->type == "Swizzle") {
-            char buf[8];
-            std::snprintf(buf, sizeof(buf), "%s", n->params.value("mask", std::string("xyz")).c_str());
-            if (ImGui::InputText("Mask", buf, sizeof(buf))) { n->params["mask"] = buf; GraphCommit(); }
-        } else if (n->type == "Property") {
-            std::string cur = n->params.value("property", std::string());
-            if (ImGui::BeginCombo("Property", cur.c_str())) {
-                for (auto& p : g.properties) if (ImGui::Selectable(p.name.c_str(), p.name == cur)) { n->params["property"] = p.name; GraphCommit(); }
-                ImGui::EndCombo();
-            }
-        } else if (n->type == "Keyword") {
-            std::string cur = n->params.value("keyword", std::string());
-            if (ImGui::BeginCombo("Keyword", cur.empty() ? "(choose)" : cur.c_str())) {
-                for (auto& k : g.keywords) if (ImGui::Selectable(k.name.c_str(), k.name == cur)) { n->params["keyword"] = k.name; GraphCommit(); }
-                ImGui::EndCombo();
-            }
-            if (g.keywords.empty()) ImGui::TextDisabled("Add keywords on the left first.");
-        } else if (n->type == "SubGraph") {
-            std::string ref = n->params.value("asset", std::string());
-            std::string label = ref.empty() ? "(choose)" : AssetDatabase::Get().PathFromRef(ref);
-            if (ImGui::BeginCombo("Asset", label.c_str())) {
-                for (auto& r : AssetDatabase::Get().All())
-                    if (r.path.size() > 15 && r.path.compare(r.path.size() - 15, 15, ".shadersubgraph") == 0 && r.path != graph_.path)
-                        if (ImGui::Selectable(r.path.c_str(), r.guid.ToString() == ref)) { n->params["asset"] = r.guid.ToString(); GraphCommit(); }
-                ImGui::EndCombo();
-            }
-        } else if (n->type == "SubgraphOutput" || n->type == "Custom Function") {
-            if (n->type == "Custom Function") {
-                char fn[64];
-                std::snprintf(fn, sizeof(fn), "%s", n->params.value("function", std::string("MyFunction")).c_str());
-                if (ImGui::InputText("Name", fn, sizeof(fn))) { n->params["function"] = fn; changed = true; }
-                int mode = n->params.value("mode", std::string("String")) == "File" ? 1 : 0;
-                const char* modes[] = {"String", "File"};
-                if (ImGui::Combo("Mode", &mode, modes, 2)) { n->params["mode"] = modes[mode]; GraphCommit(); }
-                if (mode == 1) {
-                    char file[256];
-                    std::snprintf(file, sizeof(file), "%s", n->params.value("file", std::string()).c_str());
-                    if (ImGui::InputTextWithHint("File", "Assets/Shaders/My.hlsl", file, sizeof(file))) { n->params["file"] = file; changed = true; }
-                    ImGui::TextDisabled("The file defines: void %s(inputs..., out outputs...)", fn);
-                } else {
-                    static char body[4096];
-                    std::snprintf(body, sizeof(body), "%s", n->params.value("body", std::string()).c_str());
-                    if (ImGui::InputTextMultiline("##body", body, sizeof(body), ImVec2(-1, 110))) { n->params["body"] = body; changed = true; }
-                }
-            }
-            auto portList = [&](const char* key, const char* label) {
-                ImGui::SeparatorText(label);
-                Json& list = n->params[key];
-                if (!list.is_array()) list = Json::array();
-                int remove = -1;
-                for (size_t i = 0; i < list.size(); ++i) {
-                    ImGui::PushID((int)i + (key[0] == 'i' ? 0 : 100));
-                    char nm[32];
-                    std::snprintf(nm, sizeof(nm), "%s", list[i].value("name", std::string("Port")).c_str());
-                    ImGui::SetNextItemWidth(110);
-                    if (ImGui::InputText("##nm", nm, sizeof(nm))) { list[i]["name"] = nm; changed = true; }
-                    ImGui::SameLine();
-                    int d = list[i].value("dims", 1);
-                    ImGui::SetNextItemWidth(70);
-                    const char* dims[] = {"Float", "Vector2", "Vector3", "Vector4"};
-                    int di = d - 1;
-                    if (ImGui::Combo("##d", &di, dims, 4)) { list[i]["dims"] = di + 1; GraphCommit(); }
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("x")) remove = (int)i;
-                    ImGui::PopID();
-                }
-                if (remove >= 0) { list.erase((size_t)remove); g.edges.clear(); GraphCommit(); }
-                if (ImGui::SmallButton((std::string("+ ") + label).c_str())) { list.push_back(Json::object({{"name", std::string(label).substr(0, 3) + std::to_string(list.size())}, {"dims", 1}})); GraphCommit(); }
+    if (uitk) {
+        ImVec2 sideAvail = ImGui::GetContentRegionAvail();
+        ToolkitWindow("Shader Graph Inspector", [this](UITKForm& f) { BuildShaderGraphInspectorUI(f); }, nullptr, sideAvail.y, sideAvail.x);
+    } else {
+        ImGui::BeginChild("##side", ImVec2(rightW, 0), ImGuiChildFlags_Borders);
+        if (SGNode* n = g.Find(graph_.selected)) {
+            ImGui::SeparatorText(NodeTitle(g, *n).c_str());
+            ImGui::TextDisabled("%s (node %d)", n->type.c_str(), n->id);
+            auto edit4 = [&](const char* label, int dims, float d0) {
+                float v[4] = {d0, d0, d0, 1};
+                if (n->params.contains("value") && n->params["value"].is_array())
+                    for (size_t i = 0; i < 4 && i < n->params["value"].size(); ++i) v[i] = n->params["value"][i].get<float>();
+                bool e = dims == 4 && n->type == "Color" ? ImGui::ColorEdit4(label, v) : dims == 2 ? ImGui::DragFloat2(label, v, 0.01f)
+                       : dims == 3 ? ImGui::DragFloat3(label, v, 0.01f) : ImGui::DragFloat4(label, v, 0.01f);
+                if (e) { n->params["value"] = Json::array({v[0], v[1], v[2], v[3]}); changed = true; }
             };
-            if (n->type == "Custom Function") { portList("inputs", "Inputs"); portList("outputs", "Outputs"); }
-            else portList("outputs", "Outputs");
-        }
-        auto outs = g.Outputs(*n);
-        if (!outs.empty()) {
-            if (ImGui::Button("Preview this node")) { graph_.previewNode = n->id; graph_.previewPort = 0; }
-            if (graph_.previewNode == n->id && outs.size() > 1) {
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(90);
-                if (ImGui::BeginCombo("##port", outs[std::min<size_t>(graph_.previewPort, outs.size() - 1)].name.c_str())) {
-                    for (size_t o = 0; o < outs.size(); ++o)
-                        if (ImGui::Selectable(outs[o].name.c_str(), (int)o == graph_.previewPort)) graph_.previewPort = (int)o;
+            if (n->type == "Float") {
+                float v = n->params.value("value", 0.0f);
+                if (ImGui::DragFloat("Value", &v, 0.01f)) { n->params["value"] = v; changed = true; }
+            } else if (n->type == "Vector 2") edit4("Value", 2, 0);
+            else if (n->type == "Vector 3") edit4("Value", 3, 0);
+            else if (n->type == "Vector 4") edit4("Value", 4, 0);
+            else if (n->type == "Color") edit4("Value", 4, 1);
+            else if (n->type == "Position" || n->type == "Normal") {
+                int sp = n->params.value("space", std::string("World")) == "Object" ? 1 : 0;
+                const char* spaces[] = {"World", "Object"};
+                if (ImGui::Combo("Space", &sp, spaces, 2)) { n->params["space"] = spaces[sp]; GraphCommit(); }
+            } else if (n->type == "Swizzle") {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "%s", n->params.value("mask", std::string("xyz")).c_str());
+                if (ImGui::InputText("Mask", buf, sizeof(buf))) { n->params["mask"] = buf; GraphCommit(); }
+            } else if (n->type == "Property") {
+                std::string cur = n->params.value("property", std::string());
+                if (ImGui::BeginCombo("Property", cur.c_str())) {
+                    for (auto& p : g.properties) if (ImGui::Selectable(p.name.c_str(), p.name == cur)) { n->params["property"] = p.name; GraphCommit(); }
                     ImGui::EndCombo();
                 }
+            } else if (n->type == "Keyword") {
+                std::string cur = n->params.value("keyword", std::string());
+                if (ImGui::BeginCombo("Keyword", cur.empty() ? "(choose)" : cur.c_str())) {
+                    for (auto& k : g.keywords) if (ImGui::Selectable(k.name.c_str(), k.name == cur)) { n->params["keyword"] = k.name; GraphCommit(); }
+                    ImGui::EndCombo();
+                }
+                if (g.keywords.empty()) ImGui::TextDisabled("Add keywords on the left first.");
+            } else if (n->type == "SubGraph") {
+                std::string ref = n->params.value("asset", std::string());
+                std::string label = ref.empty() ? "(choose)" : AssetDatabase::Get().PathFromRef(ref);
+                if (ImGui::BeginCombo("Asset", label.c_str())) {
+                    for (auto& r : AssetDatabase::Get().All())
+                        if (r.path.size() > 15 && r.path.compare(r.path.size() - 15, 15, ".shadersubgraph") == 0 && r.path != graph_.path)
+                            if (ImGui::Selectable(r.path.c_str(), r.guid.ToString() == ref)) { n->params["asset"] = r.guid.ToString(); GraphCommit(); }
+                    ImGui::EndCombo();
+                }
+            } else if (n->type == "SubgraphOutput" || n->type == "Custom Function") {
+                if (n->type == "Custom Function") {
+                    char fn[64];
+                    std::snprintf(fn, sizeof(fn), "%s", n->params.value("function", std::string("MyFunction")).c_str());
+                    if (ImGui::InputText("Name", fn, sizeof(fn))) { n->params["function"] = fn; changed = true; }
+                    int mode = n->params.value("mode", std::string("String")) == "File" ? 1 : 0;
+                    const char* modes[] = {"String", "File"};
+                    if (ImGui::Combo("Mode", &mode, modes, 2)) { n->params["mode"] = modes[mode]; GraphCommit(); }
+                    if (mode == 1) {
+                        char file[256];
+                        std::snprintf(file, sizeof(file), "%s", n->params.value("file", std::string()).c_str());
+                        if (ImGui::InputTextWithHint("File", "Assets/Shaders/My.hlsl", file, sizeof(file))) { n->params["file"] = file; changed = true; }
+                        ImGui::TextDisabled("The file defines: void %s(inputs..., out outputs...)", fn);
+                    } else {
+                        static char body[4096];
+                        std::snprintf(body, sizeof(body), "%s", n->params.value("body", std::string()).c_str());
+                        if (ImGui::InputTextMultiline("##body", body, sizeof(body), ImVec2(-1, 110))) { n->params["body"] = body; changed = true; }
+                    }
+                }
+                auto portList = [&](const char* key, const char* label) {
+                    ImGui::SeparatorText(label);
+                    Json& list = n->params[key];
+                    if (!list.is_array()) list = Json::array();
+                    int remove = -1;
+                    for (size_t i = 0; i < list.size(); ++i) {
+                        ImGui::PushID((int)i + (key[0] == 'i' ? 0 : 100));
+                        char nm[32];
+                        std::snprintf(nm, sizeof(nm), "%s", list[i].value("name", std::string("Port")).c_str());
+                        ImGui::SetNextItemWidth(110);
+                        if (ImGui::InputText("##nm", nm, sizeof(nm))) { list[i]["name"] = nm; changed = true; }
+                        ImGui::SameLine();
+                        int d = list[i].value("dims", 1);
+                        ImGui::SetNextItemWidth(70);
+                        const char* dims[] = {"Float", "Vector2", "Vector3", "Vector4"};
+                        int di = d - 1;
+                        if (ImGui::Combo("##d", &di, dims, 4)) { list[i]["dims"] = di + 1; GraphCommit(); }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("x")) remove = (int)i;
+                        ImGui::PopID();
+                    }
+                    if (remove >= 0) { list.erase((size_t)remove); g.edges.clear(); GraphCommit(); }
+                    if (ImGui::SmallButton((std::string("+ ") + label).c_str())) { list.push_back(Json::object({{"name", std::string(label).substr(0, 3) + std::to_string(list.size())}, {"dims", 1}})); GraphCommit(); }
+                };
+                if (n->type == "Custom Function") { portList("inputs", "Inputs"); portList("outputs", "Outputs"); }
+                else portList("outputs", "Outputs");
             }
+            auto outs = g.Outputs(*n);
+            if (!outs.empty()) {
+                if (ImGui::Button("Preview this node")) { graph_.previewNode = n->id; graph_.previewPort = 0; }
+                if (graph_.previewNode == n->id && outs.size() > 1) {
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(90);
+                    if (ImGui::BeginCombo("##port", outs[std::min<size_t>(graph_.previewPort, outs.size() - 1)].name.c_str())) {
+                        for (size_t o = 0; o < outs.size(); ++o)
+                            if (ImGui::Selectable(outs[o].name.c_str(), (int)o == graph_.previewPort)) graph_.previewPort = (int)o;
+                        ImGui::EndCombo();
+                    }
+                }
+            }
+        } else {
+            ImGui::TextDisabled("Select a node to edit it.");
         }
-    } else {
-        ImGui::TextDisabled("Select a node to edit it.");
     }
+    if (graphValueEdit_) { changed = true; graphValueEdit_ = false; }
     if (changed) { graph_.dirty = true; ++graph_.version; }
     if (changed || graph_.pendingCommit) {
         // Value edits become one undo step when the mouse is released.
@@ -676,8 +691,419 @@ void EditorApp::DrawShaderGraphWindow() {
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) && !io.WantTextInput) { graph_.pendingCommit = false; GraphCommit(); }
     }
 
-    // Previews.
-    float ps = std::min(rightW - 20, 240.0f);
+    if (!uitk) {
+        // Previews.
+        float ps = std::min(rightW - 20, 240.0f);
+        ImGui::SeparatorText("Main Preview");
+        RenderGraphPreview(false, graph_.mainRT, (int)ps);
+        ImVec2 at = ImGui::GetCursorScreenPos();
+        ImGui::Image((ImTextureID)(intptr_t)graph_.mainRT->srv.Get(), ImVec2(ps, ps));
+        ImGui::SetCursorScreenPos(at);
+        ImGui::InvisibleButton("##orbit", ImVec2(ps, ps));
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            graph_.yaw += io.MouseDelta.x * 0.5f;
+            graph_.pitch = std::clamp(graph_.pitch + io.MouseDelta.y * 0.5f, -80.0f, 80.0f);
+        }
+        if (graph_.previewNode >= 0 && g.Find(graph_.previewNode)) {
+            ImGui::SeparatorText(("Node Preview: " + NodeTitle(g, *g.Find(graph_.previewNode))).c_str());
+            float s2 = ps * 0.6f;
+            RenderGraphPreview(true, graph_.nodeRT, (int)s2);
+            ImGui::Image((ImTextureID)(intptr_t)graph_.nodeRT->srv.Get(), ImVec2(s2, s2));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Close##np")) graph_.previewNode = -1;
+        }
+        std::string rerr = renderer_.ShaderError(graph_.path + "#main");
+        if (!graph_.errors.empty() || !rerr.empty()) {
+            ImGui::SeparatorText("Errors");
+            for (auto& e : graph_.errors) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", e.c_str());
+            if (!rerr.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", rerr.c_str());
+        }
+        ImGui::EndChild();
+    }
+    ImGui::End();
+
+    if (graph_.showCode) {
+        ImGui::SetNextWindowSize(ImVec2(640, 560), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Generated Shader Code", &graph_.showCode) &&
+            !ToolkitWindow("Generated Shader Code", [this](UITKForm& f) { BuildShaderCodeUI(f); })) {
+            if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(graph_.code.c_str());
+            ImGui::BeginChild("##code", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+            ImGui::TextUnformatted(graph_.code.c_str());
+            ImGui::EndChild();
+        }
+        ImGui::End();
+    }
+    if (!graph_.open && graph_.dirty) SaveShaderGraph();   // closing keeps the work
+}
+
+// ============================================================================
+// Shader Graph on UI Toolkit: toolbar strip, blackboard (graph settings, properties, keywords), node inspector and
+// the generated-code window. The node canvas and the 3D previews (render targets) stay immediate-mode.
+// ============================================================================
+namespace {
+const char* kGraphUss = R"USS(
+.sg-bar { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #26262A; }
+.sg-bar .unity-button { min-height: 20px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
+.sg-bar .unity-toggle { margin: 0 6px 0 4px; flex-grow: 0; flex-shrink: 0; }
+.sg-bar .unity-toggle .unity-toggle__input { flex-grow: 0; }
+.sg-path { color: #B8B8C0; padding: 0 8px 0 2px; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sg-panel { flex-grow: 1; background-color: #1E1E21; border-width: 1px; border-color: #1A1A1C; }
+.sg-panel .unity-base-field__label { width: 80px; min-width: 50px; }
+.sg-title { -unity-font-style: bold; padding: 6px 4px 2px 4px; color: #C8C8D0; border-bottom-width: 1px; border-color: #34343A; margin-bottom: 3px; }
+.sg-row { flex-direction: row; align-items: center; flex-shrink: 0; margin: 1px 0; }
+.sg-row > .unity-base-field { flex-grow: 1; flex-shrink: 1; min-width: 30px; margin: 0 2px; }
+.sg-row .unity-base-field__label { width: auto; min-width: 0; }
+.sg-row .unity-toggle { flex-grow: 0; }
+.sg-error { color: #FF7366; white-space: normal; padding: 2px 4px; }
+.sg-body .unity-text-input { min-height: 110px; }
+.sg-code { flex-grow: 1; background-color: #1E1E21; }
+.sg-code__text { white-space: pre; padding: 4px; }
+)USS";
+
+void UseGraphStyles(UITKForm& f) {
+    static std::shared_ptr<uitk::StyleSheet> sheet = uitk::StyleSheet::Parse(kGraphUss, "builtin:shadergraph.uss");
+    f.Root()->AddStyleSheet(sheet);
+}
+
+const char* kSgTypes[] = {"Float", "Range", "Int", "Color", "Vector", "Texture"};
+}  // namespace
+
+void EditorApp::BuildShaderGraphToolbarUI(UITKForm& f) {
+    using namespace uitk;
+    UseGraphStyles(f);
+    f.BeginBox("sg-bar");
+    f.Dyn([this] { return graph_.path + (graph_.dirty ? " *" : ""); }, "sg-path");
+    f.Btn("Save", [this] { SaveShaderGraph(); });
+    f.EnableIf(f.Btn("Undo", [this] { graph_.wantUndo = true; }), [this] { return !graph_.undo.empty(); });
+    f.EnableIf(f.Btn("Redo", [this] { graph_.wantRedo = true; }), [this] { return !graph_.redo.empty(); });
+    f.BoolAt("", [this]() -> bool& { return graph_.showCode; })->SetText("Generated Code");
+    f.End();
+}
+
+void EditorApp::BuildShaderGraphBlackboardUI(UITKForm& f) {
+    using namespace uitk;
+    UseGraphStyles(f);
+    auto edit = [this] { graphValueEdit_ = true; };
+    auto commit = [this] { GraphCommit(); };
+    // Properties drag onto the canvas to create Property nodes.
+    if (UITKWindow* w = uitkWindows_["Shader Graph Blackboard"].get())
+        w->Host()->dragSource = [](VisualElement* pressed, UIToolkitHost::DragPayload& out) {
+            for (VisualElement* e = pressed; e; e = e->Parent())
+                if (e->userJson.is_object() && e->userJson.contains("sgProperty")) {
+                    std::string name = e->userJson["sgProperty"].get<std::string>();
+                    out.type = "SG_PROPERTY";
+                    out.data.assign(name.begin(), name.end());
+                    out.data.push_back(0);
+                    out.label = name;
+                    return true;
+                }
+            return false;
+        };
+    f.BeginScroll("sg-panel");
+    f.Rebuilding([this] {
+        ShaderGraph& g = graph_.graph;
+        std::string k = std::to_string(g.subgraph) + "|" + std::to_string(g.properties.size()) + "|";
+        for (auto& p : g.properties) k += p.name + std::to_string((int)p.type) + ",";
+        k += "|";
+        for (auto& kw : g.keywords) k += kw.name + ",";
+        return k;
+    }, [this, edit, commit](UITKForm& b) {
+        ShaderGraph& g = graph_.graph;
+        if (!g.subgraph) {
+            b.Text("Graph", "sg-title");
+            b.Choice("Target", [] { return std::vector<std::string>{"Lit", "Unlit"}; }, [this] { return graph_.graph.target == "Unlit" ? 1 : 0; },
+                     [this, commit](int i) { graph_.graph.target = i == 1 ? "Unlit" : "Lit"; commit(); });
+            b.ChoiceAt("Cull", {"Off", "Front", "Back"}, [this]() -> int& { return graph_.graph.cull; }, commit);
+            b.BoolAt("Transparent", [this]() -> bool& { return graph_.graph.transparent; }, commit);
+            b.BoolAt("Alpha Clip", [this]() -> bool& { return graph_.graph.alphaClip; }, commit);
+            b.Note("Pipeline: built-in forward");
+        }
+        b.Text(g.subgraph ? "Inputs" : "Properties", "sg-title");
+        for (size_t i = 0; i < g.properties.size(); ++i) {
+            auto P = [this, i]() -> SGProperty& { return graph_.graph.properties[i]; };
+            Foldout* fold = b.BeginSection(P().name + "  (" + kSgTypes[(int)P().type] + ")", false);
+            fold->toggle->userJson["sgProperty"] = P().name;
+            fold->toggle->tooltip = "Drag onto the canvas to create a Property node";
+            b.TextIn("Name", [P] { return P().name; }, [this, P, commit](const std::string& v) {
+                if (v.empty()) return;
+                for (auto& n : graph_.graph.nodes)
+                    if (n.type == "Property" && n.params.value("property", std::string()) == P().name) n.params["property"] = v;
+                P().name = v;
+                commit();
+            });
+            b.TextAt("Display", [P]() -> std::string& { return P().display; }, edit);
+            b.Choice("Type", [this] {
+                std::vector<std::string> t(kSgTypes, kSgTypes + (graph_.graph.subgraph ? 5 : 6));
+                return t;
+            }, [P] { return (int)P().type; }, [P, commit](int t) { P().type = (ShaderProperty::Type)t; commit(); });
+            switch (P().type) {
+                case ShaderProperty::Color: b.ColorAt("Default", [P] { return P().value; }, true, edit); break;
+                case ShaderProperty::Vector: b.VectorAt("Default", 4, [P] { return P().value; }, edit); break;
+                case ShaderProperty::Range:
+                    b.VectorAt("Min / Max", 2, [P] { return &P().min; }, edit);
+                    b.FloatAt("Default", [P]() -> float& { return P().value[0]; }, edit);
+                    break;
+                case ShaderProperty::Texture: {
+                    static const std::vector<std::string> defs = {"white", "black", "gray", "bump"};
+                    b.Choice("Default", [] { return defs; }, [P] {
+                        auto it = std::find(defs.begin(), defs.end(), P().texture);
+                        return it == defs.end() ? 0 : (int)(it - defs.begin());
+                    }, [P, commit](int d) { P().texture = defs[(size_t)d]; commit(); });
+                    break;
+                }
+                default: b.FloatAt("Default", [P]() -> float& { return P().value[0]; }, edit); break;
+            }
+            b.Btn("Remove", [this, i, commit] {
+                auto& ps = graph_.graph.properties;
+                if (i < ps.size()) { ps.erase(ps.begin() + (long)i); commit(); }
+            }, "ed-mini");
+            b.End();
+        }
+        Button* add = b.Btn("+ Property", nullptr);
+        add->clicked = [this, add, commit] {
+            std::vector<MenuItem> items;
+            for (int t = 0; t < (graph_.graph.subgraph ? 5 : 6); ++t)
+                items.push_back({kSgTypes[t], [this, t, commit] {
+                    ShaderGraph& gg = graph_.graph;
+                    SGProperty p;
+                    std::string base = gg.subgraph ? "In" : std::string("_") + kSgTypes[t];
+                    p.name = base;
+                    for (int k = 1; std::any_of(gg.properties.begin(), gg.properties.end(), [&](auto& q) { return q.name == p.name; }); ++k) p.name = base + std::to_string(k);
+                    p.display = p.name;
+                    p.type = (ShaderProperty::Type)t;
+                    if (t == ShaderProperty::Color) p.value[0] = p.value[1] = p.value[2] = p.value[3] = 1;
+                    gg.properties.push_back(p);
+                    commit();
+                }});
+            Rect wb = add->WorldBound();
+            ShowMenu(*add->GetPanel(), {wb.x, wb.Bottom()}, items);
+        };
+        b.Text("Keywords", "sg-title");
+        for (size_t i = 0; i < g.keywords.size(); ++i) {
+            std::string name = g.keywords[i].name;
+            b.BeginRow("sg-row");
+            Toggle* on = b.Bool("", [this, name] {
+                auto& pk = graph_.previewKeywords;
+                return std::find(pk.begin(), pk.end(), name) != pk.end();
+            }, [this, name](bool v) {
+                auto& pk = graph_.previewKeywords;
+                if (v) pk.push_back(name);
+                else pk.erase(std::remove(pk.begin(), pk.end(), name), pk.end());
+                ++graph_.version;
+            });
+            on->tooltip = "Enabled in the preview";
+            b.Text(name, "ed-cell ed-cell--grow");
+            b.Btn("x", [this, i, commit] {
+                auto& kws = graph_.graph.keywords;
+                if (i < kws.size()) { kws.erase(kws.begin() + (long)i); commit(); }
+            }, "ed-mini");
+            b.End();
+        }
+        TextField* kw = b.Add<TextField>();
+        kw->input->placeholder = "NEW_KEYWORD";
+        kw->input->onCommit = [this, kw, commit] {
+            std::string v = kw->Value();
+            for (auto& c : v) c = (char)std::toupper((unsigned char)c);
+            if (v.empty()) return;
+            graph_.graph.keywords.push_back({v, false});
+            kw->SetValue("", false);
+            commit();
+        };
+    });
+    f.End();
+}
+
+void EditorApp::BuildShaderGraphInspectorUI(UITKForm& f) {
+    using namespace uitk;
+    UseGraphStyles(f);
+    auto edit = [this] { graphValueEdit_ = true; };
+    auto commit = [this] { GraphCommit(); };
+    f.BeginScroll("sg-panel");
+    f.Rebuilding([this] {
+        ShaderGraph& g = graph_.graph;
+        std::string k = std::to_string(graph_.selected) + "|" + std::to_string(graph_.previewNode) + "|";
+        if (SGNode* n = g.Find(graph_.selected)) {
+            k += n->type + "|" + n->params.value("mode", std::string()) + "|" + std::to_string(g.Outputs(*n).size());
+            for (const char* key : {"inputs", "outputs"})
+                if (n->params.contains(key) && n->params[key].is_array()) k += std::to_string(n->params[key].size());
+        }
+        for (auto& p : g.properties) k += "|" + p.name;
+        for (auto& kw : g.keywords) k += "#" + kw.name;
+        return k;
+    }, [this, edit, commit](UITKForm& b) {
+        ShaderGraph& g = graph_.graph;
+        SGNode* node = g.Find(graph_.selected);
+        if (!node) { b.Note("Select a node to edit it."); return; }
+        int id = node->id;
+        auto N = [this, id]() -> SGNode& {
+            static SGNode none;
+            SGNode* n = graph_.graph.Find(id);
+            return n ? *n : none;
+        };
+        auto param = [N](const char* key) -> Json& { return N().params[key]; };
+        b.Text(NodeTitle(g, *node), "sg-title");
+        b.Note(node->type + " (node " + std::to_string(id) + ")");
+        const std::string& type = node->type;
+        auto vec = [&b, N, edit](const char* label, int dims, float d0) {
+            auto buf = std::make_shared<std::array<float, 4>>();
+            auto read = [N, buf, d0] {
+                *buf = {d0, d0, d0, 1};
+                Json& v = N().params["value"];
+                if (v.is_array()) for (size_t i = 0; i < 4 && i < v.size(); ++i) (*buf)[i] = v[i].get<float>();
+                return buf->data();
+            };
+            auto write = [N, buf, edit] {
+                auto& v = *buf;
+                N().params["value"] = Json::array({v[0], v[1], v[2], v[3]});
+                edit();
+            };
+            if (dims == 4 && N().type == "Color") b.ColorAt(label, read, true, write);
+            else b.VectorAt(label, dims, read, write);
+        };
+        if (type == "Float") {
+            b.Number("Value", false, [N] { return N().params.value("value", 0.0); }, [N, edit](double v) { N().params["value"] = (float)v; edit(); });
+        } else if (type == "Vector 2") vec("Value", 2, 0);
+        else if (type == "Vector 3") vec("Value", 3, 0);
+        else if (type == "Vector 4") vec("Value", 4, 0);
+        else if (type == "Color") vec("Value", 4, 1);
+        else if (type == "Position" || type == "Normal") {
+            b.Choice("Space", [] { return std::vector<std::string>{"World", "Object"}; },
+                     [N] { return N().params.value("space", std::string("World")) == "Object" ? 1 : 0; },
+                     [N, commit](int s) { N().params["space"] = s ? "Object" : "World"; commit(); });
+        } else if (type == "Swizzle") {
+            b.TextIn("Mask", [N] { return N().params.value("mask", std::string("xyz")); }, [N, commit](const std::string& v) { N().params["mask"] = v; commit(); });
+        } else if (type == "Property" || type == "Keyword") {
+            bool prop = type == "Property";
+            auto names = [this, prop] {
+                std::vector<std::string> n;
+                if (prop) for (auto& p : graph_.graph.properties) n.push_back(p.name);
+                else for (auto& k : graph_.graph.keywords) n.push_back(k.name);
+                return n;
+            };
+            std::string key = prop ? "property" : "keyword";
+            b.Choice(prop ? "Property" : "Keyword", names, [N, names, key] {
+                auto n = names();
+                auto it = std::find(n.begin(), n.end(), N().params.value(key, std::string()));
+                return it == n.end() ? -1 : (int)(it - n.begin());
+            }, [N, names, key, commit](int i) {
+                auto n = names();
+                if (i >= 0 && i < (int)n.size()) { N().params[key] = n[(size_t)i]; commit(); }
+            });
+            if (!prop && g.keywords.empty()) b.Note("Add keywords on the left first.");
+        } else if (type == "SubGraph") {
+            auto subs = [this] {
+                std::vector<std::pair<std::string, std::string>> out;
+                for (auto& r : AssetDatabase::Get().All())
+                    if (r.path.size() > 15 && r.path.compare(r.path.size() - 15, 15, ".shadersubgraph") == 0 && r.path != graph_.path)
+                        out.push_back({r.path, r.guid.ToString()});
+                return out;
+            };
+            b.Choice("Asset", [subs] {
+                std::vector<std::string> n;
+                for (auto& s : subs()) n.push_back(s.first);
+                return n;
+            }, [N, subs] {
+                auto s = subs();
+                for (size_t i = 0; i < s.size(); ++i) if (s[i].second == N().params.value("asset", std::string())) return (int)i;
+                return -1;
+            }, [N, subs, commit](int i) {
+                auto s = subs();
+                if (i >= 0 && i < (int)s.size()) { N().params["asset"] = s[(size_t)i].second; commit(); }
+            });
+        } else if (type == "SubgraphOutput" || type == "Custom Function") {
+            if (type == "Custom Function") {
+                b.TextIn("Name", [N] { return N().params.value("function", std::string("MyFunction")); },
+                         [N, edit](const std::string& v) { N().params["function"] = v; edit(); });
+                bool file = node->params.value("mode", std::string("String")) == "File";
+                b.Choice("Mode", [] { return std::vector<std::string>{"String", "File"}; }, [N] { return N().params.value("mode", std::string("String")) == "File" ? 1 : 0; },
+                         [N, commit](int m) { N().params["mode"] = m ? "File" : "String"; commit(); });
+                if (file) {
+                    b.TextIn("File", [N] { return N().params.value("file", std::string()); }, [N, edit](const std::string& v) { N().params["file"] = v; edit(); })
+                        ->input->placeholder = "Assets/Shaders/My.hlsl";
+                    b.Dyn([N] { return "The file defines: void " + N().params.value("function", std::string("MyFunction")) + "(inputs..., out outputs...)"; }, "ed-note");
+                } else {
+                    TextField* body = b.TextIn("", [N] { return N().params.value("body", std::string()); },
+                                               [N, edit](const std::string& v) { N().params["body"] = v; edit(); });
+                    body->input->multiline = true;
+                    body->AddClass("unity-text-field--multiline");
+                    body->AddClass("sg-body");
+                }
+            }
+            auto ports = [&b, N, edit, commit](const char* key, const char* label) {
+                b.Text(label, "sg-title");
+                Json& list = N().params[key];
+                if (!list.is_array()) list = Json::array();
+                std::string k = key;
+                for (size_t i = 0; i < list.size(); ++i) {
+                    b.BeginRow("sg-row");
+                    b.TextIn("", [N, k, i] { return N().params[k][i].value("name", std::string("Port")); },
+                             [N, k, i, edit](const std::string& v) { N().params[k][i]["name"] = v; edit(); });
+                    b.Choice("", [] { return std::vector<std::string>{"Float", "Vector2", "Vector3", "Vector4"}; },
+                             [N, k, i] { return N().params[k][i].value("dims", 1) - 1; },
+                             [N, k, i, commit](int d) { N().params[k][i]["dims"] = d + 1; commit(); });
+                    b.Btn("x", [N, k, i, commit] {
+                        Json& l = N().params[k];
+                        if (i < l.size()) l.erase(i);
+                        commit();
+                    }, "ed-mini");
+                    b.End();
+                }
+                std::string lab = label;
+                b.Btn("+ " + lab, [N, k, lab, commit] {
+                    Json& l = N().params[k];
+                    l.push_back(Json::object({{"name", lab.substr(0, 3) + std::to_string(l.size())}, {"dims", 1}}));
+                    commit();
+                }, "ed-mini");
+            };
+            if (type == "Custom Function") { ports("inputs", "Inputs"); ports("outputs", "Outputs"); }
+            else ports("outputs", "Outputs");
+        }
+        auto outs = g.Outputs(*node);
+        if (!outs.empty()) {
+            b.BeginRow("sg-row");
+            b.Btn("Preview this node", [this, id] { graph_.previewNode = id; graph_.previewPort = 0; });
+            if (graph_.previewNode == id && outs.size() > 1) {
+                std::vector<std::string> names;
+                for (auto& o : outs) names.push_back(o.name);
+                b.Choice("", [names] { return names; }, [this, names] { return std::min(graph_.previewPort, (int)names.size() - 1); },
+                         [this](int p) { graph_.previewPort = p; });
+            }
+            b.End();
+        }
+    });
+    // Previews (render targets) and errors.
+    f.Imgui([this] { DrawShaderGraphPreviews(); });
+    f.Rebuilding([this] {
+        std::string k;
+        for (auto& e : graph_.errors) k += e + "\n";
+        return k + renderer_.ShaderError(graph_.path + "#main");
+    }, [this](UITKForm& b) {
+        std::string rerr = renderer_.ShaderError(graph_.path + "#main");
+        if (graph_.errors.empty() && rerr.empty()) return;
+        b.Text("Errors", "sg-title");
+        for (auto& e : graph_.errors) b.Text(e, "sg-error");
+        if (!rerr.empty()) b.Text(rerr, "sg-error");
+    });
+    f.End();
+}
+
+void EditorApp::BuildShaderCodeUI(UITKForm& f) {
+    using namespace uitk;
+    UseGraphStyles(f);
+    f.BeginToolbar();
+    f.Btn("Copy", [this] { ImGui::SetClipboardText(graph_.code.c_str()); });
+    f.End();
+    f.BeginScroll("sg-code");
+    f.Dyn([this] { return graph_.code; }, "sg-code__text");
+    f.End();
+}
+
+// The main and node previews of the side panel (render targets; drag the main preview to orbit).
+void EditorApp::DrawShaderGraphPreviews() {
+    ShaderGraph& g = graph_.graph;
+    ImGuiIO& io = ImGui::GetIO();
+    float ps = std::min(ImGui::GetContentRegionAvail().x - 8, 240.0f);
+    if (ps < 16) return;
     ImGui::SeparatorText("Main Preview");
     RenderGraphPreview(false, graph_.mainRT, (int)ps);
     ImVec2 at = ImGui::GetCursorScreenPos();
@@ -696,26 +1122,6 @@ void EditorApp::DrawShaderGraphWindow() {
         ImGui::SameLine();
         if (ImGui::SmallButton("Close##np")) graph_.previewNode = -1;
     }
-    std::string rerr = renderer_.ShaderError(graph_.path + "#main");
-    if (!graph_.errors.empty() || !rerr.empty()) {
-        ImGui::SeparatorText("Errors");
-        for (auto& e : graph_.errors) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", e.c_str());
-        if (!rerr.empty()) ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "%s", rerr.c_str());
-    }
-    ImGui::EndChild();
-    ImGui::End();
-
-    if (graph_.showCode) {
-        ImGui::SetNextWindowSize(ImVec2(640, 560), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Generated Shader Code", &graph_.showCode)) {
-            if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(graph_.code.c_str());
-            ImGui::BeginChild("##code", ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
-            ImGui::TextUnformatted(graph_.code.c_str());
-            ImGui::EndChild();
-        }
-        ImGui::End();
-    }
-    if (!graph_.open && graph_.dirty) SaveShaderGraph();   // closing keeps the work
 }
 
 }  // namespace prism::editor

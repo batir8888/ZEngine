@@ -151,6 +151,12 @@ void EditorApp::DrawTimelineWindow() {
     std::string wantRef = dir ? dir->timeline : std::string();
     if (!dir && !selectedAsset_.empty())
         if (const AssetRecord* r = db.FindByPath(selectedAsset_); r && r->type == AssetType::Timeline) wantRef = r->guid.ToString();
+    const bool uitk = uitkWindowsEnabled_;
+    if (uitk && wantRef.empty()) {
+        ToolkitWindow("Timeline Start", [this](UITKForm& f) { BuildTimelineEmptyUI(f); });
+        ImGui::End();
+        return;
+    }
     if (wantRef.empty() && !dir) {
         ImGui::TextDisabled("Select a GameObject with a PlayableDirector (or a .timeline asset).");
         if (GameObject* sel = scene.Find(selected_)) {
@@ -192,8 +198,9 @@ void EditorApp::DrawTimelineWindow() {
     bool editMode = e.State() == PlayState::Edit;
     bool changed = false;
 
-    // ---- toolbar ----
-    {
+    // ---- toolbar (a UI Toolkit strip; below, the IMGUI version)
+    if (uitk) ToolkitWindow("Timeline Toolbar", [this](UITKForm& f) { BuildTimelineToolbarUI(f); }, nullptr, 30);
+    if (!uitk) {
         bool prev = timeline_.preview;
         ImGui::BeginDisabled(!dir || !editMode);
         if (ImGui::Checkbox("Preview", &prev)) {
@@ -459,130 +466,137 @@ void EditorApp::DrawTimelineWindow() {
     ImGui::EndChild();
 
     // ---- inspector for the selected clip / marker ----
-    ImGui::BeginChild("##tlinspector", ImVec2(0, 0), ImGuiChildFlags_Borders);
     bool edited = false;
-    if (timeline_.selTrack >= 0 && timeline_.selTrack < (int)tracks.size()) {
-        Json& tr = tracks[(size_t)timeline_.selTrack];
-        std::string type = tr.value("type", std::string());
-        if (timeline_.selClip >= 0 && timeline_.selClip < (int)tr["clips"].size()) {
-            Json& c = tr["clips"][(size_t)timeline_.selClip];
-            auto num = [&](const char* label, const char* key, double def, double minV) {
-                double v = c.value(key, def);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(label);
+    if (uitk) {
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        ToolkitWindow("Timeline Inspector", [this](UITKForm& f) { BuildTimelineInspectorUI(f); }, nullptr, avail.y, avail.x);
+    } else {
+        ImGui::BeginChild("##tlinspector", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        if (timeline_.selTrack >= 0 && timeline_.selTrack < (int)tracks.size()) {
+            Json& tr = tracks[(size_t)timeline_.selTrack];
+            std::string type = tr.value("type", std::string());
+            if (timeline_.selClip >= 0 && timeline_.selClip < (int)tr["clips"].size()) {
+                Json& c = tr["clips"][(size_t)timeline_.selClip];
+                auto num = [&](const char* label, const char* key, double def, double minV) {
+                    double v = c.value(key, def);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(label);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(80);
+                    if (ImGui::InputDouble((std::string("##") + key).c_str(), &v, 0, 0, "%.3f")) { c[key] = std::max(minV, v); edited = true; }
+                };
+                ImGui::Text("Clip");
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(80);
-                if (ImGui::InputDouble((std::string("##") + key).c_str(), &v, 0, 0, "%.3f")) { c[key] = std::max(minV, v); edited = true; }
-            };
-            ImGui::Text("Clip");
-            ImGui::SameLine();
-            char nb[64];
-            std::snprintf(nb, sizeof(nb), "%s", c.value("name", std::string()).c_str());
-            ImGui::SetNextItemWidth(160);
-            if (ImGui::InputText("##cname", nb, sizeof(nb))) { c["name"] = nb; edited = true; }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Delete Clip")) { tr["clips"].erase((size_t)timeline_.selClip); timeline_.selClip = -1; changed = true; }
-            if (timeline_.selClip >= 0) {
-                num("Start", "start", 0, 0); ImGui::SameLine(); num("Duration", "duration", 1, 1.0 / fps); ImGui::SameLine();
-                num("Clip In", "clipIn", 0, 0); ImGui::SameLine(); num("Speed", "speed", 1, 0.01);
-                num("Ease In", "easeIn", 0, 0); ImGui::SameLine(); num("Ease Out", "easeOut", 0, 0);
-                if (type == "Animation" || type == "Audio") {
-                    std::string cur = db.PathFromRef(c.value("asset", std::string()));
-                    ImGui::SetNextItemWidth(320);
-                    if (ImGui::BeginCombo("Asset", cur.empty() ? "(none)" : cur.c_str())) {
-                        for (auto& r : db.All())
-                            if (r.type == (type == "Animation" ? AssetType::Animation : AssetType::Audio) && ImGui::Selectable(r.path.c_str(), r.path == cur)) {
-                                c["asset"] = r.guid.ToString();
-                                edited = true;
-                            }
-                        ImGui::EndCombo();
-                    }
-                } else if (type == "Control") {
-                    GameObject* target = scene.Find(c.value("target", 0u));
-                    ImGui::SetNextItemWidth(220);
-                    if (ImGui::BeginCombo("Source Object", target ? target->name.c_str() : "(none)")) {
-                        for (GameObject* go : scene.Objects()) {
-                            ImGui::PushID((int)go->id);
-                            if (ImGui::Selectable(go->name.c_str(), go == target)) { c["target"] = go->id; edited = true; }
-                            ImGui::PopID();
+                char nb[64];
+                std::snprintf(nb, sizeof(nb), "%s", c.value("name", std::string()).c_str());
+                ImGui::SetNextItemWidth(160);
+                if (ImGui::InputText("##cname", nb, sizeof(nb))) { c["name"] = nb; edited = true; }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Delete Clip")) { tr["clips"].erase((size_t)timeline_.selClip); timeline_.selClip = -1; changed = true; }
+                if (timeline_.selClip >= 0) {
+                    num("Start", "start", 0, 0); ImGui::SameLine(); num("Duration", "duration", 1, 1.0 / fps); ImGui::SameLine();
+                    num("Clip In", "clipIn", 0, 0); ImGui::SameLine(); num("Speed", "speed", 1, 0.01);
+                    num("Ease In", "easeIn", 0, 0); ImGui::SameLine(); num("Ease Out", "easeOut", 0, 0);
+                    if (type == "Animation" || type == "Audio") {
+                        std::string cur = db.PathFromRef(c.value("asset", std::string()));
+                        ImGui::SetNextItemWidth(320);
+                        if (ImGui::BeginCombo("Asset", cur.empty() ? "(none)" : cur.c_str())) {
+                            for (auto& r : db.All())
+                                if (r.type == (type == "Animation" ? AssetType::Animation : AssetType::Audio) && ImGui::Selectable(r.path.c_str(), r.path == cur)) {
+                                    c["asset"] = r.guid.ToString();
+                                    edited = true;
+                                }
+                            ImGui::EndCombo();
                         }
-                        ImGui::EndCombo();
-                    }
-                } else if (timeline_.customTypes.is_array()) {
-                    for (auto& ct : timeline_.customTypes) {
-                        if (ct.value("name", std::string()) != type || !ct.contains("fields")) continue;
-                        if (!c.contains("data") || !c["data"].is_object()) c["data"] = Json::object();
-                        Json& data = c["data"];
-                        for (auto& f : ct["fields"]) {
-                            std::string fn = f.value("name", std::string()), ft = f.value("type", std::string());
-                            ImGui::PushID(fn.c_str());
-                            ImGui::SetNextItemWidth(160);
-                            if (ft == "Single" || ft == "Double" || ft == "Int32") {
-                                float v = data.contains(fn) && data[fn].is_number() ? data[fn].get<float>() : 0.0f;
-                                if (ImGui::DragFloat(fn.c_str(), &v, 0.01f)) { data[fn] = ft == "Int32" ? Json((int)v) : Json(v); edited = true; }
-                            } else if (ft == "Boolean") {
-                                bool v = data.value(fn, false);
-                                if (ImGui::Checkbox(fn.c_str(), &v)) { data[fn] = v; edited = true; }
-                            } else if (ft == "Vector3" || ft == "Color") {
-                                float v[4] = {0, 0, 0, 1};
-                                if (data.contains(fn) && data[fn].is_array()) for (size_t k = 0; k < 4 && k < data[fn].size(); ++k) v[k] = data[fn][k].get<float>();
-                                bool ch = ft == "Color" ? ImGui::ColorEdit4(fn.c_str(), v) : ImGui::DragFloat3(fn.c_str(), v, 0.01f);
-                                if (ch) { data[fn] = ft == "Color" ? Json::array({v[0], v[1], v[2], v[3]}) : Json::array({v[0], v[1], v[2]}); edited = true; }
-                            } else if (ft == "String") {
-                                char sb[128];
-                                std::snprintf(sb, sizeof(sb), "%s", data.value(fn, std::string()).c_str());
-                                if (ImGui::InputText(fn.c_str(), sb, sizeof(sb))) { data[fn] = sb; edited = true; }
-                            } else {
-                                ImGui::TextDisabled("%s (%s): edit in the .timeline file", fn.c_str(), ft.c_str());
+                    } else if (type == "Control") {
+                        GameObject* target = scene.Find(c.value("target", 0u));
+                        ImGui::SetNextItemWidth(220);
+                        if (ImGui::BeginCombo("Source Object", target ? target->name.c_str() : "(none)")) {
+                            for (GameObject* go : scene.Objects()) {
+                                ImGui::PushID((int)go->id);
+                                if (ImGui::Selectable(go->name.c_str(), go == target)) { c["target"] = go->id; edited = true; }
+                                ImGui::PopID();
                             }
-                            ImGui::PopID();
+                            ImGui::EndCombo();
+                        }
+                    } else if (timeline_.customTypes.is_array()) {
+                        for (auto& ct : timeline_.customTypes) {
+                            if (ct.value("name", std::string()) != type || !ct.contains("fields")) continue;
+                            if (!c.contains("data") || !c["data"].is_object()) c["data"] = Json::object();
+                            Json& data = c["data"];
+                            for (auto& f : ct["fields"]) {
+                                std::string fn = f.value("name", std::string()), ft = f.value("type", std::string());
+                                ImGui::PushID(fn.c_str());
+                                ImGui::SetNextItemWidth(160);
+                                if (ft == "Single" || ft == "Double" || ft == "Int32") {
+                                    float v = data.contains(fn) && data[fn].is_number() ? data[fn].get<float>() : 0.0f;
+                                    if (ImGui::DragFloat(fn.c_str(), &v, 0.01f)) { data[fn] = ft == "Int32" ? Json((int)v) : Json(v); edited = true; }
+                                } else if (ft == "Boolean") {
+                                    bool v = data.value(fn, false);
+                                    if (ImGui::Checkbox(fn.c_str(), &v)) { data[fn] = v; edited = true; }
+                                } else if (ft == "Vector3" || ft == "Color") {
+                                    float v[4] = {0, 0, 0, 1};
+                                    if (data.contains(fn) && data[fn].is_array()) for (size_t k = 0; k < 4 && k < data[fn].size(); ++k) v[k] = data[fn][k].get<float>();
+                                    bool ch = ft == "Color" ? ImGui::ColorEdit4(fn.c_str(), v) : ImGui::DragFloat3(fn.c_str(), v, 0.01f);
+                                    if (ch) { data[fn] = ft == "Color" ? Json::array({v[0], v[1], v[2], v[3]}) : Json::array({v[0], v[1], v[2]}); edited = true; }
+                                } else if (ft == "String") {
+                                    char sb[128];
+                                    std::snprintf(sb, sizeof(sb), "%s", data.value(fn, std::string()).c_str());
+                                    if (ImGui::InputText(fn.c_str(), sb, sizeof(sb))) { data[fn] = sb; edited = true; }
+                                } else {
+                                    ImGui::TextDisabled("%s (%s): edit in the .timeline file", fn.c_str(), ft.c_str());
+                                }
+                                ImGui::PopID();
+                            }
                         }
                     }
                 }
+            } else if (timeline_.selMarker >= 0 && timeline_.selMarker < (int)tr["markers"].size()) {
+                Json& m = tr["markers"][(size_t)timeline_.selMarker];
+                char b1[64], b2[64], b3[128];
+                std::snprintf(b1, sizeof(b1), "%s", m.value("name", std::string()).c_str());
+                std::snprintf(b2, sizeof(b2), "%s", m.value("method", std::string()).c_str());
+                std::snprintf(b3, sizeof(b3), "%s", m.value("parameter", std::string()).c_str());
+                ImGui::Text("Marker");
+                ImGui::SetNextItemWidth(160);
+                if (ImGui::InputText("Name", b1, sizeof(b1))) { m["name"] = b1; edited = true; }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(160);
+                if (ImGui::InputTextWithHint("Method", "(name)", b2, sizeof(b2))) { m["method"] = b2; edited = true; }
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(160);
+                if (ImGui::InputText("Parameter", b3, sizeof(b3))) { m["parameter"] = b3; edited = true; }
+                double t = m.value("time", 0.0);
+                ImGui::SetNextItemWidth(100);
+                if (ImGui::InputDouble("Time", &t, 0, 0, "%.3f")) { m["time"] = std::max(0.0, t); edited = true; }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Delete Marker")) { tr["markers"].erase((size_t)timeline_.selMarker); timeline_.selMarker = -1; changed = true; }
+                ImGui::TextDisabled("The bound object receives SendMessage(method or name, parameter) when playback passes the marker.");
+            } else if (type == "Activation") {
+                std::string pp = tr.value("postPlayback", std::string("Revert"));
+                const char* opts[] = {"Active", "Inactive", "Revert", "LeaveAsIs"};
+                int cur = 2;
+                for (int k = 0; k < 4; ++k) if (pp == opts[k]) cur = k;
+                ImGui::SetNextItemWidth(140);
+                if (ImGui::Combo("Post-playback state", &cur, opts, 4)) { tr["postPlayback"] = opts[cur]; changed = true; }
+            } else {
+                ImGui::TextDisabled("Right-click a track lane to add clips (or drop .anim / audio assets on it). Drag clips to move them, their edges to trim.");
             }
-        } else if (timeline_.selMarker >= 0 && timeline_.selMarker < (int)tr["markers"].size()) {
-            Json& m = tr["markers"][(size_t)timeline_.selMarker];
-            char b1[64], b2[64], b3[128];
-            std::snprintf(b1, sizeof(b1), "%s", m.value("name", std::string()).c_str());
-            std::snprintf(b2, sizeof(b2), "%s", m.value("method", std::string()).c_str());
-            std::snprintf(b3, sizeof(b3), "%s", m.value("parameter", std::string()).c_str());
-            ImGui::Text("Marker");
-            ImGui::SetNextItemWidth(160);
-            if (ImGui::InputText("Name", b1, sizeof(b1))) { m["name"] = b1; edited = true; }
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(160);
-            if (ImGui::InputTextWithHint("Method", "(name)", b2, sizeof(b2))) { m["method"] = b2; edited = true; }
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(160);
-            if (ImGui::InputText("Parameter", b3, sizeof(b3))) { m["parameter"] = b3; edited = true; }
-            double t = m.value("time", 0.0);
-            ImGui::SetNextItemWidth(100);
-            if (ImGui::InputDouble("Time", &t, 0, 0, "%.3f")) { m["time"] = std::max(0.0, t); edited = true; }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Delete Marker")) { tr["markers"].erase((size_t)timeline_.selMarker); timeline_.selMarker = -1; changed = true; }
-            ImGui::TextDisabled("The bound object receives SendMessage(method or name, parameter) when playback passes the marker.");
-        } else if (type == "Activation") {
-            std::string pp = tr.value("postPlayback", std::string("Revert"));
-            const char* opts[] = {"Active", "Inactive", "Revert", "LeaveAsIs"};
-            int cur = 2;
-            for (int k = 0; k < 4; ++k) if (pp == opts[k]) cur = k;
-            ImGui::SetNextItemWidth(140);
-            if (ImGui::Combo("Post-playback state", &cur, opts, 4)) { tr["postPlayback"] = opts[cur]; changed = true; }
         } else {
-            ImGui::TextDisabled("Right-click a track lane to add clips (or drop .anim / audio assets on it). Drag clips to move them, their edges to trim.");
+            ImGui::TextDisabled("Select a clip or marker to edit it.");
         }
-    } else {
-        ImGui::TextDisabled("Select a clip or marker to edit it.");
+        if (dir) {
+            ImGui::Separator();
+            const char* wraps[] = {"Hold", "Loop", "None"};
+            ImGui::SetNextItemWidth(90);
+            if (ImGui::Combo("Wrap Mode", &dir->wrapMode, wraps, 3)) MarkChanged("Timeline Wrap");
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Play On Awake", &dir->playOnAwake)) MarkChanged("Timeline Play On Awake");
+        }
+        ImGui::EndChild();
     }
-    if (dir) {
-        ImGui::Separator();
-        const char* wraps[] = {"Hold", "Loop", "None"};
-        ImGui::SetNextItemWidth(90);
-        if (ImGui::Combo("Wrap Mode", &dir->wrapMode, wraps, 3)) MarkChanged("Timeline Wrap");
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Play On Awake", &dir->playOnAwake)) MarkChanged("Timeline Play On Awake");
-    }
-    ImGui::EndChild();
+    if (timelineChanged_) { changed = true; timelineChanged_ = false; }
+    if (timelineEdited_) { edited = true; timelineEdited_ = false; }
     if (edited) { timeline_.dirtyDoc = true; timeline_.editPending = true; }
     if (timeline_.editPending && !ImGui::IsMouseDown(0) && !io.WantTextInput) { timeline_.editPending = false; changed = true; }
     if (changed) TimelineSave();
