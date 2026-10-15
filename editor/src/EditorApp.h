@@ -9,6 +9,7 @@
 #include <set>
 
 #include "prism/Bench.h"
+#include "prism/DirectoryWatcher.h"
 #include "prism/Engine.h"
 #include "Gui.h"
 #include "prism/Model.h"
@@ -769,6 +770,7 @@ private:
         std::vector<VcsFile> files;
         std::unordered_map<std::string, VcsState> badges;       // path (files and folders) -> state
         std::map<std::string, std::string> locks;                // path -> owner
+        uint64_t badgeVersion = 0;                               // bumped when badges or locks change
         std::vector<std::string> selected, confirmRevert, opTouched;
         std::future<VcsSnapshot> status;
         std::future<VcsResult> op;
@@ -933,6 +935,8 @@ private:
     Vec2 sceneImageMin_{0, 0};
     bool sceneHovered_ = false, sceneFocused_ = false;
     bool gameHovered_ = false, gameFocused_ = false;
+    bool sceneShown_ = false, gameShown_ = false;   // the view's tab was drawn this frame (else it is not rendered)
+    std::unordered_map<ObjectId, std::pair<double, Json>> liveFieldCache_;   // script id -> (read at, values)
     // Game view (FR-PLY-02).
     struct GameViewSize { std::string name; int w = 0, h = 0; float aspect = 0; };   // fixed resolution, or aspect, or free
     std::vector<GameViewSize> gameSizes_;
@@ -980,6 +984,19 @@ private:
     void SavePreferences();
     FrameLimiter frameLimiter_;   // FPS lock (Preferences > Frame rate limit)
     static constexpr double kBackgroundFps = 10;   // edit mode while another application has focus
+    static constexpr double kIdleFps = 20;         // edit mode in front, no input for kIdleDelay seconds
+    static constexpr double kIdleDelay = 1.0;
+    uint64_t idleInputCount_ = 0;
+    double lastActivity_ = 0;
+    bool IsIdle();
+    void IdleWait();
+    // Asset folders are watched for changes instead of being rescanned twice a second.
+    static constexpr double kFullAssetCheck = 10.0;
+    DirectoryWatcher assetWatcher_;
+    bool pendingAssetChanges_ = true, pendingScriptChanges_ = true;
+    double lastFullAssetCheck_ = 0;
+    void PollAssetChanges(double t);
+    bool AnimationPreviewPlaying() const;
     void LimitFrameRate();   // waits out the rest of the frame when an FPS cap is set (Preferences > Frame rate limit)
     void DrawPreferences();
     bool showAnimation_ = false, showAnimator_ = false, showProfiler_ = false, profilerPaused_ = false, showLighting_ = false;

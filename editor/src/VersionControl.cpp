@@ -67,20 +67,25 @@ void EditorApp::VcsTick() {
         vcs_.history.clear();
         vcs_.nextRefresh = 0;
     }
-    if (!p) { vcs_.files.clear(); vcs_.badges.clear(); return; }
+    if (!p) {
+        vcs_.files.clear();
+        if (!vcs_.badges.empty()) { vcs_.badges.clear(); ++vcs_.badgeVersion; }
+        return;
+    }
     if (vcs_.status.valid() && vcs_.status.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         VcsSnapshot s = vcs_.status.get();
         vcs_.isRepo = s.isRepo;
         vcs_.available = s.available;
         vcs_.branch = s.branch;
         vcs_.files = std::move(s.files);
-        vcs_.badges.clear();
+        std::unordered_map<std::string, VcsState> badges;
         for (const VcsFile& f : vcs_.files) {
-            vcs_.badges[f.path] = f.state;
+            badges[f.path] = f.state;
             // Folders show that something inside changed.
             for (size_t k = f.path.find('/'); k != std::string::npos; k = f.path.find('/', k + 1))
-                vcs_.badges.emplace(f.path.substr(0, k), VcsState::Modified);
+                badges.emplace(f.path.substr(0, k), VcsState::Modified);
         }
+        if (badges != vcs_.badges) { vcs_.badges = std::move(badges); ++vcs_.badgeVersion; }
         if (!vcs_.diffPath.empty() && !vcs_.badges.contains(vcs_.diffPath)) { vcs_.diffPath.clear(); vcs_.diff.clear(); }
         vcs_.selected.erase(std::remove_if(vcs_.selected.begin(), vcs_.selected.end(),
                                            [&](const std::string& s2) { return !vcs_.badges.contains(s2); }), vcs_.selected.end());

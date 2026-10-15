@@ -597,6 +597,7 @@ void EditorApp::BuildVersionControlUI(UITKForm& f) {
             vcs_.locks.clear();
             if (p->Locks(root(), locks))
                 for (auto& l : locks) vcs_.locks[l.path] = l.lockedBy;
+            ++vcs_.badgeVersion;
         }
     }), [busy] { return !busy(); });
     f.EnableIf(f.Btn("Pull", [this] { VcsRun("Pull", [](VcsProvider& pr, const fs::path& r) { return pr.Pull(r); }); }), [busy] { return !busy(); });

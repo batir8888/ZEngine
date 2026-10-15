@@ -63,6 +63,15 @@ public:
     // Snapshot access for UI. `version` increases on every change.
     static std::vector<LogEntry> Snapshot();
     static uint64_t Version();
+    // Brings `mirror`, a copy of the log at `version` (~0: none yet), up to date and updates `version`: appends
+    // what was written since and drops what fell off the front. Returns how many entries were dropped from the
+    // front, or -1 when `mirror` was replaced as a whole (the log was cleared, or the copy was too old).
+    static long long Sync(std::vector<LogEntry>& mirror, uint64_t& version);
+    // Entries in the log now, by level (errors include exceptions).
+    struct Counts { size_t info = 0, warnings = 0, errors = 0; };
+    static Counts CountByLevel();
+    // The newest entry; false when the log is empty.
+    static bool Last(LogEntry& out);
     static void Clear();
     static void SetFile(const fs::path& path);   // empty: no log file
     // Waits until every message so far reached stdout and the log file (they are written on a background thread).

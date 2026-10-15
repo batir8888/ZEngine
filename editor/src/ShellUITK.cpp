@@ -198,9 +198,11 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
     f.EnableIf(play, [this] { return !safeMode_; });
     f.EnableIf(pause, playing);
     f.EnableIf(step, playing);
-    f.OnSync([play, pause, playing, paused] {
+    f.OnSync([play, pause, playing, paused, shown = -1]() mutable {
         play->EnableClass("tb-play--on", playing());
         pause->EnableClass("tb-pause--on", paused());
+        if (shown == (int)playing()) return;   // the glyph changes with the state only
+        shown = (int)playing();
         play->tooltip = playing() ? "Stop (Ctrl+P)" : "Play (Ctrl+P)";
         play->MarkDirtyRepaint();
     });
@@ -287,8 +289,10 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
             box(cx - 5, cy - 5, 10);
         }
     }, [hwnd] { PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0); }, "tb-cap");
-    f.OnSync([max, hwnd] {
-        bool z = IsZoomed(hwnd) != 0;
+    f.OnSync([max, hwnd, shown = -1]() mutable {
+        int z = IsZoomed(hwnd) != 0;
+        if (z == shown) return;
+        shown = z;
         max->tooltip = z ? "Restore Down" : "Maximize";
         max->MarkDirtyRepaint();
     });

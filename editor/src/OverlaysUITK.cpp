@@ -261,6 +261,7 @@ bool EditorApp::UpdateSceneOverlaysUITK(UITKCanvas& view) {
             auto* arrow = head->AddNew<VisualElement>();
             arrow->AddClass("scene-ov__arrow");
             std::string id = o.id;
+            arrow->liveContent = true;   // reads the overlay's collapsed state
             arrow->generateVisualContent = [this, id](Painter& p, const uitk::Rect& r) {
                 bool collapsed = false;
                 for (auto& ov : overlays_) if (ov.id == id) collapsed = ov.collapsed;

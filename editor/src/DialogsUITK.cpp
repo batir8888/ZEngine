@@ -404,11 +404,12 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
         icons::Id id = lastLogLevel_ >= 2 ? icons::Id::Error : lastLogLevel_ == 1 ? icons::Id::Warning : icons::Id::Info;
         icons::Draw(p, {4, (r.h - 14) * 0.5f, 14, 14}, id);
     };
-    f.OnSync([this, log] {
+    f.OnSync([this, log, shown = -2]() mutable {
         log->EnableClass("sb-log--warn", lastLogLevel_ == 1);
         log->EnableClass("sb-log--error", lastLogLevel_ >= 2);
         log->EnableClass("sb-log--icon", !lastLog_.empty());
-        log->MarkDirtyRepaint();
+        int state = lastLog_.empty() ? -1 : lastLogLevel_;   // what the icon shows
+        if (state != shown) { shown = state; log->MarkDirtyRepaint(); }
     });
     // Tasks summary (click: Background Tasks window).
     auto main = [this]() -> const BackgroundTask* {
@@ -422,6 +423,7 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
     task->RegisterCallback(EventType::Click, [this](Event&) { showTasks_ = true; });
     auto* icon = f.Add<VisualElement>();
     icon->AddClass("sb-task__icon");
+    icon->liveContent = true;   // spinner
     icon->generateVisualContent = [running](Painter& p, const Rect& r) {
         float cx = r.w * 0.5f, cy = r.h * 0.5f;
         if (running() > 0) {   // spinner
@@ -445,6 +447,7 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
     }, "sb-task__name");
     auto* bar = f.Add<VisualElement>();
     bar->AddClass("sb-task__bar");
+    bar->liveContent = true;    // progress
     bar->generateVisualContent = [main](Painter& p, const Rect& r) {
         const BackgroundTask* t = main();
         if (!t) return;
@@ -459,15 +462,20 @@ void EditorApp::BuildStatusBarUI(UITKForm& f) {
             p.FillRect({0, 0, r.w * v, r.h}, c, rad);
         }
     };
-    f.OnSync([icon, bar] { icon->MarkDirtyRepaint(); bar->MarkDirtyRepaint(); });
-    f.End();
+    f.End();   // icon and bar are liveContent: repainted every frame while the task box shows
     // Editor status (short messages, script errors) or the frame rate.
     Label* right = f.Text("", "sb-right");
-    f.OnSync([this, right] {
+    f.OnSync([this, right, shownAt = -1.0]() mutable {
         Engine& e = Engine::Get();
         std::string text;
         if (!e.ScriptsOk()) text = "Script errors — fix them to enter Play Mode";
-        else text = std::format("{:.0f} FPS", fpsSmooth_);
+        else {
+            // The frame rate is shown 4 times a second (a label changing every frame repaints the bar every frame).
+            double t = gui::GetTime();
+            if (t - shownAt < 0.25 && right->Text().ends_with(" FPS")) return;
+            shownAt = t;
+            text = std::format("{:.0f} FPS", fpsSmooth_);
+        }
         if (right->Text() != text) right->SetText(text);
         right->EnableClass("sb-right--error", !e.ScriptsOk());
     });

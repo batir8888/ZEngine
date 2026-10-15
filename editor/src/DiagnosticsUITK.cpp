@@ -60,6 +60,7 @@ void EditorApp::BuildProfilerUI(UITKForm& f) {
     graph->AddClass("prof-graph");
     auto* title = graph->AddNew<Label>("");
     title->AddClass("prof-graph__title");
+    graph->liveContent = true;   // profiler history
     graph->generateVisualContent = [](Painter& p, const Rect& r) {
         Profiler& prof = Profiler::Get();
         const Profiler::Track* frame = nullptr;
@@ -116,6 +117,7 @@ void EditorApp::BuildProfilerUI(UITKForm& f) {
         }
         auto* bar = row->AddNew<VisualElement>();
         bar->AddClass("prof-bar");
+        bar->liveContent = true;
         bar->generateVisualContent = [bar](Painter& p, const Rect& r) {
             float v = bar->userJson.value("v", 0.0f);
             float rad[4] = {3, 3, 3, 3};

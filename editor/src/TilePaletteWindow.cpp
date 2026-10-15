@@ -723,6 +723,7 @@ void EditorApp::BuildTilePaletteStatusUI(UITKForm& f) {
     f.BeginBox("tp-status");
     auto* brush = f.Add<VisualElement>();
     brush->AddClass("tp-brush");
+    brush->liveContent = true;   // the current brush
     brush->generateVisualContent = [this, &db](Painter& p, const Rect& r) {
         if (tiles_.brush.empty()) return;
         auto t = TileLibrary::Load(tiles_.brush[0].tile);

@@ -47,17 +47,14 @@ void EditorApp::UpdateBackgroundTasks() {
 void EditorApp::UpdateLastLog() {
     if (Log::Version() == statusLogVersion_) return;
     statusLogVersion_ = Log::Version();
-    auto all = Log::Snapshot();
-    logWarnings_ = logErrors_ = 0;
-    for (auto& e : all) {
-        if (e.level == LogLevel::Warning) ++logWarnings_;
-        else if (e.level == LogLevel::Error || e.level == LogLevel::Exception) ++logErrors_;
-    }
-    if (!all.empty()) {
-        lastLog_ = all.back().message;
-        size_t nl = lastLog_.find('\n');
-        if (nl != std::string::npos) lastLog_ = lastLog_.substr(0, nl);
-        lastLogLevel_ = (int)all.back().level;
+    Log::Counts counts = Log::CountByLevel();
+    logWarnings_ = (int)counts.warnings;
+    logErrors_ = (int)counts.errors;
+    LogEntry last;
+    if (Log::Last(last)) {
+        size_t nl = last.message.find('\n');
+        lastLog_ = nl == std::string::npos ? std::move(last.message) : last.message.substr(0, nl);
+        lastLogLevel_ = (int)last.level;
     } else {
         lastLog_.clear();
     }

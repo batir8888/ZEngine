@@ -399,20 +399,27 @@ void EditorApp::MainLoop() {
             SetStatus("Imported " + std::to_string(files.size()) + " file(s) into " + currentFolder_);
         }
 
-        auto now = std::chrono::steady_clock::now();
+        auto now =std::chrono::steady_clock::now();
         deltaTime_ = std::min(std::chrono::duration<float>(now - lastFrame_).count(), 0.25f);
         lastFrame_ = now;
         fpsSmooth_ = fpsSmooth_ * 0.95f + (1.0f / std::max(deltaTime_, 1e-4f)) * 0.05f;
 
         if (hasProject_) {
-            // Script hot reload (edit mode only).
+            // Asset refresh and script hot reload (edit mode only): only after the folder watcher saw a change.
             double t = gui::GetTime();
             if (engine.State() == PlayState::Edit && prefs_.autoRefresh && t - lastScriptPoll > 0.5) {
                 PRISM_PROFILE("Editor.AssetRefresh");
                 lastScriptPoll = t;
-                AssetDatabase::Get().Refresh();
-                if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
-                if (!engine.ScriptRebuildRunning() && engine.ScriptSourcesChanged()) engine.BeginRebuildScriptsAsync();
+                PollAssetChanges(t);
+                if (pendingAssetChanges_) {
+                    pendingAssetChanges_ = false;
+                    AssetDatabase::Get().Refresh();
+                    if (PrefabSystem::CheckForChanges(engine.GetScene())) engine.MarkSceneDirty();
+                }
+                if (pendingScriptChanges_ && !engine.ScriptRebuildRunning()) {
+                    pendingScriptChanges_ = false;
+                    if (engine.ScriptSourcesChanged()) engine.BeginRebuildScriptsAsync();
+                }
             }
             if (engine.PollScriptRebuild()) {
                 SetStatus(engine.ScriptsOk() ? "Scripts compiled" : "Script compilation failed — see Console", engine.ScriptsOk() ? 0 : 2);
@@ -432,7 +439,10 @@ void EditorApp::MainLoop() {
             // Script changes while playing (Preferences).
             if (engine.State() != PlayState::Edit && t - lastScriptPoll > 0.5 && prefs_.scriptChangesWhilePlaying != 0) {
                 lastScriptPoll = t;
-                if (engine.ScriptSourcesChanged()) {
+                PollAssetChanges(t);
+                bool check = pendingScriptChanges_;
+                pendingScriptChanges_ = false;
+                if (check && engine.ScriptSourcesChanged()) {
                     if (prefs_.scriptChangesWhilePlaying == 1) {
                         SetStatus("Reloading scripts...");
                         bool reloaded = engine.HotReloadScripts();
@@ -476,6 +486,7 @@ void EditorApp::MainLoop() {
         gui::SetWorkInsets(kMenuBarHeight + (hasProject_ && safeMode_ ? kSafeModeBarHeight : 0.0f), hasProject_ ? kStatusBarHeight : 0.0f);
         UIToolkitHost::playMode = hasProject_ && Engine::Get().State() != PlayState::Edit;
 
+        sceneShown_ = gameShown_ = false;   // set by the views drawn below
         if (hasProject_) {
             PRISM_PROFILE("Editor.UI");
             UpdateBackgroundTasks();
@@ -574,10 +585,14 @@ void EditorApp::MainLoop() {
         }
         if (!bench_ || benchPaced_) {
             // In the background (another application has focus) the editor only needs to keep up with file changes
-            // and background work: edit mode then runs at a low rate instead of drawing every frame.
+            // and background work: edit mode then runs at a low rate instead of drawing every frame. In front but
+            // idle (no input for a moment, nothing animating or running) it drops to kIdleFps and wakes up on the
+            // next input message.
             HWND fg = GetForegroundWindow();
             bool focused = fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle());
-            if (!focused && hasProject_ && engine.State() == PlayState::Edit && !automation_) frameLimiter_.Wait(kBackgroundFps);
+            bool editing = hasProject_ && engine.State() == PlayState::Edit && !automation_;
+            if (!focused && editing) frameLimiter_.Wait(kBackgroundFps);
+            else if (editing && IsIdle()) IdleWait();
             else LimitFrameRate();
         }
         if (!profilerPaused_ || bench_) {
@@ -645,6 +660,52 @@ void EditorApp::BenchFrame() {
     WriteTextFile(out, result.dump(2));
     Log::Info("Benchmark '{}': {:.2f} ms/frame avg, p95 {:.2f} ms -> {}", result["name"].get<std::string>(), result["frame"].value("avg", 0.0),
               result["frame"].value("p95", 0.0), Narrow(out.wstring()));
+}
+
+// Drains the watcher of Assets/ and the package folders into pendingAssetChanges_ / pendingScriptChanges_. Without
+// a working watcher, after lost events, and every kFullAssetCheck seconds (scripting defines, folders that cannot be
+// watched) everything counts as changed, as with plain polling.
+void EditorApp::PollAssetChanges(double t) {
+    auto& db = AssetDatabase::Get();
+    std::vector<fs::path> dirs{db.AssetsRoot()};
+    for (auto& [name, dir] : db.PackageMounts()) dirs.push_back(dir);
+    if (dirs != assetWatcher_.Watched()) {
+        assetWatcher_.Watch(dirs);
+        pendingAssetChanges_ = pendingScriptChanges_ = true;   // changes before the watch started
+        lastFullAssetCheck_ = t;
+        return;
+    }
+    std::vector<fs::path> changed;
+    bool complete = assetWatcher_.Active() && assetWatcher_.TakeChanges(changed);
+    if (!complete || t - lastFullAssetCheck_ > kFullAssetCheck) {
+        lastFullAssetCheck_ = t;
+        pendingAssetChanges_ = pendingScriptChanges_ = true;
+        return;
+    }
+    for (const fs::path& p : changed) {
+        pendingAssetChanges_ = true;
+        fs::path ext = p.extension();
+        // A folder renamed or deleted (no extension) can move scripts too.
+        if (ext == ".cs" || ext == ".asmdef" || ext == ".asmref" || ext.empty()) pendingScriptChanges_ = true;
+    }
+}
+
+bool EditorApp::IsIdle() {
+    double t = gui::GetTime();
+    // Anything that changes the picture without input keeps the editor at its full rate.
+    bool busy = !tasks_.empty() || particlePreviewId_ != 0 || AnimationPreviewPlaying() || testSession_.Running() ||
+                Engine::Get().ScriptRebuildRunning() || window_.IsClosed();
+    if (window_.InputCount() != idleInputCount_ || busy) {
+        idleInputCount_ = window_.InputCount();
+        lastActivity_ = t;
+    }
+    return t - lastActivity_ > kIdleDelay;
+}
+
+void EditorApp::IdleWait() {
+    frameLimiter_.Reset();
+    double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lastFrame_).count();
+    Window::WaitForMessages(1000.0 / kIdleFps - spent);
 }
 
 // FPS lock (Preferences > Frame rate limit).
