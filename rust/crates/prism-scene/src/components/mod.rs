@@ -3,6 +3,7 @@
 mod animation;
 mod audio;
 mod effects;
+mod navigation;
 mod physics;
 mod physics2d;
 mod post;
@@ -17,6 +18,10 @@ mod tests;
 pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, WindSource, WindZone};
+pub use navigation::{
+    NAV_AREA_JUMP, NAV_AREA_NOT_WALKABLE, NAV_AREA_WALKABLE, NAV_MAX_AREAS, NavBuildSettings, NavMeshAgent,
+    NavMeshModifier, NavMeshModifierVolume, NavMeshObstacle, NavMeshSurface, NavPathStatus, OffMeshLink,
+};
 pub use physics::{
     BoxCollider, COLLIDER_FAMILY, CapsuleCollider, CharacterController, ColliderBase, FixedJoint, HingeJoint,
     JOINT_FAMILY, JointBase, MeshCollider, Rigidbody, SphereCollider, SpringJoint, add_primitive_collider,
@@ -50,7 +55,8 @@ pub(crate) fn ref_id(j: &Json) -> Option<ObjectId> {
 /// Same names, order and `addable` flags as C++ `RegisterBuiltinComponents()`. The Transform is not a
 /// registered component here (it lives inside the GameObject; `Scene::add_component("Transform")` returns it).
 pub fn register_builtin_components() {
-    // C++ registers the Navigation components before Physics2D, and Tilemap and UIDocument after it (not ported yet).
+    navigation::register_navigation_components();
+    // C++ registers Tilemap and UIDocument after Physics2D (not ported yet).
     physics2d::register_physics2d_components();
     ComponentRegistry::register_type::<Camera>("Camera", true);
     ComponentRegistry::register_type::<Light>("Light", true);

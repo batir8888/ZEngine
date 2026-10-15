@@ -6,6 +6,12 @@ use super::*;
 use crate::{Component, ComponentRegistry, JsonReader, JsonWriter, Scene};
 
 const ALL: &[&str] = &[
+    "NavMeshSurface",
+    "NavMeshModifier",
+    "NavMeshModifierVolume",
+    "OffMeshLink",
+    "NavMeshObstacle",
+    "NavMeshAgent",
     "Rigidbody2D",
     "BoxCollider2D",
     "CircleCollider2D",
@@ -80,7 +86,8 @@ fn every_type_registered_and_round_trips() {
     assert!(!addable.iter().any(|n| n == "SkinnedMeshRenderer" || n == "Script"));
     let pos = |n: &str| addable.iter().position(|x| x == n).expect("addable");
     assert!(pos("Camera") < pos("Light") && pos("BoxCollider") < pos("Terrain") && pos("Terrain") < pos("AudioSource"));
-    // C++ registers the 2D physics components before Camera.
+    // C++ registers the navigation components first, then the 2D physics components, then Camera.
+    assert!(pos("NavMeshSurface") < pos("NavMeshAgent") && pos("NavMeshAgent") < pos("Rigidbody2D"));
     assert!(pos("Rigidbody2D") < pos("BuoyancyEffector2D") && pos("BuoyancyEffector2D") < pos("Camera"));
 }
 
