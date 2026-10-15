@@ -1,0 +1,15 @@
+[package]
+name = "prism-core"
+description = "Prism Engine core types: ids, GUIDs, JSON alias, logging, file helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
