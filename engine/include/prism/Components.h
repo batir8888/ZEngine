@@ -143,6 +143,16 @@ public:
     // Runtime overrides of custom-shader properties (MaterialPropertyBlock) and extra keywords; not saved.
     Json propertyBlock = Json::object();
     std::vector<std::string> keywords;
+
+    // Runtime (renderer): the mesh and material last resolved for `mesh` / `material`, kept until a reference or
+    // the asset caches change (AssetDatabase::CacheGeneration).
+    struct Resolved {
+        std::string meshRef, materialRef;
+        uint64_t generation = ~0ull;
+        std::shared_ptr<Mesh> mesh;
+        std::shared_ptr<Material> material;
+    };
+    mutable Resolved resolved;
 };
 
 // Height-field terrain: a grid mesh whose heights can be sculpted in the editor.

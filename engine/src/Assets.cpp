@@ -183,6 +183,7 @@ void AssetDatabase::SetProjectRoot(const fs::path& root) {
 }
 
 void AssetDatabase::InvalidateCaches() {
+    ++cacheGeneration_;
     meshCache_.clear();
     textureCache_.clear();
     materialCache_.clear();
@@ -783,6 +784,7 @@ bool AssetDatabase::SetTextureImportSettings(std::string_view path, const Textur
     j["importer"] = s.ToJson();
     if (!WriteTextFile(meta, j.dump(2) + "\n")) return false;
     textureCache_.erase(rec->guid.ToString());   // next LoadTexture reimports with the new settings
+    ++cacheGeneration_;
     ++version_;
     return true;
 }
@@ -1109,6 +1111,7 @@ bool AssetDatabase::SaveMaterial(const std::string& ref, const Material& m) {
     if (path.empty()) return false;
     bool ok = WriteTextFile(AbsolutePath(path), m.ToJson().dump(2) + "\n");
     materialCache_.erase(ref);
+    ++cacheGeneration_;
     return ok;
 }
 

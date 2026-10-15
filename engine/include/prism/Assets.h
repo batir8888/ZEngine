@@ -161,6 +161,9 @@ public:
     const AssetRecord* FindByPath(std::string_view projectRelativePath) const;
     const std::vector<AssetRecord>& All() const { return records_; }
     uint64_t Version() const { return version_; }
+    // Bumped whenever a cached mesh, texture or material may be replaced (caches dropped, a material saved, texture
+    // import settings changed): holders of resolved assets look them up again.
+    uint64_t CacheGeneration() const { return cacheGeneration_; }
 
     // Reference strings: "builtin:<Name>" or a 32-digit GUID.
     std::string RefFromPath(std::string_view projectRelativePath) const;
@@ -282,6 +285,7 @@ private:
     std::unordered_map<Guid, size_t, GuidHash> byGuid_;
     std::unordered_map<std::string, size_t> byPath_;
     uint64_t version_ = 0;
+    uint64_t cacheGeneration_ = 0;
 
     std::unordered_map<std::string, std::shared_ptr<Mesh>> meshCache_;
     std::unordered_map<std::string, std::shared_ptr<Texture>> textureCache_;
