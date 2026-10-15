@@ -1,8 +1,11 @@
 //! Micro benchmarks (port of tests/bench_micro.cpp) as a test with small counts: logging, scene serialization and
-//! queries, asset refresh and loading, UI Toolkit update/paint, and spawning in a running engine. Prints a table
-//! and writes the results as JSON to `PRISM_BENCH_MICRO_OUT` when set; the timings are not asserted, only that
-//! every benchmark ran and produced a positive value. The renderer benchmark is covered by prism-render's tests;
-//! the script benchmarks (transform access, SendMessage, GetComponent, Debug.Log from C#) need the C# bridge.
+//! queries, asset refresh and loading, UI Toolkit update/paint, spawning in a running engine, and C# scripts
+//! through the bridge (ticks of script-driven objects, Debug.Log, SendMessage, transform access, GetComponent; skipped
+//! without .NET). Prints a table and writes the results as JSON to `PRISM_BENCH_MICRO_OUT` when set; the timings are
+//! not asserted, only that every benchmark ran and produced a positive value (differences between two timings only
+//! have to be finite). The renderer benchmark is covered by prism-render's tests.
+
+mod common;
 
 use std::path::Path;
 use std::time::Instant;
@@ -12,7 +15,9 @@ use prism_core::Json;
 use prism_engine::{BenchRecorder, Engine, EngineConfig, create_project_on_disk};
 use prism_math::Vec3;
 use prism_platform::Profiler;
-use prism_scene::components::{BoxCollider, Light, MeshRenderer, Rigidbody, register_builtin_components};
+use prism_scene::components::{
+    BoxCollider, Light, MeshRenderer, Rigidbody, ScriptComponent, register_builtin_components,
+};
 use prism_scene::{Scene, SceneSerializer};
 use prism_ui::font::FontLibrary;
 use prism_ui::uitk::{DrawList, Label, Panel};
@@ -266,6 +271,153 @@ fn bench_spawn(r: &mut Results, dir: &Path) {
     engine.shutdown();
 }
 
+const BENCH_MOVER_CS: &str = r#"using PrismEngine;
+public class BenchMover : MonoBehaviour
+{
+    Vector3 start;
+    void Start() { start = transform.position; }
+    void Update()
+    {
+        transform.Rotate(0, 45f * Time.deltaTime, 0);
+        var p = start;
+        p.y += Mathf.Sin(Time.time * 2f + start.x) * 0.5f;
+        transform.position = p;
+    }
+}
+"#;
+
+const BENCH_OPS_CS: &str = r#"using PrismEngine;
+public class BenchSendMessage : MonoBehaviour
+{
+    int pings;
+    void Ping(float v) { pings++; }
+    void Update() { for (int i = 0; i < 100; i++) SendMessage("Ping", 1f); }
+}
+public class BenchTransformAccess : MonoBehaviour
+{
+    void Update()
+    {
+        var t = transform;
+        for (int i = 0; i < 1000; i++) { var p = t.position; p.x += 0.0001f; t.position = p; }
+    }
+}
+public class BenchGetComponent : MonoBehaviour
+{
+    void Update() { for (int i = 0; i < 1000; i++) GetComponent<MeshRenderer>(); }
+}
+"#;
+
+fn add_script(engine: &Engine, name: &str, ty: &str) -> prism_core::ObjectId {
+    let mut s = engine.scene().borrow_mut();
+    let go = s.create(name, None);
+    let c = s.add_component(go, "Script").unwrap();
+    s.get_as_mut::<ScriptComponent>(c).unwrap().script_type = ty.into();
+    go
+}
+
+/// C# scripts through the bridge: a scene of script-driven objects, Debug.Log from a script, and script API calls
+/// (the tick of one object making the calls, minus the tick of the same object with an empty Update).
+fn bench_scripts(r: &mut Results, dir: &Path) {
+    let Some(managed) = common::managed_dir() else {
+        println!("  scripting unavailable; script benchmarks skipped");
+        return;
+    };
+    let project = dir.join("scripts_project");
+    assert!(create_project_on_disk(&project, "ScriptBench"));
+    let scripts = project.join("Assets/Scripts");
+    common::write(&scripts.join("BenchMover.cs"), BENCH_MOVER_CS);
+    common::write(
+        &scripts.join("BenchLogger.cs"),
+        "using PrismEngine;\npublic class BenchLogger : MonoBehaviour { void Update() { for (int i = 0; i < 100; i++) Debug.Log(\"bench message \" + i); } }\n",
+    );
+    common::write(
+        &scripts.join("BenchEmpty.cs"),
+        "using PrismEngine;\npublic class BenchEmpty : MonoBehaviour { void Update() { } }\n",
+    );
+    common::write(&scripts.join("BenchOps.cs"), BENCH_OPS_CS);
+    let engine = Engine::new();
+    let cfg = EngineConfig {
+        project_root: project,
+        managed_dir: managed,
+        audio: false,
+        graphics: false,
+        ..Default::default()
+    };
+    assert!(engine.initialize(cfg));
+    assert!(engine.scripts_ok(), "{}", engine.script_diagnostics());
+    engine.new_scene("Bench");
+    const OBJECTS: usize = 200;
+    for i in 0..OBJECTS {
+        let go = add_script(&engine, &format!("S{i}"), if i < OBJECTS / 2 { "BenchMover" } else { "BenchEmpty" });
+        engine.scene().borrow_mut().transform_mut(go).local_position = Vec3::new((i % 40) as f32, 0.0, (i / 40) as f32);
+    }
+    let dt = 1.0 / 60.0;
+    assert!(engine.enter_play());
+    for _ in 0..10 {
+        engine.tick(dt);
+    }
+    let before = BenchRecorder::managed_gc_stats(&engine);
+    const TICKS: i32 = 30;
+    let tick = r.time("scripts.tick200", 0, TICKS, || engine.tick(dt), "ms/tick");
+    let after = BenchRecorder::managed_gc_stats(&engine);
+    if let (Some(a0), Some(a1)) = (before["allocated"].as_i64(), after["allocated"].as_i64()) {
+        r.record("scripts.managedAllocPerTick", (a1 - a0) as f64 / TICKS as f64, "bytes/tick");
+        let gen0 = after["gen0"].as_i64().unwrap_or(0) - before["gen0"].as_i64().unwrap_or(0);
+        r.record("scripts.gen0PerKTicks", gen0 as f64 * 1000.0 / TICKS as f64, "collections");
+    }
+    // The movers really ran through the bridge.
+    let moved = {
+        let s = engine.scene().borrow();
+        let go = s.find_by_name("S0").unwrap();
+        s.transform(go).local_rotation.to_euler().y.abs() > 1.0
+    };
+    assert!(moved, "BenchMover rotates its object through the bridge");
+    engine.exit_play();
+
+    // Debug.Log from a script: the same scene plus one object logging 100 messages per Update.
+    add_script(&engine, "Logger", "BenchLogger");
+    prism_core::log::set_file(Some(&dir.join("scripts.log"))).unwrap();
+    assert!(engine.enter_play());
+    for _ in 0..5 {
+        engine.tick(dt);
+    }
+    let t0 = Instant::now();
+    const LOG_TICKS: i32 = 10;
+    for _ in 0..LOG_TICKS {
+        engine.tick(dt);
+    }
+    prism_core::log::flush();
+    let per_tick = t0.elapsed().as_secs_f64() * 1000.0 / LOG_TICKS as f64;
+    r.record("scripts.debugLog", (per_tick - tick) / 100.0, "ms/message");
+    engine.exit_play();
+    prism_core::log::set_file(None).unwrap();
+
+    // Script API calls: one object running `ops` calls per Update, minus the tick of the same object with an empty
+    // Update.
+    let tick_with = |ty: &str| {
+        engine.new_scene("Ops");
+        let go = add_script(&engine, "Ops", ty);
+        engine.scene().borrow_mut().add_component(go, "MeshRenderer");
+        assert!(engine.enter_play());
+        for _ in 0..5 {
+            engine.tick(dt);
+        }
+        let t0 = Instant::now();
+        const N: i32 = 20;
+        for _ in 0..N {
+            engine.tick(dt);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / N as f64;
+        engine.exit_play();
+        ms
+    };
+    let empty = tick_with("BenchEmpty");
+    r.record("scripts.sendMessage", (tick_with("BenchSendMessage") - empty) * 1000.0 / 100.0, "us/call");
+    r.record("scripts.transformPosition", (tick_with("BenchTransformAccess") - empty) * 1000.0 / 2000.0, "us/call");
+    r.record("scripts.getComponent", (tick_with("BenchGetComponent") - empty) * 1000.0 / 1000.0, "us/call");
+    engine.shutdown();
+}
+
 fn bench_recorder() {
     let mut b = BenchRecorder::new("Frames", 2, 5);
     let mut frames = 0;
@@ -308,10 +460,23 @@ fn micro_benchmarks() {
     bench_asset_loading(&mut r, tmp.path());
     bench_uitk(&mut r);
     bench_spawn(&mut r, tmp.path());
+    bench_scripts(&mut r, tmp.path());
     bench_recorder();
+    // Differences between two timings (the cost of one part of a tick) only have to be finite.
+    const DIFFERENCES: [&str; 6] = [
+        "scripts.debugLog",
+        "scripts.sendMessage",
+        "scripts.transformPosition",
+        "scripts.getComponent",
+        "scripts.managedAllocPerTick",
+        "scripts.gen0PerKTicks",
+    ];
     for (name, v) in &r.0 {
         let x = v["value"].as_f64().unwrap();
-        assert!(x.is_finite() && (x > 0.0 || name.contains("extra")), "{name}: {x}");
+        assert!(
+            x.is_finite() && (x > 0.0 || name.contains("extra") || DIFFERENCES.contains(&name.as_str())),
+            "{name}: {x}"
+        );
     }
     if let Some(out) = std::env::var_os("PRISM_BENCH_MICRO_OUT") {
         let doc = json!({"app": "micro", "results": r.0});

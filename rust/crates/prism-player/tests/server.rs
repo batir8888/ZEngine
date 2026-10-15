@@ -4,8 +4,7 @@
 //!
 //! The process tests run the `prism-player` executable as the C++ test did. The script tests need .NET
 //! (PrismEngine.dll from `PRISM_MANAGED_DIR` or `dotnet build`; skipped without it). The C++ probe reads
-//! Application.isBatchMode and Application.dataPath, which go through the C# bridge: that test is ignored until the
-//! bridge provides them (`cargo test -p prism-player -- --ignored`).
+//! Application.isBatchMode and Application.dataPath through the C# bridge.
 
 mod common;
 
@@ -206,7 +205,6 @@ public class ServerProbe : MonoBehaviour
 
 /// The C++ smoke test as is: Application.isBatchMode and Application.dataPath come from the C# bridge.
 #[test]
-#[ignore = "needs the C# bridge (Application.isBatchMode, Application.dataPath)"]
 fn server_reports_batch_mode() {
     if managed_dir().is_none() {
         return;

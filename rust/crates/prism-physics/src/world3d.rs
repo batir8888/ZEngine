@@ -978,6 +978,18 @@ impl PhysicsWorld {
         let mut sim = Box::new(Sim::new(self.gravity));
         sim.sync_bodies(db, scene, &self.matrix);
         sim.structure_version = scene.active_version();
+        // Queries see the bodies before the first step (Box3D creates its proxies immediately): the colliders go
+        // into the broad phase's tree now; the first step's broad-phase update takes them as changed leaves.
+        let w = &mut sim.w;
+        let leaves: Vec<_> = w
+            .colliders
+            .iter()
+            .filter(|(_, c)| c.is_enabled())
+            .map(|(h, c)| (h, c.compute_broad_phase_aabb(&w.integration_parameters, &w.bodies)))
+            .collect();
+        for (h, aabb) in leaves {
+            w.broad_phase.set_aabb(&w.integration_parameters, h, aabb);
+        }
         self.sim = Some(sim);
     }
 

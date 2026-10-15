@@ -1,0 +1,223 @@
+//! The native function table called directly (no .NET needed): marshalling and return conventions of the object,
+//! component, property and transform functions, edit-mode picking, `engine_call` services (UI Toolkit elements,
+//! tilemaps, layers, scenes), and panics stopped at the boundary.
+
+use std::ffi::{CStr, CString, c_char};
+use std::path::Path;
+use std::rc::Rc;
+
+use prism_engine::{Engine, EngineConfig, create_project_on_disk, native_api};
+use prism_math::Vec3;
+use prism_scene::components::{MeshRenderer, ParticleSystem, ScriptComponent, Tilemap};
+use prism_script::NativeApi;
+
+fn engine(root: &Path) -> Rc<Engine> {
+    let e = Engine::new();
+    assert!(e.initialize(EngineConfig {
+        project_root: root.to_path_buf(),
+        audio: false,
+        graphics: false,
+        ..Default::default()
+    }));
+    e
+}
+
+fn c(s: &str) -> CString {
+    CString::new(s).unwrap()
+}
+
+/// `engine_call` with a 4 KiB string buffer: (return value, number result, string result).
+fn call(api: &NativeApi, service: &str, a1: &str, a2: &str, f: f32) -> (i32, f32, String) {
+    let mut result = -12345.0f32;
+    let mut buf = vec![0 as c_char; 4096];
+    let (s, k, v) = (c(service), c(a1), c(a2));
+    // SAFETY: NUL-terminated strings and a buffer of the given size.
+    let n = unsafe {
+        api.engine_call.unwrap()(s.as_ptr(), k.as_ptr(), v.as_ptr(), f, &mut result, buf.as_mut_ptr(), buf.len() as i32)
+    };
+    // SAFETY: the bridge terminates the string.
+    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
+    (n, result, text)
+}
+
+fn string(f: unsafe extern "C" fn(u32, *mut c_char, i32) -> i32, id: u32, cap: i32) -> (i32, String) {
+    let mut buf = vec![0 as c_char; cap.max(1) as usize];
+    // SAFETY: `cap` bytes.
+    let n = unsafe { f(id, buf.as_mut_ptr(), cap) };
+    // SAFETY: terminated by the bridge.
+    (n, unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+#[test]
+fn native_table_without_managed_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("BridgeProject");
+    assert!(create_project_on_disk(&root, "BridgeProject"));
+    let e = engine(&root);
+    let api = native_api();
+
+    // ---- objects ----
+    let name = c("Probe");
+    // SAFETY (whole test): the arguments follow the NativeApi conventions.
+    let go = unsafe { api.go_create.unwrap()(name.as_ptr(), 0) };
+    assert_ne!(go, 0);
+    let child = unsafe { api.go_create.unwrap()(std::ptr::null(), go) };
+    assert_eq!(e.scene().borrow().transform(child).parent(), Some(go));
+    assert_eq!(string(api.go_get_name.unwrap(), child, 64).1, "GameObject");
+    // Truncated copies report the full length.
+    assert_eq!(string(api.go_get_name.unwrap(), go, 3), (5, "Pr".into()));
+    assert_eq!(string(api.go_get_tag.unwrap(), go, 64).1, "Untagged");
+    let cube = unsafe { api.go_create_primitive.unwrap()(0) };
+    assert_eq!(unsafe { api.go_create_primitive.unwrap()(6) }, 0);
+    {
+        let s = e.scene().borrow();
+        assert_eq!(s.get(cube).unwrap().name, "Cube");
+        assert_eq!(s.get_component::<MeshRenderer>(cube).unwrap().mesh, "builtin:Cube");
+        assert!(s.find_component_by_name(cube, "BoxCollider").is_some());
+    }
+    // The Transform is component 0.
+    assert_eq!(unsafe { api.go_component_count.unwrap()(cube) }, 3);
+    let tf = unsafe { api.go_component_at.unwrap()(cube, 0) };
+    assert_eq!(tf, e.scene().borrow().transform(cube).id);
+    assert_eq!(string(api.comp_get_type.unwrap(), tf, 64).1, "Transform");
+    assert_eq!(
+        string(api.comp_get_type.unwrap(), unsafe { api.go_component_at.unwrap()(cube, 1) }, 64).1,
+        "MeshRenderer"
+    );
+    assert_eq!(unsafe { api.comp_get_game_object.unwrap()(tf) }, cube);
+    assert_eq!(unsafe { api.comp_get_enabled.unwrap()(tf) }, 1);
+    let tag = c("Player");
+    unsafe { api.go_set_tag.unwrap()(cube, tag.as_ptr()) };
+    assert_eq!(unsafe { api.go_find_with_tag.unwrap()(tag.as_ptr()) }, cube);
+
+    // ---- properties (through `describe`) ----
+    let light = unsafe { api.go_add_component.unwrap()(go, c("Light").as_ptr()) };
+    assert_ne!(light, 0);
+    let intensity = c("intensity");
+    assert_eq!(unsafe { api.prop_set_float.unwrap()(light, intensity.as_ptr(), 2.5) }, 1);
+    let mut f = 0.0;
+    assert_eq!(unsafe { api.prop_get_float.unwrap()(light, intensity.as_ptr(), &mut f) }, 1);
+    assert_eq!(f, 2.5);
+    assert_eq!(unsafe { api.prop_get_float.unwrap()(light, c("nope").as_ptr(), &mut f) }, 0);
+    let mut col = [0.0f32; 4];
+    assert_eq!(unsafe { api.prop_set_color.unwrap()(light, c("color").as_ptr(), [1.0, 0.5, 0.25, 1.0].as_ptr()) }, 1);
+    assert_eq!(unsafe { api.prop_get_color.unwrap()(light, c("color").as_ptr(), col.as_mut_ptr()) }, 1);
+    assert_eq!(col, [1.0, 0.5, 0.25, 1.0]);
+    // Transform properties; strings return -1 when missing.
+    assert_eq!(unsafe { api.prop_set_vec3.unwrap()(tf, c("position").as_ptr(), [1.0, 2.0, 3.0].as_ptr()) }, 1);
+    assert_eq!(e.scene().borrow().position(cube), Vec3::new(1.0, 2.0, 3.0));
+    let mut buf = [0 as c_char; 8];
+    assert_eq!(unsafe { api.prop_get_string.unwrap()(light, c("nope").as_ptr(), buf.as_mut_ptr(), 8) }, -1);
+    let mesh = unsafe { api.go_component_at.unwrap()(cube, 1) };
+    let mut mbuf = [0 as c_char; 64];
+    let n = unsafe { api.prop_get_string.unwrap()(mesh, c("mesh").as_ptr(), mbuf.as_mut_ptr(), 64) };
+    assert_eq!(n, "builtin:Cube".len() as i32);
+
+    // ---- transforms ----
+    unsafe { api.tf_set_parent.unwrap()(cube, go, 1) };
+    unsafe { api.tf_set_position.unwrap()(go, [10.0, 0.0, 0.0].as_ptr()) };
+    let mut p = [0.0f32; 3];
+    unsafe { api.tf_get_position.unwrap()(cube, p.as_mut_ptr()) };
+    assert_eq!(p, [11.0, 2.0, 3.0]);
+    unsafe { api.tf_get_local_position.unwrap()(cube, p.as_mut_ptr()) };
+    assert_eq!(p, [1.0, 2.0, 3.0]);
+    assert_eq!(unsafe { api.tf_child_count.unwrap()(go) }, 2);
+    assert_eq!(unsafe { api.tf_get_child.unwrap()(go, 1) }, cube);
+    assert_eq!(unsafe { api.tf_sibling_index.unwrap()(cube) }, 1);
+    let (n, ..) = call(&api, "tf.setSibling", &cube.to_string(), "", 0.0);
+    assert_eq!(n, 1);
+    assert_eq!(unsafe { api.tf_sibling_index.unwrap()(cube) }, 0);
+    // Unknown objects are ignored.
+    unsafe { api.tf_get_position.unwrap()(99999, p.as_mut_ptr()) };
+    assert_eq!(unsafe { api.go_exists.unwrap()(99999) }, 0);
+
+    // ---- edit-mode picking (no physics world) ----
+    let mut hit = [0.0f32; 7];
+    let mut obj = 0u32;
+    let r = unsafe {
+        api.phys_raycast.unwrap()(
+            [11.0, 20.0, 3.0].as_ptr(),
+            [0.0, -1.0, 0.0].as_ptr(),
+            0.0,
+            hit.as_mut_ptr(),
+            &mut obj,
+        )
+    };
+    assert!(r == 1 && obj == cube && (hit[0] - 17.5).abs() < 1e-3, "{hit:?}");
+
+    // ---- particles through comp_call ----
+    let ps = unsafe { api.go_add_component.unwrap()(go, c("ParticleSystem").as_ptr()) };
+    let mut res = 0.0;
+    let empty = c("");
+    assert_eq!(unsafe { api.comp_call.unwrap()(ps, c("Emit").as_ptr(), empty.as_ptr(), 5.0, &mut res) }, 1);
+    assert_eq!(unsafe { api.comp_call.unwrap()(ps, c("ParticleCount").as_ptr(), empty.as_ptr(), 0.0, &mut res) }, 1);
+    assert_eq!(res, 5.0);
+    assert_eq!(e.scene().borrow().get_as::<ParticleSystem>(ps).unwrap().particles.len(), 5);
+    assert_eq!(unsafe { api.comp_call.unwrap()(ps, c("Nope").as_ptr(), empty.as_ptr(), 0.0, &mut res) }, 0);
+
+    // ---- engine services ----
+    assert_eq!(call(&api, "app.isPlaying", "", "", 0.0).1, 0.0);
+    assert_eq!(call(&api, "layer.nameToLayer", "Water", "", 0.0).1, 4.0);
+    assert_eq!(call(&api, "layer.layerToName", "5", "", 0.0).2, "UI");
+    assert_eq!(call(&api, "no.such.service", "", "", 0.0).0, 0);
+    let script = e.scene().borrow_mut().add_component(go, "Script").unwrap();
+    let (n, _, _) = call(&api, "script.setFields", &script.to_string(), r#"{"speed": 3}"#, 0.0);
+    assert_eq!(n, 1);
+    assert!(e.scene_dirty());
+    assert_eq!(e.scene().borrow().get_as::<ScriptComponent>(script).unwrap().fields["speed"], 3);
+    let (n, _, text) = call(&api, "script.getFields", &script.to_string(), "", 0.0);
+    assert_eq!((n, text.as_str()), (12, r#"{"speed":3}"#)); // long replies: length + 1
+
+    // Tilemaps.
+    let map = {
+        let mut s = e.scene().borrow_mut();
+        let grid = s.create("Grid", None);
+        s.add_component(grid, "Grid");
+        let m = s.create("Map", Some(grid));
+        s.add_component(m, "Tilemap").unwrap()
+    };
+    let k = map.to_string();
+    assert_eq!(call(&api, "tile.box", &k, "0 0 2 1 0 builtin:white", 0.0).0, 1);
+    assert_eq!(call(&api, "tile.count", &k, "", 0.0).1, 6.0);
+    assert_eq!(call(&api, "tile.get", &k, "1 1", 0.0).2, "builtin:white");
+    assert_eq!(call(&api, "tile.bounds", &k, "", 0.0).2, "0 0 2 1");
+    assert_eq!(call(&api, "tile.toWorld", &k, "2 1", 0.0).2, "2.5 1.5 0");
+    assert_eq!(call(&api, "tile.toCell", &k, "-0.5 3.25 0", 0.0).2, "-1 3");
+    call(&api, "tile.set", &k, "1 1 0 -", 0.0);
+    assert_eq!(e.scene().borrow().get_as::<Tilemap>(map).unwrap().cell_count(), 5);
+
+    // UI Toolkit elements created, attached, styled, queried and released by handle.
+    let h = |s: &str, k: &str, v: &str| call(&api, s, k, v, 0.0);
+    let parent = h("uitk.create", "VisualElement", "").1 as u32;
+    let label = h("uitk.create", "Label", "").1 as u32;
+    assert!(parent != 0 && label != 0);
+    assert_eq!(h("uitk.type", &label.to_string(), "").2, "Label");
+    assert_eq!(h("uitk.add", &parent.to_string(), &label.to_string()).1, 1.0);
+    assert_eq!(h("uitk.add", &label.to_string(), &parent.to_string()).1, 0.0); // no cycles
+    assert_eq!(h("uitk.set", &label.to_string(), r#"{"k":"text","v":"Hello"}"#).1, 1.0);
+    assert_eq!(h("uitk.set", &label.to_string(), r#"{"k":"name","v":"title"}"#).1, 1.0);
+    assert_eq!(h("uitk.get", &label.to_string(), "text").2, r#""Hello""#);
+    assert_eq!(h("uitk.class", &label.to_string(), "+big").1, 1.0);
+    assert_eq!(h("uitk.query", &parent.to_string(), r#"{"class":"big"}"#).2, format!(r#"[[{label},"Label"]]"#));
+    assert_eq!(h("uitk.parent", &label.to_string(), "").2, format!(r#"[{parent},"VisualElement"]"#));
+    assert_eq!(h("uitk.get", &parent.to_string(), "text").2, "null"); // not a text element
+    assert_eq!(h("uitk.set", &parent.to_string(), r#"{"k":"no-such-attribute","v":1}"#).1, 0.0);
+    assert_eq!(h("uitk.on", &label.to_string(), "Click").1, 1.0);
+    assert_eq!(h("uitk.on", &label.to_string(), "Nope").1, 0.0);
+    assert_eq!(h("uitk.remove", &label.to_string(), "").1, 1.0); // detached, still alive for the script
+    assert_eq!(h("uitk.type", &label.to_string(), "").2, "Label");
+    // Play mode ending releases what scripts created and never attached.
+    assert!(e.enter_play());
+    e.exit_play();
+    assert_eq!(h("uitk.type", &label.to_string(), "").0, 0);
+
+    // ---- panics stop at the boundary ----
+    {
+        let _held = e.scene().borrow_mut(); // a bridge call cannot borrow the scene now
+        assert_eq!(unsafe { api.go_create.unwrap()(name.as_ptr(), 0) }, 0);
+        assert_eq!(unsafe { api.go_exists.unwrap()(go) }, 0);
+    }
+    assert_eq!(unsafe { api.go_exists.unwrap()(go) }, 1);
+    let errors = prism_core::log::snapshot().iter().filter(|l| l.message.contains("Native bridge: go_create")).count();
+    assert_eq!(errors, 1);
+}

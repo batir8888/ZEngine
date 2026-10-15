@@ -19,12 +19,16 @@
 //! # The C# bridge
 //!
 //! C++ reached everything through `Engine::Get()`. Here the thread's current engine is [`Engine::current`]
-//! (set by [`Engine::new`] and [`Engine::initialize`], or [`Engine::make_current`]). The bridge port provides
-//! its function table through [`EngineConfig::native_api`]; without one, managed code gets
-//! [`minimal_native_api`] (logging, time, quit, screen size, scene loading; every other function is a zero stub).
-//! [`Engine::add_reset_hook`] is where the bridge releases what scripts created (C++ `UITKBridgeReset`).
+//! (set by [`Engine::new`] and [`Engine::initialize`], or [`Engine::make_current`]). The [`bridge`] module (port of
+//! ScriptBridge.cpp and UITKBridge.cpp) implements every function of the native table; [`native_api`] is what
+//! managed code gets unless [`EngineConfig::native_api`] supplies another table ([`minimal_native_api`] is a stub
+//! table for tests: logging, time, quit, screen size, scene loading). The bridge releases what scripts created
+//! (C++ `UITKBridgeReset`) through a reset hook every engine registers ([`Engine::add_reset_hook`]). The editor
+//! plugs its GUI and services in with [`bridge::set_editor_hooks`], the owner of the renderer registers it for
+//! compute shaders with [`bridge::set_renderer`].
 
 mod bench;
+pub mod bridge;
 mod engine;
 mod native;
 mod scaffold;
@@ -32,6 +36,7 @@ mod settings;
 mod test_session;
 
 pub use bench::BenchRecorder;
+pub use bridge::native_api;
 pub use engine::{DebugLine, Engine, EngineConfig, PlayState, ResetHook, find_main_camera, hash_script_sources};
 pub use native::minimal_native_api;
 pub use scaffold::{create_project_on_disk, is_project_directory};

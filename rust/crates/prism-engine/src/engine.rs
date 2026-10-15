@@ -30,7 +30,6 @@ use prism_script::{
 use prism_ui::{FontLibrary, UiSystem, install_asset_font_resolver};
 use serde_json::json;
 
-use crate::native::minimal_native_api;
 use crate::settings::ProjectSettings;
 
 /// How the engine starts (C++ `Engine::Config`).
@@ -47,8 +46,7 @@ pub struct EngineConfig {
     pub audio: bool,
     /// False: dedicated servers (nothing is drawn; textures are not prefetched).
     pub graphics: bool,
-    /// The native function table handed to managed code. None: [`minimal_native_api`] (until the C# bridge is
-    /// ported, which provides the full table).
+    /// The native function table handed to managed code. None: the C# bridge ([`crate::native_api`]).
     pub native_api: Option<NativeApi>,
 }
 
@@ -320,6 +318,7 @@ impl Engine {
             cursor_lock: Cell::new(0),
         });
         e.make_current();
+        e.add_reset_hook(Box::new(|_| crate::bridge::reset())); // UI Toolkit elements scripts created
         e
     }
 
@@ -399,7 +398,7 @@ impl Engine {
         *self.config.borrow_mut() = cfg.clone();
 
         if !cfg.managed_dir.as_os_str().is_empty() {
-            let api = cfg.native_api.unwrap_or_else(minimal_native_api);
+            let api = cfg.native_api.unwrap_or_else(crate::bridge::native_api);
             self.scripts.set_editor(cfg.compile_scripts);
             self.scripts.set_execution_order(&self.settings.borrow().execution_order);
             if !self.scripts.initialize(&cfg.managed_dir, &api) {

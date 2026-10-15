@@ -327,6 +327,24 @@ fn terrain() {
 }
 
 #[test]
+fn queries_before_the_first_step() {
+    // Scripts query in Awake/Start, before the first step (Box3D proxies exist as soon as the body does); the
+    // early broad-phase entries must not hide the contacts that start with the first step.
+    let (mut s, mut db) = setup();
+    let g = ground(&mut s, 0.0);
+    let b = boxed(&mut s, "Crate", Vec3::new(0.0, 0.5, 3.0), Vec3::ONE, false);
+    s.add_component(b, "Rigidbody");
+    let mut w = PhysicsWorld::new();
+    w.initialize(&mut db, &mut s);
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    assert_eq!(w.raycast(Vec3::new(0.0, 20.0, 3.0), down, 0.0, -1, false).map(|h| h.object), Some(b));
+    assert_eq!(w.raycast(Vec3::new(5.0, 20.0, 0.0), down, 0.0, -1, false).map(|h| h.object), Some(g));
+    let all = run(&mut w, &mut db, &mut s, 30);
+    assert_eq!(count(&all, PhysicsEventKind::CollisionEnter, b, g), 1, "{all:?}");
+    assert!(near(s.position(b).y, 0.5, 0.05));
+}
+
+#[test]
 fn events_falling_ball() {
     // One CollisionEnter with the impact speed, no trigger events.
     let (mut s, mut db) = setup();

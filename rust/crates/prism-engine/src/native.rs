@@ -1,9 +1,8 @@
-//! The native function table handed to managed code until the C# bridge (C++ ScriptBridge.cpp / UITKBridge.cpp)
-//! is ported.
+//! A stub native function table for tests that run managed code without the C# bridge ([`crate::bridge`]).
 //!
 //! Managed code may call any entry of the table, so every slot is filled: logging, time and quit reach the
 //! current engine ([`crate::Engine::current`]); everything else is a stub that does nothing and returns zero
-//! (no object, false, 0.0). The bridge port replaces this table through [`crate::EngineConfig::native_api`].
+//! (no object, false, 0.0). Pass it through [`crate::EngineConfig::native_api`].
 
 use std::ffi::{CStr, c_char};
 
