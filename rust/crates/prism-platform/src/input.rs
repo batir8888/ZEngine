@@ -471,13 +471,16 @@ pub fn new_frame() {
 
 mod gamepad {
     use std::cell::RefCell;
+    use std::mem::ManuallyDrop;
 
     use gilrs::{Axis, Button, Gilrs};
 
     use super::GamepadSnapshot;
 
     thread_local! {
-        static GILRS: RefCell<Option<Option<Gilrs>>> = const { RefCell::new(None) };
+        // Never dropped: on Windows, thread-locals of the main thread are destroyed inside ExitProcess, where
+        // dropping Gilrs joins its poller thread that is already gone and aborts the process.
+        static GILRS: RefCell<ManuallyDrop<Option<Option<Gilrs>>>> = const { RefCell::new(ManuallyDrop::new(None)) };
     }
 
     /// Snapshot of the first connected controller (`None` when gamepad support is unavailable).

@@ -1,0 +1,18 @@
+//! Prism Player executable: see the `prism_player` library.
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // The game runs on a thread of its own, so that thread's locals (the gamepad poller of prism-platform's input)
+    // are dropped while the process is intact. Dropped at process exit instead, they would join a poller thread
+    // Windows has already stopped, and abort. macOS needs the window on the main thread.
+    #[cfg(not(target_os = "macos"))]
+    let code = std::thread::Builder::new()
+        .name("prism-player".into())
+        .stack_size(8 << 20)
+        .spawn(prism_player::player_main)
+        .map_or(101, |h| h.join().unwrap_or(101));
+    #[cfg(target_os = "macos")]
+    let code = prism_player::player_main();
+    ExitCode::from(code as u8)
+}
