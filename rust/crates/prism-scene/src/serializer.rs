@@ -91,16 +91,8 @@ impl SceneSerializer {
         }
         let mut comps = Vec::with_capacity(g.components().len() + 1);
         {
-            // The Transform is always first. Describe needs `&mut`; describing into a writer does not change
-            // the values, so a scratch copy of the local pose is enough.
-            let mut t = Transform {
-                local_position: g.transform.local_position,
-                local_rotation: g.transform.local_rotation,
-                local_scale: g.transform.local_scale,
-                ..Default::default()
-            };
-            let mut props = Map::new();
-            t.describe(&mut JsonWriter::new(&mut props));
+            // The Transform is always first.
+            let props = g.transform.props_json();
             let mut cj = Map::new();
             cj.insert("type".into(), Transform::TYPE_NAME.into());
             cj.insert("props".into(), Json::Object(props));

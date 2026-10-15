@@ -1,0 +1,495 @@
+//! Meshes, textures, materials and asset records.
+
+use prism_core::{Guid, Json};
+use prism_math::{Aabb, Color, Mat4, Vec2, Vec3, clamp};
+use serde_json::Map;
+
+/// Vertex layout shared with the import cache files (8 floats, like the C++ struct).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct Vertex {
+    pub position: Vec3,
+    pub normal: Vec3,
+    pub uv: Vec2,
+}
+
+/// Per-vertex skinning data: up to four joints (indices into the skin's joint list) with weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SkinWeight {
+    pub joints: [u8; 4],
+    pub weights: [f32; 4],
+}
+
+/// CPU mesh data. The renderer keeps its GPU copies itself (keyed by the shared mesh).
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub name: String,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub bounds: Aabb,
+    /// Empty for rigid meshes.
+    pub skin: Vec<SkinWeight>,
+    /// Inverse bind matrices, one per joint of the skin.
+    pub bind_poses: Vec<Mat4>,
+}
+
+impl Mesh {
+    pub fn is_skinned(&self) -> bool {
+        !self.skin.is_empty()
+    }
+
+    pub fn recalculate_bounds(&mut self) {
+        self.bounds = Aabb::default();
+        for v in &self.vertices {
+            self.bounds.encapsulate_point(v.position);
+        }
+    }
+
+    pub fn recalculate_normals(&mut self) {
+        for v in &mut self.vertices {
+            v.normal = Vec3::ZERO;
+        }
+        for t in self.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            let (pa, pb, pc) = (self.vertices[a].position, self.vertices[b].position, self.vertices[c].position);
+            let n = (pb - pa).cross(pc - pa);
+            self.vertices[a].normal += n;
+            self.vertices[b].normal += n;
+            self.vertices[c].normal += n;
+        }
+        for v in &mut self.vertices {
+            v.normal = v.normal.normalize();
+        }
+    }
+}
+
+/// Import settings of a texture file, stored in its .meta under "importer" (FR-AST-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureImportSettings {
+    /// 0 Default, 1 NormalMap, 2 Sprite.
+    pub texture_type: i32,
+    /// Color data; normal maps are always linear.
+    pub srgb: bool,
+    pub mipmaps: bool,
+    /// 0 repeat, 1 clamp, 2 mirror.
+    pub wrap: i32,
+    /// 0 point, 1 bilinear, 2 trilinear.
+    pub filter: i32,
+    /// Anisotropy for trilinear filtering (1 = off).
+    pub aniso: i32,
+    /// Larger images are downscaled by halving on import.
+    pub max_size: i32,
+    /// 0 none (RGBA8), 1 normal (BC1, or BC3 when the image has alpha; sizes multiple of 4).
+    pub compression: i32,
+}
+
+impl Default for TextureImportSettings {
+    fn default() -> Self {
+        Self {
+            texture_type: 0,
+            srgb: true,
+            mipmaps: true,
+            wrap: 0,
+            filter: 2,
+            aniso: 8,
+            max_size: 8192,
+            compression: 0,
+        }
+    }
+}
+
+const TEXTURE_TYPES: [&str; 3] = ["Default", "NormalMap", "Sprite"];
+const WRAPS: [&str; 3] = ["Repeat", "Clamp", "Mirror"];
+const FILTERS: [&str; 3] = ["Point", "Bilinear", "Trilinear"];
+
+impl TextureImportSettings {
+    pub const NORMAL_MAP: i32 = 1;
+    pub const SPRITE: i32 = 2;
+
+    pub fn to_json(&self) -> Json {
+        fn pick(names: &[&'static str; 3], v: i32) -> &'static str {
+            names[v.clamp(0, 2) as usize]
+        }
+        let mut j = Map::new();
+        j.insert("textureType".into(), pick(&TEXTURE_TYPES, self.texture_type).into());
+        j.insert("sRGB".into(), self.srgb.into());
+        j.insert("generateMipMaps".into(), self.mipmaps.into());
+        j.insert("wrapMode".into(), pick(&WRAPS, self.wrap).into());
+        j.insert("filterMode".into(), pick(&FILTERS, self.filter).into());
+        j.insert("anisoLevel".into(), self.aniso.into());
+        j.insert("maxSize".into(), self.max_size.into());
+        j.insert("compression".into(), if self.compression == 1 { "Normal" } else { "None" }.into());
+        Json::Object(j)
+    }
+
+    pub fn from_json(j: &Json) -> Self {
+        let mut s = Self::default();
+        let Some(o) = j.as_object() else { return s };
+        let pick = |key: &str, names: &[&str], def: i32| {
+            let v = o.get(key).and_then(Json::as_str).unwrap_or("");
+            names.iter().position(|n| *n == v).map_or(def, |i| i as i32)
+        };
+        let int = |key: &str, def: i32| o.get(key).and_then(Json::as_i64).map_or(def, |v| v as i32);
+        let flag = |key: &str, def: bool| o.get(key).and_then(Json::as_bool).unwrap_or(def);
+        s.texture_type = pick("textureType", &TEXTURE_TYPES, s.texture_type);
+        s.srgb = flag("sRGB", s.srgb);
+        s.mipmaps = flag("generateMipMaps", s.mipmaps);
+        s.wrap = pick("wrapMode", &WRAPS, s.wrap);
+        s.filter = pick("filterMode", &FILTERS, s.filter);
+        s.aniso = int("anisoLevel", s.aniso).clamp(1, 16);
+        s.max_size = int("maxSize", s.max_size).clamp(32, 16384);
+        s.compression = pick("compression", &["None", "Normal"], s.compression);
+        s
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum TextureFormat {
+    #[default]
+    Rgba8 = 0,
+    Bc1 = 1,
+    Bc3 = 2,
+}
+
+impl TextureFormat {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => TextureFormat::Bc1,
+            2 => TextureFormat::Bc3,
+            _ => TextureFormat::Rgba8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Texture {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    /// Size of the image file before `max_size` was applied.
+    pub source_width: i32,
+    pub source_height: i32,
+    pub srgb: bool,
+    pub mipmaps: bool,
+    /// See [`TextureImportSettings`].
+    pub wrap_mode: i32,
+    pub filter_mode: i32,
+    pub aniso_level: i32,
+    /// RGBA8, row-major, top row first (empty for compressed textures).
+    pub rgba: Vec<u8>,
+    pub format: TextureFormat,
+    /// Compressed textures: the mip chain (level 0 first; mipmaps were made on import).
+    pub mips: Vec<Vec<u8>>,
+}
+
+impl Default for Texture {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            width: 0,
+            height: 0,
+            source_width: 0,
+            source_height: 0,
+            srgb: true,
+            mipmaps: true,
+            wrap_mode: 0,
+            filter_mode: 2,
+            aniso_level: 8,
+            rgba: Vec::new(),
+            format: TextureFormat::Rgba8,
+            mips: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    pub name: String,
+    /// "Standard" (physically based, metallic/roughness), "Unlit", or the GUID of a .shader asset.
+    pub shader: String,
+    pub color: Color,
+    /// Texture asset reference, empty = none.
+    pub albedo_map: String,
+    /// Tangent-space normal map (+Y up), empty = none.
+    pub normal_map: String,
+    pub normal_scale: f32,
+    pub emission: Color,
+    /// Dielectric reflectance scale: F0 = 0.16 * specular (0.25 -> 4%).
+    pub specular: f32,
+    /// Legacy Blinn-Phong exponent; roughness is derived from it for old materials.
+    pub shininess: f32,
+    pub metallic: f32,
+    /// Perceptual roughness (0 mirror .. 1 diffuse).
+    pub roughness: f32,
+    /// glTF layout: G = roughness, B = metallic (linear), empty = none.
+    pub metallic_roughness_map: String,
+    /// R = ambient occlusion (linear), empty = none.
+    pub occlusion_map: String,
+    pub occlusion_strength: f32,
+    pub tiling: Vec2,
+    pub double_sided: bool,
+    /// 0 opaque, 1 cutout (alpha test), 2 transparent (alpha blend).
+    pub blend_mode: i32,
+    /// Alpha threshold for cutout.
+    pub cutoff: f32,
+    /// Custom shaders: property values by name (number, [x,y,z,w] or a texture reference).
+    pub shader_properties: Json,
+    /// Enabled keywords of a custom shader.
+    pub keywords: Vec<String>,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            shader: "Standard".into(),
+            color: Color::WHITE,
+            albedo_map: String::new(),
+            normal_map: String::new(),
+            normal_scale: 1.0,
+            emission: Color::BLACK,
+            specular: 0.25,
+            shininess: 32.0,
+            metallic: 0.0,
+            roughness: 0.5,
+            metallic_roughness_map: String::new(),
+            occlusion_map: String::new(),
+            occlusion_strength: 1.0,
+            tiling: Vec2::new(1.0, 1.0),
+            double_sided: false,
+            blend_mode: 0,
+            cutoff: 0.5,
+            shader_properties: Json::Object(Map::new()),
+            keywords: Vec::new(),
+        }
+    }
+}
+
+fn color_json(c: Color) -> Json {
+    Json::Array(vec![c.r.into(), c.g.into(), c.b.into(), c.a.into()])
+}
+
+impl Material {
+    pub fn is_custom_shader(shader: &str) -> bool {
+        shader.len() == 32
+    }
+
+    pub fn to_json(&self) -> Json {
+        const BLEND: [&str; 3] = ["Opaque", "Cutout", "Transparent"];
+        let mut j = Map::new();
+        j.insert("format".into(), "prism.material".into());
+        j.insert("version".into(), 1.into());
+        j.insert("shader".into(), self.shader.clone().into());
+        j.insert("color".into(), color_json(self.color));
+        j.insert("albedoMap".into(), self.albedo_map.clone().into());
+        j.insert("normalMap".into(), self.normal_map.clone().into());
+        j.insert("normalScale".into(), self.normal_scale.into());
+        j.insert("emission".into(), color_json(self.emission));
+        j.insert("specular".into(), self.specular.into());
+        j.insert("shininess".into(), self.shininess.into());
+        j.insert("metallic".into(), self.metallic.into());
+        j.insert("roughness".into(), self.roughness.into());
+        j.insert("metallicRoughnessMap".into(), self.metallic_roughness_map.clone().into());
+        j.insert("occlusionMap".into(), self.occlusion_map.clone().into());
+        j.insert("occlusionStrength".into(), self.occlusion_strength.into());
+        j.insert("tiling".into(), Json::Array(vec![self.tiling.x.into(), self.tiling.y.into()]));
+        j.insert("doubleSided".into(), self.double_sided.into());
+        j.insert("blendMode".into(), BLEND[self.blend_mode.clamp(0, 2) as usize].into());
+        j.insert("cutoff".into(), self.cutoff.into());
+        if self.shader_properties.as_object().is_some_and(|o| !o.is_empty()) {
+            j.insert("properties".into(), self.shader_properties.clone());
+        }
+        if !self.keywords.is_empty() {
+            j.insert("keywords".into(), self.keywords.clone().into());
+        }
+        Json::Object(j)
+    }
+
+    pub fn from_json(j: &Json, name: &str) -> Material {
+        let mut m = Material { name: name.to_owned(), ..Default::default() };
+        let Some(o) = j.as_object() else { return m };
+        let f = |k: &str, d: f32| o.get(k).and_then(Json::as_f64).map_or(d, |v| v as f32);
+        let s = |k: &str| o.get(k).and_then(Json::as_str).unwrap_or("").to_owned();
+        let col = |k: &str, d: Color| match o.get(k).and_then(Json::as_array) {
+            Some(a) if a.len() >= 3 => {
+                let n = |v: &Json| v.as_f64().unwrap_or(0.0) as f32;
+                Color::rgba(n(&a[0]), n(&a[1]), n(&a[2]), a.get(3).map_or(1.0, n))
+            }
+            _ => d,
+        };
+        m.shader = o.get("shader").and_then(Json::as_str).unwrap_or("Standard").to_owned();
+        m.color = col("color", m.color);
+        m.emission = col("emission", m.emission);
+        m.albedo_map = s("albedoMap");
+        m.normal_map = s("normalMap");
+        m.normal_scale = f("normalScale", 1.0);
+        m.specular = f("specular", m.specular);
+        m.shininess = f("shininess", m.shininess);
+        m.metallic = clamp(f("metallic", 0.0), 0.0, 1.0);
+        // Materials saved before physically based shading only have a Blinn-Phong exponent:
+        // alpha = sqrt(2 / (n + 2)), perceptual roughness = sqrt(alpha).
+        m.roughness = if o.contains_key("roughness") {
+            clamp(f("roughness", 0.5), 0.0, 1.0)
+        } else {
+            clamp((2.0 / (m.shininess.max(0.0) + 2.0)).sqrt().sqrt(), 0.0, 1.0)
+        };
+        m.metallic_roughness_map = s("metallicRoughnessMap");
+        m.occlusion_map = s("occlusionMap");
+        m.occlusion_strength = clamp(f("occlusionStrength", 1.0), 0.0, 1.0);
+        if let Some(t) = o.get("tiling").and_then(Json::as_array).filter(|t| t.len() >= 2) {
+            m.tiling = Vec2::new(t[0].as_f64().unwrap_or(0.0) as f32, t[1].as_f64().unwrap_or(0.0) as f32);
+        }
+        m.double_sided = o.get("doubleSided").and_then(Json::as_bool).unwrap_or(false);
+        m.blend_mode = match o.get("blendMode").and_then(Json::as_str).unwrap_or("Opaque") {
+            "Cutout" => 1,
+            "Transparent" => 2,
+            _ => 0,
+        };
+        m.cutoff = f("cutoff", 0.5);
+        if let Some(p) = o.get("properties").filter(|p| p.is_object()) {
+            m.shader_properties = p.clone();
+        }
+        if let Some(k) = o.get("keywords").and_then(Json::as_array) {
+            m.keywords = k.iter().filter_map(Json::as_str).map(str::to_owned).collect();
+        }
+        m
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AssetType {
+    #[default]
+    Unknown,
+    Folder,
+    Scene,
+    Prefab,
+    Mesh,
+    Texture,
+    Material,
+    Script,
+    Shader,
+    Audio,
+    Text,
+    Animation,
+    Controller,
+    Font,
+    Model,
+    AssemblyDefinition,
+    AudioMixer,
+    InputActions,
+    /// Imported by a C# ScriptedImporter.
+    Custom,
+    ComputeShader,
+    Timeline,
+    Tile,
+    TilePalette,
+    /// .uxml
+    VisualTreeAsset,
+    /// .uss
+    StyleSheet,
+}
+
+impl AssetType {
+    pub fn name(self) -> &'static str {
+        use AssetType::*;
+        match self {
+            Folder => "Folder",
+            Scene => "Scene",
+            Prefab => "Prefab",
+            Mesh => "Mesh",
+            Texture => "Texture",
+            Material => "Material",
+            Script => "Script",
+            Shader => "Shader",
+            ComputeShader => "Compute Shader",
+            Timeline => "Timeline",
+            Tile => "Tile",
+            TilePalette => "Tile Palette",
+            VisualTreeAsset => "UXML Document",
+            StyleSheet => "Style Sheet",
+            Audio => "Audio",
+            Text => "Text",
+            Animation => "Animation",
+            Controller => "Animator Controller",
+            Font => "Font",
+            Model => "Model",
+            AssemblyDefinition => "Assembly Definition",
+            AudioMixer => "Audio Mixer",
+            InputActions => "Input Actions",
+            Custom => "Custom",
+            Unknown => "Unknown",
+        }
+    }
+
+    /// The type of a file by its extension (with the dot, any case).
+    pub fn from_extension(ext: &str) -> AssetType {
+        use AssetType::*;
+        match ext.to_ascii_lowercase().as_str() {
+            ".scene" => Scene,
+            ".prefab" => Prefab,
+            ".obj" => Mesh,
+            ".png" | ".jpg" | ".jpeg" | ".bmp" | ".tga" => Texture,
+            ".mat" => Material,
+            ".anim" => Animation,
+            ".controller" => Controller,
+            ".ttf" | ".otf" => Font,
+            ".gltf" | ".glb" => Model,
+            ".cs" => Script,
+            ".hlsl" | ".shader" | ".shadergraph" | ".shadersubgraph" => Shader,
+            ".compute" => ComputeShader,
+            ".timeline" => Timeline,
+            ".tile" => Tile,
+            ".palette" => TilePalette,
+            ".uxml" => VisualTreeAsset,
+            ".uss" => StyleSheet,
+            ".wav" | ".ogg" | ".mp3" => Audio,
+            ".txt" | ".json" | ".md" => Text,
+            ".asmdef" | ".asmref" => AssemblyDefinition,
+            ".mixer" => AudioMixer,
+            ".inputactions" => InputActions,
+            _ => Unknown,
+        }
+    }
+
+    /// Asset files whose content is text that can mention other assets' GUIDs.
+    pub fn is_textual(self) -> bool {
+        use AssetType::*;
+        matches!(self, Scene | Prefab | Material | Animation | Controller | AudioMixer | InputActions | Text)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AssetRecord {
+    pub guid: Guid,
+    /// Project-relative, '/' separators, e.g. "Assets/Models/ship.obj".
+    pub path: String,
+    pub asset_type: AssetType,
+    pub is_folder: bool,
+}
+
+/// One entry of a memory snapshot (FR-DIA-02).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryItem {
+    pub category: String,
+    pub name: String,
+    pub id: String,
+    /// CPU (system memory).
+    pub bytes: u64,
+}
+
+/// One asset of a package file (FR-AST-12).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackageItem {
+    /// Path inside the package.
+    pub path: String,
+    /// GUID kept on import.
+    pub guid: String,
+    pub meta: String,
+    pub data: Vec<u8>,
+    /// Where it is written.
+    pub target: String,
+    /// 0 new, 1 replaces the asset with the same GUID, 2 path taken by another asset.
+    pub status: i32,
+    pub selected: bool,
+}

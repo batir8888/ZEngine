@@ -1,0 +1,296 @@
+//! Asset database: TestImportCache from tests/smoke_core.cpp, the asset-database part of
+//! tests/smoke_packages.cpp, references, duplication, packages, custom importers, materials,
+//! primitives and picking.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use prism_assets::*;
+use prism_core::{Json, files};
+use prism_math::{Color, Mat4, Quat, Ray, Vec3};
+use prism_scene::Scene;
+use prism_scene::components::{MeshRenderer, register_builtin_components};
+
+fn project() -> (tempfile::TempDir, AssetDatabase) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    (dir, db)
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    files::write_text_file(root.join(rel), text).unwrap();
+}
+
+#[test]
+fn import_cache_textures_and_meshes() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    let mut px = vec![0u8; 64 * 64 * 4];
+    for i in 0..64 * 64 {
+        px[i * 4..i * 4 + 4].copy_from_slice(&[(i % 64 * 4) as u8, (i / 64 * 4) as u8, 90, 255]);
+    }
+    assert!(save_png(&root.join("Assets/Grad.png"), 64, 64, &px));
+    write(root, "Assets/Tri.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n");
+    db.refresh();
+    let (tex, obj) = (db.ref_from_path("Assets/Grad.png"), db.ref_from_path("Assets/Tri.obj"));
+    let t0 = db.load_texture(&tex).unwrap();
+    assert!(t0.format == TextureFormat::Rgba8 && t0.rgba.len() == 64 * 64 * 4);
+    assert_eq!(&t0.rgba[4..8], &[4, 0, 90, 255]);
+    let mut s = db.texture_import_settings("Assets/Grad.png");
+    s.compression = 1;
+    assert!(db.set_texture_import_settings("Assets/Grad.png", &s));
+    let t1 = db.load_texture(&tex).unwrap();
+    assert!(
+        t1.format == TextureFormat::Bc1 && t1.rgba.is_empty() && t1.mips.len() == 7 && t1.mips[0].len() == 16 * 16 * 8
+    );
+    assert!(db.imported_dir(&tex).join("texture.ptex").exists());
+    db.invalidate_caches();
+    let t2 = db.load_texture(&tex).unwrap(); // from the cache
+    assert!(!Arc::ptr_eq(&t1, &t2) && t2.format == TextureFormat::Bc1 && t2.mips == t1.mips);
+    assert_eq!(db.import_textures(std::slice::from_ref(&tex), true), 0, "already loaded: nothing to do");
+    assert!(Arc::ptr_eq(&db.load_texture(&tex).unwrap(), &t2));
+    let m1 = db.load_mesh(&obj).unwrap();
+    assert!(m1.vertices.len() == 3 && db.imported_dir(&obj).join("mesh.pmesh").exists());
+    db.invalidate_caches();
+    let m2 = db.load_mesh(&obj).unwrap();
+    assert!(m2.vertices.len() == 3 && m2.indices == m1.indices && m2.vertices[1].position == m1.vertices[1].position);
+    // RH -> LH: X mirrored and the winding reversed.
+    assert_eq!(m1.vertices[1].position, Vec3::new(-1.0, 0.0, 0.0));
+    assert_eq!(m1.indices, [0, 2, 1]);
+
+    // Alpha picks BC3; max size halves; settings survive a JSON round trip.
+    let mut alpha = px.clone();
+    alpha[3] = 10;
+    assert!(save_png(&root.join("Assets/Alpha.png"), 64, 64, &alpha));
+    db.refresh();
+    let a = db.ref_from_path("Assets/Alpha.png");
+    let s = TextureImportSettings { compression: 1, max_size: 32, mipmaps: false, ..Default::default() };
+    assert_eq!(TextureImportSettings::from_json(&s.to_json()), s);
+    assert!(db.set_texture_import_settings("Assets/Alpha.png", &s));
+    let ta = db.load_texture(&a).unwrap();
+    assert!(ta.format == TextureFormat::Bc3 && ta.width == 32 && ta.source_width == 64 && ta.mips.len() == 1);
+    assert_eq!(ta.mips[0].len(), 8 * 8 * 16);
+    // Prefetch decodes on the workers.
+    db.invalidate_caches();
+    let _ = std::fs::remove_dir_all(db.imported_dir(&a));
+    assert_eq!(db.import_textures(&[a.clone(), tex.clone(), a.clone()], true), 1);
+}
+
+#[test]
+fn guids_are_stable_and_moves_are_reported() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    write(root, "Assets/Mats/Red.mat", &serde_json::to_string(&Material::default().to_json()).unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s2 = seen.clone();
+    db.set_import_hooks(ImportHooks {
+        import: None,
+        changed: Some(Box::new(move |imp, del, mov, from| {
+            s2.lock().unwrap().push(format!("{imp:?} {del:?} {mov:?} {from:?}"));
+            Vec::new()
+        })),
+    });
+    assert!(db.refresh());
+    let r = db.find_by_path("Assets/Mats/Red.mat").unwrap().clone();
+    assert!(r.asset_type == AssetType::Material && !r.guid.is_null());
+    assert!(db.find_by_path("Assets/Mats").unwrap().is_folder);
+    assert!(root.join("Assets/Mats/Red.mat.meta").exists() && root.join("Assets.meta").exists());
+    assert!(!db.refresh(), "nothing changed");
+    // A move keeps the GUID (the .meta moves along) and is reported to the postprocessors.
+    std::fs::rename(root.join("Assets/Mats/Red.mat"), root.join("Assets/Red.mat")).unwrap();
+    std::fs::rename(root.join("Assets/Mats/Red.mat.meta"), root.join("Assets/Red.mat.meta")).unwrap();
+    assert!(db.refresh());
+    assert_eq!(db.find_by_path("Assets/Red.mat").unwrap().guid, r.guid);
+    assert_eq!(db.path_from_ref(&r.guid.to_string()), "Assets/Red.mat");
+    assert_eq!(seen.lock().unwrap().last().unwrap(), r#"[] [] ["Assets/Red.mat"] ["Assets/Mats/Red.mat"]"#);
+    assert!(db.path_from_ref("builtin:Cube").is_empty());
+}
+
+#[test]
+fn references_duplicates_and_packages() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    let mut px = vec![255u8; 4 * 4 * 4];
+    px[0] = 1;
+    save_png(&root.join("Assets/Tex.png"), 4, 4, &px);
+    db.refresh();
+    let tex = db.ref_from_path("Assets/Tex.png");
+    let m = Material { albedo_map: tex.clone(), ..Default::default() };
+    write(root, "Assets/A.mat", &serde_json::to_string_pretty(&m.to_json()).unwrap());
+    db.refresh();
+    let mat = db.ref_from_path("Assets/A.mat");
+    write(root, "Assets/S.scene", &format!("{{\"material\": \"{mat}\", \"sub\": \"{tex}#tex0\"}}"));
+    db.refresh();
+    assert_eq!(db.dependencies("Assets/S.scene", false), ["Assets/A.mat", "Assets/Tex.png"]);
+    assert_eq!(db.dependencies("Assets/A.mat", true), ["Assets/Tex.png"]);
+    assert_eq!(db.find_references("Assets/Tex.png"), ["Assets/A.mat", "Assets/S.scene"]);
+
+    let dup = db.duplicate_asset("Assets/A.mat").unwrap();
+    assert_eq!(dup, "Assets/A 1.mat");
+    let d = db.find_by_path(&dup).unwrap();
+    assert_ne!(d.guid.to_string(), mat);
+
+    // Packages: export, then import into another project (GUIDs kept, path conflicts renamed).
+    let pkg = root.join("out.prismpackage");
+    db.export_package(&["Assets/A.mat".into(), "Assets/Tex.png".into(), "Assets".into()], &pkg).unwrap();
+    assert!(db.export_package(&["Assets".into()], &pkg).is_err());
+    let (dir2, mut db2) = project();
+    write(dir2.path(), "Assets/Tex.png", "a different asset at the same path");
+    db2.refresh();
+    let items = db2.read_package(&pkg).unwrap();
+    assert_eq!(
+        items.iter().map(|i| (i.path.as_str(), i.status)).collect::<Vec<_>>(),
+        [("Assets/A.mat", 0), ("Assets/Tex.png", 2)]
+    );
+    assert_eq!(db2.import_package(&items), 2);
+    assert_eq!(db2.ref_from_path("Assets/A.mat"), mat);
+    assert_eq!(db2.ref_from_path("Assets/Tex 1.png"), tex);
+    assert_eq!(db2.load_texture(&tex).unwrap().rgba[0], 1);
+    // Importing again replaces the assets where they are now.
+    let again = db2.read_package(&pkg).unwrap();
+    assert!(again.iter().all(|i| i.status == 1) && again[1].target == "Assets/Tex 1.png");
+}
+
+#[test]
+fn package_mounts_and_samples() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    write(root, "Packages/com.x.thing/package.json", r#"{"name": "com.x.thing", "version": "1.0.0"}"#);
+    write(root, "Packages/com.x.thing/Runtime/Thing.cs", "class Thing {}");
+    write(root, "Packages/com.x.thing/Samples~/Demo/Demo.cs", "class Demo {}");
+    db.set_project_root(root);
+    db.refresh();
+    assert!(db.find_by_path("Packages/com.x.thing/Runtime/Thing.cs").is_some());
+    assert!(db.find_by_path("Packages/com.x.thing").is_some() && db.find_by_path("Packages").is_some());
+    assert!(db.all().iter().all(|r| !r.path.contains("Samples~")));
+    assert!(db.absolute_path("Packages/com.x.thing/package.json").exists());
+    assert_eq!(db.package_of("Packages/com.x.thing/Runtime/Thing.cs"), "com.x.thing");
+    assert_eq!(db.package_of("Assets/x.cs"), "");
+    db.set_package_mounts(Vec::new());
+    db.refresh();
+    assert!(db.find_by_path("Packages/com.x.thing").is_none());
+}
+
+#[test]
+fn custom_importers_write_artifacts() {
+    let (dir, mut db) = project();
+    let root = dir.path().to_path_buf();
+    write(&root, "Assets/level.lvl", "3");
+    let runs = Arc::new(Mutex::new(0));
+    let r2 = runs.clone();
+    db.set_import_hooks(ImportHooks {
+        import: Some(Box::new(move |_path, _guid, out, _err| {
+            *r2.lock().unwrap() += 1;
+            let mesh = serde_json::json!({"name": "Tri", "positions": [0,0,0, 1,0,0, 0,1,0], "indices": [0,1,2]});
+            std::fs::write(out.join("tri.json"), mesh.to_string()).unwrap();
+            let manifest =
+                serde_json::json!({"main": "tri", "objects": [{"id": "tri", "kind": "mesh", "file": "tri.json"}]});
+            std::fs::write(out.join("manifest.json"), manifest.to_string()).unwrap();
+            true
+        })),
+        changed: None,
+    });
+    db.set_custom_importers(BTreeMap::from([(".lvl".to_owned(), 2)]));
+    assert_eq!(*runs.lock().unwrap(), 1);
+    let rec = db.find_by_path("Assets/level.lvl").unwrap().clone();
+    assert_eq!(rec.asset_type, AssetType::Custom);
+    let guid = rec.guid.to_string();
+    let m = db.import_manifest(&guid).unwrap();
+    assert_eq!(m["version"], Json::from(2));
+    let mesh = db.load_mesh(&format!("{guid}#tri")).unwrap();
+    assert_eq!((mesh.vertices.len(), mesh.indices.len()), (3, 3));
+    assert!(mesh.vertices[0].normal.length() > 0.9, "normals are computed when missing");
+    // Up to date: no reimport on refresh; a changed file reimports.
+    db.refresh();
+    assert_eq!(*runs.lock().unwrap(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    write(&root, "Assets/level.lvl", "4");
+    db.refresh();
+    assert_eq!(*runs.lock().unwrap(), 2);
+}
+
+#[test]
+fn materials_and_builtins() {
+    let (_dir, mut db) = project();
+    let def = db.load_material("builtin:Default").unwrap();
+    assert_eq!(def.color, Color::rgba(0.8, 0.8, 0.8, 1.0));
+    assert_eq!(db.load_material("builtin:Checker").unwrap().albedo_map, "builtin:Checker");
+    let soft = db.load_texture("builtin:Soft").unwrap();
+    assert!(soft.rgba[3] == 0 && soft.rgba[(32 * 64 + 32) * 4 + 3] > 240);
+    // Legacy materials derive roughness from the Blinn-Phong exponent.
+    let legacy = Material::from_json(&serde_json::json!({"shininess": 30.0, "blendMode": "Cutout"}), "Old");
+    assert!((legacy.roughness - (2.0f32 / 32.0).sqrt().sqrt()).abs() < 1e-6 && legacy.blend_mode == 1);
+    let m = Material { keywords: vec!["_EMISSION".into()], metallic: 0.5, ..Default::default() };
+    assert_eq!(Material::from_json(&m.to_json(), ""), m);
+    assert!(m.to_json().get("properties").is_none());
+
+    let path = db.create_material_asset("Assets", "Shiny");
+    let r = db.ref_from_path(&path);
+    let mut shiny = (*db.load_material(&r).unwrap()).clone();
+    shiny.color = Color::rgba(1.0, 0.0, 0.0, 1.0);
+    let generation = db.cache_generation();
+    assert!(db.save_material(&r, &shiny));
+    assert!(db.cache_generation() > generation);
+    assert_eq!(db.load_material(&r).unwrap().color, shiny.color);
+}
+
+#[test]
+fn primitives_are_closed_and_outward() {
+    for name in BUILTIN_MESHES {
+        let m = create_builtin_mesh(name).unwrap();
+        assert!(m.bounds.is_valid() && m.indices.len().is_multiple_of(3), "{name}");
+        // Every triangle faces away from the centre (front face clockwise from outside, left-handed).
+        for t in m.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (
+                m.vertices[t[0] as usize].position,
+                m.vertices[t[1] as usize].position,
+                m.vertices[t[2] as usize].position,
+            );
+            let n = (b - a).cross(c - a);
+            let centre = (a + b + c) / 3.0;
+            if n.length() > 1e-9 && name != "Plane" && name != "Quad" {
+                assert!(n.dot(centre) >= -1e-6, "{name}");
+            }
+        }
+    }
+    assert_eq!(create_builtin_mesh("Cube").unwrap().vertices.len(), 24);
+    assert!(create_builtin_mesh("Teapot").is_none());
+}
+
+#[test]
+fn raycast_hits_the_closest_mesh() {
+    register_builtin_components();
+    let (_dir, mut db) = project();
+    let mut scene = Scene::new();
+    let near = scene.create("Near", None);
+    let mr = scene.add_component(near, "MeshRenderer").unwrap();
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().mesh = "builtin:Cube".into();
+    scene.transform_mut(near).local_position = Vec3::new(0.0, 0.0, 5.0);
+    let far = scene.create("Far", None);
+    scene.add_component(far, "MeshRenderer");
+    {
+        let mut t = scene.transform_mut(far);
+        t.local_position = Vec3::new(0.0, 0.0, 10.0);
+        t.local_scale = Vec3::new(4.0, 4.0, 4.0);
+        t.local_rotation = Quat::euler(Vec3::new(0.0, 45.0, 0.0));
+    }
+    let ray = Ray { origin: Vec3::ZERO, dir: Vec3::FORWARD };
+    let hit = raycast(&mut db, &mut scene, &ray, 0.0, None).unwrap();
+    assert_eq!(hit.object, near);
+    assert!((hit.distance - 4.5).abs() < 1e-4 && (hit.normal - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
+    // Ignored and too-far objects.
+    let ignore = std::collections::HashSet::from([near]);
+    let h2 = raycast(&mut db, &mut scene, &ray, 0.0, Some(&ignore)).unwrap();
+    assert_eq!(h2.object, far);
+    assert!(raycast(&mut db, &mut scene, &ray, 4.0, None).is_none());
+    // Bounds and screen rays.
+    let b = hierarchy_bounds(&mut db, &mut scene, near).unwrap();
+    assert!((b.center() - Vec3::new(0.0, 0.0, 5.0)).length() < 1e-5);
+    let view = Mat4::look_at_lh(Vec3::ZERO, Vec3::FORWARD, Vec3::UP);
+    let proj = Mat4::perspective_fov_lh(1.0, 1.0, 0.1, 100.0);
+    let r = screen_ray(&view, &proj, 0.0, 0.0);
+    assert!((r.dir - Vec3::FORWARD).length() < 1e-4);
+}
