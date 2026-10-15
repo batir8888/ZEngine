@@ -37,11 +37,11 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
 | `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
 | `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger: with the editor) |
-| `prism-physics` | Physics, Physics2D (Rapier) | done (tilemap colliders: with the tilemap) |
+| `prism-physics` | Physics, Physics2D (Rapier) | done |
 | `prism-anim` | Animation, Model (glTF) | done |
 | `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
 | `prism-nav` | Navigation | done (project nav areas: with the engine) |
-| `prism-tilemap` | Tilemap | |
+| `prism-tilemap` | Tilemap | done |
 | `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | |
 | `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | |
 | `prism-engine` | Engine, TestSession, Bench | |
@@ -120,6 +120,13 @@ add Animators), and Font moves to `prism-ui`.
   `set_surface_data`). The project's navigation areas are passed in as `&[NavArea]` until the
   project settings are ported.
 
+- **Tilemaps.** Grid, Tilemap (cell storage and editing), TilemapRenderer and TilemapCollider2D live
+  in prism-scene; tile and palette assets, the process-wide tile library, rule / animation resolution
+  and collider shapes in prism-tilemap. 2D physics reads a TilemapCollider2D's polygons from the
+  component: `prism_tilemap::update_tilemap_colliders(db, scene)` refreshes them before each 2D
+  step (the C++ physics built them itself). The renderer draws tilemaps in the sprite pass with
+  the C++ chunk cache.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -136,7 +143,7 @@ add Animators), and Font moves to `prism-ui`.
 - Wireframe draw modes need `POLYGON_MODE_LINE` (desktop GPUs have it); BC textures need
   `TEXTURE_COMPRESSION_BC` (otherwise they are not drawn).
 - Not ported yet: the frame debugger (capture of draw events) and per-pass GPU timers, which come
-  with the editor; tilemaps are drawn once the tilemap module is ported.
+  with the editor.
 - Physics behaves like Rapier, not Box3D/Box2D: friction is averaged (Box: geometric mean),
   restitution takes the maximum, sleeping and contact softness follow Rapier, and the 3D character
   controller is Rapier's kinematic controller (collide and slide, autostep) with the C++ ground test
@@ -145,8 +152,7 @@ add Animators), and Font moves to `prism-ui`.
   per collider pair, no exit/enter when a collider is rebuilt); two triggers never see each other;
   one-way platforms keep a contact disabled until the bodies separate (Box2D re-checked each step);
   `move_position` of a kinematic body reaches the target in one step; ray casts starting inside a
-  shape hit at distance 0; convex polygons are not cut to 8 vertices. TilemapCollider2D comes with
-  the tilemap module.
+  shape hit at distance 0; convex polygons are not cut to 8 vertices.
 - The render-based checks of `smoke_model.cpp` (LOD groups, frustum culling of a model) are not
   ported yet; skinning is checked on the CPU in `prism-anim/tests/model.rs`.
 - Audio: stereo panning approximates miniaudio's spatializer (speakers at +-45 degrees, 0.2 floor);

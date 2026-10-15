@@ -2211,6 +2211,7 @@ dependencies = [
  "prism-math",
  "prism-platform",
  "prism-scene",
+ "prism-tilemap",
  "serde_json",
  "tempfile",
  "wgpu",
@@ -2223,6 +2224,19 @@ dependencies = [
  "prism-core",
  "prism-math",
  "serde_json",
+]
+
+[[package]]
+name = "prism-tilemap"
+version = "0.1.0"
+dependencies = [
+ "prism-assets",
+ "prism-core",
+ "prism-math",
+ "prism-physics",
+ "prism-scene",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

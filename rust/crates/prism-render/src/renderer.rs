@@ -13,7 +13,7 @@ use prism_core::{Json, ObjectId, log_error};
 use prism_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, Vec4, clamp, lerp};
 use prism_scene::Scene;
 use prism_scene::components::{
-    Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain,
+    Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
 };
 
 use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteVertex};
@@ -294,7 +294,7 @@ fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
     [add(c3, c0), sub(c3, c0), add(c3, c1), sub(c3, c1), c2, sub(c3, c2)]
 }
 
-fn box_in_planes(planes: &[Vec4; 6], b: &Aabb) -> bool {
+pub(crate) fn box_in_planes(planes: &[Vec4; 6], b: &Aabb) -> bool {
     planes.iter().all(|p| {
         let v = Vec3::new(
             if p.x >= 0.0 { b.max.x } else { b.min.x },
@@ -369,6 +369,7 @@ pub struct Renderer {
     pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
     pub(crate) next_compute_buffer: i32,
     lod: crate::sprites::LodState,
+    tilemaps: crate::tilemaps::TilemapCaches,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -474,6 +475,7 @@ impl Renderer {
             compute_buffers: HashMap::new(),
             next_compute_buffer: 1,
             lod: crate::sprites::LodState::default(),
+            tilemaps: Default::default(),
             gpu,
         })
     }
@@ -1178,6 +1180,7 @@ impl Renderer {
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
         self.meshes.prune();
         self.textures.prune();
+        self.tilemaps.begin_frame();
         self.stats = RendererStats::default();
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
 
@@ -1657,11 +1660,17 @@ impl Renderer {
             let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
             let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
             let mut verts: Vec<SpriteVertex> = Vec::new();
-            // (texture view, point filter, vertex count)
-            let mut batches: Vec<(Option<Arc<Texture>>, bool, u32)> = Vec::new();
+            let mut batches: Vec<crate::tilemaps::SpriteBatch> = Vec::new();
+            let now = crate::tilemaps::now();
             for id in order {
                 let go = scene.component_owner(id).expect("live");
                 if self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
+                    continue;
+                }
+                if scene.get_as::<TilemapRenderer>(id).is_some() {
+                    // Tilemap: one quad per cell, batched by texture.
+                    let t = &mut self.tilemaps;
+                    crate::tilemaps::append_tilemap(t, db, scene, id, now, &planes, &mut verts, &mut batches);
                     continue;
                 }
                 let world = scene.local_to_world(go);

@@ -1,0 +1,18 @@
+[package]
+name = "prism-tilemap"
+description = "Prism Engine tilemaps: tile and palette assets, rule and animated tiles, tilemap collider shapes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-core.workspace = true
+prism-math.workspace = true
+prism-scene.workspace = true
+prism-assets.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+prism-physics.workspace = true
+tempfile.workspace = true

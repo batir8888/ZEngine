@@ -21,6 +21,7 @@ prism-physics = { path = "crates/prism-physics" }
 prism-anim = { path = "crates/prism-anim" }
 prism-audio = { path = "crates/prism-audio" }
 prism-nav = { path = "crates/prism-nav" }
+prism-tilemap = { path = "crates/prism-tilemap" }
 rand = "0.8"
 tempfile = "3"
 winit = "0.30"

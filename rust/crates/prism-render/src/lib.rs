@@ -16,6 +16,7 @@ pub mod shadergraph;
 pub mod shaders;
 pub mod sprites;
 pub mod target;
+mod tilemaps;
 pub mod uniforms;
 
 pub use gpu::Gpu;

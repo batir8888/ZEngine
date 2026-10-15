@@ -12,6 +12,7 @@ prism-math.workspace = true
 prism-platform.workspace = true
 prism-scene.workspace = true
 prism-assets.workspace = true
+prism-tilemap.workspace = true
 serde_json.workspace = true
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "naga-ir"] }
 naga = { version = "30", features = ["spv-in"] }

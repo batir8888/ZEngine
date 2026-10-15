@@ -261,7 +261,7 @@ pub enum Collider2DRef<'a> {
     Capsule(&'a CapsuleCollider2D),
     Polygon(&'a PolygonCollider2D),
     Edge(&'a EdgeCollider2D),
-    // TilemapCollider2D plugs in here once the tilemap module is ported.
+    Tilemap(&'a super::TilemapCollider2D),
 }
 
 impl<'a> Collider2DRef<'a> {
@@ -274,8 +274,10 @@ impl<'a> Collider2DRef<'a> {
             Some(Self::Capsule(cap))
         } else if let Some(poly) = c.downcast_ref::<PolygonCollider2D>() {
             Some(Self::Polygon(poly))
+        } else if let Some(e) = c.downcast_ref::<EdgeCollider2D>() {
+            Some(Self::Edge(e))
         } else {
-            c.downcast_ref::<EdgeCollider2D>().map(Self::Edge)
+            c.downcast_ref::<super::TilemapCollider2D>().map(Self::Tilemap)
         }
     }
 
@@ -286,6 +288,7 @@ impl<'a> Collider2DRef<'a> {
             Self::Capsule(c) => &c.base,
             Self::Polygon(c) => &c.base,
             Self::Edge(c) => &c.base,
+            Self::Tilemap(c) => &c.base,
         }
     }
 }
