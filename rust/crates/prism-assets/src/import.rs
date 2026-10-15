@@ -333,6 +333,12 @@ pub fn compress_texture(t: &mut Texture) {
 }
 
 /// Decodes the job's file and applies its import settings.
+/// Decodes an encoded image (PNG, JPEG, ...) held in memory to RGBA8: (width, height, pixels).
+pub fn decode_image_bytes(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.into_rgba8();
+    Ok((img.width() as i32, img.height() as i32, img.into_raw()))
+}
+
 pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     let Ok(bytes) = files::read_binary_file(&job.file) else { return false };
     let img = match image::load_from_memory(&bytes) {

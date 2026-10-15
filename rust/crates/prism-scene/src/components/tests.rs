@@ -49,6 +49,7 @@ const ALL: &[&str] = &[
     "AudioSource",
     "AudioListener",
     "AudioReverbZone",
+    "Animator",
     "Script",
 ];
 

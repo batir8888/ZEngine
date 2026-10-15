@@ -38,7 +38,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
 | `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger: with the editor) |
 | `prism-physics` | Physics, Physics2D (Rapier) | done (tilemap colliders: with the tilemap) |
-| `prism-anim` | Animation, Model (glTF) | |
+| `prism-anim` | Animation, Model (glTF) | done |
 | `prism-audio` | Audio (miniaudio -> cpal) | |
 | `prism-nav` | Navigation | |
 | `prism-tilemap` | Tilemap | |
@@ -100,6 +100,14 @@ add Animators), and Font moves to `prism-ui`.
   Contact and trigger events are reference-counted per pair as in C++; the relative velocity of an
   impact uses the velocities from before the step.
 
+- **Animation.** Clips, controllers and models are loaded through `prism_anim::load_clip` /
+  `load_controller` / `load_model`; their caches live in `AnimAssets`, the asset database's
+  sub-asset provider (`prism_anim::install`), which also serves model meshes, textures and
+  materials ("<guid>#m0.0", "#tex0", "#mat0"). Crates reach their own provider through
+  `AssetDatabase::with_provider_as`. The `Animator` component lives in prism-scene. The
+  `AnimationSystem` and the shared pose helpers (`sample`, `apply_layers`) take the scene and the
+  asset database per call; resolved bindings are cached per system instead of in statics.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -127,5 +135,7 @@ add Animators), and Font moves to `prism-ui`.
   `move_position` of a kinematic body reaches the target in one step; ray casts starting inside a
   shape hit at distance 0; convex polygons are not cut to 8 vertices. TilemapCollider2D comes with
   the tilemap module.
-- Not ported with the asset database yet, because they belong to later crates: model, animation,
-  controller, audio-settings and mixer loading, and `CreateScriptAsset` (script templates).
+- The render-based checks of `smoke_model.cpp` (LOD groups, frustum culling of a model) are not
+  ported yet; skinning is checked on the CPU in `prism-anim/tests/model.rs`.
+- Not ported with the asset database yet, because they belong to later crates: audio-settings and
+  mixer loading, and `CreateScriptAsset` (script templates).

@@ -1,5 +1,6 @@
 //! Built-in components (port of Components.h / Components.cpp).
 
+mod animation;
 mod audio;
 mod effects;
 mod physics;
@@ -13,6 +14,7 @@ mod timeline;
 #[cfg(test)]
 mod tests;
 
+pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, WindSource, WindZone};
 pub use physics::{
@@ -75,6 +77,7 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<AudioSource>("AudioSource", true);
     ComponentRegistry::register_type::<AudioListener>("AudioListener", true);
     ComponentRegistry::register_type::<AudioReverbZone>("AudioReverbZone", true);
-    // C++ registers Animator (Animation.h) and the UI components (UI.h) here (not ported yet).
+    ComponentRegistry::register_type::<Animator>("Animator", true);
+    // C++ registers the UI components (UI.h) here (not ported yet).
     ComponentRegistry::register_type::<ScriptComponent>("Script", false); // added through the script picker
 }

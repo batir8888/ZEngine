@@ -1,0 +1,226 @@
+//! Animation assets in the asset database: models (glTF) and their sub-assets, animation clips (`.anim` and model
+//! clips "<guid>#anim<i>") and animator controllers (`.controller`). Port of the AssetDatabase functions
+//! LoadModel / LoadAnimationClip / LoadAnimatorController / Save* / CreateControllerAsset.
+//!
+//! The caches live in [`AnimAssets`], the asset database's [`SubAssetProvider`]: install it once with
+//! [`install`]. Without it, models and clips are loaded but not cached.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use prism_assets::{AssetDatabase, AssetType, Material, Mesh, SubAssetProvider, Texture};
+use prism_core::{Guid, Json, files, log_error};
+
+use crate::clip::AnimationClip;
+use crate::controller::AnimatorController;
+use crate::model::{ModelData, apply_model_import_settings, load_gltf, model_import_settings};
+
+/// Caches of models, clips and controllers; serves model meshes, textures and materials to the asset database.
+#[derive(Default)]
+pub struct AnimAssets {
+    models: HashMap<String, Option<Arc<ModelData>>>,
+    clips: HashMap<String, Option<Arc<AnimationClip>>>,
+    controllers: HashMap<String, Option<Arc<AnimatorController>>>,
+}
+
+/// Installs [`AnimAssets`] as the database's sub-asset provider.
+pub fn install(db: &mut AssetDatabase) {
+    db.set_provider(Some(Box::new(AnimAssets::default())));
+}
+
+fn is_model_guid(db: &AssetDatabase, guid: &str) -> bool {
+    db.find_by_guid(Guid::parse(guid)).is_some_and(|r| r.asset_type == AssetType::Model)
+}
+
+fn stem(path: &str) -> String {
+    Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn pretty(j: &Json) -> String {
+    serde_json::to_string_pretty(j).unwrap_or_default() + "\n"
+}
+
+/// Index after `prefix` in a sub-asset name ("anim3" -> 3).
+fn sub_index(sub: &str, prefix: &str) -> Option<usize> {
+    sub.strip_prefix(prefix)?.parse().ok()
+}
+
+fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
+    let path = db.path_from_ref(guid);
+    if path.is_empty() {
+        return None;
+    }
+    match load_gltf(&db.absolute_path(&path), guid) {
+        Ok(mut m) => {
+            apply_model_import_settings(&mut m, &model_import_settings(db, &path));
+            Some(Arc::new(m))
+        }
+        Err(e) => {
+            log_error!("Failed to import model '{path}': {e}");
+            None
+        }
+    }
+}
+
+impl AnimAssets {
+    fn model(&mut self, db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
+        if let Some(m) = self.models.get(guid) {
+            return m.clone();
+        }
+        let m = import_model(db, guid);
+        self.models.insert(guid.to_owned(), m.clone());
+        m
+    }
+}
+
+impl SubAssetProvider for AnimAssets {
+    fn handles(&self, db: &AssetDatabase, guid: &str) -> bool {
+        is_model_guid(db, guid)
+    }
+
+    /// "m<mesh>.<primitive>".
+    fn mesh(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Mesh>> {
+        let model = self.model(db, guid)?;
+        let (mi, pi) = sub.strip_prefix('m')?.split_once('.')?;
+        let (mi, pi): (usize, usize) = (mi.parse().ok()?, pi.parse().ok()?);
+        model.meshes.get(mi)?.primitives.get(pi)?.mesh.clone()
+    }
+
+    /// "tex<i>".
+    fn texture(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Texture>> {
+        let model = self.model(db, guid)?;
+        model.textures.get(sub_index(sub, "tex")?)?.clone()
+    }
+
+    /// "mat<i>", after the model's import settings: no materials, or embedded ones remapped to external ones.
+    fn material(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Material>> {
+        let model = self.model(db, guid)?;
+        let mat = model.materials.get(sub_index(sub, "mat")?)?.clone();
+        let settings = model_import_settings(db, &db.path_from_ref(guid));
+        if settings.materials == 1 {
+            return db.load_material("builtin:Default");
+        }
+        if let Some(m) = &mat
+            && let Some(r) = settings.remap.get(&m.name)
+            && let Some(ext) = db.load_material(r)
+        {
+            return Some(ext);
+        }
+        mat
+    }
+
+    fn invalidate(&mut self, guid: &str) {
+        let prefix = format!("{guid}#");
+        self.models.remove(guid);
+        self.clips.retain(|k, _| k != guid && !k.starts_with(&prefix));
+        self.controllers.remove(guid);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.models.clear();
+        self.clips.clear();
+        self.controllers.clear();
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// The imported model `guid` (cached when [`AnimAssets`] is installed).
+pub fn load_model(db: &mut AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
+    db.with_provider_as::<AnimAssets, _>(|p, db| p.model(db, guid)).unwrap_or_else(|| import_model(db, guid))
+}
+
+fn load_clip_uncached(db: &mut AssetDatabase, r: &str) -> Option<Arc<AnimationClip>> {
+    if let Some((guid, sub)) = r.split_once('#') {
+        // Custom importers produce no clips.
+        if !is_model_guid(db, guid) {
+            return None;
+        }
+        let model = load_model(db, guid)?;
+        return model.clips.get(sub_index(sub, "anim")?).cloned();
+    }
+    let path = db.path_from_ref(r);
+    if path.is_empty() {
+        return None;
+    }
+    let text = files::read_text_file(db.absolute_path(&path)).ok()?;
+    match serde_json::from_str::<Json>(&text) {
+        Ok(j) => Some(AnimationClip::from_json(&j, &stem(&path))),
+        Err(_) => {
+            log_error!("Animation '{path}' is not valid JSON");
+            None
+        }
+    }
+}
+
+/// An `.anim` file or a model clip ("<model guid>#anim<i>").
+pub fn load_clip(db: &mut AssetDatabase, r: &str) -> Option<Arc<AnimationClip>> {
+    if r.is_empty() {
+        return None;
+    }
+    if let Some(Some(c)) = db.with_provider_as::<AnimAssets, _>(|p, _| p.clips.get(r).cloned()) {
+        return c;
+    }
+    let clip = load_clip_uncached(db, r);
+    db.with_provider_as::<AnimAssets, _>(|p, _| p.clips.insert(r.to_owned(), clip.clone()));
+    clip
+}
+
+fn load_controller_uncached(db: &AssetDatabase, r: &str) -> Option<Arc<AnimatorController>> {
+    let path = db.path_from_ref(r);
+    if path.is_empty() {
+        return None;
+    }
+    let text = files::read_text_file(db.absolute_path(&path)).ok()?;
+    match serde_json::from_str::<Json>(&text) {
+        Ok(j) => Some(AnimatorController::from_json(&j, &stem(&path))),
+        Err(_) => {
+            log_error!("Animator controller '{path}' is not valid JSON");
+            None
+        }
+    }
+}
+
+pub fn load_controller(db: &mut AssetDatabase, r: &str) -> Option<Arc<AnimatorController>> {
+    if r.is_empty() {
+        return None;
+    }
+    if let Some(Some(c)) = db.with_provider_as::<AnimAssets, _>(|p, _| p.controllers.get(r).cloned()) {
+        return c;
+    }
+    let c = load_controller_uncached(db, r);
+    db.with_provider_as::<AnimAssets, _>(|p, _| p.controllers.insert(r.to_owned(), c.clone()));
+    c
+}
+
+pub fn save_clip(db: &mut AssetDatabase, r: &str, clip: &AnimationClip) -> bool {
+    let path = db.path_from_ref(r);
+    if path.is_empty() {
+        return false;
+    }
+    let ok = files::write_text_file(db.absolute_path(&path), &pretty(&clip.to_json())).is_ok();
+    db.with_provider_as::<AnimAssets, _>(|p, _| p.clips.remove(r));
+    ok
+}
+
+pub fn save_controller(db: &mut AssetDatabase, r: &str, controller: &AnimatorController) -> bool {
+    let path = db.path_from_ref(r);
+    if path.is_empty() {
+        return false;
+    }
+    let ok = files::write_text_file(db.absolute_path(&path), &pretty(&controller.to_json())).is_ok();
+    db.with_provider_as::<AnimAssets, _>(|p, _| p.controllers.remove(r));
+    ok
+}
+
+/// Writes an empty controller `<folder>/<name>.controller` (unique name) and returns its project path.
+pub fn create_controller_asset(db: &mut AssetDatabase, folder: &str, name: &str) -> String {
+    let rel = db.unique_path(folder, name, ".controller");
+    let c = AnimatorController { name: name.to_owned(), ..Default::default() };
+    let _ = files::write_text_file(db.absolute_path(&rel), &pretty(&c.to_json()));
+    db.refresh();
+    rel
+}

@@ -29,6 +29,8 @@ pub trait SubAssetProvider: Send {
     /// Drops cached imports of `guid`.
     fn invalidate(&mut self, guid: &str);
     fn invalidate_all(&mut self);
+    /// The provider as `Any`, for [`AssetDatabase::with_provider_as`].
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
 /// Runs the ScriptedImporter for `path`, writing artifacts and manifest.json into `out_dir`.
@@ -240,6 +242,17 @@ impl AssetDatabase {
             self.provider = Some(p);
         }
         Some(r)
+    }
+
+    /// Runs `f` with the installed provider when it is a `T` (the crate that owns the provider reaches its own
+    /// caches this way). `None` when there is no provider or it is another type.
+    pub fn with_provider_as<T: 'static, R>(&mut self, f: impl FnOnce(&mut T, &mut AssetDatabase) -> R) -> Option<R> {
+        let mut p = self.provider.take()?;
+        let r = p.as_any_mut().downcast_mut::<T>().map(|t| f(t, self));
+        if self.provider.is_none() {
+            self.provider = Some(p);
+        }
+        r
     }
 
     fn provider_handles(&self, guid: &str) -> bool {
