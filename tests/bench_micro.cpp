@@ -204,7 +204,18 @@ void BenchRender() {
     vp.cameraPos = {0, 30, -70};
     vp.drawDebugLines = false;
     std::vector<uint8_t> px;
-    Time("render.scene5k", 5, 60, [&] { r.RenderScene(scene, vp, *rt); });
+    double base = Time("render.scene5k", 5, 60, [&] { r.RenderScene(scene, vp, *rt); });
+    // One object spawned, drawn, despawned and drawn again: what the renderer pays for the structure changes.
+    double cycle = Time("render.spawnCycle5k", 5, 60, [&] {
+        GameObject* go = scene.Create("Spawned");
+        auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
+        mr->mesh = "builtin:Cube";
+        mr->material = "builtin:Red";
+        r.RenderScene(scene, vp, *rt);
+        scene.DestroyImmediate(go);
+        r.RenderScene(scene, vp, *rt);
+    }, "ms/cycle");
+    Record("render.spawnExtra5k", cycle - 2 * base, "ms");
     r.ReadbackRGBA(*rt, px);   // drain the GPU before the device goes away
     Record("render.drawCalls5k", r.Stats().drawCalls, "draws");
     r.Shutdown();
@@ -324,6 +335,68 @@ public class BenchGetComponent : MonoBehaviour
     engine.Shutdown();
 }
 
+// Spawning and despawning one object in a big running scene: the clone path scripts use (SaveSubtree + Instantiate),
+// then the systems that follow structural changes (physics sync, per-type component lists, script order) on the
+// next tick. Reported as the cost over a tick without a spawn.
+void BenchSpawn(const fs::path& dir) {
+    fs::path project = dir / "spawn_project";
+    std::error_code ec;
+    fs::remove_all(project, ec);
+    if (!CreateProjectOnDisk(project, "SpawnBench")) return;
+    Engine::Config cfg;
+    cfg.projectRoot = project;
+    cfg.audio = false;
+    cfg.graphics = false;
+    Engine& engine = Engine::Get();
+    if (!engine.Initialize(cfg)) {
+        std::printf("  engine unavailable; spawn benchmark skipped\n");
+        return;
+    }
+    engine.NewScene("Spawn");
+    Scene& scene = engine.GetScene();
+    Populate(scene, 5000);
+    for (int i = 0; i < 5000; i += 5) {   // 1000 colliders, 200 of them dynamic
+        GameObject* go = scene.Objects()[(size_t)i];
+        go->AddComponent("BoxCollider");
+        if (i % 25 == 0) go->AddComponent("Rigidbody");
+    }
+    GameObject* templ = scene.Create("Template");
+    static_cast<MeshRenderer*>(templ->AddComponent("MeshRenderer"))->mesh = "builtin:Cube";
+    templ->AddComponent("BoxCollider");
+    templ->AddComponent("Rigidbody");
+    Json doc = SceneSerializer::SaveSubtree(*templ);
+
+    auto clone = [&] {
+        auto roots = SceneSerializer::Instantiate(scene, doc, nullptr);
+        return roots.empty() ? nullptr : roots[0];
+    };
+    Time("spawn.instantiateDestroy5k", 5, 200, [&] {
+        scene.DestroyImmediate(clone());
+    });
+    Time("spawn.findAllAfterSpawn5k", 5, 100, [&] {
+        scene.DestroyImmediate(clone());
+        volatile size_t n = scene.View<MeshRenderer>().size() + scene.View<Collider>().size() + scene.View<Light>().size(); (void)n;
+    });
+
+    if (!engine.EnterPlay()) {
+        std::printf("  could not enter play mode; spawn tick benchmark skipped\n");
+        engine.Shutdown();
+        return;
+    }
+    const float dt = 1.0f / 60.0f;
+    for (int i = 0; i < 30; ++i) engine.Tick(dt);
+    double base = Time("spawn.tickBase5k", 10, 100, [&] { engine.Tick(dt); }, "ms/tick");
+    double cycle = Time("spawn.cycleTick5k", 10, 100, [&] {
+        GameObject* go = clone();
+        engine.Tick(dt);
+        scene.Destroy(go);
+        engine.Tick(dt);
+    }, "ms/cycle");
+    Record("spawn.extraPerCycle5k", cycle - 2 * base, "ms");
+    engine.ExitPlay();
+    engine.Shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -342,6 +415,7 @@ int main(int argc, char** argv) {
     BenchUitk();
     BenchRender();
     BenchScripts(dir);
+    BenchSpawn(dir);
 
     Json doc = Json::object({{"app", "micro"}, {"results", g_results}});
     WriteTextFile(out, doc.dump(2));
