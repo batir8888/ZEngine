@@ -359,6 +359,12 @@ void EditorApp::BuildProjectSettingsUI(UITKForm& f) {
     f.FloatAt("Fixed timestep", [] () -> float& { return PS().fixedTimestep; }, {}, 0.001f, 0.1f)->format = "%.4f";
     f.End();
 
+    // Shadows of the directional light: cascades split the view so near shadows stay sharp in large scenes.
+    f.BeginSection("Shadows");
+    f.RangeIntAt("Shadow cascades", [] () -> int& { return PS().shadowCascades; }, 1, 4);
+    f.FloatAt("Shadow distance", [] () -> float& { return PS().shadowDistance; }, {}, 1.0f, 100000.0f);
+    f.End();
+
     // Layers & collision matrix
     f.BeginSection("Layers & Collision Matrix", false);
     auto* names = f.Add<Foldout>("Layer names");

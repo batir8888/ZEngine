@@ -367,6 +367,11 @@ struct FrameCB {
     float lightShadow[8][4];
     float shadowParams[4];
     float localShadowVP[16][16];
+    float cascadeVP[4][16];
+    float cascadeSplits[4];
+    float cascadeParams[4];
+    float cascadeTexel[4];
+    float cameraFwd[4];
 };
 struct ObjectCB {
     float world[16];
@@ -401,6 +406,23 @@ void FillInstance(InstanceData& d, const Mat4& w, const Mat4* normals) {
 }
 
 void CopyMat(float* dst, const Mat4& m) { std::memcpy(dst, &m.m[0][0], 16 * sizeof(float)); }
+
+// pow(c, 2.2) for vertex colours (sprites, tiles, particles): a table with linear interpolation over [0, 1] (error
+// far below one 8-bit step), the exact function outside it.
+float GammaToLinear(float c) {
+    static constexpr int kSteps = 4096;
+    static const std::array<float, kSteps + 2> table = [] {
+        std::array<float, kSteps + 2> t{};
+        for (int i = 0; i <= kSteps + 1; ++i) t[(size_t)i] = std::pow(std::min(i, kSteps) / (float)kSteps, 2.2f);
+        return t;
+    }();
+    if (!(c > 0.0f)) return 0.0f;
+    if (c >= 1.0f) return std::pow(c, 2.2f);
+    float x = c * kSteps;
+    int i = (int)x;
+    float f = x - (float)i;
+    return table[(size_t)i] + (table[(size_t)i + 1] - table[(size_t)i]) * f;
+}
 void CopyColor(float* dst, const Color& c) { dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a; }
 
 // Compiled shaders are kept in %LOCALAPPDATA%/PrismEngine/ShaderCache, keyed by a hash of the (preprocessed) source,
@@ -984,19 +1006,24 @@ bool Renderer::Init(HWND hwnd, int width, int height) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = td.Height = kShadowSize;
         td.MipLevels = 1;
-        td.ArraySize = 1;
+        td.ArraySize = kShadowCascades;
         td.Format = DXGI_FORMAT_R32_TYPELESS;
         td.SampleDesc.Count = 1;
         td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
         if (FAILED(device_->CreateTexture2D(&td, nullptr, &shadowTex_))) return false;
-        D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
-        dv.Format = DXGI_FORMAT_D32_FLOAT;
-        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-        device_->CreateDepthStencilView(shadowTex_.Get(), &dv, &shadowDsv_);
+        for (int i = 0; i < kShadowCascades; ++i) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+            dv.Format = DXGI_FORMAT_D32_FLOAT;
+            dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+            dv.Texture2DArray.FirstArraySlice = (UINT)i;
+            dv.Texture2DArray.ArraySize = 1;
+            device_->CreateDepthStencilView(shadowTex_.Get(), &dv, &shadowDsv_[i]);
+        }
         D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = DXGI_FORMAT_R32_FLOAT;
-        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sv.Texture2D.MipLevels = 1;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        sv.Texture2DArray.MipLevels = 1;
+        sv.Texture2DArray.ArraySize = kShadowCascades;
         device_->CreateShaderResourceView(shadowTex_.Get(), &sv, &shadowSrv_);
     }
     // 1x1 white texture.
@@ -1040,7 +1067,8 @@ void Renderer::Shutdown() {
     compute_.clear();
     computeBuffers_.clear();
     if (g_current == this) g_current = nullptr;
-    shadowSrv_.Reset(); shadowDsv_.Reset(); shadowTex_.Reset();
+    shadowSrv_.Reset(); shadowTex_.Reset();
+    for (auto& d : shadowDsv_) d.Reset();
     localShadowSrv_.Reset(); localShadowTex_.Reset();
     for (auto& d : localShadowDsv_) d.Reset();
     samLinear_.Reset(); samShadow_.Reset();
@@ -1369,8 +1397,8 @@ void Renderer::MemoryItems(std::vector<MemoryItem>& out) {
     post(aoB_, "AO B");
     post(dofA_, "Depth of field A");
     post(dofB_, "Depth of field B");
-    if (shadowTex_) out.push_back({"Render Target", "Shadow map (" + std::to_string(kShadowSize) + "x" + std::to_string(kShadowSize) + ")", "shadow", 0,
-                                   (uint64_t)kShadowSize * kShadowSize * 4});
+    if (shadowTex_) out.push_back({"Render Target", "Shadow cascades (" + std::to_string(kShadowCascades) + " x " + std::to_string(kShadowSize) + "x" +
+                                   std::to_string(kShadowSize) + ")", "shadow", 0, (uint64_t)kShadowSize * kShadowSize * 4 * kShadowCascades});
     if (localShadowTex_)
         out.push_back({"Render Target", "Spot/point shadow maps (" + std::to_string(kLocalShadowSize) + "x" + std::to_string(kLocalShadowSize) + " x " +
                                             std::to_string(kLocalShadowSlices) + ")", "localshadow", 0,
@@ -1803,13 +1831,77 @@ bool Renderer::EnsureLocalShadowMap() {
     return true;
 }
 
-void Renderer::RenderShadowMap(const Vec3& lightDir, const Vec3& center, float radius, Mat4& outVP) {
+void Renderer::RenderCascades(const ViewParams& vp, const Vec3& lightDir, const AABB& sceneBounds, void* frameCB) {
+    FrameCB& f = *static_cast<FrameCB*>(frameCB);
+    const ProjectSettings& settings = Engine::Get().Settings();
+    int count = std::clamp(settings.shadowCascades, 1, kShadowCascades);
     Vec3 up = std::fabs(lightDir.y) > 0.98f ? Vec3{1, 0, 0} : Vec3{0, 1, 0};
-    Vec3 eye = center - lightDir * (radius * 2.0f);
-    Mat4 view = Mat4::LookAtLH(eye, center, up);
-    Mat4 proj = Mat4::OrthoLH(radius * 2.0f, radius * 2.0f, 0.1f, radius * 4.0f);
-    outVP = view * proj;
-    RenderShadowDepth(outVP, shadowDsv_.Get(), kShadowSize, nullptr, 0.0f);
+    float sceneRadius = std::max(Length(sceneBounds.Extents()), 1.0f);
+    // Camera frustum: the four corner rays from the near to the far plane, and the view direction.
+    Mat4 invVP = (vp.view * vp.proj).Inverse();
+    Vec3 nearC[4], farC[4];
+    for (int i = 0; i < 4; ++i) {
+        float x = (i & 1) ? 1.0f : -1.0f, y = (i & 2) ? 1.0f : -1.0f;
+        nearC[i] = invVP.Project({x, y, 0});
+        farC[i] = invVP.Project({x, y, 1});
+    }
+    Vec3 fwd = Normalize((farC[0] + farC[1] + farC[2] + farC[3]) - (nearC[0] + nearC[1] + nearC[2] + nearC[3]));
+    float d0 = Dot(nearC[0] - vp.cameraPos, fwd), d1 = Dot(farC[0] - vp.cameraPos, fwd);
+    float maxD = std::min(settings.shadowDistance, d1);
+    if (count == 1 || !(d1 > d0 + 1e-4f) || !(maxD > d0)) {
+        // One map fitted to the whole scene (the pre-cascade behaviour).
+        Vec3 center = sceneBounds.Center();
+        float r = sceneRadius;
+        Mat4 view = Mat4::LookAtLH(center - lightDir * (r * 2.0f), center, up);
+        Mat4 vpm = view * Mat4::OrthoLH(r * 2.0f, r * 2.0f, 0.1f, r * 4.0f);
+        RenderShadowDepth(vpm, shadowDsv_[0].Get(), kShadowSize, nullptr, 0.0f);
+        CopyMat(f.cascadeVP[0], vpm);
+        f.cascadeSplits[0] = 3.0e38f;
+        f.cascadeTexel[0] = 0.02f;   // normal offset 0.03, as before
+        f.cascadeParams[0] = 1.0f;
+        CopyMat(f.lightViewProj, vpm);
+        return;
+    }
+    // Split distances: the reference engine's defaults for 2 and 4 cascades, an even log/linear mix for 3.
+    static const float kSplits2[2] = {0.333f, 1.0f}, kSplits3[3] = {0.15f, 0.4f, 1.0f}, kSplits4[4] = {0.067f, 0.2f, 0.467f, 1.0f};
+    const float* fractions = count == 2 ? kSplits2 : count == 3 ? kSplits3 : kSplits4;
+    Mat4 lightRot = Mat4::LookAtLH({0, 0, 0}, lightDir, up);   // light space without translation (texel snapping)
+    Mat4 lightRotInv = lightRot.Inverse();
+    float prev = d0;
+    for (int c = 0; c < count; ++c) {
+        float sliceFar = d0 + (maxD - d0) * fractions[c];
+        // The slice's eight corners: bounding sphere (radius rounded so it does not change every frame).
+        Vec3 pts[8];
+        Vec3 center{0, 0, 0};
+        for (int i = 0; i < 4; ++i) {
+            Vec3 ray = farC[i] - nearC[i];
+            pts[i] = nearC[i] + ray * ((prev - d0) / (d1 - d0));
+            pts[i + 4] = nearC[i] + ray * ((sliceFar - d0) / (d1 - d0));
+        }
+        for (const Vec3& p : pts) center = center + p;
+        center = center * (1.0f / 8.0f);
+        float r = 0;
+        for (const Vec3& p : pts) r = std::max(r, Length(p - center));
+        r = std::ceil(r * 16.0f) / 16.0f;
+        float texel = 2.0f * r / kShadowSize;
+        // Stable cascades: the centre moves in whole shadow texels across the light's view plane.
+        Vec3 lc = lightRot.TransformPoint(center);
+        lc.x = std::floor(lc.x / texel) * texel;
+        lc.y = std::floor(lc.y / texel) * texel;
+        center = lightRotInv.TransformPoint(lc);
+        // Casters between the light and the slice count too: the near plane is pulled back past the scene.
+        float back = r + sceneRadius * 2.0f + Length(center - sceneBounds.Center());
+        Mat4 view = Mat4::LookAtLH(center - lightDir * back, center, up);
+        Mat4 vpm = view * Mat4::OrthoLH(r * 2.0f, r * 2.0f, 0.1f, back + r);
+        RenderShadowDepth(vpm, shadowDsv_[c].Get(), kShadowSize, nullptr, 0.0f);
+        CopyMat(f.cascadeVP[c], vpm);
+        f.cascadeSplits[c] = sliceFar;
+        f.cascadeTexel[c] = texel;
+        prev = sliceFar;
+    }
+    f.cascadeParams[0] = (float)count;
+    f.cascadeParams[1] = 0.1f;
+    CopyMat(f.lightViewProj, *reinterpret_cast<const Mat4*>(f.cascadeVP[0]));
 }
 
 namespace {
@@ -2381,13 +2473,12 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     };
 
     bool doShadow = vp.shadows && !lights.empty() && lights[0].type == 0 && lights[0].shadows && sceneBounds.IsValid();
-    Mat4 lightVP;
+    FrameCB cascades{};   // cascade constants, copied into the frame block below
     if (doShadow) {
-        float r = std::max(Length(sceneBounds.Extents()), 1.0f);
         ID3D11ShaderResourceView* nullSrv[2] = {nullptr, nullptr};
         context_->PSSetShaderResources(0, 2, nullSrv);
         Marker(L"Shadows");
-        RenderShadowMap(Normalize(lights[0].dir), sceneBounds.Center(), r, lightVP);
+        RenderCascades(vp, Normalize(lights[0].dir), sceneBounds, &cascades);
         EndMarker();
     }
 
@@ -2474,7 +2565,15 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     FrameCB f{};
     CopyMat(f.viewProj, viewProj);
     CopyMat(f.invViewProj, viewProj.Inverse());
-    CopyMat(f.lightViewProj, lightVP);
+    std::memcpy(f.lightViewProj, cascades.lightViewProj, sizeof(f.lightViewProj));
+    std::memcpy(f.cascadeVP, cascades.cascadeVP, sizeof(f.cascadeVP));
+    std::memcpy(f.cascadeSplits, cascades.cascadeSplits, sizeof(f.cascadeSplits));
+    std::memcpy(f.cascadeParams, cascades.cascadeParams, sizeof(f.cascadeParams));
+    std::memcpy(f.cascadeTexel, cascades.cascadeTexel, sizeof(f.cascadeTexel));
+    {
+        Vec3 fwd = Normalize(vp.view.Inverse().TransformDir({0, 0, 1}));
+        f.cameraFwd[0] = fwd.x; f.cameraFwd[1] = fwd.y; f.cameraFwd[2] = fwd.z;
+    }
     f.cameraPos[0] = vp.cameraPos.x; f.cameraPos[1] = vp.cameraPos.y; f.cameraPos[2] = vp.cameraPos.z; f.cameraPos[3] = 1;
     CopyColor(f.ambient, scene.settings.ambient);
     CopyColor(f.skyTop, scene.settings.skyTop);
@@ -2901,7 +3000,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             sprites.push_back({sp, texOf(sp->sprite), nullptr});
         }
         if (!sprites.empty()) {
-            auto lin = [](float c) { return std::pow(std::max(c, 0.0f), 2.2f); };
+            auto lin = GammaToLinear;
             context_->IASetInputLayout(layoutParticle_.Get());
             context_->VSSetShader(vsParticle_.Get(), nullptr, 0);
             context_->PSSetShader(psParticle_.Get(), nullptr, 0);
@@ -2910,7 +3009,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             context_->OMSetBlendState(bsAlpha_.Get(), bf, 0xFFFFFFFF);
             ID3D11SamplerState* sam = samUi_.Get();
             context_->PSSetSamplers(2, 1, &sam);
-            std::vector<PVert> verts;
+            std::vector<PVert>& verts = spriteVerts_;   // reused between frames
+            verts.clear();
             std::vector<SpriteBatch> batches;
             static const auto t0 = std::chrono::steady_clock::now();
             float now = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
@@ -3046,10 +3146,10 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
 
     // Particles: alpha / additive billboards after all geometry, depth tested but not written.
     {
-        struct PVert { float x, y, z, u, v, r, g, b, a; };
+        using PVert = SpriteVert;
         Vec3 camRight{vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0]};
         Vec3 camUp{vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1]};
-        auto lin = [](float c) { return std::pow(std::max(c, 0.0f), 2.2f); };
+        auto lin = GammaToLinear;
         context_->IASetInputLayout(layoutParticle_.Get());
         context_->VSSetShader(vsParticle_.Get(), nullptr, 0);
         context_->PSSetShader(psParticle_.Get(), nullptr, 0);
@@ -3057,7 +3157,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->OMSetDepthStencilState(dsLines_.Get(), 0);
         ID3D11SamplerState* ps = samUi_.Get();
         context_->PSSetSamplers(2, 1, &ps);
-        std::vector<PVert> verts;
+        std::vector<PVert>& verts = spriteVerts_;   // reused between frames
         for (ParticleSystem* sys : scene.View<ParticleSystem>()) {
             if (!vp.particles || !sys->enabled || !sys->gameObject->ActiveInHierarchy() || sys->particles.empty() || IsHidden(sys->gameObject)) continue;
             verts.clear();
