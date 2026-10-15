@@ -9,6 +9,8 @@
 
 namespace prism {
 
+struct AnimationEvent;
+
 struct ScriptFieldInfo {
     std::string name;
     std::string type;   // int, float, bool, string, Vector2, Vector3, Vector4, Color, enum, ref, list, struct
@@ -63,7 +65,12 @@ public:
     int CodeGeneration() const { return codeGeneration_; }
     Json Call(const Json& command);
     // Per-frame managed work (ManagedApi::FrameUpdate): 0 = input actions, 1 = timelines / playables.
-    void FrameUpdate(int phase, float dt);      // ManagedApi::Call
+    void FrameUpdate(int phase, float dt);
+    // An animation event on the scripts of `go` (ManagedApi::AnimationEvent, JSON fallback for older managed code).
+    void SendAnimationEvent(ObjectId go, const AnimationEvent& e);
+    // ManagedApi::EditorTick: sets `windows` to the {"windows":[...]} reply (null when no script windows are open).
+    // False when the managed code has no direct entry point (use the "editorTick" command then).
+    bool EditorTick(int flags, Json& windows);      // ManagedApi::Call
     // Code lifecycle / mode transition callbacks ([OnCodeLoaded], [OnEnteringPlayMode], ...).
     void Lifecycle(const char* event);
 

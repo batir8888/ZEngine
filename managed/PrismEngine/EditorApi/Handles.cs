@@ -61,6 +61,7 @@ namespace PrismEditor
                 try { f(lastActiveSceneView); } catch (Exception e) { Debug.LogException(e); }
         }
         internal static void ClearEvents() => duringSceneGui = null;
+        internal static bool HasSubscribers => duringSceneGui != null;
     }
 
     public static class HandleUtility
@@ -459,7 +460,11 @@ namespace PrismEditor
                 }
             Handles.Reset();
             ScriptHost.SyncEditModeInstances();
-            return "{\"used\":" + (ev.used ? "true" : "false") + ",\"changes\":[" + string.Join(",", changes) + "]}";
+            // "idle": nothing draws in the Scene view (no duringSceneGui handler, tool or OnSceneGUI); the editor may
+            // then skip this command for a while.
+            bool idle = !SceneView.HasSubscribers && tool.Length == 0 &&
+                        (!root.TryGetProperty("comps", out JsonElement cs) || cs.ValueKind != JsonValueKind.Array || cs.GetArrayLength() == 0);
+            return "{\"used\":" + (ev.used ? "true" : "false") + ",\"idle\":" + (idle ? "true" : "false") + ",\"changes\":[" + string.Join(",", changes) + "]}";
         }
     }
 }

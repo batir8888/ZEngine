@@ -1,5 +1,7 @@
 #include "prism/ScriptSystem.h"
 
+#include "prism/Animation.h"
+
 #include "prism/Physics.h"
 
 namespace prism {
@@ -370,6 +372,7 @@ void ScriptSystem::CreateInstance(Scene& scene, ScriptComponent& sc) {
     }
     sc.managedHandle = h;
     sc.created = true;
+    sc.messageMask = runtime_.Api().MessageMask ? runtime_.Api().MessageMask(h) : ~0;
     runtime_.Api().ApplyFields(h, fieldsJson.c_str());
     (void)scene;
 }
@@ -461,16 +464,38 @@ void ScriptSystem::Update(Scene& scene) {
 
 void ScriptSystem::LateUpdate(Scene& scene) {
     if (!playing_) return;
+    constexpr int bit = 1 << (int)ScriptMessage::LateUpdate;
     ForEachScript(scene, [&](ScriptComponent& sc) {
-        if (sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::LateUpdate);
+        if ((sc.messageMask & bit) && sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::LateUpdate);
     });
 }
 
 void ScriptSystem::FixedUpdate(Scene& scene) {
     if (!playing_) return;
+    constexpr int bit = 1 << (int)ScriptMessage::FixedUpdate;
     ForEachScript(scene, [&](ScriptComponent& sc) {
-        if (sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::FixedUpdate);
+        if ((sc.messageMask & bit) && sc.created && sc.started && sc.enabled && sc.gameObject->ActiveInHierarchy()) Send(sc, ScriptMessage::FixedUpdate);
     });
+}
+
+bool ScriptSystem::EditorTick(int flags, Json& windows) {
+    if (!Ready() || !runtime_.Api().EditorTick) return false;
+    char buf[8192];
+    int n = runtime_.Api().EditorTick(flags, buf, (int)sizeof(buf));
+    if (n <= 0) windows = Json();
+    else if (n < (int)sizeof(buf)) windows = Json::parse(std::string_view(buf, (size_t)n), nullptr, false);
+    else windows = Call(Json::object({{"cmd", "fetch"}}));   // the reply did not fit
+    return true;
+}
+
+void ScriptSystem::SendAnimationEvent(ObjectId go, const AnimationEvent& e) {
+    if (!Ready()) return;
+    if (runtime_.Api().AnimationEvent) {
+        runtime_.Api().AnimationEvent(go, e.function.c_str(), e.stringParameter.c_str(), e.floatParameter, e.intParameter, e.time);
+        return;
+    }
+    Call(Json::object({{"cmd", "animationEvent"}, {"go", go}, {"time", e.time}, {"function", e.function}, {"string", e.stringParameter},
+                       {"float", e.floatParameter}, {"int", e.intParameter}}));
 }
 
 void ScriptSystem::DispatchPhysicsEvents(Scene& scene, const std::vector<PhysicsEvent>& events) {

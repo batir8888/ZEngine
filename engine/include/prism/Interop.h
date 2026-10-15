@@ -228,6 +228,15 @@ struct ManagedApi {
     // Per-frame work of the managed runtime without a JSON round trip: phase 0 = input actions (before Update),
     // 1 = timelines and playable graphs (dt = scaled delta time).
     void (*FrameUpdate)(int phase, float dt);
+
+    // Bit (1 << ScriptMessage) per message the instance's class implements (Update is always set: coroutines and
+    // scheduled calls run with it).
+    int (*MessageMask)(intptr_t handle);
+    // An animation event on the scripts of `go` (parameter chosen by the method signature). Returns 1 when a method ran.
+    int (*AnimationEvent)(uint32_t go, const char* function, const char* stringParameter, float floatParameter, int intParameter, float time);
+    // Editor frame (the "editorTick" command without JSON). flags: 1 selection, 2 hierarchy, 4 project changed.
+    // Writes {"windows":[...]} to reply and returns its length; 0 when no script windows are open.
+    int (*EditorTick)(int flags, char* reply, int replyCap);
 };
 
 }  // namespace prism

@@ -127,7 +127,7 @@ namespace PrismEngine
 
         static void WriteWithStack(int level, string msg)
         {
-            string trace = FormatStack(new System.Diagnostics.StackTrace(2, true));
+            string trace = CallerStack(1);   // engine frames (Log*, this method; possibly inlined) are filtered out
             Write(level, trace.Length > 0 ? msg + "\n" + trace : msg);
         }
 
@@ -136,19 +136,60 @@ namespace PrismEngine
         {
             var sb = new StringBuilder();
             foreach (System.Diagnostics.StackFrame f in st.GetFrames())
-            {
-                System.Reflection.MethodBase? m = f.GetMethod();
-                if (m == null) continue;
-                Type? t = m.DeclaringType;
-                if (t != null && t.Assembly == typeof(Debug).Assembly) continue;   // PrismEngine.dll internals
-                if (t != null && (t.Namespace?.StartsWith("System", StringComparison.Ordinal) ?? false)) continue;
-                string typeName = t == null ? "" : (t.FullName ?? t.Name).Replace('+', '.') + ".";
-                sb.Append(typeName).Append(m.Name).Append(" ()");
-                string? file = f.GetFileName();
-                if (!string.IsNullOrEmpty(file)) sb.Append(" (at ").Append(file.Replace('\\', '/')).Append(':').Append(f.GetFileLineNumber()).Append(')');
-                sb.Append('\n');
-            }
+                if (FormatFrame(f) is string line) sb.Append(line).Append('\n');
             return sb.ToString().TrimEnd();
+        }
+
+        static string? FormatFrame(System.Diagnostics.StackFrame f)
+        {
+            System.Reflection.MethodBase? m = f.GetMethod();
+            if (m == null) return null;
+            Type? t = m.DeclaringType;
+            if (t != null && t.Assembly == typeof(Debug).Assembly) return null;   // PrismEngine.dll internals
+            if (t != null && (t.Namespace?.StartsWith("System", StringComparison.Ordinal) ?? false)) return null;
+            string typeName = t == null ? "" : (t.FullName ?? t.Name).Replace('+', '.') + ".";
+            string? file = f.GetFileName();
+            return string.IsNullOrEmpty(file) ? typeName + m.Name + " ()"
+                                              : typeName + m.Name + " () (at " + file.Replace('\\', '/') + ":" + f.GetFileLineNumber() + ")";
+        }
+
+        // The caller's stack, formatted like FormatStack. Reading file and line from the symbols is the expensive
+        // part of a stack trace, so each call site (method, IL offset) is formatted once: later logs from the same
+        // place take a cheap trace without file information and reuse the lines.
+        static readonly Dictionary<(nint, int), string?> s_frameLines = new();
+        [ThreadStatic] static StringBuilder? t_stack;
+
+        internal static void ClearStackCache() { lock (s_frameLines) s_frameLines.Clear(); }   // scripts reloaded
+
+        static string CallerStack(int skip)
+        {
+            var st = new System.Diagnostics.StackTrace(skip, false);
+            System.Diagnostics.StackTrace? full = null;
+            StringBuilder sb = t_stack ??= new StringBuilder();
+            sb.Clear();
+            int n = st.FrameCount;
+            for (int i = 0; i < n; i++)
+            {
+                System.Diagnostics.StackFrame? f = st.GetFrame(i);
+                System.Reflection.MethodBase? m = f?.GetMethod();
+                if (f == null || m == null) continue;
+                (nint, int) key;
+                try { key = (m.MethodHandle.Value, f.GetILOffset()); }
+                catch (InvalidOperationException) { key = (0, 0); }   // dynamic methods have no handle
+                string? line = null;
+                bool found = false;
+                if (key.Item1 != 0) lock (s_frameLines) found = s_frameLines.TryGetValue(key, out line);
+                if (!found)
+                {
+                    // Taken here, right below the cheap trace: the frames line up one to one.
+                    full ??= new System.Diagnostics.StackTrace(skip, true);
+                    line = FormatFrame(full.FrameCount == n ? full.GetFrame(i)! : f);
+                    if (key.Item1 != 0) lock (s_frameLines) s_frameLines[key] = line;
+                }
+                if (line != null) sb.Append(line).Append('\n');
+            }
+            while (sb.Length > 0 && sb[sb.Length - 1] == '\n') sb.Length--;
+            return sb.ToString();
         }
 
         internal static void ReportException(Exception e)

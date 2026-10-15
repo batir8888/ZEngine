@@ -379,7 +379,8 @@ namespace PrismEngine.InputSystem
                 Vector2 v;
                 if (b.isComposite)
                 {
-                    var parts = new Dictionary<string, Vector2>(StringComparer.OrdinalIgnoreCase);
+                    Dictionary<string, Vector2> parts = s_compositeParts;   // reused every frame
+                    parts.Clear();
                     for (int j = i + 1; j < bindings.Count && bindings[j].isPartOfComposite; j++)
                     {
                         InputBinding part = bindings[j];
@@ -400,10 +401,13 @@ namespace PrismEngine.InputSystem
             return best;
         }
 
+        static readonly Dictionary<string, Vector2> s_compositeParts = new(StringComparer.OrdinalIgnoreCase);
+
         static Vector2 Composite(string kind, Dictionary<string, Vector2> p)
         {
             float Get(string n) => p.TryGetValue(n, out Vector2 v) ? v.x : 0f;
-            switch (kind.Split('(')[0])
+            int paren = kind.IndexOf('(');
+            switch (paren >= 0 ? kind[..paren] : kind)
             {
                 case "2DVector":
                 case "Dpad":
@@ -639,9 +643,24 @@ namespace PrismEngine.InputSystem
         internal static bool InMask(string groups, string? mask)
         {
             if (string.IsNullOrEmpty(mask) || string.IsNullOrEmpty(groups)) return true;
-            foreach (string g in groups.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (string g in SplitCached(groups))
                 if (g.Equals(mask, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
+        }
+
+        // Binding strings ("Keyboard;Gamepad", "invert;scale(factor=2)") are split and parsed once, not every frame.
+        static readonly Dictionary<string, string[]> s_splits = new();
+        static readonly Dictionary<string, (string name, Dictionary<string, float> args)> s_parsed = new();
+        static readonly Dictionary<string, float> s_noArgs = new(StringComparer.OrdinalIgnoreCase);
+
+        static string[] SplitCached(string list)
+        {
+            if (!s_splits.TryGetValue(list, out string[]? parts))
+            {
+                parts = list.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (s_splits.Count < 1024) s_splits[list] = parts;
+            }
+            return parts;
         }
 
         // Called by the engine once per frame (before Update): evaluates every enabled action and fires its events.
@@ -650,13 +669,17 @@ namespace PrismEngine.InputSystem
             float now = Time.time;
             for (int i = s_rebinds.Count - 1; i >= 0; i--)
                 if (s_rebinds[i].Poll()) s_rebinds.RemoveAt(Math.Min(i, s_rebinds.Count - 1));
-            foreach (InputAction a in s_enabled.ToArray())
+            s_updating.Clear();
+            s_updating.AddRange(s_enabled);   // actions may be enabled or disabled by the callbacks
+            foreach (InputAction a in s_updating)
             {
                 string? mask = null;
                 if (a.actionMap?.asset is { } asset) s_masks.TryGetValue(asset, out mask);
                 a.Update(now, mask);
             }
         }
+
+        static readonly List<InputAction> s_updating = new();
 
         // Clears every action and simulated control (used when Play mode ends).
         internal static void Reset()
@@ -672,10 +695,19 @@ namespace PrismEngine.InputSystem
         public static void SetSimulatedValue(string controlPath, float value) => InputControls.Simulated[controlPath] = new Vector2(value, 0);
         public static void ClearSimulatedValues() => InputControls.Simulated.Clear();
 
+        // The first entry of an interaction or processor list: name and numeric arguments (cached; do not modify).
         internal static (string name, Dictionary<string, float> args) ParseFirst(string list)
         {
+            if (string.IsNullOrWhiteSpace(list)) return ("", s_noArgs);
+            if (s_parsed.TryGetValue(list, out var cached)) return cached;
+            var parsed = ParseFirstUncached(list);
+            if (s_parsed.Count < 1024) s_parsed[list] = parsed;
+            return parsed;
+        }
+
+        static (string name, Dictionary<string, float> args) ParseFirstUncached(string list)
+        {
             var args = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrWhiteSpace(list)) return ("", args);
             string first = list.Split(';')[0].Trim();
             int open = first.IndexOf('(');
             string name = open >= 0 ? first[..open] : first;
@@ -691,7 +723,7 @@ namespace PrismEngine.InputSystem
         internal static Vector2 ApplyProcessors(string list, Vector2 v)
         {
             if (string.IsNullOrWhiteSpace(list)) return v;
-            foreach (string item in list.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            foreach (string item in SplitCached(list))
             {
                 var (name, args) = ParseFirst(item);
                 float A(string k, float def) => args.TryGetValue(k, out float x) ? x : def;

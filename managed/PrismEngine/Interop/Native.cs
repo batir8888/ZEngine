@@ -23,7 +23,13 @@ namespace PrismEngine.Interop
         }
 
         static readonly byte[] s_empty = { 0 };
-        internal static byte[] Utf8(string s) => s.Length == 0 ? s_empty : Encoding.UTF8.GetBytes(s + "\0");
+        internal static byte[] Utf8(string s)
+        {
+            if (s.Length == 0) return s_empty;
+            var b = new byte[Encoding.UTF8.GetByteCount(s) + 1];   // one allocation, NUL-terminated (no "s + \0" string first)
+            Encoding.UTF8.GetBytes(s, b);
+            return b;
+        }
 
         internal static string Read(delegate* unmanaged[Cdecl]<uint, byte*, int, int> fn, uint id)
         {

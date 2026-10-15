@@ -847,15 +847,20 @@ void EditorApp::UpdateScriptWindows() {
     for (ObjectId id : extraSelection_) selHash = selHash * 131 + id;
     size_t objects = e.GetScene().Objects().size();
     size_t assets = AssetDatabase::Get().All().size();
-    Json tick = Json::object({{"cmd", "editorTick"}});
-    if (selHash != lastSelectionHash_) tick["selectionChanged"] = true;
-    if (objects != lastObjectCount_ || hierarchyDirty_) tick["hierarchyChanged"] = true;
-    if (assets != lastAssetCount_) tick["projectChanged"] = true;
+    int flags = (selHash != lastSelectionHash_ ? 1 : 0) | (objects != lastObjectCount_ || hierarchyDirty_ ? 2 : 0) | (assets != lastAssetCount_ ? 4 : 0);
     lastSelectionHash_ = selHash;
     lastObjectCount_ = objects;
     lastAssetCount_ = assets;
     hierarchyDirty_ = false;
-    Json reply = e.Scripts().Call(tick);
+    // Direct call: no JSON either way while no script windows are open (the reply then is empty).
+    Json reply;
+    if (!e.Scripts().EditorTick(flags, reply)) {   // older managed code
+        Json tick = Json::object({{"cmd", "editorTick"}});
+        if (flags & 1) tick["selectionChanged"] = true;
+        if (flags & 2) tick["hierarchyChanged"] = true;
+        if (flags & 4) tick["projectChanged"] = true;
+        reply = e.Scripts().Call(tick);
+    }
     scriptWindows_.clear();
     if (reply.is_object() && reply.contains("windows"))
         for (auto& w : reply["windows"]) {
@@ -1075,17 +1080,16 @@ void EditorApp::UpdateScriptGizmos() {
     if (gizmoTypes_.empty()) return;
     Scene& scene = e.GetScene();
     Json items = Json::array();
-    for (GameObject* go : scene.Objects()) {
+    // Script components only (the scene's cached list), in scene order.
+    for (ScriptComponent* sc : scene.View<ScriptComponent>()) {
+        if (!sc->enabled || gizmoCats_.hiddenScripts.count(sc->scriptType)) continue;
+        if (std::find(gizmoTypes_.begin(), gizmoTypes_.end(), sc->scriptType) == gizmoTypes_.end()) continue;
+        GameObject* go = sc->gameObject;
         if (!go->ActiveInHierarchy() || !IsSceneVisible(*go)) continue;
         bool inSelection = false;
         for (Transform* t = go->transform; t && !inSelection; t = t->Parent()) inSelection = IsSelected(t->gameObject->id);
-        for (auto& c : go->Components()) {
-            auto* sc = dynamic_cast<ScriptComponent*>(c.get());
-            if (!sc || !sc->enabled || gizmoCats_.hiddenScripts.count(sc->scriptType)) continue;
-            if (std::find(gizmoTypes_.begin(), gizmoTypes_.end(), sc->scriptType) == gizmoTypes_.end()) continue;
-            items.push_back(Json::object({{"comp", sc->id}, {"go", go->id}, {"selected", IsSelected(go->id)},
-                                          {"active", go->id == selected_}, {"inSelection", inSelection}}));
-        }
+        items.push_back(Json::object({{"comp", sc->id}, {"go", go->id}, {"selected", IsSelected(go->id)},
+                                      {"active", go->id == selected_}, {"inSelection", inSelection}}));
     }
     if (!items.empty()) e.Scripts().Call(Json::object({{"cmd", "drawGizmos"}, {"items", items}}));
 }
@@ -1125,6 +1129,19 @@ bool EditorApp::DrawSceneHandles(UITKCanvas& view, const Vec2& imgMin, int w, in
         for (auto& c : go->Components())
             if (auto* sc = dynamic_cast<ScriptComponent*>(c.get()); sc && HasManagedInspector(sc->scriptType))
                 comps.push_back(Json::object({{"comp", sc->id}, {"go", go->id}, {"type", sc->scriptType}, {"fields", sc->fields}}));
+    // Nothing scripted draws in the Scene view (the last reply said so): skip the managed call, but ask again twice a
+    // second and whenever the code or the selection's scripts change (a handler may subscribe at any time).
+    bool customTool = tool_ == Tool::Custom && !customTool_.empty();
+    int gen = e.Scripts().CodeGeneration();
+    if (comps.empty() && !customTool && sceneGuiIdle_ && sceneGuiGen_ == gen && ++sceneGuiSkipped_ < 30) {
+        g_scene.guiBox->SetStyle("display", "none");
+        g_scene.dl->PopClipRect();
+        g_scene.active = false;
+        g_scene.hotId = g_scene.activeId = 0;
+        return false;
+    }
+    sceneGuiSkipped_ = 0;
+    sceneGuiGen_ = gen;
     int type = 7;   // Repaint
     if (sceneHovered_) {
         for (int b = 0; b < 3; ++b) if (io.Clicked(b)) type = 0;
@@ -1163,6 +1180,7 @@ bool EditorApp::DrawSceneHandles(UITKCanvas& view, const Vec2& imgMin, int w, in
     g_scene.nextHot = 0;
     g_scene.nextHotDist = 1e9f;
     if (r.is_object()) ApplyScriptChanges(r.value("changes", Json::array()));
+    sceneGuiIdle_ = r.is_object() && r.value("idle", false);
     bool used = r.is_object() && r.value("used", false);
     return used || g_scene.guiHovered || g_scene.hotId != 0 || g_scene.activeId != 0;
 }

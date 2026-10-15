@@ -164,5 +164,8 @@ namespace PrismEngine.Interop
         public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> TestCommand;
         public delegate* unmanaged[Cdecl]<byte*, byte*, int, int> Call;
         public delegate* unmanaged[Cdecl]<int, float, void> FrameUpdate;
+        public delegate* unmanaged[Cdecl]<nint, int> MessageMask;
+        public delegate* unmanaged[Cdecl]<uint, byte*, byte*, float, int, float, int> AnimationEvent;
+        public delegate* unmanaged[Cdecl]<int, byte*, int, int> EditorTick;
     }
 }

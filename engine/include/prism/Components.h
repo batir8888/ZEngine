@@ -461,6 +461,7 @@ public:
     bool started = false;            // Start called
     bool enabledCalled = false;      // OnEnable called
     bool failed = false;
+    int messageMask = ~0;            // ScriptMessage bits the class implements (LateUpdate/FixedUpdate are skipped otherwise)
 };
 
 void RegisterBuiltinComponents();

@@ -72,6 +72,25 @@ namespace PrismEngine
     internal static class Lifecycle
     {
         // Per-frame host work (ManagedApi.FrameUpdate): 0 = input actions (before Update), 1 = timelines and playables.
+        // Animation events: the parameter is chosen like the reference engine's, AnimationEvent first, then string,
+        // float or int by the method signature. Returns how many methods ran.
+        internal static int AnimationEvent(uint go, string function, string stringParameter, float floatParameter, int intParameter, float time)
+        {
+            var ev = new AnimationEvent
+            {
+                time = time,
+                functionName = function,
+                stringParameter = stringParameter,
+                floatParameter = floatParameter,
+                intParameter = intParameter,
+            };
+            int n = ScriptHost.SendMessage(go, function, ev);
+            if (n == 0) n = ScriptHost.SendMessage(go, function, stringParameter);
+            if (n == 0) n = ScriptHost.SendMessage(go, function, floatParameter);
+            if (n == 0) n = ScriptHost.SendMessage(go, function, intParameter);
+            return n;
+        }
+
         internal static void FrameUpdate(int phase, float dt)
         {
             if (phase == 0)
@@ -102,20 +121,9 @@ namespace PrismEngine
                     return "{\"ok\":true}";
                 case "animationEvent":
                 {
-                    // Parameter chosen like the reference engine: AnimationEvent, then string, float or int by the method signature.
-                    var ev = new AnimationEvent
-                    {
-                        time = root.GetProperty("time").GetSingle(),
-                        functionName = root.GetProperty("function").GetString() ?? "",
-                        stringParameter = root.GetProperty("string").GetString() ?? "",
-                        floatParameter = root.GetProperty("float").GetSingle(),
-                        intParameter = root.GetProperty("int").GetInt32(),
-                    };
-                    uint go = root.GetProperty("go").GetUInt32();
-                    int n = ScriptHost.SendMessage(go, ev.functionName, ev);
-                    if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.stringParameter);
-                    if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.floatParameter);
-                    if (n == 0) n = ScriptHost.SendMessage(go, ev.functionName, ev.intParameter);
+                    int n = AnimationEvent(root.GetProperty("go").GetUInt32(), root.GetProperty("function").GetString() ?? "",
+                                           root.GetProperty("string").GetString() ?? "", root.GetProperty("float").GetSingle(),
+                                           root.GetProperty("int").GetInt32(), root.GetProperty("time").GetSingle());
                     return n > 0 ? "{\"ok\":true}" : "{\"ok\":false}";
                 }
                 case "buildCallback":

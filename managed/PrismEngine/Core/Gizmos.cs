@@ -44,8 +44,8 @@ namespace PrismEngine
             int count = s_lines.Count / 10;
             if (Native.Api.GizmoLines != null)
             {
-                float[] data = s_lines.ToArray();
-                fixed (float* p = data) Native.Api.GizmoLines(p, count);
+                // Straight from the list's storage (no copy per frame).
+                fixed (float* p = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_lines)) Native.Api.GizmoLines(p, count);
             }
             s_lines.Clear();
             return count;
@@ -72,7 +72,7 @@ namespace PrismEngine
             Span<Vector3> c = stackalloc Vector3[8];
             for (int i = 0; i < 8; i++)
                 c[i] = center + new Vector3((i & 1) != 0 ? h.x : -h.x, (i & 2) != 0 ? h.y : -h.y, (i & 4) != 0 ? h.z : -h.z);
-            int[] edges = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 1, 3, 4, 6, 5, 7, 0, 4, 1, 5, 2, 6, 3, 7 };
+            ReadOnlySpan<byte> edges = [0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 1, 3, 4, 6, 5, 7, 0, 4, 1, 5, 2, 6, 3, 7];
             for (int i = 0; i < edges.Length; i += 2) Line(c[edges[i]], c[edges[i + 1]]);
         }
 

@@ -479,10 +479,15 @@ namespace PrismEditor
         internal static void Tick()
         {
             s_frame++;
-            foreach (var kv in s_editors.Where(kv => s_frame - kv.Value.LastFrame > 2).ToList())
+            if (s_editors.Count == 0) return;
+            List<string>? stale = null;
+            foreach (var kv in s_editors)
+                if (s_frame - kv.Value.LastFrame > 2) (stale ??= new List<string>()).Add(kv.Key);
+            if (stale == null) return;
+            foreach (string key in stale)
             {
-                Message(kv.Value.Editor, "OnDisable");
-                s_editors.Remove(kv.Key);
+                Message(s_editors[key].Editor, "OnDisable");
+                s_editors.Remove(key);
             }
         }
     }

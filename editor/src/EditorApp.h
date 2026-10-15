@@ -388,6 +388,9 @@ private:
         std::unordered_set<std::string> hiddenScripts;   // script classes whose gizmos are off
     } gizmoCats_;
     std::vector<std::string> gizmoTypes_;
+    // Scene GUI: the last "sceneGUI" reply said nothing scripted draws there; frames skipped since; code generation.
+    bool sceneGuiIdle_ = false;
+    int sceneGuiSkipped_ = 0, sceneGuiGen_ = -1;
     int gizmoTypesGen_ = -1;
     void DrawManagedInspector(ScriptComponent& sc);
     std::unordered_map<std::string, bool> managedInspector_;
