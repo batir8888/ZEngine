@@ -53,6 +53,7 @@ struct TextureImportSettings {
     int filter = 2;        // 0 point, 1 bilinear, 2 trilinear
     int aniso = 8;         // anisotropy for trilinear filtering (1 = off)
     int maxSize = 8192;    // larger images are downscaled by halving on import
+    int compression = 0;   // 0 none (RGBA8), 1 normal (BC1, or BC3 when the image has alpha; sizes multiple of 4)
 
     Json ToJson() const;
     static TextureImportSettings FromJson(const Json& j);
@@ -67,7 +68,11 @@ public:
     bool srgb = true;
     bool mipmaps = true;
     int wrapMode = 0, filterMode = 2, anisoLevel = 8;   // see TextureImportSettings
-    std::vector<uint8_t> rgba;  // RGBA8, row-major, top row first
+    std::vector<uint8_t> rgba;  // RGBA8, row-major, top row first (empty for compressed textures)
+    // Compressed textures: block format and the mip chain (level 0 first; mipmaps were made on import).
+    enum Format : int { RGBA8 = 0, BC1 = 1, BC3 = 2 };
+    int format = RGBA8;
+    std::vector<std::vector<uint8_t>> mips;
 
     std::shared_ptr<void> gpu;
     bool gpuDirty = true;
@@ -172,6 +177,11 @@ public:
 
     std::shared_ptr<Mesh> LoadMesh(const std::string& ref);
     std::shared_ptr<Texture> LoadTexture(const std::string& ref);
+    // Loads the textures in `refs` that are not cached yet, decoding them on worker threads (scene loading).
+    void PrefetchTextures(const std::vector<std::string>& refs) { ImportTextures(refs, true); }
+    // Brings the import cache of `refs` up to date on worker threads; keepLoaded also keeps them in memory.
+    // Returns how many textures had to be decoded.
+    int ImportTextures(const std::vector<std::string>& refs, bool keepLoaded);
     std::shared_ptr<Material> LoadMaterial(const std::string& ref);
     // Parsed .shader / .compute assets (reloaded when the file changes; errors are kept in the result).
     std::shared_ptr<struct ShaderAsset> LoadShader(const std::string& ref);
@@ -230,6 +240,7 @@ public:
     void SetCustomImporters(const std::map<std::string, int>& extToVersion);
     const std::map<std::string, int>& CustomImporters() const { return customImporters_; }
     fs::path ImportedDir(const std::string& guid) const { return root_ / "Library" / "Imported" / guid; }
+    bool MakeTextureJob(const std::string& ref, void* outJob) const;   // fills a TextureJob (Assets.cpp)
     Json ImportManifest(const std::string& guid) const;
     bool ReimportCustom(std::string_view projectRelativePath);
 
@@ -264,6 +275,7 @@ public:
 private:
     // Records for everything below `dir`, whose project path is `rel` ("Assets/", "Packages/<name>/", ...).
     void ScanDirectory(const fs::path& dir, std::vector<AssetRecord>& out, const std::string& rel);
+    std::vector<std::pair<fs::path, std::string>> pendingMetas_;   // .meta files the scan creates (path, text)
     // GUIDs read from .meta files, by meta path; re-read only when the file's write time changes.
     struct MetaGuid { fs::file_time_type time; Guid guid; };
     std::unordered_map<std::wstring, MetaGuid> metaGuids_;

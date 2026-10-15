@@ -32,7 +32,8 @@
   bloom, тонмаппинг), прозрачные и cutout‑материалы, шрифты TTF.
 * **Сервисы игры**: PlayerPrefs, геймпад (XInput), курсор, отладочные линии, ограничение частоты кадров.
 * **Ассеты**: GUID в `.meta`, импорт PNG/JPG/BMP/TGA (настройки импорта: тип, sRGB, mip‑карты, wrap, фильтрация,
-  максимальный размер), OBJ, WAV/MP3/FLAC, материалы `.mat`.
+  максимальный размер, сжатие BC1/BC3), OBJ, WAV/MP3/FLAC, материалы `.mat`. Результаты импорта текстур и OBJ
+  кэшируются в `Library/Imported` (попадают в сборку игры); текстуры и аудио сцены декодируются параллельно при её загрузке.
 * **Скрипты на C# 14**: `MonoBehaviour` с `Awake/OnEnable/Start/Update/LateUpdate/FixedUpdate/OnDisable/OnDestroy`,
   `OnCollisionEnter/Exit`, `OnTriggerEnter/Exit`, корутины, сериализуемые поля в Inspector (включая массивы,
   `List<T>` и вложенные `[Serializable]` типы), горячая перезагрузка.

@@ -9,6 +9,7 @@
 
 #include "prism/Assets.h"
 #include "prism/Components.h"
+#include "prism/Jobs.h"
 
 namespace prism {
 
@@ -400,10 +401,19 @@ struct AudioSystem::Impl {
         }
     }
 
+    static std::string PcmKey(const fs::path& file, bool mono) { return Narrow(file.wstring()) + (mono ? "|mono" : ""); }
+
     std::shared_ptr<Pcm> Decode(const fs::path& file, bool mono) {
-        std::string key = Narrow(file.wstring()) + (mono ? "|mono" : "");
+        std::string key = PcmKey(file, mono);
         auto it = pcmCache.find(key);
         if (it != pcmCache.end()) return it->second;
+        auto pcm = DecodeFile(file, mono, sampleRate);
+        if (pcm) pcmCache[key] = pcm;
+        return pcm;
+    }
+
+    // The whole file as float PCM (thread-safe: no shared state).
+    static std::shared_ptr<Pcm> DecodeFile(const fs::path& file, bool mono, ma_uint32 sampleRate) {
         ma_decoder_config dc = ma_decoder_config_init(ma_format_f32, mono ? 1 : 0, sampleRate);
         ma_decoder dec;
         if (ma_decoder_init_file_w(file.c_str(), &dc, &dec) != MA_SUCCESS) return nullptr;
@@ -421,7 +431,6 @@ struct AudioSystem::Impl {
             pcm->frames += read;
         }
         ma_decoder_uninit(&dec);
-        pcmCache[key] = pcm;
         return pcm;
     }
 };
@@ -605,6 +614,31 @@ void AudioSystem::EndPlay() {
     impl_->voices.clear();
     impl_->hasLastListener = false;
     if (impl_->zoneReverb) impl_->zoneReverb->wet = 0;
+}
+
+// Clips the scene's audio sources decompress on load are decoded now, on worker threads, instead of at their first
+// Play (a hitch on the main thread).
+void AudioSystem::Prefetch(Scene& scene) {
+    AssetDatabase& db = AssetDatabase::Get();
+    struct Job { fs::path file; bool mono; std::string key; std::shared_ptr<Impl::Pcm> pcm; };
+    std::vector<Job> jobs;
+    std::unordered_set<std::string> seen;
+    for (AudioSource* src : scene.View<AudioSource>()) {
+        if (src->clip.empty()) continue;
+        std::string rel = db.PathFromRef(src->clip);
+        if (rel.empty()) continue;
+        AudioImportSettings import = db.GetAudioImportSettings(rel);
+        if (import.loadType != AudioImportSettings::DecompressOnLoad) continue;
+        fs::path file = db.AbsolutePath(rel);
+        std::string key = Impl::PcmKey(file, import.forceToMono);
+        if ((impl_ && impl_->pcmCache.contains(key)) || !seen.insert(key).second) continue;
+        jobs.push_back({file, import.forceToMono, key, nullptr});
+    }
+    if (jobs.empty() || !EnsureStarted()) return;   // the device's sample rate is the one decoded to
+    ma_uint32 rate = impl_->sampleRate;
+    JobSystem::Get().ParallelFor(jobs.size(), [&](size_t i) { jobs[i].pcm = Impl::DecodeFile(jobs[i].file, jobs[i].mono, rate); });
+    for (Job& j : jobs)
+        if (j.pcm) impl_->pcmCache[j.key] = j.pcm;
 }
 
 bool AudioSystem::Play(Scene& scene, ObjectId compId) {

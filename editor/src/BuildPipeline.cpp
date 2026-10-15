@@ -178,6 +178,17 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         if (f.is_regular_file() && !server) put(f.path(), fs::path("fonts") / f.path().filename());
     step("Copy engine");
 
+    // ---- texture import cache: every texture decoded (and compressed) now, so the player loads ready data ----
+    if (!server) {
+        auto& db = AssetDatabase::Get();
+        std::vector<std::string> textures;
+        for (const AssetRecord& rec : db.All())
+            if (rec.type == AssetType::Texture) textures.push_back(rec.guid.ToString());
+        int decoded = db.ImportTextures(textures, false);
+        if (decoded > 0) Log::Info("Build: imported {} texture(s) into the cache", decoded);
+        step("Import textures");
+    }
+
     // ---- content (everything under Assets but script sources and assembly definitions) ----
     fs::path assets = projectRoot_ / "Assets";
     for (auto it = fs::recursive_directory_iterator(assets, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -209,7 +220,9 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     fs::path imported = projectRoot_ / "Library" / "Imported";
     for (auto it = fs::recursive_directory_iterator(imported, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) { copyOk = false; r.warnings.push_back("Imported-asset copy aborted: " + ec.message()); break; }
-        if (it->is_regular_file(ec)) put(it->path(), fs::relative(it->path(), projectRoot_, ec));
+        if (!it->is_regular_file(ec)) continue;
+        if (server && it->path().filename() == "texture.ptex") continue;   // servers draw nothing
+        put(it->path(), fs::relative(it->path(), projectRoot_, ec));
     }
     put(projectRoot_ / "ProjectSettings" / "ProjectSettings.json", fs::path("ProjectSettings") / "ProjectSettings.json");
     // Every scene of the build list must have been copied (or it would be missing in the player).

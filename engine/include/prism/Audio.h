@@ -81,6 +81,8 @@ public:
     void Update(Scene& scene);          // listener, 3D positions, Doppler, rolloff, voices, zones, snapshots
 
     bool Play(Scene& scene, ObjectId component);
+    // Decodes the decompress-on-load clips of the scene's audio sources on worker threads (scene loading).
+    void Prefetch(Scene& scene);
     void Stop(ObjectId component);
     bool IsPlaying(ObjectId component) const;
     bool IsVirtual(ObjectId component) const;   // playing but silenced by the voice limit

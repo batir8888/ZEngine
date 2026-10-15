@@ -346,7 +346,44 @@ static void TestTransformAndActiveCaches() {
     CHECK(!d->ActiveInHierarchy());
 }
 
+// Texture import: BC compression with its mip chain, the import cache (a second load reads it), settings changes
+// re-import; OBJ meshes come back from their cache unchanged.
+static void TestImportCache() {
+    fs::path project = fs::temp_directory_path() / "prism_import_test";
+    std::error_code ec;
+    fs::remove_all(project, ec);
+    fs::create_directories(project / "Assets", ec);
+    std::vector<uint8_t> px(64 * 64 * 4);
+    for (int i = 0; i < 64 * 64; ++i) { px[i * 4] = (uint8_t)(i % 64 * 4); px[i * 4 + 1] = (uint8_t)(i / 64 * 4); px[i * 4 + 2] = 90; px[i * 4 + 3] = 255; }
+    CHECK(SavePng(project / "Assets" / "Grad.png", 64, 64, px.data()));
+    WriteTextFile(project / "Assets" / "Tri.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n");
+    auto& db = AssetDatabase::Get();
+    db.SetProjectRoot(project);
+    db.Refresh();
+    std::string tex = db.RefFromPath("Assets/Grad.png"), obj = db.RefFromPath("Assets/Tri.obj");
+    auto t0 = db.LoadTexture(tex);
+    CHECK(t0 && t0->format == Texture::RGBA8 && t0->rgba.size() == 64 * 64 * 4);
+    TextureImportSettings s = db.GetTextureImportSettings("Assets/Grad.png");
+    s.compression = 1;
+    CHECK(db.SetTextureImportSettings("Assets/Grad.png", s));
+    auto t1 = db.LoadTexture(tex);
+    CHECK(t1 && t1->format == Texture::BC1 && t1->rgba.empty() && t1->mips.size() == 7 && t1->mips[0].size() == 16 * 16 * 8);
+    CHECK(fs::exists(db.ImportedDir(tex) / "texture.ptex"));
+    db.InvalidateCaches();
+    auto t2 = db.LoadTexture(tex);   // from the cache
+    CHECK(t2 && t2.get() != t1.get() && t2->format == Texture::BC1 && t2->mips == t1->mips);
+    db.PrefetchTextures({tex});      // already loaded: nothing to do
+    CHECK(db.LoadTexture(tex) == t2);
+    auto m1 = db.LoadMesh(obj);
+    CHECK(m1 && m1->vertices.size() == 3 && fs::exists(db.ImportedDir(obj) / "mesh.pmesh"));
+    db.InvalidateCaches();
+    auto m2 = db.LoadMesh(obj);
+    CHECK(m2 && m2->vertices.size() == 3 && m2->indices == m1->indices && Near(m2->vertices[1].position, m1->vertices[1].position));
+    fs::remove_all(project, ec);
+}
+
 int main() {
+    TestImportCache();
     TestTransformAndActiveCaches();
     TestDirectoryWatcher();
     TestLogSync();

@@ -89,6 +89,7 @@ int RunServer(const Args& args, const fs::path& exeDir) {
     Engine::Config cfg;
     cfg.projectRoot = args.project;
     cfg.audio = false;
+    cfg.graphics = false;
     fs::path managed = exeDir / "managed";
     if (fs::exists(managed / "PrismEngine.dll")) cfg.managedDir = managed;
     fs::path prebuilt = args.project / "Library" / "ScriptAssemblies" / "Assembly-CSharp.dll";

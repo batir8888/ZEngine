@@ -230,7 +230,7 @@ void Terrain::EnsureData() {
         }
     }
     if (!heightmap.empty()) {
-        if (auto tex = AssetDatabase::Get().LoadTexture(heightmap)) {
+        if (auto tex = AssetDatabase::Get().LoadTexture(heightmap); tex && tex->rgba.size() >= (size_t)tex->width * tex->height * 4) {
             for (int j = 0; j < resolution; ++j)
                 for (int i = 0; i < resolution; ++i) {
                     int x = std::min(tex->width - 1, i * tex->width / resolution);

@@ -18,6 +18,10 @@
 #define STBI_ONLY_BMP
 #define STBI_ONLY_TGA
 #include <stb/stb_image.h>
+#define STB_DXT_IMPLEMENTATION
+#include <stb/stb_dxt.h>
+
+#include "prism/Jobs.h"
 
 #include <fstream>
 #include <unordered_set>
@@ -25,6 +29,12 @@
 #include <sstream>
 
 namespace prism {
+
+namespace {   // import cache helpers (defined with the texture import below)
+uint64_t SourceStamp(const fs::path& p);
+std::shared_ptr<Mesh> ReadMeshCache(const fs::path& file, uint64_t stamp, const std::string& name);
+void WriteMeshCache(const fs::path& file, uint64_t stamp, const Mesh& m);
+}  // namespace
 
 // ------------------------------- Mesh --------------------------------------
 void Mesh::RecalculateBounds() {
@@ -275,7 +285,7 @@ void AssetDatabase::ScanDirectory(const fs::path& dir, std::vector<AssetRecord>&
             j["fileFormatVersion"] = 1;
             j["guid"] = rec.guid.ToString();
             if (isDir) j["folderAsset"] = true;
-            WriteTextFile(meta, j.dump(2) + "\n");
+            pendingMetas_.push_back({meta, j.dump(2) + "\n"});   // written in parallel after the scan
         }
         out.push_back(rec);
         if (isDir) ScanDirectory(p, out, rec.path + "/");
@@ -336,6 +346,16 @@ bool AssetDatabase::Refresh() {
             fresh.push_back(r);
             ScanDirectory(dir, fresh, r.path + "/");
         }
+    }
+    // New .meta files (a first import writes thousands): on the worker threads.
+    if (!pendingMetas_.empty()) {
+        // A new .meta is written in place (no temporary file and rename: nothing reads it before the scan ends, and a
+        // partly written one is regenerated with a fresh GUID only if it holds none).
+        JobSystem::Get().ParallelFor(pendingMetas_.size(), [this](size_t i) {
+            std::ofstream f(pendingMetas_[i].first, std::ios::binary | std::ios::trunc);
+            if (f) f.write(pendingMetas_[i].second.data(), (std::streamsize)pendingMetas_[i].second.size());
+        });
+        pendingMetas_.clear();
     }
 
     // Detect changes (paths/guids/types).
@@ -524,10 +544,18 @@ std::shared_ptr<Mesh> AssetDatabase::LoadMesh(const std::string& ref) {
     } else {
         std::string path = PathFromRef(ref);
         if (!path.empty()) {
-            std::string text;
-            if (ReadTextFile(AbsolutePath(path), text)) {
-                mesh = ParseObj(text, fs::path(path).stem().string());
-                if (!mesh) Log::Error("Failed to import mesh '{}'", path);
+            // OBJ text is parsed once: the mesh is kept in the import cache (Library/Imported/<guid>/mesh.pmesh).
+            fs::path file = AbsolutePath(path), cache;
+            if (const AssetRecord* rec = FindByPath(path)) cache = ImportedDir(rec->guid.ToString()) / "mesh.pmesh";
+            uint64_t stamp = SourceStamp(file);
+            if (!cache.empty() && stamp) mesh = ReadMeshCache(cache, stamp, fs::path(path).stem().string());
+            if (!mesh) {
+                std::string text;
+                if (ReadTextFile(file, text)) {
+                    mesh = ParseObj(text, fs::path(path).stem().string());
+                    if (!mesh) Log::Error("Failed to import mesh '{}'", path);
+                    else if (!cache.empty() && stamp) WriteMeshCache(cache, stamp, *mesh);
+                }
             }
         }
     }
@@ -537,6 +565,288 @@ std::shared_ptr<Mesh> AssetDatabase::LoadMesh(const std::string& ref) {
 
 namespace {
 void HalveImage(std::vector<uint8_t>& px, int& w, int& h);
+
+// ---- texture import: decode, compress, and the import cache (Library/Imported/<guid>/texture.ptex) -----------------
+// Thread-safe: these touch no AssetDatabase state (jobs prepared on the main thread run on workers).
+struct TextureJob {
+    std::string ref, name;
+    fs::path file, cache;
+    TextureImportSettings settings;
+    std::shared_ptr<Texture> tex;
+    std::string error;
+};
+
+uint64_t SourceStamp(const fs::path& p) {
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec);
+    uint64_t size = fs::file_size(p, ec);
+    return (ec ? 0 : (uint64_t)t.time_since_epoch().count()) ^ (size * 0x9E3779B97F4A7C15ull);
+}
+
+uint64_t SettingsHash(const TextureImportSettings& s) {
+    std::string text = s.ToJson().dump();
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : text) h = (h ^ c) * 1099511628211ull;
+    return h;
+}
+
+// Next mip level (2x2 box filter; colour averaged in linear space for sRGB images, as the GPU does).
+void NextMip(const std::vector<uint8_t>& src, int w, int h, bool srgb, std::vector<uint8_t>& dst, int& nw, int& nh) {
+    static const std::array<float, 256> toLinear = [] {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; ++i) t[(size_t)i] = std::pow(i / 255.0f, 2.2f);
+        return t;
+    }();
+    nw = std::max(1, w / 2);
+    nh = std::max(1, h / 2);
+    dst.resize((size_t)nw * nh * 4);
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x) {
+            int x0 = std::min(x * 2, w - 1), x1 = std::min(x * 2 + 1, w - 1), y0 = std::min(y * 2, h - 1), y1 = std::min(y * 2 + 1, h - 1);
+            const uint8_t* p[4] = {&src[((size_t)y0 * w + x0) * 4], &src[((size_t)y0 * w + x1) * 4], &src[((size_t)y1 * w + x0) * 4],
+                                   &src[((size_t)y1 * w + x1) * 4]};
+            uint8_t* o = &dst[((size_t)y * nw + x) * 4];
+            for (int c = 0; c < 4; ++c) {
+                if (srgb && c < 3) {
+                    float v = (toLinear[p[0][c]] + toLinear[p[1][c]] + toLinear[p[2][c]] + toLinear[p[3][c]]) * 0.25f;
+                    o[c] = (uint8_t)std::clamp((int)std::lround(std::pow(v, 1.0f / 2.2f) * 255.0f), 0, 255);
+                } else {
+                    o[c] = (uint8_t)((p[0][c] + p[1][c] + p[2][c] + p[3][c] + 2) / 4);
+                }
+            }
+        }
+}
+
+// BC1 (8 bytes per 4x4 block) or BC3 (16 bytes, with alpha) blocks of one level; edges are clamped.
+void CompressLevel(const uint8_t* rgba, int w, int h, bool alpha, std::vector<uint8_t>& out) {
+    int bx = (w + 3) / 4, by = (h + 3) / 4, bytes = alpha ? 16 : 8;
+    out.resize((size_t)bx * by * bytes);
+    uint8_t block[64];
+    for (int y = 0; y < by; ++y)
+        for (int x = 0; x < bx; ++x) {
+            for (int j = 0; j < 4; ++j)
+                for (int i = 0; i < 4; ++i) {
+                    int sx = std::min(x * 4 + i, w - 1), sy = std::min(y * 4 + j, h - 1);
+                    std::memcpy(&block[(j * 4 + i) * 4], &rgba[((size_t)sy * w + sx) * 4], 4);
+                }
+            stb_compress_dxt_block(&out[((size_t)y * bx + x) * bytes], block, alpha ? 1 : 0, STB_DXT_HIGHQUAL);
+        }
+}
+
+// RGBA8 -> BC1/BC3 mip chain (only for sizes that are multiples of 4, which block formats need).
+void CompressTexture(Texture& t) {
+    if (t.width % 4 != 0 || t.height % 4 != 0) return;
+    bool alpha = false;
+    for (size_t i = 3; i < t.rgba.size() && !alpha; i += 4) alpha = t.rgba[i] < 255;
+    std::vector<uint8_t> level = std::move(t.rgba), next;
+    int w = t.width, h = t.height;
+    t.mips.clear();
+    for (;;) {
+        t.mips.emplace_back();
+        CompressLevel(level.data(), w, h, alpha, t.mips.back());
+        if (!t.mipmaps || (w == 1 && h == 1)) break;
+        int nw, nh;
+        NextMip(level, w, h, t.srgb, next, nw, nh);
+        level.swap(next);
+        w = nw;
+        h = nh;
+    }
+    t.rgba.clear();
+    t.format = alpha ? Texture::BC3 : Texture::BC1;
+}
+
+bool DecodeTextureFile(TextureJob& job) {
+    std::vector<uint8_t> bytes;
+    if (!ReadBinaryFile(job.file, bytes)) return false;
+    int w, h, c;
+    stbi_uc* px = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &c, 4);
+    if (!px) {
+        job.error = stbi_failure_reason() ? stbi_failure_reason() : "decode failed";
+        return false;
+    }
+    auto tex = std::make_shared<Texture>();
+    const TextureImportSettings& s = job.settings;
+    tex->name = job.name;
+    tex->sourceWidth = w;
+    tex->sourceHeight = h;
+    tex->rgba.assign(px, px + (size_t)w * h * 4);
+    stbi_image_free(px);
+    while (w > s.maxSize || h > s.maxSize) HalveImage(tex->rgba, w, h);
+    tex->width = w;
+    tex->height = h;
+    tex->srgb = s.type != TextureImportSettings::NormalMap && s.srgb;
+    tex->mipmaps = s.mipmaps;
+    tex->wrapMode = s.wrap;
+    tex->filterMode = s.filter;
+    tex->anisoLevel = s.aniso;
+    if (s.compression == 1) CompressTexture(*tex);
+    job.tex = std::move(tex);
+    return true;
+}
+
+constexpr uint32_t kTextureCacheVersion = 1;
+struct TextureCacheHeader {
+    char magic[4];
+    uint32_t version;
+    uint64_t stamp, settings;
+    int32_t width, height, sourceWidth, sourceHeight, format, srgb, mipmaps, wrap, filter, aniso;
+    uint32_t levels;
+};
+
+bool ReadTextureCache(TextureJob& job, uint64_t stamp, uint64_t settings) {
+    std::vector<uint8_t> data;
+    if (job.cache.empty() || !ReadBinaryFile(job.cache, data) || data.size() < sizeof(TextureCacheHeader)) return false;
+    TextureCacheHeader hd;
+    std::memcpy(&hd, data.data(), sizeof(hd));
+    if (std::memcmp(hd.magic, "PTEX", 4) != 0 || hd.version != kTextureCacheVersion || hd.stamp != stamp || hd.settings != settings) return false;
+    auto tex = std::make_shared<Texture>();
+    tex->name = job.name;
+    tex->width = hd.width;
+    tex->height = hd.height;
+    tex->sourceWidth = hd.sourceWidth;
+    tex->sourceHeight = hd.sourceHeight;
+    tex->format = hd.format;
+    tex->srgb = hd.srgb != 0;
+    tex->mipmaps = hd.mipmaps != 0;
+    tex->wrapMode = hd.wrap;
+    tex->filterMode = hd.filter;
+    tex->anisoLevel = hd.aniso;
+    size_t off = sizeof(hd);
+    for (uint32_t l = 0; l < hd.levels; ++l) {
+        uint64_t size;
+        if (off + sizeof(size) > data.size()) return false;
+        std::memcpy(&size, data.data() + off, sizeof(size));
+        off += sizeof(size);
+        if (off + size > data.size()) return false;
+        std::vector<uint8_t> level(data.begin() + (std::ptrdiff_t)off, data.begin() + (std::ptrdiff_t)(off + size));
+        off += size;
+        if (tex->format == Texture::RGBA8) tex->rgba = std::move(level);
+        else tex->mips.push_back(std::move(level));
+    }
+    job.tex = std::move(tex);
+    return true;
+}
+
+void WriteTextureCache(const TextureJob& job, uint64_t stamp, uint64_t settings) {
+    if (job.cache.empty() || !job.tex) return;
+    const Texture& t = *job.tex;
+    TextureCacheHeader hd{};
+    std::memcpy(hd.magic, "PTEX", 4);
+    hd.version = kTextureCacheVersion;
+    hd.stamp = stamp;
+    hd.settings = settings;
+    hd.width = t.width;
+    hd.height = t.height;
+    hd.sourceWidth = t.sourceWidth;
+    hd.sourceHeight = t.sourceHeight;
+    hd.format = t.format;
+    hd.srgb = t.srgb;
+    hd.mipmaps = t.mipmaps;
+    hd.wrap = t.wrapMode;
+    hd.filter = t.filterMode;
+    hd.aniso = t.anisoLevel;
+    std::vector<const std::vector<uint8_t>*> levels;
+    if (t.format == Texture::RGBA8) levels.push_back(&t.rgba);
+    else for (const auto& m : t.mips) levels.push_back(&m);
+    hd.levels = (uint32_t)levels.size();
+    std::string out((const char*)&hd, sizeof(hd));
+    for (const auto* l : levels) {
+        uint64_t size = l->size();
+        out.append((const char*)&size, sizeof(size));
+        out.append((const char*)l->data(), l->size());
+    }
+    WriteTextFile(job.cache, out);
+}
+
+// Meshes of text formats (OBJ) in the import cache: header, then the vertex and index arrays as they are in memory.
+constexpr uint32_t kMeshCacheVersion = 1;
+struct MeshCacheHeader {
+    char magic[4];
+    uint32_t version;
+    uint64_t stamp;
+    uint64_t vertices, indices;
+    float bounds[6];
+};
+
+std::shared_ptr<Mesh> ReadMeshCache(const fs::path& file, uint64_t stamp, const std::string& name) {
+    std::vector<uint8_t> data;
+    if (!ReadBinaryFile(file, data) || data.size() < sizeof(MeshCacheHeader)) return nullptr;
+    MeshCacheHeader hd;
+    std::memcpy(&hd, data.data(), sizeof(hd));
+    if (std::memcmp(hd.magic, "PMSH", 4) != 0 || hd.version != kMeshCacheVersion || hd.stamp != stamp) return nullptr;
+    size_t need = sizeof(hd) + hd.vertices * sizeof(Vertex) + hd.indices * sizeof(uint32_t);
+    if (data.size() != need) return nullptr;
+    auto m = std::make_shared<Mesh>();
+    m->name = name;
+    m->vertices.resize(hd.vertices);
+    m->indices.resize(hd.indices);
+    std::memcpy(m->vertices.data(), data.data() + sizeof(hd), hd.vertices * sizeof(Vertex));
+    std::memcpy(m->indices.data(), data.data() + sizeof(hd) + hd.vertices * sizeof(Vertex), hd.indices * sizeof(uint32_t));
+    m->bounds.min = {hd.bounds[0], hd.bounds[1], hd.bounds[2]};
+    m->bounds.max = {hd.bounds[3], hd.bounds[4], hd.bounds[5]};
+    return m;
+}
+
+void WriteMeshCache(const fs::path& file, uint64_t stamp, const Mesh& m) {
+    if (!m.skin.empty()) return;   // skinned meshes come from models, not from this path
+    MeshCacheHeader hd{};
+    std::memcpy(hd.magic, "PMSH", 4);
+    hd.version = kMeshCacheVersion;
+    hd.stamp = stamp;
+    hd.vertices = m.vertices.size();
+    hd.indices = m.indices.size();
+    float b[6] = {m.bounds.min.x, m.bounds.min.y, m.bounds.min.z, m.bounds.max.x, m.bounds.max.y, m.bounds.max.z};
+    std::memcpy(hd.bounds, b, sizeof(b));
+    std::string out((const char*)&hd, sizeof(hd));
+    out.append((const char*)m.vertices.data(), m.vertices.size() * sizeof(Vertex));
+    out.append((const char*)m.indices.data(), m.indices.size() * sizeof(uint32_t));
+    WriteTextFile(file, out);
+}
+
+// Cache, else decode (and cache the result).
+void RunTextureJob(TextureJob& job) {
+    uint64_t stamp = SourceStamp(job.file), settings = SettingsHash(job.settings);
+    if (stamp && ReadTextureCache(job, stamp, settings)) return;
+    if (DecodeTextureFile(job) && stamp) WriteTextureCache(job, stamp, settings);
+}
+}  // namespace
+
+bool AssetDatabase::MakeTextureJob(const std::string& ref, void* outJob) const {
+    TextureJob& job = *static_cast<TextureJob*>(outJob);
+    std::string path = PathFromRef(ref);
+    if (path.empty()) return false;
+    job.ref = ref;
+    job.name = fs::path(path).stem().string();
+    job.file = AbsolutePath(path);
+    job.settings = GetTextureImportSettings(path);
+    if (const AssetRecord* rec = FindByPath(path)) job.cache = ImportedDir(rec->guid.ToString()) / "texture.ptex";
+    return true;
+}
+
+int AssetDatabase::ImportTextures(const std::vector<std::string>& refs, bool keepLoaded) {
+    std::vector<TextureJob> jobs;
+    std::unordered_set<std::string> seen;
+    for (const std::string& ref : refs) {
+        if (ref.empty() || ref.starts_with("builtin:") || textureCache_.contains(ref) || !seen.insert(ref).second) continue;
+        std::string g, sub;
+        if (SplitSubRef(ref, g, sub)) continue;   // sub-assets load through their model / importer
+        TextureJob job;
+        if (MakeTextureJob(ref, &job)) jobs.push_back(std::move(job));
+    }
+    if (jobs.empty()) return 0;
+    std::atomic<int> decoded{0};
+    JobSystem::Get().ParallelFor(jobs.size(), [&](size_t i) {
+        uint64_t stamp = SourceStamp(jobs[i].file), settings = SettingsHash(jobs[i].settings);
+        if (stamp && ReadTextureCache(jobs[i], stamp, settings)) return;
+        ++decoded;
+        if (DecodeTextureFile(jobs[i]) && stamp) WriteTextureCache(jobs[i], stamp, settings);
+        if (!keepLoaded) jobs[i].tex.reset();   // cooking: only the cache file is wanted
+    });
+    for (TextureJob& job : jobs) {
+        if (!job.tex && !job.error.empty()) Log::Error("Failed to decode texture '{}': {}", job.file.filename().string(), job.error);
+        if (keepLoaded) textureCache_[job.ref] = job.tex;
+    }
+    return decoded;
 }
 
 std::shared_ptr<Texture> AssetDatabase::LoadTexture(const std::string& ref) {
@@ -580,30 +890,12 @@ std::shared_ptr<Texture> AssetDatabase::LoadTexture(const std::string& ref) {
             }
         ok = true;
     } else {
-        std::string path = PathFromRef(ref);
-        std::vector<uint8_t> bytes;
-        if (!path.empty() && ReadBinaryFile(AbsolutePath(path), bytes)) {
-            int w, h, c;
-            stbi_uc* px = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &c, 4);
-            if (px) {
-                tex->name = fs::path(path).stem().string();
-                tex->sourceWidth = w;
-                tex->sourceHeight = h;
-                tex->rgba.assign(px, px + (size_t)w * h * 4);
-                stbi_image_free(px);
-                TextureImportSettings s = GetTextureImportSettings(path);
-                while (w > s.maxSize || h > s.maxSize) HalveImage(tex->rgba, w, h);
-                tex->width = w;
-                tex->height = h;
-                tex->srgb = s.type != TextureImportSettings::NormalMap && s.srgb;
-                tex->mipmaps = s.mipmaps;
-                tex->wrapMode = s.wrap;
-                tex->filterMode = s.filter;
-                tex->anisoLevel = s.aniso;
-                ok = true;
-            } else {
-                Log::Error("Failed to decode texture '{}': {}", path, stbi_failure_reason());
-            }
+        // Import cache (Library/Imported/<guid>/texture.ptex), else decode the file (and fill the cache).
+        TextureJob job;
+        if (MakeTextureJob(ref, &job)) {
+            RunTextureJob(job);
+            if (job.tex) { tex = job.tex; ok = true; }
+            else if (!job.error.empty()) Log::Error("Failed to decode texture '{}': {}", PathFromRef(ref), job.error);
         }
     }
     if (!ok) tex = nullptr;
@@ -618,7 +910,7 @@ Json TextureImportSettings::ToJson() const {
     static const char* filters[] = {"Point", "Bilinear", "Trilinear"};
     return Json::object({{"textureType", types[std::clamp(type, 0, 2)]}, {"sRGB", srgb}, {"generateMipMaps", mipmaps},
                          {"wrapMode", wraps[std::clamp(wrap, 0, 2)]}, {"filterMode", filters[std::clamp(filter, 0, 2)]},
-                         {"anisoLevel", aniso}, {"maxSize", maxSize}});
+                         {"anisoLevel", aniso}, {"maxSize", maxSize}, {"compression", compression == 1 ? "Normal" : "None"}});
 }
 
 TextureImportSettings TextureImportSettings::FromJson(const Json& j) {
@@ -637,6 +929,7 @@ TextureImportSettings TextureImportSettings::FromJson(const Json& j) {
     s.filter = pick("filterMode", {"Point", "Bilinear", "Trilinear"}, s.filter);
     s.aniso = std::clamp(j.value("anisoLevel", s.aniso), 1, 16);
     s.maxSize = std::clamp(j.value("maxSize", s.maxSize), 32, 16384);
+    s.compression = pick("compression", {"None", "Normal"}, s.compression);
     return s;
 }
 
@@ -1513,7 +1806,10 @@ void AssetDatabase::MemoryItems(std::vector<MemoryItem>& out) const {
         if (!t || !textures.insert(t.get()).second) return;
         MemoryItem it{"Texture", name(id, t->name), id};
         it.bytes = t->rgba.size();
-        if (t->gpu) it.gpuBytes = (uint64_t)t->width * t->height * 4 * (t->mipmaps ? 4 : 3) / 3;
+        uint64_t compressed = 0;
+        for (const auto& m : t->mips) compressed += m.size();
+        it.bytes += compressed;
+        if (t->gpu) it.gpuBytes = t->format != Texture::RGBA8 ? compressed : (uint64_t)t->width * t->height * 4 * (t->mipmaps ? 4 : 3) / 3;
         out.push_back(it);
     };
     for (auto& [id, m] : meshCache_) addMesh(id, m);
