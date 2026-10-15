@@ -188,6 +188,7 @@ Component* GameObject::AddComponent(std::unique_ptr<Component> c) {
     raw->id = scene->AllocateId();
     components_.push_back(std::move(c));
     scene->RegisterComponent(*raw);
+    scene->IndexComponent(*raw);
     scene->BumpStructure();
     if (scene->listener_) scene->listener_->OnComponentAdded(*raw);
     return raw;
@@ -198,6 +199,7 @@ void GameObject::RemoveComponent(Component* c) {
     for (size_t i = 0; i < components_.size(); ++i) {
         if (components_[i].get() != c) continue;
         if (scene->listener_) scene->listener_->OnComponentRemoving(*c);
+        scene->UnindexComponent(*c);
         scene->components_.erase(c->id);
         components_.erase(components_.begin() + i);
         scene->BumpStructure();
@@ -211,6 +213,7 @@ bool GameObject::MoveComponent(Component* c, int delta) {
         long j = (long)i + delta;
         if (c == transform || j < 1 || j >= (long)components_.size()) return false;   // index 0 is the Transform
         std::swap(components_[i], components_[(size_t)j]);
+        scene->bucketsDirty_ = true;   // the order of same-typed components of this object changed
         scene->BumpStructure();
         return true;
     }
@@ -228,6 +231,48 @@ Scene::~Scene() { listener_ = nullptr; }
 
 void Scene::RegisterComponent(Component& c) { components_[c.id] = &c; }
 
+// Object order: the owner's creation order, then the component's position in its owner.
+bool Scene::ComponentBefore(const Component* a, const Component* b) {
+    const GameObject* ga = a->gameObject;
+    const GameObject* gb = b->gameObject;
+    if (ga != gb) return ga->seq_ < gb->seq_;
+    for (auto& c : ga->components_) {
+        if (c.get() == a) return c.get() != b;
+        if (c.get() == b) return false;
+    }
+    return false;
+}
+
+void Scene::IndexComponent(Component& c) {
+    if (bucketsDirty_) return;   // the pending rebuild picks it up
+    auto& list = buckets_[std::type_index(typeid(c))];
+    const uint64_t seq = c.gameObject->seq_;
+    // New objects append; a component added to an older object goes after that object's earlier ones.
+    auto it = std::upper_bound(list.begin(), list.end(), seq, [](uint64_t s, const Component* x) { return s < x->gameObject->seq_; });
+    list.insert(it, &c);
+}
+
+void Scene::UnindexComponent(Component& c) {
+    if (bucketsDirty_) return;
+    auto found = buckets_.find(std::type_index(typeid(c)));
+    if (found != buckets_.end()) {
+        auto& list = found->second;
+        const uint64_t seq = c.gameObject->seq_;
+        auto it = std::lower_bound(list.begin(), list.end(), seq, [](const Component* x, uint64_t s) { return x->gameObject->seq_ < s; });
+        for (; it != list.end() && (*it)->gameObject->seq_ == seq; ++it)
+            if (*it == &c) { list.erase(it); return; }
+    }
+    bucketsDirty_ = true;   // not where it should be: rebuild rather than serve a stale list
+}
+
+void Scene::EnsureBuckets() const {
+    if (!bucketsDirty_) return;
+    buckets_.clear();
+    for (GameObject* go : order_)
+        for (auto& c : go->components_) buckets_[std::type_index(typeid(*c))].push_back(c.get());
+    bucketsDirty_ = false;
+}
+
 GameObject* Scene::Create(const std::string& nm, Transform* parent) {
     GameObject* go = CreateWithId(nm, kNullId);
     if (parent) go->transform->SetParent(parent, false);
@@ -244,6 +289,7 @@ GameObject* Scene::CreateWithId(const std::string& nm, ObjectId wanted) {
     }
     go->name = nm;
     go->scene = this;
+    go->seq_ = nextSeq_++;
     GameObject* raw = go.get();
     objects_[raw->id] = std::move(go);
     order_.push_back(raw);
@@ -255,6 +301,7 @@ GameObject* Scene::CreateWithId(const std::string& nm, ObjectId wanted) {
     tr->id = AllocateId();
     raw->components_.push_back(std::move(t));
     RegisterComponent(*tr);
+    IndexComponent(*tr);
 
     roots_.push_back(tr);
     BumpStructure();
@@ -336,6 +383,13 @@ void Scene::FreeUnlinked(const std::vector<GameObject*>& objects) {
         auto gone = [](GameObject* g) { return g->unlinked_; };
         std::erase_if(order_, gone);
         std::erase_if(pendingDestroy_, gone);
+    }
+    // The per-type lists drop the components before they are freed. A big batch rebuilds them in one pass instead.
+    if (objects.size() > 16) {
+        bucketsDirty_ = true;
+    } else {
+        for (GameObject* go : objects)
+            for (auto& c : go->components_) UnindexComponent(*c);
     }
     for (GameObject* go : objects) objects_.erase(go->id);
     BumpStructure();

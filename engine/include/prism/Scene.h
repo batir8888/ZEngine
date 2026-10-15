@@ -133,6 +133,8 @@ public:
     // Active and every ancestor active. Cached until an object is (de)activated or the hierarchy changes.
     bool ActiveInHierarchy() const;
     const std::vector<std::unique_ptr<Component>>& Components() const { return components_; }
+    // Position of this object in Scene::Objects() order: smaller = created earlier (never reused inside a scene).
+    uint64_t CreationIndex() const { return seq_; }
 
     Component* AddComponent(const std::string& typeName);
     Component* AddComponent(std::unique_ptr<Component> c);
@@ -154,6 +156,7 @@ private:
     mutable uint64_t activeStamp_ = ~0ull;   // Scene::ActiveVersion() the cached value belongs to
     bool pendingDestroy_ = false;
     bool unlinked_ = false;   // being destroyed: already detached, freed at the end of the batch
+    uint64_t seq_ = 0;        // creation order inside the scene (Scene::Objects() is sorted by it)
 };
 
 // ---------------------------------------------------------------------------
@@ -219,9 +222,20 @@ public:
         if (!slot) slot = std::make_unique<TypeCache<T>>();
         auto& cache = static_cast<TypeCache<T>&>(*slot);
         if (cache.version != structureVersion_) {
+            // Built from the per-exact-type lists (kept up to date as components come and go): no pass over the
+            // scene, and one dynamic_cast per concrete type instead of one per component.
+            EnsureBuckets();
             cache.items.clear();
-            for (GameObject* go : order_)
-                for (auto& c : go->components_) if (auto* t = dynamic_cast<T*>(c.get())) cache.items.push_back(t);
+            size_t matched = 0;
+            for (auto& [type, items] : buckets_) {
+                if (items.empty() || !dynamic_cast<T*>(items.front())) continue;
+                const size_t before = cache.items.size();
+                cache.items.reserve(before + items.size());
+                for (Component* c : items) cache.items.push_back(static_cast<T*>(c));
+                if (matched++ > 0)   // several concrete types match (a base class): back to object order
+                    std::inplace_merge(cache.items.begin(), cache.items.begin() + (std::ptrdiff_t)before, cache.items.end(),
+                                       [](const Component* a, const Component* b) { return ComponentBefore(a, b); });
+            }
             cache.version = structureVersion_;
         }
         return cache.items;
@@ -250,6 +264,17 @@ private:
     void Unlink(GameObject* go, std::vector<GameObject*>& out, bool clearing);
     void FreeUnlinked(const std::vector<GameObject*>& objects);   // one pass over the lists for the whole batch
     void RegisterComponent(Component& c);
+
+    // Components grouped by exact dynamic type, each list in object order (creation order of the owner, then position
+    // in its component list). Adding and removing a component updates one list; View<T> merges the lists whose type
+    // is a T. Large batch removals and component reordering just mark the lists for a rebuild.
+    static bool ComponentBefore(const Component* a, const Component* b);
+    void IndexComponent(Component& c);
+    void UnindexComponent(Component& c);
+    void EnsureBuckets() const;
+    mutable std::unordered_map<std::type_index, std::vector<Component*>> buckets_;
+    mutable bool bucketsDirty_ = false;
+    uint64_t nextSeq_ = 1;
 
     std::unordered_map<ObjectId, std::unique_ptr<GameObject>> objects_;
     std::unordered_map<ObjectId, Component*> components_;
