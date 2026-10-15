@@ -27,9 +27,9 @@ cd rust && cargo test && cargo clippy --all-targets
 |---|---|---|
 | `prism-math` | Math | done |
 | `prism-core` | Core (Guid, Log, files, base64) | done |
-| `prism-platform` | Os, Platform, PlatformSDL, DirectoryWatcher, Crash, Jobs, Profiler, Http | |
-| `prism-scene` | Scene, Components, SceneSerializer, Prefab, Primitives, Picking | |
-| `prism-assets` | Assets, ImageIO, Model, Font, Packages, ProjectLock, ProjectVersion, Vcs | |
+| `prism-platform` | Os, Platform, PlatformSDL, DirectoryWatcher, Crash, Jobs, Profiler, Http | done |
+| `prism-scene` | Scene, Archive, Components, SceneSerializer | done |
+| `prism-assets` | Assets, ImageIO, Model, Font, Packages, ProjectLock, ProjectVersion, Vcs, Prefab, Primitives, Picking | |
 | `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | |
 | `prism-physics` | Physics, Physics2D | |
 | `prism-anim` | Animation | |
@@ -42,5 +42,30 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-player` | player/ | |
 | `prism-editor` | editor/ | |
 
-Order follows the dependency graph: platform and scene next, then assets, render, the gameplay
-systems, scripting, and finally the player and the editor.
+Order follows the dependency graph: assets next, then render, the gameplay systems, scripting, and
+finally the player and the editor. Prefab, Primitives and Picking moved from the scene to the assets
+crate: they need the asset database and meshes.
+
+## How the C++ design maps to Rust
+
+- **Platform.** One winit window replaces the Win32 and SDL3 layers, driven the same pump-per-frame
+  way (`Window::pump_messages`). Input keeps Win32 virtual-key codes on every platform, so scripts
+  and key bindings see the same numbers. Gamepads go through gilrs, the clipboard through arboard,
+  file watching through notify, HTTP through ureq (rustls), and images through the `image` crate.
+- **Scene.** The pointer graph becomes an arena owned by `Scene`, and everything is addressed by
+  `ObjectId`. A GameObject's Transform lives inside the object, with its world matrix cached in
+  `Cell`s; local changes go through `Scene::transform_mut`, whose guard marks the subtree dirty.
+  Other components are `Box<dyn Component>`. C++ base classes (`Collider`, `Joint`) become
+  families (`Component::family`, `Scene::view_family`). `SceneListener` callbacks get `&Scene`
+  and ids instead of references.
+- **Saving.** `SceneSerializer::save` takes `&mut Scene` because `describe` is shared between
+  reading and writing (the C++ code used `const_cast`). Saved JSON matches the C++ output byte for
+  byte; `prism-scene/tests/compat.rs` checks this on scenes written by the C++ editor.
+
+## Known gaps
+
+- On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
+  on Windows SEH exceptions are reported with a minidump.
+- winit 0.30 does not report pen input separately: pens arrive as touches. The pen state API is
+  there, and the C++ pointer bookkeeping is ported and tested.
+- `os::tick_count_ms` counts from process start on Linux (the C++ version counted from boot).
