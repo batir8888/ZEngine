@@ -1,0 +1,1352 @@
+//! 2D physics (port of Physics2D.cpp) on rapier2d: bodies in the XY plane rotating about Z.
+//!
+//! A Rigidbody2D owns the 2D colliders on its object and on children without their own Rigidbody2D (compound
+//! bodies; CompositeCollider2D marks such a group explicitly). Colliders without any Rigidbody2D become static
+//! bodies. Joints connect two bodies (or a body and the world); effectors push bodies inside their trigger colliders
+//! or change contacts (one-way platforms, conveyor surfaces).
+//!
+//! The scene stays the source of truth: every step pushes moved transforms and changed components into Rapier
+//! (rebuilding a collider when its signature changes) and writes dynamic and kinematic bodies back.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use prism_core::ObjectId;
+use prism_math::{DEG2RAD, Quat, RAD2DEG, Vec2, Vec3};
+use prism_scene::Scene;
+use prism_scene::components::{
+    AreaEffector2D, BuoyancyEffector2D, COLLIDER2D_FAMILY, Collider2DRef, JOINT2D_FAMILY, Joint2DRef,
+    PlatformEffector2D, PointEffector2D, Rigidbody2D, SurfaceEffector2D, points2d,
+};
+use rapier2d::dynamics::{
+    GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, MotorModel, RigidBodyBuilder, RigidBodyHandle,
+    RigidBodyType,
+};
+use rapier2d::geometry::{
+    ActiveCollisionTypes, Collider, ColliderBuilder, ColliderHandle, Group, InteractionGroups, InteractionTestMode,
+    SharedShape,
+};
+use rapier2d::math::{Pose, Rotation, Vector};
+use rapier2d::parry::bounding_volume::BoundingVolume;
+use rapier2d::parry::query::ShapeCastOptions;
+use rapier2d::parry::shape::{Ball, Cuboid};
+use rapier2d::pipeline::{
+    ActiveHooks, ContactModificationContext, PhysicsHooks, PhysicsWorld as RapierWorld, QueryFilter,
+};
+use rapier2d::prelude::{Ray, SpringCoefficients};
+
+use crate::{CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind};
+
+/// Result of a 2D raycast or shape cast.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RaycastHit2D {
+    pub hit: bool,
+    pub game_object: ObjectId,
+    /// The collider component that was hit.
+    pub collider: ObjectId,
+    pub point: Vec2,
+    pub normal: Vec2,
+    pub distance: f32,
+    pub fraction: f32,
+}
+
+// ============================================================================ helpers
+
+/// World pose of an object projected onto the XY plane (angle about Z in radians, lossy XY scale).
+#[derive(Clone, Copy, Debug)]
+struct Pose2D {
+    p: Vec2,
+    angle: f32,
+    scale: Vec2,
+}
+
+fn pose_of(scene: &Scene, go: ObjectId) -> Pose2D {
+    let m = scene.local_to_world(go);
+    let pos = m.translation();
+    let right = Vec3::new(m.m[0][0], m.m[0][1], m.m[0][2]);
+    let up = Vec3::new(m.m[1][0], m.m[1][1], m.m[1][2]);
+    Pose2D {
+        p: Vec2::new(pos.x, pos.y),
+        angle: right.y.atan2(right.x),
+        scale: Vec2::new(right.length().max(1e-6), up.length().max(1e-6)),
+    }
+}
+
+fn v(p: Vec2) -> Vector {
+    Vector::new(p.x, p.y)
+}
+fn f(p: Vector) -> Vec2 {
+    Vec2::new(p.x, p.y)
+}
+fn rotate(p: Vec2, a: f32) -> Vec2 {
+    let (s, c) = a.sin_cos();
+    Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+fn len(p: Vec2) -> f32 {
+    (p.x * p.x + p.y * p.y).sqrt()
+}
+/// Difference of two angles wrapped to [-pi, pi].
+fn angle_delta(a: f32, b: f32) -> f32 {
+    let d = (a - b) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d - std::f32::consts::TAU
+    } else if d < -std::f32::consts::PI {
+        d + std::f32::consts::TAU
+    } else {
+        d
+    }
+}
+
+/// Ear clipping for concave polygons (counter-clockwise result triangles).
+fn triangulate(mut pts: Vec<Vec2>) -> Vec<[Vec2; 3]> {
+    let mut out = Vec::new();
+    if pts.len() < 3 {
+        return out;
+    }
+    let area: f32 = (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    if area < 0.0 {
+        pts.reverse();
+    }
+    let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let mut guard = 0;
+    while pts.len() > 3 && guard < 1000 {
+        guard += 1;
+        let n = pts.len();
+        let ear = (0..n).find(|&i| {
+            let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+            if cross(a, b, c) <= 1e-7 {
+                return false; // reflex
+            }
+            !pts.iter().any(|&p| {
+                p != a && p != b && p != c && cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
+            })
+        });
+        let Some(i) = ear else { break };
+        out.push([pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]]);
+        pts.remove(i);
+    }
+    if pts.len() == 3 {
+        out.push([pts[0], pts[1], pts[2]]);
+    }
+    out
+}
+
+fn is_convex(p: &[Vec2]) -> bool {
+    if p.len() < 4 {
+        return true;
+    }
+    let mut sign = 0;
+    for i in 0..p.len() {
+        let (a, b, c) = (p[i], p[(i + 1) % p.len()], p[(i + 2) % p.len()]);
+        let cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        let s = if cr > 1e-7 {
+            1
+        } else if cr < -1e-7 {
+            -1
+        } else {
+            0
+        };
+        if s == 0 {
+            continue;
+        }
+        if sign == 0 {
+            sign = s;
+        } else if s != sign {
+            return false;
+        }
+    }
+    true
+}
+
+fn component_enabled(scene: &Scene, id: ObjectId) -> bool {
+    scene.component(id).is_some_and(|e| e.enabled)
+}
+
+/// The first enabled component of type `T` on `go`, with its id.
+fn enabled_component<T: prism_scene::Component>(scene: &Scene, go: ObjectId) -> Option<&T> {
+    let id = scene.find_component::<T>(go)?;
+    if component_enabled(scene, id) { scene.get_as::<T>(id) } else { None }
+}
+
+// ============================================================================ contact hooks
+
+/// One-way platforms and conveyor surfaces, by Rapier collider (rebuilt with the colliders).
+#[derive(Default)]
+struct Hooks {
+    /// Cosine of half the platform's surface arc.
+    platforms: HashMap<ColliderHandle, f32>,
+    /// Conveyor speed.
+    surfaces: HashMap<ColliderHandle, f32>,
+}
+
+// Contact states of a one-way platform manifold (kept in the manifold's user data, like Rapier's own
+// `update_as_oneway_platform`): once a contact starts on the wrong side it stays disabled until the bodies separate.
+const PLATFORM_UNKNOWN: u32 = 0;
+const PLATFORM_ALLOWED: u32 = 1;
+const PLATFORM_FORBIDDEN: u32 = 2;
+
+impl PhysicsHooks for Hooks {
+    fn modify_solver_contacts(&self, ctx: &mut ContactModificationContext) {
+        let sides = [(ctx.collider1, 1.0f32), (ctx.collider2, -1.0f32)];
+        // The platform's up direction (its collider's local +Y in the world).
+        let up = |h: ColliderHandle| ctx.colliders.get(h).map(|c| c.rotation() * Vector::new(0.0, 1.0));
+        let platform: Vec<(f32, Vector, f32)> =
+            sides.iter().filter_map(|&(h, side)| Some((side, up(h)?, *self.platforms.get(&h)?))).collect();
+        let surface: Vec<(f32, f32)> =
+            sides.iter().filter_map(|&(h, side)| Some((side, *self.surfaces.get(&h)?))).collect();
+        let Some(m) = ctx.rigid_mut() else { return };
+        for (side, up, cos_half) in platform {
+            // The manifold normal points from collider 1 to collider 2: flip it to point away from the platform.
+            let n = *m.normal * side;
+            let ok = n.dot(up) >= cos_half - 1e-3;
+            match *m.user_data {
+                PLATFORM_UNKNOWN => {
+                    if ok {
+                        *m.user_data = PLATFORM_ALLOWED;
+                    } else {
+                        m.solver_contacts.clear();
+                        if m.manifold.local_n1.length_squared() > 0.1 {
+                            *m.user_data = PLATFORM_FORBIDDEN;
+                        }
+                    }
+                }
+                PLATFORM_FORBIDDEN => {
+                    if ok && m.solver_contacts.iter().all(|c| c.dist > 0.0) {
+                        *m.user_data = PLATFORM_ALLOWED;
+                    } else {
+                        m.solver_contacts.clear();
+                    }
+                }
+                _ => {
+                    if m.solver_contacts.is_empty() {
+                        *m.user_data = PLATFORM_UNKNOWN;
+                    }
+                }
+            }
+        }
+        for (side, speed) in surface {
+            // Box2D's tangent speed: along the right perpendicular of the normal pointing away from the surface.
+            let n = *m.normal * side;
+            let t = Vector::new(n.y, -n.x);
+            for c in m.solver_contacts.iter_mut() {
+                c.tangent_velocity += t * (speed * side);
+            }
+        }
+    }
+}
+
+// ============================================================================ world
+
+struct BodyRec {
+    handle: RigidBodyHandle,
+    /// Rigidbody2D component (0: static body of plain colliders).
+    rb: ObjectId,
+    /// 0 dynamic, 1 kinematic, 2 static.
+    body_type: i32,
+    mass: f32,
+    written_pos: Vec2,
+    written_angle: f32,
+    mass_dirty: bool,
+    seen: bool,
+}
+
+#[derive(Default)]
+struct ShapeRec {
+    body_go: ObjectId,
+    go: ObjectId,
+    colliders: Vec<ColliderHandle>,
+    signature: String,
+    seen: bool,
+}
+
+struct JointRec {
+    handle: ImpulseJointHandle,
+    /// Static helper body of a joint anchored to the world.
+    helper: Option<RigidBodyHandle>,
+}
+
+/// A touching pair as seen after a step (for enter / exit events).
+#[derive(Clone, Copy, Default)]
+struct Touch {
+    /// Shape pairs of the two collider components that touch.
+    count: i32,
+    a: ObjectId,
+    b: ObjectId,
+    normal: Vec2,
+    point: Vec2,
+    relative_velocity: Vec2,
+}
+
+struct Impl {
+    world: RapierWorld,
+    matrix: CollisionMatrix,
+    hooks: Hooks,
+    bodies: HashMap<ObjectId, BodyRec>,  // by GameObject
+    shapes: HashMap<ObjectId, ShapeRec>, // by collider component
+    joints: HashMap<ObjectId, JointRec>, // by joint component
+    /// (collider, collider) -> touching shape pairs, from the last step (keys ordered by component id).
+    contacts: BTreeMap<(ObjectId, ObjectId), Touch>,
+    /// (sensor collider, visitor collider) -> overlapping shape pairs, from the last step.
+    sensor_overlaps: BTreeMap<(ObjectId, ObjectId), Touch>,
+    // Active Rigidbody2D, Collider2D and Joint2D components (object order), rebuilt when the scene's structure or
+    // an object's active state changes instead of scanning every object on every step.
+    lists_version: u64,
+    active_bodies: Vec<ObjectId>,
+    active_colliders: Vec<ObjectId>,
+    active_joints: Vec<ObjectId>,
+}
+
+/// 2D physics world (C++ `Physics2DWorld`).
+pub struct Physics2DWorld {
+    imp: Option<Box<Impl>>,
+    gravity: Vec2,
+}
+
+impl Default for Physics2DWorld {
+    fn default() -> Self {
+        Self { imp: None, gravity: Vec2::new(0.0, -9.81) }
+    }
+}
+
+impl Impl {
+    /// The GameObject whose body a collider on `go` belongs to: the closest enabled, simulated Rigidbody2D up the
+    /// hierarchy, else `go` itself (a static body).
+    fn body_owner(scene: &Scene, go: ObjectId) -> ObjectId {
+        let mut t = Some(go);
+        while let Some(g) = t {
+            if enabled_component::<Rigidbody2D>(scene, g).is_some_and(|rb| rb.simulated) {
+                return g;
+            }
+            t = scene.transform(g).parent();
+        }
+        go
+    }
+
+    fn body_of(&self, go: ObjectId) -> Option<RigidBodyHandle> {
+        self.bodies.get(&go).map(|b| b.handle)
+    }
+
+    fn groups_for(&self, layer: i32) -> InteractionGroups {
+        let l = (layer & 31) as usize;
+        InteractionGroups::new(
+            Group::from_bits_retain(1u32 << l),
+            Group::from_bits_retain(self.matrix[l]),
+            InteractionTestMode::And,
+        )
+    }
+
+    fn refresh_lists(&mut self, scene: &Scene) {
+        if self.lists_version == scene.active_version() {
+            return;
+        }
+        self.lists_version = scene.active_version();
+        let active = |c: &ObjectId| scene.component_owner(*c).is_some_and(|go| scene.active_in_hierarchy(go));
+        self.active_bodies = scene.view::<Rigidbody2D>().iter().copied().filter(active).collect();
+        self.active_colliders = scene.view_family(COLLIDER2D_FAMILY).iter().copied().filter(active).collect();
+        self.active_joints = scene.view_family(JOINT2D_FAMILY).iter().copied().filter(active).collect();
+    }
+
+    /// Bodies: every simulated Rigidbody2D, and a static body for colliders outside any Rigidbody2D.
+    fn ensure_body(&mut self, scene: &Scene, go: ObjectId, rb: Option<(ObjectId, &Rigidbody2D)>) {
+        let body_type = rb.map_or(2, |(_, r)| r.body_type.clamp(0, 2));
+        let rapier_type = match body_type {
+            0 => RigidBodyType::Dynamic,
+            1 => RigidBodyType::KinematicPositionBased,
+            _ => RigidBodyType::Fixed,
+        };
+        if !self.bodies.contains_key(&go) {
+            let p = pose_of(scene, go);
+            let handle = self
+                .world
+                .insert_body(RigidBodyBuilder::new(rapier_type).pose(Pose::new(v(p.p), p.angle)).user_data(go as u128));
+            self.bodies.insert(
+                go,
+                BodyRec {
+                    handle,
+                    rb: 0,
+                    body_type,
+                    mass: 0.0,
+                    written_pos: p.p,
+                    written_angle: p.angle,
+                    mass_dirty: true,
+                    seen: false,
+                },
+            );
+        }
+        let br = self.bodies.get_mut(&go).expect("inserted above");
+        let body = &mut self.world.bodies[br.handle];
+        if br.body_type != body_type {
+            body.set_body_type(rapier_type, true);
+            br.body_type = body_type;
+            br.mass_dirty = true;
+        }
+        br.seen = true;
+        br.rb = rb.map_or(0, |(id, _)| id);
+        let Some((_, rb)) = rb else { return };
+        if br.mass != rb.mass {
+            br.mass = rb.mass;
+            br.mass_dirty = true;
+        }
+        // Only touch what changed (setters flag the body as modified).
+        if body.linear_damping() != rb.linear_drag {
+            body.set_linear_damping(rb.linear_drag);
+        }
+        if body.angular_damping() != rb.angular_drag {
+            body.set_angular_damping(rb.angular_drag);
+        }
+        if body.gravity_scale() != rb.gravity_scale {
+            body.set_gravity_scale(rb.gravity_scale, true);
+        }
+        if body.is_rotation_locked() != rb.freeze_rotation {
+            body.lock_rotations(rb.freeze_rotation, true);
+        }
+        if body.is_ccd_enabled() != rb.continuous {
+            body.enable_ccd(rb.continuous);
+        }
+    }
+
+    /// Identifies everything a collider's Rapier shapes are built from; a change rebuilds them.
+    fn signature(scene: &Scene, c: Collider2DRef, go: ObjectId, body_go: ObjectId) -> String {
+        let pc = pose_of(scene, go);
+        let layer = scene.get(go).map_or(0, |g| g.layer);
+        let mut s = match c {
+            Collider2DRef::Box(x) => format!("{x:?}"),
+            Collider2DRef::Circle(x) => format!("{x:?}"),
+            Collider2DRef::Capsule(x) => format!("{x:?}"),
+            Collider2DRef::Polygon(x) => format!("{x:?}"),
+            Collider2DRef::Edge(x) => format!("{x:?}"),
+        };
+        s += &format!("|{body_go}|{layer}|{},{}", pc.scale.x, pc.scale.y);
+        if body_go != go {
+            let pb = pose_of(scene, body_go);
+            s += &format!("|{:.4},{:.4},{:.4}", pc.p.x - pb.p.x, pc.p.y - pb.p.y, pc.angle - pb.angle);
+        }
+        if let Some(se) = scene.find_component::<SurfaceEffector2D>(go) {
+            s += &format!("|{:?}{}", scene.get_as::<SurfaceEffector2D>(se), component_enabled(scene, se));
+        }
+        if let Some(pe) = scene.find_component::<PlatformEffector2D>(go) {
+            s += &format!("|{:?}{}", scene.get_as::<PlatformEffector2D>(pe), component_enabled(scene, pe));
+        }
+        s
+    }
+
+    fn build_shapes(&mut self, scene: &Scene, comp: ObjectId, c: Collider2DRef) {
+        let rec = &self.shapes[&comp];
+        let (go, body_go) = (rec.go, rec.body_go);
+        let Some(body) = self.body_of(body_go) else { return };
+        let pc = pose_of(scene, go);
+        let pb = pose_of(scene, body_go);
+        let rel = pc.angle - pb.angle;
+        let rel_pos = rotate(pc.p - pb.p, -pb.angle);
+        // Body-local point of a collider-local point (the collider's scale applies in its own frame).
+        let local = |q: Vec2| rel_pos + rotate(Vec2::new(q.x * pc.scale.x, q.y * pc.scale.y), rel);
+        let base = c.base();
+
+        let mut shapes: Vec<(Pose, SharedShape)> = Vec::new();
+        let add_polygon = |pts: &[Vec2], radius: f32, shapes: &mut Vec<(Pose, SharedShape)>| {
+            if pts.len() < 3 {
+                return;
+            }
+            let pts: Vec<Vector> = pts.iter().map(|&p| v(p)).collect();
+            let shape = if radius > 0.0 {
+                SharedShape::round_convex_hull(&pts, radius)
+            } else {
+                SharedShape::convex_hull(&pts)
+            };
+            if let Some(s) = shape {
+                shapes.push((Pose::IDENTITY, s));
+            }
+        };
+        match c {
+            Collider2DRef::Box(b) => {
+                let h = Vec2::new(b.size.x * 0.5 * pc.scale.x, b.size.y * 0.5 * pc.scale.y);
+                let shape = if b.edge_radius > 0.0 {
+                    SharedShape::round_cuboid(h.x.abs(), h.y.abs(), b.edge_radius)
+                } else {
+                    SharedShape::cuboid(h.x.abs(), h.y.abs())
+                };
+                shapes.push((Pose::new(v(local(base.offset)), rel), shape));
+            }
+            Collider2DRef::Circle(ci) => {
+                let r = ci.radius * pc.scale.x.max(pc.scale.y);
+                shapes.push((Pose::from_translation(v(local(base.offset))), SharedShape::ball(r)));
+            }
+            Collider2DRef::Capsule(cap) => {
+                let vertical = cap.direction == 0;
+                let diameter = if vertical { cap.size.x * pc.scale.x } else { cap.size.y * pc.scale.y };
+                let length = if vertical { cap.size.y * pc.scale.y } else { cap.size.x * pc.scale.x };
+                let r = diameter * 0.5;
+                let half = (length * 0.5 - r).max(0.0);
+                let axis = if vertical { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) };
+                let center = local(base.offset);
+                let d = rotate(axis, rel) * half;
+                let shape = if half < 1e-4 { SharedShape::ball(r) } else { SharedShape::capsule(v(d * -1.0), v(d), r) };
+                shapes.push((Pose::from_translation(v(center)), shape));
+            }
+            Collider2DRef::Polygon(poly) => {
+                let pts: Vec<Vec2> = points2d(&poly.points).into_iter().map(|p| local(p + base.offset)).collect();
+                if is_convex(&pts) {
+                    add_polygon(&pts, 0.0, &mut shapes);
+                } else {
+                    for tri in triangulate(pts) {
+                        add_polygon(&tri, 0.0, &mut shapes);
+                    }
+                }
+            }
+            Collider2DRef::Edge(e) => {
+                let pts: Vec<Vec2> = points2d(&e.points).into_iter().map(|p| local(p + base.offset)).collect();
+                for w in pts.windows(2) {
+                    let shape = if e.edge_radius > 0.0 {
+                        SharedShape::capsule(v(w[0]), v(w[1]), e.edge_radius)
+                    } else {
+                        SharedShape::segment(v(w[0]), v(w[1]))
+                    };
+                    shapes.push((Pose::IDENTITY, shape));
+                }
+            } // TilemapCollider2D (Tilemap::BuildPolygons) would plug in here once the tilemap module is ported.
+        }
+
+        // Effector contact hooks.
+        let mut platform = None;
+        let mut surface = None;
+        if base.used_by_effector {
+            surface = enabled_component::<SurfaceEffector2D>(scene, go).map(|se| se.speed);
+            platform = enabled_component::<PlatformEffector2D>(scene, go)
+                .filter(|pe| pe.use_one_way)
+                .map(|pe| (pe.surface_arc * 0.5 * DEG2RAD).cos());
+        }
+        let hooks = if platform.is_some() || surface.is_some() {
+            ActiveHooks::MODIFY_SOLVER_CONTACTS
+        } else {
+            ActiveHooks::empty()
+        };
+        let groups = self.groups_for(scene.get(go).map_or(0, |g| g.layer));
+        let mut handles = Vec::with_capacity(shapes.len());
+        for (pose, shape) in shapes {
+            let mut types = ActiveCollisionTypes::default();
+            if base.is_trigger {
+                types |= ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
+            }
+            let collider = ColliderBuilder::new(shape)
+                .position(pose)
+                .density(1.0)
+                .friction(base.friction)
+                .restitution(base.bounciness)
+                .sensor(base.is_trigger)
+                .collision_groups(groups)
+                .active_hooks(hooks)
+                .active_collision_types(types)
+                .user_data(comp as u128);
+            let h = self.world.insert_collider(collider, Some(body));
+            if let Some(cos_half) = platform {
+                self.hooks.platforms.insert(h, cos_half);
+            }
+            if let Some(speed) = surface {
+                self.hooks.surfaces.insert(h, speed);
+            }
+            handles.push(h);
+        }
+        self.shapes.get_mut(&comp).expect("exists").colliders = handles;
+        if let Some(br) = self.bodies.get_mut(&body_go) {
+            br.mass_dirty = true;
+        }
+    }
+
+    fn remove_colliders(&mut self, handles: &[ColliderHandle]) {
+        for &h in handles {
+            self.world.remove_collider(h);
+            self.hooks.platforms.remove(&h);
+            self.hooks.surfaces.remove(&h);
+        }
+    }
+
+    fn sync(&mut self, scene: &Scene) {
+        self.refresh_lists(scene);
+        for b in self.bodies.values_mut() {
+            b.seen = false;
+        }
+        for s in self.shapes.values_mut() {
+            s.seen = false;
+        }
+        let rbs = self.active_bodies.clone();
+        for id in rbs {
+            let Some(rb) = scene.get_as::<Rigidbody2D>(id) else { continue };
+            if component_enabled(scene, id) && rb.simulated {
+                let go = scene.component_owner(id).expect("component alive");
+                self.ensure_body(scene, go, Some((id, rb)));
+            }
+        }
+        let colliders = self.active_colliders.clone();
+        for id in colliders {
+            let Some(entry) = scene.component(id) else { continue };
+            let Some(c) = Collider2DRef::of(entry.data.as_ref()) else { continue };
+            if !entry.enabled {
+                continue;
+            }
+            let go = entry.owner;
+            let owner = Self::body_owner(scene, go);
+            if !self.bodies.get(&owner).is_some_and(|b| b.seen) {
+                self.ensure_body(scene, owner, None);
+            }
+            let sig = Self::signature(scene, c, go, owner);
+            let rec = self.shapes.entry(id).or_default();
+            rec.seen = true;
+            if rec.signature == sig && rec.body_go == owner {
+                continue;
+            }
+            let old = std::mem::take(&mut rec.colliders);
+            let old_body = rec.body_go;
+            rec.body_go = owner;
+            rec.go = go;
+            rec.signature = sig;
+            self.remove_colliders(&old);
+            if old_body != 0
+                && old_body != owner
+                && let Some(b) = self.bodies.get_mut(&old_body)
+            {
+                b.mass_dirty = true;
+            }
+            self.build_shapes(scene, id, c);
+        }
+        // Gone: shapes of removed colliders, bodies nothing uses any more.
+        let gone: Vec<ObjectId> = self.shapes.iter().filter(|(_, s)| !s.seen).map(|(id, _)| *id).collect();
+        for id in gone {
+            let rec = self.shapes.remove(&id).expect("listed");
+            self.remove_colliders(&rec.colliders);
+            if let Some(b) = self.bodies.get_mut(&rec.body_go) {
+                b.mass_dirty = true;
+            }
+        }
+        let gone: Vec<ObjectId> = self.bodies.iter().filter(|(_, b)| !b.seen).map(|(id, _)| *id).collect();
+        for go in gone {
+            let br = self.bodies.remove(&go).expect("listed");
+            self.world.remove_body(br.handle);
+        }
+        self.update_mass(scene);
+        // Transforms moved by scripts or the editor since the last step.
+        for (&go, br) in self.bodies.iter_mut() {
+            if !scene.is_alive(go) {
+                continue;
+            }
+            let p = pose_of(scene, go);
+            let moved = len(p.p - br.written_pos) > 1e-5 || angle_delta(p.angle, br.written_angle).abs() > 1e-5;
+            if !moved {
+                continue;
+            }
+            let body = &mut self.world.bodies[br.handle];
+            if br.body_type == 1 {
+                body.set_next_kinematic_position(Pose::new(v(p.p), p.angle));
+            } else {
+                body.set_position(Pose::new(v(p.p), p.angle), true);
+            }
+            br.written_pos = p.p;
+            br.written_angle = p.angle;
+        }
+        self.sync_joints(scene);
+    }
+
+    /// Mass: the Rigidbody2D's mass, shapes give the distribution.
+    fn update_mass(&mut self, scene: &Scene) {
+        for br in self.bodies.values_mut() {
+            if !br.mass_dirty {
+                continue;
+            }
+            br.mass_dirty = false;
+            if br.body_type != 0 {
+                continue;
+            }
+            let mass = scene.get_as::<Rigidbody2D>(br.rb).map_or(1.0, |rb| rb.mass);
+            let handles: Vec<ColliderHandle> = self.world.bodies[br.handle].colliders().to_vec();
+            let area: f32 = handles.iter().filter_map(|h| self.world.colliders.get(*h)).map(Collider::volume).sum();
+            let density = if area > 1e-9 { mass / area } else { 0.0 };
+            for h in &handles {
+                if let Some(c) = self.world.colliders.get_mut(*h) {
+                    c.set_density(density);
+                }
+            }
+            let body = &mut self.world.bodies[br.handle];
+            // Nothing with an area (edges only, or no collider): a point mass.
+            body.set_additional_mass(if area > 1e-9 { 0.0 } else { mass }, true);
+            body.recompute_mass_properties_from_colliders(&self.world.colliders);
+        }
+    }
+
+    fn sync_joints(&mut self, scene: &Scene) {
+        let mut live = HashSet::new();
+        let joints = self.active_joints.clone();
+        for id in joints {
+            let Some(entry) = scene.component(id) else { continue };
+            let Some(j) = Joint2DRef::of(entry.data.as_ref()) else { continue };
+            if !entry.enabled {
+                continue;
+            }
+            live.insert(id);
+            if let Some(rec) = self.joints.get(&id) {
+                if self.world.impulse_joints.get(rec.handle).is_some() {
+                    continue;
+                }
+                // A body it was attached to was removed (with its joints): build it again.
+                let rec = self.joints.remove(&id).expect("checked");
+                if let Some(h) = rec.helper {
+                    self.world.remove_body(h);
+                }
+            }
+            let go = entry.owner;
+            let Some(a) = self.body_of(Self::body_owner(scene, go)) else { continue };
+            let jb = j.base();
+            let other = Some(jb.connected_body).filter(|&o| o != 0 && scene.is_alive(o));
+            let pa = pose_of(scene, go);
+            let mut helper = None;
+            let b = match other.and_then(|o| self.body_of(Self::body_owner(scene, o))) {
+                Some(b) => b,
+                None => {
+                    // Anchored to the world: a static helper body at the connected anchor.
+                    let world = if jb.auto_configure_connected_anchor {
+                        pa.p + rotate(jb.anchor, pa.angle)
+                    } else {
+                        jb.connected_anchor
+                    };
+                    let h = self.world.insert_body(RigidBodyBuilder::fixed().translation(v(world)));
+                    helper = Some(h);
+                    h
+                }
+            };
+            let world_anchor = pa.p + rotate(Vec2::new(jb.anchor.x * pa.scale.x, jb.anchor.y * pa.scale.y), pa.angle);
+            let (pose_a, pose_b) = (*self.world.bodies[a].position(), *self.world.bodies[b].position());
+            let local_a = pose_a.inverse_transform_point(v(world_anchor));
+            let local_b = if jb.auto_configure_connected_anchor || other.is_none() {
+                pose_b.inverse_transform_point(v(world_anchor))
+            } else {
+                v(jb.connected_anchor)
+            };
+            // Frame 2's rotation makes both frames coincide now: the current relative angle is the reference.
+            let rot_b_of_a = |r: Rotation| pose_b.rotation.inverse() * pose_a.rotation * r;
+            let frames = |joint: &mut GenericJoint, axis_angle: f32| {
+                let r = Rotation::new(axis_angle);
+                joint.set_local_frame1(Pose::from_parts(local_a, r));
+                joint.set_local_frame2(Pose::from_parts(local_b, rot_b_of_a(r)));
+            };
+            let world_a = pose_a.transform_point(local_a);
+            let world_b = pose_b.transform_point(local_b);
+            let start_distance = (world_b - world_a).length();
+            let mut joint = match j {
+                Joint2DRef::Hinge(h) => {
+                    let mut g = GenericJoint::new(JointAxesMask::LOCKED_REVOLUTE_AXES);
+                    frames(&mut g, 0.0);
+                    if h.use_limits {
+                        g.set_limits(JointAxis::AngX, [h.lower_angle * DEG2RAD, h.upper_angle * DEG2RAD]);
+                    }
+                    if h.use_motor {
+                        motor_velocity(&mut g, JointAxis::AngX, h.motor_speed * DEG2RAD, h.max_motor_torque);
+                    }
+                    g
+                }
+                Joint2DRef::Distance(d) => {
+                    let length = if d.distance >= 0.0 { d.distance } else { start_distance }.max(0.005);
+                    let mut g = GenericJoint { coupled_axes: JointAxesMask::LIN_AXES, ..GenericJoint::default() };
+                    // Coupled linear axes: LinX is the distance between the anchors.
+                    frames(&mut g, 0.0);
+                    g.set_limits(JointAxis::LinX, [if d.max_distance_only { 0.0 } else { length }, length]);
+                    g
+                }
+                Joint2DRef::Spring(s) => {
+                    let length = if s.distance >= 0.0 { s.distance } else { start_distance }.max(0.005);
+                    let mut g = GenericJoint { coupled_axes: JointAxesMask::LIN_AXES, ..GenericJoint::default() };
+                    // Coupled linear axes: LinX is the distance between the anchors.
+                    frames(&mut g, 0.0);
+                    if s.frequency > 0.0 {
+                        spring(&mut g, JointAxis::LinX, length, s.frequency, s.damping_ratio);
+                    }
+                    g
+                }
+                Joint2DRef::Slider(s) => {
+                    let mut g = GenericJoint::new(JointAxesMask::LOCKED_PRISMATIC_AXES);
+                    frames(&mut g, s.angle * DEG2RAD);
+                    if s.use_limits {
+                        g.set_limits(JointAxis::LinX, [s.lower_translation, s.upper_translation]);
+                    }
+                    if s.use_motor {
+                        motor_velocity(&mut g, JointAxis::LinX, s.motor_speed, s.max_motor_force);
+                    }
+                    g
+                }
+                Joint2DRef::Wheel(w) => {
+                    // Point on a line: free along the suspension axis (sprung) and in rotation (motor).
+                    let mut g = GenericJoint::new(JointAxesMask::LIN_Y);
+                    frames(&mut g, w.suspension_angle * DEG2RAD);
+                    if w.suspension_frequency > 0.0 {
+                        spring(&mut g, JointAxis::LinX, 0.0, w.suspension_frequency, w.suspension_damping);
+                    }
+                    if w.use_motor {
+                        motor_velocity(&mut g, JointAxis::AngX, w.motor_speed * DEG2RAD, w.max_motor_torque);
+                    }
+                    g
+                }
+                Joint2DRef::Fixed(fj) => {
+                    let mut g = GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES);
+                    frames(&mut g, 0.0);
+                    if fj.frequency > 0.0 {
+                        g.softness = SpringCoefficients::new(fj.frequency, fj.damping_ratio);
+                    }
+                    g
+                }
+            };
+            joint.set_contacts_enabled(jb.enable_collision);
+            let handle = self.world.insert_impulse_joint(a, b, joint);
+            self.joints.insert(id, JointRec { handle, helper });
+        }
+        let dead: Vec<ObjectId> = self.joints.keys().filter(|id| !live.contains(*id)).copied().collect();
+        for id in dead {
+            let rec = self.joints.remove(&id).expect("listed");
+            self.world.impulse_joints.remove(rec.handle, true);
+            if let Some(h) = rec.helper {
+                self.world.remove_body(h);
+            }
+        }
+    }
+
+    fn apply_effectors(&mut self, scene: &Scene) {
+        let gravity = self.world.gravity;
+        for &(sensor, visitor) in self.sensor_overlaps.keys() {
+            let (Some(eg), Some(vgo)) =
+                (self.shapes.get(&sensor).map(|r| r.go), self.shapes.get(&visitor).map(|r| r.go))
+            else {
+                continue;
+            };
+            let Some(sc) = scene.component(sensor).and_then(|e| Collider2DRef::of(e.data.as_ref())) else { continue };
+            if !sc.base().used_by_effector {
+                continue;
+            }
+            let Some(vb) = self.body_of(Self::body_owner(scene, vgo)) else { continue };
+            let aabb = self.shapes.get(&visitor).and_then(|rec| {
+                rec.colliders
+                    .iter()
+                    .filter_map(|h| self.world.colliders.get(*h))
+                    .map(|c| c.compute_aabb())
+                    .reduce(|a, b| a.merged(&b))
+            });
+            let body = &mut self.world.bodies[vb];
+            if !body.is_dynamic() {
+                continue;
+            }
+            let ep = pose_of(scene, eg);
+            let mass = body.mass();
+            let vel = body.linvel();
+            if let Some(a) = enabled_component::<AreaEffector2D>(scene, eg) {
+                let ang = a.force_angle * DEG2RAD + if a.use_global_angle { 0.0 } else { ep.angle };
+                body.add_force(Vector::new(ang.cos(), ang.sin()) * a.force_magnitude, true);
+                if a.linear_drag > 0.0 {
+                    body.add_force(-vel * a.linear_drag * mass, true);
+                }
+            }
+            if let Some(pe) = enabled_component::<PointEffector2D>(scene, eg) {
+                let d = f(body.center_of_mass()) - ep.p;
+                let dist = (len(d) * pe.distance_scale).max(0.05);
+                let dir = d * (1.0 / len(d).max(1e-5));
+                let mag = pe.force_magnitude
+                    / match pe.force_mode {
+                        2 => dist * dist,
+                        1 => dist,
+                        _ => 1.0,
+                    };
+                body.add_force(v(dir * mag), true);
+            }
+            if let Some(bu) = enabled_component::<BuoyancyEffector2D>(scene, eg)
+                && let Some(aabb) = aabb
+            {
+                let surface = ep.p.y + bu.surface_level;
+                let h = aabb.maxs.y - aabb.mins.y;
+                if h <= 0.0 {
+                    continue;
+                }
+                let submerged = ((surface - aabb.mins.y) / h).clamp(0.0, 1.0);
+                if submerged <= 0.0 {
+                    continue;
+                }
+                let area = (aabb.maxs.x - aabb.mins.x) * h * submerged;
+                body.add_force(-gravity * (bu.density * area), true);
+                body.add_force(-vel * (bu.linear_drag * mass * submerged), true);
+                body.add_torque(-body.angvel() * bu.angular_drag * mass * submerged, true);
+            }
+        }
+    }
+
+    /// Dynamic and kinematic bodies back into their transforms (2D: XY position, rotation about Z; Z and tilt are
+    /// kept).
+    fn write_back(&mut self, scene: &mut Scene) {
+        for (&go, br) in self.bodies.iter_mut() {
+            if br.body_type == 2 || !scene.is_alive(go) {
+                continue;
+            }
+            let pose = self.world.bodies[br.handle].position();
+            let (p, a) = (f(pose.translation), pose.rotation.angle());
+            if p == br.written_pos && a == br.written_angle {
+                continue; // at rest: nothing moved
+            }
+            let cur = scene.position(go);
+            let e = scene.rotation(go).to_euler();
+            scene.set_world_pose(go, Vec3::new(p.x, p.y, cur.z), Quat::euler(Vec3::new(e.x, e.y, a * RAD2DEG)));
+            br.written_pos = p;
+            br.written_angle = a;
+        }
+    }
+
+    /// Enter / exit events: the touching collider pairs after this step against the ones after the last.
+    /// `before`: the bodies' velocities before the step (a new contact reports the approach speed, not what is left
+    /// after the solver resolved it).
+    fn collect_events(&mut self, events: &mut Vec<PhysicsEvent>, before: &HashMap<RigidBodyHandle, Vector>) {
+        let comp_of = |c: &Collider| c.user_data as ObjectId;
+        let mut contacts: BTreeMap<(ObjectId, ObjectId), Touch> = BTreeMap::new();
+        for pair in self.world.narrow_phase.contact_pairs() {
+            if !pair.has_any_active_contact() {
+                continue;
+            }
+            let (Some(c1), Some(c2)) =
+                (self.world.colliders.get(pair.collider1), self.world.colliders.get(pair.collider2))
+            else {
+                continue;
+            };
+            let (k1, k2) = (comp_of(c1), comp_of(c2));
+            let (Some(s1), Some(s2)) = (self.shapes.get(&k1), self.shapes.get(&k2)) else { continue };
+            let key = (k1.min(k2), k1.max(k2));
+            if let Some(t) = contacts.get_mut(&key) {
+                t.count += 1;
+                continue;
+            }
+            let mut t = Touch { count: 1, a: s1.go, b: s2.go, ..Touch::default() };
+            if let Some(m) = pair.solver_manifolds().iter().find(|m| !m.data.solver_contacts.is_empty()) {
+                // Rapier's normal points from collider 1 to 2; the event carries it from B to A (towards the receiver
+                // on side A), like the C++.
+                t.normal = f(-m.data.normal);
+                if let Some(cp) = m.points.first() {
+                    t.point = f(c1.position().transform_point(cp.local_p1));
+                }
+            }
+            let vel = |c: &Collider| {
+                c.parent().map_or(Vector::ZERO, |h| {
+                    before.get(&h).copied().or_else(|| self.world.bodies.get(h).map(|b| b.linvel())).unwrap_or_default()
+                })
+            };
+            t.relative_velocity = f(vel(c1) - vel(c2));
+            contacts.insert(key, t);
+        }
+        let mut sensors: BTreeMap<(ObjectId, ObjectId), Touch> = BTreeMap::new();
+        for (h1, h2, intersecting) in self.world.narrow_phase.intersection_pairs() {
+            if !intersecting {
+                continue;
+            }
+            let (Some(c1), Some(c2)) = (self.world.colliders.get(h1), self.world.colliders.get(h2)) else { continue };
+            if c1.is_sensor() == c2.is_sensor() {
+                continue; // sensors do not detect sensors
+            }
+            let (sc, vc) = if c1.is_sensor() { (comp_of(c1), comp_of(c2)) } else { (comp_of(c2), comp_of(c1)) };
+            let (Some(s), Some(vis)) = (self.shapes.get(&sc), self.shapes.get(&vc)) else { continue };
+            sensors.entry((sc, vc)).and_modify(|t| t.count += 1).or_insert(Touch {
+                count: 1,
+                a: s.go,
+                b: vis.go,
+                ..Touch::default()
+            });
+        }
+        let ev = |kind, t: &Touch| PhysicsEvent {
+            kind,
+            a: t.a,
+            b: t.b,
+            normal: Vec3::new(t.normal.x, t.normal.y, 0.0),
+            point: Vec3::new(t.point.x, t.point.y, 0.0),
+            relative_velocity: Vec3::new(t.relative_velocity.x, t.relative_velocity.y, 0.0),
+            is_2d: true,
+        };
+        let shapes = &self.shapes;
+        // Exits only while both colliders still exist (removed ones end silently, like Box2D's destroyed shapes).
+        let alive = |k: &(ObjectId, ObjectId)| shapes.contains_key(&k.0) && shapes.contains_key(&k.1);
+        for (k, t) in &contacts {
+            if !self.contacts.contains_key(k) {
+                events.push(ev(PhysicsEventKind::CollisionEnter, t));
+            }
+        }
+        for (k, t) in &self.contacts {
+            if !contacts.contains_key(k) && alive(k) {
+                events.push(PhysicsEvent {
+                    normal: Vec3::ZERO,
+                    point: Vec3::ZERO,
+                    ..ev(PhysicsEventKind::CollisionExit, t)
+                });
+            }
+        }
+        for (k, t) in &sensors {
+            if !self.sensor_overlaps.contains_key(k) {
+                events.push(ev(PhysicsEventKind::TriggerEnter, t));
+            }
+        }
+        for (k, t) in &self.sensor_overlaps {
+            if !sensors.contains_key(k) && alive(k) {
+                events.push(ev(PhysicsEventKind::TriggerExit, t));
+            }
+        }
+        self.contacts = contacts;
+        self.sensor_overlaps = sensors;
+    }
+
+    /// A query filter: layer mask and (optionally) triggers.
+    fn query_predicate(mask: u32, triggers: bool) -> impl Fn(ColliderHandle, &Collider) -> bool {
+        move |_, c| (c.collision_groups().memberships.bits() & mask) != 0 && (triggers || !c.is_sensor())
+    }
+
+    fn hit_of(&self, h: ColliderHandle) -> Option<(ObjectId, ObjectId)> {
+        let comp = self.world.colliders.get(h)?.user_data as ObjectId;
+        Some((comp, self.shapes.get(&comp)?.go))
+    }
+}
+
+/// A velocity motor (Box2D: motor speed + max force / torque).
+fn motor_velocity(g: &mut GenericJoint, axis: JointAxis, speed: f32, max_force: f32) {
+    g.set_motor_model(axis, MotorModel::AccelerationBased);
+    g.set_motor(axis, 0.0, speed, 0.0, 1.0e4);
+    g.set_motor_max_force(axis, max_force);
+}
+
+/// A mass-normalized spring towards `rest` (Box2D: hertz + damping ratio).
+fn spring(g: &mut GenericJoint, axis: JointAxis, rest: f32, hertz: f32, damping_ratio: f32) {
+    let omega = std::f32::consts::TAU * hertz;
+    g.set_motor_model(axis, MotorModel::AccelerationBased);
+    g.set_motor(axis, rest, 0.0, omega * omega, 2.0 * damping_ratio * omega);
+}
+
+impl Physics2DWorld {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin_play(&mut self, scene: &Scene, gravity: Vec2, matrix: &CollisionMatrix) {
+        self.shutdown();
+        self.gravity = gravity;
+        let mut world = RapierWorld::new();
+        world.gravity = v(gravity);
+        let mut imp = Box::new(Impl {
+            world,
+            matrix: *matrix,
+            hooks: Hooks::default(),
+            bodies: HashMap::new(),
+            shapes: HashMap::new(),
+            joints: HashMap::new(),
+            contacts: BTreeMap::new(),
+            sensor_overlaps: BTreeMap::new(),
+            lists_version: u64::MAX,
+            active_bodies: Vec::new(),
+            active_colliders: Vec::new(),
+            active_joints: Vec::new(),
+        });
+        imp.sync(scene);
+        // Fill the broad phase so queries work before the first step (Box2D creates its proxies immediately).
+        let Impl { world, hooks, .. } = &mut *imp;
+        world.detect_collisions(&*hooks, &());
+        self.imp = Some(imp);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.imp = None;
+    }
+
+    pub fn active(&self) -> bool {
+        self.imp.is_some()
+    }
+
+    pub fn set_gravity(&mut self, g: Vec2) {
+        self.gravity = g;
+        if let Some(imp) = &mut self.imp {
+            imp.world.gravity = v(g);
+            imp.world.wake_up_all(true);
+        }
+    }
+
+    pub fn gravity(&self) -> Vec2 {
+        self.gravity
+    }
+
+    /// One fixed step: pushes moved transforms, steps, writes dynamic bodies back, appends contact / trigger events.
+    pub fn step(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
+        let Some(imp) = &mut self.imp else { return };
+        imp.sync(scene);
+        imp.apply_effectors(scene);
+        imp.world.integration_parameters.dt = dt;
+        let before: HashMap<RigidBodyHandle, Vector> = imp
+            .world
+            .bodies
+            .iter()
+            .filter(|(_, b)| !b.is_fixed() && !b.is_sleeping())
+            .map(|(h, b)| (h, b.linvel()))
+            .collect();
+        {
+            let Impl { world, hooks, .. } = &mut **imp;
+            world.step_with_events(&*hooks, &());
+        }
+        // Box2D forces last one step; Rapier keeps them until reset.
+        for (_, b) in imp.world.bodies.iter_mut() {
+            if b.is_dynamic() {
+                b.reset_forces(false);
+                b.reset_torques(false);
+            }
+        }
+        imp.write_back(scene);
+        imp.collect_events(events, &before);
+    }
+
+    // ------------------------------------------------------------------ queries (layer mask; triggers optional)
+
+    pub fn raycast(&self, origin: Vec2, direction: Vec2, distance: f32, mask: u32, triggers: bool) -> RaycastHit2D {
+        self.raycast_all(origin, direction, distance, mask, triggers).first().copied().unwrap_or_default()
+    }
+
+    /// Every collider along the ray, closest first (one hit per collider).
+    pub fn raycast_all(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<RaycastHit2D> {
+        let Some(imp) = &self.imp else { return Vec::new() };
+        let l = len(direction);
+        if l < 1e-8 {
+            return Vec::new();
+        }
+        let distance = distance.min(1e6);
+        let ray = Ray::new(v(origin), v(direction * (1.0 / l)));
+        let pred = Impl::query_predicate(mask, triggers);
+        let filter = QueryFilter::default().predicate(&pred);
+        let mut hits: Vec<RaycastHit2D> = imp
+            .world
+            .intersect_ray(ray, distance, true, filter)
+            .filter_map(|(h, _, i)| {
+                let (collider, game_object) = imp.hit_of(h)?;
+                Some(RaycastHit2D {
+                    hit: true,
+                    game_object,
+                    collider,
+                    point: f(ray.point_at(i.time_of_impact)),
+                    normal: f(i.normal),
+                    distance: i.time_of_impact,
+                    fraction: if distance > 0.0 { i.time_of_impact / distance } else { 0.0 },
+                })
+            })
+            .collect();
+        hits.sort_by(|a, b| a.fraction.total_cmp(&b.fraction));
+        // One hit per collider (the closest).
+        let mut seen = HashSet::new();
+        hits.retain(|h| seen.insert(h.collider));
+        hits
+    }
+
+    fn overlap(
+        &self,
+        pose: Pose,
+        shape: &dyn rapier2d::parry::shape::Shape,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<ObjectId> {
+        let Some(imp) = &self.imp else { return Vec::new() };
+        let pred = Impl::query_predicate(mask, triggers);
+        let filter = QueryFilter::default().predicate(&pred);
+        let mut out = Vec::new();
+        for (h, _) in imp.world.intersect_shape(pose, shape, filter) {
+            if let Some((_, go)) = imp.hit_of(h)
+                && !out.contains(&go)
+            {
+                out.push(go);
+            }
+        }
+        out
+    }
+
+    pub fn overlap_circle(&self, center: Vec2, radius: f32, mask: u32, triggers: bool) -> Vec<ObjectId> {
+        self.overlap(Pose::from_translation(v(center)), &Ball::new(radius), mask, triggers)
+    }
+
+    pub fn overlap_box(&self, center: Vec2, size: Vec2, angle_deg: f32, mask: u32, triggers: bool) -> Vec<ObjectId> {
+        let half = Vector::new(size.x.abs() * 0.5, size.y.abs() * 0.5);
+        self.overlap(Pose::new(v(center), angle_deg * DEG2RAD), &Cuboid::new(half), mask, triggers)
+    }
+
+    pub fn overlap_point(&self, p: Vec2, mask: u32, triggers: bool) -> Vec<ObjectId> {
+        let Some(imp) = &self.imp else { return Vec::new() };
+        let pred = Impl::query_predicate(mask, triggers);
+        let filter = QueryFilter::default().predicate(&pred);
+        let mut out = Vec::new();
+        for (h, _) in imp.world.intersect_point(v(p), filter) {
+            if let Some((_, go)) = imp.hit_of(h)
+                && !out.contains(&go)
+            {
+                out.push(go);
+            }
+        }
+        out
+    }
+
+    fn cast(
+        &self,
+        pose: Pose,
+        shape: &dyn rapier2d::parry::shape::Shape,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> RaycastHit2D {
+        let Some(imp) = &self.imp else { return RaycastHit2D::default() };
+        let l = len(direction);
+        if l < 1e-8 {
+            return RaycastHit2D::default();
+        }
+        let pred = Impl::query_predicate(mask, triggers);
+        let filter = QueryFilter::default().predicate(&pred);
+        let options = ShapeCastOptions { max_time_of_impact: distance.min(1e6), ..ShapeCastOptions::default() };
+        let Some((h, hit)) = imp.world.cast_shape(&pose, v(direction * (1.0 / l)), shape, options, filter) else {
+            return RaycastHit2D::default();
+        };
+        let Some((collider, game_object)) = imp.hit_of(h) else { return RaycastHit2D::default() };
+        RaycastHit2D {
+            hit: true,
+            game_object,
+            collider,
+            point: f(hit.witness1),
+            normal: f(hit.normal1),
+            distance: hit.time_of_impact,
+            fraction: if distance > 0.0 { hit.time_of_impact / distance } else { 0.0 },
+        }
+    }
+
+    pub fn circle_cast(
+        &self,
+        origin: Vec2,
+        radius: f32,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> RaycastHit2D {
+        self.cast(Pose::from_translation(v(origin)), &Ball::new(radius), direction, distance, mask, triggers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn box_cast(
+        &self,
+        origin: Vec2,
+        size: Vec2,
+        angle_deg: f32,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> RaycastHit2D {
+        let half = Vector::new(size.x.abs() * 0.5, size.y.abs() * 0.5);
+        self.cast(Pose::new(v(origin), angle_deg * DEG2RAD), &Cuboid::new(half), direction, distance, mask, triggers)
+    }
+
+    // ------------------------------------------------------------------ Rigidbody2D control (by GameObject id)
+
+    fn body(&self, go: ObjectId) -> Option<&rapier2d::dynamics::RigidBody> {
+        let imp = self.imp.as_ref()?;
+        imp.world.bodies.get(imp.body_of(go)?)
+    }
+
+    fn body_mut(&mut self, go: ObjectId) -> Option<&mut rapier2d::dynamics::RigidBody> {
+        let imp = self.imp.as_mut()?;
+        let h = imp.body_of(go)?;
+        imp.world.bodies.get_mut(h)
+    }
+
+    /// Linear velocity and angular velocity (degrees per second).
+    pub fn velocity(&self, go: ObjectId) -> Option<(Vec2, f32)> {
+        self.body(go).map(|b| (f(b.linvel()), b.angvel() * RAD2DEG))
+    }
+
+    pub fn set_velocity(&mut self, go: ObjectId, vel: Vec2) {
+        if let Some(b) = self.body_mut(go) {
+            b.set_linvel(v(vel), true);
+        }
+    }
+
+    pub fn set_angular_velocity(&mut self, go: ObjectId, deg_per_sec: f32) {
+        if let Some(b) = self.body_mut(go) {
+            b.set_angvel(deg_per_sec * DEG2RAD, true);
+        }
+    }
+
+    /// Force (lasts one step) or impulse; VelocityChange / Acceleration scale by the mass.
+    pub fn add_force(&mut self, go: ObjectId, force: Vec2, mode: ForceMode) {
+        let Some(b) = self.body_mut(go) else { return };
+        let m = b.mass();
+        match mode {
+            ForceMode::Force => b.add_force(v(force), true),
+            ForceMode::Impulse => b.apply_impulse(v(force), true),
+            ForceMode::VelocityChange => b.apply_impulse(v(force * m), true),
+            ForceMode::Acceleration => b.add_force(v(force * m), true),
+        }
+    }
+
+    pub fn add_force_at_position(&mut self, go: ObjectId, force: Vec2, point: Vec2, mode: ForceMode) {
+        let Some(b) = self.body_mut(go) else { return };
+        let m = b.mass();
+        match mode {
+            ForceMode::Force => b.add_force_at_point(v(force), v(point), true),
+            ForceMode::Impulse => b.apply_impulse_at_point(v(force), v(point), true),
+            ForceMode::VelocityChange => b.apply_impulse_at_point(v(force * m), v(point), true),
+            ForceMode::Acceleration => b.add_force_at_point(v(force * m), v(point), true),
+        }
+    }
+
+    pub fn add_torque(&mut self, go: ObjectId, torque: f32, mode: ForceMode) {
+        let Some(b) = self.body_mut(go) else { return };
+        match mode {
+            ForceMode::Impulse | ForceMode::VelocityChange => b.apply_torque_impulse(torque, true),
+            ForceMode::Force | ForceMode::Acceleration => b.add_torque(torque, true),
+        }
+    }
+
+    /// Moves a body to `p` over the next step (kinematic bodies exactly; dynamic ones by velocity, like Box2D's
+    /// target transform over 1/50 s).
+    pub fn move_position(&mut self, go: ObjectId, p: Vec2) {
+        let Some(b) = self.body_mut(go) else { return };
+        let rot = *b.rotation();
+        Self::move_to(b, Pose::from_parts(v(p), rot));
+    }
+
+    pub fn move_rotation(&mut self, go: ObjectId, deg: f32) {
+        let Some(b) = self.body_mut(go) else { return };
+        let t = b.translation();
+        Self::move_to(b, Pose::new(t, deg * DEG2RAD));
+    }
+
+    fn move_to(b: &mut rapier2d::dynamics::RigidBody, target: Pose) {
+        if b.is_kinematic() {
+            b.set_next_kinematic_position(target);
+        } else if b.is_dynamic() {
+            let cur = *b.position();
+            b.set_linvel((target.translation - cur.translation) * 50.0, true);
+            b.set_angvel(angle_delta(target.rotation.angle(), cur.rotation.angle()) * 50.0, true);
+        }
+    }
+
+    pub fn mass(&self, go: ObjectId) -> f32 {
+        self.body(go).map_or(0.0, |b| b.mass())
+    }
+
+    pub fn is_awake(&self, go: ObjectId) -> bool {
+        self.body(go).is_some_and(|b| !b.is_fixed() && !b.is_sleeping())
+    }
+
+    pub fn set_awake(&mut self, go: ObjectId, awake: bool) {
+        let Some(imp) = self.imp.as_mut() else { return };
+        let Some(h) = imp.body_of(go) else { return };
+        if awake {
+            imp.world.wake_up(h, true);
+        } else if let Some(b) = imp.world.bodies.get_mut(h) {
+            b.sleep();
+        }
+    }
+}

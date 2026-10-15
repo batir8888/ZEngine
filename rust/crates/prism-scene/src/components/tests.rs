@@ -1,11 +1,29 @@
 use prism_core::{Json, ObjectId};
-use prism_math::{Color, Vec3};
+use prism_math::{Color, Vec2, Vec3};
 use serde_json::{Map, json};
 
 use super::*;
 use crate::{Component, ComponentRegistry, JsonReader, JsonWriter, Scene};
 
 const ALL: &[&str] = &[
+    "Rigidbody2D",
+    "BoxCollider2D",
+    "CircleCollider2D",
+    "CapsuleCollider2D",
+    "PolygonCollider2D",
+    "EdgeCollider2D",
+    "CompositeCollider2D",
+    "HingeJoint2D",
+    "DistanceJoint2D",
+    "SpringJoint2D",
+    "SliderJoint2D",
+    "WheelJoint2D",
+    "FixedJoint2D",
+    "AreaEffector2D",
+    "PointEffector2D",
+    "SurfaceEffector2D",
+    "PlatformEffector2D",
+    "BuoyancyEffector2D",
     "Camera",
     "Light",
     "PostProcess",
@@ -61,6 +79,8 @@ fn every_type_registered_and_round_trips() {
     assert!(!addable.iter().any(|n| n == "SkinnedMeshRenderer" || n == "Script"));
     let pos = |n: &str| addable.iter().position(|x| x == n).expect("addable");
     assert!(pos("Camera") < pos("Light") && pos("BoxCollider") < pos("Terrain") && pos("Terrain") < pos("AudioSource"));
+    // C++ registers the 2D physics components before Camera.
+    assert!(pos("Rigidbody2D") < pos("BuoyancyEffector2D") && pos("BuoyancyEffector2D") < pos("Camera"));
 }
 
 #[test]
@@ -326,4 +346,80 @@ fn post_settings_resolve() {
     assert!(s.enabled);
     assert_eq!(s.exposure, 3.0);
     assert_eq!(s.tonemap, 1); // weight 0.5 does not dominate
+}
+
+#[test]
+fn physics2d_json_matches_cpp_layout() {
+    let j = write(&mut Rigidbody2D::default());
+    assert_eq!(
+        j.to_string(),
+        r#"{"bodyType":"Dynamic","mass":1.0,"linearDrag":0.0,"angularDrag":0.05000000074505806,"gravityScale":1.0,"freezeRotation":false,"continuous":false,"simulated":true}"#
+    );
+    let j = write(&mut BoxCollider2D::default());
+    assert_eq!(
+        j.to_string(),
+        r#"{"offset":[0.0,0.0,0.0],"isTrigger":false,"usedByEffector":false,"usedByComposite":false,"friction":0.4000000059604645,"bounciness":0.0,"size":[1.0,1.0,0.0],"edgeRadius":0.0}"#
+    );
+    let j = write(&mut PolygonCollider2D::default());
+    assert_eq!(j["points"].to_string(), "[[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]");
+    let j = write(&mut EdgeCollider2D::default());
+    let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
+    assert_eq!(&keys[6..], &["points", "edgeRadius"]);
+    assert_eq!(j["points"].to_string(), "[[-1.0,0.0],[1.0,0.0]]");
+    let j = write(&mut HingeJoint2D::default());
+    let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "connectedBody",
+            "anchor",
+            "connectedAnchor",
+            "autoConfigureConnectedAnchor",
+            "enableCollision",
+            "useMotor",
+            "motorSpeed",
+            "maxMotorTorque",
+            "useLimits",
+            "lowerAngle",
+            "upperAngle"
+        ]
+    );
+    assert_eq!(write(&mut PointEffector2D::default())["forceMode"], "Inverse Linear");
+    assert_eq!(write(&mut CompositeCollider2D).as_object().expect("object").len(), 0);
+
+    // Reading: choices by name, malformed point lists become empty arrays, 2D vectors drop z.
+    let mut c = CapsuleCollider2D::default();
+    read(&mut c, &json!({"direction": "Horizontal", "size": [2.0, 3.0, 9.0], "offset": [1.0, 2.0, 0.0]}));
+    assert_eq!((c.direction, c.size, c.base.offset), (1, Vec2::new(2.0, 3.0), Vec2::new(1.0, 2.0)));
+    let mut poly = PolygonCollider2D::default();
+    read(&mut poly, &json!({"points": 5}));
+    assert_eq!(poly.points, json!([]));
+    assert_eq!(points2d(&json!([[1.0, 2.0], [3.0], "x", [4, 5]])), vec![Vec2::new(1.0, 2.0), Vec2::new(4.0, 5.0)]);
+}
+
+#[test]
+fn physics2d_families_and_refs() {
+    register_builtin_components();
+    let mut scene = Scene::new();
+    let a = scene.create("A", None);
+    let b = scene.create("B", None);
+    let edge = scene.add_component(b, "EdgeCollider2D").expect("added");
+    let circle = scene.add_component(a, "CircleCollider2D").expect("added");
+    scene.add_component(a, "Rigidbody2D");
+    scene.add_component(a, "BoxCollider");
+    let hinge = scene.add_component(a, "HingeJoint2D").expect("added");
+    let wheel = scene.add_component(b, "WheelJoint2D").expect("added");
+    assert_eq!(scene.view_family(COLLIDER2D_FAMILY).to_vec(), vec![circle, edge]);
+    assert_eq!(scene.view_family(JOINT2D_FAMILY).to_vec(), vec![hinge, wheel]);
+    let c = scene.component(circle).expect("alive");
+    assert!(matches!(Collider2DRef::of(c.data.as_ref()), Some(Collider2DRef::Circle(_))));
+    assert_eq!(Collider2DRef::of(c.data.as_ref()).expect("collider").base().friction, 0.4);
+    let w = scene.component(wheel).expect("alive");
+    assert!(matches!(Joint2DRef::of(w.data.as_ref()), Some(Joint2DRef::Wheel(_))));
+    assert!(Joint2DRef::of(c.data.as_ref()).is_none());
+
+    let mut j = DistanceJoint2D::default();
+    j.base.connected_body = 7;
+    j.remap_object_refs(&|id| id + 100);
+    assert_eq!(j.base.connected_body, 107);
 }

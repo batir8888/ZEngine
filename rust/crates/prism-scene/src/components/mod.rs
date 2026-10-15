@@ -3,6 +3,7 @@
 mod audio;
 mod effects;
 mod physics;
+mod physics2d;
 mod post;
 mod rendering;
 mod script;
@@ -17,6 +18,12 @@ pub use effects::{EmitterTransform, Particle, ParticleSystem, WindSource, WindZo
 pub use physics::{
     BoxCollider, COLLIDER_FAMILY, CapsuleCollider, CharacterController, ColliderBase, FixedJoint, HingeJoint,
     JOINT_FAMILY, JointBase, MeshCollider, Rigidbody, SphereCollider, SpringJoint, add_primitive_collider,
+};
+pub use physics2d::{
+    AreaEffector2D, BoxCollider2D, BuoyancyEffector2D, COLLIDER2D_FAMILY, CapsuleCollider2D, CircleCollider2D,
+    Collider2DBase, Collider2DRef, CompositeCollider2D, DistanceJoint2D, EdgeCollider2D, FixedJoint2D, HingeJoint2D,
+    JOINT2D_FAMILY, Joint2DBase, Joint2DRef, PlatformEffector2D, PointEffector2D, PolygonCollider2D, Rigidbody2D,
+    SliderJoint2D, SpringJoint2D, SurfaceEffector2D, WheelJoint2D, points2d,
 };
 pub use post::{PostProcess, PostSettings, Volume, resolve_post_settings};
 pub use rendering::{
@@ -41,7 +48,8 @@ pub(crate) fn ref_id(j: &Json) -> Option<ObjectId> {
 /// Same names, order and `addable` flags as C++ `RegisterBuiltinComponents()`. The Transform is not a
 /// registered component here (it lives inside the GameObject; `Scene::add_component("Transform")` returns it).
 pub fn register_builtin_components() {
-    // C++ also registers Navigation, Physics2D, Tilemap and UIDocument components at this point (not ported yet).
+    // C++ registers the Navigation components before Physics2D, and Tilemap and UIDocument after it (not ported yet).
+    physics2d::register_physics2d_components();
     ComponentRegistry::register_type::<Camera>("Camera", true);
     ComponentRegistry::register_type::<Light>("Light", true);
     ComponentRegistry::register_type::<PostProcess>("PostProcess", true);
