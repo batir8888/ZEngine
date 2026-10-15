@@ -392,6 +392,12 @@ void EditorApp::MainLoop() {
         if (window_.IsClosed()) {}
         if (window_.IsMinimized()) { Sleep(30); continue; }
         if (window_.ConsumeResize()) renderer_.ResizeBackbuffer(window_.Width(), window_.Height());
+        // Files dropped from Explorer are copied into the folder open in the Project panel.
+        if (auto dropped = window_.TakeDroppedFiles(); !dropped.empty()) {
+            std::vector<fs::path> files(dropped.begin(), dropped.end());
+            ImportExternalFiles(files);
+            SetStatus("Imported " + std::to_string(files.size()) + " file(s) into " + currentFolder_);
+        }
 
         auto now = std::chrono::steady_clock::now();
         deltaTime_ = std::min(std::chrono::duration<float>(now - lastFrame_).count(), 0.25f);

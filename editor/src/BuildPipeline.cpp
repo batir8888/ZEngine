@@ -119,9 +119,13 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     std::error_code ec;
 
     // ---- validate ----
+    // The player reads the copied ProjectSettings.json, so Build Settings edits must be on disk first.
+    if (!e.SaveProjectSettings()) r.warnings.push_back("Could not save ProjectSettings.json; the build may use an outdated scene list");
     if (r.scenes.empty()) return fail("No scenes in the build. Add scenes in File > Build Settings.");
-    for (auto& s : r.scenes)
-        if (!fs::exists(projectRoot_ / fs::path(Widen(s)), ec)) return fail("Scene in Build Settings does not exist: " + s);
+    for (auto& s : r.scenes) {
+        fs::path abs = AssetDatabase::Get().AbsolutePath(s);
+        if (abs.empty() || !fs::exists(abs, ec)) return fail("Scene in Build Settings does not exist: " + s);
+    }
     fs::path playerExe = exeDir_ / "prism_player.exe";
     if (!fs::exists(playerExe)) return fail("prism_player.exe was not found next to the editor.");
     if (!e.RebuildScripts() && !e.ScriptsOk()) return fail("Script compilation failed:\n" + e.ScriptDiagnostics());
@@ -138,6 +142,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     fs::create_directories(outDir, ec);
     if (ec) return fail("Cannot create output folder: " + ec.message());
     std::set<std::string> written;   // relative paths that belong to this build
+    bool copyOk = true;              // false when a directory walk stopped early
     auto put = [&](const fs::path& src, const fs::path& rel) {
         if (SyncFile(src, outDir / rel, r)) written.insert(Narrow(rel.generic_wstring()));
     };
@@ -176,7 +181,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     // ---- content (everything under Assets but script sources and assembly definitions) ----
     fs::path assets = projectRoot_ / "Assets";
     for (auto it = fs::recursive_directory_iterator(assets, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
+        if (ec) { copyOk = false; r.warnings.push_back("Content copy aborted: " + ec.message()); break; }
         if (it->is_directory(ec)) continue;
         fs::path ext = it->path().extension();
         fs::path inner = ext == ".meta" ? it->path().stem().extension() : ext;
@@ -188,7 +193,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     // Package contents go to Packages/<name>/ (the player finds them there through their package.json).
     for (auto& [name, dir] : PackageManager::ReadMounts(projectRoot_)) {
         for (auto it = fs::recursive_directory_iterator(dir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (ec) break;
+            if (ec) { copyOk = false; r.warnings.push_back("Package copy aborted: " + ec.message()); break; }
             fs::path rel = fs::relative(it->path(), dir, ec);
             std::string relS = Narrow(rel.generic_wstring());
             if (relS.find("~/") != std::string::npos || relS.rfind(".", 0) == 0) continue;   // Samples~, .git, ...
@@ -203,10 +208,15 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     // Artifacts of custom-imported assets (ScriptedImporter): the player loads them as they are.
     fs::path imported = projectRoot_ / "Library" / "Imported";
     for (auto it = fs::recursive_directory_iterator(imported, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
+        if (ec) { copyOk = false; r.warnings.push_back("Imported-asset copy aborted: " + ec.message()); break; }
         if (it->is_regular_file(ec)) put(it->path(), fs::relative(it->path(), projectRoot_, ec));
     }
     put(projectRoot_ / "ProjectSettings" / "ProjectSettings.json", fs::path("ProjectSettings") / "ProjectSettings.json");
+    // Every scene of the build list must have been copied (or it would be missing in the player).
+    for (auto& s : r.scenes) {
+        std::string key = Narrow(fs::path(Widen(s)).generic_wstring());
+        if (!written.contains(key)) return fail("Scene was not copied into the build: " + s);
+    }
     step("Copy content");
 
     // ---- scripts for the player (no PRISM_EDITOR, editor-only assemblies left out, optimized) ----
@@ -228,6 +238,8 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     step("Compile player scripts");
 
     // ---- incremental: files of earlier builds that are not part of this one are removed (Logs stay) ----
+    // Skipped when a copy walk stopped early: files of the previous build may still be valid.
+    if (copyOk)
     for (auto it = fs::recursive_directory_iterator(outDir, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
         if (!it->is_regular_file(ec)) continue;

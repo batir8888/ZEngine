@@ -69,7 +69,16 @@ std::unique_ptr<VisualElement> CheckRow(std::function<void(int, bool)> toggled) 
 void EditorApp::BuildBuildSettingsUI(UITKForm& f) {
     UseStyles(f);
     auto S = []() -> ProjectSettings& { return Engine::Get().MutableSettings(); };
-    f.OnSync([this, S] {
+    // The player reads the copied ProjectSettings.json, so list edits are written to disk right away.
+    auto savedKey = std::make_shared<std::string>();
+    auto started = std::make_shared<bool>(false);
+    f.OnSync([this, S, savedKey, started] {
+        {
+            std::string k;
+            for (auto& b : S().buildScenes) k += b.path + (b.enabled ? "1" : "0") + "\n";
+            if (!*started) { *started = true; *savedKey = k; }   // first sync: the list as loaded
+            else if (k != *savedKey) { *savedKey = k; Engine::Get().SaveProjectSettings(); }
+        }
         if (!lastBuildLoaded_) {
             lastBuildLoaded_ = true;
             std::string text;
@@ -119,10 +128,15 @@ void EditorApp::BuildBuildSettingsUI(UITKForm& f) {
     scenes->RegisterCallback(EventType::DragPerform, [scenes, sceneFromPayload, S](Event& e) {
         scenes->RemoveClass("bs-scenes--drop");
         std::string p = sceneFromPayload(e.newValue);
+        std::replace(p.begin(), p.end(), '\\', '/');
         if (!p.empty()) S().buildScenes.push_back({p, true});
     });
     f.BeginRow();
-    Button* addOpen = f.Btn("Add Open Scene", [S] { S().buildScenes.push_back({Engine::Get().GetScene().path, true}); });
+    Button* addOpen = f.Btn("Add Open Scene", [S] {
+        std::string p = Engine::Get().GetScene().path;
+        std::replace(p.begin(), p.end(), '\\', '/');
+        S().buildScenes.push_back({p, true});
+    });
     f.EnableIf(addOpen, [S] {
         std::string open = Engine::Get().GetScene().path;
         return !open.empty() && std::none_of(S().buildScenes.begin(), S().buildScenes.end(), [&](auto& b) { return b.path == open; });

@@ -10,6 +10,7 @@
 #include "prism/SceneSerializer.h"
 #include "prism/ProjectVersion.h"
 #include "prism/ScriptSolution.h"
+#include <algorithm>
 
 namespace prism {
 
@@ -737,7 +738,20 @@ void Engine::ProcessPendingSceneLoad() {
     if (pendingSceneLoad_.empty()) return;
     std::string path = pendingSceneLoad_;
     pendingSceneLoad_.clear();
-    if (state_ == PlayState::Edit) return;
+    if (state_ == PlayState::Edit) {
+        Log::Warn("LoadScene('{}') ignored: scenes are only loaded by scripts in Play mode", path);
+        return;
+    }
+    // Validate before tearing anything down, so a bad path leaves the running scene untouched.
+    std::replace(path.begin(), path.end(), '\\', '/');
+    {
+        std::error_code ec;
+        fs::path abs = AssetDatabase::Get().AbsolutePath(path);
+        if (abs.empty() || !fs::is_regular_file(abs, ec)) {
+            Log::Error("LoadScene: scene '{}' does not exist", path);
+            return;
+        }
+    }
     if (scripts_.Ready()) scripts_.EndPlay(scene_);
     audio_.EndPlay();
     animation_.EndPlay();
