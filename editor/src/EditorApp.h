@@ -1107,6 +1107,7 @@ private:
     int benchWarmup_ = 120;
     std::string benchScene_;
     bool benchPaced_ = false;
+    bool headless_ = false;   // --headless: hidden window, offscreen rendering (no swap chain)
     std::unique_ptr<BenchRecorder> bench_;
     Json benchGcBefore_;
     double projectOpenMs_ = 0;

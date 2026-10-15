@@ -252,9 +252,10 @@ int wmain(int argc, wchar_t** argv) {
             if (ok) SavePng(args.screenshot, w, h, px.data());
             else Log::Error("Screenshot readback failed");
         }
-        if (!args.headless) {
+        {
+            // Headless: no swap chain; Present paces the CPU one frame ahead of the GPU.
             PRISM_PROFILE("Present");
-            renderer.Present(engine.vSyncCount > 0 && !benchmark);
+            renderer.Present(!args.headless && engine.vSyncCount > 0 && !benchmark);
         }
         // Application.targetFrameRate: precise cap (high-resolution timer instead of Sleep's 15 ms steps).
         if (!args.headless && !benchmark) limiter.Wait(engine.targetFrameRate);
