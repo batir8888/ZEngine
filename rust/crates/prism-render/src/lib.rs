@@ -1,0 +1,19 @@
+//! Prism Engine renderer on wgpu.
+//!
+//! Port of Renderer, Shader and ShaderGraph. HLSL stays the shader language: built-in shaders, `.shader`
+//! assets and generated shader graph code go through DXC (HLSL -> SPIR-V) and naga into wgpu.
+
+pub mod cb;
+pub mod dxc;
+pub mod gpu;
+pub mod program;
+pub mod renderer;
+pub mod resources;
+pub mod shader;
+pub mod shadergraph;
+pub mod target;
+pub mod uniforms;
+
+pub use gpu::Gpu;
+pub use renderer::{DrawMode, Renderer, RendererStats, UiBatch, UiDrawData, UiVertex, ViewParams};
+pub use target::RenderTarget;

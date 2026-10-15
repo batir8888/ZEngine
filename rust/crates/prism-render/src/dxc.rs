@@ -1,0 +1,144 @@
+//! HLSL -> SPIR-V with DXC (Microsoft's open-source compiler), run as a process.
+//!
+//! HLSL stays the engine's single shader language (built-in shaders, `.shader` assets, generated shader graph
+//! code). DXC is looked up through `PRISM_DXC`, next to the executable (`dxc/bin/x64/dxc.exe`, `dxc/bin/dxc`,
+//! `dxc/dxc`), in the workspace's `.dxc` folder for development builds, then on PATH.
+//!
+//! D3D registers are moved into descriptor set 0 at fixed bases, so one bind group serves a draw:
+//! `b<n>` -> binding `CB_BASE + n`, `t<n>` -> `SRV_BASE + n`, `s<n>` -> `SAMPLER_BASE + n`, `u<n>` -> `UAV_BASE + n`.
+
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+pub const CB_BASE: u32 = 0;
+pub const MAX_CB_SLOTS: u32 = 16;
+pub const SRV_BASE: u32 = 16;
+pub const SAMPLER_BASE: u32 = 64;
+pub const UAV_BASE: u32 = 96;
+
+/// Shader stage profiles (shader model 6.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+impl Stage {
+    fn profile(self) -> &'static str {
+        match self {
+            Stage::Vertex => "vs_6_0",
+            Stage::Fragment => "ps_6_0",
+            Stage::Compute => "cs_6_0",
+        }
+    }
+}
+
+static DXC: LazyLock<PathBuf> = LazyLock::new(find_dxc);
+
+fn find_dxc() -> PathBuf {
+    if let Ok(p) = std::env::var("PRISM_DXC")
+        && Path::new(&p).is_file()
+    {
+        return p.into();
+    }
+    let exe = if cfg!(windows) { "dxc.exe" } else { "dxc" };
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        candidates.push(dir.join("dxc").join("bin").join(arch).join(exe));
+        candidates.push(dir.join("dxc").join("bin").join(exe));
+        candidates.push(dir.join("dxc").join(exe));
+    }
+    // Development: the workspace keeps a DXC release in rust/.dxc (see scripts/fetch-dxc.ps1).
+    let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(".dxc");
+    candidates.push(ws.join("bin").join(arch).join(exe));
+    candidates.push(ws.join("bin").join(exe));
+    candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(exe))
+}
+
+/// The DXC executable in use.
+pub fn dxc_path() -> &'static Path {
+    &DXC
+}
+
+/// Compiles `source` (with `#include`s already resolved) to SPIR-V words. `defines` are `NAME` or `NAME=VALUE`.
+/// Errors carry DXC's diagnostics.
+pub fn compile(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
+    let dir = std::env::temp_dir().join("prism-dxc");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Unique names per call: compiles run on several threads.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = format!("{}-{n}", std::process::id());
+    let hlsl = dir.join(format!("{stem}.hlsl"));
+    let spv = dir.join(format!("{stem}.spv"));
+    std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
+
+    let mut args: Vec<String> = [
+        "-spirv",
+        "-T",
+        stage.profile(),
+        "-E",
+        entry,
+        "-fspv-target-env=vulkan1.1",
+        "-fvk-use-dx-layout",
+        "-HV",
+        "2018",
+        "-O3",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for (flag, base) in [
+        ("-fvk-b-shift", CB_BASE),
+        ("-fvk-t-shift", SRV_BASE),
+        ("-fvk-s-shift", SAMPLER_BASE),
+        ("-fvk-u-shift", UAV_BASE),
+    ] {
+        args.extend([flag.to_string(), base.to_string(), "0".to_string()]);
+    }
+    args.extend(["-fvk-bind-globals".into(), (CB_BASE + MAX_CB_SLOTS - 1).to_string(), "0".into()]);
+    // No -fvk-invert-y: wgpu's clip space is +Y up like D3D's, and it flips for Vulkan itself.
+    for d in defines {
+        args.push(format!("-D{d}"));
+    }
+    args.extend(["-Fo".into(), spv.to_string_lossy().into_owned(), hlsl.to_string_lossy().into_owned()]);
+
+    let mut cmd = std::process::Command::new(dxc_path());
+    cmd.args(&args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = run_with_timeout(cmd, Duration::from_secs(120));
+    let _ = std::fs::remove_file(&hlsl);
+    let out = out.map_err(|e| format!("cannot run {}: {e}", dxc_path().display()))?;
+    let bytes = std::fs::read(&spv);
+    let _ = std::fs::remove_file(&spv);
+    let diag = String::from_utf8_lossy(&out.stderr).replace(hlsl.to_string_lossy().as_ref(), "shader");
+    match bytes {
+        Ok(b) if out.status.success() && b.len() % 4 == 0 && !b.is_empty() => {
+            Ok(b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
+        }
+        _ => Err(if diag.trim().is_empty() { format!("dxc failed ({})", out.status) } else { diag.trim().to_owned() }),
+    }
+}
+
+fn run_with_timeout(mut cmd: std::process::Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let start = std::time::Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            return child.wait_with_output();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
