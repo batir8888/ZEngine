@@ -61,6 +61,8 @@ public:
     bool IsDescendantOf(const Transform* other) const;
 
     const Mat4& LocalToWorld() const;
+    // Inverse transpose of the world matrix (normals), cached until the transform moves.
+    const Mat4& NormalMatrix() const;
     Mat4 WorldToLocal() const { return LocalToWorld().Inverse(); }
     Mat4 LocalMatrix() const { return Mat4::TRS(localPosition, localRotation, localScale); }
 
@@ -89,6 +91,8 @@ private:
     std::vector<Transform*> children_;
     mutable Mat4 world_;
     mutable Quat worldRotation_{0, 0, 0, 1};
+    mutable Mat4 normal_;
+    mutable uint32_t normalVersion_ = ~0u;
     mutable bool dirty_ = true;
     uint32_t version_ = 0;
 };

@@ -172,11 +172,13 @@ private:
     };
     struct GpuTimer {
         const char* track = nullptr;
+        const char* cpuTrack = nullptr;   // "CPU.<pass>": time spent submitting the pass
         GpuQuery ring[8];
         int next = 0;
     };
     std::unordered_map<const wchar_t*, std::unique_ptr<GpuTimer>> gpuTimers_;
     std::vector<GpuQuery*> gpuStack_;   // null entries: the slot was still in flight, this pass is not timed
+    std::vector<std::pair<const char*, std::chrono::steady_clock::time_point>> cpuStack_;
     ComPtr<ID3DUserDefinedAnnotation> annotation_;
     bool capture_ = false, capturing_ = false;
     int captureLimit_ = -1, lastPostEvent_ = -1;
@@ -188,7 +190,12 @@ private:
     void FlushLines(const ViewParams& view);
     void RenderShadowMap(const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
     // Depth-only pass of the shadow casters into `dsv`; casters outside the sphere (when given) are skipped.
-    void RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius);
+    struct DrawRec;
+    // `casters`: the draws to consider (null: every draw of the frame), e.g. those within a point light's range,
+    // gathered once for its six faces.
+    void RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius,
+                           const std::vector<const DrawRec*>* casters = nullptr);
+    std::vector<const DrawRec*> lightCasters_;   // reused per local light
     bool EnsureLocalShadowMap();
     // Uploads bone matrices of a skinned renderer; returns false when the mesh cannot be skinned.
     // Renderable objects of the view being drawn: gathered once per RenderScene (renderer, mesh, material, world
@@ -236,6 +243,9 @@ private:
     void GatherDraws(Scene& scene);
     // Uploads the bone palette of a skinned record; false when it cannot be skinned.
     bool UploadBones(const DrawRec& rec);
+    bool UploadInstances(const void* data, size_t count);   // InstanceData records (Renderer.cpp)
+    std::vector<const DrawRec*> shadowBatch_;               // reused per shadow view
+    std::vector<uint8_t> instanceScratch_;
 
     const std::unordered_set<ObjectId>* hidden_ = nullptr;   // ViewParams::hidden of the frame being drawn
     int cullingMask_ = -1;
@@ -281,6 +291,11 @@ private:
     bool DrawCustom(const std::shared_ptr<struct ShaderAsset>& shader, const class Material& mat, const class MeshRenderer* mr);
     ComPtr<ID3D11Buffer> lineVb_;
     ComPtr<ID3D11VertexShader> vsUi_, vsSkinned_;
+    // GPU instancing of built-in-material meshes: VSMeshInst with a per-instance vertex stream.
+    ComPtr<ID3D11VertexShader> vsMeshInst_;
+    ComPtr<ID3D11InputLayout> layoutMeshInst_;
+    ComPtr<ID3D11Buffer> instanceVb_;
+    size_t instanceCap_ = 0;
     ComPtr<ID3D11InputLayout> layoutSkinned_;
     ComPtr<ID3D11Buffer> cbBones_;
     ComPtr<ID3D11VertexShader> vsParticle_;

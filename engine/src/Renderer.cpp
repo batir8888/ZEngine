@@ -50,6 +50,24 @@ VSOut VSMesh(VSIn i) {
     return o;
 }
 
+// GPU instancing: the object matrices come from a per-instance vertex stream (rows of world, rows of worldInvT).
+struct VSInInst {
+    float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
+    float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2; float4 w3 : INSTWORLD3;
+    float4 n0 : INSTNORMAL0; float4 n1 : INSTNORMAL1; float4 n2 : INSTNORMAL2;
+};
+VSOut VSMeshInst(VSInInst i) {
+    VSOut o;
+    float4x4 w = float4x4(i.w0, i.w1, i.w2, i.w3);
+    float3x3 n = float3x3(i.n0.xyz, i.n1.xyz, i.n2.xyz);
+    float4 wp = mul(float4(i.pos, 1.0), w);
+    o.wpos = wp.xyz;
+    o.pos = mul(wp, viewProj);
+    o.nrm = mul(i.nrm, n);
+    o.uv = i.uv;
+    return o;
+}
+
 struct VSInSkin {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
     uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT;
@@ -369,6 +387,18 @@ struct MaterialCB {
 struct BoneCBData {
     float bones[256][16];
 };
+// One instance of an instanced draw (VSMeshInst): world rows, then the first three rows of the inverse transpose.
+struct InstanceData {
+    float world[16];
+    float normal[12];
+};
+void FillInstance(InstanceData& d, const Mat4& w, const Mat4* normals) {
+    std::memcpy(d.world, &w.m[0][0], sizeof(d.world));
+    if (!normals) return;
+    const Mat4& n = *normals;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c) d.normal[r * 4 + c] = n.m[r][c];
+}
 
 void CopyMat(float* dst, const Mat4& m) { std::memcpy(dst, &m.m[0][0], 16 * sizeof(float)); }
 void CopyColor(float* dst, const Color& c) { dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a; }
@@ -1028,6 +1058,7 @@ void Renderer::Shutdown() {
     gpuTimers_.clear();
     gpuStack_.clear();
     vsSkinned_.Reset(); layoutSkinned_.Reset(); cbBones_.Reset();
+    vsMeshInst_.Reset(); layoutMeshInst_.Reset(); instanceVb_.Reset(); instanceCap_ = 0;
     vsParticle_.Reset(); psParticle_.Reset(); layoutParticle_.Reset(); bsAdditive_.Reset(); particleVb_.Reset();
     vsFull_.Reset(); psBright_.Reset(); psBlur_.Reset(); psComposite_.Reset(); cbPost_.Reset(); psSsao_.Reset();
     hdr_ = {}; bloomA_ = {}; bloomB_ = {};
@@ -1046,6 +1077,23 @@ bool Renderer::CreateShaders() {
     auto psLine = Compile("PSLine", "ps_5_0");
     auto vsSkin = Compile("VSSkinned", "vs_5_0");
     if (!vsSkin) return false;
+    // PRISM_NO_INSTANCING=1 turns GPU instancing off (A/B comparisons, driver issues).
+    if (auto vsInst = std::getenv("PRISM_NO_INSTANCING") ? nullptr : Compile("VSMeshInst", "vs_5_0")) {
+        device_->CreateVertexShader(vsInst->GetBufferPointer(), vsInst->GetBufferSize(), nullptr, &vsMeshInst_);
+        D3D11_INPUT_ELEMENT_DESC instLayout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"INSTWORLD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"INSTWORLD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"INSTWORLD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"INSTWORLD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"INSTNORMAL", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 64, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"INSTNORMAL", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 80, D3D11_INPUT_PER_INSTANCE_DATA, 1},
+            {"INSTNORMAL", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 96, D3D11_INPUT_PER_INSTANCE_DATA, 1}};
+        if (FAILED(device_->CreateInputLayout(instLayout, 10, vsInst->GetBufferPointer(), vsInst->GetBufferSize(), &layoutMeshInst_)))
+            vsMeshInst_.Reset();
+    }
     device_->CreateVertexShader(vsSkin->GetBufferPointer(), vsSkin->GetBufferSize(), nullptr, &vsSkinned_);
     {
         D3D11_INPUT_ELEMENT_DESC skinLayout[] = {
@@ -1680,7 +1728,10 @@ void Renderer::Marker(const wchar_t* name) {
         static auto* names = new std::unordered_map<std::wstring, std::string>();
         auto it = names->try_emplace(name, "GPU." + Narrow(name)).first;
         timer->track = it->second.c_str();
+        auto ct = names->try_emplace(std::wstring(L"cpu:") + name, "CPU." + Narrow(name)).first;
+        timer->cpuTrack = ct->second.c_str();
     }
+    cpuStack_.push_back({timer->cpuTrack, std::chrono::steady_clock::now()});   // CPU time of the pass too
     GpuQuery& q = timer->ring[timer->next];
     if (!q.disjoint) {
         D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
@@ -1712,6 +1763,10 @@ void Renderer::Marker(const wchar_t* name) {
 
 void Renderer::EndMarker() {
     if (annotation_) annotation_->EndEvent();
+    if (!cpuStack_.empty()) {
+        Profiler::Get().Add(cpuStack_.back().first, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStack_.back().second).count());
+        cpuStack_.pop_back();
+    }
     if (gpuStack_.empty()) return;
     GpuQuery* q = gpuStack_.back();
     gpuStack_.pop_back();
@@ -1809,12 +1864,26 @@ void Renderer::GatherDraws(Scene& scene) {
         } else {
             continue;
         }
-        r.mesh = r.terrain ? r.terrain->GetMesh() : db.LoadMesh(std::string(meshRef));
+        if (r.mr) {
+            // Resolved once per reference and asset cache generation (no string keys built per object per frame).
+            MeshRenderer::Resolved& res = r.mr->resolved;
+            if (res.generation != db.CacheGeneration() || res.meshRef != meshRef || res.materialRef != matRef) {
+                res.meshRef = meshRef;
+                res.materialRef = matRef;
+                res.mesh = db.LoadMesh(res.meshRef);
+                res.material = db.LoadMaterial(res.materialRef);
+                res.generation = db.CacheGeneration();
+            }
+            r.mesh = res.mesh;
+            r.mat = res.material;
+        } else {
+            r.mesh = r.terrain ? r.terrain->GetMesh() : db.LoadMesh(std::string(meshRef));
+            r.mat = db.LoadMaterial(std::string(matRef));
+        }
         if (!r.mesh) continue;
         r.gpu = EnsureMesh(*r.mesh);
         if (!r.gpu) continue;
         if (r.sm && !r.gpu->skinVb) continue;   // mesh without skin data cannot be deformed
-        r.mat = db.LoadMaterial(std::string(matRef));
         if (r.mat && r.mat->blendMode == 2) r.castShadows = false;   // alpha-blended objects do not cast shadows
         if (r.sm) {
             // Bone palette (computed once, uploaded by every pass) and bounds from the bone positions.
@@ -1941,10 +2010,10 @@ void Renderer::AppendTilemap(TilemapRenderer& tr, Tilemap& map, Grid& grid, floa
     }
 }
 
-void Renderer::RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius) {
-    FrameCB f{};
-    CopyMat(f.viewProj, viewProj);
-    UpdateCB(cbFrame_.Get(), &f, sizeof(f));
+void Renderer::RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* dsv, int size, const Vec3* cullCenter, float cullRadius,
+                                 const std::vector<const DrawRec*>* casters) {
+    // The depth-only vertex shaders read viewProj alone: the rest of the frame constants is not uploaded here.
+    UpdateCB(cbFrame_.Get(), &viewProj.m[0][0], sizeof(float) * 16);
 
     context_->OMSetRenderTargets(0, nullptr, dsv);
     context_->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
@@ -1966,19 +2035,62 @@ void Renderer::RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* d
     // Casters outside the light's frustum, or farther from a local light than its range, are skipped.
     Vec4 planes[6];
     FrustumPlanes(viewProj, planes);
-    int boundLayout = -1;            // 0 mesh, 1 skinned
+    int boundLayout = -1;            // 0 mesh, 1 skinned, 2 instanced
     const GpuMesh* boundMesh = nullptr;
-    for (const DrawRec& r : frameDraws_) {
-        if (!r.castShadows) continue;
+    auto visible = [&](const DrawRec& r) {
+        if (!r.castShadows) return false;
         if (r.bounds.IsValid()) {
-            if (!BoxInPlanes(planes, r.bounds)) continue;
+            if (!BoxInPlanes(planes, r.bounds)) return false;
             if (cullCenter) {
                 const Vec3& c = *cullCenter;
                 const AABB& b = r.bounds;
                 Vec3 q{std::clamp(c.x, b.min.x, b.max.x), std::clamp(c.y, b.min.y, b.max.y), std::clamp(c.z, b.min.z, b.max.z)};
-                if (Length(q - c) > cullRadius) continue;
+                if (Length(q - c) > cullRadius) return false;
             }
         }
+        return true;
+    };
+    // Static meshes: one instanced draw per mesh (depth only, so materials and draw order do not matter). The frame
+    // debugger records every caster on its own, so it keeps the per-object path.
+    if (vsMeshInst_ && !capturing_) {
+        shadowBatch_.clear();
+        if (casters) {
+            for (const DrawRec* r : *casters)
+                if (!r->sm && visible(*r)) shadowBatch_.push_back(r);
+        } else {
+            for (const DrawRec& r : frameDraws_)
+                if (!r.sm && visible(r)) shadowBatch_.push_back(&r);
+        }
+        std::sort(shadowBatch_.begin(), shadowBatch_.end(), [](const DrawRec* a, const DrawRec* b) { return a->gpu < b->gpu; });
+        instanceScratch_.resize(shadowBatch_.size() * sizeof(InstanceData));
+        auto* inst = reinterpret_cast<InstanceData*>(instanceScratch_.data());
+        for (size_t i = 0; i < shadowBatch_.size(); ++i) FillInstance(inst[i], shadowBatch_[i]->go->transform->LocalToWorld(), nullptr);
+        if (UploadInstances(inst, shadowBatch_.size())) {
+            context_->IASetInputLayout(layoutMeshInst_.Get());
+            context_->VSSetShader(vsMeshInst_.Get(), nullptr, 0);
+            boundLayout = 2;
+            for (size_t i = 0; i < shadowBatch_.size();) {
+                const GpuMesh* g = shadowBatch_[i]->gpu;
+                size_t n = 1;
+                while (i + n < shadowBatch_.size() && shadowBatch_[i + n]->gpu == g) ++n;
+                UINT strides[2] = {sizeof(Vertex), sizeof(InstanceData)}, offsets[2] = {0, 0};
+                ID3D11Buffer* vbs[2] = {g->vb.Get(), instanceVb_.Get()};
+                context_->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+                context_->IASetIndexBuffer(g->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+                context_->DrawIndexedInstanced(g->indexCount, (UINT)n, 0, 0, (UINT)i);
+                i += n;
+            }
+            boundMesh = nullptr;
+        } else {
+            shadowBatch_.clear();
+        }
+    }
+    const bool staticDone = boundLayout == 2;
+    size_t count = casters ? casters->size() : frameDraws_.size();
+    for (size_t ci = 0; ci < count; ++ci) {
+        const DrawRec& r = casters ? *(*casters)[ci] : frameDraws_[ci];
+        if (staticDone && !r.sm) continue;
+        if (!visible(r)) continue;
         const GpuMesh* g = r.gpu;
         if (capturing_ && !RecordEvent({"Shadows", r.go->name, r.mesh->name, "", "Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias",
                           (int)(r.mesh->indices.size() / 3), (int)r.mesh->vertices.size()}))
@@ -2007,7 +2119,7 @@ void Renderer::RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* d
                 boundLayout = 0;
                 boundMesh = nullptr;
             }
-            UpdateCB(cbObject_.Get(), &o, sizeof(o));
+            UpdateCB(cbObject_.Get(), &o, sizeof(float) * 16);   // world is all the depth pass reads
             if (boundMesh != g) {
                 UINT stride = sizeof(Vertex), offset = 0;
                 ID3D11Buffer* vb = g->vb.Get();
@@ -2020,6 +2132,27 @@ void Renderer::RenderShadowDepth(const Mat4& viewProj, ID3D11DepthStencilView* d
         }
         context_->DrawIndexed(g->indexCount, 0, 0);
     }
+}
+
+// Writes the instance data of a pass to the instance vertex buffer (grown as needed). False when it is unavailable.
+bool Renderer::UploadInstances(const void* data, size_t count) {
+    if (!vsMeshInst_ || count == 0) return false;
+    if (count > instanceCap_) {
+        size_t cap = std::max<size_t>(count + count / 2, 1024);
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = (UINT)(cap * sizeof(InstanceData));
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        instanceVb_.Reset();
+        if (FAILED(device_->CreateBuffer(&bd, nullptr, &instanceVb_))) { instanceCap_ = 0; return false; }
+        instanceCap_ = cap;
+    }
+    D3D11_MAPPED_SUBRESOURCE ms{};
+    if (FAILED(context_->Map(instanceVb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return false;
+    std::memcpy(ms.pData, data, count * sizeof(InstanceData));
+    context_->Unmap(instanceVb_.Get(), 0);
+    return true;
 }
 
 bool Renderer::UploadBones(const DrawRec& rec) {
@@ -2210,8 +2343,11 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     if (lights.size() > 8) lights.resize(8);
     stats_.lights = (int)lights.size();
 
-    ComputeLods(scene, vp);
-    GatherDraws(scene);
+    {
+        PRISM_PROFILE("Render.Gather");
+        ComputeLods(scene, vp);
+        GatherDraws(scene);
+    }
 
     // ---- scene bounds for shadows -----------------------------------------
     AABB sceneBounds;
@@ -2288,9 +2424,20 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                     static const Vec3 ups[6] = {{0, 1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}};
                     Mat4 proj = Mat4::PerspectiveFovLH(2.0f * std::atan(kMargin), 1.0f, 0.05f, l.range);
                     l.texelPerDist = 2.0f * kMargin / kLocalShadowSize;
+                    // Casters within the light's range, gathered once for the six faces.
+                    lightCasters_.clear();
+                    for (const DrawRec& r : frameDraws_) {
+                        if (!r.castShadows) continue;
+                        if (r.bounds.IsValid()) {
+                            const AABB& b = r.bounds;
+                            Vec3 q{std::clamp(l.pos.x, b.min.x, b.max.x), std::clamp(l.pos.y, b.min.y, b.max.y), std::clamp(l.pos.z, b.min.z, b.max.z)};
+                            if (Length(q - l.pos) > l.range) continue;
+                        }
+                        lightCasters_.push_back(&r);
+                    }
                     for (int face = 0; face < 6; ++face) {
                         localVP[l.slice + face] = Mat4::LookAtLH(l.pos, l.pos + dirs[face], ups[face]) * proj;
-                        RenderShadowDepth(localVP[l.slice + face], localShadowDsv_[l.slice + face].Get(), kLocalShadowSize, &l.pos, l.range);
+                        RenderShadowDepth(localVP[l.slice + face], localShadowDsv_[l.slice + face].Get(), kLocalShadowSize, &l.pos, l.range, &lightCasters_);
                     }
                 } else {
                     Vec3 dir = Normalize(l.dir);
@@ -2471,6 +2618,26 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
 
     ID3D11RasterizerState* forcedRs = nullptr;
     const char* currentPass = "Opaque";
+    std::function<void(const Material&)> bindMaterial;   // textures, constants and states of a built-in material
+    // Custom-shader state: the program bound by the last custom draw (reused by the next object with the same shader
+    // and material); the pass's own states are restored before the next built-in draw.
+    const ShaderAsset* customShader = nullptr;
+    const Material* customMat = nullptr;
+    bool customActive = false;
+    auto restorePassState = [&] {
+        if (!customActive) return;
+        customActive = false;
+        customShader = nullptr;
+        customMat = nullptr;
+        ID3D11Buffer* matCb = cbMaterial_.Get();
+        context_->VSSetConstantBuffers(2, 1, &matCb);
+        context_->PSSetConstantBuffers(2, 1, &matCb);
+        bool transparentPass = std::strcmp(currentPass, "Transparent") == 0;
+        context_->OMSetBlendState(transparentPass ? bsAlpha_.Get() : bsOpaque_.Get(), bf, 0xFFFFFFFF);
+        context_->OMSetDepthStencilState(transparentPass ? dsLines_.Get() : dsDefault_.Get(), 0);
+        ID3D11SamplerState* sams[] = {samLinear_.Get(), samShadow_.Get()};
+        context_->PSSetSamplers(0, 2, sams);
+    };
     auto drawBound = [&](const Item& it) {
         if (boundMesh != it.gpu) {
             if (it.skinned) {
@@ -2515,9 +2682,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
                 boundMesh = nullptr;
             }
         } else {
-            const Mat4& w = it.go->transform->LocalToWorld();
-            CopyMat(o.world, w);
-            CopyMat(o.worldInvT, w.Inverse().Transposed());
+            CopyMat(o.world, it.go->transform->LocalToWorld());
+            CopyMat(o.worldInvT, it.go->transform->NormalMatrix());
             if (boundLayout != 0) {
                 context_->IASetInputLayout(layoutMesh_.Get());
                 context_->VSSetShader(vsMesh_.Get(), nullptr, 0);
@@ -2530,32 +2696,96 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         o.lodFade[1] = it.fadeInvert ? 1.0f : 0.0f;
         o.lodFade[2] = it.noReceive ? 1.0f : 0.0f;
         UpdateCB(cbObject_.Get(), &o, sizeof(o));
-        if (it.shader && !forcedRs && drawMode != (int)DrawMode::Wireframe && drawMode != (int)DrawMode::Overdraw && DrawCustom(it.shader, mat, it.renderer)) {
-            forgetBound();   // the custom shader changed the pipeline state
-            UINT stride = sizeof(Vertex), offset = 0;
-            ID3D11Buffer* vb = it.gpu->vb.Get();
-            context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
-            context_->IASetIndexBuffer(it.gpu->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-            context_->DrawIndexed(it.gpu->indexCount, 0, 0);
-            ++stats_.drawCalls;
-            ++stats_.objects;
-            stats_.triangles += (int)(it.gpu->indexCount / 3);
-            // Back to the states of the current pass.
-            ID3D11Buffer* matCb = cbMaterial_.Get();
-            context_->VSSetConstantBuffers(2, 1, &matCb);
-            context_->PSSetConstantBuffers(2, 1, &matCb);
-            bool transparentPass = std::strcmp(currentPass, "Transparent") == 0;
-            context_->OMSetBlendState(transparentPass ? bsAlpha_.Get() : bsOpaque_.Get(), bf, 0xFFFFFFFF);
-            context_->OMSetDepthStencilState(transparentPass ? dsLines_.Get() : dsDefault_.Get(), 0);
-            ID3D11SamplerState* sams[] = {samLinear_.Get(), samShadow_.Get()};
-            context_->PSSetSamplers(0, 2, sams);
-            return;
+        if (it.shader && !forcedRs && drawMode != (int)DrawMode::Wireframe && drawMode != (int)DrawMode::Overdraw) {
+            // Consecutive objects with the same shader and material (no per-renderer overrides) keep the program,
+            // constants and textures of the first one: nothing changes between draws within a frame.
+            bool shared = !it.renderer || (it.renderer->propertyBlock.empty() && it.renderer->keywords.empty());
+            bool bound = shared && customShader == it.shader.get() && customMat == &mat;
+            if (bound || DrawCustom(it.shader, mat, it.renderer)) {
+                customShader = shared ? it.shader.get() : nullptr;
+                customMat = &mat;
+                customActive = true;
+                forgetBound();   // the custom shader changed the pipeline state
+                UINT stride = sizeof(Vertex), offset = 0;
+                ID3D11Buffer* vb = it.gpu->vb.Get();
+                context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                context_->IASetIndexBuffer(it.gpu->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+                context_->DrawIndexed(it.gpu->indexCount, 0, 0);
+                ++stats_.drawCalls;
+                ++stats_.objects;
+                stats_.triangles += (int)(it.gpu->indexCount / 3);
+                return;
+            }
         }
+        restorePassState();
 
-        if (&mat == boundMat) {   // same material as the previous draw: textures, constants and states are bound
-            drawBound(it);
-            return;
+        if (&mat != boundMat) bindMaterial(mat);   // same material as the previous draw: already bound
+        drawBound(it);
+    };
+    // Instanced runs of the opaque pass: consecutive items (the list is sorted by shader, material and mesh) with the
+    // same mesh, built-in material, tint and shadow receiving, without LOD cross-fade, become one draw.
+    auto instanceable = [](const Item& it) { return !it.skinned && !it.shader && it.fade >= 0.999f; };
+    auto sameBatch = [](const Item& a, const Item& b) {
+        return a.gpu == b.gpu && a.mat == b.mat && a.noReceive == b.noReceive && a.tint.r == b.tint.r && a.tint.g == b.tint.g &&
+               a.tint.b == b.tint.b && a.tint.a == b.tint.a;
+    };
+    auto drawOpaqueList = [&](const std::vector<Item>& items) {
+        if (!vsMeshInst_ || capturing_ || forcedRs) { for (const Item& it : items) drawItem(it); return; }
+        struct Run { size_t first, count, offset; };
+        std::vector<Run> runs;
+        size_t instances = 0;
+        for (size_t i = 0; i < items.size();) {
+            size_t n = 1;
+            if (instanceable(items[i]))
+                while (i + n < items.size() && instanceable(items[i + n]) && sameBatch(items[i], items[i + n])) ++n;
+            runs.push_back({i, n, n >= 2 ? instances : 0});
+            if (n >= 2) instances += n;
+            i += n;
         }
+        bool uploaded = false;
+        if (instances > 0) {
+            instanceScratch_.resize(instances * sizeof(InstanceData));
+            auto* inst = reinterpret_cast<InstanceData*>(instanceScratch_.data());
+            for (const Run& r : runs)
+                if (r.count >= 2)
+                    for (size_t k = 0; k < r.count; ++k) {
+                        const Transform* t = items[r.first + k].go->transform;
+                        FillInstance(inst[r.offset + k], t->LocalToWorld(), &t->NormalMatrix());
+                    }
+            uploaded = UploadInstances(inst, instances);
+        }
+        for (const Run& r : runs) {
+            if (r.count < 2 || !uploaded) {
+                for (size_t k = 0; k < r.count; ++k) drawItem(items[r.first + k]);
+                continue;
+            }
+            const Item& it = items[r.first];
+            restorePassState();
+            ObjectCB o{};
+            CopyMat(o.world, Mat4::Identity());
+            CopyMat(o.worldInvT, Mat4::Identity());
+            CopyColor(o.tint, it.tint);
+            o.lodFade[0] = 1.0f;
+            o.lodFade[2] = it.noReceive ? 1.0f : 0.0f;
+            UpdateCB(cbObject_.Get(), &o, sizeof(o));
+            if (boundLayout != 2) {
+                context_->IASetInputLayout(layoutMeshInst_.Get());
+                context_->VSSetShader(vsMeshInst_.Get(), nullptr, 0);
+                boundLayout = 2;
+            }
+            if (it.mat != boundMat) bindMaterial(*it.mat);
+            UINT strides[2] = {sizeof(Vertex), sizeof(InstanceData)}, offsets[2] = {0, 0};
+            ID3D11Buffer* vbs[2] = {it.gpu->vb.Get(), instanceVb_.Get()};
+            context_->IASetVertexBuffers(0, 2, vbs, strides, offsets);
+            context_->IASetIndexBuffer(it.gpu->ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+            context_->DrawIndexedInstanced(it.gpu->indexCount, (UINT)r.count, 0, 0, (UINT)r.offset);
+            boundMesh = nullptr;   // slot 0 / 1 hold this draw's buffers
+            ++stats_.drawCalls;
+            stats_.objects += (int)r.count;
+            stats_.triangles += (int)(it.gpu->indexCount / 3 * r.count);
+        }
+    };
+    auto bindMaterialImpl = [&](const Material& mat) {
         MaterialCB m{};
         CopyColor(m.color, mat.color);
         CopyColor(m.emission, mat.emission);
@@ -2601,8 +2831,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         context_->PSSetShader(psMesh_.Get(), nullptr, 0);
         context_->RSSetState(forcedRs ? forcedRs : drawMode == (int)DrawMode::Wireframe ? rsWire_.Get() : (mat.doubleSided ? rsNoCull_.Get() : rsSolid_.Get()));
         boundMat = &mat;
-        drawBound(it);
     };
+    bindMaterial = bindMaterialImpl;
     if (drawMode == (int)DrawMode::Overdraw) {
         // Every layer adds the same amount: bright areas are drawn many times.
         context_->OMSetBlendState(bsAdditive_.Get(), bf, 0xFFFFFFFF);
@@ -2618,7 +2848,8 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
     } else {
         Marker(L"Opaque");
         forgetBound();
-        for (const Item& it : opaque) drawItem(it);
+        drawOpaqueList(opaque);
+        restorePassState();
         EndMarker();
         if (!transparent.empty()) {
             Marker(L"Transparent");
@@ -2627,6 +2858,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
             context_->OMSetDepthStencilState(dsLines_.Get(), 0);   // depth test, no depth write
             forgetBound();
             for (const Item& it : transparent) drawItem(it);
+            restorePassState();
             context_->OMSetBlendState(bsOpaque_.Get(), bf, 0xFFFFFFFF);
             context_->OMSetDepthStencilState(dsDefault_.Get(), 0);
             EndMarker();

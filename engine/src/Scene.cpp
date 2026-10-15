@@ -68,6 +68,17 @@ const Mat4& Transform::LocalToWorld() const {
     return world_;
 }
 
+const Mat4& Transform::NormalMatrix() const {
+    // The world matrix is clean here (LocalToWorld below); any later change marks this transform dirty and moves
+    // its version, so the version alone says when to recompute.
+    const Mat4& w = LocalToWorld();
+    if (normalVersion_ != version_) {
+        normal_ = w.Inverse().Transposed();
+        normalVersion_ = version_;
+    }
+    return normal_;
+}
+
 void Transform::SetPosition(const Vec3& p) {
     if (parent_) localPosition = parent_->LocalToWorld().Inverse().TransformPoint(p);
     else localPosition = p;
