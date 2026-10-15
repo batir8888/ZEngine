@@ -313,8 +313,33 @@ bool Engine::OpenScene(const std::string& rel) {
         for (ObjectId id : editorOnly)   // children may already be gone with their parent
             if (GameObject* go = scene_.Find(id)) scene_.DestroyImmediate(go);
     }
+    PrefetchSceneAssets();
     if (state_ == PlayState::Playing || state_ == PlayState::Paused) scripts_.Prepare(scene_);
     return true;
+}
+
+// Textures of the scene's materials and sprites are decoded on worker threads now, instead of one by one on the
+// main thread during the first frame.
+void Engine::PrefetchSceneAssets() {
+    if (!config_.graphics) return;
+    PRISM_PROFILE("Scene.Prefetch");
+    auto& db = AssetDatabase::Get();
+    std::vector<std::string> refs;
+    std::unordered_set<const Material*> materials;
+    auto addMaterial = [&](const std::string& ref) {
+        auto m = db.LoadMaterial(ref);
+        if (!m || !materials.insert(m.get()).second) return;
+        for (const std::string* t : {&m->albedoMap, &m->normalMap, &m->metallicRoughnessMap, &m->occlusionMap})
+            if (!t->empty()) refs.push_back(*t);
+        if (m->shaderProperties.is_object())   // custom shader texture slots
+            for (auto& [k, v] : m->shaderProperties.items())
+                if (v.is_string()) refs.push_back(v.get<std::string>());
+    };
+    for (MeshRenderer* mr : scene_.View<MeshRenderer>()) addMaterial(mr->material);
+    for (SkinnedMeshRenderer* sm : scene_.View<SkinnedMeshRenderer>()) addMaterial(sm->material);
+    for (SpriteRenderer* sr : scene_.View<SpriteRenderer>()) if (!sr->sprite.empty()) refs.push_back(sr->sprite);
+    db.PrefetchTextures(refs);
+    if (config_.audio) audio_.Prefetch(scene_);
 }
 
 bool Engine::SaveScene(const std::string& relIn) {

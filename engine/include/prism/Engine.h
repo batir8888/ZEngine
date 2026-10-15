@@ -99,6 +99,7 @@ public:
         bool compileScripts = true;   // editor: compile sources; player: load a prebuilt assembly
         fs::path prebuiltAssembly;    // used when compileScripts == false
         bool audio = true;            // false: dedicated servers (no audio device, AudioSources stay silent)
+        bool graphics = true;         // false: dedicated servers (nothing is drawn; textures are not prefetched)
     };
 
     static Engine& Get();
@@ -222,7 +223,8 @@ private:
     Physics2DWorld physics2D_;
     UISystem ui_;
     UIDrawData uiScratch_;
-    uint64_t uiBuildsAtTick_ = ~0ull;   // UISystem::BuildCount() after the previous tick's layout
+    uint64_t uiBuildsAtTick_ = ~0ull;
+    void PrefetchSceneAssets();   // UISystem::BuildCount() after the previous tick's layout
     std::vector<PhysicsEvent> physicsEvents_;
     bool initialized_ = false;
     bool sceneDirty_ = false;

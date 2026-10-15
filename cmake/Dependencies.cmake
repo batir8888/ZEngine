@@ -36,6 +36,16 @@ if(NOT EXISTS ${PRISM_EXTERN_DIR}/miniaudio/miniaudio.h)
   endif()
 endif()
 
+# stb_dxt: BC1/BC3 block compression of imported textures.
+if(NOT EXISTS ${PRISM_EXTERN_DIR}/stb/stb_dxt.h)
+  file(DOWNLOAD https://raw.githubusercontent.com/nothings/stb/master/stb_dxt.h
+       ${PRISM_EXTERN_DIR}/stb/stb_dxt.h SHOW_PROGRESS STATUS _st)
+  list(GET _st 0 _code)
+  if(NOT _code EQUAL 0)
+    message(FATAL_ERROR "Failed to download stb_dxt: ${_st}")
+  endif()
+endif()
+
 if(NOT EXISTS ${PRISM_EXTERN_DIR}/stb/stb_image_write.h)
   file(DOWNLOAD https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h
        ${PRISM_EXTERN_DIR}/stb/stb_image_write.h SHOW_PROGRESS STATUS _st)

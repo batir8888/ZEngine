@@ -865,6 +865,12 @@ void EditorApp::DrawAssetInspector() {
                     ui::EndCombo();
                 }
             }
+            ui::BeginField("Compression");
+            {
+                // Block compression (BC1, BC3 with alpha): a quarter to an eighth of the memory, faster to load.
+                const char* modes[] = {"None", "Normal Quality (BC1 / BC3)"};
+                ui::Combo("##compression", &s.compression, modes, 2);
+            }
             bool dirty = !(s == texSettingsApplied_);
             ui::BeginDisabled(!dirty);
             if (ui::Button("Revert")) s = texSettingsApplied_;
@@ -883,6 +889,8 @@ void EditorApp::DrawAssetInspector() {
             if (auto tex = db.LoadTexture(ref)) {
                 if (tex->sourceWidth && (tex->sourceWidth != tex->width || tex->sourceHeight != tex->height))
                     ui::Text("%d x %d (source %d x %d)", tex->width, tex->height, tex->sourceWidth, tex->sourceHeight);
+                if (tex->format != Texture::RGBA8) ui::TextDisabled("%s, %d mip levels", tex->format == Texture::BC3 ? "BC3" : "BC1", (int)tex->mips.size());
+                else if (s.compression == 1 && (tex->width % 4 || tex->height % 4)) ui::TextDisabled("Not compressed: the size is not a multiple of 4");
                 else
                     ui::Text("%d x %d", tex->width, tex->height);
                 if (auto* srv = renderer_.TextureView(*tex)) {

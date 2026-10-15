@@ -1499,6 +1499,39 @@ Renderer::GpuMesh* Renderer::EnsureMesh(Mesh& mesh) {
 
 Renderer::GpuTexture* Renderer::EnsureTexture(Texture& tex) {
     if (tex.gpu && !tex.gpuDirty) return static_cast<GpuTexture*>(tex.gpu.get());
+    if (tex.format != Texture::RGBA8 && !tex.mips.empty() && tex.width > 0 && tex.height > 0) {
+        // Block-compressed with its mip chain made on import.
+        bool bc3 = tex.format == Texture::BC3;
+        UINT blockBytes = bc3 ? 16 : 8;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)tex.width;
+        td.Height = (UINT)tex.height;
+        td.MipLevels = (UINT)tex.mips.size();
+        td.ArraySize = 1;
+        td.Format = bc3 ? DXGI_FORMAT_BC3_TYPELESS : DXGI_FORMAT_BC1_TYPELESS;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<D3D11_SUBRESOURCE_DATA> init(tex.mips.size());
+        for (size_t l = 0; l < tex.mips.size(); ++l) {
+            UINT w = std::max(1u, (UINT)tex.width >> l);
+            init[l].pSysMem = tex.mips[l].data();
+            init[l].SysMemPitch = std::max(1u, (w + 3) / 4) * blockBytes;
+        }
+        ComPtr<ID3D11Texture2D> t;
+        if (FAILED(device_->CreateTexture2D(&td, init.data(), &t))) return nullptr;
+        auto g = std::make_shared<GpuTexture>();
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = (UINT)-1;
+        sv.Format = bc3 ? (tex.srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM) : (tex.srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM);
+        device_->CreateShaderResourceView(t.Get(), &sv, &g->srv);
+        sv.Format = bc3 ? DXGI_FORMAT_BC3_UNORM : DXGI_FORMAT_BC1_UNORM;
+        device_->CreateShaderResourceView(t.Get(), &sv, &g->srvLinear);
+        tex.gpu = g;
+        tex.gpuDirty = false;
+        return g.get();
+    }
     if (tex.rgba.empty() || tex.width <= 0 || tex.height <= 0) return nullptr;
     auto g = std::make_shared<GpuTexture>();
     D3D11_TEXTURE2D_DESC td{};
