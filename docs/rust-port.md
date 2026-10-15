@@ -39,8 +39,8 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger: with the editor) |
 | `prism-physics` | Physics, Physics2D (Rapier) | done (tilemap colliders: with the tilemap) |
 | `prism-anim` | Animation, Model (glTF) | done |
-| `prism-audio` | Audio (miniaudio -> cpal) | |
-| `prism-nav` | Navigation | |
+| `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
+| `prism-nav` | Navigation | done (project nav areas: with the engine) |
 | `prism-tilemap` | Tilemap | |
 | `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | |
 | `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | |
@@ -108,6 +108,18 @@ add Animators), and Font moves to `prism-ui`.
   `AnimationSystem` and the shared pose helpers (`sample`, `apply_layers`) take the scene and the
   asset database per call; resolved bindings are cached per system instead of in statics.
 
+- **Audio.** Output goes through cpal; clips are decoded with symphonia (wav, ogg/vorbis, mp3). The
+  mixing graph (voices -> groups -> effects -> master -> zone reverb) is shared with the output
+  callback behind a mutex; a headless mode renders frames on demand for tests. 3D attenuation,
+  panning and Doppler are computed on the main thread and handed to the graph as channel gains and a
+  pitch factor (miniaudio computed them while mixing). Import settings and mixer assets are
+  `prism_audio::{audio_import_settings, set_audio_import_settings, load_mixer, save_mixer,
+  create_mixer_asset}`.
+- **Navigation.** Bake, paths and agents are in prism-nav, the components in prism-scene. A
+  surface's baked data is stored type-erased on the component (`prism_nav::surface_data` /
+  `set_surface_data`). The project's navigation areas are passed in as `&[NavArea]` until the
+  project settings are ported.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -137,5 +149,8 @@ add Animators), and Font moves to `prism-ui`.
   the tilemap module.
 - The render-based checks of `smoke_model.cpp` (LOD groups, frustum culling of a model) are not
   ported yet; skinning is checked on the CPU in `prism-anim/tests/model.rs`.
-- Not ported with the asset database yet, because they belong to later crates: audio-settings and
-  mixer loading, and `CreateScriptAsset` (script templates).
+- Audio: stereo panning approximates miniaudio's spatializer (speakers at +-45 degrees, 0.2 floor);
+  mixer groups are not spatialized; PCM is decoded at the file's rate and resampled at playback;
+  sound cones are not ported (the C++ never used them).
+- Not ported with the asset database yet, because it belongs to a later crate: `CreateScriptAsset`
+  (script templates).
