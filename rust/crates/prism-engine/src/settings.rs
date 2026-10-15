@@ -1,0 +1,361 @@
+//! Project settings (C++ `ProjectSettings` in Engine.h / Engine.cpp): `ProjectSettings/ProjectSettings.json`.
+//!
+//! [`ProjectSettings::to_json`] writes the same keys, in the same order and with the same omissions as C++, so a
+//! file saved by one engine is byte-identical when saved by the other (floats are stored as the double value of
+//! the `f32`, as nlohmann did: 0.02 is written as 0.019999999552965164).
+
+use std::collections::BTreeMap;
+
+use prism_core::Json;
+use prism_math::{Vec2, Vec3};
+use prism_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
+use serde_json::{Map, json};
+
+/// A scene of the Build Settings list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildScene {
+    pub path: String,
+    pub enabled: bool,
+}
+
+/// Built-in tags (custom ones are added in the settings).
+pub const BUILTIN_TAGS: [&str; 7] =
+    ["Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectSettings {
+    pub product_name: String,
+    pub company_name: String,
+    pub version: String,
+    pub start_scene: String,
+    /// Solution file the IDE opens for scripts: "auto" (.slnx when the installed Visual Studio supports it), "sln",
+    /// "slnx".
+    pub script_solution: String,
+    /// Project-wide scripting define symbols, separated by ';' (e.g. "MY_FEATURE;DEBUG_AI").
+    pub scripting_defines: String,
+    /// Enter Play Mode: reload the script assemblies so static fields start fresh.
+    pub reload_scripts_on_play: bool,
+    /// Build Settings: scenes of the game in build-index order (disabled ones are left out); empty = start scene only.
+    pub build_scenes: Vec<BuildScene>,
+    pub development_build: bool,
+    /// Dedicated server: headless player without textures, audio and fonts.
+    pub server_build: bool,
+    /// Build Settings platform: 0 Windows x64, 1 Linux x64, -1 this machine's platform.
+    pub build_target: i32,
+    /// Last output folder (project-relative or absolute).
+    pub build_output: String,
+    /// The project's mixer asset (groups, effects, snapshots).
+    pub audio_mixer: String,
+    /// How many voices are audible at once.
+    pub max_real_voices: i32,
+    /// Custom tags (see [`BUILTIN_TAGS`]).
+    pub tags: Vec<String>,
+    /// Sorting layers for sprites ("Default" is implicit and always first).
+    pub sorting_layers: Vec<String>,
+    /// Navigation areas (index = area id): 0 Walkable, 1 Not Walkable, 2 Jump, then user areas.
+    pub nav_areas: Vec<NavArea>,
+    /// How equal sprites are ordered: 0 default (camera depth), 1 perspective (distance to the camera),
+    /// 2 orthographic (camera depth), 3 custom axis.
+    pub transparency_sort_mode: i32,
+    pub transparency_sort_axis: Vec3,
+    /// Script Execution Order overrides (class name -> order).
+    pub execution_order: BTreeMap<String, i32>,
+    pub gravity: Vec3,
+    pub gravity_2d: Vec2,
+    pub fixed_timestep: f32,
+    /// Directional light shadow cascades (1-4).
+    pub shadow_cascades: i32,
+    /// Distance from the camera the cascades cover.
+    pub shadow_distance: f32,
+    pub layer_names: [String; 32],
+    pub collision_matrix: [u32; 32],
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            product_name: "My Prism Game".into(),
+            company_name: "DefaultCompany".into(),
+            version: "0.1.0".into(),
+            start_scene: "Assets/Scenes/Main.scene".into(),
+            script_solution: "auto".into(),
+            scripting_defines: String::new(),
+            reload_scripts_on_play: true,
+            build_scenes: Vec::new(),
+            development_build: false,
+            server_build: false,
+            build_target: -1,
+            build_output: String::new(),
+            audio_mixer: String::new(),
+            max_real_voices: 32,
+            tags: Vec::new(),
+            sorting_layers: Vec::new(),
+            nav_areas: default_nav_areas(),
+            transparency_sort_mode: 0,
+            transparency_sort_axis: Vec3::new(0.0, 1.0, 0.0),
+            execution_order: BTreeMap::new(),
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            gravity_2d: Vec2::new(0.0, -9.81),
+            fixed_timestep: 0.02,
+            shadow_cascades: 4,
+            shadow_distance: 150.0,
+            layer_names: Self::default_layer_names(),
+            collision_matrix: Self::default_collision_matrix(),
+        }
+    }
+}
+
+fn f(v: f32) -> Json {
+    json!(v as f64)
+}
+
+fn get_str(j: &Json, key: &str, default: &str) -> String {
+    j.get(key).and_then(Json::as_str).unwrap_or(default).to_owned()
+}
+fn get_bool(j: &Json, key: &str, default: bool) -> bool {
+    j.get(key).and_then(Json::as_bool).unwrap_or(default)
+}
+fn get_i32(j: &Json, key: &str, default: i32) -> i32 {
+    j.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|x| x as i64)))
+        .map_or(default, |v| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+fn get_f32(j: &Json, key: &str, default: f32) -> f32 {
+    j.get(key).and_then(Json::as_f64).map_or(default, |v| v as f32)
+}
+fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
+    let a = j.get(key)?.as_array().filter(|a| a.len() >= len)?;
+    Some(a.iter().take(len).map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
+}
+
+impl ProjectSettings {
+    pub fn default_layer_names() -> [String; 32] {
+        let mut n: [String; 32] = std::array::from_fn(|_| String::new());
+        n[0] = "Default".into();
+        n[1] = "TransparentFX".into();
+        n[2] = "Ignore Raycast".into();
+        n[4] = "Water".into();
+        n[5] = "UI".into();
+        n
+    }
+
+    pub fn default_collision_matrix() -> [u32; 32] {
+        [u32::MAX; 32]
+    }
+
+    /// Scenes of a build: the enabled build scenes, else the start scene.
+    pub fn scenes_in_build(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.build_scenes.iter().filter(|b| b.enabled).map(|b| b.path.clone()).collect();
+        if out.is_empty() && !self.start_scene.is_empty() {
+            out.push(self.start_scene.clone());
+        }
+        out
+    }
+
+    /// Built-in tags followed by the custom ones (without duplicates).
+    pub fn all_tags(&self) -> Vec<String> {
+        let mut all: Vec<String> = BUILTIN_TAGS.iter().map(|s| s.to_string()).collect();
+        for t in &self.tags {
+            if !all.contains(t) {
+                all.push(t.clone());
+            }
+        }
+        all
+    }
+
+    /// Area index of a navigation area name, -1 when unknown.
+    pub fn nav_area_from_name(&self, name: &str) -> i32 {
+        prism_nav::nav_area_from_name(&self.nav_areas, name)
+    }
+
+    /// "Default" followed by the custom sorting layers.
+    pub fn all_sorting_layers(&self) -> Vec<String> {
+        let mut v = vec!["Default".to_owned()];
+        v.extend(self.sorting_layers.iter().cloned());
+        v
+    }
+
+    /// Index of a sorting layer; unknown names sort as Default (0).
+    pub fn sorting_layer_index(&self, name: &str) -> i32 {
+        self.sorting_layers.iter().position(|l| l == name).map_or(0, |i| i as i32 + 1)
+    }
+
+    /// The scripting defines split at ';' and ',' (trimmed, empty entries dropped).
+    pub fn scripting_define_list(&self) -> Vec<String> {
+        self.scripting_defines
+            .split([';', ','])
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut j = Map::new();
+        j.insert("productName".into(), json!(self.product_name));
+        j.insert("companyName".into(), json!(self.company_name));
+        j.insert("version".into(), json!(self.version));
+        j.insert("startScene".into(), json!(self.start_scene));
+        j.insert("scriptSolution".into(), json!(self.script_solution));
+        j.insert("scriptingDefines".into(), json!(self.scripting_defines));
+        j.insert("reloadScriptsOnPlay".into(), json!(self.reload_scripts_on_play));
+        if !self.execution_order.is_empty() {
+            let m: Map<String, Json> = self.execution_order.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            j.insert("executionOrder".into(), Json::Object(m));
+        }
+        if !self.tags.is_empty() {
+            j.insert("tags".into(), json!(self.tags));
+        }
+        if !self.sorting_layers.is_empty() {
+            j.insert("sortingLayers".into(), json!(self.sorting_layers));
+        }
+        let areas: Vec<Json> = self.nav_areas.iter().map(|a| json!({"name": a.name, "cost": f(a.cost)})).collect();
+        j.insert("navAreas".into(), Json::Array(areas));
+        if self.transparency_sort_mode != 0 {
+            j.insert("transparencySortMode".into(), json!(self.transparency_sort_mode));
+        }
+        if self.transparency_sort_mode == 3 {
+            let a = self.transparency_sort_axis;
+            j.insert("transparencySortAxis".into(), json!([f(a.x), f(a.y), f(a.z)]));
+        }
+        if !self.audio_mixer.is_empty() {
+            j.insert("audioMixer".into(), json!(self.audio_mixer));
+        }
+        if !self.build_scenes.is_empty() {
+            let bs: Vec<Json> =
+                self.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
+            j.insert("buildScenes".into(), Json::Array(bs));
+        }
+        if self.development_build {
+            j.insert("developmentBuild".into(), json!(true));
+        }
+        if self.server_build {
+            j.insert("serverBuild".into(), json!(true));
+        }
+        if self.build_target >= 0 {
+            j.insert("buildTarget".into(), json!(self.build_target));
+        }
+        if !self.build_output.is_empty() {
+            j.insert("buildOutput".into(), json!(self.build_output));
+        }
+        j.insert("maxRealVoices".into(), json!(self.max_real_voices));
+        let g = self.gravity;
+        j.insert("gravity".into(), json!([f(g.x), f(g.y), f(g.z)]));
+        j.insert("gravity2D".into(), json!([f(self.gravity_2d.x), f(self.gravity_2d.y)]));
+        j.insert("fixedTimestep".into(), f(self.fixed_timestep));
+        if self.shadow_cascades != 4 {
+            j.insert("shadowCascades".into(), json!(self.shadow_cascades));
+        }
+        if self.shadow_distance != 150.0 {
+            j.insert("shadowDistance".into(), f(self.shadow_distance));
+        }
+        let names: Map<String, Json> = self
+            .layer_names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(i, n)| (i.to_string(), json!(n)))
+            .collect();
+        j.insert("layers".into(), Json::Object(names));
+        j.insert("collisionMatrix".into(), json!(self.collision_matrix.to_vec()));
+        Json::Object(j)
+    }
+
+    /// Reads settings; missing or malformed keys keep their defaults, values are clamped like C++.
+    pub fn from_json(j: &Json) -> Self {
+        let mut s = Self::default();
+        if !j.is_object() {
+            return s;
+        }
+        s.product_name = get_str(j, "productName", &s.product_name);
+        s.company_name = get_str(j, "companyName", &s.company_name);
+        s.version = get_str(j, "version", &s.version);
+        s.start_scene = get_str(j, "startScene", &s.start_scene);
+        s.script_solution = get_str(j, "scriptSolution", &s.script_solution);
+        if s.script_solution != "sln" && s.script_solution != "slnx" {
+            s.script_solution = "auto".into();
+        }
+        s.scripting_defines = get_str(j, "scriptingDefines", &s.scripting_defines);
+        s.reload_scripts_on_play = get_bool(j, "reloadScriptsOnPlay", s.reload_scripts_on_play);
+        s.audio_mixer = get_str(j, "audioMixer", &s.audio_mixer);
+        if let Some(a) = j.get("buildScenes").and_then(Json::as_array) {
+            for b in a.iter().filter(|b| b.is_object()) {
+                let path = get_str(b, "path", "");
+                if !path.is_empty() {
+                    s.build_scenes.push(BuildScene { path, enabled: get_bool(b, "enabled", true) });
+                }
+            }
+        }
+        s.development_build = get_bool(j, "developmentBuild", false);
+        s.server_build = get_bool(j, "serverBuild", false);
+        s.build_target = get_i32(j, "buildTarget", -1);
+        s.build_output = get_str(j, "buildOutput", "");
+        s.max_real_voices = get_i32(j, "maxRealVoices", s.max_real_voices).clamp(1, 255);
+        if let Some(a) = j.get("sortingLayers").and_then(Json::as_array) {
+            s.sorting_layers = a
+                .iter()
+                .filter_map(Json::as_str)
+                .filter(|t| !t.is_empty() && *t != "Default")
+                .map(str::to_owned)
+                .collect();
+        }
+        s.transparency_sort_mode = get_i32(j, "transparencySortMode", 0).clamp(0, 3);
+        if let Some(a) = j.get("navAreas").and_then(Json::as_array)
+            && a.len() >= 3
+        {
+            s.nav_areas = a
+                .iter()
+                .map(|e| NavArea { name: get_str(e, "name", ""), cost: get_f32(e, "cost", 1.0) })
+                .take(NAV_MAX_AREAS as usize)
+                .collect();
+        }
+        if let Some(a) = j.get("transparencySortAxis").and_then(Json::as_array)
+            && a.len() == 3
+            && let Some(v) = floats(j, "transparencySortAxis", 3)
+        {
+            s.transparency_sort_axis = Vec3::new(v[0], v[1], v[2]);
+        }
+        if let Some(a) = j.get("tags").and_then(Json::as_array) {
+            s.tags = a.iter().filter_map(Json::as_str).filter(|t| !t.is_empty()).map(str::to_owned).collect();
+        }
+        if let Some(m) = j.get("executionOrder").and_then(Json::as_object) {
+            for (k, v) in m {
+                if let Some(i) = v.as_i64() {
+                    s.execution_order.insert(k.clone(), i as i32);
+                }
+            }
+        }
+        if j.get("gravity2D").and_then(Json::as_array).is_some_and(|a| a.len() == 2)
+            && let Some(v) = floats(j, "gravity2D", 2)
+        {
+            s.gravity_2d = Vec2::new(v[0], v[1]);
+        }
+        if let Some(v) = floats(j, "gravity", 3) {
+            s.gravity = Vec3::new(v[0], v[1], v[2]);
+        }
+        s.fixed_timestep = get_f32(j, "fixedTimestep", s.fixed_timestep).clamp(0.001, 0.1);
+        s.shadow_cascades = get_i32(j, "shadowCascades", s.shadow_cascades).clamp(1, 4);
+        s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
+        if let Some(m) = j.get("layers").and_then(Json::as_object) {
+            s.layer_names = std::array::from_fn(|_| String::new());
+            for (k, v) in m {
+                // std::atoi: leading digits, 0 when there are none.
+                let digits: String = k.trim_start().chars().take_while(char::is_ascii_digit).collect();
+                let i = digits.parse::<usize>().unwrap_or(0);
+                if i < 32
+                    && let Some(n) = v.as_str()
+                {
+                    s.layer_names[i] = n.to_owned();
+                }
+            }
+        }
+        if let Some(a) = j.get("collisionMatrix").and_then(Json::as_array)
+            && a.len() == 32
+        {
+            for (i, v) in a.iter().enumerate() {
+                s.collision_matrix[i] = v.as_u64().unwrap_or(0) as u32;
+            }
+        }
+        s
+    }
+}

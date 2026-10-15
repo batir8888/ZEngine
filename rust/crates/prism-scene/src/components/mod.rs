@@ -13,6 +13,7 @@ mod terrain;
 mod tilemap;
 mod timeline;
 mod ui;
+mod uidocument;
 
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,7 @@ pub use tilemap::{
 };
 pub use timeline::PlayableDirector;
 pub use ui::{Canvas, CanvasScaleMode, RectTransform, TextAlign, UIButton, UIImage, UISlider, UIText, UIToggle};
+pub use uidocument::UIDocument;
 
 use prism_core::{Json, ObjectId};
 
@@ -68,7 +70,7 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<Tilemap>("Tilemap", true);
     ComponentRegistry::register_type::<TilemapRenderer>("TilemapRenderer", true);
     ComponentRegistry::register_type::<TilemapCollider2D>("TilemapCollider2D", true);
-    // C++ registers the UIDocument components here (not ported yet).
+    uidocument::register_uidocument_components();
     ComponentRegistry::register_type::<Camera>("Camera", true);
     ComponentRegistry::register_type::<Light>("Light", true);
     ComponentRegistry::register_type::<PostProcess>("PostProcess", true);

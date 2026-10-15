@@ -24,7 +24,9 @@ pub use solution::{
     CsprojSpec, ScriptSolutionFiles, build_csproj, build_csproj_default, build_sln, build_sln_single, build_slnx,
     project_guid, script_project_specs, script_solution_name, write_script_solution,
 };
-pub use system::{AnimationEventArgs, CollisionEvent, ScriptFieldInfo, ScriptSystem, UiEvent};
+pub use system::{
+    AnimationEventArgs, CollisionEvent, ScriptFieldInfo, ScriptSystem, UiEvent, call_managed, compile_project_with,
+};
 pub use templates::{
     ScriptTemplate, create_from_template, create_script_asset, expand_script_template, script_templates,
 };

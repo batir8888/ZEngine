@@ -42,9 +42,9 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
 | `prism-nav` | Navigation | done (project nav areas: with the engine) |
 | `prism-tilemap` | Tilemap | done |
-| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | UI, UITK, Font done; UIDocument next; UITKBridge with prism-engine |
+| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | done (UITKBridge: with the C# bridge) |
 | `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: with prism-engine) |
-| `prism-engine` | Engine, TestSession, Bench | |
+| `prism-engine` | Engine, TestSession, Bench | done (ScriptBridge, UITKBridge next) |
 | `prism-player` | player/ | |
 | `prism-editor` | editor/ | |
 
@@ -145,6 +145,13 @@ add Animators), and Font moves to `prism-ui`.
   express). UXML/USS loading takes the asset database explicitly; elements, panels and caches are
   per thread (`Rc`), so panels are not `Send`. Fonts referenced by project path or GUID resolve
   through `uitk::set_font_resolver`, installed by whoever owns the asset database.
+
+- **Engine.** `Engine::new()` returns an `Rc<Engine>`; every method takes `&self` and each system
+  (scene, asset database, physics, audio, animation, navigation, UI, packages) sits behind its own
+  `RefCell`, never borrowed across a call into C#. Time, input and screen fields are `Cell`s.
+  `Engine::current()` (a thread-local weak pointer) replaces `Engine::Get()` for the C# bridge, and
+  `add_reset_hook` replaces the UITK bridge reset. `ProjectSettings` files round-trip byte for byte.
+  UIDocument panels hang off the canvas `UiSystem`; their callbacks run with no borrows held.
 
 ## Known gaps
 
