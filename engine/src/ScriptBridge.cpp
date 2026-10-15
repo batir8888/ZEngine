@@ -723,11 +723,25 @@ int N_EngineCall(const char* service, const char* a1, const char* a2, float f, f
     }
     if (s == "scene.indexOfPath") {
         auto scenes = e.Settings().ScenesInBuild();
-        for (size_t i = 0; i < scenes.size(); ++i) if (scenes[i] == k) return num((float)i);
+        // Slash- and case-insensitive: the same file can be spelled several ways.
+        auto norm = [](std::string p) {
+            for (char& c : p) c = c == '\\' ? '/' : (char)std::tolower((unsigned char)c);
+            return p;
+        };
+        std::string want = norm(k);
+        for (size_t i = 0; i < scenes.size(); ++i) if (norm(scenes[i]) == want) return num((float)i);
         return num(-1);
     }
     if (s == "scene.activePath") return str(e.GetScene().path);
-    if (s == "scene.activeName") return str(e.GetScene().name);
+    if (s == "scene.activeName") {
+        // The file name, not the name stored inside the file (a copied or renamed scene keeps the old one).
+        const std::string& p = e.GetScene().path;
+        if (p.empty()) return str(e.GetScene().name);
+        size_t slash = p.find_last_of("/\\");
+        std::string file = slash == std::string::npos ? p : p.substr(slash + 1);
+        size_t dot = file.find_last_of('.');
+        return str(dot == std::string::npos ? file : file.substr(0, dot));
+    }
     if (s == "app.isBatchMode") return num(e.batchMode ? 1.0f : 0.0f);
     if (s == "app.isPlaying") return num(e.State() != PlayState::Edit ? 1.0f : 0.0f);
     if (s == "app.isEditor") return num(e.IsEditor() ? 1.0f : 0.0f);

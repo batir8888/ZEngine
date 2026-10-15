@@ -35,6 +35,11 @@ public:
     bool IsFullscreen() const { return fullscreen_; }
     void SetClientSize(int width, int height);
 
+    // Files dropped onto the window from Explorer since the last call (absolute paths), and where they landed
+    // (client pixels). Drained by the editor, which imports them into the project.
+    std::vector<std::wstring> TakeDroppedFiles() { return std::exchange(droppedFiles_, {}); }
+    Vec2 LastDropPoint() const { return dropPoint_; }
+
 private:
     static intptr_t __stdcall WndProc(HWND, unsigned, uintptr_t, intptr_t);
     intptr_t Handle(HWND, unsigned, uintptr_t, intptr_t);
@@ -45,6 +50,8 @@ private:
     bool fullscreen_ = false;
     long savedStyle_ = 0;
     int savedRect_[4] = {0, 0, 0, 0};
+    std::vector<std::wstring> droppedFiles_;
+    Vec2 dropPoint_;
     MessageHook hook_;
 };
 

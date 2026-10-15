@@ -848,22 +848,41 @@ void EditorApp::DrawSceneView() {
     UpdateSceneOverlaysUITK(dl);   // overlay panels: elements over the view
     sceneHovered_ = dl.hovered;
 
-    // Asset drop onto the viewport: prefab / mesh creates an object at the origin.
+    // Asset drop onto the viewport. Prefabs, models and meshes are placed under the cursor (on the surface it hits,
+    // else on the ground plane); other assets apply to the object under the cursor, like a Hierarchy drop.
     if (const Json& drop = dl.Dropped(); drop.is_object() && drop.value("type", std::string()) == "asset") {
         std::string path = drop.value("path", std::string());
-        auto& db = AssetDatabase::Get();
-        const AssetRecord* r = db.FindByPath(path);
+        const AssetRecord* r = AssetDatabase::Get().FindByPath(path);
         Engine& e = Engine::Get();
-        if (r && (r->type == AssetType::Prefab || r->type == AssetType::Model)) {
-            InstantiatePrefabAsset(path, nullptr);
-        } else if (r && r->type == AssetType::Mesh) {
-            GameObject* go = e.GetScene().Create(fs::path(path).stem().string());
-            auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
-            mr->mesh = r->guid.ToString();
-            Select(go->id);
-            MarkChanged("Create Object");
+        if (r && e.State() == PlayState::Edit) {
+            float dnx = (dl.mouse.x - pos.x) / (float)w * 2.0f - 1.0f, dny = 1.0f - (dl.mouse.y - pos.y) / (float)h * 2.0f;
+            Ray dray = ScreenRay(sceneView_, sceneProj_, dnx, dny);
+            // Where the cursor points: the first surface, else the ground (XZ plane, XY in 2D mode), else in front of the camera.
+            Vec3 where = dray.origin + dray.dir * 10.0f;
+            RaycastHit dhit;
+            float tPlane;
+            std::unordered_set<ObjectId> none;
+            if (Raycast(e.GetScene(), dray, dhit, 0.0f, &none)) where = dhit.point;
+            else if (RayPlane(dray, Vec3(0, 0, 0), cam_.mode2D ? Vec3(0, 0, 1) : Vec3(0, 1, 0), tPlane) && tPlane > 0.0f) where = dray.At(tPlane);
+            GameObject* under = PickObject(dray, sceneView_, (float)h);
+            if (r->type == AssetType::Prefab || r->type == AssetType::Model || r->type == AssetType::Custom) {
+                if (GameObject* go = InstantiatePrefabAsset(path, nullptr)) go->transform->localPosition = where;
+            } else if (r->type == AssetType::Mesh || (r->type == AssetType::Texture && !under)) {
+                GameObject* go = e.GetScene().Create(fs::path(path).stem().string());
+                if (r->type == AssetType::Mesh) static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"))->mesh = r->guid.ToString();
+                else static_cast<SpriteRenderer*>(go->AddComponent("SpriteRenderer"))->sprite = r->guid.ToString();
+                go->transform->localPosition = where;
+                Select(go->id);
+                MarkChanged("Create Object");
+            } else if (r->type == AssetType::Scene) {
+                DropOnHierarchyObject(nullptr, "PRISM_ASSET", path);
+            } else if (under) {
+                DropOnHierarchyObject(under, "PRISM_ASSET", path);   // material, texture, audio, script, animation
+                Select(under->id);
+            }
         }
     }
+    // A scene object dragged from the Hierarchy lands as a plain drop: nothing to do in the viewport.
 
 
     // ---- camera control -------------------------------------------------------

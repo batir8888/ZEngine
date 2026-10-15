@@ -291,20 +291,94 @@ namespace PrismEngine
             LoadScene(p);
         }
 
-        // Accepts a project-relative path or a bare scene name located in Assets/Scenes.
-        public static void LoadScene(string nameOrPath)
+        // Accepts a project-relative path or a bare scene name (matched against the build scenes first).
+        public static void LoadScene(string nameOrPath) => TryLoadScene(nameOrPath);
+
+        public static void LoadScene(SceneReference scene)
         {
-            if (!nameOrPath.Contains('/'))
-                for (int i = 0; i < sceneCountInBuildSettings; i++)   // a bare name matches the scenes of the build first
-                {
-                    string p2 = GetScenePathByBuildIndex(i);
-                    if (System.IO.Path.GetFileNameWithoutExtension(p2).Equals(nameOrPath, StringComparison.OrdinalIgnoreCase)) { nameOrPath = p2; break; }
-                }
-            string p = nameOrPath;
-            if (!p.Contains('/')) p = "Assets/Scenes/" + p;
-            if (!p.EndsWith(".scene", StringComparison.OrdinalIgnoreCase)) p += ".scene";
-            fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
+            if (scene == null || !scene.IsValid) { Debug.LogError("LoadScene: the SceneReference is empty or its scene no longer exists"); return; }
+            TryLoadScene(scene.path);
         }
+
+        // Like LoadScene, but reports whether the scene file was found and the load was requested.
+        public static bool TryLoadScene(string nameOrPath)
+        {
+            string p = ResolvePath(nameOrPath);
+            if (p == null) { Debug.LogError($"LoadScene: scene '{nameOrPath}' was not found"); return false; }
+            fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
+            return true;
+        }
+
+        // The load itself happens at the end of the frame; isDone becomes true once the scene is active.
+        public static SceneLoadOperation LoadSceneAsync(string nameOrPath) => new SceneLoadOperation(TryLoadScene(nameOrPath) ? ResolvePath(nameOrPath) : null);
+        public static SceneLoadOperation LoadSceneAsync(int buildIndex) => LoadSceneAsync(GetScenePathByBuildIndex(buildIndex));
+        public static SceneLoadOperation LoadSceneAsync(SceneReference scene) => LoadSceneAsync(scene?.path ?? "");
+
+        // The scene by file name or path; only the active scene exists at a time, so this is a lookup of that one.
+        public static Scene GetSceneByName(string name)
+        {
+            Scene a = GetActiveScene();
+            return a.IsValid() && a.name.Equals(name, StringComparison.OrdinalIgnoreCase) ? a : default;
+        }
+        public static Scene GetSceneByPath(string path)
+        {
+            Scene a = GetActiveScene();
+            return a.IsValid() && Normalize(a.path) == Normalize(path) ? a : default;
+        }
+        public static Scene GetSceneByBuildIndex(int buildIndex)
+        {
+            string p = GetScenePathByBuildIndex(buildIndex);
+            return string.IsNullOrEmpty(p) ? default : new Scene { name = System.IO.Path.GetFileNameWithoutExtension(p), path = p, buildIndex = buildIndex };
+        }
+
+        internal static string Normalize(string p) => (p ?? "").Replace('\\', '/').ToLowerInvariant();
+
+        // Project-relative scene path for a name or path, or null when no such scene exists.
+        internal static string ResolvePath(string nameOrPath)
+        {
+            if (string.IsNullOrWhiteSpace(nameOrPath)) return null;
+            string wanted = nameOrPath.Replace('\\', '/');
+            if (!wanted.EndsWith(".scene", StringComparison.OrdinalIgnoreCase)) wanted += ".scene";
+            bool bare = !wanted.Contains('/');
+            // Scenes of the build win: by exact path, or by file name for a bare name.
+            for (int i = 0; i < sceneCountInBuildSettings; i++)
+            {
+                string p = GetScenePathByBuildIndex(i);
+                if (string.IsNullOrEmpty(p)) continue;
+                if (Normalize(p) == Normalize(wanted)) return p;
+                if (bare && System.IO.Path.GetFileName(p).Equals(wanted, StringComparison.OrdinalIgnoreCase)) return p;
+            }
+            string candidate = bare ? "Assets/Scenes/" + wanted : wanted;
+            return Native.ServiceString("asset.refFromPath", candidate).Length > 0 ? candidate : null;
+        }
+    }
+
+    public class SceneLoadOperation
+    {
+        readonly string _path;
+        internal SceneLoadOperation(string path) { _path = path; }
+        // False when the scene was not found (the load was never requested).
+        public bool isValid => _path != null;
+        public bool isDone => _path == null || SceneManager.Normalize(Native.ServiceString("scene.activePath")) == SceneManager.Normalize(_path);
+        public float progress => isDone ? 1f : 0f;
+    }
+
+    // Reference to a scene asset by GUID: it survives renaming and moving the scene file.
+    // Use it as a serialized script field and assign a scene to it in the Inspector.
+    [Serializable]
+    public sealed class SceneReference
+    {
+        internal readonly string guid;
+        internal SceneReference(string guid) { this.guid = guid ?? ""; }
+
+        // Project-relative scene path, empty when the scene no longer exists.
+        public string path => string.IsNullOrEmpty(guid) ? "" : Native.ServiceString("asset.pathFromRef", guid);
+        public string name => System.IO.Path.GetFileNameWithoutExtension(path);
+        public bool IsValid => path.Length > 0;
+        // Position in Build Settings, -1 when the scene is not part of the build.
+        public int buildIndex => IsValid ? (int)Native.ServiceFloat("scene.indexOfPath", path, -1) : -1;
+        public static implicit operator string(SceneReference r) => r?.path ?? "";
+        public override string ToString() => path;
     }
 
     // ------------------------------------------------------------------ Random

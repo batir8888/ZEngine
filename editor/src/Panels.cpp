@@ -58,21 +58,7 @@ bool IsPrefab(const std::string& path) {
     return e == ".prefab" || e == ".gltf" || e == ".glb";   // anything that can be instantiated into the scene
 }
 
-AssetType WantedAssetType(const std::string& t) {
-    if (t == "Mesh") return AssetType::Mesh;
-    if (t == "Material") return AssetType::Material;
-    if (t == "Audio") return AssetType::Audio;
-    if (t == "AnimationClip") return AssetType::Animation;
-    if (t == "AnimatorController") return AssetType::Controller;
-    if (t == "Font") return AssetType::Font;
-    if (t == "Model") return AssetType::Model;
-    if (t == "Prefab") return AssetType::Prefab;
-    if (t == "Tile") return AssetType::Tile;
-    if (t == "TilePalette") return AssetType::TilePalette;
-    if (t == "VisualTreeAsset") return AssetType::VisualTreeAsset;
-    if (t == "StyleSheet") return AssetType::StyleSheet;
-    return AssetType::Texture;
-}
+AssetType WantedAssetType(const std::string& t) { return EditorApp::AssetTypeForPicker(t); }
 
 }  // namespace
 
@@ -274,11 +260,47 @@ void EditorApp::DropOnHierarchyObject(GameObject* go, const std::string& type, c
     }
     if (type == "PRISM_ASSET") {
         if (IsPrefab(value)) { InstantiatePrefabAsset(value, t); return; }
+        const AssetRecord* r = AssetDatabase::Get().FindByPath(value);
+        if (!r) return;
+        if (r->type == AssetType::Scene) { RequestOpenScene(value); return; }
         if (!go) return;
-        if (auto* mr = go->GetComponent<MeshRenderer>()) {
-            const AssetRecord* r = AssetDatabase::Get().FindByPath(value);
-            if (r && r->type == AssetType::Material) { mr->material = r->guid.ToString(); MarkChanged("Assign Material"); }
-            else if (r && r->type == AssetType::Mesh) { mr->mesh = r->guid.ToString(); MarkChanged("Assign Mesh"); }
+        const std::string guid = r->guid.ToString();
+        auto* mr = go->GetComponent<MeshRenderer>();
+        switch (r->type) {
+        case AssetType::Material:
+            if (mr) { mr->material = guid; MarkChanged("Assign Material"); }
+            break;
+        case AssetType::Mesh:
+            if (mr) { mr->mesh = guid; MarkChanged("Assign Mesh"); }
+            break;
+        case AssetType::Texture: {
+            // A texture is a sprite: assign it, or give the object a SpriteRenderer (not onto 3D meshes).
+            auto* sr = go->GetComponent<SpriteRenderer>();
+            if (!sr && !mr) sr = static_cast<SpriteRenderer*>(go->AddComponent("SpriteRenderer"));
+            if (sr) { sr->sprite = guid; MarkChanged("Assign Sprite"); }
+            break;
+        }
+        case AssetType::Audio: {
+            auto* src = go->GetComponent<AudioSource>();
+            if (!src) src = static_cast<AudioSource*>(go->AddComponent("AudioSource"));
+            if (src) { src->clip = guid; MarkChanged("Assign Audio Clip"); }
+            break;
+        }
+        case AssetType::Animation:
+        case AssetType::Controller: {
+            auto* an = go->GetComponent<Animator>();
+            if (!an) an = static_cast<Animator*>(go->AddComponent("Animator"));
+            if (an) {
+                if (r->type == AssetType::Controller) an->controller = guid; else an->clip = guid;
+                MarkChanged("Assign Animation");
+            }
+            break;
+        }
+        case AssetType::Script:
+            AddComponentByName(*go, fs::path(value).stem().string(), true);
+            MarkChanged("Add Script");
+            break;
+        default: break;
         }
     }
 }

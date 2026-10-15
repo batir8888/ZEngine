@@ -658,7 +658,9 @@ private:
     std::string InspectorSignature(GameObject& go);
     void BuildUITKInspector(GameObject& go);
     void DrawUITKInspector(GameObject& go);
-    static AssetType AssetTypeForPicker(const std::string& t);
+public:
+    static AssetType AssetTypeForPicker(const std::string& t);   // inspector field type name -> asset type
+private:
     bool LayerMaskPicker(const char* id, int& mask);
     void DrawComponentMenuItems(GameObject& go, Component& c, bool& remove);
     bool HasComponentExtras(Component& c);

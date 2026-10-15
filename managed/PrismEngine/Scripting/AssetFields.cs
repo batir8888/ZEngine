@@ -13,6 +13,7 @@ namespace PrismEngine
             if (t == typeof(AnimationClip)) return "AnimationClip";
             if (t == typeof(UIElements.VisualTreeAsset)) return "VisualTreeAsset";
             if (t == typeof(UIElements.StyleSheet)) return "StyleSheet";
+            if (t == typeof(SceneReference)) return "Scene";
             return null;
         }
 
@@ -22,6 +23,7 @@ namespace PrismEngine
             AnimationClip clip => clip.reference,
             UIElements.VisualTreeAsset tree => Native.ServiceString("asset.refFromPath", tree.path),
             UIElements.StyleSheet sheet => Native.ServiceString("asset.refFromPath", sheet.path),
+            SceneReference scene => scene.guid,
             _ => "",
         };
 
@@ -31,6 +33,7 @@ namespace PrismEngine
             if (t == typeof(AnimationClip)) return AnimationClip.Find(guid);
             if (t == typeof(UIElements.VisualTreeAsset)) return UIElements.VisualTreeAsset.Load(guid);
             if (t == typeof(UIElements.StyleSheet)) return UIElements.StyleSheet.Load(guid);
+            if (t == typeof(SceneReference)) return string.IsNullOrEmpty(guid) ? null : new SceneReference(guid);
             return null;
         }
     }

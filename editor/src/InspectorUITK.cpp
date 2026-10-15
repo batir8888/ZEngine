@@ -620,6 +620,10 @@ AssetType EditorApp::AssetTypeForPicker(const std::string& t) {
     if (t == "Model") return AssetType::Model;
     if (t == "Prefab") return AssetType::Prefab;
     if (t == "Tile") return AssetType::Tile;
+    if (t == "TilePalette") return AssetType::TilePalette;
+    if (t == "Scene") return AssetType::Scene;
+    if (t == "Script") return AssetType::Script;
+    if (t == "Text") return AssetType::Text;
     if (t == "Shader") return AssetType::Shader;
     if (t == "Timeline") return AssetType::Timeline;
     if (t == "VisualTreeAsset") return AssetType::VisualTreeAsset;

@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
 
 namespace prism {
 
@@ -60,6 +62,7 @@ bool Window::Create(const std::string& title, int width, int height, bool visibl
     hwnd_ = CreateWindowExW(0, kClassName, wt.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                             r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, this);
     if (!hwnd_) return false;
+    DragAcceptFiles(hwnd_, TRUE);   // files from Explorer arrive as WM_DROPFILES (see TakeDroppedFiles)
     RECT cr;
     GetClientRect(hwnd_, &cr);
     width_ = cr.right - cr.left;
@@ -165,6 +168,21 @@ intptr_t Window::Handle(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp) {
         case WM_KILLFOCUS:
             Input::ResetAll();
             return 0;
+        case WM_DROPFILES: {
+            HDROP drop = (HDROP)wp;
+            UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            for (UINT i = 0; i < n; ++i) {
+                UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                std::wstring p(len, L'\0');
+                DragQueryFileW(drop, i, p.data(), len + 1);
+                droppedFiles_.push_back(std::move(p));
+            }
+            POINT pt{};
+            DragQueryPoint(drop, &pt);
+            dropPoint_ = {(float)pt.x, (float)pt.y};
+            DragFinish(drop);
+            return 0;
+        }
         case WM_CLOSE:
             closed_ = true;
             return 0;
