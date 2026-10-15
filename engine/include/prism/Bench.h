@@ -34,6 +34,8 @@ public:
 
     // Milliseconds from process creation until now.
     static double ProcessUptimeMs();
+    // CPU time (user + kernel, all threads) the process has used so far, in milliseconds.
+    static double ProcessCpuMs();
     // {"allocated", "gen0", "gen1", "gen2"} of the managed runtime, or an empty object without scripting.
     static Json ManagedGcStats();
 
@@ -50,6 +52,9 @@ private:
     static constexpr float kLongFrameMs = 50.0f;
     int longFrames_ = 0;
     Json slowest_ = Json::object();
+    // Process CPU time and wall time over the measured window: CPU use of a paced (idle) run.
+    double cpuStartMs_ = 0, cpuEndMs_ = 0, lastCpuMs_ = 0;
+    std::chrono::steady_clock::time_point measureStart_, measureEnd_;
     void* displayNotify_ = nullptr;           // GUID_CONSOLE_DISPLAY_STATE registration
     std::atomic<bool> displayWasOff_{false};  // set from the notification thread; flagged in Result()
     Json extra_ = Json::object();

@@ -23,7 +23,7 @@ echo === Building the player
 "%BIN%\prism_editor.exe" --project "%PROJ%" --build "%PROJ%\Build" || exit /b 1
 
 echo === Player
-for %%s in (Meshes5k Scripts2k Skinned50 Physics500 TwoD UIHeavy) do (
+for %%s in (Meshes5k Scripts2k Skinned50 Physics500 TwoD UIHeavy BigWorld Textures100 Anim200 Physics2D500) do (
   "%PROJ%\Build\PrismBench.exe" --scene Assets/Scenes/%%s.scene --bench "%OUT%\player-%%s.json" --frames %FRAMES% --warmup %WARMUP%
   if errorlevel 1 echo FAILED: player %%s
 )
@@ -33,6 +33,12 @@ echo === Editor
 "%BIN%\prism_editor.exe" --project "%PROJ%" --scene Assets/Scenes/Meshes5k.scene --select Mesh100 --focus Inspector --bench "%OUT%\editor-Meshes5k-selected.json" --frames %EFRAMES% --warmup %WARMUP%
 "%BIN%\prism_editor.exe" --project "%PROJ%" --scene Assets/Scenes/UIHeavy.scene --bench "%OUT%\editor-UIHeavy-edit.json" --frames %EFRAMES% --warmup %WARMUP%
 "%BIN%\prism_editor.exe" --project "%PROJ%" --scene Assets/Scenes/Scripts2k.scene --play --bench "%OUT%\editor-Scripts2k-play.json" --frames %EFRAMES% --warmup %WARMUP%
+rem Scene view hidden behind the Game tab (a hidden view should cost nothing)
+"%BIN%\prism_editor.exe" --project "%PROJ%" --scene Assets/Scenes/Meshes5k.scene --focus Game --bench "%OUT%\editor-Meshes5k-gameTab.json" --frames %EFRAMES% --warmup %WARMUP%
+rem Edit-mode scripts with gizmos, a custom inspector and a log line per frame
+"%BIN%\prism_editor.exe" --project "%PROJ%" --scene Assets/Scenes/EditorScripts.scene --select Gizmo10 --focus Inspector --bench "%OUT%\editor-EditorScripts-selected.json" --frames %EFRAMES% --warmup %WARMUP%
+rem Idle editor with normal pacing (VSync, idle throttling): CPU use, not frame time
+"%BIN%\prism_editor.exe" --project "%PROJ%" --scene Assets/Scenes/Meshes5k.scene --paced --bench "%OUT%\editor-Meshes5k-idle.json" --frames %EFRAMES% --warmup %WARMUP%
 
 echo === Micro benchmarks
 "%BIN%\prism_bench_micro.exe" "%OUT%\micro.json"

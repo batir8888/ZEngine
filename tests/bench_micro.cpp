@@ -5,6 +5,7 @@
 // Prints a table and writes the results as JSON (default: bench_micro.json in the working directory).
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <functional>
 
@@ -12,6 +13,7 @@
 #include "prism/Components.h"
 #include "prism/Engine.h"
 #include "prism/Font.h"
+#include "prism/ImageIO.h"
 #include "prism/Renderer.h"
 #include "prism/SceneSerializer.h"
 #include "prism/UIToolkitControls.h"
@@ -101,6 +103,72 @@ void BenchAssets(const fs::path& dir) {
     Time("assets.refreshNoChange5k", 1, 5, [&] { db.Refresh(); });
 }
 
+// Texture and mesh loading as the first frame of a scene does it: decode from the source file (no GPU upload).
+// "cold" is the first load in a fresh project, "warm" the load after the in-memory caches are dropped (an import
+// cache on disk would make it cheaper than cold).
+void BenchAssetLoading(const fs::path& dir) {
+    fs::path project = dir / "loading_project";
+    std::error_code ec;
+    fs::remove_all(project, ec);
+    fs::create_directories(project / "Assets" / "Textures", ec);
+    constexpr int kTextures = 20, kSize = 2048;
+    std::vector<uint8_t> px((size_t)kSize * kSize * 4);
+    for (int i = 0; i < kTextures; ++i) {
+        for (int y = 0; y < kSize; ++y)
+            for (int x = 0; x < kSize; ++x) {
+                uint32_t h = ((uint32_t)(x * 73856093) ^ (uint32_t)(y * 19349663) ^ (uint32_t)i * 83492791u) * 1274126177u;
+                uint8_t* p = &px[((size_t)y * kSize + x) * 4];
+                p[0] = (uint8_t)(128 + 100 * std::sin(x * 0.01f + i) + (h >> 29));
+                p[1] = (uint8_t)(128 + 100 * std::sin(y * 0.013f + i * 0.5f) + (h >> 29));
+                p[2] = (uint8_t)(128 + 100 * std::cos((x + y) * 0.007f) + (h >> 29));
+                p[3] = 255;
+            }
+        SavePng(project / "Assets" / "Textures" / ("T" + std::to_string(i) + ".png"), kSize, kSize, px.data());
+    }
+    // A 100k-vertex grid as OBJ text.
+    {
+        constexpr int kGrid = 316;
+        std::string obj;
+        obj.reserve(8 << 20);
+        char line[96];
+        for (int z = 0; z < kGrid; ++z)
+            for (int x = 0; x < kGrid; ++x) {
+                std::snprintf(line, sizeof(line), "v %.4f %.4f %.4f\nvt %.4f %.4f\n", x * 0.1f, std::sin(x * 0.2f) * std::cos(z * 0.2f), z * 0.1f,
+                              (float)x / kGrid, (float)z / kGrid);
+                obj += line;
+            }
+        for (int z = 0; z + 1 < kGrid; ++z)
+            for (int x = 0; x + 1 < kGrid; ++x) {
+                int a = z * kGrid + x + 1, b = a + 1, c = a + kGrid, d = c + 1;
+                std::snprintf(line, sizeof(line), "f %d/%d %d/%d %d/%d\nf %d/%d %d/%d %d/%d\n", a, a, c, c, b, b, b, b, c, c, d, d);
+                obj += line;
+            }
+        WriteTextFile(project / "Assets" / "Grid.obj", obj);
+    }
+    auto& db = AssetDatabase::Get();
+    db.SetProjectRoot(project);
+    db.Refresh();
+    std::vector<std::string> refs;
+    for (int i = 0; i < kTextures; ++i) refs.push_back(db.RefFromPath("Assets/Textures/T" + std::to_string(i) + ".png"));
+    std::string grid = db.RefFromPath("Assets/Grid.obj");
+    auto loadTextures = [&] {
+        auto t0 = Clock::now();
+        for (auto& r : refs) db.LoadTexture(r);
+        return Ms(t0, Clock::now()) / kTextures;
+    };
+    auto loadMesh = [&] {
+        auto t0 = Clock::now();
+        db.LoadMesh(grid);
+        return Ms(t0, Clock::now());
+    };
+    Record("assets.loadTexture2k.cold", loadTextures(), "ms/texture");
+    Record("assets.loadObj100k.cold", loadMesh(), "ms");
+    db.InvalidateCaches();
+    Record("assets.loadTexture2k.warm", loadTextures(), "ms/texture");
+    Record("assets.loadObj100k.warm", loadMesh(), "ms");
+    db.InvalidateCaches();
+}
+
 void BenchUitk() {
     uitk::Panel panel;
     panel.SetSize(1600, 900);
@@ -164,6 +232,26 @@ public class BenchMover : MonoBehaviour
     WriteTextFile(project / "Assets" / "Scripts" / "BenchLogger.cs",
                   "using PrismEngine;\npublic class BenchLogger : MonoBehaviour { void Update() { for (int i = 0; i < 100; i++) Debug.Log(\"bench message \" + i); } }\n");
     WriteTextFile(project / "Assets" / "Scripts" / "BenchEmpty.cs", "using PrismEngine;\npublic class BenchEmpty : MonoBehaviour { void Update() { } }\n");
+    WriteTextFile(project / "Assets" / "Scripts" / "BenchOps.cs", R"(using PrismEngine;
+public class BenchSendMessage : MonoBehaviour
+{
+    int pings;
+    void Ping(float v) { pings++; }
+    void Update() { for (int i = 0; i < 100; i++) SendMessage("Ping", 1f); }
+}
+public class BenchTransformAccess : MonoBehaviour
+{
+    void Update()
+    {
+        var t = transform;
+        for (int i = 0; i < 1000; i++) { var p = t.position; p.x += 0.0001f; t.position = p; }
+    }
+}
+public class BenchGetComponent : MonoBehaviour
+{
+    void Update() { for (int i = 0; i < 1000; i++) GetComponent<MeshRenderer>(); }
+}
+)");
     Engine::Config cfg;
     cfg.projectRoot = project;
     cfg.managedDir = ExeDir() / "managed";
@@ -211,6 +299,28 @@ public class BenchMover : MonoBehaviour
         engine.ExitPlay();
     }
     Log::SetFile({});
+
+    // Script API calls: one object running `ops` calls per Update, minus the tick of the same object with an empty Update.
+    auto tickWith = [&](const char* type) {
+        engine.NewScene("Ops");
+        GameObject* go = engine.GetScene().Create("Ops");
+        go->AddComponent("MeshRenderer");
+        static_cast<ScriptComponent*>(go->AddComponent("Script"))->scriptType = type;
+        if (!engine.EnterPlay()) return -1.0;
+        for (int i = 0; i < 20; ++i) engine.Tick(1.0f / 60.0f);
+        auto t0 = Clock::now();
+        const int n = 100;
+        for (int i = 0; i < n; ++i) engine.Tick(1.0f / 60.0f);
+        double ms = Ms(t0, Clock::now()) / n;
+        engine.ExitPlay();
+        return ms;
+    };
+    double empty = tickWith("BenchEmpty");
+    if (empty >= 0) {
+        Record("scripts.sendMessage", (tickWith("BenchSendMessage") - empty) * 1000.0 / 100.0, "us/call");
+        Record("scripts.transformPosition", (tickWith("BenchTransformAccess") - empty) * 1000.0 / 2000.0, "us/call");
+        Record("scripts.getComponent", (tickWith("BenchGetComponent") - empty) * 1000.0 / 1000.0, "us/call");
+    }
     engine.Shutdown();
 }
 
@@ -228,6 +338,7 @@ int main(int argc, char** argv) {
     BenchLog(dir);
     BenchSceneSerialization();
     BenchAssets(dir);
+    BenchAssetLoading(dir);
     BenchUitk();
     BenchRender();
     BenchScripts(dir);

@@ -99,6 +99,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         else if (a == L"--test-script") autoScript_ = next();
         else if (a == L"--bench") benchOut_ = next();
         else if (a == L"--warmup") benchWarmup_ = std::stoi(next());
+        else if (a == L"--paced") benchPaced_ = true;
         else if (a == L"--scene") benchScene_ = Narrow(next());
         else if (a == L"--execute-method" || a == L"-executeMethod") executeMethod_ = Narrow(next());
         else if (a == L"--select") autoSelect_ = Narrow(next());
@@ -174,6 +175,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         std::string name = benchScene_.empty() ? std::string("editor") : Narrow(fs::path(benchScene_).stem().wstring());
         name += autoPlay_ ? ".play" : ".edit";
         if (!autoSelect_.empty()) name += ".selected";
+        if (benchPaced_) name += ".paced";
         bench_ = std::make_unique<BenchRecorder>(name, benchWarmup_, autoFrames_ > 0 ? autoFrames_ : 600);
         autoFrames_ = -1;   // the benchmark decides when to stop
     }
@@ -561,9 +563,10 @@ void EditorApp::MainLoop() {
         }
         {
             PRISM_PROFILE("Present");
-            renderer_.Present((prefs_.frameLimit == 0 || automation_) && !bench_);   // VSync unless an FPS cap or "Unlimited" is set
+            // VSync unless an FPS cap or "Unlimited" is set; benchmarks run uncapped unless --paced.
+            renderer_.Present((prefs_.frameLimit == 0 || automation_) && (!bench_ || benchPaced_));
         }
-        if (!bench_) {
+        if (!bench_ || benchPaced_) {
             // In the background (another application has focus) the editor only needs to keep up with file changes
             // and background work: edit mode then runs at a low rate instead of drawing every frame.
             HWND fg = GetForegroundWindow();
@@ -612,6 +615,7 @@ void EditorApp::BenchFrame() {
     bench_->Set("renderer", Json::object({{"drawCalls", st.drawCalls}, {"triangles", st.triangles}, {"objects", st.objects}, {"lights", st.lights},
                                           {"culled", st.culled}}));
     bench_->Set("memoryMB", ProcessMemoryMB());
+    bench_->Set("gpuMemoryMB", renderer_.GpuMemoryMB());
     if (hasProject_) bench_->Set("objects", engine.GetScene().Objects().size());
     Json result = bench_->Result();
     Json gc = BenchRecorder::ManagedGcStats();
@@ -625,6 +629,10 @@ void EditorApp::BenchFrame() {
     result["app"] = "editor";
     result["playing"] = hasProject_ && engine.State() != PlayState::Edit;
     result["window"] = Json::array({window_.Width(), window_.Height()});
+    if (benchPaced_) {   // an unfocused editor throttles itself: say which case was measured
+        HWND fg = GetForegroundWindow();
+        result["focused"] = fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle());
+    }
     fs::path out = fs::absolute(benchOut_);
     std::error_code ec;
     fs::create_directories(out.parent_path(), ec);

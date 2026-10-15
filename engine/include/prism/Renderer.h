@@ -94,6 +94,8 @@ public:
     // --- scene ---------------------------------------------------------
     void RenderScene(Scene& scene, const ViewParams& view, RenderTarget& target);
     const RendererStats& Stats() const { return stats_; }
+    // Video memory this process uses on the GPU's local segment (DXGI budget query), in megabytes; 0 if unknown.
+    double GpuMemoryMB() const;
 
     // Draws UI geometry (pixel coordinates) on top of `target`.
     void DrawUI(const UIDrawData& data, RenderTarget& target);

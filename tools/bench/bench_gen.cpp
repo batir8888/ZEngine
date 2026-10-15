@@ -10,6 +10,12 @@
 //   Physics500 500 dynamic rigidbodies falling onto a ground box
 //   TwoD       256x256 tilemap, 2000 sprites in 4 sorting layers, 10 particle systems
 //   UIHeavy    a canvas with 500 UI elements
+//   BigWorld   20000 static meshes over 2 km (32 mesh/material pairs), a directional light with shadows
+//   Textures100  100 cubes, each with its own 1024x1024 PNG (texture loading, first frame, memory)
+//   Anim200    200 animators: transform and non-transform curves, an animation event per cycle
+//   Physics2D500  500 dynamic 2D bodies falling onto a ground
+//   EditorScripts 300 [ExecuteAlways] scripts with OnDrawGizmos and a custom editor, one logging every frame
+//                 (editor benchmark)
 // The project is deterministic: the same scenes (and object ids) are generated on every run.
 #include <windows.h>
 
@@ -22,6 +28,7 @@
 #include "prism/Engine.h"
 #include "prism/ImageIO.h"
 #include "prism/Model.h"
+#include "prism/Physics2D.h"
 #include "prism/SceneSerializer.h"
 #include "prism/ShaderGraph.h"
 #include "prism/Tilemap.h"
@@ -122,6 +129,56 @@ public class BenchEmpty : MonoBehaviour
 }
 )";
 
+// Animation events land here (Anim200).
+const char* kStepCs = R"(using PrismEngine;
+
+public class BenchStep : MonoBehaviour
+{
+    public int steps;
+    void OnStep(float strength) { steps++; }
+}
+)";
+
+// Edit-mode script with gizmos (EditorScripts) and its custom inspector.
+const char* kGizmoCs = R"(using PrismEngine;
+
+[ExecuteAlways]
+public class BenchGizmo : MonoBehaviour
+{
+    public float size = 1f;
+    public Color tint = Color.cyan;
+    void Update() { transform.Rotate(0, 30f * Time.deltaTime, 0); }
+    void OnDrawGizmos() { Gizmos.color = tint; Gizmos.DrawWireCube(transform.position, Vector3.one * size); }
+    void OnDrawGizmosSelected() { Gizmos.DrawWireSphere(transform.position, size); }
+}
+)";
+
+const char* kLoggerCs = R"(using PrismEngine;
+
+[ExecuteAlways]
+public class BenchLogEveryFrame : MonoBehaviour
+{
+    int n;
+    void Update() { Debug.Log("frame " + n++); }
+}
+)";
+
+const char* kGizmoEditorCs = R"(using PrismEngine;
+using PrismEditor;
+
+[CustomEditor(typeof(BenchGizmo))]
+public class BenchGizmoEditor : Editor
+{
+    public override void OnInspectorGUI()
+    {
+        serializedObject.Update();
+        EditorGUILayout.LabelField("Bench gizmo");
+        DrawDefaultInspector();
+        serializedObject.ApplyModifiedProperties();
+    }
+}
+)";
+
 void WriteTexture(const std::string& rel, int w, int h, int cells) {
     std::vector<uint8_t> px((size_t)w * h * 4);
     for (int y = 0; y < h; ++y)
@@ -137,12 +194,35 @@ void WriteTexture(const std::string& rel, int w, int h, int cells) {
     SavePng(g_root / fs::path(rel), w, h, px.data());
 }
 
+// A distinct, smoothly varying 1024x1024 image per index (photo-like enough that PNG does not shrink it to nothing).
+void WriteNoiseTexture(const std::string& rel, int index, int size) {
+    std::vector<uint8_t> px((size_t)size * size * 4);
+    uint32_t seed = 2166136261u ^ (uint32_t)index * 16777619u;
+    for (int y = 0; y < size; ++y)
+        for (int x = 0; x < size; ++x) {
+            uint32_t hsh = (uint32_t)(x * 73856093) ^ (uint32_t)(y * 19349663) ^ seed;
+            hsh = (hsh ^ (hsh >> 13)) * 1274126177u;
+            int n = (int)(hsh >> 28);   // 0..15 grain
+            float fx = (float)x / size, fy = (float)y / size;
+            uint8_t* p = &px[((size_t)y * size + x) * 4];
+            p[0] = (uint8_t)std::clamp((int)(128 + 100 * std::sin(fx * 9.0f + index)) + n, 0, 255);
+            p[1] = (uint8_t)std::clamp((int)(128 + 100 * std::sin(fy * 7.0f + index * 0.7f)) + n, 0, 255);
+            p[2] = (uint8_t)std::clamp((int)(128 + 100 * std::cos((fx + fy) * 5.0f + index * 1.3f)) + n, 0, 255);
+            p[3] = 255;
+        }
+    SavePng(g_root / fs::path(rel), size, size, px.data());
+}
+
 struct Assets {
     std::vector<std::string> materials;   // 20
     std::string skinnedModel;
     std::vector<std::string> tiles;
     std::string sprite;
+    std::vector<std::string> texturedMaterials;   // Textures100: one material per texture
+    std::string bobController;                    // Anim200
 };
+
+constexpr int kTextureCount = 100, kTextureSize = 1024;
 
 std::string Base64(const std::vector<uint8_t>& d) {
     static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -284,9 +364,15 @@ Assets WriteAssets() {
     }
     WriteTextFile(g_root / "Assets" / "Scripts" / "BenchMover.cs", kMoverCs);
     WriteTextFile(g_root / "Assets" / "Scripts" / "BenchEmpty.cs", kEmptyCs);
+    WriteTextFile(g_root / "Assets" / "Scripts" / "BenchStep.cs", kStepCs);
+    WriteTextFile(g_root / "Assets" / "Scripts" / "BenchGizmo.cs", kGizmoCs);
+    WriteTextFile(g_root / "Assets" / "Scripts" / "BenchLogEveryFrame.cs", kLoggerCs);
+    WriteTextFile(g_root / "Assets" / "Scripts" / "Editor" / "BenchGizmoEditor.cs", kGizmoEditorCs);
     WriteTextFile(g_root / "Assets" / "Models" / "Tube.gltf", BuildSkinnedGltf());
     WriteTexture("Assets/Sprites/Sheet.png", 64, 16, 4);
     WriteTexture("Assets/Sprites/Character.png", 32, 32, 1);
+    fs::create_directories(g_root / "Assets" / "Textures", ec);
+    for (int i = 0; i < kTextureCount; ++i) WriteNoiseTexture("Assets/Textures/Noise" + std::to_string(i) + ".png", i, kTextureSize);
     db.Refresh();
 
     // 20 materials: 14 standard (two textured), 2 transparent, 2 custom shader (one with a keyword), 2 shader graph.
@@ -316,7 +402,48 @@ Assets WriteAssets() {
         t.collider = TileAsset::NoCollider;
         WriteTextFile(g_root / "Assets" / "Tiles" / ("T" + std::to_string(i) + ".tile"), t.ToJson().dump(2));
     }
+    for (int i = 0; i < kTextureCount; ++i) {
+        Material m;
+        m.albedoMap = Ref("Assets/Textures/Noise" + std::to_string(i) + ".png");
+        WriteTextFile(g_root / "Assets" / "Materials" / ("Tex" + std::to_string(i) + ".mat"), m.ToJson().dump(2));
+    }
+    {
+        // Bob: transform curves, a non-transform property (AudioSource.volume) and one event per second.
+        AnimationClip clip;
+        clip.name = "Bob";
+        auto curve = [](std::initializer_list<std::pair<float, float>> keys) {
+            AnimationCurve c;
+            for (auto [t, v] : keys) c.SetKey(t, v);
+            return c;
+        };
+        clip.GetOrAdd("", "Transform", "localPosition.y").curve = curve({{0, 0}, {0.5f, 1.5f}, {1, 0}});
+        clip.GetOrAdd("", "Transform", "localEulerAngles.y").curve = curve({{0, 0}, {1, 360}});
+        clip.GetOrAdd("", "Transform", "localScale.x").curve = curve({{0, 1}, {0.5f, 1.3f}, {1, 1}});
+        clip.GetOrAdd("", "Transform", "localScale.z").curve = curve({{0, 1}, {0.5f, 0.7f}, {1, 1}});
+        clip.GetOrAdd("", "AudioSource", "volume").curve = curve({{0, 0.2f}, {0.5f, 1}, {1, 0.2f}});
+        AnimationEvent ev;
+        ev.time = 0.5f;
+        ev.function = "OnStep";
+        ev.floatParameter = 1;
+        clip.events.push_back(ev);
+        clip.RecalculateLength();
+        fs::create_directories(g_root / "Assets" / "Animation", ec);
+        WriteTextFile(g_root / "Assets" / "Animation" / "Bob.anim", clip.ToJson().dump(2));
+    }
     db.Refresh();
+    {
+        AnimatorController ctrl;
+        ctrl.name = "Bob";
+        AnimState st;
+        st.name = "Bob";
+        st.clip = Ref("Assets/Animation/Bob.anim");
+        ctrl.states.push_back(st);
+        ctrl.defaultState = "Bob";
+        WriteTextFile(g_root / "Assets" / "Animation" / "Bob.controller", ctrl.ToJson().dump(2));
+    }
+    db.Refresh();
+    for (int i = 0; i < kTextureCount; ++i) a.texturedMaterials.push_back(Ref("Assets/Materials/Tex" + std::to_string(i) + ".mat"));
+    a.bobController = Ref("Assets/Animation/Bob.controller");
     for (int i = 0; i < 20; ++i) a.materials.push_back(Ref("Assets/Materials/Bench" + std::to_string(i) + ".mat"));
     for (int i = 0; i < 4; ++i) a.tiles.push_back(Ref("Assets/Tiles/T" + std::to_string(i) + ".tile"));
     a.skinnedModel = Ref("Assets/Models/Tube.gltf");
@@ -481,6 +608,104 @@ void SceneUI() {
     SaveScene(scene, "UIHeavy");
 }
 
+void SceneBigWorld(const Assets& a) {
+    Scene scene;
+    Camera* cam = AddCamera(scene, {0, 25, -1000}, {0, 0, -600});
+    cam->farClip = 1500;
+    AddSun(scene);
+    const char* meshes[] = {"builtin:Cube", "builtin:Sphere", "builtin:Cylinder", "builtin:Capsule"};
+    // 4 meshes x 8 standard materials; a jittered 200 x 100 grid over 2 km x 2 km.
+    for (int i = 0; i < 20000; ++i) {
+        int gx = i % 200, gz = i / 200;
+        uint32_t h = (uint32_t)i * 2654435761u;
+        float jx = (float)((h >> 8) & 255) / 255.0f - 0.5f, jz = (float)((h >> 16) & 255) / 255.0f - 0.5f;
+        float scale = 2.0f + (float)((h >> 24) & 7);
+        GameObject* go = scene.Create("Prop" + std::to_string(i));
+        go->staticFlags = kStaticAll;
+        go->transform->localPosition = {(gx - 100 + jx) * 10.0f, scale * 0.5f, (gz - 50 + jz) * 20.0f};
+        go->transform->localRotation = Quat::Euler({0, (float)(h % 360), 0});
+        go->transform->localScale = {scale, scale, scale};
+        auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
+        mr->mesh = meshes[i % 4];
+        mr->material = a.materials[(size_t)((i / 4) % 8)];
+    }
+    GameObject* ground = scene.Create("Ground");
+    ground->staticFlags = kStaticAll;
+    ground->transform->localScale = {220, 1, 220};
+    static_cast<MeshRenderer*>(ground->AddComponent("MeshRenderer"))->mesh = "builtin:Plane";
+    SaveScene(scene, "BigWorld");
+}
+
+void SceneTextures(const Assets& a) {
+    Scene scene;
+    AddCamera(scene, {0, 14, -26}, {0, 0, 4});
+    AddSun(scene, false);
+    for (int i = 0; i < kTextureCount; ++i) {
+        GameObject* go = scene.Create("Textured" + std::to_string(i));
+        go->transform->localPosition = {(i % 10 - 4.5f) * 2.4f, 0.5f, (float)(i / 10) * 2.4f - 6.0f};
+        auto* mr = static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"));
+        mr->mesh = "builtin:Cube";
+        mr->material = a.texturedMaterials[(size_t)i];
+    }
+    SaveScene(scene, "Textures100");
+}
+
+void SceneAnim(const Assets& a) {
+    Scene scene;
+    AddCamera(scene, {0, 20, -40}, {0, 0, 10});
+    AddSun(scene, false);
+    for (int i = 0; i < 200; ++i) {
+        GameObject* go = scene.Create("Bob" + std::to_string(i));
+        go->transform->localPosition = {(i % 20 - 9.5f) * 2.0f, 0, (float)(i / 20) * 2.0f};
+        static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"))->mesh = "builtin:Cube";
+        go->AddComponent("AudioSource");
+        static_cast<ScriptComponent*>(go->AddComponent("Script"))->scriptType = "BenchStep";
+        auto* an = static_cast<Animator*>(go->AddComponent("Animator"));
+        an->controller = a.bobController;
+        an->speed = 0.8f + (float)(i % 5) * 0.1f;
+    }
+    SaveScene(scene, "Anim200");
+}
+
+void ScenePhysics2D(const Assets& a) {
+    Scene scene;
+    Camera* cam = AddCamera(scene, {0, 10, -10}, {0, 10, 0});
+    cam->orthographic = true;
+    cam->orthoSize = 14;
+    cam->useSkybox = false;
+    GameObject* ground = scene.Create("Ground");
+    ground->transform->localPosition = {0, -1, 0};
+    static_cast<BoxCollider2D*>(ground->AddComponent("BoxCollider2D"))->size = {60, 1};
+    for (int i = 0; i < 500; ++i) {
+        GameObject* go = scene.Create("Body" + std::to_string(i));
+        go->transform->localPosition = {(float)(i % 25 - 12) * 1.1f + (i / 25 % 2) * 0.5f, 2.0f + (float)(i / 25) * 1.2f, 0};
+        auto* sr = static_cast<SpriteRenderer*>(go->AddComponent("SpriteRenderer"));
+        sr->sprite = a.sprite;
+        sr->pixelsPerUnit = 32;
+        go->AddComponent("Rigidbody2D");
+        if (i % 3 == 0) go->AddComponent("CircleCollider2D");
+        else go->AddComponent("BoxCollider2D");
+    }
+    SaveScene(scene, "Physics2D500");
+}
+
+void SceneEditorScripts() {
+    Scene scene;
+    AddCamera(scene, {0, 20, -40}, {0, 0, 10});
+    AddSun(scene, false);
+    for (int i = 0; i < 300; ++i) {
+        GameObject* go = scene.Create("Gizmo" + std::to_string(i));
+        go->transform->localPosition = {(i % 20 - 9.5f) * 2.0f, 0.5f, (float)(i / 20) * 2.0f};
+        static_cast<MeshRenderer*>(go->AddComponent("MeshRenderer"))->mesh = "builtin:Sphere";
+        auto* sc = static_cast<ScriptComponent*>(go->AddComponent("Script"));
+        sc->scriptType = "BenchGizmo";
+        sc->fields = Json::object({{"size", 1.0 + (i % 3) * 0.25}});
+    }
+    GameObject* logger = scene.Create("Logger");
+    static_cast<ScriptComponent*>(logger->AddComponent("Script"))->scriptType = "BenchLogEveryFrame";
+    SaveScene(scene, "EditorScripts");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -510,6 +735,11 @@ int wmain(int argc, wchar_t** argv) {
     ScenePhysics();
     SceneTwoD(a);
     SceneUI();
+    SceneBigWorld(a);
+    SceneTextures(a);
+    SceneAnim(a);
+    ScenePhysics2D(a);
+    SceneEditorScripts();
 
     // Project settings: sorting layers for the 2D scene, every scene in the build.
     std::string text;
@@ -519,7 +749,8 @@ int wmain(int argc, wchar_t** argv) {
     ps.sortingLayers = {"Background", "Characters", "FX"};
     ps.startScene = "Assets/Scenes/Meshes5k.scene";
     ps.buildScenes.clear();
-    for (const char* s : {"Meshes5k", "Scripts2k", "Skinned50", "Physics500", "TwoD", "UIHeavy"})
+    for (const char* s : {"Meshes5k", "Scripts2k", "Skinned50", "Physics500", "TwoD", "UIHeavy", "BigWorld", "Textures100", "Anim200",
+                          "Physics2D500"})
         ps.buildScenes.push_back({std::string("Assets/Scenes/") + s + ".scene", true});
     WriteTextFile(g_root / "ProjectSettings" / "ProjectSettings.json", ps.ToJson().dump(2) + "\n");
     AssetDatabase::Get().Refresh();

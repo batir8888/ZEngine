@@ -3035,4 +3035,14 @@ void Renderer::RunPostProcess(const PostSettings& post, RenderTarget& rt, const 
          aoReady ? aoA_.srv.Get() : nullptr, dofReady ? dofA_.srv.Get() : nullptr);
 }
 
+double Renderer::GpuMemoryMB() const {
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> a;
+    ComPtr<IDXGIAdapter3> a3;
+    if (!device_ || FAILED(device_.As(&dxgiDevice)) || FAILED(dxgiDevice->GetAdapter(&a)) || FAILED(a.As(&a3))) return 0;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return 0;
+    return (double)info.CurrentUsage / (1024.0 * 1024.0);
+}
+
 }  // namespace prism
