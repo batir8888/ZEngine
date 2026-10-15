@@ -43,7 +43,12 @@ void Transform::Describe(IArchive& ar) {
 }
 
 void Transform::MarkDirty() {
-    // Early-out is unsafe (children may be clean while we were dirty), so always propagate.
+    ++version_;
+    if (dirty_) {
+        // A dirty transform's descendants are dirty already: a transform is cleaned (LocalToWorld) only after its
+        // parent, and becoming dirty marks the whole subtree. Their versions moved when they became dirty.
+        return;
+    }
     dirty_ = true;
     for (Transform* c : children_) c->MarkDirty();
 }
@@ -51,7 +56,13 @@ void Transform::MarkDirty() {
 const Mat4& Transform::LocalToWorld() const {
     if (dirty_) {
         Mat4 local = LocalMatrix();
-        world_ = parent_ ? local * parent_->LocalToWorld() : local;
+        if (parent_) {
+            world_ = local * parent_->LocalToWorld();
+            worldRotation_ = (parent_->worldRotation_ * localRotation).Normalized();
+        } else {
+            world_ = local;
+            worldRotation_ = localRotation;
+        }
         dirty_ = false;
     }
     return world_;
@@ -64,11 +75,23 @@ void Transform::SetPosition(const Vec3& p) {
 }
 
 Quat Transform::Rotation() const {
-    return parent_ ? (parent_->Rotation() * localRotation).Normalized() : localRotation;
+    LocalToWorld();
+    return worldRotation_;
 }
 
 void Transform::SetRotation(const Quat& q) {
     localRotation = parent_ ? (parent_->Rotation().Inverse() * q).Normalized() : q;
+    MarkDirty();
+}
+
+void Transform::SetWorldPose(const Vec3& p, const Quat& q) {
+    if (parent_) {
+        localPosition = parent_->LocalToWorld().Inverse().TransformPoint(p);
+        localRotation = (parent_->Rotation().Inverse() * q).Normalized();
+    } else {
+        localPosition = p;
+        localRotation = q;
+    }
     MarkDirty();
 }
 
@@ -115,12 +138,27 @@ void Transform::SetParent(Transform* newParent, bool keepWorld, int index) {
 
 // ----------------------------- GameObject ----------------------------------
 bool GameObject::ActiveInHierarchy() const {
-    for (const GameObject* g = this; g;) {
-        if (!g->active) return false;
-        Transform* p = g->transform ? g->transform->Parent() : nullptr;
-        g = p ? p->gameObject : nullptr;
+    if (!scene) {
+        for (const GameObject* g = this; g;) {
+            if (!g->activeSelf_) return false;
+            Transform* p = g->transform ? g->transform->Parent() : nullptr;
+            g = p ? p->gameObject : nullptr;
+        }
+        return true;
     }
-    return true;
+    uint64_t v = scene->ActiveVersion();
+    if (activeStamp_ != v) {
+        Transform* p = transform ? transform->Parent() : nullptr;
+        activeInHierarchy_ = activeSelf_ && (!p || !p->gameObject || p->gameObject->ActiveInHierarchy());
+        activeStamp_ = v;
+    }
+    return activeInHierarchy_;
+}
+
+void GameObject::SetActive(bool active) {
+    if (activeSelf_ == active) return;
+    activeSelf_ = active;
+    if (scene) ++scene->activeVersion_;
 }
 
 Component* GameObject::AddComponent(const std::string& typeName) {

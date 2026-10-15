@@ -146,7 +146,7 @@ void UISystem::LayoutChildren(Transform& parent, Vec2 pmin, Vec2 psize, const Af
         n.scale = scale;
         n.canvas = canvas;
         n.height = height;
-        if (go->active) {
+        if (go->ActiveSelf()) {
             if (go->ActiveInHierarchy()) drawOrder_.push_back(go->id);
             LayoutChildren(*child, min, size, world, scale, canvas, height);
         }

@@ -746,7 +746,7 @@ void AudioSystem::Update(Scene& scene) {
 
     // Listener follows the first active AudioListener, or the main camera.
     Transform* lt = nullptr;
-    for (AudioListener* l : scene.FindAll<AudioListener>())
+    for (AudioListener* l : scene.View<AudioListener>())
         if (l->enabled && l->gameObject->ActiveInHierarchy()) { lt = l->gameObject->transform; break; }
     if (!lt) {
         for (GameObject* go : scene.Objects())
@@ -769,7 +769,7 @@ void AudioSystem::Update(Scene& scene) {
     if (impl_->zoneReverb) {
         float wet = 0;
         ReverbNode& r = *impl_->zoneReverb;
-        for (AudioReverbZone* z : scene.FindAll<AudioReverbZone>()) {
+        for (AudioReverbZone* z : scene.View<AudioReverbZone>()) {
             if (!z->enabled || !z->gameObject->ActiveInHierarchy()) continue;
             float d = Length(z->gameObject->transform->Position() - lp);
             float k = d <= z->minDistance ? 1.0f : d >= z->maxDistance ? 0.0f : 1.0f - (d - z->minDistance) / std::max(z->maxDistance - z->minDistance, 1e-3f);

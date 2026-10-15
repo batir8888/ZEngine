@@ -243,7 +243,7 @@ void EditorApp::StopAnimationPreview() {
     for (auto& [id, snap] : a.originals) {
         GameObject* go = scene.Find(id);
         if (!go) continue;
-        go->active = snap.active;
+        go->SetActive(snap.active);
         for (auto& [cid, props] : snap.props) {
             Component* c = scene.FindComponent(cid);
             if (!c) continue;
@@ -317,7 +317,7 @@ void EditorApp::UpdateAnimationPreview() {
             GameObject* go = ResolveAnimationPath(rt, b.path);
             if (!go || a.originals.contains(go->id)) continue;
             AnimEdit::Snapshot snap;
-            snap.active = go->active;
+            snap.active = go->ActiveSelf();
             for (auto& c : go->Components()) {
                 Json j = Json::object();
                 JsonWriter w(j);

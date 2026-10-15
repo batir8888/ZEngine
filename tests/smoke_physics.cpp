@@ -456,8 +456,31 @@ static void TestSpawnAndPush() {
     CHECK(v.z > 4.0f);
 }
 
+// Deactivating an object takes its body out of the simulation (no structural change involved), activating it again
+// brings it back; a body at rest does not touch its transform.
+static void TestDeactivate() {
+    Scene s;
+    Ground(s);
+    GameObject* ball = Ball(s, "Ball", {0, 5, 0});
+    PhysicsWorld w;
+    w.Initialize(s);
+    Run(w, s, 10);
+    float y = ball->transform->Position().y;
+    CHECK(y < 5.0f);
+    ball->SetActive(false);
+    Run(w, s, 30);
+    CHECK(Near(ball->transform->Position().y, y, 1e-4f));
+    ball->SetActive(true);
+    Run(w, s, 240);
+    CHECK(ball->transform->Position().y < 0.7f);
+    uint32_t v = ball->transform->Version();
+    Run(w, s, 120);   // asleep on the ground
+    CHECK(ball->transform->Version() == v);
+}
+
 int main() {
     RegisterBuiltinComponents();
+    TestDeactivate();
     TestSpawnAndPush();
     TestEvents();
     TestLayers();

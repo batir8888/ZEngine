@@ -405,7 +405,26 @@ struct Physics2DWorld::Impl {
         b2Body_SetBullet(br.body, rb->continuous);
     }
 
+    // Active Rigidbody2D, Collider2D and Joint2D components (object order), rebuilt when the scene's structure or an
+    // object's active state changes instead of scanning every object on every step.
+    uint64_t listsVersion = ~0ull;
+    std::vector<Rigidbody2D*> activeBodies;
+    std::vector<Collider2D*> activeColliders;
+    std::vector<Joint2D*> activeJoints;
+
+    void RefreshLists() {
+        if (listsVersion == scene->ActiveVersion()) return;
+        listsVersion = scene->ActiveVersion();
+        activeBodies.clear();
+        activeColliders.clear();
+        activeJoints.clear();
+        for (Rigidbody2D* rb : scene->View<Rigidbody2D>()) if (rb->gameObject->ActiveInHierarchy()) activeBodies.push_back(rb);
+        for (Collider2D* c : scene->View<Collider2D>()) if (c->gameObject->ActiveInHierarchy()) activeColliders.push_back(c);
+        for (Joint2D* j : scene->View<Joint2D>()) if (j->gameObject->ActiveInHierarchy()) activeJoints.push_back(j);
+    }
+
     void Sync(float dt) {
+        RefreshLists();
         for (auto& [id, b] : bodies) b.seen = false;
         for (auto& [id, s] : shapes) s.seen = false;
         // Bodies: every simulated Rigidbody2D, and a static body for colliders outside any Rigidbody2D.
@@ -436,15 +455,10 @@ struct Physics2DWorld::Impl {
             ApplyBodySettings(it->second, rb);
             return it->second;
         };
-        for (Rigidbody2D* rb : scene->FindAll<Rigidbody2D>())
-            if (rb->enabled && rb->simulated && rb->gameObject->ActiveInHierarchy()) ensureBody(*rb->gameObject, rb);
-        std::vector<Collider2D*> colliders;
-        for (GameObject* go : scene->Objects()) {
-            if (!go->ActiveInHierarchy()) continue;
-            for (auto& comp : go->Components())
-                if (auto* c = dynamic_cast<Collider2D*>(comp.get()); c && c->enabled) colliders.push_back(c);
-        }
-        for (Collider2D* c : colliders) {
+        for (Rigidbody2D* rb : activeBodies)
+            if (rb->enabled && rb->simulated) ensureBody(*rb->gameObject, rb);
+        for (Collider2D* c : activeColliders) {
+            if (!c->enabled) continue;
             ObjectId owner = BodyOwner(*c->gameObject);
             if (!bodies.contains(owner) || !bodies[owner].seen) ensureBody(*scene->Find(owner), nullptr);
             ShapeRec& rec = shapes[c->id];
@@ -499,11 +513,11 @@ struct Physics2DWorld::Impl {
         }
         // Joints.
         std::set<ObjectId> liveJoints;
-        for (GameObject* go : scene->Objects()) {
-            if (!go->ActiveInHierarchy()) continue;
-            for (auto& comp : go->Components()) {
-                auto* j = dynamic_cast<Joint2D*>(comp.get());
-                if (!j || !j->enabled) continue;
+        for (Joint2D* jc : activeJoints) {
+            GameObject* go = jc->gameObject;
+            {
+                Joint2D* j = jc;
+                if (!j->enabled) continue;
                 liveJoints.insert(j->id);
                 if (joints.contains(j->id)) continue;
                 b2BodyId a = BodyOf(BodyOwner(*go));
@@ -698,10 +712,10 @@ void Physics2DWorld::Step(Scene& scene, float dt, std::vector<PhysicsEvent>& eve
         if (!go) continue;
         b2Vec2 p = b2Body_GetPosition(br.body);
         float a = b2Rot_GetAngle(b2Body_GetRotation(br.body));
+        if (p.x == br.writtenPos.x && p.y == br.writtenPos.y && a == br.writtenAngle) continue;   // at rest: nothing moved
         Vec3 cur = go->transform->Position();
-        go->transform->SetPosition({p.x, p.y, cur.z});
         Vec3 e = go->transform->Rotation().ToEuler();
-        go->transform->SetRotation(Quat::Euler({e.x, e.y, a / kDeg2Rad}));
+        go->transform->SetWorldPose({p.x, p.y, cur.z}, Quat::Euler({e.x, e.y, a / kDeg2Rad}));
         br.writtenPos = {p.x, p.y};
         br.writtenAngle = a;
     }

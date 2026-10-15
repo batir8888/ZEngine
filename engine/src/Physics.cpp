@@ -99,6 +99,11 @@ struct PhysicsWorld::Impl {
         // Cached rigidbody parameters to detect inspector / script changes.
         float drag = -1, angularDrag = -1;
         bool useGravity = true;
+        // The object's transform and rigidbody, refreshed by SyncBodies (valid until the next structure change), and
+        // the transform version at the last sync: bodies whose transform did not move are skipped.
+        Transform* transform = nullptr;
+        Rigidbody* rigidbody = nullptr;
+        uint32_t seenVersion = ~0u;
         std::vector<b3ShapeId> shapes;
         std::vector<b3MeshData*> meshes;   // referenced by static mesh shapes; freed with the body
     };
@@ -671,6 +676,13 @@ struct PhysicsWorld::Impl {
                 if (auto* j = dynamic_cast<Joint*>(c.get()))
                     if (j->enabled && !joints.contains(j->id)) CreateJoint(*go, *j);
         }
+
+        for (auto& [goId, info] : bodies) {
+            GameObject* go = scene.Find(goId);
+            info.transform = go ? go->transform : nullptr;
+            info.rigidbody = go && info.dynamic ? go->GetComponent<Rigidbody>() : nullptr;
+            info.seenVersion = ~0u;
+        }
     }
 
     void ApplyFilters() {
@@ -738,19 +750,25 @@ void PhysicsWorld::Step(Scene& scene, float dt, std::vector<PhysicsEvent>& event
     if (!impl_) return;
     Impl& I = *impl_;
 
-    if (I.structureVersion != scene.StructureVersion()) {
+    // Bodies follow structure changes and (de)activation (a deactivated object's body leaves the simulation).
+    if (I.structureVersion != scene.ActiveVersion()) {
         I.SyncBodies(scene);
-        I.structureVersion = scene.StructureVersion();
+        I.structureVersion = scene.ActiveVersion();
     }
     FlushPending();
     b3World_SetGravity(I.world, ToB(gravity));
 
     // Scene -> simulation.
     for (auto& [goId, info] : I.bodies) {
-        GameObject* go = scene.Find(goId);
-        if (!go) continue;
-        Vec3 p = go->transform->Position();
-        Quat r = go->transform->Rotation();
+        Transform* tf = info.transform;
+        if (!tf) continue;
+        // Static and dynamic bodies whose transform did not change since the last step need no update.
+        bool unchanged = tf->Version() == info.seenVersion;
+        if (unchanged && !info.kinematic && !info.dynamic) continue;
+        Vec3 p;
+        Quat r;
+        if (!unchanged || info.kinematic) { p = tf->Position(); r = tf->Rotation(); }
+        else { p = info.lastPos; r = info.lastRot; }
         if (info.kinematic) {
             b3WorldTransform target{ToB(p), ToB(r)};
             b3Body_SetTargetTransform(info.id, target, std::max(dt, 1e-4f), true);
@@ -767,7 +785,7 @@ void PhysicsWorld::Step(Scene& scene, float dt, std::vector<PhysicsEvent>& event
             }
         }
         if (info.dynamic) {
-            if (auto* rb = go->GetComponent<Rigidbody>()) {
+            if (Rigidbody* rb = info.rigidbody) {
                 if (rb->useGravity != info.useGravity) { b3Body_SetGravityScale(info.id, rb->useGravity ? 1.0f : 0.0f); info.useGravity = rb->useGravity; }
                 if (rb->drag != info.drag || rb->angularDrag != info.angularDrag) {
                     b3Body_SetLinearDamping(info.id, rb->drag);
@@ -791,22 +809,25 @@ void PhysicsWorld::Step(Scene& scene, float dt, std::vector<PhysicsEvent>& event
 
     b3World_Step(I.world, dt, 4);
 
-    // Simulation -> scene.
+    // Simulation -> scene (bodies at rest are not written back: their transforms keep their version).
     for (auto& [goId, info] : I.bodies) {
-        if (!info.dynamic) continue;
-        GameObject* go = scene.Find(goId);
-        if (!go) continue;
-        Vec3 p = FromB(b3Body_GetPosition(info.id));
-        Quat q = FromB(b3Body_GetRotation(info.id));
-        go->transform->SetPosition(p);
-        go->transform->SetRotation(q);
-        info.lastPos = go->transform->Position();
-        info.lastRot = go->transform->Rotation();
-    }
-    for (auto& [goId, info] : I.bodies)
-        if (!info.dynamic) {
-            if (GameObject* go = scene.Find(goId)) { info.lastPos = go->transform->Position(); info.lastRot = go->transform->Rotation(); }
+        Transform* tf = info.transform;
+        if (!tf) continue;
+        if (info.dynamic) {
+            Vec3 p = FromB(b3Body_GetPosition(info.id));
+            Quat q = FromB(b3Body_GetRotation(info.id));
+            if (tf->Version() != info.seenVersion || Length(p - info.lastPos) > 1e-6f ||
+                std::fabs(q.x * info.lastRot.x + q.y * info.lastRot.y + q.z * info.lastRot.z + q.w * info.lastRot.w) < 0.9999999f) {
+                tf->SetWorldPose(p, q);
+                info.lastPos = tf->Position();
+                info.lastRot = tf->Rotation();
+            }
+        } else if (tf->Version() != info.seenVersion) {
+            info.lastPos = tf->Position();
+            info.lastRot = tf->Rotation();
         }
+        info.seenVersion = tf->Version();
+    }
 
     // ---- events ------------------------------------------------------------------------------
     std::vector<Impl::ContactRecord> recs;

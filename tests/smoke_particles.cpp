@@ -84,6 +84,7 @@ int main() {
         zone->mode = 1;
         zone->radius = 4.0f;
         wz->transform->localPosition = {10, 0, 0};
+        wz->transform->MarkDirty();   // local values written directly need MarkDirty (world pose is cached)
         CHECK(Length(WindZone::WindAt(zones, {0, 0, 0}, 0)) < 1e-4f);
         Vec3 inside = WindZone::WindAt(zones, {12, 0, 0}, 0);
         CHECK(inside.x > 0.5f);

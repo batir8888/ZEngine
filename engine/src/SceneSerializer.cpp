@@ -23,7 +23,7 @@ void SceneSerializer::WriteObject(const GameObject& go, ObjectId parentId, Json&
     }
     o["id"] = docId;
     o["name"] = go.name;
-    o["active"] = go.active;
+    o["active"] = go.ActiveSelf();
     if (go.tag != "Untagged") o["tag"] = go.tag;
     if (go.layer != 0) o["layer"] = go.layer;
     if (go.staticFlags != 0) o["static"] = go.staticFlags;
@@ -138,7 +138,7 @@ std::vector<GameObject*> SceneSerializer::Build(Scene& scene, const Json& doc, T
         if (!o.is_object()) continue;
         ObjectId fileId = o.value("id", 0u);
         GameObject* go = scene.CreateWithId(o.value("name", std::string("GameObject")), preserveIds ? fileId : kNullId);
-        go->active = o.value("active", true);
+        go->SetActive(o.value("active", true));
         go->tag = o.value("tag", std::string("Untagged"));
         go->layer = o.value("layer", 0);
         go->staticFlags = o.value("static", 0);

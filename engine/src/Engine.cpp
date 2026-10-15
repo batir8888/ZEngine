@@ -715,7 +715,7 @@ void Engine::Tick(float realDt) {
     {
         PRISM_PROFILE("Particles");
         auto wind = WindZone::Collect(scene_);
-        for (ParticleSystem* ps : scene_.FindAll<ParticleSystem>())
+        for (ParticleSystem* ps : scene_.View<ParticleSystem>())
             if (ps->enabled && ps->gameObject->ActiveInHierarchy()) ps->Simulate(dt, physics_.gravity, &wind);
     }
     if (scripts_.Ready()) {

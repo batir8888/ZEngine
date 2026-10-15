@@ -559,12 +559,28 @@ void SkinnedMeshRenderer::Describe(IArchive& ar) {
     b.hidden = true;
     ar.Raw(b, bones);
     if (ar.Reading() && !bones.is_array()) bones = Json::array();
+    if (ar.Reading()) boneVersion_ = ~0ull;
 }
 
 void SkinnedMeshRenderer::RemapObjectRefs(const std::function<ObjectId(ObjectId)>& map) {
+    boneVersion_ = ~0ull;
     if (!bones.is_array()) return;
     for (Json& b : bones)
         if (b.is_object() && b.contains("$ref") && b["$ref"].is_number_integer()) b["$ref"] = map(b["$ref"].get<ObjectId>());
+}
+
+const std::vector<Transform*>& SkinnedMeshRenderer::BoneTransforms() const {
+    Scene* scene = gameObject ? gameObject->scene : nullptr;
+    size_t count = bones.is_array() ? bones.size() : 0;
+    if (scene && boneVersion_ == scene->StructureVersion() && boneTransforms_.size() == count) return boneTransforms_;
+    boneTransforms_.assign(count, nullptr);
+    for (size_t i = 0; i < count && scene; ++i) {
+        const Json& b = bones[i];
+        ObjectId id = b.is_object() && b.contains("$ref") && b["$ref"].is_number_integer() ? b["$ref"].get<ObjectId>() : 0;
+        if (GameObject* bone = id ? scene->Find(id) : nullptr) boneTransforms_[i] = bone->transform;
+    }
+    boneVersion_ = scene ? scene->StructureVersion() : ~0ull;
+    return boneTransforms_;
 }
 
 void Rigidbody::Describe(IArchive& ar) {

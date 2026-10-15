@@ -1615,7 +1615,7 @@ void EditorApp::RenderViews() {
         vp.particles = sceneFx_.particles;
         if (sceneFx_.post && drawMode_ == (int)DrawMode::Shaded) {
             Camera* mainCam = nullptr;
-            for (Camera* c : scene.FindAll<Camera>())
+            for (Camera* c : scene.View<Camera>())
                 if (c->enabled && c->gameObject->ActiveInHierarchy() && (!mainCam || c->depth < mainCam->depth)) mainCam = c;
             vp.post = ResolvePostSettings(scene, mainCam ? mainCam->gameObject : nullptr, vp.cameraPos);
         }

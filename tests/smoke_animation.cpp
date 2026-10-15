@@ -77,9 +77,9 @@ static void TestClipAndSampling() {
     CHECK(Near(root->transform->localPosition.x, 2.0f));
     CHECK(Near(arm->transform->EulerAngles().y, 45.0f, 0.05f));
     CHECK(Near(light->intensity, 2.0f));
-    CHECK(arm->active);
+    CHECK(arm->ActiveSelf());
     AnimationSystem::Sample(*root->transform, clip, 1.8f);
-    CHECK(!arm->active);
+    CHECK(!arm->ActiveSelf());
 
     // Round trip through JSON.
     auto back = AnimationClip::FromJson(clip.ToJson(), "Move");

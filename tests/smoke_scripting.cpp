@@ -1378,7 +1378,7 @@ public class TimelineProbe : MonoBehaviour
         GameObject* puppet = s.Create("Puppet2");
         puppet->AddComponent("Animator");
         GameObject* flag = s.Create("Flag");
-        flag->active = false;
+        flag->SetActive(false);
         GameObject* dirGo = s.Create("Director");
         auto* dir = static_cast<PlayableDirector*>(dirGo->AddComponent("PlayableDirector"));
         dir->timeline = AssetDatabase::Get().RefFromPath("Assets/Anim/Intro.timeline");
@@ -1392,13 +1392,13 @@ public class TimelineProbe : MonoBehaviour
         // Edit-mode preview at t = 0.75: half way through the move, flag shown.
         engine.Scripts().Call(Json::object({{"cmd", "timelinePreview"}, {"director", dir->id}, {"time", 0.75}}));
         CHECK(std::fabs(puppet->transform->localPosition.x - 7.5f) < 0.01f);
-        CHECK(flag->active);
+        CHECK(flag->ActiveSelf());
         CHECK(std::fabs(puppet->transform->localScale.x - 3.0f) < 0.01f);
         engine.Scripts().Call(Json::object({{"cmd", "timelinePreviewStop"}}));
         puppet->transform->localPosition = {0, 0, 0};
         puppet->transform->localScale = {1, 1, 1};
         puppet->transform->MarkDirty();
-        flag->active = true;   // the activation track hides it until its clip starts
+        flag->SetActive(true);   // the activation track hides it until its clip starts
 
         CHECK(engine.EnterPlay());
         for (int i = 0; i < 75; ++i) engine.Tick(1.0f / 30.0f);
