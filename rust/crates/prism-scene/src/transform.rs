@@ -67,6 +67,17 @@ impl Transform {
         self.local_rotation.to_euler()
     }
 
+    /// The serialized properties as JSON (writing does not need `&mut`).
+    pub fn props_json(&self) -> serde_json::Map<String, prism_core::Json> {
+        let mut props = serde_json::Map::new();
+        let mut ar = crate::JsonWriter::new(&mut props);
+        let (mut pos, mut rot, mut scale) = (self.local_position, self.local_rotation, self.local_scale);
+        ar.vector(&p("position"), &mut pos);
+        ar.rotation(&p("rotation"), &mut rot);
+        ar.vector(&p("scale"), &mut scale);
+        props
+    }
+
     /// Serialized properties (the caller marks the transform dirty after reading).
     pub fn describe(&mut self, ar: &mut dyn Archive) {
         ar.vector(&p("position"), &mut self.local_position);
