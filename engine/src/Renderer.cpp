@@ -1295,8 +1295,25 @@ void Renderer::CreateBackbufferViews() {
     bbRtv_.Reset();
     bbTexture_.Reset();
     bbTarget_ = RenderTarget{};
-    if (swapchain_ && SUCCEEDED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&bbTexture_)))) {
-        device_->CreateRenderTargetView(bbTexture_.Get(), nullptr, &bbRtv_);
+    bool haveTexture = false;
+    if (swapchain_) {
+        haveTexture = SUCCEEDED(swapchain_->GetBuffer(0, IID_PPV_ARGS(&bbTexture_)));
+    } else if (offscreenBackbuffer_ && bbWidth_ > 0 && bbHeight_ > 0) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)bbWidth_;
+        td.Height = (UINT)bbHeight_;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;   // UNORM and sRGB views, like the swap chain's buffer
+        td.SampleDesc.Count = 1;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        haveTexture = SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &bbTexture_));
+    }
+    if (haveTexture) {
+        D3D11_RENDER_TARGET_VIEW_DESC uv{};
+        uv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        uv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        device_->CreateRenderTargetView(bbTexture_.Get(), offscreenBackbuffer_ ? &uv : nullptr, &bbRtv_);
 
         // sRGB view of the same buffer for linear-space scene rendering.
         D3D11_RENDER_TARGET_VIEW_DESC rv{};
@@ -1342,7 +1359,22 @@ bool Renderer::ReadbackBackbuffer(std::vector<uint8_t>& out, int& w, int& h) {
     return true;
 }
 
+void Renderer::UseOffscreenBackbuffer(int width, int height) {
+    if (swapchain_ || !device_) return;
+    offscreenBackbuffer_ = true;
+    bbWidth_ = std::max(width, 1);
+    bbHeight_ = std::max(height, 1);
+    CreateBackbufferViews();
+}
+
 void Renderer::ResizeBackbuffer(int w, int h) {
+    if (offscreenBackbuffer_ && w > 0 && h > 0 && (w != bbWidth_ || h != bbHeight_)) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        bbWidth_ = w;
+        bbHeight_ = h;
+        CreateBackbufferViews();
+        return;
+    }
     if (!swapchain_ || w <= 0 || h <= 0) return;
     if (w == bbWidth_ && h == bbHeight_) return;
     context_->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1367,7 +1399,27 @@ void Renderer::BeginBackbuffer(const float rgba[4]) {
 }
 
 void Renderer::Present(bool vsync) {
-    if (swapchain_) swapchain_->Present(vsync ? 1 : 0, !vsync && allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    if (swapchain_) {
+        swapchain_->Present(vsync ? 1 : 0, !vsync && allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        return;
+    }
+    if (!device_) return;
+    // No swap chain: mark the end of this frame and wait until the GPU finished the previous one.
+    for (auto& q : frameQueries_)
+        if (!q) {
+            D3D11_QUERY_DESC d{D3D11_QUERY_EVENT, 0};
+            device_->CreateQuery(&d, &q);
+        }
+    ID3D11Query* now = frameQueries_[frameQuery_].Get();
+    ID3D11Query* prev = frameQueries_[frameQuery_ ^ 1].Get();
+    if (now) context_->End(now);
+    context_->Flush();
+    if (prev && prevFrameIssued_) {
+        BOOL done = FALSE;
+        while (context_->GetData(prev, &done, sizeof(done), 0) == S_FALSE) YieldProcessor();
+    }
+    prevFrameIssued_ = now != nullptr;
+    frameQuery_ ^= 1;
 }
 
 // ------------------------------- targets -----------------------------------

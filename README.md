@@ -43,7 +43,8 @@
   `Assembly-CSharp.dll`; Roslyn в игру не попадает).
 * **Тесты проекта**: атрибуты `[Test]`/`[TestCase]`/`[PrismTest]`, async‑тесты, LogAssert, замеры производительности,
   окно Test Runner (Edit/Play Mode), запуск из командной строки с отчётом NUnit XML.
-* **Автоматизация**: `--build`, `--create-project`, `--run-tests`, `--test-script` (скриптовый UI‑драйвер), `--headless` плеер.
+* **Автоматизация**: `--build`, `--create-project`, `--run-tests`, `--test-script` (скриптовый UI‑драйвер), `--headless` (плеер и
+  редактор: окно не показывается, рендер во внеэкранный буфер).
 
 ## Требования
 
@@ -91,7 +92,7 @@ python tools\bench\compare.py build\bench\before build\bench\after
 ```
 
 Набор генерирует проект со стресс-сценами (`prism_bench_gen`), собирает плеер и меряет кадры плеера и редактора
-(`--bench out.json [--warmup N] [--frames N]`: перцентили, треки профайлера CPU/GPU, draw calls, аллокации C#,
+в headless-режиме, без окна и swap chain (`--headless --bench out.json [--warmup N] [--frames N]`: перцентили, треки профайлера CPU/GPU, draw calls, аллокации C#,
 время старта и загрузки сцены), а также микробенчмарки подсистем (`prism_bench_micro`). GPU-треки — время между
 таймстемпами прохода, в CPU-bound кадре они включают простой GPU.
 

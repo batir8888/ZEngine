@@ -100,6 +100,7 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
         else if (a == L"--bench") benchOut_ = next();
         else if (a == L"--warmup") benchWarmup_ = std::stoi(next());
         else if (a == L"--paced") benchPaced_ = true;
+        else if (a == L"--headless") headless_ = true;
         else if (a == L"--scene") benchScene_ = Narrow(next());
         else if (a == L"--execute-method" || a == L"-executeMethod") executeMethod_ = Narrow(next());
         else if (a == L"--select") autoSelect_ = Narrow(next());
@@ -197,7 +198,9 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
 }
 
 bool EditorApp::InitGraphics() {
-    if (!window_.Create("Prism Editor", 1600, 900)) return false;
+    // --headless: the window exists for messages and layout but is never shown, and there is no swap chain (the
+    // renderer draws into an offscreen buffer): benchmarks and automation without a visible UI.
+    if (!window_.Create("Prism Editor", 1600, 900, !headless_)) return false;
     window_.SetMessageHook([this](void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
         if (FrameMessage(hwnd, msg, wp, lp, result)) return true;
         return gui::ProcessMessage(hwnd, msg, wp, lp, result);
@@ -205,6 +208,11 @@ bool EditorApp::InitGraphics() {
     // Drop the system caption (the title bar is drawn by the editor).
     SetWindowPos(window_.Handle(), nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     window_.ConsumeResize();
+    if (headless_) {
+        if (!renderer_.Init(nullptr, window_.Width(), window_.Height())) return false;
+        renderer_.UseOffscreenBackbuffer(window_.Width(), window_.Height());
+        return true;
+    }
     if (!renderer_.Init(window_.Handle(), window_.Width(), window_.Height())) return false;
     return true;
 }
@@ -589,7 +597,7 @@ void EditorApp::MainLoop() {
             // idle (no input for a moment, nothing animating or running) it drops to kIdleFps and wakes up on the
             // next input message.
             HWND fg = GetForegroundWindow();
-            bool focused = fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle());
+            bool focused = headless_ || (fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle()));   // headless: as if in front
             bool editing = hasProject_ && engine.State() == PlayState::Edit && !automation_;
             if (!focused && editing) frameLimiter_.Wait(kBackgroundFps);
             else if (editing && IsIdle()) IdleWait();
@@ -652,8 +660,9 @@ void EditorApp::BenchFrame() {
     result["window"] = Json::array({window_.Width(), window_.Height()});
     if (benchPaced_) {   // an unfocused editor throttles itself: say which case was measured
         HWND fg = GetForegroundWindow();
-        result["focused"] = fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle());
+        result["focused"] = headless_ || (fg && (fg == window_.Handle() || GetAncestor(fg, GA_ROOTOWNER) == window_.Handle()));
     }
+    result["headless"] = headless_;
     fs::path out = fs::absolute(benchOut_);
     std::error_code ec;
     fs::create_directories(out.parent_path(), ec);

@@ -88,6 +88,10 @@ public:
 
     // Render target wrapping the swapchain back buffer (linear rendering, hardware sRGB encode).
     RenderTarget& Backbuffer();
+    // Without a window (headless runs): an offscreen texture stands in for the swap chain's buffer (BeginBackbuffer,
+    // Backbuffer, ReadbackBackbuffer, ResizeBackbuffer work as usual), and Present waits for the GPU to finish the
+    // previous frame instead of presenting, so the CPU stays at most one frame ahead as with a swap chain.
+    void UseOffscreenBackbuffer(int width, int height);
     // Copies the current back buffer contents (call before Present).
     bool ReadbackBackbuffer(std::vector<uint8_t>& rgba, int& width, int& height);
 
@@ -258,6 +262,10 @@ private:
     ComPtr<ID3D11RenderTargetView> bbRtv_;
     ComPtr<ID3D11Texture2D> bbTexture_;
     RenderTarget bbTarget_;
+    bool offscreenBackbuffer_ = false;
+    ComPtr<ID3D11Query> frameQueries_[2];   // offscreen pacing: end-of-frame events
+    int frameQuery_ = 0;
+    bool prevFrameIssued_ = false;
     int bbWidth_ = 0, bbHeight_ = 0;
 
     ComPtr<ID3D11VertexShader> vsMesh_, vsSky_, vsLine_, vsShadow_;
