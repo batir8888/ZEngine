@@ -1,0 +1,195 @@
+//! Win32 virtual-key codes — the engine's key numbering on every platform (scripts use the same values).
+
+use winit::keyboard::KeyCode;
+
+pub const VK_BACK: u8 = 0x08;
+pub const VK_TAB: u8 = 0x09;
+pub const VK_RETURN: u8 = 0x0D;
+pub const VK_SHIFT: u8 = 0x10;
+pub const VK_CONTROL: u8 = 0x11;
+pub const VK_MENU: u8 = 0x12;
+pub const VK_PAUSE: u8 = 0x13;
+pub const VK_CAPITAL: u8 = 0x14;
+pub const VK_ESCAPE: u8 = 0x1B;
+pub const VK_SPACE: u8 = 0x20;
+pub const VK_PRIOR: u8 = 0x21;
+pub const VK_NEXT: u8 = 0x22;
+pub const VK_END: u8 = 0x23;
+pub const VK_HOME: u8 = 0x24;
+pub const VK_LEFT: u8 = 0x25;
+pub const VK_UP: u8 = 0x26;
+pub const VK_RIGHT: u8 = 0x27;
+pub const VK_DOWN: u8 = 0x28;
+pub const VK_SNAPSHOT: u8 = 0x2C;
+pub const VK_INSERT: u8 = 0x2D;
+pub const VK_DELETE: u8 = 0x2E;
+pub const VK_LWIN: u8 = 0x5B;
+pub const VK_RWIN: u8 = 0x5C;
+pub const VK_APPS: u8 = 0x5D;
+pub const VK_NUMPAD0: u8 = 0x60;
+pub const VK_MULTIPLY: u8 = 0x6A;
+pub const VK_ADD: u8 = 0x6B;
+pub const VK_SUBTRACT: u8 = 0x6D;
+pub const VK_DECIMAL: u8 = 0x6E;
+pub const VK_DIVIDE: u8 = 0x6F;
+pub const VK_F1: u8 = 0x70;
+pub const VK_NUMLOCK: u8 = 0x90;
+pub const VK_SCROLL: u8 = 0x91;
+pub const VK_LSHIFT: u8 = 0xA0;
+pub const VK_RSHIFT: u8 = 0xA1;
+pub const VK_LCONTROL: u8 = 0xA2;
+pub const VK_RCONTROL: u8 = 0xA3;
+pub const VK_LMENU: u8 = 0xA4;
+pub const VK_RMENU: u8 = 0xA5;
+pub const VK_OEM_1: u8 = 0xBA;
+pub const VK_OEM_PLUS: u8 = 0xBB;
+pub const VK_OEM_COMMA: u8 = 0xBC;
+pub const VK_OEM_MINUS: u8 = 0xBD;
+pub const VK_OEM_PERIOD: u8 = 0xBE;
+pub const VK_OEM_2: u8 = 0xBF;
+pub const VK_OEM_3: u8 = 0xC0;
+pub const VK_OEM_4: u8 = 0xDB;
+pub const VK_OEM_5: u8 = 0xDC;
+pub const VK_OEM_6: u8 = 0xDD;
+pub const VK_OEM_7: u8 = 0xDE;
+pub const VK_OEM_102: u8 = 0xE2;
+
+/// The virtual-key code of a physical key (US layout positions), or `None` for keys the engine has no code for.
+///
+/// Returns the side-specific code; Win32 also reports the generic VK_SHIFT / VK_CONTROL / VK_MENU, so
+/// [`generic_modifier`] gives the second code to report for modifiers.
+pub fn vk_from_keycode(k: KeyCode) -> Option<u8> {
+    use KeyCode::*;
+    let letter = |i: u8| Some(b'A' + i);
+    let digit = |i: u8| Some(b'0' + i);
+    Some(match k {
+        KeyA => return letter(0),
+        KeyB => return letter(1),
+        KeyC => return letter(2),
+        KeyD => return letter(3),
+        KeyE => return letter(4),
+        KeyF => return letter(5),
+        KeyG => return letter(6),
+        KeyH => return letter(7),
+        KeyI => return letter(8),
+        KeyJ => return letter(9),
+        KeyK => return letter(10),
+        KeyL => return letter(11),
+        KeyM => return letter(12),
+        KeyN => return letter(13),
+        KeyO => return letter(14),
+        KeyP => return letter(15),
+        KeyQ => return letter(16),
+        KeyR => return letter(17),
+        KeyS => return letter(18),
+        KeyT => return letter(19),
+        KeyU => return letter(20),
+        KeyV => return letter(21),
+        KeyW => return letter(22),
+        KeyX => return letter(23),
+        KeyY => return letter(24),
+        KeyZ => return letter(25),
+        Digit0 => return digit(0),
+        Digit1 => return digit(1),
+        Digit2 => return digit(2),
+        Digit3 => return digit(3),
+        Digit4 => return digit(4),
+        Digit5 => return digit(5),
+        Digit6 => return digit(6),
+        Digit7 => return digit(7),
+        Digit8 => return digit(8),
+        Digit9 => return digit(9),
+        Numpad0 => VK_NUMPAD0,
+        Numpad1 => VK_NUMPAD0 + 1,
+        Numpad2 => VK_NUMPAD0 + 2,
+        Numpad3 => VK_NUMPAD0 + 3,
+        Numpad4 => VK_NUMPAD0 + 4,
+        Numpad5 => VK_NUMPAD0 + 5,
+        Numpad6 => VK_NUMPAD0 + 6,
+        Numpad7 => VK_NUMPAD0 + 7,
+        Numpad8 => VK_NUMPAD0 + 8,
+        Numpad9 => VK_NUMPAD0 + 9,
+        NumpadMultiply => VK_MULTIPLY,
+        NumpadAdd => VK_ADD,
+        NumpadSubtract => VK_SUBTRACT,
+        NumpadDecimal => VK_DECIMAL,
+        NumpadDivide => VK_DIVIDE,
+        NumpadEnter => VK_RETURN,
+        F1 => VK_F1,
+        F2 => VK_F1 + 1,
+        F3 => VK_F1 + 2,
+        F4 => VK_F1 + 3,
+        F5 => VK_F1 + 4,
+        F6 => VK_F1 + 5,
+        F7 => VK_F1 + 6,
+        F8 => VK_F1 + 7,
+        F9 => VK_F1 + 8,
+        F10 => VK_F1 + 9,
+        F11 => VK_F1 + 10,
+        F12 => VK_F1 + 11,
+        F13 => VK_F1 + 12,
+        F14 => VK_F1 + 13,
+        F15 => VK_F1 + 14,
+        F16 => VK_F1 + 15,
+        F17 => VK_F1 + 16,
+        F18 => VK_F1 + 17,
+        F19 => VK_F1 + 18,
+        F20 => VK_F1 + 19,
+        F21 => VK_F1 + 20,
+        F22 => VK_F1 + 21,
+        F23 => VK_F1 + 22,
+        F24 => VK_F1 + 23,
+        Backspace => VK_BACK,
+        Tab => VK_TAB,
+        Enter => VK_RETURN,
+        Pause => VK_PAUSE,
+        CapsLock => VK_CAPITAL,
+        Escape => VK_ESCAPE,
+        Space => VK_SPACE,
+        PageUp => VK_PRIOR,
+        PageDown => VK_NEXT,
+        End => VK_END,
+        Home => VK_HOME,
+        ArrowLeft => VK_LEFT,
+        ArrowUp => VK_UP,
+        ArrowRight => VK_RIGHT,
+        ArrowDown => VK_DOWN,
+        PrintScreen => VK_SNAPSHOT,
+        Insert => VK_INSERT,
+        Delete => VK_DELETE,
+        SuperLeft => VK_LWIN,
+        SuperRight => VK_RWIN,
+        ContextMenu => VK_APPS,
+        NumLock => VK_NUMLOCK,
+        ScrollLock => VK_SCROLL,
+        ShiftLeft => VK_LSHIFT,
+        ShiftRight => VK_RSHIFT,
+        ControlLeft => VK_LCONTROL,
+        ControlRight => VK_RCONTROL,
+        AltLeft => VK_LMENU,
+        AltRight => VK_RMENU,
+        Semicolon => VK_OEM_1,
+        Equal => VK_OEM_PLUS,
+        Comma => VK_OEM_COMMA,
+        Minus => VK_OEM_MINUS,
+        Period => VK_OEM_PERIOD,
+        Slash => VK_OEM_2,
+        Backquote => VK_OEM_3,
+        BracketLeft => VK_OEM_4,
+        Backslash => VK_OEM_5,
+        BracketRight => VK_OEM_6,
+        Quote => VK_OEM_7,
+        IntlBackslash => VK_OEM_102,
+        _ => return None,
+    })
+}
+
+/// VK_SHIFT / VK_CONTROL / VK_MENU for a side-specific modifier code.
+pub fn generic_modifier(vk: u8) -> Option<u8> {
+    match vk {
+        VK_LSHIFT | VK_RSHIFT => Some(VK_SHIFT),
+        VK_LCONTROL | VK_RCONTROL => Some(VK_CONTROL),
+        VK_LMENU | VK_RMENU => Some(VK_MENU),
+        _ => None,
+    }
+}

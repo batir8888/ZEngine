@@ -1,0 +1,316 @@
+//! Post-processing: camera-level effects ([`PostProcess`]), volumes ([`Volume`]) and their blending.
+
+use prism_core::ObjectId;
+use prism_math::{Color, Vec3, clamp};
+
+use crate::{Archive, Component, Scene, p, p_range};
+
+/// Image effects applied to a camera's output (HDR rendering, bloom, tone mapping, colour grading).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PostSettings {
+    pub enabled: bool,
+    pub exposure: f32,
+    /// 0 none, 1 ACES, 2 Reinhard.
+    pub tonemap: i32,
+    pub bloom: bool,
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+    /// 0..1
+    pub vignette: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    // Color grading.
+    pub color_filter: Color,
+    /// Degrees.
+    pub hue_shift: f32,
+    /// -1 (cool) .. 1 (warm)
+    pub temperature: f32,
+    /// -1 (green) .. 1 (magenta)
+    pub tint: f32,
+    // Depth of field: sharp within focus_distance +- focus_range (world units), blurred beyond.
+    pub dof: bool,
+    pub focus_distance: f32,
+    pub focus_range: f32,
+    /// 0..1
+    pub dof_max_blur: f32,
+    // Camera motion blur.
+    pub motion_blur: bool,
+    pub motion_blur_intensity: f32,
+    // Screen-space ambient occlusion.
+    pub ssao: bool,
+    pub ssao_radius: f32,
+    pub ssao_intensity: f32,
+    /// 0..1
+    pub chromatic_aberration: f32,
+    /// 0..1
+    pub grain: f32,
+}
+
+impl Default for PostSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            exposure: 1.0,
+            tonemap: 1,
+            bloom: true,
+            bloom_threshold: 1.0,
+            bloom_intensity: 0.5,
+            vignette: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            color_filter: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            hue_shift: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            dof: false,
+            focus_distance: 10.0,
+            focus_range: 3.0,
+            dof_max_blur: 1.0,
+            motion_blur: false,
+            motion_blur_intensity: 0.5,
+            ssao: false,
+            ssao_radius: 0.6,
+            ssao_intensity: 1.0,
+            chromatic_aberration: 0.0,
+            grain: 0.0,
+        }
+    }
+}
+
+/// One "override" flag of a volume's parameter group (only written when `overrides` is given).
+fn group(ar: &mut dyn Archive, overrides: &mut Option<&mut u32>, name: &'static str, g: u32) {
+    let Some(o) = overrides.as_deref_mut() else { return };
+    let mut on = (*o & g) != 0;
+    ar.bool(&p(name), &mut on);
+    *o = if on { *o | g } else { *o & !g };
+}
+
+impl PostSettings {
+    // Parameter groups (Volume override bits).
+    pub const EXPOSURE: u32 = 1;
+    pub const BLOOM: u32 = 2;
+    pub const GRADING: u32 = 4;
+    pub const VIGNETTE: u32 = 8;
+    pub const DOF: u32 = 16;
+    pub const MOTION: u32 = 32;
+    pub const AO: u32 = 64;
+    pub const LENS: u32 = 128;
+
+    /// Inspector/serialization of the effect parameters; `overrides` (Volume) adds one "override" flag per group.
+    pub fn describe(&mut self, ar: &mut dyn Archive, mut overrides: Option<&mut u32>) {
+        const TONE: &[&str] = &["None", "ACES", "Reinhard"];
+        let o = &mut overrides;
+        group(ar, o, "overrideExposure", Self::EXPOSURE);
+        ar.float(&p_range("exposure", 0.0, 8.0), &mut self.exposure);
+        ar.choice(&p("tonemap"), &mut self.tonemap, TONE);
+        group(ar, o, "overrideBloom", Self::BLOOM);
+        ar.bool(&p("bloom"), &mut self.bloom);
+        ar.float(&p_range("bloomThreshold", 0.0, 8.0), &mut self.bloom_threshold);
+        ar.float(&p_range("bloomIntensity", 0.0, 4.0), &mut self.bloom_intensity);
+        group(ar, o, "overrideColorGrading", Self::GRADING);
+        ar.float(&p_range("saturation", 0.0, 2.0), &mut self.saturation);
+        ar.float(&p_range("contrast", 0.5, 1.5), &mut self.contrast);
+        ar.colour(&p("colorFilter"), &mut self.color_filter);
+        ar.float(&p_range("hueShift", -180.0, 180.0), &mut self.hue_shift);
+        ar.float(&p_range("temperature", -1.0, 1.0), &mut self.temperature);
+        ar.float(&p_range("tint", -1.0, 1.0), &mut self.tint);
+        group(ar, o, "overrideVignette", Self::VIGNETTE);
+        ar.float(&p_range("vignette", 0.0, 1.0), &mut self.vignette);
+        group(ar, o, "overrideDepthOfField", Self::DOF);
+        ar.bool(&p("depthOfField"), &mut self.dof);
+        ar.float(&p("focusDistance"), &mut self.focus_distance);
+        ar.float(&p("focusRange"), &mut self.focus_range);
+        ar.float(&p_range("dofMaxBlur", 0.0, 1.0), &mut self.dof_max_blur);
+        group(ar, o, "overrideMotionBlur", Self::MOTION);
+        ar.bool(&p("motionBlur"), &mut self.motion_blur);
+        ar.float(&p_range("motionBlurIntensity", 0.0, 2.0), &mut self.motion_blur_intensity);
+        group(ar, o, "overrideAmbientOcclusion", Self::AO);
+        ar.bool(&p("ambientOcclusion"), &mut self.ssao);
+        ar.float(&p_range("aoRadius", 0.05, 4.0), &mut self.ssao_radius);
+        ar.float(&p_range("aoIntensity", 0.0, 2.0), &mut self.ssao_intensity);
+        group(ar, o, "overrideLens", Self::LENS);
+        ar.float(&p_range("chromaticAberration", 0.0, 1.0), &mut self.chromatic_aberration);
+        ar.float(&p_range("grain", 0.0, 1.0), &mut self.grain);
+    }
+}
+
+/// Camera-level image effects (volumes blend on top).
+#[derive(Clone, Debug, Default)]
+pub struct PostProcess {
+    pub settings: PostSettings,
+}
+
+impl PostProcess {
+    /// The settings with `enabled` taken from the component's enabled flag (`ComponentEntry::enabled`).
+    pub fn to_settings(&self, enabled: bool) -> PostSettings {
+        let mut s = self.settings.clone();
+        s.enabled = enabled;
+        s
+    }
+}
+
+impl Component for PostProcess {
+    fn type_name(&self) -> &'static str {
+        "PostProcess"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        self.settings.describe(ar, None);
+    }
+}
+
+/// Post-processing volume (FR-GFX-11): global, or a local box (`size`, in local space) that fades in over
+/// `blend_distance`. Volumes are applied in priority order; each overrides the parameter groups that are on.
+#[derive(Clone, Debug)]
+pub struct Volume {
+    pub is_global: bool,
+    pub priority: f32,
+    pub weight: f32,
+    pub blend_distance: f32,
+    pub size: Vec3,
+    /// [`PostSettings`] group bits.
+    pub overrides: u32,
+    pub profile: PostSettings,
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self {
+            is_global: true,
+            priority: 0.0,
+            weight: 1.0,
+            blend_distance: 0.0,
+            size: Vec3::new(10.0, 10.0, 10.0),
+            overrides: 0,
+            profile: PostSettings::default(),
+        }
+    }
+}
+
+impl Component for Volume {
+    fn type_name(&self) -> &'static str {
+        "Volume"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.bool(&p("isGlobal"), &mut self.is_global);
+        ar.float(&p("priority"), &mut self.priority);
+        ar.float(&p_range("weight", 0.0, 1.0), &mut self.weight);
+        ar.float(&p("blendDistance"), &mut self.blend_distance);
+        ar.vector(&p("size"), &mut self.size);
+        self.profile.describe(ar, Some(&mut self.overrides));
+    }
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Effects switched on by a volume fade in with its weight; switched off when it dominates.
+fn effect(on: &mut bool, target: bool, amount: &mut f32, target_amount: f32, t: f32) {
+    if target && !*on {
+        *on = true;
+        *amount = target_amount * t;
+    } else if target {
+        *amount = mix(*amount, target_amount, t);
+    } else if t > 0.5 {
+        *on = false;
+    }
+}
+
+/// Effects for a camera: its PostProcess component, then the volumes around `camera_pos`. `enabled` is false
+/// when no component or volume applies.
+pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos: Vec3) -> PostSettings {
+    let mut s = PostSettings::default();
+    let mut any = false;
+    if let Some(id) = camera.and_then(|c| scene.find_component::<PostProcess>(c))
+        && let Some(e) = scene.component(id)
+        && e.enabled
+        && let Some(pp) = e.data.downcast_ref::<PostProcess>()
+    {
+        s = pp.to_settings(e.enabled);
+        any = true;
+    }
+    let mut volumes: Vec<(ObjectId, &Volume)> = Vec::new();
+    for &go in scene.objects() {
+        if !scene.active_in_hierarchy(go) {
+            continue;
+        }
+        if let Some(id) = scene.find_component::<Volume>(go)
+            && let Some(e) = scene.component(id)
+            && let Some(v) = e.data.downcast_ref::<Volume>()
+            && e.enabled
+            && v.weight > 0.0
+        {
+            volumes.push((go, v));
+        }
+    }
+    volumes.sort_by(|a, b| a.1.priority.partial_cmp(&b.1.priority).unwrap_or(std::cmp::Ordering::Equal));
+    for (go, v) in volumes {
+        let mut t = clamp(v.weight, 0.0, 1.0);
+        if !v.is_global {
+            // Distance from the camera to the volume's box (0 inside).
+            let w = scene.local_to_world(go);
+            let local = w.inverse().transform_point(camera_pos);
+            let h = v.size * 0.5;
+            let c = Vec3::new(clamp(local.x, -h.x, h.x), clamp(local.y, -h.y, h.y), clamp(local.z, -h.z, h.z));
+            let d = (camera_pos - w.transform_point(c)).length();
+            let f = if v.blend_distance > 0.0 {
+                1.0 - clamp(d / v.blend_distance, 0.0, 1.0)
+            } else if d <= 1e-4 {
+                1.0
+            } else {
+                0.0
+            };
+            t *= f;
+        }
+        if t <= 0.0 {
+            continue;
+        }
+        any = true;
+        let pr = &v.profile;
+        let o = v.overrides;
+        if o & PostSettings::EXPOSURE != 0 {
+            s.exposure = mix(s.exposure, pr.exposure, t);
+            if t > 0.5 {
+                s.tonemap = pr.tonemap;
+            }
+        }
+        if o & PostSettings::BLOOM != 0 {
+            effect(&mut s.bloom, pr.bloom, &mut s.bloom_intensity, pr.bloom_intensity, t);
+            s.bloom_threshold = mix(s.bloom_threshold, pr.bloom_threshold, t);
+        }
+        if o & PostSettings::GRADING != 0 {
+            s.saturation = mix(s.saturation, pr.saturation, t);
+            s.contrast = mix(s.contrast, pr.contrast, t);
+            s.color_filter = Color::rgba(
+                mix(s.color_filter.r, pr.color_filter.r, t),
+                mix(s.color_filter.g, pr.color_filter.g, t),
+                mix(s.color_filter.b, pr.color_filter.b, t),
+                1.0,
+            );
+            s.hue_shift = mix(s.hue_shift, pr.hue_shift, t);
+            s.temperature = mix(s.temperature, pr.temperature, t);
+            s.tint = mix(s.tint, pr.tint, t);
+        }
+        if o & PostSettings::VIGNETTE != 0 {
+            s.vignette = mix(s.vignette, pr.vignette, t);
+        }
+        if o & PostSettings::DOF != 0 {
+            effect(&mut s.dof, pr.dof, &mut s.dof_max_blur, pr.dof_max_blur, t);
+            s.focus_distance = mix(s.focus_distance, pr.focus_distance, t);
+            s.focus_range = mix(s.focus_range, pr.focus_range, t);
+        }
+        if o & PostSettings::MOTION != 0 {
+            effect(&mut s.motion_blur, pr.motion_blur, &mut s.motion_blur_intensity, pr.motion_blur_intensity, t);
+        }
+        if o & PostSettings::AO != 0 {
+            effect(&mut s.ssao, pr.ssao, &mut s.ssao_intensity, pr.ssao_intensity, t);
+            s.ssao_radius = mix(s.ssao_radius, pr.ssao_radius, t);
+        }
+        if o & PostSettings::LENS != 0 {
+            s.chromatic_aberration = mix(s.chromatic_aberration, pr.chromatic_aberration, t);
+            s.grain = mix(s.grain, pr.grain, t);
+        }
+    }
+    s.enabled = any;
+    s
+}

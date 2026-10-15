@@ -13,8 +13,19 @@ prism-math = { path = "crates/prism-math" }
 prism-core = { path = "crates/prism-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+prism-platform = { path = "crates/prism-platform" }
+prism-scene = { path = "crates/prism-scene" }
 rand = "0.8"
 tempfile = "3"
+winit = "0.30"
+gilrs = "0.11"
+arboard = { version = "3", default-features = false }
+notify = "8"
+ureq = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif", "hdr"] }
+libloading = "0.8"
+windows-sys = "0.61"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [profile.release]
 debug = "line-tables-only"
