@@ -49,6 +49,8 @@ Json ProjectSettings::ToJson() const {
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
     j["gravity2D"] = Json::array({gravity2D.x, gravity2D.y});
     j["fixedTimestep"] = fixedTimestep;
+    if (shadowCascades != 4) j["shadowCascades"] = shadowCascades;
+    if (shadowDistance != 150.0f) j["shadowDistance"] = shadowDistance;
     Json names = Json::object();
     for (size_t i = 0; i < layerNames.size(); ++i)
         if (!layerNames[i].empty()) names[std::to_string(i)] = layerNames[i];
@@ -150,6 +152,8 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
     if (j.contains("gravity") && j["gravity"].is_array() && j["gravity"].size() >= 3)
         s.gravity = {j["gravity"][0].get<float>(), j["gravity"][1].get<float>(), j["gravity"][2].get<float>()};
     s.fixedTimestep = std::clamp(j.value("fixedTimestep", s.fixedTimestep), 0.001f, 0.1f);
+    s.shadowCascades = std::clamp(j.value("shadowCascades", s.shadowCascades), 1, 4);
+    s.shadowDistance = std::clamp(j.value("shadowDistance", s.shadowDistance), 1.0f, 100000.0f);
     if (j.contains("layers") && j["layers"].is_object()) {
         s.layerNames.fill(std::string());
         for (auto it = j["layers"].begin(); it != j["layers"].end(); ++it) {

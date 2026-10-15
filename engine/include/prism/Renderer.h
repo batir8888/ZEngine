@@ -188,7 +188,8 @@ private:
         return (hidden_ && hidden_->count(go->id) != 0) || ((cullingMask_ >> (go->layer & 31)) & 1) == 0 || lodHidden_.count(go->id) != 0;
     }
     void FlushLines(const ViewParams& view);
-    void RenderShadowMap(const Vec3& lightDir, const Vec3& center, float radius, Mat4& outViewProj);
+    // Directional light cascades for this view: fills the cascade constants (cascadeVP[] etc.) of the frame block.
+    void RenderCascades(const ViewParams& vp, const Vec3& lightDir, const AABB& sceneBounds, void* frameCB);
     // Depth-only pass of the shadow casters into `dsv`; casters outside the sphere (when given) are skipped.
     struct DrawRec;
     // `casters`: the draws to consider (null: every draw of the frame), e.g. those within a point light's range,
@@ -219,6 +220,7 @@ private:
     // Sprite / tilemap / particle vertices (world space, linear colour) and texture batches of the 2D pass.
     struct SpriteVert { float x, y, z, u, v, r, g, b, a; };
     struct SpriteBatch { Texture* tex; bool point; size_t count; };
+    std::vector<SpriteVert> spriteVerts_;   // CPU vertices of the sprite and particle passes (reused)
     // Rectangle tilemaps keep their quads between frames in 16x16-cell chunks (rebuilt when the tilemap, its
     // transform or the tile assets change; chunks with animated tiles every frame); chunks outside the view are
     // skipped.
@@ -269,7 +271,7 @@ private:
     ComPtr<ID3D11SamplerState> samLinear_;
     ComPtr<ID3D11SamplerState> samShadow_;
     ComPtr<ID3D11Texture2D> shadowTex_;
-    ComPtr<ID3D11DepthStencilView> shadowDsv_;
+    ComPtr<ID3D11DepthStencilView> shadowDsv_[4];   // one per cascade slice
     ComPtr<ID3D11ShaderResourceView> shadowSrv_;
     ComPtr<ID3D11Texture2D> localShadowTex_;
     ComPtr<ID3D11DepthStencilView> localShadowDsv_[kLocalShadowSlices];
@@ -332,6 +334,7 @@ private:
     std::vector<LineVertex> stashDepth_, stashOverlay_;
     RendererStats stats_;
     static constexpr int kShadowSize = 2048;
+    static constexpr int kShadowCascades = 4;
 };
 
 }  // namespace prism

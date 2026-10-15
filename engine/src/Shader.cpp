@@ -52,6 +52,11 @@ cbuffer FrameCB : register(b0) {
                             // z texel size per unit distance (normal offset), w faces (1 spot, 6 point)
     float4 shadowParams;    // x: 1 / local shadow map size
     row_major float4x4 localShadowVP[16];   // one view-projection per slice (point lights use six: +X -X +Y -Y +Z -Z)
+    row_major float4x4 cascadeVP[4];        // directional shadow cascades (slices of shadowMap)
+    float4 cascadeSplits;   // view depth where each cascade ends
+    float4 cascadeParams;   // x: cascade count, y: blend band (fraction of a cascade's far distance)
+    float4 cascadeTexel;    // world size of a shadow texel per cascade (normal offset)
+    float4 cameraFwd;       // xyz: camera forward (view depth)
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -64,7 +69,7 @@ cbuffer BoneCB : register(b4) {
 };
 
 Texture2D albedoTex : register(t0);
-Texture2D<float> shadowMap : register(t1);
+Texture2DArray<float> shadowMap : register(t1);   // one slice per directional shadow cascade
 Texture2D normalTex : register(t2);
 Texture2D skyTex : register(t3);
 Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
@@ -104,17 +109,37 @@ float FogFactor(float dist) {
     return 0.0;
 }
 
-float SampleShadow(float3 wpos, float3 N) {
-    float3 p = wpos + N * 0.03;
-    float4 ls = mul(float4(p, 1.0), lightViewProj);
+float SampleCascade(int c, float3 wpos, float3 N) {
+    float3 p = wpos + N * (cascadeTexel[c] * 1.5);
+    float4 ls = mul(float4(p, 1.0), cascadeVP[c]);
     float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ls.z > 1.0) return 1.0;
     float t = params.z;
     float sum = 0;
     [unroll] for (int y = -1; y <= 1; ++y)
         [unroll] for (int x = -1; x <= 1; ++x)
-            sum += shadowMap.SampleCmpLevelZero(samShadow, uv + float2(x, y) * t, ls.z - 0.0008);
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(uv + float2(x, y) * t, c), ls.z - 0.0008);
     return sum / 9.0;
+}
+
+// Directional shadow: the cascade covering the view depth, blended into the next one (or faded out at the shadow
+// distance) over the last part of its range.
+float SampleShadow(float3 wpos, float3 N) {
+    int count = (int)cascadeParams.x;
+    if (count <= 1) return SampleCascade(0, wpos, N);
+    float d = dot(wpos - cameraPos.xyz, cameraFwd.xyz);
+    [loop] for (int c = 0; c < count; ++c) {
+        float far = cascadeSplits[c];
+        if (d >= far) continue;
+        float s = SampleCascade(c, wpos, N);
+        float band = far * cascadeParams.y, start = far - band;
+        if (d > start) {
+            float k = saturate((d - start) / max(band, 1e-4));
+            s = lerp(s, c + 1 < count ? SampleCascade(c + 1, wpos, N) : 1.0, k);
+        }
+        return s;
+    }
+    return 1.0;
 }
 
 // Cube face (+X -X +Y -Y +Z -Z) a direction falls on.

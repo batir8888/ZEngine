@@ -63,6 +63,10 @@ struct ProjectSettings {
     Vec3 gravity{0, -9.81f, 0};
     Vec2 gravity2D{0, -9.81f};
     float fixedTimestep = 0.02f;
+    // Directional light shadows: cascades (1-4; 1 = one map fitted to the whole scene) and the distance from the
+    // camera they cover.
+    int shadowCascades = 4;
+    float shadowDistance = 150.0f;
     std::array<std::string, 32> layerNames = DefaultLayerNames();
     std::array<uint32_t, 32> collisionMatrix = DefaultCollisionMatrix();
 
