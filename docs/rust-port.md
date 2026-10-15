@@ -11,6 +11,9 @@ Decisions:
 - **Rendering on wgpu** (D3D12 / Vulkan / Metal). The D3D11 renderer and the D3D11-on-Vulkan shim
   (`engine/src/gpu`) are not ported. HLSL stays the only shader language: DXC compiles it to SPIR-V,
   naga reads that into wgpu (see "Shaders" below).
+- **Physics on Rapier** (rapier3d / rapier2d, pure Rust) instead of Box3D / Box2D. The API and the
+  scene-side rules (layers, triggers, events, joints, character controllers, queries) are kept;
+  solver details differ, and that is accepted.
 - **C# scripting stays.** .NET is hosted from Rust through hostfxr; `managed/` and the packages are
   kept, `ScriptBridge` / `Interop.h` become a Rust `extern "C"` surface with the same layout.
 - Data formats (scenes, prefabs, `.meta`, project settings) stay byte-compatible, so existing
@@ -34,7 +37,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
 | `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
 | `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger: with the editor) |
-| `prism-physics` | Physics, Physics2D | |
+| `prism-physics` | Physics, Physics2D (Rapier) | done (tilemap colliders: with the tilemap) |
 | `prism-anim` | Animation, Model (glTF) | |
 | `prism-audio` | Audio (miniaudio -> cpal) | |
 | `prism-nav` | Navigation | |
@@ -90,6 +93,13 @@ add Animators), and Font moves to `prism-ui`.
   mip chains are built on the CPU (D3D had GenerateMips). The window is presented by drawing the
   back buffer into the surface. The smoke scene matches the C++ frame within 1.4/255 on average.
 
+- **Physics.** `PhysicsWorld` and `Physics2DWorld` own a Rapier world and take the scene (and, in
+  3D, the asset database for mesh colliders and terrains) per call. Layers are collision groups:
+  membership `1 << layer`, filter `matrix[layer]`; queries filter by their own layer mask. Bodies are
+  rebuilt when their signature (layer, colliders, rigidbody, scale) changes, keeping their velocity.
+  Contact and trigger events are reference-counted per pair as in C++; the relative velocity of an
+  impact uses the velocities from before the step.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -107,5 +117,15 @@ add Animators), and Font moves to `prism-ui`.
   `TEXTURE_COMPRESSION_BC` (otherwise they are not drawn).
 - Not ported yet: the frame debugger (capture of draw events) and per-pass GPU timers, which come
   with the editor; tilemaps are drawn once the tilemap module is ported.
+- Physics behaves like Rapier, not Box3D/Box2D: friction is averaged (Box: geometric mean),
+  restitution takes the maximum, sleeping and contact softness follow Rapier, and the 3D character
+  controller is Rapier's kinematic controller (collide and slide, autostep) with the C++ ground test
+  and flags. Mesh convex hulls are not reduced to 40 vertices.
+- 2D specifics: enter/exit events come from comparing touching collider pairs between steps (one
+  per collider pair, no exit/enter when a collider is rebuilt); two triggers never see each other;
+  one-way platforms keep a contact disabled until the bodies separate (Box2D re-checked each step);
+  `move_position` of a kinematic body reaches the target in one step; ray casts starting inside a
+  shape hit at distance 0; convex polygons are not cut to 8 vertices. TilemapCollider2D comes with
+  the tilemap module.
 - Not ported with the asset database yet, because they belong to later crates: model, animation,
   controller, audio-settings and mixer loading, and `CreateScriptAsset` (script templates).
