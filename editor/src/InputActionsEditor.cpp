@@ -1,4 +1,6 @@
 // Inspector for .inputactions assets (FR-INP-01): action maps, actions, bindings, composites, control schemes.
+#include <cfloat>
+
 #include "EditorApp.h"
 #include "ImTk.h"
 #include "EditorUtil.h"

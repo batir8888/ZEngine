@@ -1,6 +1,6 @@
 // Assembly definitions smoke test: asmdef/asmref layout, references, defines, platforms, incremental builds,
 // player compilation and IDE projects (FR-SCR-03).
-#include <windows.h>
+#include "TestCompat.h"
 
 #include <chrono>
 #include <cstdio>

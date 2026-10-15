@@ -1,6 +1,6 @@
 // Test framework smoke test: discovery, Edit/Play Mode runs, parameterized/async/coroutine tests, LogAssert,
 // performance samples and the NUnit XML report (FR-PLY-06).
-#include <windows.h>
+#include "TestCompat.h"
 
 #include <cstdio>
 

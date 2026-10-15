@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 
 #include "prism/Components.h"
+#include "prism/Os.h"
 #include "prism/Profiler.h"
 #include "prism/Shader.h"
 
@@ -425,7 +426,8 @@ float GammaToLinear(float c) {
 }
 void CopyColor(float* dst, const Color& c) { dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a; }
 
-// Compiled shaders are kept in %LOCALAPPDATA%/PrismEngine/ShaderCache, keyed by a hash of the (preprocessed) source,
+// Compiled shaders are kept in %LOCALAPPDATA%/PrismEngine/ShaderCache (~/.cache/PrismEngine/ShaderCache on Linux),
+// keyed by a hash of the (preprocessed) source,
 // entry point, profile, flags and compiler version, so later starts and reloads skip D3DCompile.
 uint64_t ShaderCacheKey(std::string_view source, const char* entry, const char* profile, UINT flags) {
     uint64_t h = 1469598103934665603ull;
@@ -442,9 +444,16 @@ uint64_t ShaderCacheKey(std::string_view source, const char* entry, const char* 
 
 fs::path ShaderCacheFile(uint64_t key) {
     static const fs::path dir = [] {
+#ifdef _WIN32
         wchar_t buf[MAX_PATH];
         DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
         return (n && n < MAX_PATH ? fs::path(buf) : fs::temp_directory_path()) / "PrismEngine" / "ShaderCache";
+#else
+        std::string xdg = os::GetEnv("XDG_CACHE_HOME");
+        fs::path home = os::HomeDirectory();
+        fs::path base = !xdg.empty() ? fs::path(xdg) : !home.empty() ? home / ".cache" : fs::temp_directory_path();
+        return base / "PrismEngine" / "ShaderCache";
+#endif
     }();
     char name[40];
     std::snprintf(name, sizeof(name), "%016llx.cso", (unsigned long long)key);

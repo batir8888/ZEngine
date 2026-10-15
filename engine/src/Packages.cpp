@@ -1,19 +1,26 @@
 #include "prism/Packages.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <urlmon.h>
+#endif
 
 #include <algorithm>
+#include <fstream>
 #include <functional>
 #include <set>
 
 #include "prism/Assets.h"
+#include "prism/Http.h"
+#include "prism/Os.h"
 #include "prism/ProjectVersion.h"
 #include "prism/Vcs.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "urlmon.lib")
+#endif
 
 namespace prism {
 
@@ -152,9 +159,20 @@ fs::path FindPackageRoot(const fs::path& dir) {
 bool Download(const std::string& url, const fs::path& to, std::string& error) {
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
+#ifdef _WIN32
     HRESULT hr = URLDownloadToFileW(nullptr, Widen(url).c_str(), to.wstring().c_str(), 0, nullptr);
     if (FAILED(hr)) { error = "Download failed: " + url; return false; }
     return true;
+#else
+    HttpRequestSpec spec;
+    spec.url = url;
+    HttpResponse r = HttpClient::Fetch(std::move(spec));
+    if (r.kind != HttpResultKind::Success || r.status >= 400) { error = "Download failed: " + url; return false; }
+    std::ofstream f(to, std::ios::binary | std::ios::trunc);
+    if (!f) { error = "Cannot write " + Narrow(to.wstring()); return false; }
+    f.write((const char*)r.body.data(), (std::streamsize)r.body.size());
+    return (bool)f;
+#endif
 }
 
 std::string JoinUrl(const std::string& base, const std::string& rel) {
@@ -361,7 +379,7 @@ bool PackageManager::FetchRegistry(const RegistryPackage& rp, fs::path& outDir, 
     outDir = CacheDir() / (rp.info.name + "@" + rp.info.version);
     std::error_code ec;
     if (fs::exists(outDir / "package.json", ec)) return true;
-    fs::path tmp = CacheDir() / ("tmp-" + Hex(Fnv(rp.info.name + rp.info.version + std::to_string(GetTickCount64()))));
+    fs::path tmp = CacheDir() / ("tmp-" + Hex(Fnv(rp.info.name + rp.info.version + std::to_string(os::TickCountMs()))));
     RemoveTree(tmp);
     bool ok = false;
     if (!rp.archiveUrl.empty()) {
@@ -388,7 +406,7 @@ bool PackageManager::FetchArchive(const fs::path& archive, const std::string& na
     uint64_t stamp = (uint64_t)fs::last_write_time(archive, ec).time_since_epoch().count() ^ (uint64_t)fs::file_size(archive, ec);
     outDir = CacheDir() / (name + "@" + Hex(Fnv(Narrow(archive.wstring())) ^ stamp));
     if (fs::exists(outDir / "package.json", ec)) return true;
-    fs::path tmp = CacheDir() / ("tmp-" + Hex(Fnv(name + std::to_string(GetTickCount64()))));
+    fs::path tmp = CacheDir() / ("tmp-" + Hex(Fnv(name + std::to_string(os::TickCountMs()))));
     RemoveTree(tmp);
     fs::create_directories(tmp, ec);
     VcsResult r = RunProcess("tar", {"-xf", Narrow(archive.wstring()), "-C", Narrow(tmp.wstring())}, {});
@@ -413,7 +431,7 @@ bool PackageManager::FetchGit(const std::string& spec, const std::string& name, 
         outDir = CacheDir() / (key + "-" + lockedHash.substr(0, 10));
         if (fs::exists(outDir / "package.json", ec)) { hash = lockedHash; return true; }
     }
-    fs::path tmp = CacheDir() / ("tmp-" + Hex(Fnv(name + std::to_string(GetTickCount64()))));
+    fs::path tmp = CacheDir() / ("tmp-" + Hex(Fnv(name + std::to_string(os::TickCountMs()))));
     RemoveTree(tmp);
     std::vector<std::string> args = {"-c", "credential.interactive=never", "clone", "-q"};
     bool shallow = lockedHash.empty() && (rev.empty() || rev.size() < 40);

@@ -3,8 +3,7 @@
 #include "DockUITK.h"
 #include "MenuAdapter.h"
 
-#include <windows.h>
-#include <shellapi.h>
+#include "EditorPlatform.h"
 
 
 #include "EditorUtil.h"
@@ -121,11 +120,13 @@ int EditorApp::Run(const std::vector<std::wstring>& args) {
     //   prism_editor --project <dir> --execute-method Namespace.Class.Method   (exit code from EditorApplication.Exit)
     if (!buildOut_.empty() || !createProject_.empty() || runTests_ || !executeMethod_.empty()) {
         batch_ = true;
+#ifdef _WIN32
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             FILE* f = nullptr;
             freopen_s(&f, "CONOUT$", "w", stdout);
             freopen_s(&f, "CONOUT$", "w", stderr);
         }
+#endif
     }
     if (!createProject_.empty()) {
         fs::path dir = fs::absolute(createProject_);
@@ -205,8 +206,10 @@ bool EditorApp::InitGraphics() {
         if (FrameMessage(hwnd, msg, wp, lp, result)) return true;
         return gui::ProcessMessage(hwnd, msg, wp, lp, result);
     });
+#ifdef _WIN32
     // Drop the system caption (the title bar is drawn by the editor).
     SetWindowPos(window_.Handle(), nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+#endif
     window_.ConsumeResize();
     if (headless_) {
         if (!renderer_.Init(nullptr, window_.Width(), window_.Height())) return false;
@@ -1382,7 +1385,7 @@ void EditorApp::ShowPendingCrashReports() {
     std::string msg = "Prism Editor closed unexpectedly.\n\n" + r.summary + "\nThe report (crash.txt and crash.dmp) was saved to:\n" +
                       Narrow(r.folder.wstring()) + "\n\nNothing was sent anywhere. Open the folder?";
     if (MessageBoxW(window_.Handle(), Widen(msg).c_str(), L"Crash report", MB_YESNO | MB_ICONWARNING) == IDYES)
-        ShellExecuteW(nullptr, L"open", r.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        OpenWithShell(r.folder);
     AcknowledgeCrashReports(dir);
 }
 

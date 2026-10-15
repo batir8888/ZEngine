@@ -3,7 +3,7 @@
 
 #include "UITKForm.h"
 
-#include <windows.h>
+#include "EditorPlatform.h"
 
 #include <algorithm>
 #include <cmath>

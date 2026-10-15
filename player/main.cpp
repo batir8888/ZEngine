@@ -6,14 +6,17 @@
 //                [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
 // A dedicated server build (boot.json {"server": true} next to the executable) always runs as a server: no window,
 // renderer or audio; the game ticks at a fixed rate until Application.Quit or Ctrl+C.
-#include <windows.h>
-
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
+
+#include "prism/WinCompat.h"
 
 #include "prism/Bench.h"
 #include "prism/Crash.h"
 #include "prism/Engine.h"
+#include "prism/Os.h"
 #include "prism/Profiler.h"
 #include "prism/ImageIO.h"
 #include "prism/Picking.h"
@@ -81,11 +84,20 @@ void RenderFrame(Renderer& r, Scene& scene, RenderTarget& rt) {
 }
 
 volatile bool g_stop = false;
+#ifdef _WIN32
 BOOL WINAPI OnConsoleCtrl(DWORD) { g_stop = true; return TRUE; }
+#else
+void OnSignal(int) { g_stop = true; }
+#endif
 
 // Dedicated server: no window, graphics or audio; fixed tick rate.
 int RunServer(const Args& args, const fs::path& exeDir) {
+#ifdef _WIN32
     SetConsoleCtrlHandler(OnConsoleCtrl, TRUE);
+#else
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
+#endif
     Engine::Config cfg;
     cfg.projectRoot = args.project;
     cfg.audio = false;
@@ -123,7 +135,7 @@ int RunServer(const Args& args, const fs::path& exeDir) {
         // Pace to the tick rate (frames given on the command line run as fast as possible).
         if (args.frames <= 0) {
             auto next = start + std::chrono::duration<double>(frame / rate);
-            while (std::chrono::steady_clock::now() < next) Sleep(1);
+            while (std::chrono::steady_clock::now() < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         (void)t0;
     }
@@ -134,10 +146,8 @@ int RunServer(const Args& args, const fs::path& exeDir) {
 
 }  // namespace
 
-int wmain(int argc, wchar_t** argv) {
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    fs::path exeDir = fs::path(exePath).parent_path();
+static int PlayerMain(int argc, wchar_t** argv) {
+    fs::path exeDir = os::ExecutablePath().parent_path();
     Args args = Parse(argc, argv, exeDir);
 
     if (!args.project.is_absolute()) args.project = fs::absolute(args.project);
@@ -210,7 +220,7 @@ int wmain(int argc, wchar_t** argv) {
                 PRISM_PROFILE("Window.Messages");
                 if (!window.PumpMessages()) break;
             }
-            if (window.IsMinimized()) { Sleep(30); continue; }
+            if (window.IsMinimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(30)); continue; }
             if (window.ConsumeResize()) renderer.ResizeBackbuffer(window.Width(), window.Height());
             engine.screenWidth = window.Width();
             engine.screenHeight = window.Height();
@@ -304,3 +314,9 @@ int wmain(int argc, wchar_t** argv) {
     renderer.Shutdown();
     return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return PlayerMain(argc, argv); }
+#else
+int main(int argc, char** argv) { return os::RunWideMain(argc, argv, PlayerMain); }
+#endif

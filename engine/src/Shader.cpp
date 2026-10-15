@@ -23,7 +23,7 @@ std::vector<std::string> Words(const std::string& s) {
     return w;
 }
 
-bool IEquals(const std::string& a, const char* b) { return _stricmp(a.c_str(), b) == 0; }
+bool IEquals(const std::string& a, const char* b) { return StrICmp(a.c_str(), b) == 0; }
 
 // The engine library shared by the built-in shaders and #include "Prism.hlsl". FrameCB/ObjectCB must match the
 // C++ structs in Renderer.cpp.

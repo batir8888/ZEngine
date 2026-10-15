@@ -35,6 +35,7 @@ struct ProjectSettings {
     std::vector<BuildScene> buildScenes;
     bool developmentBuild = false;
     bool serverBuild = false;           // dedicated server: headless player without textures, audio and fonts
+    int buildTarget = -1;               // Build Settings platform: 0 Windows x64, 1 Linux x64, -1 this machine's platform
     std::string buildOutput;            // last output folder (project-relative or absolute)
     std::vector<std::string> ScenesInBuild() const;
     // Audio: the project's mixer asset (groups, effects, snapshots) and how many voices are audible at once.

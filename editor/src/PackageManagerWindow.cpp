@@ -1,8 +1,7 @@
 // Package Manager window (FR-PKG-03): installed and available packages, search and filters, details (versions,
 // dependencies, license, documentation, changelog, samples), install / update / remove, adding packages from disk,
 // archives, Git URLs or by name, and undoing the last manifest change. Resolution runs in the background.
-#include <windows.h>
-#include <shellapi.h>
+#include "EditorPlatform.h"
 
 #include "EditorApp.h"
 #include "Gui.h"

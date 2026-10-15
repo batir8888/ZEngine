@@ -1,16 +1,19 @@
 #include "ScriptIde.h"
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <objbase.h>
 #include <oleauto.h>
 #include <shellapi.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <thread>
 
 #include "EditorUtil.h"
+#include "prism/Os.h"
 #include "prism/ScriptSolution.h"
 
 namespace prism::editor {
@@ -28,6 +31,8 @@ const char* SolutionFormatName(SolutionFormat f) {
         default: return "auto";
     }
 }
+
+#ifdef _WIN32
 
 namespace {
 
@@ -348,5 +353,75 @@ void OpenInIde(const fs::path& projectRoot, const fs::path& managedDir, Solution
     if (!file.empty()) OpenWithShell(file);
     else OpenWithShell(files.sln);
 }
+
+#else  // ----------------------------------------------------------------------------------------- Linux
+
+namespace {
+
+// An executable by name: PATH first, then the usual install locations.
+fs::path FindExecutable(const std::vector<std::string>& names, const std::vector<fs::path>& extra) {
+    std::error_code ec;
+    std::string path = os::GetEnv("PATH");
+    size_t pos = 0;
+    while (pos <= path.size()) {
+        size_t e = path.find(':', pos);
+        if (e == std::string::npos) e = path.size();
+        std::string dir = path.substr(pos, e - pos);
+        if (!dir.empty())
+            for (const std::string& n : names) {
+                fs::path p = fs::path(dir) / n;
+                if (fs::is_regular_file(p, ec)) return p;
+            }
+        pos = e + 1;
+    }
+    for (const fs::path& p : extra)
+        if (fs::is_regular_file(p, ec)) return p;
+    return {};
+}
+
+fs::path FindRider() {
+    fs::path home = os::HomeDirectory();
+    return FindExecutable({"rider", "rider.sh"},
+                          {home / ".local/share/JetBrains/Toolbox/scripts/rider", "/snap/bin/rider", "/opt/rider/bin/rider.sh",
+                           "/usr/local/bin/rider"});
+}
+
+fs::path FindVsCode() {
+    return FindExecutable({"code", "codium", "code-insiders"}, {"/usr/bin/code", "/snap/bin/code", "/usr/local/bin/code"});
+}
+
+}  // namespace
+
+fs::path ResolveSolution(const fs::path& projectRoot, const fs::path& managedDir, SolutionFormat format) {
+    ScriptSolutionFiles f = WriteScriptSolution(projectRoot, managedDir);
+    return format == SolutionFormat::Slnx ? f.slnx : f.sln;   // Auto: .sln, which every editor reads
+}
+
+void OpenInIde(const fs::path& projectRoot, const fs::path& managedDir, SolutionFormat format, const fs::path& file, int line) {
+    ScriptSolutionFiles files = WriteScriptSolution(projectRoot, managedDir);
+    fs::path solution = format == SolutionFormat::Slnx ? files.slnx : files.sln;
+    // Rider takes the solution and the file (with a line) on the command line.
+    if (fs::path rider = FindRider(); !rider.empty()) {
+        std::vector<std::string> args{solution.string()};
+        if (!file.empty()) {
+            if (line > 0) { args.push_back("--line"); args.push_back(std::to_string(line)); }
+            args.push_back(file.string());
+        }
+        if (os::SpawnDetached(rider.string(), args)) return;
+    }
+    if (fs::path code = FindVsCode(); !code.empty()) {
+        std::vector<std::string> args{projectRoot.string()};
+        if (!file.empty()) {
+            args.push_back("-g");
+            args.push_back(file.string() + (line > 0 ? ":" + std::to_string(line) : std::string()));
+        }
+        if (os::SpawnDetached(code.string(), args)) return;
+    }
+    // No known IDE: the system default handles the script, or the solution when there is no script.
+    if (!file.empty()) OpenWithShell(file);
+    else OpenWithShell(files.sln);
+}
+
+#endif
 
 }  // namespace prism::editor

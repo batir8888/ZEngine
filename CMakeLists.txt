@@ -19,11 +19,23 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
-if(NOT WIN32)
-  message(FATAL_ERROR "Prism Engine milestone 1 targets Windows (Direct3D 11).")
+# Windows: Direct3D 11. Linux: Vulkan (the renderer's D3D11 calls run on a Vulkan implementation, see engine/src/gpu).
+if(NOT WIN32 AND NOT (UNIX AND NOT APPLE))
+  message(FATAL_ERROR "Prism Engine supports Windows (Direct3D 11) and Linux (Vulkan).")
+endif()
+if(UNIX)
+  set(PRISM_LINUX TRUE)
 endif()
 
-add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+if(WIN32)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+else()
+  add_compile_options(-Wno-attributes -Wno-unused-result -fno-strict-aliasing)
+  # Executables find their sibling libraries and the bundled runtime folders relative to themselves.
+  set(CMAKE_BUILD_RPATH "$ORIGIN")
+  set(CMAKE_INSTALL_RPATH "$ORIGIN")
+  find_package(Threads REQUIRED)
+endif()
 if(MSVC)
   add_compile_options(/W3 /utf-8 /permissive- /Zc:__cplusplus /MP)
   # Release builds carry symbols (.pdb next to the binaries) so crash reports and dumps can be read.
@@ -50,6 +62,10 @@ add_dependencies(prism_editor prism_packages)
 
 # `cmake --install <build> --prefix dist` produces a relocatable editor + player folder.
 install(TARGETS prism_editor prism_player RUNTIME DESTINATION .)
+if(PRISM_LINUX)
+  # The shader compiler the Vulkan backend runs (HLSL -> SPIR-V).
+  install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/dxc DESTINATION . USE_SOURCE_PERMISSIONS)
+endif()
 install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/managed DESTINATION . FILES_MATCHING PATTERN "*" PATTERN "*.pdb" EXCLUDE)
 install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/fonts DESTINATION .)
 install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/packages DESTINATION .)

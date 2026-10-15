@@ -1,7 +1,6 @@
 // Prism Engine editor — asset and build windows built with UI Toolkit: Build Settings (scenes in build, options,
 // last build report), References, Export Package, Import Package and Memory Profiler.
-#include <windows.h>
-#include <psapi.h>
+#include "EditorPlatform.h"
 
 #include <format>
 #include <set>
@@ -145,9 +144,19 @@ void EditorApp::BuildBuildSettingsUI(UITKForm& f) {
     f.End();
 
     f.Header("Platform");
-    static int platform = 0;
-    f.Choice("Platform", {"Windows x64"}, platform);
-    f.Tip("Other platforms are not installed");
+    f.ChoiceAt("Platform", {"Windows x64", "Linux x64"}, [S]() -> int& {
+        ProjectSettings& s = S();
+        if (s.buildTarget != 0 && s.buildTarget != 1) {
+#ifdef _WIN32
+            s.buildTarget = 0;
+#else
+            s.buildTarget = 1;
+#endif
+        }
+        return s.buildTarget;
+    });
+    f.Tip("The player of a platform other than this machine's is taken from <editor folder>/Players/<win-x64|linux-x64>/\n"
+          "(build the engine on that platform and copy prism_player there; Linux also needs its dxc folder).");
     f.BoolAt("Development Build", [S]() -> bool& { return S().developmentBuild; });
     f.Tip("Keeps debug symbols (.pdb) and defines DEVELOPMENT_BUILD for scripts.");
     f.BoolAt("Dedicated Server Build", [S]() -> bool& { return S().serverBuild; });

@@ -1,8 +1,7 @@
 // C# editor extensions (FR-EXT-01/05, FR-UI-06): [MenuItem] entries in the main and context menus with shortcuts and
 // validation, EditorWindow instances drawn as dockable windows, the immediate-mode GUI backend used by
 // GUILayout/EditorGUILayout, editor services ("editor.*" engine calls) and --execute-method.
-#include <windows.h>
-#include <shellapi.h>
+#include "EditorPlatform.h"
 
 #include <cfloat>
 #include <cstdio>

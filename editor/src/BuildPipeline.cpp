@@ -1,5 +1,5 @@
 // Player build pipeline and the Build Settings window (FR-BLD-01, 07, 09, 10, 11).
-#include <windows.h>
+#include "EditorPlatform.h"
 
 #include <chrono>
 
@@ -18,7 +18,7 @@ std::string Category(const fs::path& rel) {
     std::string top = rel.empty() ? "" : Narrow(rel.begin()->wstring());
     if (e == ".meta") return "Metadata";
     if (top == "Library") return "Scripts";
-    if (top == "managed" || top == "fonts" || e == ".exe") return "Engine";
+    if (top == "managed" || top == "fonts" || top == "dxc" || e == ".exe") return "Engine";
     if (top == "ProjectSettings") return "Settings";
     if (e == ".scene") return "Scenes";
     if (e == ".prefab") return "Prefabs";
@@ -60,7 +60,7 @@ Json BuildReport::ToJson() const {
         fileList.push_back(Json::object({{"path", f.path}, {"category", f.category}, {"size", f.size}}));
         cats[f.category] = cats.value(f.category, (uintmax_t)0) + f.size;
     }
-    return Json::object({{"success", success}, {"error", error}, {"outputPath", outputPath}, {"platform", "WindowsStandalone64"},
+    return Json::object({{"success", success}, {"error", error}, {"outputPath", outputPath}, {"platform", platform},
                          {"developmentBuild", development}, {"result", success ? "Succeeded" : "Failed"}, {"scenes", scenes},
                          {"steps", steps}, {"files", fileList}, {"categories", cats}, {"warnings", warnings}, {"totalSize", totalSize},
                          {"totalMs", totalMs}, {"copied", copied}, {"skipped", skipped}, {"removed", removed}, {"time", time}});
@@ -72,6 +72,7 @@ BuildReport BuildReport::FromJson(const Json& j) {
     r.success = j.value("success", false);
     r.error = j.value("error", std::string());
     r.outputPath = j.value("outputPath", std::string());
+    r.platform = j.value("platform", std::string("WindowsStandalone64"));
     r.development = j.value("developmentBuild", false);
     r.totalSize = j.value("totalSize", (uintmax_t)0);
     r.totalMs = j.value("totalMs", 0.0);
@@ -126,8 +127,28 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         fs::path abs = AssetDatabase::Get().AbsolutePath(s);
         if (abs.empty() || !fs::exists(abs, ec)) return fail("Scene in Build Settings does not exist: " + s);
     }
-    fs::path playerExe = exeDir_ / "prism_player.exe";
-    if (!fs::exists(playerExe)) return fail("prism_player.exe was not found next to the editor.");
+    // Target platform: the Build Settings choice, else this machine's. The player of another platform is expected in
+    // <editor folder>/Players/<linux-x64|win-x64>/ (its own prism_player, plus dxc/ for Linux).
+#ifdef _WIN32
+    const int hostTarget = 0;
+#else
+    const int hostTarget = 1;
+#endif
+    int target = e.Settings().buildTarget;
+    if (target != 0 && target != 1) target = hostTarget;
+    const bool linuxTarget = target == 1;
+    const bool crossBuild = target != hostTarget;
+    r.platform = linuxTarget ? "LinuxStandalone64" : "WindowsStandalone64";
+    fs::path playerDir = crossBuild ? exeDir_ / "Players" / (linuxTarget ? "linux-x64" : "win-x64") : exeDir_;
+    const std::wstring playerFile = linuxTarget ? L"prism_player" : L"prism_player.exe";
+    fs::path playerExe = playerDir / playerFile;
+    if (!fs::exists(playerExe)) {
+        if (crossBuild)
+            return fail("The " + std::string(linuxTarget ? "Linux" : "Windows") + " player was not found: " + Narrow(playerExe.wstring()) +
+                        ". Build the engine for that platform and copy " + Narrow(playerFile) + (linuxTarget ? " and its dxc folder" : "") +
+                        " there.");
+        return fail(Narrow(playerFile) + " was not found next to the editor.");
+    }
     if (!e.RebuildScripts() && !e.ScriptsOk()) return fail("Script compilation failed:\n" + e.ScriptDiagnostics());
     step("Validate and compile editor scripts");
 
@@ -150,7 +171,28 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     // ---- engine ----
     std::string productName = e.Settings().productName;
     for (char& c : productName) if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) c = '_';
-    put(playerExe, Widen(productName) + L".exe");
+    const std::wstring exeName = Widen(productName) + (linuxTarget ? L"" : L".exe");
+    put(playerExe, exeName);
+    if (linuxTarget) {
+        // The HLSL shaders are compiled on first use by the DirectX Shader Compiler that ships next to the player.
+        fs::path dxc = playerDir / "dxc";
+        if (fs::is_directory(dxc, ec)) {
+            for (auto it = fs::recursive_directory_iterator(dxc, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
+                if (ec) break;
+                if (it->is_regular_file(ec)) put(it->path(), fs::path("dxc") / fs::relative(it->path(), dxc, ec));
+            }
+        } else {
+            r.warnings.push_back("The dxc folder (shader compiler) was not found next to the Linux player; the game will need dxc installed");
+        }
+        if (crossBuild) {
+            // A zip made on Windows has no executable bits: a launcher sets them.
+            fs::path launcher = projectRoot_ / "Library" / "RunLinux.sh";
+            fs::create_directories(launcher.parent_path(), ec);
+            WriteTextFile(launcher, "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nchmod +x \"./" + productName + "\" ./dxc/bin/dxc 2>/dev/null\nexec \"./" +
+                                        productName + "\" \"$@\"\n");
+            put(launcher, Widen(productName) + L".sh");
+        }
+    }
     const bool server = e.Settings().serverBuild;
     if (server) {
         // The player starts as a dedicated server; graphics-only and audio content is left out.
@@ -240,7 +282,7 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
         if (development) defines.push_back("DEVELOPMENT_BUILD");
         if (server) defines.push_back("PRISM_SERVER");
         std::string diag;
-        if (!e.Scripts().CompileProject(projectRoot_, scriptsOut, "WindowsStandalone64", defines, diag))
+        if (!e.Scripts().CompileProject(projectRoot_, scriptsOut, r.platform, defines, diag))
             return fail("Script compilation for the player failed:\n" + diag);
         if (!diag.empty()) r.warnings.push_back(diag);
         for (auto& f : fs::directory_iterator(scriptsOut, ec)) {
@@ -273,7 +315,13 @@ BuildReport EditorApp::RunBuild(const fs::path& outDir, bool development) {
     step("Finalize");
 
     r.success = true;
-    lastBuildExe_ = outDir / (Widen(productName) + L".exe");
+    if (linuxTarget) {
+        fs::permissions(outDir / exeName, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add, ec);
+        fs::permissions(outDir / "dxc" / "bin" / "dxc", fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add, ec);
+    }
+    // "Build And Run" starts the game; a build for another platform cannot run here.
+    if (crossBuild) lastBuildExe_.clear();
+    else lastBuildExe_ = outDir / exeName;
 
     // ---- post-process callbacks ([IPostprocessBuildWithReport]) ----
     hook = e.Scripts().Call(Json::object({{"cmd", "buildCallback"}, {"phase", "post"}, {"report", r.ToJson()}}));

@@ -1,11 +1,19 @@
 #include "prism/Platform.h"
 
-#include <windows.h>
+#include "PlatformInternal.h"
+#include "prism/WinCompat.h"
+
+#ifdef _WIN32
 #include <windowsx.h>
 #include <shellapi.h>
 #pragma comment(lib, "shell32.lib")
+#endif
 
 namespace prism {
+
+// The Win32 window, frame limiter and XInput live in this file; PlatformSDL.cpp is their counterpart elsewhere.
+// Everything below the "Input" divider (touch and pen bookkeeping, key and mouse state, message decoding) is shared.
+#ifdef _WIN32
 
 FrameLimiter::~FrameLimiter() {
     if (timer_) CloseHandle(timer_);
@@ -230,31 +238,17 @@ void Window::SetClientSize(int width, int height) {
     SetWindowPos(hwnd_, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 }
 
+#endif  // _WIN32
+
 // ------------------------------- Input ------------------------------------
-namespace {
-struct InputState {
-    bool pad[16] = {};
-    bool padPressed[16] = {};
-    float padAxes[6] = {};
-    bool padConnected = false;
-    bool cursorVisible = true;
-    int lockMode = 0;
-    HWND lockWindow = nullptr;
-    bool keys[256] = {};
-    bool keysPressed[256] = {};
-    bool keysReleased[256] = {};
-    bool mouse[5] = {};
-    bool mousePressed[5] = {};
-    bool mouseReleased[5] = {};
-    Vec2 mousePos, mouseDelta, lastMousePos;
-    bool haveLastMouse = false;
-    float wheel = 0;
-    std::u32string chars;
-    char16_t highSurrogate = 0;
-};
+namespace detail {
 InputState g;
+}  // namespace detail
+namespace {
+detail::InputState& g = detail::g;
 }  // namespace
 
+#ifdef _WIN32
 namespace {
 using XInputGetStateFn = DWORD(WINAPI*)(DWORD, void*);
 XInputGetStateFn LoadXInput() {
@@ -314,6 +308,26 @@ void PollGamepad() {
 }
 }  // namespace
 
+namespace detail {
+void PollGamepadPlatform() { PollGamepad(); }
+
+// Locked cursor: bring it back to the centre so relative motion never runs out of room.
+void RecenterLockedCursor() {
+    HWND lw = (HWND)g.lockWindow;
+    if (g.lockMode == 1 && lw && GetForegroundWindow() == lw) {
+        RECT rc;
+        GetClientRect(lw, &rc);
+        POINT c{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
+        POINT sc = c;
+        ClientToScreen(lw, &sc);
+        SetCursorPos(sc.x, sc.y);
+        g.mousePos = {(float)c.x, (float)c.y};
+        g.haveLastMouse = true;
+    }
+}
+}  // namespace detail
+#endif  // _WIN32
+
 // ---- touch and pen ---------------------------------------------------------------------------
 namespace {
 struct TouchStore {
@@ -327,10 +341,7 @@ struct TouchStore {
 } t;
 
 double NowSeconds() {
-    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)freq.QuadPart;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 void TouchNewFrame() {
@@ -413,14 +424,17 @@ void Input::OnPointer(const PointerSample& s) {
 
 const std::vector<TouchPoint>& Input::Touches() { return t.touches; }
 const PenState& Input::Pen() { return t.pen; }
+#ifdef _WIN32
 bool Input::TouchSupported() { return (GetSystemMetrics(SM_DIGITIZER) & NID_MULTI_INPUT) != 0 || (GetSystemMetrics(SM_DIGITIZER) & NID_INTEGRATED_TOUCH) != 0; }
 bool Input::PenSupported() { return (GetSystemMetrics(SM_DIGITIZER) & (NID_INTEGRATED_PEN | NID_EXTERNAL_PEN)) != 0; }
+#endif
 
 bool Input::GamepadConnected() { return g.padConnected; }
 bool Input::GamepadButtonDown(int i) { return i >= 0 && i < 16 && g.pad[i]; }
 bool Input::GamepadButtonPressed(int i) { return i >= 0 && i < 16 && g.padPressed[i]; }
 float Input::GamepadAxis(int a) { return a >= 0 && a < 6 ? g.padAxes[a] : 0.0f; }
 
+#ifdef _WIN32
 void Input::SetCursorState(void* hwnd, bool visible, int lockMode) {
     HWND w = (HWND)hwnd;
     if (g.cursorVisible != visible) {
@@ -448,10 +462,33 @@ void Input::SetCursorState(void* hwnd, bool visible, int lockMode) {
     }
 }
 
+std::string GetClipboardText() {
+    std::string out;
+    if (!OpenClipboard(nullptr)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* w = (const wchar_t*)GlobalLock(h)) { out = Narrow(w); GlobalUnlock(h); }
+    }
+    CloseClipboard();
+    return out;
+}
+
+void SetClipboardText(const std::string& text) {
+    if (!OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    std::wstring w = Widen(text);
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t))) {
+        std::memcpy(GlobalLock(h), w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(h);
+        SetClipboardData(CF_UNICODETEXT, h);
+    }
+    CloseClipboard();
+}
+#endif  // _WIN32
+
 const std::u32string& Input::Chars() { return g.chars; }
 
 void Input::NewFrame() {
-    PollGamepad();
+    detail::PollGamepadPlatform();
     TouchNewFrame();
     std::fill(std::begin(g.keysPressed), std::end(g.keysPressed), false);
     std::fill(std::begin(g.keysReleased), std::end(g.keysReleased), false);
@@ -461,17 +498,7 @@ void Input::NewFrame() {
     g.mouseDelta = {0, 0};
     g.wheel = 0;
     g.chars.clear();
-    // Locked cursor: bring it back to the centre so relative motion never runs out of room.
-    if (g.lockMode == 1 && g.lockWindow && GetForegroundWindow() == g.lockWindow) {
-        RECT rc;
-        GetClientRect(g.lockWindow, &rc);
-        POINT c{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
-        POINT sc = c;
-        ClientToScreen(g.lockWindow, &sc);
-        SetCursorPos(sc.x, sc.y);
-        g.mousePos = {(float)c.x, (float)c.y};
-        g.haveLastMouse = true;
-    }
+    detail::RecenterLockedCursor();
 }
 
 void Input::ResetAll() {

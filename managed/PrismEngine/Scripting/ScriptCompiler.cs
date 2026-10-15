@@ -55,7 +55,8 @@ namespace PrismEngine
             var sb = new StringBuilder();
             try
             {
-                var baseDefines = new List<string> { "PRISM", "NET10_0_OR_GREATER", "PRISM_STANDALONE", "PRISM_STANDALONE_WIN" };
+                bool linuxTarget = platform == AssemblyLayout.LinuxPlayerPlatform || (platform == AssemblyLayout.EditorPlatform && OperatingSystem.IsLinux());
+                var baseDefines = new List<string> { "PRISM", "NET10_0_OR_GREATER", "PRISM_STANDALONE", linuxTarget ? "PRISM_STANDALONE_LINUX" : "PRISM_STANDALONE_WIN" };
                 if (platform == AssemblyLayout.EditorPlatform) { baseDefines.Add("PRISM_EDITOR"); baseDefines.Add("PRISM_INCLUDE_TESTS"); }
                 foreach (string d in userDefines)
                     if (!string.IsNullOrWhiteSpace(d) && !baseDefines.Contains(d.Trim())) baseDefines.Add(d.Trim());

@@ -2,8 +2,7 @@
 #include "prism/Engine.h"
 #include "prism/Packages.h"
 
-#include <windows.h>
-
+#include "prism/Os.h"
 #include "prism/Platform.h"
 #include "prism/Prefab.h"
 #include "prism/Profiler.h"
@@ -44,6 +43,7 @@ Json ProjectSettings::ToJson() const {
     }
     if (developmentBuild) j["developmentBuild"] = true;
     if (serverBuild) j["serverBuild"] = true;
+    if (buildTarget >= 0) j["buildTarget"] = buildTarget;
     if (!buildOutput.empty()) j["buildOutput"] = buildOutput;
     j["maxRealVoices"] = maxRealVoices;
     j["gravity"] = Json::array({gravity.x, gravity.y, gravity.z});
@@ -131,6 +131,7 @@ ProjectSettings ProjectSettings::FromJson(const Json& j) {
                 s.buildScenes.push_back({b.value("path", std::string()), b.value("enabled", true)});
     s.developmentBuild = j.value("developmentBuild", false);
     s.serverBuild = j.value("serverBuild", false);
+    s.buildTarget = j.value("buildTarget", -1);
     s.buildOutput = j.value("buildOutput", std::string());
     s.maxRealVoices = std::clamp(j.value("maxRealVoices", s.maxRealVoices), 1, 255);
     if (j.contains("sortingLayers") && j["sortingLayers"].is_array())
@@ -183,9 +184,7 @@ bool Engine::Initialize(const Config& cfg) {
 
     // Bundled UI font (next to the executable, or next to the managed folder).
     {
-        wchar_t buf[MAX_PATH];
-        GetModuleFileNameW(nullptr, buf, MAX_PATH);
-        fs::path exeDir = fs::path(buf).parent_path();
+        fs::path exeDir = os::ExecutablePath().parent_path();
         for (const fs::path& base : {exeDir, cfg.managedDir.parent_path()}) {
             std::error_code fec;
             fs::path f = base / "fonts" / "DefaultFont.ttf";
@@ -248,9 +247,15 @@ fs::path Engine::PersistentDataPath() const {
         for (char& c : s) if (std::string("\\/:*?\"<>|").find(c) != std::string::npos) c = '_';
         return s.empty() ? std::string("Default") : s;
     };
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
-    fs::path base = n ? fs::path(buf) / "AppData" / "LocalLow" : fs::temp_directory_path();
+#ifdef _WIN32
+    fs::path home = os::HomeDirectory();
+    fs::path base = !home.empty() ? home / "AppData" / "LocalLow" : fs::temp_directory_path();
+#else
+    // XDG_CONFIG_HOME, else ~/.config (where Unity keeps it too, under unity3d).
+    std::string xdg = os::GetEnv("XDG_CONFIG_HOME");
+    fs::path home = os::HomeDirectory();
+    fs::path base = !xdg.empty() ? fs::path(xdg) / "PrismEngine" : !home.empty() ? home / ".config" / "PrismEngine" : fs::temp_directory_path();
+#endif
     return base / Widen(clean(settings_.companyName)) / Widen(clean(settings_.productName));
 }
 
