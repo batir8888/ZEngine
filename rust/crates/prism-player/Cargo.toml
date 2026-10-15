@@ -1,0 +1,20 @@
+[package]
+name = "prism-player"
+description = "Prism Engine player: runs a built game (window, engine loop, scripts)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-core.workspace = true
+prism-math.workspace = true
+prism-platform.workspace = true
+prism-scene.workspace = true
+prism-assets.workspace = true
+prism-render.workspace = true
+prism-engine.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

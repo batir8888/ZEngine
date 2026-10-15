@@ -45,7 +45,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | done (UITKBridge: with the C# bridge) |
 | `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: with prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench | done (ScriptBridge, UITKBridge next) |
-| `prism-player` | player/ | |
+| `prism-player` | player/ | done |
 | `prism-editor` | editor/ | |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
