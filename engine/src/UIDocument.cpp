@@ -1,14 +1,13 @@
 // Prism Engine — UI Toolkit documents in games.
 #include "prism/UIDocument.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 
 #include "prism/Assets.h"
 #include "prism/Platform.h"
+#include "prism/WinCompat.h"
 #include "prism/UI.h"
 #include "prism/UIToolkitControls.h"
 
@@ -48,26 +47,8 @@ UIDocumentSystem::Doc* UIDocumentSystem::Ensure(UIDocument& d) {
             doc.textures[path] = t;
             return t.get();
         };
-        doc.panel->getClipboard = [] {
-            std::string out;
-            if (!OpenClipboard(nullptr)) return out;
-            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-                if (auto* w = (const wchar_t*)GlobalLock(h)) { out = Narrow(w); GlobalUnlock(h); }
-            }
-            CloseClipboard();
-            return out;
-        };
-        doc.panel->setClipboard = [](const std::string& s) {
-            if (!OpenClipboard(nullptr)) return;
-            EmptyClipboard();
-            std::wstring w = Widen(s);
-            if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t))) {
-                std::memcpy(GlobalLock(g), w.c_str(), (w.size() + 1) * sizeof(wchar_t));
-                GlobalUnlock(g);
-                SetClipboardData(CF_UNICODETEXT, g);
-            }
-            CloseClipboard();
-        };
+        doc.panel->getClipboard = [] { return GetClipboardText(); };
+        doc.panel->setClipboard = [](const std::string& s) { SetClipboardText(s); };
     }
     if (doc.theme != d.theme) {
         doc.theme = d.theme;

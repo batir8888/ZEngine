@@ -1,9 +1,8 @@
 // Scripting smoke test: boots CoreCLR, compiles C# 14 scripts with Roslyn, runs play mode, hot-reloads.
-#include <winsock2.h>
-#include <windows.h>
+#include "TestCompat.h"
 #include <atomic>
 #include <thread>
-#pragma comment(lib, "ws2_32.lib")
+
 
 #include <cstdio>
 
@@ -1073,7 +1072,7 @@ public class UiProbe : MonoBehaviour
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = 0;
         bind(listener, (sockaddr*)&addr, sizeof(addr));
-        int alen = sizeof(addr);
+        PrismSockLen alen = sizeof(addr);
         getsockname(listener, (sockaddr*)&addr, &alen);
         int port = ntohs(addr.sin_port);
         listen(listener, 8);

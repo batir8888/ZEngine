@@ -1,5 +1,5 @@
 // UI smoke test: layout math, text, headless rendering of a canvas and pointer interaction.
-#include <windows.h>
+#include "TestCompat.h"
 
 #include <cstdio>
 

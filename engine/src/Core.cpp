@@ -1,5 +1,6 @@
 #include "prism/Core.h"
 
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -8,10 +9,7 @@
 #include <sstream>
 #include <thread>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+#include "prism/WinCompat.h"
 
 namespace prism {
 
@@ -92,7 +90,9 @@ struct LogState {
             lock.unlock();
             std::fwrite(batch.data(), 1, batch.size(), stdout);
             std::fflush(stdout);
+#ifdef _WIN32
             OutputDebugStringA(batch.c_str());
+#endif
             {
                 std::lock_guard<std::mutex> f(fileMutex);
                 if (file.is_open()) { file << batch; file.flush(); }
@@ -214,6 +214,7 @@ void Log::SetFile(const fs::path& path) {
 void Log::Flush() { State().Flush(); }
 
 // ------------------------------- UTF --------------------------------------
+#ifdef _WIN32
 std::wstring Widen(std::string_view s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -227,6 +228,65 @@ std::string Narrow(std::wstring_view w) {
     std::string s(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
     return s;
+}
+#else
+// wchar_t is UTF-32 here; malformed UTF-8 becomes U+FFFD like MultiByteToWideChar does.
+std::wstring Widen(std::string_view s) {
+    std::wstring w;
+    w.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        char32_t cp = 0xFFFD;
+        int extra = 0;
+        if (c < 0x80) { cp = c; }
+        else if ((c >> 5) == 6) { cp = c & 0x1F; extra = 1; }
+        else if ((c >> 4) == 14) { cp = c & 0x0F; extra = 2; }
+        else if ((c >> 3) == 30) { cp = c & 0x07; extra = 3; }
+        ++i;
+        bool ok = true;
+        for (int k = 0; k < extra; ++k, ++i) {
+            if (i >= s.size() || ((unsigned char)s[i] >> 6) != 2) { ok = false; break; }
+            cp = (cp << 6) | ((unsigned char)s[i] & 0x3F);
+        }
+        w.push_back(ok ? (wchar_t)cp : (wchar_t)0xFFFD);
+    }
+    return w;
+}
+std::string Narrow(std::wstring_view w) {
+    std::string s;
+    s.reserve(w.size());
+    for (wchar_t wc : w) {
+        char32_t cp = (char32_t)wc;
+        if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;   // a lone surrogate (UTF-16 data in a UTF-32 string)
+        if (cp < 0x80) { s.push_back((char)cp); }
+        else if (cp < 0x800) { s.push_back((char)(0xC0 | (cp >> 6))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+        else if (cp < 0x10000) {
+            s.push_back((char)(0xE0 | (cp >> 12))); s.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); s.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            s.push_back((char)(0xF0 | (cp >> 18))); s.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            s.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); s.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
+    return s;
+}
+#endif
+
+int StrICmp(const char* a, const char* b) {
+    for (;; ++a, ++b) {
+        int ca = std::tolower((unsigned char)*a), cb = std::tolower((unsigned char)*b);
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (!ca) return 0;
+    }
+}
+
+std::tm LocalTime(std::time_t t) {
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    return tm;
 }
 
 // ------------------------------- Files ------------------------------------

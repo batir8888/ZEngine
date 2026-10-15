@@ -1,9 +1,17 @@
 #include "prism/Bench.h"
 
-#include <windows.h>
-#include <powrprof.h>   // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
-
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "prism/WinCompat.h"
+#ifdef _WIN32
+#include <powrprof.h>   // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS
+#else
+#include <time.h>
+#include <unistd.h>
+#endif
 
 #include "prism/Engine.h"
 #include "prism/Profiler.h"
@@ -13,6 +21,7 @@ namespace prism {
 BenchRecorder::BenchRecorder(std::string name, int warmupFrames, int measuredFrames)
     : name_(std::move(name)), warmup_(std::max(warmupFrames, 0)), measured_(std::max(measuredFrames, 1)) {
     frameMs_.reserve((size_t)measured_);
+#ifdef _WIN32
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     // The notification also reports the current state right after registering.
     DEVICE_NOTIFY_CALLBACK_ROUTINE* onPower = [](PVOID self, ULONG type, PVOID setting) -> ULONG {
@@ -24,11 +33,14 @@ BenchRecorder::BenchRecorder(std::string name, int warmupFrames, int measuredFra
     };
     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS params{onPower, this};
     displayNotify_ = RegisterPowerSettingNotification(&params, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK);
+#endif
 }
 
 BenchRecorder::~BenchRecorder() {
+#ifdef _WIN32
     if (displayNotify_) UnregisterPowerSettingNotification((HPOWERNOTIFY)displayNotify_);
     SetThreadExecutionState(ES_CONTINUOUS);
+#endif
 }
 
 void BenchRecorder::EndFrame() {
@@ -104,6 +116,7 @@ Json BenchRecorder::Result() const {
     return r;
 }
 
+#ifdef _WIN32
 double BenchRecorder::ProcessUptimeMs() {
     FILETIME created, exited, kernel, user, now;
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
@@ -118,6 +131,35 @@ double BenchRecorder::ProcessCpuMs() {
     auto ticks = [](const FILETIME& f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; };
     return (double)(ticks(kernel) + ticks(user)) / 10000.0;
 }
+#else
+double BenchRecorder::ProcessUptimeMs() {
+    // Process start (clock ticks since boot, field 22 of /proc/self/stat) against the machine's uptime.
+    FILE* f = std::fopen("/proc/self/stat", "r");
+    if (!f) return 0;
+    char buf[1024] = {};
+    size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    const char* p = std::strrchr(buf, ')');   // the command name may contain spaces
+    if (!p || n == 0) return 0;
+    unsigned long long start = 0;
+    int field = 3;                            // the character after ')' begins field 3 (state)
+    for (++p; *p && field < 22; ++p)
+        if (*p == ' ') ++field;
+    if (field != 22) return 0;
+    start = std::strtoull(p, nullptr, 10);
+    timespec ts{};
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    double up = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    double began = (double)start / (double)sysconf(_SC_CLK_TCK);
+    return std::max(0.0, (up - began) * 1000.0);
+}
+
+double BenchRecorder::ProcessCpuMs() {
+    timespec ts{};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+#endif
 
 Json BenchRecorder::ManagedGcStats() {
     Engine& e = Engine::Get();

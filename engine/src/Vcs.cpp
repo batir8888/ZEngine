@@ -1,8 +1,16 @@
 #include "prism/Vcs.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include "prism/WinCompat.h"
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 #include <algorithm>
 #include <mutex>
@@ -23,6 +31,7 @@ const char* VcsStateName(VcsState s) {
 }
 
 // ------------------------------------------------------------------ processes
+#ifdef _WIN32
 namespace {
 
 // Command-line quoting understood by CommandLineToArgvW / the MSVC runtime.
@@ -88,6 +97,68 @@ VcsResult RunProcess(const std::string& exe, const std::vector<std::string>& arg
     if (wait == WAIT_TIMEOUT) res.output += "\n(timed out)";
     return res;
 }
+#else
+// posix_spawn rather than fork: the editor is multi-threaded and a forked child may only call async-signal-safe code.
+VcsResult RunProcess(const std::string& exe, const std::vector<std::string>& args, const fs::path& cwd, int timeoutMs) {
+    VcsResult res;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) { res.output = "pipe failed"; return res; }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);   // never wait for input
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+    std::string dir = cwd.string();
+    if (!dir.empty()) posix_spawn_file_actions_addchdir_np(&fa, dir.c_str());
+
+    std::vector<std::string> argStore;
+    argStore.push_back(exe);
+    for (const std::string& a : args) argStore.push_back(a);
+    std::vector<char*> argv;
+    for (std::string& a : argStore) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, exe.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc != 0) {
+        close(fds[0]);
+        res.output = "Could not start '" + exe + "'";
+        return res;
+    }
+
+    std::string out;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs);
+    bool timedOut = false;
+    for (;;) {
+        int waitMs = -1;
+        if (timeoutMs >= 0) {
+            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) { timedOut = true; break; }
+            waitMs = (int)std::min<long long>(left, 1000);
+        }
+        pollfd p{fds[0], POLLIN, 0};
+        int pr = poll(&p, 1, waitMs);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        char buf[4096];
+        ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n > 0) out.append(buf, (size_t)n);
+        else if (n == 0) break;            // every writer closed: the process ended
+        else if (errno != EINTR) break;
+    }
+    close(fds[0]);
+    if (timedOut) kill(pid, SIGKILL);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    res.ok = !timedOut && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    res.output = std::move(out);
+    if (timedOut) res.output += "\n(timed out)";
+    return res;
+}
+#endif
 
 // ------------------------------------------------------------------ git
 namespace {

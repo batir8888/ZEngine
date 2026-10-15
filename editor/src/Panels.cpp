@@ -1,5 +1,7 @@
 // Hierarchy, Inspector, Project and Console panels.
-#include <windows.h>
+#include "EditorPlatform.h"
+
+#include <cfloat>
 
 #include <regex>
 

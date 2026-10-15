@@ -1,7 +1,12 @@
 #include "prism/Profiler.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <unistd.h>
+#include <cstdio>
+#endif
 
 namespace prism {
 
@@ -57,10 +62,23 @@ void Profiler::Reset() {
     frames_ = 0;
 }
 
+#ifdef _WIN32
 double ProcessMemoryMB() {
     PROCESS_MEMORY_COUNTERS pmc{};
     if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return (double)pmc.WorkingSetSize / (1024.0 * 1024.0);
     return 0;
 }
+#else
+double ProcessMemoryMB() {
+    // /proc/self/statm: size resident shared ... in pages.
+    FILE* f = std::fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    long long size = 0, resident = 0;
+    int n = std::fscanf(f, "%lld %lld", &size, &resident);
+    std::fclose(f);
+    if (n != 2) return 0;
+    return (double)resident * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0);
+}
+#endif
 
 }  // namespace prism

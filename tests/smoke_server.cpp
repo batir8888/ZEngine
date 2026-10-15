@@ -1,6 +1,6 @@
 // Dedicated server smoke test (FR-NET-04): the player runs a project with --server — no window, graphics or audio —
 // ticks the game, reports Application.isBatchMode and stops on Application.Quit.
-#include <windows.h>
+#include "TestCompat.h"
 
 #include <cstdio>
 
@@ -48,7 +48,7 @@ public class ServerProbe : MonoBehaviour
     }
 }
 )");
-    VcsResult r = RunProcess(Narrow((bin / "prism_player.exe").wstring()),
+    VcsResult r = RunProcess(Narrow((bin / (std::wstring(L"prism_player") + PRISM_EXE_SUFFIX)).wstring()),
                              {"--server", "--compile", "--project", Narrow(project.wstring()), "--frames", "200"}, project, 180000);
     if (!r.ok) std::printf("%s\n", r.output.c_str());
     CHECK(r.ok);

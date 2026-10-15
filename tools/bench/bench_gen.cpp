@@ -17,10 +17,10 @@
 //   EditorScripts 300 [ExecuteAlways] scripts with OnDrawGizmos and a custom editor, one logging every frame
 //                 (editor benchmark)
 // The project is deterministic: the same scenes (and object ids) are generated on every run.
-#include <windows.h>
-
 #include <cstdio>
 #include <cstring>
+
+#include "prism/Os.h"
 
 #include "prism/Animation.h"
 #include "prism/Assets.h"
@@ -708,7 +708,7 @@ void SceneEditorScripts() {
 
 }  // namespace
 
-int wmain(int argc, wchar_t** argv) {
+static int BenchGenMain(int argc, wchar_t** argv) {
     if (argc < 2) {
         std::printf("usage: prism_bench_gen <projectDir>\n");
         return 2;
@@ -757,3 +757,9 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("done\n");
     return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return BenchGenMain(argc, argv); }
+#else
+int main(int argc, char** argv) { return prism::os::RunWideMain(argc, argv, BenchGenMain); }
+#endif

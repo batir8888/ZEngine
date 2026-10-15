@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -80,9 +82,14 @@ public:
     static uint64_t ErrorCount();
 };
 
-// UTF helpers (Win32 <-> UTF-8).
+// UTF helpers (UTF-8 <-> the platform's wide strings: UTF-16 on Windows, UTF-32 elsewhere).
 std::wstring Widen(std::string_view utf8);
 std::string Narrow(std::wstring_view wide);
+
+// Case-insensitive ASCII comparison (_stricmp / strcasecmp).
+int StrICmp(const char* a, const char* b);
+// Broken-down local time (localtime_s / localtime_r).
+std::tm LocalTime(std::time_t t);
 
 // File helpers.
 bool ReadTextFile(const fs::path& path, std::string& out);

@@ -3,7 +3,7 @@
 //   prism_bench_micro [out.json]
 //
 // Prints a table and writes the results as JSON (default: bench_micro.json in the working directory).
-#include <windows.h>
+#include "TestCompat.h"
 
 #include <cmath>
 #include <cstdio>

@@ -1,9 +1,11 @@
 #include "prism/Http.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <winhttp.h>
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -12,11 +14,21 @@
 
 #include <stb/stb_image.h>
 
+#include "prism/Os.h"
+
+#ifdef _WIN32
 #pragma comment(lib, "winhttp.lib")
+#endif
 
 namespace prism {
 
 namespace {
+
+#ifdef _WIN32
+void CloseNative(void* handle) { WinHttpCloseHandle((HINTERNET)handle); }
+#else
+void CloseNative(void*) {}   // libcurl transfers are aborted from the progress callback
+#endif
 
 struct Request {
     HttpRequestSpec spec;
@@ -25,7 +37,7 @@ struct Request {
     std::atomic<float> down{-1.0f}, up{0.0f};
     std::atomic<uint64_t> received{0};
     std::mutex handleMutex;
-    HINTERNET handle = nullptr;   // the WinHTTP request while it runs (closed to abort)
+    void* handle = nullptr;       // the WinHTTP request (HINTERNET) while it runs (closed to abort)
     std::thread worker;
 };
 
@@ -38,7 +50,7 @@ struct RequestTable : std::unordered_map<int, std::shared_ptr<Request>> {
             r->aborted = true;
             {
                 std::lock_guard lock(r->handleMutex);
-                if (r->handle) { WinHttpCloseHandle(r->handle); r->handle = nullptr; }
+                if (r->handle) { CloseNative(r->handle); r->handle = nullptr; }
             }
             if (r->worker.joinable()) r->worker.detach();
         }
@@ -47,6 +59,7 @@ struct RequestTable : std::unordered_map<int, std::shared_ptr<Request>> {
 RequestTable g_requests;
 int g_nextId = 1;
 
+#ifdef _WIN32
 HINTERNET Session() {
     static HINTERNET s = [] {
         HINTERNET h = WinHttpOpen(L"PrismEngine/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -70,6 +83,8 @@ std::string ErrorText(DWORD e) {
         default: return "Network error " + std::to_string(e);
     }
 }
+
+#endif  // _WIN32
 
 std::string Trim(std::string s) {
     while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
@@ -96,6 +111,7 @@ void RunFile(Request& r) {
     r.down = 1.0f;
 }
 
+#ifdef _WIN32
 void RunHttp(Request& r) {
     HttpResponse& res = *r.response;
     auto fail = [&](HttpResultKind k, std::string msg) { res.kind = k; res.error = std::move(msg); };
@@ -171,7 +187,7 @@ void RunHttp(Request& r) {
     }
     uint64_t total = 0;
     for (auto& [k, v] : res.headers)
-        if (_stricmp(k.c_str(), "Content-Length") == 0) total = std::strtoull(v.c_str(), nullptr, 10);
+        if (StrICmp(k.c_str(), "Content-Length") == 0) total = std::strtoull(v.c_str(), nullptr, 10);
     // Body.
     while (true) {
         DWORD avail = 0;
@@ -202,6 +218,160 @@ void RunHttp(Request& r) {
         res.kind = HttpResultKind::Success;
     }
 }
+
+#else  // libcurl
+
+// libcurl is loaded at run time (the system's copy: TLS, certificates and proxy settings come with it), so the
+// engine has no build-time dependency on it. The constants are curl's stable ABI values.
+struct Curl {
+    void* (*easyInit)() = nullptr;
+    void (*easyCleanup)(void*) = nullptr;
+    int (*easySetopt)(void*, int, ...) = nullptr;
+    int (*easyPerform)(void*) = nullptr;
+    int (*easyGetinfo)(void*, int, ...) = nullptr;
+    void* (*slistAppend)(void*, const char*) = nullptr;
+    void (*slistFreeAll)(void*) = nullptr;
+    const char* (*easyStrerror)(int) = nullptr;
+    bool ok = false;
+};
+
+enum : int {
+    kOptWriteData = 10001, kOptUrl = 10002, kOptTimeout = 13, kOptPostFields = 10015, kOptUserAgent = 10018,
+    kOptHttpHeader = 10023, kOptCustomRequest = 10036, kOptNoProgress = 43, kOptNoBody = 44, kOptFollowLocation = 52,
+    kOptPostFieldSize = 60, kOptConnectTimeout = 78, kOptNoSignal = 99, kOptAcceptEncoding = 10102,
+    kOptWriteFunction = 20011, kOptHeaderData = 10029, kOptHeaderFunction = 20079, kOptXferInfoFunction = 20219,
+    kOptXferInfoData = 10057, kInfoResponseCode = 0x200002,
+};
+
+const Curl& GetCurl() {
+    static const Curl c = [] {
+        Curl k;
+        void* lib = nullptr;
+        for (const char* name : {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4"}) {
+            lib = os::LoadSharedLibrary(name);
+            if (lib) break;
+        }
+        if (!lib) return k;
+        k.easyInit = (void* (*)())os::Symbol(lib, "curl_easy_init");
+        k.easyCleanup = (void (*)(void*))os::Symbol(lib, "curl_easy_cleanup");
+        k.easySetopt = (int (*)(void*, int, ...))os::Symbol(lib, "curl_easy_setopt");
+        k.easyPerform = (int (*)(void*))os::Symbol(lib, "curl_easy_perform");
+        k.easyGetinfo = (int (*)(void*, int, ...))os::Symbol(lib, "curl_easy_getinfo");
+        k.slistAppend = (void* (*)(void*, const char*))os::Symbol(lib, "curl_slist_append");
+        k.slistFreeAll = (void (*)(void*))os::Symbol(lib, "curl_slist_free_all");
+        k.easyStrerror = (const char* (*)(int))os::Symbol(lib, "curl_easy_strerror");
+        k.ok = k.easyInit && k.easyCleanup && k.easySetopt && k.easyPerform && k.easyGetinfo && k.slistAppend && k.slistFreeAll;
+        return k;
+    }();
+    return c;
+}
+
+struct TransferCtx {
+    Request* req;
+    std::string statusText;
+};
+
+size_t OnBody(char* p, size_t size, size_t n, void* ud) {
+    auto* c = (TransferCtx*)ud;
+    auto& body = c->req->response->body;
+    body.insert(body.end(), (uint8_t*)p, (uint8_t*)p + size * n);
+    c->req->received = body.size();
+    return size * n;
+}
+
+size_t OnHeader(char* p, size_t size, size_t n, void* ud) {
+    auto* c = (TransferCtx*)ud;
+    std::string line = Trim(std::string(p, size * n));
+    if (line.rfind("HTTP/", 0) == 0) {
+        // A new status line (redirects produce several): start the header list over.
+        c->statusText = line;
+        c->req->response->headers.clear();
+    } else {
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) c->req->response->headers.emplace_back(Trim(line.substr(0, colon)), Trim(line.substr(colon + 1)));
+    }
+    return size * n;
+}
+
+int OnProgress(void* ud, int64_t dlTotal, int64_t dlNow, int64_t ulTotal, int64_t ulNow) {
+    auto* c = (TransferCtx*)ud;
+    if (c->req->aborted) return 1;   // aborts the transfer (CURLE_ABORTED_BY_CALLBACK)
+    if (dlTotal > 0) c->req->down = std::min(1.0f, (float)dlNow / (float)dlTotal);
+    if (ulTotal > 0) c->req->up = std::min(1.0f, (float)ulNow / (float)ulTotal);
+    return 0;
+}
+
+std::string CurlErrorText(const Curl& k, int code) {
+    switch (code) {
+        case 1: case 3: return "Malformed URL";
+        case 6: return "Cannot resolve destination host";
+        case 7: return "Cannot connect to destination host";
+        case 28: return "Request timeout";
+        case 35: case 51: case 58: case 60: case 77: return "SSL CA certificate error";
+        case 42: return "Request aborted";
+        case 47: return "Redirect limit exceeded";
+        default: return k.easyStrerror ? std::string(k.easyStrerror(code)) : "Network error " + std::to_string(code);
+    }
+}
+
+void RunHttp(Request& r) {
+    HttpResponse& res = *r.response;
+    auto fail = [&](HttpResultKind k, std::string msg) { res.kind = k; res.error = std::move(msg); };
+    const Curl& k = GetCurl();
+    if (!k.ok) return fail(HttpResultKind::ConnectionError, "libcurl is not installed (install libcurl4 / curl-libs)");
+    void* h = k.easyInit();
+    if (!h) return fail(HttpResultKind::ConnectionError, "Cannot initialise libcurl");
+    if (r.aborted) { k.easyCleanup(h); return fail(HttpResultKind::ConnectionError, "Request aborted"); }
+
+    TransferCtx ctx{&r, {}};
+    void* headers = nullptr;
+    for (auto& [name, value] : r.spec.headers) headers = k.slistAppend(headers, (name + ": " + value).c_str());
+    const std::string& method = r.spec.method;
+
+    k.easySetopt(h, kOptUrl, r.spec.url.c_str());
+    k.easySetopt(h, kOptUserAgent, "PrismEngine/1.0");
+    k.easySetopt(h, kOptNoSignal, 1L);
+    k.easySetopt(h, kOptAcceptEncoding, "");   // every encoding libcurl supports, decoded transparently
+    k.easySetopt(h, kOptFollowLocation, r.spec.followRedirects ? 1L : 0L);
+    if (r.spec.timeoutSeconds > 0) {
+        k.easySetopt(h, kOptTimeout, (long)r.spec.timeoutSeconds);
+        k.easySetopt(h, kOptConnectTimeout, (long)r.spec.timeoutSeconds);
+    }
+    if (method == "HEAD") k.easySetopt(h, kOptNoBody, 1L);
+    else if (method != "GET") k.easySetopt(h, kOptCustomRequest, method.c_str());
+    if (!r.spec.body.empty()) {
+        k.easySetopt(h, kOptPostFields, (const char*)r.spec.body.data());
+        k.easySetopt(h, kOptPostFieldSize, (long)r.spec.body.size());
+    }
+    if (headers) k.easySetopt(h, kOptHttpHeader, headers);
+    k.easySetopt(h, kOptWriteFunction, &OnBody);
+    k.easySetopt(h, kOptWriteData, &ctx);
+    k.easySetopt(h, kOptHeaderFunction, &OnHeader);
+    k.easySetopt(h, kOptHeaderData, &ctx);
+    k.easySetopt(h, kOptNoProgress, 0L);
+    k.easySetopt(h, kOptXferInfoFunction, &OnProgress);
+    k.easySetopt(h, kOptXferInfoData, &ctx);
+
+    int rc = k.easyPerform(h);
+    long status = 0;
+    if (rc == 0) k.easyGetinfo(h, kInfoResponseCode, &status);
+    k.easyCleanup(h);
+    if (headers) k.slistFreeAll(headers);
+
+    if (rc != 0) {
+        res.body.clear();
+        return fail(HttpResultKind::ConnectionError, r.aborted ? "Request aborted" : CurlErrorText(k, rc));
+    }
+    res.status = status;
+    r.down = 1.0f;
+    if (status >= 400) {
+        res.kind = HttpResultKind::ProtocolError;
+        res.error = ctx.statusText.empty() ? "HTTP/1.1 " + std::to_string(status) : ctx.statusText;
+    } else {
+        res.kind = HttpResultKind::Success;
+    }
+}
+#endif  // _WIN32
 
 void Run(std::shared_ptr<Request> r) {
     const std::string& u = r->spec.url;
@@ -258,7 +428,7 @@ void HttpClient::Abort(int id) {
     }
     std::lock_guard lock(r->handleMutex);
     r->aborted = true;
-    if (r->handle) { WinHttpCloseHandle(r->handle); r->handle = nullptr; }   // unblocks the worker
+    if (r->handle) { CloseNative(r->handle); r->handle = nullptr; }   // unblocks the worker
 }
 
 void HttpClient::Release(int id) {
@@ -276,7 +446,7 @@ void HttpClient::Release(int id) {
 
 HttpResponse HttpClient::Fetch(HttpRequestSpec spec) {
     int id = Begin(std::move(spec));
-    while (Poll(id) == 0) Sleep(1);
+    while (Poll(id) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     HttpResponse res = *Result(id);
     Release(id);
     return res;

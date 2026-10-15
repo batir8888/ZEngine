@@ -1,11 +1,14 @@
-// Prism Engine — platform layer: Win32 window and input state.
+// Prism Engine — platform layer: native window (Win32, or SDL3 on Linux) and input state.
+//
+// The window layer reports input as Win32-style messages on every platform (prism/WinCompat.h defines the ids), so
+// the message hook, the key codes (virtual-key codes) and Input::OnMessage are the same everywhere.
 #pragma once
 
 #include "prism/Core.h"
 #include "prism/Math.h"
 
 struct HWND__;
-typedef HWND__* HWND;
+typedef HWND__* HWND;   // on Linux: the SDL_Window*, as an opaque handle
 
 namespace prism {
 
@@ -46,7 +49,9 @@ public:
     Vec2 LastDropPoint() const { return dropPoint_; }
 
 private:
+#ifdef _WIN32
     static intptr_t __stdcall WndProc(HWND, unsigned, uintptr_t, intptr_t);
+#endif
     intptr_t Handle(HWND, unsigned, uintptr_t, intptr_t);
 
     HWND hwnd_ = nullptr;
@@ -60,6 +65,10 @@ private:
     Vec2 dropPoint_;
     MessageHook hook_;
 };
+
+// Text on the system clipboard (UTF-8). Empty when there is none.
+std::string GetClipboardText();
+void SetClipboardText(const std::string& text);
 
 enum class TouchPhase { Began, Moved, Stationary, Ended, Canceled };
 

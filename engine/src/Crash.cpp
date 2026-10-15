@@ -1,12 +1,24 @@
 #include "prism/Crash.h"
 
+#ifdef _WIN32
 #include <windows.h>
 // dbghelp.h needs windows.h first.
 #include <dbghelp.h>
 #include <psapi.h>
+#else
+#include <cxxabi.h>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+
+#include <atomic>
+#endif
 
 #include <cstdio>
 #include <ctime>
+
+#include "prism/Profiler.h"
 
 namespace prism {
 
@@ -15,17 +27,21 @@ namespace {
 fs::path g_dir;
 std::string g_app;
 void (*g_lastChance)() = nullptr;
+#ifdef _WIN32
 volatile LONG g_inHandler = 0;
+#else
+std::atomic<int> g_inHandler{0};
+#endif
 
 std::string Timestamp() {
     std::time_t t = std::time(nullptr);
-    std::tm tm{};
-    localtime_s(&tm, &t);
+    std::tm tm = LocalTime(t);
     char buf[32];
     std::strftime(buf, sizeof(buf), "%Y-%m-%d_%H-%M-%S", &tm);
     return buf;
 }
 
+#ifdef _WIN32
 std::string ModuleOf(void* address, uintptr_t& offset) {
     HMODULE mod = nullptr;
     offset = 0;
@@ -151,14 +167,109 @@ LONG WINAPI Handler(EXCEPTION_POINTERS* info) {
 
 void PureCall() { RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
 
+#else  // POSIX
+
+const char* SignalName(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV (invalid memory access)";
+        case SIGBUS: return "SIGBUS (bus error)";
+        case SIGFPE: return "SIGFPE (arithmetic exception)";
+        case SIGILL: return "SIGILL (illegal instruction)";
+        case SIGABRT: return "SIGABRT (abort, e.g. an unhandled C++ exception)";
+        default: return "signal";
+    }
+}
+
+// The crashing thread's stack: module + offset, and the function name where the symbol table has one.
+std::string StackTrace() {
+    void* frames[64];
+    int n = backtrace(frames, 64);
+    std::string out;
+    for (int i = 0; i < n; ++i) {
+        Dl_info info{};
+        char line[1024];
+        if (dladdr(frames[i], &info) && info.dli_fname) {
+            const char* mod = std::strrchr(info.dli_fname, '/');
+            mod = mod ? mod + 1 : info.dli_fname;
+            uintptr_t off = (uintptr_t)frames[i] - (uintptr_t)info.dli_fbase;
+            std::string name;
+            if (info.dli_sname) {
+                int status = 0;
+                char* dem = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
+                name = (status == 0 && dem) ? dem : info.dli_sname;
+                std::free(dem);
+            }
+            if (!name.empty()) std::snprintf(line, sizeof(line), "  %s!%s+0x%llX\n", mod, name.c_str(), (unsigned long long)((uintptr_t)frames[i] - (uintptr_t)info.dli_saddr));
+            else std::snprintf(line, sizeof(line), "  %s+0x%llX\n", mod, (unsigned long long)off);
+        } else {
+            std::snprintf(line, sizeof(line), "  %p\n", frames[i]);
+        }
+        out += line;
+    }
+    return out;
+}
+
+CrashReport Write(const std::string& reason, const siginfo_t* si) {
+    CrashReport r;
+    std::error_code ec;
+    r.folder = g_dir / Timestamp();
+    for (int i = 2; fs::exists(r.folder, ec); ++i) r.folder = g_dir / (Timestamp() + "_" + std::to_string(i));
+    fs::create_directories(r.folder, ec);
+
+    std::string text = g_app + " crash report\n";
+    text += "Time: " + Timestamp() + "\n";
+    text += "Reason: " + reason + "\n";
+    if (si) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "Signal: %s at address %p\n", SignalName(si->si_signo), si->si_addr);
+        text += buf;
+    }
+    std::string stack = StackTrace();
+    if (!stack.empty()) text += "Stack:\n" + stack;
+    text += "Working set: " + std::to_string((long long)ProcessMemoryMB()) + " MB\n";
+    r.summary = text;
+    text += "\nLast log messages:\n";
+    Log::Flush();
+    std::vector<LogEntry> log = Log::Snapshot();
+    for (size_t i = log.size() > 40 ? log.size() - 40 : 0; i < log.size(); ++i) text += log[i].message + "\n";
+    WriteTextFile(r.folder / "crash.txt", text);
+    WriteTextFile(r.folder / "pending", "");   // shown to the user on the next start
+    return r;
+}
+
+void SignalHandler(int sig, siginfo_t* si, void*) {
+    if (g_inHandler.exchange(1) != 0) _exit(128 + sig);   // crashed while reporting
+    Write("unhandled signal", si);
+    if (g_lastChance) g_lastChance();
+    // Terminate with the original signal (and a core dump when the system is set up for it).
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+#endif
+
 }  // namespace
 
 void InstallCrashHandler(const fs::path& dir, const std::string& app, void (*lastChance)()) {
     g_dir = dir;
     g_app = app;
     g_lastChance = lastChance;
+#ifdef _WIN32
     SetUnhandledExceptionFilter(Handler);
     _set_purecall_handler(PureCall);
+#else
+    // Handlers run on their own stack so a stack overflow can still be reported.
+    static std::vector<char> altStack(1 << 16);
+    stack_t ss{};
+    ss.ss_sp = altStack.data();
+    ss.ss_size = altStack.size();
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa{};
+    sa.sa_sigaction = SignalHandler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT}) sigaction(sig, &sa, nullptr);
+#endif
 }
 
 std::vector<CrashReport> PendingCrashReports(const fs::path& dir) {

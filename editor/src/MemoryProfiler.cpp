@@ -1,8 +1,7 @@
 // Memory profiler (FR-DIA-02): snapshots of loaded assets (CPU and GPU), render targets, scene objects and the managed
 // heap, saved in Library/MemoryCaptures; "referenced by" lists (scene objects and assets that keep an asset loaded),
 // comparison of two snapshots, and live process/managed numbers.
-#include <windows.h>
-#include <psapi.h>
+#include "EditorPlatform.h"
 
 #include <map>
 #include <set>

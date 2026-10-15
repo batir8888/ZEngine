@@ -416,7 +416,11 @@ struct AudioSystem::Impl {
     static std::shared_ptr<Pcm> DecodeFile(const fs::path& file, bool mono, ma_uint32 sampleRate) {
         ma_decoder_config dc = ma_decoder_config_init(ma_format_f32, mono ? 1 : 0, sampleRate);
         ma_decoder dec;
+#ifdef _WIN32
         if (ma_decoder_init_file_w(file.c_str(), &dc, &dec) != MA_SUCCESS) return nullptr;
+#else
+        if (ma_decoder_init_file(file.c_str(), &dc, &dec) != MA_SUCCESS) return nullptr;
+#endif
         auto pcm = std::make_shared<Pcm>();
         pcm->channels = dec.outputChannels;
         pcm->sampleRate = dec.outputSampleRate;
@@ -682,7 +686,11 @@ bool AudioSystem::Play(Scene& scene, ObjectId compId) {
             voice->bytes = bytes;
             r = ma_decoder_init_memory(voice->bytes->data(), voice->bytes->size(), &dc, &voice->decoder);
         } else {
+#ifdef _WIN32
             r = ma_decoder_init_file_w(file.c_str(), &dc, &voice->decoder);   // streamed from disk
+#else
+            r = ma_decoder_init_file(file.c_str(), &dc, &voice->decoder);
+#endif
         }
         if (r != MA_SUCCESS) { Log::Warn("AudioSource: failed to open '{}'", rel); return false; }
         voice->hasDecoder = true;

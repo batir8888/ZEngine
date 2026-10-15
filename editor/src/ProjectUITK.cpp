@@ -224,7 +224,7 @@ void EditorApp::DrawUITKProject() {
         crumbs->Clear();
         std::string acc;
         int i = 0;
-        for (auto& part : fs::path(currentFolder_)) {
+        for (const auto& part : fs::path(currentFolder_)) {
             acc += (acc.empty() ? "" : "/") + part.string();
             if (i++) crumbs->AddNew<Label>("/")->AddClass("proj-sep");
             std::string target = acc;

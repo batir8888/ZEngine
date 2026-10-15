@@ -39,6 +39,7 @@ struct BuildReport {
     struct File { std::string path, category; uintmax_t size = 0; };
     bool success = false, development = false;
     std::string error, outputPath, time;
+    std::string platform = "WindowsStandalone64";   // "WindowsStandalone64" | "LinuxStandalone64"
     std::vector<std::string> scenes, warnings;
     std::vector<Step> steps;
     std::vector<File> files;      // largest first

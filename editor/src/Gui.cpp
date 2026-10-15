@@ -1,8 +1,12 @@
 // Prism Engine editor — the window layer under the editor's UI Toolkit panels (see Gui.h).
 #include "Gui.h"
 
-#include <windows.h>
+#include "EditorPlatform.h"
+#ifdef _WIN32
 #include <windowsx.h>
+#else
+#include <SDL3/SDL.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -141,15 +145,29 @@ void AddKeyEvent(int key, bool down) { C().queue.push_back({3, 0, 0, key, down, 
 void AddInputCharacter(uint32_t c) { C().queue.push_back({4, 0, 0, 0, false, c}); }
 void AddFocusEvent(bool focused) { C().queue.push_back({5, 0, 0, 0, focused, 0}); }
 
+// Keeping the mouse while a button is held, so drags continue outside the window.
+#ifdef _WIN32
+bool AnyMouseCapture() { return GetCapture() != nullptr; }
+bool HasMouseCapture(void* h) { return GetCapture() == (HWND)h; }
+void CaptureMouse(void* h) { SetCapture((HWND)h); }
+void ReleaseMouseCapture() { ReleaseCapture(); }
+#else
+bool g_mouseCaptured = false;
+bool AnyMouseCapture() { return g_mouseCaptured; }
+bool HasMouseCapture(void*) { return g_mouseCaptured; }
+void CaptureMouse(void*) { g_mouseCaptured = SDL_CaptureMouse(true); }
+void ReleaseMouseCapture() { SDL_CaptureMouse(false); g_mouseCaptured = false; }
+#endif
+
 bool ProcessMessage(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
-    HWND h = (HWND)hwnd;
+    void* h = hwnd;
     auto button = [&](int b, bool down) {
-        if (down && !GetCapture()) SetCapture(h);
+        if (down && !AnyMouseCapture()) CaptureMouse(h);
         AddMouseButtonEvent(b, down);
         if (!down) {
             bool any = false;
             for (bool d : C().io.MouseDown) any |= d;
-            if (!any && GetCapture() == h) ReleaseCapture();
+            if (!any && HasMouseCapture(h)) ReleaseMouseCapture();
         }
     };
     switch (msg) {
@@ -158,7 +176,7 @@ bool ProcessMessage(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_
         case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: button(0, true); return false;
         case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: button(1, true); return false;
         case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: button(2, true); return false;
-        case WM_LBUTTONUP: button(0, false); if (GetCapture() == h && !C().io.MouseDown[1] && !C().io.MouseDown[2]) ReleaseCapture(); return false;
+        case WM_LBUTTONUP: button(0, false); if (HasMouseCapture(h) && !C().io.MouseDown[1] && !C().io.MouseDown[2]) ReleaseMouseCapture(); return false;
         case WM_RBUTTONUP: button(1, false); return false;
         case WM_MBUTTONUP: button(2, false); return false;
         case WM_MOUSEWHEEL: AddMouseWheelEvent(0, (float)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA); return false;
@@ -174,6 +192,30 @@ bool ProcessMessage(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_
             return false;
         case WM_SETFOCUS: AddFocusEvent(true); return false;
         case WM_KILLFOCUS: AddFocusEvent(false); return false;
+#ifndef _WIN32
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                static SDL_Cursor* cursors[10] = {};
+                SDL_SystemCursor kind = SDL_SYSTEM_CURSOR_DEFAULT;
+                int slot = 0;
+                switch (C().cursor) {
+                    case Cursor::Text: kind = SDL_SYSTEM_CURSOR_TEXT; slot = 1; break;
+                    case Cursor::ResizeEW: kind = SDL_SYSTEM_CURSOR_EW_RESIZE; slot = 2; break;
+                    case Cursor::ResizeNS: kind = SDL_SYSTEM_CURSOR_NS_RESIZE; slot = 3; break;
+                    case Cursor::ResizeNWSE: kind = SDL_SYSTEM_CURSOR_NWSE_RESIZE; slot = 4; break;
+                    case Cursor::ResizeNESW: kind = SDL_SYSTEM_CURSOR_NESW_RESIZE; slot = 5; break;
+                    case Cursor::ResizeAll: kind = SDL_SYSTEM_CURSOR_MOVE; slot = 6; break;
+                    case Cursor::Hand: kind = SDL_SYSTEM_CURSOR_POINTER; slot = 7; break;
+                    case Cursor::NotAllowed: kind = SDL_SYSTEM_CURSOR_NOT_ALLOWED; slot = 8; break;
+                    default: break;
+                }
+                if (!cursors[slot]) cursors[slot] = SDL_CreateSystemCursor(kind);
+                if (cursors[slot]) SDL_SetCursor(cursors[slot]);
+                result = 1;
+                return true;
+            }
+            return false;
+#else
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
                 LPCTSTR id = IDC_ARROW;
@@ -193,6 +235,7 @@ bool ProcessMessage(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_
                 return true;
             }
             return false;
+#endif
         default: return false;
     }
 }
@@ -323,6 +366,10 @@ bool IsKeyReleased(int key) { return key > 0 && key < KeyCount && C().keyPrevDow
 
 void SetMouseCursor(Cursor cur) { C().cursor = cur; }
 
+#ifndef _WIN32
+void SetClipboardText(const std::string& text) { ::prism::SetClipboardText(text); }
+std::string GetClipboardText() { return ::prism::GetClipboardText(); }
+#else
 void SetClipboardText(const std::string& text) {
     if (!OpenClipboard(nullptr)) return;
     EmptyClipboard();
@@ -354,6 +401,7 @@ std::string GetClipboardText() {
     CloseClipboard();
     return out;
 }
+#endif
 
 // ------------------------------------------------------------------ windows
 void SetNextWindowPos(Vec2 pos) { C().nextPos = true; C().nextPosV = pos; }

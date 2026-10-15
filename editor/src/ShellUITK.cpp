@@ -1,7 +1,9 @@
 // Prism Engine editor — the editor shell on UI Toolkit: the title bar (the window caption merged with the main menu
 // and the main toolbar, like Unreal's), Safe Mode bar, Start screen and the Search popup.
-#include <windows.h>
+#include "EditorPlatform.h"
+#ifdef _WIN32
 #include <windowsx.h>
+#endif
 
 #include <format>
 
@@ -265,6 +267,7 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
     };
     f.End();
 
+#ifdef _WIN32
     // Window buttons (the caption is ours: WM_NCCALCSIZE gives the whole window to the client area).
     HWND hwnd = window_.Handle();
     IconButton(f, [](Painter& p, const Rect& r, Color c) {
@@ -301,6 +304,7 @@ void EditorApp::BuildTitleBarUI(UITKForm& f) {
         Line(p, {cx - 5, cy - 5}, {cx + 5, cy + 5}, c, 1.1f);
         Line(p, {cx + 5, cy - 5}, {cx - 5, cy + 5}, c, 1.1f);
     }, [hwnd] { PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0); }, "tb-cap tb-cap--close")->tooltip = "Close";
+#endif   // on Linux the window manager draws the frame and its buttons
     f.End();
     f.End();
 }
@@ -349,6 +353,11 @@ int EditorApp::TitleBarHitTest(int x, int y) {
 // The custom window frame: no system caption (the title bar is ours), native resize borders, snapping and the
 // system menu stay.
 bool EditorApp::FrameMessage(void* hwndPtr, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t& result) {
+#ifndef _WIN32
+    // The window manager draws the frame (title bar, resize borders) on Linux.
+    (void)hwndPtr; (void)msg; (void)wp; (void)lp; (void)result;
+    return false;
+#else
     HWND hwnd = (HWND)hwndPtr;
     switch (msg) {
         case WM_NCCALCSIZE: {
@@ -389,6 +398,7 @@ bool EditorApp::FrameMessage(void* hwndPtr, unsigned msg, uintptr_t wp, intptr_t
         default:
             return false;
     }
+#endif
 }
 
 // ------------------------------------------------------------------ Safe Mode bar

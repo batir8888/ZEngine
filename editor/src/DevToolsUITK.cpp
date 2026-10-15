@@ -1,7 +1,6 @@
 // Prism Engine editor — developer tool windows built with UI Toolkit: Package Manager, Test Runner, Version Control
 // and Shortcuts.
-#include <windows.h>
-#include <shellapi.h>
+#include "EditorPlatform.h"
 
 #include <format>
 #include <regex>

@@ -1,5 +1,5 @@
 # Managed engine layer (C# 14 / .NET 10, runs on CoreCLR).
-find_program(DOTNET_EXE dotnet HINTS "$ENV{ProgramFiles}/dotnet" REQUIRED)
+find_program(DOTNET_EXE dotnet HINTS "${PRISM_DOTNET_ROOT}" "$ENV{ProgramFiles}/dotnet" REQUIRED)
 
 # ReadyToRun: PrismEngine.dll and Roslyn are precompiled to native code (published for win-x64), so the editor starts
 # and compiles scripts without JIT-compiling them first (~0.5 s faster start, first compile ~2x faster). Off: a plain
@@ -12,7 +12,7 @@ list(FILTER PRISM_MANAGED_SOURCES EXCLUDE REGEX "/(obj|bin)/")
 
 if(PRISM_MANAGED_R2R)
   set(PRISM_MANAGED_COMMAND publish ${CMAKE_CURRENT_SOURCE_DIR}/PrismEngine/PrismEngine.csproj
-      -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -o ${PRISM_MANAGED_OUT} --nologo -v:minimal)
+      -c Release -r ${PRISM_DOTNET_RID} --self-contained false -p:PublishReadyToRun=true -o ${PRISM_MANAGED_OUT} --nologo -v:minimal)
 else()
   set(PRISM_MANAGED_COMMAND build ${CMAKE_CURRENT_SOURCE_DIR}/PrismEngine/PrismEngine.csproj
       -c Release -o ${PRISM_MANAGED_OUT} --nologo -v:minimal)

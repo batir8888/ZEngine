@@ -1,4 +1,4 @@
-add_executable(prism_editor WIN32
+add_executable(prism_editor
   src/main.cpp
   src/EditorApp.cpp
   src/Panels.cpp
@@ -56,7 +56,12 @@ add_executable(prism_editor WIN32
   src/EditorUtil.cpp
   src/EditorIcons.cpp
   src/Gui.cpp)
-target_link_libraries(prism_editor PRIVATE prism_core shell32 ole32 comdlg32)
+if(WIN32)
+  set_target_properties(prism_editor PROPERTIES WIN32_EXECUTABLE TRUE)
+  target_link_libraries(prism_editor PRIVATE prism_core shell32 ole32 comdlg32)
+else()
+  target_link_libraries(prism_editor PRIVATE prism_core)
+endif()
 target_include_directories(prism_editor PRIVATE src)
 add_dependencies(prism_editor prism_managed prism_player)
 

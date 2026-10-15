@@ -20,6 +20,7 @@ namespace PrismEngine
         internal const string EditorAssembly = "Assembly-CSharp-Editor";   // scripts in "Editor" folders without an asmdef
         internal const string EditorPlatform = "Editor";
         internal const string PlayerPlatform = "WindowsStandalone64";
+        internal const string LinuxPlayerPlatform = "LinuxStandalone64";
         internal static readonly Version EngineVersion = new Version(0, 4, 0);
 
         internal sealed class Unit

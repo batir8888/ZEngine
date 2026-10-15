@@ -1,5 +1,5 @@
 // Core smoke test: math conventions, scene graph, serialization round-trip, headless render.
-#include <windows.h>
+#include "TestCompat.h"
 
 #include <cstdio>
 

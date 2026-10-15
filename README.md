@@ -4,7 +4,7 @@
 
 | Слой | Технология |
 |---|---|
-| Ядро движка, рендеринг, физика, аудио, редактор | **C++20**, Direct3D 11, собственный UI Toolkit (редактор) |
+| Ядро движка, рендеринг, физика, аудио, редактор | **C++20**, Direct3D 11 (Windows) / Vulkan (Linux), собственный UI Toolkit (редактор) |
 | Скриптинг | **C# 14 на .NET 10 / CoreCLR** (Mono не используется), компиляция Roslyn прямо в редакторе |
 | Физика | Box3D (Erin Catto) |
 | Звук | miniaudio |
@@ -50,6 +50,8 @@
 
 * Windows 10/11 x64, GPU с Direct3D 11
 * Visual Studio 2022/2026 с компонентом «Разработка классических приложений на C++» (MSVC, CMake, Ninja)
+* Linux x86-64 (редактор, плеер, сборка игр под Linux): GPU с Vulkan 1.3, GCC/Clang, CMake, Ninja — см.
+  [docs/LINUX.md](docs/LINUX.md)
 * .NET 10 SDK
 * Доступ в интернет при первой конфигурации (скачиваются Box3D, nlohmann/json, stb, miniaudio, пакет Roslyn)
 
