@@ -42,7 +42,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
 | `prism-nav` | Navigation | done (project nav areas: with the engine) |
 | `prism-tilemap` | Tilemap | done |
-| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | |
+| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | UI, UITK, Font done; UIDocument next; UITKBridge with prism-engine |
 | `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: with prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench | |
 | `prism-player` | player/ | |
@@ -135,6 +135,16 @@ add Animators), and Font moves to `prism-ui`.
   held across a managed call) and the scene is passed as `&RefCell<Scene>`. Removing a component
   while playing queues its OnDisable/OnDestroy until the next script entry point (the scene is
   borrowed while it notifies). Generated .csproj/.sln/.slnx files are byte-identical to C++.
+
+- **UI.** Canvas components (Canvas, RectTransform, UIImage, ...) live in prism-scene; their system
+  (`prism_ui::canvas::UiSystem`) builds `prism_render::UiDrawData`. Fonts use ab_glyph with stb's
+  metric formulas (same ascent/descent/line height; coverage pixels differ slightly) and a shelf
+  packer. The UI Toolkit (`prism_ui::uitk`) keeps the C++ structure: `Element` is a copyable handle
+  (C++ `VisualElement*`), constructors return `Owned<T>` (the `unique_ptr`), virtual methods are the
+  `Kind` trait, and layout is a port of Yoga 3.2.1 (no gap / aspect ratio / RTL, which USS cannot
+  express). UXML/USS loading takes the asset database explicitly; elements, panels and caches are
+  per thread (`Rc`), so panels are not `Send`. Fonts referenced by project path or GUID resolve
+  through `uitk::set_font_resolver`, installed by whoever owns the asset database.
 
 ## Known gaps
 

@@ -12,6 +12,7 @@ mod script;
 mod terrain;
 mod tilemap;
 mod timeline;
+mod ui;
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,7 @@ pub use tilemap::{
     grid_of, tile_key, tile_key_x, tile_key_y,
 };
 pub use timeline::PlayableDirector;
+pub use ui::{Canvas, CanvasScaleMode, RectTransform, TextAlign, UIButton, UIImage, UISlider, UIText, UIToggle};
 
 use prism_core::{Json, ObjectId};
 
@@ -93,6 +95,6 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<AudioListener>("AudioListener", true);
     ComponentRegistry::register_type::<AudioReverbZone>("AudioReverbZone", true);
     ComponentRegistry::register_type::<Animator>("Animator", true);
-    // C++ registers the UI components (UI.h) here (not ported yet).
+    ui::register_ui_components();
     ComponentRegistry::register_type::<ScriptComponent>("Script", false); // added through the script picker
 }
