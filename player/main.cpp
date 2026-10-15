@@ -192,7 +192,8 @@ int wmain(int argc, wchar_t** argv) {
         Log::Error("Could not start the game");
         return 2;
     }
-    if (bench) bench->Set("sceneLoadMs", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadStart).count());
+    auto loadEnd = std::chrono::steady_clock::now();
+    if (bench) bench->Set("sceneLoadMs", std::chrono::duration<double, std::milli>(loadEnd - loadStart).count());
     Json gcBefore;
 
     engine.screenWidth = args.headless ? args.width : window.Width();
@@ -260,7 +261,11 @@ int wmain(int argc, wchar_t** argv) {
         Profiler::Get().NextFrame();
         Input::NewFrame();
         if (bench) {
-            if (frame == 1) bench->Set("startupMs", BenchRecorder::ProcessUptimeMs());
+            if (frame == 1) {
+                bench->Set("startupMs", BenchRecorder::ProcessUptimeMs());
+                // The first frame loads what the scene uses lazily (meshes, textures, shaders): a hitch of its own.
+                bench->Set("firstFrameMs", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loadEnd).count());
+            }
             bench->EndFrame();
             if (bench->FirstMeasuredFrame()) gcBefore = BenchRecorder::ManagedGcStats();
             if (bench->Done()) {
@@ -268,6 +273,7 @@ int wmain(int argc, wchar_t** argv) {
                 bench->Set("renderer", Json::object({{"drawCalls", st.drawCalls}, {"triangles", st.triangles}, {"objects", st.objects},
                                                      {"lights", st.lights}, {"culled", st.culled}}));
                 bench->Set("memoryMB", ProcessMemoryMB());
+                bench->Set("gpuMemoryMB", renderer.GpuMemoryMB());
                 bench->Set("objects", engine.GetScene().Objects().size());
                 Json gc = BenchRecorder::ManagedGcStats();
                 if (gc.contains("allocated") && gcBefore.contains("allocated")) {

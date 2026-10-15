@@ -1080,9 +1080,11 @@ private:
     int autoFrames_ = -1;
     bool autoPlay_ = false;
     // --bench out.json [--warmup N] [--frames N] [--scene path]: measures the editor's frames (uncapped, no VSync).
+    // --paced keeps the normal frame pacing (VSync, FPS cap, idle throttling): CPU use of an idle editor.
     fs::path benchOut_;
     int benchWarmup_ = 120;
     std::string benchScene_;
+    bool benchPaced_ = false;
     std::unique_ptr<BenchRecorder> bench_;
     Json benchGcBefore_;
     double projectOpenMs_ = 0;

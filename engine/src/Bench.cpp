@@ -36,13 +36,16 @@ void BenchRecorder::EndFrame() {
     if (!started_) {
         started_ = true;
         last_ = now;
+        lastCpuMs_ = ProcessCpuMs();
         ++frame_;
         return;
     }
     float ms = std::chrono::duration<float, std::milli>(now - last_).count();
-    last_ = now;
+    double cpu = ProcessCpuMs();
     if (Measuring() && !Done()) {
+        if (frameMs_.empty()) { cpuStartMs_ = lastCpuMs_; measureStart_ = last_; }   // the window starts where this frame did
         frameMs_.push_back(ms);
+        if ((int)frameMs_.size() == measured_) { cpuEndMs_ = cpu; measureEnd_ = now; }
         for (const Profiler::Track* t : Profiler::Get().Tracks()) tracks_[t->name].values.push_back(t->last);
         if (ms > kLongFrameMs) ++longFrames_;
         if (ms > slowest_.value("ms", 0.0)) {
@@ -52,6 +55,8 @@ void BenchRecorder::EndFrame() {
             slowest_ = Json::object({{"ms", ms}, {"frame", (int)frameMs_.size() - 1}, {"uptimeMs", ProcessUptimeMs()}, {"tracks", tracks}});
         }
     }
+    last_ = now;
+    lastCpuMs_ = cpu;
     ++frame_;
 }
 
@@ -80,6 +85,12 @@ Json BenchRecorder::Result() const {
     if (frame.contains("avg") && frame["avg"].get<double>() > 0) frame["fps"] = 1000.0 / frame["avg"].get<double>();
     r["frame"] = frame;
     r["longFrames"] = longFrames_;
+    if (cpuEndMs_ > 0) {
+        double wall = std::chrono::duration<double, std::milli>(measureEnd_ - measureStart_).count();
+        // Percent of one core; above 100 when several threads are busy.
+        if (wall > 0) r["cpuPercent"] = (cpuEndMs_ - cpuStartMs_) / wall * 100.0;
+        r["cpuMsPerFrame"] = (cpuEndMs_ - cpuStartMs_) / (double)std::max<size_t>(frameMs_.size(), 1);
+    }
     if (displayWasOff_) r["displayOff"] = true;   // results are not representative (see the constructor)
     if (!slowest_.empty()) r["slowestFrame"] = slowest_;
     Json tracks = Json::object();
@@ -99,6 +110,13 @@ double BenchRecorder::ProcessUptimeMs() {
     GetSystemTimePreciseAsFileTime(&now);
     auto ticks = [](const FILETIME& f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; };
     return (double)(ticks(now) - ticks(created)) / 10000.0;
+}
+
+double BenchRecorder::ProcessCpuMs() {
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    auto ticks = [](const FILETIME& f) { return ((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime; };
+    return (double)(ticks(kernel) + ticks(user)) / 10000.0;
 }
 
 Json BenchRecorder::ManagedGcStats() {

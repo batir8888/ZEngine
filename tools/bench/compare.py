@@ -41,7 +41,7 @@ def metrics(doc):
         # Where the slowest frame went: its biggest profiler track (e.g. Present for a compositor stall).
         top = max(slow, key=slow.get)
         out['slowest frame in'] = '%s %.0f ms' % (top, slow[top])
-    for k in ('startupMs', 'sceneLoadMs', 'projectOpenMs', 'memoryMB'):
+    for k in ('startupMs', 'sceneLoadMs', 'firstFrameMs', 'projectOpenMs', 'memoryMB', 'gpuMemoryMB', 'cpuPercent', 'cpuMsPerFrame'):
         if k in doc:
             out[k] = doc[k]
     managed = doc.get('managed', {})
@@ -49,6 +49,10 @@ def metrics(doc):
         out['managed bytes/frame'] = managed['allocatedPerFrame']
     if 'gen0' in managed:
         out['managed gen0'] = managed['gen0']
+    if 'focused' in doc:
+        out['focused'] = 'yes' if doc['focused'] else 'NO (throttled)'
+    if doc.get('displayOff'):
+        out['display went off'] = 'yes (not representative)'
     if 'renderer' in doc:
         out['drawCalls'] = doc['renderer'].get('drawCalls')
     for name, t in sorted(doc.get('tracks', {}).items()):
