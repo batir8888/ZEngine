@@ -659,6 +659,16 @@ int N_EditorGui(int op, const char* label, const char* text, const float* in, in
 int N_EngineCall(const char* service, const char* a1, const char* a2, float f, float* result, char* sbuf, int scap) {
     if (!service) return 0;
     Engine& e = Engine::Get();
+    // Getters scripts call every frame: answered before the argument copies and the long chain below.
+    {
+        std::string_view sv(service);
+        auto fast = [&](float x) { if (result) *result = x; return 1; };
+        if (sv == "app.isPlaying") return fast(e.State() != PlayState::Edit ? 1.0f : 0.0f);
+        if (sv == "app.isEditor") return fast(e.IsEditor() ? 1.0f : 0.0f);
+        if (sv == "time.unscaledDelta") return fast(e.lastRealDelta);
+        if (sv == "time.unscaledTime") return fast((float)e.unscaledTime);
+        if (sv == "time.fixedTime") return fast((float)e.fixedTime);
+    }
     std::string s = service, k = a1 ? a1 : "", v = a2 ? a2 : "";
     auto num = [&](float x) { if (result) *result = x; return 1; };
     auto str = [&](const std::string& x) { CopyStr(x, sbuf, scap); return 1; };

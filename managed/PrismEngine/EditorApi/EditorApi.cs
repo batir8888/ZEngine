@@ -523,6 +523,14 @@ namespace PrismEditor
             bool selection = root.TryGetProperty("selectionChanged", out JsonElement s) && s.ValueKind == JsonValueKind.True;
             bool hierarchy = root.TryGetProperty("hierarchyChanged", out JsonElement h) && h.ValueKind == JsonValueKind.True;
             bool project = root.TryGetProperty("projectChanged", out JsonElement p) && p.ValueKind == JsonValueKind.True;
+            string r = Tick(selection, hierarchy, project);
+            return r.Length == 0 ? "{\"windows\":[]}" : r;
+        }
+
+        // One editor frame; returns the open script windows as {"windows":[...]}, or "" when there are none.
+        internal static string Tick(bool selection, bool hierarchy, bool project)
+        {
+            if (++ScriptHost.s_editFrame == 0) ScriptHost.s_editFrame = 1;
             if (selection) Selection.RaiseChanged();
             if (hierarchy) EditorApplication.RaiseHierarchyChanged();
             if (project) EditorApplication.RaiseProjectChanged();
@@ -539,6 +547,7 @@ namespace PrismEditor
                 if (inspectorUpdate) Message(w, "OnInspectorUpdate");
             }
 
+            if (Windows.Count == 0) return "";   // the usual case: no script windows open
             using var ms = new MemoryStream();
             using (var wr = new Utf8JsonWriter(ms))
             {

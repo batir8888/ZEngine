@@ -39,6 +39,9 @@ namespace PrismEngine.Interop
                 m->TestCommand = &TestCommand;
                 m->Call = &Call;
                 m->FrameUpdate = &FrameUpdate;
+                m->MessageMask = &MessageMask;
+                m->AnimationEvent = &AnimationEvent;
+                m->EditorTick = &EditorTick;
                 return 1;
             }
             catch (Exception)
@@ -94,6 +97,34 @@ namespace PrismEngine.Interop
         {
             try { ScriptHost.Unload(); }
             catch (Exception e) { Report(e); }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int EditorTick(int flags, byte* reply, int cap)
+        {
+            try
+            {
+                Networking.WebRequestPump.Pump();
+                string r = PrismEditor.EditorHost.Tick((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
+                if (r.Length == 0) return 0;
+                s_lastCallReply = r;   // a reply that does not fit is fetched with {"cmd":"fetch"}
+                return Native.WriteUtf8(r, reply, cap);
+            }
+            catch (Exception e) { Report(e); return 0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int MessageMask(nint handle)
+        {
+            try { return ScriptHost.MessageMask(handle); }
+            catch (Exception e) { Report(e); return ~0; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        static int AnimationEvent(uint go, byte* function, byte* str, float f, int i, float time)
+        {
+            try { return Lifecycle.AnimationEvent(go, Native.FromUtf8(function), Native.FromUtf8(str), f, i, time); }
+            catch (Exception e) { Report(e); return 0; }
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

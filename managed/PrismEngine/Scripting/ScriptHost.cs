@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Text;
+using System.Buffers;
 using System.Text.Json;
 using PrismEngine.Interop;
 
@@ -79,6 +80,20 @@ namespace PrismEngine
             => s_loadDir == null ? new HashSet<string>() : AssemblyLayout.EditorOnly(s_loadDir);
         static readonly Dictionary<string, ScriptType> s_types = new();
         static readonly Dictionary<uint, ScriptInstance> s_byComp = new();
+        static readonly Dictionary<uint, List<ScriptInstance>> s_byGo = new();   // scripts of each object, creation order
+
+        static void IndexByObject(ScriptInstance inst)
+        {
+            if (!s_byGo.TryGetValue(inst.Target.goId, out List<ScriptInstance>? list)) s_byGo[inst.Target.goId] = list = new List<ScriptInstance>(2);
+            list.Add(inst);
+        }
+
+        static void UnindexByObject(ScriptInstance inst)
+        {
+            if (!s_byGo.TryGetValue(inst.Target.goId, out List<ScriptInstance>? list)) return;
+            list.Remove(inst);
+            if (list.Count == 0) s_byGo.Remove(inst.Target.goId);
+        }
         static readonly List<(ScriptInstance inst, FieldDesc field, JsonElement value)> s_pendingRefs = new();
         static readonly List<(Object obj, float time)> s_scheduled = new();
 
@@ -87,23 +102,39 @@ namespace PrismEngine
         // parameter matching `arg`). Returns how many methods were called.
         internal static int SendMessage(uint goId, string method, object? arg)
         {
+            if (!s_byGo.TryGetValue(goId, out List<ScriptInstance>? scripts)) return 0;
             int called = 0;
-            foreach (ScriptInstance inst in s_byComp.Values.ToArray())
+            ScriptInstance[] snapshot = scripts.ToArray();   // receivers may add or destroy scripts of the object
+            foreach (ScriptInstance inst in snapshot)
             {
-                if (inst.Destroyed || inst.Target.goId != goId) continue;
-                for (Type? t = inst.Target.GetType(); t != null && t != typeof(MonoBehaviour); t = t.BaseType)
-                {
-                    MethodInfo? m = t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
-                                     .FirstOrDefault(x => x.Name == method && (x.GetParameters().Length == 0 ||
-                                         x.GetParameters().Length == 1 && (arg == null || x.GetParameters()[0].ParameterType.IsInstanceOfType(arg))));
-                    if (m == null) continue;
-                    try { m.Invoke(inst.Target, m.GetParameters().Length == 0 ? null : new[] { arg }); }
-                    catch (Exception e) { Debug.ReportException(e); }
-                    called++;
-                    break;
-                }
+                if (inst.Destroyed) continue;
+                MethodInfo? m = MessageMethod(inst.Target.GetType(), method, arg?.GetType());
+                if (m == null) continue;
+                try { m.Invoke(inst.Target, m.GetParameters().Length == 0 ? null : new[] { arg }); }
+                catch (Exception e) { Debug.ReportException(e); }
+                called++;
             }
             return called;
+        }
+
+        // The method SendMessage calls on a script type: the most derived type's first instance method named `method`
+        // with no parameter or one parameter accepting `argType` (any one parameter when the argument is null).
+        static readonly Dictionary<(Type, string, Type?), MethodInfo?> s_messageMethods = new();
+
+        static MethodInfo? MessageMethod(Type type, string method, Type? argType)
+        {
+            var key = (type, method, argType);
+            if (s_messageMethods.TryGetValue(key, out MethodInfo? cached)) return cached;
+            MethodInfo? found = null;
+            for (Type? t = type; t != null && t != typeof(MonoBehaviour) && found == null; t = t.BaseType)
+                foreach (MethodInfo x in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (x.Name != method) continue;
+                    ParameterInfo[] ps = x.GetParameters();
+                    if (ps.Length == 0 || ps.Length == 1 && (argType == null || ps[0].ParameterType.IsAssignableFrom(argType))) { found = x; break; }
+                }
+            s_messageMethods[key] = found;
+            return found;
         }
 
         internal static MonoBehaviour? FindInstance(uint compId)
@@ -169,14 +200,18 @@ namespace PrismEngine
 
         internal static void Unload()
         {
+            Debug.ClearStackCache();   // method handles of the unloaded code may be reused
             s_editShadows.Clear();
             s_schemas.Clear();
+            s_fieldLists.Clear();
             s_types.Clear();
             s_assemblies.Clear();
             s_pendingRefs.Clear();
             s_scheduled.Clear();
             foreach (ScriptInstance i in s_byComp.Values) i.Destroyed = true;
             s_byComp.Clear();
+            s_byGo.Clear();
+            s_messageMethods.Clear();
             if (s_alc != null)
             {
                 s_alc.Unload();
@@ -265,7 +300,9 @@ namespace PrismEngine
             inst.OnCollisionExit2D = BindArg<Collision2D>(st, mb, "OnCollisionExit2D");
             inst.OnTriggerEnter2D = BindArg<Collider2D>(st, mb, "OnTriggerEnter2D");
             inst.OnTriggerExit2D = BindArg<Collider2D>(st, mb, "OnTriggerExit2D");
+            if (s_byComp.TryGetValue(compId, out ScriptInstance? previous)) UnindexByObject(previous);
             s_byComp[compId] = inst;
+            IndexByObject(inst);
             return GCHandle.ToIntPtr(GCHandle.Alloc(inst));
         }
 
@@ -290,6 +327,23 @@ namespace PrismEngine
 
         static ScriptInstance? Resolve(nint handle)
             => handle == 0 ? null : GCHandle.FromIntPtr(handle).Target as ScriptInstance;
+
+        // ScriptMessage bits the instance's class implements; Update (3) is always set (coroutines and scheduled calls
+        // run with it).
+        internal static int MessageMask(nint handle)
+        {
+            ScriptInstance? inst = Resolve(handle);
+            if (inst == null) return ~0;
+            int mask = 1 << 3;
+            if (inst.Awake != null) mask |= 1 << 0;
+            if (inst.OnEnable != null) mask |= 1 << 1;
+            if (inst.Start != null) mask |= 1 << 2;
+            if (inst.LateUpdate != null) mask |= 1 << 4;
+            if (inst.FixedUpdate != null) mask |= 1 << 5;
+            if (inst.OnDisable != null) mask |= 1 << 6;
+            if (inst.OnDestroy != null) mask |= 1 << 7;
+            return mask;
+        }
 
         internal static int Invoke(nint handle, int message)
         {
@@ -398,7 +452,8 @@ namespace PrismEngine
             {
                 inst.Destroyed = true;
                 inst.Coroutines.Clear();
-                s_byComp.Remove(inst.Target.id);
+                if (s_byComp.TryGetValue(inst.Target.id, out ScriptInstance? current) && current == inst) s_byComp.Remove(inst.Target.id);
+                UnindexByObject(inst);
                 inst.Target.instance = null;
             }
             h.Free();
@@ -783,7 +838,7 @@ namespace PrismEngine
         // instance that holds the stored field values; field changes made by editor code are written back to the
         // component (SyncEditModeInstances, every editor frame and after menu items / windows / --execute-method).
         // last = the instance's fields as last synced, stored = the component's stored fields as last seen.
-        static readonly Dictionary<uint, (MonoBehaviour mb, string last, string stored)> s_editShadows = new();
+        static readonly Dictionary<uint, (MonoBehaviour mb, byte[] last, string stored, int checkedFrame)> s_editShadows = new();
 
         static string StoredFields(uint compId) => Native.ServiceStringLarge("script.getFields", compId.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
@@ -791,9 +846,12 @@ namespace PrismEngine
         {
             if (s_editShadows.TryGetValue(compId, out var known))
             {
-                // The stored data changed elsewhere (Inspector, undo, handles): reload it unless the instance has unsynced edits.
+                // The stored data changed elsewhere (Inspector, undo, handles): reload it unless the instance has unsynced
+                // edits. Checked once per frame (gizmos, scene GUI and inspectors all ask for the same instances).
+                int frame = s_editFrame;
+                if (frame != 0 && known.checkedFrame == frame) return known.mb;
                 string current = StoredFields(compId);
-                if (current != known.stored && SerializeObject(known.mb, typeof(MonoBehaviour)) == known.last)
+                if (current != known.stored && SerializeObjectUtf8(known.mb, typeof(MonoBehaviour)).SequenceEqual(known.last))
                 {
                     try
                     {
@@ -801,8 +859,9 @@ namespace PrismEngine
                         DeserializeObject(known.mb, typeof(MonoBehaviour), doc.RootElement);
                     }
                     catch (Exception) { }
-                    s_editShadows[compId] = (known.mb, SerializeObject(known.mb, typeof(MonoBehaviour)), current);
+                    s_editShadows[compId] = (known.mb, SerializeObjectUtf8(known.mb, typeof(MonoBehaviour)).ToArray(), current, frame);
                 }
+                else s_editShadows[compId] = (known.mb, known.last, known.stored, frame);
                 return known.mb;
             }
             if (!Application.isEditor || Application.isPlaying) return null;
@@ -819,23 +878,37 @@ namespace PrismEngine
                     DeserializeObject(mb, typeof(MonoBehaviour), doc.RootElement);
                 }
                 catch (Exception) { }
-            s_editShadows[compId] = (mb, SerializeObject(mb, typeof(MonoBehaviour)), stored);
+            s_editShadows[compId] = (mb, SerializeObjectUtf8(mb, typeof(MonoBehaviour)).ToArray(), stored, s_editFrame);
             return mb;
         }
 
         internal static void SyncEditModeInstances()
         {
             if (s_editShadows.Count == 0) return;
-            foreach (var (comp, entry) in s_editShadows.ToArray())
+            List<uint> gone = t_goneShadows ??= new List<uint>();
+            gone.Clear();
+            List<(uint, byte[])>? changed = null;
+            foreach (var (comp, entry) in s_editShadows)
             {
-                if (!entry.mb.Exists) { s_editShadows.Remove(comp); continue; }
-                string now = SerializeObject(entry.mb, typeof(MonoBehaviour));
-                if (now == entry.last) continue;
+                if (!entry.mb.Exists) { gone.Add(comp); continue; }
+                ReadOnlySpan<byte> now = SerializeObjectUtf8(entry.mb, typeof(MonoBehaviour));
+                if (now.SequenceEqual(entry.last)) continue;
+                (changed ??= new List<(uint, byte[])>()).Add((comp, now.ToArray()));
+            }
+            foreach (uint comp in gone) s_editShadows.Remove(comp);
+            if (changed == null) return;
+            foreach (var (comp, bytes) in changed)
+            {
                 Native.Service("editor.undo.record", "Edit Script");
-                Native.Service("script.setFields", comp.ToString(System.Globalization.CultureInfo.InvariantCulture), now);
-                s_editShadows[comp] = (entry.mb, now, StoredFields(comp));
+                Native.Service("script.setFields", comp.ToString(System.Globalization.CultureInfo.InvariantCulture), Encoding.UTF8.GetString(bytes));
+                var entry = s_editShadows[comp];
+                s_editShadows[comp] = (entry.mb, bytes, StoredFields(comp), entry.checkedFrame);
             }
         }
+
+        [ThreadStatic] static List<uint>? t_goneShadows;
+        // Editor frames (EditorApplication tick); 0 while nothing ticks (batch runs, tests): no per-frame caching then.
+        internal static int s_editFrame;
 
         internal static void ClearEditModeInstances()
         {
@@ -853,27 +926,58 @@ namespace PrismEngine
         }
 
         // Serialized fields of any object (fields declared below `stopAt`), e.g. editor windows across code reloads.
-        internal static string SerializeObject(object target, Type stopAt)
+        internal static string SerializeObject(object target, Type stopAt) => Encoding.UTF8.GetString(SerializeObjectUtf8(target, stopAt));
+
+        // Field descriptors of `type` below `stopAt` (cached until the code is unloaded).
+        static readonly Dictionary<(Type, Type?), List<FieldDesc>> s_fieldLists = new();
+
+        static List<FieldDesc> FieldsOf(Type type, Type? stopAt)
         {
-            using var ms = new MemoryStream();
-            using (var w = new Utf8JsonWriter(ms))
+            if (stopAt == StopTypeOf(type)) return SchemaOf(type);
+            if (!s_fieldLists.TryGetValue((type, stopAt), out List<FieldDesc>? list)) s_fieldLists[(type, stopAt)] = list = CollectFields(type, stopAt, 0);
+            return list;
+        }
+
+        // The serialized fields as UTF-8 JSON in a reused buffer (valid until the next call on this thread).
+        [ThreadStatic] static ArrayBufferWriter<byte>? t_jsonBuffer;
+        [ThreadStatic] static Utf8JsonWriter? t_jsonWriter;
+        [ThreadStatic] static bool t_jsonBusy;
+
+        internal static ReadOnlySpan<byte> SerializeObjectUtf8(object target, Type stopAt)
+        {
+            if (t_jsonBusy)   // re-entered (a property getter serializing another object): its own buffer
             {
-                w.WriteStartObject();
-                foreach (FieldDesc f in CollectFields(target.GetType(), stopAt, 0))
-                {
-                    w.WritePropertyName(f.Name);
-                    try { WriteValue(w, f, f.Info!.GetValue(target)); }
-                    catch (Exception) { w.WriteNullValue(); }
-                }
-                w.WriteEndObject();
+                var own = new ArrayBufferWriter<byte>();
+                using (var ow = new Utf8JsonWriter(own)) WriteFields(ow, target, stopAt);
+                return own.WrittenSpan;
             }
-            return Encoding.UTF8.GetString(ms.ToArray());
+            ArrayBufferWriter<byte> buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(256);
+            buf.Clear();
+            Utf8JsonWriter w = t_jsonWriter ??= new Utf8JsonWriter(buf);
+            w.Reset(buf);
+            t_jsonBusy = true;
+            try { WriteFields(w, target, stopAt); }
+            finally { t_jsonBusy = false; }
+            return buf.WrittenSpan;
+        }
+
+        static void WriteFields(Utf8JsonWriter w, object target, Type stopAt)
+        {
+            w.WriteStartObject();
+            foreach (FieldDesc f in FieldsOf(target.GetType(), stopAt))
+            {
+                w.WritePropertyName(f.Name);
+                try { WriteValue(w, f, f.Info!.GetValue(target)); }
+                catch (Exception) { w.WriteNullValue(); }
+            }
+            w.WriteEndObject();
+            w.Flush();
         }
 
         internal static void DeserializeObject(object target, Type stopAt, JsonElement fields)
         {
             if (fields.ValueKind != JsonValueKind.Object) return;
-            foreach (FieldDesc f in CollectFields(target.GetType(), stopAt, 0))
+            foreach (FieldDesc f in FieldsOf(target.GetType(), stopAt))
             {
                 if (!fields.TryGetProperty(f.Name, out JsonElement e)) continue;
                 try { if (ReadValue(f, e, out object? v)) f.Info!.SetValue(target, v); }
