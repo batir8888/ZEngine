@@ -22,7 +22,90 @@
 SDL3, Vulkan‑headers и DXC скачиваются на этапе `cmake` (FetchContent), как Box3D и остальное.
 Если в системе есть SDL3 ≥ 3.2 (`find_package(SDL3)`), используется он.
 
-## Сборка
+## Fedora: пошаговая инструкция
+
+Проверено по составу пакетов Fedora 41–43 (x86‑64, Wayland или X11). Команды выполняются в обычной консоли.
+
+**1. Инструменты сборки**
+
+```bash
+sudo dnf install -y git gcc gcc-c++ cmake ninja-build pkgconf-pkg-config python3 xdg-utils zenity
+```
+
+**2. .NET 10 SDK** (скрипты на C#, Roslyn в редакторе)
+
+```bash
+sudo dnf install -y dotnet-sdk-10.0
+dotnet --version        # 10.x
+```
+
+Если пакета `dotnet-sdk-10.0` в вашей версии Fedora ещё нет — поставьте SDK скриптом Microsoft:
+
+```bash
+curl -sSL https://dot.net/v1/dotnet-install.sh -o dotnet-install.sh
+bash dotnet-install.sh --channel 10.0
+export DOTNET_ROOT="$HOME/.dotnet"
+export PATH="$PATH:$DOTNET_ROOT"
+```
+
+(`DOTNET_ROOT` и `PATH` добавьте в `~/.bashrc`, иначе редактор не найдёт среду выполнения .NET.)
+
+**3. Библиотеки для SDL3 (окна, ввод, звук)** — SDL собирается из исходников при первом `cmake`:
+
+```bash
+sudo dnf install -y libX11-devel libXext-devel libXcursor-devel libXi-devel libXrandr-devel libXfixes-devel \
+  libXScrnSaver-devel libXtst-devel libxkbcommon-devel wayland-devel wayland-protocols-devel libdecor-devel \
+  dbus-devel systemd-devel alsa-lib-devel pulseaudio-libs-devel pipewire-devel \
+  mesa-libEGL-devel mesa-libGL-devel mesa-libgbm-devel libdrm-devel
+```
+
+**4. Vulkan и сеть**
+
+```bash
+sudo dnf install -y vulkan-loader mesa-vulkan-drivers vulkan-tools libcurl
+vulkaninfo --summary    # должен показать устройство с Vulkan 1.3 или новее
+```
+
+* NVIDIA: драйвер из RPM Fusion (`akmod-nvidia`, версия ≥ 525); `vulkan-loader` ставится тот же.
+* Старые GPU без Vulkan 1.3 не поддерживаются: рендер использует dynamic rendering и synchronization2.
+
+**5. Сборка**
+
+```bash
+git clone <адрес репозитория> PrismEngine && cd PrismEngine
+git checkout main            # порт Linux уже в main
+scripts/build.sh Release     # первая конфигурация скачивает SDL3, Box3D/2D, Yoga, DXC и Vulkan‑headers
+ctest --test-dir build/Release --output-on-failure     # смоук‑тесты (по желанию)
+```
+
+Первая сборка занимает 10–20 минут (SDL3 и физика собираются из исходников), повторные — секунды.
+
+**6. Запуск**
+
+```bash
+build/Release/bin/prism_editor                       # редактор
+build/Release/bin/prism_editor --project <папка>     # открыть проект
+build/Release/bin/prism_player --project <папка>     # игра без редактора
+```
+
+Переносимая папка: `cmake --install build/Release --prefix dist`, запуск `dist/prism_editor`.
+
+**Если что‑то не работает**
+
+| Симптом | Причина / что сделать |
+|---|---|
+| `cmake`: «SDL could not find X11 or Wayland development libraries» | не поставлены пакеты из шага 3 |
+| `cmake`: «nethost not found» | не найден .NET SDK: проверьте `dotnet --info`, при установке в `~/.dotnet` задайте `DOTNET_ROOT` |
+| «hostfxr not found. Is the .NET 10 runtime installed?» при запуске | то же: `export DOTNET_ROOT=...` перед запуском |
+| «Vulkan: no Vulkan 1.3 device …» | проверьте `vulkaninfo --summary`; для конкретной карты `PRISM_GPU=<часть имени>` |
+| «dxc failed» / шейдеры не компилируются | `dxc` берётся из `build/Release/bin/dxc/bin/dxc`; можно указать `PRISM_DXC=/путь/к/dxc` |
+| чёрное окно / падения в рендере | запустите с `PRISM_VK_VALIDATION=1` (нужен пакет `vulkan-validation-layers`) и пришлите вывод |
+| нет диалога выбора файла | установите `zenity` или `xdg-desktop-portal-gtk` / `xdg-desktop-portal-kde` |
+
+SELinux на Fedora не мешает: редактор не открывает сетевых портов и пишет только в папку проекта, `~/.config/PrismEngine`
+и `~/.cache/PrismEngine`.
+
+## Сборка (кратко, любой дистрибутив)
 
 ```bash
 cmake -S . -B build/Release -G Ninja -DCMAKE_BUILD_TYPE=Release
