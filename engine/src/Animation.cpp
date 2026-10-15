@@ -561,7 +561,7 @@ void CollectAnimatable(GameObject& go, std::vector<AnimatableProperty>& out) {
         lister.component = type;
         c->Describe(lister);
     }
-    out.push_back({"GameObject", "active", go.active ? 1.0f : 0.0f});
+    out.push_back({"GameObject", "active", go.ActiveSelf() ? 1.0f : 0.0f});
 }
 
 namespace {
@@ -575,7 +575,7 @@ const char* TransformProperty(const std::string& base) {
 bool ReadAnimated(GameObject& go, const std::string& component, const std::string& property, float& value) {
     if (component == "GameObject") {
         if (property != "active") return false;
-        value = go.active ? 1.0f : 0.0f;
+        value = go.ActiveSelf() ? 1.0f : 0.0f;
         return true;
     }
     Component* c = go.FindComponent(component);
@@ -601,7 +601,7 @@ bool ReadAnimated(GameObject& go, const std::string& component, const std::strin
 bool WriteAnimated(GameObject& go, const std::string& component, const std::string& property, float value) {
     if (component == "GameObject") {
         if (property != "active") return false;
-        go.active = value > 0.5f;
+        go.SetActive(value > 0.5f);
         return true;
     }
     Component* c = go.FindComponent(component);
@@ -690,10 +690,11 @@ struct AnimationSystem::Impl {
         std::vector<LayerRt> layers;
         // Rest values of properties that upper layers animate but the base layer does not (captured once, so
         // additive layers do not accumulate frame after frame).
-        std::unordered_map<std::string, float> rest;
+        std::unordered_map<uint64_t, float> rest;   // keyed like ValueMap
     };
 
     Scene* scene = nullptr;
+    std::unordered_set<ObjectId> seen;
     std::unordered_map<ObjectId, Runtime> runtimes;
     std::vector<FiredEvent> fired;
 
@@ -890,10 +891,103 @@ struct AnimationSystem::Impl {
     struct Value {
         GameObject* go = nullptr;
         const AnimationBinding* binding = nullptr;
+        int channel = -1;
         float sum = 0, weight = 0;
         float Get() const { return weight > 0 ? sum / weight : 0.0f; }
     };
-    using ValueMap = std::unordered_map<std::string, Value>;
+    // Keyed by object id and channel (component + property), so clips and layers animating the same property meet.
+    // A flat open-addressing table: entries in insertion order, no allocation per entry (a pose has one per
+    // animated property, every frame).
+    class ValueMap {
+    public:
+        using Entry = std::pair<uint64_t, Value>;
+        using const_iterator = std::vector<Entry>::const_iterator;
+        Value& operator[](uint64_t key) {
+            if (slots_.empty()) slots_.assign(64, -1);
+            size_t mask = slots_.size() - 1;
+            for (size_t i = Hash(key) & mask;; i = (i + 1) & mask) {
+                int32_t s = slots_[i];
+                if (s < 0) {
+                    slots_[i] = (int32_t)entries_.size();
+                    entries_.push_back({key, Value{}});
+                    if (entries_.size() * 2 > slots_.size()) Grow();
+                    return entries_.back().second;
+                }
+                if (entries_[(size_t)s].first == key) return entries_[(size_t)s].second;
+            }
+        }
+        const_iterator find(uint64_t key) const {
+            if (slots_.empty()) return entries_.end();
+            size_t mask = slots_.size() - 1;
+            for (size_t i = Hash(key) & mask;; i = (i + 1) & mask) {
+                int32_t s = slots_[i];
+                if (s < 0) return entries_.end();
+                if (entries_[(size_t)s].first == key) return entries_.begin() + s;
+            }
+        }
+        const_iterator begin() const { return entries_.begin(); }
+        const_iterator end() const { return entries_.end(); }
+        std::vector<Entry>::iterator begin() { return entries_.begin(); }
+        std::vector<Entry>::iterator end() { return entries_.end(); }
+        bool empty() const { return entries_.empty(); }
+
+    private:
+        static size_t Hash(uint64_t k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdull; k ^= k >> 33; return (size_t)k; }
+        void Grow() {
+            slots_.assign(slots_.size() * 2, -1);
+            size_t mask = slots_.size() - 1;
+            for (size_t e = 0; e < entries_.size(); ++e)
+                for (size_t i = Hash(entries_[e].first) & mask;; i = (i + 1) & mask)
+                    if (slots_[i] < 0) { slots_[i] = (int32_t)e; break; }
+        }
+        std::vector<Entry> entries_;
+        std::vector<int32_t> slots_;
+    };
+
+    // Channels: every distinct component + property pair animated so far, with its property name split once
+    // ("localEulerAngles.y" -> base "localEulerAngles", sub 1) and the Transform cases told apart.
+    enum class ChannelKind : uint8_t { Other, Position, Scale, Euler, Rotation };
+    struct Channel {
+        std::string component, property, base;
+        int sub = -1;
+        ChannelKind kind = ChannelKind::Other;
+    };
+    static std::vector<Channel>& Channels() { static std::vector<Channel> c; return c; }
+
+    static int ChannelOf(const AnimationBinding& b) {
+        static std::unordered_map<std::string, int> ids;
+        // Bindings keep no id of their own (they are edited in place by the editor): the last lookup per binding
+        // is remembered and checked against the strings.
+        static std::unordered_map<const AnimationBinding*, int> last;
+        auto& cs = Channels();
+        if (auto it = last.find(&b); it != last.end()) {
+            const Channel& c = cs[(size_t)it->second];
+            if (c.property == b.property && c.component == b.component) return it->second;
+        }
+        std::string key = b.component + '|' + b.property;
+        auto it = ids.find(key);
+        int id;
+        if (it != ids.end()) id = it->second;
+        else {
+            Channel c;
+            c.component = b.component;
+            c.property = b.property;
+            SplitProperty(b.property, c.base, c.sub);
+            if (b.component == "Transform") {
+                if (c.base == "localPosition" && c.sub >= 0 && c.sub < 3) c.kind = ChannelKind::Position;
+                else if (c.base == "localScale" && c.sub >= 0 && c.sub < 3) c.kind = ChannelKind::Scale;
+                else if (c.base == "localEulerAngles" && c.sub >= 0 && c.sub < 3) c.kind = ChannelKind::Euler;
+                else if (c.base == "localRotation" && c.sub >= 0 && c.sub < 4) c.kind = ChannelKind::Rotation;
+            }
+            id = (int)cs.size();
+            cs.push_back(std::move(c));
+            ids.emplace(std::move(key), id);
+        }
+        if (last.size() > 65536) last.clear();
+        last[&b] = id;
+        return id;
+    }
+    static uint64_t ValueKey(const GameObject& go, int channel) { return ((uint64_t)go.id << 24) ^ (uint64_t)channel; }
 
     // Bound objects of binding paths below a root, kept until the scene's structure changes (or the object found is
     // renamed): resolving a path walks the hierarchy comparing names.
@@ -923,20 +1017,65 @@ struct AnimationSystem::Impl {
         return e.go;
     }
 
+    // The objects and channels of a clip's bindings below a root, resolved once per structure version (one lookup
+    // per clip and frame instead of one per binding). Paths are compared on use, so edited clips rebind.
+    struct ClipBinds {
+        uint64_t version = ~0ull;
+        std::vector<std::string> paths;
+        std::vector<GameObject*> objects;
+        std::vector<int> channels;
+    };
+    struct ClipKeyHash {
+        size_t operator()(const std::pair<const Transform*, const AnimationClip*>& k) const {
+            return std::hash<const void*>()(k.first) * 31 ^ std::hash<const void*>()(k.second);
+        }
+    };
+    static ClipBinds& BindsOf(Transform& root, const AnimationClip& clip) {
+        static std::unordered_map<std::pair<const Transform*, const AnimationClip*>, ClipBinds, ClipKeyHash> cache;
+        if (cache.size() > 16384) cache.clear();
+        ClipBinds& cb = cache[{&root, &clip}];
+        Scene* scene = root.gameObject ? root.gameObject->scene : nullptr;
+        uint64_t version = scene ? scene->StructureVersion() : ~0ull - 1;
+        bool valid = cb.version == version && cb.paths.size() == clip.bindings.size();
+        for (size_t i = 0; valid && i < clip.bindings.size(); ++i) valid = cb.paths[i] == clip.bindings[i].path;
+        if (!valid) {
+            cb.version = version;
+            cb.paths.clear();
+            cb.objects.clear();
+            cb.channels.clear();
+            for (const AnimationBinding& b : clip.bindings) {
+                cb.paths.push_back(b.path);
+                cb.objects.push_back(ResolveCached(root, b.path));
+                cb.channels.push_back(-1);
+            }
+        }
+        return cb;
+    }
+
     static void Evaluate(Transform& root, const std::vector<Sample>& samples, ValueMap& out) {
         for (const Sample& s : samples) {
             if (!s.clip || s.weight <= 0.0f) continue;
             float time = s.time;
             if (s.clip->loop && s.clip->length > 1e-6f) time = std::fmod(time, s.clip->length);
             else time = std::min(time, s.clip->length);
-            for (const AnimationBinding& b : s.clip->bindings) {
+            ClipBinds& cb = BindsOf(root, *s.clip);
+            for (size_t bi = 0; bi < s.clip->bindings.size(); ++bi) {
+                const AnimationBinding& b = s.clip->bindings[bi];
                 if (b.curve.Empty()) continue;
-                GameObject* go = ResolveCached(root, b.path);
+                GameObject* go = cb.objects[bi];
                 if (!go) continue;
-                std::string key = std::to_string(go->id) + '|' + b.component + '|' + b.property;
-                Value& v = out[key];
+                // Renamed since the binding was resolved (renames do not change the structure version): resolve again.
+                if (!b.path.empty()) {
+                    size_t slash = b.path.rfind('/');
+                    std::string_view last = slash == std::string::npos ? std::string_view(b.path) : std::string_view(b.path).substr(slash + 1);
+                    if (!last.empty() && go->name != last && !(go = cb.objects[bi] = ResolveAnimationPath(root, b.path))) continue;
+                }
+                int& channel = cb.channels[bi];
+                if (channel < 0) channel = ChannelOf(b);
+                Value& v = out[ValueKey(*go, channel)];
                 v.go = go;
                 v.binding = &b;
+                v.channel = channel;
                 v.sum += b.curve.Evaluate(time) * s.weight;
                 v.weight += s.weight;
             }
@@ -947,35 +1086,31 @@ struct AnimationSystem::Impl {
     static void Write(const ValueMap& values) {
         struct RotWrite { GameObject* go = nullptr; Vec3 euler; bool hasEuler = false; unsigned eulerMask = 0; Quat q; unsigned qMask = 0; };
         std::unordered_map<ObjectId, RotWrite> rot;
+        const auto& channels = Channels();
         for (auto& [key, a] : values) {
             if (a.weight <= 0) continue;
             float v = a.Get();
             const AnimationBinding& b = *a.binding;
-            if (b.component == "Transform") {
-                // Property names split once ("localEulerAngles.y" -> base + component index).
-                static std::unordered_map<std::string, std::pair<std::string, int>> split;
-                auto sp = split.find(b.property);
-                if (sp == split.end()) {
-                    std::pair<std::string, int> parts;
-                    SplitProperty(b.property, parts.first, parts.second);
-                    sp = split.emplace(b.property, std::move(parts)).first;
-                }
-                const std::string& base = sp->second.first;
-                int sub = sp->second.second;
-                if (base == "localEulerAngles" && sub >= 0 && sub < 3) {
+            const Channel& ch = channels[(size_t)a.channel];
+            Transform* t = a.go->transform;
+            switch (ch.kind) {
+                case ChannelKind::Position: t->localPosition[ch.sub] = v; t->MarkDirty(); continue;
+                case ChannelKind::Scale: t->localScale[ch.sub] = v; t->MarkDirty(); continue;
+                case ChannelKind::Euler: {
                     RotWrite& r = rot[a.go->id];
-                    if (!r.hasEuler) { r.go = a.go; r.euler = a.go->transform->EulerAngles(); r.hasEuler = true; r.q = a.go->transform->localRotation; }
-                    r.euler[sub] = v;
-                    r.eulerMask |= 1u << sub;
+                    if (!r.hasEuler) { r.go = a.go; r.euler = t->EulerAngles(); r.hasEuler = true; r.q = t->localRotation; }
+                    r.euler[ch.sub] = v;
+                    r.eulerMask |= 1u << ch.sub;
                     continue;
                 }
-                if (base == "localRotation" && sub >= 0 && sub < 4) {
+                case ChannelKind::Rotation: {
                     RotWrite& r = rot[a.go->id];
-                    if (!r.go) { r.go = a.go; r.euler = a.go->transform->EulerAngles(); r.q = a.go->transform->localRotation; }
-                    (&r.q.x)[sub] = v;
-                    r.qMask |= 1u << sub;
+                    if (!r.go) { r.go = a.go; r.euler = t->EulerAngles(); r.q = t->localRotation; }
+                    (&r.q.x)[ch.sub] = v;
+                    r.qMask |= 1u << ch.sub;
                     continue;
                 }
+                case ChannelKind::Other: break;
             }
             WriteAnimated(*a.go, b.component, b.property, v);
         }
@@ -1060,6 +1195,7 @@ struct AnimationSystem::Impl {
                 }
                 r.go = v.go;
                 r.binding = v.binding;
+                r.channel = v.channel;
                 r.sum = out;
                 r.weight = 1;
             }
@@ -1086,8 +1222,10 @@ void AnimationSystem::EndPlay() {
 
 void AnimationSystem::Update(Scene& scene, float dt) {
     impl_->scene = &scene;
-    std::unordered_set<ObjectId> seen;
-    for (Animator* a : scene.FindAll<Animator>()) {
+    std::unordered_set<ObjectId>& seen = impl_->seen;   // reused between frames
+    seen.clear();
+    // Posing writes properties only (no structural change), so the scene's cached list is safe to walk.
+    for (Animator* a : scene.View<Animator>()) {
         seen.insert(a->id);
         if (!a->enabled || !a->gameObject->ActiveInHierarchy()) continue;
         if (impl_->suspended.contains(a->gameObject->id)) continue;   // a playable graph drives it
@@ -1153,6 +1291,7 @@ void AnimationSystem::ApplyLayers(Transform& root, const std::vector<PlayableLay
             }
             r.go = v.go;
             r.binding = v.binding;
+            r.channel = v.channel;
             r.sum = out;
             r.weight = 1;
         }

@@ -306,7 +306,48 @@ static void TestLogSync() {
     CHECK(!Log::Last(last));
 }
 
+// Transform caching: MarkDirty stops at a dirty transform, so the subtree must stay correct across repeated moves;
+// ActiveInHierarchy is cached and must follow SetActive, reparenting and destruction.
+static void TestTransformAndActiveCaches() {
+    RegisterBuiltinComponents();
+    Scene scene;
+    GameObject* a = scene.Create("A");
+    GameObject* b = scene.Create("B", a->transform);
+    GameObject* c = scene.Create("C", b->transform);
+    c->transform->localPosition = {1, 0, 0};
+    CHECK(Near(c->transform->Position(), {1, 0, 0}));
+    uint32_t v0 = c->transform->Version();
+    a->transform->localPosition = {5, 0, 0};
+    a->transform->MarkDirty();
+    a->transform->localPosition = {7, 0, 0};   // moved again before anything read the subtree
+    a->transform->MarkDirty();
+    b->transform->localRotation = Quat::Euler({0, 90, 0});
+    b->transform->MarkDirty();
+    CHECK(c->transform->Version() != v0);
+    CHECK(Near(c->transform->Position(), {7, 0, -1}));
+    Quat expect = (a->transform->localRotation * b->transform->localRotation).Normalized() * c->transform->localRotation;
+    CHECK(Near(c->transform->Rotation().Rotate({0, 0, 1}), expect.Normalized().Rotate({0, 0, 1})));
+    c->transform->SetWorldPose({0, 3, 0}, Quat::Euler({0, 45, 0}));
+    CHECK(Near(c->transform->Position(), {0, 3, 0}));
+    CHECK(Near(c->transform->Forward(), Quat::Euler({0, 45, 0}).Rotate({0, 0, 1})));
+
+    CHECK(c->ActiveInHierarchy());
+    uint64_t av = scene.ActiveVersion();
+    b->SetActive(false);
+    CHECK(scene.ActiveVersion() != av);
+    CHECK(!c->ActiveInHierarchy() && !b->ActiveInHierarchy() && a->ActiveInHierarchy() && c->ActiveSelf());
+    c->transform->SetParent(a->transform);   // out from under the inactive object
+    CHECK(c->ActiveInHierarchy());
+    a->SetActive(false);
+    CHECK(!c->ActiveInHierarchy());
+    a->SetActive(true);
+    CHECK(c->ActiveInHierarchy() && !b->ActiveInHierarchy());
+    GameObject* d = scene.Create("D", b->transform);   // created under an inactive parent
+    CHECK(!d->ActiveInHierarchy());
+}
+
 int main() {
+    TestTransformAndActiveCaches();
     TestDirectoryWatcher();
     TestLogSync();
     TestMath();

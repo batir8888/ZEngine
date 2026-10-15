@@ -72,7 +72,7 @@ std::vector<std::string> ComputeOverrides(GameObject& go, const Json& pobj, bool
                                           const std::unordered_map<ObjectId, ObjectId>& instToSrc) {
     std::vector<std::string> out;
     if (pobj.value("name", std::string()) != go.name) out.push_back("GameObject.name");
-    if (pobj.value("active", true) != go.active) out.push_back("GameObject.active");
+    if (pobj.value("active", true) != go.ActiveSelf()) out.push_back("GameObject.active");
     if (pobj.value("tag", std::string("Untagged")) != go.tag) out.push_back("GameObject.tag");
     if (pobj.value("layer", 0) != go.layer) out.push_back("GameObject.layer");
 
@@ -116,7 +116,7 @@ std::unordered_map<ObjectId, ObjectId> InstanceToSource(const std::unordered_map
 void ApplyObject(GameObject& go, const Json& pobj, bool instanceRoot, const std::unordered_map<ObjectId, ObjectId>& srcToInst) {
     const auto& ov = go.prefabOverrides;
     if (!Contains(ov, "GameObject.name")) go.name = pobj.value("name", go.name);
-    if (!Contains(ov, "GameObject.active")) go.active = pobj.value("active", true);
+    if (!Contains(ov, "GameObject.active")) go.SetActive(pobj.value("active", true));
     if (!Contains(ov, "GameObject.tag")) go.tag = pobj.value("tag", std::string("Untagged"));
     if (!Contains(ov, "GameObject.layer")) go.layer = pobj.value("layer", 0);
 
@@ -460,7 +460,7 @@ bool WriteFlatDoc(const std::string& ref, const Json& flat) {
             Transform* parent = pd && docToGo.contains(pd) ? docToGo[pd]->transform : nullptr;
             if (go->transform->Parent() != parent) go->transform->SetParent(parent, false);
             go->name = fo.value("name", go->name);
-            go->active = fo.value("active", true);
+            go->SetActive(fo.value("active", true));
             go->tag = fo.value("tag", std::string("Untagged"));
             go->layer = fo.value("layer", 0);
             go->staticFlags = fo.value("static", 0);

@@ -1818,17 +1818,16 @@ void Renderer::GatherDraws(Scene& scene) {
         if (r.mat && r.mat->blendMode == 2) r.castShadows = false;   // alpha-blended objects do not cast shadows
         if (r.sm) {
             // Bone palette (computed once, uploaded by every pass) and bounds from the bone positions.
-            if (!r.sm->bones.is_array() || r.mesh->bindPoses.empty()) continue;
-            size_t joints = std::min<size_t>(r.mesh->bindPoses.size(), 256), n = std::min(r.sm->bones.size(), joints);
+            const std::vector<Transform*>& bones = r.sm->BoneTransforms();
+            if (bones.empty() || r.mesh->bindPoses.empty()) continue;
+            size_t joints = std::min<size_t>(r.mesh->bindPoses.size(), 256), n = std::min(bones.size(), joints);
             r.skin.assign(joints, Mat4::Identity());
-            for (size_t i = 0; i < n; ++i) {
-                const Json& b = r.sm->bones[i];
-                ObjectId id = b.is_object() && b.contains("$ref") ? b["$ref"].get<ObjectId>() : 0;
-                if (GameObject* bone = id ? scene.Find(id) : nullptr) {
-                    r.skin[i] = r.mesh->bindPoses[i] * bone->transform->LocalToWorld();
-                    r.bounds.Encapsulate(bone->transform->Position());
+            for (size_t i = 0; i < n; ++i)
+                if (Transform* bone = bones[i]) {
+                    const Mat4& w = bone->LocalToWorld();
+                    r.skin[i] = r.mesh->bindPoses[i] * w;
+                    r.bounds.Encapsulate(w.Translation());
                 }
-            }
             if (r.bounds.IsValid() && r.mesh->bounds.IsValid()) {
                 float pad = std::max(Length(r.mesh->bounds.Extents()) * 0.35f, 0.05f);
                 r.bounds.Encapsulate(r.bounds.min - Vec3{pad, pad, pad});
@@ -2827,7 +2826,7 @@ void Renderer::RenderScene(Scene& scene, const ViewParams& vp, RenderTarget& rt)
         ID3D11SamplerState* ps = samUi_.Get();
         context_->PSSetSamplers(2, 1, &ps);
         std::vector<PVert> verts;
-        for (ParticleSystem* sys : scene.FindAll<ParticleSystem>()) {
+        for (ParticleSystem* sys : scene.View<ParticleSystem>()) {
             if (!vp.particles || !sys->enabled || !sys->gameObject->ActiveInHierarchy() || sys->particles.empty() || IsHidden(sys->gameObject)) continue;
             verts.clear();
             const Mat4& world = sys->gameObject->transform->LocalToWorld();

@@ -97,7 +97,7 @@ void EditorApp::TimelinePreviewAt(double time, bool rebuild) {
         timeline_.snapshot.clear();
         for (GameObject* go : scene.Objects()) {
             TimelineState::Snap s;
-            s.active = go->active;
+            s.active = go->ActiveSelf();
             for (auto& c : go->Components()) {
                 Json j = Json::object();
                 JsonWriter w(j);
@@ -121,7 +121,7 @@ void EditorApp::StopTimelinePreview() {
     for (auto& [id, snap] : timeline_.snapshot) {
         GameObject* go = scene.Find(id);
         if (!go) continue;
-        go->active = snap.active;
+        go->SetActive(snap.active);
         for (auto& [cid, props] : snap.props) {
             Component* c = scene.FindComponent(cid);
             if (!c) continue;

@@ -20,12 +20,10 @@ bool GetObjectBounds(GameObject& go, AABB& out) {
     if (auto* sm = go.GetComponent<SkinnedMeshRenderer>()) {
         // Deformed vertices are not tracked on the CPU: use the bone positions padded by the mesh size.
         auto mesh = AssetDatabase::Get().LoadMesh(sm->mesh);
-        if (!mesh || !mesh->bounds.IsValid() || !sm->bones.is_array()) return false;
+        if (!mesh || !mesh->bounds.IsValid()) return false;
         AABB b;
-        for (const Json& j : sm->bones) {
-            ObjectId id = j.is_object() && j.contains("$ref") ? j["$ref"].get<ObjectId>() : 0;
-            if (GameObject* bone = id ? go.scene->Find(id) : nullptr) b.Encapsulate(bone->transform->Position());
-        }
+        for (Transform* bone : sm->BoneTransforms())
+            if (bone) b.Encapsulate(bone->Position());
         if (!b.IsValid()) return false;
         float pad = std::max(Length(mesh->bounds.Extents()) * 0.35f, 0.05f);
         b.Encapsulate(b.min - Vec3{pad, pad, pad});

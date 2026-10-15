@@ -298,6 +298,14 @@ public:
     bool castShadows = true;
     bool receiveShadows = true;
     Json bones = Json::array();      // [{"$ref": object id}, ...], one entry per joint of the mesh's skin
+
+    // Transforms of `bones` (null where the object is missing), resolved once and kept until the scene's structure
+    // changes or the component is loaded / edited through Describe.
+    const std::vector<Transform*>& BoneTransforms() const;
+
+private:
+    mutable std::vector<Transform*> boneTransforms_;
+    mutable uint64_t boneVersion_ = ~0ull;
 };
 
 // ---- physics components ------------------------------------------------------

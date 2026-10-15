@@ -66,8 +66,10 @@ public:
 
     Vec3 Position() const { return LocalToWorld().Translation(); }
     void SetPosition(const Vec3& p);
-    Quat Rotation() const;
+    Quat Rotation() const;   // cached with the world matrix
     void SetRotation(const Quat& q);
+    // World position and rotation together (one update of the children instead of two).
+    void SetWorldPose(const Vec3& p, const Quat& q);
     Vec3 LossyScale() const;
 
     Vec3 Forward() const { return Rotation().Rotate({0, 0, 1}); }
@@ -75,6 +77,8 @@ public:
     Vec3 Up() const { return Rotation().Rotate({0, 1, 0}); }
 
     void MarkDirty();
+    // Changes whenever this transform or an ancestor moves (MarkDirty): lets systems skip objects that did not move.
+    uint32_t Version() const { return version_; }
     Vec3 EulerAngles() const { return localRotation.ToEuler(); }
     void SetEulerAngles(const Vec3& deg) { localRotation = Quat::Euler(deg); MarkDirty(); }
 
@@ -84,7 +88,9 @@ private:
     Transform* parent_ = nullptr;
     std::vector<Transform*> children_;
     mutable Mat4 world_;
+    mutable Quat worldRotation_{0, 0, 0, 1};
     mutable bool dirty_ = true;
+    uint32_t version_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -105,7 +111,6 @@ public:
     std::string name = "GameObject";
     std::string tag = "Untagged";
     int layer = 0;
-    bool active = true;  // activeSelf
     int staticFlags = 0; // StaticFlags bits (editor hints for baking/batching/navigation)
 
     Scene* scene = nullptr;
@@ -118,6 +123,10 @@ public:
     std::vector<std::string> prefabOverrides;   // "Type.property", "GameObject.name", "-Type" (removed component)
     std::vector<ObjectId> prefabRemoved;        // root only: prefab objects that were deleted from this instance
 
+    // activeSelf; changes go through SetActive so that ActiveInHierarchy can be cached.
+    bool ActiveSelf() const { return activeSelf_; }
+    void SetActive(bool active);
+    // Active and every ancestor active. Cached until an object is (de)activated or the hierarchy changes.
     bool ActiveInHierarchy() const;
     const std::vector<std::unique_ptr<Component>>& Components() const { return components_; }
 
@@ -136,6 +145,9 @@ public:
 private:
     friend class Scene;
     std::vector<std::unique_ptr<Component>> components_;
+    bool activeSelf_ = true;
+    mutable bool activeInHierarchy_ = true;
+    mutable uint64_t activeStamp_ = ~0ull;   // Scene::ActiveVersion() the cached value belongs to
     bool pendingDestroy_ = false;
     bool unlinked_ = false;   // being destroyed: already detached, freed at the end of the batch
 };
@@ -213,7 +225,10 @@ public:
 
     // Incremented on any structural change (create/destroy/reparent/component add/remove).
     uint64_t StructureVersion() const { return structureVersion_; }
-    void BumpStructure() { ++structureVersion_; }
+    void BumpStructure() { ++structureVersion_; ++activeVersion_; }
+    // Incremented when an object is activated or deactivated, and on structural changes (systems that keep lists of
+    // active objects, such as physics, resync on it).
+    uint64_t ActiveVersion() const { return activeVersion_; }
 
     void SetListener(SceneListener* l) { listener_ = l; }
     SceneListener* Listener() const { return listener_; }
@@ -238,6 +253,7 @@ private:
     std::vector<Transform*> roots_;
     std::vector<GameObject*> pendingDestroy_;
     uint64_t structureVersion_ = 0;
+    uint64_t activeVersion_ = 0;
     ObjectId nextId_ = 1;
     struct TypeCacheBase {
         uint64_t version = ~0ull;

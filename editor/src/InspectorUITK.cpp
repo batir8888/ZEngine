@@ -202,7 +202,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
     goSource->get = [findGo, layerIds](const std::string& p) -> Json {
         GameObject* g = findGo();
         if (!g) return Json();
-        if (p == "active") return g->active;
+        if (p == "active") return g->ActiveSelf();
         if (p == "name") return g->name;
         if (p == "tag") return g->tag;
         if (p == "layer") {
@@ -214,7 +214,7 @@ void EditorApp::BuildUITKInspector(GameObject& go) {
     goSource->set = [this, findGo, layerIds](const std::string& p, const Json& v) {
         GameObject* g = findGo();
         if (!g) return false;
-        if (p == "active" && v.is_boolean()) { g->active = v.get<bool>(); MarkChanged("Toggle Active"); }
+        if (p == "active" && v.is_boolean()) { g->SetActive(v.get<bool>()); MarkChanged("Toggle Active"); }
         else if (p == "name" && v.is_string()) { g->name = v.get<std::string>(); MarkChanged("Rename"); }
         else if (p == "tag" && v.is_string()) {
             if (v.get<std::string>() == "Add Tag...") { showSettings_ = true; settingsSection_ = "Tags"; uitkInspectorSig_.clear(); return false; }

@@ -146,9 +146,9 @@ int N_GoGetTag(uint32_t id, char* buf, int cap) {
 void N_GoSetTag(uint32_t id, const char* t) { if (GameObject* g = GO(id)) g->tag = t ? t : "Untagged"; }
 int N_GoGetLayer(uint32_t id) { GameObject* g = GO(id); return g ? g->layer : 0; }
 void N_GoSetLayer(uint32_t id, int l) { if (GameObject* g = GO(id)) g->layer = l; }
-int N_GoGetActiveSelf(uint32_t id) { GameObject* g = GO(id); return g ? g->active : 0; }
+int N_GoGetActiveSelf(uint32_t id) { GameObject* g = GO(id); return g ? g->ActiveSelf() : 0; }
 int N_GoGetActiveInHierarchy(uint32_t id) { GameObject* g = GO(id); return g ? g->ActiveInHierarchy() : 0; }
-void N_GoSetActive(uint32_t id, int a) { if (GameObject* g = GO(id)) g->active = a != 0; }
+void N_GoSetActive(uint32_t id, int a) { if (GameObject* g = GO(id)) g->SetActive(a != 0); }
 
 uint32_t N_GoFind(const char* name) {
     GameObject* g = name ? S().FindByName(name) : nullptr;
