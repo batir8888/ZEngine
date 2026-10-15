@@ -104,6 +104,50 @@ static void TestScene() {
     CHECK(scene.Objects().empty());
 }
 
+// Per-type component lists (Scene::View) follow creation, component add/remove/reorder and destruction, in object order.
+static void TestSceneViews() {
+    Scene scene;
+    std::vector<GameObject*> go;
+    for (int i = 0; i < 6; ++i) go.push_back(scene.Create("O" + std::to_string(i)));
+    auto* l1 = static_cast<Light*>(go[1]->AddComponent("Light"));
+    auto* l4 = static_cast<Light*>(go[4]->AddComponent("Light"));
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l4}));
+    auto* l2 = static_cast<Light*>(go[2]->AddComponent("Light"));   // an older object gets one: object order, not add order
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l2, l4}));
+    auto* l2b = static_cast<Light*>(go[2]->AddComponent("Light"));
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l2, l2b, l4}));
+    CHECK(go[2]->MoveComponent(l2b, -1));                            // reordered inside the object
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l2b, l2, l4}));
+
+    // Base-class views merge the concrete types in object order.
+    auto* box3 = static_cast<BoxCollider*>(go[3]->AddComponent("BoxCollider"));
+    auto* sph1 = static_cast<SphereCollider*>(go[1]->AddComponent("SphereCollider"));
+    auto* box5 = static_cast<BoxCollider*>(go[5]->AddComponent("BoxCollider"));
+    auto* sph3 = static_cast<SphereCollider*>(go[3]->AddComponent("SphereCollider"));
+    std::vector<Collider*> colliders{sph1, box3, sph3, box5};
+    CHECK(scene.View<Collider>() == colliders);
+    CHECK(scene.View<BoxCollider>().size() == 2 && scene.View<SphereCollider>().size() == 2);
+
+    go[2]->RemoveComponent(l2);
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l2b, l4}));
+    scene.DestroyImmediate(go[3]);
+    CHECK((scene.View<Collider>() == std::vector<Collider*>{sph1, box5}));
+    CHECK(scene.View<Transform>().size() == 5);
+
+    // A big batch (rebuild path) and objects created afterwards.
+    for (int i = 0; i < 40; ++i) scene.Create("Extra" + std::to_string(i))->AddComponent("Light");
+    CHECK(scene.View<Light>().size() == 43);
+    std::vector<GameObject*> extras;
+    for (GameObject* g : scene.Objects()) if (g->name.rfind("Extra", 0) == 0) extras.push_back(g);
+    for (GameObject* g : extras) scene.Destroy(g);
+    scene.FlushDestroyed();
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l2b, l4}));
+    auto* late = static_cast<Light*>(scene.Create("Late")->AddComponent("Light"));
+    CHECK((scene.View<Light>() == std::vector<Light*>{l1, l2b, l4, late}));
+    scene.Clear();
+    CHECK(scene.View<Light>().empty() && scene.View<Transform>().empty());
+}
+
 static void TestRender() {
     Renderer r;
     if (!r.Init(nullptr, 0, 0)) { std::printf("FAIL renderer init\n"); ++g_failures; return; }
@@ -391,6 +435,7 @@ int main() {
     TestProjectLock();
     TestProjectVersion();
     TestScene();
+    TestSceneViews();
     TestRender();
     TestSpriteSorting();
     if (g_failures == 0) std::printf("ALL OK\n");

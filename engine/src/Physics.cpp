@@ -173,27 +173,39 @@ struct PhysicsWorld::Impl {
     }
 
     // ---- signatures: anything that requires rebuilding a body ----------------------
+    // What a component is to the body signature, resolved once per concrete type (a typeid lookup instead of a chain
+    // of failing dynamic_casts for every component of every body).
+    enum class Kind : uint8_t { Other, Collider, Box, Sphere, Capsule, Mesh, Terrain, Rigidbody };
+    static Kind KindOf(Component* c) {
+        static thread_local std::unordered_map<std::type_index, Kind> cache;
+        const std::type_index key(typeid(*c));
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+        Kind k = Kind::Other;
+        if (dynamic_cast<BoxCollider*>(c)) k = Kind::Box;
+        else if (dynamic_cast<SphereCollider*>(c)) k = Kind::Sphere;
+        else if (dynamic_cast<CapsuleCollider*>(c)) k = Kind::Capsule;
+        else if (dynamic_cast<MeshCollider*>(c)) k = Kind::Mesh;
+        else if (dynamic_cast<Collider*>(c)) k = Kind::Collider;
+        else if (dynamic_cast<Terrain*>(c)) k = Kind::Terrain;
+        else if (dynamic_cast<Rigidbody*>(c)) k = Kind::Rigidbody;
+        cache.emplace(key, k);
+        return k;
+    }
+
     static uint64_t BodySignature(GameObject& go) {
         uint64_t h = 1469598103934665603ull;
         h = HashMix(h, (uint64_t)go.layer);
         for (auto& c : go.Components()) {
-            if (auto* col = dynamic_cast<Collider*>(c.get())) {
-                h = HashMix(h, (uint64_t)c->id);
-                h = HashMix(h, col->center.x); h = HashMix(h, col->center.y); h = HashMix(h, col->center.z);
-                h = HashMix(h, col->isTrigger ? 1.0f : 0.0f);
-                h = HashMix(h, col->friction); h = HashMix(h, col->bounciness);
-                if (auto* b = dynamic_cast<BoxCollider*>(col)) { h = HashMix(h, b->size.x); h = HashMix(h, b->size.y); h = HashMix(h, b->size.z); }
-                if (auto* s = dynamic_cast<SphereCollider*>(col)) h = HashMix(h, s->radius);
-                if (auto* cp = dynamic_cast<CapsuleCollider*>(col)) { h = HashMix(h, cp->radius); h = HashMix(h, cp->height); }
-                if (auto* mc = dynamic_cast<MeshCollider*>(col)) {
-                    h = HashMix(h, (uint64_t)std::hash<std::string>()(mc->mesh));
-                    h = HashMix(h, mc->convex ? 1.0f : 0.0f);
-                }
-            } else if (auto* tr = dynamic_cast<Terrain*>(c.get())) {
+            const Kind kind = KindOf(c.get());
+            if (kind == Kind::Other) continue;
+            if (kind == Kind::Terrain) {
+                auto* tr = static_cast<Terrain*>(c.get());
                 h = HashMix(h, (uint64_t)c->id);
                 h = HashMix(h, (uint64_t)tr->revision);
                 h = HashMix(h, tr->size.x); h = HashMix(h, tr->size.y); h = HashMix(h, tr->size.z);
-            } else if (auto* rb = dynamic_cast<Rigidbody*>(c.get())) {
+            } else if (kind == Kind::Rigidbody) {
+                auto* rb = static_cast<Rigidbody*>(c.get());
                 h = HashMix(h, (uint64_t)c->id);
                 h = HashMix(h, rb->mass);
                 h = HashMix(h, rb->isKinematic ? 1.0f : 0.0f);
@@ -202,6 +214,25 @@ struct PhysicsWorld::Impl {
                 for (int i = 0; i < 3; ++i) {
                     h = HashMix(h, rb->freezePosition[i] ? 1.0f : 0.0f);
                     h = HashMix(h, rb->freezeRotationAxis[i] ? 1.0f : 0.0f);
+                }
+            } else {   // a collider of some kind
+                auto* col = static_cast<Collider*>(c.get());
+                h = HashMix(h, (uint64_t)c->id);
+                h = HashMix(h, col->center.x); h = HashMix(h, col->center.y); h = HashMix(h, col->center.z);
+                h = HashMix(h, col->isTrigger ? 1.0f : 0.0f);
+                h = HashMix(h, col->friction); h = HashMix(h, col->bounciness);
+                if (kind == Kind::Box) {
+                    auto* b = static_cast<BoxCollider*>(col);
+                    h = HashMix(h, b->size.x); h = HashMix(h, b->size.y); h = HashMix(h, b->size.z);
+                } else if (kind == Kind::Sphere) {
+                    h = HashMix(h, static_cast<SphereCollider*>(col)->radius);
+                } else if (kind == Kind::Capsule) {
+                    auto* cp = static_cast<CapsuleCollider*>(col);
+                    h = HashMix(h, cp->radius); h = HashMix(h, cp->height);
+                } else if (kind == Kind::Mesh) {
+                    auto* mc = static_cast<MeshCollider*>(col);
+                    h = HashMix(h, (uint64_t)std::hash<std::string>()(mc->mesh));
+                    h = HashMix(h, mc->convex ? 1.0f : 0.0f);
                 }
             }
         }
@@ -636,13 +667,23 @@ struct PhysicsWorld::Impl {
                 carried[id] = {FromB(b3Body_GetLinearVelocity(bi->second.id)), FromB(b3Body_GetAngularVelocity(bi->second.id))};
             RemoveBody(id);
         }
-        // Create bodies for new objects.
-        for (GameObject* go : scene.Objects()) {
-            if (bodies.contains(go->id) || !go->ActiveInHierarchy()) continue;
-            bool relevant = false;
-            for (auto& c : go->Components())
-                if (dynamic_cast<Collider*>(c.get()) || dynamic_cast<Terrain*>(c.get())) { relevant = true; break; }
-            if (relevant) CreateBody(*go);
+        // Create bodies for new objects: the owners of colliders and terrains, in object order (the per-type lists are
+        // cached by the scene, so this does not look at the other objects).
+        {
+            std::vector<GameObject*> owners;
+            const auto& colliders = scene.View<Collider>();
+            const auto& terrains = scene.View<Terrain>();
+            owners.reserve(colliders.size() + terrains.size());
+            for (Collider* c : colliders) owners.push_back(c->gameObject);
+            const size_t colliderOwners = owners.size();
+            for (Terrain* t : terrains) owners.push_back(t->gameObject);
+            auto before = [](const GameObject* a, const GameObject* b) { return a->CreationIndex() < b->CreationIndex(); };
+            if (colliderOwners > 0 && owners.size() > colliderOwners)
+                std::inplace_merge(owners.begin(), owners.begin() + (std::ptrdiff_t)colliderOwners, owners.end(), before);
+            for (GameObject* go : owners) {
+                if (bodies.contains(go->id) || !go->ActiveInHierarchy()) continue;
+                CreateBody(*go);
+            }
         }
 
         // Characters.
@@ -653,10 +694,10 @@ struct PhysicsWorld::Impl {
             if (!go || !cc || !cc->enabled || !go->ActiveInHierarchy() || CharacterSignature(*go, *cc) != ci.signature) removeChars.push_back(goId);
         }
         for (ObjectId id : removeChars) RemoveCharacter(id);
-        for (GameObject* go : scene.Objects()) {
+        for (CharacterController* cc : scene.FindAll<CharacterController>()) {
+            GameObject* go = cc->gameObject;
             if (characters.contains(go->id) || !go->ActiveInHierarchy()) continue;
-            if (auto* cc = go->GetComponent<CharacterController>())
-                if (cc->enabled) CreateCharacter(*go, *cc);
+            if (cc->enabled) CreateCharacter(*go, *cc);
         }
 
         // Joints.
@@ -670,11 +711,10 @@ struct PhysicsWorld::Impl {
             if (b3Joint_IsValid(joints[id].joint)) b3DestroyJoint(joints[id].joint, true);
             joints.erase(id);
         }
-        for (GameObject* go : scene.Objects()) {
+        for (Joint* j : scene.FindAll<Joint>()) {
+            GameObject* go = j->gameObject;
             if (!go->ActiveInHierarchy()) continue;
-            for (auto& c : go->Components())
-                if (auto* j = dynamic_cast<Joint*>(c.get()))
-                    if (j->enabled && !joints.contains(j->id)) CreateJoint(*go, *j);
+            if (j->enabled && !joints.contains(j->id)) CreateJoint(*go, *j);
         }
 
         for (auto& [goId, info] : bodies) {
