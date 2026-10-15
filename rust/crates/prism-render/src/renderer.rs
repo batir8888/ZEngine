@@ -9,19 +9,24 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use prism_assets::{AssetDatabase, Material, Mesh, Texture};
-use prism_core::{ObjectId, log_error};
+use prism_core::{Json, ObjectId, log_error};
 use prism_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, Vec4, clamp, lerp};
 use prism_scene::Scene;
-use prism_scene::components::{Light, MeshRenderer, ParticleSystem, PostSettings, Terrain};
+use prism_scene::components::{
+    Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain,
+};
 
 use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteVertex};
+use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage};
 use crate::gpu::Gpu;
 use crate::program::{
     BindKind, Blend, DepthMode, LayoutOverrides, PipelineCache, PipelineKey, Program, VertexKind, build_stage,
 };
 use crate::resources::{self, Cache, Fallbacks, GpuMesh, GpuTexture, SamplerRef, Samplers, View};
+use crate::shader::ShaderAsset;
 use crate::shader::{BUILTIN_SHADERS, PRISM_LIBRARY};
+use crate::shaders::ShaderLibrary;
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
@@ -76,6 +81,11 @@ pub struct ViewParams<'a> {
     /// Project settings: directional shadow cascades (1..4) and their distance.
     pub shadow_cascades: i32,
     pub shadow_distance: f32,
+    /// Project sorting layers after "Default" (sprites), and the transparency sort mode of 2D objects:
+    /// 0 default (depth along the view), 1 perspective (distance), 2 orthographic, 3 custom axis.
+    pub sorting_layers: Vec<String>,
+    pub transparency_sort_mode: i32,
+    pub transparency_sort_axis: Vec3,
 }
 
 impl Default for ViewParams<'_> {
@@ -100,6 +110,9 @@ impl Default for ViewParams<'_> {
             time: 0.0,
             shadow_cascades: 4,
             shadow_distance: 150.0,
+            sorting_layers: Vec::new(),
+            transparency_sort_mode: 0,
+            transparency_sort_axis: Vec3::UP,
         }
     }
 }
@@ -146,7 +159,9 @@ pub struct UiDrawData {
 struct Programs {
     mesh: Arc<Program>,
     mesh_inst: Arc<Program>,
+    skinned: Arc<Program>,
     shadow_inst: Arc<Program>,
+    shadow_skinned: Arc<Program>,
     sky: Arc<Program>,
     line: Arc<Program>,
     particle: Arc<Program>,
@@ -207,6 +222,11 @@ struct DrawRec {
     receive_shadows: bool,
     world: Mat4,
     normal: Mat4,
+    /// MeshRenderer per-renderer shader properties and keywords (custom shaders).
+    block: Option<Json>,
+    keywords: Vec<String>,
+    /// Skinned: the bone palette (bind pose * bone world), uploaded by every pass.
+    skin: Option<Arc<Vec<[f32; 16]>>>,
 }
 
 #[derive(Clone)]
@@ -342,6 +362,19 @@ pub struct Renderer {
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     post: PostTargets,
     post_time: f32,
+    shaders: ShaderLibrary,
+    custom: HashMap<String, Option<Arc<CustomProgram>>>,
+    shader_errors: HashMap<String, String>,
+    pub(crate) compute: HashMap<String, crate::compute::ComputeState>,
+    pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
+    pub(crate) next_compute_buffer: i32,
+    lod: crate::sprites::LodState,
+}
+
+/// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
+pub(crate) struct ComputeBinds {
+    pub cbs: Vec<(u32, UniformRef)>,
+    pub storage: Vec<(u32, u64, wgpu::Buffer)>,
 }
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -400,6 +433,8 @@ impl Renderer {
         let programs = Programs {
             mesh: prog("Mesh", "VSMesh", Some("PSMesh"))?,
             mesh_inst: prog("Mesh (instanced)", "VSMeshInst", Some("PSMesh"))?,
+            skinned: prog("Mesh (skinned)", "VSSkinned", Some("PSMesh"))?,
+            shadow_skinned: prog("Shadow (skinned)", "VSSkinned", None)?,
             shadow_inst: prog("Shadow (instanced)", "VSMeshInst", None)?,
             sky: prog("Sky", "VSSky", Some("PSSky"))?,
             line: prog("Line", "VSLine", Some("PSLine"))?,
@@ -432,6 +467,13 @@ impl Renderer {
             surface: None,
             post: PostTargets::default(),
             post_time: 0.0,
+            shaders: ShaderLibrary::default(),
+            custom: HashMap::new(),
+            shader_errors: HashMap::new(),
+            compute: HashMap::new(),
+            compute_buffers: HashMap::new(),
+            next_compute_buffer: 1,
+            lod: crate::sprites::LodState::default(),
             gpu,
         })
     }
@@ -778,7 +820,7 @@ impl Renderer {
 
     fn is_hidden(&self, scene: &Scene, go: ObjectId, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
         let layer = scene.get(go).map_or(0, |g| g.layer);
-        hidden.is_some_and(|h| h.contains(&go)) || ((mask >> (layer & 31)) & 1) == 0
+        hidden.is_some_and(|h| h.contains(&go)) || ((mask >> (layer & 31)) & 1) == 0 || self.lod.hidden.contains(&go)
     }
 
     /// Gathers this view's renderers once; the shadow passes and the main pass then work from the list.
@@ -788,13 +830,70 @@ impl Renderer {
             if !scene.active_in_hierarchy(go) || self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
                 continue;
             }
+            let mut block = None;
+            let mut keywords = Vec::new();
             let (mesh, mat, tint, cast, receive) = if let Some(mid) = scene.find_component::<MeshRenderer>(go)
                 && scene.component(mid).is_some_and(|e| e.enabled)
             {
                 let mr = scene.get_as::<MeshRenderer>(mid).expect("found");
                 let (mesh_ref, mat_ref, tint, cast, recv) =
                     (mr.mesh.clone(), mr.material.clone(), mr.tint, mr.cast_shadows, mr.receive_shadows);
+                if mr.property_block.as_object().is_some_and(|o| !o.is_empty()) {
+                    block = Some(mr.property_block.clone());
+                }
+                keywords = mr.keywords.clone();
                 (db.load_mesh(&mesh_ref), db.load_material(&mat_ref), tint, cast, recv)
+            } else if let Some(sid) = scene.find_component::<SkinnedMeshRenderer>(go)
+                && scene.component(sid).is_some_and(|e| e.enabled)
+            {
+                let sm = scene.get_as::<SkinnedMeshRenderer>(sid).expect("found");
+                let (mesh_ref, mat_ref, tint, cast, recv) =
+                    (sm.mesh.clone(), sm.material.clone(), sm.tint, sm.cast_shadows, sm.receive_shadows);
+                let bones = sm.bone_objects(scene);
+                let Some(mesh) = db.load_mesh(&mesh_ref) else { continue };
+                if mesh.bind_poses.is_empty() || bones.is_empty() {
+                    continue;
+                }
+                let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
+                if gpu.skin_vb.is_none() {
+                    continue; // mesh without skin data cannot be deformed
+                }
+                // Bone palette and bounds from the bone positions.
+                let joints = mesh.bind_poses.len().min(256);
+                let mut skin = vec![cb::mat(&Mat4::IDENTITY); joints];
+                let mut bounds = Aabb::default();
+                for (i, bone) in bones.iter().take(joints).enumerate() {
+                    if let Some(b) = bone {
+                        let w = scene.local_to_world(*b);
+                        skin[i] = cb::mat(&(mesh.bind_poses[i] * w));
+                        bounds.encapsulate_point(w.translation());
+                    }
+                }
+                if bounds.is_valid() && mesh.bounds.is_valid() {
+                    let pad = (mesh.bounds.extents().length() * 0.35).max(0.05);
+                    let p = Vec3::new(pad, pad, pad);
+                    let (lo, hi) = (bounds.min - p, bounds.max + p);
+                    bounds.encapsulate_point(lo);
+                    bounds.encapsulate_point(hi);
+                }
+                let mat = db.load_material(&mat_ref);
+                let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
+                self.frame_draws.push(DrawRec {
+                    go,
+                    mesh,
+                    gpu,
+                    mat,
+                    bounds,
+                    tint,
+                    cast_shadows: cast,
+                    receive_shadows: recv,
+                    world: Mat4::IDENTITY,
+                    normal: Mat4::IDENTITY,
+                    block: None,
+                    keywords: Vec::new(),
+                    skin: Some(Arc::new(skin)),
+                });
+                continue;
             } else if let Some(tid) = scene.find_component::<Terrain>(go)
                 && scene.component(tid).is_some_and(|e| e.enabled)
             {
@@ -803,7 +902,6 @@ impl Renderer {
                 let mesh = db.terrain_mesh(tid, terrain);
                 (Some(mesh), db.load_material(&mat_ref), Color::WHITE, true, true)
             } else {
-                // Skinned meshes are drawn once animation is ported (prism-anim).
                 continue;
             };
             let Some(mesh) = mesh else { continue };
@@ -822,6 +920,9 @@ impl Renderer {
                 receive_shadows: receive,
                 world,
                 normal: scene.normal_matrix(go),
+                block,
+                keywords,
+                skin: None,
             });
         }
     }
@@ -857,10 +958,12 @@ impl Renderer {
             true
         };
         // One instanced draw per mesh (depth only: materials and draw order do not matter).
-        let mut batch: Vec<usize> = match casters {
+        let all: Vec<usize> = match casters {
             Some(list) => list.iter().copied().filter(|&i| visible(&self.frame_draws[i])).collect(),
             None => (0..self.frame_draws.len()).filter(|&i| visible(&self.frame_draws[i])).collect(),
         };
+        let (skinned, mut batch): (Vec<usize>, Vec<usize>) =
+            all.into_iter().partition(|&i| self.frame_draws[i].skin.is_some());
         batch.sort_by_key(|&i| self.frame_draws[i].gpu.id);
         let mut draws = Vec::new();
         if !batch.is_empty() {
@@ -890,6 +993,32 @@ impl Renderer {
                 });
                 i += n;
             }
+        }
+        // Skinned casters: one draw each with their bone palette (vertices are already in world space).
+        for i in skinned {
+            let (gpu, skin) = (self.frame_draws[i].gpu.clone(), self.frame_draws[i].skin.clone().expect("skinned"));
+            let mut o = ObjectCb::zeroed();
+            o.world = cb::mat(&Mat4::IDENTITY);
+            let obj_ref = self.push_cb(&o);
+            let bones = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
+            let program = self.programs.shadow_skinned.clone();
+            let mut key = PipelineKey::new(&program, VertexKind::Skinned, None, Some(SHADOW_FORMAT));
+            key.depth_bias = 1500;
+            key.slope_bias_milli = 2000;
+            let pipeline = self.pipeline(&program, &key);
+            let (bind_group, offsets) =
+                self.bind(&program, &Binds::default().cb(0, frame_ref).cb(1, obj_ref).cb(4, bones));
+            draws.push(Prepared {
+                pipeline,
+                bind_group,
+                offsets,
+                vbs: vec![(gpu.vb.clone(), 0), (gpu.skin_vb.clone().expect("skin buffer"), 0)],
+                ib: Some(gpu.ib.clone()),
+                count: gpu.index_count,
+                first: 0,
+                instances: 0..1,
+                scissor: None,
+            });
         }
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
@@ -1056,6 +1185,7 @@ impl Renderer {
         self.stats.lights = lights.len() as i32;
         {
             let _g = prism_platform::profile!("Render.Gather");
+            self.lod = crate::sprites::compute_lods(db, scene, vp);
             self.gather_draws(db, scene, vp);
         }
 
@@ -1264,6 +1394,8 @@ impl Renderer {
             rec: usize,
             mat: Arc<Material>,
             dist: f32,
+            /// Custom shader (None: built-in Standard/Unlit).
+            shader: Option<Arc<ShaderAsset>>,
         }
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
@@ -1274,14 +1406,21 @@ impl Renderer {
             }
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
             let dist = (r.world.translation() - vp.camera_pos).length();
-            let item = Item { rec: i, mat, dist };
-            if item.mat.blend_mode == 2 { transparent.push(item) } else { opaque.push(item) }
+            let shader = Material::is_custom_shader(&mat.shader).then(|| self.shaders.load(db, &mat.shader)).flatten();
+            let item = Item { rec: i, mat, dist, shader };
+            if item.mat.blend_mode == 2 || item.shader.as_ref().is_some_and(|s| s.transparent()) {
+                transparent.push(item)
+            } else {
+                opaque.push(item)
+            }
         }
         transparent.sort_by(|a, b| b.dist.total_cmp(&a.dist));
         // Opaque objects grouped by material and mesh (fewer state changes), near to far within a group.
         opaque.sort_by(|a, b| {
-            (Arc::as_ptr(&a.mat) as usize)
-                .cmp(&(Arc::as_ptr(&b.mat) as usize))
+            let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
+            sp(a)
+                .cmp(&sp(b))
+                .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
                 .then(self.frame_draws[a.rec].gpu.id.cmp(&self.frame_draws[b.rec].gpu.id))
                 .then(a.dist.total_cmp(&b.dist))
         });
@@ -1358,10 +1497,21 @@ impl Renderer {
                            overlay: bool,
                            out: &mut Vec<Prepared>| {
             let it = &items[at];
+            if let Some(shader) = &it.shader
+                && n == 1
+                && this.frame_draws[it.rec].skin.is_none()
+                && !overdraw
+                && !overlay
+                && draw_mode != DrawMode::Wireframe
+                && this.prepare_custom(db, shader, &it.mat, it.rec, main_format, &shared, out)
+            {
+                return;
+            }
             let r = &this.frame_draws[it.rec];
             let (gpu, tint, receive, world, normal, tris, go) =
                 (r.gpu.clone(), r.tint, r.receive_shadows, r.world, r.normal, (r.mesh.indices.len() / 3) as i32, r.go);
             let instanced = n >= 2;
+            let skin = r.skin.clone();
             let mut o = ObjectCb::zeroed();
             if instanced {
                 o.world = cb::mat(&Mat4::IDENTITY);
@@ -1371,16 +1521,19 @@ impl Renderer {
                 o.world_inv_t = cb::mat(&normal);
             }
             o.tint = cb::color(tint);
-            o.lod_fade = [1.0, 0.0, if receive { 0.0 } else { 1.0 }, 0.0];
+            let (fade, invert) =
+                if instanced { (1.0, false) } else { this.lod.fade.get(&go).copied().unwrap_or((1.0, false)) };
+            o.lod_fade = [fade, if invert { 1.0 } else { 0.0 }, if receive { 0.0 } else { 1.0 }, 0.0];
             let obj_ref = this.push_cb(&o);
             let (mat_ref, views, sampler) = material(this, db, &it.mat);
-            let program = if instanced { this.programs.mesh_inst.clone() } else { this.programs.mesh.clone() };
-            let mut key = PipelineKey::new(
-                &program,
-                if instanced { VertexKind::MeshInstanced } else { VertexKind::Mesh },
-                Some(main_format),
-                Some(DEPTH_FORMAT),
-            );
+            let (program, vertex) = if skin.is_some() {
+                (this.programs.skinned.clone(), VertexKind::Skinned)
+            } else if instanced {
+                (this.programs.mesh_inst.clone(), VertexKind::MeshInstanced)
+            } else {
+                (this.programs.mesh.clone(), VertexKind::Mesh)
+            };
+            let mut key = PipelineKey::new(&program, vertex, Some(main_format), Some(DEPTH_FORMAT));
             key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
             if overdraw {
                 key.blend = Blend::Additive;
@@ -1409,8 +1562,16 @@ impl Renderer {
             for (reg, v) in &views {
                 binds = binds.tex(*reg, v);
             }
+            if let Some(skin) = &skin {
+                // Skinned vertices are already in world space.
+                let bones = this.uniforms.push(&this.gpu.device, bytemuck::cast_slice(skin), 256 * 64);
+                binds = binds.cb(4, bones);
+            }
             let (bind_group, offsets) = this.bind(&program, &binds);
             let mut vbs = vec![(gpu.vb.clone(), 0)];
+            if let Some(skin_vb) = gpu.skin_vb.as_ref().filter(|_| skin.is_some()) {
+                vbs.push((skin_vb.clone(), 0));
+            }
             if instanced {
                 let inst: Vec<InstanceData> = (at..at + n)
                     .map(|k| {
@@ -1431,7 +1592,6 @@ impl Renderer {
                 instances: 0..n as u32,
                 scissor: None,
             });
-            let _ = go;
             this.stats.draw_calls += 1;
             this.stats.objects += n as i32;
             this.stats.triangles += tris * n as i32;
@@ -1448,7 +1608,13 @@ impl Renderer {
             // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow receiving.
             let same = |this: &Self, a: &Item, b: &Item| {
                 let (ra, rb) = (&this.frame_draws[a.rec], &this.frame_draws[b.rec]);
-                ra.gpu.id == rb.gpu.id
+                a.shader.is_none()
+                    && b.shader.is_none()
+                    && ra.skin.is_none()
+                    && rb.skin.is_none()
+                    && !this.lod.fade.contains_key(&ra.go)
+                    && !this.lod.fade.contains_key(&rb.go)
+                    && ra.gpu.id == rb.gpu.id
                     && Arc::ptr_eq(&a.mat, &b.mat)
                     && ra.receive_shadows == rb.receive_shadows
                     && ra.tint == rb.tint
@@ -1483,6 +1649,106 @@ impl Renderer {
             }
             if overlay_frame.chunk == frame_ref.chunk {
                 main.append(&mut overlay);
+            }
+        }
+
+        // ---- sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written
+        {
+            let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
+            let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
+            let mut verts: Vec<SpriteVertex> = Vec::new();
+            // (texture view, point filter, vertex count)
+            let mut batches: Vec<(Option<Arc<Texture>>, bool, u32)> = Vec::new();
+            for id in order {
+                let go = scene.component_owner(id).expect("live");
+                if self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
+                    continue;
+                }
+                let world = scene.local_to_world(go);
+                let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
+                let tex = if sp.sprite.is_empty() { None } else { db.load_texture(&sp.sprite.clone()) };
+                let (cols, rows) = (sp.columns.max(1), sp.rows.max(1));
+                let (mut w, mut h) = (1.0f32, 1.0f32);
+                if let Some(t) = &tex {
+                    let ppu = sp.pixels_per_unit.max(0.001);
+                    w = t.width as f32 / cols as f32 / ppu;
+                    h = t.height as f32 / rows as f32 / ppu;
+                }
+                let frame = sp.frame.clamp(0, cols * rows - 1);
+                let mut u0 = (frame % cols) as f32 / cols as f32;
+                let mut u1 = u0 + 1.0 / cols as f32;
+                let mut v0 = (frame / cols) as f32 / rows as f32;
+                let mut v1 = v0 + 1.0 / rows as f32;
+                if let Some(t) = tex.as_ref().filter(|_| cols > 1 || rows > 1) {
+                    // Keep filtering from bleeding into the neighbouring cells of a sheet.
+                    let (iu, iv) = (0.5 / t.width as f32, 0.5 / t.height as f32);
+                    u0 += iu;
+                    u1 -= iu;
+                    v0 += iv;
+                    v1 -= iv;
+                }
+                if sp.flip_x {
+                    std::mem::swap(&mut u0, &mut u1);
+                }
+                if sp.flip_y {
+                    std::mem::swap(&mut v0, &mut v1);
+                }
+                let q = [
+                    world.transform_point(Vec3::new(-w * 0.5, h * 0.5, 0.0)),
+                    world.transform_point(Vec3::new(w * 0.5, h * 0.5, 0.0)),
+                    world.transform_point(Vec3::new(w * 0.5, -h * 0.5, 0.0)),
+                    world.transform_point(Vec3::new(-w * 0.5, -h * 0.5, 0.0)),
+                ];
+                let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+                let c = sp.color;
+                let rgb = [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b)];
+                for k in [0, 1, 2, 0, 2, 3] {
+                    verts.push(SpriteVertex {
+                        pos: [q[k].x, q[k].y, q[k].z],
+                        uv: uv[k],
+                        color: [rgb[0], rgb[1], rgb[2], c.a],
+                    });
+                }
+                let point = sp.point_filter;
+                match batches.last_mut() {
+                    Some(b) if b.1 == point && b.0.as_ref().map(Arc::as_ptr) == tex.as_ref().map(Arc::as_ptr) => {
+                        b.2 += 6
+                    }
+                    _ => batches.push((tex, point, 6)),
+                }
+            }
+            if !verts.is_empty() {
+                let stream = self.push_stream(bytemuck::cast_slice(&verts));
+                let program = self.programs.particle.clone();
+                let mut key = PipelineKey::new(&program, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
+                key.cull = None;
+                key.depth_mode = DepthMode::Test;
+                key.blend = Blend::Alpha;
+                let pipeline = self.pipeline(&program, &key);
+                let mut first = 0;
+                for (tex, point, count) in batches {
+                    let view = tex
+                        .as_ref()
+                        .and_then(|t| self.gpu_texture(t))
+                        .map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone());
+                    let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+                    let sampler = if point { self.samplers.point.clone() } else { self.samplers.ui.clone() };
+                    let binds = Binds::default().cb(0, frame_ref).tex(0, &view).sam(2, &sampler);
+                    let (bind_group, offsets) = self.bind(&program, &binds);
+                    main.push(Prepared {
+                        pipeline: pipeline.clone(),
+                        bind_group,
+                        offsets,
+                        vbs: vec![stream.clone()],
+                        ib: None,
+                        count,
+                        first,
+                        instances: 0..1,
+                        scissor: None,
+                    });
+                    self.stats.draw_calls += 1;
+                    first += count;
+                }
             }
         }
 
@@ -1628,6 +1894,209 @@ impl Renderer {
         self.submit(enc);
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
+    }
+
+    // ------------------------------------------------------------------ custom shaders
+
+    /// The shader assets of the project (loaded and cached by the renderer).
+    pub fn shaders(&mut self) -> &mut ShaderLibrary {
+        &mut self.shaders
+    }
+
+    pub(crate) fn shader_errors_mut(&mut self) -> &mut HashMap<String, String> {
+        &mut self.shader_errors
+    }
+
+    pub(crate) fn push_uniform_bytes(&mut self, data: &[u8]) -> UniformRef {
+        self.uniforms.push(&self.gpu.device, data, 0)
+    }
+
+    pub(crate) fn submit_encoder(&mut self, enc: wgpu::CommandEncoder) {
+        self.submit(enc);
+    }
+
+    /// Bind group of a compute program (constant buffers with dynamic offsets, storage buffers).
+    pub(crate) fn bind_compute(&mut self, program: &Program, binds: &ComputeBinds) -> (wgpu::BindGroup, Vec<u32>) {
+        let mut offsets = Vec::new();
+        /// A constant buffer (arena chunk, size) or a storage buffer.
+        enum Src {
+            Cb(u32, u64),
+            Storage(wgpu::Buffer),
+        }
+        let mut entries_src: Vec<(u32, Src)> = Vec::new();
+        for b in &program.bindings {
+            match &b.kind {
+                BindKind::Uniform { size } => {
+                    let r = binds
+                        .cbs
+                        .iter()
+                        .find(|(reg, _)| *reg == b.binding)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| self.uniforms.push(&self.gpu.device, &[], *size as usize));
+                    offsets.push(r.offset);
+                    entries_src.push((b.binding, Src::Cb(r.chunk, *size)));
+                }
+                BindKind::Storage { .. } => {
+                    let buf = binds
+                        .storage
+                        .iter()
+                        .find(|(reg, _, _)| *reg == b.binding)
+                        .map(|(_, _, buf)| buf.clone())
+                        .unwrap_or_else(|| {
+                            self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("empty storage"),
+                                size: 16,
+                                usage: wgpu::BufferUsages::STORAGE,
+                                mapped_at_creation: false,
+                            })
+                        });
+                    entries_src.push((b.binding, Src::Storage(buf)));
+                }
+                _ => {}
+            }
+        }
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = entries_src
+            .iter()
+            .map(|(binding, r)| wgpu::BindGroupEntry {
+                binding: *binding,
+                resource: match r {
+                    Src::Cb(chunk, size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.uniforms.buffer(*chunk),
+                        offset: 0,
+                        size: wgpu::BufferSize::new(*size),
+                    }),
+                    Src::Storage(buf) => buf.as_entire_binding(),
+                },
+            })
+            .collect();
+        let group = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(&program.name),
+            layout: &program.bind_group_layout,
+            entries: &entries,
+        });
+        (group, offsets)
+    }
+
+    /// Last compile error of a shader asset (empty when it compiled).
+    pub fn shader_error(&self, project_path: &str) -> &str {
+        self.shader_errors.get(project_path).map_or("", String::as_str)
+    }
+
+    fn custom_program(
+        &mut self,
+        db: &AssetDatabase,
+        shader_ref: &str,
+        s: &ShaderAsset,
+        active: &[String],
+    ) -> Option<Arc<CustomProgram>> {
+        let key = custom::variant_key(shader_ref, self.shaders.stamp(db, shader_ref), active);
+        if let Some(p) = self.custom.get(&key) {
+            return p.clone();
+        }
+        let built = match custom::build(&self.gpu.device, db, s, active) {
+            Ok(p) => {
+                self.shader_errors.remove(&s.path);
+                Some(Arc::new(p))
+            }
+            Err(e) => {
+                log_error!("Shader '{}' failed to compile:\n{e}", s.name);
+                self.shader_errors.insert(s.path.clone(), e);
+                None
+            }
+        };
+        self.custom.insert(key, built.clone());
+        built
+    }
+
+    /// One draw with a material's own shader; false when the shader cannot be used (the built-in path draws it).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_custom(
+        &mut self,
+        db: &mut AssetDatabase,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        rec: usize,
+        color: wgpu::TextureFormat,
+        shared: &dyn Fn(Binds) -> Binds,
+        out: &mut Vec<Prepared>,
+    ) -> bool {
+        let (keywords, block) = (self.frame_draws[rec].keywords.clone(), self.frame_draws[rec].block.clone());
+        let active = custom::active_keywords(s, mat, &keywords);
+        let Some(cp) = self.custom_program(db, &mat.shader, s, &active) else { return false };
+        let r = &self.frame_draws[rec];
+        let (gpu, world, normal, tint, receive, tris) =
+            (r.gpu.clone(), r.world, r.normal, r.tint, r.receive_shadows, (r.mesh.indices.len() / 3) as i32);
+        let mut o = ObjectCb::zeroed();
+        o.world = cb::mat(&world);
+        o.world_inv_t = cb::mat(&normal);
+        o.tint = cb::color(tint);
+        o.lod_fade = [1.0, 0.0, if receive { 0.0 } else { 1.0 }, 0.0];
+        let obj_ref = self.push_cb(&o);
+        let (values, textures) = custom::property_values(s, mat, block.as_ref());
+        let props_ref = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
+        let mut binds = shared(Binds::default())
+            .cb(1, obj_ref)
+            .cb(2, props_ref)
+            .sam(0, &self.samplers.linear.clone())
+            .sam(1, &self.samplers.shadow.clone());
+        for (i, t) in textures.iter().enumerate() {
+            let reg = 4 + i as u32;
+            let (view, sampler) = match t.strip_prefix("default:") {
+                Some(d) => (
+                    match d {
+                        "black" => self.fallbacks.black.clone(),
+                        "gray" | "grey" => self.fallbacks.gray.clone(),
+                        "bump" => self.fallbacks.bump.clone(),
+                        _ => self.fallbacks.white.clone(),
+                    },
+                    self.samplers.linear.clone(),
+                ),
+                None => match db.load_texture(t).and_then(|tex| self.gpu_texture(&tex).map(|g| (g, tex))) {
+                    Some((g, tex)) => (
+                        if tex.srgb { g.view.clone() } else { g.view_linear.clone() },
+                        self.samplers.for_texture(&self.gpu.device, &tex),
+                    ),
+                    None => (self.fallbacks.white.clone(), self.samplers.linear.clone()),
+                },
+            };
+            binds = binds.tex(reg, &view).sam(reg, &sampler);
+        }
+        let program = cp.program.clone();
+        let mut key = PipelineKey::new(&program, VertexKind::MeshMapped(cp.inputs), Some(color), Some(DEPTH_FORMAT));
+        key.cull = match s.cull {
+            0 => None,
+            1 => Some(wgpu::Face::Front),
+            _ => Some(wgpu::Face::Back),
+        };
+        key.blend = match s.blend {
+            1 => Blend::Alpha,
+            2 => Blend::Additive,
+            3 => Blend::Premultiplied,
+            _ => Blend::Opaque,
+        };
+        key.depth_mode = match (s.ztest == 1, s.zwrite) {
+            (false, true) => DepthMode::TestWrite,
+            (false, false) => DepthMode::Test,
+            (true, true) => DepthMode::AlwaysWrite,
+            (true, false) => DepthMode::Off,
+        };
+        let pipeline = self.pipeline(&program, &key);
+        let (bind_group, offsets) = self.bind(&program, &binds);
+        out.push(Prepared {
+            pipeline,
+            bind_group,
+            offsets,
+            vbs: vec![(gpu.vb.clone(), 0)],
+            ib: Some(gpu.ib.clone()),
+            count: gpu.index_count,
+            first: 0,
+            instances: 0..1,
+            scissor: None,
+        });
+        self.stats.draw_calls += 1;
+        self.stats.objects += 1;
+        self.stats.triangles += tris;
+        true
     }
 
     // ------------------------------------------------------------------ post-processing
@@ -1923,6 +2392,9 @@ impl Renderer {
     pub fn reload_shaders(&mut self) {
         self.pipelines.clear();
         self.bind_groups.clear();
+        self.custom.clear();
+        self.shaders.clear();
+        self.compute.clear();
     }
 
     /// Logs a failure of the built-in shader compile (used by callers that want to continue without a renderer).

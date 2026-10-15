@@ -112,6 +112,61 @@ fn merge(stages: &[Vec<Binding>]) -> Vec<Binding> {
     map.into_values().collect()
 }
 
+/// HLSL semantics of the `Input` variables of a SPIR-V module compiled with `-fspv-reflect`: (semantic in upper
+/// case, location). Built-ins (SV_*) have no location and are left out.
+pub fn input_semantics(words: &[u32]) -> Vec<(String, u32)> {
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const DECORATION_LOCATION: u32 = 30;
+    const DECORATION_USER_SEMANTIC: u32 = 5635;
+    const STORAGE_INPUT: u32 = 1;
+    let mut locations: HashMap<u32, u32> = HashMap::new();
+    let mut semantics: HashMap<u32, String> = HashMap::new();
+    let mut inputs = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let op = words[i] & 0xFFFF;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        let w = &words[i..i + count];
+        match op {
+            OP_DECORATE if count >= 4 && w[2] == DECORATION_LOCATION => {
+                locations.insert(w[1], w[3]);
+            }
+            OP_DECORATE_STRING if count >= 4 && w[2] == DECORATION_USER_SEMANTIC => {
+                let bytes: Vec<u8> = w[3..].iter().flat_map(|x| x.to_le_bytes()).take_while(|&b| b != 0).collect();
+                semantics.insert(w[1], String::from_utf8_lossy(&bytes).to_ascii_uppercase());
+            }
+            OP_VARIABLE if count >= 4 && w[3] == STORAGE_INPUT => inputs.push(w[2]),
+            _ => {}
+        }
+        i += count;
+    }
+    let mut out: Vec<(String, u32)> =
+        inputs.into_iter().filter_map(|id| Some((semantics.get(&id)?.clone(), *locations.get(&id)?))).collect();
+    out.sort_by_key(|(_, l)| *l);
+    out
+}
+
+/// Locations of POSITION, NORMAL and TEXCOORD0 in a vertex shader's inputs (255: not read), or the semantic
+/// that a mesh does not provide.
+pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], String> {
+    let mut loc = [255u8; 3];
+    for (sem, l) in semantics {
+        let slot = match sem.as_str() {
+            "POSITION" | "POSITION0" => 0,
+            "NORMAL" | "NORMAL0" => 1,
+            "TEXCOORD" | "TEXCOORD0" => 2,
+            other => return Err(format!("the vertex input must use POSITION, NORMAL and TEXCOORD0 (found {other})")),
+        };
+        loc[slot] = *l as u8;
+    }
+    Ok(loc)
+}
+
 /// A compiled stage: the naga module and its entry point.
 pub struct StageCode {
     pub module: wgpu::ShaderModule,
@@ -220,8 +275,23 @@ fn cache_dir() -> PathBuf {
 
 /// HLSL -> SPIR-V through the on-disk cache.
 pub fn compile_cached(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
+    cached(source, entry, stage, defines, false)
+}
+
+/// HLSL -> SPIR-V with semantic decorations (see [`input_semantics`]), through the cache.
+pub fn compile_cached_reflect(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
+    cached(source, entry, stage, defines, true)
+}
+
+fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> Result<Vec<u32>, String> {
     let defs = defines.join(";");
-    let key = hash_parts(&[source, entry, &format!("{stage:?}"), &defs, "dxc-spirv-1"]);
+    let key = hash_parts(&[
+        source,
+        entry,
+        &format!("{stage:?}"),
+        &defs,
+        if reflect { "dxc-spirv-reflect-1" } else { "dxc-spirv-1" },
+    ]);
     let file = cache_dir().join(format!("{key:016x}.spv"));
     if let Ok(bytes) = std::fs::read(&file)
         && !bytes.is_empty()
@@ -229,7 +299,11 @@ pub fn compile_cached(source: &str, entry: &str, stage: Stage, defines: &[String
     {
         return Ok(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect());
     }
-    let words = dxc::compile(source, entry, stage, defines)?;
+    let words = if reflect {
+        dxc::compile_reflect(source, entry, stage, defines)?
+    } else {
+        dxc::compile(source, entry, stage, defines)?
+    };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -339,6 +413,8 @@ pub enum VertexKind {
     None,
     /// Position, normal, uv (prism_assets::Vertex).
     Mesh,
+    /// Mesh vertices read by a shader with its own input order: locations of position, normal, uv (255: unused).
+    MeshMapped([u8; 3]),
     /// Mesh vertices plus a per-instance stream: world rows, normal rows.
     MeshInstanced,
     /// Mesh vertices plus a second stream of joint indices (u8 x4) and weights.
@@ -370,6 +446,7 @@ impl VertexKind {
         match self {
             VertexKind::None => Vec::new(),
             VertexKind::Mesh => vec![vertex(32, &MESH_ATTRS)],
+            VertexKind::MeshMapped(loc) => vec![vertex(32, mapped_attributes(loc))],
             VertexKind::MeshInstanced => vec![
                 vertex(32, &MESH_ATTRS),
                 wgpu::VertexBufferLayout {
@@ -384,6 +461,27 @@ impl VertexKind {
             VertexKind::Ui => vec![vertex(32, &UI_ATTRS)],
         }
     }
+}
+
+/// Mesh attributes at the given locations (kept for the life of the process: one per distinct mapping).
+fn mapped_attributes(loc: [u8; 3]) -> &'static [wgpu::VertexAttribute] {
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<HashMap<[u8; 3], &'static [wgpu::VertexAttribute]>>> = LazyLock::new(Default::default);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    c.entry(loc).or_insert_with(|| {
+        let all = [
+            (wgpu::VertexFormat::Float32x3, 0u64),
+            (wgpu::VertexFormat::Float32x3, 12),
+            (wgpu::VertexFormat::Float32x2, 24),
+        ];
+        let attrs: Vec<wgpu::VertexAttribute> = all
+            .iter()
+            .zip(loc)
+            .filter(|(_, l)| *l != 255)
+            .map(|(&(format, offset), l)| wgpu::VertexAttribute { format, offset, shader_location: l as u32 })
+            .collect();
+        Box::leak(attrs.into_boxed_slice())
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

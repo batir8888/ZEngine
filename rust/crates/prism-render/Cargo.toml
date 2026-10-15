@@ -20,4 +20,5 @@ bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+bytemuck = "1"
 image = { workspace = true, features = ["png"] }

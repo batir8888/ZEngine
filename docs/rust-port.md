@@ -9,13 +9,15 @@ Decisions:
 - **New workspace, module by module** — no C++/Rust FFI bridge; each crate is ported with its tests
   (C++ smoke tests become `cargo test` integration tests).
 - **Rendering on wgpu** (D3D12 / Vulkan / Metal). The D3D11 renderer and the D3D11-on-Vulkan shim
-  (`engine/src/gpu`) are not ported. HLSL shaders go through naga or are rewritten in WGSL.
+  (`engine/src/gpu`) are not ported. HLSL stays the only shader language: DXC compiles it to SPIR-V,
+  naga reads that into wgpu (see "Shaders" below).
 - **C# scripting stays.** .NET is hosted from Rust through hostfxr; `managed/` and the packages are
   kept, `ScriptBridge` / `Interop.h` become a Rust `extern "C"` surface with the same layout.
 - Data formats (scenes, prefabs, `.meta`, project settings) stay byte-compatible, so existing
   projects open in both engines during the transition.
 
-Build and test:
+Build and test (the renderer needs DXC with SPIR-V output: `scripts/fetch-dxc.ps1` installs the
+official release into `rust/.dxc`; the Windows SDK's dxc.exe has no SPIR-V code generation):
 
 ```bash
 cd rust && cargo test && cargo clippy --all-targets
@@ -31,7 +33,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-scene` | Scene, Archive, Components, SceneSerializer | done |
 | `prism-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
 | `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
-| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | |
+| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger: with the editor) |
 | `prism-physics` | Physics, Physics2D | |
 | `prism-anim` | Animation, Model (glTF) | |
 | `prism-audio` | Audio (miniaudio -> cpal) | |
@@ -75,6 +77,19 @@ add Animators), and Font moves to `prism-ui`.
 - **Project.** `PackageManager` is caller-owned; `resolve` computes the mounts and the caller hands
   them to `AssetDatabase::set_package_mounts`. Archives are read with the `zip` / `tar` crates.
 
+- **Shaders.** Built-in HLSL lives in `prism-render/shaders/` (the C++ sources, unchanged apart from
+  one line). DXC runs as a process (`PRISM_DXC`, next to the executable, `rust/.dxc`, PATH) with
+  `-fvk-use-dx-layout`; its output is cached in `%LOCALAPPDATA%/PrismEngine/ShaderCache`. D3D
+  registers map to one bind group: `b`, `t`, `s`, `u` at bindings 0, 16, 64, 96. naga's SPIR-V
+  front end must not flip Y (`adjust_coordinate_space: false`): DXC output is already in D3D/wgpu
+  clip space. Layouts come from naga reflection; constant buffers are bound with dynamic offsets
+  into a per-submission arena. Vertex inputs of `.shader` assets are matched by semantic (a second
+  DXC run with `-fspv-reflect`), as the D3D input layout did.
+- **Renderer.** Draws of a pass are prepared (pipeline, bind group, buffers) and then recorded. GPU
+  copies of meshes and textures are keyed by the shared asset and dropped when it is gone; texture
+  mip chains are built on the CPU (D3D had GenerateMips). The window is presented by drawing the
+  back buffer into the surface. The smoke scene matches the C++ frame within 1.4/255 on average.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -85,5 +100,12 @@ add Animators), and Font moves to `prism-ui`.
 - BC1/BC3 compression uses `texpresso` instead of stb_dxt: same formats and mip chain, but the
   encoded blocks are not bit-identical. Images are decoded with the `image` crate instead of
   stb_image.
+- `CalculateLevelOfDetail` (debug Mipmaps draw mode) has no naga path: the LOD is estimated from
+  derivatives. The `.shader` property header pads scalars with `float` + `float2` instead of
+  `float3` (same bytes; naga rejects a misaligned vec3).
+- Wireframe draw modes need `POLYGON_MODE_LINE` (desktop GPUs have it); BC textures need
+  `TEXTURE_COMPRESSION_BC` (otherwise they are not drawn).
+- Not ported yet: the frame debugger (capture of draw events) and per-pass GPU timers, which come
+  with the editor; tilemaps are drawn once the tilemap module is ported.
 - Not ported with the asset database yet, because they belong to later crates: model, animation,
-  controller, audio-settings, mixer and shader loading, and `CreateScriptAsset` (script templates).
+  controller, audio-settings and mixer loading, and `CreateScriptAsset` (script templates).

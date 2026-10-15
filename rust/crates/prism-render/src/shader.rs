@@ -545,19 +545,35 @@ pub fn expand_includes(
             return Err(format!("{file}: #include nested too deeply"));
         }
         out.push_str(&format!("#line {first_line} \"{file}\"\n"));
-        for (i, line) in src.lines().enumerate() {
+        // The logical position, following `#line` directives of the source itself (generated headers use one).
+        let (mut line_no, mut cur_file) = (first_line, file.to_owned());
+        for line in src.lines() {
             let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix("#line") {
+                let mut parts = rest.split_whitespace();
+                if let Some(n) = parts.next().and_then(|n| n.parse::<usize>().ok()) {
+                    line_no = n;
+                    if let Some(f) = parts.next() {
+                        cur_file = f.trim_matches('"').to_owned();
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                }
+            }
             if let Some(rest) = t.strip_prefix("#include") {
                 let rest = rest.trim();
                 let name = rest.trim_matches(|c| c == '"' || c == '<' || c == '>');
-                let (text, resolved) = resolve(name, file)
-                    .ok_or_else(|| format!("{file}({}): cannot open include file '{name}'", first_line + i))?;
+                let (text, resolved) = resolve(name, &cur_file)
+                    .ok_or_else(|| format!("{cur_file}({line_no}): cannot open include file '{name}'"))?;
                 go(&text, &resolved, 1, depth + 1, resolve, out)?;
-                out.push_str(&format!("#line {} \"{file}\"\n", first_line + i + 1));
+                line_no += 1;
+                out.push_str(&format!("#line {line_no} \"{cur_file}\"\n"));
                 continue;
             }
             out.push_str(line);
             out.push('\n');
+            line_no += 1;
         }
         Ok(())
     }
