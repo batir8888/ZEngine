@@ -22,6 +22,9 @@ prism-anim = { path = "crates/prism-anim" }
 prism-audio = { path = "crates/prism-audio" }
 prism-nav = { path = "crates/prism-nav" }
 prism-tilemap = { path = "crates/prism-tilemap" }
+prism-render = { path = "crates/prism-render" }
+prism-script = { path = "crates/prism-script" }
+prism-ui = { path = "crates/prism-ui" }
 rand = "0.8"
 tempfile = "3"
 winit = "0.30"
@@ -40,6 +43,7 @@ libc = "0.2"
 rapier3d = "0.36"
 rapier2d = "0.36"
 cpal = "0.18"
+ab_glyph = "0.2"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
 
 [profile.release]

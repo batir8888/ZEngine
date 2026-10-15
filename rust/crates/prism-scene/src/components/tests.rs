@@ -60,6 +60,13 @@ const ALL: &[&str] = &[
     "AudioListener",
     "AudioReverbZone",
     "Animator",
+    "Canvas",
+    "RectTransform",
+    "UIImage",
+    "UIText",
+    "UIButton",
+    "UIToggle",
+    "UISlider",
     "Script",
 ];
 

@@ -2227,6 +2227,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-script"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "prism-assets",
+ "prism-core",
+ "prism-math",
+ "prism-project",
+ "prism-scene",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "prism-tilemap"
 version = "0.1.0"
 dependencies = [
@@ -2234,6 +2248,21 @@ dependencies = [
  "prism-core",
  "prism-math",
  "prism-physics",
+ "prism-scene",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "prism-ui"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "prism-assets",
+ "prism-core",
+ "prism-math",
+ "prism-platform",
+ "prism-render",
  "prism-scene",
  "serde_json",
  "tempfile",
