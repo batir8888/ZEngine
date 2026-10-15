@@ -5,6 +5,7 @@
 
 #include "prism/Assets.h"
 #include "prism/Components.h"
+#include "prism/DirectoryWatcher.h"
 #include "prism/Engine.h"
 #include "prism/ImageIO.h"
 #include "prism/ProjectLock.h"
@@ -254,7 +255,60 @@ static void TestSpriteSorting() {
     CHECK(ProjectSettings::FromJson(ps.ToJson()).SortingLayerIndex("Foreground") == 3);
 }
 
+// The asset folder watcher reports created and written files below the watched folder.
+static void TestDirectoryWatcher() {
+    fs::path dir = fs::temp_directory_path() / "prism_watch_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "Sub", ec);
+    DirectoryWatcher w;
+    CHECK(w.Watch({dir}));
+    WriteTextFile(dir / "Sub" / "a.txt", "one");
+    std::vector<fs::path> changed;
+    bool complete = true;
+    for (int i = 0; i < 100 && changed.empty(); ++i) {
+        Sleep(20);
+        complete = w.TakeChanges(changed) && complete;
+    }
+    bool seen = false;
+    for (auto& p : changed) seen |= p.filename() == "a.txt" && p.parent_path().filename() == "Sub";
+    CHECK(complete && seen);
+    changed.clear();
+    w.TakeChanges(changed);   // nothing new after draining
+    Sleep(50);
+    changed.clear();
+    CHECK(w.TakeChanges(changed) && changed.empty());
+    w.Stop();
+    CHECK(!w.Active());
+    fs::remove_all(dir, ec);
+}
+
+// The console's incremental log copy matches a full snapshot (appends, drops at the front, clear).
+static void TestLogSync() {
+    Log::Clear();
+    std::vector<LogEntry> mirror;
+    uint64_t version = ~0ull;
+    CHECK(Log::Sync(mirror, version) == -1 && mirror.empty());
+    Log::Info("first");
+    Log::Warn("second");
+    CHECK(Log::Sync(mirror, version) == 0 && mirror.size() == 2 && mirror[1].message == "second");
+    CHECK(Log::Sync(mirror, version) == 0 && mirror.size() == 2);
+    for (int i = 0; i < 6000; ++i) Log::Write(LogLevel::Info, "bulk " + std::to_string(i));
+    long long dropped = Log::Sync(mirror, version);
+    std::vector<LogEntry> full = Log::Snapshot();
+    CHECK(dropped != 0 && mirror.size() == full.size() && mirror.back().message == full.back().message &&
+          mirror.front().message == full.front().message);
+    Log::Counts c = Log::CountByLevel();
+    CHECK(c.info + c.warnings + c.errors == full.size());
+    Log::Clear();
+    CHECK(Log::Sync(mirror, version) == -1 && mirror.empty() && Log::CountByLevel().info == 0);
+    LogEntry last;
+    CHECK(!Log::Last(last));
+}
+
 int main() {
+    TestDirectoryWatcher();
+    TestLogSync();
     TestMath();
     TestProjectLock();
     TestProjectVersion();

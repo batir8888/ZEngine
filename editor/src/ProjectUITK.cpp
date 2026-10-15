@@ -209,8 +209,7 @@ void EditorApp::DrawUITKProject() {
     if (!search->HasFocus() && search->input->text != projectFilter_) search->SetValue(projectFilter_, false);
 
     // Version-control states change the badges: part of the rebuild key.
-    std::string vcsSig = std::to_string(vcs_.locks.size());
-    for (auto& r : db.All()) if (const VcsState* s = VcsStateOf(r.path)) vcsSig += r.path + (char)('0' + (int)*s);
+    std::string vcsSig = std::to_string(vcs_.badgeVersion);
     bool dbChanged = g_p.dbVersion != db.Version();
     if (dbChanged) folders->Rebuild();
     if (folders->SelectedIds() != std::vector<uint64_t>{FolderId(currentFolder_)}) {

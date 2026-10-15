@@ -23,14 +23,14 @@ void FrameLimiter::Wait(double fps) {
         auto left = deadline_ - clock::now();
         if (left <= clock::duration::zero()) break;
         auto us = std::chrono::duration_cast<std::chrono::microseconds>(left).count();
-        if (us > 1500) {
+        if (us > 800) {
             if (timer_) {
                 LARGE_INTEGER due;
-                due.QuadPart = -(LONGLONG)(us - 1000) * 10;   // 100 ns units, relative
+                due.QuadPart = -(LONGLONG)(us - 500) * 10;   // 100 ns units, relative
                 SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
                 WaitForSingleObject(timer_, 100);
             } else {
-                Sleep((DWORD)((us - 1000) / 1000));
+                Sleep((DWORD)std::max<long long>((us - 1000) / 1000, 0));
             }
         } else {
             YieldProcessor();
@@ -83,6 +83,11 @@ bool Window::PumpMessages() {
         DispatchMessageW(&msg);
     }
     return !closed_;
+}
+
+void Window::WaitForMessages(double ms) {
+    if (ms <= 0) return;
+    MsgWaitForMultipleObjectsEx(0, nullptr, (DWORD)ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
 void Window::SetTitle(const std::string& title) {
@@ -148,6 +153,10 @@ void ForwardPointer(HWND hwnd, unsigned msg, uintptr_t wp) {
 }  // namespace
 
 intptr_t Window::Handle(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp) {
+    if ((msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) || (msg >= WM_POINTERUPDATE && msg <= 0x0257 /* last WM_POINTER* */) ||
+        msg == WM_INPUT || msg == WM_MOUSELEAVE || msg == WM_NCMOUSEMOVE || msg == WM_SIZE || msg == WM_ACTIVATE || msg == WM_SETFOCUS ||
+        msg == WM_KILLFOCUS || msg == WM_DROPFILES || msg == WM_CAPTURECHANGED || msg == WM_DPICHANGED)
+        ++inputCount_;
     Input::OnMessage(msg, wp, lp);
     if (msg == WM_POINTERDOWN || msg == WM_POINTERUPDATE || msg == WM_POINTERUP || msg == WM_POINTERLEAVE || msg == WM_POINTERCAPTURECHANGED)
         ForwardPointer(hwnd, msg, wp);

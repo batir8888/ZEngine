@@ -57,12 +57,26 @@ public:
 
 private:
     void Input(Vec2 origin, bool hovered, bool active);
-    void Emit(Vec2 origin);
+    // The panel's draw list converted to gui vertices at `origin`, one batch per draw command.
+    struct EmitBatch {
+        Vec2 clipMin, clipMax;
+        const Texture* texture = nullptr;
+        std::vector<gui::Vertex> vertices;
+    };
+    static void BuildBatches(const uitk::DrawList& list, Vec2 origin, std::vector<EmitBatch>& out);
+    static void SubmitBatches(const std::vector<EmitBatch>& batches);
     void DrawDebugOverlay(Vec2 origin, bool hovered);
 
     Renderer& renderer_;
     std::unique_ptr<uitk::Panel> panel_;
-    uitk::DrawList list_;
+    // The root's paint is kept between frames: an unchanged panel is not painted or converted again.
+    uitk::DrawList list_, overlayList_;
+    std::vector<EmitBatch> batches_, overlayBatches_;
+    Vec2 batchOrigin_{-1e9f, -1e9f};
+    bool batchesValid_ = false;
+    // ImmediateGui containers of the panel, collected at hierarchy version immVersion_.
+    std::vector<uint32_t> immHandles_, immBuild_;
+    uint64_t immVersion_ = ~0ull;
     std::unordered_map<std::string, std::shared_ptr<Texture>> textures_;
     bool focused_ = false, wasHovered_ = false;
     Vec2 lastMouse_{-1e9f, -1e9f};

@@ -43,6 +43,7 @@ struct HierState {
     TextField* renameField = nullptr;
     ObjectId renaming = 0;
     uint32_t hoveredRow = 0;
+    uint64_t rowsSignature = 0;   // what the visible rows showed when they were last bound
 };
 HierState g_h;
 
@@ -278,8 +279,33 @@ void EditorApp::DrawUITKHierarchy() {
         bool none = tree->children ? tree->children(0).empty() : false;
         empty->SetText(hierarchyFilter_.empty() ? "The scene is empty. Use + to create objects." : "No objects match the search");
         empty->SetStyle("display", none ? "" : "none");
+        g_h.rowsSignature = 0;
     } else {
-        tree->RefreshItems();
+        // Rebind the visible rows only when what they show changed (name, active state, prefab link, the Scene view
+        // flags, the hovered row, scrolling): rebinding repaints the whole panel.
+        ListView* lv = tree->list;
+        float rowH = std::max(lv->fixedItemHeight, 1.0f);
+        int first = std::max(0, (int)std::floor(lv->scrollView->ScrollOffset().y / rowH));
+        int count = (int)std::ceil(lv->scrollView->viewport->Layout().h / rowH) + 1;
+        uint64_t sig = 1469598103934665603ull;
+        auto mix = [&sig](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
+        mix((uint64_t)first);
+        mix((uint64_t)count);
+        mix(g_h.hoveredRow);
+        const auto& rows = tree->Rows();
+        for (int i = first; i < first + count && i < (int)rows.size(); ++i) {
+            ObjectId id = (ObjectId)rows[(size_t)i].id;
+            mix(id);
+            if (GameObject* go = scene.Find(id)) {
+                mix(std::hash<std::string_view>{}(go->name));
+                mix((uint64_t)go->ActiveInHierarchy() | (uint64_t)PrefabSystem::IsInstance(*go) << 1 | (uint64_t)IsSceneHidden(id) << 2 |
+                    (uint64_t)(scenePickLocked_.count(id) != 0) << 3);
+            }
+        }
+        if (sig != g_h.rowsSignature) {
+            g_h.rowsSignature = sig;
+            tree->RefreshItems();
+        }
     }
     // Selection made elsewhere (Scene view, scripts): reflect it, reveal and scroll to the primary object.
     std::vector<ObjectId> want;

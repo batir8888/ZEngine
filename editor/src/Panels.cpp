@@ -620,9 +620,16 @@ void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
     if (fields.empty()) ui::TextDisabled("No serialized fields.");
 
     // While playing, show the live values; edits are applied to the running instance (and reverted on Stop).
+    // The running values are read from the instance 10 times a second (a managed call and a JSON round trip).
     bool live = sc.managedHandle != 0;
     Json liveValues;
-    if (live) liveValues = scripts.LiveFields(sc);
+    if (live) {
+        auto& cached = liveFieldCache_[sc.id];
+        double t = gui::GetTime();
+        if (cached.first == 0 || t - cached.first > 0.1 || t < cached.first) cached = {t, scripts.LiveFields(sc)};
+        liveValues = cached.second;
+        if (liveFieldCache_.size() > 64) liveFieldCache_.clear();
+    }
 
     for (auto& f : fields) {
         const Json* stored = sc.fields.contains(f.name) ? &sc.fields[f.name] : nullptr;
@@ -630,7 +637,10 @@ void EditorApp::DrawScriptInspector(ScriptComponent& sc) {
         Json out;
         if (DrawScriptValue(f, Pretty(f.name.c_str()), current, out, e.GetScene())) {
             sc.fields[f.name] = out;
-            if (live) scripts.ApplyLiveField(sc, f.name, out);   // play mode: change the running instance too
+            if (live) {
+                scripts.ApplyLiveField(sc, f.name, out);   // play mode: change the running instance too
+                liveFieldCache_.erase(sc.id);              // shown fresh on the next frame
+            }
             MarkChanged("Edit Script Field");
         }
     }

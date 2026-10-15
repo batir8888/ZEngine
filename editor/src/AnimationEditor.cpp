@@ -260,6 +260,8 @@ void EditorApp::StopAnimationPreview() {
     a.appliedTime = -1;
 }
 
+bool EditorApp::AnimationPreviewPlaying() const { return animEdit_ && animEdit_->preview; }
+
 void EditorApp::UpdateAnimationPreview() {
     if (!animEdit_) return;
     AnimEdit& a = *animEdit_;

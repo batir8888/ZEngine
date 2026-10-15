@@ -43,6 +43,8 @@ const char* kConsoleUss = R"USS(
 struct ConsoleRow { size_t index; int count; };
 struct ConsoleState {
     std::vector<ConsoleRow> rows;
+    std::unordered_map<std::string, size_t> groups;   // collapse: level|message -> row
+    size_t scanned = 0;                               // log entries already filtered into rows
     std::string filterKey;
     uint64_t version = ~0ull;
     int detailFor = -2;
@@ -167,45 +169,55 @@ void EditorApp::DrawUITKConsole() {
     auto* list = root->Q<ListView>("list");
     auto* detail = root->Q<ScrollView>("detail");
 
-    uint64_t v = Log::Version();
-    if (v != logVersion_) {
-        logCache_ = Log::Snapshot();
-        logVersion_ = v;
-    }
-    int infos = 0, warns = 0, errs = 0;
-    for (auto& e : logCache_) {
-        if (e.level == LogLevel::Info) ++infos;
-        else if (e.level == LogLevel::Warning) ++warns;
-        else ++errs;
-    }
-    auto count = [](int n) { return n > 999 ? std::string("999+") : std::to_string(n); };
-    root->Q<Toggle>("f-info")->SetText(count(infos));
-    root->Q<Toggle>("f-warn")->SetText(count(warns));
-    root->Q<Toggle>("f-error")->SetText(count(errs));
+    // The log copy is brought up to date incrementally: only new messages are copied and filtered.
+    long long dropped = Log::Sync(logCache_, logVersion_);
+    if (dropped != 0 && selectedLog_ >= 0) selectedLog_ = dropped < 0 || selectedLog_ < dropped ? -1 : selectedLog_ - (int)dropped;
+    Log::Counts counts = Log::CountByLevel();
+    auto count = [](size_t n) { return n > 999 ? std::string("999+") : std::to_string(n); };
+    root->Q<Toggle>("f-info")->SetText(count(counts.info));
+    root->Q<Toggle>("f-warn")->SetText(count(counts.warnings));
+    root->Q<Toggle>("f-error")->SetText(count(counts.errors));
 
-    // Rows (rebuilt when the log or the filters change); collapsed rows group identical level + message.
-    std::string key = std::to_string(v) + "|" + consoleSearch_ + "|" + (showInfo_ ? "i" : "") + (showWarn_ ? "w" : "") + (showError_ ? "e" : "") +
-                      (prefs_.consoleCollapse ? "c" : "");
-    if (key != g_con.filterKey) {
+    // Rows: refiltered from the start when the filters change or the log was cleared, otherwise new messages are
+    // appended (messages that fell off the front of the log drop their rows). Collapsed rows group identical
+    // level + message.
+    std::string key = consoleSearch_ + "|" + (showInfo_ ? "i" : "") + (showWarn_ ? "w" : "") + (showError_ ? "e" : "") + (prefs_.consoleCollapse ? "c" : "");
+    bool refilter = key != g_con.filterKey || dropped < 0 || (dropped > 0 && prefs_.consoleCollapse);
+    if (!refilter && dropped > 0) {
+        size_t d = (size_t)dropped, gone = 0;
+        while (gone < g_con.rows.size() && g_con.rows[gone].index < d) ++gone;
+        g_con.rows.erase(g_con.rows.begin(), g_con.rows.begin() + (std::ptrdiff_t)gone);
+        for (ConsoleRow& r : g_con.rows) r.index -= d;
+        g_con.scanned -= std::min(g_con.scanned, d);
+        g_con.lastCount -= std::min(g_con.lastCount, gone);
+    }
+    if (refilter) {
         g_con.filterKey = key;
+        g_con.rows.clear();
+        g_con.groups.clear();
+        g_con.scanned = 0;
+    }
+    if (refilter || dropped != 0 || g_con.scanned != logCache_.size()) {
         std::string needle = consoleSearch_;
         std::transform(needle.begin(), needle.end(), needle.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-        g_con.rows.clear();
-        std::unordered_map<std::string, size_t> groups;
-        for (size_t i = 0; i < logCache_.size(); ++i) {
+        auto& groups = g_con.groups;
+        for (size_t i = g_con.scanned; i < logCache_.size(); ++i) {
             const LogEntry& e = logCache_[i];
             if (e.level == LogLevel::Info && !showInfo_) continue;
             if (e.level == LogLevel::Warning && !showWarn_) continue;
             if ((e.level == LogLevel::Error || e.level == LogLevel::Exception) && !showError_) continue;
-            std::string lower = e.message;
-            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-            if (!needle.empty() && lower.find(needle) == std::string::npos) continue;
+            if (!needle.empty()) {
+                std::string lower = e.message;
+                std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+                if (lower.find(needle) == std::string::npos) continue;
+            }
             if (prefs_.consoleCollapse) {
                 auto [it, fresh] = groups.emplace(std::to_string((int)e.level) + "|" + e.message, g_con.rows.size());
                 if (!fresh) { g_con.rows[it->second].count++; g_con.rows[it->second].index = i; continue; }
             }
             g_con.rows.push_back({i, 1});
         }
+        g_con.scanned = logCache_.size();
         // Follow new messages while the list is scrolled to the bottom.
         bool atBottom = list->scrollView->ScrollOffset().y >= list->scrollView->MaxOffset().y - 30;
         list->SetItemCount((int)g_con.rows.size());
@@ -218,7 +230,7 @@ void EditorApp::DrawUITKConsole() {
         int sel = -1;
         for (size_t i = 0; i < g_con.rows.size(); ++i) if ((int)g_con.rows[i].index == selectedLog_) sel = (int)i;
         list->SetSelection(sel >= 0 ? std::vector<int>{sel} : std::vector<int>{}, false);
-        g_con.detailFor = -2;
+        if (refilter || dropped != 0) g_con.detailFor = -2;   // the selected entry may have moved
     }
 
     // Detail pane: the full message; script locations open the file at the line.

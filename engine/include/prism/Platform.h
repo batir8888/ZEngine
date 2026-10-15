@@ -35,6 +35,11 @@ public:
     bool IsFullscreen() const { return fullscreen_; }
     void SetClientSize(int width, int height);
 
+    // Grows with every user input message (keyboard, mouse, pen/touch, resize, focus): tells an idle frame apart.
+    uint64_t InputCount() const { return inputCount_; }
+    // Sleeps up to `ms` milliseconds; returns early as soon as a message arrives for the thread.
+    static void WaitForMessages(double ms);
+
     // Files dropped onto the window from Explorer since the last call (absolute paths), and where they landed
     // (client pixels). Drained by the editor, which imports them into the project.
     std::vector<std::wstring> TakeDroppedFiles() { return std::exchange(droppedFiles_, {}); }
@@ -50,6 +55,7 @@ private:
     bool fullscreen_ = false;
     long savedStyle_ = 0;
     int savedRect_[4] = {0, 0, 0, 0};
+    uint64_t inputCount_ = 0;
     std::vector<std::wstring> droppedFiles_;
     Vec2 dropPoint_;
     MessageHook hook_;

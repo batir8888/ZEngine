@@ -368,6 +368,9 @@ public:
 
     // Painting: background, border, content, generateVisualContent, children.
     std::function<void(Painter&, const Rect&)> generateVisualContent;
+    // generateVisualContent draws state that changes without MarkDirtyRepaint (a live graph, a progress bar):
+    // the panel is then repainted every frame instead of only when something marked it dirty.
+    bool liveContent = false;
 
     // Scheduler: runs `fn` after delayMs, then every intervalMs (0 = once). Returns an id for Unschedule.
     int Schedule(std::function<void()> fn, int delayMs, int intervalMs = 0);
@@ -528,6 +531,8 @@ public:
     std::function<const Texture*(const std::string&)> loadTexture;
 
     bool NeedsRepaint() const { return repaint_; }
+    // The last paint drew an element with liveContent (its picture can change without the panel being marked dirty).
+    bool HasLiveContent() const { return liveContent_; }
     // Debugging (UI Toolkit Debugger): every live panel, a name, and a counter bumped on hierarchy changes.
     static const std::vector<Panel*>& All();
     std::string debugName;
@@ -565,6 +570,7 @@ private:
     YGConfig* yogaConfig_ = nullptr;
     double time_ = 0;
     bool styleDirty_ = true, layoutDirty_ = true, repaint_ = true;
+    bool liveContent_ = false;
     int layoutPasses_ = 0, stylePasses_ = 0;
     VisualElement* hovered_ = nullptr;
     VisualElement* focused_ = nullptr;

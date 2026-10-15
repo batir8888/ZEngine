@@ -826,6 +826,7 @@ void EditorApp::DrawSceneView() {
     Vec2 pos = gui::GetCursorScreenPos();
     Vec2 avail = gui::GetContentRegionAvail();
     if (avail.x < 8 || avail.y < 8) { gui::End(); return; }
+    sceneShown_ = true;
     int w = (int)avail.x, h = (int)avail.y;
     // The target has device resolution: the UI is drawn stretched by the UI scale, the image stays sharp.
     Vec2 ratio = gui::GetPixelRatio();
@@ -1324,6 +1325,7 @@ void EditorApp::DrawGameView() {
     }
     if (!open) { gui::End(); gameHovered_ = gameFocused_ = false; return; }
     if (gameSizes_.empty()) LoadGameViewSettings();
+    gameShown_ = true;   // its tab is in front (the target is still rendered when the view is too small to show it)
 
     // ---- toolbar (UI Toolkit)
     gameSizeIndex_ = std::clamp(gameSizeIndex_, 0, (int)gameSizes_.size() - 1);
@@ -1561,7 +1563,8 @@ void EditorApp::RenderViews() {
 
     // Game view first (script debug lines; script gizmos when its Gizmos toggle is on). Lines the Scene view's tools
     // queued during the UI pass (brush rings, tile cursors) are kept aside for the Scene view.
-    if ((showGame_ || GameMaximized()) && gameRT_ && gameRender_) {
+    // A view whose tab is behind another one (or that was not drawn this frame) is not rendered.
+    if ((showGame_ || GameMaximized()) && gameShown_ && gameRT_ && gameRender_) {
         renderer_.StashLines();
         ViewParams vp;
         vp.drawDebugLines = true;
@@ -1592,7 +1595,7 @@ void EditorApp::RenderViews() {
         renderer_.RestoreLines();
     }
 
-    if (showScene_ && sceneRT_ && !GameMaximized() && !safeMode_) {
+    if (showScene_ && sceneShown_ && sceneRT_ && !GameMaximized() && !safeMode_) {
         BuildSceneOverlays();
         ViewParams vp;
         float aspect = (float)sceneRT_->width / (float)std::max(sceneRT_->height, 1);

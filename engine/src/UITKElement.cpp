@@ -830,7 +830,10 @@ void VisualElement::Paint(Painter& p) {
         }
         p.Border(r, s.borderWidth, s.borderColor, radii);
         PaintContent(p);
-        if (generateVisualContent) generateVisualContent(p, r);
+        if (generateVisualContent) {
+            generateVisualContent(p, r);
+            if (liveContent && panel_) panel_->liveContent_ = true;
+        }
     }
     if (s.overflowHidden) {
         Rect wb = WorldBound();
@@ -1261,6 +1264,7 @@ void Panel::Update(float dt) {
 
 void Panel::Paint(DrawList& out) {
     out.Clear();
+    liveContent_ = false;
     Painter p(out);
     p.pixelRatio = renderScale;
     root_->Paint(p);
@@ -1270,6 +1274,7 @@ void Panel::Paint(DrawList& out) {
 
 void Panel::PaintRoot(DrawList& out) {
     out.Clear();
+    liveContent_ = false;
     Painter p(out);
     p.pixelRatio = renderScale;
     root_->Paint(p);

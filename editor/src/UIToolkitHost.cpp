@@ -9,6 +9,7 @@
 #include <cmath>
 
 #include "prism/Assets.h"
+#include "prism/Profiler.h"
 
 namespace prism::editor {
 
@@ -215,23 +216,34 @@ void UIToolkitHost::Input(Vec2 origin, bool hovered, bool active) {
     }
 }
 
-void UIToolkitHost::Emit(Vec2 origin) {
-    std::vector<gui::Vertex> tri;
-    for (const uitk::DrawCommand& c : list_.commands) {
+void UIToolkitHost::BuildBatches(const uitk::DrawList& list, Vec2 origin, std::vector<EmitBatch>& out) {
+    size_t n = 0;
+    for (const uitk::DrawCommand& c : list.commands) {
         if (c.indexCount == 0) continue;
-        gui::PushClipRect(Vec2(origin.x + c.clip.x, origin.y + c.clip.y), Vec2(origin.x + c.clip.Right(), origin.y + c.clip.Bottom()));
-        void* view = nullptr;
-        if (c.texture) {
-            auto ext = ExternalViews().find(c.texture);
+        if (n == out.size()) out.emplace_back();
+        EmitBatch& b = out[n++];   // reused: keeps its vertex capacity
+        b.clipMin = Vec2(origin.x + c.clip.x, origin.y + c.clip.y);
+        b.clipMax = Vec2(origin.x + c.clip.Right(), origin.y + c.clip.Bottom());
+        b.texture = c.texture;
+        b.vertices.clear();
+        b.vertices.reserve(c.indexCount);
+        for (uint32_t i = c.firstIndex; i < c.firstIndex + c.indexCount; ++i) {
+            const uitk::DrawVertex& dv = list.vertices[list.indices[i]];
+            b.vertices.push_back({origin.x + dv.x, origin.y + dv.y, dv.u, dv.v, gui::FromColor({dv.r, dv.g, dv.b, dv.a})});
+        }
+    }
+    out.resize(n);
+}
+
+void UIToolkitHost::SubmitBatches(const std::vector<EmitBatch>& batches) {
+    for (const EmitBatch& b : batches) {
+        gui::PushClipRect(b.clipMin, b.clipMax);
+        void* view = nullptr;   // render targets shown in the panel (looked up every frame: the view may change)
+        if (b.texture) {
+            auto ext = ExternalViews().find(b.texture);
             if (ext != ExternalViews().end()) view = ext->second;
         }
-        tri.clear();
-        tri.reserve(c.indexCount);
-        for (uint32_t i = c.firstIndex; i < c.firstIndex + c.indexCount; ++i) {
-            const uitk::DrawVertex& dv = list_.vertices[list_.indices[i]];
-            tri.push_back({origin.x + dv.x, origin.y + dv.y, dv.u, dv.v, gui::FromColor({dv.r, dv.g, dv.b, dv.a})});
-        }
-        gui::AddTriangles(tri.data(), tri.size(), view ? nullptr : c.texture, view);
+        gui::AddTriangles(b.vertices.data(), b.vertices.size(), view ? nullptr : b.texture, view);
         gui::PopClipRect();
     }
 }
@@ -367,27 +379,52 @@ void UIToolkitHost::Draw(const char* id, Vec2 size) {
     } else {
         Input(origin, hovered, active);
     }
-    // Immediate-mode containers (script GUI) rebuild before layout.
+    // Immediate-mode containers (script GUI) rebuild before layout. They are found again only when the panel's
+    // hierarchy changed (handles: a container removed by another one's build is skipped, not dereferenced).
     {
-        std::vector<ImmediateGui*> imm;
-        Root()->Visit([&](uitk::VisualElement* e) {
-            if (auto* g = dynamic_cast<ImmediateGui*>(e); g && g->build) {
-                for (uitk::VisualElement* a = g; a; a = a->Parent()) if (a->Style().displayNone) return;
-                imm.push_back(g);
-            }
-        });
-        for (ImmediateGui* g : imm) g->build(g);
+        if (immVersion_ != p.StructureVersion() || immVersion_ == ~0ull) {
+            immHandles_.clear();
+            Root()->Visit([&](uitk::VisualElement* e) {
+                if (auto* g = dynamic_cast<ImmediateGui*>(e)) immHandles_.push_back(g->Handle());
+            });
+            immVersion_ = p.StructureVersion();
+        }
+        immBuild_.clear();
+        for (uint32_t h : immHandles_) {
+            auto* g = static_cast<ImmediateGui*>(uitk::VisualElement::FromHandle(h));
+            if (!g || g->GetPanel() != &p || !g->build) continue;
+            bool shown = true;
+            for (uitk::VisualElement* a = g; a && shown; a = a->Parent()) shown = !a->Style().displayNone;
+            if (shown) immBuild_.push_back(h);
+        }
+        for (uint32_t h : immBuild_)
+            if (auto* g = static_cast<ImmediateGui*>(uitk::VisualElement::FromHandle(h)); g && g->build) g->build(g);
     }
     if (beforePaint) beforePaint();
-    p.Update(io.DeltaTime);
-    p.PaintRoot(list_);
+    {
+        PRISM_PROFILE("UITK.Update");
+        p.Update(io.DeltaTime);
+    }
+    // Repaint when something marked the panel dirty, when it draws live content, or while the pointer is on it
+    // (cheap insurance for paint code that reads hover or capture state); otherwise last frame's vertices are reused.
+    if (p.NeedsRepaint() || p.HasLiveContent() || hovered || active || !batchesValid_) {
+        PRISM_PROFILE("UITK.Paint");
+        p.PaintRoot(list_);
+        BuildBatches(list_, origin, batches_);
+        batchOrigin_ = origin;
+        batchesValid_ = true;
+    } else if (origin.x != batchOrigin_.x || origin.y != batchOrigin_.y) {
+        BuildBatches(list_, origin, batches_);   // moved (docking, scrolling of the host window): same paint
+        batchOrigin_ = origin;
+    }
     // Toolkit content never paints outside its panel (escaping popups go to their own window).
     gui::PushClipRect(origin, Vec2(origin.x + size.x, origin.y + size.y));
-    Emit(origin);
+    SubmitBatches(batches_);
     bool popup = p.Overlay()->ChildCount() > 0;
     if (popup && !escaping) {
-        p.PaintOverlay(list_);
-        Emit(origin);
+        p.PaintOverlay(overlayList_);
+        BuildBatches(overlayList_, origin, overlayBatches_);
+        SubmitBatches(overlayBatches_);
     }
     gui::PopClipRect();
     if (popup && escaping) {
@@ -396,8 +433,9 @@ void UIToolkitHost::Draw(const char* id, Vec2 size) {
         gui::SetNextWindowPos(a);
         gui::SetNextWindowSize(Vec2(popupRect.w * p.scale, popupRect.h * p.scale));
         gui::Begin(wid, gui::WindowTopmost | gui::WindowNoFocusOnAppearing);
-        p.PaintOverlay(list_);
-        Emit(origin);
+        p.PaintOverlay(overlayList_);
+        BuildBatches(overlayList_, origin, overlayBatches_);
+        SubmitBatches(overlayBatches_);
         gui::End();
     }
     DrawDebugOverlay(origin, hovered);

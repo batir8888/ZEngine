@@ -59,6 +59,8 @@ struct LogState {
     std::deque<LogEntry> entries;
     uint64_t version = 0;
     uint64_t errors = 0;
+    uint64_t clearedAt = 0;              // version right after the last Clear
+    size_t byLevel[4] = {};              // entries per LogLevel
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 
     std::mutex ioMutex;                  // pending, counters, stop
@@ -134,7 +136,11 @@ void Log::Write(LogLevel level, std::string message) {
         std::lock_guard<std::mutex> lock(s.mutex);
         if (error) ++s.errors;
         s.entries.push_back({level, std::move(message), t});
-        if (s.entries.size() > kMaxEntries) s.entries.pop_front();
+        ++s.byLevel[(int)level & 3];
+        if (s.entries.size() > kMaxEntries) {
+            --s.byLevel[(int)s.entries.front().level & 3];
+            s.entries.pop_front();
+        }
         ++s.version;
     }
 }
@@ -144,6 +150,38 @@ std::vector<LogEntry> Log::Snapshot() {
     std::lock_guard<std::mutex> lock(s.mutex);
     return {s.entries.begin(), s.entries.end()};
 }
+long long Log::Sync(std::vector<LogEntry>& mirror, uint64_t& version) {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (version == s.version) return 0;
+    uint64_t added = s.version - version;
+    if (version == ~0ull || version > s.version || version < s.clearedAt || added > s.entries.size() ||
+        mirror.size() + added < s.entries.size()) {
+        mirror.assign(s.entries.begin(), s.entries.end());
+        version = s.version;
+        return -1;
+    }
+    size_t drop = (size_t)(mirror.size() + added - s.entries.size());
+    mirror.erase(mirror.begin(), mirror.begin() + (std::ptrdiff_t)drop);
+    mirror.insert(mirror.end(), s.entries.end() - (std::ptrdiff_t)added, s.entries.end());
+    version = s.version;
+    return (long long)drop;
+}
+
+Log::Counts Log::CountByLevel() {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return {s.byLevel[0], s.byLevel[1], s.byLevel[2] + s.byLevel[3]};
+}
+
+bool Log::Last(LogEntry& out) {
+    LogState& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.entries.empty()) return false;
+    out = s.entries.back();
+    return true;
+}
+
 uint64_t Log::ErrorCount() {
     LogState& s = State();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -159,7 +197,8 @@ void Log::Clear() {
     LogState& s = State();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.entries.clear();
-    ++s.version;
+    for (size_t& n : s.byLevel) n = 0;
+    s.clearedAt = ++s.version;
 }
 void Log::SetFile(const fs::path& path) {
     LogState& s = State();
