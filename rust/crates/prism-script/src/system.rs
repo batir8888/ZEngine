@@ -318,6 +318,43 @@ fn destroy_script(api: &ManagedApi, handle: isize) {
     }
 }
 
+/// [`ScriptSystem::compile_project`] through a copy of the managed function table, for callers on another thread
+/// (the engine's background compilation: Roslyn runs on a worker thread while the main thread keeps going).
+pub fn compile_project_with(
+    api: &ManagedApi,
+    project_root: &Path,
+    out_dir: &Path,
+    platform: &str,
+    defines: &[String],
+) -> Result<String, String> {
+    let Some(f) = api.compile_project else { return Err("PrismEngine.dll is too old (no CompileProject)".into()) };
+    let opts = json!({"projectRoot": project_root.to_string_lossy(), "outDir": out_dir.to_string_lossy(),
+        "platform": platform, "defines": defines});
+    let input = cstring(&opts.to_string());
+    let mut diag = vec![0u8; 64 * 1024];
+    // SAFETY: NUL-terminated options; the diagnostics buffer holds `len` bytes.
+    let ok = unsafe { f(input.as_ptr(), diag.as_mut_ptr().cast(), diag.len() as i32) };
+    let len = diag.iter().position(|&b| b == 0).unwrap_or(diag.len());
+    let text = String::from_utf8_lossy(&diag[..len]).into_owned();
+    if ok != 0 { Ok(text) } else { Err(text) }
+}
+
+/// [`ScriptSystem::call`] through a copy of the managed function table, for callers that cannot reach the script
+/// system (asset database hooks, which must be `Send`). Null when unavailable or the reply is not JSON.
+pub fn call_managed(api: &ManagedApi, command: &Json) -> Json {
+    let Some(f) = api.call else { return Json::Null };
+    let input = cstring(&command.to_string());
+    let mut buf = vec![0u8; 16 * 1024];
+    // SAFETY: NUL-terminated input; the reply buffer holds `len` bytes.
+    let mut n = unsafe { f(input.as_ptr(), buf.as_mut_ptr().cast(), buf.len() as i32) };
+    if n >= buf.len() as i32 {
+        buf = vec![0u8; n as usize + 1];
+        // SAFETY: as above.
+        n = unsafe { f(c"{\"cmd\":\"fetch\"}".as_ptr(), buf.as_mut_ptr().cast(), buf.len() as i32) };
+    }
+    parse(&buf[..n.clamp(0, buf.len() as i32) as usize])
+}
+
 /// Owns the managed runtime and drives the script lifecycles (see the module docs for the borrowing rules).
 pub struct ScriptSystem {
     runtime: RefCell<ManagedRuntime>,
@@ -534,16 +571,7 @@ impl ScriptSystem {
         defines: &[String],
     ) -> Result<String, String> {
         let Some(api) = self.managed_api() else { return Err("managed runtime is not running".into()) };
-        let Some(f) = api.compile_project else { return Err("PrismEngine.dll is too old (no CompileProject)".into()) };
-        let opts = json!({"projectRoot": project_root.to_string_lossy(), "outDir": out_dir.to_string_lossy(),
-            "platform": platform, "defines": defines});
-        let input = cstring(&opts.to_string());
-        let mut diag = vec![0u8; 64 * 1024];
-        // SAFETY: NUL-terminated options; the diagnostics buffer holds `len` bytes.
-        let ok = unsafe { f(input.as_ptr(), diag.as_mut_ptr().cast(), diag.len() as i32) };
-        let len = diag.iter().position(|&b| b == 0).unwrap_or(diag.len());
-        let text = String::from_utf8_lossy(&diag[..len]).into_owned();
-        if ok != 0 { Ok(text) } else { Err(text) }
+        compile_project_with(&api, project_root, out_dir, platform, defines)
     }
 
     /// Compiles every script assembly of the project into the folder of `out_dll` (Assembly-CSharp.dll + one dll per

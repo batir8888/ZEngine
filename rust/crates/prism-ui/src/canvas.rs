@@ -2,7 +2,7 @@
 //! draw data for images, text, toggles and sliders, and pointer interaction (buttons, toggles, sliders).
 //!
 //! The components live in prism-scene (`Canvas`, `RectTransform`, `UIImage`, ...). UI Toolkit documents
-//! (C++ `UIDocumentSystem`, drawn after the canvases and taking the pointer first) are not wired in yet.
+//! ([`UiDocumentSystem`]) are drawn after the canvases and take the pointer first.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use prism_scene::Scene;
 use prism_scene::components::{Canvas, CanvasScaleMode, RectTransform, UIButton, UIImage, UISlider, UIText, UIToggle};
 
 use crate::font::{FontLibrary, GlyphInfo, next_codepoint};
+use crate::uidocument::UiDocumentSystem;
 
 /// C++ `UIEventKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +171,8 @@ pub struct UiSystem {
     build_count: u64,
     built_w: i32,
     built_h: i32,
+    /// UI Toolkit documents, drawn after the canvases.
+    documents: UiDocumentSystem,
 }
 
 impl UiSystem {
@@ -194,6 +197,13 @@ impl UiSystem {
     }
     pub fn pressed(&self) -> ObjectId {
         self.pressed
+    }
+    /// The UI Toolkit documents (C++ `Documents()`).
+    pub fn documents(&self) -> &UiDocumentSystem {
+        &self.documents
+    }
+    pub fn documents_mut(&mut self) -> &mut UiDocumentSystem {
+        &mut self.documents
     }
 
     // ------------------------------------------------------------------ layout
@@ -343,8 +353,24 @@ impl UiSystem {
         }
     }
 
-    /// Lays out every canvas for a `width` x `height` target and produces draw data.
+    /// Lays out every canvas for a `width` x `height` target and produces draw data, then appends the UI Toolkit
+    /// documents.
     pub fn build(&mut self, scene: &Scene, db: &mut AssetDatabase, width: i32, height: i32, out: &mut UiDrawData) {
+        if self.build_canvases(scene, db, width, height, out) {
+            self.documents.build(scene, db, width, height, out);
+        }
+    }
+
+    /// [`Self::build`] without the documents (a host that must not hold its borrows while document callbacks run
+    /// builds them itself through [`Self::documents_mut`]). False for an empty target (nothing to draw).
+    pub fn build_canvases(
+        &mut self,
+        scene: &Scene,
+        db: &mut AssetDatabase,
+        width: i32,
+        height: i32,
+        out: &mut UiDrawData,
+    ) -> bool {
         self.scene = scene as *const Scene as usize;
         self.build_count += 1;
         self.built_w = width;
@@ -356,7 +382,7 @@ impl UiSystem {
         out.vertices.clear();
         out.batches.clear();
         if width <= 0 || height <= 0 {
-            return;
+            return false;
         }
 
         // Root canvases (a Canvas below another Canvas is part of the parent's tree).
@@ -388,7 +414,7 @@ impl UiSystem {
                 self.emit_node(scene, db, id, out);
             }
         }
-        // C++ builds the UI Toolkit documents here (UIDocumentSystem, not wired in yet).
+        true
     }
 
     // ------------------------------------------------------------------ interaction
@@ -473,7 +499,7 @@ impl UiSystem {
     }
 
     pub fn reset(&mut self) {
-        // C++ also resets the UI Toolkit documents here.
+        self.documents.reset();
         self.built_w = 0;
         self.built_h = 0;
         self.events.clear();
@@ -485,7 +511,27 @@ impl UiSystem {
 
     /// Pointer interaction against the layout from the last build (play mode).
     pub fn update(&mut self, scene: &mut Scene, mouse: Vec2, mouse_down: bool, enabled: bool) {
-        // C++ first lets the UI Toolkit documents (drawn on top) take the pointer.
+        let over_document = self.documents.update(mouse, enabled);
+        self.update_canvases(scene, mouse, mouse_down, enabled, over_document);
+    }
+
+    /// [`Self::update`] after the documents had the pointer (`over_document`: what
+    /// [`UiDocumentSystem::update`] returned).
+    pub fn update_canvases(
+        &mut self,
+        scene: &mut Scene,
+        mouse: Vec2,
+        mouse_down: bool,
+        enabled: bool,
+        over_document: bool,
+    ) {
+        if over_document {
+            // UI Toolkit documents are drawn on top: they take the pointer first.
+            self.pointer_over = true;
+            self.hovered = 0;
+            self.prev_down = mouse_down && enabled;
+            return;
+        }
         let down = mouse_down && enabled;
         let hit = if enabled { self.pick_internal(scene, mouse, true) } else { None };
         self.pointer_over = hit.is_some() || self.pressed != 0;

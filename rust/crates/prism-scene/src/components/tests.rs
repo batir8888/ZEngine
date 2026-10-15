@@ -34,6 +34,7 @@ const ALL: &[&str] = &[
     "Tilemap",
     "TilemapRenderer",
     "TilemapCollider2D",
+    "UIDocument",
     "Camera",
     "Light",
     "PostProcess",

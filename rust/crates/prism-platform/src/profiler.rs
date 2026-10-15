@@ -132,6 +132,71 @@ pub fn process_memory_mb() -> f64 {
     }
 }
 
+#[cfg(windows)]
+fn process_times() -> Option<(u64, u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (z, z, z, z);
+    // SAFETY: four writable FILETIMEs.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let t = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    Some((t(&created), t(&kernel), t(&user)))
+}
+
+/// Milliseconds from process creation until now (C++ `BenchRecorder::ProcessUptimeMs`; 0 when unavailable).
+#[cfg(windows)]
+pub fn process_uptime_ms() -> f64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+    let Some((created, _, _)) = process_times() else { return 0.0 };
+    let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: writable FILETIME.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+    let now = ((now.dwHighDateTime as u64) << 32) | now.dwLowDateTime as u64;
+    now.saturating_sub(created) as f64 / 10000.0
+}
+
+/// CPU time (user + kernel, all threads) the process has used so far, in milliseconds.
+#[cfg(windows)]
+pub fn process_cpu_ms() -> f64 {
+    process_times().map_or(0.0, |(_, k, u)| (k + u) as f64 / 10000.0)
+}
+
+/// Fields of /proc/self/stat after the command name (field 3 = index 0).
+#[cfg(not(windows))]
+fn proc_stat_fields() -> Vec<String> {
+    let Ok(s) = std::fs::read_to_string("/proc/self/stat") else { return Vec::new() };
+    let Some(i) = s.rfind(')') else { return Vec::new() };
+    s[i + 1..].split_whitespace().map(str::to_owned).collect()
+}
+
+/// Clock ticks per second of /proc (USER_HZ, 100 on the supported targets).
+#[cfg(not(windows))]
+const CLK_TCK: f64 = 100.0;
+
+#[cfg(not(windows))]
+pub fn process_uptime_ms() -> f64 {
+    // Process start (clock ticks since boot, field 22) against the machine's uptime.
+    let f = proc_stat_fields();
+    let Some(start) = f.get(19).and_then(|v| v.parse::<f64>().ok()) else { return 0.0 };
+    let up = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .unwrap_or(0.0);
+    ((up - start / CLK_TCK) * 1000.0).max(0.0)
+}
+
+#[cfg(not(windows))]
+pub fn process_cpu_ms() -> f64 {
+    // utime and stime (fields 14 and 15).
+    let f = proc_stat_fields();
+    let t = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (t(11) + t(12)) / CLK_TCK * 1000.0
+}
+
 #[cfg(not(windows))]
 pub fn process_memory_mb() -> f64 {
     // /proc/self/statm: size resident shared ... in pages (4 KiB on the supported targets).
