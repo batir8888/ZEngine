@@ -1,0 +1,400 @@
+//! GPU copies of meshes and textures (kept while the asset is alive), samplers, and fallback textures.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+
+use prism_assets::{Mesh, Texture, TextureFormat};
+use wgpu::util::DeviceExt;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub struct GpuMesh {
+    pub id: u64,
+    pub vb: wgpu::Buffer,
+    pub ib: wgpu::Buffer,
+    pub skin_vb: Option<wgpu::Buffer>,
+    pub index_count: u32,
+    pub vertex_count: u32,
+}
+
+/// A texture view with an id for bind group caching.
+#[derive(Clone)]
+pub struct View {
+    pub id: u64,
+    pub view: wgpu::TextureView,
+}
+
+impl View {
+    pub fn new(view: wgpu::TextureView) -> Self {
+        View { id: next_id(), view }
+    }
+}
+
+pub struct GpuTexture {
+    pub texture: wgpu::Texture,
+    /// Colour view (sRGB when the texture is colour data).
+    pub view: View,
+    /// Data view (normal maps etc.).
+    pub view_linear: View,
+}
+
+#[derive(Clone)]
+pub struct SamplerRef {
+    pub id: u64,
+    pub sampler: wgpu::Sampler,
+}
+
+/// Keyed by the address of the shared asset; the weak pointer tells when it was dropped.
+pub struct Cache<A, G> {
+    map: HashMap<usize, (Weak<A>, Arc<G>)>,
+}
+
+impl<A, G> Default for Cache<A, G> {
+    fn default() -> Self {
+        Cache { map: HashMap::new() }
+    }
+}
+
+impl<A, G> Cache<A, G> {
+    pub fn get_or(&mut self, asset: &Arc<A>, make: impl FnOnce() -> Option<G>) -> Option<Arc<G>> {
+        let key = Arc::as_ptr(asset) as usize;
+        if let Some((w, g)) = self.map.get(&key)
+            && w.strong_count() > 0
+        {
+            return Some(g.clone());
+        }
+        let g = Arc::new(make()?);
+        self.map.insert(key, (Arc::downgrade(asset), g.clone()));
+        Some(g)
+    }
+    /// Drops GPU copies of assets that no longer exist.
+    pub fn prune(&mut self) {
+        self.map.retain(|_, (w, _)| w.strong_count() > 0);
+    }
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Arc<G>> {
+        self.map.values().map(|(_, g)| g)
+    }
+}
+
+pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return None;
+    }
+    let mut vbytes = Vec::with_capacity(mesh.vertices.len() * 32);
+    for v in &mesh.vertices {
+        for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y] {
+            vbytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&mesh.name),
+        contents: &vbytes,
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&mesh.name),
+        contents: bytemuck::cast_slice(&mesh.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let skin_vb = (mesh.is_skinned() && mesh.skin.len() == mesh.vertices.len()).then(|| {
+        let mut s = Vec::with_capacity(mesh.skin.len() * 20);
+        for w in &mesh.skin {
+            s.extend_from_slice(&w.joints);
+            for f in w.weights {
+                s.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin"),
+            contents: &s,
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    });
+    Some(GpuMesh {
+        id: next_id(),
+        vb,
+        ib,
+        skin_vb,
+        index_count: mesh.indices.len() as u32,
+        vertex_count: mesh.vertices.len() as u32,
+    })
+}
+
+/// RGBA8 (mip chain made here on the CPU, like D3D GenerateMips: averaged in the view's colour space) or the
+/// imported BC1/BC3 chain. `None` when the data is empty or block compression is unsupported.
+pub fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &Texture) -> Option<GpuTexture> {
+    if tex.width <= 0 || tex.height <= 0 {
+        return None;
+    }
+    let (w, h) = (tex.width as u32, tex.height as u32);
+    let compressed = tex.format != TextureFormat::Rgba8 && !tex.mips.is_empty();
+    let (format, srgb_format, levels): (wgpu::TextureFormat, wgpu::TextureFormat, Vec<Vec<u8>>) = if compressed {
+        if !device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+            return None;
+        }
+        let bc3 = tex.format == TextureFormat::Bc3;
+        (
+            if bc3 { wgpu::TextureFormat::Bc3RgbaUnorm } else { wgpu::TextureFormat::Bc1RgbaUnorm },
+            if bc3 { wgpu::TextureFormat::Bc3RgbaUnormSrgb } else { wgpu::TextureFormat::Bc1RgbaUnormSrgb },
+            tex.mips.clone(),
+        )
+    } else {
+        if tex.rgba.len() < (w * h * 4) as usize {
+            return None;
+        }
+        let mut levels = vec![tex.rgba.clone()];
+        if tex.mipmaps {
+            let (mut lw, mut lh) = (w as usize, h as usize);
+            while lw > 1 || lh > 1 {
+                let (next, nw, nh) = prism_assets::import::next_mip(levels.last().expect("level 0"), lw, lh, tex.srgb);
+                levels.push(next);
+                lw = nw;
+                lh = nh;
+            }
+        }
+        (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb, levels)
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&tex.name),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[srgb_format],
+    });
+    for (level, data) in levels.iter().enumerate() {
+        let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+        let (bytes_per_row, rows, extent) = if compressed {
+            let block = if tex.format == TextureFormat::Bc3 { 16 } else { 8 };
+            let (bw, bh) = (lw.div_ceil(4), lh.div_ceil(4));
+            (bw * block, bh, wgpu::Extent3d { width: bw * 4, height: bh * 4, depth_or_array_layers: 1 })
+        } else {
+            (lw * 4, lh, wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 })
+        };
+        if data.len() < (bytes_per_row * rows) as usize {
+            return None;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(rows) },
+            extent,
+        );
+    }
+    let view_srgb = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(if tex.srgb { srgb_format } else { format }),
+        ..Default::default()
+    });
+    let view_linear = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
+    Some(GpuTexture { texture, view: View::new(view_srgb), view_linear: View::new(view_linear) })
+}
+
+/// Samplers by import settings (filter, wrap, anisotropy), plus the fixed ones of the renderer.
+pub struct Samplers {
+    cache: HashMap<(i32, i32, i32), SamplerRef>,
+    pub linear: SamplerRef,
+    pub shadow: SamplerRef,
+    pub ui: SamplerRef,
+    pub point: SamplerRef,
+}
+
+fn make(device: &wgpu::Device, desc: &wgpu::SamplerDescriptor<'_>) -> SamplerRef {
+    SamplerRef { id: next_id(), sampler: device.create_sampler(desc) }
+}
+
+impl Samplers {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let border = device.features().contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
+        let shadow_mode = if border { wgpu::AddressMode::ClampToBorder } else { wgpu::AddressMode::ClampToEdge };
+        Samplers {
+            cache: HashMap::new(),
+            linear: make(
+                device,
+                &wgpu::SamplerDescriptor {
+                    label: Some("linear"),
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    address_mode_v: wgpu::AddressMode::Repeat,
+                    address_mode_w: wgpu::AddressMode::Repeat,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                    anisotropy_clamp: 8,
+                    ..Default::default()
+                },
+            ),
+            shadow: make(
+                device,
+                &wgpu::SamplerDescriptor {
+                    label: Some("shadow"),
+                    address_mode_u: shadow_mode,
+                    address_mode_v: shadow_mode,
+                    address_mode_w: shadow_mode,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                    compare: Some(wgpu::CompareFunction::LessEqual),
+                    border_color: border.then_some(wgpu::SamplerBorderColor::OpaqueWhite),
+                    ..Default::default()
+                },
+            ),
+            ui: make(
+                device,
+                &wgpu::SamplerDescriptor {
+                    label: Some("ui"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                    ..Default::default()
+                },
+            ),
+            point: make(device, &wgpu::SamplerDescriptor { label: Some("point"), ..Default::default() }),
+        }
+    }
+
+    /// The sampler for a texture's import settings.
+    pub fn for_texture(&mut self, device: &wgpu::Device, tex: &Texture) -> SamplerRef {
+        let filter = tex.filter_mode.clamp(0, 2);
+        let wrap = tex.wrap_mode.clamp(0, 2);
+        let aniso = tex.aniso_level.clamp(1, 16);
+        self.cache
+            .entry((filter, wrap, aniso))
+            .or_insert_with(|| {
+                let mode = match wrap {
+                    1 => wgpu::AddressMode::ClampToEdge,
+                    2 => wgpu::AddressMode::MirrorRepeat,
+                    _ => wgpu::AddressMode::Repeat,
+                };
+                let linear = filter > 0;
+                make(
+                    device,
+                    &wgpu::SamplerDescriptor {
+                        label: Some("texture"),
+                        address_mode_u: mode,
+                        address_mode_v: mode,
+                        address_mode_w: mode,
+                        mag_filter: if linear { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest },
+                        min_filter: if linear { wgpu::FilterMode::Linear } else { wgpu::FilterMode::Nearest },
+                        mipmap_filter: if filter == 2 {
+                            wgpu::MipmapFilterMode::Linear
+                        } else {
+                            wgpu::MipmapFilterMode::Nearest
+                        },
+                        anisotropy_clamp: if filter == 2 { aniso as u16 } else { 1 },
+                        ..Default::default()
+                    },
+                )
+            })
+            .clone()
+    }
+}
+
+/// 1x1 (or 1x1x1 array) fallback textures for bindings a draw leaves empty.
+pub struct Fallbacks {
+    pub white: View,
+    pub black: View,
+    pub gray: View,
+    pub bump: View,
+    pub white_array: View,
+    pub depth_array: View,
+    pub depth: View,
+}
+
+impl Fallbacks {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let solid = |rgba: [u8; 4], srgb: bool| {
+            let t = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("fallback"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &rgba,
+            );
+            View::new(t.create_view(&Default::default()))
+        };
+        let white_array = {
+            let t = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("fallback array"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[255; 4],
+            );
+            View::new(t.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }))
+        };
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fallback depth"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        // Cleared to 1 (far) once, so comparisons with it pass (lit).
+        {
+            let view = depth_tex.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear fallback depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            queue.submit([enc.finish()]);
+        }
+        Fallbacks {
+            white: solid([255, 255, 255, 255], false),
+            black: solid([0, 0, 0, 255], false),
+            gray: solid([128, 128, 128, 255], false),
+            bump: solid([128, 128, 255, 255], false),
+            white_array,
+            depth_array: View::new(depth_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })),
+            depth: View::new(depth_tex.create_view(&Default::default())),
+        }
+    }
+}

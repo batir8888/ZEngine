@@ -1,0 +1,120 @@
+#![allow(clippy::chunks_exact_to_as_chunks)]
+//! Port of TestRender from tests/smoke_core.cpp: a headless frame of builtin meshes, a light and a debug line,
+//! compared with the C++ renderer's image of the same scene (smoke_render.png at the repository root).
+
+use std::collections::HashSet;
+
+use prism_assets::AssetDatabase;
+use prism_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
+use prism_render::{Renderer, ViewParams};
+use prism_scene::Scene;
+use prism_scene::components::{MeshRenderer, register_builtin_components};
+
+fn renderer() -> Option<Renderer> {
+    match Renderer::headless() {
+        Ok(r) => Some(r),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn mesh(scene: &mut Scene, name: &str, pos: Vec3, mesh: Option<&str>, material: Option<&str>) -> u32 {
+    let go = scene.create(name, None);
+    scene.transform_mut(go).local_position = pos;
+    let id = scene.add_component(go, "MeshRenderer").unwrap();
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    if let Some(m) = mesh {
+        mr.mesh = m.into();
+    }
+    if let Some(m) = material {
+        mr.material = m.into();
+    }
+    go
+}
+
+#[test]
+fn smoke_scene_renders() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = Scene::new();
+    mesh(&mut scene, "Ground", Vec3::ZERO, Some("builtin:Plane"), None);
+    let cube = mesh(&mut scene, "Cube", Vec3::new(-1.5, 0.5, 0.0), None, Some("builtin:Red"));
+    scene.transform_mut(cube).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
+    mesh(&mut scene, "Sphere", Vec3::new(0.5, 0.5, 0.0), Some("builtin:Sphere"), Some("builtin:Blue"));
+    mesh(&mut scene, "Capsule", Vec3::new(2.2, 1.0, 0.0), Some("builtin:Capsule"), None);
+    mesh(&mut scene, "Cylinder", Vec3::new(0.0, 1.0, 2.5), Some("builtin:Cylinder"), Some("builtin:Checker"));
+    let light = scene.create("Light", None);
+    scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(light, "Light").unwrap();
+
+    let mut rt = r.create_render_target(640, 360);
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 640.0 / 360.0, 0.1, 100.0),
+        ..Default::default()
+    };
+    r.draw_line(Vec3::new(-3.0, 0.01, 0.0), Vec3::new(3.0, 0.01, 0.0), Color::rgba(1.0, 0.0, 0.0, 1.0), true);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+
+    let px = r.readback_rgba(&rt).unwrap();
+    assert_eq!(px.len(), 640 * 360 * 4);
+    // Not a flat clear: the image must contain more than a few distinct colours.
+    let colors: HashSet<[u8; 4]> = px.as_chunks::<4>().0.iter().step_by(97).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+    assert!(colors.len() > 20, "{} colours", colors.len());
+    assert_eq!(r.stats().draw_calls, 5);
+
+    // Camera culling mask: an object on a layer outside the mask is not drawn.
+    scene.get_mut(cube).unwrap().layer = 8;
+    let culled = ViewParams { culling_mask: !(1 << 8), ..vp.clone() };
+    r.render_scene(&mut db, &mut scene, &culled, &mut rt);
+    assert_eq!(r.stats().draw_calls, 4);
+    scene.get_mut(cube).unwrap().layer = 0;
+
+    // Post-processing (HDR, bloom, SSAO, depth of field, tonemapping) gives a different, still varied image.
+    let mut post = vp.clone();
+    post.post.enabled = true;
+    post.post.bloom = true;
+    post.post.ssao = true;
+    post.post.dof = true;
+    post.post.vignette = 0.4;
+    let mut rt2 = r.create_render_target(640, 360);
+    r.render_scene(&mut db, &mut scene, &post, &mut rt2);
+    let px2 = r.readback_rgba(&rt2).unwrap();
+    let differ = px.as_chunks::<4>().0.iter().zip(px2.chunks_exact(4)).filter(|(a, b)| a != b).count();
+    assert!(differ > 640 * 360 / 4, "post-processing changed only {differ} pixels");
+    let colors2: HashSet<[u8; 4]> =
+        px2.as_chunks::<4>().0.iter().step_by(97).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+    assert!(colors2.len() > 20);
+    image::save_buffer(
+        std::env::temp_dir().join("prism_rust_post.png"),
+        &px2,
+        640,
+        360,
+        image::ExtendedColorType::Rgba8,
+    )
+    .unwrap();
+
+    // Compare with the C++ renderer's frame of the same scene.
+    let out = std::env::temp_dir().join("prism_rust_smoke_render.png");
+    image::save_buffer(&out, &px, 640, 360, image::ExtendedColorType::Rgba8).unwrap();
+    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../smoke_render.png");
+    if let Ok(img) = image::open(&reference) {
+        let refpx = img.to_rgba8();
+        assert_eq!((refpx.width(), refpx.height()), (640, 360));
+        let (mut sum, mut big) = (0f64, 0usize);
+        for (a, b) in px.as_chunks::<4>().0.iter().zip(refpx.as_raw().chunks_exact(4)) {
+            let d = (0..3).map(|c| (a[c] as i32 - b[c] as i32).abs()).max().unwrap();
+            sum += d as f64;
+            big += (d > 24) as usize;
+        }
+        let mean = sum / (640.0 * 360.0);
+        println!("vs C++ frame: mean channel difference {mean:.2}, {big} pixels differ by more than 24 ({out:?})");
+        assert!(mean < 3.0, "mean difference {mean:.2} against the C++ frame; see {out:?}");
+    }
+}
