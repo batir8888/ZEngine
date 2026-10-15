@@ -1,0 +1,1136 @@
+//! 3D model import (port of Model.h / Model.cpp): glTF 2.0 / GLB parsing into a node hierarchy, meshes, skins,
+//! materials, textures and animation clips; model import settings; instantiation into a scene.
+//!
+//! Sub-assets of a model are addressed with references of the form "<model guid>#<kind><index>":
+//!   `#m<mesh>.<primitive>` mesh primitive, `#mat<i>` material, `#tex<i>` texture, `#anim<i>` animation clip.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use prism_assets::import::decode_image_bytes;
+use prism_assets::{AssetDatabase, AssetType, Material, Mesh, SkinWeight, Texture, Vertex};
+use prism_core::{Json, ObjectId, files};
+use prism_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
+use prism_scene::Scene;
+use prism_scene::components::{Animator, MeshCollider, MeshRenderer, SkinnedMeshRenderer};
+use serde_json::Map;
+
+use crate::clip::{AnimationClip, KeyMode, Keyframe, get_bool, get_f32, get_i32, get_str};
+
+#[derive(Clone, Debug)]
+pub struct ModelNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+}
+
+impl Default for ModelNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            parent: None,
+            children: Vec::new(),
+            translation: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            mesh: None,
+            skin: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelSkin {
+    /// Node indices; vertex joint indices address this list. Invalid entries of the file are kept (as
+    /// `usize::MAX`) so the list stays aligned with the bind poses; they bind to no bone.
+    pub joints: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelPrimitive {
+    pub mesh: Option<Arc<Mesh>>,
+    pub material: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelMesh {
+    pub name: String,
+    pub primitives: Vec<ModelPrimitive>,
+}
+
+/// Animation clips of a model by index ("#anim<i>"). Clips left out by the import settings are empty slots so the
+/// others keep their indices (sub-asset references). [`ModelClips::get`] skips empty slots; the slot vector is
+/// reachable through `Deref`.
+#[derive(Clone, Debug, Default)]
+pub struct ModelClips(pub Vec<Option<Arc<AnimationClip>>>);
+
+impl ModelClips {
+    /// The clip in slot `i` (`None` when out of range or left out).
+    pub fn get(&self, i: usize) -> Option<&Arc<AnimationClip>> {
+        self.0.get(i)?.as_ref()
+    }
+}
+
+impl Deref for ModelClips {
+    type Target = Vec<Option<Arc<AnimationClip>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ModelClips {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelData {
+    pub name: String,
+    pub nodes: Vec<ModelNode>,
+    /// Scene root nodes.
+    pub roots: Vec<usize>,
+    pub meshes: Vec<ModelMesh>,
+    pub skins: Vec<ModelSkin>,
+    pub materials: Vec<Option<Arc<Material>>>,
+    pub textures: Vec<Option<Arc<Texture>>>,
+    /// Curve paths are relative to the instantiated root object.
+    pub clips: ModelClips,
+}
+
+impl ModelData {
+    /// Path of a node below the instantiated container ("Armature/Hips/Spine").
+    pub fn node_path(&self, node: usize) -> String {
+        let mut parts = Vec::new();
+        let mut n = Some(node);
+        while let Some(i) = n {
+            parts.push(self.nodes[i].name.as_str());
+            n = self.nodes[i].parent;
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ JSON helpers
+
+fn obj(j: &Json) -> &Map<String, Json> {
+    static EMPTY: std::sync::LazyLock<Map<String, Json>> = std::sync::LazyLock::new(Map::new);
+    j.as_object().unwrap_or(&EMPTY)
+}
+
+/// Integer value of `k` (C++ `j.value(k, def)` with an int default).
+fn int(j: &Json, k: &str, def: i64) -> i64 {
+    j.get(k).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(def)
+}
+
+/// Index value of `k`; negative or missing values are `None`.
+fn index(j: &Json, k: &str) -> Option<usize> {
+    usize::try_from(int(j, k, -1)).ok()
+}
+
+fn float(j: &Json, k: &str, def: f32) -> f32 {
+    get_f32(obj(j), k, def)
+}
+
+fn array<'a>(j: &'a Json, k: &str) -> &'a [Json] {
+    j.get(k).and_then(Json::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// The floats of array `k` when it has at least `n` elements (non-numbers read as 0).
+fn floats(j: &Json, k: &str, n: usize) -> Option<Vec<f32>> {
+    let a = array(j, k);
+    (a.len() >= n).then(|| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect())
+}
+
+// ------------------------------------------------------------------------------------------------ decoding
+
+fn decode_base64(s: &str) -> Vec<u8> {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut table = [-1i8; 256];
+    for (i, &c) in CHARS.iter().enumerate() {
+        table[c as usize] = i as i8;
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0);
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = table[c as usize];
+        if v < 0 {
+            continue;
+        }
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// "%XX" escapes of a URI (strtol semantics: the leading hex digits of the two characters, 0 if none).
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let mut v = 0u8;
+            for &c in &b[i + 1..i + 3] {
+                let Some(d) = (c as char).to_digit(16) else { break };
+                v = v.wrapping_mul(16).wrapping_add(d as u8);
+            }
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The data of a "data:...;base64,..." URI (`None` when malformed).
+fn data_uri(uri: &str) -> Option<Vec<u8>> {
+    uri.find(',').map(|comma| decode_base64(&uri[comma + 1..]))
+}
+
+/// Decodes an encoded image held in memory to RGBA8.
+fn decode_image(data: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
+    decode_image_bytes(data).ok()
+}
+
+// ------------------------------------------------------------------------------------------------ glTF reader
+
+struct GltfReader {
+    doc: Json,
+    buffers: Vec<Vec<u8>>,
+    base_dir: PathBuf,
+}
+
+impl GltfReader {
+    fn load_buffers(&mut self, glb_bin: Option<&[u8]>) -> Result<(), String> {
+        self.buffers.clear();
+        for b in array(&self.doc, "buffers") {
+            let data = if let Some(uri) = b.get("uri").and_then(Json::as_str) {
+                if uri.starts_with("data:") {
+                    data_uri(uri).ok_or("malformed data URI")?
+                } else {
+                    files::read_binary_file(self.base_dir.join(url_decode(uri)))
+                        .map_err(|_| format!("cannot read buffer '{uri}'"))?
+                }
+            } else if let Some(bin) = glb_bin {
+                bin.to_vec()
+            } else {
+                return Err("buffer without data".into());
+            };
+            self.buffers.push(data);
+        }
+        Ok(())
+    }
+
+    /// Raw bytes and byte stride (0 = tightly packed) of a buffer view.
+    fn view(&self, index: i64) -> Option<(&[u8], usize)> {
+        let v = array(&self.doc, "bufferViews").get(usize::try_from(index).ok()?)?;
+        let buf = self.buffers.get(usize::try_from(int(v, "buffer", 0)).ok()?)?;
+        let off = int(v, "byteOffset", 0).max(0) as usize;
+        let len = int(v, "byteLength", 0).max(0) as usize;
+        let data = buf.get(off..off.checked_add(len)?)?;
+        Some((data, int(v, "byteStride", 0).max(0) as usize))
+    }
+
+    /// Reads an accessor into floats (normalized integer types are converted to 0..1 / -1..1). Returns the values,
+    /// the component count per element and the element count.
+    fn read_floats(&self, accessor: i64) -> Option<(Vec<f32>, usize, usize)> {
+        let a = array(&self.doc, "accessors").get(usize::try_from(accessor).ok()?)?;
+        let comps = match get_str(obj(a), "type", "SCALAR").as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            "MAT4" => 16,
+            "MAT3" => 9,
+            _ => 4,
+        };
+        let n = int(a, "count", 0).max(0) as usize;
+        let ct = int(a, "componentType", 5126);
+        let normalized = get_bool(obj(a), "normalized", false);
+        let csize = match ct {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            _ => 4,
+        };
+        let mut out = vec![0.0f32; n * comps];
+        let Some(bv) = a.get("bufferView") else { return Some((out, comps, n)) }; // all zeros
+        let (p, stride) = self.view(bv.as_i64().unwrap_or(-1))?;
+        let base = int(a, "byteOffset", 0).max(0) as usize;
+        let elem = csize * comps;
+        let step = if stride > 0 { stride } else { elem };
+        if n > 0 && base.checked_add(step.checked_mul(n - 1)?)?.checked_add(elem)? > p.len() {
+            return None;
+        }
+        for i in 0..n {
+            let e = base + step * i;
+            for c in 0..comps {
+                let q = &p[e + csize * c..];
+                out[i * comps + c] = match ct {
+                    5126 => f32::from_le_bytes([q[0], q[1], q[2], q[3]]),
+                    5121 => {
+                        if normalized {
+                            q[0] as f32 / 255.0
+                        } else {
+                            q[0] as f32
+                        }
+                    }
+                    5120 => {
+                        let s = q[0] as i8;
+                        if normalized { (s as f32 / 127.0).max(-1.0) } else { s as f32 }
+                    }
+                    5123 => {
+                        let s = u16::from_le_bytes([q[0], q[1]]);
+                        if normalized { s as f32 / 65535.0 } else { s as f32 }
+                    }
+                    5122 => {
+                        let s = i16::from_le_bytes([q[0], q[1]]);
+                        if normalized { (s as f32 / 32767.0).max(-1.0) } else { s as f32 }
+                    }
+                    5125 => u32::from_le_bytes([q[0], q[1], q[2], q[3]]) as f32,
+                    _ => 0.0,
+                };
+            }
+        }
+        Some((out, comps, n))
+    }
+
+    fn read_indices(&self, accessor: i64) -> Option<Vec<u32>> {
+        let (f, comps, _) = self.read_floats(accessor)?;
+        (comps == 1).then(|| f.iter().map(|&v| v as u32).collect())
+    }
+}
+
+// Right-handed (glTF) to left-handed (engine): mirror X.
+fn flip_pos(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3::new(-x, y, z)
+}
+fn flip_rot(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat::new(x, -y, -z, w)
+}
+
+fn flip_matrix(col_major: &[f32]) -> Mat4 {
+    // Columns of M become rows: the row-vector form of M.
+    let f = [-1.0, 1.0, 1.0, 1.0];
+    let mut m = Mat4::ZERO;
+    for i in 0..4 {
+        for j in 0..4 {
+            m.m[i][j] = col_major[i * 4 + j] * f[i] * f[j];
+        }
+    }
+    m
+}
+
+/// Splits a GLB container into its JSON text and first BIN chunk.
+fn read_glb(bytes: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (mut json, mut bin) = (Vec::new(), None);
+    let mut pos = 12;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ty = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        pos += 8;
+        if pos + len > bytes.len() {
+            break;
+        }
+        if ty == 0x4E4F534A {
+            json = bytes[pos..pos + len].to_vec();
+        } else if ty == 0x004E4942 && bin.is_none() {
+            bin = Some(bytes[pos..pos + len].to_vec());
+        }
+        pos += (len + 3) & !3;
+    }
+    (json, bin)
+}
+
+fn load_texture_slot(r: &GltfReader, im: &Json) -> Option<Arc<Texture>> {
+    let mut data = Vec::new();
+    if let Some(uri) = im.get("uri").and_then(Json::as_str) {
+        if uri.starts_with("data:") {
+            data = data_uri(uri).unwrap_or_default();
+        } else {
+            data = files::read_binary_file(r.base_dir.join(url_decode(uri))).unwrap_or_default();
+        }
+    } else if let Some(bv) = im.get("bufferView")
+        && let Some((p, _)) = r.view(bv.as_i64().unwrap_or(-1))
+    {
+        data = p.to_vec();
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let (width, height, rgba) = decode_image(&data)?;
+    if rgba.is_empty() {
+        return None;
+    }
+    Some(Arc::new(Texture { name: get_str(obj(im), "name", "Image"), width, height, rgba, ..Default::default() }))
+}
+
+/// Parses a .gltf (with external or embedded buffers) or .glb file. `model_ref` is the model's asset GUID; it is
+/// used to build the sub-asset references stored in materials and clips.
+pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
+    let bytes = files::read_binary_file(file).ok().filter(|b| b.len() >= 12).ok_or("cannot read file")?;
+    let (doc, glb_bin) = if bytes.starts_with(b"glTF") {
+        let (json, bin) = read_glb(&bytes);
+        (serde_json::from_slice::<Json>(&json).ok(), bin)
+    } else {
+        (serde_json::from_slice::<Json>(&bytes).ok(), None)
+    };
+    let doc = doc.filter(Json::is_object).ok_or("not a valid glTF document")?;
+    let mut r =
+        GltfReader { doc, buffers: Vec::new(), base_dir: file.parent().map(Path::to_owned).unwrap_or_default() };
+    r.load_buffers(glb_bin.as_deref())?;
+    let doc = &r.doc;
+
+    let mut model = ModelData {
+        name: file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        ..Default::default()
+    };
+
+    // ---- textures
+    let images: Vec<Option<Arc<Texture>>> = array(doc, "images").iter().map(|im| load_texture_slot(&r, im)).collect();
+    for t in array(doc, "textures") {
+        model.textures.push(index(t, "source").and_then(|s| images.get(s).cloned().flatten()));
+    }
+
+    // ---- materials
+    let tex_ref = |slot: Option<&Json>| -> Option<String> {
+        let ti = index(slot?, "index")?;
+        model.textures.get(ti)?.as_ref().map(|_| format!("{model_ref}#tex{ti}"))
+    };
+    let mut materials = Vec::new();
+    for mj in array(doc, "materials") {
+        let mut m = Material { name: get_str(obj(mj), "name", "Material"), ..Default::default() };
+        if let Some(pbr) = mj.get("pbrMetallicRoughness") {
+            if let Some(c) = floats(pbr, "baseColorFactor", 4) {
+                m.color = Color::rgba(c[0], c[1], c[2], c[3]);
+            }
+            if let Some(t) = tex_ref(pbr.get("baseColorTexture")) {
+                m.albedo_map = t;
+            }
+            if let Some(t) = tex_ref(mj.get("normalTexture")) {
+                m.normal_map = t;
+                m.normal_scale = float(&mj["normalTexture"], "scale", 1.0);
+            }
+            m.metallic = float(pbr, "metallicFactor", 1.0).clamp(0.0, 1.0);
+            m.roughness = float(pbr, "roughnessFactor", 1.0).clamp(0.0, 1.0);
+            if let Some(t) = tex_ref(pbr.get("metallicRoughnessTexture")) {
+                m.metallic_roughness_map = t;
+            }
+        }
+        if let Some(t) = tex_ref(mj.get("occlusionTexture")) {
+            m.occlusion_map = t;
+            m.occlusion_strength = float(&mj["occlusionTexture"], "strength", 1.0).clamp(0.0, 1.0);
+        }
+        if let Some(e) = floats(mj, "emissiveFactor", 3) {
+            m.emission = Color::rgba(e[0], e[1], e[2], 1.0);
+        }
+        m.double_sided = get_bool(obj(mj), "doubleSided", false);
+        match get_str(obj(mj), "alphaMode", "OPAQUE").as_str() {
+            "MASK" => {
+                m.blend_mode = 1;
+                m.cutoff = float(mj, "alphaCutoff", 0.5);
+            }
+            "BLEND" => m.blend_mode = 2,
+            _ => {}
+        }
+        materials.push(Some(Arc::new(m)));
+    }
+    model.materials = materials;
+
+    // ---- meshes
+    for (mesh_index, mj) in array(doc, "meshes").iter().enumerate() {
+        let mut mm = ModelMesh { name: get_str(obj(mj), "name", &format!("Mesh{mesh_index}")), ..Default::default() };
+        for pj in array(mj, "primitives") {
+            if let Some(mesh) = load_primitive(&r, pj, &mm.name) {
+                mm.primitives.push(ModelPrimitive { mesh: Some(Arc::new(mesh)), material: index(pj, "material") });
+            }
+        }
+        model.meshes.push(mm);
+    }
+
+    // ---- nodes
+    if let Some(nodes) = doc.get("nodes").and_then(Json::as_array) {
+        model.nodes = vec![ModelNode::default(); nodes.len()];
+        for (i, nj) in nodes.iter().enumerate() {
+            let n = &mut model.nodes[i];
+            n.name = get_str(obj(nj), "name", "");
+            n.mesh = index(nj, "mesh");
+            n.skin = index(nj, "skin");
+            if array(nj, "matrix").len() == 16 {
+                let m = floats(nj, "matrix", 16).unwrap_or_default();
+                (n.translation, n.rotation, n.scale) = flip_matrix(&m).decompose();
+            } else {
+                if array(nj, "translation").len() == 3 {
+                    let t = floats(nj, "translation", 3).unwrap_or_default();
+                    n.translation = flip_pos(t[0], t[1], t[2]);
+                }
+                if array(nj, "rotation").len() == 4 {
+                    let q = floats(nj, "rotation", 4).unwrap_or_default();
+                    n.rotation = flip_rot(q[0], q[1], q[2], q[3]).normalized();
+                }
+                if array(nj, "scale").len() == 3 {
+                    let s = floats(nj, "scale", 3).unwrap_or_default();
+                    n.scale = Vec3::new(s[0], s[1], s[2]);
+                }
+            }
+            n.children = array(nj, "children")
+                .iter()
+                .filter_map(|c| c.as_i64().and_then(|c| usize::try_from(c).ok()))
+                .filter(|&c| c < nodes.len())
+                .collect();
+        }
+        for i in 0..model.nodes.len() {
+            for c in model.nodes[i].children.clone() {
+                model.nodes[c].parent = Some(i);
+            }
+        }
+
+        // Unique, non-empty names among siblings so that animation paths resolve unambiguously.
+        let fix_names = |nodes: &mut [ModelNode], siblings: &[usize]| {
+            let mut used = std::collections::HashSet::new();
+            for &idx in siblings {
+                let n = &mut nodes[idx];
+                if n.name.is_empty() {
+                    n.name = format!("Node{idx}");
+                }
+                let base = n.name.clone();
+                let mut k = 1;
+                while used.contains(&n.name) {
+                    n.name = format!("{base}_{k}");
+                    k += 1;
+                }
+                used.insert(n.name.clone());
+            }
+        };
+        let scene = int(doc, "scene", 0);
+        let scene_nodes =
+            usize::try_from(scene).ok().and_then(|s| array(doc, "scenes").get(s)).and_then(|s| s.get("nodes"));
+        let roots: Vec<usize> = match scene_nodes {
+            // Invalid root indices are dropped (the C++ indexes them unchecked).
+            Some(list) => list
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .filter_map(|n| n.as_i64().and_then(|n| usize::try_from(n).ok()))
+                .filter(|&n| n < model.nodes.len())
+                .collect(),
+            None => (0..model.nodes.len()).filter(|&i| model.nodes[i].parent.is_none()).collect(),
+        };
+        fix_names(&mut model.nodes, &roots);
+        model.roots = roots;
+        for i in 0..model.nodes.len() {
+            let children = model.nodes[i].children.clone();
+            fix_names(&mut model.nodes, &children);
+        }
+    }
+
+    // ---- skins
+    for (skin_index, sj) in array(doc, "skins").iter().enumerate() {
+        let joints: Vec<usize> = array(sj, "joints")
+            .iter()
+            .map(|j| j.as_i64().and_then(|j| usize::try_from(j).ok()).unwrap_or(usize::MAX))
+            .collect();
+        // Inverse bind matrices are stored with the mesh primitives that use the skin.
+        let mut bind = Vec::new();
+        if let Some(acc) = sj.get("inverseBindMatrices")
+            && let Some((ibm, 16, _)) = r.read_floats(acc.as_i64().unwrap_or(-1))
+        {
+            bind = ibm.as_chunks::<16>().0.iter().map(|m| flip_matrix(m)).collect();
+        }
+        bind.resize(joints.len(), Mat4::IDENTITY); // identity for missing entries
+        // Attach to every mesh used by a node that references this skin.
+        for n in &model.nodes {
+            let Some(mi) = n.mesh.filter(|_| n.skin == Some(skin_index)) else { continue };
+            let Some(mesh) = model.meshes.get_mut(mi) else { continue };
+            for prim in &mut mesh.primitives {
+                if let Some(m) = prim.mesh.as_mut()
+                    && m.bind_poses.is_empty()
+                {
+                    Arc::make_mut(m).bind_poses = bind.clone();
+                }
+            }
+        }
+        model.skins.push(ModelSkin { joints });
+    }
+
+    // ---- animations
+    for (anim_index, aj) in array(doc, "animations").iter().enumerate() {
+        let mut clip = AnimationClip {
+            name: get_str(obj(aj), "name", &format!("Take {}", anim_index + 1)),
+            looping: true,
+            ..Default::default()
+        };
+        if aj.get("channels").is_some() && aj.get("samplers").is_some() {
+            let samplers = array(aj, "samplers");
+            for ch in array(aj, "channels") {
+                let (Some(target), Some(sampler)) = (ch.get("target"), ch.get("sampler")) else { continue };
+                let path = get_str(obj(target), "path", "");
+                let Some(node) = index(target, "node").filter(|&n| n < model.nodes.len()) else { continue };
+                let Some(sj) = sampler.as_i64().and_then(|s| usize::try_from(s).ok()).and_then(|s| samplers.get(s))
+                else {
+                    continue;
+                };
+                let (Some((times, _, _)), Some((values, vc, _))) =
+                    (r.read_floats(int(sj, "input", -1)), r.read_floats(int(sj, "output", -1)))
+                else {
+                    continue;
+                };
+                let interp = get_str(obj(sj), "interpolation", "LINEAR");
+                let mode = if interp == "STEP" { KeyMode::Constant } else { KeyMode::Linear } as i32;
+                let cubic = interp == "CUBICSPLINE";
+                if times.is_empty() {
+                    continue;
+                }
+                let node_path = model.node_path(node);
+                // CUBICSPLINE outputs hold (in-tangent, value, out-tangent) triplets; keep the values.
+                let at = |k: usize, comp: usize| -> f32 {
+                    let idx = if cubic { k * 3 + 1 } else { k };
+                    values.get(idx * vc + comp).copied().unwrap_or(0.0)
+                };
+                let mut add_curve = |prop: &str, value_of: &dyn Fn(usize) -> f32| {
+                    let b = clip.get_or_add(&node_path, "Transform", prop);
+                    b.curve.keys =
+                        (0..times.len()).map(|k| Keyframe { time: times[k], value: value_of(k), mode }).collect();
+                };
+                match (path.as_str(), vc) {
+                    ("translation", 3) => {
+                        add_curve("localPosition.x", &|k| -at(k, 0));
+                        add_curve("localPosition.y", &|k| at(k, 1));
+                        add_curve("localPosition.z", &|k| at(k, 2));
+                    }
+                    ("rotation", 4) => {
+                        add_curve("localRotation.x", &|k| at(k, 0));
+                        add_curve("localRotation.y", &|k| -at(k, 1));
+                        add_curve("localRotation.z", &|k| -at(k, 2));
+                        add_curve("localRotation.w", &|k| at(k, 3));
+                    }
+                    ("scale", 3) => {
+                        add_curve("localScale.x", &|k| at(k, 0));
+                        add_curve("localScale.y", &|k| at(k, 1));
+                        add_curve("localScale.z", &|k| at(k, 2));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        clip.recalculate_length();
+        model.clips.push(Some(Arc::new(clip)));
+    }
+    Ok(model)
+}
+
+/// One mesh primitive (triangles, strips or fans), converted to the engine's handedness. `None` skips it.
+fn load_primitive(r: &GltfReader, pj: &Json, name: &str) -> Option<Mesh> {
+    let attrs = pj.get("attributes").unwrap_or(&Json::Null);
+    let attr = |k: &str| attrs.get(k).map(|a| a.as_i64().unwrap_or(-1));
+    let pos_acc = attr("POSITION")?;
+    let mode = int(pj, "mode", 4);
+    if !matches!(mode, 4..=6) {
+        return None; // triangles, strips, fans only
+    }
+    let (pos, pc, count) = r.read_floats(pos_acc)?;
+    if pc != 3 {
+        return None;
+    }
+    let read = |k: &str, comps: usize| attr(k).and_then(|a| r.read_floats(a)).filter(|f| f.1 == comps).map(|f| f.0);
+    let nrm = read("NORMAL", 3);
+    let uv = read("TEXCOORD_0", 2);
+    let skin = if attrs.get("JOINTS_0").is_some() && attrs.get("WEIGHTS_0").is_some() {
+        read("JOINTS_0", 4).and_then(|j| read("WEIGHTS_0", 4).map(|w| (j, w)))
+    } else {
+        None
+    };
+
+    let mut mesh = Mesh { name: name.to_owned(), vertices: vec![Vertex::default(); count], ..Default::default() };
+    for (i, v) in mesh.vertices.iter_mut().enumerate() {
+        v.position = flip_pos(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+        if let Some(n) = &nrm {
+            v.normal = flip_pos(n[i * 3], n[i * 3 + 1], n[i * 3 + 2]);
+        }
+        if let Some(t) = &uv {
+            v.uv = Vec2::new(t[i * 2], t[i * 2 + 1]);
+        }
+    }
+    let src: Vec<u32> = match pj.get("indices") {
+        Some(a) => r.read_indices(a.as_i64().unwrap_or(-1))?,
+        None => (0..count as u32).collect(),
+    };
+    let mut tri = Vec::new();
+    match mode {
+        4 => tri = src,
+        5 => {
+            for i in 2..src.len() {
+                if i & 1 != 0 {
+                    tri.extend([src[i - 1], src[i - 2], src[i]]);
+                } else {
+                    tri.extend([src[i - 2], src[i - 1], src[i]]);
+                }
+            }
+        }
+        _ => {
+            for i in 2..src.len() {
+                tri.extend([src[0], src[i - 1], src[i]]);
+            }
+        }
+    }
+    // Mirroring X reverses the winding.
+    for &[a, b, c] in tri.as_chunks::<3>().0 {
+        if a as usize >= count || b as usize >= count || c as usize >= count {
+            continue;
+        }
+        mesh.indices.extend([a, c, b]);
+    }
+    if nrm.is_none() {
+        mesh.recalculate_normals();
+    }
+    mesh.recalculate_bounds();
+    if let Some((jnt, wgt)) = skin {
+        mesh.skin = (0..count)
+            .map(|i| {
+                let mut s = SkinWeight::default();
+                let mut sum = 0.0;
+                for k in 0..4 {
+                    s.joints[k] = jnt[i * 4 + k].min(255.0) as u8;
+                    s.weights[k] = wgt[i * 4 + k];
+                    sum += s.weights[k];
+                }
+                if sum > 1e-6 {
+                    for w in &mut s.weights {
+                        *w /= sum;
+                    }
+                } else {
+                    s.weights[0] = 1.0;
+                }
+                s
+            })
+            .collect();
+    }
+    Some(mesh)
+}
+
+// ------------------------------------------------------------------------------------------------ import settings
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelImportClip {
+    /// Clip name in the file.
+    pub name: String,
+    /// Empty = keep.
+    pub rename: String,
+    pub import: bool,
+    pub looping: bool,
+}
+
+impl Default for ModelImportClip {
+    fn default() -> Self {
+        Self { name: String::new(), rename: String::new(), import: true, looping: true }
+    }
+}
+
+/// Import settings of a model, stored in its .meta under "importer" (FR-AST-05).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelImportSettings {
+    /// Applied to vertices, node positions, bind poses and position curves.
+    pub scale: f32,
+    /// 0 import from the file, 1 calculate (hard edges above `smoothing_angle`).
+    pub normals: i32,
+    pub smoothing_angle: f32,
+    /// Merge identical vertices.
+    pub weld_vertices: bool,
+    /// Mesh colliders on instantiated rigid meshes.
+    pub generate_colliders: bool,
+    /// 0 none (skinning removed), 1 generic (skinned meshes + bones).
+    pub rig: i32,
+    pub import_animation: bool,
+    pub clips: Vec<ModelImportClip>,
+    /// 0 embedded materials, 1 none (default material).
+    pub materials: i32,
+    /// Embedded material name -> external material reference.
+    pub remap: BTreeMap<String, String>,
+}
+
+impl Default for ModelImportSettings {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            normals: 0,
+            smoothing_angle: 60.0,
+            weld_vertices: false,
+            generate_colliders: false,
+            rig: 1,
+            import_animation: true,
+            clips: Vec::new(),
+            materials: 0,
+            remap: BTreeMap::new(),
+        }
+    }
+}
+
+impl ModelImportSettings {
+    pub fn to_json(&self) -> Json {
+        let clips = self
+            .clips
+            .iter()
+            .map(|c| {
+                let mut o = Map::new();
+                o.insert("name".into(), c.name.clone().into());
+                o.insert("rename".into(), c.rename.clone().into());
+                o.insert("import".into(), c.import.into());
+                o.insert("loop".into(), c.looping.into());
+                Json::Object(o)
+            })
+            .collect();
+        let remap = self.remap.iter().map(|(k, v)| (k.clone(), Json::from(v.clone()))).collect();
+        let mut j = Map::new();
+        j.insert("type".into(), "model".into());
+        j.insert("scale".into(), self.scale.into());
+        j.insert("normals".into(), self.normals.into());
+        j.insert("smoothingAngle".into(), self.smoothing_angle.into());
+        j.insert("weldVertices".into(), self.weld_vertices.into());
+        j.insert("generateColliders".into(), self.generate_colliders.into());
+        j.insert("rig".into(), self.rig.into());
+        j.insert("importAnimation".into(), self.import_animation.into());
+        j.insert("clips".into(), Json::Array(clips));
+        j.insert("materials".into(), self.materials.into());
+        j.insert("remap".into(), Json::Object(remap));
+        Json::Object(j)
+    }
+
+    pub fn from_json(j: &Json) -> Self {
+        let mut s = Self::default();
+        let Some(o) = j.as_object() else { return s };
+        s.scale = get_f32(o, "scale", 1.0).clamp(1e-4, 1e4);
+        s.normals = get_i32(o, "normals", 0).clamp(0, 1);
+        s.smoothing_angle = get_f32(o, "smoothingAngle", 60.0).clamp(0.0, 180.0);
+        s.weld_vertices = get_bool(o, "weldVertices", false);
+        s.generate_colliders = get_bool(o, "generateColliders", false);
+        s.rig = get_i32(o, "rig", 1).clamp(0, 1);
+        s.import_animation = get_bool(o, "importAnimation", true);
+        for c in array(j, "clips").iter().filter_map(Json::as_object) {
+            s.clips.push(ModelImportClip {
+                name: get_str(c, "name", ""),
+                rename: get_str(c, "rename", ""),
+                import: get_bool(c, "import", true),
+                looping: get_bool(c, "loop", true),
+            });
+        }
+        s.materials = get_i32(o, "materials", 0).clamp(0, 1);
+        if let Some(remap) = o.get("remap").and_then(Json::as_object) {
+            for (k, v) in remap {
+                if let Some(v) = v.as_str().filter(|v| !v.is_empty()) {
+                    s.remap.insert(k.clone(), v.to_owned());
+                }
+            }
+        }
+        s
+    }
+}
+
+/// Position key for smoothing groups (1e-4 grid, like the C++ `llround(v * 1e4)` in double precision).
+fn key_of(v: Vec3) -> [i64; 3] {
+    let k = |x: f32| (x as f64 * 1e4).round() as i64;
+    [k(v.x), k(v.y), k(v.z)]
+}
+
+/// Merges vertices with identical position, normal, uv and skinning (bitwise, like the C++ byte keys).
+fn weld(m: &mut Mesh) {
+    let skinned = m.is_skinned();
+    let mut verts = Vec::new();
+    let mut skin = Vec::new();
+    let mut seen: HashMap<([u32; 8], [u32; 5]), u32> = HashMap::new();
+    let mut remap = vec![0u32; m.vertices.len()];
+    for (i, v) in m.vertices.iter().enumerate() {
+        let vk = [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y]
+            .map(f32::to_bits);
+        let sk = if skinned {
+            let s = &m.skin[i];
+            [
+                u32::from_le_bytes(s.joints),
+                s.weights[0].to_bits(),
+                s.weights[1].to_bits(),
+                s.weights[2].to_bits(),
+                s.weights[3].to_bits(),
+            ]
+        } else {
+            [0; 5]
+        };
+        remap[i] = *seen.entry((vk, sk)).or_insert_with(|| {
+            verts.push(*v);
+            if skinned {
+                skin.push(m.skin[i]);
+            }
+            (verts.len() - 1) as u32
+        });
+    }
+    for idx in &mut m.indices {
+        *idx = remap[*idx as usize];
+    }
+    m.vertices = verts;
+    if skinned {
+        m.skin = skin;
+    }
+}
+
+/// Normals from the faces around each corner; faces meeting at more than `angle` degrees keep a hard edge.
+fn calculate_normals(m: &mut Mesh, angle: f32) {
+    let skinned = m.is_skinned();
+    let tri_count = m.indices.len() / 3;
+    let mut verts = Vec::with_capacity(m.indices.len());
+    let mut skin = Vec::new();
+    let mut face_n = Vec::with_capacity(tri_count);
+    let mut corners_at: HashMap<[i64; 3], Vec<u32>> = HashMap::new(); // position -> corners
+    for t in 0..tri_count {
+        let p = |k: usize| m.vertices[m.indices[t * 3 + k] as usize].position;
+        let (a, b, c) = (p(0), p(1), p(2));
+        face_n.push((b - a).cross(c - a)); // area weighted
+        for k in 0..3 {
+            let src = m.indices[t * 3 + k] as usize;
+            verts.push(m.vertices[src]);
+            if skinned {
+                skin.push(m.skin[src]);
+            }
+            corners_at.entry(key_of(m.vertices[src].position)).or_default().push((t * 3 + k) as u32);
+        }
+    }
+    let cos_limit = (angle * DEG2RAD).cos();
+    for (corner, v) in verts.iter_mut().enumerate() {
+        let fn_ = face_n[corner / 3].normalize();
+        let mut sum = Vec3::ZERO;
+        for &other in corners_at.get(&key_of(v.position)).map_or(&[][..], Vec::as_slice) {
+            let on = face_n[other as usize / 3];
+            if on.normalize().dot(fn_) >= cos_limit - 1e-4 {
+                sum += on;
+            }
+        }
+        v.normal = if sum.length() > 1e-12 { sum.normalize() } else { fn_ };
+    }
+    m.indices = (0..verts.len() as u32).collect();
+    m.vertices = verts;
+    if skinned {
+        m.skin = skin;
+    }
+    weld(m);
+}
+
+pub fn apply_model_import_settings(model: &mut ModelData, s: &ModelImportSettings) {
+    // Meshes are shared by the primitives that use them: process each once (old -> new).
+    let mut done: Vec<(Arc<Mesh>, Arc<Mesh>)> = Vec::new();
+    for prim in model.meshes.iter_mut().flat_map(|m| m.primitives.iter_mut()) {
+        let Some(old) = prim.mesh.take() else { continue };
+        if let Some((_, new)) = done.iter().find(|(o, _)| Arc::ptr_eq(o, &old)) {
+            prim.mesh = Some(new.clone());
+            continue;
+        }
+        let mut m = (*old).clone();
+        if s.scale != 1.0 {
+            for v in &mut m.vertices {
+                v.position *= s.scale;
+            }
+            for bp in &mut m.bind_poses {
+                for c in 0..3 {
+                    bp.m[3][c] *= s.scale;
+                }
+            }
+        }
+        if s.rig == 0 {
+            m.skin.clear();
+            m.bind_poses.clear();
+        }
+        if s.normals == 1 {
+            calculate_normals(&mut m, s.smoothing_angle);
+        } else if s.weld_vertices {
+            weld(&mut m);
+        }
+        m.recalculate_bounds();
+        let new = Arc::new(m);
+        prim.mesh = Some(new.clone());
+        done.push((old, new));
+    }
+    if s.scale != 1.0 {
+        for n in &mut model.nodes {
+            n.translation *= s.scale;
+        }
+        for clip in model.clips.iter_mut().flatten() {
+            for b in &mut Arc::make_mut(clip).bindings {
+                if b.component == "Transform" && b.property.starts_with("localPosition.") {
+                    for k in &mut b.curve.keys {
+                        k.value *= s.scale;
+                    }
+                }
+            }
+        }
+    }
+    if s.rig == 0 {
+        for n in &mut model.nodes {
+            n.skin = None;
+        }
+        model.skins.clear();
+    }
+    // Animation clips keep their indices (sub-asset references): left-out clips become empty slots.
+    for slot in model.clips.iter_mut() {
+        let Some(clip) = slot else { continue };
+        if !s.import_animation {
+            *slot = None;
+            continue;
+        }
+        if let Some(c) = s.clips.iter().find(|c| c.name == clip.name) {
+            if !c.import {
+                *slot = None;
+                continue;
+            }
+            let clip = Arc::make_mut(clip);
+            clip.looping = c.looping;
+            if !c.rename.is_empty() {
+                clip.name = c.rename.clone();
+            }
+        }
+    }
+}
+
+/// The import settings in the model's .meta (defaults when it has none).
+pub fn model_import_settings(db: &AssetDatabase, path: &str) -> ModelImportSettings {
+    db.importer_settings(path).map(|j| ModelImportSettings::from_json(&j)).unwrap_or_default()
+}
+
+/// Rewrites the model's .meta and drops its cached import; the next load reimports with the new settings.
+pub fn set_model_import_settings(db: &mut AssetDatabase, path: &str, s: &ModelImportSettings) -> bool {
+    if !db.set_importer_settings(path, AssetType::Model, s.to_json()) {
+        return false;
+    }
+    let guid = db.ref_from_path(path);
+    db.invalidate_asset(&guid);
+    true
+}
+
+/// Writes the embedded materials of a model as .mat files next to it ("<folder>/<model> Materials/") and remaps the
+/// model to them. Returns the number of materials written.
+pub fn extract_model_materials(db: &mut AssetDatabase, path: &str) -> usize {
+    let Some(guid) = db.find_by_path(path).filter(|r| r.asset_type == AssetType::Model).map(|r| r.guid.to_string())
+    else {
+        return 0;
+    };
+    let mut s = model_import_settings(db, path);
+    s.remap.clear();
+    s.materials = 0;
+    set_model_import_settings(db, path, &s); // extract the embedded originals, not current remaps
+    let Some(model) = crate::load_model(db, &guid) else { return 0 };
+    let dir = path.rfind('/').map_or("", |i| &path[..i]);
+    let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = format!("{dir}/{stem} Materials");
+    let _ = std::fs::create_dir_all(db.absolute_path(&folder));
+    let mut written = Vec::new(); // material name -> path
+    for m in model.materials.iter().flatten() {
+        let name = if m.name.is_empty() { "Material" } else { &m.name };
+        let out = db.unique_path(&folder, name, ".mat");
+        let text = serde_json::to_string_pretty(&m.to_json()).unwrap_or_default() + "\n";
+        if files::write_text_file(db.absolute_path(&out), &text).is_ok() {
+            written.push((m.name.clone(), out));
+        }
+    }
+    db.refresh();
+    for (name, p) in &written {
+        s.remap.insert(name.clone(), db.ref_from_path(p));
+    }
+    set_model_import_settings(db, path, &s);
+    written.len()
+}
+
+// ------------------------------------------------------------------------------------------------ instantiation
+
+/// Creates the object hierarchy for a model asset below `parent`. Returns the container root (`None` if the model
+/// cannot be loaded). Skinned meshes get a SkinnedMeshRenderer bound to the created bone objects; when the model
+/// has animations an Animator playing the first clip is added to the root.
+pub fn instantiate_model(
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    model_ref: &str,
+    parent: Option<ObjectId>,
+) -> Option<ObjectId> {
+    let model = crate::load_model(db, model_ref)?;
+    let settings = model_import_settings(db, &db.path_from_ref(model_ref));
+
+    let container = scene.create(&model.name, parent);
+    let mut node_objects: Vec<Option<ObjectId>> = vec![None; model.nodes.len()];
+
+    fn build(scene: &mut Scene, model: &ModelData, objs: &mut [Option<ObjectId>], ni: usize, parent: ObjectId) {
+        if objs[ni].is_some() {
+            return; // a node listed twice (malformed file)
+        }
+        let n = &model.nodes[ni];
+        let go = scene.create(&n.name, Some(parent));
+        {
+            let mut t = scene.transform_mut(go);
+            t.local_position = n.translation;
+            t.local_rotation = n.rotation;
+            t.local_scale = n.scale;
+        }
+        objs[ni] = Some(go);
+        for &c in &n.children {
+            build(scene, model, objs, c, go);
+        }
+    }
+    for &root in &model.roots {
+        build(scene, &model, &mut node_objects, root, container);
+    }
+
+    // Mesh renderers (after all node objects exist so skins can reference their bones).
+    for (ni, n) in model.nodes.iter().enumerate() {
+        let Some(go) = node_objects[ni] else { continue };
+        let Some((mi, mesh)) = n.mesh.and_then(|mi| Some((mi, model.meshes.get(mi)?))) else { continue };
+        for (pi, prim) in mesh.primitives.iter().enumerate() {
+            let target =
+                if mesh.primitives.len() > 1 { scene.create(&format!("{}_{pi}", mesh.name), Some(go)) } else { go };
+            let mesh_ref = format!("{model_ref}#m{mi}.{pi}");
+            let mat_ref = prim.material.map_or_else(|| "builtin:Default".to_owned(), |m| format!("{model_ref}#mat{m}"));
+            let skin = n.skin.and_then(|s| model.skins.get(s));
+            if let Some(skin) = skin
+                && prim.mesh.as_ref().is_some_and(|m| m.is_skinned())
+            {
+                let bones = skin
+                    .joints
+                    .iter()
+                    .map(|&j| {
+                        let id = node_objects.get(j).copied().flatten().unwrap_or(0);
+                        let mut o = Map::new();
+                        o.insert("$ref".into(), id.into());
+                        Json::Object(o)
+                    })
+                    .collect();
+                let smr = SkinnedMeshRenderer {
+                    mesh: mesh_ref,
+                    material: mat_ref,
+                    bones: Json::Array(bones),
+                    ..Default::default()
+                };
+                scene.add(target, smr);
+            } else {
+                scene.add(target, MeshRenderer { mesh: mesh_ref.clone(), material: mat_ref, ..Default::default() });
+                if settings.generate_colliders {
+                    scene.add(target, MeshCollider { mesh: mesh_ref, convex: false, ..Default::default() });
+                }
+            }
+        }
+    }
+
+    // The first imported clip plays.
+    if let Some(i) = model.clips.iter().position(Option::is_some) {
+        scene.add(container, Animator { clip: format!("{model_ref}#anim{i}"), ..Default::default() });
+    }
+    Some(container)
+}

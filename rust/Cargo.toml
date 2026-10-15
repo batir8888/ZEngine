@@ -18,6 +18,7 @@ prism-scene = { path = "crates/prism-scene" }
 prism-project = { path = "crates/prism-project" }
 prism-assets = { path = "crates/prism-assets" }
 prism-physics = { path = "crates/prism-physics" }
+prism-anim = { path = "crates/prism-anim" }
 rand = "0.8"
 tempfile = "3"
 winit = "0.30"

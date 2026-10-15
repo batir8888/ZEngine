@@ -52,6 +52,9 @@ impl SubAssetProvider for Stub {
     }
     fn invalidate(&mut self, _: &str) {}
     fn invalidate_all(&mut self) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 #[test]
