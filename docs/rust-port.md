@@ -43,7 +43,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-nav` | Navigation | done (project nav areas: with the engine) |
 | `prism-tilemap` | Tilemap | done |
 | `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | |
-| `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | |
+| `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: with prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench | |
 | `prism-player` | player/ | |
 | `prism-editor` | editor/ | |
@@ -127,6 +127,15 @@ add Animators), and Font moves to `prism-ui`.
   step (the C++ physics built them itself). The renderer draws tilemaps in the sprite pass with
   the C++ chunk cache.
 
+- **Scripting.** `prism-script` hosts CoreCLR through hostfxr (same lookup as C++) and keeps the
+  `Interop.h` layout as `#[repr(C)]` tables (`NativeApi`, `ManagedApi`), checked against
+  `managed/PrismEngine/Interop/NativeApi.cs`. The engine fills `NativeApi` with its `extern "C"`
+  bridge and passes it to `ScriptSystem::initialize`. Because bridge functions call back into the
+  scene and the script system while C# runs, `ScriptSystem` takes `&self` (state in `RefCell`s never
+  held across a managed call) and the scene is passed as `&RefCell<Scene>`. Removing a component
+  while playing queues its OnDisable/OnDestroy until the next script entry point (the scene is
+  borrowed while it notifies). Generated .csproj/.sln/.slnx files are byte-identical to C++.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -158,5 +167,5 @@ add Animators), and Font moves to `prism-ui`.
 - Audio: stereo panning approximates miniaudio's spatializer (speakers at +-45 degrees, 0.2 floor);
   mixer groups are not spatialized; PCM is decoded at the file's rate and resampled at playback;
   sound cones are not ported (the C++ never used them).
-- Not ported with the asset database yet, because it belongs to a later crate: `CreateScriptAsset`
-  (script templates).
+- `BuildSlnx` (C++ and Rust) writes `</Configurations>` twice, so .slnx files are not valid XML; kept
+  for byte compatibility until both engines are fixed together.
