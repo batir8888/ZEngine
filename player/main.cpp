@@ -204,7 +204,10 @@ int wmain(int argc, wchar_t** argv) {
     UIDrawData ui;   // reused every frame
     while (true) {
         if (!args.headless) {
-            if (!window.PumpMessages()) break;
+            {
+                PRISM_PROFILE("Window.Messages");
+                if (!window.PumpMessages()) break;
+            }
             if (window.IsMinimized()) { Sleep(30); continue; }
             if (window.ConsumeResize()) renderer.ResizeBackbuffer(window.Width(), window.Height());
             engine.screenWidth = window.Width();
@@ -247,7 +250,10 @@ int wmain(int argc, wchar_t** argv) {
             if (ok) SavePng(args.screenshot, w, h, px.data());
             else Log::Error("Screenshot readback failed");
         }
-        if (!args.headless) renderer.Present(engine.vSyncCount > 0 && !benchmark);
+        if (!args.headless) {
+            PRISM_PROFILE("Present");
+            renderer.Present(engine.vSyncCount > 0 && !benchmark);
+        }
         // Application.targetFrameRate: precise cap (high-resolution timer instead of Sleep's 15 ms steps).
         if (!args.headless && !benchmark) limiter.Wait(engine.targetFrameRate);
         Profiler::Get().Add("Frame", dt * 1000.0f);

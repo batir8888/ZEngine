@@ -383,7 +383,10 @@ void EditorApp::MainLoop() {
     double lastScriptPoll = 0;
 
     while (true) {
-        if (!window_.PumpMessages()) break;
+        {
+            PRISM_PROFILE("Window.Messages");
+            if (!window_.PumpMessages()) break;
+        }
         if (window_.IsClosed()) {}
         if (window_.IsMinimized()) { Sleep(30); continue; }
         if (window_.ConsumeResize()) renderer_.ResizeBackbuffer(window_.Width(), window_.Height());

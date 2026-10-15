@@ -34,6 +34,13 @@ def metrics(doc):
             out['frame.' + k + ' ms'] = frame[k]
     if 'fps' in frame:
         out['fps'] = frame['fps']
+    if 'longFrames' in doc:
+        out['frames > 50 ms'] = doc['longFrames']
+    slow = doc.get('slowestFrame', {}).get('tracks', {})
+    if slow:
+        # Where the slowest frame went: its biggest profiler track (e.g. Present for a compositor stall).
+        top = max(slow, key=slow.get)
+        out['slowest frame in'] = '%s %.0f ms' % (top, slow[top])
     for k in ('startupMs', 'sceneLoadMs', 'projectOpenMs', 'memoryMB'):
         if k in doc:
             out[k] = doc[k]

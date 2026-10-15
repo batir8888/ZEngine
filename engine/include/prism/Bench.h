@@ -5,13 +5,20 @@
 //   bench.Set("drawCalls", ...); WriteTextFile(path, bench.Result().dump(2));
 #pragma once
 
+#include <atomic>
+
 #include "prism/Core.h"
 
 namespace prism {
 
 class BenchRecorder {
 public:
+    // Keeps the display awake while it exists: with the panel powered off (display-off timeout) the desktop
+    // compositor blocks a windowed Present for ~500 ms now and then, which would show up as a frame time.
     BenchRecorder(std::string name, int warmupFrames, int measuredFrames);
+    ~BenchRecorder();
+    BenchRecorder(const BenchRecorder&) = delete;
+    BenchRecorder& operator=(const BenchRecorder&) = delete;
 
     // Call once per frame after Profiler::NextFrame(); wall time between calls is the frame time.
     void EndFrame();
@@ -38,6 +45,13 @@ private:
     bool started_ = false;
     std::vector<float> frameMs_;
     std::map<std::string, Series> tracks_;
+    // The slowest measured frame with its profiler tracks, and how many frames took over kLongFrameMs: tells a
+    // one-off hitch (Present blocking, a lazy load) apart from a slow average.
+    static constexpr float kLongFrameMs = 50.0f;
+    int longFrames_ = 0;
+    Json slowest_ = Json::object();
+    void* displayNotify_ = nullptr;           // GUID_CONSOLE_DISPLAY_STATE registration
+    std::atomic<bool> displayWasOff_{false};  // set from the notification thread; flagged in Result()
     Json extra_ = Json::object();
 };
 
