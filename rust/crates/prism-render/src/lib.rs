@@ -4,6 +4,8 @@
 //! assets and generated shader graph code go through DXC (HLSL -> SPIR-V) and naga into wgpu.
 
 pub mod cb;
+pub mod compute;
+pub mod custom;
 pub mod dxc;
 pub mod gpu;
 pub mod program;
@@ -11,6 +13,8 @@ pub mod renderer;
 pub mod resources;
 pub mod shader;
 pub mod shadergraph;
+pub mod shaders;
+pub mod sprites;
 pub mod target;
 pub mod uniforms;
 

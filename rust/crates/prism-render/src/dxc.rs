@@ -66,6 +66,22 @@ pub fn dxc_path() -> &'static Path {
 /// Compiles `source` (with `#include`s already resolved) to SPIR-V words. `defines` are `NAME` or `NAME=VALUE`.
 /// Errors carry DXC's diagnostics.
 pub fn compile(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
+    compile_args(source, entry, stage, defines, &[])
+}
+
+/// Like [`compile`], with `-fspv-reflect`: the SPIR-V carries the HLSL semantics of the stage inputs
+/// (UserSemantic decorations). Used only to map vertex inputs; naga does not read this flavour.
+pub fn compile_reflect(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
+    compile_args(source, entry, stage, defines, &["-fspv-reflect"])
+}
+
+fn compile_args(
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+    extra: &[&str],
+) -> Result<Vec<u32>, String> {
     let dir = std::env::temp_dir().join("prism-dxc");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Unique names per call: compiles run on several threads.
@@ -104,6 +120,7 @@ pub fn compile(source: &str, entry: &str, stage: Stage, defines: &[String]) -> R
     for d in defines {
         args.push(format!("-D{d}"));
     }
+    args.extend(extra.iter().map(|s| s.to_string()));
     args.extend(["-Fo".into(), spv.to_string_lossy().into_owned(), hlsl.to_string_lossy().into_owned()]);
 
     let mut cmd = std::process::Command::new(dxc_path());
