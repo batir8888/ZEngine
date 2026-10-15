@@ -21,3 +21,5 @@ pub use jobs::JobSystem;
 pub use profiler::Profiler;
 pub use watcher::DirectoryWatcher;
 pub use window::Window;
+/// The window system crate, for code that handles raw window events ([`window::MessageHook`]: the editor's UI).
+pub use winit;

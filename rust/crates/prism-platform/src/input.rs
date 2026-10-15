@@ -378,6 +378,7 @@ impl InputState {
 
     /// Feeds one touch or pen report; `now` is in seconds (tap detection).
     pub fn on_pointer_at(&mut self, s: &PointerSample, now: f64) {
+        note_pointer(s.kind);
         if s.kind == PointerKind::Pen {
             let p = &mut self.pen;
             let (was_contact, was_barrel, was_in_range) = (p.contact, p.barrel, p.in_range);
@@ -461,6 +462,50 @@ static INPUT: LazyLock<Mutex<InputState>> = LazyLock::new(|| Mutex::new(InputSta
 /// The process-wide input state (fed by [`crate::Window`]).
 pub fn input() -> MutexGuard<'static, InputState> {
     INPUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pen reports were seen this run (platforms that cannot ask the system).
+static PEN_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TOUCH_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_pointer(kind: PointerKind) {
+    let flag = if kind == PointerKind::Pen { &PEN_SEEN } else { &TOUCH_SEEN };
+    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn digitizer() -> i32 {
+    const SM_DIGITIZER: i32 = 94;
+    // SAFETY: plain system metric query.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_DIGITIZER) }
+}
+
+/// The device has a touch screen (Input.touchSupported). Windows asks the system; elsewhere: a touch was seen.
+pub fn touch_supported() -> bool {
+    #[cfg(windows)]
+    {
+        const NID_INTEGRATED_TOUCH: i32 = 0x01;
+        const NID_MULTI_INPUT: i32 = 0x40;
+        digitizer() & (NID_MULTI_INPUT | NID_INTEGRATED_TOUCH) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        TOUCH_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A pen digitizer is present (Windows asks the system; elsewhere: a pen report was seen).
+pub fn pen_supported() -> bool {
+    #[cfg(windows)]
+    {
+        const NID_INTEGRATED_PEN: i32 = 0x04;
+        const NID_EXTERNAL_PEN: i32 = 0x08;
+        digitizer() & (NID_INTEGRATED_PEN | NID_EXTERNAL_PEN) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        PEN_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Starts a new input frame: polls the gamepad and clears per-frame edges.

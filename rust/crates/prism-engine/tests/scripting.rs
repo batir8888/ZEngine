@@ -1,10 +1,7 @@
-//! The engine with the managed runtime (port of the parts of tests/smoke_testing.cpp that do not need the C#
-//! bridge): scripts compiled by `Engine::initialize`, background compilation, play mode with script components,
-//! and the test framework (discovery, an Edit Mode run, the NUnit report, scene restore, a filtered blocking run).
-//!
-//! Managed code runs against `minimal_native_api` (the bridge is not ported yet), so the checks that need scripts
-//! to reach the scene (the `SceneObjectsInEditMode` test, Play Mode tests that move objects, the dedicated server
-//! smoke test) are left for the bridge phase.
+//! The engine with the managed runtime (port of tests/smoke_testing.cpp): scripts compiled by `Engine::initialize`,
+//! background compilation, play mode with script components, and the test framework (discovery, an Edit Mode run
+//! with a test that creates scene objects, the NUnit report, scene restore, Play Mode tests over real frames, a
+//! filtered blocking run).
 //!
 //! One test per process: CoreCLR cannot be started twice. PrismEngine.dll comes from `PRISM_MANAGED_DIR` or is
 //! built with `dotnet build`; without .NET the test is skipped.
@@ -82,6 +79,11 @@ public class MathTests
         Measure.Method(() => { var l = new List<int>(); for (int i = 0; i < 1000; i++) l.Add(i); }, 2, 5);
     }
     [Test] public void OneTimeSetUpRanOnce() { Assert.AreEqual(1, oneTime); }
+    [Test] public void SceneObjectsInEditMode()
+    {
+        var go = new GameObject("EditModeObject");
+        Assert.IsNotNull(GameObject.Find("EditModeObject"));
+    }
 }
 "#;
 
@@ -89,10 +91,29 @@ const PLAY_TESTS: &str = r#"using System.Collections;
 using PrismEngine;
 using PrismEngine.Testing;
 
+public class Mover : MonoBehaviour
+{
+    public float speed = 2f;
+    void Update() { transform.position += Vector3.right * speed * Time.deltaTime; }
+}
+
+public class Thrower : MonoBehaviour { void Update() { throw new System.Exception("bad"); } }
+
 public class PlayTests
 {
-    [PrismTest] public IEnumerator A() { yield return null; }
-    [PrismTest] public IEnumerator B() { yield return null; }
+    [PrismTest] public IEnumerator MovesOverFrames()
+    {
+        var go = new GameObject("M");
+        go.AddComponent<Mover>();
+        yield return null;
+        float x0 = go.transform.position.x;
+        yield return new WaitForSeconds(0.5f);
+        Assert.Greater(go.transform.position.x, x0 + 0.5f);
+    }
+    [PrismTest] public IEnumerator Nested() { yield return Wait(3); Assert.IsNull(GameObject.Find("M"), "objects of earlier tests are cleaned up"); }
+    IEnumerator Wait(int n) { for (int i = 0; i < n; i++) yield return null; }
+    [PrismTest] public IEnumerator ExceptionInBehaviourFails() { new GameObject("T").AddComponent<Thrower>(); yield return null; yield return null; }
+    [PrismTest, Timeout(200)] public IEnumerator TimesOut() { while (true) yield return null; }
 }
 "#;
 
@@ -154,7 +175,7 @@ fn engine_with_managed_scripts() {
     std::fs::remove_file(assets.join("Scripts/Broken.cs")).unwrap();
     assert!(engine.rebuild_scripts());
 
-    // Play mode with script components (the scripts cannot touch the scene without the bridge).
+    // Play mode with script components.
     assert!(engine.open_scene("Assets/Scenes/Main.scene"));
     let objects = engine.scene().borrow().objects().len();
     assert!(engine.enter_play());
@@ -169,7 +190,7 @@ fn engine_with_managed_scripts() {
     let list = TestSession::list(&engine);
     let tests = list.as_array().expect("test list");
     let edit = tests.iter().filter(|t| t["mode"] == "edit").count();
-    assert_eq!((edit, tests.len() - edit), (14, 2), "{list}");
+    assert_eq!((edit, tests.len() - edit), (15, 4), "{list}");
 
     // Edit Mode run.
     {
@@ -186,7 +207,8 @@ fn engine_with_managed_scripts() {
         for r in s.results().iter().filter(|r| r.status != "Passed") {
             println!("  {} {}: {}", r.status, r.id, r.message);
         }
-        assert_eq!((s.total(), s.count("Passed"), s.count("Failed"), s.count("Skipped")), (14, 11, 2, 1));
+        assert_eq!((s.total(), s.count("Passed"), s.count("Failed"), s.count("Skipped")), (15, 12, 2, 1));
+        assert_eq!(status(&s, "MathTests.SceneObjectsInEditMode"), "Passed");
         assert_eq!(status(&s, "MathTests.Sum(1,2,3)"), "Passed");
         assert_eq!(status(&s, "MathTests.Square(3)"), "Passed");
         assert_eq!(status(&s, "MathTests.FromSource(2,4)"), "Passed");
@@ -203,15 +225,43 @@ fn engine_with_managed_scripts() {
         let xml = root.join("TestResults/edit.xml");
         assert!(s.write_report(&engine, &xml));
         let text = std::fs::read_to_string(&xml).unwrap();
-        assert!(text.contains("<test-run") && text.contains("total=\"14\"") && text.contains("failed=\"2\""));
+        assert!(text.contains("<test-run") && text.contains("total=\"15\"") && text.contains("failed=\"2\""));
         assert!(text.contains("name=\"Sum(2,2,4)\"") && text.contains("<![CDATA[math is hard"));
         assert!(text.contains("type=\"TestFixture\""));
     }
-    // The scene is as it was.
+    // The scene is as it was (the Edit Mode test created an object).
     assert_eq!(engine.scene().borrow().objects().len(), objects);
+    assert!(engine.scene().borrow().find_by_name("EditModeObject").is_none());
     assert_eq!(engine.scene().borrow().path, "Assets/Scenes/Main.scene");
     assert!(!engine.scene_dirty());
     assert_eq!(engine.state(), PlayState::Edit);
+
+    // Play Mode: tests run in an empty scene over real frames.
+    {
+        let mut s = TestSession::new();
+        s.start(&engine, "play", &[], "", &[]).unwrap();
+        assert!(engine.state() == PlayState::Playing && engine.scene().borrow().objects().is_empty());
+        for _ in 0..2000 {
+            if !s.running() {
+                break;
+            }
+            engine.tick(1.0 / 60.0);
+            s.update(&engine, 1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(1)); // [Timeout] is measured in real time
+        }
+        assert!(!s.running());
+        for r in s.results() {
+            println!("  play {} {} {}", r.status, r.id, r.message);
+        }
+        assert_eq!(status(&s, "PlayTests.MovesOverFrames"), "Passed");
+        assert_eq!(status(&s, "PlayTests.Nested"), "Passed");
+        assert_eq!(status(&s, "PlayTests.ExceptionInBehaviourFails"), "Failed");
+        let t = s.results().iter().find(|r| r.id.ends_with("PlayTests.TimesOut")).unwrap();
+        assert!(t.status == "Failed" && t.message.contains("200 ms"), "{}", t.message);
+        assert_eq!(engine.state(), PlayState::Edit);
+    }
+    assert_eq!(engine.scene().borrow().objects().len(), objects);
+    assert_eq!(engine.scene().borrow().path, "Assets/Scenes/Main.scene");
 
     // Blocking run with a filter (command-line path).
     let summary = TestSession::run_blocking(&engine, "edit", "MathTests.Sum", &root.join("TestResults/filtered.xml"))

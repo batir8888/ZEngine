@@ -42,9 +42,9 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
 | `prism-nav` | Navigation | done (project nav areas: with the engine) |
 | `prism-tilemap` | Tilemap | done |
-| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | done (UITKBridge: with the C# bridge) |
-| `prism-script` | ManagedRuntime, ScriptBridge, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: with prism-engine) |
-| `prism-engine` | Engine, TestSession, Bench | done (ScriptBridge, UITKBridge next) |
+| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | done (UITKBridge: in prism-engine) |
+| `prism-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in prism-engine) |
+| `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
 | `prism-player` | player/ | done |
 | `prism-editor` | editor/ | |
 
@@ -135,6 +135,16 @@ add Animators), and Font moves to `prism-ui`.
   held across a managed call) and the scene is passed as `&RefCell<Scene>`. Removing a component
   while playing queues its OnDisable/OnDestroy until the next script entry point (the scene is
   borrowed while it notifies). Generated .csproj/.sln/.slnx files are byte-identical to C++.
+- **C# bridge.** `prism_engine::bridge` (ScriptBridge.cpp + UITKBridge.cpp) fills every slot of
+  `NativeApi` (`prism_engine::native_api()`, the engine's default table). Each function reaches
+  `Engine::current()` and borrows the scene or a system only for its own call; calls that run C#
+  themselves (`Instantiate`, `AddComponent<Script>`, UI Toolkit events and ListView callbacks)
+  release every borrow first. Panics are caught at the boundary (logged, neutral result). Strings,
+  buffers, return conventions and the `engine_call` services keep the C++ formats (`%g` numbers
+  included). The editor installs its GUI and "editor.*" services with `bridge::set_editor_hooks`;
+  compute shaders run on the renderer registered with `bridge::set_renderer`. Element handles of
+  script-created UI Toolkit elements live in a per-thread table released by the engine's reset
+  hook.
 
 - **UI.** Canvas components (Canvas, RectTransform, UIImage, ...) live in prism-scene; their system
   (`prism_ui::canvas::UiSystem`) builds `prism_render::UiDrawData`. Fonts use ab_glyph with stb's
@@ -160,6 +170,8 @@ add Animators), and Font moves to `prism-ui`.
 - winit 0.30 does not report pen input separately: pens arrive as touches. The pen state API is
   there, and the C++ pointer bookkeeping is ported and tested.
 - `os::tick_count_ms` counts from process start on Linux (the C++ version counted from boot).
+- Outside Windows, `Input.touchSupported` / the pen's "supported" flag report whether a touch / pen
+  was seen (SDL asked the touch devices); Windows asks the digitizer as C++ did.
 - BC1/BC3 compression uses `texpresso` instead of stb_dxt: same formats and mip chain, but the
   encoded blocks are not bit-identical. Images are decoded with the `image` crate instead of
   stb_image.
