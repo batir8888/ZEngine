@@ -419,6 +419,8 @@ impl Impl {
             Collider2DRef::Capsule(x) => format!("{x:?}"),
             Collider2DRef::Polygon(x) => format!("{x:?}"),
             Collider2DRef::Edge(x) => format!("{x:?}"),
+            // The cells are summed up by the shape key (prism_tilemap::update_tilemap_colliders).
+            Collider2DRef::Tilemap(x) => format!("{:?}|tm{}", x.base, x.shape_key),
         };
         s += &format!("|{body_go}|{layer}|{},{}", pc.scale.x, pc.scale.y);
         if body_go != go {
@@ -507,7 +509,13 @@ impl Impl {
                     };
                     shapes.push((Pose::IDENTITY, shape));
                 }
-            } // TilemapCollider2D (Tilemap::BuildPolygons) would plug in here once the tilemap module is ported.
+            }
+            Collider2DRef::Tilemap(tc) => {
+                for poly in &tc.polygons {
+                    let pts: Vec<Vec2> = poly.iter().map(|&p| local(p + base.offset)).collect();
+                    add_polygon(&pts, 0.0, &mut shapes);
+                }
+            }
         }
 
         // Effector contact hooks.

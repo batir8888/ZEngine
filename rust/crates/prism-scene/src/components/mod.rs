@@ -10,6 +10,7 @@ mod post;
 mod rendering;
 mod script;
 mod terrain;
+mod tilemap;
 mod timeline;
 
 #[cfg(test)]
@@ -38,6 +39,10 @@ pub use rendering::{
 };
 pub use script::ScriptComponent;
 pub use terrain::{HeightmapImage, Terrain, TerrainGeometry};
+pub use tilemap::{
+    Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, TileCell, Tilemap, TilemapCollider2D, TilemapRenderer,
+    grid_of, tile_key, tile_key_x, tile_key_y,
+};
 pub use timeline::PlayableDirector;
 
 use prism_core::{Json, ObjectId};
@@ -56,8 +61,12 @@ pub(crate) fn ref_id(j: &Json) -> Option<ObjectId> {
 /// registered component here (it lives inside the GameObject; `Scene::add_component("Transform")` returns it).
 pub fn register_builtin_components() {
     navigation::register_navigation_components();
-    // C++ registers Tilemap and UIDocument after Physics2D (not ported yet).
     physics2d::register_physics2d_components();
+    ComponentRegistry::register_type::<Grid>("Grid", true);
+    ComponentRegistry::register_type::<Tilemap>("Tilemap", true);
+    ComponentRegistry::register_type::<TilemapRenderer>("TilemapRenderer", true);
+    ComponentRegistry::register_type::<TilemapCollider2D>("TilemapCollider2D", true);
+    // C++ registers the UIDocument components here (not ported yet).
     ComponentRegistry::register_type::<Camera>("Camera", true);
     ComponentRegistry::register_type::<Light>("Light", true);
     ComponentRegistry::register_type::<PostProcess>("PostProcess", true);

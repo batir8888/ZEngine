@@ -1,4 +1,4 @@
-//! LOD selection (FR-GFX-10) and 2D drawing order of sprites.
+//! LOD selection (FR-GFX-10) and 2D drawing order of sprites and tilemaps.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,7 +6,7 @@ use prism_assets::AssetDatabase;
 use prism_core::{Json, ObjectId};
 use prism_math::{Aabb, Vec3, clamp};
 use prism_scene::Scene;
-use prism_scene::components::{LodGroup, SortingGroup, SpriteRenderer};
+use prism_scene::components::{LodGroup, SortingGroup, SpriteRenderer, Tilemap, TilemapRenderer};
 
 use crate::renderer::ViewParams;
 
@@ -117,8 +117,10 @@ pub fn sorting_layer_index(layers: &[String], name: &str) -> i32 {
     layers.iter().position(|l| l == name).map_or(0, |i| i as i32 + 1)
 }
 
-/// Sprite renderers (component ids) back to front: sorting group (layer, order) if any, the sprite's own
-/// (layer, order), then depth by the project's transparency sort mode.
+/// Sprite and tilemap renderers (component ids of SpriteRenderer / TilemapRenderer) back to front: sorting group
+/// (layer, order) if any, the renderer's own (layer, order), then depth by the project's transparency sort mode.
+/// Ties keep the scene object order. One renderer per object: the first enabled SpriteRenderer, else the first
+/// TilemapRenderer (when it is enabled and the object has a Tilemap).
 pub fn draw_2d_order(scene: &Scene, cam_pos: Vec3, cam_fwd: Vec3, vp: &ViewParams<'_>) -> Vec<ObjectId> {
     struct Item {
         id: ObjectId,
@@ -126,29 +128,57 @@ pub fn draw_2d_order(scene: &Scene, cam_pos: Vec3, cam_fwd: Vec3, vp: &ViewParam
         key: (i32, i32, i32, i32),
     }
     let sprites = scene.view::<SpriteRenderer>().to_vec();
-    if sprites.is_empty() {
+    let tilemaps = scene.view::<TilemapRenderer>().to_vec();
+    if sprites.is_empty() && tilemaps.is_empty() {
         return Vec::new();
     }
+    let enabled = |id: ObjectId| scene.component(id).is_some_and(|e| e.enabled);
+    // Both lists are in object order: walk the objects once and take each object's renderers from their fronts.
+    let mut picked: Vec<(ObjectId, &str, i32)> = Vec::with_capacity(sprites.len() + tilemaps.len());
+    let (mut si, mut ti) = (0, 0);
+    for &go in scene.objects() {
+        if si >= sprites.len() && ti >= tilemaps.len() {
+            break;
+        }
+        let mut taken = false;
+        while si < sprites.len() && scene.component_owner(sprites[si]) == Some(go) {
+            let id = sprites[si];
+            si += 1;
+            if !taken && enabled(id) && scene.find_component::<SpriteRenderer>(go) == Some(id) {
+                let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
+                picked.push((id, &sp.sorting_layer, sp.sorting_order));
+                taken = true;
+            }
+        }
+        while ti < tilemaps.len() && scene.component_owner(tilemaps[ti]) == Some(go) {
+            let id = tilemaps[ti];
+            ti += 1;
+            if !taken
+                && enabled(id)
+                && scene.find_component::<Tilemap>(go).is_some()
+                && scene.find_component::<TilemapRenderer>(go) == Some(id)
+            {
+                let tr = scene.get_as::<TilemapRenderer>(id).expect("found");
+                picked.push((id, &tr.sorting_layer, tr.sorting_order));
+                taken = true;
+            }
+        }
+    }
     let groups = !scene.view::<SortingGroup>().is_empty();
-    let mut items = Vec::with_capacity(sprites.len());
-    for id in sprites {
+    let mut items = Vec::with_capacity(picked.len());
+    for (id, sorting_layer, sorting_order) in picked {
         let go = scene.component_owner(id).expect("live");
-        // One sprite per object (the first one), enabled and active.
-        if scene.find_component::<SpriteRenderer>(go) != Some(id)
-            || !scene.component(id).is_some_and(|e| e.enabled)
-            || !scene.active_in_hierarchy(go)
-        {
+        if !scene.active_in_hierarchy(go) {
             continue;
         }
-        let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
         let pos = scene.position(go);
         let dist = match vp.transparency_sort_mode {
             1 => (pos - cam_pos).length(),
             3 => pos.dot(vp.transparency_sort_axis),
             _ => (pos - cam_pos).dot(cam_fwd),
         };
-        let layer = sorting_layer_index(&vp.sorting_layers, &sp.sorting_layer);
-        let mut key = (layer, sp.sorting_order, layer, sp.sorting_order);
+        let layer = sorting_layer_index(&vp.sorting_layers, sorting_layer);
+        let mut key = (layer, sorting_order, layer, sorting_order);
         if groups {
             let mut t = Some(go);
             while let Some(g) = t {
