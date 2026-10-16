@@ -60,6 +60,11 @@ add Animators), and Font moves to `prism-ui`.
   way (`Window::pump_messages`). Input keeps Win32 virtual-key codes on every platform, so scripts
   and key bindings see the same numbers. Gamepads go through gilrs, the clipboard through arboard,
   file watching through notify, HTTP through ureq (rustls), and images through the `image` crate.
+  Crash reports keep the C++ folder and crash.txt format: Rust panics go through the panic hook;
+  on Windows unhandled SEH exceptions also write a minidump; on unix SIGSEGV, SIGBUS, SIGFPE, SIGILL
+  and SIGABRT are caught on an alternate stack (stack overflows included), the report is written
+  with write(2) (stack from glibc `backtrace` + `dladdr`), then the log tail and the last-chance
+  callback run under a 10 s alarm, and the signal is raised again with the default disposition.
 - **Scene.** The pointer graph becomes an arena owned by `Scene`, and everything is addressed by
   `ObjectId`. A GameObject's Transform lives inside the object, with its world matrix cached in
   `Cell`s; local changes go through `Scene::transform_mut`, whose guard marks the subtree dirty.
@@ -187,8 +192,6 @@ add Animators), and Font moves to `prism-ui`.
 
 ## Known gaps
 
-- On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
-  on Windows SEH exceptions are reported with a minidump.
 - winit 0.30 does not report pen input separately: pens arrive as touches. The pen state API is
   there, and the C++ pointer bookkeeping is ported and tested.
 - `os::tick_count_ms` counts from process start on Linux (the C++ version counted from boot).
