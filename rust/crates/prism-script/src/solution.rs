@@ -303,9 +303,6 @@ pub fn build_sln_single(csproj_file: &str, project_guid: &str) -> String {
 }
 
 /// XML solution listing the given csproj files.
-///
-/// The doubled `</Configurations>` line is what the C++ engine writes (a bug in `ScriptSolution.cpp`, kept so
-/// both engines produce the same file; fix it in both places together).
 pub fn build_slnx(csproj_files: &[String]) -> String {
     let mut o = String::new();
     o += "<Solution>\r\n";
@@ -313,7 +310,6 @@ pub fn build_slnx(csproj_files: &[String]) -> String {
     o += "    <BuildType Name=\"Debug\" />\r\n";
     o += "    <BuildType Name=\"Release\" />\r\n";
     o += "    <Platform Name=\"Any CPU\" />\r\n";
-    o += "  </Configurations>\r\n";
     o += "  </Configurations>\r\n";
     for f in csproj_files {
         o += &format!("  <Project Path=\"{}\" />\r\n", xml_escape(f));

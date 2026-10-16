@@ -247,6 +247,15 @@ fn chrono_like_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Seconds since 1970-01-01 (UTC) as local time in a strftime `format` (C++ `localtime_s` + `strftime`).
+pub fn local_time_text(secs: i64, format: &str) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(secs, 0) {
+        chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => t.format(format).to_string(),
+        chrono::LocalResult::None => String::new(),
+    }
+}
+
 /// Days since 1970-01-01 to (year, month, day) (Howard Hinnant's algorithm).
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;

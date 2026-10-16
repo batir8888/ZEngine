@@ -4,7 +4,6 @@
     <BuildType Name="Release" />
     <Platform Name="Any CPU" />
   </Configurations>
-  </Configurations>
   <Project Path="Game.Core.csproj" />
   <Project Path="Game.EditorTools.csproj" />
   <Project Path="Game.Optional.csproj" />

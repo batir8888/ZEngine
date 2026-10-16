@@ -3,7 +3,7 @@
 //!
 //! Port of Assets, Primitives, Prefab, Picking and ImageIO. Models (glTF), animation clips and controllers,
 //! audio settings and mixers, and shaders are loaded by the crates that own those types; they reach model
-//! sub-assets ("<guid>#...") through [`SubAssetProvider`].
+//! sub-assets (`"<guid>#..."`) through [`SubAssetProvider`].
 
 mod database;
 pub mod import;

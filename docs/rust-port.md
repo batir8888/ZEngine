@@ -47,7 +47,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
 | `prism-player` | player/ | done |
-| `prism-editor` | editor/ | done (native file dialogs: see Known gaps) |
+| `prism-editor` | editor/ | done |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
 the player and the editor. Prefab, Primitives and Picking live in the assets crate (they need the
@@ -205,10 +205,11 @@ add Animators), and Font moves to `prism-ui`.
   `float3` (same bytes; naga rejects a misaligned vec3).
 - Wireframe draw modes need `POLYGON_MODE_LINE` (desktop GPUs have it); BC textures need
   `TEXTURE_COMPRESSION_BC` (otherwise they are not drawn).
-- GPU pass timings come from timestamp queries around whole render passes, so the main pass is one
-  track ("GPU.Main": opaque, transparent, sprites, particles and lines together; C++ timed each
-  marker) and there are no "CPU.<pass>" submit-time tracks. Adapters without timestamp queries
-  report no GPU timings.
+- GPU pass timings come from timestamp queries. The parts of the main pass ("GPU.Opaque",
+  "GPU.Transparent", "GPU.Lines", as the C++ markers) need `TIMESTAMP_QUERY_INSIDE_PASSES`; without
+  it only the whole pass is timed ("GPU.Main", also reported when the parts are). "CPU.<pass>"
+  tracks time the preparation and recording of each pass (C++: the D3D11 calls between markers).
+  Adapters without timestamp queries report no GPU timings.
 - Physics behaves like Rapier, not Box3D/Box2D: friction is averaged (Box: geometric mean),
   restitution takes the maximum, sleeping and contact softness follow Rapier, and the 3D character
   controller is Rapier's kinematic controller (collide and slide, autostep) with the C++ ground test
@@ -221,8 +222,7 @@ add Animators), and Font moves to `prism-ui`.
 - Audio: stereo panning approximates miniaudio's spatializer (speakers at +-45 degrees, 0.2 floor);
   mixer groups are not spatialized; PCM is decoded at the file's rate and resampled at playback;
   sound cones are not ported (the C++ never used them).
-- `BuildSlnx` (C++ and Rust) writes `</Configurations>` twice, so .slnx files are not valid XML; kept
-  for byte compatibility until both engines are fixed together.
-- Editor: the window keeps the OS caption (no custom title bar); there are no native file/folder
-  pickers or message boxes (pickers return nothing, message boxes log and answer No/Cancel); memory
-  snapshots record no GPU or private bytes; build reports use UTC times.
+- Editor: native file dialogs and message boxes use `rfd` (on Linux through the XDG desktop portal
+  instead of SDL's dialogs); a headless editor shows none (pickers return nothing, message boxes log
+  and answer No/Cancel). The custom title bar replaces the system caption on Windows only, as in
+  C++.

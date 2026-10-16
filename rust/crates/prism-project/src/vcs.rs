@@ -131,7 +131,7 @@ pub fn find(name: &str) -> Option<Arc<dyn VcsProvider>> {
     providers().into_iter().find(|p| p.name() == name)
 }
 
-/// Adds "<path>.meta" for every asset path that has one on disk, keeping the order.
+/// Adds `"<path>.meta"` for every asset path that has one on disk, keeping the order.
 pub fn with_meta_files(root: &Path, paths: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |p: String| {

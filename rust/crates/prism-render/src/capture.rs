@@ -3,7 +3,9 @@
 //! While capture is on, every draw (or pass) of the next views is recorded as a [`FrameEvent`]; with a limit, the
 //! draws after event `limit` are not queued, so the target shows the frame as it was at that event. GPU timers time
 //! render passes with timestamp queries (when the adapter has them) and add the results to the profiler as
-//! `"GPU.<pass>"` a few frames later, never waiting for the GPU.
+//! `"GPU.<pass>"` a few frames later, never waiting for the GPU. Where the adapter can write timestamps inside a
+//! pass, the parts of the main pass (Opaque, Transparent, Lines) get their own tracks, as the C++ markers did.
+//! `cpu_track` adds the matching `"CPU.<pass>"` tracks: the time spent preparing and recording each part.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -127,14 +129,26 @@ pub(crate) struct GpuTimers {
     /// The slot taking this submission's passes (None: timing unavailable or every slot still in flight).
     current: Option<usize>,
     period_ns: f32,
+    /// Timestamps can be written between the draws of a pass (`TIMESTAMP_QUERY_INSIDE_PASSES`).
+    inside_passes: bool,
     /// Results harvested last, per track (milliseconds).
     pub last: Vec<(&'static str, f64)>,
 }
 
+/// Adds the CPU time since `start` to the profiler track `track` (`"CPU.<pass>"`).
+pub(crate) fn cpu_track(track: &'static str, start: std::time::Instant) {
+    prism_platform::profiler::Profiler::get().add(track, start.elapsed().as_secs_f64() * 1000.0);
+}
+
 impl GpuTimers {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimers {
-        let mut t =
-            GpuTimers { slots: Vec::new(), current: None, period_ns: queue.get_timestamp_period(), last: Vec::new() };
+        let mut t = GpuTimers {
+            slots: Vec::new(),
+            current: None,
+            period_ns: queue.get_timestamp_period(),
+            inside_passes: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
+            last: Vec::new(),
+        };
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return t;
         }
@@ -167,6 +181,11 @@ impl GpuTimers {
 
     pub fn available(&self) -> bool {
         !self.slots.is_empty()
+    }
+
+    /// Whether parts of a pass can be timed ([`GpuTimers::pass`] queries written with `write_timestamp`).
+    pub fn inside_passes(&self) -> bool {
+        self.inside_passes && self.available()
     }
 
     /// Timestamp writes for a pass on `track` ("GPU.<pass>"), or None when this pass is not timed.

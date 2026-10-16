@@ -636,7 +636,7 @@ impl Handle<HelpBox> {
 
 // ------------------------------------------------------------------ BaseField
 
-/// A labelled input: [label][input] (C++ `BaseField`). Values travel as JSON for binding and change events.
+/// A labelled input: `[label][input]` (C++ `BaseField`). Values travel as JSON for binding and change events.
 pub struct FieldData {
     pub label_element: Cell<Element>,
     pub input_element: Cell<Element>,

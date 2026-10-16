@@ -2,7 +2,7 @@
 //! stdout / the debugger / an optional log file.
 //!
 //! The text output is written by a background thread, so logging never waits for the console or
-//! the disk. Errors are written out before [`write`] returns.
+//! the disk. Errors are written out before `write` returns.
 
 use std::collections::VecDeque;
 use std::fs::File;

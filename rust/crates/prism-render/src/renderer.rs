@@ -16,7 +16,7 @@ use prism_scene::components::{
     Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
 };
 
-use crate::capture::{Capture, FrameEvent, GpuTimers};
+use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
 use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteVertex};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage};
@@ -196,6 +196,33 @@ fn timestamp_writes(t: &Option<(wgpu::QuerySet, u32, u32)>) -> Option<wgpu::Rend
         beginning_of_pass_write_index: Some(*b),
         end_of_pass_write_index: Some(*e),
     })
+}
+
+/// A timed part of the main pass (C++ `Marker`): the draws `range` of the pass, timed on `track` ("GPU.<part>").
+struct Section {
+    track: &'static str,
+    range: std::ops::Range<usize>,
+}
+
+/// [`replay`] with timestamps written around each section (`timers` can time inside passes).
+fn replay_sections(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], sections: &[Section], timers: &mut GpuTimers) {
+    let mut at = 0;
+    for s in sections {
+        if s.range.is_empty() {
+            continue;
+        }
+        replay(pass, &draws[at..s.range.start]);
+        let timing = timers.pass(s.track);
+        if let Some((q, b, _)) = &timing {
+            pass.write_timestamp(q, *b);
+        }
+        replay(pass, &draws[s.range.clone()]);
+        if let Some((q, _, e)) = &timing {
+            pass.write_timestamp(q, *e);
+        }
+        at = s.range.end;
+    }
+    replay(pass, &draws[at..]);
 }
 
 fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
@@ -504,6 +531,15 @@ impl Renderer {
     pub fn gpu(&self) -> &Arc<Gpu> {
         &self.gpu
     }
+    /// Whether the renderer holds a GPU copy of the mesh (memory snapshots).
+    pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
+        self.meshes.contains(mesh)
+    }
+    /// Whether the renderer holds a GPU copy of the texture (memory snapshots).
+    pub fn has_gpu_texture(&self, texture: &Arc<Texture>) -> bool {
+        self.textures.contains(texture)
+    }
+
     pub fn stats(&self) -> &RendererStats {
         &self.stats
     }
@@ -777,6 +813,10 @@ impl Renderer {
     /// Whether render passes are GPU-timed (the adapter supports timestamp queries).
     pub fn gpu_timing_available(&self) -> bool {
         self.timers.available()
+    }
+    /// Whether the parts of the main pass get their own GPU tracks ("GPU.Opaque", "GPU.Transparent", "GPU.Lines").
+    pub fn gpu_pass_parts_timed(&self) -> bool {
+        self.timers.inside_passes()
     }
 
     /// Collects finished GPU pass timings into the profiler (`"GPU.<pass>"`); `wait` blocks until the GPU is done.
@@ -1306,13 +1346,16 @@ impl Renderer {
             vp.shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
         let mut f = FrameCb::zeroed();
         if do_shadow {
+            let start = std::time::Instant::now();
             let dir = lights[0].dir.normalize();
             self.render_cascades(&mut enc, vp, dir, &scene_bounds, &mut f);
+            cpu_track("CPU.Shadows", start);
         }
 
         // Spot and point light shadows: the lights nearest to the camera get slices while slices last.
         let mut local_vp = [Mat4::IDENTITY; LOCAL_SHADOW_SLICES];
         let mut slice_count = 0usize;
+        let local_start = std::time::Instant::now();
         if vp.shadows && scene_bounds.is_valid() {
             let mut candidates: Vec<usize> = (0..lights.len())
                 .filter(|&i| {
@@ -1396,6 +1439,9 @@ impl Renderer {
                 }
             }
         }
+        if slice_count > 0 {
+            cpu_track("CPU.Local shadows", local_start);
+        }
 
         // ---- frame constants
         f.view_proj = cb::mat(&view_proj);
@@ -1471,6 +1517,7 @@ impl Renderer {
         };
 
         let mut main: Vec<Prepared> = Vec::new();
+        let mut sections: Vec<Section> = Vec::new();
         // A frame debugger stop before the post-processing event renders straight into the target.
         let stop_before_post = self.capture.stop_before_post();
         let post_on = vp.post.enabled && !stop_before_post;
@@ -1783,6 +1830,7 @@ impl Renderer {
                     && ra.receive_shadows == rb.receive_shadows
                     && ra.tint == rb.tint
             };
+            let (start, first) = (std::time::Instant::now(), main.len());
             let mut i = 0;
             while i < opaque.len() {
                 let mut n = 1;
@@ -1792,8 +1840,15 @@ impl Renderer {
                 prepare(self, db, &opaque, i, n, false, false, &mut main);
                 i += n;
             }
-            for i in 0..transparent.len() {
-                prepare(self, db, &transparent, i, 1, true, false, &mut main);
+            sections.push(Section { track: "GPU.Opaque", range: first..main.len() });
+            cpu_track("CPU.Opaque", start);
+            if !transparent.is_empty() {
+                let (start, first) = (std::time::Instant::now(), main.len());
+                for i in 0..transparent.len() {
+                    prepare(self, db, &transparent, i, 1, true, false, &mut main);
+                }
+                sections.push(Section { track: "GPU.Transparent", range: first..main.len() });
+                cpu_track("CPU.Transparent", start);
             }
         }
         if draw_mode == DrawMode::ShadedWireframe && wire_ok {
@@ -2027,6 +2082,7 @@ impl Renderer {
         }
 
         // ---- debug lines
+        let (lines_start, lines_first) = (std::time::Instant::now(), main.len());
         let total = self.lines_depth.len() + self.lines_overlay.len();
         if total > 0
             && vp.draw_debug_lines
@@ -2079,6 +2135,8 @@ impl Renderer {
         }
         self.lines_depth.clear();
         self.lines_overlay.clear();
+        sections.push(Section { track: "GPU.Lines", range: lines_first..main.len() });
+        cpu_track("CPU.Lines", lines_start);
 
         // ---- record the main pass
         {
@@ -2105,7 +2163,11 @@ impl Renderer {
                 timestamp_writes: timestamp_writes(&timing),
                 ..Default::default()
             });
-            replay(&mut pass, &main);
+            if self.timers.inside_passes() {
+                replay_sections(&mut pass, &main, &sections, &mut self.timers);
+            } else {
+                replay(&mut pass, &main);
+            }
         }
         if vp.post.enabled {
             let mut effects = "tonemap".to_owned();
@@ -2139,7 +2201,9 @@ impl Renderer {
             }
             if post_on && keep {
                 let _p = prism_platform::profile!("Render.Post");
+                let start = std::time::Instant::now();
                 self.run_post_process(&mut enc, vp, rt, &main_view);
+                cpu_track("CPU.PostProcess", start);
             }
         } else if self.capture.capturing {
             self.capture.last_post_event = -1;
@@ -2575,6 +2639,7 @@ impl Renderer {
             return;
         }
         let _p = prism_platform::profile!("Render.UI");
+        let cpu_start = std::time::Instant::now();
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui") });
         let screen = [data.width.max(1) as f32, data.height.max(1) as f32, 0.0, 0.0];
         let screen_ref = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&screen), 0);
@@ -2646,6 +2711,7 @@ impl Renderer {
             });
             replay(&mut pass, &draws);
         }
+        cpu_track("CPU.UI", cpu_start);
         self.submit(enc);
     }
 

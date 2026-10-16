@@ -72,7 +72,7 @@ pub struct TileAsset {
     pub sprite: String,
     pub columns: i32,
     pub rows: i32,
-    /// Simple: [cell]; animated: the frames.
+    /// Simple: \[cell\]; animated: the frames.
     pub frames: Vec<i32>,
     /// Animated: frames per second.
     pub speed: f32,
@@ -81,7 +81,7 @@ pub struct TileAsset {
     pub color: Color,
     /// [`TileCollider`] as an int.
     pub collider: i32,
-    /// Rule tile: the first matching rule wins, else the default sprite (frames[0]).
+    /// Rule tile: the first matching rule wins, else the default sprite (frames\[0\]).
     pub rules: Vec<TileRule>,
 }
 

@@ -160,7 +160,7 @@ pub struct NativeApi {
 
     /// Physics queries. kind: 0 raycast, 1 sphere cast, 2 overlap sphere, 3 overlap box.
     /// p0/p1: ray origin+direction or box centre+half extents; rot: optional quaternion for boxes.
-    /// hit receives distance, point(3), normal(3). Casts return 1 and fill objects[0]; overlaps return the count.
+    /// hit receives distance, point(3), normal(3). Casts return 1 and fill objects\[0\]; overlaps return the count.
     pub phys_query: Option<PhysQueryFn>,
 
     // character controller (addressed by game object)
@@ -196,11 +196,11 @@ pub struct NativeApi {
     >,
     /// Gizmo lines of the current editor frame: `count` x (a.xyz, b.xyz, rgba).
     pub gizmo_lines: Option<unsafe extern "C" fn(data: *const f32, count: i32)>,
-    /// HTTP (PrismEngine.Networking). `spec`: {"method","url","headers":[[k,v]],"timeout","redirects"}.
+    /// HTTP (PrismEngine.Networking). `spec`: {"method","url","headers":\[[k,v\]],"timeout","redirects"}.
     pub http_begin: Option<unsafe extern "C" fn(spec: Str, body: *const u8, body_len: i32) -> i32>,
     /// 0 running, 1 done, -1 unknown; progress = [download 0..1 or -1, upload 0..1, downloaded bytes].
     pub http_poll: Option<unsafe extern "C" fn(id: i32, progress: *mut f32) -> i32>,
-    /// Done requests: `info` gets {"status","kind","error","headers":[[k,v]]}; the body goes to `data` when it fits.
+    /// Done requests: `info` gets {"status","kind","error","headers":\[[k,v\]]}; the body goes to `data` when it fits.
     /// Returns the body length (-1 while running or unknown).
     pub http_result:
         Option<unsafe extern "C" fn(id: i32, info: Buf, info_cap: i32, data: *mut u8, data_cap: i32) -> i32>,
@@ -211,7 +211,7 @@ pub struct NativeApi {
     /// Compute shaders. op: 0 find kernel (s1 shader ref or path, s2 kernel), 1 set floats (s2 name), 2 set ints,
     /// 3 set buffer (ints: kernel, buffer; s2 name), 4 dispatch (ints: kernel, x, y, z), 5 create buffer (ints: count,
     /// stride), 6 set data (ints: buffer, offset), 7 get data, 8 release buffer, 9 supported, 10 thread group size
-    /// (ints: kernel; out[3]). Returns a result value (-1/0 on failure).
+    /// (ints: kernel; out\[3\]). Returns a result value (-1/0 on failure).
     pub compute_call: Option<
         unsafe extern "C" fn(
             op: i32,

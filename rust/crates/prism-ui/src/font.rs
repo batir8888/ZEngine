@@ -154,7 +154,7 @@ impl FontLibrary {
         fd
     }
 
-    /// `font_ref` is "", "builtin:Default", "file:<absolute path>" or a font asset GUID (resolved through `db`;
+    /// `font_ref` is "", "builtin:Default", `"file:<absolute path>"` or a font asset GUID (resolved through `db`;
     /// without a database GUIDs fall back to the default font). Returns None when no font can be loaded.
     pub fn atlas(&mut self, db: Option<&AssetDatabase>, font_ref: &str, pixel_size: i32) -> Option<Arc<FontAtlas>> {
         let pixel_size = pixel_size.clamp(6, 128);

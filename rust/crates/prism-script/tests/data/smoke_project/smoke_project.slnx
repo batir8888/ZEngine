@@ -4,6 +4,5 @@
     <BuildType Name="Release" />
     <Platform Name="Any CPU" />
   </Configurations>
-  </Configurations>
   <Project Path="Assembly-CSharp.csproj" />
 </Solution>

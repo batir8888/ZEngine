@@ -50,9 +50,9 @@ pub struct ScriptFieldInfo {
     pub min_value: f32,
     pub header: String,
     pub tooltip: String,
-    /// [Space] height in pixels.
+    /// \[Space\] height in pixels.
     pub space: f32,
-    /// [Multiline]/[TextArea]: > 0 = multi-line text box.
+    /// \[Multiline\]/\[TextArea\]: > 0 = multi-line text box.
     pub lines: i32,
     /// list: exactly one element schema.
     pub element: Vec<ScriptFieldInfo>,
@@ -443,11 +443,11 @@ impl ScriptSystem {
     pub fn disallows_multiple(&self, ty: &str) -> bool {
         self.st.borrow().type_info.get(ty).is_some_and(|t| t.disallow_multiple)
     }
-    /// Native type or script class names of [RequireComponent].
+    /// Native type or script class names of \[RequireComponent\].
     pub fn required_components(&self, ty: &str) -> Vec<String> {
         self.st.borrow().type_info.get(ty).map(|t| t.required.clone()).unwrap_or_default()
     }
-    /// Override, else [DefaultExecutionOrder], else 0.
+    /// Override, else \[DefaultExecutionOrder\], else 0.
     pub fn execution_order(&self, ty: &str) -> i32 {
         let st = self.st.borrow();
         st.order_overrides.get(ty).copied().unwrap_or_else(|| st.type_info.get(ty).map_or(0, |t| t.order))
@@ -496,7 +496,7 @@ impl ScriptSystem {
         }
     }
 
-    /// Code lifecycle / mode transition callbacks ([OnCodeLoaded], [OnEnteringPlayMode], ...).
+    /// Code lifecycle / mode transition callbacks (\[OnCodeLoaded\], \[OnEnteringPlayMode\], ...).
     pub fn lifecycle(&self, event: &str) {
         let run = {
             let st = self.st.borrow();
@@ -681,7 +681,7 @@ impl ScriptSystem {
     }
 
     /// Loads a compiled script assembly into the managed runtime (a collectible load context; the previous one is
-    /// unloaded). `initialize` = false defers [OnCodeInitializing] (hot reload calls it after restoring the
+    /// unloaded). `initialize` = false defers \[OnCodeInitializing\] (hot reload calls it after restoring the
     /// instances). Edit-mode instances belong to the old code and are torn down first.
     pub fn load_assembly(&self, dll: &Path, initialize: bool) -> bool {
         let Some(api) = self.managed_api() else { return false };
@@ -813,7 +813,7 @@ impl ScriptSystem {
 
     // ------------------------------------------------------------------ edit mode ([ExecuteAlways])
 
-    /// Creates/enables/updates edit-mode instances of [ExecuteAlways] scripts.
+    /// Creates/enables/updates edit-mode instances of \[ExecuteAlways\] scripts.
     pub fn edit_update(&self, scene: &RefCell<Scene>) {
         let Some(api) = self.managed_api() else { return };
         if self.playing() {

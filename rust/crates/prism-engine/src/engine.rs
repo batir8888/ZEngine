@@ -946,7 +946,7 @@ impl Engine {
         self.state.get()
     }
 
-    /// Edit mode frame: runs [ExecuteAlways] scripts. Called by the editor every frame while not playing.
+    /// Edit mode frame: runs \[ExecuteAlways\] scripts. Called by the editor every frame while not playing.
     pub fn editor_update(&self, real_dt: f32) {
         if self.state.get() != PlayState::Edit || !self.scripts.ready() {
             return;

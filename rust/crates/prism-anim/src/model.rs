@@ -1,7 +1,7 @@
 //! 3D model import (port of Model.h / Model.cpp): glTF 2.0 / GLB parsing into a node hierarchy, meshes, skins,
 //! materials, textures and animation clips; model import settings; instantiation into a scene.
 //!
-//! Sub-assets of a model are addressed with references of the form "<model guid>#<kind><index>":
+//! Sub-assets of a model are addressed with references of the form `"<model guid>#<kind><index>"`:
 //!   `#m<mesh>.<primitive>` mesh primitive, `#mat<i>` material, `#tex<i>` texture, `#anim<i>` animation clip.
 
 use std::collections::{BTreeMap, HashMap};
@@ -65,7 +65,7 @@ pub struct ModelMesh {
     pub primitives: Vec<ModelPrimitive>,
 }
 
-/// Animation clips of a model by index ("#anim<i>"). Clips left out by the import settings are empty slots so the
+/// Animation clips of a model by index (`"#anim<i>"`). Clips left out by the import settings are empty slots so the
 /// others keep their indices (sub-asset references). [`ModelClips::get`] skips empty slots; the slot vector is
 /// reachable through `Deref`.
 #[derive(Clone, Debug, Default)]
@@ -1018,7 +1018,7 @@ pub fn set_model_import_settings(db: &mut AssetDatabase, path: &str, s: &ModelIm
     true
 }
 
-/// Writes the embedded materials of a model as .mat files next to it ("<folder>/<model> Materials/") and remaps the
+/// Writes the embedded materials of a model as .mat files next to it (`"<folder>/<model>` Materials/") and remaps the
 /// model to them. Returns the number of materials written.
 pub fn extract_model_materials(db: &mut AssetDatabase, path: &str) -> usize {
     let Some(guid) = db.find_by_path(path).filter(|r| r.asset_type == AssetType::Model).map(|r| r.guid.to_string())

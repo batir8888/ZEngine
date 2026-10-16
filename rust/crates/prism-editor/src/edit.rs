@@ -696,9 +696,7 @@ impl EditorApp {
             name = doc.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled").to_string();
         }
         let secs = doc.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
-        let (y, m, d) = platform::civil_from_days(secs.div_euclid(86400));
-        let rem = secs.rem_euclid(86400);
-        let when = format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60);
+        let when = platform::local_time_text(secs, "%Y-%m-%d %H:%M");
         let msg = format!(
             "Prism Editor did not close properly last time.\n\nRecover the unsaved changes to scene '{name}' (backed up {when})?"
         );

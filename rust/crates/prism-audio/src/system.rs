@@ -72,7 +72,7 @@ pub struct AudioSystem {
     group_volumes: HashMap<String, f32>,
     mixer: AudioMixerAsset,
 
-    /// Decoded PCM shared between voices playing the same clip ("<file>" or "<file>|mono").
+    /// Decoded PCM shared between voices playing the same clip (`"<file>"` or `"<file>`|mono").
     pcm_cache: HashMap<String, Arc<Pcm>>,
     /// Import settings per clip path (read from the .meta once; dropped when the asset database changes).
     import_cache: HashMap<String, AudioImportSettings>,

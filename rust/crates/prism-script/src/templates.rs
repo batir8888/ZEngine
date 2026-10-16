@@ -89,7 +89,7 @@ fn atoi(s: &str) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-/// Built-in templates followed by the project's own: Assets/ScriptTemplates/<order>-<Menu>-<DefaultName>.<ext>.txt
+/// Built-in templates followed by the project's own: `Assets/ScriptTemplates/<order>-<Menu>-<DefaultName>.<ext>.txt`
 /// (for example "80-Component-NewComponent.cs.txt"), sorted by order.
 pub fn script_templates(project_root: &Path) -> Vec<ScriptTemplate> {
     let mut out = builtins();

@@ -82,10 +82,8 @@
 //!
 //! # Deviations from the C++ editor
 //!
-//! - The window keeps its system caption: no custom title bar frame (minimize / maximize / close buttons, caption
-//!   hit testing); the C++ Linux build behaved the same.
-//! - Native file / folder dialogs and message boxes are not available ([`platform`]): pickers return None, message
-//!   boxes log and answer their default (No / Cancel).
+//! - Native file / folder dialogs and message boxes go through `rfd` ([`platform`]); a headless editor shows none
+//!   (pickers return None, message boxes log and answer their default, No / Cancel).
 //! - Forms bind through lenses and a deferred queue (see above); `Form::rebuilding` blocks are built at the next
 //!   sync instead of immediately; list rows are bound in `sync` / `apply` (a newly scrolled-in row shows its data
 //!   one frame later).

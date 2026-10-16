@@ -19,7 +19,7 @@ use crate::primitives;
 use crate::types::{AssetRecord, AssetType, Material, MemoryItem, Mesh, PackageItem, Texture, TextureImportSettings};
 use prism_math::Color;
 
-/// Resolves "<guid>#<sub>" references of asset kinds this crate does not import itself (glTF models).
+/// Resolves `"<guid>#<sub>"` references of asset kinds this crate does not import itself (glTF models).
 pub trait SubAssetProvider: Send {
     /// Whether `guid` is handled by this provider (e.g. it is a model).
     fn handles(&self, db: &AssetDatabase, guid: &str) -> bool;
@@ -215,7 +215,7 @@ impl AssetDatabase {
         &self.mounts
     }
 
-    /// Package that owns a project-relative path ("Packages/<name>/..."), empty for Assets/.
+    /// Package that owns a project-relative path (`"Packages/<name>/..."`), empty for Assets/.
     pub fn package_of(&self, p: &str) -> String {
         p.strip_prefix("Packages/").map(|rest| rest.split('/').next().unwrap_or("").to_owned()).unwrap_or_default()
     }
@@ -470,7 +470,7 @@ impl AssetDatabase {
         self.cache_generation
     }
 
-    /// Reference string ("<guid>") of a project path; empty when unknown.
+    /// Reference string (`"<guid>"`) of a project path; empty when unknown.
     pub fn ref_from_path(&self, p: &str) -> String {
         self.find_by_path(p).map(|r| r.guid.to_string()).unwrap_or_default()
     }
@@ -496,7 +496,7 @@ impl AssetDatabase {
         }
     }
 
-    /// Drops every cached import of an asset and its sub-assets ("<guid>#...").
+    /// Drops every cached import of an asset and its sub-assets (`"<guid>#..."`).
     pub fn invalidate_asset(&mut self, guid: &str) {
         let prefix = format!("{guid}#");
         let keep = |k: &String| k != guid && !k.starts_with(&prefix);
@@ -1311,6 +1311,15 @@ impl AssetDatabase {
 
     /// Loaded assets with their CPU footprint (memory profiler). GPU sizes are added by the renderer.
     pub fn memory_items(&self) -> Vec<MemoryItem> {
+        self.memory_items_with_gpu(|_| false, |_| false)
+    }
+
+    /// [`AssetDatabase::memory_items`] with GPU sizes for the meshes and textures the renderer has a copy of.
+    pub fn memory_items_with_gpu(
+        &self,
+        gpu_mesh: impl Fn(&Arc<Mesh>) -> bool,
+        gpu_texture: impl Fn(&Arc<Texture>) -> bool,
+    ) -> Vec<MemoryItem> {
         let mut out = Vec::new();
         let name = |id: &str, fallback: &str| {
             let p = self.path_from_ref(id.split('#').next().unwrap_or(""));
@@ -1334,17 +1343,30 @@ impl AssetDatabase {
                 name: name(id, &m.name),
                 id: id.clone(),
                 bytes: bytes as u64,
+                gpu: if gpu_mesh(m) {
+                    (m.vertices.len() * std::mem::size_of::<crate::types::Vertex>()
+                        + m.indices.len() * 4
+                        + m.skin.len() * std::mem::size_of::<crate::types::SkinWeight>()) as u64
+                } else {
+                    0
+                },
             });
         }
         let mut seen_t = HashSet::new();
         for (id, t) in &self.texture_cache {
             let Some(t) = t.as_ref().filter(|t| seen_t.insert(Arc::as_ptr(t))) else { continue };
-            let bytes = t.rgba.len() + t.mips.iter().map(Vec::len).sum::<usize>();
+            let compressed = t.mips.iter().map(Vec::len).sum::<usize>() as u64;
+            let gpu = match gpu_texture(t) {
+                false => 0,
+                true if t.format != crate::types::TextureFormat::Rgba8 => compressed,
+                true => t.width as u64 * t.height as u64 * 4 * if t.mipmaps { 4 } else { 3 } / 3,
+            };
             out.push(MemoryItem {
                 category: "Texture".into(),
                 name: name(id, &t.name),
                 id: id.clone(),
-                bytes: bytes as u64,
+                bytes: t.rgba.len() as u64 + compressed,
+                gpu,
             });
         }
         for (id, m) in &self.material_cache {
@@ -1355,6 +1377,7 @@ impl AssetDatabase {
                     name: name(id, &m.name),
                     id: id.clone(),
                     bytes: bytes as u64,
+                    ..Default::default()
                 });
             }
         }
@@ -1366,6 +1389,7 @@ impl AssetDatabase {
                     name: name(id, ""),
                     id: id.clone(),
                     bytes: bytes as u64,
+                    ..Default::default()
                 });
             }
         }
