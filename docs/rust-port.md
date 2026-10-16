@@ -224,6 +224,5 @@ add Animators), and Font moves to `prism-ui`.
 - `BuildSlnx` (C++ and Rust) writes `</Configurations>` twice, so .slnx files are not valid XML; kept
   for byte compatibility until both engines are fixed together.
 - Editor: the window keeps the OS caption (no custom title bar); there are no native file/folder
-  pickers or message boxes (pickers return nothing, message boxes log and answer No/Cancel); Visual
-  Studio is opened without COM automation, so "open at line" opens the file only; memory snapshots
-  record no GPU or private bytes; build reports use UTC times.
+  pickers or message boxes (pickers return nothing, message boxes log and answer No/Cancel); memory
+  snapshots record no GPU or private bytes; build reports use UTC times.

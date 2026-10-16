@@ -2,10 +2,9 @@
 //! (found with vswhere), Rider and VS Code; without one the file (or the solution) opens with its default
 //! application.
 //!
-//! Deviation: the C++ editor drove Visual Studio through its COM automation model (it found an instance that already
-//! had the solution open, waited for a new one to load it, opened the file and went to the line). Without COM this
-//! port starts `devenv` with the solution, or with `/Edit <file>` (which reuses a running instance); the line is not
-//! passed to Visual Studio.
+//! Visual Studio is driven through its COM automation model (`vs_automation`) on a worker thread: an instance that
+//! already has the solution open is reused, otherwise devenv starts with the solution and the worker waits for it
+//! to load; then the file opens, the caret goes to the line and the IDE comes to the front.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -249,12 +248,21 @@ pub fn open_in_ide(project_root: &Path, managed_dir: &Path, format: SolutionForm
     let vs = find_visual_studio();
     if vs.found {
         let solution = solution_for(&files, format);
-        let args = match file {
-            Some(f) => vec!["/Edit".to_string(), f.to_string_lossy().into_owned()],
-            None => vec![solution.to_string_lossy().into_owned()],
-        };
-        if spawn(&vs.devenv, &args) {
+        #[cfg(windows)]
+        {
+            let other = if solution == files.sln { &files.slnx } else { &files.sln };
+            super::vs_automation::open_in_visual_studio(&vs.devenv, &solution, other, file, line);
             return;
+        }
+        #[cfg(not(windows))]
+        {
+            let args = match file {
+                Some(f) => vec!["/Edit".to_string(), f.to_string_lossy().into_owned()],
+                None => vec![solution.to_string_lossy().into_owned()],
+            };
+            if spawn(&vs.devenv, &args) {
+                return;
+            }
         }
     }
     // Rider and VS Code take the solution / folder and the file on the command line.
