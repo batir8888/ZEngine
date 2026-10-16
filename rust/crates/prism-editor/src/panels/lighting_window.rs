@@ -1,7 +1,5 @@
-//! The Lighting window (C++ `LightingWindow.cpp`, 19 lines; its UI is `BuildLightingUI` in `settings_uitk`):
-//! ambient, sky, fog of the open scene (`Scene::settings`).
-//!
-//! STUB. To port: `DrawLighting`.
+//! The Lighting window (C++ `LightingWindow.cpp`): ambient light, sky and fog of the open scene
+//! (`Scene::settings`). Its content is `build_lighting_ui` in `settings_uitk`.
 
 use prism_math::Vec2;
 
@@ -14,9 +12,9 @@ impl EditorApp {
     pub fn draw_lighting(&mut self) {
         self.dock_window(
             "Lighting",
-            Vec2::new(420.0, 480.0),
+            Vec2::new(380.0, 460.0),
             |a| &mut a.show.lighting,
-            |app| app.placeholder_content("Lighting"),
+            |app| app.toolkit_window("Lighting", |f, app| app.build_lighting_ui(f), None, 0.0, 0.0),
         );
     }
 }

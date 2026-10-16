@@ -1,8 +1,9 @@
 # Rust port
 
 PrismEngine is being rewritten in Rust (toolchain pinned to **1.99.1** in `rust/rust-toolchain.toml`).
-The Rust code lives in the `rust/` cargo workspace next to the C++ tree; the C++ engine stays the
-shipping build until the Rust side reaches parity, then it is removed.
+The Rust code lives in the `rust/` cargo workspace next to the C++ tree. Every module is ported
+(engine, player and editor); the C++ engine stays the shipping build until the Rust side has been
+validated on real projects (see "Known gaps"), then it is removed.
 
 Decisions:
 
@@ -36,7 +37,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-scene` | Scene, Archive, Components, SceneSerializer | done |
 | `prism-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
 | `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
-| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger: with the editor) |
+| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger capture: see Known gaps) |
 | `prism-physics` | Physics, Physics2D (Rapier) | done |
 | `prism-anim` | Animation, Model (glTF) | done |
 | `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
@@ -46,7 +47,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
 | `prism-player` | player/ | done |
-| `prism-editor` | editor/ | foundation done (app, window layer, UITK host, ImTk, forms, docking, shell, menus); panels in progress |
+| `prism-editor` | editor/ | done (frame debugger capture, native file dialogs: see Known gaps) |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
 the player and the editor. Prefab, Primitives and Picking live in the assets crate (they need the
@@ -163,6 +164,16 @@ add Animators), and Font moves to `prism-ui`.
   `add_reset_hook` replaces the UITK bridge reset. `ProjectSettings` files round-trip byte for byte.
   UIDocument panels hang off the canvas `UiSystem`; their callbacks run with no borrows held.
 
+- **Editor.** `prism-editor` keeps the C++ structure: the window layer (`gui`), UI Toolkit hosting,
+  ImTk and forms, docking, the shell and menus, with one module per C++ panel file under
+  `src/panels/`. `EditorApp` holds the shared state in public fields named as in C++; each panel
+  module keeps its own `State` in `app.<module>`. C# editor code reaches the editor through
+  `bridge::set_editor_hooks`: queries read a per-thread mirror and changes are deferred to the next
+  frame, because the editor is borrowed while scripts run. Editor files (dock layouts, shortcut
+  profiles, preferences, gizmo/overlay/game-view settings, timeline and input-action assets) keep
+  the C++ formats. The editor's per-user data folder can be redirected per thread
+  (`platform::set_thread_user_data_dir`), which the tests use.
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -180,8 +191,8 @@ add Animators), and Font moves to `prism-ui`.
   `float3` (same bytes; naga rejects a misaligned vec3).
 - Wireframe draw modes need `POLYGON_MODE_LINE` (desktop GPUs have it); BC textures need
   `TEXTURE_COMPRESSION_BC` (otherwise they are not drawn).
-- Not ported yet: the frame debugger (capture of draw events) and per-pass GPU timers, which come
-  with the editor.
+- Not ported yet: the frame debugger (capture of draw events) and per-pass GPU timers; the editor's
+  Frame Debugger window is a placeholder.
 - Physics behaves like Rapier, not Box3D/Box2D: friction is averaged (Box: geometric mean),
   restitution takes the maximum, sleeping and contact softness follow Rapier, and the 3D character
   controller is Rapier's kinematic controller (collide and slide, autostep) with the C++ ground test
@@ -198,3 +209,7 @@ add Animators), and Font moves to `prism-ui`.
   sound cones are not ported (the C++ never used them).
 - `BuildSlnx` (C++ and Rust) writes `</Configurations>` twice, so .slnx files are not valid XML; kept
   for byte compatibility until both engines are fixed together.
+- Editor: the window keeps the OS caption (no custom title bar); there are no native file/folder
+  pickers or message boxes (pickers return nothing, message boxes log and answer No/Cancel); Visual
+  Studio is opened without COM automation, so "open at line" opens the file only; memory snapshots
+  record no GPU or private bytes; build reports use UTC times.

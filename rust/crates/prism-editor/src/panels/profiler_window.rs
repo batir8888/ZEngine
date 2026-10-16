@@ -1,7 +1,5 @@
-//! The Profiler window (C++ `ProfilerWindow.cpp`, 20 lines; its UI is `BuildProfilerUI` in `diagnostics_uitk`):
+//! The Profiler window (C++ `ProfilerWindow.cpp`, 20 lines; its UI is `build_profiler_ui` in `diagnostics_uitk`):
 //! frame time history and the tracks of `prism_platform::Profiler`, pause (`EditorApp::profiler_paused`).
-//!
-//! STUB. To port: `DrawProfiler`.
 
 use prism_math::Vec2;
 
@@ -14,9 +12,9 @@ impl EditorApp {
     pub fn draw_profiler(&mut self) {
         self.dock_window(
             "Profiler",
-            Vec2::default(),
+            Vec2::new(560.0, 380.0),
             |a| &mut a.show.profiler,
-            |app| app.placeholder_content("Profiler"),
+            |app| app.toolkit_window("Profiler", |f, app| app.build_profiler_ui(f), None, 0.0, 0.0),
         );
     }
 }
