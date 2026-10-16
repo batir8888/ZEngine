@@ -14,4 +14,5 @@ prism-assets.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+prism-render.workspace = true
 tempfile.workspace = true

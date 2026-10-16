@@ -2097,6 +2097,7 @@ dependencies = [
  "prism-assets",
  "prism-core",
  "prism-math",
+ "prism-render",
  "prism-scene",
  "serde_json",
  "tempfile",

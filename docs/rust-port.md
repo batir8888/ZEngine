@@ -215,8 +215,6 @@ add Animators), and Font moves to `prism-ui`.
   one-way platforms keep a contact disabled until the bodies separate (Box2D re-checked each step);
   `move_position` of a kinematic body reaches the target in one step; ray casts starting inside a
   shape hit at distance 0; convex polygons are not cut to 8 vertices.
-- The render-based checks of `smoke_model.cpp` (LOD groups, frustum culling of a model) are not
-  ported yet; skinning is checked on the CPU in `prism-anim/tests/model.rs`.
 - Audio: stereo panning approximates miniaudio's spatializer (speakers at +-45 degrees, 0.2 floor);
   mixer groups are not spatialized; PCM is decoded at the file's rate and resampled at playback;
   sound cones are not ported (the C++ never used them).
