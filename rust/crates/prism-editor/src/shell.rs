@@ -2,8 +2,9 @@
 //! controls, selection history, undo history, search, layout), the Safe Mode bar, the Start screen and the Search
 //! popup.
 //!
-//! The window keeps its system caption (winit draws no custom frame), so the title bar has no minimize / maximize /
-//! close buttons and no caption hit testing: the C++ Linux build did the same.
+//! On Windows the title bar is the window caption ([`crate::frame`]): its empty parts move the window and it ends
+//! with the minimize / maximize / close buttons. Elsewhere the window manager keeps its frame, as in the C++ Linux
+//! build.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -11,8 +12,9 @@ use std::rc::Rc;
 use prism_math::{Color, Vec2};
 use prism_ui::uitk::{Button, Element, EventType, Handle, Painter, PickingMode, Rect, StyleSheet, VisualElement};
 
-use crate::app::{Dialog, EditorApp, Tool};
+use crate::app::{Dialog, EditorApp, MENU_BAR_HEIGHT, Tool};
 use crate::form::Form;
+use crate::frame;
 use crate::gui;
 use crate::icons;
 use crate::menu;
@@ -49,6 +51,11 @@ const SHELL_USS: &str = r#"
 .tb .tb-pause--on { background-color: #6A6A6A; }
 .tb .tb-drop { flex-direction: row; align-items: center; padding: 0 4px 0 8px; }
 .tb-arrow { width: 12px; height: 12px; margin-left: 4px; }
+.tb .tb-cap { width: 46px; height: 100%; margin: 0; padding: 0; border-radius: 0; background-color: rgba(0, 0, 0, 0); color: #BDBDBD; }
+.tb .tb-cap:hover { background-color: #333333; color: #FFFFFF; }
+.tb .tb-cap:active { background-color: #444444; }
+.tb .tb-cap--close:hover { background-color: #C42B1C; }
+.tb .tb-cap--close:active { background-color: #9E2418; }
 .tb .tb-more { width: 18px; padding: 0; margin: 0 6px 0 0; background-color: rgba(0, 0, 0, 0); }
 .tb .mb { flex-direction: row; align-items: center; height: 100%; flex-shrink: 0; }
 .tb .mb .mb-title {
@@ -344,8 +351,93 @@ impl EditorApp {
             }
         });
         f.end();
+
+        // Window buttons (the caption is ours, see crate::frame).
+        if frame::draws_window_buttons() {
+            icon_button(
+                f,
+                |p, r, c| {
+                    let (cx, cy) = ((r.w * 0.5).floor(), (r.h * 0.5).floor() + 0.5);
+                    icons::line(p, Vec2::new(cx - 5.0, cy), Vec2::new(cx + 5.0, cy), c, 1.0);
+                },
+                |_| frame::command(frame::Command::Minimize),
+                "tb-cap",
+            )
+            .set_tooltip("Minimize");
+            let max = icon_button(
+                f,
+                |p, r, c| {
+                    let (cx, cy) = ((r.w * 0.5).floor() + 0.5, (r.h * 0.5).floor() + 0.5);
+                    let line = |p: &mut Painter, a: (f32, f32), b: (f32, f32)| {
+                        icons::line(p, Vec2::new(cx + a.0, cy + a.1), Vec2::new(cx + b.0, cy + b.1), c, 1.0)
+                    };
+                    let square = |p: &mut Painter, x: f32, y: f32, s: f32| {
+                        line(p, (x, y), (x + s, y));
+                        line(p, (x + s, y), (x + s, y + s));
+                        line(p, (x + s, y + s), (x, y + s));
+                        line(p, (x, y + s), (x, y));
+                    };
+                    if frame::is_maximized() {
+                        square(p, -5.0, -3.0, 8.0);
+                        line(p, (-3.0, -3.0), (-3.0, -5.0));
+                        line(p, (-3.0, -5.0), (5.0, -5.0));
+                        line(p, (5.0, -5.0), (5.0, 3.0));
+                        line(p, (5.0, 3.0), (3.0, 3.0));
+                    } else {
+                        square(p, -5.0, -5.0, 10.0);
+                    }
+                },
+                |_| frame::command(frame::Command::ToggleMaximize),
+                "tb-cap",
+            );
+            let shown = Cell::new(None);
+            f.on_sync(move |_| {
+                let z = frame::is_maximized();
+                if shown.get() == Some(z) {
+                    return;
+                }
+                shown.set(Some(z));
+                max.set_tooltip(if z { "Restore Down" } else { "Maximize" });
+                max.mark_dirty_repaint();
+            });
+            icon_button(
+                f,
+                |p, r, c| {
+                    let (cx, cy) = ((r.w * 0.5).floor() + 0.5, (r.h * 0.5).floor() + 0.5);
+                    icons::line(p, Vec2::new(cx - 5.0, cy - 5.0), Vec2::new(cx + 5.0, cy + 5.0), c, 1.1);
+                    icons::line(p, Vec2::new(cx + 5.0, cy - 5.0), Vec2::new(cx - 5.0, cy + 5.0), c, 1.1);
+                },
+                |_| frame::command(frame::Command::Close),
+                "tb-cap tb-cap--close",
+            )
+            .set_tooltip("Close");
+        }
         f.end();
         f.end();
+    }
+
+    /// Publishes the title bar to the window frame's hit test (C++ `TitleBarHitTest`): buttons and open menus keep
+    /// the mouse, everything else moves the window.
+    pub fn publish_title_bar_hit_test(&self) {
+        let Some(host) = self.toolkit_host("Title Bar") else { return };
+        let panel = host.panel();
+        let (origin, scale, ratio) = (host.origin(), panel.scale.get(), gui::pixel_ratio());
+        let mut rects = Vec::new();
+        let mut stack = vec![host.root()];
+        while let Some(e) = stack.pop() {
+            if e.is::<Button>() || e.has_class("unity-menu-layer") {
+                let b = e.world_bound();
+                rects.push(frame::PixelRect {
+                    x: (origin.x + b.x * scale) * ratio.x,
+                    y: (origin.y + b.y * scale) * ratio.y,
+                    w: b.w * scale * ratio.x,
+                    h: b.h * scale * ratio.y,
+                });
+                continue;
+            }
+            stack.extend(e.children());
+        }
+        frame::set_title_bar(MENU_BAR_HEIGHT * ratio.y, rects);
     }
 
     // ------------------------------------------------------------------ Safe Mode bar

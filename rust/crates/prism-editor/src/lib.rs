@@ -102,6 +102,7 @@ pub mod component_ops;
 pub mod dock;
 pub mod edit;
 pub mod form;
+pub mod frame;
 pub mod gui;
 pub mod host;
 pub mod icons;

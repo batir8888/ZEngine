@@ -968,6 +968,8 @@ impl EditorApp {
         // crashed there). Then the renderer, before the window it presents to.
         gui::release_gpu_resources();
         crate::host::release_external_views();
+        platform::set_dialog_owner(None);
+        crate::frame::uninstall();
         self.renderer = None;
     }
 
@@ -992,6 +994,11 @@ impl EditorApp {
             r.set_surface(Some(surface), window.width(), window.height());
             r
         };
+        // Native dialogs are modal to the visible window; a headless editor never blocks on one.
+        platform::set_dialog_owner(if headless { None } else { Some(window.native()) });
+        if !headless {
+            crate::frame::install(window.native());
+        }
         self.window = Some(window);
         self.renderer = Some(renderer);
         Ok(())
@@ -2046,6 +2053,7 @@ impl EditorApp {
         gui::begin("##MainMenuBar", gui::flags::NO_BRING_TO_FRONT_ON_FOCUS);
         self.menus.bar_origin = vp.pos;
         self.toolkit_window("Title Bar", |f, app| app.build_title_bar_ui(f), None, MENU_BAR_HEIGHT, vp.size.x);
+        self.publish_title_bar_hit_test();
         gui::end();
     }
 
