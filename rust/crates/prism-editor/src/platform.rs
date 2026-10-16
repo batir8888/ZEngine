@@ -1,16 +1,48 @@
 //! The operating system services the editor uses (C++ `EditorPlatform.h` and `EditorUtil.h` / `.cpp`): per-user
 //! data folders, the shell (open, reveal, recycle bin), relaunching the editor, native dialogs and message boxes.
 //!
-//! Native file dialogs and message boxes are not available through winit: [`pick_folder`] / [`pick_open_file`] /
-//! [`pick_save_file`] return None and [`message_box`] logs the message and returns its default answer (see the
-//! deviations in the crate docs). Editor flows that need a path offer a text field instead.
+//! Native file dialogs and message boxes go through `rfd` (the system dialogs on Windows and macOS, the XDG desktop
+//! portal on Linux). They are modal to the editor window registered with [`set_dialog_owner`]; without one (a
+//! headless editor, tests) nothing is shown: pickers return None and [`message_box`] logs the message and returns
+//! its safe default answer, so automation never blocks on a dialog.
 
 use std::path::{Path, PathBuf};
 
+use std::sync::Weak;
+
 use prism_core::log_warn;
+use prism_platform::window::NativeWindow;
 
 thread_local! {
     static THREAD_USER_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    // Weak: the window must not live on in a thread-local until process exit.
+    static DIALOG_OWNER: std::cell::RefCell<Option<Weak<NativeWindow>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The window native dialogs are modal to; None (the default) turns native dialogs off.
+pub fn set_dialog_owner(window: Option<&std::sync::Arc<NativeWindow>>) {
+    DIALOG_OWNER.with_borrow_mut(|o| *o = window.map(std::sync::Arc::downgrade));
+}
+
+fn dialog_owner() -> Option<std::sync::Arc<NativeWindow>> {
+    DIALOG_OWNER.with_borrow(|o| o.as_ref().and_then(Weak::upgrade))
+}
+
+/// "png" / "zip;*.tgz;*.tar.gz" (the C++ filter spelling) to extensions without dots.
+fn split_extensions(ext: &str) -> Vec<String> {
+    ext.split(';')
+        .map(|e| e.trim().trim_start_matches('*').trim_start_matches('.').to_string())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+fn file_dialog(owner: &NativeWindow, title: &str, ext: &str) -> rfd::FileDialog {
+    let mut d = rfd::FileDialog::new().set_title(title).set_parent(owner);
+    let exts = split_extensions(ext);
+    if !exts.is_empty() {
+        d = d.add_filter(exts.join(", "), &exts);
+    }
+    d
 }
 
 /// Overrides [`user_data_dir`] for the calling thread (tests run several editors in parallel threads of one process,
@@ -60,20 +92,30 @@ pub fn default_projects_dir() -> PathBuf {
     if docs.is_dir() { docs.join("Prism Projects") } else { home.join("Prism Projects") }
 }
 
-/// A native folder picker. Not available (no dialog backend): None.
-pub fn pick_folder(_title: &str) -> Option<PathBuf> {
-    log_warn!("Native folder dialogs are not available in this build");
-    None
+/// A native folder picker. None when cancelled or when native dialogs are off.
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    let owner = dialog_owner()?;
+    rfd::FileDialog::new().set_title(title).set_parent(&*owner).pick_folder()
 }
-/// A native open-file dialog filtered by one extension (without the dot). Not available: None.
-pub fn pick_open_file(_title: &str, _ext: &str) -> Option<PathBuf> {
-    log_warn!("Native file dialogs are not available in this build");
-    None
+/// A native open-file dialog filtered by an extension without the dot ("zip;*.tgz" for several).
+pub fn pick_open_file(title: &str, ext: &str) -> Option<PathBuf> {
+    let owner = dialog_owner()?;
+    file_dialog(&owner, title, ext).pick_file()
 }
-/// A native save-file dialog. Not available: None.
-pub fn pick_save_file(_title: &str, _default_name: &str, _ext: &str) -> Option<PathBuf> {
-    log_warn!("Native file dialogs are not available in this build");
-    None
+/// A native save-file dialog; the first extension of the filter is appended when the name has none.
+pub fn pick_save_file(title: &str, default_name: &str, ext: &str) -> Option<PathBuf> {
+    let owner = dialog_owner()?;
+    let mut d = file_dialog(&owner, title, ext);
+    if !default_name.is_empty() {
+        d = d.set_file_name(default_name);
+    }
+    let mut path = d.save_file()?;
+    if path.extension().is_none()
+        && let Some(first) = split_extensions(ext).first()
+    {
+        path.set_extension(first);
+    }
+    Some(path)
 }
 
 /// Message box buttons (Win32 `MB_*`).
@@ -93,9 +135,29 @@ pub enum Answer {
     No,
 }
 
-/// A modal message box. Without a native dialog the message is logged and the safe default is returned (OK for
+/// A modal message box. With native dialogs off the message is logged and the safe default is returned (OK for
 /// OK, Cancel / No otherwise; the C++ Linux build answered the same when no dialog was available).
 pub fn message_box(title: &str, text: &str, buttons: Buttons) -> Answer {
+    if let Some(owner) = dialog_owner() {
+        let kind = match buttons {
+            Buttons::Ok => rfd::MessageButtons::Ok,
+            Buttons::OkCancel => rfd::MessageButtons::OkCancel,
+            Buttons::YesNo => rfd::MessageButtons::YesNo,
+            Buttons::YesNoCancel => rfd::MessageButtons::YesNoCancel,
+        };
+        let answer = rfd::MessageDialog::new()
+            .set_title(title)
+            .set_description(text)
+            .set_buttons(kind)
+            .set_parent(&*owner)
+            .show();
+        return match answer {
+            rfd::MessageDialogResult::Ok => Answer::Ok,
+            rfd::MessageDialogResult::Yes => Answer::Yes,
+            rfd::MessageDialogResult::No => Answer::No,
+            rfd::MessageDialogResult::Cancel | rfd::MessageDialogResult::Custom(_) => Answer::Cancel,
+        };
+    }
     log_warn!("{title}: {text}");
     match buttons {
         Buttons::Ok => Answer::Ok,
