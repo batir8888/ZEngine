@@ -2133,6 +2133,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-bench"
+version = "0.1.0"
+dependencies = [
+ "prism-anim",
+ "prism-assets",
+ "prism-core",
+ "prism-engine",
+ "prism-math",
+ "prism-render",
+ "prism-scene",
+ "prism-tilemap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "prism-core"
 version = "0.1.0"
 dependencies = [

@@ -49,6 +49,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
 | `prism-player` | player/ | done |
 | `prism-editor` | editor/ | done |
+| `prism-bench` | tools/bench (benchmark project generator `prism-bench-gen`) | done |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
 the player and the editor. Prefab, Primitives and Picking live in the assets crate (they need the
