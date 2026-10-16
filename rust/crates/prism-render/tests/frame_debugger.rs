@@ -219,10 +219,19 @@ fn passes_are_gpu_timed() {
     for want in ["GPU.Shadows", "GPU.Main", "GPU.PostProcess"] {
         assert!(tracks.contains(&want), "{tracks:?}");
     }
+    if r.gpu_pass_parts_timed() {
+        assert!(tracks.contains(&"GPU.Opaque"), "{tracks:?}");
+    }
     assert!(t.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0 && *ms < 1000.0), "{t:?}");
-    // The results reach the profiler, and slots are reused frame after frame.
-    let profiled = prism_platform::Profiler::get().tracks().iter().any(|tr| tr.name == "GPU.Main");
-    assert!(profiled);
+    // The results reach the profiler, next to the CPU time of each pass, and slots are reused frame after frame.
+    {
+        let p = prism_platform::Profiler::get();
+        let has = |name: &str| p.tracks().iter().any(|tr| tr.name == name);
+        assert!(has("GPU.Main"));
+        for cpu in ["CPU.Shadows", "CPU.Opaque", "CPU.Lines", "CPU.PostProcess"] {
+            assert!(has(cpu), "{cpu}");
+        }
+    }
     for _ in 0..10 {
         render(&mut r, &mut db, &mut s, &vp, &mut rt);
         r.collect_gpu_timings(false);

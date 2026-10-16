@@ -6,13 +6,13 @@
 //! - `"file:../com.x-1.0.0.zip"`: an archive (.zip / .tgz / .tar.gz / .tar), extracted into the cache
 //! - `"https://host/repo.git#v1"`: a Git repository (optional #branch, tag or commit; `?path=sub/folder`)
 //!
-//! A folder Packages/<name>/ with a package.json is an embedded package and wins over any other source.
+//! A folder `Packages/<name>/` with a package.json is an embedded package and wins over any other source.
 //! `"scopedRegistries": [{"name", "url", "scopes": ["com.company"]}]` route names with those prefixes to a registry;
 //! `"registry": "<url or folder>"` adds a default registry.
 //!
 //! Resolution follows dependencies of dependencies (the highest requested version wins; a direct dependency always
 //! wins), checks the "prism" minimum editor version and writes Packages/packages-lock.json. Resolved packages are
-//! mounted as Packages/<name>/... for the asset database and the script compiler (Library/PackageCache/mounts.json).
+//! mounted as `Packages/<name>/...` for the asset database and the script compiler (Library/PackageCache/mounts.json).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -36,7 +36,7 @@ const OFFLINE_CACHE: &str = "Prism (offline cache)";
 pub struct PackageSample {
     pub display_name: String,
     pub description: String,
-    /// Path inside the package, usually "Samples~/<name>".
+    /// Path inside the package, usually "Samples~`/<name>"`.
     pub path: String,
 }
 
@@ -634,7 +634,7 @@ impl PackageManager {
         self.resolved.iter().find(|p| p.info.name == name)
     }
 
-    /// Package name -> folder, as used for "Packages/<name>/..." paths.
+    /// Package name -> folder, as used for `"Packages/<name>/..."` paths.
     pub fn mounts(&self) -> Vec<(String, PathBuf)> {
         self.resolved.iter().map(|p| (p.info.name.clone(), p.dir.clone())).collect()
     }
@@ -788,7 +788,7 @@ impl PackageManager {
     /// Resolves the manifest, fetches what is missing and writes the lock file and Library/PackageCache/mounts.json.
     /// False on errors (the previous resolution stays in effect); `errors` lists them.
     ///
-    /// The C++ version also handed the mounts to the asset database; here the caller applies [`mounts`]
+    /// The C++ version also handed the mounts to the asset database; here the caller applies `mounts`
     /// (Self::mounts) to the asset database after a successful resolve.
     pub fn resolve(&mut self, errors: &mut Vec<String>) -> bool {
         errors.clear();
@@ -1034,7 +1034,7 @@ impl PackageManager {
     }
 
     // -------------------------------------------------------------- samples and documents
-    /// Copies Samples~/<sample> into Assets/Samples/<package display name>/<version>/<sample>; returns that folder
+    /// Copies Samples~`/<sample>` into `Assets/Samples/<package display name>/<version>/<sample>`; returns that folder
     /// (project-relative). .meta files are skipped: fresh GUIDs let a sample be imported more than once.
     pub fn import_sample(&self, name: &str, sample_index: usize) -> Option<String> {
         let p = self.find(name)?;

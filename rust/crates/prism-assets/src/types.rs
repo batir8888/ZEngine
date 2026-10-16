@@ -233,7 +233,7 @@ pub struct Material {
     pub blend_mode: i32,
     /// Alpha threshold for cutout.
     pub cutoff: f32,
-    /// Custom shaders: property values by name (number, [x,y,z,w] or a texture reference).
+    /// Custom shaders: property values by name (number, \[x,y,z,w\] or a texture reference).
     pub shader_properties: Json,
     /// Enabled keywords of a custom shader.
     pub keywords: Vec<String>,
@@ -476,6 +476,8 @@ pub struct MemoryItem {
     pub id: String,
     /// CPU (system memory).
     pub bytes: u64,
+    /// GPU copy (estimated as the C++ engine did; 0 when the renderer has none).
+    pub gpu: u64,
 }
 
 /// One asset of a package file (FR-AST-12).

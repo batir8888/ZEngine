@@ -77,7 +77,7 @@ impl AudioMixerGroup {
     }
 }
 
-/// Values a snapshot sets: "<Group>.volume" (dB) and "<Group>.<effect index>.<param>".
+/// Values a snapshot sets: `"<Group>.volume"` (dB) and `"<Group>.<effect` index>`.<param>"`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioSnapshot {
     pub name: String,
@@ -126,7 +126,7 @@ impl AudioMixerAsset {
         v
     }
 
-    /// Sets "<Group>.volume" or "<Group>.<effect index>.<param>" (a new parameter is added to the effect).
+    /// Sets `"<Group>.volume"` or `"<Group>.<effect` index>`.<param>"` (a new parameter is added to the effect).
     pub fn set(&mut self, key: &str, value: f32) -> bool {
         let Some((group, rest)) = key.split_once('.') else { return false };
         let Some(g) = self.groups.iter_mut().find(|g| g.name == group) else { return false };

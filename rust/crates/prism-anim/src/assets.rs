@@ -1,5 +1,5 @@
 //! Animation assets in the asset database: models (glTF) and their sub-assets, animation clips (`.anim` and model
-//! clips "<guid>#anim<i>") and animator controllers (`.controller`). Port of the AssetDatabase functions
+//! clips `"<guid>#anim<i>"`) and animator controllers (`.controller`). Port of the AssetDatabase functions
 //! LoadModel / LoadAnimationClip / LoadAnimatorController / Save* / CreateControllerAsset.
 //!
 //! The caches live in [`AnimAssets`], the asset database's [`SubAssetProvider`]: install it once with
@@ -79,7 +79,7 @@ impl SubAssetProvider for AnimAssets {
         is_model_guid(db, guid)
     }
 
-    /// "m<mesh>.<primitive>".
+    /// `"m<mesh>.<primitive>"`.
     fn mesh(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Mesh>> {
         let model = self.model(db, guid)?;
         let (mi, pi) = sub.strip_prefix('m')?.split_once('.')?;
@@ -87,13 +87,13 @@ impl SubAssetProvider for AnimAssets {
         model.meshes.get(mi)?.primitives.get(pi)?.mesh.clone()
     }
 
-    /// "tex<i>".
+    /// `"tex<i>"`.
     fn texture(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Texture>> {
         let model = self.model(db, guid)?;
         model.textures.get(sub_index(sub, "tex")?)?.clone()
     }
 
-    /// "mat<i>", after the model's import settings: no materials, or embedded ones remapped to external ones.
+    /// `"mat<i>"`, after the model's import settings: no materials, or embedded ones remapped to external ones.
     fn material(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Material>> {
         let model = self.model(db, guid)?;
         let mat = model.materials.get(sub_index(sub, "mat")?)?.clone();
@@ -156,7 +156,7 @@ fn load_clip_uncached(db: &mut AssetDatabase, r: &str) -> Option<Arc<AnimationCl
     }
 }
 
-/// An `.anim` file or a model clip ("<model guid>#anim<i>").
+/// An `.anim` file or a model clip (`"<model guid>#anim<i>"`).
 pub fn load_clip(db: &mut AssetDatabase, r: &str) -> Option<Arc<AnimationClip>> {
     if r.is_empty() {
         return None;

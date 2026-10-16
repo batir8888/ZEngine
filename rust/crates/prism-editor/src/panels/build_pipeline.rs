@@ -10,7 +10,7 @@
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
 //!
 //! Deviations: building for another OS than the host is not supported (the C++ editor took a prebuilt player from
-//! `Players/<platform>/`); the report's time is UTC (C++: local time).
+//! `Players/<platform>/`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -228,12 +228,10 @@ fn inner_ext(p: &Path) -> String {
     if e == ".meta" { p.file_stem().map(|s| ext(Path::new(s))).unwrap_or_default() } else { e }
 }
 
-/// "YYYY-MM-DD HH:MM:SS" (UTC).
+/// "YYYY-MM-DD HH:MM:SS" (local time).
 fn now_text() -> String {
     let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let (y, m, d) = platform::civil_from_days(secs.div_euclid(86400));
-    let rem = secs.rem_euclid(86400);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+    platform::local_time_text(secs, "%Y-%m-%d %H:%M:%S")
 }
 
 impl EditorApp {

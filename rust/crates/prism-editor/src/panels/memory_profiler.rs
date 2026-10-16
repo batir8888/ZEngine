@@ -3,8 +3,7 @@
 //! heap, saved under Library/MemoryCaptures; "referenced by" lists (scene objects and assets that keep an asset
 //! loaded), comparison of two snapshots, live process and managed numbers.
 //!
-//! Deviations: the renderer has no per-resource GPU list yet, so "gpu" sizes are 0; the process's private bytes
-//! are not measured ("private" is 0, only the working set is shown).
+//! "gpu" sizes are estimated for the meshes and textures the renderer holds a copy of, as the C++ engine did.
 //!
 //! Automation: "memory-capture".
 
@@ -73,10 +72,38 @@ fn stamp_now() -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}-{:02}-{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// The process's memory: working set and private bytes (the latter is not measured: 0).
+/// The process's memory: working set and private bytes (Windows: `PrivateUsage`; Linux: the anonymous resident and
+/// swapped memory from /proc/self/status).
 pub fn process_memory() -> Json {
     let ws = (prism_platform::profiler::process_memory_mb() * 1024.0 * 1024.0) as u64;
-    json!({"workingSet": ws, "private": 0})
+    json!({"workingSet": ws, "private": private_bytes()})
+}
+
+#[cfg(windows)]
+fn private_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the counters are written into a local of the size passed.
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), size) == 0 {
+            return 0;
+        }
+        pmc.PrivateUsage as u64
+    }
+}
+
+#[cfg(not(windows))]
+fn private_bytes() -> u64 {
+    let text = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (kb("RssAnon:") + kb("VmSwap:")) * 1024
 }
 
 impl EditorApp {
@@ -86,7 +113,13 @@ impl EditorApp {
 
     /// Captures a snapshot into Library/MemoryCaptures and selects it.
     pub fn capture_memory_snapshot(&mut self) {
-        let items = self.db().memory_items();
+        let items = {
+            let r = self.renderer.as_ref();
+            self.db().memory_items_with_gpu(
+                |m| r.is_some_and(|r| r.has_gpu_mesh(m)),
+                |t| r.is_some_and(|r| r.has_gpu_texture(t)),
+            )
+        };
         // Retainers: scene objects and assets that reference each asset.
         let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let scene = prism_scene::SceneSerializer::save(&mut self.scene_mut());
@@ -115,7 +148,8 @@ impl EditorApp {
         }
         let mut j_items = Vec::new();
         for it in &items {
-            let mut j = json!({"category": it.category, "name": it.name, "id": it.id, "bytes": it.bytes, "gpu": 0});
+            let mut j =
+                json!({"category": it.category, "name": it.name, "id": it.id, "bytes": it.bytes, "gpu": it.gpu});
             let guid = it.id.split('#').next().unwrap_or("");
             if let Some(v) = refs.get(guid) {
                 let mut v = v.clone();

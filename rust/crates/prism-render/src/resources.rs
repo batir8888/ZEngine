@@ -76,6 +76,10 @@ impl<A, G> Cache<A, G> {
     pub fn prune(&mut self) {
         self.map.retain(|_, (w, _)| w.strong_count() > 0);
     }
+    /// Whether the GPU copy of `asset` exists.
+    pub fn contains(&self, asset: &Arc<A>) -> bool {
+        self.map.get(&(Arc::as_ptr(asset) as usize)).is_some_and(|(w, _)| w.strong_count() > 0)
+    }
     pub fn len(&self) -> usize {
         self.map.len()
     }
