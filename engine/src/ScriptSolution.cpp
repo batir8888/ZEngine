@@ -207,7 +207,6 @@ std::string BuildSlnx(const std::vector<std::string>& csprojFiles) {
          "    <BuildType Name=\"Debug\" />\r\n"
          "    <BuildType Name=\"Release\" />\r\n"
          "    <Platform Name=\"Any CPU\" />\r\n"
-         "  </Configurations>\r\n"
          "  </Configurations>\r\n";
     for (auto& f : csprojFiles) o << "  <Project Path=\"" << XmlEscape(f) << "\" />\r\n";
     o << "</Solution>\r\n";
