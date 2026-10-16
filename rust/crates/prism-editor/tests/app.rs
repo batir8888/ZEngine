@@ -7,6 +7,7 @@ use prism_math::Vec2;
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
 
 fn open_app(dir: &std::path::Path) -> EditorApp {
+    prism_editor::platform::set_thread_user_data_dir(Some(dir.join("user")));
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(prism_engine::create_project_on_disk(&root, "Proj"));

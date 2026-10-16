@@ -1,23 +1,49 @@
 //! Settings windows on UI Toolkit (C++ `SettingsUITK.cpp`, 556 lines): Preferences, Project Settings (player,
-//! audio, editor, tags, sorting layers, navigation areas, script execution order, physics & time, collision
-//! matrix), Lighting, Navigation, Physics Debugger contents, `[SettingsProvider]` pages of scripts, and the shared
-//! field helpers `AssetField` / `SceneObjectField`.
+//! audio, editor, tags, sorting layers, script execution order, physics & time, shadows, layers and collision
+//! matrix), the contents of the Lighting, Navigation and Physics Debugger windows, `[SettingsProvider]` pages of
+//! scripts, and the shared field helpers `AssetField` / `SceneObjectField`.
 //!
-//! PARTIAL STUB. Ported: `AssetField` / `SceneObjectField` (shared by every form-based window),
-//! `AssetTypeForPicker`, a minimal Preferences page (the fields of `EditorPrefs`). To port:
-//! `BuildProjectSettingsUI` (`EditorApp::settings_section` opens a section), `BuildLightingUI`,
-//! `BuildNavigationUI`, `BuildPhysicsDebuggerUI`, `ScriptSettingsUI`, the full `BuildPreferencesUI`.
-//! (`ToolkitWindow` / `ToolkitPanel` are `EditorApp::toolkit_window` / `toolkit_panel`.)
+//! The windows around these contents belong to other modules (`lighting_window`, `navigation_window`, `scene_view`
+//! for the Physics Debugger); state they own is reached through the bindings passed in ([`NavigationUiBinding`],
+//! [`PhysicsDebuggerBinding`]). `[SettingsProvider]` pages are those the scripting module lists
+//! (`editor_scripting.script_settings`, refreshed by `refresh_script_extras`). (`ToolkitWindow` / `ToolkitPanel` are
+//! `EditorApp::toolkit_window` / `toolkit_panel`.)
+//!
+//! Project settings and the scene's settings live behind the engine's `RefCell`s, so their fields are bound with
+//! get / set closures instead of the C++ references (`TextAt` and friends).
+
+use std::rc::Rc;
 
 use prism_assets::AssetType;
 use prism_core::{Json, ObjectId};
-use prism_ui::uitk::Handle;
+use prism_math::{Color, Vec3};
+use prism_scene::components::NavMeshSurface;
+use prism_ui::uitk::{ColorField, EventType, Foldout, Handle, TabView, TextField, VectorField, VisualElement};
 
 use crate::app::EditorApp;
-use crate::form::{Form, ObjectField, ObjectFieldExt};
+use crate::form::{Form, ObjectField, ObjectFieldExt, editing};
 
 #[derive(Default)]
 pub struct State {}
+
+/// State of the Navigation window used by its content (C++ `showNavMesh_`, `showNavPaths_`, `navReport_`).
+#[derive(Clone, Copy)]
+pub struct NavigationUiBinding {
+    pub show_nav_mesh: fn(&mut EditorApp) -> &mut bool,
+    pub show_nav_paths: fn(&mut EditorApp) -> &mut bool,
+    /// The report of the last bake (empty: hidden).
+    pub report: fn(&EditorApp) -> String,
+}
+
+/// State of the Physics Debugger used by its content (C++ `physDebug_`, `physDebugStats_`).
+#[derive(Clone, Copy)]
+pub struct PhysicsDebuggerBinding {
+    pub colliders: fn(&mut EditorApp) -> &mut bool,
+    pub contacts: fn(&mut EditorApp) -> &mut bool,
+    pub selected_only: fn(&mut EditorApp) -> &mut bool,
+    /// Colliders, awake bodies, sleeping bodies, contacts.
+    pub stats: fn(&EditorApp) -> [i32; 4],
+}
 
 /// Inspector field type name -> asset type (C++ `AssetTypeForPicker`; unknown names: Texture).
 pub fn asset_type_for_picker(t: &str) -> AssetType {
@@ -59,6 +85,130 @@ pub fn asset_display_name(r: &str) -> String {
     }
     std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(p)
 }
+
+// ------------------------------------------------------------------ field helpers
+
+/// A vector field of `n` floats bound with get / set (C++ `VectorAt` on data behind a `RefCell`).
+pub fn vector_in(
+    f: &mut Form<EditorApp>,
+    label: &str,
+    n: usize,
+    get: impl Fn(&mut EditorApp) -> Vec<f32> + 'static,
+    set: impl Fn(&mut EditorApp, &[f32]) + 'static,
+) -> Handle<VectorField> {
+    let v = f.add(VectorField::new(n));
+    if !label.is_empty() {
+        v.set_label(label);
+    }
+    let el = v.el();
+    let q = f.queue();
+    let set = Rc::new(set);
+    el.register_callback(EventType::Change, move |ev| {
+        if ev.target != Some(el) {
+            return;
+        }
+        let a = el.get_value_json();
+        let vals: Vec<f32> = (0..n).map(|i| a.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32).collect();
+        let set = set.clone();
+        q.push(move |app| set(app, &vals));
+    });
+    f.on_sync(move |app| {
+        if editing(el) {
+            return;
+        }
+        let a = Json::Array(get(app).iter().take(n).map(|&x| Json::from(x as f64)).collect());
+        if a != el.get_value_json() {
+            el.set_value_json(&a, false);
+        }
+    });
+    v
+}
+
+/// A colour field bound with get / set (C++ `ColorAt` on data behind a `RefCell`).
+pub fn color_in(
+    f: &mut Form<EditorApp>,
+    label: &str,
+    alpha: bool,
+    get: impl Fn(&mut EditorApp) -> Color + 'static,
+    set: impl Fn(&mut EditorApp, Color) + 'static,
+) -> Handle<ColorField> {
+    let c = f.add(ColorField::new(label));
+    c.kind().show_alpha.set(alpha);
+    let el = c.el();
+    let q = f.queue();
+    let set = Rc::new(set);
+    el.register_callback(EventType::Change, move |ev| {
+        if ev.target != Some(el) {
+            return;
+        }
+        let v = c.value();
+        let set = set.clone();
+        q.push(move |app| set(app, v));
+    });
+    f.on_sync(move |app| {
+        let mut v = get(app);
+        if !alpha {
+            v.a = 1.0;
+        }
+        let cur = c.value();
+        if !editing(el) && (v.r != cur.r || v.g != cur.g || v.b != cur.b || v.a != cur.a) {
+            c.set_value(v, false);
+        }
+    });
+    c
+}
+
+fn vec3(v: Vec3) -> Vec<f32> {
+    vec![v.x, v.y, v.z]
+}
+
+fn join(v: &[String]) -> String {
+    v.iter().map(|x| format!("{x}\n")).collect()
+}
+
+/// A row of [text field][button] that adds the typed name to a list (C++ `AddNameRow`).
+fn add_name_row(
+    f: &mut Form<EditorApp>,
+    placeholder: &str,
+    button: &str,
+    add: impl Fn(&mut EditorApp, &str) -> bool + 'static,
+) {
+    f.begin_row("");
+    let t = f.add(TextField::new(""));
+    t.input().set_placeholder(placeholder);
+    t.set_inline_style("width: 200px; flex-grow: 0");
+    let q = f.queue();
+    let add = Rc::new(add);
+    let commit = Rc::new(move || {
+        let v = t.value();
+        if v.is_empty() {
+            return;
+        }
+        let add = add.clone();
+        q.push(move |a| {
+            if add(a, &v) {
+                t.set_value("", false);
+            }
+        });
+    });
+    {
+        let commit = commit.clone();
+        t.input().set_on_commit(move || commit());
+    }
+    f.btn_plain(button, "ed-mini").set_clicked(move || commit());
+    f.end();
+}
+
+fn solution_format_index(s: &str) -> i32 {
+    match s {
+        "sln" => 1,
+        "slnx" => 2,
+        _ => 0,
+    }
+}
+
+const UI_SCALES: [f32; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+const FRAME_LIMITS: [i32; 9] = [0, 30, 60, 90, 120, 144, 165, 240, -1];
 
 impl EditorApp {
     /// An asset reference field (picker, drag & drop, ping) for forms; refs are GUIDs or "builtin:..." names
@@ -172,39 +322,812 @@ impl EditorApp {
         });
         of
     }
-}
 
-impl EditorApp {
+    /// `[SettingsProvider]` pages from scripts (`scope`: 0 user, 1 project): a section per page whose guiHandler
+    /// builds its UI in an immediate-mode block.
+    pub fn script_settings_ui(&mut self, f: &mut Form<EditorApp>, scope: i64) {
+        let pages = move |a: &EditorApp| -> Vec<(String, i64)> {
+            a.editor_scripting
+                .script_settings
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .filter(|p| p.get("scope").and_then(Json::as_i64).unwrap_or(1) == scope)
+                        .map(|p| {
+                            (
+                                p.get("label").and_then(Json::as_str).unwrap_or("").to_string(),
+                                p.get("index").and_then(Json::as_i64).unwrap_or(0),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        f.rebuilding(
+            move |a| {
+                a.refresh_script_extras();
+                let mut k = a.engine.scripts().code_generation().to_string();
+                for (label, _) in pages(a) {
+                    k += "|";
+                    k += &label;
+                }
+                k
+            },
+            move |b, a| {
+                for (label, index) in pages(a) {
+                    b.begin_section(if label.is_empty() { "Settings" } else { &label }, false);
+                    b.imgui(move |a| {
+                        a.begin_script_gui_pass();
+                        let cmd = serde_json::json!({"cmd": "settingsGUI", "index": index, "search": ""});
+                        a.engine.scripts().call(&cmd);
+                        a.end_script_gui_pass();
+                    });
+                    b.end();
+                }
+            },
+            "",
+        );
+    }
+
+    // ------------------------------------------------------------------ Preferences
+
     pub fn build_preferences_ui(&mut self, f: &mut Form<EditorApp>) {
+        let save = |a: &mut EditorApp| a.save_preferences();
         f.begin_scroll("");
         f.begin_section("General", true);
-        f.bool_at_with("Auto Refresh", |a| &mut a.prefs.auto_refresh, |a| a.save_preferences());
+        f.choice_at_with("Editor theme", vec!["Dark".into(), "Light".into()], |a| &mut a.prefs.theme, save);
+        f.bool_at_with("Auto refresh", |a| &mut a.prefs.auto_refresh, save);
+        f.tip("Pick up changed assets and scripts automatically.\nOff: use Assets > Refresh.");
         f.choice_at_with(
-            "Script Changes While Playing",
+            "Script changes while playing",
             vec![
-                "Recompile After Finished Playing".into(),
-                "Recompile And Continue Playing".into(),
-                "Stop Playing And Recompile".into(),
+                "Recompile after finished playing".into(),
+                "Recompile and continue playing".into(),
+                "Stop playing and recompile".into(),
             ],
             |a| &mut a.prefs.script_changes_while_playing,
-            |a| a.save_preferences(),
+            save,
         );
-        f.float_at_with("UI Scale", |a| &mut a.prefs.ui_scale, 0.75, 2.0, |a| a.save_preferences());
-        f.int_at_with("Frame Rate Limit", |a| &mut a.prefs.frame_limit, -1, 1000, |a| a.save_preferences());
+        f.tip(
+            "Continue playing: running scripts switch to the new code and keep their serialized fields\n\
+             (OnDisable / OnEnable are called; coroutines and non-serialized state are lost).",
+        );
         f.end();
-        f.begin_section("Console", true);
-        f.bool_at_with("Collapse", |a| &mut a.prefs.console_collapse, |a| a.save_preferences());
-        f.bool_at_with("Clear On Play", |a| &mut a.prefs.console_clear_on_play, |a| a.save_preferences());
-        f.bool_at_with("Clear On Build", |a| &mut a.prefs.console_clear_on_build, |a| a.save_preferences());
-        f.bool_at_with("Error Pause", |a| &mut a.prefs.console_error_pause, |a| a.save_preferences());
+
+        // Display: the interface scale and the FPS lock apply immediately and are stored per user.
+        f.begin_section("Display", true);
+        f.choice(
+            "UI scale",
+            |_| UI_SCALES.iter().map(|s| format!("{}%", (s * 100.0).round() as i32)).collect(),
+            |a| {
+                let mut best = 0;
+                for (i, s) in UI_SCALES.iter().enumerate().skip(1) {
+                    if (s - a.prefs.ui_scale).abs() < (UI_SCALES[best] - a.prefs.ui_scale).abs() {
+                        best = i;
+                    }
+                }
+                best as i32
+            },
+            |a, i| {
+                a.prefs.ui_scale = UI_SCALES[i.clamp(0, UI_SCALES.len() as i32 - 1) as usize];
+                a.save_preferences();
+            },
+        );
+        f.tip("Scales the whole editor interface (text, panels, menus). 3D views keep their sharpness.");
+        f.choice(
+            "Frame rate limit",
+            |_| {
+                FRAME_LIMITS
+                    .iter()
+                    .map(|&l| match l {
+                        0 => "VSync".to_string(),
+                        l if l < 0 => "Unlimited".to_string(),
+                        l => format!("{l} FPS"),
+                    })
+                    .collect()
+            },
+            |a| {
+                let fl = a.prefs.frame_limit;
+                let mut best = 0usize;
+                for (i, &l) in FRAME_LIMITS.iter().enumerate() {
+                    if l == fl {
+                        return i as i32;
+                    }
+                    if l > 0 && fl > 0 && (l - fl).abs() < (FRAME_LIMITS[best] - fl).abs() {
+                        best = i;
+                    }
+                }
+                best as i32
+            },
+            |a, i| {
+                a.prefs.frame_limit = FRAME_LIMITS[i.clamp(0, FRAME_LIMITS.len() as i32 - 1) as usize];
+                a.save_preferences();
+            },
+        );
+        f.tip(
+            "VSync: one frame per monitor refresh.\n\
+             A number caps the editor at that many frames per second (VSync off).\n\
+             Unlimited renders as fast as possible and keeps a CPU core busy.",
+        );
+        f.end();
+        self.script_settings_ui(f, 0); // [SettingsProvider] pages with SettingsScope.User
+        f.end();
+    }
+
+    // ------------------------------------------------------------------ Project Settings
+
+    pub fn build_project_settings_ui(&mut self, f: &mut Form<EditorApp>) {
+        macro_rules! text {
+            ($label:expr, $field:ident) => {
+                f.text_in(
+                    $label,
+                    |a| a.engine.settings().$field.clone(),
+                    |a, v| a.engine.settings_mut().$field = v,
+                    true,
+                )
+            };
+        }
+        f.begin_scroll("");
+        // Player
+        f.begin_section("Player", true);
+        text!("Product name", product_name);
+        text!("Company name", company_name);
+        text!("Version", version);
+        f.choice(
+            "Script solution",
+            |_| vec!["Auto".into(), ".sln".into(), ".slnx".into()],
+            |a| solution_format_index(&a.engine.settings().script_solution),
+            |a, i| {
+                a.engine.settings_mut().script_solution = match i {
+                    1 => "sln",
+                    2 => "slnx",
+                    _ => "auto",
+                }
+                .into()
+            },
+        );
+        f.tip(
+            "Solution file used to open scripts in Visual Studio / Rider.\nAuto picks .slnx when the installed Visual \
+             Studio supports it.",
+        );
+        text!("Scripting defines", scripting_defines);
+        f.tip("Preprocessor symbols for all scripts, separated by ';'.\nScripts are recompiled when this changes.");
+        let scenes = |a: &mut EditorApp| -> Vec<String> {
+            a.db().all().iter().filter(|r| r.asset_type == AssetType::Scene).map(|r| r.path.clone()).collect()
+        };
+        f.choice(
+            "Start scene",
+            scenes,
+            move |a| {
+                let s = scenes(a);
+                let start = a.engine.settings().start_scene.clone();
+                s.iter().position(|p| *p == start).map_or(-1, |i| i as i32)
+            },
+            move |a, i| {
+                let s = scenes(a);
+                if let Some(p) = s.get(i.max(0) as usize).filter(|_| i >= 0) {
+                    a.engine.settings_mut().start_scene = p.clone();
+                }
+            },
+        );
+        f.end();
+
+        // Audio
+        f.begin_section("Audio", false);
+        let mixers = |a: &mut EditorApp| -> Vec<(String, String)> {
+            let mut out = vec![("None (Master only)".to_string(), String::new())];
+            out.extend(
+                a.db()
+                    .all()
+                    .iter()
+                    .filter(|r| r.asset_type == AssetType::AudioMixer)
+                    .map(|r| (r.path.clone(), r.guid.to_string())),
+            );
+            out
+        };
+        f.choice(
+            "Mixer",
+            move |a| mixers(a).into_iter().map(|m| m.0).collect(),
+            move |a| {
+                let cur = a.engine.settings().audio_mixer.clone();
+                mixers(a).iter().position(|m| m.1 == cur).unwrap_or(0) as i32
+            },
+            move |a, i| {
+                if let Some(m) = mixers(a).get(i.max(0) as usize).filter(|_| i >= 0) {
+                    a.engine.settings_mut().audio_mixer = m.1.clone();
+                }
+            },
+        );
+        f.range(
+            "Max real voices",
+            1.0,
+            128.0,
+            |a| a.engine.settings().max_real_voices as f32,
+            |a, v| a.engine.settings_mut().max_real_voices = v.round() as i32,
+            true,
+        );
+        f.tip("Sources beyond this count keep playing silently (lowest priority first).");
+        f.end();
+
+        // Editor
+        f.begin_section("Editor", true);
+        f.bool(
+            "Reset script statics on Play",
+            |a| a.engine.settings().reload_scripts_on_play,
+            |a, v| a.engine.settings_mut().reload_scripts_on_play = v,
+        );
+        f.tip(
+            "Reload script assemblies when entering Play mode, so static fields start fresh.\n\
+             Turn off for faster entering of Play mode (statics then keep their values between sessions).",
+        );
+        f.end();
+
+        // Tags
+        let tags = f.begin_section("Tags", false);
+        f.note(
+            "Built-in: Untagged, Respawn, Finish, EditorOnly (removed from builds), MainCamera, Player, GameController",
+        );
+        f.rebuilding(
+            |a| join(&a.engine.settings().tags),
+            |b, a| {
+                let tags = a.engine.settings().tags.clone();
+                for tag in tags {
+                    b.begin_row("");
+                    let t = tag.clone();
+                    b.btn("-", move |a| a.engine.settings_mut().tags.retain(|x| *x != t), "ed-mini");
+                    b.text(&tag, "");
+                    b.end();
+                }
+            },
+            "",
+        );
+        add_name_row(f, "New tag", "Add Tag", |a, n| {
+            if a.engine.settings().all_tags().iter().any(|t| t == n) {
+                return false;
+            }
+            a.engine.settings_mut().tags.push(n.to_string());
+            true
+        });
+        f.end();
+
+        // Sorting layers
+        let sorting = f.begin_section("Sorting Layers", false);
+        f.note("Sprites draw layer by layer (later layers on top), then by Order in Layer.");
+        f.rebuilding(
+            |a| join(&a.engine.settings().sorting_layers),
+            |b, a| {
+                b.text("Default", "ed-cell--dim");
+                let layers = a.engine.settings().sorting_layers.clone();
+                for (i, name) in layers.iter().enumerate() {
+                    b.begin_row("");
+                    b.btn(
+                        "-",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().sorting_layers;
+                            if i < l.len() {
+                                l.remove(i);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    let up = b.btn(
+                        "^",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().sorting_layers;
+                            if i > 0 && i < l.len() {
+                                l.swap(i, i - 1);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    up.set_enabled(i > 0);
+                    b.text(name, "");
+                    b.end();
+                }
+            },
+            "",
+        );
+        add_name_row(f, "New sorting layer", "Add Layer", |a, n| {
+            if a.engine.settings().all_sorting_layers().iter().any(|t| t == n) {
+                return false;
+            }
+            a.engine.settings_mut().sorting_layers.push(n.to_string());
+            true
+        });
+        f.choice(
+            "Transparency Sort Mode",
+            |_| vec!["Default".into(), "Perspective".into(), "Orthographic".into(), "Custom Axis".into()],
+            |a| a.engine.settings().transparency_sort_mode,
+            |a, i| a.engine.settings_mut().transparency_sort_mode = i,
+        );
+        let axis = vector_in(
+            f,
+            "Transparency Sort Axis",
+            3,
+            |a| vec3(a.engine.settings().transparency_sort_axis),
+            |a, v| a.engine.settings_mut().transparency_sort_axis = Vec3::new(v[0], v[1], v[2]),
+        );
+        f.show_if(axis, |a| a.engine.settings().transparency_sort_mode == 3);
+        f.end();
+        f.on_sync(move |a| {
+            if a.settings_section.is_empty() {
+                return;
+            }
+            tags.set_value(a.settings_section == "Tags", false);
+            sorting.set_value(a.settings_section == "Sorting Layers", false);
+            a.settings_section.clear();
+        });
+
+        // Script execution order
+        f.begin_section("Script Execution Order", false);
+        f.note("Lower values run first. Unset classes use [DefaultExecutionOrder] (or 0).");
+        f.rebuilding(
+            |a| join(&a.engine.scripts().script_types()),
+            |b, a| {
+                let types = a.engine.scripts().script_types();
+                for ty in types.iter() {
+                    b.begin_row("");
+                    let custom = {
+                        let ty = ty.clone();
+                        move |a: &mut EditorApp| a.engine.settings().execution_order.contains_key(&ty)
+                    };
+                    let order = {
+                        let ty = ty.clone();
+                        move |a: &mut EditorApp| {
+                            let o = a.engine.settings().execution_order.get(&ty).copied();
+                            o.unwrap_or_else(|| a.engine.scripts().default_execution_order(&ty))
+                        }
+                    };
+                    {
+                        let (ty, order) = (ty.clone(), order.clone());
+                        b.bool("", custom.clone(), move |a, on| {
+                            if on {
+                                let o = order(a);
+                                a.engine.settings_mut().execution_order.insert(ty.clone(), o);
+                            } else {
+                                a.engine.settings_mut().execution_order.remove(&ty);
+                            }
+                        });
+                    }
+                    b.tip("Override the order of this class");
+                    let t2 = ty.clone();
+                    let n = b.number(
+                        "",
+                        true,
+                        move |a| order(a) as f64,
+                        move |a, v| {
+                            let mut s = a.engine.settings_mut();
+                            if let Some(o) = s.execution_order.get_mut(&t2) {
+                                *o = v.round() as i32;
+                            }
+                        },
+                    );
+                    n.set_inline_style("width: 90px; flex-grow: 0");
+                    b.enable_if(n, custom);
+                    b.text(ty, "");
+                    b.end();
+                }
+            },
+            "",
+        );
+        f.end();
+
+        // Physics & time
+        f.begin_section("Physics & Time", true);
+        vector_in(
+            f,
+            "Gravity",
+            3,
+            |a| vec3(a.engine.settings().gravity),
+            |a, v| a.engine.settings_mut().gravity = Vec3::new(v[0], v[1], v[2]),
+        );
+        vector_in(
+            f,
+            "Gravity 2D",
+            2,
+            |a| {
+                let g = a.engine.settings().gravity_2d;
+                vec![g.x, g.y]
+            },
+            |a, v| a.engine.settings_mut().gravity_2d = prism_math::Vec2::new(v[0], v[1]),
+        );
+        let ts = f.number(
+            "Fixed timestep",
+            false,
+            |a| a.engine.settings().fixed_timestep as f64,
+            |a, v| a.engine.settings_mut().fixed_timestep = v.clamp(0.001, 0.1) as f32,
+        );
+        *ts.kind().format.borrow_mut() = "%.4f".into();
+        f.end();
+
+        // Shadows of the directional light: cascades split the view so near shadows stay sharp in large scenes.
+        f.begin_section("Shadows", true);
+        f.range(
+            "Shadow cascades",
+            1.0,
+            4.0,
+            |a| a.engine.settings().shadow_cascades as f32,
+            |a, v| a.engine.settings_mut().shadow_cascades = v.round() as i32,
+            true,
+        );
+        f.number(
+            "Shadow distance",
+            false,
+            |a| a.engine.settings().shadow_distance as f64,
+            |a, v| a.engine.settings_mut().shadow_distance = v.clamp(1.0, 100000.0) as f32,
+        );
+        f.end();
+
+        // Layers & collision matrix
+        f.begin_section("Layers & Collision Matrix", false);
+        let names = f.add(Foldout::new("Layer names"));
+        names.set_value(false, false);
+        f.push(names.el());
+        for i in 0..32usize {
+            f.text_in(
+                &format!("Layer {i}"),
+                move |a| a.engine.settings().layer_names[i].clone(),
+                move |a, v| a.engine.settings_mut().layer_names[i] = v,
+                true,
+            );
+        }
+        f.end();
+        f.rebuilding(
+            |a| join(&a.engine.settings().layer_names),
+            |b, a| {
+                let names = a.engine.settings().layer_names.clone();
+                let named: Vec<usize> = (0..32).filter(|&i| !names[i].is_empty()).collect();
+                b.begin_row("ed-matrix-head");
+                b.text("", "ed-matrix-name");
+                for &j in &named {
+                    b.text(&names[j], "ed-matrix-col").set_tooltip(&names[j]);
+                }
+                b.end();
+                for &i in &named {
+                    b.begin_row("ed-matrix-row");
+                    b.text(&names[i], "ed-matrix-name");
+                    for &j in &named {
+                        let t = b.bool(
+                            "",
+                            move |a| (a.engine.settings().collision_matrix[i] >> j) & 1 != 0,
+                            move |a, on| {
+                                let m = &mut a.engine.settings_mut().collision_matrix;
+                                if on {
+                                    m[i] |= 1 << j;
+                                    m[j] |= 1 << i;
+                                } else {
+                                    m[i] &= !(1 << j);
+                                    m[j] &= !(1 << i);
+                                }
+                            },
+                        );
+                        t.add_class("ed-matrix-cell");
+                        t.set_tooltip(&format!("{} / {}", names[i], names[j]));
+                    }
+                    b.end();
+                }
+            },
+            "",
+        );
+        f.end();
+
+        self.script_settings_ui(f, 1); // [SettingsProvider] pages with SettingsScope.Project
+        f.end();
+        f.begin_box("ed-footer");
+        f.btn(
+            "Save",
+            |a| {
+                if a.engine.save_project_settings() {
+                    a.set_status("Project settings saved", 0);
+                }
+            },
+            "",
+        );
+        f.end();
+    }
+
+    // ------------------------------------------------------------------ Lighting
+
+    /// The Lighting window's content: environment and fog of the open scene (stored in the scene file).
+    pub fn build_lighting_ui(&mut self, f: &mut Form<EditorApp>) {
+        let changed = |a: &mut EditorApp| a.mark_changed("Edit Lighting");
+        macro_rules! color {
+            ($label:expr, $field:ident) => {
+                color_in(
+                    f,
+                    $label,
+                    false,
+                    |a| a.scene().settings.$field,
+                    move |a, c| {
+                        a.scene_mut().settings.$field = c;
+                        changed(a);
+                    },
+                )
+            };
+        }
+        macro_rules! float {
+            ($label:expr, $field:ident, $lo:expr, $hi:expr) => {
+                f.number(
+                    $label,
+                    false,
+                    |a| a.scene().settings.$field as f64,
+                    move |a, v| {
+                        a.scene_mut().settings.$field = v.clamp($lo, $hi) as f32;
+                        changed(a);
+                    },
+                )
+            };
+        }
+        macro_rules! range {
+            ($label:expr, $field:ident, $lo:expr, $hi:expr) => {
+                f.range(
+                    $label,
+                    $lo,
+                    $hi,
+                    |a| a.scene().settings.$field,
+                    move |a, v| {
+                        a.scene_mut().settings.$field = v;
+                        changed(a);
+                    },
+                    false,
+                )
+            };
+        }
+        f.begin_scroll("");
+        f.begin_section("Environment", true);
+        color!("Ambient colour", ambient);
+        range!("Ambient intensity", ambient_intensity, 0.0, 3.0);
+        self.asset_field(
+            f,
+            "Sky panorama",
+            |a| a.scene().settings.sky_texture.clone(),
+            move |a, v| {
+                a.scene_mut().settings.sky_texture = v;
+                changed(a);
+            },
+            "Texture",
+        );
+        let gradient = |a: &mut EditorApp| a.scene().settings.sky_texture.is_empty();
+        let e = color!("Sky top", sky_top);
+        f.show_if(e, gradient);
+        let e = color!("Sky horizon", sky_horizon);
+        f.show_if(e, gradient);
+        let e = color!("Ground", sky_ground);
+        f.show_if(e, gradient);
+        let e = range!("Exposure", sky_exposure, 0.0, 4.0);
+        f.show_if(e, move |a| !gradient(a));
+        f.end();
+        f.begin_section("Fog", true);
+        f.choice(
+            "Mode",
+            |_| vec!["Off".into(), "Linear".into(), "Exponential".into()],
+            |a| a.scene().settings.fog_mode,
+            move |a, i| {
+                a.scene_mut().settings.fog_mode = i;
+                changed(a);
+            },
+        );
+        let e = color!("Fog colour", fog_color);
+        f.show_if(e, |a| a.scene().settings.fog_mode != 0);
+        let e = float!("Start", fog_start, 0.0, 10000.0);
+        f.show_if(e, |a| a.scene().settings.fog_mode == 1);
+        let e = float!("End", fog_end, 0.0, 10000.0);
+        f.show_if(e, |a| a.scene().settings.fog_mode == 1);
+        let density = float!("Density", fog_density, 0.0, 1.0);
+        *density.kind().format.borrow_mut() = "%.4f".into();
+        f.show_if(density, |a| a.scene().settings.fog_mode == 2);
+        f.end();
+        f.note("Settings are stored in the scene file.");
+        f.end();
+    }
+
+    // ------------------------------------------------------------------ Navigation
+
+    /// The Navigation window's content: the scene's NavMeshSurfaces (bake / clear) and the project's areas.
+    pub fn build_navigation_ui(&mut self, f: &mut Form<EditorApp>, nav: NavigationUiBinding) {
+        let surfaces = |a: &EditorApp| -> Vec<(ObjectId, ObjectId)> {
+            let scene = a.scene();
+            scene.view::<NavMeshSurface>().iter().filter_map(|&c| scene.component_owner(c).map(|go| (go, c))).collect()
+        };
+        f.begin_toolbar();
+        f.bool_at("", nav.show_nav_mesh).set_text("Show NavMesh");
+        f.bool_at("", nav.show_nav_paths).set_text("Show Agent Paths");
+        f.end();
+        let tabs = f.add(TabView::new());
+        tabs.set_inline_style("flex-grow: 1");
+        f.push(tabs.add_tab("Surfaces").el());
+        f.begin_scroll("");
+        f.rebuilding(
+            move |a| surfaces(a).iter().map(|(go, _)| format!("{go},")).collect(),
+            move |b, a| {
+                let list = surfaces(a);
+                if list.is_empty() {
+                    b.note(
+                        "No NavMeshSurface in the scene. Add one (Add Component > NavMeshSurface) to the floor or to an \
+                         empty object; it bakes everything below it, inside its volume or in the whole scene.",
+                    );
+                    b.begin_row("");
+                    b.btn(
+                        "Create Surface",
+                        |a| {
+                            let go = {
+                                let mut scene = a.scene_mut();
+                                let go = scene.create("NavMesh Surface", None);
+                                scene.add(go, NavMeshSurface { use_geometry: 0, ..Default::default() });
+                                go
+                            };
+                            a.select(go);
+                            a.mark_changed("Create NavMesh Surface");
+                        },
+                        "",
+                    );
+                    b.end();
+                    return;
+                }
+                for (go, comp) in list {
+                    let name = a.scene().get(go).map(|g| g.name.clone()).unwrap_or_default();
+                    b.begin_row("");
+                    b.text(&name, "ed-cell").set_inline_style("width: 180px");
+                    b.dyn_text(
+                        move |a| {
+                            let scene = a.scene();
+                            match scene.get_as::<NavMeshSurface>(comp).and_then(prism_nav::surface_data) {
+                                Some(d) => format!("{} cells", d.spans.len()),
+                                None => "not baked".into(),
+                            }
+                        },
+                        "ed-cell ed-cell--dim ed-cell--grow",
+                    );
+                    b.btn(
+                        "Bake",
+                        move |a| {
+                            if a.scene().get_as::<NavMeshSurface>(comp).is_some() {
+                                a.bake_nav_surface(comp);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    b.btn("Select", move |a| a.select(go), "ed-mini");
+                    b.end();
+                }
+                b.begin_row("");
+                b.btn(
+                    "Bake All",
+                    move |a| {
+                        for (_, c) in surfaces(a) {
+                            a.bake_nav_surface(c);
+                        }
+                    },
+                    "",
+                );
+                b.btn(
+                    "Clear All",
+                    move |a| {
+                        for (_, c) in surfaces(a) {
+                            a.clear_nav_surface(c);
+                        }
+                    },
+                    "",
+                );
+                b.end();
+            },
+            "",
+        );
+        let report = f.dyn_text(move |a| (nav.report)(a), "ed-note");
+        f.show_if(report, move |a| !(nav.report)(a).is_empty());
+        f.end();
+        f.end();
+
+        f.push(tabs.add_tab("Areas").el());
+        f.begin_scroll("");
+        f.note("Cost multiplies the distance walked through an area. 0-2 are built in.");
+        f.rebuilding(
+            |a| a.engine.settings().nav_areas.len().to_string(),
+            |b, a| {
+                let n = a.engine.settings().nav_areas.len();
+                for i in 0..n {
+                    b.begin_row("");
+                    b.text(&i.to_string(), "ed-cell ed-cell--dim").set_inline_style("width: 28px");
+                    let name = b.text_in(
+                        "",
+                        move |a| a.engine.settings().nav_areas.get(i).map(|x| x.name.clone()).unwrap_or_default(),
+                        move |a, v| {
+                            if let Some(x) = a.engine.settings_mut().nav_areas.get_mut(i) {
+                                x.name = v;
+                            }
+                        },
+                        true,
+                    );
+                    name.set_inline_style("width: 180px; flex-grow: 0");
+                    name.set_enabled(i >= 3);
+                    let cost = b.number(
+                        "",
+                        false,
+                        move |a| a.engine.settings().nav_areas.get(i).map_or(0.0, |x| x.cost as f64),
+                        move |a, v| {
+                            if let Some(x) = a.engine.settings_mut().nav_areas.get_mut(i) {
+                                x.cost = v.clamp(0.01, 1000.0) as f32;
+                            }
+                        },
+                    );
+                    cost.set_inline_style("width: 90px; flex-grow: 0");
+                    cost.set_enabled(i as i32 != prism_nav::NAV_AREA_NOT_WALKABLE);
+                    if i >= 3 {
+                        b.btn(
+                            "-",
+                            move |a| {
+                                let areas = &mut a.engine.settings_mut().nav_areas;
+                                if i < areas.len() {
+                                    areas.remove(i);
+                                }
+                            },
+                            "ed-mini",
+                        );
+                    }
+                    b.end();
+                }
+            },
+            "",
+        );
+        f.begin_row("");
+        let add = f.btn(
+            "Add Area",
+            |a| {
+                let areas = &mut a.engine.settings_mut().nav_areas;
+                if (areas.len() as i32) < prism_nav::NAV_MAX_AREAS {
+                    let name = format!("Area {}", areas.len());
+                    areas.push(prism_nav::NavArea::new(&name, 1.0));
+                }
+            },
+            "",
+        );
+        f.enable_if(add, |a| (a.engine.settings().nav_areas.len() as i32) < prism_nav::NAV_MAX_AREAS);
+        f.btn(
+            "Save",
+            |a| {
+                a.engine.save_project_settings();
+            },
+            "",
+        );
+        f.end();
         f.end();
         f.end();
     }
 
-    pub fn build_project_settings_ui(&mut self, f: &mut Form<EditorApp>) {
-        f.begin_box("ed-window");
-        f.header("Project Settings");
-        f.note("This window is not ported to Rust yet.");
+    // ------------------------------------------------------------------ Physics Debugger
+
+    /// The Physics Debugger's content: what is drawn, the colour legend and the counters of the last frame.
+    pub fn build_physics_debugger_ui(&mut self, f: &mut Form<EditorApp>, dbg: PhysicsDebuggerBinding) {
+        f.begin_scroll("");
+        f.bool_at("Show colliders", dbg.colliders);
+        f.bool_at("Show contacts", dbg.contacts);
+        f.bool_at("Selected objects only", dbg.selected_only);
+        f.header("Legend");
+        for (colour, text) in [
+            ("rgb(140, 153, 140)", "Static"),
+            ("rgb(77, 255, 102)", "Dynamic, awake"),
+            ("rgb(89, 140, 255)", "Dynamic, sleeping"),
+            ("rgb(191, 115, 255)", "Kinematic"),
+            ("rgb(255, 217, 64)", "Trigger"),
+            ("rgb(255, 64, 51)", "Contact point / normal"),
+        ] {
+            f.begin_row("");
+            f.add(VisualElement::new()).set_inline_style(&format!(
+                "width: 12px; height: 12px; margin: 0 6px 0 6px; border-radius: 2px; background-color: {colour}"
+            ));
+            f.text(text, "");
+            f.end();
+        }
+        f.space(6.0);
+        f.dyn_text(
+            move |a| {
+                let s = (dbg.stats)(a);
+                format!("Colliders {}   awake {}   sleeping {}   contacts {}", s[0], s[1], s[2], s[3])
+            },
+            "",
+        );
+        let note = f.note("Body states and contacts appear in Play mode.");
+        f.show_if(note, |a| a.editing());
         f.end();
     }
 }

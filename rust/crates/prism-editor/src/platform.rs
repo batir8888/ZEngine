@@ -9,8 +9,19 @@ use std::path::{Path, PathBuf};
 
 use prism_core::log_warn;
 
+thread_local! {
+    static THREAD_USER_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Overrides [`user_data_dir`] for the calling thread (tests run several editors in parallel threads of one process,
+/// each with its own folder). `None` restores the default.
+pub fn set_thread_user_data_dir(dir: Option<PathBuf>) {
+    THREAD_USER_DIR.with_borrow_mut(|d| *d = dir);
+}
+
 /// %APPDATA%\PrismEngine (Windows), $XDG_CONFIG_HOME/PrismEngine or ~/.config/PrismEngine elsewhere. Created on
-/// first use. `PRISM_EDITOR_USER_DIR` overrides it (tests, portable setups).
+/// first use. `PRISM_EDITOR_USER_DIR` overrides it (tests, portable setups), and [`set_thread_user_data_dir`]
+/// overrides both for one thread.
 pub fn user_data_dir() -> PathBuf {
     let dir = user_data_dir_uncreated();
     let _ = std::fs::create_dir_all(&dir);
@@ -18,6 +29,9 @@ pub fn user_data_dir() -> PathBuf {
 }
 
 fn user_data_dir_uncreated() -> PathBuf {
+    if let Some(d) = THREAD_USER_DIR.with_borrow(Clone::clone) {
+        return d;
+    }
     let over = prism_platform::os::get_env("PRISM_EDITOR_USER_DIR");
     if !over.is_empty() {
         return PathBuf::from(over);
