@@ -3,6 +3,7 @@
 //! Port of Renderer, Shader and ShaderGraph. HLSL stays the shader language: built-in shaders, `.shader`
 //! assets and generated shader graph code go through DXC (HLSL -> SPIR-V) and naga into wgpu.
 
+pub mod capture;
 pub mod cb;
 pub mod compute;
 pub mod custom;
@@ -19,6 +20,7 @@ pub mod target;
 mod tilemaps;
 pub mod uniforms;
 
+pub use capture::FrameEvent;
 pub use gpu::Gpu;
 pub use renderer::{DrawMode, Renderer, RendererStats, UiBatch, UiDrawData, UiVertex, ViewParams};
 pub use target::RenderTarget;

@@ -67,7 +67,7 @@ pub fn active_keywords(s: &ShaderAsset, mat: &Material, renderer_keywords: &[Str
 }
 
 /// Property values: defaults < material < global values < renderer block. Returns the constant buffer floats
-/// (ints stored as their bits) and the texture of each texture property ("default:<name>" for defaults).
+/// (ints stored as their bits) and the texture of each texture property (`"default:<name>"` for defaults).
 pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) -> (Vec<f32>, Vec<String>) {
     let mut cb = vec![0.0f32; s.cbuffer_floats()];
     let mut textures = Vec::new();

@@ -16,6 +16,7 @@ use prism_scene::components::{
     Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
 };
 
+use crate::capture::{Capture, FrameEvent, GpuTimers};
 use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteVertex};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage};
@@ -188,6 +189,15 @@ struct Prepared {
     scissor: Option<[u32; 4]>,
 }
 
+/// Timestamp writes of a timed pass (see `Renderer::pass_timing`).
+fn timestamp_writes(t: &Option<(wgpu::QuerySet, u32, u32)>) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    t.as_ref().map(|(q, b, e)| wgpu::RenderPassTimestampWrites {
+        query_set: q,
+        beginning_of_pass_write_index: Some(*b),
+        end_of_pass_write_index: Some(*e),
+    })
+}
+
 fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
     for d in draws {
         pass.set_pipeline(&d.pipeline);
@@ -211,6 +221,8 @@ fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
 /// Renderable object of the view being drawn: gathered once and shared by the shadow passes and the main pass.
 struct DrawRec {
     go: ObjectId,
+    /// The object's name while the frame is captured (frame debugger events), else empty.
+    name: String,
     mesh: Arc<Mesh>,
     gpu: Arc<GpuMesh>,
     /// None: default material.
@@ -370,6 +382,8 @@ pub struct Renderer {
     pub(crate) next_compute_buffer: i32,
     lod: crate::sprites::LodState,
     tilemaps: crate::tilemaps::TilemapCaches,
+    capture: Capture,
+    timers: GpuTimers,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -476,6 +490,8 @@ impl Renderer {
             next_compute_buffer: 1,
             lod: crate::sprites::LodState::default(),
             tilemaps: Default::default(),
+            capture: Capture::default(),
+            timers: GpuTimers::new(device, &gpu.queue),
             gpu,
         })
     }
@@ -732,15 +748,48 @@ impl Renderer {
     }
 
     /// Uploads the frame's constants and streams and submits `enc`.
-    fn submit(&mut self, enc: wgpu::CommandEncoder) {
+    fn submit(&mut self, mut enc: wgpu::CommandEncoder) {
         self.uniforms.flush(&self.gpu.queue);
         self.streams.flush(&self.gpu.queue);
+        self.timers.resolve(&mut enc);
         self.gpu.queue.submit([enc.finish()]);
+        self.timers.submitted();
         self.uniforms.reset();
         self.streams.reset();
     }
 
     // ------------------------------------------------------------------ debug drawing
+
+    // ------------------------------------------------------------------ frame debugger and GPU timers
+
+    /// Frame debugger: while on, the next `render_scene` (+ `draw_ui`) of a view is recorded; drawing stops after
+    /// event `limit` when it is >= 0.
+    pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
+        self.capture.on = on;
+        self.capture.limit = limit;
+    }
+
+    /// The events of the last captured view.
+    pub fn frame_events(&self) -> &[FrameEvent] {
+        &self.capture.events
+    }
+
+    /// Whether render passes are GPU-timed (the adapter supports timestamp queries).
+    pub fn gpu_timing_available(&self) -> bool {
+        self.timers.available()
+    }
+
+    /// Collects finished GPU pass timings into the profiler (`"GPU.<pass>"`); `wait` blocks until the GPU is done.
+    /// Returns the timings collected last (milliseconds per track).
+    pub fn collect_gpu_timings(&mut self, wait: bool) -> Vec<(&'static str, f64)> {
+        self.timers.harvest(&self.gpu.device, wait);
+        self.timers.last.clone()
+    }
+
+    /// Timestamp writes of a render pass on profiler track `track`.
+    fn pass_timing(&mut self, track: &'static str) -> Option<(wgpu::QuerySet, u32, u32)> {
+        self.timers.pass(track)
+    }
 
     /// A world-space line drawn by the next [`Renderer::render_scene`] (then cleared).
     pub fn draw_line(&mut self, a: Vec3, b: Vec3, c: Color, depth_test: bool) {
@@ -882,6 +931,11 @@ impl Renderer {
                 let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
                 self.frame_draws.push(DrawRec {
                     go,
+                    name: if self.capture.capturing {
+                        scene.get(go).map_or_else(String::new, |g| g.name.clone())
+                    } else {
+                        String::new()
+                    },
                     mesh,
                     gpu,
                     mat,
@@ -913,6 +967,11 @@ impl Renderer {
             let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2); // alpha-blended objects cast no shadows
             self.frame_draws.push(DrawRec {
                 go,
+                name: if self.capture.capturing {
+                    scene.get(go).map_or_else(String::new, |g| g.name.clone())
+                } else {
+                    String::new()
+                },
                 mesh,
                 gpu,
                 mat,
@@ -938,6 +997,7 @@ impl Renderer {
         target: &View,
         cull: Option<(Vec3, f32)>,
         casters: Option<&[usize]>,
+        track: &'static str,
     ) {
         let mut frame = FrameCb::zeroed();
         frame.view_proj = cb::mat(view_proj);
@@ -966,6 +1026,32 @@ impl Renderer {
         };
         let (skinned, mut batch): (Vec<usize>, Vec<usize>) =
             all.into_iter().partition(|&i| self.frame_draws[i].skin.is_some());
+        // The frame debugger records every caster on its own (no instanced runs), skipping those past its limit.
+        let capturing = self.capture.capturing;
+        let shadow_event = |r: &DrawRec| {
+            FrameEvent::new(
+                "Shadows",
+                &r.name,
+                &r.mesh.name,
+                "",
+                "Shadow (depth only)",
+                "Opaque",
+                "Less, write",
+                "Solid, depth bias",
+                (r.mesh.indices.len() / 3) as i32,
+                r.mesh.vertices.len() as i32,
+            )
+        };
+        if capturing {
+            let mut keep = Vec::new();
+            for i in batch {
+                let ev = shadow_event(&self.frame_draws[i]);
+                if self.capture.record(|| ev) {
+                    keep.push(i);
+                }
+            }
+            batch = keep;
+        }
         batch.sort_by_key(|&i| self.frame_draws[i].gpu.id);
         let mut draws = Vec::new();
         if !batch.is_empty() {
@@ -981,7 +1067,11 @@ impl Renderer {
             let mut i = 0;
             while i < batch.len() {
                 let g = self.frame_draws[batch[i]].gpu.clone();
-                let n = batch[i..].iter().take_while(|&&j| self.frame_draws[j].gpu.id == g.id).count();
+                let n = if capturing {
+                    1
+                } else {
+                    batch[i..].iter().take_while(|&&j| self.frame_draws[j].gpu.id == g.id).count()
+                };
                 draws.push(Prepared {
                     pipeline: pipeline.clone(),
                     bind_group: bg.clone(),
@@ -998,6 +1088,10 @@ impl Renderer {
         }
         // Skinned casters: one draw each with their bone palette (vertices are already in world space).
         for i in skinned {
+            let ev = shadow_event(&self.frame_draws[i]);
+            if !self.capture.record(|| ev) {
+                continue;
+            }
             let (gpu, skin) = (self.frame_draws[i].gpu.clone(), self.frame_draws[i].skin.clone().expect("skinned"));
             let mut o = ObjectCb::zeroed();
             o.world = cb::mat(&Mat4::IDENTITY);
@@ -1022,6 +1116,7 @@ impl Renderer {
                 scissor: None,
             });
         }
+        let timing = self.pass_timing(track);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
             color_attachments: &[],
@@ -1030,6 +1125,7 @@ impl Renderer {
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
+            timestamp_writes: timestamp_writes(&timing),
             ..Default::default()
         });
         replay(&mut pass, &draws);
@@ -1074,7 +1170,7 @@ impl Renderer {
             let r = scene_radius;
             let view = Mat4::look_at_lh(center - light_dir * (r * 2.0), center, up);
             let vpm = view * Mat4::ortho_lh(r * 2.0, r * 2.0, 0.1, r * 4.0);
-            self.render_shadow_depth(enc, &vpm, &layers[0], None, None);
+            self.render_shadow_depth(enc, &vpm, &layers[0], None, None, "GPU.Shadows");
             f.cascade_vp[0] = cb::mat(&vpm);
             f.cascade_splits[0] = 3.0e38;
             f.cascade_texel[0] = 0.02; // normal offset 0.03, as before
@@ -1112,7 +1208,7 @@ impl Renderer {
             let back = r + scene_radius * 2.0 + (center - scene_bounds.center()).length();
             let view = Mat4::look_at_lh(center - light_dir * back, center, up);
             let vpm = view * Mat4::ortho_lh(r * 2.0, r * 2.0, 0.1, back + r);
-            self.render_shadow_depth(enc, &vpm, &layers[c], None, None);
+            self.render_shadow_depth(enc, &vpm, &layers[c], None, None, "GPU.Shadows");
             f.cascade_vp[c] = cb::mat(&vpm);
             f.cascade_splits[c] = slice_far;
             f.cascade_texel[c] = texel;
@@ -1182,6 +1278,11 @@ impl Renderer {
         self.textures.prune();
         self.tilemaps.begin_frame();
         self.stats = RendererStats::default();
+        self.timers.harvest(&self.gpu.device, false);
+        self.capture.capturing = self.capture.on;
+        if self.capture.capturing {
+            self.capture.recording.clear();
+        }
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
 
         let mut lights = self.gather_lights(scene, vp);
@@ -1273,6 +1374,7 @@ impl Renderer {
                                 &layers[s + face],
                                 Some((l.pos, l.range)),
                                 Some(&casters),
+                                "GPU.Local shadows",
                             );
                         }
                     } else {
@@ -1282,7 +1384,14 @@ impl Renderer {
                         let proj = Mat4::perspective_fov_lh(2.0 * tan_half.atan(), 1.0, 0.05, l.range);
                         l.texel_per_dist = 2.0 * tan_half / LOCAL_SHADOW_SIZE as f32;
                         local_vp[s] = Mat4::look_at_lh(l.pos, l.pos + dir, up) * proj;
-                        self.render_shadow_depth(&mut enc, &local_vp[s], &layers[s], Some((l.pos, l.range)), None);
+                        self.render_shadow_depth(
+                            &mut enc,
+                            &local_vp[s],
+                            &layers[s],
+                            Some((l.pos, l.range)),
+                            None,
+                            "GPU.Local shadows",
+                        );
                     }
                 }
             }
@@ -1362,7 +1471,9 @@ impl Renderer {
         };
 
         let mut main: Vec<Prepared> = Vec::new();
-        let post_on = vp.post.enabled;
+        // A frame debugger stop before the post-processing event renders straight into the target.
+        let stop_before_post = self.capture.stop_before_post();
+        let post_on = vp.post.enabled && !stop_before_post;
         let main_format = if post_on { HDR_FORMAT } else { COLOR_SRGB };
         let main_view = if post_on {
             ensure_post(&self.gpu.device, &mut self.post.hdr, rt.width, rt.height)
@@ -1371,7 +1482,13 @@ impl Renderer {
         };
 
         // ---- sky
-        if vp.use_skybox {
+        let panorama = sky_view.is_some();
+        if vp.use_skybox
+            && self.capture.record(|| {
+                let shader = if panorama { "Sky (panorama)" } else { "Sky (gradient)" };
+                FrameEvent::new("Sky", "Skybox", "fullscreen triangle", "", shader, "Opaque", "Off", "No cull", 1, 3)
+            })
+        {
             let program = self.programs.sky.clone();
             let mut key = PipelineKey::new(&program, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
             key.depth_mode = DepthMode::Off;
@@ -1500,6 +1617,49 @@ impl Renderer {
                            overlay: bool,
                            out: &mut Vec<Prepared>| {
             let it = &items[at];
+            if this.capture.capturing {
+                // Frame debugger only: the event strings are not built for normal frames.
+                let r = &this.frame_draws[it.rec];
+                let mat = &it.mat;
+                let pass = if overlay {
+                    "Wireframe overlay"
+                } else if transparent_pass {
+                    "Transparent"
+                } else {
+                    "Opaque"
+                };
+                const BLENDS: [&str; 3] = ["Opaque", "Cutout (alpha test)", "Alpha blend"];
+                let blend = if overdraw { "Additive" } else { BLENDS[mat.blend_mode.clamp(0, 2) as usize] };
+                let depth = if mat.blend_mode == 2 || overdraw { "Test, no write" } else { "Less, write" };
+                let mut raster = if overdraw || overlay {
+                    "Forced (debug mode)".to_owned()
+                } else if draw_mode == DrawMode::Wireframe {
+                    "Wireframe".to_owned()
+                } else if mat.double_sided {
+                    "No cull".to_owned()
+                } else {
+                    "Back-face cull".to_owned()
+                };
+                if this.lod.fade.get(&r.go).is_some_and(|f| f.0 < 0.999) {
+                    raster += ", LOD dither";
+                }
+                let shader = format!("{}{}", mat.shader, if r.skin.is_some() { " (skinned)" } else { "" });
+                let ev = FrameEvent {
+                    pass: pass.into(),
+                    name: r.name.clone(),
+                    mesh: r.mesh.name.clone(),
+                    material: mat.name.clone(),
+                    shader,
+                    blend: blend.into(),
+                    depth: depth.into(),
+                    raster,
+                    triangles: (r.mesh.indices.len() / 3) as i32,
+                    vertices: r.mesh.vertices.len() as i32,
+                };
+                if !this.capture.record(|| ev) {
+                    return;
+                }
+            }
             if let Some(shader) = &it.shader
                 && n == 1
                 && this.frame_draws[it.rec].skin.is_none()
@@ -1611,7 +1771,8 @@ impl Renderer {
             // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow receiving.
             let same = |this: &Self, a: &Item, b: &Item| {
                 let (ra, rb) = (&this.frame_draws[a.rec], &this.frame_draws[b.rec]);
-                a.shader.is_none()
+                !this.capture.capturing
+                    && a.shader.is_none()
                     && b.shader.is_none()
                     && ra.skin.is_none()
                     && rb.skin.is_none()
@@ -1736,6 +1897,15 @@ impl Renderer {
                 let pipeline = self.pipeline(&program, &key);
                 let mut first = 0;
                 for (tex, point, count) in batches {
+                    let name = tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
+                    if !self.capture.record(|| {
+                        let (t, v) = (count as i32 / 3, count as i32);
+                        let (sh, bl, de) = ("Particle/Sprite", "Alpha blend", "Test, no write");
+                        FrameEvent::new("Sprites", &name, "sprite quads", "", sh, bl, de, "No cull", t, v)
+                    }) {
+                        first += count;
+                        continue;
+                    }
                     let view = tex
                         .as_ref()
                         .and_then(|t| self.gpu_texture(t))
@@ -1806,6 +1976,28 @@ impl Renderer {
                 }
                 let (blend, tex_ref) =
                     (sys.blend, if sys.texture.is_empty() { "builtin:Soft".to_owned() } else { sys.texture.clone() });
+                let texture_name =
+                    if sys.texture.is_empty() { "Soft (builtin)".to_owned() } else { sys.texture.clone() };
+                let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
+                let n = verts.len() as i32;
+                if !self.capture.record(|| {
+                    let b = if blend == 1 { "Additive" } else { "Alpha blend" };
+                    let de = "Test, no write";
+                    FrameEvent::new(
+                        "Particles",
+                        &name,
+                        "billboards",
+                        &texture_name,
+                        "Particle",
+                        b,
+                        de,
+                        "No cull",
+                        n / 3,
+                        n,
+                    )
+                }) {
+                    continue;
+                }
                 let view = db
                     .load_texture(&tex_ref)
                     .and_then(|t| self.gpu_texture(&t))
@@ -1836,7 +2028,24 @@ impl Renderer {
 
         // ---- debug lines
         let total = self.lines_depth.len() + self.lines_overlay.len();
-        if total > 0 && vp.draw_debug_lines {
+        if total > 0
+            && vp.draw_debug_lines
+            && self.capture.record(|| {
+                let (bl, de) = ("Alpha blend", "Test / off");
+                FrameEvent::new(
+                    "Lines",
+                    "Gizmos and debug lines",
+                    "line list",
+                    "",
+                    "Line",
+                    bl,
+                    de,
+                    "No cull",
+                    0,
+                    total as i32,
+                )
+            })
+        {
             let mut all = std::mem::take(&mut self.lines_depth);
             let depth_count = all.len() as u32;
             all.append(&mut self.lines_overlay);
@@ -1876,6 +2085,7 @@ impl Renderer {
             // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
             let lin = |c: f32| c.max(0.0).powf(2.2) as f64;
             let cc = vp.clear_color;
+            let timing = self.pass_timing("GPU.Main");
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1892,14 +2102,49 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
+                timestamp_writes: timestamp_writes(&timing),
                 ..Default::default()
             });
             replay(&mut pass, &main);
         }
-        if post_on {
-            let _p = prism_platform::profile!("Render.Post");
-            self.run_post_process(&mut enc, vp, rt, &main_view);
+        if vp.post.enabled {
+            let mut effects = "tonemap".to_owned();
+            for (on, name) in [
+                (vp.post.bloom, ", bloom"),
+                (vp.post.ssao, ", AO"),
+                (vp.post.dof, ", depth of field"),
+                (vp.post.motion_blur, ", motion blur"),
+            ] {
+                if on {
+                    effects += name;
+                }
+            }
+            let index = self.capture.next_index();
+            let keep = self.capture.record(|| {
+                FrameEvent::new(
+                    "PostProcess",
+                    &effects,
+                    "fullscreen passes",
+                    "",
+                    "Post (HDR)",
+                    "Opaque",
+                    "Off",
+                    "No cull",
+                    0,
+                    3,
+                )
+            });
+            if self.capture.capturing {
+                self.capture.last_post_event = index;
+            }
+            if post_on && keep {
+                let _p = prism_platform::profile!("Render.Post");
+                self.run_post_process(&mut enc, vp, rt, &main_view);
+            }
+        } else if self.capture.capturing {
+            self.capture.last_post_event = -1;
         }
+        self.capture.publish();
         self.submit(enc);
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
@@ -2208,6 +2453,7 @@ impl Renderer {
             instances: 0..1,
             scissor: None,
         };
+        let timing = self.pass_timing("GPU.PostProcess");
         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(&program.name),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2216,6 +2462,7 @@ impl Renderer {
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
             })],
+            timestamp_writes: timestamp_writes(&timing),
             ..Default::default()
         });
         replay(&mut p, std::slice::from_ref(&draw));
@@ -2303,12 +2550,16 @@ impl Renderer {
     pub fn draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) {
         let target = rt.srgb_view.clone();
         self.draw_ui_into(data, &target, COLOR_SRGB, rt.width, rt.height, true);
+        self.capture.publish();
     }
 
     /// Draws UI geometry with gamma-space colours into the back buffer (the editor's interface).
     pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
         let (target, w, h) = (self.backbuffer.unorm_view.clone(), self.backbuffer.width, self.backbuffer.height);
+        // The editor's interface is not part of a captured frame.
+        let capturing = std::mem::replace(&mut self.capture.capturing, false);
         self.draw_ui_into(data, &target, COLOR_FORMAT, w, h, true);
+        self.capture.capturing = capturing;
     }
 
     fn draw_ui_into(
@@ -2341,6 +2592,15 @@ impl Renderer {
                 (None, Some(t)) => self.gpu_texture(t).map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone()),
                 _ => self.fallbacks.white.clone(),
             };
+            if count_stats
+                && !self.capture.record(|| {
+                    let name = b.texture.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
+                    let (t, v) = (b.count as i32 / 3, b.count as i32);
+                    FrameEvent::new("UI", &name, "UI quads", "", "UI", "Alpha blend", "Off", "No cull", t, v)
+                })
+            {
+                continue;
+            }
             let scissor = match b.clip {
                 Some(c) => {
                     let x0 = ((c[0] * sx).floor().max(0.0) as u32).min(width);
@@ -2372,6 +2632,7 @@ impl Renderer {
             }
         }
         {
+            let timing = self.pass_timing("GPU.UI");
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2380,6 +2641,7 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
+                timestamp_writes: timestamp_writes(&timing),
                 ..Default::default()
             });
             replay(&mut pass, &draws);

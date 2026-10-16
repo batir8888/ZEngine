@@ -11,12 +11,12 @@
 //! lines) go to the renderer's line list before the Scene view is rendered ([`EditorApp::build_scene_overlays`]).
 //!
 //! Without a renderer (headless tests) the views still run their input, camera, picking and handles; nothing is
-//! rendered. The renderer's frame capture (Frame Debugger) is not ported (see `frame_debugger`).
+//! rendered. The Frame Debugger captures the Game view's render.
 
 use std::collections::{HashMap, HashSet};
 
 use prism_assets::{AssetType, RaycastHit};
-use prism_core::{Json, ObjectId, log_warn};
+use prism_core::{Json, ObjectId};
 use prism_engine::PlayState;
 use prism_math::{Aabb, Color, DEG2RAD, Mat4, PI, Quat, RAD2DEG, Ray, Vec2, Vec3, ray_line_closest_param, ray_plane};
 use prism_physics::{DebugBody, DebugContact};
@@ -2686,14 +2686,13 @@ impl EditorApp {
                     }
                 }
             }
-            if self.frame_debugger.enabled {
-                // The renderer's frame capture is not ported: the whole frame is drawn.
-                log_once_frame_debugger();
-            }
+            // The Frame Debugger records the Game view.
+            r.set_frame_capture(self.frame_debugger.enabled, self.frame_debugger.selected);
             r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
             let mut ui = UiDrawData::default();
             e.build_ui(rt.width as i32, rt.height as i32, &mut ui);
             r.draw_ui(&ui, &rt);
+            r.set_frame_capture(false, -1);
             r.restore_lines();
             self.scene_view.game_rt = Some(rt);
         }
@@ -2812,14 +2811,5 @@ fn draw_mode_of(m: i32) -> DrawMode {
         7 => DrawMode::Overdraw,
         8 => DrawMode::Mipmaps,
         _ => DrawMode::Shaded,
-    }
-}
-
-fn log_once_frame_debugger() {
-    thread_local! {
-        static LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if !LOGGED.with(|l| l.replace(true)) {
-        log_warn!("Frame Debugger: the renderer's event capture is not ported; the whole frame is drawn");
     }
 }

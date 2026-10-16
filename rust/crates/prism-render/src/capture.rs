@@ -1,0 +1,249 @@
+//! Frame debugger capture (FR-GFX-13) and per-pass GPU timers.
+//!
+//! While capture is on, every draw (or pass) of the next views is recorded as a [`FrameEvent`]; with a limit, the
+//! draws after event `limit` are not queued, so the target shows the frame as it was at that event. GPU timers time
+//! render passes with timestamp queries (when the adapter has them) and add the results to the profiler as
+//! `"GPU.<pass>"` a few frames later, never waiting for the GPU.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// One recorded draw (or pass) of a captured frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrameEvent {
+    pub pass: String,
+    pub name: String,
+    pub mesh: String,
+    pub material: String,
+    pub shader: String,
+    pub blend: String,
+    pub depth: String,
+    pub raster: String,
+    pub triangles: i32,
+    pub vertices: i32,
+}
+
+impl FrameEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pass: &str,
+        name: &str,
+        mesh: &str,
+        material: &str,
+        shader: &str,
+        blend: &str,
+        depth: &str,
+        raster: &str,
+        triangles: i32,
+        vertices: i32,
+    ) -> Self {
+        Self {
+            pass: pass.into(),
+            name: name.into(),
+            mesh: mesh.into(),
+            material: material.into(),
+            shader: shader.into(),
+            blend: blend.into(),
+            depth: depth.into(),
+            raster: raster.into(),
+            triangles,
+            vertices,
+        }
+    }
+}
+
+/// Capture state of the renderer.
+pub(crate) struct Capture {
+    /// Requested by the frame debugger.
+    pub on: bool,
+    /// Draws stop after this event (< 0: the whole frame).
+    pub limit: i32,
+    /// The view being rendered is recorded (`on` at the start of the last `render_scene`).
+    pub capturing: bool,
+    pub recording: Vec<FrameEvent>,
+    /// The last complete recording.
+    pub events: Vec<FrameEvent>,
+    /// Index of the post-processing event of the previous capture (-1: none): stopping before it renders the frame
+    /// straight into the target.
+    pub last_post_event: i32,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Self { on: false, limit: -1, capturing: false, recording: Vec::new(), events: Vec::new(), last_post_event: -1 }
+    }
+}
+
+impl Capture {
+    /// Records an event while capturing (the event is built only then). False when the draw is past the limit.
+    pub fn record(&mut self, ev: impl FnOnce() -> FrameEvent) -> bool {
+        if !self.capturing {
+            return true;
+        }
+        let index = self.recording.len() as i32;
+        self.recording.push(ev());
+        self.limit < 0 || index <= self.limit
+    }
+
+    /// The next event's index while capturing.
+    pub fn next_index(&self) -> i32 {
+        if self.capturing { self.recording.len() as i32 } else { -1 }
+    }
+
+    /// Publishes the recording (end of a view or of its UI).
+    pub fn publish(&mut self) {
+        if self.capturing {
+            self.events = self.recording.clone();
+        }
+    }
+
+    pub fn stop_before_post(&self) -> bool {
+        self.capturing && self.limit >= 0 && self.last_post_event >= 0 && self.limit < self.last_post_event
+    }
+}
+
+const SLOTS: usize = 4;
+/// Queries per submission (two per timed pass).
+const QUERIES: u32 = 128;
+
+const FREE: u8 = 0;
+const MAPPING: u8 = 1;
+const MAPPED: u8 = 2;
+const FAILED: u8 = 3;
+
+/// The queries of one submission and where their results go.
+struct Slot {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    /// (track, begin query) of the passes timed in this slot.
+    spans: Vec<(&'static str, u32)>,
+    state: Arc<AtomicU8>,
+}
+
+/// Timestamp queries around render passes, read back without waiting.
+pub(crate) struct GpuTimers {
+    slots: Vec<Slot>,
+    /// The slot taking this submission's passes (None: timing unavailable or every slot still in flight).
+    current: Option<usize>,
+    period_ns: f32,
+    /// Results harvested last, per track (milliseconds).
+    pub last: Vec<(&'static str, f64)>,
+}
+
+impl GpuTimers {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimers {
+        let mut t =
+            GpuTimers { slots: Vec::new(), current: None, period_ns: queue.get_timestamp_period(), last: Vec::new() };
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return t;
+        }
+        let bytes = QUERIES as u64 * 8;
+        for _ in 0..SLOTS {
+            t.slots.push(Slot {
+                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("gpu timers"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: QUERIES,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gpu timers resolve"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                readback: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gpu timers readback"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                spans: Vec::new(),
+                state: Arc::new(AtomicU8::new(FREE)),
+            });
+        }
+        t
+    }
+
+    pub fn available(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    /// Timestamp writes for a pass on `track` ("GPU.<pass>"), or None when this pass is not timed.
+    pub fn pass(&mut self, track: &'static str) -> Option<(wgpu::QuerySet, u32, u32)> {
+        if self.current.is_none() {
+            self.current =
+                self.slots.iter().position(|s| s.state.load(Ordering::Acquire) == FREE && s.spans.is_empty());
+        }
+        let slot = &mut self.slots[self.current?];
+        let begin = slot.spans.len() as u32 * 2;
+        if begin + 2 > QUERIES {
+            return None;
+        }
+        slot.spans.push((track, begin));
+        Some((slot.queries.clone(), begin, begin + 1))
+    }
+
+    /// Resolves this submission's queries into the slot's readback buffer (call before finishing `enc`).
+    pub fn resolve(&mut self, enc: &mut wgpu::CommandEncoder) {
+        let Some(i) = self.current else { return };
+        let slot = &self.slots[i];
+        let n = slot.spans.len() as u32 * 2;
+        enc.resolve_query_set(&slot.queries, 0..n, &slot.resolve, 0);
+        enc.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, n as u64 * 8);
+    }
+
+    /// After the submission: starts reading the slot's results back.
+    pub fn submitted(&mut self) {
+        let Some(i) = self.current.take() else { return };
+        let slot = &self.slots[i];
+        let n = slot.spans.len() as u64 * 16;
+        let state = slot.state.clone();
+        state.store(MAPPING, Ordering::Release);
+        slot.readback.slice(0..n).map_async(wgpu::MapMode::Read, move |r| {
+            state.store(if r.is_ok() { MAPPED } else { FAILED }, Ordering::Release);
+        });
+    }
+
+    /// Adds the results that arrived to the profiler (`wait`: block until every slot in flight is done).
+    pub fn harvest(&mut self, device: &wgpu::Device, wait: bool) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let poll = if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll };
+        let _ = device.poll(poll);
+        let mut out: Vec<(&'static str, f64)> = Vec::new();
+        for slot in &mut self.slots {
+            match slot.state.load(Ordering::Acquire) {
+                MAPPED => {
+                    let n = slot.spans.len() as u64 * 16;
+                    if let Ok(data) = slot.readback.slice(0..n).get_mapped_range() {
+                        let ticks: &[u64] = bytemuck::cast_slice(&data);
+                        for &(track, begin) in &slot.spans {
+                            let (t0, t1) = (ticks[begin as usize], ticks[begin as usize + 1]);
+                            if t1 >= t0 {
+                                let ms = (t1 - t0) as f64 * self.period_ns as f64 / 1.0e6;
+                                match out.iter_mut().find(|(t, _)| *t == track) {
+                                    Some((_, v)) => *v += ms,
+                                    None => out.push((track, ms)),
+                                }
+                            }
+                        }
+                    }
+                    slot.readback.unmap();
+                }
+                FAILED => {}
+                _ => continue,
+            }
+            slot.spans.clear();
+            slot.state.store(FREE, Ordering::Release);
+        }
+        if !out.is_empty() {
+            let mut p = prism_platform::profiler::Profiler::get();
+            for &(track, ms) in &out {
+                p.add(track, ms);
+            }
+            self.last = out;
+        }
+    }
+}
