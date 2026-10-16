@@ -1,0 +1,83 @@
+{
+ "split": "h",
+ "ratio": 0.6014606356620789,
+ "a": {
+  "split": "v",
+  "ratio": 0.699999988079071,
+  "a": {
+   "tabs": [
+    "Scene",
+    "Game"
+   ],
+   "active": "Scene"
+  },
+  "b": {
+   "split": "h",
+   "ratio": 0.5905923247337341,
+   "a": {
+    "tabs": [
+     "Project"
+    ],
+    "active": "Project"
+   },
+   "b": {
+    "tabs": [
+     "Console",
+     "Animator"
+    ],
+    "active": "Console"
+   }
+  }
+ },
+ "b": {
+  "split": "h",
+  "ratio": 0.4849279224872589,
+  "a": {
+   "tabs": [
+    "Inspector"
+   ],
+   "active": "Inspector"
+  },
+  "b": {
+   "split": "v",
+   "ratio": 0.3499999940395355,
+   "a": {
+    "tabs": [
+     "###ShaderGraph"
+    ],
+    "active": "###ShaderGraph"
+   },
+   "b": {
+    "tabs": [
+     "Hierarchy",
+     "Project Settings",
+     "Preferences",
+     "Build Settings",
+     "Lighting",
+     "Export Package"
+    ],
+    "active": "Hierarchy"
+   }
+  }
+ },
+ "floating": {
+  "Animation": [
+   300.0,
+   133.0,
+   1152.0,
+   526.0
+  ],
+  "Generated Shader Code": [
+   636.0,
+   188.0,
+   648.0,
+   588.0
+  ],
+  "Tile Palette": [
+   399.0,
+   324.0,
+   428.0,
+   486.0
+  ]
+ }
+}

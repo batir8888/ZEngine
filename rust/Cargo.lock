@@ -2133,6 +2133,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-editor"
+version = "0.1.0"
+dependencies = [
+ "prism-anim",
+ "prism-assets",
+ "prism-audio",
+ "prism-core",
+ "prism-engine",
+ "prism-math",
+ "prism-nav",
+ "prism-physics",
+ "prism-platform",
+ "prism-project",
+ "prism-render",
+ "prism-scene",
+ "prism-script",
+ "prism-tilemap",
+ "prism-ui",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "prism-engine"
 version = "0.1.0"
 dependencies = [
@@ -2203,6 +2226,21 @@ dependencies = [
  "ureq",
  "windows-sys 0.61.2",
  "winit",
+]
+
+[[package]]
+name = "prism-player"
+version = "0.1.0"
+dependencies = [
+ "prism-assets",
+ "prism-core",
+ "prism-engine",
+ "prism-math",
+ "prism-platform",
+ "prism-render",
+ "prism-scene",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
