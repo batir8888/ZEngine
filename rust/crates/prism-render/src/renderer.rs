@@ -630,6 +630,9 @@ impl Renderer {
         let mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
         if cfg.present_mode != mode {
             cfg.present_mode = mode;
+            // Frames still in flight keep the old swapchain's pacing: without the wait, a switch from VSync to
+            // Immediate stays locked to the monitor's refresh rate.
+            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             surface.configure(&self.gpu.device, cfg);
         }
         let frame = match surface.get_current_texture() {
