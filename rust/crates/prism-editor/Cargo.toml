@@ -1,0 +1,28 @@
+[package]
+name = "prism-editor"
+description = "Prism Engine editor: the window layer, UI Toolkit panels, scene view, inspectors and tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+prism-core.workspace = true
+prism-math.workspace = true
+prism-platform.workspace = true
+prism-scene.workspace = true
+prism-project.workspace = true
+prism-assets.workspace = true
+prism-render.workspace = true
+prism-physics.workspace = true
+prism-anim.workspace = true
+prism-audio.workspace = true
+prism-nav.workspace = true
+prism-tilemap.workspace = true
+prism-ui.workspace = true
+prism-script.workspace = true
+prism-engine.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

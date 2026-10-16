@@ -46,7 +46,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
 | `prism-player` | player/ | done |
-| `prism-editor` | editor/ | |
+| `prism-editor` | editor/ | foundation done (app, window layer, UITK host, ImTk, forms, docking, shell, menus); panels in progress |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
 the player and the editor. Prefab, Primitives and Picking live in the assets crate (they need the
