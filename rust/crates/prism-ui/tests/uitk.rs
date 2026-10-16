@@ -21,7 +21,7 @@ struct Checks {
 impl Checks {
     fn new() -> Self {
         // The font the C++ build copies to bin/fonts/DefaultFont.ttf.
-        let font = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/assets/fonts/Roboto-Medium.ttf");
+        let font = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf");
         FontLibrary::get().set_default_font(font);
         Self { failures: Vec::new() }
     }

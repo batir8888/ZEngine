@@ -168,7 +168,7 @@ Project → Create → Scripting: MonoBehaviour, пустой класс, инт
 ## Тесты
 
 Тесты пишутся с атрибутами из `PrismEngine.Testing` и запускаются из окна *Window → Test Runner* или командой
-`prism_editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст]
+`prism-editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст]
 [--test-results файл.xml]` (код выхода 0 — всё прошло, 2 — есть падения, 3 — запуск невозможен; отчёт в формате NUnit 3).
 
 * **Edit Mode** — тесты из editor‑only сборок (`"includePlatforms": ["Editor"]`), выполняются без входа в Play.
@@ -441,7 +441,7 @@ static class Tools
     [MenuItem("CONTEXT/Light/Make Warm")]                       // меню «...» компонента
     static void Warm(MenuCommand cmd) => Debug.Log(cmd.context);
 
-    public static void Ci() { /* ... */ EditorApplication.Exit(0); }   // prism_editor --project P --execute-method Tools.Ci
+    public static void Ci() { /* ... */ EditorApplication.Exit(0); }   // prism-editor --project P --execute-method Tools.Ci
 }
 ```
 

@@ -1,6 +1,5 @@
 /build/
 /dist/
-/extern/
 **/bin/
 **/obj/
 .vs/

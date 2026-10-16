@@ -2003,7 +2003,7 @@ members:
 @@ PrismEngine.Testing.TestAttribute
 # sealed class TestAttribute : Attribute
 summary: Помечает открытый метод как тест. Метод может быть синхронным, возвращать `Task` (асинхронный тест) или `IEnumerator` (на несколько кадров).
-remarks: Тесты пишутся в сборках скриптов проекта и запускаются из окна Window → Test Runner или командой `prism_editor --run-tests`. Тесты из сборок, помеченных `"includePlatforms": ["Editor"]`, выполняются в Edit Mode, остальные — в Play Mode в пустой сцене. Для каждого запуска создаётся один экземпляр класса; методы `[SetUp]`/`[TearDown]` вызываются вокруг каждого теста, `[OneTimeSetUp]`/`[OneTimeTearDown]` — вокруг всего класса. Ошибки в логе во время теста проваливают его (см. `LogAssert`); по умолчанию тест ограничен 30 секундами реального времени (`[Timeout]`).
+remarks: Тесты пишутся в сборках скриптов проекта и запускаются из окна Window → Test Runner или командой `prism-editor --run-tests`. Тесты из сборок, помеченных `"includePlatforms": ["Editor"]`, выполняются в Edit Mode, остальные — в Play Mode в пустой сцене. Для каждого запуска создаётся один экземпляр класса; методы `[SetUp]`/`[TearDown]` вызываются вокруг каждого теста, `[OneTimeSetUp]`/`[OneTimeTearDown]` — вокруг всего класса. Ошибки в логе во время теста проваливают его (см. `LogAssert`); по умолчанию тест ограничен 30 секундами реального времени (`[Timeout]`).
 example: Простой набор тестов
 ```csharp
 using System.Threading.Tasks;

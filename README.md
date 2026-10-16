@@ -4,10 +4,14 @@
 
 | Слой | Технология |
 |---|---|
-| Ядро движка, рендеринг, физика, аудио, редактор | **C++20**, Direct3D 11 (Windows) / Vulkan (Linux), собственный UI Toolkit (редактор) |
+| Ядро движка, рендеринг, физика, аудио, редактор | **Rust** (cargo-воркспейс `rust/`), wgpu (Direct3D 12 / Vulkan / Metal), собственный UI Toolkit (редактор) |
+| Шейдеры | HLSL → DXC (SPIR-V) → naga |
 | Скриптинг | **C# 14 на .NET 10 / CoreCLR** (Mono не используется), компиляция Roslyn прямо в редакторе |
-| Физика | Box3D (Erin Catto) |
-| Звук | miniaudio |
+| Физика | Rapier (3D и 2D) |
+| Звук | cpal + symphonia |
+
+> Движок переписан с C++ на Rust (см. [docs/rust-port.md](docs/rust-port.md)); форматы проектов не изменились.
+> Последняя версия на C++ — в ветке `cpp-deprecated`.
 
 > Облачные сервисы и учётные записи в проект **не входят** (по требованию).
 > Это рабочий вертикальный срез всех ключевых подсистем (две вехи), а не полный клон Unity.
@@ -30,7 +34,7 @@
 * **Профайлер**: окно Profiler (время кадра по областям, память, счётчики).
 * **Графика и контент**: импорт glTF/GLB со скелетной анимацией, частицы, спрайты и 2D‑режим, постобработка (HDR,
   bloom, тонмаппинг), прозрачные и cutout‑материалы, шрифты TTF.
-* **Сервисы игры**: PlayerPrefs, геймпад (XInput), курсор, отладочные линии, ограничение частоты кадров.
+* **Сервисы игры**: PlayerPrefs, геймпад (gilrs), курсор, отладочные линии, ограничение частоты кадров.
 * **Ассеты**: GUID в `.meta`, импорт PNG/JPG/BMP/TGA (настройки импорта: тип, sRGB, mip‑карты, wrap, фильтрация,
   максимальный размер, сжатие BC1/BC3), OBJ, WAV/MP3/FLAC, материалы `.mat`. Результаты импорта текстур и OBJ
   кэшируются в `Library/Imported` (попадают в сборку игры); текстуры и аудио сцены декодируются параллельно при её загрузке.
@@ -38,7 +42,8 @@
   `OnCollisionEnter/Exit`, `OnTriggerEnter/Exit`, корутины, сериализуемые поля в Inspector (включая массивы,
   `List<T>` и вложенные `[Serializable]` типы), горячая перезагрузка.
 * **Рендеринг**: прямой (forward) конвейер, Blinn‑Phong, направленный/точечный/прожекторный свет, тени от
-  направленного света с PCF, текстуры с mip‑уровнями, небо, линейное освещение + sRGB.
+  направленного света с PCF, текстуры с mip‑уровнями, небо, линейное освещение + sRGB; Frame Debugger и трассы
+  профайлера `GPU.<проход>` / `CPU.<проход>`.
 * **Сборка**: «Build Player» собирает автономную папку игры (`<Игра>.exe`, `managed/`, `Assets/`, скрипты в
   `Assembly-CSharp.dll`; Roslyn в игру не попадает).
 * **Тесты проекта**: атрибуты `[Test]`/`[TestCase]`/`[PrismTest]`, async‑тесты, LogAssert, замеры производительности,
@@ -48,43 +53,39 @@
 
 ## Требования
 
-* Windows 10/11 x64, GPU с Direct3D 11
-* Visual Studio 2022/2026 с компонентом «Разработка классических приложений на C++» (MSVC, CMake, Ninja)
-* Linux x86-64 (редактор, плеер, сборка игр под Linux): GPU с Vulkan 1.3, GCC/Clang, CMake, Ninja — см.
-  [docs/LINUX.md](docs/LINUX.md)
-* .NET 10 SDK
-* Доступ в интернет при первой конфигурации (скачиваются Box3D, nlohmann/json, stb, miniaudio, пакет Roslyn)
+* Windows 10/11 x64 с GPU Direct3D 12 или Vulkan (основная платформа); Linux и macOS собираются, но пока не проверены
+* Rust 1.99.1 (`rustup`), .NET 10 SDK
+* DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
+  (dxc.exe из Windows SDK собран без SPIR-V)
+* Доступ в интернет при первой сборке (crates.io, NuGet-пакет Roslyn)
 
 ## Сборка
 
 ```bat
-scripts\build.cmd Release        rem или Debug
+powershell -ExecutionPolicy Bypass -File scripts\fetch-dxc.ps1
+cd rust
+cargo build --release
 ```
 
-Скрипт сам поднимает среду MSVC, конфигурирует CMake (Ninja) и собирает всё, включая управляемый слой.
-Результат: `build\Release\bin\prism_editor.exe`, `prism_player.exe`, `managed\`.
-
-Тесты:
+Результат: `rust\target\release\prism-editor.exe` и `prism-player.exe`. Переносимая папка со всем нужным рядом с
+исполняемыми файлами (`managed\`, `packages\`, `fonts\`, `dxc\`):
 
 ```bat
-cd build\Release\bin
-prism_smoke.exe          rem математика, сцена, сериализация, рендеринг
-prism_anim_smoke.exe     rem кривые, клипы, контроллер анимации
-prism_model_smoke.exe    rem импорт glTF, скиннинг, анимация костей (проверка по изображению)
-prism_particles_smoke.exe rem частицы, спрайты, постобработка
-prism_ui_smoke.exe       rem раскладка UI, текст, рендеринг канваса, указатель
-prism_prefab_smoke.exe   rem экземпляры префабов, переопределения, Apply/Revert
-prism_physics_smoke.exe  rem слои, запросы, контроллер персонажа, суставы, mesh‑коллайдер
-prism_script_smoke.exe   rem CoreCLR, Roslyn, play‑режим, физика, аудио, Animator/UI из C#, горячая перезагрузка
-prism_asm_smoke.exe      rem .asmdef, перезагрузка скриптов в Play, стеки вызовов в логе
-prism_testfw_smoke.exe   rem тестовый фреймворк: Edit/Play Mode, отчёт NUnit XML
-ctest --test-dir build\Release   rem то же одним запуском
+powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\ (-Config Debug, -Prefix <папка>)
 ```
 
-Установка в переносимую папку: `cmake --install build\Release --prefix dist`.
-Для поставочной сборки можно включить оптимизацию при компоновке: `-DPRISM_LTO=ON` (сборка заметно дольше).
 Управляемый слой (PrismEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
-компилирует скрипты быстрее; `-DPRISM_MANAGED_R2R=OFF` даёт обычную IL-сборку (быстрее собирается).
+компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). При запуске из
+`rust\target` без `dist` путь к управляемому слою задаёт переменная `PRISM_MANAGED_DIR`.
+
+Тесты (бывшие smoke-тесты C++ — интеграционные тесты крейтов; тестам скриптинга нужен .NET SDK, они сами
+собирают `managed\`):
+
+```bat
+cd rust
+cargo test --workspace
+cargo clippy --all-targets -- -D warnings
+```
 
 Бенчмарки:
 
@@ -93,19 +94,19 @@ scripts\bench.cmd before              rem полный прогон → build\be
 python tools\bench\compare.py build\bench\before build\bench\after
 ```
 
-Набор генерирует проект со стресс-сценами (`prism_bench_gen`), собирает плеер и меряет кадры плеера и редактора
-в headless-режиме, без окна и swap chain (`--headless --bench out.json [--warmup N] [--frames N]`: перцентили, треки профайлера CPU/GPU, draw calls, аллокации C#,
-время старта и загрузки сцены), а также микробенчмарки подсистем (`prism_bench_micro`). GPU-треки — время между
+Набор генерирует проект со стресс-сценами, собирает плеер и меряет кадры плеера и редактора в headless-режиме, без
+окна и swap chain (`--headless --bench out.json [--warmup N] [--frames N]`: перцентили, треки профайлера CPU/GPU, draw
+calls, аллокации C#, время старта и загрузки сцены), а также микробенчмарки подсистем. GPU-треки — время между
 таймстемпами прохода, в CPU-bound кадре они включают простой GPU.
 
 ## Запуск
 
 ```bat
-prism_editor.exe                                  rem стартовый экран: новый / открыть проект
-prism_editor.exe --project C:\Games\MyGame        rem открыть проект
-prism_editor.exe --create-project C:\Games\New    rem создать проект из шаблона (без окна)
-prism_editor.exe --project C:\Games\MyGame --build C:\Games\MyGame\Build\Win64   rem собрать плеер (CI)
-prism_player.exe --project C:\Games\MyGame        rem запустить проект без редактора
+prism-editor.exe                                  rem стартовый экран: новый / открыть проект
+prism-editor.exe --project C:\Games\MyGame        rem открыть проект
+prism-editor.exe --create-project C:\Games\New    rem создать проект из шаблона (без окна)
+prism-editor.exe --project C:\Games\MyGame --build C:\Games\MyGame\Build\Win64   rem собрать плеер (CI)
+prism-player.exe --project C:\Games\MyGame        rem запустить проект без редактора
 ```
 
 Горячие клавиши: `Q/W/E/R` инструменты, `F` — к выделенному, `H` — скрыть/показать выделенное в Scene view, `Ctrl+Z/Y` undo/redo, `Ctrl+D` дублировать,
@@ -115,12 +116,15 @@ Alt+ЛКМ — орбита, колесо — приближение.
 ## Структура репозитория
 
 ```
-engine/    ядро (C++): сцена, ассеты, рендерер, физика, аудио, хостинг CoreCLR, мост «нативный ↔ C#»
+rust/      движок, редактор и плеер (cargo-воркспейс: prism-core, -scene, -assets, -render, -physics, -anim,
+           -audio, -nav, -tilemap, -ui, -script, -engine, -player, -editor …)
 managed/   PrismEngine.dll — API скриптов, загрузчик сборок, Roslyn-компилятор (C# 14 / .NET 10)
-editor/    приложение-редактор (UI Toolkit)
-player/    автономный плеер
-tests/     smoke-тесты (CTest)
-docs/      ТЗ, архитектура, справочник по скриптам, матрица покрытия
+packages/  встроенные пакеты
+assets/    общие ресурсы (шрифт интерфейса по умолчанию)
+scripts/   DXC, сборка поставки, бенчмарки
+tools/     генератор справки по API, сравнение бенчмарков
+docs/      ТЗ, архитектура, справочник по скриптам, матрица покрытия, заметки о переносе на Rust
 ```
 
-Подробнее: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SCRIPTING.md](docs/SCRIPTING.md).
+Подробнее: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SCRIPTING.md](docs/SCRIPTING.md),
+[docs/rust-port.md](docs/rust-port.md).

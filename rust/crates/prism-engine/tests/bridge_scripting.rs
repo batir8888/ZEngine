@@ -172,7 +172,7 @@ public class Inventory : MonoBehaviour
 fn scripts_through_the_bridge() {
     let Some(dir) = managed_dir() else { return };
     FontLibrary::get()
-        .set_default_font(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../engine/assets/fonts/Roboto-Medium.ttf"));
+        .set_default_font(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf"));
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("smoke_project");
     assert!(create_project_on_disk(&root, "SmokeProject"));

@@ -21,7 +21,7 @@ fn near(a: f32, b: f32) -> bool {
 
 /// The font the C++ build copies to bin/fonts/DefaultFont.ttf (PRISM_DEFAULT_FONT).
 fn default_font() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/assets/fonts/Roboto-Medium.ttf")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf")
 }
 
 fn make_canvas(s: &mut Scene) -> ObjectId {

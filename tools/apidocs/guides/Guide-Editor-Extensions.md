@@ -45,7 +45,7 @@ static class Tools
     [MenuItem("CONTEXT/Light/Make Warm")]                     // меню «...» компонента
     static void Warm(MenuCommand cmd) => Debug.Log(cmd.context);
 
-    // prism_editor --project P --execute-method Tools.Ci
+    // prism-editor --project P --execute-method Tools.Ci
     public static void Ci() { EditorApplication.Exit(0); }
 }
 ```

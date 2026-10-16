@@ -450,7 +450,7 @@ fn bench_recorder() {
 fn micro_benchmarks() {
     register_builtin_components();
     FontLibrary::get()
-        .set_default_font(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../engine/assets/fonts/Roboto-Medium.ttf"));
+        .set_default_font(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf"));
     let tmp = tempfile::tempdir().unwrap();
     let mut r = Results(Map::new());
     println!("Micro benchmarks");

@@ -1,6 +1,6 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 //! Port of TestRender from tests/smoke_core.cpp: a headless frame of builtin meshes, a light and a debug line,
-//! compared with the C++ renderer's image of the same scene (smoke_render.png at the repository root).
+//! compared with the C++ renderer's image of the same scene (`tests/data/smoke_render_cpp.png`).
 
 use std::collections::HashSet;
 
@@ -103,7 +103,7 @@ fn smoke_scene_renders() {
     // Compare with the C++ renderer's frame of the same scene.
     let out = std::env::temp_dir().join("prism_rust_smoke_render.png");
     image::save_buffer(&out, &px, 640, 360, image::ExtendedColorType::Rgba8).unwrap();
-    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../smoke_render.png");
+    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/smoke_render_cpp.png");
     if let Ok(img) = image::open(&reference) {
         let refpx = img.to_rgba8();
         assert_eq!((refpx.width(), refpx.height()), (640, 360));

@@ -42,10 +42,10 @@ class StampVersion : IPreprocessBuildWithReport, IPostprocessBuildWithReport
 
 | Команда | Что делает |
 |---|---|
-| `prism_editor --project <папка> --build` | Сборка без окна |
-| `prism_editor --project <папка> --execute-method Namespace.Class.Method` | Вызвать статический метод; код выхода — из `EditorApplication.Exit` |
-| `prism_editor --project <папка> --run-tests` | Тесты ([[Guide-Testing\|руководство]]) |
-| `prism_editor --create-project <папка>` | Создать проект |
-| `prism_player --headless` | Плеер без окна |
+| `prism-editor --project <папка> --build` | Сборка без окна |
+| `prism-editor --project <папка> --execute-method Namespace.Class.Method` | Вызвать статический метод; код выхода — из `EditorApplication.Exit` |
+| `prism-editor --project <папка> --run-tests` | Тесты ([[Guide-Testing\|руководство]]) |
+| `prism-editor --create-project <папка>` | Создать проект |
+| `prism-player --headless` | Плеер без окна |
 
 В пакетном режиме диалоги отвечают «OK». Код выхода: `0` — успех, `1` — ошибка, `2` — падение тестов или занятый проект.

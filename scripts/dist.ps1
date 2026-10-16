@@ -1,0 +1,68 @@
+# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun]
+# Builds the editor and the player and lays out a relocatable folder (default: dist/) the way the editor and the
+# player look for their files next to the executable:
+#   prism-editor(.exe), prism-player(.exe)   the Rust binaries
+#   managed/        PrismEngine.dll and Roslyn (C# scripting; ReadyToRun-precompiled unless -NoReadyToRun)
+#   packages/       built-in packages
+#   fonts/          DefaultFont.ttf (the default runtime UI font)
+#   dxc/            the shader compiler (from rust/.dxc, see scripts/fetch-dxc.ps1)
+param(
+    [ValidateSet("Release", "Debug")][string]$Config = "Release",
+    [string]$Prefix = "",
+    [switch]$NoReadyToRun
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+if (-not $Prefix) { $Prefix = Join-Path $root "dist" }
+$isWin = [System.Environment]::OSVersion.Platform -eq "Win32NT"
+$exe = if ($isWin) { ".exe" } else { "" }
+$rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux-x64" }
+
+Write-Host "=== Rust: prism-editor, prism-player ($Config)"
+$cargoArgs = @("build", "-p", "prism-editor", "-p", "prism-player")
+if ($Config -eq "Release") { $cargoArgs += "--release" }
+Push-Location (Join-Path $root "rust")
+try {
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+} finally { Pop-Location }
+$target = Join-Path $root ("rust/target/" + $Config.ToLower())
+
+New-Item -ItemType Directory -Force $Prefix | Out-Null
+foreach ($name in "prism-editor", "prism-player") {
+    Copy-Item -Force (Join-Path $target "$name$exe") $Prefix
+}
+
+Write-Host "=== Managed runtime (C# 14 / .NET 10)"
+$managed = Join-Path $Prefix "managed"
+if (Test-Path $managed) { Remove-Item -Recurse -Force $managed }
+$csproj = Join-Path $root "managed/PrismEngine/PrismEngine.csproj"
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+$env:DOTNET_NOLOGO = "1"
+if ($NoReadyToRun) {
+    & dotnet build $csproj -c Release -o $managed --nologo -v:minimal
+} else {
+    & dotnet publish $csproj -c Release -r $rid --self-contained false -p:PublishReadyToRun=true -o $managed --nologo -v:minimal
+}
+if ($LASTEXITCODE -ne 0) { throw "dotnet failed" }
+Get-ChildItem $managed -Recurse -Filter *.pdb | Remove-Item -Force
+
+Write-Host "=== Packages, fonts, shader compiler, docs"
+$packages = Join-Path $Prefix "packages"
+if (Test-Path $packages) { Remove-Item -Recurse -Force $packages }
+Copy-Item -Recurse (Join-Path $root "packages") $packages
+New-Item -ItemType Directory -Force (Join-Path $Prefix "fonts") | Out-Null
+Copy-Item -Force (Join-Path $root "assets/fonts/Roboto-Medium.ttf") (Join-Path $Prefix "fonts/DefaultFont.ttf")
+$dxc = Join-Path $root "rust/.dxc"
+if (Test-Path $dxc) {
+    $dxcOut = Join-Path $Prefix "dxc"
+    if (Test-Path $dxcOut) { Remove-Item -Recurse -Force $dxcOut }
+    Copy-Item -Recurse $dxc $dxcOut
+} else {
+    Write-Warning "rust/.dxc is missing (scripts/fetch-dxc.ps1): the editor and the player will look for DXC on PATH"
+}
+Copy-Item -Force (Join-Path $root "README.md"), (Join-Path $root "LICENSE-THIRD-PARTY.md") $Prefix
+
+Write-Host ""
+Write-Host "dist ready: $Prefix"
