@@ -963,6 +963,12 @@ impl EditorApp {
             self.has_project = false;
         }
         self.project_lock.release();
+        // GPU objects go while the process is alive: views left in thread-locals would hold the last reference to
+        // the device and destroy it during process exit, when the Vulkan driver may already be unloading (it
+        // crashed there). Then the renderer, before the window it presents to.
+        gui::release_gpu_resources();
+        crate::host::release_external_views();
+        self.renderer = None;
     }
 
     /// The window and the renderer (`--headless`: a hidden window and an offscreen back buffer).

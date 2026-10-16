@@ -121,6 +121,12 @@ pub fn view_texture(view: &View) -> Arc<Texture> {
     t
 }
 
+/// Forgets the GPU views behind placeholder textures (see [`crate::gui::release_gpu_resources`]).
+pub fn release_external_views() {
+    EXTERNAL_VIEWS.with(|m| m.borrow_mut().clear());
+    VIEW_TEXTURES.with(|m| m.borrow_mut().clear());
+}
+
 /// The view a placeholder texture stands for.
 pub fn external_view(t: &Arc<Texture>) -> Option<View> {
     EXTERNAL_VIEWS.with(|m| m.borrow().get(&(Arc::as_ptr(t) as usize)).map(|(_, v)| v.clone()))

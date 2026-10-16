@@ -173,6 +173,10 @@ add Animators), and Font moves to `prism-ui`.
   profiles, preferences, gizmo/overlay/game-view settings, timeline and input-action assets) keep
   the C++ formats. The editor's per-user data folder can be redirected per thread
   (`platform::set_thread_user_data_dir`), which the tests use.
+  GPU objects must not outlive the process in thread-locals: on Windows, thread-locals of the main
+  thread are destroyed inside `ExitProcess`, where dropping the last reference to the device crashes
+  in the Vulkan driver. `EditorApp::shutdown` releases the window layer's views and drops the
+  renderer first; `tests/exit.rs` runs the editor binary and checks its exit code.
 
 - **Frame debugger.** While capture is on, `render_scene` (and `draw_ui` of the same view) record
   one `FrameEvent` per draw as it is prepared; with a limit, the draws after that event are not

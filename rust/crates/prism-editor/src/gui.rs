@@ -416,6 +416,19 @@ pub fn reset() {
     with(|c| *c = Context::default());
 }
 
+/// Drops the GPU views the windows still hold from their last frame (render targets shown in panels). Call before
+/// the renderer goes away: this state is a thread-local, and thread-locals are destroyed inside process exit, where
+/// the last reference to the GPU device must not end up (the Vulkan driver may already be unloading).
+pub fn release_gpu_resources() {
+    with(|c| {
+        for w in &mut c.windows {
+            for b in &mut w.batches {
+                b.view = None;
+            }
+        }
+    });
+}
+
 fn id_of(name: &str) -> String {
     match name.find("###") {
         Some(p) => name[p..].to_string(),
