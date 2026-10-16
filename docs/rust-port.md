@@ -1,9 +1,10 @@
 # Rust port
 
-PrismEngine is being rewritten in Rust (toolchain pinned to **1.99.1** in `rust/rust-toolchain.toml`).
-The Rust code lives in the `rust/` cargo workspace next to the C++ tree. Every module is ported
-(engine, player and editor); the C++ engine stays the shipping build until the Rust side has been
-validated on real projects (see "Known gaps"), then it is removed.
+PrismEngine was rewritten in Rust (toolchain pinned to **1.99.1** in `rust/rust-toolchain.toml`); the
+code lives in the `rust/` cargo workspace. Every module is ported (engine, player and editor) and the C++
+tree has been removed from `main`: the last C++ version is the `cpp-deprecated` branch. C++ file names
+below and in the crates' docs (`engine/src/...`, `editor/src/...`, `tests/smoke_*.cpp`) refer to that
+branch.
 
 Decisions:
 

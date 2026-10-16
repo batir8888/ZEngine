@@ -4,7 +4,7 @@
 строкой:
 
 ```bash
-prism_editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст] [--test-results файл.xml]
+prism-editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст] [--test-results файл.xml]
 ```
 
 Код выхода: `0` — всё прошло, `2` — есть падения, `3` — запуск невозможен. Отчёт — NUnit 3 XML.

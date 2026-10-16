@@ -1,13 +1,27 @@
 # Сторонние компоненты
 
+Основные зависимости (полный список крейтов и их лицензий: `cargo metadata` / `cargo tree` в `rust/`).
+
 | Компонент | Лицензия | Назначение |
 |---|---|---|
-| Dear ImGui (docking) | MIT | интерфейс редактора |
-| nlohmann/json | MIT | JSON |
-| stb_image / stb_image_write / stb_truetype | Public domain / MIT | загрузка и запись изображений, растеризация шрифтов |
-| Roboto Medium (из поставки Dear ImGui) | Apache-2.0 | шрифт интерфейса игры по умолчанию |
-| Box3D (Erin Catto) | MIT | физика |
-| miniaudio | Public domain / MIT‑0 | звук |
+| wgpu, naga | MIT / Apache-2.0 | рендеринг (Direct3D 12 / Vulkan / Metal), перевод шейдеров |
+| DirectX Shader Compiler (поставляется в `dxc/`) | LLVM (University of Illinois/NCSA), MIT, Microsoft — тексты лицензий в `dxc/` | компиляция HLSL в SPIR-V |
+| winit | Apache-2.0 | окна и ввод |
+| gilrs | MIT / Apache-2.0 | геймпады |
+| arboard | MIT / Apache-2.0 | буфер обмена |
+| rfd | MIT | системные диалоги выбора файлов и окна сообщений |
+| windows, windows-sys | MIT / Apache-2.0 | Win32 и COM (автоматизация Visual Studio, рамка окна редактора) |
+| Rapier (rapier3d, rapier2d) | Apache-2.0 | физика |
+| cpal | Apache-2.0 | вывод звука |
+| symphonia | MPL-2.0 | декодирование WAV / OGG Vorbis / MP3 (используется без изменений) |
+| ab_glyph | Apache-2.0 | растеризация шрифтов |
+| Yoga 3.2 (Meta) | MIT | алгоритм flex-раскладки UI Toolkit, перенесён в `prism-ui` |
+| image, texpresso | MIT / Apache-2.0, MIT | загрузка изображений, сжатие BC1/BC3 |
+| serde, serde_json, chrono, rand, bytemuck, libloading | MIT / Apache-2.0 / Zlib / ISC | общие библиотеки |
+| notify | CC0-1.0 | слежение за файлами |
+| ureq (rustls, webpki-roots) | MIT / Apache-2.0 (корневые сертификаты: CDLA-Permissive-2.0) | HTTP (пакеты, `PrismEngine.Networking`) |
+| zip, tar, flate2 | MIT / Apache-2.0 | архивы пакетов |
+| Roboto Medium (`assets/fonts`) | Apache-2.0 | шрифт интерфейса игры по умолчанию |
 | Roslyn (Microsoft.CodeAnalysis.CSharp) | MIT | компиляция C# в редакторе |
 | .NET runtime / SDK | MIT | управляемая среда исполнения |
 

@@ -22,7 +22,7 @@ const UXML: &str = r#"<ui:UXML xmlns:ui="UnityEngine.UIElements">
 "#;
 
 fn font() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../engine/assets/fonts/Roboto-Medium.ttf")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf")
 }
 
 fn write(root: &Path, rel: &str, text: &str) {

@@ -1,4 +1,0 @@
-add_executable(prism_player main.cpp)
-target_link_libraries(prism_player PRIVATE prism_core)
-set_target_properties(prism_player PROPERTIES WIN32_EXECUTABLE FALSE)
-add_dependencies(prism_player prism_managed)
