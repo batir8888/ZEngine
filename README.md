@@ -94,9 +94,11 @@ scripts\bench.cmd before              rem полный прогон → build\be
 python tools\bench\compare.py build\bench\before build\bench\after
 ```
 
-Набор генерирует проект со стресс-сценами, собирает плеер и меряет кадры плеера и редактора в headless-режиме, без
-окна и swap chain (`--headless --bench out.json [--warmup N] [--frames N]`: перцентили, треки профайлера CPU/GPU, draw
-calls, аллокации C#, время старта и загрузки сцены), а также микробенчмарки подсистем. GPU-треки — время между
+Скрипт собирает редактор, плеер и генератор (`cargo build --release`), генерирует проект со стресс-сценами
+(`prism-bench-gen`, крейт `rust/crates/prism-bench`), собирает плеер и меряет кадры плеера и редактора в
+headless-режиме, без окна и swap chain (`--headless --bench out.json [--warmup N] [--frames N]`: перцентили, треки
+профайлера CPU/GPU, draw calls, аллокации C#, время старта и загрузки сцены), а также микробенчмарки подсистем
+(`cargo test --release -p prism-engine --test bench_micro`, JSON в `PRISM_BENCH_MICRO_OUT`). GPU-треки — время между
 таймстемпами прохода, в CPU-bound кадре они включают простой GPU.
 
 ## Запуск

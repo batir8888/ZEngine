@@ -1,0 +1,23 @@
+[package]
+name = "prism-bench"
+description = "Prism Engine benchmark tools: prism-bench-gen writes the stress-test project scripts/bench.cmd runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "prism-bench-gen"
+path = "src/main.rs"
+
+[dependencies]
+prism-core.workspace = true
+prism-math.workspace = true
+prism-scene.workspace = true
+prism-assets.workspace = true
+prism-anim.workspace = true
+prism-render.workspace = true
+prism-tilemap.workspace = true
+prism-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
