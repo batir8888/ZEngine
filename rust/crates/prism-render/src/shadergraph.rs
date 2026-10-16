@@ -56,7 +56,7 @@ pub struct SGNode {
     pub node_type: String,
     pub x: f32,
     pub y: f32,
-    /// Node settings and edited defaults of unconnected inputs ("in.<port>": [..]). Always a JSON object.
+    /// Node settings and edited defaults of unconnected inputs (`"in.<port>"`: [..]). Always a JSON object.
     pub params: Json,
 }
 

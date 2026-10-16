@@ -1,9 +1,6 @@
-//! The Frame Debugger (C++ `FrameDebugger.cpp`; its C++ UI is `BuildFrameDebuggerUI` in `diagnostics_uitk`): the
-//! Game view's frame as a list of passes and draws, drawing the frame up to a selected event.
-//!
-//! The renderer's event capture is not ported in prism-render (see docs/rust-port.md, Known gaps): the window is a
-//! minimal one that keeps the C++ enable / select state and its automation ("frame-debug", `"frame-event:<n>"`)
-//! and says that capture is not available; the Game view is rendered whole.
+//! The Frame Debugger (C++ `FrameDebugger.cpp`, FR-GFX-13): the Game view's frame as a list of passes and draws with
+//! their state; selecting an event renders the frame only up to it. The content is `build_frame_debugger_ui` in
+//! `diagnostics_uitk`; the Game view turns the renderer's capture on while it renders (`scene_view`).
 
 use prism_math::Vec2;
 
@@ -22,50 +19,7 @@ impl EditorApp {
             "Frame Debugger",
             Vec2::new(760.0, 460.0),
             |a| &mut a.show.frame_debugger,
-            |app| {
-                app.toolkit_window(
-                    "Frame Debugger",
-                    |f, _| {
-                        f.begin_toolbar();
-                        let enable = f.btn(
-                            "Enable",
-                            |a| {
-                                a.frame_debugger.enabled = true;
-                                a.frame_debugger.selected = -1;
-                                a.show.game = true;
-                                a.pending_focus_window = "Game".into();
-                            },
-                            "",
-                        );
-                        f.show_if(enable, |a| !a.frame_debugger.enabled);
-                        let disable = f.btn("Disable", |a| a.frame_debugger.enabled = false, "");
-                        f.show_if(disable, |a| a.frame_debugger.enabled);
-                        f.end();
-                        f.begin_box("ed-window");
-                        f.note(
-                            "Frame capture is not available yet: the renderer's draw event capture is not ported. \
-                             PIX / RenderDoc captures show the Game view's passes.",
-                        );
-                        let state = f.dyn_text(
-                            |a| {
-                                let st = &a.frame_debugger;
-                                let shown = if st.selected < 0 {
-                                    "whole frame".to_string()
-                                } else {
-                                    format!("event {}", st.selected)
-                                };
-                                format!("Capture {} ({shown})", if st.enabled { "requested" } else { "off" })
-                            },
-                            "ed-note",
-                        );
-                        f.show_if(state, |a| a.frame_debugger.enabled);
-                        f.end();
-                    },
-                    None,
-                    0.0,
-                    0.0,
-                )
-            },
+            |app| app.toolkit_window("Frame Debugger", |f, app| app.build_frame_debugger_ui(f), None, 0.0, 0.0),
         );
     }
 

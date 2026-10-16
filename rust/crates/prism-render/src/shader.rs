@@ -24,7 +24,7 @@
 //! ```
 //!
 //! Properties become a constant buffer (one float4 slot each) and textures t4.. with samplers s4..; a texture
-//! property also gets <name>_ST (tiling xy, offset zw). Keywords from multi_compile / shader_feature select
+//! property also gets `<name>_ST` (tiling xy, offset zw). Keywords from multi_compile / shader_feature select
 //! variants, compiled on first use. .compute files hold compute kernels: `#pragma kernel CSMain`.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -37,7 +37,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-scene` | Scene, Archive, Components, SceneSerializer | done |
 | `prism-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
 | `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
-| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done (frame debugger capture: see Known gaps) |
+| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done |
 | `prism-physics` | Physics, Physics2D (Rapier) | done |
 | `prism-anim` | Animation, Model (glTF) | done |
 | `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
@@ -47,7 +47,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `prism-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in prism-engine) |
 | `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
 | `prism-player` | player/ | done |
-| `prism-editor` | editor/ | done (frame debugger capture, native file dialogs: see Known gaps) |
+| `prism-editor` | editor/ | done (native file dialogs: see Known gaps) |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
 the player and the editor. Prefab, Primitives and Picking live in the assets crate (they need the
@@ -174,6 +174,13 @@ add Animators), and Font moves to `prism-ui`.
   the C++ formats. The editor's per-user data folder can be redirected per thread
   (`platform::set_thread_user_data_dir`), which the tests use.
 
+- **Frame debugger.** While capture is on, `render_scene` (and `draw_ui` of the same view) record
+  one `FrameEvent` per draw as it is prepared; with a limit, the draws after that event are not
+  queued, so the target shows the frame up to it (a stop before post-processing renders straight
+  into the target, as in C++). Captured frames draw every object on its own (no instanced runs),
+  in shadow passes too. Render passes are timed with timestamp queries read back a few frames later
+  without waiting, and land in the profiler as "GPU.<pass>".
+
 ## Known gaps
 
 - On Linux, native crashes (signals) are left to the default handler. Rust panics are reported, and
@@ -191,8 +198,10 @@ add Animators), and Font moves to `prism-ui`.
   `float3` (same bytes; naga rejects a misaligned vec3).
 - Wireframe draw modes need `POLYGON_MODE_LINE` (desktop GPUs have it); BC textures need
   `TEXTURE_COMPRESSION_BC` (otherwise they are not drawn).
-- Not ported yet: the frame debugger (capture of draw events) and per-pass GPU timers; the editor's
-  Frame Debugger window is a placeholder.
+- GPU pass timings come from timestamp queries around whole render passes, so the main pass is one
+  track ("GPU.Main": opaque, transparent, sprites, particles and lines together; C++ timed each
+  marker) and there are no "CPU.<pass>" submit-time tracks. Adapters without timestamp queries
+  report no GPU timings.
 - Physics behaves like Rapier, not Box3D/Box2D: friction is averaged (Box: geometric mean),
   restitution takes the maximum, sleeping and contact softness follow Rapier, and the 3D character
   controller is Rapier's kinematic controller (collide and slide, autostep) with the C++ ground test
