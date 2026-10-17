@@ -2,6 +2,8 @@
 
 use std::process::ExitCode;
 
+zengine_platform::prefer_discrete_gpu!();
+
 fn main() -> ExitCode {
     // The game runs on a thread of its own, so that thread's locals (the gamepad poller of zengine-platform's input)
     // are dropped while the process is intact. Dropped at process exit instead, they would join a poller thread

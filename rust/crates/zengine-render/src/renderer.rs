@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
-use zengine_core::{Json, ObjectId, log_error};
+use zengine_core::{Json, ObjectId, log_error, log_info};
 use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, Vec4, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
@@ -561,6 +561,7 @@ impl Renderer {
     pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
         self.surface = surface.and_then(|s| {
             let caps = s.get_capabilities(&self.gpu.adapter);
+            log_info!("Present modes: {:?}", caps.present_modes);
             let format = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm]
                 .into_iter()
                 .find(|f| caps.formats.contains(f))

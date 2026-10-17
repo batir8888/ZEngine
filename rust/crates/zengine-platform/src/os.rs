@@ -20,6 +20,29 @@ pub fn home_directory() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
+/// The per-user data folder of the editor (not created): `ZENGINE_EDITOR_USER_DIR`, else %APPDATA%\ZEngine
+/// (Windows), $XDG_CONFIG_HOME/ZEngine or ~/.config/ZEngine elsewhere.
+pub fn user_data_dir() -> PathBuf {
+    let over = get_env("ZENGINE_EDITOR_USER_DIR");
+    if !over.is_empty() {
+        return PathBuf::from(over);
+    }
+    #[cfg(windows)]
+    {
+        let appdata = get_env("APPDATA");
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("ZEngine");
+        }
+        std::env::temp_dir().join("ZEngine")
+    }
+    #[cfg(not(windows))]
+    {
+        let xdg = get_env("XDG_CONFIG_HOME");
+        let base = if xdg.is_empty() { home_directory().join(".config") } else { PathBuf::from(xdg) };
+        if base.as_os_str().is_empty() { std::env::temp_dir().join("ZEngine") } else { base.join("ZEngine") }
+    }
+}
+
 /// Milliseconds since the machine started (monotonic).
 #[cfg(windows)]
 pub fn tick_count_ms() -> u64 {

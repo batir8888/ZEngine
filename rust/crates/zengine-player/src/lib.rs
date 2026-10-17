@@ -234,6 +234,63 @@ fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut
     }
 }
 
+/// The FPS limit the player starts with, in the editor's terms (0 VSync, > 0 cap, -1 unlimited): `--fps`, else the
+/// editor's preference when this is the development player (`zengine-player`, not a built game named after its product).
+fn frame_limit_setting(args: &Args) -> Option<i32> {
+    if args.fps.is_some() {
+        return args.fps;
+    }
+    let exe = os::executable_path();
+    if exe.file_stem().and_then(|s| s.to_str()) != Some("zengine-player") {
+        return None;
+    }
+    editor_frame_limit(&os::user_data_dir().join("preferences.json"))
+}
+
+/// `frameLimit` of the editor's preferences file (the same range the editor accepts).
+fn editor_frame_limit(path: &Path) -> Option<i32> {
+    let text = zengine_core::files::read_text_file(path).ok()?;
+    let n = serde_json::from_str::<Json>(&text).ok()?.get("frameLimit")?.as_i64()? as i32;
+    Some(if n == 0 || n == -1 { n } else { n.clamp(15, 1000) })
+}
+
+/// Maps the editor's FPS limit to the engine's pacing: 0 VSync, -1 unlimited, > 0 a cap with VSync off.
+fn apply_frame_limit(engine: &Engine, limit: i32) {
+    engine.v_sync_count.set(i32::from(limit == 0));
+    engine.target_frame_rate.set(if limit > 0 { limit as f32 } else { -1.0 });
+}
+
+/// The measured frame rate (whole frames: tick, render, present and pacing), shown in the window title once a second
+/// and, with `log`, written to the log too (the title is not visible in fullscreen).
+struct FpsMeter {
+    title: String,
+    log: bool,
+    start: Instant,
+    frames: u32,
+}
+
+impl FpsMeter {
+    fn new(title: &str, log: bool) -> Self {
+        FpsMeter { title: title.to_string(), log, start: Instant::now(), frames: 0 }
+    }
+
+    fn frame(&mut self, window: &Window) {
+        self.frames += 1;
+        let elapsed = self.start.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        let fps = self.frames as f64 / elapsed;
+        let text = format!("{fps:.0} FPS ({:.2} ms)", 1000.0 / fps);
+        window.set_title(&format!("{} - {text}", self.title));
+        if self.log {
+            log_info!("{text}");
+        }
+        self.start = Instant::now();
+        self.frames = 0;
+    }
+}
+
 /// A window with a renderer presenting to it.
 fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
     let (w, h) = (args.width.max(1) as u32, args.height.max(1) as u32);
@@ -281,8 +338,26 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     if !engine.initialize(engine_config(args, exe_dir, true)) {
         return EXIT_STARTUP_FAILED;
     }
+    let title = engine.settings().product_name.clone();
     if let Some(w) = &window {
-        w.set_title(&engine.settings().product_name);
+        w.set_title(&title);
+        if args.fullscreen {
+            w.set_fullscreen(true);
+        }
+    }
+    // --show-fps: title and log; a development build: the title.
+    let show_fps = args.show_fps || engine.settings().development_build;
+    let mut fps_meter = (window.is_some() && show_fps && args.bench.as_os_str().is_empty())
+        .then(|| FpsMeter::new(&title, args.show_fps));
+    // The initial pacing; scripts can still change it (Application.targetFrameRate, QualitySettings.vSyncCount).
+    if let Some(limit) = frame_limit_setting(args) {
+        let text = match limit {
+            0 => "VSync".to_string(),
+            l if l < 0 => "unlimited".to_string(),
+            l => format!("{l} FPS"),
+        };
+        log_info!("Frame rate limit: {text}");
+        apply_frame_limit(&engine, limit);
     }
 
     let scene_path = start_scene(&engine, args);
@@ -382,6 +457,9 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
             let mut p = Profiler::get();
             p.add("Frame", dt as f64 * 1000.0);
             p.next_frame();
+        }
+        if let (Some(m), Some(w)) = (&mut fps_meter, &window) {
+            m.frame(w);
         }
         input::new_frame();
         if let Some(b) = &mut bench {

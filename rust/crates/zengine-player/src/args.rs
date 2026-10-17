@@ -5,6 +5,8 @@
 //!              [--headless] [--frames N] [--screenshot out.png] [--width W] [--height H]
 //!              [--server | -batchmode -nographics] [--tickrate N]
 //!              [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
+//!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: the editor's FPS limit preference)
+//!              [--show-fps] [--fullscreen]
 //! ```
 
 use std::ffi::OsString;
@@ -36,6 +38,13 @@ pub struct Args {
     pub bench: PathBuf,
     /// Benchmark frames run before measuring.
     pub warmup: i32,
+    /// Initial frame pacing as the editor's "FPS limit" preference: 0 VSync, > 0 FPS cap, -1 unlimited.
+    /// `None`: the editor's preference when run as `zengine-player` (development), else VSync.
+    pub fps: Option<i32>,
+    /// The measured frame rate in the window title and the log, once a second (always on in development builds).
+    pub show_fps: bool,
+    /// Start in (borderless) fullscreen.
+    pub fullscreen: bool,
 }
 
 impl Args {
@@ -54,6 +63,9 @@ impl Args {
             height: 720,
             bench: PathBuf::new(),
             warmup: 120,
+            fps: None,
+            show_fps: false,
+            fullscreen: false,
         }
     }
 
@@ -92,6 +104,13 @@ impl Args {
                 "--height" => int(&mut it, &mut a.height),
                 "--bench" => a.bench = next(&mut it).into(),
                 "--warmup" => int(&mut it, &mut a.warmup),
+                "--show-fps" => a.show_fps = true,
+                "--fullscreen" => a.fullscreen = true,
+                "--fps" => {
+                    let mut n = a.fps.unwrap_or(0);
+                    int(&mut it, &mut n);
+                    a.fps = Some(n);
+                }
                 _ => {}
             }
         }
