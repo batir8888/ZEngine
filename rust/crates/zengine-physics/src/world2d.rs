@@ -259,8 +259,27 @@ struct ShapeRec {
     body_go: ObjectId,
     go: ObjectId,
     colliders: Vec<ColliderHandle>,
-    signature: String,
+    /// Hash of what the shapes were built from (`signature`); 0 before the first build.
+    signature: u64,
     seen: bool,
+}
+
+/// FNV-1a over formatted text (`write!` into it hashes without allocating).
+struct SigHash(u64);
+
+impl Default for SigHash {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::fmt::Write for SigHash {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for &b in s.as_bytes() {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        Ok(())
+    }
 }
 
 struct JointRec {
@@ -409,31 +428,34 @@ impl Impl {
         }
     }
 
-    /// Identifies everything a collider's Rapier shapes are built from; a change rebuilds them.
-    fn signature(scene: &Scene, c: Collider2DRef, go: ObjectId, body_go: ObjectId) -> String {
+    /// Identifies everything a collider's Rapier shapes are built from; a change rebuilds them. A hash of the
+    /// formatted values (checked for every collider every step: no string is built).
+    fn signature(scene: &Scene, c: Collider2DRef, go: ObjectId, body_go: ObjectId) -> u64 {
+        use std::fmt::Write as _;
         let pc = pose_of(scene, go);
         let layer = scene.get(go).map_or(0, |g| g.layer);
-        let mut s = match c {
-            Collider2DRef::Box(x) => format!("{x:?}"),
-            Collider2DRef::Circle(x) => format!("{x:?}"),
-            Collider2DRef::Capsule(x) => format!("{x:?}"),
-            Collider2DRef::Polygon(x) => format!("{x:?}"),
-            Collider2DRef::Edge(x) => format!("{x:?}"),
+        let mut h = SigHash::default();
+        let _ = match c {
+            Collider2DRef::Box(x) => write!(h, "{x:?}"),
+            Collider2DRef::Circle(x) => write!(h, "{x:?}"),
+            Collider2DRef::Capsule(x) => write!(h, "{x:?}"),
+            Collider2DRef::Polygon(x) => write!(h, "{x:?}"),
+            Collider2DRef::Edge(x) => write!(h, "{x:?}"),
             // The cells are summed up by the shape key (zengine_tilemap::update_tilemap_colliders).
-            Collider2DRef::Tilemap(x) => format!("{:?}|tm{}", x.base, x.shape_key),
+            Collider2DRef::Tilemap(x) => write!(h, "{:?}|tm{}", x.base, x.shape_key),
         };
-        s += &format!("|{body_go}|{layer}|{},{}", pc.scale.x, pc.scale.y);
+        let _ = write!(h, "|{body_go}|{layer}|{},{}", pc.scale.x, pc.scale.y);
         if body_go != go {
             let pb = pose_of(scene, body_go);
-            s += &format!("|{:.4},{:.4},{:.4}", pc.p.x - pb.p.x, pc.p.y - pb.p.y, pc.angle - pb.angle);
+            let _ = write!(h, "|{:.4},{:.4},{:.4}", pc.p.x - pb.p.x, pc.p.y - pb.p.y, pc.angle - pb.angle);
         }
         if let Some(se) = scene.find_component::<SurfaceEffector2D>(go) {
-            s += &format!("|{:?}{}", scene.get_as::<SurfaceEffector2D>(se), component_enabled(scene, se));
+            let _ = write!(h, "|{:?}{}", scene.get_as::<SurfaceEffector2D>(se), component_enabled(scene, se));
         }
         if let Some(pe) = scene.find_component::<PlatformEffector2D>(go) {
-            s += &format!("|{:?}{}", scene.get_as::<PlatformEffector2D>(pe), component_enabled(scene, pe));
+            let _ = write!(h, "|{:?}{}", scene.get_as::<PlatformEffector2D>(pe), component_enabled(scene, pe));
         }
-        s
+        h.0
     }
 
     fn build_shapes(&mut self, scene: &Scene, comp: ObjectId, c: Collider2DRef) {
