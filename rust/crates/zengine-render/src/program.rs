@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use zengine_core::FastMap;
+
 use crate::dxc::{self, CB_BASE, SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
 
 /// What a binding of the program expects.
@@ -568,7 +570,7 @@ fn blend_state(b: Blend) -> Option<wgpu::BlendState> {
 /// Render pipelines by key; built on first use.
 #[derive(Default)]
 pub struct PipelineCache {
-    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
 }
 
 impl PipelineCache {

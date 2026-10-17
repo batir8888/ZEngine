@@ -1,8 +1,6 @@
 //! CPU ray casting against scene geometry (mesh renderers, terrains, sprites, skinned meshes).
 
-use std::collections::HashSet;
-
-use zengine_core::ObjectId;
+use zengine_core::{FastSet, ObjectId};
 use zengine_math::{Aabb, Mat4, Ray, Vec3, ray_aabb, ray_plane, ray_triangle};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, SpriteRenderer, Terrain};
@@ -105,7 +103,7 @@ pub fn raycast(
     scene: &mut Scene,
     ray: &Ray,
     max_distance: f32,
-    ignore: Option<&HashSet<ObjectId>>,
+    ignore: Option<&FastSet<ObjectId>>,
 ) -> Option<RaycastHit> {
     let mut best = if max_distance > 0.0 { max_distance } else { 1e30 };
     let mut hit = None;

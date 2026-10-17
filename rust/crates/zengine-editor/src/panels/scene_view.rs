@@ -13,10 +13,10 @@
 //! Without a renderer (headless tests) the views still run their input, camera, picking and handles; nothing is
 //! rendered. The Frame Debugger captures the Game view's render.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use zengine_assets::{AssetType, RaycastHit};
-use zengine_core::{Json, ObjectId};
+use zengine_core::{FastSet, Json, ObjectId};
 use zengine_engine::PlayState;
 use zengine_math::{Aabb, Color, DEG2RAD, Mat4, PI, Quat, RAD2DEG, Ray, Vec2, Vec3, ray_line_closest_param, ray_plane};
 use zengine_physics::{DebugBody, DebugContact};
@@ -510,7 +510,7 @@ impl EditorApp {
     }
 
     /// Objects on hidden layers (and locked ones with `locked`) are added to `set`.
-    pub fn add_layer_ignores(&self, set: &mut HashSet<ObjectId>, locked: bool) {
+    pub fn add_layer_ignores(&self, set: &mut FastSet<ObjectId>, locked: bool) {
         let mask = self.layer_hidden | if locked { self.layer_locked } else { 0 };
         if mask == 0 {
             return;
@@ -532,7 +532,7 @@ impl EditorApp {
         zengine_assets::hierarchy_bounds(&mut self.db(), &mut self.scene_mut(), go)
     }
 
-    fn raycast_scene(&self, ray: &Ray, ignore: &HashSet<ObjectId>) -> Option<RaycastHit> {
+    fn raycast_scene(&self, ray: &Ray, ignore: &FastSet<ObjectId>) -> Option<RaycastHit> {
         zengine_assets::raycast(&mut self.db(), &mut self.scene_mut(), ray, 0.0, Some(ignore))
     }
 
@@ -1316,7 +1316,7 @@ impl EditorApp {
     }
 
     /// Adds or removes an object (and with `recursive` its descendants) from a visibility / pick-lock set.
-    pub fn set_scene_flag(&self, set: &mut HashSet<ObjectId>, go: ObjectId, on: bool, recursive: bool) {
+    pub fn set_scene_flag(&self, set: &mut FastSet<ObjectId>, go: ObjectId, on: bool, recursive: bool) {
         let ids = if recursive {
             let mut v = Vec::new();
             subtree(&self.scene(), go, &mut v);
@@ -1375,7 +1375,7 @@ impl EditorApp {
             .and_then(|t| serde_json::from_str::<Json>(&t).ok())
             .filter(|j| j.is_object())
             .unwrap_or_else(|| Json::Object(Default::default()));
-        let sorted = |s: &HashSet<ObjectId>| {
+        let sorted = |s: &FastSet<ObjectId>| {
             let mut v: Vec<ObjectId> = s.iter().copied().collect();
             v.sort_unstable();
             Json::from(v)
@@ -1882,7 +1882,7 @@ impl EditorApp {
         // the camera.
         let mut at = dray.origin + dray.dir * 10.0;
         let ground = if self.cam.mode_2d { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-        if let Some(hit) = self.raycast_scene(&dray, &HashSet::new()) {
+        if let Some(hit) = self.raycast_scene(&dray, &FastSet::default()) {
             at = hit.point;
         } else if let Some(t) = ray_plane(&dray, Vec3::ZERO, ground)
             && t > 0.0

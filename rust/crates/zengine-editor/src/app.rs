@@ -7,13 +7,13 @@
 //! (`app.timeline_window`, `app.version_control`, ...).
 
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
 use zengine_assets::AssetDatabase;
-use zengine_core::{Json, ObjectId, log, log_error, log_info, log_warn};
+use zengine_core::{FastSet, Json, ObjectId, log, log_error, log_info, log_warn};
 use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState};
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_platform::{DirectoryWatcher, FrameLimiter, Window};
@@ -514,8 +514,8 @@ pub struct EditorApp {
     pub layer_hidden: u32,
     pub layer_locked: u32,
     /// Editor-only visibility and pickability of objects (persisted per scene).
-    pub scene_hidden: HashSet<ObjectId>,
-    pub scene_pick_locked: HashSet<ObjectId>,
+    pub scene_hidden: FastSet<ObjectId>,
+    pub scene_pick_locked: FastSet<ObjectId>,
     pub scene_hovered: bool,
     pub scene_focused: bool,
     pub game_hovered: bool,
@@ -709,8 +709,8 @@ impl EditorApp {
             scene_fx: SceneFx::default(),
             layer_hidden: 0,
             layer_locked: 0,
-            scene_hidden: HashSet::new(),
-            scene_pick_locked: HashSet::new(),
+            scene_hidden: FastSet::default(),
+            scene_pick_locked: FastSet::default(),
             scene_hovered: false,
             scene_focused: false,
             game_hovered: false,
