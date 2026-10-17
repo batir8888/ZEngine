@@ -11,24 +11,23 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
-use zengine_core::Json;
+use zengine_core::{FastMap, Json};
 use zengine_math::Vec2;
 
 use super::events::{Event, EventType, PickingMode};
 use super::geometry::{Affine, Rect};
-use super::layout::MeasureMode;
+use super::layout::{FlexState, MeasureMode};
 use super::paint::Painter;
 use super::panel::PanelInner;
 use super::style::{
-    ComputedStyle, Declaration, Ease, Prop, StyleSheet, Token, ancestor_pseudo_mask, parse_declarations, pseudo,
-    tokens_text,
+    ComputedStyle, Declaration, Ease, Prop, StyleSheet, Token, ancestor_pseudo_mask, class_affects_descendants,
+    name_affects_descendants, parse_declarations, pseudo, tokens_text,
 };
 use super::util::atoi;
 
@@ -284,6 +283,11 @@ pub(crate) struct NodeData {
     pub sheets: Vec<Rc<StyleSheet>>,
     pub style: Rc<ComputedStyle>,
     pub style_dirty: bool,
+    /// Some descendant has `style_dirty` (restyling skips clean subtrees). Set on every ancestor of a dirty
+    /// element until the next restyle.
+    pub child_style_dirty: bool,
+    /// The style copies a non-inherited property of the parent (`inherit`).
+    pub style_uses_parent: bool,
     pub has_style: bool,
     pub pseudo: u32,
     pub enabled_self: bool,
@@ -305,6 +309,8 @@ pub(crate) struct NodeData {
     pub live_content: bool,
     /// Results of `Kind::measure` since the element last changed: (width, mode, height, mode) -> size.
     pub measure_cache: Vec<(f32, MeasureMode, f32, MeasureMode, Vec2)>,
+    /// Layout results and caches kept between layout passes.
+    pub flex: FlexState,
 }
 
 impl Default for NodeData {
@@ -322,6 +328,8 @@ impl Default for NodeData {
             sheets: Vec::new(),
             style: Rc::new(ComputedStyle::default()),
             style_dirty: true,
+            child_style_dirty: false,
+            style_uses_parent: false,
             has_style: false,
             pseudo: 0,
             enabled_self: true,
@@ -340,6 +348,7 @@ impl Default for NodeData {
             gvc: None,
             live_content: false,
             measure_cache: Vec::new(),
+            flex: FlexState::default(),
         }
     }
 }
@@ -350,14 +359,20 @@ pub(crate) struct Node {
 }
 
 struct Registry {
-    nodes: HashMap<u32, Rc<Node>>,
+    nodes: FastMap<u32, Rc<Node>>,
     next: u32,
 }
 
 thread_local! {
     // Elements are owned by the thread that created them (like the C++ handle map, never freed).
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry { nodes: HashMap::new(), next: 1 });
+    static REGISTRY: RefCell<Registry> = RefCell::new(Registry { nodes: FastMap::default(), next: 1 });
     static NEXT_CALLBACK: Cell<i32> = const { Cell::new(1) };
+    /// A trickle-down GeometryChanged callback was registered (ancestors then hear about layout changes below).
+    static GEOMETRY_TRICKLE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn geometry_trickle_used() -> bool {
+    GEOMETRY_TRICKLE.with(Cell::get)
 }
 
 fn create_node(kind: Box<dyn Kind>) -> u32 {
@@ -485,6 +500,7 @@ impl<T: ?Sized> Handle<T> {
             d.children.insert(index, raw.el());
             // Leaves with a measure function cannot get layout children.
             d.measure_cache.clear();
+            d.flex.dirty = true;
             d.panel.upgrade()
         };
         cn.d.borrow_mut().parent = Some(self.el());
@@ -597,7 +613,12 @@ impl<T: ?Sized> Handle<T> {
             c.set_panel(p);
         }
         if let Some(p) = p {
-            node.d.borrow_mut().style_dirty = true;
+            {
+                let mut d = node.d.borrow_mut();
+                d.style_dirty = true;
+                d.child_style_dirty = true;
+            }
+            self.flag_ancestors_style_dirty();
             p.request_style();
             node.kind.on_attach(self.el());
             let mut ev = Event::new(EventType::AttachToPanel);
@@ -621,8 +642,15 @@ impl<T: ?Sized> Handle<T> {
         self.node().d.borrow().name.clone()
     }
     pub fn set_name(self, n: &str) {
-        self.node().d.borrow_mut().name = n.to_string();
-        self.mark_dirty_style();
+        let old = std::mem::replace(&mut self.node().d.borrow_mut().name, n.to_string());
+        if old == n {
+            return;
+        }
+        if name_affects_descendants(&old) || name_affects_descendants(n) {
+            self.mark_dirty_style();
+        } else {
+            self.mark_dirty_style_self();
+        }
     }
     pub fn tooltip(self) -> String {
         self.node().d.borrow().tooltip.clone()
@@ -648,7 +676,7 @@ impl<T: ?Sized> Handle<T> {
             return;
         }
         self.node().d.borrow_mut().classes.push(c.to_string());
-        self.mark_dirty_style();
+        self.mark_dirty_class(c);
     }
     pub fn remove_class(self, c: &str) {
         let node = self.node();
@@ -663,8 +691,12 @@ impl<T: ?Sized> Handle<T> {
             }
         };
         if removed {
-            self.mark_dirty_style();
+            self.mark_dirty_class(c);
         }
+    }
+    /// Restyles after a class change: the subtree when sheets use the class in an ancestor position.
+    fn mark_dirty_class(self, c: &str) {
+        if class_affects_descendants(c) { self.mark_dirty_style() } else { self.mark_dirty_style_self() }
     }
     pub fn enable_class(self, c: &str, on: bool) {
         if on { self.add_class(c) } else { self.remove_class(c) }
@@ -683,8 +715,12 @@ impl<T: ?Sized> Handle<T> {
         if node.d.borrow().classes.is_empty() {
             return;
         }
-        node.d.borrow_mut().classes.clear();
-        self.mark_dirty_style();
+        let classes = std::mem::take(&mut node.d.borrow_mut().classes);
+        if classes.iter().any(|c| class_affects_descendants(c)) {
+            self.mark_dirty_style();
+        } else {
+            self.mark_dirty_style_self();
+        }
     }
 
     /// Inline style property ("" removes it).
@@ -709,11 +745,16 @@ impl<T: ?Sized> Handle<T> {
             nd.inline.retain(|x| x.name != property);
             nd.inline.extend(d);
         }
-        self.mark_dirty_style();
+        self.mark_dirty_style_self();
     }
     pub fn set_inline_style(self, css: &str) {
-        self.node().d.borrow_mut().inline = parse_declarations(css, None);
-        self.mark_dirty_style();
+        let d = parse_declarations(css, None);
+        let node = self.node();
+        if node.d.borrow().inline == d {
+            return;
+        }
+        node.d.borrow_mut().inline = d;
+        self.mark_dirty_style_self();
     }
     pub fn inline_style_text(self) -> String {
         let node = self.node();
@@ -767,14 +808,7 @@ impl<T: ?Sized> Handle<T> {
         if state & ancestor_pseudo_mask() != 0 {
             self.mark_dirty_style();
         } else {
-            let p = {
-                let mut d = node.d.borrow_mut();
-                d.style_dirty = true;
-                d.panel.upgrade()
-            };
-            if let Some(p) = p {
-                p.request_style();
-            }
+            self.mark_dirty_style_self();
         }
     }
 
@@ -859,12 +893,24 @@ impl<T: ?Sized> Handle<T> {
             j[key] = v.into();
         });
     }
-    /// Offset applied after layout (scrolling); call `mark_dirty_layout` after changing.
+    /// Offset applied after layout (scrolling). Changing it moves the subtree on the next update without a
+    /// layout pass.
     pub fn extra_translate(self) -> Vec2 {
         self.node().d.borrow().extra_translate
     }
     pub fn set_extra_translate(self, t: Vec2) {
-        self.node().d.borrow_mut().extra_translate = t;
+        let p = {
+            let node = self.node();
+            let mut d = node.d.borrow_mut();
+            if d.extra_translate == t {
+                return;
+            }
+            d.extra_translate = t;
+            d.panel.upgrade()
+        };
+        if let Some(p) = p {
+            p.request_transforms();
+        }
     }
 
     // -------------------------------------------------------------- layout results
@@ -921,14 +967,58 @@ impl<T: ?Sized> Handle<T> {
             d.measure_cache.clear();
             d.panel.upgrade()
         };
+        self.invalidate_layout();
         if let Some(p) = p {
             p.request_layout();
         }
     }
+    /// Drops the kept layout results of the element and its ancestors (their sizes may depend on it).
+    pub(crate) fn invalidate_layout(self) {
+        let mut a = Some(self.el());
+        while let Some(x) = a {
+            let node = x.node();
+            let mut d = node.d.borrow_mut();
+            d.flex.dirty = true;
+            a = d.parent;
+        }
+    }
+    /// Restyles the element and its subtree (class, name or sheet changes that selectors of descendants see).
     pub fn mark_dirty_style(self) {
-        self.el().visit(&mut |e| e.node().d.borrow_mut().style_dirty = true);
+        self.el().visit_live(&mut |e| {
+            let node = e.node();
+            let mut d = node.d.borrow_mut();
+            d.style_dirty = true;
+            d.child_style_dirty = true;
+        });
+        self.flag_ancestors_style_dirty();
         if let Some(p) = self.panel() {
             p.request_style();
+        }
+    }
+    /// Restyles the element only (inline styles, pseudo states and classes no selector uses for descendants);
+    /// children follow when inherited properties change.
+    pub(crate) fn mark_dirty_style_self(self) {
+        let p = {
+            let node = self.node();
+            let mut d = node.d.borrow_mut();
+            d.style_dirty = true;
+            d.panel.upgrade()
+        };
+        self.flag_ancestors_style_dirty();
+        if let Some(p) = p {
+            p.request_style();
+        }
+    }
+    fn flag_ancestors_style_dirty(self) {
+        let mut a = self.parent();
+        while let Some(x) = a {
+            let node = x.node();
+            let mut d = node.d.borrow_mut();
+            if d.child_style_dirty {
+                break;
+            }
+            d.child_style_dirty = true;
+            a = d.parent;
         }
     }
 
@@ -948,6 +1038,9 @@ impl<T: ?Sized> Handle<T> {
             c.set(id + 1);
             id
         });
+        if trickle_down && ty == EventType::GeometryChanged {
+            GEOMETRY_TRICKLE.with(|g| g.set(true));
+        }
         self.node().d.borrow_mut().callbacks.push(Callback { id, ty, trickle: trickle_down, f: Rc::new(f) });
         id
     }
@@ -956,6 +1049,9 @@ impl<T: ?Sized> Handle<T> {
     }
     pub(crate) fn callbacks(self) -> Vec<Callback> {
         self.node().d.borrow().callbacks.clone()
+    }
+    pub(crate) fn has_callback(self, ty: EventType) -> bool {
+        self.node().d.borrow().callbacks.iter().any(|c| c.ty == ty)
     }
     /// Dispatches with this element as the target.
     pub fn send_event(self, ev: &mut Event) {
@@ -1059,6 +1155,18 @@ impl<T: ?Sized> Handle<T> {
         f(self.el());
         for c in self.children() {
             c.visit(f);
+        }
+    }
+    /// `visit` without copying child lists, for visitors that do not add or remove elements.
+    pub(crate) fn visit_live(self, f: &mut dyn FnMut(Element)) {
+        f(self.el());
+        let node = self.node();
+        let mut i = 0;
+        loop {
+            let c = node.d.borrow().children.get(i).copied();
+            let Some(c) = c else { break };
+            c.visit_live(f);
+            i += 1;
         }
     }
     /// First element of the subtree by name, class and type name (empty = any).

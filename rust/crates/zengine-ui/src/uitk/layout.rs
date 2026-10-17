@@ -4,7 +4,9 @@
 //! leaves, and rounding to the pixel grid (point scale factor 1).
 //!
 //! The element tree is copied into a flat node list for each layout pass; results are written back to the
-//! elements (layout rect and padding + border for `content_rect`).
+//! elements (layout rect and padding + border for `content_rect`). Like Yoga's nodes, elements keep their
+//! unrounded results and measurement caches between passes ([`FlexState`]): an element whose subtree did not
+//! change since the last pass (it is not `dirty`) answers from its caches instead of laying out its children again.
 
 use std::rc::Rc;
 
@@ -176,14 +178,46 @@ fn flex_dir(s: &ComputedStyle) -> (usize, bool) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Cached {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cached {
     aw: f32,
     ah: f32,
     wm: MeasureMode,
     hm: MeasureMode,
+    /// Owner size (percentages): part of the key since the results outlive the pass.
+    ow: f32,
+    oh: f32,
     w: f32,
     h: f32,
+}
+
+/// The layout state an element keeps between passes (Yoga keeps it in its node). `dirty`: the element or
+/// something under it changed since the last pass, so the rest is stale.
+#[derive(Clone, Debug)]
+pub(crate) struct FlexState {
+    pub dirty: bool,
+    pos: [f32; 4],
+    measured: [f32; 2],
+    dim: [f32; 2],
+    padding: [f32; 4],
+    border: [f32; 4],
+    cache: Vec<Cached>,
+    layout_cache: Option<Cached>,
+}
+
+impl Default for FlexState {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            pos: [0.0; 4],
+            measured: [UNDEF; 2],
+            dim: [0.0; 2],
+            padding: [0.0; 4],
+            border: [0.0; 4],
+            cache: Vec::new(),
+            layout_cache: None,
+        }
+    }
 }
 
 struct LNode {
@@ -235,6 +269,8 @@ pub(crate) fn calculate_layout(root: Element, width: f32, height: f32) -> Vec<(R
     let mut t = Flex { nodes: Vec::new() };
     t.build(root, true);
     t.calculate(0, width, height);
+    t.save();
+    t.round(0, 0.0, 0.0);
     t.nodes
         .iter()
         .map(|n| {
@@ -250,33 +286,62 @@ struct Flex {
 impl Flex {
     fn build(&mut self, e: Element, root: bool) -> usize {
         let node = node_of(e);
-        let (style, children) = {
+        let (style, count) = {
             let d = node.d.borrow();
-            (d.style.clone(), d.children.clone())
+            (d.style.clone(), d.children.len())
         };
-        let measure = children.is_empty() && node.kind.has_measure(e);
+        let measure = count == 0 && node.kind.has_measure(e);
+        // The previous results, unless the element changed since; marks set during this pass stay visible.
+        let state = {
+            let mut d = node.d.borrow_mut();
+            let clean = FlexState { dirty: false, ..FlexState::default() };
+            let st = std::mem::replace(&mut d.flex, clean);
+            if st.dirty { FlexState::default() } else { st }
+        };
         let i = self.nodes.len();
         self.nodes.push(LNode {
             e,
             s: style,
-            children: Vec::new(),
+            children: Vec::with_capacity(count),
             root,
             measure,
-            pos: [0.0; 4],
-            measured: [UNDEF; 2],
-            dim: [0.0; 2],
-            padding: [0.0; 4],
-            border: [0.0; 4],
+            pos: state.pos,
+            measured: state.measured,
+            dim: state.dim,
+            padding: state.padding,
+            border: state.border,
             basis: UNDEF,
             line: 0,
-            cache: Vec::new(),
-            layout_cache: None,
+            cache: state.cache,
+            layout_cache: state.layout_cache,
         });
-        for c in children {
+        for k in 0..count {
+            let c = node.d.borrow().children[k];
             let ci = self.build(c, false);
             self.nodes[i].children.push(ci);
         }
         i
+    }
+
+    /// Keeps the unrounded results and caches on the elements for the next pass.
+    fn save(&mut self) {
+        for n in &mut self.nodes {
+            let node = node_of(n.e);
+            let mut d = node.d.borrow_mut();
+            if d.flex.dirty {
+                continue; // changed during the pass (a measure function): recomputed next time
+            }
+            d.flex = FlexState {
+                dirty: false,
+                pos: n.pos,
+                measured: n.measured,
+                dim: n.dim,
+                padding: n.padding,
+                border: n.border,
+                cache: std::mem::take(&mut n.cache),
+                layout_cache: n.layout_cache,
+            };
+        }
     }
 
     fn calculate(&mut self, n: usize, owner_w: f32, owner_h: f32) {
@@ -293,7 +358,6 @@ impl Flex {
         }
         self.layout(n, sizes[0].0, sizes[1].0, sizes[0].1, sizes[1].1, owner_w, owner_h, true);
         self.set_position(n, owner_w, owner_h);
-        self.round(n, 0.0, 0.0);
     }
 
     fn round(&mut self, n: usize, abs_left: f64, abs_top: f64) {
@@ -318,7 +382,8 @@ impl Flex {
         node.pos[1] = r(top) as f32;
         node.dim[0] = (r(al + w) - r(al)) as f32;
         node.dim[1] = (r(at + h) - r(at)) as f32;
-        for c in node.children.clone() {
+        for k in 0..self.nodes[n].children.len() {
+            let c = self.nodes[n].children[k];
             self.round(c, al, at);
         }
     }
@@ -339,7 +404,11 @@ impl Flex {
         node.measured = [0.0; 2];
         node.padding = [0.0; 4];
         node.border = [0.0; 4];
-        for c in node.children.clone() {
+        // The kept results no longer describe the subtree (Yoga resets the whole layout record).
+        node.cache.clear();
+        node.layout_cache = None;
+        for k in 0..self.nodes[n].children.len() {
+            let c = self.nodes[n].children[k];
             self.zero_out(c);
         }
     }
@@ -366,7 +435,10 @@ impl Flex {
         oh: f32,
         perform: bool,
     ) {
-        let matches = |c: &Cached| inexact_eq(c.aw, aw) && inexact_eq(c.ah, ah) && c.wm == wm && c.hm == hm;
+        let same = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+        let matches = |c: &Cached| {
+            inexact_eq(c.aw, aw) && inexact_eq(c.ah, ah) && c.wm == wm && c.hm == hm && same(c.ow, ow) && same(c.oh, oh)
+        };
         let cached = {
             let node = &self.nodes[n];
             if node.measure {
@@ -383,7 +455,7 @@ impl Flex {
         } else {
             self.layout_impl(n, aw, ah, wm, hm, ow, oh, perform);
             let node = &mut self.nodes[n];
-            let entry = Cached { aw, ah, wm, hm, w: node.measured[0], h: node.measured[1] };
+            let entry = Cached { aw, ah, wm, hm, ow, oh, w: node.measured[0], h: node.measured[1] };
             if perform {
                 node.layout_cache = Some(entry);
             } else {

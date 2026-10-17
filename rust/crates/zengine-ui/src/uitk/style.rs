@@ -1,14 +1,17 @@
 //! USS: tokenizer, style sheet parser, selector matching, computed styles, the cascade and transitions
 //! (UITKStyle.cpp).
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, RwLock};
 
 use zengine_assets::AssetDatabase;
+use zengine_core::{FastMap, FastSet};
 use zengine_math::{Color, RAD2DEG, Vec2};
 
-use super::element::{Element, node_of};
+use super::element::{Element, NodeData, node_of};
 use super::util::{fmt_g, strtof};
 
 // ------------------------------------------------------------------ lengths and tokens
@@ -314,6 +317,71 @@ pub struct StyleSheet {
     /// `@import url(...)` paths, already resolved.
     pub imports: Vec<String>,
     pub imported_sheets: Vec<Rc<StyleSheet>>,
+    /// Selector lookup over the rules and imports, built on first use (sheets are immutable once shared).
+    index: OnceCell<RuleIndex>,
+}
+
+/// A selector of a sheet's cascade: `order` counts rules over the imports (depth first) and then the sheet's own.
+#[derive(Clone, Copy, Debug)]
+struct IndexEntry {
+    order: u32,
+    /// 0: the sheet itself, k: `RuleIndex::sources[k - 1]`.
+    src: u32,
+    rule: u32,
+    selector: u32,
+}
+
+/// The selectors of a sheet (and its imports) by the most selective key of their rightmost compound selector
+/// (#name, then .class, then type, else universal): an element only tests the selectors it can match.
+#[derive(Debug, Default)]
+struct RuleIndex {
+    sources: Vec<Rc<StyleSheet>>,
+    rule_count: u32,
+    by_name: FastMap<String, Vec<IndexEntry>>,
+    by_class: FastMap<String, Vec<IndexEntry>>,
+    by_type: FastMap<String, Vec<IndexEntry>>,
+    universal: Vec<IndexEntry>,
+}
+
+impl RuleIndex {
+    fn build(sheet: &StyleSheet) -> RuleIndex {
+        fn add(sh: &StyleSheet, src: u32, ix: &mut RuleIndex) {
+            for imp in &sh.imported_sheets {
+                ix.sources.push(imp.clone());
+                let s = ix.sources.len() as u32;
+                add(imp, s, ix);
+            }
+            for (ri, r) in sh.rules.iter().enumerate() {
+                let order = ix.rule_count;
+                ix.rule_count += 1;
+                for (si, cs) in r.selectors.iter().enumerate() {
+                    let Some(last) = cs.parts.last() else { continue };
+                    let entry = IndexEntry { order, src, rule: ri as u32, selector: si as u32 };
+                    if !last.id.is_empty() {
+                        ix.by_name.entry(last.id.clone()).or_default().push(entry);
+                    } else if let Some(c) = last.classes.first() {
+                        ix.by_class.entry(c.clone()).or_default().push(entry);
+                    } else if !last.ty.is_empty() {
+                        ix.by_type.entry(last.ty.clone()).or_default().push(entry);
+                    } else {
+                        ix.universal.push(entry);
+                    }
+                }
+            }
+        }
+        let mut ix = RuleIndex::default();
+        add(sheet, 0, &mut ix);
+        ix
+    }
+    fn sheet<'a>(&'a self, own: &'a StyleSheet, src: u32) -> &'a StyleSheet {
+        if src == 0 { own } else { &self.sources[src as usize - 1] }
+    }
+}
+
+impl StyleSheet {
+    fn index(&self) -> &RuleIndex {
+        self.index.get_or_init(|| RuleIndex::build(self))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -703,6 +771,40 @@ pub(crate) fn ancestor_pseudo_mask() -> u32 {
     ANCESTOR_PSEUDO_MASK.load(Ordering::Relaxed)
 }
 
+/// Classes and names used by sheets in ancestor positions (".a .b", "#n > .b"): changing them restyles
+/// descendants; other class and name changes only restyle the element itself.
+#[derive(Default)]
+struct AncestorKeys {
+    classes: FastSet<String>,
+    names: FastSet<String>,
+}
+static ANCESTOR_KEYS: LazyLock<RwLock<AncestorKeys>> = LazyLock::new(Default::default);
+
+fn note_ancestor_keys(parts: &[SimpleSelector]) {
+    let known = {
+        let k = ANCESTOR_KEYS.read().unwrap_or_else(|e| e.into_inner());
+        parts
+            .iter()
+            .all(|p| p.classes.iter().all(|c| k.classes.contains(c)) && (p.id.is_empty() || k.names.contains(&p.id)))
+    };
+    if known {
+        return;
+    }
+    let mut k = ANCESTOR_KEYS.write().unwrap_or_else(|e| e.into_inner());
+    for p in parts {
+        k.classes.extend(p.classes.iter().cloned());
+        if !p.id.is_empty() {
+            k.names.insert(p.id.clone());
+        }
+    }
+}
+pub(crate) fn class_affects_descendants(c: &str) -> bool {
+    ANCESTOR_KEYS.read().unwrap_or_else(|e| e.into_inner()).classes.contains(c)
+}
+pub(crate) fn name_affects_descendants(n: &str) -> bool {
+    !n.is_empty() && ANCESTOR_KEYS.read().unwrap_or_else(|e| e.into_inner()).names.contains(n)
+}
+
 #[allow(unused_assignments)]
 fn parse_selector(text: &str) -> Result<ComplexSelector, String> {
     let b = text.as_bytes();
@@ -813,6 +915,7 @@ fn parse_selector(text: &str) -> Result<ComplexSelector, String> {
     if ancestor != 0 {
         note_ancestor_pseudo(ancestor);
     }
+    note_ancestor_keys(&out.parts[..out.parts.len() - 1]);
     Ok(out)
 }
 
@@ -1717,6 +1820,54 @@ pub fn set_animatable(s: &mut ComputedStyle, p: Prop, v: &[f32; 4]) {
     }
 }
 
+/// Properties that change the flex layout or the measured size of text and images.
+pub(crate) fn layout_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    a.display_none != b.display_none
+        || a.overflow_hidden != b.overflow_hidden
+        || a.absolute != b.absolute
+        || a.left != b.left
+        || a.top != b.top
+        || a.right != b.right
+        || a.bottom != b.bottom
+        || a.width != b.width
+        || a.height != b.height
+        || a.min_width != b.min_width
+        || a.min_height != b.min_height
+        || a.max_width != b.max_width
+        || a.max_height != b.max_height
+        || a.flex_direction != b.flex_direction
+        || a.flex_wrap != b.flex_wrap
+        || a.flex_grow != b.flex_grow
+        || a.flex_shrink != b.flex_shrink
+        || a.flex_basis != b.flex_basis
+        || a.align_items != b.align_items
+        || a.align_self != b.align_self
+        || a.align_content != b.align_content
+        || a.justify_content != b.justify_content
+        || a.margin != b.margin
+        || a.padding != b.padding
+        || a.border_width != b.border_width
+        || a.background_image != b.background_image
+        || a.scale_mode != b.scale_mode
+        || a.font_size != b.font_size
+        || a.font != b.font
+        || a.font_style != b.font_style
+        || a.text_align != b.text_align
+        || a.no_wrap != b.no_wrap
+        || a.ellipsis != b.ellipsis
+        || a.letter_spacing != b.letter_spacing
+        || a.slice != b.slice
+}
+
+/// Properties of the element's transform (applied after layout).
+pub(crate) fn transform_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    a.rotate != b.rotate || a.scale != b.scale || a.translate != b.translate || a.origin != b.origin
+}
+
+pub(crate) fn affects_transform(p: Prop) -> bool {
+    matches!(p, Prop::Rotate | Prop::Scale | Prop::Translate)
+}
+
 pub fn affects_layout(p: Prop) -> bool {
     use Prop as P;
     !matches!(
@@ -1761,12 +1912,10 @@ pub fn ease_value(e: Ease, t: f32) -> f32 {
 
 // ------------------------------------------------------------------ matching
 
-fn match_simple(s: &SimpleSelector, e: Element) -> bool {
-    let node = node_of(e);
-    if !s.ty.is_empty() && s.ty != node.kind.type_name() {
+fn match_simple_data(s: &SimpleSelector, ty: &str, d: &NodeData) -> bool {
+    if !s.ty.is_empty() && s.ty != ty {
         return false;
     }
-    let d = node.d.borrow();
     if !s.id.is_empty() && s.id != d.name {
         return false;
     }
@@ -1777,24 +1926,33 @@ fn match_simple(s: &SimpleSelector, e: Element) -> bool {
     (ps & s.pseudo) == s.pseudo && (ps & s.not_pseudo) == 0
 }
 
+/// Parts `..=part` of `sel` match `e` and its ancestors.
 fn match_from(sel: &ComplexSelector, part: usize, e: Option<Element>) -> bool {
     let Some(e) = e else { return false };
-    if !match_simple(&sel.parts[part], e) {
+    let node = node_of(e);
+    let d = node.d.borrow();
+    match_part(sel, part, node.kind.type_name(), &d)
+}
+
+/// `match_from` for an element whose data is already borrowed.
+fn match_part(sel: &ComplexSelector, part: usize, ty: &str, d: &NodeData) -> bool {
+    if !match_simple_data(&sel.parts[part], ty, d) {
         return false;
     }
     if part == 0 {
         return true;
     }
-    let comb = sel.combinators[part - 1];
-    if comb == '>' {
-        return match_from(sel, part - 1, e.parent());
+    if sel.combinators[part - 1] == '>' {
+        return match_from(sel, part - 1, d.parent);
     }
-    let mut a = e.parent();
+    let mut a = d.parent;
     while let Some(x) = a {
-        if match_from(sel, part - 1, Some(x)) {
+        let node = node_of(x);
+        let xd = node.d.borrow();
+        if match_part(sel, part - 1, node.kind.type_name(), &xd) {
             return true;
         }
-        a = x.parent();
+        a = xd.parent;
     }
     false
 }
@@ -1949,6 +2107,16 @@ pub fn matched_rules(e: Element) -> Vec<MatchedRule> {
 
 /// Resolves the style of `e` from the sheets (in cascade order) and its inline declarations.
 pub fn compute_style(e: Element, parent: Option<&ComputedStyle>, sheets: &[Rc<StyleSheet>]) -> ComputedStyle {
+    compute_style_ex(e, parent, sheets).0
+}
+
+/// `compute_style`, and whether the result copies a non-inherited property of the parent (`inherit`): the
+/// element then has to be restyled whenever the parent's style changes, not only its inherited properties.
+pub(crate) fn compute_style_ex(
+    e: Element,
+    parent: Option<&ComputedStyle>,
+    sheets: &[Rc<StyleSheet>],
+) -> (ComputedStyle, bool) {
     let mut out = ComputedStyle::default();
     if let Some(p) = parent {
         out.color = p.color;
@@ -1961,34 +2129,41 @@ pub fn compute_style(e: Element, parent: Option<&ComputedStyle>, sheets: &[Rc<St
         out.hidden = p.hidden;
         out.variables = p.variables.clone();
     }
-    // (specificity, order, rule, sheet)
-    type Match<'a> = (i32, i32, &'a StyleRule, &'a StyleSheet);
-    fn add_sheet<'a>(sh: &'a StyleSheet, e: Element, order: &mut i32, matches: &mut Vec<Match<'a>>) {
-        for imp in &sh.imported_sheets {
-            add_sheet(imp, e, order, matches);
-        }
-        for r in &sh.rules {
-            let mut best = -1;
-            for cs in &r.selectors {
-                if cs.specificity > best && selector_matches(cs, e) {
-                    best = cs.specificity;
-                }
-            }
-            if best >= 0 {
-                matches.push((best, *order, r, sh));
-            }
-            *order += 1;
-        }
-    }
-    let mut matches: Vec<Match> = Vec::new();
-    let mut order = 0;
-    for sh in sheets {
-        add_sheet(sh, e, &mut order, &mut matches);
-    }
-    matches.sort_by_key(|m| (m.0, m.1));
-    let rules: Vec<(&StyleRule, &StyleSheet)> = matches.iter().map(|m| (m.2, m.3)).collect();
     let node = node_of(e);
     let d = node.d.borrow();
+    let ty = node.kind.type_name();
+    // Matching rules: (specificity, cascade order, rule, sheet). Only the selectors indexed under the element's
+    // name, classes and type (and universal ones) can match; a rule counts once, with its most specific match.
+    type Match<'a> = (i32, u32, &'a StyleRule, &'a StyleSheet);
+    let mut matches: Vec<Match> = Vec::new();
+    let mut base = 0u32;
+    for sh in sheets {
+        let ix = sh.index();
+        let mut test = |entries: Option<&Vec<IndexEntry>>| {
+            for en in entries.into_iter().flatten() {
+                let src = ix.sheet(sh, en.src);
+                let rule = &src.rules[en.rule as usize];
+                let cs = &rule.selectors[en.selector as usize];
+                if match_part(cs, cs.parts.len() - 1, ty, &d) {
+                    matches.push((cs.specificity, base + en.order, rule, src));
+                }
+            }
+        };
+        if !d.name.is_empty() {
+            test(ix.by_name.get(d.name.as_str()));
+        }
+        for c in &d.classes {
+            test(ix.by_class.get(c.as_str()));
+        }
+        test(ix.by_type.get(ty));
+        test(Some(&ix.universal));
+        base += ix.rule_count;
+    }
+    // One entry per rule (several of its selectors may match), then the cascade.
+    matches.sort_unstable_by_key(|m| (m.1, std::cmp::Reverse(m.0)));
+    matches.dedup_by_key(|m| m.1);
+    matches.sort_unstable_by_key(|m| (m.0, m.1));
+    let rules: Vec<(&StyleRule, &StyleSheet)> = matches.iter().map(|m| (m.2, m.3)).collect();
     let inline = &d.inline;
     // Variables first (they may be used by any declaration of this element).
     let mut own: Option<Variables> = None;
@@ -2002,17 +2177,26 @@ pub fn compute_style(e: Element, parent: Option<&ComputedStyle>, sheets: &[Rc<St
         out.variables = Some(Rc::new(v));
     }
     let vars = out.variables.clone();
-    let apply = |out: &mut ComputedStyle, decl: &Declaration, base: &str| {
+    let mut uses_parent = false;
+    let mut apply = |out: &mut ComputedStyle, decl: &Declaration, base: &str| {
         if decl.name.starts_with("--") {
             return;
         }
-        if decl.has_var {
-            let mut tmp = Vec::new();
+        let mut tmp = Vec::new();
+        let value = if decl.has_var {
             substitute_vars(&decl.value, vars.as_deref(), &mut tmp, 0);
-            apply_property(out, &decl.name, decl.prop, &tmp, base, parent);
+            &tmp
         } else {
-            apply_property(out, &decl.name, decl.prop, &decl.value, base, parent);
+            &decl.value
+        };
+        if let (Some(p), Some(t)) = (decl.prop, value.first())
+            && !prop_inherited(p)
+            && t.ty == TokenType::Ident
+            && t.text == "inherit"
+        {
+            uses_parent = true;
         }
+        apply_property(out, &decl.name, decl.prop, value, base, parent);
     };
     for (r, sh) in &rules {
         for decl in &r.declarations {
@@ -2022,5 +2206,5 @@ pub fn compute_style(e: Element, parent: Option<&ComputedStyle>, sheets: &[Rc<St
     for decl in inline {
         apply(&mut out, decl, "");
     }
-    out
+    (out, uses_parent)
 }
