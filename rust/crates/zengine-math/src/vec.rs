@@ -19,18 +19,21 @@ impl Vec2 {
 
 impl Add for Vec2 {
     type Output = Vec2;
+    #[inline]
     fn add(self, o: Vec2) -> Vec2 {
         Vec2::new(self.x + o.x, self.y + o.y)
     }
 }
 impl Sub for Vec2 {
     type Output = Vec2;
+    #[inline]
     fn sub(self, o: Vec2) -> Vec2 {
         Vec2::new(self.x - o.x, self.y - o.y)
     }
 }
 impl Mul<f32> for Vec2 {
     type Output = Vec2;
+    #[inline]
     fn mul(self, s: f32) -> Vec2 {
         Vec2::new(self.x * s, self.y * s)
     }
@@ -103,57 +106,67 @@ pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
 
 impl Add for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn add(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x + o.x, self.y + o.y, self.z + o.z)
     }
 }
 impl Sub for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn sub(self, o: Vec3) -> Vec3 {
         Vec3::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
 }
 impl Neg for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn neg(self) -> Vec3 {
         Vec3::new(-self.x, -self.y, -self.z)
     }
 }
 impl Mul<f32> for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn mul(self, s: f32) -> Vec3 {
         Vec3::new(self.x * s, self.y * s, self.z * s)
     }
 }
 impl Mul<Vec3> for f32 {
     type Output = Vec3;
+    #[inline]
     fn mul(self, v: Vec3) -> Vec3 {
         v * self
     }
 }
 impl Div<f32> for Vec3 {
     type Output = Vec3;
+    #[inline]
     fn div(self, s: f32) -> Vec3 {
         Vec3::new(self.x / s, self.y / s, self.z / s)
     }
 }
 impl AddAssign for Vec3 {
+    #[inline]
     fn add_assign(&mut self, o: Vec3) {
         *self = *self + o;
     }
 }
 impl SubAssign for Vec3 {
+    #[inline]
     fn sub_assign(&mut self, o: Vec3) {
         *self = *self - o;
     }
 }
 impl MulAssign<f32> for Vec3 {
+    #[inline]
     fn mul_assign(&mut self, s: f32) {
         *self = *self * s;
     }
 }
 impl Index<usize> for Vec3 {
     type Output = f32;
+    #[inline]
     fn index(&self, i: usize) -> &f32 {
         match i {
             0 => &self.x,
@@ -164,6 +177,7 @@ impl Index<usize> for Vec3 {
     }
 }
 impl IndexMut<usize> for Vec3 {
+    #[inline]
     fn index_mut(&mut self, i: usize) -> &mut f32 {
         match i {
             0 => &mut self.x,

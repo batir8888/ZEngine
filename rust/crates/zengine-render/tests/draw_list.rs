@@ -3,10 +3,8 @@
 //! the next frame, and one renderer can alternate between scenes. Structural edits patch the kept list: the draws
 //! must stay those of the scene, in its object order.
 
-use std::collections::HashSet;
-
 use zengine_assets::AssetDatabase;
-use zengine_core::ObjectId;
+use zengine_core::{FastSet, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -45,7 +43,7 @@ fn cube(s: &mut Scene, x: f32, material: &str) -> (ObjectId, ObjectId) {
     (go, mr)
 }
 
-fn view(hidden: Option<&HashSet<ObjectId>>, culling_mask: i32) -> ViewParams<'_> {
+fn view(hidden: Option<&FastSet<ObjectId>>, culling_mask: i32) -> ViewParams<'_> {
     let eye = Vec3::new(0.0, 0.0, -5.0);
     ViewParams {
         camera_pos: eye,
@@ -171,7 +169,7 @@ fn layers_hidden_objects_and_several_scenes() {
     assert_eq!(center(&mut r, &mut db, &mut a, &not_layer3, &mut rt), Seen::Red);
 
     // Editor visibility
-    let hidden: HashSet<ObjectId> = [go].into_iter().collect();
+    let hidden: FastSet<ObjectId> = [go].into_iter().collect();
     let without = view(Some(&hidden), -1);
     assert_eq!(center(&mut r, &mut db, &mut a, &without, &mut rt), Seen::Nothing);
     assert_eq!(center(&mut r, &mut db, &mut a, &all, &mut rt), Seen::Red);

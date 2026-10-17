@@ -312,9 +312,42 @@ impl GltfReader {
         Some((out, comps, n))
     }
 
+    /// Integer indices are read as integers (through f32, 32-bit indices above 2^24 would lose precision).
     fn read_indices(&self, accessor: i64) -> Option<Vec<u32>> {
-        let (f, comps, _) = self.read_floats(accessor)?;
-        (comps == 1).then(|| f.iter().map(|&v| v as u32).collect())
+        let a = array(&self.doc, "accessors").get(usize::try_from(accessor).ok()?)?;
+        let ct = int(a, "componentType", 5126);
+        let csize = match ct {
+            5121 => 1,
+            5123 => 2,
+            5125 => 4,
+            _ => {
+                let (f, comps, _) = self.read_floats(accessor)?;
+                return (comps == 1).then(|| f.iter().map(|&v| v as u32).collect());
+            }
+        };
+        if get_str(obj(a), "type", "SCALAR") != "SCALAR" {
+            return None;
+        }
+        let n = int(a, "count", 0).max(0) as usize;
+        let Some(bv) = a.get("bufferView") else { return Some(vec![0; n]) }; // all zeros
+        let (p, stride) = self.view(bv.as_i64().unwrap_or(-1))?;
+        let base = int(a, "byteOffset", 0).max(0) as usize;
+        let step = if stride > 0 { stride } else { csize };
+        if n > 0 && base.checked_add(step.checked_mul(n - 1)?)?.checked_add(csize)? > p.len() {
+            return None;
+        }
+        Some(
+            (0..n)
+                .map(|i| {
+                    let q = &p[base + step * i..];
+                    match csize {
+                        1 => q[0] as u32,
+                        2 => u16::from_le_bytes([q[0], q[1]]) as u32,
+                        _ => u32::from_le_bytes([q[0], q[1], q[2], q[3]]),
+                    }
+                })
+                .collect(),
+        )
     }
 }
 

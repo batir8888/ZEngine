@@ -4,12 +4,12 @@
 //! Port of the C++ `Renderer` (Direct3D 11) to wgpu. Draws of a pass are prepared first (pipeline, bind group,
 //! buffers) and then recorded into the pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
-use zengine_core::{Json, ObjectId, log_error, log_info};
+use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info};
 use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
@@ -71,7 +71,7 @@ pub struct ViewParams<'a> {
     /// HDR + image effects when `post.enabled` (not ported yet: ignored).
     pub post: PostSettings,
     /// Editor scene visibility: objects not drawn.
-    pub hidden: Option<&'a HashSet<ObjectId>>,
+    pub hidden: Option<&'a FastSet<ObjectId>>,
     /// Camera culling mask: objects on layers outside it are not drawn.
     pub culling_mask: i32,
     /// Editor Scene view switches: scene lights (off: one white directional light along `default_light_dir`),
@@ -390,7 +390,7 @@ pub struct Renderer {
     pipelines: PipelineCache,
     uniforms: Arena,
     streams: Arena,
-    bind_groups: HashMap<Vec<u64>, wgpu::BindGroup>,
+    bind_groups: FastMap<Vec<u64>, wgpu::BindGroup>,
     meshes: Cache<Mesh, GpuMesh>,
     textures: Cache<Texture, GpuTexture>,
     samplers: Samplers,
@@ -507,7 +507,7 @@ impl Renderer {
             pipelines: PipelineCache::default(),
             uniforms: Arena::uniforms(device),
             streams: Arena::vertices(device),
-            bind_groups: HashMap::new(),
+            bind_groups: FastMap::default(),
             meshes: Cache::default(),
             textures: Cache::default(),
             samplers: Samplers::new(device),
@@ -933,13 +933,13 @@ impl Renderer {
 
     // ------------------------------------------------------------------ scene
 
-    fn is_hidden(&self, scene: &Scene, go: ObjectId, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
+    fn is_hidden(&self, scene: &Scene, go: ObjectId, hidden: Option<&FastSet<ObjectId>>, mask: i32) -> bool {
         let layer = scene.get(go).map_or(0, |g| g.layer);
         self.hidden_by(go, layer, hidden, mask)
     }
 
     /// [`Renderer::is_hidden`] for an object whose layer is already known.
-    fn hidden_by(&self, go: ObjectId, layer: i32, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
+    fn hidden_by(&self, go: ObjectId, layer: i32, hidden: Option<&FastSet<ObjectId>>, mask: i32) -> bool {
         hidden.is_some_and(|h| h.contains(&go))
             || ((mask >> (layer & 31)) & 1) == 0
             || (!self.lod.hidden.is_empty() && self.lod.hidden.contains(&go))
@@ -1009,8 +1009,7 @@ impl Renderer {
         if capturing {
             let mut keep = Vec::new();
             for i in batch {
-                let ev = shadow_event(&self.draws[i]);
-                if self.capture.record(|| ev) {
+                if self.capture.record(|| shadow_event(&self.draws[i])) {
                     keep.push(i);
                 }
             }
@@ -1052,8 +1051,7 @@ impl Renderer {
         }
         // Skinned casters: one draw each with their bone palette (vertices are already in world space).
         for i in skinned {
-            let ev = shadow_event(&self.draws[i]);
-            if !self.capture.record(|| ev) {
+            if !self.capture.record(|| shadow_event(&self.draws[i])) {
                 continue;
             }
             let (gpu, skin) = (self.draws[i].gpu.clone(), self.draws[i].skin.clone().expect("skinned"));
@@ -1525,7 +1523,7 @@ impl Renderer {
         });
 
         // Material constants and textures, once per material per view.
-        let mut material_binds: HashMap<usize, MaterialBinds> = HashMap::new();
+        let mut material_binds: FastMap<usize, MaterialBinds> = FastMap::default();
         let mut material = |this: &mut Self, db: &mut AssetDatabase, mat: &Arc<Material>| {
             let key = Arc::as_ptr(mat) as usize;
             if let Some(m) = material_binds.get(&key) {
@@ -2034,14 +2032,17 @@ impl Renderer {
                 )
             })
         {
-            let mut all = std::mem::take(&mut self.lines_depth);
-            let depth_count = all.len() as u32;
-            all.append(&mut self.lines_overlay);
+            // Both lists keep their capacity across frames (taken for the upload, put back after).
+            let depth_count = self.lines_depth.len() as u32;
+            self.lines_depth.append(&mut self.lines_overlay);
+            let all = std::mem::take(&mut self.lines_depth);
             let stream = self.push_stream(bytemuck::cast_slice(&all));
+            let all_count = all.len() as u32;
+            self.lines_depth = all;
             let program = self.programs.line.clone();
             let (bind_group, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             for (first, count, depth) in
-                [(0, depth_count, DepthMode::Test), (depth_count, all.len() as u32 - depth_count, DepthMode::Off)]
+                [(0, depth_count, DepthMode::Test), (depth_count, all_count - depth_count, DepthMode::Off)]
             {
                 if count == 0 {
                     continue;

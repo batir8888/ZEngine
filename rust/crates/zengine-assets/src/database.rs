@@ -58,8 +58,8 @@ pub const BUILTIN_TEXTURES: [&str; 3] = ["White", "Checker", "Soft"];
 pub struct AssetDatabase {
     root: PathBuf,
     records: Vec<AssetRecord>,
-    by_guid: HashMap<Guid, usize>,
-    by_path: HashMap<String, usize>,
+    by_guid: FastMap<Guid, usize>,
+    by_path: FastMap<String, usize>,
     version: u64,
     cache_generation: u64,
     /// Bumped when an in-memory (transient) material is registered or removed.
@@ -73,7 +73,7 @@ pub struct AssetDatabase {
     provider: Option<Box<dyn SubAssetProvider>>,
 
     mesh_cache: FastMap<String, Option<Arc<Mesh>>>,
-    texture_cache: HashMap<String, Option<Arc<Texture>>>,
+    texture_cache: FastMap<String, Option<Arc<Texture>>>,
     material_cache: FastMap<String, Option<Arc<Material>>>,
     transient_materials: FastMap<String, Arc<Material>>,
     pub(crate) prefab_cache: HashMap<String, PrefabEntry>,
@@ -161,8 +161,8 @@ impl AssetDatabase {
         Self {
             root: PathBuf::new(),
             records: Vec::new(),
-            by_guid: HashMap::new(),
-            by_path: HashMap::new(),
+            by_guid: FastMap::default(),
+            by_path: FastMap::default(),
             version: 0,
             cache_generation: 0,
             transient_version: 0,
@@ -173,7 +173,7 @@ impl AssetDatabase {
             hooks: ImportHooks::default(),
             provider: None,
             mesh_cache: FastMap::default(),
-            texture_cache: HashMap::new(),
+            texture_cache: FastMap::default(),
             material_cache: FastMap::default(),
             transient_materials: FastMap::default(),
             prefab_cache: HashMap::new(),

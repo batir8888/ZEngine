@@ -3,12 +3,11 @@
 //! context menus, Scene view visibility / picking toggles and the prefab stage bar.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 
 use zengine_assets::prefab;
-use zengine_core::ObjectId;
+use zengine_core::{FastSet, ObjectId};
 use zengine_engine::Engine;
 use zengine_math::{Color, Vec2};
 use zengine_ui::uitk::{
@@ -52,8 +51,8 @@ struct Shared {
     filter: String,
     /// The prefab stage's light (not listed) while a stage is open.
     stage_light: Option<ObjectId>,
-    hidden: HashSet<ObjectId>,
-    locked: HashSet<ObjectId>,
+    hidden: FastSet<ObjectId>,
+    locked: FastSet<ObjectId>,
     hovered_row: u32,
     /// The selection the tree shows.
     last_selection: Vec<ObjectId>,

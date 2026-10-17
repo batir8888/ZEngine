@@ -980,7 +980,11 @@ impl PanelInner {
                 }
             }
         }
-        self.st.borrow_mut().repaint = true;
+        // Pointer movement is the bulk of the events and rarely changes the picture: hover styles restyle (which
+        // repaints) and handlers that draw from moving state mark the element dirty themselves. Other events repaint.
+        if !matches!(ev.ty, EventType::PointerMove | EventType::PointerEnter | EventType::PointerLeave) {
+            self.st.borrow_mut().repaint = true;
+        }
     }
 
     fn chain(e: Option<Element>) -> Vec<Element> {
