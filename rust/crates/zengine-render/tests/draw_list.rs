@@ -1,6 +1,7 @@
 //! The renderer keeps each scene's mesh renderers across frames: edits between frames (transforms, parents,
 //! renderer properties, enabling, layers, activation, new and destroyed objects, editor visibility) must show in
-//! the next frame, and one renderer can alternate between scenes.
+//! the next frame, and one renderer can alternate between scenes. Structural edits patch the kept list: the draws
+//! must stay those of the scene, in its object order.
 
 use std::collections::HashSet;
 
@@ -183,4 +184,97 @@ fn layers_hidden_objects_and_several_scenes() {
     a.transform_mut(go).local_position = Vec3::new(10.0, 0.0, 0.0);
     assert_eq!(center(&mut r, &mut db, &mut b, &all, &mut rt), Seen::Green);
     assert_eq!(center(&mut r, &mut db, &mut a, &all, &mut rt), Seen::Nothing);
+}
+
+/// The captured draws of a frame (pass, object): shadow casters are recorded in list order.
+fn events(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, rt: &mut RenderTarget) -> Vec<(String, String)> {
+    let vp = ViewParams { shadows: true, shadow_cascades: 1, ..view(None, -1) };
+    r.set_frame_capture(true, -1);
+    r.render_scene(db, s, &vp, rt);
+    r.frame_events().iter().map(|e| (e.pass.clone(), e.name.clone())).collect()
+}
+
+/// Names of the objects that draw, in object order: active, first MeshRenderer enabled and with a mesh.
+fn drawn(s: &Scene) -> Vec<String> {
+    let draws = |go: ObjectId| {
+        let Some(c) = s.find_component::<MeshRenderer>(go) else { return false };
+        s.active_in_hierarchy(go)
+            && s.component(c).unwrap().enabled
+            && !s.get_as::<MeshRenderer>(c).unwrap().mesh.is_empty()
+    };
+    s.objects().iter().filter(|&&go| draws(go)).map(|&go| s.get(go).unwrap().name.clone()).collect()
+}
+
+#[test]
+fn structural_edits_keep_the_draws_in_object_order() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let mut s = scene();
+    s.get_as_mut::<Light>(s.find_component_by_name(s.objects()[0], "Light").unwrap()).unwrap().shadows = true;
+    let spawn = |s: &mut Scene, i: usize| {
+        let (go, _) = cube(s, (i % 5) as f32 - 2.0, if i.is_multiple_of(2) { "builtin:Red" } else { "builtin:Green" });
+        s.get_mut(go).unwrap().name = format!("C{i}");
+        s.transform_mut(go).local_position.y = (i / 5) as f32 * 0.5 - 1.0;
+        go
+    };
+    let mut objs: Vec<ObjectId> = (0..10).map(|i| spawn(&mut s, i)).collect();
+    let mut check = |step: &str, s: &mut Scene| {
+        let ev = events(&mut r, &mut db, s, &mut rt);
+        let pass =
+            |name: &str| -> Vec<String> { ev.iter().filter(|(p, _)| p == name).map(|(_, n)| n.clone()).collect() };
+        let expected = drawn(s);
+        // Shadow casters keep the list order (one mesh); opaque draws are sorted, so compare them as a set.
+        assert_eq!(pass("Shadows"), expected, "{step}: shadow casters");
+        let (mut opaque, mut want) = (pass("Opaque"), expected.clone());
+        opaque.sort();
+        want.sort();
+        assert_eq!(opaque, want, "{step}: opaque draws");
+    };
+    check("start", &mut s);
+
+    // Spawned objects (several per frame), and destroyed ones in the middle
+    for frame in 0..3 {
+        for k in 0..3 {
+            objs.push(spawn(&mut s, 10 + frame * 3 + k));
+        }
+        s.destroy(objs[1 + frame * 2]);
+        s.flush_destroyed();
+        check(&format!("spawn/destroy {frame}"), &mut s);
+    }
+    // An old object deactivated and reactivated: back in its place, not last
+    s.set_active(objs[0], false);
+    check("deactivated", &mut s);
+    s.set_active(objs[0], true);
+    check("reactivated", &mut s);
+    // A parent without a renderer: deactivating it hides its children; reparenting under it hides more
+    let group = s.create("Group", None);
+    s.set_parent(objs[2], Some(group), true, None);
+    s.set_parent(objs[4], Some(group), true, None);
+    s.set_active(group, false);
+    check("parent deactivated", &mut s);
+    s.set_parent(objs[6], Some(group), true, None);
+    check("reparented under an inactive parent", &mut s);
+    s.set_parent(objs[2], None, true, None);
+    s.set_active(group, true);
+    check("parent reactivated", &mut s);
+    // Components removed, added and reordered
+    let mr = s.find_component::<MeshRenderer>(objs[8]).unwrap();
+    s.remove_component(mr);
+    check("renderer removed", &mut s);
+    let c = s.add_component(objs[8], "MeshRenderer").unwrap();
+    let m = s.get_as_mut::<MeshRenderer>(c).unwrap();
+    m.mesh = "builtin:Cube".into();
+    m.material = "builtin:Green".into();
+    check("renderer added again", &mut s);
+    let second = s.add_component(objs[9], "MeshRenderer").unwrap();
+    s.get_as_mut::<MeshRenderer>(second).unwrap().mesh = String::new();
+    s.move_component(second, -1); // the empty renderer is first now: the object no longer draws
+    check("renderers reordered", &mut s);
+    // Many objects gone at once (the list packs itself)
+    for &o in &objs[10..] {
+        s.destroy(o);
+    }
+    s.flush_destroyed();
+    check("batch destroy", &mut s);
 }

@@ -151,6 +151,12 @@ struct Slot {
     row: u32,
 }
 
+/// [`Scene::track_changes`] key: objects created or destroyed, or whose components were added, removed or reordered.
+pub struct StructureChange;
+/// [`Scene::track_changes`] key: objects (de)activated or reparented. The object's whole subtree is affected
+/// (activation in the hierarchy), but only the subtree root is logged.
+pub struct SubtreeChange;
+
 /// Ids changed since a stamp, for caches derived from the scene (see [`Scene::track_changes`]).
 #[derive(Default)]
 struct ChangeLog {
@@ -277,7 +283,14 @@ impl Scene {
     pub fn active_version(&self) -> u64 {
         self.active_version
     }
+    /// For structural changes made without the scene's knowledge: caches derived from the scene rebuild (the
+    /// [`StructureChange`] and [`SubtreeChange`] logs restart).
     pub fn bump_structure(&mut self) {
+        self.bump();
+        self.note_all_changed(TypeId::of::<StructureChange>());
+        self.note_all_changed(TypeId::of::<SubtreeChange>());
+    }
+    fn bump(&mut self) {
         self.structure_version += 1;
         self.active_version += 1;
     }
@@ -287,8 +300,9 @@ impl Scene {
     }
 
     /// Starts logging changes for [`Scene::changes_since`]: mutable access to components of type `T`, or with
-    /// `T` = [`GameObject`] mutable access to objects, or with `T` = [`Transform`] objects whose world transform
-    /// changed (the object ids, children included).
+    /// `T` = [`GameObject`] mutable access to objects, with `T` = [`Transform`] objects whose world transform
+    /// changed (the object ids, children included), and with [`StructureChange`] / [`SubtreeChange`] structural
+    /// edits.
     pub fn track_changes<T: 'static>(&mut self) {
         let lost = self.change_stamp;
         self.change_logs.entry(TypeId::of::<T>()).or_insert_with(|| ChangeLog { ids: Vec::new(), lost });
@@ -379,7 +393,8 @@ impl Scene {
         self.objects.insert(id, go);
         self.order.push(id);
         self.roots.push(id);
-        self.bump_structure();
+        self.bump();
+        self.note_change(TypeId::of::<StructureChange>(), id);
         id
     }
 
@@ -415,6 +430,7 @@ impl Scene {
         {
             go.active_self = active;
             self.active_version += 1;
+            self.note_change(TypeId::of::<SubtreeChange>(), id);
         }
     }
 
@@ -522,7 +538,10 @@ impl Scene {
             self.columns[col as usize].retain(&mut |c| !dead.contains(&c));
             self.reindex(col, 0);
         }
-        self.bump_structure();
+        for &id in removed {
+            self.note_change(TypeId::of::<StructureChange>(), id);
+        }
+        self.bump();
     }
 
     pub fn clear(&mut self) {
@@ -534,7 +553,7 @@ impl Scene {
         self.free_unlinked(&removed);
         self.pending_destroy.clear();
         self.settings = SceneSettings::default();
-        self.bump_structure();
+        self.bump();
     }
 
     // ------------------------------------------------------------------ components
@@ -577,7 +596,8 @@ impl Scene {
         self.components.insert(id, Slot { col, row: row as u32 });
         self.reindex(col, row + 1);
         self.objects.get_mut(&go).expect("checked").components.push(id);
-        self.bump_structure();
+        self.bump();
+        self.note_change(TypeId::of::<StructureChange>(), go);
         self.notify(|l, s| l.on_component_added(s, id));
         Some(id)
     }
@@ -593,7 +613,8 @@ impl Scene {
         self.columns[slot.col as usize].remove(slot.row as usize);
         self.reindex(slot.col, slot.row as usize);
         self.objects.get_mut(&owner).expect("owner alive").components.retain(|&c| c != id);
-        self.bump_structure();
+        self.bump();
+        self.note_change(TypeId::of::<StructureChange>(), owner);
     }
 
     /// Moves a component up (-1) or down (+1) in its object's list; the Transform always stays first.
@@ -609,7 +630,8 @@ impl Scene {
         list.swap(i, j as usize);
         // The order of same-typed components of this object may have changed.
         self.sort_column(slot.col);
-        self.bump_structure();
+        self.bump();
+        self.note_change(TypeId::of::<StructureChange>(), owner);
         true
     }
 
@@ -944,7 +966,8 @@ impl Scene {
         // Force the subtree dirty even if this transform was dirty already (its parent changed).
         self.tf.dirty[slot].set(false);
         self.mark_dirty(go);
-        self.bump_structure();
+        self.bump();
+        self.note_change(TypeId::of::<SubtreeChange>(), go);
     }
 }
 
