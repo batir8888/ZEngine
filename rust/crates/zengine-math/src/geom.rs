@@ -105,6 +105,82 @@ impl Frustum {
     }
 }
 
+/// Many boxes as structure-of-arrays (one array per coordinate) for culling four at a time. Invalid boxes are
+/// stored as an all-enclosing box, so they are never culled.
+#[derive(Clone, Debug, Default)]
+pub struct AabbSoa {
+    pub min_x: Vec<f32>,
+    pub min_y: Vec<f32>,
+    pub min_z: Vec<f32>,
+    pub max_x: Vec<f32>,
+    pub max_y: Vec<f32>,
+    pub max_z: Vec<f32>,
+}
+
+impl AabbSoa {
+    pub fn len(&self) -> usize {
+        self.min_x.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.min_x.is_empty()
+    }
+    pub fn clear(&mut self) {
+        for v in [&mut self.min_x, &mut self.min_y, &mut self.min_z, &mut self.max_x, &mut self.max_y, &mut self.max_z]
+        {
+            v.clear();
+        }
+    }
+    pub fn push(&mut self, b: &Aabb) {
+        const BIG: f32 = 1e30;
+        let (lo, hi) =
+            if b.is_valid() { (b.min, b.max) } else { (Vec3::new(-BIG, -BIG, -BIG), Vec3::new(BIG, BIG, BIG)) };
+        self.min_x.push(lo.x);
+        self.min_y.push(lo.y);
+        self.min_z.push(lo.z);
+        self.max_x.push(hi.x);
+        self.max_y.push(hi.y);
+        self.max_z.push(hi.z);
+    }
+}
+
+impl Frustum {
+    /// [`Frustum::intersects_aabb`] for every box, four boxes per step: `visible[i]` is set for box `i`.
+    pub fn cull(&self, boxes: &AabbSoa, visible: &mut Vec<bool>) {
+        let n = boxes.len();
+        visible.clear();
+        visible.reserve(n);
+        let lane4 = |v: &[f32], i: usize| -> F4 {
+            if i + 4 <= v.len() {
+                F4::load(v[i..i + 4].try_into().expect("four lanes"))
+            } else {
+                F4::load(&std::array::from_fn(|k| v.get(i + k).copied().unwrap_or(0.0)))
+            }
+        };
+        let mut i = 0;
+        while i < n {
+            let (lx, ly, lz) = (lane4(&boxes.min_x, i), lane4(&boxes.min_y, i), lane4(&boxes.min_z, i));
+            let (hx, hy, hz) = (lane4(&boxes.max_x, i), lane4(&boxes.max_y, i), lane4(&boxes.max_z, i));
+            let mut mask = 0xF;
+            for p in &self.planes {
+                // The corner furthest along the plane normal, for four boxes at once.
+                let vx = if p.x >= 0.0 { hx } else { lx };
+                let vy = if p.y >= 0.0 { hy } else { ly };
+                let vz = if p.z >= 0.0 { hz } else { lz };
+                let d =
+                    F4::splat(p.x).mul(vx).add(F4::splat(p.y).mul(vy)).add(F4::splat(p.z).mul(vz)).add(F4::splat(p.w));
+                mask &= d.ge_zero_mask();
+                if mask == 0 {
+                    break;
+                }
+            }
+            for k in 0..(n - i).min(4) {
+                visible.push(mask & (1 << k) != 0);
+            }
+            i += 4;
+        }
+    }
+}
+
 fn lanes(q: &[Vec4], f: impl Fn(&Vec4) -> f32) -> [f32; 4] {
     std::array::from_fn(|i| f(&q[i]))
 }

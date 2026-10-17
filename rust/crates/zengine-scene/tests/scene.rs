@@ -184,6 +184,36 @@ fn views_follow_structure_in_object_order() {
 }
 
 #[test]
+fn transform_slots_survive_destroy_reuse_and_reparenting() {
+    let mut scene = Scene::new();
+    let a = scene.create("A", None);
+    scene.transform_mut(a).local_position = Vec3::new(1.0, 0.0, 0.0);
+    let doomed = scene.create("Doomed", Some(a));
+    scene.transform_mut(doomed).local_position = Vec3::new(50.0, 0.0, 0.0);
+    let b = scene.create("B", Some(a));
+    scene.transform_mut(b).local_position = Vec3::new(0.0, 2.0, 0.0);
+    scene.destroy_immediate(doomed);
+    // The freed slot is reused: the new object starts from default values, not the old ones.
+    let c = scene.create("C", Some(b));
+    assert_eq!(scene.transform(c).local_position, Vec3::ZERO);
+    assert_eq!(scene.transform(c).parent(), Some(b));
+    scene.transform_mut(c).local_position = Vec3::new(0.0, 0.0, 3.0);
+    scene.update_world_matrices();
+    assert!(near(scene.position(c), Vec3::new(1.0, 2.0, 3.0)));
+    // Moving an ancestor dirties the whole chain; the batch pass and the per-object read agree.
+    scene.transform_mut(a).local_position = Vec3::new(10.0, 0.0, 0.0);
+    let v = scene.transform(c).version();
+    scene.update_world_matrices();
+    assert!(near(scene.position(c), Vec3::new(10.0, 2.0, 3.0)));
+    scene.set_parent(c, None, true, None);
+    assert!(near(scene.position(c), Vec3::new(10.0, 2.0, 3.0)), "keep_world");
+    assert_eq!(scene.transform(c).parent(), None);
+    assert_ne!(scene.transform(c).version(), v);
+    assert_eq!(scene.transform(a).children(), [b]);
+    assert!(scene.roots().contains(&c));
+}
+
+#[test]
 fn dense_storage_keeps_lookups_in_step() {
     // Every id in a type's array must still resolve to its own component after inserts and removals shift rows.
     fn check(scene: &Scene) {

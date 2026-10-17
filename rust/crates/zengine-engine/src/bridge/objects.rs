@@ -145,11 +145,7 @@ fn access(e: &Engine, id: ObjectId, a: &mut PropAccess) -> bool {
         scene.transform_mut(owner).describe(a);
     } else {
         // A copy: reading through `transform_mut` would mark the subtree dirty.
-        let t = scene.transform(owner);
-        let mut copy = Transform::default();
-        copy.local_position = t.local_position;
-        copy.local_rotation = t.local_rotation;
-        copy.local_scale = t.local_scale;
+        let mut copy = *scene.transform(owner);
         copy.describe(a);
     }
     true
@@ -418,7 +414,7 @@ unsafe extern "C" fn go_component_at(id: u32, index: i32) -> u32 {
         let s = e.scene().borrow();
         let Some(g) = s.get(id) else { return 0 };
         match index {
-            0 => g.transform.id,
+            0 => s.transform(id).id,
             i if i > 0 => g.components().get(i as usize - 1).copied().unwrap_or(0),
             _ => 0,
         }

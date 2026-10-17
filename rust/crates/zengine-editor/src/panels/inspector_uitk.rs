@@ -178,7 +178,7 @@ fn target_props(e: &Engine, t: Target) -> Option<Json> {
     let mut scene = e.scene().try_borrow_mut().ok()?;
     let mut m = serde_json::Map::new();
     match t {
-        Target::Transform(go) => return scene.get(go).map(|g| Json::Object(g.transform.props_json())),
+        Target::Transform(go) => return scene.is_alive(go).then(|| Json::Object(scene.transform(go).props_json())),
         Target::Component(c) => scene.component_mut(c)?.data.describe(&mut JsonWriter::new(&mut m)),
     }
     Some(Json::Object(m))

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{Json, ObjectId, log_error, log_info};
-use zengine_math::{Aabb, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
+use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
@@ -369,6 +369,10 @@ pub struct Renderer {
     stash_overlay: Vec<LineVertex>,
     stats: RendererStats,
     frame_draws: Vec<DrawRec>,
+    /// World bounds of `frame_draws` as structure-of-arrays, culled four at a time.
+    frame_bounds: AabbSoa,
+    /// Scratch: per-draw result of the last frustum cull.
+    cull_visible: Vec<bool>,
     backbuffer: RenderTarget,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     post: PostTargets,
@@ -477,6 +481,8 @@ impl Renderer {
             stash_overlay: Vec::new(),
             stats: RendererStats::default(),
             frame_draws: Vec::new(),
+            frame_bounds: AabbSoa::default(),
+            cull_visible: Vec::new(),
             backbuffer: RenderTarget::new(device, 1, 1),
             surface: None,
             post: PostTargets::default(),
@@ -893,6 +899,9 @@ impl Renderer {
     /// Gathers this view's renderers once; the shadow passes and the main pass then work from the list.
     fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
         self.frame_draws.clear();
+        self.frame_bounds.clear();
+        // One pass over the transform arrays; the per-object reads below then find clean matrices.
+        scene.update_world_matrices();
         // Only objects owning a renderer, straight from the per-type arrays, in object order.
         let mut owners: Vec<ObjectId> = scene.entries::<MeshRenderer>().iter().map(|e| e.owner).collect();
         owners.extend(scene.entries::<SkinnedMeshRenderer>().iter().map(|e| e.owner));
@@ -949,6 +958,7 @@ impl Renderer {
                 }
                 let mat = db.load_material(&mat_ref);
                 let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
+                self.frame_bounds.push(&bounds);
                 self.frame_draws.push(DrawRec {
                     go,
                     name: if self.capture.capturing {
@@ -985,6 +995,7 @@ impl Renderer {
             let world = scene.local_to_world(go);
             let bounds = if mesh.bounds.is_valid() { mesh.bounds.transformed(&world) } else { Aabb::default() };
             let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2); // alpha-blended objects cast no shadows
+            self.frame_bounds.push(&bounds);
             self.frame_draws.push(DrawRec {
                 go,
                 name: if self.capture.capturing {
@@ -1023,26 +1034,33 @@ impl Renderer {
         frame.view_proj = cb::mat(view_proj);
         let frame_ref = self.push_cb(&frame);
         let frustum = Frustum::from_view_proj(view_proj);
-        let visible = |r: &DrawRec| {
+        // Every draw: one SoA pass over all bounds. A short caster list is cheaper tested box by box.
+        let soa = casters.is_none();
+        if soa {
+            frustum.cull(&self.frame_bounds, &mut self.cull_visible);
+        }
+        let visible = |i: usize| {
+            let r = &self.frame_draws[i];
             if !r.cast_shadows {
                 return false;
             }
-            if r.bounds.is_valid() {
-                if !frustum.intersects_aabb(&r.bounds) {
-                    return false;
-                }
-                if let Some((c, radius)) = cull
-                    && (clamp_point(c, &r.bounds) - c).length() > radius
-                {
-                    return false;
-                }
+            let inside =
+                if soa { self.cull_visible[i] } else { !r.bounds.is_valid() || frustum.intersects_aabb(&r.bounds) };
+            if !inside {
+                return false;
+            }
+            if r.bounds.is_valid()
+                && let Some((c, radius)) = cull
+                && (clamp_point(c, &r.bounds) - c).length() > radius
+            {
+                return false;
             }
             true
         };
         // One instanced draw per mesh (depth only: materials and draw order do not matter).
         let all: Vec<usize> = match casters {
-            Some(list) => list.iter().copied().filter(|&i| visible(&self.frame_draws[i])).collect(),
-            None => (0..self.frame_draws.len()).filter(|&i| visible(&self.frame_draws[i])).collect(),
+            Some(list) => list.iter().copied().filter(|&i| visible(i)).collect(),
+            None => (0..self.frame_draws.len()).filter(|&i| visible(i)).collect(),
         };
         let (skinned, mut batch): (Vec<usize>, Vec<usize>) =
             all.into_iter().partition(|&i| self.frame_draws[i].skin.is_some());
@@ -1546,8 +1564,9 @@ impl Renderer {
         }
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
+        frustum.cull(&self.frame_bounds, &mut self.cull_visible);
         for (i, r) in self.frame_draws.iter().enumerate() {
-            if r.bounds.is_valid() && !frustum.intersects_aabb(&r.bounds) {
+            if !self.cull_visible[i] {
                 self.stats.culled += 1;
                 continue;
             }

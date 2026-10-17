@@ -1241,7 +1241,7 @@ impl ScriptSystem {
             while let Some(go) = stack.pop() {
                 let Some(g) = s.get(go) else { continue };
                 comps.extend(g.components().iter().copied().filter(|&c| s.get_as::<ScriptComponent>(c).is_some()));
-                stack.extend(g.transform.children().iter().copied());
+                stack.extend(g.children().iter().copied());
             }
         }
         for c in comps {
