@@ -324,7 +324,7 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
         "p2d.connected" => {
             drop(w);
             let mut scene = e.scene().borrow_mut();
-            let Some(j) = scene.component_mut(go).and_then(|c| joint_base_mut(c.data.as_mut())) else {
+            let Some(j) = scene.component_mut(go).and_then(|c| joint_base_mut(&mut c.data)) else {
                 return r.num(0.0);
             };
             if !v.is_empty() {
@@ -336,7 +336,7 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             // PolygonCollider2D / EdgeCollider2D points as "x y;x y;..."
             drop(w);
             let mut scene = e.scene().borrow_mut();
-            let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(c.data.as_mut())) else { return 0 };
+            let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(&mut c.data)) else { return 0 };
             if !v.is_empty() {
                 let mut arr = Vec::new();
                 for item in v.split(';') {

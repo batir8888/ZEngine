@@ -305,7 +305,7 @@ impl UiSystem {
             if !entry.enabled {
                 continue;
             }
-            let data = entry.data.as_ref();
+            let data = &entry.data;
             if let Some(img) = data.downcast_ref::<UIImage>() {
                 let tex = if img.sprite.is_empty() { None } else { db.load_texture(&img.sprite) };
                 let fill = clamp(img.fill_amount, 0.0, 1.0);
@@ -433,7 +433,7 @@ impl UiSystem {
                 if !e.enabled {
                     continue;
                 }
-                let d = e.data.as_ref();
+                let d = &e.data;
                 if let Some(i) = d.downcast_ref::<UIImage>() {
                     target |= i.raycast_target;
                 } else if let Some(t) = d.downcast_ref::<UIText>() {
@@ -467,7 +467,7 @@ impl UiSystem {
                 if !e.enabled {
                     continue;
                 }
-                let d = e.data.as_ref();
+                let d = &e.data;
                 let interactable = if let Some(b) = d.downcast_ref::<UIButton>() {
                     Some(b.interactable)
                 } else if let Some(t) = d.downcast_ref::<UIToggle>() {

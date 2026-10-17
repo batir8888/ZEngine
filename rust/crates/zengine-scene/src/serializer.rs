@@ -105,7 +105,7 @@ impl SceneSerializer {
             if !e.enabled {
                 cj.insert("enabled".into(), false.into());
             }
-            cj.insert("props".into(), Json::Object(describe_to_json(e.data.as_mut())));
+            cj.insert("props".into(), Json::Object(describe_to_json(&mut e.data)));
             comps.push(Json::Object(cj));
         }
         o.insert("components".into(), Json::Array(comps));

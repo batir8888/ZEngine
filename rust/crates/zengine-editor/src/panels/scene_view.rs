@@ -1480,7 +1480,7 @@ impl EditorApp {
             let scene = self.scene();
             let (world, ls) = (scene.local_to_world(go), scene.lossy_scale(go));
             let Some(e) = scene.component(cid) else { continue };
-            let c = e.data.as_ref();
+            let c = &e.data;
             if let Some(b) = c.downcast_ref::<BoxCollider>() {
                 r.draw_oriented_box(&world, b.base.center, b.size * 0.5, gc, true);
             } else if let Some(s) = c.downcast_ref::<SphereCollider>() {
@@ -1519,7 +1519,7 @@ impl EditorApp {
                     let mut trig = false;
                     for &cid in scene.get(go).map(|g| g.components()).unwrap_or(&[]) {
                         let Some(e) = scene.component(cid) else { continue };
-                        if let Some(t) = collider_trigger(e.data.as_ref()) {
+                        if let Some(t) = collider_trigger(&e.data) {
                             has = true;
                             trig |= t;
                         } else if e.data.downcast_ref::<CharacterController>().is_some() {
@@ -2581,7 +2581,7 @@ impl EditorApp {
                 let scene = self.scene();
                 let (world, pos, ls) = (scene.local_to_world(sel), scene.position(sel), scene.lossy_scale(sel));
                 let Some(e) = scene.component(cid) else { continue };
-                let c = e.data.as_ref();
+                let c = &e.data;
                 if cats.audio {
                     if let Some(a) = c.downcast_ref::<AudioSource>().filter(|a| a.spatial_blend > 0.0) {
                         draw_sphere(r, pos, a.min_distance, Color::rgba(0.45, 0.7, 1.0, 0.8), 48);

@@ -140,13 +140,13 @@ fn views_follow_structure_in_object_order() {
     let go: Vec<ObjectId> = (0..6).map(|i| scene.create(&format!("O{i}"), None)).collect();
     let l1 = scene.add(go[1], TLight::default()).unwrap();
     let l4 = scene.add(go[4], TLight::default()).unwrap();
-    assert_eq!(&*scene.view::<TLight>(), [l1, l4]);
+    assert_eq!(scene.view::<TLight>(), [l1, l4]);
     let l2 = scene.add(go[2], TLight::default()).unwrap(); // an older object gets one: object order, not add order
-    assert_eq!(&*scene.view::<TLight>(), [l1, l2, l4]);
+    assert_eq!(scene.view::<TLight>(), [l1, l2, l4]);
     let l2b = scene.add(go[2], TLight::default()).unwrap();
-    assert_eq!(&*scene.view::<TLight>(), [l1, l2, l2b, l4]);
+    assert_eq!(scene.view::<TLight>(), [l1, l2, l2b, l4]);
     assert!(scene.move_component(l2b, -1)); // reordered inside the object
-    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l2, l4]);
+    assert_eq!(scene.view::<TLight>(), [l1, l2b, l2, l4]);
 
     // Family views merge the concrete types in object order.
     let box3 = scene.add(go[3], TBox).unwrap();
@@ -157,7 +157,7 @@ fn views_follow_structure_in_object_order() {
     assert!(scene.view::<TBox>().len() == 2 && scene.view::<TSphere>().len() == 2);
 
     scene.remove_component(l2);
-    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l4]);
+    assert_eq!(scene.view::<TLight>(), [l1, l2b, l4]);
     scene.destroy_immediate(go[3]);
     assert_eq!(&*scene.view_family("TCollider"), [sph1, box5]);
     assert_eq!(scene.objects().len(), 5);
@@ -174,13 +174,44 @@ fn views_follow_structure_in_object_order() {
         scene.destroy(g);
     }
     scene.flush_destroyed();
-    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l4]);
+    assert_eq!(scene.view::<TLight>(), [l1, l2b, l4]);
     let late_go = scene.create("Late", None);
     let late = scene.add(late_go, TLight::default()).unwrap();
-    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l4, late]);
+    assert_eq!(scene.view::<TLight>(), [l1, l2b, l4, late]);
     assert_eq!(scene.iter::<TLight>().count(), 4);
     scene.clear();
     assert!(scene.view::<TLight>().is_empty() && scene.objects().is_empty());
+}
+
+#[test]
+fn dense_storage_keeps_lookups_in_step() {
+    // Every id in a type's array must still resolve to its own component after inserts and removals shift rows.
+    fn check(scene: &Scene) {
+        for e in scene.entries::<TLight>() {
+            assert_eq!(scene.get_as::<TLight>(e.id).unwrap().intensity, e.data.intensity);
+            assert_eq!(scene.component(e.id).unwrap().owner, e.owner);
+            assert!(scene.find_component::<TLight>(e.owner).is_some());
+        }
+        assert_eq!(scene.view::<TLight>(), scene.entries::<TLight>().iter().map(|e| e.id).collect::<Vec<_>>());
+    }
+    let mut scene = Scene::new();
+    let go: Vec<ObjectId> = (0..8).map(|i| scene.create(&format!("O{i}"), None)).collect();
+    for (i, &g) in go.iter().enumerate().rev() {
+        scene.add(g, TLight { intensity: i as f32 }); // reverse order: every add lands in the middle
+        check(&scene);
+    }
+    let mid = scene.find_component::<TLight>(go[3]).unwrap();
+    scene.remove_component(mid);
+    check(&scene);
+    scene.add(go[3], TMesh::default()); // another type does not disturb TLight rows
+    scene.destroy_immediate(go[0]);
+    check(&scene);
+    for e in scene.entries_mut::<TLight>() {
+        e.data.intensity *= 10.0;
+    }
+    check(&scene);
+    assert_eq!(scene.get_component::<TLight>(go[7]).unwrap().intensity, 70.0);
+    assert!(scene.entries::<TBox>().is_empty());
 }
 
 #[test]
