@@ -193,3 +193,10 @@ pub fn generic_modifier(vk: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Whether a key press's text should be typed given the held modifiers. winit reports the plain letter for
+/// Ctrl+key (Win32 WM_CHAR gives a control code), so shortcuts like Ctrl+A would type it; AltGr arrives as
+/// Ctrl+Alt and must still type.
+pub fn types_text(ctrl: bool, alt: bool) -> bool {
+    !ctrl || alt
+}
