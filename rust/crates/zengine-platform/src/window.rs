@@ -333,10 +333,7 @@ impl State {
                 }
                 if down && let Some(text) = &k.text {
                     let mut st = input::input();
-                    // winit reports the plain letter for Ctrl+key (Win32 WM_CHAR gives a control code), so
-                    // shortcuts like Ctrl+A would type it. AltGr arrives as Ctrl+Alt and must still type.
-                    let ctrl_only = st.key_down(keys::VK_CONTROL as i32) && !st.key_down(keys::VK_MENU as i32);
-                    if !ctrl_only {
+                    if keys::types_text(st.key_down(keys::VK_CONTROL as i32), st.key_down(keys::VK_MENU as i32)) {
                         for c in text.chars() {
                             st.on_event(&InputEvent::Char(c));
                         }

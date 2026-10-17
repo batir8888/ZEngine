@@ -606,7 +606,11 @@ pub fn process_event(
                     add_key_event(generic, any);
                 }
             }
-            if down && let Some(text) = &k.text {
+            let (ctrl, alt) = with(|c| (c.queued_key_state(key::CONTROL), c.queued_key_state(key::ALT)));
+            if down
+                && let Some(text) = &k.text
+                && zengine_platform::keys::types_text(ctrl, alt)
+            {
                 for ch in text.chars() {
                     if ch as u32 >= 32 && ch as u32 != 127 {
                         add_input_character(ch as u32);
