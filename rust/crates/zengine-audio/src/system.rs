@@ -1,16 +1,18 @@
 //! The audio runtime: 2D/3D sources, mixer groups with effects and snapshots, reverb zones, rolloff curves,
 //! Doppler and voice priorities (FR-AUD-01, FR-AUD-02). Port of `AudioSystem` (Audio.cpp).
 //!
-//! The C++ engine ran a miniaudio node graph on the device thread. Here the [`Graph`] is shared with a cpal output
-//! callback behind a mutex; this side owns the bookkeeping (clip caches, listener, voice priorities, snapshot
-//! transitions) and sets parameters on the graph. 3D attenuation, panning and Doppler are computed here from the
-//! listener and source positions (miniaudio's spatializer rules) and handed to the graph as per-channel gains and a
-//! pitch factor. Headless mode has no device: [`AudioSystem::read_frames`] pulls the output (tests).
+//! The C++ engine ran a miniaudio node graph on the device thread. Here the [`Graph`] is owned by the cpal output
+//! callback ([`Renderer`]); this side owns the bookkeeping (clip caches, listener, voice priorities, snapshot
+//! transitions) and sends voices, graphs and parameter changes to it over a lock-free queue (see `graph.rs`). 3D
+//! attenuation, panning and Doppler are computed here from the listener and source positions (miniaudio's
+//! spatializer rules) and handed to the graph as per-channel gains and a pitch factor. Streaming clips are decoded
+//! ahead by a worker thread (see `stream.rs`). Headless mode has no device: [`AudioSystem::read_frames`] runs the
+//! callback side on the caller's thread (tests).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -23,8 +25,10 @@ use zengine_scene::components::{AudioListener, AudioReverbZone, AudioSource, Cam
 
 use crate::assets::audio_import_settings;
 use crate::decode::{Origin, Pcm, StreamDecoder, decode_file};
-use crate::graph::{Graph, Source, Voice};
+use crate::graph::{Command, EffectParams, Garbage, Graph, Renderer, Source, Voice, VoiceParams, voice_slots};
 use crate::mixer::{AudioImportSettings, AudioMixerAsset, LoadType, atoi, db_to_linear};
+use crate::ring::{Consumer, Producer, ring};
+use crate::stream::{self, PREFILL_SECONDS, StreamFeed, StreamHost, Streamer};
 
 /// Output rate of the headless graph (and its channel count is always 2).
 const HEADLESS_RATE: u32 = 48000;
@@ -32,15 +36,93 @@ const HEADLESS_RATE: u32 = 48000;
 const SPEED_OF_SOUND: f32 = 343.3;
 /// Panning floor: a channel facing away from the sound keeps at least this gain (miniaudio's default).
 const MIN_CHANNEL_GAIN: f32 = 0.2;
+/// Voice slots of a new graph (doubled when they run out).
+const INITIAL_SLOTS: usize = 64;
+/// Commands (and returned objects) in flight between the main thread and the callback; more wait on this side.
+const QUEUE_SIZE: usize = 1024;
+/// Frames the callback renders at a time when the device does not fix its buffer size (larger buffers are split).
+const CALLBACK_FRAMES: usize = 4096;
+/// Frames rendered per streaming refill in headless mode.
+const HEADLESS_CHUNK: usize = 1024;
+/// Zone reverb of a new graph: wet, room size, damping (the reverb's defaults, silent).
+const DEFAULT_ZONE: [f32; 3] = [0.0, 0.6, 0.5];
 
+/// Main-thread end of the running engine.
 struct Output {
-    graph: Arc<Mutex<Graph>>,
-    /// The device stream (None when headless). Dropped first on shutdown: it stops the callback.
-    stream: Option<cpal::Stream>,
+    /// The device stream (None when headless). Dropped first: it stops the callback, which owns the graph.
+    _stream: Option<cpal::Stream>,
+    /// Headless: the callback side, run by `read_frames`.
+    renderer: Option<Renderer>,
+    sample_rate: u32,
+    commands: Producer<Command>,
+    garbage: Consumer<Garbage>,
+    /// Commands waiting for room in the queue (sent, in order, before any newer one).
+    pending: VecDeque<Command>,
+    streams: StreamHost,
+    /// Size of the graph's voice table and its free slots.
+    slots: usize,
+    free_slots: Vec<usize>,
+    /// Name and mixer volume (dB) of the graph's groups, in graph order.
+    groups: Vec<(String, f32)>,
+    /// Zone reverb last sent: wet, room size, damping.
+    zone: [f32; 3],
+}
+
+impl Output {
+    fn find_group(&self, name: &str) -> Option<usize> {
+        self.groups.iter().position(|(n, _)| n == name)
+    }
+
+    /// Frees what the callback handed back and queues the waiting commands.
+    fn flush(&mut self) {
+        while self.garbage.pop().is_some() {}
+        while let Some(c) = self.pending.pop_front() {
+            if let Err(c) = self.commands.push(c) {
+                self.pending.push_front(c);
+                break;
+            }
+        }
+    }
+
+    /// Sends a command (it waits on this side while the queue is full).
+    fn send(&mut self, c: Command) {
+        self.flush();
+        if !self.pending.is_empty() {
+            self.pending.push_back(c);
+        } else if let Err(c) = self.commands.push(c) {
+            self.pending.push_back(c);
+        }
+    }
+
+    /// Sends a value that is sent again until it arrives: false (dropped) when the queue is backed up.
+    fn try_send(&mut self, c: Command) -> bool {
+        self.pending.is_empty() && self.commands.push(c).is_ok()
+    }
+
+    /// A free voice slot; the table doubles when it is full.
+    fn alloc_slot(&mut self) -> usize {
+        if let Some(s) = self.free_slots.pop() {
+            return s;
+        }
+        let n = self.slots * 2;
+        self.send(Command::Slots(voice_slots(n)));
+        self.free_slots.extend((self.slots + 1..n).rev());
+        let s = self.slots;
+        self.slots = n;
+        s
+    }
 }
 
 /// Main-thread state of a playing voice.
 struct VoiceState {
+    slot: usize,
+    /// Cleared by the callback when a non-looping sound ends.
+    playing: Arc<AtomicBool>,
+    /// Current parameters (volume 0 while virtual) and the last ones the callback received.
+    params: VoiceParams,
+    sent: Option<VoiceParams>,
+    /// Volume with the custom rolloff (what plays while the voice is real).
+    gain: f32,
     last_pos: Option<Vec3>,
     virtualized: bool,
     audibility: f32,
@@ -93,36 +175,44 @@ impl Default for AudioSystem {
     }
 }
 
-fn lock(graph: &Mutex<Graph>) -> MutexGuard<'_, Graph> {
-    graph.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn pcm_key(file: &Path, mono: bool) -> String {
     format!("{}{}", file.to_string_lossy(), if mono { "|mono" } else { "" })
 }
 
+fn group_list(graph: &Graph) -> Vec<(String, f32)> {
+    graph.groups.iter().map(|g| (g.name.clone(), g.volume_db)).collect()
+}
+
 // ---------------------------------------------------------------- device
 
+/// The device callback: commands, render, conversion. Never locks, allocates or frees (the scratch buffer is
+/// allocated here, larger device buffers are rendered in parts).
 fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    graph: Arc<Mutex<Graph>>,
+    mut renderer: Renderer,
 ) -> Result<cpal::Stream, cpal::Error> {
     let channels = (config.channels as usize).max(1);
-    let mut scratch: Vec<f32> = Vec::new();
+    let frames = match config.buffer_size {
+        cpal::BufferSize::Fixed(n) => (n as usize).max(256),
+        cpal::BufferSize::Default => CALLBACK_FRAMES,
+    };
+    let mut scratch = vec![0.0f32; frames * 2];
     device.build_output_stream(
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let frames = data.len() / channels;
-            scratch.resize(frames * 2, 0.0);
-            lock(&graph).render(&mut scratch);
-            for (out, s) in data.chunks_mut(channels).zip(scratch.as_chunks::<2>().0) {
-                if channels == 1 {
-                    out[0] = T::from_sample((s[0] + s[1]) * 0.5);
-                } else {
-                    out[0] = T::from_sample(s[0]);
-                    out[1] = T::from_sample(s[1]);
-                    out[2..].iter_mut().for_each(|x| *x = T::from_sample(0.0f32));
+            for part in data.chunks_mut(frames * channels) {
+                let n = part.len() / channels;
+                let s = &mut scratch[..n * 2];
+                renderer.process(s);
+                for (out, s) in part.chunks_mut(channels).zip(s.as_chunks::<2>().0) {
+                    if channels == 1 {
+                        out[0] = T::from_sample((s[0] + s[1]) * 0.5);
+                    } else {
+                        out[0] = T::from_sample(s[0]);
+                        out[1] = T::from_sample(s[1]);
+                        out[2..].iter_mut().for_each(|x| *x = T::from_sample(0.0f32));
+                    }
                 }
             }
         },
@@ -131,25 +221,31 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
     )
 }
 
-/// Opens the default output device; the graph runs at its rate.
-fn open_device() -> Option<Output> {
+/// The default output device and its configuration (the graph runs at its rate).
+fn open_device() -> Option<(cpal::Device, cpal::StreamConfig, SampleFormat)> {
     let device = cpal::default_host().default_output_device()?;
     let config = device.default_output_config().ok()?;
     let format = config.sample_format();
-    let config: cpal::StreamConfig = config.into();
-    let graph = Arc::new(Mutex::new(Graph::new(config.sample_rate)));
-    let g = graph.clone();
+    Some((device, config.into(), format))
+}
+
+fn start_stream(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: SampleFormat,
+    renderer: Renderer,
+) -> Option<cpal::Stream> {
     let stream = match format {
-        SampleFormat::F32 => build_stream::<f32>(&device, config, g),
-        SampleFormat::I16 => build_stream::<i16>(&device, config, g),
-        SampleFormat::U16 => build_stream::<u16>(&device, config, g),
-        SampleFormat::I32 => build_stream::<i32>(&device, config, g),
-        SampleFormat::F64 => build_stream::<f64>(&device, config, g),
+        SampleFormat::F32 => build_stream::<f32>(device, config, renderer),
+        SampleFormat::I16 => build_stream::<i16>(device, config, renderer),
+        SampleFormat::U16 => build_stream::<u16>(device, config, renderer),
+        SampleFormat::I32 => build_stream::<i32>(device, config, renderer),
+        SampleFormat::F64 => build_stream::<f64>(device, config, renderer),
         _ => return None,
     }
     .ok()?;
     stream.play().ok()?;
-    Some(Output { graph, stream: Some(stream) })
+    Some(stream)
 }
 
 // ---------------------------------------------------------------- 3D
@@ -260,10 +356,6 @@ impl AudioSystem {
         self.headless = headless;
     }
 
-    fn graph(&self) -> Option<MutexGuard<'_, Graph>> {
-        self.output.as_ref().map(|o| lock(&o.graph))
-    }
-
     /// Starts the audio engine (lazily, on first play). False when no device is available (logged once; sound
     /// stays off).
     pub fn ensure_started(&mut self) -> bool {
@@ -273,37 +365,61 @@ impl AudioSystem {
         if self.failed {
             return false;
         }
-        let output = if self.headless {
-            Some(Output { graph: Arc::new(Mutex::new(Graph::new(HEADLESS_RATE))), stream: None })
+        let device = if self.headless {
+            None
         } else {
-            open_device()
+            match open_device() {
+                Some(d) => Some(d),
+                None => return self.start_failed(),
+            }
         };
-        let Some(output) = output else {
-            log_warn!("Audio device unavailable; sound is disabled");
-            self.failed = true;
-            return false;
+        let sample_rate = device.as_ref().map_or(HEADLESS_RATE, |(_, config, _)| config.sample_rate);
+        let graph = self.new_graph(sample_rate, INITIAL_SLOTS);
+        let groups = group_list(&graph);
+        let (commands, command_rx) = ring(QUEUE_SIZE);
+        let (garbage_tx, garbage) = ring(QUEUE_SIZE);
+        let renderer = Renderer::new(Box::new(graph), command_rx, garbage_tx);
+        let (stream, renderer, streams) = match device {
+            Some((device, config, format)) => match start_stream(&device, config, format, renderer) {
+                Some(s) => (Some(s), None, StreamHost::worker()),
+                None => return self.start_failed(),
+            },
+            None => (None, Some(renderer), StreamHost::Inline(Streamer::default())),
         };
-        lock(&output.graph).volume = if self.muted { 0.0 } else { self.master };
-        self.output = Some(output);
-        self.rebuild_graph();
+        self.output = Some(Output {
+            _stream: stream,
+            renderer,
+            sample_rate,
+            commands,
+            garbage,
+            pending: VecDeque::new(),
+            streams,
+            slots: INITIAL_SLOTS,
+            free_slots: (0..INITIAL_SLOTS).rev().collect(),
+            groups,
+            zone: DEFAULT_ZONE,
+        });
+        self.voices.clear();
+        self.transition = None;
         true
     }
 
+    fn start_failed(&mut self) -> bool {
+        log_warn!("Audio device unavailable; sound is disabled");
+        self.failed = true;
+        false
+    }
+
     pub fn shutdown(&mut self) {
-        let Some(mut output) = self.output.take() else { return };
-        // Stop the device first: its callback mixes through the voices and effects dropped below.
-        output.stream = None;
-        let mut g = lock(&output.graph);
-        g.voices.clear();
-        g.groups.clear();
-        drop(g);
+        // The device stops first (its callback owns the graph and the voices), then the streaming worker.
+        drop(self.output.take());
         self.voices.clear();
         self.transition = None;
     }
 
     /// Output rate (0 before the engine started).
     pub fn sample_rate(&self) -> u32 {
-        self.graph().map_or(0, |g| g.sample_rate)
+        self.output.as_ref().map_or(0, |o| o.sample_rate)
     }
 
     pub fn set_master_volume(&mut self, v: f32) {
@@ -323,10 +439,14 @@ impl AudioSystem {
         self.muted
     }
 
-    fn apply_master(&self) {
-        let v = if self.muted { 0.0 } else { self.master };
-        if let Some(mut g) = self.graph() {
-            g.volume = v;
+    fn output_volume(&self) -> f32 {
+        if self.muted { 0.0 } else { self.master }
+    }
+
+    fn apply_master(&mut self) {
+        let v = self.output_volume();
+        if let Some(out) = &mut self.output {
+            out.send(Command::Volume(v));
         }
     }
 
@@ -334,11 +454,11 @@ impl AudioSystem {
     pub fn set_group_volume(&mut self, group: &str, v: f32) {
         let v = v.max(0.0);
         self.group_volumes.insert(group.to_owned(), v);
-        if let Some(mut g) = self.graph()
-            && let Some(i) = g.find_group(group)
+        if let Some(out) = &mut self.output
+            && let Some(i) = out.find_group(group)
         {
-            let grp = &mut g.groups[i];
-            grp.gain = db_to_linear(grp.volume_db) * v;
+            let gain = db_to_linear(out.groups[i].1) * v;
+            out.send(Command::GroupGain(i, gain));
         }
     }
 
@@ -358,9 +478,16 @@ impl AudioSystem {
         if !self.headless {
             return 0;
         }
-        let Some(mut g) = self.graph() else { return 0 };
+        let Some(o) = &mut self.output else { return 0 };
         let frames = out.len() / 2;
-        g.render(&mut out[..frames * 2]);
+        for part in out[..frames * 2].chunks_mut(HEADLESS_CHUNK * 2) {
+            o.flush();
+            o.streams.pump();
+            if let Some(r) = &mut o.renderer {
+                r.process(part);
+            }
+        }
+        o.flush();
         frames
     }
 
@@ -378,16 +505,28 @@ impl AudioSystem {
         &self.mixer
     }
 
+    /// The graph of the current mixer with the group and master volumes applied.
+    fn new_graph(&self, sample_rate: u32, slots: usize) -> Graph {
+        let mut g = Graph::new(sample_rate, &self.mixer, slots);
+        for grp in &mut g.groups {
+            grp.gain = db_to_linear(grp.volume_db) * self.group_volume(&grp.name);
+        }
+        g.volume = self.output_volume();
+        g
+    }
+
     /// New groups and effects from the mixer (voices stop: they were attached to the old groups).
     fn rebuild_graph(&mut self) {
-        if let Some(mut g) = self.graph() {
-            g.build(&self.mixer);
-            for grp in &mut g.groups {
-                grp.gain = db_to_linear(grp.volume_db) * self.group_volume(&grp.name);
-            }
-        }
         self.voices.clear();
         self.transition = None;
+        let Some((rate, slots)) = self.output.as_ref().map(|o| (o.sample_rate, o.slots)) else { return };
+        let graph = self.new_graph(rate, slots);
+        if let Some(out) = &mut self.output {
+            out.groups = group_list(&graph);
+            out.free_slots = (0..slots).rev().collect();
+            out.zone = DEFAULT_ZONE;
+            out.send(Command::Graph(Box::new(graph)));
+        }
     }
 
     fn resolve_key<'a>(&'a self, key_or_exposed: &'a str) -> &'a str {
@@ -398,26 +537,21 @@ impl AudioSystem {
         self.mixer.set(key, value);
         let Some((group, rest)) = key.split_once('.') else { return };
         let runtime = self.group_volume(group);
-        let mixer = &self.mixer;
-        let Some(output) = &self.output else { return };
-        let mut g = lock(&output.graph);
-        let sample_rate = g.sample_rate;
-        let Some(gi) = g.find_group(group) else { return };
-        let grp = &mut g.groups[gi];
+        let Some(out) = &mut self.output else { return };
+        let Some(gi) = out.find_group(group) else { return };
         if rest == "volume" {
-            grp.volume_db = value;
-            grp.gain = db_to_linear(value) * runtime;
+            out.groups[gi].1 = value;
+            out.send(Command::GroupGain(gi, db_to_linear(value) * runtime));
             return;
         }
         let Some((idx, _)) = rest.split_once('.') else { return };
         // The effect index counts the asset's effects; the runtime chain only has the non-bypassed ones.
-        let Some(asset) = mixer.find(group) else { return };
+        let Some(asset) = self.mixer.find(group) else { return };
         let asset_idx = atoi(idx);
         let Some(fx) = asset.effects.get(asset_idx).filter(|fx| !fx.bypass) else { return };
         let runtime_idx = asset.effects[..asset_idx].iter().filter(|e| !e.bypass).count();
-        if let Some(e) = grp.effects.get_mut(runtime_idx) {
-            e.configure(&fx.params, sample_rate);
-        }
+        let Some(params) = EffectParams::new(&fx.effect_type, &fx.params) else { return };
+        out.send(Command::Effect { group: gi, index: runtime_idx, params });
     }
 
     /// Sets a mixer value by key ("SFX.volume", "SFX.0.cutoff") or exposed name; false for unknown keys.
@@ -473,9 +607,14 @@ impl AudioSystem {
 
     /// Stops everything.
     pub fn end_play(&mut self) {
-        if let Some(mut g) = self.graph() {
-            g.voices.clear();
-            g.zone_reverb.wet = 0.0;
+        if let Some(out) = &mut self.output {
+            for state in self.voices.values() {
+                out.send(Command::Stop(state.slot));
+                out.free_slots.push(state.slot);
+            }
+            out.zone[0] = 0.0;
+            let [wet, room_size, damping] = out.zone;
+            out.send(Command::Zone { wet, room_size, damping });
         }
         self.voices.clear();
         self.last_listener = None;
@@ -543,10 +682,16 @@ impl AudioSystem {
         Some(pcm)
     }
 
-    fn open_source(&mut self, file: &Path, import: &AudioImportSettings) -> Option<Source> {
+    /// The voice source of a clip, and the feed that decodes ahead for streamed load types.
+    fn open_source(
+        &mut self,
+        file: &Path,
+        import: &AudioImportSettings,
+        looping: bool,
+    ) -> Option<(Source, Option<StreamFeed>)> {
         let mono = import.force_to_mono;
-        match import.load_type {
-            LoadType::DecompressOnLoad => Some(Source::Pcm { pcm: self.decode(file, mono)?, pos: 0 }),
+        let origin = match import.load_type {
+            LoadType::DecompressOnLoad => return Some((Source::Pcm { pcm: self.decode(file, mono)?, pos: 0 }, None)),
             LoadType::CompressedInMemory => {
                 let key = file.to_string_lossy().into_owned();
                 let bytes = match self.file_cache.get(&key) {
@@ -558,13 +703,15 @@ impl AudioSystem {
                     }
                 };
                 let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                Some(Source::Stream(Box::new(StreamDecoder::open(Origin::Memory(bytes, ext), mono)?)))
+                Origin::Memory(bytes, ext)
             }
             // Streamed from disk.
-            LoadType::Streaming => {
-                Some(Source::Stream(Box::new(StreamDecoder::open(Origin::File(file.to_owned()), mono)?)))
-            }
-        }
+            LoadType::Streaming => Origin::File(file.to_owned()),
+        };
+        let (reader, mut feed) = stream::open(StreamDecoder::open(origin, mono)?, looping);
+        // The start is decoded here so the voice sounds at once; the streaming worker keeps ahead from there.
+        let more = feed.fill(feed.samples_for(PREFILL_SECONDS));
+        Some((Source::Stream(reader), more.then_some(feed)))
     }
 
     /// Plays an AudioSource component (restarting it when it is playing).
@@ -587,45 +734,59 @@ impl AudioSystem {
             self.import_version = db.version();
         }
         let import = self.import_cache.entry(rel.clone()).or_insert_with(|| audio_import_settings(db, &rel)).clone();
-        let Some(source) = self.open_source(&file, &import) else {
+        let Some((source, feed)) = self.open_source(&file, &import, src.looping) else {
             log_warn!("AudioSource: failed to open '{rel}'");
             return false;
         };
 
         let spatial = src.spatial_blend > 0.01;
         let pos = scene.position(owner);
-        let listener = self.listener;
-        let Some(output) = &self.output else { return false };
-        let mut g = lock(&output.graph);
-        let group = g.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
-        let mut v = Voice::new(source, group, g.sample_rate);
-        v.volume = if src.mute { 0.0 } else { src.volume };
-        v.pitch = src.pitch;
-        v.looping = src.looping;
+        let gain = if src.mute { 0.0 } else { src.volume };
+        let mut params = VoiceParams { volume: gain, pitch: src.pitch, ..Default::default() };
         if spatial {
-            (v.pan, v.doppler) = spatialize(&listener, pos, Vec3::ZERO, src);
+            (params.pan, params.doppler) = spatialize(&self.listener, pos, Vec3::ZERO, src);
             if src.rolloff_mode == 2 {
-                v.volume *= custom_gain(&listener, pos, src);
+                params.volume *= custom_gain(&self.listener, pos, src);
             }
         }
-        g.voices.insert(component, v);
-        drop(g);
-        self.voices
-            .insert(component, VoiceState { last_pos: spatial.then_some(pos), virtualized: false, audibility: 1.0 });
+        let Some(out) = &mut self.output else { return false };
+        let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
+        let slot = out.alloc_slot();
+        let playing = Arc::new(AtomicBool::new(true));
+        let mut v = Voice::new(source, group, out.sample_rate, playing.clone());
+        v.params = params;
+        v.looping = src.looping;
+        out.send(Command::Play(slot, Box::new(v)));
+        if let Some(feed) = feed {
+            out.streams.add(feed);
+        }
+        self.voices.insert(
+            component,
+            VoiceState {
+                slot,
+                playing,
+                params,
+                sent: Some(params),
+                gain: params.volume,
+                last_pos: spatial.then_some(pos),
+                virtualized: false,
+                audibility: 1.0,
+            },
+        );
         true
     }
 
     pub fn stop(&mut self, component: ObjectId) {
-        if self.voices.remove(&component).is_some()
-            && let Some(mut g) = self.graph()
+        if let Some(state) = self.voices.remove(&component)
+            && let Some(out) = &mut self.output
         {
-            g.voices.remove(&component);
+            out.send(Command::Stop(state.slot));
+            out.free_slots.push(state.slot);
         }
     }
 
     pub fn is_playing(&self, component: ObjectId) -> bool {
-        self.voices.contains_key(&component)
-            && self.graph().is_some_and(|g| g.voices.get(&component).is_some_and(|v| v.playing))
+        self.voices.get(&component).is_some_and(|v| v.playing.load(Ordering::Relaxed))
     }
 
     /// Playing but silenced by the voice limit.
@@ -637,9 +798,8 @@ impl AudioSystem {
 
     /// Listener, 3D positions, Doppler, rolloff, voice limit, reverb zones and snapshot transitions.
     pub fn update(&mut self, scene: &Scene) {
-        if self.output.is_none() {
-            return;
-        }
+        let Some(out) = &mut self.output else { return };
+        out.flush();
         let now = Instant::now();
         let dt = (now - self.last_update).as_secs_f32().clamp(1e-4, 0.25);
         self.last_update = now;
@@ -689,11 +849,12 @@ impl AudioSystem {
                 damping = Some(z.damping);
             }
         }
-        if let Some(mut g) = self.graph() {
-            let r = &mut g.zone_reverb;
-            r.wet = wet;
-            r.room_size = room.unwrap_or(r.room_size);
-            r.damping = damping.unwrap_or(r.damping);
+        if let Some(out) = &mut self.output {
+            let zone = [wet, room.unwrap_or(out.zone[1]), damping.unwrap_or(out.zone[2])];
+            if zone != out.zone {
+                out.zone = zone;
+                out.send(Command::Zone { wet: zone[0], room_size: zone[1], damping: zone[2] });
+            }
         }
 
         // Snapshot transition.
@@ -713,51 +874,42 @@ impl AudioSystem {
         let listener = self.listener;
         let mut finished = Vec::new();
         let mut ranks: Vec<(ObjectId, i32, f32)> = Vec::new();
-        {
-            let Some(output) = &self.output else { return };
-            let mut g = lock(&output.graph);
-            for (&id, state) in &mut self.voices {
-                let (Some(src), Some(owner)) = (scene.get_as::<AudioSource>(id), scene.component_owner(id)) else {
-                    finished.push(id);
-                    continue;
-                };
-                let Some(v) = g.voices.get_mut(&id) else {
-                    finished.push(id);
-                    continue;
-                };
-                let mut gain = if src.mute { 0.0 } else { src.volume };
-                let mut audibility = gain;
-                if src.spatial_blend > 0.01 {
-                    let p = scene.position(owner);
-                    let velocity = state.last_pos.map_or(Vec3::ZERO, |last| (p - last) * (1.0 / dt));
-                    state.last_pos = Some(p);
-                    (v.pan, v.doppler) = spatialize(&listener, p, velocity, src);
-                    let d = (p - lp).length();
-                    if src.rolloff_mode == 2 {
-                        let k = custom_gain(&listener, p, src);
-                        gain *= k;
-                        audibility *= k;
-                    } else if src.rolloff_mode == 1 {
-                        let norm = (d - src.min_distance) / (src.max_distance - src.min_distance).max(1e-3);
-                        audibility *= 1.0 - norm.clamp(0.0, 1.0);
-                    } else {
-                        audibility *= src.min_distance / d.max(src.min_distance);
-                    }
+        for (&id, state) in &mut self.voices {
+            let (Some(src), Some(owner)) = (scene.get_as::<AudioSource>(id), scene.component_owner(id)) else {
+                finished.push(id);
+                continue;
+            };
+            let v = &mut state.params;
+            let mut gain = if src.mute { 0.0 } else { src.volume };
+            let mut audibility = gain;
+            if src.spatial_blend > 0.01 {
+                let p = scene.position(owner);
+                let velocity = state.last_pos.map_or(Vec3::ZERO, |last| (p - last) * (1.0 / dt));
+                state.last_pos = Some(p);
+                (v.pan, v.doppler) = spatialize(&listener, p, velocity, src);
+                let d = (p - lp).length();
+                if src.rolloff_mode == 2 {
+                    let k = custom_gain(&listener, p, src);
+                    gain *= k;
+                    audibility *= k;
+                } else if src.rolloff_mode == 1 {
+                    let norm = (d - src.min_distance) / (src.max_distance - src.min_distance).max(1e-3);
+                    audibility *= 1.0 - norm.clamp(0.0, 1.0);
                 } else {
-                    v.pan = [1.0, 1.0];
-                    v.doppler = 1.0;
+                    audibility *= src.min_distance / d.max(src.min_distance);
                 }
-                state.audibility = audibility;
-                let group_volume =
-                    if src.group.is_empty() { 1.0 } else { self.group_volumes.get(&src.group).copied().unwrap_or(1.0) };
-                ranks.push((id, src.priority, audibility * group_volume));
-                if !state.virtualized {
-                    v.volume = gain;
-                }
-                v.pitch = src.pitch;
-                if !v.playing && !src.looping {
-                    finished.push(id);
-                }
+            } else {
+                v.pan = [1.0, 1.0];
+                v.doppler = 1.0;
+            }
+            v.pitch = src.pitch;
+            state.gain = gain;
+            state.audibility = audibility;
+            let group_volume =
+                if src.group.is_empty() { 1.0 } else { self.group_volumes.get(&src.group).copied().unwrap_or(1.0) };
+            ranks.push((id, src.priority, audibility * group_volume));
+            if !state.playing.load(Ordering::Relaxed) && !src.looping {
+                finished.push(id);
             }
         }
         for id in finished {
@@ -766,18 +918,18 @@ impl AudioSystem {
 
         // Voice limit: lower priority value wins, then the louder voice; the rest keep playing silently.
         ranks.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)));
-        let Some(output) = &self.output else { return };
-        let mut g = lock(&output.graph);
         for (i, (id, _, _)) in ranks.iter().enumerate() {
-            let (Some(state), Some(v)) = (self.voices.get_mut(id), g.voices.get_mut(id)) else { continue };
-            let virt = i >= self.max_real_voices;
-            if virt != state.virtualized {
-                state.virtualized = virt;
-                if virt {
-                    v.volume = 0.0;
-                } else if let Some(src) = scene.get_as::<AudioSource>(*id) {
-                    v.volume = if src.mute { 0.0 } else { src.volume };
-                }
+            if let Some(state) = self.voices.get_mut(id) {
+                state.virtualized = i >= self.max_real_voices;
+            }
+        }
+
+        // Parameters that changed go to the callback (dropped ones are sent again next frame).
+        let Some(out) = &mut self.output else { return };
+        for state in self.voices.values_mut() {
+            state.params.volume = if state.virtualized { 0.0 } else { state.gain };
+            if state.sent != Some(state.params) && out.try_send(Command::Voice(state.slot, state.params)) {
+                state.sent = Some(state.params);
             }
         }
     }
@@ -825,5 +977,143 @@ mod tests {
         assert!(doppler_pitch(rel, Vec3::new(0.0, 0.0, -20.0), Vec3::ZERO, 1.0) > 1.0);
         assert!(doppler_pitch(rel, Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO, 1.0) < 1.0);
         assert!(doppler_pitch(rel, Vec3::ZERO, Vec3::new(0.0, 0.0, 20.0), 1.0) > 1.0);
+    }
+
+    /// 16-bit PCM WAV with a sine tone.
+    fn write_tone(p: &Path, seconds: f32, channels: u16) {
+        const SR: u32 = 44100;
+        let frames = (seconds * SR as f32) as usize;
+        let s: Vec<i16> = (0..frames * channels as usize)
+            .map(|i| {
+                ((std::f32::consts::TAU * 440.0 * (i / channels as usize) as f32 / SR as f32).sin() * 16000.0) as i16
+            })
+            .collect();
+        let data = (s.len() * 2) as u32;
+        let mut b: Vec<u8> = Vec::new();
+        b.extend(b"RIFF");
+        b.extend((36 + data).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(channels.to_le_bytes());
+        b.extend(SR.to_le_bytes());
+        b.extend((SR * channels as u32 * 2).to_le_bytes());
+        b.extend((channels * 2).to_le_bytes());
+        b.extend(16u16.to_le_bytes());
+        b.extend(b"data");
+        b.extend(data.to_le_bytes());
+        s.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        std::fs::write(p, b).unwrap();
+    }
+
+    /// The callback path (commands of every kind, all load types, looping streams, voice table growth, graph
+    /// replacement, effect reconfiguration) neither allocates nor frees: the counting allocator of `rt_check` is armed
+    /// inside `Renderer::process`.
+    #[test]
+    fn callback_path_does_not_allocate() {
+        use crate::assets::set_audio_import_settings;
+        use crate::mixer::{AudioEffect, AudioMixerGroup, AudioSnapshot};
+        use zengine_scene::components::register_builtin_components;
+
+        register_builtin_components();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+        let mut db = AssetDatabase::new();
+        db.set_project_root(root);
+        for (name, channels) in [("pcm", 1), ("mem", 2), ("disk", 2)] {
+            write_tone(&root.join(format!("Assets/{name}.wav")), 0.2, channels);
+        }
+        db.refresh();
+        for (name, t) in [("mem", LoadType::CompressedInMemory), ("disk", LoadType::Streaming)] {
+            let s = AudioImportSettings { load_type: t, force_to_mono: false, load_in_background: false };
+            assert!(set_audio_import_settings(&mut db, &format!("Assets/{name}.wav"), &s));
+        }
+
+        let mut mixer = AudioMixerAsset::default();
+        mixer.groups.push(AudioMixerGroup::new("Master", ""));
+        let mut sfx = AudioMixerGroup::new("SFX", "Master");
+        for t in AudioMixerAsset::EFFECT_TYPES {
+            sfx.effects.push(AudioEffect {
+                effect_type: (*t).into(),
+                params: AudioMixerAsset::default_params(t),
+                bypass: false,
+            });
+        }
+        mixer.groups.push(sfx);
+        mixer.snapshots.push(AudioSnapshot { name: "Quiet".into(), values: [("SFX.volume".into(), -20.0)].into() });
+
+        let mut scene = Scene::new();
+        let listener = scene.create("Listener", None);
+        scene.add(listener, AudioListener).unwrap();
+        let mut sources = Vec::new();
+        for (i, clip) in ["pcm", "mem", "disk"].iter().cycle().take(80).enumerate() {
+            let go = scene.create("Source", None);
+            scene.set_position(go, Vec3::new(i as f32, 0.0, 2.0));
+            let src = AudioSource {
+                clip: db.ref_from_path(&format!("Assets/{clip}.wav")),
+                looping: true,
+                group: if i % 2 == 0 { "SFX".into() } else { String::new() },
+                spatial_blend: if i % 3 == 0 { 1.0 } else { 0.0 },
+                rolloff_mode: (i % 3) as i32,
+                ..Default::default()
+            };
+            sources.push(scene.add(go, src).unwrap());
+        }
+        let zone = scene.create("Zone", None);
+        scene.add(zone, AudioReverbZone { wet: 0.5, ..Default::default() }).unwrap();
+
+        let mut audio = AudioSystem::new();
+        audio.set_headless(true);
+        audio.set_mixer(&mixer);
+        assert!(audio.ensure_started());
+        let before = crate::rt_check::violations();
+        let mut buf = vec![0.0f32; 4800 * 2];
+        let mut energy = 0.0f32;
+        let mut render = |audio: &mut AudioSystem, scene: &Scene| {
+            audio.update(scene);
+            assert_eq!(audio.read_frames(&mut buf), 4800);
+            energy += buf.iter().map(|x| x * x).sum::<f32>();
+        };
+
+        // More voices than the initial table: it grows while playing.
+        for &s in &sources {
+            assert!(audio.play(&scene, &db, s));
+        }
+        // 0.2 s clips: the streams loop several times (by seeking on the feeding side).
+        for _ in 0..10 {
+            render(&mut audio, &scene);
+        }
+        assert!(sources.iter().all(|&s| audio.is_playing(s)));
+        // Parameter changes: filter order and cutoff (sections change), echo, master, group, snapshot fade.
+        assert!(audio.set_mixer_value("SFX.0.order", 5.0) && audio.set_mixer_value("SFX.0.cutoff", 800.0));
+        assert!(audio.set_mixer_value("SFX.2.decay", 0.7));
+        audio.set_master_volume(0.5);
+        audio.set_group_volume("SFX", 0.3);
+        assert!(audio.transition_to_snapshot("Quiet", 0.05));
+        audio.set_max_real_voices(8);
+        for _ in 0..4 {
+            render(&mut audio, &scene);
+        }
+        // Stops (voices go back to the main thread), restarts in reused slots, a new graph, the end of play.
+        for &s in sources.iter().step_by(2) {
+            audio.stop(s);
+        }
+        render(&mut audio, &scene);
+        for &s in sources.iter().step_by(4) {
+            assert!(audio.play(&scene, &db, s));
+        }
+        render(&mut audio, &scene);
+        audio.set_mixer(&mixer);
+        for &s in &sources[..6] {
+            assert!(audio.play(&scene, &db, s));
+        }
+        render(&mut audio, &scene);
+        audio.set_muted(true);
+        audio.end_play();
+        render(&mut audio, &scene);
+
+        assert!(energy > 1.0, "the scenario produced sound");
+        assert_eq!(crate::rt_check::violations(), before, "allocations or frees on the callback path");
     }
 }
