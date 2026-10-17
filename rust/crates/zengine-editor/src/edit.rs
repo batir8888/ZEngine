@@ -10,6 +10,9 @@ use crate::app::{Dialog, EditorApp, SelectionSnapshot};
 use crate::gui;
 use crate::platform;
 
+/// Marks copied objects on the clipboard (Edit > Copy, Paste).
+pub const OBJECTS_CLIPBOARD_FORMAT: &str = "zengine.objects";
+
 impl EditorApp {
     // ------------------------------------------------------------------ selection
 
@@ -433,6 +436,126 @@ impl EditorApp {
         self.mark_changed("Delete Object");
     }
 
+    // ------------------------------------------------------------------ clipboard
+
+    /// Whether object commands (copy, paste, select all) apply: the Scene view or the Hierarchy is in use and no
+    /// asset is selected.
+    pub fn objects_context(&self) -> bool {
+        let focused = crate::dock::with_dock(|d| d.focused_key().to_string());
+        self.selected_asset.is_empty() && (self.scene_focused || self.scene_hovered || focused == "Hierarchy")
+    }
+
+    /// Edit > Copy: the selected objects (with their children) go to the clipboard as text. Returns how many.
+    pub fn copy_selection(&mut self) -> usize {
+        let objs = self.selected_objects();
+        if objs.is_empty() {
+            return 0;
+        }
+        let items: Vec<Json> = {
+            let mut scene = self.scene_mut();
+            objs.iter()
+                .map(|&g| {
+                    let doc = zengine_scene::SceneSerializer::save_subtree(&mut scene, g, true);
+                    let t = scene.transform(g);
+                    let (p, r, s) = (t.local_position, t.local_rotation, t.local_scale);
+                    serde_json::json!({
+                        "doc": doc,
+                        "position": [p.x, p.y, p.z],
+                        "rotation": [r.x, r.y, r.z, r.w],
+                        "scale": [s.x, s.y, s.z],
+                    })
+                })
+                .collect()
+        };
+        let n = items.len();
+        let text = serde_json::json!({"format": OBJECTS_CLIPBOARD_FORMAT, "objects": items});
+        gui::set_clipboard_text(&serde_json::to_string(&text).unwrap_or_default());
+        self.set_status(&format!("Copied {n} object{}", if n == 1 { "" } else { "s" }), 0);
+        n
+    }
+
+    /// Edit > Cut: copy, then delete.
+    pub fn cut_selection(&mut self) {
+        if self.editing() && self.copy_selection() > 0 {
+            self.delete_selected();
+            self.change_label = "Cut".into();
+        }
+    }
+
+    /// Whether the clipboard holds copied objects.
+    pub fn clipboard_has_objects(&self) -> bool {
+        gui::clipboard_text().contains(OBJECTS_CLIPBOARD_FORMAT)
+    }
+
+    /// Edit > Paste: the copied objects as siblings right below the selection (at the root when nothing is
+    /// selected); the pasted objects become the selection. Returns how many.
+    pub fn paste_objects(&mut self) -> usize {
+        if !self.editing() {
+            return 0;
+        }
+        let Ok(j) = serde_json::from_str::<Json>(&gui::clipboard_text()) else { return 0 };
+        if j.get("format").and_then(|f| f.as_str()) != Some(OBJECTS_CLIPBOARD_FORMAT) {
+            return 0;
+        }
+        let items = j.get("objects").and_then(|o| o.as_array()).cloned().unwrap_or_default();
+        let anchor = self.selected_object();
+        let f = |v: Option<&Json>, i: usize, d: f32| {
+            v.and_then(|a| a.get(i)).and_then(|x| x.as_f64()).map_or(d, |x| x as f32)
+        };
+        let created: Vec<ObjectId> = {
+            let mut scene = self.scene_mut();
+            let parent = anchor.and_then(|a| scene.transform(a).parent());
+            let mut index = anchor.and_then(|a| scene.sibling_index(a)).map(|i| i + 1);
+            let mut out = Vec::new();
+            for it in &items {
+                let Some(doc) = it.get("doc") else { continue };
+                let roots = zengine_scene::SceneSerializer::instantiate(&mut scene, doc, parent);
+                let Some(&root) = roots.first() else { continue };
+                let (p, r, s) = (it.get("position"), it.get("rotation"), it.get("scale"));
+                {
+                    let mut t = scene.transform_mut(root);
+                    t.local_position = Vec3::new(f(p, 0, 0.0), f(p, 1, 0.0), f(p, 2, 0.0));
+                    t.local_rotation = Quat { x: f(r, 0, 0.0), y: f(r, 1, 0.0), z: f(r, 2, 0.0), w: f(r, 3, 1.0) };
+                    t.local_scale = Vec3::new(f(s, 0, 1.0), f(s, 1, 1.0), f(s, 2, 1.0));
+                }
+                scene.set_parent(root, parent, false, index);
+                index = index.map(|i| i + 1);
+                out.push(root);
+            }
+            out
+        };
+        let Some((&first, rest)) = created.split_first() else { return 0 };
+        self.select(first);
+        self.extra_selection = rest.to_vec();
+        self.mark_changed("Paste");
+        let n = created.len();
+        self.set_status(&format!("Pasted {n} object{}", if n == 1 { "" } else { "s" }), 0);
+        n
+    }
+
+    /// Edit > Select All: every object of the Hierarchy (as listed, expanded rows only), else every root object.
+    pub fn select_all_objects(&mut self) {
+        let mut all: Vec<ObjectId> = self.hierarchy_order_prev.clone();
+        {
+            let scene = self.scene();
+            all.retain(|&id| scene.is_alive(id));
+            if all.is_empty() {
+                all = scene.roots().to_vec();
+            }
+        }
+        let Some((&first, rest)) = all.split_first() else { return };
+        self.selected_asset.clear();
+        self.selected = first;
+        self.extra_selection = rest.to_vec();
+    }
+
+    /// Edit > Deselect All.
+    pub fn deselect_all(&mut self) {
+        self.selected = 0;
+        self.extra_selection.clear();
+        self.selected_asset.clear();
+    }
+
     /// Frames the selection in the Scene view.
     pub fn focus_selection(&mut self) {
         let Some(go) = self.selected_object() else { return };
@@ -541,6 +664,57 @@ impl EditorApp {
             self.set_status(&format!("Saved {path}"), 0);
             self.clear_scene_backup();
         }
+    }
+
+    fn recent_scenes_file(&self) -> std::path::PathBuf {
+        self.project_root.join("Library").join("RecentScenes.json")
+    }
+
+    fn load_recent_scenes(&mut self) {
+        if self.recent_scenes_loaded {
+            return;
+        }
+        self.recent_scenes_loaded = true;
+        let text = zengine_core::files::read_text_file(self.recent_scenes_file()).unwrap_or_default();
+        self.recent_scene_list = serde_json::from_str::<Vec<String>>(&text).unwrap_or_default();
+    }
+
+    fn save_recent_scenes(&self) {
+        if self.ephemeral {
+            return;
+        }
+        let text = serde_json::to_string_pretty(&self.recent_scene_list).unwrap_or_default();
+        let _ = zengine_core::files::write_text_file(self.recent_scenes_file(), &text);
+    }
+
+    /// Recently opened scenes that still exist, most recent first.
+    pub fn recent_scenes(&mut self) -> Vec<String> {
+        self.load_recent_scenes();
+        let root = self.project_root.clone();
+        self.recent_scene_list.iter().filter(|p| root.join(p).is_file()).cloned().collect()
+    }
+
+    pub fn clear_recent_scenes(&mut self) {
+        self.load_recent_scenes();
+        self.recent_scene_list.clear();
+        self.save_recent_scenes();
+    }
+
+    /// Records the open scene in the recent list when it changes (opened, saved under a new name).
+    pub fn track_recent_scene(&mut self) {
+        let path = self.scene().path.clone();
+        if path == self.last_scene_path {
+            return;
+        }
+        self.last_scene_path = path.clone();
+        if path.is_empty() || self.stage.active {
+            return;
+        }
+        self.load_recent_scenes();
+        self.recent_scene_list.retain(|p| *p != path);
+        self.recent_scene_list.insert(0, path);
+        self.recent_scene_list.truncate(10);
+        self.save_recent_scenes();
     }
 
     /// Opens a scene, asking about unsaved changes first.

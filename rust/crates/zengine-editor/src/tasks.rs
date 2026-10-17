@@ -31,6 +31,9 @@ const STATUS_USS: &str = r#"
 .sb-task:hover { background-color: #2B2B2B; }
 .sb-task__icon { width: 14px; height: 14px; margin-right: 6px; }
 .sb-task__name { width: 160px; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-sel { flex-shrink: 0; max-width: 320px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #9A9A9A; }
+.sb-max { background-color: #23303D; color: #A9C7EA; }
+.sb-max:hover { background-color: #2C5D87; color: #F0F0F2; }
 "#;
 
 impl EditorApp {
@@ -226,7 +229,47 @@ impl EditorApp {
             }
         });
         f.end();
+        // A maximized panel (click: the layout comes back).
+        let max = f.btn("", |a| a.toggle_maximize_panel(), "sb-btn sb-max");
+        max.set_tooltip("Restore the layout (Shift+Space)");
+        max.set_style("display", "none");
+        f.on_sync(move |a| {
+            let t = a.maximized_panel_text();
+            if max.text() != t {
+                max.set_text(&t);
+                max.set_style("display", if t.is_empty() { "none" } else { "flex" });
+            }
+        });
+        // What is selected.
+        let sel = f.dyn_text(|a| a.selection_summary(), "sb-sel");
+        sel.set_picking_mode(PickingMode::Ignore);
         f.end();
+    }
+
+    /// "Scene maximized" while a panel fills the dock area, else empty.
+    pub fn maximized_panel_text(&self) -> String {
+        crate::dock::with_dock(|d| {
+            let k = d.maximized();
+            if k.is_empty() { String::new() } else { format!("{} maximized", d.title(k)) }
+        })
+    }
+
+    /// The status bar's selection text: the object's or asset's name, or how many objects are selected.
+    pub fn selection_summary(&self) -> String {
+        if !self.selected_asset.is_empty() {
+            return self.selected_asset.rsplit('/').next().unwrap_or("").to_string();
+        }
+        let scene = self.scene();
+        let n = usize::from(self.selected != 0 && scene.is_alive(self.selected))
+            + self.extra_selection.iter().filter(|&&id| scene.is_alive(id)).count();
+        match n {
+            0 => String::new(),
+            1 => {
+                let id = if scene.is_alive(self.selected) { self.selected } else { self.extra_selection[0] };
+                scene.get(id).map(|g| g.name.clone()).unwrap_or_default()
+            }
+            n => format!("{n} objects selected"),
+        }
     }
 
     /// The Background Tasks window's content.

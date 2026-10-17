@@ -264,6 +264,29 @@ impl EditorApp {
                 a.delete_selected();
             }
         });
+        self.add_command("Edit/Copy", "Global", "Ctrl+C", |a| {
+            if a.objects_context() {
+                a.copy_selection();
+            }
+        });
+        self.add_command("Edit/Cut", "Global", "Ctrl+X", |a| {
+            if a.objects_context() {
+                a.cut_selection();
+            }
+        });
+        self.add_command("Edit/Paste", "Global", "Ctrl+V", |a| {
+            if a.objects_context() {
+                a.paste_objects();
+            }
+        });
+        self.add_command("Edit/Select All", "Global", "Ctrl+A", |a| {
+            if a.objects_context() {
+                a.select_all_objects();
+            }
+        });
+        self.add_command("Edit/Deselect All", "Global", "Shift+D", |a| a.deselect_all());
+        self.add_command("Edit/Selection Back", "Global", "Alt+Left", |a| a.selection_step(true));
+        self.add_command("Edit/Selection Forward", "Global", "Alt+Right", |a| a.selection_step(false));
         self.add_command("Edit/Play", "Global", "Ctrl+P", |a| a.toggle_play());
         self.add_command("Edit/Pause", "Global", "Ctrl+Shift+P", |a| a.toggle_pause());
         self.add_command("Edit/Step", "Global", "Ctrl+Alt+P", |a| a.step_frame());
@@ -291,6 +314,16 @@ impl EditorApp {
         self.add_command("Window/Profiler", "Global", "Ctrl+7", panel(|a| &mut a.show.profiler, "Profiler"));
         self.add_command("Window/Console", "Global", "Ctrl+Shift+C", panel(|a| &mut a.show.console, "Console"));
         self.add_command("Window/Background Tasks", "Global", "", |a| a.show.tasks = true);
+        self.add_command("Window/Maximize Panel", "Global", "Shift+Space", |a| a.toggle_maximize_panel());
+        self.add_command("Window/Close Tab", "Global", "Ctrl+W", |a| a.close_focused_tab());
+        self.add_command("Window/Reopen Closed Window", "Global", "Ctrl+Shift+T", |a| {
+            a.reopen_closed_window();
+        });
+        self.add_command("Window/Next Tab", "Global", "Ctrl+PageDown", |a| a.cycle_tab(1));
+        self.add_command("Window/Previous Tab", "Global", "Ctrl+PageUp", |a| a.cycle_tab(-1));
+        self.add_command("Window/Dock All Floating Windows", "Global", "", |_| {
+            crate::dock::with_dock(|d| d.dock_all_floating())
+        });
         self.add_command("Tools/Hand", "Scene View", "Q", |a| a.tool = Tool::Hand);
         self.add_command("Tools/Move", "Scene View", "W", |a| a.tool = Tool::Move);
         self.add_command("Tools/Rotate", "Scene View", "E", |a| a.tool = Tool::Rotate);

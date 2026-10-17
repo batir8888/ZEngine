@@ -45,12 +45,22 @@ const DOCK_USS: &str = r#"
 .dock-tab__close { width: 16px; height: 16px; border-radius: 2px; flex-shrink: 0; color: #7A7A7A; opacity: 0; }
 .dock-tab:hover .dock-tab__close, .dock-tab--active .dock-tab__close { opacity: 1; }
 .dock-tab__close:hover { background-color: #555555; color: #EEEEEE; }
+.dock-tab--focused, .dock-tab--focused:hover { border-top-width: 2px; border-color: #3A79BB; padding-bottom: 2px; }
+.dock-tab--focused .dock-tab__title { color: #EEEEEE; }
+.dock-bar__fill { flex-grow: 1; flex-shrink: 1; min-width: 0; height: 21px; }
+.dock-bar__menu { width: 18px; height: 18px; margin: 0 3px 1px 2px; border-radius: 2px; flex-shrink: 0; color: #8A8A8A; }
+.dock-bar__menu:hover { background-color: #3F3F3F; color: #E0E0E0; }
+.dock-bar--maximized { background-color: #23303D; }
 .dock-splitter { position: absolute; }
 .dock-splitter:hover { background-color: #2C5D87; }
 .dock-splitter--h { cursor: resize-horizontal; }
 .dock-splitter--v { cursor: resize-vertical; }
 .dock-drop { position: absolute; background-color: rgba(76, 139, 245, 0.28); border-width: 2px; border-color: #3A79BB; border-radius: 3px; }
+.dock-drop--root { background-color: rgba(76, 139, 245, 0.20); border-color: #6FA8FF; }
+.dock-target { position: absolute; border-width: 1px; border-color: rgba(76, 139, 245, 0.55); border-radius: 3px; }
+.dock-caret { position: absolute; width: 2px; background-color: #6FA8FF; border-radius: 1px; }
 .dock-ghost { position: absolute; background-color: #2C5D87; border-radius: 3px; padding: 2px 8px; color: #F0F0F2; }
+.dock-ghost__hint { color: #A9C7EA; padding-left: 6px; }
 .float-frame { background-color: #282828; border-width: 1px; border-color: #191919; }
 .float-frame--focused { border-color: #3A79BB; }
 .float-title {
@@ -75,6 +85,18 @@ fn place(e: Element, x: f32, y: f32, w: f32, h: f32) {
     e.set_style("top", &px(y));
     e.set_style("width", &px(w.max(0.0)));
     e.set_style("height", &px(h.max(0.0)));
+}
+
+/// Three vertical dots (the tab bar's menu button).
+fn menu_glyph(e: Element) {
+    e.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
+        let c: Color = e.style().color;
+        for i in -1..=1 {
+            p.begin_path();
+            p.arc_to(Vec2::new(r.w * 0.5, r.h * 0.5 + i as f32 * 4.0), 1.1, 0.0, 360.0);
+            p.fill(c);
+        }
+    });
 }
 
 fn close_glyph(close: Element) {
@@ -185,13 +207,38 @@ impl Default for WindowInfo {
 
 /// What the chrome's toolkit callbacks ask for (handled after the chrome is drawn).
 enum Action {
-    TabDown { leaf: NodeId, key: String },
+    TabDown {
+        leaf: NodeId,
+        key: String,
+    },
     Close(String),
     SplitterDown(NodeId),
     TitleDown(String),
     EdgeDown(String, i32),
     FrameDown(String),
+    /// A window's context menu (tab or floating title right click, the tab bar's menu button).
+    Menu {
+        key: String,
+        floating: bool,
+        at: Option<Vec2>,
+    },
+    Maximize(String),
+    DockBack(String),
 }
+
+/// A context menu the editor should show for a window (the dock knows no menu items).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuRequest {
+    pub key: String,
+    pub floating: bool,
+    /// Screen position.
+    pub pos: Vec2,
+}
+
+/// Distance from the dock area's left, right and bottom edges where a drop splits the whole area.
+const ROOT_EDGE: f32 = 14.0;
+/// Most recently closed windows remembered for "Reopen Closed Window".
+const CLOSED_HISTORY: usize = 16;
 
 /// The dock manager (C++ `DockManager`).
 pub struct DockManager {
@@ -225,6 +272,25 @@ pub struct DockManager {
     resize_pos: Vec2,
     resize_size: Vec2,
     resize_edges: i32,
+    /// The docked window filling the whole dock area (Shift+Space, double-click on a tab); empty: none.
+    maximized: String,
+    /// The window with the keyboard focus (its tab is highlighted).
+    focused: String,
+    menu_request: Option<MenuRequest>,
+    /// Tab elements of the chrome (hit testing of tab drops).
+    tab_elems: Vec<(NodeId, String, Element)>,
+    /// A drop on a tab bar goes before this tab (None: at the end).
+    drop_before: Option<String>,
+    /// The drop splits the whole dock area (drop_zone is the side).
+    drop_root: bool,
+    /// The drop is on a tab bar (drop_rect is the insertion caret).
+    drop_on_bar: bool,
+    /// Where a floating window was docked before (target window, zone, split ratio): "Dock Back".
+    last_dock: HashMap<String, (String, Zone, f32)>,
+    /// Windows closed by their tab, most recent last.
+    closed: Vec<String>,
+    /// Escape cancelled the drag: nothing more happens until the mouse button is released.
+    drag_cancelled: bool,
 }
 
 impl Default for DockManager {
@@ -258,6 +324,16 @@ impl Default for DockManager {
             resize_pos: Vec2::default(),
             resize_size: Vec2::default(),
             resize_edges: 0,
+            maximized: String::new(),
+            focused: String::new(),
+            menu_request: None,
+            tab_elems: Vec::new(),
+            drop_before: None,
+            drop_root: false,
+            drop_on_bar: false,
+            last_dock: HashMap::new(),
+            closed: Vec::new(),
+            drag_cancelled: false,
         }
     }
 }
@@ -385,6 +461,7 @@ impl DockManager {
         }
         self.split_drag = None;
         self.drop_leaf = None;
+        self.maximized.clear();
         self.chrome_sig.clear();
     }
 
@@ -480,12 +557,9 @@ impl DockManager {
         if zone == Zone::None {
             return;
         }
+        self.maximized.clear();
         if zone == Zone::Float {
-            self.remove(&key);
-            let w = self.windows.entry(key).or_default();
-            w.float_request = true;
-            w.float_pos = gui::mouse_pos();
-            self.dirty = true;
+            self.float_at(&key, gui::mouse_pos());
             return;
         }
         if key == tkey && zone == Zone::Center {
@@ -551,6 +625,274 @@ impl DockManager {
         gui::set_window_focus(&wname);
     }
 
+    // ------------------------------------------------------------------ window commands
+
+    /// The first window key of a subtree.
+    fn first_tab(&self, id: Option<NodeId>) -> Option<String> {
+        let n = self.node(id?);
+        if n.split {
+            return self.first_tab(n.a).or_else(|| self.first_tab(n.b));
+        }
+        n.tabs.first().cloned()
+    }
+
+    /// Where a docked window is, as a dock() call that would put it back: a tab next to another window, or a side of
+    /// its sibling (with the split's ratio).
+    fn place_of(&self, key: &str) -> Option<(String, Zone, f32)> {
+        let leaf = self.find_leaf(key)?;
+        let n = self.node(leaf);
+        if let Some(other) = n.tabs.iter().find(|t| *t != key) {
+            return Some((other.clone(), Zone::Center, 0.5));
+        }
+        let p = self.node(n.parent?);
+        let first = p.a == Some(leaf);
+        let target = self.first_tab(if first { p.b } else { p.a })?;
+        let zone = match (p.vertical, first) {
+            (true, true) => Zone::Top,
+            (true, false) => Zone::Bottom,
+            (false, true) => Zone::Left,
+            (false, false) => Zone::Right,
+        };
+        Some((target, zone, p.ratio))
+    }
+
+    /// Undocks a window into a floating frame whose title is at `screen` (where it was docked is remembered).
+    pub fn float_at(&mut self, name: &str, screen: Vec2) {
+        let key = key_of(name);
+        if let Some(place) = self.place_of(&key) {
+            self.last_dock.insert(key.clone(), place);
+        }
+        if self.maximized == key {
+            self.maximized.clear();
+        }
+        self.remove(&key);
+        let w = self.windows.entry(key).or_default();
+        w.float_request = true;
+        w.float_pos = screen;
+        self.dirty = true;
+    }
+
+    /// Undocks a window next to where its tab is.
+    pub fn undock(&mut self, name: &str) {
+        let key = key_of(name);
+        let at = match self.find_leaf(&key) {
+            Some(l) => {
+                let n = self.node(l);
+                Vec2::new(self.pos.x + n.x + 90.0, self.pos.y + n.y + TAB_BAR_H + 24.0)
+            }
+            None => return,
+        };
+        self.float_at(&key, at);
+    }
+
+    /// Splits the whole dock area: the window takes a side of it (Left, Right, Top or Bottom).
+    pub fn dock_root(&mut self, name: &str, zone: Zone) {
+        let key = key_of(name);
+        if !matches!(zone, Zone::Left | Zone::Right | Zone::Top | Zone::Bottom) {
+            return;
+        }
+        self.maximized.clear();
+        self.remove(&key);
+        let fresh = self.alloc(Node { tabs: vec![key.clone()], active: key, ratio: 0.5, ..Default::default() });
+        self.dirty = true;
+        let Some(old) = self.root else {
+            self.root = Some(fresh);
+            return;
+        };
+        let first = matches!(zone, Zone::Left | Zone::Top);
+        let split = self.alloc(Node {
+            split: true,
+            vertical: matches!(zone, Zone::Top | Zone::Bottom),
+            ratio: if first { 0.22 } else { 0.78 },
+            a: Some(if first { fresh } else { old }),
+            b: Some(if first { old } else { fresh }),
+            ..Default::default()
+        });
+        self.node_mut(fresh).parent = Some(split);
+        self.node_mut(old).parent = Some(split);
+        self.root = Some(split);
+    }
+
+    /// Moves a tab within its group: before the tab `before` (None: to the end).
+    pub fn move_tab(&mut self, name: &str, before: Option<&str>) {
+        let key = key_of(name);
+        let Some(leaf) = self.find_leaf(&key) else { return };
+        let n = self.node_mut(leaf);
+        let old = n.tabs.clone();
+        n.tabs.retain(|t| *t != key);
+        let at = before.and_then(|b| n.tabs.iter().position(|t| t == b)).unwrap_or(n.tabs.len());
+        n.tabs.insert(at, key.clone());
+        n.active = key;
+        if n.tabs != old {
+            self.dirty = true;
+        }
+        self.chrome_sig.clear();
+    }
+
+    /// The largest docked group (by area of the last layout), preferring visible ones.
+    fn largest_leaf(&self) -> Option<NodeId> {
+        let leaves = self.nodes.iter().enumerate().filter_map(|(i, n)| {
+            n.as_ref().filter(|n| !n.split && !n.tabs.is_empty()).map(|n| (i, n.visible, n.w * n.h))
+        });
+        leaves.max_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap_or(std::cmp::Ordering::Equal)).map(|l| l.0)
+    }
+
+    /// Docks a floating window back where it was docked before (else as a tab of the largest group).
+    pub fn dock_back(&mut self, name: &str) {
+        let key = key_of(name);
+        if self.find_leaf(&key).is_some() {
+            return;
+        }
+        if self.root.is_none() {
+            let id = self.alloc(Node { tabs: vec![key.clone()], active: key, ratio: 0.5, ..Default::default() });
+            self.root = Some(id);
+            self.dirty = true;
+            return;
+        }
+        if let Some((t, z, ratio)) = self.last_dock.get(&key).cloned()
+            && t != key
+            && self.find_leaf(&t).is_some()
+        {
+            self.dock(&key, &t, z);
+            if z != Zone::Center
+                && let Some(p) = self.find_leaf(&key).and_then(|l| self.node(l).parent)
+            {
+                self.node_mut(p).ratio = ratio;
+            }
+            return;
+        }
+        if let Some(l) = self.largest_leaf() {
+            let t = self.node(l).tabs[0].clone();
+            self.dock(&key, &t, Zone::Center);
+        }
+    }
+
+    /// Docks every floating window back.
+    pub fn dock_all_floating(&mut self) {
+        for k in self.floating() {
+            self.dock_back(&k);
+        }
+    }
+
+    /// The maximized window ("" when none).
+    pub fn maximized(&self) -> &str {
+        &self.maximized
+    }
+
+    /// Maximizes a docked window to the whole dock area, or restores the layout when it is the maximized one.
+    pub fn toggle_maximize(&mut self, name: &str) {
+        let key = key_of(name);
+        if !self.maximized.is_empty() {
+            self.maximized.clear();
+        } else if let Some(leaf) = self.find_leaf(&key) {
+            self.node_mut(leaf).active = key.clone();
+            self.maximized = key;
+        }
+        self.chrome_sig.clear();
+    }
+
+    /// The window with the keyboard focus ("" when none).
+    pub fn focused_key(&self) -> &str {
+        &self.focused
+    }
+
+    /// The window key of a gui window (a docked or floating window's content, or a floating frame).
+    fn key_for_window(&self, name: &str) -> Option<String> {
+        if name.starts_with("##Float_") {
+            return self.windows.keys().find(|k| frame_window_name(k) == name).cloned();
+        }
+        self.windows.iter().find(|(_, w)| w.name == name).map(|(k, _)| k.clone())
+    }
+
+    /// The window under the mouse: a floating or docked window's content, or the group whose tab bar it is over
+    /// (None over menus, popups and the editor's bars).
+    pub fn hovered_key(&self) -> Option<String> {
+        let name = gui::window_name(gui::hovered_window()?);
+        if let Some(k) = self.key_for_window(&name) {
+            return Some(k);
+        }
+        if name != "##DockHost" {
+            return None;
+        }
+        let m = gui::mouse_pos();
+        let leaf = self.leaf_at(self.root, m.x - self.pos.x, m.y - self.pos.y)?;
+        Some(self.node(leaf).active.clone()).filter(|a| !a.is_empty())
+    }
+
+    /// Whether a window has a close button (it was drawn with an open flag).
+    pub fn closable(&self, name: &str) -> bool {
+        self.windows.get(&key_of(name)).is_some_and(|w| w.closable)
+    }
+
+    /// The window's title as its tab shows it.
+    pub fn title(&self, name: &str) -> String {
+        let key = key_of(name);
+        self.windows.get(&key).map(|w| w.title.clone()).unwrap_or_else(|| title_of(name))
+    }
+
+    /// Asks a window to close (its open flag is cleared at its next begin).
+    pub fn close(&mut self, name: &str) {
+        let key = key_of(name);
+        if self.closable(&key) {
+            self.close_requests.insert(key);
+        }
+    }
+
+    /// The tabs shown in the window's group, in order (just the window when it floats).
+    pub fn group_tabs(&self, name: &str) -> Vec<String> {
+        let key = key_of(name);
+        match self.find_leaf(&key) {
+            Some(l) => self.node(l).tabs.iter().filter(|t| self.visible(t)).cloned().collect(),
+            None => vec![key],
+        }
+    }
+
+    /// Closes the other closable tabs of the window's group.
+    pub fn close_others(&mut self, name: &str) {
+        let key = key_of(name);
+        for t in self.group_tabs(&key) {
+            if t != key {
+                self.close(&t);
+            }
+        }
+    }
+
+    /// Shows the next (`step` 1) or previous (-1) tab of the window's group and focuses it.
+    pub fn cycle_tab(&mut self, name: &str, step: i32) {
+        let tabs = self.group_tabs(name);
+        if tabs.len() < 2 {
+            return;
+        }
+        let key = key_of(name);
+        let i = tabs.iter().position(|t| *t == key).unwrap_or(0) as i32;
+        let next = tabs[(i + step).rem_euclid(tabs.len() as i32) as usize].clone();
+        self.focus(&next);
+        self.chrome_sig.clear();
+    }
+
+    /// The context menu a window asked for (taken once).
+    pub fn take_menu_request(&mut self) -> Option<MenuRequest> {
+        self.menu_request.take()
+    }
+
+    /// Asks for a window's context menu (tests and automation; the chrome does it on a right click).
+    pub fn request_menu(&mut self, name: &str, pos: Vec2) {
+        let key = key_of(name);
+        let floating = self.find_leaf(&key).is_none();
+        self.menu_request = Some(MenuRequest { key, floating, pos });
+    }
+
+    /// Windows closed with their close button or a close command, most recent last.
+    pub fn closed_windows(&self) -> &[String] {
+        &self.closed
+    }
+
+    /// Forgets a closed window (it was reopened).
+    pub fn forget_closed(&mut self, name: &str) {
+        let key = key_of(name);
+        self.closed.retain(|k| *k != key);
+    }
+
     // ------------------------------------------------------------------ layout
 
     fn layout(&mut self, id: NodeId, x: f32, y: f32, w: f32, h: f32) {
@@ -597,9 +939,28 @@ impl DockManager {
 
     /// Lays the tree out in a `size` area without drawing (tests, hit testing).
     pub fn layout_area(&mut self, size: Vec2) {
-        if let Some(r) = self.root {
-            self.layout(r, 0.0, 0.0, size.x, size.y);
+        let Some(r) = self.root else { return };
+        self.layout(r, 0.0, 0.0, size.x, size.y);
+        if self.maximized.is_empty() {
+            return;
         }
+        // A maximized window's group takes the whole area; every other group is hidden. It is restored when the
+        // window closes or leaves the tree.
+        let Some(leaf) = self.find_leaf(&self.maximized).filter(|_| self.visible(&self.maximized)) else {
+            self.maximized.clear();
+            return;
+        };
+        for n in self.nodes.iter_mut().flatten() {
+            n.visible = false;
+        }
+        let key = self.maximized.clone();
+        let mut at = Some(leaf);
+        while let Some(id) = at {
+            let n = self.node_mut(id);
+            (n.visible, n.x, n.y, n.w, n.h) = (true, 0.0, 0.0, size.x, size.y);
+            at = n.parent;
+        }
+        self.node_mut(leaf).active = key;
     }
 
     fn leaf_at(&self, id: Option<NodeId>, x: f32, y: f32) -> Option<NodeId> {
@@ -617,7 +978,7 @@ impl DockManager {
     // ------------------------------------------------------------------ chrome
 
     fn signature(&self) -> String {
-        let mut s = String::new();
+        let mut s = format!("{}|", self.maximized);
         fn walk(d: &DockManager, id: Option<NodeId>, s: &mut String) {
             let Some(id) = id else { return };
             let n = d.node(id);
@@ -631,6 +992,9 @@ impl DockManager {
                 return;
             }
             s.push_str(&n.active);
+            if n.active == d.focused {
+                s.push('*');
+            }
             s.push(':');
             for t in &n.tabs {
                 if d.visible(t) {
@@ -650,6 +1014,7 @@ impl DockManager {
     fn build_chrome(&mut self) {
         let root = self.chrome.as_ref().expect("chrome").root();
         root.clear();
+        self.tab_elems.clear();
         let actions = self.actions.clone();
         let mut stack = vec![self.root];
         while let Some(id) = stack.pop() {
@@ -684,6 +1049,8 @@ impl DockManager {
             }
             let bar = root.add(VisualElement::new()).el();
             bar.add_class("dock-bar");
+            let maximized = !self.maximized.is_empty() && n.tabs.contains(&self.maximized);
+            bar.enable_class("dock-bar--maximized", maximized);
             place(bar, n.x, n.y, n.w, TAB_BAR_H);
             for key in &n.tabs {
                 if !self.visible(key) {
@@ -694,16 +1061,24 @@ impl DockManager {
                 let tab = bar.add(VisualElement::new()).el();
                 tab.add_class("dock-tab");
                 tab.enable_class("dock-tab--active", *key == n.active);
+                tab.enable_class("dock-tab--focused", *key == n.active && *key == self.focused);
                 tab.set_tooltip(&title);
                 tab.add(Label::new(&title)).add_class("dock-tab__title");
+                self.tab_elems.push((id, key.clone(), tab));
                 let (q, k) = (actions.clone(), key.clone());
                 tab.register_callback(EventType::PointerDown, move |e| {
-                    if e.button == 0 {
-                        q.borrow_mut().push(Action::TabDown { leaf: id, key: k.clone() });
-                    } else if e.button == 2 {
+                    match e.button {
+                        0 if e.click_count >= 2 => q.borrow_mut().push(Action::Maximize(k.clone())),
+                        0 => q.borrow_mut().push(Action::TabDown { leaf: id, key: k.clone() }),
                         // Middle click closes.
-                        q.borrow_mut().push(Action::Close(k.clone()));
+                        2 => q.borrow_mut().push(Action::Close(k.clone())),
+                        _ => {}
                     }
+                });
+                let (q, k) = (actions.clone(), key.clone());
+                tab.register_callback(EventType::ContextClick, move |e| {
+                    e.stop_propagation();
+                    q.borrow_mut().push(Action::Menu { key: k.clone(), floating: false, at: None });
                 });
                 if closable {
                     let close = tab.add(VisualElement::new()).el();
@@ -719,6 +1094,40 @@ impl DockManager {
                     });
                 }
             }
+            // The empty rest of the bar (double-click maximizes, right click opens the menu) and the menu button.
+            let active = n.active.clone();
+            let fill = bar.add(VisualElement::new()).el();
+            fill.add_class("dock-bar__fill");
+            let (q, k) = (actions.clone(), active.clone());
+            fill.register_callback(EventType::PointerDown, move |e| {
+                if e.button == 0 && e.click_count >= 2 {
+                    q.borrow_mut().push(Action::Maximize(k.clone()));
+                }
+            });
+            let (q, k) = (actions.clone(), active.clone());
+            fill.register_callback(EventType::ContextClick, move |e| {
+                e.stop_propagation();
+                q.borrow_mut().push(Action::Menu { key: k.clone(), floating: false, at: None });
+            });
+            let mb = bar.add(VisualElement::new()).el();
+            mb.add_class("dock-bar__menu");
+            mb.set_tooltip(if maximized {
+                "Window options (maximized: Shift+Space restores)"
+            } else {
+                "Window options"
+            });
+            menu_glyph(mb);
+            let (q, k) = (actions.clone(), active);
+            mb.register_callback(EventType::PointerDown, |e| e.stop_propagation());
+            mb.register_callback(EventType::Click, move |e| {
+                e.stop_propagation();
+                let r = mb.world_bound();
+                q.borrow_mut().push(Action::Menu {
+                    key: k.clone(),
+                    floating: false,
+                    at: Some(Vec2::new(r.x, r.y + r.h)),
+                });
+            });
         }
     }
 
@@ -747,6 +1156,11 @@ impl DockManager {
                         self.split_drag = Some(id);
                     }
                 }
+                Action::DockBack(key) => {
+                    self.move_drag.clear();
+                    self.dragging.clear();
+                    self.dock_back(&key);
+                }
                 Action::TitleDown(key) => {
                     let mouse = gui::mouse_pos();
                     let w = self.windows.entry(key.clone()).or_default();
@@ -769,6 +1183,18 @@ impl DockManager {
                         gui::set_window_focus(&w.name);
                     }
                 }
+                Action::Menu { key, floating, at } => {
+                    if let Some(w) = self.windows.get(&key) {
+                        gui::set_window_focus(&w.name);
+                    }
+                    let pos = at.map_or_else(gui::mouse_pos, |p| p + self.pos);
+                    self.tab_press.clear();
+                    self.menu_request = Some(MenuRequest { key, floating, pos });
+                }
+                Action::Maximize(key) => {
+                    self.tab_press.clear();
+                    self.toggle_maximize(&key);
+                }
             }
         }
     }
@@ -788,8 +1214,10 @@ impl DockManager {
             self.chrome = Some(chrome);
             self.overlay = Some(overlay);
         }
-        if let Some(r) = self.root {
-            self.layout(r, 0.0, 0.0, size.x, size.y);
+        self.layout_area(size);
+        // The last window that had the focus (clicks on the tab bars, menus and popups keep it).
+        if let Some(k) = gui::focused_window().and_then(|w| self.key_for_window(&gui::window_name(w))) {
+            self.focused = k;
         }
         let sig = self.signature();
         if sig != self.chrome_sig {
@@ -817,6 +1245,14 @@ impl DockManager {
             && let Some(o) = open
         {
             *o = false;
+            self.closed.retain(|k| *k != key);
+            self.closed.push(key.clone());
+            if self.closed.len() > CLOSED_HISTORY {
+                self.closed.remove(0);
+            }
+            if self.maximized == key {
+                self.maximized.clear();
+            }
         }
         let first_seen;
         let placed;
@@ -944,10 +1380,18 @@ impl DockManager {
         title.set_tooltip(&info.title);
         {
             let (q, k) = (actions.clone(), k.clone());
-            title.register_callback(EventType::PointerDown, move |e| {
-                if e.button == 0 {
-                    q.borrow_mut().push(Action::TitleDown(k.clone()));
-                }
+            title.register_callback(EventType::PointerDown, move |e| match e.button {
+                // Double-click: dock it back where it was.
+                0 if e.click_count >= 2 => q.borrow_mut().push(Action::DockBack(k.clone())),
+                0 => q.borrow_mut().push(Action::TitleDown(k.clone())),
+                _ => {}
+            });
+        }
+        {
+            let (q, k) = (actions.clone(), k.clone());
+            title.register_callback(EventType::ContextClick, move |e| {
+                e.stop_propagation();
+                q.borrow_mut().push(Action::Menu { key: k.clone(), floating: true, at: None });
             });
         }
         if info.closable {
@@ -1040,6 +1484,9 @@ impl DockManager {
         let (x, y) = (mouse.x - self.pos.x, mouse.y - self.pos.y);
         self.drop_zone = Zone::None;
         self.drop_leaf = None;
+        self.drop_before = None;
+        self.drop_root = false;
+        self.drop_on_bar = false;
         let inside = x >= 0.0 && y >= 0.0 && x < self.size.x && y < self.size.y;
         if !inside {
             self.drop_zone = if self.dragging_floating { Zone::None } else { Zone::Float };
@@ -1051,18 +1498,65 @@ impl DockManager {
             self.drop_rect = [0.0, 0.0, self.size.x, self.size.y];
             return;
         }
+        // Near the left, right or bottom edge of the area: a side of the whole area (full height or width).
+        let (w, h) = (self.size.x, self.size.y);
+        let edge = if x < ROOT_EDGE {
+            Zone::Left
+        } else if x >= w - ROOT_EDGE {
+            Zone::Right
+        } else if y >= h - ROOT_EDGE {
+            Zone::Bottom
+        } else {
+            Zone::None
+        };
+        if edge != Zone::None {
+            self.drop_zone = edge;
+            self.drop_root = true;
+            self.drop_rect = match edge {
+                Zone::Left => [0.0, 0.0, w * 0.22, h],
+                Zone::Right => [w * 0.78, 0.0, w * 0.22, h],
+                _ => [0.0, h * 0.78, w, h * 0.22],
+            };
+            return;
+        }
         let Some(leaf) = self.leaf_at(self.root, x, y) else {
             self.drop_zone = if self.dragging_floating { Zone::None } else { Zone::Float };
             return;
         };
         self.drop_leaf = Some(leaf);
         let n = self.node(leaf).clone();
+        let own = !self.dragging_floating && n.tabs.contains(&self.dragging);
+        let others = n.tabs.iter().any(|t| *t != self.dragging && self.visible(t));
+        if y - n.y < TAB_BAR_H {
+            // On a tab bar: a tab of that group, inserted where the caret shows (own group: reordered).
+            if own && !others {
+                self.drop_zone = Zone::None;
+                self.drop_leaf = None;
+                return;
+            }
+            self.drop_zone = Zone::Center;
+            self.drop_on_bar = true;
+            let tabs: Vec<(String, Rect)> = self
+                .tab_elems
+                .iter()
+                .filter(|(l, k, e)| *l == leaf && *k != self.dragging && e.is_alive())
+                .map(|(_, k, e)| (k.clone(), e.world_bound()))
+                .collect();
+            let next = tabs.iter().find(|(_, r)| x < r.x + r.w * 0.5);
+            let caret = match next {
+                Some((k, r)) => {
+                    self.drop_before = Some(k.clone());
+                    r.x - 1.0
+                }
+                None => tabs.last().map_or(n.x + 2.0, |(_, r)| r.x + r.w + 1.0),
+            };
+            self.drop_rect = [caret - 1.0, n.y + 2.0, 2.0, TAB_BAR_H - 3.0];
+            return;
+        }
         let (lx, ly) = ((x - n.x) / n.w, (y - n.y) / n.h);
         // A floating window moved over a group docks only on its tab bar or near its sides.
         let band = if self.dragging_floating { 0.12 } else { 0.25 };
-        self.drop_zone = if y - n.y < TAB_BAR_H {
-            Zone::Center
-        } else if lx < band {
+        self.drop_zone = if lx < band {
             Zone::Left
         } else if lx > 1.0 - band {
             Zone::Right
@@ -1079,10 +1573,9 @@ impl DockManager {
             self.drop_leaf = None;
             return;
         }
-        // A tab dropped on its own group's content undocks the window (on its tab bar: nothing changes).
-        if !self.dragging_floating && n.tabs.contains(&self.dragging) {
-            let on_bar = y - n.y < TAB_BAR_H;
-            self.drop_zone = if on_bar { Zone::None } else { Zone::Float };
+        // A tab dropped on its own group's content undocks the window; near a side it splits the group.
+        if own && (self.drop_zone == Zone::Center || !others) {
+            self.drop_zone = Zone::Float;
             self.drop_leaf = None;
             return;
         }
@@ -1103,10 +1596,62 @@ impl DockManager {
         self.drop_rect = [rx, ry, rw, rh];
     }
 
+    /// Applies the drop computed by [`Self::compute_drop`] to the dragged window.
+    fn apply_drop(&mut self) {
+        let d = self.dragging.clone();
+        let zone = self.drop_zone;
+        if self.drop_root {
+            self.dock_root(&d, zone);
+            return;
+        }
+        match (zone, self.drop_leaf) {
+            (Zone::None, _) => {}
+            (Zone::Float, _) => {
+                if !self.dragging_floating {
+                    self.dock(&d, "", Zone::Float);
+                }
+            }
+            (Zone::Center, Some(leaf)) if self.drop_on_bar => {
+                if !self.node(leaf).tabs.contains(&d) {
+                    let t = self.target_in(leaf);
+                    self.dock(&d, &t, Zone::Center);
+                }
+                let before = self.drop_before.clone();
+                self.move_tab(&d, before.as_deref());
+            }
+            (z, Some(leaf)) => {
+                let t = self.target_in(leaf);
+                self.dock(&d, &t, z);
+            }
+            // The empty dock area.
+            (_, None) => self.dock_back(&d),
+        }
+    }
+
+    /// Stops any drag (Escape); nothing more happens until the mouse button is released.
+    pub fn cancel_drag(&mut self) {
+        if self.dragging.is_empty() && self.tab_press.is_empty() {
+            return;
+        }
+        self.dragging.clear();
+        self.dragging_floating = false;
+        self.tab_press.clear();
+        self.drag_cancelled = true;
+        if let Some(o) = self.overlay.as_ref() {
+            o.root().clear();
+        }
+    }
+
     /// Handles drags and drops of the frame and draws the drop overlay (C++ `EndFrame`).
     pub fn end_frame(&mut self) {
         let io = gui::io();
         let m = io.mouse_pos;
+        if self.drag_cancelled && !gui::is_mouse_down(0) {
+            self.drag_cancelled = false;
+        }
+        if gui::is_key_pressed(gui::key::ESCAPE, false) {
+            self.cancel_drag();
+        }
         // Splitters.
         if let Some(n) = self.split_drag {
             if !gui::is_mouse_down(0) || self.nodes.get(n).is_none_or(|x| x.is_none()) {
@@ -1141,7 +1686,10 @@ impl DockManager {
                 if let Some(w) = self.windows.get_mut(&self.move_drag) {
                     w.frame_pos = m - off;
                 }
-                if self.dragging.is_empty() && (m.x - self.press_at.x).abs() + (m.y - self.press_at.y).abs() > 6.0 {
+                if self.dragging.is_empty()
+                    && !self.drag_cancelled
+                    && (m.x - self.press_at.x).abs() + (m.y - self.press_at.y).abs() > 6.0
+                {
                     self.dragging = self.move_drag.clone();
                     self.dragging_floating = true;
                 }
@@ -1177,21 +1725,17 @@ impl DockManager {
                 }
             }
         }
+        if !self.dragging.is_empty() && !self.maximized.is_empty() {
+            // Dragging shows the whole layout again.
+            self.maximized.clear();
+            self.chrome_sig.clear();
+        }
         if self.dragging_floating && !self.dragging.is_empty() {
             let moving = !self.move_drag.is_empty();
             if !moving && !gui::is_mouse_down(0) {
                 // Released: dock where it was dropped (a floating window needs a zone over a group).
                 self.compute_drop(m);
-                if self.drop_zone != Zone::None && self.drop_zone != Zone::Float {
-                    let d = self.dragging.clone();
-                    match self.drop_leaf {
-                        Some(leaf) => {
-                            let t = self.target_in(leaf);
-                            self.dock(&d, &t, self.drop_zone);
-                        }
-                        None => self.dock(&d, &d, Zone::Center),
-                    }
-                }
+                self.apply_drop();
                 self.dragging.clear();
                 self.dragging_floating = false;
             } else if !moving {
@@ -1201,15 +1745,7 @@ impl DockManager {
         }
         if !self.dragging_floating && !self.dragging.is_empty() && !gui::is_mouse_down(0) {
             self.compute_drop(m);
-            let d = self.dragging.clone();
-            if self.drop_zone == Zone::Float {
-                self.dock(&d, "", Zone::Float);
-            } else if self.drop_zone != Zone::None
-                && let Some(leaf) = self.drop_leaf
-            {
-                let t = self.target_in(leaf);
-                self.dock(&d, &t, self.drop_zone);
-            }
+            self.apply_drop();
             self.dragging.clear();
         }
 
@@ -1221,14 +1757,46 @@ impl DockManager {
         let Some(overlay) = self.overlay.as_mut() else { return };
         let root = overlay.root();
         root.clear();
-        if self.drop_zone != Zone::None && self.drop_zone != Zone::Float {
+        let [rx, ry, rw, rh] = self.drop_rect;
+        if self.drop_on_bar
+            && let Some(leaf) = self.drop_leaf
+        {
+            // The group's outline and the insertion caret.
+            let n = self.nodes[leaf].as_ref().expect("live node");
+            let t = root.add(VisualElement::new()).el();
+            t.add_class("dock-target");
+            place(t, n.x, n.y, n.w, n.h);
+            let c = root.add(VisualElement::new()).el();
+            c.add_class("dock-caret");
+            place(c, rx, ry, rw, rh);
+        } else if self.drop_zone != Zone::None && self.drop_zone != Zone::Float {
+            if let Some(leaf) = self.drop_leaf {
+                let n = self.nodes[leaf].as_ref().expect("live node");
+                let t = root.add(VisualElement::new()).el();
+                t.add_class("dock-target");
+                place(t, n.x, n.y, n.w, n.h);
+            }
             let d = root.add(VisualElement::new()).el();
             d.add_class("dock-drop");
-            place(d, self.drop_rect[0], self.drop_rect[1], self.drop_rect[2], self.drop_rect[3]);
+            d.enable_class("dock-drop--root", self.drop_root);
+            place(d, rx, ry, rw, rh);
         }
         let title = self.windows.get(&self.dragging).map(|w| w.title.clone()).unwrap_or_else(|| self.dragging.clone());
-        let ghost = root.add(Label::new(&title));
+        let hint = match self.drop_zone {
+            _ if self.drop_root => "dock to the edge",
+            Zone::Float => "float",
+            Zone::Center if self.drop_on_bar => "tab",
+            Zone::Center => "add as tab",
+            Zone::Left | Zone::Right | Zone::Top | Zone::Bottom => "split",
+            Zone::None => "",
+        };
+        let ghost = root.add(VisualElement::new()).el();
         ghost.add_class("dock-ghost");
+        ghost.set_style("flex-direction", "row");
+        ghost.add(Label::new(&title));
+        if !hint.is_empty() {
+            ghost.add(Label::new(hint)).add_class("dock-ghost__hint");
+        }
         ghost.set_style("left", &px(m.x - self.pos.x + 12.0));
         ghost.set_style("top", &px(m.y - self.pos.y + 12.0));
         if self.dragging_floating {
