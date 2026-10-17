@@ -1,9 +1,9 @@
 //! Baked navmesh data: columns of walkable spans on a regular grid, their neighbour links and the `.navmesh` JSON
 //! format (C++ `NavMeshData`).
 
+use serde_json::{Map, json};
 use zengine_core::{Json, ObjectId, base64};
 use zengine_math::{Aabb, Vec3};
-use serde_json::{Map, json};
 
 use crate::NavBuildSettings;
 

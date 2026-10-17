@@ -1,8 +1,8 @@
 //! Tile assets (.tile: simple, rule, animated) and tile palettes (.palette), with their JSON formats.
 
+use serde_json::{Map, json};
 use zengine_core::Json;
 use zengine_math::{Color, Vec2};
-use serde_json::{Map, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileKind {

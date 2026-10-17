@@ -1,7 +1,7 @@
 //! The procedurally generated skinned glTF of tests/smoke_model.cpp, shared by the model tests.
 
-use zengine_core::Json;
 use serde_json::json;
+use zengine_core::Json;
 
 fn base64(d: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

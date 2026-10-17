@@ -1211,7 +1211,8 @@ impl EditorApp {
 
     pub fn load_recent(&mut self) {
         self.recent_projects.clear();
-        let Ok(text) = zengine_core::files::read_text_file(platform::user_data_dir().join("recent_projects.json")) else {
+        let Ok(text) = zengine_core::files::read_text_file(platform::user_data_dir().join("recent_projects.json"))
+        else {
             return;
         };
         let Ok(Json::Array(a)) = serde_json::from_str::<Json>(&text) else { return };

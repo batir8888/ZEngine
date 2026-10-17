@@ -340,7 +340,8 @@ fn toolkit_debugger_inspects_the_samples_window() {
     let list = samples.q_as::<zengine_ui::uitk::ListView>("list", "").unwrap();
     assert_eq!(list.item_count(), 10000);
     // The Pick Element button toggles the pick mode of every panel.
-    let pick = app.ui_debugger_window.host.as_ref().unwrap().root().q_as::<zengine_ui::uitk::Button>("pick", "").unwrap();
+    let pick =
+        app.ui_debugger_window.host.as_ref().unwrap().root().q_as::<zengine_ui::uitk::Button>("pick", "").unwrap();
     assert_eq!(pick.text(), "Pick Element");
     let dbg = app.ui_debugger_window.dbg.clone();
     // Choose the samples panel in the dropdown, as a user would.

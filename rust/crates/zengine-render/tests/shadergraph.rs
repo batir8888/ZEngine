@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use serde_json::{Value as Json, json};
 use zengine_assets::AssetDatabase;
 use zengine_render::dxc::{self, Stage};
 use zengine_render::shader::{self, PropertyType, ShaderAsset};
@@ -14,7 +15,6 @@ use zengine_render::shadergraph::{
     SGKeyword, SGProperty, ShaderGraph, database_loader, generate_shader, hlsl_float, no_subgraphs,
     shader_graph_node_types,
 };
-use serde_json::{Value as Json, json};
 
 fn prop(name: &str, display: &str, prop_type: PropertyType, value: [f32; 4]) -> SGProperty {
     SGProperty { name: name.into(), display: display.into(), prop_type, value, ..Default::default() }

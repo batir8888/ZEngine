@@ -675,8 +675,10 @@ impl EditorApp {
         let time =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let doc = serde_json::json!({"path": path, "name": name, "time": time, "scene": self.scene_snapshot()});
-        let _ =
-            zengine_core::files::write_text_file(self.recovery_file(), &serde_json::to_string(&doc).unwrap_or_default());
+        let _ = zengine_core::files::write_text_file(
+            self.recovery_file(),
+            &serde_json::to_string(&doc).unwrap_or_default(),
+        );
     }
 
     pub fn clear_scene_backup(&self) {
