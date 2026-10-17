@@ -122,6 +122,35 @@ fn profiler_history() {
 }
 
 #[test]
+fn profiler_nesting_calls_pause_and_csv() {
+    let mut p = Profiler::default();
+    p.add_in("Outer", None, 5.0);
+    p.add_in("Inner", Some("Outer"), 1.0);
+    p.add_in("Inner", Some("Outer"), 2.0);
+    p.add("Frame", 6.0);
+    p.next_frame();
+    let inner = p.track("Inner").unwrap();
+    assert_eq!((inner.parent, inner.last, inner.last_calls, inner.average), (Some("Outer"), 3.0, 2, 3.0));
+    // A paused frame is dropped, not added to the next one.
+    p.add("Frame", 100.0);
+    p.discard_frame();
+    p.add("Frame", 7.0);
+    p.next_frame();
+    let frame = p.track("Frame").unwrap();
+    assert_eq!((frame.last, frame.history[p.slot(1)], p.recorded()), (7.0, 6.0, 2));
+    let csv = p.to_csv();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines, ["frame,Outer,Inner,Frame", "0,5.0000,3.0000,6.0000", "1,0.0000,0.0000,7.0000"]);
+    // Scopes nest through the thread's scope stack.
+    {
+        let _a = prism_platform::profile!("NestOuter");
+        let _b = prism_platform::profile!("NestInner");
+    }
+    assert_eq!(Profiler::get().track("NestInner").and_then(|t| t.parent), Some("NestOuter"));
+    assert_eq!(Profiler::get().track("NestOuter").and_then(|t| t.parent), None);
+}
+
+#[test]
 fn frame_limiter_caps_rate() {
     let mut f = FrameLimiter::new();
     let start = Instant::now();
