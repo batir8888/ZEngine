@@ -1,6 +1,8 @@
 //! Clip decoding with symphonia (WAV, Ogg Vorbis, MP3): whole files to PCM (decompress on load) and incremental
 //! decoders for the compressed-in-memory and streaming load types. Force-to-mono averages the channels, as
 //! miniaudio's decoder did when asked for one output channel.
+//!
+//! Decoders run on the main thread (opening, prefill) and the streaming worker, never in the output callback.
 
 use std::fs::File;
 use std::io::Cursor;
@@ -10,9 +12,10 @@ use std::sync::Arc;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::Time;
 
 /// Decoded clip: interleaved float samples at the file's own rate.
 #[derive(Debug, Default)]
@@ -28,7 +31,7 @@ impl Pcm {
     }
 }
 
-/// Where an incremental decoder reads from (reopened to loop).
+/// Where an incremental decoder reads from (reopened to loop when the format cannot seek).
 #[derive(Clone)]
 pub enum Origin {
     Memory(Arc<[u8]>, String),
@@ -95,7 +98,7 @@ impl StreamDecoder {
     }
 
     /// Decodes the next packet into `buf`; false at the end of the track (or on an unrecoverable error).
-    fn refill(&mut self) -> bool {
+    pub(crate) fn refill(&mut self) -> bool {
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(p)) => p,
@@ -129,20 +132,24 @@ impl StreamDecoder {
         }
     }
 
-    /// The next frame (`channels` samples), or None at the end.
-    pub fn next_frame(&mut self) -> Option<&[f32]> {
-        while self.pos + self.channels > self.buf.len() {
-            if !self.refill() {
-                return None;
-            }
-        }
-        let f = &self.buf[self.pos..self.pos + self.channels];
-        self.pos += self.channels;
-        Some(f)
+    /// Decoded samples not consumed yet (interleaved, `channels` per frame); empty when a refill is due.
+    pub(crate) fn pending(&self) -> &[f32] {
+        &self.buf[self.pos.min(self.buf.len())..]
     }
 
-    /// Back to the start (the source is opened again).
+    pub(crate) fn consume(&mut self, samples: usize) {
+        self.pos += samples;
+    }
+
+    /// Back to the start: a seek, or (formats that cannot seek) the source opened again.
     pub fn rewind(&mut self) -> bool {
+        let to = SeekTo::Time { time: Time::ZERO, track_id: Some(self.track) };
+        if self.reader.seek(SeekMode::Accurate, to).is_ok() {
+            self.decoder.reset();
+            self.buf.clear();
+            self.pos = 0;
+            return true;
+        }
         match Self::open(self.origin.clone(), self.mono) {
             Some(d) => {
                 *self = d;

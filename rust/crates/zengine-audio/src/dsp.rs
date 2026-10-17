@@ -83,16 +83,18 @@ impl OnePole {
 }
 
 /// Butterworth-style low or high pass of order 1..8: order / 2 second-order sections (Q 0.707107) and one
-/// first-order section for odd orders, like miniaudio's `ma_lpf` / `ma_hpf`.
+/// first-order section for odd orders, like miniaudio's `ma_lpf` / `ma_hpf`. Fixed storage: reconfiguring (the
+/// output callback does it) never allocates.
 pub struct PassFilter {
     high: bool,
-    sections: Vec<Biquad>,
+    sections: [Biquad; 4],
+    count: usize,
     one: Option<OnePole>,
 }
 
 impl PassFilter {
     pub fn new(high: bool, sample_rate: f32, cutoff: f32, order: f32) -> Self {
-        let mut f = Self { high, sections: Vec::new(), one: None };
+        let mut f = Self { high, sections: Default::default(), count: 0, one: None };
         f.configure(sample_rate, cutoff, order);
         f
     }
@@ -102,12 +104,13 @@ impl PassFilter {
     pub fn configure(&mut self, sample_rate: f32, cutoff: f32, order: f32) {
         let cutoff = cutoff.clamp(10.0, sample_rate * 0.45);
         let order = (order as i32).clamp(1, 8) as usize;
-        if self.sections.len() != order / 2 || self.one.is_some() != (order % 2 == 1) {
-            self.sections = vec![Biquad::default(); order / 2];
+        if self.count != order / 2 || self.one.is_some() != (order % 2 == 1) {
+            self.sections = Default::default();
+            self.count = order / 2;
             self.one = (order % 2 == 1).then(OnePole::default);
         }
         let c = Coefs::pass2(self.high, sample_rate, cutoff, std::f32::consts::FRAC_1_SQRT_2);
-        self.sections.iter_mut().for_each(|s| s.c = c);
+        self.sections[..self.count].iter_mut().for_each(|s| s.c = c);
         if let Some(one) = &mut self.one {
             one.a = (-2.0 * PI * cutoff / sample_rate).exp();
         }
@@ -120,7 +123,7 @@ impl PassFilter {
                 if let Some(one) = &mut self.one {
                     x = one.process(self.high, ch, x);
                 }
-                for b in &mut self.sections {
+                for b in &mut self.sections[..self.count] {
                     x = b.process(ch, x);
                 }
                 *s = x;
