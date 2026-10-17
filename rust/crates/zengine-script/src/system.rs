@@ -16,13 +16,13 @@
 //! destroyed object still exists, call [`ScriptSystem::destroy_object_scripts`] before `Scene::flush_destroyed`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::{CString, c_char};
 use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::json;
-use zengine_core::{Json, ObjectId, log_info, log_warn};
+use zengine_core::{FastMap, FastSet, Json, ObjectId, log_info, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::components::ScriptComponent;
 use zengine_scene::{Scene, SceneListener};
@@ -187,9 +187,9 @@ impl SceneListener for Listener {
 struct State {
     playing: bool,
     types: Rc<[String]>,
-    descriptors: HashMap<String, Rc<[ScriptFieldInfo]>>,
-    warned_missing: HashSet<String>,
-    type_info: HashMap<String, TypeInfo>,
+    descriptors: FastMap<String, Rc<[ScriptFieldInfo]>>,
+    warned_missing: FastSet<String>,
+    type_info: FastMap<String, TypeInfo>,
     order_overrides: BTreeMap<String, i32>,
     /// Bumped when execution orders change (settings, reloaded code).
     order_generation: u64,
@@ -200,7 +200,7 @@ struct State {
     edit_instances: BTreeMap<ObjectId, EditInstance>,
     /// Handles destroyed without the scene at hand (code reload in edit mode): their components are reset the
     /// next time the scene is seen.
-    stale_handles: HashSet<isize>,
+    stale_handles: FastSet<isize>,
     editor: bool,
     code_generation: i32,
     after_scene_load_pending: bool,
@@ -214,15 +214,15 @@ impl Default for State {
         Self {
             playing: false,
             types: Rc::from(Vec::new()),
-            descriptors: HashMap::new(),
-            warned_missing: HashSet::new(),
-            type_info: HashMap::new(),
+            descriptors: FastMap::default(),
+            warned_missing: FastSet::default(),
+            type_info: FastMap::default(),
             order_overrides: BTreeMap::new(),
             order_generation: 0,
             ordered: Rc::from([]),
             ordered_key: None,
             edit_instances: BTreeMap::new(),
-            stale_handles: HashSet::new(),
+            stale_handles: FastSet::default(),
             editor: false,
             code_generation: 0,
             after_scene_load_pending: false,
@@ -763,7 +763,7 @@ impl ScriptSystem {
         }
         types.sort();
         let info = self.call(&json!({"cmd": "typeInfo"}));
-        let mut type_info = HashMap::new();
+        let mut type_info = FastMap::default();
         if let Json::Array(list) = info {
             for t in list {
                 let strings = t.get("requires").and_then(|r| r.as_array());

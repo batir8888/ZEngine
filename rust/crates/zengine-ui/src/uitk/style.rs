@@ -452,7 +452,7 @@ pub enum Ease {
     EaseInOut,
 }
 
-pub type Variables = HashMap<String, Vec<Token>>;
+pub type Variables = FastMap<String, Vec<Token>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {

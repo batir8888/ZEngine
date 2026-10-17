@@ -282,7 +282,7 @@ fn raycast_hits_the_closest_mesh() {
     assert_eq!(hit.object, near);
     assert!((hit.distance - 4.5).abs() < 1e-4 && (hit.normal - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
     // Ignored and too-far objects.
-    let ignore = std::collections::HashSet::from([near]);
+    let ignore: zengine_core::FastSet<_> = [near].into_iter().collect();
     let h2 = raycast(&mut db, &mut scene, &ray, 0.0, Some(&ignore)).unwrap();
     assert_eq!(h2.object, far);
     assert!(raycast(&mut db, &mut scene, &ray, 4.0, None).is_none());
