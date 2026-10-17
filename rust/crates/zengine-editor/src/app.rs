@@ -18,7 +18,7 @@ use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState};
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_platform::{DirectoryWatcher, FrameLimiter, Window};
 use zengine_project::ProjectLock;
-use zengine_render::Renderer;
+use zengine_render::{GraphicsApi, Renderer};
 use zengine_scene::Scene;
 
 use crate::form::{Form, FormWindow};
@@ -252,6 +252,8 @@ pub struct EditorPrefs {
     pub console_error_pause: bool,
     pub shortcut_profile: String,
     pub layout: String,
+    /// The graphics APIs to try, first the preferred one, then the fallbacks (read at startup).
+    pub graphics_apis: Vec<GraphicsApi>,
 }
 
 impl Default for EditorPrefs {
@@ -267,7 +269,21 @@ impl Default for EditorPrefs {
             console_error_pause: false,
             shortcut_profile: "Default".into(),
             layout: "Default".into(),
+            graphics_apis: GraphicsApi::supported(),
         }
+    }
+}
+
+impl EditorPrefs {
+    /// The rows of the Preferences graphics API list: the enabled APIs in priority order, then the disabled ones.
+    pub fn graphics_api_rows(&self) -> Vec<(GraphicsApi, bool)> {
+        let mut rows: Vec<(GraphicsApi, bool)> = self.graphics_apis.iter().map(|&g| (g, true)).collect();
+        for g in GraphicsApi::supported() {
+            if !self.graphics_apis.contains(&g) {
+                rows.push((g, false));
+            }
+        }
+        rows
     }
 }
 
@@ -284,6 +300,7 @@ pub enum Dialog {
     SaveLayout,
     SafeMode,
     PrefabUnsaved,
+    RestartRequired,
 }
 
 /// A short editor message: a toast in the bottom-right corner (level: 0 info, 1 warning, 2 error).
@@ -545,6 +562,12 @@ pub struct EditorApp {
     pub path_buf: String,
     pub exit_requested: bool,
     pub pending_exit: bool,
+    /// Start a new editor process once this one has shut down (see [`EditorApp::restart_editor`]).
+    pub restart_requested: bool,
+    /// The Preferences graphics API list being edited (API, enabled), applied with its Apply button.
+    pub graphics_api_draft: Vec<(GraphicsApi, bool)>,
+    /// The graphics API and adapter the editor runs on.
+    pub graphics_active: String,
     /// Project Settings section to open (e.g. "Tags").
     pub settings_section: String,
 
@@ -720,6 +743,9 @@ impl EditorApp {
             path_buf: String::new(),
             exit_requested: false,
             pending_exit: false,
+            restart_requested: false,
+            graphics_api_draft: EditorPrefs::default().graphics_api_rows(),
+            graphics_active: String::new(),
             settings_section: String::new(),
             status: String::new(),
             status_until: 0.0,
@@ -910,6 +936,7 @@ impl EditorApp {
         }
 
         self.ephemeral = !a.test_script.as_os_str().is_empty() || a.frames > 0 || !a.bench.as_os_str().is_empty();
+        self.load_preferences(); // before the graphics: they pick the graphics API
         if let Err(e) = self.init_graphics() {
             log_error!("{e}");
             return 1;
@@ -917,7 +944,6 @@ impl EditorApp {
         if !self.ephemeral {
             self.show_pending_crash_reports();
         }
-        self.load_preferences();
         self.register_commands();
         let profile = self.prefs.shortcut_profile.clone();
         self.load_shortcut_profile(&profile);
@@ -954,7 +980,15 @@ impl EditorApp {
         }
         self.last_frame = Instant::now();
         self.main_loop();
+        let restart_project = self.has_project.then(|| self.project_root.to_string_lossy().into_owned());
         self.shutdown();
+        if self.restart_requested {
+            // After the shutdown: the project lock is released and the window is gone.
+            let args: Vec<&str> = restart_project.as_deref().map_or(Vec::new(), |p| vec!["--project", p]);
+            if !platform::launch_self(&args) {
+                log_error!("Could not restart the editor");
+            }
+        }
         if self.exit_code >= 0 { self.exit_code } else { 0 }
     }
 
@@ -990,15 +1024,19 @@ impl EditorApp {
             r.resize_backbuffer(window.width(), window.height());
             r
         } else {
-            let instance = zengine_render::Gpu::new_instance();
-            let surface = instance
-                .create_surface(window.native().clone())
-                .map_err(|e| format!("Cannot create the window surface: {e}"))?;
-            let gpu = zengine_render::Gpu::new(instance, Some(&surface))?;
+            let (gpu, surface) = zengine_render::Gpu::with_priority(&self.prefs.graphics_apis, |instance| {
+                instance
+                    .create_surface(window.native().clone())
+                    .map_err(|e| format!("Cannot create the window surface: {e}"))
+            })?;
             let mut r = Renderer::new(gpu)?;
             r.set_surface(Some(surface), window.width(), window.height());
             r
         };
+        let info = renderer.gpu().adapter.get_info();
+        let api =
+            GraphicsApi::from_backend(info.backend).map_or_else(|| format!("{:?}", info.backend), |g| g.name().into());
+        self.graphics_active = format!("{api} ({})", info.name);
         // Native dialogs are modal to the visible window; a headless editor never blocks on one.
         platform::set_dialog_owner(if headless { None } else { Some(window.native()) });
         if !headless {
@@ -1211,6 +1249,17 @@ impl EditorApp {
             && let Some(w) = self.window.as_mut()
         {
             w.request_close();
+        }
+    }
+
+    /// Restarts the editor with the open project (settings read at startup, like the graphics API). Closing asks
+    /// about unsaved changes first; the new process starts after this one has shut down.
+    pub fn restart_editor(&mut self) {
+        self.dialog = Dialog::None;
+        self.restart_requested = true;
+        match self.window.as_mut() {
+            Some(w) => w.request_close(),
+            None => self.exit_requested = true,
         }
     }
 
@@ -1863,6 +1912,19 @@ impl EditorApp {
         p.console_error_pause = boolean("consoleErrorPause", p.console_error_pause);
         p.shortcut_profile = string("shortcutProfile", &p.shortcut_profile);
         p.layout = string("layout", &p.layout);
+        if let Some(list) = j.get("graphicsApis").and_then(|v| v.as_array()) {
+            let supported = GraphicsApi::supported();
+            let mut apis = Vec::new();
+            for g in list.iter().filter_map(|v| v.as_str().and_then(GraphicsApi::from_key)) {
+                if supported.contains(&g) && !apis.contains(&g) {
+                    apis.push(g);
+                }
+            }
+            if !apis.is_empty() {
+                p.graphics_apis = apis;
+            }
+        }
+        self.graphics_api_draft = self.prefs.graphics_api_rows();
     }
 
     /// The preferences file content (key order of the C++ editor).
@@ -1879,6 +1941,7 @@ impl EditorApp {
             "consoleErrorPause": p.console_error_pause,
             "shortcutProfile": self.shortcuts.profile,
             "layout": self.current_layout,
+            "graphicsApis": p.graphics_apis.iter().map(|g| g.key()).collect::<Vec<_>>(),
         })
     }
 
@@ -2109,7 +2172,7 @@ impl EditorApp {
     pub fn draw_preferences(&mut self) {
         self.dock_window(
             "Preferences",
-            Vec2::new(480.0, 260.0),
+            Vec2::new(480.0, 380.0),
             |a| &mut a.show.prefs,
             |app| {
                 app.toolkit_window("Preferences", |f, app| app.build_preferences_ui(f), None, 0.0, 0.0);

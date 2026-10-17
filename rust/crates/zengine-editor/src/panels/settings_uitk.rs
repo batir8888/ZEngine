@@ -20,7 +20,7 @@ use zengine_math::{Color, Vec3};
 use zengine_scene::components::NavMeshSurface;
 use zengine_ui::uitk::{ColorField, EventType, Foldout, Handle, TabView, TextField, VectorField, VisualElement};
 
-use crate::app::EditorApp;
+use crate::app::{Dialog, EditorApp};
 use crate::form::{Form, ObjectField, ObjectFieldExt, editing};
 
 #[derive(Default)]
@@ -413,6 +413,81 @@ impl EditorApp {
             },
         );
         f.tip("Scales the whole editor interface (text, panels, menus). 3D views keep their sharpness.");
+        f.end();
+
+        // Graphics: the API list is read at startup, so it is edited as a draft and applied with a restart.
+        super::asset_tools_uitk::use_styles(f);
+        f.begin_section("Graphics", true);
+        f.info("Active", |a| a.graphics_active.clone());
+        f.text("Graphics APIs", "ed-header");
+        f.tip("The editor starts on the first API that works on this machine; the ones below it are fallbacks.");
+        // A row per supported API (the count never changes): rows follow the draft, so reordering rebuilds nothing.
+        for i in 0..self.graphics_api_draft.len() {
+            f.begin_row("ed-check-row");
+            f.bool(
+                "",
+                move |a| a.graphics_api_draft.get(i).is_some_and(|r| r.1),
+                move |a, v| {
+                    // At least one API stays on.
+                    let enabled = a.graphics_api_draft.iter().filter(|r| r.1).count();
+                    if let Some(r) = a.graphics_api_draft.get_mut(i)
+                        && (v || enabled > 1)
+                    {
+                        r.1 = v;
+                    }
+                },
+            );
+            f.tip("Off: never used.");
+            f.dyn_text(
+                move |a| a.graphics_api_draft.get(i).map_or("", |r| r.0.name()).to_string(),
+                "ed-cell ed-cell--grow",
+            );
+            f.dyn_text(
+                move |a| match a.graphics_api_draft.get(i) {
+                    Some(r) if r.1 => a.graphics_api_draft[..=i].iter().filter(|r| r.1).count().to_string(),
+                    _ => "-".to_string(),
+                },
+                "bs-index",
+            );
+            let up = f.btn(
+                "",
+                move |a| {
+                    if i > 0 && i < a.graphics_api_draft.len() {
+                        a.graphics_api_draft.swap(i, i - 1);
+                    }
+                },
+                "ed-mini",
+            );
+            super::asset_tools_uitk::glyph_button(up, 0, "Move up");
+            let down = f.btn(
+                "",
+                move |a| {
+                    if i + 1 < a.graphics_api_draft.len() {
+                        a.graphics_api_draft.swap(i, i + 1);
+                    }
+                },
+                "ed-mini",
+            );
+            super::asset_tools_uitk::glyph_button(down, 1, "Move down");
+            f.end();
+        }
+        let changed = |a: &mut EditorApp| {
+            !a.graphics_api_draft.iter().filter(|r| r.1).map(|r| r.0).eq(a.prefs.graphics_apis.iter().copied())
+        };
+        f.begin_row("bs-actions");
+        let revert = f.btn("Revert", |a| a.graphics_api_draft = a.prefs.graphics_api_rows(), "");
+        f.enable_if(revert, changed);
+        let apply = f.btn(
+            "Apply",
+            |a| {
+                a.prefs.graphics_apis = a.graphics_api_draft.iter().filter(|r| r.1).map(|r| r.0).collect();
+                a.save_preferences();
+                a.dialog = Dialog::RestartRequired;
+            },
+            "",
+        );
+        f.enable_if(apply, changed);
+        f.end();
         f.end();
         self.script_settings_ui(f, 0); // [SettingsProvider] pages with SettingsScope.User
         f.end();

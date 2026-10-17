@@ -12,7 +12,8 @@ use zengine_editor::panels::dev_tools_uitk::{aggregate_status, script_location};
 use zengine_editor::panels::profiler_window::{SortBy, State as ProfilerState, build_rows, frame_stats};
 use zengine_math::Vec2;
 use zengine_platform::Profiler;
-use zengine_ui::uitk::{Button, Element, Event, EventType, Foldout, Label, TextField};
+use zengine_render::GraphicsApi;
+use zengine_ui::uitk::{Button, Element, Event, EventType, Foldout, Label, TextField, Toggle};
 
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
 
@@ -133,6 +134,70 @@ fn project_settings_and_preferences_edit_the_settings() {
         .find(|d| d.choices().first().is_some_and(|c| c == "75%"))
         .expect("UI scale");
     assert_eq!(scale.index(), 4);
+    app.shutdown();
+}
+
+#[test]
+fn graphics_api_list_applies_with_a_restart_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    let supported = GraphicsApi::supported();
+    assert_eq!(app.prefs.graphics_apis, supported);
+    // The preferences file: unknown and unsupported names are dropped, the order is kept.
+    let mut saved = vec!["glide".to_string()];
+    saved.extend(supported.iter().rev().map(|g| g.key().to_string()));
+    std::fs::create_dir_all(dir.path().join("user")).unwrap();
+    std::fs::write(
+        dir.path().join("user").join("preferences.json"),
+        serde_json::json!({"graphicsApis": saved}).to_string(),
+    )
+    .unwrap();
+    app.load_preferences();
+    let reversed: Vec<GraphicsApi> = supported.iter().rev().copied().collect();
+    assert_eq!(app.prefs.graphics_apis, reversed);
+    assert_eq!(app.preferences_json()["graphicsApis"], serde_json::json!(&saved[1..]));
+    app.prefs.graphics_apis = supported.clone();
+    app.graphics_api_draft = app.prefs.graphics_api_rows();
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    let root = window_root(&app, "Prefs Test");
+    for g in &supported {
+        assert!(has_label(root, g.name()));
+    }
+    // Apply follows the edits; moving the first API down makes the next one preferred.
+    let apply = button(root, "Apply");
+    assert!(!apply.enabled_self());
+    if supported.len() > 1 {
+        let down = root.query("", "bs-glyph", "").into_iter().find(|b| b.tooltip() == "Move down").expect("Move down");
+        click(down);
+        app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+        assert_eq!(app.graphics_api_draft[0].0, supported[1]);
+        app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+        assert!(apply.enabled_self());
+    }
+    // The last enabled API cannot be turned off.
+    let only = app.graphics_api_draft[0].0;
+    for r in app.graphics_api_draft.iter_mut().skip(1) {
+        r.1 = false;
+    }
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    let row = root.query("", "ed-check-row", "").into_iter().next().expect("API row");
+    let toggle = row.query("", "", "Toggle").into_iter().find_map(|e| e.downcast::<Toggle>()).expect("API toggle");
+    assert!(toggle.value());
+    toggle.set_value(false, true);
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    assert!(app.graphics_api_draft[0].1);
+    // Apply stores the enabled APIs in order and asks for a restart; Later keeps the editor running.
+    click(button(root, "Apply"));
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    assert_eq!(app.prefs.graphics_apis, vec![only]);
+    assert_eq!(app.dialog, Dialog::RestartRequired);
+    frames(&mut app, 2);
+    let dlg = window_root(&app, "Dialog");
+    assert!(has_label(dlg, "Restart the editor to apply it."));
+    click(button(dlg, "Later"));
+    frames(&mut app, 1);
+    assert_eq!(app.dialog, Dialog::None);
+    assert!(!app.restart_requested);
     app.shutdown();
 }
 

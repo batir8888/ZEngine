@@ -50,7 +50,7 @@ thread_local! {
 #[derive(Default)]
 pub struct State {}
 
-fn use_styles(f: &Form<EditorApp>) {
+pub(crate) fn use_styles(f: &Form<EditorApp>) {
     f.root().add_style_sheet(ASSET_TOOLS_SHEET.with(|s| s.clone()));
 }
 
@@ -94,7 +94,7 @@ fn check_row(q: &Queue<EditorApp>, toggled: fn(&mut EditorApp, usize, bool)) -> 
 }
 
 /// Draws a list button's glyph in its text colour: 0 up, 1 down, 2 remove.
-fn glyph_button(b: Handle<Button>, glyph: u8, tooltip: &str) {
+pub(crate) fn glyph_button(b: Handle<Button>, glyph: u8, tooltip: &str) {
     b.add_class("bs-glyph");
     b.set_tooltip(tooltip);
     b.set_generate_visual_content(move |p: &mut Painter, r: Rect| {

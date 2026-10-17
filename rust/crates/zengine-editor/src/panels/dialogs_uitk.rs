@@ -1,7 +1,7 @@
 //! Modal dialogs, toasts and the Content Drawer on UI Toolkit (C++ `DialogsUITK.cpp`, 547 lines): the dialogs of
-//! [`Dialog`] (unsaved changes, delete asset, new project, build, save layout, Safe Mode, unsaved prefab), the
-//! script progress bar (EditorUtility.DisplayProgressBar), the Game view statistics, the Slice Sprite Sheet dialog,
-//! the version control revert confirmation, the sliding Content Drawer and the toasts. (`BeginModal` /
+//! [`Dialog`] (unsaved changes, delete asset, new project, build, save layout, Safe Mode, unsaved prefab, restart
+//! required), the script progress bar (EditorUtility.DisplayProgressBar), the Game view statistics, the Slice Sprite
+//! Sheet dialog, the version control revert confirmation, the sliding Content Drawer and the toasts. (`BeginModal` /
 //! `ToolkitModal` are `EditorApp::begin_modal` / `toolkit_modal` in `app.rs`; the status bar is in `tasks.rs`.)
 //!
 //! Data owned by other modules reaches the dialogs that show it through the arguments of their builders
@@ -18,7 +18,7 @@ use crate::host::UiHost;
 use crate::{gui, icons, platform};
 
 const DIALOG_USS: &str = r#"
-.dlg { padding: 10px 12px; flex-grow: 1; }
+.dlg { padding: 10px 12px; flex-grow: 1; background-color: var(--window); }
 .dlg-text { white-space: normal; padding: 0 0 4px 0; }
 .dlg-warn { color: #FFCC59; padding: 2px 0; }
 .dlg-mono { white-space: pre; padding: 0; }
@@ -125,6 +125,7 @@ impl EditorApp {
             Dialog::SaveLayout => ("Save Layout", Vec2::new(440.0, 112.0)),
             Dialog::SafeMode => ("Script Compilation Errors", Vec2::new(600.0, 140.0)),
             Dialog::PrefabUnsaved => ("Unsaved Prefab", Vec2::new(460.0, 84.0)),
+            Dialog::RestartRequired => ("Restart Required", Vec2::new(460.0, 106.0)),
         };
         self.begin_modal(name, size);
         self.toolkit_window("Dialog", |f, app| app.build_dialog_ui(f), None, 0.0, 0.0);
@@ -166,6 +167,7 @@ impl EditorApp {
                             |a| {
                                 a.pending_open_scene.clear();
                                 a.pending_exit = false;
+                                a.restart_requested = false;
                                 a.dialog = Dialog::None;
                             },
                             "",
@@ -223,6 +225,14 @@ impl EditorApp {
                             },
                             "",
                         );
+                        b.end();
+                    }
+                    Dialog::RestartRequired => {
+                        b.text("The graphics API list has changed.", "dlg-text");
+                        b.text("Restart the editor to apply it.", "dlg-text");
+                        b.begin_box("dlg-buttons");
+                        b.btn("Restart Now", |a| a.restart_editor(), "");
+                        b.btn("Later", close, "");
                         b.end();
                     }
                     Dialog::SaveLayout => {
