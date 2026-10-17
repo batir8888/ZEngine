@@ -815,15 +815,23 @@ impl Scene {
     }
 
     pub fn mark_dirty(&mut self, go: ObjectId) {
+        let Some(g) = self.objects.get(&go) else { return };
+        let s = g.slot as usize;
+        self.tf.version[s] = self.tf.version[s].wrapping_add(1);
+        // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged
+        // since they were last read.
+        if self.tf.dirty[s].replace(true) || g.children.is_empty() {
+            self.note_change(TypeId::of::<Transform>(), go); // the usual case: nothing below to mark
+            return;
+        }
         // Depth first, parents before children, without recursion or copying child lists (the stack is reused).
         let mut stack = std::mem::take(&mut self.dirty_stack);
-        stack.push(go);
+        stack.extend(g.children.iter().rev());
+        self.note_change(TypeId::of::<Transform>(), go);
         while let Some(go) = stack.pop() {
             let Some(g) = self.objects.get(&go) else { continue };
             let s = g.slot as usize;
             self.tf.version[s] = self.tf.version[s].wrapping_add(1);
-            // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged
-            // since they were last read.
             if !self.tf.dirty[s].replace(true) {
                 stack.extend(g.children.iter().rev());
             }
