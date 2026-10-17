@@ -246,8 +246,6 @@ pub struct EditorPrefs {
     pub theme: i32,
     /// Editor UI scale (0.75 .. 2).
     pub ui_scale: f32,
-    /// 0 VSync, > 0 FPS cap (VSync off), -1 unlimited.
-    pub frame_limit: i32,
     pub console_collapse: bool,
     pub console_clear_on_play: bool,
     pub console_clear_on_build: bool,
@@ -263,7 +261,6 @@ impl Default for EditorPrefs {
             auto_refresh: true,
             theme: 0,
             ui_scale: 1.0,
-            frame_limit: 0,
             console_collapse: false,
             console_clear_on_play: false,
             console_clear_on_build: true,
@@ -1313,9 +1310,8 @@ impl EditorApp {
             }
             {
                 let _s = zengine_platform::profiler::Scope::new("Present");
-                // VSync unless an FPS cap or "Unlimited" is set; benchmarks run uncapped unless --paced.
-                let vsync =
-                    (self.prefs.frame_limit == 0 || self.auto.active) && (self.bench.is_none() || self.args.paced);
+                // Unlimited (no VSync, no cap); scripted test runs keep VSync, and so do benchmarks with --paced.
+                let vsync = self.auto.active && (self.bench.is_none() || self.args.paced);
                 if let Some(r) = self.renderer.as_mut() {
                     r.present(vsync);
                 }
@@ -1692,7 +1688,7 @@ impl EditorApp {
         self.commit_undo_if_needed();
     }
 
-    /// Frame pacing: VSync / FPS cap, a low rate in the background and when idle.
+    /// Frame pacing: unlimited, a low rate in the background and when idle.
     fn pace_frame(&mut self) {
         // In the background (another application has focus) the editor only needs to keep up with file changes
         // and background work: edit mode then runs at a low rate. In front but idle (no input for a moment,
@@ -1704,8 +1700,7 @@ impl EditorApp {
         } else if editing && self.is_idle() {
             self.idle_wait();
         } else {
-            let fps = if self.auto.active { 0.0 } else { self.prefs.frame_limit as f64 };
-            self.frame_limiter.wait(fps);
+            self.frame_limiter.reset();
         }
     }
 
@@ -1862,10 +1857,6 @@ impl EditorApp {
         p.auto_refresh = boolean("autoRefresh", p.auto_refresh);
         p.theme = int("theme", p.theme).clamp(0, 1);
         p.ui_scale = (j.get("uiScale").and_then(|v| v.as_f64()).unwrap_or(p.ui_scale as f64) as f32).clamp(0.75, 2.0);
-        p.frame_limit = int("frameLimit", p.frame_limit);
-        if p.frame_limit != -1 && p.frame_limit != 0 {
-            p.frame_limit = p.frame_limit.clamp(15, 1000);
-        }
         p.console_collapse = boolean("consoleCollapse", p.console_collapse);
         p.console_clear_on_play = boolean("consoleClearOnPlay", p.console_clear_on_play);
         p.console_clear_on_build = boolean("consoleClearOnBuild", p.console_clear_on_build);
@@ -1882,7 +1873,6 @@ impl EditorApp {
             "autoRefresh": p.auto_refresh,
             "theme": p.theme,
             "uiScale": p.ui_scale as f64,
-            "frameLimit": p.frame_limit,
             "consoleCollapse": p.console_collapse,
             "consoleClearOnPlay": p.console_clear_on_play,
             "consoleClearOnBuild": p.console_clear_on_build,
@@ -2159,9 +2149,7 @@ impl EditorApp {
         let (ok, _msg) = self.build_player(&out);
         let exe = self.build_pipeline.last_build_exe.clone();
         if ok && !exe.as_os_str().is_empty() {
-            // The game paces frames like the editor does (Preferences -> FPS limit).
-            let fps = self.prefs.frame_limit.to_string();
-            if !zengine_platform::os::spawn_detached(&exe, &["--fps", &fps]) {
+            if !zengine_platform::os::spawn_detached(&exe, &[]) {
                 platform::open_with_shell(&exe);
             }
         } else {

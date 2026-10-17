@@ -208,7 +208,6 @@ fn solution_format_index(s: &str) -> i32 {
 }
 
 const UI_SCALES: [f32; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
-const FRAME_LIMITS: [i32; 9] = [0, 30, 60, 90, 120, 144, 165, 240, -1];
 
 impl EditorApp {
     /// An asset reference field (picker, drag & drop, ping) for forms; refs are GUIDs or "builtin:..." names
@@ -394,7 +393,7 @@ impl EditorApp {
         );
         f.end();
 
-        // Display: the interface scale and the FPS lock apply immediately and are stored per user.
+        // Display: the interface scale applies immediately and is stored per user.
         f.begin_section("Display", true);
         f.choice(
             "UI scale",
@@ -414,41 +413,6 @@ impl EditorApp {
             },
         );
         f.tip("Scales the whole editor interface (text, panels, menus). 3D views keep their sharpness.");
-        f.choice(
-            "Frame rate limit",
-            |_| {
-                FRAME_LIMITS
-                    .iter()
-                    .map(|&l| match l {
-                        0 => "VSync".to_string(),
-                        l if l < 0 => "Unlimited".to_string(),
-                        l => format!("{l} FPS"),
-                    })
-                    .collect()
-            },
-            |a| {
-                let fl = a.prefs.frame_limit;
-                let mut best = 0usize;
-                for (i, &l) in FRAME_LIMITS.iter().enumerate() {
-                    if l == fl {
-                        return i as i32;
-                    }
-                    if l > 0 && fl > 0 && (l - fl).abs() < (FRAME_LIMITS[best] - fl).abs() {
-                        best = i;
-                    }
-                }
-                best as i32
-            },
-            |a, i| {
-                a.prefs.frame_limit = FRAME_LIMITS[i.clamp(0, FRAME_LIMITS.len() as i32 - 1) as usize];
-                a.save_preferences();
-            },
-        );
-        f.tip(
-            "VSync: one frame per monitor refresh.\n\
-             A number caps the editor at that many frames per second (VSync off).\n\
-             Unlimited renders as fast as possible and keeps a CPU core busy.",
-        );
         f.end();
         self.script_settings_ui(f, 0); // [SettingsProvider] pages with SettingsScope.User
         f.end();

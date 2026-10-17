@@ -583,17 +583,28 @@ impl EditorApp {
         .set_style("width", "170px");
         let plus = f.btn("+", |a| a.views_uitk.game_custom_row = !a.views_uitk.game_custom_row, "vt-icon");
         plus.set_tooltip("Custom sizes");
+        // The range follows the window: from the scale that fits the picture in it up to a few times that.
         let scale = f.range(
             "Scale",
-            0.1,
-            4.0,
-            |a| if a.scene_view.game_scale > 0.0 { a.scene_view.game_scale } else { a.scene_view.game_fit_scale },
+            1.0,
+            5.0,
+            |a| a.game_view_scale(),
             move |a, v| {
                 a.scene_view.game_scale = v;
                 save(a);
             },
             false,
         );
+        f.on_sync(move |a| {
+            let (lo, hi) = (a.scene_view.game_fit_scale, a.scene_view.game_max_scale);
+            if lo != scale.low_value() || hi != scale.high_value() {
+                scale.set_range(lo, hi);
+            }
+            let v = a.game_view_scale();
+            if v != scale.value() {
+                scale.set_value(v, false);
+            }
+        });
         scale.add_class("vt-scale");
         scale.show_input_field(false);
         scale.set_tooltip("Double-click: fit to the window");
