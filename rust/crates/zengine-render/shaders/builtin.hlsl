@@ -307,14 +307,47 @@ PartOut VSParticle(PartIn i) {
 float4 PSParticle(PartOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) * i.col; }
 
 // ---- UI (pixel coordinates, colours are already linear) ----
+// Batched like Unity's UI Toolkit: one draw samples up to 8 textures (the vertex picks one, 255: untextured) and
+// clips to a per-vertex rectangle in target pixels, so texture and clip changes don't split draws.
 cbuffer UiCB : register(b3) { float2 uiScreen; float2 uiPad; };
-struct UIIn { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
-struct UIOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+Texture2D uiTex0 : register(t0);
+Texture2D uiTex1 : register(t1);
+Texture2D uiTex2 : register(t2);
+Texture2D uiTex3 : register(t3);
+Texture2D uiTex4 : register(t4);
+Texture2D uiTex5 : register(t5);
+Texture2D uiTex6 : register(t6);
+Texture2D uiTex7 : register(t7);
+struct UIIn { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 clip : TEXCOORD1; uint slot : TEXCOORD2; };
+struct UIOut {
+    float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0;
+    nointerpolation float4 clip : TEXCOORD1; nointerpolation uint slot : TEXCOORD2;
+};
 UIOut VSUI(UIIn i) {
     UIOut o;
     o.pos = float4(i.pos.x / uiScreen.x * 2.0 - 1.0, 1.0 - i.pos.y / uiScreen.y * 2.0, 0.0, 1.0);
     o.uv = i.uv;
     o.col = i.col;
+    o.clip = i.clip;
+    o.slot = i.slot;
     return o;
 }
-float4 PSUI(UIOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) * i.col; }
+float4 PSUI(UIOut i) : SV_Target {
+    // Gradients before any branch: the slot switch samples with explicit derivatives.
+    float2 dx = ddx(i.uv), dy = ddy(i.uv);
+    // Same pixels as a scissor rectangle (x0, y0, x1, y1): pixel centres sit at .5.
+    if (any(i.pos.xy < i.clip.xy) || any(i.pos.xy >= i.clip.zw)) discard;
+    float4 t = 1.0;
+    switch (i.slot) {
+        case 0: t = uiTex0.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 1: t = uiTex1.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 2: t = uiTex2.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 3: t = uiTex3.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 4: t = uiTex4.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 5: t = uiTex5.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 6: t = uiTex6.SampleGrad(samUI, i.uv, dx, dy); break;
+        case 7: t = uiTex7.SampleGrad(samUI, i.uv, dx, dy); break;
+        default: break;
+    }
+    return t * i.col;
+}

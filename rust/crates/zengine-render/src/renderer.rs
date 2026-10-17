@@ -159,6 +159,33 @@ pub struct UiDrawData {
     pub batches: Vec<UiBatch>,
 }
 
+/// Textures one UI draw can sample (`uiTex0..7` of the UI shader).
+const UI_TEXTURE_SLOTS: usize = 8;
+/// Texture slot of untextured UI geometry: the shader skips sampling.
+const UI_SOLID: u32 = 255;
+
+/// A [`UiVertex`] as the UI shader reads it: with the clip rectangle (target pixels: x0, y0, x1, y1) and the
+/// texture slot of its batch, so batches with different textures and clips share a draw.
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct UiGpuVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [f32; 4],
+    clip: [f32; 4],
+    slot: u32,
+}
+
+/// Consecutive UI batches merged into one draw: vertices `first..first + count` of the batched stream.
+struct UiDraw {
+    first: u32,
+    count: u32,
+    /// The draw's textures, by slot.
+    views: Vec<View>,
+    /// Texture names of the merged batches (frame debugger).
+    names: Vec<String>,
+}
+
 /// The built-in programs.
 struct Programs {
     mesh: Arc<Program>,
@@ -397,6 +424,8 @@ pub struct Renderer {
     tilemaps: crate::tilemaps::TilemapCaches,
     capture: Capture,
     timers: GpuTimers,
+    /// Scratch: the batched UI vertex stream.
+    ui_vertices: Vec<UiGpuVertex>,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -509,6 +538,7 @@ impl Renderer {
             tilemaps: Default::default(),
             capture: Capture::default(),
             timers: GpuTimers::new(device, &gpu.queue),
+            ui_vertices: Vec::new(),
             gpu,
         })
     }
@@ -2545,54 +2575,118 @@ impl Renderer {
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui") });
         let screen = [data.width.max(1) as f32, data.height.max(1) as f32, 0.0, 0.0];
         let screen_ref = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&screen), 0);
-        let stream = self.push_stream(bytemuck::cast_slice(&data.vertices));
+        let (sx, sy) = (width as f32 / data.width.max(1) as f32, height as f32 / data.height.max(1) as f32);
+        // Merge consecutive batches into as few draws as the texture slots allow (painter's order is kept): a
+        // batch's texture and clip rectangle travel with its vertices instead of splitting the draw.
+        let mut verts = std::mem::take(&mut self.ui_vertices);
+        verts.clear();
+        let mut merged: Vec<UiDraw> = Vec::new();
+        // Texture names only for a captured frame (frame debugger).
+        let capturing = count_stats && self.capture.capturing;
+        for b in &data.batches {
+            let end = (b.first as usize).saturating_add(b.count as usize);
+            if b.count == 0 || end > data.vertices.len() {
+                continue;
+            }
+            let [x0, y0, x1, y1] = match b.clip {
+                Some(c) => [
+                    ((c[0] * sx).floor().max(0.0) as u32).min(width),
+                    ((c[1] * sy).floor().max(0.0) as u32).min(height),
+                    ((c[2] * sx).ceil().max(0.0) as u32).min(width),
+                    ((c[3] * sy).ceil().max(0.0) as u32).min(height),
+                ],
+                None => [0, 0, width, height],
+            };
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let view = match (&b.view, &b.texture) {
+                (Some(v), _) => Some(v.clone()),
+                (None, Some(t)) => self.gpu_texture(t).map(|g| g.view.clone()),
+                _ => None,
+            };
+            let fits = |d: &UiDraw| {
+                view.as_ref().is_none_or(|v| d.views.len() < UI_TEXTURE_SLOTS || d.views.iter().any(|x| x.id == v.id))
+            };
+            if !merged.last().is_some_and(fits) {
+                merged.push(UiDraw { first: verts.len() as u32, count: 0, views: Vec::new(), names: Vec::new() });
+            }
+            let d = merged.last_mut().expect("draw");
+            let slot = match view {
+                Some(v) => match d.views.iter().position(|x| x.id == v.id) {
+                    Some(i) => i as u32,
+                    None => {
+                        d.views.push(v);
+                        d.views.len() as u32 - 1
+                    }
+                },
+                None => UI_SOLID,
+            };
+            if capturing {
+                let name = match (&b.view, &b.texture) {
+                    (Some(_), _) => "render target",
+                    (None, Some(t)) => t.name.as_str(),
+                    _ => "untextured",
+                };
+                if !d.names.iter().any(|n| n == name) {
+                    d.names.push(name.to_owned());
+                }
+            }
+            d.count += b.count;
+            let clip = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+            verts.extend(data.vertices[b.first as usize..end].iter().map(|v| UiGpuVertex {
+                pos: v.pos,
+                uv: v.uv,
+                color: v.color,
+                clip,
+                slot,
+            }));
+        }
+        let stream = self.push_stream(bytemuck::cast_slice(&verts));
+        self.ui_vertices = verts;
         let program = self.programs.ui.clone();
         let mut key = PipelineKey::new(&program, VertexKind::Ui, Some(format), None);
         key.cull = None;
         key.blend = Blend::Alpha;
         let pipeline = self.pipeline(&program, &key);
-        let (sx, sy) = (width as f32 / data.width.max(1) as f32, height as f32 / data.height.max(1) as f32);
+        let sampler = self.samplers.ui.clone();
+        let white = self.fallbacks.white.clone();
         let mut draws = Vec::new();
-        for b in &data.batches {
-            let view = match (&b.view, &b.texture) {
-                (Some(v), _) => v.clone(),
-                (None, Some(t)) => self.gpu_texture(t).map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone()),
-                _ => self.fallbacks.white.clone(),
-            };
+        for d in &merged {
             if count_stats
                 && !self.capture.record(|| {
-                    let name = b.texture.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
-                    let (t, v) = (b.count as i32 / 3, b.count as i32);
-                    FrameEvent::new("UI", &name, "UI quads", "", "UI", "Alpha blend", "Off", "No cull", t, v)
+                    let (t, v) = (d.count as i32 / 3, d.count as i32);
+                    FrameEvent::new(
+                        "UI",
+                        &d.names.join(", "),
+                        "UI quads",
+                        "",
+                        "UI",
+                        "Alpha blend",
+                        "Off",
+                        "No cull",
+                        t,
+                        v,
+                    )
                 })
             {
                 continue;
             }
-            let scissor = match b.clip {
-                Some(c) => {
-                    let x0 = ((c[0] * sx).floor().max(0.0) as u32).min(width);
-                    let y0 = ((c[1] * sy).floor().max(0.0) as u32).min(height);
-                    let x1 = ((c[2] * sx).ceil().max(0.0) as u32).min(width);
-                    let y1 = ((c[3] * sy).ceil().max(0.0) as u32).min(height);
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    Some([x0, y0, x1 - x0, y1 - y0])
-                }
-                None => Some([0, 0, width, height]),
-            };
-            let (bind_group, offsets) = self
-                .bind(&program, &Binds::default().cb(3, screen_ref).tex(0, &view).sam(2, &self.samplers.ui.clone()));
+            let mut binds = Binds::default().cb(3, screen_ref).sam(2, &sampler);
+            for slot in 0..UI_TEXTURE_SLOTS {
+                binds = binds.tex(slot as u32, d.views.get(slot).unwrap_or(&white));
+            }
+            let (bind_group, offsets) = self.bind(&program, &binds);
             draws.push(Prepared {
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
                 vbs: vec![stream.clone()],
                 ib: None,
-                count: b.count,
-                first: b.first,
+                count: d.count,
+                first: d.first,
                 instances: 0..1,
-                scissor,
+                scissor: Some([0, 0, width, height]),
             });
             if count_stats {
                 self.stats.draw_calls += 1;

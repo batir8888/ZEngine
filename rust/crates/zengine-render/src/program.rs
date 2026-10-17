@@ -423,7 +423,7 @@ pub enum VertexKind {
     Line,
     /// Position, uv, colour (sprites, particles).
     Particle,
-    /// 2D position, uv, colour.
+    /// 2D position, uv, colour, clip rectangle, texture slot (batched UI).
     Ui,
 }
 
@@ -434,7 +434,8 @@ const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![3 => Uin
 const LINE_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
 const PARTICLE_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
-const UI_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+const UI_ATTRS: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32];
 
 impl VertexKind {
     pub fn buffers(self) -> Vec<wgpu::VertexBufferLayout<'static>> {
@@ -458,7 +459,7 @@ impl VertexKind {
             VertexKind::Skinned => vec![vertex(32, &MESH_ATTRS), vertex(20, &SKIN_ATTRS)],
             VertexKind::Line => vec![vertex(28, &LINE_ATTRS)],
             VertexKind::Particle => vec![vertex(36, &PARTICLE_ATTRS)],
-            VertexKind::Ui => vec![vertex(32, &UI_ATTRS)],
+            VertexKind::Ui => vec![vertex(52, &UI_ATTRS)],
         }
     }
 }
