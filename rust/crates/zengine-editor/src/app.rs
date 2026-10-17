@@ -538,6 +538,11 @@ pub struct EditorApp {
     // ---- dialogs
     pub dialog: Dialog,
     pub pending_open_scene: String,
+    /// Recently opened scenes, most recent first (File > Open Recent Scene; `Library/RecentScenes.json`).
+    pub recent_scene_list: Vec<String>,
+    pub recent_scenes_loaded: bool,
+    /// The scene path seen last frame (a change records a recent scene).
+    pub last_scene_path: String,
     pub dialog_text: String,
     pub name_buf: String,
     pub path_buf: String,
@@ -710,6 +715,9 @@ impl EditorApp {
             pending_focus_window: String::new(),
             dialog: Dialog::None,
             pending_open_scene: String::new(),
+            recent_scene_list: Vec::new(),
+            recent_scenes_loaded: false,
+            last_scene_path: String::new(),
             dialog_text: String::new(),
             name_buf: String::new(),
             path_buf: String::new(),
@@ -1676,6 +1684,7 @@ impl EditorApp {
             self.update_script_gizmos();
         }
         self.track_selection_history();
+        self.track_recent_scene();
         if !self.pending_focus_window.is_empty() {
             let w = std::mem::take(&mut self.pending_focus_window);
             self.focus_window(&w);
@@ -2041,6 +2050,9 @@ impl EditorApp {
         self.ensure_dock_tree();
         let vp = gui::main_viewport();
         crate::dock::with_dock(|d| d.begin_frame(vp.work_pos, vp.work_size));
+        if let Some(req) = crate::dock::with_dock(|d| d.take_menu_request()) {
+            self.open_dock_menu(req);
+        }
     }
 
     pub fn focus_window(&mut self, name: &str) {

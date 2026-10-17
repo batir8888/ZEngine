@@ -116,6 +116,7 @@ pub mod shortcuts;
 pub mod stages;
 pub mod tasks;
 pub mod undo;
+pub mod windows;
 
 pub use app::{Args, EditorApp, main_with_args};
 
