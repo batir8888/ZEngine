@@ -6,12 +6,12 @@ use std::path::Path;
 
 /// Reads a UTF-8 text file, stripping a UTF-8 BOM. Invalid UTF-8 is replaced with U+FFFD.
 pub fn read_text_file(path: impl AsRef<Path>) -> io::Result<String> {
-    let bytes = fs::read(path)?;
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    Ok(match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    })
+    let mut bytes = fs::read(path)?;
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
+    // Valid UTF-8 (the usual case) keeps the buffer as it is.
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Atomic write: temp file + rename, creating parent directories.

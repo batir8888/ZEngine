@@ -253,3 +253,50 @@ fn glb_with_texture() {
     assert!(near(n.translation.x, -2.0, 1e-5) && near(n.translation.y, 3.0, 1e-5) && near(n.translation.z, 4.0, 1e-5));
     assert!(near(n.scale.x, 1.0, 1e-5) && near(n.rotation.w.abs(), 1.0, 1e-5));
 }
+
+/// 32-bit and 16-bit index accessors are read as integers.
+#[test]
+fn glb_integer_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bin: Vec<u8> = Vec::new();
+    for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+        p.iter().for_each(|c| bin.extend(c.to_le_bytes()));
+    }
+    [0u32, 1, 2, 0, 2, 3].iter().for_each(|i| bin.extend(i.to_le_bytes()));
+    [0u16, 1, 2, 0, 2, 3].iter().for_each(|i| bin.extend(i.to_le_bytes()));
+    let doc = json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 48},
+                        {"buffer": 0, "byteOffset": 48, "byteLength": 24},
+                        {"buffer": 0, "byteOffset": 72, "byteLength": 12}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+                      {"bufferView": 1, "componentType": 5125, "count": 6, "type": "SCALAR"},
+                      {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1},
+                                   {"attributes": {"POSITION": 0}, "indices": 2}]}],
+        "nodes": [{"mesh": 0}],
+    });
+    let mut json = doc.to_string().into_bytes();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let mut glb = Vec::new();
+    glb.extend(b"glTF");
+    glb.extend(2u32.to_le_bytes());
+    glb.extend(((12 + 8 + json.len() + 8 + bin.len()) as u32).to_le_bytes());
+    glb.extend((json.len() as u32).to_le_bytes());
+    glb.extend(0x4E4F534Au32.to_le_bytes());
+    glb.extend(&json);
+    glb.extend((bin.len() as u32).to_le_bytes());
+    glb.extend(0x004E4942u32.to_le_bytes());
+    glb.extend(&bin);
+    let file = dir.path().join("quad.glb");
+    std::fs::write(&file, &glb).unwrap();
+
+    let m = zengine_anim::load_gltf(&file, "G").expect("glb");
+    for p in &m.meshes[0].primitives {
+        // Winding reversed for the mirrored X.
+        assert_eq!(p.mesh.as_ref().unwrap().indices, vec![0, 2, 1, 0, 3, 2]);
+    }
+}
