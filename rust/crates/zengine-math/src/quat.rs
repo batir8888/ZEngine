@@ -24,6 +24,7 @@ impl Default for Quat {
 /// `a * b` applies `b` first, then `a`.
 impl Mul for Quat {
     type Output = Quat;
+    #[inline]
     fn mul(self, b: Quat) -> Quat {
         let Quat { x, y, z, w } = self;
         Quat::new(
@@ -42,17 +43,20 @@ impl Quat {
         Self { x, y, z, w }
     }
 
+    #[inline]
     pub fn rotate(self, v: Vec3) -> Vec3 {
         let u = Vec3::new(self.x, self.y, self.z);
         let t = u.cross(v) * 2.0;
         v + t * self.w + u.cross(t)
     }
 
+    #[inline]
     pub fn inverse(self) -> Quat {
         let n = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
         if n > 0.0 { Quat::new(-self.x / n, -self.y / n, -self.z / n, self.w / n) } else { Quat::IDENTITY }
     }
 
+    #[inline]
     pub fn normalized(self) -> Quat {
         let n = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
         if n > 1e-8 { Quat::new(self.x / n, self.y / n, self.z / n, self.w / n) } else { Quat::IDENTITY }
