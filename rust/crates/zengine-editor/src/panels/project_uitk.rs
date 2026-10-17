@@ -46,7 +46,7 @@ const PROJECT_USS: &str = r#"
 .proj-tile--selected:hover { background-color: #33699A; }
 .proj-tile--drop { background-color: rgba(76, 139, 245, 0.45); }
 .proj-icon { margin: 6px 6px 0 6px; flex-grow: 1; }
-.proj-label { -unity-text-align: upper-center; padding: 2px 2px 3px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11.5px; }
+.proj-label { -unity-text-align: upper-center; padding: 0 3px 4px 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 90%; }
 .proj-empty { color: #7F7F7F; padding: 12px; }
 .proj-rename { position: absolute; }
 "#;
@@ -104,7 +104,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             filter: String::new(),
-            tile_size: 76.0,
+            tile_size: 84.0,
             folders: Rc::default(),
             tree: None,
             grid: None,
@@ -531,7 +531,7 @@ impl EditorApp {
                 // The type's icon (a material shows its colour as a sphere).
                 icon.set_generate_visual_content(move |p, r0| {
                     let s = r0.w.min(r0.h) * if folder { 1.0 } else { 0.86 };
-                    let r = Rect::new((r0.w - s) * 0.5, (r0.h - s) * 0.5, s, s);
+                    let r = Rect::new((r0.w - s) * 0.5, (r0.h - s).max(0.0), s, s); // on the label
                     let id = icons::for_asset(ty, folder);
                     icons::draw(p, r, id, if id == icons::Id::Material { mat } else { col });
                 });

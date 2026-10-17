@@ -25,12 +25,12 @@ const DEV_TOOLS_USS: &str = r#"
 .pkg-row { flex-direction: column; justify-content: center; padding: 0 6px; flex-grow: 1; }
 .pkg-row__top, .pkg-row__bottom { flex-direction: row; }
 .pkg-row__title { flex-grow: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pkg-row__name { flex-grow: 1; padding: 0; color: #8C8C8C; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pkg-row__name { flex-grow: 1; padding: 0; color: #8C8C8C; font-size: 90%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pkg-row__version { padding: 0; color: #AAAAB4; }
-.pkg-row__state { padding: 0; font-size: 11.5px; color: #6EC878; }
+.pkg-row__state { padding: 0; font-size: 90%; color: #6EC878; }
 .pkg-row__state--update { color: #6EAAF0; }
 .pkg-details { flex-grow: 1; }
-.pkg-title { font-size: 18px; -unity-font-style: bold; padding: 6px 4px 0 4px; }
+.pkg-title { font-size: 140%; -unity-font-style: bold; padding: 6px 4px 0 4px; }
 .pkg-changelog { height: 140px; flex-shrink: 0; margin: 4px; border-width: 1px; border-color: #232323; background-color: #282828; }
 .pkg-error { color: #FF7B76; padding: 1px 6px; }
 .test-tree { flex-grow: 1; }

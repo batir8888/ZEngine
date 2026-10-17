@@ -8,12 +8,16 @@ use std::rc::Rc;
 
 use zengine_assets::AssetType;
 use zengine_core::Json;
-use zengine_ui::uitk::{Element, EventType, Label, Owned, ProgressBar, SelectionType, StyleSheet, Toggle, VisualElement};
+use zengine_math::Vec2;
+use zengine_ui::uitk::{
+    Button, Element, EventType, Handle, Label, Owned, Painter, ProgressBar, Rect, SelectionType, StyleSheet, Toggle,
+    VisualElement,
+};
 use serde_json::json;
 
 use crate::app::EditorApp;
 use crate::form::{Form, Queue, row_index};
-use crate::platform;
+use crate::{icons, platform};
 
 use super::build_pipeline::BuildReport;
 
@@ -22,6 +26,11 @@ const ASSET_TOOLS_USS: &str = r#"
 .bs-scenes--drop { border-color: #3A79BB; background-color: #22314B; }
 .bs-missing { color: #FF7B76; }
 .bs-index { width: 30px; color: #8A8A8A; -unity-text-align: middle-right; padding-right: 6px; }
+.ed-window .bs-root .unity-base-field__label { width: 190px; min-width: 190px; max-width: 190px; }
+.bs-glyph { width: 20px; min-width: 20px; padding: 0; }
+.bs-hint { flex-grow: 1; flex-shrink: 1; }
+.bs-actions { justify-content: flex-end; margin-top: 6px; }
+.bs-actions > .unity-button { min-width: 96px; min-height: 22px; }
 .ed-check-row .unity-toggle { margin: 0 2px 0 4px; flex-grow: 0; }
 .bs-cat .unity-progress-bar { width: 220px; flex-grow: 0; margin: 1px 6px 1px 4px; }
 .pkg-status-0 { color: #7BD88F; }
@@ -82,6 +91,34 @@ fn check_row(q: &Queue<EditorApp>, toggled: fn(&mut EditorApp, usize, bool)) -> 
     l.add_class("ed-cell--grow");
     row.add(Label::new("")).add_class("ed-cell");
     row.upcast()
+}
+
+/// Draws a list button's glyph in its text colour: 0 up, 1 down, 2 remove.
+fn glyph_button(b: Handle<Button>, glyph: u8, tooltip: &str) {
+    b.add_class("bs-glyph");
+    b.set_tooltip(tooltip);
+    b.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
+        let c = b.style().color;
+        let (cx, cy) = ((r.w * 0.5).round(), (r.h * 0.5).round());
+        match glyph {
+            0 | 1 => {
+                let d = if glyph == 0 { -1.0 } else { 1.0 };
+                p.triangles(
+                    &[
+                        Vec2::new(cx - 4.0, cy - 2.0 * d),
+                        Vec2::new(cx + 4.0, cy - 2.0 * d),
+                        Vec2::new(cx, cy + 2.5 * d),
+                    ],
+                    &[0, 1, 2],
+                    c,
+                );
+            }
+            _ => {
+                icons::line(p, Vec2::new(cx - 3.5, cy - 3.5), Vec2::new(cx + 3.5, cy + 3.5), c, 1.4);
+                icons::line(p, Vec2::new(cx + 3.5, cy - 3.5), Vec2::new(cx - 3.5, cy + 3.5), c, 1.4);
+            }
+        }
+    });
 }
 
 fn build_scenes_key(a: &EditorApp) -> String {
@@ -145,7 +182,7 @@ impl EditorApp {
                 s.build_output = default_out(&s.product_name);
             }
         });
-        f.begin_scroll("");
+        f.begin_scroll("bs-root");
         f.header("Scenes In Build");
         let scenes = f.begin_scroll("bs-scenes");
         f.rebuilding(
@@ -176,8 +213,8 @@ impl EditorApp {
                         "-".to_string()
                     };
                     b.text(&idx, "bs-index");
-                    b.btn(
-                        "^",
+                    let glyph = b.btn(
+                        "",
                         move |a| {
                             let l = &mut a.engine.settings_mut().build_scenes;
                             if i > 0 && i < l.len() {
@@ -186,8 +223,9 @@ impl EditorApp {
                         },
                         "ed-mini",
                     );
-                    b.btn(
-                        "v",
+                    glyph_button(glyph, 0, "Move up");
+                    let glyph = b.btn(
+                        "",
                         move |a| {
                             let l = &mut a.engine.settings_mut().build_scenes;
                             if i + 1 < l.len() {
@@ -196,8 +234,9 @@ impl EditorApp {
                         },
                         "ed-mini",
                     );
-                    b.btn(
-                        "x",
+                    glyph_button(glyph, 1, "Move down");
+                    let glyph = b.btn(
+                        "",
                         move |a| {
                             let l = &mut a.engine.settings_mut().build_scenes;
                             if i < l.len() {
@@ -206,6 +245,7 @@ impl EditorApp {
                         },
                         "ed-mini",
                     );
+                    glyph_button(glyph, 2, "Remove from the build");
                     b.end();
                 }
             },
@@ -254,10 +294,10 @@ impl EditorApp {
             let open = a.scene().path.clone();
             !open.is_empty() && !a.engine.settings().build_scenes.iter().any(|b| b.path == open)
         });
-        f.note("Drag scenes here from the Project panel. Index 0 starts the game.");
+        f.note("Drag scenes here from the Project panel. Index 0 starts the game.").add_class("bs-hint");
         f.end();
 
-        f.header("Platform");
+        f.header("Player");
         f.choice(
             "Platform",
             |_| vec!["Windows x64".into(), "Linux x64".into()],
@@ -303,7 +343,7 @@ impl EditorApp {
             "",
         );
         f.end();
-        f.begin_row("");
+        f.begin_row("bs-actions");
         let do_build = |a: &mut EditorApp, run: bool| {
             let out = std::path::PathBuf::from(&a.engine.settings().build_output);
             let (ok, _) = a.build_player(&out);

@@ -24,7 +24,7 @@ use crate::panels::profiler_window::{GPU_GROUP, Row, SortBy, build_rows, frame_s
 const DIAGNOSTICS_USS: &str = r#"
 .prof-graph { height: 112px; margin: 5px 4px 4px 4px; background-color: #262626; border-width: 1px; border-color: #1E1E1E; border-radius: 3px; flex-shrink: 0; }
 .prof-graph:focus { border-color: #3A79BB; }
-.prof-graph__title { position: absolute; left: 6px; top: 2px; color: #A8A8A8; font-size: 11.5px; }
+.prof-graph__title { position: absolute; left: 6px; top: 2px; color: #A8A8A8; font-size: 90%; }
 .prof-summary { flex-direction: row; flex-wrap: wrap; align-items: center; padding: 3px 2px 0 2px; flex-shrink: 0; }
 .prof-chip { padding: 1px 7px; margin: 1px 2px; border-radius: 8px; background-color: #333333; color: #C4C4C4; flex-shrink: 0; }
 .prof-chip--main { background-color: #2F4F3A; color: #E6F2E8; -unity-font-style: bold; }
@@ -62,7 +62,7 @@ pub struct State {}
 /// FPS targets of the Profiler's budget menu.
 const TARGET_FPS: [i32; 4] = [30, 60, 120, 144];
 /// Space above the graph's plot for its title.
-const GRAPH_TOP: f32 = 16.0;
+const GRAPH_TOP: f32 = 20.0;
 /// The selected scope's line in the graph.
 const TRACK_COLOR: Color = Color { r: 0.55, g: 0.95, b: 0.6, a: 1.0 };
 /// Scope table columns after the name: header, sort key, width (0 = the growing name column).
@@ -256,9 +256,11 @@ impl EditorApp {
             let bw = plot.w / HISTORY as f32;
             let x_of = |ago: usize| plot.w - (ago + 1) as f32 * bw;
             let scale = ge.panel().map_or(1.0, |p| p.text_scale());
+            let st = ge.style(); // the editor font, a size smaller
             // A label, on a dark plate when `plate` (so it stays readable over bars and lines).
             let text = |p: &mut Painter, t: &str, x: f32, y: f32, right: bool, c: Color, plate: bool| {
-                let tl = layout_text(t, "", 10.5, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
+                let tl =
+                    layout_text(t, &st.font, st.font_size * 0.85, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
                 let x = if right { x - tl.width } else { x };
                 let x = x.max(4.0).min(r.w - tl.width - 4.0);
                 if plate {
@@ -282,7 +284,7 @@ impl EditorApp {
                     p.fill_rect(Rect::new(0.0, y, r.w, 1.0), Color::rgba(0.85, 0.85, 0.85, 0.28), None);
                     let fps = 1000.0 / ms;
                     let label = if k == 0 { format!("{ms:.1} ms · {fps:.0} FPS") } else { format!("{ms:.1} ms") };
-                    text(p, &label, r.w - 4.0, y - 13.0, true, Color::rgba(0.75, 0.75, 0.75, 0.9), false);
+                    text(p, &label, r.w - 4.0, y - st.font_size - 1.0, true, Color::rgba(0.75, 0.75, 0.75, 0.9), false);
                 }
             }
             // The selected scope's history.
