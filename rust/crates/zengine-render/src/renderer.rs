@@ -31,6 +31,9 @@ use crate::shaders::ShaderLibrary;
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
+mod draw_list;
+use draw_list::{DrawKind, DrawList};
+
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
 pub const LOCAL_SHADOW_SIZE: u32 = 1024;
@@ -248,6 +251,9 @@ fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
 /// Renderable object of the view being drawn: gathered once and shared by the shadow passes and the main pass.
 struct DrawRec {
     go: ObjectId,
+    kind: DrawKind,
+    /// The object's layer (culling masks).
+    layer: i32,
     /// The object's name while the frame is captured (frame debugger events), else empty.
     name: String,
     mesh: Arc<Mesh>,
@@ -368,7 +374,12 @@ pub struct Renderer {
     stash_depth: Vec<LineVertex>,
     stash_overlay: Vec<LineVertex>,
     stats: RendererStats,
-    frame_draws: Vec<DrawRec>,
+    /// The renderers of the scene being drawn, kept across frames, and of a few other scenes drawn lately.
+    draws: DrawList,
+    other_draws: Vec<DrawList>,
+    gathers: u64,
+    /// This view's draws: indices into `draws`, in object order.
+    frame_draws: Vec<usize>,
     backbuffer: RenderTarget,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     post: PostTargets,
@@ -476,6 +487,9 @@ impl Renderer {
             stash_depth: Vec::new(),
             stash_overlay: Vec::new(),
             stats: RendererStats::default(),
+            draws: DrawList::default(),
+            other_draws: Vec::new(),
+            gathers: 0,
             frame_draws: Vec::new(),
             backbuffer: RenderTarget::new(device, 1, 1),
             surface: None,
@@ -890,118 +904,6 @@ impl Renderer {
         hidden.is_some_and(|h| h.contains(&go)) || ((mask >> (layer & 31)) & 1) == 0 || self.lod.hidden.contains(&go)
     }
 
-    /// Gathers this view's renderers once; the shadow passes and the main pass then work from the list.
-    fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
-        self.frame_draws.clear();
-        for go in scene.objects().to_vec() {
-            if !scene.active_in_hierarchy(go) || self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
-                continue;
-            }
-            let mut block = None;
-            let mut keywords = Vec::new();
-            let (mesh, mat, tint, cast, receive) = if let Some(mid) = scene.find_component::<MeshRenderer>(go)
-                && scene.component(mid).is_some_and(|e| e.enabled)
-            {
-                let mr = scene.get_as::<MeshRenderer>(mid).expect("found");
-                if mr.property_block.as_object().is_some_and(|o| !o.is_empty()) {
-                    block = Some(mr.property_block.clone());
-                }
-                keywords = mr.keywords.clone();
-                (db.load_mesh(&mr.mesh), db.load_material(&mr.material), mr.tint, mr.cast_shadows, mr.receive_shadows)
-            } else if let Some(sid) = scene.find_component::<SkinnedMeshRenderer>(go)
-                && scene.component(sid).is_some_and(|e| e.enabled)
-            {
-                let sm = scene.get_as::<SkinnedMeshRenderer>(sid).expect("found");
-                let (mesh_ref, mat_ref, tint, cast, recv) =
-                    (sm.mesh.clone(), sm.material.clone(), sm.tint, sm.cast_shadows, sm.receive_shadows);
-                let bones = sm.bone_objects(scene);
-                let Some(mesh) = db.load_mesh(&mesh_ref) else { continue };
-                if mesh.bind_poses.is_empty() || bones.is_empty() {
-                    continue;
-                }
-                let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
-                if gpu.skin_vb.is_none() {
-                    continue; // mesh without skin data cannot be deformed
-                }
-                // Bone palette and bounds from the bone positions.
-                let joints = mesh.bind_poses.len().min(256);
-                let mut skin = vec![cb::mat(&Mat4::IDENTITY); joints];
-                let mut bounds = Aabb::default();
-                for (i, bone) in bones.iter().take(joints).enumerate() {
-                    if let Some(b) = bone {
-                        let w = scene.local_to_world(*b);
-                        skin[i] = cb::mat(&(mesh.bind_poses[i] * w));
-                        bounds.encapsulate_point(w.translation());
-                    }
-                }
-                if bounds.is_valid() && mesh.bounds.is_valid() {
-                    let pad = (mesh.bounds.extents().length() * 0.35).max(0.05);
-                    let p = Vec3::new(pad, pad, pad);
-                    let (lo, hi) = (bounds.min - p, bounds.max + p);
-                    bounds.encapsulate_point(lo);
-                    bounds.encapsulate_point(hi);
-                }
-                let mat = db.load_material(&mat_ref);
-                let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
-                self.frame_draws.push(DrawRec {
-                    go,
-                    name: if self.capture.capturing {
-                        scene.get(go).map_or_else(String::new, |g| g.name.clone())
-                    } else {
-                        String::new()
-                    },
-                    mesh,
-                    gpu,
-                    mat,
-                    bounds,
-                    tint,
-                    cast_shadows: cast,
-                    receive_shadows: recv,
-                    world: Mat4::IDENTITY,
-                    normal: Mat4::IDENTITY,
-                    block: None,
-                    keywords: Vec::new(),
-                    skin: Some(Arc::new(skin)),
-                });
-                continue;
-            } else if let Some(tid) = scene.find_component::<Terrain>(go)
-                && scene.component(tid).is_some_and(|e| e.enabled)
-            {
-                let terrain = scene.get_as_mut::<Terrain>(tid).expect("found");
-                let mat_ref = terrain.material.clone();
-                let mesh = db.terrain_mesh(tid, terrain);
-                (Some(mesh), db.load_material(&mat_ref), Color::WHITE, true, true)
-            } else {
-                continue;
-            };
-            let Some(mesh) = mesh else { continue };
-            let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
-            let world = scene.local_to_world(go);
-            let bounds = if mesh.bounds.is_valid() { mesh.bounds.transformed(&world) } else { Aabb::default() };
-            let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2); // alpha-blended objects cast no shadows
-            self.frame_draws.push(DrawRec {
-                go,
-                name: if self.capture.capturing {
-                    scene.get(go).map_or_else(String::new, |g| g.name.clone())
-                } else {
-                    String::new()
-                },
-                mesh,
-                gpu,
-                mat,
-                bounds,
-                tint,
-                cast_shadows: cast,
-                receive_shadows: receive,
-                world,
-                normal: scene.normal_matrix(go),
-                block,
-                keywords,
-                skin: None,
-            });
-        }
-    }
-
     /// Depth-only pass of the shadow casters into `target`; casters outside the sphere (when given) are skipped.
     /// `casters`: indices into the frame's draws to consider (None: all).
     fn render_shadow_depth(
@@ -1035,11 +937,11 @@ impl Renderer {
         };
         // One instanced draw per mesh (depth only: materials and draw order do not matter).
         let all: Vec<usize> = match casters {
-            Some(list) => list.iter().copied().filter(|&i| visible(&self.frame_draws[i])).collect(),
-            None => (0..self.frame_draws.len()).filter(|&i| visible(&self.frame_draws[i])).collect(),
+            Some(list) => list.iter().copied().filter(|&i| visible(&self.draws[i])).collect(),
+            None => self.frame_draws.iter().copied().filter(|&i| visible(&self.draws[i])).collect(),
         };
         let (skinned, mut batch): (Vec<usize>, Vec<usize>) =
-            all.into_iter().partition(|&i| self.frame_draws[i].skin.is_some());
+            all.into_iter().partition(|&i| self.draws[i].skin.is_some());
         // The frame debugger records every caster on its own (no instanced runs), skipping those past its limit.
         let capturing = self.capture.capturing;
         let shadow_event = |r: &DrawRec| {
@@ -1059,18 +961,18 @@ impl Renderer {
         if capturing {
             let mut keep = Vec::new();
             for i in batch {
-                let ev = shadow_event(&self.frame_draws[i]);
+                let ev = shadow_event(&self.draws[i]);
                 if self.capture.record(|| ev) {
                     keep.push(i);
                 }
             }
             batch = keep;
         }
-        batch.sort_by_key(|&i| self.frame_draws[i].gpu.id);
+        batch.sort_by_key(|&i| self.draws[i].gpu.id);
         let mut draws = Vec::new();
         if !batch.is_empty() {
             let inst: Vec<InstanceData> =
-                batch.iter().map(|&i| InstanceData::new(&self.frame_draws[i].world, None)).collect();
+                batch.iter().map(|&i| InstanceData::new(&self.draws[i].world, None)).collect();
             let (ivb, ioff) = self.push_stream(bytemuck::cast_slice(&inst));
             let program = self.programs.shadow_inst.clone();
             let mut key = PipelineKey::new(&program, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
@@ -1080,11 +982,11 @@ impl Renderer {
             let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             let mut i = 0;
             while i < batch.len() {
-                let g = self.frame_draws[batch[i]].gpu.clone();
+                let g = self.draws[batch[i]].gpu.clone();
                 let n = if capturing {
                     1
                 } else {
-                    batch[i..].iter().take_while(|&&j| self.frame_draws[j].gpu.id == g.id).count()
+                    batch[i..].iter().take_while(|&&j| self.draws[j].gpu.id == g.id).count()
                 };
                 draws.push(Prepared {
                     pipeline: pipeline.clone(),
@@ -1102,11 +1004,11 @@ impl Renderer {
         }
         // Skinned casters: one draw each with their bone palette (vertices are already in world space).
         for i in skinned {
-            let ev = shadow_event(&self.frame_draws[i]);
+            let ev = shadow_event(&self.draws[i]);
             if !self.capture.record(|| ev) {
                 continue;
             }
-            let (gpu, skin) = (self.frame_draws[i].gpu.clone(), self.frame_draws[i].skin.clone().expect("skinned"));
+            let (gpu, skin) = (self.draws[i].gpu.clone(), self.draws[i].skin.clone().expect("skinned"));
             let mut o = ObjectCb::zeroed();
             o.world = cb::mat(&Mat4::IDENTITY);
             let obj_ref = self.push_cb(&o);
@@ -1309,7 +1211,8 @@ impl Renderer {
 
         // ---- shadows
         let mut scene_bounds = Aabb::default();
-        for r in &self.frame_draws {
+        for &i in &self.frame_draws {
+            let r = &self.draws[i];
             if r.bounds.is_valid() {
                 scene_bounds.encapsulate(&r.bounds);
             }
@@ -1375,9 +1278,12 @@ impl Renderer {
                         let proj = Mat4::perspective_fov_lh(2.0 * MARGIN.atan(), 1.0, 0.05, l.range);
                         l.texel_per_dist = 2.0 * MARGIN / LOCAL_SHADOW_SIZE as f32;
                         // Casters within the light's range, gathered once for the six faces.
-                        let casters: Vec<usize> = (0..self.frame_draws.len())
+                        let casters: Vec<usize> = self
+                            .frame_draws
+                            .iter()
+                            .copied()
                             .filter(|&i| {
-                                let r = &self.frame_draws[i];
+                                let r = &self.draws[i];
                                 r.cast_shadows
                                     && (!r.bounds.is_valid()
                                         || (clamp_point(l.pos, &r.bounds) - l.pos).length() <= l.range)
@@ -1540,7 +1446,8 @@ impl Renderer {
         }
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
-        for (i, r) in self.frame_draws.iter().enumerate() {
+        for &i in &self.frame_draws {
+            let r = &self.draws[i];
             if r.bounds.is_valid() && !frustum.intersects_aabb(&r.bounds) {
                 self.stats.culled += 1;
                 continue;
@@ -1562,7 +1469,7 @@ impl Renderer {
             sp(a)
                 .cmp(&sp(b))
                 .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
-                .then(self.frame_draws[a.rec].gpu.id.cmp(&self.frame_draws[b.rec].gpu.id))
+                .then(self.draws[a.rec].gpu.id.cmp(&self.draws[b.rec].gpu.id))
                 .then(a.dist.total_cmp(&b.dist))
         });
 
@@ -1640,7 +1547,7 @@ impl Renderer {
             let it = &items[at];
             if this.capture.capturing {
                 // Frame debugger only: the event strings are not built for normal frames.
-                let r = &this.frame_draws[it.rec];
+                let r = &this.draws[it.rec];
                 let mat = &it.mat;
                 let pass = if overlay {
                     "Wireframe overlay"
@@ -1683,7 +1590,7 @@ impl Renderer {
             }
             if let Some(shader) = &it.shader
                 && n == 1
-                && this.frame_draws[it.rec].skin.is_none()
+                && this.draws[it.rec].skin.is_none()
                 && !overdraw
                 && !overlay
                 && draw_mode != DrawMode::Wireframe
@@ -1691,7 +1598,7 @@ impl Renderer {
             {
                 return;
             }
-            let r = &this.frame_draws[it.rec];
+            let r = &this.draws[it.rec];
             let (gpu, tint, receive, world, normal, tris, go) =
                 (r.gpu.clone(), r.tint, r.receive_shadows, r.world, r.normal, (r.mesh.indices.len() / 3) as i32, r.go);
             let instanced = n >= 2;
@@ -1759,7 +1666,7 @@ impl Renderer {
             if instanced {
                 let inst: Vec<InstanceData> = (at..at + n)
                     .map(|k| {
-                        let d = &this.frame_draws[items[k].rec];
+                        let d = &this.draws[items[k].rec];
                         InstanceData::new(&d.world, Some(&d.normal))
                     })
                     .collect();
@@ -1791,7 +1698,7 @@ impl Renderer {
         } else {
             // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow receiving.
             let same = |this: &Self, a: &Item, b: &Item| {
-                let (ra, rb) = (&this.frame_draws[a.rec], &this.frame_draws[b.rec]);
+                let (ra, rb) = (&this.draws[a.rec], &this.draws[b.rec]);
                 !this.capture.capturing
                     && a.shader.is_none()
                     && b.shader.is_none()
@@ -2312,10 +2219,10 @@ impl Renderer {
         shared: &dyn Fn(Binds) -> Binds,
         out: &mut Vec<Prepared>,
     ) -> bool {
-        let (keywords, block) = (self.frame_draws[rec].keywords.clone(), self.frame_draws[rec].block.clone());
+        let (keywords, block) = (self.draws[rec].keywords.clone(), self.draws[rec].block.clone());
         let active = custom::active_keywords(s, mat, &keywords);
         let Some(cp) = self.custom_program(db, &mat.shader, s, &active) else { return false };
-        let r = &self.frame_draws[rec];
+        let r = &self.draws[rec];
         let (gpu, world, normal, tint, receive, tris) =
             (r.gpu.clone(), r.world, r.normal, r.tint, r.receive_shadows, (r.mesh.indices.len() / 3) as i32);
         let mut o = ObjectCb::zeroed();

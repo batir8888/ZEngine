@@ -1,6 +1,7 @@
 use std::any::TypeId;
 use std::cell::{Cell, Ref, RefCell};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zengine_core::{FastMap, FastSet, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Mat4, Quat, Vec3};
@@ -146,6 +147,20 @@ struct Views {
     families: FastMap<&'static str, (u64, Vec<ObjectId>)>,
 }
 
+/// Ids changed since a stamp, for caches derived from the scene (see [`Scene::track_changes`]).
+#[derive(Default)]
+struct ChangeLog {
+    /// (stamp, id) in stamp order; consecutive changes of one id share an entry.
+    ids: Vec<(u64, ObjectId)>,
+    /// Changes up to this stamp are no longer listed.
+    lost: u64,
+}
+
+/// Entries a change log keeps; a reader that falls further behind gets `None` and rebuilds.
+const CHANGE_LOG_CAP: usize = 1 << 16;
+
+static NEXT_SCENE_UID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Scene {
     pub name: String,
     /// Project-relative path, empty if unsaved.
@@ -162,6 +177,9 @@ pub struct Scene {
     views: RefCell<Views>,
     structure_version: u64,
     active_version: u64,
+    change_logs: FastMap<TypeId, ChangeLog>,
+    change_stamp: u64,
+    uid: u64,
     next_id: ObjectId,
     next_seq: u64,
     listener: Option<Box<dyn SceneListener>>,
@@ -211,6 +229,9 @@ impl Scene {
             views: RefCell::new(Views::default()),
             structure_version: 0,
             active_version: 0,
+            change_logs: FastMap::default(),
+            change_stamp: 0,
+            uid: NEXT_SCENE_UID.fetch_add(1, Ordering::Relaxed),
             next_id: 1,
             next_seq: 1,
             listener: None,
@@ -242,6 +263,54 @@ impl Scene {
         self.structure_version += 1;
         self.active_version += 1;
     }
+    /// Unique among the scenes of this process (keys caches derived from a scene).
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    /// Starts logging changes for [`Scene::changes_since`]: mutable access to components of type `T`, or with
+    /// `T` = [`GameObject`] mutable access to objects, or with `T` = [`Transform`] objects whose world transform
+    /// changed (the object ids, children included).
+    pub fn track_changes<T: 'static>(&mut self) {
+        let lost = self.change_stamp;
+        self.change_logs.entry(TypeId::of::<T>()).or_insert_with(|| ChangeLog { ids: Vec::new(), lost });
+    }
+    /// Stamp of the latest logged change.
+    pub fn change_stamp(&self) -> u64 {
+        self.change_stamp
+    }
+    /// Ids changed after stamp `since` (see [`Scene::track_changes`]), oldest first. `None` when the log does not
+    /// reach back that far or `T` is not tracked: the caller rebuilds instead. Component data written through
+    /// `&mut` references obtained earlier is not seen.
+    pub fn changes_since<T: 'static>(&self, since: u64) -> Option<&[(u64, ObjectId)]> {
+        let log = self.change_logs.get(&TypeId::of::<T>())?;
+        if since < log.lost {
+            return None;
+        }
+        Some(&log.ids[log.ids.partition_point(|&(s, _)| s <= since)..])
+    }
+
+    fn note_change(&mut self, ty: TypeId, id: ObjectId) {
+        if self.change_logs.is_empty() {
+            return;
+        }
+        let Some(log) = self.change_logs.get_mut(&ty) else { return };
+        self.change_stamp += 1;
+        let stamp = self.change_stamp;
+        if let Some(last) = log.ids.last_mut()
+            && last.1 == id
+        {
+            last.0 = stamp;
+            return;
+        }
+        if log.ids.len() >= CHANGE_LOG_CAP {
+            let half = CHANGE_LOG_CAP / 2;
+            log.lost = log.ids[half - 1].0;
+            log.ids.drain(..half);
+        }
+        log.ids.push((stamp, id));
+    }
+
     pub fn set_listener(&mut self, l: Option<Box<dyn SceneListener>>) -> Option<Box<dyn SceneListener>> {
         std::mem::replace(&mut self.listener, l)
     }
@@ -294,6 +363,7 @@ impl Scene {
         self.objects.get(&id)
     }
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
+        self.note_change(TypeId::of::<GameObject>(), id);
         self.objects.get_mut(&id)
     }
     pub fn is_alive(&self, id: ObjectId) -> bool {
@@ -497,6 +567,11 @@ impl Scene {
         self.components.get(&id)
     }
     pub fn component_mut(&mut self, id: ObjectId) -> Option<&mut ComponentEntry> {
+        if !self.change_logs.is_empty()
+            && let Some(e) = self.components.get(&id)
+        {
+            self.note_change(e.data.as_ref().type_id_dyn(), id);
+        }
         self.components.get_mut(&id)
     }
     /// The owner of a component or Transform id.
@@ -507,6 +582,7 @@ impl Scene {
         self.components.get(&id)?.data.downcast_ref()
     }
     pub fn get_as_mut<T: Component>(&mut self, id: ObjectId) -> Option<&mut T> {
+        self.note_change(TypeId::of::<T>(), id);
         self.components.get_mut(&id)?.data.downcast_mut()
     }
     /// The first component of type `T` on `go`.
@@ -644,13 +720,11 @@ impl Scene {
         let Some(g) = self.objects.get_mut(&go) else { return };
         let t = &mut g.transform;
         t.version = t.version.wrapping_add(1);
-        if t.dirty.get() {
-            // A dirty transform's descendants are dirty already (cleaned only after their parent).
-            return;
-        }
-        t.dirty.set(true);
-        let kids = t.children.clone();
-        for k in kids {
+        // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged
+        // since they were last read.
+        let kids = if t.dirty.replace(true) { None } else { Some(t.children.clone()) };
+        self.note_change(TypeId::of::<Transform>(), go);
+        for k in kids.into_iter().flatten() {
             self.mark_dirty(k);
         }
     }

@@ -306,3 +306,57 @@ fn listener_sees_lifetime_events_children_first() {
         ["add TLight", "remove Transform", "remove TLight", "destroy B", "remove Transform", "destroy A"]
     );
 }
+
+#[test]
+fn change_logs() {
+    register();
+    let mut s = Scene::new();
+    let a = s.create("A", None);
+    let b = s.create("B", Some(a));
+    let la = s.add(a, TLight::default()).unwrap();
+    let lb = s.add(b, TLight::default()).unwrap();
+    let ma = s.add(a, TMesh::default()).unwrap();
+    assert!(s.changes_since::<TLight>(0).is_none(), "untracked");
+    s.track_changes::<TLight>();
+    s.track_changes::<zengine_scene::GameObject>();
+    s.track_changes::<zengine_scene::Transform>();
+    let start = s.change_stamp();
+    assert_eq!(s.changes_since::<TLight>(start).unwrap(), &[]);
+    let ids = |s: &Scene, since| -> Vec<ObjectId> {
+        s.changes_since::<TLight>(since).unwrap().iter().map(|&(_, id)| id).collect()
+    };
+
+    // Typed and generic mutable access; repeated access of one component is one entry
+    s.get_as_mut::<TLight>(la).unwrap().intensity = 2.0;
+    s.get_as_mut::<TLight>(la).unwrap().intensity = 3.0;
+    s.get_as_mut::<TMesh>(ma).unwrap().mesh = "x".into(); // not tracked
+    assert_eq!(ids(&s, start), vec![la]);
+    let mid = s.change_stamp();
+    s.component_mut(la).unwrap().enabled = false;
+    assert_eq!(ids(&s, mid), vec![la]);
+    assert!(ids(&s, s.change_stamp()).is_empty());
+
+    // Objects, and transforms with their subtree (also when moved twice)
+    let t0 = s.change_stamp();
+    s.get_mut(b).unwrap().layer = 2;
+    let objs: Vec<ObjectId> =
+        s.changes_since::<zengine_scene::GameObject>(t0).unwrap().iter().map(|&(_, id)| id).collect();
+    assert_eq!(objs, vec![b]);
+    s.local_to_world(b); // read: clean, so the move logs it (an unread dirty transform was logged already)
+    s.transform_mut(a).local_position = Vec3::new(1.0, 0.0, 0.0);
+    s.transform_mut(a).local_position = Vec3::new(2.0, 0.0, 0.0);
+    let moved: Vec<ObjectId> =
+        s.changes_since::<zengine_scene::Transform>(t0).unwrap().iter().map(|&(_, id)| id).collect();
+    assert!(moved.contains(&a) && moved.contains(&b), "{moved:?}");
+
+    // A reader that fell too far behind is told to rebuild
+    for _ in 0..70_000 {
+        s.get_as_mut::<TLight>(la);
+        s.component_mut(lb);
+    }
+    assert!(s.changes_since::<TLight>(start).is_none());
+    assert!(s.changes_since::<TLight>(s.change_stamp()).is_some());
+
+    // Scenes have distinct ids
+    assert_ne!(Scene::new().uid(), s.uid());
+}
