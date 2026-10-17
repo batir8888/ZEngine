@@ -379,9 +379,9 @@ pub struct Renderer {
     draws: DrawList,
     other_draws: Vec<DrawList>,
     gathers: u64,
-    /// This view's draws: indices into `draws`, in object order.
+    /// This view's draws: slots of `draws`, in object order.
     frame_draws: Vec<usize>,
-    /// Scratch: per record of `draws`, the result of the last frustum cull.
+    /// Scratch: per slot of `draws`, the result of the last frustum cull.
     cull_visible: Vec<bool>,
     backbuffer: RenderTarget,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
@@ -986,7 +986,11 @@ impl Renderer {
             }
             batch = keep;
         }
-        batch.sort_by_key(|&i| self.draws[i].gpu.id);
+        // Sorted by mesh with the key next to the slot (no record lookups per comparison); stable: list order
+        // within a mesh.
+        let mut keyed: Vec<(u64, usize)> = batch.iter().map(|&i| (self.draws[i].gpu.id, i)).collect();
+        keyed.sort_by_key(|&(id, _)| id);
+        let batch: Vec<usize> = keyed.iter().map(|&(_, i)| i).collect();
         let mut draws = Vec::new();
         if !batch.is_empty() {
             let inst: Vec<InstanceData> =
@@ -1001,11 +1005,7 @@ impl Renderer {
             let mut i = 0;
             while i < batch.len() {
                 let g = self.draws[batch[i]].gpu.clone();
-                let n = if capturing {
-                    1
-                } else {
-                    batch[i..].iter().take_while(|&&j| self.draws[j].gpu.id == g.id).count()
-                };
+                let n = if capturing { 1 } else { keyed[i..].iter().take_while(|&&(id, _)| id == g.id).count() };
                 draws.push(Prepared {
                     pipeline: pipeline.clone(),
                     bind_group: bg.clone(),
@@ -1457,6 +1457,8 @@ impl Renderer {
         // ---- meshes: opaque + cutout first, then transparent objects back to front
         struct Item {
             rec: usize,
+            /// GPU mesh id (sort key).
+            mesh: u64,
             mat: Arc<Material>,
             dist: f32,
             /// Custom shader (None: built-in Standard/Unlit).
@@ -1474,7 +1476,7 @@ impl Renderer {
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
             let dist = (r.world.translation() - vp.camera_pos).length();
             let shader = Material::is_custom_shader(&mat.shader).then(|| self.shaders.load(db, &mat.shader)).flatten();
-            let item = Item { rec: i, mat, dist, shader };
+            let item = Item { rec: i, mesh: r.gpu.id, mat, dist, shader };
             if item.mat.blend_mode == 2 || item.shader.as_ref().is_some_and(|s| s.transparent()) {
                 transparent.push(item)
             } else {
@@ -1488,7 +1490,7 @@ impl Renderer {
             sp(a)
                 .cmp(&sp(b))
                 .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
-                .then(self.draws[a.rec].gpu.id.cmp(&self.draws[b.rec].gpu.id))
+                .then(a.mesh.cmp(&b.mesh))
                 .then(a.dist.total_cmp(&b.dist))
         });
 
