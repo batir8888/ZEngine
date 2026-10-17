@@ -80,6 +80,17 @@ powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\
 компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). При запуске из
 `rust\target` без `dist` путь к управляемому слою задаёт переменная `ZENGINE_MANAGED_DIR`.
 
+Профили cargo (`rust\Cargo.toml`, линкер — `rust\.cargo\config.toml`):
+
+| Профиль | Для чего | Настройки |
+|---|---|---|
+| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3` без полной отладочной информации |
+| `release` (`--release`) | бенчмарки, тесты в release | обычный release, быстро пересобирается |
+| `dist` (`--profile dist`) | `scripts\dist.ps1 -Config Release` | fat LTO, `codegen-units = 1`: на 5–25% быстрее release, сборка — минуты |
+
+На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
+временно добавьте `[profile.dev.package.<крейт>] opt-level = 0`.
+
 Тесты (бывшие smoke-тесты C++ — интеграционные тесты крейтов; тестам скриптинга нужен .NET SDK, они сами
 собирают `managed\`):
 
