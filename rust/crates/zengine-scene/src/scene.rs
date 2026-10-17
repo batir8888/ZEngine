@@ -1,9 +1,8 @@
 use std::any::TypeId;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 
-use zengine_core::{NULL_ID, ObjectId, log_warn};
+use zengine_core::{FastMap, FastSet, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 
 use crate::{Component, ComponentRegistry, Transform};
@@ -141,10 +140,10 @@ pub trait SceneListener {
 struct Views {
     /// Components grouped by exact type, each list in object order (owner creation order, then position in
     /// the owner). Updated incrementally; `dirty` asks for a rebuild.
-    buckets: HashMap<TypeId, Vec<ObjectId>>,
+    buckets: FastMap<TypeId, Vec<ObjectId>>,
     dirty: bool,
     /// Family name -> (structure version, merged list).
-    families: HashMap<&'static str, (u64, Vec<ObjectId>)>,
+    families: FastMap<&'static str, (u64, Vec<ObjectId>)>,
 }
 
 pub struct Scene {
@@ -153,10 +152,10 @@ pub struct Scene {
     pub path: String,
     pub settings: SceneSettings,
 
-    objects: HashMap<ObjectId, GameObject>,
-    components: HashMap<ObjectId, ComponentEntry>,
+    objects: FastMap<ObjectId, GameObject>,
+    components: FastMap<ObjectId, ComponentEntry>,
     /// Transform component id -> owner.
-    transforms: HashMap<ObjectId, ObjectId>,
+    transforms: FastMap<ObjectId, ObjectId>,
     order: Vec<ObjectId>,
     roots: Vec<ObjectId>,
     pending_destroy: Vec<ObjectId>,
@@ -203,9 +202,9 @@ impl Scene {
             name: "Untitled".into(),
             path: String::new(),
             settings: SceneSettings::default(),
-            objects: HashMap::new(),
-            components: HashMap::new(),
-            transforms: HashMap::new(),
+            objects: FastMap::default(),
+            components: FastMap::default(),
+            transforms: FastMap::default(),
             order: Vec::new(),
             roots: Vec::new(),
             pending_destroy: Vec::new(),
@@ -398,7 +397,7 @@ impl Scene {
         if removed.is_empty() {
             return;
         }
-        let gone: std::collections::HashSet<ObjectId> = removed.iter().copied().collect();
+        let gone: FastSet<ObjectId> = removed.iter().copied().collect();
         self.order.retain(|id| !gone.contains(id));
         self.pending_destroy.retain(|id| !gone.contains(id));
         let rebuild = removed.len() > 16;
@@ -580,6 +579,20 @@ impl Scene {
     pub fn view<T: Component>(&self) -> Ref<'_, [ObjectId]> {
         self.ensure_buckets();
         Ref::map(self.views.borrow(), |v| v.buckets.get(&TypeId::of::<T>()).map_or(&[][..], |l| l.as_slice()))
+    }
+
+    /// `(object, component)` for every object with a `T`, its first one (what [`Scene::find_component`] returns), in
+    /// object order. Costs the number of `T` components, not a walk over every object.
+    pub fn first_of_each<T: Component>(&self) -> Vec<(ObjectId, ObjectId)> {
+        let mut out: Vec<(ObjectId, ObjectId)> = Vec::new();
+        for &c in self.view::<T>().iter() {
+            let owner = self.components[&c].owner;
+            // A view lists an object's components together, in their order on the object.
+            if out.last().is_none_or(|&(o, _)| o != owner) {
+                out.push((owner, c));
+            }
+        }
+        out
     }
 
     /// Every component of type `T` with its id, in object order.

@@ -12,6 +12,11 @@ pub use log::{LogEntry, LogLevel};
 
 /// Ordered JSON document (insertion order is kept, like `nlohmann::ordered_json`).
 pub type Json = serde_json::Value;
+/// Hash map and set for engine-internal keys (ids, pointers, asset refs): FxHash, several times cheaper than the
+/// default DoS-resistant SipHash on small keys. Not for keys an attacker controls.
+pub type FastMap<K, V> = rustc_hash::FxHashMap<K, V>;
+pub type FastSet<K> = rustc_hash::FxHashSet<K>;
+
 pub type ObjectId = u32;
 pub const NULL_ID: ObjectId = 0;
 

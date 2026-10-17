@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use zengine_core::{Guid, Json, ObjectId, base64, files, log_error, log_warn};
+use zengine_core::{FastMap, Guid, Json, ObjectId, base64, files, log_error, log_warn};
 use zengine_platform::JobSystem;
 use serde_json::Map;
 
@@ -70,10 +70,10 @@ pub struct AssetDatabase {
     hooks: ImportHooks,
     provider: Option<Box<dyn SubAssetProvider>>,
 
-    mesh_cache: HashMap<String, Option<Arc<Mesh>>>,
+    mesh_cache: FastMap<String, Option<Arc<Mesh>>>,
     texture_cache: HashMap<String, Option<Arc<Texture>>>,
-    material_cache: HashMap<String, Option<Arc<Material>>>,
-    transient_materials: HashMap<String, Arc<Material>>,
+    material_cache: FastMap<String, Option<Arc<Material>>>,
+    transient_materials: FastMap<String, Arc<Material>>,
     pub(crate) prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) resolved_prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) prefab: PrefabState,
@@ -169,10 +169,10 @@ impl AssetDatabase {
             custom_importers: BTreeMap::new(),
             hooks: ImportHooks::default(),
             provider: None,
-            mesh_cache: HashMap::new(),
+            mesh_cache: FastMap::default(),
             texture_cache: HashMap::new(),
-            material_cache: HashMap::new(),
-            transient_materials: HashMap::new(),
+            material_cache: FastMap::default(),
+            transient_materials: FastMap::default(),
             prefab_cache: HashMap::new(),
             resolved_prefab_cache: HashMap::new(),
             prefab: PrefabState::default(),

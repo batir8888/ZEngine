@@ -230,12 +230,11 @@ pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos
         any = true;
     }
     let mut volumes: Vec<(ObjectId, &Volume)> = Vec::new();
-    for &go in scene.objects() {
+    for (go, id) in scene.first_of_each::<Volume>() {
         if !scene.active_in_hierarchy(go) {
             continue;
         }
-        if let Some(id) = scene.find_component::<Volume>(go)
-            && let Some(e) = scene.component(id)
+        if let Some(e) = scene.component(id)
             && let Some(v) = e.data.downcast_ref::<Volume>()
             && e.enabled
             && v.weight > 0.0

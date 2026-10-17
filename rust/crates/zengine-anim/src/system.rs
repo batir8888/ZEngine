@@ -1,11 +1,10 @@
 //! The animation runtime (port of AnimationSystem): animator state machines with cross-fades, blend trees, layers
 //! (override / additive, masks), animation events, and pose evaluation shared with playables and the editor.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
-use zengine_core::ObjectId;
+use zengine_core::{FastMap, FastSet, ObjectId};
 use zengine_math::{Quat, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::Animator;
@@ -97,7 +96,7 @@ impl Value {
 #[derive(Default)]
 struct ValueMap {
     entries: Vec<(u64, Value)>,
-    index: HashMap<u64, usize>,
+    index: FastMap<u64, usize>,
 }
 
 impl ValueMap {
@@ -129,8 +128,8 @@ struct ClipBinds {
 #[derive(Default)]
 struct Evaluator {
     channels: Vec<Channel>,
-    channel_ids: HashMap<(String, String), usize>,
-    binds: HashMap<(ObjectId, usize), ClipBinds>,
+    channel_ids: FastMap<(String, String), usize>,
+    binds: FastMap<(ObjectId, usize), ClipBinds>,
 }
 
 fn last_segment(path: &str) -> &str {
@@ -410,11 +409,11 @@ struct Runtime {
     clip_ref: String,
     controller: Option<Arc<AnimatorController>>,
     /// Parameter values (bool/int/trigger as float).
-    values: HashMap<String, f32>,
+    values: FastMap<String, f32>,
     layers: Vec<LayerRt>,
     /// Rest values of properties that upper layers animate but the base layer does not (captured once, so
     /// additive layers do not accumulate frame after frame).
-    rest: HashMap<u64, f32>,
+    rest: FastMap<u64, f32>,
 }
 
 fn layer_def(c: &AnimatorController, def: usize) -> (&[AnimState], &[AnimTransition]) {
@@ -508,9 +507,9 @@ fn init_layer(db: &mut AssetDatabase, states: &[AnimState], default_state: &str,
 /// Plays the scene's Animators.
 #[derive(Default)]
 pub struct AnimationSystem {
-    runtimes: HashMap<ObjectId, Runtime>,
+    runtimes: FastMap<ObjectId, Runtime>,
     /// GameObjects whose Animator is driven by a playable graph.
-    suspended: HashSet<ObjectId>,
+    suspended: FastSet<ObjectId>,
     fired: Vec<FiredEvent>,
     eval: Evaluator,
 }
@@ -566,7 +565,7 @@ impl AnimationSystem {
     }
 
     fn ensure_in<'a>(
-        runtimes: &'a mut HashMap<ObjectId, Runtime>,
+        runtimes: &'a mut FastMap<ObjectId, Runtime>,
         db: &mut AssetDatabase,
         scene: &Scene,
         id: ObjectId,
@@ -767,7 +766,7 @@ impl AnimationSystem {
     /// Advances every enabled Animator and poses its hierarchy.
     pub fn update(&mut self, db: &mut AssetDatabase, scene: &mut Scene, dt: f32) {
         let ids: Vec<ObjectId> = scene.view::<Animator>().to_vec();
-        let mut seen = HashSet::with_capacity(ids.len());
+        let mut seen = FastSet::with_capacity_and_hasher(ids.len(), Default::default());
         for id in ids {
             seen.insert(id);
             let Some(go) = scene.component_owner(id) else { continue };

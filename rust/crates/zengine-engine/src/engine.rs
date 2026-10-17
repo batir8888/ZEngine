@@ -1351,8 +1351,7 @@ impl Drop for Engine {
 /// game object.
 pub fn find_main_camera(scene: &Scene) -> Option<ObjectId> {
     let mut best: Option<(ObjectId, bool, i32)> = None;
-    for &go in scene.objects() {
-        let Some(cid) = scene.find_component::<Camera>(go) else { continue };
+    for (go, cid) in scene.first_of_each::<Camera>() {
         let Some(e) = scene.component(cid) else { continue };
         let Some(cam) = e.data.downcast_ref::<Camera>() else { continue };
         if !e.enabled || !scene.active_in_hierarchy(go) {
