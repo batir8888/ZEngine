@@ -78,10 +78,12 @@ impl Mat4 {
         Mat4 { m: t.map(F4::store) }
     }
 
+    #[inline]
     pub fn translation(&self) -> Vec3 {
         Vec3::new(self.m[3][0], self.m[3][1], self.m[3][2])
     }
 
+    #[inline]
     pub fn from_translation(t: Vec3) -> Mat4 {
         let mut r = Mat4::IDENTITY;
         r.m[3][0] = t.x;
@@ -90,6 +92,7 @@ impl Mat4 {
         r
     }
 
+    #[inline]
     pub fn from_scale(s: Vec3) -> Mat4 {
         let mut r = Mat4::IDENTITY;
         r.m[0][0] = s.x;
@@ -98,6 +101,7 @@ impl Mat4 {
         r
     }
 
+    #[inline]
     pub fn from_rotation(qin: Quat) -> Mat4 {
         let q = qin.normalized();
         let (xx, yy, zz) = (q.x * q.x, q.y * q.y, q.z * q.z);
@@ -118,6 +122,7 @@ impl Mat4 {
         r
     }
 
+    #[inline]
     pub fn trs(t: Vec3, q: Quat, s: Vec3) -> Mat4 {
         let mut r = Mat4::from_rotation(q);
         for j in 0..3 {
@@ -171,6 +176,7 @@ impl Mat4 {
     }
 
     /// Decompose a TRS matrix (no shear) into translation, rotation and scale.
+    #[inline]
     pub fn decompose(&self) -> (Vec3, Quat, Vec3) {
         let m = &self.m;
         let t = Vec3::new(m[3][0], m[3][1], m[3][2]);
