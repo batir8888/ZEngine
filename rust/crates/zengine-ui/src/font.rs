@@ -109,13 +109,21 @@ const SYSTEM_FONTS: &[&str] = &[
     "C:\\Windows\\Fonts\\segoeui.ttf",
     "C:\\Windows\\Fonts\\arial.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
 ];
 
 /// Candidate code points: Latin, Latin-1, Latin Extended-A, Cyrillic, a few symbols.
 const CANDIDATES: &[(u32, u32)] =
     &[(0x20, 0x7E), (0xA0, 0xFF), (0x100, 0x17F), (0x400, 0x4FF), (0x2010, 0x2027), (0x20AC, 0x20AC), (0x2190, 0x2193)];
+
+/// The UI font in the source tree (`assets/fonts`), for development builds and tests.
+fn repository_font() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf")
+}
 
 fn try_file(p: &Path) -> Option<FontArc> {
     if p.as_os_str().is_empty() {
@@ -175,6 +183,11 @@ impl FontLibrary {
         }
         if fd.is_none() && key == DEFAULT_KEY {
             fd = SYSTEM_FONTS.iter().find_map(|f| try_file(Path::new(f)));
+            // Development builds and tests: the UI font shipped in the repository (assets/fonts), for systems
+            // without any of the fonts above (a Linux install without DejaVu or Liberation).
+            if fd.is_none() {
+                fd = try_file(&repository_font());
+            }
         }
         self.fonts.insert(key.to_owned(), fd.clone());
         fd
@@ -374,4 +387,14 @@ pub struct TextMetrics {
     pub width: f32,
     pub height: f32,
     pub lines: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_font_is_a_fallback_everywhere() {
+        assert!(try_file(&repository_font()).is_some(), "{}", repository_font().display());
+    }
 }
