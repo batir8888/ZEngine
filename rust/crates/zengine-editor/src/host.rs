@@ -464,9 +464,9 @@ impl UiHost {
             let _s = zengine_platform::profiler::Scope::new("UITK.Update");
             p.update(io.delta_time);
         }
-        // Repaint when something marked the panel dirty, when it draws live content, or while the pointer is on it;
-        // otherwise last frame's vertices are reused.
-        if p.needs_repaint() || p.has_live_content() || hovered || active || !self.batches_valid {
+        // Repaint when something marked the panel dirty (input that changes the picture does) or when it draws live
+        // content; otherwise last frame's vertices are reused.
+        if p.needs_repaint() || p.has_live_content() || !self.batches_valid {
             let _s = zengine_platform::profiler::Scope::new("UITK.Paint");
             self.list.clear();
             p.paint_root(&mut self.list);

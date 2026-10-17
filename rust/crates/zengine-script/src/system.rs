@@ -16,13 +16,13 @@
 //! destroyed object still exists, call [`ScriptSystem::destroy_object_scripts`] before `Scene::flush_destroyed`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::{CString, c_char};
 use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::json;
-use zengine_core::{Json, ObjectId, log_info, log_warn};
+use zengine_core::{FastMap, FastSet, Json, ObjectId, log_info, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::components::ScriptComponent;
 use zengine_scene::{Scene, SceneListener};
@@ -187,20 +187,20 @@ impl SceneListener for Listener {
 struct State {
     playing: bool,
     types: Rc<[String]>,
-    descriptors: HashMap<String, Rc<[ScriptFieldInfo]>>,
-    warned_missing: HashSet<String>,
-    type_info: HashMap<String, TypeInfo>,
+    descriptors: FastMap<String, Rc<[ScriptFieldInfo]>>,
+    warned_missing: FastSet<String>,
+    type_info: FastMap<String, TypeInfo>,
     order_overrides: BTreeMap<String, i32>,
     /// Bumped when execution orders change (settings, reloaded code).
     order_generation: u64,
     /// Script components in execution order, cached for (scene, structure version, order generation).
-    ordered: Vec<ObjectId>,
+    ordered: Rc<[ObjectId]>,
     ordered_key: Option<(usize, u64, u64)>,
     /// Component -> edit-mode instance of an [ExecuteAlways] script.
     edit_instances: BTreeMap<ObjectId, EditInstance>,
     /// Handles destroyed without the scene at hand (code reload in edit mode): their components are reset the
     /// next time the scene is seen.
-    stale_handles: HashSet<isize>,
+    stale_handles: FastSet<isize>,
     editor: bool,
     code_generation: i32,
     after_scene_load_pending: bool,
@@ -214,15 +214,15 @@ impl Default for State {
         Self {
             playing: false,
             types: Rc::from(Vec::new()),
-            descriptors: HashMap::new(),
-            warned_missing: HashSet::new(),
-            type_info: HashMap::new(),
+            descriptors: FastMap::default(),
+            warned_missing: FastSet::default(),
+            type_info: FastMap::default(),
             order_overrides: BTreeMap::new(),
             order_generation: 0,
-            ordered: Vec::new(),
+            ordered: Rc::from([]),
             ordered_key: None,
             edit_instances: BTreeMap::new(),
-            stale_handles: HashSet::new(),
+            stale_handles: FastSet::default(),
             editor: false,
             code_generation: 0,
             after_scene_load_pending: false,
@@ -613,7 +613,7 @@ impl ScriptSystem {
             enabled: bool,
         }
         let mut saved = Vec::new();
-        for id in self.ordered_scripts(scene) {
+        for &id in self.ordered_scripts(scene).iter() {
             let Some(s) = snap(scene, id) else { continue };
             if s.handle == 0 {
                 with_sc(scene, id, |sc| sc.failed = false); // retried with the new code below
@@ -763,7 +763,7 @@ impl ScriptSystem {
         }
         types.sort();
         let info = self.call(&json!({"cmd": "typeInfo"}));
-        let mut type_info = HashMap::new();
+        let mut type_info = FastMap::default();
         if let Json::Array(list) = info {
             for t in list {
                 let strings = t.get("requires").and_then(|r| r.as_array());
@@ -840,7 +840,8 @@ impl ScriptSystem {
         }
         let ids: Vec<ObjectId> = self
             .ordered_scripts(scene)
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&id| script_type_of(scene, id).is_some_and(|t| self.executes_always(&t)))
             .collect();
         if ids.is_empty() {
@@ -967,7 +968,7 @@ impl ScriptSystem {
     /// Script components in execution order (Script Execution Order / [DefaultExecutionOrder]), then scene order.
     /// Cached until the scene's structure or the execution order changes; returns a snapshot (scripts may change the
     /// scene while it is walked).
-    fn ordered_scripts(&self, scene: &RefCell<Scene>) -> Vec<ObjectId> {
+    fn ordered_scripts(&self, scene: &RefCell<Scene>) -> Rc<[ObjectId]> {
         let s = scene.borrow();
         let key = (scene.as_ptr() as usize, s.structure_version(), self.st.borrow().order_generation);
         if self.st.borrow().ordered_key == Some(key) {
@@ -980,7 +981,7 @@ impl ScriptSystem {
             .map(|id| (self.execution_order(&s.get_as::<ScriptComponent>(id).expect("view").script_type), id))
             .collect();
         ordered.sort_by_key(|(order, _)| *order); // stable
-        let list: Vec<ObjectId> = ordered.into_iter().map(|(_, id)| id).collect();
+        let list: Rc<[ObjectId]> = ordered.into_iter().map(|(_, id)| id).collect();
         let mut st = self.st.borrow_mut();
         st.ordered = list.clone();
         st.ordered_key = Some(key);
@@ -1082,7 +1083,7 @@ impl ScriptSystem {
         let listener = Box::new(Listener { shared: self.shared.clone() });
         let previous = scene.borrow_mut().set_listener(Some(listener));
         self.st.borrow_mut().previous_listener = previous;
-        for id in self.ordered_scripts(scene) {
+        for &id in self.ordered_scripts(scene).iter() {
             with_sc(scene, id, |sc| {
                 reset_flags(sc);
                 sc.failed = false;
@@ -1099,7 +1100,7 @@ impl ScriptSystem {
 
     pub fn end_play(&self, scene: &RefCell<Scene>) {
         self.process_removed();
-        for id in self.ordered_scripts(scene) {
+        for &id in self.ordered_scripts(scene).iter() {
             self.destroy_instance(scene, id);
         }
         self.process_removed();
@@ -1118,7 +1119,7 @@ impl ScriptSystem {
         let Some(api) = self.managed_api() else { return };
         // Pass 0: create managed instances, so that Awake can resolve sibling scripts.
         let list = self.ordered_scripts(scene);
-        for &id in &list {
+        for &id in list.iter() {
             if let Some(s) = snap(scene, id)
                 && !s.created
                 && s.active
@@ -1128,7 +1129,7 @@ impl ScriptSystem {
         }
         // Pass 1: Awake, then OnEnable/OnDisable transitions.
         let list = self.ordered_scripts(scene);
-        for &id in &list {
+        for &id in list.iter() {
             self.awake_and_enable(scene, &api, id);
         }
         let after_scene_load = std::mem::take(&mut self.st.borrow_mut().after_scene_load_pending);
@@ -1138,7 +1139,7 @@ impl ScriptSystem {
         }
         // Pass 2: Start.
         let list = self.ordered_scripts(scene);
-        for &id in &list {
+        for &id in list.iter() {
             if let Some(s) = snap(scene, id)
                 && s.created
                 && !s.started
@@ -1190,7 +1191,7 @@ impl ScriptSystem {
         let Some(api) = self.managed_api() else { return };
         let bit = 1i32 << msg as i32;
         let check_mask = msg != ScriptMessage::Update;
-        for id in self.ordered_scripts(scene) {
+        for &id in self.ordered_scripts(scene).iter() {
             if let Some(s) = snap(scene, id)
                 && (!check_mask || s.mask & bit != 0)
                 && s.created

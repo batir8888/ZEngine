@@ -1,9 +1,7 @@
 //! LOD selection (FR-GFX-10) and 2D drawing order of sprites and tilemaps.
 
-use std::collections::HashMap;
-
 use zengine_assets::AssetDatabase;
-use zengine_core::{FastSet, Json, ObjectId};
+use zengine_core::{FastMap, FastSet, Json, ObjectId};
 use zengine_math::{Aabb, Vec3, clamp};
 use zengine_scene::Scene;
 use zengine_scene::components::{LodGroup, SortingGroup, SpriteRenderer, Tilemap, TilemapRenderer};
@@ -14,7 +12,7 @@ use crate::renderer::ViewParams;
 #[derive(Default)]
 pub struct LodState {
     pub hidden: zengine_core::FastSet<ObjectId>,
-    pub fade: HashMap<ObjectId, (f32, bool)>,
+    pub fade: FastMap<ObjectId, (f32, bool)>,
 }
 
 fn subtree(scene: &Scene, go: ObjectId, out: &mut Vec<ObjectId>) {

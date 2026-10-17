@@ -201,6 +201,8 @@ pub struct Scene {
     next_id: ObjectId,
     next_seq: u64,
     listener: Option<Box<dyn SceneListener>>,
+    /// Scratch for [`Scene::mark_dirty`].
+    dirty_stack: Vec<ObjectId>,
 }
 
 impl Default for Scene {
@@ -259,6 +261,7 @@ impl Scene {
             next_id: 1,
             next_seq: 1,
             listener: None,
+            dirty_stack: Vec::new(),
         }
     }
 
@@ -817,11 +820,24 @@ impl Scene {
         self.tf.version[s] = self.tf.version[s].wrapping_add(1);
         // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged
         // since they were last read.
-        let kids = if self.tf.dirty[s].replace(true) { None } else { Some(g.children.clone()) };
-        self.note_change(TypeId::of::<Transform>(), go);
-        for k in kids.into_iter().flatten() {
-            self.mark_dirty(k);
+        if self.tf.dirty[s].replace(true) || g.children.is_empty() {
+            self.note_change(TypeId::of::<Transform>(), go); // the usual case: nothing below to mark
+            return;
         }
+        // Depth first, parents before children, without recursion or copying child lists (the stack is reused).
+        let mut stack = std::mem::take(&mut self.dirty_stack);
+        stack.extend(g.children.iter().rev());
+        self.note_change(TypeId::of::<Transform>(), go);
+        while let Some(go) = stack.pop() {
+            let Some(g) = self.objects.get(&go) else { continue };
+            let s = g.slot as usize;
+            self.tf.version[s] = self.tf.version[s].wrapping_add(1);
+            if !self.tf.dirty[s].replace(true) {
+                stack.extend(g.children.iter().rev());
+            }
+            self.note_change(TypeId::of::<Transform>(), go);
+        }
+        self.dirty_stack = stack;
     }
 
     pub fn local_to_world(&self, go: ObjectId) -> Mat4 {

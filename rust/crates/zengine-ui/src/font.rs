@@ -4,7 +4,6 @@
 //! pixel size, advances and kerning are scaled font units, glyph quads are the pixel-aligned bitmap boxes.
 //! The rasterised coverage differs slightly from stb.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, point};
 use zengine_assets::{AssetDatabase, Texture};
-use zengine_core::{files, log};
+use zengine_core::{FastMap, files, log};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GlyphInfo {
@@ -40,7 +39,7 @@ pub struct FontAtlas {
     /// Baseline-to-baseline distance.
     pub line_height: f32,
     pub texture: Arc<Texture>,
-    pub glyphs: HashMap<u32, GlyphInfo>,
+    pub glyphs: FastMap<u32, GlyphInfo>,
     /// The font (for kerning) and its font-unit -> pixel scale.
     font: Option<FontArc>,
     scale: f32,
@@ -95,8 +94,8 @@ impl FontAtlas {
 #[derive(Default)]
 pub struct FontLibrary {
     default_path: PathBuf,
-    fonts: HashMap<String, Option<FontArc>>,
-    atlases: HashMap<String, Option<Arc<FontAtlas>>>,
+    fonts: FastMap<String, Option<FontArc>>,
+    atlases: FastMap<String, Option<Arc<FontAtlas>>>,
 }
 
 static LIBRARY: LazyLock<Mutex<FontLibrary>> = LazyLock::new(|| Mutex::new(FontLibrary::default()));
@@ -268,7 +267,7 @@ fn build_atlas(font: FontArc, pixel_size: i32) -> Option<FontAtlas> {
         let Some(places) = pack(&glyphs, size) else { continue };
         let mut rgba = [255u8, 255, 255, 0].repeat(size * size);
         let inv = 1.0 / size as f32;
-        let mut infos = HashMap::with_capacity(glyphs.len());
+        let mut infos = FastMap::with_capacity_and_hasher(glyphs.len(), Default::default());
         for (g, &(x, y)) in glyphs.iter().zip(&places) {
             for row in 0..g.h {
                 for col in 0..g.w {

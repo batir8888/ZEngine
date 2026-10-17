@@ -2,7 +2,8 @@
 //! stdout / the debugger / an optional log file.
 //!
 //! The text output is written by a background thread, so logging never waits for the console or
-//! the disk. Errors are written out before `write` returns.
+//! the disk, errors included (the writer is woken at once). Crash handlers and program exits call
+//! [`flush`], so what was logged before a crash or exit still reaches the file.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -159,10 +160,9 @@ pub fn write(level: LogLevel, message: String) {
         io.pending.push('\n');
         io.queued += 1;
     }
+    // Errors do not wait for the writer (a burst of them would stall the frame up to the flush timeout each):
+    // the panic and crash handlers flush before the process ends.
     s.wake.notify_one();
-    if level.is_error() {
-        s.flush(); // errors reach the file before anything else can go wrong
-    }
     let mut e = lock(&s.entries);
     if level.is_error() {
         e.errors += 1;
