@@ -30,6 +30,7 @@ zengine-script = { path = "crates/zengine-script" }
 zengine-ui = { path = "crates/zengine-ui" }
 rand = "0.8"
 rustc-hash = "1.1"
+smallvec = "1"
 tempfile = "3"
 winit = "0.30"
 gilrs = "0.11"
