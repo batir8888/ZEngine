@@ -1,6 +1,6 @@
+use serde_json::{Map, json};
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Vec2, Vec3};
-use serde_json::{Map, json};
 
 use super::*;
 use crate::{Component, ComponentRegistry, JsonReader, JsonWriter, Scene};

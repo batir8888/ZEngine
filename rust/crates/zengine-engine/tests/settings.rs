@@ -1,10 +1,10 @@
 //! ProjectSettings: byte compatibility with files written by the C++ editor, defaults, clamping and helpers.
 
+use serde_json::json;
 use zengine_core::Json;
 use zengine_engine::{BuildScene, ProjectSettings};
 use zengine_math::{Vec2, Vec3};
 use zengine_nav::NavArea;
-use serde_json::json;
 
 fn dump(j: &Json) -> String {
     serde_json::to_string_pretty(j).unwrap() + "\n"

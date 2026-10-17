@@ -4,10 +4,10 @@
 mod common;
 
 use common::{camera_scene, write_project};
+use serde_json::Value as Json;
 use zengine_math::Color;
 use zengine_player::{Args, EXIT_OK, run_player};
 use zengine_render::Renderer;
-use serde_json::Value as Json;
 
 fn gpu_available() -> bool {
     match Renderer::headless() {

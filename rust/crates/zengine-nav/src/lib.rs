@@ -17,16 +17,16 @@ mod system;
 use std::any::Any;
 use std::sync::Arc;
 
-use zengine_core::Json;
 use serde_json::json;
+use zengine_core::Json;
 
 pub use bake::{bake, load, save};
 pub use data::{NavMeshData, NavSpan};
+pub use system::{NavHit, NavPath, NavigationSystem};
 pub use zengine_scene::components::{
     NAV_AREA_JUMP, NAV_AREA_NOT_WALKABLE, NAV_AREA_WALKABLE, NAV_MAX_AREAS, NavBuildSettings, NavMeshAgent,
     NavMeshModifier, NavMeshModifierVolume, NavMeshObstacle, NavMeshSurface, NavPathStatus, OffMeshLink,
 };
-pub use system::{NavHit, NavPath, NavigationSystem};
 
 /// A navigation area of the project (index = area id): 0 Walkable, 1 Not Walkable, 2 Jump, then user areas. The
 /// cost multiplies the distance walked through it.

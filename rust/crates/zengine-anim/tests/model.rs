@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use serde_json::json;
 use zengine_anim::{
     ModelImportClip, ModelImportSettings, extract_model_materials, install, instantiate_model, load_clip, load_model,
     model_import_settings, resolve_animation_path, sample, set_model_import_settings,
@@ -14,9 +15,10 @@ use zengine_anim::{
 use zengine_assets::{AssetDatabase, AssetType};
 use zengine_core::{ObjectId, files};
 use zengine_math::Vec3;
-use zengine_scene::components::{Animator, MeshCollider, MeshRenderer, SkinnedMeshRenderer, register_builtin_components};
+use zengine_scene::components::{
+    Animator, MeshCollider, MeshRenderer, SkinnedMeshRenderer, register_builtin_components,
+};
 use zengine_scene::{Component, Scene};
-use serde_json::json;
 
 mod common;
 use common::build_gltf;

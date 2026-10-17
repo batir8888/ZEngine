@@ -1,12 +1,12 @@
 //! Port of tests/smoke_lighting.cpp: physically based shading (metallic / roughness) and shadows of directional,
 //! spot and point lights (every cube face of a point light).
 
+use serde_json::json;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
-use serde_json::json;
 
 const SIZE: usize = 64;
 

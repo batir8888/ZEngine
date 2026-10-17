@@ -1,9 +1,9 @@
 //! Property archive. Components describe their serialized properties once; the same description drives
 //! scene files, the Inspector, cloning and play-mode snapshots.
 
+use serde_json::Map;
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Quat, Vec2, Vec3};
-use serde_json::Map;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PropInfo {

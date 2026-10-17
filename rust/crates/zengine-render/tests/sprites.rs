@@ -1,5 +1,6 @@
 //! TestSpriteSorting from tests/smoke_core.cpp, plus sprites and LOD groups drawn offscreen.
 
+use serde_json::json;
 use zengine_assets::AssetDatabase;
 use zengine_core::ObjectId;
 use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
@@ -7,7 +8,6 @@ use zengine_render::sprites::draw_2d_order;
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{LodGroup, MeshRenderer, SortingGroup, SpriteRenderer, register_builtin_components};
-use serde_json::json;
 
 fn sprite(s: &mut Scene, name: &str, layer: &str, order: i32, pos: Vec3, parent: Option<ObjectId>) -> ObjectId {
     let go = s.create(name, parent);

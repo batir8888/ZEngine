@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 
+use serde_json::Map;
 use zengine_core::{Json, NULL_ID, ObjectId, log_warn};
 use zengine_math::Color;
-use serde_json::Map;
 
 use crate::components::ScriptComponent;
 use crate::{JsonReader, JsonWriter, Scene, Transform};

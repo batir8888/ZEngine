@@ -1,6 +1,7 @@
 //! The render-based checks of tests/smoke_model.cpp: skinning of the imported glTF verified from the rendered
 //! image, then LOD groups, cross-fade and frustum culling (FR-GFX-10).
 
+use serde_json::json;
 use zengine_anim::{install, instantiate_model, load_clip, sample};
 use zengine_assets::AssetDatabase;
 use zengine_core::files;
@@ -8,7 +9,6 @@ use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{LodGroup, MeshRenderer, register_builtin_components};
-use serde_json::json;
 
 mod common;
 use common::build_gltf;
