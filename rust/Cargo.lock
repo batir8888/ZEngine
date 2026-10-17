@@ -4089,6 +4089,7 @@ dependencies = [
  "naga",
  "pollster 1.0.1",
  "serde_json",
+ "smallvec",
  "tempfile",
  "wgpu",
  "zengine-assets",

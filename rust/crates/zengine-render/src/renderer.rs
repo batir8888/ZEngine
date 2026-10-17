@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
+use smallvec::{SmallVec, smallvec};
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info};
 use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
@@ -203,15 +204,34 @@ struct Programs {
     composite: Arc<Program>,
 }
 
+/// What the draws of a material with its own shader share in a frame (see `Renderer::custom_material`).
+struct CustomMaterial {
+    program: Arc<CustomProgram>,
+    pipeline: wgpu::RenderPipeline,
+    /// Property constants without a renderer block.
+    props: UniformRef,
+    /// Register, view and sampler of each texture property.
+    textures: Vec<(u32, View, SamplerRef)>,
+}
+
+/// A custom shader material's frame state for one renderer keyword list (None: the shader cannot be used).
+type CustomVariant = (Vec<String>, Option<Arc<CustomMaterial>>);
+
+/// A SpriteRenderer's sprite reference and its texture.
+type SpriteTexture = (String, Option<Arc<Texture>>);
+
 /// Constants, textures (register, view) and sampler of a built-in material.
-type MaterialBinds = (UniformRef, Vec<(u32, View)>, SamplerRef);
+type MaterialBinds = Arc<(UniformRef, Vec<(u32, View)>, SamplerRef)>;
+
+/// Dynamic offsets of a bind group (its constant buffers, in binding order).
+type Offsets = SmallVec<[u32; 8]>;
 
 /// One recorded draw of a pass.
 struct Prepared {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
-    offsets: Vec<u32>,
-    vbs: Vec<(wgpu::Buffer, u64)>,
+    offsets: Offsets,
+    vbs: SmallVec<[(wgpu::Buffer, u64); 3]>,
     ib: Option<wgpu::Buffer>,
     count: u32,
     first: u32,
@@ -298,8 +318,10 @@ struct DrawRec {
     /// MeshRenderer per-renderer shader properties and keywords (custom shaders).
     block: Option<Json>,
     keywords: Vec<String>,
-    /// Skinned: the bone palette (bind pose * bone world), uploaded by every pass.
-    skin: Option<Arc<Vec<[f32; 16]>>>,
+    /// Skinned: the bone objects (0: missing reference), from the renderer's `bones`.
+    bones: Vec<ObjectId>,
+    /// Skinned: this frame's bone palette (bind pose * bone world), shared by every pass.
+    skin: Option<UniformRef>,
 }
 
 #[derive(Clone)]
@@ -357,6 +379,41 @@ impl ShadowMap {
     }
 }
 
+/// `f` as an unsigned key in the order of `f32::total_cmp`.
+fn order_bits(f: f32) -> u32 {
+    let b = f.to_bits();
+    if b >> 31 == 1 { !b } else { b | 0x8000_0000 }
+}
+
+/// Ranks of a few distinct values (pointers, ids) in ascending order, for packed sort keys.
+struct Ranks(Vec<u64>);
+
+impl Ranks {
+    fn new(values: impl Iterator<Item = u64>) -> Ranks {
+        let mut v: Vec<u64> = Vec::new();
+        for x in values {
+            if v.last() != Some(&x) {
+                v.push(x); // runs of equal values are common (list order follows the scene)
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        Ranks(v)
+    }
+    fn fits(&self, bits: u32) -> bool {
+        self.0.len() < 1 << bits
+    }
+    fn of(&self, x: u64) -> u64 {
+        self.0.binary_search(&x).unwrap_or(0) as u64
+    }
+}
+
+/// Reorders `items` by sorted `keys` whose low 32 bits are positions in `items`.
+fn permute<T>(items: &mut Vec<T>, keys: &[u128]) {
+    let mut old: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
+    items.extend(keys.iter().map(|&k| old[k as u32 as usize].take().expect("each position once")));
+}
+
 fn clamp_point(c: Vec3, b: &Aabb) -> Vec3 {
     Vec3::new(c.x.clamp(b.min.x, b.max.x), c.y.clamp(b.min.y, b.max.y), c.z.clamp(b.min.z, b.max.z))
 }
@@ -364,10 +421,20 @@ fn clamp_point(c: Vec3, b: &Aabb) -> Vec3 {
 /// Bound resources of a draw: register -> resource.
 #[derive(Default)]
 struct Binds {
-    cbs: Vec<(u32, UniformRef)>,
-    textures: Vec<(u32, View)>,
-    samplers: Vec<(u32, SamplerRef)>,
+    cbs: SmallVec<[(u32, UniformRef); 6]>,
+    textures: SmallVec<[(u32, View); 10]>,
+    samplers: SmallVec<[(u32, SamplerRef); 6]>,
 }
+
+/// A cached bind group: its full key (program and resource ids) and the last submission that used it.
+struct BindEntry {
+    key: Box<[u64]>,
+    group: wgpu::BindGroup,
+    used: u64,
+}
+
+/// Bind groups kept at most; past it, those unused for a few submissions are dropped.
+const BIND_GROUPS_MAX: usize = 8192;
 
 impl Binds {
     fn cb(mut self, register: u32, r: UniformRef) -> Self {
@@ -390,7 +457,10 @@ pub struct Renderer {
     pipelines: PipelineCache,
     uniforms: Arena,
     streams: Arena,
-    bind_groups: FastMap<Vec<u64>, wgpu::BindGroup>,
+    /// Bind groups by the hash of their key.
+    bind_groups: FastMap<u64, BindEntry>,
+    /// Submissions so far (bind group ages).
+    submits: u64,
     meshes: Cache<Mesh, GpuMesh>,
     textures: Cache<Texture, GpuTexture>,
     samplers: Samplers,
@@ -416,6 +486,8 @@ pub struct Renderer {
     post_time: f32,
     shaders: ShaderLibrary,
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
+    /// This frame's custom shader materials: (material, shader) -> per renderer keyword list.
+    custom_frame: FastMap<(usize, usize), Vec<CustomVariant>>,
     shader_errors: HashMap<String, String>,
     pub(crate) compute: HashMap<String, crate::compute::ComputeState>,
     pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
@@ -426,6 +498,20 @@ pub struct Renderer {
     timers: GpuTimers,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
+    /// Scratch: the sprite pass's vertices.
+    sprite_verts: Vec<SpriteVertex>,
+    /// Sprite textures by SpriteRenderer component: (asset resolve epoch, component -> (reference, texture)).
+    sprite_textures: (u64, FastMap<ObjectId, SpriteTexture>),
+    /// Scratch: a bone palette.
+    palette: Vec<[f32; 16]>,
+    /// Scratch: the prepared draws of the main pass and of a shadow pass.
+    main_draws: Vec<Prepared>,
+    shadow_draws: Vec<Prepared>,
+    /// Scratch of a shadow pass: instanced and skinned casters, instanced casters by mesh, instance data.
+    shadow_batch: Vec<usize>,
+    shadow_skinned: Vec<usize>,
+    shadow_keyed: Vec<(u64, usize)>,
+    shadow_instances: Vec<InstanceData>,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -508,6 +594,7 @@ impl Renderer {
             uniforms: Arena::uniforms(device),
             streams: Arena::vertices(device),
             bind_groups: FastMap::default(),
+            submits: 0,
             meshes: Cache::default(),
             textures: Cache::default(),
             samplers: Samplers::new(device),
@@ -530,6 +617,7 @@ impl Renderer {
             post_time: 0.0,
             shaders: ShaderLibrary::default(),
             custom: HashMap::new(),
+            custom_frame: FastMap::default(),
             shader_errors: HashMap::new(),
             compute: HashMap::new(),
             compute_buffers: HashMap::new(),
@@ -539,6 +627,15 @@ impl Renderer {
             capture: Capture::default(),
             timers: GpuTimers::new(device, &gpu.queue),
             ui_vertices: Vec::new(),
+            sprite_verts: Vec::new(),
+            sprite_textures: (0, FastMap::default()),
+            palette: Vec::new(),
+            main_draws: Vec::new(),
+            shadow_draws: Vec::new(),
+            shadow_batch: Vec::new(),
+            shadow_skinned: Vec::new(),
+            shadow_keyed: Vec::new(),
+            shadow_instances: Vec::new(),
             gpu,
         })
     }
@@ -704,17 +801,38 @@ impl Renderer {
         self.gpu_texture(tex).map(|g| g.view.clone())
     }
 
+    /// The texture of SpriteRenderer `id` showing `sprite` (looked up again when the reference changes).
+    fn sprite_texture(&mut self, db: &mut AssetDatabase, id: ObjectId, sprite: &str) -> Option<Arc<Texture>> {
+        if sprite.is_empty() {
+            return None;
+        }
+        let map = &mut self.sprite_textures.1;
+        if let Some((r, t)) = map.get(&id)
+            && r == sprite
+        {
+            return t.clone();
+        }
+        let t = db.load_texture(sprite);
+        map.insert(id, (sprite.to_owned(), t.clone()));
+        t
+    }
+
+    /// The view an unbound texture slot reads.
+    fn fallback_view(&self, dim: wgpu::TextureViewDimension, sample: wgpu::TextureSampleType) -> &View {
+        match (dim, sample) {
+            (wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth_array,
+            (_, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth,
+            (wgpu::TextureViewDimension::D2Array, _) => &self.fallbacks.white_array,
+            _ => &self.fallbacks.black, // D3D reads zeros from an unbound slot
+        }
+    }
+
     /// Bind group for `program` with the draw's resources; empty bindings get fallbacks. Returns the group and
     /// the dynamic offsets (constant buffers in binding order).
-    fn bind(&mut self, program: &Program, binds: &Binds) -> (wgpu::BindGroup, Vec<u32>) {
-        let mut key = vec![program.id];
-        let mut offsets = Vec::new();
-        enum Res {
-            Cb(u32, u64),
-            Tex(View),
-            Sam(SamplerRef),
-        }
-        let mut res = Vec::with_capacity(program.bindings.len());
+    fn bind(&mut self, program: &Program, binds: &Binds) -> (wgpu::BindGroup, Offsets) {
+        // The key: program, then per binding the arena chunk of a constant buffer or the id of a view / sampler.
+        let mut key: SmallVec<[u64; 24]> = smallvec![program.id];
+        let mut offsets = Offsets::new();
         for b in &program.bindings {
             match &b.kind {
                 BindKind::Uniform { size } => {
@@ -723,74 +841,64 @@ impl Renderer {
                     });
                     key.push(r.chunk as u64 | 1 << 40);
                     offsets.push(r.offset);
-                    res.push(Res::Cb(r.chunk, *size));
                 }
                 BindKind::Texture { dim, sample } => {
-                    let v = binds
-                        .textures
-                        .iter()
-                        .find(|(reg, _)| *reg == b.binding)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_else(|| {
-                            match (dim, sample) {
-                                (_, wgpu::TextureSampleType::Depth) if *dim == wgpu::TextureViewDimension::D2Array => {
-                                    self.fallbacks.depth_array.clone()
-                                }
-                                (_, wgpu::TextureSampleType::Depth) => self.fallbacks.depth.clone(),
-                                (wgpu::TextureViewDimension::D2Array, _) => self.fallbacks.white_array.clone(),
-                                _ => self.fallbacks.black.clone(), // D3D reads zeros from an unbound slot
-                            }
-                        });
-                    key.push(v.id);
-                    res.push(Res::Tex(v));
+                    let v = binds.textures.iter().find(|(reg, _)| *reg == b.binding).map(|(_, v)| v);
+                    key.push(v.unwrap_or_else(|| self.fallback_view(*dim, *sample)).id);
                 }
                 BindKind::Sampler { comparison } => {
-                    let s = binds
-                        .samplers
-                        .iter()
-                        .find(|(reg, _)| *reg == b.binding)
-                        .map(|(_, s)| s.clone())
-                        .unwrap_or_else(|| {
-                            if *comparison { self.samplers.shadow.clone() } else { self.samplers.linear.clone() }
-                        });
-                    key.push(s.id);
-                    res.push(Res::Sam(s));
+                    let s = binds.samplers.iter().find(|(reg, _)| *reg == b.binding).map(|(_, s)| s.id);
+                    key.push(s.unwrap_or(if *comparison { self.samplers.shadow.id } else { self.samplers.linear.id }));
                 }
                 BindKind::Storage { .. } => {}
             }
         }
-        if self.bind_groups.len() > 8192 {
-            self.bind_groups.clear();
+        let hash = key.iter().fold(0u64, |h, &k| (h.rotate_left(5) ^ k).wrapping_mul(0x517c_c1b7_2722_0a95));
+        if let Some(e) = self.bind_groups.get_mut(&hash)
+            && *e.key == key[..]
+        {
+            e.used = self.submits;
+            return (e.group.clone(), offsets);
         }
-        let group = self
-            .bind_groups
-            .entry(key)
-            .or_insert_with(|| {
-                let entries: Vec<wgpu::BindGroupEntry<'_>> = program
-                    .bindings
-                    .iter()
-                    .filter(|b| !matches!(b.kind, BindKind::Storage { .. }))
-                    .zip(&res)
-                    .map(|(b, r)| wgpu::BindGroupEntry {
-                        binding: b.binding,
-                        resource: match r {
-                            Res::Cb(chunk, size) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: self.uniforms.buffer(*chunk),
-                                offset: 0,
-                                size: wgpu::BufferSize::new(*size),
-                            }),
-                            Res::Tex(v) => wgpu::BindingResource::TextureView(&v.view),
-                            Res::Sam(s) => wgpu::BindingResource::Sampler(&s.sampler),
-                        },
-                    })
-                    .collect();
-                self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&program.name),
-                    layout: &program.bind_group_layout,
-                    entries: &entries,
-                })
+        // A new group: the resources again, by the key (fallbacks are found the same way).
+        let group = {
+            let mut entries: SmallVec<[wgpu::BindGroupEntry<'_>; 24]> = SmallVec::new();
+            let mut at = 1;
+            for b in &program.bindings {
+                let resource = match &b.kind {
+                    BindKind::Uniform { size } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.uniforms.buffer((key[at] & 0xffff_ffff) as u32),
+                        offset: 0,
+                        size: wgpu::BufferSize::new(*size),
+                    }),
+                    BindKind::Texture { dim, sample } => {
+                        let v = binds.textures.iter().find(|(reg, _)| *reg == b.binding).map(|(_, v)| v);
+                        wgpu::BindingResource::TextureView(&v.unwrap_or_else(|| self.fallback_view(*dim, *sample)).view)
+                    }
+                    BindKind::Sampler { comparison } => {
+                        let s = binds.samplers.iter().find(|(reg, _)| *reg == b.binding).map(|(_, s)| s);
+                        let fallback = if *comparison { &self.samplers.shadow } else { &self.samplers.linear };
+                        wgpu::BindingResource::Sampler(&s.unwrap_or(fallback).sampler)
+                    }
+                    BindKind::Storage { .. } => continue,
+                };
+                at += 1;
+                entries.push(wgpu::BindGroupEntry { binding: b.binding, resource });
+            }
+            self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&program.name),
+                layout: &program.bind_group_layout,
+                entries: &entries,
             })
-            .clone();
+        };
+        if self.bind_groups.len() >= BIND_GROUPS_MAX {
+            let now = self.submits;
+            self.bind_groups.retain(|_, e| now - e.used < 4);
+            if self.bind_groups.len() >= BIND_GROUPS_MAX / 2 {
+                self.bind_groups.clear();
+            }
+        }
+        self.bind_groups.insert(hash, BindEntry { key: key[..].into(), group: group.clone(), used: self.submits });
         (group, offsets)
     }
 
@@ -816,6 +924,7 @@ impl Renderer {
         self.timers.submitted();
         self.uniforms.reset();
         self.streams.reset();
+        self.submits += 1;
     }
 
     // ------------------------------------------------------------------ debug drawing
@@ -984,12 +1093,15 @@ impl Renderer {
             true
         };
         // One instanced draw per mesh (depth only: materials and draw order do not matter).
-        let all: Vec<usize> = match casters {
-            Some(list) => list.iter().copied().filter(|&i| visible(i)).collect(),
-            None => self.frame_draws.iter().copied().filter(|&i| visible(i)).collect(),
-        };
-        let (skinned, mut batch): (Vec<usize>, Vec<usize>) =
-            all.into_iter().partition(|&i| self.draws[i].skin.is_some());
+        let (mut batch, mut skinned) =
+            (std::mem::take(&mut self.shadow_batch), std::mem::take(&mut self.shadow_skinned));
+        batch.clear();
+        skinned.clear();
+        for &i in casters.unwrap_or(&self.frame_draws) {
+            if visible(i) {
+                if self.draws[i].skin.is_some() { skinned.push(i) } else { batch.push(i) }
+            }
+        }
         // The frame debugger records every caster on its own (no instanced runs), skipping those past its limit.
         let capturing = self.capture.capturing;
         let shadow_event = |r: &DrawRec| {
@@ -1016,15 +1128,19 @@ impl Renderer {
             batch = keep;
         }
         // Sorted by mesh with the key next to the slot (no record lookups per comparison); stable: list order
-        // within a mesh.
-        let mut keyed: Vec<(u64, usize)> = batch.iter().map(|&i| (self.draws[i].gpu.id, i)).collect();
+        // within a mesh. A stable sort on the mesh alone is fast with the few distinct meshes casters have (keys
+        // made unique with the position are sorted fully).
+        let mut keyed = std::mem::take(&mut self.shadow_keyed);
+        keyed.clear();
+        keyed.extend(batch.iter().map(|&i| (self.draws[i].gpu.id, i)));
         keyed.sort_by_key(|&(id, _)| id);
-        let batch: Vec<usize> = keyed.iter().map(|&(_, i)| i).collect();
-        let mut draws = Vec::new();
-        if !batch.is_empty() {
-            let inst: Vec<InstanceData> =
-                batch.iter().map(|&i| InstanceData::new(&self.draws[i].world, None)).collect();
+        let mut draws = std::mem::take(&mut self.shadow_draws);
+        if !keyed.is_empty() {
+            let mut inst = std::mem::take(&mut self.shadow_instances);
+            inst.clear();
+            inst.extend(keyed.iter().map(|&(_, i)| InstanceData::new(&self.draws[i].world, None)));
             let (ivb, ioff) = self.push_stream(bytemuck::cast_slice(&inst));
+            self.shadow_instances = inst;
             let program = self.programs.shadow_inst.clone();
             let mut key = PipelineKey::new(&program, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
             key.depth_bias = 1500;
@@ -1032,14 +1148,14 @@ impl Renderer {
             let pipeline = self.pipeline(&program, &key);
             let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             let mut i = 0;
-            while i < batch.len() {
-                let g = self.draws[batch[i]].gpu.clone();
-                let n = if capturing { 1 } else { keyed[i..].iter().take_while(|&&(id, _)| id == g.id).count() };
+            while i < keyed.len() {
+                let g = self.draws[keyed[i].1].gpu.clone();
+                let n = if capturing { 1 } else { keyed[i..].iter().take_while(|e| e.0 == g.id).count() };
                 draws.push(Prepared {
                     pipeline: pipeline.clone(),
                     bind_group: bg.clone(),
                     offsets: offsets.clone(),
-                    vbs: vec![(g.vb.clone(), 0), (ivb.clone(), ioff)],
+                    vbs: smallvec![(g.vb.clone(), 0), (ivb.clone(), ioff)],
                     ib: Some(g.ib.clone()),
                     count: g.index_count,
                     first: 0,
@@ -1050,15 +1166,17 @@ impl Renderer {
             }
         }
         // Skinned casters: one draw each with their bone palette (vertices are already in world space).
-        for i in skinned {
+        let mut identity = None;
+        for &i in &skinned {
             if !self.capture.record(|| shadow_event(&self.draws[i])) {
                 continue;
             }
-            let (gpu, skin) = (self.draws[i].gpu.clone(), self.draws[i].skin.clone().expect("skinned"));
-            let mut o = ObjectCb::zeroed();
-            o.world = cb::mat(&Mat4::IDENTITY);
-            let obj_ref = self.push_cb(&o);
-            let bones = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
+            let (gpu, bones) = (self.draws[i].gpu.clone(), self.draws[i].skin.expect("skinned"));
+            let obj_ref = *identity.get_or_insert_with(|| {
+                let mut o = ObjectCb::zeroed();
+                o.world = cb::mat(&Mat4::IDENTITY);
+                self.push_cb(&o)
+            });
             let program = self.programs.shadow_skinned.clone();
             let mut key = PipelineKey::new(&program, VertexKind::Skinned, None, Some(SHADOW_FORMAT));
             key.depth_bias = 1500;
@@ -1070,7 +1188,7 @@ impl Renderer {
                 pipeline,
                 bind_group,
                 offsets,
-                vbs: vec![(gpu.vb.clone(), 0), (gpu.skin_vb.clone().expect("skin buffer"), 0)],
+                vbs: smallvec![(gpu.vb.clone(), 0), (gpu.skin_vb.clone().expect("skin buffer"), 0)],
                 ib: Some(gpu.ib.clone()),
                 count: gpu.index_count,
                 first: 0,
@@ -1091,6 +1209,10 @@ impl Renderer {
             ..Default::default()
         });
         replay(&mut pass, &draws);
+        drop(pass);
+        draws.clear();
+        self.shadow_draws = draws;
+        (self.shadow_batch, self.shadow_skinned, self.shadow_keyed) = (batch, skinned, keyed);
     }
 
     /// Directional light cascades for this view: renders them and fills the cascade constants of `f`.
@@ -1245,6 +1367,7 @@ impl Renderer {
         if self.capture.capturing {
             self.capture.recording.clear();
         }
+        self.custom_frame.clear();
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
 
         let mut lights = self.gather_lights(scene, vp);
@@ -1442,7 +1565,7 @@ impl Renderer {
             b
         };
 
-        let mut main: Vec<Prepared> = Vec::new();
+        let mut main = std::mem::take(&mut self.main_draws);
         let mut sections: Vec<Section> = Vec::new();
         // A frame debugger stop before the post-processing event renders straight into the target.
         let stop_before_post = self.capture.stop_before_post();
@@ -1473,7 +1596,7 @@ impl Renderer {
                 pipeline,
                 bind_group,
                 offsets,
-                vbs: vec![],
+                vbs: SmallVec::new(),
                 ib: None,
                 count: 3,
                 first: 0,
@@ -1492,8 +1615,11 @@ impl Renderer {
             /// Custom shader (None: built-in Standard/Unlit).
             shader: Option<Arc<ShaderAsset>>,
         }
+        let items_start = std::time::Instant::now();
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
+        // Shader asset of each custom shader material, looked up once per frame.
+        let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         frustum.cull(self.draws.bounds(), &mut self.cull_visible);
         for &i in &self.frame_draws {
             let r = &self.draws[i];
@@ -1503,7 +1629,12 @@ impl Renderer {
             }
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
             let dist = (r.world.translation() - vp.camera_pos).length();
-            let shader = Material::is_custom_shader(&mat.shader).then(|| self.shaders.load(db, &mat.shader)).flatten();
+            let shader = if Material::is_custom_shader(&mat.shader) {
+                let shaders = &mut self.shaders;
+                shader_of.entry(Arc::as_ptr(&mat) as usize).or_insert_with(|| shaders.load(db, &mat.shader)).clone()
+            } else {
+                None
+            };
             let item = Item { rec: i, mesh: r.gpu.id, mat, dist, shader };
             if item.mat.blend_mode == 2 || item.shader.as_ref().is_some_and(|s| s.transparent()) {
                 transparent.push(item)
@@ -1511,16 +1642,39 @@ impl Renderer {
                 opaque.push(item)
             }
         }
-        transparent.sort_by(|a, b| b.dist.total_cmp(&a.dist));
-        // Opaque objects grouped by material and mesh (fewer state changes), near to far within a group.
-        opaque.sort_by(|a, b| {
-            let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
-            sp(a)
-                .cmp(&sp(b))
-                .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
-                .then(a.mesh.cmp(&b.mesh))
-                .then(a.dist.total_cmp(&b.dist))
-        });
+        // Sorted on packed keys that end with the list position: the order of a stable sort, no Item moves while
+        // sorting. Transparent objects back to front.
+        let mut keys: Vec<u128> =
+            transparent.iter().enumerate().map(|(k, it)| ((!order_bits(it.dist) as u128) << 32) | k as u128).collect();
+        keys.sort_unstable();
+        permute(&mut transparent, &keys);
+        // Opaque objects grouped by shader, material and mesh (fewer state changes; by address and id, through
+        // their ranks), near to far within a group.
+        let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64);
+        let shader_ranks = Ranks::new(opaque.iter().map(sp));
+        let mat_ranks = Ranks::new(opaque.iter().map(|i| Arc::as_ptr(&i.mat) as u64));
+        let mesh_ranks = Ranks::new(opaque.iter().map(|i| i.mesh));
+        if shader_ranks.fits(16) && mat_ranks.fits(24) && mesh_ranks.fits(24) {
+            keys.clear();
+            keys.extend(opaque.iter().enumerate().map(|(k, it)| {
+                let group = shader_ranks.of(sp(it)) << 48
+                    | mat_ranks.of(Arc::as_ptr(&it.mat) as u64) << 24
+                    | mesh_ranks.of(it.mesh);
+                (group as u128) << 64 | (order_bits(it.dist) as u128) << 32 | k as u128
+            }));
+            keys.sort_unstable();
+            permute(&mut opaque, &keys);
+        } else {
+            opaque.sort_by(|a, b| {
+                sp(a)
+                    .cmp(&sp(b))
+                    .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
+                    .then(a.mesh.cmp(&b.mesh))
+                    .then(a.dist.total_cmp(&b.dist))
+            });
+        }
+
+        cpu_track("CPU.Items", items_start);
 
         // Material constants and textures, once per material per view.
         let mut material_binds: FastMap<usize, MaterialBinds> = FastMap::default();
@@ -1578,7 +1732,7 @@ impl Renderer {
                 views.push((2, v));
                 m.misc3 = [1.0, mat.normal_scale, 0.0, 0.0];
             }
-            let r = (this.push_cb(&m), views, sampler);
+            let r = Arc::new((this.push_cb(&m), views, sampler));
             material_binds.insert(key, r.clone());
             r
         };
@@ -1651,7 +1805,7 @@ impl Renderer {
             let (gpu, tint, receive, world, normal, tris, go) =
                 (r.gpu.clone(), r.tint, r.receive_shadows, r.world, r.normal, (r.mesh.indices.len() / 3) as i32, r.go);
             let instanced = n >= 2;
-            let skin = r.skin.clone();
+            let skin = r.skin;
             let mut o = ObjectCb::zeroed();
             if instanced {
                 o.world = cb::mat(&Mat4::IDENTITY);
@@ -1665,7 +1819,8 @@ impl Renderer {
                 if instanced { (1.0, false) } else { this.lod.fade.get(&go).copied().unwrap_or((1.0, false)) };
             o.lod_fade = [fade, if invert { 1.0 } else { 0.0 }, if receive { 0.0 } else { 1.0 }, 0.0];
             let obj_ref = this.push_cb(&o);
-            let (mat_ref, views, sampler) = material(this, db, &it.mat);
+            let mb = material(this, db, &it.mat);
+            let (mat_ref, views, sampler) = (mb.0, &mb.1, &mb.2);
             let (program, vertex) = if skin.is_some() {
                 (this.programs.skinned.clone(), VertexKind::Skinned)
             } else if instanced {
@@ -1697,18 +1852,16 @@ impl Renderer {
             let mut binds = shared(Binds::default())
                 .cb(1, obj_ref)
                 .cb(2, mat_ref)
-                .sam(0, &sampler)
+                .sam(0, sampler)
                 .sam(1, &this.samplers.shadow.clone());
-            for (reg, v) in &views {
+            for (reg, v) in views {
                 binds = binds.tex(*reg, v);
             }
-            if let Some(skin) = &skin {
-                // Skinned vertices are already in world space.
-                let bones = this.uniforms.push(&this.gpu.device, bytemuck::cast_slice(skin), 256 * 64);
-                binds = binds.cb(4, bones);
+            if let Some(bones) = skin {
+                binds = binds.cb(4, bones); // skinned vertices are already in world space
             }
             let (bind_group, offsets) = this.bind(&program, &binds);
-            let mut vbs = vec![(gpu.vb.clone(), 0)];
+            let mut vbs: SmallVec<[(wgpu::Buffer, u64); 3]> = smallvec![(gpu.vb.clone(), 0)];
             if let Some(skin_vb) = gpu.skin_vb.as_ref().filter(|_| skin.is_some()) {
                 vbs.push((skin_vb.clone(), 0));
             }
@@ -1802,10 +1955,17 @@ impl Renderer {
         }
 
         // ---- sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written
+        let sprites_start = std::time::Instant::now();
+        let mut verts = std::mem::take(&mut self.sprite_verts);
+        verts.clear();
         {
             let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
             let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
-            let mut verts: Vec<SpriteVertex> = Vec::new();
+            let epoch = db.resolve_epoch();
+            if self.sprite_textures.0 != epoch || self.sprite_textures.1.len() > 2 * order.len() + 1024 {
+                self.sprite_textures.0 = epoch;
+                self.sprite_textures.1.clear();
+            }
             let mut batches: Vec<crate::tilemaps::SpriteBatch> = Vec::new();
             let now = crate::tilemaps::now();
             for id in order {
@@ -1821,7 +1981,7 @@ impl Renderer {
                 }
                 let world = scene.local_to_world(go);
                 let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
-                let tex = if sp.sprite.is_empty() { None } else { db.load_texture(&sp.sprite.clone()) };
+                let tex = self.sprite_texture(db, id, &sp.sprite);
                 let (cols, rows) = (sp.columns.max(1), sp.rows.max(1));
                 let (mut w, mut h) = (1.0f32, 1.0f32);
                 if let Some(t) = &tex {
@@ -1854,6 +2014,13 @@ impl Renderer {
                     world.transform_point(Vec3::new(w * 0.5, -h * 0.5, 0.0)),
                     world.transform_point(Vec3::new(-w * 0.5, -h * 0.5, 0.0)),
                 ];
+                let mut bounds = Aabb::default();
+                for p in q {
+                    bounds.encapsulate_point(p);
+                }
+                if !frustum.intersects_aabb(&bounds) {
+                    continue; // off screen
+                }
                 let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
                 let c = sp.color;
                 let rgb = [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b)];
@@ -1903,7 +2070,7 @@ impl Renderer {
                         pipeline: pipeline.clone(),
                         bind_group,
                         offsets,
-                        vbs: vec![stream.clone()],
+                        vbs: smallvec![stream.clone()],
                         ib: None,
                         count,
                         first,
@@ -1916,7 +2083,11 @@ impl Renderer {
             }
         }
 
+        self.sprite_verts = verts;
+        cpu_track("CPU.Sprites", sprites_start);
+
         // ---- particles: billboards after all geometry, depth tested but not written
+        let particles_start = std::time::Instant::now();
         if vp.particles {
             let cam_right = Vec3::new(vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0]);
             let cam_up = Vec3::new(vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1]);
@@ -2000,7 +2171,7 @@ impl Renderer {
                     pipeline,
                     bind_group,
                     offsets,
-                    vbs: vec![stream],
+                    vbs: smallvec![stream],
                     ib: None,
                     count: verts.len() as u32,
                     first: 0,
@@ -2010,6 +2181,8 @@ impl Renderer {
                 self.stats.draw_calls += 1;
             }
         }
+
+        cpu_track("CPU.Particles", particles_start);
 
         // ---- debug lines
         let (lines_start, lines_first) = (std::time::Instant::now(), main.len());
@@ -2057,7 +2230,7 @@ impl Renderer {
                     pipeline,
                     bind_group: bind_group.clone(),
                     offsets: offsets.clone(),
-                    vbs: vec![stream.clone()],
+                    vbs: smallvec![stream.clone()],
                     ib: None,
                     count,
                     first,
@@ -2072,6 +2245,7 @@ impl Renderer {
         cpu_track("CPU.Lines", lines_start);
 
         // ---- record the main pass
+        let record_start = std::time::Instant::now();
         {
             // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
             let lin = |c: f32| c.max(0.0).powf(2.2) as f64;
@@ -2102,6 +2276,9 @@ impl Renderer {
                 replay(&mut pass, &main);
             }
         }
+        main.clear();
+        self.main_draws = main;
+        cpu_track("CPU.Record", record_start);
         if vp.post.enabled {
             let mut effects = "tonemap".to_owned();
             for (on, name) in [
@@ -2142,7 +2319,10 @@ impl Renderer {
             self.capture.last_post_event = -1;
         }
         self.capture.publish();
+        self.custom_frame.clear(); // its constants live until the submit
+        let submit_start = std::time::Instant::now();
         self.submit(enc);
+        cpu_track("CPU.Submit", submit_start);
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
     }
@@ -2259,37 +2439,47 @@ impl Renderer {
         built
     }
 
-    /// One draw with a material's own shader; false when the shader cannot be used (the built-in path draws it).
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_custom(
+    /// What draws of material `mat` with shader `s` and renderer keywords `keywords` share in a frame: program,
+    /// pipeline, property constants and textures. None when the shader cannot be used.
+    fn custom_material(
         &mut self,
         db: &mut AssetDatabase,
-        s: &Arc<ShaderAsset>,
-        mat: &Arc<Material>,
-        rec: usize,
+        s: &ShaderAsset,
+        mat: &Material,
+        keywords: &[String],
         color: wgpu::TextureFormat,
-        shared: &dyn Fn(Binds) -> Binds,
-        out: &mut Vec<Prepared>,
-    ) -> bool {
-        let (keywords, block) = (self.draws[rec].keywords.clone(), self.draws[rec].block.clone());
-        let active = custom::active_keywords(s, mat, &keywords);
-        let Some(cp) = self.custom_program(db, &mat.shader, s, &active) else { return false };
-        let r = &self.draws[rec];
-        let (gpu, world, normal, tint, receive, tris) =
-            (r.gpu.clone(), r.world, r.normal, r.tint, r.receive_shadows, (r.mesh.indices.len() / 3) as i32);
-        let mut o = ObjectCb::zeroed();
-        o.world = cb::mat(&world);
-        o.world_inv_t = cb::mat(&normal);
-        o.tint = cb::color(tint);
-        o.lod_fade = [1.0, 0.0, if receive { 0.0 } else { 1.0 }, 0.0];
-        let obj_ref = self.push_cb(&o);
-        let (values, textures) = custom::property_values(s, mat, block.as_ref());
-        let props_ref = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
-        let mut binds = shared(Binds::default())
-            .cb(1, obj_ref)
-            .cb(2, props_ref)
-            .sam(0, &self.samplers.linear.clone())
-            .sam(1, &self.samplers.shadow.clone());
+    ) -> Option<Arc<CustomMaterial>> {
+        let active = custom::active_keywords(s, mat, keywords);
+        let cp = self.custom_program(db, &mat.shader, s, &active)?;
+        let (values, textures) = custom::property_values(s, mat, None);
+        let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
+        let textures = self.custom_textures(db, &textures);
+        let program = &cp.program;
+        let mut key = PipelineKey::new(program, VertexKind::MeshMapped(cp.inputs), Some(color), Some(DEPTH_FORMAT));
+        key.cull = match s.cull {
+            0 => None,
+            1 => Some(wgpu::Face::Front),
+            _ => Some(wgpu::Face::Back),
+        };
+        key.blend = match s.blend {
+            1 => Blend::Alpha,
+            2 => Blend::Additive,
+            3 => Blend::Premultiplied,
+            _ => Blend::Opaque,
+        };
+        key.depth_mode = match (s.ztest == 1, s.zwrite) {
+            (false, true) => DepthMode::TestWrite,
+            (false, false) => DepthMode::Test,
+            (true, true) => DepthMode::AlwaysWrite,
+            (true, false) => DepthMode::Off,
+        };
+        let pipeline = self.pipeline(program, &key);
+        Some(Arc::new(CustomMaterial { program: cp, pipeline, props, textures }))
+    }
+
+    /// Views and samplers of a custom shader's texture properties (t4.. / s4..), from [`custom::property_values`].
+    fn custom_textures(&mut self, db: &mut AssetDatabase, textures: &[String]) -> Vec<(u32, View, SamplerRef)> {
+        let mut out = Vec::with_capacity(textures.len());
         for (i, t) in textures.iter().enumerate() {
             let reg = 4 + i as u32;
             let (view, sampler) = match t.strip_prefix("default:") {
@@ -2310,34 +2500,72 @@ impl Renderer {
                     None => (self.fallbacks.white.clone(), self.samplers.linear.clone()),
                 },
             };
-            binds = binds.tex(reg, &view).sam(reg, &sampler);
+            out.push((reg, view, sampler));
         }
-        let program = cp.program.clone();
-        let mut key = PipelineKey::new(&program, VertexKind::MeshMapped(cp.inputs), Some(color), Some(DEPTH_FORMAT));
-        key.cull = match s.cull {
-            0 => None,
-            1 => Some(wgpu::Face::Front),
-            _ => Some(wgpu::Face::Back),
+        out
+    }
+
+    /// One draw with a material's own shader; false when the shader cannot be used (the built-in path draws it).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_custom(
+        &mut self,
+        db: &mut AssetDatabase,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        rec: usize,
+        color: wgpu::TextureFormat,
+        shared: &dyn Fn(Binds) -> Binds,
+        out: &mut Vec<Prepared>,
+    ) -> bool {
+        // Program, pipeline, properties and textures: once per material, shader and renderer keywords per frame.
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize);
+        let keywords = &self.draws[rec].keywords;
+        let cached =
+            self.custom_frame.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)).map(|e| e.1.clone());
+        let cm = match cached {
+            Some(c) => c,
+            None => {
+                let keywords = keywords.clone();
+                let c = self.custom_material(db, s, mat, &keywords, color);
+                self.custom_frame.entry(key).or_default().push((keywords, c.clone()));
+                c
+            }
         };
-        key.blend = match s.blend {
-            1 => Blend::Alpha,
-            2 => Blend::Additive,
-            3 => Blend::Premultiplied,
-            _ => Blend::Opaque,
+        let Some(cm) = cm else { return false };
+        let r = &self.draws[rec];
+        let (gpu, world, normal, tint, receive, tris) =
+            (r.gpu.clone(), r.world, r.normal, r.tint, r.receive_shadows, (r.mesh.indices.len() / 3) as i32);
+        let mut o = ObjectCb::zeroed();
+        o.world = cb::mat(&world);
+        o.world_inv_t = cb::mat(&normal);
+        o.tint = cb::color(tint);
+        o.lod_fade = [1.0, 0.0, if receive { 0.0 } else { 1.0 }, 0.0];
+        let obj_ref = self.push_cb(&o);
+        // A per-renderer property block: this draw's own constants and textures.
+        let own = self.draws[rec].block.as_ref().map(|block| custom::property_values(s, mat, Some(block)));
+        let (props_ref, own_textures) = match own {
+            Some((values, textures)) => {
+                let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
+                (props, Some(self.custom_textures(db, &textures)))
+            }
+            None => (cm.props, None),
         };
-        key.depth_mode = match (s.ztest == 1, s.zwrite) {
-            (false, true) => DepthMode::TestWrite,
-            (false, false) => DepthMode::Test,
-            (true, true) => DepthMode::AlwaysWrite,
-            (true, false) => DepthMode::Off,
-        };
-        let pipeline = self.pipeline(&program, &key);
+        let mut binds = shared(Binds::default())
+            .cb(1, obj_ref)
+            .cb(2, props_ref)
+            .sam(0, &self.samplers.linear.clone())
+            .sam(1, &self.samplers.shadow.clone());
+        for (reg, view, sampler) in own_textures.as_ref().unwrap_or(&cm.textures) {
+            binds = binds.tex(*reg, view).sam(*reg, sampler);
+        }
+        let program = cm.program.program.clone();
+        let pipeline = cm.pipeline.clone();
         let (bind_group, offsets) = self.bind(&program, &binds);
         out.push(Prepared {
             pipeline,
             bind_group,
             offsets,
-            vbs: vec![(gpu.vb.clone(), 0)],
+            vbs: smallvec![(gpu.vb.clone(), 0)],
             ib: Some(gpu.ib.clone()),
             count: gpu.index_count,
             first: 0,
@@ -2443,7 +2671,7 @@ impl Renderer {
             pipeline,
             bind_group,
             offsets,
-            vbs: vec![],
+            vbs: SmallVec::new(),
             ib: None,
             count: 3,
             first: 0,
@@ -2682,7 +2910,7 @@ impl Renderer {
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
-                vbs: vec![stream.clone()],
+                vbs: smallvec![stream.clone()],
                 ib: None,
                 count: d.count,
                 first: d.first,

@@ -122,8 +122,8 @@ pub fn sorting_layer_index(layers: &[String], name: &str) -> i32 {
 pub fn draw_2d_order(scene: &Scene, cam_pos: Vec3, cam_fwd: Vec3, vp: &ViewParams<'_>) -> Vec<ObjectId> {
     struct Item {
         id: ObjectId,
-        dist: f32,
-        key: (i32, i32, i32, i32),
+        /// Sorting group (layer, order), the renderer's own (layer, order), then back to front, then list order.
+        key: (i32, i32, i32, i32, u32, u32),
     }
     let sprites = scene.entries::<SpriteRenderer>();
     let tilemaps = scene.entries::<TilemapRenderer>();
@@ -180,8 +180,13 @@ pub fn draw_2d_order(scene: &Scene, cam_pos: Vec3, cam_fwd: Vec3, vp: &ViewParam
                 t = scene.transform(g).parent();
             }
         }
-        items.push(Item { id, dist, key });
+        let back_to_front = {
+            let b = dist.to_bits();
+            !(if b >> 31 == 1 { !b } else { b | 0x8000_0000 }) // f32::total_cmp order, reversed
+        };
+        let key = (key.0, key.1, key.2, key.3, back_to_front, items.len() as u32);
+        items.push(Item { id, key });
     }
-    items.sort_by(|a, b| a.key.cmp(&b.key).then(b.dist.total_cmp(&a.dist)));
+    items.sort_unstable_by_key(|i| i.key);
     items.into_iter().map(|i| i.id).collect()
 }

@@ -374,6 +374,7 @@ impl Renderer {
         let enabled = |scene: &Scene, c: ObjectId| scene.component(c).is_some_and(|e| e.enabled);
         let mut block = None;
         let mut keywords = Vec::new();
+        let mut bones = Vec::new();
         let (kind, mesh, mat, tint, cast, receive) = if let Some(mid) = scene.find_component::<MeshRenderer>(go)
             && enabled(scene, mid)
         {
@@ -388,6 +389,12 @@ impl Renderer {
             && enabled(scene, sid)
         {
             let sm = scene.get_as::<SkinnedMeshRenderer>(sid).expect("found");
+            // Bone references (`{"$ref": id}`), resolved once: an edit of the renderer makes the record again.
+            let ref_id = |j: &Json| {
+                let r = j.as_object()?.get("$ref")?;
+                r.as_u64().map(|u| u as ObjectId).or_else(|| r.as_i64().map(|i| i as ObjectId))
+            };
+            bones = sm.bones.as_array().map_or_else(Vec::new, |a| a.iter().map(|b| ref_id(b).unwrap_or(0)).collect());
             let mesh = db.load_mesh(&sm.mesh)?;
             if mesh.bind_poses.is_empty() {
                 return None;
@@ -433,25 +440,27 @@ impl Renderer {
             normal,
             block,
             keywords,
+            bones,
             skin: None,
         })
     }
 
-    /// Bone palette and bounds of skinned record `i` from the bone positions; false when it has no bones.
+    /// Bone palette (pushed for this frame's passes) and bounds of skinned record `i` from the bone positions;
+    /// false when it has no bones.
     fn pose_skinned(&mut self, scene: &Scene, i: usize, sid: ObjectId) -> bool {
-        let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(sid) else { return false };
-        let bones = sm.bone_objects(scene);
-        if bones.is_empty() {
+        if scene.get_as::<SkinnedMeshRenderer>(sid).is_none() || self.draws[i].bones.is_empty() {
             return false;
         }
-        let r = self.draws.rec_mut(i);
+        let mut skin = std::mem::take(&mut self.palette);
+        let r = &self.draws[i];
         let mesh = &r.mesh;
         let joints = mesh.bind_poses.len().min(256);
-        let mut skin = vec![cb::mat(&Mat4::IDENTITY); joints];
+        skin.clear();
+        skin.resize(joints, cb::mat(&Mat4::IDENTITY));
         let mut bounds = Aabb::default();
-        for (i, bone) in bones.iter().take(joints).enumerate() {
-            if let Some(b) = bone {
-                let w = scene.local_to_world(*b);
+        for (i, &b) in r.bones.iter().take(joints).enumerate() {
+            if b != 0 && scene.is_alive(b) {
+                let w = scene.local_to_world(b);
                 skin[i] = cb::mat(&(mesh.bind_poses[i] * w));
                 bounds.encapsulate_point(w.translation());
             }
@@ -463,7 +472,9 @@ impl Renderer {
             bounds.encapsulate_point(lo);
             bounds.encapsulate_point(hi);
         }
-        r.skin = Some(Arc::new(skin));
+        let palette = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
+        self.palette = skin;
+        self.draws.rec_mut(i).skin = Some(palette);
         self.draws.set_bounds(i, bounds);
         true
     }
