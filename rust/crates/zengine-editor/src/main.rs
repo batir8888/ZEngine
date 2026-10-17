@@ -2,6 +2,10 @@
 
 zengine_platform::prefer_discrete_gpu!();
 
+/// mimalloc: faster small allocations than the system heap (frame-time temporaries, strings, maps).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = zengine_editor::main_with_args(args);
