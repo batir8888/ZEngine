@@ -1,7 +1,8 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::{Mat4, Vec3};
+use crate::simd::{F4, combine3};
+use crate::{Mat4, Vec3, Vec4};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -37,21 +38,75 @@ impl Aabb {
     pub fn extents(&self) -> Vec3 {
         (self.max - self.min) * 0.5
     }
+    /// Box around the transformed box (affine `mat`): the center moves through the matrix, the extents through its
+    /// absolute 3x3 part (Arvo), which is the same box the eight transformed corners span.
     pub fn transformed(&self, mat: &Mat4) -> Aabb {
-        let mut r = Aabb::default();
         if !self.is_valid() {
-            return r;
+            return Aabb::default();
         }
-        for i in 0..8 {
-            let c = Vec3::new(
-                if i & 1 != 0 { self.max.x } else { self.min.x },
-                if i & 2 != 0 { self.max.y } else { self.min.y },
-                if i & 4 != 0 { self.max.z } else { self.min.z },
-            );
-            r.encapsulate_point(mat.transform_point(c));
-        }
-        r
+        let (c, e) = (self.center(), self.extents());
+        let (r0, r1, r2) = (mat.row(0), mat.row(1), mat.row(2));
+        let c = combine3(c.x, c.y, c.z, r0, r1, r2, mat.row(3));
+        let e = F4::splat(e.x).mul(r0.abs()).add(F4::splat(e.y).mul(r1.abs())).add(F4::splat(e.z).mul(r2.abs()));
+        let (lo, hi) = (c.sub(e).store(), c.add(e).store());
+        Aabb { min: Vec3::new(lo[0], lo[1], lo[2]), max: Vec3::new(hi[0], hi[1], hi[2]) }
     }
+}
+
+/// The six planes of a view frustum, stored plane-per-lane for SIMD tests. A point is inside when
+/// `dot(plane.xyz, p) + plane.w >= 0` for every plane.
+#[derive(Clone, Copy, Debug)]
+pub struct Frustum {
+    /// Left, right, bottom, top, near, far.
+    pub planes: [Vec4; 6],
+    // Two groups of four planes (the last two always pass): x, y, z and w of each.
+    soa: [[[f32; 4]; 4]; 2],
+}
+
+impl Frustum {
+    pub fn new(planes: [Vec4; 6]) -> Frustum {
+        let pass = Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let p: [Vec4; 8] = std::array::from_fn(|i| if i < 6 { planes[i] } else { pass });
+        let soa = std::array::from_fn(|g| {
+            let q = &p[g * 4..g * 4 + 4];
+            [lanes(q, |v| v.x), lanes(q, |v| v.y), lanes(q, |v| v.z), lanes(q, |v| v.w)]
+        });
+        Frustum { planes, soa }
+    }
+
+    /// Frustum of a row-vector view-projection (clip = p * viewProj, depth 0..1).
+    pub fn from_view_proj(m: &Mat4) -> Frustum {
+        let col = |j: usize| Vec4::new(m.m[0][j], m.m[1][j], m.m[2][j], m.m[3][j]);
+        let add = |a: Vec4, b: Vec4| Vec4::new(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        let sub = |a: Vec4, b: Vec4| Vec4::new(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+        let (c0, c1, c2, c3) = (col(0), col(1), col(2), col(3));
+        Frustum::new([add(c3, c0), sub(c3, c0), add(c3, c1), sub(c3, c1), c2, sub(c3, c2)])
+    }
+
+    /// Whether the box is at least partly inside: its corner furthest along each plane normal passes every plane.
+    #[inline]
+    pub fn intersects_aabb(&self, b: &Aabb) -> bool {
+        let (lo, hi) = (b.min, b.max);
+        let (lx, ly, lz) = (F4::splat(lo.x), F4::splat(lo.y), F4::splat(lo.z));
+        let (hx, hy, hz) = (F4::splat(hi.x), F4::splat(hi.y), F4::splat(hi.z));
+        self.soa.iter().all(|[px, py, pz, pw]| {
+            let (px, py, pz) = (F4::load(px), F4::load(py), F4::load(pz));
+            let (vx, vy, vz) = (px.select_ge_zero(hx, lx), py.select_ge_zero(hy, ly), pz.select_ge_zero(hz, lz));
+            px.mul(vx).add(py.mul(vy)).add(pz.mul(vz)).add(F4::load(pw)).all_ge_zero()
+        })
+    }
+
+    /// Whether the sphere is at least partly inside (planes need not be normalized).
+    pub fn intersects_sphere(&self, c: Vec3, r: f32) -> bool {
+        self.planes.iter().all(|p| {
+            let len = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
+            !(len > 1e-8 && (p.x * c.x + p.y * c.y + p.z * c.z + p.w) / len < -r)
+        })
+    }
+}
+
+fn lanes(q: &[Vec4], f: impl Fn(&Vec4) -> f32) -> [f32; 4] {
+    std::array::from_fn(|i| f(&q[i]))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

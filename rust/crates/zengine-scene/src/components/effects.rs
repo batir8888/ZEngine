@@ -60,9 +60,9 @@ impl WindZone {
     /// Every enabled zone on an active object (the first WindZone of each object), in object order.
     pub fn collect(scene: &Scene) -> Vec<WindSource> {
         let mut v = Vec::new();
-        for &go in scene.objects() {
-            if let Some(id) = scene.find_component::<WindZone>(go)
-                && let Some(e) = scene.component(id)
+        // The per-type list, not every object: this runs each frame and most scenes have no wind.
+        for (go, id) in scene.first_of_each::<WindZone>() {
+            if let Some(e) = scene.component(id)
                 && let Some(w) = e.data.downcast_ref::<WindZone>()
                 && e.enabled
                 && scene.active_in_hierarchy(go)

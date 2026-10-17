@@ -3,6 +3,7 @@ use std::ops::Mul;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::simd::{F4, combine3};
 use crate::{Quat, Vec3};
 
 /// Row-major 4x4 matrix used with row vectors (`v * M`).
@@ -22,18 +23,20 @@ impl Default for Mat4 {
 /// `A * B`: apply A first, then B (row-vector convention).
 impl Mul for Mat4 {
     type Output = Mat4;
+    #[inline]
     fn mul(self, b: Mat4) -> Mat4 {
-        let mut r = Mat4::ZERO;
-        for i in 0..4 {
-            for j in 0..4 {
-                let mut s = 0.0;
-                for k in 0..4 {
-                    s += self.m[i][k] * b.m[k][j];
-                }
-                r.m[i][j] = s;
-            }
+        let (b0, b1, b2, b3) = (b.row(0), b.row(1), b.row(2), b.row(3));
+        Mat4 {
+            m: std::array::from_fn(|i| {
+                let a = &self.m[i];
+                F4::splat(a[0])
+                    .mul(b0)
+                    .add(F4::splat(a[1]).mul(b1))
+                    .add(F4::splat(a[2]).mul(b2))
+                    .add(F4::splat(a[3]).mul(b3))
+                    .store()
+            }),
         }
-        r
     }
 }
 
@@ -42,43 +45,36 @@ impl Mat4 {
         Mat4 { m: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] };
     pub const ZERO: Mat4 = Mat4 { m: [[0.0; 4]; 4] };
 
-    pub fn transform_point(&self, v: Vec3) -> Vec3 {
-        let m = &self.m;
-        Vec3::new(
-            v.x * m[0][0] + v.y * m[1][0] + v.z * m[2][0] + m[3][0],
-            v.x * m[0][1] + v.y * m[1][1] + v.z * m[2][1] + m[3][1],
-            v.x * m[0][2] + v.y * m[1][2] + v.z * m[2][2] + m[3][2],
-        )
+    #[inline]
+    pub(crate) fn row(&self, i: usize) -> F4 {
+        F4::load(&self.m[i])
     }
 
+    #[inline]
+    pub fn transform_point(&self, v: Vec3) -> Vec3 {
+        let r = combine3(v.x, v.y, v.z, self.row(0), self.row(1), self.row(2), self.row(3)).store();
+        Vec3::new(r[0], r[1], r[2])
+    }
+
+    #[inline]
     pub fn transform_dir(&self, v: Vec3) -> Vec3 {
-        let m = &self.m;
-        Vec3::new(
-            v.x * m[0][0] + v.y * m[1][0] + v.z * m[2][0],
-            v.x * m[0][1] + v.y * m[1][1] + v.z * m[2][1],
-            v.x * m[0][2] + v.y * m[1][2] + v.z * m[2][2],
-        )
+        let (x, y, z) = (F4::splat(v.x).mul(self.row(0)), F4::splat(v.y).mul(self.row(1)), F4::splat(v.z).mul(self.row(2)));
+        let r = x.add(y).add(z).store();
+        Vec3::new(r[0], r[1], r[2])
     }
 
     /// Projects a point and performs the perspective divide.
+    #[inline]
     pub fn project(&self, v: Vec3) -> Vec3 {
-        let m = &self.m;
-        let x = v.x * m[0][0] + v.y * m[1][0] + v.z * m[2][0] + m[3][0];
-        let y = v.x * m[0][1] + v.y * m[1][1] + v.z * m[2][1] + m[3][1];
-        let z = v.x * m[0][2] + v.y * m[1][2] + v.z * m[2][2] + m[3][2];
-        let w = v.x * m[0][3] + v.y * m[1][3] + v.z * m[2][3] + m[3][3];
+        let [x, y, z, w] = combine3(v.x, v.y, v.z, self.row(0), self.row(1), self.row(2), self.row(3)).store();
         let iw = if w.abs() > 1e-8 { 1.0 / w } else { 0.0 };
         Vec3::new(x * iw, y * iw, z * iw)
     }
 
+    #[inline]
     pub fn transposed(&self) -> Mat4 {
-        let mut r = Mat4::ZERO;
-        for i in 0..4 {
-            for j in 0..4 {
-                r.m[i][j] = self.m[j][i];
-            }
-        }
-        r
+        let t = F4::transpose([self.row(0), self.row(1), self.row(2), self.row(3)]);
+        Mat4 { m: t.map(F4::store) }
     }
 
     pub fn translation(&self) -> Vec3 {
@@ -191,9 +187,45 @@ impl Mat4 {
         (t, Quat::from_basis(n0, n1, n2), s)
     }
 
+    /// Whether the last column is (0, 0, 0, 1): rotation, scale, shear and translation, no projection.
+    #[inline]
+    pub fn is_affine(&self) -> bool {
+        let m = &self.m;
+        m[0][3] == 0.0 && m[1][3] == 0.0 && m[2][3] == 0.0 && m[3][3] == 1.0
+    }
+
     /// General inverse; a singular matrix yields the identity.
-    #[rustfmt::skip]
     pub fn inverse(&self) -> Mat4 {
+        if self.is_affine() { self.inverse_affine() } else { self.inverse_general() }
+    }
+
+    /// Inverse of an affine matrix: the 3x3 part through cross products (its adjugate), then the translation.
+    fn inverse_affine(&self) -> Mat4 {
+        let m = &self.m;
+        let a = Vec3::new(m[0][0], m[0][1], m[0][2]);
+        let b = Vec3::new(m[1][0], m[1][1], m[1][2]);
+        let c = Vec3::new(m[2][0], m[2][1], m[2][2]);
+        let bc = b.cross(c);
+        let det = a.dot(bc);
+        if det.abs() < 1e-20 {
+            return Mat4::IDENTITY; // singular -> identity
+        }
+        let (ca, ab) = (c.cross(a), a.cross(b));
+        // Columns of the inverse 3x3 are (b x c, c x a, a x b) / det.
+        let id = F4::splat(1.0 / det);
+        let [r0, r1, r2, _] = F4::transpose([
+            F4::new(bc.x, bc.y, bc.z, 0.0),
+            F4::new(ca.x, ca.y, ca.z, 0.0),
+            F4::new(ab.x, ab.y, ab.z, 0.0),
+            F4::splat(0.0),
+        ]);
+        let (r0, r1, r2) = (r0.mul(id), r1.mul(id), r2.mul(id));
+        let t = combine3(m[3][0], m[3][1], m[3][2], r0, r1, r2, F4::splat(0.0)).store();
+        Mat4 { m: [r0.store(), r1.store(), r2.store(), [-t[0], -t[1], -t[2], 1.0]] }
+    }
+
+    #[rustfmt::skip]
+    fn inverse_general(&self) -> Mat4 {
         let a: [f32; 16] = std::array::from_fn(|i| self.m[i / 4][i % 4]);
         let mut inv = [0.0f32; 16];
         inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];

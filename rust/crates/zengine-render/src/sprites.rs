@@ -1,6 +1,6 @@
 //! LOD selection (FR-GFX-10) and 2D drawing order of sprites and tilemaps.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use zengine_assets::AssetDatabase;
 use zengine_core::{Json, ObjectId};
@@ -13,7 +13,7 @@ use crate::renderer::ViewParams;
 /// Objects hidden by their LOD group, and cross-fade amounts: object -> (kept part, complementary).
 #[derive(Default)]
 pub struct LodState {
-    pub hidden: HashSet<ObjectId>,
+    pub hidden: zengine_core::FastSet<ObjectId>,
     pub fade: HashMap<ObjectId, (f32, bool)>,
 }
 

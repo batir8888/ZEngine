@@ -651,8 +651,8 @@ impl AudioSystem {
             (e.enabled && scene.active_in_hierarchy(e.owner)).then_some(e.owner)
         });
         if lt.is_none() {
-            for &go in scene.objects() {
-                if scene.find_component::<Camera>(go).is_some() && scene.active_in_hierarchy(go) {
+            for (go, _) in scene.first_of_each::<Camera>() {
+                if scene.active_in_hierarchy(go) {
                     lt = Some(go);
                     if scene.get(go).is_some_and(|o| o.tag == "MainCamera") {
                         break;

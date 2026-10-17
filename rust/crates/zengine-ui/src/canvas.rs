@@ -387,8 +387,8 @@ impl UiSystem {
 
         // Root canvases (a Canvas below another Canvas is part of the parent's tree).
         let mut canvases: Vec<(i32, ObjectId)> = Vec::new();
-        for &go in scene.objects() {
-            let Some(cv) = scene.get_component::<Canvas>(go) else { continue };
+        for (go, cid) in scene.first_of_each::<Canvas>() {
+            let Some(cv) = scene.get_as::<Canvas>(cid) else { continue };
             if !scene.active_in_hierarchy(go) {
                 continue;
             }

@@ -1,6 +1,6 @@
 //! GPU copies of meshes and textures (kept while the asset is alive), samplers, and fallback textures.
 
-use std::collections::HashMap;
+use zengine_core::FastMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -51,12 +51,12 @@ pub struct SamplerRef {
 
 /// Keyed by the address of the shared asset; the weak pointer tells when it was dropped.
 pub struct Cache<A, G> {
-    map: HashMap<usize, (Weak<A>, Arc<G>)>,
+    map: FastMap<usize, (Weak<A>, Arc<G>)>,
 }
 
 impl<A, G> Default for Cache<A, G> {
     fn default() -> Self {
-        Cache { map: HashMap::new() }
+        Cache { map: FastMap::default() }
     }
 }
 
@@ -213,7 +213,7 @@ pub fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &Texture)
 
 /// Samplers by import settings (filter, wrap, anisotropy), plus the fixed ones of the renderer.
 pub struct Samplers {
-    cache: HashMap<(i32, i32, i32), SamplerRef>,
+    cache: FastMap<(i32, i32, i32), SamplerRef>,
     pub linear: SamplerRef,
     pub shadow: SamplerRef,
     pub ui: SamplerRef,
@@ -229,7 +229,7 @@ impl Samplers {
         let border = device.features().contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
         let shadow_mode = if border { wgpu::AddressMode::ClampToBorder } else { wgpu::AddressMode::ClampToEdge };
         Samplers {
-            cache: HashMap::new(),
+            cache: FastMap::default(),
             linear: make(
                 device,
                 &wgpu::SamplerDescriptor {

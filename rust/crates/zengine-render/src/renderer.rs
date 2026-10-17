@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{Json, ObjectId, log_error, log_info};
-use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, Vec4, clamp, lerp};
+use zengine_math::{Aabb, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
@@ -321,34 +321,6 @@ impl ShadowMap {
         }));
         ShadowMap { layers, array, _texture: texture }
     }
-}
-
-/// Frustum planes of a row-vector view-projection (clip = p * viewProj, depth 0..1); a point is inside when
-/// dot(plane.xyz, p) + plane.w >= 0 for all six.
-fn frustum_planes(m: &Mat4) -> [Vec4; 6] {
-    let col = |j: usize| Vec4::new(m.m[0][j], m.m[1][j], m.m[2][j], m.m[3][j]);
-    let add = |a: Vec4, b: Vec4| Vec4::new(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
-    let sub = |a: Vec4, b: Vec4| Vec4::new(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
-    let (c0, c1, c2, c3) = (col(0), col(1), col(2), col(3));
-    [add(c3, c0), sub(c3, c0), add(c3, c1), sub(c3, c1), c2, sub(c3, c2)]
-}
-
-pub(crate) fn box_in_planes(planes: &[Vec4; 6], b: &Aabb) -> bool {
-    planes.iter().all(|p| {
-        let v = Vec3::new(
-            if p.x >= 0.0 { b.max.x } else { b.min.x },
-            if p.y >= 0.0 { b.max.y } else { b.min.y },
-            if p.z >= 0.0 { b.max.z } else { b.min.z },
-        );
-        p.x * v.x + p.y * v.y + p.z * v.z + p.w >= 0.0
-    })
-}
-
-fn sphere_in_planes(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
-    planes.iter().all(|p| {
-        let len = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
-        !(len > 1e-8 && (p.x * c.x + p.y * c.y + p.z * c.z + p.w) / len < -r)
-    })
 }
 
 fn clamp_point(c: Vec3, b: &Aabb) -> Vec3 {
@@ -931,13 +903,11 @@ impl Renderer {
                 && scene.component(mid).is_some_and(|e| e.enabled)
             {
                 let mr = scene.get_as::<MeshRenderer>(mid).expect("found");
-                let (mesh_ref, mat_ref, tint, cast, recv) =
-                    (mr.mesh.clone(), mr.material.clone(), mr.tint, mr.cast_shadows, mr.receive_shadows);
                 if mr.property_block.as_object().is_some_and(|o| !o.is_empty()) {
                     block = Some(mr.property_block.clone());
                 }
                 keywords = mr.keywords.clone();
-                (db.load_mesh(&mesh_ref), db.load_material(&mat_ref), tint, cast, recv)
+                (db.load_mesh(&mr.mesh), db.load_material(&mr.material), mr.tint, mr.cast_shadows, mr.receive_shadows)
             } else if let Some(sid) = scene.find_component::<SkinnedMeshRenderer>(go)
                 && scene.component(sid).is_some_and(|e| e.enabled)
             {
@@ -1046,13 +1016,13 @@ impl Renderer {
         let mut frame = FrameCb::zeroed();
         frame.view_proj = cb::mat(view_proj);
         let frame_ref = self.push_cb(&frame);
-        let planes = frustum_planes(view_proj);
+        let frustum = Frustum::from_view_proj(view_proj);
         let visible = |r: &DrawRec| {
             if !r.cast_shadows {
                 return false;
             }
             if r.bounds.is_valid() {
-                if !box_in_planes(&planes, &r.bounds) {
+                if !frustum.intersects_aabb(&r.bounds) {
                     return false;
                 }
                 if let Some((c, radius)) = cull
@@ -1345,7 +1315,7 @@ impl Renderer {
             }
         }
         let view_proj = vp.view * vp.proj;
-        let planes = frustum_planes(&view_proj);
+        let frustum = Frustum::from_view_proj(&view_proj);
         let do_shadow =
             vp.shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
         let mut f = FrameCb::zeroed();
@@ -1368,7 +1338,7 @@ impl Renderer {
                         && l.shadows
                         && l.strength > 0.0
                         && l.range > 0.0
-                        && sphere_in_planes(&planes, l.pos, l.range)
+                        && frustum.intersects_sphere(l.pos, l.range)
                 })
                 .collect();
             candidates.sort_by(|&a, &b| {
@@ -1571,7 +1541,7 @@ impl Renderer {
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
         for (i, r) in self.frame_draws.iter().enumerate() {
-            if r.bounds.is_valid() && !box_in_planes(&planes, &r.bounds) {
+            if r.bounds.is_valid() && !frustum.intersects_aabb(&r.bounds) {
                 self.stats.culled += 1;
                 continue;
             }
@@ -1890,7 +1860,7 @@ impl Renderer {
                 if scene.get_as::<TilemapRenderer>(id).is_some() {
                     // Tilemap: one quad per cell, batched by texture.
                     let t = &mut self.tilemaps;
-                    crate::tilemaps::append_tilemap(t, db, scene, id, now, &planes, &mut verts, &mut batches);
+                    crate::tilemaps::append_tilemap(t, db, scene, id, now, &frustum, &mut verts, &mut batches);
                     continue;
                 }
                 let world = scene.local_to_world(go);

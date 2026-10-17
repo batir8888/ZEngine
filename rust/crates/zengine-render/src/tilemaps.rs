@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::ObjectId;
-use zengine_math::{Aabb, Color, Mat4, Vec3, Vec4};
+use zengine_math::{Aabb, Color, Frustum, Mat4, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, Tilemap, TilemapRenderer, grid_of, tile_key, tile_key_x,
@@ -20,7 +20,6 @@ use zengine_scene::components::{
 use zengine_tilemap::{Resolved, frame_at, library, resolved_cells};
 
 use crate::cb::{self, SpriteVertex};
-use crate::renderer::box_in_planes;
 
 /// A run of sprite-pass vertices: (texture, point filter, vertex count).
 pub(crate) type SpriteBatch = (Option<Arc<Texture>>, bool, u32);
@@ -193,7 +192,7 @@ pub(crate) fn append_tilemap(
     scene: &mut Scene,
     tr: ObjectId,
     now: f32,
-    frustum: &[Vec4; 6],
+    frustum: &Frustum,
     verts: &mut Vec<SpriteVertex>,
     batches: &mut Vec<SpriteBatch>,
 ) {
@@ -276,7 +275,7 @@ pub(crate) fn append_tilemap(
         }
     }
     for ch in &mut cache.chunks {
-        if ch.bounds.is_valid() && !box_in_planes(frustum, &ch.bounds) {
+        if ch.bounds.is_valid() && !frustum.intersects_aabb(&ch.bounds) {
             continue;
         }
         if ch.animated && !stale {
