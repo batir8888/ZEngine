@@ -23,3 +23,23 @@ pub use watcher::DirectoryWatcher;
 pub use window::Window;
 /// The window system crate, for code that handles raw window events ([`window::MessageHook`]: the editor's UI).
 pub use winit;
+
+/// Hybrid-graphics laptops (NVIDIA Optimus, AMD PowerXpress): asks the driver to run the process on the discrete
+/// GPU. The drivers look for these variables among the executable's exports, so the macro goes in the binary crate's
+/// `main.rs` and its `build.rs` exports them (`/EXPORT:` on MSVC). The C++ engine got the same through D3D11 on the
+/// high-performance DXGI adapter; with Vulkan the driver otherwise profiles the process as an integrated-GPU one.
+#[macro_export]
+macro_rules! prefer_discrete_gpu {
+    () => {
+        #[cfg(windows)]
+        #[allow(non_upper_case_globals)]
+        #[unsafe(no_mangle)]
+        #[used]
+        pub static NvOptimusEnablement: u32 = 1;
+        #[cfg(windows)]
+        #[allow(non_upper_case_globals)]
+        #[unsafe(no_mangle)]
+        #[used]
+        pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+    };
+}

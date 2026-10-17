@@ -64,25 +64,7 @@ fn user_data_dir_uncreated() -> PathBuf {
     if let Some(d) = THREAD_USER_DIR.with_borrow(Clone::clone) {
         return d;
     }
-    let over = zengine_platform::os::get_env("ZENGINE_EDITOR_USER_DIR");
-    if !over.is_empty() {
-        return PathBuf::from(over);
-    }
-    #[cfg(windows)]
-    {
-        let appdata = zengine_platform::os::get_env("APPDATA");
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("ZEngine");
-        }
-        std::env::temp_dir().join("ZEngine")
-    }
-    #[cfg(not(windows))]
-    {
-        let xdg = zengine_platform::os::get_env("XDG_CONFIG_HOME");
-        let base =
-            if xdg.is_empty() { zengine_platform::os::home_directory().join(".config") } else { PathBuf::from(xdg) };
-        if base.as_os_str().is_empty() { std::env::temp_dir().join("ZEngine") } else { base.join("ZEngine") }
-    }
+    zengine_platform::os::user_data_dir()
 }
 
 /// Documents\ZEngine Projects.

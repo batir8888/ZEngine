@@ -89,6 +89,12 @@ fn command_line() {
     // A malformed number keeps the default; a missing value too.
     let a = Args::parse(["x", "--frames", "many", "--width"], exe);
     assert_eq!((a.frames, a.width), (-1, 1280));
+
+    assert_eq!(Args::parse(["x"], exe).fps, None);
+    assert_eq!(Args::parse(["x", "--fps", "-1"], exe).fps, Some(-1));
+    assert_eq!(Args::parse(["x", "--fps", "240"], exe).fps, Some(240));
+    let a = Args::parse(["x", "--show-fps", "--fullscreen"], exe);
+    assert!(a.show_fps && a.fullscreen);
 }
 
 #[test]

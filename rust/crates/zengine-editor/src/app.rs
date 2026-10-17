@@ -2146,7 +2146,11 @@ impl EditorApp {
         let (ok, _msg) = self.build_player(&out);
         let exe = self.build_pipeline.last_build_exe.clone();
         if ok && !exe.as_os_str().is_empty() {
-            platform::open_with_shell(&exe);
+            // The game paces frames like the editor does (Preferences -> FPS limit).
+            let fps = self.prefs.frame_limit.to_string();
+            if !zengine_platform::os::spawn_detached(&exe, &["--fps", &fps]) {
+                platform::open_with_shell(&exe);
+            }
         } else {
             self.show.build = true;
             self.set_status("Build failed — see Build Settings", 2);
