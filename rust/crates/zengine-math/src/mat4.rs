@@ -58,7 +58,8 @@ impl Mat4 {
 
     #[inline]
     pub fn transform_dir(&self, v: Vec3) -> Vec3 {
-        let (x, y, z) = (F4::splat(v.x).mul(self.row(0)), F4::splat(v.y).mul(self.row(1)), F4::splat(v.z).mul(self.row(2)));
+        let (x, y, z) =
+            (F4::splat(v.x).mul(self.row(0)), F4::splat(v.y).mul(self.row(1)), F4::splat(v.z).mul(self.row(2)));
         let r = x.add(y).add(z).store();
         Vec3::new(r[0], r[1], r[2])
     }

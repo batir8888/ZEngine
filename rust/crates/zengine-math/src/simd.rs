@@ -69,7 +69,12 @@ mod imp {
                 let t1 = _mm_unpacklo_ps(r[2].0, r[3].0); // c0 d0 c1 d1
                 let t2 = _mm_unpackhi_ps(r[0].0, r[1].0); // a2 b2 a3 b3
                 let t3 = _mm_unpackhi_ps(r[2].0, r[3].0); // c2 d2 c3 d3
-                [F4(_mm_movelh_ps(t0, t1)), F4(_mm_movehl_ps(t1, t0)), F4(_mm_movelh_ps(t2, t3)), F4(_mm_movehl_ps(t3, t2))]
+                [
+                    F4(_mm_movelh_ps(t0, t1)),
+                    F4(_mm_movehl_ps(t1, t0)),
+                    F4(_mm_movelh_ps(t2, t3)),
+                    F4(_mm_movehl_ps(t3, t2)),
+                ]
             }
         }
     }
