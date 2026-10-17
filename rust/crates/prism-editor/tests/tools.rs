@@ -9,7 +9,9 @@ use prism_editor::app::{Args, Dialog, EditorApp};
 use prism_editor::gui;
 use prism_editor::panels::build_pipeline::{BuildReport, player_file_name};
 use prism_editor::panels::dev_tools_uitk::{aggregate_status, script_location};
+use prism_editor::panels::profiler_window::{SortBy, State as ProfilerState, build_rows, frame_stats};
 use prism_math::Vec2;
+use prism_platform::Profiler;
 use prism_ui::uitk::{Button, Element, Event, EventType, Foldout, Label, TextField};
 
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
@@ -353,14 +355,97 @@ fn memory_profiler_captures_snapshots() {
 }
 
 #[test]
+fn profiler_call_tree_rows() {
+    let mut p = Profiler::default();
+    p.add_in("Render.Scene", None, 4.0);
+    p.add_in("Render.Gather", Some("Render.Scene"), 1.0);
+    p.add_in("Engine.Tick", None, 2.0);
+    p.add("Idle", 0.0);
+    p.add("GPU.Opaque", 0.5);
+    p.add("GPU.Post", 0.25);
+    p.add("Frame", 10.0);
+    p.next_frame();
+    let mut st = ProfilerState::default();
+    let tree = |st: &ProfilerState| -> Vec<(String, u32)> {
+        build_rows(&p, st, 0).into_iter().map(|r| (r.label, r.depth)).collect()
+    };
+    let expect = |v: &[(&str, u32)]| v.iter().map(|&(k, d)| (k.to_string(), d)).collect::<Vec<_>>();
+    // Top-level scopes under "Frame", GPU passes in their group, idle scopes hidden, sorted by total.
+    assert_eq!(
+        tree(&st),
+        expect(&[
+            ("Frame", 0),
+            ("Render.Scene", 1),
+            ("Gather", 2),
+            ("Engine.Tick", 1),
+            ("GPU", 0),
+            ("Opaque", 1),
+            ("Post", 1)
+        ])
+    );
+    let rows = build_rows(&p, &st, 0);
+    let row = |k: &str| rows.iter().find(|r| r.key == k).unwrap().clone();
+    assert_eq!((row("Frame").self_ms, row("Render.Scene").self_ms), (4.0, 3.0));
+    assert_eq!((row("GPU").total, row("GPU").group, row("Frame").has_children), (0.75, true, true));
+    st.collapsed.insert("Frame".into());
+    assert_eq!(tree(&st), expect(&[("Frame", 0), ("GPU", 0), ("Opaque", 1), ("Post", 1)]));
+    // A filter shows the matches with their ancestors, collapsed or not.
+    st.filter = "gath".into();
+    assert_eq!(tree(&st), expect(&[("Frame", 0), ("Render.Scene", 1), ("Gather", 2)]));
+    st.filter.clear();
+    st.hierarchy = false;
+    st.hide_idle = false;
+    st.sort_by(SortBy::Name);
+    let names: Vec<String> = build_rows(&p, &st, 0).into_iter().map(|r| r.key).collect();
+    assert_eq!(names, ["Engine.Tick", "Frame", "GPU.Opaque", "GPU.Post", "Idle", "Render.Gather", "Render.Scene"]);
+    st.sort_by(SortBy::Name);
+    assert_eq!(build_rows(&p, &st, 0)[0].key, "Render.Scene");
+    let s = frame_stats(&p, 0, 1000.0 / 60.0);
+    assert_eq!((s.frames, s.shown, s.peak, s.over_budget, s.gpu), (1, 10.0, 10.0, 0, 0.75));
+}
+
+#[test]
 fn profiler_and_shortcuts_windows() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path());
     app.show.profiler = true;
-    app.show.shortcuts = true;
     frames(&mut app, 4);
     let root = window_root(&app, "Profiler");
-    assert!(labels(root).iter().any(|l| l.starts_with("Frame time (peak")), "{:?}", labels(root));
+    let has_prefix = |root: Element, p: &str| labels(root).iter().any(|l| l.starts_with(p));
+    assert!(has_prefix(root, "Frame time (peak"), "{:?}", labels(root));
+    assert!(has_prefix(root, "Avg ") && has_prefix(root, "P99 "), "{:?}", labels(root));
+    assert!(has_label(root, "Total ms ↓"), "{:?}", labels(root));
+    // Selecting a frame pauses recording and shows that frame; Live goes back. (`frame` does not close profiler
+    // frames, the main loop does.)
+    {
+        let mut p = Profiler::get();
+        for _ in 0..4 {
+            p.add("Frame", 5.0);
+            p.next_frame();
+        }
+    }
+    app.select_profiler_frame(Some(2));
+    assert!(app.profiler_paused);
+    frames(&mut app, 2);
+    assert!(has_prefix(root, "Frame -2: "), "{:?}", labels(root));
+    click(button(root, "Live"));
+    frames(&mut app, 1);
+    assert!(!app.profiler_paused && app.profiler_window.selected_frame.is_none());
+    // A header sorts the table.
+    let header = root.query("", "prof-sortable", "").into_iter().find(|l| l.text() == "Self ms").expect("header");
+    let mut ev = Event::new(EventType::PointerDown);
+    ev.target = Some(header);
+    header.send_event(&mut ev);
+    frames(&mut app, 2);
+    assert_eq!(app.profiler_window.sort, SortBy::SelfTime);
+    assert!(has_label(root, "Self ms ↓"), "{:?}", labels(root));
+    // Export writes the history as CSV.
+    let csv = dir.path().join("profiler.csv");
+    assert!(app.export_profiler_csv(&csv));
+    assert!(std::fs::read_to_string(&csv).unwrap().starts_with("frame,"));
+    app.show.profiler = false;
+    app.show.shortcuts = true;
+    frames(&mut app, 4);
     // Shortcuts: a row per command; the filter narrows them; a click starts capturing.
     let root = window_root(&app, "Shortcuts");
     assert!(root.query("", "sc-key", "").len() > 1);

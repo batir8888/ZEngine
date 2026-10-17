@@ -1314,10 +1314,14 @@ impl EditorApp {
             if self.bench.is_none() || self.args.paced {
                 self.pace_frame();
             }
-            if !self.profiler_paused || self.bench.is_some() {
+            {
                 let mut p = prism_platform::Profiler::get();
-                p.add("Frame", self.delta_time as f64 * 1000.0);
-                p.next_frame();
+                if !self.profiler_paused || self.bench.is_some() {
+                    p.add("Frame", self.delta_time as f64 * 1000.0);
+                    p.next_frame();
+                } else {
+                    p.discard_frame();
+                }
             }
             prism_platform::input::new_frame();
             if self.bench.is_some() {
