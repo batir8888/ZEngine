@@ -21,6 +21,6 @@ mod tilemaps;
 pub mod uniforms;
 
 pub use capture::FrameEvent;
-pub use gpu::Gpu;
+pub use gpu::{Gpu, GraphicsApi};
 pub use renderer::{DrawMode, Renderer, RendererStats, UiBatch, UiDrawData, UiVertex, ViewParams};
 pub use target::RenderTarget;
