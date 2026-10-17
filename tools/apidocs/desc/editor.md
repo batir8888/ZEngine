@@ -1,11 +1,11 @@
-@@ PrismEditor.AssetDatabase
+@@ ZEngineEditor.AssetDatabase
 # static class AssetDatabase
 summary: Статический доступ к базе ассетов проекта: обновление, поиск по фильтру, перевод между путём и GUID, создание папок.
 remarks: Пути указываются относительно корня проекта с прямыми слэшами (`Assets/Textures/Hero.png`). В отличие от Unity, API не содержит загрузки (`LoadAssetAtPath`), создания и удаления ассетов; `ImportAsset` и `SaveAssets` сводятся к обновлению базы либо ничего не делают.
 example: Поиск ассетов и создание папки
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class AssetTools
 {
@@ -43,7 +43,7 @@ GetAllAssetPaths: Возвращает пути всех ассетов базы
 # public static string[] FindAssets(string filter, string[]? searchInFolders = null)
 FindAssets: Ищет ассеты и возвращает их GUID. `filter` — слова через пробел (все должны входить в имя файла без расширения, без учёта регистра) и токены `t:Тип` (`Scene`, `Material`, `Script`, `Prefab`, `Texture2D` …); `searchInFolders` ограничивает поиск перечисленными папками и их вложенными папками.
 
-@@ PrismEditor.AssetImporters.AssetImportContext
+@@ ZEngineEditor.AssetImporters.AssetImportContext
 # sealed class AssetImportContext
 summary: Контекст одного импорта, который получает `ScriptedImporter.OnImportAsset`: даёт путь исходного файла и позволяет добавить к ассету вложенные объекты (меши, текстуры, материалы, текст).
 remarks: Допустимые типы вложенных объектов — `Mesh`, `Texture2D`, `Material`, `TextAsset`. Вложенные объекты доступны по ссылке `<guid>#<идентификатор>`. Если импортёр вызвал `LogImportError` или выбросил исключение, импорт считается неудачным и артефакты не записываются.
@@ -68,15 +68,15 @@ LogImportError: Пишет ошибку в Console с префиксом пут�
 # public void LogImportWarning(string msg)
 LogImportWarning: Пишет предупреждение в Console с префиксом пути ассета; импорт не прерывается.
 
-@@ PrismEditor.AssetImporters.AssetImporter
+@@ ZEngineEditor.AssetImporters.AssetImporter
 # abstract class AssetImporter
 summary: Базовый класс настроек импорта ассета. Настройки хранятся в секции `importer` файла `.meta` ассета; экземпляр получают через `AssetImporter.GetAtPath`.
 remarks: `GetAtPath` создаёт только встроенные импортёры по расширению файла: `TextureImporter` (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tga`, `.psd`, `.gif`, `.hdr`), `ModelImporter` (`.gltf`, `.glb`), `AudioImporter` (`.wav`, `.mp3`, `.flac`, `.ogg`); для остальных возвращает `null`. Собственные наследники не поддерживаются — для своих форматов используйте `ScriptedImporter`.
 example: Изменение настроек импорта текстуры
 ```csharp
-using PrismEngine;
-using PrismEditor;
-using PrismEditor.AssetImporters;
+using ZEngine;
+using ZEngineEditor;
+using ZEngineEditor.AssetImporters;
 
 static class TextureTools
 {
@@ -107,14 +107,14 @@ Get: Читает настройку по ключу из `.meta`; возвра�
 # protected void Set<T>(string key, T? value)
 Set: Записывает настройку по ключу в набор настроек и помечает импортёр изменённым (на диск попадёт при `SaveAndReimport`).
 
-@@ PrismEditor.AssetImporters.AssetPostprocessor
+@@ ZEngineEditor.AssetImporters.AssetPostprocessor
 # class AssetPostprocessor
 summary: Базовый класс для реакции на импорт ассетов: наследник получает вызовы до загрузки нового или переимпортируемого ассета и после пакета импортов.
 remarks: Методы находятся по имени через рефлексию, поэтому не требуют `override`. Экземплярные без параметров, любой доступности: `OnPreprocessAsset` (любой ассет), `OnPreprocessTexture`, `OnPreprocessModel`, `OnPreprocessAudio` (в них меняют настройки `assetImporter`; изменённые настройки сохраняются и ассет переимпортируется). Статический `OnPostprocessAllAssets(string[] imported, string[] deleted, string[] moved, string[] movedFrom)` вызывается после пакета. Методов `OnPostprocess*` для отдельных типов нет.
 example: Принудительная настройка текстур по имени
 ```csharp
-using PrismEngine;
-using PrismEditor.AssetImporters;
+using ZEngine;
+using ZEngineEditor.AssetImporters;
 
 public class TexturePostprocessor : AssetPostprocessor
 {
@@ -148,7 +148,7 @@ LogWarning: Пишет предупреждение в Console с префикс
 # public void LogError(string message)
 LogError: Пишет ошибку в Console с префиксом пути ассета.
 
-@@ PrismEditor.AssetImporters.AudioClipLoadType
+@@ ZEngineEditor.AssetImporters.AudioClipLoadType
 # enum AudioClipLoadType
 summary: Способ загрузки аудиоклипа в память (настройка `AudioImporter.loadType`).
 members:
@@ -159,7 +159,7 @@ CompressedInMemory: Клип хранится в памяти сжатым и р
 # Streaming = 2
 Streaming: Клип читается с диска потоком во время воспроизведения (длинные клипы, музыка).
 
-@@ PrismEditor.AssetImporters.AudioImporter
+@@ ZEngineEditor.AssetImporters.AudioImporter
 # sealed class AudioImporter : AssetImporter
 summary: Настройки импорта звукового файла (`.wav`, `.mp3`, `.flac`, `.ogg`). Получают через `AssetImporter.GetAtPath`.
 members:
@@ -170,7 +170,7 @@ forceToMono: Преобразовывать клип в моно. По умол�
 # public AudioClipLoadType loadType { get; set; }
 loadType: Способ загрузки клипа в память. По умолчанию `DecompressOnLoad`.
 
-@@ PrismEditor.AssetImporters.ModelImporter
+@@ ZEngineEditor.AssetImporters.ModelImporter
 # sealed class ModelImporter : AssetImporter
 summary: Настройки импорта модели (`.gltf`, `.glb`). Получают через `AssetImporter.GetAtPath`; после изменения вызывают `SaveAndReimport`.
 members:
@@ -193,7 +193,7 @@ importAnimation: Импортировать анимационные клипы 
 # public ModelImporterMaterialImportMode materialImportMode { get; set; }
 materialImportMode: Как импортировать материалы: `None` — не создавать, `ImportViaMaterialDescription` — по описаниям материалов из файла. По умолчанию `ImportViaMaterialDescription`.
 
-@@ PrismEditor.AssetImporters.ModelImporterAnimationType
+@@ ZEngineEditor.AssetImporters.ModelImporterAnimationType
 # enum ModelImporterAnimationType
 summary: Тип анимации импортируемой модели (`ModelImporter.animationType`).
 members:
@@ -202,7 +202,7 @@ None: Анимация не импортируется.
 # Generic = 1
 Generic: Общий (Generic) тип анимации. Значение по умолчанию.
 
-@@ PrismEditor.AssetImporters.ModelImporterMaterialImportMode
+@@ ZEngineEditor.AssetImporters.ModelImporterMaterialImportMode
 # enum ModelImporterMaterialImportMode
 summary: Режим импорта материалов модели (`ModelImporter.materialImportMode`).
 members:
@@ -211,7 +211,7 @@ None: Материалы не создаются.
 # ImportViaMaterialDescription = 1
 ImportViaMaterialDescription: Материалы создаются по описаниям из файла модели. Значение по умолчанию.
 
-@@ PrismEditor.AssetImporters.ModelImporterNormals
+@@ ZEngineEditor.AssetImporters.ModelImporterNormals
 # enum ModelImporterNormals
 summary: Источник нормалей при импорте модели (`ModelImporter.importNormals`).
 members:
@@ -220,15 +220,15 @@ Import: Нормали берутся из файла модели. Значен
 # Calculate = 1
 Calculate: Нормали вычисляются по геометрии с учётом `normalSmoothingAngle`.
 
-@@ PrismEditor.AssetImporters.ScriptedImporter
+@@ ZEngineEditor.AssetImporters.ScriptedImporter
 # abstract class ScriptedImporter
 summary: Базовый класс импортёра собственного формата файла: превращает исходный файл в меши, текстуры, материалы и текст.
 remarks: Класс нужно пометить `[ScriptedImporter(версия, "расширение")]`. Результаты добавляются через `AssetImportContext.AddObjectToAsset`; к ним обращаются по `<guid>#<идентификатор>`. При изменении `version` все ассеты формата переимпортируются. Экземпляр создаётся на каждый импорт.
 example: Импортёр текстового формата в меш
 ```csharp
 using System.IO;
-using PrismEngine;
-using PrismEditor.AssetImporters;
+using ZEngine;
+using ZEngineEditor.AssetImporters;
 
 [ScriptedImporter(1, "tri")]                 // версия: при изменении всё переимпортируется
 public class TriangleImporter : ScriptedImporter
@@ -257,7 +257,7 @@ assetPath: Путь импортируемого файла относитель
 # public abstract void OnImportAsset(AssetImportContext ctx)
 OnImportAsset: Выполняет импорт: читает исходный файл и добавляет результаты в `ctx`. Исключение или `ctx.LogImportError` помечает импорт как неудачный.
 
-@@ PrismEditor.AssetImporters.ScriptedImporterAttribute
+@@ ZEngineEditor.AssetImporters.ScriptedImporterAttribute
 # sealed class ScriptedImporterAttribute : Attribute
 summary: Помечает класс-наследник `ScriptedImporter` и задаёт версию импортёра и расширения файлов, которые он обрабатывает.
 members:
@@ -271,7 +271,7 @@ fileExtensions: Расширения файлов, за которые отве�
 # public int importQueuePriority
 importQueuePriority: Приоритет в очереди импорта. Значение хранится, но в текущей реализации порядок импорта не меняет.
 
-@@ PrismEditor.AssetImporters.TextureImporter
+@@ ZEngineEditor.AssetImporters.TextureImporter
 # sealed class TextureImporter : AssetImporter
 summary: Настройки импорта текстуры (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tga`, `.psd`, `.gif`, `.hdr`). Получают через `AssetImporter.GetAtPath`; после изменения вызывают `SaveAndReimport`.
 members:
@@ -292,7 +292,7 @@ anisoLevel: Уровень анизотропной фильтрации. По �
 # public int maxTextureSize { get; set; }
 maxTextureSize: Максимальный размер текстуры в пикселях; большие текстуры уменьшаются. По умолчанию 8192.
 
-@@ PrismEditor.AssetImporters.TextureImporterType
+@@ ZEngineEditor.AssetImporters.TextureImporterType
 # enum TextureImporterType
 summary: Назначение импортируемой текстуры (`TextureImporter.textureType`).
 members:
@@ -303,7 +303,7 @@ NormalMap: Карта нормалей.
 # Sprite = 2
 Sprite: Спрайт для 2D.
 
-@@ PrismEditor.CanEditMultipleObjects
+@@ ZEngineEditor.CanEditMultipleObjects
 # sealed class CanEditMultipleObjects : Attribute
 summary: Атрибут класса `Editor`: разрешает пользовательскому редактору работать при выделении нескольких объектов одного типа.
 remarks: Без атрибута при множественном выделении `[CustomEditor]` вызывается только для одного (показываемого) компонента, а не для всех выделенных. С атрибутом `serializedObject` содержит все цели, и `ApplyModifiedProperties` записывает значения во все.
@@ -311,7 +311,7 @@ members:
 # public CanEditMultipleObjects()
 .ctor: Создаёт атрибут.
 
-@@ PrismEditor.CustomEditor
+@@ ZEngineEditor.CustomEditor
 # sealed class CustomEditor : Attribute
 summary: Атрибут класса-наследника `Editor`: связывает редактор с типом компонента-скрипта, для которого он рисует Inspector.
 remarks: Работает для скриптовых компонентов (`MonoBehaviour`). При нескольких подходящих редакторах выбирается наиболее близкий по иерархии типов.
@@ -324,7 +324,7 @@ inspectedType: Тип компонента, который рисует реда
 # public readonly bool editorForChildClasses
 editorForChildClasses: true, если редактор применяется и к классам-наследникам `inspectedType`.
 
-@@ PrismEditor.CustomPropertyDrawer
+@@ ZEngineEditor.CustomPropertyDrawer
 # sealed class CustomPropertyDrawer : Attribute
 summary: Атрибут класса-наследника `PropertyDrawer`: задаёт тип поля или тип `PropertyAttribute`, который он рисует.
 remarks: Рисовальщик по атрибуту поля имеет приоритет над рисовальщиком по типу значения. Работает для сериализуемых полей скриптов, в том числе элементов списков и вложенных структур.
@@ -337,14 +337,14 @@ type: Тип поля или атрибута, который рисует ри�
 # public readonly bool useForChildren
 useForChildren: true, если рисовальщик применяется и к классам-наследникам `type`.
 
-@@ PrismEditor.DrawGizmo
+@@ ZEngineEditor.DrawGizmo
 # sealed class DrawGizmo : Attribute
 summary: Атрибут статического метода `static void Draw(MyComponent c, GizmoType type)`: рисует гизмо компонента снаружи класса, через `Gizmos` и `Handles`.
 remarks: Метод должен принимать два параметра: компонент (или базовый тип) и `GizmoType`. Тип компонента берётся из первого параметра, если не указан `drawnGizmoType`. Метод вызывается, когда флаги состояния объекта пересекаются с `drawOptions`.
 example: Гизмо без изменения класса компонента
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Beacon : MonoBehaviour
 {
@@ -371,14 +371,14 @@ drawOptions: Когда рисовать: комбинация флагов `Giz
 # public readonly Type? drawnType
 drawnType: Явно указанный тип компонента или `null` (тогда берётся тип первого параметра метода).
 
-@@ PrismEditor.Editor
+@@ ZEngineEditor.Editor
 # class Editor
 summary: Базовый класс пользовательского Inspector компонента-скрипта. Переопределите `OnInspectorGUI` и свяжите класс с типом через `[CustomEditor]`.
 remarks: Сообщения `OnEnable` и `OnDisable` вызываются, когда объект появляется в Inspector или скрывается (в том числе при перезагрузке кода); `OnSceneGUI` — каждый кадр Scene view для выделенного объекта. Все они могут быть закрытыми. В режиме редактирования `target` — экземпляр с сохранёнными значениями полей, без вызова `Awake`/`Update`; изменения полей записываются в сцену.
 example: Пользовательский Inspector с кнопкой
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Turret : MonoBehaviour
 {
@@ -421,15 +421,15 @@ Repaint: Ничего не делает: Inspector перерисовывает�
 # public bool DrawDefaultInspector()
 DrawDefaultInspector: Рисует поля стандартным образом (все видимые свойства `serializedObject`, с `[Header]`, `[Range]` и пр.), применяет изменения и возвращает true, если значение было изменено.
 
-@@ PrismEditor.EditorApplication
+@@ ZEngineEditor.EditorApplication
 # static class EditorApplication
 summary: Состояние и события редактора: режим Play, пауза, кадровые обратные вызовы, события иерархии и проекта, выполнение пунктов меню.
 remarks: Подписчики `update`, `delayCall`, `hierarchyChanged`, `projectChanged` и `playModeStateChanged` сбрасываются при перезагрузке кода — подписывайтесь заново из `[OnCodeInitializing]`. Исключение в подписчике пишется в Console и не прерывает остальных. Заглушки: `isCompiling` и `isUpdating` всегда false; `Beep`, `QueuePlayerLoopUpdate`, `RepaintHierarchyWindow`, `RepaintProjectWindow` ничего не делают.
 example: Обратные вызовы и режим Play
 ```csharp
-using PrismEngine;
-using PrismEngine.Scripting.LifecycleManagement;
-using PrismEditor;
+using ZEngine;
+using ZEngine.Scripting.LifecycleManagement;
+using ZEngineEditor;
 
 static class PlayWatcher
 {
@@ -491,7 +491,7 @@ RepaintHierarchyWindow: Заглушка: ничего не делает (окн
 # public static void RepaintProjectWindow()
 RepaintProjectWindow: Заглушка: ничего не делает (окна перерисовываются каждый кадр).
 
-@@ PrismEditor.EditorApplication.CallbackFunction
+@@ ZEngineEditor.EditorApplication.CallbackFunction
 # NESTED delegate EditorApplication.CallbackFunction
 summary: Делегат без параметров и возвращаемого значения для `EditorApplication.update` и `EditorApplication.delayCall`.
 members:
@@ -499,14 +499,14 @@ BeginInvoke: Начинает асинхронный вызов делегата
 EndInvoke: Завершает асинхронный вызов делегата (стандартный член делегата).
 Invoke: Вызывает делегат.
 
-@@ PrismEditor.EditorGUI
+@@ ZEngineEditor.EditorGUI
 # static class EditorGUI
 summary: Рисование элементов редактора с явным `Rect` и вспомогательные области: проверка изменений, отключение, отступ. Используется в `PropertyDrawer.OnGUI`.
 remarks: Прямоугольник `position` игнорируется: редактор раскладывает виджеты сверху вниз, и каждый вызов рисует одну строку на следующем месте. Вне редактора вызовы ничего не рисуют и возвращают переданное значение. Для обычных окон удобнее `EditorGUILayout`.
 example: Рисовальщик свойства, использующий EditorGUI
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class RangeLimitAttribute : PropertyAttribute { }
 
@@ -581,13 +581,13 @@ PrefixLabel: Рисует метку `label` и возвращает `totalPosit
 # public static float GetPropertyHeight(SerializedProperty property, GUIContent? label = null, bool includeChildren = true)
 GetPropertyHeight: Возвращает высоту одной строки (`EditorGUIUtility.singleLineHeight`); не зависит от свойства.
 
-@@ PrismEditor.EditorGUI.DisabledScope
+@@ ZEngineEditor.EditorGUI.DisabledScope
 # NESTED class EditorGUI.DisabledScope
 summary: Область `using`, в которой виджеты отключены: в конструкторе вызывает `BeginDisabledGroup`, в `Dispose` — `EndDisabledGroup`.
 members:
 Dispose: Завершает область отключения (`EndDisabledGroup`).
 
-@@ PrismEditor.EditorGUI.ChangeCheckScope
+@@ ZEngineEditor.EditorGUI.ChangeCheckScope
 # NESTED class EditorGUI.ChangeCheckScope
 summary: Область `using` для отслеживания изменений: в конструкторе вызывает `BeginChangeCheck`, в `Dispose` — `EndChangeCheck`.
 remarks: Особенность текущей реализации: `changed` заполняется только при `Dispose`, поэтому внутри блока `using` оно всегда false, а после блока переменная из `using (...)` недоступна. Используйте `BeginChangeCheck`/`EndChangeCheck` или `GUI.changed`.
@@ -595,14 +595,14 @@ members:
 changed: true, если значение виджета изменилось внутри области; устанавливается при `Dispose` (до этого false).
 Dispose: Завершает отслеживание (`EndChangeCheck`) и сохраняет результат в `changed`.
 
-@@ PrismEditor.EditorGUILayout
+@@ ZEngineEditor.EditorGUILayout
 # static class EditorGUILayout
 summary: Автоматическая раскладка элементов окон и Inspector сверху вниз: метки, поля значений, ползунки, списки, группы, прокрутка, поля свойств.
 remarks: Вызовы выполняются в `EditorWindow.OnGUI`, `Editor.OnInspectorGUI`, `Handles.BeginGUI`, оверлеях и страницах настроек. Каждый кадр элементы сопоставляются с вызовами по порядку, а правки пользователя возвращаются как результат вызова. Параметры `options` — `GUILayout.Width(..)` и `GUILayout.ExpandWidth(..)` (учитывается ширина); у `BeginScrollView` — `GUILayout.Height(..)`. Вне редактора вызовы возвращают переданное значение.
 example: Окно редактора с полями и группами
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class StatsWindow : EditorWindow
 {
@@ -707,26 +707,26 @@ EndScrollView: Завершает прокручиваемую область.
 # public static bool PropertyField(SerializedProperty property, GUIContent? label, bool includeChildren, params GUILayoutOption[] options)
 PropertyField: Рисует поле для `SerializedProperty` по типу значения (с учётом `[Range]`, `[Min]`, `[Header]`, `[Space]` и рисовальщиков). Параметры: `label` — своя подпись, `includeChildren` — раскрывать вложенные поля и элементы списков. Возвращает true для раскрытого составного свойства.
 
-@@ PrismEditor.EditorGUILayout.HorizontalScope
+@@ ZEngineEditor.EditorGUILayout.HorizontalScope
 # NESTED class EditorGUILayout.HorizontalScope
 summary: Область `using`, внутри которой элементы раскладываются в строку: в конструкторе вызывает `BeginHorizontal`, в `Dispose` — `EndHorizontal`.
 members:
 Dispose: Завершает горизонтальную группу (`EndHorizontal`).
 
-@@ PrismEditor.EditorGUILayout.VerticalScope
+@@ ZEngineEditor.EditorGUILayout.VerticalScope
 # NESTED class EditorGUILayout.VerticalScope
 summary: Область `using`, внутри которой элементы раскладываются в столбец: в конструкторе вызывает `BeginVertical`, в `Dispose` — `EndVertical`.
 members:
 Dispose: Завершает вертикальную группу (`EndVertical`).
 
-@@ PrismEditor.EditorGUILayout.ScrollViewScope
+@@ ZEngineEditor.EditorGUILayout.ScrollViewScope
 # NESTED class EditorGUILayout.ScrollViewScope
 summary: Область `using` с прокруткой: в конструкторе вызывает `BeginScrollView`, в `Dispose` — `EndScrollView`.
 members:
 scrollPosition: Текущее смещение прокрутки; сохраните его в поле окна и передайте в конструктор на следующем кадре.
 Dispose: Завершает прокручиваемую область (`EndScrollView`).
 
-@@ PrismEditor.EditorGUIUtility
+@@ ZEngineEditor.EditorGUIUtility
 # static class EditorGUIUtility
 summary: Размеры и параметры раскладки редактора, используемые при рисовании своих элементов.
 remarks: Это справочные значения: `singleLineHeight`, `standardVerticalSpacing`, `currentViewWidth` — константы (18, 2 и 400); `labelWidth`, `fieldWidth` и `wideMode` хранятся в скрипте, но на раскладку редактора в текущей реализации не влияют.
@@ -746,20 +746,20 @@ currentViewWidth: Ширина текущей панели в пикселях; 
 # public static GUIContent TrTextContent(string text, string? tooltip = null)
 TrTextContent: Создаёт `GUIContent` с текстом `text` и подсказкой `tooltip` (пустой, если не задана). Локализации нет.
 
-@@ PrismEditor.EditorStyles
+@@ ZEngineEditor.EditorStyles
 # static class EditorStyles
 summary: Заглушка: пустой статический класс без членов, оставлен для совместимости. Стилей `boldLabel` и подобных нет — используйте `EditorGUILayout.BoldLabel`.
 members:
 
-@@ PrismEditor.EditorTools.EditorTool
+@@ ZEngineEditor.EditorTools.EditorTool
 # abstract class EditorTool
 summary: Базовый класс пользовательского инструмента окна Scene: появляется в панели инструментов и рисует `Handles` в `OnToolGUI`, пока активен.
 remarks: Класс нужно пометить `[EditorTool("Название", typeof(Компонент))]`. Без типа инструмент доступен всегда, с типом — когда у выделения есть такой компонент. Экземпляр создаётся один раз и живёт до перезагрузки кода. Активировать инструмент из кода можно через `ToolManager`.
 example: Инструмент вращения выделенных объектов
 ```csharp
-using PrismEngine;
-using PrismEditor;
-using PrismEditor.EditorTools;
+using ZEngine;
+using ZEngineEditor;
+using ZEngineEditor.EditorTools;
 
 public class Turret : MonoBehaviour { }
 
@@ -800,7 +800,7 @@ OnWillBeDeactivated: Вызывается перед тем, как инстру
 # public virtual void OnToolGUI(EditorWindow? window)
 OnToolGUI: Вызывается каждый кадр Scene view, пока инструмент активен; здесь рисуют `Handles` и обрабатывают ввод. Параметр `window` в текущей реализации всегда `null` (Scene view не является `EditorWindow`).
 
-@@ PrismEditor.EditorTools.EditorToolAttribute
+@@ ZEngineEditor.EditorTools.EditorToolAttribute
 # sealed class EditorToolAttribute : Attribute
 summary: Атрибут класса-наследника `EditorTool`: регистрирует инструмент в панели Scene view и задаёт его название и необязательный тип целевого компонента.
 members:
@@ -812,7 +812,7 @@ displayName: Название инструмента в панели.
 # public readonly Type? targetType
 targetType: Тип компонента, для которого инструмент доступен, или `null`, если инструмент доступен всегда.
 
-@@ PrismEditor.EditorTools.ToolManager
+@@ ZEngineEditor.EditorTools.ToolManager
 # static class ToolManager
 summary: Управление активным пользовательским инструментом Scene view.
 members:
@@ -826,14 +826,14 @@ SetActiveTool: Делает активным инструмент `EditorTool` �
 # public static void RestorePreviousTool()
 RestorePreviousTool: Снимает пользовательский инструмент и возвращает стандартный.
 
-@@ PrismEditor.EditorUtility
+@@ ZEngineEditor.EditorUtility
 # static class EditorUtility
 summary: Вспомогательные функции редактора: диалоги, индикатор прогресса, пометка изменений, открытие файлов и папок.
 remarks: В пакетном и автоматическом режимах (`--execute-method` и т. п.) диалоги не показываются: `DisplayDialog` и `DisplayDialogComplex` отвечают «OK», `OpenFolderPanel` возвращает пустую строку. Заглушки: `IsPersistent` всегда false, `FocusProjectWindow` ничего не делает, `DisplayCancelableProgressBar` не позволяет отмену.
 example: Диалог и индикатор прогресса
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class ExportTool
 {
@@ -876,14 +876,14 @@ OpenFolderPanel: Показывает диалог выбора папки и в
 # public static void FocusProjectWindow()
 FocusProjectWindow: Заглушка: ничего не делает.
 
-@@ PrismEditor.EditorWindow
+@@ ZEngineEditor.EditorWindow
 # abstract class EditorWindow
 summary: Базовый класс докируемого окна редактора. Переопределите `OnGUI` (или постройте окно на UI Toolkit в `CreateGUI`) и откройте окно через `GetWindow` из пункта меню.
 remarks: Сообщения окна (могут быть закрытыми): `OnEnable`, `OnDisable`, `OnGUI`, `CreateGUI` (один раз перед первым `OnGUI`), `Update`, `OnFocus`, `OnLostFocus`, `OnSelectionChange`, `OnHierarchyChange`, `OnProjectChange`, `OnInspectorUpdate` (около 10 раз в секунду), `OnDestroy`. Сериализуемые поля окна сохраняются при перезагрузке кода и перезапуске редактора. Особенности текущей реализации: `maxSize` не применяется, `docked` всегда true, `mouseOverWindow` возвращает окно с фокусом, `Repaint` не нужен (окна перерисовываются каждый кадр), параметр `utility` у `GetWindow` не используется, `ShowUtility`/`ShowPopup`/`ShowAuxWindow` открывают обычное окно.
 example: Окно на IMGUI
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class StatsWindow : EditorWindow
 {
@@ -904,9 +904,9 @@ public class StatsWindow : EditorWindow
 ```
 example: Окно на UI Toolkit
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
-using PrismEditor;
+using ZEngine;
+using ZEngine.UIElements;
+using ZEngineEditor;
 
 public class ClickWindow : EditorWindow
 {
@@ -982,7 +982,7 @@ ShowNotification: Показывает текст уведомления `notifi
 # public void RemoveNotification()
 RemoveNotification: Заглушка: ничего не делает.
 
-@@ PrismEditor.Event
+@@ ZEngineEditor.Event
 # sealed class Event
 summary: Входное событие текущего прохода Scene view: тип, положение мыши, кнопка и модификаторы. Доступно через `Event.current` в `OnSceneGUI`, `SceneView.duringSceneGui` и `EditorTool.OnToolGUI`.
 remarks: Заполняется только проходом Scene GUI; в `EditorWindow.OnGUI` и Inspector `Event.current` содержит событие по умолчанию (`Repaint`). Клавиатурных данных (`keyCode`, `character`) нет.
@@ -1014,7 +1014,7 @@ Use: Помечает событие использованным: `type` ста
 # public EventType GetTypeForControl(int controlID)
 GetTypeForControl: Возвращает тип события; идентификатор контрола не учитывается.
 
-@@ PrismEditor.EventType
+@@ ZEngineEditor.EventType
 # enum EventType
 summary: Тип события ввода или отрисовки (`Event.type`).
 members:
@@ -1039,7 +1039,7 @@ Layout: Проход раскладки.
 # Used = 12
 Used: Событие уже использовано (`Event.Use`).
 
-@@ PrismEditor.FocusType
+@@ ZEngineEditor.FocusType
 # enum FocusType
 summary: Тип фокуса контрола при запросе идентификатора через `GUIUtility.GetControlID`.
 remarks: Значение передаётся для совместимости и в текущей реализации на поведение не влияет.
@@ -1051,7 +1051,7 @@ Keyboard: Контрол принимает ввод с клавиатуры.
 # Passive = 2
 Passive: Контрол не принимает фокус.
 
-@@ PrismEditor.GizmoType
+@@ ZEngineEditor.GizmoType
 # enum GizmoType
 summary: Флаги состояния объекта, при которых рисуется гизмо (`[DrawGizmo]`); в метод рисования передаётся комбинация состояний объекта.
 members:
@@ -1068,14 +1068,14 @@ InSelectionHierarchy: Объект выделен или является пот
 # NonSelected = 32
 NonSelected: Объект не выделен.
 
-@@ PrismEditor.GUIDrawer
+@@ ZEngineEditor.GUIDrawer
 # abstract class GUIDrawer
 summary: Абстрактная база рисовальщиков Inspector; от неё наследуется `PropertyDrawer`. Собственных членов не содержит.
 members:
 # protected GUIDrawer()
 .ctor: Защищённый конструктор базового класса.
 
-@@ PrismEditor.GUIUtility
+@@ ZEngineEditor.GUIUtility
 # static class GUIUtility
 summary: Низкоуровневые идентификаторы контролов для своих манипуляторов в Scene view.
 members:
@@ -1087,15 +1087,15 @@ keyboardControl: Идентификатор контрола, имеющего �
 # public static int GetControlID(int hint, FocusType focus)
 GetControlID: Возвращает новый уникальный идентификатор контрола (счётчик с 1, сбрасывается в начале каждого прохода Scene view). `hint` и `focus` не учитываются.
 
-@@ PrismEditor.Handles
+@@ ZEngineEditor.Handles
 # static class Handles
 summary: Рисование в окне Scene из `OnSceneGUI`, `SceneView.duringSceneGui` и `EditorTool.OnToolGUI`: линии, диски, дуги, подписи и интерактивные манипуляторы (положение, поворот, радиус, ползунок).
 remarks: Цвет `Handles.color` и матрица `Handles.matrix` сбрасываются (белый, единичная) в начале каждого прохода. Размеры (`radius`, `size`) масштабируются по матрице. Интерактивные манипуляторы возвращают новое значение при перетаскивании и исходное — в остальное время; при изменении выставляют `GUI.changed`, поэтому их удобно оборачивать в `EditorGUI.BeginChangeCheck`/`EndChangeCheck`. Шапки `*HandleCap` как `CapFunction` распознаются только стандартные; своя функция рисуется точкой. Заглушки: `lighting`, `lineThickness`.
 example: Манипуляторы в окне Scene
 ```csharp
-using PrismEngine;
-using PrismEngine.Scripting.LifecycleManagement;
-using PrismEditor;
+using ZEngine;
+using ZEngine.Scripting.LifecycleManagement;
+using ZEngineEditor;
 
 static class SelectionHandles
 {
@@ -1200,7 +1200,7 @@ BeginGUI: Начинает 2D-панель в левом верхнем углу
 # public static void EndGUI()
 EndGUI: Завершает панель, начатую `BeginGUI`.
 
-@@ PrismEditor.Handles.CapFunction
+@@ ZEngineEditor.Handles.CapFunction
 # NESTED delegate Handles.CapFunction
 summary: Делегат рисования шапки манипулятора; методы `Handles.DotHandleCap`, `CubeHandleCap` и другие `*HandleCap` подходят как значения.
 members:
@@ -1208,13 +1208,13 @@ BeginInvoke: Начинает асинхронный вызов делегата
 EndInvoke: Завершает асинхронный вызов делегата (стандартный член делегата).
 Invoke: Вызывает делегат.
 
-@@ PrismEditor.Handles.DrawingScope
+@@ ZEngineEditor.Handles.DrawingScope
 # NESTED class Handles.DrawingScope
 summary: Область `using`, временно меняющая `Handles.color` и `Handles.matrix`; при `Dispose` восстанавливает прежние значения. Конструкторы принимают цвет, матрицу или оба значения.
 example: Рисование в локальном пространстве объекта
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Gate : MonoBehaviour
 {
@@ -1233,7 +1233,7 @@ originalColor: Цвет `Handles.color`, действовавший до вхо�
 originalMatrix: Матрица `Handles.matrix`, действовавшая до входа в область.
 Dispose: Восстанавливает прежние `Handles.color` и `Handles.matrix`.
 
-@@ PrismEditor.HandleUtility
+@@ ZEngineEditor.HandleUtility
 # static class HandleUtility
 summary: Вспомогательные функции для манипуляторов Scene view: размер на экране и преобразование мировых точек в экранные.
 members:
@@ -1246,7 +1246,7 @@ Repaint: Заглушка: ничего не делает (Scene view перер
 # public static void AddDefaultControl(int controlId)
 AddDefaultControl: Заглушка: ничего не делает.
 
-@@ PrismEditor.MenuCommand
+@@ ZEngineEditor.MenuCommand
 # sealed class MenuCommand
 summary: Параметр метода контекстного меню компонента (`[MenuItem("CONTEXT/...")]`): содержит компонент, для которого вызвано меню.
 members:
@@ -1258,14 +1258,14 @@ context: Компонент, для которого вызвано контек
 # public int userData
 userData: Произвольное число; редактор оставляет 0.
 
-@@ PrismEditor.MenuItem
+@@ ZEngineEditor.MenuItem
 # sealed class MenuItem : Attribute
 summary: Атрибут статического метода: добавляет пункт в главное меню, контекстное меню (`Assets/...`, `GameObject/...`) или меню компонента (`CONTEXT/Тип/Пункт`).
 remarks: В конце пути можно задать горячую клавишу: `%` — Ctrl, `#` — Shift, `&` — Alt, `_` — без модификатора (`Tools/Frame All %#f`, `Tools/Step _F5`). Метод-проверка — статический метод с тем же путём и `isValidateFunction` = true, возвращающий `bool`: при false пункт отключён. Для `CONTEXT/...` метод принимает один `MenuCommand`. Приоритеты, различающиеся более чем на 10, разделяются чертой. Повторное определение одного пути игнорируется с предупреждением. Пункты `File/`, `Edit/`, `Assets/`, `GameObject/`, `Window/` добавляются в существующие меню, прочие корни создают новые.
 example: Пункты меню с проверкой и горячей клавишей
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class Tools
 {
@@ -1300,7 +1300,7 @@ validate: true, если метод служит проверкой доступ
 # public int priority
 priority: Приоритет пункта: меньшее значение — выше в меню.
 
-@@ PrismEditor.MessageType
+@@ ZEngineEditor.MessageType
 # enum MessageType
 summary: Тип сообщения для `HelpBox`: определяет значок и цвет блока.
 members:
@@ -1313,22 +1313,22 @@ Warning: Предупреждение.
 # Error = 3
 Error: Ошибка.
 
-@@ PrismEditor.ObjectNames
+@@ ZEngineEditor.ObjectNames
 # static class ObjectNames
 summary: Функции для имён объектов и переменных в интерфейсе редактора.
 members:
 # public static string NicifyVariableName(string name)
 NicifyVariableName: Превращает имя переменной в читаемое: убирает префикс `m_` или `_`, делает первую букву заглавной и разделяет слова пробелами (`moveSpeed` → `Move Speed`).
 
-@@ PrismEditor.Overlays.IMGUIOverlay
+@@ ZEngineEditor.Overlays.IMGUIOverlay
 # abstract class IMGUIOverlay : Overlay
 summary: Базовый класс оверлея окна Scene, который рисуется кодом в стиле IMGUI в методе `OnGUI` через `GUILayout` и `EditorGUILayout`.
 remarks: Класс нужно пометить `[Overlay(typeof(SceneView), "id", "Название")]`. Редактор сам размещает оверлей, позволяет сворачивать и перетаскивать его и запоминает состояние. Экземпляр создаётся при первом показе и живёт до перезагрузки кода.
 example: Оверлей с кнопкой в окне Scene
 ```csharp
-using PrismEngine;
-using PrismEditor;
-using PrismEditor.Overlays;
+using ZEngine;
+using ZEngineEditor;
+using ZEngineEditor.Overlays;
 
 [Overlay(typeof(SceneView), "my-stats", "Scene Stats")]
 public class StatsOverlay : IMGUIOverlay
@@ -1346,7 +1346,7 @@ members:
 # public abstract void OnGUI()
 OnGUI: Рисует содержимое оверлея; вызывается каждый кадр, пока оверлей показан.
 
-@@ PrismEditor.Overlays.Overlay
+@@ ZEngineEditor.Overlays.Overlay
 # abstract class Overlay
 summary: Базовый класс оверлея окна Scene. Для своих оверлеев наследуйтесь от `IMGUIOverlay`.
 members:
@@ -1361,7 +1361,7 @@ OnCreated: Вызывается один раз после создания ов
 # public virtual void OnWillBeDestroyed()
 OnWillBeDestroyed: Вызывается перед уничтожением оверлея при перезагрузке кода.
 
-@@ PrismEditor.Overlays.OverlayAttribute
+@@ ZEngineEditor.Overlays.OverlayAttribute
 # sealed class OverlayAttribute : Attribute
 summary: Атрибут класса-наследника `IMGUIOverlay`: регистрирует оверлей и задаёт его идентификатор, название и видимость по умолчанию.
 remarks: Оверлеи показываются в окне Scene; значение `editorWindowType` хранится, но на выбор окна в текущей реализации не влияет.
@@ -1377,7 +1377,7 @@ displayName: Название оверлея в меню и заголовке.
 # public readonly bool defaultDisplay
 defaultDisplay: true, если оверлей показан по умолчанию.
 
-@@ PrismEditor.PlayModeStateChange
+@@ ZEngineEditor.PlayModeStateChange
 # enum PlayModeStateChange
 summary: Переход режима Play редактора; передаётся в `EditorApplication.playModeStateChanged`.
 members:
@@ -1390,15 +1390,15 @@ EnteredPlayMode: Редактор вошёл в режим Play.
 # ExitingPlayMode = 3
 ExitingPlayMode: Редактор выходит из режима Play.
 
-@@ PrismEditor.Progress
+@@ ZEngineEditor.Progress
 # static class Progress
 summary: Фоновые задачи с индикатором: их ход показывается в строке состояния и в окне Window → Background Tasks, с возможностью отмены.
 remarks: Класс потокобезопасен: `Report` и `Finish` можно вызывать из рабочих потоков; обратные вызовы отмены выполняются в потоке редактора. Завершённые задачи остаются в списке: с `Options.Sticky` — до `Remove`, остальные — около 8 секунд. Обратные вызовы отмены сбрасываются при перезагрузке кода.
 example: Фоновая задача с отменой
 ```csharp
 using System.Threading.Tasks;
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class BackgroundWork
 {
@@ -1455,7 +1455,7 @@ IsCancellable: true, если для задачи зарегистрирован
 # public static bool Cancel(int id)
 Cancel: Запрашивает отмену выполняющейся задачи: вызывает обратный вызов (если он есть) и при согласии завершает задачу со статусом `Canceled`. Возвращает true, если отмена принята.
 
-@@ PrismEditor.Progress.Status
+@@ ZEngineEditor.Progress.Status
 # NESTED enum Progress.Status
 summary: Состояние фоновой задачи `Progress`.
 members:
@@ -1465,7 +1465,7 @@ Failed: Задача завершилась с ошибкой (также ста
 Canceled: Задача отменена.
 Paused: Задача приостановлена.
 
-@@ PrismEditor.Progress.Options
+@@ ZEngineEditor.Progress.Options
 # NESTED enum Progress.Options
 summary: Флаги, задаваемые при создании задачи `Progress.Start`.
 remarks: Значения `Synchronous`, `Managed` и `Unmanaged` хранятся для совместимости и на поведение не влияют.
@@ -1477,14 +1477,14 @@ Synchronous: Совместимость: задача синхронная. Не
 Managed: Совместимость: задача управляется системой. Не используется.
 Unmanaged: Совместимость: задача не управляется системой. Не используется.
 
-@@ PrismEditor.PropertyDrawer
+@@ ZEngineEditor.PropertyDrawer
 # abstract class PropertyDrawer : GUIDrawer
 summary: Базовый класс рисовальщика одного поля в Inspector: для всех полей определённого типа или для полей с заданным `PropertyAttribute`. Связывается с типом через `[CustomPropertyDrawer]`.
 remarks: Редактор раскладывает виджеты сверху вниз, поэтому `position` носит справочный характер: каждый вызов `EditorGUI.*` рисует одну строку, а `GetPropertyHeight` на раскладку не влияет. Для списков и вложенных структур рисовальщик применяется к каждому элементу.
 example: Рисовальщик по атрибуту: поле только для чтения
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class ReadOnlyAttribute : PropertyAttribute { }
 
@@ -1517,15 +1517,15 @@ GetPropertyHeight: Высота поля в пикселях; по умолча�
 # public virtual bool CanCacheInspectorGUI(SerializedProperty property)
 CanCacheInspectorGUI: Можно ли кешировать вид; по умолчанию true. Значение не используется.
 
-@@ PrismEditor.SceneView
+@@ ZEngineEditor.SceneView
 # sealed class SceneView
 summary: Окно Scene: даёт параметры камеры вида и событие отрисовки для добавления своих `Handles` и 2D-панелей.
 remarks: Существует один экземпляр (`lastActiveSceneView`); создавать его не нужно. Данные камеры обновляются каждый проход Scene GUI и доступны внутри `OnSceneGUI`, `duringSceneGui` и `EditorTool.OnToolGUI`. Подписчики `duringSceneGui` сбрасываются при перезагрузке кода. `Repaint` и `RepaintAll` ничего не делают: окно перерисовывается каждый кадр.
 example: Подпись у точки вращения камеры
 ```csharp
-using PrismEngine;
-using PrismEngine.Scripting.LifecycleManagement;
-using PrismEditor;
+using ZEngine;
+using ZEngine.Scripting.LifecycleManagement;
+using ZEngineEditor;
 
 static class PivotLabel
 {
@@ -1563,15 +1563,15 @@ Repaint: Заглушка: ничего не делает.
 # public static void RepaintAll()
 RepaintAll: Заглушка: ничего не делает.
 
-@@ PrismEditor.Selection
+@@ ZEngineEditor.Selection
 # static class Selection
 summary: Выделение в редакторе: объекты сцены в Hierarchy и ассет, выбранный в Project, а также событие изменения выделения.
 remarks: Выделяются только `GameObject`: `objects` и `gameObjects` возвращают объекты сцены, а присвоение компонента выделяет его `GameObject`. Объекты, не относящиеся к сцене, игнорируются. Первый элемент выделения — активный. Подписчики `selectionChanged` сбрасываются при перезагрузке кода.
 example: Реакция на изменение выделения
 ```csharp
-using PrismEngine;
-using PrismEngine.Scripting.LifecycleManagement;
-using PrismEditor;
+using ZEngine;
+using ZEngine.Scripting.LifecycleManagement;
+using ZEngineEditor;
 
 static class SelectionLogger
 {
@@ -1621,15 +1621,15 @@ selectionChanged: Событие: выделение изменилось.
 # public static bool Contains(Object obj)
 Contains: true, если `obj` — выделенный `GameObject` либо компонент выделенного объекта.
 
-@@ PrismEditor.SerializedObject
+@@ ZEngineEditor.SerializedObject
 # sealed class SerializedObject
 summary: Доступ к сериализуемым полям объекта-скрипта через `SerializedProperty`: изменения записываются разом методом `ApplyModifiedProperties` с поддержкой undo, нескольких объектов и переопределений префаба.
 remarks: Рассчитан на компоненты-скрипты (`MonoBehaviour`); набор свойств — те же поля, что показывает Inspector. Если переданы объекты разных типов, берутся только объекты того же типа, что первый. Изменения свойств хранятся в копии и не попадают в объекты, пока не вызван `ApplyModifiedProperties`; `Update` отбрасывает неприменённые правки. Если не вызывать `Dispose`, ничего не теряется (метод пуст).
 example: Правка поля нескольких компонентов
 ```csharp
 using System.Linq;
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Turret : MonoBehaviour
 {
@@ -1684,15 +1684,15 @@ ApplyModifiedPropertiesWithoutUndo: Записывает изменения во
 # public void Dispose()
 Dispose: Ничего не делает; оставлен для совместимости с `using`.
 
-@@ PrismEditor.SerializedProperty
+@@ ZEngineEditor.SerializedProperty
 # sealed class SerializedProperty
 summary: Одно свойство (сериализуемое поле, элемент списка или вложенного класса) объекта `SerializedObject`, позиция в дереве полей: даёт чтение и запись значения и навигацию.
 remarks: Путь свойства имеет вид `items.Array.data[2].name`; путь `Array.size` не поддерживается — используйте `arraySize`. `propertyType` для вложенных классов, структур и списков равен `Generic`; значения `Rect`, `LayerMask`, `ArraySize`, `Character` не возвращаются. Значения записываются во все цели `SerializedObject`; на объекты они попадают после `ApplyModifiedProperties`.
 example: Правка списка через свойства
 ```csharp
 using System.Collections.Generic;
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Waypoints : MonoBehaviour
 {
@@ -1798,7 +1798,7 @@ Reset: Возвращает итератор в положение до перв
 # public override string ToString()
 ToString: Возвращает `propertyPath`.
 
-@@ PrismEditor.SerializedPropertyType
+@@ ZEngineEditor.SerializedPropertyType
 # enum SerializedPropertyType
 summary: Тип значения `SerializedProperty` (`propertyType`).
 remarks: Реально возвращаются `Generic`, `Integer`, `Boolean`, `Float`, `String`, `Color`, `ObjectReference`, `Enum`, `Vector2`, `Vector3`, `Vector4`; `LayerMask`, `Rect`, `ArraySize` и `Character` определены для совместимости.
@@ -1834,14 +1834,14 @@ ArraySize: Размер массива (в текущей реализации �
 # Character = 13
 Character: Символ (в текущей реализации не возвращается).
 
-@@ PrismEditor.SettingsProvider
+@@ ZEngineEditor.SettingsProvider
 # class SettingsProvider
 summary: Страница в Project Settings (`Project/...`) или Preferences (`Preferences/...`): путь, область, ключевые слова для поиска и обработчик отрисовки.
 remarks: Объект создаётся в статическом методе с атрибутом `[SettingsProvider]`, который возвращает `SettingsProvider` или `IEnumerable<SettingsProvider>`. Метод вызывается один раз при загрузке кода. Содержимое рисуют через `guiHandler` или переопределённый `OnGUI` средствами `EditorGUILayout`.
 example: Страница в Project Settings
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class MyToolSettings
 {
@@ -1875,14 +1875,14 @@ guiHandler: Обработчик отрисовки страницы; получ
 # public virtual void OnGUI(string searchContext)
 OnGUI: Рисует содержимое страницы; `searchContext` — текущая строка поиска. По умолчанию вызывает `guiHandler`.
 
-@@ PrismEditor.SettingsProviderAttribute
+@@ ZEngineEditor.SettingsProviderAttribute
 # sealed class SettingsProviderAttribute : Attribute
 summary: Атрибут статического метода без параметров, который возвращает `SettingsProvider` (или `IEnumerable<SettingsProvider>`) и регистрирует страницу настроек.
 members:
 # public SettingsProviderAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEditor.SettingsScope
+@@ ZEngineEditor.SettingsScope
 # enum SettingsScope
 summary: Область страницы настроек: Preferences или Project Settings.
 members:
@@ -1891,13 +1891,13 @@ User: Пользовательские настройки (окно Preferences,
 # Project = 1
 Project: Настройки проекта (окно Project Settings, путь `Project/...`).
 
-@@ PrismEditor.ShortcutAttribute
+@@ ZEngineEditor.ShortcutAttribute
 # sealed class ShortcutAttribute : Attribute
 summary: Атрибут статического метода без параметров: регистрирует команду в менеджере горячих клавиш (Edit → Shortcuts), которую пользователь может переназначить.
 example: Команда с горячей клавишей
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class MyShortcuts
 {
@@ -1914,14 +1914,14 @@ identifier: Идентификатор команды в менеджере го
 # public readonly string defaultKey
 defaultKey: Сочетание клавиш по умолчанию.
 
-@@ PrismEditor.Undo
+@@ ZEngineEditor.Undo
 # static class Undo
 summary: Запись изменений в историю отмены редактора и вызов отмены и повтора.
 remarks: Редактор хранит снимки всей сцены, поэтому запись объекта помечает сцену изменённой, а правки кадра становятся одним шагом отмены с именем `name`. Вызывайте `Record*` до изменения. Параметр объекта не определяет, что сохраняется: снимок охватывает сцену. Заглушки: `RecordObjects` игнорирует массив объектов, `GetCurrentGroup` возвращает 0, `IncrementCurrentGroup` и `CollapseUndoOperations` ничего не делают.
 example: Отмена для правки Transform
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class RotateTools
 {

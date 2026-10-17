@@ -2091,275 +2091,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
-name = "prism-anim"
-version = "0.1.0"
-dependencies = [
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-render",
- "prism-scene",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-assets"
-version = "0.1.0"
-dependencies = [
- "image",
- "prism-core",
- "prism-math",
- "prism-platform",
- "prism-project",
- "prism-scene",
- "serde_json",
- "tempfile",
- "texpresso",
-]
-
-[[package]]
-name = "prism-audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-scene",
- "serde_json",
- "symphonia",
- "tempfile",
-]
-
-[[package]]
-name = "prism-bench"
-version = "0.1.0"
-dependencies = [
- "prism-anim",
- "prism-assets",
- "prism-core",
- "prism-engine",
- "prism-math",
- "prism-render",
- "prism-scene",
- "prism-tilemap",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "prism-core"
-version = "0.1.0"
-dependencies = [
- "rand",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-editor"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "prism-anim",
- "prism-assets",
- "prism-audio",
- "prism-core",
- "prism-engine",
- "prism-math",
- "prism-nav",
- "prism-physics",
- "prism-platform",
- "prism-project",
- "prism-render",
- "prism-scene",
- "prism-script",
- "prism-tilemap",
- "prism-ui",
- "rfd",
- "serde_json",
- "tempfile",
- "windows",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "prism-engine"
-version = "0.1.0"
-dependencies = [
- "prism-anim",
- "prism-assets",
- "prism-audio",
- "prism-core",
- "prism-math",
- "prism-nav",
- "prism-physics",
- "prism-platform",
- "prism-project",
- "prism-render",
- "prism-scene",
- "prism-script",
- "prism-tilemap",
- "prism-ui",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-math"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "prism-nav"
-version = "0.1.0"
-dependencies = [
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-scene",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-physics"
-version = "0.1.0"
-dependencies = [
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-scene",
- "rapier2d",
- "rapier3d",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-platform"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "chrono",
- "gilrs",
- "image",
- "libc",
- "libloading",
- "notify",
- "prism-core",
- "prism-math",
- "tempfile",
- "ureq",
- "windows-sys 0.61.2",
- "winit",
-]
-
-[[package]]
-name = "prism-player"
-version = "0.1.0"
-dependencies = [
- "prism-assets",
- "prism-core",
- "prism-engine",
- "prism-math",
- "prism-platform",
- "prism-render",
- "prism-scene",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-project"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "libc",
- "prism-core",
- "prism-platform",
- "serde_json",
- "tar",
- "tempfile",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
-name = "prism-render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "image",
- "naga",
- "pollster 1.0.1",
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-platform",
- "prism-scene",
- "prism-tilemap",
- "serde_json",
- "tempfile",
- "wgpu",
-]
-
-[[package]]
-name = "prism-scene"
-version = "0.1.0"
-dependencies = [
- "prism-core",
- "prism-math",
- "serde_json",
-]
-
-[[package]]
-name = "prism-script"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-project",
- "prism-scene",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-tilemap"
-version = "0.1.0"
-dependencies = [
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-physics",
- "prism-scene",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "prism-ui"
-version = "0.1.0"
-dependencies = [
- "ab_glyph",
- "prism-assets",
- "prism-core",
- "prism-math",
- "prism-platform",
- "prism-render",
- "prism-scene",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4128,6 +3859,275 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+
+[[package]]
+name = "zengine-anim"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-render",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-assets"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde_json",
+ "tempfile",
+ "texpresso",
+ "zengine-core",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-project",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "serde_json",
+ "symphonia",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-bench"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-engine",
+ "zengine-math",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-tilemap",
+]
+
+[[package]]
+name = "zengine-core"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "zengine-editor"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rfd",
+ "serde_json",
+ "tempfile",
+ "windows",
+ "windows-sys 0.61.2",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-audio",
+ "zengine-core",
+ "zengine-engine",
+ "zengine-math",
+ "zengine-nav",
+ "zengine-physics",
+ "zengine-platform",
+ "zengine-project",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
+ "zengine-tilemap",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-engine"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-audio",
+ "zengine-core",
+ "zengine-math",
+ "zengine-nav",
+ "zengine-physics",
+ "zengine-platform",
+ "zengine-project",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
+ "zengine-tilemap",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-math"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "zengine-nav"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-physics"
+version = "0.1.0"
+dependencies = [
+ "rapier2d",
+ "rapier3d",
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-platform"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "chrono",
+ "gilrs",
+ "image",
+ "libc",
+ "libloading",
+ "notify",
+ "tempfile",
+ "ureq",
+ "windows-sys 0.61.2",
+ "winit",
+ "zengine-core",
+ "zengine-math",
+]
+
+[[package]]
+name = "zengine-player"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-engine",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-render",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-project"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zengine-core",
+ "zengine-platform",
+ "zip",
+]
+
+[[package]]
+name = "zengine-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "image",
+ "naga",
+ "pollster 1.0.1",
+ "serde_json",
+ "tempfile",
+ "wgpu",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-scene",
+ "zengine-tilemap",
+]
+
+[[package]]
+name = "zengine-scene"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zengine-core",
+ "zengine-math",
+]
+
+[[package]]
+name = "zengine-script"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-project",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-tilemap"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-physics",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-ui"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-render",
+ "zengine-scene",
+]
 
 [[package]]
 name = "zerocopy"

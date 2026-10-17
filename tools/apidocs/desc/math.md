@@ -1,10 +1,10 @@
-@@ PrismEngine.Vector2
+@@ ZEngine.Vector2
 # struct Vector2
 summary: Двумерный вектор с компонентами `float` (`x`, `y`): точка или направление на плоскости, координаты 2D-физики, UI и тайлмапов.
 remarks: Оператор `==` сравнивает с допуском (квадрат расстояния меньше `1e-10`), а `Equals` — строго по компонентам. `normalized` и `Normalize()` для вектора короче `kEpsilon` дают `Vector2.zero`. Неявно приводится к `Vector3` (`z = 0`) и `Vector4` (`z = w = 0`).
 example: Движение по плоскости и плавное следование
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class TopDownMover : MonoBehaviour
 {
@@ -131,13 +131,13 @@ GetHashCode: Хэш-код по компонентам `x` и `y`.
 # public string ToString(string? format, IFormatProvider? provider)
 ToString: Строка вида `(x, y)`; без формата компоненты выводятся по шаблону `0.##` с инвариантной культурой, можно передать свой формат и провайдер.
 
-@@ PrismEngine.Vector3
+@@ ZEngine.Vector3
 # struct Vector3
 summary: Трёхмерный вектор с компонентами `float` (`x`, `y`, `z`): позиции, направления, скорости, масштабы. Система координат левосторонняя, `forward` — `+Z`, `up` — `+Y`.
 remarks: Скалярное и векторное произведения, `+ - *`, `Lerp` и `Normalize` считаются на SIMD-регистрах. Операторов `Vector3 * Vector3` и `Vector3 / Vector3` нет — для покомпонентного умножения используйте `Vector3.Scale`. `==` сравнивает с допуском, `Equals` — строго. Неявно приводится к `Vector2` (отбрасывается `z`) и `Vector4` (`w = 0`).
 example: Движение к цели и поворот вектора
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Chase : MonoBehaviour
 {
@@ -169,7 +169,7 @@ public class Chase : MonoBehaviour
 ```
 example: Скольжение вдоль поверхности
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Slide : MonoBehaviour
 {
@@ -304,7 +304,7 @@ GetHashCode: Хэш-код по компонентам `x`, `y`, `z`.
 # public string ToString(string? format, IFormatProvider? provider)
 ToString: Строка вида `(x, y, z)`; без формата компоненты выводятся по шаблону `0.##` с инвариантной культурой, можно передать свой формат и провайдер.
 
-@@ PrismEngine.Vector4
+@@ ZEngine.Vector4
 # struct Vector4
 summary: Четырёхмерный вектор с компонентами `float` (`x`, `y`, `z`, `w`): однородные координаты, цвета-векторы, параметры шейдеров.
 remarks: Неявно приводится к `Vector2` и `Vector3` (лишние компоненты отбрасываются), а `Vector2`/`Vector3` — к `Vector4` (недостающие компоненты равны `0`). Для `Color` существуют неявные преобразования в обе стороны (`x,y,z,w` ↔ `r,g,b,a`). `==` сравнивает с допуском, `Equals` — строго.
@@ -395,7 +395,7 @@ GetHashCode: Хэш-код по четырём компонентам.
 # public string ToString(string? format, IFormatProvider? provider)
 ToString: Строка вида `(x, y, z, w)`; без формата компоненты выводятся по шаблону `0.##` с инвариантной культурой, можно передать свой формат и провайдер.
 
-@@ PrismEngine.Vector2Int
+@@ ZEngine.Vector2Int
 # struct Vector2Int
 summary: Двумерный вектор с целочисленными компонентами: координаты ячеек сетки и тайлмапов, размеры в клетках.
 remarks: Набор операций минимален: сложение, вычитание, умножение на `int`, сравнение и неявное преобразование в `Vector2`. `RoundToInt` округляет к ближайшему чётному (`MathF.Round`: `0.5 → 0`, `1.5 → 2`).
@@ -442,7 +442,7 @@ GetHashCode: Хэш-код по компонентам `x` и `y`.
 # public override string ToString()
 ToString: Строка вида `(x, y)`.
 
-@@ PrismEngine.Vector3Int
+@@ ZEngine.Vector3Int
 # struct Vector3Int
 summary: Трёхмерный вектор с целочисленными компонентами: координаты ячеек `Tilemap`/`Grid`, размеры в клетках.
 remarks: Набор операций минимален: сложение, вычитание, умножение на `int`, сравнение, неявное преобразование в `Vector3` и явное в `Vector2Int` (отбрасывает `z`). `RoundToInt` округляет к ближайшему чётному.
@@ -493,13 +493,13 @@ GetHashCode: Хэш-код по компонентам `x`, `y`, `z`.
 # public override string ToString()
 ToString: Строка вида `(x, y, z)`.
 
-@@ PrismEngine.Quaternion
+@@ ZEngine.Quaternion
 # struct Quaternion
 summary: Кватернион — представление поворота в 3D (компоненты `x`, `y`, `z`, `w`); так хранятся `Transform.rotation` и `Rigidbody.rotation`.
 remarks: Система левосторонняя, углы Эйлера — в градусах, порядок применения `Z`, затем `X`, затем `Y` (как в Unity). Не изменяйте `x/y/z/w` напрямую без необходимости: для построения используйте `Euler`, `AngleAxis`, `LookRotation`. В отличие от Unity, `eulerAngles` доступно только для чтения — присваивайте `Quaternion.Euler(...)`. `==` сравнивает через `Dot`, а `Equals` — строго по компонентам; `q` и `-q` задают один и тот же поворот, но `==` для них даёт `false`.
 example: Поворот к цели и накопление поворотов
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class TurnToTarget : MonoBehaviour
 {
@@ -608,13 +608,13 @@ GetHashCode: Хэш-код по четырём компонентам.
 # public string ToString(string? format, IFormatProvider? provider)
 ToString: Строка вида `(x, y, z, w)`; без формата компоненты выводятся по шаблону `0.###` с инвариантной культурой, можно передать свой формат и провайдер.
 
-@@ PrismEngine.Matrix4x4
+@@ ZEngine.Matrix4x4
 # struct Matrix4x4
 summary: Матрица 4×4: аффинные преобразования (перенос, поворот, масштаб) и проекции камеры.
 remarks: Соглашение «вектор-столбец» (`p' = M * p`): поле `m<строка><столбец>`, перенос лежит в `m03`, `m13`, `m23`. Поля хранятся по строкам. Матрицы проекции (`Perspective`, `Ortho`, `Frustum`, `LookAt`) следуют соглашениям OpenGL: камера смотрит вдоль `−Z`, глубина клипа `−1..1`. `Matrix4x4 * Vector3` оператора нет — используйте `MultiplyPoint3x4`, `MultiplyPoint` или `MultiplyVector`.
 example: Матрица TRS и преобразование точек
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class MatrixDemo : MonoBehaviour
 {
@@ -748,13 +748,13 @@ operator Inequality: `true`, если матрицы отличаются хот
 # public override string ToString()
 ToString: Многострочное представление: четыре строки по четыре элемента с пятью знаками после запятой.
 
-@@ PrismEngine.Mathf
+@@ ZEngine.Mathf
 # static class Mathf
 summary: Набор математических функций над `float`/`int`: тригонометрия, интерполяция, округление, ограничение значений, шум Перлина.
 remarks: Тригонометрические функции работают в радианах; для перевода из градусов служат `Deg2Rad` и `Rad2Deg`, а функции с «углом» (`DeltaAngle`, `LerpAngle`, `MoveTowardsAngle`, `SmoothDampAngle`) принимают градусы. `Lerp`, `InverseLerp`, `SmoothStep` и `LerpAngle` зажимают `t`, у `LerpUnclamped` зажима нет. `Sign(0)` возвращает `1`, `Round` округляет к ближайшему чётному.
 example: Интерполяция, ограничение и колебания
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Pulse : MonoBehaviour
 {
@@ -894,13 +894,13 @@ PerlinNoise1D: Одномерный шум Перлина: то же, что `Pe
 # public static bool Approximately(float a, float b)
 Approximately: `true`, если `a` и `b` почти равны (относительная погрешность около `1e-6`).
 
-@@ PrismEngine.Color
+@@ ZEngine.Color
 # struct Color
 summary: Цвет RGBA с компонентами `float` (обычно `0..1`; значения вне диапазона допустимы для HDR и не зажимаются).
 remarks: Для перевода между гамма- и линейным пространством служат свойства `linear` и `gamma`. `==` сравнивает компоненты строго, без допуска. Операторы `+ - * /` работают покомпонентно, включая альфу, без зажима. Для 8-битного представления используйте `Color32` (неявные преобразования в обе стороны), для четырёхмерного вектора — неявное преобразование `Vector4`.
 example: Цвет по HSV и плавное затухание
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ColorCycle : MonoBehaviour
 {
@@ -1001,7 +1001,7 @@ GetHashCode: Хэш-код по четырём компонентам.
 # public override string ToString()
 ToString: Строка вида `RGBA(r, g, b, a)` с тремя знаками после запятой и инвариантной культурой.
 
-@@ PrismEngine.Color32
+@@ ZEngine.Color32
 # struct Color32
 summary: Цвет RGBA в 8-битном представлении (каждая компонента `byte`, `0..255`): компактное хранение, пиксели текстур.
 remarks: Неявно преобразуется в `Color` и обратно: из `Color` компоненты умножаются на 255, округляются и зажимаются в `0..255`, в `Color` делятся на 255.
@@ -1027,13 +1027,13 @@ GetHashCode: Хэш-код по четырём компонентам.
 # public override string ToString()
 ToString: Строка вида `RGBA(r, g, b, a)` с целыми значениями.
 
-@@ PrismEngine.Rect
+@@ ZEngine.Rect
 # struct Rect
 summary: Прямоугольник с осями, параллельными координатным: позиция (`x`, `y`) и размер (`width`, `height`); используется в Editor GUI и UI.
 remarks: `x`/`y` — минимальный угол прямоугольника, `xMax = x + width`. `Contains` считает максимальные границы исключёнными, `Overlaps` не считает касание пересечением. Сеттеры `xMin`/`yMin`/`min` двигают только минимальную границу (меняя `width`/`height` так, чтобы максимум остался на месте), а `position` и `center` сдвигают прямоугольник целиком.
 example: Проверка попадания и нормализованные координаты
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class RectDemo : MonoBehaviour
 {
@@ -1111,13 +1111,13 @@ GetHashCode: Хэш-код по `x`, `y`, `width`, `height`.
 # public override string ToString()
 ToString: Строка вида `(x:.., y:.., width:.., height:..)` с двумя знаками после запятой.
 
-@@ PrismEngine.Bounds
+@@ ZEngine.Bounds
 # struct Bounds
 summary: Ограничивающий объём, выровненный по осям (AABB): центр и размер; границы коллайдеров и рендереров.
 remarks: Внутри хранятся центр и `extents` (половина размера); `size = extents * 2`. Операторы `==`/`!=` сравнивают с допуском (через `Vector3 ==`), а `Equals` — строго. `Intersects` и `Contains` считают границу включённой.
 example: Объединение границ и проверка луча
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class BoundsDemo : MonoBehaviour
 {
@@ -1182,7 +1182,7 @@ GetHashCode: Хэш-код по центру и `extents`.
 # public string ToString(string? format, IFormatProvider? provider)
 ToString: Строка вида `Center: (..), Extents: (..)`; по умолчанию формат `0.##`, можно передать формат и провайдер.
 
-@@ PrismEngine.BoundsInt
+@@ ZEngine.BoundsInt
 # struct BoundsInt
 summary: Целочисленный прямоугольный объём (позиция минимального угла и размер в клетках): диапазоны ячеек `Tilemap`, например `cellBounds`.
 remarks: Максимум (`xMax`, `max`) исключается из объёма: допустимы ячейки `xMin <= x < xMax`. В отличие от `Bounds`, поля `x`/`y`/`z`, `min` и `max` доступны только для чтения — меняйте `position` и `size`.
@@ -1223,13 +1223,13 @@ Contains: `true`, если ячейка `p` лежит внутри объёма
 # public override string ToString()
 ToString: Строка вида `Position: (x, y, z), Size: (x, y, z)`.
 
-@@ PrismEngine.Plane
+@@ ZEngine.Plane
 # struct Plane
 summary: Бесконечная плоскость, заданная нормалью и расстоянием: проверка стороны, проекция точки, пересечение с лучом.
 remarks: Уравнение плоскости `dot(normal, p) + distance = 0`; `distance` — это минус смещение плоскости от начала координат вдоль нормали. Нормаль нормализуется конструкторами и методами `Set*`, но не при прямой записи в `normal`.
 example: Точка под курсором на плоскости земли
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class GroundPicker : MonoBehaviour
 {
@@ -1280,7 +1280,7 @@ Raycast: Пересечение луча с плоскостью: `true` и ра
 # public string ToString(string? format, IFormatProvider? provider)
 ToString: Строка вида `(normal:(..), distance:..)`; по умолчанию формат `0.##`, можно передать формат и провайдер.
 
-@@ PrismEngine.Ray
+@@ ZEngine.Ray
 # struct Ray
 summary: Луч: начало `origin` и направление `direction`; используется в запросах `Physics`, `Camera.ScreenPointToRay`, `Plane.Raycast`, `Bounds.IntersectRay`.
 remarks: Конструктор нормализует направление, но при прямой записи в поле `direction` нормализация не выполняется — точка `GetPoint(d)` тогда будет на расстоянии `d * |direction|`.
@@ -1294,7 +1294,7 @@ direction: Направление луча (единичный вектор, е�
 # public Vector3 GetPoint(float distance)
 GetPoint: Точка на луче на расстоянии `distance` от начала: `origin + direction * distance`.
 
-@@ PrismEngine.Pose
+@@ ZEngine.Pose
 # struct Pose
 summary: Поза в пространстве — позиция и поворот без масштаба.
 members:
@@ -1317,13 +1317,13 @@ GetTransformedBy: Выражает позу в системе координат
 # public override string ToString()
 ToString: Строка вида `(position, rotation)`.
 
-@@ PrismEngine.LayerMask
+@@ ZEngine.LayerMask
 # struct LayerMask
 summary: Битовая маска слоёв (бит `i` — слой `i`) для запросов физики и камер.
 remarks: Неявно преобразуется в `int` и из `int`, поэтому передаётся в `Physics.Raycast` и подобные методы. Имена слоёв задаются в Project Settings → Layers; поиск по имени чувствителен к регистру.
 example: Маска слоёв для луча
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Shooter : MonoBehaviour
 {
@@ -1362,13 +1362,13 @@ GetHashCode: Хэш-код — значение маски.
 # public override string ToString()
 ToString: Значение маски в виде десятичного числа.
 
-@@ PrismEngine.Random
+@@ ZEngine.Random
 # static class Random
 summary: Генератор псевдослучайных чисел: числа, точки на окружности и сфере, повороты и цвета.
 remarks: Использует один общий генератор; `InitState` делает последовательность воспроизводимой. `Random.Range(float, float)` возвращает значение от `min` до `max` (максимум практически не достигается), в `Range(int, int)` максимум исключён; при `min > max` для целых генерируется исключение.
 example: Случайное размещение и цвет
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Scatter : MonoBehaviour
 {

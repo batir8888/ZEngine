@@ -1,10 +1,10 @@
-@@ PrismEngine.Object
+@@ ZEngine.Object
 # abstract class Object
 summary: Базовый класс всех объектов движка: `GameObject`, компонентов и ресурсов. Задаёт имя, идентификатор экземпляра, создание копий (`Instantiate`), уничтожение (`Destroy`) и поиск объектов сцены.
 remarks: Уничтоженный объект сравнивается с `null` как равный (`obj == null` даёт `true`), а в условии `if (obj)` считается `false`, хотя ссылка на C#-обёртку остаётся валидной. Оператор `?.` и `??` это правило не учитывают — для проверки используйте `==` или `if (obj)`.
 example: Создание и удаление копий
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Spawner : MonoBehaviour
 {
@@ -23,7 +23,7 @@ public class Spawner : MonoBehaviour
 ```
 example: Поиск объектов и проверка на уничтоженный объект
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Finder : MonoBehaviour
 {
@@ -94,13 +94,13 @@ FindObjectOfType: Возвращает первый найденный комп�
 # public static T[] FindObjectsOfType<T>(bool includeInactive) where T : Component
 FindObjectsOfType: Возвращает все компоненты типа `T` в сцене (без сортировки). По умолчанию неактивные объекты не учитываются; `includeInactive: true` включает их.
 
-@@ PrismEngine.GameObject
+@@ ZEngine.GameObject
 # sealed class GameObject : Object
 summary: Объект сцены — контейнер компонентов с именем, тегом, слоем и состоянием активности. Положение в иерархии задаёт его `Transform`.
 remarks: Объект создаётся в корне сцены активным, с тегом `Untagged` и слоем 0. `Find`, `FindWithTag` и `FindGameObjectsWithTag` учитывают только объекты, активные в иерархии.
 example: Создание объекта из кода
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Builder : MonoBehaviour
 {
@@ -122,7 +122,7 @@ public class Builder : MonoBehaviour
 ```
 example: Поиск и сообщения
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Alarm : MonoBehaviour
 {
@@ -197,13 +197,13 @@ FindGameObjectsWithTag: Возвращает все активные в иера
 # public static GameObject CreatePrimitive(PrimitiveType type)
 CreatePrimitive: Создаёт готовый примитив (меш и коллайдер подходящей формы) с именем по типу, например `Cube`.
 
-@@ PrismEngine.Component
+@@ ZEngine.Component
 # class Component : Object
 summary: Базовый класс всего, что можно прикрепить к `GameObject`: встроенных компонентов (`Transform`, `Rigidbody`, `Camera`…) и пользовательских скриптов.
 remarks: Методы поиска компонентов делегируют вызовы объекту `gameObject`, поэтому ведут себя так же, как одноимённые методы `GameObject`. `Component.name` и `tag` — это имя и тег объекта, а не отдельного компонента.
 example: Доступ к соседним компонентам
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Health : MonoBehaviour
 {
@@ -265,7 +265,7 @@ BroadcastMessage: Вызывает метод `methodName` у скриптов �
 # public void SendMessageUpwards(string methodName, object? value = null)
 SendMessageUpwards: Вызывает метод `methodName` у скриптов объекта и всех его предков.
 
-@@ PrismEngine.Behaviour
+@@ ZEngine.Behaviour
 # class Behaviour : Component
 summary: Компонент, который можно включать и выключать (`enabled`). Базовый класс скриптов и многих встроенных компонентов (`Camera`, `Light`, `MeshRenderer`, `Animator`…).
 members:
@@ -276,14 +276,14 @@ enabled: Включён ли компонент. Выключенный скри
 # public bool isActiveAndEnabled { get; }
 isActiveAndEnabled: `true`, если компонент включён (`enabled`) и его объект активен в иерархии.
 
-@@ PrismEngine.MonoBehaviour
+@@ ZEngine.MonoBehaviour
 # class MonoBehaviour : Behaviour
 summary: Базовый класс пользовательских скриптов. Наследник прикрепляется к `GameObject`, его публичные поля и поля с `[SerializeField]` видны в Inspector, а методы с особыми именами вызываются движком.
 remarks: Сообщения ищутся по имени (методы могут быть `private`): `Awake`, `OnEnable`, `Start` (может возвращать `IEnumerator` — тогда выполняется как корутина), `Update`, `LateUpdate`, `FixedUpdate`, `OnDisable`, `OnDestroy`, `OnCollisionEnter/Exit(Collision)`, `OnTriggerEnter/Exit(Collider)` и их 2D-варианты `OnCollisionEnter2D/Exit2D(Collision2D)`, `OnTriggerEnter2D/Exit2D(Collider2D)`. Других сообщений Unity (`OnGUI`, `OnValidate`, `OnApplicationQuit`, `OnMouseDown` и т. п.) нет. Исключения из сообщений перехватываются и пишутся в Console. Корутины продвигаются вместе с `Update` скрипта.
 example: Корутина и включение/выключение
 ```csharp
 using System.Collections;
-using PrismEngine;
+using ZEngine;
 
 public class Blinker : MonoBehaviour
 {
@@ -306,7 +306,7 @@ public class Blinker : MonoBehaviour
 ```
 example: Отложенные вызовы Invoke
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Bomb : MonoBehaviour
 {
@@ -347,13 +347,13 @@ IsInvoking: Возвращает `true`, если есть ожидающий в
 # public static void print(object? message)
 print: Выводит сообщение в Console (эквивалент `Debug.Log`).
 
-@@ PrismEngine.Transform
+@@ ZEngine.Transform
 # sealed class Transform : Component
 summary: Положение, поворот и масштаб объекта, а также его место в иерархии родитель—потомки. Есть у каждого `GameObject`.
 remarks: `Transform` перечисляется в `foreach` как набор прямых дочерних `Transform`. `localToWorldMatrix` строится из мировых позиции, поворота и `lossyScale`, поэтому не передаёт перекос при несоразмерном масштабе родителей. Методы с `Span` не выделяют память; результат можно писать в тот же буфер.
 example: Движение и поворот
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Mover : MonoBehaviour
 {
@@ -373,7 +373,7 @@ public class Mover : MonoBehaviour
 ```
 example: Иерархия и орбита
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Orbit : MonoBehaviour
 {
@@ -502,19 +502,19 @@ InverseTransformVector: Переводит вектор из мирового п
 # public IEnumerator GetEnumerator()
 GetEnumerator: Перечисляет прямых потомков (`Transform`) в порядке их индексов; позволяет писать `foreach (Transform child in transform)`.
 
-@@ PrismEngine.Coroutine
+@@ ZEngine.Coroutine
 # sealed class Coroutine : YieldInstruction
 summary: Дескриптор запущенной корутины — результат `MonoBehaviour.StartCoroutine`. Его можно передать в `StopCoroutine` или вернуть через `yield return` для ожидания завершения.
 members:
 
-@@ PrismEngine.YieldInstruction
+@@ ZEngine.YieldInstruction
 # class YieldInstruction
 summary: Базовый класс инструкций ожидания корутин: `WaitForSeconds`, `WaitUntil`, `WaitWhile`, `WaitForEndOfFrame`, `WaitForFixedUpdate`, `Coroutine`, `AsyncOperation`.
 remarks: Корутина — метод, возвращающий `IEnumerator`. Поддерживаются ожидания: `yield return null` (до следующего кадра), `WaitForSeconds` (по масштабируемому времени), `WaitUntil`, `WaitWhile`, вложенная `Coroutine` и `AsyncOperation`. `WaitForEndOfFrame` и `WaitForFixedUpdate` фактически работают как ожидание следующего кадра. Вложенный `IEnumerator` напрямую не поддерживается — оберните его в `StartCoroutine`.
 example: Последовательность ожиданий
 ```csharp
 using System.Collections;
-using PrismEngine;
+using ZEngine;
 
 public class Intro : MonoBehaviour
 {
@@ -541,14 +541,14 @@ members:
 # public YieldInstruction()
 .ctor: Создаёт пустую инструкцию ожидания (для собственных наследников); сама по себе ожидания не задаёт.
 
-@@ PrismEngine.WaitForSeconds
+@@ ZEngine.WaitForSeconds
 # sealed class WaitForSeconds : YieldInstruction
 summary: Приостанавливает корутину на заданное число секунд игрового времени (с учётом `Time.timeScale`).
 remarks: Счётчик оставшегося времени хранится в самом объекте, поэтому один экземпляр нельзя использовать повторно (кэшировать): создавайте `new WaitForSeconds(...)` при каждом `yield return`.
 example: Пауза в корутине
 ```csharp
 using System.Collections;
-using PrismEngine;
+using ZEngine;
 
 public class Flash : MonoBehaviour
 {
@@ -566,7 +566,7 @@ members:
 # public WaitForSeconds(float seconds)
 .ctor: Создаёт ожидание на `seconds` секунд.
 
-@@ PrismEngine.WaitForEndOfFrame
+@@ ZEngine.WaitForEndOfFrame
 # sealed class WaitForEndOfFrame : YieldInstruction
 summary: Инструкция ожидания «до конца кадра».
 remarks: В текущей реализации не отличается от `yield return null`: корутина продолжится в следующем кадре, а не после отрисовки текущего.
@@ -574,7 +574,7 @@ members:
 # public WaitForEndOfFrame()
 .ctor: Создаёт инструкцию ожидания.
 
-@@ PrismEngine.WaitForFixedUpdate
+@@ ZEngine.WaitForFixedUpdate
 # sealed class WaitForFixedUpdate : YieldInstruction
 summary: Инструкция ожидания «до следующего шага физики».
 remarks: В текущей реализации не отличается от `yield return null`: корутина продолжится в следующем кадре, а не после шага `FixedUpdate`.
@@ -582,7 +582,7 @@ members:
 # public WaitForFixedUpdate()
 .ctor: Создаёт инструкцию ожидания.
 
-@@ PrismEngine.WaitUntil
+@@ ZEngine.WaitUntil
 # sealed class WaitUntil : YieldInstruction
 summary: Приостанавливает корутину, пока заданное условие не станет `true`.
 remarks: Условие проверяется один раз за кадр, начиная со следующего кадра после `yield return`.
@@ -590,7 +590,7 @@ members:
 # public WaitUntil(Func<bool> predicate)
 .ctor: Создаёт ожидание с условием `predicate`; корутина продолжится, когда оно вернёт `true`.
 
-@@ PrismEngine.WaitWhile
+@@ ZEngine.WaitWhile
 # sealed class WaitWhile : YieldInstruction
 summary: Приостанавливает корутину, пока заданное условие остаётся `true`.
 remarks: Условие проверяется один раз за кадр, начиная со следующего кадра после `yield return`.
@@ -598,14 +598,14 @@ members:
 # public WaitWhile(Func<bool> predicate)
 .ctor: Создаёт ожидание с условием `predicate`; корутина продолжится, когда оно вернёт `false`.
 
-@@ PrismEngine.AsyncOperation
+@@ ZEngine.AsyncOperation
 # class AsyncOperation : YieldInstruction
 summary: Операция, которая завершается позже: её можно ожидать через `yield return` в корутине, через `await` или подпиской на событие `completed`.
 remarks: Базовый экземпляр считается завершённым сразу (`isDone` = `true`); реальные операции (например, `WebRequest.SendWebRequest`) переопределяют `isDone` и `progress`. `priority` и `allowSceneActivation` хранят значения, но в текущей реализации на выполнение операций не влияют.
 example: Ожидание асинхронной операции
 ```csharp
 using System.Collections;
-using PrismEngine;
+using ZEngine;
 
 public class Waiter : MonoBehaviour
 {
@@ -638,7 +638,7 @@ completed: Событие, вызываемое в главном потоке �
 # public AsyncOperation.Awaiter GetAwaiter()
 GetAwaiter: Возвращает объект ожидания, позволяющий писать `await operation`.
 
-@@ PrismEngine.AsyncOperation.Awaiter
+@@ ZEngine.AsyncOperation.Awaiter
 # NESTED struct AsyncOperation.Awaiter
 summary: Структура-ожидатель, которая делает `AsyncOperation` пригодной для `await`. Напрямую не используется.
 members:
@@ -646,7 +646,7 @@ IsCompleted: `true`, если операция уже завершена.
 GetResult: Завершает ожидание; результата не возвращает.
 OnCompleted: Регистрирует продолжение, которое будет вызвано по завершении операции.
 
-@@ PrismEngine.AssetObject
+@@ ZEngine.AssetObject
 # abstract class AssetObject : Object
 summary: Базовый класс объектов-ресурсов (`Mesh`, `Texture2D`, `Material`, `TextAsset`), не являющихся объектами сцены. Такой объект существует, пока на него есть ссылки.
 members:
@@ -655,7 +655,7 @@ members:
 # public override string name { get; set; }
 name: Имя ресурса (пустая строка по умолчанию; `null` заменяется пустой строкой).
 
-@@ PrismEngine.Scene
+@@ ZEngine.Scene
 # struct Scene
 summary: Описание загруженной сцены: имя, путь к файлу и индекс в Build Settings.
 members:
@@ -668,13 +668,13 @@ buildIndex: Индекс сцены в Build Settings или -1, если сце
 # public bool IsValid()
 IsValid: Возвращает `true`, если путь сцены задан (сцена существует).
 
-@@ PrismEngine.SceneManager
+@@ ZEngine.SceneManager
 # static class SceneManager
 summary: Загрузка сцен и сведения об активной сцене.
 remarks: `LoadScene` не загружает сцену мгновенно: загрузка выполняется в конце текущего кадра, вся текущая сцена заменяется новой. В Edit mode вызов ничего не делает. Загрузка поверх текущей сцены (additive) и асинхронная загрузка не поддерживаются.
 example: Перезапуск и смена сцены
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class LevelFlow : MonoBehaviour
 {
@@ -702,12 +702,12 @@ GetScenePathByBuildIndex: Возвращает путь к сцене по ин�
 # public static void LoadScene(string nameOrPath)
 LoadScene: Загружает сцену по индексу Build Settings или по имени/пути. Имя без `/` ищется сначала среди сцен сборки, затем как `Assets/Scenes/<имя>.scene`; расширение `.scene` добавляется при необходимости. Неизвестный индекс пишет ошибку в Console.
 
-@@ PrismEngine.Application
+@@ ZEngine.Application
 # static class Application
 summary: Сведения о приложении и управление им: состояние запуска, пути, параметры проекта, частота кадров и выход.
 example: Выход и частота кадров
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class AppSettings : MonoBehaviour
 {
@@ -745,13 +745,13 @@ version: Версия приложения из настроек проекта.
 # public static void Quit()
 Quit: Запрашивает завершение приложения; в редакторе останавливает режим Play.
 
-@@ PrismEngine.Time
+@@ ZEngine.Time
 # static class Time
 summary: Игровое время: время с начала Play, длительность кадра и шага физики, масштаб времени.
 remarks: `deltaTime` ограничен 0.1 с (до применения `timeScale`), чтобы долгие кадры не приводили к скачкам. На паузе в редакторе время не идёт. При остановке Play `timeScale` возвращается к 1. Значения `time` и производные хранятся в `float`, поэтому на очень долгих сессиях теряют точность.
 example: Замедление времени
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class SlowMo : MonoBehaviour
 {
@@ -793,13 +793,13 @@ timeAsDouble: Значение `time` в `double` (точность — как �
 # public static float realtimeSinceStartup { get; }
 realtimeSinceStartup: Реальное время в секундах с запуска процесса.
 
-@@ PrismEngine.Debug
+@@ ZEngine.Debug
 # static class Debug
 summary: Вывод сообщений в Console редактора и отладочная отрисовка линий в сценах.
 remarks: К сообщениям `Log*` добавляется стек вызовов скриптов (файл и строка). Сообщения об ошибках и исключения в тестах проваливают тест, если не ожидаются через `LogAssert.Expect`.
 example: Логи и отладочные линии
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Probe : MonoBehaviour
 {
@@ -837,7 +837,7 @@ DrawLine: Рисует линию между двумя мировыми точ�
 # public static void DrawRay(Vector3 start, Vector3 dir, Color? color = default, float duration = 0f)
 DrawRay: Рисует луч от `start` в направлении и на длину вектора `dir` (линия от `start` до `start + dir`).
 
-@@ PrismEngine.Screen
+@@ ZEngine.Screen
 # static class Screen
 summary: Размер игрового экрана и управление разрешением.
 members:
@@ -850,13 +850,13 @@ fullScreen: Включает или выключает полноэкранны�
 # public static void SetResolution(int width, int height, bool fullscreen)
 SetResolution: Запрашивает разрешение окна `width`×`height` и полноэкранный режим. Действует в автономном плеере; в редакторе игнорируется.
 
-@@ PrismEngine.Cursor
+@@ ZEngine.Cursor
 # static class Cursor
 summary: Видимость и блокировка системного курсора мыши.
 remarks: В редакторе запросы игры применяются, только пока Game view в фокусе; нажатие Esc снимает блокировку и возвращает курсор. При остановке Play курсор восстанавливается.
 example: Управление камерой от первого лица
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class MouseLook : MonoBehaviour
 {
@@ -884,7 +884,7 @@ visible: Показывается ли курсор (по умолчанию `tr
 # public static CursorLockMode lockState { get; set; }
 lockState: Режим блокировки курсора (по умолчанию `CursorLockMode.None`).
 
-@@ PrismEngine.CursorLockMode
+@@ ZEngine.CursorLockMode
 # enum CursorLockMode
 summary: Режим блокировки курсора мыши.
 members:
@@ -895,13 +895,13 @@ Locked: Курсор заперт в окне и возвращается в е�
 # Confined = 2
 Confined: Курсор не выходит за границы окна, но свободно двигается внутри.
 
-@@ PrismEngine.PlayerPrefs
+@@ ZEngine.PlayerPrefs
 # static class PlayerPrefs
 summary: Постоянное хранилище пар «ключ — значение», которое сохраняется между запусками (хранится в файле `prefs.json` в `Application.persistentDataPath`).
 remarks: Числа хранятся как `float`, поэтому целые значения по модулю больше 16 777 216 теряют точность. Чтение значения другого типа возвращает значение по умолчанию. Данные записываются на диск при выходе из Play и при вызове `Save`.
 example: Лучший результат
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Score : MonoBehaviour
 {
@@ -942,7 +942,7 @@ DeleteAll: Удаляет все ключи.
 # public static void Save()
 Save: Немедленно записывает хранилище на диск.
 
-@@ PrismEngine.SystemInfo
+@@ ZEngine.SystemInfo
 # static class SystemInfo
 summary: Сведения о системе, на которой запущено приложение.
 members:
@@ -953,20 +953,20 @@ operatingSystem: Строка версии операционной систем
 # public static int processorCount { get; }
 processorCount: Количество логических процессоров.
 
-@@ PrismEngine.QualitySettings
+@@ ZEngine.QualitySettings
 # static class QualitySettings
 summary: Настройки качества, доступные из скриптов.
 members:
 # public static int vSyncCount { get; set; }
 vSyncCount: Вертикальная синхронизация: 0 — выключена, любое другое значение — включена (по умолчанию 1).
 
-@@ PrismEngine.Input
+@@ ZEngine.Input
 # static class Input
 summary: Классический опрос ввода: клавиатура, мышь, оси, геймпад (через `KeyCode.JoystickButton*` и оси), касания и перо.
-remarks: В редакторе ввод передаётся игре, только пока окно Game в фокусе и Play не на паузе; иначе все состояния возвращают `false`/0. Координаты мыши и касаний — в пикселях игрового экрана с началом в левом нижнем углу. Для действий, карт и перепривязки используйте `PrismEngine.InputSystem`.
+remarks: В редакторе ввод передаётся игре, только пока окно Game в фокусе и Play не на паузе; иначе все состояния возвращают `false`/0. Координаты мыши и касаний — в пикселях игрового экрана с началом в левом нижнем углу. Для действий, карт и перепривязки используйте `ZEngine.InputSystem`.
 example: Перемещение клавишами и мышью
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Walker : MonoBehaviour
 {
@@ -991,7 +991,7 @@ public class Walker : MonoBehaviour
 ```
 example: Касания
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class TouchDrag : MonoBehaviour
 {
@@ -1048,7 +1048,7 @@ GetAxisRaw: Возвращает значение оси без сглажива
 # public static float GetAxis(string axisName)
 GetAxis: Возвращает значение оси. Для `Horizontal` и `Vertical` значение плавно приближается к цели (скорость 8 единиц в секунду), остальные оси возвращаются как в `GetAxisRaw`. Список поддерживаемых имён — см. `GetAxisRaw`.
 
-@@ PrismEngine.Input.Gyroscope
+@@ ZEngine.Input.Gyroscope
 # NESTED class Input.Gyroscope
 summary: Заглушка гироскопа (`Input.gyro`). Датчиков на настольной Windows нет, поэтому значения постоянны.
 members:
@@ -1058,7 +1058,7 @@ gravity: Вектор гравитации; всегда `(0, -1, 0)`.
 userAcceleration: Ускорение без гравитации; всегда `Vector3.zero`.
 attitude: Ориентация устройства; всегда `Quaternion.identity`.
 
-@@ PrismEngine.KeyCode
+@@ ZEngine.KeyCode
 # enum KeyCode
 summary: Коды клавиш клавиатуры и кнопок геймпада для `Input.GetKey*`. Значения клавиатуры совпадают с виртуальными кодами Windows (VK).
 remarks: `LeftShift` и `RightShift` имеют одно значение (16), как и `LeftControl`/`RightControl` (17) и `LeftAlt`/`RightAlt` (18): различить левую и правую клавиши нельзя, срабатывает любая. `JoystickButton0…13` соответствуют кнопкам `GamepadButton` в том же порядке (A, B, X, Y, LB, RB, Back, Start, нажатие левого и правого стиков, D-pad вверх/вниз/влево/вправо).
@@ -1252,13 +1252,13 @@ JoystickButton12: Крестовина геймпада — влево.
 # JoystickButton13 = 343
 JoystickButton13: Крестовина геймпада — вправо.
 
-@@ PrismEngine.Gamepad
+@@ ZEngine.Gamepad
 # static class Gamepad
 summary: Состояние первого подключённого геймпада (XInput): стики, триггеры и кнопки.
 remarks: Значения стиков и триггеров приходят с учётом мёртвой зоны. Когда геймпад не подключён или ввод отключён, оси равны 0, кнопки не нажаты.
 example: Управление стиками
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class PadMover : MonoBehaviour
 {
@@ -1290,7 +1290,7 @@ rightTrigger: Правый триггер от 0 (отпущен) до 1 (наж
 # public static bool GetButton(GamepadButton b)
 GetButton: Возвращает `true`, пока удерживается указанная кнопка.
 
-@@ PrismEngine.GamepadButton
+@@ ZEngine.GamepadButton
 # enum GamepadButton
 summary: Кнопки геймпада для `Gamepad.GetButton`.
 members:
@@ -1323,13 +1323,13 @@ DPadLeft: Крестовина — влево.
 # DPadRight = 13
 DPadRight: Крестовина — вправо.
 
-@@ PrismEngine.Pen
+@@ ZEngine.Pen
 # sealed class Pen
 summary: Состояние пера (стилуса) в текущем кадре. Получить экземпляр можно через `Pen.current`.
 remarks: Позиция и сдвиг — в пикселях игрового экрана с началом в левом нижнем углу. Касания пера приходят и как события мыши. Экземпляр создаётся заново каждый кадр, не храните ссылку между кадрами.
 example: Рисование с учётом нажима
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class PenBrush : MonoBehaviour
 {
@@ -1380,7 +1380,7 @@ supported: `true`, если устройство поддерживает пер
 # public static Pen? current { get; }
 current: Состояние пера в текущем кадре или `null`, если перо не находится в зоне над экраном.
 
-@@ PrismEngine.Touch
+@@ ZEngine.Touch
 # struct Touch
 summary: Данные одного касания пальцем (или пером) на сенсорном экране; получается через `Input.GetTouch` и `Input.touches`.
 members:
@@ -1407,7 +1407,7 @@ tapCount: Количество последовательных тапов (дв
 # public TouchType type
 type: Тип касания (`TouchType`); в текущей реализации всегда `Direct`.
 
-@@ PrismEngine.TouchPhase
+@@ ZEngine.TouchPhase
 # enum TouchPhase
 summary: Фаза жизни касания.
 members:
@@ -1422,7 +1422,7 @@ Ended: Палец оторван от экрана.
 # Canceled = 4
 Canceled: Система отменила касание.
 
-@@ PrismEngine.TouchType
+@@ ZEngine.TouchType
 # enum TouchType
 summary: Тип источника касания.
 members:
@@ -1433,7 +1433,7 @@ Indirect: Косвенное касание (тачпад и т. п.).
 # Stylus = 2
 Stylus: Касание пером.
 
-@@ PrismEngine.Space
+@@ ZEngine.Space
 # enum Space
 summary: Система координат, в которой выполняется операция `Transform.Translate` или `Transform.Rotate`.
 members:
@@ -1442,7 +1442,7 @@ World: Мировые координаты.
 # Self = 1
 Self: Локальные координаты самого объекта.
 
-@@ PrismEngine.PrimitiveType
+@@ ZEngine.PrimitiveType
 # enum PrimitiveType
 summary: Тип встроенного примитива для `GameObject.CreatePrimitive`.
 members:
@@ -1459,7 +1459,7 @@ Plane: Плоскость 10×10 единиц в плоскости XZ, обра
 # Quad = 5
 Quad: Квадрат 1×1 в плоскости XY, обращённый к -Z; коллайдер — тонкий `BoxCollider`.
 
-@@ PrismEngine.FindObjectsInactive
+@@ ZEngine.FindObjectsInactive
 # enum FindObjectsInactive
 summary: Учитывать ли неактивные объекты при поиске `Object.FindObjectsByType` и родственных методах.
 members:
@@ -1468,7 +1468,7 @@ Exclude: Только объекты, активные в иерархии.
 # Include = 1
 Include: Включать и неактивные объекты.
 
-@@ PrismEngine.FindObjectsSortMode
+@@ ZEngine.FindObjectsSortMode
 # enum FindObjectsSortMode
 summary: Порядок результатов `Object.FindObjectsByType`.
 members:
@@ -1477,7 +1477,7 @@ None: Без сортировки (порядок объектов в сцене
 # InstanceID = 1
 InstanceID: По возрастанию идентификатора экземпляра (`GetInstanceID`).
 
-@@ PrismEngine.RuntimeInitializeLoadType
+@@ ZEngine.RuntimeInitializeLoadType
 # enum RuntimeInitializeLoadType
 summary: Момент запуска статического метода с атрибутом `RuntimeInitializeOnLoadMethod`.
 members:
@@ -1492,7 +1492,7 @@ BeforeSplashScreen: Перед показом заставки.
 # SubsystemRegistration = 4
 SubsystemRegistration: Самый ранний момент — до остальных.
 
-@@ PrismEngine.TextAsset
+@@ ZEngine.TextAsset
 # sealed class TextAsset : AssetObject
 summary: Текстовый ресурс: строка и её представление в байтах. Создаётся из кода, например в `ScriptedImporter`.
 members:
@@ -1503,13 +1503,13 @@ text: Содержимое в виде строки.
 # public byte[] bytes { get; }
 bytes: Содержимое в байтах (UTF-8); каждый вызов создаёт новый массив.
 
-@@ PrismEngine.DefaultExecutionOrderAttribute
+@@ ZEngine.DefaultExecutionOrderAttribute
 # sealed class DefaultExecutionOrderAttribute : Attribute
 summary: Задаёт порядок выполнения сообщений скрипта (`Awake`, `Update` и т. д.) относительно других скриптов: чем меньше число, тем раньше.
 remarks: Значение можно переопределить в Project Settings → Script Execution Order.
 example: Порядок выполнения
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 [DefaultExecutionOrder(-100)]       // раньше остальных скриптов
 public class GameBootstrap : MonoBehaviour
@@ -1531,7 +1531,7 @@ members:
 # public readonly int order
 order: Порядок выполнения; меньшие значения выполняются раньше.
 
-@@ PrismEngine.DisallowMultipleComponentAttribute
+@@ ZEngine.DisallowMultipleComponentAttribute
 # sealed class DisallowMultipleComponentAttribute : Attribute
 summary: Запрещает добавлять к одному `GameObject` второй компонент этого скрипта.
 remarks: Ограничение проверяется только при добавлении через Inspector (Add Component); `GameObject.AddComponent` из кода его не проверяет.
@@ -1539,12 +1539,12 @@ members:
 # public DisallowMultipleComponentAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.ExecuteAlwaysAttribute
+@@ ZEngine.ExecuteAlwaysAttribute
 # sealed class ExecuteAlwaysAttribute : Attribute
 summary: Скрипт выполняется и в Edit mode (`Awake`, `OnEnable`, `Start`, `Update`, `LateUpdate`, `OnDisable`, `OnDestroy`). `Application.isPlaying` в таком режиме равно `false`.
 example: Скрипт, работающий в редакторе
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 [ExecuteAlways]
 public class Billboard : MonoBehaviour
@@ -1562,14 +1562,14 @@ members:
 # public ExecuteAlwaysAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.ExecuteInEditModeAttribute
+@@ ZEngine.ExecuteInEditModeAttribute
 # sealed class ExecuteInEditModeAttribute : Attribute
 summary: Синоним `ExecuteAlways`: скрипт выполняется и в Edit mode редактора.
 members:
 # public ExecuteInEditModeAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.HeaderAttribute
+@@ ZEngine.HeaderAttribute
 # sealed class HeaderAttribute : PropertyAttribute
 summary: Выводит над полем в Inspector заголовок-разделитель.
 members:
@@ -1578,28 +1578,28 @@ members:
 # public readonly string header
 header: Текст заголовка.
 
-@@ PrismEngine.HideInInspectorAttribute
+@@ ZEngine.HideInInspectorAttribute
 # sealed class HideInInspectorAttribute : Attribute
 summary: Скрывает поле в Inspector. Поле при этом сериализуется (сохраняется в сцене), если оно иначе подлежит сериализации.
 members:
 # public HideInInspectorAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.InitializeOnLoadAttribute
+@@ ZEngine.InitializeOnLoadAttribute
 # sealed class InitializeOnLoadAttribute : Attribute
-summary: Устарело: при загрузке кода в редакторе запускает статический конструктор класса. Используйте статический метод с `[OnCodeInitializing]` из `PrismEngine.Scripting.LifecycleManagement`.
+summary: Устарело: при загрузке кода в редакторе запускает статический конструктор класса. Используйте статический метод с `[OnCodeInitializing]` из `ZEngine.Scripting.LifecycleManagement`.
 members:
 # public InitializeOnLoadAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.InitializeOnLoadMethodAttribute
+@@ ZEngine.InitializeOnLoadMethodAttribute
 # sealed class InitializeOnLoadMethodAttribute : Attribute
-summary: Устарело: статический метод вызывается при загрузке кода в редакторе. Используйте `[OnCodeInitializing]` из `PrismEngine.Scripting.LifecycleManagement`.
+summary: Устарело: статический метод вызывается при загрузке кода в редакторе. Используйте `[OnCodeInitializing]` из `ZEngine.Scripting.LifecycleManagement`.
 members:
 # public InitializeOnLoadMethodAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.MinAttribute
+@@ ZEngine.MinAttribute
 # sealed class MinAttribute : PropertyAttribute
 summary: Задаёт минимальное значение числового поля (`int` или `float`) в Inspector: меньшее значение ввести нельзя.
 members:
@@ -1608,7 +1608,7 @@ members:
 # public readonly float min
 min: Минимально допустимое значение.
 
-@@ PrismEngine.MultilineAttribute
+@@ ZEngine.MultilineAttribute
 # sealed class MultilineAttribute : PropertyAttribute
 summary: Показывает строковое поле в Inspector как многострочный текстовый редактор фиксированной высоты.
 members:
@@ -1618,21 +1618,21 @@ members:
 # public readonly int lines
 lines: Высота редактора в строках.
 
-@@ PrismEngine.OnEnteringPlayModeAttribute
+@@ ZEngine.OnEnteringPlayModeAttribute
 # sealed class OnEnteringPlayModeAttribute : Attribute
 summary: Помечает статический метод без параметров, вызываемый при входе в Play (после отключения объектов Edit mode, до пробуждения сцены).
 members:
 # public OnEnteringPlayModeAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.OnExitingPlayModeAttribute
+@@ ZEngine.OnExitingPlayModeAttribute
 # sealed class OnExitingPlayModeAttribute : Attribute
 summary: Помечает статический метод без параметров, вызываемый при выходе из Play (до отключения и уничтожения объектов Play mode).
 members:
 # public OnExitingPlayModeAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.PropertyAttribute
+@@ ZEngine.PropertyAttribute
 # abstract class PropertyAttribute : Attribute
 summary: Базовый класс пользовательских атрибутов полей, для которых можно написать `PropertyDrawer` (`[CustomPropertyDrawer(typeof(MyAttribute))]`).
 members:
@@ -1641,13 +1641,13 @@ members:
 # public int order { get; set; }
 order: Порядок применения атрибутов к одному полю.
 
-@@ PrismEngine.RangeAttribute
+@@ ZEngine.RangeAttribute
 # sealed class RangeAttribute : PropertyAttribute
 summary: Ограничивает числовое поле (`int` или `float`) диапазоном и показывает его в Inspector как ползунок.
 example: Атрибуты полей Inspector
 ```csharp
 using System.Collections.Generic;
-using PrismEngine;
+using ZEngine;
 
 public class Turret : MonoBehaviour
 {
@@ -1671,12 +1671,12 @@ min: Нижняя граница диапазона.
 # public readonly float max
 max: Верхняя граница диапазона.
 
-@@ PrismEngine.RequireComponentAttribute
+@@ ZEngine.RequireComponentAttribute
 # sealed class RequireComponentAttribute : Attribute
 summary: Требует наличия на объекте указанных компонентов: при создании скрипта недостающие компоненты добавляются автоматически.
 example: Обязательные компоненты
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 [RequireComponent(typeof(Rigidbody), typeof(BoxCollider))]
 [DisallowMultipleComponent]
@@ -1697,12 +1697,12 @@ members:
 # public readonly Type[] types
 types: Типы обязательных компонентов.
 
-@@ PrismEngine.RuntimeInitializeOnLoadMethodAttribute
+@@ ZEngine.RuntimeInitializeOnLoadMethodAttribute
 # sealed class RuntimeInitializeOnLoadMethodAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается при старте игры (в режиме Play или в плеере) до или после загрузки первой сцены.
 example: Инициализация при старте игры
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public static class Boot
 {
@@ -1724,7 +1724,7 @@ members:
 # public readonly RuntimeInitializeLoadType loadType
 loadType: Момент вызова метода.
 
-@@ PrismEngine.SerializeFieldAttribute
+@@ ZEngine.SerializeFieldAttribute
 # sealed class SerializeFieldAttribute : Attribute
 summary: Включает сериализацию закрытого (`private`/`protected`) поля: оно появляется в Inspector и сохраняется в сцене.
 remarks: Действует на нестатические поля поддерживаемых типов; поля `readonly` не сериализуются. Публичные поля сериализуются и без атрибута (исключение — `[NonSerialized]`).
@@ -1732,7 +1732,7 @@ members:
 # public SerializeFieldAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.SpaceAttribute
+@@ ZEngine.SpaceAttribute
 # sealed class SpaceAttribute : PropertyAttribute
 summary: Добавляет вертикальный отступ перед полем в Inspector.
 members:
@@ -1742,7 +1742,7 @@ members:
 # public readonly float height
 height: Высота отступа.
 
-@@ PrismEngine.TextAreaAttribute
+@@ ZEngine.TextAreaAttribute
 # sealed class TextAreaAttribute : PropertyAttribute
 summary: Показывает строковое поле в Inspector как многострочную текстовую область.
 members:
@@ -1754,7 +1754,7 @@ minLines: Минимальное число строк. Фактическая �
 # public readonly int maxLines
 maxLines: Максимальное число строк. Фактическая высота области — большее из `minLines` и `maxLines`.
 
-@@ PrismEngine.TooltipAttribute
+@@ ZEngine.TooltipAttribute
 # sealed class TooltipAttribute : PropertyAttribute
 summary: Задаёт всплывающую подсказку поля в Inspector.
 members:

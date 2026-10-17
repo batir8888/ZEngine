@@ -1,10 +1,10 @@
 # Тестирование
 
-Тесты пишутся с атрибутами из `PrismEngine.Testing` и запускаются из окна **Window → Test Runner** или командной
+Тесты пишутся с атрибутами из `ZEngine.Testing` и запускаются из окна **Window → Test Runner** или командной
 строкой:
 
 ```bash
-prism-editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст] [--test-results файл.xml]
+zengine-editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст] [--test-results файл.xml]
 ```
 
 Код выхода: `0` — всё прошло, `2` — есть падения, `3` — запуск невозможен. Отчёт — NUnit 3 XML.
@@ -16,7 +16,7 @@ prism-editor --project <путь> --run-tests [--test-platform editmode|playmode
 | **Edit Mode** | editor-only сборки (`"includePlatforms": ["Editor"]`) | Без входа в Play |
 | **Play Mode** | остальные сборки | В Play-режиме в пустой сцене; созданные тестом объекты уничтожаются после него; открытая сцена после прогона восстанавливается |
 
-Чтобы тестовые сборки не попадали в игру, добавьте им `"defineConstraints": ["PRISM_INCLUDE_TESTS"]`.
+Чтобы тестовые сборки не попадали в игру, добавьте им `"defineConstraints": ["ZENGINE_INCLUDE_TESTS"]`.
 Шаблоны: **Create → Scripting → Test (Edit/Play Mode)** и **Test Assembly**.
 
 ## Пример
@@ -24,8 +24,8 @@ prism-editor --project <путь> --run-tests [--test-platform editmode|playmode
 ```csharp
 using System.Collections;
 using System.Threading.Tasks;
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class PlayerTests
 {
@@ -40,7 +40,7 @@ public class PlayerTests
 
     [Test] public void Logs() { LogAssert.Expect(LogType.Error, "boom"); Debug.LogError("boom"); }
 
-    [PrismTest]
+    [ZEngineTest]
     public IEnumerator Moves()            // кадры игры: yield return null / WaitForSeconds
     {
         var go = new GameObject("Hero");
@@ -60,7 +60,7 @@ public class PlayerTests
 | [[Testing-TestAttribute\|`[Test]`]] | Обычный тест (в том числе `async Task`) |
 | [[Testing-TestCaseAttribute\|`[TestCase(...)]`]] | Параметризованный тест, `ExpectedResult` |
 | [[Testing-TestCaseSourceAttribute\|`[TestCaseSource]`]] | Источник данных |
-| [[Testing-PrismTestAttribute\|`[PrismTest]`]] | Тест-корутина, идёт по кадрам игры |
+| [[Testing-ZEngineTestAttribute\|`[ZEngineTest]`]] | Тест-корутина, идёт по кадрам игры |
 | [[Testing-SetUpAttribute\|`[SetUp]`]] / [[Testing-TearDownAttribute\|`[TearDown]`]] | До и после каждого теста |
 | [[Testing-OneTimeSetUpAttribute\|`[OneTimeSetUp]`]] / [[Testing-OneTimeTearDownAttribute\|`[OneTimeTearDown]`]] | Один раз на класс |
 | [[Testing-IgnoreAttribute\|`[Ignore]`]], [[Testing-CategoryAttribute\|`[Category]`]] | Пропуск и категории |

@@ -1,0 +1,14 @@
+[package]
+name = "zengine-math"
+description = "ZEngine math: left-handed, Y-up, row-vector matrices (v * M), like D3D."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]

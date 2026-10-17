@@ -1,0 +1,220 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use zengine_math::Vec2;
+use zengine_platform::input::{GamepadSnapshot, PointerKind};
+use zengine_platform::{
+    DirectoryWatcher, FrameLimiter, InputEvent, InputState, JobSystem, PointerSample, Profiler, TouchPhase, crash,
+    http, keys,
+};
+
+#[test]
+fn keys_and_mouse_edges() {
+    let mut s = InputState::default();
+    s.on_event(&InputEvent::Key { vk: b'W', down: true });
+    assert!(s.key_down(b'W' as i32) && s.key_pressed(b'W' as i32));
+    s.new_frame(None);
+    assert!(s.key_down(b'W' as i32) && !s.key_pressed(b'W' as i32));
+    s.on_event(&InputEvent::Key { vk: b'W', down: false });
+    assert!(s.key_released(b'W' as i32) && !s.key_down(b'W' as i32));
+
+    s.on_event(&InputEvent::MouseMove(Vec2::new(10.0, 10.0)));
+    s.on_event(&InputEvent::MouseMove(Vec2::new(13.0, 6.0)));
+    s.on_event(&InputEvent::RawMotion(Vec2::new(1.0, 1.0)));
+    assert_eq!(s.mouse_delta(), Vec2::new(4.0, -3.0));
+    s.on_event(&InputEvent::MouseButton { button: 1, down: true });
+    s.on_event(&InputEvent::Wheel(2.0));
+    s.on_event(&InputEvent::Char('я'));
+    s.on_event(&InputEvent::Char('\u{8}')); // backspace is not text
+    assert!(s.mouse_pressed(1) && s.wheel() == 2.0 && s.chars() == ['я']);
+    s.on_event(&InputEvent::FocusLost);
+    assert!(!s.mouse_down(1));
+    s.new_frame(None);
+    assert_eq!((s.mouse_delta(), s.wheel(), s.chars().len()), (Vec2::default(), 0.0, 0));
+}
+
+#[test]
+fn gamepad_keys_alias_buttons() {
+    let mut s = InputState::default();
+    let mut pad = GamepadSnapshot { connected: true, ..Default::default() };
+    pad.buttons[0] = true;
+    pad.axes[4] = 0.5;
+    s.new_frame(Some(pad));
+    assert!(s.gamepad_connected() && s.gamepad_button_pressed(0) && s.key_pressed(330) && s.key_down(330));
+    assert_eq!(s.gamepad_axis(4), 0.5);
+    s.new_frame(Some(pad));
+    assert!(s.key_down(330) && !s.key_pressed(330));
+}
+
+#[test]
+fn touches_fingers_and_taps() {
+    let mut s = InputState::default();
+    let touch = |id: i32, x: f32, contact: bool| PointerSample {
+        id,
+        position: Vec2::new(x, 0.0),
+        contact,
+        ..Default::default()
+    };
+    s.on_pointer_at(&touch(7, 0.0, true), 1.0);
+    s.on_pointer_at(&touch(9, 100.0, true), 1.0);
+    assert_eq!(s.touches().iter().map(|t| t.finger_id).collect::<Vec<_>>(), [0, 1]);
+    assert!(s.touches().iter().all(|t| t.phase == TouchPhase::Began));
+    s.new_frame(None);
+    s.on_pointer_at(&touch(7, 5.0, true), 1.05);
+    assert_eq!((s.touches()[0].phase, s.touches()[0].delta), (TouchPhase::Moved, Vec2::new(5.0, 0.0)));
+    s.on_pointer_at(&touch(7, 5.0, false), 1.1);
+    assert_eq!(s.touches()[0].phase, TouchPhase::Ended);
+    s.new_frame(None);
+    assert_eq!(s.touches().len(), 1); // the ended touch was listed for one frame
+    // A second tap close by, soon after: tap count 2, and finger 0 is free again.
+    s.on_pointer_at(&touch(11, 8.0, true), 1.2);
+    let t = s.touches().last().unwrap();
+    assert_eq!((t.finger_id, t.tap_count), (0, 2));
+
+    let pen =
+        PointerSample { kind: PointerKind::Pen, position: Vec2::new(3.0, 4.0), pressure: 0.25, ..Default::default() };
+    s.on_pointer_at(&pen, 2.0);
+    assert!(s.pen().tip_pressed && s.pen().contact && s.pen().pressure == 0.25);
+}
+
+#[test]
+fn key_mapping_matches_win32() {
+    use winit::keyboard::KeyCode;
+    assert_eq!(keys::vk_from_keycode(KeyCode::KeyA), Some(b'A'));
+    assert_eq!(keys::vk_from_keycode(KeyCode::Digit7), Some(b'7'));
+    assert_eq!(keys::vk_from_keycode(KeyCode::F12), Some(0x7B));
+    assert_eq!(keys::vk_from_keycode(KeyCode::ShiftRight), Some(keys::VK_RSHIFT));
+    assert_eq!(keys::generic_modifier(keys::VK_RSHIFT), Some(keys::VK_SHIFT));
+}
+
+#[test]
+fn parallel_for_visits_every_index_once() {
+    let hits: Vec<AtomicUsize> = (0..10_000).map(|_| AtomicUsize::new(0)).collect();
+    JobSystem::get().parallel_for(hits.len(), |i| {
+        hits[i].fetch_add(1, Ordering::Relaxed);
+    });
+    assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+
+    let r = std::panic::catch_unwind(|| JobSystem::get().parallel_for(64, |i| assert!(i != 40, "boom")));
+    assert!(r.is_err());
+    // The pool still works after a panic.
+    let n = AtomicUsize::new(0);
+    JobSystem::get().parallel_for(100, |_| {
+        n.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(n.load(Ordering::Relaxed), 100);
+}
+
+#[test]
+fn profiler_history() {
+    let mut p = Profiler::default();
+    p.add("Update", 2.0);
+    p.add("Update", 1.0);
+    p.add("Render", 4.0);
+    p.next_frame();
+    assert_eq!(p.tracks()[0].name, "Update");
+    assert_eq!((p.tracks()[0].last, p.tracks()[1].peak), (3.0, 4.0));
+    assert_eq!(p.write_index(), 1);
+    {
+        let _s = zengine_platform::profile!("ScopeTest");
+    }
+    assert!(Profiler::get().tracks().iter().any(|t| t.name == "ScopeTest"));
+}
+
+#[test]
+fn profiler_nesting_calls_pause_and_csv() {
+    let mut p = Profiler::default();
+    p.add_in("Outer", None, 5.0);
+    p.add_in("Inner", Some("Outer"), 1.0);
+    p.add_in("Inner", Some("Outer"), 2.0);
+    p.add("Frame", 6.0);
+    p.next_frame();
+    let inner = p.track("Inner").unwrap();
+    assert_eq!((inner.parent, inner.last, inner.last_calls, inner.average), (Some("Outer"), 3.0, 2, 3.0));
+    // A paused frame is dropped, not added to the next one.
+    p.add("Frame", 100.0);
+    p.discard_frame();
+    p.add("Frame", 7.0);
+    p.next_frame();
+    let frame = p.track("Frame").unwrap();
+    assert_eq!((frame.last, frame.history[p.slot(1)], p.recorded()), (7.0, 6.0, 2));
+    let csv = p.to_csv();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines, ["frame,Outer,Inner,Frame", "0,5.0000,3.0000,6.0000", "1,0.0000,0.0000,7.0000"]);
+    // Scopes nest through the thread's scope stack.
+    {
+        let _a = zengine_platform::profile!("NestOuter");
+        let _b = zengine_platform::profile!("NestInner");
+    }
+    assert_eq!(Profiler::get().track("NestInner").and_then(|t| t.parent), Some("NestOuter"));
+    assert_eq!(Profiler::get().track("NestOuter").and_then(|t| t.parent), None);
+}
+
+#[test]
+fn frame_limiter_caps_rate() {
+    let mut f = FrameLimiter::new();
+    let start = Instant::now();
+    for _ in 0..6 {
+        f.wait(200.0);
+    }
+    assert!(start.elapsed() >= Duration::from_millis(28));
+}
+
+#[test]
+fn watcher_reports_new_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = DirectoryWatcher::default();
+    assert!(w.watch(&[dir.path().to_path_buf()]));
+    std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline && !seen.iter().any(|p: &std::path::PathBuf| p.ends_with("new.txt")) {
+        seen.extend(w.take_changes().unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(seen.iter().any(|p| p.ends_with("new.txt")), "{seen:?}");
+    assert!(!w.watch(&[dir.path().join("missing")]));
+}
+
+#[test]
+fn crash_reports_are_pending_until_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    zengine_core::log::info("before the crash");
+    let r = crash::write_crash_report(dir.path(), "TestApp", "manual report");
+    assert!(r.summary.starts_with("TestApp crash report\n") && r.summary.contains("Reason: manual report"));
+    let pending = crash::pending_crash_reports(dir.path());
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].summary.trim_end(), r.summary.trim_end());
+    let text = std::fs::read_to_string(r.folder.join("crash.txt")).unwrap();
+    assert!(text.contains("before the crash"));
+    crash::acknowledge_crash_reports(dir.path());
+    assert!(crash::pending_crash_reports(dir.path()).is_empty());
+}
+
+#[test]
+fn http_file_urls_and_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a b.png");
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255])).save(&p).unwrap();
+    let url = format!("file:///{}", p.to_string_lossy().replace('\\', "/").trim_start_matches('/').replace(' ', "%20"));
+    let id = http::begin(http::HttpRequestSpec { url, ..Default::default() });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while http::poll(id).0 == http::PollState::Running && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let res = http::result(id).expect("finished");
+    assert_eq!(res.kind, http::HttpResultKind::Success, "{}", res.error);
+    let (w, h, px) = http::decode_image(&res.body).unwrap();
+    assert_eq!((w, h, &px[..4]), (3, 2, &[1u8, 2, 3, 255][..]));
+    http::release(id);
+    assert_eq!(http::poll(id).0, http::PollState::UnknownId);
+
+    let bad = http::fetch(http::HttpRequestSpec { url: "gopher://x".into(), ..Default::default() });
+    assert_eq!(bad.kind, http::HttpResultKind::ConnectionError);
+    let post = http::fetch(http::HttpRequestSpec {
+        method: "POST".into(),
+        url: "file:///nowhere".into(),
+        ..Default::default()
+    });
+    assert!(post.error.contains("Only GET"));
+}

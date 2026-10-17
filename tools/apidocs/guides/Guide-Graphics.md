@@ -7,7 +7,7 @@
 начинается на ближней плоскости. Матрицы камеры следуют соглашениям OpenGL (камера смотрит в −Z, глубина клипа −1..1).
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ClickToMove : MonoBehaviour
 {
@@ -29,7 +29,7 @@ public class ClickToMove : MonoBehaviour
 ## Материалы и шейдеры
 
 **Create → Shader → Unlit / Lit / Compute Shader** создаёт шаблон. Формат `.shader`: блок `Properties`, состояния
-(`Cull`, `ZWrite`, `ZTest`, `Blend`), одна HLSL-программа между `HLSLPROGRAM` и `ENDHLSL`, `#include "Prism.hlsl"`.
+(`Cull`, `ZWrite`, `ZTest`, `Blend`), одна HLSL-программа между `HLSLPROGRAM` и `ENDHLSL`, `#include "ZEngine.hlsl"`.
 
 ```hlsl
 Shader "Custom/Glow"
@@ -43,9 +43,9 @@ HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
 #pragma multi_compile _ GLOW_ON
-#include "Prism.hlsl"            // PrismObjectToClip, PrismLit, PrismPBR, PrismApplyFog, _Time, tint, ...
+#include "ZEngine.hlsl"            // ZEngineObjectToClip, ZEngineLit, ZEnginePBR, ZEngineApplyFog, _Time, tint, ...
 struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
-V2F vert(PrismAttributes v) { V2F o; o.pos = PrismObjectToClip(v.positionOS); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }
+V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }
 float4 frag(V2F i) : SV_Target {
     float4 c = _MainTex.Sample(sampler_MainTex, i.uv) * _Color;
 #ifdef GLOW_ON
@@ -56,14 +56,14 @@ float4 frag(V2F i) : SV_Target {
 ENDHLSL
 ```
 
-Освещение в `Prism.hlsl`: `PrismPBR(albedo, metallic, roughness, ao, specularScale, N, wpos)` — физически основанная
-модель с тенями направленного, spot и point света; `PrismLit(albedo, N, wpos, specular, shininess)` — прежняя
-сигнатура; туман — отдельно через `PrismApplyFog`.
+Освещение в `ZEngine.hlsl`: `ZEnginePBR(albedo, metallic, roughness, ao, specularScale, N, wpos)` — физически основанная
+модель с тенями направленного, spot и point света; `ZEngineLit(albedo, N, wpos, specular, shininess)` — прежняя
+сигнатура; туман — отдельно через `ZEngineApplyFog`.
 
 Из C#:
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class GlowControl : MonoBehaviour
 {
@@ -82,7 +82,7 @@ public class GlowControl : MonoBehaviour
 ### Вычислительные шейдеры
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Particles : MonoBehaviour
 {
@@ -120,7 +120,7 @@ public class Particles : MonoBehaviour
 (Float / Int / Bool / Trigger) и переходов. Окна **Animation** и **Animator** открываются из меню Window.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class HeroAnimation : MonoBehaviour
 {
@@ -141,18 +141,18 @@ public class HeroAnimation : MonoBehaviour
 * Состояние играет клип или дерево смешивания: 1D (параметр и пороги) или 2D Freeform (два параметра и точки).
 * События клипа вызывают метод с указанным именем у скриптов объекта; параметр метода — [[AnimationEvent]],
   `string`, `float`, `int` или без параметра.
-* Без Timeline: `PlayableGraph` — см. [[PrismEngine.Playables]] и [[PrismEngine.Animations]].
+* Без Timeline: `PlayableGraph` — см. [[ZEngine.Playables]] и [[ZEngine.Animations]].
 
 ## Прочее
 
 * **Частицы**: GameObject → Particle System; из скрипта — `Play()`, `Stop()`, `Emit(n)`, `emissionRate`, `startColor`
   ([[ParticleSystem]]).
-* **Тайлмапы**: [[PrismEngine.Tilemaps]]. Ячейки слоя хранятся в пространстве его объекта.
-* **Навигация**: [[PrismEngine.AI]]; **Timeline**: [[PrismEngine.Timeline]].
+* **Тайлмапы**: [[ZEngine.Tilemaps]]. Ячейки слоя хранятся в пространстве его объекта.
+* **Навигация**: [[ZEngine.AI]]; **Timeline**: [[ZEngine.Timeline]].
 * **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Settings : MonoBehaviour
 {

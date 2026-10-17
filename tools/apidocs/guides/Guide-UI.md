@@ -2,7 +2,7 @@
 
 В движке два способа строить интерфейс игры:
 
-| | Canvas-UI (`PrismEngine.UI`) | UI Toolkit (`PrismEngine.UIElements`) |
+| | Canvas-UI (`ZEngine.UI`) | UI Toolkit (`ZEngine.UIElements`) |
 |---|---|---|
 | Идея | Объекты с `RectTransform` под `Canvas` | Дерево `VisualElement`, разметка `.uxml`, стили `.uss` |
 | Создание | **GameObject → UI** | Компонент `UIDocument` + `.uxml` |
@@ -16,8 +16,8 @@ Image, Button, Toggle, Slider. Canvas масштабируется по разм
 Текст рисуется встроенным шрифтом (Latin + кириллица) или любым `.ttf` из проекта.
 
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class HudMenu : MonoBehaviour
 {
@@ -60,8 +60,8 @@ public class HudMenu : MonoBehaviour
 
 ```csharp
 using System.Collections.Generic;
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class Menu : MonoBehaviour
 {

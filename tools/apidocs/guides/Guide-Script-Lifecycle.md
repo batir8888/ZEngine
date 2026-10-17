@@ -24,7 +24,7 @@
 `AnimationEvent`, `string`, `float`, `int` или отсутствовать.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Lifecycle : MonoBehaviour
 {
@@ -55,7 +55,7 @@ public class Lifecycle : MonoBehaviour
 * `[DisallowMultipleComponent]` — запрещает несколько экземпляров на объекте.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 [DefaultExecutionOrder(-100)]          // выполняется раньше остальных
 [RequireComponent(typeof(Rigidbody))]
@@ -69,8 +69,8 @@ public class GameBootstrap : MonoBehaviour
 ## Статические точки входа
 
 Статические методы без параметров с атрибутами жизненного цикла вызываются при загрузке и перезагрузке кода.
-Атрибуты `RuntimeInitializeOnLoad` и `OnEnteringPlayMode` / `OnExitingPlayMode` лежат в `PrismEngine`, остальные — в
-`PrismEngine.Scripting.LifecycleManagement`.
+Атрибуты `RuntimeInitializeOnLoad` и `OnEnteringPlayMode` / `OnExitingPlayMode` лежат в `ZEngine`, остальные — в
+`ZEngine.Scripting.LifecycleManagement`.
 
 | Атрибут | Когда |
 |---|---|
@@ -83,8 +83,8 @@ public class GameBootstrap : MonoBehaviour
 | [[RuntimeInitializeOnLoadMethodAttribute\|`[RuntimeInitializeOnLoadMethod]`]] | Инициализация при старте игры; задаётся [[RuntimeInitializeLoadType]] |
 
 ```csharp
-using PrismEngine;
-using PrismEngine.Scripting.LifecycleManagement;
+using ZEngine;
+using ZEngine.Scripting.LifecycleManagement;
 
 static class Boot
 {

@@ -11,7 +11,7 @@
 | [[Physics]] | Глобальные настройки и запросы в сцене |
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 [RequireComponent(typeof(Rigidbody))]
 public class Jump : MonoBehaviour
@@ -46,7 +46,7 @@ public class Jump : MonoBehaviour
 Все запросы принимают **маску слоёв** (`1 << layer` или `LayerMask.GetMask("Default")`) и режим учёта триггеров.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Picker : MonoBehaviour
 {
@@ -89,7 +89,7 @@ public class Picker : MonoBehaviour
 | [[Physics2D]] | Запросы: `Raycast`, `Linecast`, `OverlapCircle`, `OverlapBox`, `CircleCast`, `BoxCast` … |
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Jumper : MonoBehaviour
 {

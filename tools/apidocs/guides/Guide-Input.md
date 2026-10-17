@@ -5,12 +5,12 @@
 | Система | Когда использовать |
 |---|---|
 | Классический [[Input]] | Быстрые прототипы: опрос клавиш, мыши, осей `Horizontal`/`Vertical` |
-| [[PrismEngine.InputSystem\|Input System]] | Ассет `.inputactions`: карты, действия, схемы управления, перепривязка клавиш |
+| [[ZEngine.InputSystem\|Input System]] | Ассет `.inputactions`: карты, действия, схемы управления, перепривязка клавиш |
 
 ## Классический Input
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Player : MonoBehaviour
 {
@@ -45,14 +45,14 @@ public class Player : MonoBehaviour
 `Pen.current` (`null`, если перо не рядом с экраном): `tip`, `pressure`, `tilt`, `twist`, `eraser`,
 `barrelButton`, `tipPressedThisFrame`. Касания и перо также приходят как мышь.
 
-## Input System (`PrismEngine.InputSystem`)
+## Input System (`ZEngine.InputSystem`)
 
 Ассет `.inputactions` (Project → Create → Input Actions) редактируется в Inspector: карты, действия, привязки,
 композиты, схемы управления.
 
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class Hero : MonoBehaviour
 {

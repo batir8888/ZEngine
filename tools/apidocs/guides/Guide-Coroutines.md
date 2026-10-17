@@ -6,7 +6,7 @@
 
 ```csharp
 using System.Collections;
-using PrismEngine;
+using ZEngine;
 
 public class Blink : MonoBehaviour
 {
@@ -44,7 +44,7 @@ public class Blink : MonoBehaviour
 
 ```csharp
 using System.Collections;
-using PrismEngine;
+using ZEngine;
 
 public class Sequence : MonoBehaviour
 {
@@ -94,7 +94,7 @@ public class Sequence : MonoBehaviour
 Отложенные вызовы метода по имени (метод без параметров, любой видимости):
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Timer : MonoBehaviour
 {

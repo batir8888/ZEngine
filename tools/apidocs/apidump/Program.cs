@@ -310,9 +310,9 @@ object DescribeType(Type t)
 foreach (var t in types.OrderBy(t => t.FullName))
 {
     if (!(t.IsPublic)) continue;
-    if (t.Namespace == null || !t.Namespace.StartsWith("Prism")) continue;
+    if (t.Namespace == null || !t.Namespace.StartsWith("ZEngine")) continue;
     if (t.Name.StartsWith("<")) continue;
-    if (t.Namespace.StartsWith("PrismEngine.Interop")) continue;
+    if (t.Namespace.StartsWith("ZEngine.Interop")) continue;
     result.Add(DescribeType(t));
 }
 

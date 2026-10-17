@@ -1,0 +1,27 @@
+[package]
+name = "zengine-engine"
+description = "ZEngine runtime: project settings, scene and play mode, the frame loop over every system, the C# bridge, test sessions and benchmarks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-platform.workspace = true
+zengine-scene.workspace = true
+zengine-project.workspace = true
+zengine-assets.workspace = true
+zengine-render.workspace = true
+zengine-physics.workspace = true
+zengine-anim.workspace = true
+zengine-audio.workspace = true
+zengine-nav.workspace = true
+zengine-tilemap.workspace = true
+zengine-ui.workspace = true
+zengine-script.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

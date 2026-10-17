@@ -1,10 +1,10 @@
-# PrismEngine · C# Scripting API
+# ZEngine · C# Scripting API
 
-> Справочник и руководства по скриптингу игр и расширению редактора **PrismEngine** на **C# 14 / .NET 10**.
+> Справочник и руководства по скриптингу игр и расширению редактора **ZEngine** на **C# 14 / .NET 10**.
 > API намеренно близок к привычным Unity-подобным движкам: `MonoBehaviour`, `GameObject`, `Transform`, корутины, `[SerializeField]`.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Spinner : MonoBehaviour
 {
@@ -43,20 +43,20 @@ public class Spinner : MonoBehaviour
 
 | Область | Пространство имён | Ключевые типы |
 |---|---|---|
-| Основа | [[PrismEngine]] | [[GameObject]] · [[Component]] · [[MonoBehaviour]] · [[Transform]] · [[Object]] |
-| Математика | [[PrismEngine]] | [[Vector3]] · [[Quaternion]] · [[Matrix4x4]] · [[Mathf]] · [[Color]] · [[Bounds]] · [[Ray]] |
-| Физика | [[PrismEngine]] | [[Rigidbody]] · [[Collider]] · [[Physics]] · [[CharacterController]] · [[Rigidbody2D]] · [[Physics2D]] |
-| Графика и звук | [[PrismEngine]] | [[Camera]] · [[Light]] · [[MeshRenderer]] · [[Material]] · [[AudioSource]] · [[Animator]] · [[ParticleSystem]] |
-| Ввод | [[PrismEngine]] | [[Input]] · [[KeyCode]] · [[Gamepad]] · [[Touch]] |
-| Canvas UI | [[PrismEngine.UI]] | [[UI-Canvas\|Canvas]] · [[UI-RectTransform\|RectTransform]] · [[UI-Button\|Button]] · [[UI-Text\|Text]] |
-| UI Toolkit | [[PrismEngine.UIElements]] | [[UIElements-VisualElement\|VisualElement]] · [[UIElements-UIDocument\|UIDocument]] · [[UIElements-ListView\|ListView]] |
-| Навигация | [[PrismEngine.AI]] | [[AI-NavMeshAgent\|NavMeshAgent]] · [[AI-NavMesh\|NavMesh]] · [[AI-NavMeshSurface\|NavMeshSurface]] |
-| Тайлмапы | [[PrismEngine.Tilemaps]] | [[Tilemaps-Tilemap\|Tilemap]] · [[TileBase]] · [[Grid]] |
-| Input System | [[PrismEngine.InputSystem]] | [[InputSystem-InputAction\|InputAction]] · [[InputSystem-InputActionAsset\|InputActionAsset]] |
-| Timeline и Playables | [[PrismEngine.Timeline]] | [[Timeline-PlayableDirector\|PlayableDirector]] · [[Playables-PlayableGraph\|PlayableGraph]] |
-| Сеть | [[PrismEngine.Networking]] | [[Networking-WebRequest\|WebRequest]] · [[Networking-WWWForm\|WWWForm]] |
-| Тесты | [[PrismEngine.Testing]] | [[Testing-Assert\|Assert]] · [[Testing-TestAttribute\|TestAttribute]] |
-| Редактор | [[PrismEditor]] | [[Editor-EditorWindow\|EditorWindow]] · [[Editor-Editor\|Editor]] · [[Editor-Handles\|Handles]] · [[Editor-Undo\|Undo]] · [[Editor-SerializedObject\|SerializedObject]] |
+| Основа | [[ZEngine]] | [[GameObject]] · [[Component]] · [[MonoBehaviour]] · [[Transform]] · [[Object]] |
+| Математика | [[ZEngine]] | [[Vector3]] · [[Quaternion]] · [[Matrix4x4]] · [[Mathf]] · [[Color]] · [[Bounds]] · [[Ray]] |
+| Физика | [[ZEngine]] | [[Rigidbody]] · [[Collider]] · [[Physics]] · [[CharacterController]] · [[Rigidbody2D]] · [[Physics2D]] |
+| Графика и звук | [[ZEngine]] | [[Camera]] · [[Light]] · [[MeshRenderer]] · [[Material]] · [[AudioSource]] · [[Animator]] · [[ParticleSystem]] |
+| Ввод | [[ZEngine]] | [[Input]] · [[KeyCode]] · [[Gamepad]] · [[Touch]] |
+| Canvas UI | [[ZEngine.UI]] | [[UI-Canvas\|Canvas]] · [[UI-RectTransform\|RectTransform]] · [[UI-Button\|Button]] · [[UI-Text\|Text]] |
+| UI Toolkit | [[ZEngine.UIElements]] | [[UIElements-VisualElement\|VisualElement]] · [[UIElements-UIDocument\|UIDocument]] · [[UIElements-ListView\|ListView]] |
+| Навигация | [[ZEngine.AI]] | [[AI-NavMeshAgent\|NavMeshAgent]] · [[AI-NavMesh\|NavMesh]] · [[AI-NavMeshSurface\|NavMeshSurface]] |
+| Тайлмапы | [[ZEngine.Tilemaps]] | [[Tilemaps-Tilemap\|Tilemap]] · [[TileBase]] · [[Grid]] |
+| Input System | [[ZEngine.InputSystem]] | [[InputSystem-InputAction\|InputAction]] · [[InputSystem-InputActionAsset\|InputActionAsset]] |
+| Timeline и Playables | [[ZEngine.Timeline]] | [[Timeline-PlayableDirector\|PlayableDirector]] · [[Playables-PlayableGraph\|PlayableGraph]] |
+| Сеть | [[ZEngine.Networking]] | [[Networking-WebRequest\|WebRequest]] · [[Networking-WWWForm\|WWWForm]] |
+| Тесты | [[ZEngine.Testing]] | [[Testing-Assert\|Assert]] · [[Testing-TestAttribute\|TestAttribute]] |
+| Редактор | [[ZEngineEditor]] | [[Editor-EditorWindow\|EditorWindow]] · [[Editor-Editor\|Editor]] · [[Editor-Handles\|Handles]] · [[Editor-Undo\|Undo]] · [[Editor-SerializedObject\|SerializedObject]] |
 
 Полный перечень типов — в [[API-Index|алфавитном указателе]].
 
@@ -66,7 +66,7 @@ public class Spinner : MonoBehaviour
 * Члены разделены на **свойства**, **методы**, **статические** члены, **операторы** и **события**; перегрузки метода собраны под одним заголовком.
 * Колонка «Доступ» у свойств: *чтение*, *запись* или *чтение / запись*.
 * Знак `?` у типа (`Transform?`) — значение может быть `null`.
-* Справочник строится автоматически из публичной сборки `PrismEngine.dll`, поэтому сигнатуры всегда соответствуют реальному API.
+* Справочник строится автоматически из публичной сборки `ZEngine.dll`, поэтому сигнатуры всегда соответствуют реальному API.
 
-> **Namespace.** Игровой код использует `using PrismEngine;`, расширения редактора — `using PrismEditor;`.
+> **Namespace.** Игровой код использует `using ZEngine;`, расширения редактора — `using ZEngineEditor;`.
 > Совместимость на уровне имён с `UnityEngine` не заявляется — см. [[Guide-Unity-Differences|отличия от Unity]].

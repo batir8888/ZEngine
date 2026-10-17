@@ -20,19 +20,19 @@ PHYS = ['Rigidbody','Collider','BoxCollider','SphereCollider','CapsuleCollider',
 RENDER = ['Camera','Light','LightType','MeshRenderer','Material','MaterialPropertyBlock','Mesh','Texture2D','FilterMode','TextureWrapMode','Shader',
  'ComputeShader','ComputeBuffer','ParticleSystem','Animator','AnimationClip','AnimationEvent','AudioSource','AudioListener','AudioMixer',
  'AudioReverbZone','AudioRolloffMode','Gizmos','GUI','GUILayout','GUILayoutOption','GUIContent','Tile','TileBase','TileKind','Grid','GridLayout']
-ATTRS = [t['name'] for t in d if t['namespace']=='PrismEngine' and t['name'].endswith('Attribute')]
+ATTRS = [t['name'] for t in d if t['namespace']=='ZEngine' and t['name'].endswith('Attribute')]
 
 groups = {
- 'core': [('PrismEngine', n) for n in CORE + ATTRS if n not in ()],
- 'math': [('PrismEngine', n) for n in MATH],
- 'physics': [('PrismEngine', n) for n in PHYS],
- 'render': [('PrismEngine', n) for n in RENDER] + [('PrismEngine.Tilemaps', t['name']) for t in d if t['namespace']=='PrismEngine.Tilemaps'],
+ 'core': [('ZEngine', n) for n in CORE + ATTRS if n not in ()],
+ 'math': [('ZEngine', n) for n in MATH],
+ 'physics': [('ZEngine', n) for n in PHYS],
+ 'render': [('ZEngine', n) for n in RENDER] + [('ZEngine.Tilemaps', t['name']) for t in d if t['namespace']=='ZEngine.Tilemaps'],
 }
-subs = ['PrismEngine.AI','PrismEngine.Animations','PrismEngine.Audio','PrismEngine.Playables','PrismEngine.Timeline','PrismEngine.Build',
-        'PrismEngine.Testing','PrismEngine.Networking','PrismEngine.InputSystem','PrismEngine.Scripting.LifecycleManagement','PrismEngine.UI']
+subs = ['ZEngine.AI','ZEngine.Animations','ZEngine.Audio','ZEngine.Playables','ZEngine.Timeline','ZEngine.Build',
+        'ZEngine.Testing','ZEngine.Networking','ZEngine.InputSystem','ZEngine.Scripting.LifecycleManagement','ZEngine.UI']
 groups['modules'] = [(t['namespace'], t['name']) for t in d if t['namespace'] in subs]
-groups['uielements'] = [(t['namespace'], t['name']) for t in d if t['namespace']=='PrismEngine.UIElements']
-groups['editor'] = [(t['namespace'], t['name']) for t in d if t['namespace'].startswith('PrismEditor')]
+groups['uielements'] = [(t['namespace'], t['name']) for t in d if t['namespace']=='ZEngine.UIElements']
+groups['editor'] = [(t['namespace'], t['name']) for t in d if t['namespace'].startswith('ZEngineEditor')]
 
 assigned = set()
 for g, lst in groups.items():

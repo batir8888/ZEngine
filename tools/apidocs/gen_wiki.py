@@ -11,7 +11,7 @@ import descparse
 
 OUT = sys.argv[1]
 LINK_EXT = ''          # '' -> [x](Page) ; '.md' -> [x](Page.md)
-REPO_NAME = 'PrismEngine'
+REPO_NAME = 'ZEngine'
 
 api = json.load(open(os.path.join(S, 'api.json'), encoding='utf-8'))
 
@@ -28,61 +28,61 @@ def is_todo(s):
 
 # ---------------------------------------------------------------- naming
 NS_PREFIX = OrderedDict([
-    ('PrismEngine', ''),
-    ('PrismEngine.UIElements', 'UIElements-'),
-    ('PrismEngine.UI', 'UI-'),
-    ('PrismEngine.AI', 'AI-'),
-    ('PrismEngine.Animations', 'Animations-'),
-    ('PrismEngine.Audio', 'Audio-'),
-    ('PrismEngine.Playables', 'Playables-'),
-    ('PrismEngine.Timeline', 'Timeline-'),
-    ('PrismEngine.Build', 'Build-'),
-    ('PrismEngine.Testing', 'Testing-'),
-    ('PrismEngine.Networking', 'Networking-'),
-    ('PrismEngine.InputSystem', 'InputSystem-'),
-    ('PrismEngine.Tilemaps', 'Tilemaps-'),
-    ('PrismEngine.Scripting.LifecycleManagement', 'CodeLifecycle-'),
-    ('PrismEditor', 'Editor-'),
-    ('PrismEditor.AssetImporters', 'Editor-'),
-    ('PrismEditor.EditorTools', 'Editor-'),
-    ('PrismEditor.Overlays', 'Editor-'),
+    ('ZEngine', ''),
+    ('ZEngine.UIElements', 'UIElements-'),
+    ('ZEngine.UI', 'UI-'),
+    ('ZEngine.AI', 'AI-'),
+    ('ZEngine.Animations', 'Animations-'),
+    ('ZEngine.Audio', 'Audio-'),
+    ('ZEngine.Playables', 'Playables-'),
+    ('ZEngine.Timeline', 'Timeline-'),
+    ('ZEngine.Build', 'Build-'),
+    ('ZEngine.Testing', 'Testing-'),
+    ('ZEngine.Networking', 'Networking-'),
+    ('ZEngine.InputSystem', 'InputSystem-'),
+    ('ZEngine.Tilemaps', 'Tilemaps-'),
+    ('ZEngine.Scripting.LifecycleManagement', 'CodeLifecycle-'),
+    ('ZEngineEditor', 'Editor-'),
+    ('ZEngineEditor.AssetImporters', 'Editor-'),
+    ('ZEngineEditor.EditorTools', 'Editor-'),
+    ('ZEngineEditor.Overlays', 'Editor-'),
 ])
 
 NS_TITLE = {
-    'PrismEngine': ('PrismEngine', 'Основное runtime-API: объекты, компоненты, математика, физика, ввод, графика, звук.'),
-    'PrismEngine.UI': ('PrismEngine.UI', 'Canvas-интерфейс (uGUI-подобный): Canvas, RectTransform, Text, Image, Button, Toggle, Slider.'),
-    'PrismEngine.UIElements': ('PrismEngine.UIElements', 'UI Toolkit: VisualElement, стили, контролы, события, UXML/USS.'),
-    'PrismEngine.AI': ('PrismEngine.AI', 'Навигация: NavMesh, NavMeshAgent, препятствия, Off-Mesh связи.'),
-    'PrismEngine.Animations': ('PrismEngine.Animations', 'Playable-узлы анимации: клипы, микшеры, слои.'),
-    'PrismEngine.Audio': ('PrismEngine.Audio', 'Playable-узлы звука.'),
-    'PrismEngine.Playables': ('PrismEngine.Playables', 'PlayableGraph и поведения (ScriptPlayable).'),
-    'PrismEngine.Timeline': ('PrismEngine.Timeline', 'Timeline: PlayableDirector, дорожки, клипы, маркеры.'),
-    'PrismEngine.Build': ('PrismEngine.Build', 'Хуки сборки игры и отчёт сборки.'),
-    'PrismEngine.Testing': ('PrismEngine.Testing', 'Тестовый фреймворк: Assert, атрибуты, замеры производительности.'),
-    'PrismEngine.Networking': ('PrismEngine.Networking', 'HTTP-запросы: WebRequest, загрузчики, формы.'),
-    'PrismEngine.InputSystem': ('PrismEngine.InputSystem', 'Input System: действия, карты, привязки, перепривязка.'),
-    'PrismEngine.Tilemaps': ('PrismEngine.Tilemaps', 'Тайлмапы: Tilemap, рендерер и коллайдер.'),
-    'PrismEngine.Scripting.LifecycleManagement': ('PrismEngine.Scripting.LifecycleManagement', 'Атрибуты жизненного цикла кода: загрузка, выгрузка, режимы редактора.'),
-    'PrismEditor': ('PrismEditor', 'API расширения редактора: окна, Inspector, SerializedObject, Handles, Undo, Selection.'),
-    'PrismEditor.AssetImporters': ('PrismEditor.AssetImporters', 'Импорт ассетов: ScriptedImporter, AssetPostprocessor, настройки импортёров.'),
-    'PrismEditor.EditorTools': ('PrismEditor.EditorTools', 'Инструменты сцены (EditorTool).'),
-    'PrismEditor.Overlays': ('PrismEditor.Overlays', 'Оверлеи окна Scene.'),
+    'ZEngine': ('ZEngine', 'Основное runtime-API: объекты, компоненты, математика, физика, ввод, графика, звук.'),
+    'ZEngine.UI': ('ZEngine.UI', 'Canvas-интерфейс (uGUI-подобный): Canvas, RectTransform, Text, Image, Button, Toggle, Slider.'),
+    'ZEngine.UIElements': ('ZEngine.UIElements', 'UI Toolkit: VisualElement, стили, контролы, события, UXML/USS.'),
+    'ZEngine.AI': ('ZEngine.AI', 'Навигация: NavMesh, NavMeshAgent, препятствия, Off-Mesh связи.'),
+    'ZEngine.Animations': ('ZEngine.Animations', 'Playable-узлы анимации: клипы, микшеры, слои.'),
+    'ZEngine.Audio': ('ZEngine.Audio', 'Playable-узлы звука.'),
+    'ZEngine.Playables': ('ZEngine.Playables', 'PlayableGraph и поведения (ScriptPlayable).'),
+    'ZEngine.Timeline': ('ZEngine.Timeline', 'Timeline: PlayableDirector, дорожки, клипы, маркеры.'),
+    'ZEngine.Build': ('ZEngine.Build', 'Хуки сборки игры и отчёт сборки.'),
+    'ZEngine.Testing': ('ZEngine.Testing', 'Тестовый фреймворк: Assert, атрибуты, замеры производительности.'),
+    'ZEngine.Networking': ('ZEngine.Networking', 'HTTP-запросы: WebRequest, загрузчики, формы.'),
+    'ZEngine.InputSystem': ('ZEngine.InputSystem', 'Input System: действия, карты, привязки, перепривязка.'),
+    'ZEngine.Tilemaps': ('ZEngine.Tilemaps', 'Тайлмапы: Tilemap, рендерер и коллайдер.'),
+    'ZEngine.Scripting.LifecycleManagement': ('ZEngine.Scripting.LifecycleManagement', 'Атрибуты жизненного цикла кода: загрузка, выгрузка, режимы редактора.'),
+    'ZEngineEditor': ('ZEngineEditor', 'API расширения редактора: окна, Inspector, SerializedObject, Handles, Undo, Selection.'),
+    'ZEngineEditor.AssetImporters': ('ZEngineEditor.AssetImporters', 'Импорт ассетов: ScriptedImporter, AssetPostprocessor, настройки импортёров.'),
+    'ZEngineEditor.EditorTools': ('ZEngineEditor.EditorTools', 'Инструменты сцены (EditorTool).'),
+    'ZEngineEditor.Overlays': ('ZEngineEditor.Overlays', 'Оверлеи окна Scene.'),
 }
 
 SECTION_OF_NS = [
-    ('Runtime', ['PrismEngine', 'PrismEngine.UI', 'PrismEngine.UIElements', 'PrismEngine.AI', 'PrismEngine.Tilemaps',
-                 'PrismEngine.InputSystem', 'PrismEngine.Networking', 'PrismEngine.Playables', 'PrismEngine.Animations',
-                 'PrismEngine.Audio', 'PrismEngine.Timeline']),
-    ('Инструменты и жизненный цикл', ['PrismEngine.Scripting.LifecycleManagement', 'PrismEngine.Testing', 'PrismEngine.Build']),
-    ('Редактор', ['PrismEditor', 'PrismEditor.AssetImporters', 'PrismEditor.EditorTools', 'PrismEditor.Overlays']),
+    ('Runtime', ['ZEngine', 'ZEngine.UI', 'ZEngine.UIElements', 'ZEngine.AI', 'ZEngine.Tilemaps',
+                 'ZEngine.InputSystem', 'ZEngine.Networking', 'ZEngine.Playables', 'ZEngine.Animations',
+                 'ZEngine.Audio', 'ZEngine.Timeline']),
+    ('Инструменты и жизненный цикл', ['ZEngine.Scripting.LifecycleManagement', 'ZEngine.Testing', 'ZEngine.Build']),
+    ('Редактор', ['ZEngineEditor', 'ZEngineEditor.AssetImporters', 'ZEngineEditor.EditorTools', 'ZEngineEditor.Overlays']),
 ]
 
 
 def ns_slug(ns):
-    if ns == 'PrismEngine':
-        return 'API-PrismEngine'
-    short = ns.replace('PrismEngine.', '').replace('PrismEditor.', 'Editor-')
-    if ns == 'PrismEditor':
+    if ns == 'ZEngine':
+        return 'API-ZEngine'
+    short = ns.replace('ZEngine.', '').replace('ZEngineEditor.', 'Editor-')
+    if ns == 'ZEngineEditor':
         return 'API-Editor'
     return 'API-' + short.replace('.', '-')
 
@@ -104,7 +104,7 @@ for t in types:
         raise SystemExit(f"slug collision: {t['fullName']} vs {seen[k]}")
     seen[k] = t['fullName']
 
-by_full = {}          # 'PrismEngine.Transform' -> type
+by_full = {}          # 'ZEngine.Transform' -> type
 by_name = defaultdict(list)   # 'Transform' -> [types]
 for t in types:
     key = t['namespace'] + '.' + t['name']
@@ -124,7 +124,7 @@ def resolve(name, ctx_ns):
         if t['namespace'] == ctx_ns:
             return t
     for t in c:
-        if t['namespace'] == 'PrismEngine':
+        if t['namespace'] == 'ZEngine':
             return t
     return None
 
@@ -162,7 +162,7 @@ def esc_text(s):
     return s
 
 
-# ---------------------------------------------------------------- categories (PrismEngine root)
+# ---------------------------------------------------------------- categories (ZEngine root)
 CATS = OrderedDict()
 
 
@@ -182,7 +182,7 @@ cat('Математика и геометрия', ['Vector2', 'Vector3', 'Vector
 cat('Физика 3D', ['Rigidbody', 'Collider', 'BoxCollider', 'SphereCollider', 'CapsuleCollider', 'MeshCollider', 'CharacterController',
               'Joint', 'FixedJoint', 'HingeJoint', 'SpringJoint', 'Physics', 'RaycastHit', 'RaycastCommand', 'Collision', 'ContactPoint',
               'ForceMode', 'RigidbodyConstraints', 'QueryTriggerInteraction', 'CollisionFlags'])
-cat('Физика 2D', [t['name'] for t in types if t['namespace'] == 'PrismEngine' and
+cat('Физика 2D', [t['name'] for t in types if t['namespace'] == 'ZEngine' and
               (t['name'].endswith('2D') or t['name'] in ('Physics2D',))])
 cat('Графика', ['Camera', 'Light', 'LightType', 'MeshRenderer', 'Material', 'MaterialPropertyBlock', 'Mesh', 'Texture2D', 'FilterMode',
             'TextureWrapMode', 'Shader', 'ComputeShader', 'ComputeBuffer', 'ParticleSystem', 'Gizmos', 'GUI', 'GUILayout',
@@ -190,11 +190,11 @@ cat('Графика', ['Camera', 'Light', 'LightType', 'MeshRenderer', 'Material
 cat('Звук', ['AudioSource', 'AudioListener', 'AudioMixer', 'AudioReverbZone', 'AudioRolloffMode'])
 cat('Анимация', ['Animator', 'AnimationClip', 'AnimationEvent'])
 cat('Сетка и тайлы', ['Grid', 'GridLayout', 'Tile', 'TileBase', 'TileKind'])
-cat('Атрибуты', [t['name'] for t in types if t['namespace'] == 'PrismEngine' and t['name'].endswith('Attribute')])
+cat('Атрибуты', [t['name'] for t in types if t['namespace'] == 'ZEngine' and t['name'].endswith('Attribute')])
 
 
 def category_of(t):
-    if t['namespace'] != 'PrismEngine':
+    if t['namespace'] != 'ZEngine':
         return None
     for title, names in CATS.items():
         if t['name'] in names:
@@ -550,7 +550,7 @@ def ns_page(ns):
     L = [f"{link('Home', 'Главная')} › **{ns}**\n", f'# Пространство имён `{ns}`\n', blurb + '\n']
     L.append(f'Типов: **{len(ts)}**.\n')
     L.append('```csharp\nusing ' + ns + ';\n```\n')
-    if ns == 'PrismEngine':
+    if ns == 'ZEngine':
         for title_, names in CATS.items():
             cts = [t for t in ts if category_of(t) == title_]
             if cts:
@@ -601,7 +601,7 @@ guide_slugs = {os.path.splitext(os.path.basename(p))[0] for p in guide_files}
 by_slug = {t['slug']: t for t in types}
 
 
-def expand_links(text, ctx_ns='PrismEngine'):
+def expand_links(text, ctx_ns='ZEngine'):
     """[[Name]] / [[Name|text]]: guide page, type page or namespace page."""
     parts = re.split(r'(```.*?```)', text, flags=re.S)
     for i in range(0, len(parts), 2):
@@ -629,7 +629,7 @@ def expand_links(text, ctx_ns='PrismEngine'):
 
 
 def sidebar():
-    L = ['**[PrismEngine Scripting API](' + 'Home' + LINK_EXT + ')**\n']
+    L = ['**[ZEngine Scripting API](' + 'Home' + LINK_EXT + ')**\n']
     gtitles = []
     ORDER = ['Guide-Getting-Started', 'Guide-Script-Lifecycle', 'Guide-Serialization', 'Guide-Coroutines',
              'Guide-Physics', 'Guide-Input', 'Guide-UI', 'Guide-Graphics', 'Guide-Assemblies',
@@ -650,7 +650,7 @@ def sidebar():
         L.append(f'### {sec}\n')
         for ns in nss:
             n = len([t for t in types if t['namespace'] == ns])
-            L.append(f'- {link(ns_slug(ns), ns.replace("PrismEngine.", "").replace("PrismEditor.", "Editor.") if ns not in ("PrismEngine", "PrismEditor") else ns)} ({n})')
+            L.append(f'- {link(ns_slug(ns), ns.replace("ZEngine.", "").replace("ZEngineEditor.", "Editor.") if ns not in ("ZEngine", "ZEngineEditor") else ns)} ({n})')
         L.append('')
     L.append('### Справка\n')
     L.append(f"- {link('API-Index', 'Алфавитный указатель')}")
@@ -659,8 +659,8 @@ def sidebar():
 
 
 def footer():
-    return (f"PrismEngine · C# Scripting API · типов в справочнике: {len(types)} · "
-            f"сгенерировано автоматически из сборки `PrismEngine.dll`\n")
+    return (f"ZEngine · C# Scripting API · типов в справочнике: {len(types)} · "
+            f"сгенерировано автоматически из сборки `ZEngine.dll`\n")
 
 
 # ---------------------------------------------------------------- main
@@ -685,7 +685,7 @@ for p in guide_files:
     txt = open(p, encoding='utf-8').read()
     write(slug, expand_links(txt))
 if 'Home' not in guide_slugs:
-    write('Home', '# PrismEngine\n\n(нет Home.md в guides)\n')
+    write('Home', '# ZEngine\n\n(нет Home.md в guides)\n')
 write('_Sidebar', sidebar())
 write('_Footer', footer())
 

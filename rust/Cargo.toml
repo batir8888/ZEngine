@@ -9,25 +9,25 @@ rust-version = "1.99.1"
 license = "MIT"
 
 [workspace.dependencies]
-prism-math = { path = "crates/prism-math" }
-prism-core = { path = "crates/prism-core" }
+zengine-math = { path = "crates/zengine-math" }
+zengine-core = { path = "crates/zengine-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-prism-platform = { path = "crates/prism-platform" }
-prism-scene = { path = "crates/prism-scene" }
-prism-project = { path = "crates/prism-project" }
-prism-assets = { path = "crates/prism-assets" }
-prism-physics = { path = "crates/prism-physics" }
-prism-anim = { path = "crates/prism-anim" }
-prism-audio = { path = "crates/prism-audio" }
-prism-nav = { path = "crates/prism-nav" }
-prism-tilemap = { path = "crates/prism-tilemap" }
-prism-editor = { path = "crates/prism-editor" }
-prism-player = { path = "crates/prism-player" }
-prism-engine = { path = "crates/prism-engine" }
-prism-render = { path = "crates/prism-render" }
-prism-script = { path = "crates/prism-script" }
-prism-ui = { path = "crates/prism-ui" }
+zengine-platform = { path = "crates/zengine-platform" }
+zengine-scene = { path = "crates/zengine-scene" }
+zengine-project = { path = "crates/zengine-project" }
+zengine-assets = { path = "crates/zengine-assets" }
+zengine-physics = { path = "crates/zengine-physics" }
+zengine-anim = { path = "crates/zengine-anim" }
+zengine-audio = { path = "crates/zengine-audio" }
+zengine-nav = { path = "crates/zengine-nav" }
+zengine-tilemap = { path = "crates/zengine-tilemap" }
+zengine-editor = { path = "crates/zengine-editor" }
+zengine-player = { path = "crates/zengine-player" }
+zengine-engine = { path = "crates/zengine-engine" }
+zengine-render = { path = "crates/zengine-render" }
+zengine-script = { path = "crates/zengine-script" }
+zengine-ui = { path = "crates/zengine-ui" }
 rand = "0.8"
 tempfile = "3"
 winit = "0.30"

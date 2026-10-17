@@ -1,0 +1,902 @@
+//! Asset tool windows on UI Toolkit (C++ `AssetToolsUITK.cpp`, 551 lines): Build Settings (scenes in build,
+//! options, last build report), References, Export Package, Import Package, Memory Profiler. The data is in
+//! `EditorApp::asset_ops` (`asset_ops.rs`), `build_pipeline` and `memory_profiler`.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use zengine_assets::AssetType;
+use zengine_core::Json;
+use zengine_ui::uitk::{Element, EventType, Label, Owned, ProgressBar, SelectionType, StyleSheet, Toggle, VisualElement};
+use serde_json::json;
+
+use crate::app::EditorApp;
+use crate::form::{Form, Queue, row_index};
+use crate::platform;
+
+use super::build_pipeline::BuildReport;
+
+const ASSET_TOOLS_USS: &str = r#"
+.bs-scenes { height: 160px; flex-shrink: 0; margin: 2px 4px; border-width: 1px; border-color: #232323; background-color: #282828; border-radius: 3px; }
+.bs-scenes--drop { border-color: #3A79BB; background-color: #22314B; }
+.bs-missing { color: #FF7B76; }
+.bs-index { width: 30px; color: #8A8A8A; -unity-text-align: middle-right; padding-right: 6px; }
+.ed-check-row .unity-toggle { margin: 0 2px 0 4px; flex-grow: 0; }
+.bs-cat .unity-progress-bar { width: 220px; flex-grow: 0; margin: 1px 6px 1px 4px; }
+.pkg-status-0 { color: #7BD88F; }
+.pkg-status-1 { color: #FFCC59; }
+.pkg-status-2 { color: #99BFFF; }
+.mem-split { flex-direction: row; flex-grow: 1; min-height: 160px; }
+.mem-items { width: 62%; flex-shrink: 0; border-right-width: 1px; border-color: #232323; }
+.mem-refs { flex-grow: 1; }
+.mem-table { flex-shrink: 0; margin: 0 4px 4px 4px; }
+.mem-sel { background-color: #2C5D87; }
+"#;
+
+thread_local! {
+    static ASSET_TOOLS_SHEET: Rc<StyleSheet> = StyleSheet::parse(ASSET_TOOLS_USS, "builtin:asset-tools.uss");
+}
+
+#[derive(Default)]
+pub struct State {}
+
+fn use_styles(f: &Form<EditorApp>) {
+    f.root().add_style_sheet(ASSET_TOOLS_SHEET.with(|s| s.clone()));
+}
+
+/// A byte count as "1.5 MB" (C++ `Bytes` of AssetToolsUITK.cpp).
+pub fn bytes(b: f64) -> String {
+    let a = b.abs();
+    if a >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
+    } else if a >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else if a >= 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{b:.0} B")
+    }
+}
+
+/// A list row: [toggle][label grow][label]; the toggle reports (row, on) (C++ `CheckRow`).
+fn check_row(q: &Queue<EditorApp>, toggled: fn(&mut EditorApp, usize, bool)) -> Owned {
+    let row = VisualElement::new();
+    row.add_class("ed-list-row");
+    row.add_class("ed-check-row");
+    let t = row.add(Toggle::new(""));
+    t.add_class("unity-toggle--no-label");
+    let te = t.el();
+    let q = q.clone();
+    t.register_callback(EventType::Change, move |e| {
+        if e.target != Some(te) {
+            return;
+        }
+        let (i, on) = (row_index(te), t.value());
+        if i >= 0 {
+            q.push(move |a| toggled(a, i as usize, on));
+        }
+    });
+    let l = row.add(Label::new(""));
+    l.add_class("ed-cell");
+    l.add_class("ed-cell--grow");
+    row.add(Label::new("")).add_class("ed-cell");
+    row.upcast()
+}
+
+fn build_scenes_key(a: &EditorApp) -> String {
+    a.engine
+        .settings()
+        .build_scenes
+        .iter()
+        .map(|b| format!("{}{}\n", b.path, if b.enabled { "1" } else { "0" }))
+        .collect()
+}
+
+fn num(j: &Json, k: &str) -> f64 {
+    j.get(k).and_then(Json::as_f64).unwrap_or(0.0)
+}
+
+fn text(j: &Json, k: &str) -> String {
+    j.get(k).and_then(Json::as_str).unwrap_or("").to_string()
+}
+
+/// "category|id" of a memory item.
+fn mem_key(it: &Json) -> String {
+    format!("{}|{}", text(it, "category"), text(it, "id"))
+}
+
+impl EditorApp {
+    // ------------------------------------------------------------------ Build Settings
+
+    pub fn build_build_settings_ui(&mut self, f: &mut Form<EditorApp>) {
+        use_styles(f);
+        // The player reads the copied ProjectSettings.json, so list edits are written to disk right away.
+        let mut saved_key: Option<String> = None;
+        f.on_sync(move |a| {
+            let k = build_scenes_key(a);
+            match &saved_key {
+                None => saved_key = Some(k), // first sync: the list as loaded
+                Some(s) if *s != k => {
+                    saved_key = Some(k);
+                    a.engine.save_project_settings();
+                }
+                _ => {}
+            }
+            if !a.build_pipeline.last_build_loaded {
+                a.build_pipeline.last_build_loaded = true;
+                let file = a.project_root.join("Library").join("LastBuildReport.json");
+                if let Ok(t) = zengine_core::files::read_text_file(file) {
+                    a.build_pipeline.last_build =
+                        BuildReport::from_json(&serde_json::from_str(&t).unwrap_or(Json::Null));
+                }
+            }
+            let default_out = |name: &str| a.project_root.join("Build").join(name).to_string_lossy().into_owned();
+            let mut s = a.engine.settings_mut();
+            // An empty list starts from the start scene, so the window shows what would be built.
+            if s.build_scenes.is_empty() && !s.start_scene.is_empty() {
+                let start = s.start_scene.clone();
+                s.build_scenes.push(zengine_engine::BuildScene { path: start, enabled: true });
+            }
+            if let Some(first) = s.scenes_in_build().into_iter().next() {
+                s.start_scene = first;
+            }
+            if s.build_output.is_empty() {
+                s.build_output = default_out(&s.product_name);
+            }
+        });
+        f.begin_scroll("");
+        f.header("Scenes In Build");
+        let scenes = f.begin_scroll("bs-scenes");
+        f.rebuilding(
+            |a| build_scenes_key(a),
+            |b, a| {
+                let list = a.engine.settings().build_scenes.clone();
+                let mut index = 0;
+                for (i, sc) in list.iter().enumerate() {
+                    b.begin_row("ed-check-row");
+                    b.bool(
+                        "",
+                        move |a| a.engine.settings().build_scenes.get(i).is_some_and(|s| s.enabled),
+                        move |a, v| {
+                            if let Some(s) = a.engine.settings_mut().build_scenes.get_mut(i) {
+                                s.enabled = v;
+                            }
+                        },
+                    );
+                    let path = b.text(&sc.path, "ed-cell ed-cell--grow");
+                    if a.db().find_by_path(&sc.path).is_none() {
+                        path.add_class("bs-missing");
+                        path.set_tooltip("Missing scene");
+                    }
+                    let idx = if sc.enabled {
+                        index += 1;
+                        (index - 1).to_string()
+                    } else {
+                        "-".to_string()
+                    };
+                    b.text(&idx, "bs-index");
+                    b.btn(
+                        "^",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().build_scenes;
+                            if i > 0 && i < l.len() {
+                                l.swap(i, i - 1);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    b.btn(
+                        "v",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().build_scenes;
+                            if i + 1 < l.len() {
+                                l.swap(i, i + 1);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    b.btn(
+                        "x",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().build_scenes;
+                            if i < l.len() {
+                                l.remove(i);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    b.end();
+                }
+            },
+            "",
+        );
+        f.end();
+        // Scenes can be dropped from the Project panel.
+        let scene_from_payload = |p: &Json| -> String {
+            if p.get("type").and_then(Json::as_str) != Some("asset") {
+                return String::new();
+            }
+            let path = p.get("path").and_then(Json::as_str).unwrap_or("").to_string();
+            let Some(e) = zengine_engine::Engine::current() else { return String::new() };
+            let is_scene = e.db().try_borrow().ok().and_then(|db| db.find_by_path(&path).map(|r| r.asset_type))
+                == Some(AssetType::Scene);
+            let dup = e.settings().build_scenes.iter().any(|b| b.path == path);
+            if is_scene && !dup { path } else { String::new() }
+        };
+        let se = scenes.el();
+        scenes.register_callback(EventType::DragUpdated, move |e| {
+            se.enable_class("bs-scenes--drop", !scene_from_payload(&e.new_value).is_empty());
+            se.schedule(move || se.remove_class("bs-scenes--drop"), 120, 0);
+        });
+        {
+            let q = f.queue();
+            scenes.register_callback(EventType::DragPerform, move |e| {
+                se.remove_class("bs-scenes--drop");
+                let p = scene_from_payload(&e.new_value).replace('\\', "/");
+                if !p.is_empty() {
+                    q.push(move |a| {
+                        a.engine.settings_mut().build_scenes.push(zengine_engine::BuildScene { path: p, enabled: true })
+                    });
+                }
+            });
+        }
+        f.begin_row("");
+        let add_open = f.btn(
+            "Add Open Scene",
+            |a| {
+                let p = a.scene().path.replace('\\', "/");
+                a.engine.settings_mut().build_scenes.push(zengine_engine::BuildScene { path: p, enabled: true });
+            },
+            "",
+        );
+        f.enable_if(add_open, |a| {
+            let open = a.scene().path.clone();
+            !open.is_empty() && !a.engine.settings().build_scenes.iter().any(|b| b.path == open)
+        });
+        f.note("Drag scenes here from the Project panel. Index 0 starts the game.");
+        f.end();
+
+        f.header("Platform");
+        f.choice(
+            "Platform",
+            |_| vec!["Windows x64".into(), "Linux x64".into()],
+            |a| {
+                let mut s = a.engine.settings_mut();
+                if s.build_target != 0 && s.build_target != 1 {
+                    s.build_target = if cfg!(windows) { 0 } else { 1 };
+                }
+                s.build_target
+            },
+            |a, i| a.engine.settings_mut().build_target = i,
+        );
+        f.tip("The player is built for this machine's platform; to build for another one, open the project there.");
+        f.bool(
+            "Development Build",
+            |a| a.engine.settings().development_build,
+            |a, v| a.engine.settings_mut().development_build = v,
+        );
+        f.tip("Keeps debug symbols (.pdb) and defines DEVELOPMENT_BUILD for scripts.");
+        f.bool(
+            "Dedicated Server Build",
+            |a| a.engine.settings().server_build,
+            |a, v| a.engine.settings_mut().server_build = v,
+        );
+        f.tip(
+            "Headless player for game servers: no window, graphics or audio; textures, audio clips and fonts are left \
+             out.\nScripts see ZENGINE_SERVER and Application.isBatchMode.",
+        );
+        f.begin_row("");
+        f.text_in(
+            "Output",
+            |a| a.engine.settings().build_output.clone(),
+            |a, v| a.engine.settings_mut().build_output = v,
+            true,
+        );
+        f.btn(
+            "Browse...",
+            |a| {
+                if let Some(p) = platform::pick_folder("Select the output folder") {
+                    a.engine.settings_mut().build_output = p.to_string_lossy().into_owned();
+                }
+            },
+            "",
+        );
+        f.end();
+        f.begin_row("");
+        let do_build = |a: &mut EditorApp, run: bool| {
+            let out = std::path::PathBuf::from(&a.engine.settings().build_output);
+            let (ok, _) = a.build_player(&out);
+            a.set_status(if ok { "Build succeeded" } else { "Build failed — see the report" }, if ok { 0 } else { 2 });
+            let exe = a.build_pipeline.last_build_exe.clone();
+            if ok && run && !exe.as_os_str().is_empty() {
+                platform::open_with_shell(&exe);
+            }
+        };
+        let build = f.btn("Build", move |a| do_build(a, false), "");
+        f.enable_if(build, |a| a.editing());
+        let build_run = f.btn("Build And Run", move |a| do_build(a, true), "");
+        f.enable_if(build_run, |a| a.editing());
+        f.end();
+
+        // Last build report.
+        f.rebuilding(
+            |a| {
+                let r = &a.build_pipeline.last_build;
+                format!("{}{}", r.time, if r.success { "1" } else { "0" })
+            },
+            |b, a| {
+                let r = a.build_pipeline.last_build.clone();
+                if r.time.is_empty() {
+                    return;
+                }
+                b.header("Last Build");
+                if r.success {
+                    b.text(
+                        &format!(
+                            "Succeeded {} — {:.1} MB, {} files, {:.0} ms ({} copied, {} up to date, {} removed)",
+                            r.time,
+                            r.total_size as f64 / (1024.0 * 1024.0),
+                            r.files.len(),
+                            r.total_ms,
+                            r.copied,
+                            r.skipped,
+                            r.removed
+                        ),
+                        "ed-ok",
+                    );
+                } else {
+                    b.text(&format!("Failed {}: {}", r.time, r.error), "ed-error").set_style("white-space", "normal");
+                }
+                b.begin_section("Steps", false);
+                for (name, ms) in &r.steps {
+                    b.text(&format!("{ms:8.0} ms  {name}"), "");
+                }
+                b.end();
+                if !r.files.is_empty() {
+                    b.begin_section("Size by category", true);
+                    let mut cats: BTreeMap<String, u64> = BTreeMap::new();
+                    for (_, cat, size) in &r.files {
+                        *cats.entry(cat.clone()).or_default() += size;
+                    }
+                    let mut sorted: Vec<(String, u64)> = cats.into_iter().collect();
+                    sorted.sort_by_key(|x| std::cmp::Reverse(x.1));
+                    for (cat, size) in sorted {
+                        let frac = if r.total_size > 0 { size as f32 / r.total_size as f32 } else { 0.0 };
+                        b.begin_row("bs-cat");
+                        let bar = b.add(ProgressBar::new());
+                        bar.kind().low_value.set(0.0);
+                        bar.kind().high_value.set(1.0);
+                        bar.set_value(frac);
+                        bar.set_title(&format!("{:.1}%", frac * 100.0));
+                        b.text(&format!("{cat:<10} {:8.1} KB", size as f64 / 1024.0), "");
+                        b.end();
+                    }
+                    b.end();
+                    b.begin_section("Largest files", false);
+                    for (path, _, size) in r.files.iter().take(15) {
+                        b.text(&format!("{:10.1} KB  {path}", *size as f64 / 1024.0), "");
+                    }
+                    b.end();
+                }
+                if !r.warnings.is_empty() {
+                    b.begin_section("Warnings", false);
+                    for w in &r.warnings {
+                        b.text(w, "ed-warn").set_style("white-space", "normal");
+                    }
+                    b.end();
+                }
+            },
+            "",
+        );
+        f.end();
+    }
+
+    // ------------------------------------------------------------------ References
+
+    pub fn build_references_ui(&mut self, f: &mut Form<EditorApp>) {
+        f.dyn_text(|a| a.asset_ops.ref_results.title.clone(), "ed-header").set_style("white-space", "normal");
+        let none = f.note("None found.");
+        f.show_if(none, |a| a.asset_ops.ref_results.assets.is_empty() && a.asset_ops.ref_results.objects.is_empty());
+        let list = f.list(
+            |a| (a.asset_ops.ref_results.assets.len() + a.asset_ops.ref_results.objects.len()) as i32,
+            || {
+                let l = Label::new("");
+                l.add_class("ed-cell");
+                l.upcast()
+            },
+            |a, row: Element, i| {
+                let r = &a.asset_ops.ref_results;
+                let i = i as usize;
+                let na = r.assets.len();
+                if i < na {
+                    let p = r.assets[i].clone();
+                    let ty = a.db().find_by_path(&p).map(|rec| rec.asset_type.name());
+                    row.set_text(&match ty {
+                        Some(t) => format!("{p}  ({t})"),
+                        None => p,
+                    });
+                } else if let Some(&id) = r.objects.get(i - na) {
+                    let name = a.scene().get(id).map(|g| g.name.clone());
+                    row.set_text(&name.unwrap_or_else(|| "(deleted)".into()));
+                }
+            },
+            "ed-list",
+        );
+        let q = f.queue();
+        list.set_on_selection_changed(move |sel: &[i32]| {
+            let Some(&i) = sel.first() else { return };
+            q.push(move |a: &mut EditorApp| {
+                let i = i as usize;
+                let na = a.asset_ops.ref_results.assets.len();
+                if i < na {
+                    let p = a.asset_ops.ref_results.assets[i].clone();
+                    a.selected = 0;
+                    a.extra_selection.clear();
+                    if let Some(slash) = p.rfind('/') {
+                        a.current_folder = p[..slash].to_string();
+                    }
+                    a.selected_asset = p;
+                } else if let Some(&id) = a.asset_ops.ref_results.objects.get(i - na) {
+                    a.select(id);
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------ Export / Import Package
+
+    pub fn build_export_package_ui(&mut self, f: &mut Form<EditorApp>) {
+        use_styles(f);
+        f.begin_toolbar();
+        f.bool_at_with("", |a| &mut a.asset_ops.export_include_deps, |a| a.refresh_export_dependencies())
+            .set_text("Include dependencies");
+        f.end();
+        let q = f.queue();
+        f.list(
+            |a| a.asset_ops.export_items.len() as i32,
+            move || {
+                check_row(&q, |a, i, on| {
+                    if let Some(e) = a.asset_ops.export_items.get_mut(i) {
+                        e.selected = on;
+                    }
+                })
+            },
+            |a, row: Element, i| {
+                let Some(e) = a.asset_ops.export_items.get(i as usize) else { return };
+                if let Some(t) = row.child_at(0).downcast::<Toggle>() {
+                    t.set_value(e.selected, false);
+                }
+                row.child_at(1).set_text(&e.path);
+                let tag = row.child_at(2);
+                tag.set_text(if e.dependency { "(dependency)" } else { "" });
+                tag.add_class("ed-cell--dim");
+            },
+            "ed-list",
+        );
+        f.begin_box("ed-footer");
+        f.text_at("File", |a| &mut a.asset_ops.export_path, true).set_style("flex-grow", "1");
+        f.btn(
+            "...",
+            |a| {
+                let def = std::path::Path::new(&a.asset_ops.export_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "Package.zenginepackage".into());
+                if let Some(p) = platform::pick_save_file("Export package", &def, "zenginepackage") {
+                    a.asset_ops.export_path = p.to_string_lossy().into_owned();
+                }
+            },
+            "",
+        );
+        let count = |a: &mut EditorApp| a.asset_ops.export_items.iter().filter(|e| e.selected).count();
+        let go = f.btn(
+            "Export",
+            |a| {
+                let paths: Vec<String> =
+                    a.asset_ops.export_items.iter().filter(|e| e.selected).map(|e| e.path.clone()).collect();
+                let file = std::path::PathBuf::from(&a.asset_ops.export_path);
+                let r = a.db().export_package(&paths, &file);
+                match r {
+                    Ok(()) => {
+                        let msg = format!("Exported {} asset(s) to {}", paths.len(), a.asset_ops.export_path);
+                        a.set_status(&msg, 0);
+                        a.show.export_package = false;
+                    }
+                    Err(e) => a.set_status(&format!("Export failed: {e}"), 2),
+                }
+            },
+            "",
+        );
+        f.enable_if(go, move |a| count(a) > 0 && !a.asset_ops.export_path.is_empty());
+        f.on_sync(move |a| {
+            let t = format!("Export {} asset(s)", count(a));
+            if go.text() != t {
+                go.set_text(&t);
+            }
+        });
+        f.end();
+    }
+
+    pub fn build_import_package_ui(&mut self, f: &mut Form<EditorApp>) {
+        use_styles(f);
+        let file_name = |a: &EditorApp| {
+            a.asset_ops.import_package_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        f.dyn_text(move |a| file_name(a), "ed-note");
+        let q = f.queue();
+        f.list(
+            |a| a.asset_ops.import_items.len() as i32,
+            move || {
+                check_row(&q, |a, i, on| {
+                    if let Some(it) = a.asset_ops.import_items.get_mut(i) {
+                        it.selected = on;
+                    }
+                })
+            },
+            |a, row: Element, i| {
+                const STATUS: [&str; 3] = ["new", "replaces existing", "renamed (path in use)"];
+                let Some(it) = a.asset_ops.import_items.get(i as usize) else { return };
+                let st = it.status.clamp(0, 2) as usize;
+                if let Some(t) = row.child_at(0).downcast::<Toggle>() {
+                    t.set_value(it.selected, false);
+                }
+                row.child_at(1).set_text(&it.target);
+                let tag = row.child_at(2);
+                tag.set_text(STATUS[st]);
+                for k in 0..3 {
+                    tag.enable_class(&format!("pkg-status-{k}"), k == st);
+                }
+            },
+            "ed-list",
+        );
+        f.begin_box("ed-footer");
+        let count = |a: &mut EditorApp| a.asset_ops.import_items.iter().filter(|it| it.selected).count();
+        let go = f.btn(
+            "Import",
+            move |a| {
+                let items = a.asset_ops.import_items.clone();
+                let n = a.db().import_package(&items);
+                let msg = format!("Imported {n} asset(s) from {}", file_name(a));
+                a.set_status(&msg, 0);
+                a.show.import_package = false;
+            },
+            "",
+        );
+        f.enable_if(go, move |a| count(a) > 0);
+        f.on_sync(move |a| {
+            let t = format!("Import {} asset(s)", count(a));
+            if go.text() != t {
+                go.set_text(&t);
+            }
+        });
+        f.end();
+    }
+
+    // ------------------------------------------------------------------ Memory Profiler
+
+    pub fn build_memory_profiler_ui(&mut self, f: &mut Form<EditorApp>) {
+        use_styles(f);
+        let load = |a: &EditorApp, name: &str| -> Json {
+            if name.is_empty() {
+                return Json::Null;
+            }
+            let Ok(t) = zengine_core::files::read_text_file(a.memory_capture_dir().join(name)) else { return Json::Null };
+            serde_json::from_str::<Json>(&t).ok().filter(Json::is_object).unwrap_or(Json::Null)
+        };
+        f.on_sync(|a| {
+            let t = crate::gui::get_time();
+            if t - a.memory_profiler.live_time > 0.5 {
+                // Live numbers twice a second.
+                a.memory_profiler.live_time = t;
+                let mut live = super::memory_profiler::process_memory();
+                if a.engine.scripts().ready() {
+                    live["managed"] = a.engine.scripts().call(&json!({"cmd": "memoryReport"}));
+                }
+                a.memory_profiler.live = live;
+            }
+            if a.memory_profiler.snapshots.is_empty() {
+                let mut names: Vec<String> = std::fs::read_dir(a.memory_capture_dir())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                names.sort_by(|x, y| y.cmp(x));
+                if names.is_empty() {
+                    names.push(String::new());
+                }
+                a.memory_profiler.snapshots = names;
+            }
+        });
+        f.dyn_text(
+            |a| {
+                let l = &a.memory_profiler.live;
+                let mut s = format!("Live: working set {}", bytes(num(l, "workingSet")));
+                if num(l, "private") > 0.0 {
+                    s += &format!("   private {}", bytes(num(l, "private")));
+                }
+                if let Some(m) = l.get("managed").filter(|m| m.is_object()) {
+                    let n = |k: &str| m.get(k).and_then(Json::as_i64).unwrap_or(0);
+                    s += &format!(
+                        "   managed heap {} (GC gen0 {}, gen1 {}, gen2 {})",
+                        bytes(num(m, "heapSize")),
+                        n("gen0"),
+                        n("gen1"),
+                        n("gen2")
+                    );
+                }
+                s
+            },
+            "ed-note",
+        );
+        f.begin_toolbar();
+        f.btn("Capture", |a| a.capture_memory_snapshot(), "");
+        let snaps = |a: &EditorApp| -> Vec<String> {
+            a.memory_profiler.snapshots.iter().filter(|s| !s.is_empty()).cloned().collect()
+        };
+        f.choice(
+            "Snapshot",
+            move |a| snaps(a),
+            move |a| snaps(a).iter().position(|s| *s == a.memory_profiler.selected).map_or(-1, |i| i as i32),
+            move |a, i| {
+                if let Some(s) = snaps(a).get(i.max(0) as usize).filter(|_| i >= 0).cloned() {
+                    a.memory_profiler.snap_a = load(a, &s);
+                    a.memory_profiler.selected = s;
+                }
+            },
+        );
+        let others = move |a: &EditorApp| -> Vec<String> {
+            let mut out = vec!["(none)".to_string()];
+            out.extend(snaps(a).into_iter().filter(|s| *s != a.memory_profiler.selected));
+            out
+        };
+        f.choice(
+            "Compare with",
+            move |a| others(a),
+            move |a| others(a).iter().position(|s| *s == a.memory_profiler.compare).unwrap_or(0) as i32,
+            move |a, i| {
+                let s = others(a);
+                if i <= 0 || i as usize >= s.len() {
+                    a.memory_profiler.compare.clear();
+                    a.memory_profiler.snap_b = Json::Null;
+                } else {
+                    let name = s[i as usize].clone();
+                    a.memory_profiler.snap_b = load(a, &name);
+                    a.memory_profiler.compare = name;
+                }
+            },
+        );
+        f.end();
+        let hint = f.note("Capture a snapshot to see what uses memory.");
+        f.show_if(hint, |a| !a.memory_profiler.snap_a.is_object());
+
+        let body = f.begin_box("");
+        body.set_style("flex-grow", "1");
+        f.show_if(body, |a| a.memory_profiler.snap_a.is_object());
+        // Summary per category (rebuilt when the snapshots change).
+        f.rebuilding(
+            |a| {
+                let m = &a.memory_profiler;
+                format!("{}|{}|{}{}", m.selected, m.compare, m.snap_a.is_object() as i32, m.snap_b.is_object() as i32)
+            },
+            |b, a| {
+                let m = &a.memory_profiler;
+                if !m.snap_a.is_object() {
+                    return;
+                }
+                let per_cat = |snap: &Json| {
+                    let mut cat: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+                    for it in snap.get("items").and_then(Json::as_array).into_iter().flatten() {
+                        let c = cat.entry(text(it, "category")).or_default();
+                        c.0 += num(it, "bytes");
+                        c.1 += num(it, "gpu");
+                    }
+                    cat
+                };
+                let cat = per_cat(&m.snap_a);
+                let compare = m.snap_b.is_object();
+                let cat_b = if compare { per_cat(&m.snap_b) } else { BTreeMap::new() };
+                b.header("Summary");
+                b.begin_box("mem-table");
+                let row = |b: &mut Form<EditorApp>, cells: &[String], header: bool| {
+                    b.begin_row(if header { "ed-table-header" } else { "" });
+                    for (i, c) in cells.iter().enumerate() {
+                        let l = b.text(c, if i == 0 { "ed-cell ed-cell--grow" } else { "ed-cell ed-cell--right" });
+                        if i > 0 {
+                            l.set_style("width", "110px");
+                        }
+                    }
+                    b.end();
+                };
+                let mut head = vec!["Category".to_string(), "CPU".into(), "GPU".into()];
+                if compare {
+                    head.push("CPU change".into());
+                    head.push("GPU change".into());
+                }
+                row(b, &head, true);
+                let names: BTreeSet<&String> = cat.keys().chain(cat_b.keys()).collect();
+                for k in names {
+                    let x = cat.get(k).copied().unwrap_or_default();
+                    let o = cat_b.get(k).copied().unwrap_or_default();
+                    let mut cells = vec![k.clone(), bytes(x.0), bytes(x.1)];
+                    if compare {
+                        let sign = |d: f64| if d >= 0.0 { "+" } else { "" };
+                        cells.push(format!("{}{}", sign(x.0 - o.0), bytes(x.0 - o.0)));
+                        cells.push(format!("{}{}", sign(x.1 - o.1), bytes(x.1 - o.1)));
+                    }
+                    row(b, &cells, false);
+                }
+                b.end();
+                let mut line =
+                    format!("Scene objects: {}", m.snap_a.get("objects").and_then(Json::as_i64).unwrap_or(0));
+                if let Some(mg) = m.snap_a.get("managed").filter(|x| x.is_object()) {
+                    line += &format!(
+                        "   Managed heap: {}, committed {}",
+                        bytes(num(mg, "heapSize")),
+                        bytes(num(mg, "committed"))
+                    );
+                }
+                b.text(&line, "");
+            },
+            "",
+        );
+
+        // Objects, largest first, and what references the selected one.
+        f.begin_row("");
+        f.header("Objects");
+        f.text_at("", |a| &mut a.memory_profiler.filter, false).set_inline_style("width: 200px; flex-grow: 0");
+        f.tip("Filter");
+        f.end();
+        let rows: Rc<RefCell<Vec<Json>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let rows = rows.clone();
+            let mut rows_key = String::new();
+            f.on_sync(move |a| {
+                let m = &a.memory_profiler;
+                let n = m.snap_a.get("items").and_then(Json::as_array).map_or(0, |v| v.len());
+                let k = format!(
+                    "{}|{}|{}|{n}",
+                    m.selected,
+                    m.filter,
+                    m.snap_a.get("time").map(|t| t.to_string()).unwrap_or_default()
+                );
+                if k == rows_key {
+                    return;
+                }
+                rows_key = k;
+                let mut out = Vec::new();
+                let needle = m.filter.to_lowercase();
+                for it in m.snap_a.get("items").and_then(Json::as_array).into_iter().flatten() {
+                    let n = format!("{} {}", text(it, "name"), text(it, "category")).to_lowercase();
+                    if needle.is_empty() || n.contains(&needle) {
+                        out.push(it.clone());
+                    }
+                }
+                out.sort_by(|x, y| {
+                    let s = |j: &Json| num(j, "bytes") + num(j, "gpu");
+                    s(y).partial_cmp(&s(x)).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                *rows.borrow_mut() = out;
+            });
+        }
+        f.begin_box("mem-split");
+        f.begin_box("mem-items");
+        f.begin_row("ed-table-header");
+        f.text("Name", "ed-cell ed-cell--grow");
+        for h in ["Type", "CPU", "GPU", "Change"] {
+            f.text(h, "ed-cell ed-cell--right").set_style("width", "80px");
+        }
+        f.end();
+        let (r1, r2, r3) = (rows.clone(), rows.clone(), rows.clone());
+        let items = f.list(
+            move |_| r1.borrow().len() as i32,
+            || {
+                let row = VisualElement::new();
+                row.add_class("ed-list-row");
+                let l = row.add(Label::new(""));
+                l.add_class("ed-cell");
+                l.add_class("ed-cell--grow");
+                for _ in 0..4 {
+                    let l = row.add(Label::new(""));
+                    l.add_class("ed-cell");
+                    l.add_class("ed-cell--right");
+                    l.set_style("width", "80px");
+                }
+                row.upcast()
+            },
+            move |a, row: Element, i| {
+                let rows = r2.borrow();
+                let Some(it) = rows.get(i as usize) else { return };
+                row.child_at(0).set_text(&text(it, "name"));
+                row.child_at(1).set_text(&text(it, "category"));
+                row.child_at(2).set_text(&bytes(num(it, "bytes")));
+                row.child_at(3).set_text(&bytes(num(it, "gpu")));
+                let m = &a.memory_profiler;
+                let mut change = String::new();
+                if m.snap_b.is_object() {
+                    change = "new".into();
+                    let key = mem_key(it);
+                    if let Some(o) =
+                        m.snap_b.get("items").and_then(Json::as_array).into_iter().flatten().find(|o| mem_key(o) == key)
+                    {
+                        let d = num(it, "bytes") + num(it, "gpu") - num(o, "bytes") - num(o, "gpu");
+                        change = if d.abs() < 1.0 {
+                            "-".into()
+                        } else {
+                            format!("{}{}", if d > 0.0 { "+" } else { "" }, bytes(d))
+                        };
+                    }
+                }
+                row.child_at(4).set_text(&change);
+                if let Some(p) = row.parent() {
+                    p.enable_class("mem-sel", m.item == mem_key(it));
+                }
+            },
+            "ed-list",
+        );
+        items.set_selection_type(SelectionType::Single);
+        {
+            let q = f.queue();
+            items.set_on_selection_changed(move |sel: &[i32]| {
+                if let Some(k) = sel.first().and_then(|&i| r3.borrow().get(i as usize).map(mem_key)) {
+                    q.push(move |a: &mut EditorApp| a.memory_profiler.item = k);
+                }
+            });
+        }
+        f.end();
+        f.begin_scroll("mem-refs");
+        f.rebuilding(
+            |a| {
+                let m = &a.memory_profiler;
+                format!("{}|{}|{}", m.item, m.selected, m.compare)
+            },
+            |b, a| {
+                let m = &a.memory_profiler;
+                if !m.snap_a.is_object() {
+                    return;
+                }
+                let items_a: Vec<Json> = m.snap_a.get("items").and_then(Json::as_array).cloned().unwrap_or_default();
+                b.header("Referenced by");
+                for it in items_a.iter().filter(|it| mem_key(it) == m.item) {
+                    match it.get("refs").and_then(Json::as_array) {
+                        None => {
+                            b.note("Nothing in the open scene or the project references it.");
+                        }
+                        Some(refs) => {
+                            for r in refs {
+                                b.text(&format!("• {}", r.as_str().unwrap_or("")), "");
+                            }
+                        }
+                    }
+                }
+                if m.snap_b.is_object() {
+                    b.header("Only in the other snapshot");
+                    let here: BTreeSet<String> = items_a.iter().map(mem_key).collect();
+                    for o in m.snap_b.get("items").and_then(Json::as_array).into_iter().flatten() {
+                        if !here.contains(&mem_key(o)) {
+                            b.text(&format!("• {}  ({})", text(o, "id"), bytes(num(o, "bytes") + num(o, "gpu"))), "");
+                        }
+                    }
+                }
+                if let Some(scripts) = m.snap_a.get("managed").and_then(|x| x.get("scripts")).and_then(Json::as_array) {
+                    b.header("Script instances");
+                    for s in scripts {
+                        let count = s.get("count").and_then(Json::as_i64).unwrap_or(0);
+                        b.begin_section(&format!("{}  x{count}", text(s, "type")), false);
+                        for r in s.get("references").and_then(Json::as_array).into_iter().flatten() {
+                            b.text(&format!("• {}", r.as_str().unwrap_or("")), "");
+                        }
+                        b.end();
+                    }
+                }
+            },
+            "",
+        );
+        f.end();
+        f.end();
+        f.end();
+    }
+}

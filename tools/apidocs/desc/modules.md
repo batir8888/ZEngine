@@ -1,11 +1,11 @@
-@@ PrismEngine.AI.NavMesh
+@@ ZEngine.AI.NavMesh
 # static class NavMesh
 summary: Статический класс запросов к навигационной сетке (NavMesh) сцены: поиск пути, ближайшей точки на сетке, проверка проходимости по прямой и работа со стоимостью областей.
 remarks: Подсистема навигации состоит из пяти частей: `NavMeshSurface` запекает проходимое пространство в сетку (Bake в Inspector или `BuildNavMesh()` из скрипта), `NavMeshAgent` ходит по сетке, `NavMeshObstacle` вырезает в ней проходы, `OffMeshLink` соединяет несвязанные участки (прыжок, лестница), а `NavMesh` отвечает на запросы. Области навигации нумеруются с нуля (0 — Walkable, 1 — Not Walkable, 2 — Jump, всего до 32), а маска областей — битовая (`1 << area`); `NavMesh.AllAreas` включает все. Сетки подключаются к сцене при запуске игры, поэтому запросы рассчитаны на Play Mode; все вызовы синхронные, координаты мировые.
 example: Запросы к сетке: ближайшая точка, длина пути, проходимость по прямой
 ```csharp
-using PrismEngine;
-using PrismEngine.AI;
+using ZEngine;
+using ZEngine.AI;
 
 public class NavQueries : MonoBehaviour
 {
@@ -51,14 +51,14 @@ GetAreaCost: Возвращает стоимость прохода по обл�
 # public static void SetAreaCost(int areaIndex, float cost)
 SetAreaCost: Переопределяет стоимость области `areaIndex` для всех агентов и запросов; настройки проекта не меняются. Новая стоимость учитывается при следующих расчётах путей.
 
-@@ PrismEngine.AI.NavMeshAgent
+@@ ZEngine.AI.NavMeshAgent
 # sealed class NavMeshAgent : Component
 summary: Компонент агента, который сам перемещает объект по навигационной сетке к заданной цели, огибая препятствия и других агентов.
 remarks: Агент каждый кадр обновляет позицию и поворот `Transform` (это отключается через `updatePosition` и `updateRotation`). Путь строится сразу при `SetDestination`, поэтому `pathPending` всегда `false`; при изменении сетки (вырезание препятствий) путь перестраивается, если включён `autoRepath`. Желаемой скорости отдельно нет: `desiredVelocity` равно `velocity`. Агент работает только в Play Mode и только на запечённой сетке (`NavMeshSurface`).
 example: Патрулирование по точкам
 ```csharp
-using PrismEngine;
-using PrismEngine.AI;
+using ZEngine;
+using ZEngine.AI;
 
 public class Patrol : MonoBehaviour
 {
@@ -90,8 +90,8 @@ public class Patrol : MonoBehaviour
 ```
 example: Преследование цели с остановкой на дистанции
 ```csharp
-using PrismEngine;
-using PrismEngine.AI;
+using ZEngine;
+using ZEngine.AI;
 
 public class Chaser : MonoBehaviour
 {
@@ -184,7 +184,7 @@ CompleteOffMeshLink: Завершает проход по `OffMeshLink`: пер�
 # public void SetAreaCost(int areaIndex, float cost)
 SetAreaCost: Задаёт стоимость области `areaIndex`; вызывает `NavMesh.SetAreaCost` и действует глобально, а не только для этого агента.
 
-@@ PrismEngine.AI.NavMeshHit
+@@ ZEngine.AI.NavMeshHit
 # struct NavMeshHit
 summary: Результат запросов `NavMesh.SamplePosition` и `NavMesh.Raycast`.
 members:
@@ -199,14 +199,14 @@ mask: Битовая маска области найденной точки (`1
 # public bool hit
 hit: `true`, если запрос что-то нашёл (для `Raycast` — луч остановлен препятствием).
 
-@@ PrismEngine.AI.NavMeshObstacle
+@@ ZEngine.AI.NavMeshObstacle
 # sealed class NavMeshObstacle : Component
 summary: Препятствие для навигации: объём, который агенты обходят и, при включённом `carving`, вырезают из навигационной сетки.
 remarks: Без `carving` препятствие только отталкивает агентов при движении. С `carving` сетка в объёме (с запасом на радиус агента) становится непроходимой, а агенты с `autoRepath` перестраивают пути. Вырез обновляется, когда объект сместился больше чем на `carvingMoveThreshold` или повернулся.
 example: Дверь, перекрывающая проход
 ```csharp
-using PrismEngine;
-using PrismEngine.AI;
+using ZEngine;
+using ZEngine.AI;
 
 public class DoorBlocker : MonoBehaviour
 {
@@ -239,7 +239,7 @@ carving: Если `true`, препятствие вырезает область
 # public float carvingMoveThreshold { get; set; }
 carvingMoveThreshold: Расстояние в метрах, на которое должен сместиться объект, чтобы вырез был пересчитан. По умолчанию 0.1.
 
-@@ PrismEngine.AI.NavMeshObstacleShape
+@@ ZEngine.AI.NavMeshObstacleShape
 # enum NavMeshObstacleShape
 summary: Форма объёма `NavMeshObstacle`.
 members:
@@ -248,7 +248,7 @@ Capsule: Капсула: `size.x` — диаметр, `size.y` — высота.
 # Box = 1
 Box: Параллелепипед с размерами `size`.
 
-@@ PrismEngine.AI.NavMeshPath
+@@ ZEngine.AI.NavMeshPath
 # sealed class NavMeshPath
 summary: Путь по навигационной сетке: список угловых точек и статус. Заполняется методами `NavMesh.CalculatePath` и `NavMeshAgent.CalculatePath`.
 members:
@@ -263,7 +263,7 @@ ClearCorners: Очищает углы и сбрасывает статус в `P
 # public int GetCornersNonAlloc(Vector3[] results)
 GetCornersNonAlloc: Копирует углы пути в `results` без выделения памяти (не больше длины массива) и возвращает число скопированных углов.
 
-@@ PrismEngine.AI.NavMeshPathStatus
+@@ ZEngine.AI.NavMeshPathStatus
 # enum NavMeshPathStatus
 summary: Статус пути по навигационной сетке.
 members:
@@ -274,14 +274,14 @@ PathPartial: Цель недостижима: путь ведёт к ближа�
 # PathInvalid = 2
 PathInvalid: Путь не найден (начало не на сетке или нет проходимого соединения).
 
-@@ PrismEngine.AI.NavMeshSurface
+@@ ZEngine.AI.NavMeshSurface
 # sealed class NavMeshSurface : Component
 summary: Источник навигационной сетки: хранит параметры агента и слои геометрии, из которых запекается сетка (данные `.navmesh`).
 remarks: Запекание выполняется кнопкой Bake в Inspector (данные сохраняются в `Assets/Scenes/<сцена>/NavMesh-<объект>.navmesh`) или из скрипта через `BuildNavMesh()`, в том числе во время игры. Параметры агента влияют только на следующее запекание; уже запечённую сетку они не меняют.
 example: Перестроить сетку после изменения уровня
 ```csharp
-using PrismEngine;
-using PrismEngine.AI;
+using ZEngine;
+using ZEngine.AI;
 
 public class RebuildNavMesh : MonoBehaviour
 {
@@ -317,7 +317,7 @@ UpdateNavMesh: Перестраивает сетку; то же, что `BuildNa
 # public void RemoveData()
 RemoveData: Удаляет запечённые данные поверхности (сетка в памяти и ссылка на `.navmesh` очищаются).
 
-@@ PrismEngine.AI.OffMeshLink
+@@ ZEngine.AI.OffMeshLink
 # sealed class OffMeshLink : Component
 summary: Связь между двумя точками сетки, не соединёнными проходимой поверхностью: прыжок, лестница, телепорт.
 remarks: Начальная и конечная точки задаются в Inspector (по умолчанию начало — сам объект); без конечной точки связь не создаётся. Обе точки должны лежать на одной сетке. Агент проходит связь сам, пока включён `autoTraverseOffMeshLink`.
@@ -333,7 +333,7 @@ costOverride: Стоимость прохода по связи; отрицат�
 # public int area { get; set; }
 area: Индекс области связи (по умолчанию 2 — Jump); влияет на `areaMask` агента и стоимость.
 
-@@ PrismEngine.Animations.AnimationClipPlayable
+@@ ZEngine.Animations.AnimationClipPlayable
 # sealed class AnimationClipPlayable : Playable
 summary: Узел графа, проигрывающий анимационный клип (`AnimationClip`) со своим локальным временем.
 remarks: У не зацикленного клипа длительность узла равна длине клипа, и по достижении конца узел помечается как завершённый (`IsDone()`); у зацикленного (`isLooping`) длительность не ограничена. Узел сам позу не применяет: её записывает `AnimationPlayableOutput` либо микшеры, подключённые выше по графу.
@@ -347,15 +347,15 @@ GetApplyFootIK: Возвращает значение флага Foot IK. Фла
 # public void SetApplyFootIK(bool value)
 SetApplyFootIK: Задаёт флаг Foot IK; сохраняется для совместимости с API и на анимацию не влияет.
 
-@@ PrismEngine.Animations.AnimationLayerMixerPlayable
+@@ ZEngine.Animations.AnimationLayerMixerPlayable
 # sealed class AnimationLayerMixerPlayable : Playable
 summary: Узел, смешивающий входы как слои анимации: каждый вход — слой со своим весом, режимом (Override или Additive) и маской по путям объектов.
 remarks: Вход 0 — базовый слой, остальные накладываются поверх с весами своих входов (`SetInputWeight`). Индекс слоя `layerIndex` совпадает с индексом входа.
 example: Верхняя часть тела поверх базовой анимации
 ```csharp
-using PrismEngine;
-using PrismEngine.Animations;
-using PrismEngine.Playables;
+using ZEngine;
+using ZEngine.Animations;
+using ZEngine.Playables;
 
 public class UpperBodyLayer : MonoBehaviour
 {
@@ -389,15 +389,15 @@ IsLayerAdditive: Возвращает `true`, если слой `layerIndex` а�
 # public void SetLayerMaskFromPaths(uint layerIndex, params string[] paths)
 SetLayerMaskFromPaths: Ограничивает слой `layerIndex` объектами с указанными путями относительно `Animator` (пустая строка — корень; дочерние объекты пути включаются). Без путей маска не ограничивает слой.
 
-@@ PrismEngine.Animations.AnimationMixerPlayable
+@@ ZEngine.Animations.AnimationMixerPlayable
 # sealed class AnimationMixerPlayable : Playable
 summary: Узел, смешивающий несколько входящих анимаций по весам входов (кросс-фейд, блендинг).
 remarks: Результат — взвешенное смешивание анимаций входов; веса задаются `SetInputWeight`. При `normalizeWeights = true` веса перед смешиванием делятся на их сумму.
 example: Плавный переход между двумя клипами
 ```csharp
-using PrismEngine;
-using PrismEngine.Animations;
-using PrismEngine.Playables;
+using ZEngine;
+using ZEngine.Animations;
+using ZEngine.Playables;
 
 public class CrossFade : MonoBehaviour
 {
@@ -430,7 +430,7 @@ members:
 # public static AnimationMixerPlayable Create(PlayableGraph graph, int inputCount = 0, bool normalizeWeights = false)
 Create: Создаёт микшер с `inputCount` входов (по умолчанию 0); `normalizeWeights` включает нормализацию весов входов.
 
-@@ PrismEngine.Animations.AnimationPlayableOutput
+@@ ZEngine.Animations.AnimationPlayableOutput
 # sealed class AnimationPlayableOutput : PlayableOutput
 summary: Выход графа, записывающий итоговую позу источника в иерархию объекта `Animator`.
 remarks: Анимационные узлы (`AnimationClipPlayable`, `AnimationMixerPlayable`, `AnimationLayerMixerPlayable`) строят позу, а этот выход применяет её к аниматору. Пока выход подключён, контроллер самого `Animator` приостановлен; при смене цели или уничтожении графа контроллер возобновляется. Вес выхода (`SetWeight`) задаёт степень влияния графа.
@@ -444,14 +444,14 @@ GetTarget: Возвращает аниматор, на который выход
 # public void SetTarget(Animator? value)
 SetTarget: Назначает целевой аниматор. У прежней цели контроллер возобновляется, у новой приостанавливается; `null` отпускает цель.
 
-@@ PrismEngine.Animations.AnimationPlayableUtilities
+@@ ZEngine.Animations.AnimationPlayableUtilities
 # static class AnimationPlayableUtilities
 summary: Вспомогательные методы для быстрого проигрывания клипа или микшера на `Animator` без ручной сборки графа.
 example: Проиграть клип поверх контроллера
 ```csharp
-using PrismEngine;
-using PrismEngine.Animations;
-using PrismEngine.Playables;
+using ZEngine;
+using ZEngine.Animations;
+using ZEngine.Playables;
 
 public class PlayOneClip : MonoBehaviour
 {
@@ -479,7 +479,7 @@ PlayClip: Создаёт граф с одним `AnimationClipPlayable`, под�
 # public static AnimationMixerPlayable PlayMixer(Animator animator, int inputCount, out PlayableGraph graph)
 PlayMixer: Создаёт граф с `AnimationMixerPlayable` на `inputCount` входов, подключает его к `animator` и запускает граф. Входы подключает вызывающий код; граф возвращается через `graph` и должен быть уничтожен вызовом `graph.Destroy()`.
 
-@@ PrismEngine.Audio.AudioClipPlayable
+@@ ZEngine.Audio.AudioClipPlayable
 # sealed class AudioClipPlayable : Playable
 summary: Узел графа, представляющий аудиоклип; воспроизводится выходом `AudioPlayableOutput` через `AudioSource`.
 remarks: Клип задаётся строкой — ссылкой на ассет (путь или GUID), как `AudioSource.clip`. Сам узел звук не издаёт: его воспроизводит подключённый `AudioPlayableOutput`, пока узел играет (`Play`), не завершён и имеет положительный вес.
@@ -493,15 +493,15 @@ Create: Создаёт узел для клипа `clipRef` в графе `graph
 # public string GetClip()
 GetClip: Возвращает ссылку на клип (то же, что `clip`).
 
-@@ PrismEngine.Audio.AudioPlayableOutput
+@@ ZEngine.Audio.AudioPlayableOutput
 # sealed class AudioPlayableOutput : PlayableOutput
 summary: Выход графа, проигрывающий активный `AudioClipPlayable` источника на заданном `AudioSource`.
 remarks: Выход ищет в дереве входов первый `AudioClipPlayable`, который играет, не завершён и имеет положительный вес; при смене клипа он назначает `AudioSource.clip` и `loop` и вызывает `Play`, а при отсутствии активного клипа или остановке графа останавливает источник. Звук идёт только пока граф запущен (`PlayableGraph.Play`).
 example: Проиграть клип через граф
 ```csharp
-using PrismEngine;
-using PrismEngine.Audio;
-using PrismEngine.Playables;
+using ZEngine;
+using ZEngine.Audio;
+using ZEngine.Playables;
 
 public class GraphAudio : MonoBehaviour
 {
@@ -529,14 +529,14 @@ GetTarget: Возвращает `AudioSource`, на котором выход п
 # public void SetTarget(AudioSource? value)
 SetTarget: Назначает целевой `AudioSource`; `null` отключает вывод.
 
-@@ PrismEngine.Build.BuildFailedException
+@@ ZEngine.Build.BuildFailedException
 # sealed class BuildFailedException : Exception
 summary: Исключение, которым pre-process колбэк останавливает сборку; его сообщение попадает в отчёт.
 members:
 # public BuildFailedException(string message)
 .ctor: Создаёт исключение с сообщением `message`.
 
-@@ PrismEngine.Build.BuildFileInfo
+@@ ZEngine.Build.BuildFileInfo
 # sealed class BuildFileInfo
 summary: Описание одного файла готовой сборки (элемент `BuildReport.files`).
 members:
@@ -549,7 +549,7 @@ category: Категория файла в отчёте (по типу соде�
 # public long size
 size: Размер файла, байт.
 
-@@ PrismEngine.Build.BuildReport
+@@ ZEngine.Build.BuildReport
 # sealed class BuildReport
 summary: Отчёт о сборке игрока, передаваемый в колбэки `IPreprocessBuildWithReport` и `IPostprocessBuildWithReport`: сводка, этапы и список файлов.
 remarks: В pre-process отчёт ещё неполон: известны `summary.outputPath`, `platform`, `developmentBuild`, `scenes` и уже выполненные `steps`, а `files` пуст, `totalSize` равен 0, и `result` пока содержит `Failed` (итог ещё неизвестен). В post-process отчёт полный и `result` равен `Succeeded` (post-колбэки вызываются только после успешной сборки). Строки `messages` показываются в отчёте редактора как предупреждения.
@@ -565,7 +565,7 @@ files: Файлы готовой сборки (заполняется в post-pr
 # public readonly List<string> messages
 messages: Сообщения, которые колбэки добавляют в отчёт редактора.
 
-@@ PrismEngine.Build.BuildResult
+@@ ZEngine.Build.BuildResult
 # enum BuildResult
 summary: Итог сборки игрока.
 members:
@@ -578,7 +578,7 @@ Failed: Сборка завершилась ошибкой.
 # Cancelled = 3
 Cancelled: Сборка отменена.
 
-@@ PrismEngine.Build.BuildStepInfo
+@@ ZEngine.Build.BuildStepInfo
 # sealed class BuildStepInfo
 summary: Этап сборки с названием и длительностью (элемент `BuildReport.steps`).
 members:
@@ -589,7 +589,7 @@ name: Название этапа сборки.
 # public double durationMs
 durationMs: Длительность этапа, мс.
 
-@@ PrismEngine.Build.BuildSummary
+@@ ZEngine.Build.BuildSummary
 # sealed class BuildSummary
 summary: Общая сводка о сборке игрока (`BuildReport.summary`).
 members:
@@ -612,14 +612,14 @@ totalWarnings: Число предупреждений; в текущей реа
 # public string[] scenes
 scenes: Сцены сборки в порядке индексов из Build Settings (пути относительно проекта).
 
-@@ PrismEngine.Build.IOrderedCallback
+@@ ZEngine.Build.IOrderedCallback
 # interface IOrderedCallback
 summary: Базовый интерфейс колбэков сборки: задаёт порядок их вызова.
 members:
 # public abstract int callbackOrder { get; }
 callbackOrder: Порядок вызова: колбэки выполняются по возрастанию значения.
 
-@@ PrismEngine.Build.IPostprocessBuildWithReport
+@@ ZEngine.Build.IPostprocessBuildWithReport
 # interface IPostprocessBuildWithReport
 summary: Колбэк, который вызывается после успешной сборки игрока и получает полный отчёт.
 remarks: Реализующие классы находятся в сборках скриптов проекта автоматически и создаются конструктором без параметров (он может быть закрытым). Исключения, выброшенные колбэком, логируются и попадают в `report.messages`.
@@ -627,14 +627,14 @@ members:
 # public abstract void OnPostprocessBuild(BuildReport report)
 OnPostprocessBuild: Вызывается после завершения сборки; `report` содержит итоговую сводку и список файлов.
 
-@@ PrismEngine.Build.IPreprocessBuildWithReport
+@@ ZEngine.Build.IPreprocessBuildWithReport
 # interface IPreprocessBuildWithReport
 summary: Колбэк, который вызывается перед сборкой игрока; выбросив `BuildFailedException`, можно остановить сборку.
 remarks: Хуки сборки работают при любой сборке игрока: из редактора (окно Build Settings, Build And Run) и из командной строки (`--build`). Реализующие классы находятся в сборках скриптов проекта автоматически и создаются конструктором без параметров; порядок вызова задаёт `callbackOrder` (по возрастанию). Любое другое исключение логируется, добавляется в `report.messages`, и сборка продолжается.
 example: Проверка перед сборкой и отчёт после
 ```csharp
-using PrismEngine;
-using PrismEngine.Build;
+using ZEngine;
+using ZEngine.Build;
 
 public class BuildGuard : IPreprocessBuildWithReport, IPostprocessBuildWithReport
 {
@@ -658,7 +658,7 @@ members:
 # public abstract void OnPreprocessBuild(BuildReport report)
 OnPreprocessBuild: Вызывается перед сборкой; `report` содержит только исходные параметры (сцены, папка вывода, режим Development).
 
-@@ PrismEngine.InputSystem.CallbackContext
+@@ ZEngine.InputSystem.CallbackContext
 # struct CallbackContext
 summary: Контекст события действия, который передаётся в обработчики `started`, `performed` и `canceled` объекта `InputAction`.
 members:
@@ -679,14 +679,14 @@ ReadValue: Читает текущее значение действия (`Vecto
 # public bool ReadValueAsButton()
 ReadValueAsButton: Возвращает `true`, если действие сейчас нажато (`action.IsPressed()`).
 
-@@ PrismEngine.InputSystem.InputAction
+@@ ZEngine.InputSystem.InputAction
 # sealed class InputAction
 summary: Именованное действие игрока («Прыжок», «Движение»), привязанное к одному или нескольким контролам устройств; позволяет читать значение и подписываться на события.
 remarks: Подсистема действий отделяет логику игры от конкретных клавиш: действия объединяются в карты (`InputActionMap`) и ассеты `.inputactions` (`InputActionAsset`); привязки (`InputBinding`) указывают пути контролов вроде `<Keyboard>/space`, `<Mouse>/delta`, `<Gamepad>/leftStick`, а композиты (`2DVector`, `1DAxis`, `ButtonWithOneModifier`) собирают значение из нескольких контролов. Включённые действия (`Enable`) вычисляются движком один раз за кадр перед `Update`; побеждает привязка с наибольшей величиной. Тип значения определяет `expectedControlType`: для `"Vector2"` сохраняются обе компоненты, иначе используется только `x`. Классический `Input` продолжает работать независимо.
 example: Действие, созданное в коде: прыжок и движение
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class HeroInput : MonoBehaviour
 {
@@ -726,8 +726,8 @@ public class HeroInput : MonoBehaviour
 ```
 example: Удержание кнопки как отдельное действие
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class ChargeShot : MonoBehaviour
 {
@@ -803,20 +803,20 @@ PerformInteractiveRebinding: Создаёт операцию интеракти�
 # public string GetBindingDisplayString(int bindingIndex = 0)
 GetBindingDisplayString: Возвращает путь привязки `bindingIndex` (с учётом подмены) без префикса устройства, например `space`; пустую строку, если индекс неверный.
 
-@@ PrismEngine.InputSystem.InputAction.CompositeBuilder
+@@ ZEngine.InputSystem.InputAction.CompositeBuilder
 # NESTED struct InputAction.CompositeBuilder
 summary: Построитель частей композитной привязки; возвращается из `InputAction.AddCompositeBinding`.
 members:
 With: Добавляет часть композита: `part` — имя части (`up`, `down`, `left`, `right` для `2DVector`; `negative`, `positive` для `1DAxis`; `modifier`, `button` для `ButtonWithOneModifier`), `path` — контрол, `groups` — схемы управления через `;`. Возвращает построитель для цепочки вызовов.
 
-@@ PrismEngine.InputSystem.InputActionAsset
+@@ ZEngine.InputSystem.InputActionAsset
 # sealed class InputActionAsset
 summary: Набор карт действий и схем управления, загруженный из файла `.inputactions` или созданный в коде.
 remarks: Загружается из файла `Assets/.../Имя.inputactions` через `Load` (путь относительно папки проекта) или из JSON через `FromJson`. Поиск действий не зависит от регистра. `bindingMask` ограничивает ассет привязками одной схемы управления; привязки без групп работают всегда. Переопределённые привязки сохраняются в JSON методом `SaveBindingOverridesAsJson`, например в `PlayerPrefs`.
 example: Загрузка ассета и чтение действий
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class PlayerControls : MonoBehaviour
 {
@@ -875,13 +875,13 @@ FromJson: Создаёт ассет из JSON формата `.inputactions` (к
 # public static InputActionAsset Load(string projectRelativePath)
 Load: Загружает ассет из файла `.inputactions` по пути относительно папки проекта (например `Assets/Input/Player.inputactions`). Если файла нет, выбрасывается исключение ввода-вывода.
 
-@@ PrismEngine.InputSystem.InputActionMap
+@@ ZEngine.InputSystem.InputActionMap
 # sealed class InputActionMap
 summary: Именованная группа действий (например «Player», «UI»), которую можно включать и отключать целиком.
 example: Карта действий, собранная в коде
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class MenuInput : MonoBehaviour
 {
@@ -925,7 +925,7 @@ Enable: Включает все действия карты.
 # public void Disable()
 Disable: Отключает все действия карты.
 
-@@ PrismEngine.InputSystem.InputActionPhase
+@@ ZEngine.InputSystem.InputActionPhase
 # enum InputActionPhase
 summary: Фаза жизненного цикла действия.
 members:
@@ -940,7 +940,7 @@ Performed: Действие сработало.
 # Canceled = 4
 Canceled: Воздействие закончилось; сразу после события фаза возвращается в `Waiting`.
 
-@@ PrismEngine.InputSystem.InputActionType
+@@ ZEngine.InputSystem.InputActionType
 # enum InputActionType
 summary: Тип действия, определяющий, как оно реагирует на ввод.
 members:
@@ -951,7 +951,7 @@ Button: Кнопка: `started` при нажатии, `performed` по взаи
 # PassThrough = 2
 PassThrough: Значение передаётся как есть: `performed` при каждом изменении или актуации, без `started` и `canceled` и без взаимодействий.
 
-@@ PrismEngine.InputSystem.InputBinding
+@@ ZEngine.InputSystem.InputBinding
 # sealed class InputBinding
 summary: Привязка действия к контролу устройства (или композиту и его части) вместе с процессорами, взаимодействиями и группами.
 members:
@@ -978,7 +978,7 @@ effectivePath: Действующий путь: `overridePath`, если он з
 # public static string MaskByGroup(string group)
 MaskByGroup: Возвращает маску привязок для группы `group`; в текущей реализации это сама строка, пригодная для `InputActionAsset.bindingMask`.
 
-@@ PrismEngine.InputSystem.InputControls
+@@ ZEngine.InputSystem.InputControls
 # static class InputControls
 summary: Прямое чтение состояния устройств по путям контролов (`<Keyboard>/space`, `<Mouse>/delta`, `<Gamepad>/leftStick`, `<Touchscreen>/primaryTouch/position`, `<Pen>/pressure`).
 remarks: Значение любого контрола представлено как `Vector2`: кнопки и одномерные оси используют `x`, стики, позиция и дельта мыши — обе компоненты. Неизвестный путь или неизвестное устройство читаются как `(0, 0)`. Чтение `Read` напрямую опрашивает устройства и не учитывает значения, заданные `InputSystem.SetSimulatedValue`.
@@ -992,7 +992,7 @@ Read: Возвращает текущее значение контрола ка
 # public static bool IsButton(string path)
 IsButton: `true`, если контрол — кнопка (клавиша, кнопка мыши или геймпада, триггер геймпада, нажатие экрана, перо: `tip`, `barrelButton`, `eraser`, `inRange`).
 
-@@ PrismEngine.InputSystem.InputControlScheme
+@@ ZEngine.InputSystem.InputControlScheme
 # sealed class InputControlScheme
 summary: Схема управления («Клавиатура и мышь», «Геймпад»): имя, группа привязок и список устройств.
 members:
@@ -1005,7 +1005,7 @@ bindingGroup: Группа привязок схемы; значение `InputB
 # public List<string> devices
 devices: Пути устройств, входящих в схему.
 
-@@ PrismEngine.InputSystem.InputSystem
+@@ ZEngine.InputSystem.InputSystem
 # static class InputSystem
 summary: Статические настройки подсистемы действий и тестовые методы подмены значений контролов.
 members:
@@ -1021,14 +1021,14 @@ SetSimulatedValue: Подменяет значение контрола `control
 # public static void ClearSimulatedValues()
 ClearSimulatedValues: Снимает все подменённые значения контролов.
 
-@@ PrismEngine.InputSystem.RebindingOperation
+@@ ZEngine.InputSystem.RebindingOperation
 # sealed class RebindingOperation
 summary: Интерактивная перепривязка: ждёт, пока игрок нажмёт контрол, и подменяет им выбранную привязку действия.
 remarks: Создаётся методом `InputAction.PerformInteractiveRebinding`; ждёт кнопку или стик с величиной не меньше 0.6. По умолчанию исключены `<Mouse>/position` и `<Mouse>/delta`, а отмена выполняется клавишей `Escape`. Цепочка вызовов настраивает операцию, `Start()` запускает ожидание.
 example: Перепривязка клавиши с сохранением
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class RebindJump : MonoBehaviour
 {
@@ -1076,7 +1076,7 @@ Cancel: Отменяет операцию, помечает её `canceled` и �
 # public void Dispose()
 Dispose: Прекращает ожидание нажатия без вызова обработчиков.
 
-@@ PrismEngine.Networking.DownloadHandler
+@@ ZEngine.Networking.DownloadHandler
 # class DownloadHandler
 summary: Базовый обработчик полученных данных запроса `WebRequest`: хранит тело ответа как байты и как UTF-8 текст.
 remarks: Обработчик заполняется, когда запрос завершён; до этого `data` пуст, а `text` — пустая строка. Для разных типов содержимого используйте наследников: `DownloadHandlerBuffer`, `DownloadHandlerTexture`, `DownloadHandlerFile`.
@@ -1094,7 +1094,7 @@ error: Текст ошибки обработки данных; пустая с�
 # public void Dispose()
 Dispose: Освобождает обработчик (для базового класса действий не требует).
 
-@@ PrismEngine.Networking.DownloadHandlerBuffer
+@@ ZEngine.Networking.DownloadHandlerBuffer
 # sealed class DownloadHandlerBuffer : DownloadHandler
 summary: Обработчик, который хранит ответ в памяти; используется по умолчанию в `WebRequest.Get`, `Post` и `Put`.
 members:
@@ -1103,7 +1103,7 @@ members:
 # public static string GetContent(WebRequest www)
 GetContent: Возвращает текст ответа запроса `www` (пустую строку, если обработчика нет).
 
-@@ PrismEngine.Networking.DownloadHandlerFile
+@@ ZEngine.Networking.DownloadHandlerFile
 # sealed class DownloadHandlerFile : DownloadHandler
 summary: Обработчик, который сохраняет тело ответа в файл.
 remarks: Ответ сначала целиком получается в память и записывается в файл по завершении запроса. Если запись не удалась (нет прав, неверный путь), запрос завершится с `DataProcessingError`, а текст ошибки будет в `error`.
@@ -1111,7 +1111,7 @@ members:
 # public DownloadHandlerFile(string path)
 .ctor: Создаёт обработчик, который запишет ответ в файл `path`.
 
-@@ PrismEngine.Networking.DownloadHandlerTexture
+@@ ZEngine.Networking.DownloadHandlerTexture
 # sealed class DownloadHandlerTexture : DownloadHandler
 summary: Обработчик, который декодирует ответ как изображение (PNG, JPEG, TGA, BMP) в `Texture2D`.
 remarks: Если данные не удалось декодировать, запрос завершается с `DataProcessingError`, а `texture` остаётся `null`. Обычно создаётся через `WebRequestTexture.GetTexture`.
@@ -1123,7 +1123,7 @@ texture: Декодированная текстура или `null`, пока �
 # public static Texture2D? GetContent(WebRequest www)
 GetContent: Возвращает текстуру из обработчика запроса `www` или `null`, если обработчик не `DownloadHandlerTexture` либо данных нет.
 
-@@ PrismEngine.Networking.UploadHandler
+@@ ZEngine.Networking.UploadHandler
 # class UploadHandler
 summary: Базовый обработчик отправляемых данных запроса `WebRequest`: тело запроса и его MIME-тип.
 members:
@@ -1136,22 +1136,22 @@ contentType: MIME-тип тела (заголовок `Content-Type`); испо�
 # public void Dispose()
 Dispose: Освобождает обработчик (для базового класса действий не требует).
 
-@@ PrismEngine.Networking.UploadHandlerRaw
+@@ ZEngine.Networking.UploadHandlerRaw
 # sealed class UploadHandlerRaw : UploadHandler
 summary: Обработчик, отправляющий переданный массив байтов как тело запроса.
 members:
 # public UploadHandlerRaw(byte[]? data)
 .ctor: Создаёт обработчик с телом `data`; `null` означает пустое тело.
 
-@@ PrismEngine.Networking.WebRequest
+@@ ZEngine.Networking.WebRequest
 # sealed class WebRequest
 summary: HTTP(S)-запрос и запрос файла (`file://`), выполняемый в фоне: создаётся фабричными методами, отправляется `SendWebRequest()` и ожидается в корутине или через `await`.
 remarks: Схема работы: создайте запрос (`Get`, `Post`, `Put`, `Delete`, `Head` или конструктор), при необходимости задайте заголовки и `timeout`, вызовите `SendWebRequest()` и дождитесь операции (`yield return` или `await`), затем читайте `result`, `responseCode`, `error` и `downloadHandler`. Один запрос отправляется один раз: повторный `SendWebRequest()` бросает `InvalidOperationException`. HTTP-статус 400 и выше даёт `ProtocolError`, но тело ответа всё равно доступно. Для `Delete` и `Head` обработчик ответа по умолчанию не создаётся (`downloadHandler` равен `null`). Запрос стоит освобождать `Dispose()` (удобно через `using`).
 example: GET в корутине и разбор результата
 ```csharp
 using System.Collections;
-using PrismEngine;
-using PrismEngine.Networking;
+using ZEngine;
+using ZEngine.Networking;
 
 public class LoadJson : MonoBehaviour
 {
@@ -1172,8 +1172,8 @@ public class LoadJson : MonoBehaviour
 example: Отправка JSON и загрузка картинки
 ```csharp
 using System.Collections;
-using PrismEngine;
-using PrismEngine.Networking;
+using ZEngine;
+using ZEngine.Networking;
 
 public class Api : MonoBehaviour
 {
@@ -1270,7 +1270,7 @@ EscapeURL: Кодирует строку для использования в UR
 # public static string UnEscapeURL(string s)
 UnEscapeURL: Декодирует строку, закодированную `EscapeURL`.
 
-@@ PrismEngine.Networking.WebRequestAsyncOperation
+@@ ZEngine.Networking.WebRequestAsyncOperation
 # sealed class WebRequestAsyncOperation : AsyncOperation
 summary: Асинхронная операция отправленного запроса: её можно вернуть из корутины или ожидать через `await`.
 members:
@@ -1281,7 +1281,7 @@ isDone: `true`, когда запрос завершён.
 # public override float progress { get; }
 progress: Прогресс операции от 0 до 1 (получение ответа занимает до 0.9; по завершении 1).
 
-@@ PrismEngine.Networking.WebRequestResult
+@@ ZEngine.Networking.WebRequestResult
 # enum WebRequestResult
 summary: Итог выполнения `WebRequest`.
 members:
@@ -1296,22 +1296,22 @@ ProtocolError: Сервер вернул HTTP-статус 400 и выше; `res
 # DataProcessingError = 4
 DataProcessingError: Ответ получен, но обработчик (`DownloadHandlerTexture`, `DownloadHandlerFile`) не смог его обработать.
 
-@@ PrismEngine.Networking.WebRequestTexture
+@@ ZEngine.Networking.WebRequestTexture
 # static class WebRequestTexture
 summary: Фабрика запросов для загрузки текстур.
 members:
 # public static WebRequest GetTexture(string uri)
 GetTexture: Создаёт GET-запрос с обработчиком `DownloadHandlerTexture`; результат читается через `DownloadHandlerTexture.GetContent(request)`.
 
-@@ PrismEngine.Networking.WWWForm
+@@ ZEngine.Networking.WWWForm
 # sealed class WWWForm
 summary: Форма для POST-запроса: поля и бинарные данные, кодируются как `application/x-www-form-urlencoded` или как `multipart/form-data`.
 remarks: Пока добавлены только текстовые поля, форма кодируется как urlencoded; после `AddBinaryData` — как multipart (с границей, которая подставляется в `headers`).
 example: Отправка формы с файлом
 ```csharp
 using System.Collections;
-using PrismEngine;
-using PrismEngine.Networking;
+using ZEngine;
+using ZEngine.Networking;
 
 public class Upload : MonoBehaviour
 {
@@ -1341,7 +1341,7 @@ AddField: Добавляет текстовое поле формы: `fieldName`
 # public void AddBinaryData(string fieldName, byte[] contents, string? fileName = null, string? mimeType = null)
 AddBinaryData: Добавляет бинарное поле (файл) `contents`; `fileName` (по умолчанию `file.dat`) и `mimeType` (по умолчанию `application/octet-stream`). Форма переключается в режим `multipart/form-data`.
 
-@@ PrismEngine.Playables.DirectorUpdateMode
+@@ ZEngine.Playables.DirectorUpdateMode
 # enum DirectorUpdateMode
 summary: Режим обновления времени графа `PlayableGraph` или `PlayableDirector`.
 members:
@@ -1352,7 +1352,7 @@ UnscaledGameTime: Время продвигается на `Time.unscaledDeltaTi
 # Manual = 2
 Manual: Время не продвигается само: обновление вызывается вручную (`PlayableGraph.Evaluate`, `PlayableDirector.Evaluate`).
 
-@@ PrismEngine.Playables.FrameData
+@@ ZEngine.Playables.FrameData
 # struct FrameData
 summary: Данные кадра, передаваемые в методы `PlayableBehaviour`: прошедшее время, веса, скорость и состояние.
 members:
@@ -1371,7 +1371,7 @@ seekOccurred: Был ли скачок по времени (в текущей р
 # public int frameId
 frameId: Номер обновления графа (растёт при каждом `Evaluate`).
 
-@@ PrismEngine.Playables.Playable
+@@ ZEngine.Playables.Playable
 # class Playable
 summary: Узел графа воспроизведения: время, скорость, длительность, состояние воспроизведения и входы с весами. Базовый класс всех узлов.
 remarks: Узлы создаются в графе `PlayableGraph` фабричными методами `Create` производных типов. Входы связываются через `ConnectInput`/`AddInput` (вес входа задаёт вклад источника), а корневой узел подключается к выходу `PlayableOutput`. Время узла продвигается, только пока он играет и граф запущен. Простой `Playable.Create` создаёт пустой узел, который лишь смешивает входы по весам. Узел остаётся действительным, пока не вызван `Destroy()` или не уничтожен граф.
@@ -1434,14 +1434,14 @@ Destroy: Уничтожает узел: отключает его входы и 
 # public override string ToString()
 ToString: Возвращает имя типа узла.
 
-@@ PrismEngine.Playables.PlayableBehaviour
+@@ ZEngine.Playables.PlayableBehaviour
 # class PlayableBehaviour
 summary: Базовый класс поведения узла `ScriptPlayable<T>`: переопределите нужные методы, чтобы выполнять свой код при запуске графа, смене состояния и каждом кадре.
 remarks: Исключения в методах перехватываются и пишутся в Console. `PrepareFrame` вызывается для всех узлов дерева перед обработкой, `ProcessFrame` — после подготовки, и в `playerData` приходят пользовательские данные выхода (`PlayableOutput.SetUserData`), например привязанный объект. `OnBehaviourPlay` и `OnBehaviourPause` вызываются при смене эффективного состояния воспроизведения.
 example: Своё поведение узла: счётчик и перемещение привязанного объекта
 ```csharp
-using PrismEngine;
-using PrismEngine.Playables;
+using ZEngine;
+using ZEngine.Playables;
 
 public class MoveBehaviour : PlayableBehaviour
 {
@@ -1502,14 +1502,14 @@ PrepareFrame: Вызывается при каждом обновлении гр
 # public virtual void ProcessFrame(Playable playable, FrameData info, object? playerData)
 ProcessFrame: Вызывается при каждом обновлении после подготовки всех узлов (время узла уже продвинуто); `playerData` — пользовательские данные выхода (`PlayableOutput.SetUserData`) или `null`. В `info` доступны `weight` и `effectiveWeight`, а `deltaTime` равен 0.
 
-@@ PrismEngine.Playables.PlayableGraph
+@@ ZEngine.Playables.PlayableGraph
 # sealed class PlayableGraph
 summary: Граф воспроизведения: набор узлов `Playable` и выходов `PlayableOutput`, который обновляется каждый кадр и записывает результат в выходы.
 remarks: Подсистема Playables — общий механизм «дерева узлов с временем и весами», на котором построены Timeline (`PlayableDirector`), смешивание анимаций (`AnimationMixerPlayable`, `AnimationLayerMixerPlayable`) и звук (`AudioPlayableOutput`). Типичная последовательность: `PlayableGraph.Create` → создать узлы и связать входы → создать выход и назначить ему корневой узел (`SetSourcePlayable`) → `Play()`. Граф обновляется автоматически согласно режиму `DirectorUpdateMode`, либо вручную через `Evaluate`. Граф нужно уничтожать (`Destroy()`), когда он больше не нужен; при сбросе подсистемы (выход из Play Mode) все оставшиеся графы уничтожаются.
 example: Ручное обновление графа
 ```csharp
-using PrismEngine;
-using PrismEngine.Playables;
+using ZEngine;
+using ZEngine.Playables;
 
 public class ManualGraph : MonoBehaviour
 {
@@ -1579,7 +1579,7 @@ Destroy: Останавливает граф, освобождает его вы
 # public void Evaluate(float deltaTime = 0f)
 Evaluate: Продвигает граф на `deltaTime` секунд и записывает выходы. Нужен в режиме `Manual`; с нулевым `deltaTime` перерисовывает текущее состояние без продвижения времени.
 
-@@ PrismEngine.Playables.PlayableOutput
+@@ ZEngine.Playables.PlayableOutput
 # abstract class PlayableOutput
 summary: Базовый класс выходов графа: связывает корневой узел с получателем результата (аниматор, источник звука, пользовательский код).
 members:
@@ -1602,7 +1602,7 @@ SetUserData: Сохраняет произвольные данные, кото�
 # public object? GetUserData()
 GetUserData: Возвращает данные, заданные `SetUserData`, или `null`.
 
-@@ PrismEngine.Playables.PlayState
+@@ ZEngine.Playables.PlayState
 # enum PlayState
 summary: Состояние воспроизведения узла или графа.
 members:
@@ -1611,7 +1611,7 @@ Paused: Воспроизведение приостановлено: время 
 # Playing = 1
 Playing: Воспроизведение идёт.
 
-@@ PrismEngine.Playables.ScriptPlayable<T>
+@@ ZEngine.Playables.ScriptPlayable<T>
 # sealed class ScriptPlayable<T> : Playable
 summary: Узел графа, в котором работает ваш `PlayableBehaviour`: типизированный доступ к поведению через `GetBehaviour()`.
 remarks: Параметр `T` — наследник `PlayableBehaviour` с конструктором по умолчанию. Узел не вычисляет позу сам: он вызывает методы поведения (`PrepareFrame`, `ProcessFrame`, `OnBehaviourPlay` и т. д.); входы смешиваются по весам для анимации, если под узлом лежат анимационные узлы.
@@ -1622,7 +1622,7 @@ Create: Создаёт узел в графе `graph` с `inputCount` входо
 # public T GetBehaviour()
 GetBehaviour: Возвращает экземпляр `T`, выполняемый узлом, чтобы задавать ему поля.
 
-@@ PrismEngine.Playables.ScriptPlayableOutput
+@@ ZEngine.Playables.ScriptPlayableOutput
 # sealed class ScriptPlayableOutput : PlayableOutput
 summary: Выход графа без получателя: вызывает поведения узлов и передаёт им `userData` как `playerData`.
 members:
@@ -1631,7 +1631,7 @@ members:
 # public static ScriptPlayableOutput Create(PlayableGraph graph, string name)
 Create: Создаёт выход с именем `name` и регистрирует его в графе. Источник задаётся методом `SetSourcePlayable`, а данные для поведений — `SetUserData`.
 
-@@ PrismEngine.Scripting.LifecycleManagement.OnCodeDeinitializingAttribute
+@@ ZEngine.Scripting.LifecycleManagement.OnCodeDeinitializingAttribute
 # sealed class OnCodeDeinitializingAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается перед сохранением состояния объектов для перезагрузки кода.
 remarks: Это первый шаг цепочки перезагрузки (затем `OnCodeUnloading`, `OnCodeLoaded`, `OnCodeInitializing`). Подробнее о порядке см. `OnCodeLoadedAttribute`.
@@ -1639,7 +1639,7 @@ members:
 # public OnCodeDeinitializingAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Scripting.LifecycleManagement.OnCodeInitializingAttribute
+@@ ZEngine.Scripting.LifecycleManagement.OnCodeInitializingAttribute
 # sealed class OnCodeInitializingAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается после того, как объекты восстановлены после загрузки или перезагрузки кода; замена устаревших `InitializeOnLoad` и `InitializeOnLoadMethod`.
 remarks: Подходит для регистрации обработчиков событий и инициализации статических данных, которым нужны уже восстановленные объекты. Подробнее о порядке см. `OnCodeLoadedAttribute`.
@@ -1647,14 +1647,14 @@ members:
 # public OnCodeInitializingAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Scripting.LifecycleManagement.OnCodeLoadedAttribute
+@@ ZEngine.Scripting.LifecycleManagement.OnCodeLoadedAttribute
 # sealed class OnCodeLoadedAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается после загрузки кода: при старте редактора или плеера и после каждой перезагрузки кода.
-remarks: Атрибуты пространства имён `LifecycleManagement` отмечают статические методы без параметров (любой видимости, в любых классах сборок проекта); исключения методов пишутся в Console. Порядок при перезагрузке кода: `OnCodeDeinitializing` (до сохранения состояния объектов) → `OnCodeUnloading` (перед выгрузкой старого кода) → `OnCodeLoaded` (после загрузки) → `OnCodeInitializing` (после восстановления объектов). Вход в Play Mode: `OnExitingEditMode` → цепочка перезагрузки (если включено «Reset script statics on Play») → `OnEnteringPlayMode` (`PrismEngine`) → `RuntimeInitializeOnLoadMethod`; выход из Play Mode: `OnExitingPlayMode` → `OnEnteringEditMode`. `[InitializeOnLoad]` и `[InitializeOnLoadMethod]` работают, но устарели.
+remarks: Атрибуты пространства имён `LifecycleManagement` отмечают статические методы без параметров (любой видимости, в любых классах сборок проекта); исключения методов пишутся в Console. Порядок при перезагрузке кода: `OnCodeDeinitializing` (до сохранения состояния объектов) → `OnCodeUnloading` (перед выгрузкой старого кода) → `OnCodeLoaded` (после загрузки) → `OnCodeInitializing` (после восстановления объектов). Вход в Play Mode: `OnExitingEditMode` → цепочка перезагрузки (если включено «Reset script statics on Play») → `OnEnteringPlayMode` (`ZEngine`) → `RuntimeInitializeOnLoadMethod`; выход из Play Mode: `OnExitingPlayMode` → `OnEnteringEditMode`. `[InitializeOnLoad]` и `[InitializeOnLoadMethod]` работают, но устарели.
 example: Хуки жизненного цикла кода
 ```csharp
-using PrismEngine;
-using PrismEngine.Scripting.LifecycleManagement;
+using ZEngine;
+using ZEngine.Scripting.LifecycleManagement;
 
 static class CodeLifecycle
 {
@@ -1688,7 +1688,7 @@ members:
 # public OnCodeLoadedAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Scripting.LifecycleManagement.OnCodeUnloadingAttribute
+@@ ZEngine.Scripting.LifecycleManagement.OnCodeUnloadingAttribute
 # sealed class OnCodeUnloadingAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается непосредственно перед выгрузкой старого кода.
 remarks: Последний момент, чтобы отписаться от событий, остановить фоновые задачи и освободить статические ресурсы старого кода. Подробнее о порядке см. `OnCodeLoadedAttribute`.
@@ -1696,7 +1696,7 @@ members:
 # public OnCodeUnloadingAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Scripting.LifecycleManagement.OnEnteringEditModeAttribute
+@@ ZEngine.Scripting.LifecycleManagement.OnEnteringEditModeAttribute
 # sealed class OnEnteringEditModeAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается при возврате редактора в Edit Mode после выхода из Play Mode.
 remarks: Подробнее о порядке см. `OnCodeLoadedAttribute`.
@@ -1704,7 +1704,7 @@ members:
 # public OnEnteringEditModeAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Scripting.LifecycleManagement.OnExitingEditModeAttribute
+@@ ZEngine.Scripting.LifecycleManagement.OnExitingEditModeAttribute
 # sealed class OnExitingEditModeAttribute : Attribute
 summary: Помечает статический метод без параметров, который вызывается при выходе редактора из Edit Mode, то есть перед входом в Play Mode.
 remarks: Подробнее о порядке см. `OnCodeLoadedAttribute`.
@@ -1712,15 +1712,15 @@ members:
 # public OnExitingEditModeAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.Assert
+@@ ZEngine.Testing.Assert
 # static class Assert
 summary: Набор статических проверок для тестов: при невыполнении условия выбрасывается `AssertionException`, и тест считается проваленным.
 remarks: Сообщение `message`, если задано, добавляется к описанию ошибки. Числа сравниваются по значению независимо от типа (`int` и `double` равны, если значения совпадают); коллекции сравниваются поэлементно; уничтоженные объекты движка считаются равными `null`. Помимо проверок есть методы завершения теста: `Pass`, `Ignore`, `Inconclusive`, `Fail`.
 example: Типичные проверки
 ```csharp
 using System;
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class MathTests
 {
@@ -1797,14 +1797,14 @@ Catch: Проверяет, что `code` выбрасывает исключен
 # public static void DoesNotThrow(Action code, string? message = null)
 DoesNotThrow: Проверяет, что `code` не выбрасывает исключений.
 
-@@ PrismEngine.Testing.AssertionException
+@@ ZEngine.Testing.AssertionException
 # class AssertionException : Exception
 summary: Исключение, которым проверки `Assert` сообщают о провале теста.
 members:
 # public AssertionException(string message)
 .ctor: Создаёт исключение с сообщением `message`.
 
-@@ PrismEngine.Testing.CategoryAttribute
+@@ ZEngine.Testing.CategoryAttribute
 # sealed class CategoryAttribute : Attribute
 summary: Относит тест или класс с тестами к категории; категории можно использовать для фильтрации запуска.
 remarks: Можно указывать несколько раз; категории класса и метода объединяются.
@@ -1814,7 +1814,7 @@ members:
 # public readonly string Name
 Name: Имя категории.
 
-@@ PrismEngine.Testing.IgnoreAttribute
+@@ ZEngine.Testing.IgnoreAttribute
 # sealed class IgnoreAttribute : Attribute
 summary: Помечает тест или весь класс как пропускаемый; тест получает статус «Skipped» с указанной причиной.
 members:
@@ -1823,28 +1823,28 @@ members:
 # public readonly string Reason
 Reason: Причина пропуска, которая показывается в отчёте.
 
-@@ PrismEngine.Testing.IgnoreException
+@@ ZEngine.Testing.IgnoreException
 # sealed class IgnoreException : Exception
 summary: Исключение, которое `Assert.Ignore` выбрасывает, чтобы пропустить тест.
 members:
 # public IgnoreException(string message)
 .ctor: Создаёт исключение с сообщением `message`.
 
-@@ PrismEngine.Testing.InconclusiveException
+@@ ZEngine.Testing.InconclusiveException
 # sealed class InconclusiveException : Exception
 summary: Исключение, которое `Assert.Inconclusive` выбрасывает, чтобы завершить тест с результатом «неопределённо».
 members:
 # public InconclusiveException(string message)
 .ctor: Создаёт исключение с сообщением `message`.
 
-@@ PrismEngine.Testing.LogAssert
+@@ ZEngine.Testing.LogAssert
 # static class LogAssert
 summary: Проверка сообщений, записанных в лог во время теста: ожидаемые ошибки не проваливают тест, а неожиданные проваливают.
 remarks: Ошибки (`Error`), исключения (`Exception`) и `Assert`, записанные в лог во время теста, проваливают его, если не были объявлены заранее через `Expect`. Предупреждения (`Warning`) и обычные сообщения тест не проваливают. Ожидания сбрасываются в начале каждого теста.
 example: Тест, ожидающий ошибку в логе
 ```csharp
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class LogTests
 {
@@ -1872,7 +1872,7 @@ Expect: Объявляет, что в лог будет записано соо�
 # public static void NoUnexpectedReceived()
 NoUnexpectedReceived: Проверяет немедленно, что все объявленные ожидания выполнены; иначе бросает `AssertionException`.
 
-@@ PrismEngine.Testing.LogType
+@@ ZEngine.Testing.LogType
 # enum LogType
 summary: Тип сообщения лога для `LogAssert.Expect`.
 members:
@@ -1887,13 +1887,13 @@ Exception: Исключение.
 # Assert = 4
 Assert: Сбой проверки; для ожиданий приравнивается к `Error`.
 
-@@ PrismEngine.Testing.Measure
+@@ ZEngine.Testing.Measure
 # static class Measure
 summary: Измерение производительности для тестов с атрибутом `[Performance]`: замеры времени метода и произвольные значения попадают в отчёт тестов.
 example: Замер времени
 ```csharp
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class PerfTests
 {
@@ -1914,7 +1914,7 @@ Method: Замеряет время выполнения `action`: сначал�
 # public static void Custom(string name, double value, string unit = "Undefined")
 Custom: Записывает в отчёт одно произвольное значение `value` с именем `name` и единицей `unit` (память, счётчики и т. п.).
 
-@@ PrismEngine.Testing.OneTimeSetUpAttribute
+@@ ZEngine.Testing.OneTimeSetUpAttribute
 # sealed class OneTimeSetUpAttribute : Attribute
 summary: Помечает метод, который выполняется один раз перед первым тестом класса.
 remarks: Экземпляр класса теста создаётся один раз на запуск и разделяется всеми его тестами. Исключение в методе проваливает все тесты класса.
@@ -1922,33 +1922,33 @@ members:
 # public OneTimeSetUpAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.OneTimeTearDownAttribute
+@@ ZEngine.Testing.OneTimeTearDownAttribute
 # sealed class OneTimeTearDownAttribute : Attribute
 summary: Помечает метод, который выполняется один раз после последнего теста класса.
 members:
 # public OneTimeTearDownAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.PerformanceAttribute
+@@ ZEngine.Testing.PerformanceAttribute
 # sealed class PerformanceAttribute : Attribute
 summary: Помечает тест как тест производительности: он попадает в категорию `Performance`, а замеры `Measure` попадают в отчёт.
 members:
 # public PerformanceAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.PrismTestAttribute
-# sealed class PrismTestAttribute : Attribute
+@@ ZEngine.Testing.ZEngineTestAttribute
+# sealed class ZEngineTestAttribute : Attribute
 summary: Помечает тест, который выполняется на протяжении нескольких кадров: метод возвращает `IEnumerator`, а `yield return null` ждёт следующего кадра.
 remarks: Допустимы те же ожидания, что в корутинах (`WaitForSeconds` и другие). Такие тесты выполняются в Play Mode: игра идёт по-настоящему, а созданные тестом корневые объекты после него уничтожаются.
 example: Тест на несколько кадров
 ```csharp
 using System.Collections;
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class FrameTests
 {
-    [PrismTest]
+    [ZEngineTest]
     public IEnumerator Object_Falls()
     {
         var go = new GameObject("Ball");
@@ -1962,10 +1962,10 @@ public class FrameTests
 }
 ```
 members:
-# public PrismTestAttribute()
+# public ZEngineTestAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.SampleGroup
+@@ ZEngine.Testing.SampleGroup
 # sealed class SampleGroup
 summary: Группа замеров производительности: имя, единица измерения и набор значений со статистикой.
 members:
@@ -1986,29 +1986,29 @@ Average: Среднее значение (0, если замеров нет).
 # public double Median { get; }
 Median: Медиана значений (0, если замеров нет).
 
-@@ PrismEngine.Testing.SetUpAttribute
+@@ ZEngine.Testing.SetUpAttribute
 # sealed class SetUpAttribute : Attribute
 summary: Помечает метод, который выполняется перед каждым тестом класса.
 members:
 # public SetUpAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.TearDownAttribute
+@@ ZEngine.Testing.TearDownAttribute
 # sealed class TearDownAttribute : Attribute
 summary: Помечает метод, который выполняется после каждого теста класса, даже если тест провален.
 members:
 # public TearDownAttribute()
 .ctor: Создаёт атрибут.
 
-@@ PrismEngine.Testing.TestAttribute
+@@ ZEngine.Testing.TestAttribute
 # sealed class TestAttribute : Attribute
 summary: Помечает открытый метод как тест. Метод может быть синхронным, возвращать `Task` (асинхронный тест) или `IEnumerator` (на несколько кадров).
-remarks: Тесты пишутся в сборках скриптов проекта и запускаются из окна Window → Test Runner или командой `prism-editor --run-tests`. Тесты из сборок, помеченных `"includePlatforms": ["Editor"]`, выполняются в Edit Mode, остальные — в Play Mode в пустой сцене. Для каждого запуска создаётся один экземпляр класса; методы `[SetUp]`/`[TearDown]` вызываются вокруг каждого теста, `[OneTimeSetUp]`/`[OneTimeTearDown]` — вокруг всего класса. Ошибки в логе во время теста проваливают его (см. `LogAssert`); по умолчанию тест ограничен 30 секундами реального времени (`[Timeout]`).
+remarks: Тесты пишутся в сборках скриптов проекта и запускаются из окна Window → Test Runner или командой `zengine-editor --run-tests`. Тесты из сборок, помеченных `"includePlatforms": ["Editor"]`, выполняются в Edit Mode, остальные — в Play Mode в пустой сцене. Для каждого запуска создаётся один экземпляр класса; методы `[SetUp]`/`[TearDown]` вызываются вокруг каждого теста, `[OneTimeSetUp]`/`[OneTimeTearDown]` — вокруг всего класса. Ошибки в логе во время теста проваливают его (см. `LogAssert`); по умолчанию тест ограничен 30 секундами реального времени (`[Timeout]`).
 example: Простой набор тестов
 ```csharp
 using System.Threading.Tasks;
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class InventoryTests
 {
@@ -2042,13 +2042,13 @@ Description: Описание теста (информационное; на в�
 # public object? ExpectedResult { get; set; }
 ExpectedResult: Ожидаемое значение, с которым сравнивается результат метода (для методов, возвращающих значение или `Task<T>`).
 
-@@ PrismEngine.Testing.TestCaseAttribute
+@@ ZEngine.Testing.TestCaseAttribute
 # sealed class TestCaseAttribute : Attribute
 summary: Параметризованный тест: каждый атрибут задаёт один набор аргументов, и метод выполняется отдельным тестом для каждого.
 remarks: Допускается несколько атрибутов на один метод. Если задан `ExpectedResult`, возвращаемое значение метода сравнивается с ним.
 example: Параметризованный тест с ожидаемым результатом
 ```csharp
-using PrismEngine.Testing;
+using ZEngine.Testing;
 
 public class SumTests
 {
@@ -2067,14 +2067,14 @@ ExpectedResult: Ожидаемый результат метода для это
 # public string? TestName { get; set; }
 TestName: Имя теста в списке; по умолчанию — имя метода с аргументами.
 
-@@ PrismEngine.Testing.TestCaseSourceAttribute
+@@ ZEngine.Testing.TestCaseSourceAttribute
 # sealed class TestCaseSourceAttribute : Attribute
 summary: Источник наборов аргументов для параметризованного теста: статическое поле, свойство или метод того же класса.
 remarks: Источник возвращает `IEnumerable`: каждый элемент — либо `object[]` (набор аргументов), либо одно значение (метод с одним параметром).
 example: Тест с источником данных
 ```csharp
 using System.Collections.Generic;
-using PrismEngine.Testing;
+using ZEngine.Testing;
 
 public class SourceTests
 {
@@ -2094,7 +2094,7 @@ members:
 # public readonly string SourceName
 SourceName: Имя статического поля, свойства или метода без параметров, возвращающего наборы аргументов.
 
-@@ PrismEngine.Testing.TimeoutAttribute
+@@ ZEngine.Testing.TimeoutAttribute
 # sealed class TimeoutAttribute : Attribute
 summary: Ограничивает время выполнения теста (или всех тестов класса) в миллисекундах реального времени.
 remarks: По умолчанию лимит равен 30 000 мс. При превышении тест завершается ошибкой.
@@ -2104,7 +2104,7 @@ members:
 # public readonly int Milliseconds
 Milliseconds: Лимит времени, мс.
 
-@@ PrismEngine.Timeline.ActivationTrack
+@@ ZEngine.Timeline.ActivationTrack
 # sealed class ActivationTrack : TrackAsset
 summary: Дорожка Timeline, которая включает привязанный `GameObject` на время своих клипов и выключает вне их.
 remarks: Привязка — `GameObject`. Объект активен, пока вес какого-либо клипа больше нуля. После остановки состояние объекта определяет `postPlaybackState`.
@@ -2116,7 +2116,7 @@ postPlaybackState: Состояние привязанного объекта п
 # public override Playable CreateTrackMixer(PlayableGraph g, GameObject go, int n)
 CreateTrackMixer: Создаёт микшер дорожки — узел-скрипт, включающий объект, если вес какого-либо входа положителен.
 
-@@ PrismEngine.Timeline.AnimationTrack
+@@ ZEngine.Timeline.AnimationTrack
 # sealed class AnimationTrack : TrackAsset
 summary: Дорожка Timeline, проигрывающая анимационные клипы на привязанном `Animator` со смешиванием перекрывающихся клипов.
 remarks: Привязка — `Animator`. Клип дорожки хранит ссылку на `.anim` в `TimelineClip.assetReference`. Пока дорожка работает, контроллер аниматора приостановлен, а позу применяет граф.
@@ -2128,7 +2128,7 @@ CreateTrackMixer: Создаёт микшер дорожки — `AnimationMixer
 # public override Playable CreateClipPlayable(PlayableGraph g, TimelineClip clip, GameObject owner)
 CreateClipPlayable: Создаёт `AnimationClipPlayable` для клипа по `assetReference`; если клип не найден, возвращает пустой узел.
 
-@@ PrismEngine.Timeline.AudioTrack
+@@ ZEngine.Timeline.AudioTrack
 # sealed class AudioTrack : TrackAsset
 summary: Дорожка Timeline, проигрывающая аудиоклипы на привязанном `AudioSource`.
 remarks: Привязка — `AudioSource`. Клипы берутся из `TimelineClip.assetReference`. В режиме предпросмотра в редакторе (Edit Mode) звук не воспроизводится.
@@ -2138,7 +2138,7 @@ members:
 # public override Playable CreateClipPlayable(PlayableGraph g, TimelineClip clip, GameObject owner)
 CreateClipPlayable: Создаёт `AudioClipPlayable` без зацикливания для клипа по `assetReference`.
 
-@@ PrismEngine.Timeline.ControlTrack
+@@ ZEngine.Timeline.ControlTrack
 # sealed class ControlTrack : TrackAsset
 summary: Дорожка Timeline, которая во время клипа включает другой объект сцены, запускает его частицы и управляет вложенным `PlayableDirector`.
 remarks: Объект задаётся в клипе (`TimelineClip.targetObject`). На время клипа объект активируется, `ParticleSystem` объекта и его потомков запускаются, а по окончании останавливаются; если на объекте есть `PlayableDirector`, его время следует за временем клипа. У дорожки нет привязки.
@@ -2148,7 +2148,7 @@ members:
 # public override Playable CreateClipPlayable(PlayableGraph g, TimelineClip clip, GameObject owner)
 CreateClipPlayable: Создаёт узел клипа, управляющий объектом `clip.targetObject`.
 
-@@ PrismEngine.Timeline.DirectorWrapMode
+@@ ZEngine.Timeline.DirectorWrapMode
 # enum DirectorWrapMode
 summary: Поведение `PlayableDirector` при достижении конца Timeline.
 members:
@@ -2159,13 +2159,13 @@ Loop: Повторяется с начала.
 # None = 2
 None: Останавливается: вызывается `stopped`, время сбрасывается в 0, а состояние объектов восстанавливается по правилам дорожек.
 
-@@ PrismEngine.Timeline.ITimelineClipAsset
+@@ ZEngine.Timeline.ITimelineClipAsset
 # interface ITimelineClipAsset
 summary: Маркерный интерфейс для типов-ресурсов клипов Timeline.
 remarks: Интерфейс не содержит членов и текущей реализацией Timeline не используется; он оставлен для совместимости с API.
 members:
 
-@@ PrismEngine.Timeline.Marker
+@@ ZEngine.Timeline.Marker
 # sealed class Marker
 summary: Маркер на дорожке: момент времени, в который проигрыватель отправляет сообщение привязанному объекту.
 remarks: Маркеры срабатывают при воспроизведении вперёд, когда время проходит `time`, и только на дорожках, привязанных к объекту `GameObject` (например `SignalTrack`). Сообщение отправляется как `GameObject.SendMessage(method, parameter)`; если `parameter` пуст, передаётся `null`.
@@ -2181,7 +2181,7 @@ method: Имя метода, который вызывается у привяз
 # public string parameter
 parameter: Строковый параметр метода; пусто — метод вызывается без параметра.
 
-@@ PrismEngine.Timeline.PlayableAsset
+@@ ZEngine.Timeline.PlayableAsset
 # abstract class PlayableAsset
 summary: Базовый класс содержимого клипа Timeline: создаёт узел графа, который работает, пока клип активен.
 remarks: Наследуйте класс, чтобы сделать собственный тип клипа: открытые поля примитивных типов, `Vector3`, `Color` и перечислений заполняются из данных клипа. Привяжите тип к своей дорожке атрибутом `[TrackClipType]`.
@@ -2193,14 +2193,14 @@ duration: Длительность клипа по умолчанию, с (по 
 # public abstract Playable CreatePlayable(PlayableGraph graph, GameObject owner)
 CreatePlayable: Создаёт узел графа для клипа; `owner` — объект с `PlayableDirector`. Обычно возвращает `ScriptPlayable<T>`.
 
-@@ PrismEngine.Timeline.PlayableDirector
+@@ ZEngine.Timeline.PlayableDirector
 # sealed class PlayableDirector : Behaviour
 summary: Компонент, воспроизводящий ресурс Timeline (`.timeline`): управляет временем, режимом завершения, привязками дорожек и событиями.
 remarks: Подсистема Timeline: ресурс `.timeline` (`TimelineAsset`) состоит из дорожек (`TrackAsset`) с клипами (`TimelineClip`) и маркерами (`Marker`); `PlayableDirector` строит по нему граф `PlayableGraph`, продвигает время по `timeUpdateMode` и применяет результат к объектам, привязанным к дорожкам. Встроенные дорожки: `AnimationTrack`, `AudioTrack`, `ActivationTrack`, `ControlTrack`, `SignalTrack`; свои дорожки и клипы создаются наследованием от `TrackAsset` и `PlayableAsset`. Привязки (какой объект управляется какой дорожкой) хранятся в компоненте и меняются через `SetGenericBinding`. Событие `stopped` при естественном завершении (`extrapolationMode = None`) вызывается только для директора, который запускался методом `Play()`; при автозапуске `playOnAwake` без вызова `Play()` подписчики этого события при завершении не уведомляются.
 example: Запуск катсцены и ожидание завершения
 ```csharp
-using PrismEngine;
-using PrismEngine.Timeline;
+using ZEngine;
+using ZEngine.Timeline;
 
 public class Cutscene : MonoBehaviour
 {
@@ -2225,8 +2225,8 @@ public class Cutscene : MonoBehaviour
 example: Привязка объекта к дорожке из кода
 ```csharp
 using System.Linq;
-using PrismEngine;
-using PrismEngine.Timeline;
+using ZEngine;
+using ZEngine.Timeline;
 
 public class BindActor : MonoBehaviour
 {
@@ -2291,7 +2291,7 @@ SetGenericBinding: Привязывает объект (`GameObject` или ко
 # public Object? GetGenericBinding(TrackAsset track)
 GetGenericBinding: Возвращает `GameObject`, привязанный к дорожке, или `null`.
 
-@@ PrismEngine.Timeline.PostPlaybackState
+@@ ZEngine.Timeline.PostPlaybackState
 # enum PostPlaybackState
 summary: Состояние объекта `ActivationTrack` после остановки Timeline.
 members:
@@ -2304,7 +2304,7 @@ Revert: Объекту возвращается состояние, которо
 # LeaveAsIs = 3
 LeaveAsIs: Состояние не меняется: объект остаётся в том виде, в каком его оставила дорожка.
 
-@@ PrismEngine.Timeline.SignalTrack
+@@ ZEngine.Timeline.SignalTrack
 # sealed class SignalTrack : TrackAsset
 summary: Дорожка Timeline для маркеров: при прохождении маркера отправляет сообщение привязанному `GameObject`.
 remarks: Клипов у дорожки нет; используйте `markers`. Привязка — `GameObject`: у него вызывается метод `Marker.method` (или `Marker.name`), у скриптов объекта, как при `SendMessage`.
@@ -2312,14 +2312,14 @@ members:
 # public SignalTrack()
 .ctor: Создаёт дорожку (обычно создаётся при загрузке `TimelineAsset`).
 
-@@ PrismEngine.Timeline.TimelineAsset
+@@ ZEngine.Timeline.TimelineAsset
 # sealed class TimelineAsset
 summary: Загруженный ресурс Timeline: список дорожек, частота кадров и длительность.
 remarks: Создаётся загрузкой файла `.timeline` (`Load`) или используется через `PlayableDirector.timeline`. Редактируется в окне Window → Timeline; из скриптов в основном читается.
 example: Чтение ресурса Timeline
 ```csharp
-using PrismEngine;
-using PrismEngine.Timeline;
+using ZEngine;
+using ZEngine.Timeline;
 
 public class TimelineInfo : MonoBehaviour
 {
@@ -2352,7 +2352,7 @@ GetOutputTracks: Возвращает дорожки ресурса (тот же
 # public static TimelineAsset? Load(string pathOrGuid)
 Load: Загружает ресурс `.timeline` по пути проекта или GUID. Возвращает `null`, если файл не найден или не разобран (ошибка пишется в Console).
 
-@@ PrismEngine.Timeline.TimelineClip
+@@ ZEngine.Timeline.TimelineClip
 # sealed class TimelineClip
 summary: Клип на дорожке: интервал времени, смещение и скорость внутреннего времени, плавное появление и исчезновение, ссылка на содержимое.
 members:
@@ -2387,15 +2387,15 @@ WeightAt: Возвращает вес клипа в момент `t` шкалы 
 # public double ToLocalTime(double t)
 ToLocalTime: Преобразует время шкалы `t` во внутреннее время содержимого: `clipIn + (t − start) × timeScale`.
 
-@@ PrismEngine.Timeline.TrackAsset
+@@ ZEngine.Timeline.TrackAsset
 # abstract class TrackAsset
 summary: Базовый класс дорожки Timeline: имя, клипы, маркеры и фабрики узлов графа для клипов и микшера дорожки.
 remarks: Чтобы сделать свою дорожку, наследуйтесь от `TrackAsset`, укажите тип клипа атрибутом `[TrackClipType]`, привязку — `[TrackBindingType]`, цвет — `[TrackColor]`. Тип дорожки в редакторе выбирается по имени класса; поддерживается один атрибут `[TrackClipType]` на дорожку.
 example: Своя дорожка с клипом, меняющим цвет света
 ```csharp
-using PrismEngine;
-using PrismEngine.Playables;
-using PrismEngine.Timeline;
+using ZEngine;
+using ZEngine.Playables;
+using ZEngine.Timeline;
 
 // Клип: параметры задаются в окне Timeline.
 public class LightColorClip : PlayableAsset
@@ -2458,7 +2458,7 @@ CreateTrackMixer: Создаёт микшер дорожки с `inputCount` в�
 # public virtual Playable CreateClipPlayable(PlayableGraph graph, TimelineClip clip, GameObject owner)
 CreateClipPlayable: Создаёт узел для клипа `clip`; по умолчанию вызывает `clip.asset.CreatePlayable(...)` или возвращает пустой узел, если у клипа нет `asset`.
 
-@@ PrismEngine.Timeline.TrackBindingTypeAttribute
+@@ ZEngine.Timeline.TrackBindingTypeAttribute
 # sealed class TrackBindingTypeAttribute : Attribute
 summary: Задаёт тип объекта, который можно привязать к пользовательской дорожке (`GameObject` или компонент, например `Light`).
 members:
@@ -2467,7 +2467,7 @@ members:
 # public readonly Type type
 type: Тип привязки.
 
-@@ PrismEngine.Timeline.TrackClipTypeAttribute
+@@ ZEngine.Timeline.TrackClipTypeAttribute
 # sealed class TrackClipTypeAttribute : Attribute
 summary: Задаёт тип клипа (наследник `PlayableAsset`), содержимое которого хранят клипы пользовательской дорожки.
 remarks: Открытые поля типа клипа заполняются значениями из ресурса Timeline и показываются в окне Timeline. Несмотря на `AllowMultiple`, поддерживается один атрибут на дорожку.
@@ -2477,7 +2477,7 @@ members:
 # public readonly Type type
 type: Тип содержимого клипа.
 
-@@ PrismEngine.Timeline.TrackColorAttribute
+@@ ZEngine.Timeline.TrackColorAttribute
 # sealed class TrackColorAttribute : Attribute
 summary: Задаёт цвет пользовательской дорожки в окне Timeline.
 members:
@@ -2486,14 +2486,14 @@ members:
 # public readonly Color color
 color: Цвет дорожки.
 
-@@ PrismEngine.UI.Button
+@@ ZEngine.UI.Button
 # sealed class Button : Behaviour
 summary: Кнопка интерфейса: реагирует на нажатие указателя и вызывает событие `onClick`.
 remarks: Событие вызывается при щелчке по элементу в Play Mode; программное изменение состояния других элементов его не вызывает. Для того чтобы элемент принимал нажатия, у него должен быть графический элемент (`Image` с включённым `raycastTarget` или `Text`) и `RectTransform` под `Canvas`.
 example: Подписка на нажатие кнопки
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class MainMenu : MonoBehaviour
 {
@@ -2524,14 +2524,14 @@ interactable: Принимает ли кнопка нажатия (по умол
 # public event Action onClick
 onClick: Событие: кнопка нажата и отпущена над ней.
 
-@@ PrismEngine.UI.Canvas
+@@ ZEngine.UI.Canvas
 # sealed class Canvas : Behaviour
 summary: Корень иерархии интерфейса: экранный холст, который рисуется поверх 3D-сцены (screen space overlay) и задаёт масштаб элементов.
-remarks: Интерфейс строится из обычных объектов с `RectTransform` под объектом с `Canvas`; меню GameObject → UI создаёт Canvas, Panel, Text, Image, Button, Toggle и Slider. Элементы размещаются в единицах холста, а холст переводит их в пиксели: в режиме `ConstantPixelSize` — множителем `scaleFactor`, в режиме `ScaleWithScreenSize` — по отношению размера экрана к `referenceResolution`. `EventSystem.isPointerOverGameObject` сообщает, что указатель над интерфейсом. Для интерфейса, построенного на UI Toolkit, используйте `UIDocument` (`PrismEngine.UIElements`).
+remarks: Интерфейс строится из обычных объектов с `RectTransform` под объектом с `Canvas`; меню GameObject → UI создаёт Canvas, Panel, Text, Image, Button, Toggle и Slider. Элементы размещаются в единицах холста, а холст переводит их в пиксели: в режиме `ConstantPixelSize` — множителем `scaleFactor`, в режиме `ScaleWithScreenSize` — по отношению размера экрана к `referenceResolution`. `EventSystem.isPointerOverGameObject` сообщает, что указатель над интерфейсом. Для интерфейса, построенного на UI Toolkit, используйте `UIDocument` (`ZEngine.UIElements`).
 example: Масштабирование интерфейса по размеру экрана
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class SetupCanvas : MonoBehaviour
 {
@@ -2559,7 +2559,7 @@ referenceResolution: Опорное разрешение в режиме `ScaleW
 # public float matchWidthOrHeight { get; set; }
 matchWidthOrHeight: Баланс между шириной и высотой в режиме `ScaleWithScreenSize`: 0 — по ширине, 1 — по высоте (по умолчанию 0.5, интерполяция логарифмическая).
 
-@@ PrismEngine.UI.CanvasScaleMode
+@@ ZEngine.UI.CanvasScaleMode
 # enum CanvasScaleMode
 summary: Способ перевода единиц холста в пиксели экрана.
 members:
@@ -2568,13 +2568,13 @@ ConstantPixelSize: Постоянный масштаб `Canvas.scaleFactor`: р�
 # ScaleWithScreenSize = 1
 ScaleWithScreenSize: Масштаб подстраивается под размер экрана относительно `Canvas.referenceResolution` и `Canvas.matchWidthOrHeight`.
 
-@@ PrismEngine.UI.EventSystem
+@@ ZEngine.UI.EventSystem
 # static class EventSystem
 summary: Доступ к состоянию ввода интерфейса: позволяет игре отличить щелчок по UI от щелчка по сцене.
 example: Не стрелять, если щелчок попал в интерфейс
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class Shooter : MonoBehaviour
 {
@@ -2590,7 +2590,7 @@ members:
 # public static bool isPointerOverGameObject { get; }
 isPointerOverGameObject: `true`, пока указатель находится над элементом интерфейса, принимающим нажатия (или кнопка нажата на таком элементе); значение актуально для текущего кадра.
 
-@@ PrismEngine.UI.Image
+@@ ZEngine.UI.Image
 # sealed class Image : Behaviour
 summary: Картинка интерфейса: текстура или цветная заливка, с возможностью частичного заполнения по горизонтали.
 members:
@@ -2605,14 +2605,14 @@ raycastTarget: Если `true` (по умолчанию), элемент при�
 # public float fillAmount { get; set; }
 fillAmount: Доля заполнения по горизонтали от 0 до 1 (по умолчанию 1): удобно для полосы здоровья.
 
-@@ PrismEngine.UI.RectTransform
+@@ ZEngine.UI.RectTransform
 # sealed class RectTransform : Component
 summary: Положение и размер элемента интерфейса относительно прямоугольника родителя: якоря, опорная точка, смещение, размер, поворот и масштаб.
 remarks: В отличие от Unity, `RectTransform` — отдельный компонент, а не наследник `Transform`; компонент `Transform` лишь задаёт иерархию, и перемещение `transform.position` не двигает элемент интерфейса. Положение вычисляется так: якоря `anchorMin` и `anchorMax` (0..1) задают прямоугольник в родителе, `sizeDelta` прибавляется к его размеру, `pivot` — точка опоры внутри элемента, а `anchoredPosition` смещает опорную точку от точки якоря. Единицы — единицы холста (`Canvas`).
 example: Растянуть панель по родителю и разместить значок в углу
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class Layout : MonoBehaviour
 {
@@ -2654,14 +2654,14 @@ localScale: Масштаб элемента по осям относительн
 # public float rotation { get; set; }
 rotation: Поворот элемента вокруг опорной точки, градусов против часовой стрелки. По умолчанию 0.
 
-@@ PrismEngine.UI.Slider
+@@ ZEngine.UI.Slider
 # sealed class Slider : Behaviour
 summary: Ползунок интерфейса: значение в диапазоне `minValue`..`maxValue`, которое пользователь меняет перетаскиванием.
 remarks: Событие `onValueChanged` вызывается при изменении значения пользователем; присваивание `value` из скрипта его не вызывает. При `wholeNumbers = true` значение округляется до целого при перетаскивании.
 example: Громкость музыки по ползунку
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class VolumeSlider : MonoBehaviour
 {
@@ -2692,14 +2692,14 @@ interactable: Принимает ли ползунок ввод пользова
 # public event Action<float> onValueChanged
 onValueChanged: Событие: пользователь изменил значение; аргумент — новое значение.
 
-@@ PrismEngine.UI.Text
+@@ ZEngine.UI.Text
 # sealed class Text : Behaviour
 summary: Текстовая метка интерфейса: строка, размер шрифта, цвет, выравнивание и перенос по словам.
 remarks: Текст рисуется встроенным шрифтом (латиница и кириллица) или шрифтом `.ttf` из проекта, который выбирается в Inspector. Размер шрифта задаётся в единицах холста и масштабируется вместе с `Canvas`.
 example: Обновление счёта на экране
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class ScoreLabel : MonoBehaviour
 {
@@ -2739,7 +2739,7 @@ wrap: Переносить ли текст по словам, если он не
 # public bool raycastTarget { get; set; }
 raycastTarget: Если `true`, текст принимает указатель и блокирует клики под собой; по умолчанию `false`.
 
-@@ PrismEngine.UI.TextAnchor
+@@ ZEngine.UI.TextAnchor
 # enum TextAnchor
 summary: Выравнивание текста внутри прямоугольника элемента (3 по вертикали × 3 по горизонтали).
 members:
@@ -2762,14 +2762,14 @@ LowerCenter: Снизу по центру.
 # LowerRight = 8
 LowerRight: Снизу справа.
 
-@@ PrismEngine.UI.Toggle
+@@ ZEngine.UI.Toggle
 # sealed class Toggle : Behaviour
 summary: Переключатель (флажок) интерфейса: хранит состояние «включён/выключен» и меняется по щелчку.
 remarks: Событие `onValueChanged` вызывается при переключении пользователем; присваивание `isOn` из скрипта его не вызывает.
 example: Флажок настройки
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class FullscreenToggle : MonoBehaviour
 {

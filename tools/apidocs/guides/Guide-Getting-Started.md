@@ -11,7 +11,7 @@
 3. Перетащите скрипт на объект в Hierarchy — он станет компонентом.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Mover : MonoBehaviour
 {
@@ -45,7 +45,7 @@ public class Mover : MonoBehaviour
 у него есть `gameObject`, `transform`, `GetComponent<T>()` и т. д.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Spawner : MonoBehaviour
 {
@@ -89,13 +89,13 @@ public class Spawner : MonoBehaviour
 
 * `Time.deltaTime` — длительность кадра в секундах, `Time.fixedDeltaTime` — шаг физики, `Time.timeScale` — масштаб времени.
 * Клавиатура и мышь — `Input.GetKey/GetKeyDown/GetKeyUp`, `Input.mousePosition`, `Input.GetAxis("Horizontal")`;
-  современная система с картами действий — пространство [[PrismEngine.InputSystem]].
+  современная система с картами действий — пространство [[ZEngine.InputSystem]].
   Подробности в руководстве [[Guide-Input|«Ввод»]].
 
 ## Создание и пересборка
 
 * Двойной клик по скрипту в Project, **Open in editor** или двойной клик по ошибке в Console открывает файл
-  **внутри решения** — IntelliSense видит все скрипты и API `PrismEngine`.
+  **внутри решения** — IntelliSense видит все скрипты и API `ZEngine`.
 * **Assets → Open C# Project** открывает решение `<Имя>.sln` / `<Имя>.slnx` целиком (файлы пересоздаются автоматически).
 * Формат решения выбирается в **Project Settings → Script solution**: `Auto`, `.sln` или `.slnx`.
 

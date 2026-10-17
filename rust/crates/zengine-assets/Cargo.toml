@@ -1,0 +1,20 @@
+[package]
+name = "zengine-assets"
+description = "ZEngine assets: the asset database, meshes, textures, materials, prefabs, primitives and picking."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-platform.workspace = true
+zengine-project.workspace = true
+zengine-scene.workspace = true
+serde_json.workspace = true
+image = { workspace = true, features = ["png"] }
+texpresso = "2"
+
+[dev-dependencies]
+tempfile.workspace = true

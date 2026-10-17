@@ -1,0 +1,14 @@
+{
+  "name": "com.zengine.debug-gizmos",
+  "version": "1.0.0",
+  "displayName": "Debug Gizmos",
+  "description": "Scene view helpers: axis and path gizmos for moving objects.",
+  "author": "ZEngine",
+  "license": "MIT",
+  "zengine": "0.5.0",
+  "category": "Tools",
+  "keywords": ["debug", "gizmos"],
+  "dependencies": {
+    "com.zengine.motion": "1.0.0"
+  }
+}

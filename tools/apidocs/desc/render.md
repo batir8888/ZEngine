@@ -1,10 +1,10 @@
-@@ PrismEngine.Camera
+@@ ZEngine.Camera
 # sealed class Camera : Behaviour
 summary: Камера: определяет, откуда и как рисуется игровой вид, и переводит координаты между мировым, экранным и вьюпорт-пространствами.
 remarks: Экранные координаты — пиксели игрового экрана с началом в левом нижнем углу (как `Input.mousePosition`), `z` — расстояние от плоскости камеры вдоль её оси; координаты вьюпорта — 0..1. Матрицы следуют соглашениям OpenGL (камера смотрит в −Z, глубина клипа −1..1). Несколько камер сортируются по `depth`; `current` всегда совпадает с `main`.
 example: Выбор объекта мышью и точка на плоскости земли
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ClickPicker : MonoBehaviour
 {
@@ -26,7 +26,7 @@ public class ClickPicker : MonoBehaviour
 ```
 example: Проверка, что объект виден камере, и экранная позиция
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class OffscreenMarker : MonoBehaviour
 {
@@ -80,12 +80,12 @@ ScreenPointToRay: Возвращает луч, начинающийся на б�
 ViewportPointToRay: Возвращает луч, начинающийся на ближней плоскости и проходящий через точку вьюпорта (`pos.x`, `pos.y` в 0..1).
 GetAllCameras: Копирует включённые камеры (по возрастанию `depth`) в переданный массив и возвращает число записанных; лишние камеры отбрасываются.
 
-@@ PrismEngine.Light
+@@ ZEngine.Light
 # sealed class Light : Behaviour
 summary: Источник света: направленный, точечный или прожектор; управляет цветом, яркостью, дальностью и параметрами теней.
 example: Мерцание света факела
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class TorchFlicker : MonoBehaviour
 {
@@ -120,7 +120,7 @@ shadows: true, если источник отбрасывает тени; по �
 shadowStrength: Сила тени: 0 — тень не видна, 1 — полностью тёмная (по умолчанию 1).
 shadowBias: Масштаб смещения по нормали для теней прожекторов и точечных источников в текселях карты теней; по умолчанию 1 (диапазон в Inspector 0..4).
 
-@@ PrismEngine.LightType
+@@ ZEngine.LightType
 # enum LightType
 summary: Тип источника света.
 members:
@@ -131,13 +131,13 @@ Point: Точечный свет: излучает во все стороны и
 # Spot = 2
 Spot: Прожектор: конус света вдоль оси объекта с углом `spotAngle` и дальностью `range`.
 
-@@ PrismEngine.MeshRenderer
+@@ ZEngine.MeshRenderer
 # sealed class MeshRenderer : Behaviour
 summary: Компонент, рисующий меш с материалом; позволяет тонировать объект, управлять тенями и задавать значения свойств шейдера для одного объекта.
 remarks: Меш и материал задаются строковыми ссылками на ассеты (`"builtin:<Имя>"` или GUID), а не объектами `Mesh`/`Material`: классы `Mesh` и `Material` — это данные для импортёров и в рендерер напрямую не назначаются.
 example: Вспышка при попадании через MaterialPropertyBlock
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class HitFlash : MonoBehaviour
 {
@@ -177,13 +177,13 @@ HasPropertyBlock: true, если у рендерера задан непусто
 EnableKeyword: Включает ключевое слово шейдера только для этого рендерера (дополнительно к ключевым словам материала и глобальным).
 DisableKeyword: Отключает ключевое слово, включённое для этого рендерера через `EnableKeyword`.
 
-@@ PrismEngine.Material
+@@ ZEngine.Material
 # sealed class Material : AssetObject
 summary: Данные материала (шейдер `Standard` или `Unlit`, цвет, текстура, параметры отражения), создаваемые скриптом — например, в `ScriptedImporter`.
 remarks: Это объект-данные ассета: он не связан с рендерерами сцены и не назначается в `MeshRenderer.material` (там строка-ссылка). Для изменения внешнего вида объекта в игре используйте `MeshRenderer.color` и `MaterialPropertyBlock`.
 example: Описание материала с процедурной текстурой
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public static class MaterialFactory
 {
@@ -217,7 +217,7 @@ metallic: Металличность 0..1; по умолчанию 0.
 roughness: Шероховатость 0..1; по умолчанию 0.5.
 doubleSided: true, если рисуются обе стороны полигонов; по умолчанию false.
 
-@@ PrismEngine.MaterialPropertyBlock
+@@ ZEngine.MaterialPropertyBlock
 # sealed class MaterialPropertyBlock
 summary: Набор значений свойств шейдера для одного рендерера: позволяет менять параметры без создания отдельного материала.
 remarks: Применяется через `MeshRenderer.SetPropertyBlock`. Целые значения хранятся как `float`. Геттеры возвращают 0/`default`, если свойства нет или оно другого типа; чтения текстуры нет.
@@ -235,13 +235,13 @@ GetVector: Возвращает `Vector4` по имени свойства; ну
 GetColor: Возвращает `Color` по имени свойства; `default` (прозрачный чёрный), если свойства нет или оно другого типа.
 HasProperty: true, если в блоке задано свойство с таким именем.
 
-@@ PrismEngine.Mesh
+@@ ZEngine.Mesh
 # sealed class Mesh : AssetObject
 summary: Данные меша (вершины, нормали, UV, индексы треугольников), создаваемые скриптом — например, в `ScriptedImporter`.
 remarks: Простой контейнер массивов без отдельного GPU-представления. `SetUVs` принимает только канал 0, номер подмеша в `SetTriangles` игнорируется (один набор треугольников), `RecalculateBounds` ничего не делает. Напрямую в `MeshRenderer.mesh` (строка-ссылка) не назначается.
 example: Данные квадрата с нормалями
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public static class QuadBuilder
 {
@@ -276,13 +276,13 @@ SetTriangles: Задаёт индексы треугольников (масси
 RecalculateNormals: Пересчитывает гладкие нормали по вершинам: нормали граней вокруг вершины, взвешенные по площади.
 RecalculateBounds: Заглушка: ничего не делает.
 
-@@ PrismEngine.Texture2D
+@@ ZEngine.Texture2D
 # sealed class Texture2D : AssetObject
 summary: Двумерная текстура в памяти (массив пикселей RGBA 8 бит), создаваемая скриптом — например, в `ScriptedImporter`.
 remarks: Пиксели хранятся снизу вверх: (0, 0) — левый нижний пиксель. `Apply` — заглушка (изменения применяются сразу к массиву в памяти). Объект не назначается напрямую рендерерам сцены; используется как `Material.mainTexture` в данных импортёра.
 example: Процедурный градиент
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public static class GradientTexture
 {
@@ -320,7 +320,7 @@ GetPixels32: Возвращает копию всех пикселей (стро
 SetPixels: Задаёт пиксели из массива `Color` подряд (с округлением до 8 бит на канал); лишние элементы отбрасываются.
 Apply: Заглушка: ничего не делает (изменения пикселей действуют сразу).
 
-@@ PrismEngine.FilterMode
+@@ ZEngine.FilterMode
 # enum FilterMode
 summary: Режим фильтрации текстуры при выборке.
 members:
@@ -331,7 +331,7 @@ Bilinear: Билинейная фильтрация внутри одного м
 # Trilinear = 2
 Trilinear: Билинейная фильтрация с плавным смешиванием соседних мип-уровней.
 
-@@ PrismEngine.TextureWrapMode
+@@ ZEngine.TextureWrapMode
 # enum TextureWrapMode
 summary: Поведение текстурных координат за пределами 0..1.
 members:
@@ -342,13 +342,13 @@ Clamp: Координаты ограничиваются краем тексту
 # Mirror = 2
 Mirror: Текстура повторяется с зеркальным отражением на каждом повторе.
 
-@@ PrismEngine.Shader
+@@ ZEngine.Shader
 # static class Shader
 summary: Глобальное состояние шейдеров: ключевые слова, выбирающие варианты всех пользовательских шейдеров, и глобальные значения свойств.
 remarks: Значения свойств, заданные в материале или `MaterialPropertyBlock` рендерера, переопределяют глобальные. Целые передаются как `float`.
 example: Глобальные параметры: ветер и ключевое слово
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class WindController : MonoBehaviour
 {
@@ -376,13 +376,13 @@ SetGlobalInt: Задаёт глобальное целое свойство (х�
 SetGlobalVector: Задаёт глобальное свойство `Vector4`.
 SetGlobalColor: Задаёт глобальное свойство `Color`.
 
-@@ PrismEngine.ComputeShader
+@@ ZEngine.ComputeShader
 # sealed class ComputeShader
 summary: Вычислительный шейдер (`.compute`): ядра, объявленные через `#pragma kernel`, запускаются на GPU методом `Dispatch`.
 remarks: Требует графическое устройство: в пакетном режиме (batch mode) `supported` равно false, а `ComputeBuffer` создать нельзя. `Find` только создаёт обёртку и не проверяет существование ассета — ошибка проявится в `FindKernel`.
 example: Запуск ядра и чтение результата
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ComputeDemo : MonoBehaviour
 {
@@ -426,7 +426,7 @@ SetMatrix: Задаёт матричную переменную `float4x4` из 
 SetBuffer: Привязывает `ComputeBuffer` к буферу шейдера с указанным именем для данного ядра.
 Dispatch: Запускает ядро на заданном числе групп потоков по X, Y, Z; при ошибке пишет сообщение в лог (исключения нет).
 
-@@ PrismEngine.ComputeBuffer
+@@ ZEngine.ComputeBuffer
 # sealed class ComputeBuffer
 summary: Структурированный буфер в памяти GPU для обмена данными с вычислительными шейдерами.
 remarks: Размер буфера — `count * stride` байт. Финализатор память не освобождает: вызывайте `Release()`/`Dispose()` (или `using`).
@@ -440,13 +440,13 @@ GetData: Копирует данные буфера в массив (целик�
 Release: Освобождает память GPU; повторный вызов безопасен, после него `IsValid()` возвращает false.
 Dispose: То же, что `Release()`; позволяет использовать буфер в `using`.
 
-@@ PrismEngine.ParticleSystem
+@@ ZEngine.ParticleSystem
 # sealed class ParticleSystem : Behaviour
 summary: Система частиц: излучает частицы с заданными временем жизни, скоростью, размером и цветом.
 remarks: Параметры в паре `...Min`/`...Max` выбираются случайно в этом диапазоне для каждой частицы. Остальные настройки (форма излучателя, текстура, режим смешивания, `maxParticles`, burst) доступны в Inspector. `Emit` создаёт частицы и у остановленной системы.
 example: Взрыв частиц по требованию
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Explosion : MonoBehaviour
 {
@@ -494,13 +494,13 @@ Stop: Прекращает излучение; уже существующие �
 Clear: Мгновенно удаляет все живые частицы, не останавливая излучение.
 Emit: Немедленно создаёт `count` частиц (в пределах `maxParticles`), независимо от состояния `isPlaying`.
 
-@@ PrismEngine.Animator
+@@ ZEngine.Animator
 # sealed class Animator : Behaviour
 summary: Проигрывает анимации объекта: ведёт конечный автомат контроллера (состояния, переходы, слои) и параметры, управляющие переходами.
 remarks: События клипов вызывают методы скриптов объекта по имени; параметр метода — `AnimationEvent`, `string`, `float` или `int` (либо без параметра). `SetBool` и `SetInteger` записывают значение как `float` (`GetBool`/`GetInteger` читают то же значение), поэтому параметры разных типов с одним именем в скрипте не различаются.
 example: Параметры контроллера и триггер
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class HeroAnimation : MonoBehaviour
 {
@@ -521,7 +521,7 @@ public class HeroAnimation : MonoBehaviour
 ```
 example: Слой анимации с весом
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class WaveLayer : MonoBehaviour
 {
@@ -567,12 +567,12 @@ GetInteger: Возвращает целочисленный параметр; 0,
 SetTrigger: Взводит триггер; он сбрасывается, когда его использует переход.
 ResetTrigger: Сбрасывает триггер, не дожидаясь перехода.
 
-@@ PrismEngine.AnimationClip
+@@ ZEngine.AnimationClip
 # sealed class AnimationClip
 summary: Описание анимационного клипа (`.anim`): ссылка на ассет, длительность и признак зацикливания; позволяет узнать эти данные из скрипта.
 example: Узнать длительность клипа
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ClipInfo : MonoBehaviour
 {
@@ -594,12 +594,12 @@ length: Длительность клипа в секундах.
 isLooping: true, если клип зациклен.
 Find: Возвращает клип по пути проекта или GUID; `null`, если ассет не найден.
 
-@@ PrismEngine.AnimationEvent
+@@ ZEngine.AnimationEvent
 # sealed class AnimationEvent
 summary: Данные события анимационного клипа; передаётся в метод скрипта объекта, который клип вызывает по имени `functionName`.
 example: Обработчик события клипа
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class FootstepEvents : MonoBehaviour
 {
@@ -621,13 +621,13 @@ stringParameter: Строковый параметр события.
 floatParameter: Числовой параметр события (`float`).
 intParameter: Целочисленный параметр события.
 
-@@ PrismEngine.AudioSource
+@@ ZEngine.AudioSource
 # sealed class AudioSource : Behaviour
 summary: Источник звука: проигрывает аудиоклип в 2D или 3D, с настройкой громкости, высоты тона, затухания по расстоянию и группы микшера.
 remarks: Клип и группа задаются строками (GUID ассета клипа и имя группы микшера), а не объектами. Когда активных источников больше лимита голосов (Project Settings → Audio), наименее важные по `priority` звучат беззвучно.
 example: Воспроизведение клипа с пространственным звуком
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Beacon : MonoBehaviour
 {
@@ -676,19 +676,19 @@ isPlaying: true, пока источник проигрывает клип.
 Play: Начинает проигрывание назначенного клипа.
 Stop: Останавливает проигрывание.
 
-@@ PrismEngine.AudioListener
+@@ ZEngine.AudioListener
 # sealed class AudioListener : Behaviour
 summary: Слушатель звука — «уши» сцены; определяет положение, с которого воспринимается 3D-звук. Статическое свойство `volume` задаёт общую громкость игры.
 members:
 .ctor: Создаёт компонент `AudioListener`; обычно висит на главной камере.
 volume: Общая (мастер) громкость всей игры, 0..1; по умолчанию 1.
 
-@@ PrismEngine.AudioMixer
+@@ ZEngine.AudioMixer
 # static class AudioMixer
 summary: Доступ к микшеру проекта (Project Settings → Audio) из скриптов: громкости групп, снапшоты и параметры эффектов.
 example: Снапшот паузы и управление громкостью группы
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class AudioControl : MonoBehaviour
 {
@@ -721,7 +721,7 @@ TransitionToSnapshot: Плавно переводит все значения м
 SetFloat: Задаёт экспортированный параметр микшера по имени либо значение по ключу (`"Группа.volume"` в дБ, `"Группа.<индекс эффекта>.<параметр>"`); возвращает false, если параметра нет.
 GetFloat: Читает экспортированный параметр микшера или значение по ключу; возвращает false (а `value` — NaN), если параметра нет.
 
-@@ PrismEngine.AudioReverbZone
+@@ ZEngine.AudioReverbZone
 # sealed class AudioReverbZone : Behaviour
 summary: Зона реверберации: применяет реверберацию ко всему звуку, пока слушатель находится внутри зоны; к границе эффект затухает.
 members:
@@ -732,7 +732,7 @@ roomSize: Размер помещения 0..1: чем больше, тем до
 damping: Демпфирование высоких частот 0..1; по умолчанию 0.5.
 wet: Доля обработанного (реверберированного) сигнала в смеси; по умолчанию 0.4.
 
-@@ PrismEngine.AudioRolloffMode
+@@ ZEngine.AudioRolloffMode
 # enum AudioRolloffMode
 summary: Режим затухания громкости `AudioSource` с расстоянием между `minDistance` и `maxDistance`.
 members:
@@ -743,13 +743,13 @@ Linear: Линейное затухание от `minDistance` до `maxDistance
 # Custom = 2
 Custom: Пользовательская кривая затухания.
 
-@@ PrismEngine.Gizmos
+@@ ZEngine.Gizmos
 # static class Gizmos
 summary: Рисование отладочных линий и фигур в окне Scene из `OnDrawGizmos`, `OnDrawGizmosSelected` и методов `[DrawGizmo]`.
 remarks: Рисует только в редакторе и только во время этих обратных вызовов; в остальное время и в плеере вызовы игнорируются. Все фигуры строятся из линий: «сплошные» `DrawCube`/`DrawSphere` — плотный каркас, а не заливка. Перед каждым обратным вызовом `color` и `matrix` сбрасываются.
 example: Гизмо радиуса и зоны обзора
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Sentry : MonoBehaviour
 {
@@ -788,7 +788,7 @@ DrawWireDisc: Рисует окружность радиуса `radius` с це�
 DrawFrustum: Рисует усечённую пирамиду камеры из точки `center` вдоль +Z (в пространстве `matrix`): `fov` в градусах, `minRange`/`maxRange` — расстояния плоскостей, `aspect` — ширина к высоте.
 DrawIcon: Рисует небольшой крест-маркер в точке `center` (имя иконки и `allowScaling` игнорируются).
 
-@@ PrismEngine.GUI
+@@ ZEngine.GUI
 # static class GUI
 summary: Общее состояние IMGUI: признак изменения значения и признак доступности виджетов `GUILayout`/`EditorGUILayout`.
 remarks: IMGUI работает только в редакторе (`OnGUI` окон, инспекторов, оверлеев); в плеере вызовы виджетов ничего не рисуют и возвращают переданное значение.
@@ -796,13 +796,13 @@ members:
 changed: true, если какой-либо виджет изменил значение в текущем проходе (см. `EditorGUI.BeginChangeCheck`/`EndChangeCheck`).
 enabled: Если false, последующие виджеты рисуются неактивными; по умолчанию true.
 
-@@ PrismEngine.GUILayout
+@@ ZEngine.GUILayout
 # static class GUILayout
 summary: Виджеты IMGUI с автоматической раскладкой: метки, кнопки, поля ввода, слайдеры, прокрутка и группы; используется в `OnGUI` окон и инспекторов редактора.
 remarks: Работает только в редакторе (в плеере вызовы ничего не рисуют и возвращают переданное значение). Из опций раскладки учитываются ширина (`Width`, `MinWidth`, `MaxWidth`), `ExpandWidth` и высота прокрутки (`Height`); `FlexibleSpace`, `ExpandHeight` ничего не делают.
 example: Простая панель в окне редактора
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class PanelDrawer
 {
@@ -862,13 +862,13 @@ MaxHeight: Опция раскладки: высота в пикселях (уч
 ExpandWidth: Опция раскладки: растягивать элемент на всю доступную ширину.
 ExpandHeight: Опция раскладки: заглушка, не имеет эффекта.
 
-@@ PrismEngine.GUILayoutOption
+@@ ZEngine.GUILayoutOption
 # sealed class GUILayoutOption
 summary: Опция раскладки виджета `GUILayout` (ширина, высота, растягивание); создаётся статическими методами `GUILayout.Width`, `GUILayout.Height` и т. п.
 members:
 .ctor: Создаёт пустую опцию без ограничений; на практике опции получают через фабрики `GUILayout.Width` и др.
 
-@@ PrismEngine.GUIContent
+@@ ZEngine.GUIContent
 # class GUIContent
 summary: Содержимое виджета IMGUI: текст и всплывающая подсказка.
 members:
@@ -878,13 +878,13 @@ tooltip: Текст всплывающей подсказки.
 none: Пустое содержимое (новый экземпляр без текста и подсказки).
 operator Implicit: Неявно создаёт `GUIContent` из строки, поэтому строку можно передавать везде, где ожидается `GUIContent`.
 
-@@ PrismEngine.Tile
+@@ ZEngine.Tile
 # class Tile : TileBase
 summary: Тайл-ассет (`.tile`) для `Tilemap`: простой, с правилами или анимированный; может быть загружен из проекта или создан во время игры.
 example: Создание тайла во время игры
 ```csharp
-using PrismEngine;
-using PrismEngine.Tilemaps;
+using ZEngine;
+using ZEngine.Tilemaps;
 
 public class TileSpawner : MonoBehaviour
 {
@@ -914,7 +914,7 @@ spriteSheet: Ссылка (GUID) на текстуру-лист спрайтов
 Load: Загружает `.tile`-ассет по пути проекта или GUID; `null`, если ассет не найден.
 Create: Создаёт в рантайме простой тайл, показывающий ячейку `frame` листа спрайтов `spriteSheet` (путь или GUID) с сеткой `columns` x `rows`; по умолчанию 1x1, кадр 0, коллайдер `Sprite`, белый цвет.
 
-@@ PrismEngine.Tile.ColliderType
+@@ ZEngine.Tile.ColliderType
 # NESTED enum Tile.ColliderType
 summary: Какой коллайдер тайл создаёт для `TilemapCollider2D`.
 members:
@@ -922,7 +922,7 @@ None: Без коллайдера.
 Sprite: Коллайдер по форме спрайта тайла.
 Grid: Коллайдер размером с ячейку сетки.
 
-@@ PrismEngine.TileBase
+@@ ZEngine.TileBase
 # abstract class TileBase
 summary: Базовый класс тайлов; хранит ссылку на ассет и имя. Все тайлы, принимаемые `Tilemap`, наследуются от него.
 remarks: Сериализуемые поля `TileBase`/`Tile` в скриптах назначаются в Inspector перетаскиванием `.tile` из Project.
@@ -932,7 +932,7 @@ reference: Ссылка (GUID) на ассет тайла.
 name: Имя тайла (у созданного `Tile.Create` — `"Runtime Tile"`).
 ToString: Возвращает `name`, а если оно пустое — `reference`.
 
-@@ PrismEngine.TileKind
+@@ ZEngine.TileKind
 # enum TileKind
 summary: Вид тайл-ассета.
 members:
@@ -943,20 +943,20 @@ Rule: Тайл с правилами (авто-тайлинг по соседн�
 # Animated = 2
 Animated: Анимированный тайл (смена кадров).
 
-@@ PrismEngine.Grid
+@@ ZEngine.Grid
 # sealed class Grid : GridLayout
 summary: Сетка, задающая размер, зазор и расположение ячеек (прямоугольная, гексагональная, изометрическая) для дочерних `Tilemap`.
 members:
 .ctor: Создаёт компонент `Grid`; обычно создаётся командой GameObject → 2D Object → Tilemap.
 
-@@ PrismEngine.GridLayout
+@@ ZEngine.GridLayout
 # class GridLayout : Behaviour
 summary: Базовый класс сеток: параметры ячейки и преобразования между мировыми координатами и ячейками.
 remarks: Для `Tilemap` параметры ячейки берутся у `Grid` в родителях. Преобразования учитывают трансформ самого объекта (тайлы живут в пространстве слоя). Ячейки двумерные: `z` всегда 0.
 example: Ячейка под курсором мыши
 ```csharp
-using PrismEngine;
-using PrismEngine.Tilemaps;
+using ZEngine;
+using ZEngine.Tilemaps;
 
 public class CellCursor : MonoBehaviour
 {
@@ -987,7 +987,7 @@ GetCellCenterLocal: Возвращает центр ячейки в локаль
 CellToWorld: Возвращает мировую позицию ячейки: для прямоугольной сетки — её левый нижний угол, для остальных раскладок — центр.
 CellToLocal: Возвращает локальную позицию ячейки (угол или центр, как в `CellToWorld`).
 
-@@ PrismEngine.GridLayout.CellLayout
+@@ ZEngine.GridLayout.CellLayout
 # NESTED enum GridLayout.CellLayout
 summary: Расположение ячеек сетки.
 members:
@@ -996,14 +996,14 @@ Hexagon: Гексагональная сетка (ориентация ячее�
 Isometric: Изометрическая сетка (ромбовидные ячейки).
 HexagonFlat: Гексагональная сетка с «плоской» ориентацией ячеек (flat-top).
 
-@@ PrismEngine.Tilemaps.Tilemap
+@@ ZEngine.Tilemaps.Tilemap
 # sealed class Tilemap : GridLayout
 summary: Слой тайлов: хранит тайлы по целочисленным ячейкам и позволяет их читать, ставить, заливать и красить.
 remarks: Ячейки хранятся в пространстве объекта слоя: смещение слоя смещает тайлы. Позиция — `Vector3Int`, но координата `z` игнорируется (плоская карта). `CompressBounds`, `RefreshAllTiles` и `RefreshTile` — заглушки: границы считаются по занятым ячейкам автоматически, обновление не требуется.
 example: Заполнение области и копание
 ```csharp
-using PrismEngine;
-using PrismEngine.Tilemaps;
+using ZEngine;
+using ZEngine.Tilemaps;
 
 public class Digger : MonoBehaviour
 {
@@ -1027,8 +1027,8 @@ public class Digger : MonoBehaviour
 ```
 example: Окраска и поворот ячеек
 ```csharp
-using PrismEngine;
-using PrismEngine.Tilemaps;
+using ZEngine;
+using ZEngine.Tilemaps;
 
 public class TileEffects : MonoBehaviour
 {
@@ -1070,13 +1070,13 @@ SetTileOrientation: Задаёт ориентацию тайла в ячейке
 GetTileOrientation: Возвращает ориентацию тайла в ячейке: число четвертей оборота (0..3), отражение по X и по Y.
 SetTransformMatrix: Задаёт ориентацию тайла матрицей: учитывается только поворот на кратный 90° угол и отражение (масштаб и смещение игнорируются).
 
-@@ PrismEngine.Tilemaps.TilemapCollider2D
+@@ ZEngine.Tilemaps.TilemapCollider2D
 # sealed class TilemapCollider2D : Collider2D
 summary: Коллайдер 2D для `Tilemap`: превращает ячейки слоя в статические коллайдеры (тип определяется `Tile.colliderType`).
 members:
 .ctor: Создаёт компонент `TilemapCollider2D`; добавляется на объект с `Tilemap`.
 
-@@ PrismEngine.Tilemaps.TilemapRenderer
+@@ ZEngine.Tilemaps.TilemapRenderer
 # sealed class TilemapRenderer : Behaviour
 summary: Рендерер слоя `Tilemap`: определяет порядок сортировки при отрисовке.
 members:

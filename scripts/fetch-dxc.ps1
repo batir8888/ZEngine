@@ -5,7 +5,7 @@ param([string]$Version = "v1.9.2609", [string]$Asset = "dxc_2026_09_29.zip")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root "rust\.dxc"
-$tmp = Join-Path ([IO.Path]::GetTempPath()) ("prism-dxc-" + [Guid]::NewGuid())
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-dxc-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $zip = Join-Path $tmp $Asset
 Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$Version/$Asset" -OutFile $zip

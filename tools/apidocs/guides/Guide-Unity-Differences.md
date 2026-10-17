@@ -1,6 +1,6 @@
 # Отличия от Unity
 
-API PrismEngine строится по образцу Unity, поэтому большинство привычных приёмов работает без изменений. Эта
+API ZEngine строится по образцу Unity, поэтому большинство привычных приёмов работает без изменений. Эта
 страница собирает места, где поведение или имена отличаются, и перечень того, чего пока нет.
 
 > Сопоставление с Unity выполнено по именам типов и членов; полный перечень пробелов хранится в репозитории движка
@@ -8,19 +8,19 @@ API PrismEngine строится по образцу Unity, поэтому бо�
 
 ## Имена и окружение
 
-| | Unity | PrismEngine |
+| | Unity | ZEngine |
 |---|---|---|
-| Пространства имён | `UnityEngine`, `UnityEditor` | `PrismEngine`, `PrismEditor` (`using UnityEngine;` не компилируется) |
+| Пространства имён | `UnityEngine`, `UnityEditor` | `ZEngine`, `ZEngineEditor` (`using UnityEngine;` не компилируется) |
 | Язык и рантайм | C# + Mono / IL2CPP | C# 14, .NET 10, **CoreCLR** (JIT); Mono и AOT нет |
 | Платформа | Много платформ | Windows x64, Direct3D 11 |
-| Тестовый атрибут корутин | `[UnityTest]` | `[PrismTest]` |
+| Тестовый атрибут корутин | `[UnityTest]` | `[ZEngineTest]` |
 | `InitializeOnLoad` | основной способ | работает, но устарел — используйте `[OnCodeInitializing]` / `[OnCodeLoaded]` |
-| Тесты | NUnit | собственный фреймворк `PrismEngine.Testing` с NUnit 3-отчётом |
+| Тесты | NUnit | собственный фреймворк `ZEngine.Testing` с NUnit 3-отчётом |
 | Сцены | несколько одновременно | одна открытая сцена |
 
 ## Скриптинг
 
-| Тема | Как в PrismEngine |
+| Тема | Как в ZEngine |
 |---|---|
 | Сообщения MonoBehaviour | Основной набор (`Awake`…`OnDestroy`, столкновения и триггеры 3D/2D); список — в [[Guide-Script-Lifecycle]] |
 | Корутины | Поддерживаются; `WaitForSeconds` **нельзя кэшировать**, `WaitForEndOfFrame` и `WaitForFixedUpdate` сейчас продолжаются в следующем кадре |

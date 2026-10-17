@@ -1,0 +1,381 @@
+//! Native <-> managed (CoreCLR) interop tables. Port of `engine/include/zengine/Interop.h`.
+//!
+//! The layout of these structs is mirrored in `managed/ZEngine/Interop/NativeApi.cs` (member order and types
+//! must stay identical). Only append new members at the end; never reorder.
+//!
+//! Every function pointer is an `Option<unsafe extern "C" fn ...>`, which has the layout of a nullable C function
+//! pointer. On x64 the `CORECLR_DELEGATE_CALLTYPE` / `[Cdecl]` conventions are the C convention.
+
+use std::ffi::{c_char, c_void};
+use std::mem::{offset_of, size_of};
+
+pub const INTEROP_VERSION: u64 = 1;
+
+type Str = *const c_char;
+type Buf = *mut c_char;
+
+/// `NativeApi::phys_query`.
+pub type PhysQueryFn = unsafe extern "C" fn(
+    kind: i32,
+    p0: *const f32,
+    p1: *const f32,
+    rot: *const f32,
+    radius: f32,
+    max_distance: f32,
+    layer_mask: i32,
+    triggers: i32,
+    hit: *mut f32,
+    objects: *mut u32,
+    cap: i32,
+) -> i32;
+
+/// Functions the engine exposes to managed code. The engine fills the table (its port of `ScriptBridge.cpp`) and
+/// hands it to [`crate::ScriptSystem::initialize`]; the managed side copies it during initialization.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeApi {
+    /// `size_of::<NativeApi>()`; managed code refuses tables smaller than its own view.
+    pub size: u64,
+
+    // application
+    pub log: Option<unsafe extern "C" fn(level: i32, message: Str)>,
+    pub quit: Option<unsafe extern "C" fn()>,
+
+    // time
+    pub time_time: Option<unsafe extern "C" fn() -> f32>,
+    pub time_delta_time: Option<unsafe extern "C" fn() -> f32>,
+    pub time_fixed_delta_time: Option<unsafe extern "C" fn() -> f32>,
+    pub time_frame_count: Option<unsafe extern "C" fn() -> i32>,
+    pub time_get_scale: Option<unsafe extern "C" fn() -> f32>,
+    pub time_set_scale: Option<unsafe extern "C" fn(scale: f32)>,
+
+    // input
+    pub input_key_down: Option<unsafe extern "C" fn(key: i32) -> i32>,
+    pub input_key_pressed: Option<unsafe extern "C" fn(key: i32) -> i32>,
+    pub input_key_released: Option<unsafe extern "C" fn(key: i32) -> i32>,
+    pub input_mouse_down: Option<unsafe extern "C" fn(button: i32) -> i32>,
+    pub input_mouse_pressed: Option<unsafe extern "C" fn(button: i32) -> i32>,
+    pub input_mouse_released: Option<unsafe extern "C" fn(button: i32) -> i32>,
+    pub input_mouse_position: Option<unsafe extern "C" fn(xy: *mut f32)>,
+    pub input_mouse_delta: Option<unsafe extern "C" fn(xy: *mut f32)>,
+    pub input_mouse_wheel: Option<unsafe extern "C" fn() -> f32>,
+    pub screen_size: Option<unsafe extern "C" fn(wh: *mut i32)>,
+
+    // game objects
+    pub go_create: Option<unsafe extern "C" fn(name: Str, parent: u32) -> u32>,
+    pub go_create_primitive: Option<unsafe extern "C" fn(kind: i32) -> u32>,
+    pub go_destroy: Option<unsafe extern "C" fn(id: u32)>,
+    pub go_exists: Option<unsafe extern "C" fn(id: u32) -> i32>,
+    pub go_get_name: Option<unsafe extern "C" fn(id: u32, buf: Buf, cap: i32) -> i32>,
+    pub go_set_name: Option<unsafe extern "C" fn(id: u32, name: Str)>,
+    pub go_get_tag: Option<unsafe extern "C" fn(id: u32, buf: Buf, cap: i32) -> i32>,
+    pub go_set_tag: Option<unsafe extern "C" fn(id: u32, tag: Str)>,
+    pub go_get_layer: Option<unsafe extern "C" fn(id: u32) -> i32>,
+    pub go_set_layer: Option<unsafe extern "C" fn(id: u32, layer: i32)>,
+    pub go_get_active_self: Option<unsafe extern "C" fn(id: u32) -> i32>,
+    pub go_get_active_in_hierarchy: Option<unsafe extern "C" fn(id: u32) -> i32>,
+    pub go_set_active: Option<unsafe extern "C" fn(id: u32, active: i32)>,
+    pub go_find: Option<unsafe extern "C" fn(name: Str) -> u32>,
+    pub go_find_with_tag: Option<unsafe extern "C" fn(tag: Str) -> u32>,
+    pub go_instantiate: Option<unsafe extern "C" fn(id: u32, parent: u32) -> u32>,
+    pub go_component_count: Option<unsafe extern "C" fn(id: u32) -> i32>,
+    pub go_component_at: Option<unsafe extern "C" fn(id: u32, index: i32) -> u32>,
+    pub go_add_component: Option<unsafe extern "C" fn(id: u32, type_name: Str) -> u32>,
+    pub go_add_script: Option<unsafe extern "C" fn(id: u32, script_type: Str) -> u32>,
+
+    // components
+    pub comp_get_type: Option<unsafe extern "C" fn(comp: u32, buf: Buf, cap: i32) -> i32>,
+    pub comp_get_script_type: Option<unsafe extern "C" fn(comp: u32, buf: Buf, cap: i32) -> i32>,
+    pub comp_get_game_object: Option<unsafe extern "C" fn(comp: u32) -> u32>,
+    pub comp_destroy: Option<unsafe extern "C" fn(comp: u32)>,
+    pub comp_get_enabled: Option<unsafe extern "C" fn(comp: u32) -> i32>,
+    pub comp_set_enabled: Option<unsafe extern "C" fn(comp: u32, enabled: i32)>,
+    pub prop_get_float: Option<unsafe extern "C" fn(comp: u32, name: Str, value: *mut f32) -> i32>,
+    pub prop_set_float: Option<unsafe extern "C" fn(comp: u32, name: Str, value: f32) -> i32>,
+    pub prop_get_int: Option<unsafe extern "C" fn(comp: u32, name: Str, value: *mut i32) -> i32>,
+    pub prop_set_int: Option<unsafe extern "C" fn(comp: u32, name: Str, value: i32) -> i32>,
+    pub prop_get_bool: Option<unsafe extern "C" fn(comp: u32, name: Str, value: *mut i32) -> i32>,
+    pub prop_set_bool: Option<unsafe extern "C" fn(comp: u32, name: Str, value: i32) -> i32>,
+    pub prop_get_vec3: Option<unsafe extern "C" fn(comp: u32, name: Str, xyz: *mut f32) -> i32>,
+    pub prop_set_vec3: Option<unsafe extern "C" fn(comp: u32, name: Str, xyz: *const f32) -> i32>,
+    pub prop_get_color: Option<unsafe extern "C" fn(comp: u32, name: Str, rgba: *mut f32) -> i32>,
+    pub prop_set_color: Option<unsafe extern "C" fn(comp: u32, name: Str, rgba: *const f32) -> i32>,
+    pub prop_get_string: Option<unsafe extern "C" fn(comp: u32, name: Str, buf: Buf, cap: i32) -> i32>,
+    pub prop_set_string: Option<unsafe extern "C" fn(comp: u32, name: Str, value: Str) -> i32>,
+
+    // transform (addressed by owning game object)
+    pub tf_get_position: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
+    pub tf_set_position: Option<unsafe extern "C" fn(go: u32, xyz: *const f32)>,
+    pub tf_get_local_position: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
+    pub tf_set_local_position: Option<unsafe extern "C" fn(go: u32, xyz: *const f32)>,
+    pub tf_get_rotation: Option<unsafe extern "C" fn(go: u32, xyzw: *mut f32)>,
+    pub tf_set_rotation: Option<unsafe extern "C" fn(go: u32, xyzw: *const f32)>,
+    pub tf_get_local_rotation: Option<unsafe extern "C" fn(go: u32, xyzw: *mut f32)>,
+    pub tf_set_local_rotation: Option<unsafe extern "C" fn(go: u32, xyzw: *const f32)>,
+    pub tf_get_local_scale: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
+    pub tf_set_local_scale: Option<unsafe extern "C" fn(go: u32, xyz: *const f32)>,
+    pub tf_get_lossy_scale: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
+    pub tf_get_parent: Option<unsafe extern "C" fn(go: u32) -> u32>,
+    pub tf_set_parent: Option<unsafe extern "C" fn(go: u32, parent: u32, keep_world: i32)>,
+    pub tf_child_count: Option<unsafe extern "C" fn(go: u32) -> i32>,
+    pub tf_get_child: Option<unsafe extern "C" fn(go: u32, index: i32) -> u32>,
+    pub tf_sibling_index: Option<unsafe extern "C" fn(go: u32) -> i32>,
+
+    // scene
+    pub scene_load: Option<unsafe extern "C" fn(project_relative_path: Str)>,
+    pub scene_object_count: Option<unsafe extern "C" fn() -> i32>,
+    pub scene_object_at: Option<unsafe extern "C" fn(index: i32) -> u32>,
+
+    // physics
+    pub rb_get_velocity: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32) -> i32>,
+    pub rb_set_velocity: Option<unsafe extern "C" fn(go: u32, xyz: *const f32) -> i32>,
+    pub rb_get_angular_velocity: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32) -> i32>,
+    pub rb_set_angular_velocity: Option<unsafe extern "C" fn(go: u32, xyz: *const f32) -> i32>,
+    pub rb_add_force: Option<unsafe extern "C" fn(go: u32, xyz: *const f32, mode: i32) -> i32>,
+    pub rb_add_torque: Option<unsafe extern "C" fn(go: u32, xyz: *const f32, mode: i32) -> i32>,
+    /// out: distance, point(3), normal(3). Returns 1 on hit and writes the object id.
+    pub phys_raycast: Option<
+        unsafe extern "C" fn(
+            origin: *const f32,
+            dir: *const f32,
+            max_distance: f32,
+            out: *mut f32,
+            go_id: *mut u32,
+        ) -> i32,
+    >,
+    pub phys_get_gravity: Option<unsafe extern "C" fn(xyz: *mut f32)>,
+    pub phys_set_gravity: Option<unsafe extern "C" fn(xyz: *const f32)>,
+
+    // audio (addressed by AudioSource component id)
+    pub audio_play: Option<unsafe extern "C" fn(comp: u32) -> i32>,
+    pub audio_stop: Option<unsafe extern "C" fn(comp: u32)>,
+    pub audio_is_playing: Option<unsafe extern "C" fn(comp: u32) -> i32>,
+
+    /// Generic component methods (Animator.Play, SetFloat, ...). Returns 1 when handled.
+    pub comp_call: Option<unsafe extern "C" fn(comp: u32, method: Str, sarg: Str, farg: f32, result: *mut f32) -> i32>,
+    pub comp_query_string: Option<unsafe extern "C" fn(comp: u32, method: Str, buf: Buf, cap: i32) -> i32>,
+
+    /// UI: 1 when the pointer is over an interactive UI element.
+    pub ui_pointer_over: Option<unsafe extern "C" fn() -> i32>,
+
+    /// Physics queries. kind: 0 raycast, 1 sphere cast, 2 overlap sphere, 3 overlap box.
+    /// p0/p1: ray origin+direction or box centre+half extents; rot: optional quaternion for boxes.
+    /// hit receives distance, point(3), normal(3). Casts return 1 and fill objects\[0\]; overlaps return the count.
+    pub phys_query: Option<PhysQueryFn>,
+
+    // character controller (addressed by game object)
+    /// Returns collision flags, -1 if the object has no controller.
+    pub cc_move: Option<unsafe extern "C" fn(go: u32, motion: *const f32) -> i32>,
+    pub cc_is_grounded: Option<unsafe extern "C" fn(go: u32) -> i32>,
+    pub cc_get_velocity: Option<unsafe extern "C" fn(go: u32, xyz: *mut f32)>,
+
+    /// Generic engine services addressed by name ("prefs.getFloat", "cursor.set", "app.query", ...).
+    /// Returns 1 when the service exists. `result` receives a number, `sbuf` a string (up to `scap` bytes).
+    pub engine_call: Option<
+        unsafe extern "C" fn(service: Str, a1: Str, a2: Str, f: f32, result: *mut f32, sbuf: Buf, scap: i32) -> i32,
+    >,
+    pub debug_draw_line: Option<unsafe extern "C" fn(a: *const f32, b: *const f32, rgba: *const f32, duration: f32)>,
+    /// Gamepad: axis 0..5, button 0..15. Returns 0 when no controller is connected.
+    pub gamepad_axis: Option<unsafe extern "C" fn(axis: i32) -> f32>,
+    pub gamepad_button: Option<unsafe extern "C" fn(button: i32) -> i32>,
+    pub gamepad_connected: Option<unsafe extern "C" fn() -> i32>,
+    /// Editor GUI (EditorWindow.OnGUI, custom inspectors): one immediate-mode widget per call, drawn by the editor.
+    /// `in`/`out` carry `count` floats; text results go to `sbuf`. Returns the widget result (clicked/changed/open),
+    /// -1 outside the editor.
+    pub editor_gui: Option<
+        unsafe extern "C" fn(
+            op: i32,
+            label: Str,
+            text: Str,
+            input: *const f32,
+            count: i32,
+            out: *mut f32,
+            sbuf: Buf,
+            scap: i32,
+        ) -> i32,
+    >,
+    /// Gizmo lines of the current editor frame: `count` x (a.xyz, b.xyz, rgba).
+    pub gizmo_lines: Option<unsafe extern "C" fn(data: *const f32, count: i32)>,
+    /// HTTP (ZEngine.Networking). `spec`: {"method","url","headers":\[[k,v\]],"timeout","redirects"}.
+    pub http_begin: Option<unsafe extern "C" fn(spec: Str, body: *const u8, body_len: i32) -> i32>,
+    /// 0 running, 1 done, -1 unknown; progress = [download 0..1 or -1, upload 0..1, downloaded bytes].
+    pub http_poll: Option<unsafe extern "C" fn(id: i32, progress: *mut f32) -> i32>,
+    /// Done requests: `info` gets {"status","kind","error","headers":\[[k,v\]]}; the body goes to `data` when it fits.
+    /// Returns the body length (-1 while running or unknown).
+    pub http_result:
+        Option<unsafe extern "C" fn(id: i32, info: Buf, info_cap: i32, data: *mut u8, data_cap: i32) -> i32>,
+    pub http_release: Option<unsafe extern "C" fn(id: i32)>,
+    /// PNG/JPEG/TGA/BMP/... -> RGBA8 (top row first). Returns w*h*4 (`out` filled when it fits) or -1.
+    pub decode_image:
+        Option<unsafe extern "C" fn(data: *const u8, len: i32, wh: *mut i32, out: *mut u8, cap: i32) -> i32>,
+    /// Compute shaders. op: 0 find kernel (s1 shader ref or path, s2 kernel), 1 set floats (s2 name), 2 set ints,
+    /// 3 set buffer (ints: kernel, buffer; s2 name), 4 dispatch (ints: kernel, x, y, z), 5 create buffer (ints: count,
+    /// stride), 6 set data (ints: buffer, offset), 7 get data, 8 release buffer, 9 supported, 10 thread group size
+    /// (ints: kernel; out\[3\]). Returns a result value (-1/0 on failure).
+    pub compute_call: Option<
+        unsafe extern "C" fn(
+            op: i32,
+            s1: Str,
+            s2: Str,
+            ints: *const i32,
+            n_ints: i32,
+            floats: *const f32,
+            n_floats: i32,
+            data: *mut c_void,
+            bytes: i32,
+            out: *mut i32,
+        ) -> i32,
+    >,
+}
+
+impl NativeApi {
+    /// A table with `size` set and every function missing; the engine fills in the functions it provides.
+    /// Managed code calls any of them, so a table handed to the runtime must be complete.
+    pub const fn new() -> Self {
+        // SAFETY: every member is a `u64` or an `Option` of a function pointer, for which all-zero bytes are valid
+        // (`None`).
+        let mut api: Self = unsafe { std::mem::zeroed() };
+        api.size = size_of::<Self>() as u64;
+        api
+    }
+}
+
+impl Default for NativeApi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Physics event kinds delivered to scripts (+4 for the 2D variants: OnCollisionEnter2D ... OnTriggerExit2D).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhysicsMessage {
+    CollisionEnter = 0,
+    CollisionExit = 1,
+    TriggerEnter = 2,
+    TriggerExit = 3,
+}
+
+/// Messages sent from native to managed script instances.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScriptMessage {
+    Awake = 0,
+    OnEnable = 1,
+    Start = 2,
+    Update = 3,
+    LateUpdate = 4,
+    FixedUpdate = 5,
+    OnDisable = 6,
+    OnDestroy = 7,
+}
+
+/// Functions managed code exposes to the engine (filled in by ZEngine.dll at startup).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedApi {
+    pub size: u64,
+
+    /// Creates the managed instance for a script component; returns an opaque handle (0 on failure).
+    pub create_script: Option<unsafe extern "C" fn(go_id: u32, comp_id: u32, type_name: Str) -> isize>,
+    pub apply_fields: Option<unsafe extern "C" fn(handle: isize, json: Str)>,
+    pub invoke: Option<unsafe extern "C" fn(handle: isize, message: i32) -> i32>,
+    pub destroy_script: Option<unsafe extern "C" fn(handle: isize)>,
+    pub get_fields: Option<unsafe extern "C" fn(handle: isize, buf: Buf, cap: i32) -> i32>,
+
+    pub load_scripts: Option<unsafe extern "C" fn(dll_path: Str) -> i32>,
+    pub unload_scripts: Option<unsafe extern "C" fn()>,
+    /// Compiles every .cs under `source_dir` into `out_dll`. Returns 1 on success.
+    pub compile_scripts:
+        Option<unsafe extern "C" fn(source_dir: Str, out_dll: Str, diagnostics: Buf, diagnostics_cap: i32) -> i32>,
+    pub list_script_types: Option<unsafe extern "C" fn(buf: Buf, cap: i32) -> i32>,
+    pub describe_type: Option<unsafe extern "C" fn(type_name: Str, buf: Buf, cap: i32) -> i32>,
+    pub shutdown: Option<unsafe extern "C" fn()>,
+
+    /// data: normal(3), point(3), relativeVelocity(3)
+    pub invoke_collision:
+        Option<unsafe extern "C" fn(handle: isize, kind: i32, other_go: u32, data: *const f32) -> i32>,
+
+    /// UI events: kind 0 = click, 1 = value changed (value carries the new value)
+    pub invoke_event: Option<unsafe extern "C" fn(comp: u32, kind: i32, value: f32) -> i32>,
+
+    /// Compiles all script assemblies of a project (asmdef-aware). optionsJson:
+    /// {"projectRoot", "outDir", "platform": "Editor" | "WindowsStandalone64", "defines": [...]}. Returns 1 on success.
+    pub compile_project: Option<unsafe extern "C" fn(options_json: Str, diagnostics: Buf, diagnostics_cap: i32) -> i32>,
+
+    /// Test runner: JSON command in, JSON reply out (returns the reply length; re-read with {"cmd":"fetch"} if it
+    /// did not fit). Commands: list, start, step, cancel, report.
+    pub test_command: Option<unsafe extern "C" fn(json: Str, reply: Buf, reply_cap: i32) -> i32>,
+
+    /// Generic JSON commands (typeInfo, runtimeInit, editorInit); returns the reply length.
+    pub call: Option<unsafe extern "C" fn(json: Str, reply: Buf, reply_cap: i32) -> i32>,
+
+    /// Per-frame work of the managed runtime without a JSON round trip: phase 0 = input actions (before Update),
+    /// 1 = timelines and playable graphs (dt = scaled delta time).
+    pub frame_update: Option<unsafe extern "C" fn(phase: i32, dt: f32)>,
+
+    /// Bit (1 << ScriptMessage) per message the instance's class implements (Update is always set: coroutines and
+    /// scheduled calls run with it).
+    pub message_mask: Option<unsafe extern "C" fn(handle: isize) -> i32>,
+    /// An animation event on the scripts of `go` (parameter chosen by the method signature). Returns 1 when a method
+    /// ran.
+    pub animation_event: Option<
+        unsafe extern "C" fn(
+            go: u32,
+            function: Str,
+            string_parameter: Str,
+            float_parameter: f32,
+            int_parameter: i32,
+            time: f32,
+        ) -> i32,
+    >,
+    /// Editor frame (the "editorTick" command without JSON). flags: 1 selection, 2 hierarchy, 4 project changed.
+    /// Writes {"windows":[...]} to reply and returns its length; 0 when no script windows are open.
+    pub editor_tick: Option<unsafe extern "C" fn(flags: i32, reply: Buf, reply_cap: i32) -> i32>,
+}
+
+impl ManagedApi {
+    /// An empty table (`size` set, no functions): what the runtime hands to `NativeEntry.Initialize` to fill.
+    pub const fn new() -> Self {
+        // SAFETY: as for `NativeApi::new`.
+        let mut api: Self = unsafe { std::mem::zeroed() };
+        api.size = size_of::<Self>() as u64;
+        api
+    }
+}
+
+impl Default for ManagedApi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---- layout checks (64-bit: Interop.h with 8-byte pointers) ------------------------------------------------------
+
+const P: usize = size_of::<usize>();
+const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
+const _: () = assert!(size_of::<NativeApi>() == 8 + 107 * P);
+const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
+const _: () = assert!(offset_of!(NativeApi, log) == 8);
+const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
+const _: () = assert!(offset_of!(NativeApi, input_key_down) == 8 + 8 * P);
+const _: () = assert!(offset_of!(NativeApi, go_create) == 8 + 18 * P);
+const _: () = assert!(offset_of!(NativeApi, comp_get_type) == 8 + 38 * P);
+const _: () = assert!(offset_of!(NativeApi, tf_get_position) == 8 + 56 * P);
+const _: () = assert!(offset_of!(NativeApi, scene_load) == 8 + 72 * P);
+const _: () = assert!(offset_of!(NativeApi, rb_get_velocity) == 8 + 75 * P);
+const _: () = assert!(offset_of!(NativeApi, audio_play) == 8 + 84 * P);
+const _: () = assert!(offset_of!(NativeApi, comp_call) == 8 + 87 * P);
+const _: () = assert!(offset_of!(NativeApi, ui_pointer_over) == 8 + 89 * P);
+const _: () = assert!(offset_of!(NativeApi, phys_query) == 8 + 90 * P);
+const _: () = assert!(offset_of!(NativeApi, cc_move) == 8 + 91 * P);
+const _: () = assert!(offset_of!(NativeApi, engine_call) == 8 + 94 * P);
+const _: () = assert!(offset_of!(NativeApi, editor_gui) == 8 + 99 * P);
+const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 101 * P);
+const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 106 * P);
+const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
+const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
+const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);
+const _: () = assert!(offset_of!(ManagedApi, call) == 8 + 15 * P);
+const _: () = assert!(offset_of!(ManagedApi, editor_tick) == 8 + 19 * P);
+const _: () = assert!(size_of::<PhysicsMessage>() == 4 && size_of::<ScriptMessage>() == 4);

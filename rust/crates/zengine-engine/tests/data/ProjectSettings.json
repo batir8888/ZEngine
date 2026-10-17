@@ -1,0 +1,122 @@
+{
+  "productName": "ZEngineBench",
+  "companyName": "DefaultCompany",
+  "version": "0.1.0",
+  "startScene": "Assets/Scenes/Meshes5k.scene",
+  "scriptSolution": "auto",
+  "scriptingDefines": "",
+  "reloadScriptsOnPlay": true,
+  "sortingLayers": [
+    "Background",
+    "Characters",
+    "FX"
+  ],
+  "navAreas": [
+    {
+      "name": "Walkable",
+      "cost": 1.0
+    },
+    {
+      "name": "Not Walkable",
+      "cost": 1.0
+    },
+    {
+      "name": "Jump",
+      "cost": 2.0
+    }
+  ],
+  "buildScenes": [
+    {
+      "path": "Assets/Scenes/Meshes5k.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/Scripts2k.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/Skinned50.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/Physics500.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/TwoD.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/UIHeavy.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/BigWorld.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/Textures100.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/Anim200.scene",
+      "enabled": true
+    },
+    {
+      "path": "Assets/Scenes/Physics2D500.scene",
+      "enabled": true
+    }
+  ],
+  "maxRealVoices": 32,
+  "gravity": [
+    0.0,
+    -9.8100004196167,
+    0.0
+  ],
+  "gravity2D": [
+    0.0,
+    -9.8100004196167
+  ],
+  "fixedTimestep": 0.019999999552965164,
+  "layers": {
+    "0": "Default",
+    "1": "TransparentFX",
+    "2": "Ignore Raycast",
+    "4": "Water",
+    "5": "UI"
+  },
+  "collisionMatrix": [
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295,
+    4294967295
+  ]
+}

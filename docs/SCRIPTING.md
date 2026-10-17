@@ -9,7 +9,7 @@
 При открытии проекта в его корне создаются `<Имя>.sln`, `<Имя>.slnx` и `Assembly-CSharp.csproj` (они перечислены
 в `.gitignore` и пересоздаются автоматически; файлы переписываются только при изменении содержимого). Двойной клик
 по скрипту в Project, **Open in editor** или двойной клик по ошибке компиляции в Console открывает файл **внутри
-решения**, поэтому IntelliSense видит все скрипты и API `PrismEngine`; ошибка открывается на нужной строке.
+решения**, поэтому IntelliSense видит все скрипты и API `ZEngine`; ошибка открывается на нужной строке.
 **Assets → Open C# Project** открывает решение целиком.
 
 * Формат решения — **Project Settings → Script solution**: `Auto` (`.slnx`, если установленная Visual Studio его
@@ -20,7 +20,7 @@
   делается самим редактором.
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Mover : MonoBehaviour
 {
@@ -99,16 +99,16 @@ public class Inventory : MonoBehaviour
     "includePlatforms": [],              // ["Editor"] — только редактор, в игру не попадает
     "excludePlatforms": [],              // имена платформ: Editor, WindowsStandalone64
     "defineConstraints": ["FEATURE_X"],  // сборка компилируется, только если все символы определены ("!X", "A || B")
-    "versionDefines": [{ "name": "PrismEngine", "expression": "[0.4,1.0)", "define": "PRISM_0_4" }],
+    "versionDefines": [{ "name": "ZEngine", "expression": "[0.4,1.0)", "define": "ZENGINE_0_4" }],
     "allowUnsafeCode": false,
     "autoReferenced": true
 }
 ```
 
-Символы для всех скриптов задаются в Project Settings → *Scripting defines*. Всегда определены `PRISM`,
-`PRISM_STANDALONE`, `PRISM_STANDALONE_WIN`, в редакторе — `PRISM_EDITOR` и `PRISM_INCLUDE_TESTS`. Пересобираются только
-изменённые сборки и зависящие от них. Ошибки описаний сборок: `PRISM0005` — нет такой сборки, `PRISM0007` — цикл ссылок,
-`PRISM0008` — сборка пропущена из‑за ошибок в зависимости.
+Символы для всех скриптов задаются в Project Settings → *Scripting defines*. Всегда определены `ZENGINE`,
+`ZENGINE_STANDALONE`, `ZENGINE_STANDALONE_WIN`, в редакторе — `ZENGINE_EDITOR` и `ZENGINE_INCLUDE_TESTS`. Пересобираются только
+изменённые сборки и зависящие от них. Ошибки описаний сборок: `ZENGINE0005` — нет такой сборки, `ZENGINE0007` — цикл ссылок,
+`ZENGINE0008` — сборка пропущена из‑за ошибок в зависимости.
 
 ## Изменения скриптов во время Play
 
@@ -120,7 +120,7 @@ Preferences → *Script changes while playing*: «Recompile and continue playing
 
 ## Жизненный цикл кода
 
-Статические методы без параметров с атрибутами из `PrismEngine.Scripting.LifecycleManagement` вызываются при загрузке и
+Статические методы без параметров с атрибутами из `ZEngine.Scripting.LifecycleManagement` вызываются при загрузке и
 перезагрузке кода (перекомпиляция, вход в Play с «Reset script statics on Play», горячая перезагрузка в Play):
 
 | Атрибут | Когда |
@@ -130,7 +130,7 @@ Preferences → *Script changes while playing*: «Recompile and continue playing
 | `[OnCodeLoaded]` | после загрузки кода (старт редактора/плеера, каждая перезагрузка) |
 | `[OnCodeInitializing]` | после восстановления объектов — замена `[InitializeOnLoad]`/`[InitializeOnLoadMethod]` |
 | `[OnExitingEditMode]`, `[OnEnteringEditMode]` | переходы редактора из Edit mode / обратно |
-| `[OnEnteringPlayMode]`, `[OnExitingPlayMode]` (namespace `PrismEngine`) | вход в Play (после отключения Edit‑объектов) / выход |
+| `[OnEnteringPlayMode]`, `[OnExitingPlayMode]` (namespace `ZEngine`) | вход в Play (после отключения Edit‑объектов) / выход |
 
 Вход в Play: `OnExitingEditMode` → `OnCodeDeinitializing` → `OnCodeUnloading` → `OnCodeLoaded` → `OnCodeInitializing` →
 `OnEnteringPlayMode` → `RuntimeInitializeOnLoadMethod` (SubsystemRegistration, AfterAssembliesLoaded, BeforeSplashScreen,
@@ -167,21 +167,21 @@ Project → Create → Scripting: MonoBehaviour, пустой класс, инт
 
 ## Тесты
 
-Тесты пишутся с атрибутами из `PrismEngine.Testing` и запускаются из окна *Window → Test Runner* или командой
-`prism-editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст]
+Тесты пишутся с атрибутами из `ZEngine.Testing` и запускаются из окна *Window → Test Runner* или командой
+`zengine-editor --project <путь> --run-tests [--test-platform editmode|playmode|all] [--test-filter текст]
 [--test-results файл.xml]` (код выхода 0 — всё прошло, 2 — есть падения, 3 — запуск невозможен; отчёт в формате NUnit 3).
 
 * **Edit Mode** — тесты из editor‑only сборок (`"includePlatforms": ["Editor"]`), выполняются без входа в Play.
 * **Play Mode** — тесты из остальных сборок; выполняются в Play‑режиме в пустой сцене, объекты, созданные тестом,
   уничтожаются после него. Открытая сцена после прогона восстанавливается.
 
-Чтобы тестовые сборки не попадали в игру, добавьте им `"defineConstraints": ["PRISM_INCLUDE_TESTS"]`.
+Чтобы тестовые сборки не попадали в игру, добавьте им `"defineConstraints": ["ZENGINE_INCLUDE_TESTS"]`.
 
 ```csharp
 using System.Collections;
 using System.Threading.Tasks;
-using PrismEngine;
-using PrismEngine.Testing;
+using ZEngine;
+using ZEngine.Testing;
 
 public class PlayerTests
 {
@@ -192,7 +192,7 @@ public class PlayerTests
     [Test] public async Task Loads() { await Task.Delay(10); Assert.Pass(); }
     [Test] public void Logs() { LogAssert.Expect(LogType.Error, "boom"); Debug.LogError("boom"); }
 
-    [PrismTest] public IEnumerator Moves()            // кадры игры: yield return null / WaitForSeconds
+    [ZEngineTest] public IEnumerator Moves()            // кадры игры: yield return null / WaitForSeconds
     {
         var go = new GameObject("Hero");
         yield return new WaitForSeconds(0.5f);
@@ -222,9 +222,9 @@ HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
 #pragma multi_compile _ GLOW_ON
-#include "Prism.hlsl"            // PrismObjectToClip, PrismLit, PrismPBR, PrismApplyFog, _Time, tint, ...
+#include "ZEngine.hlsl"            // ZEngineObjectToClip, ZEngineLit, ZEnginePBR, ZEngineApplyFog, _Time, tint, ...
 struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
-V2F vert(PrismAttributes v) { V2F o; o.pos = PrismObjectToClip(v.positionOS); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }
+V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }
 float4 frag(V2F i) : SV_Target {
     float4 c = _MainTex.Sample(sampler_MainTex, i.uv) * _Color;
 #ifdef GLOW_ON
@@ -235,10 +235,10 @@ float4 frag(V2F i) : SV_Target {
 ENDHLSL
 ```
 
-Освещение в `Prism.hlsl`: `PrismPBR(albedo, metallic, roughness, ao, specularScale, N, wpos)` — физически основанная модель
+Освещение в `ZEngine.hlsl`: `ZEnginePBR(albedo, metallic, roughness, ao, specularScale, N, wpos)` — физически основанная модель
 (как у материала Standard, с тенями направленного, spot и point света, отражениями неба и туманом отдельно через
-`PrismApplyFog`); `PrismLit(albedo, N, wpos, specular, shininess)` — прежняя сигнатура, `shininess` пересчитывается в
-шероховатость; `PrismLights` остаётся моделью Блинна–Фонга (диффузная и зеркальная части раздельно) для старых шейдеров.
+`ZEngineApplyFog`); `ZEngineLit(albedo, N, wpos, specular, shininess)` — прежняя сигнатура, `shininess` пересчитывается в
+шероховатость; `ZEngineLights` остаётся моделью Блинна–Фонга (диффузная и зеркальная части раздельно) для старых шейдеров.
 
 Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
 `meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
@@ -273,7 +273,7 @@ Ctrl+Z/Ctrl+Y — отмена/повтор, Ctrl+S — сохранить. Сл
 когда предпросмотр выключен).
 
 ```csharp
-using PrismEngine.Timeline;
+using ZEngine.Timeline;
 
 var director = GetComponent<PlayableDirector>();
 director.stopped += d => Debug.Log("cutscene finished");
@@ -293,9 +293,9 @@ public class FlashTrack : TrackAsset { }
 ```
 
 Без Timeline: `PlayableGraph` (`AnimationClipPlayable`, `AnimationMixerPlayable`, `AnimationLayerMixerPlayable`,
-`ScriptPlayable<T>`, `AnimationPlayableOutput`) — см. `PrismEngine.Playables` / `PrismEngine.Animations`.
+`ScriptPlayable<T>`, `AnimationPlayableOutput`) — см. `ZEngine.Playables` / `ZEngine.Animations`.
 
-## Навигация (`PrismEngine.AI`)
+## Навигация (`ZEngine.AI`)
 
 Добавьте **NavMeshSurface** (на пол или пустой объект) и нажмите **Bake** в Inspector или в **Window → Navigation**:
 данные сохраняются в `Assets/Scenes/<сцена>/NavMesh-<объект>.navmesh`. Геометрия: рендер-меши или коллайдеры всей
@@ -303,7 +303,7 @@ public class FlashTrack : TrackAsset { }
 красит объём (Not Walkable вырезает). Области и их стоимости — вкладка Areas.
 
 ```csharp
-using PrismEngine.AI;
+using ZEngine.AI;
 
 public class Chaser : MonoBehaviour
 {
@@ -325,7 +325,7 @@ public class Chaser : MonoBehaviour
 ## HTTP-запросы
 
 ```csharp
-using PrismEngine.Networking;
+using ZEngine.Networking;
 
 IEnumerator Load()
 {
@@ -352,14 +352,14 @@ IEnumerator Load()
 `eraser`, `barrelButton`, `tipPressedThisFrame`. Касания и перо также приходят как мышь. В Input System: пути
 `<Touchscreen>/primaryTouch/position`, `<Touchscreen>/press`, `<Pen>/tip`, `<Pen>/pressure` и др.
 
-## Ввод: действия и карты (`PrismEngine.InputSystem`)
+## Ввод: действия и карты (`ZEngine.InputSystem`)
 
 Ассет `.inputactions` (Project → Create → Input Actions) редактируется в Inspector: карты, действия, привязки, композиты,
 схемы управления. Классический `Input` продолжает работать.
 
 ```csharp
-using PrismEngine;
-using PrismEngine.InputSystem;
+using ZEngine;
+using ZEngine.InputSystem;
 
 public class Hero : MonoBehaviour
 {
@@ -400,7 +400,7 @@ Build (символ `DEVELOPMENT_BUILD`), папка вывода. Повтор�
 размер по категориям и файлам и время этапов; *Build And Run* (Ctrl+B) запускает плеер.
 
 ```csharp
-using PrismEngine.Build;
+using ZEngine.Build;
 
 class StampVersion : IPreprocessBuildWithReport, IPostprocessBuildWithReport
 {
@@ -413,16 +413,16 @@ class StampVersion : IPreprocessBuildWithReport, IPostprocessBuildWithReport
 }
 ```
 
-## Расширение редактора (`PrismEditor`)
+## Расширение редактора (`ZEngineEditor`)
 
-Код, использующий `PrismEditor`, кладите в папку `Editor` (любого уровня; сборка `Assembly-CSharp-Editor`) или в сборку
+Код, использующий `ZEngineEditor`, кладите в папку `Editor` (любого уровня; сборка `Assembly-CSharp-Editor`) или в сборку
 `.asmdef` с `"includePlatforms": ["Editor"]` — в игру он не попадёт.
 
 ### Меню и команды
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class Tools
 {
@@ -441,7 +441,7 @@ static class Tools
     [MenuItem("CONTEXT/Light/Make Warm")]                       // меню «...» компонента
     static void Warm(MenuCommand cmd) => Debug.Log(cmd.context);
 
-    public static void Ci() { /* ... */ EditorApplication.Exit(0); }   // prism-editor --project P --execute-method Tools.Ci
+    public static void Ci() { /* ... */ EditorApplication.Exit(0); }   // zengine-editor --project P --execute-method Tools.Ci
 }
 ```
 
@@ -473,7 +473,7 @@ public class StatsWindow : EditorWindow
 `EditorGUI.indentLevel`, `BeginChangeCheck`/`EndChangeCheck`, `DisabledScope`.
 
 Окно можно построить и на UI Toolkit, как в Unity: `CreateGUI()` вызывается один раз перед первым `OnGUI`, элементы
-добавляются в `rootVisualElement` (API `PrismEngine.UIElements`, см. раздел UI Toolkit). Если у окна есть и `OnGUI`, его
+добавляются в `rootVisualElement` (API `ZEngine.UIElements`, см. раздел UI Toolkit). Если у окна есть и `OnGUI`, его
 содержимое выводится над элементами `CreateGUI`.
 
 Вызовы `GUILayout`/`EditorGUILayout` в `OnGUI`, `OnInspectorGUI`, `Handles.BeginGUI`, оверлеях и страницах настроек
@@ -482,7 +482,7 @@ public class StatsWindow : EditorWindow
 вызова — код в стиле IMGUI менять не нужно.
 
 ```csharp
-using PrismEngine.UIElements;
+using ZEngine.UIElements;
 
 public class ToolkitWindow : EditorWindow
 {
@@ -576,7 +576,7 @@ static class BeaconGizmos
 ### Инструменты сцены
 
 ```csharp
-using PrismEditor.EditorTools;
+using ZEngineEditor.EditorTools;
 
 [EditorTool("Spin", typeof(Turret))]          // кнопка в панели, когда у выделения есть Turret (без типа — всегда)
 class SpinTool : EditorTool
@@ -600,7 +600,7 @@ class SpinTool : EditorTool
 `<guid>#<идентификатор>` (выбор в полях Mesh/Material/Texture, «Instantiate» ставит главный меш на сцену).
 
 ```csharp
-using PrismEditor.AssetImporters;
+using ZEngineEditor.AssetImporters;
 
 [ScriptedImporter(1, "cubedesc")]               // версия: при изменении всё переимпортируется
 public class CubeDescImporter : ScriptedImporter
@@ -655,7 +655,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 * `AssetDatabase.Refresh`, `FindAssets("t:Scene name")` (GUID), `GUIDToAssetPath`, `AssetPathToGUID`, `CreateFolder`,
   `IsValidFolder`, `GetAllAssetPaths`.
 
-## Справочник API (namespace `PrismEngine`)
+## Справочник API (namespace `ZEngine`)
 
 | Тип | Основное |
 |---|---|
@@ -671,8 +671,8 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `CharacterController` | `Move(Vector3), SimpleMove, isGrounded, velocity, height, radius, slopeLimit, stepOffset, skinWidth` |
 | `FixedJoint / HingeJoint / SpringJoint` | `connectedBody, enableCollision`, шарнир: `useLimits, minAngle, maxAngle`, пружина: `frequency, damping, minDistance, maxDistance` |
 | `Physics` | `gravity, Raycast(…, layerMask), Linecast, SphereCast, BoxCast, CapsuleCast, RaycastAll, SphereCastAll, BoxCastAll, CapsuleCastAll, RaycastNonAlloc, OverlapSphere(NonAlloc), OverlapBox, OverlapCapsule, CheckSphere/Box/Capsule, RaycastBatch(RaycastCommand[])` |
-| `Animator` (`PrismEngine`) | `Play(state), SetFloat/SetBool/SetInteger/SetTrigger/ResetTrigger, Get*, currentStateName, normalizedTime, isInTransition, speed, controller` |
-| `PrismEngine.UI.*` | `Canvas, RectTransform, Image, Text, Button (onClick), Toggle (onValueChanged), Slider (onValueChanged), EventSystem.isPointerOverGameObject` |
+| `Animator` (`ZEngine`) | `Play(state), SetFloat/SetBool/SetInteger/SetTrigger/ResetTrigger, Get*, currentStateName, normalizedTime, isInTransition, speed, controller` |
+| `ZEngine.UI.*` | `Canvas, RectTransform, Image, Text, Button (onClick), Toggle (onValueChanged), Slider (onValueChanged), EventSystem.isPointerOverGameObject` |
 | `AudioSource` | `clip, volume, pitch, loop, playOnAwake, spatialBlend, Play, Stop, isPlaying` |
 | `Input` | `GetKey/Down/Up, GetMouseButton/Down/Up, mousePosition, mouseScrollDelta, GetAxis/GetAxisRaw("Horizontal"/"Vertical"/"Mouse X"/"Mouse Y")` |
 | `Time` | `time, deltaTime, fixedDeltaTime, fixedTime, unscaledTime, unscaledDeltaTime, realtimeSinceStartup, frameCount, timeScale` |
@@ -728,7 +728,7 @@ void Update()
 Window. Компонент `Animator` принимает контроллер (или одиночный клип).
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Hero : MonoBehaviour
 {
@@ -742,7 +742,7 @@ public class Hero : MonoBehaviour
 }
 ```
 
-## UI Toolkit (`PrismEngine.UIElements`)
+## UI Toolkit (`ZEngine.UIElements`)
 
 Интерфейс описывается разметкой `.uxml` и стилями `.uss` (как в Unity UI Toolkit) и показывается компонентом
 **UIDocument** (Source Asset — `.uxml`, Style Sheet — дополнительный `.uss`, Sorting Order, масштаб под экран).
@@ -761,7 +761,7 @@ public class Hero : MonoBehaviour
 ```
 
 ```csharp
-using PrismEngine.UIElements;
+using ZEngine.UIElements;
 
 public class Menu : MonoBehaviour
 {
@@ -802,8 +802,8 @@ Image, Button, Toggle, Slider. Canvas масштабируется по разм
 из проекта.
 
 ```csharp
-using PrismEngine;
-using PrismEngine.UI;
+using ZEngine;
+using ZEngine.UI;
 
 public class Menu : MonoBehaviour
 {
@@ -841,13 +841,13 @@ Mode недоступен. Inspector ассетов (меш, материал, �
 
 ## Пакеты
 
-`Packages/manifest.json` перечисляет зависимости проекта: `"com.prism.motion": "1.1.0"` (из реестра),
+`Packages/manifest.json` перечисляет зависимости проекта: `"com.zengine.motion": "1.1.0"` (из реестра),
 `"file:../Shared/com.my.pkg"` (папка, используется на месте), `"file:../pkg.zip"` (архив),
 `"https://host/repo.git#v1.0"` (Git; `?path=sub/folder` — пакет в подпапке репозитория). Папка
 `Packages/<name>/` с `package.json` — встроенный (embedded) пакет. Реестры: офлайн-кэш редактора, `"registry"` и
 `"scopedRegistries": [{"name", "url", "scopes": ["com.company"]}]` (папка или HTTP-адрес с `index.json`).
 
-Пакет — папка с `package.json` (`name`, `version`, `displayName`, `description`, `author`, `license`, `prism` —
+Пакет — папка с `package.json` (`name`, `version`, `displayName`, `description`, `author`, `license`, `zengine` —
 минимальная версия редактора, `dependencies`, `samples`, `documentationUrl`), `Runtime/`, `Editor/`, `CHANGELOG.md`,
 `Samples~/`. Скрипты пакетов компилируются вместе с проектом (папки `Editor` и `.asmdef` работают как в Assets).
 **Window → Package Manager** показывает установленные и доступные пакеты, обновления, детали и образцы, ставит,
@@ -861,7 +861,7 @@ Mode недоступен. Inspector ассетов (меш, материал, �
 только исключаются из Git), Pull/Push и историю. В Project у изменённых ассетов и папок значки (M — изменён,
 + — добавлен, ? — не в VCS, − — удалён, ! — конфликт, L — заблокирован), в Inspector — состояние, Revert, History и
 Lock/Unlock (Git LFS). «Create Repository Here» создаёт репозиторий с правилами игнорирования Library/Temp/Logs.
-Другие системы подключаются реализацией `prism::VcsProvider` и `Vcs::Register`.
+Другие системы подключаются реализацией `zengine::VcsProvider` и `Vcs::Register`.
 
 ## Слои и физика
 
@@ -872,7 +872,7 @@ Lock/Unlock (Git LFS). «Create Repository Here» создаёт репозит�
 256), `*NonAlloc` заполняют переданный массив. `RaycastBatch` выполняет набор лучей за один вызов и пишет
 результат `i`‑й команды в `results[i]` (пустой `RaycastHit`, если попадания нет).
 
-## Тайлмапы (`PrismEngine.Tilemaps`)
+## Тайлмапы (`ZEngine.Tilemaps`)
 
 **GameObject → 2D Object → Tilemap** создаёт Grid (прямоугольная, гексагональная или изометрическая сетка) и слой
 Tilemap. Тайлы рисуются в окне **Window → Tile Palette**: выберите палитру (или создайте; перетащите в неё лист
@@ -882,7 +882,7 @@ Tilemap. Тайлы рисуются в окне **Window → Tile Palette**: в
 и кадры настраиваются в Inspector. Ячейки слоя хранятся в пространстве его объекта: смещение слоя смещает тайлы.
 
 ```csharp
-using PrismEngine.Tilemaps;
+using ZEngine.Tilemaps;
 
 public class Digger : MonoBehaviour
 {
@@ -941,7 +941,7 @@ public class Jumper : MonoBehaviour
 * **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Settings : MonoBehaviour
 {

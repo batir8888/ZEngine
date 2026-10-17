@@ -1,0 +1,308 @@
+//! Port of TestScene / TestSceneViews from tests/smoke_core.cpp. Uses test-only component types so the
+//! scene model is checked independently of the built-in components.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use zengine_math::{Color, Quat, Vec3};
+use zengine_scene::{
+    Archive, Component, ComponentRegistry, Json, ObjectId, Scene, SceneListener, SceneSerializer, p, static_flags,
+};
+
+#[derive(Default)]
+struct TLight {
+    intensity: f32,
+}
+impl Component for TLight {
+    fn type_name(&self) -> &'static str {
+        "TLight"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.float(&p("intensity"), &mut self.intensity);
+    }
+}
+
+#[derive(Default)]
+struct TMesh {
+    mesh: String,
+    tint: Color,
+    target: ObjectId,
+}
+impl Component for TMesh {
+    fn type_name(&self) -> &'static str {
+        "TMesh"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.asset_ref(&p("mesh"), &mut self.mesh);
+        ar.colour(&p("tint"), &mut self.tint);
+        ar.object_ref(&p("target"), &mut self.target);
+    }
+    fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
+        self.target = map(self.target);
+    }
+}
+
+#[derive(Default)]
+struct TBox;
+impl Component for TBox {
+    fn type_name(&self) -> &'static str {
+        "TBox"
+    }
+    fn family(&self) -> Option<&'static str> {
+        Some("TCollider")
+    }
+}
+
+#[derive(Default)]
+struct TSphere;
+impl Component for TSphere {
+    fn type_name(&self) -> &'static str {
+        "TSphere"
+    }
+    fn family(&self) -> Option<&'static str> {
+        Some("TCollider")
+    }
+}
+
+fn register() {
+    ComponentRegistry::register_type::<TLight>("TLight", true);
+    ComponentRegistry::register_type::<TMesh>("TMesh", true);
+    ComponentRegistry::register_type::<TBox>("TBox", true);
+    ComponentRegistry::register_type::<TSphere>("TSphere", true);
+}
+
+fn near(a: Vec3, b: Vec3) -> bool {
+    (a - b).length() < 1e-3
+}
+
+fn names(scene: &Scene, go: ObjectId) -> Vec<&'static str> {
+    scene.get(go).unwrap().components().iter().map(|&c| scene.component(c).unwrap().data.type_name()).collect()
+}
+
+#[test]
+fn hierarchy_components_and_round_trip() {
+    register();
+    let mut scene = Scene::new();
+    let parent = scene.create("Parent", None);
+    {
+        let mut t = scene.transform_mut(parent);
+        t.local_position = Vec3::new(10.0, 0.0, 0.0);
+        t.local_rotation = Quat::euler(Vec3::new(0.0, 90.0, 0.0));
+    }
+    let child = scene.create("Child", Some(parent));
+    scene.transform_mut(child).local_position = Vec3::new(0.0, 0.0, 2.0);
+    // Child local +Z (2 units) rotated 90deg about Y -> +X, plus parent position.
+    assert!(near(scene.position(child), Vec3::new(12.0, 0.0, 0.0)));
+    scene.set_position(child, Vec3::new(0.0, 5.0, 0.0));
+    assert!(near(scene.position(child), Vec3::new(0.0, 5.0, 0.0)));
+
+    let mr = scene.add_component(child, "TMesh").unwrap();
+    {
+        let m = scene.get_as_mut::<TMesh>(mr).unwrap();
+        m.mesh = "builtin:Sphere".into();
+        m.tint = Color::rgba(0.5, 0.25, 0.1, 1.0);
+        m.target = parent;
+    }
+    scene.get_mut(child).unwrap().static_flags = static_flags::BATCHING | static_flags::NAVIGATION;
+    // Component order: the Transform stays first; others can move.
+    let light = scene.add_component(child, "TLight").unwrap();
+    assert_eq!(names(&scene, child), ["TMesh", "TLight"]);
+    assert!(scene.move_component(light, -1));
+    assert_eq!(names(&scene, child), ["TLight", "TMesh"]);
+    assert!(!scene.move_component(light, -1)); // cannot pass the Transform
+    assert!(scene.move_component(light, 1));
+    scene.remove_component(scene.find_component_by_name(child, "TLight").unwrap());
+    assert!(scene.add_component(child, "NoSuchComponent").is_none());
+
+    let doc = SceneSerializer::save(&mut scene);
+    let mut scene2 = Scene::new();
+    assert!(SceneSerializer::load(&mut scene2, &doc));
+    assert_eq!(scene2.objects().len(), 2);
+    let c2 = scene2.find_by_name("Child").unwrap();
+    let p2 = scene2.transform(c2).parent().unwrap();
+    assert!(near(scene2.position(c2), Vec3::new(0.0, 5.0, 0.0)));
+    let m2 = scene2.get_component::<TMesh>(c2).unwrap();
+    assert!(m2.mesh == "builtin:Sphere" && (m2.tint.g - 0.25).abs() < 1e-6);
+    assert_eq!(m2.target, p2, "object references follow the loaded ids");
+    assert_eq!(scene2.get(c2).unwrap().static_flags, static_flags::BATCHING | static_flags::NAVIGATION);
+    // Loading keeps ids: saving again gives the same document.
+    assert_eq!(SceneSerializer::save(&mut scene2), doc);
+
+    scene.destroy(parent);
+    scene.flush_destroyed();
+    assert!(scene.objects().is_empty() && scene.roots().is_empty());
+}
+
+#[test]
+fn views_follow_structure_in_object_order() {
+    register();
+    let mut scene = Scene::new();
+    let go: Vec<ObjectId> = (0..6).map(|i| scene.create(&format!("O{i}"), None)).collect();
+    let l1 = scene.add(go[1], TLight::default()).unwrap();
+    let l4 = scene.add(go[4], TLight::default()).unwrap();
+    assert_eq!(&*scene.view::<TLight>(), [l1, l4]);
+    let l2 = scene.add(go[2], TLight::default()).unwrap(); // an older object gets one: object order, not add order
+    assert_eq!(&*scene.view::<TLight>(), [l1, l2, l4]);
+    let l2b = scene.add(go[2], TLight::default()).unwrap();
+    assert_eq!(&*scene.view::<TLight>(), [l1, l2, l2b, l4]);
+    assert!(scene.move_component(l2b, -1)); // reordered inside the object
+    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l2, l4]);
+
+    // Family views merge the concrete types in object order.
+    let box3 = scene.add(go[3], TBox).unwrap();
+    let sph1 = scene.add(go[1], TSphere).unwrap();
+    let box5 = scene.add(go[5], TBox).unwrap();
+    let sph3 = scene.add(go[3], TSphere).unwrap();
+    assert_eq!(&*scene.view_family("TCollider"), [sph1, box3, sph3, box5]);
+    assert!(scene.view::<TBox>().len() == 2 && scene.view::<TSphere>().len() == 2);
+
+    scene.remove_component(l2);
+    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l4]);
+    scene.destroy_immediate(go[3]);
+    assert_eq!(&*scene.view_family("TCollider"), [sph1, box5]);
+    assert_eq!(scene.objects().len(), 5);
+
+    // A big batch (rebuild path) and objects created afterwards.
+    for i in 0..40 {
+        let e = scene.create(&format!("Extra{i}"), None);
+        scene.add(e, TLight::default());
+    }
+    assert_eq!(scene.view::<TLight>().len(), 43);
+    let extras: Vec<ObjectId> =
+        scene.objects().iter().copied().filter(|&g| scene.get(g).unwrap().name.starts_with("Extra")).collect();
+    for g in extras {
+        scene.destroy(g);
+    }
+    scene.flush_destroyed();
+    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l4]);
+    let late_go = scene.create("Late", None);
+    let late = scene.add(late_go, TLight::default()).unwrap();
+    assert_eq!(&*scene.view::<TLight>(), [l1, l2b, l4, late]);
+    assert_eq!(scene.iter::<TLight>().count(), 4);
+    scene.clear();
+    assert!(scene.view::<TLight>().is_empty() && scene.objects().is_empty());
+}
+
+#[test]
+fn reparenting_keeps_world_pose_and_rejects_cycles() {
+    let mut scene = Scene::new();
+    let a = scene.create("A", None);
+    let b = scene.create("B", None);
+    let c = scene.create("C", Some(b));
+    {
+        let mut t = scene.transform_mut(a);
+        t.local_position = Vec3::new(1.0, 2.0, 3.0);
+        t.local_scale = Vec3::new(2.0, 2.0, 2.0);
+    }
+    scene.transform_mut(c).local_position = Vec3::new(5.0, 0.0, 0.0);
+    let before = scene.position(c);
+    let v0 = scene.transform(c).version();
+    scene.set_parent(c, Some(a), true, Some(0));
+    assert!(near(scene.position(c), before));
+    assert_ne!(scene.transform(c).version(), v0);
+    assert_eq!(scene.transform(a).children(), [c]);
+    assert!(scene.transform(b).children().is_empty());
+    assert_eq!(scene.sibling_index(c), Some(0));
+    assert!(scene.is_descendant_of(c, a));
+    // A cycle is refused.
+    scene.set_parent(a, Some(c), true, None);
+    assert_eq!(scene.transform(a).parent(), None);
+    // Moving the parent moves the child.
+    scene.transform_mut(a).local_position = Vec3::ZERO;
+    assert!(!near(scene.position(c), before));
+    assert_eq!(scene.component_owner(scene.transform(c).id), Some(c));
+    // Destroying a parent takes the subtree along.
+    scene.destroy_immediate(a);
+    assert!(!scene.is_alive(c) && scene.roots() == [b]);
+}
+
+#[test]
+fn activity_is_inherited() {
+    let mut scene = Scene::new();
+    let a = scene.create("A", None);
+    let b = scene.create("B", Some(a));
+    assert!(scene.active_in_hierarchy(b));
+    scene.set_active(a, false);
+    assert!(!scene.active_in_hierarchy(b) && scene.get(b).unwrap().active_self());
+    assert_eq!(scene.find_by_name("B"), None, "find_by_name skips inactive objects");
+    scene.set_active(a, true);
+    assert_eq!(scene.find_by_name("B"), Some(b));
+}
+
+#[test]
+fn ids_are_kept_and_instantiate_remaps() {
+    register();
+    let mut scene = Scene::new();
+    let root = scene.create("Root", None);
+    let kid = scene.create("Kid", Some(root));
+    let m = scene.add(kid, TMesh::default()).unwrap();
+    scene.get_as_mut::<TMesh>(m).unwrap().target = root;
+    let outside = scene.create("Outside", None);
+    let m2 = scene.add(root, TMesh::default()).unwrap();
+    scene.get_as_mut::<TMesh>(m2).unwrap().target = outside;
+
+    let doc = SceneSerializer::save_subtree(&mut scene, root, true);
+    let mut map = std::collections::HashMap::new();
+    let roots = SceneSerializer::instantiate_mapped(&mut scene, &doc, None, &mut map);
+    assert_eq!(roots.len(), 1);
+    let copy = roots[0];
+    assert_ne!(copy, root);
+    let copy_kid = map[&kid];
+    assert_eq!(scene.transform(copy_kid).parent(), Some(copy));
+    // Internal references point at the copy; references outside the document are kept.
+    assert_eq!(scene.get_component::<TMesh>(copy_kid).unwrap().target, copy);
+    assert_eq!(scene.get_component::<TMesh>(copy).unwrap().target, outside);
+}
+
+#[test]
+fn script_fields_refs_are_remapped() {
+    zengine_scene::components::register_builtin_components();
+    let mut scene = Scene::new();
+    let a = scene.create("A", None);
+    let b = scene.create("B", Some(a));
+    let s = scene.add_component(b, "Script").unwrap();
+    {
+        let sc = scene.get_as_mut::<zengine_scene::components::ScriptComponent>(s).unwrap();
+        sc.script_type = "Game.Mover".into();
+        sc.fields = serde_json::json!({"target": {"$ref": a}, "list": [{"$ref": 9999}], "speed": 2.5});
+    }
+    let doc = SceneSerializer::save_subtree(&mut scene, a, false);
+    let roots = SceneSerializer::instantiate(&mut scene, &doc, None);
+    let new_b = scene.transform(roots[0]).children()[0];
+    let f = &scene.get_component::<zengine_scene::components::ScriptComponent>(new_b).unwrap().fields;
+    assert_eq!(f["target"]["$ref"], Json::from(roots[0]));
+    assert_eq!(f["list"][0]["$ref"], Json::from(9999), "external refs survive instantiate");
+    assert_eq!(f["speed"], Json::from(2.5));
+}
+
+#[derive(Default)]
+struct Recorder(Rc<RefCell<Vec<String>>>);
+impl SceneListener for Recorder {
+    fn on_component_added(&mut self, s: &Scene, c: ObjectId) {
+        self.0.borrow_mut().push(format!("add {}", s.component(c).unwrap().data.type_name()));
+    }
+    fn on_component_removing(&mut self, s: &Scene, c: ObjectId) {
+        let name = s.component(c).map_or("Transform", |e| e.data.type_name());
+        self.0.borrow_mut().push(format!("remove {name}"));
+    }
+    fn on_object_destroying(&mut self, s: &Scene, go: ObjectId) {
+        self.0.borrow_mut().push(format!("destroy {}", s.get(go).unwrap().name));
+    }
+}
+
+#[test]
+fn listener_sees_lifetime_events_children_first() {
+    let mut scene = Scene::new();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    scene.set_listener(Some(Box::new(Recorder(log.clone()))));
+    let a = scene.create("A", None);
+    let b = scene.create("B", Some(a));
+    scene.add(b, TLight::default());
+    scene.destroy(a);
+    scene.destroy(a); // twice is harmless
+    scene.flush_destroyed();
+    assert_eq!(
+        *log.borrow(),
+        ["add TLight", "remove Transform", "remove TLight", "destroy B", "remove Transform", "destroy A"]
+    );
+}

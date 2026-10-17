@@ -1,4 +1,4 @@
-"""Compile every `example:` block of a description file against PrismEngine.dll.
+"""Compile every `example:` block of a description file against ZEngine.dll.
 
 usage: python -I check_examples.py desc/core.md
 Each example must be a complete C# file fragment: `using` lines + one or more type declarations (no top-level statements).
@@ -18,7 +18,7 @@ work = os.path.join(S, 'excheck', name)
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
 
-dll = os.path.join(S, 'prismdll', 'PrismEngine.dll')
+dll = os.path.join(S, 'zenginedll', 'ZEngine.dll')
 open(os.path.join(work, 'check.csproj'), 'w', encoding='utf-8').write(f'''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -28,10 +28,10 @@ open(os.path.join(work, 'check.csproj'), 'w', encoding='utf-8').write(f'''<Proje
     <ImplicitUsings>disable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>$(NoWarn);CS0169;CS0649;CS0414;CS0219;CS8618;CS1998;CS0067;CS0168;CS0612;CS0618;CS8321</NoWarn>
-    <DefineConstants>$(DefineConstants);PRISM;PRISM_EDITOR;PRISM_STANDALONE</DefineConstants>
+    <DefineConstants>$(DefineConstants);ZENGINE;ZENGINE_EDITOR;ZENGINE_STANDALONE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="PrismEngine"><HintPath>{dll}</HintPath></Reference>
+    <Reference Include="ZEngine"><HintPath>{dll}</HintPath></Reference>
   </ItemGroup>
 </Project>
 ''')

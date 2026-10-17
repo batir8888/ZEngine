@@ -1,0 +1,127 @@
+//! Render targets: an RGBA8 colour texture rendered through its sRGB view (linear lighting, hardware gamma
+//! encode) and read through its UNORM view (already encoded, ready for UI display), plus a depth buffer that
+//! post-processing can sample.
+
+use zengine_math::Mat4;
+
+use crate::resources::View;
+
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const COLOR_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+pub struct RenderTarget {
+    pub width: u32,
+    pub height: u32,
+    pub color: wgpu::Texture,
+    /// sRGB view: rendering target (linear lighting, hardware gamma encode).
+    pub srgb_view: View,
+    /// UNORM view: the encoded image (UI display, gamma-space UI drawing).
+    pub unorm_view: View,
+    pub depth: wgpu::Texture,
+    pub depth_view: View,
+    /// Last frame's camera (motion blur).
+    pub prev_view_proj: Mat4,
+    pub has_prev: bool,
+}
+
+impl RenderTarget {
+    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> RenderTarget {
+        let (w, h) = (width.max(1), height.max(1));
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("render target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[COLOR_SRGB],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        RenderTarget {
+            width: w,
+            height: h,
+            srgb_view: View::new(
+                color.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_SRGB), ..Default::default() }),
+            ),
+            unorm_view: View::new(color.create_view(&Default::default())),
+            color,
+            depth_view: View::new(depth.create_view(&Default::default())),
+            depth,
+            prev_view_proj: Mat4::IDENTITY,
+            has_prev: false,
+        }
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if (width.max(1), height.max(1)) != (self.width, self.height) {
+            *self = RenderTarget::new(device, width, height);
+        }
+    }
+
+    /// The colour contents as RGBA8 rows (top row first). Waits for the GPU.
+    pub fn readback(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u8>> {
+        readback_texture(device, queue, &self.color, self.width, self.height)
+    }
+}
+
+/// Copies a 4-byte-per-pixel texture to the CPU.
+pub fn readback_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    let row = width * 4;
+    let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: (padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().ok()?.ok()?;
+    let data = slice.get_mapped_range().ok()?;
+    let mut out = Vec::with_capacity((row * height) as usize);
+    for y in 0..height {
+        let start = (y * padded) as usize;
+        out.extend_from_slice(&data[start..start + row as usize]);
+    }
+    drop(data);
+    buffer.unmap();
+    Some(out)
+}

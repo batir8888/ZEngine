@@ -1,0 +1,23 @@
+[package]
+name = "zengine-bench"
+description = "ZEngine benchmark tools: zengine-bench-gen writes the stress-test project scripts/bench.cmd runs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zengine-bench-gen"
+path = "src/main.rs"
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-scene.workspace = true
+zengine-assets.workspace = true
+zengine-anim.workspace = true
+zengine-render.workspace = true
+zengine-tilemap.workspace = true
+zengine-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true

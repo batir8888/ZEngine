@@ -1,0 +1,18 @@
+[package]
+name = "zengine-tilemap"
+description = "ZEngine tilemaps: tile and palette assets, rule and animated tiles, tilemap collider shapes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-scene.workspace = true
+zengine-assets.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+zengine-physics.workspace = true
+tempfile.workspace = true

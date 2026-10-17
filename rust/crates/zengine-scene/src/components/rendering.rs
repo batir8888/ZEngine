@@ -1,0 +1,368 @@
+//! Rendering components: cameras, lights, mesh / skinned / sprite renderers, sorting groups and LOD groups.
+
+use zengine_core::{Json, ObjectId};
+use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
+use serde_json::Map;
+
+use super::ref_id;
+use crate::{Archive, Component, Scene, p, p_asset, p_range};
+
+/// A camera rendering the scene.
+#[derive(Clone, Debug)]
+pub struct Camera {
+    /// Vertical, degrees.
+    pub field_of_view: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+    pub orthographic: bool,
+    /// Half-height.
+    pub ortho_size: f32,
+    pub background: Color,
+    pub use_skybox: bool,
+    /// Higher renders on top; also main-camera tie-break.
+    pub depth: i32,
+    /// Layers this camera renders (bit i = layer i).
+    pub culling_mask: i32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            field_of_view: 60.0,
+            near_clip: 0.1,
+            far_clip: 1000.0,
+            orthographic: false,
+            ortho_size: 5.0,
+            background: Color::rgba(0.19, 0.30, 0.47, 1.0),
+            use_skybox: true,
+            depth: 0,
+            culling_mask: -1,
+        }
+    }
+}
+
+impl Camera {
+    pub fn projection(&self, aspect: f32) -> Mat4 {
+        if self.orthographic {
+            return Mat4::ortho_lh(
+                self.ortho_size * 2.0 * aspect,
+                self.ortho_size * 2.0,
+                self.near_clip,
+                self.far_clip,
+            );
+        }
+        Mat4::perspective_fov_lh(self.field_of_view * DEG2RAD, aspect, self.near_clip, self.far_clip)
+    }
+}
+
+/// View matrix of the camera on `go` (its world position looking along its forward axis).
+pub fn camera_view(scene: &Scene, go: ObjectId) -> Mat4 {
+    let p = scene.position(go);
+    let r = scene.rotation(go);
+    Mat4::look_at_lh(p, p + r.rotate(Vec3::new(0.0, 0.0, 1.0)), r.rotate(Vec3::new(0.0, 1.0, 0.0)))
+}
+
+impl Component for Camera {
+    fn type_name(&self) -> &'static str {
+        "Camera"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.float(&p_range("fieldOfView", 1.0, 179.0), &mut self.field_of_view);
+        ar.float(&p("nearClip"), &mut self.near_clip);
+        ar.float(&p("farClip"), &mut self.far_clip);
+        ar.bool(&p("orthographic"), &mut self.orthographic);
+        ar.float(&p("orthoSize"), &mut self.ortho_size);
+        ar.colour(&p("background"), &mut self.background);
+        ar.bool(&p("useSkybox"), &mut self.use_skybox);
+        ar.int(&p("depth"), &mut self.depth);
+        ar.int(&p("cullingMask").layer_mask(), &mut self.culling_mask);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum LightType {
+    Directional = 0,
+    Point = 1,
+    Spot = 2,
+}
+
+#[derive(Clone, Debug)]
+pub struct Light {
+    /// [`LightType`] as an int.
+    pub light_type: i32,
+    pub color: Color,
+    pub intensity: f32,
+    pub range: f32,
+    pub spot_angle: f32,
+    pub shadows: bool,
+    /// 0 = no darkening .. 1 = fully dark.
+    pub shadow_strength: f32,
+    /// Normal-offset scale of point and spot shadows (texels of the shadow map).
+    pub shadow_bias: f32,
+}
+
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            light_type: LightType::Directional as i32,
+            color: Color::rgba(1.0, 0.96, 0.9, 1.0),
+            intensity: 1.0,
+            range: 10.0,
+            spot_angle: 40.0,
+            shadows: true,
+            shadow_strength: 1.0,
+            shadow_bias: 1.0,
+        }
+    }
+}
+
+impl Component for Light {
+    fn type_name(&self) -> &'static str {
+        "Light"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        const TYPES: &[&str] = &["Directional", "Point", "Spot"];
+        ar.choice(&p("type"), &mut self.light_type, TYPES);
+        ar.colour(&p("color"), &mut self.color);
+        ar.float(&p_range("intensity", 0.0, 20.0), &mut self.intensity);
+        ar.float(&p("range"), &mut self.range);
+        ar.float(&p_range("spotAngle", 1.0, 179.0), &mut self.spot_angle);
+        ar.bool(&p("shadows"), &mut self.shadows);
+        ar.float(&p_range("shadowStrength", 0.0, 1.0), &mut self.shadow_strength);
+        ar.float(&p_range("shadowBias", 0.0, 4.0), &mut self.shadow_bias);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshRenderer {
+    pub mesh: String,
+    pub material: String,
+    pub tint: Color,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
+    /// Runtime overrides of custom-shader properties (MaterialPropertyBlock); not saved.
+    pub property_block: Json,
+    /// Runtime extra shader keywords; not saved.
+    pub keywords: Vec<String>,
+    // The renderer keeps the resolved mesh/material cache (C++ `MeshRenderer::Resolved`).
+}
+
+impl Default for MeshRenderer {
+    fn default() -> Self {
+        Self {
+            mesh: "builtin:Cube".into(),
+            material: "builtin:Default".into(),
+            tint: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            cast_shadows: true,
+            receive_shadows: true,
+            property_block: Json::Object(Map::new()),
+            keywords: Vec::new(),
+        }
+    }
+}
+
+impl Component for MeshRenderer {
+    fn type_name(&self) -> &'static str {
+        "MeshRenderer"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
+        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
+        ar.colour(&p("tint"), &mut self.tint);
+        ar.bool(&p("castShadows"), &mut self.cast_shadows);
+        ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
+    }
+}
+
+/// Renders a mesh deformed by a set of bone objects (skeletal animation).
+#[derive(Clone, Debug)]
+pub struct SkinnedMeshRenderer {
+    pub mesh: String,
+    pub material: String,
+    pub tint: Color,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
+    /// `[{"$ref": object id}, ...]`, one entry per joint of the mesh's skin.
+    pub bones: Json,
+    // The renderer keeps the resolved bone-transform cache (C++ `boneTransforms_` / `boneVersion_`).
+}
+
+impl Default for SkinnedMeshRenderer {
+    fn default() -> Self {
+        Self {
+            mesh: String::new(),
+            material: "builtin:Default".into(),
+            tint: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            cast_shadows: true,
+            receive_shadows: true,
+            bones: Json::Array(Vec::new()),
+        }
+    }
+}
+
+impl SkinnedMeshRenderer {
+    /// The GameObjects of `bones` (`None` where the reference is missing or the object does not exist), one per
+    /// entry. Port of C++ `BoneTransforms()` (the Transform lives inside the returned object).
+    pub fn bone_objects(&self, scene: &Scene) -> Vec<Option<ObjectId>> {
+        let Some(bones) = self.bones.as_array() else { return Vec::new() };
+        bones.iter().map(|b| ref_id(b).filter(|&id| id != 0 && scene.is_alive(id))).collect()
+    }
+}
+
+impl Component for SkinnedMeshRenderer {
+    fn type_name(&self) -> &'static str {
+        "SkinnedMeshRenderer"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.asset_ref(&p_asset("mesh", "Mesh"), &mut self.mesh);
+        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
+        ar.colour(&p("tint"), &mut self.tint);
+        ar.bool(&p("castShadows"), &mut self.cast_shadows);
+        ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
+        ar.raw(&p("bones").hidden(), &mut self.bones);
+        if ar.reading() && !self.bones.is_array() {
+            self.bones = Json::Array(Vec::new());
+        }
+    }
+    fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
+        let Some(bones) = self.bones.as_array_mut() else { return };
+        for b in bones {
+            if let Some(id) = ref_id(b) {
+                b["$ref"] = Json::from(map(id));
+            }
+        }
+    }
+}
+
+/// Sorts every sprite below it as one unit (its layer and order), so a character made of parts stays together.
+#[derive(Clone, Debug)]
+pub struct SortingGroup {
+    pub sorting_layer: String,
+    pub sorting_order: i32,
+}
+
+impl Default for SortingGroup {
+    fn default() -> Self {
+        Self { sorting_layer: "Default".into(), sorting_order: 0 }
+    }
+}
+
+impl Component for SortingGroup {
+    fn type_name(&self) -> &'static str {
+        "SortingGroup"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.text(&p("sortingLayer").sorting_layer(), &mut self.sorting_layer);
+        ar.int(&p("sortingOrder"), &mut self.sorting_order);
+    }
+}
+
+/// Flat textured quad in the scene (2D games); a texture can be a grid of frames.
+#[derive(Clone, Debug)]
+pub struct SpriteRenderer {
+    /// Texture asset reference, empty = white square.
+    pub sprite: String,
+    pub color: Color,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    /// Project Settings → Sorting Layers; later layers draw on top.
+    pub sorting_layer: String,
+    /// Higher draws on top within the layer.
+    pub sorting_order: i32,
+    pub pixels_per_unit: f32,
+    /// Sprite sheet layout.
+    pub columns: i32,
+    pub rows: i32,
+    /// Selected cell (row-major, left to right, top to bottom).
+    pub frame: i32,
+    /// Nearest-neighbour sampling (pixel art).
+    pub point_filter: bool,
+}
+
+impl Default for SpriteRenderer {
+    fn default() -> Self {
+        Self {
+            sprite: String::new(),
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            flip_x: false,
+            flip_y: false,
+            sorting_layer: "Default".into(),
+            sorting_order: 0,
+            pixels_per_unit: 100.0,
+            columns: 1,
+            rows: 1,
+            frame: 0,
+            point_filter: false,
+        }
+    }
+}
+
+impl Component for SpriteRenderer {
+    fn type_name(&self) -> &'static str {
+        "SpriteRenderer"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.asset_ref(&p_asset("sprite", "Texture"), &mut self.sprite);
+        ar.colour(&p("color"), &mut self.color);
+        ar.bool(&p("flipX"), &mut self.flip_x);
+        ar.bool(&p("flipY"), &mut self.flip_y);
+        ar.text(&p("sortingLayer").sorting_layer(), &mut self.sorting_layer);
+        ar.int(&p("sortingOrder"), &mut self.sorting_order);
+        ar.float(&p("pixelsPerUnit"), &mut self.pixels_per_unit);
+        ar.int(&p("columns"), &mut self.columns);
+        ar.int(&p("rows"), &mut self.rows);
+        ar.int(&p("frame"), &mut self.frame);
+        ar.bool(&p("pointFilter"), &mut self.point_filter);
+    }
+}
+
+/// Level of detail (FR-GFX-10): levels with the renderers (objects and their children) shown while the group's
+/// size on screen (relative to the view height) is at least `height`; below the last level the group is culled.
+/// Near a switch the two levels cross-fade with a dither pattern over `fade_width` of the level's range.
+#[derive(Clone, Debug)]
+pub struct LodGroup {
+    /// `[{"height": 0.6, "renderers": [{"$ref": id}, ...]}, ...]`, heights decreasing.
+    pub lods: Json,
+    pub cross_fade: bool,
+    pub fade_width: f32,
+    /// World size; 0 = from the bounds of the first level.
+    pub size: f32,
+    // Runtime (last rendered view).
+    pub last_relative_height: f32,
+    /// -1 culled.
+    pub last_level: i32,
+}
+
+fn lod_level(height: f32) -> Json {
+    let mut o = Map::new();
+    o.insert("height".into(), Json::from(height));
+    o.insert("renderers".into(), Json::Array(Vec::new()));
+    Json::Object(o)
+}
+
+impl Default for LodGroup {
+    fn default() -> Self {
+        Self {
+            lods: Json::Array(vec![lod_level(0.6), lod_level(0.3), lod_level(0.1)]),
+            cross_fade: true,
+            fade_width: 0.15,
+            size: 0.0,
+            last_relative_height: 0.0,
+            last_level: -1,
+        }
+    }
+}
+
+impl Component for LodGroup {
+    fn type_name(&self) -> &'static str {
+        "LODGroup"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        // Edited by the LOD Group inspector.
+        ar.raw(&p("lods").hidden(), &mut self.lods);
+        ar.bool(&p("crossFade"), &mut self.cross_fade);
+        ar.float(&p_range("fadeWidth", 0.0, 1.0), &mut self.fade_width);
+        ar.float(&p("size"), &mut self.size);
+    }
+}
