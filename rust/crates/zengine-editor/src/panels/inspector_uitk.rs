@@ -38,7 +38,10 @@ const INSPECTOR_USS: &str = r#"
 .zengine-component__icon { width: 16px; height: 16px; flex-shrink: 0; margin: 0 3px 0 1px; }
 .zengine-go-header__active { margin: 0 2px 0 0; }
 .zengine-go-header__name { flex-grow: 1; margin: 0 4px 0 0; }
-.zengine-go-header__static { width: 96px; }
+.zengine-go-header > .zengine-go-header__static { flex-grow: 0; width: 64px; padding: 0; }
+.zengine-go-tags { flex-direction: row; align-items: center; padding: 0 2px 4px 2px; }
+.zengine-go-tags > .unity-base-field { flex-grow: 1; flex-shrink: 1; flex-basis: 0; min-width: 0; }
+.zengine-inspector .zengine-go-tags .unity-base-field__label { width: auto; min-width: 0; padding-right: 6px; }
 .zengine-prefab-bar {
     flex-direction: row; flex-wrap: wrap; align-items: center; background-color: #22314B; border-radius: 3px;
     margin: 4px 4px 2px 4px; padding: 3px 4px; border-width: 1px; border-color: #2F4A75;
@@ -541,6 +544,7 @@ impl EditorApp {
             let s = self.engine.settings();
             (s.all_tags(), s.layer_names.clone())
         };
+        f.begin_box("zengine-go-tags");
         let tag = f.add(DropdownField::new("Tag", Vec::new(), -1));
         let mut tag_choices = tags;
         tag_choices.push("Add Tag...".into());
@@ -557,6 +561,7 @@ impl EditorApp {
         }
         let layer = f.add(DropdownField::new("Layer", layer_choices, -1));
         layer.set_binding_path("layer");
+        f.end();
         let go_source = {
             let (w1, w2) = (weak.clone(), weak.clone());
             let ids = layer_ids.clone();

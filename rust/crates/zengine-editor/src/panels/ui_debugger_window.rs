@@ -30,7 +30,7 @@ const DEBUGGER_USS: &str = r#"
 .dbg-row__label { padding: 0; white-space: nowrap; }
 .dbg-details { flex-grow: 1; }
 .dbg-details__content { padding: 4px 6px; }
-.dbg-title { -unity-font-style: bold; font-size: 13px; padding: 2px 0 4px 0; }
+.dbg-title { -unity-font-style: bold; font-size: 105%; padding: 2px 0 4px 0; }
 .dbg-line { padding: 0 0 0 2px; white-space: nowrap; }
 .dbg-dim { color: #8A8A8A; }
 .dbg-rule { margin: 2px 0 6px 0; padding: 3px 5px; background-color: #3E3E3E; border-radius: 3px; }
@@ -302,8 +302,10 @@ fn build_details(dbg: &Rc<RefCell<DebuggerState>>, details: Element, sel: Option
         let names = ["margin", "border", "padding"];
         let vals = [m, b, pd];
         let scale = bme.panel().map_or(1.0, |p| p.text_scale());
+        let st = bme.style();
         let text = |p: &mut Painter, t: &str, x: f32, y: f32, center: bool| {
-            let tl = uitk::layout_text(t, "", 11.0, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
+            let tl =
+                uitk::layout_text(t, &st.font, st.font_size * 0.85, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
             let x = if center { x - tl.width * 0.5 } else { x };
             p.text(&tl, Vec2::new(x, y - tl.line_height * 0.5), Color::rgba(0.9, 0.9, 0.92, 1.0));
         };

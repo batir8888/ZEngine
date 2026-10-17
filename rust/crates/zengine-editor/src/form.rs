@@ -89,7 +89,7 @@ const FORM_USS: &str = r#"
 .ed-footer { flex-direction: row; align-items: center; padding: 4px; border-top-width: 1px; border-color: #232323; flex-shrink: 0; }
 .ed-matrix-head, .ed-matrix-row { flex-direction: row; align-items: center; flex-shrink: 0; }
 .ed-matrix-name { width: 120px; flex-shrink: 0; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ed-matrix-col { width: 58px; flex-shrink: 0; font-size: 10.5px; color: #A8A8A8; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -unity-text-align: middle-center; }
+.ed-matrix-col { width: 58px; flex-shrink: 0; font-size: 85%; color: #A8A8A8; padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -unity-text-align: middle-center; }
 .ed-window .ed-matrix-cell { width: 58px; flex-grow: 0; margin: 0; justify-content: center; }
 .ed-matrix-cell .unity-toggle__input { flex-grow: 0; }
 .ed-footer .unity-button { min-height: 20px; padding: 0 12px; }

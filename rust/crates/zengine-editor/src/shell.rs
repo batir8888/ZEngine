@@ -75,7 +75,7 @@ const SHELL_USS: &str = r#"
 .start-recent { height: 300px; flex-grow: 0; border-width: 1px; border-color: #191919; background-color: #383838; border-radius: 3px; }
 .start-row { flex-direction: column; justify-content: center; padding: 0 8px; flex-grow: 1; }
 .start-row__name { padding: 0; }
-.start-row__path { padding: 0; color: #8C8C8C; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.start-row__path { padding: 0; color: #8C8C8C; font-size: 90%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .start-status { color: #FF9966; padding: 6px 0; }
 .search { padding: 4px; flex-grow: 1; }
 .search .unity-text-field { margin: 0 0 4px 0; }

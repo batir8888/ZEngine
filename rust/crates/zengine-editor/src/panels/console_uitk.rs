@@ -38,7 +38,7 @@ const CONSOLE_USS: &str = r#"
 .con-row--warn .con-row__text { color: #F4BC02; }
 .con-row--error .con-row__text { color: #FF7B76; }
 .con-row--exception .con-row__text { color: #FF7AA2; }
-.con-badge { padding: 0 6px; border-radius: 8px; background-color: #585858; color: #EEEEEE; font-size: 10.5px; margin-left: 4px; }
+.con-badge { padding: 0 6px; border-radius: 8px; background-color: #585858; color: #EEEEEE; font-size: 85%; margin-left: 4px; }
 .con-detail { height: 38%; max-height: 180px; min-height: 48px; flex-shrink: 0; border-top-width: 1px; border-color: #232323; background-color: #282828; }
 .con-detail-content { padding: 4px 6px; }
 .con-line { padding: 0; white-space: nowrap; }

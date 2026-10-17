@@ -50,7 +50,7 @@ const OVERLAY_USS: &str = r#"
 .ov .unity-button { min-height: 18px; margin: 1px 0; }
 .ov .ov-tool {
     width: 28px; height: 28px; min-height: 0; margin: 1px 0 0 0; padding: 0; border-width: 0; border-radius: 3px;
-    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; font-size: 10.5px;
+    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; font-size: 85%;
 }
 .ov .ov-tool:hover { background-color: #464646; }
 .ov .ov-tool--on, .ov .ov-tool--on:hover { background-color: #46607C; color: #FFFFFF; }
@@ -60,7 +60,7 @@ const OVERLAY_USS: &str = r#"
 .ov-stat { flex-direction: row; }
 .ov-stat .unity-label { padding: 0; white-space: nowrap; }
 .ov-stat__label { width: 80px; color: #A8A8A8; }
-.ov-note { color: #8A8A8A; padding: 0; white-space: normal; font-size: 11.5px; }
+.ov-note { color: #8A8A8A; padding: 0; white-space: normal; font-size: 90%; }
 "#;
 
 const OVERLAY_FRAME_USS: &str = r#"
