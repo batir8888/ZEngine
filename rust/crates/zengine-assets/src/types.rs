@@ -1,8 +1,8 @@
 //! Meshes, textures, materials and asset records.
 
+use serde_json::Map;
 use zengine_core::{Guid, Json};
 use zengine_math::{Aabb, Color, Mat4, Vec2, Vec3, clamp};
-use serde_json::Map;
 
 /// Vertex layout shared with the import cache files (8 floats, like the C++ struct).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

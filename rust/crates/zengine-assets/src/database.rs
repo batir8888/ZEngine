@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use serde_json::Map;
 use zengine_core::{FastMap, Guid, Json, ObjectId, base64, files, log_error, log_warn};
 use zengine_platform::JobSystem;
-use serde_json::Map;
 
 use crate::import::{self, TextureJob, file_stamp, source_stamp};
 use crate::prefab::PrefabState;
@@ -62,8 +62,8 @@ pub struct AssetDatabase {
     by_path: HashMap<String, usize>,
     version: u64,
     cache_generation: u64,
-    /// Bumped when loads may return other assets without a version or cache generation change.
-    loads_changed: u64,
+    /// Bumped when an in-memory (transient) material is registered or removed.
+    transient_version: u64,
     mounts: Vec<(String, PathBuf)>,
     force_rescan: bool,
     /// GUIDs read from .meta files, by meta path; re-read only when the file's write time changes.
@@ -165,7 +165,7 @@ impl AssetDatabase {
             by_path: HashMap::new(),
             version: 0,
             cache_generation: 0,
-            loads_changed: 0,
+            transient_version: 0,
             mounts: Vec::new(),
             force_rescan: false,
             meta_guids: HashMap::new(),
@@ -236,7 +236,6 @@ impl AssetDatabase {
 
     pub fn set_provider(&mut self, provider: Option<Box<dyn SubAssetProvider>>) {
         self.provider = provider;
-        self.loads_changed += 1;
     }
 
     fn with_provider<R>(&mut self, f: impl FnOnce(&mut dyn SubAssetProvider, &mut AssetDatabase) -> R) -> Option<R> {
@@ -473,10 +472,11 @@ impl AssetDatabase {
     pub fn cache_generation(&self) -> u64 {
         self.cache_generation
     }
-    /// Changes whenever what [`AssetDatabase::load_mesh`] or [`AssetDatabase::load_material`] return may change
-    /// (refresh, invalidation, transient materials): caches of loaded assets compare it.
-    pub fn load_generation(&self) -> u64 {
-        self.version.wrapping_add(self.cache_generation).wrapping_add(self.loads_changed)
+    /// Changes whenever [`AssetDatabase::load_mesh`] or [`AssetDatabase::load_material`] could return something
+    /// different for the same reference (cache invalidation, reimport, database changes, transient materials):
+    /// callers that keep resolved handles across frames compare it to know when to look them up again.
+    pub fn resolve_epoch(&self) -> u64 {
+        self.cache_generation.wrapping_add(self.version).wrapping_add(self.transient_version)
     }
 
     /// Reference string (`"<guid>"`) of a project path; empty when unknown.
@@ -548,11 +548,11 @@ impl AssetDatabase {
 
     /// In-memory materials (editor previews), looked up before files; `None` removes one.
     pub fn register_transient_material(&mut self, r: &str, m: Option<Arc<Material>>) {
-        self.loads_changed += 1;
         match m {
             Some(m) => self.transient_materials.insert(r.to_owned(), m),
             None => self.transient_materials.remove(r),
         };
+        self.transient_version += 1;
     }
 
     // ------------------------------------------------------------------ meshes

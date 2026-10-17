@@ -2,6 +2,7 @@
 //! variants drawn offscreen, property blocks, compile errors with file/line, a shader graph material, and compute
 //! shaders (buffers, constants, dispatch).
 
+use serde_json::json;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
 use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
@@ -10,7 +11,6 @@ use zengine_render::shadergraph::{SGKeyword, SGProperty, ShaderGraph, database_l
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, register_builtin_components};
-use serde_json::json;
 
 const GLOW: &str = r#"Shader "Test/Glow"
 Properties {

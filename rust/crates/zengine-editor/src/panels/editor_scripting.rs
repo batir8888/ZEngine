@@ -22,13 +22,13 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
+use serde_json::json;
 use zengine_core::{Json, ObjectId, log_error, log_info};
 use zengine_engine::bridge::{self, EditorHooks};
 use zengine_engine::{Engine, PlayState};
 use zengine_math::Vec2;
 use zengine_scene::components::ScriptComponent;
 use zengine_ui::uitk::Element;
-use serde_json::json;
 
 use crate::app::{EditorApp, SceneFx, SnapSettings, Tool};
 use crate::form::Form;
@@ -1012,7 +1012,8 @@ impl EditorApp {
         if self.ephemeral || !self.engine.scripts().ready() {
             return;
         }
-        let Ok(text) = zengine_core::files::read_text_file(self.project_root.join("Library").join("EditorWindows.json"))
+        let Ok(text) =
+            zengine_core::files::read_text_file(self.project_root.join("Library").join("EditorWindows.json"))
         else {
             return;
         };
@@ -1218,7 +1219,8 @@ impl EditorApp {
         self.layer_hidden = 0;
         self.layer_locked = 0;
         self.handle_center = false;
-        let Ok(text) = zengine_core::files::read_text_file(self.project_root.join("Library").join("GizmoSettings.json"))
+        let Ok(text) =
+            zengine_core::files::read_text_file(self.project_root.join("Library").join("GizmoSettings.json"))
         else {
             return;
         };

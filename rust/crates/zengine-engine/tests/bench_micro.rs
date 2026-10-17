@@ -10,6 +10,7 @@ mod common;
 use std::path::Path;
 use std::time::Instant;
 
+use serde_json::{Map, json};
 use zengine_assets::{AssetDatabase, save_png};
 use zengine_core::Json;
 use zengine_engine::{BenchRecorder, Engine, EngineConfig, create_project_on_disk};
@@ -21,7 +22,6 @@ use zengine_scene::components::{
 use zengine_scene::{Scene, SceneSerializer};
 use zengine_ui::font::FontLibrary;
 use zengine_ui::uitk::{DrawList, Label, Panel};
-use serde_json::{Map, json};
 
 struct Results(Map<String, Json>);
 

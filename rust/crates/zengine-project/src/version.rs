@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
 use zengine_core::Json;
 use zengine_core::files::{read_text_file, write_text_file};
-use serde_json::json;
 
 /// Version written into ProjectSettings/ProjectVersion.json.
 pub const EDITOR_VERSION: &str = "0.5.0";

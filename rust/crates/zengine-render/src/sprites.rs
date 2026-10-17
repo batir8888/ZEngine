@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use zengine_assets::AssetDatabase;
-use zengine_core::{Json, ObjectId};
+use zengine_core::{FastSet, Json, ObjectId};
 use zengine_math::{Aabb, Vec3, clamp};
 use zengine_scene::Scene;
 use zengine_scene::components::{LodGroup, SortingGroup, SpriteRenderer, Tilemap, TilemapRenderer};
@@ -127,47 +127,36 @@ pub fn draw_2d_order(scene: &Scene, cam_pos: Vec3, cam_fwd: Vec3, vp: &ViewParam
         dist: f32,
         key: (i32, i32, i32, i32),
     }
-    let sprites = scene.view::<SpriteRenderer>().to_vec();
-    let tilemaps = scene.view::<TilemapRenderer>().to_vec();
+    let sprites = scene.entries::<SpriteRenderer>();
+    let tilemaps = scene.entries::<TilemapRenderer>();
     if sprites.is_empty() && tilemaps.is_empty() {
         return Vec::new();
     }
-    let enabled = |id: ObjectId| scene.component(id).is_some_and(|e| e.enabled);
-    // Both lists are in object order: walk the objects once and take each object's renderers from their fronts.
-    let mut picked: Vec<(ObjectId, &str, i32)> = Vec::with_capacity(sprites.len() + tilemaps.len());
-    let (mut si, mut ti) = (0, 0);
-    for &go in scene.objects() {
-        if si >= sprites.len() && ti >= tilemaps.len() {
-            break;
+    // Both arrays are in object order and list an object's renderers together; only an object's first one counts.
+    let mut picked: Vec<(ObjectId, ObjectId, &str, i32)> = Vec::with_capacity(sprites.len() + tilemaps.len());
+    let mut prev = None;
+    for e in sprites {
+        if prev.replace(e.owner) != Some(e.owner) && e.enabled {
+            picked.push((e.owner, e.id, &e.data.sorting_layer, e.data.sorting_order));
         }
-        let mut taken = false;
-        while si < sprites.len() && scene.component_owner(sprites[si]) == Some(go) {
-            let id = sprites[si];
-            si += 1;
-            if !taken && enabled(id) && scene.find_component::<SpriteRenderer>(go) == Some(id) {
-                let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
-                picked.push((id, &sp.sorting_layer, sp.sorting_order));
-                taken = true;
-            }
+    }
+    let with_sprite: FastSet<ObjectId> = picked.iter().map(|p| p.0).collect();
+    let mut prev = None;
+    for e in tilemaps {
+        if prev.replace(e.owner) != Some(e.owner)
+            && e.enabled
+            && !with_sprite.contains(&e.owner)
+            && scene.find_component::<Tilemap>(e.owner).is_some()
+        {
+            picked.push((e.owner, e.id, &e.data.sorting_layer, e.data.sorting_order));
         }
-        while ti < tilemaps.len() && scene.component_owner(tilemaps[ti]) == Some(go) {
-            let id = tilemaps[ti];
-            ti += 1;
-            if !taken
-                && enabled(id)
-                && scene.find_component::<Tilemap>(go).is_some()
-                && scene.find_component::<TilemapRenderer>(go) == Some(id)
-            {
-                let tr = scene.get_as::<TilemapRenderer>(id).expect("found");
-                picked.push((id, &tr.sorting_layer, tr.sorting_order));
-                taken = true;
-            }
-        }
+    }
+    if !with_sprite.is_empty() && picked.len() > with_sprite.len() {
+        picked.sort_by_cached_key(|p| scene.get(p.0).map_or(0, |g| g.creation_index()));
     }
     let groups = !scene.view::<SortingGroup>().is_empty();
     let mut items = Vec::with_capacity(picked.len());
-    for (id, sorting_layer, sorting_order) in picked {
-        let go = scene.component_owner(id).expect("live");
+    for (go, id, sorting_layer, sorting_order) in picked {
         if !scene.active_in_hierarchy(go) {
             continue;
         }

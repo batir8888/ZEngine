@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use serde_json::json;
 use zengine_assets::AssetType;
 use zengine_core::Json;
 use zengine_math::Vec2;
@@ -13,7 +14,6 @@ use zengine_ui::uitk::{
     Button, Element, EventType, Handle, Label, Owned, Painter, ProgressBar, Rect, SelectionType, StyleSheet, Toggle,
     VisualElement,
 };
-use serde_json::json;
 
 use crate::app::EditorApp;
 use crate::form::{Form, Queue, row_index};
@@ -622,7 +622,9 @@ impl EditorApp {
             if name.is_empty() {
                 return Json::Null;
             }
-            let Ok(t) = zengine_core::files::read_text_file(a.memory_capture_dir().join(name)) else { return Json::Null };
+            let Ok(t) = zengine_core::files::read_text_file(a.memory_capture_dir().join(name)) else {
+                return Json::Null;
+            };
             serde_json::from_str::<Json>(&t).ok().filter(Json::is_object).unwrap_or(Json::Null)
         };
         f.on_sync(|a| {

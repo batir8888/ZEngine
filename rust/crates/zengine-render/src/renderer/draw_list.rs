@@ -35,10 +35,23 @@ pub(super) struct DrawList {
     /// [`Scene::change_stamp`] the list is up to date with.
     stamp: u64,
     recs: Vec<DrawRec>,
+    /// World bounds of `recs` as structure-of-arrays (culled four at a time).
+    bounds: AabbSoa,
     /// Object -> index in `recs`.
     index: FastMap<ObjectId, usize>,
     /// Gather count of the last use (lists of other scenes are dropped when unused for a while).
     last_used: u64,
+}
+
+impl DrawList {
+    /// World bounds of every record, by record index.
+    pub(super) fn bounds(&self) -> &AabbSoa {
+        &self.bounds
+    }
+    fn set_bounds(&mut self, i: usize, b: Aabb) {
+        self.recs[i].bounds = b;
+        self.bounds.set(i, &b);
+    }
 }
 
 impl Index<usize> for DrawList {
@@ -135,7 +148,7 @@ impl Renderer {
         let mut rebuild = !l.valid
             || l.structure != scene.structure_version()
             || l.active != scene.active_version()
-            || l.assets != db.load_generation();
+            || l.assets != db.resolve_epoch();
 
         // Edited renderer components: their objects' records are made again.
         let mut edited = Vec::new();
@@ -150,7 +163,11 @@ impl Renderer {
             for go in edited {
                 let rec = self.draw_rec(db, scene, go);
                 match (self.draws.index.get(&go).copied(), rec) {
-                    (Some(i), Some(r)) => self.draws.recs[i] = r,
+                    (Some(i), Some(r)) => {
+                        let b = r.bounds;
+                        self.draws.recs[i] = r;
+                        self.draws.set_bounds(i, b);
+                    }
                     (None, None) => {}
                     _ => {
                         rebuild = true; // a draw appears or goes away
@@ -179,22 +196,27 @@ impl Renderer {
                     }
                 }
             }
-            let place = |r: &mut DrawRec| {
+            let place = |list: &mut DrawList, i: usize| {
+                let r = &mut list.recs[i];
                 if r.kind == DrawKind::Mesh {
-                    r.world = scene.local_to_world(r.go);
-                    r.normal = scene.normal_matrix(r.go);
-                    r.bounds = mesh_bounds(&r.mesh, &r.world);
+                    r.world = scene.world_at_slot(r.slot);
+                    r.normal = scene.normal_at_slot(r.slot);
+                    let b = mesh_bounds(&r.mesh, &r.world);
+                    list.set_bounds(i, b);
                 }
             };
             match scene.changes_since::<Transform>(since) {
                 Some(changes) => {
                     for &(_, go) in changes {
                         if let Some(&i) = list.index.get(&go) {
-                            place(&mut list.recs[i]);
+                            place(list, i);
                         }
                     }
                 }
-                None => list.recs.iter_mut().for_each(place),
+                None => {
+                    scene.update_world_matrices();
+                    (0..list.recs.len()).for_each(|i| place(list, i));
+                }
             }
         }
 
@@ -202,7 +224,7 @@ impl Renderer {
         list.valid = true;
         list.structure = scene.structure_version();
         list.active = scene.active_version();
-        list.assets = db.load_generation();
+        list.assets = db.resolve_epoch();
         // Changes made while gathering (terrain meshes) are the list's own.
         list.stamp = scene.change_stamp();
     }
@@ -221,11 +243,15 @@ impl Renderer {
         add(scene.first_of_each::<Terrain>());
         objects.sort_unstable();
         objects.dedup();
+        // One pass over the transform arrays; the per-object reads below then find clean matrices.
+        scene.update_world_matrices();
         self.draws.recs.clear();
+        self.draws.bounds.clear();
         self.draws.index.clear();
         for (_, go) in objects {
             if let Some(r) = self.draw_rec(db, scene, go) {
                 self.draws.index.insert(go, self.draws.recs.len());
+                self.draws.bounds.push(&r.bounds);
                 self.draws.recs.push(r);
             }
         }
@@ -237,7 +263,7 @@ impl Renderer {
         if !scene.active_in_hierarchy(go) {
             return None;
         }
-        let layer = scene.get(go)?.layer;
+        let (layer, slot) = scene.get(go).map(|g| (g.layer, g.transform_slot()))?;
         let enabled = |scene: &Scene, c: ObjectId| scene.component(c).is_some_and(|e| e.enabled);
         let mut block = None;
         let mut keywords = Vec::new();
@@ -280,13 +306,14 @@ impl Renderer {
         let (world, normal, bounds) = if skinned {
             (Mat4::IDENTITY, Mat4::IDENTITY, Aabb::default()) // vertices are skinned into world space
         } else {
-            let world = scene.local_to_world(go);
-            (world, scene.normal_matrix(go), mesh_bounds(&mesh, &world))
+            let world = scene.world_at_slot(slot);
+            (world, scene.normal_at_slot(slot), mesh_bounds(&mesh, &world))
         };
         Some(DrawRec {
             go,
             kind,
             layer,
+            slot,
             name: String::new(),
             mesh,
             gpu,
@@ -329,8 +356,8 @@ impl Renderer {
             bounds.encapsulate_point(lo);
             bounds.encapsulate_point(hi);
         }
-        r.bounds = bounds;
         r.skin = Some(Arc::new(skin));
+        self.draws.set_bounds(i, bounds);
         true
     }
 
@@ -345,9 +372,10 @@ impl Renderer {
             r.gpu = gpu;
         }
         let r = &mut self.draws.recs[i];
-        r.world = scene.local_to_world(r.go);
-        r.normal = scene.normal_matrix(r.go);
-        r.bounds = mesh_bounds(&r.mesh, &r.world);
+        r.world = scene.world_at_slot(r.slot);
+        r.normal = scene.normal_at_slot(r.slot);
+        let b = mesh_bounds(&r.mesh, &r.world);
+        self.draws.set_bounds(i, b);
         true
     }
 }

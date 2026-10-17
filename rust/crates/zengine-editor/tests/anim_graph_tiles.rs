@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use serde_json::json;
 use zengine_anim::{AnimationBinding, AnimationClip, KeyMode};
 use zengine_core::Json;
 use zengine_editor::app::{Args, EditorApp};
@@ -14,7 +15,6 @@ use zengine_editor::panels::timeline_window::{binding_component, snap_time, time
 use zengine_math::{Ray, Vec2, Vec3};
 use zengine_scene::components::{PlayableDirector, TILE_FLIP_X, Tilemap};
 use zengine_ui::uitk::{Button, Element};
-use serde_json::json;
 
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
 
@@ -447,7 +447,11 @@ fn animator_controller_panels_and_graph() {
             ..Default::default()
         });
         c.default_state = "Idle".into();
-        c.transitions.push(zengine_anim::AnimTransition { from: "Idle".into(), to: "Run".into(), ..Default::default() });
+        c.transitions.push(zengine_anim::AnimTransition {
+            from: "Idle".into(),
+            to: "Run".into(),
+            ..Default::default()
+        });
         c.params.push(zengine_anim::AnimParam { name: "Speed".into(), ..Default::default() });
         app.animation_editor.ctl_dirty = true;
     }

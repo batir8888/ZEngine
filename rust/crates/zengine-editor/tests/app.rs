@@ -259,3 +259,110 @@ fn automation_scripts_and_prefab_mode() {
     assert!(prefs.starts_with("{\n  \"scriptChangesWhilePlaying\": 1,\n  \"autoRefresh\": true,"), "{prefs}");
     app.shutdown();
 }
+
+#[test]
+fn objects_copy_cut_paste_and_select_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    let parent = app.create_object("Parent", None);
+    let a = app.create_object("A", Some("Cube"));
+    app.scene_mut().set_parent(a, Some(parent), false, None);
+    app.scene_mut().transform_mut(a).local_position = zengine_math::Vec3::new(1.0, 2.0, 3.0);
+    let child = app.create_object("Child", None);
+    app.scene_mut().set_parent(child, Some(a), false, None);
+    frames(&mut app, 1);
+    app.select(a);
+    assert!(!app.clipboard_has_objects());
+    assert_eq!(app.copy_selection(), 1);
+    assert!(app.clipboard_has_objects());
+    // Pasted right below the selection, with its children and local transform; the copy is selected.
+    assert_eq!(app.paste_objects(), 1);
+    let copy = app.selected;
+    assert_ne!(copy, a);
+    {
+        let s = app.scene();
+        assert_eq!(s.get(copy).unwrap().name, "A");
+        assert_eq!(s.transform(copy).parent(), Some(parent));
+        assert_eq!(s.sibling_index(copy), s.sibling_index(a).map(|i| i + 1));
+        assert_eq!(s.transform(copy).local_position, zengine_math::Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(s.transform(copy).children().len(), 1);
+    }
+    frames(&mut app, 1);
+    assert_eq!(app.undo.undo_label(), "Paste");
+    // Cut removes the original; paste with nothing selected puts it at the root.
+    app.select(copy);
+    app.cut_selection();
+    assert!(!app.scene().is_alive(copy));
+    app.deselect_all();
+    assert_eq!(app.paste_objects(), 1);
+    assert_eq!(app.scene().transform(app.selected).parent(), None);
+    // Text that is not copied objects pastes nothing.
+    gui::set_clipboard_text("hello");
+    assert_eq!(app.paste_objects(), 0);
+    // Select All takes the Hierarchy's rows (or the roots).
+    frames(&mut app, 2);
+    app.select_all_objects();
+    let n = app.selected_objects().len();
+    assert!(n >= 2, "{n}");
+    assert_eq!(app.selection_summary(), format!("{} objects selected", 1 + app.extra_selection.len()));
+    app.deselect_all();
+    assert!(app.selected_objects().is_empty());
+    assert_eq!(app.selection_summary(), "");
+    app.shutdown();
+}
+
+#[test]
+fn window_commands_and_dock_menu() {
+    use zengine_editor::dock::with_dock;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 3);
+    // Add Tab from the Project tab's menu: Profiler opens as a tab of that group.
+    assert!(!app.show.profiler);
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.build_dock_menu("Project", false), "Add Tab/Profiler");
+    frames(&mut app, 3);
+    assert!(app.show.profiler);
+    assert_eq!(with_dock(|d| d.find_leaf("Profiler")), with_dock(|d| d.find_leaf("Project")));
+    // Maximize from the menu, restored from the status bar's text and the Window menu.
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.build_dock_menu("Project", false), "Maximize");
+    frames(&mut app, 2);
+    assert_eq!(app.maximized_panel_text(), "Project maximized");
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.build_main_menus(), "Window/Restore Layout");
+    frames(&mut app, 1);
+    assert_eq!(app.maximized_panel_text(), "");
+    // Close the Profiler tab, then reopen it.
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.build_dock_menu("Profiler", false), "Close Profiler");
+    frames(&mut app, 2);
+    assert!(!app.show.profiler);
+    assert!(app.reopen_closed_window());
+    assert!(app.show.profiler);
+    assert!(!app.reopen_closed_window(), "nothing else was closed");
+    // Undock, then dock back with the floating menu.
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.build_dock_menu("Console", false), "Undock");
+    assert!(with_dock(|d| d.find_leaf("Console")).is_none());
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.build_dock_menu("Console", true), "Dock Back");
+    assert_eq!(with_dock(|d| d.find_leaf("Console")), with_dock(|d| d.find_leaf("Project")));
+    app.shutdown();
+}
+
+#[test]
+fn recent_scenes_follow_the_open_scene() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    app.save_current_scene(true);
+    let copy = app.scene().path.clone();
+    frames(&mut app, 1);
+    app.request_open_scene("Assets/Scenes/Main.scene");
+    frames(&mut app, 1);
+    assert_eq!(app.recent_scenes(), vec!["Assets/Scenes/Main.scene".to_string(), copy.clone()]);
+    // (Menu item paths split on '/', so the scene is opened directly here.)
+    app.request_open_scene(&copy);
+    frames(&mut app, 1);
+    assert_eq!(app.scene().path, copy);
+    assert_eq!(app.recent_scenes()[0], copy);
+    app.clear_recent_scenes();
+    assert!(app.recent_scenes().is_empty());
+    app.shutdown();
+}

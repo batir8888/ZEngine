@@ -9,7 +9,7 @@ mod quat;
 mod simd;
 mod vec;
 
-pub use geom::{Aabb, Frustum, Ray, ray_aabb, ray_line_closest_param, ray_plane, ray_triangle};
+pub use geom::{Aabb, AabbSoa, Frustum, Ray, ray_aabb, ray_line_closest_param, ray_plane, ray_triangle};
 pub use mat4::Mat4;
 pub use quat::Quat;
 pub use vec::{Color, Vec2, Vec3, Vec4, cross, dot};

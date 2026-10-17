@@ -3,12 +3,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use serde_json::json;
 use zengine_editor::app::{Args, EditorApp};
 use zengine_editor::gui::{self, key};
 use zengine_editor::menu;
 use zengine_editor::shortcuts::{KeyCombo, ScriptMenuItem, key_name};
 use zengine_editor::undo::UndoStack;
-use serde_json::json;
 
 #[test]
 fn key_combos_parse_and_print() {

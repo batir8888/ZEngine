@@ -218,6 +218,7 @@ fn native_table_without_managed_code() {
         assert_eq!(unsafe { api.go_exists.unwrap()(go) }, 0);
     }
     assert_eq!(unsafe { api.go_exists.unwrap()(go) }, 1);
-    let errors = zengine_core::log::snapshot().iter().filter(|l| l.message.contains("Native bridge: go_create")).count();
+    let errors =
+        zengine_core::log::snapshot().iter().filter(|l| l.message.contains("Native bridge: go_create")).count();
     assert_eq!(errors, 1);
 }

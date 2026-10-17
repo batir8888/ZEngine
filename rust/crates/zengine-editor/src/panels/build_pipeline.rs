@@ -16,10 +16,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+use serde_json::{Map, json};
 use zengine_assets::AssetType;
 use zengine_core::{Json, log, log_error, log_info};
 use zengine_math::Vec2;
-use serde_json::{Map, json};
 
 use crate::app::{Dialog, EditorApp};
 use crate::platform;

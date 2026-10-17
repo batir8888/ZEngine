@@ -1,6 +1,7 @@
 //! `engine_call` services of the world systems: tilemaps ("tile."), 2D physics ("p2d."), animation playables
 //! ("anim."), shaders and renderers ("shader.", "render."), navigation ("nav.").
 
+use serde_json::json;
 use zengine_core::{Json, ObjectId, log_info};
 use zengine_math::{Color, Vec2, Vec3};
 use zengine_nav::NavHit;
@@ -11,7 +12,6 @@ use zengine_scene::components::{
     NavMeshSurface, NavPathStatus, PolygonCollider2D, SliderJoint2D, SpringJoint2D, Tilemap, WheelJoint2D, grid_of,
 };
 use zengine_tilemap::TileAsset;
-use serde_json::json;
 
 use super::services::{Reply, dump, stem};
 use super::{atof, atoi, gf, id_of, scan_f32, scan_i32};
@@ -324,7 +324,7 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
         "p2d.connected" => {
             drop(w);
             let mut scene = e.scene().borrow_mut();
-            let Some(j) = scene.component_mut(go).and_then(|c| joint_base_mut(c.data.as_mut())) else {
+            let Some(j) = scene.component_mut(go).and_then(|c| joint_base_mut(&mut c.data)) else {
                 return r.num(0.0);
             };
             if !v.is_empty() {
@@ -336,7 +336,7 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             // PolygonCollider2D / EdgeCollider2D points as "x y;x y;..."
             drop(w);
             let mut scene = e.scene().borrow_mut();
-            let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(c.data.as_mut())) else { return 0 };
+            let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(&mut c.data)) else { return 0 };
             if !v.is_empty() {
                 let mut arr = Vec::new();
                 for item in v.split(';') {

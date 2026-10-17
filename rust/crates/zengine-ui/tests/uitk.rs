@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use serde_json::json;
 use zengine_assets::AssetDatabase;
 use zengine_core::Json;
 use zengine_math::{Color, Vec2};
 use zengine_ui::font::FontLibrary;
 use zengine_ui::uitk::*;
-use serde_json::json;
 
 /// Collects failures like the C++ CHECK macro and reports them all at the end of a test.
 struct Checks {

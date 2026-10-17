@@ -3,6 +3,7 @@
 //! The C++ test runs on Box2D, this port on Rapier. Where the solvers legitimately settle differently the tolerances
 //! are loosened (each such place says so); no check was dropped.
 
+use serde_json::json;
 use zengine_core::ObjectId;
 use zengine_math::{Vec2, Vec3};
 use zengine_physics::{CollisionMatrix, ForceMode, Physics2DWorld, PhysicsEvent, PhysicsEventKind};
@@ -12,7 +13,6 @@ use zengine_scene::components::{
     register_builtin_components,
 };
 use zengine_scene::{Component, Scene};
-use serde_json::json;
 
 const ALL: u32 = 0xFFFF_FFFF;
 

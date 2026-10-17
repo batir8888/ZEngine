@@ -76,6 +76,20 @@ impl EditorApp {
                 }
                 menu::end_menu();
             }
+            let recent = self.recent_scenes();
+            if menu::begin_menu("Open Recent Scene", editing && !recent.is_empty()) {
+                for (i, s) in recent.iter().enumerate() {
+                    let label = format!("{}##recent{i}", s);
+                    if menu::menu_item(&label, None, *s == self.scene().path, true) {
+                        self.request_open_scene(s);
+                    }
+                }
+                menu::separator();
+                if menu::menu_item("Clear Recent Scenes", None, false, true) {
+                    self.clear_recent_scenes();
+                }
+                menu::end_menu();
+            }
             if menu::menu_item("Save", self.shortcut_text("File/Save").as_deref(), false, editing) {
                 self.save_current_scene(false);
             }
@@ -130,11 +144,37 @@ impl EditorApp {
                 self.do_redo();
             }
             menu::separator();
+            if menu::menu_item("Cut", self.shortcut_text("Edit/Cut").as_deref(), false, editing && has_sel) {
+                self.cut_selection();
+            }
+            if menu::menu_item("Copy", self.shortcut_text("Edit/Copy").as_deref(), false, has_sel) {
+                self.copy_selection();
+            }
+            let can_paste = editing && self.clipboard_has_objects();
+            if menu::menu_item("Paste", self.shortcut_text("Edit/Paste").as_deref(), false, can_paste) {
+                self.paste_objects();
+            }
             if menu::menu_item("Duplicate", self.shortcut_text("Edit/Duplicate").as_deref(), false, has_sel) {
                 self.duplicate_selection();
             }
             if menu::menu_item("Delete", self.shortcut_text("Edit/Delete").as_deref(), false, has_sel) {
                 self.delete_selected();
+            }
+            menu::separator();
+            if menu::menu_item("Select All", self.shortcut_text("Edit/Select All").as_deref(), false, true) {
+                self.select_all_objects();
+            }
+            let any_sel = has_sel || !self.selected_asset.is_empty();
+            if menu::menu_item("Deselect All", self.shortcut_text("Edit/Deselect All").as_deref(), false, any_sel) {
+                self.deselect_all();
+            }
+            let (back, fwd) = (!self.selection_back.is_empty(), !self.selection_forward.is_empty());
+            if menu::menu_item("Selection Back", self.shortcut_text("Edit/Selection Back").as_deref(), false, back) {
+                self.selection_step(true);
+            }
+            let fwd_key = self.shortcut_text("Edit/Selection Forward");
+            if menu::menu_item("Selection Forward", fwd_key.as_deref(), false, fwd) {
+                self.selection_step(false);
             }
             menu::separator();
             if menu::menu_item(
@@ -334,6 +374,8 @@ impl EditorApp {
         }
         if menu::begin_menu("Window", true) {
             self.draw_layout_menu(true);
+            menu::separator();
+            self.draw_window_panel_items();
             menu::separator();
             let st = |a: &EditorApp, id: &str| a.shortcut_text(id);
             let s = st(self, "Window/Hierarchy");
