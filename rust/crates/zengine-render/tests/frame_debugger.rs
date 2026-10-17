@@ -131,20 +131,21 @@ fn captured_frame_lists_every_draw() {
     };
     let mut ui = UiDrawData { width: SIZE, height: SIZE, ..Default::default() };
     ui.vertices = [quad(0.0), quad(16.0)].concat();
-    for first in [0, 6] {
-        ui.batches.push(UiBatch { first, count: 6, texture: None, view: None, clip: Some([0.0, 0.0, 32.0, 32.0]) });
+    // Batches with different clip rectangles share one draw (the clip travels with the vertices).
+    for (first, x1) in [(0, 32.0), (6, 24.0)] {
+        ui.batches.push(UiBatch { first, count: 6, texture: None, view: None, clip: Some([0.0, 0.0, x1, 32.0]) });
     }
     r.draw_ui(&ui, &rt);
     let ev = r.frame_events().to_vec();
-    assert_eq!(passes(&ev[7..]), ["UI", "UI"]);
-    assert_eq!((ev[7].name.as_str(), ev[7].triangles), ("untextured", 2));
+    assert_eq!(passes(&ev[7..]), ["UI"]);
+    assert_eq!((ev[7].name.as_str(), ev[7].triangles), ("untextured", 4));
     r.draw_ui_gamma(&ui);
-    assert_eq!(r.frame_events().len(), 9);
+    assert_eq!(r.frame_events().len(), 8);
 
     // Capture off: the next frame is not recorded and the last capture stays.
     r.set_frame_capture(false, -1);
     render(&mut r, &mut db, &mut s, &vp, &mut rt);
-    assert_eq!(r.frame_events().len(), 9);
+    assert_eq!(r.frame_events().len(), 8);
     assert_eq!(r.stats().draw_calls, instanced);
 }
 
