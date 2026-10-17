@@ -362,7 +362,8 @@ fn extract_archive(file: &Path, dest: &Path) -> Result<(), String> {
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic).map_err(|e| e.to_string())?;
     drop(f);
-    let f = fs::File::open(file).map_err(|e| e.to_string())?;
+    // Buffered: the decoders read in small pieces.
+    let f = std::io::BufReader::new(fs::File::open(file).map_err(|e| e.to_string())?);
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     if n >= 4 && magic == *b"PK\x03\x04" {
         let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
