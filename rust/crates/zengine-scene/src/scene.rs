@@ -83,6 +83,11 @@ impl GameObject {
     pub fn components(&self) -> &[ObjectId] {
         &self.components
     }
+    /// Index of this object's Transform in the scene's transform arrays; stable while the object lives (see
+    /// [`Scene::world_at_slot`]).
+    pub fn transform_slot(&self) -> u32 {
+        self.slot
+    }
     /// Child objects in sibling order (also [`TransformRef::children`]).
     pub fn children(&self) -> &[ObjectId] {
         &self.children
@@ -336,7 +341,11 @@ impl Scene {
 
     /// Active and every ancestor active. Cached until an object is (de)activated or the hierarchy changes.
     pub fn active_in_hierarchy(&self, id: ObjectId) -> bool {
-        let Some(go) = self.objects.get(&id) else { return false };
+        self.objects.get(&id).is_some_and(|go| self.active_in_hierarchy_of(go))
+    }
+
+    /// [`Scene::active_in_hierarchy`] for an object already looked up (saves the id lookup in hot loops).
+    pub fn active_in_hierarchy_of(&self, go: &GameObject) -> bool {
         let (stamp, value) = go.active_cache.get();
         if stamp == self.active_version {
             return value;
@@ -604,6 +613,12 @@ impl Scene {
         }
     }
 
+    /// The owner's [`GameObject::creation_index`] of every entry in [`Scene::entries`] (same order, ascending): lets
+    /// callers merge the arrays of several types in object order without looking the owners up.
+    pub fn entry_seqs<T: Component>(&self) -> &[u64] {
+        self.column::<T>().map_or(&[], |c| &c.seqs)
+    }
+
     /// Every component of exact type `T` with its bookkeeping, contiguous and in object order.
     pub fn entries<T: Component>(&self) -> &[ComponentEntry<T>] {
         self.column::<T>().map_or(&[], |c| &c.entries)
@@ -718,7 +733,16 @@ impl Scene {
 
     /// Inverse transpose of the world matrix (normals), cached until the transform moves.
     pub fn normal_matrix(&self, go: ObjectId) -> Mat4 {
-        let s = self.slot(go);
+        self.normal_at_slot(self.slot(go))
+    }
+
+    /// [`Scene::local_to_world`] by transform slot ([`GameObject::transform_slot`]): no id lookup.
+    pub fn world_at_slot(&self, slot: u32) -> Mat4 {
+        self.tf.world_of(slot)
+    }
+
+    /// [`Scene::normal_matrix`] by transform slot ([`GameObject::transform_slot`]): no id lookup.
+    pub fn normal_at_slot(&self, s: u32) -> Mat4 {
         let w = self.tf.world_of(s);
         let i = s as usize;
         if self.tf.normal_version[i].get() != self.tf.version[i] {
