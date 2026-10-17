@@ -893,7 +893,13 @@ impl Renderer {
     /// Gathers this view's renderers once; the shadow passes and the main pass then work from the list.
     fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
         self.frame_draws.clear();
-        for go in scene.objects().to_vec() {
+        // Only objects owning a renderer, straight from the per-type arrays, in object order.
+        let mut owners: Vec<ObjectId> = scene.entries::<MeshRenderer>().iter().map(|e| e.owner).collect();
+        owners.extend(scene.entries::<SkinnedMeshRenderer>().iter().map(|e| e.owner));
+        owners.extend(scene.entries::<Terrain>().iter().map(|e| e.owner));
+        owners.sort_by_cached_key(|&go| scene.get(go).map_or(0, |g| g.creation_index()));
+        owners.dedup();
+        for go in owners {
             if !scene.active_in_hierarchy(go) || self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
                 continue;
             }

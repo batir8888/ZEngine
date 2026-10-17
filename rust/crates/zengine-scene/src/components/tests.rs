@@ -432,11 +432,11 @@ fn physics2d_families_and_refs() {
     assert_eq!(scene.view_family(COLLIDER2D_FAMILY).to_vec(), vec![circle, edge]);
     assert_eq!(scene.view_family(JOINT2D_FAMILY).to_vec(), vec![hinge, wheel]);
     let c = scene.component(circle).expect("alive");
-    assert!(matches!(Collider2DRef::of(c.data.as_ref()), Some(Collider2DRef::Circle(_))));
-    assert_eq!(Collider2DRef::of(c.data.as_ref()).expect("collider").base().friction, 0.4);
+    assert!(matches!(Collider2DRef::of(&c.data), Some(Collider2DRef::Circle(_))));
+    assert_eq!(Collider2DRef::of(&c.data).expect("collider").base().friction, 0.4);
     let w = scene.component(wheel).expect("alive");
-    assert!(matches!(Joint2DRef::of(w.data.as_ref()), Some(Joint2DRef::Wheel(_))));
-    assert!(Joint2DRef::of(c.data.as_ref()).is_none());
+    assert!(matches!(Joint2DRef::of(&w.data), Some(Joint2DRef::Wheel(_))));
+    assert!(Joint2DRef::of(&c.data).is_none());
 
     let mut j = DistanceJoint2D::default();
     j.base.connected_body = 7;

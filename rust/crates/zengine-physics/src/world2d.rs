@@ -591,7 +591,7 @@ impl Impl {
         let colliders = self.active_colliders.clone();
         for id in colliders {
             let Some(entry) = scene.component(id) else { continue };
-            let Some(c) = Collider2DRef::of(entry.data.as_ref()) else { continue };
+            let Some(c) = Collider2DRef::of(&entry.data) else { continue };
             if !entry.enabled {
                 continue;
             }
@@ -688,7 +688,7 @@ impl Impl {
         let joints = self.active_joints.clone();
         for id in joints {
             let Some(entry) = scene.component(id) else { continue };
-            let Some(j) = Joint2DRef::of(entry.data.as_ref()) else { continue };
+            let Some(j) = Joint2DRef::of(&entry.data) else { continue };
             if !entry.enabled {
                 continue;
             }
@@ -825,7 +825,7 @@ impl Impl {
             else {
                 continue;
             };
-            let Some(sc) = scene.component(sensor).and_then(|e| Collider2DRef::of(e.data.as_ref())) else { continue };
+            let Some(sc) = scene.component(sensor).and_then(|e| Collider2DRef::of(&e.data)) else { continue };
             if !sc.base().used_by_effector {
                 continue;
             }
