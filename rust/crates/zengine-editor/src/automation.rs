@@ -303,7 +303,7 @@ impl EditorApp {
         let scene = self.scene();
         for &id in scene.objects() {
             let Some(go) = scene.get(id) else { continue };
-            let t = &go.transform;
+            let t = scene.transform(id);
             let (p, e, s) = (t.local_position, t.local_rotation.to_euler(), t.local_scale);
             log_info!(
                 "[dump] {} pos({:.2},{:.2},{:.2}) rot({:.1},{:.1},{:.1}) scale({:.2},{:.2},{:.2})",

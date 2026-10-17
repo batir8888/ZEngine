@@ -62,6 +62,11 @@ mod imp {
         pub fn all_ge_zero(self) -> bool {
             unsafe { _mm_movemask_ps(_mm_cmpge_ps(self.0, _mm_setzero_ps())) == 0xF }
         }
+        /// Bit `i` set when lane `i` is `>= 0` (clear for NaN lanes).
+        #[inline(always)]
+        pub fn ge_zero_mask(self) -> u32 {
+            unsafe { _mm_movemask_ps(_mm_cmpge_ps(self.0, _mm_setzero_ps())) as u32 }
+        }
         #[inline(always)]
         pub fn transpose(r: [F4; 4]) -> [F4; 4] {
             unsafe {
@@ -126,6 +131,10 @@ mod imp {
         #[inline(always)]
         pub fn all_ge_zero(self) -> bool {
             self.0.iter().all(|&v| v >= 0.0)
+        }
+        #[inline(always)]
+        pub fn ge_zero_mask(self) -> u32 {
+            self.0.iter().enumerate().fold(0, |m, (i, &v)| m | (((v >= 0.0) as u32) << i))
         }
         #[inline(always)]
         pub fn transpose(r: [F4; 4]) -> [F4; 4] {

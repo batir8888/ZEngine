@@ -58,7 +58,7 @@ impl SceneSerializer {
     ) {
         let g = scene.get(go).expect("live object");
         let component_ids = g.components().to_vec();
-        let children = g.transform.children().to_vec();
+        let children = g.children().to_vec();
         let doc_id = id_map.and_then(|m| m.get(&go)).copied().unwrap_or(go);
         let mut o = Map::new();
         o.insert("id".into(), doc_id.into());
@@ -92,7 +92,7 @@ impl SceneSerializer {
         let mut comps = Vec::with_capacity(g.components().len() + 1);
         {
             // The Transform is always first.
-            let props = g.transform.props_json();
+            let props = scene.transform(go).props_json();
             let mut cj = Map::new();
             cj.insert("type".into(), Transform::TYPE_NAME.into());
             cj.insert("props".into(), Json::Object(props));

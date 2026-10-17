@@ -18,5 +18,5 @@ pub use component::{Component, ComponentRegistry};
 pub use scene::{GameObject, Scene, SceneListener, SceneSettings, static_flags};
 pub use serializer::SceneSerializer;
 pub use storage::ComponentEntry;
-pub use transform::Transform;
+pub use transform::{Transform, TransformRef};
 pub use zengine_core::{Json, NULL_ID, ObjectId};
