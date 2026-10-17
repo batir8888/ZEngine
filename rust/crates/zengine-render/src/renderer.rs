@@ -1009,8 +1009,7 @@ impl Renderer {
         if capturing {
             let mut keep = Vec::new();
             for i in batch {
-                let ev = shadow_event(&self.draws[i]);
-                if self.capture.record(|| ev) {
+                if self.capture.record(|| shadow_event(&self.draws[i])) {
                     keep.push(i);
                 }
             }
@@ -1052,8 +1051,7 @@ impl Renderer {
         }
         // Skinned casters: one draw each with their bone palette (vertices are already in world space).
         for i in skinned {
-            let ev = shadow_event(&self.draws[i]);
-            if !self.capture.record(|| ev) {
+            if !self.capture.record(|| shadow_event(&self.draws[i])) {
                 continue;
             }
             let (gpu, skin) = (self.draws[i].gpu.clone(), self.draws[i].skin.clone().expect("skinned"));
@@ -2034,14 +2032,17 @@ impl Renderer {
                 )
             })
         {
-            let mut all = std::mem::take(&mut self.lines_depth);
-            let depth_count = all.len() as u32;
-            all.append(&mut self.lines_overlay);
+            // Both lists keep their capacity across frames (taken for the upload, put back after).
+            let depth_count = self.lines_depth.len() as u32;
+            self.lines_depth.append(&mut self.lines_overlay);
+            let all = std::mem::take(&mut self.lines_depth);
             let stream = self.push_stream(bytemuck::cast_slice(&all));
+            let all_count = all.len() as u32;
+            self.lines_depth = all;
             let program = self.programs.line.clone();
             let (bind_group, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             for (first, count, depth) in
-                [(0, depth_count, DepthMode::Test), (depth_count, all.len() as u32 - depth_count, DepthMode::Off)]
+                [(0, depth_count, DepthMode::Test), (depth_count, all_count - depth_count, DepthMode::Off)]
             {
                 if count == 0 {
                     continue;
