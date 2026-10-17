@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use zengine_assets::Texture;
+use zengine_core::FastMap;
 use zengine_math::{Color, DEG2RAD, Vec2};
 use zengine_render::{UiBatch, UiDrawData, UiVertex};
 
@@ -103,6 +104,37 @@ thread_local! {
 /// "", "builtin:..." and "file:..." references never go through the resolver.
 pub fn set_font_resolver(f: Option<FontResolver>) {
     FONT_RESOLVER.with(|r| *r.borrow_mut() = f);
+    ATLASES.with(|a| a.borrow_mut().1.clear());
+}
+
+type AtlasCache = (u64, FastMap<String, FastMap<i32, Option<Arc<FontAtlas>>>>);
+
+thread_local! {
+    /// Atlases of fonts that need no resolver, by reference and pixel size, for the current
+    /// `FontLibrary::generation` (the library sits behind a process-wide lock and keys atlases by formatted strings).
+    static ATLASES: RefCell<AtlasCache> = RefCell::new((u64::MAX, FastMap::default()));
+}
+
+fn atlas_for(font: &str, px: i32) -> Option<Arc<FontAtlas>> {
+    if !(font.is_empty() || font.starts_with("builtin:") || font.starts_with("file:")) {
+        // Resolved through the asset database on every use (the asset may move or get imported later).
+        return FontLibrary::get().atlas(None, &resolve_font(font), px);
+    }
+    let generation = FontLibrary::generation();
+    let hit = ATLASES.with(|a| {
+        let mut a = a.borrow_mut();
+        if a.0 != generation {
+            a.0 = generation;
+            a.1.clear();
+        }
+        a.1.get(font).and_then(|m| m.get(&px)).cloned()
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let atlas = FontLibrary::get().atlas(None, font, px);
+    ATLASES.with(|a| a.borrow_mut().1.entry(font.to_string()).or_default().insert(px, atlas.clone()));
+    atlas
 }
 
 fn resolve_font(font: &str) -> Cow<'_, str> {
@@ -156,33 +188,17 @@ pub struct TextLayout {
     pub scale: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn layout_text(
+/// Line breaks of `text` (byte ranges): explicit newlines, and word wrap at spaces when `wrap` and a width limit
+/// apply. `k`: logical units per atlas pixel.
+fn break_lines(
     text: &str,
-    font: &str,
-    font_size: f32,
-    scale: f32,
+    a: &FontAtlas,
+    k: f32,
     max_width: f32,
     wrap: bool,
-    align: TextAnchor,
-    box_width: f32,
     letter_spacing: f32,
-) -> TextLayout {
-    let mut out = TextLayout { scale, ..Default::default() };
-    let px = ((font_size * scale).round() as i32).max(1);
-    let font = resolve_font(font);
-    out.atlas = FontLibrary::get().atlas(None, &font, px);
-    out.caret_x = vec![0.0; text.len() + 1];
-    let Some(a) = out.atlas.clone() else {
-        out.line_height = font_size * 1.2;
-        out.height = out.line_height;
-        out.lines.push(TextLine { begin: 0, end: text.len(), x: 0.0, y: 0.0, width: 0.0 });
-        return out;
-    };
-    let k = 1.0 / (a.pixel_size as f32 / font_size.max(0.01)); // logical units per atlas pixel
-    out.line_height = (a.line_height * k).ceil();
-    out.ascent = a.ascent * k;
-    // Break into lines: explicit newlines, and word wrap at spaces when a width limit applies.
+    lines: &mut Vec<(usize, usize)>,
+) {
     let advance_of = |cp: u32, prev: u32| {
         let mut adv = a.glyph(cp).map_or(0.0, |g| g.advance * k);
         if prev != 0 {
@@ -190,7 +206,6 @@ pub fn layout_text(
         }
         adv + letter_spacing
     };
-    let mut lines: Vec<(usize, usize)> = Vec::new();
     let (mut line_start, mut i) = (0usize, 0usize);
     let mut last_space: Option<usize> = None;
     let (mut x, mut x_at_space) = (0.0f32, 0.0f32);
@@ -240,6 +255,49 @@ pub fn layout_text(
         prev = cp;
     }
     lines.push((line_start, text.len()));
+}
+
+/// Width of a line as laid out (kerning inside the line, letter spacing after every code point).
+fn line_width(text: &str, a: &FontAtlas, k: f32, letter_spacing: f32) -> f32 {
+    let (mut lx, mut pv, mut j) = (0.0f32, 0u32, 0usize);
+    while j < text.len() {
+        let cp = next_cp(text, &mut j);
+        if pv != 0 {
+            lx += a.kerning(pv, cp) * k;
+        }
+        lx += a.glyph(cp).map_or(0.0, |g| g.advance * k) + letter_spacing;
+        pv = cp;
+    }
+    lx
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn layout_text(
+    text: &str,
+    font: &str,
+    font_size: f32,
+    scale: f32,
+    max_width: f32,
+    wrap: bool,
+    align: TextAnchor,
+    box_width: f32,
+    letter_spacing: f32,
+) -> TextLayout {
+    let mut out = TextLayout { scale, ..Default::default() };
+    let px = ((font_size * scale).round() as i32).max(1);
+    out.atlas = atlas_for(font, px);
+    out.caret_x = vec![0.0; text.len() + 1];
+    let Some(a) = out.atlas.clone() else {
+        out.line_height = font_size * 1.2;
+        out.height = out.line_height;
+        out.lines.push(TextLine { begin: 0, end: text.len(), x: 0.0, y: 0.0, width: 0.0 });
+        return out;
+    };
+    let k = 1.0 / (a.pixel_size as f32 / font_size.max(0.01)); // logical units per atlas pixel
+    out.line_height = (a.line_height * k).ceil();
+    out.ascent = a.ascent * k;
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    break_lines(text, &a, k, max_width, wrap, letter_spacing, &mut lines);
     // Place glyphs.
     let mut y = 0.0;
     for (lb, le) in lines {
@@ -299,9 +357,18 @@ pub fn layout_text(
     out
 }
 
+/// The size `layout_text` would give (without placing glyphs).
 pub fn measure_text(text: &str, font: &str, font_size: f32, scale: f32, max_width: f32, wrap: bool) -> Vec2 {
-    let t = layout_text(text, font, font_size, scale, max_width, wrap, TextAnchor::UpperLeft, 0.0, 0.0);
-    Vec2::new(t.width.ceil(), t.height)
+    let px = ((font_size * scale).round() as i32).max(1);
+    let Some(a) = atlas_for(font, px) else {
+        return Vec2::new(0.0, font_size * 1.2);
+    };
+    let k = 1.0 / (a.pixel_size as f32 / font_size.max(0.01));
+    let line_height = (a.line_height * k).ceil();
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    break_lines(text, &a, k, max_width, wrap, 0.0, &mut lines);
+    let width = lines.iter().map(|&(b, e)| line_width(&text[b..e], &a, k, 0.0)).fold(0.0f32, f32::max);
+    Vec2::new(width.ceil(), lines.len() as f32 * line_height)
 }
 
 // ------------------------------------------------------------------ painter
@@ -441,11 +508,45 @@ impl<'a> Painter<'a> {
         (t.a * t.d - t.b * t.c).abs().sqrt()
     }
 
+    /// Panel-space bounds of the local rectangle `r` under `xf`.
+    fn bounds(xf: &Affine, r: Rect) -> Rect {
+        let p = [
+            xf.apply(Vec2::new(r.x, r.y)),
+            xf.apply(Vec2::new(r.right(), r.y)),
+            xf.apply(Vec2::new(r.x, r.bottom())),
+            xf.apply(Vec2::new(r.right(), r.bottom())),
+        ];
+        let (mut x0, mut y0, mut x1, mut y1) = (p[0].x, p[0].y, p[0].x, p[0].y);
+        for q in &p[1..] {
+            x0 = x0.min(q.x);
+            y0 = y0.min(q.y);
+            x1 = x1.max(q.x);
+            y1 = y1.max(q.y);
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// Nothing of panel-space bounds `b` (plus the anti-aliasing fringe) is inside the clip rectangle.
+    fn clipped_out(&self, b: Rect) -> bool {
+        let c = &self.clip;
+        c.w <= 0.0
+            || c.h <= 0.0
+            || b.right() < c.x - 1.0
+            || b.bottom() < c.y - 1.0
+            || b.x > c.right() + 1.0
+            || b.y > c.bottom() + 1.0
+    }
+
+    /// The local rectangle `r` would be clipped away entirely.
+    fn culled(&self, r: Rect) -> bool {
+        self.clipped_out(Self::bounds(&self.transform, r))
+    }
+
     /// A rectangle, rounded when `radii` (top-left, top-right, bottom-right, bottom-left) are given.
     pub fn fill_rect(&mut self, r: Rect, c: Color, radii: Option<&[f32; 4]>) {
         let mut c = c;
         c.a *= self.opacity;
-        if c.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+        if c.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 || self.culled(r) {
             return;
         }
         let round = radii.is_some_and(|rd| rd.iter().any(|&x| x > 0.0));
@@ -479,7 +580,7 @@ impl<'a> Painter<'a> {
 
     /// Borders with per-side widths (left, top, right, bottom) and colours, following the corner radii.
     pub fn border(&mut self, r: Rect, w: &[f32; 4], colors: &[Color; 4], radii: Option<&[f32; 4]>) {
-        if w.iter().all(|&x| x <= 0.0) {
+        if w.iter().all(|&x| x <= 0.0) || self.culled(r) {
             return;
         }
         let col = colors.map(|c| Color::rgba(c.r, c.g, c.b, c.a * self.opacity));
@@ -531,7 +632,7 @@ impl<'a> Painter<'a> {
     pub fn image(&mut self, r: Rect, tex: Option<&Arc<Texture>>, uv: Rect, tint: Color) {
         let mut tint = tint;
         tint.a *= self.opacity;
-        if tint.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+        if tint.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 || self.culled(r) {
             return;
         }
         self.emit(tex);
@@ -560,9 +661,31 @@ impl<'a> Painter<'a> {
             xf.tx += (o.x * pr).round() / pr - o.x;
             xf.ty += (o.y * pr).round() / pr - o.y;
         }
+        // Bounds of the glyph quads: nothing to do when clipped away, per-glyph culling when partly visible.
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for g in &t.glyphs {
+            x0 = x0.min(g.x0);
+            y0 = y0.min(g.y0);
+            x1 = x1.max(g.x1);
+            y1 = y1.max(g.y1);
+        }
+        let b = Self::bounds(&xf, Rect::new(origin.x + x0, origin.y + y0, x1 - x0, y1 - y0));
+        if self.clipped_out(b) {
+            return;
+        }
+        let c_ = &self.clip;
+        let partial = b.x < c_.x || b.y < c_.y || b.right() > c_.right() || b.bottom() > c_.bottom();
         let tex = atlas.texture.clone();
         self.emit(Some(&tex));
         for g in &t.glyphs {
+            if partial
+                && self.clipped_out(Self::bounds(
+                    &xf,
+                    Rect::new(origin.x + g.x0, origin.y + g.y0, g.x1 - g.x0, g.y1 - g.y0),
+                ))
+            {
+                continue;
+            }
             let base = self.dl.vertices.len() as u32;
             push_vertex(self.dl, xf.apply(Vec2::new(origin.x + g.x0, origin.y + g.y0)), g.u0, g.v0, c);
             push_vertex(self.dl, xf.apply(Vec2::new(origin.x + g.x1, origin.y + g.y0)), g.u1, g.v0, c);
@@ -777,9 +900,9 @@ impl<'a> Painter<'a> {
 /// (C++ `VisualElement::Paint`).
 pub(crate) fn paint_element(e: Element, p: &mut Painter) {
     let node = node_of(e);
-    let (s, layout, world, gvc, live, children, panel) = {
+    let (s, layout, world, gvc, live, count, panel) = {
         let d = node.d.borrow();
-        (d.style.clone(), d.layout, d.world, d.gvc.clone(), d.live_content, d.children.clone(), d.panel.upgrade())
+        (d.style.clone(), d.layout, d.world, d.gvc.clone(), d.live_content, d.children.len(), d.panel.upgrade())
     };
     if s.display_none || layout.w < 0.0 {
         return;
@@ -855,8 +978,14 @@ pub(crate) fn paint_element(e: Element, p: &mut Painter) {
         let wb = e.world_bound();
         p.clip = p.clip.intersect(&Rect::new(wb.x * scale, wb.y * scale, wb.w * scale, wb.h * scale));
     }
-    for c in children {
-        paint_element(c, p);
+    // Everything below is clipped away when the clip is empty.
+    if p.clip.w > 0.0 && p.clip.h > 0.0 {
+        for i in 0..count {
+            let c = node.d.borrow().children.get(i).copied();
+            if let Some(c) = c {
+                paint_element(c, p);
+            }
+        }
     }
     p.transform = saved_xf;
     p.opacity = saved_op;

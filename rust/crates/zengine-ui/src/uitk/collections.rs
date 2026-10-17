@@ -115,7 +115,6 @@ impl Handle<Scroller> {
         let et = dragger.extra_translate();
         if et.x != t.x || et.y != t.y {
             dragger.set_extra_translate(t);
-            dragger.mark_dirty_layout();
         }
     }
     pub fn dragger(self) -> Element {
@@ -302,7 +301,6 @@ impl Handle<ScrollView> {
             (o.x != cur.x || o.y != cur.y, k.content.get(), k.vertical_scroller.get(), k.horizontal_scroller.get())
         };
         content.set_extra_translate(Vec2::new(-o.x.round(), -o.y.round()));
-        content.mark_dirty_layout();
         vs.kind().value.set(o.y);
         hs.kind().value.set(o.x);
         vs.sync();
@@ -661,7 +659,6 @@ impl Handle<ListView> {
             if et.y != y {
                 et.y = y;
                 r.wrapper.set_extra_translate(et);
-                r.wrapper.mark_dirty_layout();
             }
             let (sel, alt) = {
                 let kd = self.kind();

@@ -11,14 +11,14 @@ use zengine_assets::Texture;
 use zengine_core::Json;
 use zengine_math::Vec2;
 
-use super::element::{Element, VisualElement, node_of};
+use super::element::{Element, NodeData, VisualElement, geometry_trickle_used, node_of, try_node};
 use super::events::{BindingSource, Event, EventType, Key, PickingMode, modifiers};
 use super::geometry::{Affine, Rect};
 use super::layout::calculate_layout;
 use super::paint::{DrawList, Painter, paint_element};
 use super::style::{
-    ComputedStyle, Cursor, Prop, StyleSheet, affects_layout, compute_style, ease_value, get_animatable, prop_name,
-    pseudo, set_animatable,
+    ComputedStyle, Cursor, Prop, StyleSheet, affects_layout, affects_transform, compute_style_ex, ease_value,
+    get_animatable, layout_differs, prop_name, pseudo, set_animatable, transform_differs,
 };
 use super::util::fmt_g;
 
@@ -44,6 +44,8 @@ struct State {
     time: f64,
     style_dirty: bool,
     layout_dirty: bool,
+    /// Only transforms changed (scrolling, translate / rotate / scale): world matrices without a layout pass.
+    transform_dirty: bool,
     repaint: bool,
     live_content: bool,
     layout_passes: i32,
@@ -58,6 +60,10 @@ struct State {
     next_scheduled: i32,
     bindings: Vec<Binding>,
     geometry_changed: Vec<Element>,
+    /// Elements with transitions in flight.
+    animating: Vec<Element>,
+    /// `text_scale` of the kept layout results (text is measured in atlas pixels).
+    layout_text_scale: f32,
     structure_version: u64,
 }
 
@@ -127,6 +133,7 @@ impl Panel {
                 time: 0.0,
                 style_dirty: true,
                 layout_dirty: true,
+                transform_dirty: false,
                 repaint: true,
                 live_content: false,
                 layout_passes: 0,
@@ -141,6 +148,8 @@ impl Panel {
                 next_scheduled: 1,
                 bindings: Vec::new(),
                 geometry_changed: Vec::new(),
+                animating: Vec::new(),
+                layout_text_scale: 0.0,
                 structure_version: 1,
             }),
             scale: Cell::new(1.0),
@@ -387,6 +396,12 @@ impl PanelInner {
     pub fn request_repaint(&self) {
         self.st.borrow_mut().repaint = true;
     }
+    /// World transforms changed (scroll offsets, transform properties): recomputed on the next update.
+    pub fn request_transforms(&self) {
+        let mut st = self.st.borrow_mut();
+        st.transform_dirty = true;
+        st.repaint = true;
+    }
     pub fn request_style(&self) {
         let mut st = self.st.borrow_mut();
         st.style_dirty = true;
@@ -396,6 +411,19 @@ impl PanelInner {
         self.root.mark_dirty_style();
         self.overlay.mark_dirty_style();
         self.request_style();
+        self.invalidate_all_layout();
+    }
+    /// Drops every kept measurement and layout result.
+    fn invalidate_all_layout(&self) {
+        for r in [self.root, self.overlay] {
+            r.visit_live(&mut |e| {
+                let node = node_of(e);
+                let mut d = node.d.borrow_mut();
+                d.measure_cache.clear();
+                d.flex.dirty = true;
+            });
+        }
+        self.request_layout();
     }
 
     // -------------------------------------------------------------- scheduling
@@ -478,24 +506,53 @@ impl PanelInner {
     // -------------------------------------------------------------- update: style, transitions, layout
 
     fn restyle(&self) {
-        self.st.borrow_mut().style_passes += 1;
+        {
+            // Cleared first: restyle callbacks that dirty other elements ask for another pass.
+            let mut st = self.st.borrow_mut();
+            st.style_passes += 1;
+            st.style_dirty = false;
+        }
         let mut sheets = self.theme_sheets();
-        self.restyle_rec(self.root, None, false, &mut sheets);
-        self.restyle_rec(self.overlay, None, false, &mut sheets);
-        self.st.borrow_mut().style_dirty = false;
+        self.restyle_rec(self.root, None, false, false, &mut sheets);
+        self.restyle_rec(self.overlay, None, false, false, &mut sheets);
     }
 
-    fn restyle_rec(&self, e: Element, parent: Option<&ComputedStyle>, force: bool, sheets: &mut Vec<Rc<StyleSheet>>) {
+    /// Restyles the dirty elements under `e`. `force`: the parent's inherited properties changed;
+    /// `parent_changed`: the parent's style changed (for children that `inherit` other properties).
+    fn restyle_rec(
+        &self,
+        e: Element,
+        parent: Option<&ComputedStyle>,
+        force: bool,
+        parent_changed: bool,
+        sheets: &mut Vec<Rc<StyleSheet>>,
+    ) {
         let node = node_of(e);
+        let (dirty, child_dirty) = {
+            let d = node.d.borrow();
+            (force || d.style_dirty || (parent_changed && d.style_uses_parent), d.child_style_dirty)
+        };
+        if !dirty && !child_dirty {
+            return;
+        }
         let n = sheets.len();
         sheets.extend(node.d.borrow().sheets.iter().cloned());
         let mut force_children = false;
-        let dirty = node.d.borrow().style_dirty;
-        if force || dirty {
+        let mut old_style = None;
+        if dirty {
             let old = node.d.borrow().style.clone();
-            let mut target = compute_style(e, parent, sheets);
+            let (mut target, uses_parent) = compute_style_ex(e, parent, sheets);
+            // Same custom properties: keep sharing them (a new map would restyle the whole subtree).
+            if let (Some(a), Some(b)) = (&old.variables, &target.variables)
+                && !Rc::ptr_eq(a, b)
+                && a == b
+            {
+                target.variables = Some(a.clone());
+            }
             let (has_style, time) = (node.d.borrow().has_style, self.time());
-            if has_style {
+            let animated =
+                has_style && (!target.transition_property.is_empty() || !node.d.borrow().transitions.is_empty());
+            if animated {
                 // Transitions: animate the properties listed in the new style that changed.
                 let mut transitions = std::mem::take(&mut node.d.borrow_mut().transitions);
                 for pi in 0..Prop::COUNT {
@@ -552,63 +609,112 @@ impl PanelInner {
                     }
                     set_animatable(&mut target, p, &from);
                 }
+                let running = !transitions.is_empty();
                 node.d.borrow_mut().transitions = transitions;
+                if running {
+                    let mut st = self.st.borrow_mut();
+                    if !st.animating.contains(&e) {
+                        st.animating.push(e);
+                    }
+                }
             }
             force_children = !has_style || inherited_differ(&old, &target);
+            let relayout = !has_style || layout_differs(&old, &target);
+            let moved = transform_differs(&old, &target);
             {
                 let mut d = node.d.borrow_mut();
                 d.style = Rc::new(target);
                 d.has_style = true;
                 d.style_dirty = false;
-                d.measure_cache.clear();
+                d.style_uses_parent = uses_parent;
+                if relayout {
+                    d.measure_cache.clear();
+                }
+            }
+            if relayout {
+                e.invalidate_layout();
             }
             node.kind.on_style_resolved(e);
-            self.st.borrow_mut().layout_dirty = true;
+            {
+                let mut st = self.st.borrow_mut();
+                st.layout_dirty |= relayout;
+                st.transform_dirty |= moved;
+            }
+            old_style = Some(old);
         }
+        node.d.borrow_mut().child_style_dirty = false;
         let style = node.d.borrow().style.clone();
-        let children = node.d.borrow().children.clone();
-        for c in children {
-            self.restyle_rec(c, Some(&style), force_children, sheets);
+        // Whether the style changed at all, for children that inherit non-inherited properties (rare).
+        let mut changed: Option<bool> = None;
+        let mut i = 0;
+        loop {
+            let c = node.d.borrow().children.get(i).copied();
+            let Some(c) = c else { break };
+            i += 1;
+            let uses_parent = node_of(c).d.borrow().style_uses_parent;
+            let parent_changed =
+                uses_parent && *changed.get_or_insert_with(|| old_style.as_ref().is_some_and(|o| **o != *style));
+            self.restyle_rec(c, Some(&style), force_children, parent_changed, sheets);
         }
         sheets.truncate(n);
+    }
+
+    /// The element's transform relative to its parent: layout position, style transform, scroll offset.
+    fn local_transform(d: &NodeData) -> Affine {
+        let (r, s) = (d.layout, &d.style);
+        let mut local = Affine::translate(r.x, r.y);
+        let tx = s.translate[0].resolve(r.w);
+        let ty = s.translate[1].resolve(r.h);
+        if s.rotate != 0.0 || s.scale.x != 1.0 || s.scale.y != 1.0 {
+            let ox = s.origin[0].resolve(r.w);
+            let oy = s.origin[1].resolve(r.h);
+            local = local
+                * Affine::translate(ox + tx, oy + ty)
+                * Affine::rotate(s.rotate)
+                * Affine::scale(s.scale.x, s.scale.y)
+                * Affine::translate(-ox, -oy);
+        } else if tx != 0.0 || ty != 0.0 {
+            local = local * Affine::translate(tx, ty);
+        }
+        let et = d.extra_translate;
+        if et.x != 0.0 || et.y != 0.0 {
+            local = local * Affine::translate(et.x, et.y);
+        }
+        local
     }
 
     fn read_layout(&self, e: Element, parent_world: Affine, results: &[(Rect, [f32; 4])], idx: &mut usize) {
         let node = node_of(e);
         let (r, pb) = results[*idx];
         *idx += 1;
-        let (changed, world, children) = {
+        let (changed, world, count) = {
             let mut d = node.d.borrow_mut();
             let changed = r != d.layout;
             d.layout = r;
             d.pb = pb;
-            let s = &d.style;
-            let mut local = Affine::translate(r.x, r.y);
-            let tx = s.translate[0].resolve(r.w);
-            let ty = s.translate[1].resolve(r.h);
-            if s.rotate != 0.0 || s.scale.x != 1.0 || s.scale.y != 1.0 {
-                let ox = s.origin[0].resolve(r.w);
-                let oy = s.origin[1].resolve(r.h);
-                local = local
-                    * Affine::translate(ox + tx, oy + ty)
-                    * Affine::rotate(s.rotate)
-                    * Affine::scale(s.scale.x, s.scale.y)
-                    * Affine::translate(-ox, -oy);
-            } else if tx != 0.0 || ty != 0.0 {
-                local = local * Affine::translate(tx, ty);
-            }
-            let et = d.extra_translate;
-            if et.x != 0.0 || et.y != 0.0 {
-                local = local * Affine::translate(et.x, et.y);
-            }
-            d.world = parent_world * local;
-            (changed, d.world, d.children.clone())
+            d.world = parent_world * Self::local_transform(&d);
+            (changed, d.world, d.children.len())
         };
         if changed {
             self.queue_geometry_changed(e);
         }
-        for c in children {
+        for i in 0..count {
+            let c = node.d.borrow().children[i];
             self.read_layout(c, world, results, idx);
+        }
+    }
+
+    /// World transforms from the current layout (no layout pass).
+    fn update_world(e: Element, parent_world: Affine) {
+        let node = node_of(e);
+        let (world, count) = {
+            let mut d = node.d.borrow_mut();
+            d.world = parent_world * Self::local_transform(&d);
+            (d.world, d.children.len())
+        };
+        for i in 0..count {
+            let c = node.d.borrow().children[i];
+            Self::update_world(c, world);
         }
     }
 
@@ -616,6 +722,7 @@ impl PanelInner {
         let size = {
             let mut st = self.st.borrow_mut();
             st.layout_passes += 1;
+            st.transform_dirty = false;
             st.size
         };
         for r in [self.root, self.overlay] {
@@ -628,10 +735,23 @@ impl PanelInner {
             st.layout_dirty = false;
             std::mem::take(&mut st.geometry_changed)
         };
+        if !changed.is_empty() {
+            self.st.borrow_mut().repaint = true;
+        }
         for e in changed {
-            if e.is_alive() {
-                let mut ev = Event::new(EventType::GeometryChanged);
+            if !e.is_alive() {
+                continue;
+            }
+            let mut ev = Event::new(EventType::GeometryChanged);
+            if e.has_callback(EventType::GeometryChanged) || geometry_trickle_used() {
                 e.send_event(&mut ev);
+            } else {
+                // Nobody listens (the event does not bubble): only the element's default action.
+                ev.target = Some(e);
+                ev.current_target = Some(e);
+                ev.phase = 2;
+                ev.local_position = e.world_to_local(ev.position);
+                e.handle_event(&mut ev);
             }
         }
     }
@@ -662,6 +782,11 @@ impl PanelInner {
             self.st.borrow_mut().repaint = true;
         }
         self.poll_bindings();
+        let ts = self.text_scale();
+        if self.st.borrow().layout_text_scale != ts {
+            self.st.borrow_mut().layout_text_scale = ts;
+            self.invalidate_all_layout();
+        }
         for _ in 0..3 {
             if !self.st.borrow().style_dirty {
                 break;
@@ -670,12 +795,15 @@ impl PanelInner {
         }
         // Transitions.
         let time = self.time();
-        let mut tick = |e: Element| {
-            let node = node_of(e);
-            if node.d.borrow().transitions.is_empty() {
-                return;
+        let animating = std::mem::take(&mut self.st.borrow_mut().animating);
+        let mut still = Vec::with_capacity(animating.len());
+        for e in animating {
+            let Some(node) = try_node(e.handle()) else { continue };
+            if node.d.borrow().transitions.is_empty() || !std::ptr::eq(node.d.borrow().panel.as_ptr(), self.me.as_ptr())
+            {
+                continue;
             }
-            let mut layout = false;
+            let (mut layout, mut moved) = (false, false);
             {
                 let mut d = node.d.borrow_mut();
                 let mut transitions = std::mem::take(&mut d.transitions);
@@ -690,21 +818,26 @@ impl PanelInner {
                     let v: [f32; 4] = std::array::from_fn(|i| tr.from[i] + (tr.to[i] - tr.from[i]) * k);
                     set_animatable(style, tr.prop, &v);
                     layout |= affects_layout(tr.prop);
+                    moved |= affects_transform(tr.prop);
                     t < 1.0
                 });
+                if !transitions.is_empty() {
+                    still.push(e);
+                }
                 d.transitions = transitions;
                 if layout {
                     d.measure_cache.clear();
                 }
             }
-            let mut st = self.st.borrow_mut();
             if layout {
-                st.layout_dirty = true;
+                e.invalidate_layout();
             }
+            let mut st = self.st.borrow_mut();
+            st.layout_dirty |= layout;
+            st.transform_dirty |= moved;
             st.repaint = true;
-        };
-        self.root.visit(&mut tick);
-        self.overlay.visit(&mut tick);
+        }
+        self.st.borrow_mut().animating.extend(still);
         for _ in 0..3 {
             let (style_dirty, layout_dirty) = {
                 let st = self.st.borrow();
@@ -719,6 +852,11 @@ impl PanelInner {
             if self.st.borrow().layout_dirty {
                 self.do_layout();
             }
+        }
+        if self.st.borrow().transform_dirty {
+            self.st.borrow_mut().transform_dirty = false;
+            Self::update_world(self.root, Affine::IDENTITY);
+            Self::update_world(self.overlay, Affine::IDENTITY);
         }
     }
 
@@ -751,24 +889,26 @@ impl PanelInner {
 
     fn pick_in(&self, e: Element, p: Vec2) -> Option<Element> {
         let node = node_of(e);
-        let (s, layout, picking, children) = {
+        let (display_none, overflow_hidden, hidden, layout, picking, world, count) = {
             let d = node.d.borrow();
-            (d.style.clone(), d.layout, d.picking_mode, d.children.clone())
+            let s = &d.style;
+            (s.display_none, s.overflow_hidden, s.hidden, d.layout, d.picking_mode, d.world, d.children.len())
         };
-        if s.display_none {
+        if display_none {
             return None;
         }
-        let l = e.world_to_local(p);
+        let l = world.inverse().apply(p);
         let inside = l.x >= 0.0 && l.y >= 0.0 && l.x < layout.w && l.y < layout.h;
-        if s.overflow_hidden && !inside {
+        if overflow_hidden && !inside {
             return None;
         }
-        for c in children.iter().rev() {
-            if let Some(hit) = self.pick_in(*c, p) {
+        for i in (0..count).rev() {
+            let c = node.d.borrow().children.get(i).copied();
+            if let Some(hit) = c.and_then(|c| self.pick_in(c, p)) {
                 return Some(hit);
             }
         }
-        (inside && !s.hidden && picking == PickingMode::Position).then_some(e)
+        (inside && !hidden && picking == PickingMode::Position).then_some(e)
     }
 
     pub fn pick(&self, p: Vec2) -> Option<Element> {

@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, point};
@@ -43,7 +44,14 @@ pub struct FontAtlas {
     /// The font (for kerning) and its font-unit -> pixel scale.
     font: Option<FontArc>,
     scale: f32,
+    /// Fast paths for text layout: the glyphs of code points below 128, and the kerning of printable ASCII
+    /// pairs (`ASCII_KERN` x `ASCII_KERN`, pixels).
+    ascii: Vec<Option<GlyphInfo>>,
+    ascii_kern: Vec<f32>,
 }
+
+/// Printable ASCII (0x20..0x7F) has a kerning table.
+const ASCII_KERN: usize = 96;
 
 impl fmt::Debug for FontAtlas {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,11 +68,22 @@ impl fmt::Debug for FontAtlas {
 impl FontAtlas {
     /// The glyph of a code point, or of '?' when the font lacks it.
     pub fn glyph(&self, cp: u32) -> Option<&GlyphInfo> {
+        if let Some(g) = self.ascii.get(cp as usize) {
+            return g.as_ref().or_else(|| self.ascii[b'?' as usize].as_ref());
+        }
         self.glyphs.get(&cp).or_else(|| self.glyphs.get(&('?' as u32)))
     }
 
     /// Kerning adjustment between two code points, in pixels.
     pub fn kerning(&self, a: u32, b: u32) -> f32 {
+        let (ia, ib) = (a.wrapping_sub(0x20) as usize, b.wrapping_sub(0x20) as usize);
+        if ia < ASCII_KERN && ib < ASCII_KERN && !self.ascii_kern.is_empty() {
+            return self.ascii_kern[ia * ASCII_KERN + ib];
+        }
+        self.kerning_slow(a, b)
+    }
+
+    fn kerning_slow(&self, a: u32, b: u32) -> f32 {
         let Some(font) = &self.font else { return 0.0 };
         let id = |c: u32| char::from_u32(c).map(|c| font.glyph_id(c)).unwrap_or(GlyphId(0));
         font.kern_unscaled(id(a), id(b)) * self.scale
@@ -81,6 +100,7 @@ pub struct FontLibrary {
 }
 
 static LIBRARY: LazyLock<Mutex<FontLibrary>> = LazyLock::new(|| Mutex::new(FontLibrary::default()));
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_KEY: &str = "builtin:Default";
 
@@ -123,6 +143,12 @@ impl FontLibrary {
     pub fn clear(&mut self) {
         self.fonts.clear();
         self.atlases.clear();
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bumped whenever atlases handed out may be replaced (`clear`): callers that keep atlases drop them.
+    pub fn generation() -> u64 {
+        GENERATION.load(Ordering::Relaxed)
     }
 
     fn load(&mut self, db: Option<&AssetDatabase>, font_ref: &str) -> Option<FontArc> {
@@ -262,6 +288,14 @@ fn build_atlas(font: FontArc, pixel_size: i32) -> Option<FontAtlas> {
             ..Default::default()
         };
         let (asc, desc, gap) = (font.ascent_unscaled(), font.descent_unscaled(), font.line_gap_unscaled());
+        let ascii = (0..128u32).map(|cp| infos.get(&cp).copied()).collect();
+        let ids: Vec<GlyphId> = (0..ASCII_KERN as u32).map(|i| font.glyph_id(char::from(0x20 + i as u8))).collect();
+        let mut ascii_kern = vec![0.0; ASCII_KERN * ASCII_KERN];
+        for (ia, &ga) in ids.iter().enumerate() {
+            for (ib, &gb) in ids.iter().enumerate() {
+                ascii_kern[ia * ASCII_KERN + ib] = font.kern_unscaled(ga, gb) * scale;
+            }
+        }
         return Some(FontAtlas {
             pixel_size,
             ascent: asc * scale,
@@ -271,6 +305,8 @@ fn build_atlas(font: FontArc, pixel_size: i32) -> Option<FontAtlas> {
             glyphs: infos,
             font: Some(font),
             scale,
+            ascii,
+            ascii_kern,
         });
     }
     None
