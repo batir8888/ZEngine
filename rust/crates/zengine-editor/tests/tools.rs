@@ -186,6 +186,13 @@ fn graphics_api_list_applies_with_a_restart_dialog() {
     toggle.set_value(false, true);
     app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
     assert!(app.graphics_api_draft[0].1);
+    if supported.len() == 1 {
+        // A single API (Linux: Vulkan, macOS: Metal): nothing to change, nothing to apply.
+        assert!(!apply.enabled_self());
+        assert_eq!(app.prefs.graphics_apis, supported);
+        app.shutdown();
+        return;
+    }
     // Apply stores the enabled APIs in order and asks for a restart; Later keeps the editor running.
     click(button(root, "Apply"));
     app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
