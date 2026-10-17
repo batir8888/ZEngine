@@ -58,7 +58,7 @@
 * Windows 10/11 x64 с GPU Direct3D 12 или Vulkan (основная платформа); Linux и macOS собираются, но пока не проверены
 * Rust 1.99.1 (`rustup`), .NET 10 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
-  (dxc.exe из Windows SDK собран без SPIR-V)
+  (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Linux](#linux)
 * Доступ в интернет при первой сборке (crates.io, NuGet-пакет Roslyn)
 
 ## Сборка
@@ -102,6 +102,62 @@ headless-режиме, без окна и swap chain (`--headless --bench out.js
 профайлера CPU/GPU, draw calls, аллокации C#, время старта и загрузки сцены), а также микробенчмарки подсистем
 (`cargo test --release -p zengine-engine --test bench_micro`, JSON в `ZENGINE_BENCH_MICRO_OUT`). GPU-треки — время между
 таймстемпами прохода, в CPU-bound кадре они включают простой GPU.
+
+### Linux
+
+Сборка на Linux (x86_64, X11 или Wayland, GPU с Vulkan) пока не проверялась на реальной машине — если что-то
+не собирается, это ожидаемо, сообщайте.
+
+1. Системные пакеты: компилятор C и `pkg-config`, заголовки ALSA (звук, cpal) и libudev (геймпады, gilrs),
+   драйвер Vulkan. Debian / Ubuntu:
+
+   ```bash
+   sudo apt install build-essential pkg-config libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 dotnet-sdk-10.0
+   ```
+
+   Fedora:
+
+   ```bash
+   sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel systemd-devel vulkan-loader mesa-vulkan-drivers libxkbcommon-x11 dotnet-sdk-10.0
+   ```
+
+   Если в репозиториях дистрибутива нет .NET 10, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
+2. Rust через [rustup](https://rustup.rs); нужная версия (1.99.1) подтянется сама по `rust/rust-toolchain.toml`.
+3. DXC с выводом SPIR-V: из того же релиза, что берёт `scripts/fetch-dxc.ps1`
+   ([v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)), скачайте архив
+   `linux_dxc_*.x86_64.tar.gz` и распакуйте в `rust/.dxc`, чтобы получилось `rust/.dxc/bin/dxc`:
+
+   ```bash
+   mkdir -p rust/.dxc && tar -xzf ~/Downloads/linux_dxc_*.x86_64.tar.gz -C rust/.dxc
+   ```
+
+   Вместо этого можно указать путь к `dxc` в переменной `ZENGINE_DXC` или положить его в `PATH`.
+4. Сборка и тесты:
+
+   ```bash
+   cd rust
+   cargo build --release
+   cargo test --workspace
+   ```
+
+   Результат: `rust/target/release/zengine-editor` и `zengine-player`.
+5. Переносимая папка `dist/` — тем же скриптом через PowerShell 7 (`pwsh`, пакет `powershell`), он сам выбирает
+   `linux-x64` для управляемого слоя:
+
+   ```bash
+   pwsh scripts/dist.ps1
+   ```
+
+   Без `pwsh` при запуске из `rust/target/release` соберите управляемый слой вручную и укажите его через
+   `ZENGINE_MANAGED_DIR`:
+
+   ```bash
+   dotnet publish managed/ZEngine/ZEngine.csproj -c Release -r linux-x64 --self-contained false -o rust/target/release/managed
+   mkdir -p rust/target/release/fonts && cp assets/fonts/Roboto-Medium.ttf rust/target/release/fonts/DefaultFont.ttf
+   ZENGINE_MANAGED_DIR=$PWD/rust/target/release/managed rust/target/release/zengine-editor
+   ```
+
+Скрипт бенчмарков `scripts/bench.cmd` есть только для Windows.
 
 ## Запуск
 
