@@ -21,13 +21,14 @@ $rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux
 
 Write-Host "=== Rust: zengine-editor, zengine-player ($Config)"
 $cargoArgs = @("build", "-p", "zengine-editor", "-p", "zengine-player")
-if ($Config -eq "Release") { $cargoArgs += "--release" }
+# Release uses the dist profile (fat LTO, see rust/Cargo.toml).
+if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
 Push-Location (Join-Path $root "rust")
 try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally { Pop-Location }
-$target = Join-Path $root ("rust/target/" + $Config.ToLower())
+$target = Join-Path $root ("rust/target/" + $(if ($Config -eq "Release") { "dist" } else { "debug" }))
 
 New-Item -ItemType Directory -Force $Prefix | Out-Null
 foreach ($name in "zengine-editor", "zengine-player") {

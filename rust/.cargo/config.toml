@@ -1,0 +1,4 @@
+# rust-lld links the large debug executables faster than MSVC link.exe; it ships with the toolchain, so nothing has to
+# be installed. The `.res` icon from build-support/win_icon.rs is a regular input for it, as for link.exe.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

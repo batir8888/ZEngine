@@ -50,5 +50,28 @@ cpal = "0.18"
 ab_glyph = "0.2"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
 
+# Dev builds: our crates get light optimization (opt-level 1 compiles and links no slower than 0 here, and runs scenes,
+# UI and spawning 5-20x faster); dependencies (wgpu, naga, rapier, symphonia, image...) are fully optimized once and
+# cached, keeping only line tables (backtraces, crash reports), which also keeps the PDBs and link times small. Build
+# scripts and proc macros (serde derive) run optimized. To step through a crate in a debugger with every variable
+# visible, temporarily add `[profile.dev.package.<crate>] opt-level = 0`.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+opt-level = 3
+
+# Release: fast to rebuild (benchmarks, release-mode tests).
 [profile.release]
 debug = "line-tables-only"
+
+# Shipped binaries (scripts/dist.ps1): whole-program LTO in a single codegen unit, 5-25% faster than release (up to 2x
+# on hot calls across crates) and a smaller executable, at several minutes per build.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
