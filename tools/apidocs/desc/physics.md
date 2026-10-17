@@ -1,10 +1,10 @@
-@@ PrismEngine.Rigidbody
+@@ ZEngine.Rigidbody
 # sealed class Rigidbody : Component
 summary: Компонент твёрдого тела 3D-физики: подчиняет объект симуляции (гравитация, силы, столкновения) или, в режиме `isKinematic`, позволяет двигать объект из кода, толкая другие тела.
 remarks: Тело создаётся, только если на том же объекте есть хотя бы один включённый `Collider` (или Terrain); без коллайдера `Rigidbody` не симулируется, `velocity` возвращает `Vector3.zero`, а силы отбрасываются. Коллайдер без `Rigidbody` образует статическое тело. Силы и скорость действуют только на динамическое тело (не `isKinematic`); для кинематического они игнорируются. Изменение `position`/`rotation` у динамического тела телепортирует его и обнуляет линейную и угловую скорость. Силы с режимом `Force`/`Acceleration` действуют один шаг физики, поэтому вызывайте их из `FixedUpdate`. Центр масс для `AddForceAtPosition` и `GetPointVelocity` — это позиция `Transform` (`worldCenterOfMass`), а не вычисленный по форме.
 example: Движение и прыжок
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class BallController : MonoBehaviour
 {
@@ -35,7 +35,7 @@ public class BallController : MonoBehaviour
 ```
 example: Взрыв, отталкивающий тела вокруг
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Explosion : MonoBehaviour
 {
@@ -104,13 +104,13 @@ GetPointVelocity: Возвращает скорость точки тела, з�
 # public Vector3 GetRelativePointVelocity(Vector3 relativePoint)
 GetRelativePointVelocity: Возвращает скорость точки тела, заданной в локальных координатах объекта.
 
-@@ PrismEngine.Collider
+@@ ZEngine.Collider
 # class Collider : Component
 summary: Базовый класс 3D-коллайдеров (`BoxCollider`, `SphereCollider`, `CapsuleCollider`, `MeshCollider`): общие параметры формы контакта и режим триггера.
 remarks: Коллайдер без `Rigidbody` на том же объекте — статический; для объекта, который часто двигается, добавьте кинематический `Rigidbody`. Размеры коллайдеров умножаются на мировой масштаб объекта. Матрица столкновений слоёв задаётся в Project Settings, на запросы (`Physics.Raycast` и др.) она не влияет — там работает только маска слоёв.
 example: Триггерная зона и сбор предметов
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Pickup : MonoBehaviour
 {
@@ -137,7 +137,7 @@ friction: Трение поверхности (по умолчанию 0.5).
 # public float bounciness { get; set; }
 bounciness: Упругость, коэффициент восстановления от 0 (нет отскока) до 1 (по умолчанию 0).
 
-@@ PrismEngine.BoxCollider
+@@ ZEngine.BoxCollider
 # sealed class BoxCollider : Collider
 summary: Коллайдер в форме прямоугольного параллелепипеда.
 members:
@@ -148,7 +148,7 @@ center: Центр коробки в локальных координатах �
 # public Vector3 size { get; set; }
 size: Размер коробки по трём осям в локальных единицах (по умолчанию (1, 1, 1)); умножается на мировой масштаб объекта.
 
-@@ PrismEngine.SphereCollider
+@@ ZEngine.SphereCollider
 # sealed class SphereCollider : Collider
 summary: Коллайдер в форме сферы.
 members:
@@ -157,7 +157,7 @@ members:
 # public float radius { get; set; }
 radius: Радиус сферы в локальных единицах (по умолчанию 0.5); умножается на наибольшую из абсолютных компонент масштаба объекта.
 
-@@ PrismEngine.CapsuleCollider
+@@ ZEngine.CapsuleCollider
 # sealed class CapsuleCollider : Collider
 summary: Коллайдер в форме капсулы, вытянутой вдоль локальной оси Y.
 members:
@@ -168,7 +168,7 @@ radius: Радиус цилиндра и полусфер капсулы (по �
 # public float height { get; set; }
 height: Полная высота капсулы вместе с полусферами (по умолчанию 2); масштабируется по оси Y.
 
-@@ PrismEngine.MeshCollider
+@@ ZEngine.MeshCollider
 # sealed class MeshCollider : Collider
 summary: Коллайдер по форме меша: точный по треугольникам у статических тел или выпуклая оболочка.
 remarks: Точный (невыпуклый) коллайдер работает только у статических тел. У движущегося тела (с `Rigidbody`) всегда строится выпуклая оболочка (около 40 вершин), независимо от `convex`.
@@ -180,13 +180,13 @@ sharedMesh: Ссылка на меш-ассет строкой; пустая с�
 # public bool convex { get; set; }
 convex: true, если используется выпуклая оболочка меша (по умолчанию true); false — точная треугольная геометрия, только для статических тел.
 
-@@ PrismEngine.CharacterController
+@@ ZEngine.CharacterController
 # sealed class CharacterController : Component
 summary: Капсульный контроллер персонажа, который двигается вызовами `Move`/`SimpleMove` со скольжением по поверхностям, подъёмом по ступеням и ограничением уклона, без участия силовой симуляции.
 remarks: Контроллер работает без `Rigidbody`. Тело создаётся при следующем шаге физики, поэтому сразу после `AddComponent` `Move` вернёт `CollisionFlags.None`. Динамические тела при касании толкаются. Контроллер сообщает о перекрытии триггеров (`OnTriggerEnter`/`OnTriggerExit`); `OnCollisionEnter` для него не вызывается. Центр капсулы доступен только в Inspector. `skinWidth` в текущей реализации не влияет на движение.
 example: Ходьба и прыжок
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Walker : MonoBehaviour
 {
@@ -240,13 +240,13 @@ Move: Двигает контроллер на смещение `motion` (в м�
 # public bool SimpleMove(Vector3 speed)
 SimpleMove: Двигает контроллер по горизонтали со скоростью `speed` (единиц/с; компонента Y игнорируется), добавляя смещение `gravity * deltaTime` за вызов без накопления вертикальной скорости. Возвращает `isGrounded`.
 
-@@ PrismEngine.Joint
+@@ ZEngine.Joint
 # abstract class Joint : Component
 summary: Базовый класс 3D-суставов (`FixedJoint`, `HingeJoint`, `SpringJoint`), связывающих тело своего объекта с другим телом или с точкой мира.
 remarks: Сустав создаётся между телом своего объекта и `connectedBody`; без `connectedBody` второй конец закреплён в мире. У обоих объектов должно быть тело физики (`Collider`). Точка крепления (`anchor`) и ось шарнира задаются в Inspector, из C# недоступны. Изменение параметров во время игры пересоздаёт сустав.
 example: Подвешивание объекта на пружине к телу
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Tether : MonoBehaviour
 {
@@ -271,14 +271,14 @@ connectedBody: Тело, к которому присоединён сустав
 # public bool enableCollision { get; set; }
 enableCollision: true, если связанные суставом тела могут сталкиваться друг с другом (по умолчанию false).
 
-@@ PrismEngine.FixedJoint
+@@ ZEngine.FixedJoint
 # sealed class FixedJoint : Joint
 summary: Жёсткое соединение: тела закрепляются друг относительно друга (сварка), как одно твёрдое тело.
 members:
 # public FixedJoint()
 .ctor: Создаёт жёсткий сустав.
 
-@@ PrismEngine.HingeJoint
+@@ ZEngine.HingeJoint
 # sealed class HingeJoint : Joint
 summary: Шарнирный сустав: тело может вращаться вокруг одной оси (дверь, колесо), опционально в пределах углов.
 remarks: Ось вращения и точка крепления задаются в Inspector. Углы пределов ограничиваются диапазоном: нижний −178…0, верхний 0…178 градусов.
@@ -292,7 +292,7 @@ minAngle: Нижний предел угла в градусах (по умол�
 # public float maxAngle { get; set; }
 maxAngle: Верхний предел угла в градусах (по умолчанию 45; значение сужается до диапазона 0…178).
 
-@@ PrismEngine.SpringJoint
+@@ ZEngine.SpringJoint
 # sealed class SpringJoint : Joint
 summary: Пружинный сустав (distance-сустав): удерживает точки тел на расстоянии, как пружина, канат или жёсткая штанга.
 remarks: Режим зависит от параметров: при `frequency > 0` — упругая пружина с пределами длины; при `frequency = 0` и `maxDistance > minDistance` — канат (свободен между пределами, без силы пружины); иначе — жёсткая штанга длины покоя. Длина покоя — расстояние между точками в момент создания сустава.
@@ -308,13 +308,13 @@ minDistance: Минимальная длина; 0 означает длину п
 # public float maxDistance { get; set; }
 maxDistance: Максимальная длина; 0 означает длину покоя (расстояние при создании).
 
-@@ PrismEngine.Physics
+@@ ZEngine.Physics
 # static class Physics
 summary: Статический доступ к 3D-физике: гравитация и запросы к сцене — лучи, развёртки форм (cast) и проверки пересечений.
 remarks: **Маска слоёв.** Параметр `layerMask` — битовая маска: бит `i` включает слой `i` (`1 << layer`, `LayerMask.GetMask("Ground")`, инверсия — `~mask`). Значение по умолчанию `Physics.DefaultRaycastLayers` (-1) включает все 32 слоя, в том числе `Ignore Raycast`. Матрица столкновений на запросы не влияет. **Триггеры.** По умолчанию триггер-коллайдеры игнорируются; чтобы их учесть, передайте `queryTriggers = true` или `QueryTriggerInteraction.Collide` (`UseGlobal` равно `Ignore`: глобальной настройки нет). **Промах.** При отсутствии попадания методы возвращают `false`, а `out RaycastHit hit` получает `default` (нулевые `point`/`normal`/`distance`, `gameObject == null`). **Направление и дальность.** `direction` нормализуется внутри; нулевой вектор даёт промах. `maxDistance` равное бесконечности (по умолчанию) или `<= 0` трактуется как 100 000 единиц. **Результаты.** Варианты `*All` возвращают по одному (ближайшему) попаданию на объект, по возрастанию расстояния, не более 256; `Overlap*` — по одному `Collider` на объект (первый коллайдер объекта), не более 64 для `OverlapSphere`/`OverlapBox` и 256 для `OverlapCapsule`. Вне Play-режима `Raycast` ищет по мешам рендереров без учёта масок и триггеров, остальные запросы ничего не находят.
 example: Выбор объекта кликом мыши
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ClickSelector : MonoBehaviour
 {
@@ -335,7 +335,7 @@ public class ClickSelector : MonoBehaviour
 ```
 example: Проверка пола и обзор вокруг
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Sensors : MonoBehaviour
 {
@@ -410,7 +410,7 @@ CapsuleCastAll: Возвращает все попадания развёртк�
 # public static void RaycastBatch(ReadOnlySpan<RaycastCommand> commands, Span<RaycastHit> results)
 RaycastBatch: Выполняет набор лучей и записывает ближайшее попадание команды `i` в `results[i]` (`default`, если попадания нет); обрабатывается минимум из длин обоих массивов, выполняется последовательно.
 
-@@ PrismEngine.RaycastHit
+@@ ZEngine.RaycastHit
 # struct RaycastHit
 summary: Результат запроса `Physics.Raycast` и аналогов: точка, нормаль, расстояние и объект попадания.
 remarks: Это структура: при промахе запросы записывают `default` (нулевые векторы, `gameObject == null`). `collider` и `rigidbody` находятся по объекту попадания: `collider` — первый `Collider` объекта (при нескольких коллайдерах не обязательно тот, в который попал луч), `rigidbody` — `Rigidbody` того же объекта (не родителя). У попавшего в `CharacterController` или Terrain `collider` равен null, а `gameObject` задан.
@@ -430,7 +430,7 @@ collider: Первый `Collider` объекта попадания; null, ес�
 # public Rigidbody? rigidbody { get; }
 rigidbody: `Rigidbody` объекта попадания; null, если его нет.
 
-@@ PrismEngine.RaycastCommand
+@@ ZEngine.RaycastCommand
 # struct RaycastCommand
 summary: Описание одного луча для пакетного запроса `Physics.RaycastBatch`.
 members:
@@ -447,13 +447,13 @@ layerMask: Маска слоёв: бит `i` включает слой `i`.
 # public bool queryTriggers
 queryTriggers: true, если луч должен попадать в триггеры (по умолчанию false).
 
-@@ PrismEngine.Collision
+@@ ZEngine.Collision
 # sealed class Collision
 summary: Данные столкновения, передаваемые в `OnCollisionEnter(Collision)` и `OnCollisionExit(Collision)`; описывают второго участника.
 remarks: Сообщения приходят обоим участникам; `Collision` всегда описывает другой объект. Есть только `Enter` и `Exit` (нет `Stay`). В текущей реализации `contacts` содержит не более одной точки (при выходе — пусто). Нормаль контакта в 3D направлена от получателя сообщения к другому объекту (в `Collision2D` — наоборот).
 example: Реакция на удар
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class ImpactDamage : MonoBehaviour
 {
@@ -484,7 +484,7 @@ relativeVelocity: Относительная скорость тел в моме
 # public ContactPoint[] contacts { get; }
 contacts: Точки контакта; в текущей реализации не более одной (пустой массив, если данных нет).
 
-@@ PrismEngine.ContactPoint
+@@ ZEngine.ContactPoint
 # struct ContactPoint
 summary: Точка контакта двух коллайдеров: положение и нормаль.
 members:
@@ -493,7 +493,7 @@ point: Точка контакта в мировых координатах.
 # public Vector3 normal
 normal: Нормаль контакта (мировые координаты); направлена от получателя сообщения к другому объекту.
 
-@@ PrismEngine.ForceMode
+@@ ZEngine.ForceMode
 # enum ForceMode
 summary: Способ применения силы или момента в `Rigidbody.AddForce`/`AddTorque`: непрерывное или мгновенное воздействие, с учётом массы или без.
 members:
@@ -506,7 +506,7 @@ VelocityChange: Мгновенное изменение скорости, мас
 # Acceleration = 3
 Acceleration: Непрерывное ускорение (м/с²), масса игнорируется.
 
-@@ PrismEngine.RigidbodyConstraints
+@@ ZEngine.RigidbodyConstraints
 # enum RigidbodyConstraints
 summary: Флаги заморозки движения и вращения `Rigidbody` по осям; комбинируются через `|`.
 members:
@@ -531,7 +531,7 @@ FreezeRotation: Запрещает вращение вокруг всех трё
 # FreezeAll = 126
 FreezeAll: Запрещает и смещение, и вращение по всем осям.
 
-@@ PrismEngine.QueryTriggerInteraction
+@@ ZEngine.QueryTriggerInteraction
 # enum QueryTriggerInteraction
 summary: Режим учёта триггер-коллайдеров в запросах `Physics`, принимающих это перечисление.
 remarks: В запросах, где вместо перечисления есть параметр `bool queryTriggers`, `true` соответствует `Collide`, `false` — `Ignore`.
@@ -543,7 +543,7 @@ Ignore: Запрос не видит триггеры.
 # Collide = 2
 Collide: Запрос попадает в триггеры наравне с обычными коллайдерами.
 
-@@ PrismEngine.CollisionFlags
+@@ ZEngine.CollisionFlags
 # enum CollisionFlags
 summary: Флаги сторон, с которыми контроллер столкнулся при `CharacterController.Move`; комбинируются через `|`.
 members:
@@ -556,13 +556,13 @@ Above: Контроллер упёрся в препятствие сверху 
 # Below = 4
 Below: Контроллер стоит на поверхности (то же, что `isGrounded`).
 
-@@ PrismEngine.Physics2D
+@@ ZEngine.Physics2D
 # static class Physics2D
 summary: Статический доступ к 2D-физике (мир Box2D в плоскости XY): гравитация и запросы — лучи, развёртки и проверки пересечений.
 remarks: **Маска слоёв.** `layerMask` — битовая маска: бит `i` включает слой `i` (`1 << layer`, `LayerMask.GetMask(...)`). Лучи и развёртки (`Raycast`, `RaycastAll`, `Linecast`, `CircleCast`, `BoxCast`) по умолчанию используют `DefaultRaycastLayers` (-5: все слои, кроме `Ignore Raycast`), `Overlap*` — `AllLayers` (-1). **Триггеры.** Запросы не видят триггеры, пока `queriesHitTriggers` равен false (по умолчанию false, в отличие от Unity). **Промах.** Одиночные запросы возвращают `default(RaycastHit2D)`: `collider == null`, неявное приведение к `bool` даёт false, векторы нулевые; `Overlap*` возвращают null или пустой массив. **Направление и дальность.** Нулевое направление даёт промах; бесконечная `distance` (по умолчанию) трактуется как 1 000 000 единиц. Запросы работают только в Play-режиме и видят только коллайдеры 2D.
 example: Проверка земли и обзор вокруг
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Sensors2D : MonoBehaviour
 {
@@ -612,13 +612,13 @@ CircleCast: Протягивает круг радиуса `radius` вдоль `
 # public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance = Infinityf, int layerMask = -5)
 BoxCast: Протягивает прямоугольник (`size`, `angle` в градусах) вдоль `direction` и возвращает ближайшее попадание.
 
-@@ PrismEngine.Rigidbody2D
+@@ ZEngine.Rigidbody2D
 # sealed class Rigidbody2D : Behaviour
 summary: Компонент твёрдого тела 2D-физики: динамическое, кинематическое или статическое тело в плоскости XY с вращением вокруг Z.
 remarks: Тело владеет коллайдерами 2D на своём объекте и на дочерних объектах без собственного `Rigidbody2D` (составное тело). Коллайдеры без `Rigidbody2D` — статические. Позиция берётся из `transform.position` (X, Y), поворот — из `transform.eulerAngles.z`; Z-координата и наклон не изменяются. Силы и скорость работают только в Play-режиме при включённом `simulated`; пока тело не создано, `velocity` возвращает нулевой вектор. Угловые величины — в градусах.
 example: Движение и прыжок платформера
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Mover2D : MonoBehaviour
 {
@@ -684,13 +684,13 @@ WakeUp: Пробуждает тело.
 # public void Sleep()
 Sleep: Усыпляет тело (оно перестанет участвовать в расчёте до воздействия).
 
-@@ PrismEngine.Collider2D
+@@ ZEngine.Collider2D
 # class Collider2D : Behaviour
 summary: Базовый класс 2D-коллайдеров: общие параметры контакта, режим триггера и связь с эффекторами.
 remarks: Коллайдер принадлежит ближайшему `Rigidbody2D` среди своего объекта и предков; без него — статический. Изменение формы во время игры пересоздаёт фигуры коллайдера. Размеры масштабируются по мировому масштабу объекта.
 example: Одностороння платформа
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class OneWayPlatform : MonoBehaviour
 {
@@ -725,7 +725,7 @@ bounciness: Упругость, от 0 до 1 (по умолчанию 0).
 # public Rigidbody2D? attachedRigidbody { get; }
 attachedRigidbody: Ближайший `Rigidbody2D` на объекте коллайдера или его предках; null, если тела нет.
 
-@@ PrismEngine.BoxCollider2D
+@@ ZEngine.BoxCollider2D
 # sealed class BoxCollider2D : Collider2D
 summary: Коллайдер 2D в форме прямоугольника.
 members:
@@ -736,7 +736,7 @@ size: Ширина и высота прямоугольника в локаль�
 # public float edgeRadius { get; set; }
 edgeRadius: Радиус скругления углов (по умолчанию 0); увеличивает размер формы на эту величину по краям.
 
-@@ PrismEngine.CircleCollider2D
+@@ ZEngine.CircleCollider2D
 # sealed class CircleCollider2D : Collider2D
 summary: Коллайдер 2D в форме круга.
 members:
@@ -745,7 +745,7 @@ members:
 # public float radius { get; set; }
 radius: Радиус круга в локальных единицах (по умолчанию 0.5); масштабируется по большей из компонент масштаба X и Y.
 
-@@ PrismEngine.CapsuleCollider2D
+@@ ZEngine.CapsuleCollider2D
 # sealed class CapsuleCollider2D : Collider2D
 summary: Коллайдер 2D в форме капсулы (прямоугольник со скруглёнными концами).
 members:
@@ -756,7 +756,7 @@ size: Размеры капсулы (по умолчанию (0.5, 1)): для `
 # public CapsuleDirection2D direction { get; set; }
 direction: Ориентация капсулы: `Vertical` или `Horizontal`.
 
-@@ PrismEngine.PolygonCollider2D
+@@ ZEngine.PolygonCollider2D
 # sealed class PolygonCollider2D : PointsCollider2D
 summary: Коллайдер 2D в форме многоугольника по списку вершин `points`; допускает вогнутые контуры.
 remarks: Вогнутые и крупные (больше 8 вершин) контуры автоматически разбиваются на выпуклые треугольники. По умолчанию это квадрат со стороной 1.
@@ -764,7 +764,7 @@ members:
 # public PolygonCollider2D()
 .ctor: Создаёт коллайдер-квадрат со стороной 1.
 
-@@ PrismEngine.EdgeCollider2D
+@@ ZEngine.EdgeCollider2D
 # sealed class EdgeCollider2D : PointsCollider2D
 summary: Коллайдер 2D в виде ломаной линии (цепочки отрезков) без заливки; используется для земли и границ.
 remarks: Ломаная разомкнута. Вершины задаются `points`; по умолчанию это отрезок от (−1, 0) до (1, 0).
@@ -774,7 +774,7 @@ members:
 # public float edgeRadius { get; set; }
 edgeRadius: Толщина (радиус) линии (по умолчанию 0): при значении больше нуля отрезки получают скруглённые концы.
 
-@@ PrismEngine.CompositeCollider2D
+@@ ZEngine.CompositeCollider2D
 # sealed class CompositeCollider2D : Behaviour
 summary: Маркер составного коллайдера: предназначен для объединения дочерних коллайдеров в одно тело.
 remarks: В текущей реализации компонент не имеет свойств и не меняет симуляцию: коллайдеры дочерних объектов и так входят в тело ближайшего `Rigidbody2D`. Фактически это заглушка.
@@ -782,7 +782,7 @@ members:
 # public CompositeCollider2D()
 .ctor: Создаёт компонент.
 
-@@ PrismEngine.PointsCollider2D
+@@ ZEngine.PointsCollider2D
 # abstract class PointsCollider2D : Collider2D
 summary: Базовый класс 2D-коллайдеров, форма которых задаётся списком точек (`PolygonCollider2D`, `EdgeCollider2D`).
 members:
@@ -791,13 +791,13 @@ members:
 # public Vector2[] points { get; set; }
 points: Вершины в локальных координатах объекта (смещение `offset` добавляется отдельно). Геттер возвращает копию: после изменения массива присвойте его обратно. Присваивание заменяет форму целиком.
 
-@@ PrismEngine.Collision2D
+@@ ZEngine.Collision2D
 # sealed class Collision2D
 summary: Данные 2D-столкновения, передаваемые в `OnCollisionEnter2D(Collision2D)` и `OnCollisionExit2D(Collision2D)`; описывают другого участника.
 remarks: Сообщения приходят обоим участникам. Есть только `Enter` и `Exit` (нет `Stay`). `contacts` содержит не более одной точки (при выходе — пусто). Нормаль направлена от другого объекта к получателю.
 example: Отскок и урон при падении
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class FallDamage2D : MonoBehaviour
 {
@@ -832,7 +832,7 @@ contactCount: Число точек в `contacts`.
 # public ContactPoint2D GetContact(int index)
 GetContact: Возвращает точку контакта по индексу (`0`…`contactCount - 1`); при выходе за границы выбрасывает `IndexOutOfRangeException`.
 
-@@ PrismEngine.ContactPoint2D
+@@ ZEngine.ContactPoint2D
 # struct ContactPoint2D
 summary: Точка контакта двух 2D-коллайдеров: положение и нормаль.
 members:
@@ -841,7 +841,7 @@ point: Точка контакта в мировых координатах.
 # public Vector2 normal
 normal: Нормаль контакта; направлена от другого объекта к получателю сообщения.
 
-@@ PrismEngine.RaycastHit2D
+@@ ZEngine.RaycastHit2D
 # struct RaycastHit2D
 summary: Результат 2D-запроса (`Physics2D.Raycast`, `Linecast`, `CircleCast`, `BoxCast`): точка, нормаль, расстояние и коллайдер.
 remarks: Приводится к `bool` неявно: `if (Physics2D.Raycast(...))` истинно при попадании. При промахе структура равна `default`: `collider == null`, векторы и числа нулевые.
@@ -863,13 +863,13 @@ rigidbody: `Rigidbody2D`, к которому прикреплён коллай�
 # public static implicit operator bool(RaycastHit2D h)
 operator Implicit: Неявное приведение к `bool`: true, если запрос во что-то попал.
 
-@@ PrismEngine.Joint2D
+@@ ZEngine.Joint2D
 # abstract class Joint2D : Behaviour
 summary: Базовый класс 2D-суставов, соединяющих тело своего объекта с другим телом или с точкой мира.
 remarks: Сустав создаётся при старте Play или включении компонента; параметры в текущей реализации считываются в момент создания, поэтому изменение их во время игры вступает в силу только после выключения компонента (на шаг физики) и повторного включения. Без `connectedBody` второй конец закреплён в мире. Угловые величины — в градусах.
 example: Подвесной мост из шарниров
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class RopeLink : MonoBehaviour
 {
@@ -900,7 +900,7 @@ autoConfigureConnectedAnchor: true, если точка на втором тел
 # public bool enableCollision { get; set; }
 enableCollision: true, если соединённые тела могут сталкиваться друг с другом (по умолчанию false).
 
-@@ PrismEngine.DistanceJoint2D
+@@ ZEngine.DistanceJoint2D
 # sealed class DistanceJoint2D : Joint2D
 summary: Сустав, удерживающий две точки на заданном расстоянии (жёсткая штанга) или не дальше него (канат).
 members:
@@ -911,7 +911,7 @@ distance: Расстояние между точками; отрицательн
 # public bool maxDistanceOnly { get; set; }
 maxDistanceOnly: true, если сустав только ограничивает максимальное расстояние (канат), а не удерживает его жёстко.
 
-@@ PrismEngine.FixedJoint2D
+@@ ZEngine.FixedJoint2D
 # sealed class FixedJoint2D : Joint2D
 summary: Жёсткое соединение двух тел друг с другом (сварка): положение и угол между ними фиксируются.
 remarks: Частота и затухание пружинности настраиваются только в Inspector (по умолчанию жёсткое).
@@ -919,7 +919,7 @@ members:
 # public FixedJoint2D()
 .ctor: Создаёт жёсткий сустав.
 
-@@ PrismEngine.HingeJoint2D
+@@ ZEngine.HingeJoint2D
 # sealed class HingeJoint2D : Joint2D
 summary: Шарнир: тело вращается вокруг точки крепления, опционально с мотором и пределами угла.
 members:
@@ -934,7 +934,7 @@ motor: Параметры мотора: целевая скорость в гр�
 # public JointAngleLimits2D limits { get; set; }
 limits: Пределы угла шарнира в градусах (по умолчанию −45…45); действуют при `useLimits`.
 
-@@ PrismEngine.SliderJoint2D
+@@ ZEngine.SliderJoint2D
 # sealed class SliderJoint2D : Joint2D
 summary: Ползун: тело скользит вдоль оси относительно второго тела, без вращения.
 remarks: Пределы смещения (`lowerTranslation`/`upperTranslation`) и параметры мотора (скорость, сила) задаются только в Inspector (по умолчанию −1…1).
@@ -948,7 +948,7 @@ useLimits: true, если смещение вдоль оси ограничен�
 # public bool useMotor { get; set; }
 useMotor: true, если включён линейный мотор вдоль оси (параметры мотора — в Inspector).
 
-@@ PrismEngine.SpringJoint2D
+@@ ZEngine.SpringJoint2D
 # sealed class SpringJoint2D : Joint2D
 summary: Пружина между двумя точками: тянет их к заданному расстоянию с колебаниями.
 members:
@@ -961,7 +961,7 @@ frequency: Частота колебаний в герцах (по умолча�
 # public float dampingRatio { get; set; }
 dampingRatio: Коэффициент затухания от 0 (без затухания) до 1 (по умолчанию 0.3).
 
-@@ PrismEngine.WheelJoint2D
+@@ ZEngine.WheelJoint2D
 # sealed class WheelJoint2D : Joint2D
 summary: Колёсный сустав: колесо на подвеске с возможным мотором, для транспорта.
 remarks: Параметры подвески (частота, затухание, угол оси) задаются только в Inspector.
@@ -973,7 +973,7 @@ useMotor: true, если мотор вращает колесо со скоро�
 # public float motorSpeed { get; set; }
 motorSpeed: Целевая скорость вращения колеса мотором в градусах/с (по умолчанию 0).
 
-@@ PrismEngine.JointAngleLimits2D
+@@ ZEngine.JointAngleLimits2D
 # struct JointAngleLimits2D
 summary: Нижний и верхний пределы угла сустава в градусах.
 members:
@@ -982,7 +982,7 @@ min: Нижний предел угла в градусах.
 # public float max
 max: Верхний предел угла в градусах.
 
-@@ PrismEngine.JointMotor2D
+@@ ZEngine.JointMotor2D
 # struct JointMotor2D
 summary: Параметры мотора сустава: целевая скорость и предельный момент.
 members:
@@ -991,7 +991,7 @@ motorSpeed: Целевая скорость вращения мотора в г�
 # public float maxMotorTorque
 maxMotorTorque: Максимальный момент, который мотор может приложить (по умолчанию 10000).
 
-@@ PrismEngine.AreaEffector2D
+@@ ZEngine.AreaEffector2D
 # sealed class AreaEffector2D : Behaviour
 summary: Эффектор области: постоянно толкает динамические тела внутри триггера в заданном направлении (ветер, поток).
 remarks: Работает с триггер-коллайдером на том же объекте с включённым `usedByEffector`. Действует на динамические тела внутри триггера. Направление — относительно поворота объекта.
@@ -1003,7 +1003,7 @@ forceAngle: Угол направления силы в градусах отн�
 # public float forceMagnitude { get; set; }
 forceMagnitude: Величина силы (по умолчанию 10).
 
-@@ PrismEngine.BuoyancyEffector2D
+@@ ZEngine.BuoyancyEffector2D
 # sealed class BuoyancyEffector2D : Behaviour
 summary: Эффектор плавучести: выталкивает погружённые в триггер тела вверх и тормозит их, имитируя жидкость.
 remarks: Работает с триггер-коллайдером на том же объекте с включённым `usedByEffector`. Сила зависит от доли погружения тела; затухание задаётся в Inspector.
@@ -1015,7 +1015,7 @@ surfaceLevel: Высота поверхности жидкости относи�
 # public float density { get; set; }
 density: Плотность жидкости (по умолчанию 2); чем больше, тем сильнее выталкивание.
 
-@@ PrismEngine.PlatformEffector2D
+@@ ZEngine.PlatformEffector2D
 # sealed class PlatformEffector2D : Behaviour
 summary: Эффектор платформы: делает коллайдер односторонним, чтобы тела проходили сквозь него снизу и опирались сверху.
 remarks: Работает с обычным (не триггерным) коллайдером на том же объекте с включённым `usedByEffector`.
@@ -1027,7 +1027,7 @@ useOneWay: true, если платформа односторонняя (по у
 # public float surfaceArc { get; set; }
 surfaceArc: Угол сектора в градусах (по умолчанию 180), в пределах которого платформа непроходима; симметричен относительно её «верха».
 
-@@ PrismEngine.PointEffector2D
+@@ ZEngine.PointEffector2D
 # sealed class PointEffector2D : Behaviour
 summary: Точечный эффектор: притягивает или отталкивает динамические тела внутри триггера относительно позиции объекта.
 remarks: Работает с триггер-коллайдером на том же объекте с включённым `usedByEffector`. Режим затухания силы с расстоянием задаётся в Inspector (по умолчанию обратно пропорционально расстоянию).
@@ -1037,7 +1037,7 @@ members:
 # public float forceMagnitude { get; set; }
 forceMagnitude: Величина силы: положительная отталкивает, отрицательная притягивает (по умолчанию −10).
 
-@@ PrismEngine.SurfaceEffector2D
+@@ ZEngine.SurfaceEffector2D
 # sealed class SurfaceEffector2D : Behaviour
 summary: Эффектор поверхности: конвейер, придающий касающимся телам скорость вдоль поверхности коллайдера.
 remarks: Работает с обычным (не триггерным) коллайдером на том же объекте с включённым `usedByEffector`; смена параметра пересоздаёт фигуры коллайдера.
@@ -1047,7 +1047,7 @@ members:
 # public float speed { get; set; }
 speed: Скорость движения поверхности вдоль неё (по умолчанию 2); знак задаёт направление.
 
-@@ PrismEngine.ForceMode2D
+@@ ZEngine.ForceMode2D
 # enum ForceMode2D
 summary: Способ применения силы или момента в `Rigidbody2D.AddForce`/`AddTorque`.
 members:
@@ -1056,7 +1056,7 @@ Force: Непрерывная сила: действует на протяжен
 # Impulse = 1
 Impulse: Мгновенный импульс: изменяет скорость тела сразу, зависит от массы.
 
-@@ PrismEngine.RigidbodyType2D
+@@ ZEngine.RigidbodyType2D
 # enum RigidbodyType2D
 summary: Тип тела `Rigidbody2D`.
 members:
@@ -1067,7 +1067,7 @@ Kinematic: Двигается кодом (`MovePosition`, `velocity`), не по
 # Static = 2
 Static: Неподвижное тело; не двигается и не рассчитывается физикой.
 
-@@ PrismEngine.CollisionDetectionMode2D
+@@ ZEngine.CollisionDetectionMode2D
 # enum CollisionDetectionMode2D
 summary: Режим обнаружения столкновений `Rigidbody2D`.
 members:
@@ -1076,7 +1076,7 @@ Discrete: Положение проверяется на каждом шаге; 
 # Continuous = 1
 Continuous: Путь между шагами проверяется непрерывно; точнее, но дороже.
 
-@@ PrismEngine.CapsuleDirection2D
+@@ ZEngine.CapsuleDirection2D
 # enum CapsuleDirection2D
 summary: Ориентация капсулы `CapsuleCollider2D`.
 members:

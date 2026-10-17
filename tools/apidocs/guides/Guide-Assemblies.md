@@ -14,7 +14,7 @@
     "includePlatforms": [],              // ["Editor"] — только редактор, в игру не попадает
     "excludePlatforms": [],              // имена платформ: Editor, WindowsStandalone64
     "defineConstraints": ["FEATURE_X"],  // сборка компилируется, только если все символы определены ("!X", "A || B")
-    "versionDefines": [{ "name": "PrismEngine", "expression": "[0.4,1.0)", "define": "PRISM_0_4" }],
+    "versionDefines": [{ "name": "ZEngine", "expression": "[0.4,1.0)", "define": "ZENGINE_0_4" }],
     "allowUnsafeCode": false,
     "autoReferenced": true
 }
@@ -34,9 +34,9 @@
 
 | Код | Ошибка |
 |---|---|
-| `PRISM0005` | Нет такой сборки |
-| `PRISM0007` | Цикл ссылок между сборками |
-| `PRISM0008` | Сборка пропущена из-за ошибок в зависимости |
+| `ZENGINE0005` | Нет такой сборки |
+| `ZENGINE0007` | Цикл ссылок между сборками |
+| `ZENGINE0008` | Сборка пропущена из-за ошибок в зависимости |
 
 ## Символы компиляции
 
@@ -44,21 +44,21 @@
 
 | Символ | Когда |
 |---|---|
-| `PRISM` | Всегда |
-| `PRISM_STANDALONE`, `PRISM_STANDALONE_WIN` | Игра на Windows |
-| `PRISM_EDITOR` | В редакторе |
-| `PRISM_INCLUDE_TESTS` | В редакторе (для тестовых сборок) |
+| `ZENGINE` | Всегда |
+| `ZENGINE_STANDALONE`, `ZENGINE_STANDALONE_WIN` | Игра на Windows |
+| `ZENGINE_EDITOR` | В редакторе |
+| `ZENGINE_INCLUDE_TESTS` | В редакторе (для тестовых сборок) |
 | `DEVELOPMENT_BUILD` | Development Build |
-| `PRISM_SERVER` | Dedicated Server Build |
+| `ZENGINE_SERVER` | Dedicated Server Build |
 
 ```csharp
-using PrismEngine;
+using ZEngine;
 
 public class Diagnostics : MonoBehaviour
 {
     void Start()
     {
-#if PRISM_EDITOR
+#if ZENGINE_EDITOR
         Debug.Log("запущено в редакторе");
 #elif DEVELOPMENT_BUILD
         Debug.Log("development-сборка");

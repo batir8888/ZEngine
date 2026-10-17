@@ -1,6 +1,6 @@
 # Rust port
 
-PrismEngine was rewritten in Rust (toolchain pinned to **1.99.1** in `rust/rust-toolchain.toml`); the
+ZEngine was rewritten in Rust (toolchain pinned to **1.99.1** in `rust/rust-toolchain.toml`); the
 code lives in the `rust/` cargo workspace. Every module is ported (engine, player and editor) and the C++
 tree has been removed from `main`: the last C++ version is the `cpp-deprecated` branch. C++ file names
 below and in the crates' docs (`engine/src/...`, `editor/src/...`, `tests/smoke_*.cpp`) refer to that
@@ -32,29 +32,29 @@ cd rust && cargo test && cargo clippy --all-targets
 
 | Crate | C++ sources | Status |
 |---|---|---|
-| `prism-math` | Math | done |
-| `prism-core` | Core (Guid, Log, files, base64) | done |
-| `prism-platform` | Os, Platform, PlatformSDL, DirectoryWatcher, Crash, Jobs, Profiler, Http | done |
-| `prism-scene` | Scene, Archive, Components, SceneSerializer | done |
-| `prism-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
-| `prism-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
-| `prism-render` | Renderer, Shader, ShaderGraph (wgpu) | done |
-| `prism-physics` | Physics, Physics2D (Rapier) | done |
-| `prism-anim` | Animation, Model (glTF) | done |
-| `prism-audio` | Audio (miniaudio -> cpal + symphonia) | done |
-| `prism-nav` | Navigation | done (project nav areas: with the engine) |
-| `prism-tilemap` | Tilemap | done |
-| `prism-ui` | UI, UIDocument, UITK* (UXML/USS), Font | done (UITKBridge: in prism-engine) |
-| `prism-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in prism-engine) |
-| `prism-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
-| `prism-player` | player/ | done |
-| `prism-editor` | editor/ | done |
-| `prism-bench` | tools/bench (benchmark project generator `prism-bench-gen`) | done |
+| `zengine-math` | Math | done |
+| `zengine-core` | Core (Guid, Log, files, base64) | done |
+| `zengine-platform` | Os, Platform, PlatformSDL, DirectoryWatcher, Crash, Jobs, Profiler, Http | done |
+| `zengine-scene` | Scene, Archive, Components, SceneSerializer | done |
+| `zengine-project` | ProjectLock, ProjectVersion, Vcs, Packages (package manager) | done |
+| `zengine-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
+| `zengine-render` | Renderer, Shader, ShaderGraph (wgpu) | done |
+| `zengine-physics` | Physics, Physics2D (Rapier) | done |
+| `zengine-anim` | Animation, Model (glTF) | done |
+| `zengine-audio` | Audio (miniaudio -> cpal + symphonia) | done |
+| `zengine-nav` | Navigation | done (project nav areas: with the engine) |
+| `zengine-tilemap` | Tilemap | done |
+| `zengine-ui` | UI, UIDocument, UITK* (UXML/USS), Font | done (UITKBridge: in zengine-engine) |
+| `zengine-script` | ManagedRuntime, ScriptSystem, ScriptSolution, ScriptTemplates (hostfxr) | done (ScriptBridge: in zengine-engine) |
+| `zengine-engine` | Engine, TestSession, Bench, ScriptBridge, UITKBridge | done |
+| `zengine-player` | player/ | done |
+| `zengine-editor` | editor/ | done |
+| `zengine-bench` | tools/bench (benchmark project generator `zengine-bench-gen`) | done |
 
 Order follows the dependency graph: render next, then the gameplay systems, scripting, and finally
 the player and the editor. Prefab, Primitives and Picking live in the assets crate (they need the
-asset database and meshes). Model import moves to `prism-anim` (models carry animation clips and
-add Animators), and Font moves to `prism-ui`.
+asset database and meshes). Model import moves to `zengine-anim` (models carry animation clips and
+add Animators), and Font moves to `zengine-ui`.
 
 ## How the C++ design maps to Rust
 
@@ -75,7 +75,7 @@ add Animators), and Font moves to `prism-ui`.
   and ids instead of references.
 - **Saving.** `SceneSerializer::save` takes `&mut Scene` because `describe` is shared between
   reading and writing (the C++ code used `const_cast`). Saved JSON matches the C++ output byte for
-  byte; `prism-scene/tests/compat.rs` checks this on scenes written by the C++ editor.
+  byte; `zengine-scene/tests/compat.rs` checks this on scenes written by the C++ editor.
 
 - **Assets.** `AssetDatabase` is a value the engine owns, not a singleton; functions that used it
   take `&mut AssetDatabase`. Prefab bookkeeping (what each asset looked like at the last sync) lives
@@ -88,9 +88,9 @@ add Animators), and Font moves to `prism-ui`.
 - **Project.** `PackageManager` is caller-owned; `resolve` computes the mounts and the caller hands
   them to `AssetDatabase::set_package_mounts`. Archives are read with the `zip` / `tar` crates.
 
-- **Shaders.** Built-in HLSL lives in `prism-render/shaders/` (the C++ sources, unchanged apart from
-  one line). DXC runs as a process (`PRISM_DXC`, next to the executable, `rust/.dxc`, PATH) with
-  `-fvk-use-dx-layout`; its output is cached in `%LOCALAPPDATA%/PrismEngine/ShaderCache`. D3D
+- **Shaders.** Built-in HLSL lives in `zengine-render/shaders/` (the C++ sources, unchanged apart from
+  one line). DXC runs as a process (`ZENGINE_DXC`, next to the executable, `rust/.dxc`, PATH) with
+  `-fvk-use-dx-layout`; its output is cached in `%LOCALAPPDATA%/ZEngine/ShaderCache`. D3D
   registers map to one bind group: `b`, `t`, `s`, `u` at bindings 0, 16, 64, 96. naga's SPIR-V
   front end must not flip Y (`adjust_coordinate_space: false`): DXC output is already in D3D/wgpu
   clip space. Layouts come from naga reflection; constant buffers are bound with dynamic offsets
@@ -108,11 +108,11 @@ add Animators), and Font moves to `prism-ui`.
   Contact and trigger events are reference-counted per pair as in C++; the relative velocity of an
   impact uses the velocities from before the step.
 
-- **Animation.** Clips, controllers and models are loaded through `prism_anim::load_clip` /
+- **Animation.** Clips, controllers and models are loaded through `zengine_anim::load_clip` /
   `load_controller` / `load_model`; their caches live in `AnimAssets`, the asset database's
-  sub-asset provider (`prism_anim::install`), which also serves model meshes, textures and
+  sub-asset provider (`zengine_anim::install`), which also serves model meshes, textures and
   materials ("<guid>#m0.0", "#tex0", "#mat0"). Crates reach their own provider through
-  `AssetDatabase::with_provider_as`. The `Animator` component lives in prism-scene. The
+  `AssetDatabase::with_provider_as`. The `Animator` component lives in zengine-scene. The
   `AnimationSystem` and the shared pose helpers (`sample`, `apply_layers`) take the scene and the
   asset database per call; resolved bindings are cached per system instead of in statics.
 
@@ -121,30 +121,30 @@ add Animators), and Font moves to `prism-ui`.
   callback behind a mutex; a headless mode renders frames on demand for tests. 3D attenuation,
   panning and Doppler are computed on the main thread and handed to the graph as channel gains and a
   pitch factor (miniaudio computed them while mixing). Import settings and mixer assets are
-  `prism_audio::{audio_import_settings, set_audio_import_settings, load_mixer, save_mixer,
+  `zengine_audio::{audio_import_settings, set_audio_import_settings, load_mixer, save_mixer,
   create_mixer_asset}`.
-- **Navigation.** Bake, paths and agents are in prism-nav, the components in prism-scene. A
-  surface's baked data is stored type-erased on the component (`prism_nav::surface_data` /
+- **Navigation.** Bake, paths and agents are in zengine-nav, the components in zengine-scene. A
+  surface's baked data is stored type-erased on the component (`zengine_nav::surface_data` /
   `set_surface_data`). The project's navigation areas are passed in as `&[NavArea]` until the
   project settings are ported.
 
 - **Tilemaps.** Grid, Tilemap (cell storage and editing), TilemapRenderer and TilemapCollider2D live
-  in prism-scene; tile and palette assets, the process-wide tile library, rule / animation resolution
-  and collider shapes in prism-tilemap. 2D physics reads a TilemapCollider2D's polygons from the
-  component: `prism_tilemap::update_tilemap_colliders(db, scene)` refreshes them before each 2D
+  in zengine-scene; tile and palette assets, the process-wide tile library, rule / animation resolution
+  and collider shapes in zengine-tilemap. 2D physics reads a TilemapCollider2D's polygons from the
+  component: `zengine_tilemap::update_tilemap_colliders(db, scene)` refreshes them before each 2D
   step (the C++ physics built them itself). The renderer draws tilemaps in the sprite pass with
   the C++ chunk cache.
 
-- **Scripting.** `prism-script` hosts CoreCLR through hostfxr (same lookup as C++) and keeps the
+- **Scripting.** `zengine-script` hosts CoreCLR through hostfxr (same lookup as C++) and keeps the
   `Interop.h` layout as `#[repr(C)]` tables (`NativeApi`, `ManagedApi`), checked against
-  `managed/PrismEngine/Interop/NativeApi.cs`. The engine fills `NativeApi` with its `extern "C"`
+  `managed/ZEngine/Interop/NativeApi.cs`. The engine fills `NativeApi` with its `extern "C"`
   bridge and passes it to `ScriptSystem::initialize`. Because bridge functions call back into the
   scene and the script system while C# runs, `ScriptSystem` takes `&self` (state in `RefCell`s never
   held across a managed call) and the scene is passed as `&RefCell<Scene>`. Removing a component
   while playing queues its OnDisable/OnDestroy until the next script entry point (the scene is
   borrowed while it notifies). Generated .csproj/.sln/.slnx files are byte-identical to C++.
-- **C# bridge.** `prism_engine::bridge` (ScriptBridge.cpp + UITKBridge.cpp) fills every slot of
-  `NativeApi` (`prism_engine::native_api()`, the engine's default table). Each function reaches
+- **C# bridge.** `zengine_engine::bridge` (ScriptBridge.cpp + UITKBridge.cpp) fills every slot of
+  `NativeApi` (`zengine_engine::native_api()`, the engine's default table). Each function reaches
   `Engine::current()` and borrows the scene or a system only for its own call; calls that run C#
   themselves (`Instantiate`, `AddComponent<Script>`, UI Toolkit events and ListView callbacks)
   release every borrow first. Panics are caught at the boundary (logged, neutral result). Strings,
@@ -154,10 +154,10 @@ add Animators), and Font moves to `prism-ui`.
   script-created UI Toolkit elements live in a per-thread table released by the engine's reset
   hook.
 
-- **UI.** Canvas components (Canvas, RectTransform, UIImage, ...) live in prism-scene; their system
-  (`prism_ui::canvas::UiSystem`) builds `prism_render::UiDrawData`. Fonts use ab_glyph with stb's
+- **UI.** Canvas components (Canvas, RectTransform, UIImage, ...) live in zengine-scene; their system
+  (`zengine_ui::canvas::UiSystem`) builds `zengine_render::UiDrawData`. Fonts use ab_glyph with stb's
   metric formulas (same ascent/descent/line height; coverage pixels differ slightly) and a shelf
-  packer. The UI Toolkit (`prism_ui::uitk`) keeps the C++ structure: `Element` is a copyable handle
+  packer. The UI Toolkit (`zengine_ui::uitk`) keeps the C++ structure: `Element` is a copyable handle
   (C++ `VisualElement*`), constructors return `Owned<T>` (the `unique_ptr`), virtual methods are the
   `Kind` trait, and layout is a port of Yoga 3.2.1 (no gap / aspect ratio / RTL, which USS cannot
   express). UXML/USS loading takes the asset database explicitly; elements, panels and caches are
@@ -171,7 +171,7 @@ add Animators), and Font moves to `prism-ui`.
   `add_reset_hook` replaces the UITK bridge reset. `ProjectSettings` files round-trip byte for byte.
   UIDocument panels hang off the canvas `UiSystem`; their callbacks run with no borrows held.
 
-- **Editor.** `prism-editor` keeps the C++ structure: the window layer (`gui`), UI Toolkit hosting,
+- **Editor.** `zengine-editor` keeps the C++ structure: the window layer (`gui`), UI Toolkit hosting,
   ImTk and forms, docking, the shell and menus, with one module per C++ panel file under
   `src/panels/`. `EditorApp` holds the shared state in public fields named as in C++; each panel
   module keeps its own `State` in `app.<module>`. C# editor code reaches the editor through

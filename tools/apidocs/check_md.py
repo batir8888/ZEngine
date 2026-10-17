@@ -9,7 +9,7 @@ files = sys.argv[1:] or sorted(glob.glob(os.path.join(S, 'guides', '*.md')))
 work = os.path.join(S, 'excheck', 'guides')
 shutil.rmtree(work, ignore_errors=True)
 os.makedirs(work)
-dll = os.path.join(S, 'prismdll', 'PrismEngine.dll')
+dll = os.path.join(S, 'zenginedll', 'ZEngine.dll')
 open(os.path.join(work, 'check.csproj'), 'w', encoding='utf-8').write(f'''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -19,10 +19,10 @@ open(os.path.join(work, 'check.csproj'), 'w', encoding='utf-8').write(f'''<Proje
     <ImplicitUsings>disable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>$(NoWarn);CS0169;CS0649;CS0414;CS0219;CS8618;CS1998;CS0067;CS0168;CS0612;CS0618;CS8321;CS0108;CS8601;CS8602;CS8600;CS8603;CS8604;CS8625</NoWarn>
-    <DefineConstants>$(DefineConstants);PRISM;PRISM_EDITOR;PRISM_STANDALONE</DefineConstants>
+    <DefineConstants>$(DefineConstants);ZENGINE;ZENGINE_EDITOR;ZENGINE_STANDALONE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <Reference Include="PrismEngine"><HintPath>{dll}</HintPath></Reference>
+    <Reference Include="ZEngine"><HintPath>{dll}</HintPath></Reference>
   </ItemGroup>
 </Project>
 ''')

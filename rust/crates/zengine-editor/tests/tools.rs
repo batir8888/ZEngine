@@ -1,0 +1,562 @@
+//! Settings, dialogs and tool windows (group D): Preferences, Project Settings, dialogs, toasts, Build Settings and
+//! the player build, References / Export / Import Package, Memory Profiler, Profiler, Package Manager, Test Runner,
+//! Version Control and Shortcuts, driven headless.
+
+use std::path::{Path, PathBuf};
+
+use zengine_core::Json;
+use zengine_editor::app::{Args, Dialog, EditorApp};
+use zengine_editor::gui;
+use zengine_editor::panels::build_pipeline::{BuildReport, player_file_name};
+use zengine_editor::panels::dev_tools_uitk::{aggregate_status, script_location};
+use zengine_editor::panels::profiler_window::{SortBy, State as ProfilerState, build_rows, frame_stats};
+use zengine_math::Vec2;
+use zengine_platform::Profiler;
+use zengine_ui::uitk::{Button, Element, Event, EventType, Foldout, Label, TextField};
+
+const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
+
+fn open_app(dir: &Path) -> EditorApp {
+    zengine_editor::platform::set_thread_user_data_dir(Some(dir.join("user")));
+    gui::use_local_clipboard(true);
+    let root = dir.join("Proj");
+    assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
+    let mut app = EditorApp::new(Args::default());
+    app.ephemeral = true;
+    app.shortcuts.dir = Some(dir.join("Shortcuts"));
+    app.register_commands();
+    assert!(app.open_project(&root));
+    app
+}
+
+fn frames(app: &mut EditorApp, n: usize) {
+    for _ in 0..n {
+        app.frame(1.0 / 60.0, SIZE);
+        app.frame_counter += 1;
+    }
+}
+
+/// The root of a toolkit window drawn before.
+fn window_root(app: &EditorApp, name: &str) -> Element {
+    app.toolkit_host(name).unwrap_or_else(|| panic!("toolkit window {name}")).root()
+}
+
+fn labels(root: Element) -> Vec<String> {
+    root.query("", "", "Label").into_iter().map(|l| l.text()).collect()
+}
+
+fn has_label(root: Element, text: &str) -> bool {
+    labels(root).iter().any(|l| l == text)
+}
+
+fn button(root: Element, text: &str) -> Element {
+    root.query("", "", "Button")
+        .into_iter()
+        .find(|b| b.downcast::<Button>().is_some_and(|_| b.text() == text))
+        .unwrap_or_else(|| panic!("button {text}"))
+}
+
+fn click(e: Element) {
+    let mut ev = Event::new(EventType::Click);
+    ev.target = Some(e);
+    e.send_event(&mut ev);
+}
+
+/// A text field by its label.
+fn text_field(root: Element, label: &str) -> zengine_ui::uitk::Handle<TextField> {
+    root.query("", "", "TextField")
+        .into_iter()
+        .filter_map(|e| e.downcast::<TextField>())
+        .find(|t| t.label_element().is_some_and(|l| l.text() == label))
+        .unwrap_or_else(|| panic!("text field {label}"))
+}
+
+#[test]
+fn helpers_parse_stack_locations_and_aggregate_statuses() {
+    assert_eq!(
+        script_location("   at Foo.Bar () in Assets/Tests/FooTests.cs:42 "),
+        Some(("Assets/Tests/FooTests.cs".to_string(), 42))
+    );
+    assert_eq!(script_location("at Assets/Readme.txt:3"), None);
+    assert_eq!(script_location("no location"), None);
+    let s = |v: &[&str]| aggregate_status(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    assert_eq!(s(&["Passed", "Passed"]), "Passed");
+    assert_eq!(s(&["Passed", ""]), "");
+    assert_eq!(s(&["Passed", "Failed"]), "Failed");
+    assert_eq!(s(&["Passed", "Skipped"]), "Skipped");
+    assert_eq!(s(&[]), "");
+}
+
+#[test]
+fn project_settings_and_preferences_edit_the_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    app.show.settings = true;
+    app.show.prefs = true;
+    frames(&mut app, 3);
+    let root = window_root(&app, "Project Settings");
+    // Text fields write the settings.
+    let product = text_field(root, "Product name");
+    assert_eq!(product.value(), "Proj");
+    product.set_value("Renamed", true);
+    frames(&mut app, 1);
+    assert_eq!(app.engine.settings().product_name, "Renamed");
+    // Tags: a row per tag, rebuilt when the list changes; "Tags" opens its section.
+    app.engine.settings_mut().tags.push("Enemy".into());
+    app.settings_section = "Tags".into();
+    frames(&mut app, 2);
+    assert!(has_label(root, "Enemy"));
+    assert!(app.settings_section.is_empty());
+    let tags = root
+        .query("", "ed-section", "")
+        .into_iter()
+        .filter_map(|e| e.downcast::<Foldout>())
+        .find(|f| has_label(f.toggle().el(), "Tags"))
+        .expect("Tags section");
+    assert!(tags.value());
+    // Collision matrix: one toggle per pair of named layers.
+    let names = app.engine.settings().layer_names.iter().filter(|n| !n.is_empty()).count();
+    assert_eq!(root.query("", "ed-matrix-cell", "").len(), names * names);
+    // Save writes ProjectSettings.json.
+    click(button(root, "Save"));
+    frames(&mut app, 1);
+    let text = std::fs::read_to_string(app.project_root.join("ProjectSettings").join("ProjectSettings.json")).unwrap();
+    assert!(text.contains("\"Renamed\"") && text.contains("\"Enemy\""), "{text}");
+    // Preferences: the UI scale choice maps to the closest preset.
+    app.prefs.ui_scale = 1.24;
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    let prefs = window_root(&app, "Prefs Test");
+    let scale = prefs
+        .query("", "", "DropdownField")
+        .into_iter()
+        .filter_map(|e| e.downcast::<zengine_ui::uitk::DropdownField>())
+        .find(|d| d.choices().first().is_some_and(|c| c == "75%"))
+        .expect("UI scale");
+    assert_eq!(scale.index(), 4);
+    app.shutdown();
+}
+
+#[test]
+fn lighting_content_edits_the_scene_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    app.toolkit_window("Lighting Test", |f, a| a.build_lighting_ui(f), None, 0.0, 0.0);
+    let root = window_root(&app, "Lighting Test");
+    let fog = root
+        .query("", "", "DropdownField")
+        .into_iter()
+        .filter_map(|e| e.downcast::<zengine_ui::uitk::DropdownField>())
+        .find(|d| d.choices().first().is_some_and(|c| c == "Off"))
+        .expect("fog mode");
+    fog.set_index(1, true);
+    app.toolkit_window("Lighting Test", |f, a| a.build_lighting_ui(f), None, 0.0, 0.0);
+    assert_eq!(app.scene().settings.fog_mode, 1);
+    frames(&mut app, 1);
+    assert!(app.engine.scene_dirty() || app.undo.can_undo());
+    app.shutdown();
+}
+
+#[test]
+fn dialogs_show_and_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    app.dialog = Dialog::DeleteAsset;
+    app.dialog_text = "Assets/Nothing.txt".into();
+    frames(&mut app, 2);
+    assert!(gui::find_window_by_name("Delete Asset").is_some_and(gui::window_visible));
+    let root = window_root(&app, "Dialog");
+    assert!(has_label(root, "Delete 'Assets/Nothing.txt'?"));
+    click(button(root, "Cancel"));
+    frames(&mut app, 1);
+    assert_eq!(app.dialog, Dialog::None);
+    // Save Layout: the Save button follows the name.
+    app.dialog = Dialog::SaveLayout;
+    app.name_buf.clear();
+    frames(&mut app, 2);
+    let root = window_root(&app, "Dialog");
+    assert!(!button(root, "Save").enabled_self());
+    app.name_buf = "Mine".into();
+    frames(&mut app, 1);
+    assert!(button(root, "Save").enabled_self());
+    click(button(root, "Cancel"));
+    frames(&mut app, 1);
+    assert_eq!(app.dialog, Dialog::None);
+    // Toasts: a status message shows a toast.
+    app.set_status("Hello toast", 1);
+    frames(&mut app, 1);
+    assert!(gui::find_window_by_name("##Toasts").is_some());
+    let host = app.dialogs_uitk.toast_host.as_ref().expect("toast host");
+    assert!(has_label(host.root(), "Hello toast"));
+    // Content Drawer slides in and closes with Escape.
+    app.toggle_content_drawer();
+    frames(&mut app, 3);
+    assert!(app.dialogs_uitk.drawer_t > 0.0);
+    gui::add_key_event(gui::key::ESCAPE, true);
+    frames(&mut app, 1);
+    gui::add_key_event(gui::key::ESCAPE, false);
+    frames(&mut app, 1);
+    assert!(!app.content_drawer_open());
+    app.shutdown();
+}
+
+/// A fake editor folder: the player executable and a managed runtime file.
+fn fake_editor_dir(dir: &Path) -> PathBuf {
+    let exe = dir.join("EditorBin");
+    std::fs::create_dir_all(exe.join("managed")).unwrap();
+    std::fs::write(exe.join(player_file_name()), b"player").unwrap();
+    std::fs::write(exe.join("managed").join("ZEngine.dll"), b"dll").unwrap();
+    std::fs::write(exe.join("managed").join("Microsoft.CodeAnalysis.dll"), b"roslyn").unwrap();
+    std::fs::write(exe.join("managed").join("ZEngine.pdb"), b"pdb").unwrap();
+    exe
+}
+
+#[test]
+fn player_build_copies_the_game_incrementally() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    let out = dir.path().join("Out");
+    // No player next to the editor: a clear failure, saved in the report.
+    app.exe_dir = dir.path().join("Empty");
+    let (ok, msg) = app.build_player(&out);
+    assert!(!ok);
+    assert!(msg.contains(player_file_name()), "{msg}");
+    let report = std::fs::read_to_string(app.project_root.join("Library").join("LastBuildReport.json")).unwrap();
+    assert!(report.contains("\"result\": \"Failed\""));
+
+    app.exe_dir = fake_editor_dir(dir.path());
+    let start = app.engine.settings().start_scene.clone();
+    app.engine.settings_mut().build_scenes = vec![zengine_engine::BuildScene { path: start.clone(), enabled: true }];
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    let exe = if cfg!(windows) { "Proj.exe" } else { "Proj" };
+    assert!(out.join(exe).is_file());
+    assert!(out.join(&start).is_file());
+    assert!(out.join("ProjectSettings").join("ProjectSettings.json").is_file());
+    assert!(out.join("managed").join("ZEngine.dll").is_file());
+    assert!(!out.join("managed").join("Microsoft.CodeAnalysis.dll").exists(), "Roslyn is editor-only");
+    assert!(!out.join("managed").join("ZEngine.pdb").exists(), "no symbols outside development builds");
+    assert_eq!(app.build_pipeline.last_build_exe, out.join(exe));
+    let r = app.build_pipeline.last_build.clone();
+    assert!(r.success && r.copied > 0 && r.files.iter().any(|f| f.1 == "Scenes"));
+    assert_eq!(r.platform, if cfg!(windows) { "WindowsStandalone64" } else { "LinuxStandalone64" });
+    assert!(r.files.windows(2).all(|w| w[0].2 >= w[1].2), "largest first");
+    // The report round-trips through its JSON.
+    let back = BuildReport::from_json(&r.to_json());
+    assert_eq!(back.files, r.files);
+    assert_eq!(back.steps.len(), r.steps.len());
+    assert_eq!((back.copied, back.skipped, back.total_size), (r.copied, r.skipped, r.total_size));
+    // Second build: everything up to date (ProjectSettings.json is saved again by every build); files of earlier
+    // builds are removed (Logs stay).
+    std::fs::write(out.join("stale.txt"), b"x").unwrap();
+    std::fs::create_dir_all(out.join("Logs")).unwrap();
+    std::fs::write(out.join("Logs").join("player.log"), b"log").unwrap();
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    let r = &app.build_pipeline.last_build;
+    assert!(r.copied <= 1, "{r:?}");
+    assert!(r.skipped > 0);
+    assert_eq!(r.removed, 1);
+    assert!(!out.join("stale.txt").exists() && out.join("Logs").join("player.log").exists());
+    // A dedicated server build has boot.json for the player.
+    app.engine.settings_mut().server_build = true;
+    let (ok, _) = app.build_player(&out);
+    assert!(ok);
+    assert!(zengine_player_boot(&out));
+    // Building for the other platform is refused with a message.
+    app.engine.settings_mut().build_target = if cfg!(windows) { 1 } else { 0 };
+    let (ok, msg) = app.build_player(&out);
+    assert!(!ok && msg.contains("not supported"), "{msg}");
+    app.shutdown();
+}
+
+fn zengine_player_boot(out: &Path) -> bool {
+    let text = std::fs::read_to_string(out.join("boot.json")).unwrap_or_default();
+    serde_json::from_str::<Json>(&text).ok().and_then(|j| j.get("server").and_then(Json::as_bool)).unwrap_or(false)
+}
+
+#[test]
+fn build_settings_window_lists_the_scenes_and_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    app.exe_dir = fake_editor_dir(dir.path());
+    app.show.build = true;
+    frames(&mut app, 3);
+    let root = window_root(&app, "Build Settings");
+    // An empty list starts from the start scene.
+    let start = app.engine.settings().start_scene.clone();
+    assert_eq!(app.engine.settings().scenes_in_build(), vec![start.clone()]);
+    assert!(has_label(root, &start));
+    assert!(!app.engine.settings().build_output.is_empty());
+    let out = PathBuf::from(app.engine.settings().build_output.clone());
+    click(button(root, "Build"));
+    frames(&mut app, 2);
+    assert!(app.build_pipeline.last_build.success, "{:?}", app.build_pipeline.last_build);
+    assert!(out.is_dir());
+    assert!(has_label(root, "Last Build"));
+    app.shutdown();
+}
+
+#[test]
+fn asset_tool_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    let start = app.engine.settings().start_scene.clone();
+    // References.
+    assert!(app.run_test_command(&format!("deps:{start}")));
+    frames(&mut app, 3);
+    let root = window_root(&app, "References");
+    assert!(has_label(root, &format!("Dependencies of {start}")));
+    // Export Package: the selected count is on the button.
+    assert!(app.run_test_command(&format!("export-package:{start}")));
+    app.asset_ops.export_include_deps = false;
+    app.refresh_export_dependencies();
+    frames(&mut app, 3);
+    let root = window_root(&app, "Export Package");
+    assert!(root.query("", "", "Button").iter().any(|b| b.text() == "Export 1 asset(s)"), "{:?}", labels(root));
+    let pkg = dir.path().join("Test.zenginepackage");
+    app.asset_ops.export_path = pkg.to_string_lossy().into_owned();
+    frames(&mut app, 1);
+    click(button(root, "Export 1 asset(s)"));
+    frames(&mut app, 1);
+    assert!(pkg.is_file());
+    assert!(!app.show.export_package);
+    // Import Package lists the package's items.
+    app.open_import_package(&pkg);
+    frames(&mut app, 3);
+    let root = window_root(&app, "Import Package");
+    assert!(root.query("", "", "Button").iter().any(|b| b.text().starts_with("Import ")));
+    app.shutdown();
+}
+
+#[test]
+fn memory_profiler_captures_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    assert!(app.run_test_command("memory-capture"));
+    let files: Vec<PathBuf> = std::fs::read_dir(app.memory_capture_dir()).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files.len(), 1);
+    let snap: Json = serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+    let keys: Vec<&str> = snap.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["time", "scene", "process", "items", "objects", "components", "managed"]);
+    assert!(snap["objects"].as_u64().unwrap() > 0);
+    assert!(
+        snap["components"].get("Transform").is_some() || snap["components"].as_object().is_some_and(|c| !c.is_empty())
+    );
+    frames(&mut app, 3);
+    let root = window_root(&app, "Memory Profiler");
+    assert!(has_label(root, "Summary"));
+    assert!(app.memory_profiler.selected.starts_with("Snapshot "));
+    app.shutdown();
+}
+
+#[test]
+fn profiler_call_tree_rows() {
+    let mut p = Profiler::default();
+    p.add_in("Render.Scene", None, 4.0);
+    p.add_in("Render.Gather", Some("Render.Scene"), 1.0);
+    p.add_in("Engine.Tick", None, 2.0);
+    p.add("Idle", 0.0);
+    p.add("GPU.Opaque", 0.5);
+    p.add("GPU.Post", 0.25);
+    p.add("Frame", 10.0);
+    p.next_frame();
+    let mut st = ProfilerState::default();
+    let tree = |st: &ProfilerState| -> Vec<(String, u32)> {
+        build_rows(&p, st, 0).into_iter().map(|r| (r.label, r.depth)).collect()
+    };
+    let expect = |v: &[(&str, u32)]| v.iter().map(|&(k, d)| (k.to_string(), d)).collect::<Vec<_>>();
+    // Top-level scopes under "Frame", GPU passes in their group, idle scopes hidden, sorted by total.
+    assert_eq!(
+        tree(&st),
+        expect(&[
+            ("Frame", 0),
+            ("Render.Scene", 1),
+            ("Gather", 2),
+            ("Engine.Tick", 1),
+            ("GPU", 0),
+            ("Opaque", 1),
+            ("Post", 1)
+        ])
+    );
+    let rows = build_rows(&p, &st, 0);
+    let row = |k: &str| rows.iter().find(|r| r.key == k).unwrap().clone();
+    assert_eq!((row("Frame").self_ms, row("Render.Scene").self_ms), (4.0, 3.0));
+    assert_eq!((row("GPU").total, row("GPU").group, row("Frame").has_children), (0.75, true, true));
+    st.collapsed.insert("Frame".into());
+    assert_eq!(tree(&st), expect(&[("Frame", 0), ("GPU", 0), ("Opaque", 1), ("Post", 1)]));
+    // A filter shows the matches with their ancestors, collapsed or not.
+    st.filter = "gath".into();
+    assert_eq!(tree(&st), expect(&[("Frame", 0), ("Render.Scene", 1), ("Gather", 2)]));
+    st.filter.clear();
+    st.hierarchy = false;
+    st.hide_idle = false;
+    st.sort_by(SortBy::Name);
+    let names: Vec<String> = build_rows(&p, &st, 0).into_iter().map(|r| r.key).collect();
+    assert_eq!(names, ["Engine.Tick", "Frame", "GPU.Opaque", "GPU.Post", "Idle", "Render.Gather", "Render.Scene"]);
+    st.sort_by(SortBy::Name);
+    assert_eq!(build_rows(&p, &st, 0)[0].key, "Render.Scene");
+    let s = frame_stats(&p, 0, 1000.0 / 60.0);
+    assert_eq!((s.frames, s.shown, s.peak, s.over_budget, s.gpu), (1, 10.0, 10.0, 0, 0.75));
+}
+
+#[test]
+fn profiler_and_shortcuts_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    app.show.profiler = true;
+    frames(&mut app, 4);
+    let root = window_root(&app, "Profiler");
+    let has_prefix = |root: Element, p: &str| labels(root).iter().any(|l| l.starts_with(p));
+    assert!(has_prefix(root, "Frame time (peak"), "{:?}", labels(root));
+    assert!(has_prefix(root, "Avg ") && has_prefix(root, "P99 "), "{:?}", labels(root));
+    assert!(has_label(root, "Total ms ↓"), "{:?}", labels(root));
+    // Selecting a frame pauses recording and shows that frame; Live goes back. (`frame` does not close profiler
+    // frames, the main loop does.)
+    {
+        let mut p = Profiler::get();
+        for _ in 0..4 {
+            p.add("Frame", 5.0);
+            p.next_frame();
+        }
+    }
+    app.select_profiler_frame(Some(2));
+    assert!(app.profiler_paused);
+    frames(&mut app, 2);
+    assert!(has_prefix(root, "Frame -2: "), "{:?}", labels(root));
+    click(button(root, "Live"));
+    frames(&mut app, 1);
+    assert!(!app.profiler_paused && app.profiler_window.selected_frame.is_none());
+    // A header sorts the table.
+    let header = root.query("", "prof-sortable", "").into_iter().find(|l| l.text() == "Self ms").expect("header");
+    let mut ev = Event::new(EventType::PointerDown);
+    ev.target = Some(header);
+    header.send_event(&mut ev);
+    frames(&mut app, 2);
+    assert_eq!(app.profiler_window.sort, SortBy::SelfTime);
+    assert!(has_label(root, "Self ms ↓"), "{:?}", labels(root));
+    // Export writes the history as CSV.
+    let csv = dir.path().join("profiler.csv");
+    assert!(app.export_profiler_csv(&csv));
+    assert!(std::fs::read_to_string(&csv).unwrap().starts_with("frame,"));
+    app.show.profiler = false;
+    app.show.shortcuts = true;
+    frames(&mut app, 4);
+    // Shortcuts: a row per command; the filter narrows them; a click starts capturing.
+    let root = window_root(&app, "Shortcuts");
+    assert!(root.query("", "sc-key", "").len() > 1);
+    app.shortcuts.filter = "File/Save".into();
+    frames(&mut app, 2);
+    assert!(has_label(root, "File/Save"));
+    let key = root
+        .query("", "sc-key", "")
+        .into_iter()
+        .find(|k| k.parent().is_some_and(|p| p.child_at(0).text() == "File/Save"));
+    click(key.expect("key button"));
+    frames(&mut app, 1);
+    assert!(app.shortcuts.capturing);
+    assert_eq!(app.shortcuts.capture_id, "File/Save");
+    app.shutdown();
+}
+
+#[test]
+fn test_runner_reports_when_tests_cannot_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    app.show.test_runner = true;
+    frames(&mut app, 2);
+    let root = window_root(&app, "Test Runner");
+    assert!(labels(root).iter().any(|l| l.starts_with("No Edit Mode tests")));
+    // No managed runtime in tests: the run does not start.
+    assert!(app.run_test_command("run-play-tests"));
+    assert_eq!(app.test_runner_window.tab, 1);
+    assert!(!app.test_session_running());
+    frames(&mut app, 2);
+    assert!(labels(root).iter().any(|l| l.starts_with("No Play Mode tests")));
+    app.shutdown();
+}
+
+#[test]
+fn package_manager_adds_and_removes_local_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    let pkg = dir.path().join("LocalPkg");
+    std::fs::create_dir_all(pkg.join("Runtime")).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name": "com.test.local", "version": "1.2.0", "displayName": "Local Test", "description": "A test package"}"#,
+    )
+    .unwrap();
+    let spec = format!("file:{}", pkg.to_string_lossy().replace('\\', "/"));
+    assert!(app.run_test_command(&format!("pkg-add:com.test.local={spec}")));
+    app.packages_wait();
+    assert!(app.engine.packages().borrow().find("com.test.local").is_some(), "{:?}", app.package_manager_window.errors);
+    assert!(app.run_test_command("pkg-select:com.test.local"));
+    frames(&mut app, 3);
+    let root = window_root(&app, "Package Manager");
+    assert!(has_label(root, "Local Test"));
+    assert!(root.query("", "", "Button").iter().any(|b| b.text() == "Remove"));
+    assert!(app.run_test_command("pkg-remove:com.test.local"));
+    app.packages_wait();
+    assert!(app.engine.packages().borrow().find("com.test.local").is_none());
+    app.shutdown();
+}
+
+#[test]
+fn version_control_with_git() {
+    let Some(git) = zengine_project::vcs::find("Git").filter(|g| g.available()) else {
+        eprintln!("git is not installed: skipped");
+        return;
+    };
+    let _ = git;
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    assert!(app.run_test_command("vcs-mode:Git"));
+    let wait_op = |app: &mut EditorApp| {
+        for _ in 0..600 {
+            frames(app, 1);
+            if app.version_control.op.is_none() && app.version_control.status.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("version control operation did not finish");
+    };
+    wait_op(&mut app);
+    if !app.version_control.is_repo {
+        assert!(app.run_test_command("vcs-init"));
+        wait_op(&mut app);
+        assert!(app.version_control.output.starts_with("Init"), "{}", app.version_control.output);
+        app.vcs_refresh();
+        wait_op(&mut app);
+    }
+    assert!(app.version_control.is_repo);
+    let scene = app.engine.settings().start_scene.clone();
+    assert!(!app.version_control.files.is_empty());
+    assert!(app.vcs_state_of(&scene).is_some(), "{:?}", app.version_control.files);
+    assert!(app.vcs_state_of("Assets").is_some(), "folders get a badge");
+    // The revert request asks first.
+    assert!(app.run_test_command(&format!("vcs-revert-request:{scene}")));
+    assert!(app.version_control.confirm_revert.contains(&scene));
+    frames(&mut app, 2);
+    assert!(gui::find_window_by_name("Revert Changes##vcs").is_some_and(gui::window_visible));
+    app.version_control.confirm_revert.clear();
+    let root = window_root(&app, "Version Control");
+    assert!(labels(root).iter().any(|l| l.ends_with("changed file(s)")));
+    app.shutdown();
+}
+
+#[test]
+fn settings_window_text_field_label_lookup() {
+    // The helper finds fields by their label (guards the other tests' lookups).
+    let p = zengine_ui::uitk::Panel::new(true);
+    let t = p.root().add(TextField::new("Name"));
+    assert_eq!(text_field(p.root(), "Name").el(), t.el());
+    let _ = Label::new("");
+}

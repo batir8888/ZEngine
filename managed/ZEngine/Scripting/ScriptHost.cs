@@ -1,0 +1,1082 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Loader;
+using System.Text;
+using System.Buffers;
+using System.Text.Json;
+using ZEngine.Interop;
+
+namespace ZEngine
+{
+    // Loads user script assemblies into a collectible AssemblyLoadContext and manages script instances.
+    internal static unsafe class ScriptHost
+    {
+        sealed class ScriptLoadContext : AssemblyLoadContext
+        {
+            public ScriptLoadContext() : base("ZEngineScripts", isCollectible: true) { }
+
+            public readonly Dictionary<string, Assembly> Scripts = new(StringComparer.Ordinal);
+
+            protected override Assembly? Load(AssemblyName name)
+            {
+                // User scripts must bind to the *same* ZEngine assembly the host is running.
+                if (name.Name == "ZEngine") return typeof(ScriptHost).Assembly;
+                if (name.Name != null && Scripts.TryGetValue(name.Name, out Assembly? a)) return a;   // sibling script assembly
+                return null;   // everything else resolves through the default context
+            }
+        }
+
+        internal sealed class FieldDesc
+        {
+            public FieldInfo? Info;           // null for list elements
+            public string Name = "";
+            public string Kind = "";          // int float bool string Vector2 Vector3 Vector4 Color enum ref list struct
+            public Type FieldType = null!;
+            public bool HasRange;
+            public float Min, Max;
+            public bool HasMin;
+            public float MinValue;
+            public string? Header, Tooltip;
+            public bool Hidden;
+            public float Space;               // [Space]
+            public int Lines;                 // [Multiline]/[TextArea]: > 0 = multi-line string
+            public FieldDesc? Element;        // list: element descriptor
+            public bool IsArray;              // list: T[] (otherwise List<T>)
+            public List<FieldDesc>? Children; // struct: serialized fields of a [Serializable] type
+            public bool HasComponentRef;      // value holds component references (resolved after all scripts exist)
+        }
+
+        sealed class ScriptType
+        {
+            public Type Type = null!;
+            public List<FieldDesc>? Fields;
+            public readonly Dictionary<string, MethodInfo?> Methods = new();
+            public string? DescribeJson;
+        }
+
+        static ScriptLoadContext? s_alc;
+        static readonly List<Assembly> s_assemblies = new();   // loaded script assemblies, dependency order
+        internal static IReadOnlyList<Assembly> Assemblies => s_assemblies;
+
+        // Every type of the loaded script assemblies.
+        internal static IEnumerable<Type> UserTypes()
+        {
+            foreach (Assembly asm in s_assemblies)
+            {
+                Type[] types;
+                try { types = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t != null)!; }
+                foreach (Type t in types) yield return t;
+            }
+        }
+        static string? s_loadDir;
+
+        // Loaded assemblies that are editor-only (asmdef includePlatforms: [Editor]); they hold Edit Mode tests.
+        internal static HashSet<string> EditorOnlyAssemblies()
+            => s_loadDir == null ? new HashSet<string>() : AssemblyLayout.EditorOnly(s_loadDir);
+        static readonly Dictionary<string, ScriptType> s_types = new();
+        static readonly Dictionary<uint, ScriptInstance> s_byComp = new();
+        static readonly Dictionary<uint, List<ScriptInstance>> s_byGo = new();   // scripts of each object, creation order
+
+        static void IndexByObject(ScriptInstance inst)
+        {
+            if (!s_byGo.TryGetValue(inst.Target.goId, out List<ScriptInstance>? list)) s_byGo[inst.Target.goId] = list = new List<ScriptInstance>(2);
+            list.Add(inst);
+        }
+
+        static void UnindexByObject(ScriptInstance inst)
+        {
+            if (!s_byGo.TryGetValue(inst.Target.goId, out List<ScriptInstance>? list)) return;
+            list.Remove(inst);
+            if (list.Count == 0) s_byGo.Remove(inst.Target.goId);
+        }
+        static readonly List<(ScriptInstance inst, FieldDesc field, JsonElement value)> s_pendingRefs = new();
+        static readonly List<(Object obj, float time)> s_scheduled = new();
+
+        // ------------------------------------------------------------------ queries
+        // Calls `method` on every script of the object (instance methods of any visibility; with no parameter or one
+        // parameter matching `arg`). Returns how many methods were called.
+        internal static int SendMessage(uint goId, string method, object? arg)
+        {
+            if (!s_byGo.TryGetValue(goId, out List<ScriptInstance>? scripts)) return 0;
+            int called = 0;
+            ScriptInstance[] snapshot = scripts.ToArray();   // receivers may add or destroy scripts of the object
+            foreach (ScriptInstance inst in snapshot)
+            {
+                if (inst.Destroyed) continue;
+                MethodInfo? m = MessageMethod(inst.Target.GetType(), method, arg?.GetType());
+                if (m == null) continue;
+                try { m.Invoke(inst.Target, m.GetParameters().Length == 0 ? null : new[] { arg }); }
+                catch (Exception e) { Debug.ReportException(e); }
+                called++;
+            }
+            return called;
+        }
+
+        // The method SendMessage calls on a script type: the most derived type's first instance method named `method`
+        // with no parameter or one parameter accepting `argType` (any one parameter when the argument is null).
+        static readonly Dictionary<(Type, string, Type?), MethodInfo?> s_messageMethods = new();
+
+        static MethodInfo? MessageMethod(Type type, string method, Type? argType)
+        {
+            var key = (type, method, argType);
+            if (s_messageMethods.TryGetValue(key, out MethodInfo? cached)) return cached;
+            MethodInfo? found = null;
+            for (Type? t = type; t != null && t != typeof(MonoBehaviour) && found == null; t = t.BaseType)
+                foreach (MethodInfo x in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (x.Name != method) continue;
+                    ParameterInfo[] ps = x.GetParameters();
+                    if (ps.Length == 0 || ps.Length == 1 && (argType == null || ps[0].ParameterType.IsAssignableFrom(argType))) { found = x; break; }
+                }
+            s_messageMethods[key] = found;
+            return found;
+        }
+
+        internal static MonoBehaviour? FindInstance(uint compId)
+            => s_byComp.TryGetValue(compId, out ScriptInstance? inst) && !inst.Destroyed ? inst.Target : null;
+
+        internal static void ScheduleDestroy(Object? obj, float delay)
+        {
+            if (ReferenceEquals(obj, null)) return;
+            s_scheduled.Add((obj, Time.time + delay));
+        }
+
+        // ------------------------------------------------------------------ assembly management
+        internal static int Load(string path)
+        {
+            Unload();
+            try
+            {
+                // All assemblies of the manifest next to `path` (dependency order); a lone dll otherwise.
+                string dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+                List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).Where(File.Exists).ToList();
+                if (files.Count == 0) files.Add(path);
+
+                var alc = new ScriptLoadContext();
+                var loaded = new List<Assembly>();
+                foreach (string file in files)
+                {
+                    string pdbPath = Path.ChangeExtension(file, ".pdb");
+                    using var ms = new MemoryStream(File.ReadAllBytes(file));
+                    Assembly asm;
+                    if (File.Exists(pdbPath))
+                    {
+                        using var pdb = new MemoryStream(File.ReadAllBytes(pdbPath));
+                        asm = alc.LoadFromStream(ms, pdb);
+                    }
+                    else asm = alc.LoadFromStream(ms);
+                    alc.Scripts[asm.GetName().Name ?? Path.GetFileNameWithoutExtension(file)] = asm;
+                    loaded.Add(asm);
+                }
+                s_alc = alc;
+                s_assemblies.Clear();
+                s_assemblies.AddRange(loaded);
+                s_loadDir = dir;
+
+                foreach (Assembly asm in loaded)
+                {
+                    Type[] types;
+                    try { types = asm.GetTypes(); }
+                    catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
+                    foreach (Type t in types)
+                    {
+                        if (!typeof(MonoBehaviour).IsAssignableFrom(t) || t.IsAbstract || t.IsGenericTypeDefinition) continue;
+                        s_types[t.FullName ?? t.Name] = new ScriptType { Type = t };
+                    }
+                }
+                return 1;
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"Failed to load script assembly '{path}': {e.Message}");
+                return 0;
+            }
+        }
+
+        internal static void Unload()
+        {
+            Debug.ClearStackCache();   // method handles of the unloaded code may be reused
+            s_editShadows.Clear();
+            s_schemas.Clear();
+            s_fieldLists.Clear();
+            s_types.Clear();
+            s_assemblies.Clear();
+            s_pendingRefs.Clear();
+            s_scheduled.Clear();
+            foreach (ScriptInstance i in s_byComp.Values) i.Destroyed = true;
+            s_byComp.Clear();
+            s_byGo.Clear();
+            s_messageMethods.Clear();
+            if (s_alc != null)
+            {
+                s_alc.Unload();
+                s_alc = null;
+                GC.Collect();
+            }
+        }
+
+        // ------------------------------------------------------------------ instances
+        static MethodInfo? FindMethod(ScriptType st, string name)
+        {
+            if (st.Methods.TryGetValue(name, out MethodInfo? cached)) return cached;
+            MethodInfo? found = null;
+            for (Type? t = st.Type; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
+            {
+                found = t.GetMethod(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                                    null, Type.EmptyTypes, null);
+                if (found != null) break;
+            }
+            st.Methods[name] = found;
+            return found;
+        }
+
+        static Action<T>? BindArg<T>(ScriptType st, MonoBehaviour target, string name)
+        {
+            string key = name + "(" + typeof(T).Name + ")";
+            if (!st.Methods.TryGetValue(key, out MethodInfo? m))
+            {
+                m = null;
+                for (Type? t = st.Type; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
+                {
+                    m = t.GetMethod(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                                    null, new[] { typeof(T) }, null);
+                    if (m != null) break;
+                }
+                st.Methods[key] = m;
+            }
+            if (m == null || m.ReturnType != typeof(void)) return null;
+            return (Action<T>)Delegate.CreateDelegate(typeof(Action<T>), target, m);
+        }
+
+        static Action? Bind(ScriptType st, MonoBehaviour target, string name)
+        {
+            MethodInfo? m = FindMethod(st, name);
+            if (m == null) return null;
+            if (m.ReturnType == typeof(void)) return (Action)Delegate.CreateDelegate(typeof(Action), target, m);
+            if (m.ReturnType == typeof(System.Collections.IEnumerator))
+            {
+                // "IEnumerator Start()" — runs as a coroutine, like in other engines.
+                return () => target.StartCoroutine((System.Collections.IEnumerator)m.Invoke(target, null)!);
+            }
+            return null;
+        }
+
+        internal static nint CreateScript(uint goId, uint compId, string typeName)
+        {
+            if (!s_types.TryGetValue(typeName, out ScriptType? st)) return 0;
+            MonoBehaviour mb;
+            try
+            {
+                mb = (MonoBehaviour)Activator.CreateInstance(st.Type, nonPublic: true)!;
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"Failed to construct script '{typeName}': {(e.InnerException ?? e).Message}");
+                return 0;
+            }
+            mb.id = compId;
+            mb.goId = goId;
+            EnsureRequiredComponents(st.Type, goId);
+            var inst = new ScriptInstance { Target = mb };
+            mb.instance = inst;
+            inst.Awake = Bind(st, mb, "Awake");
+            inst.OnEnable = Bind(st, mb, "OnEnable");
+            inst.Start = Bind(st, mb, "Start");
+            inst.Update = Bind(st, mb, "Update");
+            inst.LateUpdate = Bind(st, mb, "LateUpdate");
+            inst.FixedUpdate = Bind(st, mb, "FixedUpdate");
+            inst.OnDisable = Bind(st, mb, "OnDisable");
+            inst.OnDestroy = Bind(st, mb, "OnDestroy");
+            inst.OnCollisionEnter = BindArg<Collision>(st, mb, "OnCollisionEnter");
+            inst.OnCollisionExit = BindArg<Collision>(st, mb, "OnCollisionExit");
+            inst.OnTriggerEnter = BindArg<Collider>(st, mb, "OnTriggerEnter");
+            inst.OnTriggerExit = BindArg<Collider>(st, mb, "OnTriggerExit");
+            inst.OnCollisionEnter2D = BindArg<Collision2D>(st, mb, "OnCollisionEnter2D");
+            inst.OnCollisionExit2D = BindArg<Collision2D>(st, mb, "OnCollisionExit2D");
+            inst.OnTriggerEnter2D = BindArg<Collider2D>(st, mb, "OnTriggerEnter2D");
+            inst.OnTriggerExit2D = BindArg<Collider2D>(st, mb, "OnTriggerExit2D");
+            if (s_byComp.TryGetValue(compId, out ScriptInstance? previous)) UnindexByObject(previous);
+            s_byComp[compId] = inst;
+            IndexByObject(inst);
+            return GCHandle.ToIntPtr(GCHandle.Alloc(inst));
+        }
+
+        // [RequireComponent(typeof(X))] adds the missing components when a script is created.
+        static void EnsureRequiredComponents(Type scriptType, uint goId)
+        {
+            try
+            {
+                var attrs = (RequireComponentAttribute[])Attribute.GetCustomAttributes(scriptType, typeof(RequireComponentAttribute), true);
+                if (attrs.Length == 0) return;
+                GameObject? go = GameObject.FromId(goId);
+                if (go == null) return;
+                foreach (RequireComponentAttribute a in attrs)
+                    foreach (Type t in a.types)
+                        if (go.GetComponent(t) == null) go.AddComponent(t);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("RequireComponent: " + e.Message);
+            }
+        }
+
+        static ScriptInstance? Resolve(nint handle)
+            => handle == 0 ? null : GCHandle.FromIntPtr(handle).Target as ScriptInstance;
+
+        // ScriptMessage bits the instance's class implements; Update (3) is always set (coroutines and scheduled calls
+        // run with it).
+        internal static int MessageMask(nint handle)
+        {
+            ScriptInstance? inst = Resolve(handle);
+            if (inst == null) return ~0;
+            int mask = 1 << 3;
+            if (inst.Awake != null) mask |= 1 << 0;
+            if (inst.OnEnable != null) mask |= 1 << 1;
+            if (inst.Start != null) mask |= 1 << 2;
+            if (inst.LateUpdate != null) mask |= 1 << 4;
+            if (inst.FixedUpdate != null) mask |= 1 << 5;
+            if (inst.OnDisable != null) mask |= 1 << 6;
+            if (inst.OnDestroy != null) mask |= 1 << 7;
+            return mask;
+        }
+
+        internal static int Invoke(nint handle, int message)
+        {
+            ScriptInstance? inst = Resolve(handle);
+            if (inst == null || inst.Destroyed) return 0;
+            if (s_pendingRefs.Count > 0) ResolvePendingRefs();
+            try
+            {
+                switch (message)
+                {
+                    case 0: inst.Awake?.Invoke(); break;
+                    case 1: inst.OnEnable?.Invoke(); break;
+                    case 2: inst.Start?.Invoke(); break;
+                    case 3:
+                        Networking.WebRequestPump.Pump();
+                        UIElements.UITK.Pump();
+                        inst.Update?.Invoke();
+                        if (inst.Coroutines.Count > 0) StepCoroutines(inst);
+                        if (s_scheduled.Count > 0) ProcessScheduled();
+                        break;
+                    case 4: inst.LateUpdate?.Invoke(); break;
+                    case 5: inst.FixedUpdate?.Invoke(); break;
+                    case 6: inst.OnDisable?.Invoke(); break;
+                    case 7: inst.OnDestroy?.Invoke(); break;
+                }
+                return 0;
+            }
+            catch (Exception e)
+            {
+                Debug.ReportException(e);
+                return 1;
+            }
+        }
+
+        internal static int InvokeCollision(nint handle, int kind, uint otherGo, float* data)
+        {
+            ScriptInstance? inst = Resolve(handle);
+            if (inst == null || inst.Destroyed) return 0;
+            GameObject? other = GameObject.FromId(otherGo);
+            if (other == null) return 0;
+            try
+            {
+                switch (kind)
+                {
+                    case 0: inst.OnCollisionEnter?.Invoke(new Collision(other, data)); break;
+                    case 1: inst.OnCollisionExit?.Invoke(new Collision(other, data)); break;
+                    case 2:
+                        {
+                            Collider? c = other.GetComponent<Collider>();
+                            if (c != null) inst.OnTriggerEnter?.Invoke(c);
+                            break;
+                        }
+                    case 3:
+                        {
+                            Collider? c = other.GetComponent<Collider>();
+                            if (c != null) inst.OnTriggerExit?.Invoke(c);
+                            break;
+                        }
+                    case 4: inst.OnCollisionEnter2D?.Invoke(new Collision2D(other, data)); break;
+                    case 5: inst.OnCollisionExit2D?.Invoke(new Collision2D(other, data)); break;
+                    case 6: if (other.GetComponent<Collider2D>() is { } c6) inst.OnTriggerEnter2D?.Invoke(c6); break;
+                    case 7: if (other.GetComponent<Collider2D>() is { } c7) inst.OnTriggerExit2D?.Invoke(c7); break;
+                }
+                return 0;
+            }
+            catch (Exception e)
+            {
+                Debug.ReportException(e);
+                return 1;
+            }
+        }
+
+        static void StepCoroutines(ScriptInstance inst)
+        {
+            float dt = Time.deltaTime;
+            for (int i = inst.Coroutines.Count - 1; i >= 0; i--)
+            {
+                Coroutine co = inst.Coroutines[i];
+                bool alive;
+                try { alive = co.Step(dt); }
+                catch (Exception e)
+                {
+                    Debug.ReportException(e);
+                    alive = false;
+                }
+                if (!alive) inst.Coroutines.RemoveAt(i);
+            }
+        }
+
+        static void ProcessScheduled()
+        {
+            float now = Time.time;
+            for (int i = s_scheduled.Count - 1; i >= 0; i--)
+            {
+                if (s_scheduled[i].time > now) continue;
+                Object.Destroy(s_scheduled[i].obj);
+                s_scheduled.RemoveAt(i);
+            }
+        }
+
+        internal static void DestroyScript(nint handle)
+        {
+            if (handle == 0) return;
+            GCHandle h = GCHandle.FromIntPtr(handle);
+            if (h.Target is ScriptInstance inst)
+            {
+                inst.Destroyed = true;
+                inst.Coroutines.Clear();
+                if (s_byComp.TryGetValue(inst.Target.id, out ScriptInstance? current) && current == inst) s_byComp.Remove(inst.Target.id);
+                UnindexByObject(inst);
+                inst.Target.instance = null;
+            }
+            h.Free();
+        }
+
+        // ------------------------------------------------------------------ field serialization
+        // Serialized data follows the usual rules: public fields (unless [NonSerialized]) and [SerializeField]
+        // private ones; scalars, vectors, colors, enums, object references, T[] / List<T> of those, and nested
+        // [Serializable] structs/classes (up to MaxDepth levels).
+        const int MaxDepth = 7;
+
+        static List<FieldDesc> GetFields(ScriptType st)
+            => st.Fields ??= CollectFields(st.Type, typeof(MonoBehaviour), 0);
+
+        static List<FieldDesc> CollectFields(Type type, Type? stopAt, int depth)
+        {
+            var list = new List<FieldDesc>();
+            var chain = new List<Type>();
+            for (Type? t = type; t != null && t != stopAt && t != typeof(object) && t != typeof(ValueType); t = t.BaseType) chain.Add(t);
+            chain.Reverse();   // base classes first
+            foreach (Type t in chain)
+            {
+                foreach (FieldInfo f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (f.Name.Contains('<') || f.IsInitOnly || f.IsLiteral) continue;
+                    bool serialize = f.IsPublic ? f.GetCustomAttribute<NonSerializedAttribute>() == null
+                                                : f.GetCustomAttribute<SerializeFieldAttribute>() != null;
+                    if (!serialize) continue;
+                    FieldDesc? d = DescribeType(f.FieldType, depth);
+                    if (d == null) continue;
+                    d.Info = f;
+                    d.Name = f.Name;
+                    var range = f.GetCustomAttribute<RangeAttribute>();
+                    if (range != null) { d.HasRange = true; d.Min = range.min; d.Max = range.max; }
+                    var min = f.GetCustomAttribute<MinAttribute>();
+                    if (min != null) { d.HasMin = true; d.MinValue = min.min; }
+                    d.Header = f.GetCustomAttribute<HeaderAttribute>()?.header;
+                    d.Tooltip = f.GetCustomAttribute<TooltipAttribute>()?.tooltip;
+                    d.Hidden = f.GetCustomAttribute<HideInInspectorAttribute>() != null;
+                    foreach (SpaceAttribute sp in f.GetCustomAttributes<SpaceAttribute>()) d.Space += sp.height;
+                    if (f.GetCustomAttribute<MultilineAttribute>() is { } ml) d.Lines = Math.Max(1, ml.lines);
+                    if (f.GetCustomAttribute<TextAreaAttribute>() is { } ta) d.Lines = Math.Max(1, Math.Max(ta.minLines, ta.maxLines));
+                    list.Add(d);
+                }
+            }
+            return list;
+        }
+
+        static FieldDesc? DescribeType(Type t, int depth)
+        {
+            string? kind = ScalarKind(t);
+            if (kind != null)
+                return new FieldDesc { Kind = kind, FieldType = t, HasComponentRef = kind == "ref" && t != typeof(GameObject) };
+            if (depth >= MaxDepth) return null;
+
+            Type? elem = ListElementType(t);
+            if (elem != null)
+            {
+                if (ListElementType(elem) != null) return null;   // nested collections are not serialized
+                FieldDesc? e = DescribeType(elem, depth + 1);
+                if (e == null) return null;
+                e.Name = "element";
+                return new FieldDesc { Kind = "list", FieldType = t, Element = e, IsArray = t.IsArray, HasComponentRef = e.HasComponentRef };
+            }
+            if (IsSerializableComposite(t))
+            {
+                List<FieldDesc> children = CollectFields(t, null, depth + 1);
+                return new FieldDesc { Kind = "struct", FieldType = t, Children = children, HasComponentRef = children.Any(c => c.HasComponentRef) };
+            }
+            return null;
+        }
+
+        static string? ScalarKind(Type t)
+        {
+            if (t == typeof(int) || t == typeof(long) || t == typeof(short) || t == typeof(byte) ||
+                t == typeof(uint) || t == typeof(ushort) || t == typeof(sbyte)) return "int";
+            if (t == typeof(float) || t == typeof(double)) return "float";
+            if (t == typeof(bool)) return "bool";
+            if (t == typeof(string)) return "string";
+            if (t == typeof(Vector2)) return "Vector2";
+            if (t == typeof(Vector3)) return "Vector3";
+            if (t == typeof(Vector4)) return "Vector4";
+            if (t == typeof(Color)) return "Color";
+            if (t.IsEnum) return "enum";
+            if (t == typeof(GameObject) || typeof(Component).IsAssignableFrom(t)) return "ref";
+            if (AssetFields.NativeType(t) != null) return "asset";
+            return null;
+        }
+
+        static Type? ListElementType(Type t)
+        {
+            if (t.IsArray) return t.GetArrayRank() == 1 ? t.GetElementType() : null;
+            if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>)) return t.GetGenericArguments()[0];
+            return null;
+        }
+
+        static bool IsSerializableComposite(Type t)
+            => t.IsDefined(typeof(SerializableAttribute), false) && !t.IsPrimitive && !t.IsEnum && !t.IsAbstract && !t.IsInterface
+               && !t.ContainsGenericParameters && !typeof(Object).IsAssignableFrom(t) && !typeof(Delegate).IsAssignableFrom(t)
+               && t.Assembly != typeof(object).Assembly && t.Assembly != typeof(ScriptHost).Assembly;
+
+        static object? CreateDefault(Type t)
+        {
+            if (t == typeof(string)) return "";
+            try { return Activator.CreateInstance(t, nonPublic: true); }
+            catch (Exception)
+            {
+                return t.IsValueType ? Activator.CreateInstance(t) : System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(t);
+            }
+        }
+
+        static object? DefaultOf(FieldDesc f)
+            => f.Kind is "struct" or "list" ? CreateDefault(f.FieldType)
+             : f.FieldType.IsValueType ? Activator.CreateInstance(f.FieldType) : null;
+
+        static void WriteValue(Utf8JsonWriter w, FieldDesc f, object? v)
+        {
+            switch (f.Kind)
+            {
+                case "int":
+                    {
+                        long x = 0;
+                        try { if (v != null) x = Convert.ToInt64(v); } catch (Exception) { }
+                        w.WriteNumberValue(x);
+                        break;
+                    }
+                case "float":
+                    if (v is double d) w.WriteNumberValue(d);
+                    else w.WriteNumberValue(v is float s ? s : 0f);
+                    break;
+                case "bool": w.WriteBooleanValue(v is bool b && b); break;
+                case "string": w.WriteStringValue(v as string ?? ""); break;
+                case "Vector2":
+                    {
+                        var x = v is Vector2 q ? q : default;
+                        w.WriteStartArray(); w.WriteNumberValue(x.x); w.WriteNumberValue(x.y); w.WriteEndArray();
+                        break;
+                    }
+                case "Vector3":
+                    {
+                        var x = v is Vector3 q ? q : default;
+                        w.WriteStartArray(); w.WriteNumberValue(x.x); w.WriteNumberValue(x.y); w.WriteNumberValue(x.z); w.WriteEndArray();
+                        break;
+                    }
+                case "Vector4":
+                    {
+                        var x = v is Vector4 q ? q : default;
+                        w.WriteStartArray(); w.WriteNumberValue(x.x); w.WriteNumberValue(x.y); w.WriteNumberValue(x.z); w.WriteNumberValue(x.w); w.WriteEndArray();
+                        break;
+                    }
+                case "Color":
+                    {
+                        var x = v is Color q ? q : Color.white;
+                        w.WriteStartArray(); w.WriteNumberValue(x.r); w.WriteNumberValue(x.g); w.WriteNumberValue(x.b); w.WriteNumberValue(x.a); w.WriteEndArray();
+                        break;
+                    }
+                case "enum": w.WriteStringValue(v?.ToString() ?? ""); break;
+                case "asset":
+                    w.WriteStartObject();
+                    w.WriteString("$asset", AssetFields.RefOf(v));
+                    w.WriteEndObject();
+                    break;
+                case "ref":
+                    {
+                        uint goId = 0;
+                        if (v is GameObject go && go.Exists) goId = go.id;
+                        else if (v is Component c && c.Exists) goId = c.goId;
+                        w.WriteStartObject();
+                        w.WriteNumber("$ref", goId);
+                        w.WriteEndObject();
+                        break;
+                    }
+                case "list":
+                    w.WriteStartArray();
+                    if (v is System.Collections.IList items)
+                        foreach (object? item in items) WriteValue(w, f.Element!, item);
+                    w.WriteEndArray();
+                    break;
+                case "struct":
+                    w.WriteStartObject();
+                    v ??= CreateDefault(f.FieldType);   // null nested objects serialize as defaults
+                    foreach (FieldDesc c in f.Children!)
+                    {
+                        w.WritePropertyName(c.Name);
+                        object? cv = null;
+                        try { if (v != null) cv = c.Info!.GetValue(v); } catch (Exception) { }
+                        WriteValue(w, c, cv);
+                    }
+                    w.WriteEndObject();
+                    break;
+            }
+        }
+
+        // Converts JSON into a CLR value of the field's type; references are resolved immediately.
+        static bool ReadValue(FieldDesc f, in JsonElement e, out object? value)
+        {
+            value = null;
+            try
+            {
+                switch (f.Kind)
+                {
+                    case "int":
+                        {
+                            long x = e.ValueKind == JsonValueKind.Number ? (long)Math.Round(e.GetDouble()) : 0;
+                            value = Convert.ChangeType(x, f.FieldType);
+                            return true;
+                        }
+                    case "float":
+                        {
+                            double x = e.ValueKind == JsonValueKind.Number ? e.GetDouble() : 0.0;
+                            value = f.FieldType == typeof(double) ? (object)x : (float)x;
+                            return true;
+                        }
+                    case "bool": value = e.ValueKind == JsonValueKind.True; return true;
+                    case "string": value = e.ValueKind == JsonValueKind.String ? e.GetString() : ""; return true;
+                    case "Vector2":
+                        value = new Vector2(e[0].GetSingle(), e[1].GetSingle());
+                        return true;
+                    case "Vector3":
+                        value = new Vector3(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle());
+                        return true;
+                    case "Vector4":
+                        value = new Vector4(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle(), e[3].GetSingle());
+                        return true;
+                    case "Color":
+                        value = new Color(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle(), e.GetArrayLength() > 3 ? e[3].GetSingle() : 1f);
+                        return true;
+                    case "enum":
+                        if (e.ValueKind == JsonValueKind.String && Enum.TryParse(f.FieldType, e.GetString(), true, out object? en)) { value = en; return true; }
+                        if (e.ValueKind == JsonValueKind.Number) { value = Enum.ToObject(f.FieldType, e.GetInt32()); return true; }
+                        return false;
+                    case "asset":
+                        {
+                            string? aref = e.ValueKind == JsonValueKind.Object && e.TryGetProperty("$asset", out JsonElement ae) && ae.ValueKind == JsonValueKind.String
+                                               ? ae.GetString() : null;
+                            value = string.IsNullOrEmpty(aref) ? null : AssetFields.Load(f.FieldType, aref);
+                            return true;
+                        }
+                    case "ref":
+                        {
+                            if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("$ref", out JsonElement r) || r.ValueKind != JsonValueKind.Number)
+                                return false;
+                            uint goId = r.GetUInt32();
+                            GameObject? go = goId != 0 ? GameObject.FromId(goId) : null;
+                            if (go == null || f.FieldType == typeof(GameObject)) { value = go; return true; }
+                            value = f.FieldType == typeof(Transform) ? go.transform : go.GetComponent(f.FieldType);
+                            return true;
+                        }
+                    case "list":
+                        {
+                            if (e.ValueKind != JsonValueKind.Array) return false;
+                            FieldDesc ed = f.Element!;
+                            int n = e.GetArrayLength();
+                            var items = new object?[n];
+                            for (int i = 0; i < n; i++)
+                                if (!ReadValue(ed, e[i], out items[i])) items[i] = DefaultOf(ed);
+                            if (f.IsArray)
+                            {
+                                Array arr = Array.CreateInstance(ed.FieldType, n);
+                                for (int i = 0; i < n; i++) arr.SetValue(items[i] ?? DefaultOf(ed), i);
+                                value = arr;
+                            }
+                            else
+                            {
+                                var list = (System.Collections.IList)Activator.CreateInstance(f.FieldType)!;
+                                foreach (object? item in items) list.Add(item ?? DefaultOf(ed));
+                                value = list;
+                            }
+                            return true;
+                        }
+                    case "struct":
+                        {
+                            if (e.ValueKind != JsonValueKind.Object) return false;
+                            object? obj = CreateDefault(f.FieldType);   // boxed for structs; fields are set on the box
+                            if (obj == null) return false;
+                            foreach (FieldDesc c in f.Children!)
+                                if (e.TryGetProperty(c.Name, out JsonElement ce) && ReadValue(c, ce, out object? cv))
+                                    c.Info!.SetValue(obj, cv);
+                            value = obj;
+                            return true;
+                        }
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        internal static void ApplyFields(nint handle, string json)
+        {
+            ScriptInstance? inst = Resolve(handle);
+            if (inst == null || string.IsNullOrEmpty(json)) return;
+            if (!s_types.TryGetValue(inst.Target.GetType().FullName ?? "", out ScriptType? st)) return;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
+                foreach (FieldDesc f in GetFields(st))
+                {
+                    if (!doc.RootElement.TryGetProperty(f.Name, out JsonElement e)) continue;
+                    // Component references may point at scripts that do not exist yet: resolve before the next message.
+                    if (f.HasComponentRef) { s_pendingRefs.Add((inst, f, e.Clone())); continue; }
+                    if (ReadValue(f, e, out object? v)) f.Info!.SetValue(inst.Target, v);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"Could not apply serialized fields to {inst.Target.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        static void ResolvePendingRefs()
+        {
+            var work = s_pendingRefs.ToArray();
+            s_pendingRefs.Clear();
+            foreach (var (inst, f, e) in work)
+            {
+                if (inst.Destroyed) continue;
+                try
+                {
+                    if (ReadValue(f, e, out object? v)) f.Info!.SetValue(inst.Target, v);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"Could not resolve field '{f.Name}' of {inst.Target.GetType().Name}: {ex.Message}");
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ editor support
+        static readonly Dictionary<Type, List<FieldDesc>> s_schemas = new();
+
+        internal static Type? StopTypeOf(Type t)
+            => typeof(MonoBehaviour).IsAssignableFrom(t) ? typeof(MonoBehaviour)
+             : typeof(ZEngineEditor.EditorWindow).IsAssignableFrom(t) ? typeof(ZEngineEditor.EditorWindow) : null;
+        internal static Type StopTypeOf(object o) => StopTypeOf(o.GetType()) ?? typeof(object);
+
+        // Serialized field descriptors of a type (cached until the code is unloaded).
+        internal static List<FieldDesc> SchemaOf(Type t)
+        {
+            if (!s_schemas.TryGetValue(t, out List<FieldDesc>? list))
+                s_schemas[t] = list = CollectFields(t, StopTypeOf(t), 0);
+            return list;
+        }
+
+        internal static Type? TypeByName(string name) => s_types.TryGetValue(name, out ScriptType? st) ? st.Type : null;
+        internal static IEnumerable<string> ScriptTypeNames() => s_types.Keys.ToArray();
+
+        // Live script instances by type, with the scene objects their fields reference (memory profiler).
+        internal static List<(string type, int count, List<string> refs)> LiveInstanceCounts()
+        {
+            var result = new List<(string, int, List<string>)>();
+            foreach (var g in s_byComp.Values.Where(i => !i.Destroyed).GroupBy(i => i.Target.GetType().FullName ?? "?").OrderBy(g => g.Key))
+            {
+                var refs = new HashSet<string>();
+                foreach (ScriptInstance inst in g)
+                    foreach (FieldInfo f in inst.Target.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                    {
+                        object? v;
+                        try { v = f.GetValue(inst.Target); } catch (Exception) { continue; }
+                        if (v is Object o && o) refs.Add($"{f.Name} -> {o.name} ({o.GetType().Name})");
+                        if (refs.Count > 50) break;
+                    }
+                result.Add((g.Key, g.Count(), refs.ToList()));
+            }
+            return result;
+        }
+
+        internal static void SetFieldFromJson(object target, FieldDesc f, string json)
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (ReadValue(f, doc.RootElement, out object? v)) f.Info!.SetValue(target, v);
+        }
+
+        internal static string DefaultJson(FieldDesc f)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms)) WriteValue(w, f, DefaultOf(f));
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        // Edit mode (editor, not playing): scripts have no running instance, so GetComponent/AddComponent return an
+        // instance that holds the stored field values; field changes made by editor code are written back to the
+        // component (SyncEditModeInstances, every editor frame and after menu items / windows / --execute-method).
+        // last = the instance's fields as last synced, stored = the component's stored fields as last seen.
+        static readonly Dictionary<uint, (MonoBehaviour mb, byte[] last, string stored, int checkedFrame)> s_editShadows = new();
+
+        static string StoredFields(uint compId) => Native.ServiceStringLarge("script.getFields", compId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        internal static MonoBehaviour? EditModeInstance(uint compId, uint goId)
+        {
+            if (s_editShadows.TryGetValue(compId, out var known))
+            {
+                // The stored data changed elsewhere (Inspector, undo, handles): reload it unless the instance has unsynced
+                // edits. Checked once per frame (gizmos, scene GUI and inspectors all ask for the same instances).
+                int frame = s_editFrame;
+                if (frame != 0 && known.checkedFrame == frame) return known.mb;
+                string current = StoredFields(compId);
+                if (current != known.stored && SerializeObjectUtf8(known.mb, typeof(MonoBehaviour)).SequenceEqual(known.last))
+                {
+                    try
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(current);
+                        DeserializeObject(known.mb, typeof(MonoBehaviour), doc.RootElement);
+                    }
+                    catch (Exception) { }
+                    s_editShadows[compId] = (known.mb, SerializeObjectUtf8(known.mb, typeof(MonoBehaviour)).ToArray(), current, frame);
+                }
+                else s_editShadows[compId] = (known.mb, known.last, known.stored, frame);
+                return known.mb;
+            }
+            if (!Application.isEditor || Application.isPlaying) return null;
+            string typeName = Native.Read(Native.Api.CompGetScriptType, compId);
+            if (!s_types.TryGetValue(typeName, out ScriptType? st)) return null;
+            MonoBehaviour mb;
+            try { mb = CreateShadow(st.Type, goId, compId); }
+            catch (Exception e) { Debug.LogException(e.InnerException ?? e); return null; }
+            string stored = StoredFields(compId);
+            if (stored.Length > 0)
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(stored);
+                    DeserializeObject(mb, typeof(MonoBehaviour), doc.RootElement);
+                }
+                catch (Exception) { }
+            s_editShadows[compId] = (mb, SerializeObjectUtf8(mb, typeof(MonoBehaviour)).ToArray(), stored, s_editFrame);
+            return mb;
+        }
+
+        internal static void SyncEditModeInstances()
+        {
+            if (s_editShadows.Count == 0) return;
+            List<uint> gone = t_goneShadows ??= new List<uint>();
+            gone.Clear();
+            List<(uint, byte[])>? changed = null;
+            foreach (var (comp, entry) in s_editShadows)
+            {
+                if (!entry.mb.Exists) { gone.Add(comp); continue; }
+                ReadOnlySpan<byte> now = SerializeObjectUtf8(entry.mb, typeof(MonoBehaviour));
+                if (now.SequenceEqual(entry.last)) continue;
+                (changed ??= new List<(uint, byte[])>()).Add((comp, now.ToArray()));
+            }
+            foreach (uint comp in gone) s_editShadows.Remove(comp);
+            if (changed == null) return;
+            foreach (var (comp, bytes) in changed)
+            {
+                Native.Service("editor.undo.record", "Edit Script");
+                Native.Service("script.setFields", comp.ToString(System.Globalization.CultureInfo.InvariantCulture), Encoding.UTF8.GetString(bytes));
+                var entry = s_editShadows[comp];
+                s_editShadows[comp] = (entry.mb, bytes, StoredFields(comp), entry.checkedFrame);
+            }
+        }
+
+        [ThreadStatic] static List<uint>? t_goneShadows;
+        // Editor frames (EditorApplication tick); 0 while nothing ticks (batch runs, tests): no per-frame caching then.
+        internal static int s_editFrame;
+
+        internal static void ClearEditModeInstances()
+        {
+            SyncEditModeInstances();
+            s_editShadows.Clear();
+        }
+
+        // Inspector-only instance of a script: bound to the component, never registered and never sent messages.
+        internal static MonoBehaviour CreateShadow(Type t, uint goId, uint compId)
+        {
+            var mb = (MonoBehaviour)Activator.CreateInstance(t, nonPublic: true)!;
+            mb.id = compId;
+            mb.goId = goId;
+            return mb;
+        }
+
+        // Serialized fields of any object (fields declared below `stopAt`), e.g. editor windows across code reloads.
+        internal static string SerializeObject(object target, Type stopAt) => Encoding.UTF8.GetString(SerializeObjectUtf8(target, stopAt));
+
+        // Field descriptors of `type` below `stopAt` (cached until the code is unloaded).
+        static readonly Dictionary<(Type, Type?), List<FieldDesc>> s_fieldLists = new();
+
+        static List<FieldDesc> FieldsOf(Type type, Type? stopAt)
+        {
+            if (stopAt == StopTypeOf(type)) return SchemaOf(type);
+            if (!s_fieldLists.TryGetValue((type, stopAt), out List<FieldDesc>? list)) s_fieldLists[(type, stopAt)] = list = CollectFields(type, stopAt, 0);
+            return list;
+        }
+
+        // The serialized fields as UTF-8 JSON in a reused buffer (valid until the next call on this thread).
+        [ThreadStatic] static ArrayBufferWriter<byte>? t_jsonBuffer;
+        [ThreadStatic] static Utf8JsonWriter? t_jsonWriter;
+        [ThreadStatic] static bool t_jsonBusy;
+
+        internal static ReadOnlySpan<byte> SerializeObjectUtf8(object target, Type stopAt)
+        {
+            if (t_jsonBusy)   // re-entered (a property getter serializing another object): its own buffer
+            {
+                var own = new ArrayBufferWriter<byte>();
+                using (var ow = new Utf8JsonWriter(own)) WriteFields(ow, target, stopAt);
+                return own.WrittenSpan;
+            }
+            ArrayBufferWriter<byte> buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(256);
+            buf.Clear();
+            Utf8JsonWriter w = t_jsonWriter ??= new Utf8JsonWriter(buf);
+            w.Reset(buf);
+            t_jsonBusy = true;
+            try { WriteFields(w, target, stopAt); }
+            finally { t_jsonBusy = false; }
+            return buf.WrittenSpan;
+        }
+
+        static void WriteFields(Utf8JsonWriter w, object target, Type stopAt)
+        {
+            w.WriteStartObject();
+            foreach (FieldDesc f in FieldsOf(target.GetType(), stopAt))
+            {
+                w.WritePropertyName(f.Name);
+                try { WriteValue(w, f, f.Info!.GetValue(target)); }
+                catch (Exception) { w.WriteNullValue(); }
+            }
+            w.WriteEndObject();
+            w.Flush();
+        }
+
+        internal static void DeserializeObject(object target, Type stopAt, JsonElement fields)
+        {
+            if (fields.ValueKind != JsonValueKind.Object) return;
+            foreach (FieldDesc f in FieldsOf(target.GetType(), stopAt))
+            {
+                if (!fields.TryGetProperty(f.Name, out JsonElement e)) continue;
+                try { if (ReadValue(f, e, out object? v)) f.Info!.SetValue(target, v); }
+                catch (Exception) { }
+            }
+        }
+
+        internal static string GetFieldsJson(nint handle)
+        {
+            ScriptInstance? inst = Resolve(handle);
+            if (inst == null || !s_types.TryGetValue(inst.Target.GetType().FullName ?? "", out ScriptType? st)) return "{}";
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                foreach (FieldDesc f in GetFields(st))
+                {
+                    w.WritePropertyName(f.Name);
+                    WriteValue(w, f, f.Info!.GetValue(inst.Target));
+                }
+                w.WriteEndObject();
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        static void WriteEnumNames(Utf8JsonWriter w, Type enumType)
+        {
+            w.WritePropertyName("enum");
+            w.WriteStartArray();
+            foreach (string n in Enum.GetNames(enumType)) w.WriteStringValue(n);
+            w.WriteEndArray();
+        }
+
+        internal static string ListTypesJson()
+        {
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartArray();
+                foreach (string n in s_types.Keys.OrderBy(k => k, StringComparer.Ordinal)) w.WriteStringValue(n);
+                w.WriteEndArray();
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        internal static string DescribeJson(string typeName)
+        {
+            if (!s_types.TryGetValue(typeName, out ScriptType? st)) return "[]";
+            if (st.DescribeJson != null) return st.DescribeJson;
+
+            object? defaults = null;
+            try { defaults = Activator.CreateInstance(st.Type, nonPublic: true); } catch (Exception) { }
+
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartArray();
+                foreach (FieldDesc f in GetFields(st)) WriteSchema(w, f, defaults, fromOwner: true);
+                w.WriteEndArray();
+            }
+            st.DescribeJson = Encoding.UTF8.GetString(ms.ToArray());
+            return st.DescribeJson;
+        }
+
+        // Inspector schema of one field: type, default value, display attributes and nested schemas.
+        static void WriteSchema(Utf8JsonWriter w, FieldDesc f, object? owner, bool fromOwner)
+        {
+            if (f.Hidden) return;
+            object? dv = null;
+            if (fromOwner) { try { dv = owner != null ? f.Info!.GetValue(owner) : null; } catch (Exception) { } }
+            if (dv == null && f.Kind != "ref" && f.Kind != "asset") dv = DefaultOf(f);
+
+            w.WriteStartObject();
+            w.WriteString("name", f.Name);
+            w.WriteString("type", f.Kind);
+            w.WritePropertyName("value");
+            WriteValue(w, f, dv);
+            if (f.Kind == "enum") WriteEnumNames(w, f.FieldType);
+            if (f.Kind == "ref") w.WriteString("refType", f.FieldType.Name);
+            if (f.Kind == "asset") w.WriteString("assetType", AssetFields.NativeType(f.FieldType));
+            if (f.HasRange) { w.WriteNumber("min", f.Min); w.WriteNumber("max", f.Max); }
+            if (f.HasMin) w.WriteNumber("minValue", f.MinValue);
+            if (f.Header != null) w.WriteString("header", f.Header);
+            if (f.Tooltip != null) w.WriteString("tooltip", f.Tooltip);
+            if (f.Space > 0) w.WriteNumber("space", f.Space);
+            if (f.Lines > 0) w.WriteNumber("lines", f.Lines);
+            if (f.Kind == "list")
+            {
+                w.WritePropertyName("element");
+                WriteSchema(w, f.Element!, null, fromOwner: false);
+            }
+            else if (f.Kind == "struct")
+            {
+                w.WritePropertyName("fields");
+                w.WriteStartArray();
+                foreach (FieldDesc c in f.Children!) WriteSchema(w, c, dv, fromOwner: true);
+                w.WriteEndArray();
+            }
+            w.WriteEndObject();
+        }
+    }
+}

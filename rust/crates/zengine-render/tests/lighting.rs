@@ -1,0 +1,288 @@
+//! Port of tests/smoke_lighting.cpp: physically based shading (metallic / roughness) and shadows of directional,
+//! spot and point lights (every cube face of a point light).
+
+use zengine_assets::{AssetDatabase, Material};
+use zengine_math::{Color, Mat4, Quat, Vec3};
+use zengine_render::{RenderTarget, Renderer, ViewParams};
+use zengine_scene::Scene;
+use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+use serde_json::json;
+
+const SIZE: usize = 64;
+
+fn renderer() -> Option<Renderer> {
+    match Renderer::headless() {
+        Ok(r) => Some(r),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A camera looking along `fwd` at a wall 3 units away; everything is placed in the camera's frame:
+/// x to the right, y up, z along the view (the camera is at z = -8).
+#[derive(Clone, Copy)]
+struct Rig {
+    fwd: Vec3,
+    up: Vec3,
+    right: Vec3,
+}
+
+impl Rig {
+    fn new(f: Vec3, u: Vec3) -> Self {
+        let (fwd, up) = (f.normalize(), u.normalize());
+        Self { fwd, up, right: up.cross(fwd) }
+    }
+    fn p(&self, x: f32, y: f32, z: f32) -> Vec3 {
+        self.right * x + self.up * y + self.fwd * z
+    }
+    fn rot(&self) -> Quat {
+        Quat::look_rotation(self.fwd, self.up)
+    }
+}
+
+struct Harness {
+    r: Renderer,
+    rt: RenderTarget,
+}
+
+impl Harness {
+    fn new() -> Option<Self> {
+        let r = renderer()?;
+        let rt = r.create_render_target(SIZE as u32, SIZE as u32);
+        Some(Self { r, rt })
+    }
+
+    /// Renders `sc` from the rig's camera and returns the pixels.
+    fn render(&mut self, db: &mut AssetDatabase, sc: &mut Scene, rig: &Rig, shadows: bool) -> Vec<u8> {
+        let cam = rig.p(0.0, 0.0, -8.0);
+        let vp = ViewParams {
+            view: Mat4::look_at_lh(cam, cam + rig.fwd, rig.up),
+            proj: Mat4::ortho_lh(12.0, 12.0, 0.1, 30.0),
+            camera_pos: cam,
+            clear_color: Color::BLACK,
+            use_skybox: false,
+            draw_debug_lines: false,
+            shadows,
+            ..Default::default()
+        };
+        self.r.render_scene(db, sc, &vp, &mut self.rt);
+        self.r.readback_rgba(&self.rt).unwrap()
+    }
+}
+
+/// Red channel of the pixel showing the rig's (x, y) on the wall.
+fn at(px: &[u8], x: f32, y: f32) -> i32 {
+    let col = (SIZE as f32 * 0.5 + x * SIZE as f32 / 12.0).round().clamp(0.0, SIZE as f32 - 1.0) as usize;
+    let row = (SIZE as f32 * 0.5 - y * SIZE as f32 / 12.0).round().clamp(0.0, SIZE as f32 - 1.0) as usize;
+    px[(row * SIZE + col) * 4] as i32
+}
+
+/// A wall behind a small occluder and one light in front of both; the occluder's shadow falls to the right of it.
+fn shadow_scene(rig: &Rig, light_type: i32, shadows: bool, wall_receives: bool, shadow_strength: Option<f32>) -> Scene {
+    let mut sc = Scene::new();
+    sc.settings.ambient = Color::BLACK;
+    let wall = sc.create("Wall", None);
+    let id = sc.add_component(wall, "MeshRenderer").unwrap();
+    {
+        let wr = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+        wr.mesh = "builtin:Quad".into();
+        wr.receive_shadows = wall_receives;
+    }
+    {
+        let mut t = sc.transform_mut(wall);
+        t.local_position = rig.p(0.0, 0.0, 3.0);
+        t.local_rotation = rig.rot();
+        t.local_scale = Vec3::new(12.0, 12.0, 1.0);
+    }
+    let block = sc.create("Block", None);
+    let id = sc.add_component(block, "MeshRenderer").unwrap();
+    sc.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "builtin:Cube".into();
+    {
+        let mut t = sc.transform_mut(block);
+        t.local_position = rig.p(0.5, 0.0, -1.5);
+        t.local_scale = Vec3::new(0.4, 0.4, 0.4);
+    }
+    let l = sc.create("Light", None);
+    let id = sc.add_component(l, "Light").unwrap();
+    {
+        let li = sc.get_as_mut::<Light>(id).unwrap();
+        li.light_type = light_type;
+        li.intensity = 1.0;
+        li.range = 30.0;
+        li.spot_angle = 80.0;
+        li.shadows = shadows;
+        if let Some(s) = shadow_strength {
+            li.shadow_strength = s;
+        }
+    }
+    // A directional light is tilted so that the block's shadow falls beside it, where the camera sees the wall.
+    let mut t = sc.transform_mut(l);
+    t.local_rotation =
+        if light_type == 0 { Quat::look_rotation(rig.fwd + rig.right * 0.25, rig.up) } else { rig.rot() };
+    t.local_position = if light_type == 0 { rig.p(0.0, 0.0, -6.0) } else { rig.p(0.0, 0.0, -3.0) };
+    drop(t);
+    sc
+}
+
+#[test]
+fn material_round_trip_and_legacy_conversion() {
+    let m = Material {
+        metallic: 0.75,
+        roughness: 0.2,
+        metallic_roughness_map: "mr-ref".into(),
+        occlusion_map: "ao-ref".into(),
+        occlusion_strength: 0.5,
+        ..Default::default()
+    };
+    let back = Material::from_json(&m.to_json(), "m");
+    assert!((back.metallic - 0.75).abs() < 1e-5 && (back.roughness - 0.2).abs() < 1e-5);
+    assert_eq!(back.metallic_roughness_map, "mr-ref");
+    assert_eq!(back.occlusion_map, "ao-ref");
+    assert!((back.occlusion_strength - 0.5).abs() < 1e-5);
+
+    // A material saved before physically based shading.
+    let old = Material::from_json(&json!({"shininess": 32.0}), "old");
+    assert!(old.metallic == 0.0 && old.roughness > 0.45 && old.roughness < 0.55, "roughness {}", old.roughness);
+    let sharp = Material::from_json(&json!({"shininess": 256.0}), "sharp");
+    assert!(sharp.roughness < old.roughness - 0.15, "{} vs {}", sharp.roughness, old.roughness);
+}
+
+/// A project with one material asset; returns (dir, db, material ref).
+fn project() -> (tempfile::TempDir, AssetDatabase, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let path = db.create_material_asset("Assets", "Pbr");
+    let mat_ref = db.ref_from_path(&path);
+    assert!(!mat_ref.is_empty());
+    (dir, db, mat_ref)
+}
+
+/// A 12x12 quad with the material `mat_ref`.
+fn pbr_quad(sc: &mut Scene, mat_ref: &str) {
+    let q = sc.create("Quad", None);
+    let id = sc.add_component(q, "MeshRenderer").unwrap();
+    {
+        let mr = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+        mr.mesh = "builtin:Quad".into();
+        mr.material = mat_ref.into();
+    }
+    sc.transform_mut(q).local_scale = Vec3::new(12.0, 12.0, 1.0);
+}
+
+#[test]
+fn pbr_metallic_roughness() {
+    // Metals have no diffuse, roughness widens the highlight.
+    register_builtin_components();
+    let (_dir, mut db, mat_ref) = project();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    let mut lit = |db: &mut AssetDatabase, metallic: f32, roughness: f32, light_travel: Vec3| {
+        let m = Material { color: Color::rgba(0.8, 0.8, 0.8, 1.0), metallic, roughness, ..Default::default() };
+        db.invalidate_caches();
+        assert!(db.save_material(&mat_ref, &m));
+        let mut sc = Scene::new();
+        sc.settings.ambient = Color::BLACK;
+        pbr_quad(&mut sc, &mat_ref);
+        let l = sc.create("Light", None);
+        let id = sc.add_component(l, "Light").unwrap();
+        {
+            let li = sc.get_as_mut::<Light>(id).unwrap();
+            li.light_type = 0;
+            li.shadows = false;
+        }
+        sc.transform_mut(l).local_rotation = Quat::look_rotation(light_travel.normalize(), Vec3::UP);
+        at(&h.render(db, &mut sc, &rig, false), 0.0, 0.0)
+    };
+    // Light from the upper right: the half vector is 30 degrees away from the normal.
+    let dielectric = lit(&mut db, 0.0, 0.9, Vec3::new(-0.866, 0.0, 0.5));
+    let metal = lit(&mut db, 1.0, 0.9, Vec3::new(-0.866, 0.0, 0.5));
+    println!("rough surface under a tilted light: dielectric {dielectric}, metal {metal}");
+    assert!(dielectric > metal + 30, "dielectric {dielectric}, metal {metal}");
+
+    // Light straight along the view: the highlight is at its strongest; a smooth metal is much brighter than a rough
+    // one.
+    let smooth = lit(&mut db, 1.0, 0.1, Vec3::FORWARD);
+    let rough = lit(&mut db, 1.0, 0.9, Vec3::FORWARD);
+    println!("highlight: smooth {smooth}, rough {rough}");
+    assert!(smooth > rough + 30, "smooth {smooth}, rough {rough}");
+
+    // A smooth metal reflects the sky even where no light shines: ambient only.
+    let mut m = Material { color: Color::WHITE, metallic: 1.0, roughness: 0.3, ..Default::default() };
+    db.invalidate_caches();
+    assert!(db.save_material(&mat_ref, &m));
+    let mut sc = Scene::new();
+    sc.settings.ambient = Color::BLACK;
+    let grey = Color::rgba(0.8, 0.8, 0.8, 1.0);
+    sc.settings.sky_top = grey;
+    sc.settings.sky_horizon = grey;
+    sc.settings.sky_ground = grey;
+    pbr_quad(&mut sc, &mat_ref);
+    let reflected = at(&h.render(&mut db, &mut sc, &rig, false), 0.0, 0.0);
+    println!("metal under a bright sky, no lights: {reflected}");
+    assert!(reflected > 100, "metal under a bright sky: {reflected}");
+    m.metallic = 0.0;
+    db.invalidate_caches();
+    assert!(db.save_material(&mat_ref, &m));
+    let plastic = at(&h.render(&mut db, &mut sc, &rig, false), 0.0, 0.0);
+    println!("dielectric under the same sky: {plastic}");
+    assert!(plastic < reflected - 40, "dielectric {plastic}, metal {reflected}");
+}
+
+const SHADOW_X: f32 = 1.6;
+const LIT_X: f32 = -2.0;
+
+#[test]
+fn shadows_directional_spot_point() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    // The block (x 0.3..0.7) shades the wall around x = 1.6 for all three light types.
+    for (ty, name) in [(0, "directional"), (1, "point"), (2, "spot")] {
+        let off = h.render(&mut db, &mut shadow_scene(&rig, ty, false, true, None), &rig, false);
+        let on = h.render(&mut db, &mut shadow_scene(&rig, ty, true, true, None), &rig, true);
+        let (lit_off, lit_on) = (at(&off, SHADOW_X, 0.0), at(&on, SHADOW_X, 0.0));
+        let (far_off, far_on) = (at(&off, LIT_X, 0.0), at(&on, LIT_X, 0.0));
+        println!("{name} shadow at x=1.6: off {lit_off}, on {lit_on}; unshadowed side: off {far_off}, on {far_on}");
+        assert!(lit_off > 80, "{name}: wall at x=1.6 without shadows: {lit_off}");
+        assert!(lit_on < lit_off - 50, "{name}: the block must shade the wall: off {lit_off}, on {lit_on}");
+        assert!((far_on - far_off).abs() <= 3, "{name}: the rest of the wall changed: {far_off} -> {far_on}");
+        // A wall that does not receive shadows stays lit; a light with zero strength casts none.
+        let no_recv = h.render(&mut db, &mut shadow_scene(&rig, ty, true, false, None), &rig, true);
+        let v = at(&no_recv, SHADOW_X, 0.0);
+        assert!(v > lit_off - 6, "{name}: wall without receiveShadows: {v}, unshadowed {lit_off}");
+        let zero = h.render(&mut db, &mut shadow_scene(&rig, ty, true, true, Some(0.0)), &rig, true);
+        let v = at(&zero, SHADOW_X, 0.0);
+        assert!(v > lit_off - 6, "{name}: shadowStrength 0: {v}, unshadowed {lit_off}");
+    }
+}
+
+#[test]
+fn point_light_shadow_cube_faces() {
+    // The same arrangement seen along every axis must shade the wall.
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let Some(mut h) = Harness::new() else { return };
+    let axes = [
+        (Vec3::new(0.0, 0.0, 1.0), Vec3::UP, "+Z"),
+        (Vec3::new(0.0, 0.0, -1.0), Vec3::UP, "-Z"),
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::UP, "+X"),
+        (Vec3::new(-1.0, 0.0, 0.0), Vec3::UP, "-X"),
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::FORWARD, "+Y"),
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::FORWARD, "-Y"),
+    ];
+    for (f, u, name) in axes {
+        let rg = Rig::new(f, u);
+        let off = h.render(&mut db, &mut shadow_scene(&rg, 1, false, true, None), &rg, false);
+        let on = h.render(&mut db, &mut shadow_scene(&rg, 1, true, true, None), &rg, true);
+        let (a, b) = (at(&off, SHADOW_X, 0.0), at(&on, SHADOW_X, 0.0));
+        println!("point light towards {name}: off {a}, on {b}");
+        assert!(a > 80 && b < a - 50, "point light towards {name}: off {a}, on {b}");
+    }
+}

@@ -1,8 +1,8 @@
 # Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun]
 # Builds the editor and the player and lays out a relocatable folder (default: dist/) the way the editor and the
 # player look for their files next to the executable:
-#   prism-editor(.exe), prism-player(.exe)   the Rust binaries
-#   managed/        PrismEngine.dll and Roslyn (C# scripting; ReadyToRun-precompiled unless -NoReadyToRun)
+#   zengine-editor(.exe), zengine-player(.exe)   the Rust binaries
+#   managed/        ZEngine.dll and Roslyn (C# scripting; ReadyToRun-precompiled unless -NoReadyToRun)
 #   packages/       built-in packages
 #   fonts/          DefaultFont.ttf (the default runtime UI font)
 #   dxc/            the shader compiler (from rust/.dxc, see scripts/fetch-dxc.ps1)
@@ -19,8 +19,8 @@ $isWin = [System.Environment]::OSVersion.Platform -eq "Win32NT"
 $exe = if ($isWin) { ".exe" } else { "" }
 $rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux-x64" }
 
-Write-Host "=== Rust: prism-editor, prism-player ($Config)"
-$cargoArgs = @("build", "-p", "prism-editor", "-p", "prism-player")
+Write-Host "=== Rust: zengine-editor, zengine-player ($Config)"
+$cargoArgs = @("build", "-p", "zengine-editor", "-p", "zengine-player")
 if ($Config -eq "Release") { $cargoArgs += "--release" }
 Push-Location (Join-Path $root "rust")
 try {
@@ -30,14 +30,14 @@ try {
 $target = Join-Path $root ("rust/target/" + $Config.ToLower())
 
 New-Item -ItemType Directory -Force $Prefix | Out-Null
-foreach ($name in "prism-editor", "prism-player") {
+foreach ($name in "zengine-editor", "zengine-player") {
     Copy-Item -Force (Join-Path $target "$name$exe") $Prefix
 }
 
 Write-Host "=== Managed runtime (C# 14 / .NET 10)"
 $managed = Join-Path $Prefix "managed"
 if (Test-Path $managed) { Remove-Item -Recurse -Force $managed }
-$csproj = Join-Path $root "managed/PrismEngine/PrismEngine.csproj"
+$csproj = Join-Path $root "managed/ZEngine/ZEngine.csproj"
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
 $env:DOTNET_NOLOGO = "1"
 if ($NoReadyToRun) {

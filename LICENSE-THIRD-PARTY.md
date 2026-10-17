@@ -15,11 +15,11 @@
 | cpal | Apache-2.0 | вывод звука |
 | symphonia | MPL-2.0 | декодирование WAV / OGG Vorbis / MP3 (используется без изменений) |
 | ab_glyph | Apache-2.0 | растеризация шрифтов |
-| Yoga 3.2 (Meta) | MIT | алгоритм flex-раскладки UI Toolkit, перенесён в `prism-ui` |
+| Yoga 3.2 (Meta) | MIT | алгоритм flex-раскладки UI Toolkit, перенесён в `zengine-ui` |
 | image, texpresso | MIT / Apache-2.0, MIT | загрузка изображений, сжатие BC1/BC3 |
 | serde, serde_json, chrono, rand, bytemuck, libloading | MIT / Apache-2.0 / Zlib / ISC | общие библиотеки |
 | notify | CC0-1.0 | слежение за файлами |
-| ureq (rustls, webpki-roots) | MIT / Apache-2.0 (корневые сертификаты: CDLA-Permissive-2.0) | HTTP (пакеты, `PrismEngine.Networking`) |
+| ureq (rustls, webpki-roots) | MIT / Apache-2.0 (корневые сертификаты: CDLA-Permissive-2.0) | HTTP (пакеты, `ZEngine.Networking`) |
 | zip, tar, flate2 | MIT / Apache-2.0 | архивы пакетов |
 | Roboto Medium (`assets/fonts`) | Apache-2.0 | шрифт интерфейса игры по умолчанию |
 | Roslyn (Microsoft.CodeAnalysis.CSharp) | MIT | компиляция C# в редакторе |

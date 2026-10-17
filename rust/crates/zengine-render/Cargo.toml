@@ -1,0 +1,25 @@
+[package]
+name = "zengine-render"
+description = "ZEngine renderer on wgpu: HLSL shaders through DXC, shader assets and shader graphs, forward rendering."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-platform.workspace = true
+zengine-scene.workspace = true
+zengine-assets.workspace = true
+zengine-tilemap.workspace = true
+serde_json.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "naga-ir"] }
+naga = { version = "30", features = ["spv-in"] }
+pollster = "1"
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+bytemuck = "1"
+image = { workspace = true, features = ["png"] }

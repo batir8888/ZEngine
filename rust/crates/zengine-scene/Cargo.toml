@@ -1,0 +1,12 @@
+[package]
+name = "zengine-scene"
+description = "ZEngine scene model: GameObjects, components, transforms, property archives, scene serialization."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+serde_json.workspace = true

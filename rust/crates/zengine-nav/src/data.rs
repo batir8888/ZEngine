@@ -1,0 +1,251 @@
+//! Baked navmesh data: columns of walkable spans on a regular grid, their neighbour links and the `.navmesh` JSON
+//! format (C++ `NavMeshData`).
+
+use zengine_core::{Json, ObjectId, base64};
+use zengine_math::{Aabb, Vec3};
+use serde_json::{Map, json};
+
+use crate::NavBuildSettings;
+
+/// Neighbour directions: E, NE, N, NW, W, SW, S, SE.
+pub(crate) const DX: [i32; 8] = [1, 1, 0, -1, -1, -1, 0, 1];
+pub(crate) const DZ: [i32; 8] = [0, 1, 1, 1, 0, -1, -1, -1];
+
+pub(crate) fn dir_of(dx: i32, dz: i32) -> Option<usize> {
+    (0..8).find(|&d| DX[d] == dx && DZ[d] == dz)
+}
+
+/// A walkable cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavSpan {
+    /// Floor height.
+    pub y: f32,
+    /// Height of the obstacle above the floor.
+    pub top: f32,
+    pub area: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NavMeshData {
+    pub settings: NavBuildSettings,
+    /// Grid corner (min x, min z) and the bottom of the rasterized volume.
+    pub origin: Vec3,
+    pub width: i32,
+    pub depth: i32,
+    pub cell: f32,
+    /// `width * depth + 1` offsets into `spans`.
+    pub columns: Vec<u32>,
+    pub spans: Vec<NavSpan>,
+    /// 8 per span: neighbour in E, NE, N, NW, W, SW, S, SE (-1 = none).
+    pub links: Vec<i32>,
+    pub span_x: Vec<i32>,
+    pub span_z: Vec<i32>,
+    /// GameObject of the NavMeshSurface that baked it.
+    pub surface: ObjectId,
+}
+
+impl NavMeshData {
+    /// An empty grid (C++ default: cell 0.2).
+    pub fn new() -> Self {
+        Self { cell: 0.2, ..Default::default() }
+    }
+
+    /// Rebuilds `links` / `span_x` / `span_z` from `columns` + `spans` (after loading or erosion).
+    pub fn build_links(&mut self) {
+        let (step, height) = (self.settings.step_height, self.settings.agent_height);
+        let n = self.spans.len();
+        self.links = vec![-1; n * 8];
+        self.span_x = vec![0; n];
+        self.span_z = vec![0; n];
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                let c = self.column(x, z);
+                for s in self.columns[c]..self.columns[c + 1] {
+                    self.span_x[s as usize] = x;
+                    self.span_z[s as usize] = z;
+                }
+            }
+        }
+        let connect = |d: &NavMeshData, s: usize, nx: i32, nz: i32| -> i32 {
+            if !d.in_grid(nx, nz) {
+                return -1;
+            }
+            let nc = d.column(nx, nz);
+            let (mut best, mut best_dy) = (-1, f32::MAX);
+            for t in d.columns[nc]..d.columns[nc + 1] {
+                let (a, b) = (&d.spans[t as usize], &d.spans[s]);
+                let dy = (a.y - b.y).abs();
+                if dy > step {
+                    continue;
+                }
+                let clearance = a.top.min(b.top) - a.y.max(b.y);
+                if clearance < height {
+                    continue;
+                }
+                if dy < best_dy {
+                    best_dy = dy;
+                    best = t as i32;
+                }
+            }
+            best
+        };
+        for s in 0..n {
+            for d in (0..8).step_by(2) {
+                self.links[s * 8 + d] = connect(self, s, self.span_x[s] + DX[d], self.span_z[s] + DZ[d]);
+            }
+        }
+        // Diagonals only where both orthogonal neighbours exist (no squeezing past corners).
+        for s in 0..n {
+            for d in (1..8).step_by(2) {
+                let (a, b) = (self.links[s * 8 + (d - 1)], self.links[s * 8 + ((d + 1) & 7)]);
+                if a < 0 || b < 0 {
+                    continue;
+                }
+                self.links[s * 8 + d] = connect(self, s, self.span_x[s] + DX[d], self.span_z[s] + DZ[d]);
+            }
+        }
+    }
+
+    /// Span under/near a position: within `vertical` of its floor. -1 when there is none.
+    pub fn span_at(&self, p: Vec3, vertical: f32) -> i32 {
+        if self.width <= 0 {
+            return -1;
+        }
+        let x = ((p.x - self.origin.x) / self.cell).floor() as i32;
+        let z = ((p.z - self.origin.z) / self.cell).floor() as i32;
+        if !self.in_grid(x, z) {
+            return -1;
+        }
+        let c = self.column(x, z);
+        let (mut best, mut best_dy) = (-1, f32::MAX);
+        for s in self.columns[c]..self.columns[c + 1] {
+            let dy = (p.y - self.spans[s as usize].y).abs();
+            if dy <= vertical && dy < best_dy {
+                best_dy = dy;
+                best = s as i32;
+            }
+        }
+        best
+    }
+
+    /// Centre of a span's cell at its floor height.
+    pub fn span_position(&self, s: i32) -> Vec3 {
+        let s = s as usize;
+        Vec3::new(
+            self.origin.x + (self.span_x[s] as f32 + 0.5) * self.cell,
+            self.spans[s].y,
+            self.origin.z + (self.span_z[s] as f32 + 0.5) * self.cell,
+        )
+    }
+
+    pub fn in_grid(&self, x: i32, z: i32) -> bool {
+        x >= 0 && z >= 0 && x < self.width && z < self.depth
+    }
+
+    pub fn column(&self, x: i32, z: i32) -> usize {
+        (z * self.width + x) as usize
+    }
+
+    pub fn bounds(&self) -> Aabb {
+        let mut b = Aabb::default();
+        if self.spans.is_empty() {
+            return b;
+        }
+        let (mut lo, mut hi) = (f32::MAX, -f32::MAX);
+        for s in &self.spans {
+            lo = lo.min(s.y);
+            hi = hi.max(s.y);
+        }
+        b.encapsulate_point(Vec3::new(self.origin.x, lo, self.origin.z));
+        b.encapsulate_point(Vec3::new(
+            self.origin.x + self.width as f32 * self.cell,
+            hi,
+            self.origin.z + self.depth as f32 * self.cell,
+        ));
+        b
+    }
+
+    /// The `.navmesh` document: settings, grid, and base64 of the column offsets (u32 LE) and the spans
+    /// (9 bytes each: y, top as f32 LE, then the area).
+    pub fn to_json(&self) -> Json {
+        let s = &self.settings;
+        let mut j = Map::new();
+        j.insert("format".into(), json!("zengine.navmesh"));
+        j.insert("version".into(), json!(1));
+        j.insert(
+            "settings".into(),
+            json!({
+                "agentRadius": s.agent_radius, "agentHeight": s.agent_height, "maxSlope": s.max_slope,
+                "stepHeight": s.step_height, "cellSize": s.cell_size, "cellHeight": s.cell_height,
+            }),
+        );
+        j.insert("origin".into(), json!([self.origin.x, self.origin.y, self.origin.z]));
+        j.insert("width".into(), json!(self.width));
+        j.insert("depth".into(), json!(self.depth));
+        j.insert("cell".into(), json!(self.cell));
+        let cols: Vec<u8> = self.columns.iter().flat_map(|c| c.to_le_bytes()).collect();
+        j.insert("columns".into(), json!(base64::encode(&cols)));
+        let mut packed = Vec::with_capacity(self.spans.len() * 9);
+        for sp in &self.spans {
+            packed.extend_from_slice(&sp.y.to_le_bytes());
+            packed.extend_from_slice(&sp.top.to_le_bytes());
+            packed.push(sp.area);
+        }
+        j.insert("spans".into(), json!(base64::encode(&packed)));
+        Json::Object(j)
+    }
+
+    /// Parses a `.navmesh` document and rebuilds the links. `None` when the format or the sizes do not match.
+    pub fn from_json(j: &Json) -> Option<NavMeshData> {
+        if !j.is_object() || j.get("format").and_then(Json::as_str) != Some("zengine.navmesh") {
+            return None;
+        }
+        let f = |o: Option<&Json>, key: &str, def: f32| {
+            o.and_then(|o| o.get(key)).and_then(Json::as_f64).map_or(def, |v| v as f32)
+        };
+        let i = |key: &str| j.get(key).and_then(Json::as_i64).map_or(0, |v| v as i32);
+        let s = j.get("settings");
+        let mut d = NavMeshData::new();
+        d.settings = NavBuildSettings {
+            agent_radius: f(s, "agentRadius", 0.5),
+            agent_height: f(s, "agentHeight", 2.0),
+            max_slope: f(s, "maxSlope", 45.0),
+            step_height: f(s, "stepHeight", 0.4),
+            cell_size: f(s, "cellSize", 0.0),
+            cell_height: f(s, "cellHeight", 0.05),
+        };
+        if let Some(o) = j.get("origin").and_then(Json::as_array).filter(|o| o.len() == 3) {
+            let c = |k: usize| o[k].as_f64().unwrap_or(0.0) as f32;
+            d.origin = Vec3::new(c(0), c(1), c(2));
+        }
+        d.width = i("width");
+        d.depth = i("depth");
+        d.cell = f(Some(j), "cell", 0.2);
+        let text = |key: &str| j.get(key).and_then(Json::as_str).unwrap_or_default();
+        let (cols, packed) = (base64::decode(text("columns")), base64::decode(text("spans")));
+        if d.width < 0
+            || d.depth < 0
+            || cols.len() != (d.width as usize * d.depth as usize + 1) * 4
+            || packed.len() % 9 != 0
+        {
+            return None;
+        }
+        d.columns = cols.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        d.spans = packed
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .map(|c| NavSpan {
+                y: f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                top: f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                area: c[8],
+            })
+            .collect();
+        // C++ only checks the last offset; decreasing offsets would index out of bounds here.
+        if d.columns.last().copied() != Some(d.spans.len() as u32) || d.columns.windows(2).any(|w| w[0] > w[1]) {
+            return None;
+        }
+        d.build_links();
+        Some(d)
+    }
+}

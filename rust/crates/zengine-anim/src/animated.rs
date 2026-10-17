@@ -1,0 +1,346 @@
+//! Animated property access (shared with the editor): numeric properties of components read and written through
+//! their `describe`, animation paths below an animator root.
+
+use zengine_core::{Json, ObjectId};
+use zengine_math::{Color, Quat, Vec3};
+use zengine_scene::{Archive, PropInfo, Scene, Transform};
+
+/// One numeric property of an object that can be animated, with its current value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimatableProperty {
+    /// "Transform", "Light", ...
+    pub component: String,
+    /// "localPosition.x".
+    pub property: String,
+    pub value: f32,
+}
+
+fn sub_index(s: &str) -> Option<usize> {
+    match s {
+        "x" | "r" => Some(0),
+        "y" | "g" => Some(1),
+        "z" | "b" => Some(2),
+        "w" | "a" => Some(3),
+        _ => None,
+    }
+}
+
+/// "localPosition.x" -> ("localPosition", Some(0)); "intensity" -> ("intensity", None).
+pub(crate) fn split_property(full: &str) -> (&str, Option<usize>) {
+    if let Some((base, last)) = full.rsplit_once('.')
+        && let Some(s) = sub_index(last)
+    {
+        return (base, Some(s));
+    }
+    (full, None)
+}
+
+fn quat_get(q: &Quat, i: usize) -> f32 {
+    [q.x, q.y, q.z, q.w][i]
+}
+fn quat_set(q: &mut Quat, i: usize, v: f32) {
+    match i {
+        0 => q.x = v,
+        1 => q.y = v,
+        2 => q.z = v,
+        _ => q.w = v,
+    }
+}
+fn color_slot(c: &mut Color, i: usize) -> &mut f32 {
+    match i {
+        0 => &mut c.r,
+        1 => &mut c.g,
+        2 => &mut c.b,
+        _ => &mut c.a,
+    }
+}
+
+/// Reads or writes one numeric property through `describe`.
+struct NumericAccess<'a> {
+    target: &'a str,
+    sub: Option<usize>,
+    write: bool,
+    found: bool,
+    value: f32,
+}
+
+impl NumericAccess<'_> {
+    fn hit(&mut self, p: &PropInfo) -> bool {
+        if self.found || self.target != p.name {
+            return false;
+        }
+        self.found = true;
+        true
+    }
+    fn number(&mut self, p: &PropInfo, v: &mut i32) {
+        if self.hit(p) {
+            if self.write {
+                *v = self.value.round() as i32;
+            } else {
+                self.value = *v as f32;
+            }
+        }
+    }
+}
+
+impl Archive for NumericAccess<'_> {
+    fn reading(&self) -> bool {
+        self.write
+    }
+    fn bool(&mut self, p: &PropInfo, v: &mut bool) {
+        if self.hit(p) {
+            if self.write {
+                *v = self.value != 0.0;
+            } else {
+                self.value = if *v { 1.0 } else { 0.0 };
+            }
+        }
+    }
+    fn int(&mut self, p: &PropInfo, v: &mut i32) {
+        self.number(p, v);
+    }
+    fn float(&mut self, p: &PropInfo, v: &mut f32) {
+        if self.hit(p) {
+            if self.write {
+                *v = self.value;
+            } else {
+                self.value = *v;
+            }
+        }
+    }
+    fn text(&mut self, _: &PropInfo, _: &mut String) {}
+    fn vector(&mut self, p: &PropInfo, v: &mut Vec3) {
+        let Some(s) = self.sub.filter(|&s| s < 3) else { return };
+        if self.hit(p) {
+            if self.write {
+                v[s] = self.value;
+            } else {
+                self.value = v[s];
+            }
+        }
+    }
+    fn rotation(&mut self, p: &PropInfo, q: &mut Quat) {
+        let Some(s) = self.sub else { return };
+        if self.hit(p) {
+            if self.write {
+                quat_set(q, s, self.value);
+            } else {
+                self.value = quat_get(q, s);
+            }
+        }
+    }
+    fn colour(&mut self, p: &PropInfo, c: &mut Color) {
+        let Some(s) = self.sub else { return };
+        if self.hit(p) {
+            if self.write {
+                *color_slot(c, s) = self.value;
+            } else {
+                self.value = *color_slot(c, s);
+            }
+        }
+    }
+    fn choice(&mut self, p: &PropInfo, v: &mut i32, _: &[&str]) {
+        self.number(p, v);
+    }
+    fn asset_ref(&mut self, _: &PropInfo, _: &mut String) {}
+    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
+}
+
+/// Lists numeric properties (`reading() == false`, so nothing is modified).
+struct PropertyLister<'a> {
+    out: &'a mut Vec<AnimatableProperty>,
+    component: String,
+}
+
+impl PropertyLister<'_> {
+    fn add(&mut self, name: String, value: f32) {
+        self.out.push(AnimatableProperty { component: self.component.clone(), property: name, value });
+    }
+}
+
+fn skip(p: &PropInfo) -> bool {
+    p.hidden || p.read_only
+}
+
+impl Archive for PropertyLister<'_> {
+    fn reading(&self) -> bool {
+        false
+    }
+    fn bool(&mut self, p: &PropInfo, v: &mut bool) {
+        if !skip(p) {
+            self.add(p.name.into(), if *v { 1.0 } else { 0.0 });
+        }
+    }
+    fn int(&mut self, p: &PropInfo, v: &mut i32) {
+        if !skip(p) {
+            self.add(p.name.into(), *v as f32);
+        }
+    }
+    fn float(&mut self, p: &PropInfo, v: &mut f32) {
+        if !skip(p) {
+            self.add(p.name.into(), *v);
+        }
+    }
+    fn text(&mut self, _: &PropInfo, _: &mut String) {}
+    fn vector(&mut self, p: &PropInfo, v: &mut Vec3) {
+        if !skip(p) {
+            for (i, a) in ["x", "y", "z"].iter().enumerate() {
+                self.add(format!("{}.{a}", p.name), v[i]);
+            }
+        }
+    }
+    fn rotation(&mut self, _: &PropInfo, _: &mut Quat) {}
+    fn colour(&mut self, p: &PropInfo, c: &mut Color) {
+        if !skip(p) {
+            for (n, v) in [("r", c.r), ("g", c.g), ("b", c.b), ("a", c.a)] {
+                self.add(format!("{}.{n}", p.name), v);
+            }
+        }
+    }
+    fn choice(&mut self, p: &PropInfo, v: &mut i32, _: &[&str]) {
+        if !skip(p) {
+            self.add(p.name.into(), *v as f32);
+        }
+    }
+    fn asset_ref(&mut self, _: &PropInfo, _: &mut String) {}
+    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
+}
+
+/// Every numeric property of `go` that can be animated (current values).
+pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProperty> {
+    let mut out = Vec::new();
+    let Some(obj) = scene.get(go) else { return out };
+    let comps = obj.components().to_vec();
+    let active = obj.active_self();
+    let t = scene.transform(go);
+    let e = t.euler_angles();
+    let (pos, scale) = (t.local_position, t.local_scale);
+    for (i, a) in ["x", "y", "z"].iter().enumerate() {
+        out.push(AnimatableProperty {
+            component: "Transform".into(),
+            property: format!("localPosition.{a}"),
+            value: pos[i],
+        });
+    }
+    for (i, a) in ["x", "y", "z"].iter().enumerate() {
+        out.push(AnimatableProperty {
+            component: "Transform".into(),
+            property: format!("localEulerAngles.{a}"),
+            value: e[i],
+        });
+    }
+    for (i, a) in ["x", "y", "z"].iter().enumerate() {
+        out.push(AnimatableProperty {
+            component: "Transform".into(),
+            property: format!("localScale.{a}"),
+            value: scale[i],
+        });
+    }
+    for cid in comps {
+        let Some(entry) = scene.component_mut(cid) else { continue };
+        let ty = entry.data.type_name();
+        if ty == "Script" || ty == "Animator" {
+            continue;
+        }
+        let mut lister = PropertyLister { out: &mut out, component: ty.to_owned() };
+        entry.data.describe(&mut lister);
+    }
+    out.push(AnimatableProperty {
+        component: "GameObject".into(),
+        property: "active".into(),
+        value: if active { 1.0 } else { 0.0 },
+    });
+    out
+}
+
+/// Reads one animated property of `go`; `None` when it does not exist.
+pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str) -> Option<f32> {
+    if component == "GameObject" {
+        let active = scene.get(go)?.active_self();
+        return (property == "active").then_some(if active { 1.0 } else { 0.0 });
+    }
+    let (base, sub) = split_property(property);
+    if component == Transform::TYPE_NAME {
+        scene.get(go)?;
+        let t = scene.transform(go);
+        let s = sub?;
+        return match base {
+            "localPosition" if s < 3 => Some(t.local_position[s]),
+            "localScale" if s < 3 => Some(t.local_scale[s]),
+            "localEulerAngles" if s < 3 => Some(t.euler_angles()[s]),
+            "localRotation" => Some(quat_get(&t.local_rotation, s)),
+            _ => None,
+        };
+    }
+    let cid = scene.find_component_by_name(go, component)?;
+    let mut a = NumericAccess { target: base, sub, write: false, found: false, value: 0.0 };
+    scene.component_mut(cid)?.data.describe(&mut a);
+    a.found.then_some(a.value)
+}
+
+/// Writes one animated property of `go`; false when it does not exist.
+pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str, value: f32) -> bool {
+    if component == "GameObject" {
+        if property != "active" || scene.get(go).is_none() {
+            return false;
+        }
+        scene.set_active(go, value > 0.5);
+        return true;
+    }
+    let (base, sub) = split_property(property);
+    if component == Transform::TYPE_NAME {
+        let Some(s) = sub else { return false };
+        if scene.get(go).is_none() {
+            return false;
+        }
+        match base {
+            "localPosition" if s < 3 => scene.transform_mut(go).local_position[s] = value,
+            "localScale" if s < 3 => scene.transform_mut(go).local_scale[s] = value,
+            "localEulerAngles" if s < 3 => {
+                let mut e = scene.transform(go).euler_angles();
+                e[s] = value;
+                scene.set_euler_angles(go, e);
+            }
+            "localRotation" => {
+                let mut t = scene.transform_mut(go);
+                let mut q = t.local_rotation;
+                quat_set(&mut q, s, value);
+                t.local_rotation = q.normalized();
+            }
+            _ => return false,
+        }
+        return true;
+    }
+    let Some(cid) = scene.find_component_by_name(go, component) else { return false };
+    let mut a = NumericAccess { target: base, sub, write: true, found: false, value };
+    if let Some(e) = scene.component_mut(cid) {
+        e.data.describe(&mut a);
+    }
+    a.found
+}
+
+/// The object addressed by `path` below `root` ("" = root itself).
+pub fn resolve_animation_path(scene: &Scene, root: ObjectId, path: &str) -> Option<ObjectId> {
+    let mut cur = root;
+    scene.get(root)?;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        cur =
+            scene.transform(cur).children().iter().copied().find(|&c| scene.get(c).is_some_and(|g| g.name == part))?;
+    }
+    Some(cur)
+}
+
+/// Path of `target` relative to `root` ("" when equal, `None` when not a descendant).
+pub fn animation_path_of(scene: &Scene, root: ObjectId, target: ObjectId) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut t = Some(target);
+    while let Some(id) = t {
+        if id == root {
+            parts.reverse();
+            return Some(parts.join("/"));
+        }
+        parts.push(scene.get(id)?.name.as_str());
+        t = scene.transform(id).parent();
+    }
+    None
+}

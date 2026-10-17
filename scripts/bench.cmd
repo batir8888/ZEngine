@@ -9,7 +9,7 @@ setlocal EnableDelayedExpansion
 set "ROOT=%~dp0.."
 set "RUST=%ROOT%\rust"
 set "BIN=%RUST%\target\release"
-set "EDITOR=%BIN%\prism-editor.exe"
+set "EDITOR=%BIN%\zengine-editor.exe"
 set "LABEL=%~1"
 if "%LABEL%"=="" for /f %%i in ('git -C "%ROOT%" rev-parse --short HEAD') do set "LABEL=%%i"
 set "FRAMES=600"
@@ -23,27 +23,27 @@ mkdir "%OUT%"
 
 echo === Building editor, player and generator (release)
 pushd "%RUST%"
-cargo build --release -p prism-editor -p prism-player -p prism-bench
+cargo build --release -p zengine-editor -p zengine-player -p zengine-bench
 if errorlevel 1 (popd & exit /b 1)
 popd
 echo === Building the managed runtime
 rem ReadyToRun like the shipped editor: startup and first-compile numbers depend on it.
 set "DOTNET_CLI_TELEMETRY_OPTOUT=1"
 set "DOTNET_NOLOGO=1"
-dotnet publish "%ROOT%\managed\PrismEngine\PrismEngine.csproj" -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -o "%BIN%\managed" --nologo -v:minimal || exit /b 1
-set "PRISM_MANAGED_DIR=%BIN%\managed"
+dotnet publish "%ROOT%\managed\ZEngine\ZEngine.csproj" -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true -o "%BIN%\managed" --nologo -v:minimal || exit /b 1
+set "ZENGINE_MANAGED_DIR=%BIN%\managed"
 rem The default UI font next to the executables, as in a dist folder (UI-heavy scenes measure text with it).
 if not exist "%BIN%\fonts" mkdir "%BIN%\fonts"
 copy /y "%ROOT%\assets\fonts\Roboto-Medium.ttf" "%BIN%\fonts\DefaultFont.ttf" >nul || exit /b 1
 
 echo === Generating the benchmark project
-"%BIN%\prism-bench-gen.exe" "%PROJ%" || exit /b 1
+"%BIN%\zengine-bench-gen.exe" "%PROJ%" || exit /b 1
 echo === Building the player
 "%EDITOR%" --project "%PROJ%" --build "%PROJ%\Build" || exit /b 1
 
 echo === Player
 for %%s in (Meshes5k Scripts2k Skinned50 Physics500 TwoD UIHeavy BigWorld Textures100 Anim200 Physics2D500) do (
-  "%PROJ%\Build\PrismBench.exe" --headless --scene Assets/Scenes/%%s.scene --bench "%OUT%\player-%%s.json" --frames %FRAMES% --warmup %WARMUP%
+  "%PROJ%\Build\ZEngineBench.exe" --headless --scene Assets/Scenes/%%s.scene --bench "%OUT%\player-%%s.json" --frames %FRAMES% --warmup %WARMUP%
   if errorlevel 1 echo FAILED: player %%s
 )
 
@@ -61,8 +61,8 @@ rem Idle editor with normal pacing (VSync, idle throttling): CPU use, not frame 
 
 echo === Micro benchmarks
 pushd "%RUST%"
-set "PRISM_BENCH_MICRO_OUT=%OUT%\micro.json"
-cargo test --release -q -p prism-engine --test bench_micro
+set "ZENGINE_BENCH_MICRO_OUT=%OUT%\micro.json"
+cargo test --release -q -p zengine-engine --test bench_micro
 if errorlevel 1 echo FAILED: micro benchmarks
 popd
 

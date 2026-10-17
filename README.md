@@ -1,4 +1,6 @@
-# Prism Engine
+<img src="assets/branding/zengine-logo.svg" alt="ZEngine" width="96" align="right">
+
+# ZEngine
 
 Редактор и рантайм интерактивных 3D‑приложений, реализованный по функциональному ТЗ ([docs/TZ.md](docs/TZ.md)).
 
@@ -46,7 +48,7 @@
   профайлера `GPU.<проход>` / `CPU.<проход>`.
 * **Сборка**: «Build Player» собирает автономную папку игры (`<Игра>.exe`, `managed/`, `Assets/`, скрипты в
   `Assembly-CSharp.dll`; Roslyn в игру не попадает).
-* **Тесты проекта**: атрибуты `[Test]`/`[TestCase]`/`[PrismTest]`, async‑тесты, LogAssert, замеры производительности,
+* **Тесты проекта**: атрибуты `[Test]`/`[TestCase]`/`[ZEngineTest]`, async‑тесты, LogAssert, замеры производительности,
   окно Test Runner (Edit/Play Mode), запуск из командной строки с отчётом NUnit XML.
 * **Автоматизация**: `--build`, `--create-project`, `--run-tests`, `--test-script` (скриптовый UI‑драйвер), `--headless` (плеер и
   редактор: окно не показывается, рендер во внеэкранный буфер).
@@ -67,16 +69,16 @@ cd rust
 cargo build --release
 ```
 
-Результат: `rust\target\release\prism-editor.exe` и `prism-player.exe`. Переносимая папка со всем нужным рядом с
+Результат: `rust\target\release\zengine-editor.exe` и `zengine-player.exe`. Переносимая папка со всем нужным рядом с
 исполняемыми файлами (`managed\`, `packages\`, `fonts\`, `dxc\`):
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\ (-Config Debug, -Prefix <папка>)
 ```
 
-Управляемый слой (PrismEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
+Управляемый слой (ZEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
 компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). При запуске из
-`rust\target` без `dist` путь к управляемому слою задаёт переменная `PRISM_MANAGED_DIR`.
+`rust\target` без `dist` путь к управляемому слою задаёт переменная `ZENGINE_MANAGED_DIR`.
 
 Тесты (бывшие smoke-тесты C++ — интеграционные тесты крейтов; тестам скриптинга нужен .NET SDK, они сами
 собирают `managed\`):
@@ -95,20 +97,20 @@ python tools\bench\compare.py build\bench\before build\bench\after
 ```
 
 Скрипт собирает редактор, плеер и генератор (`cargo build --release`), генерирует проект со стресс-сценами
-(`prism-bench-gen`, крейт `rust/crates/prism-bench`), собирает плеер и меряет кадры плеера и редактора в
+(`zengine-bench-gen`, крейт `rust/crates/zengine-bench`), собирает плеер и меряет кадры плеера и редактора в
 headless-режиме, без окна и swap chain (`--headless --bench out.json [--warmup N] [--frames N]`: перцентили, треки
 профайлера CPU/GPU, draw calls, аллокации C#, время старта и загрузки сцены), а также микробенчмарки подсистем
-(`cargo test --release -p prism-engine --test bench_micro`, JSON в `PRISM_BENCH_MICRO_OUT`). GPU-треки — время между
+(`cargo test --release -p zengine-engine --test bench_micro`, JSON в `ZENGINE_BENCH_MICRO_OUT`). GPU-треки — время между
 таймстемпами прохода, в CPU-bound кадре они включают простой GPU.
 
 ## Запуск
 
 ```bat
-prism-editor.exe                                  rem стартовый экран: новый / открыть проект
-prism-editor.exe --project C:\Games\MyGame        rem открыть проект
-prism-editor.exe --create-project C:\Games\New    rem создать проект из шаблона (без окна)
-prism-editor.exe --project C:\Games\MyGame --build C:\Games\MyGame\Build\Win64   rem собрать плеер (CI)
-prism-player.exe --project C:\Games\MyGame        rem запустить проект без редактора
+zengine-editor.exe                                  rem стартовый экран: новый / открыть проект
+zengine-editor.exe --project C:\Games\MyGame        rem открыть проект
+zengine-editor.exe --create-project C:\Games\New    rem создать проект из шаблона (без окна)
+zengine-editor.exe --project C:\Games\MyGame --build C:\Games\MyGame\Build\Win64   rem собрать плеер (CI)
+zengine-player.exe --project C:\Games\MyGame        rem запустить проект без редактора
 ```
 
 Горячие клавиши: `Q/W/E/R` инструменты, `F` — к выделенному, `H` — скрыть/показать выделенное в Scene view, `Ctrl+Z/Y` undo/redo, `Ctrl+D` дублировать,
@@ -118,9 +120,9 @@ Alt+ЛКМ — орбита, колесо — приближение.
 ## Структура репозитория
 
 ```
-rust/      движок, редактор и плеер (cargo-воркспейс: prism-core, -scene, -assets, -render, -physics, -anim,
+rust/      движок, редактор и плеер (cargo-воркспейс: zengine-core, -scene, -assets, -render, -physics, -anim,
            -audio, -nav, -tilemap, -ui, -script, -engine, -player, -editor …)
-managed/   PrismEngine.dll — API скриптов, загрузчик сборок, Roslyn-компилятор (C# 14 / .NET 10)
+managed/   ZEngine.dll — API скриптов, загрузчик сборок, Roslyn-компилятор (C# 14 / .NET 10)
 packages/  встроенные пакеты
 assets/    общие ресурсы (шрифт интерфейса по умолчанию)
 scripts/   DXC, сборка поставки, бенчмарки

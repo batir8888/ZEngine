@@ -6,7 +6,7 @@
 ```csharp
 using System;
 using System.Collections.Generic;
-using PrismEngine;
+using ZEngine;
 
 public enum Rarity { Common, Rare, Epic }
 

@@ -1,0 +1,470 @@
+//! ZEngine Player (C++ player/main.cpp): runs a project, or a built game folder, without the editor.
+//!
+//! The executable (`main.rs`) only calls [`player_main`]; everything else lives here so tests can drive it:
+//!
+//! - [`Args`]: the command line (`--project`, `--scene`, `--headless`, `--frames`, `--screenshot`, `--server`, ...).
+//! - [`run`]: what `PlayerMain` did after parsing: resolve the project, log to `<project>/Logs/player.log` (or
+//!   `server.log`), install the crash handler (`<project>/Logs/Crashes`), then [`run_server`] or [`run_player`].
+//! - [`run_player`]: window (or an offscreen target with `--headless`), renderer and engine with the prebuilt
+//!   Assembly-CSharp; the frame loop is input -> engine tick -> display / cursor requests -> main camera ->
+//!   UI -> screenshot -> present -> frame cap -> benchmark.
+//! - [`run_server`]: a dedicated server: no window, renderer or audio; the game ticks at a fixed rate until
+//!   Application.Quit, `--frames`, or Ctrl+C. A build with `boot.json` `{"server": true}` next to the executable
+//!   always runs as a server.
+
+mod args;
+mod signals;
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use zengine_core::{Json, log, log_error, log_info, log_warn};
+use zengine_engine::{BenchRecorder, Engine, EngineConfig, find_main_camera};
+use zengine_math::{DEG2RAD, Mat4, Vec3};
+use zengine_platform::input::CursorLock;
+use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
+use zengine_render::{Gpu, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_scene::components::{Camera, camera_view, resolve_post_settings};
+use serde_json::json;
+
+pub use args::{Args, is_server_build};
+pub use signals::{request_stop, reset_stop, stop_requested};
+
+/// Process exit codes (as C++): 0 ok, 1 startup failure (window, renderer, engine), 2 the game could not start.
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_STARTUP_FAILED: i32 = 1;
+pub const EXIT_GAME_FAILED: i32 = 2;
+
+/// The executable's entry point: parses the process command line and runs.
+pub fn player_main() -> i32 {
+    let exe_dir = os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default();
+    let args = Args::parse(std::env::args_os(), &exe_dir);
+    run(args, &exe_dir)
+}
+
+/// Runs the player or the server for already parsed arguments (C++ `PlayerMain` after `Parse`).
+pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
+    args.resolve(exe_dir);
+    let logs = args.project.join("Logs");
+    let log_file = logs.join(if args.server { "server.log" } else { "player.log" });
+    if let Err(e) = log::set_file(Some(&log_file)) {
+        log_warn!("Cannot write the log file {}: {e}", log_file.display());
+    }
+    crash::install_crash_handler(
+        &logs.join("Crashes"),
+        if args.server { "ZEngine Server" } else { "ZEngine Player" },
+        None,
+    );
+    let code = if args.server { run_server(&args, exe_dir) } else { run_player(&args, exe_dir) };
+    log::flush();
+    code
+}
+
+/// The managed runtime folder: `managed/` next to the executable when it holds ZEngine.dll, else
+/// `ZENGINE_MANAGED_DIR` (development runs from the cargo target folder); empty = scripting disabled.
+pub fn managed_dir(exe_dir: &Path) -> PathBuf {
+    let managed = exe_dir.join("managed");
+    if managed.join("ZEngine.dll").exists() {
+        return managed;
+    }
+    if let Some(dir) = std::env::var_os("ZENGINE_MANAGED_DIR").map(PathBuf::from)
+        && dir.join("ZEngine.dll").exists()
+    {
+        return dir;
+    }
+    PathBuf::new()
+}
+
+/// The engine configuration of a player (`graphics` true) or a dedicated server (false: no audio either). Scripts
+/// come from the prebuilt `Library/ScriptAssemblies/Assembly-CSharp.dll`; they are compiled when `--compile` is
+/// given or the assembly is missing. The native API is left to the engine (the full C# bridge).
+pub fn engine_config(args: &Args, exe_dir: &Path, graphics: bool) -> EngineConfig {
+    let prebuilt = args.project.join("Library").join("ScriptAssemblies").join("Assembly-CSharp.dll");
+    EngineConfig {
+        project_root: args.project.clone(),
+        managed_dir: managed_dir(exe_dir),
+        compile_scripts: args.compile || !prebuilt.exists(),
+        prebuilt_assembly: prebuilt,
+        audio: graphics,
+        graphics,
+        native_api: None,
+    }
+}
+
+/// The scene to start with: `--scene`, else the first build scene, else the start scene.
+pub fn start_scene(engine: &Engine, args: &Args) -> String {
+    if !args.scene.is_empty() {
+        return args.scene.clone();
+    }
+    let settings = engine.settings();
+    settings.scenes_in_build().into_iter().next().unwrap_or_else(|| settings.start_scene.clone())
+}
+
+// ------------------------------------------------------------------------------------------------ server
+
+/// Dedicated server: no window, graphics or audio; fixed tick rate (`--tickrate`, Application.targetFrameRate, or
+/// 60). Ticks are paced in real time unless `--frames` bounds the run, which then runs as fast as possible.
+pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
+    reset_stop();
+    signals::install();
+    let engine = Engine::new();
+    engine.batch_mode.set(true);
+    if !engine.initialize(engine_config(args, exe_dir, false)) {
+        return EXIT_STARTUP_FAILED;
+    }
+    let scene_path = start_scene(&engine, args);
+    if !engine.open_scene(&scene_path) {
+        log_error!("Start scene '{scene_path}' not found");
+        return EXIT_GAME_FAILED;
+    }
+    if !engine.enter_play() {
+        log_error!("Could not start the server");
+        return EXIT_GAME_FAILED;
+    }
+    engine.screen_width.set(0);
+    engine.screen_height.set(0);
+    engine.input_enabled.set(false);
+    log_info!("Server running ({scene_path}); press Ctrl+C to stop");
+    let mut frame = 0;
+    let start = Instant::now();
+    while !stop_requested() {
+        let rate = if args.tick_rate > 0 {
+            args.tick_rate as f64
+        } else if engine.target_frame_rate.get() > 0.0 {
+            engine.target_frame_rate.get() as f64
+        } else {
+            60.0
+        };
+        engine.tick((1.0 / rate) as f32);
+        if engine.quit_requested.get() {
+            break;
+        }
+        frame += 1;
+        if args.frames > 0 && frame >= args.frames {
+            break;
+        }
+        // Pace to the tick rate (frames given on the command line run as fast as possible).
+        if args.frames <= 0 {
+            let next = start + Duration::from_secs_f64(frame as f64 / rate);
+            while Instant::now() < next && !stop_requested() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    log_info!("Server stopped after {frame} ticks");
+    engine.shutdown();
+    EXIT_OK
+}
+
+// ------------------------------------------------------------------------------------------------ player
+
+/// The view of the scene's main camera for a `width` x `height` target (C++ `RenderFrame`); without a camera, a
+/// default view from (0, 2, -6). Project settings the C++ renderer read from the engine (shadow cascades, sorting
+/// layers, `_Time`) are filled in here.
+pub fn view_params(engine: &Engine, width: u32, height: u32) -> ViewParams<'static> {
+    let scene = engine.scene().borrow();
+    let settings = engine.settings();
+    let aspect = width as f32 / height.max(1) as f32;
+    let mut vp = ViewParams {
+        draw_debug_lines: false,
+        time: engine.time.get() as f32,
+        shadow_cascades: settings.shadow_cascades,
+        shadow_distance: settings.shadow_distance,
+        sorting_layers: settings.sorting_layers.clone(),
+        transparency_sort_mode: settings.transparency_sort_mode,
+        transparency_sort_axis: settings.transparency_sort_axis,
+        ..Default::default()
+    };
+    if let Some(go) = find_main_camera(&scene)
+        && let Some(cam) = scene.get_component::<Camera>(go)
+    {
+        vp.view = camera_view(&scene, go);
+        vp.proj = cam.projection(aspect);
+        vp.camera_pos = scene.position(go);
+        vp.post = resolve_post_settings(&scene, Some(go), vp.camera_pos);
+        vp.clear_color = cam.background;
+        vp.use_skybox = cam.use_skybox;
+        vp.culling_mask = cam.culling_mask;
+    } else {
+        let eye = Vec3::new(0.0, 2.0, -6.0);
+        vp.view = Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0));
+        vp.proj = Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0);
+        vp.camera_pos = eye;
+    }
+    vp
+}
+
+/// Draws one frame of the game into `rt`: the scene from the main camera, then the UI on top. `ui` is reused.
+pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
+    let vp = view_params(engine, rt.width, rt.height);
+    renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, rt);
+    engine.build_ui(rt.width as i32, rt.height as i32, ui);
+    renderer.draw_ui(ui, rt);
+}
+
+/// The cursor lock mode of `Cursor.lockState` (0 free, 1 locked, 2 confined).
+pub fn cursor_lock(mode: i32) -> CursorLock {
+    match mode {
+        1 => CursorLock::Locked,
+        2 => CursorLock::Confined,
+        _ => CursorLock::Free,
+    }
+}
+
+/// Applies what scripts asked of the window this frame (Screen.fullScreen / SetResolution, Cursor.visible /
+/// lockState). `last_cursor` is the (visible, lock) state applied so far.
+fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut (i32, i32)) {
+    let fullscreen = engine.fullscreen_request.get();
+    let [rw, rh] = engine.resolution_request.get();
+    if fullscreen >= 0 || rw > 0 {
+        if rw > 0 {
+            window.set_client_size(rw as u32, rh.max(0) as u32);
+        }
+        if fullscreen >= 0 {
+            window.set_fullscreen(fullscreen != 0);
+        }
+        engine.fullscreen_request.set(-1);
+        engine.resolution_request.set([0, 0]);
+    }
+    let cursor = (engine.cursor_visible.get(), engine.cursor_lock.get());
+    if cursor != *last_cursor {
+        window.set_cursor_state(cursor.0 != 0, cursor_lock(cursor.1));
+        *last_cursor = cursor;
+    }
+}
+
+/// A window with a renderer presenting to it.
+fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
+    let (w, h) = (args.width.max(1) as u32, args.height.max(1) as u32);
+    let window = Window::create("ZEngine Player", w, h, true).map_err(|e| format!("Failed to create window: {e}"))?;
+    let instance = Gpu::new_instance();
+    let surface = instance
+        .create_surface(window.native().clone())
+        .map_err(|e| format!("Cannot create the window surface: {e}"))?;
+    let gpu = Gpu::new(instance, Some(&surface))?;
+    let mut renderer = Renderer::new(gpu)?;
+    renderer.set_surface(Some(surface), window.width(), window.height());
+    Ok((window, renderer))
+}
+
+/// The game: a window (or an offscreen target with `--headless`), the renderer and the engine, then the frame loop
+/// until the window closes, the game quits, `--frames` are done or the benchmark finishes. Headless runs need
+/// `--frames` (or `--bench`); without it they stop after one frame.
+pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
+    // Window + renderer. Declared before the engine: the engine shuts down first.
+    let (mut window, mut renderer) = if args.headless {
+        match Renderer::headless() {
+            Ok(r) => (None, r),
+            Err(e) => {
+                log_error!("Renderer initialization failed: {e}");
+                return EXIT_STARTUP_FAILED;
+            }
+        }
+    } else {
+        match create_window(args) {
+            Ok((w, r)) => (Some(w), r),
+            Err(e) => {
+                log_error!("{e}");
+                return EXIT_STARTUP_FAILED;
+            }
+        }
+    };
+    // Headless: the offscreen frame. Windowed: swapped with the renderer's back buffer while a frame is drawn.
+    let mut target = if args.headless {
+        renderer.create_render_target(args.width.max(1) as u32, args.height.max(1) as u32)
+    } else {
+        renderer.create_render_target(1, 1)
+    };
+
+    let engine: Rc<Engine> = Engine::new();
+    if !engine.initialize(engine_config(args, exe_dir, true)) {
+        return EXIT_STARTUP_FAILED;
+    }
+    if let Some(w) = &window {
+        w.set_title(&engine.settings().product_name);
+    }
+
+    let scene_path = start_scene(&engine, args);
+    let benchmark = !args.bench.as_os_str().is_empty();
+    let mut bench = benchmark.then(|| {
+        let name = Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        BenchRecorder::new(&name, args.warmup, if args.frames > 0 { args.frames } else { 600 })
+    });
+    let load_start = Instant::now();
+    if !engine.open_scene(&scene_path) {
+        log_warn!("Start scene '{scene_path}' not found; showing an empty scene");
+        engine.new_scene("Untitled");
+    }
+    if !engine.enter_play() {
+        log_error!("Could not start the game");
+        return EXIT_GAME_FAILED;
+    }
+    let load_end = Instant::now();
+    if let Some(b) = &mut bench {
+        b.set("sceneLoadMs", json!(load_end.duration_since(load_start).as_secs_f64() * 1000.0));
+    }
+    let mut gc_before = Json::Null;
+
+    let (sw, sh) = match &window {
+        Some(w) => (w.width() as i32, w.height() as i32),
+        None => (args.width, args.height),
+    };
+    engine.screen_width.set(sw);
+    engine.screen_height.set(sh);
+
+    let mut last = Instant::now();
+    let mut frame = 0;
+    let mut limiter = FrameLimiter::new();
+    let mut ui = UiDrawData::default(); // reused every frame
+    let mut last_cursor = (-1, -1);
+    loop {
+        if let Some(w) = &mut window {
+            {
+                let _p = profile!("Window.Messages");
+                if !w.pump_messages() {
+                    break;
+                }
+            }
+            if w.is_minimized() {
+                std::thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+            if w.consume_resize() {
+                renderer.resize_backbuffer(w.width(), w.height());
+            }
+            engine.screen_width.set(w.width() as i32);
+            engine.screen_height.set(w.height() as i32);
+        }
+        let now = Instant::now();
+        let dt = if args.headless { 1.0 / 60.0 } else { now.duration_since(last).as_secs_f32() };
+        last = now;
+
+        engine.input_enabled.set(true);
+        engine.tick(dt);
+        if engine.quit_requested.get() {
+            break;
+        }
+        if let Some(w) = &mut window {
+            apply_window_requests(w, &engine, &mut last_cursor);
+        }
+
+        if window.is_some() {
+            std::mem::swap(renderer.backbuffer(), &mut target);
+        }
+        draw_frame(&mut renderer, &engine, &mut target, &mut ui);
+        frame += 1;
+        let last_frame = !benchmark && args.frames > 0 && frame >= args.frames;
+        if last_frame && !args.screenshot.as_os_str().is_empty() {
+            match renderer.readback_rgba(&target) {
+                Some(px) => {
+                    if !zengine_assets::save_png(&args.screenshot, target.width, target.height, &px) {
+                        log_error!("Could not write {}", args.screenshot.display());
+                    }
+                }
+                None => log_error!("Screenshot readback failed"),
+            }
+        }
+        let resolution = [target.width, target.height];
+        if window.is_some() {
+            std::mem::swap(renderer.backbuffer(), &mut target);
+        }
+        {
+            // Headless: no surface, nothing to show.
+            let _p = profile!("Present");
+            renderer.present(window.is_some() && engine.v_sync_count.get() > 0 && !benchmark);
+        }
+        // Application.targetFrameRate: precise cap.
+        if window.is_some() && !benchmark {
+            limiter.wait(engine.target_frame_rate.get() as f64);
+        }
+        {
+            let mut p = Profiler::get();
+            p.add("Frame", dt as f64 * 1000.0);
+            p.next_frame();
+        }
+        input::new_frame();
+        if let Some(b) = &mut bench {
+            if frame == 1 {
+                b.set("startupMs", json!(BenchRecorder::process_uptime_ms()));
+                // The first frame loads what the scene uses lazily (meshes, textures, shaders): a hitch of its own.
+                b.set("firstFrameMs", json!(load_end.elapsed().as_secs_f64() * 1000.0));
+            }
+            b.end_frame();
+            if b.first_measured_frame() {
+                gc_before = BenchRecorder::managed_gc_stats(&engine);
+            }
+            if b.done() {
+                finish_bench(b, &renderer, &engine, &gc_before, args, resolution);
+                break;
+            }
+        }
+        if last_frame {
+            break;
+        }
+        if args.headless && args.frames < 0 && !benchmark {
+            break; // safety: headless needs --frames
+        }
+    }
+
+    engine.shutdown();
+    EXIT_OK
+}
+
+/// Writes the benchmark result (renderer statistics, memory, managed allocations) to `--bench`.
+fn finish_bench(
+    b: &mut BenchRecorder,
+    renderer: &Renderer,
+    engine: &Engine,
+    gc_before: &Json,
+    args: &Args,
+    resolution: [u32; 2],
+) {
+    let st = renderer.stats();
+    b.set(
+        "renderer",
+        json!({"drawCalls": st.draw_calls, "triangles": st.triangles, "objects": st.objects, "lights": st.lights,
+               "culled": st.culled}),
+    );
+    b.set("memoryMB", json!(profiler::process_memory_mb()));
+    b.set("gpuMemoryMB", json!(renderer.gpu_memory_mb()));
+    b.set("objects", json!(engine.scene().borrow().objects().len()));
+    let gc = BenchRecorder::managed_gc_stats(engine);
+    if let (Some(after), Some(before)) =
+        (gc.get("allocated").and_then(Json::as_i64), gc_before.get("allocated").and_then(Json::as_i64))
+    {
+        let n = b.result().get("frames").and_then(Json::as_i64).unwrap_or(1).max(1) as f64;
+        let diff = |k: &str| {
+            gc.get(k).and_then(Json::as_i64).unwrap_or(0) - gc_before.get(k).and_then(Json::as_i64).unwrap_or(0)
+        };
+        b.set(
+            "managed",
+            json!({"allocatedPerFrame": (after - before) as f64 / n, "gen0": diff("gen0"), "gen1": diff("gen1"),
+                   "gen2": diff("gen2")}),
+        );
+    }
+    let mut result = b.result();
+    if let Some(r) = result.as_object_mut() {
+        r.insert("app".into(), json!("player"));
+        r.insert("headless".into(), json!(args.headless));
+        r.insert("resolution".into(), json!(resolution));
+    }
+    if let Some(dir) = args.bench.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+    if let Err(e) = zengine_core::files::write_text_file(&args.bench, &text) {
+        log_error!("Could not write {}: {e}", args.bench.display());
+    }
+    let frame = result.get("frame");
+    let stat = |k: &str| frame.and_then(|f| f.get(k)).and_then(Json::as_f64).unwrap_or(0.0);
+    log_info!(
+        "Benchmark '{}': {:.2} ms/frame avg, p95 {:.2} ms -> {}",
+        result.get("name").and_then(Json::as_str).unwrap_or(""),
+        stat("avg"),
+        stat("p95"),
+        args.bench.display()
+    );
+}

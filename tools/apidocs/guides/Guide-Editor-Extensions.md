@@ -1,7 +1,7 @@
 # Расширение редактора
 
-API редактора живёт в пространстве имён `PrismEditor` (и вложенных `AssetImporters`, `EditorTools`, `Overlays`).
-Код, использующий `PrismEditor`, кладите в папку **`Editor`** (любого уровня, сборка `Assembly-CSharp-Editor`) или в
+API редактора живёт в пространстве имён `ZEngineEditor` (и вложенных `AssetImporters`, `EditorTools`, `Overlays`).
+Код, использующий `ZEngineEditor`, кладите в папку **`Editor`** (любого уровня, сборка `Assembly-CSharp-Editor`) или в
 сборку `.asmdef` с `"includePlatforms": ["Editor"]` — в игру он не попадёт.
 
 | Задача | Тип |
@@ -21,8 +21,8 @@ API редактора живёт в пространстве имён `PrismEdi
 ## Меню и команды
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 static class Tools
 {
@@ -45,7 +45,7 @@ static class Tools
     [MenuItem("CONTEXT/Light/Make Warm")]                     // меню «...» компонента
     static void Warm(MenuCommand cmd) => Debug.Log(cmd.context);
 
-    // prism-editor --project P --execute-method Tools.Ci
+    // zengine-editor --project P --execute-method Tools.Ci
     public static void Ci() { EditorApplication.Exit(0); }
 }
 ```
@@ -56,8 +56,8 @@ static class Tools
 ## Окна
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class StatsWindow : EditorWindow
 {
@@ -88,9 +88,9 @@ public class StatsWindow : EditorWindow
 `CreateGUI()` вызывается один раз перед первым `OnGUI`; элементы добавляются в `rootVisualElement`.
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngineEditor;
+using ZEngine.UIElements;
 
 public class ToolkitWindow : EditorWindow
 {
@@ -114,8 +114,8 @@ public class ToolkitWindow : EditorWindow
 ## Инспекторы, `SerializedObject`, рисовальщики
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Turret : MonoBehaviour { public float range = 10; }
 
@@ -165,8 +165,8 @@ public class ReadOnlyDrawer : PropertyDrawer
 ## Гизмо и Handles
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
+using ZEngine;
+using ZEngineEditor;
 
 public class Beacon : MonoBehaviour
 {
@@ -202,9 +202,9 @@ static class BeaconGizmos
 ## Инструменты сцены
 
 ```csharp
-using PrismEngine;
-using PrismEditor;
-using PrismEditor.EditorTools;
+using ZEngine;
+using ZEngineEditor;
+using ZEngineEditor.EditorTools;
 
 public class Turret2 : MonoBehaviour { }
 
@@ -232,8 +232,8 @@ class SpinTool : EditorTool
 
 ```csharp
 using System.IO;
-using PrismEngine;
-using PrismEditor.AssetImporters;
+using ZEngine;
+using ZEngineEditor.AssetImporters;
 
 [ScriptedImporter(1, "cubedesc")]               // версия: при изменении всё переимпортируется
 public class CubeDescImporter : ScriptedImporter
@@ -270,7 +270,7 @@ public class NormalMapNaming : AssetPostprocessor
 
 ```csharp
 using System.Threading.Tasks;
-using PrismEditor;
+using ZEngineEditor;
 
 static class Importer
 {

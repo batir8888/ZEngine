@@ -1,4 +1,4 @@
-@@ PrismEngine.UIElements.Align
+@@ ZEngine.UIElements.Align
 # enum Align
 summary: Выравнивание элементов вдоль поперечной оси flex-контейнера (свойства `align-items`, `align-self`, `align-content`).
 remarks: Значения записываются в USS как kebab-case: `Auto` — `auto`, `FlexStart` — `flex-start`, `Center` — `center`, `FlexEnd` — `flex-end`, `Stretch` — `stretch`. Значение по умолчанию для `align-items` в USS — `stretch`.
@@ -14,7 +14,7 @@ FlexEnd: USS `flex-end`: прижимает элементы к концу по�
 # Stretch = 4
 Stretch: USS `stretch`: растягивает элементы на всю поперечную ось (если не задан явный размер).
 
-@@ PrismEngine.UIElements.AttachToPanelEvent
+@@ ZEngine.UIElements.AttachToPanelEvent
 # sealed class AttachToPanelEvent : EventBase
 summary: Событие, возникающее, когда элемент (или его предок) добавлен в дерево панели и стал частью отображаемого интерфейса.
 remarks: Не всплывает (`BubbleUp` не выполняется). Полезно для отложенной инициализации элемента, которому нужна панель, например для `schedule`.
@@ -22,14 +22,14 @@ members:
 # public AttachToPanelEvent()
 .ctor: Создаёт пустое событие; создавать вручную не требуется, события приходят от движка.
 
-@@ PrismEngine.UIElements.BaseField<T>
+@@ ZEngine.UIElements.BaseField<T>
 # abstract class BaseField<T> : VisualElement
 summary: Базовый класс полей ввода со значением типа `T` и необязательной подписью (`Toggle`, `TextField`, `Slider`, `DropdownField` и др.).
 remarks: Изменение значения пользователем или через `value` порождает `ChangeEvent<T>`; `SetValueWithoutNotify` меняет значение молча. Подписаться удобно через `RegisterValueChangedCallback`. Тип `T` в обработчике должен совпадать с типом значения поля, иначе `newValue`/`previousValue` будут равны значению по умолчанию.
 example: Реакция на изменение значения полей
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class SettingsPanel : MonoBehaviour
 {
@@ -61,21 +61,21 @@ value: Текущее значение поля. Присваивание пор
 # public void SetValueWithoutNotify(T? newValue)
 SetValueWithoutNotify: Устанавливает значение, не порождая `ChangeEvent<T>`.
 
-@@ PrismEngine.UIElements.Box
+@@ ZEngine.UIElements.Box
 # class Box : VisualElement
 summary: Контейнер с видом «рамки» из темы по умолчанию (фон и граница); не имеет собственного поведения.
 members:
 # public Box()
 .ctor: Создаёт пустой `Box`.
 
-@@ PrismEngine.UIElements.Button
+@@ ZEngine.UIElements.Button
 # class Button : TextElement
 summary: Кнопка с текстом; по клику вызывает событие `clicked`.
 remarks: `clicked` реализовано поверх `ClickEvent`, поэтому нажатие по отключённой кнопке (`SetEnabled(false)`) не вызывает обработчик. Текст кнопки задаётся свойством `text`.
 example: Кнопки с обработчиками
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class MainMenu : MonoBehaviour
 {
@@ -101,7 +101,7 @@ members:
 # public event Action clicked
 clicked: Вызывается при клике по кнопке.
 
-@@ PrismEngine.UIElements.ChangeEvent<T>
+@@ ZEngine.UIElements.ChangeEvent<T>
 # sealed class ChangeEvent<T> : EventBase
 summary: Событие изменения значения поля (`BaseField<T>`): содержит прежнее и новое значения.
 remarks: Приходит на сам элемент и всплывает вверх по иерархии. На уровне движка тип события общий (`Change`), поэтому `T` должен совпадать с типом значения поля (`bool` для `Toggle`, `string` для `TextField`, `float` для `Slider`, `int` для `IntegerField` и т. д.). Получать удобнее через `RegisterValueChangedCallback`.
@@ -113,7 +113,7 @@ previousValue: Значение поля до изменения.
 # public T? newValue { get; }
 newValue: Значение поля после изменения.
 
-@@ PrismEngine.UIElements.ClickEvent
+@@ ZEngine.UIElements.ClickEvent
 # sealed class ClickEvent : PointerEventBase
 summary: Событие клика: указатель нажат и отпущен над одним и тем же элементом.
 remarks: На него подписан `Button.clicked`. Всплывает вверх по иерархии.
@@ -121,7 +121,7 @@ members:
 # public ClickEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.ColorField
+@@ ZEngine.UIElements.ColorField
 # class ColorField : BaseField<Color>
 summary: Поле выбора цвета (`Color`); по умолчанию белое.
 members:
@@ -129,14 +129,14 @@ members:
 # public ColorField(string label)
 .ctor: Создаёт поле цвета; перегрузка со `label` задаёт подпись.
 
-@@ PrismEngine.UIElements.ContextClickEvent
+@@ ZEngine.UIElements.ContextClickEvent
 # sealed class ContextClickEvent : PointerEventBase
 summary: Событие контекстного клика (обычно правая кнопка мыши) по элементу.
 members:
 # public ContextClickEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.DetachFromPanelEvent
+@@ ZEngine.UIElements.DetachFromPanelEvent
 # sealed class DetachFromPanelEvent : EventBase
 summary: Событие, возникающее, когда элемент удаляется из дерева панели.
 remarks: Не всплывает.
@@ -144,7 +144,7 @@ members:
 # public DetachFromPanelEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.DisplayStyle
+@@ ZEngine.UIElements.DisplayStyle
 # enum DisplayStyle
 summary: Режим отображения элемента (USS-свойство `display`).
 members:
@@ -153,15 +153,15 @@ Flex: USS `flex`: элемент участвует в раскладке и о�
 # None = 1
 None: USS `none`: элемент не отображается и не занимает места в раскладке.
 
-@@ PrismEngine.UIElements.DropdownField
+@@ ZEngine.UIElements.DropdownField
 # class DropdownField : BaseField<string>
 summary: Выпадающий список строк; значение (`value`) — выбранная строка.
 remarks: Пока ничего не выбрано, `index` равен -1, а `value` — пустая строка. Присваивание индекса вне диапазона сбрасывает выбор в -1. Изменение выбора порождает `ChangeEvent<string>`.
 example: Выпадающий список качества графики
 ```csharp
 using System.Collections.Generic;
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class QualityMenu : MonoBehaviour
 {
@@ -187,14 +187,14 @@ choices: Список вариантов. Геттер возвращает но
 # public int index { get; set; }
 index: Индекс выбранного варианта; -1, если выбора нет.
 
-@@ PrismEngine.UIElements.EventBase
+@@ ZEngine.UIElements.EventBase
 # abstract class EventBase
 summary: Базовый класс всех событий UI Toolkit: хранит цель, текущий элемент, фазу распространения и позволяет остановить распространение.
 remarks: Событие проходит три фазы: `TrickleDown` (от корня вниз к родителю цели), `AtTarget` (на цели) и `BubbleUp` (от цели вверх к корню). Обработчики, зарегистрированные с `TrickleDown.TrickleDown`, выполняются на пути вниз и на цели; обычные — на цели и на пути вверх. Не всплывают `PointerEnterEvent`, `PointerLeaveEvent`, `AttachToPanelEvent`, `DetachFromPanelEvent`, `GeometryChangedEvent`. Обработчики вызываются синхронно, поэтому `StopPropagation()` и `PreventDefault()` действуют немедленно. События ввода не доходят до отключённых (`SetEnabled(false)`) элементов.
 example: Перехват события на пути вниз и остановка всплытия
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class ModalBlocker : MonoBehaviour
 {
@@ -240,7 +240,7 @@ StopImmediatePropagation: Останавливает передачу событ
 # public void PreventDefault()
 PreventDefault: Отменяет стандартное поведение элемента на это событие (например, смену фокуса по Tab или нажатие кнопки).
 
-@@ PrismEngine.UIElements.EventCallback<TEvent>
+@@ ZEngine.UIElements.EventCallback<TEvent>
 # delegate EventCallback<TEvent>
 summary: Делегат обработчика события UI Toolkit; принимает событие типа `TEvent`.
 members:
@@ -253,7 +253,7 @@ BeginInvoke: Асинхронный вызов делегата (стандар�
 # public virtual void EndInvoke(IAsyncResult result)
 EndInvoke: Завершает асинхронный вызов делегата (стандартный член делегатов .NET).
 
-@@ PrismEngine.UIElements.EventModifiers
+@@ ZEngine.UIElements.EventModifiers
 # enum EventModifiers
 summary: Флаги модификаторов клавиатуры, нажатых в момент события; комбинируются побитово.
 members:
@@ -266,7 +266,7 @@ Control: Нажат Ctrl.
 # Alt = 4
 Alt: Нажат Alt.
 
-@@ PrismEngine.UIElements.FlexDirection
+@@ ZEngine.UIElements.FlexDirection
 # enum FlexDirection
 summary: Направление главной оси flex-контейнера (USS `flex-direction`).
 remarks: По умолчанию в USS используется `column`.
@@ -280,7 +280,7 @@ Row: USS `row`: дочерние элементы идут слева напра
 # RowReverse = 3
 RowReverse: USS `row-reverse`: дочерние элементы идут справа налево.
 
-@@ PrismEngine.UIElements.FloatField
+@@ ZEngine.UIElements.FloatField
 # class FloatField : BaseField<float>
 summary: Числовое поле для значения с плавающей точкой (`float`).
 members:
@@ -288,21 +288,21 @@ members:
 # public FloatField(string label)
 .ctor: Создаёт поле; перегрузка со `label` задаёт подпись.
 
-@@ PrismEngine.UIElements.FocusInEvent
+@@ ZEngine.UIElements.FocusInEvent
 # sealed class FocusInEvent : EventBase
 summary: Событие получения фокуса элементом.
 members:
 # public FocusInEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.FocusOutEvent
+@@ ZEngine.UIElements.FocusOutEvent
 # sealed class FocusOutEvent : EventBase
 summary: Событие потери фокуса элементом.
 members:
 # public FocusOutEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.Foldout
+@@ ZEngine.UIElements.Foldout
 # class Foldout : BaseField<bool>
 summary: Сворачиваемая секция с заголовком; дочерние элементы лежат внутри и скрываются при сворачивании.
 remarks: `value` — состояние «развёрнуто» (по умолчанию `true`). Дочерние элементы, добавленные через `Add`, попадают в содержимое секции. Свойство `label` на Foldout действия не имеет — используйте `text`.
@@ -312,7 +312,7 @@ members:
 # public string text { set; }
 text: Задаёт текст заголовка секции.
 
-@@ PrismEngine.UIElements.FontStyle
+@@ ZEngine.UIElements.FontStyle
 # enum FontStyle
 summary: Начертание шрифта (USS-свойство `-unity-font-style`).
 members:
@@ -325,7 +325,7 @@ Italic: USS `italic`: курсив.
 # BoldAndItalic = 3
 BoldAndItalic: USS `bold-and-italic`: полужирный курсив.
 
-@@ PrismEngine.UIElements.GeometryChangedEvent
+@@ ZEngine.UIElements.GeometryChangedEvent
 # sealed class GeometryChangedEvent : EventBase
 summary: Событие изменения размера или положения элемента после пересчёта раскладки.
 remarks: Не всплывает.
@@ -335,7 +335,7 @@ members:
 # public Rect newRect { get; }
 newRect: Новый прямоугольник раскладки элемента (относительно родителя), в пикселях панели.
 
-@@ PrismEngine.UIElements.GroupBox
+@@ ZEngine.UIElements.GroupBox
 # class GroupBox : VisualElement
 summary: Контейнер для группы связанных элементов с необязательным заголовком.
 members:
@@ -345,7 +345,7 @@ members:
 # public string text { set; }
 text: Задаёт текст заголовка группы.
 
-@@ PrismEngine.UIElements.HelpBox
+@@ ZEngine.UIElements.HelpBox
 # class HelpBox : VisualElement
 summary: Информационный блок с текстом и иконкой типа сообщения (подсказка, предупреждение, ошибка).
 members:
@@ -357,7 +357,7 @@ text: Задаёт текст сообщения.
 # public HelpBoxMessageType messageType { set; }
 messageType: Задаёт тип сообщения, определяющий иконку и оформление.
 
-@@ PrismEngine.UIElements.HelpBoxMessageType
+@@ ZEngine.UIElements.HelpBoxMessageType
 # enum HelpBoxMessageType
 summary: Тип сообщения `HelpBox`.
 members:
@@ -370,7 +370,7 @@ Warning: Предупреждение.
 # Error = 3
 Error: Сообщение об ошибке.
 
-@@ PrismEngine.UIElements.Image
+@@ ZEngine.UIElements.Image
 # class Image : VisualElement
 summary: Элемент, отображающий текстуру, заданную путём в проекте.
 remarks: Путь указывается относительно проекта (например `Assets/Icons/play.png`). Свойство `alignment` в текущей реализации ничего не делает (заглушка); режим масштабирования задаётся стилями.
@@ -382,7 +382,7 @@ imagePath: Задаёт путь к текстуре в проекте.
 # public TextAnchor alignment { set; }
 alignment: Заглушка: значение принимается, но не используется.
 
-@@ PrismEngine.UIElements.INotifyValueChanged<T>
+@@ ZEngine.UIElements.INotifyValueChanged<T>
 # interface INotifyValueChanged<T>
 summary: Интерфейс элемента со значением типа `T`, об изменении которого сообщается событием `ChangeEvent<T>`.
 members:
@@ -391,7 +391,7 @@ value: Текущее значение; присваивание порожда�
 # public abstract void SetValueWithoutNotify(T? newValue)
 SetValueWithoutNotify: Устанавливает значение без порождения `ChangeEvent<T>`.
 
-@@ PrismEngine.UIElements.INotifyValueChangedExtensions
+@@ ZEngine.UIElements.INotifyValueChangedExtensions
 # static class INotifyValueChangedExtensions
 summary: Методы расширения для подписки на изменение значения полей (`INotifyValueChanged<T>`).
 members:
@@ -400,7 +400,7 @@ RegisterValueChangedCallback: Регистрирует обработчик `Cha
 # public static bool UnregisterValueChangedCallback<T>(this INotifyValueChanged<T> control, EventCallback<ChangeEvent<T>> callback)
 UnregisterValueChangedCallback: Снимает ранее зарегистрированный обработчик; возвращает false, если `control` не является `VisualElement`.
 
-@@ PrismEngine.UIElements.IntegerField
+@@ ZEngine.UIElements.IntegerField
 # class IntegerField : BaseField<int>
 summary: Числовое поле для целого значения (`int`).
 members:
@@ -408,14 +408,14 @@ members:
 # public IntegerField(string label)
 .ctor: Создаёт поле; перегрузка со `label` задаёт подпись.
 
-@@ PrismEngine.UIElements.IVisualElementScheduledItem
+@@ ZEngine.UIElements.IVisualElementScheduledItem
 # interface IVisualElementScheduledItem
 summary: Задача, запланированная через `VisualElement.schedule`; позволяет настроить задержку, повтор, условие остановки и управлять выполнением.
 remarks: Планировщик работает по реальному времени и опрашивается раз в кадр (пока в сцене есть работающие скрипты), поэтому точность — до кадра. Задача выполняется не раньше следующего кадра после `Execute`. Методы настройки возвращают тот же объект, что позволяет строить цепочки. Исключение в действии логируется и не прерывает планировщик.
 example: Периодическое действие с условием остановки
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class Countdown : MonoBehaviour
 {
@@ -455,7 +455,7 @@ Resume: Возобновляет приостановленную задачу (
 # public abstract void ExecuteLater(long delayMs)
 ExecuteLater: Перепланирует выполнение через `delayMs` миллисекунд и активирует задачу.
 
-@@ PrismEngine.UIElements.Justify
+@@ ZEngine.UIElements.Justify
 # enum Justify
 summary: Выравнивание дочерних элементов вдоль главной оси flex-контейнера (USS `justify-content`).
 members:
@@ -472,7 +472,7 @@ SpaceAround: USS `space-around`: свободное место поровну в
 # SpaceEvenly = 5
 SpaceEvenly: USS `space-evenly`: одинаковые промежутки между элементами и краями.
 
-@@ PrismEngine.UIElements.KeyboardEventBase
+@@ ZEngine.UIElements.KeyboardEventBase
 # abstract class KeyboardEventBase : EventBase
 summary: Базовый класс клавиатурных событий: код клавиши и модификаторы.
 remarks: Событие приходит элементу с фокусом, а при отсутствии фокуса — корню панели. В `keyCode` передаётся ограниченный набор клавиш (Tab, Backspace, Enter, Escape, Space, Page Up/Down, Home/End, стрелки, Delete, F2, буквы A–Z, `[` и `]`); остальные дают `KeyCode.None`. `character` в событиях KeyDown/KeyUp не заполняется (всегда `'\0'`).
@@ -492,7 +492,7 @@ ctrlKey: true, если зажат Ctrl.
 # public bool altKey { get; }
 altKey: true, если зажат Alt.
 
-@@ PrismEngine.UIElements.KeyDownEvent
+@@ ZEngine.UIElements.KeyDownEvent
 # sealed class KeyDownEvent : KeyboardEventBase
 summary: Событие нажатия клавиши.
 remarks: Если не вызвать `PreventDefault()`, Tab переключает фокус на следующий элемент (Shift+Tab — на предыдущий).
@@ -500,14 +500,14 @@ members:
 # public KeyDownEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.KeyUpEvent
+@@ ZEngine.UIElements.KeyUpEvent
 # sealed class KeyUpEvent : KeyboardEventBase
 summary: Событие отпускания клавиши; приходит только элементу с фокусом.
 members:
 # public KeyUpEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.Label
+@@ ZEngine.UIElements.Label
 # class Label : TextElement
 summary: Элемент для отображения неизменяемого пользователем текста.
 members:
@@ -515,7 +515,7 @@ members:
 # public Label(string text)
 .ctor: Создаёт метку; перегрузка с `text` сразу задаёт текст.
 
-@@ PrismEngine.UIElements.Length
+@@ ZEngine.UIElements.Length
 # struct Length
 summary: Длина для стилей: число и единица измерения (пиксели или проценты).
 remarks: Неявно приводится из `float` (пиксели) и далее к `StyleLength`, поэтому `style.width = 200` означает `200px`, а `style.width = Length.Percent(50)` — `50%`.
@@ -531,7 +531,7 @@ Percent: Создаёт длину в процентах.
 # public static implicit operator Length(float v)
 operator Implicit: Неявное преобразование `float` в длину в пикселях.
 
-@@ PrismEngine.UIElements.LengthUnit
+@@ ZEngine.UIElements.LengthUnit
 # enum LengthUnit
 summary: Единица измерения `Length`.
 members:
@@ -540,15 +540,15 @@ Pixel: Пиксели панели (USS `px`).
 # Percent = 1
 Percent: Проценты от размера родителя (USS `%`).
 
-@@ PrismEngine.UIElements.ListView
+@@ ZEngine.UIElements.ListView
 # class ListView : VisualElement
 summary: Прокручиваемый список с виртуализацией: элементы создаются по мере надобности через `makeItem` и заполняются данными через `bindItem`.
 remarks: Данные берутся из `itemsSource`, но список запоминает только число элементов: после изменения содержимого или длины коллекции вызовите `RefreshItems()` (перепривязка видимых строк) или `Rebuild()` (пересоздание строк). По умолчанию выбор одиночный (`SelectionType.Single`), высота строки 22 пикселя. `itemsChosen` вызывается при двойном клике или Enter. `makeItem` и `bindItem` можно задавать до или после `itemsSource`. Если `makeItem` не задан или вернул `null`, строки создаются как пустые `Label`.
 example: Список строк с выбором
 ```csharp
 using System.Collections.Generic;
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class InventoryList : MonoBehaviour
 {
@@ -617,7 +617,7 @@ Rebuild: Обновляет число элементов и полностью 
 # public void ScrollToItem(int index)
 ScrollToItem: Прокручивает список так, чтобы строка с индексом `index` стала видимой; неверный индекс игнорируется.
 
-@@ PrismEngine.UIElements.Overflow
+@@ ZEngine.UIElements.Overflow
 # enum Overflow
 summary: Поведение содержимого, выходящего за границы элемента (USS `overflow`).
 members:
@@ -626,7 +626,7 @@ Visible: USS `visible`: содержимое отображается за гр�
 # Hidden = 1
 Hidden: USS `hidden`: содержимое обрезается по границам элемента.
 
-@@ PrismEngine.UIElements.PickingMode
+@@ ZEngine.UIElements.PickingMode
 # enum PickingMode
 summary: Определяет, участвует ли элемент в определении цели указателя.
 members:
@@ -635,14 +635,14 @@ Position: Элемент получает события указателя по
 # Ignore = 1
 Ignore: Элемент прозрачен для указателя: события получает элемент под ним.
 
-@@ PrismEngine.UIElements.PointerDownEvent
+@@ ZEngine.UIElements.PointerDownEvent
 # sealed class PointerDownEvent : PointerEventBase
 summary: Событие нажатия кнопки мыши/касания над элементом.
 members:
 # public PointerDownEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.PointerEnterEvent
+@@ ZEngine.UIElements.PointerEnterEvent
 # sealed class PointerEnterEvent : PointerEventBase
 summary: Событие входа указателя в границы элемента.
 remarks: Не всплывает.
@@ -650,14 +650,14 @@ members:
 # public PointerEnterEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.PointerEventBase
+@@ ZEngine.UIElements.PointerEventBase
 # abstract class PointerEventBase : EventBase
 summary: Базовый класс событий указателя: координаты, кнопка, количество кликов и модификаторы.
 remarks: Координаты — в пикселях панели; ось Y направлена вниз. `Vector3.z` всегда равен 0.
 example: Перетаскивание элемента мышью
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class DragWindow : MonoBehaviour
 {
@@ -708,7 +708,7 @@ ctrlKey: true, если зажат Ctrl.
 # public bool altKey { get; }
 altKey: true, если зажат Alt.
 
-@@ PrismEngine.UIElements.PointerLeaveEvent
+@@ ZEngine.UIElements.PointerLeaveEvent
 # sealed class PointerLeaveEvent : PointerEventBase
 summary: Событие выхода указателя за границы элемента.
 remarks: Не всплывает.
@@ -716,21 +716,21 @@ members:
 # public PointerLeaveEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.PointerMoveEvent
+@@ ZEngine.UIElements.PointerMoveEvent
 # sealed class PointerMoveEvent : PointerEventBase
 summary: Событие перемещения указателя над элементом.
 members:
 # public PointerMoveEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.PointerUpEvent
+@@ ZEngine.UIElements.PointerUpEvent
 # sealed class PointerUpEvent : PointerEventBase
 summary: Событие отпускания кнопки мыши/касания над элементом.
 members:
 # public PointerUpEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
 
-@@ PrismEngine.UIElements.Position
+@@ ZEngine.UIElements.Position
 # enum Position
 summary: Способ позиционирования элемента (USS `position`).
 members:
@@ -739,14 +739,14 @@ Relative: USS `relative`: элемент участвует в раскладк�
 # Absolute = 1
 Absolute: USS `absolute`: элемент выводится из раскладки и позиционируется относительно родителя через `left`/`top`/`right`/`bottom`.
 
-@@ PrismEngine.UIElements.ProgressBar
+@@ ZEngine.UIElements.ProgressBar
 # class ProgressBar : VisualElement
 summary: Индикатор прогресса: заполненная часть пропорциональна положению `value` в диапазоне `lowValue`..`highValue`.
 remarks: По умолчанию диапазон 0..100, значение 0. Значение вне диапазона отображается как граничное. Изменение `value` не порождает `ChangeEvent`.
 example: Полоса загрузки, обновляемая по таймеру
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class LoadingBar : MonoBehaviour
 {
@@ -774,7 +774,7 @@ highValue: Верхняя граница диапазона (значение, �
 # public string title { get; set; }
 title: Текст, отображаемый поверх полосы.
 
-@@ PrismEngine.UIElements.PropagationPhase
+@@ ZEngine.UIElements.PropagationPhase
 # enum PropagationPhase
 summary: Фаза распространения события по дереву элементов.
 members:
@@ -787,7 +787,7 @@ AtTarget: Событие находится на целевом элементе
 # BubbleUp = 3
 BubbleUp: Событие всплывает от цели вверх к корню; его получают обычные обработчики предков.
 
-@@ PrismEngine.UIElements.RadioButtonGroup
+@@ ZEngine.UIElements.RadioButtonGroup
 # class RadioButtonGroup : BaseField<int>
 summary: Группа переключателей (радиокнопок), из которых выбран не более одного; значение — индекс выбранного варианта.
 remarks: Пока ничего не выбрано, `value` равен -1. Список вариантов можно только задать (`choices` доступно для записи).
@@ -798,7 +798,7 @@ members:
 # public IEnumerable<string> choices { set; }
 choices: Задаёт список подписей вариантов; пересоздаёт переключатели.
 
-@@ PrismEngine.UIElements.ResolvedStyle
+@@ ZEngine.UIElements.ResolvedStyle
 # sealed class ResolvedStyle
 summary: Итоговые (вычисленные) значения стиля элемента после применения USS, inline-стилей и раскладки; только для чтения.
 remarks: Значения валидны после первого расчёта раскладки; сразу после создания элемента или добавления в дерево могут быть нулевыми. Для получения размеров в локальных координатах используйте также `VisualElement.layout`.
@@ -828,7 +828,7 @@ display: Итоговый режим отображения.
 # public Visibility visibility { get; }
 visibility: Итоговая видимость элемента.
 
-@@ PrismEngine.UIElements.ScrollView
+@@ ZEngine.UIElements.ScrollView
 # class ScrollView : VisualElement
 summary: Контейнер с прокруткой содержимого, превышающего его размер.
 remarks: Дочерние элементы, добавленные через `Add`, помещаются в прокручиваемое содержимое. Задайте контейнеру ограниченный размер (`style.height`, `flexGrow`), иначе он растянется по содержимому и прокручивать будет нечего.
@@ -841,7 +841,7 @@ mode: Задаёт направления прокрутки.
 # public Vector2 scrollOffset { get; set; }
 scrollOffset: Текущее смещение прокрутки в пикселях (x — по горизонтали, y — по вертикали).
 
-@@ PrismEngine.UIElements.ScrollViewMode
+@@ ZEngine.UIElements.ScrollViewMode
 # enum ScrollViewMode
 summary: Направления прокрутки `ScrollView`.
 members:
@@ -852,7 +852,7 @@ Horizontal: Только горизонтальная прокрутка.
 # VerticalAndHorizontal = 2
 VerticalAndHorizontal: Прокрутка в обоих направлениях.
 
-@@ PrismEngine.UIElements.SelectionType
+@@ ZEngine.UIElements.SelectionType
 # enum SelectionType
 summary: Режим выбора строк в `ListView`.
 members:
@@ -863,7 +863,7 @@ Single: Можно выбрать не более одной строки.
 # Multiple = 2
 Multiple: Можно выбрать несколько строк.
 
-@@ PrismEngine.UIElements.Slider
+@@ ZEngine.UIElements.Slider
 # class Slider : BaseField<float>
 summary: Ползунок для выбора значения `float` в диапазоне `lowValue`..`highValue`.
 remarks: По умолчанию диапазон 0..10. Значение, присваиваемое `value`, ограничивается диапазоном. Изменение порождает `ChangeEvent<float>`.
@@ -879,7 +879,7 @@ highValue: Верхняя граница диапазона.
 # public bool showInputField { set; }
 showInputField: Показывает (true) или скрывает числовое поле ввода рядом с ползунком.
 
-@@ PrismEngine.UIElements.SliderInt
+@@ ZEngine.UIElements.SliderInt
 # class SliderInt : BaseField<int>
 summary: Ползунок для выбора целого значения в диапазоне `lowValue`..`highValue`.
 remarks: По умолчанию диапазон 0..10. Значение округляется до целого и ограничивается диапазоном.
@@ -894,14 +894,14 @@ highValue: Верхняя граница диапазона.
 # public bool showInputField { set; }
 showInputField: Показывает (true) или скрывает числовое поле ввода рядом с ползунком.
 
-@@ PrismEngine.UIElements.Style
+@@ ZEngine.UIElements.Style
 # sealed class Style
 summary: Inline-стиль элемента (`VisualElement.style`): свойства задаются как USS-значения, которые имеют приоритет над таблицами стилей.
 remarks: Только запись: геттеров нет, текущие итоговые значения читайте через `VisualElement.resolvedStyle`. Значения типов `StyleLength`/`StyleFloat`/`StyleColor`/`StyleEnum<T>` переводятся в USS-строки; число означает пиксели (`style.width = 200` — `200px`), `Length.Percent` — проценты, `Color` — `rgba(...)`. Ключевое слово `StyleKeyword.Undefined`, `Null` или `Initial` удаляет inline-значение, после чего снова действует USS. Для свойств без типизированной обёртки используйте `Set("css-property", "value")`. Имена enum-значений соответствуют USS в kebab-case (`FlexStart` — `flex-start`).
 example: Задание стилей из кода
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class StyledBox : MonoBehaviour
 {
@@ -1045,7 +1045,7 @@ translate: Смещение элемента в пикселях по осям X
 # public void Set(string ussProperty, string value)
 Set: Устанавливает inline-значение произвольного USS-свойства строкой (например `"transition"`); пустая строка удаляет inline-значение.
 
-@@ PrismEngine.UIElements.StyleBackground
+@@ ZEngine.UIElements.StyleBackground
 # struct StyleBackground
 summary: Значение USS-свойства `background-image`: путь к текстуре проекта либо ключевое слово.
 members:
@@ -1053,7 +1053,7 @@ members:
 # public static implicit operator StyleBackground(StyleKeyword k)
 operator Implicit: Неявное преобразование из пути к текстуре (пустая строка означает `none`) или из `StyleKeyword` (любое ключевое слово даёт `none`).
 
-@@ PrismEngine.UIElements.StyleColor
+@@ ZEngine.UIElements.StyleColor
 # struct StyleColor
 summary: Значение USS-свойства цвета: `Color` либо ключевое слово.
 members:
@@ -1061,7 +1061,7 @@ members:
 # public static implicit operator StyleColor(StyleKeyword k)
 operator Implicit: Неявное преобразование из `Color` (записывается как `rgba(...)`) или из `StyleKeyword` (ключевое слово удаляет inline-значение).
 
-@@ PrismEngine.UIElements.StyleEnum<T>
+@@ ZEngine.UIElements.StyleEnum<T>
 # struct StyleEnum<T>
 summary: Значение USS-свойства, имеющего перечислимый тип: значение enum `T` либо ключевое слово.
 remarks: Имя значения enum переводится в USS как kebab-case (`SpaceBetween` — `space-between`), для `NoWrap` — `nowrap`.
@@ -1072,7 +1072,7 @@ members:
 # public static implicit operator StyleEnum<T>(StyleKeyword k)
 operator Implicit: Неявное преобразование из значения enum `T` или из `StyleKeyword` (ключевое слово удаляет inline-значение).
 
-@@ PrismEngine.UIElements.StyleFloat
+@@ ZEngine.UIElements.StyleFloat
 # struct StyleFloat
 summary: Значение числового USS-свойства (`opacity`, `flex-grow`, толщина границы и т. п.): `float` либо ключевое слово.
 members:
@@ -1080,7 +1080,7 @@ members:
 # public static implicit operator StyleFloat(StyleKeyword k)
 operator Implicit: Неявное преобразование из `float` или из `StyleKeyword` (ключевое слово удаляет inline-значение).
 
-@@ PrismEngine.UIElements.StyleKeyword
+@@ ZEngine.UIElements.StyleKeyword
 # enum StyleKeyword
 summary: Ключевое слово вместо значения стилевого свойства: позволяет задать `auto`/`none` или сбросить inline-значение.
 remarks: Сброс означает удаление inline-объявления, после чего свойство снова определяется таблицами стилей USS. Для `StyleBackground` любое слово даёт `none`.
@@ -1096,7 +1096,7 @@ None: USS `none`; для `StyleLength` записывается как `none` (�
 # Initial = 4
 Initial: Начальное значение: в текущей реализации удаляет inline-значение (как `Undefined`), а не записывает USS `initial`.
 
-@@ PrismEngine.UIElements.StyleLength
+@@ ZEngine.UIElements.StyleLength
 # struct StyleLength
 summary: Значение USS-свойства длины (`width`, `margin-*`, `padding-*`, `font-size` и т. п.): число, `Length` либо ключевое слово.
 remarks: `float` записывается в пикселях (`px`), `Length` — в своих единицах, `StyleKeyword.Auto` и `None` — как `auto` и `none`; прочие ключевые слова удаляют inline-значение.
@@ -1106,7 +1106,7 @@ members:
 # public static implicit operator StyleLength(StyleKeyword k)
 operator Implicit: Неявное преобразование из `float` (пиксели), из `Length` (пиксели или проценты) или из `StyleKeyword`.
 
-@@ PrismEngine.UIElements.StyleSheet
+@@ ZEngine.UIElements.StyleSheet
 # sealed class StyleSheet
 summary: Ссылка на таблицу стилей `.uss` проекта; подключается к элементу через `VisualElement.styleSheets`.
 members:
@@ -1115,13 +1115,13 @@ path: Путь к `.uss` в проекте.
 # public static StyleSheet? Load(string pathOrGuid)
 Load: Возвращает ссылку на таблицу стилей по пути в проекте (строка со слэшем) или GUID; null возвращается только если GUID не удалось разрешить в путь. Существование файла по пути не проверяется.
 
-@@ PrismEngine.UIElements.StyleSheetList
+@@ ZEngine.UIElements.StyleSheetList
 # sealed class StyleSheetList
 summary: Список таблиц стилей элемента (`VisualElement.styleSheets`); стили применяются к элементу и его потомкам.
 example: Подключение таблицы стилей из кода
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class ThemeLoader : MonoBehaviour
 {
@@ -1140,7 +1140,7 @@ Add: Подключает таблицу стилей к элементу.
 # public void Remove(StyleSheet s)
 Remove: Отключает таблицу стилей от элемента.
 
-@@ PrismEngine.UIElements.Tab
+@@ ZEngine.UIElements.Tab
 # class Tab : VisualElement
 summary: Вкладка внутри `TabView`: заголовок и содержимое.
 members:
@@ -1150,7 +1150,7 @@ members:
 # public string label { set; }
 label: Задаёт заголовок вкладки.
 
-@@ PrismEngine.UIElements.TabView
+@@ ZEngine.UIElements.TabView
 # class TabView : VisualElement
 summary: Контейнер вкладок: показывает заголовки `Tab` и содержимое выбранной вкладки.
 remarks: Собственных членов в скриптовом API нет; вкладки добавляются через `Add(new Tab(...))` или разметкой UXML.
@@ -1158,14 +1158,14 @@ members:
 # public TabView()
 .ctor: Создаёт пустой `TabView`.
 
-@@ PrismEngine.UIElements.TemplateContainer
+@@ ZEngine.UIElements.TemplateContainer
 # class TemplateContainer : VisualElement
 summary: Контейнер, в который разворачивается экземпляр `VisualTreeAsset`; корень клонированного UXML-дерева.
 members:
 # public TemplateContainer()
 .ctor: Создаёт пустой контейнер.
 
-@@ PrismEngine.UIElements.TextElement
+@@ ZEngine.UIElements.TextElement
 # class TextElement : VisualElement
 summary: Базовый элемент с текстом; от него наследуются `Label` и `Button`.
 members:
@@ -1174,14 +1174,14 @@ members:
 # public string text { get; set; }
 text: Отображаемый текст.
 
-@@ PrismEngine.UIElements.TextField
+@@ ZEngine.UIElements.TextField
 # class TextField : BaseField<string>
 summary: Поле ввода текста с поддержкой многострочного режима, пароля и ограничения длины.
 remarks: `ChangeEvent<string>` возникает при каждом изменении текста; при `isDelayed = true` — только по Enter или при потере фокуса. Свойство `text` — синоним `value`.
 example: Поле имени игрока
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class NameEntry : MonoBehaviour
 {
@@ -1216,7 +1216,7 @@ isDelayed: true — изменение значения сообщается т�
 # public string text { get; set; }
 text: Текст поля; то же, что `value`.
 
-@@ PrismEngine.UIElements.TextOverflow
+@@ ZEngine.UIElements.TextOverflow
 # enum TextOverflow
 summary: Поведение текста, не помещающегося в элемент (USS `text-overflow`).
 members:
@@ -1225,7 +1225,7 @@ Clip: USS `clip`: текст обрезается.
 # Ellipsis = 1
 Ellipsis: USS `ellipsis`: конец текста заменяется многоточием.
 
-@@ PrismEngine.UIElements.Toggle
+@@ ZEngine.UIElements.Toggle
 # class Toggle : BaseField<bool>
 summary: Флажок (чекбокс) с логическим значением.
 members:
@@ -1235,7 +1235,7 @@ members:
 # public string text { set; }
 text: Задаёт текст рядом с флажком (в отличие от `label`, расположенного слева).
 
-@@ PrismEngine.UIElements.TrickleDown
+@@ ZEngine.UIElements.TrickleDown
 # enum TrickleDown
 summary: Выбор фазы, на которой выполняется обработчик, зарегистрированный через `RegisterCallback`.
 members:
@@ -1244,14 +1244,14 @@ NoTrickleDown: Обработчик вызывается на цели (`AtTarge
 # TrickleDown = 1
 TrickleDown: Обработчик вызывается на пути вниз от корня (`TrickleDown`) и на цели; позволяет перехватить событие раньше потомков.
 
-@@ PrismEngine.UIElements.UIDocument
+@@ ZEngine.UIElements.UIDocument
 # sealed class UIDocument : Behaviour
 summary: Компонент, показывающий UXML-документ (`VisualTreeAsset`) поверх сцены как экранный интерфейс.
 remarks: Корень дерева — `rootVisualElement`; к нему обращаются из `Start` скрипта на том же объекте. Документы рисуются по возрастанию `sortingOrder` (больший — поверх). Дополнительные таблицы стилей назначаются в Inspector или подключаются через `rootVisualElement.styleSheets`. Если корень ещё не построен, он создаётся при первом обращении; при отсутствии панели возвращается null.
 example: Меню на основе UIDocument
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class MenuController : MonoBehaviour
 {
@@ -1276,15 +1276,15 @@ visualTreeAsset: UXML-ассет, показываемый документом 
 # public float sortingOrder { get; set; }
 sortingOrder: Порядок отрисовки документа: чем больше значение, тем выше документ среди других UIDocument. Хранится как целое число.
 
-@@ PrismEngine.UIElements.UQueryBuilder<T>
+@@ ZEngine.UIElements.UQueryBuilder<T>
 # struct UQueryBuilder<T>
 summary: Построитель запроса к дереву элементов: фильтры по имени и USS-классу и методы получения результата.
 remarks: Запрос не кэшируется и выполняется заново при каждом вызове `ToList`/`First`/`Last`/`AtIndex`/`ForEach`. Поиск идёт по всем потомкам в порядке обхода в глубину; сам корень в результат не входит. Вызовы `Name` и `Class` не накапливаются, а заменяют соответствующий фильтр. В результат попадают только элементы типа `T` (или производных).
 example: Выборка нескольких элементов
 ```csharp
 using System.Collections.Generic;
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class QueryDemo : MonoBehaviour
 {
@@ -1319,14 +1319,14 @@ Name: Возвращает построитель с фильтром по то�
 # public UQueryBuilder<T> Class(string c)
 Class: Возвращает построитель с фильтром по USS-классу: элемент должен содержать класс `c`.
 
-@@ PrismEngine.UIElements.UQueryExtensions
+@@ ZEngine.UIElements.UQueryExtensions
 # static class UQueryExtensions
 summary: Методы расширения `VisualElement` для поиска потомков по имени, USS-классу и типу (`Q`, `Query`).
 remarks: Поиск идёт по всему поддереву в глубину, сам элемент не учитывается. Параметры `name` и `className` комбинируются по «И»; если оба `null`, подходит любой потомок указанного типа. `Q` возвращает первого найденного или null. `Q<T>` находит элементы типа `T` и производных от него. Неизвестные движку типы элементов приходят как обычный `VisualElement`.
 example: Поиск элементов по имени, типу и классу
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class HudBinder : MonoBehaviour
 {
@@ -1355,7 +1355,7 @@ Q: Возвращает первого потомка заданного тип�
 # public static UQueryBuilder<VisualElement> Query(this VisualElement e, string? name = null, string? className = null)
 Query: Создаёт построитель запроса по всем потомкам заданного типа с начальными фильтрами по имени и классу; результат получают через `ToList`, `First`, `ForEach` и др.
 
-@@ PrismEngine.UIElements.Vector2Field
+@@ ZEngine.UIElements.Vector2Field
 # class Vector2Field : BaseField<Vector2>
 summary: Поле ввода двумерного вектора `Vector2`.
 members:
@@ -1363,7 +1363,7 @@ members:
 # public Vector2Field(string label)
 .ctor: Создаёт поле; перегрузка со `label` задаёт подпись.
 
-@@ PrismEngine.UIElements.Vector3Field
+@@ ZEngine.UIElements.Vector3Field
 # class Vector3Field : BaseField<Vector3>
 summary: Поле ввода трёхмерного вектора `Vector3`.
 members:
@@ -1371,7 +1371,7 @@ members:
 # public Vector3Field(string label)
 .ctor: Создаёт поле; перегрузка со `label` задаёт подпись.
 
-@@ PrismEngine.UIElements.Visibility
+@@ ZEngine.UIElements.Visibility
 # enum Visibility
 summary: Видимость элемента (USS `visibility`); в отличие от `display`, скрытый элемент сохраняет место в раскладке.
 members:
@@ -1380,14 +1380,14 @@ Visible: USS `visible`: элемент отображается.
 # Hidden = 1
 Hidden: USS `hidden`: элемент не отображается, но занимает место.
 
-@@ PrismEngine.UIElements.VisualElement
+@@ ZEngine.UIElements.VisualElement
 # class VisualElement
 summary: Базовый элемент дерева UI Toolkit: узел иерархии со стилями, USS-классами, раскладкой, событиями и планировщиком.
 remarks: Объекты-обёртки лишь ссылаются на нативные элементы движка, поэтому один и тот же элемент всегда представлен одним и тем же объектом, а созданные в UXML элементы приходят как объект подходящего класса (`Button`, `Label` и т. д.). Иерархия учитывает контейнер содержимого (у `ScrollView`, `Foldout`, `ListView`). Элемент, созданный через `new` и не добавленный в дерево, не отображается. События: регистрируйте обработчики через `RegisterCallback<TEvent>`; см. `EventBase` про фазы распространения. Поиск потомков — `Q<T>`/`Query<T>`.
 example: Построение дерева, классы и события
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class Panel : MonoBehaviour
 {
@@ -1508,20 +1508,20 @@ UnregisterCallback: Снимает обработчик, зарегистрир�
 # public override string ToString()
 ToString: Возвращает строку вида «ТипЭлемента имя».
 
-@@ PrismEngine.UIElements.VisualElementScheduler
+@@ ZEngine.UIElements.VisualElementScheduler
 # sealed class VisualElementScheduler
 summary: Планировщик действий элемента (`VisualElement.schedule`).
 members:
 # public IVisualElementScheduledItem Execute(Action action)
 Execute: Планирует однократное выполнение `action` на ближайшем кадре и возвращает задачу, у которой можно настроить задержку (`StartingIn`), повтор (`Every`) и условие остановки (`Until`).
 
-@@ PrismEngine.UIElements.VisualTreeAsset
+@@ ZEngine.UIElements.VisualTreeAsset
 # sealed class VisualTreeAsset
 summary: UXML-ассет — описание дерева элементов; из него создаются экземпляры интерфейса.
 example: Создание интерфейса из UXML-шаблона
 ```csharp
-using PrismEngine;
-using PrismEngine.UIElements;
+using ZEngine;
+using ZEngine.UIElements;
 
 public class RowSpawner : MonoBehaviour
 {
@@ -1554,7 +1554,7 @@ CloneTree: Создаёт копию дерева элементов: без а�
 # public TemplateContainer Instantiate()
 Instantiate: Создаёт и возвращает экземпляр дерева в `TemplateContainer` (то же, что `CloneTree()`); при неудаче загрузки возвращает null.
 
-@@ PrismEngine.UIElements.WheelEvent
+@@ ZEngine.UIElements.WheelEvent
 # sealed class WheelEvent : PointerEventBase
 summary: Событие прокрутки колеса мыши над элементом.
 members:
@@ -1563,7 +1563,7 @@ members:
 # public Vector3 delta { get; }
 delta: Величина прокрутки колеса (то же, что `deltaPosition`).
 
-@@ PrismEngine.UIElements.WhiteSpace
+@@ ZEngine.UIElements.WhiteSpace
 # enum WhiteSpace
 summary: Перенос текста по словам (USS `white-space`).
 members:
@@ -1572,7 +1572,7 @@ Normal: USS `normal`: текст переносится по границе эл
 # NoWrap = 1
 NoWrap: USS `nowrap`: текст остаётся в одной строке.
 
-@@ PrismEngine.UIElements.Wrap
+@@ ZEngine.UIElements.Wrap
 # enum Wrap
 summary: Перенос дочерних элементов на новые строки flex-контейнера (USS `flex-wrap`).
 members:

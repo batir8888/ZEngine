@@ -1,0 +1,338 @@
+{
+  "format": "zengine.scene",
+  "version": 1,
+  "name": "Main",
+  "settings": {
+    "ambient": [
+      0.25,
+      0.27000001072883606,
+      0.30000001192092896,
+      1.0
+    ],
+    "skyTop": [
+      0.30000001192092896,
+      0.44999998807907104,
+      0.699999988079071,
+      1.0
+    ],
+    "skyHorizon": [
+      0.699999988079071,
+      0.75,
+      0.800000011920929,
+      1.0
+    ],
+    "skyGround": [
+      0.25,
+      0.23999999463558197,
+      0.23000000417232513,
+      1.0
+    ],
+    "ambientIntensity": 1.0,
+    "skyExposure": 1.0,
+    "fogMode": 0,
+    "fogColor": [
+      0.7200000286102295,
+      0.7699999809265137,
+      0.8199999928474426,
+      1.0
+    ],
+    "fogDensity": 0.019999999552965164,
+    "fogStart": 20.0,
+    "fogEnd": 120.0
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Main Camera",
+      "active": true,
+      "tag": "MainCamera",
+      "parent": 0,
+      "components": [
+        {
+          "type": "Transform",
+          "props": {
+            "position": [
+              0.0,
+              2.5,
+              -7.0
+            ],
+            "rotation": [
+              0.13052619993686676,
+              0.0,
+              0.0,
+              0.9914448857307434
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        {
+          "type": "Camera",
+          "props": {
+            "fieldOfView": 60.0,
+            "nearClip": 0.10000000149011612,
+            "farClip": 1000.0,
+            "orthographic": false,
+            "orthoSize": 5.0,
+            "background": [
+              0.1899999976158142,
+              0.30000001192092896,
+              0.4699999988079071,
+              1.0
+            ],
+            "useSkybox": true,
+            "depth": 0,
+            "cullingMask": -1
+          }
+        },
+        {
+          "type": "Script",
+          "props": {
+            "scriptType": "FlyCamera",
+            "fields": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "name": "Directional Light",
+      "active": true,
+      "parent": 0,
+      "components": [
+        {
+          "type": "Transform",
+          "props": {
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotation": [
+              0.4082179069519043,
+              -0.23456971347332,
+              0.10938165336847305,
+              0.8754260540008545
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        {
+          "type": "Light",
+          "props": {
+            "type": "Directional",
+            "color": [
+              1.0,
+              0.9599999785423279,
+              0.8999999761581421,
+              1.0
+            ],
+            "intensity": 1.0,
+            "range": 10.0,
+            "spotAngle": 40.0,
+            "shadows": true,
+            "shadowStrength": 1.0,
+            "shadowBias": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "name": "Ground",
+      "active": true,
+      "parent": 0,
+      "components": [
+        {
+          "type": "Transform",
+          "props": {
+            "position": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              2.0,
+              1.0,
+              2.0
+            ]
+          }
+        },
+        {
+          "type": "MeshRenderer",
+          "props": {
+            "mesh": "builtin:Plane",
+            "material": "builtin:Checker",
+            "tint": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "castShadows": true,
+            "receiveShadows": true
+          }
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "name": "Cube",
+      "active": true,
+      "parent": 0,
+      "components": [
+        {
+          "type": "Transform",
+          "props": {
+            "position": [
+              -2.0,
+              0.5,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        {
+          "type": "MeshRenderer",
+          "props": {
+            "mesh": "builtin:Cube",
+            "material": "builtin:Red",
+            "tint": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "castShadows": true,
+            "receiveShadows": true
+          }
+        },
+        {
+          "type": "Script",
+          "props": {
+            "scriptType": "Spinner",
+            "fields": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "name": "Sphere",
+      "active": true,
+      "parent": 0,
+      "components": [
+        {
+          "type": "Transform",
+          "props": {
+            "position": [
+              0.0,
+              0.5,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        {
+          "type": "MeshRenderer",
+          "props": {
+            "mesh": "builtin:Sphere",
+            "material": "builtin:Blue",
+            "tint": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "castShadows": true,
+            "receiveShadows": true
+          }
+        },
+        {
+          "type": "Script",
+          "props": {
+            "scriptType": "Bobbing",
+            "fields": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "name": "Capsule",
+      "active": true,
+      "parent": 0,
+      "components": [
+        {
+          "type": "Transform",
+          "props": {
+            "position": [
+              2.0,
+              1.0,
+              0.0
+            ],
+            "rotation": [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ],
+            "scale": [
+              1.0,
+              1.0,
+              1.0
+            ]
+          }
+        },
+        {
+          "type": "MeshRenderer",
+          "props": {
+            "mesh": "builtin:Capsule",
+            "material": "builtin:Green",
+            "tint": [
+              1.0,
+              1.0,
+              1.0,
+              1.0
+            ],
+            "castShadows": true,
+            "receiveShadows": true
+          }
+        }
+      ]
+    }
+  ]
+}

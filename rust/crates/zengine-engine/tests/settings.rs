@@ -1,0 +1,154 @@
+//! ProjectSettings: byte compatibility with files written by the C++ editor, defaults, clamping and helpers.
+
+use zengine_core::Json;
+use zengine_engine::{BuildScene, ProjectSettings};
+use zengine_math::{Vec2, Vec3};
+use zengine_nav::NavArea;
+use serde_json::json;
+
+fn dump(j: &Json) -> String {
+    serde_json::to_string_pretty(j).unwrap() + "\n"
+}
+
+#[test]
+fn cpp_file_round_trips_byte_for_byte() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ProjectSettings.json");
+    let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let s = ProjectSettings::from_json(&serde_json::from_str(&text).unwrap());
+    assert_eq!(s.product_name, "ZEngineBench");
+    assert_eq!(s.sorting_layers, ["Background", "Characters", "FX"]);
+    assert_eq!(s.build_scenes.len(), 10);
+    assert_eq!(s.fixed_timestep, 0.02);
+    assert_eq!(s.gravity, Vec3::new(0.0, -9.81, 0.0));
+    let saved = dump(&s.to_json());
+    let expected = if text.ends_with('\n') { text.clone() } else { text.clone() + "\n" };
+    assert_eq!(saved, expected);
+}
+
+#[test]
+fn defaults_match_a_new_cpp_project() {
+    // What C++ CreateProjectOnDisk writes for a new project (smoke_project).
+    let s = ProjectSettings { product_name: "SmokeProject".into(), ..Default::default() };
+    let text = dump(&s.to_json());
+    assert!(text.starts_with("{\n  \"productName\": \"SmokeProject\",\n  \"companyName\": \"DefaultCompany\",\n"));
+    assert!(text.contains("  \"reloadScriptsOnPlay\": true,\n  \"navAreas\": [\n    {\n      \"name\": \"Walkable\",\n      \"cost\": 1.0\n"));
+    assert!(
+        text.contains("  \"maxRealVoices\": 32,\n  \"gravity\": [\n    0.0,\n    -9.8100004196167,\n    0.0\n  ],")
+    );
+    assert!(text.contains("  \"fixedTimestep\": 0.019999999552965164,\n  \"layers\": {\n    \"0\": \"Default\",\n"));
+    assert!(text.contains("    \"5\": \"UI\"\n  },\n  \"collisionMatrix\": [\n    4294967295,"));
+    assert!(!text.contains("shadowCascades") && !text.contains("tags") && !text.contains("buildTarget"));
+    assert_eq!(ProjectSettings::from_json(&s.to_json()), s);
+}
+
+#[test]
+fn optional_keys_round_trip() {
+    let mut s = ProjectSettings { tags: vec!["Enemy".into()], ..Default::default() };
+    s.execution_order.insert("Zeta".into(), 5);
+    s.execution_order.insert("Alpha".into(), -10);
+    s.transparency_sort_mode = 3;
+    s.transparency_sort_axis = Vec3::new(0.0, 0.0, 1.0);
+    s.audio_mixer = "abc".into();
+    s.build_scenes = vec![
+        BuildScene { path: "Assets/A.scene".into(), enabled: true },
+        BuildScene { path: "Assets/B.scene".into(), enabled: false },
+    ];
+    s.development_build = true;
+    s.server_build = true;
+    s.build_target = 1;
+    s.build_output = "Build".into();
+    s.shadow_cascades = 2;
+    s.shadow_distance = 80.0;
+    s.gravity_2d = Vec2::new(1.0, -3.0);
+    s.layer_names[12] = "Enemies".into();
+    s.collision_matrix[3] = 0x0F;
+    s.nav_areas.push(NavArea::new("Water", 3.0));
+    s.scripting_defines = " A ; B,,C ".into();
+    let j = s.to_json();
+    let keys: Vec<&str> = j.as_object().unwrap().keys().map(String::as_str).collect();
+    // C++ key order.
+    assert_eq!(
+        keys,
+        [
+            "productName",
+            "companyName",
+            "version",
+            "startScene",
+            "scriptSolution",
+            "scriptingDefines",
+            "reloadScriptsOnPlay",
+            "executionOrder",
+            "tags",
+            "navAreas",
+            "transparencySortMode",
+            "transparencySortAxis",
+            "audioMixer",
+            "buildScenes",
+            "developmentBuild",
+            "serverBuild",
+            "buildTarget",
+            "buildOutput",
+            "maxRealVoices",
+            "gravity",
+            "gravity2D",
+            "fixedTimestep",
+            "shadowCascades",
+            "shadowDistance",
+            "layers",
+            "collisionMatrix"
+        ]
+    );
+    // std::map order of the execution order and numeric order of the layers.
+    assert_eq!(j["executionOrder"].as_object().unwrap().keys().collect::<Vec<_>>(), ["Alpha", "Zeta"]);
+    assert_eq!(j["layers"].as_object().unwrap().keys().next_back().unwrap(), "12");
+    let back = ProjectSettings::from_json(&j);
+    assert_eq!(back, s);
+    assert_eq!(dump(&back.to_json()), dump(&j));
+
+    assert_eq!(s.scripting_define_list(), ["A", "B", "C"]);
+    assert_eq!(s.scenes_in_build(), ["Assets/A.scene"]);
+    assert_eq!(s.nav_area_from_name("Water"), 3);
+    assert_eq!(s.nav_area_from_name("Lava"), -1);
+    let tags = s.all_tags();
+    assert_eq!(tags.len(), 8);
+    assert_eq!(tags.last().unwrap(), "Enemy");
+}
+
+#[test]
+fn reading_clamps_and_ignores_bad_values() {
+    let j = json!({
+        "scriptSolution": "vs2003",
+        "maxRealVoices": 1000,
+        "fixedTimestep": 5.0,
+        "shadowCascades": 9,
+        "shadowDistance": 0.0,
+        "transparencySortMode": 7,
+        "sortingLayers": ["Default", "", "Top", 3],
+        "tags": ["", "A"],
+        "navAreas": [{"name": "OnlyOne"}],
+        "gravity2D": [1.0, 2.0, 3.0],
+        "layers": {"3": "Three", "40": "Out", "x": "Zero"},
+        "collisionMatrix": [1, 2],
+        "buildScenes": [{"path": ""}, {"path": "S.scene"}, 5]
+    });
+    let s = ProjectSettings::from_json(&j);
+    assert_eq!(s.script_solution, "auto");
+    assert_eq!(s.max_real_voices, 255);
+    assert_eq!(s.fixed_timestep, 0.1);
+    assert_eq!(s.shadow_cascades, 4);
+    assert_eq!(s.shadow_distance, 1.0);
+    assert_eq!(s.transparency_sort_mode, 3);
+    assert_eq!(s.sorting_layers, ["Top"]);
+    assert_eq!(s.sorting_layer_index("Top"), 1);
+    assert_eq!(s.sorting_layer_index("Nope"), 0);
+    assert_eq!(s.all_sorting_layers(), ["Default", "Top"]);
+    assert_eq!(s.tags, ["A"]);
+    assert_eq!(s.nav_areas.len(), 3, "fewer than three areas keep the defaults");
+    assert_eq!(s.gravity_2d, Vec2::new(0.0, -9.81));
+    assert_eq!(s.layer_names[3], "Three");
+    assert_eq!(s.layer_names[0], "Zero", "atoi(\"x\") is 0");
+    assert_eq!(s.layer_names[1], "", "a layers object replaces every name");
+    assert_eq!(s.collision_matrix, [u32::MAX; 32]);
+    assert_eq!(s.build_scenes, [BuildScene { path: "S.scene".into(), enabled: true }]);
+    assert_eq!(ProjectSettings::from_json(&json!(42)), ProjectSettings::default());
+}

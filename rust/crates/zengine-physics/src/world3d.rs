@@ -1,0 +1,1577 @@
+//! 3D physics (port of Physics.cpp) on rapier3d: rigid bodies, colliders, triggers, joints, character controllers
+//! and queries.
+//!
+//! Game layers (0..31) are collision group bits: a shape is a member of `1 << layer` and collides with
+//! `matrix[layer]`. Queries filter by their own layer mask only. Behaviour that differs from Box3D: friction is
+//! averaged (Box3D: geometric mean), the character controller is Rapier's (collide and slide, autostep), contact
+//! solving and sleeping follow Rapier's solver.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+
+use zengine_assets::{AssetDatabase, Mesh};
+use zengine_core::{ObjectId, log_warn};
+use zengine_math::{DEG2RAD, Quat, Vec3, cross, dot};
+use zengine_scene::Scene;
+use zengine_scene::components::{
+    BoxCollider, COLLIDER_FAMILY, CapsuleCollider, CharacterController, ColliderBase, FixedJoint, HingeJoint,
+    JOINT_FAMILY, JointBase, MeshCollider, MeshRenderer, Rigidbody, SphereCollider, SpringJoint, Terrain,
+};
+use rapier3d::control::{CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController};
+use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::pipeline::PhysicsWorld as RapierWorld;
+use rapier3d::prelude::{
+    ActiveCollisionTypes, ActiveEvents, CoefficientCombineRule, Collider, ColliderBuilder, ColliderHandle, ColliderSet,
+    CollisionEvent, CollisionEventFlags, ContactPair, EventHandler, GenericJointBuilder, Group, ImpulseJointHandle,
+    InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis, LockedAxes, MotorModel, Pose, QueryFilter, Ray,
+    Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape, SoftBodySet, SoftBodyTearEvent,
+    TriMeshFlags, Vector,
+};
+
+use crate::{
+    COLLISION_ABOVE, COLLISION_BELOW, COLLISION_SIDES, CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind,
+};
+
+/// Marks the sensor capsule that represents a CharacterController (bit of the collider's user data; the low 64
+/// bits hold the GameObject id).
+const CHARACTER_SHAPE: u128 = 1 << 64;
+/// The weight of a character pushing dynamic bodies (kg).
+const CHARACTER_MASS: f32 = 70.0;
+
+fn tv(v: Vec3) -> Vector {
+    Vector::new(v.x, v.y, v.z)
+}
+fn fv(v: Vector) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+fn tq(q: Quat) -> Rotation {
+    Rotation::from_xyzw(q.x, q.y, q.z, q.w).normalize()
+}
+fn fq(q: Rotation) -> Quat {
+    Quat::new(q.x, q.y, q.z, q.w)
+}
+fn pose(p: Vec3, q: Quat) -> Pose {
+    Pose::from_parts(tv(p), tq(q))
+}
+
+fn hash_f(h: u64, f: f32) -> u64 {
+    (h ^ f.to_bits() as u64).wrapping_mul(1099511628211)
+}
+fn hash_u(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(1099511628211)
+}
+const HASH_SEED: u64 = 1469598103934665603;
+
+fn go_of(c: &Collider) -> ObjectId {
+    c.user_data as u64 as ObjectId
+}
+fn is_character_shape(c: &Collider) -> bool {
+    c.user_data & CHARACTER_SHAPE != 0
+}
+/// The sensor capsule of a character is solid for queries; real triggers are not.
+fn is_trigger_shape(c: &Collider) -> bool {
+    c.is_sensor() && !is_character_shape(c)
+}
+
+fn rotation_diff(a: Quat, b: Quat) -> f32 {
+    (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs()
+}
+
+/// Frame at `world_point` / `world_rot` expressed in the frame of a body at `body_pos` / `body_rot`.
+fn frame_in(body_pos: Vec3, body_rot: Quat, world_point: Vec3, world_rot: Quat) -> Pose {
+    let inv = body_rot.inverse();
+    pose(inv.rotate(world_point - body_pos), (inv * world_rot).normalized())
+}
+
+/// Rotation taking +X (the free axis of a Rapier revolute joint frame) onto `axis`.
+fn rotation_from_x(axis: Vec3) -> Quat {
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let d = dot(x, axis);
+    if d > 0.99999 {
+        return Quat::IDENTITY;
+    }
+    if d < -0.99999 {
+        return Quat::angle_axis(180.0, Vec3::new(0.0, 1.0, 0.0));
+    }
+    let c = cross(x, axis);
+    Quat::new(c.x, c.y, c.z, 1.0 + d).normalized()
+}
+
+/// Shape of one collider component.
+enum ColShape {
+    Box(Vec3),
+    Sphere(f32),
+    Capsule(f32, f32),
+    Mesh(String, bool),
+}
+
+fn collider_of(scene: &Scene, cid: ObjectId) -> Option<(ColliderBase, ColShape)> {
+    if let Some(b) = scene.get_as::<BoxCollider>(cid) {
+        return Some((b.base.clone(), ColShape::Box(b.size)));
+    }
+    if let Some(s) = scene.get_as::<SphereCollider>(cid) {
+        return Some((s.base.clone(), ColShape::Sphere(s.radius)));
+    }
+    if let Some(c) = scene.get_as::<CapsuleCollider>(cid) {
+        return Some((c.base.clone(), ColShape::Capsule(c.radius, c.height)));
+    }
+    if let Some(m) = scene.get_as::<MeshCollider>(cid) {
+        return Some((m.base.clone(), ColShape::Mesh(m.mesh.clone(), m.convex)));
+    }
+    None
+}
+
+fn enabled(scene: &Scene, cid: ObjectId) -> bool {
+    scene.component(cid).is_some_and(|e| e.enabled)
+}
+
+// ---- signatures: anything that requires rebuilding a body ------------------------------------------
+
+fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
+    let Some(obj) = scene.get(go) else { return 0 };
+    let mut h = hash_u(HASH_SEED, obj.layer as u32 as u64);
+    for &cid in obj.components() {
+        if let Some(t) = scene.get_as::<Terrain>(cid) {
+            h = hash_u(h, cid as u64);
+            h = hash_u(h, t.revision as u64);
+            h = hash_u(h, enabled(scene, cid) as u64);
+            for f in [t.size.x, t.size.y, t.size.z] {
+                h = hash_f(h, f);
+            }
+        } else if let Some(rb) = scene.get_as::<Rigidbody>(cid) {
+            h = hash_u(h, cid as u64);
+            h = hash_f(h, rb.mass);
+            for b in [rb.is_kinematic, rb.freeze_rotation, rb.continuous] {
+                h = hash_f(h, if b { 1.0 } else { 0.0 });
+            }
+            for i in 0..3 {
+                h = hash_f(h, if rb.freeze_position[i] { 1.0 } else { 0.0 });
+                h = hash_f(h, if rb.freeze_rotation_axis[i] { 1.0 } else { 0.0 });
+            }
+        } else if let Some((base, shape)) = collider_of(scene, cid) {
+            h = hash_u(h, cid as u64);
+            h = hash_u(h, enabled(scene, cid) as u64);
+            for f in [base.center.x, base.center.y, base.center.z] {
+                h = hash_f(h, f);
+            }
+            h = hash_f(h, if base.is_trigger { 1.0 } else { 0.0 });
+            h = hash_f(h, base.friction);
+            h = hash_f(h, base.bounciness);
+            match shape {
+                ColShape::Box(s) => {
+                    for f in [s.x, s.y, s.z] {
+                        h = hash_f(h, f);
+                    }
+                }
+                ColShape::Sphere(r) => h = hash_f(h, r),
+                ColShape::Capsule(r, height) => {
+                    h = hash_f(h, r);
+                    h = hash_f(h, height);
+                }
+                ColShape::Mesh(mesh, convex) => {
+                    for b in mesh.bytes() {
+                        h = hash_u(h, b as u64);
+                    }
+                    h = hash_f(h, if convex { 1.0 } else { 0.0 });
+                }
+            }
+        }
+    }
+    let s = scene.lossy_scale(go);
+    for f in [s.x, s.y, s.z] {
+        h = hash_f(h, f);
+    }
+    h
+}
+
+fn character_signature(scene: &Scene, go: ObjectId, cid: ObjectId, cc: &CharacterController) -> u64 {
+    let mut h = hash_u(HASH_SEED, cid as u64);
+    h = hash_u(h, scene.get(go).map_or(0, |o| o.layer as u32 as u64));
+    for f in
+        [cc.height, cc.radius, cc.center.x, cc.center.y, cc.center.z, cc.slope_limit, cc.step_offset, cc.skin_width]
+    {
+        h = hash_f(h, f);
+    }
+    h
+}
+
+enum JointKind {
+    Fixed,
+    Hinge(HingeJoint),
+    Spring(SpringJoint),
+}
+
+fn joint_of(scene: &Scene, cid: ObjectId) -> Option<(JointBase, JointKind)> {
+    if let Some(j) = scene.get_as::<FixedJoint>(cid) {
+        return Some((j.base.clone(), JointKind::Fixed));
+    }
+    if let Some(j) = scene.get_as::<HingeJoint>(cid) {
+        return Some((j.base.clone(), JointKind::Hinge(j.clone())));
+    }
+    if let Some(j) = scene.get_as::<SpringJoint>(cid) {
+        return Some((j.base.clone(), JointKind::Spring(j.clone())));
+    }
+    None
+}
+
+fn joint_signature(scene: &Scene, cid: ObjectId) -> u64 {
+    let mut h = hash_u(HASH_SEED, cid as u64);
+    let Some((base, kind)) = joint_of(scene, cid) else { return h };
+    h = hash_u(h, base.connected_body as u64);
+    for f in [base.anchor.x, base.anchor.y, base.anchor.z, if base.enable_collision { 1.0 } else { 0.0 }] {
+        h = hash_f(h, f);
+    }
+    match kind {
+        JointKind::Fixed => {}
+        JointKind::Hinge(j) => {
+            let limits = if j.use_limits { 1.0 } else { 0.0 };
+            for f in [j.axis.x, j.axis.y, j.axis.z, limits, j.min_angle, j.max_angle] {
+                h = hash_f(h, f);
+            }
+        }
+        JointKind::Spring(j) => {
+            for f in [j.frequency, j.damping, j.min_distance, j.max_distance] {
+                h = hash_f(h, f);
+            }
+        }
+    }
+    h
+}
+
+// ---- simulation state ---------------------------------------------------------------------------------
+
+struct BodyInfo {
+    handle: RigidBodyHandle,
+    dynamic: bool,
+    kinematic: bool,
+    sensor: bool,
+    layer: i32,
+    last_pos: Vec3,
+    last_rot: Quat,
+    signature: u64,
+    /// Cached rigidbody parameters to detect inspector / script changes.
+    drag: f32,
+    angular_drag: f32,
+    use_gravity: bool,
+    /// The object's Rigidbody component (dynamic bodies), refreshed by `sync_bodies`.
+    rigidbody: Option<ObjectId>,
+    /// Transform version at the last step: bodies whose transform did not move are skipped.
+    seen_version: u32,
+    colliders: Vec<ColliderHandle>,
+}
+
+struct CharInfo {
+    /// Kinematic body with a sensor capsule: overlap events + queries.
+    body: RigidBodyHandle,
+    collider: ColliderHandle,
+    /// Capsule centre.
+    pos: Vec3,
+    /// Capsule centre relative to the transform origin.
+    center: Vec3,
+    signature: u64,
+    radius: f32,
+    half_cyl: f32,
+    step_offset: f32,
+    slope_limit: f32,
+    layer: i32,
+    last_velocity: Vec3,
+    grounded: bool,
+}
+
+struct JointInfo {
+    handle: ImpulseJointHandle,
+    a: ObjectId,
+    b: ObjectId,
+    signature: u64,
+}
+
+/// A contact or overlap that started or stopped during a step (collected from Rapier's event callback).
+struct ContactRecord {
+    added: bool,
+    sensor: bool,
+    a: ObjectId,
+    b: ObjectId,
+    body_a: Option<RigidBodyHandle>,
+    body_b: Option<RigidBodyHandle>,
+    normal: Vec3,
+    point: Vec3,
+}
+
+#[derive(Default)]
+struct Collector(Mutex<Vec<ContactRecord>>);
+
+impl EventHandler for Collector {
+    fn handle_collision_event(
+        &self,
+        _bodies: &RigidBodySet,
+        colliders: &ColliderSet,
+        event: CollisionEvent,
+        pair: Option<&ContactPair>,
+    ) {
+        let (h1, h2, flags, added) = match event {
+            CollisionEvent::Started(a, b, f) => (a, b, f, true),
+            CollisionEvent::Stopped(a, b, f) => (a, b, f, false),
+        };
+        if flags.contains(CollisionEventFlags::REMOVED) {
+            return; // removed colliders: their pairs are dropped with the body
+        }
+        let (Some(c1), Some(c2)) = (colliders.get(h1), colliders.get(h2)) else { return };
+        let mut rec = ContactRecord {
+            added,
+            sensor: flags.contains(CollisionEventFlags::SENSOR),
+            a: go_of(c1),
+            b: go_of(c2),
+            body_a: c1.parent(),
+            body_b: c2.parent(),
+            normal: Vec3::ZERO,
+            point: Vec3::ZERO,
+        };
+        if rec.sensor {
+            // A trigger reports what enters it: solid shapes and character capsules. Characters alone (against
+            // solids or each other) and trigger/trigger pairs raise nothing.
+            match (is_trigger_shape(c1), is_trigger_shape(c2)) {
+                (true, false) => {}
+                (false, true) => {
+                    std::mem::swap(&mut rec.a, &mut rec.b);
+                    std::mem::swap(&mut rec.body_a, &mut rec.body_b);
+                }
+                _ => return,
+            }
+        } else if added && let Some(m) = pair.and_then(|p| p.manifolds().first()) {
+            rec.normal = fv(m.data.normal);
+            if let Some(pt) = m.points.first() {
+                rec.point = fv(c1.position().transform_point(pt.local_p1));
+            }
+        }
+        self.0.lock().unwrap().push(rec);
+    }
+
+    fn handle_contact_force_event(&self, _: Real, _: &RigidBodySet, _: &ColliderSet, _: &ContactPair, _: Real) {}
+
+    fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
+}
+
+struct Sim {
+    w: RapierWorld,
+    /// Static anchor for joints without a connected body.
+    ground: RigidBodyHandle,
+    bodies: HashMap<ObjectId, BodyInfo>,
+    characters: HashMap<ObjectId, CharInfo>,
+    /// Keyed by joint component id.
+    joints: HashMap<ObjectId, JointInfo>,
+    structure_version: u64,
+    /// Linear/angular velocity of bodies being rebuilt.
+    carried: HashMap<ObjectId, (Vec3, Vec3)>,
+    active_pairs: BTreeMap<(ObjectId, ObjectId, bool), i32>,
+    /// User forces were added since the last step (Rapier keeps them until reset; Box3D clears them per step).
+    forces: bool,
+}
+
+fn groups(matrix: &CollisionMatrix, layer: i32) -> InteractionGroups {
+    let l = (layer & 31) as usize;
+    InteractionGroups::new(
+        Group::from_bits_retain(1 << l),
+        Group::from_bits_retain(matrix[l]),
+        InteractionTestMode::And,
+    )
+}
+
+/// Collision types of a trigger: it also sees kinematic and static bodies (characters walk into static zones).
+fn sensor_types() -> ActiveCollisionTypes {
+    ActiveCollisionTypes::default() | ActiveCollisionTypes::KINEMATIC_FIXED | ActiveCollisionTypes::KINEMATIC_KINEMATIC
+}
+
+/// Static triangle mesh of `mesh` scaled per axis (out-of-range triangles are skipped).
+fn trimesh(mesh: &Mesh, scale: Vec3) -> Option<SharedShape> {
+    let verts: Vec<Vector> = mesh.vertices.iter().map(|v| tv(v.position.mul_elem(scale))).collect();
+    let n = verts.len() as u32;
+    let idx: Vec<[u32; 3]> =
+        mesh.indices.as_chunks::<3>().0.iter().filter(|t| t.iter().all(|&i| i < n)).copied().collect();
+    if idx.is_empty() {
+        return None;
+    }
+    let flags = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+    SharedShape::trimesh_with_flags(verts, idx, flags).ok()
+}
+
+impl Sim {
+    fn new(gravity: Vec3) -> Self {
+        let mut w = RapierWorld::new();
+        w.gravity = tv(gravity);
+        let ground = w.insert_body(RigidBodyBuilder::fixed());
+        Self {
+            w,
+            ground,
+            bodies: HashMap::new(),
+            characters: HashMap::new(),
+            joints: HashMap::new(),
+            structure_version: u64::MAX,
+            carried: HashMap::new(),
+            active_pairs: BTreeMap::new(),
+            forces: false,
+        }
+    }
+
+    fn drop_pairs_of(&mut self, go: ObjectId) {
+        self.active_pairs.retain(|k, _| k.0 != go && k.1 != go);
+    }
+
+    fn remove_joints_of(&mut self, go: ObjectId) {
+        let w = &mut self.w;
+        self.joints.retain(|_, j| {
+            let keep = j.a != go && j.b != go;
+            if !keep {
+                w.remove_impulse_joint(j.handle);
+            }
+            keep
+        });
+    }
+
+    fn remove_body(&mut self, go: ObjectId) {
+        let Some(info) = self.bodies.remove(&go) else { return };
+        self.remove_joints_of(go);
+        self.w.remove_body(info.handle);
+        // No exit events for destroyed objects.
+        self.drop_pairs_of(go);
+    }
+
+    /// The shape(s) of one collider. `moving`: mesh colliders become convex hulls.
+    fn collider_shape(
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        go: ObjectId,
+        shape: &ColShape,
+        center: Vec3,
+        scale: Vec3,
+        moving: bool,
+    ) -> Option<(SharedShape, Vec3)> {
+        let a = Vec3::new(scale.x.abs(), scale.y.abs(), scale.z.abs());
+        let off = center.mul_elem(scale);
+        match shape {
+            ColShape::Box(size) => {
+                let h = |s: f32, k: f32| ((s * k).abs() * 0.5).max(0.005);
+                Some((SharedShape::cuboid(h(size.x, a.x), h(size.y, a.y), h(size.z, a.z)), off))
+            }
+            ColShape::Sphere(r) => Some((SharedShape::ball((r.abs() * a.x.max(a.y).max(a.z)).max(0.005)), off)),
+            ColShape::Capsule(r, height) => {
+                let r = (r.abs() * a.x.max(a.z)).max(0.005);
+                let half = (height.abs() * a.y * 0.5 - r).max(0.005);
+                Some((SharedShape::capsule_y(half, r), off))
+            }
+            ColShape::Mesh(r, convex) => {
+                let mut r = r.clone();
+                if r.is_empty()
+                    && let Some(mr) = scene.get_component::<MeshRenderer>(go)
+                {
+                    r = mr.mesh.clone();
+                }
+                let mesh = db.load_mesh(&r).filter(|m| !m.vertices.is_empty() && m.indices.len() >= 3)?;
+                if *convex || moving {
+                    let pts: Vec<Vector> = mesh.vertices.iter().map(|v| tv(v.position.mul_elem(a) + off)).collect();
+                    let hull = SharedShape::convex_hull(&pts);
+                    if hull.is_none() {
+                        log_warn!("physics: could not build a convex hull for a mesh collider (degenerate geometry)");
+                    }
+                    Some((hull?, Vec3::ZERO))
+                } else {
+                    let s = Vec3::new(a.x.max(1e-3), a.y.max(1e-3), a.z.max(1e-3));
+                    let shape = trimesh(&mesh, s);
+                    if shape.is_none() {
+                        log_warn!("physics: could not build a triangle mesh collider");
+                    }
+                    Some((shape?, Vec3::ZERO))
+                }
+            }
+        }
+    }
+
+    fn create_body(&mut self, db: &mut AssetDatabase, scene: &mut Scene, matrix: &CollisionMatrix, go: ObjectId) {
+        let rb = scene.get_component::<Rigidbody>(go).cloned();
+        let obj = scene.get(go).expect("live");
+        let layer = obj.layer;
+        let mut colliders = Vec::new();
+        let mut terrain = None;
+        for &cid in obj.components() {
+            if !enabled(scene, cid) {
+                continue;
+            }
+            if let Some(c) = collider_of(scene, cid) {
+                colliders.push(c);
+            } else if terrain.is_none() && scene.get_as::<Terrain>(cid).is_some() {
+                terrain = Some(cid);
+            }
+        }
+        if colliders.is_empty() && terrain.is_none() {
+            return;
+        }
+        let dynamic = rb.as_ref().is_some_and(|r| !r.is_kinematic);
+        let kinematic = rb.as_ref().is_some_and(|r| r.is_kinematic);
+        let moving = dynamic || kinematic;
+        if moving {
+            terrain = None; // terrain meshes are static geometry
+        }
+        let scale = scene.lossy_scale(go);
+        let pos = scene.position(go);
+        let rot = scene.rotation(go);
+
+        let mut bd = if dynamic {
+            RigidBodyBuilder::dynamic()
+        } else if kinematic {
+            RigidBodyBuilder::kinematic_position_based()
+        } else {
+            RigidBodyBuilder::fixed()
+        }
+        .pose(pose(pos, rot))
+        .user_data(go as u128);
+        if dynamic && let Some(rb) = &rb {
+            let mut locks = LockedAxes::empty();
+            let pairs = [
+                (rb.freeze_position[0], LockedAxes::TRANSLATION_LOCKED_X),
+                (rb.freeze_position[1], LockedAxes::TRANSLATION_LOCKED_Y),
+                (rb.freeze_position[2], LockedAxes::TRANSLATION_LOCKED_Z),
+                (rb.freeze_rotation || rb.freeze_rotation_axis[0], LockedAxes::ROTATION_LOCKED_X),
+                (rb.freeze_rotation || rb.freeze_rotation_axis[1], LockedAxes::ROTATION_LOCKED_Y),
+                (rb.freeze_rotation || rb.freeze_rotation_axis[2], LockedAxes::ROTATION_LOCKED_Z),
+            ];
+            for (on, bit) in pairs {
+                if on {
+                    locks |= bit;
+                }
+            }
+            bd = bd
+                .linear_damping(rb.drag)
+                .angular_damping(rb.angular_drag)
+                .gravity_scale(if rb.use_gravity { 1.0 } else { 0.0 })
+                .ccd_enabled(rb.continuous)
+                .locked_axes(locks);
+        }
+        let handle = self.w.insert_body(bd);
+
+        let any_solid = terrain.is_some() || colliders.iter().any(|(b, _)| !b.is_trigger);
+        let mut info = BodyInfo {
+            handle,
+            dynamic,
+            kinematic,
+            sensor: !any_solid,
+            layer,
+            last_pos: pos,
+            last_rot: rot,
+            signature: body_signature(scene, go),
+            drag: rb.as_ref().map_or(-1.0, |r| r.drag),
+            angular_drag: rb.as_ref().map_or(-1.0, |r| r.angular_drag),
+            use_gravity: rb.as_ref().is_none_or(|r| r.use_gravity),
+            rigidbody: None,
+            seen_version: u32::MAX,
+            colliders: Vec::new(),
+        };
+        let mut densities = Vec::new();
+        for (base, shape) in &colliders {
+            let Some((shape, off)) = Self::collider_shape(db, scene, go, shape, base.center, scale, moving) else {
+                continue;
+            };
+            // Mass comes from the shapes; sensors only contribute when the body has nothing else.
+            let density = if base.is_trigger && any_solid { 0.0 } else { 1.0 };
+            let mut cb = ColliderBuilder::new(shape)
+                .translation(tv(off))
+                .sensor(base.is_trigger)
+                .friction(base.friction)
+                .restitution(base.bounciness)
+                .restitution_combine_rule(CoefficientCombineRule::Max)
+                .density(density)
+                .collision_groups(groups(matrix, layer))
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .user_data(go as u128);
+            if base.is_trigger {
+                cb = cb.active_collision_types(sensor_types());
+            }
+            let ch = self.w.insert_collider(cb, Some(handle));
+            info.colliders.push(ch);
+            densities.push(density);
+        }
+        if let Some(tid) = terrain {
+            let s = Vec3::new(
+                if scale.x == 0.0 { 1.0 } else { scale.x },
+                if scale.y == 0.0 { 1.0 } else { scale.y },
+                if scale.z == 0.0 { 1.0 } else { scale.z },
+            );
+            let t = scene.get_as_mut::<Terrain>(tid).expect("terrain");
+            let mesh = db.terrain_mesh(tid, t);
+            if let Some(shape) = trimesh(&mesh, s) {
+                let cb = ColliderBuilder::new(shape)
+                    .friction(0.6)
+                    .collision_groups(groups(matrix, layer))
+                    .active_events(ActiveEvents::COLLISION_EVENTS)
+                    .user_data(go as u128);
+                info.colliders.push(self.w.insert_collider(cb, Some(handle)));
+                densities.push(1.0);
+            }
+        }
+        if info.colliders.is_empty() {
+            self.w.remove_body(handle);
+            return;
+        }
+        if dynamic && let Some(rb) = &rb {
+            // The rigidbody mass wins over the density-derived one; the inertia scales with the densities.
+            let want = rb.mass.max(0.001);
+            let body = &mut self.w.bodies[handle];
+            body.recompute_mass_properties_from_colliders(&self.w.colliders);
+            let mass = body.mass();
+            if mass > 1e-6 {
+                let k = want / mass;
+                for (&ch, &d) in info.colliders.iter().zip(&densities) {
+                    self.w.colliders[ch].set_density(d * k);
+                }
+                self.w.bodies[handle].recompute_mass_properties_from_colliders(&self.w.colliders);
+            }
+        }
+        self.bodies.insert(go, info);
+    }
+
+    fn remove_character(&mut self, go: ObjectId) {
+        let Some(ci) = self.characters.remove(&go) else { return };
+        self.drop_pairs_of(go);
+        self.w.remove_body(ci.body);
+    }
+
+    fn create_character(&mut self, scene: &Scene, matrix: &CollisionMatrix, go: ObjectId, cid: ObjectId) {
+        let cc = scene.get_as::<CharacterController>(cid).expect("character").clone();
+        let scale = scene.lossy_scale(go);
+        let (sy, sxz) = (scale.y.abs(), scale.x.abs().max(scale.z.abs()));
+        let radius = (cc.radius * sxz).max(0.02);
+        let center = cc.center.mul_elem(scale);
+        let layer = scene.get(go).map_or(0, |o| o.layer);
+        let pos = scene.position(go) + scene.rotation(go).rotate(center);
+        let half_cyl = (cc.height * sy * 0.5 - radius).max(0.01);
+        let body = self.w.insert_body(
+            RigidBodyBuilder::kinematic_position_based().translation(tv(pos)).user_data(go as u128).can_sleep(false),
+        );
+        // A sensor capsule: it reports overlaps with trigger zones and is found by queries, without pushing bodies.
+        let collider = self.w.insert_collider(
+            ColliderBuilder::capsule_y(half_cyl, radius)
+                .sensor(true)
+                .density(0.0)
+                .collision_groups(groups(matrix, layer))
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .active_collision_types(sensor_types())
+                .user_data(go as u128 | CHARACTER_SHAPE),
+            Some(body),
+        );
+        self.characters.insert(
+            go,
+            CharInfo {
+                body,
+                collider,
+                pos,
+                center,
+                signature: character_signature(scene, go, cid, &cc),
+                radius,
+                half_cyl,
+                step_offset: cc.step_offset * sy,
+                slope_limit: cc.slope_limit.clamp(0.0, 89.0),
+                layer,
+                last_velocity: Vec3::ZERO,
+                grounded: false,
+            },
+        );
+    }
+
+    fn create_joint(&mut self, scene: &Scene, go: ObjectId, cid: ObjectId) {
+        let Some(ia) = self.bodies.get(&go) else { return };
+        let Some((base, kind)) = joint_of(scene, cid) else { return };
+        let body_a = ia.handle;
+        let mut body_b = self.ground; // fixed to the world when nothing is connected
+        let mut other = 0;
+        let (mut pos_b, mut rot_b) = (Vec3::ZERO, Quat::IDENTITY);
+        if base.connected_body != 0 {
+            let Some(ib) = self.bodies.get(&base.connected_body) else { return };
+            if !scene.is_alive(base.connected_body) {
+                return;
+            }
+            body_b = ib.handle;
+            other = base.connected_body;
+            pos_b = scene.position(other);
+            rot_b = scene.rotation(other);
+        }
+        let pos_a = scene.position(go);
+        let rot_a = scene.rotation(go);
+        let world_anchor = scene.local_to_world(go).transform_point(base.anchor);
+        let frames = |world_rot: Quat| {
+            (frame_in(pos_a, rot_a, world_anchor, world_rot), frame_in(pos_b, rot_b, world_anchor, world_rot))
+        };
+
+        let joint = match kind {
+            JointKind::Fixed => {
+                let (fa, fb) = frames(rot_a);
+                GenericJointBuilder::new(JointAxesMask::LOCKED_FIXED_AXES).local_frame1(fa).local_frame2(fb)
+            }
+            JointKind::Hinge(hj) => {
+                let mut axis = rot_a.rotate(hj.axis).normalize();
+                if axis.length() < 1e-4 {
+                    axis = Vec3::new(0.0, 1.0, 0.0);
+                }
+                let (fa, fb) = frames(rotation_from_x(axis));
+                let mut b =
+                    GenericJointBuilder::new(JointAxesMask::LOCKED_REVOLUTE_AXES).local_frame1(fa).local_frame2(fb);
+                if hj.use_limits {
+                    let lo = hj.min_angle.clamp(-178.0, 0.0) * DEG2RAD;
+                    let hi = hj.max_angle.clamp(0.0, 178.0) * DEG2RAD;
+                    b = b.limits(JointAxis::AngX, [lo, hi]);
+                }
+                b
+            }
+            JointKind::Spring(sj) => {
+                // The two ends attach at the anchor on A and at B's origin (or the anchor's world point).
+                let p2 = if other != 0 { pos_b } else { world_anchor };
+                let rest = (world_anchor - p2).length().max(0.01);
+                let lo = if sj.min_distance > 0.0 { sj.min_distance } else { rest };
+                let hi = (if sj.max_distance > 0.0 { sj.max_distance } else { rest }).max(lo);
+                let mut b = GenericJointBuilder::new(JointAxesMask::empty())
+                    .coupled_axes(JointAxesMask::LIN_AXES)
+                    .local_frame1(frame_in(pos_a, rot_a, world_anchor, rot_a))
+                    .local_frame2(frame_in(pos_b, rot_b, p2, rot_b));
+                if sj.frequency > 0.0 {
+                    let omega = 2.0 * std::f32::consts::PI * sj.frequency;
+                    b = b
+                        .motor_position(JointAxis::LinX, rest, omega * omega, 2.0 * sj.damping * omega)
+                        .motor_model(JointAxis::LinX, MotorModel::AccelerationBased)
+                        .limits(JointAxis::LinX, [lo, hi]);
+                } else if hi > lo + 1e-4 {
+                    b = b.limits(JointAxis::LinX, [lo, hi]); // a rope: free between the limits
+                } else {
+                    b = b.limits(JointAxis::LinX, [rest, rest]); // a rigid rod of the rest length
+                }
+                b
+            }
+        }
+        .contacts_enabled(base.enable_collision)
+        .build();
+        let handle = self.w.impulse_joints.insert(body_a, body_b, joint, true);
+        self.joints.insert(cid, JointInfo { handle, a: go, b: other, signature: joint_signature(scene, cid) });
+    }
+
+    fn sync_bodies(&mut self, db: &mut AssetDatabase, scene: &mut Scene, matrix: &CollisionMatrix) {
+        // Remove bodies of destroyed objects or whose collider setup changed.
+        let remove: Vec<ObjectId> = self
+            .bodies
+            .iter()
+            .filter(|(go, info)| {
+                !scene.is_alive(**go)
+                    || !scene.active_in_hierarchy(**go)
+                    || body_signature(scene, **go) != info.signature
+            })
+            .map(|(go, _)| *go)
+            .collect();
+        for go in remove {
+            // A rebuilt body (mass/collider edited at runtime) keeps its motion.
+            let info = &self.bodies[&go];
+            if info.dynamic && scene.is_alive(go) && scene.active_in_hierarchy(go) {
+                let b = &self.w.bodies[info.handle];
+                self.carried.insert(go, (fv(b.linvel()), fv(b.angvel())));
+            }
+            self.remove_body(go);
+        }
+        // Create bodies for new objects: the owners of colliders and terrains, in object order.
+        let mut owners: Vec<ObjectId> = scene.view_family(COLLIDER_FAMILY).to_vec();
+        owners.extend(scene.view::<Terrain>().iter());
+        let mut owners: Vec<ObjectId> = owners.iter().filter_map(|&c| scene.component_owner(c)).collect();
+        owners.sort_by_key(|&g| (scene.get(g).map_or(0, |o| o.creation_index()), g));
+        owners.dedup();
+        for go in owners {
+            if !self.bodies.contains_key(&go) && scene.active_in_hierarchy(go) {
+                self.create_body(db, scene, matrix, go);
+            }
+        }
+
+        // Characters.
+        let remove: Vec<ObjectId> = self
+            .characters
+            .iter()
+            .filter(|(go, ci)| {
+                let cid = scene.is_alive(**go).then(|| scene.find_component::<CharacterController>(**go)).flatten();
+                match cid {
+                    Some(cid) => {
+                        !enabled(scene, cid)
+                            || !scene.active_in_hierarchy(**go)
+                            || character_signature(scene, **go, cid, scene.get_as(cid).expect("cc")) != ci.signature
+                    }
+                    None => true,
+                }
+            })
+            .map(|(go, _)| *go)
+            .collect();
+        for go in remove {
+            self.remove_character(go);
+        }
+        let ccs: Vec<ObjectId> = scene.view::<CharacterController>().to_vec();
+        for cid in ccs {
+            let go = scene.component_owner(cid).expect("live");
+            if !self.characters.contains_key(&go)
+                && scene.active_in_hierarchy(go)
+                && enabled(scene, cid)
+                && scene.find_component::<CharacterController>(go) == Some(cid)
+            {
+                self.create_character(scene, matrix, go, cid);
+            }
+        }
+
+        // Joints.
+        let remove: Vec<ObjectId> = self
+            .joints
+            .iter()
+            .filter(|(cid, ji)| {
+                scene.component(**cid).is_none()
+                    || !enabled(scene, **cid)
+                    || !self.bodies.contains_key(&ji.a)
+                    || (ji.b != 0 && !self.bodies.contains_key(&ji.b))
+                    || joint_signature(scene, **cid) != ji.signature
+            })
+            .map(|(cid, _)| *cid)
+            .collect();
+        for cid in remove {
+            if let Some(ji) = self.joints.remove(&cid) {
+                self.w.remove_impulse_joint(ji.handle);
+            }
+        }
+        let joints: Vec<ObjectId> = scene.view_family(JOINT_FAMILY).to_vec();
+        for cid in joints {
+            let go = scene.component_owner(cid).expect("live");
+            if scene.active_in_hierarchy(go) && enabled(scene, cid) && !self.joints.contains_key(&cid) {
+                self.create_joint(scene, go, cid);
+            }
+        }
+
+        for (go, info) in &mut self.bodies {
+            info.rigidbody = if info.dynamic { scene.find_component::<Rigidbody>(*go) } else { None };
+            info.seen_version = u32::MAX;
+        }
+    }
+
+    fn apply_filters(&mut self, matrix: &CollisionMatrix) {
+        for info in self.bodies.values() {
+            for &c in &info.colliders {
+                if let Some(c) = self.w.colliders.get_mut(c) {
+                    c.set_collision_groups(groups(matrix, info.layer));
+                }
+            }
+        }
+        for ci in self.characters.values() {
+            if let Some(c) = self.w.colliders.get_mut(ci.collider) {
+                c.set_collision_groups(groups(matrix, ci.layer));
+            }
+        }
+    }
+
+    fn is_static(&self, go: ObjectId) -> bool {
+        self.bodies.get(&go).is_some_and(|b| !b.dynamic && !b.kinematic)
+    }
+}
+
+// ---- public API ---------------------------------------------------------------------------------------
+
+/// A closest hit of a query.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hit {
+    pub object: ObjectId,
+    pub distance: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+}
+
+/// Volume swept / tested by shape queries. Capsule end points and the box rotation are relative to the query
+/// origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QueryShape {
+    Ray,
+    Sphere { radius: f32 },
+    Box { half_extents: Vec3, rotation: Quat },
+    Capsule { p1: Vec3, p2: Vec3, radius: f32 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DebugBody {
+    pub go: ObjectId,
+    pub dynamic: bool,
+    pub kinematic: bool,
+    pub sensor: bool,
+    pub awake: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DebugContact {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub separation: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PendingOp {
+    Force(Vec3, ForceMode),
+    Torque(Vec3, ForceMode),
+    Velocity(Vec3),
+    AngularVelocity(Vec3),
+}
+
+/// The 3D physics world of a playing scene.
+pub struct PhysicsWorld {
+    sim: Option<Box<Sim>>,
+    matrix: CollisionMatrix,
+    /// Velocity/force requests for objects whose body does not exist yet (created in the same frame, e.g.
+    /// `go.AddComponent<Rigidbody>(); rb.AddForce(...)`): applied right after the next body sync, in order.
+    pending: HashMap<ObjectId, Vec<PendingOp>>,
+    pub gravity: Vec3,
+}
+
+impl Default for PhysicsWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The query volume as a Rapier shape and its pose at `origin`.
+fn query_shape(origin: Vec3, s: &QueryShape) -> (SharedShape, Pose) {
+    match *s {
+        QueryShape::Ray => (SharedShape::ball(0.001), pose(origin, Quat::IDENTITY)),
+        QueryShape::Sphere { radius } => (SharedShape::ball(radius.max(0.001)), pose(origin, Quat::IDENTITY)),
+        QueryShape::Box { half_extents: h, rotation } => {
+            (SharedShape::cuboid(h.x.max(0.001), h.y.max(0.001), h.z.max(0.001)), pose(origin, rotation))
+        }
+        QueryShape::Capsule { p1, p2, radius } => {
+            let r = radius.max(0.001);
+            if (p2 - p1).length() > 1e-5 {
+                (SharedShape::capsule(tv(p1), tv(p2), r), pose(origin, Quat::IDENTITY))
+            } else {
+                // A degenerate capsule is a sphere around its point.
+                (SharedShape::ball(r), pose(origin + p1, Quat::IDENTITY))
+            }
+        }
+    }
+}
+
+fn layer_pred(mask: i32, triggers: bool) -> impl Fn(ColliderHandle, &Collider) -> bool {
+    move |_, c| (c.collision_groups().memberships.bits() & mask as u32) != 0 && (triggers || !is_trigger_shape(c))
+}
+
+fn cast_options() -> ShapeCastOptions {
+    ShapeCastOptions {
+        max_time_of_impact: 1.0,
+        target_distance: 0.0,
+        stop_at_penetration: true,
+        compute_impact_geometry_on_penetration: true,
+    }
+}
+
+impl PhysicsWorld {
+    pub fn new() -> Self {
+        Self { sim: None, matrix: [u32::MAX; 32], pending: HashMap::new(), gravity: Vec3::new(0.0, -9.81, 0.0) }
+    }
+
+    pub fn set_collision_matrix(&mut self, matrix: &CollisionMatrix) {
+        self.matrix = *matrix;
+        if let Some(s) = &mut self.sim {
+            s.apply_filters(matrix);
+        }
+    }
+
+    pub fn initialize(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
+        self.shutdown();
+        let mut sim = Box::new(Sim::new(self.gravity));
+        sim.sync_bodies(db, scene, &self.matrix);
+        sim.structure_version = scene.active_version();
+        // Queries see the bodies before the first step (Box3D creates its proxies immediately): the colliders go
+        // into the broad phase's tree now; the first step's broad-phase update takes them as changed leaves.
+        let w = &mut sim.w;
+        let leaves: Vec<_> = w
+            .colliders
+            .iter()
+            .filter(|(_, c)| c.is_enabled())
+            .map(|(h, c)| (h, c.compute_broad_phase_aabb(&w.integration_parameters, &w.bodies)))
+            .collect();
+        for (h, aabb) in leaves {
+            w.broad_phase.set_aabb(&w.integration_parameters, h, aabb);
+        }
+        self.sim = Some(sim);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.sim = None;
+        self.pending.clear();
+    }
+
+    pub fn active(&self) -> bool {
+        self.sim.is_some()
+    }
+
+    fn flush_pending(&mut self) {
+        let Some(sim) = &mut self.sim else { return };
+        // Rebuilt bodies first: their previous motion is the baseline for requests made in the same frame.
+        for (go, (v, w)) in std::mem::take(&mut sim.carried) {
+            if let Some(info) = sim.bodies.get(&go).filter(|b| b.dynamic) {
+                let b = &mut sim.w.bodies[info.handle];
+                b.set_linvel(tv(v), true);
+                b.set_angvel(tv(w), true);
+            }
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        for (go, ops) in std::mem::take(&mut self.pending) {
+            if !self.sim.as_ref().is_some_and(|s| s.bodies.contains_key(&go)) {
+                continue; // the object has no collider: nothing to push
+            }
+            for op in ops {
+                match op {
+                    PendingOp::Force(f, m) => self.add_force(go, f, m),
+                    PendingOp::Torque(t, m) => self.add_torque(go, t, m),
+                    PendingOp::Velocity(v) => self.set_velocity(go, v),
+                    PendingOp::AngularVelocity(v) => self.set_angular_velocity(go, v),
+                };
+            }
+        }
+    }
+
+    /// Syncs transforms into the simulation, advances it, and writes results back.
+    pub fn step(&mut self, db: &mut AssetDatabase, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
+        let Some(sim) = &mut self.sim else { return };
+        // Bodies follow structure changes and (de)activation (a deactivated object's body leaves the simulation).
+        if sim.structure_version != scene.active_version() {
+            sim.sync_bodies(db, scene, &self.matrix);
+            sim.structure_version = scene.active_version();
+        }
+        self.flush_pending();
+        let sim = self.sim.as_mut().expect("active");
+        sim.w.gravity = tv(self.gravity);
+        sim.w.integration_parameters.dt = dt.max(1e-4);
+
+        // Scene -> simulation.
+        for (&go, info) in &mut sim.bodies {
+            if !scene.is_alive(go) {
+                continue;
+            }
+            // Static and dynamic bodies whose transform did not change since the last step need no update.
+            let version = scene.transform(go).version();
+            let unchanged = version == info.seen_version;
+            if unchanged && !info.kinematic && !info.dynamic {
+                continue;
+            }
+            let (p, r) = if !unchanged || info.kinematic {
+                (scene.position(go), scene.rotation(go))
+            } else {
+                (info.last_pos, info.last_rot)
+            };
+            let body = &mut sim.w.bodies[info.handle];
+            if info.kinematic {
+                body.set_next_kinematic_position(pose(p, r));
+            } else {
+                let moved = (p - info.last_pos).length() > 1e-4 || rotation_diff(r, info.last_rot) < 0.99999;
+                if moved {
+                    body.set_position(pose(p, r), true);
+                    if info.dynamic {
+                        body.set_linvel(Vector::ZERO, true);
+                        body.set_angvel(Vector::ZERO, true);
+                    }
+                }
+            }
+            if info.dynamic
+                && let Some(rb) = info.rigidbody.and_then(|c| scene.get_as::<Rigidbody>(c))
+            {
+                if rb.use_gravity != info.use_gravity {
+                    body.set_gravity_scale(if rb.use_gravity { 1.0 } else { 0.0 }, true);
+                    info.use_gravity = rb.use_gravity;
+                }
+                if rb.drag != info.drag || rb.angular_drag != info.angular_drag {
+                    body.set_linear_damping(rb.drag);
+                    body.set_angular_damping(rb.angular_drag);
+                    info.drag = rb.drag;
+                    info.angular_drag = rb.angular_drag;
+                }
+            }
+        }
+        // Characters follow external teleports of their transform.
+        for (&go, ci) in &mut sim.characters {
+            if !scene.is_alive(go) {
+                continue;
+            }
+            let want = scene.position(go) + scene.rotation(go).rotate(ci.center);
+            if (want - ci.pos).length() > 1e-3 {
+                ci.pos = want;
+                sim.w.bodies[ci.body].set_position(Pose::from_translation(tv(want)), true);
+            }
+        }
+
+        // Velocities before the step: the relative velocity of an impact is the approach speed.
+        let before: HashMap<RigidBodyHandle, Vector> =
+            sim.bodies.values().filter(|b| b.dynamic).map(|b| (b.handle, sim.w.bodies[b.handle].linvel())).collect();
+        let collector = Collector::default();
+        sim.w.step_with_events(&(), &collector);
+        if sim.forces {
+            sim.forces = false;
+            for info in sim.bodies.values().filter(|b| b.dynamic) {
+                let b = &mut sim.w.bodies[info.handle];
+                b.reset_forces(false);
+                b.reset_torques(false);
+            }
+        }
+
+        // Simulation -> scene (bodies at rest are not written back: their transforms keep their version).
+        for (&go, info) in &mut sim.bodies {
+            if !scene.is_alive(go) {
+                continue;
+            }
+            let version = scene.transform(go).version();
+            if info.dynamic {
+                let b = &sim.w.bodies[info.handle];
+                let p = fv(b.translation());
+                let q = fq(*b.rotation());
+                if version != info.seen_version
+                    || (p - info.last_pos).length() > 1e-6
+                    || rotation_diff(q, info.last_rot) < 0.9999999
+                {
+                    scene.set_world_pose(go, p, q);
+                    info.last_pos = scene.position(go);
+                    info.last_rot = scene.rotation(go);
+                }
+            } else if version != info.seen_version {
+                info.last_pos = scene.position(go);
+                info.last_rot = scene.rotation(go);
+            }
+            info.seen_version = scene.transform(go).version();
+        }
+
+        // Contact/overlap events -> enter/exit with per-pair reference counting.
+        let velocity = |h: Option<RigidBodyHandle>| {
+            h.map_or(Vec3::ZERO, |h| before.get(&h).copied().map_or_else(|| fv(sim.w.bodies[h].linvel()), fv))
+        };
+        for r in collector.0.into_inner().unwrap() {
+            if r.a == r.b {
+                continue;
+            }
+            if r.sensor && sim.is_static(r.a) && sim.is_static(r.b) {
+                continue; // a trigger needs something that moves
+            }
+            let key = (r.a.min(r.b), r.a.max(r.b), r.sensor);
+            if r.added {
+                let n = sim.active_pairs.entry(key).or_insert(0);
+                *n += 1;
+                if *n == 1 {
+                    let kind = if r.sensor { PhysicsEventKind::TriggerEnter } else { PhysicsEventKind::CollisionEnter };
+                    let mut e = PhysicsEvent::new(kind, r.a, r.b);
+                    if !r.sensor {
+                        e.normal = r.normal;
+                        e.point = r.point;
+                        e.relative_velocity = velocity(r.body_a) - velocity(r.body_b);
+                    }
+                    events.push(e);
+                }
+            } else if let Some(n) = sim.active_pairs.get_mut(&key) {
+                *n -= 1;
+                if *n <= 0 {
+                    sim.active_pairs.remove(&key);
+                    let kind = if r.sensor { PhysicsEventKind::TriggerExit } else { PhysicsEventKind::CollisionExit };
+                    events.push(PhysicsEvent::new(kind, r.a, r.b));
+                }
+            }
+        }
+    }
+
+    // ---- queries -------------------------------------------------------------------------------------
+
+    /// Closest hit of `shape` moved from `origin` along `dir` (normalized internally) up to `max_distance`
+    /// (<= 0: unbounded). `layer_mask`: bit i set = objects on layer i are considered (-1: all). Triggers are
+    /// ignored unless `triggers`.
+    pub fn cast(
+        &self,
+        origin: Vec3,
+        shape: &QueryShape,
+        dir: Vec3,
+        max_distance: f32,
+        layer_mask: i32,
+        triggers: bool,
+    ) -> Option<Hit> {
+        if matches!(shape, QueryShape::Ray) {
+            return self.raycast(origin, dir, max_distance, layer_mask, triggers);
+        }
+        let sim = self.sim.as_ref()?;
+        let d = dir.normalize();
+        if d.length() < 1e-6 {
+            return None;
+        }
+        let max = if max_distance <= 0.0 { 1e5 } else { max_distance };
+        let (s, at) = query_shape(origin, shape);
+        let pred = layer_pred(layer_mask, triggers);
+        let qp = sim.w.broad_phase.as_query_pipeline(
+            sim.w.narrow_phase.query_dispatcher(),
+            &sim.w.bodies,
+            &sim.w.colliders,
+            QueryFilter::new().predicate(&pred),
+        );
+        let (h, hit) = qp.cast_shape(&at, tv(d * max), &*s, cast_options())?;
+        Some(Hit {
+            object: go_of(&sim.w.colliders[h]),
+            distance: hit.time_of_impact * max,
+            point: fv(hit.witness1),
+            normal: fv(hit.normal1),
+        })
+    }
+
+    /// Every object hit along the sweep (nearest hit per object), sorted by distance.
+    pub fn cast_all(
+        &self,
+        origin: Vec3,
+        shape: &QueryShape,
+        dir: Vec3,
+        max_distance: f32,
+        layer_mask: i32,
+        triggers: bool,
+    ) -> Vec<Hit> {
+        let Some(sim) = self.sim.as_ref() else { return Vec::new() };
+        let d = dir.normalize();
+        if d.length() < 1e-6 {
+            return Vec::new();
+        }
+        let max = if max_distance <= 0.0 { 1e5 } else { max_distance };
+        let mut hits: Vec<Hit> = Vec::new();
+        let layer = layer_pred(layer_mask, triggers);
+        if matches!(shape, QueryShape::Ray) {
+            let qp = sim.w.broad_phase.as_query_pipeline(
+                sim.w.narrow_phase.query_dispatcher(),
+                &sim.w.bodies,
+                &sim.w.colliders,
+                QueryFilter::new().predicate(&layer),
+            );
+            for (_, c, hit) in qp.intersect_ray(Ray::new(tv(origin), tv(d)), max, true) {
+                hits.push(Hit {
+                    object: go_of(c),
+                    distance: hit.time_of_impact,
+                    point: origin + d * hit.time_of_impact,
+                    normal: fv(hit.normal),
+                });
+            }
+        } else {
+            // Rapier reports the first hit of a sweep: repeat it without the colliders already hit.
+            let (s, at) = query_shape(origin, shape);
+            let seen = RefCell::new(HashSet::new());
+            let pred = |h: ColliderHandle, c: &Collider| !seen.borrow().contains(&h) && layer(h, c);
+            let qp = sim.w.broad_phase.as_query_pipeline(
+                sim.w.narrow_phase.query_dispatcher(),
+                &sim.w.bodies,
+                &sim.w.colliders,
+                QueryFilter::new().predicate(&pred),
+            );
+            while seen.borrow().len() < 1024 {
+                let Some((h, hit)) = qp.cast_shape(&at, tv(d * max), &*s, cast_options()) else { break };
+                seen.borrow_mut().insert(h);
+                hits.push(Hit {
+                    object: go_of(&sim.w.colliders[h]),
+                    distance: hit.time_of_impact * max,
+                    point: fv(hit.witness1),
+                    normal: fv(hit.normal1),
+                });
+            }
+        }
+        // Several shapes of one object: keep the closest hit.
+        let mut nearest: HashMap<ObjectId, Hit> = HashMap::new();
+        for h in hits {
+            match nearest.get(&h.object) {
+                Some(n) if n.distance <= h.distance => {}
+                _ => {
+                    nearest.insert(h.object, h);
+                }
+            }
+        }
+        let mut out: Vec<Hit> = nearest.into_values().collect();
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.object.cmp(&b.object)));
+        out
+    }
+
+    /// Objects whose colliders overlap `shape` placed at `center`, in id order.
+    pub fn overlap(&self, center: Vec3, shape: &QueryShape, layer_mask: i32, triggers: bool) -> Vec<ObjectId> {
+        let Some(sim) = self.sim.as_ref() else { return Vec::new() };
+        let (s, at) = query_shape(center, shape);
+        let pred = layer_pred(layer_mask, triggers);
+        let qp = sim.w.broad_phase.as_query_pipeline(
+            sim.w.narrow_phase.query_dispatcher(),
+            &sim.w.bodies,
+            &sim.w.colliders,
+            QueryFilter::new().predicate(&pred),
+        );
+        let unique: BTreeSet<ObjectId> = qp.intersect_shape(at, &*s).map(|(_, c)| go_of(c)).collect();
+        unique.into_iter().collect()
+    }
+
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max_distance: f32, layer_mask: i32, triggers: bool) -> Option<Hit> {
+        let sim = self.sim.as_ref()?;
+        let d = dir.normalize();
+        if d.length() < 1e-6 {
+            return None;
+        }
+        let max = if max_distance <= 0.0 { 1e5 } else { max_distance };
+        let pred = layer_pred(layer_mask, triggers);
+        let qp = sim.w.broad_phase.as_query_pipeline(
+            sim.w.narrow_phase.query_dispatcher(),
+            &sim.w.bodies,
+            &sim.w.colliders,
+            QueryFilter::new().predicate(&pred),
+        );
+        let (h, hit) = qp.cast_ray_and_get_normal(&Ray::new(tv(origin), tv(d)), max, true)?;
+        Some(Hit {
+            object: go_of(&sim.w.colliders[h]),
+            distance: hit.time_of_impact,
+            point: origin + d * hit.time_of_impact,
+            normal: fv(hit.normal),
+        })
+    }
+
+    pub fn sphere_cast(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        radius: f32,
+        max_distance: f32,
+        layer_mask: i32,
+        triggers: bool,
+    ) -> Option<Hit> {
+        self.cast(origin, &QueryShape::Sphere { radius }, dir, max_distance, layer_mask, triggers)
+    }
+
+    pub fn overlap_sphere(&self, center: Vec3, radius: f32, layer_mask: i32, triggers: bool) -> Vec<ObjectId> {
+        self.overlap(center, &QueryShape::Sphere { radius }, layer_mask, triggers)
+    }
+
+    pub fn overlap_box(
+        &self,
+        center: Vec3,
+        half_extents: Vec3,
+        rotation: Quat,
+        layer_mask: i32,
+        triggers: bool,
+    ) -> Vec<ObjectId> {
+        self.overlap(center, &QueryShape::Box { half_extents, rotation }, layer_mask, triggers)
+    }
+
+    // ---- rigid bodies ----------------------------------------------------------------------------------
+
+    pub fn velocity(&self, go: ObjectId) -> Option<Vec3> {
+        let sim = self.sim.as_ref()?;
+        sim.bodies.get(&go).map(|b| fv(sim.w.bodies[b.handle].linvel()))
+    }
+
+    pub fn set_velocity(&mut self, go: ObjectId, v: Vec3) -> bool {
+        let Some(sim) = &mut self.sim else { return false };
+        match sim.bodies.get(&go) {
+            // The body is created at the next sync.
+            None => self.pending.entry(go).or_default().push(PendingOp::Velocity(v)),
+            Some(b) if !b.dynamic => return false,
+            Some(b) => sim.w.bodies[b.handle].set_linvel(tv(v), true),
+        }
+        true
+    }
+
+    pub fn angular_velocity(&self, go: ObjectId) -> Option<Vec3> {
+        let sim = self.sim.as_ref()?;
+        sim.bodies.get(&go).map(|b| fv(sim.w.bodies[b.handle].angvel()))
+    }
+
+    pub fn set_angular_velocity(&mut self, go: ObjectId, v: Vec3) -> bool {
+        let Some(sim) = &mut self.sim else { return false };
+        match sim.bodies.get(&go) {
+            None => self.pending.entry(go).or_default().push(PendingOp::AngularVelocity(v)),
+            Some(b) if !b.dynamic => return false,
+            Some(b) => sim.w.bodies[b.handle].set_angvel(tv(v), true),
+        }
+        true
+    }
+
+    pub fn add_force(&mut self, go: ObjectId, f: Vec3, mode: ForceMode) -> bool {
+        let Some(sim) = &mut self.sim else { return false };
+        let Some(info) = sim.bodies.get(&go) else {
+            self.pending.entry(go).or_default().push(PendingOp::Force(f, mode));
+            return true;
+        };
+        if !info.dynamic {
+            return false;
+        }
+        let b = &mut sim.w.bodies[info.handle];
+        let mass = if b.mass() <= 1e-6 { 1.0 } else { b.mass() };
+        match mode {
+            ForceMode::Force => b.add_force(tv(f), true),
+            ForceMode::Impulse => b.apply_impulse(tv(f), true),
+            ForceMode::VelocityChange => b.apply_impulse(tv(f * mass), true),
+            ForceMode::Acceleration => b.add_force(tv(f * mass), true),
+        }
+        sim.forces |= matches!(mode, ForceMode::Force | ForceMode::Acceleration);
+        true
+    }
+
+    pub fn add_torque(&mut self, go: ObjectId, t: Vec3, mode: ForceMode) -> bool {
+        let Some(sim) = &mut self.sim else { return false };
+        let Some(info) = sim.bodies.get(&go) else {
+            self.pending.entry(go).or_default().push(PendingOp::Torque(t, mode));
+            return true;
+        };
+        if !info.dynamic {
+            return false;
+        }
+        let b = &mut sim.w.bodies[info.handle];
+        if matches!(mode, ForceMode::Impulse | ForceMode::VelocityChange) {
+            b.apply_torque_impulse(tv(t), true);
+        } else {
+            b.add_torque(tv(t), true);
+            sim.forces = true;
+        }
+        true
+    }
+
+    // ---- character controllers ---------------------------------------------------------------------------
+
+    /// Moves the character by `motion` (collide and slide, steps). Returns `COLLISION_*` flags, or -1 when the
+    /// object has no character controller.
+    pub fn move_character(&mut self, scene: &mut Scene, go: ObjectId, motion: Vec3) -> i32 {
+        let Some(sim) = &mut self.sim else { return -1 };
+        let Some(ci) = sim.characters.get_mut(&go) else { return -1 };
+        if !scene.is_alive(go) {
+            return -1;
+        }
+        // Teleport support: follow the transform if it moved since the last update.
+        let want = scene.position(go) + scene.rotation(go).rotate(ci.center);
+        if (want - ci.pos).length() > 1e-3 {
+            ci.pos = want;
+        }
+        let dt = 1.0 / 60.0;
+        let start = ci.pos;
+        let category = 1u32 << (ci.layer & 31);
+        let layer_bits = self.matrix[(ci.layer & 31) as usize];
+        let own = ci.body;
+        // Real triggers never block a character; other characters (sensor capsules) do.
+        let pred = move |_: ColliderHandle, c: &Collider| {
+            let g = c.collision_groups();
+            (g.memberships.bits() & layer_bits) != 0 && (g.filter.bits() & category) != 0 && !is_trigger_shape(c)
+        };
+        let shape = SharedShape::capsule_y(ci.half_cyl, ci.radius);
+        let slope = ci.slope_limit * DEG2RAD;
+        let kcc = KinematicCharacterController {
+            up: Vector::Y,
+            offset: CharacterLength::Absolute(0.01),
+            slide: true,
+            autostep: (ci.step_offset > 0.01).then_some(CharacterAutostep {
+                max_height: CharacterLength::Absolute(ci.step_offset),
+                min_width: CharacterLength::Absolute(0.05),
+                include_dynamic_bodies: false,
+            }),
+            max_slope_climb_angle: slope,
+            min_slope_slide_angle: slope,
+            snap_to_ground: None,
+            ..Default::default()
+        };
+        let mut collisions: Vec<CharacterCollision> = Vec::new();
+        let filter = QueryFilter::new().exclude_rigid_body(own).predicate(&pred);
+        let moved = {
+            let qp = sim.w.broad_phase.as_query_pipeline(
+                sim.w.narrow_phase.query_dispatcher(),
+                &sim.w.bodies,
+                &sim.w.colliders,
+                filter,
+            );
+            kcc.move_shape(dt, &qp, &*shape, &Pose::from_translation(tv(start)), tv(motion), |c| collisions.push(c))
+                .translation
+        };
+        let pos = start + fv(moved);
+
+        // Grounded: a ray from the bottom sphere's centre reaches walkable ground.
+        let grounded = {
+            let solid = move |h: ColliderHandle, c: &Collider| pred(h, c) && !c.is_sensor();
+            let qp = sim.w.broad_phase.as_query_pipeline(
+                sim.w.narrow_phase.query_dispatcher(),
+                &sim.w.bodies,
+                &sim.w.colliders,
+                QueryFilter::new().exclude_rigid_body(own).predicate(&solid),
+            );
+            let cos_slope = (ci.slope_limit * DEG2RAD).cos();
+            let length = ci.radius / cos_slope.max(0.2) + 0.06;
+            let origin = pos - Vec3::new(0.0, ci.half_cyl, 0.0);
+            qp.cast_ray_and_get_normal(&Ray::new(tv(origin), Vector::NEG_Y), length, false)
+                .is_some_and(|(_, hit)| hit.normal.y >= cos_slope - 1e-3)
+        };
+
+        // Push dynamic bodies the character runs into.
+        if !collisions.is_empty() {
+            let mut qp = sim.w.broad_phase.as_query_pipeline_mut(
+                sim.w.narrow_phase.query_dispatcher(),
+                &mut sim.w.bodies,
+                &mut sim.w.colliders,
+                QueryFilter::new().exclude_rigid_body(own).predicate(&pred),
+            );
+            kcc.solve_character_collision_impulses(dt, &mut qp, &*shape, CHARACTER_MASS, &collisions);
+        }
+
+        let ci = sim.characters.get_mut(&go).expect("character");
+        ci.pos = pos;
+        ci.grounded = grounded;
+        let delta = pos - start;
+        ci.last_velocity = delta * (1.0 / dt);
+        // The sensor body follows, for trigger overlaps.
+        sim.w.bodies[ci.body].set_next_kinematic_position(Pose::from_translation(tv(pos)));
+        let center = ci.center;
+        scene.set_position(go, pos - scene.rotation(go).rotate(center));
+
+        let mut flags = 0;
+        let req = Vec3::new(motion.x, 0.0, motion.z).length();
+        if req > 1e-5 && Vec3::new(delta.x, 0.0, delta.z).length() < req * 0.9 {
+            flags |= COLLISION_SIDES;
+        }
+        if motion.y > 1e-5 && delta.y < motion.y * 0.9 {
+            flags |= COLLISION_ABOVE;
+        }
+        if grounded {
+            flags |= COLLISION_BELOW;
+        }
+        flags
+    }
+
+    pub fn character_grounded(&self, go: ObjectId) -> bool {
+        self.sim.as_ref().and_then(|s| s.characters.get(&go)).is_some_and(|c| c.grounded)
+    }
+
+    pub fn character_velocity(&self, go: ObjectId) -> Option<Vec3> {
+        self.sim.as_ref().and_then(|s| s.characters.get(&go)).map(|c| c.last_velocity)
+    }
+
+    // ---- debug visualization (FR-PHY-04) ------------------------------------------------------------------
+
+    /// Bodies, and the touching contact points of dynamic bodies.
+    pub fn debug_state(&self) -> (Vec<DebugBody>, Vec<DebugContact>) {
+        let (mut bodies, mut contacts) = (Vec::new(), Vec::new());
+        let Some(sim) = self.sim.as_ref() else { return (bodies, contacts) };
+        for (&go, b) in &sim.bodies {
+            let Some(body) = sim.w.bodies.get(b.handle) else { continue };
+            bodies.push(DebugBody {
+                go,
+                dynamic: b.dynamic,
+                kinematic: b.kinematic,
+                sensor: b.sensor,
+                awake: !body.is_sleeping(),
+            });
+            if !b.dynamic {
+                continue; // contacts are listed by the dynamic bodies (static-static pairs do not exist)
+            }
+            for &ch in &b.colliders {
+                for pair in sim.w.narrow_phase.contact_pairs_with(ch) {
+                    let Some(c1) = sim.w.colliders.get(pair.collider1) else { continue };
+                    for m in pair.manifolds() {
+                        for p in &m.points {
+                            if p.dist > 0.02 {
+                                continue; // speculative points that do not touch yet
+                            }
+                            contacts.push(DebugContact {
+                                point: fv(c1.position().transform_point(p.local_p1)),
+                                normal: fv(m.data.normal),
+                                separation: p.dist,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        (bodies, contacts)
+    }
+}

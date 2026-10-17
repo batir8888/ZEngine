@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "platform": "Editor",
+  "assemblies": [
+    {
+      "name": "Game.Core",
+      "dll": "Game.Core.dll",
+      "definition": "Assets/Core/Game.Core.asmdef",
+      "compiled": true,
+      "editorOnly": false,
+      "allowUnsafe": false,
+      "hash": "E5322087145D964C24FD7B9E63D86F789FCFEDF47213B6CEDB2EECA3756D376B",
+      "roots": [
+        "Assets/Core",
+        "Assets/Core/Extra"
+      ],
+      "references": [],
+      "defines": [
+        "MY_DEFINE",
+        "NET10_0_OR_GREATER",
+        "OTHER",
+        "ZENGINE",
+        "ZENGINE_EDITOR",
+        "ZENGINE_INCLUDE_TESTS",
+        "ZENGINE_STANDALONE",
+        "ZENGINE_STANDALONE_WIN"
+      ],
+      "sources": [
+        "Assets/Core/Extra/Bonus.cs",
+        "Assets/Core/Health.cs"
+      ]
+    },
+    {
+      "name": "Game.EditorTools",
+      "dll": "Game.EditorTools.dll",
+      "definition": "Assets/EditorTools/Game.EditorTools.asmdef",
+      "compiled": true,
+      "editorOnly": true,
+      "allowUnsafe": false,
+      "hash": "A4A04D2BC6AC32112810FD0703AFDCDA13B2C8309F3FBF50B47E52F84CC7E3E2",
+      "roots": [
+        "Assets/EditorTools"
+      ],
+      "references": [],
+      "defines": [
+        "MY_DEFINE",
+        "NET10_0_OR_GREATER",
+        "OTHER",
+        "ZENGINE",
+        "ZENGINE_EDITOR",
+        "ZENGINE_INCLUDE_TESTS",
+        "ZENGINE_STANDALONE",
+        "ZENGINE_STANDALONE_WIN"
+      ],
+      "sources": [
+        "Assets/EditorTools/ToolBehaviour.cs"
+      ]
+    },
+    {
+      "name": "Game.Optional",
+      "dll": "Game.Optional.dll",
+      "definition": "Assets/Optional/Game.Optional.asmdef",
+      "compiled": false,
+      "excludedReason": "defineConstraints",
+      "editorOnly": false,
+      "allowUnsafe": false,
+      "hash": "",
+      "roots": [
+        "Assets/Optional"
+      ],
+      "references": [],
+      "defines": [
+        "MY_DEFINE",
+        "NET10_0_OR_GREATER",
+        "OTHER",
+        "ZENGINE",
+        "ZENGINE_EDITOR",
+        "ZENGINE_INCLUDE_TESTS",
+        "ZENGINE_STANDALONE",
+        "ZENGINE_STANDALONE_WIN"
+      ],
+      "sources": [
+        "Assets/Optional/Broken.cs"
+      ]
+    },
+    {
+      "name": "Game.Play",
+      "dll": "Game.Play.dll",
+      "definition": "Assets/Gameplay/Game.Play.asmdef",
+      "compiled": true,
+      "editorOnly": false,
+      "allowUnsafe": false,
+      "hash": "C5D0C451DCBEE1DE9D215D08F9384A7F7FF98C7BB4EF408FAAC25C28CAFF55EE",
+      "roots": [
+        "Assets/Gameplay"
+      ],
+      "references": [
+        "Game.Core"
+      ],
+      "defines": [
+        "HAS_ZENGINE",
+        "MY_DEFINE",
+        "NET10_0_OR_GREATER",
+        "OTHER",
+        "ZENGINE",
+        "ZENGINE_EDITOR",
+        "ZENGINE_INCLUDE_TESTS",
+        "ZENGINE_STANDALONE",
+        "ZENGINE_STANDALONE_WIN"
+      ],
+      "sources": [
+        "Assets/Gameplay/PlayerComp.cs"
+      ]
+    },
+    {
+      "name": "Assembly-CSharp",
+      "dll": "Assembly-CSharp.dll",
+      "compiled": true,
+      "editorOnly": false,
+      "allowUnsafe": true,
+      "hash": "ED1FD3E869A7026F503D1FCCE482D266CDD0B64A023425A10FBFDEB034BB48BD",
+      "roots": [
+        "Assets"
+      ],
+      "references": [
+        "Game.Core",
+        "Game.Play"
+      ],
+      "defines": [
+        "MY_DEFINE",
+        "NET10_0_OR_GREATER",
+        "OTHER",
+        "ZENGINE",
+        "ZENGINE_EDITOR",
+        "ZENGINE_INCLUDE_TESTS",
+        "ZENGINE_STANDALONE",
+        "ZENGINE_STANDALONE_WIN"
+      ],
+      "sources": [
+        "Assets/Scripts/Bobbing.cs",
+        "Assets/Scripts/Counter.cs",
+        "Assets/Scripts/FlyCamera.cs",
+        "Assets/Scripts/InputProbe.cs",
+        "Assets/Scripts/Launcher.cs",
+        "Assets/Scripts/Lifecycle.cs",
+        "Assets/Scripts/Spinner.cs",
+        "Assets/Scripts/UsesCore.cs"
+      ]
+    },
+    {
+      "name": "Assembly-CSharp-Editor",
+      "dll": "Assembly-CSharp-Editor.dll",
+      "compiled": true,
+      "editorOnly": true,
+      "allowUnsafe": true,
+      "hash": "8E76698449384494CB7D0783C57172DD1DEE4328F1968CFB888107CB15150C3D",
+      "roots": [
+        "Assets/Scripts/Editor"
+      ],
+      "references": [
+        "Assembly-CSharp",
+        "Game.Core",
+        "Game.EditorTools",
+        "Game.Play"
+      ],
+      "defines": [
+        "MY_DEFINE",
+        "NET10_0_OR_GREATER",
+        "OTHER",
+        "ZENGINE",
+        "ZENGINE_EDITOR",
+        "ZENGINE_INCLUDE_TESTS",
+        "ZENGINE_STANDALONE",
+        "ZENGINE_STANDALONE_WIN"
+      ],
+      "sources": [
+        "Assets/Scripts/Editor/MyTool.cs",
+        "Assets/Scripts/Editor/ToolsMenu.cs"
+      ]
+    }
+  ]
+}

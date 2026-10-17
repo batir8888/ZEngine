@@ -1,0 +1,732 @@
+//! Editing operations shared by every panel (C++ EditorApp.cpp): selection and its history, undo, object creation,
+//! duplication and deletion, scene files, play mode, crash backups.
+
+use zengine_core::{Json, ObjectId, log_info};
+use zengine_engine::PlayState;
+use zengine_math::{Quat, Vec3};
+use zengine_scene::components::{EmitterTransform, MeshRenderer, ParticleSystem, WindZone};
+
+use crate::app::{Dialog, EditorApp, SelectionSnapshot};
+use crate::gui;
+use crate::platform;
+
+impl EditorApp {
+    // ------------------------------------------------------------------ selection
+
+    /// Selects one object (clears the asset selection and the extra objects).
+    pub fn select(&mut self, id: ObjectId) {
+        self.selected = id;
+        self.selected_asset.clear();
+        self.extra_selection.clear();
+    }
+
+    pub fn is_selected(&self, id: ObjectId) -> bool {
+        id != 0 && (id == self.selected || self.extra_selection.contains(&id))
+    }
+
+    /// The primary selected object, if it exists.
+    pub fn selected_object(&self) -> Option<ObjectId> {
+        (self.selected != 0 && self.scene().is_alive(self.selected)).then_some(self.selected)
+    }
+
+    /// Ctrl+click: adds or removes an object.
+    pub fn toggle_select(&mut self, id: ObjectId) {
+        if id == 0 {
+            return;
+        }
+        self.selected_asset.clear();
+        if id == self.selected {
+            // Promote another selected object (or clear).
+            self.selected = self.extra_selection.pop().unwrap_or(0);
+            return;
+        }
+        if let Some(i) = self.extra_selection.iter().position(|&x| x == id) {
+            self.extra_selection.remove(i);
+            return;
+        }
+        if self.selected == 0 {
+            self.selected = id;
+            return;
+        }
+        self.extra_selection.push(id);
+    }
+
+    /// Shift+click: everything between the primary selection and `id` in hierarchy order.
+    pub fn range_select(&mut self, id: ObjectId) {
+        let order = &self.hierarchy_order_prev;
+        let (Some(a), Some(b)) = (order.iter().position(|&x| x == self.selected), order.iter().position(|&x| x == id))
+        else {
+            self.select(id);
+            return;
+        };
+        if self.selected == 0 {
+            self.select(id);
+            return;
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        let primary = self.selected;
+        self.extra_selection = order[a..=b].iter().copied().filter(|&x| x != primary).collect();
+    }
+
+    /// Primary first; descendants of other selected objects are skipped (they move / delete with them).
+    pub fn selected_objects(&self) -> Vec<ObjectId> {
+        let scene = self.scene();
+        let mut all = Vec::new();
+        if self.selected != 0 && scene.is_alive(self.selected) {
+            all.push(self.selected);
+        }
+        all.extend(self.extra_selection.iter().copied().filter(|&id| scene.is_alive(id)));
+        all.iter().copied().filter(|&g| !all.iter().any(|&o| o != g && scene.is_descendant_of(g, o))).collect()
+    }
+
+    /// Selection is written in many places, so changes are found by comparing it with the last frame's.
+    pub fn track_selection_history(&mut self) {
+        let now = SelectionSnapshot {
+            object: self.selected,
+            extra: self.extra_selection.clone(),
+            asset: self.selected_asset.clone(),
+        };
+        if now == self.selection_now {
+            return;
+        }
+        if !self.selection_navigating && !self.selection_now.is_empty() {
+            self.selection_back.push(self.selection_now.clone());
+            if self.selection_back.len() > 50 {
+                self.selection_back.remove(0);
+            }
+            self.selection_forward.clear();
+        }
+        self.selection_navigating = false;
+        self.selection_now = now;
+    }
+
+    /// Goes back (or forward) to the nearest recorded selection that still exists (deleted objects are skipped).
+    pub fn selection_step(&mut self, back: bool) {
+        loop {
+            let s = if back { self.selection_back.pop() } else { self.selection_forward.pop() };
+            let Some(mut s) = s else { return };
+            {
+                let scene = self.scene();
+                if s.object != 0 && !scene.is_alive(s.object) {
+                    s.object = 0;
+                }
+                s.extra.retain(|&id| scene.is_alive(id));
+            }
+            if !s.asset.is_empty() && self.db().find_by_path(&s.asset).is_none() {
+                s.asset.clear();
+            }
+            if s.object == 0
+                && let Some(x) = s.extra.pop()
+            {
+                s.object = x;
+            }
+            if s.is_empty() || s == self.selection_now {
+                continue;
+            }
+            if !self.selection_now.is_empty() {
+                let cur = self.selection_now.clone();
+                if back {
+                    self.selection_forward.push(cur);
+                } else {
+                    self.selection_back.push(cur);
+                }
+            }
+            self.selected = s.object;
+            self.extra_selection = s.extra.clone();
+            self.selected_asset = s.asset.clone();
+            self.selection_now = s;
+            self.selection_navigating = true;
+            return;
+        }
+    }
+
+    // ------------------------------------------------------------------ undo
+
+    /// The scene as an undo snapshot (prefab instances record their overrides first).
+    pub fn scene_snapshot(&self) -> Json {
+        let mut db = self.engine.db().borrow_mut();
+        let mut scene = self.engine.scene().borrow_mut();
+        zengine_assets::prefab::save_scene(&mut db, &mut scene)
+    }
+
+    /// Replaces the scene with a snapshot.
+    pub fn restore_scene(&self, doc: &Json) -> bool {
+        let mut db = self.engine.db().borrow_mut();
+        let mut scene = self.engine.scene().borrow_mut();
+        zengine_assets::prefab::load_scene(&mut db, &mut scene, doc)
+    }
+
+    /// Forgets the undo history; the current scene is the base state.
+    pub fn reset_undo(&mut self) {
+        let s = self.scene_snapshot();
+        self.undo.reset(s);
+    }
+
+    /// Something changed the scene this frame: an undo step `label` is recorded once the edit is finished.
+    pub fn mark_changed(&mut self, label: &str) {
+        if self.editing() {
+            self.engine.mark_scene_dirty();
+        }
+        self.changed_this_frame = true;
+        self.change_label = label.to_string();
+        self.hierarchy_dirty = true;
+    }
+
+    /// Records the undo step of this frame's changes once no mouse button or item is held.
+    pub fn commit_undo_if_needed(&mut self) {
+        if self.changed_this_frame {
+            self.pending_commit = true;
+            self.changed_this_frame = false;
+        }
+        if self.pending_commit && self.editing() && !gui::is_mouse_down(0) && !gui::is_any_item_active() {
+            let s = self.scene_snapshot();
+            let label = self.change_label.clone();
+            self.undo.commit(s, &label);
+            self.pending_commit = false;
+            if self.stage.active && self.stage.auto_save && self.engine.scene_dirty() {
+                self.save_prefab_stage();
+            }
+        } else if !self.editing() {
+            self.pending_commit = false;
+        }
+    }
+
+    pub fn do_undo(&mut self) {
+        if !self.editing() {
+            return;
+        }
+        if let Some(s) = self.undo.undo().cloned() {
+            self.restore_scene(&s);
+            if !self.scene().is_alive(self.selected) {
+                self.selected = 0;
+            }
+            self.engine.mark_scene_dirty();
+        }
+    }
+
+    pub fn do_redo(&mut self) {
+        if !self.editing() {
+            return;
+        }
+        if let Some(s) = self.undo.redo().cloned() {
+            self.restore_scene(&s);
+            if !self.scene().is_alive(self.selected) {
+                self.selected = 0;
+            }
+            self.engine.mark_scene_dirty();
+        }
+    }
+
+    // ------------------------------------------------------------------ objects
+
+    /// A new object (with a builtin mesh: a primitive with its collider), selected.
+    pub fn create_object(&mut self, name: &str, mesh_name: Option<&str>) -> ObjectId {
+        let go = {
+            let mut scene = self.scene_mut();
+            let go = scene.create(name, None);
+            if let Some(mesh) = mesh_name {
+                if let Some(c) = scene.add_component(go, "MeshRenderer")
+                    && let Some(mr) = scene.get_as_mut::<MeshRenderer>(c)
+                {
+                    mr.mesh = format!("builtin:{mesh}");
+                }
+                zengine_scene::components::add_primitive_collider(&mut scene, go, mesh);
+                let y = match mesh {
+                    "Plane" => 0.0,
+                    "Capsule" | "Cylinder" => 1.0,
+                    _ => 0.5,
+                };
+                scene.transform_mut(go).local_position = Vec3::new(0.0, y, 0.0);
+            }
+            go
+        };
+        self.select(go);
+        self.mark_changed("Create Object");
+        go
+    }
+
+    /// Adds a component by type name to an object (None when the type is unknown).
+    pub fn add_component(&mut self, go: ObjectId, type_name: &str) -> Option<ObjectId> {
+        self.scene_mut().add_component(go, type_name)
+    }
+
+    /// Edit mode: particle systems of the selected object (and its children) run so they can be tuned.
+    pub fn update_particle_preview(&mut self) {
+        if !self.editing() {
+            self.particle_preview_id = 0;
+            return;
+        }
+        let sel = self.selected_object();
+        let id = sel.unwrap_or(0);
+        let changed = id != self.particle_preview_id;
+        let gravity = self.engine.physics().borrow().gravity;
+        let mut scene = self.scene_mut();
+        let mut systems = Vec::new();
+        if let Some(root) = sel {
+            let mut stack = vec![root];
+            while let Some(g) = stack.pop() {
+                if let Some(c) = scene.find_component::<ParticleSystem>(g) {
+                    systems.push((c, g));
+                }
+                stack.extend(scene.transform(g).children().iter().copied());
+            }
+        }
+        if changed {
+            // Selection changed: silence systems that were previewed, start the new ones.
+            let all: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
+            for c in all {
+                if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c) {
+                    ps.stop(true);
+                }
+            }
+            for &(c, g) in &systems {
+                let emitter = EmitterTransform::of(&scene, g);
+                if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c)
+                    && ps.play_on_awake
+                {
+                    ps.play(Some(&emitter));
+                }
+            }
+        }
+        let wind = WindZone::collect(&scene);
+        let dt = self.delta_time;
+        for (c, g) in systems {
+            let emitter = EmitterTransform::of(&scene, g);
+            if let Some(ps) = scene.get_as_mut::<ParticleSystem>(c) {
+                ps.simulate(dt, gravity, Some(&wind), Some(&emitter));
+            }
+        }
+        drop(scene);
+        self.particle_preview_id = id;
+    }
+
+    /// Duplicates the selection (each copy right below its original); the copies become the selection.
+    pub fn duplicate_selection(&mut self) {
+        let objs = self.selected_objects();
+        let created: Vec<ObjectId> = objs.into_iter().filter_map(|g| self.duplicate_object(g)).collect();
+        if let Some((&first, rest)) = created.split_first() {
+            self.selected = first;
+            self.extra_selection = rest.to_vec();
+        }
+    }
+
+    /// A copy of an object and its children, right below the original.
+    pub fn duplicate_object(&mut self, go: ObjectId) -> Option<ObjectId> {
+        let clone = {
+            let mut scene = self.scene_mut();
+            let doc = zengine_scene::SceneSerializer::save_subtree(&mut scene, go, true);
+            let parent = scene.transform(go).parent();
+            let roots = zengine_scene::SceneSerializer::instantiate(&mut scene, &doc, parent);
+            let clone = *roots.first()?;
+            let prefab_root = scene.get(go).is_some_and(|g| g.prefab_root);
+            if !prefab_root {
+                // A copy of a part of a prefab instance is just a set of new objects.
+                let mut stack = vec![clone];
+                while let Some(o) = stack.pop() {
+                    if let Some(g) = scene.get_mut(o) {
+                        g.prefab_asset.clear();
+                        g.prefab_source = 0;
+                        g.prefab_root = false;
+                        g.prefab_overrides.clear();
+                        g.prefab_removed.clear();
+                    }
+                    stack.extend(scene.transform(o).children().iter().copied());
+                }
+            }
+            if parent.is_none() {
+                let (p, r, s) = {
+                    let t = scene.transform(go);
+                    (t.local_position, t.local_rotation, t.local_scale)
+                };
+                let mut t = scene.transform_mut(clone);
+                t.local_position = p;
+                t.local_rotation = r;
+                t.local_scale = s;
+            }
+            // Place right below the original.
+            let index = scene.sibling_index(go).map(|i| i + 1);
+            scene.set_parent(clone, parent, false, index);
+            clone
+        };
+        self.select(clone);
+        self.mark_changed("Duplicate");
+        Some(clone)
+    }
+
+    /// Places a prefab or model asset (or a custom-imported asset's main mesh) in the scene, selected.
+    pub fn instantiate_prefab_asset(&mut self, path: &str, parent: Option<ObjectId>) -> Option<ObjectId> {
+        let rec = self.db().find_by_path(path).cloned()?;
+        let guid = rec.guid.to_string();
+        if rec.asset_type == zengine_assets::AssetType::Custom {
+            // Custom-imported asset: an object with its main mesh and first material.
+            let manifest = self.db().import_manifest(&guid);
+            let (mut mesh, mut material) = (String::new(), String::new());
+            if let Some(m) = manifest.as_ref() {
+                let main = m.get("main").and_then(|v| v.as_str()).unwrap_or("");
+                for o in m.get("objects").and_then(|o| o.as_array()).into_iter().flatten() {
+                    let kind = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "mesh" && (mesh.is_empty() || id == main) {
+                        mesh = format!("{guid}#{id}");
+                    }
+                    if kind == "material" && material.is_empty() {
+                        material = format!("{guid}#{id}");
+                    }
+                }
+            }
+            if mesh.is_empty() {
+                self.set_status(&format!("{path} has no mesh to place in the scene"), 0);
+                return None;
+            }
+            let name =
+                std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let go = {
+                let mut scene = self.scene_mut();
+                let go = scene.create(&name, parent);
+                if let Some(c) = scene.add_component(go, "MeshRenderer")
+                    && let Some(mr) = scene.get_as_mut::<MeshRenderer>(c)
+                {
+                    mr.mesh = mesh;
+                    mr.material = if material.is_empty() { "builtin:Default".into() } else { material };
+                }
+                go
+            };
+            self.select(go);
+            self.mark_changed("Instantiate");
+            return Some(go);
+        }
+        let root = {
+            let mut db = self.engine.db().borrow_mut();
+            let mut scene = self.engine.scene().borrow_mut();
+            match rec.asset_type {
+                zengine_assets::AssetType::Model => zengine_anim::instantiate_model(&mut db, &mut scene, &guid, parent),
+                zengine_assets::AssetType::Prefab => {
+                    zengine_assets::prefab::instantiate(&mut db, &mut scene, &guid, parent)
+                }
+                _ => return None,
+            }
+        };
+        let Some(root) = root else {
+            self.set_status(&format!("Could not instantiate {path}"), 0);
+            return None;
+        };
+        self.select(root);
+        self.mark_changed("Instantiate Prefab");
+        Some(root)
+    }
+
+    pub fn delete_selected(&mut self) {
+        let objs = self.selected_objects();
+        if objs.is_empty() {
+            return;
+        }
+        {
+            let mut scene = self.scene_mut();
+            for id in objs {
+                if scene.is_alive(id) {
+                    scene.destroy_immediate(id);
+                }
+            }
+        }
+        self.selected = 0;
+        self.extra_selection.clear();
+        self.mark_changed("Delete Object");
+    }
+
+    /// Frames the selection in the Scene view.
+    pub fn focus_selection(&mut self) {
+        let Some(go) = self.selected_object() else { return };
+        let (mut center, mut radius) = (self.scene().position(go), 1.0f32);
+        let b = {
+            let mut db = self.engine.db().borrow_mut();
+            let mut scene = self.engine.scene().borrow_mut();
+            zengine_assets::hierarchy_bounds(&mut db, &mut scene, go)
+        };
+        if let Some(b) = b {
+            center = b.center();
+            radius = b.extents().length().max(0.5);
+        }
+        let dist = radius / (self.cam.fov * 0.5 * zengine_math::DEG2RAD).tan() * 1.2;
+        self.cam.look_around(center, dist.max(1.5));
+    }
+
+    /// Ctrl+G: a new empty object at the centre of the selection becomes the parent of the selected objects.
+    pub fn group_selection(&mut self) {
+        let mut ids = self.extra_selection.clone();
+        if self.selected != 0 {
+            ids.insert(0, self.selected);
+        }
+        let group = {
+            let mut scene = self.scene_mut();
+            let objs: Vec<ObjectId> = ids.into_iter().filter(|&id| scene.is_alive(id)).collect();
+            if objs.is_empty() {
+                return;
+            }
+            // Keep only the top-most selected objects (children move with their parent).
+            let roots: Vec<ObjectId> = objs
+                .iter()
+                .copied()
+                .filter(|&g| !objs.iter().any(|&o| o != g && scene.is_descendant_of(g, o)))
+                .collect();
+            let mut center = Vec3::default();
+            for &g in &roots {
+                center += scene.position(g);
+            }
+            center *= 1.0 / roots.len() as f32;
+            let mut parent = scene.transform(roots[0]).parent();
+            // Mixed parents: group at the root.
+            if roots.iter().any(|&g| scene.transform(g).parent() != parent) {
+                parent = None;
+            }
+            let group = scene.create("Group", parent);
+            scene.set_position(group, center);
+            for &g in &roots {
+                scene.set_parent(g, Some(group), true, None);
+            }
+            group
+        };
+        self.select(group);
+        self.mark_changed("Group Objects");
+    }
+
+    // ------------------------------------------------------------------ scenes
+
+    /// A new scene with a camera and a directional light.
+    pub fn new_scene_with_defaults(&mut self) {
+        self.engine.new_scene("Untitled");
+        {
+            let mut scene = self.scene_mut();
+            let cam = scene.create("Main Camera", None);
+            if let Some(g) = scene.get_mut(cam) {
+                g.tag = "MainCamera".into();
+            }
+            scene.transform_mut(cam).local_position = Vec3::new(0.0, 1.5, -6.0);
+            scene.add_component(cam, "Camera");
+            let sun = scene.create("Directional Light", None);
+            scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+            scene.add_component(sun, "Light");
+        }
+        self.selected = 0;
+        self.reset_undo();
+        self.engine.clear_scene_dirty();
+    }
+
+    pub fn save_current_scene(&mut self, save_as: bool) {
+        // Never save the previewed state.
+        self.stop_timeline_preview();
+        if self.stage.active && !save_as {
+            self.save_prefab_stage();
+            return;
+        }
+        if !self.editing() {
+            self.set_status("Stop Play Mode before saving", 0);
+            return;
+        }
+        // Never persist a posed animation preview.
+        self.stop_animation_preview();
+        let (cur_path, name) = {
+            let s = self.scene();
+            (s.path.clone(), s.name.clone())
+        };
+        let mut path = cur_path.clone();
+        if path.is_empty() || save_as {
+            let base = if name.is_empty() { "Untitled".to_string() } else { name };
+            let db = self.db();
+            path = db.unique_path("Assets/Scenes", &base, ".scene");
+            if save_as && !cur_path.is_empty() {
+                path = db.unique_path("Assets/Scenes", &format!("{base} Copy"), ".scene");
+            }
+        }
+        if self.engine.save_scene(&path) {
+            self.set_status(&format!("Saved {path}"), 0);
+            self.clear_scene_backup();
+        }
+    }
+
+    /// Opens a scene, asking about unsaved changes first.
+    pub fn request_open_scene(&mut self, path: &str) {
+        if !self.editing() {
+            self.set_status("Stop Play Mode before opening another scene", 0);
+            return;
+        }
+        if self.stage.active && !self.close_prefab_stage(false) {
+            return;
+        }
+        self.stop_timeline_preview();
+        if self.engine.scene_dirty() {
+            self.pending_open_scene = path.to_string();
+            self.dialog = Dialog::UnsavedChanges;
+            return;
+        }
+        if self.engine.open_scene(path) {
+            self.selected = 0;
+            self.reset_undo();
+        }
+    }
+
+    /// After the "unsaved changes" dialog: exit, new scene or the scene that was asked for.
+    pub fn proceed_after_unsaved(&mut self) {
+        if self.pending_exit {
+            self.exit_requested = true;
+            if let Some(w) = self.window.as_mut() {
+                w.request_close();
+            }
+        } else if self.pending_open_scene == "<new>" {
+            self.new_scene_with_defaults();
+        } else if !self.pending_open_scene.is_empty() {
+            let p = self.pending_open_scene.clone();
+            if self.engine.open_scene(&p) {
+                self.selected = 0;
+                self.reset_undo();
+            }
+        }
+        self.pending_open_scene.clear();
+        self.pending_exit = false;
+        self.dialog = Dialog::None;
+    }
+
+    /// File > New Scene (asks about unsaved changes).
+    pub fn new_scene_command(&mut self) {
+        if !self.editing() {
+            return;
+        }
+        if self.engine.scene_dirty() {
+            self.pending_open_scene = "<new>".into();
+            self.dialog = Dialog::UnsavedChanges;
+        } else {
+            self.new_scene_with_defaults();
+        }
+    }
+
+    // ------------------------------------------------------------------ play mode
+
+    pub fn enter_play(&mut self) {
+        if !self.editing() {
+            return;
+        }
+        if self.stage.active {
+            self.set_status("Leave Prefab Mode to enter Play Mode", 0);
+            return;
+        }
+        self.stop_timeline_preview();
+        self.stop_animation_preview();
+        if self.prefs.console_clear_on_play {
+            zengine_core::log::clear();
+        }
+        if self.engine.enter_play() {
+            self.focus_window("Game");
+            self.set_status("Play Mode", 0);
+        } else {
+            self.set_status("Cannot enter Play Mode — check the Console", 0);
+        }
+    }
+
+    pub fn exit_play(&mut self) {
+        if self.editing() {
+            return;
+        }
+        self.engine.exit_play();
+        if !self.scene().is_alive(self.selected) {
+            self.selected = 0;
+        }
+        self.reset_undo();
+        self.pending_commit = false;
+    }
+
+    /// Edit/Play: enters or leaves Play mode.
+    pub fn toggle_play(&mut self) {
+        if self.editing() {
+            self.enter_play();
+        } else {
+            self.exit_play();
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        let st = self.engine.state();
+        if st != PlayState::Edit {
+            self.engine.set_paused(st != PlayState::Paused);
+        }
+    }
+
+    pub fn step_frame(&mut self) {
+        let st = self.engine.state();
+        if st == PlayState::Edit {
+            return;
+        }
+        if st != PlayState::Paused {
+            self.engine.set_paused(true);
+        }
+        self.engine.request_step();
+    }
+
+    // ------------------------------------------------------------------ crash safety
+
+    /// Unsaved scene changes are backed up here and offered back after a crash.
+    pub fn recovery_file(&self) -> std::path::PathBuf {
+        self.project_root.join("Temp").join("Recovery").join("scene.json")
+    }
+
+    pub fn backup_scene(&mut self) {
+        let (path, name) = {
+            let s = self.scene();
+            (s.path.clone(), s.name.clone())
+        };
+        let time =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let doc = serde_json::json!({"path": path, "name": name, "time": time, "scene": self.scene_snapshot()});
+        let _ =
+            zengine_core::files::write_text_file(self.recovery_file(), &serde_json::to_string(&doc).unwrap_or_default());
+    }
+
+    pub fn clear_scene_backup(&self) {
+        let _ = std::fs::remove_file(self.recovery_file());
+    }
+
+    /// A backup left by a crash: offered back (and deleted either way).
+    pub fn offer_scene_recovery(&mut self) {
+        let Ok(text) = zengine_core::files::read_text_file(self.recovery_file()) else { return };
+        self.clear_scene_backup();
+        let Ok(doc) = serde_json::from_str::<Json>(&text) else { return };
+        if !doc.is_object() || doc.get("scene").is_none() || self.window.is_none() {
+            return;
+        }
+        let mut name = doc.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            name = doc.get("name").and_then(|v| v.as_str()).unwrap_or("Untitled").to_string();
+        }
+        let secs = doc.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+        let when = platform::local_time_text(secs, "%Y-%m-%d %H:%M");
+        let msg = format!(
+            "ZEngine Editor did not close properly last time.\n\nRecover the unsaved changes to scene '{name}' (backed up {when})?"
+        );
+        if platform::message_box("Recover scene", &msg, platform::Buttons::YesNo) != platform::Answer::Yes {
+            return;
+        }
+        if self.restore_scene(&doc["scene"]) {
+            self.scene_mut().path = doc.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            self.engine.mark_scene_dirty();
+            self.reset_undo();
+            self.set_status(&format!("Recovered unsaved changes to {name}"), 0);
+        }
+    }
+
+    pub fn show_pending_crash_reports(&mut self) {
+        let dir = platform::user_data_dir().join("Crashes");
+        let reports = zengine_platform::crash::pending_crash_reports(&dir);
+        let Some(r) = reports.last() else { return };
+        if self.ephemeral {
+            return;
+        }
+        let msg = format!(
+            "ZEngine Editor closed unexpectedly.\n\n{}\nThe report was saved to:\n{}\n\nNothing was sent anywhere. Open the folder?",
+            r.summary,
+            r.folder.display()
+        );
+        if platform::message_box("Crash report", &msg, platform::Buttons::YesNo) == platform::Answer::Yes {
+            platform::open_with_shell(&r.folder);
+        }
+        zengine_platform::crash::acknowledge_crash_reports(&dir);
+        log_info!("Acknowledged {} crash report(s)", reports.len());
+    }
+}

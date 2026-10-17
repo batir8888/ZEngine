@@ -1,21 +1,21 @@
 # Генератор вики «C# Scripting API»
 
-Собирает страницы вики (`zengine.wiki.git`) из публичного API `PrismEngine.dll`.
+Собирает страницы вики (`zengine.wiki.git`) из публичного API `ZEngine.dll`.
 
 * `apidump/` — консольная утилита: выгружает публичное API сборки через рефлексию в `api.json`.
 * `desc/*.md` — описания типов и членов, примеры (источник правды для текстов справочника).
 * `guides/*.md` — руководства и главная страница (`[[Тип]]`, `[[Страница|Текст]]` — ссылки на страницы вики).
 * `gen_wiki.py` — собирает все страницы в указанную папку.
-* `check_examples.py`, `check_md.py` — компилируют примеры кода из `desc/` и `guides/` против `PrismEngine.dll`.
+* `check_examples.py`, `check_md.py` — компилируют примеры кода из `desc/` и `guides/` против `ZEngine.dll`.
 * `chk_links.py` — проверяет внутренние ссылки готовой вики.
 
 ## Пересборка
 
 ```bash
 # 1. свежая сборка движка и выгрузка API
-dotnet build managed/PrismEngine -c Release -o tools/apidocs/prismdll
+dotnet build managed/ZEngine -c Release -o tools/apidocs/zenginedll
 dotnet build tools/apidocs/apidump -c Release -o tools/apidocs/apidump/out
-dotnet tools/apidocs/apidump/out/apidump.dll tools/apidocs/prismdll/PrismEngine.dll tools/apidocs/api.json
+dotnet tools/apidocs/apidump/out/apidump.dll tools/apidocs/zenginedll/ZEngine.dll tools/apidocs/api.json
 
 # 2. проверка примеров (по одной группе: core math physics render modules uielements editor)
 python -I tools/apidocs/check_examples.py tools/apidocs/desc/core.md
