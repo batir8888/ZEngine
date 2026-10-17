@@ -246,6 +246,39 @@ fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
 }
 
 /// Renderable object of the view being drawn: gathered once and shared by the shadow passes and the main pass.
+/// One object's renderer chosen by the gather plan.
+#[derive(Clone, Copy)]
+enum Pick {
+    /// Row in the MeshRenderer array, and the owner's transform slot.
+    Mesh {
+        row: usize,
+        slot: u32,
+    },
+    Skinned {
+        go: ObjectId,
+        id: ObjectId,
+    },
+    Terrain {
+        go: ObjectId,
+        id: ObjectId,
+        slot: u32,
+    },
+}
+
+/// A MeshRenderer's mesh, material and GPU mesh as last resolved, kept per row of the MeshRenderer array.
+#[derive(Default)]
+struct ResolvedRenderer {
+    /// The component the row held (rows shift when components come and go).
+    id: ObjectId,
+    /// [`AssetDatabase::resolve_epoch`] at resolve time.
+    epoch: u64,
+    mesh_ref: String,
+    mat_ref: String,
+    mesh: Option<Arc<Mesh>>,
+    mat: Option<Arc<Material>>,
+    gpu: Option<Arc<GpuMesh>>,
+}
+
 struct DrawRec {
     go: ObjectId,
     /// The object's name while the frame is captured (frame debugger events), else empty.
@@ -373,6 +406,10 @@ pub struct Renderer {
     frame_bounds: AabbSoa,
     /// Scratch: per-draw result of the last frustum cull.
     cull_visible: Vec<bool>,
+    /// Per MeshRenderer row: resolved assets reused across frames.
+    resolved: Vec<ResolvedRenderer>,
+    /// Scratch: the gather plan.
+    gather_picks: Vec<Pick>,
     backbuffer: RenderTarget,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     post: PostTargets,
@@ -483,6 +520,8 @@ impl Renderer {
             frame_draws: Vec::new(),
             frame_bounds: AabbSoa::default(),
             cull_visible: Vec::new(),
+            resolved: Vec::new(),
+            gather_picks: Vec::new(),
             backbuffer: RenderTarget::new(device, 1, 1),
             surface: None,
             post: PostTargets::default(),
@@ -893,130 +932,231 @@ impl Renderer {
 
     fn is_hidden(&self, scene: &Scene, go: ObjectId, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
         let layer = scene.get(go).map_or(0, |g| g.layer);
-        hidden.is_some_and(|h| h.contains(&go)) || ((mask >> (layer & 31)) & 1) == 0 || self.lod.hidden.contains(&go)
+        self.hidden_by(go, layer, hidden, mask)
+    }
+
+    /// [`Renderer::is_hidden`] for an object whose layer is already known.
+    fn hidden_by(&self, go: ObjectId, layer: i32, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
+        hidden.is_some_and(|h| h.contains(&go))
+            || ((mask >> (layer & 31)) & 1) == 0
+            || (!self.lod.hidden.is_empty() && self.lod.hidden.contains(&go))
     }
 
     /// Gathers this view's renderers once; the shadow passes and the main pass then work from the list.
+    ///
+    /// One object draws through its first MeshRenderer when enabled, else its first SkinnedMeshRenderer, else its
+    /// first Terrain. The three component arrays are merged in object order (no lookup per object to find its
+    /// renderer); each candidate object is looked up once, and its matrices are read by transform slot.
     fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
         self.frame_draws.clear();
         self.frame_bounds.clear();
         // One pass over the transform arrays; the per-object reads below then find clean matrices.
         scene.update_world_matrices();
-        // Only objects owning a renderer, straight from the per-type arrays, in object order.
-        let mut owners: Vec<ObjectId> = scene.entries::<MeshRenderer>().iter().map(|e| e.owner).collect();
-        owners.extend(scene.entries::<SkinnedMeshRenderer>().iter().map(|e| e.owner));
-        owners.extend(scene.entries::<Terrain>().iter().map(|e| e.owner));
-        owners.sort_by_cached_key(|&go| scene.get(go).map_or(0, |g| g.creation_index()));
-        owners.dedup();
-        for go in owners {
-            if !scene.active_in_hierarchy(go) || self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
-                continue;
-            }
-            let mut block = None;
-            let mut keywords = Vec::new();
-            let (mesh, mat, tint, cast, receive) = if let Some(mid) = scene.find_component::<MeshRenderer>(go)
-                && scene.component(mid).is_some_and(|e| e.enabled)
-            {
-                let mr = scene.get_as::<MeshRenderer>(mid).expect("found");
-                if mr.property_block.as_object().is_some_and(|o| !o.is_empty()) {
-                    block = Some(mr.property_block.clone());
+
+        // ---- plan: which renderer of which object, in object order
+        let mut picks = std::mem::take(&mut self.gather_picks);
+        picks.clear();
+        {
+            let s: &Scene = scene;
+            let (mr, ms) = (s.entries::<MeshRenderer>(), s.entry_seqs::<MeshRenderer>());
+            let (sk, ss) = (s.entries::<SkinnedMeshRenderer>(), s.entry_seqs::<SkinnedMeshRenderer>());
+            let (tr, ts) = (s.entries::<Terrain>(), s.entry_seqs::<Terrain>());
+            let head = |seqs: &[u64], n: usize| seqs.get(n).copied().unwrap_or(u64::MAX);
+            // The object's first component in an array (what find_component returns); skips its others.
+            fn take(seqs: &[u64], n: &mut usize, seq: u64) -> Option<usize> {
+                if seqs.get(*n) != Some(&seq) {
+                    return None;
                 }
-                keywords = mr.keywords.clone();
-                (db.load_mesh(&mr.mesh), db.load_material(&mr.material), mr.tint, mr.cast_shadows, mr.receive_shadows)
-            } else if let Some(sid) = scene.find_component::<SkinnedMeshRenderer>(go)
-                && scene.component(sid).is_some_and(|e| e.enabled)
-            {
-                let sm = scene.get_as::<SkinnedMeshRenderer>(sid).expect("found");
-                let (mesh_ref, mat_ref, tint, cast, recv) =
-                    (sm.mesh.clone(), sm.material.clone(), sm.tint, sm.cast_shadows, sm.receive_shadows);
-                let bones = sm.bone_objects(scene);
-                let Some(mesh) = db.load_mesh(&mesh_ref) else { continue };
-                if mesh.bind_poses.is_empty() || bones.is_empty() {
+                let first = *n;
+                while seqs.get(*n) == Some(&seq) {
+                    *n += 1;
+                }
+                Some(first)
+            }
+            let (mut i, mut j, mut k) = (0, 0, 0);
+            loop {
+                let seq = head(ms, i).min(head(ss, j)).min(head(ts, k));
+                if seq == u64::MAX {
+                    break;
+                }
+                let (m, sm, t) = (take(ms, &mut i, seq), take(ss, &mut j, seq), take(ts, &mut k, seq));
+                let owner = match (m, sm, t) {
+                    (Some(r), _, _) => mr[r].owner,
+                    (_, Some(r), _) => sk[r].owner,
+                    (_, _, Some(r)) => tr[r].owner,
+                    _ => unreachable!("the smallest head belongs to one of the arrays"),
+                };
+                let Some(g) = s.get(owner) else { continue };
+                if !s.active_in_hierarchy_of(g) || self.hidden_by(owner, g.layer, vp.hidden, vp.culling_mask) {
                     continue;
                 }
-                let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
-                if gpu.skin_vb.is_none() {
-                    continue; // mesh without skin data cannot be deformed
+                let slot = g.transform_slot();
+                if let Some(row) = m.filter(|&r| mr[r].enabled) {
+                    picks.push(Pick::Mesh { row, slot });
+                } else if let Some(r) = sm.filter(|&r| sk[r].enabled) {
+                    picks.push(Pick::Skinned { go: owner, id: sk[r].id });
+                } else if let Some(r) = t.filter(|&r| tr[r].enabled) {
+                    picks.push(Pick::Terrain { go: owner, id: tr[r].id, slot });
                 }
-                // Bone palette and bounds from the bone positions.
-                let joints = mesh.bind_poses.len().min(256);
-                let mut skin = vec![cb::mat(&Mat4::IDENTITY); joints];
-                let mut bounds = Aabb::default();
-                for (i, bone) in bones.iter().take(joints).enumerate() {
-                    if let Some(b) = bone {
-                        let w = scene.local_to_world(*b);
-                        skin[i] = cb::mat(&(mesh.bind_poses[i] * w));
-                        bounds.encapsulate_point(w.translation());
+            }
+        }
+
+        // ---- draws
+        let epoch = db.resolve_epoch();
+        let mut p = 0;
+        while p < picks.len() {
+            if let Pick::Terrain { go, id, slot } = picks[p] {
+                p += 1;
+                let terrain = scene.get_as_mut::<Terrain>(id).expect("picked");
+                let mat_ref = terrain.material.clone();
+                let mesh = db.terrain_mesh(id, terrain);
+                let mat = db.load_material(&mat_ref);
+                if let Some(gpu) = self.gpu_mesh(&mesh) {
+                    let s: &Scene = scene;
+                    self.push_draw(s, go, slot, mesh, gpu, mat, (Color::WHITE, true, true), None, Vec::new());
+                }
+                continue;
+            }
+            // A run of mesh and skinned picks only reads the scene: the MeshRenderer array is borrowed once for it.
+            let s: &Scene = scene;
+            let mr = s.entries::<MeshRenderer>();
+            if self.resolved.len() < mr.len() {
+                self.resolved.resize_with(mr.len(), ResolvedRenderer::default);
+            }
+            while p < picks.len() {
+                match picks[p] {
+                    Pick::Terrain { .. } => break,
+                    Pick::Skinned { go, id } => self.push_skinned(db, s, go, id),
+                    Pick::Mesh { row, slot } => {
+                        let e = &mr[row];
+                        let d = &e.data;
+                        // Mesh, material and GPU mesh are kept per row and looked up again only when the row holds
+                        // another component, the references changed, or the asset database invalidated them.
+                        let r = &self.resolved[row];
+                        if r.id != e.id || r.epoch != epoch || r.mesh_ref != d.mesh || r.mat_ref != d.material {
+                            let mesh = db.load_mesh(&d.mesh);
+                            let mat = db.load_material(&d.material);
+                            let gpu = mesh.as_ref().and_then(|m| self.gpu_mesh(m));
+                            let r = &mut self.resolved[row];
+                            r.id = e.id;
+                            r.epoch = epoch;
+                            r.mesh_ref.clone_from(&d.mesh);
+                            r.mat_ref.clone_from(&d.material);
+                            (r.mesh, r.mat, r.gpu) = (mesh, mat, gpu);
+                        }
+                        let r = &self.resolved[row];
+                        if let (Some(mesh), Some(gpu)) = (r.mesh.clone(), r.gpu.clone()) {
+                            let mat = r.mat.clone();
+                            let block = d
+                                .property_block
+                                .as_object()
+                                .is_some_and(|o| !o.is_empty())
+                                .then(|| d.property_block.clone());
+                            let style = (d.tint, d.cast_shadows, d.receive_shadows);
+                            self.push_draw(s, e.owner, slot, mesh, gpu, mat, style, block, d.keywords.clone());
+                        }
                     }
                 }
-                if bounds.is_valid() && mesh.bounds.is_valid() {
-                    let pad = (mesh.bounds.extents().length() * 0.35).max(0.05);
-                    let p = Vec3::new(pad, pad, pad);
-                    let (lo, hi) = (bounds.min - p, bounds.max + p);
-                    bounds.encapsulate_point(lo);
-                    bounds.encapsulate_point(hi);
-                }
-                let mat = db.load_material(&mat_ref);
-                let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
-                self.frame_bounds.push(&bounds);
-                self.frame_draws.push(DrawRec {
-                    go,
-                    name: if self.capture.capturing {
-                        scene.get(go).map_or_else(String::new, |g| g.name.clone())
-                    } else {
-                        String::new()
-                    },
-                    mesh,
-                    gpu,
-                    mat,
-                    bounds,
-                    tint,
-                    cast_shadows: cast,
-                    receive_shadows: recv,
-                    world: Mat4::IDENTITY,
-                    normal: Mat4::IDENTITY,
-                    block: None,
-                    keywords: Vec::new(),
-                    skin: Some(Arc::new(skin)),
-                });
-                continue;
-            } else if let Some(tid) = scene.find_component::<Terrain>(go)
-                && scene.component(tid).is_some_and(|e| e.enabled)
-            {
-                let terrain = scene.get_as_mut::<Terrain>(tid).expect("found");
-                let mat_ref = terrain.material.clone();
-                let mesh = db.terrain_mesh(tid, terrain);
-                (Some(mesh), db.load_material(&mat_ref), Color::WHITE, true, true)
-            } else {
-                continue;
-            };
-            let Some(mesh) = mesh else { continue };
-            let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
-            let world = scene.local_to_world(go);
-            let bounds = if mesh.bounds.is_valid() { mesh.bounds.transformed(&world) } else { Aabb::default() };
-            let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2); // alpha-blended objects cast no shadows
-            self.frame_bounds.push(&bounds);
-            self.frame_draws.push(DrawRec {
-                go,
-                name: if self.capture.capturing {
-                    scene.get(go).map_or_else(String::new, |g| g.name.clone())
-                } else {
-                    String::new()
-                },
-                mesh,
-                gpu,
-                mat,
-                bounds,
-                tint,
-                cast_shadows: cast,
-                receive_shadows: receive,
-                world,
-                normal: scene.normal_matrix(go),
-                block,
-                keywords,
-                skin: None,
-            });
+                p += 1;
+            }
         }
+        self.gather_picks = picks;
+    }
+
+    /// A static (non-skinned) draw: world bounds and matrices by transform slot.
+    #[allow(clippy::too_many_arguments)]
+    fn push_draw(
+        &mut self,
+        scene: &Scene,
+        go: ObjectId,
+        slot: u32,
+        mesh: Arc<Mesh>,
+        gpu: Arc<GpuMesh>,
+        mat: Option<Arc<Material>>,
+        (tint, cast, receive): (Color, bool, bool),
+        block: Option<Json>,
+        keywords: Vec<String>,
+    ) {
+        let world = scene.world_at_slot(slot);
+        let bounds = if mesh.bounds.is_valid() { mesh.bounds.transformed(&world) } else { Aabb::default() };
+        let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2); // alpha-blended objects cast no shadows
+        self.frame_bounds.push(&bounds);
+        self.frame_draws.push(DrawRec {
+            go,
+            name: if self.capture.capturing {
+                scene.get(go).map_or_else(String::new, |g| g.name.clone())
+            } else {
+                String::new()
+            },
+            mesh,
+            gpu,
+            mat,
+            bounds,
+            tint,
+            cast_shadows: cast,
+            receive_shadows: receive,
+            world,
+            normal: scene.normal_at_slot(slot),
+            block,
+            keywords,
+            skin: None,
+        });
+    }
+
+    /// A skinned draw: bone palette and bounds from the bone positions.
+    fn push_skinned(&mut self, db: &mut AssetDatabase, scene: &Scene, go: ObjectId, id: ObjectId) {
+        let sm = scene.get_as::<SkinnedMeshRenderer>(id).expect("picked");
+        let (mesh_ref, mat_ref, tint, cast, recv) =
+            (sm.mesh.clone(), sm.material.clone(), sm.tint, sm.cast_shadows, sm.receive_shadows);
+        let bones = sm.bone_objects(scene);
+        let Some(mesh) = db.load_mesh(&mesh_ref) else { return };
+        if mesh.bind_poses.is_empty() || bones.is_empty() {
+            return;
+        }
+        let Some(gpu) = self.gpu_mesh(&mesh) else { return };
+        if gpu.skin_vb.is_none() {
+            return; // mesh without skin data cannot be deformed
+        }
+        let joints = mesh.bind_poses.len().min(256);
+        let mut skin = vec![cb::mat(&Mat4::IDENTITY); joints];
+        let mut bounds = Aabb::default();
+        for (i, bone) in bones.iter().take(joints).enumerate() {
+            if let Some(b) = bone {
+                let w = scene.local_to_world(*b);
+                skin[i] = cb::mat(&(mesh.bind_poses[i] * w));
+                bounds.encapsulate_point(w.translation());
+            }
+        }
+        if bounds.is_valid() && mesh.bounds.is_valid() {
+            let pad = (mesh.bounds.extents().length() * 0.35).max(0.05);
+            let p = Vec3::new(pad, pad, pad);
+            let (lo, hi) = (bounds.min - p, bounds.max + p);
+            bounds.encapsulate_point(lo);
+            bounds.encapsulate_point(hi);
+        }
+        let mat = db.load_material(&mat_ref);
+        let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
+        self.frame_bounds.push(&bounds);
+        self.frame_draws.push(DrawRec {
+            go,
+            name: if self.capture.capturing {
+                scene.get(go).map_or_else(String::new, |g| g.name.clone())
+            } else {
+                String::new()
+            },
+            mesh,
+            gpu,
+            mat,
+            bounds,
+            tint,
+            cast_shadows: cast,
+            receive_shadows: recv,
+            world: Mat4::IDENTITY,
+            normal: Mat4::IDENTITY,
+            block: None,
+            keywords: Vec::new(),
+            skin: Some(Arc::new(skin)),
+        });
     }
 
     /// Depth-only pass of the shadow casters into `target`; casters outside the sphere (when given) are skipped.

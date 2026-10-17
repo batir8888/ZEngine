@@ -62,6 +62,8 @@ pub struct AssetDatabase {
     by_path: HashMap<String, usize>,
     version: u64,
     cache_generation: u64,
+    /// Bumped when an in-memory (transient) material is registered or removed.
+    transient_version: u64,
     mounts: Vec<(String, PathBuf)>,
     force_rescan: bool,
     /// GUIDs read from .meta files, by meta path; re-read only when the file's write time changes.
@@ -163,6 +165,7 @@ impl AssetDatabase {
             by_path: HashMap::new(),
             version: 0,
             cache_generation: 0,
+            transient_version: 0,
             mounts: Vec::new(),
             force_rescan: false,
             meta_guids: HashMap::new(),
@@ -469,6 +472,12 @@ impl AssetDatabase {
     pub fn cache_generation(&self) -> u64 {
         self.cache_generation
     }
+    /// Changes whenever [`AssetDatabase::load_mesh`] or [`AssetDatabase::load_material`] could return something
+    /// different for the same reference (cache invalidation, reimport, database changes, transient materials):
+    /// callers that keep resolved handles across frames compare it to know when to look them up again.
+    pub fn resolve_epoch(&self) -> u64 {
+        self.cache_generation.wrapping_add(self.version).wrapping_add(self.transient_version)
+    }
 
     /// Reference string (`"<guid>"`) of a project path; empty when unknown.
     pub fn ref_from_path(&self, p: &str) -> String {
@@ -543,6 +552,7 @@ impl AssetDatabase {
             Some(m) => self.transient_materials.insert(r.to_owned(), m),
             None => self.transient_materials.remove(r),
         };
+        self.transient_version += 1;
     }
 
     // ------------------------------------------------------------------ meshes
