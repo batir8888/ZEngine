@@ -234,24 +234,13 @@ fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut
     }
 }
 
-/// The FPS limit the player starts with, in the editor's terms (0 VSync, > 0 cap, -1 unlimited): `--fps`, else the
-/// editor's preference when this is the development player (`zengine-player`, not a built game named after its product).
-fn frame_limit_setting(args: &Args) -> Option<i32> {
-    if args.fps.is_some() {
-        return args.fps;
+/// The FPS limit the player starts with (0 VSync, > 0 cap, -1 unlimited): `--fps`, else unlimited.
+fn frame_limit_setting(args: &Args) -> i32 {
+    match args.fps {
+        Some(n) if n > 0 => n.clamp(15, 1000),
+        Some(0) => 0,
+        _ => -1,
     }
-    let exe = os::executable_path();
-    if exe.file_stem().and_then(|s| s.to_str()) != Some("zengine-player") {
-        return None;
-    }
-    editor_frame_limit(&os::user_data_dir().join("preferences.json"))
-}
-
-/// `frameLimit` of the editor's preferences file (the same range the editor accepts).
-fn editor_frame_limit(path: &Path) -> Option<i32> {
-    let text = zengine_core::files::read_text_file(path).ok()?;
-    let n = serde_json::from_str::<Json>(&text).ok()?.get("frameLimit")?.as_i64()? as i32;
-    Some(if n == 0 || n == -1 { n } else { n.clamp(15, 1000) })
 }
 
 /// Maps the editor's FPS limit to the engine's pacing: 0 VSync, -1 unlimited, > 0 a cap with VSync off.
@@ -350,15 +339,14 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     let mut fps_meter = (window.is_some() && show_fps && args.bench.as_os_str().is_empty())
         .then(|| FpsMeter::new(&title, args.show_fps));
     // The initial pacing; scripts can still change it (Application.targetFrameRate, QualitySettings.vSyncCount).
-    if let Some(limit) = frame_limit_setting(args) {
-        let text = match limit {
-            0 => "VSync".to_string(),
-            l if l < 0 => "unlimited".to_string(),
-            l => format!("{l} FPS"),
-        };
-        log_info!("Frame rate limit: {text}");
-        apply_frame_limit(&engine, limit);
-    }
+    let limit = frame_limit_setting(args);
+    let text = match limit {
+        0 => "VSync".to_string(),
+        l if l < 0 => "unlimited".to_string(),
+        l => format!("{l} FPS"),
+    };
+    log_info!("Frame rate limit: {text}");
+    apply_frame_limit(&engine, limit);
 
     let scene_path = start_scene(&engine, args);
     let benchmark = !args.bench.as_os_str().is_empty();

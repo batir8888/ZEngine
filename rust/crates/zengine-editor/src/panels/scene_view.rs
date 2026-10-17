@@ -210,7 +210,10 @@ pub struct State {
     pub custom_game_h: i32,
     /// 0: fit to the window.
     pub game_scale: f32,
+    /// The scale that fits the whole picture in the window: the default and the smallest scale.
     pub game_fit_scale: f32,
+    /// The largest scale of the slider.
+    pub game_max_scale: f32,
     pub show_stats: bool,
     pub game_gizmos: bool,
     pub game_render: bool,
@@ -260,6 +263,7 @@ impl Default for State {
             custom_game_h: 1080,
             game_scale: 0.0,
             game_fit_scale: 1.0,
+            game_max_scale: 5.0,
             show_stats: false,
             game_gizmos: false,
             game_render: true,
@@ -2253,7 +2257,7 @@ impl EditorApp {
         let boolean = |k: &str, d: bool| j.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
         sv.game_size_index =
             (j.get("size").and_then(|v| v.as_i64()).unwrap_or(0) as i32).clamp(0, sv.game_sizes.len() as i32 - 1);
-        sv.game_scale = (j.get("scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32).clamp(0.0, 8.0);
+        sv.game_scale = (j.get("scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32).clamp(0.0, 100.0);
         sv.show_stats = boolean("stats", sv.show_stats);
         sv.game_gizmos = boolean("gizmos", false);
         sv.game_render = boolean("render", true);
@@ -2280,6 +2284,12 @@ impl EditorApp {
             "muteAudio": sv.mute_audio,
             "custom": custom,
         })
+    }
+
+    /// The Game view's scale: the chosen one within the slider's range, else the one that fits the window.
+    pub fn game_view_scale(&self) -> f32 {
+        let sv = &self.scene_view;
+        if sv.game_scale > 0.0 { sv.game_scale.clamp(sv.game_fit_scale, sv.game_max_scale) } else { sv.game_fit_scale }
     }
 
     pub fn save_game_view_settings(&mut self) {
@@ -2363,19 +2373,23 @@ impl EditorApp {
                 rh = rw / size.aspect;
             }
         }
+        // As in Unity: the smallest scale shows the whole picture (it fills the window's height or width), larger
+        // ones magnify it around the centre of the view.
         let mut fit = (avail.x / rw).min(avail.y / rh);
         if size.w == 0 {
             fit = fit.min(1.0);
         }
+        let max_scale = fit.max(1.0) * 5.0;
         self.scene_view.game_fit_scale = fit;
-        let mut scale = if self.scene_view.game_scale > 0.0 { self.scene_view.game_scale } else { fit };
-        // Aspect / free sizes render at the displayed size (sharp, at device resolution), fixed resolutions at
-        // their own size.
+        self.scene_view.game_max_scale = max_scale;
+        let mut scale = self.game_view_scale();
+        // Aspect / free sizes render at the fitted size (sharp, at device resolution) and zooming magnifies those
+        // pixels; fixed resolutions render at their own size.
         if size.w == 0 {
             let ratio = gui::pixel_ratio();
-            rw *= scale * ratio.x;
-            rh *= scale * ratio.y;
-            scale = 1.0 / ratio.x;
+            rw *= ratio.x;
+            rh *= ratio.y;
+            scale /= ratio.x;
         }
         let (iw, ih) = ((rw as i32).max(1), (rh as i32).max(1));
         if let Some(r) = self.renderer.as_ref() {
@@ -2387,26 +2401,24 @@ impl EditorApp {
         self.scene_view.game_size = Vec2::new(iw as f32, ih as f32);
         let (dw, dh) = (iw as f32 * scale, ih as f32 * scale);
 
+        // The picture is centred in the view; when it is larger, only its middle part is visible.
         let start = gui::cursor_screen_pos();
-        let (off_x, off_y) = (((avail.x - dw) * 0.5).max(0.0), ((avail.y - dh) * 0.5).max(0.0));
-        gui::set_cursor_screen_pos(Vec2::new(start.x + off_x, start.y + off_y));
-        let img_min = gui::cursor_screen_pos();
+        let img_min = Vec2::new(start.x + (avail.x - dw) * 0.5, start.y + (avail.y - dh) * 0.5);
+        let vis_min = Vec2::new(img_min.x.max(start.x), img_min.y.max(start.y));
+        let vis_max = Vec2::new((img_min.x + dw).min(start.x + avail.x), (img_min.y + dh).min(start.y + avail.y));
+        let (vw, vh) = (vis_max.x - vis_min.x, vis_max.y - vis_min.y);
+        let uv0 = Vec2::new((vis_min.x - img_min.x) / dw, (vis_min.y - img_min.y) / dh);
+        let uv1 = Vec2::new((vis_max.x - img_min.x) / dw, (vis_max.y - img_min.y) / dh);
+        gui::set_cursor_screen_pos(vis_min);
         // The view is a canvas (the rendered image and its labels); UI editing draws over it afterwards.
         let mut view = std::mem::take(&mut self.scene_view.game_canvas);
-        view.draw("##gameview", Vec2::new(dw, dh), |dl| {
+        view.draw("##gameview", Vec2::new(vw, vh), |dl| {
             self.game_hovered = dl.hovered;
-            let img_max = Vec2::new(img_min.x + dw, img_min.y + dh);
+            let (img_min, img_max, dw, dh) = (vis_min, vis_max, vw, vh);
             let state = self.engine.state();
             if self.scene_view.game_render {
                 if let Some(rt) = &self.scene_view.game_rt {
-                    dl.add_view_image(
-                        &rt.unorm_view,
-                        img_min,
-                        img_max,
-                        Vec2::new(0.0, 0.0),
-                        Vec2::new(1.0, 1.0),
-                        gui::WHITE,
-                    );
+                    dl.add_view_image(&rt.unorm_view, img_min, img_max, uv0, uv1, gui::WHITE);
                 }
             } else {
                 dl.add_rect_filled(img_min, img_max, gui::rgba(24, 25, 29, 255), 0.0);

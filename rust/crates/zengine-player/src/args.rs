@@ -5,7 +5,7 @@
 //!              [--headless] [--frames N] [--screenshot out.png] [--width W] [--height H]
 //!              [--server | -batchmode -nographics] [--tickrate N]
 //!              [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
-//!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: the editor's FPS limit preference)
+//!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: unlimited)
 //!              [--show-fps] [--fullscreen]
 //! ```
 
