@@ -1,9 +1,9 @@
 //! 2D physics components (port of Physics2D.h): Rigidbody2D, colliders (family "Collider2D"), joints (family
 //! "Joint2D") and effectors. Bodies live in the XY plane and rotate about Z; the simulation is in zengine-physics.
 
+use serde_json::json;
 use zengine_core::{Json, ObjectId};
 use zengine_math::Vec2;
-use serde_json::json;
 
 use crate::{Archive, Component, p, p_range};
 

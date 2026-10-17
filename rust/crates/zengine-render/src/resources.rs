@@ -3,9 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use wgpu::util::DeviceExt;
 use zengine_assets::{Mesh, Texture, TextureFormat};
 use zengine_core::FastMap;
-use wgpu::util::DeviceExt;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -161,7 +161,8 @@ pub fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &Texture)
         if tex.mipmaps {
             let (mut lw, mut lh) = (w as usize, h as usize);
             while lw > 1 || lh > 1 {
-                let (next, nw, nh) = zengine_assets::import::next_mip(levels.last().expect("level 0"), lw, lh, tex.srgb);
+                let (next, nw, nh) =
+                    zengine_assets::import::next_mip(levels.last().expect("level 0"), lw, lh, tex.srgb);
                 levels.push(next);
                 lw = nw;
                 lh = nh;

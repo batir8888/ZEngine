@@ -1,67 +1,35 @@
 use std::cell::Cell;
+use std::ops::Deref;
 
 use zengine_core::{NULL_ID, ObjectId};
 use zengine_math::{Mat4, Quat, Vec3};
 
 use crate::{Archive, p};
 
-/// Position, rotation and scale of a GameObject, and its place in the hierarchy.
+/// The local values of a GameObject's Transform (a copy: the scene stores transforms as structure-of-arrays).
 ///
-/// Local values are public; after changing them through [`crate::Scene::transform_mut`] the guard marks the
-/// subtree dirty. World values are computed lazily by the scene ([`crate::Scene::local_to_world`] and friends).
-#[derive(Debug)]
+/// Change them through [`crate::Scene::transform_mut`]: the guard writes them back and marks the subtree dirty.
+/// World values are computed by the scene ([`crate::Scene::local_to_world`] and friends).
+#[derive(Clone, Copy, Debug)]
 pub struct Transform {
     /// Component id of the Transform (distinct from the GameObject id).
     pub id: ObjectId,
     pub local_position: Vec3,
     pub local_rotation: Quat,
     pub local_scale: Vec3,
-    pub(crate) parent: Option<ObjectId>,
-    pub(crate) children: Vec<ObjectId>,
-    pub(crate) world: Cell<Mat4>,
-    pub(crate) world_rotation: Cell<Quat>,
-    pub(crate) normal: Cell<Mat4>,
-    pub(crate) normal_version: Cell<u32>,
-    pub(crate) dirty: Cell<bool>,
-    pub(crate) version: u32,
 }
 
 impl Default for Transform {
     fn default() -> Self {
-        Self {
-            id: NULL_ID,
-            local_position: Vec3::ZERO,
-            local_rotation: Quat::IDENTITY,
-            local_scale: Vec3::ONE,
-            parent: None,
-            children: Vec::new(),
-            world: Cell::new(Mat4::IDENTITY),
-            world_rotation: Cell::new(Quat::IDENTITY),
-            normal: Cell::new(Mat4::IDENTITY),
-            normal_version: Cell::new(u32::MAX),
-            dirty: Cell::new(true),
-            version: 0,
-        }
+        Self { id: NULL_ID, local_position: Vec3::ZERO, local_rotation: Quat::IDENTITY, local_scale: Vec3::ONE }
     }
 }
 
 impl Transform {
     pub const TYPE_NAME: &'static str = "Transform";
 
-    /// The parent GameObject.
-    pub fn parent(&self) -> Option<ObjectId> {
-        self.parent
-    }
-    /// Child GameObjects in sibling order.
-    pub fn children(&self) -> &[ObjectId] {
-        &self.children
-    }
     pub fn local_matrix(&self) -> Mat4 {
         Mat4::trs(self.local_position, self.local_rotation, self.local_scale)
-    }
-    /// Changes whenever this transform or an ancestor moves: lets systems skip objects that did not move.
-    pub fn version(&self) -> u32 {
-        self.version
     }
     pub fn euler_angles(&self) -> Vec3 {
         self.local_rotation.to_euler()
@@ -83,5 +51,155 @@ impl Transform {
         ar.vector(&p("position"), &mut self.local_position);
         ar.rotation(&p("rotation"), &mut self.local_rotation);
         ar.vector(&p("scale"), &mut self.local_scale);
+    }
+}
+
+/// A GameObject's Transform as read from the scene: the local values plus its place in the hierarchy.
+#[derive(Clone, Copy, Debug)]
+pub struct TransformRef<'a> {
+    pub(crate) values: Transform,
+    pub(crate) parent: Option<ObjectId>,
+    pub(crate) children: &'a [ObjectId],
+    pub(crate) version: u32,
+}
+
+impl Deref for TransformRef<'_> {
+    type Target = Transform;
+    fn deref(&self) -> &Transform {
+        &self.values
+    }
+}
+
+impl<'a> TransformRef<'a> {
+    /// The parent GameObject.
+    pub fn parent(&self) -> Option<ObjectId> {
+        self.parent
+    }
+    /// Child GameObjects in sibling order.
+    pub fn children(&self) -> &'a [ObjectId] {
+        self.children
+    }
+    /// Changes whenever this transform or an ancestor moves: lets systems skip objects that did not move.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+/// "No slot" in [`Transforms::parent`].
+pub(crate) const NO_SLOT: u32 = u32::MAX;
+
+/// Every Transform of a scene as structure-of-arrays, one array per field, indexed by the object's slot. Freed
+/// slots are reused, so slots (and parent links between them) never move. World values are caches: `dirty`
+/// says whether `world`/`world_rotation` must be recomputed from the parent chain.
+#[derive(Default)]
+pub(crate) struct Transforms {
+    /// Owning GameObject (`NULL_ID`: free slot).
+    pub owner: Vec<ObjectId>,
+    pub id: Vec<ObjectId>,
+    pub local_position: Vec<Vec3>,
+    pub local_rotation: Vec<Quat>,
+    pub local_scale: Vec<Vec3>,
+    /// Parent slot, [`NO_SLOT`] for roots.
+    pub parent: Vec<u32>,
+    pub world: Vec<Cell<Mat4>>,
+    pub world_rotation: Vec<Cell<Quat>>,
+    pub normal: Vec<Cell<Mat4>>,
+    pub normal_version: Vec<Cell<u32>>,
+    pub dirty: Vec<Cell<bool>>,
+    pub version: Vec<u32>,
+    free: Vec<u32>,
+}
+
+impl Transforms {
+    pub fn alloc(&mut self, owner: ObjectId, id: ObjectId) -> u32 {
+        let t = Transform::default();
+        if let Some(s) = self.free.pop() {
+            let i = s as usize;
+            self.owner[i] = owner;
+            self.id[i] = id;
+            self.local_position[i] = t.local_position;
+            self.local_rotation[i] = t.local_rotation;
+            self.local_scale[i] = t.local_scale;
+            self.parent[i] = NO_SLOT;
+            self.world[i].set(Mat4::IDENTITY);
+            self.world_rotation[i].set(Quat::IDENTITY);
+            self.normal[i].set(Mat4::IDENTITY);
+            self.normal_version[i].set(u32::MAX);
+            self.dirty[i].set(true);
+            self.version[i] = 0;
+            return s;
+        }
+        self.owner.push(owner);
+        self.id.push(id);
+        self.local_position.push(t.local_position);
+        self.local_rotation.push(t.local_rotation);
+        self.local_scale.push(t.local_scale);
+        self.parent.push(NO_SLOT);
+        self.world.push(Cell::new(Mat4::IDENTITY));
+        self.world_rotation.push(Cell::new(Quat::IDENTITY));
+        self.normal.push(Cell::new(Mat4::IDENTITY));
+        self.normal_version.push(Cell::new(u32::MAX));
+        self.dirty.push(Cell::new(true));
+        self.version.push(0);
+        (self.owner.len() - 1) as u32
+    }
+
+    pub fn release(&mut self, slot: u32) {
+        self.owner[slot as usize] = NULL_ID;
+        self.parent[slot as usize] = NO_SLOT;
+        self.free.push(slot);
+    }
+
+    pub fn values(&self, slot: u32) -> Transform {
+        let i = slot as usize;
+        Transform {
+            id: self.id[i],
+            local_position: self.local_position[i],
+            local_rotation: self.local_rotation[i],
+            local_scale: self.local_scale[i],
+        }
+    }
+
+    pub fn set_values(&mut self, slot: u32, t: &Transform) {
+        let i = slot as usize;
+        self.local_position[i] = t.local_position;
+        self.local_rotation[i] = t.local_rotation;
+        self.local_scale[i] = t.local_scale;
+    }
+
+    pub fn parent_owner(&self, slot: u32) -> Option<ObjectId> {
+        let p = self.parent[slot as usize];
+        (p != NO_SLOT).then(|| self.owner[p as usize])
+    }
+
+    /// The world matrix of `slot`, recomputed (with any dirty ancestors first) when stale.
+    pub fn world_of(&self, slot: u32) -> Mat4 {
+        let i = slot as usize;
+        if self.dirty[i].get() {
+            let local = Mat4::trs(self.local_position[i], self.local_rotation[i], self.local_scale[i]);
+            match self.parent[i] {
+                NO_SLOT => {
+                    self.world[i].set(local);
+                    self.world_rotation[i].set(self.local_rotation[i]);
+                }
+                p => {
+                    let pw = self.world_of(p);
+                    self.world[i].set(local * pw);
+                    let pr = self.world_rotation[p as usize].get();
+                    self.world_rotation[i].set((pr * self.local_rotation[i]).normalized());
+                }
+            }
+            self.dirty[i].set(false);
+        }
+        self.world[i].get()
+    }
+
+    /// Brings every stale world matrix up to date in one pass over the arrays.
+    pub fn update_all(&self) {
+        for (s, d) in self.dirty.iter().enumerate() {
+            if d.get() && self.owner[s] != NULL_ID {
+                self.world_of(s as u32);
+            }
+        }
     }
 }

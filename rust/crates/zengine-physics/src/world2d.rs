@@ -10,13 +10,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use zengine_core::ObjectId;
-use zengine_math::{DEG2RAD, Quat, RAD2DEG, Vec2, Vec3};
-use zengine_scene::Scene;
-use zengine_scene::components::{
-    AreaEffector2D, BuoyancyEffector2D, COLLIDER2D_FAMILY, Collider2DRef, JOINT2D_FAMILY, Joint2DRef,
-    PlatformEffector2D, PointEffector2D, Rigidbody2D, SurfaceEffector2D, points2d,
-};
 use rapier2d::dynamics::{
     GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, MotorModel, RigidBodyBuilder, RigidBodyHandle,
     RigidBodyType,
@@ -33,6 +26,13 @@ use rapier2d::pipeline::{
     ActiveHooks, ContactModificationContext, PhysicsHooks, PhysicsWorld as RapierWorld, QueryFilter,
 };
 use rapier2d::prelude::{Ray, SpringCoefficients};
+use zengine_core::ObjectId;
+use zengine_math::{DEG2RAD, Quat, RAD2DEG, Vec2, Vec3};
+use zengine_scene::Scene;
+use zengine_scene::components::{
+    AreaEffector2D, BuoyancyEffector2D, COLLIDER2D_FAMILY, Collider2DRef, JOINT2D_FAMILY, Joint2DRef,
+    PlatformEffector2D, PointEffector2D, Rigidbody2D, SurfaceEffector2D, points2d,
+};
 
 use crate::{CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind};
 
@@ -591,7 +591,7 @@ impl Impl {
         let colliders = self.active_colliders.clone();
         for id in colliders {
             let Some(entry) = scene.component(id) else { continue };
-            let Some(c) = Collider2DRef::of(entry.data.as_ref()) else { continue };
+            let Some(c) = Collider2DRef::of(&entry.data) else { continue };
             if !entry.enabled {
                 continue;
             }
@@ -688,7 +688,7 @@ impl Impl {
         let joints = self.active_joints.clone();
         for id in joints {
             let Some(entry) = scene.component(id) else { continue };
-            let Some(j) = Joint2DRef::of(entry.data.as_ref()) else { continue };
+            let Some(j) = Joint2DRef::of(&entry.data) else { continue };
             if !entry.enabled {
                 continue;
             }
@@ -825,7 +825,7 @@ impl Impl {
             else {
                 continue;
             };
-            let Some(sc) = scene.component(sensor).and_then(|e| Collider2DRef::of(e.data.as_ref())) else { continue };
+            let Some(sc) = scene.component(sensor).and_then(|e| Collider2DRef::of(&e.data)) else { continue };
             if !sc.base().used_by_effector {
                 continue;
             }

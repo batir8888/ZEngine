@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{Json, ObjectId, log_error, log_info};
-use zengine_math::{Aabb, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
+use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
@@ -248,12 +248,13 @@ fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
     }
 }
 
-/// Renderable object of the view being drawn: gathered once and shared by the shadow passes and the main pass.
+/// Renderable object of a scene, kept across frames ([`DrawList`]) and shared by the shadow passes and the main pass.
 struct DrawRec {
     go: ObjectId,
     kind: DrawKind,
-    /// The object's layer (culling masks).
+    /// The object's layer (culling masks) and transform slot.
     layer: i32,
+    slot: u32,
     /// The object's name while the frame is captured (frame debugger events), else empty.
     name: String,
     mesh: Arc<Mesh>,
@@ -380,6 +381,8 @@ pub struct Renderer {
     gathers: u64,
     /// This view's draws: indices into `draws`, in object order.
     frame_draws: Vec<usize>,
+    /// Scratch: per record of `draws`, the result of the last frustum cull.
+    cull_visible: Vec<bool>,
     backbuffer: RenderTarget,
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     post: PostTargets,
@@ -491,6 +494,7 @@ impl Renderer {
             other_draws: Vec::new(),
             gathers: 0,
             frame_draws: Vec::new(),
+            cull_visible: Vec::new(),
             backbuffer: RenderTarget::new(device, 1, 1),
             surface: None,
             post: PostTargets::default(),
@@ -901,7 +905,14 @@ impl Renderer {
 
     fn is_hidden(&self, scene: &Scene, go: ObjectId, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
         let layer = scene.get(go).map_or(0, |g| g.layer);
-        hidden.is_some_and(|h| h.contains(&go)) || ((mask >> (layer & 31)) & 1) == 0 || self.lod.hidden.contains(&go)
+        self.hidden_by(go, layer, hidden, mask)
+    }
+
+    /// [`Renderer::is_hidden`] for an object whose layer is already known.
+    fn hidden_by(&self, go: ObjectId, layer: i32, hidden: Option<&HashSet<ObjectId>>, mask: i32) -> bool {
+        hidden.is_some_and(|h| h.contains(&go))
+            || ((mask >> (layer & 31)) & 1) == 0
+            || (!self.lod.hidden.is_empty() && self.lod.hidden.contains(&go))
     }
 
     /// Depth-only pass of the shadow casters into `target`; casters outside the sphere (when given) are skipped.
@@ -919,26 +930,33 @@ impl Renderer {
         frame.view_proj = cb::mat(view_proj);
         let frame_ref = self.push_cb(&frame);
         let frustum = Frustum::from_view_proj(view_proj);
-        let visible = |r: &DrawRec| {
+        // Every draw: one SoA pass over all bounds. A short caster list is cheaper tested box by box.
+        let soa = casters.is_none();
+        if soa {
+            frustum.cull(self.draws.bounds(), &mut self.cull_visible);
+        }
+        let visible = |i: usize| {
+            let r = &self.draws[i];
             if !r.cast_shadows {
                 return false;
             }
-            if r.bounds.is_valid() {
-                if !frustum.intersects_aabb(&r.bounds) {
-                    return false;
-                }
-                if let Some((c, radius)) = cull
-                    && (clamp_point(c, &r.bounds) - c).length() > radius
-                {
-                    return false;
-                }
+            let inside =
+                if soa { self.cull_visible[i] } else { !r.bounds.is_valid() || frustum.intersects_aabb(&r.bounds) };
+            if !inside {
+                return false;
+            }
+            if r.bounds.is_valid()
+                && let Some((c, radius)) = cull
+                && (clamp_point(c, &r.bounds) - c).length() > radius
+            {
+                return false;
             }
             true
         };
         // One instanced draw per mesh (depth only: materials and draw order do not matter).
         let all: Vec<usize> = match casters {
-            Some(list) => list.iter().copied().filter(|&i| visible(&self.draws[i])).collect(),
-            None => self.frame_draws.iter().copied().filter(|&i| visible(&self.draws[i])).collect(),
+            Some(list) => list.iter().copied().filter(|&i| visible(i)).collect(),
+            None => self.frame_draws.iter().copied().filter(|&i| visible(i)).collect(),
         };
         let (skinned, mut batch): (Vec<usize>, Vec<usize>) =
             all.into_iter().partition(|&i| self.draws[i].skin.is_some());
@@ -1446,9 +1464,10 @@ impl Renderer {
         }
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
+        frustum.cull(self.draws.bounds(), &mut self.cull_visible);
         for &i in &self.frame_draws {
             let r = &self.draws[i];
-            if r.bounds.is_valid() && !frustum.intersects_aabb(&r.bounds) {
+            if !self.cull_visible[i] {
                 self.stats.culled += 1;
                 continue;
             }

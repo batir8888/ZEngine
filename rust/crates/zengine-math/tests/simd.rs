@@ -131,3 +131,29 @@ fn frustum_box_test_matches_scalar() {
     assert!(inside > 1000 && outside > 1000, "{inside} / {outside}");
     assert!(f.intersects_sphere(Vec3::ZERO, 0.5) && !f.intersects_sphere(Vec3::new(0.0, 0.0, -30.0), 1.0));
 }
+
+#[test]
+fn soa_cull_matches_per_box_test() {
+    let mut rng = Rng(99);
+    let view = Mat4::look_at_lh(Vec3::new(0.0, 2.0, -10.0), Vec3::ZERO, Vec3::UP);
+    let f = Frustum::from_view_proj(&(view * Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.6, 0.3, 50.0)));
+    // Lengths that leave every tail size (0..3 boxes past the last full group of four).
+    for n in [0, 1, 2, 3, 4, 5, 7, 1003] {
+        let mut boxes = Vec::with_capacity(n);
+        let mut soa = AabbSoa::default();
+        for i in 0..n {
+            let c = rng.v3() * 12.0;
+            let h = Vec3::new(rng.f().abs(), rng.f().abs(), rng.f().abs()) * 0.5;
+            let b = if i % 97 == 5 { Aabb::default() } else { Aabb { min: c - h, max: c + h } };
+            soa.push(&b);
+            boxes.push(b);
+        }
+        let mut visible = Vec::new();
+        f.cull(&soa, &mut visible);
+        assert_eq!(visible.len(), n);
+        for (b, v) in boxes.iter().zip(&visible) {
+            // Invalid boxes (unknown bounds) are never culled.
+            assert_eq!(*v, !b.is_valid() || f.intersects_aabb(b), "{b:?}");
+        }
+    }
+}

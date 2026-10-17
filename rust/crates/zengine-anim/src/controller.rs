@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use serde_json::Map;
 use zengine_core::Json;
 use zengine_math::Vec2;
-use serde_json::Map;
 
 use crate::clip::{get_bool, get_f32, get_str};
 

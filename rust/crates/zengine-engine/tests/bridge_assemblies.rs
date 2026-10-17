@@ -13,11 +13,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{log_count, managed_dir, write};
+use serde_json::json;
 use zengine_core::{Json, ObjectId};
 use zengine_engine::{Engine, EngineConfig, TestSession, create_project_on_disk};
 use zengine_scene::components::ScriptComponent;
 use zengine_script::{create_from_template, script_templates};
-use serde_json::json;
 
 const DT: f32 = 1.0 / 60.0;
 

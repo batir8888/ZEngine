@@ -21,11 +21,11 @@ use std::ffi::{CString, c_char};
 use std::path::Path;
 use std::rc::Rc;
 
+use serde_json::json;
 use zengine_core::{Json, ObjectId, log_info, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::components::ScriptComponent;
 use zengine_scene::{Scene, SceneListener};
-use serde_json::json;
 
 use crate::interop::{ManagedApi, NativeApi, PhysicsMessage, ScriptMessage};
 use crate::runtime::ManagedRuntime;
@@ -1241,7 +1241,7 @@ impl ScriptSystem {
             while let Some(go) = stack.pop() {
                 let Some(g) = s.get(go) else { continue };
                 comps.extend(g.components().iter().copied().filter(|&c| s.get_as::<ScriptComponent>(c).is_some()));
-                stack.extend(g.transform.children().iter().copied());
+                stack.extend(g.children().iter().copied());
             }
         }
         for c in comps {

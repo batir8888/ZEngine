@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
+use serde_json::json;
 use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{SkinnedMeshRenderer, register_builtin_components};
-use serde_json::json;
 
 const MODEL: &str = "0123456789abcdef0123456789abcdef";
 

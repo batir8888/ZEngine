@@ -8,6 +8,7 @@ use std::rc::{Rc, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use serde_json::json;
 use zengine_anim::AnimationSystem;
 use zengine_assets::{AssetDatabase, ImportHooks};
 use zengine_audio::AudioSystem;
@@ -28,7 +29,6 @@ use zengine_script::{
     write_script_solution,
 };
 use zengine_ui::{FontLibrary, UiSystem, install_asset_font_resolver};
-use serde_json::json;
 
 use crate::settings::ProjectSettings;
 

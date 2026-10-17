@@ -9,13 +9,13 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde_json::Map;
 use zengine_assets::import::decode_image_bytes;
 use zengine_assets::{AssetDatabase, AssetType, Material, Mesh, SkinWeight, Texture, Vertex};
 use zengine_core::{Json, ObjectId, files};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{Animator, MeshCollider, MeshRenderer, SkinnedMeshRenderer};
-use serde_json::Map;
 
 use crate::clip::{AnimationClip, KeyMode, Keyframe, get_bool, get_f32, get_i32, get_str};
 

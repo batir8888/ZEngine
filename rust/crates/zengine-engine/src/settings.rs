@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::{Map, json};
 use zengine_core::Json;
 use zengine_math::{Vec2, Vec3};
 use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
-use serde_json::{Map, json};
 
 /// A scene of the Build Settings list.
 #[derive(Clone, Debug, PartialEq)]

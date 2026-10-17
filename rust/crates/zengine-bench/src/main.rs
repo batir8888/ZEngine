@@ -25,6 +25,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use serde::Serialize;
+use serde_json::json;
 use zengine_anim::{AnimState, AnimationClip, AnimationCurve, AnimationEvent, AnimatorController, KeyMode};
 use zengine_assets::{AssetDatabase, Material, save_png};
 use zengine_core::{Json, ObjectId, base64, files};
@@ -39,8 +41,6 @@ use zengine_scene::components::{
 };
 use zengine_scene::{Scene, SceneSerializer, static_flags};
 use zengine_tilemap::{TileAsset, TileCollider};
-use serde::Serialize;
-use serde_json::json;
 
 const GLOW_SHADER: &str = r#"Shader "Bench/Glow"
 Properties {

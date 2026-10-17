@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zengine_core::{FastMap, FastSet, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 
+use crate::storage::{Column, ComponentEntry, TypedColumn};
+use crate::transform::{NO_SLOT, TransformRef, Transforms};
 use crate::{Component, ComponentRegistry, Transform};
 
 /// Static editor flags of a GameObject (FR-SCN-02).
@@ -38,7 +40,10 @@ pub struct GameObject {
     /// Root only: prefab objects that were deleted from this instance.
     pub prefab_removed: Vec<ObjectId>,
 
-    pub transform: Transform,
+    /// Index of this object's Transform in the scene's structure-of-arrays storage.
+    slot: u32,
+    /// Child objects in sibling order.
+    children: Vec<ObjectId>,
     /// Component ids, not counting the Transform (which always comes first).
     components: Vec<ObjectId>,
     active_self: bool,
@@ -62,7 +67,8 @@ impl GameObject {
             prefab_root: false,
             prefab_overrides: Vec::new(),
             prefab_removed: Vec::new(),
-            transform: Transform::default(),
+            slot: NO_SLOT,
+            children: Vec::new(),
             components: Vec::new(),
             active_self: true,
             active_cache: Cell::new((u64::MAX, true)),
@@ -78,18 +84,19 @@ impl GameObject {
     pub fn components(&self) -> &[ObjectId] {
         &self.components
     }
+    /// Index of this object's Transform in the scene's transform arrays; stable while the object lives (see
+    /// [`Scene::world_at_slot`]).
+    pub fn transform_slot(&self) -> u32 {
+        self.slot
+    }
+    /// Child objects in sibling order (also [`TransformRef::children`]).
+    pub fn children(&self) -> &[ObjectId] {
+        &self.children
+    }
     /// Position of this object in [`Scene::objects`] order: smaller = created earlier.
     pub fn creation_index(&self) -> u64 {
         self.seq
     }
-}
-
-/// A component and its bookkeeping.
-pub struct ComponentEntry {
-    pub id: ObjectId,
-    pub owner: ObjectId,
-    pub enabled: bool,
-    pub data: Box<dyn Component>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,14 +144,11 @@ pub trait SceneListener {
     fn on_object_destroying(&mut self, _scene: &Scene, _object: ObjectId) {}
 }
 
-#[derive(Default)]
-struct Views {
-    /// Components grouped by exact type, each list in object order (owner creation order, then position in
-    /// the owner). Updated incrementally; `dirty` asks for a rebuild.
-    buckets: FastMap<TypeId, Vec<ObjectId>>,
-    dirty: bool,
-    /// Family name -> (structure version, merged list).
-    families: FastMap<&'static str, (u64, Vec<ObjectId>)>,
+/// Where a component lives: its type's column and its row in it.
+#[derive(Clone, Copy)]
+struct Slot {
+    col: u32,
+    row: u32,
 }
 
 /// Ids changed since a stamp, for caches derived from the scene (see [`Scene::track_changes`]).
@@ -168,13 +172,21 @@ pub struct Scene {
     pub settings: SceneSettings,
 
     objects: FastMap<ObjectId, GameObject>,
-    components: FastMap<ObjectId, ComponentEntry>,
+    /// Component id -> location in `columns`.
+    components: FastMap<ObjectId, Slot>,
+    /// One dense array per component type, each in object order (owner creation order, then position in the
+    /// owner).
+    columns: Vec<Box<dyn Column>>,
+    column_of: FastMap<TypeId, u32>,
     /// Transform component id -> owner.
     transforms: FastMap<ObjectId, ObjectId>,
+    /// Every object's Transform, one array per field.
+    tf: Transforms,
     order: Vec<ObjectId>,
     roots: Vec<ObjectId>,
     pending_destroy: Vec<ObjectId>,
-    views: RefCell<Views>,
+    /// Family name -> (structure version, merged list).
+    families: RefCell<FastMap<&'static str, (u64, Vec<ObjectId>)>>,
     structure_version: u64,
     active_version: u64,
     change_logs: FastMap<TypeId, ChangeLog>,
@@ -191,25 +203,28 @@ impl Default for Scene {
     }
 }
 
-/// Mutable access to a Transform; marks the subtree dirty when dropped.
+/// Mutable access to a Transform's local values; writes them back and marks the subtree dirty when dropped.
 pub struct TransformMut<'a> {
     scene: &'a mut Scene,
     go: ObjectId,
+    slot: u32,
+    values: Transform,
 }
 
 impl Deref for TransformMut<'_> {
     type Target = Transform;
     fn deref(&self) -> &Transform {
-        &self.scene.objects[&self.go].transform
+        &self.values
     }
 }
 impl DerefMut for TransformMut<'_> {
     fn deref_mut(&mut self) -> &mut Transform {
-        &mut self.scene.objects.get_mut(&self.go).expect("live object").transform
+        &mut self.values
     }
 }
 impl Drop for TransformMut<'_> {
     fn drop(&mut self) {
+        self.scene.tf.set_values(self.slot, &self.values);
         self.scene.mark_dirty(self.go);
     }
 }
@@ -222,11 +237,14 @@ impl Scene {
             settings: SceneSettings::default(),
             objects: FastMap::default(),
             components: FastMap::default(),
+            columns: Vec::new(),
+            column_of: FastMap::default(),
             transforms: FastMap::default(),
+            tf: Transforms::default(),
             order: Vec::new(),
             roots: Vec::new(),
             pending_destroy: Vec::new(),
-            views: RefCell::new(Views::default()),
+            families: RefCell::new(FastMap::default()),
             structure_version: 0,
             active_version: 0,
             change_logs: FastMap::default(),
@@ -311,6 +329,15 @@ impl Scene {
         log.ids.push((stamp, id));
     }
 
+    /// Every component of type `ty` may have changed: readers of its log rebuild.
+    fn note_all_changed(&mut self, ty: TypeId) {
+        if let Some(log) = self.change_logs.get_mut(&ty) {
+            self.change_stamp += 1;
+            log.lost = self.change_stamp;
+            log.ids.clear();
+        }
+    }
+
     pub fn set_listener(&mut self, l: Option<Box<dyn SceneListener>>) -> Option<Box<dyn SceneListener>> {
         std::mem::replace(&mut self.listener, l)
     }
@@ -346,8 +373,9 @@ impl Scene {
         let seq = self.next_seq;
         self.next_seq += 1;
         let mut go = GameObject::new(id, name, seq);
-        go.transform.id = self.allocate_id();
-        self.transforms.insert(go.transform.id, id);
+        let tid = self.allocate_id();
+        go.slot = self.tf.alloc(id, tid);
+        self.transforms.insert(tid, id);
         self.objects.insert(id, go);
         self.order.push(id);
         self.roots.push(id);
@@ -392,12 +420,16 @@ impl Scene {
 
     /// Active and every ancestor active. Cached until an object is (de)activated or the hierarchy changes.
     pub fn active_in_hierarchy(&self, id: ObjectId) -> bool {
-        let Some(go) = self.objects.get(&id) else { return false };
+        self.objects.get(&id).is_some_and(|go| self.active_in_hierarchy_of(go))
+    }
+
+    /// [`Scene::active_in_hierarchy`] for an object already looked up (saves the id lookup in hot loops).
+    pub fn active_in_hierarchy_of(&self, go: &GameObject) -> bool {
         let (stamp, value) = go.active_cache.get();
         if stamp == self.active_version {
             return value;
         }
-        let v = go.active_self && go.transform.parent.is_none_or(|p| self.active_in_hierarchy(p));
+        let v = go.active_self && self.tf.parent_owner(go.slot).is_none_or(|p| self.active_in_hierarchy(p));
         go.active_cache.set((self.active_version, v));
         v
     }
@@ -433,7 +465,7 @@ impl Scene {
 
     /// Detaches `id` and its subtree (children first, listeners notified) and appends them to `out`.
     fn unlink(&mut self, id: ObjectId, out: &mut Vec<ObjectId>, clearing: bool) {
-        let kids = self.objects[&id].transform.children.clone();
+        let kids = self.objects[&id].children.clone();
         for k in kids {
             if self.objects.contains_key(&k) && !out.contains(&k) {
                 self.unlink(k, out, clearing);
@@ -441,7 +473,7 @@ impl Scene {
         }
         if self.listener.is_some() {
             let comps = self.objects[&id].components.clone();
-            let tid = self.objects[&id].transform.id;
+            let tid = self.tf.id[self.objects[&id].slot as usize];
             self.notify(|l, s| {
                 l.on_component_removing(s, tid);
                 for c in comps {
@@ -450,11 +482,11 @@ impl Scene {
                 l.on_object_destroying(s, id);
             });
         }
-        let parent = self.objects[&id].transform.parent;
+        let parent = self.tf.parent_owner(self.objects[&id].slot);
         match parent {
             Some(p) => {
                 if let Some(pg) = self.objects.get_mut(&p) {
-                    pg.transform.children.retain(|&c| c != id);
+                    pg.children.retain(|&c| c != id);
                 }
             }
             None if !clearing => self.roots.retain(|&r| r != id),
@@ -470,21 +502,25 @@ impl Scene {
         let gone: FastSet<ObjectId> = removed.iter().copied().collect();
         self.order.retain(|id| !gone.contains(id));
         self.pending_destroy.retain(|id| !gone.contains(id));
-        let rebuild = removed.len() > 16;
+        let mut dead: FastSet<ObjectId> = FastSet::default();
+        let mut cols: Vec<u32> = Vec::new();
         for id in removed {
             let Some(go) = self.objects.remove(id) else { continue };
-            self.transforms.remove(&go.transform.id);
+            self.transforms.remove(&self.tf.id[go.slot as usize]);
+            self.tf.release(go.slot);
             for c in go.components {
-                if let Some(e) = self.components.remove(&c)
-                    && !rebuild
-                {
-                    self.unindex(&e, go.seq);
+                if let Some(s) = self.components.remove(&c) {
+                    dead.insert(c);
+                    if !cols.contains(&s.col) {
+                        cols.push(s.col);
+                    }
                 }
             }
         }
-        // The per-type lists drop the components; a big batch rebuilds them in one pass instead.
-        if rebuild {
-            self.views.get_mut().dirty = true;
+        // One compaction pass per affected column.
+        for col in cols {
+            self.columns[col as usize].retain(&mut |c| !dead.contains(&c));
+            self.reindex(col, 0);
         }
         self.bump_structure();
     }
@@ -506,7 +542,7 @@ impl Scene {
     /// Adds a component by type name ("Transform" returns the existing Transform id).
     pub fn add_component(&mut self, go: ObjectId, type_name: &str) -> Option<ObjectId> {
         if type_name == Transform::TYPE_NAME {
-            return self.objects.get(&go).map(|g| g.transform.id);
+            return self.objects.get(&go).map(|g| self.tf.id[g.slot as usize]);
         }
         match ComponentRegistry::create(type_name) {
             Some(c) => self.add_component_boxed(go, c),
@@ -522,14 +558,24 @@ impl Scene {
     }
 
     pub fn add_component_boxed(&mut self, go: ObjectId, data: Box<dyn Component>) -> Option<ObjectId> {
-        if !self.objects.contains_key(&go) {
-            return None;
-        }
+        let seq = self.objects.get(&go)?.seq;
         let id = self.allocate_id();
-        let entry = ComponentEntry { id, owner: go, enabled: true, data };
-        let seq = self.objects[&go].seq;
-        self.index(&entry, seq);
-        self.components.insert(id, entry);
+        let tid = data.as_ref().type_id_dyn();
+        let col = match self.column_of.get(&tid) {
+            Some(&c) => c,
+            None => {
+                let c = self.columns.len() as u32;
+                self.columns.push(data.new_column());
+                self.column_of.insert(tid, c);
+                c
+            }
+        };
+        let column = self.columns[col as usize].as_mut();
+        // New objects append; a component added to an older object goes after that object's earlier ones.
+        let row = column.seqs().partition_point(|&s| s <= seq);
+        data.insert_into(column, row, id, go, seq);
+        self.components.insert(id, Slot { col, row: row as u32 });
+        self.reindex(col, row + 1);
         self.objects.get_mut(&go).expect("checked").components.push(id);
         self.bump_structure();
         self.notify(|l, s| l.on_component_added(s, id));
@@ -538,19 +584,22 @@ impl Scene {
 
     /// Immediate (the Transform cannot be removed).
     pub fn remove_component(&mut self, id: ObjectId) {
-        let Some(owner) = self.components.get(&id).map(|e| e.owner) else { return };
-        self.notify(|l, s| l.on_component_removing(s, id));
-        let seq = self.objects[&owner].seq;
-        if let Some(e) = self.components.remove(&id) {
-            self.unindex(&e, seq);
+        if !self.components.contains_key(&id) {
+            return;
         }
+        self.notify(|l, s| l.on_component_removing(s, id));
+        let Some(slot) = self.components.remove(&id) else { return };
+        let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
+        self.columns[slot.col as usize].remove(slot.row as usize);
+        self.reindex(slot.col, slot.row as usize);
         self.objects.get_mut(&owner).expect("owner alive").components.retain(|&c| c != id);
         self.bump_structure();
     }
 
     /// Moves a component up (-1) or down (+1) in its object's list; the Transform always stays first.
     pub fn move_component(&mut self, id: ObjectId, delta: i32) -> bool {
-        let Some(owner) = self.components.get(&id).map(|e| e.owner) else { return false };
+        let Some(slot) = self.components.get(&id).copied() else { return false };
+        let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
         let list = &mut self.objects.get_mut(&owner).expect("owner alive").components;
         let Some(i) = list.iter().position(|&c| c == id) else { return false };
         let j = i as i64 + delta as i64;
@@ -558,43 +607,52 @@ impl Scene {
             return false;
         }
         list.swap(i, j as usize);
-        self.views.get_mut().dirty = true; // the order of same-typed components of this object changed
+        // The order of same-typed components of this object may have changed.
+        self.sort_column(slot.col);
         self.bump_structure();
         true
     }
 
     pub fn component(&self, id: ObjectId) -> Option<&ComponentEntry> {
-        self.components.get(&id)
+        let s = self.components.get(&id)?;
+        Some(self.columns[s.col as usize].entry(s.row as usize))
     }
     pub fn component_mut(&mut self, id: ObjectId) -> Option<&mut ComponentEntry> {
         if !self.change_logs.is_empty()
-            && let Some(e) = self.components.get(&id)
+            && let Some(e) = self.component(id)
         {
-            self.note_change(e.data.as_ref().type_id_dyn(), id);
+            let ty = e.data.type_id_dyn();
+            self.note_change(ty, id);
         }
-        self.components.get_mut(&id)
+        let s = self.components.get(&id)?;
+        Some(self.columns[s.col as usize].entry_mut(s.row as usize))
     }
     /// The owner of a component or Transform id.
     pub fn component_owner(&self, id: ObjectId) -> Option<ObjectId> {
-        self.components.get(&id).map(|e| e.owner).or_else(|| self.transforms.get(&id).copied())
+        self.component(id).map(|e| e.owner).or_else(|| self.transforms.get(&id).copied())
     }
     pub fn get_as<T: Component>(&self, id: ObjectId) -> Option<&T> {
-        self.components.get(&id)?.data.downcast_ref()
+        let s = self.components.get(&id)?;
+        let col = self.columns[s.col as usize].as_any().downcast_ref::<TypedColumn<T>>()?;
+        Some(&col.entries[s.row as usize].data)
     }
     pub fn get_as_mut<T: Component>(&mut self, id: ObjectId) -> Option<&mut T> {
         self.note_change(TypeId::of::<T>(), id);
-        self.components.get_mut(&id)?.data.downcast_mut()
+        let s = self.components.get(&id)?;
+        let col = self.columns[s.col as usize].as_any_mut().downcast_mut::<TypedColumn<T>>()?;
+        Some(&mut col.entries[s.row as usize].data)
     }
     /// The first component of type `T` on `go`.
     pub fn find_component<T: Component>(&self, go: ObjectId) -> Option<ObjectId> {
-        self.objects.get(&go)?.components.iter().copied().find(|c| self.components[c].data.is::<T>())
+        let col = *self.column_of.get(&TypeId::of::<T>())?;
+        self.objects.get(&go)?.components.iter().copied().find(|c| self.components[c].col == col)
     }
     pub fn find_component_by_name(&self, go: ObjectId, type_name: &str) -> Option<ObjectId> {
         let g = self.objects.get(&go)?;
         if type_name == Transform::TYPE_NAME {
-            return Some(g.transform.id);
+            return Some(self.tf.id[g.slot as usize]);
         }
-        g.components.iter().copied().find(|c| self.components[c].data.type_name() == type_name)
+        g.components.iter().copied().find(|&c| self.component(c).is_some_and(|e| e.data.type_name() == type_name))
     }
     pub fn get_component<T: Component>(&self, go: ObjectId) -> Option<&T> {
         self.get_as(self.find_component::<T>(go)?)
@@ -604,68 +662,72 @@ impl Scene {
         self.get_as_mut(id)
     }
 
-    // ------------------------------------------------------------------ views
+    // ------------------------------------------------------------------ per-type storage
 
-    fn index(&mut self, e: &ComponentEntry, seq: u64) {
-        let views = self.views.get_mut();
-        if views.dirty {
-            return; // the pending rebuild picks it up
-        }
-        let objects = &self.objects;
-        let list = views.buckets.entry(e.data.as_ref().type_id_dyn()).or_default();
-        // New objects append; a component added to an older object goes after that object's earlier ones.
-        let at = list.partition_point(|c| {
-            let owner = self.components.get(c).map_or(e.owner, |x| x.owner);
-            objects.get(&owner).map_or(0, |g| g.seq) <= seq
-        });
-        list.insert(at, e.id);
+    fn column<T: Component>(&self) -> Option<&TypedColumn<T>> {
+        let c = *self.column_of.get(&TypeId::of::<T>())?;
+        self.columns[c as usize].as_any().downcast_ref()
+    }
+    fn column_mut<T: Component>(&mut self) -> Option<&mut TypedColumn<T>> {
+        let c = *self.column_of.get(&TypeId::of::<T>())?;
+        self.columns[c as usize].as_any_mut().downcast_mut()
     }
 
-    fn unindex(&mut self, e: &ComponentEntry, _seq: u64) {
-        let views = self.views.get_mut();
-        if views.dirty {
-            return;
-        }
-        match views.buckets.get_mut(&e.data.as_ref().type_id_dyn()) {
-            Some(list) => match list.iter().position(|&c| c == e.id) {
-                Some(i) => {
-                    list.remove(i);
-                }
-                None => views.dirty = true,
-            },
-            None => views.dirty = true,
-        }
-    }
-
-    fn ensure_buckets(&self) {
-        let mut v = self.views.borrow_mut();
-        if !v.dirty {
-            return;
-        }
-        v.buckets.clear();
-        for go in &self.order {
-            for c in &self.objects[go].components {
-                v.buckets.entry(self.components[c].data.as_ref().type_id_dyn()).or_default().push(*c);
+    /// Points the slots of `col`'s rows from `from` on at their current rows.
+    fn reindex(&mut self, col: u32, from: usize) {
+        let ids = self.columns[col as usize].ids();
+        for (row, id) in ids.iter().enumerate().skip(from) {
+            if let Some(s) = self.components.get_mut(id) {
+                s.row = row as u32;
             }
         }
-        v.dirty = false;
     }
 
-    /// Ids of every component of exact type `T` in object order. Borrowed until the next structural change.
-    pub fn view<T: Component>(&self) -> Ref<'_, [ObjectId]> {
-        self.ensure_buckets();
-        Ref::map(self.views.borrow(), |v| v.buckets.get(&TypeId::of::<T>()).map_or(&[][..], |l| l.as_slice()))
+    /// Restores object order in `col` after an object's component list was reordered.
+    fn sort_column(&mut self, col: u32) {
+        let column = &self.columns[col as usize];
+        let key = |row: usize| {
+            let e = column.entry(row);
+            let pos = self.objects[&e.owner].components.iter().position(|&x| x == e.id).unwrap_or(0);
+            (column.seqs()[row], pos)
+        };
+        let mut order: Vec<usize> = (0..column.ids().len()).collect();
+        order.sort_by_key(|&r| key(r));
+        if order.iter().enumerate().any(|(i, &r)| i != r) {
+            self.columns[col as usize].permute(&order);
+            self.reindex(col, 0);
+        }
+    }
+
+    /// The owner's [`GameObject::creation_index`] of every entry in [`Scene::entries`] (same order, ascending): lets
+    /// callers merge the arrays of several types in object order without looking the owners up.
+    pub fn entry_seqs<T: Component>(&self) -> &[u64] {
+        self.column::<T>().map_or(&[], |c| &c.seqs)
+    }
+
+    /// Every component of exact type `T` with its bookkeeping, contiguous and in object order.
+    pub fn entries<T: Component>(&self) -> &[ComponentEntry<T>] {
+        self.column::<T>().map_or(&[], |c| &c.entries)
+    }
+    /// Mutable [`Scene::entries`]; the set and order of components cannot change through it.
+    pub fn entries_mut<T: Component>(&mut self) -> &mut [ComponentEntry<T>] {
+        self.note_all_changed(TypeId::of::<T>());
+        self.column_mut::<T>().map_or(&mut [], |c| &mut c.entries)
+    }
+
+    /// Ids of every component of exact type `T` in object order.
+    pub fn view<T: Component>(&self) -> &[ObjectId] {
+        self.column::<T>().map_or(&[], |c| &c.ids)
     }
 
     /// `(object, component)` for every object with a `T`, its first one (what [`Scene::find_component`] returns), in
     /// object order. Costs the number of `T` components, not a walk over every object.
     pub fn first_of_each<T: Component>(&self) -> Vec<(ObjectId, ObjectId)> {
         let mut out: Vec<(ObjectId, ObjectId)> = Vec::new();
-        for &c in self.view::<T>().iter() {
-            let owner = self.components[&c].owner;
-            // A view lists an object's components together, in their order on the object.
-            if out.last().is_none_or(|&(o, _)| o != owner) {
-                out.push((owner, c));
+        for e in self.entries::<T>() {
+            // A column lists an object's components together, in their order on the object.
+            if out.last().is_none_or(|&(o, _)| o != e.owner) {
+                out.push((e.owner, e.id));
             }
         }
         out
@@ -673,56 +735,67 @@ impl Scene {
 
     /// Every component of type `T` with its id, in object order.
     pub fn iter<T: Component>(&self) -> impl Iterator<Item = (ObjectId, &T)> + '_ {
-        let ids: Vec<ObjectId> = self.view::<T>().to_vec();
-        ids.into_iter().filter_map(move |id| Some((id, self.get_as::<T>(id)?)))
+        self.entries::<T>().iter().map(|e| (e.id, &e.data))
     }
 
     /// Ids of every component whose [`Component::family`] is `family` ("Collider", "Joint", ...), in object order.
     pub fn view_family(&self, family: &'static str) -> Ref<'_, [ObjectId]> {
-        self.ensure_buckets();
         {
-            let mut v = self.views.borrow_mut();
-            let fresh = v.families.get(family).is_some_and(|(ver, _)| *ver == self.structure_version);
+            let mut fams = self.families.borrow_mut();
+            let fresh = fams.get(family).is_some_and(|(ver, _)| *ver == self.structure_version);
             if !fresh {
-                let mut items: Vec<ObjectId> = v
-                    .buckets
-                    .values()
-                    .filter(|l| l.first().is_some_and(|c| self.components[c].data.family() == Some(family)))
-                    .flatten()
-                    .copied()
+                let mut items: Vec<ObjectId> = self
+                    .columns
+                    .iter()
+                    .filter(|c| !c.ids().is_empty() && c.entry(0).data.family() == Some(family))
+                    .flat_map(|c| c.ids().iter().copied())
                     .collect();
                 items.sort_by_key(|c| self.component_order_key(*c));
-                v.families.insert(family, (self.structure_version, items));
+                fams.insert(family, (self.structure_version, items));
             }
         }
-        Ref::map(self.views.borrow(), |v| v.families[family].1.as_slice())
+        Ref::map(self.families.borrow(), |f| f[family].1.as_slice())
     }
 
     /// Object order: the owner's creation order, then the component's position in its owner.
     fn component_order_key(&self, c: ObjectId) -> (u64, usize) {
-        let owner = &self.objects[&self.components[&c].owner];
+        let owner = &self.objects[&self.component(c).expect("live component").owner];
         (owner.seq, owner.components.iter().position(|&x| x == c).unwrap_or(0))
     }
 
     // ------------------------------------------------------------------ transforms
 
-    pub fn transform(&self, go: ObjectId) -> &Transform {
-        &self.objects[&go].transform
+    pub fn transform(&self, go: ObjectId) -> TransformRef<'_> {
+        let g = &self.objects[&go];
+        TransformRef {
+            values: self.tf.values(g.slot),
+            parent: self.tf.parent_owner(g.slot),
+            children: &g.children,
+            version: self.tf.version[g.slot as usize],
+        }
     }
 
-    /// Mutable local values; the subtree is marked dirty when the guard drops.
+    /// Mutable local values; written back and the subtree marked dirty when the guard drops.
     pub fn transform_mut(&mut self, go: ObjectId) -> TransformMut<'_> {
-        assert!(self.objects.contains_key(&go), "transform_mut on a dead object");
-        TransformMut { scene: self, go }
+        let slot = self.objects.get(&go).expect("transform_mut on a dead object").slot;
+        let values = self.tf.values(slot);
+        TransformMut { scene: self, go, slot, values }
+    }
+
+    fn slot(&self, go: ObjectId) -> u32 {
+        self.objects[&go].slot
+    }
+    fn parent_of(&self, go: ObjectId) -> Option<ObjectId> {
+        self.tf.parent_owner(self.slot(go))
     }
 
     pub fn mark_dirty(&mut self, go: ObjectId) {
-        let Some(g) = self.objects.get_mut(&go) else { return };
-        let t = &mut g.transform;
-        t.version = t.version.wrapping_add(1);
+        let Some(g) = self.objects.get(&go) else { return };
+        let s = g.slot as usize;
+        self.tf.version[s] = self.tf.version[s].wrapping_add(1);
         // A dirty transform's descendants are dirty already (cleaned only after their parent), and logged
         // since they were last read.
-        let kids = if t.dirty.replace(true) { None } else { Some(t.children.clone()) };
+        let kids = if self.tf.dirty[s].replace(true) { None } else { Some(g.children.clone()) };
         self.note_change(TypeId::of::<Transform>(), go);
         for k in kids.into_iter().flatten() {
             self.mark_dirty(k);
@@ -730,24 +803,13 @@ impl Scene {
     }
 
     pub fn local_to_world(&self, go: ObjectId) -> Mat4 {
-        let t = &self.objects[&go].transform;
-        if t.dirty.get() {
-            let local = t.local_matrix();
-            match t.parent {
-                Some(p) => {
-                    let pw = self.local_to_world(p);
-                    t.world.set(local * pw);
-                    let pr = self.objects[&p].transform.world_rotation.get();
-                    t.world_rotation.set((pr * t.local_rotation).normalized());
-                }
-                None => {
-                    t.world.set(local);
-                    t.world_rotation.set(t.local_rotation);
-                }
-            }
-            t.dirty.set(false);
-        }
-        t.world.get()
+        self.tf.world_of(self.slot(go))
+    }
+
+    /// Brings every stale world matrix up to date in one pass over the transform arrays (systems that read many
+    /// world matrices call this first, so the per-object reads afterwards find them clean).
+    pub fn update_world_matrices(&self) {
+        self.tf.update_all();
     }
 
     pub fn world_to_local(&self, go: ObjectId) -> Mat4 {
@@ -756,21 +818,32 @@ impl Scene {
 
     /// Inverse transpose of the world matrix (normals), cached until the transform moves.
     pub fn normal_matrix(&self, go: ObjectId) -> Mat4 {
-        let w = self.local_to_world(go);
-        let t = &self.objects[&go].transform;
-        if t.normal_version.get() != t.version {
-            t.normal.set(w.inverse().transposed());
-            t.normal_version.set(t.version);
+        self.normal_at_slot(self.slot(go))
+    }
+
+    /// [`Scene::local_to_world`] by transform slot ([`GameObject::transform_slot`]): no id lookup.
+    pub fn world_at_slot(&self, slot: u32) -> Mat4 {
+        self.tf.world_of(slot)
+    }
+
+    /// [`Scene::normal_matrix`] by transform slot ([`GameObject::transform_slot`]): no id lookup.
+    pub fn normal_at_slot(&self, s: u32) -> Mat4 {
+        let w = self.tf.world_of(s);
+        let i = s as usize;
+        if self.tf.normal_version[i].get() != self.tf.version[i] {
+            self.tf.normal[i].set(w.inverse().transposed());
+            self.tf.normal_version[i].set(self.tf.version[i]);
         }
-        t.normal.get()
+        self.tf.normal[i].get()
     }
 
     pub fn position(&self, go: ObjectId) -> Vec3 {
         self.local_to_world(go).translation()
     }
     pub fn rotation(&self, go: ObjectId) -> Quat {
-        self.local_to_world(go);
-        self.objects[&go].transform.world_rotation.get()
+        let s = self.slot(go);
+        self.tf.world_of(s);
+        self.tf.world_rotation[s as usize].get()
     }
     pub fn lossy_scale(&self, go: ObjectId) -> Vec3 {
         self.local_to_world(go).decompose().2
@@ -786,7 +859,7 @@ impl Scene {
     }
 
     pub fn set_position(&mut self, go: ObjectId, p: Vec3) {
-        let local = match self.objects[&go].transform.parent {
+        let local = match self.parent_of(go) {
             Some(parent) => self.local_to_world(parent).inverse().transform_point(p),
             None => p,
         };
@@ -794,7 +867,7 @@ impl Scene {
     }
 
     pub fn set_rotation(&mut self, go: ObjectId, q: Quat) {
-        let local = match self.objects[&go].transform.parent {
+        let local = match self.parent_of(go) {
             Some(parent) => (self.rotation(parent).inverse() * q).normalized(),
             None => q,
         };
@@ -803,7 +876,7 @@ impl Scene {
 
     /// World position and rotation together (one update of the children instead of two).
     pub fn set_world_pose(&mut self, go: ObjectId, p: Vec3, q: Quat) {
-        let (lp, lq) = match self.objects[&go].transform.parent {
+        let (lp, lq) = match self.parent_of(go) {
             Some(parent) => (
                 self.local_to_world(parent).inverse().transform_point(p),
                 (self.rotation(parent).inverse() * q).normalized(),
@@ -820,19 +893,19 @@ impl Scene {
     }
 
     pub fn is_descendant_of(&self, go: ObjectId, other: ObjectId) -> bool {
-        let mut t = self.objects[&go].transform.parent;
+        let mut t = self.parent_of(go);
         while let Some(p) = t {
             if p == other {
                 return true;
             }
-            t = self.objects[&p].transform.parent;
+            t = self.parent_of(p);
         }
         false
     }
 
     pub fn sibling_index(&self, go: ObjectId) -> Option<usize> {
-        let list = match self.objects[&go].transform.parent {
-            Some(p) => &self.objects[&p].transform.children,
+        let list = match self.parent_of(go) {
+            Some(p) => &self.objects[&p].children,
             None => &self.roots,
         };
         list.iter().position(|&c| c == go)
@@ -841,18 +914,19 @@ impl Scene {
     /// Reparents `go`. `index` `None` appends. With `keep_world` the world pose is preserved.
     pub fn set_parent(&mut self, go: ObjectId, new_parent: Option<ObjectId>, keep_world: bool, index: Option<usize>) {
         if let Some(np) = new_parent
-            && (np == go || self.is_descendant_of(np, go) || !self.objects.contains_key(&np))
+            && (np == go || !self.objects.contains_key(&np) || self.is_descendant_of(np, go))
         {
             return; // cycle
         }
         let world = self.local_to_world(go);
-        match self.objects[&go].transform.parent {
-            Some(p) => self.objects.get_mut(&p).expect("parent alive").transform.children.retain(|&c| c != go),
+        match self.parent_of(go) {
+            Some(p) => self.objects.get_mut(&p).expect("parent alive").children.retain(|&c| c != go),
             None => self.roots.retain(|&r| r != go),
         }
-        self.objects.get_mut(&go).expect("alive").transform.parent = new_parent;
+        let slot = self.slot(go) as usize;
+        self.tf.parent[slot] = new_parent.map_or(NO_SLOT, |p| self.slot(p));
         let list = match new_parent {
-            Some(p) => &mut self.objects.get_mut(&p).expect("checked").transform.children,
+            Some(p) => &mut self.objects.get_mut(&p).expect("checked").children,
             None => &mut self.roots,
         };
         let at = index.filter(|&i| i <= list.len()).unwrap_or(list.len());
@@ -863,13 +937,12 @@ impl Scene {
                 None => world,
             };
             let (t, r, s) = local.decompose();
-            let tr = &mut self.objects.get_mut(&go).expect("alive").transform;
-            tr.local_position = t;
-            tr.local_rotation = r;
-            tr.local_scale = s;
+            self.tf.local_position[slot] = t;
+            self.tf.local_rotation[slot] = r;
+            self.tf.local_scale[slot] = s;
         }
         // Force the subtree dirty even if this transform was dirty already (its parent changed).
-        self.objects.get_mut(&go).expect("alive").transform.dirty.set(false);
+        self.tf.dirty[slot].set(false);
         self.mark_dirty(go);
         self.bump_structure();
     }

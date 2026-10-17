@@ -10,14 +10,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
-use zengine_assets::{AssetDatabase, Mesh};
-use zengine_core::{ObjectId, log_warn};
-use zengine_math::{DEG2RAD, Quat, Vec3, cross, dot};
-use zengine_scene::Scene;
-use zengine_scene::components::{
-    BoxCollider, COLLIDER_FAMILY, CapsuleCollider, CharacterController, ColliderBase, FixedJoint, HingeJoint,
-    JOINT_FAMILY, JointBase, MeshCollider, MeshRenderer, Rigidbody, SphereCollider, SpringJoint, Terrain,
-};
 use rapier3d::control::{CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
@@ -27,6 +19,14 @@ use rapier3d::prelude::{
     InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis, LockedAxes, MotorModel, Pose, QueryFilter, Ray,
     Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape, SoftBodySet, SoftBodyTearEvent,
     TriMeshFlags, Vector,
+};
+use zengine_assets::{AssetDatabase, Mesh};
+use zengine_core::{ObjectId, log_warn};
+use zengine_math::{DEG2RAD, Quat, Vec3, cross, dot};
+use zengine_scene::Scene;
+use zengine_scene::components::{
+    BoxCollider, COLLIDER_FAMILY, CapsuleCollider, CharacterController, ColliderBase, FixedJoint, HingeJoint,
+    JOINT_FAMILY, JointBase, MeshCollider, MeshRenderer, Rigidbody, SphereCollider, SpringJoint, Terrain,
 };
 
 use crate::{

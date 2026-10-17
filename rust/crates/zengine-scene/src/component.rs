@@ -4,12 +4,13 @@ use std::sync::{LazyLock, RwLock};
 use zengine_core::ObjectId;
 
 use crate::Archive;
+use crate::storage::ComponentStorage;
 
 /// A component attached to a GameObject (the Transform is not one: it lives inside the object).
 ///
 /// Components are plain data plus a property description; systems (rendering, physics, scripts) read and
-/// write them through the [`crate::Scene`].
-pub trait Component: Any + Send {
+/// write them through the [`crate::Scene`], which keeps each type in its own dense array.
+pub trait Component: Any + Send + ComponentStorage {
     /// The serialized type name ("MeshRenderer", "Script", ...).
     fn type_name(&self) -> &'static str;
     /// Describe serialized properties (used for save/load, Inspector, cloning).
