@@ -1,10 +1,10 @@
 //! GPU copies of meshes and textures (kept while the asset is alive), samplers, and fallback textures.
 
-use zengine_core::FastMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use zengine_assets::{Mesh, Texture, TextureFormat};
+use zengine_core::FastMap;
 use wgpu::util::DeviceExt;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
