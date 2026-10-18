@@ -1,4 +1,5 @@
-//! The `zengine` binary on throwaway projects: envelope, exit codes, offline project commands.
+//! The `zengine` binary on throwaway projects: envelope, exit codes, offline project, scene, prefab, asset, schema,
+//! package and shader commands.
 
 use std::path::Path;
 use std::process::Command;
@@ -42,6 +43,14 @@ fn manifest_lists_commands_and_exit_codes() {
     let (code, env) = zengine(&["commands"]);
     assert_eq!(code, 0);
     let cmds = env["data"]["commands"].as_array().unwrap();
+    for c in cmds {
+        let name = c["name"].as_str().unwrap();
+        let group = name.split(' ').next().unwrap();
+        if c["writes"] == true && ["scene", "prefab", "asset", "package", "shader"].contains(&group) {
+            let dry = c["args"].as_array().unwrap().iter().any(|a| a["long"] == "--dry-run");
+            assert!(dry, "`{name}` writes but has no --dry-run");
+        }
+    }
     let names: Vec<&str> = cmds.iter().map(|c| c["name"].as_str().unwrap()).collect();
     for n in ["project new", "project settings set", "build", "test run", "run", "editor script"] {
         assert!(names.contains(&n), "{n} missing from {names:?}");
@@ -132,4 +141,403 @@ fn empty_template_and_missing_project() {
     let (code, env) = zengine(&["-p", &p(&tmp.path().join("nothing")), "project", "info"]);
     assert_eq!(code, 3);
     assert_eq!(env["errors"][0]["code"], "PROJECT_NOT_FOUND");
+}
+
+// ------------------------------------------------------------------------------------------------ phase 2: offline data
+
+/// A fresh demo project in a temp folder (never one of the samples).
+fn new_project(tmp: &Path) -> std::path::PathBuf {
+    let root = tmp.join("Game");
+    let (code, env) = zengine(&["project", "new", &p(&root)]);
+    assert_eq!(code, 0, "{env}");
+    root
+}
+
+/// Every file of the project with its content.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn go(d: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for e in entries {
+            if e.is_dir() {
+                out.push((e.display().to_string(), Vec::new()));
+                go(&e, out);
+            } else {
+                out.push((e.display().to_string(), std::fs::read(&e).unwrap()));
+            }
+        }
+    }
+    let mut v = Vec::new();
+    go(dir, &mut v);
+    v
+}
+
+#[test]
+fn scene_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+
+    let (code, env) = zengine(&["-p", &r, "scene", "create", "Probe", "--pos", "1,2,-3"]);
+    assert_eq!(code, 0, "{env}");
+    let id = env["data"]["id"].as_u64().unwrap();
+    assert_eq!(env["data"]["path"], "Probe");
+    let (code, env) = zengine(&["-p", &r, "scene", "component", "add", "Probe", "Light"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&["-p", &r, "scene", "component", "set", "Probe", "Light", "intensity", "2.5"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["changes"][0]["value"], 2.5);
+    let (code, env) = zengine(&[
+        "-p",
+        &r,
+        "scene",
+        "component",
+        "set",
+        &id.to_string(),
+        "Light",
+        "--props",
+        r#"{"type":"Point","color":[1,0,0]}"#,
+    ]);
+    assert_eq!(code, 0, "{env}");
+
+    let (code, tree) = zengine(&["-p", &r, "scene", "tree", "--components"]);
+    assert_eq!(code, 0, "{tree}");
+    let node = tree["data"]["objects"].as_array().unwrap().iter().find(|o| o["name"] == "Probe").unwrap().clone();
+    assert_eq!(node["id"].as_u64(), Some(id));
+    let light = node["components"].as_array().unwrap().iter().find(|c| c["type"] == "Light").unwrap();
+    assert_eq!(light["props"]["intensity"], 2.5);
+    assert_eq!(light["props"]["type"], "Point");
+
+    // The file reloads through the engine's serializer with the same objects and values.
+    zengine_scene::components::register_builtin_components();
+    let text = std::fs::read_to_string(root.join("Assets/Scenes/Main.scene")).unwrap();
+    let doc: Json = serde_json::from_str(&text).unwrap();
+    let mut scene = zengine_scene::Scene::new();
+    assert!(zengine_scene::SceneSerializer::load(&mut scene, &doc));
+    let go = id as zengine_scene::ObjectId;
+    assert_eq!(scene.get(go).unwrap().name, "Probe");
+    let pos = scene.transform(go).local_position;
+    assert_eq!((pos.x, pos.y, pos.z), (1.0, 2.0, -3.0));
+    let cid = scene.find_component_by_name(go, "Light").unwrap();
+    let props = zengine_scene::serializer::describe_to_json(&mut scene.component_mut(cid).unwrap().data);
+    assert_eq!(Json::Object(props), light["props"]);
+    assert_eq!(tree["data"]["count"].as_u64().unwrap() as usize, scene.objects().len());
+    // Saving the reloaded scene gives the same file (deterministic JSON).
+    let again = serde_json::to_string_pretty(&zengine_scene::SceneSerializer::save(&mut scene)).unwrap() + "\n";
+    assert_eq!(again.replace("\r\n", "\n"), text.replace("\r\n", "\n"));
+
+    // Children, paths with duplicates, reparent, delete.
+    let (code, _) = zengine(&["-p", &r, "scene", "create", "Child", "--parent", "Probe", "--primitive", "sphere"]);
+    assert_eq!(code, 0);
+    let (code, env) = zengine(&["-p", &r, "scene", "duplicate", "Probe/Child"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["path"], "Probe/Child#2");
+    let (_, env) = zengine(&["-p", &r, "scene", "get", "Probe/Child#2"]);
+    let types: Vec<&str> =
+        env["data"]["components"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["Transform", "MeshRenderer", "SphereCollider"]);
+    let (code, env) = zengine(&["-p", &r, "scene", "reparent", "Probe/Child#2", "/"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["path"], "Child");
+    let (_, env) = zengine(&["-p", &r, "scene", "find", "--name", "Ch*"]);
+    assert_eq!(env["data"]["objects"].as_array().unwrap().len(), 2);
+    let (code, _) = zengine(&["-p", &r, "scene", "delete", "Child"]);
+    assert_eq!(code, 0);
+    let (code, env) = zengine(&["-p", &r, "scene", "get", "Child"]);
+    assert_eq!(code, 11, "{env}");
+
+    // A C# script of the project as a component; its fields are set unchecked, with a warning.
+    let (code, env) = zengine(&["-p", &r, "scene", "component", "add", "Probe", "Spinner"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&["-p", &r, "scene", "component", "set", "Probe", "Spinner", "speed", "90"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(env["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("not checked offline")));
+    let (code, _) = zengine(&["-p", &r, "scene", "validate"]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn component_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let before = snapshot(&root);
+    let cases: [(&[&str], i32, &str); 6] = [
+        (&["scene", "component", "set", "Cube", "MeshRenderer", "materal", "builtin:Red"], 11, "NOT_FOUND"),
+        (&["scene", "component", "set", "Cube", "Transform", "position", "\"up\""], 10, "VALIDATION_FAILED"),
+        (&["scene", "component", "set", "Cube", "MeshRenderer", "material", "Assets/Missing.mat"], 11, "NOT_FOUND"),
+        (&["scene", "component", "add", "Cube", "NoSuchType"], 11, "NOT_FOUND"),
+        (&["scene", "component", "remove", "Cube", "Transform"], 2, "USAGE"),
+        (&["scene", "get", "Nobody"], 11, "NOT_FOUND"),
+    ];
+    for (args, want, token) in cases {
+        let mut a = vec!["-p", &r];
+        a.extend_from_slice(args);
+        let (code, env) = zengine(&a);
+        assert_eq!(code, want, "{args:?}: {env}");
+        assert_eq!(env["errors"][0]["code"], token, "{args:?}");
+    }
+    assert!(snapshot(&root) == before, "failed edits must not write (not even .meta files)");
+
+    // Euler angles for rotations, asset paths for asset fields.
+    let (code, env) = zengine(&["-p", &r, "scene", "component", "set", "Cube", "Transform", "rotation", "[0,90,0]"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&["-p", &r, "asset", "create", "material", "Assets/Materials/Hero"]);
+    assert_eq!(code, 0, "{env}");
+    let guid = env["data"]["guid"].as_str().unwrap().to_owned();
+    let (code, env) = zengine(&[
+        "-p",
+        &r,
+        "scene",
+        "component",
+        "set",
+        "Cube",
+        "MeshRenderer",
+        "material",
+        "Assets/Materials/Hero.mat",
+    ]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["changes"][0]["value"], guid.as_str());
+}
+
+#[test]
+fn reads_and_dry_runs_leave_the_project_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let before = snapshot(&root);
+    // A fresh project has no .meta files: reads must not leave the ones the scan writes.
+    for args in [
+        vec!["scene", "tree"],
+        vec!["scene", "list"],
+        vec!["asset", "list"],
+        vec!["asset", "info", "Assets/Scenes/Main.scene"],
+        vec!["scene", "validate"],
+        vec!["scene", "create", "Ghost", "--dry-run"],
+        vec!["scene", "component", "set", "Cube", "Transform", "position", "[0,5,0]", "--dry-run"],
+        vec!["asset", "create", "material", "Assets/Materials/Ghost.mat", "--dry-run"],
+        vec!["asset", "refresh", "--dry-run"],
+    ] {
+        let mut a = vec!["-p", r.as_str()];
+        a.extend(args.iter().copied());
+        let (code, env) = zengine(&a);
+        assert_eq!(code, 0, "{args:?}: {env}");
+    }
+    let (_, env) = zengine(&["-p", &r, "asset", "list", "--type", "scene"]);
+    assert!(env["data"]["assets"][0]["guid"].is_null(), "GUIDs of assets without .meta are not known yet");
+    assert!(snapshot(&root) == before, "the project changed");
+
+    let (code, env) = zengine(&["-p", &r, "asset", "refresh"]);
+    assert_eq!(code, 0);
+    assert!(env["data"]["createdMetas"].as_array().unwrap().len() >= 8);
+    let (_, env) = zengine(&["-p", &r, "asset", "list", "--type", "scene"]);
+    assert_eq!(env["data"]["assets"][0]["guid"].as_str().unwrap().len(), 32);
+}
+
+#[test]
+fn locked_project_refuses_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let mut lock = zengine_project::ProjectLock::new();
+    assert!(lock.acquire(&root).is_ok());
+    let (code, env) = zengine(&["-p", &r, "scene", "create", "X"]);
+    assert_eq!(code, 4, "{env}");
+    assert_eq!(env["errors"][0]["code"], "PROJECT_LOCKED");
+    let (code, _) = zengine(&["-p", &r, "asset", "create", "folder", "Assets/F"]);
+    assert_eq!(code, 4);
+    // Reads still work.
+    let (code, _) = zengine(&["-p", &r, "scene", "tree"]);
+    assert_eq!(code, 0);
+    lock.release();
+}
+
+#[test]
+fn assets_keep_guids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let (code, env) = zengine(&[
+        "-p",
+        &r,
+        "asset",
+        "create",
+        "material",
+        "Assets/Materials/Hero",
+        "--props",
+        r#"{"color":[0,1,0],"metallic":0.5}"#,
+    ]);
+    assert_eq!(code, 0, "{env}");
+    let guid = env["data"]["guid"].as_str().unwrap().to_owned();
+    assert_eq!(guid.len(), 32);
+    let meta: Json =
+        serde_json::from_str(&std::fs::read_to_string(root.join("Assets/Materials/Hero.mat.meta")).unwrap()).unwrap();
+    assert_eq!(meta["guid"], guid.as_str());
+
+    let (code, env) = zengine(&["-p", &r, "asset", "material", "set", "Assets/Materials/Hero.mat", "roughness", "3"]);
+    assert_eq!(code, 10, "clamped value: {env}");
+    let (code, _) =
+        zengine(&["-p", &r, "asset", "material", "set", "Assets/Materials/Hero.mat", "blendMode", "Cutout"]);
+    assert_eq!(code, 0);
+
+    let (code, _) = zengine(&[
+        "-p",
+        &r,
+        "scene",
+        "component",
+        "set",
+        "Cube",
+        "MeshRenderer",
+        "material",
+        "Assets/Materials/Hero.mat",
+    ]);
+    assert_eq!(code, 0);
+    let (code, env) = zengine(&["-p", &r, "asset", "move", "Assets/Materials/Hero.mat", "Assets/Art/Hero.mat"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(!root.join("Assets/Materials/Hero.mat").exists());
+    let (_, env) = zengine(&["-p", &r, "asset", "info", "Assets/Art/Hero.mat"]);
+    assert_eq!(env["data"]["guid"], guid.as_str());
+    let (_, env) = zengine(&["-p", &r, "asset", "refs", &guid]);
+    assert_eq!(env["data"]["references"][0], "Assets/Scenes/Main.scene");
+
+    // A scene that moves stays the start scene.
+    let (code, _) = zengine(&["-p", &r, "asset", "move", "Assets/Scenes/Main.scene", "Assets/Levels/Main.scene"]);
+    assert_eq!(code, 0);
+    let (_, env) = zengine(&["-p", &r, "project", "settings", "get", "startScene"]);
+    assert_eq!(env["data"]["value"], "Assets/Levels/Main.scene");
+
+    // Deleting a referenced asset needs --force; the broken reference is then caught by validation.
+    let (code, env) = zengine(&["-p", &r, "asset", "delete", "Assets/Art/Hero.mat"]);
+    assert_eq!(code, 10, "{env}");
+    assert!(root.join("Assets/Art/Hero.mat").exists());
+    let (code, _) = zengine(&["-p", &r, "asset", "delete", "Assets/Art/Hero.mat", "--force"]);
+    assert_eq!(code, 0);
+    assert!(!root.join("Assets/Art/Hero.mat.meta").exists());
+    let (code, env) = zengine(&["-p", &r, "scene", "validate"]);
+    assert_eq!(code, 10, "{env}");
+    let (code, _) = zengine(&["-p", &r, "project", "validate"]);
+    assert_eq!(code, 10);
+
+    // Every kind of asset can be created.
+    for kind in
+        ["folder", "scene", "prefab", "script", "shader", "shadergraph", "compute", "controller", "animation", "text"]
+    {
+        let (code, env) = zengine(&["-p", &r, "asset", "create", kind, &format!("Assets/New/New{kind}")]);
+        assert_eq!(code, 0, "{kind}: {env}");
+        assert_eq!(env["data"]["guid"].as_str().map(str::len), Some(32), "{kind}");
+    }
+    let (code, env) = zengine(&["-p", &r, "asset", "create", "text", "Assets/New/Newtext.txt"]);
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["errors"][0]["code"], "ALREADY_EXISTS");
+
+    // Packages of assets.
+    let pkg = tmp.path().join("new.zenginepackage");
+    let (code, env) = zengine(&["-p", &r, "asset", "export-package", &p(&pkg), "Assets/New"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(pkg.is_file());
+    let (code, env) = zengine(&["-p", &r, "asset", "import-package", &p(&pkg), "--dry-run"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["assets"][0]["status"], "replace");
+}
+
+#[test]
+fn prefabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let (code, env) = zengine(&["-p", &r, "prefab", "create", "Cube", "Assets/Prefabs/Box.prefab"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(root.join("Assets/Prefabs/Box.prefab").is_file());
+    let (code, env) =
+        zengine(&["-p", &r, "prefab", "instantiate", "Assets/Prefabs/Box.prefab", "--pos", "4,0,0", "--name", "Box2"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, _) =
+        zengine(&["-p", &r, "scene", "component", "set", "Box2", "MeshRenderer", "material", "builtin:Blue"]);
+    assert_eq!(code, 0);
+    let (code, env) = zengine(&["-p", &r, "prefab", "apply", "Box2"]);
+    assert_eq!(code, 0, "{env}");
+    let text = std::fs::read_to_string(root.join("Assets/Prefabs/Box.prefab")).unwrap();
+    assert!(text.contains("builtin:Blue"), "{text}");
+    let (code, env) =
+        zengine(&["-p", &r, "prefab", "variant", "Assets/Prefabs/Box.prefab", "Assets/Prefabs/BoxVariant.prefab"]);
+    assert_eq!(code, 0, "{env}");
+    let (_, env) = zengine(&["-p", &r, "asset", "info", "Assets/Prefabs/BoxVariant.prefab"]);
+    assert_eq!(env["data"]["variantOf"], "Assets/Prefabs/Box.prefab");
+    let (code, _) = zengine(&["-p", &r, "prefab", "unpack", "Box2"]);
+    assert_eq!(code, 0);
+    let (code, env) = zengine(&["-p", &r, "prefab", "apply", "Box2"]);
+    assert_eq!(code, 11, "{env}");
+}
+
+#[test]
+fn schemas() {
+    let (code, env) = zengine(&["schema", "components"]);
+    assert_eq!(code, 0);
+    let names: Vec<&str> =
+        env["data"]["components"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    for n in ["Transform", "MeshRenderer", "Light", "Rigidbody", "Script"] {
+        assert!(names.contains(&n), "{n}");
+    }
+    let (code, env) = zengine(&["schema", "component", "Light"]);
+    assert_eq!(code, 0);
+    let props = &env["data"]["schema"]["properties"];
+    assert_eq!(props["intensity"]["type"], "number");
+    assert!(props["type"]["enum"].as_array().unwrap().iter().any(|v| v == "Point"));
+    let (_, env) = zengine(&["schema", "component", "MeshRenderer"]);
+    assert_eq!(env["data"]["schema"]["properties"]["material"]["x-zengine-assetType"], "Material");
+    let (code, _) = zengine(&["schema", "component", "Nope"]);
+    assert_eq!(code, 11);
+    let (code, env) = zengine(&["schema", "scene"]);
+    assert_eq!(code, 0);
+    assert!(env["data"]["$defs"]["object"].is_object());
+}
+
+#[test]
+fn packages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let pkg = tmp.path().join("LocalPkg");
+    std::fs::create_dir_all(pkg.join("Runtime")).unwrap();
+    std::fs::write(pkg.join("package.json"), r#"{"name":"com.test.local","version":"1.2.0"}"#).unwrap();
+    let spec = format!("com.test.local@file:{}", pkg.display().to_string().replace('\\', "/"));
+    let (code, env) = zengine(&["-p", &r, "package", "add", &spec]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["resolved"][0]["version"], "1.2.0");
+    let (_, env) = zengine(&["-p", &r, "package", "list"]);
+    assert_eq!(env["data"]["dependencies"][0]["name"], "com.test.local");
+    let (code, env) = zengine(&["-p", &r, "package", "add", "com.test.bad@file:../Nowhere"]);
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["errors"][0]["code"], "RESOLVE_FAILED");
+    let manifest = std::fs::read_to_string(root.join("Packages/manifest.json")).unwrap();
+    assert!(!manifest.contains("com.test.bad"), "the manifest is restored: {manifest}");
+    let (code, _) = zengine(&["-p", &r, "package", "remove", "com.test.local"]);
+    assert_eq!(code, 0);
+    let (code, _) = zengine(&["-p", &r, "package", "remove", "com.test.local"]);
+    assert_eq!(code, 11);
+}
+
+#[test]
+fn shaders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = tmp.path().join("bad.hlsl");
+    std::fs::write(&bad, "float4 main(float4 p : POSITION) : SV_Position { return p * missing_thing; }\n").unwrap();
+    let (code, env) = zengine(&["shader", "compile", &p(&bad), "--stage", "vs"]);
+    if env["errors"][0]["code"] == "TOOL_MISSING" {
+        eprintln!("DXC not found (set ZENGINE_DXC): shader compilation not tested");
+        return;
+    }
+    assert_eq!(code, 5, "{env}");
+    assert_eq!(env["errors"][1]["line"], 1);
+    assert!(env["errors"][1]["message"].as_str().unwrap().contains("missing_thing"));
+
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    for kind in ["shader", "shadergraph", "compute"] {
+        let (code, env) = zengine(&["-p", &r, "asset", "create", kind, &format!("Assets/Shaders/New{kind}")]);
+        assert_eq!(code, 0, "{env}");
+    }
+    let (code, env) = zengine(&["-p", &r, "shader", "check"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["shaders"].as_array().unwrap().len(), 3);
 }

@@ -95,6 +95,24 @@ pub enum Cmd {
     /// Drive the editor
     #[command(subcommand)]
     Editor(EditorCmd),
+    /// Scenes: hierarchy, objects, components (offline, on the scene files)
+    #[command(subcommand)]
+    Scene(SceneCmd),
+    /// Prefab assets and instances
+    #[command(subcommand)]
+    Prefab(PrefabCmd),
+    /// Assets: list, inspect, create, move, delete, references, import settings, materials, packages
+    #[command(subcommand)]
+    Asset(AssetCmd),
+    /// JSON Schemas of components and scene files
+    #[command(subcommand)]
+    Schema(SchemaCmd),
+    /// Packages of Packages/manifest.json
+    #[command(subcommand)]
+    Package(PackageCmd),
+    /// Compile and check shaders with DXC
+    #[command(subcommand)]
+    Shader(ShaderCmd),
 }
 
 impl Cmd {
@@ -111,6 +129,12 @@ impl Cmd {
             Cmd::Scripts(s) => ("scripts", Some(s.name())),
             Cmd::Run(_) => ("run", None),
             Cmd::Editor(e) => ("editor", Some(e.name())),
+            Cmd::Scene(c) => ("scene", Some(c.name())),
+            Cmd::Prefab(c) => ("prefab", Some(c.name())),
+            Cmd::Asset(c) => ("asset", Some(c.name())),
+            Cmd::Schema(c) => ("schema", Some(c.name())),
+            Cmd::Package(c) => ("package", Some(c.name())),
+            Cmd::Shader(c) => ("shader", Some(c.name())),
         };
         match sub {
             Some(s) => format!("{group} {s}"),
@@ -358,4 +382,640 @@ impl EditorCmd {
             EditorCmd::Script { .. } => "script",
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------ shared options
+
+#[derive(Args, Debug)]
+pub struct SceneOpt {
+    /// Scene file (Assets/... path or GUID; default: the project's start scene)
+    #[arg(long, value_name = "SCENE")]
+    pub scene: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DryRun {
+    /// Only report what would change; nothing is written
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+// ------------------------------------------------------------------------------------------------ scene
+
+#[derive(Subcommand, Debug)]
+pub enum SceneCmd {
+    /// Every .scene of the project with its GUID and whether it is in the build
+    List,
+    /// Create a scene file (with a .meta)
+    New {
+        /// Path of the scene (Assets/....scene)
+        path: String,
+        /// default: a camera and a directional light; empty: no objects
+        #[arg(long, value_enum, default_value = "default")]
+        template: SceneTemplate,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// The object hierarchy: ids, names, paths, active, tags, component types
+    Tree {
+        /// Scene file (same as --scene)
+        #[arg(value_name = "SCENE", conflicts_with = "scene")]
+        file: Option<String>,
+        #[command(flatten)]
+        s: SceneOpt,
+        /// Levels below the roots to show (0: roots only)
+        #[arg(long, value_name = "N")]
+        depth: Option<usize>,
+        /// Every component with its properties
+        #[arg(long)]
+        components: bool,
+    },
+    /// An object with all its components and properties
+    Get {
+        /// Object id or hierarchy path (Root/Child, Name#2 for the second of that name)
+        object: String,
+        /// Only this component (type, C# class, or Type#2)
+        #[arg(long, value_name = "TYPE")]
+        component: Option<String>,
+        #[command(flatten)]
+        s: SceneOpt,
+    },
+    /// Objects by name pattern, tag and component type
+    Find {
+        /// Name pattern (* and ? wildcards)
+        #[arg(long, value_name = "GLOB")]
+        name: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        /// Component type or C# class the object has
+        #[arg(long, value_name = "TYPE")]
+        component: Option<String>,
+        #[command(flatten)]
+        s: SceneOpt,
+    },
+    /// Create an object; prints its id and path
+    Create {
+        name: String,
+        /// Parent object (default: a root object)
+        #[arg(long, value_name = "OBJECT")]
+        parent: Option<String>,
+        /// Local position x,y,z
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
+        pos: Option<String>,
+        /// Local rotation as Euler angles x,y,z in degrees
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
+        rot: Option<String>,
+        /// Local scale x,y,z
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
+        scale: Option<String>,
+        /// Built-in mesh with its collider, as GameObject > 3D Object does
+        #[arg(long, value_enum)]
+        primitive: Option<Primitive>,
+        /// Component to add (repeatable)
+        #[arg(long = "component", value_name = "TYPE")]
+        components: Vec<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Delete an object and its children
+    Delete {
+        object: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Rename an object
+    Rename {
+        object: String,
+        name: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Move an object under another parent ("/" for the scene root)
+    Reparent {
+        object: String,
+        parent: String,
+        /// Keep the world position, rotation and scale
+        #[arg(long)]
+        keep_world: bool,
+        /// Position among the new siblings (default: last)
+        #[arg(long, value_name = "N")]
+        index: Option<usize>,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Copy an object and its children (placed right after it)
+    Duplicate {
+        object: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Activate or deactivate an object
+    SetActive {
+        object: String,
+        #[arg(action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), value_name = "true|false")]
+        active: bool,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Set an object's tag
+    SetTag {
+        object: String,
+        tag: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Add, remove and edit components
+    #[command(subcommand)]
+    Component(ComponentCmd),
+    /// Check object ids, parents, references, component types and assets; all scenes when none is named
+    Validate {
+        /// Scene file (same as --scene)
+        #[arg(value_name = "SCENE", conflicts_with = "scene")]
+        file: Option<String>,
+        #[command(flatten)]
+        s: SceneOpt,
+    },
+}
+
+impl SceneCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            SceneCmd::List => "list",
+            SceneCmd::New { .. } => "new",
+            SceneCmd::Tree { .. } => "tree",
+            SceneCmd::Get { .. } => "get",
+            SceneCmd::Find { .. } => "find",
+            SceneCmd::Create { .. } => "create",
+            SceneCmd::Delete { .. } => "delete",
+            SceneCmd::Rename { .. } => "rename",
+            SceneCmd::Reparent { .. } => "reparent",
+            SceneCmd::Duplicate { .. } => "duplicate",
+            SceneCmd::SetActive { .. } => "set-active",
+            SceneCmd::SetTag { .. } => "set-tag",
+            SceneCmd::Component(ComponentCmd::Add { .. }) => "component add",
+            SceneCmd::Component(ComponentCmd::Remove { .. }) => "component remove",
+            SceneCmd::Component(ComponentCmd::Set { .. }) => "component set",
+            SceneCmd::Validate { .. } => "validate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SceneTemplate {
+    Default,
+    Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Primitive {
+    Cube,
+    Sphere,
+    Capsule,
+    Cylinder,
+    Plane,
+    Quad,
+}
+
+impl Primitive {
+    pub fn mesh(self) -> &'static str {
+        match self {
+            Primitive::Cube => "Cube",
+            Primitive::Sphere => "Sphere",
+            Primitive::Capsule => "Capsule",
+            Primitive::Cylinder => "Cylinder",
+            Primitive::Plane => "Plane",
+            Primitive::Quad => "Quad",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ComponentCmd {
+    /// Add a component: a type from `zengine schema components`, or a C# class (a Script component)
+    Add {
+        object: String,
+        #[arg(value_name = "TYPE")]
+        type_name: String,
+        /// Properties to set, a JSON object
+        #[arg(long, value_name = "JSON")]
+        props: Option<String>,
+        /// Values the engine reads differently (wrong type) are a warning, not an error
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Remove a component (Type#2 for the second of a type)
+    Remove {
+        object: String,
+        #[arg(value_name = "TYPE")]
+        type_name: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Set properties: `<PROP> <VALUE>` or --props '{...}'. Values are JSON; Assets/... paths in asset fields
+    /// become GUIDs, "@Root/Child" in object fields becomes {"$ref": id}
+    Set {
+        object: String,
+        #[arg(value_name = "TYPE")]
+        type_name: String,
+        prop: Option<String>,
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+        /// Several properties, a JSON object
+        #[arg(long, value_name = "JSON", conflicts_with_all = ["prop", "value"])]
+        props: Option<String>,
+        /// Values the engine reads differently (wrong type) are a warning, not an error
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+// ------------------------------------------------------------------------------------------------ prefab
+
+#[derive(Subcommand, Debug)]
+pub enum PrefabCmd {
+    /// Save an object (with its children) as a prefab asset; the object becomes an instance of it
+    Create {
+        object: String,
+        /// The new asset (Assets/....prefab)
+        out: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Create a variant of a prefab
+    Variant {
+        base: String,
+        /// The new asset (Assets/....prefab)
+        out: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Place an instance of a prefab in the scene; prints its id
+    Instantiate {
+        prefab: String,
+        #[arg(long, value_name = "OBJECT")]
+        parent: Option<String>,
+        /// Local position x,y,z
+        #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true)]
+        pos: Option<String>,
+        /// Name of the instance (default: the prefab's root name)
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Write an instance's changes back to its prefab asset
+    Apply {
+        object: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Drop an instance's overrides (restores removed objects and components)
+    Revert {
+        object: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Turn an instance into plain objects
+    Unpack {
+        object: String,
+        #[command(flatten)]
+        s: SceneOpt,
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+impl PrefabCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            PrefabCmd::Create { .. } => "create",
+            PrefabCmd::Variant { .. } => "variant",
+            PrefabCmd::Instantiate { .. } => "instantiate",
+            PrefabCmd::Apply { .. } => "apply",
+            PrefabCmd::Revert { .. } => "revert",
+            PrefabCmd::Unpack { .. } => "unpack",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ asset
+
+#[derive(Subcommand, Debug)]
+pub enum AssetCmd {
+    /// Assets with path, GUID and type
+    List {
+        /// Asset type (material, scene, prefab, texture, model, script, shader, folder...)
+        #[arg(long = "type", value_name = "TYPE")]
+        asset_type: Option<String>,
+        /// Path pattern (* and ? wildcards; ** across folders), e.g. Assets/Materials/*
+        #[arg(long, value_name = "GLOB")]
+        path: Option<String>,
+    },
+    /// An asset's .meta, import settings and sub-assets (meshes, materials, clips of a model)
+    Info { asset: String },
+    /// Scan the project and create the missing .meta files (new GUIDs)
+    Refresh {
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Create an asset (file and .meta)
+    Create {
+        #[arg(value_enum)]
+        kind: AssetKind,
+        /// Path of the new asset (the extension is added when missing)
+        path: String,
+        /// Material properties, a JSON object (material only)
+        #[arg(long, value_name = "JSON")]
+        props: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Move an asset or folder with its .meta (the GUID stays): to a new path, or into an existing folder
+    Move {
+        src: String,
+        dst: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Rename an asset or folder (the extension is kept)
+    Rename {
+        asset: String,
+        name: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Copy an asset with a new GUID (next to it as "Name 1.ext", or to DST)
+    Duplicate {
+        asset: String,
+        dst: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Delete an asset or folder with its .meta; refuses while other assets reference it
+    Delete {
+        asset: String,
+        /// Delete even when other assets reference it
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Assets that reference this asset
+    Refs { asset: String },
+    /// Assets this asset references
+    Deps {
+        asset: String,
+        /// Also their dependencies
+        #[arg(long)]
+        recursive: bool,
+    },
+    /// Import settings ("importer" in the .meta)
+    #[command(subcommand)]
+    ImportSettings(ImportSettingsCmd),
+    /// Edit materials
+    #[command(subcommand)]
+    Material(MaterialCmd),
+    /// Write assets (files and .meta, GUIDs kept) to a .zenginepackage file
+    ExportPackage {
+        out: PathBuf,
+        /// Assets or folders
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// Also the assets they depend on
+        #[arg(long)]
+        deps: bool,
+    },
+    /// Import a .zenginepackage file (an asset with the same GUID is replaced where it is)
+    ImportPackage {
+        file: PathBuf,
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+impl AssetCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            AssetCmd::List { .. } => "list",
+            AssetCmd::Info { .. } => "info",
+            AssetCmd::Refresh { .. } => "refresh",
+            AssetCmd::Create { .. } => "create",
+            AssetCmd::Move { .. } => "move",
+            AssetCmd::Rename { .. } => "rename",
+            AssetCmd::Duplicate { .. } => "duplicate",
+            AssetCmd::Delete { .. } => "delete",
+            AssetCmd::Refs { .. } => "refs",
+            AssetCmd::Deps { .. } => "deps",
+            AssetCmd::ImportSettings(ImportSettingsCmd::Get { .. }) => "import-settings get",
+            AssetCmd::ImportSettings(ImportSettingsCmd::Set { .. }) => "import-settings set",
+            AssetCmd::Material(MaterialCmd::Set { .. }) => "material set",
+            AssetCmd::Material(MaterialCmd::Shader { .. }) => "material shader",
+            AssetCmd::ExportPackage { .. } => "export-package",
+            AssetCmd::ImportPackage { .. } => "import-package",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum AssetKind {
+    Folder,
+    Material,
+    Scene,
+    Prefab,
+    Script,
+    Shader,
+    Shadergraph,
+    Compute,
+    Controller,
+    Animation,
+    Text,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ImportSettingsCmd {
+    /// The "importer" object of an asset's .meta (defaults for textures when it has none)
+    Get { asset: String },
+    /// Merge keys into the "importer" object (JSON object); the asset is reimported when next used
+    Set {
+        asset: String,
+        json: String,
+        /// Replace the whole object instead of merging keys
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MaterialCmd {
+    /// Set a material property (color, metallic, albedoMap, ...; a custom shader's own properties by name)
+    Set {
+        material: String,
+        prop: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        /// Write values the material would read differently (clamped, wrong type)
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Set a material's shader: Standard, Unlit, or a .shader / .shadergraph asset
+    Shader {
+        material: String,
+        shader: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+// ------------------------------------------------------------------------------------------------ schema
+
+#[derive(Subcommand, Debug)]
+pub enum SchemaCmd {
+    /// Component types that can be added (and the Transform / Script specials)
+    Components,
+    /// JSON Schema of a component's properties (types, ranges, defaults, asset types)
+    Component {
+        #[arg(value_name = "TYPE")]
+        type_name: String,
+    },
+    /// JSON Schema of .scene and .prefab files
+    Scene,
+}
+
+impl SchemaCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            SchemaCmd::Components => "components",
+            SchemaCmd::Component { .. } => "component",
+            SchemaCmd::Scene => "scene",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ package
+
+#[derive(Subcommand, Debug)]
+pub enum PackageCmd {
+    /// Dependencies of Packages/manifest.json and what they resolved to
+    List,
+    /// Add a dependency (NAME, NAME@VERSION, or NAME@<file:path | git URL>) and resolve
+    Add {
+        #[arg(value_name = "NAME[@VERSION]")]
+        spec: String,
+        /// Registry (folder or http(s) URL with index.json) to take this package from
+        #[arg(long, value_name = "URL")]
+        registry: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Remove a dependency and resolve
+    Remove {
+        name: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Resolve the manifest: fetch packages, write packages-lock.json and the mounts
+    Resolve {
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+impl PackageCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            PackageCmd::List => "list",
+            PackageCmd::Add { .. } => "add",
+            PackageCmd::Remove { .. } => "remove",
+            PackageCmd::Resolve { .. } => "resolve",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ shader
+
+#[derive(Subcommand, Debug)]
+pub enum ShaderCmd {
+    /// Compile a shader with DXC: .shader, .shadergraph, .compute (every entry), or .hlsl (--entry, --stage)
+    Compile {
+        /// Shader file: an Assets/... path or a file path
+        file: String,
+        /// Entry point (default: the shader's own; "main" for .hlsl)
+        #[arg(long)]
+        entry: Option<String>,
+        /// Stage of --entry (needed for .hlsl)
+        #[arg(long, value_enum)]
+        stage: Option<ShaderStage>,
+        /// Preprocessor define or shader keyword, NAME or NAME=VALUE (repeatable)
+        #[arg(long = "define", value_name = "NAME[=VALUE]")]
+        defines: Vec<String>,
+    },
+    /// Compile every .shader, .shadergraph and .compute of the project
+    Check,
+    /// The compiled shader cache
+    #[command(subcommand)]
+    Cache(ShaderCacheCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ShaderCacheCmd {
+    /// Delete the compiled shader cache (%LOCALAPPDATA%/ZEngine/ShaderCache)
+    Clear {
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+impl ShaderCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            ShaderCmd::Compile { .. } => "compile",
+            ShaderCmd::Check => "check",
+            ShaderCmd::Cache(ShaderCacheCmd::Clear { .. }) => "cache clear",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ShaderStage {
+    Vs,
+    Ps,
+    Cs,
 }
