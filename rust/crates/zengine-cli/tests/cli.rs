@@ -114,6 +114,17 @@ fn project_lifecycle() {
     let (_, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "buildScenes.0.path"]);
     assert_eq!(env["data"]["value"], "Assets/Scenes/Main.scene");
 
+    // Numeric segments name string keys in objects ("layers": {"0": "Default", ...}).
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "layers.0"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["value"], "Default");
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "layers.8", "Enemies"]);
+    assert_eq!(code, 0, "{env}");
+    let (_, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "layers.8"]);
+    assert_eq!(env["data"]["value"], "Enemies");
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "layers.40", "Nope"]);
+    assert_eq!(code, 10, "layer 40 is out of range: {env}");
+
     // Validation: clean, then a broken asset reference (exit 10).
     let (code, env) = zengine(&["-p", &p(&root), "project", "validate"]);
     assert_eq!(code, 0, "{env}");
