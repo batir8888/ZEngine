@@ -26,7 +26,9 @@ pub fn run(g: &Global, cmd: &SceneCmd, _out: &Out) -> CliResult<Report> {
     match cmd {
         SceneCmd::List => list(g),
         SceneCmd::New { path, template, w } => new(g, path, *template, w),
-        SceneCmd::Tree { file, s, depth, components } => tree(g, file.as_deref().or(s.scene.as_deref()), *depth, *components),
+        SceneCmd::Tree { file, s, depth, components } => {
+            tree(g, file.as_deref().or(s.scene.as_deref()), *depth, *components)
+        }
         SceneCmd::Get { object, component, s } => get(g, object, component.as_deref(), s),
         SceneCmd::Find { name, tag, component, s } => find(g, name.as_deref(), tag.as_deref(), component.as_deref(), s),
         SceneCmd::Create { name, parent, pos, rot, scale, primitive, components, tag, s, w } => {
@@ -396,8 +398,13 @@ fn tree_node(ws: &Workspace, scene: &mut Scene, go: ObjectId, depth: Option<usiz
 
 fn tree_text(scene: &Scene, go: ObjectId, indent: usize, depth: Option<usize>, out: &mut String) {
     let o = scene.get(go).expect("live");
-    let comps: Vec<String> =
-        scene.get(go).map(|g| g.components().to_vec()).unwrap_or_default().iter().map(|&c| display_type(scene, c)).collect();
+    let comps: Vec<String> = scene
+        .get(go)
+        .map(|g| g.components().to_vec())
+        .unwrap_or_default()
+        .iter()
+        .map(|&c| display_type(scene, c))
+        .collect();
     let flags = format!(
         "{}{}{}",
         if o.active_self() { "" } else { " (inactive)" },
@@ -425,12 +432,8 @@ fn list(g: &Global) -> CliResult<Report> {
         let guid = r.guid.to_string();
         let build = in_build.contains(&r.path);
         let start = r.path == s.start_scene;
-        human += &format!(
-            "{}{}{}\n",
-            r.path,
-            if start { "  (start)" } else { "" },
-            if build { "  (in build)" } else { "" }
-        );
+        human +=
+            &format!("{}{}{}\n", r.path, if start { "  (start)" } else { "" }, if build { "  (in build)" } else { "" });
         scenes.push(json!({"path": r.path, "guid": ws.guid_json(&r.path, &guid), "inBuild": build, "start": start}));
     }
     if scenes.is_empty() {
@@ -742,7 +745,11 @@ fn validate(g: &Global, scene: Option<&str>) -> CliResult<Report> {
     for r in &results {
         for (k, level) in [("errors", "error"), ("warnings", "warning")] {
             for x in r[k].as_array().into_iter().flatten() {
-                human += &format!("{level:<7} {}: {}\n", r["scene"].as_str().unwrap_or(""), x["message"].as_str().unwrap_or(""));
+                human += &format!(
+                    "{level:<7} {}: {}\n",
+                    r["scene"].as_str().unwrap_or(""),
+                    x["message"].as_str().unwrap_or("")
+                );
             }
         }
     }

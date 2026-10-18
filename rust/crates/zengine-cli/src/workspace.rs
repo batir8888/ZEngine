@@ -197,7 +197,10 @@ impl Workspace {
         } else {
             let path = self.project_path(head);
             self.db.find_by_path(&path).ok_or_else(|| {
-                CliError::new(Kind::NotFound, format!("No asset '{path}' (paths start with Assets/; see `zengine asset list`)"))
+                CliError::new(
+                    Kind::NotFound,
+                    format!("No asset '{path}' (paths start with Assets/; see `zengine asset list`)"),
+                )
             })?
         };
         Ok(AssetRef {
@@ -223,7 +226,11 @@ impl Workspace {
                 _ => &[],
             };
             if !known.is_empty() && !known.contains(&name) {
-                warnings.push(format!("'{v}' is not a built-in {}; known: {}", expected.unwrap_or(""), known.join(", ")));
+                warnings.push(format!(
+                    "'{v}' is not a built-in {}; known: {}",
+                    expected.unwrap_or(""),
+                    known.join(", ")
+                ));
             }
             return Ok(v.to_owned());
         }
@@ -297,7 +304,8 @@ impl Workspace {
         if let Some(d) = b.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        std::fs::rename(&a, &b).map_err(|e| CliError::new(Kind::Internal, format!("Cannot move {from} to {to}: {e}")))?;
+        std::fs::rename(&a, &b)
+            .map_err(|e| CliError::new(Kind::Internal, format!("Cannot move {from} to {to}: {e}")))?;
         let (ma, mb) = (meta_of(&a), meta_of(&b));
         if ma.exists() {
             std::fs::rename(&ma, &mb)
@@ -404,10 +412,8 @@ pub fn object_path(scene: &Scene, id: ObjectId) -> String {
     while let Some(g) = cur {
         let parent = scene.transform(g).parent();
         let name = scene.get(g).map(|o| o.name.clone()).unwrap_or_default();
-        let same: Vec<ObjectId> = children_of(scene, parent)
-            .into_iter()
-            .filter(|&s| scene.get(s).is_some_and(|o| o.name == name))
-            .collect();
+        let same: Vec<ObjectId> =
+            children_of(scene, parent).into_iter().filter(|&s| scene.get(s).is_some_and(|o| o.name == name)).collect();
         let n = same.iter().position(|&s| s == g).unwrap_or(0);
         parts.push(if n == 0 { name } else { format!("{name}#{}", n + 1) });
         cur = parent;
@@ -443,7 +449,9 @@ pub fn find_object(scene: &Scene, addr: &str) -> CliResult<ObjectId> {
             None => {
                 return err(
                     Kind::NotFound,
-                    format!("No object '{addr}' in the scene (address objects by id or path; see `zengine scene tree`)"),
+                    format!(
+                        "No object '{addr}' in the scene (address objects by id or path; see `zengine scene tree`)"
+                    ),
                 );
             }
         }

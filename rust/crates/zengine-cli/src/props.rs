@@ -275,8 +275,9 @@ fn numbers(v: &Json) -> Option<Vec<f64>> {
 fn object_value(scene: &Scene, v: &Json, warnings: &mut Vec<String>) -> CliResult<Json> {
     let id = match v {
         Json::Null => 0,
-        Json::Number(n) => n.as_u64().ok_or_else(|| CliError::new(Kind::Usage, format!("{v} is not an object id")))?
-            as ObjectId,
+        Json::Number(n) => {
+            n.as_u64().ok_or_else(|| CliError::new(Kind::Usage, format!("{v} is not an object id")))? as ObjectId
+        }
         Json::String(s) => find_object(scene, s)?,
         Json::Object(o) => match o.get("$ref").and_then(Json::as_u64) {
             Some(id) => id as ObjectId,
@@ -520,7 +521,10 @@ pub fn set_props(
         if !crate::cmd::same_value(&got, want) {
             let msg = format!("The engine read '{k}' as {got}, not {want}");
             if !force {
-                return err(Kind::ValidationFailed, format!("{msg}; nothing written (--force keeps it)"));
+                return err(
+                    Kind::ValidationFailed,
+                    format!("{msg}; nothing written (--force saves what the engine read)"),
+                );
             }
             warnings.push(msg);
         }

@@ -91,10 +91,8 @@ fn list(root: &Path, pm: &PackageManager) -> CliResult<Report> {
     let lock = read_json(&root.join("Packages").join("packages-lock.json"))
         .and_then(|l| l.get("dependencies").cloned())
         .unwrap_or_else(|| json!({}));
-    let mounts: Map<String, Json> = PackageManager::read_mounts(root)
-        .into_iter()
-        .map(|(n, d)| (n, json!(d.display().to_string())))
-        .collect();
+    let mounts: Map<String, Json> =
+        PackageManager::read_mounts(root).into_iter().map(|(n, d)| (n, json!(d.display().to_string()))).collect();
     let mut human = String::new();
     let deps: Vec<Json> = m["dependencies"]
         .as_object()
@@ -103,7 +101,11 @@ fn list(root: &Path, pm: &PackageManager) -> CliResult<Report> {
         .map(|(name, spec)| {
             let locked = lock.get(name).cloned().unwrap_or(Json::Null);
             let version = locked.get("version").and_then(Json::as_str).unwrap_or("");
-            human += &format!("{name} {}{}\n", spec.as_str().unwrap_or(""), if version.is_empty() { String::new() } else { format!(" -> {version}") });
+            human += &format!(
+                "{name} {}{}\n",
+                spec.as_str().unwrap_or(""),
+                if version.is_empty() { String::new() } else { format!(" -> {version}") }
+            );
             json!({"name": name, "spec": spec, "locked": locked, "mounted": mounts.get(name)})
         })
         .collect();
@@ -155,25 +157,28 @@ fn add(root: &Path, pm: &mut PackageManager, spec: &str, registry: Option<&str>,
         None => {
             let v = pm.latest_version(&name);
             if v.is_empty() {
-                return err(Kind::NotFound, format!("No registry offers '{name}'; give NAME@VERSION (or a file: / git URL)"));
+                return err(
+                    Kind::NotFound,
+                    format!("No registry offers '{name}'; give NAME@VERSION (or a file: / git URL)"),
+                );
             }
             v
         }
     };
     let old = m["dependencies"].get(&name).cloned();
     m["dependencies"][&name] = json!(version);
-    change(
-        root,
-        pm,
-        &m,
-        dry_run,
-        json!({"name": name, "spec": version, "old": old}),
-        format!("Added {name}@{version}"),
-    )
+    change(root, pm, &m, dry_run, json!({"name": name, "spec": version, "old": old}), format!("Added {name}@{version}"))
 }
 
 /// Writes the manifest and resolves it; on failure the previous manifest is restored.
-fn change(root: &Path, pm: &mut PackageManager, m: &Json, dry_run: bool, mut data: Json, human: String) -> CliResult<Report> {
+fn change(
+    root: &Path,
+    pm: &mut PackageManager,
+    m: &Json,
+    dry_run: bool,
+    mut data: Json,
+    human: String,
+) -> CliResult<Report> {
     if dry_run {
         data["dryRun"] = json!(true);
         data["manifest"] = m.clone();

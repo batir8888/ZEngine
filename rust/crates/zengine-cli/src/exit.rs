@@ -71,9 +71,12 @@ impl Kind {
 
     pub fn exit_code(self) -> i32 {
         match self {
-            Kind::Internal | Kind::AlreadyExists | Kind::ToolMissing | Kind::RunFailed | Kind::ChecksFailed | Kind::ResolveFailed => {
-                1
-            }
+            Kind::Internal
+            | Kind::AlreadyExists
+            | Kind::ToolMissing
+            | Kind::RunFailed
+            | Kind::ChecksFailed
+            | Kind::ResolveFailed => 1,
             Kind::Usage => 2,
             Kind::ProjectNotFound | Kind::ProjectInvalid => 3,
             Kind::ProjectLocked => 4,

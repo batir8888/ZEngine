@@ -15,9 +15,9 @@ pub fn run(cmd: &SchemaCmd) -> CliResult<Report> {
     match cmd {
         SchemaCmd::Components => components(),
         SchemaCmd::Component { type_name } => component(type_name),
-        SchemaCmd::Scene => Ok(Report::new(scene_schema()).human(
-            serde_json::to_string_pretty(&scene_schema()).unwrap_or_default(),
-        )),
+        SchemaCmd::Scene => {
+            Ok(Report::new(scene_schema()).human(serde_json::to_string_pretty(&scene_schema()).unwrap_or_default()))
+        }
     }
 }
 
@@ -54,10 +54,20 @@ fn components() -> CliResult<Report> {
 
 fn component(name: &str) -> CliResult<Report> {
     let (props, family, can_disable, note) = if name == Transform::TYPE_NAME {
-        (describe_transform(Transform::default()), None, false, Some("Rotation also accepts Euler angles [x, y, z] in degrees"))
+        (
+            describe_transform(Transform::default()),
+            None,
+            false,
+            Some("Rotation also accepts Euler angles [x, y, z] in degrees"),
+        )
     } else if name == "Script" {
         let mut s = ScriptComponent::default();
-        (describe(&mut s), None, true, Some("Fields of C# scripts are only known when the scripts run; set them by name"))
+        (
+            describe(&mut s),
+            None,
+            true,
+            Some("Fields of C# scripts are only known when the scripts run; set them by name"),
+        )
     } else {
         let Some(mut c) = ComponentRegistry::create(name) else {
             let mut known = vec!["Transform".to_string()];
@@ -89,7 +99,8 @@ fn component(name: &str) -> CliResult<Report> {
 }
 
 fn scene_schema() -> Json {
-    let num_array = |n: usize, min: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": min, "maxItems": n});
+    let num_array =
+        |n: usize, min: usize| json!({"type": "array", "items": {"type": "number"}, "minItems": min, "maxItems": n});
     let component = json!({
         "type": "object",
         "required": ["type", "props"],
