@@ -617,7 +617,7 @@ impl EditorApp {
     /// Builds the player into `out_dir`: (success, message). The report is kept and saved to
     /// Library/LastBuildReport.json.
     pub fn build_player(&mut self, out_dir: &Path) -> (bool, String) {
-        let development = self.engine.settings().development_build;
+        let development = self.engine.settings().development_build || self.args.development_build;
         let report = self.run_build(out_dir, development);
         let lib = self.project_root.join("Library");
         let _ = std::fs::create_dir_all(&lib);

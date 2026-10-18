@@ -353,6 +353,10 @@ pub struct Args {
     pub frames: i32,
     pub play: bool,
     pub build: PathBuf,
+    /// `--development-build`: the `--build` makes a development player whatever the Build Settings say.
+    pub development_build: bool,
+    /// `--log-file <path>`: the log goes there instead of the user folder / the project's Logs/editor.log.
+    pub log_file: PathBuf,
     pub create_project: PathBuf,
     pub run_tests: bool,
     pub test_platform: String,
@@ -392,6 +396,8 @@ impl Args {
                 "--frames" => a.frames = next().parse().unwrap_or(-1),
                 "--play" => a.play = true,
                 "--build" => a.build = next().into(),
+                "--development-build" => a.development_build = true,
+                "--log-file" | "-logFile" => a.log_file = next().into(),
                 "--create-project" => a.create_project = next().into(),
                 "--run-tests" => a.run_tests = true,
                 "--test-platform" => a.test_platform = next(),
@@ -892,11 +898,17 @@ impl EditorApp {
             &format!("ZEngine Editor {EDITOR_VERSION}"),
             None,
         );
-        let _ = log::set_file(Some(&platform::user_data_dir().join("editor.log")));
+        let log_file = if self.args.log_file.as_os_str().is_empty() {
+            platform::user_data_dir().join("editor.log")
+        } else {
+            self.args.log_file.clone()
+        };
+        let _ = log::set_file(Some(&log_file));
 
         // Batch modes (no window, for CI):
         //   zengine-editor --create-project <dir>
-        //   zengine-editor --project <dir> --build <outDir>
+        //   zengine-editor --project <dir> --build <outDir> [--development-build]
+        // Any mode: --log-file <path> (the log file instead of the user folder / <project>/Logs/editor.log).
         //   zengine-editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
         //                [--test-results file.xml]          exit code: 0 passed, 2 failed tests, 3 could not run
         //   zengine-editor --project <dir> --execute-method Namespace.Class.Method   (exit code from EditorApplication.Exit)
@@ -1128,7 +1140,7 @@ impl EditorApp {
             _ => {}
         }
         self.project_root = root.to_path_buf();
-        if !self.ephemeral {
+        if !self.ephemeral && self.args.log_file.as_os_str().is_empty() {
             let _ = log::set_file(Some(&root.join("Logs").join("editor.log")));
         }
         let managed = self.managed_dir();

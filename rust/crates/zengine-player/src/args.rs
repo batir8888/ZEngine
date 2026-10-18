@@ -7,6 +7,7 @@
 //!              [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
 //!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: unlimited)
 //!              [--show-fps] [--fullscreen]
+//!              [--no-audio] [--log-file <path>]
 //! ```
 
 use std::ffi::OsString;
@@ -45,6 +46,10 @@ pub struct Args {
     pub show_fps: bool,
     /// Start in (borderless) fullscreen.
     pub fullscreen: bool,
+    /// No audio device (silent automated runs).
+    pub no_audio: bool,
+    /// Log file instead of `<project>/Logs/player.log` (`server.log`).
+    pub log_file: PathBuf,
 }
 
 impl Args {
@@ -66,6 +71,8 @@ impl Args {
             fps: None,
             show_fps: false,
             fullscreen: false,
+            no_audio: false,
+            log_file: PathBuf::new(),
         }
     }
 
@@ -106,6 +113,8 @@ impl Args {
                 "--warmup" => int(&mut it, &mut a.warmup),
                 "--show-fps" => a.show_fps = true,
                 "--fullscreen" => a.fullscreen = true,
+                "--no-audio" => a.no_audio = true,
+                "--log-file" | "-logFile" => a.log_file = next(&mut it).into(),
                 "--fps" => {
                     let mut n = a.fps.unwrap_or(0);
                     int(&mut it, &mut n);

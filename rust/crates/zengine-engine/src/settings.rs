@@ -129,6 +129,37 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 }
 
 impl ProjectSettings {
+    /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
+    pub const KEYS: [&'static str; 27] = [
+        "productName",
+        "companyName",
+        "version",
+        "startScene",
+        "scriptSolution",
+        "scriptingDefines",
+        "reloadScriptsOnPlay",
+        "audioMixer",
+        "buildScenes",
+        "developmentBuild",
+        "serverBuild",
+        "buildTarget",
+        "buildOutput",
+        "maxRealVoices",
+        "sortingLayers",
+        "transparencySortMode",
+        "navAreas",
+        "transparencySortAxis",
+        "tags",
+        "executionOrder",
+        "gravity2D",
+        "gravity",
+        "fixedTimestep",
+        "shadowCascades",
+        "shadowDistance",
+        "layers",
+        "collisionMatrix",
+    ];
+
     pub fn default_layer_names() -> [String; 32] {
         let mut n: [String; 32] = std::array::from_fn(|_| String::new());
         n[0] = "Default".into();

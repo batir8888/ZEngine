@@ -2,6 +2,7 @@
 # Builds the editor and the player and lays out a relocatable folder (default: dist/) the way the editor and the
 # player look for their files next to the executable:
 #   zengine-editor(.exe), zengine-player(.exe)   the Rust binaries
+#   zengine(.exe)                                 the command line (zengine-cli)
 #   managed/        ZEngine.dll and Roslyn (C# scripting; ReadyToRun-precompiled unless -NoReadyToRun)
 #   packages/       built-in packages
 #   fonts/          DefaultFont.ttf (the default runtime UI font)
@@ -19,8 +20,8 @@ $isWin = [System.Environment]::OSVersion.Platform -eq "Win32NT"
 $exe = if ($isWin) { ".exe" } else { "" }
 $rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux-x64" }
 
-Write-Host "=== Rust: zengine-editor, zengine-player ($Config)"
-$cargoArgs = @("build", "-p", "zengine-editor", "-p", "zengine-player")
+Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config)"
+$cargoArgs = @("build", "-p", "zengine-editor", "-p", "zengine-player", "-p", "zengine-cli")
 # Release uses the dist profile (fat LTO, see rust/Cargo.toml).
 if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
 Push-Location (Join-Path $root "rust")
@@ -31,7 +32,7 @@ try {
 $target = Join-Path $root ("rust/target/" + $(if ($Config -eq "Release") { "dist" } else { "debug" }))
 
 New-Item -ItemType Directory -Force $Prefix | Out-Null
-foreach ($name in "zengine-editor", "zengine-player") {
+foreach ($name in "zengine-editor", "zengine-player", "zengine") {
     Copy-Item -Force (Join-Path $target "$name$exe") $Prefix
 }
 

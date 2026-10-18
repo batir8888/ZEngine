@@ -249,9 +249,9 @@
 
 | ID | Статус | Комментарий |
 |---|---|---|
-| FR-CLI-01 | ◐ | `zengine-editor --build`, `--create-project`, `--run-tests`, `--execute-method` без окна (диалоги отвечают «OK»); `zengine-player --headless` |
-| FR-CLI-02 | ◐ | `--project`, `--scene`, `--frames`, `--screenshot`, `--build`, `--create-project`, `--test-script`, `--run-tests`, `--test-platform`, `--test-filter`, `--test-results`, `--execute-method` |
-| FR-CLI-03 | ✓ | Код выхода 0/1/2 |
+| FR-CLI-01 | ◐ | Утилита `zengine` ([CLI.md](CLI.md)): `project`, `build`, `test run`, `scripts exec`, `run`, `editor script` без окна; под ней `zengine-editor --build`, `--create-project`, `--run-tests`, `--execute-method` (диалоги отвечают «OK») и `zengine-player --headless` |
+| FR-CLI-02 | ◐ | `--project`, `--scene`, `--frames`, `--screenshot`, `--build`, `--development-build`, `--create-project`, `--test-script`, `--run-tests`, `--test-platform`, `--test-filter`, `--test-results`, `--execute-method`, `--log-file`; `zengine project upgrade` (обновление проекта). Нет: экспорт пакета и реестр из командной строки (этап 2 [CLI-PLAN.md](CLI-PLAN.md)); лицензии и телеметрии в движке нет |
+| FR-CLI-03 | ✓ | `zengine`: единая таблица кодов (5 — ошибки компиляции, 6 — тесты, 7 — сборка, 4 — проект открыт в редакторе, 9 — таймаут…) и JSON-конверт с токеном ошибки; сами editor/player: 0/1/2/3, плеер — 101 при панике |
 | FR-CLI-04, 05 | ✗ | |
 
 ## 4.27 Совместимость C# API с Unity

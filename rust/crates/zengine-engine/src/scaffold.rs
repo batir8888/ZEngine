@@ -203,6 +203,12 @@ pub fn is_project_directory(root: &Path) -> bool {
 /// Creates a new project: folders, settings, version, package manifest, .gitignore, template scripts and two
 /// scenes (Main with scripts attached, Physics with rigid bodies).
 pub fn create_project_on_disk(root: &Path, name: &str) -> bool {
+    create_project_from_template(root, name, true)
+}
+
+/// Creates a new project. `demo` adds the template scripts (attached in Main) and the Physics scene; without it the
+/// project has an empty Scripts folder and a Main scene with a camera, a light and a few primitives.
+pub fn create_project_from_template(root: &Path, name: &str, demo: bool) -> bool {
     for d in [
         root.join("Assets").join("Scenes"),
         root.join("Assets").join("Scripts"),
@@ -223,16 +229,21 @@ pub fn create_project_on_disk(root: &Path, name: &str) -> bool {
     write(&root.join("Packages").join("manifest.json"), "{\n  \"dependencies\": {}\n}\n");
     write(&root.join(".gitignore"), "/Library/\n/Logs/\n/Temp/\n/UserSettings/\n/Build/\n*.sln\n*.slnx\n*.csproj\n");
     let scripts = root.join("Assets").join("Scripts");
-    write(&scripts.join("Spinner.cs"), SPINNER_CS);
-    write(&scripts.join("Bobbing.cs"), BOBBING_CS);
-    write(&scripts.join("FlyCamera.cs"), FLY_CAMERA_CS);
+    if demo {
+        write(&scripts.join("Spinner.cs"), SPINNER_CS);
+        write(&scripts.join("Bobbing.cs"), BOBBING_CS);
+        write(&scripts.join("FlyCamera.cs"), FLY_CAMERA_CS);
+    }
 
     register_builtin_components();
     let mut scene = Scene::new();
     scene.name = "Main".into();
-    populate_default_scene(&mut scene, true);
+    populate_default_scene(&mut scene, demo);
     if !save(&mut scene, &root.join("Assets").join("Scenes").join("Main.scene")) {
         return false;
+    }
+    if !demo {
+        return true;
     }
     write(&scripts.join("Launcher.cs"), LAUNCHER_CS);
     save(&mut physics_scene(), &root.join("Assets").join("Scenes").join("Physics.scene"))
