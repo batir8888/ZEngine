@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use zengine_assets::{AssetDatabase, AssetType, BUILTIN_MATERIALS, BUILTIN_MESHES, BUILTIN_TEXTURES, prefab};
 use zengine_core::{Guid, Json, ObjectId};
@@ -34,6 +35,18 @@ pub struct Workspace {
     temp_metas: Vec<PathBuf>,
     /// Project paths of assets that got a .meta (write access).
     created: Vec<String>,
+}
+
+/// .meta files a writing command created when it opened the project; removed again when the command fails before
+/// writing anything ([`discard_new_metas`]).
+static NEW_METAS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Removes the .meta files created by [`Workspace::open`] for writing (the command failed, nothing refers to them).
+pub fn discard_new_metas() {
+    let metas = std::mem::take(&mut *NEW_METAS.lock().unwrap_or_else(|e| e.into_inner()));
+    for m in metas {
+        let _ = std::fs::remove_file(m);
+    }
 }
 
 fn meta_of(p: &Path) -> PathBuf {
@@ -105,6 +118,7 @@ impl Workspace {
                 Access::Write => {
                     if meta.exists() {
                         ws.created.push(path);
+                        NEW_METAS.lock().unwrap_or_else(|e| e.into_inner()).push(meta);
                     }
                 }
             }
