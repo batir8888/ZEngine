@@ -292,6 +292,35 @@ impl ProjectSettings {
         Json::Object(j)
     }
 
+    /// [`ProjectSettings::to_json`] plus the keys it leaves out at their defaults, so every key in
+    /// [`ProjectSettings::KEYS`] is present.
+    pub fn to_json_full(&self) -> Json {
+        let mut j = self.to_json();
+        let m = j.as_object_mut().expect("to_json returns an object");
+        let a = self.transparency_sort_axis;
+        let bs: Vec<Json> = self.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
+        let order: Map<String, Json> = self.execution_order.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let rest = [
+            ("executionOrder", Json::Object(order)),
+            ("tags", json!(self.tags)),
+            ("sortingLayers", json!(self.sorting_layers)),
+            ("transparencySortMode", json!(self.transparency_sort_mode)),
+            ("transparencySortAxis", json!([f(a.x), f(a.y), f(a.z)])),
+            ("audioMixer", json!(self.audio_mixer)),
+            ("buildScenes", Json::Array(bs)),
+            ("developmentBuild", json!(self.development_build)),
+            ("serverBuild", json!(self.server_build)),
+            ("buildTarget", json!(self.build_target)),
+            ("buildOutput", json!(self.build_output)),
+            ("shadowCascades", json!(self.shadow_cascades)),
+            ("shadowDistance", f(self.shadow_distance)),
+        ];
+        for (k, v) in rest {
+            m.entry(k).or_insert(v);
+        }
+        j
+    }
+
     /// Reads settings; missing or malformed keys keep their defaults, values are clamped like C++.
     pub fn from_json(j: &Json) -> Self {
         let mut s = Self::default();
