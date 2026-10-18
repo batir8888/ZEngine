@@ -158,11 +158,13 @@ fn parse_key(key: &str) -> CliResult<Vec<Seg>> {
         .collect())
 }
 
+// A number indexes an array, or names a string key in an object ("layers": {"0": "Default", ...}).
 fn lookup<'a>(mut j: &'a Json, path: &[Seg]) -> Option<&'a Json> {
     for s in path {
-        j = match s {
-            Seg::Key(k) => j.get(k)?,
-            Seg::Index(i) => j.get(*i)?,
+        j = match (s, j) {
+            (Seg::Key(k), _) => j.get(k)?,
+            (Seg::Index(i), Json::Object(m)) => m.get(&i.to_string())?,
+            (Seg::Index(i), _) => j.get(*i)?,
         };
     }
     Some(j)
@@ -170,9 +172,10 @@ fn lookup<'a>(mut j: &'a Json, path: &[Seg]) -> Option<&'a Json> {
 
 fn lookup_mut<'a>(mut j: &'a mut Json, path: &[Seg]) -> Option<&'a mut Json> {
     for s in path {
-        j = match s {
-            Seg::Key(k) => j.get_mut(k)?,
-            Seg::Index(i) => j.get_mut(*i)?,
+        j = match (s, j) {
+            (Seg::Key(k), j) => j.get_mut(k)?,
+            (Seg::Index(i), Json::Object(m)) => m.get_mut(&i.to_string())?,
+            (Seg::Index(i), j) => j.get_mut(*i)?,
         };
     }
     Some(j)
@@ -229,6 +232,7 @@ fn settings_set(root: &Path, key: &str, value: &str, dry_run: bool, force: bool)
         .ok_or_else(|| CliError::new(Kind::NotFound, format!("No setting '{key}'")))?;
     let old = match (last, parent) {
         (Seg::Key(k), Json::Object(m)) => m.insert(k.clone(), new_value.clone()),
+        (Seg::Index(i), Json::Object(m)) => m.insert(i.to_string(), new_value.clone()),
         (Seg::Index(i), Json::Array(a)) if *i < a.len() => Some(std::mem::replace(&mut a[*i], new_value.clone())),
         (Seg::Index(i), Json::Array(a)) if *i == a.len() => {
             a.push(new_value.clone());
