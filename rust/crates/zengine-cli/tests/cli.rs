@@ -43,6 +43,14 @@ fn manifest_lists_commands_and_exit_codes() {
     let (code, env) = zengine(&["commands"]);
     assert_eq!(code, 0);
     let cmds = env["data"]["commands"].as_array().unwrap();
+    for c in cmds {
+        let name = c["name"].as_str().unwrap();
+        let group = name.split(' ').next().unwrap();
+        if c["writes"] == true && ["scene", "prefab", "asset", "package", "shader"].contains(&group) {
+            let dry = c["args"].as_array().unwrap().iter().any(|a| a["long"] == "--dry-run");
+            assert!(dry, "`{name}` writes but has no --dry-run");
+        }
+    }
     let names: Vec<&str> = cmds.iter().map(|c| c["name"].as_str().unwrap()).collect();
     for n in ["project new", "project settings set", "build", "test run", "run", "editor script"] {
         assert!(names.contains(&n), "{n} missing from {names:?}");
@@ -253,7 +261,7 @@ fn component_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let root = new_project(tmp.path());
     let r = p(&root);
-    let before = std::fs::read(root.join("Assets/Scenes/Main.scene")).unwrap();
+    let before = snapshot(&root);
     let cases: [(&[&str], i32, &str); 6] = [
         (&["scene", "component", "set", "Cube", "MeshRenderer", "materal", "builtin:Red"], 11, "NOT_FOUND"),
         (&["scene", "component", "set", "Cube", "Transform", "position", "\"up\""], 10, "VALIDATION_FAILED"),
@@ -269,7 +277,7 @@ fn component_errors() {
         assert_eq!(code, want, "{args:?}: {env}");
         assert_eq!(env["errors"][0]["code"], token, "{args:?}");
     }
-    assert_eq!(std::fs::read(root.join("Assets/Scenes/Main.scene")).unwrap(), before, "failed edits must not write");
+    assert!(snapshot(&root) == before, "failed edits must not write (not even .meta files)");
 
     // Euler angles for rotations, asset paths for asset fields.
     let (code, env) = zengine(&["-p", &r, "scene", "component", "set", "Cube", "Transform", "rotation", "[0,90,0]"]);

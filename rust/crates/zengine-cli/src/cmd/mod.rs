@@ -13,10 +13,24 @@ mod shader;
 pub(crate) use project::{collect_refs, files_with_ext as walk_files, read_json, same_value, walk_all};
 
 use crate::cli::{Cli, Cmd};
-use crate::exit::CliResult;
+use crate::exit::{CliResult, Kind};
 use crate::output::{Out, Report};
 
 pub fn run(cli: &Cli, out: &Out) -> CliResult<Report> {
+    let r = dispatch(cli, out);
+    // A command that failed before writing leaves the project as it was, without the .meta files it created.
+    if let Err(e) = &r
+        && matches!(
+            e.kind,
+            Kind::Usage | Kind::NotFound | Kind::ValidationFailed | Kind::AlreadyExists | Kind::ProjectInvalid
+        )
+    {
+        crate::workspace::discard_new_metas();
+    }
+    r
+}
+
+fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
     let g = &cli.global;
     match &cli.command {
         Cmd::Version => meta::version(),

@@ -30,7 +30,13 @@ pub fn run(g: &Global, cmd: &PackageCmd) -> CliResult<Report> {
             };
             change(&root, &mut pm, &m, w.dry_run, json!({"name": name, "removed": old}), format!("Removed {name}"))
         }
-        PackageCmd::Resolve => {
+        PackageCmd::Resolve { w } if w.dry_run => {
+            // What would be resolved, and what the lock file says now; nothing is fetched or written.
+            let mut r = list(&root, &pm)?;
+            r.data["dryRun"] = json!(true);
+            Ok(r)
+        }
+        PackageCmd::Resolve { .. } => {
             project::ensure_closed(&root)?;
             let resolved = resolve(&mut pm)?;
             let human = resolved_text(&resolved);

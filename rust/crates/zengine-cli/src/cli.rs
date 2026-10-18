@@ -952,7 +952,10 @@ pub enum PackageCmd {
         w: DryRun,
     },
     /// Resolve the manifest: fetch packages, write packages-lock.json and the mounts
-    Resolve,
+    Resolve {
+        #[command(flatten)]
+        w: DryRun,
+    },
 }
 
 impl PackageCmd {
@@ -961,7 +964,7 @@ impl PackageCmd {
             PackageCmd::List => "list",
             PackageCmd::Add { .. } => "add",
             PackageCmd::Remove { .. } => "remove",
-            PackageCmd::Resolve => "resolve",
+            PackageCmd::Resolve { .. } => "resolve",
         }
     }
 }
