@@ -47,7 +47,11 @@ pub fn player_main() -> i32 {
 pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
     args.resolve(exe_dir);
     let logs = args.project.join("Logs");
-    let log_file = logs.join(if args.server { "server.log" } else { "player.log" });
+    let log_file = if args.log_file.as_os_str().is_empty() {
+        logs.join(if args.server { "server.log" } else { "player.log" })
+    } else {
+        std::path::absolute(&args.log_file).unwrap_or_else(|_| args.log_file.clone())
+    };
     if let Err(e) = log::set_file(Some(&log_file)) {
         log_warn!("Cannot write the log file {}: {e}", log_file.display());
     }
@@ -86,7 +90,7 @@ pub fn engine_config(args: &Args, exe_dir: &Path, graphics: bool) -> EngineConfi
         managed_dir: managed_dir(exe_dir),
         compile_scripts: args.compile || !prebuilt.exists(),
         prebuilt_assembly: prebuilt,
-        audio: graphics,
+        audio: graphics && !args.no_audio,
         graphics,
         native_api: None,
     }

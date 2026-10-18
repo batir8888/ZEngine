@@ -1,0 +1,24 @@
+[package]
+name = "zengine-cli"
+description = "ZEngine command line (`zengine`) for developers and AI agents: projects, builds, tests, runs; JSON output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zengine"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4.6"
+serde_json.workspace = true
+zengine-core.workspace = true
+zengine-engine.workspace = true
+zengine-project.workspace = true
+zengine-render.workspace = true
+zengine-script.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
