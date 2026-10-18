@@ -42,8 +42,12 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
             let dst = format!("{}/{name}{ext}", parent(&a.path));
             move_asset(&mut ws, &a, &dst, w.dry_run)
         }
-        AssetCmd::Duplicate { asset, dst, w } => duplicate(&mut Workspace::open_for(p, w.dry_run)?, asset, dst.as_deref(), w.dry_run),
-        AssetCmd::Delete { asset, force, w } => delete(&mut Workspace::open_for(p, w.dry_run)?, asset, *force, w.dry_run),
+        AssetCmd::Duplicate { asset, dst, w } => {
+            duplicate(&mut Workspace::open_for(p, w.dry_run)?, asset, dst.as_deref(), w.dry_run)
+        }
+        AssetCmd::Delete { asset, force, w } => {
+            delete(&mut Workspace::open_for(p, w.dry_run)?, asset, *force, w.dry_run)
+        }
         AssetCmd::Refs { asset } => {
             let mut ws = Workspace::read(p)?;
             let a = ws.asset(asset)?;
@@ -57,7 +61,8 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
             let mut deps = ws.db.dependencies(&a.path, *recursive);
             deps.retain(|d| d != &a.path);
             let missing = missing_refs(&mut ws, &a.path);
-            let human = if deps.is_empty() { format!("{} references no other assets", a.path) } else { deps.join("\n") };
+            let human =
+                if deps.is_empty() { format!("{} references no other assets", a.path) } else { deps.join("\n") };
             Ok(Report::new(json!({"asset": a.path, "dependencies": deps, "missing": missing}))
                 .human(human)
                 .warnings(ws.warnings()))
@@ -67,9 +72,11 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
             let a = ws.asset(asset)?;
             let (settings, defaults) = importer(&ws, &a);
             let human = serde_json::to_string_pretty(&settings).unwrap_or_default();
-            Ok(Report::new(json!({"asset": a.path, "type": a.asset_type.name(), "importer": settings, "defaults": defaults}))
-                .human(human)
-                .warnings(ws.warnings()))
+            Ok(Report::new(
+                json!({"asset": a.path, "type": a.asset_type.name(), "importer": settings, "defaults": defaults}),
+            )
+            .human(human)
+            .warnings(ws.warnings()))
         }
         AssetCmd::ImportSettings(ImportSettingsCmd::Set { asset, json, replace, w }) => {
             import_settings_set(&mut Workspace::open_for(p, w.dry_run)?, asset, json, *replace, w.dry_run)
@@ -238,7 +245,8 @@ fn list(ws: &Workspace, ty: Option<&str>, path: Option<&str>) -> CliResult<Repor
             let hit = if p.contains(['*', '?']) {
                 glob(p, &r.path)
             } else {
-                r.path.eq_ignore_ascii_case(p) || r.path.to_ascii_lowercase().starts_with(&format!("{}/", p.to_ascii_lowercase()))
+                r.path.eq_ignore_ascii_case(p)
+                    || r.path.to_ascii_lowercase().starts_with(&format!("{}/", p.to_ascii_lowercase()))
             };
             if !hit {
                 continue;
@@ -281,7 +289,8 @@ fn info(ws: &mut Workspace, input: &str) -> CliResult<Report> {
     if !defaults.is_null() {
         m.insert("importerDefaults".into(), defaults);
     }
-    let mut human = format!("{}\n  guid: {}\n  type: {}\n", a.path, ws.guid_json(&a.path, &a.guid), a.asset_type.name());
+    let shown = if ws.meta_missing(&a.path) { "(no .meta yet)".to_string() } else { a.guid.clone() };
+    let mut human = format!("{}\n  guid: {shown}\n  type: {}\n", a.path, a.asset_type.name());
     match a.asset_type {
         AssetType::Folder => {
             let n = files_of(ws, &a).len();
@@ -501,9 +510,11 @@ fn create(ws: &mut Workspace, kind: AssetKind, input: &str, props: Option<&str>,
     }
     let guid = if dry_run { Json::Null } else { json!(ws.db.ref_from_path(&path)) };
     let human = format!("{}Created {path}", if dry_run { "(dry run) " } else { "" });
-    Ok(Report::new(json!({"path": path, "guid": guid, "kind": format!("{kind:?}").to_ascii_lowercase(), "dryRun": dry_run}))
-        .human(human)
-        .warnings(warnings))
+    Ok(Report::new(
+        json!({"path": path, "guid": guid, "kind": format!("{kind:?}").to_ascii_lowercase(), "dryRun": dry_run}),
+    )
+    .human(human)
+    .warnings(warnings))
 }
 
 // ------------------------------------------------------------------------------------------------ move, duplicate, delete
@@ -581,7 +592,8 @@ fn duplicate(ws: &mut Workspace, input: &str, dst: Option<&str>, dry_run: bool) 
         }
         None => None,
     };
-    let planned = target.clone().unwrap_or_else(|| ws.db.unique_path(parent(&a.path), &stem(&a.path), &extension(&a.path)));
+    let planned =
+        target.clone().unwrap_or_else(|| ws.db.unique_path(parent(&a.path), &stem(&a.path), &extension(&a.path)));
     let mut guid = Json::Null;
     if !dry_run {
         let made = ws
@@ -594,7 +606,9 @@ fn duplicate(ws: &mut Workspace, input: &str, dst: Option<&str>, dry_run: bool) 
         guid = json!(ws.db.ref_from_path(&planned));
     }
     let human = format!("{}Copied {} to {planned}", if dry_run { "(dry run) " } else { "" }, a.path);
-    Ok(Report::new(json!({"from": a.path, "path": planned, "guid": guid, "dryRun": dry_run})).human(human).warnings(ws.warnings()))
+    Ok(Report::new(json!({"from": a.path, "path": planned, "guid": guid, "dryRun": dry_run}))
+        .human(human)
+        .warnings(ws.warnings()))
 }
 
 fn delete(ws: &mut Workspace, input: &str, force: bool, dry_run: bool) -> CliResult<Report> {
@@ -638,12 +652,20 @@ fn delete(ws: &mut Workspace, input: &str, force: bool, dry_run: bool) -> CliRes
 
 // ------------------------------------------------------------------------------------------------ import settings
 
-fn import_settings_set(ws: &mut Workspace, input: &str, value: &str, replace: bool, dry_run: bool) -> CliResult<Report> {
+fn import_settings_set(
+    ws: &mut Workspace,
+    input: &str,
+    value: &str,
+    replace: bool,
+    dry_run: bool,
+) -> CliResult<Report> {
     let a = ws.asset(input)?;
     if a.is_folder || !a.sub.is_empty() {
         return err(Kind::Usage, format!("{input} has no import settings of its own"));
     }
-    let Json::Object(given) = parse_value(value) else { return err(Kind::Usage, "The import settings must be a JSON object") };
+    let Json::Object(given) = parse_value(value) else {
+        return err(Kind::Usage, "The import settings must be a JSON object");
+    };
     let (stored, defaults) = importer(ws, &a);
     let mut merged = match (&stored, replace) {
         (Json::Object(m), false) => m.clone(),
@@ -675,7 +697,9 @@ fn import_settings_set(ws: &mut Workspace, input: &str, value: &str, replace: bo
         a.path,
         serde_json::to_string_pretty(&merged).unwrap_or_default()
     );
-    Ok(Report::new(json!({"asset": a.path, "old": old, "importer": merged, "dryRun": dry_run})).human(human).warnings(warnings))
+    Ok(Report::new(json!({"asset": a.path, "old": old, "importer": merged, "dryRun": dry_run}))
+        .human(human)
+        .warnings(warnings))
 }
 
 // ------------------------------------------------------------------------------------------------ materials
@@ -687,9 +711,8 @@ fn shader_value(ws: &Workspace, v: &str, warnings: &mut Vec<String>) -> CliResul
     if v == "Standard" || v == "Unlit" {
         return Ok(v.to_owned());
     }
-    let a = ws.asset(v).map_err(|e| {
-        CliError::new(e.kind, format!("{}; built-in shaders: Standard, Unlit", e.message))
-    })?;
+    let a =
+        ws.asset(v).map_err(|e| CliError::new(e.kind, format!("{}; built-in shaders: Standard, Unlit", e.message)))?;
     if a.asset_type != AssetType::Shader {
         return err(Kind::Usage, format!("{} is a {}, not a shader", a.path, a.asset_type.name()));
     }
@@ -741,7 +764,9 @@ fn apply_material(
             v = json!(shader_value(ws, s, warnings)?);
         } else if MATERIAL_TEXTURES.contains(&k.as_str()) || k == "properties" || k == "keywords" || known.contains(k) {
             if MATERIAL_TEXTURES.contains(&k.as_str()) {
-                let s = v.as_str().ok_or_else(|| CliError::new(Kind::ValidationFailed, format!("'{k}' expects a texture")))?;
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| CliError::new(Kind::ValidationFailed, format!("'{k}' expects a texture")))?;
                 v = json!(ws.asset_value(s, Some("Texture"), warnings)?);
             }
             if (k == "color" || k == "emission")
@@ -758,7 +783,11 @@ fn apply_material(
                 let names: Vec<&str> = props.iter().map(|(n, _)| n.as_str()).collect();
                 return err(
                     Kind::NotFound,
-                    format!("No material property '{k}'; known: {}; shader properties: {}", known.join(", "), names.join(", ")),
+                    format!(
+                        "No material property '{k}'; known: {}; shader properties: {}",
+                        known.join(", "),
+                        names.join(", ")
+                    ),
                 );
             };
             if *ty == zengine_render::shader::PropertyType::Texture
@@ -796,7 +825,13 @@ fn apply_material(
     Ok((if force { doc } else { read }, changes))
 }
 
-fn material_set(ws: &mut Workspace, input: &str, values: &Map<String, Json>, force: bool, dry_run: bool) -> CliResult<Report> {
+fn material_set(
+    ws: &mut Workspace,
+    input: &str,
+    values: &Map<String, Json>,
+    force: bool,
+    dry_run: bool,
+) -> CliResult<Report> {
     let a = ws.asset(input)?;
     if a.asset_type != AssetType::Material || !a.sub.is_empty() {
         return err(Kind::Usage, format!("{} is not a material asset", a.path));
@@ -860,7 +895,8 @@ fn import_package(ws: &mut Workspace, file: &Path, dry_run: bool) -> CliResult<R
     if !file.is_file() {
         return err(Kind::NotFound, format!("No package file {}", file.display()));
     }
-    let mut items = ws.db.read_package(file).map_err(|e| CliError::new(Kind::Usage, format!("{}: {e}", file.display())))?;
+    let mut items =
+        ws.db.read_package(file).map_err(|e| CliError::new(Kind::Usage, format!("{}: {e}", file.display())))?;
     let status = |s: i32| match s {
         1 => "replace",
         2 => "renamed",
@@ -881,7 +917,11 @@ fn import_package(ws: &mut Workspace, file: &Path, dry_run: bool) -> CliResult<R
         }
         written = ws.db.import_package(&items);
     }
-    human += &format!("{}{} asset(s)", if dry_run { "(dry run) " } else { "Imported " }, if dry_run { list.len() } else { written });
+    human += &format!(
+        "{}{} asset(s)",
+        if dry_run { "(dry run) " } else { "Imported " },
+        if dry_run { list.len() } else { written }
+    );
     Ok(Report::new(json!({"file": file.display().to_string(), "assets": list, "written": written, "dryRun": dry_run}))
         .human(human)
         .warnings(ws.warnings()))

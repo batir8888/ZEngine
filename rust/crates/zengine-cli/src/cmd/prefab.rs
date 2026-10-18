@@ -20,7 +20,10 @@ pub fn run(g: &Global, cmd: &PrefabCmd) -> CliResult<Report> {
                 let go = find_object(&f.scene, object)?;
                 let path = object_path(&f.scene, go);
                 if dry {
-                    return Ok((json!({"id": go, "path": path, "asset": out}), format!("Would save '{path}' as {out}")));
+                    return Ok((
+                        json!({"id": go, "path": path, "asset": out}),
+                        format!("Would save '{path}' as {out}"),
+                    ));
                 }
                 let folder = out.rsplit_once('/').map_or("Assets", |(d, _)| d).to_owned();
                 let _ = std::fs::create_dir_all(ws.absolute(&folder));

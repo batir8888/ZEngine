@@ -150,7 +150,10 @@ fn jobs_for(
                     };
                     Ok(vec![job(e, st, &source)])
                 }
-                None => Ok(vec![job(&s.vertex_entry, Stage::Vertex, &source), job(&s.fragment_entry, Stage::Fragment, &source)]),
+                None => Ok(vec![
+                    job(&s.vertex_entry, Stage::Vertex, &source),
+                    job(&s.fragment_entry, Stage::Fragment, &source),
+                ]),
             }
         }
         "compute" => {
@@ -167,7 +170,9 @@ fn jobs_for(
         }
         "shadersubgraph" => Err(pre("A sub graph compiles as part of the shader graphs that use it".into())),
         _ => {
-            let Some(st) = stage else { return Err(pre("Give --stage vs|ps|cs (and --entry) for an HLSL file".into())) };
+            let Some(st) = stage else {
+                return Err(pre("Give --stage vs|ps|cs (and --entry) for an HLSL file".into()));
+            };
             let source = expand_includes(text, label, 1, &mut resolve).map_err(pre)?;
             Ok(vec![job(entry.unwrap_or("main"), stage_of(st), &source)])
         }
@@ -217,7 +222,13 @@ fn database(g: &Global) -> (Option<Workspace>, AssetDatabase) {
     }
 }
 
-fn compile(g: &Global, file: &str, entry: Option<&str>, stage: Option<ShaderStage>, defines: &[String]) -> CliResult<Report> {
+fn compile(
+    g: &Global,
+    file: &str,
+    entry: Option<&str>,
+    stage: Option<ShaderStage>,
+    defines: &[String],
+) -> CliResult<Report> {
     ensure_dxc()?;
     let (ws, empty) = database(g);
     let db = ws.as_ref().map_or(&empty, |w| &w.db);
@@ -253,14 +264,16 @@ fn compile(g: &Global, file: &str, entry: Option<&str>, stage: Option<ShaderStag
             }
         }
     }
-    let data = json!({"file": label, "entries": entries, "diagnostics": diags.iter().map(Diag::to_json).collect::<Vec<_>>()});
+    let data =
+        json!({"file": label, "entries": entries, "diagnostics": diags.iter().map(Diag::to_json).collect::<Vec<_>>()});
     if results.iter().any(Result::is_err) {
         return Err(CliError::new(Kind::CompileErrors, format!("{label} does not compile"))
             .with_diagnostics(diags)
             .with_data(data)
             .with_human(human));
     }
-    let warnings: Vec<String> = diags.iter().map(|d| format!("{}({},{}): {}", d.file, d.line, d.col, d.message)).collect();
+    let warnings: Vec<String> =
+        diags.iter().map(|d| format!("{}({},{}): {}", d.file, d.line, d.col, d.message)).collect();
     Ok(Report::new(data).human(human.trim_end().to_string()).warnings(warnings))
 }
 
@@ -274,7 +287,8 @@ fn check(g: &Global, out: &Out) -> CliResult<Report> {
         .filter(|r| r.path.starts_with("Assets/"))
         .filter(|r| {
             r.asset_type == AssetType::ComputeShader
-                || (r.asset_type == AssetType::Shader && (r.path.ends_with(".shader") || r.path.ends_with(".shadergraph")))
+                || (r.asset_type == AssetType::Shader
+                    && (r.path.ends_with(".shader") || r.path.ends_with(".shadergraph")))
         })
         .map(|r| r.path.clone())
         .collect();
@@ -330,7 +344,8 @@ fn cache_clear(dry_run: bool) -> CliResult<Report> {
         .filter(|m| m.is_file())
         .fold((0u64, 0u64), |(n, b), m| (n + 1, b + m.len()));
     if !dry_run && dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| CliError::new(Kind::Internal, format!("Cannot delete {}: {e}", dir.display())))?;
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| CliError::new(Kind::Internal, format!("Cannot delete {}: {e}", dir.display())))?;
     }
     let human = format!(
         "{}{}: {files} files, {:.1} MB",
@@ -338,7 +353,8 @@ fn cache_clear(dry_run: bool) -> CliResult<Report> {
         dir.display(),
         bytes as f64 / 1048576.0
     );
-    Ok(Report::new(json!({"dir": dir.display().to_string(), "files": files, "bytes": bytes, "dryRun": dry_run})).human(human))
+    Ok(Report::new(json!({"dir": dir.display().to_string(), "files": files, "bytes": bytes, "dryRun": dry_run}))
+        .human(human))
 }
 
 #[cfg(test)]
