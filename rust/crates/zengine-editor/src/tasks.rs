@@ -126,6 +126,7 @@ impl EditorApp {
                 Color::rgba(0.84, 0.68, 0.36, 1.0),
             )
         });
+        self.dialogs_uitk.drawer_button = Some(drawer.el());
         f.on_sync(move |a| drawer.enable_class("sb-btn--on", a.content_drawer_open()));
         // Console button with the warning and error counts.
         let console = f.btn(

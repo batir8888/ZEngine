@@ -257,6 +257,7 @@ impl EditorApp {
     pub fn update_particle_preview(&mut self) {
         if !self.editing() {
             self.particle_preview_id = 0;
+            self.particle_preview_live = false;
             return;
         }
         let sel = self.selected_object();
@@ -291,6 +292,7 @@ impl EditorApp {
                 }
             }
         }
+        let live = !systems.is_empty();
         let wind = WindZone::collect(&scene);
         let dt = self.delta_time;
         for (c, g) in systems {
@@ -301,6 +303,7 @@ impl EditorApp {
         }
         drop(scene);
         self.particle_preview_id = id;
+        self.particle_preview_live = live;
     }
 
     /// Duplicates the selection (each copy right below its original); the copies become the selection.

@@ -153,7 +153,8 @@ fn gizmo_settings_round_trip() {
   },
   "layerHidden": 5,
   "layerLocked": 0,
-  "handleCenter": true
+  "handleCenter": true,
+  "gridOpacity": 1.0
 }"#;
     assert_eq!(text, expected);
     app.load_gizmo_settings();

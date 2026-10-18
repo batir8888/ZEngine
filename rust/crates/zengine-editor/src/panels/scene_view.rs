@@ -110,6 +110,10 @@ pub struct GizmoState {
     pub vertex_marker: bool,
     pub vertex_pos: Vec3,
     pub dragging: bool,
+    /// The change made by the current drag (shown next to the handle): offset, angle (degrees), scale factor.
+    pub drag_offset: Vec3,
+    pub drag_angle: f32,
+    pub drag_scale: f32,
 }
 
 impl Default for GizmoState {
@@ -129,6 +133,9 @@ impl Default for GizmoState {
             plane_normal: Vec3::ZERO,
             plane_start: Vec3::ZERO,
             rect: RectInfo::default(),
+            drag_offset: Vec3::ZERO,
+            drag_angle: 0.0,
+            drag_scale: 1.0,
             grab_offset: Vec3::ZERO,
             vertex_marker: false,
             vertex_pos: Vec3::ZERO,
@@ -191,6 +198,8 @@ pub struct State {
     box_start: Vec2,
     /// Animated view alignment (orientation gizmo).
     pub view_anim: bool,
+    /// Frames whose mouse delta the camera ignores after the cursor wrapped around the view.
+    pub warp_skip: i32,
     view_anim_t: f32,
     view_from_yaw: f32,
     view_from_pitch: f32,
@@ -247,6 +256,7 @@ impl Default for State {
             box_active: false,
             box_start: Vec2::default(),
             view_anim: false,
+            warp_skip: 0,
             view_anim_t: 0.0,
             view_from_yaw: 0.0,
             view_from_pitch: 0.0,
@@ -777,6 +787,7 @@ impl EditorApp {
                         g.active_kind = K_VERTEX;
                         g.start_pos = pos;
                         g.grab_offset = v - pos;
+                        g.drag_offset = Vec3::ZERO;
                         self.record_group_start();
                     }
                 }
@@ -872,6 +883,9 @@ impl EditorApp {
                     g.start_rot = rot;
                     g.start_scale = scale;
                     g.start_mouse = mouse;
+                    g.drag_offset = Vec3::ZERO;
+                    g.drag_angle = 0.0;
+                    g.drag_scale = 1.0;
                 }
                 self.record_group_start();
                 match hover.0 {
@@ -946,6 +960,7 @@ impl EditorApp {
                 if !self.local_space && snap.grid {
                     np = snap_grid(np, g.active_axis);
                 }
+                self.scene_view.gizmo.drag_offset = np - g.start_pos;
                 self.apply_to_group(np - g.start_pos);
                 self.mark_changed("Move");
             }
@@ -977,6 +992,7 @@ impl EditorApp {
                     }
                     np = snap_grid(g.start_pos + d, -1);
                 }
+                self.scene_view.gizmo.drag_offset = np - g.start_pos;
                 self.apply_to_group(np - g.start_pos);
                 self.mark_changed("Move");
             }
@@ -991,6 +1007,7 @@ impl EditorApp {
                 }
                 if let Some(t) = target {
                     let np = t - g.grab_offset;
+                    self.scene_view.gizmo.drag_offset = np - g.start_pos;
                     self.apply_to_group(np - g.start_pos);
                     self.scene_view.gizmo.vertex_marker = true;
                     self.scene_view.gizmo.vertex_pos = t;
@@ -1004,6 +1021,7 @@ impl EditorApp {
                 if inc {
                     ang = (ang / snap.rotate).round() * snap.rotate;
                 }
+                self.scene_view.gizmo.drag_angle = ang;
                 let dq = Quat::angle_axis(ang, g.axis_dir);
                 let center = self.handle_center;
                 let mut scene = self.scene_mut();
@@ -1031,6 +1049,7 @@ impl EditorApp {
                 if inc {
                     factor = snap.scale.max((factor / snap.scale).round() * snap.scale);
                 }
+                self.scene_view.gizmo.drag_scale = factor;
                 let axis = g.active_axis.clamp(0, 2) as usize;
                 let scaled = |s: Vec3| {
                     if all {
@@ -1073,6 +1092,7 @@ impl EditorApp {
                 }
                 if g.active_kind == K_RECT_MOVE {
                     let np = snap_grid(g.start_pos + r.u * du + r.v * dv, -1);
+                    self.scene_view.gizmo.drag_offset = np - g.start_pos;
                     self.apply_to_group(np - g.start_pos);
                     self.mark_changed("Move");
                     return;
@@ -1291,6 +1311,72 @@ impl EditorApp {
             let c = col32(if hot(K_FREE, 3) { HIGHLIGHT } else { Color::rgba(0.85, 0.85, 0.85, 1.0) }, 1.0);
             dl.add_quad(proj(pos - u - v), proj(pos + u - v), proj(pos + u + v), proj(pos - u + v), c, 1.5);
         }
+
+        // ---- the change made by the drag, relative to the values at its start
+        if !g.dragging {
+            return;
+        }
+        let fmt = |v: f32| {
+            let v = if v.abs() < 5e-4 { 0.0 } else { v };
+            format!("{v:+.2}")
+        };
+        let label = match g.active_kind {
+            K_ROTATE => {
+                // The swept sector in the ring's plane, from the grabbed direction.
+                let axis = g.axis_dir;
+                let steps = ((g.drag_angle.abs() / 4.0).ceil() as i32).clamp(1, 90);
+                let ci = g.active_axis.clamp(0, 2) as usize;
+                let (fill, edge) = (col32(AXIS_COLORS[ci], 0.22), col32(AXIS_COLORS[ci], 0.85));
+                let at = |t: f32| g.start_pos + Quat::angle_axis(g.drag_angle * t, axis).rotate(g.ref_vec) * ring;
+                if visible(g.start_pos) {
+                    let c = proj(g.start_pos);
+                    let mut prev = at(0.0);
+                    for k in 1..=steps {
+                        let p = at(k as f32 / steps as f32);
+                        if visible(prev) && visible(p) {
+                            dl.add_triangle_filled(c, proj(prev), proj(p), fill);
+                        }
+                        prev = p;
+                    }
+                    seg(g.start_pos, at(0.0), edge, 1.5);
+                    seg(g.start_pos, at(1.0), edge, 1.5);
+                }
+                format!("{:.1}\u{b0}", g.drag_angle)
+            }
+            K_SCALE | K_SCALE_ALL => {
+                let s = self.scene().transform(go).local_scale;
+                format!("\u{d7}{:.3}   ({:.2}, {:.2}, {:.2})", g.drag_scale, s.x, s.y, s.z)
+            }
+            K_RECT => {
+                let s = self.scene().transform(go).local_scale;
+                format!(
+                    "Size \u{d7}({:.2}, {:.2}, {:.2})",
+                    s.x / g.start_scale.x.max(1e-6),
+                    s.y / g.start_scale.y.max(1e-6),
+                    s.z / g.start_scale.z.max(1e-6)
+                )
+            }
+            _ => {
+                // Move: a line back to where the drag started.
+                let d = g.drag_offset;
+                if visible(g.start_pos) && visible(g.start_pos + d) {
+                    let (a, b) = (proj(g.start_pos), proj(g.start_pos + d));
+                    dl.add_line(a, b, gui::rgba(255, 255, 255, 140), 1.0);
+                    dl.add_circle_filled(a, 3.0, gui::rgba(255, 255, 255, 160));
+                }
+                format!("\u{394} {}  {}  {}", fmt(d.x), fmt(d.y), fmt(d.z))
+            }
+        };
+        let anchor = if visible(pos) { proj(pos) } else { dl.mouse };
+        let ts = dl.calc_text_size(&label);
+        let tl = Vec2::new(anchor.x + 18.0, anchor.y - ts.y - 22.0);
+        dl.add_rect_filled(
+            Vec2::new(tl.x - 5.0, tl.y - 3.0),
+            Vec2::new(tl.x + ts.x + 5.0, tl.y + ts.y + 3.0),
+            gui::rgba(24, 24, 28, 210),
+            3.0,
+        );
+        dl.add_text(tl, gui::rgba(235, 235, 240, 255), &label);
     }
 }
 
@@ -1630,7 +1716,7 @@ impl EditorApp {
             );
         }
         // Options row: a UI Toolkit strip; its menus are toolkit popups.
-        self.toolkit_window("Scene Toolbar", |f, app| app.build_scene_toolbar_ui(f), None, 22.0, 0.0);
+        self.toolkit_window("Scene Toolbar", |f, app| app.build_scene_toolbar_ui(f), None, 26.0, 0.0);
         if self.views_uitk.snap_menu_request {
             self.open_snap_popup(gui::mouse_pos());
             self.views_uitk.snap_menu_request = false;
@@ -1702,8 +1788,34 @@ impl EditorApp {
             };
             if !dl.down(btn) {
                 self.camera_drag = 0;
+                self.scene_view.warp_skip = 0;
             } else {
-                let d = dl.mouse_delta;
+                let mut d = dl.mouse_delta;
+                if self.scene_view.warp_skip > 0 {
+                    self.scene_view.warp_skip -= 1;
+                    d = Vec2::default(); // the jump of a cursor wrap
+                }
+                // Endless navigation: the cursor wraps around the view's edges while the camera is dragged.
+                if !self.auto.active {
+                    const EDGE: f32 = 3.0;
+                    let (x0, y0, x1, y1) = (pos.x + EDGE, pos.y + EDGE, pos.x + w - EDGE, pos.y + h - EDGE);
+                    let m = dl.mouse;
+                    let mut t = m;
+                    if m.x <= x0 {
+                        t.x = x1 - 1.0;
+                    } else if m.x >= x1 {
+                        t.x = x0 + 1.0;
+                    }
+                    if m.y <= y0 {
+                        t.y = y1 - 1.0;
+                    } else if m.y >= y1 {
+                        t.y = y0 + 1.0;
+                    }
+                    if (t.x != m.x || t.y != m.y) && x1 > x0 + 8.0 && y1 > y0 + 8.0 {
+                        gui::warp_mouse(t);
+                        self.scene_view.warp_skip = 2;
+                    }
+                }
                 match self.camera_drag {
                     1 => {
                         self.cam.yaw += d.x * 0.15;
@@ -2498,7 +2610,8 @@ impl EditorApp {
             r.draw_line(l.a, l.b, l.color, true);
         }
         // Ground grid (fades with distance).
-        if self.show_grid {
+        if self.show_grid && self.grid_opacity > 0.0 {
+            let k = self.grid_opacity.clamp(0.0, 1.0);
             let dist = cam_pos.y.abs() + 5.0;
             let step = if dist > 40.0 {
                 10.0
@@ -2512,7 +2625,7 @@ impl EditorApp {
             let extent = n as f32 * step;
             for i in -n..=n {
                 let (x, z) = (cx + i as f32 * step, cz + i as f32 * step);
-                let fade = 1.0 - (i as f32).abs() / n as f32;
+                let fade = (1.0 - (i as f32).abs() / n as f32) * k;
                 let mut c_x = Color::rgba(0.5, 0.5, 0.52, 0.28 * fade);
                 let mut c_z = c_x;
                 if ((x / step).round() as i64) % 10 == 0 {

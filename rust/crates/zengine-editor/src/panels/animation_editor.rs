@@ -588,11 +588,6 @@ impl EditorApp {
         );
     }
 
-    fn animation_strip_height(&self) -> f32 {
-        let a = &self.animation_editor;
-        if a.clip.is_some() && self.scene().is_alive(a.root_id) { 90.0 } else { 30.0 }
-    }
-
     fn draw_animation_content(&mut self) {
         // Pick the animation root from the selection: nearest object with an Animator, else the selection.
         if let Some(sel) = self.selected_object()
@@ -648,11 +643,39 @@ impl EditorApp {
             }
         }
 
-        // ---- header (a toolkit strip with the event and key rows)
-        let h = self.animation_strip_height();
-        self.toolkit_window("Animation Toolbar", |f, a| a.build_animation_toolbar_ui(f), None, h, 0.0);
+        // ---- header (a toolkit strip; events and keys are edited in the left column)
+        self.toolkit_window("Animation Toolbar", |f, a| a.build_animation_toolbar_ui(f), None, 30.0, 0.0);
         if self.animation_editor.clip.is_none() || !has_root {
             return;
+        }
+
+        // ---- Space plays / pauses the preview (turning the preview on first), like the Play button. The window's
+        // buttons and toggles take no keyboard focus, so Space never re-clicks the last one clicked.
+        for n in ["Animation Toolbar", "Animation Properties"] {
+            if let Some(h) = self.toolkit_host(n) {
+                let mut stack = vec![h.root()];
+                while let Some(e) = stack.pop() {
+                    if e.is::<zengine_ui::uitk::Button>() || e.is::<zengine_ui::uitk::Toggle>() {
+                        e.set_focusable(false);
+                    }
+                    stack.extend(e.children());
+                }
+            }
+        }
+        let key = crate::dock::key_of("Animation");
+        let window_active = gui::is_window_focused()
+            || gui::is_window_hovered()
+            || crate::dock::with_dock(|d| d.focused_key() == key || d.hovered_key().is_some_and(|k| k == key));
+        if window_active && self.editing() && !gui::want_text_input() && gui::is_key_pressed(gui::key::SPACE, false) {
+            let s = &mut self.animation_editor;
+            if !s.record {
+                if !s.preview {
+                    s.preview = true;
+                    s.need_pose = true;
+                    s.applied_time = -1.0;
+                }
+                s.playing = !s.playing;
+            }
         }
 
         // ---- add property
@@ -665,7 +688,7 @@ impl EditorApp {
         }
 
         // ---- body: property list + dope sheet
-        let list_w = 230.0;
+        let list_w = 270.0;
         let at = gui::cursor_screen_pos();
         let h = gui::content_region_avail().y;
         self.toolkit_window("Animation Properties", |f, a| a.build_animation_properties_ui(f), None, h, list_w);
@@ -1407,6 +1430,19 @@ const ANIM_USS: &str = r#"
 .an-prop__name { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .an-prop__name--missing { color: #FF6659; }
 .an-prop__value { width: 60px; flex-shrink: 0; color: #8A8A8A; -unity-text-align: middle-right; padding-right: 6px; }
+.an-props > .unity-list-view { flex-grow: 1; flex-shrink: 1; min-height: 40px; }
+.an-props > .ed-note { flex-shrink: 0; padding: 2px 6px; }
+.an-props .an-wide { min-height: 20px; margin: 3px 6px; flex-shrink: 0; }
+.an-details { flex-grow: 0; flex-shrink: 1; min-height: 72px; max-height: 60%; border-top-width: 1px; border-color: #1E1E1E; background-color: #2C2C2C; }
+.an-details .ed-row { min-height: 0; }
+.an-head { flex-direction: row; align-items: center; height: 24px; padding: 0 4px 0 6px; flex-shrink: 0; }
+.an-head .unity-button { min-height: 18px; margin: 0; padding: 0 8px; }
+.an-head__title { -unity-font-style: bold; padding: 0; }
+.an-event { -unity-text-align: middle-left; margin: 1px 6px; min-height: 20px; flex-shrink: 0; }
+.an-fields { padding: 2px 6px 6px 6px; flex-shrink: 0; border-top-width: 1px; border-color: #232323; }
+.an-fields .unity-base-field { margin: 1px 0; }
+.an-fields .unity-base-field__label { width: 64px; min-width: 64px; }
+.an-details .an-dim { padding: 2px 8px; }
 "#;
 
 const ANIMATOR_USS: &str = r#"
@@ -1625,151 +1661,6 @@ impl EditorApp {
         f.show_if(t, |a| a.animation_editor.clip.is_some() && !has_root(a));
         f.end();
 
-        let body = |a: &mut EditorApp| a.animation_editor.clip.is_some() && has_root(a);
-        // ---- events
-        let row = f.begin_row("an-row");
-        f.show_if(row, body);
-        let add_event = f.btn(
-            "+ Event",
-            |a| {
-                let s = &mut a.animation_editor;
-                let time = s.time;
-                let Some(c) = s.clip.as_mut() else { return };
-                let ev = AnimationEvent { time, function: "OnAnimationEvent".into(), ..Default::default() };
-                c.events.push(ev.clone());
-                c.events.sort_by(|x, y| x.time.total_cmp(&y.time));
-                for (i, e) in c.events.iter().enumerate() {
-                    if e.time == ev.time && e.function == ev.function {
-                        s.sel_event = i as i32;
-                    }
-                }
-                s.clip_dirty = true;
-            },
-            "",
-        );
-        add_event.set_tooltip("Add an event at the current time: the named method is called on the object's scripts");
-        f.enable_if(add_event, is_editing);
-        f.rebuilding(
-            |a| {
-                let s = &a.animation_editor;
-                let mut k = format!("{}|", s.sel_event);
-                if let Some(c) = &s.clip {
-                    for e in &c.events {
-                        k += &format!("{:.3}{};", e.time, e.function);
-                    }
-                }
-                k
-            },
-            |b, app| {
-                b.current().set_style("flex-direction", "row");
-                let s = &app.animation_editor;
-                let Some(c) = &s.clip else { return };
-                for (i, ev) in c.events.iter().enumerate() {
-                    let chip = b.btn(
-                        &format!("{:.2}s {}", ev.time, ev.function),
-                        move |a| {
-                            let s = &mut a.animation_editor;
-                            let Some(t) = s.clip.as_ref().and_then(|c| c.events.get(i)).map(|e| e.time) else { return };
-                            s.sel_event = i as i32;
-                            s.time = t;
-                            s.need_pose = true;
-                        },
-                        "an-chip",
-                    );
-                    chip.enable_class("an-chip--on", s.sel_event == i as i32);
-                }
-            },
-            "",
-        );
-        let ev_fields = f.begin_row("an-row");
-        ev_fields.set_style("height", "auto");
-        f.number(
-            "",
-            false,
-            |a| *ev_time(a) as f64,
-            |a, v| {
-                if a.animation_editor.event_valid() {
-                    *ev_time(a) = (v as f32).max(0.0);
-                    clip_dirty(a);
-                }
-            },
-        )
-        .add_class("an-num");
-        f.text_at_with("", ev_function, false, clip_dirty).add_class("an-text");
-        let sp = f.text_at_with("", ev_string, false, clip_dirty);
-        sp.add_class("an-num");
-        sp.set_tooltip("String parameter");
-        f.float_at_with("f", ev_float, 0.0, 0.0, clip_dirty).add_class("an-num");
-        f.int_at_with("i", ev_int, i32::MIN, i32::MAX, clip_dirty).add_class("an-num");
-        f.btn(
-            "Delete",
-            |a| {
-                let s = &mut a.animation_editor;
-                if !s.event_valid() {
-                    return;
-                }
-                let i = s.sel_event as usize;
-                if let Some(c) = s.clip.as_mut() {
-                    c.events.remove(i);
-                }
-                s.sel_event = -1;
-                s.clip_dirty = true;
-            },
-            "",
-        );
-        f.end();
-        f.show_if(ev_fields, |a| a.animation_editor.event_valid());
-        f.enable_if(ev_fields, is_editing);
-        f.end();
-
-        // ---- selected key and Add Property
-        let row = f.begin_row("an-row");
-        f.show_if(row, body);
-        let key_fields = f.begin_row("an-row");
-        key_fields.set_style("height", "auto");
-        f.text("Key", "an-dim");
-        f.number(
-            "t",
-            false,
-            |a| a.animation_editor.selected_key().map_or(0.0, |k| k.time as f64),
-            |a, v| {
-                if let Some(k) = a.animation_editor.selected_key() {
-                    k.time = (v as f32).clamp(0.0, 600.0);
-                    key_changed(a);
-                }
-            },
-        )
-        .add_class("an-num");
-        f.number(
-            "value",
-            false,
-            |a| a.animation_editor.selected_key().map_or(0.0, |k| k.value as f64),
-            |a, v| {
-                if let Some(k) = a.animation_editor.selected_key() {
-                    k.value = v as f32;
-                    key_changed(a);
-                }
-            },
-        )
-        .add_class("an-num");
-        f.choice(
-            "",
-            |_| KEY_MODES.map(String::from).to_vec(),
-            |a| a.animation_editor.selected_key().map_or(0, |k| k.mode),
-            |a, m| {
-                if let Some(k) = a.animation_editor.selected_key() {
-                    k.mode = m;
-                    key_changed(a);
-                }
-            },
-        )
-        .set_style("width", "110px");
-        f.end();
-        f.show_if(key_fields, |a| a.animation_editor.key_valid() && is_editing(a));
-        f.flex();
-        let add_prop = f.btn("Add Property", |a| a.animation_editor.add_property = true, "");
-        f.enable_if(add_prop, is_editing);
-        f.end();
         f.end();
     }
 
@@ -1888,6 +1779,145 @@ impl EditorApp {
         });
         let note = f.note("No properties. Use Add Property or enable Record.");
         f.show_if(note, |a| a.animation_editor.clip.as_ref().is_some_and(|c| c.bindings.is_empty()));
+        let add_prop = f.btn("Add Property", |a| a.animation_editor.add_property = true, "an-wide");
+        f.enable_if(add_prop, is_editing);
+
+        // ---- details: events and the selected key, one field per line
+        f.begin_scroll("an-details");
+        f.begin_row("an-head");
+        f.text("Events", "an-head__title");
+        f.flex();
+        let add_event = f.btn(
+            "+ Event",
+            |a| {
+                let s = &mut a.animation_editor;
+                let time = s.time;
+                let Some(c) = s.clip.as_mut() else { return };
+                let ev = AnimationEvent { time, function: "OnAnimationEvent".into(), ..Default::default() };
+                c.events.push(ev.clone());
+                c.events.sort_by(|x, y| x.time.total_cmp(&y.time));
+                for (i, e) in c.events.iter().enumerate() {
+                    if e.time == ev.time && e.function == ev.function {
+                        s.sel_event = i as i32;
+                    }
+                }
+                s.clip_dirty = true;
+            },
+            "",
+        );
+        add_event.set_tooltip("Add an event at the current time: the named method is called on the object's scripts");
+        f.enable_if(add_event, is_editing);
+        f.end();
+        f.rebuilding(
+            |a| {
+                let s = &a.animation_editor;
+                let mut k = format!("{}|", s.sel_event);
+                if let Some(c) = &s.clip {
+                    for e in &c.events {
+                        k += &format!("{:.3}{};", e.time, e.function);
+                    }
+                }
+                k
+            },
+            |b, app| {
+                let s = &app.animation_editor;
+                let Some(c) = &s.clip else { return };
+                if c.events.is_empty() {
+                    b.text("No events", "an-dim");
+                }
+                for (i, ev) in c.events.iter().enumerate() {
+                    let chip = b.btn(
+                        &format!("{:.2}s   {}", ev.time, ev.function),
+                        move |a| {
+                            let s = &mut a.animation_editor;
+                            let Some(t) = s.clip.as_ref().and_then(|c| c.events.get(i)).map(|e| e.time) else { return };
+                            s.sel_event = i as i32;
+                            s.time = t;
+                            s.need_pose = true;
+                        },
+                        "an-chip an-event",
+                    );
+                    chip.enable_class("an-chip--on", s.sel_event == i as i32);
+                }
+            },
+            "",
+        );
+        let ev_fields = f.begin_box("an-fields");
+        f.number(
+            "Time",
+            false,
+            |a| *ev_time(a) as f64,
+            |a, v| {
+                if a.animation_editor.event_valid() {
+                    *ev_time(a) = (v as f32).max(0.0);
+                    clip_dirty(a);
+                }
+            },
+        );
+        f.text_at_with("Function", ev_function, false, clip_dirty);
+        f.text_at_with("String", ev_string, false, clip_dirty);
+        f.float_at_with("Float", ev_float, 0.0, 0.0, clip_dirty);
+        f.int_at_with("Int", ev_int, i32::MIN, i32::MAX, clip_dirty);
+        f.btn(
+            "Delete Event",
+            |a| {
+                let s = &mut a.animation_editor;
+                if !s.event_valid() {
+                    return;
+                }
+                let i = s.sel_event as usize;
+                if let Some(c) = s.clip.as_mut() {
+                    c.events.remove(i);
+                }
+                s.sel_event = -1;
+                s.clip_dirty = true;
+            },
+            "an-wide",
+        );
+        f.end();
+        f.show_if(ev_fields, |a| a.animation_editor.event_valid());
+        f.enable_if(ev_fields, is_editing);
+
+        let key_fields = f.begin_box("an-fields");
+        f.begin_row("an-head");
+        f.text("Key", "an-head__title");
+        f.end();
+        f.number(
+            "Time",
+            false,
+            |a| a.animation_editor.selected_key().map_or(0.0, |k| k.time as f64),
+            |a, v| {
+                if let Some(k) = a.animation_editor.selected_key() {
+                    k.time = (v as f32).clamp(0.0, 600.0);
+                    key_changed(a);
+                }
+            },
+        );
+        f.number(
+            "Value",
+            false,
+            |a| a.animation_editor.selected_key().map_or(0.0, |k| k.value as f64),
+            |a, v| {
+                if let Some(k) = a.animation_editor.selected_key() {
+                    k.value = v as f32;
+                    key_changed(a);
+                }
+            },
+        );
+        f.choice(
+            "Mode",
+            |_| KEY_MODES.map(String::from).to_vec(),
+            |a| a.animation_editor.selected_key().map_or(0, |k| k.mode),
+            |a, m| {
+                if let Some(k) = a.animation_editor.selected_key() {
+                    k.mode = m;
+                    key_changed(a);
+                }
+            },
+        );
+        f.end();
+        f.show_if(key_fields, |a| a.animation_editor.key_valid() && is_editing(a));
+        f.end();
         f.end();
     }
 }

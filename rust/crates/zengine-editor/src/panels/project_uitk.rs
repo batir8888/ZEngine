@@ -212,13 +212,16 @@ impl EditorApp {
             self.open_menu(|a| a.draw_project_background_items(), None);
         }
         let typing = self.project_uitk.grid.and_then(|g| g.panel()).is_some_and(|p| p.wants_text_input());
-        if gui::is_window_focused()
-            && !typing
-            && gui::is_key_pressed(gui::function(2), false)
-            && !self.selected_asset.is_empty()
-        {
-            self.renaming_asset = self.selected_asset.clone();
-            self.focus_rename = true;
+        // The Content Drawer's window is not focused like a dock window: it takes the keys while it is open.
+        let has_keys = gui::is_window_focused() || self.content_drawer_open();
+        if has_keys && !typing && !self.selected_asset.is_empty() && self.renaming_asset.is_empty() {
+            if gui::is_key_pressed(gui::function(2), false) {
+                self.renaming_asset = self.selected_asset.clone();
+                self.focus_rename = true;
+            } else if gui::is_key_pressed(gui::key::DELETE, false) && !gui::want_text_input() {
+                let path = self.selected_asset.clone();
+                self.request_delete_asset(&path);
+            }
         }
     }
 

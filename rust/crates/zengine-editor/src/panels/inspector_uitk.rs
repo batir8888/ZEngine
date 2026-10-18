@@ -34,9 +34,12 @@ const INSPECTOR_USS: &str = r#"
 .zengine-inspector .unity-composite-field__field > .unity-base-field__label { width: auto; min-width: 12px; }
 .zengine-selection-note { color: #FFD166; padding: 2px 6px; }
 .zengine-go-header { flex-direction: row; align-items: center; padding: 4px 4px 2px 4px; }
-.zengine-go-header__icon { width: 22px; height: 22px; flex-shrink: 0; margin-right: 4px; }
 .zengine-component__icon { width: 16px; height: 16px; flex-shrink: 0; margin: 0 3px 0 1px; }
-.zengine-go-header__active { margin: 0 2px 0 0; }
+.zengine-go-header__active { margin: 0 4px 0 0; flex-shrink: 0; }
+.zengine-go-header__active .unity-toggle__checkmark {
+    width: 24px; height: 24px; background-color: rgba(0, 0, 0, 0); border-width: 0; border-radius: 3px;
+}
+.zengine-go-header__active .unity-toggle__checkmark:hover { background-color: #464646; }
 .zengine-go-header__name { flex-grow: 1; margin: 0 4px 0 0; }
 .zengine-go-header > .zengine-go-header__static { flex-grow: 0; width: 64px; padding: 0; }
 .zengine-go-tags { flex-direction: row; align-items: center; padding: 0 2px 4px 2px; }
@@ -516,24 +519,40 @@ impl EditorApp {
             f.end();
         }
 
-        // Header: icon, active, name, static flags; then tag and layer.
+        // Header: the object's icon is its Active toggle (dimmed while inactive), name, static flags; then tag and
+        // layer.
         let header = f.begin_box("zengine-go-header");
-        let icon = f.add(VisualElement::new());
-        icon.add_class("zengine-go-header__icon");
-        {
-            let weak = weak.clone();
-            icon.set_generate_visual_content(move |p, r| {
-                let Some(e) = weak.upgrade() else { return };
-                let Ok(scene) = e.scene().try_borrow() else { return };
-                if scene.is_alive(go) {
-                    icons::draw(p, r, icons::for_game_object(&scene, go), icons::DEFAULT_TINT);
-                }
-            });
-        }
         let active = f.add(Toggle::new(""));
         active.add_class("zengine-go-header__active");
         active.set_binding_path("active");
-        active.set_tooltip("Active");
+        active.set_tooltip("Active (click the icon to toggle)");
+        {
+            let weak = weak.clone();
+            let mark = active.checkmark();
+            mark.set_live_content(true); // follows the toggle's value
+            mark.set_generate_visual_content(move |p, r| {
+                let Some(e) = weak.upgrade() else { return };
+                let Ok(scene) = e.scene().try_borrow() else { return };
+                if !scene.is_alive(go) {
+                    return;
+                }
+                let on = active.value();
+                let t = icons::DEFAULT_TINT;
+                let tint = Color::rgba(t.r, t.g, t.b, if on { 1.0 } else { 0.3 });
+                let ir = Rect::new(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0);
+                icons::draw(p, ir, icons::for_game_object(&scene, go), tint);
+                if !on {
+                    // A slash over the dimmed icon: inactive.
+                    icons::line(
+                        p,
+                        Vec2::new(r.x + 4.0, r.y + r.h - 4.0),
+                        Vec2::new(r.x + r.w - 4.0, r.y + 4.0),
+                        Color::rgba(0.85, 0.85, 0.85, 0.8),
+                        1.4,
+                    );
+                }
+            });
+        }
         let name_field = f.add(TextField::new(""));
         name_field.add_class("zengine-go-header__name");
         name_field.set_binding_path("name");

@@ -150,11 +150,15 @@ impl EditorApp {
             "crash-for-test" => panic!("crash-for-test: exercising the crash handler"),
             "dump-camera" => {
                 log_info!(
-                    "[camera] yaw={:.1} pitch={:.1} ortho={} 2d={}",
+                    "[camera] yaw={:.1} pitch={:.1} ortho={} 2d={} pos=({:.2}, {:.2}, {:.2}) dist={:.2}",
                     self.cam.yaw,
                     self.cam.pitch,
                     self.cam.ortho,
-                    self.cam.mode_2d
+                    self.cam.mode_2d,
+                    self.cam.position.x,
+                    self.cam.position.y,
+                    self.cam.position.z,
+                    self.cam.pivot_distance
                 );
             }
             "dump" => self.dump_scene(),
