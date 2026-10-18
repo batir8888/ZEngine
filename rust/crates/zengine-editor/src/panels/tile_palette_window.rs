@@ -710,13 +710,7 @@ impl EditorApp {
             let v: Vec<f32> = a.split_whitespace().map_while(|x| x.parse().ok()).collect();
             let (x, y, h) =
                 (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), v.get(2).copied().unwrap_or(5.0));
-            if !self.cam.mode_2d {
-                self.cam.ortho_3d = self.cam.ortho;
-                self.cam.ortho = true;
-            }
-            self.cam.mode_2d = true;
-            self.cam.yaw = 0.0;
-            self.cam.pitch = 0.0;
+            crate::panels::views_uitk::set_mode_2d(self, true);
             self.cam.pivot_distance = h / (self.cam.fov * 0.5 * zengine_math::DEG2RAD).tan();
             self.cam.position = Vec3::new(x, y, -50.0);
             return true;

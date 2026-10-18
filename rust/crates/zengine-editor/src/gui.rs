@@ -356,6 +356,8 @@ struct Context {
     inset_top: f32,
     inset_bottom: f32,
     mouse_captured: bool,
+    /// The cursor is moved there (logical screen position) at the end of the frame ([`warp_mouse`]).
+    pending_warp: Option<Vec2>,
 }
 
 impl Default for Context {
@@ -399,6 +401,7 @@ impl Default for Context {
             inset_top: 0.0,
             inset_bottom: 0.0,
             mouse_captured: false,
+            pending_warp: None,
         }
     }
 }
@@ -628,6 +631,29 @@ pub fn process_event(
     }
     apply_cursor(window);
     false
+}
+
+/// Moves the OS cursor to a logical screen position at the end of the frame (endless drags: the Scene view camera
+/// wraps the cursor around the view's edges). The next frame's mouse delta does not see the jump.
+pub fn warp_mouse(p: Vec2) {
+    with(|c| c.pending_warp = Some(p));
+}
+
+/// Applies a [`warp_mouse`] request to the window.
+pub fn apply_mouse_warp(window: &zengine_platform::window::NativeWindow) {
+    let Some((p, phys)) =
+        with(|c| c.pending_warp.take().map(|p| (p, Vec2::new(p.x * c.pixel_ratio.x, p.y * c.pixel_ratio.y))))
+    else {
+        return;
+    };
+    let at = zengine_platform::winit::dpi::PhysicalPosition::new(phys.x as f64, phys.y as f64);
+    if window.set_cursor_position(at).is_ok() {
+        with(|c| {
+            c.raw_mouse = phys;
+            c.prev_mouse = p;
+            c.io.mouse_pos = p;
+        });
+    }
 }
 
 /// Shows the cursor shape asked for by the frame (C++ WM_SETCURSOR).

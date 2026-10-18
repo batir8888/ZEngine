@@ -1,6 +1,9 @@
-//! The editor's icons (C++ `EditorIcons.h` / `.cpp`): small vector glyphs (Unity-like) drawn with the UI Toolkit
-//! Painter, shared by the Hierarchy, Inspector, Project, Console, status bar and toolbars. Icons are designed on a
-//! 16 x 16 grid and scaled to fit the rectangle they are drawn in.
+//! The editor's icons (C++ `EditorIcons.h` / `.cpp`): small vector glyphs drawn with the UI Toolkit Painter, shared
+//! by the Hierarchy, Inspector, Project, Console, status bar and toolbars. Icons are designed on a 16 x 16 grid and
+//! scaled to fit the rectangle they are drawn in.
+//!
+//! One minimal line style: outlines of one stroke width in one colour per icon (the tint, or a single accent colour
+//! for lights and prefabs), no shading, highlights or shadows. Only the console levels are filled badges.
 
 use zengine_assets::AssetType;
 use zengine_core::ObjectId;
@@ -75,15 +78,12 @@ pub fn tri(p: &mut Painter, a: Vec2, b: Vec2, c: Vec2, col: Color) {
 fn rgb(r: i32, g: i32, b: i32) -> Color {
     Color::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
 }
-fn rgba(r: i32, g: i32, b: i32, a: f32) -> Color {
-    Color::rgba(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a)
-}
 fn alpha(c: Color, a: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a * a)
 }
-fn shade(c: Color, k: f32) -> Color {
-    Color::rgba(c.r * k, c.g * k, c.b * k, c.a)
-}
+
+/// The stroke width of every outline (16 x 16 grid units).
+const STROKE: f32 = 1.25;
 
 /// Draws on the 16 x 16 icon grid.
 struct Pen<'a, 'b> {
@@ -109,7 +109,14 @@ impl Pen<'_, '_> {
         line(self.p, a, b, c, w);
     }
     fn l(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color) {
-        self.line(x0, y0, x1, y1, c, 1.2);
+        self.line(x0, y0, x1, y1, c, STROKE);
+    }
+    /// A closed outline through the points (one segment per side).
+    fn outline(&mut self, pts: &[(f32, f32)], c: Color) {
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            self.l(a.0, a.1, b.0, b.1, c);
+        }
     }
     fn poly(&mut self, pts: &[(f32, f32)], c: Color) {
         self.p.begin_path();
@@ -132,7 +139,7 @@ impl Pen<'_, '_> {
     }
     /// Outline as four segments.
     fn bx(&mut self, x: f32, y: f32, w: f32, h: f32, c: Color) {
-        let lw = 1.1;
+        let lw = STROKE;
         let hw = lw * 0.5;
         self.line(x - hw, y, x + w + hw, y, c, lw);
         self.line(x - hw, y + h, x + w + hw, y + h, c, lw);
@@ -160,14 +167,8 @@ impl Pen<'_, '_> {
         self.l(13.0, 4.0, 13.0, 15.0, c);
         self.l(13.0, 15.0, 3.0, 15.0, c);
         self.l(3.0, 15.0, 3.0, 1.0, c);
-        self.line(10.0, 1.0, 10.0, 4.0, c, 1.0);
-        self.line(10.0, 4.0, 13.0, 4.0, c, 1.0);
-    }
-    /// An isometric cube with shaded faces.
-    fn cube(&mut self, top: Color, left: Color, right: Color) {
-        self.poly(&[(8.0, 1.5), (14.5, 4.8), (8.0, 8.1), (1.5, 4.8)], top);
-        self.poly(&[(1.5, 4.8), (8.0, 8.1), (8.0, 14.5), (1.5, 11.2)], left);
-        self.poly(&[(8.0, 8.1), (14.5, 4.8), (14.5, 11.2), (8.0, 14.5)], right);
+        self.l(10.0, 1.0, 10.0, 4.0, c);
+        self.l(10.0, 4.0, 13.0, 4.0, c);
     }
     fn wire_cube(&mut self, c: Color) {
         self.l(8.0, 1.5, 14.5, 4.8, c);
@@ -221,88 +222,88 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
     let mut d = Pen { p, ox: r.x + (r.w - side) * 0.5, oy: r.y + (r.h - side) * 0.5, s: side / 16.0, alpha: tint.a };
     let t = Color::rgba(tint.r, tint.g, tint.b, 1.0);
     match id {
-        Id::GameObject => d.cube(rgb(200, 200, 200), rgb(150, 150, 150), rgb(118, 118, 118)),
-        Id::Prefab => d.cube(rgb(143, 194, 255), rgb(74, 144, 226), rgb(47, 109, 181)),
-        Id::Model => d.cube(rgb(150, 210, 230), rgb(90, 160, 190), rgb(62, 124, 152)),
-        Id::MeshRenderer => d.wire_cube(t),
+        Id::GameObject | Id::Model => d.wire_cube(t),
+        Id::Prefab => d.wire_cube(rgb(110, 170, 250)),
         Id::Collider => d.wire_cube(rgb(126, 209, 126)),
+        Id::MeshRenderer => {
+            // A subdivided triangle: a mesh.
+            d.outline(&[(8.0, 2.0), (14.5, 13.5), (1.5, 13.5)], t);
+            d.outline(&[(4.75, 7.75), (11.25, 7.75), (8.0, 13.5)], t);
+        }
         Id::Camera => {
-            d.rect(1.0, 5.5, 10.0, 7.0, t, 1.5);
-            d.poly(&[(10.5, 9.0), (15.0, 5.5), (15.0, 12.5)], t);
-            d.disc(3.8, 3.6, 1.9, t);
-            d.disc(8.2, 3.6, 1.9, t);
+            d.bx(1.5, 5.0, 9.0, 7.0, t);
+            d.outline(&[(10.5, 7.5), (14.5, 5.0), (14.5, 12.0), (10.5, 9.5)], t);
+            d.ring(4.0, 3.0, 1.6, t, STROKE);
+            d.ring(8.0, 3.0, 1.6, t, STROKE);
         }
         Id::LightDirectional => {
-            d.disc(8.0, 8.0, 3.2, yellow());
+            let y = yellow();
+            d.ring(8.0, 8.0, 3.0, y, STROKE);
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::PI / 4.0;
                 let (c, s) = (a.cos(), a.sin());
-                d.line(8.0 + c * 5.0, 8.0 + s * 5.0, 8.0 + c * 7.2, 8.0 + s * 7.2, yellow(), 1.3);
+                d.l(8.0 + c * 5.0, 8.0 + s * 5.0, 8.0 + c * 7.0, 8.0 + s * 7.0, y);
             }
         }
         Id::LightPoint => {
-            d.disc(8.0, 6.5, 4.8, yellow());
-            d.rect(5.8, 11.0, 4.4, 3.6, t, 0.8);
+            let y = yellow();
+            d.arc(8.0, 6.5, 4.6, 140.0, 400.0, y, STROKE);
+            d.l(5.0, 9.6, 5.8, 11.5, y);
+            d.l(11.0, 9.6, 10.2, 11.5, y);
+            d.l(5.8, 11.5, 10.2, 11.5, y);
+            d.l(6.3, 13.8, 9.7, 13.8, y);
         }
         Id::LightSpot => {
-            d.poly(&[(8.0, 3.0), (2.5, 14.0), (13.5, 14.0)], alpha(yellow(), 0.55));
-            d.disc(8.0, 3.2, 2.2, yellow());
+            let y = yellow();
+            d.ring(8.0, 3.0, 1.6, y, STROKE);
+            d.outline(&[(6.6, 4.4), (2.5, 14.0), (13.5, 14.0), (9.4, 4.4)], y);
         }
         Id::Audio | Id::AudioClip => {
-            d.rect(1.5, 6.0, 3.5, 4.0, t, 0.5);
-            d.poly(&[(4.5, 6.0), (9.0, 2.0), (9.0, 14.0), (4.5, 10.0)], t);
-            d.arc(9.0, 8.0, 3.0, -50.0, 50.0, t, 1.2);
-            d.arc(9.0, 8.0, 5.5, -50.0, 50.0, t, 1.2);
+            d.outline(&[(1.5, 6.0), (4.5, 6.0), (9.0, 2.0), (9.0, 14.0), (4.5, 10.0), (1.5, 10.0)], t);
+            d.arc(9.0, 8.0, 3.0, -50.0, 50.0, t, STROKE);
+            d.arc(9.0, 8.0, 5.5, -50.0, 50.0, t, STROKE);
         }
         Id::Particles => {
-            let pts = [
-                (4.0, 4.0, 1.6),
-                (10.0, 3.0, 1.2),
-                (13.0, 8.0, 1.5),
-                (7.0, 8.0, 2.1),
-                (3.0, 11.5, 1.3),
-                (9.5, 12.5, 1.7),
-                (13.5, 13.5, 1.0),
-            ];
-            for (x, y, r) in pts {
-                d.disc(x, y, r, rgb(240, 160, 90));
-            }
+            let o = rgb(240, 160, 90);
+            d.ring(6.0, 7.0, 3.2, o, STROKE);
+            d.disc(12.5, 4.0, 1.3, o);
+            d.disc(12.0, 10.5, 1.6, o);
+            d.disc(4.0, 13.0, 1.1, o);
+            d.disc(8.5, 13.5, 0.9, o);
         }
         Id::Canvas => {
             d.bx(1.5, 2.5, 13.0, 11.0, t);
-            d.rect(3.5, 4.5, 5.0, 3.0, t, 0.5);
-            d.rect(3.5, 9.0, 9.0, 1.4, t, 0.0);
-            d.rect(3.5, 11.2, 6.0, 1.4, t, 0.0);
+            d.bx(4.0, 5.0, 4.5, 2.5, t);
+            d.l(4.0, 9.8, 12.0, 9.8, t);
+            d.l(4.0, 11.6, 9.5, 11.6, t);
         }
         Id::Transform => {
-            d.arrow(4.0, 12.0, 4.0, 1.5, t, 1.3);
-            d.arrow(4.0, 12.0, 14.5, 12.0, t, 1.3);
-            d.arrow(4.0, 12.0, 11.5, 4.5, t, 1.3);
+            d.arrow(4.0, 12.0, 4.0, 1.5, t, STROKE);
+            d.arrow(4.0, 12.0, 14.5, 12.0, t, STROKE);
+            d.arrow(4.0, 12.0, 11.5, 4.5, t, STROKE);
         }
         Id::Rigidbody => {
-            d.disc(8.0, 7.0, 5.5, t);
-            d.disc(6.3, 5.3, 1.6, rgba(255, 255, 255, 0.6));
-            d.rect(3.0, 14.0, 10.0, 1.3, t, 0.0);
+            d.ring(8.0, 7.0, 5.0, t, STROKE);
+            d.l(2.5, 14.0, 13.5, 14.0, t);
         }
         Id::Animator => {
-            d.rect(1.0, 2.0, 6.0, 4.0, t, 1.0);
-            d.rect(9.0, 10.0, 6.0, 4.0, t, 1.0);
-            d.arrow(4.0, 6.0, 4.0, 12.0, t, 1.1);
-            d.arrow(4.0, 12.0, 9.0, 12.0, t, 1.1);
+            d.bx(1.5, 2.0, 5.5, 4.0, t);
+            d.bx(9.0, 10.0, 5.5, 4.0, t);
+            d.arrow(4.25, 6.0, 4.25, 12.0, t, STROKE);
+            d.arrow(4.25, 12.0, 9.0, 12.0, t, STROKE);
         }
         Id::Script => {
             d.page(t);
-            let b = rgb(122, 167, 240);
-            d.line(7.0, 7.0, 5.0, 9.5, b, 1.3);
-            d.line(5.0, 9.5, 7.0, 12.0, b, 1.3);
-            d.line(9.0, 7.0, 11.0, 9.5, b, 1.3);
-            d.line(11.0, 9.5, 9.0, 12.0, b, 1.3);
+            d.l(7.0, 7.0, 5.0, 9.5, t);
+            d.l(5.0, 9.5, 7.0, 12.0, t);
+            d.l(9.0, 7.0, 11.0, 9.5, t);
+            d.l(11.0, 9.5, 9.0, 12.0, t);
         }
         Id::Component => {
             d.bx(2.5, 2.5, 11.0, 11.0, t);
-            d.rect(5.0, 5.0, 6.0, 1.4, t, 0.0);
-            d.rect(5.0, 7.8, 6.0, 1.4, t, 0.0);
-            d.rect(5.0, 10.6, 4.0, 1.4, t, 0.0);
+            d.l(5.0, 5.8, 11.0, 5.8, t);
+            d.l(5.0, 8.4, 11.0, 8.4, t);
+            d.l(5.0, 11.0, 9.0, 11.0, t);
         }
         Id::Info => {
             d.disc(8.0, 8.0, 7.0, rgb(180, 180, 180));
@@ -317,24 +318,36 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
             d.mark(false, rgb(255, 255, 255));
         }
         Id::Folder => {
-            d.rect(1.0, 2.5, 6.0, 3.0, shade(t, 0.85), 1.0);
-            d.rect(1.0, 4.0, 14.0, 10.0, t, 1.0);
+            d.outline(&[(1.5, 3.0), (6.0, 3.0), (7.5, 4.8), (14.5, 4.8), (14.5, 13.5), (1.5, 13.5)], t);
+            d.l(1.5, 6.8, 14.5, 6.8, t);
         }
         Id::Scene => {
             d.bx(1.5, 2.5, 13.0, 11.0, t);
-            d.poly(&[(2.5, 12.5), (6.5, 7.0), (9.0, 10.0), (11.0, 8.0), (13.5, 12.5)], rgb(110, 190, 130));
-            d.disc(11.0, 5.3, 1.5, yellow());
+            d.l(2.5, 12.0, 6.5, 7.0, t);
+            d.l(6.5, 7.0, 9.0, 10.0, t);
+            d.l(9.0, 10.0, 11.0, 8.0, t);
+            d.l(11.0, 8.0, 13.5, 11.0, t);
+            d.ring(11.0, 5.3, 1.3, t, STROKE);
         }
         Id::Texture => {
             d.bx(1.5, 2.5, 13.0, 11.0, t);
-            d.poly(&[(2.5, 12.5), (6.5, 6.5), (10.5, 12.5)], rgb(120, 200, 210));
-            d.poly(&[(8.5, 12.5), (11.0, 9.0), (13.5, 12.5)], rgb(90, 160, 175));
-            d.disc(11.2, 5.3, 1.4, yellow());
+            d.l(2.5, 12.0, 6.5, 6.5, t);
+            d.l(6.5, 6.5, 10.5, 12.0, t);
+            d.l(8.8, 9.6, 11.0, 7.5, t);
+            d.l(11.0, 7.5, 13.5, 10.5, t);
+            d.ring(11.2, 5.0, 1.2, t, STROKE);
         }
         Id::Material => {
-            d.disc(8.0, 8.0, 7.0, shade(t, 0.55));
-            d.disc(8.0, 8.0, 6.2, t);
-            d.disc(5.8, 5.8, 2.0, rgba(255, 255, 255, 0.45));
+            // A sphere: its outline and the equator (the far half fainter).
+            d.ring(8.0, 8.0, 6.3, t, STROKE);
+            let (w, front, back) = (d.w(STROKE), d.a(t), d.a(alpha(t, 0.4)));
+            for (bulge, c) in [(2.6, front), (-2.6, back)] {
+                let (a, b, e, f) = (d.pt(1.7, 8.0), d.pt(1.7, 8.0 + bulge), d.pt(14.3, 8.0 + bulge), d.pt(14.3, 8.0));
+                d.p.begin_path();
+                d.p.move_to(a);
+                d.p.bezier_to(b, e, f);
+                d.p.stroke(c, w);
+            }
         }
         Id::Shader => {
             d.page(t);
@@ -342,22 +355,21 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
             let (a, b, c, e) = (d.pt(5.0, 11.0), d.pt(6.5, 5.0), d.pt(9.5, 13.5), d.pt(11.0, 7.0));
             d.p.move_to(a);
             d.p.bezier_to(b, c, e);
-            let (col, w) = (d.a(rgb(210, 190, 90)), d.w(1.4));
+            let (col, w) = (d.a(t), d.w(STROKE));
             d.p.stroke(col, w);
         }
         Id::Animation => {
-            d.line(1.0, 8.0, 15.0, 8.0, t, 1.0);
+            d.l(1.0, 8.0, 15.0, 8.0, t);
             for x in [3.5, 8.0, 12.5] {
-                d.poly(&[(x, 5.0), (x + 3.0, 8.0), (x, 11.0), (x - 3.0, 8.0)], rgb(240, 150, 80));
+                d.outline(&[(x, 5.5), (x + 2.5, 8.0), (x, 10.5), (x - 2.5, 8.0)], t);
             }
         }
         Id::Controller => {
-            let g = rgb(120, 210, 150);
-            d.rect(1.0, 1.5, 6.0, 4.0, g, 1.0);
-            d.rect(9.0, 6.0, 6.0, 4.0, g, 1.0);
-            d.rect(1.0, 10.5, 6.0, 4.0, g, 1.0);
-            d.line(7.0, 3.5, 9.0, 8.0, t, 1.1);
-            d.line(9.0, 8.0, 7.0, 12.5, t, 1.1);
+            d.bx(1.5, 2.0, 5.5, 3.5, t);
+            d.bx(9.0, 6.25, 5.5, 3.5, t);
+            d.bx(1.5, 10.5, 5.5, 3.5, t);
+            d.l(7.0, 3.75, 9.0, 8.0, t);
+            d.l(9.0, 8.0, 7.0, 12.25, t);
         }
         Id::Mixer => {
             for i in 0..3 {
@@ -367,21 +379,22 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
                     0 => 9.5,
                     _ => 7.0,
                 };
-                d.line(x, 1.5, x, 14.5, t, 1.1);
-                d.rect(x - 2.0, k, 4.0, 2.4, rgb(230, 170, 90), 0.6);
+                d.l(x, 1.5, x, k, t);
+                d.l(x, k + 2.4, x, 14.5, t);
+                d.bx(x - 1.8, k, 3.6, 2.4, t);
             }
         }
         Id::Font => {
-            d.line(2.5, 14.0, 8.0, 2.0, t, 1.6);
-            d.line(8.0, 2.0, 13.5, 14.0, t, 1.6);
-            d.line(4.8, 9.5, 11.2, 9.5, t, 1.4);
+            d.l(2.5, 14.0, 8.0, 2.0, t);
+            d.l(8.0, 2.0, 13.5, 14.0, t);
+            d.l(4.8, 9.5, 11.2, 9.5, t);
         }
         Id::Text | Id::Asset => {
             d.page(t);
             if id == Id::Text {
-                for i in 0..3 {
-                    d.rect(5.0, 6.5 + i as f32 * 2.5, if i == 2 { 4.0 } else { 6.0 }, 1.1, t, 0.0);
-                }
+                d.l(5.0, 7.0, 11.0, 7.0, t);
+                d.l(5.0, 9.5, 11.0, 9.5, t);
+                d.l(5.0, 12.0, 9.0, 12.0, t);
             }
         }
         Id::Back | Id::Forward => {
@@ -398,12 +411,12 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
         }
         Id::Menu => {
             for i in 0..3 {
-                d.rect(2.0, 3.5 + i as f32 * 4.0, 12.0, 1.5, t, 0.5);
+                d.l(2.0, 4.25 + i as f32 * 4.0, 14.0, 4.25 + i as f32 * 4.0, t);
             }
         }
         Id::Plus => {
-            d.rect(7.3, 2.0, 1.4, 12.0, t, 0.0);
-            d.rect(2.0, 7.3, 12.0, 1.4, t, 0.0);
+            d.l(8.0, 2.0, 8.0, 14.0, t);
+            d.l(2.0, 8.0, 14.0, 8.0, t);
         }
         Id::Search => {
             d.ring(6.5, 6.5, 4.5, t, 1.4);

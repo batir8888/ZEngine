@@ -69,12 +69,13 @@ impl EditorApp {
     /// The built-in overlays, and the script overlays of the current code (listed once per code load).
     pub fn ensure_overlays(&mut self) {
         let list = &mut self.overlays.overlays;
+        // The transform tools live in the Scene view toolbar (they were a floating "Tools" overlay).
+        list.retain(|o| o.id != "tools");
         let mut add = |id: &str, title: &str, visible: bool, dock: i32| {
             if !list.iter().any(|o| o.id == id) {
                 list.push(OverlayState { id: id.into(), title: title.into(), visible, dock, ..Default::default() });
             }
         };
-        add("tools", "Tools", true, 1);
         add("view", "View Options", false, 2);
         add("snapping", "Snapping", false, 2);
         add("camera", "Camera", false, 4);

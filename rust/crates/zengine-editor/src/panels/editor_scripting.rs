@@ -1242,6 +1242,7 @@ impl EditorApp {
             n.grid = jbool(s, "grid", n.grid);
             n.grid_size = jf32(s, "gridSize", n.grid_size);
         }
+        self.grid_opacity = jf32(&j, "gridOpacity", 1.0).clamp(0.0, 1.0);
         if let Some(h) = j.get("hiddenScripts").and_then(Json::as_array) {
             c.hidden_scripts.extend(h.iter().filter_map(|s| s.as_str().map(str::to_string)));
         }
@@ -1270,6 +1271,7 @@ impl EditorApp {
             "sceneFx": {"lighting": fx.lighting, "skybox": fx.skybox, "fog": fx.fog, "post": fx.post,
                         "particles": fx.particles},
             "layerHidden": self.layer_hidden, "layerLocked": self.layer_locked, "handleCenter": self.handle_center,
+            "gridOpacity": self.grid_opacity as f64,
         })
     }
 
