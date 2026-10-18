@@ -14,6 +14,8 @@
 | Rapier (rapier3d, rapier2d) | Apache-2.0 | физика |
 | cpal | Apache-2.0 | вывод звука |
 | symphonia | MPL-2.0 | декодирование WAV / OGG Vorbis / MP3 (используется без изменений) |
+| opus-decoder | MIT / Apache-2.0 | декодирование Ogg Opus |
+| ufbx (Samuli Raivio) | MIT / Unlicense | импорт FBX (C-библиотека через биндинги `ufbx`) |
 | ab_glyph | Apache-2.0 | растеризация шрифтов |
 | Yoga 3.2 (Meta) | MIT | алгоритм flex-раскладки UI Toolkit, перенесён в `zengine-ui` |
 | image, texpresso | MIT / Apache-2.0, MIT | загрузка изображений, сжатие BC1/BC3 |

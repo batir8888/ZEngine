@@ -117,6 +117,32 @@ impl ModelData {
         parts.reverse();
         parts.join("/")
     }
+
+    /// Unique, non-empty names among siblings (roots, then each node's children) so that animation paths resolve
+    /// unambiguously.
+    pub(crate) fn unique_node_names(&mut self) {
+        let fix = |nodes: &mut [ModelNode], siblings: &[usize]| {
+            let mut used = std::collections::HashSet::new();
+            for &idx in siblings {
+                let n = &mut nodes[idx];
+                if n.name.is_empty() {
+                    n.name = format!("Node{idx}");
+                }
+                let base = n.name.clone();
+                let mut k = 1;
+                while used.contains(&n.name) {
+                    n.name = format!("{base}_{k}");
+                    k += 1;
+                }
+                used.insert(n.name.clone());
+            }
+        };
+        fix(&mut self.nodes, &self.roots);
+        for i in 0..self.nodes.len() {
+            let children = self.nodes[i].children.clone();
+            fix(&mut self.nodes, &children);
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ JSON helpers
@@ -352,14 +378,14 @@ impl GltfReader {
 }
 
 // Right-handed (glTF) to left-handed (engine): mirror X.
-fn flip_pos(x: f32, y: f32, z: f32) -> Vec3 {
+pub(crate) fn flip_pos(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(-x, y, z)
 }
-fn flip_rot(x: f32, y: f32, z: f32, w: f32) -> Quat {
+pub(crate) fn flip_rot(x: f32, y: f32, z: f32, w: f32) -> Quat {
     Quat::new(x, -y, -z, w)
 }
 
-fn flip_matrix(col_major: &[f32]) -> Mat4 {
+pub(crate) fn flip_matrix(col_major: &[f32]) -> Mat4 {
     // Columns of M become rows: the row-vector form of M.
     let f = [-1.0, 1.0, 1.0, 1.0];
     let mut m = Mat4::ZERO;
@@ -535,23 +561,6 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
             }
         }
 
-        // Unique, non-empty names among siblings so that animation paths resolve unambiguously.
-        let fix_names = |nodes: &mut [ModelNode], siblings: &[usize]| {
-            let mut used = std::collections::HashSet::new();
-            for &idx in siblings {
-                let n = &mut nodes[idx];
-                if n.name.is_empty() {
-                    n.name = format!("Node{idx}");
-                }
-                let base = n.name.clone();
-                let mut k = 1;
-                while used.contains(&n.name) {
-                    n.name = format!("{base}_{k}");
-                    k += 1;
-                }
-                used.insert(n.name.clone());
-            }
-        };
         let scene = int(doc, "scene", 0);
         let scene_nodes =
             usize::try_from(scene).ok().and_then(|s| array(doc, "scenes").get(s)).and_then(|s| s.get("nodes"));
@@ -566,12 +575,8 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
                 .collect(),
             None => (0..model.nodes.len()).filter(|&i| model.nodes[i].parent.is_none()).collect(),
         };
-        fix_names(&mut model.nodes, &roots);
         model.roots = roots;
-        for i in 0..model.nodes.len() {
-            let children = model.nodes[i].children.clone();
-            fix_names(&mut model.nodes, &children);
-        }
+        model.unique_node_names();
     }
 
     // ---- skins

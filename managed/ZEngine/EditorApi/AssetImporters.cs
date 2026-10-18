@@ -78,7 +78,7 @@ namespace ZEngineEditor.AssetImporters
             AssetImporter? imp = ext switch
             {
                 ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tga" or ".psd" or ".gif" or ".hdr" => new TextureImporter(),
-                ".gltf" or ".glb" => new ModelImporter(),
+                ".gltf" or ".glb" or ".fbx" => new ModelImporter(),
                 ".wav" or ".mp3" or ".flac" or ".ogg" => new AudioImporter(),
                 _ => null,
             };

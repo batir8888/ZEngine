@@ -352,6 +352,9 @@ impl EditorApp {
                 self.set_status("All assets reimported", 0);
             }
             menu::separator();
+            if menu::menu_item("Import New Asset...", None, false, true) {
+                self.import_new_assets();
+            }
             if menu::menu_item("Import Package...", None, false, true)
                 && let Some(f) = platform::pick_open_file("Import package", "zenginepackage")
             {

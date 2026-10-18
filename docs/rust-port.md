@@ -40,7 +40,7 @@ cd rust && cargo test && cargo clippy --all-targets
 | `zengine-assets` | Assets, ImageIO, Prefab, Primitives, Picking | done |
 | `zengine-render` | Renderer, Shader, ShaderGraph (wgpu) | done |
 | `zengine-physics` | Physics, Physics2D (Rapier) | done |
-| `zengine-anim` | Animation, Model (glTF) | done |
+| `zengine-anim` | Animation, Model (glTF, FBX via ufbx) | done |
 | `zengine-audio` | Audio (miniaudio -> cpal + symphonia) | done |
 | `zengine-nav` | Navigation | done (project nav areas: with the engine) |
 | `zengine-tilemap` | Tilemap | done |

@@ -50,6 +50,8 @@ rapier3d = "0.36"
 rapier2d = "0.36"
 cpal = "0.18"
 ab_glyph = "0.2"
+ufbx = "0.11"
+opus-decoder = "0.1"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
 
 # Dev builds: our crates get light optimization (opt-level 1 compiles and links no slower than 0 here, and runs scenes,

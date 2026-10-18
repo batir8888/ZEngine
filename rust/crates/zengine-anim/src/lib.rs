@@ -1,10 +1,11 @@
 //! Animation (port of Animation.h / Model.h): curves and clips, animator controllers, the animation runtime, and
-//! glTF model import with its sub-assets.
+//! glTF / FBX model import with its sub-assets.
 
 mod animated;
 mod assets;
 mod clip;
 mod controller;
+mod fbx;
 mod model;
 mod system;
 
@@ -19,5 +20,6 @@ pub use controller::{
     AnimCondition, AnimLayer, AnimParam, AnimState, AnimTransition, AnimatorController, BlendChild, BlendTree,
     BlendType, CondMode, LayerBlending, MotionType, ParamType, blend_weights,
 };
+pub use fbx::load_fbx;
 pub use model::*;
 pub use system::{AnimationSystem, FiredEvent, PlayableLayer, PlayableSample, apply_layers, sample};

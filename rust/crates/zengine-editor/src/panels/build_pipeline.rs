@@ -153,7 +153,7 @@ fn category(rel: &str) -> &'static str {
         ".scene" => "Scenes",
         ".prefab" => "Prefabs",
         ".png" | ".jpg" | ".jpeg" | ".tga" | ".bmp" | ".hdr" => "Textures",
-        ".gltf" | ".glb" | ".obj" | ".bin" => "Models",
+        ".gltf" | ".glb" | ".fbx" | ".obj" | ".bin" => "Models",
         ".wav" | ".mp3" | ".flac" | ".ogg" => "Audio",
         ".mat" => "Materials",
         ".anim" | ".controller" => "Animation",

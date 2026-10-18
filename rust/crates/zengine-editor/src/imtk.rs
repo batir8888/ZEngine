@@ -113,6 +113,7 @@ const USS: &str = r#"
 .imtk-swatch { border-width: 1px; border-color: #232323; border-radius: 2px; flex-shrink: 0; }
 .imtk-image { flex-shrink: 0; }
 .imtk-mask { flex-grow: 1; flex-shrink: 1; }
+.imtk-code { flex-grow: 1; flex-shrink: 1; flex-basis: 0; min-width: 0; margin: 2px 3px; background-color: #1E1E1E; border-width: 1px; border-color: #2B2B2B; border-radius: 3px; }
 "#;
 
 thread_local! {
@@ -908,9 +909,10 @@ pub mod ui {
     use zengine_assets::Texture;
     use zengine_core::Json;
     use zengine_math::{Color, Vec2, Vec4};
+    use zengine_ui::FontLibrary;
     use zengine_ui::uitk::{
-        self, Button, ColorField, Element, EventType, Foldout, Label, MenuItem, Painter, Rect, TextAnchor, TextField,
-        VisualElement,
+        self, Button, ColorField, Element, EventType, Foldout, Label, MenuItem, Owned, Painter, Rect, ScrollMode,
+        ScrollView, TextAnchor, TextField, TextLayout, VisualElement,
     };
 
     use super::{op, take, take_as, with_tk};
@@ -939,6 +941,7 @@ pub mod ui {
     const K_DRAW: i32 = 1015;
     const K_OBJECT: i32 = 1016;
     const K_MASK: i32 = 1017;
+    const K_CODE: i32 = 1018;
 
     thread_local! {
         /// Menus of combos and masks, by element handle.
@@ -2055,6 +2058,103 @@ pub mod ui {
         DRAW_FNS.with(|m| m.borrow_mut().insert(e.handle(), Rc::new(draw)));
         e.mark_dirty_repaint();
         super::changed(e)
+    }
+
+    /// Read-only source text for [`code_view`]: lines of colored runs drawn in one font, numbered in a gutter.
+    pub struct CodeText {
+        /// Font reference (`"file:<path>"`, "" for the UI font) and size in logical pixels.
+        pub font: String,
+        pub font_size: f32,
+        pub lines: Vec<Vec<(String, Color)>>,
+    }
+
+    /// Glyph layouts of a [`CodeText`] at one UI scale: per line, its runs with their x offsets.
+    struct CodeLayout {
+        scale: f32,
+        generation: u64,
+        lines: Vec<Vec<(TextLayout, f32, Color)>>,
+        numbers: Vec<TextLayout>,
+    }
+
+    const CODE_PAD: f32 = 4.0;
+    const CODE_NUMBER: Color = Color::rgba(0.43, 0.46, 0.51, 1.0);
+    const CODE_GUTTER: Color = Color::rgba(0.0, 0.0, 0.0, 0.18);
+
+    fn code_layout(code: &CodeText, s: &str, scale: f32) -> TextLayout {
+        uitk::layout_text(s, &code.font, code.font_size, scale, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0)
+    }
+
+    fn layout_code(code: &CodeText, scale: f32, generation: u64) -> CodeLayout {
+        let mut lines = Vec::with_capacity(code.lines.len());
+        for runs in &code.lines {
+            let whole: String = runs.iter().map(|r| r.0.as_str()).collect();
+            let full = code_layout(code, &whole, scale);
+            let mut at = 0;
+            let mut out = Vec::with_capacity(runs.len());
+            for (text, color) in runs {
+                if !text.trim().is_empty() {
+                    let x = full.caret_x.get(at).copied().unwrap_or(0.0);
+                    out.push((code_layout(code, text, scale), x, *color));
+                }
+                at += text.len();
+            }
+            lines.push(out);
+        }
+        let numbers = (1..=code.lines.len()).map(|n| code_layout(code, &n.to_string(), scale)).collect();
+        CodeLayout { scale, generation, lines, numbers }
+    }
+
+    fn build_code_view(code: Rc<CodeText>) -> Owned {
+        let probe = code_layout(&code, "0", 1.0);
+        let line_height = probe.line_height.max(1.0);
+        let digits = code.lines.len().max(1).to_string().len() as f32;
+        let gutter = digits * probe.width.max(1.0) + 3.0 * CODE_PAD;
+        let width = code
+            .lines
+            .iter()
+            .map(|runs| code_layout(&code, &runs.iter().map(|r| r.0.as_str()).collect::<String>(), 1.0).width)
+            .fold(0.0, f32::max);
+        let height = code.lines.len() as f32 * line_height + 2.0 * CODE_PAD;
+
+        // Long lines scroll sideways; the vertical wheel goes on to the panel around.
+        let sv = ScrollView::new(ScrollMode::Horizontal);
+        sv.add_class("imtk-code");
+        sv.set_style("height", &form::px(height + 12.0));
+        let body = VisualElement::new();
+        body.set_style("width", &form::px(gutter + width + 4.0 * CODE_PAD));
+        body.set_style("height", &form::px(height));
+        body.set_style("flex-shrink", "0");
+        let raw = body.el();
+        let cache: RefCell<Option<CodeLayout>> = RefCell::new(None);
+        body.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
+            let scale = raw.panel().map_or(1.0, |p| p.text_scale());
+            let generation = FontLibrary::generation();
+            let mut cache = cache.borrow_mut();
+            if cache.as_ref().is_none_or(|c| c.scale != scale || c.generation != generation) {
+                *cache = Some(layout_code(&code, scale, generation));
+            }
+            let Some(c) = cache.as_ref() else { return };
+            p.fill_rect(Rect::new(0.0, 0.0, gutter, r.h), CODE_GUTTER, None);
+            for (i, runs) in c.lines.iter().enumerate() {
+                let y = CODE_PAD + i as f32 * line_height;
+                let n = &c.numbers[i];
+                p.text(n, Vec2::new(gutter - CODE_PAD - n.width, y), CODE_NUMBER);
+                for (t, x, color) in runs {
+                    p.text(t, Vec2::new(gutter + CODE_PAD + x, y), *color);
+                }
+            }
+        });
+        sv.content().add(body);
+        sv.upcast()
+    }
+
+    /// A read-only code block: monospaced colored runs with line numbers, scrolling sideways for long lines. `key`
+    /// names the text; a new key rebuilds the block (its layout is cached until then).
+    pub fn code_view(key: &str, code: Rc<CodeText>) {
+        if !active() {
+            return;
+        }
+        take(K_CODE, key, &move || build_code_view(code.clone()));
     }
 
     /// A layer / flags mask chooser: a button opening a menu of checkable names (bit i: `names[i]`, empty names
