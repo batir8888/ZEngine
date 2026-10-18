@@ -158,11 +158,13 @@ fn parse_key(key: &str) -> CliResult<Vec<Seg>> {
         .collect())
 }
 
+// A number indexes an array, or names a string key in an object ("layers": {"0": "Default", ...}).
 fn lookup<'a>(mut j: &'a Json, path: &[Seg]) -> Option<&'a Json> {
     for s in path {
-        j = match s {
-            Seg::Key(k) => j.get(k)?,
-            Seg::Index(i) => j.get(*i)?,
+        j = match (s, j) {
+            (Seg::Key(k), _) => j.get(k)?,
+            (Seg::Index(i), Json::Object(m)) => m.get(&i.to_string())?,
+            (Seg::Index(i), _) => j.get(*i)?,
         };
     }
     Some(j)
@@ -170,9 +172,10 @@ fn lookup<'a>(mut j: &'a Json, path: &[Seg]) -> Option<&'a Json> {
 
 fn lookup_mut<'a>(mut j: &'a mut Json, path: &[Seg]) -> Option<&'a mut Json> {
     for s in path {
-        j = match s {
-            Seg::Key(k) => j.get_mut(k)?,
-            Seg::Index(i) => j.get_mut(*i)?,
+        j = match (s, j) {
+            (Seg::Key(k), j) => j.get_mut(k)?,
+            (Seg::Index(i), Json::Object(m)) => m.get_mut(&i.to_string())?,
+            (Seg::Index(i), j) => j.get_mut(*i)?,
         };
     }
     Some(j)
@@ -195,7 +198,7 @@ fn settings_get(root: &Path, key: Option<&str>) -> CliResult<Report> {
     };
     let path = parse_key(key)?;
     // Keys the file leaves out read as the engine's defaults.
-    let defaults = ProjectSettings::from_json(&doc).to_json();
+    let defaults = ProjectSettings::from_json(&doc).to_json_full();
     let value = lookup(&doc, &path).or_else(|| lookup(&defaults, &path)).cloned().ok_or_else(|| {
         CliError::new(Kind::NotFound, format!("No setting '{key}'; known keys: {}", known_keys(&doc).join(", ")))
     })?;
@@ -220,7 +223,7 @@ fn settings_set(root: &Path, key: &str, value: &str, dry_run: bool, force: bool)
     let new_value: Json = serde_json::from_str(value).unwrap_or_else(|_| Json::String(value.to_owned()));
     // A key the file leaves out starts from the engine's default (so nested paths into it work).
     if doc.get(top).is_none() {
-        let defaults = ProjectSettings::from_json(&doc).to_json();
+        let defaults = ProjectSettings::from_json(&doc).to_json_full();
         let d = defaults.get(top).cloned().unwrap_or(Json::Null);
         doc.as_object_mut().expect("object").insert(top.clone(), d);
     }
@@ -229,6 +232,7 @@ fn settings_set(root: &Path, key: &str, value: &str, dry_run: bool, force: bool)
         .ok_or_else(|| CliError::new(Kind::NotFound, format!("No setting '{key}'")))?;
     let old = match (last, parent) {
         (Seg::Key(k), Json::Object(m)) => m.insert(k.clone(), new_value.clone()),
+        (Seg::Index(i), Json::Object(m)) => m.insert(i.to_string(), new_value.clone()),
         (Seg::Index(i), Json::Array(a)) if *i < a.len() => Some(std::mem::replace(&mut a[*i], new_value.clone())),
         (Seg::Index(i), Json::Array(a)) if *i == a.len() => {
             a.push(new_value.clone());
@@ -237,10 +241,16 @@ fn settings_set(root: &Path, key: &str, value: &str, dry_run: bool, force: bool)
         _ => return err(Kind::NotFound, format!("No setting '{key}'")),
     };
     let mut warnings = Vec::new();
-    let normalized = ProjectSettings::from_json(&doc).to_json();
-    if let Some(n) = lookup(&normalized, &path)
-        && !same_value(n, &new_value)
-    {
+    let normalized = ProjectSettings::from_json(&doc).to_json_full();
+    let read_back = match lookup(&normalized, &path) {
+        Some(n) if !same_value(n, &new_value) => Some(n.to_string()),
+        // An engine key whose new value is not read back at all is dropped (e.g. a string build scene).
+        None if ProjectSettings::KEYS.contains(&top.as_str()) && !(new_value.is_null() || new_value == "") => {
+            Some("nothing".to_owned())
+        }
+        _ => None,
+    };
+    if let Some(n) = read_back {
         let msg = format!("The engine would read '{key}' as {n}, not {new_value} (wrong type or out of range)");
         if !force {
             return err(Kind::ValidationFailed, format!("{msg}; nothing written (--force writes it anyway)"));
@@ -592,9 +602,13 @@ mod tests {
 
     #[test]
     fn settings_keys_cover_to_json() {
-        let j = ProjectSettings::default().to_json();
-        for k in j.as_object().unwrap().keys() {
+        let j = ProjectSettings::default().to_json_full();
+        let m = j.as_object().unwrap();
+        for k in m.keys() {
             assert!(ProjectSettings::KEYS.contains(&k.as_str()), "ProjectSettings::KEYS lacks '{k}'");
+        }
+        for k in ProjectSettings::KEYS {
+            assert!(m.contains_key(k), "to_json_full lacks '{k}'");
         }
     }
 
