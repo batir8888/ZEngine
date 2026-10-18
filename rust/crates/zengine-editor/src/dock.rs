@@ -69,6 +69,7 @@ const DOCK_USS: &str = r#"
 .float-frame--focused .float-title { background-color: #3C3C3C; }
 .float-title__text { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #A8A8A8; }
 .float-frame--focused .float-title__text { color: #E4E4E4; }
+.float-title .dock-tab__close { opacity: 1; color: #A8A8A8; }
 .float-edge { position: absolute; }
 .float-edge--h { cursor: resize-horizontal; }
 .float-edge--v { cursor: resize-vertical; }
@@ -501,6 +502,12 @@ impl DockManager {
             walk(d, node.a, key).or_else(|| walk(d, node.b, key))
         }
         walk(self, self.root, key)
+    }
+
+    /// The screen rectangle (position, size) of the tab bar of the group a docked window is in.
+    pub fn tab_bar_rect(&self, name: &str) -> Option<(Vec2, Vec2)> {
+        let n = self.node(self.find_leaf(&key_of(name))?);
+        Some((Vec2::new(self.pos.x + n.x, self.pos.y + n.y), Vec2::new(n.w, TAB_BAR_H)))
     }
 
     pub fn is_docked(&self, name: &str) -> bool {

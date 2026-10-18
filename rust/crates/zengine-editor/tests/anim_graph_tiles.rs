@@ -197,9 +197,10 @@ fn tiles_paint_box_erase_flood_palettes_and_inspector() {
     app.scene_hovered = true;
     let ray = Ray { origin: Vec3::new(7.5, 7.5, -10.0), dir: Vec3::new(0.0, 0.0, 1.0) };
     assert!(app.tilemap_scene_tool(&ray));
+    // The cell under the ray (the next frames follow the real mouse in the Scene view).
+    assert_eq!((app.tile_palette_window.hover_x, app.tile_palette_window.hover_y), (7, 7));
     gui::add_mouse_button_event(0, false);
     frames(&mut app, 1);
-    assert_eq!((app.tile_palette_window.hover_x, app.tile_palette_window.hover_y), (7, 7));
     assert_eq!(app.scene().get_as::<Tilemap>(tm).unwrap().tile(7, 7), grass);
 }
 
@@ -372,9 +373,10 @@ fn animation_preview_record_keys_and_events() {
     frames(&mut app, 3);
     assert_eq!(app.animation_editor.root_id, go);
     let toolbar = window_root(&app, "Animation Toolbar");
-    assert!(has_button(toolbar, "+ Event"));
     assert!(labels(toolbar).iter().any(|l| l == "Length 1.00s"));
     let props = window_root(&app, "Animation Properties");
+    assert!(has_button(props, "+ Event"));
+    assert!(has_button(props, "Add Property"));
     frames(&mut app, 1);
     assert!(labels(props).iter().any(|l| l == "Transform.localPosition.x"), "{:?}", labels(props));
     assert!(app.animation_editor.sheet.shape_count() > 0);
@@ -406,12 +408,12 @@ fn animation_preview_record_keys_and_events() {
     let saved = read_json(&app, "Assets/Move.anim");
     assert!(saved.to_string().contains("localPosition.y"), "{saved}");
 
-    // Key selection shows the key row; events.
+    // Key selection shows the key's fields (one per line); events.
     cmd(&mut app, "anim-select:0:1");
     frames(&mut app, 2);
-    assert!(labels(window_root(&app, "Animation Toolbar")).iter().any(|l| l == "Key"));
+    assert!(labels(window_root(&app, "Animation Properties")).iter().any(|l| l == "Key"));
     app.animation_editor.time = 0.5;
-    let add = window_root(&app, "Animation Toolbar")
+    let add = window_root(&app, "Animation Properties")
         .query("", "", "Button")
         .into_iter()
         .find(|b| b.text() == "+ Event")
@@ -424,7 +426,32 @@ fn animation_preview_record_keys_and_events() {
     assert_eq!(c.events.len(), 1);
     assert_eq!(c.events[0].function, "OnAnimationEvent");
     assert_eq!(app.animation_editor.sel_event, 0);
-    assert!(has_button(window_root(&app, "Animation Toolbar"), "0.50s OnAnimationEvent"));
+    assert!(has_button(window_root(&app, "Animation Properties"), "0.50s   OnAnimationEvent"));
+    // The selected event's fields are labelled, one per line.
+    let props = labels(window_root(&app, "Animation Properties"));
+    for l in ["Time", "Function", "String", "Float", "Int"] {
+        assert!(props.iter().any(|p| p == l), "{l}: {props:?}");
+    }
+
+    // Space plays and pauses the preview while the Animation window has the focus (a clicked button does not
+    // keep it: Space must not click "+ Event" again).
+    assert!(!app.animation_editor.playing);
+    let root = window_root(&app, "Animation Properties");
+    let b = root.world_bound();
+    let over = app.to_screen(root, Vec2::new(b.x + 20.0, b.y + 40.0));
+    gui::add_mouse_pos_event(over.x, over.y);
+    frames(&mut app, 1);
+    gui::add_key_event(gui::key::SPACE, true);
+    frames(&mut app, 1);
+    gui::add_key_event(gui::key::SPACE, false);
+    frames(&mut app, 1);
+    assert!(app.animation_editor.preview && app.animation_editor.playing);
+    assert_eq!(app.animation_editor.clip.as_ref().unwrap().events.len(), 1);
+    gui::add_key_event(gui::key::SPACE, true);
+    frames(&mut app, 1);
+    gui::add_key_event(gui::key::SPACE, false);
+    frames(&mut app, 1);
+    assert!(!app.animation_editor.playing);
 }
 
 #[test]

@@ -9,10 +9,11 @@ use std::rc::Rc;
 use zengine_math::{Color, Vec2};
 use zengine_ui::uitk::{Button, EventType, Handle, Label, Painter, PickingMode, Rect, StyleSheet, VisualElement};
 
-use crate::app::EditorApp;
+use crate::app::{EditorApp, Tool};
 use crate::form::Form;
 use crate::icons::{self, line};
 use crate::menu;
+use crate::panels::overlays_uitk::{initials, tool_glyph};
 use crate::panels::scene_view::GameViewSize;
 
 #[derive(Default)]
@@ -39,7 +40,9 @@ const VIEWS_USS: &str = r#"
 .vt .vt-more { width: 16px; padding: 0; }
 .vt-arrow { width: 10px; height: 10px; margin-left: 3px; flex-shrink: 0; }
 .vt .vt-split { width: 13px; padding: 0; margin-left: 0; }
-.vt-sep { width: 1px; height: 14px; margin: 0 4px; background-color: #2A2A2A; flex-shrink: 0; }
+.vt-sep { width: 1px; height: 16px; margin: 0 6px; background-color: #242424; border-right-width: 1px; border-color: #4A4A4A; flex-shrink: 0; }
+.vt .vt-tool { width: 26px; height: 22px; padding: 0; margin: 0; border-radius: 3px; }
+.vt .vt-tool--on, .vt .vt-tool--on:hover { background-color: #46607C; color: #FFFFFF; }
 .vt-flex { flex-grow: 1; flex-shrink: 1; }
 .vt .unity-toggle { margin: 0 6px 0 2px; flex-shrink: 0; }
 .vt .unity-toggle .unity-toggle__input { flex-grow: 0; }
@@ -216,13 +219,6 @@ fn camera_glyph(p: &mut Painter, r: Rect, c: Color) {
     );
 }
 
-fn dots_glyph(p: &mut Painter, r: Rect, c: Color) {
-    let (cx, cy) = (r.w * 0.5, r.h * 0.5);
-    for i in -1..=1 {
-        p.fill_rect(Rect::new(cx - 1.1, cy - 1.1 + i as f32 * 4.5, 2.2, 2.2), c, Some(&[1.1; 4]));
-    }
-}
-
 fn icon_glyph(id: icons::Id) -> Glyph {
     Rc::new(move |p: &mut Painter, r: Rect, c: Color| {
         icons::draw(p, Rect::new(r.w * 0.5 - 7.0, r.h * 0.5 - 7.0, 14.0, 14.0), id, c)
@@ -231,16 +227,37 @@ fn icon_glyph(id: icons::Id) -> Glyph {
 
 /// Turns 2D mode on or off (orthographic, looking along +Z; the 3D projection comes back when leaving).
 pub fn set_mode_2d(a: &mut EditorApp, mode_2d: bool) {
+    if a.cam.mode_2d == mode_2d {
+        return;
+    }
     a.cam.mode_2d = mode_2d;
     a.scene_view.view_anim = false;
+    let c = &mut a.cam;
     if mode_2d {
-        a.cam.ortho_3d = a.cam.ortho;
-        a.cam.ortho = true;
-        a.cam.yaw = 0.0;
-        a.cam.pitch = 0.0;
+        // Look straight along +Z at the point the 3D view orbits (the Scene view keeps z at -50).
+        let pivot = c.pivot();
+        c.ortho_3d = c.ortho;
+        c.yaw_3d = c.yaw;
+        c.pitch_3d = c.pitch;
+        c.ortho = true;
+        c.yaw = 0.0;
+        c.pitch = 0.0;
+        c.position = zengine_math::Vec3::new(pivot.x, pivot.y, -50.0);
     } else {
-        a.cam.ortho = a.cam.ortho_3d;
+        // Back to the 3D angles, orbiting the point at the centre of the 2D view with the 2D zoom.
+        let pivot = zengine_math::Vec3::new(c.position.x, c.position.y, 0.0);
+        c.ortho = c.ortho_3d;
+        c.yaw = c.yaw_3d;
+        c.pitch = c.pitch_3d;
+        let dist = c.pivot_distance;
+        c.look_around(pivot, dist);
     }
+}
+
+/// Sets the Scene view grid's opacity and saves it with the gizmo settings.
+pub fn set_grid_opacity(a: &mut EditorApp, v: f32) {
+    a.grid_opacity = v.clamp(0.0, 1.0);
+    a.save_gizmo_settings();
 }
 
 /// Clamps the snap settings to their minimums and saves them.
@@ -316,7 +333,70 @@ impl EditorApp {
 
     pub fn build_scene_toolbar_ui(&mut self, f: &mut Form<EditorApp>) {
         use_styles(f);
-        f.begin_box("vt");
+        let bar = f.begin_box("vt");
+        // Right click on the toolbar: the overlay menu (also ` in the Scene view and the Gizmos menu).
+        let q = f.queue();
+        bar.register_callback(EventType::ContextClick, move |e| {
+            e.stop_propagation();
+            q.push(|a: &mut EditorApp| a.open_menu(|a| a.draw_overlay_menu(), None));
+        });
+
+        // Transform tools (the former floating Tools overlay) and the custom [EditorTool]s.
+        let tool = |f: &mut Form<EditorApp>, tip: &str, t: Tool| {
+            let b = f.btn("", move |a| a.tool = t, "vt-tool");
+            b.set_tooltip(tip);
+            let e = b.el();
+            b.set_generate_visual_content(move |p, r| tool_glyph(p, r, e.style().color, t));
+            f.on_sync(move |a| {
+                let on = a.tool == t;
+                if b.has_class("vt-tool--on") != on {
+                    b.enable_class("vt-tool--on", on);
+                }
+            });
+        };
+        tool(f, "View Tool (Q)", Tool::Hand);
+        tool(f, "Move Tool (W)", Tool::Move);
+        tool(f, "Rotate Tool (E)", Tool::Rotate);
+        tool(f, "Scale Tool (R)", Tool::Scale);
+        tool(f, "Rect Tool (T)", Tool::Rect);
+        tool(f, "Transform Tool (Y)", Tool::Transform);
+        f.rebuilding(
+            |a| {
+                let tools = &a.editor_scripting.custom_tools;
+                tools
+                    .iter()
+                    .filter(|t| a.custom_tool_available(&t.type_name))
+                    .map(|t| t.type_name.clone() + "|")
+                    .collect()
+            },
+            |b, a| {
+                b.current().set_style("flex-direction", "row");
+                let tools: Vec<_> = a
+                    .editor_scripting
+                    .custom_tools
+                    .iter()
+                    .filter(|t| a.custom_tool_available(&t.type_name))
+                    .cloned()
+                    .collect();
+                if !tools.is_empty() {
+                    b.add(VisualElement::new()).add_class("vt-sep");
+                }
+                for ct in tools {
+                    let ty = ct.type_name.clone();
+                    let ty2 = ty.clone();
+                    let btn = b.btn(&initials(&ct.name), move |a| a.set_custom_tool(&ty), "vt-tool");
+                    btn.set_tooltip(&ct.name);
+                    b.on_sync(move |a| {
+                        let on = a.tool == Tool::Custom && a.custom_tool == ty2;
+                        if btn.has_class("vt-tool--on") != on {
+                            btn.enable_class("vt-tool--on", on);
+                        }
+                    });
+                }
+            },
+            "",
+        );
+        sep(f);
 
         // Tool settings: handle rotation (Global / Local).
         let (space, space_text) = drop_btn(f, "Global");
@@ -388,6 +468,23 @@ impl EditorApp {
         // Grid and snap.
         tog(f, "", |a| a.show_grid, |a, v| a.show_grid = v, Some(Rc::new(grid_glyph)))
             .set_tooltip("Toggle grid visibility");
+        let grid = glyph_btn(f, arrow_glyph(), |_| {}, "vt-split");
+        grid.set_tooltip("Grid settings");
+        let q = f.queue();
+        grid.set_clicked(move || {
+            q.push(move |a: &mut EditorApp| {
+                let at = below(a, grid);
+                a.open_popup_form(
+                    |p, _| {
+                        p.header("Grid");
+                        p.bool_at("", |a| &mut a.show_grid).set_text("Show grid");
+                        p.range("Opacity", 0.0, 1.0, |a| a.grid_opacity, set_grid_opacity, false);
+                    },
+                    at,
+                    240.0,
+                );
+            })
+        });
         tog(
             f,
             "",
@@ -443,6 +540,7 @@ impl EditorApp {
             }
         });
         tog(f, "2D", |a| a.cam.mode_2d, set_mode_2d, None).set_tooltip("2D view");
+        sep(f);
         // Scene lighting, audio and effects (like Unity's View Options).
         tog(
             f,
@@ -503,6 +601,7 @@ impl EditorApp {
                 );
             })
         });
+        sep(f);
         let (layers, layers_text) = drop_btn(f, "Layers");
         layers.set_tooltip("Layers visible and pickable in the Scene view");
         let q = f.queue();
@@ -546,16 +645,17 @@ impl EditorApp {
         cats.set_clicked(move || {
             q.push(move |a: &mut EditorApp| {
                 let at = below(a, cats);
-                a.open_menu(|a| a.draw_gizmo_menu(), Some(at));
-            })
-        });
-        let overlays = glyph_btn(f, Rc::new(dots_glyph), |_| {}, "vt-more");
-        overlays.set_tooltip("Overlay menu (`)");
-        let q = f.queue();
-        overlays.set_clicked(move || {
-            q.push(move |a: &mut EditorApp| {
-                let at = below(a, overlays);
-                a.open_menu(|a| a.draw_overlay_menu(), Some(at));
+                a.open_menu(
+                    |a| {
+                        a.draw_gizmo_menu();
+                        menu::separator();
+                        if menu::begin_menu("Overlays", true) {
+                            a.draw_overlay_menu();
+                            menu::end_menu();
+                        }
+                    },
+                    Some(at),
+                );
             })
         });
         f.end();

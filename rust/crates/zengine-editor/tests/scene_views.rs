@@ -229,11 +229,18 @@ fn scene_camera_navigates_and_aligns() {
     assert!(!app.scene_view.view_anim);
     assert!((app.cam.pitch - 90.0).abs() < 1e-3 && app.cam.yaw.abs() < 1e-3, "{:?}", app.cam);
     // 2D mode: orthographic along +Z.
+    app.cam.pitch = 30.0;
+    app.cam.yaw = 45.0;
+    let before = app.cam;
     zengine_editor::panels::views_uitk::set_mode_2d(&mut app, true);
     frames(&mut app, 1);
     assert!(app.cam.ortho && app.cam.yaw == 0.0 && app.cam.pitch == 0.0 && app.cam.position.z == -50.0);
+    // Leaving it restores the 3D view angles and distance around the point the 2D view was centred on.
     zengine_editor::panels::views_uitk::set_mode_2d(&mut app, false);
     assert!(!app.cam.ortho);
+    assert_eq!((app.cam.yaw, app.cam.pitch, app.cam.pivot_distance), (45.0, 30.0, before.pivot_distance));
+    let (p0, p1) = (before.pivot(), app.cam.pivot());
+    assert!((p1.x - p0.x).abs() < 1e-3 && (p1.y - p0.y).abs() < 1e-3 && p1.z.abs() < 1e-3, "{p0:?} {p1:?}");
     app.shutdown();
 }
 
@@ -321,21 +328,20 @@ fn overlays_persist_and_show_in_the_scene_view() {
     app.ephemeral = false;
     frames(&mut app, 2);
     let ids: Vec<&str> = app.overlays.overlays.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(ids, ["tools", "view", "snapping", "camera", "stats"]);
+    // The transform tools are in the Scene view toolbar, not an overlay.
+    assert_eq!(ids, ["view", "snapping", "camera", "stats"]);
     assert!(app.run_test_command("overlay:camera|1"));
     assert!(app.run_test_command("overlay:stats"));
     frames(&mut app, 3);
     let cam = app.overlays.overlays.iter().find(|o| o.id == "camera").unwrap();
     assert!(cam.visible && cam.dock == 1);
-    // Docked top-left under the Tools strip: both have been laid out.
+    // Docked top-left: it has been laid out.
     assert!(cam.last_size.y > 20.0, "{:?}", cam.last_size);
     app.save_overlays();
     let file = app.project_root.join("Library").join("Overlays.json");
     let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.starts_with(
-        "[\n {\n  \"id\": \"tools\",\n  \"title\": \"Tools\",\n  \"visible\": true,\n  \"collapsed\": false,\n  \
-         \"dock\": 1,\n  \"x\": 20.0,\n  \"y\": 60.0\n },"
-    ));
+    assert!(text.starts_with("[\n {\n  \"id\": \"view\",\n  \"title\": \"View Options\",\n"), "{text}");
+    assert!(!text.contains("\"tools\""));
     app.overlays.overlays.clear();
     app.load_overlays();
     let cam = app.overlays.overlays.iter().find(|o| o.id == "camera").unwrap();
@@ -445,5 +451,24 @@ fn view_windows_and_automation_commands() {
     app.show.frame_debugger = false;
     frames(&mut app, 1);
     assert!(!app.frame_debugger.enabled);
+    app.shutdown();
+}
+
+#[test]
+fn delete_key_deletes_objects_selected_in_the_hierarchy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 2);
+    let go = app.create_object("Doomed", None);
+    app.select(go);
+    // The Hierarchy has the focus; the mouse is not over the Scene view.
+    assert!(app.run_test_command("focus:Hierarchy"));
+    frames(&mut app, 2);
+    assert!(!app.scene_hovered && !app.scene_focused);
+    gui::add_key_event(gui::key::DELETE, true);
+    frames(&mut app, 1);
+    gui::add_key_event(gui::key::DELETE, false);
+    frames(&mut app, 1);
+    assert!(!app.scene().is_alive(go));
     app.shutdown();
 }
