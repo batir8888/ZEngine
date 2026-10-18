@@ -23,10 +23,11 @@ pub enum Kind {
     ToolMissing,
     RunFailed,
     ChecksFailed,
+    ResolveFailed,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Internal,
         Kind::Usage,
         Kind::ProjectNotFound,
@@ -43,6 +44,7 @@ impl Kind {
         Kind::ToolMissing,
         Kind::RunFailed,
         Kind::ChecksFailed,
+        Kind::ResolveFailed,
     ];
 
     pub fn token(self) -> &'static str {
@@ -63,12 +65,18 @@ impl Kind {
             Kind::ToolMissing => "TOOL_MISSING",
             Kind::RunFailed => "RUN_FAILED",
             Kind::ChecksFailed => "CHECKS_FAILED",
+            Kind::ResolveFailed => "RESOLVE_FAILED",
         }
     }
 
     pub fn exit_code(self) -> i32 {
         match self {
-            Kind::Internal | Kind::AlreadyExists | Kind::ToolMissing | Kind::RunFailed | Kind::ChecksFailed => 1,
+            Kind::Internal
+            | Kind::AlreadyExists
+            | Kind::ToolMissing
+            | Kind::RunFailed
+            | Kind::ChecksFailed
+            | Kind::ResolveFailed => 1,
             Kind::Usage => 2,
             Kind::ProjectNotFound | Kind::ProjectInvalid => 3,
             Kind::ProjectLocked => 4,
@@ -105,6 +113,7 @@ impl Kind {
             Kind::ToolMissing => "zengine-editor / zengine-player was not found (use --editor / --player)",
             Kind::RunFailed => "The editor or the game exited with an error",
             Kind::ChecksFailed => "`zengine doctor` found a failing check",
+            Kind::ResolveFailed => "Packages/manifest.json could not be resolved (the previous manifest was restored)",
         }
     }
 

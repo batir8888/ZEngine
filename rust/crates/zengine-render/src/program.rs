@@ -266,7 +266,7 @@ fn hash_parts(parts: &[&str]) -> u64 {
 
 /// Compiled SPIR-V is kept in %LOCALAPPDATA%/ZEngine/ShaderCache (~/.cache/ZEngine/ShaderCache on Linux),
 /// keyed by the source, entry point, stage and defines, so later starts skip DXC.
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {

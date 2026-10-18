@@ -4110,10 +4110,14 @@ dependencies = [
  "clap_complete",
  "serde_json",
  "tempfile",
+ "zengine-anim",
+ "zengine-assets",
  "zengine-core",
  "zengine-engine",
+ "zengine-math",
  "zengine-project",
  "zengine-render",
+ "zengine-scene",
  "zengine-script",
 ]
 
