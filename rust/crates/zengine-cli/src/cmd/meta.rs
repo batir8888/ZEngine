@@ -74,7 +74,7 @@ impl Checks {
 }
 
 /// The folder with ZEngine.dll the editor will use (`ZENGINE_MANAGED_DIR`, else `managed/` next to it).
-fn managed_dir(editor: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn managed_dir(editor: Option<&Path>) -> Option<PathBuf> {
     let env = std::env::var_os("ZENGINE_MANAGED_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
     let dir = env.or_else(|| editor.and_then(Path::parent).map(|d| d.join("managed")))?;
     dir.join("ZEngine.dll").is_file().then_some(dir)

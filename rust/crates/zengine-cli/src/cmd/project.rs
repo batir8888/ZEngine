@@ -56,7 +56,7 @@ fn new(dir: &Path, name: Option<&str>, empty: bool) -> CliResult<Report> {
     Ok(Report::new(data).human(format!("Created project '{name}' at {}", root.display())))
 }
 
-fn files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+pub(crate) fn files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
@@ -69,7 +69,7 @@ fn files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn read_json(path: &Path) -> Option<Json> {
+pub(crate) fn read_json(path: &Path) -> Option<Json> {
     serde_json::from_str(&zengine_core::files::read_text_file(path).ok()?).ok()
 }
 
@@ -263,7 +263,7 @@ fn settings_set(root: &Path, key: &str, value: &str, dry_run: bool, force: bool)
 }
 
 /// Equal, numbers compared as the `f32` the engine stores (0.02 reads back as 0.019999999552965164).
-fn same_value(a: &Json, b: &Json) -> bool {
+pub(crate) fn same_value(a: &Json, b: &Json) -> bool {
     match (a, b) {
         (Json::Number(x), Json::Number(y)) => {
             let (x, y) = (x.as_f64().unwrap_or(f64::NAN), y.as_f64().unwrap_or(f64::NAN));
@@ -293,7 +293,7 @@ impl Issues {
     }
 }
 
-fn walk_all(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn walk_all(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
@@ -315,7 +315,7 @@ fn guid_ref(s: &str) -> Option<String> {
     (g != "0".repeat(32)).then_some(g)
 }
 
-fn collect_refs(j: &Json, pointer: &str, guids: &mut Vec<(String, String)>, objs: &mut Vec<(i64, String)>) {
+pub(crate) fn collect_refs(j: &Json, pointer: &str, guids: &mut Vec<(String, String)>, objs: &mut Vec<(i64, String)>) {
     match j {
         Json::String(s) => {
             if let Some(g) = guid_ref(s) {

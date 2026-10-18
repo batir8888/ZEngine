@@ -8,8 +8,10 @@ mod cmd;
 mod exit;
 mod output;
 mod project;
+mod props;
 mod registry;
 mod spawn;
+mod workspace;
 
 use std::io::IsTerminal;
 
@@ -25,6 +27,8 @@ fn main() {
 }
 
 fn real_main() -> i32 {
+    // stdout carries only the result: engine messages are collected into `warnings` instead.
+    zengine_core::log::set_stdout(false);
     // "zengine" in usage texts, whatever the executable is called (zengine.exe).
     let argv: Vec<std::ffi::OsString> =
         std::iter::once("zengine".into()).chain(std::env::args_os().skip(1)).collect();
