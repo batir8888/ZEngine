@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +54,9 @@ pub struct Counts {
 }
 
 const MAX_ENTRIES: usize = 5000;
+
+/// Whether messages are mirrored to stdout (see [`set_stdout`]).
+static STDOUT: AtomicBool = AtomicBool::new(true);
 
 struct Entries {
     entries: VecDeque<LogEntry>,
@@ -114,7 +118,7 @@ impl State {
             let batch = std::mem::take(&mut io.pending);
             let up_to = io.queued;
             drop(io);
-            {
+            if STDOUT.load(Ordering::Relaxed) {
                 let mut out = std::io::stdout().lock();
                 let _ = out.write_all(batch.as_bytes());
                 let _ = out.flush();
@@ -251,6 +255,12 @@ pub fn clear() {
     s.by_level = [0; 4];
     s.version += 1;
     s.cleared_at = s.version;
+}
+
+/// Turns the stdout mirror on or off (tools whose stdout carries a result, like the `zengine` CLI, turn it off and
+/// read [`snapshot`] instead).
+pub fn set_stdout(enabled: bool) {
+    STDOUT.store(enabled, Ordering::Relaxed);
 }
 
 /// Mirrors output into `path` (truncated); `None` stops writing a log file.

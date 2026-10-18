@@ -86,6 +86,11 @@ impl Out {
     /// Prints the result and returns the process exit code.
     pub fn finish(&self, result: CliResult<Report>) -> i32 {
         let ms = self.start.elapsed().as_millis() as u64;
+        let engine = engine_messages();
+        let mut result = result;
+        if let Ok(r) = &mut result {
+            r.warnings.extend(engine.iter().cloned());
+        }
         let (code, envelope) = match &result {
             Ok(r) => (
                 0,
@@ -107,6 +112,7 @@ impl Out {
                     "errors": e.errors_json(),
                     "warnings": e.diagnostics.iter().filter(|d| d.severity != "error")
                         .map(|d| format!("{}({},{}): {} {}: {}", d.file, d.line, d.col, d.severity, d.id, d.message))
+                        .chain(engine.iter().cloned())
                         .collect::<Vec<_>>(),
                     "durationMs": ms,
                 }),
@@ -137,12 +143,27 @@ impl Out {
                         eprintln!("warning: {w}");
                     }
                 }
-                Err(e) => print_human_error(&e),
+                Err(e) => {
+                    for w in &engine {
+                        eprintln!("warning: {w}");
+                    }
+                    print_human_error(&e)
+                }
             },
         }
         let _ = o.flush();
         code
     }
+}
+
+/// Engine warnings and errors logged while the command ran (the engine log does not reach stdout).
+fn engine_messages() -> Vec<String> {
+    use zengine_core::log::LogLevel;
+    zengine_core::log::snapshot()
+        .into_iter()
+        .filter(|e| e.level != LogLevel::Info)
+        .map(|e| format!("engine: {}", e.message))
+        .collect()
 }
 
 fn print_human_error(e: &CliError) {
