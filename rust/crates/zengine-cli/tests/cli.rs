@@ -99,6 +99,21 @@ fn project_lifecycle() {
     let (_, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "productName"]);
     assert_eq!(env["data"]["value"], "Test Game");
 
+    // Keys the file leaves out read as defaults, and nested paths into them can be set.
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "buildScenes"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["value"], serde_json::json!([]));
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "shadowCascades"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["value"], 4);
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildScenes.0", "Assets/Scenes/Main.scene"]);
+    assert_eq!(code, 10, "a bare path is not a build scene the engine reads: {env}");
+    let scene = r#"{"path":"Assets/Scenes/Main.scene","enabled":true}"#;
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildScenes.0", scene]);
+    assert_eq!(code, 0, "{env}");
+    let (_, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "buildScenes.0.path"]);
+    assert_eq!(env["data"]["value"], "Assets/Scenes/Main.scene");
+
     // Validation: clean, then a broken asset reference (exit 10).
     let (code, env) = zengine(&["-p", &p(&root), "project", "validate"]);
     assert_eq!(code, 0, "{env}");
