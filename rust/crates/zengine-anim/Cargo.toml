@@ -1,6 +1,6 @@
 [package]
 name = "zengine-anim"
-description = "ZEngine animation: curves, clips, animator controllers, the animation runtime, and glTF model import."
+description = "ZEngine animation: curves, clips, animator controllers, the animation runtime, and glTF / FBX model import."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ zengine-math.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
 serde_json.workspace = true
+ufbx.workspace = true
 
 [dev-dependencies]
 zengine-render.workspace = true

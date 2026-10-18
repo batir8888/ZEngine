@@ -931,7 +931,8 @@ public class Jumper : MonoBehaviour
 
 ## Модели, частицы, спрайты, постобработка
 
-* **Модели**: перетащите `.gltf`/`.glb` в Project — формат импортируется автоматически; двойной клик (или
+* **Модели**: перетащите `.gltf`/`.glb`/`.fbx` в Project (или Assets → Import New Asset...) — формат импортируется
+  автоматически; двойной клик (или
   «Instantiate», перетаскивание в Scene/Hierarchy) создаёт иерархию объектов с мешами, материалами, костями
   (`SkinnedMeshRenderer`) и `Animator` с первой анимацией. Подресурсы доступны в пикерах (`Модель/Меш`).
 * **Частицы**: GameObject → Particle System; свойства — в Inspector, из скрипта: `Play()`, `Stop()`, `Emit(n)`,

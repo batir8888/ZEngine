@@ -80,7 +80,7 @@
 |---|---|---|
 | FR-AST-01 | ✓ | Опрос файловой системы (≈2 раза в секунду) |
 | FR-AST-02 | ✓ | GUID в `.meta`, переименование/перемещение через редактор сохраняют ссылки |
-| FR-AST-03 | ◐ | PNG, JPG, BMP, TGA, OBJ, **glTF 2.0/GLB** (иерархия, скины, материалы, текстуры, анимации), WAV, MP3, FLAC, TTF/OTF, `.mat`, `.anim`, `.controller`; нет FBX/PSD/видео |
+| FR-AST-03 | ◐ | PNG, JPG, BMP, TGA, OBJ, **glTF 2.0/GLB** и **FBX** (иерархия, скины, материалы, текстуры, анимации), WAV, MP3, FLAC, OGG (Vorbis, Opus), TTF/OTF, `.mat`, `.anim`, `.controller`; нет PSD/видео |
 | FR-AST-04 | ◐ | Текстуры: тип (Default/Normal Map/Sprite), sRGB, mip‑карты, wrap (Repeat/Clamp/Mirror), фильтрация (Point/Bilinear/Trilinear), анизотропия, максимальный размер; хранятся в `.meta`, Apply/Revert в Inspector, переимпорт на лету. Без сжатия и cubemap |
 | FR-AST-06 | ◐ | Аудио: режим загрузки (Decompress On Load / Compressed In Memory / Streaming), Force To Mono; без перекодирования и частоты |
 | FR-AST-05 | ◐ | Модели (Inspector, вкладки Model/Rig/Animation/Materials): масштаб, нормали (импорт или расчёт с углом сглаживания), сварка вершин, генерация коллайдеров, риг None/Generic, клипы (импорт, переименование, Loop), материалы (встроенные / без материалов / переназначение на внешние, Extract Materials). Без lightmap‑UV, humanoid/аватара, LOD |

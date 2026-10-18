@@ -16,7 +16,7 @@ mod stream;
 mod system;
 
 pub use assets::{audio_import_settings, create_mixer_asset, load_mixer, save_mixer, set_audio_import_settings};
-pub use decode::{Pcm, decode_file};
+pub use decode::{ClipInfo, Pcm, clip_info, decode_file};
 pub use mixer::{
     AudioEffect, AudioImportSettings, AudioMixerAsset, AudioMixerGroup, AudioSnapshot, LoadType, db_to_linear,
     linear_to_db,

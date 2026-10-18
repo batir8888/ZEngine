@@ -1,4 +1,4 @@
-//! Animation assets in the asset database: models (glTF) and their sub-assets, animation clips (`.anim` and model
+//! Animation assets in the asset database: models (glTF, FBX) and their sub-assets, animation clips (`.anim` and model
 //! clips `"<guid>#anim<i>"`) and animator controllers (`.controller`). Port of the AssetDatabase functions
 //! LoadModel / LoadAnimationClip / LoadAnimatorController / Save* / CreateControllerAsset.
 //!
@@ -14,6 +14,7 @@ use zengine_core::{Guid, Json, files, log_error};
 
 use crate::clip::AnimationClip;
 use crate::controller::AnimatorController;
+use crate::fbx::load_fbx;
 use crate::model::{ModelData, apply_model_import_settings, load_gltf, model_import_settings};
 
 /// Caches of models, clips and controllers; serves model meshes, textures and materials to the asset database.
@@ -51,7 +52,9 @@ fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
     if path.is_empty() {
         return None;
     }
-    match load_gltf(&db.absolute_path(&path), guid) {
+    let file = db.absolute_path(&path);
+    let fbx = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
+    match if fbx { load_fbx(&file, guid) } else { load_gltf(&file, guid) } {
         Ok(mut m) => {
             apply_model_import_settings(&mut m, &model_import_settings(db, &path));
             Some(Arc::new(m))

@@ -31,6 +31,8 @@ pub struct State {
     pub audio_settings_path: String,
     pub audio_settings: AudioImportSettings,
     pub audio_settings_applied: AudioImportSettings,
+    /// Codec, layout and length of that clip.
+    pub audio_info: Option<zengine_audio::ClipInfo>,
 }
 
 /// Entry points other modules call (Inspector).
@@ -249,6 +251,20 @@ impl EditorApp {
             let s = zengine_audio::audio_import_settings(&self.db(), path);
             self.audio_editor.audio_settings = s.clone();
             self.audio_editor.audio_settings_applied = s;
+            let abs = self.db().absolute_path(path);
+            self.audio_editor.audio_info = zengine_audio::clip_info(&abs);
+        }
+        match &self.audio_editor.audio_info {
+            Some(i) => {
+                let channels = match i.channels {
+                    1 => "mono".to_string(),
+                    2 => "stereo".to_string(),
+                    n => format!("{n} channels"),
+                };
+                let length = i.duration.map_or(String::new(), |d| format!(", {d:.2} s"));
+                ui::text(&format!("{}, {channels}, {} Hz{length}", i.codec, i.sample_rate));
+            }
+            None => ui::text_colored(Vec4::new(1.0, 0.45, 0.4, 1.0), "Unsupported or damaged audio file."),
         }
         let st = &mut self.audio_editor;
         ui::separator_text("Import Settings");

@@ -1,6 +1,6 @@
-//! Clip decoding with symphonia (WAV, Ogg Vorbis, MP3): whole files to PCM (decompress on load) and incremental
-//! decoders for the compressed-in-memory and streaming load types. Force-to-mono averages the channels, as
-//! miniaudio's decoder did when asked for one output channel.
+//! Clip decoding with symphonia (WAV, Ogg Vorbis, MP3; Ogg Opus through opus-decoder): whole files to PCM
+//! (decompress on load) and incremental decoders for the compressed-in-memory and streaming load types.
+//! Force-to-mono averages the channels, as miniaudio's decoder did when asked for one output channel.
 //!
 //! Decoders run on the main thread (opening, prefill) and the streaming worker, never in the output callback.
 
@@ -9,6 +9,10 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use opus_decoder::OpusDecoder;
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S32LE, CODEC_ID_VORBIS,
+};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -42,12 +46,37 @@ fn extension(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+/// The track's codec: one of symphonia's, or Opus (which symphonia demuxes from Ogg but does not decode).
+enum Codec {
+    Symphonia(Box<dyn AudioDecoder>),
+    /// Mono or stereo (channel mapping family 0) at 48 kHz. The Ogg reader states the encoder's pre-skip as the
+    /// track delay instead of trimming it from the first packets: `skip` frames are still to be dropped.
+    Opus {
+        decoder: Box<OpusDecoder>,
+        channels: usize,
+        pre_skip: usize,
+        skip: usize,
+    },
+}
+
+impl Codec {
+    fn reset(&mut self) {
+        match self {
+            Codec::Symphonia(d) => d.reset(),
+            Codec::Opus { decoder, pre_skip, skip, .. } => {
+                decoder.reset();
+                *skip = *pre_skip;
+            }
+        }
+    }
+}
+
 /// Packet-by-packet decoder of one audio track.
 pub struct StreamDecoder {
     origin: Origin,
     mono: bool,
     reader: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: Codec,
     track: u32,
     /// Channels and rate of the decoded output (after force-to-mono).
     pub channels: usize,
@@ -73,9 +102,17 @@ impl StreamDecoder {
             .ok()?;
         let track = reader.default_track(TrackType::Audio)?;
         let params = track.codec_params.as_ref()?.audio()?;
-        let decoder =
-            symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).ok()?;
-        let channels = if mono { 1 } else { params.channels.as_ref().map_or(0, |c| c.count()) };
+        let file_channels = params.channels.as_ref().map_or(0, |c| c.count());
+        let decoder = if params.codec == CODEC_ID_OPUS {
+            let pre_skip = track.delay.unwrap_or(0) as usize;
+            let decoder = Box::new(OpusDecoder::new(48_000, file_channels).ok()?);
+            Codec::Opus { decoder, channels: file_channels, pre_skip, skip: pre_skip }
+        } else {
+            Codec::Symphonia(
+                symphonia::default::get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).ok()?,
+            )
+        };
+        let channels = if mono { 1 } else { file_channels };
         let sample_rate = params.sample_rate.unwrap_or(0);
         let track = track.id;
         let mut d = Self {
@@ -107,7 +144,36 @@ impl StreamDecoder {
             if packet.track_id != self.track {
                 continue;
             }
-            let decoded = match self.decoder.decode(&packet) {
+            let decoder = match &mut self.decoder {
+                Codec::Symphonia(d) => d,
+                Codec::Opus { decoder, channels, skip, .. } => {
+                    let ch = *channels;
+                    self.scratch.resize(OpusDecoder::MAX_FRAME_SIZE_48K * ch, 0.0);
+                    let Ok(frames) = decoder.decode_float(&packet.data, &mut self.scratch, false) else { continue };
+                    // Pre-skip at the start and padding at the end (frames at 48 kHz) are not part of the clip.
+                    let consumed = (*skip).min(frames);
+                    *skip -= consumed;
+                    let start = (packet.trim_start.get() as usize + consumed).min(frames);
+                    let end = frames.saturating_sub(packet.trim_end.get() as usize).max(start);
+                    if end == start {
+                        continue;
+                    }
+                    let pcm = &self.scratch[start * ch..end * ch];
+                    self.buf.clear();
+                    if self.mono && ch > 1 {
+                        let inv = 1.0 / ch as f32;
+                        self.buf.extend(pcm.chunks_exact(ch).map(|f| f.iter().sum::<f32>() * inv));
+                        self.channels = 1;
+                    } else {
+                        self.buf.extend_from_slice(pcm);
+                        self.channels = ch;
+                    }
+                    self.sample_rate = 48_000;
+                    self.pos = 0;
+                    return true;
+                }
+            };
+            let decoded = match decoder.decode(&packet) {
                 Ok(b) => b,
                 Err(Error::DecodeError(_)) | Err(Error::IoError(_)) => continue,
                 Err(_) => return false,
@@ -158,6 +224,44 @@ impl StreamDecoder {
             None => false,
         }
     }
+}
+
+/// What the inspector shows about a clip, read from the container (nothing is decoded).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipInfo {
+    pub codec: &'static str,
+    pub channels: usize,
+    pub sample_rate: u32,
+    /// Seconds, when the container states the length.
+    pub duration: Option<f64>,
+}
+
+/// Codec, layout and length of an audio file; None when it is not a readable audio file.
+pub fn clip_info(path: &Path) -> Option<ClipInfo> {
+    let mut hint = Hint::new();
+    let ext = extension(path);
+    if !ext.is_empty() {
+        hint.with_extension(&ext);
+    }
+    let mss = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+    let reader =
+        symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).ok()?;
+    let track = reader.default_track(TrackType::Audio)?;
+    let params = track.codec_params.as_ref()?.audio()?;
+    let codec = match params.codec {
+        CODEC_ID_OPUS => "Opus",
+        CODEC_ID_VORBIS => "Vorbis",
+        CODEC_ID_MP3 => "MP3",
+        CODEC_ID_FLAC => "FLAC",
+        id if (CODEC_ID_PCM_S32LE..=CODEC_ID_PCM_MULAW).contains(&id) => "PCM",
+        _ => "Unknown codec",
+    };
+    let sample_rate = params.sample_rate.unwrap_or(0);
+    // Ogg Opus states the last granule position, which counts the encoder's pre-skip (the track delay).
+    let skip = if params.codec == CODEC_ID_OPUS { track.delay.unwrap_or(0) as u64 } else { 0 };
+    let duration =
+        track.num_frames.filter(|_| sample_rate > 0).map(|n| n.saturating_sub(skip) as f64 / sample_rate as f64);
+    Some(ClipInfo { codec, channels: params.channels.as_ref().map_or(0, |c| c.count()), sample_rate, duration })
 }
 
 /// The whole file as float PCM (no shared state: safe on worker threads).

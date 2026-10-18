@@ -71,7 +71,7 @@ LogImportWarning: Пишет предупреждение в Console с преф
 @@ ZEngineEditor.AssetImporters.AssetImporter
 # abstract class AssetImporter
 summary: Базовый класс настроек импорта ассета. Настройки хранятся в секции `importer` файла `.meta` ассета; экземпляр получают через `AssetImporter.GetAtPath`.
-remarks: `GetAtPath` создаёт только встроенные импортёры по расширению файла: `TextureImporter` (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tga`, `.psd`, `.gif`, `.hdr`), `ModelImporter` (`.gltf`, `.glb`), `AudioImporter` (`.wav`, `.mp3`, `.flac`, `.ogg`); для остальных возвращает `null`. Собственные наследники не поддерживаются — для своих форматов используйте `ScriptedImporter`.
+remarks: `GetAtPath` создаёт только встроенные импортёры по расширению файла: `TextureImporter` (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tga`, `.psd`, `.gif`, `.hdr`), `ModelImporter` (`.gltf`, `.glb`, `.fbx`), `AudioImporter` (`.wav`, `.mp3`, `.flac`, `.ogg`); для остальных возвращает `null`. Собственные наследники не поддерживаются — для своих форматов используйте `ScriptedImporter`.
 example: Изменение настроек импорта текстуры
 ```csharp
 using ZEngine;
@@ -172,7 +172,7 @@ loadType: Способ загрузки клипа в память. По умо�
 
 @@ ZEngineEditor.AssetImporters.ModelImporter
 # sealed class ModelImporter : AssetImporter
-summary: Настройки импорта модели (`.gltf`, `.glb`). Получают через `AssetImporter.GetAtPath`; после изменения вызывают `SaveAndReimport`.
+summary: Настройки импорта модели (`.gltf`, `.glb`, `.fbx`). Получают через `AssetImporter.GetAtPath`; после изменения вызывают `SaveAndReimport`.
 members:
 # public ModelImporter()
 .ctor: Создаёт пустой импортёр; для настройки ассета используйте `AssetImporter.GetAtPath`.

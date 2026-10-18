@@ -71,7 +71,7 @@ pub fn project_asset_color(t: AssetType) -> Color {
 /// Anything that can be instantiated into the scene by a drop.
 fn is_prefab(path: &str) -> bool {
     let e = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    e == "prefab" || e == "gltf" || e == "glb"
+    e == "prefab" || e == "gltf" || e == "glb" || e == "fbx"
 }
 
 fn stem(p: &str) -> String {
@@ -1738,6 +1738,9 @@ impl EditorApp {
             }
             _ => {}
         }
+        if super::code_preview::has_preview(&rec) {
+            self.draw_code_preview(&rec);
+        }
         if matches!(rec.asset_type, AssetType::Mesh | AssetType::Material | AssetType::Model | AssetType::Prefab) {
             self.draw_asset_preview(&rec);
         }
@@ -2089,6 +2092,41 @@ fn write_text(path: &Path, text: &str) -> bool {
 }
 
 impl EditorApp {
+    /// Assets > Import New Asset: files picked in a native dialog are copied into the folder open in the Project panel
+    /// (as a drop from the file manager); a single file gets selected.
+    pub fn import_new_assets(&mut self) {
+        const MODELS: &[&str] = &["fbx", "gltf", "glb", "obj"];
+        const TEXTURES: &[&str] = &["png", "jpg", "jpeg", "bmp", "tga"];
+        const AUDIO: &[&str] = &["wav", "ogg", "mp3"];
+        const OTHER: &[&str] =
+            &["ttf", "otf", "cs", "hlsl", "shader", "compute", "uxml", "uss", "txt", "json", "md", "zenginepackage"];
+        let all: Vec<&str> = [MODELS, TEXTURES, AUDIO, OTHER].concat();
+        let files = platform::pick_open_files(
+            "Import New Asset",
+            &[
+                ("All supported assets", &all),
+                ("Models", MODELS),
+                ("Textures", TEXTURES),
+                ("Audio", AUDIO),
+                ("All files", &["*"]),
+            ],
+        );
+        if files.is_empty() {
+            return;
+        }
+        self.import_external_files(&files);
+        if let [f] = files.as_slice()
+            && let Some(name) = f.file_name()
+        {
+            let path = format!("{}/{}", self.current_folder, name.to_string_lossy());
+            if self.db().find_by_path(&path).is_some() {
+                self.select_new_asset(path);
+            }
+        }
+        let msg = format!("Imported {} file(s) into {}", files.len(), self.current_folder);
+        self.set_status(&msg, 0);
+    }
+
     /// Files dropped on the window: copied into the folder open in the Project window (packages open the import
     /// window).
     pub fn import_external_files(&mut self, files_in: &[PathBuf]) {
@@ -2348,6 +2386,10 @@ impl EditorApp {
         if menu::menu_item("Create Animator Controller", None, false, true) {
             let p = self.new_controller_asset("New Controller");
             self.select_new_asset(p);
+        }
+        menu::separator();
+        if menu::menu_item("Import New Asset...", None, false, true) {
+            self.import_new_assets();
         }
         if menu::menu_item("Show in Explorer", None, false, true) {
             platform::reveal_in_explorer(&self.db().absolute_path(&folder));

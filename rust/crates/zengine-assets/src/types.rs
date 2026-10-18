@@ -434,7 +434,7 @@ impl AssetType {
             ".anim" => Animation,
             ".controller" => Controller,
             ".ttf" | ".otf" => Font,
-            ".gltf" | ".glb" => Model,
+            ".gltf" | ".glb" | ".fbx" => Model,
             ".cs" => Script,
             ".hlsl" | ".shader" | ".shadergraph" | ".shadersubgraph" => Shader,
             ".compute" => ComputeShader,

@@ -84,6 +84,16 @@ pub fn pick_open_file(title: &str, ext: &str) -> Option<PathBuf> {
     let owner = dialog_owner()?;
     file_dialog(&owner, title, ext).pick_file()
 }
+/// A native open dialog for several files with named filters (`("Models", &["fbx", "gltf"])`, `"*"` for any
+/// file). Empty when cancelled or when native dialogs are off.
+pub fn pick_open_files(title: &str, filters: &[(&str, &[&str])]) -> Vec<PathBuf> {
+    let Some(owner) = dialog_owner() else { return Vec::new() };
+    let mut d = rfd::FileDialog::new().set_title(title).set_parent(&*owner);
+    for (name, exts) in filters {
+        d = d.add_filter(*name, exts);
+    }
+    d.pick_files().unwrap_or_default()
+}
 /// A native save-file dialog; the first extension of the filter is appended when the name has none.
 pub fn pick_save_file(title: &str, default_name: &str, ext: &str) -> Option<PathBuf> {
     let owner = dialog_owner()?;
