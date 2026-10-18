@@ -257,10 +257,8 @@ impl EditorApp {
             }
         });
         self.add_command("Edit/Delete", "Global", "Delete", |a| {
-            if a.selected_object().is_some()
-                && a.selected_asset.is_empty()
-                && (a.scene_focused || gui::is_window_focused())
-            {
+            // Objects selected in the Scene view or the Hierarchy; assets are deleted by the Project browser.
+            if a.selected_object().is_some() && a.objects_context() {
                 a.delete_selected();
             }
         });
@@ -333,6 +331,9 @@ impl EditorApp {
         self.add_command("Tools/Toggle Pivot Space", "Scene View", "X", |a| a.local_space = !a.local_space);
         self.add_command("Scene View/Frame Selected", "Scene View", "F", |a| a.focus_selection());
         self.add_command("Scene View/Toggle Visibility", "Scene View", "H", |a| a.toggle_selection_visibility());
+        self.add_command("Scene View/Overlay Menu", "Scene View", "Backquote", |a| {
+            a.open_menu(|a| a.draw_overlay_menu(), None)
+        });
     }
 
     /// The key of a command: the profile's override, else the default; `"Menu/<path>"` ids are `[MenuItem]`s.

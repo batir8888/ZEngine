@@ -77,6 +77,9 @@ pub struct EditorCamera {
     pub mode_2d: bool,
     /// Projection chosen for 3D mode (restored when leaving 2D).
     pub ortho_3d: bool,
+    /// View angles of 3D mode (restored when leaving 2D).
+    pub yaw_3d: f32,
+    pub pitch_3d: f32,
 }
 
 impl Default for EditorCamera {
@@ -90,6 +93,8 @@ impl Default for EditorCamera {
             ortho: false,
             mode_2d: false,
             ortho_3d: false,
+            yaw_3d: 0.0,
+            pitch_3d: 22.0,
         }
     }
 }
@@ -507,6 +512,8 @@ pub struct EditorApp {
     /// DrawMode of the Scene view.
     pub draw_mode: i32,
     pub show_grid: bool,
+    /// Opacity of the Scene view grid (0..1, multiplies the grid lines' alpha).
+    pub grid_opacity: f32,
     pub show_gizmos: bool,
     pub snap: SnapSettings,
     pub scene_fx: SceneFx,
@@ -528,6 +535,8 @@ pub struct EditorApp {
     pub maximize_on_play: bool,
     /// Edit mode: the particle systems of the selection are simulated.
     pub particle_preview_id: ObjectId,
+    /// The selection has particle systems being previewed (the editor does not idle meanwhile).
+    pub particle_preview_live: bool,
 
     // ---- windows, layouts, commands
     pub show: ShowFlags,
@@ -704,6 +713,7 @@ impl EditorApp {
             handle_center: false,
             draw_mode: 0,
             show_grid: true,
+            grid_opacity: 1.0,
             show_gizmos: true,
             snap: SnapSettings::default(),
             scene_fx: SceneFx::default(),
@@ -720,6 +730,7 @@ impl EditorApp {
             camera_drag: 0,
             maximize_on_play: false,
             particle_preview_id: 0,
+            particle_preview_live: false,
             show: ShowFlags::default(),
             prefs: EditorPrefs::default(),
             current_layout: "Default".into(),
@@ -1448,6 +1459,7 @@ impl EditorApp {
         self.run_deferred();
         if let Some(w) = &self.window {
             gui::apply_cursor(w.native());
+            gui::apply_mouse_warp(w.native());
         }
     }
 
@@ -1757,7 +1769,7 @@ impl EditorApp {
         let t = gui::get_time();
         // Anything that changes the picture without input keeps the editor at its full rate.
         let busy = !self.tasks.is_empty()
-            || self.particle_preview_id != 0
+            || self.particle_preview_live
             || self.animation_preview_playing()
             || self.test_session_running()
             || self.engine.script_rebuild_running()

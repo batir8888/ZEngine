@@ -25,42 +25,42 @@ const SHELL_USS: &str = r#"
 .tb { flex-direction: row; align-items: center; flex-grow: 1; height: 100%; }
 .tb-side { flex-grow: 1; flex-basis: 0; flex-shrink: 1; min-width: 0; flex-direction: row; align-items: center; height: 100%; overflow: hidden; }
 .tb-side--right { justify-content: flex-end; }
-.tb-center { flex-direction: row; align-items: center; flex-shrink: 0; margin: 0 10px; }
+.tb-center { flex-direction: row; align-items: center; flex-shrink: 0; margin: 0 10px; height: 100%; }
 .tb-burger { display: none; }
 .tb--narrow .tb-burger { display: flex; }
 .tb--narrow .tb-menus, .tb--narrow .tb-title { display: none; }
 .tb--narrow .tb-side { flex-basis: auto; }
 .tb-title { color: #808080; padding: 0 10px 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; min-width: 0; }
 .tb .unity-button {
-    min-height: 0; height: 22px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: 3px;
-    background-color: #383838; color: #C4C4C4; flex-shrink: 0;
+    min-height: 0; height: 100%; margin: 0; padding: 0 10px; border-width: 0; border-radius: 0;
+    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; flex-shrink: 0;
 }
-.tb .unity-button:hover { background-color: #424242; }
-.tb .unity-button:active { background-color: #6A6A6A; }
-.tb .tb-icon { width: 28px; padding: 0; }
-.tb .tb-nav { width: 24px; background-color: rgba(0, 0, 0, 0); }
-.tb .tb-nav:hover { background-color: #383838; }
+.tb .unity-button:hover { background-color: #333333; }
+.tb .unity-button:active { background-color: #444444; }
+.tb .tb-icon { width: 36px; padding: 0; }
+.tb .tb-nav { width: 32px; }
 .tb .tb-nav:disabled { opacity: 0.35; }
-.tb-group { flex-direction: row; flex-shrink: 0; }
-.tb .tb-play { width: 32px; padding: 0; margin: 0 1px 0 0; border-radius: 0; }
-.tb .tb-play--first { border-top-left-radius: 3px; border-bottom-left-radius: 3px; }
-.tb .tb-play--last { border-top-right-radius: 3px; border-bottom-right-radius: 3px; margin-right: 0; }
+.tb-group { flex-direction: row; flex-shrink: 0; height: 100%; }
+.tb-sep { width: 1px; height: 50%; margin: 0 4px; background-color: #333333; flex-shrink: 0; }
+.tb .tb-play { width: 40px; padding: 0; margin: 0 1px 0 0; background-color: #262626; }
+.tb .tb-play:hover { background-color: #333333; }
+.tb .tb-play--last { margin-right: 0; }
 .tb .tb-play--on { background-color: #46607C; }
 .tb .tb-play--on:hover { background-color: #4F6D8E; }
 .tb .tb-pause--on { background-color: #6A6A6A; }
-.tb .tb-drop { flex-direction: row; align-items: center; padding: 0 4px 0 8px; }
+.tb .tb-drop { flex-direction: row; align-items: center; padding: 0 8px 0 10px; }
 .tb-arrow { width: 12px; height: 12px; margin-left: 4px; }
 .tb .tb-cap { width: 46px; height: 100%; margin: 0; padding: 0; border-radius: 0; background-color: rgba(0, 0, 0, 0); color: #BDBDBD; }
 .tb .tb-cap:hover { background-color: #333333; color: #FFFFFF; }
 .tb .tb-cap:active { background-color: #444444; }
 .tb .tb-cap--close:hover { background-color: #C42B1C; }
 .tb .tb-cap--close:active { background-color: #9E2418; }
-.tb .tb-more { width: 18px; padding: 0; margin: 0 6px 0 0; background-color: rgba(0, 0, 0, 0); }
+.tb .tb-more { width: 28px; padding: 0; }
 .tb .mb { flex-direction: row; align-items: center; height: 100%; flex-shrink: 0; }
 .tb .mb .mb-title {
-    height: 24px; padding: 0 7px; margin: 0; border-radius: 3px; background-color: rgba(0, 0, 0, 0); color: #C4C4C4;
+    height: 100%; padding: 0 9px; margin: 0; border-radius: 0; background-color: rgba(0, 0, 0, 0); color: #C4C4C4;
 }
-.tb .mb .mb-title:hover { background-color: #383838; }
+.tb .mb .mb-title:hover { background-color: #333333; }
 .tb .mb .mb-title--open { background-color: #2C5D87; color: #FFFFFF; }
 .tb .mb .mb-title:disabled { opacity: 0.45; }
 .safe { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 8px; background-color: #6B2420; }
@@ -77,8 +77,12 @@ const SHELL_USS: &str = r#"
 .start-row__name { padding: 0; }
 .start-row__path { padding: 0; color: #8C8C8C; font-size: 90%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .start-status { color: #FF9966; padding: 6px 0; }
-.search { padding: 4px; flex-grow: 1; }
-.search .unity-text-field { margin: 0 0 4px 0; }
+.search {
+    padding: 1px 2px; flex-grow: 1; background-color: #282828; border-width: 1px; border-color: #191919; border-radius: 4px;
+}
+.search .unity-text-field { margin: 0; min-height: 20px; }
+.search .ed-list { margin-top: 3px; }
+.search .ed-list { background-color: #2E2E2E; border-radius: 3px; }
 .search-row { flex-direction: row; align-items: center; flex-grow: 1; }
 .search-kind { width: 76px; flex-shrink: 0; padding: 0 4px; }
 .search-kind--0 { color: #8CBFFF; }
@@ -274,12 +278,13 @@ impl EditorApp {
         forward.set_tooltip("Next selection");
         f.enable_if(back, |a| !a.selection_back.is_empty());
         f.enable_if(forward, |a| !a.selection_forward.is_empty());
-        f.space(4.0);
+        f.add(VisualElement::new()).add_class("tb-sep");
         let history = icon_button(f, glyph(icons::Id::History), |_| {}, "tb-icon");
         history.set_tooltip("Undo History");
         menu_button(f, history, |a| a.draw_undo_history_menu());
         let search = icon_button(f, glyph(icons::Id::Search), |a| a.open_search(), "tb-icon");
         search.set_tooltip("Search (Ctrl+K)");
+        f.add(VisualElement::new()).add_class("tb-sep");
         let layout = f.btn_plain("", "tb-drop");
         layout.set_tooltip("Layout");
         f.push(layout.el());
@@ -287,6 +292,7 @@ impl EditorApp {
         drop_arrow(f);
         f.end();
         menu_button(f, layout, |a| a.draw_layout_menu(false));
+        f.add(VisualElement::new()).add_class("tb-sep");
         let more = icon_button(
             f,
             |p, r, c| {
@@ -493,9 +499,22 @@ impl EditorApp {
         } else {
             (n as f32 * 20.0 + 8.0).min(vp.work_size.y * 0.55)
         };
-        let w = 640.0f32.min(vp.work_size.x - 40.0);
-        gui::set_next_window_pos(Vec2::new(vp.work_pos.x + (vp.work_size.x - w) * 0.5, vp.work_pos.y + 70.0));
-        gui::set_next_window_size(Vec2::new(w, 46.0 + list_h));
+        let list_h = if list_h > 0.0 { list_h + 3.0 } else { 0.0 };
+        // In the tab bar of the Scene / Game views (right of their tabs), else centred under the title bar.
+        let bar = crate::dock::with_dock(|d| d.tab_bar_rect("Scene").or_else(|| d.tab_bar_rect("Game")))
+            .filter(|(_, size)| size.x >= 360.0);
+        let (at, w) = match bar {
+            Some((p, size)) => {
+                let w = 560.0f32.min(size.x - 180.0);
+                (Vec2::new(p.x + size.x - w - 2.0, p.y), w)
+            }
+            None => {
+                let w = 640.0f32.min(vp.work_size.x - 40.0);
+                (Vec2::new(vp.work_pos.x + (vp.work_size.x - w) * 0.5, vp.work_pos.y + 2.0), w)
+            }
+        };
+        gui::set_next_window_pos(at);
+        gui::set_next_window_size(Vec2::new(w, 24.0 + list_h));
         gui::set_next_window_focus();
         gui::begin("##search", gui::flags::TOPMOST);
         let appearing = !self.search.shown;

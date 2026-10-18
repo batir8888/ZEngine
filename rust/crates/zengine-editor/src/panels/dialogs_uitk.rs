@@ -103,6 +103,8 @@ pub struct State {
     /// Slide position of the drawer (0 closed .. 1 open).
     pub drawer_t: f32,
     pub drawer_open_frame: i32,
+    /// The status bar's Content Drawer button: a click on it toggles the drawer, it is not a click "outside".
+    pub drawer_button: Option<zengine_ui::uitk::Element>,
     /// The toast panel and the toasts it shows (rebuilt when they change).
     pub toast_host: Option<UiHost>,
     pub toast_sig: String,
@@ -565,8 +567,17 @@ impl EditorApp {
         {
             return;
         }
+        if self.dialog != Dialog::None {
+            return; // a dialog opened from the drawer (Delete, ...) keeps it open
+        }
         let m = gui::mouse_pos();
-        let inside = m.x >= pos.x && m.y >= pos.y && m.y < pos.y + h;
+        let on_button = self.dialogs_uitk.drawer_button.filter(|b| b.is_alive()).is_some_and(|b| {
+            let r = b.world_bound();
+            let (b0, b1) =
+                (self.to_screen(b, Vec2::new(r.x, r.y)), self.to_screen(b, Vec2::new(r.right(), r.bottom())));
+            m.x >= b0.x && m.y >= b0.y && m.x < b1.x && m.y < b1.y
+        });
+        let inside = (m.x >= pos.x && m.y >= pos.y && m.y < pos.y + h) || on_button;
         if gui::is_key_pressed(gui::key::ESCAPE, false)
             || ((gui::is_mouse_clicked(0) || gui::is_mouse_clicked(1)) && !inside && gui::drag_payload().is_none())
         {

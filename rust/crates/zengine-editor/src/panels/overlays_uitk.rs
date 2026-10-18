@@ -1,8 +1,9 @@
-//! Scene view overlays on UI Toolkit (C++ `OverlaysUITK.cpp`): the contents of the built-in overlays (Tools, View
-//! Options, Snapping, Camera, Statistics) and the overlay frames — elements of the Scene view canvas' panel with a
-//! header (collapse arrow, title; dragging moves the overlay, dropped near a corner it docks there; right-click
-//! opens the dock menu) over the content (a built-in overlay's form, or a script `[Overlay]`'s OnGUI as UI Toolkit
-//! elements). The overlay list and its persistence are in `overlays`.
+//! Scene view overlays on UI Toolkit (C++ `OverlaysUITK.cpp`): the contents of the built-in overlays (View Options,
+//! Snapping, Camera, Statistics) and the overlay frames — elements of the Scene view canvas' panel with a header
+//! (collapse arrow, title; dragging moves the overlay, dropped near a corner it docks there; right-click opens the
+//! dock menu) over the content (a built-in overlay's form, or a script `[Overlay]`'s OnGUI as UI Toolkit elements).
+//! The overlay list and its persistence are in `overlays`. The transform tools' glyphs are shared with the Scene view
+//! toolbar, which holds the tool buttons.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -16,7 +17,7 @@ use crate::app::{EditorApp, Tool, defer};
 use crate::form::{self, Form};
 use crate::icons::{line, tri};
 use crate::panels::canvas_uitk::Canvas;
-use crate::panels::views_uitk::{DRAW_MODES, save_snap, set_mode_2d};
+use crate::panels::views_uitk::{DRAW_MODES, save_snap, set_grid_opacity, set_mode_2d};
 
 /// The elements of one overlay.
 struct SceneOverlayUi {
@@ -48,12 +49,6 @@ pub struct State {
 const OVERLAY_USS: &str = r#"
 .ov { flex-grow: 1; background-color: rgba(0, 0, 0, 0); padding: 1px 0; }
 .ov .unity-button { min-height: 18px; margin: 1px 0; }
-.ov .ov-tool {
-    width: 28px; height: 28px; min-height: 0; margin: 1px 0 0 0; padding: 0; border-width: 0; border-radius: 3px;
-    background-color: rgba(0, 0, 0, 0); color: #C4C4C4; font-size: 85%;
-}
-.ov .ov-tool:hover { background-color: #464646; }
-.ov .ov-tool--on, .ov .ov-tool--on:hover { background-color: #46607C; color: #FFFFFF; }
 .ov .unity-base-field { margin: 1px 0; }
 .ov .unity-base-field__label { width: 70px; min-width: 40px; }
 .ov .unity-toggle .unity-toggle__input { flex-grow: 0; }
@@ -69,9 +64,6 @@ const OVERLAY_FRAME_USS: &str = r#"
 .scene-ov__head { flex-direction: row; align-items: center; min-height: 20px; cursor: move-arrow; }
 .scene-ov__arrow { width: 14px; height: 14px; flex-shrink: 0; margin-right: 4px; }
 .scene-ov__title { white-space: nowrap; -unity-font-style: bold; padding: 0; }
-.scene-ov--toolbar { padding: 0 2px 2px 2px; min-width: 0; }
-.scene-ov--toolbar > .scene-ov__head { min-height: 0; height: 8px; }
-.scene-ov--toolbar .scene-ov__arrow, .scene-ov--toolbar .scene-ov__title { display: none; }
 .scene-ov__content { flex-shrink: 0; }
 "#;
 
@@ -94,8 +86,8 @@ fn arrow_line(p: &mut Painter, a: Vec2, b: Vec2, c: Color) {
     tri(p, b, Vec2::new(base.x + n.x * 2.8, base.y + n.y * 2.8), Vec2::new(base.x - n.x * 2.8, base.y - n.y * 2.8), c);
 }
 
-/// Unity-style icons of the transform tools (28 x 28 buttons).
-fn tool_glyph(p: &mut Painter, r: Rect, c: Color, t: Tool) {
+/// Unity-style icons of the transform tools (the Scene view toolbar's tool buttons).
+pub(crate) fn tool_glyph(p: &mut Painter, r: Rect, c: Color, t: Tool) {
     let (cx, cy) = (r.w * 0.5, r.h * 0.5);
     let v = Vec2::new;
     match t {
@@ -150,7 +142,7 @@ fn tool_glyph(p: &mut Painter, r: Rect, c: Color, t: Tool) {
 }
 
 /// Initials of a custom tool's name (its button text; the name is the tooltip).
-fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     let mut s = String::new();
     for (i, ch) in name.chars().enumerate() {
         if s.chars().count() >= 2 {
@@ -168,16 +160,7 @@ impl EditorApp {
     pub fn overlay_content_size(&self, id: &str) -> Vec2 {
         const ROW: f32 = 20.0; // an 18 px field or button and its margins
         match id {
-            "tools" => {
-                let custom = self
-                    .editor_scripting
-                    .custom_tools
-                    .iter()
-                    .filter(|t| self.custom_tool_available(&t.type_name))
-                    .count();
-                Vec2::new(28.0, (6 + custom) as f32 * 29.0 + 1.0)
-            }
-            "view" => Vec2::new(180.0, 4.0 * ROW + 2.0),
+            "view" => Vec2::new(200.0, 5.0 * ROW + 2.0),
             "snapping" => Vec2::new(220.0, 6.0 * ROW + 40.0),
             "camera" => Vec2::new(230.0, 4.0 * ROW + 2.0),
             "stats" => Vec2::new(220.0, 5.0 * 16.0 + 4.0),
@@ -190,58 +173,6 @@ impl EditorApp {
         SHEET.with(|s| f.root().add_style_sheet(s.clone()));
         f.begin_box("ov");
         match id {
-            "tools" => {
-                let tool = |f: &mut Form<EditorApp>, tip: &str, t: Tool| {
-                    let b = f.btn("", move |a| a.tool = t, "ov-tool");
-                    b.set_tooltip(tip);
-                    let e = b.el();
-                    b.set_generate_visual_content(move |p, r| tool_glyph(p, r, e.style().color, t));
-                    f.on_sync(move |a| {
-                        let on = a.tool == t;
-                        if b.has_class("ov-tool--on") != on {
-                            b.enable_class("ov-tool--on", on);
-                        }
-                    });
-                };
-                tool(f, "View Tool (Q)", Tool::Hand);
-                tool(f, "Move Tool (W)", Tool::Move);
-                tool(f, "Rotate Tool (E)", Tool::Rotate);
-                tool(f, "Scale Tool (R)", Tool::Scale);
-                tool(f, "Rect Tool (T)", Tool::Rect);
-                tool(f, "Transform Tool (Y)", Tool::Transform);
-                f.rebuilding(
-                    |a| {
-                        let tools = &a.editor_scripting.custom_tools;
-                        tools
-                            .iter()
-                            .filter(|t| a.custom_tool_available(&t.type_name))
-                            .map(|t| t.type_name.clone() + "\n")
-                            .collect()
-                    },
-                    |b, a| {
-                        let tools: Vec<_> = a
-                            .editor_scripting
-                            .custom_tools
-                            .iter()
-                            .filter(|t| a.custom_tool_available(&t.type_name))
-                            .cloned()
-                            .collect();
-                        for ct in tools {
-                            let ty = ct.type_name.clone();
-                            let ty2 = ty.clone();
-                            let btn = b.btn(&initials(&ct.name), move |a| a.set_custom_tool(&ty), "ov-tool");
-                            btn.set_tooltip(&ct.name);
-                            b.on_sync(move |a| {
-                                let on = a.tool == Tool::Custom && a.custom_tool == ty2;
-                                if btn.has_class("ov-tool--on") != on {
-                                    btn.enable_class("ov-tool--on", on);
-                                }
-                            });
-                        }
-                    },
-                    "",
-                );
-            }
             "view" => {
                 f.choice(
                     "",
@@ -250,6 +181,7 @@ impl EditorApp {
                     |a, m| a.draw_mode = m,
                 );
                 f.bool_at("", |a| &mut a.show_grid).set_text("Grid");
+                f.range("Grid opacity", 0.0, 1.0, |a| a.grid_opacity, set_grid_opacity, false);
                 f.bool_at("", |a| &mut a.show_gizmos).set_text("Gizmos");
                 f.bool("", |a| a.cam.mode_2d, set_mode_2d).set_text("2D");
             }
@@ -304,19 +236,6 @@ impl EditorApp {
         let bx_el = bx.el();
         let head = bx.add(VisualElement::new()).el();
         head.add_class("scene-ov__head");
-        if o.id == "tools" {
-            // Toolbar-style overlay (Unity's Tools strip): a grip instead of the title.
-            bx.add_class("scene-ov--toolbar");
-            head.set_generate_visual_content(|p, r| {
-                for i in -1..=1 {
-                    p.fill_rect(
-                        Rect::new(r.w * 0.5 + i as f32 * 4.0 - 1.0, r.h * 0.5 - 1.0, 2.0, 2.0),
-                        Color::rgba(0.55, 0.55, 0.55, 1.0),
-                        None,
-                    );
-                }
-            });
-        }
         let collapsed = Rc::new(Cell::new(o.collapsed));
         let arrow = head.add(VisualElement::new()).el();
         arrow.add_class("scene-ov__arrow");
