@@ -2,9 +2,3 @@
 # be installed. The `.res` icon from build-support/win_icon.rs is a regular input for it, as for link.exe.
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
-
-# x86-64 builds target x86-64-v3 (AVX2, FMA, BMI1/2: Intel Haswell 2013+, AMD Excavator 2015+): 8-wide SIMD in the
-# physics solver (rapier's simd8) and wider vectorization elsewhere. On an older CPU the editor, player and command
-# line tools say so and exit (zengine_core::cpu). A RUSTFLAGS environment variable replaces these flags.
-[target.'cfg(target_arch = "x86_64")']
-rustflags = ["-C", "target-cpu=x86-64-v3"]
