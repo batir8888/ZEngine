@@ -259,6 +259,8 @@ pub struct EditorPrefs {
     pub layout: String,
     /// The graphics APIs to try, first the preferred one, then the fallbacks (read at startup).
     pub graphics_apis: Vec<GraphicsApi>,
+    /// Run the control server for local agents (the `zengine` CLI) whenever a project is open (NFR-SEC-04: off).
+    pub allow_local_agents: bool,
 }
 
 impl Default for EditorPrefs {
@@ -275,6 +277,7 @@ impl Default for EditorPrefs {
             shortcut_profile: "Default".into(),
             layout: "Default".into(),
             graphics_apis: GraphicsApi::supported(),
+            allow_local_agents: false,
         }
     }
 }
@@ -372,6 +375,10 @@ pub struct Args {
     pub select: String,
     pub focus: String,
     pub tool: Option<Tool>,
+    /// `--remote`: run the control server for agents (`zengine` CLI) while the project is open.
+    pub remote: bool,
+    /// `--remote-port N`: its port (default: a free one); implies `--remote`.
+    pub remote_port: u16,
 }
 
 impl Args {
@@ -411,6 +418,11 @@ impl Args {
                 "--scene" => a.scene = next(),
                 "--execute-method" | "-executeMethod" => a.execute_method = next(),
                 "--select" => a.select = next(),
+                "--remote" => a.remote = true,
+                "--remote-port" => {
+                    a.remote = true;
+                    a.remote_port = next().parse().unwrap_or(0);
+                }
                 "--focus" => a.focus = next(),
                 "--tool" => {
                     a.tool = Some(match next().as_str() {
@@ -630,6 +642,8 @@ pub struct EditorApp {
     /// Profiler window paused (frames are not recorded).
     pub profiler_paused: bool,
     pub auto: AutomationState,
+    /// The control server for agents (`--remote`, "Allow local agents").
+    pub remote: crate::remote::State,
     bench: Option<BenchRecorder>,
     bench_gc_before: Json,
     project_open_ms: f64,
@@ -797,6 +811,7 @@ impl EditorApp {
             applied_cursor: (1, 0),
             profiler_paused: false,
             auto: AutomationState { frames: args.frames, ..Default::default() },
+            remote: Default::default(),
             bench: None,
             bench_gc_before: Json::Null,
             project_open_ms: 0.0,
@@ -958,7 +973,12 @@ impl EditorApp {
             return if ok { 0 } else { 1 };
         }
 
-        self.ephemeral = !a.test_script.as_os_str().is_empty() || a.frames > 0 || !a.bench.as_os_str().is_empty();
+        // A headless editor driven by agents (`zengine editor start --headless`) leaves the user's layout,
+        // preferences and recent projects alone too.
+        self.ephemeral = !a.test_script.as_os_str().is_empty()
+            || a.frames > 0
+            || !a.bench.as_os_str().is_empty()
+            || (a.headless && a.remote);
         self.load_preferences(); // before the graphics: they pick the graphics API
         if let Err(e) = self.init_graphics() {
             log_error!("{e}");
@@ -1017,6 +1037,8 @@ impl EditorApp {
 
     /// Clean exit: nothing to recover, windows and the dock layout saved, the engine shut down.
     pub fn shutdown(&mut self) {
+        // Agents see the editor go away (discovery file deleted) before the project lock is released.
+        self.stop_remote();
         if self.has_project {
             self.clear_scene_backup();
             self.save_script_windows();
@@ -1102,6 +1124,18 @@ impl EditorApp {
             }
             return false;
         }
+        // The control server answers from now on, also while the scripts compile or when they do not.
+        self.project_root = root.to_path_buf();
+        self.start_remote();
+        let opened = self.open_locked_project(root);
+        if !opened {
+            self.stop_remote();
+        }
+        opened
+    }
+
+    /// [`EditorApp::open_project`] once the project is locked.
+    fn open_locked_project(&mut self, root: &Path) -> bool {
         // Projects saved by another editor version: upgrade older ones, warn about newer ones (FR-PRJ-04).
         let version = zengine_project::read_project_version(root);
         match zengine_project::check_project_version(&version) {
@@ -1333,6 +1367,7 @@ impl EditorApp {
                 }
             }
             if self.window.as_ref().is_some_and(|w| w.is_minimized()) {
+                self.drain_remote();
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 continue;
             }
@@ -1357,6 +1392,8 @@ impl EditorApp {
             self.last_frame = now;
 
             let size = self.window_size();
+            // Calls of agents, before the frame's UI shows their result.
+            self.drain_remote();
             self.frame(dt, size);
             if self.has_project {
                 let _s = zengine_platform::profiler::Scope::new("Render.Views");
@@ -1380,6 +1417,7 @@ impl EditorApp {
                 };
                 self.save_screenshot(&shot);
             }
+            self.remote_after_render();
             {
                 let _s = zengine_platform::profiler::Scope::new("Present");
                 // Unlimited (no VSync, no cap); scripted test runs keep VSync, and so do benchmarks with --paced.
@@ -1768,7 +1806,9 @@ impl EditorApp {
         // nothing animating or running) it drops to IDLE_FPS and wakes up on the next input.
         let focused = self.args.headless || self.window.as_ref().is_none_or(|w| w.native().has_focus());
         let editing = self.has_project && self.editing() && !self.auto.active;
-        if !focused && editing {
+        if self.remote_busy() {
+            self.frame_limiter.reset();
+        } else if !focused && editing {
             self.frame_limiter.wait(BACKGROUND_FPS);
         } else if editing && self.is_idle() {
             self.idle_wait();
@@ -1785,6 +1825,7 @@ impl EditorApp {
             || self.animation_preview_playing()
             || self.test_session_running()
             || self.engine.script_rebuild_running()
+            || self.remote_busy()
             || self.window.as_ref().is_some_and(|w| w.is_closed());
         let count = self.window.as_ref().map_or(0, |w| w.input_count());
         if count != self.idle_input_count || busy {
@@ -1802,7 +1843,7 @@ impl EditorApp {
         }
     }
 
-    fn save_screenshot(&mut self, path: &Path) {
+    pub(crate) fn save_screenshot(&mut self, path: &Path) {
         let Some(r) = self.renderer.as_mut() else { return };
         let (w, h) = (r.backbuffer().width, r.backbuffer().height);
         let tmp = r.create_render_target(1, 1);
@@ -1936,6 +1977,7 @@ impl EditorApp {
         p.console_error_pause = boolean("consoleErrorPause", p.console_error_pause);
         p.shortcut_profile = string("shortcutProfile", &p.shortcut_profile);
         p.layout = string("layout", &p.layout);
+        p.allow_local_agents = boolean("allowLocalAgents", p.allow_local_agents);
         if let Some(list) = j.get("graphicsApis").and_then(|v| v.as_array()) {
             let supported = GraphicsApi::supported();
             let mut apis = Vec::new();
@@ -1966,6 +2008,7 @@ impl EditorApp {
             "shortcutProfile": self.shortcuts.profile,
             "layout": self.current_layout,
             "graphicsApis": p.graphics_apis.iter().map(|g| g.key()).collect::<Vec<_>>(),
+            "allowLocalAgents": p.allow_local_agents,
         })
     }
 

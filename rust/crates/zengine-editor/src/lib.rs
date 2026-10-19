@@ -15,6 +15,7 @@
 //! | [`app`] | EditorApp.h/.cpp, main.cpp | `EditorApp` state, command line, batch modes, project open, main loop, preferences, toolkit window helpers |
 //! | [`edit`] | EditorApp.cpp | selection (+ history), undo commits, create / duplicate / delete / group, scenes, play mode, crash backups |
 //! | [`automation`] | EditorApp.cpp | `--test-script` UI test driver and automation commands |
+//! | [`remote`] | (new) | control server for agents: `--remote`, JSON-RPC calls run once per frame (FR-CLI-04) |
 //! | [`gui`] | Gui.h/.cpp | window layer: windows in z-order, input routing, focus, items, drag & drop, one UI draw |
 //! | [`host`] | UIToolkitHost.h/.cpp | `UiHost` (a toolkit panel in a window), `ImmediateGui`, tooltips, debugger pick |
 //! | [`form`] | UITKForm.h/.cpp | `Form<C>` (bound fields, rows, sections, lists, rebuilt blocks), `ObjectField`, search popup, `FormWindow` |
@@ -110,6 +111,7 @@ pub mod menu;
 pub mod menus;
 pub mod panels;
 pub mod platform;
+pub mod remote;
 pub mod search;
 pub mod shell;
 pub mod shortcuts;

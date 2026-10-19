@@ -188,35 +188,7 @@ fn classify(line: &str) -> (&'static str, &str, bool) {
     ("info", line, true)
 }
 
-/// Diagnostics in `text`, one per line: `path(line,col): error|warning ID: message`.
-pub fn parse_diagnostics(text: &str) -> Vec<Diag> {
-    text.lines().filter_map(parse_diagnostic).collect()
-}
-
-fn parse_diagnostic(line: &str) -> Option<Diag> {
-    let line = line.trim();
-    let close = line.find("): ")?;
-    let open = line[..close].rfind('(')?;
-    let (l, c) = line[open + 1..close].split_once(',')?;
-    let (l, c) = (l.trim().parse().ok()?, c.trim().parse().ok()?);
-    let rest = &line[close + 3..];
-    let (severity, rest) = rest.split_once(' ')?;
-    if severity != "error" && severity != "warning" {
-        return None;
-    }
-    let (id, message) = rest.split_once(": ")?;
-    if id.contains(' ') {
-        return None;
-    }
-    Some(Diag {
-        severity: severity.into(),
-        file: line[..open].trim().into(),
-        line: l,
-        col: c,
-        id: id.into(),
-        message: message.trim().into(),
-    })
-}
+pub use crate::exit::parse_diagnostics;
 
 #[cfg(test)]
 mod tests {
@@ -224,7 +196,7 @@ mod tests {
 
     #[test]
     fn diagnostics() {
-        let d = parse_diagnostics(
+        let d = crate::exit::parse_diagnostics(
             "Scripts do not compile:\nAssets/Scripts/A.cs(12,5): error CS1002: ; expected\n\
              Assets/Scripts/B.cs(3,1): warning CS0168: The variable 'x' is declared but never used\nnot (1,2): one",
         );
