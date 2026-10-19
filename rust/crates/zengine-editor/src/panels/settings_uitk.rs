@@ -392,6 +392,14 @@ impl EditorApp {
             "Continue playing: running scripts switch to the new code and keep their serialized fields\n\
              (OnDisable / OnEnable are called; coroutines and non-serialized state are lost).",
         );
+        f.bool_at_with("Allow local agents", |a| &mut a.prefs.allow_local_agents, |a| {
+            a.save_preferences();
+            a.sync_remote_server();
+        });
+        f.tip(
+            "Run the control server the zengine CLI and AI agents on this computer use to drive the editor\n\
+             (127.0.0.1 only; the token is in Temp/ZEngineRemote.json). Off: only editors started with --remote.",
+        );
         f.end();
 
         // Display: the interface scale applies immediately and is stored per user.

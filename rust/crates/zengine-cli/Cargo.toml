@@ -20,6 +20,7 @@ zengine-core.workspace = true
 zengine-engine.workspace = true
 zengine-math.workspace = true
 zengine-project.workspace = true
+zengine-remote.workspace = true
 zengine-render.workspace = true
 zengine-scene.workspace = true
 zengine-script.workspace = true
