@@ -557,6 +557,24 @@ fn asset_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
             db.refresh();
         }
         "editor.assets.save" => {}
+        "editor.assets.createText" => {
+            // AssetDatabase.CreateAsset: a file at a project path (replaced when it exists); its GUID.
+            let p = a1.replace('\\', "/");
+            if !p.starts_with("Assets/") || p.split('/').any(|s| s == ".." || s.is_empty()) {
+                return true;
+            }
+            let abs = db.absolute_path(&p);
+            if let Some(dir) = abs.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if zengine_core::files::write_text_file(&abs, a2).is_err() {
+                return true;
+            }
+            db.refresh();
+            if let Some(rec) = db.find_by_path(&p) {
+                *out = rec.guid.to_string();
+            }
+        }
         "editor.assets.guidOf" => {
             if let Some(rec) = db.find_by_path(a1) {
                 *out = rec.guid.to_string();

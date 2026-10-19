@@ -320,4 +320,4 @@ static class Importer
   для прочих файлов — `null`; `AssetPostprocessor` поддерживает `OnPreprocessAsset/Texture/Model/Audio` и статический
   `OnPostprocessAllAssets`.
 * **`AssetImportContext.AddObjectToAsset`** принимает `Mesh`, `Texture2D`, `Material`, `TextAsset`.
-* **`AssetDatabase`:** нет `LoadAssetAtPath`, создания и удаления ассетов.
+* **`AssetDatabase`:** `CreateAsset` и `LoadAssetAtPath` — только для `ScriptableObject`; удаления ассетов нет.

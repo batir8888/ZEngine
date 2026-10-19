@@ -82,6 +82,8 @@ pub struct AssetDatabase {
     stamp_epoch: u64,
     file_stamps: HashMap<String, (u64, u64)>,
     ref_cache: HashMap<String, (u64, Vec<String>)>,
+    /// ScriptableObject asset path -> (file stamp, class name).
+    class_cache: HashMap<String, (u64, String)>,
     /// Terrain component id -> (revision, mesh) for picking and bounds.
     terrain_meshes: HashMap<ObjectId, (u32, Arc<Mesh>)>,
 }
@@ -182,6 +184,7 @@ impl AssetDatabase {
             stamp_epoch: 0,
             file_stamps: HashMap::new(),
             ref_cache: HashMap::new(),
+            class_cache: HashMap::new(),
             terrain_meshes: HashMap::new(),
         }
     }
@@ -850,6 +853,28 @@ impl AssetDatabase {
         let _ = files::write_text_file(self.absolute_path(&rel), text);
         self.refresh();
         rel
+    }
+
+    /// Class of a ScriptableObject asset (its `scriptType`; "" for other assets or unreadable files). Cached until
+    /// the file changes.
+    pub fn scriptable_class(&mut self, path: &str) -> String {
+        if self.find_by_path(path).is_none_or(|r| r.asset_type != AssetType::ScriptableObject) {
+            return String::new();
+        }
+        let file = self.absolute_path(path);
+        let stamp = file_stamp(&file);
+        if let Some((s, c)) = self.class_cache.get(path)
+            && *s == stamp
+        {
+            return c.clone();
+        }
+        let class = files::read_text_file(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+            .and_then(|j| j.get("scriptType").and_then(Json::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        self.class_cache.insert(path.to_owned(), (stamp, class.clone()));
+        class
     }
 
     // ------------------------------------------------------------------ references (FR-AST-10)

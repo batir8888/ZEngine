@@ -79,6 +79,7 @@ namespace ZEngine
         internal static HashSet<string> EditorOnlyAssemblies()
             => s_loadDir == null ? new HashSet<string>() : AssemblyLayout.EditorOnly(s_loadDir);
         static readonly Dictionary<string, ScriptType> s_types = new();
+        static readonly Dictionary<string, ScriptType> s_assetTypes = new();   // ScriptableObject classes
         static readonly Dictionary<uint, ScriptInstance> s_byComp = new();
         static readonly Dictionary<uint, List<ScriptInstance>> s_byGo = new();   // scripts of each object, creation order
 
@@ -185,7 +186,10 @@ namespace ZEngine
                     catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
                     foreach (Type t in types)
                     {
-                        if (!typeof(MonoBehaviour).IsAssignableFrom(t) || t.IsAbstract || t.IsGenericTypeDefinition) continue;
+                        if (t.IsGenericTypeDefinition) continue;
+                        // Abstract ScriptableObject classes are kept: asset fields may be typed by a base class.
+                        if (typeof(ScriptableObject).IsAssignableFrom(t)) { s_assetTypes[t.FullName ?? t.Name] = new ScriptType { Type = t }; continue; }
+                        if (!typeof(MonoBehaviour).IsAssignableFrom(t) || t.IsAbstract) continue;
                         s_types[t.FullName ?? t.Name] = new ScriptType { Type = t };
                     }
                 }
@@ -204,7 +208,9 @@ namespace ZEngine
             s_editShadows.Clear();
             s_schemas.Clear();
             s_fieldLists.Clear();
+            ScriptableAssets.Clear();
             s_types.Clear();
+            s_assetTypes.Clear();
             s_assemblies.Clear();
             s_pendingRefs.Clear();
             s_scheduled.Clear();
@@ -466,7 +472,7 @@ namespace ZEngine
         const int MaxDepth = 7;
 
         static List<FieldDesc> GetFields(ScriptType st)
-            => st.Fields ??= CollectFields(st.Type, typeof(MonoBehaviour), 0);
+            => st.Fields ??= CollectFields(st.Type, StopTypeOf(st.Type) ?? typeof(MonoBehaviour), 0);
 
         static List<FieldDesc> CollectFields(Type type, Type? stopAt, int depth)
         {
@@ -787,6 +793,7 @@ namespace ZEngine
 
         internal static Type? StopTypeOf(Type t)
             => typeof(MonoBehaviour).IsAssignableFrom(t) ? typeof(MonoBehaviour)
+             : typeof(ScriptableObject).IsAssignableFrom(t) ? typeof(ScriptableObject)
              : typeof(ZEngineEditor.EditorWindow).IsAssignableFrom(t) ? typeof(ZEngineEditor.EditorWindow) : null;
         internal static Type StopTypeOf(object o) => StopTypeOf(o.GetType()) ?? typeof(object);
 
@@ -800,6 +807,60 @@ namespace ZEngine
 
         internal static Type? TypeByName(string name) => s_types.TryGetValue(name, out ScriptType? st) ? st.Type : null;
         internal static IEnumerable<string> ScriptTypeNames() => s_types.Keys.ToArray();
+
+        // A ScriptableObject class of the loaded code by full name (or by short name when that is unique).
+        internal static Type? ScriptableTypeByName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            if (s_assetTypes.TryGetValue(name, out ScriptType? st)) return st.Type;
+            Type? found = null;
+            foreach (ScriptType t in s_assetTypes.Values)
+                if (t.Type.Name == name)
+                {
+                    if (found != null) return null;
+                    found = t.Type;
+                }
+            return found;
+        }
+
+        // ScriptableObject classes for the editor: name, abstract, base classes up to ScriptableObject, [CreateAssetMenu].
+        internal static string ScriptableTypesJson()
+        {
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartArray();
+                foreach (var (name, st) in s_assetTypes.OrderBy(k => k.Key, StringComparer.Ordinal))
+                {
+                    w.WriteStartObject();
+                    w.WriteString("name", name);
+                    w.WriteBoolean("abstract", st.Type.IsAbstract);
+                    w.WriteStartArray("bases");
+                    for (Type? b = st.Type.BaseType; b != null && b != typeof(ScriptableObject); b = b.BaseType) w.WriteStringValue(b.FullName ?? b.Name);
+                    w.WriteEndArray();
+                    if (!st.Type.IsAbstract && st.Type.GetCustomAttribute<CreateAssetMenuAttribute>(false) is { } menu)
+                    {
+                        w.WriteStartObject("menu");
+                        w.WriteString("menuName", string.IsNullOrEmpty(menu.menuName) ? st.Type.Name : menu.menuName);
+                        w.WriteString("fileName", string.IsNullOrEmpty(menu.fileName) ? "New " + st.Type.Name : menu.fileName);
+                        w.WriteNumber("order", menu.order);
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
+
+        // A new asset file of a ScriptableObject class with the class's default values.
+        internal static string NewScriptableJson(string typeName)
+        {
+            Type? t = ScriptableTypeByName(typeName);
+            if (t == null || t.IsAbstract) return "";
+            var so = (ScriptableObject)Activator.CreateInstance(t, nonPublic: true)!;
+            return ScriptableAssets.Serialize(so);
+        }
 
         // Live script instances by type, with the scene objects their fields reference (memory profiler).
         internal static List<(string type, int count, List<string> refs)> LiveInstanceCounts()
@@ -1025,7 +1086,8 @@ namespace ZEngine
 
         internal static string DescribeJson(string typeName)
         {
-            if (!s_types.TryGetValue(typeName, out ScriptType? st)) return "[]";
+            if (!s_types.TryGetValue(typeName, out ScriptType? st) && !s_assetTypes.TryGetValue(typeName, out st)
+                && !(ScriptableTypeByName(typeName) is { } so && s_assetTypes.TryGetValue(so.FullName ?? so.Name, out st))) return "[]";
             if (st.DescribeJson != null) return st.DescribeJson;
 
             object? defaults = null;
@@ -1058,6 +1120,7 @@ namespace ZEngine
             if (f.Kind == "enum") WriteEnumNames(w, f.FieldType);
             if (f.Kind == "ref") w.WriteString("refType", f.FieldType.Name);
             if (f.Kind == "asset") w.WriteString("assetType", AssetFields.NativeType(f.FieldType));
+            if (f.Kind == "asset" && typeof(ScriptableObject).IsAssignableFrom(f.FieldType) && f.FieldType != typeof(ScriptableObject)) w.WriteString("assetClass", f.FieldType.FullName ?? f.FieldType.Name);
             if (f.HasRange) { w.WriteNumber("min", f.Min); w.WriteNumber("max", f.Max); }
             if (f.HasMin) w.WriteNumber("minValue", f.MinValue);
             if (f.Header != null) w.WriteString("header", f.Header);

@@ -291,11 +291,13 @@ fn object_value(scene: &Scene, v: &Json, warnings: &mut Vec<String>) -> CliResul
     Ok(json!({"$ref": id}))
 }
 
-/// Free-form JSON (script fields): `Assets/...` strings become GUIDs, `"@Root/Child"` strings object references.
-pub fn convert_raw(ws: &Workspace, scene: &Scene, v: &Json, warnings: &mut Vec<String>) -> Json {
+/// Free-form JSON: `Assets/...` strings become GUIDs (`{"$asset": guid}` in C# script fields, `script`),
+/// `"@Root/Child"` strings object references.
+pub fn convert_raw(ws: &Workspace, scene: &Scene, v: &Json, script: bool, warnings: &mut Vec<String>) -> Json {
     match v {
         Json::String(s) if s.starts_with("Assets/") || s.starts_with("Packages/") => {
             match ws.asset_value(s, None, warnings) {
+                Ok(g) if script => json!({"$asset": g}),
                 Ok(g) => Json::String(g),
                 Err(e) => {
                     warnings.push(format!("{}; kept as text", e.message));
@@ -310,9 +312,9 @@ pub fn convert_raw(ws: &Workspace, scene: &Scene, v: &Json, warnings: &mut Vec<S
                 v.clone()
             }
         },
-        Json::Array(a) => Json::Array(a.iter().map(|x| convert_raw(ws, scene, x, warnings)).collect()),
-        Json::Object(o) if !o.contains_key("$ref") => {
-            Json::Object(o.iter().map(|(k, x)| (k.clone(), convert_raw(ws, scene, x, warnings))).collect())
+        Json::Array(a) => Json::Array(a.iter().map(|x| convert_raw(ws, scene, x, script, warnings)).collect()),
+        Json::Object(o) if !o.contains_key("$ref") && !o.contains_key("$asset") => {
+            Json::Object(o.iter().map(|(k, x)| (k.clone(), convert_raw(ws, scene, x, script, warnings))).collect())
         }
         _ => v.clone(),
     }
@@ -328,7 +330,7 @@ pub fn convert(ws: &Workspace, scene: &Scene, p: &Prop, v: &Json, warnings: &mut
             _ => return Err(bad("an asset reference (string)")),
         },
         PropKind::Object => object_value(scene, v, warnings)?,
-        PropKind::Raw => convert_raw(ws, scene, v, warnings),
+        PropKind::Raw => convert_raw(ws, scene, v, false, warnings),
         PropKind::Vector2 => match numbers(v).as_deref() {
             Some([x, y]) | Some([x, y, _]) => json!([*x as f32, *y as f32, 0.0f32]),
             _ => return Err(bad("[x, y]")),
@@ -478,7 +480,7 @@ pub fn set_props(
         }
         if script && k != "scriptType" && k != "fields" {
             let name = k.strip_prefix("fields.").unwrap_or(k);
-            fields.insert(name.to_owned(), convert_raw(ws, scene, v, warnings));
+            fields.insert(name.to_owned(), convert_raw(ws, scene, v, true, warnings));
             continue;
         }
         let Some(p) = schema.iter().find(|p| p.info.name == k) else {

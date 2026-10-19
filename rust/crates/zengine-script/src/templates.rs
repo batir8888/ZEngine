@@ -58,6 +58,12 @@ fn builtins() -> Vec<ScriptTemplate> {
             "using System.Collections;\nusing ZEngine;\nusing ZEngine.Testing;\n\npublic class #SCRIPTNAME#\n{\n    [ZEngineTest]\n    public IEnumerator RunsOverFrames()\n    {\n        var go = new GameObject(\"Probe\");\n        yield return null;\n        Assert.IsNotNull(go);\n    }\n}\n",
         ),
         t(
+            "ScriptableObject Script",
+            "NewConfig",
+            ".cs",
+            "using ZEngine;\n\n[CreateAssetMenu(menuName = \"#SCRIPTNAME#\", fileName = \"#SCRIPTNAME#\")]\npublic class #SCRIPTNAME# : ScriptableObject\n{\n    public float value = 1f;\n}\n",
+        ),
+        t(
             "Assembly Definition",
             "NewAssembly",
             ".asmdef",

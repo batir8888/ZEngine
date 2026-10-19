@@ -388,6 +388,8 @@ pub enum AssetType {
     VisualTreeAsset,
     /// .uss
     StyleSheet,
+    /// .asset: data of a C# ScriptableObject class (`{"scriptType": "<class>", "fields": {...}}`).
+    ScriptableObject,
 }
 
 impl AssetType {
@@ -408,6 +410,7 @@ impl AssetType {
             TilePalette => "Tile Palette",
             VisualTreeAsset => "UXML Document",
             StyleSheet => "Style Sheet",
+            ScriptableObject => "ScriptableObject",
             Audio => "Audio",
             Text => "Text",
             Animation => "Animation",
@@ -443,6 +446,7 @@ impl AssetType {
             ".palette" => TilePalette,
             ".uxml" => VisualTreeAsset,
             ".uss" => StyleSheet,
+            ".asset" => ScriptableObject,
             ".wav" | ".ogg" | ".mp3" => Audio,
             ".txt" | ".json" | ".md" => Text,
             ".asmdef" | ".asmref" => AssemblyDefinition,
@@ -455,7 +459,10 @@ impl AssetType {
     /// Asset files whose content is text that can mention other assets' GUIDs.
     pub fn is_textual(self) -> bool {
         use AssetType::*;
-        matches!(self, Scene | Prefab | Material | Animation | Controller | AudioMixer | InputActions | Text)
+        matches!(
+            self,
+            Scene | Prefab | Material | Animation | Controller | AudioMixer | InputActions | Text | ScriptableObject
+        )
     }
 }
 

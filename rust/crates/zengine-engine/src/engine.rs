@@ -984,6 +984,7 @@ impl Engine {
         }
         if ready {
             self.scripts.stop_edit_mode(&self.scene); // [ExecuteAlways] edit instances end before the snapshot
+            self.scripts.call(&json!({"cmd": "scriptableReset"})); // ScriptableObject assets load afresh for play
         }
         self.scripts.set_execution_order(&self.settings.borrow().execution_order);
         if ready && self.script_sources_changed() {
@@ -1060,6 +1061,7 @@ impl Engine {
         }
         if ready {
             self.scripts.end_play(&self.scene);
+            self.scripts.call(&json!({"cmd": "scriptableReset"})); // values changed while playing are dropped
             self.scripts.call(&json!({"cmd": "inputReset"}));
             self.scripts.call(&json!({"cmd": "playablesReset"}));
         }

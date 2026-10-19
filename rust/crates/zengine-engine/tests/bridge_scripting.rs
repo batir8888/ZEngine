@@ -222,6 +222,7 @@ fn scripts_through_the_bridge() {
     physics_3d(&engine, &root);
     physics_2d(&engine, &root);
     tilemaps(&engine, &root);
+    scriptable_objects(&engine, &root);
     ui_toolkit(&engine, &root);
     animation(&engine, &root);
     canvas_ui(&engine, &root);
@@ -800,6 +801,161 @@ public class TileProbe : MonoBehaviour
     let s = e.scene().borrow();
     let walls = s.find_by_name("Walls").unwrap();
     assert_eq!(s.get_component::<Tilemap>(walls).map(|t| t.cell_count()), Some(0));
+}
+
+/// ScriptableObject data assets (.asset): class discovery and [CreateAssetMenu], field schemas typed by a base class,
+/// loading through script fields and ScriptableObject.Load (one shared instance per asset, default values for keys the
+/// file lacks, references between assets including a cycle), a missing class, live reload of an edited file, and
+/// fresh instances for every play session.
+fn scriptable_objects(e: &Engine, root: &Path) {
+    write(
+        &root.join("Assets/Scripts/Configs.cs"),
+        r#"using System;
+using System.Collections.Generic;
+using ZEngine;
+
+public abstract class ConfigBase : ScriptableObject
+{
+    public string title = "base";
+}
+
+[Serializable]
+public class Wave
+{
+    public int count;
+    public float delay;
+}
+
+[CreateAssetMenu(menuName = "Game/Balance", fileName = "Balance", order = 5)]
+public class Balance : ConfigBase
+{
+    public int coins = 10;
+    public float speed = 2.5f;
+    public List<Wave> waves = new List<Wave>();
+    public Balance next;
+    public EnemyDef enemy;
+    [NonSerialized] public int enabledCalls;
+    void OnEnable() { enabledCalls++; }
+}
+
+public class EnemyDef : ScriptableObject
+{
+    public int hp = 5;
+}
+
+namespace Game
+{
+    public class Loot : ScriptableObject
+    {
+        public int gold = 1;
+    }
+}
+
+public class ConfigUser : MonoBehaviour
+{
+    public ConfigBase config;
+    public Balance balance;
+    int frame;
+    void Start()
+    {
+        var b = (Balance)config;
+        var direct = ScriptableObject.Load<Balance>("Assets/Configs/Balance.asset");
+        var missing = ScriptableObject.Load<Balance>("Assets/Configs/Broken.asset");
+        var orc = ScriptableObject.Load<EnemyDef>("Assets/Configs/Orc.asset");
+        var loot = ScriptableObject.Load<Game.Loot>("Assets/Configs/Loot.asset");   // "scriptType": "Loot"
+        new GameObject($"SO:{b.name}:{b.title}:{b.coins}:{b.speed:0.0}:{b.waves.Count}:{b.waves[1].count}:" +
+                       $"{ReferenceEquals(b, balance)}:{ReferenceEquals(b, direct)}:{ReferenceEquals(b.next, b)}:" +
+                       $"{b.enemy?.hp}:{missing == null}:{b.enabledCalls}:{loot?.gold}:{b.enemy != orc}:{b == direct}:" +
+                       $"{new HashSet<ScriptableObject> { b.enemy, orc, b, direct }.Count}");
+        b.coins += 1;   // a change made while playing: gone in the next session
+        var made = ScriptableObject.CreateInstance<EnemyDef>();
+        new GameObject($"NEW:{made.hp}:{made.name}");
+    }
+    void Update()
+    {
+        if (++frame == 30) new GameObject($"LIVE:{balance.coins}:{balance.waves[1].count}");
+    }
+}
+"#,
+    );
+    write(&root.join("Assets/Configs/Goblin.asset"), r#"{"scriptType": "EnemyDef", "fields": {"hp": 12}}"#);
+    write(&root.join("Assets/Configs/Balance.asset"), r#"{"scriptType": "Balance", "fields": {}}"#);
+    write(&root.join("Assets/Configs/Broken.asset"), r#"{"scriptType": "NoSuchClass", "fields": {}}"#);
+    write(&root.join("Assets/Configs/Orc.asset"), r#"{"scriptType": "EnemyDef", "fields": {"hp": 40}}"#);
+    write(&root.join("Assets/Configs/Loot.asset"), r#"{"scriptType": "Loot", "fields": {"gold": 9}}"#);
+    e.db().borrow_mut().refresh();
+    let (balance, goblin) = {
+        let db = e.db().borrow();
+        (db.ref_from_path("Assets/Configs/Balance.asset"), db.ref_from_path("Assets/Configs/Goblin.asset"))
+    };
+    assert!(!balance.is_empty() && !goblin.is_empty());
+    let balance_file = root.join("Assets/Configs/Balance.asset");
+    let balance_json = |coins: i64, waves: Json| {
+        json!({"scriptType": "Balance", "fields": {
+            "coins": coins, "waves": waves, "next": {"$asset": balance}, "enemy": {"$asset": goblin}}})
+        .to_string()
+    };
+    write(&balance_file, &balance_json(42, json!([{"count": 3, "delay": 1.0}, {"count": 7, "delay": 0.5}])));
+    {
+        let mut db = e.db().borrow_mut();
+        let rec = db.find_by_path("Assets/Configs/Balance.asset").cloned().unwrap();
+        assert_eq!(rec.asset_type, zengine_assets::AssetType::ScriptableObject);
+        assert_eq!(db.scriptable_class("Assets/Configs/Balance.asset"), "Balance");
+        assert!(db.referenced_guids("Assets/Configs/Balance.asset").contains(&goblin));
+    }
+    rebuild(e);
+
+    // Classes: not components; menus and base classes for the editor.
+    assert!(!e.scripts().has_type("Balance") && e.scripts().has_type("ConfigUser"));
+    let classes = e.scripts().scriptable_classes();
+    let b = classes.iter().find(|c| c.name == "Balance").expect("Balance class");
+    assert_eq!(b.menu, Some(("Game/Balance".into(), "Balance".into(), 5)));
+    assert_eq!(b.bases, vec!["ConfigBase".to_string()]);
+    assert!(b.is_a("ConfigBase") && !b.is_a("EnemyDef"));
+    assert!(classes.iter().any(|c| c.name == "ConfigBase" && c.is_abstract && c.menu.is_none()));
+    assert!(classes.iter().any(|c| c.name == "EnemyDef" && c.menu.is_none()));
+    // A class in a namespace is found by its unique short name, as the scripts load it.
+    assert_eq!(e.scripts().scriptable_class("Loot").map(|c| c.name), Some("Game.Loot".to_string()));
+    assert_eq!(e.scripts().describe("Loot").len(), 1);
+    let fields = e.scripts().describe("ConfigUser");
+    assert_eq!(fields.len(), 2);
+    assert_eq!((fields[0].ty.as_str(), fields[0].asset_type.as_str()), ("asset", "ScriptableObject"));
+    assert_eq!(fields[0].asset_class, "ConfigBase");
+    assert_eq!(fields[1].asset_class, "Balance");
+    let schema = e.scripts().describe("Balance");
+    let names: Vec<&str> = schema.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["title", "coins", "speed", "waves", "next", "enemy"]);
+    let new_file: Json = serde_json::from_str(&e.scripts().new_scriptable_json("Balance").unwrap()).unwrap();
+    assert_eq!(new_file["scriptType"], "Balance");
+    assert_eq!(new_file["fields"]["coins"], 10);
+    assert_eq!(new_file["fields"]["title"], "base");
+    assert!(e.scripts().new_scriptable_json("ConfigBase").is_none());
+
+    e.new_scene("Configs");
+    {
+        let mut s = e.scene().borrow_mut();
+        let go = s.create("Game", None);
+        let sc = add_script(&mut s, go, "ConfigUser");
+        s.get_as_mut::<ScriptComponent>(sc).unwrap().fields =
+            json!({"config": {"$asset": balance}, "balance": {"$asset": balance}});
+    }
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    // title and speed are not in the file: the class defaults. The file's coins (42); waves, next (itself), enemy.
+    assert_eq!(named(e, "SO:"), "SO:Balance:base:42:2.5:2:7:True:True:True:12:True:1:9:True:True:3");
+    assert_eq!(named(e, "NEW:"), "NEW:5:EnemyDef");
+    // The file is edited while playing (the Inspector does this): the loaded instance takes the new values.
+    write(&balance_file, &balance_json(100, json!([{"count": 1, "delay": 0.0}, {"count": 9, "delay": 0.0}])));
+    e.scripts().scriptable_changed(&balance);
+    tick(e, 40, DT);
+    assert_eq!(named(e, "LIVE:"), "LIVE:100:9");
+    e.exit_play();
+
+    // A new session loads the asset again: the script's own change (coins + 1) is not kept, the file's value is.
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    assert_eq!(named(e, "SO:"), "SO:Balance:base:100:2.5:2:9:True:True:True:12:True:1:9:True:True:3");
+    e.exit_play();
 }
 
 fn ui_toolkit(e: &Engine, root: &Path) {

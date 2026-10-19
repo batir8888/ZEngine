@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, AssetRecord, AssetType, Material, TextureFormat, TextureImportSettings, prefab};
@@ -19,7 +20,7 @@ use zengine_scene::components::{
     SpriteRenderer, Terrain, Tilemap,
 };
 use zengine_scene::{Scene, SceneSerializer};
-use zengine_script::ScriptFieldInfo;
+use zengine_script::{ScriptFieldInfo, ScriptableClass};
 
 use crate::app::{Dialog, EditorApp};
 use crate::component_ops::{component_key, single_instance_component};
@@ -63,6 +64,7 @@ pub fn project_asset_color(t: AssetType) -> Color {
         AssetType::Font => gui::rgba(200, 200, 120, 255),
         AssetType::Model => gui::rgba(190, 130, 230, 255),
         AssetType::Custom => gui::rgba(120, 210, 170, 255),
+        AssetType::ScriptableObject => gui::rgba(110, 190, 235, 255),
         _ => gui::rgba(150, 150, 160, 255),
     };
     gui::to_color(c)
@@ -268,6 +270,8 @@ pub struct State {
     pub model_clip_names: Vec<String>,
     /// Live script field values while playing: script component -> (read at, values).
     pub live_field_cache: HashMap<ObjectId, (f64, Json)>,
+    /// ScriptableObject asset shown in the Inspector: (path, file modified time, content).
+    pub scriptable_doc: Option<(String, Option<std::time::SystemTime>, Json)>,
     /// Terrain brush of the Terrain inspector (the Scene view sculpts with it while `scene_view.terrain_sculpt`).
     pub terrain_mode: i32,
     pub terrain_radius: f32,
@@ -288,6 +292,7 @@ impl Default for State {
             model_settings_applied: Default::default(),
             model_clip_names: Vec::new(),
             live_field_cache: HashMap::new(),
+            scriptable_doc: None,
             terrain_mode: 0,
             terrain_radius: 8.0,
             terrain_strength: 6.0,
@@ -674,6 +679,26 @@ impl EditorApp {
 struct ValueCtx<'a> {
     scene: &'a Scene,
     db: &'a AssetDatabase,
+    /// ScriptableObject assets of the project: (guid, class).
+    scriptable_assets: &'a [(String, String)],
+    scriptable_classes: &'a [ScriptableClass],
+    /// Editing an asset (a ScriptableObject): scene object references cannot be stored.
+    in_asset: bool,
+}
+
+impl ValueCtx<'_> {
+    /// Whether the asset `guid` fits an asset field: its type, and for ScriptableObject fields its class.
+    fn asset_fits(&self, f: &ScriptFieldInfo, rec: &AssetRecord, want: AssetType) -> bool {
+        if rec.asset_type != want || rec.is_folder {
+            return false;
+        }
+        if want != AssetType::ScriptableObject || f.asset_class.is_empty() {
+            return true;
+        }
+        let g = rec.guid.to_string();
+        let Some((_, class)) = self.scriptable_assets.iter().find(|(a, _)| *a == g) else { return false };
+        zengine_script::find_scriptable(self.scriptable_classes, class).is_some_and(|c| c.is_a(&f.asset_class))
+    }
 }
 
 /// Draws one serialized script value (recursively for lists and nested structs). True when `out` changed.
@@ -875,14 +900,15 @@ fn draw_script_value(f: &ScriptFieldInfo, label: &str, current: &Json, out: &mut
             } else {
                 stem(&path)
             };
-            display += &format!(" ({})", f.asset_type);
+            let kind = if f.asset_class.is_empty() { f.asset_type.as_str() } else { short_class(&f.asset_class) };
+            display += &format!(" ({kind})");
             if ui::begin_combo("##v", &display) {
                 if ui::selectable("None", r.is_empty()) {
                     *out = serde_json::json!({"$asset": ""});
                     changed = true;
                 }
                 for rec in ctx.db.all() {
-                    if rec.asset_type != want || rec.is_folder {
+                    if !ctx.asset_fits(f, rec, want) {
                         continue;
                     }
                     let g = rec.guid.to_string();
@@ -895,11 +921,14 @@ fn draw_script_value(f: &ScriptFieldInfo, label: &str, current: &Json, out: &mut
             }
             if let Some(pl) = ui::accept_drag_drop_payload("ZENGINE_ASSET")
                 && let Some(rec) = ctx.db.find_by_path(&pl.text())
-                && rec.asset_type == want
+                && ctx.asset_fits(f, rec, want)
             {
                 *out = serde_json::json!({"$asset": rec.guid.to_string()});
                 changed = true;
             }
+        }
+        "ref" if ctx.in_asset => {
+            ui::text_disabled(&format!("{} (scene objects cannot be referenced from assets)", f.ref_type));
         }
         "ref" => {
             let id = current.get("$ref").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
@@ -983,9 +1012,16 @@ impl EditorApp {
         }
         let mut edits = Vec::new();
         {
+            let (assets, classes) = self.scriptable_picker_data(&fields);
             let scene = self.scene();
             let db = self.db();
-            let ctx = ValueCtx { scene: &scene, db: &db };
+            let ctx = ValueCtx {
+                scene: &scene,
+                db: &db,
+                scriptable_assets: &assets,
+                scriptable_classes: &classes,
+                in_asset: false,
+            };
             for f in fields.iter() {
                 let current = match live_values.get(&f.name) {
                     Some(v) if live => v.clone(),
@@ -1010,6 +1046,95 @@ impl EditorApp {
                 self.panels.live_field_cache.remove(&sc);
             }
             self.mark_changed("Edit Script Field");
+        }
+    }
+
+    /// What the asset pickers of ScriptableObject fields need: the project's ScriptableObject assets with their
+    /// classes, and the classes of the loaded code (empty when no field needs them).
+    fn scriptable_picker_data(&self, fields: &[ScriptFieldInfo]) -> (Vec<(String, String)>, Rc<[ScriptableClass]>) {
+        fn needs(f: &ScriptFieldInfo) -> bool {
+            !f.asset_class.is_empty() || f.element.iter().any(needs) || f.fields.iter().any(needs)
+        }
+        if !fields.iter().any(needs) {
+            return (Vec::new(), Rc::from(Vec::new()));
+        }
+        let mut db = self.db();
+        let paths: Vec<(String, String)> = db
+            .all()
+            .iter()
+            .filter(|r| r.asset_type == AssetType::ScriptableObject)
+            .map(|r| (r.guid.to_string(), r.path.clone()))
+            .collect();
+        let assets = paths.into_iter().map(|(g, p)| (g, db.scriptable_class(&p))).collect();
+        (assets, self.engine.scripts().scriptable_classes())
+    }
+
+    /// Inspector of a ScriptableObject asset (.asset): the serialized fields of its class, written to the file on
+    /// every edit (keys the class does not know are kept). Instances loaded from the asset (edit mode or a running
+    /// game) take the new values at once.
+    fn draw_scriptable_inspector(&mut self, path: &str) {
+        let warn = Vec4::new(1.0, 0.6, 0.3, 1.0);
+        let abs = self.db().absolute_path(path);
+        let modified = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
+        let cached = matches!(&self.panels.scriptable_doc, Some((p, t, _)) if p == path && *t == modified);
+        if !cached {
+            let doc = files::read_text_file(&abs).ok().and_then(|t| serde_json::from_str::<Json>(&t).ok());
+            self.panels.scriptable_doc = doc.map(|d| (path.to_owned(), modified, d));
+        }
+        let Some((_, _, mut doc)) = self.panels.scriptable_doc.clone() else {
+            ui::text_colored(warn, "This file is not a ScriptableObject asset (invalid JSON).");
+            return;
+        };
+        let class = doc.get("scriptType").and_then(Json::as_str).unwrap_or("").to_owned();
+        let e = self.engine.clone();
+        let Some(info) = e.scripts().scriptable_class(&class) else {
+            ui::text_colored(warn, &format!("ScriptableObject class '{class}' was not found."));
+            ui::text_disabled("Fix compile errors or restore the class; the asset keeps its data.");
+            return;
+        };
+        let class = info.name;
+        ui::begin_field("Script");
+        ui::text_disabled(&class);
+        ui::separator();
+        let fields = e.scripts().describe(&class);
+        if fields.is_empty() {
+            ui::text_disabled("No serialized fields.");
+        }
+        let stored = doc.get("fields").cloned().unwrap_or(Json::Null);
+        let mut edits = Vec::new();
+        {
+            let (assets, classes) = self.scriptable_picker_data(&fields);
+            let scene = self.scene();
+            let db = self.db();
+            let ctx = ValueCtx {
+                scene: &scene,
+                db: &db,
+                scriptable_assets: &assets,
+                scriptable_classes: &classes,
+                in_asset: true,
+            };
+            for f in fields.iter() {
+                let current = stored.get(&f.name).cloned().unwrap_or_else(|| f.value.clone());
+                let mut out = Json::Null;
+                if draw_script_value(f, &pretty(&f.name), &current, &mut out, &ctx) {
+                    edits.push((f.name.clone(), out));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return;
+        }
+        if !doc.get("fields").is_some_and(Json::is_object) {
+            doc["fields"] = Json::Object(Default::default());
+        }
+        for (name, v) in edits {
+            doc["fields"][name.as_str()] = v;
+        }
+        if write_text(&abs, &(crate::json_dump(&doc, 2) + "\n")) {
+            let modified = std::fs::metadata(&abs).and_then(|m| m.modified()).ok();
+            self.panels.scriptable_doc = Some((path.to_owned(), modified, doc));
+            let guid = self.db().ref_from_path(path);
+            e.scripts().scriptable_changed(&guid);
         }
     }
 
@@ -1624,6 +1749,7 @@ impl EditorApp {
                 }
             }
             AssetType::AssemblyDefinition => self.draw_assembly_definition_inspector(&rec.path),
+            AssetType::ScriptableObject => self.draw_scriptable_inspector(&rec.path),
             AssetType::AudioMixer => self.draw_audio_mixer_inspector(&rec.path),
             AssetType::InputActions => self.draw_input_actions_inspector(&rec.path),
             AssetType::Audio => self.draw_audio_clip_inspector(&rec.path),
@@ -2091,6 +2217,11 @@ fn write_text(path: &Path, text: &str) -> bool {
     files::write_text_file(path, text).is_ok()
 }
 
+/// "Game.Configs.Balance" -> "Balance".
+fn short_class(name: &str) -> &str {
+    name.rsplit(['.', '+']).next().unwrap_or(name)
+}
+
 impl EditorApp {
     /// Assets > Import New Asset: files picked in a native dialog are copied into the folder open in the Project panel
     /// (as a drop from the file manager); a single file gets selected.
@@ -2188,9 +2319,67 @@ impl EditorApp {
         zengine_anim::create_controller_asset(&mut self.db(), &folder, name)
     }
 
+    /// "Create" entries of ScriptableObject classes with \[CreateAssetMenu\] (sorted by order; '/' in a menu name
+    /// makes submenus). A picked entry creates the asset with the class's default values and selects it.
+    fn draw_scriptable_create_items(&mut self) {
+        fn tree<'a>(
+            items: &'a [(i32, String, String, String)],
+            prefix: &str,
+        ) -> Option<&'a (i32, String, String, String)> {
+            let mut picked = None;
+            let mut subs: Vec<&str> = Vec::new();
+            for item in items {
+                let Some(rest) = item.1.strip_prefix(prefix) else { continue };
+                match rest.split_once('/') {
+                    None => {
+                        if menu::menu_item(rest, None, false, true) {
+                            picked = Some(item);
+                        }
+                    }
+                    Some((sub, _)) => {
+                        if subs.contains(&sub) {
+                            continue;
+                        }
+                        subs.push(sub);
+                        if menu::begin_menu(sub, true) {
+                            picked = tree(items, &format!("{prefix}{sub}/")).or(picked);
+                            menu::end_menu();
+                        }
+                    }
+                }
+            }
+            picked
+        }
+        let classes = self.engine.scripts().scriptable_classes();
+        let mut items: Vec<(i32, String, String, String)> = classes
+            .iter()
+            .filter_map(|c| c.menu.as_ref().map(|(m, f, o)| (*o, m.clone(), f.clone(), c.name.clone())))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        items.sort();
+        if let Some((_, _, file, class)) = tree(&items, "").cloned() {
+            if let Some(p) = self.create_scriptable_asset(&class, &file) {
+                self.select_new_asset(p);
+            }
+        }
+        menu::separator();
+    }
+
+    /// A new ScriptableObject asset of `class` in the folder open in the Project window: its path.
+    pub fn create_scriptable_asset(&mut self, class: &str, file_name: &str) -> Option<String> {
+        let json = self.engine.scripts().new_scriptable_json(class)?;
+        let folder = self.current_folder.clone();
+        let name = file_name.strip_suffix(".asset").unwrap_or(file_name);
+        let name = if name.is_empty() { "New Asset" } else { name };
+        Some(self.db().create_text_asset(&folder, name, ".asset", &(json + "\n")))
+    }
+
     /// The Project window's "+ Create" menu (menu adapter calls).
     pub fn draw_project_create_items(&mut self) {
         let folder = self.current_folder.clone();
+        self.draw_scriptable_create_items();
         if menu::menu_item("Folder", None, false, true) {
             self.new_folder_in_current();
         }

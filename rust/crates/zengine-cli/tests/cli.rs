@@ -467,6 +467,64 @@ fn assets_keep_guids() {
 }
 
 #[test]
+fn scriptable_object_assets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    let read = |rel: &str| -> Json { serde_json::from_str(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap() };
+
+    let (code, env) = zengine(&[
+        "-p", &r, "asset", "create", "scriptable-object", "Assets/Configs/Goblin", "--class", "EnemyDef", "--props",
+        r#"{"hp":12}"#,
+    ]);
+    assert_eq!(code, 0, "{env}");
+    let goblin = env["data"]["guid"].as_str().unwrap().to_owned();
+    assert_eq!(read("Assets/Configs/Goblin.asset"), serde_json::json!({"scriptType": "EnemyDef", "fields": {"hp": 12}}));
+    assert!(env["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("not checked offline")));
+
+    // Asset paths in the fields become {"$asset": guid}; "config" is an alias of the kind.
+    let (code, env) = zengine(&[
+        "-p", &r, "asset", "create", "config", "Assets/Configs/Balance", "--class", "Balance", "--props",
+        r#"{"enemy":"Assets/Configs/Goblin.asset","coins":3}"#,
+    ]);
+    assert_eq!(code, 0, "{env}");
+    let balance = read("Assets/Configs/Balance.asset");
+    assert_eq!(balance["fields"]["enemy"], serde_json::json!({"$asset": goblin}));
+    assert_eq!(balance["fields"]["coins"], 3);
+
+    let (code, env) = zengine(&["-p", &r, "asset", "create", "scriptable-object", "Assets/Configs/NoClass"]);
+    assert_eq!(code, 2, "{env}");
+    assert_eq!(env["errors"][0]["code"], "USAGE");
+
+    let (code, env) = zengine(&["-p", &r, "asset", "list", "--type", "config"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["assets"].as_array().unwrap().len(), 2);
+    let (_, env) = zengine(&["-p", &r, "asset", "info", "Assets/Configs/Balance.asset"]);
+    assert_eq!(env["data"]["type"], "ScriptableObject");
+
+    // A script field set to an asset path stores the reference form the scripts read.
+    std::fs::write(
+        root.join("Assets/Scripts/ConfigUser.cs"),
+        "using ZEngine;\npublic class ConfigUser : MonoBehaviour { public ScriptableObject config; }\n",
+    )
+    .unwrap();
+    let (code, env) = zengine(&["-p", &r, "scene", "create", "Game"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&[
+        "-p", &r, "scene", "component", "add", "Game", "ConfigUser", "--props",
+        r#"{"config":"Assets/Configs/Balance.asset"}"#,
+    ]);
+    assert_eq!(code, 0, "{env}");
+    let guid = std::fs::read_to_string(root.join("Assets/Configs/Balance.asset.meta")).unwrap();
+    let scene = std::fs::read_to_string(root.join("Assets/Scenes/Main.scene")).unwrap();
+    let guid = serde_json::from_str::<Json>(&guid).unwrap()["guid"].as_str().unwrap().to_owned();
+    assert!(scene.contains(&format!("\"$asset\": \"{guid}\"")), "{scene}");
+
+    let (code, env) = zengine(&["-p", &r, "project", "validate"]);
+    assert_eq!(code, 0, "{env}");
+}
+
+#[test]
 fn prefabs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = new_project(tmp.path());

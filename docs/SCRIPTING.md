@@ -65,7 +65,8 @@ public class Mover : MonoBehaviour
 * целые (`int`, `long`, `short`, `byte`, беззнаковые), `float`/`double`, `bool`, `string`, `enum`;
 * `Vector2`, `Vector3`, `Vector4`, `Color`;
 * ссылки на объекты сцены: `GameObject`, `Transform` и любые наследники `Component` (включая ваши скрипты);
-* ссылки на ассеты проекта: `TileBase`/`Tile` (`.tile`) и `AnimationClip` — назначаются в Inspector списком или перетаскиванием из окна Project;
+* ссылки на ассеты проекта: `TileBase`/`Tile` (`.tile`), `AnimationClip` и наследники `ScriptableObject` (`.asset`, см.
+  ниже) — назначаются в Inspector списком или перетаскиванием из окна Project;
 * массивы `T[]` и списки `List<T>` любых из перечисленных типов (вложенные коллекции не сериализуются);
 * вложенные классы и структуры с атрибутом `[System.Serializable]` (до 7 уровней), в том числе в списках.
 
@@ -84,7 +85,59 @@ public class Inventory : MonoBehaviour
 В Inspector список показывается свёрнутым деревом с полем размера, кнопками «+» / «−»; новый элемент копирует
 последний. Атрибуты отображения: `[Header]`, `[Tooltip]`, `[Space]`, `[Range]` (int и float), `[Min]`,
 `[Multiline]`, `[TextArea]`, `[HideInInspector]`. В сцене значения хранятся JSON‑объектами и массивами,
-ссылки — как `{"$ref": id}`; ссылки на компоненты разрешаются после создания всех скриптов, перед первым `Awake`.
+ссылки — как `{"$ref": id}`, ссылки на ассеты — как `{"$asset": guid}`; ссылки на компоненты разрешаются после
+создания всех скриптов, перед первым `Awake`.
+
+## Игровые конфигурации: `ScriptableObject`
+
+Данные игры — баланс, описания предметов и врагов, настройки уровней — выносятся из кода в ассеты. Класс-наследник
+`ScriptableObject` описывает поля (те же правила, что у полей скриптов выше), каждый файл `.asset` хранит один набор
+значений:
+
+```csharp
+using System.Collections.Generic;
+using ZEngine;
+
+[CreateAssetMenu(menuName = "Game/Balance", fileName = "Balance", order = 10)]
+public class Balance : ScriptableObject
+{
+    [Header("Экономика")] public int startCoins = 50;
+    [Range(1, 10)] public float priceGrowth = 1.15f;
+    public List<EnemyDef> enemies = new();   // ссылки на другие ассеты-конфиги
+}
+
+public class EnemyDef : ScriptableObject { public int hp = 10; public float speed = 2f; }
+
+public class GameManager : MonoBehaviour
+{
+    public Balance balance;                  // назначается в Inspector
+    void Start() => coins = balance.startCoins;
+    int coins;
+}
+```
+
+* **Создание.** `[CreateAssetMenu]` добавляет пункт в Project → Create (`/` в `menuName` даёт подменю, `order` —
+  порядок, `fileName` — имя нового файла). Новый ассет получает значения по умолчанию из инициализаторов класса.
+  Шаблон класса — Create → Scripting → ScriptableObject Script. Из кода редактора:
+  `AssetDatabase.CreateAsset(ScriptableObject.CreateInstance<Balance>(), "Assets/Configs/Balance.asset")`; из
+  командной строки: `zengine asset create scriptable-object Assets/Configs/Balance --class Balance --props "{...}"`.
+* **Редактирование.** Inspector выбранного `.asset` показывает поля класса; каждое изменение сразу записывается в
+  файл. Поле-ассет предлагает только ассеты подходящего класса (класс поля или его наследники). Ссылки на объекты
+  сцены в ассете не хранятся.
+* **Загрузка.** Поля скриптов типа `Balance` (или базового класса) получают ассет при создании скрипта; в коде —
+  `ScriptableObject.Load<Balance>("Assets/Configs/Balance.asset")` (путь или GUID), в редакторе также
+  `AssetDatabase.LoadAssetAtPath<Balance>(path)`. Все загрузки одного ассета возвращают **один и тот же экземпляр**;
+  ассеты могут ссылаться друг на друга, в том числе по кругу. Ключей, которых нет в файле, — значения по умолчанию
+  класса (добавленное в класс поле не ломает старые ассеты). Неизвестный класс («missing script») — ошибка в
+  консоли и `null`; Inspector такого ассета данные не трогает.
+* **Play Mode.** Каждая игровая сессия загружает ассеты заново: изменения, сделанные скриптами во время игры, не
+  сохраняются. Правки в Inspector во время игры пишутся в файл и сразу видны игре — так удобно подбирать баланс.
+* **Методы.** Необязательные `Awake` и `OnEnable` вызываются после загрузки (и в `CreateInstance`), `OnValidate` —
+  когда файл изменён в Inspector, `OnDisable` — при выгрузке (конец сессии, перекомпиляция).
+* **Сохранение из кода редактора.** Изменили поля загруженного ассета → `EditorUtility.SetDirty(asset)` и
+  `AssetDatabase.SaveAssets()`. Вне Edit Mode ассеты не записываются.
+* **Формат файла** — JSON: `{"scriptType": "Balance", "fields": {"startCoins": 50, "enemies": [{"$asset": "<guid>"}]}}`.
+  В сборку игры `.asset` попадают вместе с остальными ассетами.
 
 ## Сборки (`.asmdef`)
 
@@ -143,8 +196,8 @@ BeforeSceneLoad) → `Awake`/`OnEnable` → `RuntimeInitializeOnLoadMethod(After
 
 ## Шаблоны
 
-Project → Create → Scripting: MonoBehaviour, пустой класс, интерфейс, тесты Edit/Play Mode, Assembly Definition, ссылка на
-сборку, тестовая сборка. Свои шаблоны — файлы `Assets/ScriptTemplates/<порядок>-<Пункт меню>-<ИмяПоУмолчанию>.cs.txt` с
+Project → Create → Scripting: MonoBehaviour, пустой класс, интерфейс, тесты Edit/Play Mode, ScriptableObject, Assembly
+Definition, ссылка на сборку, тестовая сборка. Свои шаблоны — файлы `Assets/ScriptTemplates/<порядок>-<Пункт меню>-<ИмяПоУмолчанию>.cs.txt` с
 подстановками `#SCRIPTNAME#`, `#SCRIPTNAME_LOWER#`, `#ROOTNAMESPACE#`.
 
 ## Анимация: слои, деревья смешивания, события
