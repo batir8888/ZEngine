@@ -13,7 +13,9 @@ pub fn run(g: &Global, cmd: &PrefabCmd) -> CliResult<Report> {
         PrefabCmd::Create { object, out, s, w } => {
             ("prefab.create", json!({"object": object, "out": out, "scene": s.scene, "dryRun": w.dry_run}))
         }
-        PrefabCmd::Variant { base, out, w } => ("prefab.variant", json!({"base": base, "out": out, "dryRun": w.dry_run})),
+        PrefabCmd::Variant { base, out, w } => {
+            ("prefab.variant", json!({"base": base, "out": out, "dryRun": w.dry_run}))
+        }
         PrefabCmd::Instantiate { prefab, parent, pos, name, s, w } => (
             "prefab.instantiate",
             json!({"prefab": prefab, "parent": parent, "pos": pos, "name": name, "scene": s.scene, "dryRun": w.dry_run}),

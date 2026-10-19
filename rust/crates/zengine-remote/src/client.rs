@@ -41,13 +41,8 @@ impl Client {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
         let auth = format!("Bearer {}", self.discovery.token);
-        let r = http::post(
-            self.discovery.port,
-            "/rpc",
-            &[("Authorization", auth.as_str())],
-            body.as_bytes(),
-            self.timeout,
-        );
+        let r =
+            http::post(self.discovery.port, "/rpc", &[("Authorization", auth.as_str())], body.as_bytes(), self.timeout);
         let (status, bytes) = match r {
             Ok(x) => x,
             Err(ClientError::Refused(e)) => {

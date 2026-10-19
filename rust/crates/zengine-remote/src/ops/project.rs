@@ -310,7 +310,14 @@ fn settings_get(root: &Path, key: Option<&str>) -> CliResult<Report> {
     Ok(Report::new(json!({"key": key, "value": value})).human(human))
 }
 
-fn settings_set(root: &Path, key: &str, new_value: Json, dry_run: bool, force: bool, check_lock: bool) -> CliResult<Report> {
+fn settings_set(
+    root: &Path,
+    key: &str,
+    new_value: Json,
+    dry_run: bool,
+    force: bool,
+    check_lock: bool,
+) -> CliResult<Report> {
     let mut doc = read_settings_json(root)?;
     if !doc.is_object() {
         return err(Kind::ProjectInvalid, "ProjectSettings.json is not a JSON object");

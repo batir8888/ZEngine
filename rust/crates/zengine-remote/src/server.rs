@@ -195,10 +195,20 @@ fn serve(s: &Shared, mut stream: TcpStream) {
     let fail = |code: i64, kind: Kind, m: &str| protocol::failure(&Json::Null, code, kind, m);
     // Browsers send an Origin: no web page may drive the editor.
     if req.header("Origin").is_some() {
-        return send(&mut stream, 403, "Forbidden", &fail(INVALID_REQUEST, Kind::Usage, "Cross-origin requests are refused"));
+        return send(
+            &mut stream,
+            403,
+            "Forbidden",
+            &fail(INVALID_REQUEST, Kind::Usage, "Cross-origin requests are refused"),
+        );
     }
     if verb != "POST" || !(target == "/" || target == "/rpc") {
-        return send(&mut stream, 404, "Not Found", &fail(INVALID_REQUEST, Kind::Usage, "POST JSON-RPC requests to /rpc"));
+        return send(
+            &mut stream,
+            404,
+            "Not Found",
+            &fail(INVALID_REQUEST, Kind::Usage, "POST JSON-RPC requests to /rpc"),
+        );
     }
     let auth = req.header("Authorization").unwrap_or("");
     if auth.strip_prefix("Bearer ").map(str::trim) != Some(s.token.as_str()) {
@@ -260,7 +270,8 @@ fn dispatch(s: &Shared, method: &str, params: Json) -> CliResult<Report> {
     }
     let (reply, rx) = mpsc::channel();
     s.queued.fetch_add(1, Ordering::SeqCst);
-    let sent = s.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Incoming { method: method.to_owned(), params, reply });
+    let sent =
+        s.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Incoming { method: method.to_owned(), params, reply });
     if sent.is_err() {
         s.queued.fetch_sub(1, Ordering::SeqCst);
         return Err(CliError::new(Kind::Unreachable, "The editor is shutting down"));

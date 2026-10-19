@@ -115,7 +115,9 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
             .warnings(ws.warnings()))
         }
         "asset.importSettings.set" => {
-            let given = p.obj("settings").ok_or_else(|| CliError::new(Kind::Usage, "The import settings must be a JSON object"))?;
+            let given = p
+                .obj("settings")
+                .ok_or_else(|| CliError::new(Kind::Usage, "The import settings must be a JSON object"))?;
             import_settings_set(ws, p.str("asset")?, given, p.bool("replace"), dry)
         }
         "asset.material.set" => {
