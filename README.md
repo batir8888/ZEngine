@@ -124,7 +124,8 @@ headless-режиме, без окна и swap chain (`--headless --bench out.js
 Быстрый путь — `scripts/build-linux.sh`: проверяет инструменты и заголовки, скачивает DXC в `rust/.dxc`, собирает
 release и кладёт рядом с бинарниками в `rust/target/release` всё нужное для запуска (`managed/` — без него C#-скрипты
 не компилируются, `packages/`, `fonts/`, `dxc/`), так что `rust/target/release/zengine-editor` сразу работает (`--debug`, `--test` — ещё и тесты, `--dist [папка]` — переносимая папка как у `dist.ps1`, без `pwsh`;
-`--help` — все флаги). Системные пакеты (шаг 1) и Rust (шаг 2) скрипт не ставит. Ниже — то же вручную.
+`--help` — все флаги). Если .NET 10 SDK не найден, скрипт ставит его в `~/.dotnet`
+(`dotnet-install.sh` от Microsoft, без sudo); остальные системные пакеты (шаг 1) и Rust (шаг 2) он не ставит. Ниже — то же вручную.
 
 1. Системные пакеты: компилятор C и `pkg-config`, заголовки ALSA (звук, cpal) и libudev (геймпады, gilrs),
    драйвер Vulkan. Debian / Ubuntu:
