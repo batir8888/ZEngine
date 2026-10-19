@@ -56,6 +56,29 @@ pub fn find_tool(tool: Tool, explicit: Option<&Path>) -> CliResult<PathBuf> {
     err(Kind::ToolMissing, format!("{name} was not found next to zengine or on PATH; pass {}", tool.option()))
 }
 
+/// Makes this process's stdin, stdout and stderr non-inheritable before it starts a process that outlives it (the
+/// editor of `editor start`). Windows hands every inheritable handle to a child, so the editor would otherwise keep
+/// the caller's pipes open, and a caller reading our output to the end (an agent, a test) would wait for the editor
+/// to exit.
+#[cfg(windows)]
+pub fn detach_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain Win32 calls on this process's standard handles; invalid or null handles are skipped.
+        unsafe {
+            let h = GetStdHandle(id);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// Unix children get the standard streams set for them (null) and no other descriptors (close-on-exec).
+#[cfg(not(windows))]
+pub fn detach_std_handles() {}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
@@ -188,35 +211,7 @@ fn classify(line: &str) -> (&'static str, &str, bool) {
     ("info", line, true)
 }
 
-/// Diagnostics in `text`, one per line: `path(line,col): error|warning ID: message`.
-pub fn parse_diagnostics(text: &str) -> Vec<Diag> {
-    text.lines().filter_map(parse_diagnostic).collect()
-}
-
-fn parse_diagnostic(line: &str) -> Option<Diag> {
-    let line = line.trim();
-    let close = line.find("): ")?;
-    let open = line[..close].rfind('(')?;
-    let (l, c) = line[open + 1..close].split_once(',')?;
-    let (l, c) = (l.trim().parse().ok()?, c.trim().parse().ok()?);
-    let rest = &line[close + 3..];
-    let (severity, rest) = rest.split_once(' ')?;
-    if severity != "error" && severity != "warning" {
-        return None;
-    }
-    let (id, message) = rest.split_once(": ")?;
-    if id.contains(' ') {
-        return None;
-    }
-    Some(Diag {
-        severity: severity.into(),
-        file: line[..open].trim().into(),
-        line: l,
-        col: c,
-        id: id.into(),
-        message: message.trim().into(),
-    })
-}
+pub use crate::exit::parse_diagnostics;
 
 #[cfg(test)]
 mod tests {
@@ -224,7 +219,7 @@ mod tests {
 
     #[test]
     fn diagnostics() {
-        let d = parse_diagnostics(
+        let d = crate::exit::parse_diagnostics(
             "Scripts do not compile:\nAssets/Scripts/A.cs(12,5): error CS1002: ; expected\n\
              Assets/Scripts/B.cs(3,1): warning CS0168: The variable 'x' is declared but never used\nnot (1,2): one",
         );

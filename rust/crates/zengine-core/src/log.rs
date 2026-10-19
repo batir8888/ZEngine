@@ -195,6 +195,13 @@ pub fn snapshot() -> Vec<LogEntry> {
     lock(&STATE.entries).entries.iter().cloned().collect()
 }
 
+/// The entries and the version of the log at the same moment: the last entry was written at that version (the
+/// version grows by one per entry), which numbers the entries for clients that follow the log.
+pub fn snapshot_with_version() -> (Vec<LogEntry>, u64) {
+    let s = lock(&STATE.entries);
+    (s.entries.iter().cloned().collect(), s.version)
+}
+
 /// Increases on every change.
 pub fn version() -> u64 {
     lock(&STATE.entries).version
