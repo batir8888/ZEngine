@@ -2359,10 +2359,10 @@ impl EditorApp {
             return;
         }
         items.sort();
-        if let Some((_, _, file, class)) = tree(&items, "").cloned() {
-            if let Some(p) = self.create_scriptable_asset(&class, &file) {
-                self.select_new_asset(p);
-            }
+        if let Some((_, _, file, class)) = tree(&items, "").cloned()
+            && let Some(p) = self.create_scriptable_asset(&class, &file)
+        {
+            self.select_new_asset(p);
         }
         menu::separator();
     }
