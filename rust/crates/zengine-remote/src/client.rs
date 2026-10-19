@@ -27,9 +27,14 @@ impl Client {
         Client { discovery, timeout }
     }
 
-    /// The live server of the project at `root`.
+    /// The live editor server of the project at `root`.
     pub fn find(root: &Path, timeout: Duration) -> Option<Client> {
         discovery::find(root).map(|d| Client::new(d, timeout))
+    }
+
+    /// The live server of a kind ("editor", "player") of the project at `root`.
+    pub fn find_kind(root: &Path, kind: &str, timeout: Duration) -> Option<Client> {
+        discovery::find_kind(root, kind).map(|d| Client::new(d, timeout))
     }
 
     fn what(&self) -> String {

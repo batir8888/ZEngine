@@ -2,6 +2,7 @@
 
 mod asset;
 mod batch;
+mod bench;
 pub(crate) mod live;
 mod meta;
 mod package;
@@ -11,6 +12,7 @@ mod scene;
 mod schema;
 mod scripts;
 mod shader;
+mod skill;
 
 
 use crate::cli::{Cli, Cmd};
@@ -23,6 +25,17 @@ pub fn run(cli: &Cli, out: &Out) -> CliResult<Report> {
         return Err(crate::exit::CliError::new(
             Kind::Usage,
             format!("`{path}` does not run through the editor; --live is for scene, prefab, asset and project commands"),
+        ));
+    }
+    if cli.global.game
+        && !crate::registry::rpc(&path).is_some_and(|m| zengine_remote::methods::PLAYER_SCENE_METHODS.contains(&m))
+    {
+        return Err(crate::exit::CliError::new(
+            Kind::Usage,
+            format!(
+                "`{path}` does not run in the game; --game is for scene tree/get/find/create/delete/rename/reparent/\
+                 duplicate/set-active/set-tag/component and prefab instantiate"
+            ),
         ));
     }
     let r = dispatch(cli, out);
@@ -42,7 +55,11 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
     let g = &cli.global;
     match &cli.command {
         Cmd::Version => meta::version(),
-        Cmd::Commands => meta::commands(),
+        Cmd::Commands { markdown: false } => meta::commands(),
+        Cmd::Commands { markdown: true } => {
+            let text = crate::registry::markdown(&crate::registry::manifest());
+            Ok(Report::new(serde_json::json!({"markdown": text})).human(text))
+        }
         Cmd::Doctor => meta::doctor(g),
         Cmd::Completion { shell } => meta::completion(*shell),
         Cmd::Project(p) => project::run(g, p, out),
@@ -53,6 +70,7 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Run(r) => batch::run_player(g, r, out),
         Cmd::Editor(e) => live::editor(g, e, out),
         Cmd::Play(c) => live::play(g, c),
+        Cmd::Player(c) => live::player(g, c, out),
         Cmd::Profile(c) => live::profile(g, c),
         Cmd::Scene(c) => scene::run(g, c, out),
         Cmd::Prefab(c) => prefab::run(g, c),
@@ -60,5 +78,7 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Schema(c) => schema::run(g, c, out),
         Cmd::Package(c) => package::run(g, c),
         Cmd::Shader(c) => shader::run(g, c, out),
+        Cmd::Bench(c) => bench::run(g, c, out),
+        Cmd::Skill(c) => skill::run(g, c),
     }
 }

@@ -22,7 +22,27 @@ pub enum Scope {
     /// The project's C# code: compile, run snippets and `[CliCommand]` methods. In the running editor, or in a hidden
     /// editor the CLI starts for the call (`zengine-editor --rpc`).
     Scripts,
+    /// A running game (`zengine-player --remote`): its status, log, screenshots, pause and quit. The game also
+    /// answers the methods on its running scene (`scene.tree`, `object.*`, `component.*`, `prefab.instantiate`).
+    Player,
 }
+
+/// Scene methods a running game answers (on its playing scene; nothing is saved).
+pub const PLAYER_SCENE_METHODS: &[&str] = &[
+    "scene.tree",
+    "object.get",
+    "object.find",
+    "object.create",
+    "object.delete",
+    "object.rename",
+    "object.reparent",
+    "object.duplicate",
+    "object.update",
+    "component.add",
+    "component.remove",
+    "component.set",
+    "prefab.instantiate",
+];
 
 pub struct Param {
     pub name: &'static str,
@@ -137,6 +157,35 @@ pub const METHODS: &[Method] = &[
         false,
         "Profiler samples of the last frames as CSV",
         [opt("frames", "integer", "Wait this many frames first (default 0)"),]
+    ),
+    // ------------------------------------------------------------------ a running game
+    m!("player.status", Player, false, "The running game: scene, frame, time, paused, window size", []),
+    m!(
+        "player.logs",
+        Player,
+        false,
+        "Entries of the game's log",
+        [
+            opt("level", "string", "Lowest level: info, warning, error"),
+            opt("since", "integer", "Only entries after this seq"),
+            opt("limit", "integer", "At most the newest N entries (default 1000)"),
+        ]
+    ),
+    m!(
+        "player.screenshot",
+        Player,
+        false,
+        "PNG of the next frame the game draws",
+        [req("path", "string", "Output file (absolute path)")]
+    ),
+    m!("player.quit", Player, false, "Quit the game (as Application.Quit)", []),
+    m!("player.pause", Player, false, "Pause or resume the game", [opt("paused", "boolean", "Pause (default: toggle)")]),
+    m!(
+        "player.step",
+        Player,
+        false,
+        "Pause and advance the game by frames",
+        [opt("frames", "integer", "Frames (default 1)")]
     ),
     // ------------------------------------------------------------------ scenes
     m!("scene.list", Assets, false, "Every .scene with its GUID and whether it is in the build", []),
@@ -479,6 +528,16 @@ pub const METHODS: &[Method] = &[
         [req("name", "string", "Command name"), opt("args", "object", "Arguments by name (JSON values)")]
     ),
     m!(
+        "test.list",
+        Scripts,
+        false,
+        "The project's tests (id, full name, class, assembly, mode, categories)",
+        [
+            opt("platform", "string", "edit, play or all (default)"),
+            opt("filter", "string", "Only tests whose full name contains this text"),
+        ]
+    ),
+    m!(
         "schema.script",
         Scripts,
         false,
@@ -564,6 +623,7 @@ fn scope_name(s: Scope) -> &'static str {
         Assets => "assets",
         Settings => "settings",
         Scripts => "scripts",
+        Player => "player",
     }
 }
 

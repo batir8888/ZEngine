@@ -301,9 +301,14 @@ impl EditorApp {
                 return fail(r, format!("Scene in Build Settings does not exist: {s}"));
             }
         }
-        // Target platform: the Build Settings choice, else this machine's.
+        // Target platform: --build-target, else the Build Settings choice, else this machine's.
         let host_target = if cfg!(windows) { 0 } else { 1 };
-        let mut target = e.settings().build_target;
+        let mut target = match self.args.build_target.as_str() {
+            "windows" => 0,
+            "linux" => 1,
+            "" => e.settings().build_target,
+            other => return fail(r, format!("Unknown build target '{other}' (windows, linux)")),
+        };
         if target != 0 && target != 1 {
             target = host_target;
         }
@@ -366,7 +371,7 @@ impl EditorApp {
             e.settings().product_name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
         let exe_name = if linux_target { product.clone() } else { format!("{product}.exe") };
         put(&mut r, &player_exe, &exe_name);
-        let server = e.settings().server_build;
+        let server = e.settings().server_build || self.args.server_build;
         if server {
             // The player starts as a dedicated server; graphics-only and audio content is left out.
             let boot = self.project_root.join("Library").join("ServerBoot.json");

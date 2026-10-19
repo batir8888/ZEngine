@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::json;
 use zengine_core::Json;
 
-use crate::cli::{BuildCmd, BuildSub, EditorCmd, Global, RunArgs, TestCmd, TestPlatform};
+use crate::cli::{BuildCmd, BuildSub, BuildTarget, EditorCmd, Global, RunArgs, TestCmd, TestPlatform};
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::{Out, Report};
 use crate::project;
@@ -108,6 +108,17 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
     if b.args.development {
         args.push("--development-build".into());
     }
+    if let Some(t) = b.args.target {
+        args.push("--build-target".into());
+        args.push(match t {
+            BuildTarget::Windows => "windows",
+            BuildTarget::Linux => "linux",
+        }
+        .into());
+    }
+    if b.args.server {
+        args.push("--server-build".into());
+    }
     out.progress(&format!("Building {} into {}", settings.product_name, out_dir.display()));
     let run = spawn::run(out, &editor, &args, &[], timeout(g))?;
     let report = fresh_json(&report_path, before);
@@ -173,7 +184,17 @@ fn targets() -> Report {
 // ------------------------------------------------------------------------------------------------ test
 
 pub fn test(g: &Global, t: &TestCmd, out: &Out) -> CliResult<Report> {
-    let TestCmd::Run { platform, filter, results } = t;
+    let (platform, filter, results) = match t {
+        TestCmd::List { platform, filter } => {
+            let mode = match platform {
+                TestPlatform::Edit => "edit",
+                TestPlatform::Play => "play",
+                TestPlatform::All => "all",
+            };
+            return super::live::run_scripts_method(g, "test.list", json!({"platform": mode, "filter": filter}), out);
+        }
+        TestCmd::Run { platform, filter, results } => (platform, filter, results),
+    };
     let root = project::find(g.project.as_deref())?;
     project::ensure_closed(&root)?;
     let editor = spawn::find_tool(Tool::Editor, g.editor.as_deref())?;
@@ -233,8 +254,21 @@ pub fn test(g: &Global, t: &TestCmd, out: &Out) -> CliResult<Report> {
     }
     let data = json!({"platform": flag, "summary": summary, "failures": failures, "results": reports});
     let human = test_summary(&data);
+    let mut warnings = Vec::new();
+    if summary["total"].as_i64().unwrap_or(0) == 0 {
+        let name = match platform {
+            TestPlatform::Edit => "edit",
+            TestPlatform::Play => "play",
+            TestPlatform::All => "all",
+        };
+        warnings.push(format!(
+            "No tests ran: none matched --platform {name}{} (`zengine test list` shows the tests and their mode; \
+             Edit Mode tests are editor code, in an Editor folder or an editor-only assembly)",
+            filter.as_deref().map(|f| format!(" and --filter {f}")).unwrap_or_default()
+        ));
+    }
     match run.code {
-        0 => Ok(Report::new(data).human(human)),
+        0 => Ok(Report::new(data).human(human).warnings(warnings)),
         2 => Err(CliError::new(
             Kind::TestsFailed,
             format!("{} of {} test(s) failed", summary["failed"], summary["total"]),
@@ -396,6 +430,14 @@ pub fn rpc(g: &Global, root: &Path, method: &str, params: &Json, out: &Out) -> C
 
 // ------------------------------------------------------------------------------------------------ run
 
+/// `--size WIDTHxHEIGHT`.
+pub fn parse_size(size: &str) -> CliResult<(u32, u32)> {
+    size.split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .ok_or_else(|| CliError::new(Kind::Usage, format!("--size '{size}': expected WIDTHxHEIGHT, e.g. 1280x720")))
+}
+
 pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
     let root = project::find(g.project.as_deref())?;
     let player = spawn::find_tool(Tool::Player, g.player.as_deref())?;
@@ -424,10 +466,7 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
         args.extend(["--screenshot".into(), s.as_os_str().into()]);
     }
     if let Some(size) = &r.size {
-        let Some((w, h)) = size.split_once(['x', 'X']).and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
-        else {
-            return err(Kind::Usage, format!("--size '{size}': expected WIDTHxHEIGHT, e.g. 1280x720"));
-        };
+        let (w, h) = parse_size(size)?;
         args.extend(["--width".into(), w.to_string().into(), "--height".into(), h.to_string().into()]);
     }
     if r.server {
@@ -452,6 +491,13 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
             return err(Kind::Usage, format!("--env '{e}': expected KEY=VALUE"));
         };
         envs.push((k.to_owned(), v.to_owned()));
+    }
+    if r.remote {
+        if !envs.is_empty() {
+            return err(Kind::Usage, "--env is not passed to a game started with --remote");
+        }
+        out.progress("Starting the game with its control server");
+        return super::live::start_game(g, &root, &player, &args, r.remote_port, &log_file);
     }
     let shot_before = shot.as_deref().and_then(modified);
     let run = spawn::run(out, &player, &args, &envs, timeout(g))?;

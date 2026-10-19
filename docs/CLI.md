@@ -8,8 +8,9 @@
 `schema script/api`) выполняются в запущенном редакторе, а без него — в скрытом редакторе, который CLI запускает
 на один вызов.
 
-Полный план развития (skill для агентов, бенчмарки) — в [CLI-PLAN.md](CLI-PLAN.md).
-Сейчас реализованы этапы 1–4 (каркас, offline-данные, сервер управления, C#-код проекта).
+План и его история — в [CLI-PLAN.md](CLI-PLAN.md) (реализованы все пять этапов). Справочник всех команд и флагов —
+[CLI-REFERENCE.md](CLI-REFERENCE.md): он генерируется `zengine commands --markdown`, тест проверяет, что он актуален.
+Агентам: `zengine skill show` печатает инструкцию, `zengine skill install` кладёт её в проект.
 
 ## Контракт вывода
 
@@ -60,13 +61,14 @@
 | `--log-file <PATH>` | файл журнала дочернего процесса |
 | `--editor <EXE>`, `--player <EXE>` | путь к `zengine-editor` / `zengine-player` (`ZENGINE_EDITOR`, `ZENGINE_PLAYER`); по умолчанию рядом с `zengine`, затем `PATH` |
 | `--live` | выполнить команду `scene`/`prefab`/`asset`/`project` в запущенном редакторе (его открытая сцена, несохранённое состояние); у других команд — `USAGE` |
+| `--game` | выполнить команду `scene`/`prefab instantiate` в игре, запущенной `zengine run --remote` (её играющая сцена, ничего не сохраняется) |
 
 ## Команды
 
 | Команда | Режим | Что делает |
 |---|---|---|
 | `version` | offline | версии CLI, редактора, формата проекта, interop скриптов |
-| `commands` | offline | манифест команд и кодов выхода |
+| `commands [--markdown]` | offline | манифест команд и кодов выхода; `--markdown` — справочник ([CLI-REFERENCE.md](CLI-REFERENCE.md)) |
 | `doctor` | offline | редактор, плеер, .NET, `ZEngine.dll`, DXC, версия и блокировка проекта |
 | `completion <shell>` | offline | скрипт автодополнения (bash, zsh, fish, powershell, elvish) |
 | `project new <DIR> [--name N] [--empty]` | offline | новый проект; `--empty` — без шаблонных скриптов и Physics.scene |
@@ -77,13 +79,18 @@
 | `project upgrade [--dry-run]` | offline | обновление формата проекта до версии редактора |
 | `project clean --library\|--temp\|--logs\|--all [--dry-run]` | offline | удаление генерируемых папок |
 | `project open [--scene S]` | launch | открыть проект в окне редактора (с сервером управления, `--remote`) и сразу вернуться |
-| `build [--out DIR] [--development]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json` |
+| `build [--out DIR] [--development] [--target windows\|linux] [--server]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json`. `--target` и `--server` заменяют выбор Build Settings на эту сборку; собрать можно только под ОС этой машины (иначе `BUILD_FAILED` с объяснением), `--server` — выделенный сервер (`boot.json`, без текстур, звука и шрифтов) |
 | `build report` | offline | последний отчёт сборки |
 | `build targets` | offline | доступные цели (только платформа этой машины) |
 | `test run [--platform edit\|play\|all] [--filter TEXT] [--results FILE]` | batch | тесты проекта; `data.summary` и `data.failures` с сообщениями и стеком, NUnit XML на диске |
+| `test list [--platform edit\|play\|all] [--filter TEXT]` | batch/live | тесты: `id`, `fullName`, класс, сборка, `mode`, категории, `ignored` (в открытом редакторе — через него, как команды C#-кода) |
 | `scripts exec <Namespace.Class.Method>` | batch | статический метод editor-кода (`--execute-method`) |
 | `scripts compile`, `scripts eval`, `scripts new`, `scripts solution`, `cmd list/run`, `schema script/api` | batch/live, offline | C#-код проекта — см. раздел ниже |
 | `run [--headless --frames N] [--screenshot PNG] [--size WxH] [--scene S] [--server] [--env K=V]…` | batch | игра в плеере. Скрипты по умолчанию компилируются заново (`--no-compile` — взять собранные), headless-запуск идёт без звука (`--audio` включает). `data.logErrors` — ошибки из журнала игры |
+| `run --remote [--remote-port N] [--headless]…` | launch | игра с сервером управления: команда возвращается, когда игра нарисовала первый кадр, а игра работает дальше (см. «Запущенная игра») |
+| `bench run [--scene S]… [--frames N] [--warmup N] [--out DIR] [--size WxH] [--compile]` | batch | бенчмарк: каждая сцена в плеере без окна (`--bench`), по JSON на сцену в `--out` (по умолчанию `Logs/Bench/<дата-время>`): кадр `avg`/`p95`/`p99`/`max`/`fps`, загрузка, память, управляемые аллокации, треки профайлера |
+| `bench compare <BASE> <NEW> [--threshold PCT] [--fail-on-worse]` | offline | сравнение двух прогонов (папок или файлов) — порт `tools/bench/compare.py`: те же метрики, меньше — лучше (кроме fps), изменение больше порога шума (5 %) — `better`/`worse`; `--fail-on-worse` — код 1 `CHECKS_FAILED` при ухудшении |
+| `skill show` / `skill install [--target claude\|agents-md] [--dir DIR] [--force] [--dry-run]` | offline | инструкция для ИИ-агентов (правила, коды, адресация, циклы «правка → compile → run»): печать или запись в проект — `.claude/skills/zengine/SKILL.md` (skill Claude Code) или раздел `AGENTS.md` между метками `zengine-cli:begin/end` (остальной текст файла не трогается) |
 | `editor script <FILE> [--window] [--scene S]` | batch | test-script редактора (`{"steps":[...]}`) в скрытом окне; `data.screenshots` — записанные снимки |
 
 ### Сцены, префабы, ассеты (offline/live)
@@ -182,7 +189,7 @@ CLI запускает скрытый `zengine-editor --project P --rpc <мет�
 |---|---|---|
 | `scripts compile [--platform editor\|windows\|linux] [--strict]` | `scripts.compile` | компиляция; `data.diagnostics` — **все** ошибки и предупреждения `{file, line, col, endLine, endCol, severity, id, message, assembly}`, ошибки первыми (текст журнала обрезается на 100, список — нет); ошибки также в `errors[]`; код 5. Предупреждения сборок, не изменившихся с прошлой компиляции, тоже входят в список, поэтому `--strict` (предупреждения — ошибки) стабилен. `editor` — сборки редактора (в живом редакторе — фоновая компиляция, ответ после загрузки нового кода; в Play Mode — `USAGE`); `windows`/`linux` — define-символы плеера, в `Temp/ScriptCheck/<платформа>`, сборки редактора не трогаются |
 | `scripts eval <CODE>` / `--file F` | `scripts.eval` | C# в редакторе на главном потоке. Выражение (`1 + 2`) или операторы, последняя строка которых — выражение без `;` или которые делают `return`; ведущие `using` допустимы, `ZEngine`, `ZEngineEditor`, `System.Linq` и др. подключены. Типы проекта — те самые, что загрузил редактор (`FindObjectsByType<MyScript>` находит живые объекты). `data.result` — значение в JSON (объекты движка — `{type, name, id}`), `data.type`, `data.text`; записи журнала — в stderr (`data.logs` в живом режиме). Ошибка компиляции фрагмента — код 5, место — `eval(строка,колонка)`; исключение — `RUN_FAILED` с `data.exception` |
-| `scripts new <NAME> [--template T] [--dir DIR] [--dry-run]` | `scripts.new` | скрипт из шаблона Create > Scripting: `monobehaviour` (по умолчанию), `empty`, `interface`, `edit-mode-test`, `play-mode-test`, `scriptableobject`, `assembly-definition`, `test-assembly` или шаблон `Assets/ScriptTemplates`; файл и `.meta`, по умолчанию в `Assets/Scripts` |
+| `scripts new <NAME> [--template T] [--dir DIR] [--dry-run]` | `scripts.new` | скрипт из шаблона Create > Scripting: `monobehaviour` (по умолчанию), `empty`, `interface`, `edit-mode-test`, `play-mode-test`, `scriptableobject`, `assembly-definition`, `test-assembly` или шаблон `Assets/ScriptTemplates`; файл и `.meta`, по умолчанию в `Assets/Scripts` (тесты Edit Mode — в `Assets/Editor/Tests`, чтобы `test run` их запускал; Play Mode — в `Assets/Tests`) |
 | `scripts solution` | — | `.csproj` на каждую сборку скриптов, `.sln` и `.slnx` для IDE (offline; нужен `ZEngine.dll`) |
 | `cmd list` | `cmd.list` | методы `[CliCommand]` editor-кода: имя, описание, аргументы со схемой (`required`, `default`, `schema.type`, `schema.csharpType`) |
 | `cmd run <NAME> [--arg NAME=VALUE]… [--args JSON]` | `cmd.run` | вызов; VALUE — JSON или строка. `data.result` — возвращённое значение в JSON. Неизвестная команда — `NOT_FOUND`, неверный или лишний аргумент — `USAGE`, исключение — `RUN_FAILED`; при ошибках компиляции — `COMPILE_ERRORS` (команды не загружены) |
@@ -254,6 +261,22 @@ zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 * `rpc.discover` — список методов с параметрами (по образцу OpenRPC); `editor.status` и `editor.logs` отвечают
   и пока главный поток занят (компиляция, модальный диалог): `updatedMsAgo` показывает возраст снимка состояния.
 
+## Запущенная игра
+
+`zengine run --remote` запускает плеер с флагом `--remote`: игра слушает `127.0.0.1` со своим discovery-файлом
+`Temp/ZEngineRemote.player.json` (рядом с файлом редактора, так что редактор и игра работают одновременно). Без
+`--frames` headless-игра идёт в реальном времени (60 кадров/с), пока её не остановят. Выделенный сервер
+(`run --remote --server`) отвечает так же, только без снимков.
+
+| Команда | Метод | Что делает |
+|---|---|---|
+| `player status` | `player.status` | сцена, кадр, время, `playMode` (`playing`/`paused`), размер кадра; без игры — `running: false` |
+| `player logs [--level L] [--since SEQ] [--limit N]` | `player.logs` | журнал игры (без игры — конец `Logs/player.log`) |
+| `player screenshot <PNG>` | `player.screenshot` | снимок следующего кадра |
+| `player pause` / `resume` / `step [N]` | `player.pause/step` | пауза и пошаговое выполнение |
+| `player stop` | `player.quit` | выход (как `Application.Quit`), ждёт завершения процесса |
+| `scene tree/get/find/create/delete/rename/reparent/duplicate/set-active/set-tag/component …`, `prefab instantiate` с `--game` | `scene.tree`, `object.*`, `component.*`, `prefab.instantiate` | тот же код, что offline и в редакторе, на играющей сцене; ничего не сохраняется, Undo нет, `--dry-run` и `--scene` не поддерживаются |
+
 ## Примеры
 
 ```bat
@@ -278,6 +301,18 @@ zengine -p C:\Games\Demo scene tree --json
 
 Типичный цикл агента: правка (`scene …`, `asset …`, `.cs`-файлы) → `scripts compile` (код 5 — ошибки, их места в
 `errors[]`) → `scene validate` / `project validate` → `run --headless --frames N --screenshot …` → `test run` → `build`.
+
+Игра и производительность:
+
+```bat
+zengine -p C:\Games\Demo run --remote --headless
+zengine -p C:\Games\Demo scene component set Player Rigidbody mass 5 --game
+zengine -p C:\Games\Demo player step 30
+zengine -p C:\Games\Demo player screenshot C:\Temp\frame.png
+zengine -p C:\Games\Demo player stop
+zengine -p C:\Games\Demo bench run --scene Assets/Scenes/Main.scene --out C:\Temp\bench\new
+zengine bench compare C:\Temp\bench\base C:\Temp\bench\new --fail-on-worse
+```
 
 C#-код:
 
@@ -315,6 +350,8 @@ zengine -p C:\Games\Demo editor stop --save
   (`diagnostics` у сборки и общий список для ошибок раскладки); текст для журнала — ошибки первыми, до 100 строк.
 * `tools/apidocs/apidump` вызывает дампер API из `ZEngine.dll` (`ZEngine.ApiDump`) — тот же, что `zengine schema api`.
 * `zengine-player --log-file <path>` и `--no-audio` (без аудиоустройства — тихие автоматические прогоны).
+* `zengine-player --remote [--remote-port N]`: сервер управления в игре и выделенном сервере (см. «Запущенная игра»).
+* `zengine-editor --build <dir> --build-target windows|linux --server-build`: цель и вид сборки вместо Build Settings.
 * `zengine_core::log::set_stdout(false)` выключает копию журнала движка в stdout. `zengine` вызывает её, чтобы
   stdout содержал только результат; предупреждения и ошибки движка, записанные во время команды, попадают
   в `warnings` с префиксом `engine:`.

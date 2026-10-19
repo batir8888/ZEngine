@@ -1,4 +1,6 @@
-//! The discovery file `<project>/Temp/ZEngineRemote.json`: how clients find a running control server.
+//! The discovery files: how clients find a running control server. The editor writes
+//! `<project>/Temp/ZEngineRemote.json`, a game run with `--remote` writes `<project>/Temp/ZEngineRemote.player.json`
+//! (both may run at once).
 //!
 //! `{pid, port, token, kind: "editor"|"player", version, project, startedAt}`. The server writes it when it starts
 //! and deletes it when it stops; a file whose process is gone (a crash) is stale and ignored.
@@ -24,9 +26,15 @@ pub struct Discovery {
     pub started_at: String,
 }
 
-/// `<project>/Temp/ZEngineRemote.json`.
+/// `<project>/Temp/ZEngineRemote.json`, the editor's file.
 pub fn path(root: &Path) -> PathBuf {
-    root.join("Temp").join("ZEngineRemote.json")
+    path_for(root, "editor")
+}
+
+/// The file of a server kind: `ZEngineRemote.json` for the editor, `ZEngineRemote.<kind>.json` otherwise.
+pub fn path_for(root: &Path, kind: &str) -> PathBuf {
+    let name = if kind == "editor" { "ZEngineRemote.json".to_owned() } else { format!("ZEngineRemote.{kind}.json") };
+    root.join("Temp").join(name)
 }
 
 impl Discovery {
@@ -55,9 +63,9 @@ impl Discovery {
         })
     }
 
-    /// Writes the file of `root` (atomically: a temporary file renamed over it).
+    /// Writes the file of `root` for its kind (atomically: a temporary file renamed over it).
     pub fn write(&self, root: &Path) -> std::io::Result<()> {
-        let p = path(root);
+        let p = path_for(root, &self.kind);
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -66,9 +74,14 @@ impl Discovery {
         std::fs::rename(&tmp, &p)
     }
 
-    /// The file of `root` as written, stale or not.
+    /// The editor's file of `root` as written, stale or not.
     pub fn read(root: &Path) -> Option<Discovery> {
-        let text = std::fs::read_to_string(path(root)).ok()?;
+        Discovery::read_kind(root, "editor")
+    }
+
+    /// The file of a server kind, stale or not.
+    pub fn read_kind(root: &Path, kind: &str) -> Option<Discovery> {
+        let text = std::fs::read_to_string(path_for(root, kind)).ok()?;
         Discovery::from_json(&serde_json::from_str(&text).ok()?)
     }
 
@@ -78,15 +91,25 @@ impl Discovery {
     }
 }
 
-/// The running server of the project at `root`, if any (stale files are ignored).
+/// The running editor server of the project at `root`, if any (stale files are ignored).
 pub fn find(root: &Path) -> Option<Discovery> {
-    Discovery::read(root).filter(|d| d.is_live_for(root))
+    find_kind(root, "editor")
 }
 
-/// Deletes the file of `root` if it is the one process `pid` wrote.
+/// The running server of a kind ("editor", "player") of the project at `root`.
+pub fn find_kind(root: &Path, kind: &str) -> Option<Discovery> {
+    Discovery::read_kind(root, kind).filter(|d| d.is_live_for(root))
+}
+
+/// Deletes the editor's file of `root` if it is the one process `pid` wrote.
 pub fn remove(root: &Path, pid: u32) {
-    if Discovery::read(root).is_none_or(|d| d.pid == pid) {
-        let _ = std::fs::remove_file(path(root));
+    remove_kind(root, "editor", pid);
+}
+
+/// Deletes the file of a server kind if it is the one process `pid` wrote.
+pub fn remove_kind(root: &Path, kind: &str, pid: u32) {
+    if Discovery::read_kind(root, kind).is_none_or(|d| d.pid == pid) {
+        let _ = std::fs::remove_file(path_for(root, kind));
     }
 }
 
@@ -182,6 +205,16 @@ mod tests {
         assert!(find(root).is_none(), "a dead process's file is stale");
         remove(root, d.pid);
         assert!(!path(root).exists());
+
+        // A game's file sits next to the editor's.
+        d.pid = std::process::id();
+        d.kind = "player".into();
+        d.write(root).unwrap();
+        assert!(path_for(root, "player").ends_with("ZEngineRemote.player.json"));
+        assert!(find(root).is_none());
+        assert_eq!(find_kind(root, "player"), Some(d.clone()));
+        remove_kind(root, "player", d.pid);
+        assert!(!path_for(root, "player").exists());
     }
 
     #[test]

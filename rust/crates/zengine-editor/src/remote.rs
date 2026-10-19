@@ -339,6 +339,7 @@ impl EditorApp {
             _ => match m.scope {
                 Scope::Editor => self.remote_editor_call(name, &params),
                 Scope::Scripts => self.remote_scripts_call(name, &params),
+                Scope::Player => err(Kind::NotFound, format!("{name} is answered by a running game (`zengine run --remote`), not the editor")),
                 Scope::Scene | Scope::Assets | Scope::Settings => self.remote_data_call(m, &params),
                 Scope::Server => Ok(Report::new(methods::discover())),
             },
@@ -835,6 +836,32 @@ impl EditorApp {
                 let cmd = json!({"cmd": "cliRun", "name": p["name"], "args": p.get("args").cloned().unwrap_or(json!({}))});
                 let (reply, logs) = self.run_script_command(name, &cmd);
                 script_results::cmd_run_report(&reply).map(|r| with_logs(r, logs))
+            }
+            "test.list" => {
+                self.require_loaded_scripts()?;
+                let mode = p["platform"].as_str().unwrap_or("all");
+                if !matches!(mode, "edit" | "play" | "all") {
+                    return err(Kind::Usage, format!("Unknown test platform '{mode}' (edit, play, all)"));
+                }
+                let filter = p["filter"].as_str().unwrap_or("").to_lowercase();
+                let tests: Vec<Json> = zengine_engine::TestSession::list(&self.engine)
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| mode == "all" || t["mode"] == mode)
+                    .filter(|t| filter.is_empty() || t["fullName"].as_str().unwrap_or("").to_lowercase().contains(&filter))
+                    .cloned()
+                    .collect();
+                let mut human: String = tests
+                    .iter()
+                    .map(|t| {
+                        let ignored = t.get("ignored").and_then(Json::as_str).map(|r| format!("  (ignored: {r})"));
+                        let (mode, name) = (t["mode"].as_str().unwrap_or(""), t["fullName"].as_str().unwrap_or(""));
+                        format!("{mode} {name}{}\n", ignored.unwrap_or_default())
+                    })
+                    .collect();
+                human += &format!("{} test(s)", tests.len());
+                Ok(Report::new(json!({"count": tests.len(), "tests": tests})).human(human))
             }
             "schema.script" => {
                 if !self.engine.scripts().ready() {
