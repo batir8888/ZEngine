@@ -26,16 +26,14 @@ pub fn editor_pid(root: &Path) -> Option<u32> {
     r.err()
 }
 
-/// Fails with `PROJECT_LOCKED` when an editor without a control server has the project open (it would overwrite or
-/// miss our changes). With a server, the CLI sends writes through it instead of calling this.
+/// Fails with `PROJECT_LOCKED` when an editor has the project open (it would overwrite or miss our changes).
 pub fn ensure_closed(root: &Path) -> CliResult<()> {
     match editor_pid(root) {
         None => Ok(()),
         Some(pid) => err(
             Kind::ProjectLocked,
             format!(
-                "The project is open in an editor{}; close it, or let the CLI edit through the editor: start it with \
-                 --remote (`zengine editor start`) or enable Preferences > Allow local agents",
+                "The project is open in an editor{}; close it first",
                 if pid != 0 { format!(" (process {pid})") } else { String::new() }
             ),
         ),

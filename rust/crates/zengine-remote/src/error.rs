@@ -115,7 +115,8 @@ impl Kind {
             Kind::ProjectNotFound => "No project at --project / ZENGINE_PROJECT / the current folder or its parents",
             Kind::ProjectInvalid => "The project is damaged or was saved by a newer editor",
             Kind::ProjectLocked => {
-                "The project is open in an editor without its control server; close it, or start it with --remote"
+                "The project is open in an editor; close it first (scene, prefab, asset and settings writes go \
+                 through the editor instead when its control server runs)"
             }
             Kind::CompileErrors => "C# scripts (or shaders) do not compile; diagnostics are in errors[]",
             Kind::TestsFailed => "Tests ran and some failed",

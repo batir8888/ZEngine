@@ -82,8 +82,15 @@ pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Repor
         && let Some(pid) = project::editor_pid(&root)
     {
         let Some(c) = Client::find(&root, call_timeout(g)) else {
-            project::ensure_closed(&root)?;
-            return err(Kind::ProjectLocked, format!("The project is open in an editor (process {pid})"));
+            return err(
+                Kind::ProjectLocked,
+                format!(
+                    "The project is open in an editor{} whose control server is off; close it, or start it with \
+                     --remote (`zengine editor start`) or enable Preferences > Allow local agents, and the change \
+                     goes through the editor",
+                    if pid != 0 { format!(" (process {pid})") } else { String::new() }
+                ),
+            );
         };
         let mut r = live_call(&c, method, params)?;
         r.warnings.push(format!(

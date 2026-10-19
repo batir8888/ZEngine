@@ -77,9 +77,10 @@ fn dialog_name(d: Dialog) -> Option<&'static str> {
 }
 
 impl EditorApp {
-    /// The server runs for `--remote` or the "Allow local agents" preference, never in batch modes.
+    /// The server runs for `--remote`, or for the "Allow local agents" preference in an interactive editor (not in
+    /// batch modes, nor in scripted runs: agents must not write into a throwaway test editor).
     pub fn remote_wanted(&self) -> bool {
-        !self.batch && (self.args.remote || self.prefs.allow_local_agents)
+        !self.batch && (self.args.remote || (self.prefs.allow_local_agents && !self.ephemeral))
     }
 
     /// Starts or stops the server after the preference changed.

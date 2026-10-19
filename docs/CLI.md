@@ -37,7 +37,7 @@
 | 1 | `INTERNAL`, `ALREADY_EXISTS`, `TOOL_MISSING`, `RUN_FAILED`, `CHECKS_FAILED`, `RESOLVE_FAILED`, `UNSAVED_CHANGES` | общая ошибка; уточняет токен (`UNSAVED_CHANGES` — в редакторе несохранённая сцена: `editor stop --save`/`--force`) | нет |
 | 2 | `USAGE` | неверная командная строка | нет |
 | 3 | `PROJECT_NOT_FOUND`, `PROJECT_INVALID` | нет проекта / проект повреждён или новее редактора | нет |
-| 4 | `PROJECT_LOCKED` | проект открыт в редакторе без сервера управления | после закрытия редактора или запуска его с `--remote` |
+| 4 | `PROJECT_LOCKED` | проект открыт в редакторе (для записи `scene`/`prefab`/`asset`/`project settings` — в редакторе без сервера управления) | после закрытия редактора (или запуска его с `--remote` — для этих записей) |
 | 5 | `COMPILE_ERRORS` | скрипты или шейдеры не компилируются; диагностика в `errors[]` и `data.diagnostics` | нет |
 | 6 | `TESTS_FAILED` | тесты выполнены, есть упавшие | нет |
 | 7 | `BUILD_FAILED` | сборка плеера не удалась | нет |
