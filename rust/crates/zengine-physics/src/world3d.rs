@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rapier3d::control::{CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::ShapeCastOptions;
@@ -20,6 +20,7 @@ use rapier3d::prelude::{
     Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape, SoftBodySet, SoftBodyTearEvent,
     TriMeshFlags, Vector,
 };
+use rapier3d::rayon::{ThreadPool, ThreadPoolBuilder};
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{ObjectId, log_warn};
 use zengine_math::{DEG2RAD, Quat, Vec3, cross, dot};
@@ -395,6 +396,31 @@ fn trimesh(mesh: &Mesh, scale: Vec3) -> Option<SharedShape> {
     }
     let flags = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     SharedShape::trimesh_with_flags(verts, idx, flags).ok()
+}
+
+/// Awake bodies from which a step runs its parallel parts on the worker pool. Below, handing work to other threads
+/// costs more than it saves (piles of boxes and spheres: 300 awake bodies break even, 500 step 20 % faster).
+const PARALLEL_BODIES: usize = 256;
+
+/// Worker threads for large steps, shared by every world: half the cores, at most 4 (like the C++ engine's Box3D
+/// workers). `None` when that is a single thread.
+fn worker_pool() -> Option<Arc<ThreadPool>> {
+    static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).min(4);
+        let pool = ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("physics-{i}"));
+        if n >= 2 { pool.build().ok().map(Arc::new) } else { None }
+    })
+    .clone()
+}
+
+thread_local! {
+    /// A pool made of the stepping thread alone: small steps run their parallel parts right there (without a pool
+    /// of its own a step would hand them to rayon's global pool). The thread stays this pool's worker, so rayon work
+    /// started on it later runs there too. `None` on a thread that is already a rayon worker: steps then run in
+    /// that thread's pool.
+    static LOCAL_POOL: Option<Arc<ThreadPool>> =
+        ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok().map(Arc::new);
 }
 
 impl Sim {
@@ -1106,6 +1132,8 @@ impl PhysicsWorld {
             info.velocity_before = fv(sim.w.bodies[info.handle].linvel());
         }
         let collector = Collector::default();
+        let pool = (sim.w.islands.num_active_bodies() >= PARALLEL_BODIES).then(worker_pool).flatten();
+        sim.w.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL.with(Clone::clone)));
         sim.w.step_with_events(&(), &collector);
         if sim.forces {
             sim.forces = false;
