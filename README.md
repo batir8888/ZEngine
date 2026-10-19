@@ -58,9 +58,6 @@
 ## Требования
 
 * Windows 10/11 x64 с GPU Direct3D 12 или Vulkan (основная платформа); Linux и macOS собираются, но пока не проверены
-* Процессор x86-64 с AVX2 (Intel с 2013 года, AMD с 2015-го): сборки под x86-64 нацелены на `x86-64-v3`
-  (`rust/.cargo/config.toml`, 8-канальный SIMD в решателе физики); на более старом процессоре редактор, плеер и
-  `zengine` сообщают об этом и завершаются. То же требование у собранных игр
 * Rust 1.99.1 (`rustup`), .NET 10 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Linux](#linux)

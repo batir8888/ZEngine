@@ -23,7 +23,6 @@ use crate::exit::{CliError, Kind};
 use crate::output::{Format, Out};
 
 fn main() {
-    zengine_core::cpu::require_supported();
     std::process::exit(real_main());
 }
 

@@ -5,22 +5,6 @@ use std::process::{Command, Stdio};
 
 pub use libloading::Library;
 
-/// Exits when the CPU cannot run the build ([`zengine_core::cpu`]), saying so on stderr and, on Windows, in a dialog
-/// (a double-clicked editor or game shows no console); headless runs get no dialog. Call first thing in `main`.
-pub fn require_supported_cpu() {
-    let Some(message) = zengine_core::cpu::unsupported_message() else { return };
-    eprintln!("{message}");
-    #[cfg(windows)]
-    if !std::env::args_os().any(|a| a == "--headless") {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, title) = (wide(&message), wide("ZEngine"));
-        // SAFETY: NUL-terminated UTF-16 strings that outlive the call; no owner window.
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
-    }
-    std::process::exit(1);
-}
-
 /// Full path of the running executable.
 pub fn executable_path() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
