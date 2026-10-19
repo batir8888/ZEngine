@@ -121,6 +121,10 @@ headless-режиме, без окна и swap chain (`--headless --bench out.js
 Сборка на Linux (x86_64, X11 или Wayland, GPU с Vulkan) пока не проверялась на реальной машине — если что-то
 не собирается, это ожидаемо, сообщайте.
 
+Быстрый путь — `scripts/build-linux.sh`: проверяет инструменты и заголовки, скачивает DXC в `rust/.dxc` и собирает
+release (`--debug`, `--test` — ещё и тесты, `--dist [папка]` — переносимая папка как у `dist.ps1`, без `pwsh`;
+`--help` — все флаги). Системные пакеты (шаг 1) и Rust (шаг 2) скрипт не ставит. Ниже — то же вручную.
+
 1. Системные пакеты: компилятор C и `pkg-config`, заголовки ALSA (звук, cpal) и libudev (геймпады, gilrs),
    драйвер Vulkan. Debian / Ubuntu:
 
@@ -138,10 +142,10 @@ headless-режиме, без окна и swap chain (`--headless --bench out.js
 2. Rust через [rustup](https://rustup.rs); нужная версия (1.99.1) подтянется сама по `rust/rust-toolchain.toml`.
 3. DXC с выводом SPIR-V: из того же релиза, что берёт `scripts/fetch-dxc.ps1`
    ([v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)), скачайте архив
-   `linux_dxc_*.x86_64.tar.gz` и распакуйте в `rust/.dxc`, чтобы получилось `rust/.dxc/bin/dxc`:
+   `linux_dxc_*.x86_x64.tar.gz` и распакуйте в `rust/.dxc`, чтобы получилось `rust/.dxc/bin/dxc`:
 
    ```bash
-   mkdir -p rust/.dxc && tar -xzf ~/Downloads/linux_dxc_*.x86_64.tar.gz -C rust/.dxc
+   mkdir -p rust/.dxc && tar -xzf ~/Downloads/linux_dxc_*.x86_x64.tar.gz -C rust/.dxc
    ```
 
    Вместо этого можно указать путь к `dxc` в переменной `ZENGINE_DXC` или положить его в `PATH`.
