@@ -26,7 +26,7 @@ pub use solution::{
 };
 pub use system::{
     AnimationEventArgs, CollisionEvent, ScriptFieldInfo, ScriptSystem, ScriptableClass, UiEvent, call_managed,
-    compile_project_with, find_scriptable,
+    compile_diagnostics, compile_project_with, compile_result_diagnostics, find_scriptable,
 };
 pub use templates::{
     ScriptTemplate, create_from_template, create_script_asset, expand_script_template, script_templates,

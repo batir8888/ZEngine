@@ -339,11 +339,20 @@
    - live-ветки `scene/prefab/asset/project` (O/L);
    - `profile capture`;
    - `run --remote`.
-4. **Скрипты:**
+4. **Скрипты** (сделано, с отличиями от плана ниже):
    - `scripts compile` с JSON-диагностикой и снятием лимитов;
    - `scripts eval`, `scripts new/solution`, `schema script`;
    - `[CliCommand]` + `cmd list/run`;
    - `schema api`.
+
+   Как сделано:
+   - полный список диагностик идёт через манифест `Assemblies.json` (у каждой сборки — свои ошибки и предупреждения,
+     их сохраняют и неизменённые сборки), а не через буфер `CompileProject`: буфер 64 KB и текст журнала (до 100
+     строк, теперь ошибки первыми) остались, но агенты их больше не читают;
+   - вместо флагов `--cli-command`/`--compile-scripts` у редактора один общий `--rpc <метод> --rpc-params --rpc-result`:
+     скрытый редактор выполняет метод сервера тем же кодом, что и живой;
+   - у `[CliCommand]` нет параметра `MainThread`: команды всегда выполняются на главном потоке;
+   - `scripts eval` компилирует фрагмент тем же Roslyn (`Microsoft.CodeAnalysis.CSharp`), без пакета Scripting.
 5. **Агенты и документация:**
    - `skill show/install`, `AGENTS.md`;
    - `docs/CLI.md` (генерируется из `zengine commands --json`);

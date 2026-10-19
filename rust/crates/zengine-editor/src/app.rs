@@ -379,6 +379,11 @@ pub struct Args {
     pub remote: bool,
     /// `--remote-port N`: its port (default: a free one); implies `--remote`.
     pub remote_port: u16,
+    /// `--rpc <method>`: run one control-server method on the project's C# code without a window, then exit
+    /// (`--rpc-params <json>`, `--rpc-result <file>`: the JSON-RPC response; see `remote.rs`).
+    pub rpc: String,
+    pub rpc_params: String,
+    pub rpc_result: PathBuf,
 }
 
 impl Args {
@@ -419,6 +424,9 @@ impl Args {
                 "--execute-method" | "-executeMethod" => a.execute_method = next(),
                 "--select" => a.select = next(),
                 "--remote" => a.remote = true,
+                "--rpc" => a.rpc = next(),
+                "--rpc-params" => a.rpc_params = next(),
+                "--rpc-result" => a.rpc_result = next().into(),
                 "--remote-port" => {
                     a.remote = true;
                     a.remote_port = next().parse().unwrap_or(0);
@@ -927,11 +935,14 @@ impl EditorApp {
         //   zengine-editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
         //                [--test-results file.xml]          exit code: 0 passed, 2 failed tests, 3 could not run
         //   zengine-editor --project <dir> --execute-method Namespace.Class.Method   (exit code from EditorApplication.Exit)
+        //   zengine-editor --project <dir> --rpc scripts.eval --rpc-params '{"code":"1+2"}' --rpc-result out.json
+        //                (a method on the C# code, as the control server runs it; exit code: the zengine CLI's)
         let a = self.args.clone();
         if !a.build.as_os_str().is_empty()
             || !a.create_project.as_os_str().is_empty()
             || a.run_tests
             || !a.execute_method.is_empty()
+            || !a.rpc.is_empty()
         {
             self.batch = true;
             self.ephemeral = true;
@@ -957,6 +968,9 @@ impl EditorApp {
         }
         if !a.execute_method.is_empty() {
             return self.run_execute_method_batch(&project);
+        }
+        if !a.rpc.is_empty() {
+            return self.run_rpc_batch(&project);
         }
         if !a.build.as_os_str().is_empty() {
             if project.as_os_str().is_empty() || !self.open_project(&project) {

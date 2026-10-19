@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::json;
 use zengine_core::Json;
 
-use crate::cli::{BuildCmd, BuildSub, EditorCmd, Global, RunArgs, ScriptsCmd, TestCmd, TestPlatform};
+use crate::cli::{BuildCmd, BuildSub, EditorCmd, Global, RunArgs, TestCmd, TestPlatform};
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::{Out, Report};
 use crate::project;
@@ -324,8 +324,7 @@ pub fn parse_nunit(xml: &str) -> Json {
 
 // ------------------------------------------------------------------------------------------------ scripts exec
 
-pub fn scripts(g: &Global, s: &ScriptsCmd, out: &Out) -> CliResult<Report> {
-    let ScriptsCmd::Exec { method } = s;
+pub fn scripts_exec(g: &Global, method: &str, out: &Out) -> CliResult<Report> {
     let root = project::find(g.project.as_deref())?;
     project::ensure_closed(&root)?;
     let editor = spawn::find_tool(Tool::Editor, g.editor.as_deref())?;
@@ -344,6 +343,55 @@ pub fn scripts(g: &Global, s: &ScriptsCmd, out: &Out) -> CliResult<Report> {
         1 => Err(CliError::new(Kind::RunFailed, first_error(&run, &format!("{method} failed"))).with_data(data)),
         n => Err(CliError::new(Kind::RunFailed, format!("{method} called EditorApplication.Exit({n})")).with_data(data)),
     }
+}
+
+// ------------------------------------------------------------------------------------------------ rpc
+
+/// Runs a control-server method on the project's C# code in a hidden editor: `zengine-editor --rpc <method>
+/// --rpc-params @<file> --rpc-result <file>`, which opens the project, answers like a running editor and exits.
+pub fn rpc(g: &Global, root: &Path, method: &str, params: &Json, out: &Out) -> CliResult<Report> {
+    let editor = spawn::find_tool(Tool::Editor, g.editor.as_deref())?;
+    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let base = std::env::temp_dir().join(format!("zengine-rpc-{}-{stamp}", std::process::id()));
+    let (params_file, result_file) = (base.with_extension("params.json"), base.with_extension("result.json"));
+    std::fs::write(&params_file, params.to_string())
+        .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", params_file.display())))?;
+    let mut args = base_args(g, root);
+    args.extend(["--rpc".into(), method.into(), "--rpc-params".into()]);
+    let mut at = OsString::from("@");
+    at.push(&params_file);
+    args.push(at);
+    args.extend(["--rpc-result".into(), result_file.clone().into_os_string()]);
+    out.progress(&format!("Opening the project in a hidden editor for {method}"));
+    let run = spawn::run(out, &editor, &args, &[], timeout(g));
+    let _ = std::fs::remove_file(&params_file);
+    let answer = zengine_core::files::read_text_file(&result_file).ok();
+    let _ = std::fs::remove_file(&result_file);
+    let run = run?;
+    if let Some(resp) = answer.as_deref().and_then(|t| serde_json::from_str::<Json>(t).ok()) {
+        // The log the code wrote was the child's log, already passed on.
+        let strip = |d: &mut Json| {
+            if let Json::Object(o) = d {
+                o.remove("logs");
+            }
+        };
+        return match zengine_remote::protocol::parse_response(&resp) {
+            Ok(mut r) => {
+                strip(&mut r.data);
+                Ok(r)
+            }
+            Err(mut e) => {
+                if let Some(d) = e.data.as_deref_mut() {
+                    strip(d);
+                }
+                Err(e)
+            }
+        };
+    }
+    // The editor ended without an answer (crash, bad project).
+    let kind = if run.code == 2 || run.code == 3 { Kind::ProjectInvalid } else { Kind::RunFailed };
+    Err(CliError::new(kind, first_error(&run, &format!("The editor exited with code {} without an answer", run.code)))
+        .with_data(json!({"method": method, "exitCode": run.code})))
 }
 
 // ------------------------------------------------------------------------------------------------ run

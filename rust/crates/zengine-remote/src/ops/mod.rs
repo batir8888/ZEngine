@@ -103,6 +103,7 @@ pub fn run_offline(root: &Path, method: &str, params: &Json) -> CliResult<Report
         Scope::Editor | Scope::Server => {
             err(Kind::Unreachable, format!("{method} needs a running editor (`zengine editor start`)"))
         }
+        Scope::Scripts => err(Kind::Unreachable, format!("{method} runs in an editor (live, or `zengine-editor --rpc`)")),
     }
 }
 

@@ -3,17 +3,124 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
 namespace ZEngine
 {
+    // One compiler or assembly-layout message. The manifest (Assemblies.json) keeps them per assembly, so warnings of
+    // assemblies reused from the previous build are still reported, and tools read the full list from there (the text
+    // returned to the host is capped).
+    internal sealed class CompileDiagnostic
+    {
+        public string File = "";        // project-relative source or .asmdef path; "" without a location
+        public int Line, Col, EndLine, EndCol;   // 1-based; 0 without a location
+        public string Severity = "error";        // error | warning
+        public string Id = "";
+        public string Message = "";
+        public string Assembly = "";
+
+        public bool IsError => Severity == "error";
+
+        public string Text
+        {
+            get
+            {
+                string where = Line > 0 ? $"{File}({Line},{Col})" : File.Length > 0 ? File : Assembly;
+                return $"{where}: {Severity} {Id}: {Message}";
+            }
+        }
+
+        static readonly Regex s_text = new(@"^(?<file>.*?)(\((?<line>\d+),(?<col>\d+)\))?: (?<sev>error|warning) (?<id>[A-Za-z]+\d+): (?<msg>.*)$", RegexOptions.Singleline);
+
+        // A diagnostic in the text form ("path(1,2): error ID: message", "path: error ID: message"), else an error with
+        // the whole text as its message.
+        internal static CompileDiagnostic Parse(string text, string assembly)
+        {
+            Match m = s_text.Match(text.Trim());
+            if (!m.Success) return new CompileDiagnostic { Message = text.Trim(), Assembly = assembly, Id = "ZENGINE0000" };
+            var d = new CompileDiagnostic
+            {
+                File = m.Groups["file"].Value,
+                Severity = m.Groups["sev"].Value,
+                Id = m.Groups["id"].Value,
+                Message = m.Groups["msg"].Value,
+                Assembly = assembly,
+            };
+            if (m.Groups["line"].Success)
+            {
+                d.Line = d.EndLine = int.Parse(m.Groups["line"].Value);
+                d.Col = d.EndCol = int.Parse(m.Groups["col"].Value);
+            }
+            return d;
+        }
+
+        internal static CompileDiagnostic FromRoslyn(Diagnostic r, string assembly)
+        {
+            var d = new CompileDiagnostic
+            {
+                Severity = r.Severity == DiagnosticSeverity.Error ? "error" : "warning",
+                Id = r.Id,
+                Message = r.GetMessage(),
+                Assembly = assembly,
+            };
+            if (r.Location.IsInSource)
+            {
+                FileLinePositionSpan span = r.Location.GetMappedLineSpan();
+                d.File = span.Path;
+                d.Line = span.StartLinePosition.Line + 1;
+                d.Col = span.StartLinePosition.Character + 1;
+                d.EndLine = span.EndLinePosition.Line + 1;
+                d.EndCol = span.EndLinePosition.Character + 1;
+            }
+            return d;
+        }
+
+        internal void Write(Utf8JsonWriter w)
+        {
+            w.WriteStartObject();
+            w.WriteString("file", File);
+            w.WriteNumber("line", Line);
+            w.WriteNumber("col", Col);
+            w.WriteNumber("endLine", EndLine);
+            w.WriteNumber("endCol", EndCol);
+            w.WriteString("severity", Severity);
+            w.WriteString("id", Id);
+            w.WriteString("message", Message);
+            w.WriteString("assembly", Assembly);
+            w.WriteEndObject();
+        }
+
+        internal static CompileDiagnostic Read(JsonElement e)
+        {
+            string S(string k) => e.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+            int N(string k) => e.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;
+            return new CompileDiagnostic
+            {
+                File = S("file"), Line = N("line"), Col = N("col"), EndLine = N("endLine"), EndCol = N("endCol"),
+                Severity = S("severity"), Id = S("id"), Message = S("message"), Assembly = S("assembly"),
+            };
+        }
+
+        // The text returned to the host: errors first, at most `max` entries.
+        internal static string Format(IEnumerable<CompileDiagnostic> all, int max = 100)
+        {
+            var sorted = all.Where(d => d.IsError).Concat(all.Where(d => !d.IsError)).ToList();
+            var sb = new StringBuilder();
+            foreach (CompileDiagnostic d in sorted.Take(max)) sb.AppendLine(d.Text);
+            if (sorted.Count > max) sb.AppendLine($"... ({sorted.Count - max} more diagnostics omitted)");
+            return sb.ToString().TrimEnd();
+        }
+    }
+
     // Compiles Assets/**/*.cs with Roslyn (C# 14, .NET 10 APIs) into script assemblies (see AssemblyLayout).
     internal static class ScriptCompiler
     {
         static List<MetadataReference>? s_refs;
 
-        static List<MetadataReference> References()
+        internal static List<MetadataReference> References()
         {
             if (s_refs != null) return s_refs;
             var refs = new List<MetadataReference>();
@@ -52,7 +159,9 @@ namespace ZEngine
         // Assemblies whose sources, settings and references did not change are reused from the previous build.
         internal static bool CompileProject(string projectRoot, string outDir, string platform, IEnumerable<string> userDefines, out string diagnostics)
         {
-            var sb = new StringBuilder();
+            var general = new List<CompileDiagnostic>();   // without an assembly: layout errors, compiler failure
+            var perUnit = new Dictionary<string, List<CompileDiagnostic>>(StringComparer.Ordinal);
+            IEnumerable<CompileDiagnostic> All() => general.Concat(perUnit.Values.SelectMany(l => l));
             try
             {
                 bool linuxTarget = platform == AssemblyLayout.LinuxPlayerPlatform || (platform == AssemblyLayout.EditorPlatform && OperatingSystem.IsLinux());
@@ -66,24 +175,29 @@ namespace ZEngine
                 var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
                 if (layout.Errors.Count > 0)
                 {
-                    foreach (string e in layout.Errors) sb.AppendLine(e);
-                    AssemblyLayout.WriteManifest(outDir, platform, layout, hashes);
-                    diagnostics = sb.ToString().TrimEnd();
+                    foreach (string e in layout.Errors) general.Add(CompileDiagnostic.Parse(e, ""));
+                    AssemblyLayout.WriteManifest(outDir, platform, layout, hashes, false, general, perUnit);
+                    diagnostics = CompileDiagnostic.Format(All());
                     return false;
                 }
 
                 Dictionary<string, string> previous = AssemblyLayout.ReadHashes(outDir);
+                Dictionary<string, List<CompileDiagnostic>> previousDiags = AssemblyLayout.ReadDiagnostics(outDir);
                 var images = new Dictionary<string, byte[]>(StringComparer.Ordinal);
                 var failed = new HashSet<string>(StringComparer.Ordinal);
                 bool ok = true;
-                int shown = 0;
                 foreach (AssemblyLayout.Unit u in layout.Units)
                 {
                     if (u.Excluded) continue;
+                    var unitDiags = perUnit[u.Name] = new List<CompileDiagnostic>();
                     string? broken = u.References.FirstOrDefault(r => failed.Contains(r));
                     if (broken != null)
                     {
-                        sb.AppendLine($"{u.DefinitionFile ?? u.Name}: error ZENGINE0008: '{u.Name}' was not compiled because '{broken}' has errors");
+                        unitDiags.Add(new CompileDiagnostic
+                        {
+                            File = u.DefinitionFile ?? "", Severity = "error", Id = "ZENGINE0008", Assembly = u.Name,
+                            Message = $"'{u.Name}' was not compiled because '{broken}' has errors",
+                        });
                         failed.Add(u.Name);
                         ok = false;
                         continue;
@@ -95,6 +209,7 @@ namespace ZEngine
                     {
                         images[u.Name] = File.ReadAllBytes(dll);
                         hashes[u.Name] = hash;
+                        if (previousDiags.TryGetValue(u.Name, out List<CompileDiagnostic>? kept)) unitDiags.AddRange(kept);   // its warnings
                         continue;
                     }
 
@@ -123,16 +238,7 @@ namespace ZEngine
                     var emit = compilation.Emit(pe, pdb, options: new Microsoft.CodeAnalysis.Emit.EmitOptions(
                         debugInformationFormat: Microsoft.CodeAnalysis.Emit.DebugInformationFormat.PortablePdb));
                     foreach (Diagnostic d in emit.Diagnostics)
-                    {
-                        if (d.Severity < DiagnosticSeverity.Warning) continue;
-                        if (shown++ >= 100) { if (shown == 101) sb.AppendLine("... (more diagnostics omitted)"); continue; }
-                        FileLinePositionSpan span = d.Location.GetLineSpan();
-                        string sev = d.Severity == DiagnosticSeverity.Error ? "error" : "warning";
-                        if (d.Location.IsInSource)
-                            sb.AppendLine($"{span.Path}({span.StartLinePosition.Line + 1},{span.StartLinePosition.Character + 1}): {sev} {d.Id}: {d.GetMessage()}");
-                        else
-                            sb.AppendLine($"{u.Name}: {sev} {d.Id}: {d.GetMessage()}");
-                    }
+                        if (d.Severity >= DiagnosticSeverity.Warning) unitDiags.Add(CompileDiagnostic.FromRoslyn(d, u.Name));
                     if (!emit.Success)
                     {
                         failed.Add(u.Name);
@@ -155,13 +261,14 @@ namespace ZEngine
                     if ((ext == ".dll" || ext == ".pdb") && !keep.Contains(Path.GetFileNameWithoutExtension(f)))
                         try { File.Delete(f); } catch (Exception) { }
                 }
-                AssemblyLayout.WriteManifest(outDir, platform, layout, hashes);
-                diagnostics = sb.ToString().TrimEnd();
+                AssemblyLayout.WriteManifest(outDir, platform, layout, hashes, ok, general, perUnit);
+                diagnostics = CompileDiagnostic.Format(All());
                 return ok;
             }
             catch (Exception e)
             {
-                diagnostics = sb + "compiler failure: " + e;
+                general.Add(new CompileDiagnostic { Id = "ZENGINE0000", Message = "compiler failure: " + e });
+                diagnostics = CompileDiagnostic.Format(All());
                 return false;
             }
         }

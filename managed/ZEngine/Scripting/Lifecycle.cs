@@ -275,6 +275,16 @@ namespace ZEngine
                     return "{}";
                 case "executeMethod":
                     return ZEngineEditor.EditorHost.ExecuteMethod(root.GetProperty("method").GetString() ?? "");
+                // ---- `zengine` CLI ----
+                case "eval":
+                    return ScriptEval.Run(root.TryGetProperty("code", out JsonElement code) ? code.GetString() ?? "" : "");
+                case "cliList":
+                    return ZEngineEditor.CliHost.List();
+                case "cliRun":
+                    return ZEngineEditor.CliHost.Run(root);
+                case "apiDump":
+                    return ApiDump.Json(root.TryGetProperty("projectCode", out JsonElement pc) && pc.ValueKind == JsonValueKind.True,
+                                        root.TryGetProperty("filter", out JsonElement flt) && flt.ValueKind == JsonValueKind.String ? flt.GetString() ?? "" : "");
                 default: return "{\"error\":\"unknown command\"}";
             }
         }

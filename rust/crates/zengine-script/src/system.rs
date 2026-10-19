@@ -383,6 +383,44 @@ pub fn compile_project_with(
     if ok != 0 { Ok(text) } else { Err(text) }
 }
 
+/// Every error and warning of the last compilation into `out_dir`, errors first, from its manifest
+/// (`Assemblies.json`; the text [`compile_project_with`] returns is capped): `{file, line, col, endLine, endCol,
+/// severity, id, message, assembly}`, with 0 for the position of messages without a location. Assemblies reused
+/// unchanged keep the warnings of the compilation that built them. `None` without a manifest.
+pub fn compile_diagnostics(out_dir: &Path) -> Option<Vec<Json>> {
+    let text = zengine_core::files::read_text_file(out_dir.join("Assemblies.json")).ok()?;
+    let doc: Json = serde_json::from_str(&text).ok()?;
+    let mut all: Vec<Json> = doc.get("diagnostics").and_then(Json::as_array).cloned().unwrap_or_default();
+    for a in doc.get("assemblies").and_then(Json::as_array).into_iter().flatten() {
+        all.extend(a.get("diagnostics").and_then(Json::as_array).into_iter().flatten().cloned());
+    }
+    let is_error = |d: &Json| d.get("severity").and_then(Json::as_str) == Some("error");
+    let (mut errors, warnings): (Vec<Json>, Vec<Json>) = all.into_iter().partition(is_error);
+    errors.extend(warnings);
+    Some(errors)
+}
+
+/// The diagnostics of a compilation that ended with `ok` and the host text `text` ([`compile_diagnostics`]); a failure
+/// the manifest does not explain (the compiled code could not be loaded, the compiler crashed, no .NET runtime) adds
+/// one error carrying the text.
+pub fn compile_result_diagnostics(out_dir: &Path, ok: bool, text: &str) -> Vec<Json> {
+    let mut list = compile_diagnostics(out_dir).unwrap_or_default();
+    let has_error = list.iter().any(|d| d.get("severity").and_then(Json::as_str) == Some("error"));
+    if !ok && !has_error {
+        let message = if text.trim().is_empty() { "the compiler reported failure without diagnostics" } else { text.trim() };
+        list.insert(
+            0,
+            json!({"file": "", "line": 0, "col": 0, "endLine": 0, "endCol": 0, "severity": "error",
+                   "id": "ZENGINE0000", "message": message, "assembly": ""}),
+        );
+    }
+    if ok {
+        // A stale manifest of an earlier, failed compilation.
+        list.retain(|d| d.get("severity").and_then(Json::as_str) != Some("error"));
+    }
+    list
+}
+
 /// [`ScriptSystem::call`] through a copy of the managed function table, for callers that cannot reach the script
 /// system (asset database hooks, which must be `Send`). Null when unavailable or the reply is not JSON.
 pub fn call_managed(api: &ManagedApi, command: &Json) -> Json {

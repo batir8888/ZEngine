@@ -738,7 +738,7 @@ impl EditorApp {
         });
     }
 
-    fn script_call(&self, cmd: &Json) -> Json {
+    pub(crate) fn script_call(&self, cmd: &Json) -> Json {
         self.sync_service_mirror();
         self.engine.scripts().call(cmd)
     }

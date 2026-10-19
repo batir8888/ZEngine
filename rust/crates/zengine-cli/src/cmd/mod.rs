@@ -9,6 +9,7 @@ mod prefab;
 mod project;
 mod scene;
 mod schema;
+mod scripts;
 mod shader;
 
 
@@ -47,7 +48,8 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Project(p) => project::run(g, p, out),
         Cmd::Build(b) => batch::build(g, b, out),
         Cmd::Test(t) => batch::test(g, t, out),
-        Cmd::Scripts(s) => batch::scripts(g, s, out),
+        Cmd::Scripts(s) => scripts::run(g, s, out),
+        Cmd::Custom(c) => scripts::custom(g, c, out),
         Cmd::Run(r) => batch::run_player(g, r, out),
         Cmd::Editor(e) => live::editor(g, e, out),
         Cmd::Play(c) => live::play(g, c),
@@ -55,7 +57,7 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Scene(c) => scene::run(g, c, out),
         Cmd::Prefab(c) => prefab::run(g, c),
         Cmd::Asset(c) => asset::run(g, c),
-        Cmd::Schema(c) => schema::run(c),
+        Cmd::Schema(c) => schema::run(g, c, out),
         Cmd::Package(c) => package::run(g, c),
         Cmd::Shader(c) => shader::run(g, c, out),
     }

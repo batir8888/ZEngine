@@ -84,6 +84,32 @@ pub const META: &[Meta] = &[
         writes: true,
         errors: &[P, ProjectLocked, CompileErrors, NotFound, RunFailed, ToolMissing, Timeout],
     },
+    Meta {
+        path: "scripts compile",
+        mode: Batch,
+        writes: false,
+        errors: &[P, ProjectInvalid, ProjectLocked, CompileErrors, ToolMissing, Timeout],
+    },
+    Meta {
+        path: "scripts eval",
+        mode: Batch,
+        writes: true,
+        errors: &[P, ProjectInvalid, ProjectLocked, CompileErrors, RunFailed, ToolMissing, Timeout],
+    },
+    Meta { path: "scripts new", mode: Offline, writes: true, errors: &[P, ProjectLocked, AlreadyExists, NotFound] },
+    Meta { path: "scripts solution", mode: Offline, writes: true, errors: &[P, ToolMissing] },
+    Meta {
+        path: "cmd list",
+        mode: Batch,
+        writes: false,
+        errors: &[P, ProjectInvalid, ProjectLocked, CompileErrors, ToolMissing, Timeout],
+    },
+    Meta {
+        path: "cmd run",
+        mode: Batch,
+        writes: true,
+        errors: &[P, ProjectInvalid, ProjectLocked, CompileErrors, NotFound, RunFailed, ToolMissing, Timeout],
+    },
     Meta { path: "run", mode: Batch, writes: false, errors: &[P, CompileErrors, RunFailed, ToolMissing, Timeout] },
     Meta {
         path: "editor script",
@@ -222,6 +248,13 @@ pub const META: &[Meta] = &[
     Meta { path: "schema components", mode: Offline, writes: false, errors: &[] },
     Meta { path: "schema component", mode: Offline, writes: false, errors: &[NotFound] },
     Meta { path: "schema scene", mode: Offline, writes: false, errors: &[] },
+    Meta {
+        path: "schema script",
+        mode: Batch,
+        writes: false,
+        errors: &[P, ProjectInvalid, ProjectLocked, NotFound, ToolMissing, Timeout],
+    },
+    Meta { path: "schema api", mode: Batch, writes: false, errors: &[P, ProjectInvalid, ProjectLocked, ToolMissing, Timeout] },
     Meta { path: "package list", mode: Offline, writes: false, errors: &[P] },
     Meta { path: "package add", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ResolveFailed] },
     Meta { path: "package remove", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ResolveFailed] },
@@ -337,6 +370,13 @@ pub const RPC: &[(&str, &str)] = &[
     ("play step", "play.step"),
     ("play status", "play.status"),
     ("profile capture", "profile.capture"),
+    ("scripts compile", "scripts.compile"),
+    ("scripts eval", "scripts.eval"),
+    ("scripts new", "scripts.new"),
+    ("cmd list", "cmd.list"),
+    ("cmd run", "cmd.run"),
+    ("schema script", "schema.script"),
+    ("schema api", "schema.api"),
 ];
 
 /// The control-server method of a command.
@@ -417,8 +457,8 @@ pub fn manifest() -> Json {
             let mut errors: Vec<&str> = vec![Kind::Usage.token(), Kind::Internal.token()];
             errors.extend(m.errors.iter().map(|k| k.token()));
             let method = rpc(m.path);
-            if method.is_some() && m.mode == Mode::Offline {
-                // Through the editor: with --live, and for writes while it has the project open.
+            if method.is_some() && matches!(m.mode, Mode::Offline | Mode::Batch) {
+                // Through the editor: with --live, and while it has the project open.
                 for k in [Kind::Unreachable, Kind::RemoteDisabled, Kind::Timeout] {
                     if !errors.contains(&k.token()) {
                         errors.push(k.token());

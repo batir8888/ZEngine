@@ -107,6 +107,33 @@ pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Repor
     ops::run_offline(&root, method, &params)
 }
 
+/// Runs a method on the project's C# code (`scripts compile/eval`, `cmd ...`, `schema script/api`): in the running
+/// editor with `--live`, or whenever one has the project open (with its control server on; else `PROJECT_LOCKED`),
+/// otherwise in a hidden editor started for this call ([`super::batch::rpc`]).
+pub fn run_scripts_method(g: &Global, method: &str, params: Json, out: &Out) -> CliResult<Report> {
+    let root = project::find(g.project.as_deref())?;
+    if g.live {
+        let c = client(g, &root)?;
+        return live_call(&c, method, params);
+    }
+    if let Some(pid) = project::editor_pid(&root) {
+        let Some(c) = Client::find(&root, call_timeout(g)) else {
+            return err(
+                Kind::ProjectLocked,
+                format!(
+                    "The project is open in an editor{} whose control server is off; close it, or start it with \
+                     --remote (`zengine editor start`) or enable Preferences > Allow local agents, and the command \
+                     runs in that editor",
+                    if pid != 0 { format!(" (process {pid})") } else { String::new() }
+                ),
+            );
+        };
+        out.progress(&format!("Running {method} in the open editor (process {})", c.discovery.pid));
+        return live_call(&c, method, params);
+    }
+    super::batch::rpc(g, &root, method, &params, out)
+}
+
 /// Waits until the editor answers `editor.status` with `ready` (or only answers, `ready_too` false).
 fn wait_status(root: &Path, pid: Option<u32>, ready_too: bool, deadline: Instant) -> CliResult<(Client, Report)> {
     let mut last = String::from("no control server yet");

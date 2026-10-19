@@ -61,6 +61,10 @@ namespace ZEngine
         static ScriptLoadContext? s_alc;
         static readonly List<Assembly> s_assemblies = new();   // loaded script assemblies, dependency order
         internal static IReadOnlyList<Assembly> Assemblies => s_assemblies;
+        // The image each loaded assembly came from (they are loaded from memory: code compiled against them, such as
+        // `scripts eval` snippets, references these bytes).
+        static readonly Dictionary<Assembly, byte[]> s_images = new();
+        internal static byte[]? Image(Assembly a) => s_images.TryGetValue(a, out byte[]? b) ? b : null;
 
         // Every type of the loaded script assemblies.
         internal static IEnumerable<Type> UserTypes()
@@ -166,7 +170,8 @@ namespace ZEngine
                 foreach (string file in files)
                 {
                     string pdbPath = Path.ChangeExtension(file, ".pdb");
-                    using var ms = new MemoryStream(File.ReadAllBytes(file));
+                    byte[] image = File.ReadAllBytes(file);
+                    using var ms = new MemoryStream(image);
                     Assembly asm;
                     if (File.Exists(pdbPath))
                     {
@@ -175,6 +180,7 @@ namespace ZEngine
                     }
                     else asm = alc.LoadFromStream(ms);
                     alc.Scripts[asm.GetName().Name ?? Path.GetFileNameWithoutExtension(file)] = asm;
+                    s_images[asm] = image;
                     loaded.Add(asm);
                 }
                 s_alc = alc;
@@ -221,6 +227,7 @@ namespace ZEngine
             s_types.Clear();
             s_assetTypes.Clear();
             s_assemblies.Clear();
+            s_images.Clear();
             s_pendingRefs.Clear();
             s_scheduled.Clear();
             foreach (ScriptInstance i in s_byComp.Values) i.Destroyed = true;

@@ -4,10 +4,12 @@
 (`project …`, `scene …`, `prefab …`, `asset …`, `schema …`, `package …`, `shader …`), запускает
 `zengine-editor` / `zengine-player` дочерним процессом (`build`, `test run`, `scripts exec`, `run`,
 `editor script`) или управляет запущенным редактором через его сервер управления (`editor …`, `play …`, `profile …`,
-`--live`) и переводит результат в общий формат.
+`--live`) и переводит результат в общий формат. Команды на C#-коде проекта (`scripts compile/eval`, `cmd …`,
+`schema script/api`) выполняются в запущенном редакторе, а без него — в скрытом редакторе, который CLI запускает
+на один вызов.
 
-Полный план развития (`scripts eval`, `[CliCommand]`, skill для агентов) — в [CLI-PLAN.md](CLI-PLAN.md).
-Сейчас реализованы этапы 1–3 (каркас, offline-данные, сервер управления).
+Полный план развития (skill для агентов, бенчмарки) — в [CLI-PLAN.md](CLI-PLAN.md).
+Сейчас реализованы этапы 1–4 (каркас, offline-данные, сервер управления, C#-код проекта).
 
 ## Контракт вывода
 
@@ -80,6 +82,7 @@
 | `build targets` | offline | доступные цели (только платформа этой машины) |
 | `test run [--platform edit\|play\|all] [--filter TEXT] [--results FILE]` | batch | тесты проекта; `data.summary` и `data.failures` с сообщениями и стеком, NUnit XML на диске |
 | `scripts exec <Namespace.Class.Method>` | batch | статический метод editor-кода (`--execute-method`) |
+| `scripts compile`, `scripts eval`, `scripts new`, `scripts solution`, `cmd list/run`, `schema script/api` | batch/live, offline | C#-код проекта — см. раздел ниже |
 | `run [--headless --frames N] [--screenshot PNG] [--size WxH] [--scene S] [--server] [--env K=V]…` | batch | игра в плеере. Скрипты по умолчанию компилируются заново (`--no-compile` — взять собранные), headless-запуск идёт без звука (`--audio` включает). `data.logErrors` — ошибки из журнала игры |
 | `editor script <FILE> [--window] [--scene S]` | batch | test-script редактора (`{"steps":[...]}`) в скрытом окне; `data.screenshots` — записанные снимки |
 
@@ -166,6 +169,50 @@
 Так CLI и редактор не перезаписывают файлы друг друга. `build`, `test run`, `scripts exec`, `editor script` и
 `package …` при открытом редакторе по-прежнему отказываются работать.
 
+## C#-код проекта
+
+Компиляции, фрагментам кода и `[CliCommand]` нужен .NET-рантайм редактора. Если редактор открыт с сервером
+управления (или передан `--live`), команда выполняется в нём: видит его загруженный код и открытую сцену, правка
+сцены — один шаг Undo `Agent: <метод>`. Если редактор открыт без сервера — `PROJECT_LOCKED`. Если редактора нет,
+CLI запускает скрытый `zengine-editor --project P --rpc <метод> --rpc-params @файл --rpc-result файл`: он открывает
+проект (и компилирует скрипты), выполняет метод тем же кодом, что и сервер, пишет ответ JSON-RPC и выходит. Изменения
+сцены в таком редакторе не сохраняются — в `warnings` об этом сказано, `data.sceneDirty: true`.
+
+| Команда | Метод | Что делает |
+|---|---|---|
+| `scripts compile [--platform editor\|windows\|linux] [--strict]` | `scripts.compile` | компиляция; `data.diagnostics` — **все** ошибки и предупреждения `{file, line, col, endLine, endCol, severity, id, message, assembly}`, ошибки первыми (текст журнала обрезается на 100, список — нет); ошибки также в `errors[]`; код 5. Предупреждения сборок, не изменившихся с прошлой компиляции, тоже входят в список, поэтому `--strict` (предупреждения — ошибки) стабилен. `editor` — сборки редактора (в живом редакторе — фоновая компиляция, ответ после загрузки нового кода; в Play Mode — `USAGE`); `windows`/`linux` — define-символы плеера, в `Temp/ScriptCheck/<платформа>`, сборки редактора не трогаются |
+| `scripts eval <CODE>` / `--file F` | `scripts.eval` | C# в редакторе на главном потоке. Выражение (`1 + 2`) или операторы, последняя строка которых — выражение без `;` или которые делают `return`; ведущие `using` допустимы, `ZEngine`, `ZEngineEditor`, `System.Linq` и др. подключены. Типы проекта — те самые, что загрузил редактор (`FindObjectsByType<MyScript>` находит живые объекты). `data.result` — значение в JSON (объекты движка — `{type, name, id}`), `data.type`, `data.text`; записи журнала — в stderr (`data.logs` в живом режиме). Ошибка компиляции фрагмента — код 5, место — `eval(строка,колонка)`; исключение — `RUN_FAILED` с `data.exception` |
+| `scripts new <NAME> [--template T] [--dir DIR] [--dry-run]` | `scripts.new` | скрипт из шаблона Create > Scripting: `monobehaviour` (по умолчанию), `empty`, `interface`, `edit-mode-test`, `play-mode-test`, `scriptableobject`, `assembly-definition`, `test-assembly` или шаблон `Assets/ScriptTemplates`; файл и `.meta`, по умолчанию в `Assets/Scripts` |
+| `scripts solution` | — | `.csproj` на каждую сборку скриптов, `.sln` и `.slnx` для IDE (offline; нужен `ZEngine.dll`) |
+| `cmd list` | `cmd.list` | методы `[CliCommand]` editor-кода: имя, описание, аргументы со схемой (`required`, `default`, `schema.type`, `schema.csharpType`) |
+| `cmd run <NAME> [--arg NAME=VALUE]… [--args JSON]` | `cmd.run` | вызов; VALUE — JSON или строка. `data.result` — возвращённое значение в JSON. Неизвестная команда — `NOT_FOUND`, неверный или лишний аргумент — `USAGE`, исключение — `RUN_FAILED`; при ошибках компиляции — `COMPILE_ERRORS` (команды не загружены) |
+| `schema script <CLASS>` | `schema.script` | JSON Schema сериализуемых полей MonoBehaviour или ScriptableObject (тип, `default`, диапазон `[Range]`, `enum`, `x-refType`, `x-assetType`) — то, что принимает `scene component set` |
+| `schema api [--project-code] [--filter TEXT] [--out FILE]` | `schema.api` | публичный C# API движка (и скриптов проекта): типы, конструкторы, поля, свойства, события, методы с сигнатурами — тот же формат, что `tools/apidocs/apidump` (`api.json`) |
+
+**Свои команды.** Статический метод editor-кода (папка `Editor` или editor-only assembly definition) с атрибутом
+`[CliCommand]` становится командой CLI:
+
+```csharp
+using ZEngine;
+using ZEngineEditor;
+
+public static class LevelTools
+{
+    [CliCommand("level.spawn", "Creates spinning cubes")]
+    static List<string> Spawn([CliArg("How many")] int count, float speed = 45f, Vector3 start = default) { ... }
+}
+```
+
+```bat
+zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
+```
+
+Аргументы принимают строки, числа, `bool`, enum по имени, `Vector2/3/4`, `Quaternion`, `Color` (`[x, y, z]` или
+`"x,y,z"`), массивы, `List<T>` и объекты (System.Text.Json); параметр со значением по умолчанию необязателен,
+`[CliArg(name: …)]` переименовывает аргумент. Возвращаемое значение (или `null` для `void`) приходит в
+`data.result`. Метод выполняется на главном потоке редактора; незавершённый `Task` — ошибка. Неверные объявления
+(не static, дубли имён) перечисляются в `warnings` у `cmd list`.
+
 ## Живой редактор (сервер управления)
 
 Сервер управления живёт в Rust-ядре редактора, поэтому отвечает и тогда, когда C#-скрипты не компилируются.
@@ -177,7 +224,7 @@
 | Команда | Метод | Что делает |
 |---|---|---|
 | `editor start [--headless] [--scene S] [--wait] [--port N]` | — | запускает редактор с сервером и ждёт, пока он ответит (`--wait` — пока проект открыт и скрипты скомпилированы); `data` — как у `editor status`, плюс `alreadyRunning`. Журнал — `Logs/editor.log` проекта (`--log-file`). Headless-редактор не трогает раскладку, настройки и список проектов пользователя |
-| `editor status [--wait]` | `editor.status` | `compileState` (`ok`/`errors`/`compiling`, при ошибках — `diagnostics` с файлом и строкой), `ready`, `playMode`, `openScene`, `dirty`, `blockedByDialog`/`dialog`, `undo`, `selection`, `customCommandsLoaded` (пока `false`); без редактора — `running: false` |
+| `editor status [--wait]` | `editor.status` | `compileState` (`ok`/`errors`/`compiling`, при ошибках — полный список `diagnostics`, как у `scripts compile`), `ready`, `playMode`, `openScene`, `dirty`, `blockedByDialog`/`dialog`, `undo`, `selection`, `customCommandsLoaded` (скрипты скомпилированы и загружены — команды `[CliCommand]` доступны); без редактора — `running: false` |
 | `editor stop [--save\|--force]` | `editor.quit` | закрывает редактор и ждёт, пока процесс, discovery-файл и блокировка проекта исчезнут; несохранённая сцена без флага — `UNSAVED_CHANGES` |
 | `editor logs [--follow] [--level L] [--since SEQ] [--limit N]` | `editor.logs` | записи журнала с номерами `seq` (`data.last` — для следующего `--since`); `--follow` печатает новые до выхода редактора или `--timeout`; без редактора — конец `Logs/editor.log` |
 | `editor screenshot <PNG> [--view scene\|game]` | `editor.screenshot` | снимок окна редактора после следующего кадра |
@@ -229,8 +276,19 @@ zengine -p C:\Games\Demo prefab create Enemy Assets/Prefabs/Enemy.prefab
 zengine -p C:\Games\Demo scene tree --json
 ```
 
-Типичный цикл агента: правка (`scene …`, `asset …`) → `scene validate` / `project validate` → `run --headless --frames N --screenshot …` (код 5
-означает ошибки компиляции, их места — в `errors[]`) → `test run` → `build`.
+Типичный цикл агента: правка (`scene …`, `asset …`, `.cs`-файлы) → `scripts compile` (код 5 — ошибки, их места в
+`errors[]`) → `scene validate` / `project validate` → `run --headless --frames N --screenshot …` → `test run` → `build`.
+
+C#-код:
+
+```bat
+zengine -p C:\Games\Demo scripts new EnemyAI
+zengine -p C:\Games\Demo scripts compile --strict
+zengine -p C:\Games\Demo scripts eval "Object.FindObjectsByType<Light>(FindObjectsSortMode.None).Length"
+zengine -p C:\Games\Demo schema script EnemyAI
+zengine -p C:\Games\Demo cmd list
+zengine -p C:\Games\Demo cmd run level.spawn --arg count=3
+```
 
 С живым редактором:
 
@@ -250,6 +308,12 @@ zengine -p C:\Games\Demo editor stop --save
 * `zengine-editor --remote [--remote-port N]` и настройка Preferences > Allow local agents: сервер управления (см. выше).
   Очередь вызовов разбирается раз в кадр (до 8 мс), вызов будит простаивающий редактор.
 * `zengine-editor --build <dir> --development-build`: development-сборка независимо от Build Settings.
+* `zengine-editor --project <dir> --rpc <метод> [--rpc-params <json|@файл>] [--rpc-result <файл>]`: метод сервера
+  управления на C#-коде проекта (`scripts.*`, `cmd.*`, `schema.script/api`) без окна; ответ JSON-RPC — в файл (или
+  stdout), код выхода — как у `zengine`.
+* Компилятор скриптов пишет все ошибки и предупреждения каждой сборки в манифест `Assemblies.json`
+  (`diagnostics` у сборки и общий список для ошибок раскладки); текст для журнала — ошибки первыми, до 100 строк.
+* `tools/apidocs/apidump` вызывает дампер API из `ZEngine.dll` (`ZEngine.ApiDump`) — тот же, что `zengine schema api`.
 * `zengine-player --log-file <path>` и `--no-audio` (без аудиоустройства — тихие автоматические прогоны).
 * `zengine_core::log::set_stdout(false)` выключает копию журнала движка в stdout. `zengine` вызывает её, чтобы
   stdout содержал только результат; предупреждения и ошибки движка, записанные во время команды, попадают

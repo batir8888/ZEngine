@@ -501,6 +501,19 @@ static class Tools
 Пункты `File/`, `Edit/`, `Assets/`, `GameObject/`, `Window/` добавляются в существующие меню (`Assets/` и `GameObject/`
 также в контекстные меню Project и Hierarchy), прочие корни — новые меню.
 
+### Команды для CLI и ИИ-агентов
+
+Статический метод с `[CliCommand]` вызывается из командной строки: `zengine cmd run level.spawn --arg count=3`
+(в открытом редакторе, а без него — в скрытом). Аргументы приходят из JSON, возвращаемое значение уходит в JSON;
+`zengine cmd list` перечисляет команды с типами аргументов ([CLI.md](CLI.md#c-код-проекта)).
+
+```csharp
+[CliCommand("level.spawn", "Creates N cubes and returns their names")]
+static List<string> Spawn([CliArg("How many")] int count, Vector3 start = default, bool selectThem = false) { ... }
+```
+
+Разовый код без команды — `zengine scripts eval "Object.FindObjectsByType<Light>(FindObjectsSortMode.None).Length"`.
+
 ### Окна
 
 ```csharp
