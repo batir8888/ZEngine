@@ -86,6 +86,7 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
             move_asset(ws, &a, &dst, dry)
         }
         "asset.duplicate" => duplicate(ws, p.str("asset")?, p.opt_str("dst"), dry),
+        "scripts.new" => new_script(ws, p.str("name")?, p.opt_str("template"), p.opt_str("dir"), dry),
         "asset.delete" => delete(ws, p.str("asset")?, p.bool("force"), dry),
         "asset.refs" => {
             let a = ws.asset(p.str("asset")?)?;
@@ -453,6 +454,53 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
     Result[id.xy] = float4((id.x & 15) / 15.0, (id.y & 15) / 15.0, 0.0, 1.0);
 }
 "#;
+
+/// The command-line key of a script template: "MonoBehaviour Script" -> monobehaviour, "Edit Mode Test Script" ->
+/// edit-mode-test, "C# Interface" -> interface.
+fn template_key(menu: &str) -> String {
+    let m = menu.to_ascii_lowercase().replace("c#", "");
+    let m = m.trim().trim_end_matches(" script").trim();
+    m.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// `scripts new`: a script (or assembly definition) from a template of Create > Scripting, named `name`.
+fn new_script(ws: &mut Workspace, name: &str, template: Option<&str>, dir: Option<&str>, dry_run: bool) -> CliResult<Report> {
+    let templates = zengine_script::script_templates(&ws.root);
+    let wanted = template.unwrap_or("monobehaviour");
+    let squash = |s: &str| s.to_ascii_lowercase().replace(['-', '_', ' '], "");
+    let Some(t) = templates
+        .iter()
+        .find(|t| squash(&template_key(&t.menu)) == squash(wanted) || t.menu.eq_ignore_ascii_case(wanted))
+    else {
+        let keys: Vec<String> = templates.iter().map(|t| template_key(&t.menu)).collect();
+        return err(Kind::NotFound, format!("No script template '{wanted}' (templates: {})", keys.join(", ")));
+    };
+    let valid = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || (t.extension != ".cs" && c == '.'));
+    if !valid {
+        return err(Kind::Usage, format!("'{name}' is not a valid {} name", if t.extension == ".cs" { "class" } else { "file" }));
+    }
+    let folder = ws.project_path(dir.unwrap_or("Assets/Scripts")).trim_end_matches('/').to_owned();
+    if !(folder == "Assets" || folder.starts_with("Assets/")) || folder.contains("..") {
+        return err(Kind::Usage, format!("'{folder}': scripts live below Assets/"));
+    }
+    let path = new_path(ws, &format!("{folder}/{name}{}", t.extension))?;
+    let key = template_key(&t.menu);
+    if !dry_run {
+        std::fs::create_dir_all(ws.absolute(&folder))
+            .map_err(|e| CliError::new(Kind::Internal, format!("Cannot create {folder}: {e}")))?;
+        ws.db.refresh();
+        let made = zengine_script::create_from_template(&mut ws.db, t, &folder, name);
+        if made != path {
+            ws.move_with_meta(&made, &path)?;
+        }
+    }
+    let guid = if dry_run { Json::Null } else { json!(ws.db.ref_from_path(&path)) };
+    Ok(Report::new(json!({"path": path, "guid": guid, "template": key, "class": name, "dryRun": dry_run}))
+        .human(format!("{}Created {path} ({})", if dry_run { "(dry run) " } else { "" }, t.menu))
+        .warnings(ws.warnings()))
+}
 
 fn kind_ext(kind: AssetKind) -> &'static str {
     match kind {

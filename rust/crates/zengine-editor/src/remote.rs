@@ -10,17 +10,20 @@
 //! - **Undo.** Each scene change an agent makes is one undo step named "Agent: <method>".
 //! - **Shared operations.** Scene, prefab, asset and project-settings methods run the same code as the offline
 //!   `zengine` commands ([`zengine_remote::ops`]), on the open scene and the editor's asset database.
+//! - **C# code.** `scripts.*`, `cmd.*` and `schema.script` also run in a batch editor without the server
+//!   (`--rpc <method> --rpc-params <json> --rpc-result <file>`, [`EditorApp::run_rpc_batch`]): the CLI starts one when
+//!   no editor has the project open, and both answer through the same code.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zengine_core::{Json, log_error, log_info};
 use zengine_engine::{PlayState, ProjectSettings};
-use zengine_remote::error::parse_diagnostics;
 use zengine_remote::methods::{self, Scope};
 use zengine_remote::ops::{self, Params, Workspace};
-use zengine_remote::{CliError, CliResult, Config, Incoming, Kind, Report, Server, err};
+use zengine_remote::scripts as script_results;
+use zengine_remote::{CliError, CliResult, Config, Incoming, Kind, Report, Server, err, protocol};
 
 use crate::app::{Dialog, EDITOR_VERSION, EditorApp};
 
@@ -35,6 +38,9 @@ enum Pending {
     Profile { inc: Incoming, at: i32, frames: i32 },
     /// Once `left` more Play Mode steps were requested.
     Step { inc: Incoming, left: i32, total: i32 },
+    /// `scripts.compile`: once the background compilation finished (`restart`: one was already running when the call
+    /// came, so another one follows for files changed since it started).
+    Compile { inc: Incoming, strict: bool, restart: bool },
 }
 
 #[derive(Default)]
@@ -120,7 +126,10 @@ impl EditorApp {
     pub fn stop_remote(&mut self) {
         for p in std::mem::take(&mut self.remote.pending) {
             let inc = match p {
-                Pending::Screenshot { inc, .. } | Pending::Profile { inc, .. } | Pending::Step { inc, .. } => inc,
+                Pending::Screenshot { inc, .. }
+                | Pending::Profile { inc, .. }
+                | Pending::Step { inc, .. }
+                | Pending::Compile { inc, .. } => inc,
             };
             inc.reply(Err(CliError::new(Kind::Unreachable, "The editor is shutting down")));
         }
@@ -156,7 +165,7 @@ impl EditorApp {
             "ready": self.has_project && compile != "compiling" && self.frame_counter > 0,
             "compileState": compile,
             "scripting": self.has_project && self.engine.scripts().ready(),
-            "customCommandsLoaded": false,
+            "customCommandsLoaded": self.has_project && compile == "ok" && self.engine.scripts().ready(),
             "frame": self.frame_counter,
         });
         if !self.has_project {
@@ -164,9 +173,7 @@ impl EditorApp {
         }
         let o = j.as_object_mut().expect("object");
         if compile == "errors" {
-            let text = self.engine.script_diagnostics();
-            let diags: Vec<Json> = parse_diagnostics(&text).iter().map(|d| d.to_json()).collect();
-            o.insert("diagnostics".into(), Json::Array(diags));
+            o.insert("diagnostics".into(), Json::Array(self.engine.script_diagnostic_list()));
         }
         let (path, name) = {
             let s = self.scene();
@@ -250,6 +257,15 @@ impl EditorApp {
                     inc.reply(Ok(Report::new(json!({"frames": frames, "rows": rows, "csv": csv}))
                         .human(format!("{rows} profiler row(s)"))));
                 }
+                Pending::Compile { inc, strict, restart } => {
+                    if self.engine.script_rebuild_running() {
+                        keep.push(Pending::Compile { inc, strict, restart });
+                    } else if restart && self.engine.begin_rebuild_scripts_async() {
+                        keep.push(Pending::Compile { inc, strict, restart: false });
+                    } else {
+                        inc.reply(self.compile_result(strict));
+                    }
+                }
                 Pending::Step { inc, left, total } => {
                     if self.engine.state() == PlayState::Edit {
                         inc.reply(err(Kind::Usage, "Play Mode ended before the steps were done"));
@@ -317,8 +333,12 @@ impl EditorApp {
                 let r = self.remote_quit(&params);
                 return inc.reply(r);
             }
+            "scripts.compile" if params["platform"].as_str().is_none_or(|p| p == "editor") => {
+                return self.remote_compile(inc);
+            }
             _ => match m.scope {
                 Scope::Editor => self.remote_editor_call(name, &params),
+                Scope::Scripts => self.remote_scripts_call(name, &params),
                 Scope::Scene | Scope::Assets | Scope::Settings => self.remote_data_call(m, &params),
                 Scope::Server => Ok(Report::new(methods::discover())),
             },
@@ -646,3 +666,270 @@ impl EditorApp {
         Ok(Report::new(data).human(human).warnings(warnings))
     }
 }
+
+// ------------------------------------------------------------------------------------------------ C# code
+
+/// The player platform of `scripts.compile --platform`.
+fn player_platform(name: &str) -> CliResult<&'static str> {
+    match name {
+        "windows" => Ok("WindowsStandalone64"),
+        "linux" => Ok("LinuxStandalone64"),
+        other => err(Kind::Usage, format!("Unknown platform '{other}' (editor, windows, linux)")),
+    }
+}
+
+impl EditorApp {
+    /// `scripts.compile` for the editor (live): compiles in the background like a change of a script file, and
+    /// answers once the new code is loaded.
+    fn remote_compile(&mut self, inc: Incoming) {
+        let strict = inc.params["strict"].as_bool().unwrap_or(false);
+        if !self.has_project {
+            return inc.reply(err(Kind::Unreachable, "The editor has not opened the project yet"));
+        }
+        if !self.editing() {
+            return inc.reply(err(
+                Kind::Usage,
+                "The editor is in Play Mode, where scripts are hot-reloaded instead (`zengine play stop` first)",
+            ));
+        }
+        if !self.engine.scripts().ready() {
+            return inc.reply(err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running"));
+        }
+        // A compilation that is already running may predate the change the caller made: run another one after it.
+        let restart = self.engine.script_rebuild_running();
+        if !restart && !self.engine.begin_rebuild_scripts_async() && !self.engine.script_rebuild_running() {
+            // Nothing to compile (no scripts): already up to date.
+            return inc.reply(self.compile_result(strict));
+        }
+        self.remote.pending.push(Pending::Compile { inc, strict, restart });
+    }
+
+    /// The result of the last compilation for the editor.
+    fn compile_result(&self, strict: bool) -> CliResult<Report> {
+        script_results::compile_report("editor", self.engine.scripts_ok(), self.engine.script_diagnostic_list(), strict)
+    }
+
+    /// Compiles for a player platform into `Temp/ScriptCheck/<platform>` (the editor's own assemblies stay as they
+    /// are; nothing is loaded).
+    fn compile_for_player(&self, platform: &str, strict: bool) -> CliResult<Report> {
+        let target = player_platform(platform)?;
+        if !self.engine.scripts().ready() {
+            return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
+        }
+        let dir = self.project_root.join("Temp").join("ScriptCheck").join(target);
+        let _ = std::fs::create_dir_all(&dir);
+        let defines = self.engine.settings().scripting_define_list();
+        let (ok, text) = match self.engine.scripts().compile_project(&self.project_root, &dir, target, &defines) {
+            Ok(t) => (true, t),
+            Err(t) => (false, t),
+        };
+        let list = zengine_script::compile_result_diagnostics(&dir, ok, &text);
+        script_results::compile_report(platform, ok, list, strict)
+    }
+
+    /// The managed side's answer to a host command, run like an editor action (deferred work, edit-mode instances);
+    /// a scene change in Edit Mode becomes one undo step "Agent: <method>". Log entries written meanwhile are added.
+    fn run_script_command(&mut self, method: &str, cmd: &Json) -> (Json, Vec<Json>) {
+        let edit = self.editing();
+        if edit {
+            self.flush_pending_undo();
+        }
+        let before = edit.then(|| self.scene_snapshot());
+        let log_version = zengine_core::log::version();
+        let reply = self.script_call(cmd);
+        self.run_deferred();
+        if let Some(before) = before {
+            let after = self.scene_snapshot();
+            if after != before {
+                self.undo.commit(after, &format!("Agent: {method}"));
+                self.engine.mark_scene_dirty();
+                self.hierarchy_dirty = true;
+                if !self.scene().is_alive(self.selected) {
+                    self.selected = 0;
+                }
+            }
+        } else {
+            self.hierarchy_dirty = true;
+        }
+        let (entries, _) = zengine_remote::logs::entries();
+        let logs: Vec<Json> = entries
+            .into_iter()
+            .filter(|(seq, _)| *seq > log_version)
+            .take(200)
+            .map(|(_, e)| json!({"level": zengine_remote::logs::level_name(e.level), "message": e.message}))
+            .collect();
+        (reply, logs)
+    }
+
+    /// The scripts must be loaded for `[CliCommand]` methods.
+    fn require_loaded_scripts(&self) -> CliResult<()> {
+        if !self.engine.scripts().ready() {
+            return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
+        }
+        if self.engine.script_rebuild_running() {
+            return err(Kind::Timeout, "The scripts are compiling; try again when `zengine editor status` says ready");
+        }
+        if !self.engine.scripts_ok() {
+            let list = self.engine.script_diagnostic_list();
+            let diags = list.iter().map(zengine_remote::Diag::from_json).collect();
+            return Err(CliError::new(Kind::CompileErrors, "The scripts do not compile, so their commands are not loaded")
+                .with_diagnostics(diags)
+                .with_data(json!({"diagnostics": list}))
+                .with_human(""));
+        }
+        Ok(())
+    }
+
+    /// Methods on the project's C# code (live, and in a batch editor).
+    pub fn remote_scripts_call(&mut self, name: &str, p: &Json) -> CliResult<Report> {
+        if !self.has_project {
+            return err(Kind::Unreachable, "The editor has not opened the project yet");
+        }
+        let with_logs = |mut r: Report, logs: Vec<Json>| {
+            if !logs.is_empty()
+                && let Json::Object(o) = &mut r.data
+            {
+                o.insert("logs".into(), Json::Array(logs));
+            }
+            r
+        };
+        match name {
+            "scripts.compile" => {
+                let strict = p["strict"].as_bool().unwrap_or(false);
+                match p["platform"].as_str().unwrap_or("editor") {
+                    // A batch editor compiled while opening the project.
+                    "editor" => self.compile_result(strict),
+                    other => self.compile_for_player(other, strict),
+                }
+            }
+            "scripts.eval" => {
+                if !self.engine.scripts().ready() {
+                    return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
+                }
+                let code = p["code"].as_str().unwrap_or("");
+                let (reply, logs) = self.run_script_command(name, &json!({"cmd": "eval", "code": code}));
+                let mut r = script_results::eval_report(&reply).map(|r| with_logs(r, logs.clone()));
+                if let Err(e) = &mut r
+                    && !logs.is_empty()
+                    && let Some(d) = e.data.as_deref_mut()
+                    && let Json::Object(o) = d
+                {
+                    o.insert("logs".into(), Json::Array(logs));
+                }
+                if !self.engine.scripts_ok()
+                    && let Ok(rep) = &mut r
+                {
+                    rep.warnings.push(
+                        "The project's scripts do not compile: the snippet ran against the code loaded before".into(),
+                    );
+                }
+                r
+            }
+            "cmd.list" => {
+                self.require_loaded_scripts()?;
+                let reply = self.script_call(&json!({"cmd": "cliList"}));
+                script_results::cmd_list_report(&reply)
+            }
+            "cmd.run" => {
+                self.require_loaded_scripts()?;
+                let cmd = json!({"cmd": "cliRun", "name": p["name"], "args": p.get("args").cloned().unwrap_or(json!({}))});
+                let (reply, logs) = self.run_script_command(name, &cmd);
+                script_results::cmd_run_report(&reply).map(|r| with_logs(r, logs))
+            }
+            "schema.script" => {
+                if !self.engine.scripts().ready() {
+                    return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
+                }
+                let scripts = self.engine.scripts();
+                let mut known: Vec<String> = scripts.script_types().to_vec();
+                known.extend(scripts.scriptable_classes().iter().filter(|c| !c.is_abstract).map(|c| c.name.clone()));
+                let class = script_results::resolve_script_class(p["class"].as_str().unwrap_or(""), &known)?;
+                let fields = scripts.describe(&class);
+                script_results::script_schema(&class, &fields)
+            }
+            "schema.api" => {
+                if !self.engine.scripts().ready() {
+                    return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
+                }
+                let project_code = p["projectCode"].as_bool().unwrap_or(false);
+                let reply = self.script_call(&json!({"cmd": "apiDump", "projectCode": project_code, "filter": p["filter"]}));
+                let Json::Array(types) = reply else {
+                    return err(Kind::Internal, "The script runtime did not answer with the API (ZEngine.dll too old?)");
+                };
+                let mut human: String = types
+                    .iter()
+                    .map(|t| format!("{} {}\n", t["kind"].as_str().unwrap_or(""), t["fullName"].as_str().unwrap_or("")))
+                    .collect();
+                human += &format!("{} type(s); --json or --out FILE for the members", types.len());
+                Ok(Report::new(json!({"types": types})).human(human))
+            }
+            _ => err(Kind::NotFound, format!("Unknown method '{name}'")),
+        }
+    }
+
+    /// `--rpc <method>`: opens the project without a window, runs one method on its C# code, writes the JSON-RPC
+    /// response to `--rpc-result` (or prints it) and exits with the CLI exit code of the outcome.
+    pub fn run_rpc_batch(&mut self, project: &Path) -> i32 {
+        self.batch = true;
+        let method = self.args.rpc.clone();
+        let outcome = self.rpc_batch_call(project, &method);
+        let mut outcome = outcome;
+        if self.has_project && self.engine.scene_dirty() {
+            let note = "The command changed the open scene; the change was not saved (a batch editor exits after the \
+                        call: save from the command, or run it in a running editor)";
+            match &mut outcome {
+                Ok(r) => {
+                    r.warnings.push(note.into());
+                    if let Json::Object(o) = &mut r.data {
+                        o.insert("sceneDirty".into(), json!(true));
+                    }
+                }
+                Err(_) => log_info!("{note}"),
+            }
+        }
+        let response = protocol::response(&json!(0), &outcome);
+        let text = response.to_string();
+        let file = self.args.rpc_result.clone();
+        if file.as_os_str().is_empty() {
+            println!("{text}");
+        } else if let Err(e) = std::fs::write(&file, &text) {
+            log_error!("Could not write {}: {e}", file.display());
+        }
+        if self.has_project {
+            self.engine.shutdown();
+            self.has_project = false;
+        }
+        match &outcome {
+            Ok(_) => 0,
+            Err(e) => e.kind.exit_code(),
+        }
+    }
+
+    fn rpc_batch_call(&mut self, project: &Path, method: &str) -> CliResult<Report> {
+        let Some(m) = methods::find(method).filter(|m| m.scope == Scope::Scripts) else {
+            let names: Vec<&str> =
+                methods::METHODS.iter().filter(|m| m.scope == Scope::Scripts).map(|m| m.name).collect();
+            return err(Kind::Usage, format!("--rpc runs one of: {}", names.join(", ")));
+        };
+        // `@<file>`: the parameters are in that file (snippets would not fit a command line).
+        let text = match self.args.rpc_params.strip_prefix('@') {
+            Some(file) => zengine_core::files::read_text_file(file)
+                .map_err(|e| CliError::new(Kind::Usage, format!("Cannot read --rpc-params {file}: {e}")))?,
+            None => self.args.rpc_params.clone(),
+        };
+        let params: Json = if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text).map_err(|e| CliError::new(Kind::Usage, format!("--rpc-params is not JSON: {e}")))?
+        };
+        if !params.is_object() {
+            return err(Kind::Usage, "--rpc-params must be a JSON object");
+        }
+        methods::check_params(m, &params)?;
+        if project.as_os_str().is_empty() || !self.open_project(project) {
+            return err(Kind::ProjectInvalid, "--rpc requires --project <dir> pointing to a valid project");
+        }
+        self.remote_scripts_call(m.name, &params)
+    }
+}
+

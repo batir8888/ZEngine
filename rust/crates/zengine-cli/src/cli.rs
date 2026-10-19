@@ -91,9 +91,12 @@ pub enum Cmd {
     /// Run the project's C# tests
     #[command(subcommand)]
     Test(TestCmd),
-    /// C# scripts of the project
+    /// C# scripts of the project: compile, run snippets, create
     #[command(subcommand)]
     Scripts(ScriptsCmd),
+    /// The project's own commands: static methods marked [CliCommand] in its editor code
+    #[command(subcommand, name = "cmd")]
+    Custom(CustomCmd),
     /// Run the game in the player (windowed, or headless with a screenshot)
     Run(RunArgs),
     /// Drive a running editor (start it with its control server, status, logs, undo, screenshots...)
@@ -137,6 +140,7 @@ impl Cmd {
             Cmd::Build(b) => ("build", b.sub.as_ref().map(BuildSub::name)),
             Cmd::Test(t) => ("test", Some(t.name())),
             Cmd::Scripts(s) => ("scripts", Some(s.name())),
+            Cmd::Custom(c) => ("cmd", Some(c.name())),
             Cmd::Run(_) => ("run", None),
             Cmd::Editor(e) => ("editor", Some(e.name())),
             Cmd::Play(c) => ("play", Some(c.name())),
@@ -318,6 +322,42 @@ pub enum TestPlatform {
 
 #[derive(Subcommand, Debug)]
 pub enum ScriptsCmd {
+    /// Compile the C# scripts: every error and warning with file, line and column; exit 5 when they do not compile
+    Compile {
+        /// editor: the editor's assemblies (what Play Mode runs); windows, linux: a player's defines, into
+        /// Temp/ScriptCheck (nothing of the editor changes)
+        #[arg(long, value_enum, default_value = "editor")]
+        platform: ScriptPlatform,
+        /// Warnings fail too (exit 5)
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Run C# in the editor and print the value: an expression, or statements whose last line is an expression or
+    /// that return a value (ZEngine, ZEngineEditor, System.Linq are imported; the project's types are the live ones)
+    Eval {
+        /// The snippet
+        #[arg(allow_hyphen_values = true, required_unless_present = "file", conflicts_with = "file")]
+        code: Option<String>,
+        /// Read the snippet from a file
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+    /// Create a C# script from a template (MonoBehaviour by default)
+    New {
+        /// Class name (also the file name)
+        name: String,
+        /// monobehaviour, empty, interface, edit-mode-test, play-mode-test, scriptableobject, assembly-definition,
+        /// test-assembly, or a template of Assets/ScriptTemplates
+        #[arg(long)]
+        template: Option<String>,
+        /// Folder (default Assets/Scripts)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Write the IDE projects: one .csproj per script assembly, the .sln and .slnx
+    Solution,
     /// Run a static method of the project's editor code (Namespace.Class.Method)
     Exec {
         method: String,
@@ -327,7 +367,56 @@ pub enum ScriptsCmd {
 impl ScriptsCmd {
     fn name(&self) -> &'static str {
         match self {
+            ScriptsCmd::Compile { .. } => "compile",
+            ScriptsCmd::Eval { .. } => "eval",
+            ScriptsCmd::New { .. } => "new",
+            ScriptsCmd::Solution => "solution",
             ScriptsCmd::Exec { .. } => "exec",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ScriptPlatform {
+    Editor,
+    Windows,
+    Linux,
+}
+
+impl ScriptPlatform {
+    pub fn name(self) -> &'static str {
+        match self {
+            ScriptPlatform::Editor => "editor",
+            ScriptPlatform::Windows => "windows",
+            ScriptPlatform::Linux => "linux",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ cmd
+
+#[derive(Subcommand, Debug)]
+pub enum CustomCmd {
+    /// The project's [CliCommand] methods with their arguments and types
+    List,
+    /// Run a [CliCommand] method; prints what it returns
+    Run {
+        /// Command name (`zengine cmd list`)
+        name: String,
+        /// Argument NAME=VALUE (repeatable); VALUE is JSON, or a plain string
+        #[arg(long = "arg", value_name = "NAME=VALUE", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Arguments as a JSON object
+        #[arg(long = "args", value_name = "JSON")]
+        json_args: Option<String>,
+    },
+}
+
+impl CustomCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            CustomCmd::List => "list",
+            CustomCmd::Run { .. } => "run",
         }
     }
 }
@@ -1096,6 +1185,23 @@ pub enum SchemaCmd {
     },
     /// JSON Schema of .scene and .prefab files
     Scene,
+    /// JSON Schema of the serialized fields of a C# script class (MonoBehaviour or ScriptableObject)
+    Script {
+        /// Class name (full, or short when only one class has it)
+        class: String,
+    },
+    /// The public C# API: every type and member of ZEngine (and the project's scripts with --project-code)
+    Api {
+        /// Write the JSON to this file instead of printing it
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// Also the project's script assemblies
+        #[arg(long)]
+        project_code: bool,
+        /// Only types whose full name contains this text
+        #[arg(long, value_name = "TEXT")]
+        filter: Option<String>,
+    },
 }
 
 impl SchemaCmd {
@@ -1104,6 +1210,8 @@ impl SchemaCmd {
             SchemaCmd::Components => "components",
             SchemaCmd::Component { .. } => "component",
             SchemaCmd::Scene => "scene",
+            SchemaCmd::Script { .. } => "script",
+            SchemaCmd::Api { .. } => "api",
         }
     }
 }

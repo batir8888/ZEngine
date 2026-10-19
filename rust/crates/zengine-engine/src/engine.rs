@@ -123,6 +123,8 @@ pub struct Engine {
     fixed_accumulator: Cell<f64>,
     pending_scene_load: RefCell<String>,
     script_diagnostics: RefCell<String>,
+    /// The full list behind `script_diagnostics` (see [`Engine::script_diagnostic_list`]).
+    script_diagnostic_list: RefCell<Vec<Json>>,
     scripts_ok: Cell<bool>,
     script_signature: Cell<u64>,
     async_compile: RefCell<Option<AsyncCompile>>,
@@ -286,6 +288,7 @@ impl Engine {
             fixed_accumulator: Cell::new(0.0),
             pending_scene_load: RefCell::new(String::new()),
             script_diagnostics: RefCell::new(String::new()),
+            script_diagnostic_list: RefCell::new(Vec::new()),
             scripts_ok: Cell::new(true),
             script_signature: Cell::new(0),
             async_compile: RefCell::new(None),
@@ -713,6 +716,23 @@ impl Engine {
     pub fn script_diagnostics(&self) -> String {
         self.script_diagnostics.borrow().clone()
     }
+    /// Every error and warning of the last script compilation, errors first (`{file, line, col, endLine, endCol,
+    /// severity, id, message, assembly}`; [`script_diagnostics`](Self::script_diagnostics) is capped text).
+    pub fn script_diagnostic_list(&self) -> Vec<Json> {
+        self.script_diagnostic_list.borrow().clone()
+    }
+
+    fn set_script_result(&self, ok: bool, diag: &str) {
+        let list = if diag.is_empty() && ok {
+            Vec::new()
+        } else {
+            let dir = self.script_assembly_path().parent().map(Path::to_path_buf).unwrap_or_default();
+            zengine_script::compile_result_diagnostics(&dir, ok, diag)
+        };
+        *self.script_diagnostic_list.borrow_mut() = list;
+        *self.script_diagnostics.borrow_mut() = diag.to_owned();
+        self.scripts_ok.set(ok);
+    }
     pub fn scripts_ok(&self) -> bool {
         self.scripts_ok.get()
     }
@@ -840,8 +860,7 @@ impl Engine {
             Ok(d) if !ok => self.scripts.with_load_error(d),
             Ok(d) | Err(d) => d,
         };
-        *self.script_diagnostics.borrow_mut() = diag.clone();
-        self.scripts_ok.set(ok);
+        self.set_script_result(ok, &diag);
         if ok {
             log_info!(
                 "Scripts compiled and loaded: {} behaviour type(s) in {ms:.0} ms",
@@ -887,8 +906,7 @@ impl Engine {
         self.script_signature.set(h);
         if !any {
             self.scripts.unload_assembly();
-            self.script_diagnostics.borrow_mut().clear();
-            self.scripts_ok.set(true);
+            self.set_script_result(true, "");
             return true;
         }
         let t0 = Instant::now();
@@ -901,8 +919,7 @@ impl Engine {
         let diag = match result {
             Ok(d) | Err(d) => d,
         };
-        *self.script_diagnostics.borrow_mut() = diag.clone();
-        self.scripts_ok.set(ok);
+        self.set_script_result(ok, &diag);
         if ok {
             log_info!(
                 "Scripts compiled and loaded: {} behaviour type(s) in {ms:.0} ms",
@@ -937,8 +954,7 @@ impl Engine {
         let diag = match result {
             Ok(d) | Err(d) => d,
         };
-        *self.script_diagnostics.borrow_mut() = diag.clone();
-        self.scripts_ok.set(ok);
+        self.set_script_result(ok, &diag);
         if ok {
             log_info!("Scripts reloaded while playing in {ms:.0} ms");
         } else {

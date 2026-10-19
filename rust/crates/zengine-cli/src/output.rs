@@ -88,7 +88,7 @@ impl Out {
                     "data": e.data.as_deref().cloned().unwrap_or(Json::Null),
                     "errors": e.errors_json(),
                     "warnings": e.diagnostics.iter().filter(|d| d.severity != "error")
-                        .map(|d| format!("{}({},{}): {} {}: {}", d.file, d.line, d.col, d.severity, d.id, d.message))
+                        .map(diag_text)
                         .chain(engine.iter().cloned())
                         .collect::<Vec<_>>(),
                     "durationMs": ms,
@@ -143,6 +143,18 @@ fn engine_messages() -> Vec<String> {
         .collect()
 }
 
+/// `path(line,col): error ID: message`; without a line `path: ...`, without a file `error ID: ...`.
+fn diag_text(d: &zengine_remote::Diag) -> String {
+    let place = if d.line > 0 {
+        format!("{}({},{}): ", d.file, d.line, d.col)
+    } else if !d.file.is_empty() {
+        format!("{}: ", d.file)
+    } else {
+        String::new()
+    };
+    format!("{place}{} {}: {}", d.severity, d.id, d.message)
+}
+
 fn print_human_error(e: &CliError) {
     if let Some(h) = &e.human {
         if !h.is_empty() {
@@ -157,7 +169,7 @@ fn print_human_error(e: &CliError) {
         }
     }
     for d in &e.diagnostics {
-        eprintln!("{}({},{}): {} {}: {}", d.file, d.line, d.col, d.severity, d.id, d.message);
+        eprintln!("{}", diag_text(d));
     }
     eprintln!("error[{}]: {}", e.kind.token(), e.message);
 }

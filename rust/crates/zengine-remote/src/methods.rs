@@ -19,6 +19,9 @@ pub enum Scope {
     Assets,
     /// ProjectSettings.json and project facts.
     Settings,
+    /// The project's C# code: compile, run snippets and `[CliCommand]` methods. In the running editor, or in a hidden
+    /// editor the CLI starts for the call (`zengine-editor --rpc`).
+    Scripts,
 }
 
 pub struct Param {
@@ -437,6 +440,61 @@ pub const METHODS: &[Method] = &[
         [req("file", "string", "Package file (absolute path)"), DRY]
     ),
     // ------------------------------------------------------------------ project
+    // ------------------------------------------------------------------ C# code
+    m!(
+        "scripts.new",
+        Assets,
+        true,
+        "Create a C# script (or assembly definition) from a template",
+        [
+            req("name", "string", "Class name (the file name too)"),
+            opt("template", "string", "monobehaviour (default), empty, interface, edit-mode-test, play-mode-test, scriptableobject, assembly-definition, ... or a project template"),
+            opt("dir", "string", "Folder (default Assets/Scripts)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "scripts.compile",
+        Scripts,
+        false,
+        "Compile the C# scripts: every error and warning with file, line and column",
+        [
+            opt("platform", "string", "editor (default), windows or linux: a player's defines, into Temp/ScriptCheck"),
+            opt("strict", "boolean", "Warnings fail too"),
+        ]
+    ),
+    m!(
+        "scripts.eval",
+        Scripts,
+        true,
+        "Run a C# snippet in the editor and return its value",
+        [req("code", "string", "An expression, or statements whose last line is an expression or that return a value")]
+    ),
+    m!("cmd.list", Scripts, false, "The project's [CliCommand] methods with their arguments", []),
+    m!(
+        "cmd.run",
+        Scripts,
+        true,
+        "Run a [CliCommand] method of the project's editor code",
+        [req("name", "string", "Command name"), opt("args", "object", "Arguments by name (JSON values)")]
+    ),
+    m!(
+        "schema.script",
+        Scripts,
+        false,
+        "JSON Schema of the serialized fields of a C# script class",
+        [req("class", "string", "MonoBehaviour or ScriptableObject class (full or short name)")]
+    ),
+    m!(
+        "schema.api",
+        Scripts,
+        false,
+        "Every public type and member of the engine's C# API (and of the project's scripts)",
+        [
+            opt("projectCode", "boolean", "Also the project's script assemblies"),
+            opt("filter", "string", "Only types whose full name contains this text"),
+        ]
+    ),
     m!("project.info", Settings, false, "Name, versions, scenes, packages, editor state", []),
     m!(
         "project.settings.get",
@@ -505,6 +563,7 @@ fn scope_name(s: Scope) -> &'static str {
         Scene => "scene",
         Assets => "assets",
         Settings => "settings",
+        Scripts => "scripts",
     }
 }
 

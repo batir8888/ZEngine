@@ -299,7 +299,11 @@ namespace ZEngine
             public string Hash = "";
         }
 
-        internal static void WriteManifest(string outDir, string platform, AssemblyLayout layout, IReadOnlyDictionary<string, string> hashes)
+        // `ok`: the compilation succeeded. `diagnostics`: messages without an assembly (layout errors); `unitDiagnostics`:
+        // each assembly's errors and warnings (kept for assemblies reused unchanged by the next compilation).
+        internal static void WriteManifest(string outDir, string platform, AssemblyLayout layout, IReadOnlyDictionary<string, string> hashes,
+                                           bool ok, IReadOnlyList<CompileDiagnostic> diagnostics,
+                                           IReadOnlyDictionary<string, List<CompileDiagnostic>> unitDiagnostics)
         {
             using var ms = new MemoryStream();
             using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
@@ -307,6 +311,10 @@ namespace ZEngine
                 w.WriteStartObject();
                 w.WriteNumber("version", 1);
                 w.WriteString("platform", platform);
+                w.WriteBoolean("ok", ok);
+                w.WriteStartArray("diagnostics");
+                foreach (CompileDiagnostic d in diagnostics) d.Write(w);
+                w.WriteEndArray();
                 w.WriteStartArray("assemblies");
                 foreach (Unit u in layout.Units)
                 {
@@ -329,6 +337,10 @@ namespace ZEngine
                     Array("references", u.References);
                     Array("defines", u.Defines);
                     Array("sources", u.Sources);
+                    w.WriteStartArray("diagnostics");
+                    if (unitDiagnostics.TryGetValue(u.Name, out List<CompileDiagnostic>? list))
+                        foreach (CompileDiagnostic d in list) d.Write(w);
+                    w.WriteEndArray();
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();
@@ -343,6 +355,27 @@ namespace ZEngine
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (name, hash, compiled) in ReadEntries(outDir))
                 if (compiled) map[name] = hash;
+            return map;
+        }
+
+        // Diagnostics of each assembly of a manifest (assembly name -> list).
+        internal static Dictionary<string, List<CompileDiagnostic>> ReadDiagnostics(string outDir)
+        {
+            var map = new Dictionary<string, List<CompileDiagnostic>>(StringComparer.Ordinal);
+            string path = Path.Combine(outDir, ManifestName);
+            if (!File.Exists(path)) return map;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (!doc.RootElement.TryGetProperty("assemblies", out JsonElement arr) || arr.ValueKind != JsonValueKind.Array) return map;
+                foreach (JsonElement e in arr.EnumerateArray())
+                {
+                    if (!e.TryGetProperty("name", out JsonElement n) || !e.TryGetProperty("diagnostics", out JsonElement ds) ||
+                        ds.ValueKind != JsonValueKind.Array) continue;
+                    map[n.GetString() ?? ""] = ds.EnumerateArray().Select(CompileDiagnostic.Read).ToList();
+                }
+            }
+            catch (Exception) { }
             return map;
         }
 

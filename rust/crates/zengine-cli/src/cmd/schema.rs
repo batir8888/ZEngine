@@ -1,22 +1,40 @@
-//! `zengine schema ...`: what components and scene files look like, from the engine's own property descriptions.
+//! `zengine schema ...`: what components and scene files look like, from the engine's own property descriptions;
+//! C# script classes and the C# API from the loaded code (in an editor, see [`super::live::run_scripts_method`]).
 
 use serde_json::json;
 use zengine_core::Json;
 use zengine_scene::components::{ScriptComponent, register_builtin_components};
 use zengine_scene::{ComponentRegistry, Transform};
 
-use crate::cli::SchemaCmd;
-use crate::exit::{CliResult, Kind, err};
-use crate::output::Report;
+use crate::cli::{Global, SchemaCmd};
+use crate::exit::{CliError, CliResult, Kind, err};
+use crate::output::{Out, Report};
 use crate::props::{describe, describe_transform, props_schema};
 
-pub fn run(cmd: &SchemaCmd) -> CliResult<Report> {
+pub fn run(g: &Global, cmd: &SchemaCmd, out: &Out) -> CliResult<Report> {
     register_builtin_components();
     match cmd {
         SchemaCmd::Components => components(),
         SchemaCmd::Component { type_name } => component(type_name),
         SchemaCmd::Scene => {
             Ok(Report::new(scene_schema()).human(serde_json::to_string_pretty(&scene_schema()).unwrap_or_default()))
+        }
+        SchemaCmd::Script { class } => super::live::run_scripts_method(g, "schema.script", json!({"class": class}), out),
+        SchemaCmd::Api { out: file, project_code, filter } => {
+            let r = super::live::run_scripts_method(
+                g,
+                "schema.api",
+                json!({"projectCode": project_code, "filter": filter}),
+                out,
+            )?;
+            let Some(file) = file else { return Ok(r) };
+            let text = serde_json::to_string_pretty(&r.data).unwrap_or_default();
+            zengine_core::files::write_text_file(file, &text)
+                .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
+            let types = r.data["types"].as_array().map_or(0, Vec::len);
+            Ok(Report::new(json!({"out": file.display().to_string(), "types": types}))
+                .human(format!("Wrote {types} type(s) to {}", file.display()))
+                .warnings(r.warnings))
         }
     }
 }

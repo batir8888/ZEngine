@@ -1,5 +1,6 @@
 //! `zengine` driving a running editor through its control server, on throwaway projects: `editor start --headless`,
-//! live scene commands, undo, compile errors, `editor stop`.
+//! live scene commands, undo, compile errors, `editor stop`; and the commands on the project's C# code (`scripts
+//! compile/eval`, `cmd list/run`, `schema script`) in a hidden batch editor and in a running one.
 //!
 //! Needs `zengine-editor` built next to `zengine` (`cargo build -p zengine-editor`) and the managed runtime in
 //! `ZENGINE_MANAGED_DIR` (`dotnet publish managed/ZEngine/ZEngine.csproj ...`); without them the tests print SKIP.
@@ -127,7 +128,7 @@ fn live_editor_session() {
     assert_eq!(env["data"]["running"], true);
     assert_eq!(env["data"]["openScene"], "Assets/Scenes/Main.scene");
     assert_eq!(env["data"]["blockedByDialog"], false);
-    assert_eq!(env["data"]["customCommandsLoaded"], false);
+    assert_eq!(env["data"]["customCommandsLoaded"], true, "the scripts compiled (there are none)");
 
     // The hierarchy through the editor.
     let (code, env) = zengine(&root, &["scene", "tree", "--live"]);
@@ -248,4 +249,187 @@ fn broken_script_keeps_the_server_answering() {
     let (code, env) = zengine(&root, &["editor", "stop", "--force"]);
     assert_eq!(code, 0, "{env}");
     assert!(!root.join("Temp").join("ZEngineRemote.json").exists());
+}
+
+// ------------------------------------------------------------------------------------------------ C# code
+
+const SPINNER: &str = "using ZEngine;\n\npublic enum SpinAxis { X, Y, Z }\n\npublic class Spinner : MonoBehaviour\n{\n    \
+    [Range(0f, 720f)] public float speed = 90f;\n    public SpinAxis axis = SpinAxis.Y;\n    public GameObject target;\n}\n";
+
+const TOOLS: &str = "using System.Collections.Generic;\nusing ZEngine;\nusing ZEngineEditor;\n\npublic static class LevelTools\n{\n    \
+    [CliCommand(\"level.spawn\", \"Creates spinning cubes\")]\n    \
+    static List<string> Spawn([CliArg(\"How many\")] int count, float speed = 45f, Vector3 start = default)\n    {\n        \
+    var names = new List<string>();\n        for (int i = 0; i < count; i++)\n        {\n            \
+    var go = GameObject.CreatePrimitive(PrimitiveType.Cube);\n            go.name = \"Cube\" + i;\n            \
+    go.transform.position = start + new Vector3(i * 2, 0, 0);\n            go.AddComponent<Spinner>().speed = speed;\n            \
+    names.Add(go.name);\n        }\n        return names;\n    }\n\n    \
+    [CliCommand(\"level.stats\")]\n    static int Stats() => Object.FindObjectsByType<Spinner>(FindObjectsSortMode.None).Length;\n}\n";
+
+/// A project with a MonoBehaviour and editor code with `[CliCommand]` methods.
+fn script_project(dir: &Path) -> PathBuf {
+    let root = new_project(dir, true);
+    let assets = root.join("Assets");
+    std::fs::create_dir_all(assets.join("Scripts")).unwrap();
+    std::fs::create_dir_all(assets.join("Editor")).unwrap();
+    std::fs::write(assets.join("Scripts").join("Spinner.cs"), SPINNER).unwrap();
+    std::fs::write(assets.join("Editor").join("LevelTools.cs"), TOOLS).unwrap();
+    root
+}
+
+/// `count` unused-variable warnings, and with `error` a type error on the last line.
+fn noisy(root: &Path, count: usize, error: bool) -> usize {
+    let mut text = String::from("public class Noisy\n{\n    void M()\n    {\n");
+    for i in 0..count {
+        text += &format!("        int unused{i};\n");
+    }
+    if error {
+        text += "        int broken = \"text\";\n";
+    }
+    text += "    }\n}\n";
+    std::fs::write(root.join("Assets").join("Scripts").join("Noisy.cs"), &text).unwrap();
+    text.lines().count() - 2
+}
+
+#[test]
+fn script_commands_in_a_hidden_editor() {
+    if !available("script_commands_in_a_hidden_editor") {
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = script_project(tmp.path());
+    let _guard = Guard(root.clone());
+
+    let (code, env) = zengine(&root, &["scripts", "compile"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["errors"], 0);
+
+    // The error is listed even behind more warnings than the text output holds (100).
+    let error_line = noisy(&root, 101, true);
+    let (code, env) = zengine(&root, &["scripts", "compile"]);
+    assert_eq!(code, 5, "{env}");
+    assert_eq!(env["data"]["warnings"], 101, "{env}");
+    let e = env["errors"].as_array().unwrap().iter().find(|e| e["id"] == "CS0029").unwrap_or_else(|| panic!("{env}"));
+    assert_eq!(e["file"], "Assets/Scripts/Noisy.cs");
+    assert_eq!(e["line"].as_u64(), Some(error_line as u64));
+    // An assembly that depends on a failed one says so.
+    assert!(env["data"]["diagnostics"].to_string().contains("ZENGINE0008"), "{env}");
+
+    // Warnings of an assembly reused unchanged are still reported: --strict fails on the second run too.
+    noisy(&root, 3, false);
+    for _ in 0..2 {
+        let (code, env) = zengine(&root, &["scripts", "compile", "--strict"]);
+        assert_eq!(code, 5, "{env}");
+        assert_eq!(env["data"]["warnings"], 3, "{env}");
+    }
+    let (code, env) = zengine(&root, &["scripts", "compile", "--platform", "windows"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(root.join("Temp/ScriptCheck/WindowsStandalone64/Assembly-CSharp.dll").is_file());
+    std::fs::remove_file(root.join("Assets/Scripts/Noisy.cs")).unwrap();
+
+    // Snippets: values, the project's own types (the ones the editor loaded), compile and run errors.
+    let (code, env) = zengine(&root, &["scripts", "eval", "1 + 2"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["result"], 3);
+    let snippet = "var s = new GameObject(\"Probe\").AddComponent<Spinner>();\n\
+                   Object.FindObjectsByType<Spinner>(FindObjectsSortMode.None).Length * 100 + (int)s.speed";
+    let (code, env) = zengine(&root, &["scripts", "eval", snippet]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["result"], 190);
+    assert!(env["warnings"].to_string().contains("not saved"), "a batch editor does not save: {env}");
+    let (code, env) = zengine(&root, &["scripts", "eval", "int a = 1;\nnoSuchName + a"]);
+    assert_eq!(code, 5, "{env}");
+    assert_eq!(env["errors"][1]["file"], "eval");
+    assert_eq!(env["errors"][1]["line"], 2);
+    let (code, env) = zengine(&root, &["scripts", "eval", "throw new System.InvalidOperationException(\"boom\")"]);
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["errors"][0]["code"], "RUN_FAILED");
+    assert_eq!(env["data"]["exception"]["type"], "System.InvalidOperationException");
+
+    // [CliCommand] methods.
+    let (code, env) = zengine(&root, &["cmd", "list"]);
+    assert_eq!(code, 0, "{env}");
+    let spawn = env["data"]["commands"].as_array().unwrap().iter().find(|c| c["name"] == "level.spawn").unwrap().clone();
+    assert_eq!(spawn["args"][0]["name"], "count");
+    assert_eq!(spawn["args"][0]["required"], true);
+    assert_eq!(spawn["args"][0]["schema"]["type"], "integer");
+    assert_eq!(spawn["args"][2]["schema"]["csharpType"], "Vector3");
+    let (code, env) = zengine(&root, &["cmd", "run", "level.spawn", "--arg", "count=2", "--arg", "start=1,0,0"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["result"], serde_json::json!(["Cube0", "Cube1"]));
+    let (code, env) = zengine(&root, &["cmd", "run", "level.spawn", "--arg", "count=two"]);
+    assert_eq!(code, 2, "{env}");
+    assert!(env["errors"][0]["message"].as_str().unwrap().contains("count"), "{env}");
+    let (code, env) = zengine(&root, &["cmd", "run", "level.spawn"]);
+    assert_eq!(code, 2, "{env}");
+    let (code, env) = zengine(&root, &["cmd", "run", "level.nope"]);
+    assert_eq!(code, 11, "{env}");
+
+    let (code, env) = zengine(&root, &["schema", "script", "Spinner"]);
+    assert_eq!(code, 0, "{env}");
+    let props = &env["data"]["schema"]["properties"];
+    assert_eq!(props["speed"]["maximum"], 720.0);
+    assert_eq!(props["axis"]["enum"], serde_json::json!(["X", "Y", "Z"]));
+    assert_eq!(props["target"]["x-refType"], "GameObject");
+    let (code, env) = zengine(&root, &["schema", "api", "--filter", "ZEngine.Vector3"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(env["data"]["types"].as_array().unwrap().iter().any(|t| t["fullName"] == "ZEngine.Vector3"), "{env}");
+
+    // Files: a script from a template, the IDE projects.
+    let (code, env) = zengine(&root, &["scripts", "new", "EnemyAI"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["path"], "Assets/Scripts/EnemyAI.cs");
+    assert_eq!(env["data"]["guid"].as_str().unwrap().len(), 32);
+    let text = std::fs::read_to_string(root.join("Assets/Scripts/EnemyAI.cs")).unwrap();
+    assert!(text.contains("public class EnemyAI : MonoBehaviour"), "{text}");
+    let (code, env) = zengine(&root, &["scripts", "new", "EnemyAI"]);
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["errors"][0]["code"], "ALREADY_EXISTS");
+    let (code, env) = zengine(&root, &["scripts", "solution"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(root.join("Assembly-CSharp-Editor.csproj").is_file(), "{env}");
+}
+
+#[test]
+fn script_commands_in_a_running_editor() {
+    if !available("script_commands_in_a_running_editor") {
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = script_project(tmp.path());
+    let _guard = Guard(root.clone());
+    let (code, env) = zengine(&root, &["editor", "start", "--headless", "--wait", "--timeout", "300"]);
+    assert_eq!(code, 0, "{env}");
+
+    // An open editor runs them (no second editor on the project).
+    let (code, env) = zengine(&root, &["cmd", "run", "level.spawn", "--arg", "count=3"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["live"], true);
+    let (_, env) = zengine(&root, &["cmd", "run", "level.stats"]);
+    assert_eq!(env["data"]["result"], 3, "{env}");
+    let (code, env) = zengine(&root, &["editor", "undo"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["step"], "Agent: cmd.run");
+    let (_, env) = zengine(&root, &["scripts", "eval", "Object.FindObjectsByType<Spinner>(FindObjectsSortMode.None).Length"]);
+    assert_eq!(env["data"]["result"], 0, "undone: {env}");
+
+    // A script that stops compiling: the compile answers with the error, the commands are not loaded.
+    std::fs::write(root.join("Assets/Scripts/Broken.cs"), "public class Broken { int x = \"s\"; }\n").unwrap();
+    let (code, env) = zengine(&root, &["scripts", "compile"]);
+    assert_eq!(code, 5, "{env}");
+    assert_eq!(env["errors"][1]["file"], "Assets/Scripts/Broken.cs", "{env}");
+    let (_, env) = zengine(&root, &["editor", "status"]);
+    assert_eq!(env["data"]["compileState"], "errors");
+    assert_eq!(env["data"]["customCommandsLoaded"], false);
+    let (code, env) = zengine(&root, &["cmd", "list"]);
+    assert_eq!(code, 5, "{env}");
+    std::fs::remove_file(root.join("Assets/Scripts/Broken.cs")).unwrap();
+    let (code, env) = zengine(&root, &["scripts", "compile"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&root, &["cmd", "list"]);
+    assert_eq!(code, 0, "{env}");
+
+    let (code, env) = zengine(&root, &["editor", "stop", "--force"]);
+    assert_eq!(code, 0, "{env}");
 }

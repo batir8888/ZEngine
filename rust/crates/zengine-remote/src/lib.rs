@@ -7,6 +7,7 @@
 //! - [`ops`]: the scene, prefab, asset and project-settings operations. The CLI runs them on the project's files;
 //!   the editor runs the same code on its open scene and asset database, so a live command answers exactly as the
 //!   offline one.
+//! - [`scripts`]: results of the methods on the project's C# code (compile, eval, `[CliCommand]`).
 //! - [`error`], [`report`]: error kinds (stable tokens, CLI exit codes) and results.
 
 pub mod client;
@@ -18,6 +19,7 @@ pub mod methods;
 pub mod ops;
 pub mod protocol;
 pub mod report;
+pub mod scripts;
 pub mod server;
 
 pub use client::Client;
