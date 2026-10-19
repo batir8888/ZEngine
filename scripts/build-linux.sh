@@ -9,6 +9,7 @@
 #                        Release uses the dist profile (fat LTO)
 #   --no-ready-to-run    plain IL build of the managed layer instead of ReadyToRun
 #   --skip-dxc           do not download DXC into rust/.dxc (use ZENGINE_DXC or dxc on PATH)
+# Without a .NET 10 SDK on PATH it is installed into ~/.dotnet (dotnet-install.sh, no sudo).
 # System packages are listed in README.md (Linux section).
 set -euo pipefail
 
@@ -32,7 +33,7 @@ while [ $# -gt 0 ]; do
             ;;
         --no-ready-to-run) ready_to_run=0 ;;
         --skip-dxc) fetch_dxc=0 ;;
-        -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
@@ -73,7 +74,37 @@ fi
 
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 export DOTNET_NOLOGO=1
-need dotnet "Install the .NET 10 SDK (dotnet-sdk-10.0 or dotnet-install.sh from Microsoft): C# scripting needs it."
+
+# .NET 10 SDK: the one on PATH, else ~/.dotnet, else installed into ~/.dotnet with Microsoft's dotnet-install.sh
+# (no sudo). The editor finds ~/.dotnet by itself; DOTNET_ROOT is only needed when an older .NET is installed
+# system-wide (it is searched first).
+has_sdk10() { "$1" --list-sdks 2>/dev/null | grep -q '^10\.'; }
+user_dotnet="$HOME/.dotnet"
+if command -v dotnet >/dev/null 2>&1 && has_sdk10 dotnet; then
+    echo "=== .NET: $(command -v dotnet) (SDK $(dotnet --version))"
+else
+    if ! { [ -x "$user_dotnet/dotnet" ] && has_sdk10 "$user_dotnet/dotnet"; }; then
+        echo "=== .NET 10 SDK not found: installing into $user_dotnet"
+        install_tmp="$(mktemp -d)"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --retry 3 -o "$install_tmp/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q -O "$install_tmp/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
+        else
+            echo "error: curl or wget is needed to install .NET (or install dotnet-sdk-10.0 yourself)" >&2
+            exit 1
+        fi
+        bash "$install_tmp/dotnet-install.sh" --channel 10.0 --install-dir "$user_dotnet"
+        rm -rf "$install_tmp"
+        has_sdk10 "$user_dotnet/dotnet" || { echo "error: .NET 10 SDK installation into $user_dotnet failed" >&2; exit 1; }
+    fi
+    export DOTNET_ROOT="$user_dotnet"
+    export PATH="$user_dotnet:$PATH"
+    echo "=== .NET: $user_dotnet/dotnet (SDK $(dotnet --version))"
+    if [ -d /usr/share/dotnet ] || [ -d /usr/lib/dotnet ] || [ -d /usr/lib64/dotnet ] || [ -f /etc/dotnet/install_location ]; then
+        echo "note: an older system-wide .NET exists; run the editor with DOTNET_ROOT=$user_dotnet" >&2
+    fi
+fi
 cd "$root/rust"
 
 if [ -n "$dist" ]; then
