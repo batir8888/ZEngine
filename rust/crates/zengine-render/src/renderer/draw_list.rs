@@ -457,6 +457,8 @@ impl Renderer {
         let joints = mesh.bind_poses.len().min(256);
         skin.clear();
         skin.resize(joints, cb::mat(&Mat4::IDENTITY));
+        // Joints the vertices reference past the skin's list read zero matrices.
+        skin.resize(joints.max(r.gpu.skin_joints as usize), [0.0; 16]);
         let mut bounds = Aabb::default();
         for (i, &b) in r.bones.iter().take(joints).enumerate() {
             if b != 0 && scene.is_alive(b) {
@@ -472,7 +474,8 @@ impl Renderer {
             bounds.encapsulate_point(lo);
             bounds.encapsulate_point(hi);
         }
-        let palette = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
+        // The shader declares 256 bones; only the ones the mesh uses are uploaded.
+        let palette = self.uniforms.push_bound(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
         self.palette = skin;
         self.draws.rec_mut(i).skin = Some(palette);
         self.draws.set_bounds(i, bounds);
