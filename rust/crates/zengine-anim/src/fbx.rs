@@ -152,7 +152,7 @@ fn convert_part(
     for &fi in part.face_indices.iter() {
         let Some(&face) = mesh.faces.get(fi as usize) else { continue };
         let n = mesh.triangulate_face(&mut tri, face) as usize;
-        for t in tri[..n * 3].chunks_exact(3) {
+        for t in tri[..n * 3].as_chunks::<3>().0 {
             for &ix in &[t[0], t[2], t[1]] {
                 let ix = ix as usize;
                 let pos_index = mesh.vertex_position.indices[ix];
@@ -366,13 +366,9 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
             let r: Vec<(f32, Quat, i32)> =
                 bn.rotation_keys.iter().map(|k| (k.time as f32, quat(k.value), mode(k.flags))).collect();
             if !(bn.constant_rotation && r.iter().all(|k| quat_dot(k.1, rest.rotation).abs() > 1.0 - 1e-6)) {
-                let comps: [(&str, fn(Quat) -> f32); 4] = [
-                    ("localRotation.x", |q| q.x),
-                    ("localRotation.y", |q| q.y),
-                    ("localRotation.z", |q| q.z),
-                    ("localRotation.w", |q| q.w),
-                ];
-                for (prop, get) in comps {
+                let props = ["localRotation.x", "localRotation.y", "localRotation.z", "localRotation.w"];
+                for (c, prop) in props.into_iter().enumerate() {
+                    let get = |q: Quat| [q.x, q.y, q.z, q.w][c];
                     add(
                         &mut clip,
                         prop,

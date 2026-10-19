@@ -279,7 +279,8 @@ impl Evaluator {
                 let p = &cb.paths[slot as usize];
                 let Some(go) = p.go else { continue };
                 let channel = channel as usize;
-                let v = out.entry(value_key(go, channel), || Value { go, channel, path: p.path, sum: 0.0, weight: 0.0 });
+                let v =
+                    out.entry(value_key(go, channel), || Value { go, channel, path: p.path, sum: 0.0, weight: 0.0 });
                 v.sum += b.curve.evaluate(time) * s.weight;
                 v.weight += s.weight;
             }
