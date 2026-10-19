@@ -1,7 +1,8 @@
 //! Hosts the .NET (CoreCLR) runtime inside the native process. Port of `ManagedRuntime.h/.cpp`.
 //!
-//! hostfxr of the newest installed .NET host is located the way nethost does it (`DOTNET_ROOT`, the registered
-//! install location, the default install folders), the runtime is initialized from
+//! hostfxr is taken from the runtime a player build ships in `dotnet/` ([`bundled_dotnet_root`],
+//! [`runtime_bundle_files`]), else from the newest installed .NET host, located the way nethost does it
+//! (`DOTNET_ROOT`, the registered install location, the default install folders). The runtime is initialized from
 //! `ZEngine.runtimeconfig.json`, and `ZEngine.Interop.NativeEntry.Initialize` is bound through
 //! `load_assembly_and_get_function_pointer`. Initialize copies the engine's [`NativeApi`] and fills a
 //! [`ManagedApi`]. Script assemblies are loaded later by the managed side into a collectible
@@ -175,30 +176,97 @@ fn registered_install_location() -> Option<PathBuf> {
     }
 }
 
-/// Finds hostfxr of the newest installed .NET host. Mirrors the standard nethost lookup.
-pub fn find_hostfxr() -> Option<PathBuf> {
-    for root in dotnet_roots() {
-        let fxr_dir = root.join("host").join("fxr");
-        let Ok(entries) = std::fs::read_dir(&fxr_dir) else { continue };
-        let mut best: Option<([i32; 3], PathBuf)> = None;
-        for e in entries.flatten() {
-            if !e.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let Some(v) = parse_version(&e.file_name().to_string_lossy()) else { continue };
-            let lib = e.path().join(HOSTFXR_LIB);
-            if !lib.exists() {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(bv, _)| v > *bv) {
-                best = Some((v, lib));
-            }
+/// The newest hostfxr in `<root>/host/fxr/<version>/`.
+fn newest_hostfxr(root: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root.join("host").join("fxr")).ok()?;
+    let mut best: Option<([i32; 3], PathBuf)> = None;
+    for e in entries.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
         }
-        if let Some((_, lib)) = best {
-            return Some(lib);
+        let Some(v) = parse_version(&e.file_name().to_string_lossy()) else { continue };
+        let lib = e.path().join(HOSTFXR_LIB);
+        if !lib.exists() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(bv, _)| v > *bv) {
+            best = Some((v, lib));
         }
     }
-    None
+    best.map(|(_, lib)| lib)
+}
+
+/// Finds hostfxr of the newest installed .NET host. Mirrors the standard nethost lookup.
+pub fn find_hostfxr() -> Option<PathBuf> {
+    dotnet_roots().iter().find_map(|root| newest_hostfxr(root))
+}
+
+/// The .NET root a player build ships: `dotnet/` next to `managed/`. Laid out like an installation
+/// (`host/fxr/<version>/`, `shared/Microsoft.NETCore.App/<version>/`), so hostfxr resolves the framework there.
+pub fn bundled_dotnet_root(managed_dir: &Path) -> PathBuf {
+    managed_dir.parent().unwrap_or(Path::new("")).join("dotnet")
+}
+
+/// The framework `ZEngine.runtimeconfig.json` asks for: (name, minimum version).
+fn required_framework(managed_dir: &Path) -> Option<(String, [i32; 3])> {
+    let text = zengine_core::files::read_text_file(managed_dir.join("ZEngine.runtimeconfig.json")).ok()?;
+    let j: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let fw = j.get("runtimeOptions")?.get("framework")?;
+    Some((fw.get("name")?.as_str()?.to_owned(), parse_version(fw.get("version")?.as_str()?)?))
+}
+
+/// The newest complete `<root>/shared/<name>/<version>/` the runtime config accepts (`LatestMinor`: the same major
+/// version, not older than `min`).
+fn newest_framework(root: &Path, name: &str, min: [i32; 3]) -> Option<PathBuf> {
+    std::fs::read_dir(root.join("shared").join(name))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| Some((parse_version(&e.file_name().to_string_lossy())?, e.path())))
+        .filter(|(v, p)| v[0] == min[0] && *v >= min && p.join("System.Private.CoreLib.dll").is_file())
+        .max_by_key(|(v, _)| *v)
+        .map(|(_, p)| p)
+}
+
+/// hostfxr of the runtime bundled next to `managed_dir`, when it has the framework the runtime config needs.
+fn bundled_hostfxr(managed_dir: &Path) -> Option<PathBuf> {
+    let root = bundled_dotnet_root(managed_dir);
+    let (name, min) = required_framework(managed_dir)?;
+    newest_framework(&root, &name, min)?;
+    newest_hostfxr(&root)
+}
+
+/// Every file below `dir`, recursively.
+fn files_below(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            files_below(&p, out)?;
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+/// The .NET runtime a player build ships in `dotnet/` (see [`bundled_dotnet_root`]), so that players run the C#
+/// scripts without installing .NET: the newest hostfxr, the newest framework version `ZEngine.runtimeconfig.json`
+/// accepts and the license files, as (source file, path relative to `dotnet/`). They come from the runtime bundled
+/// next to `managed_dir`, else from the first installed .NET root that has both.
+pub fn runtime_bundle_files(managed_dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    let (name, min) = required_framework(managed_dir)
+        .ok_or_else(|| format!("cannot read ZEngine.runtimeconfig.json in '{}'", managed_dir.display()))?;
+    for root in std::iter::once(bundled_dotnet_root(managed_dir)).chain(dotnet_roots()) {
+        let (Some(fxr), Some(fw)) = (newest_hostfxr(&root), newest_framework(&root, &name, min)) else { continue };
+        let mut files = vec![fxr];
+        files_below(&fw, &mut files)?;
+        files
+            .extend(["LICENSE.txt", "ThirdPartyNotices.txt"].map(|n| root.join(n)).into_iter().filter(|p| p.is_file()));
+        let rel = |f: &Path| f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+        return Ok(files.into_iter().map(|f| (f.clone(), rel(&f))).collect());
+    }
+    Err(format!("no .NET installation with {name} {}.x found", min[0]))
 }
 
 /// The hosted CoreCLR and the managed function table.
@@ -237,9 +305,14 @@ impl ManagedRuntime {
             return Err(format!("Managed runtime files not found in '{}'", managed_dir.display()));
         }
 
-        // Locate hostfxr for the installed .NET runtime.
-        let hostfxr_path =
-            find_hostfxr().ok_or_else(|| format!("{HOSTFXR_LIB} not found. Is the .NET 10 runtime installed?"))?;
+        // Locate hostfxr: the runtime shipped with the game first (DOTNET_ROOT may name an older .NET), then the
+        // installed one. hostfxr takes the .NET root from its own location.
+        let hostfxr_path = bundled_hostfxr(managed_dir).or_else(find_hostfxr).ok_or_else(|| {
+            format!(
+                "{HOSTFXR_LIB} not found: no '{}' folder and no .NET 10 runtime installed",
+                bundled_dotnet_root(managed_dir).display()
+            )
+        })?;
         // SAFETY: loading hostfxr runs its initializers, which have no preconditions.
         let lib = unsafe { Library::new(&hostfxr_path) }.map_err(|_| "Failed to load hostfxr".to_owned())?;
         // The CLR cannot be unloaded from a process: hostfxr stays loaded until exit.
@@ -310,7 +383,11 @@ impl ManagedRuntime {
         self.native = Some(native);
         self.api = Some(api);
         self.running = true;
-        log_info!("CoreCLR started (.NET managed layer loaded from '{}')", managed_dir.display());
+        log_info!(
+            "CoreCLR started (.NET managed layer loaded from '{}', host '{}')",
+            managed_dir.display(),
+            hostfxr_path.display()
+        );
         Ok(())
     }
 

@@ -4,7 +4,8 @@
 //! (Library/LastBuildReport.json); the Build Settings window (its content is `build_build_settings_ui` in
 //! `asset_tools_uitk`).
 //!
-//! Layout of a build: `<Product>[.exe]` (the player), `managed/`, `dxc/` (the player compiles its HLSL with DXC at
+//! Layout of a build: `<Product>[.exe]` (the player), `managed/`, `dotnet/` (the .NET runtime, so players need no
+//! .NET install), `dxc/` (the player compiles its HLSL with DXC at
 //! run time on every platform), `fonts/` (when the editor has one), `Assets/`, `Packages/<name>/`,
 //! `Library/Imported/`, `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
@@ -145,7 +146,7 @@ fn category(rel: &str) -> &'static str {
     match e.as_str() {
         ".meta" => return "Metadata",
         _ if top == "Library" => return "Scripts",
-        _ if top == "managed" || top == "fonts" || top == "dxc" || e == ".exe" => return "Engine",
+        _ if matches!(top, "managed" | "dotnet" | "fonts" | "dxc") || e == ".exe" => return "Engine",
         _ if top == "ProjectSettings" => return "Settings",
         _ => {}
     }
@@ -453,6 +454,18 @@ impl EditorApp {
                     put(&mut r, &f, &format!("managed/{n}"));
                 }
             }
+        }
+        // The .NET runtime goes along in dotnet/: the managed layer is framework-dependent, and players should not
+        // have to install .NET for the scripts to run.
+        match zengine_script::runtime_bundle_files(&managed) {
+            Ok(files) => {
+                for (f, rel) in files {
+                    put(&mut r, &f, &format!("dotnet/{rel}"));
+                }
+            }
+            Err(err) => r.warnings.push(format!(
+                "The .NET runtime was not bundled ({err}); players will need .NET 10 installed for C# scripts"
+            )),
         }
         if !server && let Ok(rd) = std::fs::read_dir(self.exe_dir.join("fonts")) {
             for f in rd.filter_map(|x| x.ok().map(|x| x.path())).filter(|p| p.is_file()) {

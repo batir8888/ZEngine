@@ -19,7 +19,7 @@ pub mod system;
 pub mod templates;
 
 pub use interop::{INTEROP_VERSION, ManagedApi, NativeApi, PhysicsMessage, ScriptMessage};
-pub use runtime::{ManagedRuntime, find_hostfxr};
+pub use runtime::{ManagedRuntime, bundled_dotnet_root, find_hostfxr, runtime_bundle_files};
 pub use solution::{
     CsprojSpec, ScriptSolutionFiles, build_csproj, build_csproj_default, build_sln, build_sln_single, build_slnx,
     project_guid, script_project_specs, script_solution_name, write_script_solution,

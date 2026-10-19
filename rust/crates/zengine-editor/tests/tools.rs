@@ -281,8 +281,26 @@ fn fake_editor_dir(dir: &Path) -> PathBuf {
     std::fs::write(exe.join("managed").join("ZEngine.dll"), b"dll").unwrap();
     std::fs::write(exe.join("managed").join("Microsoft.CodeAnalysis.dll"), b"roslyn").unwrap();
     std::fs::write(exe.join("managed").join("ZEngine.pdb"), b"pdb").unwrap();
+    std::fs::write(
+        exe.join("managed").join("ZEngine.runtimeconfig.json"),
+        r#"{"runtimeOptions": {"framework": {"name": "Microsoft.NETCore.App", "version": "10.0.0"}}}"#,
+    )
+    .unwrap();
+    // A .NET runtime bundled with the editor: the builds take it from here.
+    let dotnet = exe.join("dotnet");
+    std::fs::create_dir_all(dotnet.join("host/fxr/10.0.5")).unwrap();
+    std::fs::write(dotnet.join("host/fxr/10.0.5").join(HOSTFXR), b"fxr").unwrap();
+    for v in ["9.0.0", "10.0.2", "10.0.5"] {
+        std::fs::create_dir_all(dotnet.join("shared/Microsoft.NETCore.App").join(v)).unwrap();
+        std::fs::write(dotnet.join("shared/Microsoft.NETCore.App").join(v).join("System.Private.CoreLib.dll"), b"c")
+            .unwrap();
+    }
+    std::fs::write(dotnet.join("LICENSE.txt"), b"MIT").unwrap();
+    std::fs::write(dotnet.join("dotnet.exe"), b"muxer").unwrap();
     exe
 }
+
+const HOSTFXR: &str = if cfg!(windows) { "hostfxr.dll" } else { "libhostfxr.so" };
 
 #[test]
 fn player_build_copies_the_game_incrementally() {
@@ -310,6 +328,13 @@ fn player_build_copies_the_game_incrementally() {
     assert!(out.join("managed").join("ZEngine.dll").is_file());
     assert!(!out.join("managed").join("Microsoft.CodeAnalysis.dll").exists(), "Roslyn is editor-only");
     assert!(!out.join("managed").join("ZEngine.pdb").exists(), "no symbols outside development builds");
+    // The .NET runtime goes along: hostfxr, the newest accepted framework and the license, not the muxer.
+    let dotnet = out.join("dotnet");
+    assert!(dotnet.join("host/fxr/10.0.5").join(HOSTFXR).is_file());
+    assert!(dotnet.join("shared/Microsoft.NETCore.App/10.0.5/System.Private.CoreLib.dll").is_file());
+    assert!(!dotnet.join("shared/Microsoft.NETCore.App/10.0.2").exists());
+    assert!(!dotnet.join("shared/Microsoft.NETCore.App/9.0.0").exists());
+    assert!(dotnet.join("LICENSE.txt").is_file() && !dotnet.join("dotnet.exe").exists());
     assert_eq!(app.build_pipeline.last_build_exe, out.join(exe));
     let r = app.build_pipeline.last_build.clone();
     assert!(r.success && r.copied > 0 && r.files.iter().any(|f| f.1 == "Scenes"));
