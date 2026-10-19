@@ -15,5 +15,9 @@ serde_json.workspace = true
 rapier3d = { workspace = true, features = ["parallel"] }
 rapier2d.workspace = true
 
+# 8-wide SIMD in the 3D solver: x86-64 builds target AVX2 (rust/.cargo/config.toml).
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+rapier3d = { workspace = true, features = ["simd8"] }
+
 [dev-dependencies]
 tempfile.workspace = true

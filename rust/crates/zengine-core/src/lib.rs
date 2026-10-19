@@ -3,6 +3,7 @@
 //! Port of `engine/include/zengine/Core.h` + `engine/src/Core.cpp`.
 
 pub mod base64;
+pub mod cpu;
 pub mod files;
 mod guid;
 pub mod log;
