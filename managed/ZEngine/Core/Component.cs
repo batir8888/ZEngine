@@ -8,10 +8,11 @@ namespace ZEngine
     public unsafe class Component : Object
     {
         static readonly Dictionary<uint, Component> s_cache = new();
-        // Script components (id -> owner). Their wrapper is the MonoBehaviour currently running them, which changes
-        // with play mode and code reloads, so only the type query is cached: lookups that walk past a script (most
-        // GetComponent calls on scripted objects) skip the native type name and the type switch.
-        static readonly Dictionary<uint, uint> s_scripts = new();
+        // Script components with a running instance. Their wrapper is the MonoBehaviour currently running them, which
+        // changes with play mode and code reloads, so it is looked up per call; lookups that walk past a running
+        // script (most GetComponent calls on scripted objects in play mode) skip the native type name and the type
+        // switch. Only a live instance is trusted: anything else takes the full lookup again.
+        static readonly HashSet<uint> s_scripts = new();
         internal uint goId;
 
         internal override bool Exists => Native.Api.CompGetGameObject(id) != 0;
@@ -98,14 +99,19 @@ namespace ZEngine
         {
             if (compId == 0) return null;
             if (s_cache.TryGetValue(compId, out Component? c)) return c;
-            if (s_scripts.TryGetValue(compId, out uint owner)) return ScriptInstance(compId, owner);
+            if (s_scripts.Contains(compId))
+            {
+                if (ScriptHost.FindInstance(compId) is { } running) return running;
+                s_scripts.Remove(compId);
+            }
             string type = Native.Read(Native.Api.CompGetType, compId);
             uint go = Native.Api.CompGetGameObject(compId);
             if (type == "Script")
             {
-                if (s_scripts.Count > 20000) PruneScripts();
-                s_scripts[compId] = go;
-                return ScriptInstance(compId, go);
+                if (ScriptHost.FindInstance(compId) is not { } instance) return ScriptHost.EditModeInstance(compId, go);
+                if (s_scripts.Count > 20000) s_scripts.Clear();
+                s_scripts.Add(compId);
+                return instance;
             }
             Component? comp = type switch
             {
@@ -156,21 +162,11 @@ namespace ZEngine
             return comp;
         }
 
-        static MonoBehaviour? ScriptInstance(uint compId, uint go)
-            => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go);
-
         static void Prune()
         {
             var dead = new List<uint>();
             foreach (var kv in s_cache) if (!kv.Value.Exists) dead.Add(kv.Key);
             foreach (uint k in dead) s_cache.Remove(k);
-        }
-
-        static void PruneScripts()
-        {
-            var dead = new List<uint>();
-            foreach (uint k in s_scripts.Keys) if (Native.Api.CompGetGameObject(k) == 0) dead.Add(k);
-            foreach (uint k in dead) s_scripts.Remove(k);
         }
 
         // Wrapper that was already created for `compId`, or null (never creates one).
