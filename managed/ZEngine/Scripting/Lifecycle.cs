@@ -125,6 +125,8 @@ namespace ZEngine
                     RunStatic(m => m.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>() is { } a &&
                                    (int)a.loadType == root.GetProperty("loadType").GetInt32());
                     return "{\"ok\":true}";
+                case "loadError":   // why the last LoadScripts failed
+                    return "{\"error\":" + JsonSerializer.Serialize(ScriptHost.LastLoadError) + "}";
                 case "editorInit":
                     EditorInit();
                     return "{\"ok\":true}";

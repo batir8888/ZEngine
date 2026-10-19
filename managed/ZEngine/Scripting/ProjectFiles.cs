@@ -17,11 +17,13 @@ namespace ZEngine
             {
                 try
                 {
+                    bool unresolved = false;   // e.g. a project copied from another machine (C:\... paths on Linux)
                     using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file));
                     foreach (JsonProperty p in doc.RootElement.EnumerateObject())
                         if (p.Value.ValueKind == JsonValueKind.String && Directory.Exists(p.Value.GetString()))
                             list.Add((p.Name, p.Value.GetString()!));
-                    return list;
+                        else unresolved = true;
+                    if (!unresolved) return list;
                 }
                 catch (Exception) { list.Clear(); }
             }
@@ -34,7 +36,9 @@ namespace ZEngine
                     try
                     {
                         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(pj));
-                        if (doc.RootElement.TryGetProperty("name", out JsonElement n) && n.GetString() is { Length: > 0 } name) list.Add((name, dir));
+                        if (doc.RootElement.TryGetProperty("name", out JsonElement n) && n.GetString() is { Length: > 0 } name &&
+                            !list.Exists(m => m.Item1 == name))
+                            list.Add((name, dir));
                     }
                     catch (Exception) { }
                 }

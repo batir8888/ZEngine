@@ -22,7 +22,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::json;
-use zengine_core::{FastMap, FastSet, Json, ObjectId, log_info, log_warn};
+use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::components::ScriptComponent;
 use zengine_scene::{Scene, SceneListener};
@@ -245,6 +245,8 @@ struct State {
     code_generation: i32,
     after_scene_load_pending: bool,
     assembly_loaded: bool,
+    /// Why the last [`ScriptSystem::load_assembly`] failed ("" after a successful load).
+    load_error: String,
     hot_reloading: bool,
     previous_listener: Option<Box<dyn SceneListener>>,
 }
@@ -268,6 +270,7 @@ impl Default for State {
             code_generation: 0,
             after_scene_load_pending: false,
             assembly_loaded: false,
+            load_error: String::new(),
             hot_reloading: false,
             previous_listener: None,
         }
@@ -624,7 +627,18 @@ impl ScriptSystem {
         }
         let dir = out_dll.parent().unwrap_or(Path::new(""));
         let diag = self.compile_project(project_root, dir, "Editor", defines)?;
-        if self.load_assembly(out_dll, true) { Ok(diag) } else { Err(diag) }
+        if self.load_assembly(out_dll, true) { Ok(diag) } else { Err(self.with_load_error(diag)) }
+    }
+
+    /// Why the last [`Self::load_assembly`] failed ("" after a successful load).
+    pub fn last_load_error(&self) -> String {
+        self.st.borrow().load_error.clone()
+    }
+
+    /// Compiler diagnostics (warnings) followed by the reason the compiled code could not be loaded.
+    pub fn with_load_error(&self, diag: String) -> String {
+        let reason = format!("Scripts compiled, but loading them failed: {}", self.last_load_error());
+        if diag.trim().is_empty() { reason } else { format!("{diag}\n{reason}") }
     }
 
     /// Play mode reload: compiles, then replaces every running instance with one of the new code, carrying over its
@@ -726,7 +740,12 @@ impl ScriptSystem {
     /// unloaded). `initialize` = false defers \[OnCodeInitializing\] (hot reload calls it after restoring the
     /// instances). Edit-mode instances belong to the old code and are torn down first.
     pub fn load_assembly(&self, dll: &Path, initialize: bool) -> bool {
-        let Some(api) = self.managed_api() else { return false };
+        let Some(api) = self.managed_api() else {
+            let reason = "the .NET runtime is not running (see the error at startup)";
+            log_error!("Failed to load script assembly '{}': {reason}", dll.display());
+            self.st.borrow_mut().load_error = reason.into();
+            return false;
+        };
         let (loaded, hot) = {
             let st = self.st.borrow();
             (st.assembly_loaded, st.hot_reloading)
@@ -743,10 +762,27 @@ impl ScriptSystem {
         // SAFETY: managed entry point; NUL-terminated path.
         let ok = api.load_scripts.is_some_and(|f| unsafe { f(path.as_ptr()) } != 0);
         self.refresh_types();
-        let count = self.st.borrow().types.len();
-        log_info!("Loaded script assembly '{p}': {count} behaviour type(s){}", if ok { "" } else { " (FAILED)" });
+        let load_error = if ok {
+            String::new()
+        } else if api.load_scripts.is_none() {
+            "ZEngine.dll is too old (no LoadScripts)".into()
+        } else {
+            // The managed side also logged it, with the full exception.
+            let r = self.call(&json!({"cmd": "loadError"}));
+            match r.get("error").and_then(Json::as_str).map(str::trim) {
+                Some(e) if !e.is_empty() => e.lines().next().unwrap_or(e).to_owned(),
+                _ => "the managed runtime reported no reason".into(),
+            }
+        };
+        if ok {
+            let count = self.st.borrow().types.len();
+            log_info!("Loaded script assembly '{p}': {count} behaviour type(s)");
+        } else {
+            log_error!("Failed to load script assembly '{p}': {load_error}");
+        }
         {
             let mut st = self.st.borrow_mut();
+            st.load_error = load_error;
             st.assembly_loaded = ok;
             st.code_generation += 1;
         }
