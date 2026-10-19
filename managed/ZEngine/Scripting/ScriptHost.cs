@@ -74,6 +74,8 @@ namespace ZEngine
             }
         }
         static string? s_loadDir;
+        // Why the last Load failed ("" after a successful load): the native side puts it into the compile result.
+        internal static string LastLoadError = "";
 
         // Loaded assemblies that are editor-only (asmdef includePlatforms: [Editor]); they hold Edit Mode tests.
         internal static HashSet<string> EditorOnlyAssemblies()
@@ -151,6 +153,7 @@ namespace ZEngine
         internal static int Load(string path)
         {
             Unload();
+            LastLoadError = "";
             try
             {
                 // All assemblies of the manifest next to `path` (dependency order); a lone dll otherwise.
@@ -183,7 +186,12 @@ namespace ZEngine
                 {
                     Type[] types;
                     try { types = asm.GetTypes(); }
-                    catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
+                    catch (ReflectionTypeLoadException e)
+                    {
+                        types = e.Types.Where(t => t != null).ToArray()!;
+                        var reasons = e.LoaderExceptions.Where(x => x != null).Select(x => x!.Message).Distinct().Take(10);
+                        Debug.LogWarning($"Some types of '{asm.GetName().Name}' could not be loaded:\n" + string.Join("\n", reasons));
+                    }
                     foreach (Type t in types)
                     {
                         if (t.IsGenericTypeDefinition) continue;
@@ -197,7 +205,8 @@ namespace ZEngine
             }
             catch (Exception e)
             {
-                Debug.LogError($"Failed to load script assembly '{path}': {e.Message}");
+                LastLoadError = e.ToString();
+                Debug.LogError($"Failed to load script assembly '{path}': {e}");
                 return 0;
             }
         }

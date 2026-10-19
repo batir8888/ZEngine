@@ -837,6 +837,7 @@ impl Engine {
         self.write_solution();
         let ms = job.start.elapsed().as_secs_f64() * 1000.0;
         let diag = match result {
+            Ok(d) if !ok => self.scripts.with_load_error(d),
             Ok(d) | Err(d) => d,
         };
         *self.script_diagnostics.borrow_mut() = diag.clone();
@@ -851,7 +852,7 @@ impl Engine {
             }
             self.sync_custom_importers();
         } else {
-            log_error!("Script compilation failed:\n{diag}");
+            log_error!("Script compilation failed:\n{}", or_no_diagnostics(&diag));
         }
         true
     }
@@ -870,7 +871,13 @@ impl Engine {
     /// Compile + load (edit mode only).
     pub fn rebuild_scripts(&self) -> bool {
         self.wait_script_rebuild();
-        if !self.scripts.ready() || self.state.get() != PlayState::Edit {
+        if !self.scripts.ready() {
+            if self.config.borrow().compile_scripts {
+                log_error!("Scripts were not compiled: the .NET runtime is not running (see the error at startup)");
+            }
+            return false;
+        }
+        if self.state.get() != PlayState::Edit {
             return false;
         }
         if !self.config.borrow().compile_scripts {
@@ -906,7 +913,7 @@ impl Engine {
             }
             self.sync_custom_importers();
         } else {
-            log_error!("Script compilation failed:\n{diag}");
+            log_error!("Script compilation failed:\n{}", or_no_diagnostics(&diag));
         }
         ok
     }
@@ -935,7 +942,7 @@ impl Engine {
         if ok {
             log_info!("Scripts reloaded while playing in {ms:.0} ms");
         } else {
-            log_error!("Script compilation failed (the previous code keeps running):\n{diag}");
+            log_error!("Script compilation failed (the previous code keeps running):\n{}", or_no_diagnostics(&diag));
         }
         ok
     }
@@ -1347,6 +1354,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Compiler output for the log; never empty, so a failure always says something.
+fn or_no_diagnostics(diag: &str) -> &str {
+    if diag.trim().is_empty() { "the compiler reported failure without diagnostics" } else { diag }
 }
 
 /// Picks the camera that renders the game: tagged "MainCamera" first, then highest depth. Returns the camera's
