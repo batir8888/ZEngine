@@ -915,6 +915,7 @@ fn generate(root: &Path) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    zengine_core::cpu::require_supported();
     let Some(dir) = std::env::args_os().nth(1) else {
         println!("usage: zengine-bench-gen <projectDir>");
         return ExitCode::from(2);

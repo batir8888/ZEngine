@@ -9,6 +9,7 @@ zengine_platform::prefer_discrete_gpu!();
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
+    zengine_platform::os::require_supported_cpu();
     // The game runs on a thread of its own, so that thread's locals (the gamepad poller of zengine-platform's input)
     // are dropped while the process is intact. Dropped at process exit instead, they would join a poller thread
     // Windows has already stopped, and abort. macOS needs the window on the main thread.
