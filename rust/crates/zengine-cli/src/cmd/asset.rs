@@ -31,10 +31,7 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
                 Some(_) => return err(Kind::Usage, "--props must be a JSON object"),
             };
             let kind = kind.to_possible_value().map(|v| v.get_name().to_owned()).unwrap_or_default();
-            (
-                "asset.create",
-                json!({"kind": kind, "path": path, "props": props, "class": class, "dryRun": w.dry_run}),
-            )
+            ("asset.create", json!({"kind": kind, "path": path, "props": props, "class": class, "dryRun": w.dry_run}))
         }
         AssetCmd::Move { src, dst, w } => ("asset.move", json!({"src": src, "dst": dst, "dryRun": w.dry_run})),
         AssetCmd::Rename { asset, name, w } => {
@@ -63,10 +60,7 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
         AssetCmd::Material(MaterialCmd::Set { material, prop, value, force, w }) => {
             let mut values = Map::new();
             values.insert(prop.clone(), parse_value(value));
-            (
-                "asset.material.set",
-                json!({"material": material, "props": values, "force": force, "dryRun": w.dry_run}),
-            )
+            ("asset.material.set", json!({"material": material, "props": values, "force": force, "dryRun": w.dry_run}))
         }
         AssetCmd::Material(MaterialCmd::Shader { material, shader, w }) => {
             ("asset.material.shader", json!({"material": material, "shader": shader, "dryRun": w.dry_run}))
@@ -74,9 +68,7 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
         AssetCmd::ExportPackage { out, paths, deps } => {
             ("asset.exportPackage", json!({"out": abs(out), "paths": paths, "deps": deps}))
         }
-        AssetCmd::ImportPackage { file, w } => {
-            ("asset.importPackage", json!({"file": abs(file), "dryRun": w.dry_run}))
-        }
+        AssetCmd::ImportPackage { file, w } => ("asset.importPackage", json!({"file": abs(file), "dryRun": w.dry_run})),
     };
     run_method(g, method, params)
 }

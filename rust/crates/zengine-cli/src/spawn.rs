@@ -56,6 +56,29 @@ pub fn find_tool(tool: Tool, explicit: Option<&Path>) -> CliResult<PathBuf> {
     err(Kind::ToolMissing, format!("{name} was not found next to zengine or on PATH; pass {}", tool.option()))
 }
 
+/// Makes this process's stdin, stdout and stderr non-inheritable before it starts a process that outlives it (the
+/// editor of `editor start`). Windows hands every inheritable handle to a child, so the editor would otherwise keep
+/// the caller's pipes open, and a caller reading our output to the end (an agent, a test) would wait for the editor
+/// to exit.
+#[cfg(windows)]
+pub fn detach_std_handles() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain Win32 calls on this process's standard handles; invalid or null handles are skipped.
+        unsafe {
+            let h = GetStdHandle(id);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// Unix children get the standard streams set for them (null) and no other descriptors (close-on-exec).
+#[cfg(not(windows))]
+pub fn detach_std_handles() {}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())

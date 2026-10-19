@@ -82,7 +82,12 @@ fn primitive_mesh(name: &str) -> CliResult<&'static str> {
         "cylinder" => "Cylinder",
         "plane" => "Plane",
         "quad" => "Quad",
-        _ => return err(Kind::Usage, format!("Unknown primitive '{name}' (cube, sphere, capsule, cylinder, plane, quad)")),
+        _ => {
+            return err(
+                Kind::Usage,
+                format!("Unknown primitive '{name}' (cube, sphere, capsule, cylinder, plane, quad)"),
+            );
+        }
     })
 }
 
@@ -187,7 +192,10 @@ pub fn call(
             let index = p.opt_u64("index").map(|i| (i as usize).min(siblings));
             scene.set_parent(go, new_parent, p.bool("keepWorld"), index);
             let path = object_path(scene, go);
-            Ok((json!({"id": go, "oldPath": old, "path": path, "parent": new_parent}), format!("Moved '{old}' to '{path}'")))
+            Ok((
+                json!({"id": go, "oldPath": old, "path": path, "parent": new_parent}),
+                format!("Moved '{old}' to '{path}'"),
+            ))
         }
         "object.duplicate" => {
             let go = find_object(scene, &p.addr("object")?)?;
@@ -208,9 +216,10 @@ pub fn call(
             }
             let path = object_path(scene, go);
             match (active, tag) {
-                (Some(a), None) => {
-                    Ok((json!({"id": go, "path": path, "old": old_active, "active": a}), format!("{path}: active = {a}")))
-                }
+                (Some(a), None) => Ok((
+                    json!({"id": go, "path": path, "old": old_active, "active": a}),
+                    format!("{path}: active = {a}"),
+                )),
                 (None, Some(t)) => {
                     Ok((json!({"id": go, "path": path, "old": old_tag, "tag": t}), format!("{path}: tag = {t}")))
                 }
@@ -526,7 +535,13 @@ fn tree(
     Ok((data, human))
 }
 
-fn get(ws: &Workspace, path: &str, scene: &mut Scene, object: &str, component: Option<&str>) -> CliResult<(Json, String)> {
+fn get(
+    ws: &Workspace,
+    path: &str,
+    scene: &mut Scene,
+    object: &str,
+    component: Option<&str>,
+) -> CliResult<(Json, String)> {
     let go = find_object(scene, object)?;
     let mut data = match component {
         Some(ty) => {

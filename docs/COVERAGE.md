@@ -251,8 +251,9 @@
 |---|---|---|
 | FR-CLI-01 | ◐ | Утилита `zengine` ([CLI.md](CLI.md)): `project`, `build`, `test run`, `scripts exec`, `run`, `editor script` без окна; под ней `zengine-editor --build`, `--create-project`, `--run-tests`, `--execute-method` (диалоги отвечают «OK») и `zengine-player --headless` |
 | FR-CLI-02 | ◐ | `--project`, `--scene`, `--frames`, `--screenshot`, `--build`, `--development-build`, `--create-project`, `--test-script`, `--run-tests`, `--test-platform`, `--test-filter`, `--test-results`, `--execute-method`, `--log-file`; `zengine project upgrade` (обновление проекта). Нет: экспорт пакета и реестр из командной строки (этап 2 [CLI-PLAN.md](CLI-PLAN.md)); лицензии и телеметрии в движке нет |
-| FR-CLI-03 | ✓ | `zengine`: единая таблица кодов (5 — ошибки компиляции, 6 — тесты, 7 — сборка, 4 — проект открыт в редакторе, 9 — таймаут…) и JSON-конверт с токеном ошибки; сами editor/player: 0/1/2/3, плеер — 101 при панике |
-| FR-CLI-04, 05 | ✗ | |
+| FR-CLI-03 | ✓ | `zengine`: единая таблица кодов (5 — ошибки компиляции, 6 — тесты, 7 — сборка, 4 — проект открыт в редакторе без сервера, 8 — редактор не отвечает, 9 — таймаут…) и JSON-конверт с токеном ошибки; сами editor/player: 0/1/2/3, плеер — 101 при панике |
+| FR-CLI-04 | ◐ | Сервер управления в Rust-ядре редактора ([CLI.md](CLI.md#живой-редактор-сервер-управления)): JSON-RPC 2.0 по HTTP только на 127.0.0.1, случайный порт, токен в `Temp/ZEngineRemote.json`, `rpc.discover`; включается флагом `--remote` или настройкой «Allow local agents» (по умолчанию выключена, NFR-SEC-04) и отвечает и при ошибках компиляции C#. Чтение иерархии и объектов, правка объектов, компонентов, префабов, ассетов и настроек проекта (каждая правка — шаг Undo «Agent: …»), Play Mode, журнал, снимок окна, профайлер, команды автоматизации; `zengine editor start/status/stop`, `--live`, запись в открытый проект идёт через редактор. Нет: выполнение C#-кода в живом редакторе (`scripts eval`, `[CliCommand]` — этап 4 [CLI-PLAN.md](CLI-PLAN.md)) и сервер в плеере (`run --remote`) |
+| FR-CLI-05 | ✗ | |
 
 ## 4.27 Совместимость C# API с Unity
 

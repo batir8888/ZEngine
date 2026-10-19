@@ -314,6 +314,7 @@ fn open(g: &Global, root: &Path, scene: Option<&str>) -> CliResult<Report> {
         cmd.arg("--log-file").arg(l);
     }
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    spawn::detach_std_handles();
     let child =
         cmd.spawn().map_err(|e| CliError::new(Kind::ToolMissing, format!("Cannot start {}: {e}", editor.display())))?;
     Ok(Report::new(json!({"alreadyOpen": false, "pid": child.id()}))

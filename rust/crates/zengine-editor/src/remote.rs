@@ -226,8 +226,10 @@ impl EditorApp {
                 let _ = std::fs::remove_file(&path);
                 self.save_screenshot(&path);
                 let r = match png_size(&path) {
-                    Some((w, h)) => Ok(Report::new(json!({"path": path.display().to_string(), "width": w, "height": h}))
-                        .human(format!("Saved {} ({w}x{h})", path.display()))),
+                    Some((w, h)) => {
+                        Ok(Report::new(json!({"path": path.display().to_string(), "width": w, "height": h}))
+                            .human(format!("Saved {} ({w}x{h})", path.display())))
+                    }
                     None => err(Kind::Internal, format!("Could not write {}", path.display())),
                 };
                 inc.reply(r);
@@ -251,8 +253,10 @@ impl EditorApp {
                     if self.engine.state() == PlayState::Edit {
                         inc.reply(err(Kind::Usage, "Play Mode ended before the steps were done"));
                     } else if left <= 0 {
-                        inc.reply(Ok(Report::new(json!({"steps": total, "playMode": play_mode_name(self.engine.state())}))
-                            .human(format!("Stepped {total} frame(s)"))));
+                        inc.reply(Ok(Report::new(
+                            json!({"steps": total, "playMode": play_mode_name(self.engine.state())}),
+                        )
+                        .human(format!("Stepped {total} frame(s)"))));
                     } else {
                         self.step_frame();
                         keep.push(Pending::Step { inc, left: left - 1, total });
@@ -348,8 +352,10 @@ impl EditorApp {
         if let Some(w) = self.window.as_mut() {
             w.request_close();
         }
-        Ok(Report::new(json!({"quitting": true, "saved": saved, "discarded": dirty && !saved, "pid": std::process::id()}))
-            .human("The editor is closing"))
+        Ok(Report::new(
+            json!({"quitting": true, "saved": saved, "discarded": dirty && !saved, "pid": std::process::id()}),
+        )
+        .human("The editor is closing"))
     }
 
     /// Methods on the editor itself.
@@ -387,8 +393,10 @@ impl EditorApp {
                 }
                 self.hierarchy_dirty = true;
                 let verb = if undo { "Undid" } else { "Redid" };
-                Ok(Report::new(json!({"step": label, "canUndo": self.undo.can_undo(), "canRedo": self.undo.can_redo()}))
-                    .human(format!("{verb} '{label}'")))
+                Ok(Report::new(
+                    json!({"step": label, "canUndo": self.undo.can_undo(), "canRedo": self.undo.can_redo()}),
+                )
+                .human(format!("{verb} '{label}'")))
             }
             "editor.save" => {
                 if !self.editing() {
@@ -427,7 +435,9 @@ impl EditorApp {
             }
             "play.start" => {
                 if !self.editing() {
-                    return Ok(Report::new(json!({"playMode": play_mode_name(self.engine.state())})).human("Already playing"));
+                    return Ok(
+                        Report::new(json!({"playMode": play_mode_name(self.engine.state())})).human("Already playing")
+                    );
                 }
                 if self.compile_state() == "errors" {
                     return err(Kind::CompileErrors, "The scripts do not compile (see editor.status diagnostics)");
@@ -448,8 +458,11 @@ impl EditorApp {
                 }
                 let paused = p["paused"].as_bool().unwrap_or(self.engine.state() != PlayState::Paused);
                 self.engine.set_paused(paused);
-                Ok(Report::new(json!({"playMode": play_mode_name(self.engine.state())}))
-                    .human(if paused { "Paused" } else { "Playing" }))
+                Ok(Report::new(json!({"playMode": play_mode_name(self.engine.state())})).human(if paused {
+                    "Paused"
+                } else {
+                    "Playing"
+                }))
             }
             "play.status" => {
                 let st = self.engine.state();
@@ -492,7 +505,10 @@ impl EditorApp {
             if p["save"].as_bool().unwrap_or(false) {
                 self.save_current_scene(false);
             } else if !p["force"].as_bool().unwrap_or(false) {
-                return err(Kind::UnsavedChanges, "The open scene has unsaved changes (save, or force to discard them)");
+                return err(
+                    Kind::UnsavedChanges,
+                    "The open scene has unsaved changes (save, or force to discard them)",
+                );
             }
         }
         if self.stage.active && !self.close_prefab_stage(false) {

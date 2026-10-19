@@ -4110,6 +4110,7 @@ dependencies = [
  "clap_complete",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
  "zengine-anim",
  "zengine-assets",
  "zengine-core",

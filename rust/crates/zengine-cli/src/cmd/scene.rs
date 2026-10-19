@@ -125,10 +125,9 @@ fn component(c: &ComponentCmd) -> CliResult<(&'static str, Json)> {
                 }),
             )
         }
-        ComponentCmd::Remove { object, type_name, s, w } => (
-            "component.remove",
-            json!({"object": object, "type": type_name, "scene": s.scene, "dryRun": w.dry_run}),
-        ),
+        ComponentCmd::Remove { object, type_name, s, w } => {
+            ("component.remove", json!({"object": object, "type": type_name, "scene": s.scene, "dryRun": w.dry_run}))
+        }
         ComponentCmd::Set { object, type_name, prop, value, props, force, s, w } => {
             let values = props_arg(prop.as_deref(), value.as_deref(), props.as_deref())?;
             (

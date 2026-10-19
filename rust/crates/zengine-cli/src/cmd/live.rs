@@ -166,7 +166,9 @@ pub fn editor(g: &Global, e: &EditorCmd, out: &Out) -> CliResult<Report> {
     let root = || project::find(g.project.as_deref());
     match e {
         EditorCmd::Script { .. } => super::batch::editor(g, e, out),
-        EditorCmd::Start { headless, scene, wait, port } => start(g, &root()?, *headless, scene.as_deref(), *wait, *port),
+        EditorCmd::Start { headless, scene, wait, port } => {
+            start(g, &root()?, *headless, scene.as_deref(), *wait, *port)
+        }
         EditorCmd::Status { wait } => {
             let root = root()?;
             if *wait {
@@ -249,8 +251,9 @@ fn start(
     if let Some(p) = port {
         cmd.arg("--remote-port").arg(p.to_string());
     }
-    // Not piped: the editor outlives this command.
+    // Not piped, and not holding our caller's pipes: the editor outlives this command.
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    spawn::detach_std_handles();
     let mut child =
         cmd.spawn().map_err(|e| CliError::new(Kind::ToolMissing, format!("Cannot start {}: {e}", exe.display())))?;
     let pid = child.id();
@@ -258,10 +261,7 @@ fn start(
         if let Ok(Some(status)) = child.try_wait() {
             return err(
                 Kind::RunFailed,
-                format!(
-                    "The editor exited ({status}) before its control server answered; see {}",
-                    log.display()
-                ),
+                format!("The editor exited ({status}) before its control server answered; see {}", log.display()),
             );
         }
         match wait_status(root, Some(pid), wait, Instant::now()) {
@@ -341,7 +341,6 @@ fn file_entries(path: &Path, min: u8, limit: usize) -> Vec<Json> {
                 continue;
             }
         };
-        let _ = rank;
         out.push(json!({"level": level, "rank": rank, "message": msg}));
     }
     out.retain(|e| e["rank"].as_u64().unwrap_or(0) >= min as u64);
@@ -387,8 +386,9 @@ fn logs(
             .iter()
             .map(|e| format!("[{}] {}\n", e["level"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("")))
             .collect();
-        return Ok(Report::new(json!({"source": "file", "file": file.display().to_string(), "entries": entries}))
-            .human(human));
+        return Ok(
+            Report::new(json!({"source": "file", "file": file.display().to_string(), "entries": entries})).human(human)
+        );
     };
     let params = |since: Option<u64>| json!({"level": level, "since": since, "limit": limit});
     if !follow {
@@ -462,6 +462,9 @@ pub fn profile(g: &Global, c: &ProfileCmd) -> CliResult<Report> {
     std::fs::write(&file, &csv)
         .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write {}: {e}", file.display())))?;
     let rows = r.data["rows"].clone();
-    Ok(Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames}))
-        .human(format!("Wrote {} ({} rows)", file.display(), rows)))
+    Ok(Report::new(json!({"file": file.display().to_string(), "rows": rows, "frames": frames})).human(format!(
+        "Wrote {} ({} rows)",
+        file.display(),
+        rows
+    )))
 }

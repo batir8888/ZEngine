@@ -25,5 +25,8 @@ zengine-render.workspace = true
 zengine-scene.workspace = true
 zengine-script.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -155,7 +155,6 @@ impl Workspace<'static> {
         }
         Ok(ws)
     }
-
 }
 
 impl<'a> Workspace<'a> {
