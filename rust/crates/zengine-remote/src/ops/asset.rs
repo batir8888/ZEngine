@@ -463,6 +463,10 @@ fn template_key(menu: &str) -> String {
     m.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
+fn key_of(t: &zengine_script::ScriptTemplate) -> String {
+    template_key(&t.menu)
+}
+
 /// `scripts new`: a script (or assembly definition) from a template of Create > Scripting, named `name`.
 fn new_script(ws: &mut Workspace, name: &str, template: Option<&str>, dir: Option<&str>, dry_run: bool) -> CliResult<Report> {
     let templates = zengine_script::script_templates(&ws.root);
@@ -481,12 +485,18 @@ fn new_script(ws: &mut Workspace, name: &str, template: Option<&str>, dir: Optio
     if !valid {
         return err(Kind::Usage, format!("'{name}' is not a valid {} name", if t.extension == ".cs" { "class" } else { "file" }));
     }
-    let folder = ws.project_path(dir.unwrap_or("Assets/Scripts")).trim_end_matches('/').to_owned();
+    // Edit Mode tests live in editor code (an Editor folder): elsewhere they would be Play Mode tests.
+    let default_dir = match key_of(t).as_str() {
+        "edit-mode-test" => "Assets/Editor/Tests",
+        "play-mode-test" => "Assets/Tests",
+        _ => "Assets/Scripts",
+    };
+    let folder = ws.project_path(dir.unwrap_or(default_dir)).trim_end_matches('/').to_owned();
     if !(folder == "Assets" || folder.starts_with("Assets/")) || folder.contains("..") {
         return err(Kind::Usage, format!("'{folder}': scripts live below Assets/"));
     }
     let path = new_path(ws, &format!("{folder}/{name}{}", t.extension))?;
-    let key = template_key(&t.menu);
+    let key = key_of(t);
     if !dry_run {
         std::fs::create_dir_all(ws.absolute(&folder))
             .map_err(|e| CliError::new(Kind::Internal, format!("Cannot create {folder}: {e}")))?;

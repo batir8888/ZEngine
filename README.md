@@ -50,8 +50,11 @@
   `Assembly-CSharp.dll`; Roslyn в игру не попадает).
 * **Тесты проекта**: атрибуты `[Test]`/`[TestCase]`/`[ZEngineTest]`, async‑тесты, LogAssert, замеры производительности,
   окно Test Runner (Edit/Play Mode), запуск из командной строки с отчётом NUnit XML.
-* **Командная строка `zengine`** для разработчиков, CI и ИИ‑агентов: проекты, настройки, проверка ссылок, сборка, тесты,
-  headless‑запуск со скриншотом; JSON‑вывод и единые коды выхода ([docs/CLI.md](docs/CLI.md)).
+* **Командная строка `zengine`** для разработчиков, CI и ИИ‑агентов: проекты, сцены, объекты, компоненты, префабы и ассеты
+  без ручной правки JSON, компиляция C# с полной диагностикой, `scripts eval` и свои команды `[CliCommand]`, тесты,
+  сборка, headless‑запуск со скриншотом, бенчмарки; управление запущенным редактором и игрой по локальному JSON‑RPC;
+  JSON‑вывод и единые коды выхода ([docs/CLI.md](docs/CLI.md), справочник — [docs/CLI-REFERENCE.md](docs/CLI-REFERENCE.md)).
+  Инструкцию для агентов `zengine skill install` кладёт в проект (skill Claude Code или `AGENTS.md`).
 * **Автоматизация**: `--build`, `--create-project`, `--run-tests`, `--test-script` (скриптовый UI‑драйвер), `--headless` (плеер и
   редактор: окно не показывается, рендер во внеэкранный буфер).
 
@@ -188,6 +191,8 @@ zengine-editor.exe --project C:\Games\MyGame --build C:\Games\MyGame\Build\Win64
 zengine-player.exe --project C:\Games\MyGame        rem запустить проект без редактора
 zengine.exe -p C:\Games\MyGame run --headless --frames 300 --screenshot shot.png   rem то же без окна, со снимком
 zengine.exe -p C:\Games\MyGame test run --json     rem тесты; список всех команд: zengine commands
+zengine.exe -p C:\Games\MyGame scripts compile     rem ошибки C# с файлом и строкой
+zengine.exe -p C:\Games\MyGame skill install       rem инструкция для ИИ-агентов (.claude/skills/zengine)
 ```
 
 Горячие клавиши: `Q/W/E/R` инструменты, `F` — к выделенному, `H` — скрыть/показать выделенное в Scene view, `Ctrl+Z/Y` undo/redo, `Ctrl+D` дублировать,

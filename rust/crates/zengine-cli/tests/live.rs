@@ -1,6 +1,7 @@
 //! `zengine` driving a running editor through its control server, on throwaway projects: `editor start --headless`,
 //! live scene commands, undo, compile errors, `editor stop`; and the commands on the project's C# code (`scripts
-//! compile/eval`, `cmd list/run`, `schema script`) in a hidden batch editor and in a running one.
+//! compile/eval`, `cmd list/run`, `schema script`, `test list`) in a hidden batch editor and in a running one; a game
+//! started with `zengine run --remote` (`player ...`, `--game`).
 //!
 //! Needs `zengine-editor` built next to `zengine` (`cargo build -p zengine-editor`) and the managed runtime in
 //! `ZENGINE_MANAGED_DIR` (`dotnet publish managed/ZEngine/ZEngine.csproj ...`); without them the tests print SKIP.
@@ -365,6 +366,15 @@ fn script_commands_in_a_hidden_editor() {
     let (code, env) = zengine(&root, &["cmd", "run", "level.nope"]);
     assert_eq!(code, 11, "{env}");
 
+    // Tests of the editor code.
+    let test = "using ZEngine.Testing;\npublic class SmokeTests\n{\n    [Test] public void Adds() { Assert.AreEqual(2, 1 + 1); }\n}\n";
+    std::fs::write(root.join("Assets/Editor/SmokeTests.cs"), test).unwrap();
+    let (code, env) = zengine(&root, &["test", "list", "--filter", "smoke"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["count"], 1, "{env}");
+    assert_eq!(env["data"]["tests"][0]["fullName"], "SmokeTests.Adds");
+    assert_eq!(env["data"]["tests"][0]["mode"], "edit");
+
     let (code, env) = zengine(&root, &["schema", "script", "Spinner"]);
     assert_eq!(code, 0, "{env}");
     let props = &env["data"]["schema"]["properties"];
@@ -432,4 +442,81 @@ fn script_commands_in_a_running_editor() {
 
     let (code, env) = zengine(&root, &["editor", "stop", "--force"]);
     assert_eq!(code, 0, "{env}");
+}
+
+// ------------------------------------------------------------------------------------------------ a running game
+
+#[test]
+fn game_control_server() {
+    if !available("game_control_server") {
+        return;
+    }
+    let player = editor_exe().with_file_name(format!("zengine-player{}", std::env::consts::EXE_SUFFIX));
+    if !player.is_file() {
+        eprintln!("SKIP game_control_server: {} is not built (cargo build -p zengine-player)", player.display());
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path(), true);
+    let discovery = root.join("Temp").join("ZEngineRemote.player.json");
+    let _guard = GameGuard(discovery.clone());
+
+    let (code, env) = zengine(&root, &["player", "status"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["running"], false);
+    let (code, env) = zengine(&root, &["scene", "tree", "--game"]);
+    assert_eq!(code, 8, "{env}");
+
+    let (code, env) = zengine(&root, &["run", "--remote", "--headless", "--no-compile"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["kind"], "player");
+    assert_eq!(env["data"]["ready"], true);
+    assert!(discovery.is_file());
+    assert!(!root.join("Temp").join("ZEngineRemote.json").exists(), "the editor's file is not the game's");
+
+    let (code, env) = zengine(&root, &["scene", "tree", "--game"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["game"], true);
+    let (code, env) = zengine(&root, &["scene", "component", "set", "Main Camera", "Camera", "fieldOfView", "42", "--game"]);
+    assert_eq!(code, 0, "{env}");
+    let (_, env) = zengine(&root, &["scene", "get", "Main Camera", "--component", "Camera", "--game"]);
+    assert_eq!(env["data"]["component"]["props"]["fieldOfView"], 42.0, "{env}");
+    assert_eq!(camera_fov(&root, false), 60.0, "the scene file is untouched");
+    let (code, env) = zengine(&root, &["scene", "list", "--game"]);
+    assert_eq!(code, 2, "{env}");
+
+    let (code, env) = zengine(&root, &["player", "step", "3"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["steps"], 3);
+    let (_, st) = zengine(&root, &["player", "status"]);
+    assert_eq!(st["data"]["playMode"], "paused");
+    let shot = tmp.path().join("game.png");
+    let (code, env) = zengine(&root, &["player", "screenshot", shot.to_str().unwrap()]);
+    assert_eq!(code, 0, "{env}");
+    assert!(shot.is_file());
+    let (code, env) = zengine(&root, &["player", "logs", "--limit", "5"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["source"], "game");
+
+    let (code, env) = zengine(&root, &["player", "stop"]);
+    assert_eq!(code, 0, "{env}");
+    assert!(!discovery.exists(), "the game's discovery file is removed");
+}
+
+/// Kills a game left running by a failed test.
+struct GameGuard(PathBuf);
+
+impl Drop for GameGuard {
+    fn drop(&mut self) {
+        let Ok(text) = std::fs::read_to_string(&self.0) else { return };
+        let pid = serde_json::from_str::<Json>(&text).ok().and_then(|d| d["pid"].as_u64()).unwrap_or(0);
+        if pid != 0 {
+            if cfg!(windows) {
+                let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).output();
+            } else {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+            }
+        }
+    }
 }

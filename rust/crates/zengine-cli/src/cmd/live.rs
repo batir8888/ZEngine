@@ -17,7 +17,7 @@ use zengine_remote::methods;
 use zengine_remote::ops;
 use zengine_remote::{Client, discovery};
 
-use crate::cli::{EditorCmd, EditorView, Global, PlayCmd, ProfileCmd};
+use crate::cli::{EditorCmd, EditorView, Global, PlayCmd, PlayerCmd, ProfileCmd};
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::{Out, Report};
 use crate::project;
@@ -33,8 +33,21 @@ fn wait_timeout(g: &Global, default: u64) -> Duration {
     Duration::from_secs(g.timeout.unwrap_or(default))
 }
 
-/// The control server of the project's editor.
+/// The control server of the game started with `zengine run --remote`.
+pub fn game_client(g: &Global, root: &Path) -> CliResult<Client> {
+    Client::find_kind(root, "player", call_timeout(g)).ok_or_else(|| {
+        CliError::new(
+            Kind::Unreachable,
+            "No game with a control server is running for this project; start one with `zengine run --remote`",
+        )
+    })
+}
+
+/// The control server of the project's editor (with `--game`: of the running game).
 pub fn client(g: &Global, root: &Path) -> CliResult<Client> {
+    if g.game {
+        return game_client(g, root);
+    }
     if let Some(c) = Client::find(root, call_timeout(g)) {
         return Ok(c);
     }
@@ -69,6 +82,9 @@ pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Repor
     let root = project::find(g.project.as_deref())?;
     let dry_run = params.get("dryRun").and_then(Json::as_bool).unwrap_or(false);
     let takes_play_mode = m.params.iter().any(|p| p.name == "playMode");
+    if g.game {
+        return live_call(&game_client(g, &root)?, method, params);
+    }
     if g.live {
         let c = client(g, &root)?;
         if takes_play_mode {
@@ -464,6 +480,135 @@ fn logs(
         std::thread::sleep(Duration::from_millis(300));
     }
     Ok(Report::new(json!({"source": "editor", "followed": count, "last": last})).human(""))
+}
+
+// ------------------------------------------------------------------------------------------------ a running game
+
+/// `zengine run --remote`: starts the game (`args`: its command line without `--remote`) detached with its control
+/// server and returns once the server answers after the first frame.
+pub fn start_game(g: &Global, root: &Path, exe: &Path, args: &[std::ffi::OsString], port: Option<u16>, log: &Path) -> CliResult<Report> {
+    if let Some(d) = discovery::find_kind(root, "player") {
+        return err(
+            Kind::AlreadyExists,
+            format!("A game with a control server already runs for this project (process {}); `zengine player stop` first", d.pid),
+        );
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(args).arg("--remote");
+    if let Some(p) = port {
+        cmd.arg("--remote-port").arg(p.to_string());
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    spawn::detach_std_handles();
+    let mut child =
+        cmd.spawn().map_err(|e| CliError::new(Kind::ToolMissing, format!("Cannot start {}: {e}", exe.display())))?;
+    let pid = child.id();
+    let deadline = Instant::now() + wait_timeout(g, 120);
+    let mut last = String::from("no control server yet");
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return err(
+                Kind::RunFailed,
+                format!("The game exited ({status}) before its control server answered; see {}", log.display()),
+            );
+        }
+        if let Some(d) = discovery::find_kind(root, "player").filter(|d| d.pid == pid) {
+            let c = Client::new(d, Duration::from_secs(10));
+            match c.call("player.status", json!({})) {
+                Ok(st) if st.data["ready"] == true => {
+                    let mut st = st;
+                    if let Json::Object(m) = &mut st.data {
+                        m.insert("running".into(), json!(true));
+                        m.insert("server".into(), json!({"port": c.discovery.port, "pid": pid}));
+                        m.insert("log".into(), json!(log.display().to_string()));
+                    }
+                    let human = format!("Started: {}", game_status_text(&st.data));
+                    return Ok(st.human(human));
+                }
+                Ok(_) => last = "the first frame is not drawn yet".into(),
+                Err(e) => last = e.message,
+            }
+        }
+        if Instant::now() > deadline {
+            return err(Kind::Timeout, format!("The game did not answer in time ({last}); it keeps running (process {pid})"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn game_status_text(d: &Json) -> String {
+    format!(
+        "Game (process {}) on {}: {}, frame {}, scene {}",
+        d["pid"],
+        d["project"].as_str().unwrap_or("?"),
+        d["playMode"].as_str().unwrap_or("?"),
+        d["frame"],
+        d["scene"].as_str().or(d["sceneName"].as_str()).unwrap_or("-"),
+    )
+}
+
+pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
+    let root = project::find(g.project.as_deref())?;
+    if let PlayerCmd::Logs { level, limit, .. } = c
+        && discovery::find_kind(&root, "player").is_none()
+    {
+        // No game running: the end of its log file.
+        let file = g.log_file.clone().unwrap_or_else(|| root.join("Logs").join("player.log"));
+        if !file.is_file() {
+            return err(Kind::NotFound, format!("No game is running and there is no {}", file.display()));
+        }
+        let entries = file_entries(&file, level_rank(level.as_deref())?, limit.unwrap_or(200) as usize);
+        let human: String = entries
+            .iter()
+            .map(|e| format!("[{}] {}\n", e["level"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("")))
+            .collect();
+        return Ok(
+            Report::new(json!({"source": "file", "file": file.display().to_string(), "entries": entries})).human(human)
+        );
+    }
+    if let PlayerCmd::Status = c
+        && discovery::find_kind(&root, "player").is_none()
+    {
+        return Ok(Report::new(json!({"running": false})).human("No game with a control server is running"));
+    }
+    let cl = game_client(g, &root)?;
+    match c {
+        PlayerCmd::Status => {
+            let mut st = cl.call("player.status", json!({}))?;
+            if let Json::Object(m) = &mut st.data {
+                m.insert("running".into(), json!(true));
+            }
+            let human = game_status_text(&st.data);
+            Ok(st.human(human))
+        }
+        PlayerCmd::Logs { level, since, limit } => {
+            let mut r = cl.call("player.logs", json!({"level": level, "since": since, "limit": limit}))?;
+            if let Json::Object(m) = &mut r.data {
+                m.insert("source".into(), json!("game"));
+            }
+            Ok(r)
+        }
+        PlayerCmd::Screenshot { out: file } => {
+            let path = std::path::absolute(file).unwrap_or_else(|_| file.clone());
+            cl.call("player.screenshot", json!({"path": path.display().to_string()}))
+        }
+        PlayerCmd::Pause => cl.call("player.pause", json!({"paused": true})),
+        PlayerCmd::Resume => cl.call("player.pause", json!({"paused": false})),
+        PlayerCmd::Step { frames } => cl.call("player.step", json!({"frames": frames})),
+        PlayerCmd::Stop => {
+            let pid = cl.discovery.pid;
+            cl.call("player.quit", json!({}))?;
+            out.progress(&format!("Waiting for the game (process {pid}) to exit"));
+            let deadline = Instant::now() + wait_timeout(g, 60);
+            while discovery::process_alive(pid) {
+                if Instant::now() > deadline {
+                    return err(Kind::Timeout, format!("The game (process {pid}) did not exit in time"));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(Report::new(json!({"stopped": true, "pid": pid})).human(format!("Stopped the game (process {pid})")))
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ play, profile

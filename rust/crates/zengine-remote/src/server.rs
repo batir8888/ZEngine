@@ -69,6 +69,7 @@ pub struct Server {
     pub port: u16,
     pub token: String,
     root: PathBuf,
+    kind: String,
     rx: Receiver<Incoming>,
     shared: Arc<Shared>,
     accept: Option<JoinHandle<()>>,
@@ -122,7 +123,8 @@ impl Server {
             project: cfg.root.display().to_string(),
             started_at: discovery::now_rfc3339(),
         };
-        let server = Server { port, token, root: cfg.root, rx, shared, accept: Some(accept), stopped: false };
+        let kind = d.kind.clone();
+        let server = Server { port, token, root: cfg.root, kind, rx, shared, accept: Some(accept), stopped: false };
         d.write(&server.root)?;
         Ok(server)
     }
@@ -164,13 +166,13 @@ impl Server {
         }
         // Calls still queued get an answer instead of waiting forever.
         while let Some(i) = self.try_recv() {
-            i.reply(Err(CliError::new(Kind::Unreachable, "The editor is shutting down")));
+            i.reply(Err(CliError::new(Kind::Unreachable, format!("The {} is shutting down", self.kind))));
         }
         let t0 = Instant::now();
         while self.shared.active.load(Ordering::SeqCst) > 0 && t0.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        discovery::remove(&self.root, std::process::id());
+        discovery::remove_kind(&self.root, &self.kind, std::process::id());
     }
 }
 

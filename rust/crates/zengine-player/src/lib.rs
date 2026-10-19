@@ -11,8 +11,10 @@
 //! - [`run_server`]: a dedicated server: no window, renderer or audio; the game ticks at a fixed rate until
 //!   Application.Quit, `--frames`, or Ctrl+C. A build with `boot.json` `{"server": true}` next to the executable
 //!   always runs as a server.
+//! - `--remote`: the control server for agents ([`remote`]), in the player and the dedicated server.
 
 mod args;
+pub mod remote;
 mod signals;
 
 use std::path::{Path, PathBuf};
@@ -130,9 +132,16 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
     engine.screen_height.set(0);
     engine.input_enabled.set(false);
     log_info!("Server running ({scene_path}); press Ctrl+C to stop");
+    let mut remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, true) } else { None };
     let mut frame = 0;
     let start = Instant::now();
     while !stop_requested() {
+        if let Some(r) = &mut remote {
+            r.drain(&engine);
+            if r.quit {
+                break;
+            }
+        }
         let rate = if args.tick_rate > 0 {
             args.tick_rate as f64
         } else if engine.target_frame_rate.get() > 0.0 {
@@ -145,6 +154,9 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
             break;
         }
         frame += 1;
+        if let Some(r) = &remote {
+            r.publish(&engine, frame, (0, 0), true);
+        }
         if args.frames > 0 && frame >= args.frames {
             break;
         }
@@ -157,6 +169,7 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
         }
     }
     log_info!("Server stopped after {frame} ticks");
+    drop(remote); // agents see the server go before the engine does
     engine.shutdown();
     EXIT_OK
 }
@@ -385,7 +398,14 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     let mut limiter = FrameLimiter::new();
     let mut ui = UiDrawData::default(); // reused every frame
     let mut last_cursor = (-1, -1);
+    let mut remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, false) } else { None };
     loop {
+        if let Some(r) = &mut remote {
+            r.drain(&engine);
+            if r.quit {
+                break;
+            }
+        }
         if let Some(w) = &mut window {
             {
                 let _p = profile!("Window.Messages");
@@ -432,6 +452,12 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
                 None => log_error!("Screenshot readback failed"),
             }
         }
+        if let Some(r) = &mut remote
+            && r.wants_screenshot()
+        {
+            let px = renderer.readback_rgba(&target);
+            r.deliver_screenshots(px.as_deref().map(|p| (target.width, target.height, p)));
+        }
         let resolution = [target.width, target.height];
         if window.is_some() {
             std::mem::swap(renderer.backbuffer(), &mut target);
@@ -469,14 +495,21 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
                 break;
             }
         }
+        if let Some(r) = &remote {
+            r.publish(&engine, frame, (resolution[0], resolution[1]), args.headless);
+        }
         if last_frame {
             break;
         }
         if args.headless && args.frames < 0 && !benchmark {
-            break; // safety: headless needs --frames
+            if remote.is_none() {
+                break; // safety: headless needs --frames
+            }
+            limiter.wait(60.0); // driven by agents until player.quit: real time, without burning a core
         }
     }
 
+    drop(remote); // agents see the server go before the engine does
     engine.shutdown();
     EXIT_OK
 }

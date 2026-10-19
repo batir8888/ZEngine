@@ -56,6 +56,9 @@ pub struct Global {
     /// writes go through it anyway whenever it has the project open with its control server on
     #[arg(long, global = true)]
     pub live: bool,
+    /// Run a scene command in the game started with `zengine run --remote` (its playing scene; nothing is saved)
+    #[arg(long, global = true, conflicts_with = "live")]
+    pub game: bool,
 }
 
 impl Global {
@@ -75,7 +78,11 @@ pub enum Cmd {
     /// Versions of the CLI, the editor, the project format and the script interop
     Version,
     /// Machine-readable manifest of every command, option and exit code
-    Commands,
+    Commands {
+        /// The reference as Markdown (docs/CLI-REFERENCE.md is generated with it)
+        #[arg(long)]
+        markdown: bool,
+    },
     /// Checks the installation (editor, player, .NET, DXC) and the project
     Doctor,
     /// Prints a shell completion script
@@ -105,6 +112,9 @@ pub enum Cmd {
     /// Play Mode of the running editor
     #[command(subcommand)]
     Play(PlayCmd),
+    /// The game started with `zengine run --remote`: status, log, screenshots, pause, step, stop
+    #[command(subcommand)]
+    Player(PlayerCmd),
     /// Profiler of the running editor
     #[command(subcommand)]
     Profile(ProfileCmd),
@@ -126,6 +136,12 @@ pub enum Cmd {
     /// Compile and check shaders with DXC
     #[command(subcommand)]
     Shader(ShaderCmd),
+    /// Frame-time benchmarks of the game, and comparing runs
+    #[command(subcommand)]
+    Bench(BenchCmd),
+    /// The guide for AI agents: print it, or install it into a project (Claude Code skill, AGENTS.md)
+    #[command(subcommand)]
+    Skill(SkillCmd),
 }
 
 impl Cmd {
@@ -133,7 +149,7 @@ impl Cmd {
     pub fn path(&self) -> String {
         let (group, sub): (&str, Option<&str>) = match self {
             Cmd::Version => ("version", None),
-            Cmd::Commands => ("commands", None),
+            Cmd::Commands { .. } => ("commands", None),
             Cmd::Doctor => ("doctor", None),
             Cmd::Completion { .. } => ("completion", None),
             Cmd::Project(p) => ("project", Some(p.name())),
@@ -144,6 +160,7 @@ impl Cmd {
             Cmd::Run(_) => ("run", None),
             Cmd::Editor(e) => ("editor", Some(e.name())),
             Cmd::Play(c) => ("play", Some(c.name())),
+            Cmd::Player(c) => ("player", Some(c.name())),
             Cmd::Profile(c) => ("profile", Some(c.name())),
             Cmd::Scene(c) => ("scene", Some(c.name())),
             Cmd::Prefab(c) => ("prefab", Some(c.name())),
@@ -151,6 +168,8 @@ impl Cmd {
             Cmd::Schema(c) => ("schema", Some(c.name())),
             Cmd::Package(c) => ("package", Some(c.name())),
             Cmd::Shader(c) => ("shader", Some(c.name())),
+            Cmd::Bench(c) => ("bench", Some(c.name())),
+            Cmd::Skill(c) => ("skill", Some(c.name())),
         };
         match sub {
             Some(s) => format!("{group} {s}"),
@@ -267,6 +286,18 @@ pub struct BuildArgs {
     /// Development build, whatever the Build Settings say
     #[arg(long)]
     pub development: bool,
+    /// Target platform instead of the Build Settings one (only this machine's OS can be built: `build targets`)
+    #[arg(long, value_enum)]
+    pub target: Option<BuildTarget>,
+    /// Dedicated server build (no window, renderer or audio; textures, audio and fonts left out)
+    #[arg(long)]
+    pub server: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum BuildTarget {
+    Windows,
+    Linux,
 }
 
 #[derive(Subcommand, Debug)]
@@ -290,6 +321,14 @@ impl BuildSub {
 
 #[derive(Subcommand, Debug)]
 pub enum TestCmd {
+    /// The project's tests: id, full name, class, assembly, edit or play mode, categories
+    List {
+        #[arg(long, value_enum, default_value = "all")]
+        platform: TestPlatform,
+        /// Only tests whose full name contains this text
+        #[arg(long)]
+        filter: Option<String>,
+    },
     /// Run tests ([Test], [TestCase], [ZEngineTest]); exit 6 when some fail
     Run {
         #[arg(long, value_enum, default_value = "edit")]
@@ -306,6 +345,7 @@ pub enum TestCmd {
 impl TestCmd {
     fn name(&self) -> &'static str {
         match self {
+            TestCmd::List { .. } => "list",
             TestCmd::Run { .. } => "run",
         }
     }
@@ -350,7 +390,7 @@ pub enum ScriptsCmd {
         /// test-assembly, or a template of Assets/ScriptTemplates
         #[arg(long)]
         template: Option<String>,
-        /// Folder (default Assets/Scripts)
+        /// Folder (default Assets/Scripts; Edit Mode tests Assets/Editor/Tests, Play Mode tests Assets/Tests)
         #[arg(long, value_name = "DIR")]
         dir: Option<String>,
         #[command(flatten)]
@@ -458,6 +498,13 @@ pub struct RunArgs {
     /// Environment variable for the game, KEY=VALUE (repeatable)
     #[arg(long = "env", value_name = "KEY=VALUE")]
     pub env: Vec<String>,
+    /// Start the game with its control server and return once it answers (it keeps running): drive it with
+    /// `zengine player ...` and the scene commands with --game
+    #[arg(long)]
+    pub remote: bool,
+    /// Port of the game's control server (default: a free one)
+    #[arg(long, value_name = "PORT", requires = "remote")]
+    pub remote_port: Option<u16>,
 }
 
 // ------------------------------------------------------------------------------------------------ editor
@@ -603,6 +650,51 @@ impl PlayCmd {
             PlayCmd::Resume => "resume",
             PlayCmd::Step { .. } => "step",
             PlayCmd::Status => "status",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PlayerCmd {
+    /// Whether the game runs: scene, frame, time, paused, size
+    Status,
+    /// The game's log (without a running game: the end of Logs/player.log)
+    Logs {
+        /// Lowest level shown: info, warning, error
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// Only entries after this sequence number
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// At most this many of the newest entries
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+    },
+    /// PNG of the next frame the game draws
+    Screenshot { out: PathBuf },
+    /// Pause the game
+    Pause,
+    /// Resume a paused game
+    Resume,
+    /// Pause and advance the game by frames
+    Step {
+        #[arg(default_value_t = 1, value_name = "FRAMES")]
+        frames: u32,
+    },
+    /// Quit the game (as Application.Quit) and wait until it exited
+    Stop,
+}
+
+impl PlayerCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            PlayerCmd::Status => "status",
+            PlayerCmd::Logs { .. } => "logs",
+            PlayerCmd::Screenshot { .. } => "screenshot",
+            PlayerCmd::Pause => "pause",
+            PlayerCmd::Resume => "resume",
+            PlayerCmd::Step { .. } => "step",
+            PlayerCmd::Stop => "stop",
         }
     }
 }
@@ -1296,6 +1388,93 @@ impl ShaderCmd {
             ShaderCmd::Compile { .. } => "compile",
             ShaderCmd::Check => "check",
             ShaderCmd::Cache(ShaderCacheCmd::Clear { .. }) => "cache clear",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ skill
+
+#[derive(Subcommand, Debug)]
+pub enum SkillCmd {
+    /// Print the guide: how agents use zengine (rules, exit codes, addressing, the edit / compile / run loops)
+    Show,
+    /// Write the guide into a project: .claude/skills/zengine/SKILL.md, or a section of AGENTS.md
+    Install {
+        /// claude: a Claude Code skill; agents-md: a section of AGENTS.md (other content of the file is kept)
+        #[arg(long, value_enum, default_value = "claude")]
+        target: SkillTarget,
+        /// Folder to write into (default: the project root)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Replace a SKILL.md that was changed by hand
+        #[arg(long)]
+        force: bool,
+        /// Only report what would be written
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+impl SkillCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            SkillCmd::Show => "show",
+            SkillCmd::Install { .. } => "install",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SkillTarget {
+    Claude,
+    AgentsMd,
+}
+
+// ------------------------------------------------------------------------------------------------ bench
+
+#[derive(Subcommand, Debug)]
+pub enum BenchCmd {
+    /// Run scenes headless in the player and record frame times (avg, p95, p99, fps), load times, memory and
+    /// managed allocations: one JSON per scene
+    Run {
+        /// Scene to measure (repeatable; default: the game's first scene)
+        #[arg(long = "scene", value_name = "SCENE")]
+        scenes: Vec<String>,
+        /// Measured frames
+        #[arg(long, default_value_t = 600)]
+        frames: i32,
+        /// Frames run before measuring
+        #[arg(long, default_value_t = 120)]
+        warmup: i32,
+        /// Folder of the results (default: Logs/Bench/<date-time>)
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Resolution, e.g. 1920x1080
+        #[arg(long, value_name = "WxH")]
+        size: Option<String>,
+        /// Compile the scripts first (default: the prebuilt ones, as in a built game)
+        #[arg(long)]
+        compile: bool,
+    },
+    /// Compare two runs (result folders or single files): base, new and the change; beyond the noise threshold a
+    /// change is better or worse (lower is better, except fps)
+    Compare {
+        base: PathBuf,
+        new: PathBuf,
+        /// Noise threshold in percent
+        #[arg(long, default_value_t = 5.0, value_name = "PERCENT")]
+        threshold: f64,
+        /// Exit 1 (CHECKS_FAILED) when a metric got worse beyond the threshold
+        #[arg(long)]
+        fail_on_worse: bool,
+    },
+}
+
+impl BenchCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            BenchCmd::Run { .. } => "run",
+            BenchCmd::Compare { .. } => "compare",
         }
     }
 }

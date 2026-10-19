@@ -358,6 +358,10 @@ pub struct Args {
     pub build: PathBuf,
     /// `--development-build`: the `--build` makes a development player whatever the Build Settings say.
     pub development_build: bool,
+    /// `--build-target windows|linux`: the target of `--build` instead of the Build Settings one.
+    pub build_target: String,
+    /// `--server-build`: a dedicated server build, whatever the Build Settings say.
+    pub server_build: bool,
     /// `--log-file <path>`: the log goes there instead of the user folder / the project's Logs/editor.log.
     pub log_file: PathBuf,
     pub create_project: PathBuf,
@@ -409,6 +413,8 @@ impl Args {
                 "--play" => a.play = true,
                 "--build" => a.build = next().into(),
                 "--development-build" => a.development_build = true,
+                "--build-target" => a.build_target = next(),
+                "--server-build" => a.server_build = true,
                 "--log-file" | "-logFile" => a.log_file = next().into(),
                 "--create-project" => a.create_project = next().into(),
                 "--run-tests" => a.run_tests = true,
@@ -930,7 +936,8 @@ impl EditorApp {
 
         // Batch modes (no window, for CI):
         //   zengine-editor --create-project <dir>
-        //   zengine-editor --project <dir> --build <outDir> [--development-build]
+        //   zengine-editor --project <dir> --build <outDir> [--development-build] [--build-target windows|linux]
+        //                [--server-build]
         // Any mode: --log-file <path> (the log file instead of the user folder / <project>/Logs/editor.log).
         //   zengine-editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
         //                [--test-results file.xml]          exit code: 0 passed, 2 failed tests, 3 could not run

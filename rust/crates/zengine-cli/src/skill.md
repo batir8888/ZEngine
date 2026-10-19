@@ -1,0 +1,110 @@
+# ZEngine projects with the `zengine` CLI
+
+This is a ZEngine game project (`ProjectSettings/ProjectSettings.json`, `Assets/`, C# scripts). Work on it through the
+`zengine` command line instead of editing scene, prefab, `.meta` or settings JSON by hand: the CLI keeps GUIDs,
+object ids and references consistent and checks values the way the engine reads them.
+
+## Rules
+
+- Always pass `--json` (or rely on it: without a terminal the output is JSON). stdout holds exactly one envelope
+  `{ok, command, data, errors: [{code, message, file?, line?, col?}], warnings, durationMs}`; logs go to stderr.
+- Branch on `errors[0].code` and the exit code, never on message text:
+  0 ok · 1 INTERNAL / ALREADY_EXISTS / TOOL_MISSING / RUN_FAILED / CHECKS_FAILED / RESOLVE_FAILED / UNSAVED_CHANGES ·
+  2 USAGE · 3 PROJECT_NOT_FOUND / PROJECT_INVALID · 4 PROJECT_LOCKED · 5 COMPILE_ERRORS · 6 TESTS_FAILED ·
+  7 BUILD_FAILED · 8 UNREACHABLE / REMOTE_DISABLED (retry) · 9 TIMEOUT (retry) · 10 VALIDATION_FAILED · 11 NOT_FOUND.
+- Read `warnings` too: they say when a change was made in the open editor and is not saved yet, when a value is out of
+  the inspector range, when a batch editor did not save the scene.
+- `zengine commands --json` lists every command, option and error; `zengine <command> --help` shows one.
+- Every writing command takes `--dry-run`. Use `-p <project>` when the current folder is not inside the project.
+
+## Look around
+
+```sh
+zengine project info --json              # name, scenes, build scenes, packages, editor open?
+zengine scene list --json                # .scene files with GUIDs
+zengine scene tree --json [--depth 2]    # objects: id, name, path, active, tag, components
+zengine scene get "Player" --json        # one object with every component and property
+zengine asset list --type prefab --json  # assets with path, GUID, type
+zengine schema components --json         # component types; `schema component Light` for its properties
+zengine schema script Enemy --json       # serialized fields of a C# script (what `component set` accepts)
+zengine schema api --filter Rigidbody --json   # the C# API of the engine (types, members, signatures)
+```
+
+Addressing: objects by numeric `id` or hierarchy path (`Root/Child`, `Name#2` for the second of that name); assets by
+`Assets/...` path or 32-hex GUID; components by type (`Light`, `Light#2`) or C# class name. Values are JSON (a bare
+word is a string); in asset fields `Assets/...` becomes a GUID, in object fields `"@Root/Child"` becomes a reference.
+
+## Change the project
+
+```sh
+zengine scene create Enemy --primitive capsule --pos 3,1,0 --component Rigidbody --json
+zengine scene component set Enemy Rigidbody mass 2 --json
+zengine scene component add Enemy EnemyAI --props '{"speed": 4, "target": "@Player"}' --json
+zengine asset create material Assets/Materials/Enemy --props '{"color": [1, 0.2, 0.2]}' --json
+zengine scene component set Enemy MeshRenderer material Assets/Materials/Enemy.mat --json
+zengine prefab create Enemy Assets/Prefabs/Enemy.prefab --json
+zengine scripts new EnemyAI --json        # a MonoBehaviour from the template (other templates: --template)
+zengine scene validate --json             # broken references, ids, unknown types (exit 10)
+zengine project validate --json           # .meta GUIDs, missing assets and objects (exit 10)
+```
+
+## The code loop
+
+1. Edit `.cs` files under `Assets/`.
+2. `zengine scripts compile --json` — exit 5 lists every error in `errors[]` with `file`, `line`, `col`
+   (`--strict`: warnings fail too). Fix and repeat.
+3. `zengine test run --json` (exit 6: `data.failures` has the message and stack); `zengine test list --json` shows
+   each test's mode. Edit Mode tests are editor code (`zengine scripts new MyTests --template edit-mode-test` puts
+   them in `Assets/Editor/Tests`); `test run` runs Edit Mode tests unless `--platform play|all`.
+4. `zengine run --headless --frames 300 --screenshot shot.png --json` — runs the game without a window and sound;
+   look at the PNG; `data.logErrors` holds errors from the game log.
+5. `zengine build --json` (exit 7 on failure; `data` is the build report).
+
+Run C# directly: `zengine scripts eval "Object.FindObjectsByType<Light>(FindObjectsSortMode.None).Length" --json`
+(an expression, or statements ending in one; the project's types are available). Editor code can expose commands
+for you: a static method with `[CliCommand("level.spawn", "...")]` runs with
+`zengine cmd run level.spawn --arg count=3 --json`; `zengine cmd list --json` shows them with their arguments.
+
+## A running editor
+
+```sh
+zengine editor start --headless --wait --json   # editor with its control server; returns when ready
+zengine scene tree --live --json                 # its open scene, unsaved changes included
+zengine scene component set Enemy Rigidbody mass 3 --json   # goes through the editor: one undo step
+zengine editor undo --json
+zengine editor screenshot shot.png --view game --json
+zengine editor save --json
+zengine editor stop --save --json
+```
+
+While an editor has the project open, writing commands go through it (its control server must be on: started with
+`zengine editor start`, or Preferences > Allow local agents); otherwise they fail with PROJECT_LOCKED (exit 4).
+`scripts compile/eval`, `cmd ...` and `schema script` run in that editor; without an editor the CLI starts a hidden
+one for the call.
+
+## The running game
+
+```sh
+zengine run --remote --headless --json    # the game with its control server; returns once it runs
+zengine player status --json
+zengine scene tree --game --json          # the scene the game plays (changes are not saved)
+zengine scene component set Player Rigidbody mass 5 --game --json
+zengine player step 10 --json
+zengine player screenshot frame.png --json
+zengine player stop --json
+```
+
+## Performance
+
+`zengine bench run --scene Assets/Scenes/Main.scene --json` records frame times (avg, p95, p99, fps), load times,
+memory and managed allocations; `zengine bench compare <base> <new> --fail-on-worse --json` compares two runs
+(changes beyond 5 % are marked better or worse).
+
+## Pitfalls
+
+- Do not hand-edit `.meta`, `.scene` or `.prefab` files: use the commands above.
+- PROJECT_LOCKED: an editor without a control server has the project open; ask the user to close it or start it with
+  `zengine editor start`.
+- UNREACHABLE / TIMEOUT: the editor or game is not running or busy; check `zengine editor status` and retry.
+- A headless `zengine run` needs `--frames` (or `--remote`, then it runs until `zengine player stop`); it is silent
+  unless `--audio` is given.

@@ -8,6 +8,7 @@
 //!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: unlimited)
 //!              [--show-fps] [--fullscreen]
 //!              [--no-audio] [--log-file <path>]
+//!              [--remote [--remote-port N]]   (control server for agents: `zengine run --remote`)
 //! ```
 
 use std::ffi::OsString;
@@ -50,6 +51,9 @@ pub struct Args {
     pub no_audio: bool,
     /// Log file instead of `<project>/Logs/player.log` (`server.log`).
     pub log_file: PathBuf,
+    /// Run the control server for agents (`zengine player ...`, `--game`); `remote_port` 0: any free port.
+    pub remote: bool,
+    pub remote_port: u16,
 }
 
 impl Args {
@@ -73,6 +77,8 @@ impl Args {
             fullscreen: false,
             no_audio: false,
             log_file: PathBuf::new(),
+            remote: false,
+            remote_port: 0,
         }
     }
 
@@ -115,6 +121,13 @@ impl Args {
                 "--fullscreen" => a.fullscreen = true,
                 "--no-audio" => a.no_audio = true,
                 "--log-file" | "-logFile" => a.log_file = next(&mut it).into(),
+                "--remote" => a.remote = true,
+                "--remote-port" => {
+                    a.remote = true;
+                    let mut n = 0;
+                    int(&mut it, &mut n);
+                    a.remote_port = n.clamp(0, u16::MAX as i32) as u16;
+                }
                 "--fps" => {
                     let mut n = a.fps.unwrap_or(0);
                     int(&mut it, &mut n);

@@ -333,7 +333,7 @@
    - `--log-file` у editor/player;
    - `dist.ps1`.
 2. **Offline-данные:** `scene`, `prefab`, `asset`, `schema components/component/scene`, `package`, `shader`, правило lock/`PROJECT_LOCKED`.
-3. **Сервер:**
+3. **Сервер** (сделано; `run --remote` — на этапе 5):
    - крейт `zengine-remote`, discovery, очередь главного потока, undo-транзакции;
    - `editor start/status/stop/logs/screenshot/command/undo/save/select`, `play`;
    - live-ветки `scene/prefab/asset/project` (O/L);
@@ -353,12 +353,24 @@
      скрытый редактор выполняет метод сервера тем же кодом, что и живой;
    - у `[CliCommand]` нет параметра `MainThread`: команды всегда выполняются на главном потоке;
    - `scripts eval` компилирует фрагмент тем же Roslyn (`Microsoft.CodeAnalysis.CSharp`), без пакета Scripting.
-5. **Агенты и документация:**
+5. **Агенты и документация** (сделано):
    - `skill show/install`, `AGENTS.md`;
    - `docs/CLI.md` (генерируется из `zengine commands --json`);
    - раздел в README;
    - обновить FR-CLI в `docs/COVERAGE.md`;
    - `bench run/compare`.
+
+   Как сделано, вместе с остатком прошлых этапов:
+   - инструкция для агентов зашита в `zengine` (`skill show`); `skill install` пишет skill Claude Code или раздел
+     `AGENTS.md` проекта (между метками, остальное не трогается);
+   - `docs/CLI.md` остался написанным вручную (контракт, режимы, примеры), а генерируется справочник
+     `docs/CLI-REFERENCE.md` (`zengine commands --markdown`); тест падает, если он устарел;
+   - `bench compare` — порт `tools/bench/compare.py` (те же метрики и порог 5 %), `--fail-on-worse` для CI;
+   - `test list`; `build --target windows|linux` и `--server` (собрать можно только под ОС этой машины);
+   - `run --remote`: сервер управления в плеере со своим discovery-файлом, команды `player …` и флаг `--game` для
+     команд сцены (вместо методов `player.*` для сцены — те же `scene.*`/`object.*`/`component.*`).
+   - Не сделано: `build --scenes` (плеер берёт список сцен из `ProjectSettings.json` сборки, его пришлось бы
+     переписывать при копировании).
 
 ## Ключевые файлы
 

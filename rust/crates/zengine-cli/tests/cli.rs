@@ -626,3 +626,71 @@ fn shaders() {
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["shaders"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn agent_guide_and_reference() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = p(tmp.path());
+    let (code, env) = zengine(&["skill", "show"]);
+    assert_eq!(code, 0);
+    assert!(env["data"]["text"].as_str().unwrap().contains("zengine scripts compile"));
+
+    let (code, env) = zengine(&["skill", "install", "--dir", &dir]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["state"], "created");
+    let skill = tmp.path().join(".claude/skills/zengine/SKILL.md");
+    let text = std::fs::read_to_string(&skill).unwrap();
+    assert!(text.starts_with("---\nname: zengine\ndescription: \""), "{text}");
+    let (_, env) = zengine(&["skill", "install", "--dir", &dir]);
+    assert_eq!(env["data"]["state"], "unchanged");
+    std::fs::write(&skill, "hand-edited").unwrap();
+    let (code, env) = zengine(&["skill", "install", "--dir", &dir]);
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["errors"][0]["code"], "ALREADY_EXISTS");
+
+    // AGENTS.md: the section goes after what is there, and is replaced in place next time.
+    std::fs::write(tmp.path().join("AGENTS.md"), "# Ours\n\nKeep this.\n").unwrap();
+    for state in ["updated", "unchanged"] {
+        let (code, env) = zengine(&["skill", "install", "--target", "agents-md", "--dir", &dir]);
+        assert_eq!(code, 0, "{env}");
+        assert_eq!(env["data"]["state"], state);
+    }
+    let agents = std::fs::read_to_string(tmp.path().join("AGENTS.md")).unwrap();
+    assert!(agents.starts_with("# Ours\n\nKeep this.\n"));
+    assert_eq!(agents.matches("zengine-cli:begin").count(), 1);
+
+    let (code, env) = zengine(&["commands", "--markdown"]);
+    assert_eq!(code, 0);
+    let md = env["data"]["markdown"].as_str().unwrap();
+    assert!(md.contains("### `zengine skill install`") && md.contains("| 5 | `COMPILE_ERRORS` |"), "{md}");
+}
+
+#[test]
+fn bench_compare() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |dir: &str, avg: f64, fps: f64| {
+        let d = tmp.path().join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        let doc = serde_json::json!({"app": "player", "frame": {"avg": avg, "p95": avg * 2.0, "fps": fps},
+            "startupMs": 900.0, "renderer": {"drawCalls": 10}});
+        std::fs::write(d.join("Main.json"), doc.to_string()).unwrap();
+        p(&d)
+    };
+    let (base, new) = (run("base", 4.0, 250.0), run("new", 5.0, 200.0));
+    let (code, env) = zengine(&["bench", "compare", &base, &new]);
+    assert_eq!(code, 0, "{env}");
+    let metrics = env["data"]["benchmarks"][0]["metrics"].as_array().unwrap();
+    let avg = metrics.iter().find(|m| m["metric"] == "frame.avg ms").unwrap();
+    assert_eq!(avg["changePct"], 25.0);
+    assert_eq!(avg["verdict"], "worse");
+    let fps = metrics.iter().find(|m| m["metric"] == "fps").unwrap();
+    assert_eq!(fps["verdict"], "worse");
+    assert_eq!(metrics.iter().find(|m| m["metric"] == "startupMs").unwrap()["verdict"], "same");
+    let (code, env) = zengine(&["bench", "compare", &base, &new, "--fail-on-worse"]);
+    assert_eq!(code, 1, "{env}");
+    assert_eq!(env["errors"][0]["code"], "CHECKS_FAILED");
+    let (code, _) = zengine(&["bench", "compare", &base, &base, "--fail-on-worse"]);
+    assert_eq!(code, 0);
+    let (code, env) = zengine(&["bench", "compare", &base, &p(&tmp.path().join("missing"))]);
+    assert_eq!(code, 11, "{env}");
+}
