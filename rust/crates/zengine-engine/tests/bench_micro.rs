@@ -393,17 +393,27 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
     zengine_core::log::set_file(None).unwrap();
 
     // Script API calls: one object running `ops` calls per Update, minus the tick of the same object with an empty
-    // Update.
-    let tick_with = |ty: &str| {
+    // Update. The object is [Transform, MeshRenderer, Script] like in the C++ benchmark; `script_first` puts the
+    // script before the renderer (GetComponent then walks past it).
+    let tick_with_order = |ty: &str, script_first: bool| {
         engine.new_scene("Ops");
-        let go = add_script(&engine, "Ops", ty);
-        engine.scene().borrow_mut().add_component(go, "MeshRenderer");
+        if script_first {
+            let go = add_script(&engine, "Ops", ty);
+            engine.scene().borrow_mut().add_component(go, "MeshRenderer");
+        } else {
+            let mut s = engine.scene().borrow_mut();
+            let go = s.create("Ops", None);
+            s.add_component(go, "MeshRenderer");
+            let c = s.add_component(go, "Script").unwrap();
+            s.get_as_mut::<ScriptComponent>(c).unwrap().script_type = ty.into();
+        }
         assert!(engine.enter_play());
-        for _ in 0..5 {
+        // As many ticks as the C++ benchmark: fewer leave the calls in unoptimized (tier-0) JIT code.
+        for _ in 0..20 {
             engine.tick(dt);
         }
         let t0 = Instant::now();
-        const N: i32 = 20;
+        const N: i32 = 100;
         for _ in 0..N {
             engine.tick(dt);
         }
@@ -411,10 +421,16 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
         engine.exit_play();
         ms
     };
+    let tick_with = |ty: &str| tick_with_order(ty, false);
     let empty = tick_with("BenchEmpty");
     r.record("scripts.sendMessage", (tick_with("BenchSendMessage") - empty) * 1000.0 / 100.0, "us/call");
     r.record("scripts.transformPosition", (tick_with("BenchTransformAccess") - empty) * 1000.0 / 2000.0, "us/call");
     r.record("scripts.getComponent", (tick_with("BenchGetComponent") - empty) * 1000.0 / 1000.0, "us/call");
+    r.record(
+        "scripts.getComponentPastScript",
+        (tick_with_order("BenchGetComponent", true) - empty) * 1000.0 / 1000.0,
+        "us/call",
+    );
     engine.shutdown();
 }
 
@@ -463,11 +479,12 @@ fn micro_benchmarks() {
     bench_scripts(&mut r, tmp.path());
     bench_recorder();
     // Differences between two timings (the cost of one part of a tick) only have to be finite.
-    const DIFFERENCES: [&str; 6] = [
+    const DIFFERENCES: [&str; 7] = [
         "scripts.debugLog",
         "scripts.sendMessage",
         "scripts.transformPosition",
         "scripts.getComponent",
+        "scripts.getComponentPastScript",
         "scripts.managedAllocPerTick",
         "scripts.gen0PerKTicks",
     ];

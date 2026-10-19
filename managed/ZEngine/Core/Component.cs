@@ -8,6 +8,10 @@ namespace ZEngine
     public unsafe class Component : Object
     {
         static readonly Dictionary<uint, Component> s_cache = new();
+        // Script components (id -> owner). Their wrapper is the MonoBehaviour currently running them, which changes
+        // with play mode and code reloads, so only the type query is cached: lookups that walk past a script (most
+        // GetComponent calls on scripted objects) skip the native type name and the type switch.
+        static readonly Dictionary<uint, uint> s_scripts = new();
         internal uint goId;
 
         internal override bool Exists => Native.Api.CompGetGameObject(id) != 0;
@@ -94,8 +98,15 @@ namespace ZEngine
         {
             if (compId == 0) return null;
             if (s_cache.TryGetValue(compId, out Component? c)) return c;
+            if (s_scripts.TryGetValue(compId, out uint owner)) return ScriptInstance(compId, owner);
             string type = Native.Read(Native.Api.CompGetType, compId);
             uint go = Native.Api.CompGetGameObject(compId);
+            if (type == "Script")
+            {
+                if (s_scripts.Count > 20000) PruneScripts();
+                s_scripts[compId] = go;
+                return ScriptInstance(compId, go);
+            }
             Component? comp = type switch
             {
                 "Transform" => new Transform(),
@@ -134,20 +145,19 @@ namespace ZEngine
                 "TilemapRenderer" => new Tilemaps.TilemapRenderer(),
                 "TilemapCollider2D" => new Tilemaps.TilemapCollider2D(),
                 _ when Physics2DTypes.Create(type) is { } c2d => c2d,
-                "Script" => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go),
                 _ => null
             };
             // `is null` on purpose: the overloaded == treats not-yet-initialized wrappers as destroyed.
             if (comp is null) return null;
-            if (type != "Script")
-            {
-                comp.id = compId;
-                comp.goId = go;
-                if (s_cache.Count > 20000) Prune();
-                s_cache[compId] = comp;
-            }
+            comp.id = compId;
+            comp.goId = go;
+            if (s_cache.Count > 20000) Prune();
+            s_cache[compId] = comp;
             return comp;
         }
+
+        static MonoBehaviour? ScriptInstance(uint compId, uint go)
+            => ScriptHost.FindInstance(compId) ?? ScriptHost.EditModeInstance(compId, go);
 
         static void Prune()
         {
@@ -156,10 +166,21 @@ namespace ZEngine
             foreach (uint k in dead) s_cache.Remove(k);
         }
 
+        static void PruneScripts()
+        {
+            var dead = new List<uint>();
+            foreach (uint k in s_scripts.Keys) if (Native.Api.CompGetGameObject(k) == 0) dead.Add(k);
+            foreach (uint k in dead) s_scripts.Remove(k);
+        }
+
         // Wrapper that was already created for `compId`, or null (never creates one).
         internal static Component? PeekCached(uint compId) => s_cache.TryGetValue(compId, out Component? c) ? c : null;
 
-        internal static void ClearCache() => s_cache.Clear();
+        internal static void ClearCache()
+        {
+            s_cache.Clear();
+            s_scripts.Clear();
+        }
     }
 
     public unsafe class Behaviour : Component
