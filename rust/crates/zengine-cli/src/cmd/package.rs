@@ -8,7 +8,7 @@ use zengine_project::packages::{PackageManager, ResolvedPackage};
 
 use crate::cli::{Global, PackageCmd};
 use crate::cmd::meta::managed_dir;
-use crate::cmd::read_json;
+use zengine_remote::ops::project::read_json;
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::Report;
 use crate::project;

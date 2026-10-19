@@ -4110,12 +4110,14 @@ dependencies = [
  "clap_complete",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
  "zengine-anim",
  "zengine-assets",
  "zengine-core",
  "zengine-engine",
  "zengine-math",
  "zengine-project",
+ "zengine-remote",
  "zengine-render",
  "zengine-scene",
  "zengine-script",
@@ -4153,6 +4155,7 @@ dependencies = [
  "zengine-physics",
  "zengine-platform",
  "zengine-project",
+ "zengine-remote",
  "zengine-render",
  "zengine-scene",
  "zengine-script",
@@ -4263,6 +4266,24 @@ dependencies = [
  "zengine-core",
  "zengine-platform",
  "zip",
+]
+
+[[package]]
+name = "zengine-remote"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-engine",
+ "zengine-math",
+ "zengine-project",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
 ]
 
 [[package]]

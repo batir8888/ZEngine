@@ -52,6 +52,10 @@ pub struct Global {
     /// zengine-player executable (default: next to zengine, then PATH)
     #[arg(long, global = true, env = "ZENGINE_PLAYER", value_name = "EXE")]
     pub player: Option<PathBuf>,
+    /// Run a scene, prefab, asset or project command through the running editor (its open scene, unsaved state);
+    /// writes go through it anyway whenever it has the project open with its control server on
+    #[arg(long, global = true)]
+    pub live: bool,
 }
 
 impl Global {
@@ -92,9 +96,15 @@ pub enum Cmd {
     Scripts(ScriptsCmd),
     /// Run the game in the player (windowed, or headless with a screenshot)
     Run(RunArgs),
-    /// Drive the editor
+    /// Drive a running editor (start it with its control server, status, logs, undo, screenshots...)
     #[command(subcommand)]
     Editor(EditorCmd),
+    /// Play Mode of the running editor
+    #[command(subcommand)]
+    Play(PlayCmd),
+    /// Profiler of the running editor
+    #[command(subcommand)]
+    Profile(ProfileCmd),
     /// Scenes: hierarchy, objects, components (offline, on the scene files)
     #[command(subcommand)]
     Scene(SceneCmd),
@@ -129,6 +139,8 @@ impl Cmd {
             Cmd::Scripts(s) => ("scripts", Some(s.name())),
             Cmd::Run(_) => ("run", None),
             Cmd::Editor(e) => ("editor", Some(e.name())),
+            Cmd::Play(c) => ("play", Some(c.name())),
+            Cmd::Profile(c) => ("profile", Some(c.name())),
             Cmd::Scene(c) => ("scene", Some(c.name())),
             Cmd::Prefab(c) => ("prefab", Some(c.name())),
             Cmd::Asset(c) => ("asset", Some(c.name())),
@@ -363,6 +375,78 @@ pub struct RunArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum EditorCmd {
+    /// Start the editor on the project with its control server; returns once it answers (--wait: once it is ready)
+    Start {
+        /// No window (offscreen rendering)
+        #[arg(long)]
+        headless: bool,
+        /// Scene to open (project-relative path)
+        #[arg(long)]
+        scene: Option<String>,
+        /// Also wait until the project is open and the scripts compiled (--timeout, default 300 s)
+        #[arg(long)]
+        wait: bool,
+        /// Port of the control server (default: a free one)
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+    },
+    /// Whether an editor runs, compiles, plays, has unsaved changes or waits on a dialog
+    Status {
+        /// Wait until an editor runs and is ready (--timeout, default 300 s)
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Close the editor; refuses when the open scene has unsaved changes (UNSAVED_CHANGES)
+    Stop {
+        /// Save the open scene first
+        #[arg(long, conflicts_with = "force")]
+        save: bool,
+        /// Discard unsaved changes
+        #[arg(long)]
+        force: bool,
+    },
+    /// The editor log (without a running editor: the end of Logs/editor.log)
+    Logs {
+        /// Keep printing new entries until the editor exits (or --timeout)
+        #[arg(long)]
+        follow: bool,
+        /// Lowest level shown: info, warning, error
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// Only entries after this sequence number (the `seq` of an entry, `last` of the previous call)
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// At most this many of the newest entries
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+    },
+    /// PNG of the editor window
+    Screenshot {
+        out: PathBuf,
+        /// Bring the Scene or Game view to the front first
+        #[arg(long, value_enum)]
+        view: Option<EditorView>,
+    },
+    /// Run an editor automation command (play, stop, save, menu:..., window:..., open-scene:..., ...)
+    Command {
+        #[arg(allow_hyphen_values = true)]
+        command: String,
+    },
+    /// Undo the last scene change
+    Undo,
+    /// Redo the last undone scene change
+    Redo,
+    /// Save the open scene (or the prefab being edited)
+    Save {
+        /// Also the project settings
+        #[arg(long)]
+        all: bool,
+    },
+    /// Select objects in the hierarchy (none: clear the selection)
+    Select {
+        /// Object ids or hierarchy paths
+        objects: Vec<String>,
+    },
     /// Run an editor test script ({"steps":[...]}) in a hidden editor and collect its screenshots
     Script {
         /// The script (JSON)
@@ -379,7 +463,78 @@ pub enum EditorCmd {
 impl EditorCmd {
     fn name(&self) -> &'static str {
         match self {
+            EditorCmd::Start { .. } => "start",
+            EditorCmd::Status { .. } => "status",
+            EditorCmd::Stop { .. } => "stop",
+            EditorCmd::Logs { .. } => "logs",
+            EditorCmd::Screenshot { .. } => "screenshot",
+            EditorCmd::Command { .. } => "command",
+            EditorCmd::Undo => "undo",
+            EditorCmd::Redo => "redo",
+            EditorCmd::Save { .. } => "save",
+            EditorCmd::Select { .. } => "select",
             EditorCmd::Script { .. } => "script",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum EditorView {
+    Scene,
+    Game,
+}
+
+// ------------------------------------------------------------------------------------------------ play, profile
+
+#[derive(Subcommand, Debug)]
+pub enum PlayCmd {
+    /// Enter Play Mode
+    Start,
+    /// Leave Play Mode
+    Stop,
+    /// Pause Play Mode
+    Pause,
+    /// Resume a paused Play Mode
+    Resume,
+    /// Pause and advance Play Mode by frames
+    Step {
+        #[arg(default_value_t = 1, value_name = "FRAMES")]
+        frames: u32,
+    },
+    /// Whether the editor plays or is paused
+    Status,
+}
+
+impl PlayCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            PlayCmd::Start => "start",
+            PlayCmd::Stop => "stop",
+            PlayCmd::Pause => "pause",
+            PlayCmd::Resume => "resume",
+            PlayCmd::Step { .. } => "step",
+            PlayCmd::Status => "status",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCmd {
+    /// Profiler samples of the recent frames as CSV
+    Capture {
+        /// Wait this many frames first
+        #[arg(long, value_name = "N", default_value_t = 0)]
+        frames: u32,
+        /// Write the CSV to this file instead of printing it
+        #[arg(long, value_name = "CSV")]
+        out: Option<PathBuf>,
+    },
+}
+
+impl ProfileCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            ProfileCmd::Capture { .. } => "capture",
         }
     }
 }
@@ -415,6 +570,22 @@ pub enum SceneCmd {
         template: SceneTemplate,
         #[command(flatten)]
         w: DryRun,
+    },
+    /// Open a scene in the running editor
+    Open {
+        /// Scene (Assets/... path or GUID)
+        path: String,
+        /// Save the open scene first
+        #[arg(long, conflicts_with = "force")]
+        save: bool,
+        /// Discard the open scene's unsaved changes
+        #[arg(long)]
+        force: bool,
+    },
+    /// Save the running editor's open scene, or save it as a new file
+    Save {
+        /// Save as this Assets/....scene
+        path: Option<String>,
     },
     /// The object hierarchy: ids, names, paths, active, tags, component types
     Tree {
@@ -558,6 +729,8 @@ impl SceneCmd {
         match self {
             SceneCmd::List => "list",
             SceneCmd::New { .. } => "new",
+            SceneCmd::Open { .. } => "open",
+            SceneCmd::Save { .. } => "save",
             SceneCmd::Tree { .. } => "tree",
             SceneCmd::Get { .. } => "get",
             SceneCmd::Find { .. } => "find",

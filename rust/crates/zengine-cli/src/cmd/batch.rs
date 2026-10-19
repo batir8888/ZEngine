@@ -448,7 +448,7 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
 // ------------------------------------------------------------------------------------------------ editor script
 
 pub fn editor(g: &Global, e: &EditorCmd, out: &Out) -> CliResult<Report> {
-    let EditorCmd::Script { file, window, scene } = e;
+    let EditorCmd::Script { file, window, scene } = e else { unreachable!("editor script only") };
     let root = project::find(g.project.as_deref())?;
     let script = abs(file);
     let text = zengine_core::files::read_text_file(&script)

@@ -17,6 +17,8 @@ pub enum Mode {
     Batch,
     /// Starts a process and returns at once.
     Launch,
+    /// Calls the running editor's control server (`zengine editor start`).
+    Live,
 }
 
 impl Mode {
@@ -25,6 +27,7 @@ impl Mode {
             Mode::Offline => "offline",
             Mode::Batch => "batch",
             Mode::Launch => "launch",
+            Mode::Live => "live",
         }
     }
 }
@@ -226,7 +229,120 @@ pub const META: &[Meta] = &[
     Meta { path: "shader compile", mode: Offline, writes: false, errors: &[CompileErrors, NotFound, ToolMissing] },
     Meta { path: "shader check", mode: Offline, writes: false, errors: &[P, CompileErrors, ToolMissing] },
     Meta { path: "shader cache clear", mode: Offline, writes: false, errors: &[] },
+    Meta {
+        path: "editor start",
+        mode: Launch,
+        writes: false,
+        errors: &[P, ToolMissing, RunFailed, RemoteDisabled, Timeout],
+    },
+    Meta { path: "editor status", mode: Live, writes: false, errors: &[P, Unreachable, Timeout] },
+    Meta {
+        path: "editor stop",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, UnsavedChanges, Timeout],
+    },
+    Meta { path: "editor logs", mode: Live, writes: false, errors: &[P, Unreachable, NotFound, Timeout] },
+    Meta { path: "editor screenshot", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta {
+        path: "editor command",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
+    },
+    Meta { path: "editor undo", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout] },
+    Meta { path: "editor redo", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout] },
+    Meta { path: "editor save", mode: Live, writes: true, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta {
+        path: "editor select",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
+    },
+    Meta { path: "scene open", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, NotFound, UnsavedChanges, Timeout] },
+    Meta { path: "scene save", mode: Live, writes: true, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta {
+        path: "play start",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, CompileErrors, RunFailed, Timeout],
+    },
+    Meta { path: "play stop", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "play pause", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "play resume", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "play step", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "play status", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
+    Meta { path: "profile capture", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
 ];
+
+/// The control-server method of each command that runs live: always (mode `live`), or with `--live` and for
+/// writes while the editor has the project open (offline commands).
+pub const RPC: &[(&str, &str)] = &[
+    ("project info", "project.info"),
+    ("project settings get", "project.settings.get"),
+    ("project settings set", "project.settings.set"),
+    ("scene list", "scene.list"),
+    ("scene new", "scene.new"),
+    ("scene open", "scene.open"),
+    ("scene save", "scene.save"),
+    ("scene tree", "scene.tree"),
+    ("scene get", "object.get"),
+    ("scene find", "object.find"),
+    ("scene create", "object.create"),
+    ("scene delete", "object.delete"),
+    ("scene rename", "object.rename"),
+    ("scene reparent", "object.reparent"),
+    ("scene duplicate", "object.duplicate"),
+    ("scene set-active", "object.update"),
+    ("scene set-tag", "object.update"),
+    ("scene component add", "component.add"),
+    ("scene component remove", "component.remove"),
+    ("scene component set", "component.set"),
+    ("scene validate", "scene.validate"),
+    ("prefab create", "prefab.create"),
+    ("prefab variant", "prefab.variant"),
+    ("prefab instantiate", "prefab.instantiate"),
+    ("prefab apply", "prefab.apply"),
+    ("prefab revert", "prefab.revert"),
+    ("prefab unpack", "prefab.unpack"),
+    ("asset list", "asset.list"),
+    ("asset info", "asset.info"),
+    ("asset refresh", "asset.refresh"),
+    ("asset create", "asset.create"),
+    ("asset move", "asset.move"),
+    ("asset rename", "asset.rename"),
+    ("asset duplicate", "asset.duplicate"),
+    ("asset delete", "asset.delete"),
+    ("asset refs", "asset.refs"),
+    ("asset deps", "asset.deps"),
+    ("asset import-settings get", "asset.importSettings.get"),
+    ("asset import-settings set", "asset.importSettings.set"),
+    ("asset material set", "asset.material.set"),
+    ("asset material shader", "asset.material.shader"),
+    ("asset export-package", "asset.exportPackage"),
+    ("asset import-package", "asset.importPackage"),
+    ("editor status", "editor.status"),
+    ("editor stop", "editor.quit"),
+    ("editor logs", "editor.logs"),
+    ("editor screenshot", "editor.screenshot"),
+    ("editor command", "editor.command"),
+    ("editor undo", "editor.undo"),
+    ("editor redo", "editor.redo"),
+    ("editor save", "editor.save"),
+    ("editor select", "editor.select"),
+    ("play start", "play.start"),
+    ("play stop", "play.stop"),
+    ("play pause", "play.pause"),
+    ("play resume", "play.pause"),
+    ("play step", "play.step"),
+    ("play status", "play.status"),
+    ("profile capture", "profile.capture"),
+];
+
+/// The control-server method of a command.
+pub fn rpc(path: &str) -> Option<&'static str> {
+    RPC.iter().find(|(p, _)| *p == path).map(|(_, m)| *m)
+}
 
 #[cfg(test)]
 pub fn meta(path: &str) -> Option<&'static Meta> {
@@ -300,10 +416,21 @@ pub fn manifest() -> Json {
             let c = find_command(&root, m.path)?;
             let mut errors: Vec<&str> = vec![Kind::Usage.token(), Kind::Internal.token()];
             errors.extend(m.errors.iter().map(|k| k.token()));
+            let method = rpc(m.path);
+            if method.is_some() && m.mode == Mode::Offline {
+                // Through the editor: with --live, and for writes while it has the project open.
+                for k in [Kind::Unreachable, Kind::RemoteDisabled, Kind::Timeout] {
+                    if !errors.contains(&k.token()) {
+                        errors.push(k.token());
+                    }
+                }
+            }
             Some(json!({
                 "name": m.path,
                 "summary": c.get_about().map(|s| s.to_string()).unwrap_or_default(),
                 "mode": m.mode.name(),
+                "live": method.is_some(),
+                "rpc": method,
                 "writes": m.writes,
                 "args": own_args(c),
                 "errors": errors,
@@ -355,6 +482,24 @@ mod tests {
         for m in META {
             assert!(find_command(&root, m.path).is_some(), "registry entry `{}` is not a command", m.path);
             assert!(paths.contains(&m.path.to_owned()), "`{}` is not runnable", m.path);
+            if m.mode == Mode::Live {
+                assert!(rpc(m.path).is_some(), "live command `{}` has no control-server method", m.path);
+            }
+        }
+    }
+
+    /// Commands and server methods agree (`rpc.discover`): each method a command calls exists, and each method but
+    /// `rpc.discover` is reachable from a command.
+    #[test]
+    fn rpc_methods_match_the_server() {
+        for (path, method) in RPC {
+            assert!(meta(path).is_some(), "RPC entry `{path}` is not a command");
+            assert!(zengine_remote::methods::find(method).is_some(), "`{path}` calls unknown method {method}");
+        }
+        for m in zengine_remote::methods::METHODS {
+            if m.name != "rpc.discover" {
+                assert!(RPC.iter().any(|(_, x)| *x == m.name), "method {} has no command", m.name);
+            }
         }
     }
 }

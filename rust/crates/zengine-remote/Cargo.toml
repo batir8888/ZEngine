@@ -1,0 +1,25 @@
+[package]
+name = "zengine-remote"
+description = "ZEngine control server for agents (JSON-RPC 2.0 over loopback HTTP), its discovery file and client, and the scene / asset / project operations shared by the `zengine` CLI and the editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+zengine-anim.workspace = true
+zengine-assets.workspace = true
+zengine-core.workspace = true
+zengine-engine.workspace = true
+zengine-math.workspace = true
+zengine-project.workspace = true
+zengine-render.workspace = true
+zengine-scene.workspace = true
+zengine-script.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile.workspace = true

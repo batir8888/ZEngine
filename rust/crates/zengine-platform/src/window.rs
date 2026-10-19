@@ -120,6 +120,14 @@ impl Window {
         }
     }
 
+    /// A function other threads call to end a [`Window::wait_for_messages`] early (work arrived for this thread).
+    pub fn waker(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let proxy = std::sync::Mutex::new(self.event_loop.create_proxy());
+        std::sync::Arc::new(move || {
+            let _ = proxy.lock().unwrap_or_else(|e| e.into_inner()).send_event(());
+        })
+    }
+
     /// The native window, for creating a wgpu surface and for UI backends.
     pub fn native(&self) -> &Arc<NativeWindow> {
         self.state.window.as_ref().expect("window exists after create")

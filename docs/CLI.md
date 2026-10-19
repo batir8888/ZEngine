@@ -1,12 +1,13 @@
 # Командная строка `zengine`
 
 `zengine` — единая утилита для разработчиков, CI и ИИ-агентов. Она работает с файлами проекта напрямую
-(`project …`, `scene …`, `prefab …`, `asset …`, `schema …`, `package …`, `shader …`) или запускает
+(`project …`, `scene …`, `prefab …`, `asset …`, `schema …`, `package …`, `shader …`), запускает
 `zengine-editor` / `zengine-player` дочерним процессом (`build`, `test run`, `scripts exec`, `run`,
-`editor script`) и переводит их результат в общий формат.
+`editor script`) или управляет запущенным редактором через его сервер управления (`editor …`, `play …`, `profile …`,
+`--live`) и переводит результат в общий формат.
 
-Полный план развития (сцены, ассеты, сервер управления живым редактором, `[CliCommand]`) — в [CLI-PLAN.md](CLI-PLAN.md).
-Сейчас реализованы этапы 1 и 2 (offline-данные).
+Полный план развития (`scripts eval`, `[CliCommand]`, skill для агентов) — в [CLI-PLAN.md](CLI-PLAN.md).
+Сейчас реализованы этапы 1–3 (каркас, offline-данные, сервер управления).
 
 ## Контракт вывода
 
@@ -24,22 +25,23 @@
 * **ndjson:** строки `{"type":"log",...}` / `{"type":"progress",...}` по ходу работы и ровно одна последняя
   `{"type":"result", ...конверт}`. Если последней строки нет, вывод оборван.
 * **Неизвестная команда или флаг** — ошибка `USAGE` (код 2), а не молчаливое игнорирование.
-* `zengine commands --json` — машиночитаемый манифест: все команды, их аргументы, режим (`offline`/`batch`/`launch`),
-  пишет ли команда в проект, возможные ошибки и таблица кодов выхода.
+* `zengine commands --json` — машиночитаемый манифест: все команды, их аргументы, режим (`offline`/`batch`/`launch`/`live`),
+  пишет ли команда в проект, может ли она работать через редактор (`live`, метод сервера `rpc`), возможные ошибки
+  и таблица кодов выхода.
 
 ## Коды выхода
 
 | Код | Токен (`errors[0].code`) | Значение | Повторять? |
 |---|---|---|---|
 | 0 | — | успех | — |
-| 1 | `INTERNAL`, `ALREADY_EXISTS`, `TOOL_MISSING`, `RUN_FAILED`, `CHECKS_FAILED`, `RESOLVE_FAILED` | общая ошибка; уточняет токен | нет |
+| 1 | `INTERNAL`, `ALREADY_EXISTS`, `TOOL_MISSING`, `RUN_FAILED`, `CHECKS_FAILED`, `RESOLVE_FAILED`, `UNSAVED_CHANGES` | общая ошибка; уточняет токен (`UNSAVED_CHANGES` — в редакторе несохранённая сцена: `editor stop --save`/`--force`) | нет |
 | 2 | `USAGE` | неверная командная строка | нет |
 | 3 | `PROJECT_NOT_FOUND`, `PROJECT_INVALID` | нет проекта / проект повреждён или новее редактора | нет |
-| 4 | `PROJECT_LOCKED` | проект открыт в редакторе | после закрытия |
+| 4 | `PROJECT_LOCKED` | проект открыт в редакторе (для записи `scene`/`prefab`/`asset`/`project settings` — в редакторе без сервера управления) | после закрытия редактора (или запуска его с `--remote` — для этих записей) |
 | 5 | `COMPILE_ERRORS` | скрипты или шейдеры не компилируются; диагностика в `errors[]` и `data.diagnostics` | нет |
 | 6 | `TESTS_FAILED` | тесты выполнены, есть упавшие | нет |
 | 7 | `BUILD_FAILED` | сборка плеера не удалась | нет |
-| 8 | `UNREACHABLE` | редактор/плеер не отвечает (зарезервировано для этапа 3) | да |
+| 8 | `UNREACHABLE`, `REMOTE_DISABLED` | редактор не запущен или не отвечает / открыт, но его сервер управления выключен | да |
 | 9 | `TIMEOUT` | истёк `--timeout`, процесс остановлен | да |
 | 10 | `VALIDATION_FAILED` | проверка нашла ошибки; движок прочитал бы значение свойства иначе; на удаляемый ассет есть ссылки | нет |
 | 11 | `NOT_FOUND` | нет такой настройки, метода, файла, объекта, компонента, свойства, ассета | нет |
@@ -52,9 +54,10 @@
 |---|---|
 | `-p, --project <DIR>` | проект; по умолчанию `ZENGINE_PROJECT`, затем текущая папка или ближайший родитель с проектом |
 | `--format`, `--json`, `-q` | формат и подробность вывода |
-| `--timeout <SECONDS>` | предельное время дочернего editor/player (код 9) |
+| `--timeout <SECONDS>` | предельное время дочернего editor/player, одного вызова живого редактора (по умолчанию 120 с) и ожидания `--wait` (код 9) |
 | `--log-file <PATH>` | файл журнала дочернего процесса |
 | `--editor <EXE>`, `--player <EXE>` | путь к `zengine-editor` / `zengine-player` (`ZENGINE_EDITOR`, `ZENGINE_PLAYER`); по умолчанию рядом с `zengine`, затем `PATH` |
+| `--live` | выполнить команду `scene`/`prefab`/`asset`/`project` в запущенном редакторе (его открытая сцена, несохранённое состояние); у других команд — `USAGE` |
 
 ## Команды
 
@@ -65,13 +68,13 @@
 | `doctor` | offline | редактор, плеер, .NET, `ZEngine.dll`, DXC, версия и блокировка проекта |
 | `completion <shell>` | offline | скрипт автодополнения (bash, zsh, fish, powershell, elvish) |
 | `project new <DIR> [--name N] [--empty]` | offline | новый проект; `--empty` — без шаблонных скриптов и Physics.scene |
-| `project info` | offline | имя, версии, сцены, build-сцены, пакеты, открыт ли в редакторе |
-| `project settings get [KEY]` | offline | `ProjectSettings.json` целиком или по пути ключа (`gravity`, `buildScenes.0.path`, `layers.8`) |
-| `project settings set KEY VALUE [--dry-run] [--force]` | offline | VALUE — JSON (строку можно без кавычек). Если движок прочитает значение иначе (тип, диапазон), команда ничего не пишет и завершается с `VALIDATION_FAILED`; `--force` записывает всё равно |
+| `project info` | offline/live | имя, версии, сцены, build-сцены, пакеты, открыт ли в редакторе, сервер управления |
+| `project settings get [KEY]` | offline/live | `ProjectSettings.json` целиком или по пути ключа (`gravity`, `buildScenes.0.path`, `layers.8`) |
+| `project settings set KEY VALUE [--dry-run] [--force]` | offline/live | VALUE — JSON (строку можно без кавычек). Если движок прочитает значение иначе (тип, диапазон), команда ничего не пишет и завершается с `VALIDATION_FAILED`; `--force` записывает всё равно. При открытом редакторе с сервером правка идёт через него, и он сразу перечитывает настройки |
 | `project validate` | offline | дубли и битые GUID в `.meta`, ссылки на отсутствующие ассеты и объекты (`{"$ref": id}`, `parent`), существование start/build-сцен |
 | `project upgrade [--dry-run]` | offline | обновление формата проекта до версии редактора |
 | `project clean --library\|--temp\|--logs\|--all [--dry-run]` | offline | удаление генерируемых папок |
-| `project open [--scene S]` | launch | открыть проект в окне редактора и сразу вернуться |
+| `project open [--scene S]` | launch | открыть проект в окне редактора (с сервером управления, `--remote`) и сразу вернуться |
 | `build [--out DIR] [--development]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json` |
 | `build report` | offline | последний отчёт сборки |
 | `build targets` | offline | доступные цели (только платформа этой машины) |
@@ -80,10 +83,10 @@
 | `run [--headless --frames N] [--screenshot PNG] [--size WxH] [--scene S] [--server] [--env K=V]…` | batch | игра в плеере. Скрипты по умолчанию компилируются заново (`--no-compile` — взять собранные), headless-запуск идёт без звука (`--audio` включает). `data.logErrors` — ошибки из журнала игры |
 | `editor script <FILE> [--window] [--scene S]` | batch | test-script редактора (`{"steps":[...]}`) в скрытом окне; `data.screenshots` — записанные снимки |
 
-### Сцены, префабы, ассеты (offline)
+### Сцены, префабы, ассеты (offline/live)
 
 Команды `scene …` и `prefab …` работают со сценой `--scene <Assets/….scene или GUID>`, по умолчанию — со
-`startScene` проекта. Сцена загружается через систему префабов (экземпляры подтягивают свои ассеты, как в
+`startScene` проекта (в живом редакторе — с открытой сценой). Сцена загружается через систему префабов (экземпляры подтягивают свои ассеты, как в
 редакторе), правится и сохраняется детерминированным JSON: повторное сохранение без правок даёт тот же файл.
 Каждая записывающая команда принимает `--dry-run`.
 
@@ -156,10 +159,53 @@
 Без DXC (`ZENGINE_DXC`, `dxc/` рядом с `zengine`, `rust/.dxc` в рабочей копии, `PATH`) шейдерные команды
 завершаются с `TOOL_MISSING`, а не с ошибкой компиляции.
 
-Команды, которые пишут в проект или запускают редактор, отказываются работать (`PROJECT_LOCKED`), пока проект
-открыт в редакторе: иначе редактор и CLI перезапишут изменения друг друга. Читающие команды и `--dry-run`
-работают и при открытом редакторе: они видят сохранённые файлы, а не несохранённое состояние редактора. Править проект при открытом редакторе
-будет можно через сервер управления (этап 3 плана).
+**Проект открыт в редакторе.** Читающие команды и `--dry-run` работают с сохранёнными файлами; с `--live` они идут
+в редактор и видят его несохранённое состояние. Записывающие команды `scene`/`prefab`/`asset`/`project settings`
+при открытом редакторе с сервером управления выполняются в нём (в `data` — `"live": true`, правка сцены — шаг Undo
+и `"saved": false`, сохраняет `zengine editor save`), а без сервера завершаются с `PROJECT_LOCKED` и подсказкой.
+Так CLI и редактор не перезаписывают файлы друг друга. `build`, `test run`, `scripts exec`, `editor script` и
+`package …` при открытом редакторе по-прежнему отказываются работать.
+
+## Живой редактор (сервер управления)
+
+Сервер управления живёт в Rust-ядре редактора, поэтому отвечает и тогда, когда C#-скрипты не компилируются.
+Он слушает только `127.0.0.1` на случайном порту и включается явно (NFR-SEC-04): флагом `zengine-editor --remote
+[--remote-port N]` (его передают `zengine editor start` и `zengine project open`) или настройкой
+**Preferences > General > Allow local agents** (по умолчанию выключена). В пакетных режимах (`--build`,
+`--run-tests`…) сервера нет.
+
+| Команда | Метод | Что делает |
+|---|---|---|
+| `editor start [--headless] [--scene S] [--wait] [--port N]` | — | запускает редактор с сервером и ждёт, пока он ответит (`--wait` — пока проект открыт и скрипты скомпилированы); `data` — как у `editor status`, плюс `alreadyRunning`. Журнал — `Logs/editor.log` проекта (`--log-file`). Headless-редактор не трогает раскладку, настройки и список проектов пользователя |
+| `editor status [--wait]` | `editor.status` | `compileState` (`ok`/`errors`/`compiling`, при ошибках — `diagnostics` с файлом и строкой), `ready`, `playMode`, `openScene`, `dirty`, `blockedByDialog`/`dialog`, `undo`, `selection`, `customCommandsLoaded` (пока `false`); без редактора — `running: false` |
+| `editor stop [--save\|--force]` | `editor.quit` | закрывает редактор и ждёт, пока процесс, discovery-файл и блокировка проекта исчезнут; несохранённая сцена без флага — `UNSAVED_CHANGES` |
+| `editor logs [--follow] [--level L] [--since SEQ] [--limit N]` | `editor.logs` | записи журнала с номерами `seq` (`data.last` — для следующего `--since`); `--follow` печатает новые до выхода редактора или `--timeout`; без редактора — конец `Logs/editor.log` |
+| `editor screenshot <PNG> [--view scene\|game]` | `editor.screenshot` | снимок окна редактора после следующего кадра |
+| `editor command "<CMD>"` | `editor.command` | команда автоматизации (`play`, `save`, `open-scene:…`, `tool:…` — как шаг `command` у `editor script`); без структурированного результата, неизвестная — `NOT_FOUND` |
+| `editor undo` / `redo` / `save [--all]` / `select <OBJ>…` | `editor.undo/redo/save/select` | `--all` сохраняет и настройки проекта |
+| `scene open <SCENE> [--save\|--force]` / `scene save [PATH]` | `scene.open/save` | открыть сцену / сохранить (или «сохранить как») |
+| `play start` / `stop` / `pause` / `resume` / `step [N]` / `status` | `play.*` | Play Mode; `play start` при ошибках компиляции — `COMPILE_ERRORS` |
+| `profile capture [--frames N] [--out CSV]` | `profile.capture` | выборки профайлера (CSV), после N кадров |
+
+Команды `scene`, `prefab`, `asset` и `project info/settings` с `--live` вызывают методы `scene.*`, `object.*`,
+`component.*`, `prefab.*`, `asset.*`, `project.*` (соответствие — поле `rpc` в `zengine commands --json`). Это тот же
+код, что и offline (крейт `zengine-remote`), поэтому `data`, предупреждения и ошибки совпадают. Особенности:
+* правка открытой сцены — один шаг Undo с именем `Agent: <метод>` (`editor undo` его откатывает); `--dry-run`
+  ничего не меняет, а неудавшаяся правка возвращает сцену как было;
+* `--scene` с другой, не открытой сценой правит её файл, как offline (`"saved": true`, без Undo);
+* в Play Mode правка сцены без `--live` отклоняется (`USAGE`: она пропала бы при остановке), с `--live` — вносится
+  в играющую сцену.
+
+**Протокол** — для агентов без `zengine`:
+* `Temp/ZEngineRemote.json` = `{pid, port, token, kind: "editor", version, project, startedAt}`; файл удаляется при
+  выходе, файл с мёртвым `pid` — устаревший;
+* `POST http://127.0.0.1:<port>/rpc` с заголовком `Authorization: Bearer <token>`, тело — JSON-RPC 2.0 с
+  параметрами по имени: `{"jsonrpc": "2.0", "id": 1, "method": "scene.tree", "params": {"depth": 1}}`;
+  запросы с заголовком `Origin` (из браузера) отклоняются;
+* `result` = `{data, warnings, human}`; `error` = `{code, message, data: {token, exitCode, …}}`, где `token` и
+  `exitCode` — те же, что у CLI (`code` = −32000 − exitCode, −32602 — неверные параметры, −32601 — нет метода);
+* `rpc.discover` — список методов с параметрами (по образцу OpenRPC); `editor.status` и `editor.logs` отвечают
+  и пока главный поток занят (компиляция, модальный диалог): `updatedMsAgo` показывает возраст снимка состояния.
 
 ## Примеры
 
@@ -186,9 +232,23 @@ zengine -p C:\Games\Demo scene tree --json
 Типичный цикл агента: правка (`scene …`, `asset …`) → `scene validate` / `project validate` → `run --headless --frames N --screenshot …` (код 5
 означает ошибки компиляции, их места — в `errors[]`) → `test run` → `build`.
 
+С живым редактором:
+
+```bat
+zengine -p C:\Games\Demo editor start --headless --wait
+zengine -p C:\Games\Demo scene tree --live
+zengine -p C:\Games\Demo scene component set "Main Camera" Camera fieldOfView 42
+zengine -p C:\Games\Demo editor undo
+zengine -p C:\Games\Demo editor screenshot C:\Temp\editor.png --view game
+zengine -p C:\Games\Demo editor status --json
+zengine -p C:\Games\Demo editor stop --save
+```
+
 ## Изменения в editor/player
 
 * `zengine-editor --log-file <path>`: журнал в указанный файл (раньше — только папка пользователя или `Logs/editor.log`).
+* `zengine-editor --remote [--remote-port N]` и настройка Preferences > Allow local agents: сервер управления (см. выше).
+  Очередь вызовов разбирается раз в кадр (до 8 мс), вызов будит простаивающий редактор.
 * `zengine-editor --build <dir> --development-build`: development-сборка независимо от Build Settings.
 * `zengine-player --log-file <path>` и `--no-audio` (без аудиоустройства — тихие автоматические прогоны).
 * `zengine_core::log::set_stdout(false)` выключает копию журнала движка в stdout. `zengine` вызывает её, чтобы

@@ -11,7 +11,7 @@ use zengine_render::shader::{ComputeShaderAsset, ShaderAsset, expand_includes, r
 use zengine_render::shadergraph::{ShaderGraph, database_loader, generate_shader};
 
 use crate::cli::{Global, ShaderCacheCmd, ShaderCmd, ShaderStage};
-use crate::cmd::walk_all;
+use zengine_remote::ops::project::walk_all;
 use crate::exit::{CliError, CliResult, Diag, Kind};
 use crate::output::{Out, Report};
 use crate::project;
@@ -215,7 +215,7 @@ fn run_jobs(jobs: &[Job]) -> Vec<Result<usize, (Vec<Diag>, String)>> {
 }
 
 /// The project's asset database when there is a project (for `#include "Assets/..."`), else an empty one.
-fn database(g: &Global) -> (Option<Workspace>, AssetDatabase) {
+fn database(g: &Global) -> (Option<Workspace<'static>>, AssetDatabase) {
     match project::find(g.project.as_deref()).and_then(|r| Workspace::open(&r, crate::workspace::Access::Read)) {
         Ok(ws) => (Some(ws), AssetDatabase::new()),
         Err(_) => (None, AssetDatabase::new()),
@@ -279,7 +279,7 @@ fn compile(
 
 fn check(g: &Global, out: &Out) -> CliResult<Report> {
     ensure_dxc()?;
-    let ws = Workspace::read(g.project.as_deref())?;
+    let ws = Workspace::open(&project::find(g.project.as_deref())?, crate::workspace::Access::Read)?;
     let files: Vec<String> = ws
         .db
         .all()

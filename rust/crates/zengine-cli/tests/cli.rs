@@ -46,7 +46,8 @@ fn manifest_lists_commands_and_exit_codes() {
     for c in cmds {
         let name = c["name"].as_str().unwrap();
         let group = name.split(' ').next().unwrap();
-        if c["writes"] == true && ["scene", "prefab", "asset", "package", "shader"].contains(&group) {
+        // Live commands (scene save) act on the running editor: nothing to dry-run.
+        if c["writes"] == true && c["mode"] != "live" && ["scene", "prefab", "asset", "package", "shader"].contains(&group) {
             let dry = c["args"].as_array().unwrap().iter().any(|a| a["long"] == "--dry-run");
             assert!(dry, "`{name}` writes but has no --dry-run");
         }
