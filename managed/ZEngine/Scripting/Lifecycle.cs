@@ -112,6 +112,15 @@ namespace ZEngine
             switch (cmd)
             {
                 case "typeInfo": return TypeInfo();
+                case "scriptableTypes": return ScriptHost.ScriptableTypesJson();
+                case "newScriptable":   // file content of a new asset of a ScriptableObject class ("" when unknown)
+                    return "{\"json\":" + JsonSerializer.Serialize(ScriptHost.NewScriptableJson(root.GetProperty("type").GetString() ?? "")) + "}";
+                case "scriptableReset":   // play mode starts or stops: its own instances (changes made while playing are not kept)
+                    ScriptableAssets.Clear();
+                    return "{}";
+                case "scriptableChanged":   // an asset file was edited: loaded instances take the new values
+                    ScriptableAssets.Reload(root.GetProperty("guid").GetString() ?? "");
+                    return "{}";
                 case "runtimeInit":
                     RunStatic(m => m.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>() is { } a &&
                                    (int)a.loadType == root.GetProperty("loadType").GetInt32());

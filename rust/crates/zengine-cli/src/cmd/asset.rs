@@ -22,8 +22,8 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
         AssetCmd::List { asset_type, path } => list(&Workspace::read(p)?, asset_type.as_deref(), path.as_deref()),
         AssetCmd::Info { asset } => info(&mut Workspace::read(p)?, asset),
         AssetCmd::Refresh { w } => refresh(&Workspace::open_for(p, w.dry_run)?, w.dry_run),
-        AssetCmd::Create { kind, path, props, w } => {
-            create(&mut Workspace::open_for(p, w.dry_run)?, *kind, path, props.as_deref(), w.dry_run)
+        AssetCmd::Create { kind, path, props, class, w } => {
+            create(&mut Workspace::open_for(p, w.dry_run)?, *kind, path, props.as_deref(), class.as_deref(), w.dry_run)
         }
         AssetCmd::Move { src, dst, w } => {
             let mut ws = Workspace::open_for(p, w.dry_run)?;
@@ -192,11 +192,13 @@ fn type_matches(filter: &str, t: AssetType) -> bool {
         ("uxml", AssetType::VisualTreeAsset),
         ("uss", AssetType::StyleSheet),
         ("palette", AssetType::TilePalette),
+        ("config", AssetType::ScriptableObject),
+        ("asset", AssetType::ScriptableObject),
     ];
     aliases.iter().any(|(a, at)| *a == f && *at == t)
 }
 
-const ALL_TYPES: [AssetType; 25] = [
+const ALL_TYPES: [AssetType; 26] = [
     AssetType::Folder,
     AssetType::Scene,
     AssetType::Prefab,
@@ -221,6 +223,7 @@ const ALL_TYPES: [AssetType; 25] = [
     AssetType::TilePalette,
     AssetType::VisualTreeAsset,
     AssetType::StyleSheet,
+    AssetType::ScriptableObject,
     AssetType::Unknown,
 ];
 
@@ -427,18 +430,29 @@ fn kind_ext(kind: AssetKind) -> &'static str {
         AssetKind::Controller => ".controller",
         AssetKind::Animation => ".anim",
         AssetKind::Text => ".txt",
+        AssetKind::ScriptableObject => ".asset",
     }
 }
 
-fn create(ws: &mut Workspace, kind: AssetKind, input: &str, props: Option<&str>, dry_run: bool) -> CliResult<Report> {
+fn create(
+    ws: &mut Workspace,
+    kind: AssetKind,
+    input: &str,
+    props: Option<&str>,
+    class: Option<&str>,
+    dry_run: bool,
+) -> CliResult<Report> {
     let mut path = ws.project_path(input);
     let ext = kind_ext(kind);
     if !ext.is_empty() && extension(&path).is_empty() {
         path += ext;
     }
     let path = new_path(ws, &path)?;
-    if props.is_some() && kind != AssetKind::Material {
-        return err(Kind::Usage, "--props is for materials");
+    if props.is_some() && !matches!(kind, AssetKind::Material | AssetKind::ScriptableObject) {
+        return err(Kind::Usage, "--props is for materials and scriptable-object assets");
+    }
+    if class.is_some() != (kind == AssetKind::ScriptableObject) {
+        return err(Kind::Usage, "--class is required for scriptable-object assets (and only for them)");
     }
     let name = stem(&path);
     let folder = parent(&path).to_owned();
@@ -485,6 +499,19 @@ fn create(ws: &mut Workspace, kind: AssetKind, input: &str, props: Option<&str>,
             Some(dump(&zengine_anim::AnimationClip { name: name.clone(), ..Default::default() }.to_json()))
         }
         AssetKind::Text => Some(String::new()),
+        AssetKind::ScriptableObject => {
+            // Fields not given keep the class's defaults (the class is only known when the scripts run).
+            let fields = match props.map(serde_json::from_str::<Json>) {
+                None => Json::Object(Map::new()),
+                Some(Ok(v @ Json::Object(_))) => crate::props::convert_raw(ws, &Scene::new(), &v, true, &mut warnings),
+                Some(_) => return err(Kind::Usage, "--props must be a JSON object"),
+            };
+            warnings.push(format!(
+                "The class {} and its fields are not checked offline (they are only known when the scripts run)",
+                class.unwrap_or_default()
+            ));
+            Some(dump(&json!({"scriptType": class.unwrap_or_default(), "fields": fields})))
+        }
     };
     if !dry_run {
         let _ = std::fs::create_dir_all(ws.absolute(&folder));

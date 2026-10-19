@@ -28,18 +28,23 @@ fn builtin_templates() {
             "C# Interface",
             "Edit Mode Test Script",
             "Play Mode Test Script",
+            "ScriptableObject Script",
             "Assembly Definition",
             "Assembly Definition Reference",
             "Test Assembly",
         ]
     );
     assert!(t.iter().all(|t| !t.custom));
+    let so = t.iter().find(|t| t.menu == "ScriptableObject Script").unwrap();
+    assert!(expand_script_template(so, "Balance").contains(
+        "[CreateAssetMenu(menuName = \"Balance\", fileName = \"Balance\")]\npublic class Balance : ScriptableObject"
+    ));
     assert_eq!(
         expand_script_template(&t[0], "Player"),
         "using ZEngine;\n\npublic class Player : MonoBehaviour\n{\n    void Start()\n    {\n    }\n\n    void Update()\n    {\n    }\n}\n"
     );
     assert_eq!(
-        expand_script_template(&t[7], "Game.Tests"),
+        expand_script_template(&t[8], "Game.Tests"),
         "{\n    \"name\": \"Game.Tests\",\n    \"references\": [],\n    \"includePlatforms\": [\"Editor\"],\n    \"defineConstraints\": [\"ZENGINE_INCLUDE_TESTS\"]\n}\n"
     );
 }

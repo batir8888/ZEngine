@@ -325,7 +325,11 @@ namespace ZEngineEditor
             return false;
         }
         public static void ClearProgressBar() => Native.Service("editor.progress", "", "", -1);
-        public static void SetDirty(ZEngine.Object target) => Native.Service("editor.setDirty");
+        public static void SetDirty(ZEngine.Object target)
+        {
+            if (target is ScriptableObject so) { if (so.guid.Length > 0) ScriptableAssets.Dirty.Add(so); return; }   // saved by AssetDatabase.SaveAssets
+            Native.Service("editor.setDirty");
+        }
         public static bool IsPersistent(ZEngine.Object target) => false;
         public static void RevealInFinder(string path) => Native.Service("editor.reveal", path ?? "");
         public static void OpenWithDefaultApp(string fileName) => Native.Service("editor.open", fileName ?? "");
@@ -339,7 +343,29 @@ namespace ZEngineEditor
     {
         public static void Refresh() => Native.Service("editor.assets.refresh");
         public static void ImportAsset(string path) => Refresh();
-        public static void SaveAssets() => Native.Service("editor.assets.save");
+        public static void SaveAssets()
+        {
+            foreach (ScriptableObject so in ScriptableAssets.Dirty)
+                if (so && so.guid.Length > 0) Native.Service("asset.writeText", so.guid, ScriptableAssets.Serialize(so));
+            ScriptableAssets.Dirty.Clear();
+            Native.Service("editor.assets.save");
+        }
+
+        // Saves a ScriptableObject made with CreateInstance as a new asset ("Assets/Configs/Balance.asset"); later loads
+        // of the asset return this instance.
+        public static void CreateAsset(ZEngine.Object asset, string path)
+        {
+            if (asset is not ScriptableObject so) throw new ArgumentException("CreateAsset supports ScriptableObject instances");
+            if (string.IsNullOrEmpty(path) || !path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("The path of a ScriptableObject asset ends with .asset: " + path);
+            string guid = Native.ServiceString("editor.assets.createText", path, ScriptableAssets.Serialize(so));
+            if (guid.Length == 0) throw new InvalidOperationException("Could not create " + path);
+            so.name = System.IO.Path.GetFileNameWithoutExtension(path);
+            ScriptableAssets.Register(so, guid);
+        }
+
+        public static T? LoadAssetAtPath<T>(string path) where T : ZEngine.Object
+            => typeof(ScriptableObject).IsAssignableFrom(typeof(T)) ? ScriptableAssets.Load(typeof(T), ScriptableAssets.GuidOf(path)) as T : null;
         public static string AssetPathToGUID(string path) => Native.ServiceString("editor.assets.guidOf", path ?? "");
         public static string GUIDToAssetPath(string guid) => Native.ServiceString("editor.assets.pathOf", guid ?? "");
         public static bool IsValidFolder(string path) => Native.ServiceFloat("editor.assets.isFolder", path ?? "") != 0;

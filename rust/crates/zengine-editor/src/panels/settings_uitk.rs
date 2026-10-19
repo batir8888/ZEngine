@@ -65,6 +65,7 @@ pub fn asset_type_for_picker(t: &str) -> AssetType {
         "Timeline" => AssetType::Timeline,
         "VisualTreeAsset" => AssetType::VisualTreeAsset,
         "StyleSheet" => AssetType::StyleSheet,
+        "ScriptableObject" => AssetType::ScriptableObject,
         _ => AssetType::Texture,
     }
 }

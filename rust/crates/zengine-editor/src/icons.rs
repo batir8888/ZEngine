@@ -490,6 +490,7 @@ pub fn for_asset(t: AssetType, folder: bool) -> Id {
         AssetType::AudioMixer => Id::Mixer,
         AssetType::Font => Id::Font,
         AssetType::VisualTreeAsset | AssetType::StyleSheet => Id::Canvas,
+        AssetType::ScriptableObject => Id::Script,
         _ => Id::Asset,
     }
 }

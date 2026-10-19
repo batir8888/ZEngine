@@ -352,7 +352,7 @@ pub(crate) fn collect_refs(j: &Json, pointer: &str, guids: &mut Vec<(String, Str
     }
 }
 
-const REF_FILES: [&str; 6] = ["scene", "prefab", "mat", "controller", "anim", "mixer"];
+const REF_FILES: [&str; 7] = ["scene", "prefab", "mat", "controller", "anim", "mixer", "asset"];
 
 fn validate(root: &Path) -> CliResult<Report> {
     let mut is = Issues { errors: Vec::new(), warnings: Vec::new() };

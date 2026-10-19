@@ -108,7 +108,7 @@
 | `asset list [--type T] [--path GLOB]` | путь, GUID, тип (`material`, `scene`, `prefab`, `texture`, `model`, `controller`…); `**` в шаблоне проходит через папки |
 | `asset info <ASSET>` | `.meta`, настройки импорта и значения по умолчанию, суб-ассеты модели (`<guid>#m0.0`, `#mat0`, `#tex0`, `#anim0`), база варианта, вложенные префабы |
 | `asset refresh` | создаёт недостающие `.meta` (новые GUID), как редактор при открытии проекта |
-| `asset create <folder\|material\|scene\|prefab\|script\|shader\|shadergraph\|compute\|controller\|animation\|text> <PATH> [--props JSON]` | файл и `.meta`; расширение добавляется само; `--props` — свойства материала |
+| `asset create <folder\|material\|scene\|prefab\|script\|shader\|shadergraph\|compute\|controller\|animation\|text\|scriptable-object> <PATH> [--props JSON] [--class C]` | файл и `.meta`; расширение добавляется само; `--props` — свойства материала или значения полей ассета `ScriptableObject` (`.asset`, класс в `--class`, синоним вида — `config`; класс и поля offline не проверяются, отсутствующие поля берут значения по умолчанию класса) |
 | `asset move <SRC> <DST>` / `rename <ASSET> <NAME>` | вместе с `.meta`, GUID сохраняется; сцены в `startScene`/`buildScenes` переписываются на новый путь |
 | `asset duplicate <ASSET> [DST]` | копия с новым GUID |
 | `asset delete <ASSET> [--force]` | при ссылках из других ассетов — `VALIDATION_FAILED` и список в `data.references`; `--force` удаляет всё равно |
@@ -132,7 +132,8 @@
 * в полях-ассетах `Assets/…` превращается в GUID (неизвестный путь — `NOT_FOUND`), в полях-объектах `"@Root/Child"`
   или число — в `{"$ref": id}`; поворот можно задать углами Эйлера `[x, y, z]` в градусах, цвет — `[r, g, b]`;
 * поля C#-скриптов offline не проверяются (их типы известны только при запуске скриптов): значения пишутся в
-  `fields`, а в `warnings` выводится предупреждение. Строки `Assets/…` и `"@путь"` в этих полях тоже переводятся.
+  `fields`, а в `warnings` выводится предупреждение. Строки `Assets/…` в этих полях становятся `{"$asset": guid}`,
+  `"@путь"` — `{"$ref": id}`.
 
 **Проект без `.meta`.** Новый проект (`project new`) ещё не имеет `.meta`. Читающие команды и `--dry-run` не
 оставляют их на диске: GUID таких ассетов выводятся как `null` с предупреждением. Записывающие команды создают

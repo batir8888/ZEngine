@@ -758,9 +758,12 @@ pub enum AssetCmd {
         kind: AssetKind,
         /// Path of the new asset (the extension is added when missing)
         path: String,
-        /// Material properties, a JSON object (material only)
+        /// Material properties, or the field values of a ScriptableObject asset: a JSON object
         #[arg(long, value_name = "JSON")]
         props: Option<String>,
+        /// ScriptableObject class (full C# name) of a scriptable-object asset
+        #[arg(long, value_name = "CLASS")]
+        class: Option<String>,
         #[command(flatten)]
         w: DryRun,
     },
@@ -863,6 +866,9 @@ pub enum AssetKind {
     Controller,
     Animation,
     Text,
+    /// Data asset of a C# ScriptableObject class (.asset); needs --class
+    #[value(name = "scriptable-object", alias = "config")]
+    ScriptableObject,
 }
 
 #[derive(Subcommand, Debug)]

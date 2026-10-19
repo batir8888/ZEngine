@@ -14,6 +14,7 @@ namespace ZEngine
             if (t == typeof(UIElements.VisualTreeAsset)) return "VisualTreeAsset";
             if (t == typeof(UIElements.StyleSheet)) return "StyleSheet";
             if (t == typeof(SceneReference)) return "Scene";
+            if (typeof(ScriptableObject).IsAssignableFrom(t)) return "ScriptableObject";
             return null;
         }
 
@@ -24,6 +25,7 @@ namespace ZEngine
             UIElements.VisualTreeAsset tree => Native.ServiceString("asset.refFromPath", tree.path),
             UIElements.StyleSheet sheet => Native.ServiceString("asset.refFromPath", sheet.path),
             SceneReference scene => scene.guid,
+            ScriptableObject so => so ? so.guid : "",
             _ => "",
         };
 
@@ -34,6 +36,7 @@ namespace ZEngine
             if (t == typeof(UIElements.VisualTreeAsset)) return UIElements.VisualTreeAsset.Load(guid);
             if (t == typeof(UIElements.StyleSheet)) return UIElements.StyleSheet.Load(guid);
             if (t == typeof(SceneReference)) return string.IsNullOrEmpty(guid) ? null : new SceneReference(guid);
+            if (typeof(ScriptableObject).IsAssignableFrom(t)) return ScriptableAssets.Load(t, guid);
             return null;
         }
     }

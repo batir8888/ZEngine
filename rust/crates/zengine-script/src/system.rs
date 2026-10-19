@@ -41,8 +41,10 @@ pub struct ScriptFieldInfo {
     pub enum_names: Vec<String>,
     /// ref: managed type name (GameObject, Transform, script class...).
     pub ref_type: String,
-    /// asset: native asset type of the picker ("Tile", "AnimationClip"...).
+    /// asset: native asset type of the picker ("Tile", "AnimationClip", "ScriptableObject"...).
     pub asset_type: String,
+    /// asset of type ScriptableObject: the field's class (assets of it or of a derived class fit).
+    pub asset_class: String,
     pub has_range: bool,
     pub range_min: f32,
     pub range_max: f32,
@@ -70,6 +72,7 @@ impl ScriptFieldInfo {
             value: f.get("value").cloned().unwrap_or(Json::Null),
             ref_type: s("refType"),
             asset_type: s("assetType"),
+            asset_class: s("assetClass"),
             header: s("header"),
             tooltip: s("tooltip"),
             space: num("space").unwrap_or(0.0),
@@ -132,6 +135,42 @@ pub struct UiEvent {
     pub value: f32,
 }
 
+/// A C# ScriptableObject class of the loaded code (data assets, `.asset` files).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptableClass {
+    /// Full class name.
+    pub name: String,
+    pub is_abstract: bool,
+    /// Base classes up to (without) ScriptableObject, nearest first.
+    pub bases: Vec<String>,
+    /// \[CreateAssetMenu\]: Project window "Create" entry (menu path, default file name, order).
+    pub menu: Option<(String, String, i32)>,
+}
+
+impl ScriptableClass {
+    /// Whether assets of this class fit a field typed `class` (the class itself or a base class).
+    pub fn is_a(&self, class: &str) -> bool {
+        class.is_empty() || self.name == class || self.bases.iter().any(|b| b == class)
+    }
+}
+
+/// The class an asset's `scriptType` names: the full name, or a short name ("EnemyDef" for "Game.EnemyDef") when only
+/// one class has it. The same rule the scripts load assets with.
+pub fn find_scriptable<'a>(classes: &'a [ScriptableClass], name: &str) -> Option<&'a ScriptableClass> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(c) = classes.iter().find(|c| c.name == name) {
+        return Some(c);
+    }
+    let short = |n: &'a str| n.rsplit(['.', '+']).next().unwrap_or(n);
+    let mut found = classes.iter().filter(|c| short(&c.name) == name);
+    match (found.next(), found.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct TypeInfo {
     order: i32,
@@ -190,6 +229,7 @@ struct State {
     descriptors: FastMap<String, Rc<[ScriptFieldInfo]>>,
     warned_missing: FastSet<String>,
     type_info: FastMap<String, TypeInfo>,
+    scriptable: Rc<[ScriptableClass]>,
     order_overrides: BTreeMap<String, i32>,
     /// Bumped when execution orders change (settings, reloaded code).
     order_generation: u64,
@@ -217,6 +257,7 @@ impl Default for State {
             descriptors: FastMap::default(),
             warned_missing: FastSet::default(),
             type_info: FastMap::default(),
+            scriptable: Rc::from(Vec::new()),
             order_overrides: BTreeMap::new(),
             order_generation: 0,
             ordered: Rc::from([]),
@@ -396,6 +437,7 @@ impl ScriptSystem {
         *self.runtime.borrow_mut() = rt;
         let mut st = self.st.borrow_mut();
         st.types = Rc::from(Vec::new());
+        st.scriptable = Rc::from(Vec::new());
         st.descriptors.clear();
     }
 
@@ -741,6 +783,7 @@ impl ScriptSystem {
         }
         let mut st = self.st.borrow_mut();
         st.types = Rc::from(Vec::new());
+        st.scriptable = Rc::from(Vec::new());
         st.descriptors.clear();
     }
 
@@ -778,9 +821,54 @@ impl ScriptSystem {
                 type_info.insert(t.get("name").and_then(|n| n.as_str()).unwrap_or("").to_owned(), ti);
             }
         }
+        let mut scriptable = Vec::new();
+        if let Json::Array(list) = self.call(&json!({"cmd": "scriptableTypes"})) {
+            for t in list {
+                let s = |k: &str| t.get(k).and_then(Json::as_str).unwrap_or("").to_owned();
+                let menu = t.get("menu").filter(|m| m.is_object()).map(|m| {
+                    let ms = |k: &str| m.get(k).and_then(Json::as_str).unwrap_or("").to_owned();
+                    (ms("menuName"), ms("fileName"), m.get("order").and_then(Json::as_i64).unwrap_or(0) as i32)
+                });
+                scriptable.push(ScriptableClass {
+                    name: s("name"),
+                    is_abstract: t.get("abstract").and_then(Json::as_bool).unwrap_or(false),
+                    bases: t
+                        .get("bases")
+                        .and_then(Json::as_array)
+                        .map(|b| b.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default(),
+                    menu,
+                });
+            }
+        }
         let mut st = self.st.borrow_mut();
         st.types = Rc::from(types);
         st.type_info = type_info;
+        st.scriptable = Rc::from(scriptable);
+    }
+
+    /// ScriptableObject classes of the loaded code, sorted by name.
+    pub fn scriptable_classes(&self) -> Rc<[ScriptableClass]> {
+        self.st.borrow().scriptable.clone()
+    }
+
+    /// A ScriptableObject class by full name or unique short name (see [`find_scriptable`]).
+    pub fn scriptable_class(&self, name: &str) -> Option<ScriptableClass> {
+        find_scriptable(&self.st.borrow().scriptable, name).cloned()
+    }
+
+    /// File content of a new `.asset` of a ScriptableObject class, with the class's default field values (None for
+    /// unknown or abstract classes).
+    pub fn new_scriptable_json(&self, class: &str) -> Option<String> {
+        let r = self.call(&json!({"cmd": "newScriptable", "type": class}));
+        r.get("json").and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+
+    /// A ScriptableObject asset file changed: instances loaded from it take the new field values.
+    pub fn scriptable_changed(&self, guid: &str) {
+        if self.managed_api().is_some() {
+            self.call(&json!({"cmd": "scriptableChanged", "guid": guid}));
+        }
     }
 
     /// MonoBehaviour classes of the loaded code, sorted.
