@@ -27,7 +27,7 @@ use crate::panels::panels::pretty;
 use crate::{gui, icons};
 
 const INSPECTOR_USS: &str = r#"
-.zengine-inspector-block { flex-grow: 1; }
+.ed-block.zengine-inspector-block { flex-grow: 1; flex-shrink: 1; flex-basis: 0; }
 .zengine-inspector { flex-grow: 1; }
 .zengine-inspector__content { padding: 2px 0 12px 0; }
 .zengine-inspector .unity-base-field__label { width: 38%; min-width: 80px; }
