@@ -398,3 +398,45 @@ fn blend_trees_layers_events() {
     }
     assert_eq!(hits, 2, "at 0.5 s and 1.5 s");
 }
+
+/// The Animator's cached bindings: two roots share a clip, a clip animating part of a quaternion keeps the other
+/// components, and a renamed object is looked up again by path (renames do not change the structure version).
+#[test]
+fn animator_binding_cache() {
+    let (_dir, mut db) = project();
+    let mut c = AnimationClip { name: "Pose".into(), looping: true, ..Default::default() };
+    for (property, v) in [("localPosition.x", 3.0), ("localRotation.y", 1.0), ("localRotation.w", 1.0)] {
+        key(&mut c.get_or_add("Arm", "Transform", property).curve, 0.0, v, KeyMode::Constant);
+        key(&mut c.get_or_add("Arm", "Transform", property).curve, 1.0, v, KeyMode::Constant);
+    }
+    let clip = save_clip(&mut db, &mut c);
+
+    let mut scene = Scene::new();
+    let mut rig = |name: &str| {
+        let root = scene.create(name, None);
+        let arm = scene.create("Arm", Some(root));
+        let other = scene.create("Other", Some(root));
+        scene.add(root, Animator { clip: clip.clone(), ..Default::default() });
+        (arm, other)
+    };
+    let (a_arm, a_other) = rig("A");
+    let (b_arm, _) = rig("B");
+    let mut anim = AnimationSystem::new();
+    anim.begin_play();
+    anim.update(&mut db, &mut scene, 0.1);
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    for arm in [a_arm, b_arm] {
+        let t = scene.transform(arm);
+        assert!(near(t.local_position.x, 3.0, EPS));
+        let q = t.local_rotation;
+        assert!(near(q.x, 0.0, EPS) && near(q.y, h, EPS) && near(q.z, 0.0, EPS) && near(q.w, h, EPS), "{q:?}");
+    }
+
+    scene.get_mut(a_arm).unwrap().name = "Old".into();
+    scene.get_mut(a_other).unwrap().name = "Arm".into();
+    scene.transform_mut(a_arm).local_position = Vec3::ZERO;
+    anim.update(&mut db, &mut scene, 0.1);
+    assert!(near(scene.transform(a_arm).local_position.x, 0.0, EPS), "the renamed object is no longer animated");
+    assert!(near(scene.transform(a_other).local_position.x, 3.0, EPS), "the object now named Arm is");
+    assert!(near(scene.transform(b_arm).local_position.x, 3.0, EPS));
+}
