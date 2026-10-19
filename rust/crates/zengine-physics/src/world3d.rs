@@ -258,6 +258,8 @@ struct BodyInfo {
     rigidbody: Option<ObjectId>,
     /// Transform version at the last step: bodies whose transform did not move are skipped.
     seen_version: u32,
+    /// Linear velocity before the current step (dynamic bodies): an impact's relative velocity is the approach speed.
+    velocity_before: Vec3,
     colliders: Vec<ColliderHandle>,
 }
 
@@ -563,6 +565,7 @@ impl Sim {
             use_gravity: rb.as_ref().is_none_or(|r| r.use_gravity),
             rigidbody: None,
             seen_version: u32::MAX,
+            velocity_before: Vec3::ZERO,
             colliders: Vec::new(),
         };
         let mut densities = Vec::new();
@@ -1099,9 +1102,9 @@ impl PhysicsWorld {
             }
         }
 
-        // Velocities before the step: the relative velocity of an impact is the approach speed.
-        let before: HashMap<RigidBodyHandle, Vector> =
-            sim.bodies.values().filter(|b| b.dynamic).map(|b| (b.handle, sim.w.bodies[b.handle].linvel())).collect();
+        for info in sim.bodies.values_mut().filter(|b| b.dynamic) {
+            info.velocity_before = fv(sim.w.bodies[info.handle].linvel());
+        }
         let collector = Collector::default();
         sim.w.step_with_events(&(), &collector);
         if sim.forces {
@@ -1118,7 +1121,7 @@ impl PhysicsWorld {
             if !scene.is_alive(go) {
                 continue;
             }
-            let version = scene.transform(go).version();
+            let mut version = scene.transform(go).version();
             if info.dynamic {
                 let b = &sim.w.bodies[info.handle];
                 let p = fv(b.translation());
@@ -1130,17 +1133,21 @@ impl PhysicsWorld {
                     scene.set_world_pose(go, p, q);
                     info.last_pos = scene.position(go);
                     info.last_rot = scene.rotation(go);
+                    version = scene.transform(go).version();
                 }
             } else if version != info.seen_version {
                 info.last_pos = scene.position(go);
                 info.last_rot = scene.rotation(go);
             }
-            info.seen_version = scene.transform(go).version();
+            info.seen_version = version;
         }
 
         // Contact/overlap events -> enter/exit with per-pair reference counting.
-        let velocity = |h: Option<RigidBodyHandle>| {
-            h.map_or(Vec3::ZERO, |h| before.get(&h).copied().map_or_else(|| fv(sim.w.bodies[h].linvel()), fv))
+        let velocity = |h: Option<RigidBodyHandle>, go: ObjectId| {
+            h.map_or(Vec3::ZERO, |h| match sim.bodies.get(&go) {
+                Some(b) if b.dynamic && b.handle == h => b.velocity_before,
+                _ => fv(sim.w.bodies[h].linvel()),
+            })
         };
         for r in collector.0.into_inner().unwrap() {
             if r.a == r.b {
@@ -1159,7 +1166,7 @@ impl PhysicsWorld {
                     if !r.sensor {
                         e.normal = r.normal;
                         e.point = r.point;
-                        e.relative_velocity = velocity(r.body_a) - velocity(r.body_b);
+                        e.relative_velocity = velocity(r.body_a, r.a) - velocity(r.body_b, r.b);
                     }
                     events.push(e);
                 }
