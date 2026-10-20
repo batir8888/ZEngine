@@ -26,11 +26,11 @@ fn layouts() {
             for x in -4..=4 {
                 let c = g.cell_center_local(x, y);
                 // The centre and points part-way towards each corner of the cell shape map back to the cell.
-                let mut probes = vec![c];
-                for v in g.cell_shape(x, y) {
-                    probes.push(Vec3::new(c.x + (v.x - c.x) * 0.8, c.y + (v.y - c.y) * 0.8, 0.0));
-                }
-                for p in probes {
+                let corners = g
+                    .cell_shape(x, y)
+                    .into_iter()
+                    .map(|v| Vec3::new(c.x + (v.x - c.x) * 0.8, c.y + (v.y - c.y) * 0.8, 0.0));
+                for p in std::iter::once(c).chain(corners) {
                     assert_eq!(g.local_to_cell(p), (x, y), "layout {layout}: {p:?}");
                 }
             }

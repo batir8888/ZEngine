@@ -132,9 +132,10 @@ fn captured_frame_lists_every_draw() {
     let mut ui = UiDrawData { width: SIZE, height: SIZE, ..Default::default() };
     ui.vertices = [quad(0.0), quad(16.0)].concat();
     // Batches with different clip rectangles share one draw (the clip travels with the vertices).
-    for (first, x1) in [(0, 32.0), (6, 24.0)] {
-        ui.batches.push(UiBatch { first, count: 6, texture: None, view: None, clip: Some([0.0, 0.0, x1, 32.0]) });
-    }
+    ui.batches = [(0, 32.0), (6, 24.0)]
+        .into_iter()
+        .map(|(first, x1)| UiBatch { first, count: 6, texture: None, view: None, clip: Some([0.0, 0.0, x1, 32.0]) })
+        .collect();
     r.draw_ui(&ui, &rt);
     let ev = r.frame_events().to_vec();
     assert_eq!(passes(&ev[7..]), ["UI"]);

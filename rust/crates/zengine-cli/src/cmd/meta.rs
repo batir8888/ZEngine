@@ -32,25 +32,25 @@ pub fn version() -> CliResult<Report> {
 pub fn commands() -> CliResult<Report> {
     let m = registry::manifest();
     let mut human = String::from("Commands (mode, writes):\n");
-    for c in m["commands"].as_array().into_iter().flatten() {
-        human += &format!(
+    human.extend(m["commands"].as_array().into_iter().flatten().map(|c| {
+        format!(
             "  {:<24} {:<8} {}  {}\n",
             c["name"].as_str().unwrap_or(""),
             c["mode"].as_str().unwrap_or(""),
             if c["writes"].as_bool() == Some(true) { "w" } else { " " },
             c["summary"].as_str().unwrap_or("")
-        );
-    }
+        )
+    }));
     human += "\nExit codes:\n";
-    for e in m["exitCodes"].as_array().into_iter().flatten() {
-        human += &format!(
+    human.extend(m["exitCodes"].as_array().into_iter().flatten().map(|e| {
+        format!(
             "  {:>3} {:<18} {}{}\n",
             e["code"],
             e["token"].as_str().unwrap_or(""),
             e["description"].as_str().unwrap_or(""),
             if e["retryable"].as_bool() == Some(true) { " (retryable)" } else { "" }
-        );
-    }
+        )
+    }));
     human += "\nFull manifest with options: zengine commands --json";
     Ok(Report::new(m).human(human))
 }

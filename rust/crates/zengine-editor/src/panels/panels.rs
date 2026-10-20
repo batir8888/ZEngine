@@ -155,16 +155,14 @@ pub fn asset_display_name(db: &mut AssetDatabase, r: &str) -> String {
 /// (label, reference) entries of an asset picker of `t` (an Inspector field type name): builtins, assets of the
 /// type, and sub-assets of models and custom imports (C++ `AssetPickerEntries`).
 pub fn asset_picker_entries(db: &mut AssetDatabase, t: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
     let builtins: Vec<&str> = match t {
         "Mesh" => zengine_assets::BUILTIN_MESHES.to_vec(),
         "Material" => zengine_assets::BUILTIN_MATERIALS.to_vec(),
         "Texture" => zengine_assets::BUILTIN_TEXTURES.to_vec(),
         _ => Vec::new(),
     };
-    for b in builtins {
-        out.push((format!("{b} (builtin)"), format!("builtin:{b}")));
-    }
+    let mut out: Vec<(String, String)> =
+        builtins.into_iter().map(|b| (format!("{b} (builtin)"), format!("builtin:{b}"))).collect();
     let want = crate::panels::settings_uitk::asset_type_for_picker(t);
     let records: Vec<AssetRecord> = db.all().to_vec();
     for rec in records {

@@ -744,10 +744,7 @@ impl NavigationSystem {
                 to = target - pos;
                 dist = length_xz(to);
             }
-            let mut remaining = dist;
-            for i in a.corner as usize + 1..a.corners.len() {
-                remaining += length_xz(a.corners[i] - a.corners[i - 1]);
-            }
+            let remaining = a.corners[a.corner as usize..].windows(2).fold(dist, |r, w| r + length_xz(w[1] - w[0]));
             let mut want_speed = a.speed;
             if remaining <= a.stopping_distance + 1e-3 {
                 want_speed = 0.0;

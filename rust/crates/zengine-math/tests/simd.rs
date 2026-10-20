@@ -25,15 +25,7 @@ impl Rng {
 
 fn mul_ref(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut r = Mat4::ZERO;
-    for i in 0..4 {
-        for j in 0..4 {
-            let mut s = 0.0;
-            for k in 0..4 {
-                s += a.m[i][k] * b.m[k][j];
-            }
-            r.m[i][j] = s;
-        }
-    }
+    r.m = std::array::from_fn(|i| std::array::from_fn(|j| (0..4).map(|k| a.m[i][k] * b.m[k][j]).sum()));
     r
 }
 

@@ -125,17 +125,15 @@ impl TestSession {
         }
         self.current = s(&reply, "current");
         if let Some(rs) = reply.get("results").and_then(Json::as_array) {
-            for r in rs {
-                self.results.push(TestResult {
-                    id: s(r, "id"),
-                    status: s(r, "status"),
-                    message: s(r, "message"),
-                    stack: s(r, "stack"),
-                    output: s(r, "output"),
-                    duration: r.get("duration").and_then(Json::as_f64).unwrap_or(0.0),
-                    performance: r.get("performance").cloned().unwrap_or_else(|| Json::Array(Vec::new())),
-                });
-            }
+            self.results.extend(rs.iter().map(|r| TestResult {
+                id: s(r, "id"),
+                status: s(r, "status"),
+                message: s(r, "message"),
+                stack: s(r, "stack"),
+                output: s(r, "output"),
+                duration: r.get("duration").and_then(Json::as_f64).unwrap_or(0.0),
+                performance: r.get("performance").cloned().unwrap_or_else(|| Json::Array(Vec::new())),
+            }));
         }
         if !reply.get("running").and_then(Json::as_bool).unwrap_or(false) {
             self.finish(engine);
@@ -246,9 +244,12 @@ impl TestSession {
             s.count("Skipped"),
             s.count("Inconclusive")
         );
-        for r in s.results().iter().filter(|r| r.status == "Failed") {
-            summary += &format!("\n  FAILED {}\n    {}", r.id, r.message);
-        }
+        summary.extend(
+            s.results()
+                .iter()
+                .filter(|r| r.status == "Failed")
+                .map(|r| format!("\n  FAILED {}\n    {}", r.id, r.message)),
+        );
         if !report_ok {
             summary += &format!("\nCould not write {}", results_xml.display());
         }

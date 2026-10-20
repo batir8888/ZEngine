@@ -1307,10 +1307,7 @@ fn substitute_vars(input: &[Token], vars: Option<&Variables>, out: &mut Vec<Toke
 
 /// Expands 1-4 values to (top, right, bottom, left) and returns them as (left, top, right, bottom).
 fn box4<T: Copy>(v: &[Token], conv: impl Fn(&Token) -> Option<T>) -> Option<[T; 4]> {
-    let mut vals = Vec::new();
-    for t in v {
-        vals.push(conv(t)?);
-    }
+    let vals: Vec<T> = v.iter().map(conv).collect::<Option<_>>()?;
     if vals.is_empty() || vals.len() > 4 {
         return None;
     }
@@ -2080,9 +2077,8 @@ pub fn matched_rules(e: Element) -> Vec<MatchedRule> {
                 m.sheet = sh.path.clone();
                 m.line = r.line;
                 m.specificity = cs.specificity;
-                for d in &r.declarations {
-                    m.declarations.push(format!("{}: {}", d.name, tokens_text(&d.value)));
-                }
+                m.declarations =
+                    r.declarations.iter().map(|d| format!("{}: {}", d.name, tokens_text(&d.value))).collect();
                 found.push((cs.specificity, *order, m));
                 break;
             }
@@ -2096,11 +2092,11 @@ pub fn matched_rules(e: Element) -> Vec<MatchedRule> {
     let mut out: Vec<MatchedRule> = found.into_iter().map(|f| f.2).collect();
     let inline = e.inline_declarations();
     if !inline.is_empty() {
-        let mut m = MatchedRule { selector: "inline style".into(), ..Default::default() };
-        for d in &inline {
-            m.declarations.push(format!("{}: {}", d.name, tokens_text(&d.value)));
-        }
-        out.push(m);
+        out.push(MatchedRule {
+            selector: "inline style".into(),
+            declarations: inline.iter().map(|d| format!("{}: {}", d.name, tokens_text(&d.value))).collect(),
+            ..Default::default()
+        });
     }
     out
 }

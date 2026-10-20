@@ -11,8 +11,7 @@ use crate::imtk::ui;
 
 /// Control paths offered by the binding picker (same names as the runtime's InputControls).
 pub fn control_paths() -> Vec<String> {
-    let mut p = Vec::new();
-    for k in [
+    let mut p: Vec<String> = [
         "space",
         "enter",
         "escape",
@@ -25,48 +24,44 @@ pub fn control_paths() -> Vec<String> {
         "downArrow",
         "leftArrow",
         "rightArrow",
-    ] {
-        p.push(format!("<Keyboard>/{k}"));
-    }
-    for c in 'a'..='z' {
-        p.push(format!("<Keyboard>/{c}"));
-    }
-    for d in 0..=9 {
-        p.push(format!("<Keyboard>/{d}"));
-    }
-    for f in 1..=12 {
-        p.push(format!("<Keyboard>/f{f}"));
-    }
-    for m in ["leftButton", "rightButton", "middleButton", "position", "delta", "scroll"] {
-        p.push(format!("<Mouse>/{m}"));
-    }
-    for g in [
-        "buttonSouth",
-        "buttonEast",
-        "buttonWest",
-        "buttonNorth",
-        "leftShoulder",
-        "rightShoulder",
-        "leftTrigger",
-        "rightTrigger",
-        "start",
-        "select",
-        "leftStick",
-        "rightStick",
-        "leftStick/x",
-        "leftStick/y",
-        "rightStick/x",
-        "rightStick/y",
-        "leftStickPress",
-        "rightStickPress",
-        "dpad",
-        "dpad/up",
-        "dpad/down",
-        "dpad/left",
-        "dpad/right",
-    ] {
-        p.push(format!("<Gamepad>/{g}"));
-    }
+    ]
+    .iter()
+    .map(|k| format!("<Keyboard>/{k}"))
+    .collect();
+    p.extend(('a'..='z').map(|c| format!("<Keyboard>/{c}")));
+    p.extend((0..=9).map(|d| format!("<Keyboard>/{d}")));
+    p.extend((1..=12).map(|f| format!("<Keyboard>/f{f}")));
+    p.extend(
+        ["leftButton", "rightButton", "middleButton", "position", "delta", "scroll"].map(|m| format!("<Mouse>/{m}")),
+    );
+    p.extend(
+        [
+            "buttonSouth",
+            "buttonEast",
+            "buttonWest",
+            "buttonNorth",
+            "leftShoulder",
+            "rightShoulder",
+            "leftTrigger",
+            "rightTrigger",
+            "start",
+            "select",
+            "leftStick",
+            "rightStick",
+            "leftStick/x",
+            "leftStick/y",
+            "rightStick/x",
+            "rightStick/y",
+            "leftStickPress",
+            "rightStickPress",
+            "dpad",
+            "dpad/up",
+            "dpad/down",
+            "dpad/left",
+            "dpad/right",
+        ]
+        .map(|g| format!("<Gamepad>/{g}")),
+    );
     p
 }
 

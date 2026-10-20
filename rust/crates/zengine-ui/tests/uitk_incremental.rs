@@ -174,10 +174,7 @@ fn scrolling_moves_content_without_layout() {
     let p = panel();
     let sv = p.root().add(ScrollView::new(ScrollMode::Vertical));
     sv.el().set_style("height", "100px");
-    let mut items = Vec::new();
-    for i in 0..30 {
-        items.push(sv.add(Label::new(&format!("Item {i}"))).el());
-    }
+    let items: Vec<_> = (0..30).map(|i| sv.add(Label::new(&format!("Item {i}"))).el()).collect();
     p.update(0.0);
     let y0 = items[10].world_bound().y;
     let passes = p.layout_passes();

@@ -374,9 +374,13 @@ impl EditorApp {
                 .into_iter()
                 .map(|n| (n.clone(), serde_json::json!({"name": n, "script": false})))
                 .collect();
-            for n in self.engine.scripts().script_types().iter() {
-                items.push((format!("{n}  (script)"), serde_json::json!({"name": n, "script": true})));
-            }
+            items.extend(
+                self.engine
+                    .scripts()
+                    .script_types()
+                    .iter()
+                    .map(|n| (format!("{n}  (script)"), serde_json::json!({"name": n, "script": true}))),
+            );
             let m = gui::mouse_pos();
             self.open_search_list(
                 items,

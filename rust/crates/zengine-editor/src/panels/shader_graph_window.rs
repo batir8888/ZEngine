@@ -337,15 +337,16 @@ impl EditorApp {
     }
 
     fn open_add_node_menu(&mut self) {
-        let mut items: Vec<(String, Json)> = Vec::new();
-        for cat in ["Input", "Texture", "Math", "Channel", "Procedural", "Utility"] {
-            for t in shader_graph_node_types().iter().filter(|t| t.category == cat) {
-                items.push((format!("{cat} / {}", t.node_type), json!(t.node_type)));
-            }
-        }
-        for p in &self.shader_graph_window.graph.properties {
-            items.push((format!("Property / {}", p.name), json!(format!("Property:{}", p.name))));
-        }
+        let nodes = ["Input", "Texture", "Math", "Channel", "Procedural", "Utility"].into_iter().flat_map(|cat| {
+            shader_graph_node_types()
+                .iter()
+                .filter(move |t| t.category == cat)
+                .map(move |t| (format!("{cat} / {}", t.node_type), json!(t.node_type)))
+        });
+        let properties = self.shader_graph_window.graph.properties.iter();
+        let items: Vec<(String, Json)> = nodes
+            .chain(properties.map(|p| (format!("Property / {}", p.name), json!(format!("Property:{}", p.name)))))
+            .collect();
         self.open_search_list(
             items,
             |a, v| {
@@ -1103,13 +1104,9 @@ impl EditorApp {
             |a| {
                 let g = &a.shader_graph_window.graph;
                 let mut k = format!("{}|{}|", g.subgraph as i32, g.properties.len());
-                for p in &g.properties {
-                    k += &format!("{}{},", p.name, prop_type_index(p.prop_type));
-                }
+                k.extend(g.properties.iter().map(|p| format!("{}{},", p.name, prop_type_index(p.prop_type))));
                 k += "|";
-                for kw in &g.keywords {
-                    k += &format!("{},", kw.name);
-                }
+                k.extend(g.keywords.iter().map(|kw| format!("{},", kw.name)));
                 k
             },
             |b, app| app.build_blackboard_block(b),
@@ -1373,12 +1370,8 @@ impl EditorApp {
                         }
                     }
                 }
-                for p in &g.properties {
-                    k += &format!("|{}", p.name);
-                }
-                for kw in &g.keywords {
-                    k += &format!("#{}", kw.name);
-                }
+                k.extend(g.properties.iter().map(|p| format!("|{}", p.name)));
+                k.extend(g.keywords.iter().map(|kw| format!("#{}", kw.name)));
                 k
             },
             |b, app| app.build_graph_inspector_block(b),

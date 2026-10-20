@@ -280,9 +280,7 @@ fn script_project(dir: &Path) -> PathBuf {
 /// `count` unused-variable warnings, and with `error` a type error on the last line.
 fn noisy(root: &Path, count: usize, error: bool) -> usize {
     let mut text = String::from("public class Noisy\n{\n    void M()\n    {\n");
-    for i in 0..count {
-        text += &format!("        int unused{i};\n");
-    }
+    text.extend((0..count).map(|i| format!("        int unused{i};\n")));
     if error {
         text += "        int broken = \"text\";\n";
     }

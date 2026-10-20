@@ -282,15 +282,19 @@ pub fn test(g: &Global, t: &TestCmd, out: &Out) -> CliResult<Report> {
 
 fn test_summary(d: &Json) -> String {
     let s = &d["summary"];
-    let mut t = String::new();
-    for f in d["failures"].as_array().into_iter().flatten() {
-        t += &format!(
-            "FAILED {} [{}]\n  {}\n",
-            f["fullName"].as_str().unwrap_or(""),
-            f["mode"].as_str().unwrap_or(""),
-            f["message"].as_str().unwrap_or("").trim().replace('\n', "\n  ")
-        );
-    }
+    let mut t: String = d["failures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            format!(
+                "FAILED {} [{}]\n  {}\n",
+                f["fullName"].as_str().unwrap_or(""),
+                f["mode"].as_str().unwrap_or(""),
+                f["message"].as_str().unwrap_or("").trim().replace('\n', "\n  ")
+            )
+        })
+        .collect();
     t += &format!(
         "{} test(s): {} passed, {} failed, {} skipped",
         s["total"], s["passed"], s["failed"], s["skipped"]

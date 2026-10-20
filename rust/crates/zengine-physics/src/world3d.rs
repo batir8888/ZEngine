@@ -1239,14 +1239,12 @@ impl PhysicsWorld {
                 &sim.w.colliders,
                 QueryFilter::new().predicate(&layer),
             );
-            for (_, c, hit) in qp.intersect_ray(Ray::new(tv(origin), tv(d)), max, true) {
-                hits.push(Hit {
-                    object: go_of(c),
-                    distance: hit.time_of_impact,
-                    point: origin + d * hit.time_of_impact,
-                    normal: fv(hit.normal),
-                });
-            }
+            hits.extend(qp.intersect_ray(Ray::new(tv(origin), tv(d)), max, true).map(|(_, c, hit)| Hit {
+                object: go_of(c),
+                distance: hit.time_of_impact,
+                point: origin + d * hit.time_of_impact,
+                normal: fv(hit.normal),
+            }));
         } else {
             // Rapier reports the first hit of a sweep: repeat it without the colliders already hit.
             let (s, at) = query_shape(origin, shape);

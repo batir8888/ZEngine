@@ -97,15 +97,15 @@ fn component(name: &str) -> CliResult<Report> {
     };
     let schema = props_schema(name, &props, &[]);
     let mut human = format!("{name}{}\n", family.map(|f| format!(" ({f})")).unwrap_or_default());
-    for p in &props {
-        human += &format!(
+    human.extend(props.iter().map(|p| {
+        format!(
             "  {:<24} {:<10} = {}{}\n",
             p.info.name,
             p.kind.name(),
             p.value,
             p.info.asset_type.map(|a| format!("  ({a})")).unwrap_or_default()
-        );
-    }
+        )
+    }));
     let data = json!({
         "type": name,
         "family": family,
