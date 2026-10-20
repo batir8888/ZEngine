@@ -643,17 +643,19 @@ impl Sim {
         let layer = scene.get(go).map_or(0, |o| o.layer);
         let pos = scene.position(go) + scene.rotation(go).rotate(center);
         let half_cyl = (cc.height * sy * 0.5 - radius).max(0.01);
-        let body = self.w.insert_body(
-            RigidBodyBuilder::kinematic_position_based().translation(tv(pos)).user_data(go as u128).can_sleep(false),
-        );
-        // A sensor capsule: it reports overlaps with trigger zones and is found by queries, without pushing bodies.
+        // A fixed body that move_character teleports: a kinematic one would keep the velocity of its last move, and
+        // Rapier's controller takes over the velocity of any kinematic body it touches (moving platforms), so two
+        // characters in contact would carry each other along. A fixed one blocks the others like a wall.
+        let body = self.w.insert_body(RigidBodyBuilder::fixed().translation(tv(pos)).user_data(go as u128));
+        // A sensor capsule: it reports overlaps with trigger zones (static ones too: fixed-fixed) and is found by
+        // queries, without pushing bodies.
         let collider = self.w.insert_collider(
             ColliderBuilder::capsule_y(half_cyl, radius)
                 .sensor(true)
                 .density(0.0)
                 .collision_groups(groups(matrix, layer))
                 .active_events(ActiveEvents::COLLISION_EVENTS)
-                .active_collision_types(sensor_types())
+                .active_collision_types(sensor_types() | ActiveCollisionTypes::FIXED_FIXED)
                 .user_data(go as u128 | CHARACTER_SHAPE),
             Some(body),
         );
@@ -1507,8 +1509,8 @@ impl PhysicsWorld {
         ci.grounded = grounded;
         let delta = pos - start;
         ci.last_velocity = delta * (1.0 / dt);
-        // The sensor body follows, for trigger overlaps.
-        sim.w.bodies[ci.body].set_next_kinematic_position(Pose::from_translation(tv(pos)));
+        // The sensor body follows, for trigger overlaps (a teleport: to the other characters it stands still).
+        sim.w.bodies[ci.body].set_position(Pose::from_translation(tv(pos)), true);
         let center = ci.center;
         scene.set_position(go, pos - scene.rotation(go).rotate(center));
 
