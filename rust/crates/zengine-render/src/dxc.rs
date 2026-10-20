@@ -107,19 +107,19 @@ fn compile_args(
     .iter()
     .map(|s| s.to_string())
     .collect();
-    for (flag, base) in [
-        ("-fvk-b-shift", CB_BASE),
-        ("-fvk-t-shift", SRV_BASE),
-        ("-fvk-s-shift", SAMPLER_BASE),
-        ("-fvk-u-shift", UAV_BASE),
-    ] {
-        args.extend([flag.to_string(), base.to_string(), "0".to_string()]);
-    }
+    args.extend(
+        [
+            ("-fvk-b-shift", CB_BASE),
+            ("-fvk-t-shift", SRV_BASE),
+            ("-fvk-s-shift", SAMPLER_BASE),
+            ("-fvk-u-shift", UAV_BASE),
+        ]
+        .into_iter()
+        .flat_map(|(flag, base)| [flag.to_string(), base.to_string(), "0".to_string()]),
+    );
     args.extend(["-fvk-bind-globals".into(), (CB_BASE + MAX_CB_SLOTS - 1).to_string(), "0".into()]);
     // No -fvk-invert-y: wgpu's clip space is +Y up like D3D's, and it flips for Vulkan itself.
-    for d in defines {
-        args.push(format!("-D{d}"));
-    }
+    args.extend(defines.iter().map(|d| format!("-D{d}")));
     args.extend(extra.iter().map(|s| s.to_string()));
     args.extend(["-Fo".into(), spv.to_string_lossy().into_owned(), hlsl.to_string_lossy().into_owned()]);
 

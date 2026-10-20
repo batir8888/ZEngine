@@ -258,9 +258,7 @@ fn cast(e: &str, from: i32, to: i32) -> String {
         return format!("({e}).{}", &"xyzw"[..to as usize]);
     }
     let mut s = format!("float{to}({e}");
-    for i in from..to {
-        s += if i == 3 { ", 1.0" } else { ", 0.0" };
-    }
+    s.extend((from..to).map(|i| if i == 3 { ", 1.0" } else { ", 0.0" }));
     s + ")"
 }
 
@@ -832,12 +830,10 @@ impl ShaderGraph {
             sp.texture = value_str(p, "texture", "white");
             g.properties.push(sp);
         }
-        for k in items(j.get("keywords")) {
-            g.keywords.push(SGKeyword {
-                name: value_str(k, "name", ""),
-                shader_feature: value_bool(k, "shaderFeature", false),
-            });
-        }
+        g.keywords.extend(items(j.get("keywords")).iter().map(|k| SGKeyword {
+            name: value_str(k, "name", ""),
+            shader_feature: value_bool(k, "shaderFeature", false),
+        }));
         for n in items(j.get("nodes")) {
             let mut sn = SGNode {
                 id: value_i32(n, "id", 0),
@@ -1234,9 +1230,7 @@ fn generate_subgraph_function(c: &mut Ctx, sh: &mut Shared, asset_ref: &str, sub
     s.in_subgraph = true;
     s.depth = c.depth + 1;
     s.functions = std::mem::take(&mut c.functions); // file-scope functions are shared
-    for k in &sub.keywords {
-        sh.keywords.insert(k.name.clone());
-    }
+    sh.keywords.extend(sub.keywords.iter().map(|k| k.name.clone()));
     let mut sig = format!("void {func}(ZEngineSGInputs inp");
     for p in &sub.properties {
         if prop_dims(p) == 0 {
@@ -1245,9 +1239,7 @@ fn generate_subgraph_function(c: &mut Ctx, sh: &mut Shared, asset_ref: &str, sub
         }
         sig += &format!(", {} p{}", type_name(prop_dims(p)), p.name);
     }
-    for (k, d) in out_dims.iter().enumerate() {
-        sig += &format!(", out {} o{k}", type_name(*d));
-    }
+    sig.extend(out_dims.iter().enumerate().map(|(k, d)| format!(", out {} o{k}", type_name(*d))));
     sig += ") {\n";
     let mut assigns = String::new();
     if let Some(o) = out_node {
@@ -1418,14 +1410,12 @@ pub fn generate_shader(
         s += "Blend Alpha\nZWrite Off\nQueue Transparent\n";
     }
     s += "HLSLPROGRAM\n#pragma vertex vert\n#pragma fragment frag\n";
-    for k in &sh.keywords {
+    s.extend(sh.keywords.iter().map(|k| {
         let feature = g.keywords.iter().find(|x| x.name == *k).is_some_and(|x| x.shader_feature);
-        s += &format!("#pragma {} _ {k}\n", if feature { "shader_feature" } else { "multi_compile" });
-    }
+        format!("#pragma {} _ {k}\n", if feature { "shader_feature" } else { "multi_compile" })
+    }));
     s += "#include \"ZEngine.hlsl\"\n";
-    for inc in &sh.includes {
-        s += &format!("#include \"{inc}\"\n");
-    }
+    s.extend(sh.includes.iter().map(|inc| format!("#include \"{inc}\"\n")));
     s += &format!("// Generated from {path}\n");
     s += "struct ZEngineSGInputs { float3 posOS; float3 wpos; float3 nrm; float3 nrmOS; float2 uv; float4 spos; };\n";
     s += "struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; float2 uv : TEXCOORD2; float4 spos : TEXCOORD3; \

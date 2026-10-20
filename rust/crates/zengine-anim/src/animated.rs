@@ -215,27 +215,15 @@ pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProp
     let t = scene.transform(go);
     let e = t.euler_angles();
     let (pos, scale) = (t.local_position, t.local_scale);
-    for (i, a) in ["x", "y", "z"].iter().enumerate() {
-        out.push(AnimatableProperty {
-            component: "Transform".into(),
-            property: format!("localPosition.{a}"),
-            value: pos[i],
-        });
-    }
-    for (i, a) in ["x", "y", "z"].iter().enumerate() {
-        out.push(AnimatableProperty {
-            component: "Transform".into(),
-            property: format!("localEulerAngles.{a}"),
-            value: e[i],
-        });
-    }
-    for (i, a) in ["x", "y", "z"].iter().enumerate() {
-        out.push(AnimatableProperty {
-            component: "Transform".into(),
-            property: format!("localScale.{a}"),
-            value: scale[i],
-        });
-    }
+    out.extend([("localPosition", pos), ("localEulerAngles", e), ("localScale", scale)].into_iter().flat_map(
+        |(name, v)| {
+            ["x", "y", "z"].iter().enumerate().map(move |(i, a)| AnimatableProperty {
+                component: "Transform".into(),
+                property: format!("{name}.{a}"),
+                value: v[i],
+            })
+        },
+    ));
     for cid in comps {
         let Some(entry) = scene.component_mut(cid) else { continue };
         let ty = entry.data.type_name();

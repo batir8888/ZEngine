@@ -240,10 +240,10 @@ impl EditorApp {
         f.on_sync(move |a| body.set_style("top", &format!("{}px", 24.0 - a.timeline_window.scroll_y.round())));
         f.rebuilding(
             |a| {
-                let mut k = String::new();
-                for t in a.timeline_window.doc.get("tracks").and_then(Json::as_array).into_iter().flatten() {
-                    k += &format!("{}{};", t.get("id").and_then(Json::as_i64).unwrap_or(0), js(t, "type", ""));
-                }
+                let tracks = a.timeline_window.doc.get("tracks").and_then(Json::as_array).into_iter().flatten();
+                let k: String = tracks
+                    .map(|t| format!("{}{};", t.get("id").and_then(Json::as_i64).unwrap_or(0), js(t, "type", "")))
+                    .collect();
                 k + if a.timeline_director().is_some() { "d" } else { "" }
             },
             |b, app| {
@@ -469,12 +469,12 @@ impl EditorApp {
         let types: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let t2 = types.clone();
         f.on_sync(move |a| {
-            let mut t: Vec<String> =
-                ["Animation", "Audio", "Activation", "Control", "Signal"].map(String::from).to_vec();
-            for c in a.timeline_window.custom_types.as_array().into_iter().flatten() {
-                t.push(js(c, "name", ""));
-            }
-            *t2.borrow_mut() = t;
+            let custom = a.timeline_window.custom_types.as_array().into_iter().flatten().map(|c| js(c, "name", ""));
+            *t2.borrow_mut() = ["Animation", "Audio", "Activation", "Control", "Signal"]
+                .map(String::from)
+                .into_iter()
+                .chain(custom)
+                .collect();
         });
         let q = f.queue();
         add.set_clicked(move || {

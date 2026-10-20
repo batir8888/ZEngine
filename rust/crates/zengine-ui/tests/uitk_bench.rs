@@ -40,9 +40,7 @@ fn build(panel: &Panel, sections: usize) -> (Handle<ScrollView>, Vec<Element>, V
         labels.push(f.add(Label::new(&format!("Info line {i}"))).el());
         let row = f.add(VisualElement::new());
         row.el().set_style("flex-direction", "row");
-        for b in 0..3 {
-            fields.push(row.add(Button::new(&format!("Action {b}"))).el());
-        }
+        fields.extend((0..3).map(|b| row.add(Button::new(&format!("Action {b}"))).el()));
     }
     (sv, labels, fields)
 }

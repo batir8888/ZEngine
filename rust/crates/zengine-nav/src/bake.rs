@@ -68,9 +68,7 @@ fn add_box(c: Vec3, s: Vec3, m: &Mat4, area: i32, out: &mut Vec<Tri>) {
         [1, 7, 3],
     ];
     let p: [Vec3; 8] = std::array::from_fn(|i| m.transform_point(box_corner(c, s * 0.5, i)));
-    for t in &F {
-        out.push(Tri { v: [p[t[0]], p[t[1]], p[t[2]]], area });
-    }
+    out.extend(F.iter().map(|t| Tri { v: t.map(|k| p[k]), area }));
 }
 
 /// Sphere (stretch = 0) or capsule (the halves move apart by `stretch`).

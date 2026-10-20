@@ -233,9 +233,7 @@ fn structural_edits_keep_the_draws_in_object_order() {
 
     // Spawned objects (several per frame), and destroyed ones in the middle
     for frame in 0..3 {
-        for k in 0..3 {
-            objs.push(spawn(&mut s, 10 + frame * 3 + k));
-        }
+        objs.extend((0..3).map(|k| spawn(&mut s, 10 + frame * 3 + k)));
         s.destroy(objs[1 + frame * 2]);
         s.flush_destroyed();
         check(&format!("spawn/destroy {frame}"), &mut s);

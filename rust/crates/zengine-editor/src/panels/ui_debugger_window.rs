@@ -111,9 +111,7 @@ pub fn describe(e: Element) -> String {
     if !n.is_empty() {
         s += &format!(" #{n}");
     }
-    for c in e.classes() {
-        s += &format!(" .{c}");
-    }
+    s.extend(e.classes().iter().map(|c| format!(" .{c}")));
     s
 }
 

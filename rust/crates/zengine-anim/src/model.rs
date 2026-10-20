@@ -464,9 +464,10 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
 
     // ---- textures
     let images: Vec<Option<Arc<Texture>>> = array(doc, "images").iter().map(|im| load_texture_slot(&r, im)).collect();
-    for t in array(doc, "textures") {
-        model.textures.push(index(t, "source").and_then(|s| images.get(s).cloned().flatten()));
-    }
+    model.textures = array(doc, "textures")
+        .iter()
+        .map(|t| index(t, "source").and_then(|s| images.get(s).cloned().flatten()))
+        .collect();
 
     // ---- materials
     let tex_ref = |slot: Option<&Json>| -> Option<String> {
@@ -860,14 +861,12 @@ impl ModelImportSettings {
         s.generate_colliders = get_bool(o, "generateColliders", false);
         s.rig = get_i32(o, "rig", 1).clamp(0, 1);
         s.import_animation = get_bool(o, "importAnimation", true);
-        for c in array(j, "clips").iter().filter_map(Json::as_object) {
-            s.clips.push(ModelImportClip {
-                name: get_str(c, "name", ""),
-                rename: get_str(c, "rename", ""),
-                import: get_bool(c, "import", true),
-                looping: get_bool(c, "loop", true),
-            });
-        }
+        s.clips.extend(array(j, "clips").iter().filter_map(Json::as_object).map(|c| ModelImportClip {
+            name: get_str(c, "name", ""),
+            rename: get_str(c, "rename", ""),
+            import: get_bool(c, "import", true),
+            looping: get_bool(c, "loop", true),
+        }));
         s.materials = get_i32(o, "materials", 0).clamp(0, 1);
         if let Some(remap) = o.get("remap").and_then(Json::as_object) {
             for (k, v) in remap {

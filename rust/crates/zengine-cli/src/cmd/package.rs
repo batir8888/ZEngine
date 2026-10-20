@@ -71,16 +71,18 @@ fn package_json(p: &ResolvedPackage) -> Json {
 }
 
 fn resolved_text(resolved: &[Json]) -> String {
-    let mut s = String::new();
-    for p in resolved {
-        s += &format!(
-            "{} {} ({}){}\n",
-            p["name"].as_str().unwrap_or(""),
-            p["version"].as_str().unwrap_or(""),
-            p["source"].as_str().unwrap_or(""),
-            if p["direct"] == true { "" } else { "  [dependency]" }
-        );
-    }
+    let s: String = resolved
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {} ({}){}\n",
+                p["name"].as_str().unwrap_or(""),
+                p["version"].as_str().unwrap_or(""),
+                p["source"].as_str().unwrap_or(""),
+                if p["direct"] == true { "" } else { "  [dependency]" }
+            )
+        })
+        .collect();
     if s.is_empty() { "No packages".into() } else { s }
 }
 

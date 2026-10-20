@@ -107,19 +107,19 @@ impl BuildReport {
         r.removed = int("removed");
         r.time = s("time", "");
         r.scenes = strings("scenes");
-        for st in j.get("steps").and_then(Json::as_array).into_iter().flatten() {
-            r.steps.push((
+        r.steps.extend(j.get("steps").and_then(Json::as_array).into_iter().flatten().map(|st| {
+            (
                 st.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
                 st.get("ms").and_then(Json::as_f64).unwrap_or(0.0),
-            ));
-        }
-        for f in j.get("files").and_then(Json::as_array).into_iter().flatten() {
-            r.files.push((
+            )
+        }));
+        r.files.extend(j.get("files").and_then(Json::as_array).into_iter().flatten().map(|f| {
+            (
                 f.get("path").and_then(Json::as_str).unwrap_or("").to_string(),
                 f.get("category").and_then(Json::as_str).unwrap_or("").to_string(),
                 f.get("size").and_then(Json::as_u64).unwrap_or(0),
-            ));
-        }
+            )
+        }));
         r.warnings = strings("warnings");
         r
     }
@@ -346,9 +346,13 @@ impl EditorApp {
         // ---- pre-process callbacks ([IPreprocessBuildWithReport]) ----
         let hook = e.scripts().call(&json!({"cmd": "buildCallback", "phase": "pre", "report": r.to_json()}));
         if hook.is_object() {
-            for m in hook.get("messages").and_then(Json::as_array).into_iter().flatten() {
-                r.warnings.push(m.as_str().unwrap_or("").to_string());
-            }
+            r.warnings.extend(
+                hook.get("messages")
+                    .and_then(Json::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m.as_str().unwrap_or("").to_string()),
+            );
             if !hook.get("ok").and_then(Json::as_bool).unwrap_or(true) {
                 let err = hook.get("error").and_then(Json::as_str).unwrap_or("").to_string();
                 return fail(r, format!("Build cancelled by a pre-process callback: {err}"));
@@ -614,9 +618,13 @@ impl EditorApp {
         // ---- post-process callbacks ([IPostprocessBuildWithReport]) ----
         let hook = e.scripts().call(&json!({"cmd": "buildCallback", "phase": "post", "report": r.to_json()}));
         if hook.is_object() {
-            for m in hook.get("messages").and_then(Json::as_array).into_iter().flatten() {
-                r.warnings.push(m.as_str().unwrap_or("").to_string());
-            }
+            r.warnings.extend(
+                hook.get("messages")
+                    .and_then(Json::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|m| m.as_str().unwrap_or("").to_string()),
+            );
         }
         step(&mut r, "Post-process callbacks", &mut step_start);
         r.total_ms = t0.elapsed().as_secs_f64() * 1000.0;

@@ -759,10 +759,8 @@ impl<T: ?Sized> Handle<T> {
     pub fn inline_style_text(self) -> String {
         let node = self.node();
         let d = node.d.borrow();
-        let mut out = String::new();
-        for decl in &d.inline {
-            out += &format!("{}: {}; ", decl.name, tokens_text(&decl.value));
-        }
+        let mut out: String =
+            d.inline.iter().map(|decl| format!("{}: {}; ", decl.name, tokens_text(&decl.value))).collect();
         out.pop();
         out
     }

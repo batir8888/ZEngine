@@ -594,10 +594,7 @@ impl EditorApp {
                 .copied()
                 .filter(|&g| !objs.iter().any(|&o| o != g && scene.is_descendant_of(g, o)))
                 .collect();
-            let mut center = Vec3::default();
-            for &g in &roots {
-                center += scene.position(g);
-            }
+            let mut center = roots.iter().fold(Vec3::default(), |c, &g| c + scene.position(g));
             center *= 1.0 / roots.len() as f32;
             let mut parent = scene.transform(roots[0]).parent();
             // Mixed parents: group at the root.

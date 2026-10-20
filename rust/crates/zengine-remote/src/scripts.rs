@@ -60,9 +60,7 @@ pub fn compile_report(platform: &str, ok: bool, diagnostics: Vec<Json>, strict: 
     let mut human = format!("Scripts compile ({platform})");
     if warnings > 0 {
         human += &format!(", {warnings} warning(s):");
-        for d in &diagnostics {
-            human += &format!("\n{}", text(d));
-        }
+        human.extend(diagnostics.iter().map(|d| format!("\n{}", text(d))));
     }
     Ok(Report::new(data).human(human))
 }
@@ -269,9 +267,7 @@ pub fn resolve_script_class(class: &str, known: &[String]) -> CliResult<String> 
 pub fn script_schema(class: &str, fields: &[ScriptFieldInfo]) -> CliResult<Report> {
     let props: Map<String, Json> = fields.iter().map(|f| (f.name.clone(), field_schema(f))).collect();
     let mut human = format!("{class}\n");
-    for f in fields {
-        human += &format!("  {:<24} {:<10} = {}\n", f.name, f.ty, f.value);
-    }
+    human.extend(fields.iter().map(|f| format!("  {:<24} {:<10} = {}\n", f.name, f.ty, f.value)));
     let schema = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": class,

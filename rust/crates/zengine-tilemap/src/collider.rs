@@ -49,9 +49,7 @@ pub fn build_polygons(db: &AssetDatabase, scene: &mut Scene, go: ObjectId) -> Ve
     // Rows bottom to top, cells left to right (a stable order for both paths).
     keys.sort_by_key(|&k| (tile_key_y(k), tile_key_x(k)));
     if !merge {
-        for k in keys {
-            out.push(g.cell_shape(tile_key_x(k), tile_key_y(k)));
-        }
+        out.extend(keys.into_iter().map(|k| g.cell_shape(tile_key_x(k), tile_key_y(k))));
         return out;
     }
     // Greedy rectangles: extend right, then up while the whole row is solid and unused.

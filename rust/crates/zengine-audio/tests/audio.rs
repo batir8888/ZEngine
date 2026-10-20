@@ -18,12 +18,12 @@ use zengine_scene::components::{AudioListener, AudioReverbZone, AudioSource, reg
 fn write_tone(p: &Path, hz: f32, seconds: f32, channels: u16, amp: f32) {
     const SR: u32 = 48000;
     let frames = (seconds * SR as f32) as usize;
-    let mut s: Vec<i16> = Vec::with_capacity(frames * channels as usize);
-    for i in 0..frames {
-        for _ in 0..channels {
-            s.push(((std::f32::consts::TAU * hz * i as f32 / SR as f32).sin() * amp * 32767.0) as i16);
-        }
-    }
+    let s: Vec<i16> = (0..frames)
+        .flat_map(|i| {
+            let v = ((std::f32::consts::TAU * hz * i as f32 / SR as f32).sin() * amp * 32767.0) as i16;
+            std::iter::repeat_n(v, channels as usize)
+        })
+        .collect();
     let data = (s.len() * 2) as u32;
     let mut b: Vec<u8> = Vec::new();
     b.extend(b"RIFF");

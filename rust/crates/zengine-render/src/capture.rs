@@ -153,8 +153,8 @@ impl GpuTimers {
             return t;
         }
         let bytes = QUERIES as u64 * 8;
-        for _ in 0..SLOTS {
-            t.slots.push(Slot {
+        t.slots = (0..SLOTS)
+            .map(|_| Slot {
                 queries: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("gpu timers"),
                     ty: wgpu::QueryType::Timestamp,
@@ -174,8 +174,8 @@ impl GpuTimers {
                 }),
                 spans: Vec::new(),
                 state: Arc::new(AtomicU8::new(FREE)),
-            });
-        }
+            })
+            .collect();
         t
     }
 

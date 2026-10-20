@@ -341,12 +341,15 @@ fn info(ws: &mut Workspace, input: &str) -> CliResult<Report> {
         AssetType::Model => {
             if let Some(model) = zengine_anim::load_model(&mut ws.db, &a.guid) {
                 let g = &a.guid;
-                let mut meshes = Vec::new();
-                for (i, mesh) in model.meshes.iter().enumerate() {
-                    for j in 0..mesh.primitives.len() {
-                        meshes.push(json!({"ref": format!("{g}#m{i}.{j}"), "name": mesh.name}));
-                    }
-                }
+                let meshes: Vec<Json> = model
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, mesh)| {
+                        (0..mesh.primitives.len())
+                            .map(move |j| json!({"ref": format!("{g}#m{i}.{j}"), "name": mesh.name}))
+                    })
+                    .collect();
                 let materials: Vec<Json> = model
                     .materials
                     .iter()
@@ -958,9 +961,9 @@ fn material_set(
         ws.write_text(&a.path, &dump(&doc))?;
     }
     let mut human = format!("{}{}\n", if dry_run { "(dry run) " } else { "" }, a.path);
-    for c in &changes {
-        human += &format!("  {}: {} -> {}\n", c["prop"].as_str().unwrap_or(""), c["old"], c["value"]);
-    }
+    human.extend(
+        changes.iter().map(|c| format!("  {}: {} -> {}\n", c["prop"].as_str().unwrap_or(""), c["old"], c["value"])),
+    );
     Ok(Report::new(json!({"material": a.path, "changes": changes, "dryRun": dry_run})).human(human).warnings(warnings))
 }
 

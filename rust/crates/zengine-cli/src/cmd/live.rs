@@ -186,8 +186,8 @@ fn status_text(d: &Json) -> String {
     if let Some(dl) = d["dialog"].as_str() {
         s += &format!("\n  waiting on the {dl} dialog");
     }
-    for x in d["diagnostics"].as_array().into_iter().flatten() {
-        s += &format!(
+    s.extend(d["diagnostics"].as_array().into_iter().flatten().map(|x| {
+        format!(
             "\n  {}({},{}): {} {}: {}",
             x["file"].as_str().unwrap_or(""),
             x["line"],
@@ -195,8 +195,8 @@ fn status_text(d: &Json) -> String {
             x["severity"].as_str().unwrap_or(""),
             x["id"].as_str().unwrap_or(""),
             x["message"].as_str().unwrap_or("")
-        );
-    }
+        )
+    }));
     s
 }
 

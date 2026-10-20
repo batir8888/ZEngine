@@ -397,9 +397,12 @@ pub(super) fn animation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
                     l.weight = hv[0];
                     l.additive = hv[1] as i32 != 0;
                     let masks = head.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
-                    for m in masks.split(';').filter(|m| !m.is_empty()) {
-                        l.mask.push(if m == "<root>" { String::new() } else { m.to_owned() });
-                    }
+                    l.mask.extend(
+                        masks
+                            .split(';')
+                            .filter(|m| !m.is_empty())
+                            .map(|m| if m == "<root>" { String::new() } else { m.to_owned() }),
+                    );
                     for item in list.unwrap_or("").split(',') {
                         let mut it = item.split_whitespace();
                         let (Some(rf), Some(t), Some(w)) = (it.next(), it.next(), it.next()) else { continue };
@@ -492,9 +495,7 @@ fn path_status(s: NavPathStatus) -> i32 {
 
 fn corners_str(status: i32, corners: &[Vec3]) -> String {
     let mut out = status.to_string();
-    for c in corners {
-        out += &format!(";{} {} {}", gf(c.x), gf(c.y), gf(c.z));
-    }
+    out.extend(corners.iter().map(|c| format!(";{} {} {}", gf(c.x), gf(c.y), gf(c.z))));
     out
 }
 
@@ -522,10 +523,8 @@ pub(super) fn navigation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             let corner = a.corner.max(0) as usize;
             let mut remaining = 0.0f32;
             if a.has_destination && (a.corner as i64) < a.corners.len() as i64 && a.corner >= 0 {
-                remaining = (a.corners[corner] - a.next_position).length();
-                for i in corner + 1..a.corners.len() {
-                    remaining += (a.corners[i] - a.corners[i - 1]).length();
-                }
+                let first = (a.corners[corner] - a.next_position).length();
+                remaining = a.corners[corner..].windows(2).fold(first, |r, w| r + (w[1] - w[0]).length());
             } else if !a.has_destination {
                 remaining = 1e30;
             }

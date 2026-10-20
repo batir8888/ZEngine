@@ -144,19 +144,19 @@ fn load(p: &Path) -> CliResult<BTreeMap<String, Json>> {
 
 /// One result file as (metric, value) rows, in the order compare.py prints them.
 pub fn metrics(doc: &Json) -> Vec<(String, Json)> {
-    let mut out: Vec<(String, Json)> = Vec::new();
     if doc["app"] == "micro" {
-        for (k, v) in doc["results"].as_object().into_iter().flatten() {
-            out.push((format!("{k} ({})", v["unit"].as_str().unwrap_or("")), v["value"].clone()));
-        }
-        return out;
+        return doc["results"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (format!("{k} ({})", v["unit"].as_str().unwrap_or("")), v["value"].clone()))
+            .collect();
     }
     let frame = &doc["frame"];
-    for k in ["avg", "p95", "p99", "max"] {
-        if let Some(v) = frame.get(k) {
-            out.push((format!("frame.{k} ms"), v.clone()));
-        }
-    }
+    let mut out: Vec<(String, Json)> = ["avg", "p95", "p99", "max"]
+        .into_iter()
+        .filter_map(|k| frame.get(k).map(|v| (format!("frame.{k} ms"), v.clone())))
+        .collect();
     if let Some(v) = frame.get("fps") {
         out.push(("fps".into(), v.clone()));
     }
@@ -170,20 +170,20 @@ pub fn metrics(doc: &Json) -> Vec<(String, Json)> {
     {
         out.push(("slowest frame in".into(), json!(format!("{name} {ms:.0} ms"))));
     }
-    for k in [
-        "startupMs",
-        "sceneLoadMs",
-        "firstFrameMs",
-        "projectOpenMs",
-        "memoryMB",
-        "gpuMemoryMB",
-        "cpuPercent",
-        "cpuMsPerFrame",
-    ] {
-        if let Some(v) = doc.get(k) {
-            out.push((k.into(), v.clone()));
-        }
-    }
+    out.extend(
+        [
+            "startupMs",
+            "sceneLoadMs",
+            "firstFrameMs",
+            "projectOpenMs",
+            "memoryMB",
+            "gpuMemoryMB",
+            "cpuPercent",
+            "cpuMsPerFrame",
+        ]
+        .into_iter()
+        .filter_map(|k| doc.get(k).map(|v| (k.into(), v.clone()))),
+    );
     if let Some(v) = doc.pointer("/managed/allocatedPerFrame") {
         out.push(("managed bytes/frame".into(), v.clone()));
     }
@@ -201,9 +201,9 @@ pub fn metrics(doc: &Json) -> Vec<(String, Json)> {
     }
     let mut tracks: Vec<(&String, &Json)> = doc["tracks"].as_object().into_iter().flatten().collect();
     tracks.sort_by(|a, b| a.0.cmp(b.0));
-    for (name, t) in tracks {
-        out.push((format!("  {name} ms"), t.get("avg").cloned().unwrap_or(Json::Null)));
-    }
+    out.extend(
+        tracks.into_iter().map(|(name, t)| (format!("  {name} ms"), t.get("avg").cloned().unwrap_or(Json::Null))),
+    );
     out
 }
 

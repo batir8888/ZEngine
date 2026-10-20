@@ -208,9 +208,7 @@ impl Component for Tilemap {
                     let (x, y) = (tile_key_x(k), tile_key_y(k));
                     flat.extend([Json::from(x), Json::from(y), Json::from(c.tile), Json::from(c.flags as i32)]);
                     if !is_white(&c.color) {
-                        for v in [x as f32, y as f32, c.color.r, c.color.g, c.color.b, c.color.a] {
-                            tints.push(Json::from(v));
-                        }
+                        tints.extend([x as f32, y as f32, c.color.r, c.color.g, c.color.b, c.color.a].map(Json::from));
                     }
                 }
                 let tiles = Json::Array(self.tiles.iter().map(|t| Json::from(t.as_str())).collect());

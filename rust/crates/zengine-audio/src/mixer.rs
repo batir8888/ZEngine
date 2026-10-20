@@ -194,9 +194,13 @@ impl AudioMixerAsset {
                 m.groups.push(grp);
             }
         }
-        for s in j.get("snapshots").and_then(Json::as_array).into_iter().flatten() {
-            m.snapshots.push(AudioSnapshot { name: value_str(s, "name"), values: number_map(s.get("values")) });
-        }
+        m.snapshots.extend(
+            j.get("snapshots")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .map(|s| AudioSnapshot { name: value_str(s, "name"), values: number_map(s.get("values")) }),
+        );
         if let Some(o) = j.get("exposed").and_then(Json::as_object) {
             for (k, v) in o {
                 if let Some(s) = v.as_str() {

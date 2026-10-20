@@ -1393,15 +1393,13 @@ pub fn draw_data() -> UiDrawData {
         for w in normal.chain(top) {
             let base = data.vertices.len() as u32;
             data.vertices.extend_from_slice(&w.vertices);
-            for b in &w.batches {
-                data.batches.push(UiBatch {
-                    first: b.first + base,
-                    count: b.count,
-                    texture: b.texture.clone(),
-                    view: b.view.clone(),
-                    clip: Some(b.clip),
-                });
-            }
+            data.batches.extend(w.batches.iter().map(|b| UiBatch {
+                first: b.first + base,
+                count: b.count,
+                texture: b.texture.clone(),
+                view: b.view.clone(),
+                clip: Some(b.clip),
+            }));
         }
         data
     })

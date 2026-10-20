@@ -1510,9 +1510,7 @@ impl EditorApp {
                     String::new()
                 } else {
                     let mut t = "Conflicts with:".to_string();
-                    for c in &conflicts {
-                        t += &format!("\n  {c}");
-                    }
+                    t.extend(conflicts.iter().map(|c| format!("\n  {c}")));
                     t
                 };
                 key.set_tooltip(&tip);

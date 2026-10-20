@@ -458,10 +458,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let mut pts = input.to_vec();
-        let mut area = 0.0;
-        for i in 0..n {
-            area += pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y;
-        }
+        let area: f32 = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
         if area < 0.0 {
             pts.reverse();
         }
@@ -793,10 +790,7 @@ impl<'a> Painter<'a> {
             }
             let mut idx: Vec<u32> = Vec::new();
             let mut poly: Vec<u32> = (0..n as u32).collect();
-            let mut area = 0.0;
-            for i in 0..n {
-                area += tp[i].x * tp[(i + 1) % n].y - tp[(i + 1) % n].x * tp[i].y;
-            }
+            let area: f32 = tp.iter().zip(tp.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
             let cross = |a: u32, b: u32, d: u32| {
                 let (a, b, d) = (tp[a as usize], tp[b as usize], tp[d as usize]);
                 (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)

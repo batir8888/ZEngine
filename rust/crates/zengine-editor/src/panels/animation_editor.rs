@@ -1813,9 +1813,7 @@ impl EditorApp {
                 let s = &a.animation_editor;
                 let mut k = format!("{}|", s.sel_event);
                 if let Some(c) = &s.clip {
-                    for e in &c.events {
-                        k += &format!("{:.3}{};", e.time, e.function);
-                    }
+                    k.extend(c.events.iter().map(|e| format!("{:.3}{};", e.time, e.function)));
                 }
                 k
             },
@@ -2056,9 +2054,7 @@ impl EditorApp {
                 let s = &a.animation_editor;
                 let Some(c) = &s.ctl else { return String::new() };
                 let mut k = format!("{}|{}", s.layer, c.base_layer_name);
-                for l in &c.layers {
-                    k += &format!("|{}#{}", l.name, l.mask.len());
-                }
+                k.extend(c.layers.iter().map(|l| format!("|{}#{}", l.name, l.mask.len())));
                 k
             },
             |b, app| app.build_animator_layers_block(b),
@@ -2269,17 +2265,13 @@ impl EditorApp {
                     && let Some(t) = c.transitions.get(s.sel_transition as usize)
                 {
                     k += &format!("{}>{}#{}", t.from, t.to, t.conditions.len());
-                    for cnd in &t.conditions {
-                        k += &((cnd.mode >= 2) as i32).to_string();
-                    }
+                    k.extend(t.conditions.iter().map(|cnd| if cnd.mode >= 2 { '1' } else { '0' }));
                 } else if s.sel_state >= 0
                     && let Some(st) = c.states.get(s.sel_state as usize)
                 {
                     k += &format!("{}|{}|{}|{}", st.motion, st.tree.ty, st.tree.children.len(), st.clip);
                 }
-                for p in &c.params {
-                    k += &format!("|{}{}", p.name, p.ty);
-                }
+                k.extend(c.params.iter().map(|p| format!("|{}{}", p.name, p.ty)));
                 k
             },
             |b, app| app.build_animator_details_block(b),
@@ -2572,9 +2564,7 @@ impl EditorApp {
                         let value = |n: &str| c.find_param(n).map_or(0.0, |i| c.params[i].default_value);
                         let w = blend_weights(&s.tree, value(&s.tree.param_x), value(&s.tree.param_y));
                         let mut txt = "Weights at defaults:".to_string();
-                        for x in w {
-                            txt += &format!(" {x:.2}");
-                        }
+                        txt.extend(w.iter().map(|x| format!(" {x:.2}")));
                         txt
                     },
                     "ed-note",

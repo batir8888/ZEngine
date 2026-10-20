@@ -1033,13 +1033,11 @@ mod tests {
         let mut mixer = AudioMixerAsset::default();
         mixer.groups.push(AudioMixerGroup::new("Master", ""));
         let mut sfx = AudioMixerGroup::new("SFX", "Master");
-        for t in AudioMixerAsset::EFFECT_TYPES {
-            sfx.effects.push(AudioEffect {
-                effect_type: (*t).into(),
-                params: AudioMixerAsset::default_params(t),
-                bypass: false,
-            });
-        }
+        sfx.effects.extend(AudioMixerAsset::EFFECT_TYPES.iter().map(|t| AudioEffect {
+            effect_type: (*t).into(),
+            params: AudioMixerAsset::default_params(t),
+            bypass: false,
+        }));
         mixer.groups.push(sfx);
         mixer.snapshots.push(AudioSnapshot { name: "Quiet".into(), values: [("SFX.volume".into(), -20.0)].into() });
 
