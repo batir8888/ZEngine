@@ -22,9 +22,18 @@ impl Aabb {
     pub fn is_valid(&self) -> bool {
         self.min.x <= self.max.x
     }
+    /// The smallest box holding `points` (the empty box when there are none).
+    pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Aabb {
+        let mut b = Aabb::default();
+        b.encapsulate_points(points);
+        b
+    }
     pub fn encapsulate_point(&mut self, p: Vec3) {
         self.min = self.min.min(p);
         self.max = self.max.max(p);
+    }
+    pub fn encapsulate_points(&mut self, points: impl IntoIterator<Item = Vec3>) {
+        (self.min, self.max) = points.into_iter().fold((self.min, self.max), |(lo, hi), p| (lo.min(p), hi.max(p)));
     }
     pub fn encapsulate(&mut self, b: &Aabb) {
         if b.is_valid() {
@@ -168,8 +177,7 @@ impl Frustum {
                 F4::load(&std::array::from_fn(|k| v.get(i + k).copied().unwrap_or(0.0)))
             }
         };
-        let mut i = 0;
-        while i < n {
+        for i in (0..n).step_by(4) {
             let (lx, ly, lz) = (lane4(&boxes.min_x, i), lane4(&boxes.min_y, i), lane4(&boxes.min_z, i));
             let (hx, hy, hz) = (lane4(&boxes.max_x, i), lane4(&boxes.max_y, i), lane4(&boxes.max_z, i));
             let mut mask = 0xF;
@@ -185,10 +193,7 @@ impl Frustum {
                     break;
                 }
             }
-            for k in 0..(n - i).min(4) {
-                visible.push(mask & (1 << k) != 0);
-            }
-            i += 4;
+            visible.extend((0..(n - i).min(4)).map(|k| mask & (1 << k) != 0));
         }
     }
 }

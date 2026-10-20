@@ -2014,11 +2014,7 @@ impl Renderer {
                     world.transform_point(Vec3::new(w * 0.5, -h * 0.5, 0.0)),
                     world.transform_point(Vec3::new(-w * 0.5, -h * 0.5, 0.0)),
                 ];
-                let mut bounds = Aabb::default();
-                for p in q {
-                    bounds.encapsulate_point(p);
-                }
-                if !frustum.intersects_aabb(&bounds) {
+                if !frustum.intersects_aabb(&Aabb::from_points(q)) {
                     continue; // off screen
                 }
                 let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];

@@ -154,9 +154,7 @@ fn emit_cell(
         m.world.transform_point(Vec3::new(x - w * 0.5, y - h * 0.5, c.z)),
     ];
     if let Some(b) = bounds {
-        for p in q {
-            b.encapsulate_point(p);
-        }
+        b.encapsulate_points(q);
     }
     let col = Color::rgba(
         ta.color.r * m.color.r * tint.r,
