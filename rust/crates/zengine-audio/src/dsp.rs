@@ -123,10 +123,7 @@ impl PassFilter {
                 if let Some(one) = &mut self.one {
                     x = one.process(self.high, ch, x);
                 }
-                for b in &mut self.sections[..self.count] {
-                    x = b.process(ch, x);
-                }
-                *s = x;
+                *s = self.sections[..self.count].iter_mut().fold(x, |x, b| b.process(ch, x));
             }
         }
     }
@@ -198,13 +195,52 @@ impl Delay {
 const COMB_LEN: [usize; 4] = [1116, 1188, 1277, 1356];
 const ALLPASS_LEN: [usize; 2] = [556, 441];
 
+/// Damped feedback comb filter (a delay line with a one-pole low pass in the loop).
+#[derive(Default)]
+struct Comb {
+    buf: Vec<f32>,
+    pos: usize,
+    store: f32,
+}
+
+impl Comb {
+    /// The delayed sample; `input` goes into the line.
+    #[inline]
+    fn process(&mut self, input: f32, damp: f32, feedback: f32) -> f32 {
+        let y = self.buf[self.pos];
+        self.store = y * (1.0 - damp) + self.store * damp;
+        self.buf[self.pos] = input * 0.015 + self.store * feedback;
+        self.pos += 1;
+        if self.pos >= self.buf.len() {
+            self.pos = 0;
+        }
+        y
+    }
+}
+
+#[derive(Default)]
+struct Allpass {
+    buf: Vec<f32>,
+    pos: usize,
+}
+
+impl Allpass {
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let b = self.buf[self.pos];
+        self.buf[self.pos] = x + b * 0.5;
+        self.pos += 1;
+        if self.pos >= self.buf.len() {
+            self.pos = 0;
+        }
+        -x + b
+    }
+}
+
 #[derive(Default)]
 struct ReverbChannel {
-    comb: [Vec<f32>; 4],
-    comb_pos: [usize; 4],
-    comb_store: [f32; 4],
-    allpass: [Vec<f32>; 2],
-    ap_pos: [usize; 2],
+    comb: [Comb; 4],
+    allpass: [Allpass; 2],
 }
 
 /// Freeverb-style reverb: 4 damped comb filters + 2 all-pass filters per channel.
@@ -222,12 +258,9 @@ impl Reverb {
         let mut r = Self { room_size: 0.6, damping: 0.5, wet: 0.35, dry: 1.0, ch: Default::default() };
         for (c, ch) in r.ch.iter_mut().enumerate() {
             let spread = if c == 0 { 0 } else { 23 };
-            for (buf, len) in ch.comb.iter_mut().zip(COMB_LEN) {
-                *buf = vec![0.0; ((len + spread) as f32 * scale) as usize + 1];
-            }
-            for (buf, len) in ch.allpass.iter_mut().zip(ALLPASS_LEN) {
-                *buf = vec![0.0; ((len + spread) as f32 * scale) as usize + 1];
-            }
+            let line = |len: usize| vec![0.0; ((len + spread) as f32 * scale) as usize + 1];
+            ch.comb = COMB_LEN.map(|len| Comb { buf: line(len), ..Default::default() });
+            ch.allpass = ALLPASS_LEN.map(|len| Allpass { buf: line(len), pos: 0 });
         }
         r
     }
@@ -236,30 +269,10 @@ impl Reverb {
         let feedback = 0.7 + self.room_size.clamp(0.0, 1.0) * 0.28;
         let damp = self.damping.clamp(0.0, 1.0) * 0.4;
         for frame in buf.as_chunks_mut::<CHANNELS>().0 {
-            for (c, sample) in frame.iter_mut().enumerate() {
-                let s = &mut self.ch[c];
+            for (sample, s) in frame.iter_mut().zip(&mut self.ch) {
                 let input = *sample;
-                let mut out = 0.0;
-                for i in 0..4 {
-                    let y = s.comb[i][s.comb_pos[i]];
-                    s.comb_store[i] = y * (1.0 - damp) + s.comb_store[i] * damp;
-                    s.comb[i][s.comb_pos[i]] = input * 0.015 + s.comb_store[i] * feedback;
-                    s.comb_pos[i] += 1;
-                    if s.comb_pos[i] >= s.comb[i].len() {
-                        s.comb_pos[i] = 0;
-                    }
-                    out += y;
-                }
-                for i in 0..2 {
-                    let b = s.allpass[i][s.ap_pos[i]];
-                    let y = -out + b;
-                    s.allpass[i][s.ap_pos[i]] = out + b * 0.5;
-                    s.ap_pos[i] += 1;
-                    if s.ap_pos[i] >= s.allpass[i].len() {
-                        s.ap_pos[i] = 0;
-                    }
-                    out = y;
-                }
+                let out = s.comb.iter_mut().fold(0.0, |out, c| out + c.process(input, damp, feedback));
+                let out = s.allpass.iter_mut().fold(out, |x, a| a.process(x));
                 *sample = input * self.dry + out * self.wet * 3.0;
             }
         }
