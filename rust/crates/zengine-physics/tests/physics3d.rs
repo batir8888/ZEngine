@@ -488,3 +488,95 @@ fn debug_state_lists_bodies_and_contacts() {
     assert!(!contacts.is_empty());
     assert!(contacts.iter().all(|c| c.normal.y.abs() > 0.9));
 }
+
+fn hero(s: &mut Scene, name: &str, p: Vec3) -> ObjectId {
+    let g = s.create(name, None);
+    s.transform_mut(g).local_position = p;
+    s.add_component(g, "CharacterController");
+    g
+}
+
+/// One frame at 60 fps: each character moves once, then one physics step.
+fn frame(w: &mut PhysicsWorld, db: &mut AssetDatabase, s: &mut Scene, moves: &[(ObjectId, Vec3)]) {
+    for &(go, m) in moves {
+        w.move_character(s, go, m);
+    }
+    run(w, db, s, 1);
+}
+
+#[test]
+fn characters_are_not_moving_platforms() {
+    // Characters block each other, but one is no moving platform for another: Rapier's controller takes over the
+    // velocity of a kinematic body it touches, and two capsules in contact would feed each other's speed.
+    let (mut s, mut db) = setup();
+    ground(&mut s, 0.0);
+    let a = hero(&mut s, "A", Vec3::new(0.0, 1.05, 0.0)); // capsule 2 high: just above the ground
+    let b = hero(&mut s, "B", Vec3::new(1.02, 1.05, 0.0)); // radius 0.5: touching side by side
+    let mut w = PhysicsWorld::new();
+    w.initialize(&mut db, &mut s);
+    let down = Vec3::new(0.0, -0.05, 0.0);
+    for _ in 0..30 {
+        frame(&mut w, &mut db, &mut s, &[(a, down), (b, down)]);
+    }
+
+    // A walks past B, B stands: B stays where it is.
+    let b0 = s.position(b);
+    for _ in 0..60 {
+        frame(&mut w, &mut db, &mut s, &[(a, Vec3::new(0.0, -0.01, 0.05)), (b, Vec3::new(0.0, -0.01, 0.0))]);
+    }
+    assert!(s.position(a).z > 2.8, "A walked: {:?}", s.position(a));
+    assert!((s.position(b) - b0).length() < 0.02, "B was carried: {:?}", s.position(b) - b0);
+
+    // Side by side at the same speed: neither gets faster than it walks.
+    s.transform_mut(b).local_position = Vec3::new(1.02, 1.05, s.position(a).z);
+    let (a0, b0) = (s.position(a), s.position(b));
+    for _ in 0..40 {
+        let m = Vec3::new(0.0, -0.01, -0.05);
+        frame(&mut w, &mut db, &mut s, &[(a, m), (b, m)]);
+    }
+    for (go, p0) in [(a, a0), (b, b0)] {
+        let d = s.position(go) - p0;
+        assert!(Vec3::new(d.x, 0.0, d.z).length() < 40.0 * 0.05 * 1.02, "sped up: {d:?}");
+    }
+
+    // A walks into B: it stops at B's capsule, B is not pushed.
+    s.transform_mut(a).local_position = Vec3::new(-2.0, 1.05, 0.0);
+    s.transform_mut(b).local_position = Vec3::new(0.0, 1.05, 0.0);
+    for _ in 0..3 {
+        frame(&mut w, &mut db, &mut s, &[(a, down), (b, down)]);
+    }
+    for _ in 0..60 {
+        frame(&mut w, &mut db, &mut s, &[(a, Vec3::new(0.05, -0.01, 0.0)), (b, Vec3::new(0.0, -0.01, 0.0))]);
+    }
+    assert!(near(s.position(a).x, -1.0, 0.05), "A against B: {:?}", s.position(a));
+    assert!(near(s.position(b).x, 0.0, 0.02), "B pushed: {:?}", s.position(b));
+    assert!(near(s.position(b).y, 1.0, 0.05), "B lifted: {:?}", s.position(b));
+
+    // B walks straight away from A, which it touches.
+    for _ in 0..20 {
+        frame(&mut w, &mut db, &mut s, &[(a, Vec3::new(0.0, -0.01, 0.0)), (b, Vec3::new(0.05, -0.01, 0.0))]);
+    }
+    assert!(s.position(b).x > 0.9, "B stuck to A: {:?}", s.position(b));
+}
+
+#[test]
+fn character_rides_kinematic_platform() {
+    // A kinematic Rigidbody still carries a character standing on it.
+    let (mut s, mut db) = setup();
+    ground(&mut s, -5.0);
+    let deck = boxed(&mut s, "Deck", Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.2, 4.0), false);
+    let rb = s.add_component(deck, "Rigidbody").unwrap();
+    s.get_as_mut::<Rigidbody>(rb).unwrap().is_kinematic = true;
+    let h = hero(&mut s, "Hero", Vec3::new(0.0, 1.15, 0.0));
+    let mut w = PhysicsWorld::new();
+    w.initialize(&mut db, &mut s);
+    for _ in 0..20 {
+        frame(&mut w, &mut db, &mut s, &[(h, Vec3::new(0.0, -0.05, 0.0))]);
+    }
+    let x0 = s.position(h).x;
+    for i in 1..=60 {
+        s.transform_mut(deck).local_position = Vec3::new(0.02 * i as f32, 0.0, 0.0);
+        frame(&mut w, &mut db, &mut s, &[(h, Vec3::new(0.0, -0.01, 0.0))]);
+    }
+    assert!(s.position(h).x - x0 > 0.8, "not carried: {:?}", s.position(h));
+}
