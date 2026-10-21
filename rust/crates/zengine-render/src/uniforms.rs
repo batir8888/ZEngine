@@ -59,10 +59,23 @@ impl Arena {
     /// Appends one block; `reserve` is the size the shader declares (the data is zero-padded to it).
     pub fn push(&mut self, device: &wgpu::Device, data: &[u8], reserve: usize) -> UniformRef {
         let size = data.len().max(reserve).max(4);
+        self.place(device, data, size, size)
+    }
+
+    /// Appends one block bound with a `range`-byte binding (the size the shader declares) without padding it to
+    /// that size: the binding fits in the chunk, but past the data it sees whatever the chunk holds there. For
+    /// arrays the shader indexes only as far as the data goes (bone palettes: 256 declared, a few dozen used).
+    pub fn push_bound(&mut self, device: &wgpu::Device, data: &[u8], range: usize) -> UniformRef {
+        let size = data.len().max(4);
+        self.place(device, data, size, range.max(size))
+    }
+
+    /// `data` zero-padded to `size` bytes at the next aligned offset that has `range` bytes left in its chunk.
+    fn place(&mut self, device: &wgpu::Device, data: &[u8], size: usize, range: usize) -> UniformRef {
         loop {
             let c = &mut self.chunks[self.current];
             let start = c.cpu.len().next_multiple_of(self.align);
-            if start + size <= c.size {
+            if start + range <= c.size {
                 c.cpu.resize(start, 0);
                 c.cpu.extend_from_slice(data);
                 c.cpu.resize(start + size, 0);
@@ -70,7 +83,7 @@ impl Arena {
             }
             self.current += 1;
             if self.current == self.chunks.len() {
-                self.add_chunk(device, CHUNK.max(size.next_multiple_of(self.align)));
+                self.add_chunk(device, CHUNK.max(range.next_multiple_of(self.align)));
             }
         }
     }

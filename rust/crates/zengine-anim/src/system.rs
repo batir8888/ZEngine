@@ -1,7 +1,7 @@
 //! The animation runtime (port of AnimationSystem): animator state machines with cross-fades, blend trees, layers
 //! (override / additive, masks), animation events, and pose evaluation shared with playables and the editor.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastMap, FastSet, ObjectId};
@@ -73,12 +73,13 @@ struct Sample {
     weight: f32,
 }
 
-#[derive(Clone)]
+/// One animated property of one object: the weighted sum of the samples that animate it.
+#[derive(Clone, Copy)]
 struct Value {
     go: ObjectId,
-    clip: Arc<AnimationClip>,
-    binding: usize,
     channel: usize,
+    /// The binding path (layer masks match it), interned in the [`Evaluator`].
+    path: u32,
     sum: f32,
     weight: f32,
 }
@@ -86,9 +87,6 @@ struct Value {
 impl Value {
     fn get(&self) -> f32 {
         if self.weight > 0.0 { self.sum / self.weight } else { 0.0 }
-    }
-    fn path(&self) -> &str {
-        &self.clip.bindings[self.binding].path
     }
 }
 
@@ -100,6 +98,10 @@ struct ValueMap {
 }
 
 impl ValueMap {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+    }
     fn get(&self, key: u64) -> Option<&Value> {
         self.index.get(&key).map(|&i| &self.entries[i].1)
     }
@@ -116,24 +118,59 @@ fn value_key(go: ObjectId, channel: usize) -> u64 {
     ((go as u64) << 24) ^ channel as u64
 }
 
-/// The objects and channels of a clip's bindings below a root, resolved once per structure version.
-struct ClipBinds {
-    version: u64,
-    paths: Vec<String>,
-    objects: Vec<Option<ObjectId>>,
-    channels: Vec<Option<usize>>,
+/// A distinct binding path of a clip and the object it resolves to below the root.
+struct PathBind {
+    /// Interned path.
+    path: u32,
+    /// Where its last segment (the object's name) starts.
+    name_at: usize,
+    go: Option<ObjectId>,
 }
 
-/// Interned channels and resolved bindings, kept between frames.
+/// The objects and channels of a clip's bindings below a root, resolved once per structure version.
+struct ClipBinds {
+    /// Keeps the clip's allocation, so no other clip takes its address (the key) while this entry lives; a clip
+    /// behind an `Arc` does not change (`Arc::make_mut` copies it when weak references exist).
+    _clip: Weak<AnimationClip>,
+    version: u64,
+    paths: Vec<PathBind>,
+    /// Per binding: its path (index into `paths`) and channel; `None` for empty curves.
+    targets: Vec<Option<(u32, u32)>>,
+}
+
+/// Interned channels and paths and resolved bindings, kept between frames.
 #[derive(Default)]
 struct Evaluator {
     channels: Vec<Channel>,
     channel_ids: FastMap<(String, String), usize>,
+    paths: Vec<String>,
+    path_ids: FastMap<String, u32>,
     binds: FastMap<(ObjectId, usize), ClipBinds>,
 }
 
-fn last_segment(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+/// The animated parts of one object's Transform, written as one change (unmasked components keep their values).
+struct TransformWrite {
+    go: ObjectId,
+    position: Vec3,
+    scale: Vec3,
+    euler: Vec3,
+    rotation: Quat,
+    /// Bits 0-2 position, 4-6 scale, 8-10 Euler angles, 12-15 quaternion components.
+    mask: u32,
+}
+
+/// Buffers of one pose, reused between frames.
+#[derive(Default)]
+struct PoseScratch {
+    result: ValueMap,
+    layer: ValueMap,
+    reference: ValueMap,
+    samples: Vec<Sample>,
+    writes: Vec<TransformWrite>,
+}
+
+fn last_segment_at(path: &str) -> usize {
+    path.rfind('/').map_or(0, |i| i + 1)
 }
 
 impl Evaluator {
@@ -165,10 +202,53 @@ impl Evaluator {
         id
     }
 
-    fn evaluate(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
+    fn path_id(&mut self, path: &str) -> u32 {
+        if let Some(&id) = self.path_ids.get(path) {
+            return id;
+        }
+        let id = self.paths.len() as u32;
+        self.paths.push(path.to_owned());
+        self.path_ids.insert(path.to_owned(), id);
+        id
+    }
+
+    fn path(&self, v: &Value) -> &str {
+        &self.paths[v.path as usize]
+    }
+
+    /// Bounds the caches (bindings of roots and clips that are gone); call between poses.
+    fn trim(&mut self) {
         if self.binds.len() > 16384 {
             self.binds.clear();
+            self.paths.clear();
+            self.path_ids.clear();
         }
+    }
+
+    fn resolve(&mut self, scene: &Scene, root: ObjectId, clip: &Arc<AnimationClip>, version: u64) -> ClipBinds {
+        let mut paths: Vec<PathBind> = Vec::new();
+        let mut slot_of: FastMap<u32, u32> = FastMap::default();
+        let mut targets = Vec::with_capacity(clip.bindings.len());
+        for b in &clip.bindings {
+            if b.curve.is_empty() {
+                targets.push(None);
+                continue;
+            }
+            let path = self.path_id(&b.path);
+            let slot = *slot_of.entry(path).or_insert_with(|| {
+                paths.push(PathBind {
+                    path,
+                    name_at: last_segment_at(&b.path),
+                    go: resolve_animation_path(scene, root, &b.path),
+                });
+                paths.len() as u32 - 1
+            });
+            targets.push(Some((slot, self.channel_of(&b.component, &b.property) as u32)));
+        }
+        ClipBinds { _clip: Arc::downgrade(clip), version, paths, targets }
+    }
+
+    fn evaluate(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
         let version = scene.structure_version();
         for s in samples {
             if s.weight <= 0.0 {
@@ -177,129 +257,126 @@ impl Evaluator {
             let clip = &s.clip;
             let time = if clip.looping && clip.length > 1e-6 { s.time % clip.length } else { s.time.min(clip.length) };
             let key = (root, Arc::as_ptr(clip) as usize);
-            let cb = self.binds.entry(key).or_insert_with(|| ClipBinds {
-                version: u64::MAX,
-                paths: Vec::new(),
-                objects: Vec::new(),
-                channels: Vec::new(),
-            });
-            let valid = cb.version == version
-                && cb.paths.len() == clip.bindings.len()
-                && cb.paths.iter().zip(&clip.bindings).all(|(p, b)| *p == b.path);
-            if !valid {
-                cb.version = version;
-                cb.paths = clip.bindings.iter().map(|b| b.path.clone()).collect();
-                cb.objects = clip.bindings.iter().map(|b| resolve_animation_path(scene, root, &b.path)).collect();
-                cb.channels = vec![None; clip.bindings.len()];
+            if self.binds.get(&key).is_none_or(|cb| cb.version != version) {
+                let cb = self.resolve(scene, root, clip, version);
+                self.binds.insert(key, cb);
             }
-            let mut work = Vec::with_capacity(clip.bindings.len());
-            for (bi, b) in clip.bindings.iter().enumerate() {
-                if b.curve.is_empty() {
-                    continue;
+            let cb = self.binds.get_mut(&key).expect("resolved");
+            // Renamed since the paths were resolved (renames do not change the structure version).
+            for p in &mut cb.paths {
+                let path = self.paths[p.path as usize].as_str();
+                let name = &path[p.name_at..];
+                if !path.is_empty()
+                    && !name.is_empty()
+                    && let Some(go) = p.go
+                    && scene.get(go).is_none_or(|g| g.name != name)
+                {
+                    p.go = resolve_animation_path(scene, root, path);
                 }
-                let Some(mut go) = cb.objects[bi] else { continue };
-                // Renamed since the binding was resolved (renames do not change the structure version).
-                let last = last_segment(&b.path);
-                if !b.path.is_empty() && !last.is_empty() && scene.get(go).is_none_or(|g| g.name != last) {
-                    cb.objects[bi] = resolve_animation_path(scene, root, &b.path);
-                    let Some(g) = cb.objects[bi] else { continue };
-                    go = g;
-                }
-                work.push((bi, go, cb.channels[bi]));
             }
-            for (bi, go, cached) in work {
-                let b = &clip.bindings[bi];
-                let channel = match cached {
-                    Some(c) if self.channels[c].component == b.component && self.channels[c].property == b.property => {
-                        c
-                    }
-                    _ => {
-                        let c = self.channel_of(&b.component, &b.property);
-                        if let Some(cb) = self.binds.get_mut(&key) {
-                            cb.channels[bi] = Some(c);
-                        }
-                        c
-                    }
-                };
-                let v = out.entry(value_key(go, channel), || Value {
-                    go,
-                    clip: clip.clone(),
-                    binding: bi,
-                    channel,
-                    sum: 0.0,
-                    weight: 0.0,
-                });
+            for (b, target) in clip.bindings.iter().zip(&cb.targets) {
+                let Some((slot, channel)) = *target else { continue };
+                let p = &cb.paths[slot as usize];
+                let Some(go) = p.go else { continue };
+                let channel = channel as usize;
+                let v =
+                    out.entry(value_key(go, channel), || Value { go, channel, path: p.path, sum: 0.0, weight: 0.0 });
                 v.sum += b.curve.evaluate(time) * s.weight;
                 v.weight += s.weight;
             }
         }
     }
 
-    /// Writes the final values; rotation channels are applied together so Euler/quaternion components stay
-    /// consistent.
-    fn write(&self, scene: &mut Scene, values: &ValueMap) {
-        struct RotWrite {
-            euler: Vec3,
-            has_euler: bool,
-            euler_mask: u32,
-            q: Quat,
-            q_mask: u32,
-        }
-        let mut rot: Vec<(ObjectId, RotWrite)> = Vec::new();
+    /// Writes the final values; the Transform parts of an object are applied together so Euler/quaternion
+    /// components stay consistent.
+    fn write(&self, scene: &mut Scene, values: &ValueMap, writes: &mut Vec<TransformWrite>) {
+        writes.clear();
         for (_, a) in &values.entries {
             if a.weight <= 0.0 || scene.get(a.go).is_none() {
                 continue;
             }
             let v = a.get();
             let ch = &self.channels[a.channel];
-            let rw = |rot: &mut Vec<(ObjectId, RotWrite)>, scene: &Scene| -> usize {
-                if let Some(i) = rot.iter().position(|(g, _)| *g == a.go) {
-                    return i;
+            if ch.kind == ChannelKind::Other {
+                write_animated(scene, a.go, &ch.component, &ch.property, v);
+                continue;
+            }
+            // An object's bindings are usually consecutive.
+            let i = match writes.iter().rposition(|w| w.go == a.go) {
+                Some(i) => i,
+                None => {
+                    writes.push(TransformWrite {
+                        go: a.go,
+                        position: Vec3::ZERO,
+                        scale: Vec3::ZERO,
+                        euler: Vec3::ZERO,
+                        rotation: Quat::IDENTITY,
+                        mask: 0,
+                    });
+                    writes.len() - 1
                 }
-                let t = scene.transform(a.go);
-                let w = RotWrite {
-                    euler: t.euler_angles(),
-                    has_euler: false,
-                    euler_mask: 0,
-                    q: t.local_rotation,
-                    q_mask: 0,
-                };
-                rot.push((a.go, w));
-                rot.len() - 1
             };
+            let w = &mut writes[i];
+            let sub = ch.sub;
             match ch.kind {
-                ChannelKind::Position => scene.transform_mut(a.go).local_position[ch.sub] = v,
-                ChannelKind::Scale => scene.transform_mut(a.go).local_scale[ch.sub] = v,
+                ChannelKind::Position => {
+                    w.position[sub] = v;
+                    w.mask |= 1 << sub;
+                }
+                ChannelKind::Scale => {
+                    w.scale[sub] = v;
+                    w.mask |= 1 << (4 + sub);
+                }
                 ChannelKind::Euler => {
-                    let i = rw(&mut rot, scene);
-                    let r = &mut rot[i].1;
-                    if !r.has_euler {
-                        r.has_euler = true;
-                    }
-                    r.euler[ch.sub] = v;
-                    r.euler_mask |= 1 << ch.sub;
+                    w.euler[sub] = v;
+                    w.mask |= 1 << (8 + sub);
                 }
                 ChannelKind::Rotation => {
-                    let i = rw(&mut rot, scene);
-                    let r = &mut rot[i].1;
-                    match ch.sub {
-                        0 => r.q.x = v,
-                        1 => r.q.y = v,
-                        2 => r.q.z = v,
-                        _ => r.q.w = v,
+                    match sub {
+                        0 => w.rotation.x = v,
+                        1 => w.rotation.y = v,
+                        2 => w.rotation.z = v,
+                        _ => w.rotation.w = v,
                     }
-                    r.q_mask |= 1 << ch.sub;
+                    w.mask |= 1 << (12 + sub.min(3));
                 }
-                ChannelKind::Other => {
-                    write_animated(scene, a.go, &ch.component, &ch.property, v);
-                }
+                ChannelKind::Other => unreachable!(),
             }
         }
-        for (go, r) in rot {
-            if r.euler_mask != 0 {
-                scene.set_euler_angles(go, r.euler);
-            } else if r.q_mask != 0 {
-                scene.transform_mut(go).local_rotation = r.q.normalized();
+        for w in writes.iter() {
+            let mut t = scene.transform_mut(w.go);
+            for i in 0..3 {
+                if w.mask & (1 << i) != 0 {
+                    t.local_position[i] = w.position[i];
+                }
+                if w.mask & (1 << (4 + i)) != 0 {
+                    t.local_scale[i] = w.scale[i];
+                }
+            }
+            let (euler, quat) = ((w.mask >> 8) & 7, (w.mask >> 12) & 15);
+            if euler != 0 {
+                let mut e = if euler == 7 { Vec3::ZERO } else { t.euler_angles() };
+                for i in 0..3 {
+                    if euler & (1 << i) != 0 {
+                        e[i] = w.euler[i];
+                    }
+                }
+                t.local_rotation = Quat::euler(e);
+            } else if quat != 0 {
+                let mut q = t.local_rotation;
+                if quat & 1 != 0 {
+                    q.x = w.rotation.x;
+                }
+                if quat & 2 != 0 {
+                    q.y = w.rotation.y;
+                }
+                if quat & 4 != 0 {
+                    q.z = w.rotation.z;
+                }
+                if quat & 8 != 0 {
+                    q.w = w.rotation.w;
+                }
+                t.local_rotation = q.normalized();
             }
         }
     }
@@ -325,7 +402,7 @@ pub fn sample(scene: &mut Scene, root: ObjectId, clip: &Arc<AnimationClip>, time
     let mut ev = Evaluator::default();
     let mut values = ValueMap::default();
     ev.evaluate(scene, root, &[Sample { clip: clip.clone(), time, weight: 1.0 }], &mut values);
-    ev.write(scene, &values);
+    ev.write(scene, &values, &mut Vec::new());
 }
 
 /// Playables: weighted clip samples per layer, blended like Animator layers and written to the hierarchy under
@@ -350,7 +427,7 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
             ev.evaluate(scene, root, &reference, &mut refs);
         }
         for (key, v) in &layer.entries {
-            if v.weight <= 0.0 || !mask_allows(&l.mask, v.path()) {
+            if v.weight <= 0.0 || !mask_allows(&l.mask, ev.path(v)) {
                 continue;
             }
             let base = match result.get(*key).filter(|r| r.weight > 0.0) {
@@ -367,7 +444,7 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
             } else {
                 base + (v.get() - base) * l.weight.min(1.0)
             };
-            let r = result.entry(*key, || v.clone());
+            let r = result.entry(*key, || *v);
             r.sum = out;
             r.weight = 1.0;
         }
@@ -375,13 +452,13 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
     if output_weight < 1.0 {
         let keys: Vec<u64> = result.entries.iter().map(|(k, _)| *k).collect();
         for k in keys {
-            let r = result.get(k).expect("key").clone();
+            let r = *result.get(k).expect("key");
             let cur = ev.read(scene, &r).unwrap_or(r.get());
-            let e = result.entry(k, || r.clone());
+            let e = result.entry(k, || r);
             e.sum = cur + (r.get() - cur) * output_weight.max(0.0);
         }
     }
-    ev.write(scene, &result);
+    ev.write(scene, &result, &mut Vec::new());
 }
 
 // ---- state machines ---------------------------------------------------------------------------------------
@@ -512,6 +589,9 @@ pub struct AnimationSystem {
     suspended: FastSet<ObjectId>,
     fired: Vec<FiredEvent>,
     eval: Evaluator,
+    scratch: PoseScratch,
+    ids: Vec<ObjectId>,
+    seen: FastSet<ObjectId>,
 }
 
 impl AnimationSystem {
@@ -594,8 +674,13 @@ impl AnimationSystem {
         if n1 <= n0 {
             return;
         }
-        let w = rt.motion_weights(&rt.states(l)[s]);
-        let best = (0..w.len()).fold(0, |b, i| if w[i] > w[b] { i } else { b });
+        let st = &rt.states(l)[s];
+        let best = if st.motion != MotionType::BlendTree as i32 {
+            0
+        } else {
+            let w = rt.motion_weights(st);
+            (0..w.len()).fold(0, |b, i| if w[i] > w[b] { i } else { b })
+        };
         let Some(Some(clip)) = l.clips[s].get(best) else { return };
         if clip.events.is_empty() {
             return;
@@ -692,6 +777,13 @@ impl AnimationSystem {
             if state_weight <= 0.0 {
                 return;
             }
+            if states[s].motion != MotionType::BlendTree as i32 {
+                if let Some(Some(c)) = l.clips[s].first() {
+                    let time = if reference_pose { 0.0 } else { n * clip_length(Some(c)) };
+                    out.push(Sample { clip: c.clone(), time, weight: state_weight });
+                }
+                return;
+            }
             let cw = rt.motion_weights(&states[s]);
             for (i, c) in l.clips[s].iter().enumerate().take(cw.len()) {
                 if let Some(c) = c {
@@ -706,14 +798,15 @@ impl AnimationSystem {
         }
     }
 
-    fn pose(eval: &mut Evaluator, scene: &mut Scene, root: ObjectId, rt: &mut Runtime) {
+    fn pose(eval: &mut Evaluator, scratch: &mut PoseScratch, scene: &mut Scene, root: ObjectId, rt: &mut Runtime) {
         if rt.controller.is_none() || rt.layers.is_empty() {
             return;
         }
-        let mut result = ValueMap::default();
-        let mut samples = Vec::new();
-        Self::layer_samples(rt, &rt.layers[0], &mut samples, false);
-        eval.evaluate(scene, root, &samples, &mut result);
+        let PoseScratch { result, layer, reference, samples, writes } = scratch;
+        result.clear();
+        samples.clear();
+        Self::layer_samples(rt, &rt.layers[0], samples, false);
+        eval.evaluate(scene, root, samples, result);
         for li in 1..rt.layers.len() {
             let l = &rt.layers[li];
             if l.weight <= 0.0 {
@@ -722,16 +815,17 @@ impl AnimationSystem {
             let additive = l.blending == LayerBlending::Additive as i32;
             let (weight, mask) = (l.weight, l.mask.clone());
             samples.clear();
-            Self::layer_samples(rt, l, &mut samples, false);
-            let (mut layer, mut reference) = (ValueMap::default(), ValueMap::default());
-            eval.evaluate(scene, root, &samples, &mut layer);
+            Self::layer_samples(rt, l, samples, false);
+            layer.clear();
+            reference.clear();
+            eval.evaluate(scene, root, samples, layer);
             if additive {
                 samples.clear();
-                Self::layer_samples(rt, &rt.layers[li], &mut samples, true); // the pose the layer adds on top of
-                eval.evaluate(scene, root, &samples, &mut reference);
+                Self::layer_samples(rt, &rt.layers[li], samples, true); // the pose the layer adds on top of
+                eval.evaluate(scene, root, samples, reference);
             }
             for (key, v) in &layer.entries {
-                if v.weight <= 0.0 || !mask_allows(&mask, v.path()) {
+                if v.weight <= 0.0 || !mask_allows(&mask, eval.path(v)) {
                     continue;
                 }
                 let base = match result.get(*key).filter(|r| r.weight > 0.0) {
@@ -751,23 +845,26 @@ impl AnimationSystem {
                 } else {
                     base + (v.get() - base) * weight.min(1.0)
                 };
-                let r = result.entry(*key, || v.clone());
+                let r = result.entry(*key, || *v);
                 r.go = v.go;
-                r.clip = v.clip.clone();
-                r.binding = v.binding;
                 r.channel = v.channel;
+                r.path = v.path;
                 r.sum = out;
                 r.weight = 1.0;
             }
         }
-        eval.write(scene, &result);
+        samples.clear(); // holds the clips
+        eval.write(scene, result, writes);
     }
 
     /// Advances every enabled Animator and poses its hierarchy.
     pub fn update(&mut self, db: &mut AssetDatabase, scene: &mut Scene, dt: f32) {
-        let ids: Vec<ObjectId> = scene.view::<Animator>().to_vec();
-        let mut seen = FastSet::with_capacity_and_hasher(ids.len(), Default::default());
-        for id in ids {
+        self.eval.trim();
+        let (mut ids, mut seen) = (std::mem::take(&mut self.ids), std::mem::take(&mut self.seen));
+        ids.clear();
+        ids.extend_from_slice(scene.view::<Animator>());
+        seen.clear();
+        for &id in &ids {
             seen.insert(id);
             let Some(go) = scene.component_owner(id) else { continue };
             if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
@@ -781,11 +878,12 @@ impl AnimationSystem {
             for li in 0..rt.layers.len() {
                 Self::advance_layer(&mut self.fired, go, rt, li, dt * speed);
             }
-            Self::pose(&mut self.eval, scene, go, rt);
+            Self::pose(&mut self.eval, &mut self.scratch, scene, go, rt);
         }
         if self.runtimes.len() > seen.len() {
             self.runtimes.retain(|k, _| seen.contains(k));
         }
+        (self.ids, self.seen) = (ids, seen);
     }
 
     /// Animation events that fired during the last updates.

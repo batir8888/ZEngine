@@ -234,6 +234,7 @@ fn scripts_through_the_bridge() {
     touch_and_pen(&engine, &root);
     services(&engine, &root);
     audio(&engine, &root);
+    component_lookup(&engine, &root);
 
     engine.shutdown();
 }
@@ -1885,6 +1886,52 @@ public class ServiceProbe : MonoBehaviour
     assert!(e.debug_lines().is_empty());
     let _ = std::fs::remove_dir_all(e.persistent_data_path());
     e.target_frame_rate.set(-1.0);
+}
+
+/// GetComponent on an object whose scripts come before its renderer: built-in types walk past the scripts, script
+/// types find the running instance every time, and a destroyed script is no longer found.
+fn component_lookup(e: &Engine, root: &Path) {
+    write(
+        &root.join("Assets/Scripts/LookupProbe.cs"),
+        r#"using ZEngine;
+
+public class LookupProbe : MonoBehaviour
+{
+    int frame;
+    void Update()
+    {
+        frame++;
+        var other = GetComponent<LookupOther>();
+        if (frame == 1)
+        {
+            bool same = true;
+            for (int i = 0; i < 3; i++) same &= GetComponent<LookupOther>() == other;
+            new GameObject("Lookup1:" + (GetComponent<MeshRenderer>() != null) + ":" + (other != null) + ":" + same
+                           + ":" + (GetComponent<Rigidbody>() == null) + ":" + (GetComponent<LookupProbe>() == this));
+            Destroy(other);
+        }
+        else if (frame == 3)
+            new GameObject("Lookup3:" + (other == null) + ":" + (GetComponent<MeshRenderer>() != null));
+    }
+}
+
+public class LookupOther : MonoBehaviour { }
+"#,
+    );
+    rebuild(e);
+    e.new_scene("Lookup");
+    let go = host(e, "Lookup", "LookupProbe");
+    {
+        let mut s = e.scene().borrow_mut();
+        add_script(&mut s, go, "LookupOther");
+        s.add_component(go, "MeshRenderer");
+    }
+    assert!(e.enter_play());
+    tick(e, 4, DT);
+    for n in ["Lookup1:True:True:True:True:True", "Lookup3:True:True"] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e));
+    }
+    e.exit_play();
 }
 
 fn audio(e: &Engine, root: &Path) {
