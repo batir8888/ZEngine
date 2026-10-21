@@ -18,6 +18,8 @@ pub struct GpuMesh {
     pub vb: wgpu::Buffer,
     pub ib: wgpu::Buffer,
     pub skin_vb: Option<wgpu::Buffer>,
+    /// Bone palette entries the skin vertices index (highest joint + 1; 0 for rigid meshes).
+    pub skin_joints: u32,
     pub index_count: u32,
     pub vertex_count: u32,
 }
@@ -111,7 +113,9 @@ pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
         contents: bytemuck::cast_slice(&mesh.indices),
         usage: wgpu::BufferUsages::INDEX,
     });
+    let mut skin_joints = 0;
     let skin_vb = (mesh.is_skinned() && mesh.skin.len() == mesh.vertices.len()).then(|| {
+        skin_joints = mesh.skin.iter().flat_map(|w| w.joints).max().map_or(0, |j| j as u32 + 1);
         let mut s = Vec::with_capacity(mesh.skin.len() * 20);
         for w in &mesh.skin {
             s.extend_from_slice(&w.joints);
@@ -130,6 +134,7 @@ pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
         vb,
         ib,
         skin_vb,
+        skin_joints,
         index_count: mesh.indices.len() as u32,
         vertex_count: mesh.vertices.len() as u32,
     })

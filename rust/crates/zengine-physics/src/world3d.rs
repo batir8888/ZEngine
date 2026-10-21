@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rapier3d::control::{CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController};
 use rapier3d::parry::query::ShapeCastOptions;
@@ -20,6 +20,7 @@ use rapier3d::prelude::{
     Real, RigidBodyBuilder, RigidBodyHandle, RigidBodySet, Rotation, SharedShape, SoftBodySet, SoftBodyTearEvent,
     TriMeshFlags, Vector,
 };
+use rapier3d::rayon::{ThreadPool, ThreadPoolBuilder};
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{ObjectId, log_warn};
 use zengine_math::{DEG2RAD, Quat, Vec3, cross, dot};
@@ -258,6 +259,8 @@ struct BodyInfo {
     rigidbody: Option<ObjectId>,
     /// Transform version at the last step: bodies whose transform did not move are skipped.
     seen_version: u32,
+    /// Linear velocity before the current step (dynamic bodies): an impact's relative velocity is the approach speed.
+    velocity_before: Vec3,
     colliders: Vec<ColliderHandle>,
 }
 
@@ -393,6 +396,31 @@ fn trimesh(mesh: &Mesh, scale: Vec3) -> Option<SharedShape> {
     }
     let flags = TriMeshFlags::MERGE_DUPLICATE_VERTICES | TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
     SharedShape::trimesh_with_flags(verts, idx, flags).ok()
+}
+
+/// Awake bodies from which a step runs its parallel parts on the worker pool. Below, handing work to other threads
+/// costs more than it saves (piles of boxes and spheres: 300 awake bodies break even, 500 step 20 % faster).
+const PARALLEL_BODIES: usize = 256;
+
+/// Worker threads for large steps, shared by every world: half the cores, at most 4 (like the C++ engine's Box3D
+/// workers). `None` when that is a single thread.
+fn worker_pool() -> Option<Arc<ThreadPool>> {
+    static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).min(4);
+        let pool = ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("physics-{i}"));
+        if n >= 2 { pool.build().ok().map(Arc::new) } else { None }
+    })
+    .clone()
+}
+
+thread_local! {
+    /// A pool made of the stepping thread alone: small steps run their parallel parts right there (without a pool
+    /// of its own a step would hand them to rayon's global pool). The thread stays this pool's worker, so rayon work
+    /// started on it later runs there too. `None` on a thread that is already a rayon worker: steps then run in
+    /// that thread's pool.
+    static LOCAL_POOL: Option<Arc<ThreadPool>> =
+        ThreadPoolBuilder::new().num_threads(1).use_current_thread().build().ok().map(Arc::new);
 }
 
 impl Sim {
@@ -563,6 +591,7 @@ impl Sim {
             use_gravity: rb.as_ref().is_none_or(|r| r.use_gravity),
             rigidbody: None,
             seen_version: u32::MAX,
+            velocity_before: Vec3::ZERO,
             colliders: Vec::new(),
         };
         let mut densities = Vec::new();
@@ -1101,10 +1130,12 @@ impl PhysicsWorld {
             }
         }
 
-        // Velocities before the step: the relative velocity of an impact is the approach speed.
-        let before: HashMap<RigidBodyHandle, Vector> =
-            sim.bodies.values().filter(|b| b.dynamic).map(|b| (b.handle, sim.w.bodies[b.handle].linvel())).collect();
+        for info in sim.bodies.values_mut().filter(|b| b.dynamic) {
+            info.velocity_before = fv(sim.w.bodies[info.handle].linvel());
+        }
         let collector = Collector::default();
+        let pool = (sim.w.islands.num_active_bodies() >= PARALLEL_BODIES).then(worker_pool).flatten();
+        sim.w.physics_pipeline.set_thread_pool(pool.or_else(|| LOCAL_POOL.with(Clone::clone)));
         sim.w.step_with_events(&(), &collector);
         if sim.forces {
             sim.forces = false;
@@ -1120,7 +1151,7 @@ impl PhysicsWorld {
             if !scene.is_alive(go) {
                 continue;
             }
-            let version = scene.transform(go).version();
+            let mut version = scene.transform(go).version();
             if info.dynamic {
                 let b = &sim.w.bodies[info.handle];
                 let p = fv(b.translation());
@@ -1132,17 +1163,21 @@ impl PhysicsWorld {
                     scene.set_world_pose(go, p, q);
                     info.last_pos = scene.position(go);
                     info.last_rot = scene.rotation(go);
+                    version = scene.transform(go).version();
                 }
             } else if version != info.seen_version {
                 info.last_pos = scene.position(go);
                 info.last_rot = scene.rotation(go);
             }
-            info.seen_version = scene.transform(go).version();
+            info.seen_version = version;
         }
 
         // Contact/overlap events -> enter/exit with per-pair reference counting.
-        let velocity = |h: Option<RigidBodyHandle>| {
-            h.map_or(Vec3::ZERO, |h| before.get(&h).copied().map_or_else(|| fv(sim.w.bodies[h].linvel()), fv))
+        let velocity = |h: Option<RigidBodyHandle>, go: ObjectId| {
+            h.map_or(Vec3::ZERO, |h| match sim.bodies.get(&go) {
+                Some(b) if b.dynamic && b.handle == h => b.velocity_before,
+                _ => fv(sim.w.bodies[h].linvel()),
+            })
         };
         for r in collector.0.into_inner().unwrap() {
             if r.a == r.b {
@@ -1161,7 +1196,7 @@ impl PhysicsWorld {
                     if !r.sensor {
                         e.normal = r.normal;
                         e.point = r.point;
-                        e.relative_velocity = velocity(r.body_a) - velocity(r.body_b);
+                        e.relative_velocity = velocity(r.body_a, r.a) - velocity(r.body_b, r.b);
                     }
                     events.push(e);
                 }
