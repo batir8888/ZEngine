@@ -235,8 +235,169 @@ fn scripts_through_the_bridge() {
     services(&engine, &root);
     audio(&engine, &root);
     component_lookup(&engine, &root);
+    script_lifecycle(&engine, &root);
+    character_and_renderers(&engine, &root);
 
     engine.shutdown();
+}
+
+const LIFECYCLE_CS: &str = r#"using ZEngine;
+
+public class LifeTarget : MonoBehaviour
+{
+    public int value;
+    public string trace = "";
+    void Awake() { trace += "A"; }
+    void OnEnable() { trace += "E"; }
+    void Start() { trace += "S"; }
+    void OnDisable() { trace += "D"; }
+    void Mark() { trace += "M"; }
+    public int Doubled() => value * 2;
+}
+
+public class LifeProbe : MonoBehaviour
+{
+    public GameObject template;
+    public GameObject off;
+    public LifeTarget templateRef;
+    public LifeTarget offRef;
+    LifeTarget clone, offTarget;
+    GameObject cloneGo;
+    int frame;
+
+    static string T(LifeTarget t) => t == null ? "null" : t.trace.Length == 0 ? "-" : t.trace;
+
+    void Update()
+    {
+        frame++;
+        if (frame == 1)
+        {
+            var tmpl = template.GetComponent<LifeTarget>();
+            template.SendMessage("Mark");
+            new GameObject("Life1:" + T(tmpl) + ":" + (tmpl != null ? tmpl.value : -1) + ":" + (templateRef == tmpl));
+            offTarget = off.GetComponent<LifeTarget>();
+            new GameObject("Life2:" + T(offTarget) + ":" + offTarget.enabled + ":" + (offRef == offTarget));
+            off.SendMessage("Mark");
+            cloneGo = Instantiate(template);
+            clone = cloneGo.GetComponent<LifeTarget>();
+            string before = T(clone);
+            clone.value = 9;
+            cloneGo.SetActive(true);
+            new GameObject("Life3:" + before + ":" + T(clone) + ":" + clone.Doubled());
+            offTarget.enabled = true;
+            new GameObject("Life4:" + T(offTarget));
+            var g = new GameObject("Hidden");
+            g.SetActive(false);
+            var added = g.AddComponent<LifeTarget>();
+            new GameObject("Life5:" + T(added));
+            g.SetActive(true);
+            new GameObject("Life6:" + T(added));
+        }
+        else if (frame == 2)
+        {
+            new GameObject("Life7:" + T(clone) + ":" + T(offTarget));
+            cloneGo.SetActive(false);
+            offTarget.enabled = false;
+            new GameObject("Life8:" + T(clone) + ":" + T(offTarget));
+        }
+    }
+}
+"#;
+
+const GAP_PROBE_CS: &str = r#"using ZEngine;
+
+public class GapProbe : MonoBehaviour
+{
+    public GameObject hero;
+    int frame;
+    void Update()
+    {
+        if (++frame != 3) return;   // the character's capsule is in the physics world by now
+        var cc = hero.GetComponent<CharacterController>();
+        cc.center = new Vector3(0f, 0.25f, 0f);
+        bool hit = Physics.Raycast(hero.transform.position + Vector3.up * 5f, Vector3.down, out RaycastHit h, 10f);
+        new GameObject("Gap1:" + (hero.GetComponent<Collider>() is CharacterController) + ":" + (hit && h.collider == cc) + ":" + (cc.center.y == 0.25f));
+        cc.enabled = false;
+        Vector3 before = hero.transform.position;
+        var flags = cc.Move(new Vector3(1f, 0f, 0f));
+        new GameObject("Gap2:" + (hero.transform.position.x == before.x) + ":" + flags + ":" + cc.enabled);
+        cc.enabled = true;
+        cc.Move(new Vector3(1f, 0f, 0f));
+        new GameObject("Gap3:" + (hero.transform.position.x - before.x > 0.9f));
+
+        var a = new GameObject("BoneA");
+        var b = new GameObject("BoneB");
+        var skin = gameObject.AddComponent<SkinnedMeshRenderer>();
+        skin.bones = new Transform[] { a.transform, null, b.transform };
+        var bones = skin.bones;
+        skin.color = new Color(1f, 0f, 0f, 1f);
+        new GameObject("Gap4:" + bones.Length + ":" + (bones[0] == a.transform) + ":" + (bones[1] == null) + ":"
+                       + (bones[2] == b.transform) + ":" + (GetComponent<Renderer>() == skin) + ":" + skin.color.g);
+    }
+}
+"#;
+
+/// The C# API gaps found while making a game: a CharacterController is a Collider (RaycastHit.collider, center,
+/// enabled), SkinnedMeshRenderer and the Renderer base class.
+fn character_and_renderers(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/GapProbe.cs"), GAP_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Gaps");
+    {
+        let mut s = e.scene().borrow_mut();
+        let hero = s.create("Hero", None);
+        s.transform_mut(hero).local_position = Vec3::new(0.0, 1.0, 0.0);
+        s.add_component(hero, "CharacterController");
+        let probe = s.create("GapProbe", None);
+        let c = add_script(&mut s, probe, "GapProbe");
+        s.get_as_mut::<ScriptComponent>(c).unwrap().fields = json!({"hero": {"$ref": hero}});
+    }
+    assert!(e.enter_play());
+    tick(e, 4, DT);
+    for n in ["Gap1:True:True:True", "Gap2:True:None:False", "Gap3:True", "Gap4:3:True:True:True:True:0"] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Gap")).collect::<Vec<_>>());
+    }
+    e.exit_play();
+}
+
+/// Unity's lifecycle around inactive objects and disabled scripts: their instances exist (GetComponent, references
+/// and AddComponent find them) but Awake waits for the object and OnEnable / Start for the component; SetActive and
+/// `enabled` run Awake / OnEnable / OnDisable at once; inactive objects get no SendMessage, disabled scripts do.
+fn script_lifecycle(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/Lifecycle.cs"), LIFECYCLE_CS);
+    rebuild(e);
+    e.new_scene("Lifecycle");
+    {
+        let mut s = e.scene().borrow_mut();
+        // The probe comes first: its references point at scripts that are created after it.
+        let probe = s.create("Probe", None);
+        let probe_script = add_script(&mut s, probe, "LifeProbe");
+        let template = s.create("Template", None);
+        let t = add_script(&mut s, template, "LifeTarget");
+        s.get_as_mut::<ScriptComponent>(t).unwrap().fields = json!({"value": 3});
+        s.set_active(template, false);
+        let off = s.create("Off", None);
+        let o = add_script(&mut s, off, "LifeTarget");
+        s.component_mut(o).unwrap().enabled = false;
+        s.get_as_mut::<ScriptComponent>(probe_script).unwrap().fields = json!({
+            "template": {"$ref": template}, "off": {"$ref": off},
+            "templateRef": {"$ref": template}, "offRef": {"$ref": off}});
+    }
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    for n in [
+        "Life1:-:3:True",
+        "Life2:A:False:True",
+        "Life3:-:AE:18",
+        "Life4:AME",
+        "Life5:-",
+        "Life6:AE",
+        "Life7:AES:AMES",
+        "Life8:AESD:AMESD",
+    ] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Life")).collect::<Vec<_>>());
+    }
+    e.exit_play();
 }
 
 fn inspector_metadata(e: &Engine) {

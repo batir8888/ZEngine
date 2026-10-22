@@ -58,6 +58,13 @@ public class Mover : MonoBehaviour
 `OnDestroy`, `OnCollisionEnter(Collision)`, `OnCollisionExit(Collision)`, `OnTriggerEnter(Collider)`,
 `OnTriggerExit(Collider)`. Методы могут быть `private`. Исключения перехватываются и пишутся в Console.
 
+Как в Unity, экземпляр скрипта есть у каждого компонента сцены, в том числе на неактивном объекте и в выключенном
+компоненте: `GetComponent<T>()`, ссылки в полях и `AddComponent<T>()` работают сразу. `Awake` вызывается, когда объект
+активен (даже если скрипт выключен), `OnEnable` и `Start` — когда активны и объект, и скрипт. `SetActive` и `enabled`
+вызывают `Awake`/`OnEnable`/`OnDisable` сразу, `Start` — перед ближайшим `Update`. Типичный пул: копия неактивного
+шаблона через `Instantiate`, настройка полей, затем `SetActive(true)`. `SendMessage` не доходит до неактивных объектов, а
+выключенным скриптам доставляется.
+
 ## Сериализуемые поля
 
 Публичные поля (кроме `[NonSerialized]`) и закрытые с `[SerializeField]` следующих типов:

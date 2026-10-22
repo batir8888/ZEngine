@@ -106,10 +106,12 @@ namespace ZEngine
 
         // ------------------------------------------------------------------ queries
         // Calls `method` on every script of the object (instance methods of any visibility; with no parameter or one
-        // parameter matching `arg`). Returns how many methods were called.
+        // parameter matching `arg`), disabled scripts included; inactive objects get nothing. Returns how many methods
+        // were called.
         internal static int SendMessage(uint goId, string method, object? arg)
         {
             if (!s_byGo.TryGetValue(goId, out List<ScriptInstance>? scripts)) return 0;
+            if (Native.Api.GoGetActiveInHierarchy(goId) == 0) return 0;
             int called = 0;
             ScriptInstance[] snapshot = scripts.ToArray();   // receivers may add or destroy scripts of the object
             foreach (ScriptInstance inst in snapshot)

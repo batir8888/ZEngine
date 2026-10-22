@@ -131,8 +131,48 @@ Point: Точечный свет: излучает во все стороны и
 # Spot = 2
 Spot: Прожектор: конус света вдоль оси объекта с углом `spotAngle` и дальностью `range`.
 
+@@ ZEngine.Renderer
+# abstract class Renderer : Behaviour
+summary: Общее у рендереров мешей (`MeshRenderer`, `SkinnedMeshRenderer`): оттенок, тени, меш и материал. `GetComponent<Renderer>()` находит любой из них.
+remarks: Меш и материал задаются строковыми ссылками на ассеты (`"builtin:<Имя>"` или GUID). Выключенный рендерер (`enabled = false`) не рисуется.
+members:
+color: Оттенок объекта; умножается на базовый цвет материала. По умолчанию белый.
+castShadows: true, если объект отбрасывает тени; по умолчанию true.
+receiveShadows: true, если на объект падают тени; по умолчанию true.
+mesh: Ссылка на ассет меша: `"builtin:<Имя>"` или GUID ассета. Пустая строка, если не задан.
+material: Ссылка на ассет материала: `"builtin:<Имя>"` или GUID ассета. Пустая строка, если не задан.
+
+@@ ZEngine.SkinnedMeshRenderer
+# sealed class SkinnedMeshRenderer : Renderer
+summary: Рисует меш, деформируемый костями (скелетная анимация). Импорт моделей со скиннингом (glTF, FBX) создаёт его сам, по одному на каждый меш со скином.
+remarks: Кости — объекты сцены, по одному на сустав скина меша; их позы каждый кадр задают палитру скиннинга. Оттенок `color` позволяет, например, подкрасить персонажа при уроне. Свойства шейдера на один объект (`MaterialPropertyBlock`) и ключевые слова есть только у `MeshRenderer`.
+example: Красная вспышка персонажа при уроне
+```csharp
+using ZEngine;
+
+public class DamageTint : MonoBehaviour
+{
+    SkinnedMeshRenderer[] skins;
+    float timer;
+
+    void Start() => skins = GetComponentsInChildren<SkinnedMeshRenderer>();
+
+    public void Hit() => timer = 0.2f;
+
+    void Update()
+    {
+        timer -= Time.deltaTime;
+        Color c = timer > 0f ? new Color(1f, 0.4f, 0.4f, 1f) : Color.white;
+        foreach (var s in skins) s.color = c;
+    }
+}
+```
+members:
+.ctor: Создаёт компонент; обычно его создаёт импорт модели.
+bones: Объекты-кости, по одному на сустав скина (`null`, если объект кости удалён). Присваивание заменяет список; изменение порядка или числа костей сразу меняет деформацию.
+
 @@ ZEngine.MeshRenderer
-# sealed class MeshRenderer : Behaviour
+# sealed class MeshRenderer : Renderer
 summary: Компонент, рисующий меш с материалом; позволяет тонировать объект, управлять тенями и задавать значения свойств шейдера для одного объекта.
 remarks: Меш и материал задаются строковыми ссылками на ассеты (`"builtin:<Имя>"` или GUID), а не объектами `Mesh`/`Material`: классы `Mesh` и `Material` — это данные для импортёров и в рендерер напрямую не назначаются.
 example: Вспышка при попадании через MaterialPropertyBlock
@@ -166,11 +206,6 @@ public class HitFlash : MonoBehaviour
 ```
 members:
 .ctor: Создаёт компонент `MeshRenderer`; обычно добавляется через `AddComponent<MeshRenderer>()` или в редакторе.
-color: Оттенок объекта; умножается на базовый цвет материала. По умолчанию белый.
-castShadows: true, если объект отбрасывает тени; по умолчанию true.
-receiveShadows: true, если на объект падают тени; по умолчанию true.
-mesh: Ссылка на ассет меша: `"builtin:<Имя>"` или GUID ассета. Пустая строка, если не задан.
-material: Ссылка на ассет материала: `"builtin:<Имя>"` или GUID ассета. Пустая строка, если не задан.
 SetPropertyBlock: Задаёт значения свойств шейдера для этого рендерера (они приоритетнее значений материала и глобальных); `null` очищает блок.
 GetPropertyBlock: Заполняет переданный `MaterialPropertyBlock` текущими значениями этого рендерера, заменяя его содержимое.
 HasPropertyBlock: true, если у рендерера задан непустой блок свойств.
