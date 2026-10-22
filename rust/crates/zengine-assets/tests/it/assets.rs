@@ -80,6 +80,29 @@ fn import_cache_textures_and_meshes() {
 }
 
 #[test]
+fn sprite_border() {
+    let (dir, mut db) = project();
+    assert!(save_png(&dir.path().join("Assets/Panel.png"), 32, 32, &[255; 32 * 32 * 4]));
+    db.refresh();
+    let r = db.ref_from_path("Assets/Panel.png");
+    assert_eq!(db.load_texture(&r).unwrap().sprite_border, [0; 4]);
+    // No border: the settings JSON (and so the import cache key) is what it was before borders existed.
+    assert!(TextureImportSettings::default().to_json().get("spriteBorder").is_none());
+
+    let mut s = db.texture_import_settings("Assets/Panel.png");
+    s.texture_type = TextureImportSettings::SPRITE;
+    s.sprite_border = [4, 6, 8, 10];
+    assert!(db.set_texture_import_settings("Assets/Panel.png", &s));
+    assert_eq!(db.texture_import_settings("Assets/Panel.png").sprite_border, [4, 6, 8, 10]);
+    assert_eq!(db.load_texture(&r).unwrap().sprite_border, [4, 6, 8, 10]);
+    db.invalidate_caches();
+    assert_eq!(db.load_texture(&r).unwrap().sprite_border, [4, 6, 8, 10], "from the import cache");
+    let j = s.to_json();
+    assert_eq!(j["spriteBorder"], serde_json::json!([4, 6, 8, 10]));
+    assert_eq!(TextureImportSettings::from_json(&j), s);
+}
+
+#[test]
 fn guids_are_stable_and_moves_are_reported() {
     let (dir, mut db) = project();
     let root = dir.path();

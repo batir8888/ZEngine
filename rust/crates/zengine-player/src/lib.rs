@@ -14,6 +14,7 @@
 //! - `--remote`: the control server for agents ([`remote`]), in the player and the dedicated server.
 
 mod args;
+mod record;
 pub mod remote;
 mod signals;
 
@@ -132,7 +133,11 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
     engine.screen_height.set(0);
     engine.input_enabled.set(false);
     log_info!("Server running ({scene_path}); press Ctrl+C to stop");
+    if !args.record.as_os_str().is_empty() {
+        log_warn!("--record: a dedicated server renders nothing; no frames are recorded");
+    }
     let mut remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, true) } else { None };
+    let mut capture_warned = false;
     let mut frame = 0;
     let start = Instant::now();
     while !stop_requested() {
@@ -152,6 +157,10 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
         engine.tick((1.0 / rate) as f32);
         if engine.quit_requested.get() {
             break;
+        }
+        if !engine.take_screenshot_requests().is_empty() && !capture_warned {
+            log_warn!("ScreenCapture.CaptureScreenshot: a dedicated server renders nothing; no file is written");
+            capture_warned = true;
         }
         frame += 1;
         if let Some(r) = &remote {
@@ -392,6 +401,14 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     };
     engine.screen_width.set(sw);
     engine.screen_height.set(sh);
+    // --record: steady game time per frame (scripts may still change Time.captureDeltaTime).
+    let mut recorder = if args.record.as_os_str().is_empty() {
+        None
+    } else {
+        let fps = args.record_fps.clamp(1, 1000);
+        engine.capture_delta_time.set(1.0 / fps as f32);
+        record::Recorder::start(&args.record, fps)
+    };
 
     let mut last = Instant::now();
     let mut frame = 0;
@@ -440,6 +457,18 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
             std::mem::swap(renderer.backbuffer(), &mut target);
         }
         draw_frame(&mut renderer, &engine, &mut target, &mut ui);
+        let shots = engine.take_screenshot_requests();
+        if !shots.is_empty() || recorder.is_some() {
+            match renderer.readback_rgba(&target) {
+                Some(px) => {
+                    Engine::save_screenshots(&shots, target.width, target.height, &px);
+                    if let Some(rec) = &mut recorder {
+                        rec.push(target.width, target.height, px);
+                    }
+                }
+                None => log_error!("Frame readback failed (screenshot / recording)"),
+            }
+        }
         frame += 1;
         let last_frame = !benchmark && args.frames > 0 && frame >= args.frames;
         if last_frame && !args.screenshot.as_os_str().is_empty() {
@@ -510,6 +539,7 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     }
 
     drop(remote); // agents see the server go before the engine does
+    drop(recorder); // the last frames are on disk before the process ends
     engine.shutdown();
     EXIT_OK
 }

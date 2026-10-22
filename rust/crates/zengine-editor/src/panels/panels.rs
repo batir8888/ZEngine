@@ -1959,6 +1959,20 @@ impl EditorApp {
             ui::begin_field("sRGB (Color)");
             ui::checkbox("##srgb", &mut s.srgb);
         }
+        if s.texture_type == TextureImportSettings::SPRITE {
+            // 9-slice border in source pixels, for UI Images of type Sliced / Tiled.
+            let [l, b, r, t] = &mut s.sprite_border;
+            let mut lr = [*l, *r];
+            let mut bt = [*b, *t];
+            ui::begin_field("Border Left / Right");
+            if ui::input_int2("##borderLR", &mut lr) {
+                [*l, *r] = lr.map(|v| v.max(0));
+            }
+            ui::begin_field("Border Bottom / Top");
+            if ui::input_int2("##borderBT", &mut bt) {
+                [*b, *t] = bt.map(|v| v.max(0));
+            }
+        }
         ui::begin_field("Generate Mip Maps");
         ui::checkbox("##mips", &mut s.mipmaps);
         ui::begin_field("Wrap Mode");

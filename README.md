@@ -56,7 +56,8 @@
   JSON‑вывод и единые коды выхода ([docs/CLI.md](docs/CLI.md), справочник — [docs/CLI-REFERENCE.md](docs/CLI-REFERENCE.md)).
   Инструкцию для агентов `zengine skill install` кладёт в проект (skill Claude Code или `AGENTS.md`).
 * **Автоматизация**: `--build`, `--create-project`, `--run-tests`, `--test-script` (скриптовый UI‑драйвер), `--headless` (плеер и
-  редактор: окно не показывается, рендер во внеэкранный буфер).
+  редактор: окно не показывается, рендер во внеэкранный буфер), `zengine-player --record <папка> [--record-fps N]` (каждый кадр в
+  PNG с постоянным шагом игрового времени; из скриптов — `ScreenCapture.CaptureScreenshot`, `Time.captureFramerate`).
 
 ## Требования
 

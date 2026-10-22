@@ -70,4 +70,19 @@ fn headless_player_runs_frames() {
         assert!(r[k].is_number(), "{k} in {r}");
     }
     assert!(r["renderer"]["drawCalls"].as_i64().unwrap() >= 1, "{r}");
+
+    // --record: one numbered PNG per frame, written by the time the player returns.
+    let frames = dir.path().join("frames");
+    let mut rec = args.clone();
+    rec.screenshot = Default::default();
+    rec.frames = 4;
+    rec.record = frames.clone();
+    rec.record_fps = 25;
+    assert_eq!(run_player(&rec, dir.path()), EXIT_OK);
+    for i in 1..=4 {
+        let f = frames.join(format!("frame_{i:06}.png"));
+        let (w, h, _) = zengine_assets::import::decode_image_bytes(&std::fs::read(&f).expect("frame written")).unwrap();
+        assert_eq!((w, h), (64, 48), "{}", f.display());
+    }
+    assert!(!frames.join("frame_000005.png").exists());
 }

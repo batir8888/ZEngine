@@ -107,6 +107,19 @@ namespace ZEngine
         public static float timeSinceLevelLoad => time;
         public static float smoothDeltaTime => deltaTime;
         public static double timeAsDouble => time;
+        // Recording: > 0 makes every frame advance by exactly this many seconds, however long it really took (frame
+        // captures at a steady rate). 0 = real time. Reset when play mode ends.
+        public static float captureDeltaTime
+        {
+            get => Native.ServiceFloat("time.getCaptureDelta");
+            set => Native.Service("time.setCaptureDelta", "", "", value);
+        }
+        // captureDeltaTime as frames per second (0 = off).
+        public static int captureFramerate
+        {
+            get { float d = captureDeltaTime; return d > 0f ? (int)Math.Round(1.0 / d) : 0; }
+            set => captureDeltaTime = value > 0 ? 1f / value : 0f;
+        }
 
         static readonly long s_startStamp = System.Diagnostics.Stopwatch.GetTimestamp();
         static readonly double s_startOffset = (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds;
@@ -255,6 +268,19 @@ namespace ZEngine
         {
             get => (int)Native.ServiceFloat("app.getVSync", "", 1f);
             set => Native.Service("app.setVSync", "", "", value);
+        }
+    }
+
+    // Screenshots of the game view.
+    public static class ScreenCapture
+    {
+        // Writes the next rendered game frame (UI included) to a PNG file once the frame is drawn. A relative path is
+        // taken from the project folder in the editor and from the working directory in a player. superSize above 1
+        // is not supported (a warning; the capture is 1x). A dedicated server renders nothing and writes no file.
+        public static void CaptureScreenshot(string filename, int superSize = 1)
+        {
+            if (string.IsNullOrEmpty(filename)) throw new ArgumentException("filename is empty", nameof(filename));
+            Native.Service("screen.capture", filename, "", superSize);
         }
     }
 
