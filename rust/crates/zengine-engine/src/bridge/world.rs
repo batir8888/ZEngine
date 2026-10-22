@@ -9,7 +9,8 @@ use zengine_physics::{ForceMode, RaycastHit2D};
 use zengine_scene::Component;
 use zengine_scene::components::{
     DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, MeshRenderer, NavMeshAgent,
-    NavMeshSurface, NavPathStatus, PolygonCollider2D, SliderJoint2D, SpringJoint2D, Tilemap, WheelJoint2D, grid_of,
+    NavMeshSurface, NavPathStatus, PolygonCollider2D, SkinnedMeshRenderer, SliderJoint2D, SpringJoint2D, Tilemap,
+    WheelJoint2D, grid_of,
 };
 use zengine_tilemap::TileAsset;
 
@@ -444,6 +445,20 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             let mut g = zengine_render::shader::shader_globals();
             g.values.insert(k.to_owned(), zengine_math::Vec4::new(x[0], x[1], x[2], x[3]));
             g.version += 1;
+            r.num(1.0)
+        }
+        // A skinned renderer's bone objects as space-separated ids (0 where one is gone).
+        "render.getBones" => {
+            let scene = e.scene().borrow();
+            let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(id_of(k)) else { return 0 };
+            let ids: Vec<String> = sm.bone_objects(&scene).iter().map(|b| b.unwrap_or(0).to_string()).collect();
+            r.large(&ids.join(" "))
+        }
+        "render.setBones" => {
+            let mut scene = e.scene().borrow_mut();
+            let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(id_of(k)) else { return 0 };
+            sm.bones =
+                Json::Array(v.split_whitespace().map(|b| json!({"$ref": b.parse::<u32>().unwrap_or(0)})).collect());
             r.num(1.0)
         }
         "render.setBlock" | "render.getBlock" | "render.keyword" => {

@@ -291,6 +291,8 @@ filterMode: Режим фильтрации текстуры. По умолча�
 anisoLevel: Уровень анизотропной фильтрации. По умолчанию 8.
 # public int maxTextureSize { get; set; }
 maxTextureSize: Максимальный размер текстуры в пикселях; большие текстуры уменьшаются. По умолчанию 8192.
+# public Vector4 spriteBorder { get; set; }
+spriteBorder: Рамка спрайта для 9-slice в пикселях исходного изображения: `x` — слева, `y` — снизу, `z` — справа, `w` — сверху (как `Sprite.border` в Unity). Её используют `Image` типов `Sliced` и `Tiled`. По умолчанию нулевая.
 
 @@ ZEngineEditor.AssetImporters.TextureImporterType
 # enum TextureImporterType

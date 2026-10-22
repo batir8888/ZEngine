@@ -100,13 +100,36 @@ pub struct UIImage {
     pub sprite: String,
     pub color: Color,
     pub raycast_target: bool,
-    /// Horizontal fill 0..1.
+    /// [`UIImage::SIMPLE`], [`UIImage::SLICED`], [`UIImage::TILED`] or [`UIImage::FILLED`] (Unity's `Image.Type`).
+    pub image_type: i32,
+    /// Sliced and tiled: draw the middle part (off = only the frame).
+    pub fill_center: bool,
+    /// Sliced and tiled: sprite pixels per canvas unit (2 = borders and tiles half as large).
+    pub pixels_per_unit_multiplier: f32,
+    /// Horizontal fill 0..1 (simple and filled images).
     pub fill_amount: f32,
+}
+
+impl UIImage {
+    pub const SIMPLE: i32 = 0;
+    /// 9-slice: the corners keep their size, the edges stretch along one axis, the middle along both.
+    pub const SLICED: i32 = 1;
+    /// Like sliced, but the edges and the middle repeat at the sprite's size instead of stretching.
+    pub const TILED: i32 = 2;
+    pub const FILLED: i32 = 3;
 }
 
 impl Default for UIImage {
     fn default() -> Self {
-        Self { sprite: String::new(), color: Color::rgba(1.0, 1.0, 1.0, 1.0), raycast_target: true, fill_amount: 1.0 }
+        Self {
+            sprite: String::new(),
+            color: Color::rgba(1.0, 1.0, 1.0, 1.0),
+            raycast_target: true,
+            image_type: Self::SIMPLE,
+            fill_center: true,
+            pixels_per_unit_multiplier: 1.0,
+            fill_amount: 1.0,
+        }
     }
 }
 
@@ -118,6 +141,9 @@ impl Component for UIImage {
         ar.asset_ref(&p_asset("sprite", "Texture"), &mut self.sprite);
         ar.colour(&p("color"), &mut self.color);
         ar.bool(&p("raycastTarget"), &mut self.raycast_target);
+        ar.choice(&p("type"), &mut self.image_type, &["Simple", "Sliced", "Tiled", "Filled"]);
+        ar.bool(&p("fillCenter"), &mut self.fill_center);
+        ar.float(&p_range("pixelsPerUnitMultiplier", 0.01, 100.0), &mut self.pixels_per_unit_multiplier);
         ar.float(&p_range("fillAmount", 0.0, 1.0), &mut self.fill_amount);
     }
 }

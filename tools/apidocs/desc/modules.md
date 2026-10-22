@@ -2592,7 +2592,26 @@ isPointerOverGameObject: `true`, пока указатель находится 
 
 @@ ZEngine.UI.Image
 # sealed class Image : Behaviour
-summary: Картинка интерфейса: текстура или цветная заливка, с возможностью частичного заполнения по горизонтали.
+summary: Картинка интерфейса: текстура или цветная заливка; растягивается целиком, по 9 частям (Sliced) или плиткой (Tiled), с возможностью частичного заполнения по горизонтали.
+remarks: Типы `Sliced` и `Tiled` берут рамку спрайта из настроек импорта текстуры (Inspector текстуры типа Sprite → Border, или `TextureImporter.spriteBorder`): углы рамки сохраняют размер, края растягиваются (`Sliced`) или повторяются (`Tiled`) вдоль своей оси, середина — в обе стороны. Если прямоугольник меньше рамки, рамка пропорционально ужимается. Без рамки `Sliced` рисует как `Simple`, а `Tiled` повторяет весь спрайт в его размере. Рамка и плитки измеряются в пикселях исходного изображения, делённых на `pixelsPerUnitMultiplier`.
+example: Панель со скруглёнными углами любого размера
+```csharp
+using ZEngine;
+using ZEngine.UI;
+
+public class Panel : MonoBehaviour
+{
+    public string roundedSprite;   // текстура типа Sprite с Border 16 по всем сторонам
+
+    void Start()
+    {
+        var img = GetComponent<Image>();
+        img.sprite = roundedSprite;
+        img.type = Image.Type.Sliced;   // углы 16x16 не растягиваются
+        img.pixelsPerUnitMultiplier = 2f;   // рамка вдвое тоньше
+    }
+}
+```
 members:
 # public Image()
 .ctor: Конструктор по умолчанию. Компонент создают через `GameObject.AddComponent<Image>()` или меню GameObject → UI.
@@ -2602,8 +2621,23 @@ color: Цвет-множитель изображения (включая про
 sprite: Ссылка на текстуру-ассет (GUID или `builtin:<Имя>`); пустая строка — сплошная заливка цветом.
 # public bool raycastTarget { get; set; }
 raycastTarget: Если `true` (по умолчанию), элемент принимает указатель: блокирует клики под собой и учитывается в `EventSystem.isPointerOverGameObject`.
+# public Image.Type type { get; set; }
+type: Как спрайт заполняет прямоугольник: `Simple` (по умолчанию, растягивается целиком), `Sliced` (9 частей по рамке спрайта), `Tiled` (края и середина повторяются в размере спрайта), `Filled` (как `Simple`, с `fillAmount`).
+# public bool fillCenter { get; set; }
+fillCenter: Для `Sliced` и `Tiled`: рисовать ли середину (по умолчанию `true`; `false` — только рамка).
+# public float pixelsPerUnitMultiplier { get; set; }
+pixelsPerUnitMultiplier: Для `Sliced` и `Tiled`: сколько пикселей спрайта приходится на единицу холста (по умолчанию 1; 2 — рамка и плитки вдвое меньше).
 # public float fillAmount { get; set; }
-fillAmount: Доля заполнения по горизонтали от 0 до 1 (по умолчанию 1): удобно для полосы здоровья.
+fillAmount: Доля заполнения по горизонтали от 0 до 1 (по умолчанию 1): удобно для полосы здоровья. Действует для `Simple` и `Filled`.
+
+@@ ZEngine.UI.Image.Type
+# enum Image.Type
+summary: Способ, которым `Image` заполняет свой прямоугольник спрайтом.
+members:
+Simple: Спрайт растягивается на весь прямоугольник; `fillAmount` обрезает его по горизонтали.
+Sliced: 9 частей: углы рамки спрайта в своём размере, края растягиваются вдоль одной оси, середина — в обе.
+Tiled: Как `Sliced`, но края и середина повторяются плиткой в размере спрайта; последняя плитка обрезается.
+Filled: Как `Simple`: заполнение по горизонтали на долю `fillAmount`.
 
 @@ ZEngine.UI.RectTransform
 # sealed class RectTransform : Component

@@ -114,6 +114,7 @@ fn stub_api() -> NativeApi {
     }
     api.log = Some(log);
     api.go_exists = Some(go_exists);
+    api.go_get_active_in_hierarchy = Some(go_exists); // every object exists and is active (messages reach it)
     api.engine_call = Some(engine_call);
     api.time_time = Some(zero_f32);
     api.time_delta_time = Some(zero_f32);
@@ -480,7 +481,10 @@ public class Plain : MonoBehaviour
     assert_eq!((int(&l, "awakes"), int(&l, "enables"), int(&l, "starts")), (1, 1, 1));
     assert_ne!(handle(&scene, b), 0);
     assert!(scene.borrow().get_as::<ScriptComponent>(missing).unwrap().failed);
-    assert_eq!(handle(&scene, disabled), 0); // disabled components are not instantiated
+    // A disabled script on an active object exists and is awake (as in Unity), without OnEnable / Start.
+    assert_ne!(handle(&scene, disabled), 0);
+    let l = live(scripts, &scene, disabled);
+    assert_eq!((int(&l, "awakes"), int(&l, "enables"), int(&l, "starts")), (1, 0, 0));
 
     for _ in 0..3 {
         scripts.fixed_update(&scene);

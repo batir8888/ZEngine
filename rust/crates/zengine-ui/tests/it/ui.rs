@@ -212,6 +212,75 @@ fn utf8_decoding() {
     assert_eq!(cps, s.chars().map(|c| c as u32).collect::<Vec<_>>());
 }
 
+/// Sliced and tiled images: 9 parts with the sprite border at its size, tiles with cut UVs at the far edges, borders
+/// shrunk into a rect smaller than they are; a simple image stays one quad.
+#[test]
+fn sliced_and_tiled_images() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    assert!(zengine_assets::save_png(&dir.path().join("Assets/Panel.png"), 32, 32, &[255; 32 * 32 * 4]));
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let mut s = db.texture_import_settings("Assets/Panel.png");
+    s.sprite_border = [4, 6, 8, 10]; // left, bottom, right, top
+    assert!(db.set_texture_import_settings("Assets/Panel.png", &s));
+    let sprite = db.ref_from_path("Assets/Panel.png");
+
+    let mut scene = Scene::new();
+    let canvas = make_canvas(&mut scene);
+    let el = make_element(&mut scene, canvas, "Panel", Vec2::new(0.0, 0.0), Vec2::new(100.0, 60.0));
+    let (img, _) = add::<UIImage>(&mut scene, el, "UIImage");
+    let build = |scene: &mut Scene, db: &mut AssetDatabase, f: &dyn Fn(&mut UIImage)| {
+        f(scene.get_as_mut::<UIImage>(img).unwrap());
+        let mut data = UiDrawData::default();
+        UiSystem::new().build(scene, db, 320, 200, &mut data);
+        data
+    };
+    let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+
+    let simple = build(&mut scene, &mut db, &|i| i.sprite = sprite.clone());
+    assert_eq!(simple.vertices.len(), 6, "a simple image is one quad");
+
+    // The rect spans x 110..210, y 70..130 in pixels (top-left origin). Quads go bottom row first, left to right;
+    // each is two triangles of the corners top-left, top-right, bottom-right / top-left, bottom-right, bottom-left.
+    let sliced = build(&mut scene, &mut db, &|i| i.image_type = UIImage::SLICED);
+    assert_eq!(sliced.vertices.len(), 9 * 6);
+    let corner = &sliced.vertices[0..6]; // bottom-left: 4 x 6 px
+    assert!(close(corner[0].pos, [110.0, 124.0]) && close(corner[2].pos, [114.0, 130.0]), "{corner:?}");
+    assert!(close(corner[0].uv, [0.0, 1.0 - 6.0 / 32.0]) && close(corner[2].uv, [4.0 / 32.0, 1.0]));
+    let middle = &sliced.vertices[4 * 6..5 * 6];
+    assert!(close(middle[0].pos, [114.0, 80.0]) && close(middle[2].pos, [202.0, 124.0]), "{middle:?}");
+    assert!(
+        close(middle[0].uv, [4.0 / 32.0, 10.0 / 32.0]) && close(middle[2].uv, [1.0 - 8.0 / 32.0, 1.0 - 6.0 / 32.0])
+    );
+    let frame = build(&mut scene, &mut db, &|i| i.fill_center = false);
+    assert_eq!(frame.vertices.len(), 8 * 6, "no middle without fillCenter");
+
+    // Tiled: the middle tile is 20 x 16 px, so 88 x 44 px take 5 x 3 tiles; edges 5 + 5 + 3 + 3, corners 4.
+    let tiled = build(&mut scene, &mut db, &|i| {
+        i.image_type = UIImage::TILED;
+        i.fill_center = true;
+    });
+    assert_eq!(tiled.vertices.len(), (15 + 16 + 4) * 6);
+    let last_bottom = &tiled.vertices[5 * 6..6 * 6]; // the bottom edge's fifth tile: 8 of its 20 px
+    assert!(close(last_bottom[0].pos, [194.0, 124.0]) && close(last_bottom[2].pos, [202.0, 130.0]), "{last_bottom:?}");
+    assert!(close(last_bottom[2].uv, [4.0 / 32.0 + 20.0 / 32.0 * 0.4, 1.0]), "{last_bottom:?}");
+    let pixels = build(&mut scene, &mut db, &|i| i.pixels_per_unit_multiplier = 2.0);
+    // Half as large: 10 x 8 px tiles over 94 x 52 px make 10 x 7, edges 10 + 10 + 7 + 7.
+    assert_eq!(pixels.vertices.len(), (70 + 34 + 4) * 6, "tiles and borders half as large");
+
+    // Borders larger than the rect shrink into it: 4 + 8 into 10 px, 6 + 10 into 8 px; only the corners remain.
+    rt(&mut scene, el).size_delta = Vec2::new(10.0, 8.0);
+    let small = build(&mut scene, &mut db, &|i| {
+        i.image_type = UIImage::SLICED;
+        i.pixels_per_unit_multiplier = 1.0;
+    });
+    assert_eq!(small.vertices.len(), 4 * 6);
+    assert!(close(small.vertices[2].pos, [155.0 + 10.0 / 3.0, 104.0]), "{:?}", &small.vertices[0..6]);
+}
+
 #[test]
 fn render() {
     register_builtin_components();

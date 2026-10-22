@@ -2819,6 +2819,13 @@ impl EditorApp {
             r.draw_ui(&ui, &rt);
             r.set_frame_capture(false, -1);
             r.restore_lines();
+            // ScreenCapture.CaptureScreenshot: the Game view frame (requests wait while the Game view is hidden).
+            let shots = e.take_screenshot_requests();
+            if !shots.is_empty()
+                && let Some(px) = r.readback_rgba(&rt)
+            {
+                zengine_engine::Engine::save_screenshots(&shots, rt.width, rt.height, &px);
+            }
             self.scene_view.game_rt = Some(rt);
         }
 

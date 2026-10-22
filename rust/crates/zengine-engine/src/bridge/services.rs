@@ -232,6 +232,19 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         "time.unscaledDelta" => return r.num(e.last_real_delta.get()),
         "time.unscaledTime" => return r.num(e.unscaled_time.get() as f32),
         "time.fixedTime" => return r.num(e.fixed_time.get() as f32),
+        "time.getCaptureDelta" => return r.num(e.capture_delta_time.get()),
+        "time.setCaptureDelta" => {
+            e.capture_delta_time.set(if f.is_finite() { f.max(0.0) } else { 0.0 });
+            return 1;
+        }
+        // ScreenCapture.CaptureScreenshot(k, superSize f).
+        "screen.capture" => {
+            if k.is_empty() {
+                return 0;
+            }
+            e.request_screenshot(k, f as i32);
+            return 1;
+        }
         "tf.setSibling" => {
             let go = id_of(k);
             let mut scene = e.scene().borrow_mut();

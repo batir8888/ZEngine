@@ -126,7 +126,24 @@ fn play_mode_physics_and_restore() {
     assert!((e.delta_time.get() - 0.05).abs() < 1e-6);
     assert!((e.last_real_delta.get() - 1.0).abs() < 1e-6);
 
+    // Time.captureDeltaTime: every frame advances by exactly that much, whatever real time passed.
+    e.time_scale.set(1.0);
+    e.capture_delta_time.set(0.04);
+    let t = e.time.get();
+    e.tick(0.5);
+    assert!((e.delta_time.get() - 0.04).abs() < 1e-6 && (e.time.get() - t - 0.04).abs() < 1e-6);
+    // ScreenCapture: a relative path is the project's in the editor, the working directory's in a player.
+    let abs = tmp.path().join("shot.png");
+    e.request_screenshot("shots/a.png", 1);
+    e.request_screenshot(&abs.to_string_lossy(), 1);
+    let base = if e.is_editor() { root.clone() } else { std::env::current_dir().unwrap() };
+    assert_eq!(e.take_screenshot_requests(), vec![base.join("shots/a.png"), abs]);
+    assert!(e.take_screenshot_requests().is_empty());
+    e.request_screenshot("left-over.png", 1);
+
     e.exit_play();
+    assert_eq!(e.capture_delta_time.get(), 0.0, "recording settings end with play mode");
+    assert!(e.take_screenshot_requests().is_empty());
     assert_eq!(e.state(), PlayState::Edit);
     assert!(!e.physics().borrow().active() && !e.physics_2d().borrow().active());
     assert_eq!(e.time_scale.get(), 1.0);

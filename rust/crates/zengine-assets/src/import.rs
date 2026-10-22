@@ -367,6 +367,7 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     tex.wrap_mode = s.wrap;
     tex.filter_mode = s.filter;
     tex.aniso_level = s.aniso;
+    tex.sprite_border = s.sprite_border;
     if s.compression == 1 {
         compress_texture(&mut tex);
     }
@@ -404,6 +405,8 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
         wrap_mode: i32_at(52),
         filter_mode: i32_at(56),
         aniso_level: i32_at(60),
+        // Not in the cache file: the settings it was made with are the job's (their hash is part of the key).
+        sprite_border: job.settings.sprite_border,
         ..Default::default()
     };
     let levels = u32_at(64);

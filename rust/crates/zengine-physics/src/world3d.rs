@@ -1463,10 +1463,20 @@ impl PhysicsWorld {
     /// object has no character controller.
     pub fn move_character(&mut self, scene: &mut Scene, go: ObjectId, motion: Vec3) -> i32 {
         let Some(sim) = &mut self.sim else { return -1 };
-        let Some(ci) = sim.characters.get_mut(&go) else { return -1 };
         if !scene.is_alive(go) {
             return -1;
         }
+        // The component's current state, not the last sync's: a disabled controller does not move, one enabled or
+        // added this frame moves at once.
+        let live = scene
+            .find_component::<CharacterController>(go)
+            .filter(|&cid| enabled(scene, cid) && scene.active_in_hierarchy(go));
+        match live {
+            None => return -1,
+            Some(cid) if !sim.characters.contains_key(&go) => sim.create_character(scene, &self.matrix, go, cid),
+            Some(_) => {}
+        }
+        let Some(ci) = sim.characters.get_mut(&go) else { return -1 };
         // Teleport support: follow the transform if it moved since the last update.
         let want = scene.position(go) + scene.rotation(go).rotate(ci.center);
         if (want - ci.pos).length() > 1e-3 {

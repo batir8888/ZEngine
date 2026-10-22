@@ -76,7 +76,7 @@ DestroyImmediate: Уничтожает объект. В текущей реал�
 # public static T? Instantiate<T>(T original) where T : Component
 # public static T? Instantiate<T>(T original, Transform? parent) where T : Component
 # public static T? Instantiate<T>(T original, Vector3 position, Quaternion rotation, Transform? parent = null) where T : Component
-Instantiate: Создаёт копию объекта вместе с дочерними объектами и компонентами и возвращает её (`null`, если оригинал `null` или уничтожен). Варианты: без параметров — копия в корне сцены с позой оригинала; `parent` — копия становится дочерней; `position, rotation` — копия помещается в заданную мировую позицию и поворот (при необходимости под `parent`). Для компонента копируется весь его объект, возвращается соответствующий компонент копии.
+Instantiate: Создаёт копию объекта вместе с дочерними объектами и компонентами и возвращает её (`null`, если оригинал `null` или уничтожен). Варианты: без параметров — копия в корне сцены с позой оригинала; `parent` — копия становится дочерней; `position, rotation` — копия помещается в заданную мировую позицию и поворот (при необходимости под `parent`). Для компонента копируется весь его объект, возвращается соответствующий компонент копии. Скрипты копии доступны сразу (`GetComponent<T>()` после `Instantiate`); у активной копии `Awake`/`OnEnable` выполняются до возврата, у неактивной (копия неактивного шаблона) — при `SetActive(true)`.
 # public static T[] FindObjectsByType<T>(FindObjectsSortMode sortMode) where T : Component
 # public static T[] FindObjectsByType<T>(FindObjectsInactive findObjectsInactive, FindObjectsSortMode sortMode) where T : Component
 # public static T[] FindObjectsByType<T>() where T : Component
@@ -156,7 +156,7 @@ transform: Компонент `Transform` объекта (есть у любог
 # public GameObject gameObject { get; }
 gameObject: Возвращает сам объект (для единообразия с `Component.gameObject`).
 # public void SetActive(bool value)
-SetActive: Включает или выключает объект. Выключенный объект и его потомки не получают `Update` и не отрисовываются.
+SetActive: Включает или выключает объект. Выключенный объект и его потомки не получают `Update` и не отрисовываются. В Play скрипты объекта и потомков получают `Awake`/`OnEnable` (при включении) или `OnDisable` (при выключении) до возврата из `SetActive`; `Start` — перед ближайшим `Update`.
 # public bool CompareTag(string t)
 CompareTag: Возвращает `true`, если тег объекта равен `t`.
 # public T? GetComponent<T>() where T : Component
@@ -187,7 +187,7 @@ BroadcastMessage: Вызывает метод `methodName` у скриптов �
 # public void SendMessageUpwards(string methodName, object? value = null)
 SendMessageUpwards: Вызывает метод `methodName` у скриптов этого объекта и всех его предков (правила поиска метода те же, что у `SendMessage`).
 # public void SendMessage(string methodName, object? value = null)
-SendMessage: Вызывает метод `methodName` у всех скриптов этого объекта. Метод может быть любой видимости, без параметров или с одним параметром, тип которого подходит к `value`. Отсутствие подходящего метода не считается ошибкой.
+SendMessage: Вызывает метод `methodName` у всех скриптов этого объекта, включая выключенные. Неактивному объекту сообщение не доставляется. Метод может быть любой видимости, без параметров или с одним параметром, тип которого подходит к `value`. Отсутствие подходящего метода не считается ошибкой.
 # public static GameObject? Find(string name)
 Find: Возвращает первый активный в иерархии объект с точным именем `name` или `null`. Поиск идёт по всей сцене; пути с `/` не поддерживаются (для пути используйте `Transform.Find`).
 # public static GameObject? FindWithTag(string tag)
@@ -272,14 +272,14 @@ members:
 # public Behaviour()
 .ctor: Создаёт обёртку компонента; используйте `GameObject.AddComponent`.
 # public bool enabled { get; set; }
-enabled: Включён ли компонент. Выключенный скрипт не получает `Update`, а компонент не оказывает своего действия (например, `MeshRenderer` не рисуется).
+enabled: Включён ли компонент. Выключенный скрипт не получает `Update`, а компонент не оказывает своего действия (например, `MeshRenderer` не рисуется). У скрипта на активном объекте включение сразу вызывает `OnEnable`, выключение — `OnDisable`; `Start` — перед ближайшим `Update`.
 # public bool isActiveAndEnabled { get; }
 isActiveAndEnabled: `true`, если компонент включён (`enabled`) и его объект активен в иерархии.
 
 @@ ZEngine.MonoBehaviour
 # class MonoBehaviour : Behaviour
 summary: Базовый класс пользовательских скриптов. Наследник прикрепляется к `GameObject`, его публичные поля и поля с `[SerializeField]` видны в Inspector, а методы с особыми именами вызываются движком.
-remarks: Сообщения ищутся по имени (методы могут быть `private`): `Awake`, `OnEnable`, `Start` (может возвращать `IEnumerator` — тогда выполняется как корутина), `Update`, `LateUpdate`, `FixedUpdate`, `OnDisable`, `OnDestroy`, `OnCollisionEnter/Exit(Collision)`, `OnTriggerEnter/Exit(Collider)` и их 2D-варианты `OnCollisionEnter2D/Exit2D(Collision2D)`, `OnTriggerEnter2D/Exit2D(Collider2D)`. Других сообщений Unity (`OnGUI`, `OnValidate`, `OnApplicationQuit`, `OnMouseDown` и т. п.) нет. Исключения из сообщений перехватываются и пишутся в Console. Корутины продвигаются вместе с `Update` скрипта.
+remarks: Сообщения ищутся по имени (методы могут быть `private`): `Awake`, `OnEnable`, `Start` (может возвращать `IEnumerator` — тогда выполняется как корутина), `Update`, `LateUpdate`, `FixedUpdate`, `OnDisable`, `OnDestroy`, `OnCollisionEnter/Exit(Collision)`, `OnTriggerEnter/Exit(Collider)` и их 2D-варианты `OnCollisionEnter2D/Exit2D(Collision2D)`, `OnTriggerEnter2D/Exit2D(Collider2D)`. Других сообщений Unity (`OnGUI`, `OnValidate`, `OnApplicationQuit`, `OnMouseDown` и т. п.) нет. Как в Unity, экземпляр скрипта существует и на неактивном объекте, и в выключенном компоненте (его находят `GetComponent` и ссылки в полях): `Awake` вызывается, когда объект становится активным (даже если скрипт выключен), `OnEnable` и `Start` — когда активны и объект, и скрипт. Исключения из сообщений перехватываются и пишутся в Console. Корутины продвигаются вместе с `Update` скрипта.
 example: Корутина и включение/выключение
 ```csharp
 using System.Collections;
@@ -792,6 +792,33 @@ smoothDeltaTime: Сглаженная длительность кадра; в т
 timeAsDouble: Значение `time` в `double` (точность — как у `float`).
 # public static float realtimeSinceStartup { get; }
 realtimeSinceStartup: Реальное время в секундах с запуска процесса.
+# public static float captureDeltaTime { get; set; }
+captureDeltaTime: Для записи кадров: если больше 0, каждый кадр продвигает игровое время ровно на это значение, сколько бы он ни занял на самом деле (кадры записи идут с постоянным шагом). 0 (по умолчанию) — реальное время. Сбрасывается при выходе из Play.
+# public static int captureFramerate { get; set; }
+captureFramerate: То же, что `captureDeltaTime`, в кадрах в секунду: 30 задаёт шаг 1/30 с, 0 выключает.
+
+@@ ZEngine.ScreenCapture
+# static class ScreenCapture
+summary: Снимки игрового экрана в PNG.
+remarks: Снимок пишется после отрисовки текущего кадра (вместе с UI). В редакторе снимается окно Game (пока оно скрыто, запрос ждёт); в плеере — кадр игры. Для записи последовательности кадров задайте `Time.captureFramerate` и снимайте каждый кадр, либо запустите плеер с `--record <папка>`.
+example: Снимок по клавише
+```csharp
+using ZEngine;
+
+public class Screenshotter : MonoBehaviour
+{
+    int n;
+
+    void Update()
+    {
+        if (Input.GetKeyDown(KeyCode.F12))
+            ScreenCapture.CaptureScreenshot($"Screenshots/shot_{++n}.png");
+    }
+}
+```
+members:
+# public static void CaptureScreenshot(string filename, int superSize = 1)
+CaptureScreenshot: Записывает следующий отрисованный кадр в PNG-файл `filename`. Относительный путь берётся от папки проекта в редакторе и от рабочей папки в плеере; недостающие папки создаются. `superSize` больше 1 не поддерживается (предупреждение, снимок в 1x). Выделенный сервер ничего не рисует и файлов не пишет.
 
 @@ ZEngine.Debug
 # static class Debug
