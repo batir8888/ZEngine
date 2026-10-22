@@ -144,6 +144,25 @@ namespace ZEngineEditor.AssetImporters
         }
         public int anisoLevel { get => Get("anisoLevel", 8); set => Set("anisoLevel", value); }
         public int maxTextureSize { get => Get("maxSize", 8192); set => Set("maxSize", value); }
+
+        // Sprites: the 9-slice border in pixels of the source image (UI Image types Sliced and Tiled), x = left,
+        // y = bottom, z = right, w = top, as Unity's Sprite.border.
+        public Vector4 spriteBorder
+        {
+            get
+            {
+                if (settings["spriteBorder"] is not JsonArray a) return new Vector4(0f, 0f, 0f, 0f);
+                float At(int i) => i < a.Count && float.TryParse(a[i]?.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : 0f;
+                return new Vector4(At(0), At(1), At(2), At(3));
+            }
+            set
+            {
+                int[] px = { (int)Math.Max(0f, value.x), (int)Math.Max(0f, value.y), (int)Math.Max(0f, value.z), (int)Math.Max(0f, value.w) };
+                if (px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 0) settings.Remove("spriteBorder");
+                else settings["spriteBorder"] = new JsonArray(px[0], px[1], px[2], px[3]);
+                dirty = true;
+            }
+        }
     }
 
     public enum ModelImporterNormals { Import = 0, Calculate = 1 }

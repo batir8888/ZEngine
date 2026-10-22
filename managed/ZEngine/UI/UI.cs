@@ -30,10 +30,19 @@ namespace ZEngine.UI
 
     public sealed class Image : Behaviour
     {
+        // Sliced and Tiled use the sprite's border (texture import settings, TextureImporter.spriteBorder).
+        public enum Type { Simple = 0, Sliced = 1, Tiled = 2, Filled = 3 }
+
         public Color color { get => Native.GetColor(id, "color"); set => Native.SetColor(id, "color", value); }
         // Texture asset reference (GUID or "builtin:<Name>"); empty draws a solid colour.
         public string sprite { get => Native.GetString(id, "sprite"); set => Native.SetString(id, "sprite", value); }
         public bool raycastTarget { get => Native.GetBool(id, "raycastTarget", true); set => Native.SetBool(id, "raycastTarget", value); }
+        public Type type { get => (Type)Native.GetInt(id, "type"); set => Native.SetInt(id, "type", (int)value); }
+        // Sliced and Tiled: draw the middle part (off = only the frame).
+        public bool fillCenter { get => Native.GetBool(id, "fillCenter", true); set => Native.SetBool(id, "fillCenter", value); }
+        // Sliced and Tiled: sprite pixels per canvas unit (2 = borders and tiles half as large).
+        public float pixelsPerUnitMultiplier { get => Native.GetFloat(id, "pixelsPerUnitMultiplier", 1f); set => Native.SetFloat(id, "pixelsPerUnitMultiplier", value); }
+        // Horizontal fill 0..1 (Simple and Filled).
         public float fillAmount { get => Native.GetFloat(id, "fillAmount", 1f); set => Native.SetFloat(id, "fillAmount", value); }
     }
 
