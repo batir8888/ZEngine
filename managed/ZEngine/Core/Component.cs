@@ -270,7 +270,8 @@ namespace ZEngine
 
     public enum CameraClearFlags { Skybox = 1, Color = 2, SolidColor = 2, Depth = 3, Nothing = 4 }
 
-    public enum LightType { Directional = 0, Point = 1, Spot = 2 }
+    // Rectangle and Disc are area lights: baked only (lightmaps and probes), as in Unity's built-in pipeline.
+    public enum LightType { Directional = 0, Point = 1, Spot = 2, Rectangle = 3, Disc = 4 }
 
     public sealed class Light : Behaviour
     {
@@ -284,6 +285,12 @@ namespace ZEngine
         public float shadowStrength { get => Native.GetFloat(id, "shadowStrength", 1f); set => Native.SetFloat(id, "shadowStrength", value); }
         // Normal-offset scale of spot and point shadows in shadow-map texels.
         public float shadowBias { get => Native.GetFloat(id, "shadowBias", 1f); set => Native.SetFloat(id, "shadowBias", value); }
+        // Area lights: width and height (Rectangle) or radius in x (Disc).
+        public Vector2 areaSize { get => Native.GetVec2(id, "areaSize"); set => Native.SetVec2(id, "areaSize", value); }
+        // Soft shadows (realtime and baked): radius of a point or spot light, angular diameter (degrees) of a
+        // directional light; 0 keeps them hard.
+        public float shadowRadius { get => Native.GetFloat(id, "shadowRadius"); set => Native.SetFloat(id, "shadowRadius", value); }
+        public float shadowAngle { get => Native.GetFloat(id, "shadowAngle"); set => Native.SetFloat(id, "shadowAngle", value); }
         // How the light takes part in baked lighting: Realtime (not baked), Mixed (realtime direct light, baked
         // bounces) or Baked (direct and bounced light baked, no realtime light).
         public LightmapBakeType lightmapBakeType

@@ -29,6 +29,18 @@ pub fn sphere(u: f32, v: f32) -> Vec3 {
     Vec3::new(r * a.cos(), z, r * a.sin())
 }
 
+/// Two axes perpendicular to `n` (and to each other).
+pub fn basis(n: Vec3) -> (Vec3, Vec3) {
+    let t = if n.y.abs() < 0.99 { n.cross(Vec3::UP).normalize() } else { n.cross(Vec3::RIGHT).normalize() };
+    (t, n.cross(t))
+}
+
+/// A point of the unit disc from two numbers in 0..1 (uniform over its area).
+pub fn disc(u: f32, v: f32) -> (f32, f32) {
+    let (r, a) = (u.sqrt(), std::f32::consts::TAU * v);
+    (r * a.cos(), r * a.sin())
+}
+
 /// A cosine-weighted direction around `n`.
 pub fn cosine(n: Vec3, u: f32, v: f32) -> Vec3 {
     let r = u.sqrt();
@@ -72,11 +84,54 @@ impl BakeScene {
     }
 
     /// Light `l` arriving at `p` (normal `n`) as the shaders count it (colour times cos and falloff), shadowed.
-    pub fn light_at(&self, l: &BakeLight, p: Vec3, n: Vec3) -> Rgb {
+    /// Lights with a size (area lights; soft shadows of point, spot and directional lights) average `samples`
+    /// points or directions of the light (stratified, offset by `rng`), each with its own shadow ray.
+    pub fn light_at(&self, l: &BakeLight, p: Vec3, n: Vec3, samples: u32, rng: &mut Rng) -> Rgb {
+        let sized = l.kind >= 3 || l.size > 0.0;
+        if !sized {
+            return self.light_from(l, p, n, l.position, -l.direction);
+        }
+        let side = (samples.max(1) as f32).sqrt().ceil() as u32;
+        let (ou, ov) = (rng.float(), rng.float());
+        let mut sum = [0.0f32; 3];
+        for k in 0..side * side {
+            let (u, v) = (((k % side) as f32 + ou) / side as f32, ((k / side) as f32 + ov) / side as f32);
+            let c = match l.kind {
+                0 => {
+                    // A direction within the sun's disc.
+                    let (t, b) = basis(-l.direction);
+                    let (dx, dy) = disc(u, v);
+                    let d = (-l.direction + (t * dx + b * dy) * l.size).normalize();
+                    self.light_from(l, p, n, l.position, d)
+                }
+                1 | 2 => {
+                    // A point of the light's disc facing the receiver.
+                    let (t, b) = basis((p - l.position).normalize());
+                    let (dx, dy) = disc(u, v);
+                    self.light_from(l, p, n, l.position + (t * dx + b * dy) * l.size, -l.direction)
+                }
+                3 => {
+                    let q = l.position + l.right * ((u - 0.5) * l.area[0]) + l.up * ((v - 0.5) * l.area[1]);
+                    self.light_from(l, p, n, q, -l.direction)
+                }
+                _ => {
+                    let (dx, dy) = disc(u, v);
+                    self.light_from(l, p, n, l.position + (l.right * dx + l.up * dy) * l.area[0], -l.direction)
+                }
+            };
+            for i in 0..3 {
+                sum[i] += c[i];
+            }
+        }
+        sum.map(|c| c / (side * side) as f32)
+    }
+
+    /// Light `l` from point `from` (point, spot, area lights) or along `to_sun` (directional) at `p`.
+    fn light_from(&self, l: &BakeLight, p: Vec3, n: Vec3, from: Vec3, to_sun: Vec3) -> Rgb {
         let (to_light, dist, att) = if l.kind == 0 {
-            (-l.direction, f32::MAX, 1.0)
+            (to_sun, f32::MAX, 1.0)
         } else {
-            let d = l.position - p;
+            let d = from - p;
             let dist = d.length();
             let to = d * (1.0 / dist.max(1e-4));
             let mut att = (1.0 - dist / l.range.max(1e-3)).clamp(0.0, 1.0);
@@ -85,6 +140,9 @@ impl BakeScene {
                 let c = (-to).dot(l.direction);
                 let t = ((c - l.cos_half) / 0.08).clamp(0.0, 1.0);
                 att *= t * t * (3.0 - 2.0 * t);
+            }
+            if l.kind >= 3 {
+                att *= (-to).dot(l.direction).max(0.0); // area lights light one side, by the cosine
             }
             (to, dist, att)
         };
@@ -99,8 +157,8 @@ impl BakeScene {
     }
 
     /// Direct light at a surface point from the lights whose direct light is baked (`baked_only`) or that light
-    /// static geometry for bounces (Mixed and Baked).
-    pub fn direct(&self, p: Vec3, n: Vec3, baked_only: bool) -> Rgb {
+    /// static geometry for bounces (Mixed and Baked); sized lights with `samples` shadow rays.
+    pub fn direct(&self, p: Vec3, n: Vec3, baked_only: bool, samples: u32, rng: &mut Rng) -> Rgb {
         let mut sum = [0.0; 3];
         for l in &self.lights {
             let take = match l.mode {
@@ -109,7 +167,7 @@ impl BakeScene {
                 LightMode::Baked => true,
             };
             if take {
-                let c = self.light_at(l, p, n);
+                let c = self.light_at(l, p, n, samples, rng);
                 for k in 0..3 {
                     sum[k] += c[k];
                 }
@@ -129,7 +187,7 @@ impl BakeScene {
         let mut out = s.emission;
         if s.albedo.iter().any(|&a| a > 0.0) {
             let p = h.point + h.normal * EPS;
-            let direct = self.direct(p, h.normal, false);
+            let direct = self.direct(p, h.normal, false, 1, rng);
             let indirect = if bounces > 0 {
                 let d = cosine(h.normal, rng.float(), rng.float());
                 self.radiance(p, d, bounces - 1, rng).unwrap_or([0.0; 3])

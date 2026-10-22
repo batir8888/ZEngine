@@ -146,3 +146,47 @@ fn jobs_publish_passes_cancel_and_resume() {
     assert_eq!(back, *data);
     assert!(LightingData::from_json(&serde_json::json!({"format": "other"})).is_none());
 }
+
+#[test]
+fn area_lights_light_one_side_and_soften_baked_shadows() {
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    s.settings.ambient = Color::BLACK;
+    // A rectangle light 2 units up, facing down (forward = -Y); always baked whatever its mode says.
+    let lamp = s.create("Panel", None);
+    {
+        let mut t = s.transform_mut(lamp);
+        t.local_position = Vec3::new(0.0, 2.0, 0.0);
+        t.local_rotation = Quat::euler(Vec3::new(90.0, 0.0, 0.0));
+    }
+    let lid = s.add_component(lamp, "Light").unwrap();
+    {
+        let l = s.get_as_mut::<Light>(lid).unwrap();
+        l.light_type = 3;
+        l.area_size = zengine_math::Vec2::new(2.0, 2.0);
+        l.range = 10.0;
+        l.lightmapping = 0;
+    }
+    let below = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    let above = bake_at(&mut db, &s, Vec3::new(0.0, 4.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+    assert!(below[0] > 0.2, "under the panel: {below:?}");
+    assert!(above[0] < 0.01, "behind it: {above:?}");
+
+    // A point light with a radius: a small blocker's baked shadow on the floor is partly lit at its rim.
+    let scene_with = |radius: f32| {
+        let mut s = scene();
+        s.settings.ambient = Color::BLACK;
+        let lamp = s.create("Lamp", None);
+        s.transform_mut(lamp).local_position = Vec3::new(0.0, 4.0, 0.0);
+        let lid = s.add_component(lamp, "Light").unwrap();
+        let l = s.get_as_mut::<Light>(lid).unwrap();
+        (l.light_type, l.range, l.lightmapping, l.shadow_radius) = (1, 10.0, 2, radius);
+        object(&mut s, "builtin:Cube", "builtin:Default", Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.5, 0.5, 0.5));
+        s
+    };
+    // Straight below the blocker: fully shadowed by a point light, partly lit by a big round light.
+    let hard = bake_at(&mut db, &scene_with(0.0), Vec3::ZERO, Vec3::UP);
+    let soft = bake_at(&mut db, &scene_with(2.0), Vec3::ZERO, Vec3::UP);
+    assert!(hard[0] < 0.05, "umbra of a point light: {hard:?}");
+    assert!(soft[0] > hard[0] + 0.05, "a large light reaches around the blocker: {soft:?}");
+}

@@ -320,3 +320,72 @@ fn point_light_shadow_cube_faces() {
         assert!(a > 80 && b < a - 50, "point light towards {name}: off {a}, on {b}");
     }
 }
+
+/// The pixels across a shadow edge that are neither lit nor fully shadowed (rows of the image's middle third).
+fn penumbra_width(px: &[u8], size: usize) -> usize {
+    let mut widest = 0;
+    for row in size / 3..size * 2 / 3 {
+        let r: Vec<i32> = (0..size).map(|x| px[(row * size + x) * 4] as i32).collect();
+        let (lo, hi) = (*r.iter().min().unwrap(), *r.iter().max().unwrap());
+        if hi - lo < 40 {
+            continue;
+        }
+        let (a, b) = (lo + (hi - lo) / 10, hi - (hi - lo) / 10);
+        widest = widest.max(r.iter().filter(|&&v| v > a && v < b).count());
+    }
+    widest
+}
+
+#[test]
+fn light_size_softens_shadows_with_distance() {
+    register_builtin_components();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::new(0.0, -1.0, 0.0), Vec3::FORWARD); // looking down at the floor
+    let mut db = AssetDatabase::new();
+    // (type, light size, position): the shadow's right edge falls beyond the bar, where the camera sees it.
+    for (kind, size, at) in [(0, 20.0f32, Vec3::new(0.0, 8.0, 0.0)), (1, 1.0, Vec3::new(-6.0, 8.0, 0.0))] {
+        let mut widths = Vec::new();
+        for soft in [false, true] {
+            let mut sc = Scene::new();
+            sc.settings.ambient = Color::BLACK;
+            let floor = sc.create("Floor", None);
+            sc.add_component(floor, "MeshRenderer").unwrap();
+            {
+                let mut t = sc.transform_mut(floor);
+                t.local_position = Vec3::new(0.0, -0.5, 0.0);
+                t.local_scale = Vec3::new(20.0, 1.0, 20.0);
+            }
+            // A thin bar high above the floor: a long way from caster to receiver.
+            let bar = sc.create("Bar", None);
+            sc.add_component(bar, "MeshRenderer").unwrap();
+            {
+                let mut t = sc.transform_mut(bar);
+                t.local_position = Vec3::new(-2.0, 3.0, 0.0);
+                t.local_scale = Vec3::new(4.0, 0.2, 20.0);
+            }
+            let l = sc.create("Light", None);
+            let id = sc.add_component(l, "Light").unwrap();
+            {
+                let li = sc.get_as_mut::<Light>(id).unwrap();
+                li.light_type = kind;
+                li.range = 30.0;
+                li.intensity = 2.0;
+                if soft {
+                    if kind == 0 {
+                        li.shadow_angle = size;
+                    } else {
+                        li.shadow_radius = size;
+                    }
+                }
+            }
+            {
+                let mut t = sc.transform_mut(l);
+                t.local_rotation = Quat::look_rotation(Vec3::new(0.5, -1.0, 0.0).normalize(), Vec3::FORWARD);
+                t.local_position = at;
+            }
+            let px = h.render(&mut db, &mut sc, &rig, true);
+            widths.push(penumbra_width(&px, SIZE));
+        }
+        assert!(widths[1] > widths[0] + 2, "light type {kind}: penumbra {} hard, {} soft", widths[0], widths[1]);
+    }
+}
