@@ -63,6 +63,7 @@ pub fn camera_passes(
         vp.keep_color = matches!(clear, CameraClear::Depth | CameraClear::Nothing);
         vp.keep_depth = clear == CameraClear::Nothing;
         vp.culling_mask = cam.culling_mask;
+        vp.occlusion_culling = cam.use_occlusion_culling;
         vp.post = resolve_post_settings(&scene, Some(go), vp.camera_pos);
         if cam.physical {
             physical_focus(cam, &mut vp.post);

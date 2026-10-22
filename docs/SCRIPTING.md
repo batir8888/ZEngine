@@ -347,6 +347,11 @@ PostProcess или Volume), то фокус на `focusDistance`, а глуби�
 * Mixed — прямой свет в реальном времени, отражённый запекается;
 * Baked — только запечённый, в реальном времени не светит.
 
+**Окклюзия.** Lighting → Occlusion Culling → Bake делит пространство статической сцены на ячейки (`Cell size`) и
+для каждой находит, какие статические объекты с флагом Occludee Static видны из неё мимо геометрии Occluder Static.
+Камеры с `useOcclusionCulling` не рисуют остальные. Данные — `<папка сцены>/<имя сцены>/OcclusionData.occlusion`.
+Динамические объекты и камеры вне ячеек не отсекаются.
+
 Источники-области `Rectangle` (`areaSize` — ширина и высота) и `Disc` (радиус в `areaSize.x`) светят вдоль своей оси
 вперёд и только в запечённом освещении, как во встроенном пайплайне Unity. Мягкие тени задаёт размер источника:
 `shadowRadius` у точечного и прожектора, `shadowAngle` (угловой диаметр в градусах) у направленного. Тени в
@@ -823,7 +828,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `Object` | `Destroy(obj[, delay]), Instantiate(go или компонент[, parent] / (…, pos, rot[, parent])), FindFirstObjectByType<T>, FindAnyObjectByType<T>, FindObjectsByType<T>(FindObjectsInactive, FindObjectsSortMode), FindObjectOfType<T>, FindObjectsOfType<T>` (неактивные объекты — только по запросу) |
 | `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find (в т. ч. путь `"a/b"`), IsChildOf, SetSiblingIndex/SetAsFirstSibling/SetAsLastSibling, DetachChildren, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction/Vector (+Inverse), Set/GetPositionAndRotation, localToWorldMatrix/worldToLocalMatrix, пакетные TransformPoints/Vectors/Directions (SIMD, Span)` |
 | `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke, InvokeRepeating, CancelInvoke, IsInvoking` |
-| `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
+| `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, useOcclusionCulling, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
 | `RenderTexture` | `new RenderTexture(w, h, depth), width, height, filterMode, wrapMode, Create, IsCreated, Release, GetTemporary/ReleaseTemporary`; приводится к строке-ссылке на текстуру (`image.sprite = rt`, `MaterialPropertyBlock.SetTexture`) |
 | `Light` | `type (Directional, Point, Spot, Rectangle, Disc), color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias, shadowRadius, shadowAngle, areaSize, lightmapBakeType (Realtime, Mixed, Baked)` |
 | `ReflectionProbe` | `refreshMode (Baked, OnAwake, EveryFrame, ViaScripting), size, center, bounds, boxProjection, blendDistance, importance, intensity, resolution, nearClipPlane, farClipPlane, cullingMask, backgroundColor, solidBackground, RenderProbe()` |

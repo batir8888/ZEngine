@@ -1038,6 +1038,48 @@ impl EditorApp {
         f.enable_if(clear, |a| !a.scene().settings.lighting_data.is_empty());
         f.end();
         f.end();
+        f.begin_section("Occlusion Culling", true);
+        f.note(
+            "Bake finds which static renderers (Occludee Static) can be seen from each cell past the Occluder Static \
+             geometry; cameras with Use Occlusion Culling skip the others. Dynamic objects are always drawn.",
+        );
+        f.number(
+            "Cell size",
+            false,
+            |a| a.lighting_window.cell_size as f64,
+            |a, v| a.lighting_window.cell_size = v.clamp(0.25, 100.0) as f32,
+        );
+        f.number(
+            "Samples per cell",
+            true,
+            |a| a.lighting_window.occlusion_samples as f64,
+            |a, v| a.lighting_window.occlusion_samples = v.clamp(1.0, 256.0) as u32,
+        );
+        f.progress(
+            |a| a.lighting_window.occlusion_job.as_ref().map_or(0.0, |j| j.progress()),
+            Some(Box::new(|a: &mut EditorApp| match a.lighting_window.occlusion_job.as_ref() {
+                Some(j) if j.is_running() => format!("Baking {:.0}%", j.progress() * 100.0),
+                Some(_) => "Done".into(),
+                None => String::new(),
+            })),
+        );
+        f.begin_row("");
+        let bake = f.btn("Bake", |a| a.bake_occlusion(), "");
+        f.enable_if(bake, |a| a.lighting_window.occlusion_job.as_ref().is_none_or(|j| !j.is_running()));
+        let cancel = f.btn(
+            "Cancel",
+            |a| {
+                if let Some(j) = a.lighting_window.occlusion_job.as_ref() {
+                    j.cancel();
+                }
+            },
+            "",
+        );
+        f.enable_if(cancel, |a| a.lighting_window.occlusion_job.as_ref().is_some_and(|j| j.is_running()));
+        let clear = f.btn("Clear", |a| a.clear_occlusion(), "");
+        f.enable_if(clear, |a| !a.scene().settings.occlusion_data.is_empty());
+        f.end();
+        f.end();
         f.begin_section("Reflection Probes", true);
         f.note(
             "Baked probes capture the objects marked Reflection Probe Static once; bake them again after changing \

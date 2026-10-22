@@ -7,18 +7,36 @@
 //! writes `<scene folder>/<scene name>/LightingData.lighting` and points the scene at it, so the views show the
 //! lighting getting better while it bakes. A cancelled bake resumes where it stopped.
 
-use zengine_gi::{BakeJob, BakeScene, BakeSettings, VolumeSpec};
+use zengine_gi::{BakeJob, BakeScene, BakeSettings, OcclusionJob, OcclusionScene, VolumeSpec};
 use zengine_math::{Aabb, Vec2};
 use zengine_scene::components::ProbeVolume;
 
 use crate::app::EditorApp;
 
-#[derive(Default)]
 pub struct State {
     pub job: Option<BakeJob>,
     pub settings: BakeSettings,
     /// The `.lighting` file the running job writes (project path).
     pub target: String,
+    /// Occlusion culling bake: the job, its cell size and rays' start points per cell, the `.occlusion` file.
+    pub occlusion_job: Option<OcclusionJob>,
+    pub cell_size: f32,
+    pub occlusion_samples: u32,
+    pub occlusion_target: String,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            job: None,
+            settings: BakeSettings::default(),
+            target: String::new(),
+            occlusion_job: None,
+            cell_size: 4.0,
+            occlusion_samples: 16,
+            occlusion_target: String::new(),
+        }
+    }
 }
 
 impl EditorApp {
@@ -111,6 +129,78 @@ impl EditorApp {
         }
         if pass == passes {
             zengine_core::log_info!("Lighting generated: {target}");
+        }
+    }
+
+    /// The folder of the open scene's baked data (`<scene folder>/<scene name>`), None for an unsaved scene.
+    fn baked_data_folder(&mut self) -> Option<String> {
+        let scene_path = self.scene().path.clone();
+        if scene_path.is_empty() {
+            self.set_status("Save the scene first: its baked data is stored next to it", 2);
+            return None;
+        }
+        Some(match scene_path.rsplit_once('/') {
+            Some((d, f)) => format!("{d}/{}", f.trim_end_matches(".scene")),
+            None => scene_path.trim_end_matches(".scene").to_string(),
+        })
+    }
+
+    /// Lighting > Occlusion Culling > Bake: which static renderers (Occludee Static) can be seen from each cell
+    /// past the Occluder Static geometry.
+    pub fn bake_occlusion(&mut self) {
+        let Some(folder) = self.baked_data_folder() else { return };
+        let scene = {
+            let e = self.engine.clone();
+            let scene = e.scene().borrow();
+            OcclusionScene::from_scene(&mut e.db().borrow_mut(), &scene)
+        };
+        if scene.occludees.is_empty() {
+            self.set_status("Nothing to cull: mark static renderers Occludee Static (and walls Occluder Static)", 2);
+            return;
+        }
+        self.lighting_window.occlusion_target = format!("{folder}/OcclusionData.occlusion");
+        let (size, samples) = (self.lighting_window.cell_size, self.lighting_window.occlusion_samples);
+        self.lighting_window.occlusion_job = Some(OcclusionJob::start(scene, size, samples));
+    }
+
+    /// Writes a finished occlusion bake and points the scene at it (called every frame).
+    pub fn poll_occlusion_bake(&mut self) {
+        let Some(job) = self.lighting_window.occlusion_job.as_mut() else { return };
+        let Some(data) = job.take_result() else { return };
+        let target = self.lighting_window.occlusion_target.clone();
+        let r = {
+            let e = self.engine.clone();
+            let mut db = e.db().borrow_mut();
+            let abs = db.absolute_path(&target);
+            if let Some(parent) = abs.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&abs, data.to_json().to_string() + "\n") {
+                zengine_core::log_error!("Cannot write {target}: {err}");
+                return;
+            }
+            db.refresh();
+            db.ref_from_path(&target)
+        };
+        zengine_core::log_info!(
+            "Occlusion culling baked: {} cells, {} occludees ({target})",
+            data.visible.len(),
+            data.occludees.len()
+        );
+        if self.scene().settings.occlusion_data != r {
+            self.scene_mut().settings.occlusion_data = r;
+            self.mark_changed("Bake Occlusion Culling");
+        }
+    }
+
+    /// Lighting > Occlusion Culling > Clear: the scene stops using its occlusion data (the file stays).
+    pub fn clear_occlusion(&mut self) {
+        if let Some(job) = self.lighting_window.occlusion_job.take() {
+            job.cancel();
+        }
+        if !self.scene().settings.occlusion_data.is_empty() {
+            self.scene_mut().settings.occlusion_data.clear();
+            self.mark_changed("Clear Occlusion Culling");
         }
     }
 

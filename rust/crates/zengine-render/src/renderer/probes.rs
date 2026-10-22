@@ -224,6 +224,7 @@ impl Renderer {
                 keep_color: false,
                 keep_depth: false,
                 history: 0,
+                occlusion_culling: false,
                 post: Default::default(),
                 draw_mode: super::DrawMode::Shaded,
                 wireframe: false,

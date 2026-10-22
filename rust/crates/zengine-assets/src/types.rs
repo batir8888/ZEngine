@@ -445,6 +445,8 @@ pub enum AssetType {
     RenderTexture,
     /// .lighting: the baked lighting of a scene (zengine-gi `LightingData`).
     LightingData,
+    /// .occlusion: the baked occlusion culling of a scene (zengine-gi `OcclusionData`).
+    OcclusionData,
 }
 
 impl AssetType {
@@ -468,6 +470,7 @@ impl AssetType {
             ScriptableObject => "ScriptableObject",
             RenderTexture => "Render Texture",
             LightingData => "Lighting Data",
+            OcclusionData => "Occlusion Data",
             Audio => "Audio",
             Text => "Text",
             Animation => "Animation",
@@ -506,6 +509,7 @@ impl AssetType {
             ".asset" => ScriptableObject,
             ".rendertexture" => RenderTexture,
             ".lighting" => LightingData,
+            ".occlusion" => OcclusionData,
             ".wav" | ".ogg" | ".mp3" => Audio,
             ".txt" | ".json" | ".md" => Text,
             ".asmdef" | ".asmref" => AssemblyDefinition,

@@ -104,6 +104,8 @@ pub struct ViewParams<'a> {
     pub history: u64,
     /// Only objects with all of these static flags are drawn (0: every object); baked reflection probes.
     pub static_flags: i32,
+    /// Baked occlusion culling: static objects not visible from the camera's cell are not drawn.
+    pub occlusion_culling: bool,
 }
 
 impl Default for ViewParams<'_> {
@@ -136,6 +138,7 @@ impl Default for ViewParams<'_> {
             viewport: None,
             history: 0,
             static_flags: 0,
+            occlusion_culling: true,
         }
     }
 }
@@ -583,7 +586,12 @@ pub struct Renderer {
     gi: Option<gi::GiVolume>,
     /// The lightmaps of baked lighting.
     lightmaps: lightmaps::LightmapState,
+    /// Baked occlusion culling of the scene drawn last: the data and each occludee's index.
+    occlusion: Option<(Arc<zengine_gi::OcclusionData>, OccludeeIndex)>,
 }
+
+/// Occludees of baked occlusion data by object: their bit in the cells' visibility sets.
+type OccludeeIndex = Arc<FastMap<ObjectId, usize>>;
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
 pub(crate) struct ComputeBinds {
@@ -738,6 +746,7 @@ impl Renderer {
             probe_bake: 0,
             gi: None,
             lightmaps: Default::default(),
+            occlusion: None,
             gpu,
         })
     }
@@ -1531,6 +1540,23 @@ impl Renderer {
         lights
     }
 
+    /// The scene's occlusion data, its occludee indices and the cell around `pos` (None: no data, or outside it).
+    fn occlusion_cell(
+        &mut self,
+        db: &AssetDatabase,
+        scene: &Scene,
+        pos: Vec3,
+    ) -> Option<(Arc<zengine_gi::OcclusionData>, OccludeeIndex, usize)> {
+        let data = zengine_gi::occlusion::load(db, &scene.settings.occlusion_data)?;
+        if self.occlusion.as_ref().is_none_or(|(d, _)| !Arc::ptr_eq(d, &data)) {
+            let idx = Arc::new(data.occludees.iter().enumerate().map(|(i, &go)| (go, i)).collect());
+            self.occlusion = Some((data.clone(), idx));
+        }
+        let cell = data.cell_of(pos)?;
+        let (d, idx) = self.occlusion.as_ref()?;
+        Some((d.clone(), idx.clone(), cell))
+    }
+
     /// Draws the scene from `vp` into `rt`.
     pub fn render_scene(
         &mut self,
@@ -1843,9 +1869,15 @@ impl Renderer {
         // Shader asset of each custom shader material, looked up once per frame.
         let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         frustum.cull(self.draws.bounds(), &mut self.cull_visible);
+        // Baked occlusion culling: the camera's cell and the occludees seen from it.
+        let occlusion = if vp.occlusion_culling { self.occlusion_cell(db, scene, vp.camera_pos) } else { None };
         for &i in &self.frame_draws {
             let r = &self.draws[i];
-            if !self.cull_visible[i] {
+            if !self.cull_visible[i]
+                || occlusion
+                    .as_ref()
+                    .is_some_and(|(d, idx, cell)| idx.get(&r.go).is_some_and(|&k| !d.is_visible(*cell, k)))
+            {
                 self.stats.culled += 1;
                 continue;
             }
