@@ -5,9 +5,10 @@
 //! `asset_tools_uitk`).
 //!
 //! Layout of a build: `<Product>[.exe]` (the player), `managed/`, `dotnet/` (the .NET runtime, so players need no
-//! .NET install), `dxc/` (the player compiles its HLSL with DXC at
-//! run time on every platform), `fonts/` (when the editor has one), `Assets/`, `Packages/<name>/`,
-//! `Library/Imported/`, `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
+//! .NET install), `dxc/` (the player compiles the shader variants missing from its precompiled ones with DXC at
+//! run time), `fonts/` (when the editor has one), `Assets/`, `Packages/<name>/`, `Library/Imported/`,
+//! `Library/ShaderCache/` (the precompiled shaders: built-in programs, the variants the materials use, compute
+//! kernels), `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
 //!
 //! Deviations: building for another OS than the host is not supported (the C++ editor took a prebuilt player from
@@ -46,6 +47,9 @@ pub struct BuildReport {
     pub copied: i32,
     pub skipped: i32,
     pub removed: i32,
+    /// Shader variants precompiled, and those left out (shader_feature keywords no material enables).
+    pub shader_variants: usize,
+    pub stripped_variants: usize,
 }
 
 impl BuildReport {
@@ -77,6 +81,8 @@ impl BuildReport {
             "skipped": self.skipped,
             "removed": self.removed,
             "time": self.time,
+            "shaderVariants": self.shader_variants,
+            "strippedVariants": self.stripped_variants,
         })
     }
 
@@ -105,6 +111,8 @@ impl BuildReport {
         r.copied = int("copied");
         r.skipped = int("skipped");
         r.removed = int("removed");
+        r.shader_variants = int("shaderVariants") as usize;
+        r.stripped_variants = int("strippedVariants") as usize;
         r.time = s("time", "");
         r.scenes = strings("scenes");
         r.steps.extend(j.get("steps").and_then(Json::as_array).into_iter().flatten().map(|st| {
@@ -145,6 +153,7 @@ fn category(rel: &str) -> &'static str {
     let top = rel.split('/').next().unwrap_or("");
     match e.as_str() {
         ".meta" => return "Metadata",
+        _ if rel.starts_with("Library/ShaderCache/") => return "Shaders",
         _ if top == "Library" => return "Scripts",
         _ if matches!(top, "managed" | "dotnet" | "fonts" | "dxc") || e == ".exe" => return "Engine",
         _ if top == "ProjectSettings" => return "Settings",
@@ -490,6 +499,43 @@ impl EditorApp {
                 log_info!("Build: imported {decoded} texture(s) into the cache");
             }
             step(&mut r, "Import textures", &mut step_start);
+
+            // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
+            // kernels, compiled into Library/ShaderCache so that the player does not run DXC for them (the variants
+            // of shader_feature keywords no material enables are stripped)
+            let staging = self.project_root.join("Library").join("ShaderVariants");
+            let mut db = self.db();
+            let assets: Vec<(String, AssetType)> =
+                db.all().iter().map(|x| (x.guid.to_string(), x.asset_type)).collect();
+            let (mut materials, mut compute) = (Vec::new(), Vec::new());
+            for (guid, ty) in assets {
+                match ty {
+                    AssetType::Material => materials.extend(db.load_material(&guid)),
+                    AssetType::ComputeShader => compute.push(guid),
+                    _ => {}
+                }
+            }
+            let shaders = zengine_render::precompile::precompile(&mut db, &staging, &materials, &compute);
+            drop(db);
+            // Stages of earlier builds that this one does not use leave the staging folder.
+            for f in std::fs::read_dir(&staging).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
+                if shaders.files.binary_search(&f).is_err() {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            for f in &shaders.files {
+                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                put(&mut r, f, &format!("Library/ShaderCache/{name}"));
+            }
+            r.warnings.extend(shaders.errors.iter().map(|e| format!("Shader: {e}")));
+            (r.shader_variants, r.stripped_variants) = (shaders.variants, shaders.stripped);
+            log_info!(
+                "Build: {} shader stages precompiled ({} variants, {} stripped)",
+                shaders.files.len(),
+                shaders.variants,
+                shaders.stripped
+            );
+            step(&mut r, "Compile shaders", &mut step_start);
         }
 
         // ---- content (everything under Assets but script sources and assembly definitions) ----

@@ -7,6 +7,7 @@ mod draw_list;
 mod frame_debugger;
 mod lighting;
 mod particles;
+mod precompile;
 mod probes;
 mod render;
 mod shader_passes;

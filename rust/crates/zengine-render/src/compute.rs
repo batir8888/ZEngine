@@ -10,7 +10,7 @@ use zengine_core::log_error;
 use crate::dxc::Stage;
 use crate::program::{Program, build_stage};
 use crate::renderer::Renderer;
-use crate::shader::{expand_includes, resolve_include};
+use crate::shader::{ComputeShaderAsset, expand_includes, resolve_include};
 
 /// A constant of the kernel's constant buffers: (index into `cbuffers`, byte offset, byte size).
 #[derive(Clone, Copy, Debug)]
@@ -58,10 +58,19 @@ fn struct_vars(module: &naga::Module, ty: naga::Handle<naga::Type>, index: usize
     }
 }
 
+/// The HLSL of a .compute asset with its includes expanded: what its kernels compile from (with [`KERNEL_DEFINES`]).
+pub fn kernel_source(db: &AssetDatabase, asset: &ComputeShaderAsset) -> Result<String, String> {
+    let mut resolve = |name: &str, from: &str| resolve_include(db, name, from);
+    expand_includes(&asset.source, &asset.path, 1, &mut resolve)
+}
+
+pub const KERNEL_DEFINES: [&str; 1] = ["ZENGINE=1"];
+
 fn build_kernel(device: &wgpu::Device, source: &str, path: &str, name: &str) -> Result<Kernel, String> {
-    let stage = build_stage(device, source, name, Stage::Compute, &["ZENGINE=1".to_owned()])?;
+    let defines = KERNEL_DEFINES.map(str::to_owned);
+    let stage = build_stage(device, source, name, Stage::Compute, &defines)?;
     // Reflection again from the naga module for constant names and the thread group size.
-    let words = crate::program::compile_cached(source, name, Stage::Compute, &["ZENGINE=1".to_owned()])?;
+    let words = crate::program::compile_cached(source, name, Stage::Compute, &defines)?;
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
     let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{path}: {e}"))?;
@@ -117,8 +126,7 @@ impl Renderer {
             for e in &asset.errors {
                 log_error!("{e}");
             }
-            let mut resolve = |name: &str, from: &str| resolve_include(db, name, from);
-            let source = expand_includes(&asset.source, &asset.path, 1, &mut resolve);
+            let source = kernel_source(db, &asset);
             let mut kernels = Vec::new();
             for k in &asset.kernels {
                 let built = source.clone().and_then(|src| build_kernel(&self.gpu().device, &src, &asset.path, k));

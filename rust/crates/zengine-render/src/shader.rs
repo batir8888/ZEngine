@@ -159,19 +159,15 @@ impl Default for ShaderPass {
     }
 }
 
+/// The keyword a set resolves to: its first enabled one, else its default (None: "_").
+pub fn resolve_set(set: &[String], enabled: &BTreeSet<String>) -> Option<String> {
+    let pick = set.iter().find(|w| *w != "_" && enabled.contains(*w)).cloned();
+    pick.or_else(|| set.first().filter(|f| *f != "_").cloned()) // a set without "_" always has one keyword on
+}
+
 /// Per set, the first enabled keyword (or the set's default).
 fn resolve_sets(sets: &[Vec<String>], enabled: &BTreeSet<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for set in sets {
-        let mut pick = set.iter().find(|w| *w != "_" && enabled.contains(*w)).cloned().unwrap_or_default();
-        if pick.is_empty() && set.first().is_some_and(|f| f != "_") {
-            pick = set[0].clone(); // a set without "_" always has one keyword on
-        }
-        if !pick.is_empty() {
-            out.push(pick);
-        }
-    }
-    out
+    sets.iter().filter_map(|set| resolve_set(set, enabled)).collect()
 }
 
 impl ShaderPass {
@@ -609,7 +605,17 @@ impl Parser {
                 }
                 block(self, Block::Shader);
             }
-            "Properties" => self.in_props = true,
+            "Properties" => {
+                // `Properties {` (or `{` on the next line) opens the block; `Properties { ... }` is all of it.
+                let rest = t["Properties".len()..].trim();
+                let closed = rest.starts_with('{') && rest.matches('{').count() == rest.matches('}').count();
+                let inner = rest.strip_prefix('{').unwrap_or(rest);
+                let inner = if closed { inner.trim_end().strip_suffix('}').unwrap_or(inner) } else { inner }.trim();
+                self.in_props = !closed;
+                if !inner.is_empty() {
+                    self.property(line_no, inner);
+                }
+            }
             "SubShader" => block(self, Block::SubShader),
             "Pass" => block(self, Block::Pass),
             "Tags" => {
