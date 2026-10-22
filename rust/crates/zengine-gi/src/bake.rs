@@ -353,7 +353,7 @@ fn trace_texels(shared: &Shared, l: &mut LightmapSums, pass: u32, progress: &Pro
         // A little off the surface (rays from a texel at a wall must not start behind it).
         let origin = t.position + t.normal * (t.size * 0.25).clamp(1e-3, 0.05);
         if pass == 0 {
-            s.direct = scene.direct(origin, t.normal, true);
+            s.direct = scene.direct(origin, t.normal, true, 64, &mut rng);
         }
         for _ in 0..rays {
             let d = cosine(t.normal, rng.float(), rng.float());
@@ -458,7 +458,7 @@ fn baked_direct(scene: &BakeScene, pos: Vec3) -> ProbeCoeffs {
     for l in scene.lights.iter().filter(|l| l.mode == LightMode::Baked) {
         let to = if l.kind == 0 { -l.direction } else { (l.position - pos).normalize() };
         // The light as it falls on a surface facing it.
-        let e = scene.light_at(l, pos, to);
+        let e = scene.light_at(l, pos, to, 64, &mut Rng::new(7));
         for ch in 0..3 {
             c[ch * 4] += e[ch] / 3.0;
             c[ch * 4 + 1] += e[ch] * (2.0 / 3.0) * to.x;

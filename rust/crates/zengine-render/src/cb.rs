@@ -57,6 +57,12 @@ pub struct FrameCb {
     pub gi_min: [f32; 4],
     pub gi_max: [f32; 4],
     pub gi_params: [f32; 4],
+    /// Soft shadows per light: x the light's size (radius of a point / spot light, tan of half the angular diameter
+    /// of a directional one; 0: hard), y z near and far plane of its shadow map, w tan of its half field of view.
+    pub light_soft: [[f32; 4]; MAX_LIGHTS],
+    /// Directional shadow cascades: world width and depth range of each.
+    pub cascade_extent: [f32; 4],
+    pub cascade_depth: [f32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

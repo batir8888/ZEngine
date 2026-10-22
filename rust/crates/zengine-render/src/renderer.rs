@@ -387,6 +387,8 @@ struct LightInfo {
     slice: i32,
     /// World size of one shadow texel per unit of distance.
     texel_per_dist: f32,
+    /// Soft shadows: radius (point, spot) or tan of half the angular diameter (directional); 0 hard.
+    soft: f32,
 }
 
 struct ShadowMap {
@@ -1425,6 +1427,8 @@ impl Renderer {
             f.cascade_splits[0] = 3.0e38;
             f.cascade_texel[0] = 0.02; // normal offset 0.03, as before
             f.cascade_params[0] = 1.0;
+            f.cascade_extent[0] = r * 2.0;
+            f.cascade_depth[0] = r * 4.0 - 0.1;
             f.light_view_proj = cb::mat(&vpm);
             return;
         }
@@ -1462,6 +1466,8 @@ impl Renderer {
             f.cascade_vp[c] = cb::mat(&vpm);
             f.cascade_splits[c] = slice_far;
             f.cascade_texel[c] = texel;
+            f.cascade_extent[c] = r * 2.0;
+            f.cascade_depth[c] = back + r - 0.1;
             prev = slice_far;
         }
         f.cascade_params[0] = count as f32;
@@ -1473,8 +1479,11 @@ impl Renderer {
         let mut lights = Vec::new();
         for (id, l) in scene.iter::<Light>() {
             let go = scene.component_owner(id).expect("live component");
-            // Baked lights light through baked lighting only.
-            if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) || l.lightmapping == 2
+            // Baked lights (and area lights, which are always baked) light through baked lighting only.
+            if !scene.component(id).is_some_and(|e| e.enabled)
+                || !scene.active_in_hierarchy(go)
+                || l.lightmapping == 2
+                || l.light_type >= 3
             {
                 continue;
             }
@@ -1491,6 +1500,11 @@ impl Renderer {
                 spot_half: clamp(l.spot_angle * 0.5, 0.5, 85.0) * DEG2RAD,
                 slice: -1,
                 texel_per_dist: 0.0,
+                soft: if l.light_type == 0 {
+                    (l.shadow_angle.clamp(0.0, 90.0) * 0.5 * DEG2RAD).tan()
+                } else {
+                    l.shadow_radius.max(0.0)
+                },
             });
         }
         if !vp.scene_lighting {
@@ -1508,6 +1522,7 @@ impl Renderer {
                 spot_half: 0.0,
                 slice: -1,
                 texel_per_dist: 0.0,
+                soft: 0.0,
             }];
         }
         // Directional first, shadow-casting directional before the others.
@@ -1703,6 +1718,7 @@ impl Renderer {
         }
         if do_shadow {
             f.light_shadow[0][1] = clamp(lights[0].strength, 0.0, 1.0); // strength of the directional shadow
+            f.light_soft[0][0] = lights[0].soft;
         }
         for (i, l) in lights.iter().enumerate().filter(|(_, l)| l.slice >= 0) {
             f.light_shadow[i] = [
@@ -1711,6 +1727,8 @@ impl Renderer {
                 l.texel_per_dist * l.bias,
                 if l.light_type == 1 { 6.0 } else { 1.0 },
             ];
+            // Near plane 0.05 and the light's range, as the local shadow maps are drawn.
+            f.light_soft[i] = [l.soft, 0.05, l.range, l.texel_per_dist * LOCAL_SHADOW_SIZE as f32 * 0.5];
         }
         f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
         for (dst, m) in f.local_shadow_vp.iter_mut().zip(&local_vp).take(slice_count) {
@@ -1742,9 +1760,10 @@ impl Renderer {
         let local_view = if slice_count > 0 { self.local_shadow.as_ref().map(|s| s.array.clone()) } else { None };
         let probe_view = self.probe_array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| a.view.clone());
         let probe_sampler = self.samplers.ui.clone();
+        let raw_sampler = self.samplers.point.clone();
         // Bindings every mesh draw shares.
         let shared = |b: Binds| {
-            let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler);
+            let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler).sam(5, &raw_sampler);
             if let Some(v) = &probe_view {
                 b = b.tex(20, v);
             }
@@ -1752,13 +1771,13 @@ impl Renderer {
                 b = b.tex(21, &g[0]).tex(22, &g[1]).tex(23, &g[2]);
             }
             if let Some(v) = &shadow_view {
-                b = b.tex(1, v);
+                b = b.tex(1, v).tex(25, v);
             }
             if let Some(v) = &sky_view {
                 b = b.tex(3, v);
             }
             if let Some(v) = &local_view {
-                b = b.tex(18, v);
+                b = b.tex(18, v).tex(26, v);
             }
             b
         };

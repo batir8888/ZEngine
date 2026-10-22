@@ -2697,6 +2697,24 @@ impl EditorApp {
                         r.draw_line(p, p + dir * (s * 8.0), c, false);
                         r.draw_arrow_head(p + dir * (s * 8.0), dir, s * 2.0, s * 0.7, c, false);
                     }
+                    if l.light_type == LightType::Rectangle as i32 || l.light_type == LightType::Disc as i32 {
+                        // The light's shape (it lights along its forward axis).
+                        let (rt, up) = (rot.rotate(Vec3::new(1.0, 0.0, 0.0)), rot.rotate(Vec3::new(0.0, 1.0, 0.0)));
+                        if l.light_type == LightType::Rectangle as i32 {
+                            let (hw, hh) = (l.area_size.x * 0.5, l.area_size.y * 0.5);
+                            let cs = [
+                                p + rt * hw + up * hh,
+                                p - rt * hw + up * hh,
+                                p - rt * hw - up * hh,
+                                p + rt * hw - up * hh,
+                            ];
+                            for k in 0..4 {
+                                r.draw_line(cs[k], cs[(k + 1) % 4], c, true);
+                            }
+                        } else {
+                            r.draw_circle(p, rt, up, l.area_size.x, c, true, 48);
+                        }
+                    }
                     if selected && l.light_type != LightType::Directional as i32 {
                         draw_sphere(r, p, l.range, Color::rgba(c.r, c.g, c.b, 0.55), 48);
                     }

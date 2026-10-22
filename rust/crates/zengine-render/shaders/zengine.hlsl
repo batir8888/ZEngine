@@ -38,6 +38,11 @@ cbuffer FrameCB : register(b0) {
     float4 giMin;
     float4 giMax;
     float4 giParams;
+    // Soft shadows per light: x the light's size (radius; directional: tan of half its angular diameter; 0 hard),
+    // y z near and far plane of its shadow map, w tan of its half field of view.
+    float4 lightSoft[8];
+    float4 cascadeExtent;   // world width of each cascade
+    float4 cascadeDepth;    // depth range of each cascade
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -58,6 +63,11 @@ Texture2D skyTex : register(t3);
 Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
 Texture2D occlusionTex : register(t17);               // R occlusion
 Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
+// The same shadow maps read as plain depth values (a texture is either compared or read in SPIR-V for naga),
+// with a point sampler.
+Texture2DArray<float> shadowMapRaw : register(t25);
+Texture2DArray<float> localShadowMapRaw : register(t26);
+SamplerState samRaw : register(s5);
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
 Texture3D giR : register(t21);                          // light probes per channel: constant, normal x, y, z
 Texture3D giG : register(t22);
@@ -97,11 +107,47 @@ float FogFactor(float dist) {
     return 0.0;
 }
 
+// ---- soft shadows (percentage-closer soft shadows): blockers found around the point give the penumbra width,
+// the shadow is filtered over it; a rotation per pixel turns the sample pattern's banding into fine noise.
+static const float2 ZENGINE_POISSON[16] = {
+    float2(-0.942, -0.399), float2(0.946, -0.769), float2(-0.094, -0.929), float2(0.345, 0.294),
+    float2(-0.916, 0.458), float2(-0.815, -0.879), float2(-0.383, 0.277), float2(0.975, 0.756),
+    float2(0.443, -0.975), float2(0.537, -0.474), float2(-0.265, -0.419), float2(0.792, 0.191),
+    float2(-0.242, 0.997), float2(-0.814, 0.914), float2(0.200, 0.786), float2(0.144, -0.141)
+};
+
+float2x2 ZEngineShadowRotation(float3 wpos) {
+    float a = frac(sin(dot(wpos.xz + wpos.y, float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    float c = cos(a), s = sin(a);
+    return float2x2(c, -s, s, c);
+}
+
+// Directional light (orthographic cascade c): depths are linear over cascadeDepth, uv over cascadeExtent.
+float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, float3 wpos) {
+    float texel = params.z;   // 1 / shadow map size
+    float2x2 rot = ZEngineShadowRotation(wpos);
+    float uvPerDepth = cascadeDepth[c] * tanHalfAngle / max(cascadeExtent[c], 1e-4);
+    float search = clamp(z * uvPerDepth, 2.0 * texel, 48.0 * texel);
+    float blocker = 0, found = 0;
+    [unroll] for (int i = 0; i < 16; ++i) {
+        float2 q = saturate(uv + mul(ZENGINE_POISSON[i], rot) * search);
+        float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
+        if (d < z - bias) { blocker += d; found += 1.0; }
+    }
+    if (found < 0.5) return 1.0;
+    float radius = clamp((z - blocker / found) * uvPerDepth, texel, 48.0 * texel);
+    float sum = 0;
+    [unroll] for (int k = 0; k < 16; ++k)
+        sum += shadowMap.SampleCmpLevelZero(samShadow, float3(uv + mul(ZENGINE_POISSON[k], rot) * radius, c), z - bias);
+    return sum / 16.0;
+}
+
 float SampleCascade(int c, float3 wpos, float3 N) {
     float3 p = wpos + N * (cascadeTexel[c] * 1.5);
     float4 ls = mul(float4(p, 1.0), cascadeVP[c]);
     float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ls.z > 1.0) return 1.0;
+    if (lightSoft[0].x > 0.0) return SoftCascade(c, uv, ls.z, 0.0008, lightSoft[0].x, wpos);
     float t = params.z;
     float sum = 0;
     [unroll] for (int y = -1; y <= 1; ++y)
@@ -138,6 +184,30 @@ int ZEngineCubeFace(float3 d) {
     return d.z > 0 ? 4 : 5;
 }
 
+// Spot or point light (perspective slice): depths become distances through the near and far plane; a light of
+// radius R behind a blocker at distance b casts a penumbra (d - b) R / b wide at a receiver at distance d.
+float SoftLocal(int slice, float2 uv, float z, float4 soft, float3 wpos) {
+    float texel = shadowParams.x;   // 1 / local shadow map size
+    float2x2 rot = ZEngineShadowRotation(wpos);
+    float zn = soft.y, zf = soft.z;
+    float d = zn * zf / max(zf - z * (zf - zn), 1e-5);
+    float uvPerWorld = 1.0 / max(2.0 * soft.w * d, 1e-5);
+    float search = clamp(soft.x * uvPerWorld * 2.0, 2.0 * texel, 48.0 * texel);
+    float blocker = 0, found = 0;
+    [unroll] for (int i = 0; i < 16; ++i) {
+        float2 q = saturate(uv + mul(ZENGINE_POISSON[i], rot) * search);
+        float bz = localShadowMapRaw.SampleLevel(samRaw, float3(q, slice), 0);
+        if (bz < z - 0.00005) { blocker += zn * zf / max(zf - bz * (zf - zn), 1e-5); found += 1.0; }
+    }
+    if (found < 0.5) return 1.0;
+    float b = blocker / found;
+    float radius = clamp((d - b) * soft.x / max(b, 1e-3) * uvPerWorld, texel, 48.0 * texel);
+    float sum = 0;
+    [unroll] for (int k = 0; k < 16; ++k)
+        sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(uv + mul(ZENGINE_POISSON[k], rot) * radius, slice), z - 0.00005);
+    return sum / 16.0;
+}
+
 // Shadow of a spot or point light k (1 = lit). L points from the surface to the light.
 float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
     float4 ls = lightShadow[k];
@@ -151,6 +221,8 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
     float3 ndc = c.xyz / c.w;
     float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ndc.z > 1.0) return 1.0;
+    float4 soft = lightSoft[k];
+    if (soft.x > 0.0) return lerp(1.0, SoftLocal(slice, uv, ndc.z, soft, wpos), ls.y);
     float t = shadowParams.x;
     float sum = 0;
     [unroll] for (int y = -1; y <= 1; ++y)

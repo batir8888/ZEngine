@@ -234,6 +234,10 @@ pub enum LightType {
     Directional = 0,
     Point = 1,
     Spot = 2,
+    /// Area lights (baked only, as in Unity's built-in pipeline): a rectangle of `area_size` or a disc of radius
+    /// `area_size.x`, lighting along the object's forward axis.
+    Rectangle = 3,
+    Disc = 4,
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +256,12 @@ pub struct Light {
     /// How the light takes part in baked lighting (Unity's `LightmapBakeType`): 0 Realtime (not baked), 1 Mixed
     /// (realtime direct light, baked bounces), 2 Baked (direct and bounced light baked, no realtime light).
     pub lightmapping: i32,
+    /// Area lights: width and height (rectangle) or radius in x (disc).
+    pub area_size: Vec2,
+    /// Size of the light for soft shadows (0: hard): the radius of a point or spot light, the angular diameter (degrees)
+    /// of a directional light. Realtime shadows soften with distance from their casters (PCSS); baked ones too.
+    pub shadow_radius: f32,
+    pub shadow_angle: f32,
 }
 
 pub const LIGHTMAPPING_NAMES: [&str; 3] = ["Realtime", "Mixed", "Baked"];
@@ -268,6 +278,9 @@ impl Default for Light {
             shadow_strength: 1.0,
             shadow_bias: 1.0,
             lightmapping: 1,
+            area_size: Vec2::new(1.0, 1.0),
+            shadow_radius: 0.0,
+            shadow_angle: 0.0,
         }
     }
 }
@@ -277,7 +290,7 @@ impl Component for Light {
         "Light"
     }
     fn describe(&mut self, ar: &mut dyn Archive) {
-        const TYPES: &[&str] = &["Directional", "Point", "Spot"];
+        const TYPES: &[&str] = &["Directional", "Point", "Spot", "Rectangle", "Disc"];
         ar.choice(&p("type"), &mut self.light_type, TYPES);
         ar.colour(&p("color"), &mut self.color);
         ar.float(&p_range("intensity", 0.0, 20.0), &mut self.intensity);
@@ -287,6 +300,9 @@ impl Component for Light {
         ar.float(&p_range("shadowStrength", 0.0, 1.0), &mut self.shadow_strength);
         ar.float(&p_range("shadowBias", 0.0, 4.0), &mut self.shadow_bias);
         ar.choice(&p("lightmapping"), &mut self.lightmapping, &LIGHTMAPPING_NAMES);
+        ar.vector2(&p("areaSize"), &mut self.area_size);
+        ar.float(&p_range("shadowRadius", 0.0, 10.0), &mut self.shadow_radius);
+        ar.float(&p_range("shadowAngle", 0.0, 90.0), &mut self.shadow_angle);
     }
 }
 

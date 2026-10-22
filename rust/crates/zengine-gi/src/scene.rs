@@ -45,11 +45,17 @@ pub enum LightMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct BakeLight {
-    /// 0 directional, 1 point, 2 spot.
+    /// 0 directional, 1 point, 2 spot, 3 rectangle, 4 disc.
     pub kind: i32,
     pub position: Vec3,
-    /// The way the light travels (directional and spot).
+    /// The way the light travels (directional and spot; the side area lights light).
     pub direction: Vec3,
+    /// Area lights: the object's right and up axes, and width and height (disc: radius in x).
+    pub right: Vec3,
+    pub up: Vec3,
+    pub area: [f32; 2],
+    /// Soft shadows: the radius of a point or spot light, tan of half the angular diameter of a directional one.
+    pub size: f32,
     /// Colour times intensity.
     pub color: Rgb,
     pub range: f32,
@@ -161,10 +167,19 @@ impl BakeScene {
             if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
                 continue;
             }
+            let rot = scene.rotation(go);
             lights.push(BakeLight {
                 kind: l.light_type,
                 position: scene.position(go),
                 direction: scene.forward(go).normalize(),
+                right: rot.rotate(Vec3::RIGHT),
+                up: rot.rotate(Vec3::UP),
+                area: [l.area_size.x.abs(), l.area_size.y.abs()],
+                size: if l.light_type == 0 {
+                    (l.shadow_angle.clamp(0.0, 90.0) * 0.5 * DEG2RAD).tan()
+                } else {
+                    l.shadow_radius.max(0.0)
+                },
                 color: [l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity],
                 range: l.range,
                 cos_half: (l.spot_angle * 0.5 * DEG2RAD).cos(),
@@ -193,6 +208,9 @@ impl BakeScene {
 }
 
 fn light_mode(l: &Light) -> LightMode {
+    if l.light_type >= 3 {
+        return LightMode::Baked; // area lights are baked only
+    }
     match l.lightmapping {
         1 => LightMode::Mixed,
         2 => LightMode::Baked,

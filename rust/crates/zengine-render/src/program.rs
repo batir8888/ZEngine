@@ -230,6 +230,12 @@ pub struct LayoutOverrides {
     pub non_filtering_samplers: Vec<u32>,
 }
 
+/// Library bindings every program reads without filtering: the shadow maps as plain depth values (`shadowMapRaw`,
+/// `localShadowMapRaw` of zengine.hlsl; soft shadows search them for blockers).
+const RAW_DEPTH_TEXTURES: [u32; 2] = [SRV_BASE + 25, SRV_BASE + 26];
+/// The point sampler they are read with (`samRaw`).
+const RAW_SAMPLERS: [u32; 1] = [SAMPLER_BASE + 5];
+
 fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindGroupLayoutEntry> {
     bindings
         .iter()
@@ -248,7 +254,9 @@ fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindG
                     min_binding_size: None,
                 },
                 BindKind::Texture { dim, sample } => wgpu::BindingType::Texture {
-                    sample_type: if ov.unfilterable_textures.contains(&b.binding) {
+                    sample_type: if ov.unfilterable_textures.contains(&b.binding)
+                        || RAW_DEPTH_TEXTURES.contains(&b.binding)
+                    {
                         wgpu::TextureSampleType::Float { filterable: false }
                     } else {
                         *sample
@@ -258,7 +266,7 @@ fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindG
                 },
                 BindKind::Sampler { comparison } => wgpu::BindingType::Sampler(if *comparison {
                     wgpu::SamplerBindingType::Comparison
-                } else if ov.non_filtering_samplers.contains(&b.binding) {
+                } else if ov.non_filtering_samplers.contains(&b.binding) || RAW_SAMPLERS.contains(&b.binding) {
                     wgpu::SamplerBindingType::NonFiltering
                 } else {
                     wgpu::SamplerBindingType::Filtering
