@@ -147,6 +147,11 @@ pub struct Engine {
     pub fixed_time: Cell<f64>,
     /// Frame time before the time scale (Time.unscaledDeltaTime when paused).
     pub last_real_delta: Cell<f32>,
+    /// Time.captureDeltaTime: > 0 makes every frame advance by exactly this much, whatever the real frame time
+    /// (recording). Reset when play mode ends.
+    pub capture_delta_time: Cell<f32>,
+    /// ScreenCapture.CaptureScreenshot: files the host writes with the next rendered game frame.
+    pub screenshot_requests: RefCell<Vec<PathBuf>>,
 
     // --- input / screen (set by the host application) -----------------------------------------------------------
     pub input_enabled: Cell<bool>,
@@ -306,6 +311,8 @@ impl Engine {
             unscaled_time: Cell::new(0.0),
             fixed_time: Cell::new(0.0),
             last_real_delta: Cell::new(0.0),
+            capture_delta_time: Cell::new(0.0),
+            screenshot_requests: RefCell::new(Vec::new()),
             input_enabled: Cell::new(true),
             input_origin: Cell::new(Vec2::new(0.0, 0.0)),
             input_scale: Cell::new(1.0),
@@ -1076,6 +1083,8 @@ impl Engine {
         }
         self.navigation.borrow_mut().clear();
         self.physics_2d.borrow_mut().shutdown();
+        self.capture_delta_time.set(0.0);
+        self.screenshot_requests.borrow_mut().clear();
         zengine_tilemap::library::clear_transient(); // tiles created by scripts during play
         self.run_reset_hooks(); // UI Toolkit elements scripts created and never attached
         let ready = self.scripts.ready();
@@ -1144,9 +1153,44 @@ impl Engine {
         *self.ui.borrow_mut().documents_mut() = docs;
     }
 
+    /// Writes the queued screenshots from a rendered game frame (`rgba`: `width` x `height`, top row first).
+    pub fn save_screenshots(paths: &[PathBuf], width: u32, height: u32, rgba: &[u8]) {
+        for p in paths {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if !zengine_assets::save_png(p, width, height, rgba) {
+                log_error!("ScreenCapture: could not write {}", p.display());
+            }
+        }
+    }
+
+    /// Queues a ScreenCapture.CaptureScreenshot of the next game frame. A relative path is taken from the project
+    /// folder in the editor and from the working directory in a player, as in Unity.
+    pub fn request_screenshot(&self, path: &str, super_size: i32) {
+        if super_size > 1 {
+            log_warn!("ScreenCapture.CaptureScreenshot: superSize {super_size} is not supported; capturing at 1x");
+        }
+        let p = Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else if self.is_editor() {
+            self.project_root().join(p)
+        } else {
+            std::env::current_dir().map_or_else(|_| p.to_path_buf(), |d| d.join(p))
+        };
+        self.screenshot_requests.borrow_mut().push(full);
+    }
+
+    /// The screenshot files queued since the last call (the host renders the game frame, then writes them).
+    pub fn take_screenshot_requests(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.screenshot_requests.borrow_mut())
+    }
+
     /// Advances the simulation (no-op unless playing). `real_dt` in seconds.
     pub fn tick(&self, real_dt: f32) {
-        let mut real_dt = real_dt;
+        let capture = self.capture_delta_time.get();
+        let mut real_dt = if capture > 0.0 { capture } else { real_dt };
         self.last_real_delta.set(real_dt);
         let mut run = self.state.get() == PlayState::Playing;
         if self.state.get() == PlayState::Paused && self.step_requested.get() {

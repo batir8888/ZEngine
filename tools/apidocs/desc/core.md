@@ -792,6 +792,33 @@ smoothDeltaTime: Сглаженная длительность кадра; в т
 timeAsDouble: Значение `time` в `double` (точность — как у `float`).
 # public static float realtimeSinceStartup { get; }
 realtimeSinceStartup: Реальное время в секундах с запуска процесса.
+# public static float captureDeltaTime { get; set; }
+captureDeltaTime: Для записи кадров: если больше 0, каждый кадр продвигает игровое время ровно на это значение, сколько бы он ни занял на самом деле (кадры записи идут с постоянным шагом). 0 (по умолчанию) — реальное время. Сбрасывается при выходе из Play.
+# public static int captureFramerate { get; set; }
+captureFramerate: То же, что `captureDeltaTime`, в кадрах в секунду: 30 задаёт шаг 1/30 с, 0 выключает.
+
+@@ ZEngine.ScreenCapture
+# static class ScreenCapture
+summary: Снимки игрового экрана в PNG.
+remarks: Снимок пишется после отрисовки текущего кадра (вместе с UI). В редакторе снимается окно Game (пока оно скрыто, запрос ждёт); в плеере — кадр игры. Для записи последовательности кадров задайте `Time.captureFramerate` и снимайте каждый кадр, либо запустите плеер с `--record <папка>`.
+example: Снимок по клавише
+```csharp
+using ZEngine;
+
+public class Screenshotter : MonoBehaviour
+{
+    int n;
+
+    void Update()
+    {
+        if (Input.GetKeyDown(KeyCode.F12))
+            ScreenCapture.CaptureScreenshot($"Screenshots/shot_{++n}.png");
+    }
+}
+```
+members:
+# public static void CaptureScreenshot(string filename, int superSize = 1)
+CaptureScreenshot: Записывает следующий отрисованный кадр в PNG-файл `filename`. Относительный путь берётся от папки проекта в редакторе и от рабочей папки в плеере; недостающие папки создаются. `superSize` больше 1 не поддерживается (предупреждение, снимок в 1x). Выделенный сервер ничего не рисует и файлов не пишет.
 
 @@ ZEngine.Debug
 # static class Debug
