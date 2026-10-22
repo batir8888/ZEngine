@@ -1,0 +1,15 @@
+//! The integration tests of zengine-render in one executable: each file here is a module, so the dependencies
+//! are linked once rather than once per file (cargo makes every top-level file of `tests/` its own binary).
+
+mod builtin_shaders;
+mod draw_list;
+mod frame_debugger;
+mod lighting;
+mod particles;
+mod render;
+mod shadergraph;
+mod shaders;
+mod skinning;
+mod sprites;
+mod tilemap;
+mod ui_batching;

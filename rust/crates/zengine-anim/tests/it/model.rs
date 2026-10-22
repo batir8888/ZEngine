@@ -20,8 +20,7 @@ use zengine_scene::components::{
 };
 use zengine_scene::{Component, Scene};
 
-mod common;
-use common::build_gltf;
+use crate::common::build_gltf;
 
 fn near(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() < eps

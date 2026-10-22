@@ -1,6 +1,6 @@
 //! UI Toolkit timings on an editor-sized tree (an inspector: a scroll view of foldouts with fields, dark theme).
 //! Ignored by default; run with
-//! `cargo test --release -p zengine-ui --test uitk_bench -- --ignored --nocapture`.
+//! `cargo test --release -p zengine-ui --test it uitk_bench -- --ignored --nocapture`.
 
 use std::path::PathBuf;
 use std::time::Instant;
