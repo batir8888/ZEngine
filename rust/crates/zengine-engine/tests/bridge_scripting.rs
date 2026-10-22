@@ -333,6 +333,10 @@ public class GapProbe : MonoBehaviour
         skin.color = new Color(1f, 0f, 0f, 1f);
         new GameObject("Gap4:" + bones.Length + ":" + (bones[0] == a.transform) + ":" + (bones[1] == null) + ":"
                        + (bones[2] == b.transform) + ":" + (GetComponent<Renderer>() == skin) + ":" + skin.color.g);
+
+        Time.captureFramerate = 50;
+        new GameObject("Gap5:" + (Mathf.Abs(Time.captureDeltaTime - 0.02f) < 1e-6f) + ":" + Time.captureFramerate);
+        ScreenCapture.CaptureScreenshot("Shots/probe.png");
     }
 }
 "#;
@@ -354,9 +358,15 @@ fn character_and_renderers(e: &Engine, root: &Path) {
     }
     assert!(e.enter_play());
     tick(e, 4, DT);
-    for n in ["Gap1:True:True:True", "Gap2:True:None:False", "Gap3:True", "Gap4:3:True:True:True:True:0"] {
+    for n in
+        ["Gap1:True:True:True", "Gap2:True:None:False", "Gap3:True", "Gap4:3:True:True:True:True:0", "Gap5:True:50"]
+    {
         assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Gap")).collect::<Vec<_>>());
     }
+    // Recording: the frame after captureFramerate = 50 advanced 1/50 s; the screenshot waits for the host.
+    assert!((e.delta_time.get() - 0.02).abs() < 1e-6, "{}", e.delta_time.get());
+    let shots = e.take_screenshot_requests();
+    assert!(shots.len() == 1 && shots[0].ends_with("Shots/probe.png"), "{shots:?}");
     e.exit_play();
 }
 

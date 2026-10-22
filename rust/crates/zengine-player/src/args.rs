@@ -3,6 +3,7 @@
 //! ```text
 //! zengine_player [--project <dir>] [--scene <path>] [--compile]
 //!              [--headless] [--frames N] [--screenshot out.png] [--width W] [--height H]
+//!              [--record <dir> [--record-fps N]]   (every frame as <dir>/frame_000001.png..., game time at N fps)
 //!              [--server | -batchmode -nographics] [--tickrate N]
 //!              [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
 //!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: unlimited)
@@ -34,6 +35,10 @@ pub struct Args {
     pub frames: i32,
     /// PNG written after the last frame (with `--frames`).
     pub screenshot: PathBuf,
+    /// Folder for a recording: every rendered frame as a numbered PNG; empty = no recording.
+    pub record: PathBuf,
+    /// Frames per second of the recording: game time advances 1 / N per frame (Time.captureFramerate).
+    pub record_fps: i32,
     pub width: i32,
     pub height: i32,
     /// Benchmark result file (JSON); empty = no benchmark.
@@ -68,6 +73,8 @@ impl Args {
             compile: false,
             frames: -1,
             screenshot: PathBuf::new(),
+            record: PathBuf::new(),
+            record_fps: 30,
             width: 1280,
             height: 720,
             bench: PathBuf::new(),
@@ -113,6 +120,8 @@ impl Args {
                 "--compile" => a.compile = true,
                 "--frames" => int(&mut it, &mut a.frames),
                 "--screenshot" => a.screenshot = next(&mut it).into(),
+                "--record" => a.record = next(&mut it).into(),
+                "--record-fps" => int(&mut it, &mut a.record_fps),
                 "--width" => int(&mut it, &mut a.width),
                 "--height" => int(&mut it, &mut a.height),
                 "--bench" => a.bench = next(&mut it).into(),
