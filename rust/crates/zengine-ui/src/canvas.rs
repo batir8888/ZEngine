@@ -158,6 +158,83 @@ fn tint(c: Color, t: Color) -> Color {
     Color::rgba(c.r * t.r, c.g * t.g, c.b * t.b, c.a * t.a)
 }
 
+/// Most quads a tiled image makes; beyond that its tiles stretch instead (a tiny sprite on a huge rect).
+const MAX_TILES: usize = 4096;
+
+/// Spans of `start..end` covered by tiles of `size`, from the start, with the fraction of a tile each one shows (the
+/// last one may be cut). A non-positive `size` gives one stretched span.
+fn tile_spans(start: f32, end: f32, size: f32) -> Vec<(f32, f32, f32)> {
+    if size <= 1e-6 || end - start <= size {
+        return vec![(start, end, if size > 1e-6 { (end - start) / size } else { 1.0 })];
+    }
+    let mut spans = Vec::new();
+    let mut a = start;
+    while a < end - 1e-4 {
+        let b = (a + size).min(end);
+        spans.push((a, b, (b - a) / size));
+        a = b;
+    }
+    spans
+}
+
+/// A sliced or tiled image (Unity's `Image.Type.Sliced` / `Tiled`): the sprite's border (texture import settings, in
+/// source pixels) keeps the corners at their size; sliced stretches the edges and the middle, tiled repeats them at
+/// the sprite's size. Borders larger than the rect shrink to fit it. `rect` is x0, y0, x1, y1 in element space.
+fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIImage, rect: [f32; 4], color: Color) {
+    let [x0, y0, x1, y1] = rect;
+    let (sw, sh) = (
+        if tex.source_width > 0 { tex.source_width } else { tex.width }.max(1) as f32,
+        if tex.source_height > 0 { tex.source_height } else { tex.height }.max(1) as f32,
+    );
+    let [l, b, r, t] = tex.sprite_border.map(|v| v.max(0) as f32);
+    let (l, r) = if l + r > sw { (l * sw / (l + r), r * sw / (l + r)) } else { (l, r) };
+    let (b, t) = if b + t > sh { (b * sh / (b + t), t * sh / (b + t)) } else { (b, t) };
+    let ppu = img.pixels_per_unit_multiplier.max(0.01);
+    // Borders in element units, shrunk together when the rect is smaller than they are.
+    let fit = |lo: f32, hi: f32, size: f32| {
+        let (lo, hi) = (lo / ppu, hi / ppu);
+        if lo + hi > size && lo + hi > 0.0 { (lo * size / (lo + hi), hi * size / (lo + hi)) } else { (lo, hi) }
+    };
+    let (bl, br) = fit(l, r, (x1 - x0).max(0.0));
+    let (bb, bt) = fit(b, t, (y1 - y0).max(0.0));
+    let xs = [x0, x0 + bl, x1 - br, x1];
+    let ys = [y0, y0 + bb, y1 - bt, y1];
+    // Texture coordinates at those lines (v = 0 is the top row of the image).
+    let us = [0.0, l / sw, 1.0 - r / sw, 1.0];
+    let vs = [1.0, 1.0 - b / sh, t / sh, 0.0];
+    let mut tiled = img.image_type == UIImage::TILED;
+    let (tile_w, tile_h) = ((sw - l - r) / ppu, (sh - b - t) / ppu);
+    if tiled {
+        let count = |len: f32, size: f32| if size > 1e-6 { (len / size).ceil().max(1.0) as usize } else { 1 };
+        let (nx, ny) = (count(xs[2] - xs[1], tile_w), count(ys[2] - ys[1], tile_h));
+        tiled = nx.saturating_mul(ny) + 2 * (nx + ny) <= MAX_TILES;
+    }
+    for j in 0..3 {
+        for i in 0..3 {
+            if i == 1 && j == 1 && !img.fill_center {
+                continue;
+            }
+            if xs[i + 1] - xs[i] <= 1e-6 || ys[j + 1] - ys[j] <= 1e-6 {
+                continue;
+            }
+            let x_spans =
+                if tiled && i == 1 { tile_spans(xs[1], xs[2], tile_w) } else { vec![(xs[i], xs[i + 1], 1.0)] };
+            let y_spans =
+                if tiled && j == 1 { tile_spans(ys[1], ys[2], tile_h) } else { vec![(ys[j], ys[j + 1], 1.0)] };
+            for &(ya, yb, fy) in &y_spans {
+                // Tiles grow from the bottom: a cut tile shows its lower part.
+                let v_bottom = vs[j];
+                let v_top = vs[j] + (vs[j + 1] - vs[j]) * fy;
+                for &(xa, xb, fx) in &x_spans {
+                    let u_right = us[i] + (us[i + 1] - us[i]) * fx;
+                    let p = n.rect_corners(xa, ya, xb, yb);
+                    add_quad(out, Some(tex.clone()), &p, us[i], v_top, u_right, v_bottom, color);
+                }
+            }
+        }
+    }
+}
+
 /// Lays out canvases, produces their draw data and handles pointer interaction (C++ `UISystem`).
 #[derive(Default)]
 pub struct UiSystem {
@@ -310,6 +387,12 @@ impl UiSystem {
             let data = &entry.data;
             if let Some(img) = data.downcast_ref::<UIImage>() {
                 let tex = if img.sprite.is_empty() { None } else { db.load_texture(&img.sprite) };
+                if matches!(img.image_type, UIImage::SLICED | UIImage::TILED)
+                    && let Some(t) = &tex
+                {
+                    emit_bordered(n, out, t, img, [x0, y0, x1, y1], tint(img.color, tint_color));
+                    continue;
+                }
                 let fill = clamp(img.fill_amount, 0.0, 1.0);
                 if fill <= 0.0 {
                     continue;

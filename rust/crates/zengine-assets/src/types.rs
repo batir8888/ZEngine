@@ -81,6 +81,8 @@ pub struct TextureImportSettings {
     pub max_size: i32,
     /// 0 none (RGBA8), 1 normal (BC1, or BC3 when the image has alpha; sizes multiple of 4).
     pub compression: i32,
+    /// Sprites: the 9-slice border in source pixels, left, bottom, right, top (Unity's `spriteBorder`).
+    pub sprite_border: [i32; 4],
 }
 
 impl Default for TextureImportSettings {
@@ -94,6 +96,7 @@ impl Default for TextureImportSettings {
             aniso: 8,
             max_size: 8192,
             compression: 0,
+            sprite_border: [0; 4],
         }
     }
 }
@@ -119,6 +122,10 @@ impl TextureImportSettings {
         j.insert("anisoLevel".into(), self.aniso.into());
         j.insert("maxSize".into(), self.max_size.into());
         j.insert("compression".into(), if self.compression == 1 { "Normal" } else { "None" }.into());
+        // Only when set: the settings hash keys the import cache, and textures without a border keep theirs.
+        if self.sprite_border != [0; 4] {
+            j.insert("spriteBorder".into(), self.sprite_border.to_vec().into());
+        }
         Json::Object(j)
     }
 
@@ -139,6 +146,11 @@ impl TextureImportSettings {
         s.aniso = int("anisoLevel", s.aniso).clamp(1, 16);
         s.max_size = int("maxSize", s.max_size).clamp(32, 16384);
         s.compression = pick("compression", &["None", "Normal"], s.compression);
+        if let Some(b) = o.get("spriteBorder").and_then(Json::as_array) {
+            for (i, v) in b.iter().take(4).enumerate() {
+                s.sprite_border[i] = v.as_i64().map_or(0, |v| v.clamp(0, 1 << 16) as i32);
+            }
+        }
         s
     }
 }
@@ -181,6 +193,8 @@ pub struct Texture {
     pub format: TextureFormat,
     /// Compressed textures: the mip chain (level 0 first; mipmaps were made on import).
     pub mips: Vec<Vec<u8>>,
+    /// 9-slice border in source pixels (left, bottom, right, top), from the import settings.
+    pub sprite_border: [i32; 4],
 }
 
 impl Default for Texture {
@@ -199,6 +213,7 @@ impl Default for Texture {
             rgba: Vec::new(),
             format: TextureFormat::Rgba8,
             mips: Vec::new(),
+            sprite_border: [0; 4],
         }
     }
 }
