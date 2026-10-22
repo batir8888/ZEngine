@@ -113,3 +113,68 @@ fn probes_reflect_what_they_captured() {
     scene.get_as_mut::<ReflectionProbe>(pid).unwrap().center = Vec3::new(40.0, 0.0, 0.0);
     assert_eq!(floor(&mut r, &mut db, &mut scene), 0);
 }
+
+#[test]
+fn baked_light_probes_light_what_is_inside_them() {
+    use zengine_gi::{LightingData, ProbeGrid};
+    use zengine_math::Aabb;
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    // A project with baked lighting: red ambient light in a box around the origin.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let red = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let data = LightingData {
+        probe_grids: vec![ProbeGrid {
+            bounds: Aabb { min: Vec3::new(-2.0, -2.0, -2.0), max: Vec3::new(2.0, 2.0, 2.0) },
+            counts: [2, 2, 2],
+            probes: vec![red; 8],
+        }],
+    };
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let lighting = db.ref_from_path("Assets/Main.lighting");
+    assert!(!lighting.is_empty());
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+
+    let mut scene = Scene::new();
+    scene.settings.ambient = Color::rgba(0.5, 0.5, 0.5, 1.0);
+    // Two white cubes: one inside the probes' box, one far outside; no lights, only ambient light.
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::new(-0.5, 0.0, 0.0), Vec3::new(0.8, 0.8, 0.8));
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::new(8.0, 0.0, 6.0), Vec3::new(3.0, 3.0, 3.0));
+    let eye = Vec3::new(0.0, 0.0, -6.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(1.5, 0.0, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(70.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(W, H);
+    let mut shot = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        r.readback_rgba(&rt).unwrap()
+    };
+    let at = |px: &[u8], x: f32, y: f32| {
+        let (cx, cy) = ((x * W as f32) as usize, (y * H as f32) as usize);
+        let i = (cy * W as usize + cx) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    let grey = shot(&mut r, &mut db, &mut scene);
+    let (inside, outside) = (at(&grey, 0.33, 0.5), at(&grey, 0.85, 0.5));
+    assert!(inside[0] > 40 && (inside[0] as i32 - inside[1] as i32).abs() < 8, "unbaked: grey {inside:?}");
+    scene.settings.lighting_data = lighting;
+    let baked = shot(&mut r, &mut db, &mut scene);
+    let (inside, far) = (at(&baked, 0.33, 0.5), at(&baked, 0.85, 0.5));
+    // Red ambient light (the grey sky still shows in the specular reflection).
+    assert!(inside[0] > 100 && inside[0] as i32 > 4 * inside[1] as i32, "inside the probes: red {inside:?}");
+    assert_eq!(far, outside, "outside the probes' box nothing changes");
+}

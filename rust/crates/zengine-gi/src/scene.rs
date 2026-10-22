@@ -1,0 +1,201 @@
+//! The scene as the baker sees it: static geometry (Contribute GI objects) in world space with a diffuse colour
+//! and emission per triangle, the lights and the ambient light, with the conventions of the realtime shaders (light
+//! colours times intensity as they are, material colours made linear with a 2.2 gamma).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_math::{Aabb, Color, DEG2RAD, Vec3};
+use zengine_scene::components::{Light, MeshRenderer};
+use zengine_scene::{Scene, static_flags};
+
+use crate::bvh::{Bvh, Triangle};
+
+/// An RGB value (linear).
+pub type Rgb = [f32; 3];
+
+pub fn to_linear(c: f32) -> f32 {
+    c.max(0.0).powf(2.2)
+}
+
+pub fn linear(c: Color) -> Rgb {
+    [to_linear(c.r), to_linear(c.g), to_linear(c.b)]
+}
+
+/// What a triangle reflects and emits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Surface {
+    /// Diffuse reflectance (metals reflect none diffusely).
+    pub albedo: Rgb,
+    pub emission: Rgb,
+    pub double_sided: bool,
+}
+
+/// How a light takes part in baking (Unity's `LightmapBakeType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightMode {
+    /// Lights in real time only: no baked light at all.
+    Realtime,
+    /// Real-time direct light, baked bounced light.
+    Mixed,
+    /// Direct and bounced light baked (no real-time light on static objects).
+    Baked,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BakeLight {
+    /// 0 directional, 1 point, 2 spot.
+    pub kind: i32,
+    pub position: Vec3,
+    /// The way the light travels (directional and spot).
+    pub direction: Vec3,
+    /// Colour times intensity.
+    pub color: Rgb,
+    pub range: f32,
+    pub cos_half: f32,
+    pub shadows: bool,
+    pub mode: LightMode,
+}
+
+pub struct BakeScene {
+    pub bvh: Bvh,
+    /// Per triangle: vertex normals and surface index.
+    pub normals: Vec<[Vec3; 3]>,
+    pub surface_of: Vec<u32>,
+    pub surfaces: Vec<Surface>,
+    pub lights: Vec<BakeLight>,
+    /// The scene's ambient colour as the shaders see it (times intensity, linear).
+    pub ambient: Rgb,
+}
+
+/// The average colour of a texture (linear when it is colour data).
+fn average(t: &Texture) -> Rgb {
+    if t.rgba.is_empty() {
+        return [1.0; 3];
+    }
+    let mut s = [0f64; 3];
+    let n = t.rgba.len() / 4;
+    for p in t.rgba.as_chunks::<4>().0 {
+        for c in 0..3 {
+            let v = p[c] as f32 / 255.0;
+            s[c] += if t.srgb { to_linear(v) } else { v } as f64;
+        }
+    }
+    s.map(|v| (v / n.max(1) as f64) as f32)
+}
+
+impl BakeScene {
+    /// The static geometry of `scene` (MeshRenderers on objects marked Contribute GI, skinned meshes left out), its
+    /// lights and ambient light.
+    pub fn from_scene(db: &mut AssetDatabase, scene: &Scene) -> BakeScene {
+        let mut tris = Vec::new();
+        let mut normals = Vec::new();
+        let mut surface_of = Vec::new();
+        let mut surfaces: Vec<Surface> = Vec::new();
+        let mut surface_index: HashMap<(usize, [u32; 4]), u32> = HashMap::new();
+        let mut texture_avg: HashMap<String, Rgb> = HashMap::new();
+        let default_mat = db.load_material("builtin:Default");
+        for (id, mr) in scene.iter::<MeshRenderer>() {
+            let Some(go) = scene.component_owner(id) else { continue };
+            let static_gi = scene.get(go).is_some_and(|g| g.static_flags & static_flags::CONTRIBUTE_GI != 0);
+            if !static_gi || !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            let Some(mesh) = db.load_mesh(&mr.mesh) else { continue };
+            if mesh.is_skinned() {
+                continue;
+            }
+            let mat: Option<Arc<Material>> =
+                if mr.material.is_empty() { default_mat.clone() } else { db.load_material(&mr.material) };
+            let Some(mat) = mat else { continue };
+            let key = (Arc::as_ptr(&mat) as usize, [mr.tint.r, mr.tint.g, mr.tint.b, 0.0].map(f32::to_bits));
+            let surface = match surface_index.get(&key) {
+                Some(&s) => s,
+                None => {
+                    let mut tex = |r: &str| -> Rgb {
+                        if r.is_empty() {
+                            return [1.0; 3];
+                        }
+                        *texture_avg
+                            .entry(r.to_owned())
+                            .or_insert_with(|| db.load_texture(r).map_or([1.0; 3], |t| average(&t)))
+                    };
+                    let tint =
+                        Color::rgba(mat.color.r * mr.tint.r, mat.color.g * mr.tint.g, mat.color.b * mr.tint.b, 1.0);
+                    let (c, a) = (linear(tint), tex(&mat.albedo_map));
+                    let (e, em) = (linear(mat.emission), tex(&mat.emission_map));
+                    let unlit = mat.shader == "Unlit";
+                    let diffuse = if unlit { 0.0 } else { 1.0 - mat.metallic.clamp(0.0, 1.0) };
+                    // Unlit surfaces glow with their colour (they are not lit, so they cannot reflect).
+                    let glow = if unlit { [c[0] * a[0], c[1] * a[1], c[2] * a[2]] } else { [0.0; 3] };
+                    let s = Surface {
+                        albedo: [0, 1, 2].map(|k| (c[k] * a[k] * diffuse).min(0.98)),
+                        emission: [0, 1, 2].map(|k| e[k] * em[k] + glow[k]),
+                        double_sided: mat.double_sided,
+                    };
+                    surfaces.push(s);
+                    let i = (surfaces.len() - 1) as u32;
+                    surface_index.insert(key, i);
+                    i
+                }
+            };
+            let world = scene.local_to_world(go);
+            let normal_m = world.inverse().transposed();
+            for t in mesh.indices.as_chunks::<3>().0 {
+                let v = t.map(|i| &mesh.vertices[i as usize]);
+                let p = v.map(|v| world.transform_point(v.position));
+                let mut n = v.map(|v| normal_m.transform_dir(v.normal).normalize());
+                if n.iter().any(|n| !n.x.is_finite() || n.length() < 0.5) {
+                    let g = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+                    n = [g; 3];
+                }
+                tris.push(Triangle { p });
+                normals.push(n);
+                surface_of.push(surface);
+            }
+        }
+        let mut lights = Vec::new();
+        for (id, l) in scene.iter::<Light>() {
+            let Some(go) = scene.component_owner(id) else { continue };
+            if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            lights.push(BakeLight {
+                kind: l.light_type,
+                position: scene.position(go),
+                direction: scene.forward(go).normalize(),
+                color: [l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity],
+                range: l.range,
+                cos_half: (l.spot_angle * 0.5 * DEG2RAD).cos(),
+                shadows: l.shadows,
+                mode: light_mode(l),
+            });
+        }
+        let st = &scene.settings;
+        let i = st.ambient_intensity;
+        let ambient = [to_linear(st.ambient.r * i), to_linear(st.ambient.g * i), to_linear(st.ambient.b * i)];
+        BakeScene { bvh: Bvh::new(tris), normals, surface_of, surfaces, lights, ambient }
+    }
+
+    /// Everything the baker can hit.
+    pub fn bounds(&self) -> Aabb {
+        self.bvh.bounds()
+    }
+
+    /// The ambient light coming from `dir` where nothing is in the way: chosen so that an open probe gets exactly
+    /// the realtime ambient term, ambient * (0.8 + 0.2 n.y) (a light 0.8 + k y averages to 0.8 + (2k / 3) n.y over a
+    /// cosine lobe in the first two bands).
+    pub fn sky(&self, dir: Vec3) -> Rgb {
+        let k = 0.8 + 0.3 * dir.y;
+        self.ambient.map(|c| c * k)
+    }
+}
+
+fn light_mode(l: &Light) -> LightMode {
+    match l.lightmapping {
+        1 => LightMode::Mixed,
+        2 => LightMode::Baked,
+        _ => LightMode::Realtime,
+    }
+}

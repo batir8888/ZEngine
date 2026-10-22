@@ -971,6 +971,55 @@ impl EditorApp {
         *density.kind().format.borrow_mut() = "%.4f".into();
         f.show_if(density, |a| a.scene().settings.fog_mode == 2);
         f.end();
+        f.begin_section("Global Illumination", true);
+        f.note(
+            "Generate Lighting bakes the light probes of the scene's ProbeVolumes from its static objects (Contribute \
+             GI): bounced light of Mixed and Baked lights, emissive surfaces and occluded ambient light, plus the \
+             direct light of Baked lights. The views update after each pass.",
+        );
+        f.number(
+            "Samples per probe",
+            true,
+            |a| a.lighting_window.settings.probe_samples as f64,
+            |a, v| a.lighting_window.settings.probe_samples = v.clamp(16.0, 65536.0) as u32,
+        );
+        f.number(
+            "Bounces",
+            true,
+            |a| a.lighting_window.settings.bounces as f64,
+            |a, v| a.lighting_window.settings.bounces = v.clamp(0.0, 8.0) as u32,
+        );
+        f.progress(
+            |a| a.lighting_window.job.as_ref().map_or(0.0, |j| j.progress()),
+            Some(Box::new(|a: &mut EditorApp| a.lighting_bake_status())),
+        );
+        f.begin_row("");
+        let generate = f.btn("Generate Lighting", |a| a.generate_lighting(), "");
+        f.enable_if(generate, |a| a.lighting_window.job.as_ref().is_none_or(|j| !j.is_running()));
+        let cancel = f.btn(
+            "Cancel",
+            |a| {
+                if let Some(j) = a.lighting_window.job.as_ref() {
+                    j.cancel();
+                }
+            },
+            "",
+        );
+        f.enable_if(cancel, |a| a.lighting_window.job.as_ref().is_some_and(|j| j.is_running()));
+        let resume = f.btn(
+            "Resume",
+            |a| {
+                if let Some(j) = a.lighting_window.job.as_mut() {
+                    j.resume();
+                }
+            },
+            "",
+        );
+        f.enable_if(resume, |a| a.lighting_window.job.as_ref().is_some_and(|j| !j.is_running() && !j.is_done()));
+        let clear = f.btn("Clear Baked Data", |a| a.clear_baked_lighting(), "");
+        f.enable_if(clear, |a| !a.scene().settings.lighting_data.is_empty());
+        f.end();
+        f.end();
         f.begin_section("Reflection Probes", true);
         f.note(
             "Baked probes capture the objects marked Reflection Probe Static once; bake them again after changing \

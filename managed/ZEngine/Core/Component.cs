@@ -284,7 +284,16 @@ namespace ZEngine
         public float shadowStrength { get => Native.GetFloat(id, "shadowStrength", 1f); set => Native.SetFloat(id, "shadowStrength", value); }
         // Normal-offset scale of spot and point shadows in shadow-map texels.
         public float shadowBias { get => Native.GetFloat(id, "shadowBias", 1f); set => Native.SetFloat(id, "shadowBias", value); }
+        // How the light takes part in baked lighting: Realtime (not baked), Mixed (realtime direct light, baked
+        // bounces) or Baked (direct and bounced light baked, no realtime light).
+        public LightmapBakeType lightmapBakeType
+        {
+            get => Native.GetInt(id, "lightmapping", 1) switch { 0 => LightmapBakeType.Realtime, 2 => LightmapBakeType.Baked, _ => LightmapBakeType.Mixed };
+            set => Native.SetInt(id, "lightmapping", value switch { LightmapBakeType.Realtime => 0, LightmapBakeType.Baked => 2, _ => 1 });
+        }
     }
+
+    public enum LightmapBakeType { Mixed = 1, Baked = 2, Realtime = 4 }
 
     // What the mesh renderers share (GetComponent<Renderer>() finds either kind).
     public abstract class Renderer : Behaviour

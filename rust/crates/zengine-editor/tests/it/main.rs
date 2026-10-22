@@ -11,6 +11,7 @@ mod dock;
 mod exit;
 mod frame_debugger;
 mod gui;
+mod lighting;
 mod scene_views;
 mod tools;
 mod widgets;

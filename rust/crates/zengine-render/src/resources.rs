@@ -327,6 +327,8 @@ pub struct Fallbacks {
     pub depth: View,
     /// A black cube array (no reflection probes).
     pub cube_array: View,
+    /// A black 3D texture (no light probe grid).
+    pub volume: View,
 }
 
 impl Fallbacks {
@@ -391,6 +393,24 @@ impl Fallbacks {
                 ..Default::default()
             }))
         };
+        let volume = {
+            let t = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("fallback volume"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0; 4],
+            );
+            View::new(t.create_view(&Default::default()))
+        };
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fallback depth"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -429,6 +449,28 @@ impl Fallbacks {
             })),
             depth: View::new(depth_tex.create_view(&Default::default())),
             cube_array,
+            volume,
         }
     }
+}
+
+/// An f32 as IEEE half-precision bits (round to nearest; out of range becomes infinity, tiny values zero).
+pub fn f16_bits(f: f32) -> u16 {
+    let b = f.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let man = b & 0x7f_ffff;
+    if exp >= 31 {
+        return sign | 0x7c00 | if f.is_nan() { 0x200 } else { 0 };
+    }
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (man | 0x80_0000) >> (1 - exp);
+        return sign | ((m + 0x1000) >> 13) as u16;
+    }
+    let h = ((exp as u32) << 10) | (man >> 13);
+    let round = (man >> 12) & 1;
+    sign | (h + round) as u16
 }

@@ -34,6 +34,10 @@ cbuffer FrameCB : register(b0) {
     float4 probePos[4];
     float4 probeParams[4];
     float4 probeCount;
+    // Baked light probe grid: box (giMin.w = probe spacing), giParams x on, yzw probes along x, y, z.
+    float4 giMin;
+    float4 giMax;
+    float4 giParams;
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -53,6 +57,9 @@ Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
 Texture2D occlusionTex : register(t17);               // R occlusion
 Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
+Texture3D giR : register(t21);                          // light probes per channel: constant, normal x, y, z
+Texture3D giG : register(t22);
+Texture3D giB : register(t23);
 SamplerState samLinear : register(s0);
 SamplerComparisonState samShadow : register(s1);
 SamplerState samProbe : register(s3);
@@ -194,6 +201,22 @@ float3 ZEngineAmbient(float3 N) {
     return ToLinear(ambient.rgb) * (0.6 + 0.4 * hemi);
 }
 
+// The ambient light at wpos: from the baked light probe grid inside it (fading out over one probe spacing
+// outside), else the scene's ambient light.
+float3 ZEngineAmbientAt(float3 N, float3 wpos) {
+    float3 a = ZEngineAmbient(N);
+    if (giParams.x < 0.5) return a;
+    float3 inside = min(wpos - giMin.xyz, giMax.xyz - wpos);
+    float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin.w, 1e-3));
+    if (w <= 0.0) return a;
+    float3 n = giParams.yzw;
+    float3 uvw = (saturate((wpos - giMin.xyz) / max(giMax.xyz - giMin.xyz, 1e-4)) * (n - 1.0) + 0.5) / n;
+    float4 nn = float4(1.0, N);
+    float3 baked = float3(dot(giR.SampleLevel(samProbe, uvw, 0), nn), dot(giG.SampleLevel(samProbe, uvw, 0), nn),
+                          dot(giB.SampleLevel(samProbe, uvw, 0), nn));
+    return lerp(a, max(baked, 0.0), w);
+}
+
 // ---- physically based shading (metallic / roughness, GGX) -----------------------------------------------
 static const float ZENGINE_PI = 3.14159265;
 
@@ -276,7 +299,7 @@ float3 ZEnginePBR(float3 albedo, float metallic, float roughness, float ao, floa
     float3 R = reflect(-V, N);
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
     float3 ambientSpec = ZEngineReflection(R, roughness, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
-    return albedo * (1.0 - metallic) * (ZEngineAmbient(N) * ao + diffuse) + spec + ambientSpec;
+    return albedo * (1.0 - metallic) * (ZEngineAmbientAt(N, wpos) * ao + diffuse) + spec + ambientSpec;
 }
 
 // Lit color of a surface (albedo in linear space) with ambient, lights and shadows; fog is applied separately.
