@@ -61,7 +61,25 @@ VSOut VSSkinned(VSInSkin i) {
     return o;
 }
 
-float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
+// Octahedral normal encoding (two 0..1 values) for the g-buffer.
+float2 OctWrap(float2 v) { return (1.0 - abs(v.yx)) * select(v.xy >= 0.0, 1.0, -1.0); }
+float2 EncodeNormal(float3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    n.xy = n.z >= 0.0 ? n.xy : OctWrap(n.xy);
+    return n.xy * 0.5 + 0.5;
+}
+float3 DecodeNormal(float2 f) {
+    f = f * 2.0 - 1.0;
+    float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0, -t, t);
+    return normalize(n);
+}
+
+// The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
+// normal incidence; zero where nothing should reflect (unlit, draw modes).
+float4 ShadeMesh(VSOut i, bool front, out float4 gbuf) {
+    gbuf = 0;
     if (lodFade.x < 0.999) {   // LOD cross-fade: ordered dither, the two levels use complementary patterns
         uint2 q = uint2(i.pos.xy) & 3;
         const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
@@ -127,7 +145,22 @@ float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.Sample(samLinear, muv).r, misc4.z);
     if (dm == 4) metallic = 0.0;
     float3 lit = ZEnginePBR(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos) + em;
+    float3 F0 = lerp((0.16 * misc.x).xxx, albedo, saturate(metallic));
+    gbuf = float4(EncodeNormal(N), (1.0 - saturate(roughness)) * (1.0 - fog), dot(F0, 1.0 / 3.0));
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
+}
+
+float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
+    float4 gbuf;
+    return ShadeMesh(i, front, gbuf);
+}
+
+// The same with the g-buffer as a second target (while screen-space reflections are on).
+struct MeshTargets { float4 color : SV_Target0; float4 gbuf : SV_Target1; };
+MeshTargets PSMeshG(VSOut i, bool front : SV_IsFrontFace) {
+    MeshTargets o;
+    o.color = ShadeMesh(i, front, o.gbuf);
+    return o;
 }
 
 struct SkyOut { float4 pos : SV_POSITION; float2 ndc : TEXCOORD0; };
@@ -174,11 +207,12 @@ cbuffer PostCB : register(b3) {
     float4 p5;   // x chromatic aberration, y grain, z time, w hue shift (degrees)
     float4 p6;   // rgb color filter, w temperature (-1..1)
     float4 p7;   // x tint (-1..1), yzw camera position
-    float4 p8;   // xyz camera forward, w unused
+    float4 p8;   // xyz camera forward, w screen-space reflections on
     float4 p9;   // xy depth size in pixels
     row_major float4x4 pInvViewProj;
     row_major float4x4 pViewProj;
     row_major float4x4 pPrevViewProj;
+    float4 p10;  // screen-space reflections: x intensity, y max distance, z thickness, w steps
 };
 Texture2D depthTex : register(t2);
 Texture2D aoTex : register(t3);
@@ -254,6 +288,68 @@ float3 HueShift(float3 c, float deg) {
     return c * ca + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - ca);
 }
 
+// Screen-space reflections: from each pixel with a smooth surface in the g-buffer, a ray along the mirror direction
+// is marched over the depth buffer; where it passes just behind the depth of what is on screen, that is reflected.
+// Output: the reflected colour and its weight (smoothness, Fresnel, fades at the screen edges and far along the ray).
+Texture2D extraTex : register(t5);   // PSSsr: the g-buffer; PSComposite: the reflections
+float4 PSSsr(FsOut i) : SV_Target {
+    float d = SceneDepth(i.uv);
+    if (d >= 0.99999) return 0;
+    float4 g = extraTex.Load(int3(i.pos.xy, 0));
+    if (g.z < 0.05) return 0;
+    float3 p = WorldFromDepth(i.uv, d);
+    float3 n = DecodeNormal(g.xy);
+    float3 v = normalize(p - p7.yzw);
+    float3 r = reflect(v, n);
+    int steps = max((int)p10.w, 1);
+    float jitter = Hash(i.pos.xy + p5.z);
+    float3 start = p + n * 0.02;
+    float2 hitUv = 0;
+    float hitT = -1;
+    float prevT = 0.0, prevDiff = -1.0;
+    for (int k = 1; k <= steps; ++k) {
+        // Steps grow along the ray (fine near the surface), jittered against banding.
+        float s = (k - 1 + jitter) / steps;
+        float t = p10.y * s * s + 0.02;
+        float3 q = start + r * t;
+        float4 c = mul(float4(q, 1.0), pViewProj);
+        if (c.w <= 1e-4) break;
+        float2 uv = c.xy / c.w * float2(0.5, -0.5) + 0.5;
+        if (any(uv < 0.0) || any(uv > 1.0)) break;
+        float sd = SceneDepth(uv);
+        float diff = length(q - p7.yzw) - length(WorldFromDepth(uv, sd) - p7.yzw);
+        if (diff > 0.0 && prevDiff <= 0.0 && sd < 0.99999) {
+            // The ray went behind what is on screen: find where between the last two steps.
+            float lo = prevT, hi = t;
+            float2 huv = uv;
+            float hd = diff;
+            [unroll] for (int b = 0; b < 6; ++b) {
+                float mid = (lo + hi) * 0.5;
+                float3 m = start + r * mid;
+                float4 mc = mul(float4(m, 1.0), pViewProj);
+                float2 muv = mc.xy / mc.w * float2(0.5, -0.5) + 0.5;
+                float md = length(m - p7.yzw) - length(WorldFromDepth(muv, SceneDepth(muv)) - p7.yzw);
+                if (md > 0.0) { hi = mid; huv = muv; hd = md; } else lo = mid;
+            }
+            // Behind by more than the thickness: the ray passed behind an object, not into it.
+            if (hd < p10.z) {
+                hitUv = huv;
+                hitT = hi;
+                break;
+            }
+        }
+        prevT = t;
+        prevDiff = diff;
+    }
+    if (hitT < 0.0) return 0;
+    float2 edge = saturate(min(hitUv, 1.0 - hitUv) * 10.0);
+    float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate(-dot(r, v) * 4.0 + 4.0);
+    float ndv = saturate(dot(n, -v));
+    float f = g.w + (1.0 - g.w) * pow(1.0 - ndv, 5.0);
+    float w = saturate(g.z * g.z * f * fade * p10.x);
+    return float4(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, w);
+}
+
 float4 PSComposite(FsOut i) : SV_Target {
     float2 uv = i.uv;
     float3 base;
@@ -279,6 +375,10 @@ float4 PSComposite(FsOut i) : SV_Target {
         base = lerp(base, dofTex.Sample(samPostLin, uv).rgb, coc);
     }
     if (p4.y > 0.5) base *= lerp(1.0, aoTex.Sample(samPostLin, uv).r, p4.z);
+    if (p8.w > 0.5) {   // screen-space reflections
+        float4 refl = extraTex.Sample(samPostLin, uv);
+        base = lerp(base, refl.rgb, refl.a);
+    }
 
     float3 c = base * p0.x;
     if (p1.w > 0.5) c += bloomTex.Sample(samPostLin, uv).rgb * p0.y;

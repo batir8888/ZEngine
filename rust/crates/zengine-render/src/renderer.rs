@@ -215,6 +215,10 @@ struct Programs {
     mesh: Arc<Program>,
     mesh_inst: Arc<Program>,
     skinned: Arc<Program>,
+    /// The mesh programs writing the g-buffer too (screen-space reflections).
+    mesh_g: Arc<Program>,
+    mesh_inst_g: Arc<Program>,
+    skinned_g: Arc<Program>,
     shadow_inst: Arc<Program>,
     shadow_skinned: Arc<Program>,
     sky: Arc<Program>,
@@ -226,6 +230,7 @@ struct Programs {
     ssao: Arc<Program>,
     composite: Arc<Program>,
     copy: Arc<Program>,
+    ssr: Arc<Program>,
 }
 
 /// The target of a render texture (a [`Texture`] with `render_target` set) and its view for sampling.
@@ -553,6 +558,8 @@ pub struct Renderer {
     viewport_rt: Option<RenderTarget>,
     /// Last frame's camera of each view with a history id (motion blur).
     history: FastMap<u64, Mat4>,
+    /// The main pass of the view being drawn writes the g-buffer (screen-space reflections on).
+    gbuffer_pass: bool,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -562,6 +569,8 @@ pub(crate) struct ComputeBinds {
 }
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The g-buffer of screen-space reflections: octahedral normal, smoothness, reflectance.
+const GBUFFER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// An HDR intermediate of the post-processing chain.
 struct PostTarget {
@@ -579,6 +588,8 @@ struct PostTargets {
     ao_b: Option<PostTarget>,
     dof_a: Option<PostTarget>,
     dof_b: Option<PostTarget>,
+    gbuffer: Option<PostTarget>,
+    ssr: Option<PostTarget>,
 }
 
 fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: u32) -> View {
@@ -618,6 +629,9 @@ impl Renderer {
             mesh: prog("Mesh", "VSMesh", Some("PSMesh"))?,
             mesh_inst: prog("Mesh (instanced)", "VSMeshInst", Some("PSMesh"))?,
             skinned: prog("Mesh (skinned)", "VSSkinned", Some("PSMesh"))?,
+            mesh_g: prog("Mesh + g-buffer", "VSMesh", Some("PSMeshG"))?,
+            mesh_inst_g: prog("Mesh (instanced) + g-buffer", "VSMeshInst", Some("PSMeshG"))?,
+            skinned_g: prog("Mesh (skinned) + g-buffer", "VSSkinned", Some("PSMeshG"))?,
             shadow_skinned: prog("Shadow (skinned)", "VSSkinned", None)?,
             shadow_inst: prog("Shadow (instanced)", "VSMeshInst", None)?,
             sky: prog("Sky", "VSSky", Some("PSSky"))?,
@@ -629,6 +643,7 @@ impl Renderer {
             ssao: prog_with("Post SSAO", "VSFull", Some("PSSsao"), &post)?,
             composite: prog_with("Post composite", "VSFull", Some("PSComposite"), &post)?,
             copy: prog_with("Copy", "VSFull", Some("PSCopy"), &post)?,
+            ssr: prog_with("Post SSR", "VSFull", Some("PSSsr"), &post)?,
         };
         Ok(Renderer {
             programs,
@@ -689,6 +704,7 @@ impl Renderer {
             }),
             viewport_rt: None,
             history: FastMap::default(),
+            gbuffer_pass: false,
             gpu,
         })
     }
@@ -1021,7 +1037,12 @@ impl Renderer {
     }
 
     fn pipeline(&mut self, program: &Program, key: &PipelineKey) -> wgpu::RenderPipeline {
-        self.pipelines.get(&self.gpu.device, program, key).clone()
+        // Every draw of a main pass that writes the g-buffer has the second target (masked unless it writes it).
+        let mut key = *key;
+        if self.gbuffer_pass && key.color.is_some() && key.depth == Some(DEPTH_FORMAT) {
+            key.gbuffer = Some(GBUFFER_FORMAT);
+        }
+        self.pipelines.get(&self.gpu.device, program, &key).clone()
     }
 
     /// Uploads the frame's constants and streams and submits `enc`.
@@ -1700,6 +1721,10 @@ impl Renderer {
         } else {
             rt.srgb_view.clone()
         };
+        // Screen-space reflections need the surfaces' normals and smoothness: a second target of the main pass.
+        let gbuffer = (post_on && vp.post.ssr && draw_mode == DrawMode::Shaded)
+            .then(|| ensure_post(&self.gpu.device, &mut self.post.gbuffer, rt.width, rt.height));
+        self.gbuffer_pass = gbuffer.is_some();
 
         // ---- sky
         let panorama = sky_view.is_some();
@@ -1953,12 +1978,16 @@ impl Renderer {
             let obj_ref = this.push_cb(&o);
             let mb = material(this, db, &it.mat);
             let (mat_ref, views, sampler) = (mb.0, &mb.1, &mb.2);
+            let g = this.gbuffer_pass;
             let (program, vertex) = if skin.is_some() {
-                (this.programs.skinned.clone(), VertexKind::Skinned)
+                (if g { &this.programs.skinned_g } else { &this.programs.skinned }.clone(), VertexKind::Skinned)
             } else if instanced {
-                (this.programs.mesh_inst.clone(), VertexKind::MeshInstanced)
+                (
+                    if g { &this.programs.mesh_inst_g } else { &this.programs.mesh_inst }.clone(),
+                    VertexKind::MeshInstanced,
+                )
             } else {
-                (this.programs.mesh.clone(), VertexKind::Mesh)
+                (if g { &this.programs.mesh_g } else { &this.programs.mesh }.clone(), VertexKind::Mesh)
             };
             let mut key = PipelineKey::new(&program, vertex, Some(main_format), Some(DEPTH_FORMAT));
             key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
@@ -2382,7 +2411,14 @@ impl Renderer {
             // Post-processing of this camera works on the image of the cameras before it.
             let (program, cbr) = (self.programs.copy.clone(), self.push_cb(&cb::PostCb::zeroed()));
             let source = rt.srgb_view.clone();
-            self.post_pass(&mut enc, &program, &main_view, HDR_FORMAT, cbr, [Some(&source), None, None, None, None]);
+            self.post_pass(
+                &mut enc,
+                &program,
+                &main_view,
+                HDR_FORMAT,
+                cbr,
+                [Some(&source), None, None, None, None, None],
+            );
         }
         {
             // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
@@ -2395,14 +2431,27 @@ impl Renderer {
             };
             let depth_load = if vp.keep_depth { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) };
             let timing = self.pass_timing("GPU.Main");
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let gbuffer_attachment = gbuffer.as_ref().map(|g| wgpu::RenderPassColorAttachment {
+                view: &g.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            });
+            let attachments = [
+                Some(wgpu::RenderPassColorAttachment {
                     view: &main_view.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
-                })],
+                }),
+                gbuffer_attachment,
+            ];
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main"),
+                color_attachments: &attachments[..if gbuffer.is_some() { 2 } else { 1 }],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &rt.depth_view.view,
                     depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
@@ -2419,6 +2468,7 @@ impl Renderer {
         }
         main.clear();
         self.main_draws = main;
+        self.gbuffer_pass = false;
         cpu_track("CPU.Record", record_start);
         if vp.post.enabled {
             let mut effects = "tonemap".to_owned();
@@ -2427,6 +2477,7 @@ impl Renderer {
                 (vp.post.ssao, ", AO"),
                 (vp.post.dof, ", depth of field"),
                 (vp.post.motion_blur, ", motion blur"),
+                (gbuffer.is_some(), ", SSR"),
             ] {
                 if on {
                     effects += name;
@@ -2453,7 +2504,7 @@ impl Renderer {
             if post_on && keep {
                 let _p = zengine_platform::profile!("Render.Post");
                 let start = std::time::Instant::now();
-                self.run_post_process(&mut enc, vp, rt, &main_view);
+                self.run_post_process(&mut enc, vp, rt, &main_view, gbuffer.as_ref());
                 cpu_track("CPU.PostProcess", start);
             }
         }
@@ -2824,7 +2875,7 @@ impl Renderer {
             fwd.x,
             fwd.y,
             fwd.z,
-            0.0,
+            flag(post.ssr && self.post.ssr.is_some()),
             rt.width as f32,
             rt.height as f32,
             0.0,
@@ -2833,6 +2884,7 @@ impl Renderer {
         p.inv_view_proj = cb::mat(&view_proj.inverse());
         p.view_proj = cb::mat(&view_proj);
         p.prev_view_proj = cb::mat(&prev);
+        p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), 48.0];
         self.push_cb(&p)
     }
 
@@ -2844,7 +2896,7 @@ impl Renderer {
         target: &View,
         format: wgpu::TextureFormat,
         cbr: UniformRef,
-        srcs: [Option<&View>; 5],
+        srcs: [Option<&View>; 6],
     ) {
         let mut key = PipelineKey::new(program, VertexKind::None, Some(format), None);
         key.cull = None;
@@ -2900,18 +2952,33 @@ impl Renderer {
         let (tx, ty) = (1.0 / size.0.max(1) as f32, 1.0 / size.1.max(1) as f32);
         for _ in 0..iterations {
             let c = self.post_params(vp, rt, flags, tx, ty, 1.0, 0.0);
-            self.post_pass(enc, &program, b, HDR_FORMAT, c, [Some(a), None, Some(&depth), None, None]);
+            self.post_pass(enc, &program, b, HDR_FORMAT, c, [Some(a), None, Some(&depth), None, None, None]);
             let c = self.post_params(vp, rt, flags, tx, ty, 0.0, 1.0);
-            self.post_pass(enc, &program, a, HDR_FORMAT, c, [Some(b), None, Some(&depth), None, None]);
+            self.post_pass(enc, &program, a, HDR_FORMAT, c, [Some(b), None, Some(&depth), None, None, None]);
         }
     }
 
-    /// HDR image effects: ambient occlusion, depth of field, bloom, then the composite (tonemap, grading,
-    /// vignette, motion blur, ...) into the target.
-    fn run_post_process(&mut self, enc: &mut wgpu::CommandEncoder, vp: &ViewParams<'_>, rt: &RenderTarget, hdr: &View) {
+    /// HDR image effects: screen-space reflections (with the main pass's `gbuffer`), ambient occlusion, depth of
+    /// field, bloom, then the composite (tonemap, grading, vignette, motion blur, ...) into the target.
+    fn run_post_process(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        vp: &ViewParams<'_>,
+        rt: &RenderTarget,
+        hdr: &View,
+        gbuffer: Option<&View>,
+    ) {
         let device = self.gpu.device.clone();
         self.post_time += 1.0 / 60.0;
         let depth = rt.depth_view.clone();
+        // Screen-space reflections (full resolution): the reflected colour and its weight, blended in the composite.
+        let ssr = gbuffer.map(|g| {
+            let a = ensure_post(&device, &mut self.post.ssr, rt.width, rt.height);
+            let c = self.post_params(vp, rt, (false, false, false), 0.0, 0.0, 0.0, 0.0);
+            let program = self.programs.ssr.clone();
+            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [Some(hdr), None, Some(&depth), None, None, Some(g)]);
+            a
+        });
         let half = (rt.width / 2, rt.height / 2);
         let texel = (1.0 / rt.width as f32, 1.0 / rt.height as f32);
         // Ambient occlusion (half resolution, blurred).
@@ -2920,7 +2987,7 @@ impl Renderer {
             let b = ensure_post(&device, &mut self.post.ao_b, half.0, half.1);
             let c = self.post_params(vp, rt, (false, false, false), 0.0, 0.0, 0.0, 0.0);
             let program = self.programs.ssao.clone();
-            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [None, None, Some(&depth), None, None]);
+            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [None, None, Some(&depth), None, None, None]);
             self.post_blur(enc, vp, rt, &a, &b, half, 1, (false, false, false));
             a
         });
@@ -2931,7 +2998,7 @@ impl Renderer {
             let flags = (false, ao.is_some(), false);
             let c = self.post_params(vp, rt, flags, texel.0, texel.1, 0.0, 0.0);
             let program = self.programs.blur.clone();
-            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [Some(hdr), None, Some(&depth), None, None]); // downsample
+            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [Some(hdr), None, Some(&depth), None, None, None]); // downsample
             self.post_blur(enc, vp, rt, &a, &b, half, 3, flags);
             a
         });
@@ -2941,7 +3008,7 @@ impl Renderer {
             let flags = (false, ao.is_some(), dof.is_some());
             let c = self.post_params(vp, rt, flags, texel.0, texel.1, 0.0, 0.0);
             let program = self.programs.bright.clone();
-            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [Some(hdr), None, Some(&depth), None, None]);
+            self.post_pass(enc, &program, &a, HDR_FORMAT, c, [Some(hdr), None, Some(&depth), None, None, None]);
             self.post_blur(enc, vp, rt, &a, &b, half, 2, flags);
             a
         });
@@ -2954,7 +3021,7 @@ impl Renderer {
             &target,
             COLOR_SRGB,
             c,
-            [Some(hdr), bloom.as_ref(), Some(&depth), ao.as_ref(), dof.as_ref()],
+            [Some(hdr), bloom.as_ref(), Some(&depth), ao.as_ref(), dof.as_ref(), ssr.as_ref()],
         );
     }
 

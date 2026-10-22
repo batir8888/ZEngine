@@ -12,5 +12,6 @@ mod shadergraph;
 mod shaders;
 mod skinning;
 mod sprites;
+mod ssr;
 mod tilemap;
 mod ui_batching;
