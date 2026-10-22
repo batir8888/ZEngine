@@ -47,7 +47,7 @@
 | Префаб | Переиспользуемый шаблон иерархии объектов с поддержкой экземпляров, вариантов и переопределений |
 | Импортёр | Модуль, преобразующий исходный файл в внутреннее представление |
 | Домен скриптов | Загруженный набор пользовательских сборок в процессе редактора |
-| Пайплайн рендеринга | Заменяемая реализация отрисовки кадра (встроенный, универсальный, высокого качества, пользовательский) |
+| Пайплайн рендеринга | Реализация отрисовки кадра; в движке она одна для всех проектов и платформ (FR-GFX-01) |
 | Целевая платформа | ОС/устройство, под которое собирается приложение |
 | Бэкенд скриптов | Способ исполнения управляемого кода: JIT-виртуальная машина или AOT-компиляция в нативный код |
 
@@ -107,20 +107,20 @@
 
 ## 4. Функциональные требования
 
-Приоритеты: **M** — обязательно, **S** — желательно, **C** — возможно позднее.
+Приоритеты: **M** — обязательно, **S** — желательно, **C** — возможно позднее, **—** — исключено решением заказчика.
 
 ### 4.1. Проекты и шаблоны (FR-PRJ)
 
 | ID | Требование | Пр. |
 |---|---|---|
-| FR-PRJ-01 | Создание проекта из шаблона: пустой 3D, 2D кросс-платформенный, 3D с универсальным пайплайном (URP), HDRP, VR/AR, пользовательский шаблон из архива | M |
+| FR-PRJ-01 | Создание проекта из шаблона: пустой 3D, 2D кросс-платформенный, VR/AR, пользовательский шаблон из архива | M |
 | FR-PRJ-02 | Шаблоны поставляются локально (офлайн) и дополнительно загружаются из сети | M |
 | FR-PRJ-03 | Структура проекта фиксирована: каталоги *Assets* (контент), *Packages* (манифест зависимостей и локальные пакеты), *ProjectSettings* (настройки), *UserSettings* (личные настройки), служебные *Library*, *Temp*, *Logs* — последние не подлежат версионированию и восстанавливаются автоматически | M |
 | FR-PRJ-04 | Открытие проекта другой (старшей/младшей) версии редактора с предупреждением и опцией обновления формата; обновление API-вызовов автоматическим средством (API updater) | M |
 | FR-PRJ-05 | Защита от одновременного открытия одного проекта двумя экземплярами | M |
 | FR-PRJ-06 | Безопасный режим (safe mode) при ошибках компиляции на старте: редактор открывается без исполнения пользовательского кода, давая возможность исправить ошибки | M |
 | FR-PRJ-07 | Список недавних проектов, закрепление, перемещение, удаление записи | S |
-| FR-PRJ-08 | Мастер настроек при первом запуске проекта (выбор пайплайна, платформ, мультиплеер-центр с рекомендациями пакетов) | S |
+| FR-PRJ-08 | Мастер настроек при первом запуске проекта (выбор платформ и уровня качества графики, мультиплеер-центр с рекомендациями пакетов) | S |
 
 ### 4.2. Пользовательский интерфейс редактора (FR-UI)
 
@@ -149,7 +149,7 @@
 | FR-SCN-04 | Слои и теги: управление списками, маски коллизий и отрисовки | M |
 | FR-SCN-05 | Префабы: создание из объекта, экземпляры, вложенные префабы, варианты, переопределения свойств и компонентов с индикацией, применение/откат переопределений, режим редактирования префаба в изолированном контексте (stage) | M |
 | FR-SCN-06 | Ссылки между объектами и ассетами: сериализуемые поля с типобезопасным выбором из окна, перетаскиванием и пипеткой | M |
-| FR-SCN-07 | Шаблоны сцен: пользовательские шаблоны, конвейер создания сцены, предустановки по пайплайну | S |
+| FR-SCN-07 | Шаблоны сцен: пользовательские шаблоны, конвейер создания сцены, предустановки (3D, 2D) | S |
 | FR-SCN-08 | Undo/Redo на любые изменения сцены и ассетов; группировка операций; история; контрольные точки для длительных операций | M |
 | FR-SCN-09 | Выделение: одиночное, множественное, по рамке, по типу; блокировка выделения, видимость/выбираемость объектов (скрыть/заблокировать) | M |
 | FR-SCN-10 | Предустановки (presets) значений компонентов и ассетов, применяемые по умолчанию к новым объектам | S |
@@ -223,12 +223,12 @@
 
 | ID | Требование | Пр. |
 |---|---|---|
-| FR-GFX-01 | Заменяемые пайплайны рендеринга: **встроенный**, **универсальный** (кроссплатформенный, ориентирован на мобильные/слабые устройства), **высокого качества** (HDRP, ориентирован на PC/консоли), **пользовательский** на основе общего ядра SRP | M |
-| FR-GFX-02 | Автоматическая и пошаговая миграция материалов, шейдеров и настроек между пайплайнами | S |
+| FR-GFX-01 | **Единый пайплайн рендеринга** для всех проектов и платформ (решение заказчика): один набор материалов, шейдеров, света и постобработки; под слабые и мощные устройства он масштабируется уровнями качества (тени, постобработка, разрешение), а не сменой пайплайна. Заменяемых пайплайнов (универсальный, высокого качества, пользовательский на ядре SRP) нет | M |
+| FR-GFX-02 | Исключено: пайплайн один (FR-GFX-01), миграция материалов, шейдеров и настроек между пайплайнами не нужна | — |
 | FR-GFX-03 | Графические API: DirectX 11/12, Vulkan, Metal, OpenGL ES/Core, WebGL/WebGPU; выбор и порядок по платформе; компиляция шейдеров под API | M |
 | FR-GFX-04 | Шейдеры: язык шейдеров с поддержкой HLSL, вариантов (keyword), включений общих файлов; вычислительные шейдеры; трассировка лучей; предкомпиляция вариантов; сбор и отсечение вариантов (stripping) | M |
 | FR-GFX-05 | Материалы: ассет с параметрами шейдера, инспектор, предпросмотр, переопределение для экземпляра, пакетная замена | M |
-| FR-GFX-06 | Визуальный редактор шейдеров (граф узлов): узлы, подграфы, свойства, ключевые слова, предпросмотр, создание пользовательских узлов из HLSL, цели рендера по пайплайну | M |
+| FR-GFX-06 | Визуальный редактор шейдеров (граф узлов): узлы, подграфы, свойства, ключевые слова, предпросмотр, создание пользовательских узлов из HLSL, цели рендера (Lit, Unlit) | M |
 | FR-GFX-07 | Граф визуальных эффектов (GPU-частицы): контексты инициализации, обновления, вывода; события; параметры; пакетная работа с миллионами частиц | S |
 | FR-GFX-08 | Источники света: направленный, точечный, прожектор, область, эмиссивные; режимы реального времени, смешанный, запечённый; тени (разрешение, каскады, мягкость) | M |
 | FR-GFX-09 | Глобальное освещение: запечка lightmap-ов (CPU и GPU), зонды освещения, зонды отражений, адаптивные объёмы зондов, шумоподавление, окклюзионные зонды, параметры запечки; прогрессивный просмотр; отмена и возобновление | M |
@@ -238,7 +238,7 @@
 | FR-GFX-13 | Отладка рендеринга: покадровый просмотр вызовов отрисовки с состоянием, захват кадра внешними инструментами, визуализация перерисовки, оверлеи пайплайна | M |
 | FR-GFX-14 | Текстуры в виртуальной памяти (virtual texturing) и стриминг текстур | C |
 | FR-GFX-15 | Поддержка технологий производителей GPU (шумоподавление, апскейлинг, оптимизации) через опциональные модули | C |
-| FR-GFX-16 | 2D-освещение и 2D-рендеринг как альтернативный режим универсального пайплайна | S |
+| FR-GFX-16 | 2D-освещение в едином пайплайне: 2D-источники света (глобальный, точечный, по форме спрайта), карты нормалей спрайтов, тени от 2D-объектов | S |
 
 ### 4.9. Анимация и кинематография (FR-ANM)
 
@@ -465,7 +465,7 @@
 | FR-API-03 | Загрузка и управление ассетами в рантайме: `AssetBundle` и сопутствующие операции, `Resources`/`ResourceRequest`, ленивые ссылки (`LazyLoadReference`), `AsyncInstantiateOperation`, `Caching`, `TextAsset` (`bytes`, `dataSize`), `StreamingAssets`, `Addressables`-совместимый интерфейс (по решению заказчика, см. п. 12) | S |
 | FR-API-04 | Системные сведения и платформа: `SystemInfo` (все ~126 свойств и методы поддержки форматов), `Screen` (разрешения, ориентация, `fullScreenMode`, `safeArea`, `cutouts`), `Display`, `QualitySettings` (уровни, `GetQualityLevel`, `SetQualityLevel`, теневые параметры, LOD), `RuntimePlatform`, `SystemLanguage`, `DeviceType`, `OperatingSystemFamily`, `Cursor.SetCursor`, `Application.platform/persistentDataPath/streamingAssetsPath/targetFrameRate/isFocused/quitting` | M |
 | FR-API-05 | Рендеринг: `Camera` (`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ViewportToWorldPoint`, `projectionMatrix`, `worldToCameraMatrix`, `cullingMask`, `targetTexture`, `clearFlags`, `pixelWidth/Height`, `rect`, `aspect`, `allCameras`, `Render`, `CopyFrom`, физические параметры), `Renderer` (`bounds`, `sharedMaterials`, `materials`, `sortingLayerID`, `sortingOrder`, `isVisible`, `SetPropertyBlock`), `SpriteRenderer`/`Sprite`, `LineRenderer`, `TrailRenderer`, `SkinnedMeshRenderer`, `MeshFilter`, `Mesh` (вершины, UV, нормали, субмеши, `Combine`, `RecalculateBounds/Normals/Tangents`, blend shapes, `MeshData` API), `Texture`/`Texture2D`/`Texture3D`/`Texture2DArray`/`Cubemap`/`RenderTexture` (`GetPixels/SetPixels/Apply`, `ReadPixels`, форматы, `ImageConversion`), `Material`/`MaterialPropertyBlock`/`Shader` (полный набор `Get*/Set*`, глобальные свойства, ключевые слова, `Shader.Find`), `Light` (все типы света, `cookie`, `shadow*`, `bakingOutput`), `Skybox`, `LODGroup`, `ReflectionProbe`, `LightProbes`, `RenderSettings`, `Graphics`/`GL` (`DrawMesh`, `DrawMeshInstanced`, `Blit`, `RenderMesh`), `ComputeShader`/`ComputeBuffer`/`GraphicsBuffer`, `Font`/`TextMesh` | M |
-| FR-API-06 | Расширенный API рендеринга и SRP: пространство `UnityEngine.Rendering` — `CommandBuffer`, `ScriptableRenderContext`, `ScriptableRenderPipeline`, `RenderPipelineAsset`, `CullingResults`, `RTHandle`, `RenderGraph`, `Volume`/`VolumeProfile`/`VolumeComponent`, `GraphicsSettings`, `LocalKeyword`/`GlobalKeyword`, `RenderTargetIdentifier`, `BuiltinRenderTextureType`, `ShaderTagId`, `DrawingSettings`, `FilteringSettings`, перечисления состояний (`BlendMode`, `CullMode`, `CompareFunction`, `StencilOp` …) | M |
+| FR-API-06 | Расширенный API рендеринга: пространство `UnityEngine.Rendering` — `CommandBuffer` (в том числе вставка в проходы камеры), `Volume`/`VolumeProfile`/`VolumeComponent`, `GraphicsSettings`, `LocalKeyword`/`GlobalKeyword`, `RenderTargetIdentifier`, `BuiltinRenderTextureType`, перечисления состояний (`BlendMode`, `CullMode`, `CompareFunction`, `StencilOp` …). API замены пайплайна (`ScriptableRenderPipeline`, `RenderPipelineAsset`, `ScriptableRenderContext`, `RenderGraph`) не входит: пайплайн один (FR-GFX-01) | M |
 | FR-API-07 | Физика 3D: `Rigidbody` (`MovePosition`, `MoveRotation`, `AddForceAtPosition`, `AddExplosionForce`, `AddRelativeForce/Torque`, `GetPointVelocity`, `IsSleeping`, `WakeUp`, `interpolation`, `collisionDetectionMode`, `constraints`, `maxAngularVelocity`, `centerOfMass`, `inertiaTensor`), коллайдеры (`bounds`, `ClosestPoint`, `Raycast`, `sharedMaterial`, `contactOffset`, `center` у примитивов, `MeshCollider.cookingOptions`), `PhysicsMaterial`, `CharacterController` (`Move`, `SimpleMove`, `isGrounded`, `slopeLimit`, `stepOffset`, `OnControllerColliderHit`), соединения (`HingeJoint`, `SpringJoint`, `FixedJoint`, `ConfigurableJoint`, `CharacterJoint`), `ArticulationBody`, `WheelCollider`, `Cloth`, `Physics` (`IgnoreCollision`, `IgnoreLayerCollision`, `GetIgnoreLayerCollision`, `ComputePenetration`, `ClosestPoint`, `*NonAlloc`, `autoSimulation`, `Simulate`, `SyncTransforms`, `gravity`, `defaultSolverIterations`), `PhysicsScene`, пакетные запросы (`RaycastCommand`, `SpherecastCommand`, `OverlapSphereCommand` …), `Collision`/`ContactPoint`/`ContactPair`, `ModifiableContactPair`, `ConstantForce`, `WindZone` | M |
 | FR-API-08 | Физика 2D: добавить `Ray2D`, `ContactFilter2D` (полностью), `PhysicsScene2D`, `PhysicsMaterial2D`, `PhysicsShapeGroup2D`, `ColliderDistance2D`, `Joint2D`-семейство (`AnchoredJoint2D`, `DistanceJoint2D`, `FixedJoint2D`, `FrictionJoint2D`, `HingeJoint2D`, `RelativeJoint2D`, `SliderJoint2D`, `SpringJoint2D`, `TargetJoint2D`, `WheelJoint2D`), эффекторы (`AreaEffector2D`, `BuoyancyEffector2D`, `PlatformEffector2D`, `PointEffector2D`, `SurfaceEffector2D`), `CompositeCollider2D`, `CustomCollider2D`, `Collider2D` (`Cast`, `Overlap`, `Distance`, `OverlapPoint`, `GetContacts`, `IsTouching`, `bounds`, `ClosestPoint`), `Rigidbody2D` (`AddForceX/Y`, `Cast`, `GetPoint`, `GetRelativePointVelocity`, `Distance`, `MovePosition`, `useAutoMass`, `simulated`), `Physics2D` (`BoxCastAll`, `CapsuleCast*`, `CircleCastAll`, `GetRayIntersection*`, `IgnoreCollision`, `IgnoreLayerCollision`, `GetContacts`, `simulationMode`, `callbacksOnDisable`), `PhysicsJobOptions2D`, низкоуровневый API `Unity.U2D.Physics` (по решению заказчика) | M |
 | FR-API-09 | Анимация: `Animator` (≈99 отсутствующих членов: `CrossFade`, `CrossFadeInFixedTime`, `GetCurrentAnimatorStateInfo`, `GetNextAnimatorStateInfo`, `GetAnimatorTransitionInfo`, `GetCurrentAnimatorClipInfo`, `GetBehaviour(s)`, `GetBoneTransform`, `SetIKPosition/Rotation(Weight)`, `SetLookAtPosition/Weight`, `MatchTarget`, `applyRootMotion`, `deltaPosition`, `rootPosition`, `layerCount`, `parameters`, `runtimeAnimatorController`, `updateMode`, `cullingMode`, `Rebind`, `Update`), `AnimatorStateInfo`, `AnimatorClipInfo`, `AnimatorTransitionInfo`, `AnimatorControllerParameter`, `AnimatorOverrideController`, `RuntimeAnimatorController`, `StateMachineBehaviour`, `AnimationClip` (`SetCurve`, `AddEvent`, `events`, `legacy`, `frameRate`, `wrapMode`, `localBounds`), `Animation` (устаревший) и `AnimationState`, `Avatar`, `AvatarMask`, `HumanBodyBones`, `HumanPoseHandler`, `HumanDescription`, `AnimationEvent` (полностью), `Playables` (недостающие члены, `PlayableDirector`/Timeline-API), `UnityEngine.Animations` (`AnimationClipPlayable`, `AnimationLayerMixerPlayable`, `AnimationMixerPlayable`, `AnimationScriptPlayable`, `PositionConstraint`, `RotationConstraint`, `ParentConstraint`, `LookAtConstraint`, `AimConstraint`, `ScaleConstraint`) | M |
@@ -521,7 +521,7 @@
 | NFR-CMP-01 | Проекты предыдущих основных версий открываются с автоматической миграцией данных; обратное открытие не гарантируется, но блокируется с предупреждением |
 | NFR-CMP-02 | Формат сериализации стабилен: старые версии клиента не повреждают новые данные молча |
 | NFR-CMP-03 | Целевые платформы и версии ОС задаются минимальными значениями; список публикуется в релиз-нотах |
-| NFR-CMP-04 | Поддерживаемые GPU: DX11-совместимые (минимум) для редактора на Windows; для HDRP — compute-совместимые |
+| NFR-CMP-04 | Поддерживаемые GPU: с Direct3D 12 или Vulkan (вычислительные шейдеры обязательны) для редактора на Windows |
 
 ### 5.4. Безопасность и приватность
 | ID | Требование |
@@ -581,7 +581,7 @@
 2. **Командная работа.** Проект в VCS; два дизайнера правят разные префабы; слияние без конфликтов; CI собирает проект в пакетном режиме, запускает тесты и публикует артефакты.
 3. **Оптимизация мобильной сборки.** Профайлер на устройстве → найдено превышение памяти → профайлер памяти → смена сжатия текстур по платформе → отчёт сборки показывает уменьшение размера.
 4. **Создание пользовательского инструмента.** Разработчик пишет окно редактора и импортёр формата; инструмент автоматически подключается после компиляции; доступен всей команде через пакет.
-5. **Смена пайплайна рендеринга.** Конвертация материалов в универсальный пайплайн; проверка освещения; настройка постобработки; сравнение до/после.
+5. **Графика под слабое устройство.** Выбор уровня качества (тени, постобработка, разрешение) в том же пайплайне; проверка освещения; настройка постобработки; сравнение до/после.
 6. **Мультиплеер-прототип.** Включение сетевого слоя; два виртуальных игрока в редакторе; проверка синхронизации; сборка выделенного сервера.
 7. **Кат-сцена.** Таймлайн: дорожки анимации, камеры, звука; запись; триггер из геймплея.
 8. **Расширение платформы установки.** В Hub добавляется модуль Android; редактор после установки показывает платформу в окне сборки без переустановки.
