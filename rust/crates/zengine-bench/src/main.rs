@@ -35,9 +35,9 @@ use zengine_math::{Color, DEG2RAD, PI, Quat, RAD2DEG, Vec2, Vec3};
 use zengine_render::shader::PropertyType;
 use zengine_render::shadergraph::{SGProperty, ShaderGraph, no_subgraphs};
 use zengine_scene::components::{
-    Animator, BoxCollider2D, Camera, Canvas, CanvasScaleMode, Light, LightType, MeshRenderer, ParticleSystem,
-    RectTransform, ScriptComponent, SpriteRenderer, Tilemap, TilemapRenderer, UIImage, UIText, add_primitive_collider,
-    register_builtin_components,
+    Animator, BoxCollider2D, Camera, CameraClear, Canvas, CanvasScaleMode, Light, LightType, MeshRenderer,
+    ParticleSystem, RectTransform, ScriptComponent, SpriteRenderer, Tilemap, TilemapRenderer, UIImage, UIText,
+    add_primitive_collider, register_builtin_components,
 };
 use zengine_scene::{Scene, SceneSerializer, static_flags};
 use zengine_tilemap::{TileAsset, TileCollider};
@@ -543,7 +543,7 @@ fn perspective() -> Camera {
 
 /// An orthographic camera without a skybox (2D scenes).
 fn orthographic(size: f32) -> Camera {
-    Camera { orthographic: true, ortho_size: size, use_skybox: false, ..perspective() }
+    Camera { orthographic: true, ortho_size: size, clear_flags: CameraClear::SolidColor as i32, ..perspective() }
 }
 
 fn add_sun(s: &mut Scene, shadows: bool) {

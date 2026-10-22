@@ -25,7 +25,7 @@ use zengine_scene::Scene;
 use zengine_scene::components::{
     AudioReverbZone, AudioSource, BoxCollider, BoxCollider2D, Camera, CapsuleCollider, CapsuleCollider2D,
     CharacterController, CircleCollider2D, EdgeCollider2D, Joint2DRef, Light, LightType, MeshCollider, MeshRenderer,
-    PolygonCollider2D, SphereCollider, SpriteRenderer, Terrain, Volume, camera_view, resolve_post_settings,
+    PolygonCollider2D, SphereCollider, SpriteRenderer, Terrain, Volume, resolve_post_settings,
 };
 use zengine_ui::uitk::Key;
 
@@ -226,6 +226,8 @@ pub struct State {
     pub show_stats: bool,
     pub game_gizmos: bool,
     pub game_render: bool,
+    /// The display the Game view shows (cameras with that `targetDisplay`).
+    pub game_display: i32,
     pub mute_audio: bool,
     /// Game view statistics: render target size and display scale.
     pub game_stats_screen: (i32, i32),
@@ -276,6 +278,7 @@ impl Default for State {
             game_max_scale: 5.0,
             show_stats: false,
             game_gizmos: false,
+            game_display: 0,
             game_render: true,
             mute_audio: false,
             game_stats_screen: (0, 0),
@@ -2373,11 +2376,13 @@ impl EditorApp {
         sv.show_stats = boolean("stats", sv.show_stats);
         sv.game_gizmos = boolean("gizmos", false);
         sv.game_render = boolean("render", true);
+        sv.game_display = (j.get("display").and_then(|v| v.as_i64()).unwrap_or(0) as i32).clamp(0, 7);
         self.maximize_on_play = boolean("maximizeOnPlay", false);
         self.scene_view.mute_audio = boolean("muteAudio", false);
     }
 
-    /// The Game view settings as `Library/GameView.json` holds them (C++ key order).
+    /// The Game view settings as `Library/GameView.json` holds them (C++ key order; "display" only when it is not
+    /// Display 1).
     pub fn game_view_settings_json(&self) -> Json {
         let sv = &self.scene_view;
         let custom: Vec<Json> = sv
@@ -2386,7 +2391,7 @@ impl EditorApp {
             .skip(sv.builtin_game_sizes.max(0) as usize)
             .map(|s| serde_json::json!({"name": s.name, "w": s.w, "h": s.h}))
             .collect();
-        serde_json::json!({
+        let mut j = serde_json::json!({
             "size": sv.game_size_index,
             "scale": sv.game_scale as f64,
             "stats": sv.show_stats,
@@ -2395,7 +2400,11 @@ impl EditorApp {
             "maximizeOnPlay": self.maximize_on_play,
             "muteAudio": sv.mute_audio,
             "custom": custom,
-        })
+        });
+        if sv.game_display != 0 {
+            j["display"] = sv.game_display.into();
+        }
+        j
     }
 
     /// The Game view's scale: the chosen one within the slider's range, else the one that fits the window.
@@ -2550,8 +2559,10 @@ impl EditorApp {
                 };
                 dl.add_rect(img_min, img_max, c, 0.0, 2.0);
             }
-            if self.scene_view.game_render && zengine_engine::find_main_camera(&self.scene()).is_none() {
-                let msg = "No camera rendering";
+            let display = self.scene_view.game_display;
+            if self.scene_view.game_render && !zengine_engine::display_has_camera(&self.scene(), display) {
+                let msg = format!("Display {} No cameras rendering", display + 1);
+                let msg = msg.as_str();
                 let ts = dl.calc_text_size(msg);
                 dl.add_text(
                     Vec2::new(img_min.x + (dw - ts.x) * 0.5, img_min.y + dh * 0.5),
@@ -2786,34 +2797,24 @@ impl EditorApp {
                     r.draw_line(l.a, l.b, l.color, true);
                 }
             }
-            let mut vp = self.view_params_base();
-            vp.draw_debug_lines = true;
-            let aspect = rt.width as f32 / rt.height.max(1) as f32;
-            {
-                let scene = e.scene().borrow();
-                match zengine_engine::find_main_camera(&scene) {
-                    Some(go) if scene.get_component::<Camera>(go).is_some() => {
-                        let cam = scene.get_component::<Camera>(go).expect("camera");
-                        vp.view = camera_view(&scene, go);
-                        vp.proj = cam.projection(aspect);
-                        vp.camera_pos = scene.position(go);
-                        vp.clear_color = cam.background;
-                        vp.use_skybox = cam.use_skybox;
-                        vp.culling_mask = cam.culling_mask;
-                        vp.post = resolve_post_settings(&scene, Some(go), vp.camera_pos); // PostProcess + volumes
-                    }
-                    _ => {
-                        vp.view = Mat4::look_at_lh(Vec3::new(0.0, 2.0, -6.0), Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0));
-                        vp.proj = Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0);
-                        vp.camera_pos = Vec3::new(0.0, 2.0, -6.0);
-                        vp.clear_color = Color::rgba(0.1, 0.1, 0.1, 1.0);
-                        vp.use_skybox = false;
-                    }
-                }
-            }
-            // The Frame Debugger records the Game view.
+            let mut base = self.view_params_base();
+            base.draw_debug_lines = true;
+            // The scene's cameras: render texture cameras, then those of the shown display by depth.
+            let passes = zengine_engine::camera_passes(&e, rt.width, rt.height, self.scene_view.game_display, &base);
+            // The Frame Debugger records the Game view (all of its cameras).
             r.set_frame_capture(self.frame_debugger.enabled, self.frame_debugger.selected);
-            r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
+            if !zengine_engine::draw_camera_passes(&mut r, &e, &passes, &mut rt) {
+                let aspect = rt.width as f32 / rt.height.max(1) as f32;
+                let vp = ViewParams {
+                    view: Mat4::look_at_lh(Vec3::new(0.0, 2.0, -6.0), Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)),
+                    proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0),
+                    camera_pos: Vec3::new(0.0, 2.0, -6.0),
+                    clear_color: Color::rgba(0.1, 0.1, 0.1, 1.0),
+                    use_skybox: false,
+                    ..base
+                };
+                r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
+            }
             let mut ui = UiDrawData::default();
             e.build_ui(rt.width as i32, rt.height as i32, &mut ui);
             r.draw_ui(&ui, &rt);

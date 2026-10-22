@@ -210,6 +210,8 @@ float4 PSBlur(FsOut i) : SV_Target {
     c += hdrTex.Sample(samPostLin, i.uv - d * 3.230769).rgb * 0.070270;
     return float4(c, 1.0);
 }
+// The target's image so far into the HDR buffer (a camera that keeps the colour of the cameras before it).
+float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
 float3 ACES(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
 float Hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 

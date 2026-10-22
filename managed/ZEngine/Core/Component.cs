@@ -214,8 +214,59 @@ namespace ZEngine
         public bool orthographic { get => Native.GetBool(id, "orthographic"); set => Native.SetBool(id, "orthographic", value); }
         public float orthographicSize { get => Native.GetFloat(id, "orthoSize", 5f); set => Native.SetFloat(id, "orthoSize", value); }
         public Color backgroundColor { get => Native.GetColor(id, "background"); set => Native.SetColor(id, "background", value); }
+        // Cameras draw in increasing depth; a Depth Only camera draws over the image of the cameras before it.
         public int depth { get => Native.GetInt(id, "depth"); set => Native.SetInt(id, "depth", value); }
+        public CameraClearFlags clearFlags
+        {
+            get => (CameraClearFlags)(Native.GetInt(id, "clearFlags") + 1);
+            set => Native.SetInt(id, "clearFlags", Math.Clamp((int)value, 1, 4) - 1);
+        }
+        // Normalized viewport: (0, 0, 1, 1) is the whole target, origin at the bottom left.
+        public Rect rect
+        {
+            get => new(Native.GetVec2(id, "viewportPosition"), Native.GetVec2(id, "viewportSize"));
+            set
+            {
+                Native.SetVec2(id, "viewportPosition", value.position);
+                Native.SetVec2(id, "viewportSize", value.size);
+            }
+        }
+        // The camera draws into this texture instead of the screen (null: the screen).
+        public RenderTexture? targetTexture
+        {
+            get => RenderTexture.FromReference(Native.GetString(id, "targetTexture"));
+            set => Native.SetString(id, "targetTexture", value?.reference ?? "");
+        }
+        // The display (0 = Display 1) the camera draws on when it has no target texture.
+        public int targetDisplay { get => Native.GetInt(id, "targetDisplay"); set => Native.SetInt(id, "targetDisplay", Math.Clamp(value, 0, 7)); }
+
+        // ---- physical camera: the field of view comes from the lens and the sensor --------------------------------
+        public bool usePhysicalProperties { get => Native.GetBool(id, "physicalCamera"); set => Native.SetBool(id, "physicalCamera", value); }
+        // Millimetres.
+        public float focalLength { get => Native.GetFloat(id, "focalLength", 50f); set => Native.SetFloat(id, "focalLength", value); }
+        public Vector2 sensorSize { get => Native.GetVec2(id, "sensorSize"); set => Native.SetVec2(id, "sensorSize", value); }
+        // Image centre offset in fractions of the sensor.
+        public Vector2 lensShift { get => Native.GetVec2(id, "lensShift"); set => Native.SetVec2(id, "lensShift", value); }
+        public GateFitMode gateFit { get => (GateFitMode)Native.GetInt(id, "gateFit", 2); set => Native.SetInt(id, "gateFit", (int)value); }
+        // f-number; with the focus distance it sets the depth of field of the camera's post-processing.
+        public float aperture { get => Native.GetFloat(id, "aperture", 16f); set => Native.SetFloat(id, "aperture", value); }
+        public float focusDistance { get => Native.GetFloat(id, "focusDistance", 10f); set => Native.SetFloat(id, "focusDistance", value); }
+        public int iso { get => Native.GetInt(id, "iso", 200); set => Native.SetInt(id, "iso", value); }
+        // Seconds.
+        public float shutterSpeed { get => Native.GetFloat(id, "shutterSpeed", 0.005f); set => Native.SetFloat(id, "shutterSpeed", value); }
+
+        public enum GateFitMode { None = 0, Vertical = 1, Horizontal = 2, Fill = 3, Overscan = 4 }
+
+        public static float FocalLengthToFieldOfView(float focalLength, float sensorSize)
+            => 2f * MathF.Atan(sensorSize / (2f * MathF.Max(focalLength, 1e-4f))) * Mathf.Rad2Deg;
+        public static float FieldOfViewToFocalLength(float fieldOfView, float sensorSize)
+            => sensorSize / (2f * MathF.Tan(Math.Clamp(fieldOfView, 1e-3f, 179.9f) * Mathf.Deg2Rad * 0.5f));
+
+        // Draws the camera into its target with the next frame, also when the camera is disabled (render on demand).
+        public void Render() => Native.Service("render.cameraRender", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
+
+    public enum CameraClearFlags { Skybox = 1, Color = 2, SolidColor = 2, Depth = 3, Nothing = 4 }
 
     public enum LightType { Directional = 0, Point = 1, Spot = 2 }
 

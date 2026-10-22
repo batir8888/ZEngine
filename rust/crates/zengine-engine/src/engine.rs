@@ -152,6 +152,8 @@ pub struct Engine {
     pub capture_delta_time: Cell<f32>,
     /// ScreenCapture.CaptureScreenshot: files the host writes with the next rendered game frame.
     pub screenshot_requests: RefCell<Vec<PathBuf>>,
+    /// Camera.Render: camera components the host draws into their targets with the next frame.
+    pub camera_render_requests: RefCell<Vec<ObjectId>>,
 
     // --- input / screen (set by the host application) -----------------------------------------------------------
     pub input_enabled: Cell<bool>,
@@ -313,6 +315,7 @@ impl Engine {
             last_real_delta: Cell::new(0.0),
             capture_delta_time: Cell::new(0.0),
             screenshot_requests: RefCell::new(Vec::new()),
+            camera_render_requests: RefCell::new(Vec::new()),
             input_enabled: Cell::new(true),
             input_origin: Cell::new(Vec2::new(0.0, 0.0)),
             input_scale: Cell::new(1.0),
@@ -1085,6 +1088,8 @@ impl Engine {
         self.physics_2d.borrow_mut().shutdown();
         self.capture_delta_time.set(0.0);
         self.screenshot_requests.borrow_mut().clear();
+        self.camera_render_requests.borrow_mut().clear();
+        self.db.borrow_mut().clear_transient_textures(); // render textures scripts made
         zengine_tilemap::library::clear_transient(); // tiles created by scripts during play
         self.run_reset_hooks(); // UI Toolkit elements scripts created and never attached
         let ready = self.scripts.ready();

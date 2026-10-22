@@ -66,8 +66,14 @@ pub fn asset_type_for_picker(t: &str) -> AssetType {
         "VisualTreeAsset" => AssetType::VisualTreeAsset,
         "StyleSheet" => AssetType::StyleSheet,
         "ScriptableObject" => AssetType::ScriptableObject,
+        "RenderTexture" => AssetType::RenderTexture,
         _ => AssetType::Texture,
     }
+}
+
+/// Whether a picker for assets of type `want` takes an asset of type `t` (texture fields take render textures).
+pub fn picker_accepts(want: AssetType, t: AssetType) -> bool {
+    t == want || (want == AssetType::Texture && t == AssetType::RenderTexture)
 }
 
 /// The name shown for an asset reference: the file name without extension, "X (builtin)" for builtins.
@@ -244,7 +250,7 @@ impl EditorApp {
                 && let Ok(db) = e.db().try_borrow()
             {
                 for r in db.all() {
-                    if r.asset_type == want && !r.is_folder {
+                    if picker_accepts(want, r.asset_type) && !r.is_folder {
                         let stem = std::path::Path::new(&r.path)
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
@@ -263,7 +269,7 @@ impl EditorApp {
             let Some(e) = zengine_engine::Engine::current() else { return Json::Null };
             let Ok(db) = e.db().try_borrow() else { return Json::Null };
             match db.find_by_path(path) {
-                Some(r) if r.asset_type == want => Json::from(r.guid.to_string()),
+                Some(r) if picker_accepts(want, r.asset_type) => Json::from(r.guid.to_string()),
                 _ => Json::Null,
             }
         });

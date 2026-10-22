@@ -24,12 +24,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zengine_core::{Json, log, log_error, log_info, log_warn};
-use zengine_engine::{BenchRecorder, Engine, EngineConfig, find_main_camera};
+use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_camera_passes};
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
 use zengine_render::{Gpu, RenderTarget, Renderer, UiDrawData, ViewParams};
-use zengine_scene::components::{Camera, camera_view, resolve_post_settings};
 
 pub use args::{Args, is_server_build};
 pub use signals::{request_stop, reset_stop, stop_requested};
@@ -185,14 +184,11 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
 
 // ------------------------------------------------------------------------------------------------ player
 
-/// The view of the scene's main camera for a `width` x `height` target (C++ `RenderFrame`); without a camera, a
-/// default view from (0, 2, -6). Project settings the C++ renderer read from the engine (shadow cascades, sorting
-/// layers, `_Time`) are filled in here.
-pub fn view_params(engine: &Engine, width: u32, height: u32) -> ViewParams<'static> {
-    let scene = engine.scene().borrow();
+/// The view parameters every camera of a frame shares: project settings the C++ renderer read from the engine
+/// (shadow cascades, sorting layers, `_Time`).
+pub fn base_view_params(engine: &Engine) -> ViewParams<'static> {
     let settings = engine.settings();
-    let aspect = width as f32 / height.max(1) as f32;
-    let mut vp = ViewParams {
+    ViewParams {
         draw_debug_lines: false,
         time: engine.time.get() as f32,
         shadow_cascades: settings.shadow_cascades,
@@ -201,30 +197,29 @@ pub fn view_params(engine: &Engine, width: u32, height: u32) -> ViewParams<'stat
         transparency_sort_mode: settings.transparency_sort_mode,
         transparency_sort_axis: settings.transparency_sort_axis,
         ..Default::default()
-    };
-    if let Some(go) = find_main_camera(&scene)
-        && let Some(cam) = scene.get_component::<Camera>(go)
-    {
-        vp.view = camera_view(&scene, go);
-        vp.proj = cam.projection(aspect);
-        vp.camera_pos = scene.position(go);
-        vp.post = resolve_post_settings(&scene, Some(go), vp.camera_pos);
-        vp.clear_color = cam.background;
-        vp.use_skybox = cam.use_skybox;
-        vp.culling_mask = cam.culling_mask;
-    } else {
-        let eye = Vec3::new(0.0, 2.0, -6.0);
-        vp.view = Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0));
-        vp.proj = Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0);
-        vp.camera_pos = eye;
     }
-    vp
 }
 
-/// Draws one frame of the game into `rt`: the scene from the main camera, then the UI on top. `ui` is reused.
+/// The view of a scene without cameras for a `width` x `height` target: from (0, 2, -6) towards the origin.
+pub fn fallback_view_params(engine: &Engine, width: u32, height: u32) -> ViewParams<'static> {
+    let aspect = width as f32 / height.max(1) as f32;
+    let eye = Vec3::new(0.0, 2.0, -6.0);
+    ViewParams {
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 500.0),
+        camera_pos: eye,
+        ..base_view_params(engine)
+    }
+}
+
+/// Draws one frame of the game into `rt`: the scene through its cameras (render texture cameras first, then those
+/// of display `display` by depth; the fallback view without one), then the UI on top. `ui` is reused.
 pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
-    let vp = view_params(engine, rt.width, rt.height);
-    renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, rt);
+    let passes = camera_passes(engine, rt.width, rt.height, 0, &base_view_params(engine));
+    if !draw_camera_passes(renderer, engine, &passes, rt) {
+        let vp = fallback_view_params(engine, rt.width, rt.height);
+        renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, rt);
+    }
     engine.build_ui(rt.width as i32, rt.height as i32, ui);
     renderer.draw_ui(ui, rt);
 }

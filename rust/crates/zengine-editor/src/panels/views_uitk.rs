@@ -671,6 +671,17 @@ impl EditorApp {
         bx.set_style("flex-direction", "column");
         bx.set_style("align-items", "stretch");
         f.begin_row("vt-row");
+        let display = f.choice(
+            "",
+            |_| (1..=8).map(|i| format!("Display {i}")).collect(),
+            |a| a.scene_view.game_display.clamp(0, 7),
+            move |a, i| {
+                a.scene_view.game_display = i;
+                save(a);
+            },
+        );
+        display.set_style("width", "90px");
+        display.set_tooltip("The display whose cameras the Game view shows (Camera.targetDisplay)");
         f.choice(
             "",
             |a| a.scene_view.game_sizes.iter().map(|s| s.name.clone()).collect(),

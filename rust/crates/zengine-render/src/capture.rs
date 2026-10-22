@@ -1,7 +1,8 @@
 //! Frame debugger capture (FR-GFX-13) and per-pass GPU timers.
 //!
 //! While capture is on, every draw (or pass) of the next views is recorded as a [`FrameEvent`]; with a limit, the
-//! draws after event `limit` are not queued, so the target shows the frame as it was at that event. GPU timers time
+//! draws after event `limit` are not queued, so the target shows the frame as it was at that event. The views of a
+//! frame (its cameras, then its UI) add to one recording, which starts when the capture is (re)requested. GPU timers time
 //! render passes with timestamp queries (when the adapter has them) and add the results to the profiler as
 //! `"GPU.<pass>"` a few frames later, never waiting for the GPU. Where the adapter can write timestamps inside a
 //! pass, the parts of the main pass (Opaque, Transparent, Lines) get their own tracks, as the C++ markers did.
@@ -65,18 +66,46 @@ pub(crate) struct Capture {
     pub recording: Vec<FrameEvent>,
     /// The last complete recording.
     pub events: Vec<FrameEvent>,
-    /// Index of the post-processing event of the previous capture (-1: none): stopping before it renders the frame
-    /// straight into the target.
-    pub last_post_event: i32,
+    /// Scene views recorded so far in this capture.
+    pub view: usize,
+    /// Per scene view, the index of its post-processing event (-1: none), in this capture and in the previous one:
+    /// stopping before it renders that view straight into the target.
+    pub posts: Vec<i32>,
+    pub prev_posts: Vec<i32>,
 }
 
 impl Default for Capture {
     fn default() -> Self {
-        Self { on: false, limit: -1, capturing: false, recording: Vec::new(), events: Vec::new(), last_post_event: -1 }
+        Self {
+            on: false,
+            limit: -1,
+            capturing: false,
+            recording: Vec::new(),
+            events: Vec::new(),
+            view: 0,
+            posts: Vec::new(),
+            prev_posts: Vec::new(),
+        }
     }
 }
 
 impl Capture {
+    /// A new recording (the frame debugger asks for a frame).
+    pub fn restart(&mut self) {
+        self.recording.clear();
+        self.view = 0;
+        self.prev_posts = std::mem::take(&mut self.posts);
+    }
+
+    /// Starts recording a scene view; returns its index in the capture.
+    pub fn begin_view(&mut self) -> usize {
+        self.view += 1;
+        if self.capturing {
+            self.posts.resize(self.view, -1);
+        }
+        self.view - 1
+    }
+
     /// Records an event while capturing (the event is built only then). False when the draw is past the limit.
     pub fn record(&mut self, ev: impl FnOnce() -> FrameEvent) -> bool {
         if !self.capturing {
@@ -99,8 +128,9 @@ impl Capture {
         }
     }
 
-    pub fn stop_before_post(&self) -> bool {
-        self.capturing && self.limit >= 0 && self.last_post_event >= 0 && self.limit < self.last_post_event
+    pub fn stop_before_post(&self, view: usize) -> bool {
+        let post = self.prev_posts.get(view).copied().unwrap_or(-1);
+        self.capturing && self.limit >= 0 && post >= 0 && self.limit < post
     }
 }
 

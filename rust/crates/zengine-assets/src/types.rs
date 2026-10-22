@@ -195,6 +195,8 @@ pub struct Texture {
     pub mips: Vec<Vec<u8>>,
     /// 9-slice border in source pixels (left, bottom, right, top), from the import settings.
     pub sprite_border: [i32; 4],
+    /// A render texture: no pixels here, cameras draw into its GPU target of `width` x `height`.
+    pub render_target: bool,
 }
 
 impl Default for Texture {
@@ -214,7 +216,34 @@ impl Default for Texture {
             format: TextureFormat::Rgba8,
             mips: Vec::new(),
             sprite_border: [0; 4],
+            render_target: false,
         }
+    }
+}
+
+impl Texture {
+    /// A render texture of `width` x `height` (filter and wrap as in [`TextureImportSettings`]).
+    pub fn render_texture(name: &str, width: i32, height: i32, filter_mode: i32, wrap_mode: i32) -> Texture {
+        let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
+        Texture {
+            name: name.to_owned(),
+            width: w,
+            height: h,
+            source_width: w,
+            source_height: h,
+            mipmaps: false,
+            filter_mode,
+            wrap_mode,
+            render_target: true,
+            ..Default::default()
+        }
+    }
+
+    /// A `.renderTexture` asset: `{"width", "height", "filterMode", "wrapMode"}` (defaults 256 x 256, bilinear,
+    /// clamp).
+    pub fn render_texture_from_json(name: &str, j: &zengine_core::Json) -> Texture {
+        let int = |k: &str, d: i64| j.get(k).and_then(zengine_core::Json::as_i64).unwrap_or(d) as i32;
+        Texture::render_texture(name, int("width", 256), int("height", 256), int("filterMode", 1), int("wrapMode", 1))
     }
 }
 
@@ -405,6 +434,8 @@ pub enum AssetType {
     StyleSheet,
     /// .asset: data of a C# ScriptableObject class (`{"scriptType": "<class>", "fields": {...}}`).
     ScriptableObject,
+    /// .renderTexture: a texture cameras draw into (see [`Texture::render_texture_from_json`]).
+    RenderTexture,
 }
 
 impl AssetType {
@@ -426,6 +457,7 @@ impl AssetType {
             VisualTreeAsset => "UXML Document",
             StyleSheet => "Style Sheet",
             ScriptableObject => "ScriptableObject",
+            RenderTexture => "Render Texture",
             Audio => "Audio",
             Text => "Text",
             Animation => "Animation",
@@ -462,6 +494,7 @@ impl AssetType {
             ".uxml" => VisualTreeAsset,
             ".uss" => StyleSheet,
             ".asset" => ScriptableObject,
+            ".rendertexture" => RenderTexture,
             ".wav" | ".ogg" | ".mp3" => Audio,
             ".txt" | ".json" | ".md" => Text,
             ".asmdef" | ".asmref" => AssemblyDefinition,

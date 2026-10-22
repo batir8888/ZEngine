@@ -37,7 +37,8 @@ pub use physics2d::{
 };
 pub use post::{PostProcess, PostSettings, Volume, resolve_post_settings};
 pub use rendering::{
-    Camera, Light, LightType, LodGroup, MeshRenderer, SkinnedMeshRenderer, SortingGroup, SpriteRenderer, camera_view,
+    CAMERA_CLEAR_NAMES, Camera, CameraClear, GATE_FIT_NAMES, GateFit, Light, LightType, LodGroup, MeshRenderer,
+    SkinnedMeshRenderer, SortingGroup, SpriteRenderer, camera_view, focal_length_to_fov, fov_to_focal_length,
 };
 pub use script::ScriptComponent;
 pub use terrain::{HeightmapImage, Terrain, TerrainGeometry};

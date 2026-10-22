@@ -215,7 +215,7 @@ pub fn asset_picker_entries(db: &mut AssetDatabase, t: &str) -> Vec<(String, Str
             }
             continue;
         }
-        if rec.asset_type == want {
+        if crate::panels::settings_uitk::picker_accepts(want, rec.asset_type) {
             out.push((base, g));
         }
     }
@@ -1667,7 +1667,9 @@ impl EditorApp {
                 let Ok(db) = e.db().try_borrow() else { return Json::Null };
                 let want = crate::panels::settings_uitk::asset_type_for_picker(&t2);
                 match db.find_by_path(&jstr(p, "path")) {
-                    Some(rec) if rec.asset_type == want => Json::from(rec.guid.to_string()),
+                    Some(rec) if crate::panels::settings_uitk::picker_accepts(want, rec.asset_type) => {
+                        Json::from(rec.guid.to_string())
+                    }
                     _ => Json::Null,
                 }
             },
@@ -2402,6 +2404,17 @@ impl EditorApp {
         self.draw_script_template_menu();
         if menu::menu_item("Material", None, false, true) {
             let p = self.db().create_material_asset(&folder, "New Material");
+            self.select_new_asset(p);
+        }
+        if menu::menu_item("Render Texture", None, false, true) {
+            let p = {
+                let mut db = self.db();
+                let p = db.unique_path(&folder, "New Render Texture", ".renderTexture");
+                let text = r#"{"width": 256, "height": 256, "filterMode": 1, "wrapMode": 1}"#;
+                write_text(&db.absolute_path(&p), &format!("{text}\n"));
+                db.refresh();
+                p
+            };
             self.select_new_asset(p);
         }
         if menu::begin_menu("Shader", true) {

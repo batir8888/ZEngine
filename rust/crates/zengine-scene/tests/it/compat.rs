@@ -1,6 +1,25 @@
-//! Scenes written by the C++ editor load and save back byte for byte.
+//! Scenes written by the C++ editor load and save with all their data: every key and value of the C++ file is in
+//! the saved scene (fields added since, like a camera's clear flags, come on top), and saving that again is byte
+//! for byte the same.
 
 use zengine_scene::{Json, Scene, SceneSerializer, components};
+
+/// Where `sub` is not part of `sup` (objects: every key of `sub` with an equal value; arrays: element by element).
+fn missing(sub: &Json, sup: &Json, at: &str) -> Option<String> {
+    match (sub, sup) {
+        (Json::Object(a), Json::Object(b)) => a.iter().find_map(|(k, v)| match b.get(k) {
+            Some(w) => missing(v, w, &format!("{at}.{k}")),
+            None => Some(format!("{at}.{k} is gone")),
+        }),
+        (Json::Array(a), Json::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).enumerate().find_map(|(i, (v, w))| missing(v, w, &format!("{at}[{i}]")))
+        }
+        // Numbers as the f32 they are stored in (the text of a parsed f64 and of the f32 written back may differ).
+        (Json::Number(a), Json::Number(b)) if a.as_f64().map(|x| x as f32) == b.as_f64().map(|x| x as f32) => None,
+        _ if sub == sup => None,
+        _ => Some(format!("{at}: {sub} became {sup}")),
+    }
+}
 
 fn round_trip(name: &str) {
     components::register_builtin_components();
@@ -9,17 +28,15 @@ fn round_trip(name: &str) {
     let doc: Json = serde_json::from_str(&text).unwrap();
     let mut scene = Scene::new();
     assert!(SceneSerializer::load(&mut scene, &doc));
-    let saved = serde_json::to_string_pretty(&SceneSerializer::save(&mut scene)).unwrap();
-    let expected = text.trim_end_matches(['\r', '\n']).replace("\r\n", "\n");
-    if saved != expected {
-        let line = saved.lines().zip(expected.lines()).position(|(a, b)| a != b).unwrap_or(0);
-        panic!(
-            "{name} differs at line {}:\n  rust: {:?}\n  c++:  {:?}",
-            line + 1,
-            saved.lines().nth(line),
-            expected.lines().nth(line)
-        );
+    let saved = SceneSerializer::save(&mut scene);
+    if let Some(m) = missing(&doc, &saved, name) {
+        panic!("{m}");
     }
+    let mut again = Scene::new();
+    assert!(SceneSerializer::load(&mut again, &saved));
+    let first = serde_json::to_string_pretty(&saved).unwrap();
+    let second = serde_json::to_string_pretty(&SceneSerializer::save(&mut again)).unwrap();
+    assert_eq!(first, second, "{name}: saving the saved scene changes it");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! are linked once rather than once per file (cargo makes every top-level file of `tests/` its own binary).
 
 mod builtin_shaders;
+mod cameras;
 mod draw_list;
 mod frame_debugger;
 mod lighting;

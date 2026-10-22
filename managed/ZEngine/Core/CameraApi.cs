@@ -5,17 +5,32 @@ using ZEngine.Interop;
 namespace ZEngine
 {
     // Projection, screen-space conversions and picking rays of a camera. Screen coordinates are pixels with the origin
-    // at the bottom-left of the game screen (the same space as Input.mousePosition); z is the distance from the camera
-    // plane along its forward axis. Viewport coordinates run 0..1 over the same area.
+    // at the bottom-left of the camera's target (the game screen, the same space as Input.mousePosition, or its
+    // target texture); z is the distance from the camera plane along its forward axis. Viewport coordinates run 0..1
+    // over the camera's rect.
     public sealed partial class Camera
     {
         float? m_Aspect;
 
         public int cullingMask { get => Native.GetInt(id, "cullingMask", -1); set => Native.SetInt(id, "cullingMask", value); }
 
-        public int pixelWidth => Screen.width;
-        public int pixelHeight => Screen.height;
-        public Rect pixelRect => new(0f, 0f, pixelWidth, pixelHeight);
+        // The camera's viewport in pixels of its target.
+        public Rect pixelRect
+        {
+            get
+            {
+                RenderTexture? t = targetTexture;
+                float w = t?.width ?? Screen.width, h = t?.height ?? Screen.height;
+                Rect r = rect;
+                float x0 = Math.Clamp(r.x, 0f, 1f), y0 = Math.Clamp(r.y, 0f, 1f);
+                float x1 = Math.Clamp(r.xMax, x0, 1f), y1 = Math.Clamp(r.yMax, y0, 1f);
+                return Rect.MinMaxRect(MathF.Round(x0 * w), MathF.Round(y0 * h), MathF.Round(x1 * w), MathF.Round(y1 * h));
+            }
+        }
+        public int pixelWidth => (int)pixelRect.width;
+        public int pixelHeight => (int)pixelRect.height;
+        public int scaledPixelWidth => pixelWidth;
+        public int scaledPixelHeight => pixelHeight;
 
         // Width over height of the game screen unless it was set explicitly.
         public float aspect
@@ -30,30 +45,68 @@ namespace ZEngine
         }
         public void ResetAspect() { m_Aspect = null; }
 
-        float TanHalfFov => MathF.Tan(fieldOfView * Mathf.Deg2Rad * 0.5f);
+        // The vertical field of view the camera renders with: a physical camera's comes from its lens, sensor and gate
+        // fit at the current aspect.
+        float EffectiveFov
+        {
+            get
+            {
+                if (!usePhysicalProperties) return fieldOfView;
+                Vector2 s = sensorSize;
+                float sw = MathF.Max(s.x, 1e-3f), sh = MathF.Max(s.y, 1e-3f), a = aspect;
+                bool fitHeight = gateFit switch
+                {
+                    GateFitMode.Horizontal => false,
+                    GateFitMode.Fill => sw / sh > a,
+                    GateFitMode.Overscan => sw / sh <= a,
+                    _ => true,
+                };
+                return FocalLengthToFieldOfView(focalLength, fitHeight ? sh : sw / a);
+            }
+        }
+
+        float TanHalfFov => MathF.Tan(EffectiveFov * Mathf.Deg2Rad * 0.5f);
+
+        // Perspective: tangents of the half field of view across and up, and the image centre in normalized device
+        // coordinates (a physical camera's lens shift).
+        void Lens(out float tx, out float ty, out float ox, out float oy)
+        {
+            ox = oy = 0f;
+            if (usePhysicalProperties)
+            {
+                Vector2 shift = lensShift;
+                ox = 2f * shift.x;
+                oy = 2f * shift.y;
+                if (gateFit == GateFitMode.None)
+                {
+                    // The sensor stretched to the screen: each axis keeps its own field of view.
+                    Vector2 s = sensorSize;
+                    float f = MathF.Max(focalLength, 1e-4f);
+                    tx = MathF.Max(s.x, 1e-3f) / (2f * f);
+                    ty = MathF.Max(s.y, 1e-3f) / (2f * f);
+                    return;
+                }
+            }
+            ty = TanHalfFov;
+            tx = ty * aspect;
+        }
 
         // Camera-space offset (x right, y up, z forward) of normalized device coordinates at depth z.
         Vector3 LocalFromNdc(float nx, float ny, float z)
         {
-            float a = aspect;
             if (orthographic)
             {
                 float s = orthographicSize;
-                return new Vector3(nx * s * a, ny * s, z);
+                return new Vector3(nx * s * aspect, ny * s, z);
             }
-            float t = TanHalfFov;
-            return new Vector3(nx * t * a * z, ny * t * z, z);
+            Lens(out float tx, out float ty, out float ox, out float oy);
+            return new Vector3((nx - ox) * tx * z, (ny - oy) * ty * z, z);
         }
 
         static float Safe(float v) => MathF.Abs(v) < 1e-8f ? (v < 0f ? -1e-8f : 1e-8f) : v;
 
         // ---- screen / viewport -> world ---------------------------------------------------------------------
-        public Vector3 ScreenToWorldPoint(Vector3 position)
-        {
-            float nx = position.x / Safe(pixelWidth) * 2f - 1f, ny = position.y / Safe(pixelHeight) * 2f - 1f;
-            Transform tr = transform;
-            return tr.position + tr.rotation * LocalFromNdc(nx, ny, position.z);
-        }
+        public Vector3 ScreenToWorldPoint(Vector3 position) => ViewportToWorldPoint(ScreenToViewportPoint(position));
 
         public Vector3 ViewportToWorldPoint(Vector3 position)
         {
@@ -61,8 +114,16 @@ namespace ZEngine
             return tr.position + tr.rotation * LocalFromNdc(position.x * 2f - 1f, position.y * 2f - 1f, position.z);
         }
 
-        public Vector3 ScreenToViewportPoint(Vector3 position) => new(position.x / Safe(pixelWidth), position.y / Safe(pixelHeight), position.z);
-        public Vector3 ViewportToScreenPoint(Vector3 position) => new(position.x * pixelWidth, position.y * pixelHeight, position.z);
+        public Vector3 ScreenToViewportPoint(Vector3 position)
+        {
+            Rect r = pixelRect;
+            return new((position.x - r.x) / Safe(r.width), (position.y - r.y) / Safe(r.height), position.z);
+        }
+        public Vector3 ViewportToScreenPoint(Vector3 position)
+        {
+            Rect r = pixelRect;
+            return new(r.x + position.x * r.width, r.y + position.y * r.height, position.z);
+        }
 
         // ---- world -> screen / viewport ---------------------------------------------------------------------
         // Points behind the camera get a negative z.
@@ -79,23 +140,19 @@ namespace ZEngine
             }
             else
             {
-                float t = Safe(TanHalfFov), z = Safe(local.z);
-                nx = local.x / (z * t * a);
-                ny = local.y / (z * t);
+                Lens(out float tx, out float ty, out float ox, out float oy);
+                float z = Safe(local.z);
+                nx = local.x / (z * Safe(tx)) + ox;
+                ny = local.y / (z * Safe(ty)) + oy;
             }
             return new Vector3(nx * 0.5f + 0.5f, ny * 0.5f + 0.5f, local.z);
         }
 
-        public Vector3 WorldToScreenPoint(Vector3 position)
-        {
-            Vector3 v = WorldToViewportPoint(position);
-            return new Vector3(v.x * pixelWidth, v.y * pixelHeight, v.z);
-        }
+        public Vector3 WorldToScreenPoint(Vector3 position) => ViewportToScreenPoint(WorldToViewportPoint(position));
 
         // ---- rays ------------------------------------------------------------------------------------------
         // The ray starts on the near clip plane and goes through the point.
-        public Ray ScreenPointToRay(Vector3 pos)
-            => ViewportPointToRay(new Vector3(pos.x / Safe(pixelWidth), pos.y / Safe(pixelHeight), 0f));
+        public Ray ScreenPointToRay(Vector3 pos) => ViewportPointToRay(ScreenToViewportPoint(new Vector3(pos.x, pos.y, 0f)));
 
         public Ray ViewportPointToRay(Vector3 pos)
         {
@@ -130,7 +187,17 @@ namespace ZEngine
                     float s = orthographicSize, a = aspect;
                     return Matrix4x4.Ortho(-s * a, s * a, -s, s, nearClipPlane, farClipPlane);
                 }
-                return Matrix4x4.Perspective(fieldOfView, aspect, nearClipPlane, farClipPlane);
+                Matrix4x4 m = Matrix4x4.Perspective(EffectiveFov, aspect, nearClipPlane, farClipPlane);
+                if (usePhysicalProperties)
+                {
+                    // Per-axis fields of view (gate fit None) and the lens shift (column 2: the view looks along -z).
+                    Lens(out float tx, out float ty, out float ox, out float oy);
+                    m.m00 = 1f / tx;
+                    m.m11 = 1f / ty;
+                    m.m02 = -ox;
+                    m.m12 = -oy;
+                }
+                return m;
             }
         }
 

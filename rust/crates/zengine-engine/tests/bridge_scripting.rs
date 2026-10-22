@@ -21,7 +21,7 @@ use zengine_math::{Vec2, Vec3};
 use zengine_platform::input::{self, InputEvent, PointerKind, PointerSample};
 use zengine_scene::Scene;
 use zengine_scene::components::{
-    Animator, AudioSource, BoxCollider2D, PlayableDirector, ScriptComponent, Tilemap, UIDocument,
+    Animator, AudioSource, BoxCollider2D, Camera, PlayableDirector, ScriptComponent, Tilemap, UIDocument,
 };
 use zengine_ui::font::FontLibrary;
 use zengine_ui::uitk::TextField;
@@ -237,6 +237,7 @@ fn scripts_through_the_bridge() {
     component_lookup(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
+    cameras(&engine, &root);
 
     engine.shutdown();
 }
@@ -368,6 +369,72 @@ fn character_and_renderers(e: &Engine, root: &Path) {
     let shots = e.take_screenshot_requests();
     assert!(shots.len() == 1 && shots[0].ends_with("Shots/probe.png"), "{shots:?}");
     e.exit_play();
+}
+
+const CAMERA_PROBE_CS: &str = r#"using ZEngine;
+
+public class CameraProbe : MonoBehaviour
+{
+    void Start()
+    {
+        var cam = gameObject.AddComponent<Camera>();
+        cam.clearFlags = CameraClearFlags.Depth;
+        cam.rect = new Rect(0.5f, 0f, 0.5f, 1f);
+        cam.targetDisplay = 2;
+        var rt = new RenderTexture(64, 32, 24);
+        cam.targetTexture = rt;
+        new GameObject("Cam1:" + cam.clearFlags + ":" + cam.rect.x + ":" + (cam.targetTexture == rt) + ":" + rt.IsCreated()
+                       + ":" + cam.pixelWidth + "x" + cam.pixelHeight + ":" + cam.targetDisplay);
+        cam.usePhysicalProperties = true;
+        cam.focalLength = 50f;
+        cam.gateFit = Camera.GateFitMode.Vertical;
+        new GameObject("Cam2:" + Mathf.Round(Camera.FocalLengthToFieldOfView(50f, 24f)) + ":" + cam.gateFit + ":" + cam.sensorSize.y);
+        // Screen points are pixels of the camera's target; viewport points run over its rect (the right half).
+        Vector3 v = cam.ScreenToViewportPoint(new Vector3(48f, 16f, 0f));
+        Vector3 back = cam.ViewportToScreenPoint(v);
+        new GameObject("Cam3:" + v.x + ":" + v.y + ":" + back.x + ":" + ((string)rt).StartsWith("rt:"));
+        cam.Render();
+        var other = new GameObject("Mirror").AddComponent<Camera>();
+        other.targetTexture = rt;
+        new GameObject("Cam4:" + (other.targetTexture == cam.targetTexture));
+        var gone = new RenderTexture(8, 8);
+        gone.Create();
+        other.targetTexture = gone;
+        gone.Release();
+        new GameObject("Cam5:" + gone.IsCreated() + ":" + (other.targetTexture == null));
+    }
+}
+"#;
+
+/// Cameras from scripts (FR-GFX-12): clear flags, viewport rect, display, render textures made by scripts,
+/// Camera.Render requests and the physical camera.
+fn cameras(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/CameraProbe.cs"), CAMERA_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Cameras");
+    let host_go = host(e, "CameraHost", "CameraProbe");
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    for n in [
+        "Cam1:Depth:0.5:True:True:32x32:2",
+        "Cam2:27:Vertical:24",
+        "Cam3:0.5:0.5:48:True",
+        "Cam4:True",
+        "Cam5:False:True",
+    ] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Cam")).collect::<Vec<_>>());
+    }
+    {
+        let s = e.scene().borrow();
+        let cam = s.get_component::<Camera>(host_go).expect("camera");
+        assert_eq!((cam.clear_flags, cam.target_display, cam.viewport_position.x), (2, 2, 0.5));
+        assert!(cam.target_texture.starts_with("rt:") && cam.physical && cam.gate_fit == 1);
+        let t = e.db().borrow_mut().load_texture(&cam.target_texture).expect("render texture");
+        assert!(t.render_target && (t.width, t.height) == (64, 32));
+    }
+    assert_eq!(e.camera_render_requests.borrow().len(), 1, "Camera.Render is queued for the host");
+    e.exit_play();
+    assert!(e.camera_render_requests.borrow().is_empty());
 }
 
 /// Unity's lifecycle around inactive objects and disabled scripts: their instances exist (GetComponent, references

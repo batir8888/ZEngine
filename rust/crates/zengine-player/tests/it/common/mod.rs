@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use zengine_math::{Color, Vec3};
-use zengine_scene::components::{Camera, MeshRenderer, register_builtin_components};
+use zengine_scene::components::{Camera, CameraClear, MeshRenderer, register_builtin_components};
 use zengine_scene::{Scene, SceneSerializer};
 
 pub fn write(path: &Path, text: &str) {
@@ -35,7 +35,7 @@ pub fn camera_scene(background: Color) -> Scene {
     let id = scene.add_component(cam, "Camera").unwrap();
     let c = scene.get_as_mut::<Camera>(id).unwrap();
     c.background = background;
-    c.use_skybox = false;
+    c.clear_flags = CameraClear::SolidColor as i32;
     let cube = scene.create("Cube", None);
     let id = scene.add_component(cube, "MeshRenderer").unwrap();
     scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "builtin:Red".into();

@@ -447,6 +447,42 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             g.version += 1;
             r.num(1.0)
         }
+        // RenderTexture made by a script: "width height filterMode wrapMode" -> its texture reference.
+        "render.rtCreate" => {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            let mut a = [0.0f32; 4];
+            scan_f32(k, &mut a);
+            let name = format!("rt:{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let t = zengine_assets::Texture::render_texture(
+                "RenderTexture",
+                a[0] as i32,
+                a[1] as i32,
+                a[2] as i32,
+                a[3] as i32,
+            );
+            e.db().borrow_mut().register_transient_texture(&name, Some(std::sync::Arc::new(t)));
+            r.str(&name)
+        }
+        "render.rtRelease" => {
+            if k.starts_with("rt:") {
+                e.db().borrow_mut().register_transient_texture(k, None);
+            }
+            r.num(1.0)
+        }
+        // "width height" of a render texture (asset or made by a script); nothing for other references.
+        "render.rtSize" => match e.db().borrow_mut().load_texture(k).filter(|t| t.render_target) {
+            Some(t) => r.str(&format!("{} {}", t.width, t.height)),
+            None => 0,
+        },
+        // Camera.Render: the camera draws into its target with the next frame (even when disabled).
+        "render.cameraRender" => {
+            let id = id_of(k);
+            let mut q = e.camera_render_requests.borrow_mut();
+            if !q.contains(&id) {
+                q.push(id);
+            }
+            r.num(1.0)
+        }
         // A skinned renderer's bone objects as space-separated ids (0 where one is gone).
         "render.getBones" => {
             let scene = e.scene().borrow();
