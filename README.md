@@ -105,6 +105,14 @@ cargo test --workspace
 cargo clippy --all-targets -- -D warnings
 ```
 
+Интеграционные тесты крейта собраны в один исполняемый файл `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули:
+так крейт и его зависимости линкуются один раз, а не на каждый файл (exe с PDB — сотни МБ). Новый файл тестов
+кладите в `tests/it/` и добавляйте `mod` в `main.rs`: без него файл не компилируется и его тесты молча не
+запускаются, а файл прямо в `tests/` cargo соберёт отдельным exe. Отдельными остаются тесты, запускающие CoreCLR (он
+стартует один раз на процесс): `bench_micro`, `bridge_assemblies`, `bridge_scripting`, `scripting` в
+`zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` в `zengine-script`. Один модуль:
+`cargo test -p zengine-render --test it shaders::`.
+
 Бенчмарки:
 
 ```bat

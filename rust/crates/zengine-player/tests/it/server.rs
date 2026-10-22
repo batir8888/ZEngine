@@ -6,14 +6,13 @@
 //! (ZEngine.dll from `ZENGINE_MANAGED_DIR` or `dotnet build`; skipped without it). The C++ probe reads
 //! Application.isBatchMode and Application.dataPath through the C# bridge.
 
-mod common;
-
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use common::{managed_dir, scene_json, write};
 use zengine_player::{Args, EXIT_GAME_FAILED, EXIT_OK, is_server_build, request_stop, run_server};
+
+use crate::common::{managed_dir, scene_json, write};
 
 fn server_project(root: &Path, scene: &str) {
     write(

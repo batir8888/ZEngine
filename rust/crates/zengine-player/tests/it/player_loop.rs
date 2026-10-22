@@ -1,13 +1,12 @@
 //! The player's frame loop run headless over a temporary project: engine ticks, the main camera's view, UI,
 //! the screenshot of the last frame and a benchmark run. Needs a GPU and DXC (skipped on CI without them).
 
-mod common;
-
-use common::{camera_scene, write_project};
 use serde_json::Value as Json;
 use zengine_math::Color;
 use zengine_player::{Args, EXIT_OK, run_player};
 use zengine_render::Renderer;
+
+use crate::common::{camera_scene, write_project};
 
 fn gpu_available() -> bool {
     match Renderer::headless() {

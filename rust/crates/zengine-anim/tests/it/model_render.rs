@@ -10,8 +10,7 @@ use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{LodGroup, MeshRenderer, register_builtin_components};
 
-mod common;
-use common::build_gltf;
+use crate::common::build_gltf;
 
 #[test]
 fn model_render() {
