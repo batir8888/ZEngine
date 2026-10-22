@@ -1,6 +1,6 @@
 //! Shader assets (FR-GFX-04).
 //!
-//! A .shader file declares material properties, render states and one HLSL program:
+//! A .shader file declares material properties, render states and HLSL programs. The short form has one program:
 //!
 //! ```text
 //! Shader "Custom/Dissolve"
@@ -11,9 +11,11 @@
 //! }
 //! Cull Back      Off | Front | Back
 //! ZWrite On      On | Off
-//! ZTest LEqual   LEqual | Always
+//! ZTest LEqual   LEqual | Less | Greater | GEqual | Equal | NotEqual | Always | Never
 //! Blend Off      Off | Alpha | Additive | Premultiplied
-//! Queue Geometry Geometry | AlphaTest | Transparent | <number>
+//! ColorMask RGBA 0 | any of R, G, B, A
+//! Offset 0, 0    slope factor, constant units of the depth bias
+//! Queue Geometry Background | Geometry | AlphaTest | Transparent | Overlay (+/- n) | <number>
 //! HLSLPROGRAM
 //! #pragma vertex vert
 //! #pragma fragment frag
@@ -23,9 +25,39 @@
 //! ENDHLSL
 //! ```
 //!
+//! The ShaderLab form has passes, each with its own states and program; states outside the passes apply to every
+//! pass, and HLSLINCLUDE code goes before every pass's program:
+//!
+//! ```text
+//! Shader "Custom/Outlined" {
+//!     Properties { ... }
+//!     SubShader {
+//!         Tags { "Queue" = "Geometry" }
+//!         HLSLINCLUDE
+//!         #include "ZEngine.hlsl"
+//!         ENDHLSL
+//!         Pass {
+//!             Name "Outline"
+//!             Cull Front
+//!             HLSLPROGRAM ... ENDHLSL
+//!         }
+//!         Pass { HLSLPROGRAM ... ENDHLSL }
+//!         Pass {
+//!             Tags { "LightMode" = "ShadowCaster" }
+//!             HLSLPROGRAM ... ENDHLSL
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! Passes without a LightMode (or Always, ForwardBase, UniversalForward, SRPDefaultUnlit) are drawn one after
+//! another in the main pass; a ShadowCaster pass draws the object into the shadow maps (without one the built-in
+//! caster does); passes with other LightModes are not drawn. Only the first SubShader is used.
+//!
 //! Properties become a constant buffer (one float4 slot each) and textures t4.. with samplers s4..; a texture
 //! property also gets `<name>_ST` (tiling xy, offset zw). Keywords from multi_compile / shader_feature select
-//! variants, compiled on first use. .compute files hold compute kernels: `#pragma kernel CSMain`.
+//! variants, compiled on first use (or when a build precompiles them). .compute files hold compute kernels:
+//! `#pragma kernel CSMain`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -76,6 +108,98 @@ impl Default for ShaderProperty {
     }
 }
 
+/// One pass of a shader: its render states, tags and HLSL program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderPass {
+    /// `Name "..."`.
+    pub name: String,
+    /// `Tags { "LightMode" = "..." }`, "" when the pass has none.
+    pub light_mode: String,
+    /// 0 off, 1 front, 2 back.
+    pub cull: i32,
+    pub zwrite: bool,
+    /// 0 less-equal, 1 always, 2 less, 3 greater, 4 greater-equal, 5 equal, 6 not equal, 7 never.
+    pub ztest: i32,
+    /// 0 off, 1 alpha, 2 additive, 3 premultiplied.
+    pub blend: i32,
+    /// Channels written (ColorMask): R 1, G 2, B 4, A 8.
+    pub color_mask: u8,
+    /// `Offset factor, units`: slope factor and constant units of the depth bias.
+    pub offset: [f32; 2],
+    pub vertex_entry: String,
+    pub fragment_entry: String,
+    /// Each set: one keyword is active ("_" = none).
+    pub keyword_sets: Vec<Vec<String>>,
+    /// Per keyword set: declared with shader_feature (builds leave out the variants no material uses).
+    pub feature_sets: Vec<bool>,
+    /// HLSL between HLSLPROGRAM and ENDHLSL (pragmas removed, line numbers kept).
+    pub program: String,
+    /// Line of the program in the file (for error messages).
+    pub program_line: usize,
+}
+
+impl Default for ShaderPass {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            light_mode: String::new(),
+            cull: 2,
+            zwrite: true,
+            ztest: 0,
+            blend: 0,
+            color_mask: 15,
+            offset: [0.0; 2],
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            keyword_sets: Vec::new(),
+            feature_sets: Vec::new(),
+            program: String::new(),
+            program_line: 1,
+        }
+    }
+}
+
+/// Per set, the first enabled keyword (or the set's default).
+fn resolve_sets(sets: &[Vec<String>], enabled: &BTreeSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for set in sets {
+        let mut pick = set.iter().find(|w| *w != "_" && enabled.contains(*w)).cloned().unwrap_or_default();
+        if pick.is_empty() && set.first().is_some_and(|f| f != "_") {
+            pick = set[0].clone(); // a set without "_" always has one keyword on
+        }
+        if !pick.is_empty() {
+            out.push(pick);
+        }
+    }
+    out
+}
+
+impl ShaderPass {
+    /// Drawn in the main pass: no LightMode, or a forward one of Unity's pipelines.
+    pub fn is_forward(&self) -> bool {
+        const FORWARD: [&str; 8] = [
+            "",
+            "Always",
+            "ForwardBase",
+            "Forward",
+            "ForwardOnly",
+            "UniversalForward",
+            "UniversalForwardOnly",
+            "SRPDefaultUnlit",
+        ];
+        FORWARD.iter().any(|m| ieq(m, &self.light_mode))
+    }
+
+    pub fn is_shadow_caster(&self) -> bool {
+        ieq(&self.light_mode, "ShadowCaster")
+    }
+
+    /// Active keywords of this pass for the enabled ones: per set, the first enabled one (or the set's default).
+    pub fn resolve_keywords(&self, enabled: &BTreeSet<String>) -> Vec<String> {
+        resolve_sets(&self.keyword_sets, enabled)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderAsset {
     /// Display name ("Custom/Dissolve").
@@ -83,22 +207,23 @@ pub struct ShaderAsset {
     /// Project-relative file.
     pub path: String,
     pub properties: Vec<ShaderProperty>,
-    /// 0 off, 1 front, 2 back.
+    /// States, entry points and program of the first pass drawn in the main pass (of a single-pass shader: the
+    /// shader's). [`ShaderAsset::passes`] has every pass.
     pub cull: i32,
     pub zwrite: bool,
-    /// 0 less-equal, 1 always.
     pub ztest: i32,
-    /// 0 off, 1 alpha, 2 additive, 3 premultiplied.
     pub blend: i32,
     pub queue: i32,
     pub vertex_entry: String,
     pub fragment_entry: String,
-    /// Each set: one keyword is active ("_" = none).
+    /// The keyword sets of all passes, each distinct set once.
     pub keyword_sets: Vec<Vec<String>>,
-    /// HLSL between HLSLPROGRAM and ENDHLSL (pragmas removed, line numbers kept).
     pub program: String,
-    /// Line of the program in the file (for error messages).
     pub program_line: usize,
+    /// The passes in file order.
+    pub passes: Vec<ShaderPass>,
+    /// HLSLINCLUDE blocks: (line of the code, code), put before every pass's program.
+    pub includes: Vec<(usize, String)>,
     pub errors: Vec<String>,
     /// The whole file (for shader graphs: the generated code).
     pub source: String,
@@ -120,6 +245,8 @@ impl Default for ShaderAsset {
             keyword_sets: Vec::new(),
             program: String::new(),
             program_line: 1,
+            passes: Vec::new(),
+            includes: Vec::new(),
             errors: Vec::new(),
             source: String::new(),
         }
@@ -217,9 +344,452 @@ fn parse_default(text: &str, p: &mut ShaderProperty) {
     p.value[0] = atof(t);
 }
 
+/// Render queue of a `Queue` command or tag: a name with an optional offset ("Geometry+1"), or a number.
+fn queue_value(v: &str) -> i32 {
+    let (name, offset) = match v.find(['+', '-']) {
+        Some(i) if i > 0 => (&v[..i], atoi(&v[i..])),
+        _ => (v, 0),
+    };
+    let base = match name.to_ascii_lowercase().as_str() {
+        "background" => 1000,
+        "geometry" => 2000,
+        "alphatest" => 2450,
+        "geometrylast" => 2500,
+        "transparent" => 3000,
+        "overlay" => 4000,
+        _ => return atoi(v),
+    };
+    base + offset
+}
+
+/// The `"key" = "value"` pairs of a Tags line.
+fn tag_pairs(t: &str) -> Vec<(String, String)> {
+    let quoted: Vec<&str> = t.split('"').skip(1).step_by(2).collect();
+    quoted.chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].to_owned(), c[1].to_owned())).collect()
+}
+
+/// A `#pragma` of a program: entry points and keyword sets.
+fn read_pragma(t: &str, p: &mut ShaderPass) {
+    let w: Vec<&str> = t.split_whitespace().collect();
+    if w.len() >= 3 && w[1] == "vertex" {
+        p.vertex_entry = w[2].into();
+    } else if w.len() >= 3 && w[1] == "fragment" {
+        p.fragment_entry = w[2].into();
+    } else if w.len() >= 3 && (w[1].starts_with("multi_compile") || w[1].starts_with("shader_feature")) {
+        let feature = w[1].starts_with("shader_feature");
+        let mut set: Vec<String> =
+            w[2..].iter().map(|x| if *x == "__" { "_".into() } else { (*x).to_owned() }).collect();
+        if feature && set.len() == 1 && set[0] != "_" {
+            set.insert(0, "_".into()); // a lone shader_feature keyword can be off, as in Unity
+        }
+        p.keyword_sets.push(set);
+        p.feature_sets.push(feature);
+    }
+}
+
+/// What a `{` opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Block {
+    Shader,
+    SubShader,
+    /// A SubShader after the first one: everything in it is ignored.
+    Skipped,
+    Pass,
+    Tags,
+    Stencil,
+    Other,
+}
+
+/// Where the HLSL being read goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Code {
+    Pass,
+    /// A program outside the passes (the short form).
+    Top,
+    Include,
+    Skip,
+}
+
+/// Line-by-line reader of a .shader file.
+struct Parser {
+    s: ShaderAsset,
+    blocks: Vec<Block>,
+    /// A block keyword whose `{` is on the next line.
+    pending: Option<Block>,
+    in_props: bool,
+    code: Option<Code>,
+    code_text: String,
+    code_line: usize,
+    /// States outside the passes (each pass starts from them).
+    base: ShaderPass,
+    /// The open pass and whether it has its program.
+    pass: Option<(ShaderPass, bool)>,
+    /// Pragmas of the HLSLINCLUDE blocks and of the short form's program.
+    include: ShaderPass,
+    top: ShaderPass,
+    top_program: Option<(String, usize)>,
+    subshaders: usize,
+}
+
+impl Parser {
+    fn error(&mut self, line_no: usize, msg: &str) {
+        self.s.errors.push(format!("{}({line_no}): {msg}", self.s.path));
+    }
+
+    fn skipping(&self) -> bool {
+        self.blocks.contains(&Block::Skipped)
+    }
+
+    /// The states commands set: the open pass's, else those of every pass.
+    fn state(&mut self) -> &mut ShaderPass {
+        match &mut self.pass {
+            Some((p, _)) => p,
+            None => &mut self.base,
+        }
+    }
+
+    fn open(&mut self, block: Block) {
+        let block = if self.skipping() {
+            Block::Other
+        } else {
+            match block {
+                Block::SubShader => {
+                    self.subshaders += 1;
+                    if self.subshaders > 1 { Block::Skipped } else { block }
+                }
+                Block::Pass => {
+                    let p = ShaderPass { name: String::new(), light_mode: String::new(), ..self.base.clone() };
+                    self.pass = Some((p, false));
+                    block
+                }
+                _ => block,
+            }
+        };
+        self.blocks.push(block);
+    }
+
+    fn close(&mut self, line_no: usize) {
+        if self.blocks.pop() == Some(Block::Pass)
+            && let Some((p, has_program)) = self.pass.take()
+        {
+            if has_program {
+                self.s.passes.push(p);
+            } else {
+                self.error(line_no, "Pass without HLSLPROGRAM");
+            }
+        }
+    }
+
+    /// A line of HLSL (or its end).
+    fn hlsl_line(&mut self, code: Code, line: &str, t: &str) {
+        if t == "ENDHLSL" || t == "ENDCG" {
+            let text = std::mem::take(&mut self.code_text);
+            let at = self.code_line;
+            match code {
+                Code::Pass => {
+                    if let Some((p, has_program)) = &mut self.pass {
+                        (p.program, p.program_line, *has_program) = (text, at, true);
+                    }
+                }
+                Code::Top => self.top_program = Some((text, at)),
+                Code::Include => self.s.includes.push((at, text)),
+                Code::Skip => {}
+            }
+            self.code = None;
+            return;
+        }
+        if t.starts_with("#pragma") {
+            let target = match code {
+                Code::Pass => self.pass.as_mut().map(|(p, _)| p),
+                Code::Top => Some(&mut self.top),
+                Code::Include => Some(&mut self.include),
+                Code::Skip => None,
+            };
+            if let Some(p) = target {
+                read_pragma(t, p);
+            }
+            self.code_text.push('\n'); // keep line numbers
+            return;
+        }
+        self.code_text += line;
+        self.code_text.push('\n');
+    }
+
+    fn property(&mut self, line_no: usize, t: &str) {
+        if t == "}" {
+            self.in_props = false;
+            return;
+        }
+        if t == "{" {
+            return;
+        }
+        let Some((name, display, ty, range, default)) = parse_property_line(t) else {
+            self.error(line_no, &format!("cannot read property: {t}"));
+            return;
+        };
+        let mut p = ShaderProperty { name, display, ..Default::default() };
+        p.prop_type = if ieq(&ty, "Color") {
+            PropertyType::Color
+        } else if ieq(&ty, "Vector") {
+            PropertyType::Vector
+        } else if ieq(&ty, "2D") || ieq(&ty, "Texture") {
+            PropertyType::Texture
+        } else if ieq(&ty, "Range") {
+            let (lo, hi) = range.unwrap_or_default();
+            p.min = atof(&lo);
+            p.max = atof(&hi);
+            PropertyType::Range
+        } else if ieq(&ty, "Int") || ieq(&ty, "Integer") {
+            PropertyType::Int
+        } else if ieq(&ty, "Float") {
+            PropertyType::Float
+        } else {
+            self.error(line_no, &format!("unknown property type {ty}"));
+            return;
+        };
+        parse_default(&default, &mut p);
+        self.s.properties.push(p);
+    }
+
+    fn tags(&mut self, t: &str) {
+        for (k, v) in tag_pairs(t) {
+            if ieq(&k, "Queue") {
+                self.s.queue = queue_value(&v);
+            } else if ieq(&k, "LightMode")
+                && let Some((p, _)) = &mut self.pass
+            {
+                p.light_mode = v;
+            }
+        }
+    }
+
+    /// A line outside programs and the Properties block.
+    fn structure(&mut self, line_no: usize, t: &str) {
+        if t == "{" {
+            let block = self.pending.take().unwrap_or(Block::Other);
+            self.open(block);
+            return;
+        }
+        if t == "}" {
+            self.pending = None;
+            self.close(line_no);
+            return;
+        }
+        self.pending = None;
+        match self.blocks.last() {
+            Some(Block::Tags) => return self.tags(t),
+            Some(Block::Stencil) => return,
+            _ => {}
+        }
+        let w: Vec<&str> = t.split_whitespace().collect();
+        let head = w[0].trim_end_matches('{');
+        let opens = t.ends_with('{');
+        // `Keyword {` opens a block now, `Keyword` alone on the next line's `{`.
+        let block = |this: &mut Self, b: Block| {
+            if opens {
+                this.open(b);
+            } else if !t.contains('{') {
+                this.pending = Some(b);
+            }
+        };
+        if self.skipping() {
+            if matches!(head, "HLSLPROGRAM" | "CGPROGRAM" | "HLSLINCLUDE" | "CGINCLUDE") {
+                self.code = Some(Code::Skip);
+            } else if opens || matches!(head, "Pass" | "Tags" | "Stencil" | "SubShader") {
+                block(self, Block::Other);
+            }
+            return;
+        }
+        let arg = |i: usize| w.get(i).copied().unwrap_or("");
+        match head {
+            "Shader" => {
+                if let Some(a) = t.find('"') {
+                    let rest = &t[a + 1..];
+                    self.s.name = rest.find('"').map_or(rest, |b| &rest[..b]).to_owned();
+                }
+                block(self, Block::Shader);
+            }
+            "Properties" => self.in_props = true,
+            "SubShader" => block(self, Block::SubShader),
+            "Pass" => block(self, Block::Pass),
+            "Tags" => {
+                self.tags(t);
+                if opens {
+                    self.open(Block::Tags);
+                } else if !t.contains('{') {
+                    self.pending = Some(Block::Tags);
+                }
+            }
+            "Stencil" => {
+                self.error(line_no, "Stencil is not supported");
+                block(self, Block::Stencil);
+            }
+            "HLSLPROGRAM" | "CGPROGRAM" => {
+                let code = match &self.pass {
+                    Some((_, true)) => {
+                        self.error(line_no, "a Pass has one HLSLPROGRAM");
+                        Code::Skip
+                    }
+                    Some(_) => Code::Pass,
+                    None if self.top_program.is_some() => {
+                        self.error(line_no, "a second HLSLPROGRAM outside a Pass");
+                        Code::Skip
+                    }
+                    None => Code::Top,
+                };
+                self.code = Some(code);
+                self.code_line = line_no + 1;
+            }
+            "HLSLINCLUDE" | "CGINCLUDE" => {
+                self.code = Some(Code::Include);
+                self.code_line = line_no + 1;
+            }
+            "Name" => {
+                if let (Some((p, _)), Some(a)) = (&mut self.pass, t.find('"')) {
+                    let rest = &t[a + 1..];
+                    p.name = rest.find('"').map_or(rest, |b| &rest[..b]).to_owned();
+                }
+            }
+            "Cull" if w.len() > 1 => {
+                self.state().cull = if ieq(arg(1), "Off") {
+                    0
+                } else if ieq(arg(1), "Front") {
+                    1
+                } else {
+                    2
+                }
+            }
+            "ZWrite" if w.len() > 1 => self.state().zwrite = !ieq(arg(1), "Off"),
+            "ZTest" if w.len() > 1 => {
+                const TESTS: [&str; 8] =
+                    ["LEqual", "Always", "Less", "Greater", "GEqual", "Equal", "NotEqual", "Never"];
+                match TESTS.iter().position(|x| ieq(x, arg(1))) {
+                    Some(i) => self.state().ztest = i as i32,
+                    None if ieq(arg(1), "Off") => self.state().ztest = 1,
+                    None => self.error(line_no, &format!("unknown ZTest {}", arg(1))),
+                }
+            }
+            "Blend" if w.len() > 1 => {
+                let pair = |a: &str, b: &str| w.len() > 2 && ieq(arg(1), a) && ieq(arg(2), b);
+                self.state().blend = if ieq(arg(1), "Off") || pair("One", "Zero") {
+                    0
+                } else if ieq(arg(1), "Additive") || pair("One", "One") || pair("SrcAlpha", "One") {
+                    2
+                } else if ieq(arg(1), "Premultiplied") || pair("One", "OneMinusSrcAlpha") {
+                    3
+                } else {
+                    1
+                }
+            }
+            "ColorMask" if w.len() > 1 => {
+                let mut mask = 0u8;
+                if arg(1) != "0" {
+                    for c in arg(1).chars() {
+                        match c.to_ascii_uppercase() {
+                            'R' => mask |= 1,
+                            'G' => mask |= 2,
+                            'B' => mask |= 4,
+                            'A' => mask |= 8,
+                            _ => return self.error(line_no, &format!("unknown ColorMask {}", arg(1))),
+                        }
+                    }
+                }
+                self.state().color_mask = mask;
+            }
+            "Offset" if w.len() > 1 => {
+                let rest = t["Offset".len()..].replace(',', " ");
+                let v: Vec<f32> = rest.split_whitespace().map(atof).collect();
+                self.state().offset = [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)];
+            }
+            "Queue" if w.len() > 1 => self.s.queue = queue_value(arg(1)),
+            "UsePass" | "GrabPass" => self.error(line_no, &format!("{head} is not supported")),
+            // Unity commands without an effect here.
+            "LOD" | "Fallback" | "FallBack" | "CustomEditor" | "Lighting" | "AlphaToMask" | "ZClip"
+            | "Conservative" => {}
+            _ if opens => {
+                self.error(line_no, &format!("unexpected '{t}'"));
+                self.open(Block::Other);
+            }
+            _ => self.error(line_no, &format!("unexpected '{t}'")),
+        }
+    }
+
+    fn finish(mut self) -> ShaderAsset {
+        let path = self.s.path.clone();
+        if self.in_props {
+            self.s.errors.push(format!("{path}: Properties block is not closed"));
+        }
+        if self.code.is_some() {
+            self.s.errors.push(format!("{path}: HLSLPROGRAM without ENDHLSL"));
+        }
+        if self.pass.is_some() {
+            self.s.errors.push(format!("{path}: Pass block is not closed"));
+        }
+        match self.top_program.take() {
+            Some((program, program_line)) if self.s.passes.is_empty() => {
+                let top = std::mem::take(&mut self.top);
+                self.s.passes.push(ShaderPass {
+                    vertex_entry: top.vertex_entry,
+                    fragment_entry: top.fragment_entry,
+                    keyword_sets: top.keyword_sets,
+                    feature_sets: top.feature_sets,
+                    program,
+                    program_line,
+                    ..self.base.clone()
+                });
+            }
+            Some(_) => self.s.errors.push(format!("{path}: HLSLPROGRAM outside a Pass (the passes have their own)")),
+            None if self.s.passes.is_empty() => self.s.errors.push(format!("{path}: no HLSLPROGRAM block")),
+            None => {}
+        }
+        // HLSLINCLUDE pragmas: default entry points and keyword sets of every pass.
+        let inc = &self.include;
+        for p in &mut self.s.passes {
+            for (entry, shared, fallback) in
+                [(&mut p.vertex_entry, &inc.vertex_entry, "vert"), (&mut p.fragment_entry, &inc.fragment_entry, "frag")]
+            {
+                if entry.is_empty() {
+                    *entry = if shared.is_empty() { fallback.into() } else { shared.clone() };
+                }
+            }
+            p.keyword_sets.splice(0..0, inc.keyword_sets.iter().cloned());
+            p.feature_sets.splice(0..0, inc.feature_sets.iter().copied());
+        }
+        let s = &mut self.s;
+        if let Some(first) = s.passes.iter().find(|p| p.is_forward()).or(s.passes.first()).cloned() {
+            (s.cull, s.zwrite, s.ztest, s.blend) = (first.cull, first.zwrite, first.ztest, first.blend);
+            (s.vertex_entry, s.fragment_entry) = (first.vertex_entry, first.fragment_entry);
+            (s.program, s.program_line) = (first.program, first.program_line);
+        }
+        for set in s.passes.iter().flat_map(|p| &p.keyword_sets) {
+            if !s.keyword_sets.contains(set) {
+                s.keyword_sets.push(set.clone());
+            }
+        }
+        if s.name.is_empty() {
+            let stem = Path::new(&path).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            s.name = if stem.is_empty() { path.clone() } else { stem };
+        }
+        if s.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).count() > 8 {
+            s.errors.push(format!("{path}: at most 8 texture properties"));
+        }
+        self.s
+    }
+}
+
 impl ShaderAsset {
     pub fn transparent(&self) -> bool {
-        self.blend != 0 || self.queue >= 2500
+        self.blend != 0 || self.queue >= 2500 || self.passes.iter().any(|p| p.is_forward() && p.blend != 0)
+    }
+
+    /// The passes drawn in the main pass, in order, with their indices.
+    pub fn forward_passes(&self) -> impl Iterator<Item = (usize, &ShaderPass)> {
+        self.passes.iter().enumerate().filter(|(_, p)| p.is_forward())
+    }
+
+    /// The ShadowCaster pass and its index.
+    pub fn shadow_caster(&self) -> Option<(usize, &ShaderPass)> {
+        self.passes.iter().enumerate().find(|(_, p)| p.is_shadow_caster())
     }
 
     /// Every keyword that selects a variant.
@@ -227,19 +797,20 @@ impl ShaderAsset {
         self.keyword_sets.iter().flatten().filter(|w| *w != "_").cloned().collect()
     }
 
-    /// Active keywords for a material: per set, the first enabled one (or the set's default).
+    /// Active keywords for a material over the keyword sets of all passes: per set, the first enabled one (or the
+    /// set's default).
     pub fn resolve_keywords(&self, enabled: &BTreeSet<String>) -> Vec<String> {
-        let mut out = Vec::new();
-        for set in &self.keyword_sets {
-            let mut pick = set.iter().find(|w| *w != "_" && enabled.contains(*w)).cloned().unwrap_or_default();
-            if pick.is_empty() && set.first().is_some_and(|f| f != "_") {
-                pick = set[0].clone(); // a set without "_" always has one keyword on
-            }
-            if !pick.is_empty() {
-                out.push(pick);
-            }
+        resolve_sets(&self.keyword_sets, enabled)
+    }
+
+    /// The HLSL of a pass: generated property declarations, the HLSLINCLUDE blocks and the pass's program, with
+    /// `#line` markers into the file (`#include`s not expanded yet).
+    pub fn pass_source(&self, pass: &ShaderPass) -> String {
+        let mut src = self.generated_header();
+        for (line, code) in &self.includes {
+            src += &format!("#line {line} \"{}\"\n{code}", self.path);
         }
-        out
+        src + &format!("#line {} \"{}\"\n{}", pass.program_line, self.path, pass.program)
     }
 
     /// Constant buffer and texture declarations prepended to the program.
@@ -295,9 +866,21 @@ impl ShaderAsset {
 
     /// Parses a .shader file. Errors are kept in `errors` (the asset is still returned).
     pub fn parse(text: &str, path: &str) -> ShaderAsset {
-        let mut s = ShaderAsset { path: path.to_owned(), source: text.to_owned(), ..Default::default() };
-        let (mut in_props, mut in_program, mut saw_program) = (false, false, false);
-        let mut program = String::new();
+        let mut p = Parser {
+            s: ShaderAsset { path: path.to_owned(), source: text.to_owned(), ..Default::default() },
+            blocks: Vec::new(),
+            pending: None,
+            in_props: false,
+            code: None,
+            code_text: String::new(),
+            code_line: 1,
+            base: ShaderPass::default(),
+            pass: None,
+            include: ShaderPass::default(),
+            top: ShaderPass::default(),
+            top_program: None,
+            subshaders: 0,
+        };
         let mut lines: Vec<&str> = text.split('\n').collect();
         if lines.len() > 1 && lines.last() == Some(&"") {
             lines.pop(); // getline does not report the empty piece after a final newline
@@ -306,139 +889,25 @@ impl ShaderAsset {
             let line_no = idx + 1;
             let line = raw.strip_suffix('\r').unwrap_or(raw);
             let t = line.trim();
-            if in_program {
-                if t == "ENDHLSL" || t == "ENDCG" {
-                    in_program = false;
-                    continue;
-                }
-                if t.starts_with("#pragma") {
-                    let w: Vec<&str> = t.split_whitespace().collect();
-                    if w.len() >= 3 && w[1] == "vertex" {
-                        s.vertex_entry = w[2].into();
-                    } else if w.len() >= 3 && w[1] == "fragment" {
-                        s.fragment_entry = w[2].into();
-                    } else if w.len() >= 3 && (w[1].starts_with("multi_compile") || w[1].starts_with("shader_feature"))
-                    {
-                        s.keyword_sets.push(w[2..].iter().map(|x| (*x).to_owned()).collect());
-                    }
-                    program.push('\n'); // keep line numbers
-                    continue;
-                }
-                program += line;
-                program.push('\n');
+            if let Some(code) = p.code {
+                p.hlsl_line(code, line, t);
                 continue;
             }
             if t.is_empty() || t.starts_with("//") {
                 continue;
             }
-            if in_props {
-                if t == "}" {
-                    in_props = false;
-                    continue;
-                }
-                if t == "{" {
-                    continue;
-                }
-                let Some((name, display, ty, range, default)) = parse_property_line(t) else {
-                    s.errors.push(format!("{path}({line_no}): cannot read property: {t}"));
-                    continue;
-                };
-                let mut p = ShaderProperty { name, display, ..Default::default() };
-                p.prop_type = if ieq(&ty, "Color") {
-                    PropertyType::Color
-                } else if ieq(&ty, "Vector") {
-                    PropertyType::Vector
-                } else if ieq(&ty, "2D") || ieq(&ty, "Texture") {
-                    PropertyType::Texture
-                } else if ieq(&ty, "Range") {
-                    let (lo, hi) = range.unwrap_or_default();
-                    p.min = atof(&lo);
-                    p.max = atof(&hi);
-                    PropertyType::Range
-                } else if ieq(&ty, "Int") || ieq(&ty, "Integer") {
-                    PropertyType::Int
-                } else if ieq(&ty, "Float") {
-                    PropertyType::Float
-                } else {
-                    s.errors.push(format!("{path}({line_no}): unknown property type {ty}"));
-                    continue;
-                };
-                parse_default(&default, &mut p);
-                s.properties.push(p);
+            if p.in_props {
+                p.property(line_no, t);
                 continue;
             }
-            let w: Vec<&str> = t.split_whitespace().collect();
-            let arg = |i: usize| w.get(i).copied().unwrap_or("");
-            match w[0] {
-                "Shader" if t.contains('"') => {
-                    let a = t.find('"').expect("checked");
-                    let rest = &t[a + 1..];
-                    s.name = rest.find('"').map_or(rest, |b| &rest[..b]).to_owned();
-                }
-                "Properties" => in_props = true,
-                "HLSLPROGRAM" | "CGPROGRAM" => {
-                    in_program = true;
-                    saw_program = true;
-                    s.program_line = line_no + 1;
-                }
-                "Cull" if w.len() > 1 => {
-                    s.cull = if ieq(arg(1), "Off") {
-                        0
-                    } else if ieq(arg(1), "Front") {
-                        1
-                    } else {
-                        2
-                    }
-                }
-                "ZWrite" if w.len() > 1 => s.zwrite = !ieq(arg(1), "Off"),
-                "ZTest" if w.len() > 1 => s.ztest = if ieq(arg(1), "Always") { 1 } else { 0 },
-                "Blend" if w.len() > 1 => {
-                    s.blend = if ieq(arg(1), "Off") {
-                        0
-                    } else if ieq(arg(1), "Additive") || (w.len() > 2 && ieq(arg(1), "One") && ieq(arg(2), "One")) {
-                        2
-                    } else if ieq(arg(1), "Premultiplied")
-                        || (w.len() > 2 && ieq(arg(1), "One") && ieq(arg(2), "OneMinusSrcAlpha"))
-                    {
-                        3
-                    } else {
-                        1
-                    }
-                }
-                "Queue" if w.len() > 1 => {
-                    s.queue = if ieq(arg(1), "Transparent") {
-                        3000
-                    } else if ieq(arg(1), "AlphaTest") {
-                        2450
-                    } else if ieq(arg(1), "Geometry") {
-                        2000
-                    } else {
-                        atoi(arg(1))
-                    }
-                }
-                "SubShader" | "Pass" | "Tags" => {} // structure only
-                _ if t == "{" || t == "}" => {}
-                _ => s.errors.push(format!("{path}({line_no}): unexpected '{t}'")),
-            }
+            // A comment after the command (outside quotes).
+            let t = match t.find("//") {
+                Some(i) if t[..i].matches('"').count() % 2 == 0 => t[..i].trim_end(),
+                _ => t,
+            };
+            p.structure(line_no, t);
         }
-        if in_props {
-            s.errors.push(format!("{path}: Properties block is not closed"));
-        }
-        if in_program {
-            s.errors.push(format!("{path}: HLSLPROGRAM without ENDHLSL"));
-        }
-        if !saw_program {
-            s.errors.push(format!("{path}: no HLSLPROGRAM block"));
-        }
-        if s.name.is_empty() {
-            let stem = Path::new(path).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-            s.name = if stem.is_empty() { path.to_owned() } else { stem };
-        }
-        if s.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).count() > 8 {
-            s.errors.push(format!("{path}: at most 8 texture properties"));
-        }
-        s.program = program;
-        s
+        p.finish()
     }
 }
 

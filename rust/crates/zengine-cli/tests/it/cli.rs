@@ -625,6 +625,20 @@ fn shaders() {
     let (code, env) = zengine(&["-p", &r, "shader", "check"]);
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["shaders"].as_array().unwrap().len(), 3);
+
+    // Every pass of a ShaderLab shader compiles with its own source (the include block before each program).
+    let two_pass = "Shader \"Test/TwoPass\" {\n SubShader {\n  HLSLINCLUDE\n  #include \"ZEngine.hlsl\"\n  ENDHLSL\n  \
+         Pass {\n   Cull Front\n   HLSLPROGRAM\n   #pragma vertex vert\n   #pragma fragment frag\n   \
+         float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS * 1.1); }\n   \
+         float4 frag() : SV_Target { return 1; }\n   ENDHLSL\n  }\n  Pass {\n   HLSLPROGRAM\n   #pragma vertex vs\n   \
+         #pragma fragment ps\n   float4 vs(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }\n   \
+         float4 ps() : SV_Target { return 0.5; }\n   ENDHLSL\n  }\n }\n}\n";
+    std::fs::write(root.join("Assets/Shaders/TwoPass.shader"), two_pass).unwrap();
+    let (code, env) = zengine(&["-p", &r, "shader", "compile", "Assets/Shaders/TwoPass.shader"]);
+    assert_eq!(code, 0, "{env}");
+    let entries: Vec<&str> =
+        env["data"]["entries"].as_array().unwrap().iter().map(|e| e["entry"].as_str().unwrap()).collect();
+    assert_eq!(entries, ["vert", "frag", "vs", "ps"]);
 }
 
 #[test]

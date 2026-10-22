@@ -1,5 +1,5 @@
-//! Materials with their own shaders (`.shader` assets and shader graphs): one program per shader file version
-//! and keyword combination, the property constant buffer (b2) and the property textures (t4.. / s4..).
+//! Materials with their own shaders (`.shader` assets and shader graphs): one program per shader file version,
+//! pass and keyword combination, the property constant buffer (b2) and the property textures (t4.. / s4..).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -13,44 +13,54 @@ use crate::program::{
 };
 use crate::shader::{PropertyType, ShaderAsset, expand_includes, resolve_include, shader_globals};
 
-/// A compiled variant of a shader asset.
+/// A compiled variant of a shader asset's pass.
 pub struct CustomProgram {
     pub program: Arc<Program>,
     /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
     pub inputs: [u8; 3],
 }
 
-/// The full source of a variant: generated property declarations, the program, includes expanded.
-fn variant_source(db: &AssetDatabase, s: &ShaderAsset) -> Result<String, String> {
-    let src = format!("{}#line {} \"{}\"\n{}", s.generated_header(), s.program_line, s.path, s.program);
+/// What DXC compiles for a variant of pass `pass`: the full source (generated property declarations, HLSLINCLUDE
+/// blocks, the pass's program, includes expanded) and the defines.
+pub fn variant_input(
+    db: &AssetDatabase,
+    s: &ShaderAsset,
+    pass: usize,
+    keywords: &[String],
+) -> Result<(String, Vec<String>), String> {
+    let p = s.passes.get(pass).ok_or_else(|| format!("Shader '{}' has no pass {pass}", s.name))?;
     let mut resolve = |name: &str, from: &str| resolve_include(db, name, from);
-    expand_includes(&src, &s.path, 1, &mut resolve)
+    let source = expand_includes(&s.pass_source(p), &s.path, 1, &mut resolve)?;
+    let mut defines: Vec<String> = keywords.iter().map(|k| format!("{k}=1")).collect();
+    defines.push("ZENGINE=1".into());
+    Ok((source, defines))
 }
 
-/// Compiles the vertex and fragment entries of `s` with `keywords` defined.
+/// Compiles the vertex and fragment entries of pass `pass` of `s` with `keywords` defined.
 pub fn build(
     device: &wgpu::Device,
     db: &AssetDatabase,
     s: &ShaderAsset,
+    pass: usize,
     keywords: &[String],
 ) -> Result<CustomProgram, String> {
     if !s.errors.is_empty() {
         return Err(s.errors.join("\n"));
     }
-    let source = variant_source(db, s)?;
-    let mut defines: Vec<String> = keywords.iter().map(|k| format!("{k}=1")).collect();
-    defines.push("ZENGINE=1".into());
-    let semantics = input_semantics(&compile_cached_reflect(&source, &s.vertex_entry, Stage::Vertex, &defines)?);
+    let (source, defines) = variant_input(db, s, pass, keywords)?;
+    let p = &s.passes[pass];
+    let semantics = input_semantics(&compile_cached_reflect(&source, &p.vertex_entry, Stage::Vertex, &defines)?);
     let inputs = mesh_input_locations(&semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
-    let vs = build_stage(device, &source, &s.vertex_entry, Stage::Vertex, &defines)?;
-    let fs = build_stage(device, &source, &s.fragment_entry, Stage::Fragment, &defines)?;
-    let program = Arc::new(Program::new(device, &s.name, vs, Some(fs), &LayoutOverrides::default()));
+    let vs = build_stage(device, &source, &p.vertex_entry, Stage::Vertex, &defines)?;
+    let fs = build_stage(device, &source, &p.fragment_entry, Stage::Fragment, &defines)?;
+    let name = if p.name.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, p.name) };
+    let program = Arc::new(Program::new(device, &name, vs, Some(fs), &LayoutOverrides::default()));
     Ok(CustomProgram { program, inputs })
 }
 
-/// The program key: shader reference, file stamp and active keywords.
-pub fn variant_key(shader_ref: &str, stamp: u64, active: &[String]) -> String {
-    let mut key = format!("{shader_ref}|{stamp}|");
+/// The program key: shader reference, file stamp, pass and active keywords.
+pub fn variant_key(shader_ref: &str, stamp: u64, pass: usize, active: &[String]) -> String {
+    let mut key = format!("{shader_ref}|{stamp}|{pass}|");
     for k in active {
         key += k;
         key.push(';');
@@ -58,12 +68,13 @@ pub fn variant_key(shader_ref: &str, stamp: u64, active: &[String]) -> String {
     key
 }
 
-/// Active keywords: material, global (Shader.EnableKeyword) and renderer keywords, resolved per keyword set.
-pub fn active_keywords(s: &ShaderAsset, mat: &Material, renderer_keywords: &[String]) -> Vec<String> {
+/// Active keywords of pass `pass`: material, global (Shader.EnableKeyword) and renderer keywords, resolved per
+/// keyword set.
+pub fn active_keywords(s: &ShaderAsset, pass: usize, mat: &Material, renderer_keywords: &[String]) -> Vec<String> {
     let mut enabled: BTreeSet<String> = mat.keywords.iter().cloned().collect();
     enabled.extend(shader_globals().keywords.iter().cloned());
     enabled.extend(renderer_keywords.iter().cloned());
-    s.resolve_keywords(&enabled)
+    s.passes.get(pass).map(|p| p.resolve_keywords(&enabled)).unwrap_or_default()
 }
 
 /// Property values: defaults < material < global values < renderer block. Returns the constant buffer floats
