@@ -388,6 +388,15 @@ impl EditorApp {
                 } else {
                     b.text(&format!("Failed {}: {}", r.time, r.error), "ed-error").set_style("white-space", "normal");
                 }
+                if r.shader_variants + r.stripped_variants > 0 {
+                    b.text(
+                        &format!(
+                            "Shader variants: {} precompiled, {} stripped (shader_feature keywords no material enables)",
+                            r.shader_variants, r.stripped_variants
+                        ),
+                        "",
+                    );
+                }
                 b.begin_section("Steps", false);
                 for (name, ms) in &r.steps {
                     b.text(&format!("{ms:8.0} ms  {name}"), "");

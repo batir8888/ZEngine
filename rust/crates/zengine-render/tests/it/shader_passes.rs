@@ -13,6 +13,7 @@ use zengine_scene::components::{Light, MeshRenderer, register_builtin_components
 const SIZE: usize = 64;
 
 const OUTLINED: &str = r#"Shader "Test/Outlined" {
+    Properties { _MainTex ("Texture", 2D) = "white" {} }
     SubShader {
         Tags { "Queue" = "Geometry+1" "RenderType" = "Opaque" }
         HLSLINCLUDE
@@ -129,6 +130,7 @@ fn shaderlab_form_parses_into_passes() {
     let s = ShaderAsset::parse(OUTLINED, "Assets/Outlined.shader");
     assert!(s.errors.is_empty(), "{:?}", s.errors);
     assert_eq!((s.name.as_str(), s.queue, s.passes.len()), ("Test/Outlined", 2001, 3));
+    assert!(s.properties.len() == 1 && s.properties[0].texture == "white", "{:?}", s.properties);
     let (outline, main, meta) = (&s.passes[0], &s.passes[1], &s.passes[2]);
     assert!(outline.name == "Outline" && outline.cull == 1 && outline.is_forward());
     assert!(main.cull == 2 && main.is_forward() && main.program.contains("float4(0, 1, 0, 1)"));
@@ -143,7 +145,7 @@ fn shaderlab_form_parses_into_passes() {
     assert_eq!(s.keyword_sets, [["_", "TINT_ON"]]);
     // The pass source: properties, the include block and the pass's program, each at its line of the file.
     let src = s.pass_source(main);
-    let inc = src.find("#line 5 \"Assets/Outlined.shader\"\n").expect("include block at its line");
+    let inc = src.find("#line 6 \"Assets/Outlined.shader\"\n").expect("include block at its line");
     let prog = src.find(&format!("#line {} \"Assets/Outlined.shader\"\n", main.program_line)).expect("program");
     assert!(inc < prog && src[prog..].contains("float4(0, 1, 0, 1)") && !src.contains("float4(1, 0, 0, 1)"));
     // The first forward pass is mirrored on the asset (single-pass users).

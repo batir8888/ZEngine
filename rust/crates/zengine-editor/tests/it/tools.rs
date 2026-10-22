@@ -338,6 +338,12 @@ fn player_build_copies_the_game_incrementally() {
     assert_eq!(app.build_pipeline.last_build_exe, out.join(exe));
     let r = app.build_pipeline.last_build.clone();
     assert!(r.success && r.copied > 0 && r.files.iter().any(|f| f.1 == "Scenes"));
+    // The shaders are precompiled: at least the built-in programs' stages.
+    let shaders = r.files.iter().filter(|f| f.1 == "Shaders").count();
+    assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
+    let shipped = std::fs::read_dir(out.join("Library").join("ShaderCache")).unwrap().count();
+    assert_eq!(shipped, shaders);
+    assert!(r.steps.iter().any(|s| s.0 == "Compile shaders"));
     assert_eq!(r.platform, if cfg!(windows) { "WindowsStandalone64" } else { "LinuxStandalone64" });
     assert!(r.files.windows(2).all(|w| w[0].2 >= w[1].2), "largest first");
     // The report round-trips through its JSON.

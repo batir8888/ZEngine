@@ -6,11 +6,13 @@
 //! textures and samplers serves every draw.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zengine_core::FastMap;
+use zengine_core::{FastMap, log_warn};
 
 use crate::dxc::{self, CB_BASE, SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
 
@@ -300,6 +302,74 @@ pub fn cache_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("ZEngine").join("ShaderCache")
 }
 
+/// Precompiled caches searched before the user's: the `Library/ShaderCache` of a build (see `crate::precompile`).
+static SHIPPED: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+thread_local! {
+    /// Stages this thread had to find elsewhere than in the shipped caches.
+    static SHIPPED_MISSES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Adds a folder of precompiled SPIR-V (a build's `Library/ShaderCache`), searched before the user's cache.
+pub fn add_shipped_cache(dir: PathBuf) {
+    let mut s = SHIPPED.write().unwrap_or_else(|e| e.into_inner());
+    if !s.contains(&dir) {
+        s.push(dir);
+    }
+}
+
+pub fn remove_shipped_cache(dir: &Path) {
+    SHIPPED.write().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
+}
+
+/// How many stages this thread compiled (or took from the user's cache) while shipped caches were set: the
+/// variants a build did not precompile.
+pub fn shipped_misses() -> usize {
+    SHIPPED_MISSES.with(Cell::get)
+}
+
+/// The cache file name of a stage: a hash of the source, entry point, stage, defines and SPIR-V flavour.
+fn cache_name(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> String {
+    let defs = defines.join(";");
+    let key = hash_parts(&[
+        source,
+        entry,
+        &format!("{stage:?}"),
+        &defs,
+        if reflect { "dxc-spirv-reflect-1" } else { "dxc-spirv-1" },
+    ]);
+    format!("{key:016x}.spv")
+}
+
+fn read_spirv(file: &Path) -> Option<Vec<u32>> {
+    let bytes = std::fs::read(file).ok()?;
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    Some(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect())
+}
+
+/// Writes the SPIR-V of a stage into `dir` under its cache name (compiled, or taken from the caches) and returns
+/// the file. An existing file is kept: names are content hashes.
+pub fn precompile_stage(
+    dir: &Path,
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+    reflect: bool,
+) -> Result<PathBuf, String> {
+    let file = dir.join(cache_name(source, entry, stage, defines, reflect));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let words = cached(source, entry, stage, defines, reflect)?;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
 /// HLSL -> SPIR-V through the on-disk cache.
 pub fn compile_cached(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
     cached(source, entry, stage, defines, false)
@@ -311,20 +381,18 @@ pub fn compile_cached_reflect(source: &str, entry: &str, stage: Stage, defines: 
 }
 
 fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> Result<Vec<u32>, String> {
-    let defs = defines.join(";");
-    let key = hash_parts(&[
-        source,
-        entry,
-        &format!("{stage:?}"),
-        &defs,
-        if reflect { "dxc-spirv-reflect-1" } else { "dxc-spirv-1" },
-    ]);
-    let file = cache_dir().join(format!("{key:016x}.spv"));
-    if let Ok(bytes) = std::fs::read(&file)
-        && !bytes.is_empty()
-        && bytes.len() % 4 == 0
-    {
-        return Ok(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect());
+    let name = cache_name(source, entry, stage, defines, reflect);
+    let shipped = SHIPPED.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(words) = shipped.iter().find_map(|d| read_spirv(&d.join(&name))) {
+        return Ok(words);
+    }
+    if !shipped.is_empty() {
+        SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
+        log_warn!("Shader stage {entry} ({stage:?}) was not precompiled into the build; compiling it now");
+    }
+    let file = cache_dir().join(name);
+    if let Some(words) = read_spirv(&file) {
+        return Ok(words);
     }
     let words = if reflect {
         dxc::compile_reflect(source, entry, stage, defines)?

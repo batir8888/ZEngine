@@ -319,6 +319,12 @@ fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
 /// until the window closes, the game quits, `--frames` are done or the benchmark finishes. Headless runs need
 /// `--frames` (or `--bench`); without it they stop after one frame.
 pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
+    // A build's precompiled shaders: the renderer compiles only what is missing there (before it is created: it
+    // compiles the built-in programs right away).
+    let shipped = args.project.join("Library").join("ShaderCache");
+    if shipped.is_dir() {
+        zengine_render::program::add_shipped_cache(shipped);
+    }
     // Window + renderer. Declared before the engine: the engine shuts down first.
     let (mut window, mut renderer) = if args.headless {
         match Renderer::headless() {

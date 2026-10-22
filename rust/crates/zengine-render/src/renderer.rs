@@ -677,12 +677,41 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
     slot.as_ref().expect("created").view.clone()
 }
 
+/// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
+/// defines when a renderer is created (and precompiled by builds).
+pub const BUILTIN_STAGES: [(&str, Stage); 21] = [
+    ("VSMesh", Stage::Vertex),
+    ("VSMeshInst", Stage::Vertex),
+    ("VSSkinned", Stage::Vertex),
+    ("VSMeshLM", Stage::Vertex),
+    ("VSSky", Stage::Vertex),
+    ("VSLine", Stage::Vertex),
+    ("VSParticle", Stage::Vertex),
+    ("VSUI", Stage::Vertex),
+    ("VSFull", Stage::Vertex),
+    ("PSMesh", Stage::Fragment),
+    ("PSMeshG", Stage::Fragment),
+    ("PSSky", Stage::Fragment),
+    ("PSLine", Stage::Fragment),
+    ("PSParticle", Stage::Fragment),
+    ("PSUI", Stage::Fragment),
+    ("PSBright", Stage::Fragment),
+    ("PSBlur", Stage::Fragment),
+    ("PSSsao", Stage::Fragment),
+    ("PSComposite", Stage::Fragment),
+    ("PSCopy", Stage::Fragment),
+    ("PSSsr", Stage::Fragment),
+];
+
 impl Renderer {
     /// A renderer on `gpu`. Fails when the built-in shaders cannot be compiled (DXC missing or broken).
     pub fn new(gpu: Arc<Gpu>) -> Result<Renderer, String> {
         let device = &gpu.device;
         let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
-        let stage = |entry: &str, s: Stage| build_stage(device, &source, entry, s, &[]);
+        let stage = |entry: &str, s: Stage| {
+            debug_assert!(BUILTIN_STAGES.contains(&(entry, s)), "{entry} missing from BUILTIN_STAGES");
+            build_stage(device, &source, entry, s, &[])
+        };
         let no = LayoutOverrides::default();
         // Post-processing reads the depth buffer with Load: an unfilterable float texture.
         let post = LayoutOverrides { unfilterable_textures: vec![SRV_BASE + 2], non_filtering_samplers: vec![] };

@@ -1,0 +1,203 @@
+//! Shader variants precompiled for builds (FR-GFX-04): the cache covers every stage the renderer compiles for the
+//! materials it was made for, and the variants of shader_feature keywords no material enables are left out.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material};
+use zengine_core::files;
+use zengine_math::{Color, Mat4, Quat, Vec3};
+use zengine_render::precompile::{pass_variants, precompile};
+use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
+use zengine_render::renderer::BUILTIN_STAGES;
+use zengine_render::shader::ShaderAsset;
+use zengine_render::{Renderer, ViewParams};
+use zengine_scene::Scene;
+use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+
+const SHADER: &str = r#"Shader "Test/Variants" {
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        #pragma multi_compile _ FOG_ON
+        struct V2F { float4 pos : SV_POSITION; };
+        V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS); return o; }
+        ENDHLSL
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma shader_feature DETAIL_ON
+            #pragma shader_feature _ A_ON B_ON
+            float4 frag(V2F i) : SV_Target {
+                float4 c = float4(0.2, 0.2, 0.2, 1);
+#ifdef FOG_ON
+                c.r += 0.3;
+#endif
+#ifdef DETAIL_ON
+                c.g += 0.3;
+#endif
+#if defined(A_ON) || defined(B_ON)
+                c.b += 0.3;
+#endif
+                return c;
+            }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "ShadowCaster" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 frag(V2F i) : SV_Target { return 0; }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "Meta" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 frag(V2F i) : SV_Target { return 1; }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+const COMPUTE: &str = "#pragma kernel Main\nRWStructuredBuffer<float> data;\n\
+                       [numthreads(64, 1, 1)]\nvoid Main(uint3 id : SV_DispatchThreadID) { data[id.x] = 1; }\n";
+
+/// Registers a shipped cache for the test and removes it at the end (also when the test fails).
+struct Shipped(PathBuf);
+
+impl Drop for Shipped {
+    fn drop(&mut self) {
+        remove_shipped_cache(&self.0);
+    }
+}
+
+fn keywords(k: &[&str]) -> Vec<String> {
+    k.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn variants_follow_the_materials() {
+    let s = ShaderAsset::parse(SHADER, "Assets/Variants.shader");
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let m = |k: &[&str]| Material { keywords: keywords(k), ..Default::default() };
+    let (plain, detail, b) = (m(&[]), m(&["DETAIL_ON"]), m(&["B_ON", "DETAIL_ON"]));
+    // Forward pass: FOG_ON (multi_compile) both ways times the three feature choices of the materials; of the
+    // 2 x 2 x 3 combinations, 6 are stripped.
+    let (v, stripped) = pass_variants(&s, 0, &[&plain, &detail, &b, &detail]);
+    // In set order (FOG_ON, DETAIL_ON, A_ON / B_ON), sorted.
+    let expect: Vec<Vec<String>> = [
+        &[][..],
+        &["DETAIL_ON"],
+        &["DETAIL_ON", "B_ON"],
+        &["FOG_ON"],
+        &["FOG_ON", "DETAIL_ON"],
+        &["FOG_ON", "DETAIL_ON", "B_ON"],
+    ]
+    .iter()
+    .map(|k| keywords(k))
+    .collect();
+    assert_eq!((v, stripped), (expect, 6));
+    // The ShadowCaster pass has only the multi_compile set: nothing to strip.
+    let (v, stripped) = pass_variants(&s, 1, &[&plain]);
+    assert_eq!((v, stripped), (vec![keywords(&[]), keywords(&["FOG_ON"])], 0));
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    files::write_text_file(root.join(rel), text).unwrap();
+}
+
+fn material(db: &mut AssetDatabase, root: &Path, name: &str, m: &Material) -> String {
+    let rel = format!("Assets/{name}.mat");
+    write(root, &rel, &serde_json::to_string_pretty(&m.to_json()).unwrap());
+    db.refresh();
+    db.ref_from_path(&rel)
+}
+
+/// A row of cubes with `mats` over a floor, lit by a shadow-casting directional light, seen from above.
+fn scene(mats: &[String]) -> Scene {
+    let mut sc = Scene::new();
+    let floor = sc.create("Floor", None);
+    let id = sc.add_component(floor, "MeshRenderer").unwrap();
+    sc.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "builtin:Plane".into();
+    for (i, m) in mats.iter().enumerate() {
+        let go = sc.create("Cube", None);
+        let id = sc.add_component(go, "MeshRenderer").unwrap();
+        {
+            let mr = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+            mr.mesh = "builtin:Cube".into();
+            mr.material = m.clone();
+        }
+        sc.transform_mut(go).local_position = Vec3::new(i as f32 * 1.5 - 2.0, 0.5, 0.0);
+    }
+    let l = sc.create("Light", None);
+    let id = sc.add_component(l, "Light").unwrap();
+    sc.get_as_mut::<Light>(id).unwrap().shadows = true;
+    sc.transform_mut(l).local_rotation = Quat::look_rotation(Vec3::new(0.3, -1.0, 0.2), Vec3::FORWARD);
+    sc
+}
+
+#[test]
+fn builds_ship_the_variants_their_materials_use() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Assets/Variants.shader", SHADER);
+    write(root, "Assets/Fill.compute", COMPUTE);
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    db.refresh();
+    let shader = db.ref_from_path("Assets/Variants.shader");
+    let m = |k: &[&str]| Material { shader: shader.clone(), keywords: keywords(k), ..Default::default() };
+    let used = [m(&[]), m(&["DETAIL_ON"]), m(&["FOG_ON", "B_ON"])];
+    let refs: Vec<String> =
+        used.iter().enumerate().map(|(i, mat)| material(&mut db, root, &format!("M{i}"), mat)).collect();
+    let compute = db.ref_from_path("Assets/Fill.compute");
+
+    // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants (3 stages each), 1 kernel
+    let cache = root.join("Build").join("ShaderCache");
+    let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
+    let report = precompile(&mut db, &cache, &mats, std::slice::from_ref(&compute));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!((report.variants, report.stripped), (8, 6));
+    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 8 * 3 + 1);
+    assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
+    let again = precompile(&mut db, &cache, &mats, std::slice::from_ref(&compute));
+    assert_eq!(again.files, report.files);
+
+    // ---- the player: everything it compiles is in the shipped cache, the built-in programs included
+    add_shipped_cache(cache.clone());
+    let _shipped = Shipped(cache.clone());
+    let before = shipped_misses();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let eye = Vec3::new(0.0, 8.0, -1.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(10.0, 10.0, 0.1, 30.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        draw_debug_lines: false,
+        shadows: true,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(32, 32);
+    r.render_scene(&mut db, &mut scene(&refs), &vp, &mut rt);
+    assert_eq!(r.shader_error("Assets/Variants.shader"), "");
+    assert_eq!(r.compute_find_kernel(&mut db, &compute, "Main"), 0);
+    assert_eq!(shipped_misses() - before, 0, "stages missing from the precompiled cache");
+
+    // A shader_feature keyword no material of the build enables was stripped: it compiles when used.
+    let stripped = material(&mut db, root, "Stripped", &m(&["A_ON"]));
+    r.render_scene(&mut db, &mut scene(&[stripped]), &vp, &mut rt);
+    assert_eq!(r.shader_error("Assets/Variants.shader"), "");
+    assert_eq!(shipped_misses() - before, 3, "the A_ON variant: vertex (twice) and fragment stage");
+}
