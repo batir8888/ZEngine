@@ -423,15 +423,22 @@ impl EditorApp {
             ui::text(&s.name);
             const CULL: [&str; 3] = ["Off", "Front", "Back"];
             const BLEND: [&str; 4] = ["Off", "Alpha", "Additive", "Premultiplied"];
-            ui::text_disabled(&format!(
-                "Cull {}, ZWrite {}, ZTest {}, Blend {}, Queue {}",
-                CULL[s.cull.clamp(0, 2) as usize],
-                if s.zwrite { "On" } else { "Off" },
-                if s.ztest != 0 { "Always" } else { "LEqual" },
-                BLEND[s.blend.clamp(0, 3) as usize],
-                s.queue
-            ));
-            ui::text_disabled(&format!("Entry points: {} / {}", s.vertex_entry, s.fragment_entry));
+            const ZTEST: [&str; 8] = ["LEqual", "Always", "Less", "Greater", "GEqual", "Equal", "NotEqual", "Never"];
+            ui::text_disabled(&format!("Queue {}", s.queue));
+            for (i, p) in s.passes.iter().enumerate() {
+                let name = if p.name.is_empty() { format!("Pass {i}") } else { format!("Pass {i} \"{}\"", p.name) };
+                let mode = if p.light_mode.is_empty() { String::new() } else { format!(", {}", p.light_mode) };
+                let drawn = if p.is_forward() || p.is_shadow_caster() { "" } else { " (not drawn)" };
+                ui::text_disabled(&format!(
+                    "{name}{mode}{drawn}: Cull {}, ZWrite {}, ZTest {}, Blend {}; {} / {}",
+                    CULL[p.cull.clamp(0, 2) as usize],
+                    if p.zwrite { "On" } else { "Off" },
+                    ZTEST[p.ztest.clamp(0, 7) as usize],
+                    BLEND[p.blend.clamp(0, 3) as usize],
+                    p.vertex_entry,
+                    p.fragment_entry
+                ));
+            }
             if ui::begin_table("##props", 3) {
                 ui::table_setup_column("Property");
                 ui::table_setup_column("Type");

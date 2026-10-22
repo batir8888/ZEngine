@@ -537,6 +537,8 @@ pub enum DepthMode {
     Test,
     /// Always pass, write.
     AlwaysWrite,
+    /// Another comparison (ZTest of shader passes), and whether depth is written.
+    Compare(wgpu::CompareFunction, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -556,6 +558,10 @@ pub struct PipelineKey {
     /// A second colour target (the g-buffer of screen-space reflections): written by programs with two outputs
     /// when opaque, masked off for everything else.
     pub gbuffer: Option<wgpu::TextureFormat>,
+    /// Channels of the colour target written: R 1, G 2, B 4, A 8 (ColorMask of shader passes).
+    pub color_mask: u8,
+    /// Without a colour target, the fragment stage still runs (shadow casters of shader passes that clip).
+    pub depth_only_fragment: bool,
 }
 
 impl PipelineKey {
@@ -578,6 +584,8 @@ impl PipelineKey {
             depth_bias: 0,
             slope_bias_milli: 0,
             gbuffer: None,
+            color_mask: 15,
+            depth_only_fragment: false,
         }
     }
 }
@@ -616,9 +624,13 @@ impl PipelineCache {
                 key.vertex.buffers().into_iter().map(Some).collect();
             let depth_stencil = key.depth.map(|format| wgpu::DepthStencilState {
                 format,
-                depth_write_enabled: Some(matches!(key.depth_mode, DepthMode::TestWrite | DepthMode::AlwaysWrite)),
+                depth_write_enabled: Some(matches!(
+                    key.depth_mode,
+                    DepthMode::TestWrite | DepthMode::AlwaysWrite | DepthMode::Compare(_, true)
+                )),
                 depth_compare: Some(match key.depth_mode {
                     DepthMode::Off | DepthMode::AlwaysWrite => wgpu::CompareFunction::Always,
+                    DepthMode::Compare(f, _) => f,
                     _ => wgpu::CompareFunction::LessEqual,
                 }),
                 stencil: wgpu::StencilState::default(),
@@ -635,13 +647,17 @@ impl PipelineCache {
             let mut targets = vec![key.color.map(|format| wgpu::ColorTargetState {
                 format,
                 blend: blend_state(key.blend),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: wgpu::ColorWrites::from_bits_truncate(key.color_mask as u32),
             })];
             if let Some(format) = key.gbuffer {
                 let write_mask = if writes_gbuffer { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
                 targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
             }
-            let fragment = program.fs.as_ref().filter(|_| key.color.is_some()).map(|fs| wgpu::FragmentState {
+            if key.color.is_none() {
+                targets.clear(); // a depth-only pass has no colour attachments
+            }
+            let fragment = program.fs.as_ref().filter(|_| key.color.is_some() || key.depth_only_fragment);
+            let fragment = fragment.map(|fs| wgpu::FragmentState {
                 module: &fs.module,
                 entry_point: Some(&fs.entry),
                 compilation_options: Default::default(),

@@ -43,6 +43,20 @@ pub const SHADOW_CASCADES: usize = 4;
 pub const LOCAL_SHADOW_SIZE: u32 = 1024;
 pub const LOCAL_SHADOW_SLICES: usize = 16;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Depth bias of shadow casters: constant, and slope x 1000.
+const SHADOW_BIAS: i32 = 1500;
+const SHADOW_SLOPE_BIAS_MILLI: i32 = 2000;
+/// Depth comparisons of a shader pass's ZTest codes (see `ShaderPass::ztest`).
+const ZTEST_COMPARE: [wgpu::CompareFunction; 8] = [
+    wgpu::CompareFunction::LessEqual,
+    wgpu::CompareFunction::Always,
+    wgpu::CompareFunction::Less,
+    wgpu::CompareFunction::Greater,
+    wgpu::CompareFunction::GreaterEqual,
+    wgpu::CompareFunction::Equal,
+    wgpu::CompareFunction::NotEqual,
+    wgpu::CompareFunction::Never,
+];
 
 /// Scene view draw modes (FR-SV-05).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -255,16 +269,29 @@ struct RenderTexture {
 
 /// What the draws of a material with its own shader share in a frame (see `Renderer::custom_material`).
 struct CustomMaterial {
-    program: Arc<CustomProgram>,
-    pipeline: wgpu::RenderPipeline,
+    /// Program and pipeline of each pass drawn, in order: the forward passes in the main pass, the ShadowCaster pass
+    /// in shadow maps.
+    passes: Vec<(Arc<CustomProgram>, wgpu::RenderPipeline)>,
     /// Property constants without a renderer block.
     props: UniformRef,
     /// Register, view and sampler of each texture property.
-    textures: Vec<(u32, View, SamplerRef)>,
+    textures: CustomTextures,
 }
+
+/// Register, view and sampler of each texture property of a custom shader.
+type CustomTextures = Vec<(u32, View, SamplerRef)>;
 
 /// A custom shader material's frame state for one renderer keyword list (None: the shader cannot be used).
 type CustomVariant = (Vec<String>, Option<Arc<CustomMaterial>>);
+
+/// A shadow caster drawn with its shader's ShadowCaster pass: the pass, the object's constants, the properties and
+/// the textures of its renderer block (None: the material's).
+struct CasterDraw {
+    material: Arc<CustomMaterial>,
+    object: UniformRef,
+    props: UniformRef,
+    textures: Option<CustomTextures>,
+}
 
 /// A SpriteRenderer's sprite reference and its texture.
 type SpriteTexture = (String, Option<Arc<Texture>>);
@@ -469,6 +496,11 @@ fn clamp_point(c: Vec3, b: &Aabb) -> Vec3 {
     Vec3::new(c.x.clamp(b.min.x, b.max.x), c.y.clamp(b.min.y, b.max.y), c.z.clamp(b.min.z, b.max.z))
 }
 
+/// Shader `_Time` at `t` seconds: t / 20, t, 2t, 3t.
+fn time_params(t: f32) -> [f32; 4] {
+    [t / 20.0, t, t * 2.0, t * 3.0]
+}
+
 /// Bound resources of a draw: register -> resource.
 #[derive(Default)]
 struct Binds {
@@ -537,8 +569,12 @@ pub struct Renderer {
     post_time: f32,
     shaders: ShaderLibrary,
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
-    /// This frame's custom shader materials: (material, shader) -> per renderer keyword list.
-    custom_frame: FastMap<(usize, usize), Vec<CustomVariant>>,
+    /// This frame's custom shader materials: (material, shader, shadow caster pass) -> per renderer keyword list.
+    custom_frame: FastMap<(usize, usize, bool), Vec<CustomVariant>>,
+    /// This view's shadow casters with a ShadowCaster pass, by draw.
+    casters: FastMap<usize, CasterDraw>,
+    /// The view's time (shader `_Time`), for the shadow passes.
+    view_time: f32,
     shader_errors: HashMap<String, String>,
     pub(crate) compute: HashMap<String, crate::compute::ComputeState>,
     pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
@@ -708,6 +744,8 @@ impl Renderer {
             shaders: ShaderLibrary::default(),
             custom: HashMap::new(),
             custom_frame: FastMap::default(),
+            casters: FastMap::default(),
+            view_time: 0.0,
             shader_errors: HashMap::new(),
             compute: HashMap::new(),
             compute_buffers: HashMap::new(),
@@ -1244,6 +1282,7 @@ impl Renderer {
     ) {
         let mut frame = FrameCb::zeroed();
         frame.view_proj = cb::mat(view_proj);
+        frame.time_params = time_params(self.view_time);
         let frame_ref = self.push_cb(&frame);
         let frustum = Frustum::from_view_proj(view_proj);
         // Every draw: one SoA pass over all bounds. A short caster list is cheaper tested box by box.
@@ -1269,14 +1308,22 @@ impl Renderer {
             }
             true
         };
-        // One instanced draw per mesh (depth only: materials and draw order do not matter).
+        // One instanced draw per mesh (depth only: materials and draw order do not matter), except for skinned
+        // casters and those with a ShadowCaster pass.
         let (mut batch, mut skinned) =
             (std::mem::take(&mut self.shadow_batch), std::mem::take(&mut self.shadow_skinned));
         batch.clear();
         skinned.clear();
+        let mut own = Vec::new();
         for &i in casters.unwrap_or(&self.frame_draws) {
             if visible(i) {
-                if self.draws[i].skin.is_some() { skinned.push(i) } else { batch.push(i) }
+                if self.draws[i].skin.is_some() {
+                    skinned.push(i)
+                } else if self.casters.contains_key(&i) {
+                    own.push(i)
+                } else {
+                    batch.push(i)
+                }
             }
         }
         // The frame debugger records every caster on its own (no instanced runs), skipping those past its limit.
@@ -1320,8 +1367,8 @@ impl Renderer {
             self.shadow_instances = inst;
             let program = self.programs.shadow_inst.clone();
             let mut key = PipelineKey::new(&program, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
-            key.depth_bias = 1500;
-            key.slope_bias_milli = 2000;
+            key.depth_bias = SHADOW_BIAS;
+            key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
             let pipeline = self.pipeline(&program, &key);
             let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             let mut i = 0;
@@ -1356,8 +1403,8 @@ impl Renderer {
             });
             let program = self.programs.shadow_skinned.clone();
             let mut key = PipelineKey::new(&program, VertexKind::Skinned, None, Some(SHADOW_FORMAT));
-            key.depth_bias = 1500;
-            key.slope_bias_milli = 2000;
+            key.depth_bias = SHADOW_BIAS;
+            key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
             let pipeline = self.pipeline(&program, &key);
             let (bind_group, offsets) =
                 self.bind(&program, &Binds::default().cb(0, frame_ref).cb(1, obj_ref).cb(4, bones));
@@ -1372,6 +1419,34 @@ impl Renderer {
                 instances: 0..1,
                 scissor: None,
             });
+        }
+        // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures.
+        for &i in &own {
+            if !self.capture.record(|| shadow_event(&self.draws[i])) {
+                continue;
+            }
+            let c = &self.casters[&i];
+            let (material, object, props) = (c.material.clone(), c.object, c.props);
+            let textures = c.textures.clone();
+            let gpu = self.draws[i].gpu.clone();
+            let mut binds = Binds::default().cb(0, frame_ref).cb(1, object).cb(2, props);
+            for (reg, view, sampler) in textures.as_ref().unwrap_or(&material.textures) {
+                binds = binds.tex(*reg, view).sam(*reg, sampler);
+            }
+            for (cp, pipeline) in &material.passes {
+                let (bind_group, offsets) = self.bind(&cp.program, &binds);
+                draws.push(Prepared {
+                    pipeline: pipeline.clone(),
+                    bind_group,
+                    offsets,
+                    vbs: smallvec![(gpu.vb.clone(), 0)],
+                    ib: Some(gpu.ib.clone()),
+                    count: gpu.index_count,
+                    first: 0,
+                    instances: 0..1,
+                    scissor: None,
+                });
+            }
         }
         let timing = self.pass_timing(track);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1603,6 +1678,8 @@ impl Renderer {
         }
 
         // ---- shadows
+        self.view_time = vp.time;
+        self.prepare_casters(db);
         let mut scene_bounds = Aabb::default();
         for &i in &self.frame_draws {
             let r = &self.draws[i];
@@ -1776,8 +1853,7 @@ impl Renderer {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let wire_ok = self.gpu.has(wgpu::Features::POLYGON_MODE_LINE);
         f.debug_params[0] = draw_mode as i32 as f32;
-        let t = vp.time;
-        f.time_params = [t / 20.0, t, t * 2.0, t * 3.0];
+        f.time_params = time_params(vp.time);
         let gi_views = self.update_gi(db, scene, vp, &mut f);
         self.update_lightmaps(db, scene);
         let frame_ref = self.push_cb(&f);
@@ -2035,7 +2111,11 @@ impl Renderer {
                 if this.lod.fade.get(&r.go).is_some_and(|f| f.0 < 0.999) {
                     raster += ", LOD dither";
                 }
-                let shader = format!("{}{}", mat.shader, if r.skin.is_some() { " (skinned)" } else { "" });
+                let mut shader = format!("{}{}", mat.shader, if r.skin.is_some() { " (skinned)" } else { "" });
+                let passes = it.shader.as_ref().map_or(1, |s| s.forward_passes().count());
+                if passes > 1 {
+                    shader += &format!(" ({passes} passes)");
+                }
                 let ev = FrameEvent {
                     pass: pass.into(),
                     name: r.name.clone(),
@@ -2790,13 +2870,14 @@ impl Renderer {
         db: &AssetDatabase,
         shader_ref: &str,
         s: &ShaderAsset,
+        pass: usize,
         active: &[String],
     ) -> Option<Arc<CustomProgram>> {
-        let key = custom::variant_key(shader_ref, self.shaders.stamp(db, shader_ref), active);
+        let key = custom::variant_key(shader_ref, self.shaders.stamp(db, shader_ref), pass, active);
         if let Some(p) = self.custom.get(&key) {
             return p.clone();
         }
-        let built = match custom::build(&self.gpu.device, db, s, active) {
+        let built = match custom::build(&self.gpu.device, db, s, pass, active) {
             Ok(p) => {
                 self.shader_errors.remove(&s.path);
                 Some(Arc::new(p))
@@ -2811,46 +2892,143 @@ impl Renderer {
         built
     }
 
-    /// What draws of material `mat` with shader `s` and renderer keywords `keywords` share in a frame: program,
-    /// pipeline, property constants and textures. None when the shader cannot be used.
+    /// What draws of material `mat` with shader `s` and renderer keywords `keywords` share in a frame: programs and
+    /// pipelines of the passes drawn into `color` (None: of the ShadowCaster pass into shadow maps), property
+    /// constants and textures. None when the shader cannot be used.
     fn custom_material(
         &mut self,
         db: &mut AssetDatabase,
         s: &ShaderAsset,
         mat: &Material,
         keywords: &[String],
-        color: wgpu::TextureFormat,
+        color: Option<wgpu::TextureFormat>,
     ) -> Option<Arc<CustomMaterial>> {
-        let active = custom::active_keywords(s, mat, keywords);
-        let cp = self.custom_program(db, &mat.shader, s, &active)?;
+        let indices: Vec<usize> = match color {
+            Some(_) => s.forward_passes().map(|(i, _)| i).collect(),
+            None => s.shadow_caster().map(|(i, _)| i).into_iter().collect(),
+        };
+        if indices.is_empty() {
+            return None;
+        }
+        let mut passes = Vec::with_capacity(indices.len());
+        for i in indices {
+            let active = custom::active_keywords(s, i, mat, keywords);
+            let cp = self.custom_program(db, &mat.shader, s, i, &active)?;
+            let p = &s.passes[i];
+            let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };
+            let mut key = PipelineKey::new(&cp.program, VertexKind::MeshMapped(cp.inputs), color, Some(depth));
+            key.cull = match p.cull {
+                0 => None,
+                1 => Some(wgpu::Face::Front),
+                _ => Some(wgpu::Face::Back),
+            };
+            key.blend = match p.blend {
+                1 => Blend::Alpha,
+                2 => Blend::Additive,
+                3 => Blend::Premultiplied,
+                _ => Blend::Opaque,
+            };
+            key.depth_mode = match (p.ztest, p.zwrite) {
+                (0, true) => DepthMode::TestWrite,
+                (0, false) => DepthMode::Test,
+                (1, true) => DepthMode::AlwaysWrite,
+                (1, false) => DepthMode::Off,
+                (z, write) => DepthMode::Compare(ZTEST_COMPARE[z.clamp(0, 7) as usize], write),
+            };
+            key.color_mask = p.color_mask;
+            key.depth_bias = p.offset[1] as i32;
+            key.slope_bias_milli = (p.offset[0] * 1000.0) as i32;
+            if color.is_none() {
+                // Shadow maps: the casters' bias on top, the fragment stage kept for clip().
+                key.blend = Blend::Opaque;
+                key.depth_bias += SHADOW_BIAS;
+                key.slope_bias_milli += SHADOW_SLOPE_BIAS_MILLI;
+                key.depth_only_fragment = true;
+            }
+            let pipeline = self.pipeline(&cp.program, &key);
+            passes.push((cp, pipeline));
+        }
         let (values, textures) = custom::property_values(s, mat, None);
         let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
         let textures = self.custom_textures(db, &textures);
-        let program = &cp.program;
-        let mut key = PipelineKey::new(program, VertexKind::MeshMapped(cp.inputs), Some(color), Some(DEPTH_FORMAT));
-        key.cull = match s.cull {
-            0 => None,
-            1 => Some(wgpu::Face::Front),
-            _ => Some(wgpu::Face::Back),
-        };
-        key.blend = match s.blend {
-            1 => Blend::Alpha,
-            2 => Blend::Additive,
-            3 => Blend::Premultiplied,
-            _ => Blend::Opaque,
-        };
-        key.depth_mode = match (s.ztest == 1, s.zwrite) {
-            (false, true) => DepthMode::TestWrite,
-            (false, false) => DepthMode::Test,
-            (true, true) => DepthMode::AlwaysWrite,
-            (true, false) => DepthMode::Off,
-        };
-        let pipeline = self.pipeline(program, &key);
-        Some(Arc::new(CustomMaterial { program: cp, pipeline, props, textures }))
+        Some(Arc::new(CustomMaterial { passes, props, textures }))
+    }
+
+    /// [`Self::custom_material`] of draw `rec`, once per material, shader, renderer keywords and target per frame.
+    fn frame_custom_material(
+        &mut self,
+        db: &mut AssetDatabase,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        rec: usize,
+        color: Option<wgpu::TextureFormat>,
+    ) -> Option<Arc<CustomMaterial>> {
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, color.is_none());
+        let keywords = &self.draws[rec].keywords;
+        let cached =
+            self.custom_frame.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)).map(|e| e.1.clone());
+        match cached {
+            Some(c) => c,
+            None => {
+                let keywords = keywords.clone();
+                let c = self.custom_material(db, s, mat, &keywords, color);
+                self.custom_frame.entry(key).or_default().push((keywords, c.clone()));
+                c
+            }
+        }
+    }
+
+    /// The constants of draw `rec` with a custom shader: object constants, and the property constants and textures
+    /// of its renderer block (the material's without one).
+    fn custom_object(
+        &mut self,
+        db: &mut AssetDatabase,
+        s: &ShaderAsset,
+        mat: &Material,
+        rec: usize,
+        cm: &CustomMaterial,
+    ) -> (UniformRef, UniformRef, Option<CustomTextures>) {
+        let r = &self.draws[rec];
+        let mut o = ObjectCb::zeroed();
+        o.world = cb::mat(&r.world);
+        o.world_inv_t = cb::mat(&r.normal);
+        o.tint = cb::color(r.tint);
+        o.lod_fade = [1.0, 0.0, if r.receive_shadows { 0.0 } else { 1.0 }, 0.0];
+        let obj_ref = self.push_cb(&o);
+        // A per-renderer property block: this draw's own constants and textures.
+        let own = self.draws[rec].block.as_ref().map(|block| custom::property_values(s, mat, Some(block)));
+        match own {
+            Some((values, textures)) => {
+                let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
+                (obj_ref, props, Some(self.custom_textures(db, &textures)))
+            }
+            None => (obj_ref, cm.props, None),
+        }
+    }
+
+    /// The view's shadow casters whose shaders have a ShadowCaster pass (skinned ones keep the built-in caster).
+    fn prepare_casters(&mut self, db: &mut AssetDatabase) {
+        self.casters.clear();
+        let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
+        for k in 0..self.frame_draws.len() {
+            let i = self.frame_draws[k];
+            let r = &self.draws[i];
+            if !r.cast_shadows || r.skin.is_some() {
+                continue;
+            }
+            let Some(mat) = r.mat.clone().filter(|m| Material::is_custom_shader(&m.shader)) else { continue };
+            let shaders = &mut self.shaders;
+            let shader =
+                shader_of.entry(Arc::as_ptr(&mat) as usize).or_insert_with(|| shaders.load(db, &mat.shader)).clone();
+            let Some(s) = shader.filter(|s| s.shadow_caster().is_some()) else { continue };
+            let Some(material) = self.frame_custom_material(db, &s, &mat, i, None) else { continue };
+            let (object, props, textures) = self.custom_object(db, &s, &mat, i, &material);
+            self.casters.insert(i, CasterDraw { material, object, props, textures });
+        }
     }
 
     /// Views and samplers of a custom shader's texture properties (t4.. / s4..), from [`custom::property_values`].
-    fn custom_textures(&mut self, db: &mut AssetDatabase, textures: &[String]) -> Vec<(u32, View, SamplerRef)> {
+    fn custom_textures(&mut self, db: &mut AssetDatabase, textures: &[String]) -> CustomTextures {
         let mut out = Vec::with_capacity(textures.len());
         for (i, t) in textures.iter().enumerate() {
             let reg = 4 + i as u32;
@@ -2877,7 +3055,8 @@ impl Renderer {
         out
     }
 
-    /// One draw with a material's own shader; false when the shader cannot be used (the built-in path draws it).
+    /// One draw with a material's own shader (each of its forward passes); false when the shader cannot be used
+    /// (the built-in path draws it).
     #[allow(clippy::too_many_arguments)]
     fn prepare_custom(
         &mut self,
@@ -2889,39 +3068,9 @@ impl Renderer {
         shared: &dyn Fn(Binds) -> Binds,
         out: &mut Vec<Prepared>,
     ) -> bool {
-        // Program, pipeline, properties and textures: once per material, shader and renderer keywords per frame.
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize);
-        let keywords = &self.draws[rec].keywords;
-        let cached =
-            self.custom_frame.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)).map(|e| e.1.clone());
-        let cm = match cached {
-            Some(c) => c,
-            None => {
-                let keywords = keywords.clone();
-                let c = self.custom_material(db, s, mat, &keywords, color);
-                self.custom_frame.entry(key).or_default().push((keywords, c.clone()));
-                c
-            }
-        };
-        let Some(cm) = cm else { return false };
-        let r = &self.draws[rec];
-        let (gpu, world, normal, tint, receive, tris) =
-            (r.gpu.clone(), r.world, r.normal, r.tint, r.receive_shadows, (r.mesh.indices.len() / 3) as i32);
-        let mut o = ObjectCb::zeroed();
-        o.world = cb::mat(&world);
-        o.world_inv_t = cb::mat(&normal);
-        o.tint = cb::color(tint);
-        o.lod_fade = [1.0, 0.0, if receive { 0.0 } else { 1.0 }, 0.0];
-        let obj_ref = self.push_cb(&o);
-        // A per-renderer property block: this draw's own constants and textures.
-        let own = self.draws[rec].block.as_ref().map(|block| custom::property_values(s, mat, Some(block)));
-        let (props_ref, own_textures) = match own {
-            Some((values, textures)) => {
-                let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
-                (props, Some(self.custom_textures(db, &textures)))
-            }
-            None => (cm.props, None),
-        };
+        let Some(cm) = self.frame_custom_material(db, s, mat, rec, Some(color)) else { return false };
+        let (gpu, tris) = (self.draws[rec].gpu.clone(), (self.draws[rec].mesh.indices.len() / 3) as i32);
+        let (obj_ref, props_ref, own_textures) = self.custom_object(db, s, mat, rec, &cm);
         let mut binds = shared(Binds::default())
             .cb(1, obj_ref)
             .cb(2, props_ref)
@@ -2930,23 +3079,23 @@ impl Renderer {
         for (reg, view, sampler) in own_textures.as_ref().unwrap_or(&cm.textures) {
             binds = binds.tex(*reg, view).sam(*reg, sampler);
         }
-        let program = cm.program.program.clone();
-        let pipeline = cm.pipeline.clone();
-        let (bind_group, offsets) = self.bind(&program, &binds);
-        out.push(Prepared {
-            pipeline,
-            bind_group,
-            offsets,
-            vbs: smallvec![(gpu.vb.clone(), 0)],
-            ib: Some(gpu.ib.clone()),
-            count: gpu.index_count,
-            first: 0,
-            instances: 0..1,
-            scissor: None,
-        });
-        self.stats.draw_calls += 1;
+        for (cp, pipeline) in &cm.passes {
+            let (bind_group, offsets) = self.bind(&cp.program, &binds);
+            out.push(Prepared {
+                pipeline: pipeline.clone(),
+                bind_group,
+                offsets,
+                vbs: smallvec![(gpu.vb.clone(), 0)],
+                ib: Some(gpu.ib.clone()),
+                count: gpu.index_count,
+                first: 0,
+                instances: 0..1,
+                scissor: None,
+            });
+            self.stats.draw_calls += 1;
+            self.stats.triangles += tris;
+        }
         self.stats.objects += 1;
-        self.stats.triangles += tris;
         true
     }
 

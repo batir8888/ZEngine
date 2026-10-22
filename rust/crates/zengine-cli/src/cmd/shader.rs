@@ -138,23 +138,30 @@ fn jobs_for(
             if !s.errors.is_empty() {
                 return Err(s.errors.iter().flat_map(|e| pre(e.clone())).collect());
             }
-            let src = format!("{}#line {} \"{}\"\n{}", s.generated_header(), s.program_line, s.path, s.program);
-            let source = expand_includes(&src, &s.path, 1, &mut resolve).map_err(pre)?;
-            match entry {
-                Some(e) => {
-                    let st = match stage {
-                        Some(st) => stage_of(st),
-                        None if e == s.vertex_entry => Stage::Vertex,
-                        None if e == s.fragment_entry => Stage::Fragment,
-                        None => return Err(pre(format!("Give --stage for the entry point '{e}'"))),
-                    };
-                    Ok(vec![job(e, st, &source)])
+            // Every pass: its entry points (or the one asked for) over its own source.
+            let mut jobs = Vec::new();
+            for p in &s.passes {
+                let source = expand_includes(&s.pass_source(p), &s.path, 1, &mut resolve).map_err(pre)?;
+                match entry {
+                    Some(e) => {
+                        let st = match stage {
+                            Some(st) => stage_of(st),
+                            None if e == p.vertex_entry => Stage::Vertex,
+                            None if e == p.fragment_entry => Stage::Fragment,
+                            None => continue,
+                        };
+                        jobs.push(job(e, st, &source));
+                    }
+                    None => {
+                        jobs.push(job(&p.vertex_entry, Stage::Vertex, &source));
+                        jobs.push(job(&p.fragment_entry, Stage::Fragment, &source));
+                    }
                 }
-                None => Ok(vec![
-                    job(&s.vertex_entry, Stage::Vertex, &source),
-                    job(&s.fragment_entry, Stage::Fragment, &source),
-                ]),
             }
+            if let (true, Some(e)) = (jobs.is_empty(), entry) {
+                return Err(pre(format!("Give --stage for the entry point '{e}'")));
+            }
+            Ok(jobs)
         }
         "compute" => {
             let c = ComputeShaderAsset::parse(text, label);

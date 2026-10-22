@@ -9,6 +9,7 @@ mod lighting;
 mod particles;
 mod probes;
 mod render;
+mod shader_passes;
 mod shadergraph;
 mod shaders;
 mod skinning;

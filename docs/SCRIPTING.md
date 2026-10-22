@@ -369,7 +369,8 @@ Properties {
     _MainTex ("Texture", 2D) = "white" {}
     _Power ("Power", Range(0, 4)) = 1
 }
-Cull Back        // Off | Front | Back;  ZWrite On|Off;  ZTest LEqual|Always;  Blend Off|Alpha|Additive|Premultiplied
+Cull Back        // Off | Front | Back;  ZWrite On|Off;  ZTest LEqual|Less|Greater|GEqual|Equal|NotEqual|Always|Never;
+                 // Blend Off|Alpha|Additive|Premultiplied;  ColorMask 0|RGBA;  Offset factor, units;  Queue Geometry+1
 HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
@@ -391,6 +392,43 @@ ENDHLSL
 (как у материала Standard, с тенями направленного, spot и point света, отражениями неба и туманом отдельно через
 `ZEngineApplyFog`); `ZEngineLit(albedo, N, wpos, specular, shininess)` — прежняя сигнатура, `shininess` пересчитывается в
 шероховатость; `ZEngineLights` остаётся моделью Блинна–Фонга (диффузная и зеркальная части раздельно) для старых шейдеров.
+
+**Проходы.** Форма ShaderLab задаёт несколько проходов, у каждого свои состояния и программа; состояния вне
+проходов действуют на все, код из `HLSLINCLUDE` ставится перед программой каждого прохода:
+
+```hlsl
+Shader "Custom/Outlined" {
+    Properties { _Width ("Width", Float) = 0.05 }
+    SubShader {
+        Tags { "Queue" = "Geometry" }
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        struct V2F { float4 pos : SV_POSITION; };
+        ENDHLSL
+        Pass {
+            Name "Outline"
+            Cull Front
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS + v.normalOS * _Width); return o; }
+            float4 frag(V2F i) : SV_Target { return float4(0, 0, 0, 1); }
+            ENDHLSL
+        }
+        Pass { /* сам объект */ }
+        Pass {
+            Tags { "LightMode" = "ShadowCaster" }
+            HLSLPROGRAM /* те же смещения вершин, clip() для вырезов */ ENDHLSL
+        }
+    }
+}
+```
+
+Проходы без `LightMode` (и с `Always`, `ForwardBase`, `UniversalForward`, `SRPDefaultUnlit`) рисуются по порядку.
+Проход `ShadowCaster` рисует объект в карты теней: вершинный шейдер получает матрицу источника через
+`ZEngineWorldToClip`, `_Time` и свойства материала, `clip()` вырезает тень. Без такого прохода тень отбрасывает
+встроенный проход (по исходной форме меша). Проходы с другими `LightMode` не рисуются; из нескольких `SubShader`
+берётся первый. Одиночный `#pragma shader_feature KEYWORD` означает «выключено или KEYWORD», как в Unity.
 
 Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
 `meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
