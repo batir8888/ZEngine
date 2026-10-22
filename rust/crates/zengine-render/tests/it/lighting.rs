@@ -2,7 +2,9 @@
 //! spot and point lights (every cube face of a point light).
 
 use serde_json::json;
-use zengine_assets::{AssetDatabase, Material};
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -135,9 +137,13 @@ fn material_round_trip_and_legacy_conversion() {
         metallic_roughness_map: "mr-ref".into(),
         occlusion_map: "ao-ref".into(),
         occlusion_strength: 0.5,
+        emission_map: "em-ref".into(),
         ..Default::default()
     };
     let back = Material::from_json(&m.to_json(), "m");
+    assert_eq!(back.emission_map, "em-ref");
+    // No emission map: the key is not written (material files stay as they were).
+    assert!(Material::default().to_json().get("emissionMap").is_none());
     assert!((back.metallic - 0.75).abs() < 1e-5 && (back.roughness - 0.2).abs() < 1e-5);
     assert_eq!(back.metallic_roughness_map, "mr-ref");
     assert_eq!(back.occlusion_map, "ao-ref");
@@ -148,6 +154,34 @@ fn material_round_trip_and_legacy_conversion() {
     assert!(old.metallic == 0.0 && old.roughness > 0.45 && old.roughness < 0.55, "roughness {}", old.roughness);
     let sharp = Material::from_json(&json!({"shininess": 256.0}), "sharp");
     assert!(sharp.roughness < old.roughness - 0.15, "{} vs {}", sharp.roughness, old.roughness);
+}
+
+#[test]
+fn emission_maps_multiply_the_emission_colour() {
+    register_builtin_components();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    let mut db = AssetDatabase::new();
+    for (name, v) in [("white", 255u8), ("black", 0)] {
+        let t = Texture { width: 1, height: 1, mipmaps: false, rgba: vec![v, v, v, 255], ..Default::default() };
+        db.register_transient_texture(&format!("test:{name}"), Some(Arc::new(t)));
+    }
+    let mut glow = |db: &mut AssetDatabase, map: &str| {
+        let m = Material {
+            shader: "Unlit".into(),
+            color: Color::BLACK,
+            emission: Color::rgba(1.0, 0.0, 0.0, 1.0),
+            emission_map: map.into(),
+            ..Default::default()
+        };
+        db.register_transient_material("test:glow", Some(Arc::new(m)));
+        let mut sc = Scene::new();
+        pbr_quad(&mut sc, "test:glow");
+        at(&h.render(db, &mut sc, &rig, false), 0.0, 0.0)
+    };
+    assert!(glow(&mut db, "") > 200, "the emission colour alone");
+    assert!(glow(&mut db, "test:white") > 200);
+    assert!(glow(&mut db, "test:black") < 10, "a black emission map turns the emission off");
 }
 
 /// A project with one material asset; returns (dir, db, material ref).

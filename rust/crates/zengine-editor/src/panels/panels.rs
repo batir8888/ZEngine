@@ -1902,6 +1902,7 @@ impl EditorApp {
             m.emission = Color::rgba(em[0], em[1], em[2], m.emission.a);
             changed = true;
         }
+        changed |= self.asset_picker("Emission Map", &mut m.emission_map, "Texture");
         ui::begin_field("Metallic");
         changed |= ui::slider_float("##metal", &mut m.metallic, 0.0, 1.0);
         ui::begin_field("Roughness");

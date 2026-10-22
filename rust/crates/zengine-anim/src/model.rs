@@ -499,7 +499,15 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
             m.occlusion_strength = float(&mj["occlusionTexture"], "strength", 1.0).clamp(0.0, 1.0);
         }
         if let Some(e) = floats(mj, "emissiveFactor", 3) {
-            m.emission = Color::rgba(e[0], e[1], e[2], 1.0);
+            // KHR_materials_emissive_strength scales the factor past 1 (HDR emission).
+            let s = mj
+                .get("extensions")
+                .and_then(|x| x.get("KHR_materials_emissive_strength"))
+                .map_or(1.0, |x| float(x, "emissiveStrength", 1.0));
+            m.emission = Color::rgba(e[0] * s, e[1] * s, e[2] * s, 1.0);
+        }
+        if let Some(t) = tex_ref(mj.get("emissiveTexture")) {
+            m.emission_map = t;
         }
         m.double_sided = get_bool(obj(mj), "doubleSided", false);
         match get_str(obj(mj), "alphaMode", "OPAQUE").as_str() {

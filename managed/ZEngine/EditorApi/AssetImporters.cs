@@ -343,6 +343,8 @@ namespace ZEngineEditor.AssetImporters
                             ["roughness"] = mat.roughness,
                             ["doubleSided"] = mat.doubleSided,
                         };
+                        if (mat.emissionMap != null && IdOf(mat.emissionMap) is { Length: > 0 } eid)
+                            j["emissionMap"] = ctx.guid + "#" + eid;
                         File.WriteAllText(Path.Combine(ctx.outDir, file), j.ToJsonString());
                         entry["kind"] = "material";
                         entry["file"] = file;

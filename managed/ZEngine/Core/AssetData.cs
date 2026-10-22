@@ -130,6 +130,8 @@ namespace ZEngine
         public Color color = Color.white;
         public Texture2D? mainTexture;
         public Color emission = Color.black;
+        // Multiplies the emission colour.
+        public Texture2D? emissionMap;
         public float specular = 0.25f, shininess = 32f;
         public float metallic, roughness = 0.5f;
         public bool doubleSided;

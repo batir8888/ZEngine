@@ -821,7 +821,7 @@ fn import_settings_set(
 
 // ------------------------------------------------------------------------------------------------ materials
 
-const MATERIAL_TEXTURES: [&str; 4] = ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap"];
+const MATERIAL_TEXTURES: [&str; 5] = ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap"];
 
 /// The shader value of a material: Standard / Unlit, or a shader asset as its GUID.
 fn shader_value(ws: &Workspace, v: &str, warnings: &mut Vec<String>) -> CliResult<String> {
