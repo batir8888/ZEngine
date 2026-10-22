@@ -6,8 +6,9 @@ cbuffer MaterialCB : register(b2) {
     float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff
     float4 misc3;           // x: has normal map, y: normal scale
     float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
-    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map
+    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map
 };
+Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -85,6 +86,7 @@ float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
     float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(emission.rgb);
+    if (misc5.z > 0.5) em *= emissionTex.Sample(samLinear, i.uv * tiling.xy).rgb;
     // Scene view draw modes.
     int dm = (int)(debugParams.x + 0.5);
     if (dm == 3) return float4(albedo + em, outAlpha);                       // unlit: textures and colors only

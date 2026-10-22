@@ -259,6 +259,8 @@ pub struct Material {
     pub normal_map: String,
     pub normal_scale: f32,
     pub emission: Color,
+    /// Colour texture multiplied with `emission`, empty = none.
+    pub emission_map: String,
     /// Dielectric reflectance scale: F0 = 0.16 * specular (0.25 -> 4%).
     pub specular: f32,
     /// Legacy Blinn-Phong exponent; roughness is derived from it for old materials.
@@ -293,6 +295,7 @@ impl Default for Material {
             normal_map: String::new(),
             normal_scale: 1.0,
             emission: Color::BLACK,
+            emission_map: String::new(),
             specular: 0.25,
             shininess: 32.0,
             metallic: 0.0,
@@ -330,6 +333,9 @@ impl Material {
         j.insert("normalMap".into(), self.normal_map.clone().into());
         j.insert("normalScale".into(), self.normal_scale.into());
         j.insert("emission".into(), color_json(self.emission));
+        if !self.emission_map.is_empty() {
+            j.insert("emissionMap".into(), self.emission_map.clone().into());
+        }
         j.insert("specular".into(), self.specular.into());
         j.insert("shininess".into(), self.shininess.into());
         j.insert("metallic".into(), self.metallic.into());
@@ -365,6 +371,7 @@ impl Material {
         m.shader = o.get("shader").and_then(Json::as_str).unwrap_or("Standard").to_owned();
         m.color = col("color", m.color);
         m.emission = col("emission", m.emission);
+        m.emission_map = s("emissionMap");
         m.albedo_map = s("albedoMap");
         m.normal_map = s("normalMap");
         m.normal_scale = f("normalScale", 1.0);

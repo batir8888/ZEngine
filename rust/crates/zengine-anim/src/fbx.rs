@@ -124,6 +124,12 @@ fn convert_material(
         let f = map_real(&m.pbr.emission_factor).unwrap_or(1.0);
         out.emission = Color::rgba(e.r * f, e.g * f, e.b * f, 1.0);
     }
+    if let Some(t) = tex_ref(&[&m.pbr.emission_color, &m.fbx.emission_color]) {
+        // As with the base colour, a connected texture replaces the colour (scaled by the factor).
+        let f = map_real(&m.pbr.emission_factor).unwrap_or(1.0);
+        out.emission = Color::rgba(f, f, f, 1.0);
+        out.emission_map = t;
+    }
     if let Some(o) = map_real(&m.pbr.opacity)
         && o < 0.999
     {

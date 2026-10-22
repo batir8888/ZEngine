@@ -1851,7 +1851,14 @@ impl Renderer {
                     views.push((17, v));
                     m.misc5[1] = 1.0;
                 }
-                None => views.push((17, white)),
+                None => views.push((17, white.clone())),
+            }
+            match tex(this, &mat.emission_map, false) {
+                Some((v, _)) => {
+                    views.push((19, v));
+                    m.misc5[2] = 1.0;
+                }
+                None => views.push((19, white)),
             }
             if let Some((v, _)) = tex(this, &mat.normal_map, true) {
                 views.push((2, v));
