@@ -2,7 +2,7 @@
 
 use serde_json::Map;
 use zengine_core::{Json, ObjectId};
-use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
+use zengine_math::{Color, DEG2RAD, Mat4, Vec2, Vec3};
 
 use super::ref_id;
 use crate::{Archive, Component, Scene, p, p_asset, p_range};
@@ -18,12 +18,62 @@ pub struct Camera {
     /// Half-height.
     pub ortho_size: f32,
     pub background: Color,
-    pub use_skybox: bool,
-    /// Higher renders on top; also main-camera tie-break.
+    /// [`CameraClear`] as an int.
+    pub clear_flags: i32,
+    /// Cameras draw in increasing depth (a higher one on top); also the main-camera tie-break.
     pub depth: i32,
     /// Layers this camera renders (bit i = layer i).
     pub culling_mask: i32,
+    /// Normalized viewport rect: origin from the bottom left and size, (0, 0) and (1, 1) = the whole target.
+    pub viewport_position: Vec2,
+    pub viewport_size: Vec2,
+    /// Render texture asset the camera draws into instead of the screen (empty: the screen).
+    pub target_texture: String,
+    /// Display the camera draws on (0 = Display 1) when it has no target texture.
+    pub target_display: i32,
+    /// Physical camera: the field of view comes from the focal length and the sensor (`gate_fit` says how the
+    /// sensor fits the screen), shifted by `lens_shift` (fractions of the sensor). Aperture (f-stops) and focus
+    /// distance drive depth of field, aperture, shutter speed (seconds) and ISO the exposure.
+    pub physical: bool,
+    pub focal_length: f32,
+    pub sensor_size: Vec2,
+    pub lens_shift: Vec2,
+    /// [`GateFit`] as an int.
+    pub gate_fit: i32,
+    pub aperture: f32,
+    pub focus_distance: f32,
+    pub iso: i32,
+    pub shutter_speed: f32,
 }
+
+/// What a camera clears before drawing (Unity's `CameraClearFlags`, values minus one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum CameraClear {
+    Skybox = 0,
+    SolidColor = 1,
+    /// Keeps the colour of the cameras before it (overlays, camera stacks).
+    Depth = 2,
+    Nothing = 3,
+}
+
+pub const CAMERA_CLEAR_NAMES: [&str; 4] = ["Skybox", "Solid Color", "Depth Only", "Don't Clear"];
+
+/// How a physical camera's sensor fits the screen (Unity's `Camera.GateFitMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GateFit {
+    /// The sensor is stretched to the screen.
+    None = 0,
+    Vertical = 1,
+    Horizontal = 2,
+    /// The screen inside the sensor (crops it).
+    Fill = 3,
+    /// The sensor inside the screen.
+    Overscan = 4,
+}
+
+pub const GATE_FIT_NAMES: [&str; 5] = ["None", "Vertical", "Horizontal", "Fill", "Overscan"];
 
 impl Default for Camera {
     fn default() -> Self {
@@ -34,14 +84,67 @@ impl Default for Camera {
             orthographic: false,
             ortho_size: 5.0,
             background: Color::rgba(0.19, 0.30, 0.47, 1.0),
-            use_skybox: true,
+            clear_flags: CameraClear::Skybox as i32,
             depth: 0,
             culling_mask: -1,
+            viewport_position: Vec2::new(0.0, 0.0),
+            viewport_size: Vec2::new(1.0, 1.0),
+            target_texture: String::new(),
+            target_display: 0,
+            physical: false,
+            focal_length: 50.0,
+            sensor_size: Vec2::new(36.0, 24.0),
+            lens_shift: Vec2::new(0.0, 0.0),
+            gate_fit: GateFit::Horizontal as i32,
+            aperture: 16.0,
+            focus_distance: 10.0,
+            iso: 200,
+            shutter_speed: 0.005,
         }
     }
 }
 
+/// Vertical field of view (degrees) of a lens of `focal_length` over a sensor `sensor_height` tall (mm).
+pub fn focal_length_to_fov(focal_length: f32, sensor_height: f32) -> f32 {
+    2.0 * (sensor_height / (2.0 * focal_length.max(1e-4))).atan() / DEG2RAD
+}
+
+/// The focal length (mm) that gives a vertical field of view of `fov` degrees on a sensor `sensor_height` tall.
+pub fn fov_to_focal_length(fov: f32, sensor_height: f32) -> f32 {
+    sensor_height / (2.0 * (fov.clamp(1e-3, 179.9) * DEG2RAD * 0.5).tan())
+}
+
 impl Camera {
+    pub fn clear(&self) -> CameraClear {
+        match self.clear_flags {
+            1 => CameraClear::SolidColor,
+            2 => CameraClear::Depth,
+            3 => CameraClear::Nothing,
+            _ => CameraClear::Skybox,
+        }
+    }
+
+    /// The vertical field of view (degrees) the camera renders with at `aspect`: `field_of_view`, or for a physical
+    /// camera the one its lens, sensor and gate fit give.
+    pub fn effective_fov(&self, aspect: f32) -> f32 {
+        if !self.physical {
+            return self.field_of_view;
+        }
+        let (sw, sh) = (self.sensor_size.x.max(1e-3), self.sensor_size.y.max(1e-3));
+        let fit_height = match self.gate_fit {
+            1 => true,
+            2 => false,
+            3 => sw / sh > aspect,  // fill: the sensor's height when it is wider than the screen
+            4 => sw / sh <= aspect, // overscan: the other way round
+            _ => true,
+        };
+        if fit_height {
+            focal_length_to_fov(self.focal_length, sh)
+        } else {
+            focal_length_to_fov(self.focal_length, sw / aspect)
+        }
+    }
+
     pub fn projection(&self, aspect: f32) -> Mat4 {
         if self.orthographic {
             return Mat4::ortho_lh(
@@ -51,7 +154,32 @@ impl Camera {
                 self.far_clip,
             );
         }
-        Mat4::perspective_fov_lh(self.field_of_view * DEG2RAD, aspect, self.near_clip, self.far_clip)
+        let mut m =
+            Mat4::perspective_fov_lh(self.effective_fov(aspect) * DEG2RAD, aspect, self.near_clip, self.far_clip);
+        if self.physical {
+            if self.gate_fit == GateFit::None as i32 {
+                // The sensor stretched to the screen: each axis keeps its own field of view.
+                let f = self.focal_length.max(1e-4);
+                m.m[0][0] = 2.0 * f / self.sensor_size.x.max(1e-3);
+                m.m[1][1] = 2.0 * f / self.sensor_size.y.max(1e-3);
+            }
+            // Lens shift moves the image centre by fractions of the frame (2 = one frame in clip space).
+            m.m[2][0] = 2.0 * self.lens_shift.x;
+            m.m[2][1] = 2.0 * self.lens_shift.y;
+        }
+        m
+    }
+
+    /// The viewport of a `width` x `height` target in pixels from the top left (x, y, width, height).
+    pub fn pixel_rect(&self, width: u32, height: u32) -> [u32; 4] {
+        let (w, h) = (width as f32, height as f32);
+        let x0 = self.viewport_position.x.clamp(0.0, 1.0);
+        let y0 = self.viewport_position.y.clamp(0.0, 1.0);
+        let x1 = (self.viewport_position.x + self.viewport_size.x).clamp(x0, 1.0);
+        let y1 = (self.viewport_position.y + self.viewport_size.y).clamp(y0, 1.0);
+        let (px0, px1) = ((x0 * w).round() as u32, (x1 * w).round() as u32);
+        let (top, bottom) = (((1.0 - y1) * h).round() as u32, ((1.0 - y0) * h).round() as u32);
+        [px0, top, px1 - px0, bottom - top]
     }
 }
 
@@ -73,9 +201,30 @@ impl Component for Camera {
         ar.bool(&p("orthographic"), &mut self.orthographic);
         ar.float(&p("orthoSize"), &mut self.ortho_size);
         ar.colour(&p("background"), &mut self.background);
-        ar.bool(&p("useSkybox"), &mut self.use_skybox);
+        // The C++ layout's "useSkybox" stays (Skybox or not) for older readers; "clearFlags", read after it, has the
+        // last word.
+        let was_sky = self.clear_flags == CameraClear::Skybox as i32;
+        let mut sky = was_sky;
+        ar.bool(&p("useSkybox").hidden(), &mut sky);
+        if ar.reading() && sky != was_sky {
+            self.clear_flags = if sky { CameraClear::Skybox } else { CameraClear::SolidColor } as i32;
+        }
         ar.int(&p("depth"), &mut self.depth);
         ar.int(&p("cullingMask").layer_mask(), &mut self.culling_mask);
+        ar.choice(&p("clearFlags"), &mut self.clear_flags, &CAMERA_CLEAR_NAMES);
+        ar.vector2(&p("viewportPosition").speed(0.01), &mut self.viewport_position);
+        ar.vector2(&p("viewportSize").speed(0.01), &mut self.viewport_size);
+        ar.asset_ref(&p_asset("targetTexture", "RenderTexture"), &mut self.target_texture);
+        ar.int(&p_range("targetDisplay", 0.0, 7.0), &mut self.target_display);
+        ar.bool(&p("physicalCamera"), &mut self.physical);
+        ar.float(&p_range("focalLength", 0.1, 5000.0), &mut self.focal_length);
+        ar.vector2(&p("sensorSize"), &mut self.sensor_size);
+        ar.vector2(&p("lensShift").speed(0.01), &mut self.lens_shift);
+        ar.choice(&p("gateFit"), &mut self.gate_fit, &GATE_FIT_NAMES);
+        ar.float(&p_range("aperture", 0.7, 32.0), &mut self.aperture);
+        ar.float(&p("focusDistance"), &mut self.focus_distance);
+        ar.int(&p("iso"), &mut self.iso);
+        ar.float(&p("shutterSpeed").speed(0.0001), &mut self.shutter_speed);
     }
 }
 

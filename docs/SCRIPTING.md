@@ -266,6 +266,47 @@ public class PlayerTests
 Ошибки и исключения, записанные в лог во время теста, проваливают его, если не ожидались через `LogAssert.Expect`.
 `[Timeout(мс)]` ограничивает реальное время теста (по умолчанию 30 с).
 
+## Камеры и рендер в текстуру
+
+Кадр рисуют все включённые камеры сцены. Сначала камеры с `targetTexture` (рендер в текстуру), затем камеры
+дисплея (`targetDisplay`) по возрастанию `depth`. Каждая камера рисует в свою область `rect` (нормализованная, от
+левого нижнего угла). Камеры складываются в стек флагами очистки `clearFlags`:
+
+* `Skybox` и `SolidColor` очищают цвет и глубину;
+* `Depth` сохраняет картинку камер до неё (оверлей, оружие поверх мира);
+* `Nothing` сохраняет и цвет, и глубину.
+
+Постобработка камеры с флагом `Depth` или `Nothing` применяется ко всему изображению под ней.
+
+`RenderTexture` — ассет `.renderTexture` (Create → Render Texture, поля `width`, `height`, `filterMode`, `wrapMode`)
+или текстура, созданная скриптом. Её можно указать везде, где принимается ссылка на текстуру: в материале, в
+`Image.sprite`, в `MaterialPropertyBlock.SetTexture`. Пока камера рисует в текстуру, материалы, которые её читают,
+видят чёрное изображение (обратной связи нет). `Camera.Render()` рисует камеру в её цель со следующим кадром, даже
+выключенную. Текстуры, созданные скриптами, освобождаются `Release()` и при выходе из Play.
+
+```csharp
+public class Minimap : MonoBehaviour
+{
+    public Image screen;   // ZEngine.UI.Image
+    void Start()
+    {
+        var cam = new GameObject("Minimap Camera").AddComponent<Camera>();
+        cam.transform.position = new Vector3(0f, 40f, 0f);
+        cam.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+        cam.orthographic = true;
+        cam.orthographicSize = 30f;
+        cam.targetTexture = new RenderTexture(256, 256, 24);
+        screen.sprite = cam.targetTexture;   // the UI image shows what the camera sees
+    }
+}
+```
+
+Физическая камера (`usePhysicalProperties`) берёт угол обзора из фокусного расстояния `focalLength` (мм) и размера
+сенсора `sensorSize`. Как сенсор вписывается в экран, задаёт `gateFit`: `Vertical`, `Horizontal`, `Fill`, `Overscan`
+или `None` — растянуть. `lensShift` сдвигает центр изображения. Если у камеры включена глубина резкости (компонент
+PostProcess или Volume), то фокус на `focusDistance`, а глубину резко изображаемого пространства задают диафрагма
+`aperture` и фокусное расстояние. Окно Game показывает выбранный в его панели дисплей (Display 1…8).
+
 ## Шейдеры
 
 **Create → Shader → Unlit / Lit / Compute Shader** создаёт шаблон. Формат `.shader`:
@@ -736,7 +777,8 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `Object` | `Destroy(obj[, delay]), Instantiate(go или компонент[, parent] / (…, pos, rot[, parent])), FindFirstObjectByType<T>, FindAnyObjectByType<T>, FindObjectsByType<T>(FindObjectsInactive, FindObjectsSortMode), FindObjectOfType<T>, FindObjectsOfType<T>` (неактивные объекты — только по запросу) |
 | `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find (в т. ч. путь `"a/b"`), IsChildOf, SetSiblingIndex/SetAsFirstSibling/SetAsLastSibling, DetachChildren, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction/Vector (+Inverse), Set/GetPositionAndRotation, localToWorldMatrix/worldToLocalMatrix, пакетные TransformPoints/Vectors/Directions (SIMD, Span)` |
 | `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke, InvokeRepeating, CancelInvoke, IsInvoking` |
-| `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, cullingMask, backgroundColor, depth`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
+| `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
+| `RenderTexture` | `new RenderTexture(w, h, depth), width, height, filterMode, wrapMode, Create, IsCreated, Release, GetTemporary/ReleaseTemporary`; приводится к строке-ссылке на текстуру (`image.sprite = rt`, `MaterialPropertyBlock.SetTexture`) |
 | `Light` | `type, color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias` |
 | `MeshRenderer` | `color (tint), castShadows, receiveShadows, mesh, material` (ссылки на ассеты строкой) |
 | `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, position, rotation, MovePosition, MoveRotation, AddForce, AddTorque, AddRelativeForce/Torque, AddForceAtPosition, AddExplosionForce, GetPointVelocity` |

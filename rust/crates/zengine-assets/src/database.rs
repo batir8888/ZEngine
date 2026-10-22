@@ -76,6 +76,7 @@ pub struct AssetDatabase {
     texture_cache: FastMap<String, Option<Arc<Texture>>>,
     material_cache: FastMap<String, Option<Arc<Material>>>,
     transient_materials: FastMap<String, Arc<Material>>,
+    transient_textures: FastMap<String, Arc<Texture>>,
     pub(crate) prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) resolved_prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) prefab: PrefabState,
@@ -178,6 +179,7 @@ impl AssetDatabase {
             texture_cache: FastMap::default(),
             material_cache: FastMap::default(),
             transient_materials: FastMap::default(),
+            transient_textures: FastMap::default(),
             prefab_cache: HashMap::new(),
             resolved_prefab_cache: HashMap::new(),
             prefab: PrefabState::default(),
@@ -558,6 +560,19 @@ impl AssetDatabase {
         self.transient_version += 1;
     }
 
+    /// In-memory textures (render textures made by scripts), looked up before files; `None` removes one.
+    pub fn register_transient_texture(&mut self, r: &str, t: Option<Arc<Texture>>) {
+        match t {
+            Some(t) => self.transient_textures.insert(r.to_owned(), t),
+            None => self.transient_textures.remove(r),
+        };
+    }
+
+    /// Forgets every in-memory texture (the end of play mode).
+    pub fn clear_transient_textures(&mut self) {
+        self.transient_textures.clear();
+    }
+
     // ------------------------------------------------------------------ meshes
 
     pub fn load_mesh(&mut self, r: &str) -> Option<Arc<Mesh>> {
@@ -709,8 +724,23 @@ impl AssetDatabase {
         if r.is_empty() {
             return None;
         }
+        if let Some(t) = self.transient_textures.get(r) {
+            return Some(t.clone());
+        }
         if let Some(t) = self.texture_cache.get(r) {
             return t.clone();
+        }
+        let render_texture = (!r.starts_with("builtin:") && !r.contains('#'))
+            .then(|| self.find_by_guid(Guid::parse(r)))
+            .flatten()
+            .filter(|rec| rec.asset_type == AssetType::RenderTexture)
+            .map(|rec| rec.path.clone());
+        if let Some(path) = render_texture {
+            let (name, file) = (stem(&path), self.absolute_path(&path));
+            let j = files::read_text_file(file).ok().and_then(|t| parse_json(&t)).unwrap_or(Json::Null);
+            let tex = Some(Arc::new(Texture::render_texture_from_json(&name, &j)));
+            self.texture_cache.insert(r.to_owned(), tex.clone());
+            return tex;
         }
         let tex = if let Some((guid, sub)) = split_sub_ref(r) {
             if self.provider_handles(guid) {

@@ -4,5 +4,6 @@
 //! CoreCLR cannot be started twice in a process.
 
 mod bridge;
+mod cameras;
 mod engine;
 mod settings;

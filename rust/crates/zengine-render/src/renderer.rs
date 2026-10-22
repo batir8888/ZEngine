@@ -91,6 +91,14 @@ pub struct ViewParams<'a> {
     pub sorting_layers: Vec<String>,
     pub transparency_sort_mode: i32,
     pub transparency_sort_axis: Vec3,
+    /// Camera clear flags: keep the target's colour (Depth Only, Don't Clear: no sky, post-processing starts from
+    /// that image) and its depth (Don't Clear).
+    pub keep_color: bool,
+    pub keep_depth: bool,
+    /// The part of the target drawn into (x, y, width, height in pixels from the top left; None: all of it).
+    pub viewport: Option<[u32; 4]>,
+    /// Motion blur history: a camera's id when several cameras draw into one target (0: the target's own).
+    pub history: u64,
 }
 
 impl Default for ViewParams<'_> {
@@ -118,6 +126,10 @@ impl Default for ViewParams<'_> {
             sorting_layers: Vec::new(),
             transparency_sort_mode: 0,
             transparency_sort_axis: Vec3::UP,
+            keep_color: false,
+            keep_depth: false,
+            viewport: None,
+            history: 0,
         }
     }
 }
@@ -130,6 +142,17 @@ pub struct RendererStats {
     pub lights: i32,
     /// Outside the camera frustum.
     pub culled: i32,
+}
+
+impl std::ops::AddAssign for RendererStats {
+    /// Totals of several views (cameras) of one frame.
+    fn add_assign(&mut self, o: RendererStats) {
+        self.draw_calls += o.draw_calls;
+        self.triangles += o.triangles;
+        self.objects += o.objects;
+        self.lights = self.lights.max(o.lights);
+        self.culled += o.culled;
+    }
 }
 
 /// UI geometry in pixel coordinates (gamma-space colours for the editor interface, linear for game UI).
@@ -202,6 +225,15 @@ struct Programs {
     blur: Arc<Program>,
     ssao: Arc<Program>,
     composite: Arc<Program>,
+    copy: Arc<Program>,
+}
+
+/// The target of a render texture (a [`Texture`] with `render_target` set) and its view for sampling.
+struct RenderTexture {
+    asset: std::sync::Weak<Texture>,
+    /// Taken while a camera draws into it.
+    target: Option<RenderTarget>,
+    gpu: Arc<GpuTexture>,
 }
 
 /// What the draws of a material with its own shader share in a frame (see `Renderer::custom_material`).
@@ -512,6 +544,15 @@ pub struct Renderer {
     shadow_skinned: Vec<usize>,
     shadow_keyed: Vec<(u64, usize)>,
     shadow_instances: Vec<InstanceData>,
+    /// Render textures by the address of their texture asset.
+    render_textures: FastMap<usize, RenderTexture>,
+    /// The render texture a camera is drawing into (it samples as `black_texture` meanwhile).
+    drawing_into: usize,
+    black_texture: Arc<Texture>,
+    /// Scratch target of cameras that draw into a part of their target.
+    viewport_rt: Option<RenderTarget>,
+    /// Last frame's camera of each view with a history id (motion blur).
+    history: FastMap<u64, Mat4>,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -587,6 +628,7 @@ impl Renderer {
             blur: prog_with("Post blur", "VSFull", Some("PSBlur"), &post)?,
             ssao: prog_with("Post SSAO", "VSFull", Some("PSSsao"), &post)?,
             composite: prog_with("Post composite", "VSFull", Some("PSComposite"), &post)?,
+            copy: prog_with("Copy", "VSFull", Some("PSCopy"), &post)?,
         };
         Ok(Renderer {
             programs,
@@ -636,6 +678,17 @@ impl Renderer {
             shadow_skinned: Vec::new(),
             shadow_keyed: Vec::new(),
             shadow_instances: Vec::new(),
+            render_textures: FastMap::default(),
+            drawing_into: 0,
+            black_texture: Arc::new(Texture {
+                width: 1,
+                height: 1,
+                mipmaps: false,
+                rgba: vec![0, 0, 0, 255],
+                ..Default::default()
+            }),
+            viewport_rt: None,
+            history: FastMap::default(),
             gpu,
         })
     }
@@ -792,8 +845,64 @@ impl Renderer {
     }
 
     fn gpu_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
+        if tex.render_target {
+            return self.render_texture(tex);
+        }
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         self.textures.get_or(tex, || resources::upload_texture(device, queue, tex))
+    }
+
+    /// The GPU texture of render texture `tex` (black while a camera draws into it).
+    fn render_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
+        let key = Arc::as_ptr(tex) as usize;
+        if key == self.drawing_into {
+            let black = self.black_texture.clone();
+            let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+            return self.textures.get_or(&black, || resources::upload_texture(device, queue, &black));
+        }
+        if let Some(r) = self.render_textures.get(&key).filter(|r| r.asset.strong_count() > 0) {
+            return Some(r.gpu.clone());
+        }
+        if self.render_textures.len() > 64 {
+            self.render_textures.retain(|_, r| r.asset.strong_count() > 0);
+        }
+        let rt = RenderTarget::new(&self.gpu.device, tex.width.max(1) as u32, tex.height.max(1) as u32);
+        let gpu = Arc::new(GpuTexture {
+            texture: rt.color.clone(),
+            view: rt.srgb_view.clone(),
+            view_linear: rt.unorm_view.clone(),
+        });
+        self.render_textures
+            .insert(key, RenderTexture { asset: Arc::downgrade(tex), target: Some(rt), gpu: gpu.clone() });
+        Some(gpu)
+    }
+
+    /// Draws the scene as `vp` sees it into render texture `tex` (a texture with `render_target` set; other
+    /// textures are ignored). Materials that sample `tex` read black meanwhile.
+    pub fn render_to_texture(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        tex: &Arc<Texture>,
+    ) {
+        if !tex.render_target || self.render_texture(tex).is_none() {
+            return;
+        }
+        let key = Arc::as_ptr(tex) as usize;
+        let Some(mut rt) = self.render_textures.get_mut(&key).and_then(|r| r.target.take()) else { return };
+        self.drawing_into = key;
+        self.render_scene(db, scene, vp, &mut rt);
+        self.drawing_into = 0;
+        if let Some(r) = self.render_textures.get_mut(&key) {
+            r.target = Some(rt);
+        }
+    }
+
+    /// The target of render texture `tex` (created on first use), e.g. to draw UI into it or read it back.
+    pub fn render_texture_target(&mut self, tex: &Arc<Texture>) -> Option<&mut RenderTarget> {
+        self.render_texture(tex)?;
+        self.render_textures.get_mut(&(Arc::as_ptr(tex) as usize)).and_then(|r| r.target.as_mut())
     }
 
     /// GPU view of a texture asset (created on demand), e.g. for UI thumbnails.
@@ -931,11 +1040,14 @@ impl Renderer {
 
     // ------------------------------------------------------------------ frame debugger and GPU timers
 
-    /// Frame debugger: while on, the next `render_scene` (+ `draw_ui`) of a view is recorded; drawing stops after
-    /// event `limit` when it is >= 0.
+    /// Frame debugger: while on, the next `render_scene` calls (+ `draw_ui`) are recorded, as one frame since this
+    /// call (its cameras one after the other); drawing stops after event `limit` when it is >= 0.
     pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
         self.capture.on = on;
         self.capture.limit = limit;
+        if on {
+            self.capture.restart();
+        }
     }
 
     /// The events of the last captured view.
@@ -1356,7 +1468,21 @@ impl Renderer {
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
     ) {
+        if let Some([x, y, w, h]) = vp.viewport {
+            let (x, y) = (x.min(rt.width), y.min(rt.height));
+            let rect = [x, y, w.min(rt.width - x), h.min(rt.height - y)];
+            if rect != [0, 0, rt.width, rt.height] {
+                self.render_viewport(db, scene, vp, rt, rect);
+                return;
+            }
+        }
         let _p = zengine_platform::profile!("Render.Scene");
+        if vp.history != 0 {
+            match self.history.get(&vp.history) {
+                Some(m) => (rt.prev_view_proj, rt.has_prev) = (*m, true),
+                None => rt.has_prev = false,
+            }
+        }
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
         self.meshes.prune();
         self.textures.prune();
@@ -1364,9 +1490,7 @@ impl Renderer {
         self.stats = RendererStats::default();
         self.timers.harvest(&self.gpu.device, false);
         self.capture.capturing = self.capture.on;
-        if self.capture.capturing {
-            self.capture.recording.clear();
-        }
+        let capture_view = self.capture.begin_view();
         self.custom_frame.clear();
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
 
@@ -1568,7 +1692,7 @@ impl Renderer {
         let mut main = std::mem::take(&mut self.main_draws);
         let mut sections: Vec<Section> = Vec::new();
         // A frame debugger stop before the post-processing event renders straight into the target.
-        let stop_before_post = self.capture.stop_before_post();
+        let stop_before_post = self.capture.stop_before_post(capture_view);
         let post_on = vp.post.enabled && !stop_before_post;
         let main_format = if post_on { HDR_FORMAT } else { COLOR_SRGB };
         let main_view = if post_on {
@@ -1580,6 +1704,7 @@ impl Renderer {
         // ---- sky
         let panorama = sky_view.is_some();
         if vp.use_skybox
+            && !vp.keep_color
             && self.capture.record(|| {
                 let shader = if panorama { "Sky (panorama)" } else { "Sky (gradient)" };
                 FrameEvent::new("Sky", "Skybox", "fullscreen triangle", "", shader, "Opaque", "Off", "No cull", 1, 3)
@@ -2235,17 +2360,33 @@ impl Renderer {
                 });
             }
         }
-        self.lines_depth.clear();
-        self.lines_overlay.clear();
+        // A view without debug lines leaves them for the next view that draws them (a camera into a render texture
+        // before the game camera).
+        if vp.draw_debug_lines || self.lines_depth.len() + self.lines_overlay.len() > 1 << 20 {
+            self.lines_depth.clear();
+            self.lines_overlay.clear();
+        }
         sections.push(Section { track: "GPU.Lines", range: lines_first..main.len() });
         cpu_track("CPU.Lines", lines_start);
 
         // ---- record the main pass
         let record_start = std::time::Instant::now();
+        if vp.keep_color && post_on {
+            // Post-processing of this camera works on the image of the cameras before it.
+            let (program, cbr) = (self.programs.copy.clone(), self.push_cb(&cb::PostCb::zeroed()));
+            let source = rt.srgb_view.clone();
+            self.post_pass(&mut enc, &program, &main_view, HDR_FORMAT, cbr, [Some(&source), None, None, None, None]);
+        }
         {
             // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
             let lin = |c: f32| c.max(0.0).powf(2.2) as f64;
             let cc = vp.clear_color;
+            let color_load = if vp.keep_color {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color { r: lin(cc.r), g: lin(cc.g), b: lin(cc.b), a: 1.0 })
+            };
+            let depth_load = if vp.keep_depth { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) };
             let timing = self.pass_timing("GPU.Main");
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -2253,14 +2394,11 @@ impl Renderer {
                     view: &main_view.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: lin(cc.r), g: lin(cc.g), b: lin(cc.b), a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &rt.depth_view.view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: timestamp_writes(&timing),
@@ -2303,7 +2441,7 @@ impl Renderer {
                 )
             });
             if self.capture.capturing {
-                self.capture.last_post_event = index;
+                self.capture.posts[capture_view] = index;
             }
             if post_on && keep {
                 let _p = zengine_platform::profile!("Render.Post");
@@ -2311,8 +2449,6 @@ impl Renderer {
                 self.run_post_process(&mut enc, vp, rt, &main_view);
                 cpu_track("CPU.PostProcess", start);
             }
-        } else if self.capture.capturing {
-            self.capture.last_post_event = -1;
         }
         self.capture.publish();
         self.custom_frame.clear(); // its constants live until the submit
@@ -2321,6 +2457,56 @@ impl Renderer {
         cpu_track("CPU.Submit", submit_start);
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
+        if vp.history != 0 {
+            if self.history.len() > 256 {
+                self.history.clear(); // ids of cameras that are gone
+            }
+            self.history.insert(vp.history, view_proj);
+        }
+    }
+
+    /// A camera drawing into the part `rect` of `rt`: it renders into a scratch target of that size (post-processing
+    /// stays inside the rect), which is then copied into place. Depth Only and Don't Clear start from the rect's
+    /// colour; the depth of the cameras before is not kept.
+    fn render_viewport(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        rect: [u32; 4],
+    ) {
+        let [x, y, w, h] = rect;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let device = self.gpu.device.clone();
+        let mut sub = self
+            .viewport_rt
+            .take()
+            .filter(|t| (t.width, t.height) == (w, h))
+            .unwrap_or_else(|| RenderTarget::new(&device, w, h));
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        fn at(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            }
+        }
+        if vp.keep_color {
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_texture(at(&rt.color, x, y), at(&sub.color, 0, 0), size);
+            self.gpu.queue.submit([enc.finish()]);
+        }
+        let inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
+        sub.has_prev = false; // the scratch target is shared: history only through `vp.history`
+        self.render_scene(db, scene, &inner, &mut sub);
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(at(&sub.color, 0, 0), at(&rt.color, x, y), size);
+        self.gpu.queue.submit([enc.finish()]);
+        self.viewport_rt = Some(sub);
     }
 
     // ------------------------------------------------------------------ custom shaders

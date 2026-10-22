@@ -1,0 +1,149 @@
+//! The cameras of a game frame (FR-GFX-12): drawing order (render texture cameras first, then by depth), displays,
+//! viewport rects, clear flags, Camera.Render requests and physical cameras.
+
+use std::path::Path;
+use std::rc::Rc;
+
+use zengine_engine::{Engine, EngineConfig, camera_passes, create_project_on_disk, display_has_camera};
+use zengine_math::Vec2;
+use zengine_render::ViewParams;
+use zengine_scene::components::{Camera, CameraClear, GateFit, focal_length_to_fov, fov_to_focal_length};
+
+fn engine(root: &Path) -> Rc<Engine> {
+    assert!(create_project_on_disk(root, "Cameras"));
+    let e = Engine::new();
+    let cfg = EngineConfig { project_root: root.to_path_buf(), audio: false, graphics: false, ..Default::default() };
+    assert!(e.initialize(cfg));
+    e.new_scene("Cameras");
+    e
+}
+
+fn camera(e: &Engine, name: &str, set: impl FnOnce(&mut Camera)) -> u32 {
+    let mut s = e.scene().borrow_mut();
+    let go = s.create(name, None);
+    let id = s.add_component(go, "Camera").unwrap();
+    set(s.get_as_mut::<Camera>(id).unwrap());
+    id
+}
+
+fn names(e: &Engine, display: i32) -> Vec<String> {
+    let passes = camera_passes(e, 64, 32, display, &ViewParams::default());
+    let s = e.scene().borrow();
+    passes.iter().map(|p| s.get(p.go).unwrap().name.clone()).collect()
+}
+
+#[test]
+fn cameras_draw_in_order_on_their_display() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Cameras");
+    let e = engine(&root);
+    std::fs::write(root.join("Assets/View.renderTexture"), r#"{"width": 32, "height": 16}"#).unwrap();
+    e.db().borrow_mut().refresh();
+    let rt = e.db().borrow().ref_from_path("Assets/View.renderTexture");
+    assert!(!rt.is_empty());
+
+    camera(&e, "Top", |c| c.depth = 1);
+    let overlay = camera(&e, "Base", |c| {
+        c.depth = 0;
+        c.clear_flags = CameraClear::Depth as i32;
+    });
+    camera(&e, "Mirror", |c| {
+        c.depth = 5;
+        c.target_texture = rt.clone();
+    });
+    camera(&e, "Second display", |c| c.target_display = 1);
+    let off = camera(&e, "Off", |c| c.depth = -3);
+    camera(&e, "Released", |c| c.target_texture = "rt:999".into());
+    {
+        let mut s = e.scene().borrow_mut();
+        s.component_mut(off).unwrap().enabled = false;
+    }
+
+    // The render texture camera first (whatever its depth), then the display's cameras by depth.
+    assert_eq!(names(&e, 0), ["Mirror", "Base", "Top"]);
+    assert_eq!(names(&e, 1), ["Mirror", "Second display"]);
+    assert!(display_has_camera(&e.scene().borrow(), 1) && !display_has_camera(&e.scene().borrow(), 2));
+
+    let passes = camera_passes(&e, 64, 32, 0, &ViewParams::default());
+    let mirror = &passes[0];
+    assert_eq!(mirror.target.as_ref().map(|t| (t.width, t.height)), Some((32, 16)));
+    assert!(!mirror.vp.draw_debug_lines, "gizmos belong to the game view");
+    let base = &passes[1];
+    assert_eq!(base.camera, overlay);
+    assert!(base.vp.keep_color && !base.vp.keep_depth && !base.vp.use_skybox);
+    assert!(passes[2].vp.use_skybox && !passes[2].vp.keep_color);
+
+    // Camera.Render: a disabled camera draws once.
+    e.camera_render_requests.borrow_mut().push(off);
+    assert_eq!(names(&e, 0), ["Mirror", "Off", "Base", "Top"]);
+    assert_eq!(names(&e, 0), ["Mirror", "Base", "Top"], "the request is used up");
+}
+
+#[test]
+fn viewport_rects_and_clear_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("Cameras"));
+    camera(&e, "Right half", |c| {
+        c.viewport_position = Vec2::new(0.5, 0.0);
+        c.viewport_size = Vec2::new(0.5, 1.0);
+        c.clear_flags = CameraClear::Nothing as i32;
+    });
+    let passes = camera_passes(&e, 64, 32, 0, &ViewParams::default());
+    let vp = &passes[0].vp;
+    assert_eq!(vp.viewport, Some([32, 0, 32, 32]));
+    assert!(vp.keep_color && vp.keep_depth);
+    // The aspect of the rect, not of the target: a square here.
+    assert!((vp.proj.m[0][0] - vp.proj.m[1][1]).abs() < 1e-4, "{:?}", vp.proj);
+
+    // The rect's origin is the bottom left; pixels count from the top.
+    let c =
+        Camera { viewport_position: Vec2::new(0.0, 0.75), viewport_size: Vec2::new(0.25, 0.25), ..Default::default() };
+    assert_eq!(c.pixel_rect(400, 200), [0, 0, 100, 50]);
+    let c =
+        Camera { viewport_position: Vec2::new(-1.0, 0.0), viewport_size: Vec2::new(3.0, 0.5), ..Default::default() };
+    assert_eq!(c.pixel_rect(400, 200), [0, 100, 400, 100]);
+}
+
+#[test]
+fn physical_cameras_take_the_field_of_view_from_the_lens() {
+    // A 50 mm lens on a 24 mm tall sensor: about 27 degrees.
+    assert!((focal_length_to_fov(50.0, 24.0) - 26.99).abs() < 0.01);
+    assert!((fov_to_focal_length(focal_length_to_fov(35.0, 24.0), 24.0) - 35.0).abs() < 1e-3);
+    let cam = Camera { physical: true, focal_length: 50.0, gate_fit: GateFit::Vertical as i32, ..Default::default() };
+    assert!((cam.effective_fov(2.0) - 26.99).abs() < 0.01);
+    // Horizontal fit: the 36 mm width fills the screen's width.
+    let h = Camera { gate_fit: GateFit::Horizontal as i32, ..cam.clone() };
+    let fov = h.effective_fov(2.0);
+    let width = 2.0 * (fov.to_radians() * 0.5).tan() * 2.0 * 50.0;
+    assert!((width - 36.0).abs() < 1e-2, "{width}");
+    // Fill: a 3:2 sensor on a 2:1 screen fits its width (the sensor is cropped top and bottom).
+    let fill = Camera { gate_fit: GateFit::Fill as i32, ..cam.clone() };
+    assert!((fill.effective_fov(2.0) - fov).abs() < 1e-4);
+    let overscan = Camera { gate_fit: GateFit::Overscan as i32, ..cam.clone() };
+    assert!((overscan.effective_fov(2.0) - 26.99).abs() < 0.01);
+    // Lens shift moves the image centre; a non-physical camera ignores the lens.
+    let shifted = Camera { lens_shift: Vec2::new(0.1, -0.2), ..cam.clone() };
+    let p = shifted.projection(1.5);
+    assert!((p.m[2][0] - 0.2).abs() < 1e-6 && (p.m[2][1] + 0.4).abs() < 1e-6);
+    let plain = Camera { physical: false, ..shifted };
+    assert_eq!(plain.effective_fov(1.5), 60.0);
+    assert_eq!(plain.projection(1.5).m[2][0], 0.0);
+
+    // Depth of field follows the focus distance and the aperture: wide open is shallower.
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("Cameras"));
+    let id = camera(&e, "Lens", |c| {
+        c.physical = true;
+        c.focus_distance = 3.0;
+        c.aperture = 16.0;
+    });
+    let range = |e: &Engine| {
+        let p = camera_passes(e, 64, 32, 0, &ViewParams::default());
+        (p[0].vp.post.focus_distance, p[0].vp.post.focus_range)
+    };
+    let (d, stopped_down) = range(&e);
+    assert_eq!(d, 3.0);
+    e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap().aperture = 1.4;
+    let (_, wide_open) = range(&e);
+    assert!(wide_open > 0.0 && wide_open < stopped_down * 0.2, "{wide_open} vs {stopped_down}");
+}

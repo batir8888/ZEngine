@@ -878,7 +878,7 @@ impl EditorApp {
                             && let Ok(db) = e.db().try_borrow()
                         {
                             for r in db.all() {
-                                if r.asset_type == want && !r.is_folder {
+                                if crate::panels::settings_uitk::picker_accepts(want, r.asset_type) && !r.is_folder {
                                     let stem = std::path::Path::new(&r.path)
                                         .file_stem()
                                         .map(|s| s.to_string_lossy().into_owned())
@@ -896,7 +896,9 @@ impl EditorApp {
                         let Some(e) = w3.upgrade() else { return Json::Null };
                         let Ok(db) = e.db().try_borrow() else { return Json::Null };
                         match db.find_by_path(p.get("path").and_then(Json::as_str).unwrap_or("")) {
-                            Some(r) if r.asset_type == want => Json::from(r.guid.to_string()),
+                            Some(r) if crate::panels::settings_uitk::picker_accepts(want, r.asset_type) => {
+                                Json::from(r.guid.to_string())
+                            }
                             _ => Json::Null,
                         }
                     });
