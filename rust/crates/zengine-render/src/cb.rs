@@ -76,6 +76,8 @@ pub struct PostCb {
     pub inv_view_proj: [f32; 16],
     pub view_proj: [f32; 16],
     pub prev_view_proj: [f32; 16],
+    /// p10 (screen-space reflections)
+    pub p10: [f32; 4],
 }
 
 /// One instance of an instanced draw (VSMeshInst): world rows, then the first three rows of the inverse transpose.

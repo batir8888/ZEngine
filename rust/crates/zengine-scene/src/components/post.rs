@@ -40,6 +40,12 @@ pub struct PostSettings {
     pub ssao: bool,
     pub ssao_radius: f32,
     pub ssao_intensity: f32,
+    // Screen-space reflections: smooth surfaces of the built-in material reflect what is on screen, up to
+    // `ssr_max_distance` (world units) along the ray; `ssr_thickness` is how far behind a surface a ray still hits.
+    pub ssr: bool,
+    pub ssr_intensity: f32,
+    pub ssr_max_distance: f32,
+    pub ssr_thickness: f32,
     /// 0..1
     pub chromatic_aberration: f32,
     /// 0..1
@@ -71,6 +77,10 @@ impl Default for PostSettings {
             ssao: false,
             ssao_radius: 0.6,
             ssao_intensity: 1.0,
+            ssr: false,
+            ssr_intensity: 1.0,
+            ssr_max_distance: 30.0,
+            ssr_thickness: 0.5,
             chromatic_aberration: 0.0,
             grain: 0.0,
         }
@@ -95,6 +105,7 @@ impl PostSettings {
     pub const MOTION: u32 = 32;
     pub const AO: u32 = 64;
     pub const LENS: u32 = 128;
+    pub const SSR: u32 = 256;
 
     /// Inspector/serialization of the effect parameters; `overrides` (Volume) adds one "override" flag per group.
     pub fn describe(&mut self, ar: &mut dyn Archive, mut overrides: Option<&mut u32>) {
@@ -128,6 +139,11 @@ impl PostSettings {
         ar.bool(&p("ambientOcclusion"), &mut self.ssao);
         ar.float(&p_range("aoRadius", 0.05, 4.0), &mut self.ssao_radius);
         ar.float(&p_range("aoIntensity", 0.0, 2.0), &mut self.ssao_intensity);
+        group(ar, o, "overrideScreenSpaceReflections", Self::SSR);
+        ar.bool(&p("screenSpaceReflections"), &mut self.ssr);
+        ar.float(&p_range("ssrIntensity", 0.0, 1.0), &mut self.ssr_intensity);
+        ar.float(&p_range("ssrMaxDistance", 1.0, 500.0), &mut self.ssr_max_distance);
+        ar.float(&p_range("ssrThickness", 0.01, 5.0), &mut self.ssr_thickness);
         group(ar, o, "overrideLens", Self::LENS);
         ar.float(&p_range("chromaticAberration", 0.0, 1.0), &mut self.chromatic_aberration);
         ar.float(&p_range("grain", 0.0, 1.0), &mut self.grain);
@@ -304,6 +320,11 @@ pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos
         if o & PostSettings::AO != 0 {
             effect(&mut s.ssao, pr.ssao, &mut s.ssao_intensity, pr.ssao_intensity, t);
             s.ssao_radius = mix(s.ssao_radius, pr.ssao_radius, t);
+        }
+        if o & PostSettings::SSR != 0 {
+            effect(&mut s.ssr, pr.ssr, &mut s.ssr_intensity, pr.ssr_intensity, t);
+            s.ssr_max_distance = mix(s.ssr_max_distance, pr.ssr_max_distance, t);
+            s.ssr_thickness = mix(s.ssr_thickness, pr.ssr_thickness, t);
         }
         if o & PostSettings::LENS != 0 {
             s.chromatic_aberration = mix(s.chromatic_aberration, pr.chromatic_aberration, t);

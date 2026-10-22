@@ -174,6 +174,23 @@ pub struct StageCode {
     pub module: wgpu::ShaderModule,
     pub entry: String,
     pub bindings: Vec<Binding>,
+    /// Fragment stage: the colour targets it writes (highest location + 1).
+    pub outputs: u32,
+}
+
+/// The colour outputs of entry point `entry` (highest `@location` + 1).
+fn fragment_outputs(module: &naga::Module, entry: &str) -> u32 {
+    let Some(ep) = module.entry_points.iter().find(|e| e.name == entry) else { return 0 };
+    let Some(result) = &ep.function.result else { return 0 };
+    let location = |b: &Option<naga::Binding>| match b {
+        Some(naga::Binding::Location { location, .. }) => Some(*location + 1),
+        _ => None,
+    };
+    match &module.types[result.ty].inner {
+        naga::TypeInner::Struct { members, .. } => members.iter().filter_map(|m| location(&m.binding)).max(),
+        _ => location(&result.binding),
+    }
+    .unwrap_or(0)
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -338,11 +355,12 @@ pub fn build_stage(
         Stage::Compute => wgpu::ShaderStages::COMPUTE,
     };
     let bindings = reflect(&module, vis);
+    let outputs = if stage == Stage::Fragment { fragment_outputs(&module, entry) } else { 0 };
     let wgpu_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(entry),
         source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
     });
-    Ok(StageCode { module: wgpu_module, entry: entry.to_owned(), bindings })
+    Ok(StageCode { module: wgpu_module, entry: entry.to_owned(), bindings, outputs })
 }
 
 impl Program {
@@ -523,6 +541,9 @@ pub struct PipelineKey {
     /// Constant depth bias (and slope bias x 1000) of shadow casters / overlays.
     pub depth_bias: i32,
     pub slope_bias_milli: i32,
+    /// A second colour target (the g-buffer of screen-space reflections): written by programs with two outputs
+    /// when opaque, masked off for everything else.
+    pub gbuffer: Option<wgpu::TextureFormat>,
 }
 
 impl PipelineKey {
@@ -544,6 +565,7 @@ impl PipelineKey {
             topology: wgpu::PrimitiveTopology::TriangleList,
             depth_bias: 0,
             slope_bias_milli: 0,
+            gbuffer: None,
         }
     }
 }
@@ -594,11 +616,19 @@ impl PipelineCache {
                     clamp: if key.depth_bias > 0 { 0.01 } else { 0.0 },
                 },
             });
-            let targets = [key.color.map(|format| wgpu::ColorTargetState {
+            let writes_gbuffer = program.fs.as_ref().is_some_and(|f| f.outputs > 1)
+                && key.blend == Blend::Opaque
+                && !key.wireframe
+                && key.depth_mode == DepthMode::TestWrite;
+            let mut targets = vec![key.color.map(|format| wgpu::ColorTargetState {
                 format,
                 blend: blend_state(key.blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })];
+            if let Some(format) = key.gbuffer {
+                let write_mask = if writes_gbuffer { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
+                targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
+            }
             let fragment = program.fs.as_ref().filter(|_| key.color.is_some()).map(|fs| wgpu::FragmentState {
                 module: &fs.module,
                 entry_point: Some(&fs.entry),
