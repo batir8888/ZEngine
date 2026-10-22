@@ -4,3 +4,4 @@
 mod bake;
 mod bvh;
 mod lightmap;
+mod occlusion;

@@ -117,6 +117,8 @@ pub struct SceneSettings {
     pub fog_end: f32,
     /// Baked lighting of the scene (a `.lighting` asset reference; empty: none).
     pub lighting_data: String,
+    /// Baked occlusion culling of the scene (a `.occlusion` asset reference; empty: none).
+    pub occlusion_data: String,
 }
 
 impl Default for SceneSettings {
@@ -135,6 +137,7 @@ impl Default for SceneSettings {
             fog_start: 20.0,
             fog_end: 120.0,
             lighting_data: String::new(),
+            occlusion_data: String::new(),
         }
     }
 }

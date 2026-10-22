@@ -256,3 +256,51 @@ fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
     assert!(shadow < lit / 2, "behind the cube: {shadow} vs {lit} on the open side");
     assert!(red_at(&px, 2.0, 0.0) > 100, "the cube's top is lit too");
 }
+
+#[test]
+fn baked_occlusion_culling_skips_hidden_static_objects() {
+    use zengine_gi::{OcclusionJob, OcclusionScene};
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+    let mut scene = Scene::new();
+    let wall = object(&mut scene, "builtin:Cube", "test:white", Vec3::new(0.0, 2.0, 0.0), Vec3::new(0.5, 4.0, 8.0));
+    let hidden = object(&mut scene, "builtin:Cube", "test:white", Vec3::new(8.0, 0.5, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    // A floor under everything: the cells cover the static scene, the camera's place included.
+    let floor = object(&mut scene, "builtin:Cube", "test:white", Vec3::new(0.0, -0.05, 0.0), Vec3::new(20.0, 0.1, 8.0));
+    scene.get_mut(wall).unwrap().static_flags = static_flags::OCCLUDER | static_flags::OCCLUDEE;
+    scene.get_mut(hidden).unwrap().static_flags = static_flags::OCCLUDEE;
+    scene.get_mut(floor).unwrap().static_flags = static_flags::OCCLUDER;
+    let mut job = OcclusionJob::start(OcclusionScene::from_scene(&mut db, &scene), 2.0, 16);
+    job.wait();
+    let data = job.take_result().unwrap();
+    std::fs::write(dir.path().join("Assets/Main.occlusion"), data.to_json().to_string()).unwrap();
+    db.refresh();
+    scene.settings.occlusion_data = db.ref_from_path("Assets/Main.occlusion");
+
+    // Looking at the wall from the other side, with the hidden box behind it inside the view.
+    let eye = Vec3::new(-8.0, 2.0, 0.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(8.0, 0.5, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.5, 0.1, 100.0),
+        draw_debug_lines: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(W, H);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let culled = *r.stats();
+    vp.occlusion_culling = false;
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let all = *r.stats();
+    assert_eq!(all.objects - culled.objects, 1, "the box behind the wall is skipped: {culled:?} vs {all:?}");
+    assert_eq!(culled.culled, all.culled + 1);
+}

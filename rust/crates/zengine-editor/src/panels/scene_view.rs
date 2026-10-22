@@ -2877,6 +2877,7 @@ impl EditorApp {
                     vp.view = self.cam.view();
                     vp.proj = self.cam.projection(aspect);
                     vp.camera_pos = self.cam.position;
+                    vp.occlusion_culling = false; // the Scene view shows everything
                     vp.clear_color = Color::rgba(0.18, 0.2, 0.24, 1.0);
                     vp.draw_mode = draw_mode_of(self.draw_mode);
                     let overdraw = self.draw_mode == DrawMode::Overdraw as i32;

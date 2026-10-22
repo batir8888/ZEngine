@@ -31,6 +31,8 @@ pub struct Camera {
     pub target_texture: String,
     /// Display the camera draws on (0 = Display 1) when it has no target texture.
     pub target_display: i32,
+    /// Static objects hidden from the camera's cell by baked occlusion culling are not drawn.
+    pub use_occlusion_culling: bool,
     /// Physical camera: the field of view comes from the focal length and the sensor (`gate_fit` says how the
     /// sensor fits the screen), shifted by `lens_shift` (fractions of the sensor). Aperture (f-stops) and focus
     /// distance drive depth of field, aperture, shutter speed (seconds) and ISO the exposure.
@@ -91,6 +93,7 @@ impl Default for Camera {
             viewport_size: Vec2::new(1.0, 1.0),
             target_texture: String::new(),
             target_display: 0,
+            use_occlusion_culling: true,
             physical: false,
             focal_length: 50.0,
             sensor_size: Vec2::new(36.0, 24.0),
@@ -216,6 +219,7 @@ impl Component for Camera {
         ar.vector2(&p("viewportSize").speed(0.01), &mut self.viewport_size);
         ar.asset_ref(&p_asset("targetTexture", "RenderTexture"), &mut self.target_texture);
         ar.int(&p_range("targetDisplay", 0.0, 7.0), &mut self.target_display);
+        ar.bool(&p("useOcclusionCulling"), &mut self.use_occlusion_culling);
         ar.bool(&p("physicalCamera"), &mut self.physical);
         ar.float(&p_range("focalLength", 0.1, 5000.0), &mut self.focal_length);
         ar.vector2(&p("sensorSize"), &mut self.sensor_size);
