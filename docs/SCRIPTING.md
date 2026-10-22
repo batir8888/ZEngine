@@ -307,6 +307,21 @@ public class Minimap : MonoBehaviour
 PostProcess или Volume), то фокус на `focusDistance`, а глубину резко изображаемого пространства задают диафрагма
 `aperture` и фокусное расстояние. Окно Game показывает выбранный в его панели дисплей (Display 1…8).
 
+Зонд отражений (`ReflectionProbe`) снимает кубическую карту сцены вокруг себя. Поверхности внутри его коробки
+(`size`, `center` — по осям мира) отражают эту карту вместо неба. `blendDistance` плавно вводит зонд от граней
+коробки. Где коробки перекрываются, побеждает больший `importance`, при равном — меньшая коробка. С `boxProjection`
+отражения совпадают со стенами комнаты.
+
+Когда рисуется карта, задаёт `refreshMode`:
+
+* `Baked` — один раз и только объекты с флагом Reflection Probe Static; после их изменения — Lighting → Bake
+  Reflection Probes;
+* `OnAwake` — один раз со всеми объектами;
+* `EveryFrame` — каждый кадр;
+* `ViaScripting` — по `RenderProbe()`.
+
+Отражения зондов получают встроенный материал и шейдеры, которые считают свет через `ZEnginePBR`.
+
 ## Шейдеры
 
 **Create → Shader → Unlit / Lit / Compute Shader** создаёт шаблон. Формат `.shader`:
@@ -780,6 +795,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
 | `RenderTexture` | `new RenderTexture(w, h, depth), width, height, filterMode, wrapMode, Create, IsCreated, Release, GetTemporary/ReleaseTemporary`; приводится к строке-ссылке на текстуру (`image.sprite = rt`, `MaterialPropertyBlock.SetTexture`) |
 | `Light` | `type, color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias` |
+| `ReflectionProbe` | `refreshMode (Baked, OnAwake, EveryFrame, ViaScripting), size, center, bounds, boxProjection, blendDistance, importance, intensity, resolution, nearClipPlane, farClipPlane, cullingMask, backgroundColor, solidBackground, RenderProbe()` |
 | `MeshRenderer` | `color (tint), castShadows, receiveShadows, mesh, material` (ссылки на ассеты строкой) |
 | `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, position, rotation, MovePosition, MoveRotation, AddForce, AddTorque, AddRelativeForce/Torque, AddForceAtPosition, AddExplosionForce, GetPointVelocity` |
 | `BoxCollider / SphereCollider / CapsuleCollider / MeshCollider` | `isTrigger, friction, bounciness, size/radius/height, sharedMesh, convex` |

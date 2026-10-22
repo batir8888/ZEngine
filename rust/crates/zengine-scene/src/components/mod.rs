@@ -7,6 +7,7 @@ mod navigation;
 mod physics;
 mod physics2d;
 mod post;
+mod probes;
 mod rendering;
 mod script;
 mod terrain;
@@ -36,6 +37,7 @@ pub use physics2d::{
     SliderJoint2D, SpringJoint2D, SurfaceEffector2D, WheelJoint2D, points2d,
 };
 pub use post::{PostProcess, PostSettings, Volume, resolve_post_settings};
+pub use probes::{PROBE_REFRESH_NAMES, ProbeRefresh, ReflectionProbe};
 pub use rendering::{
     CAMERA_CLEAR_NAMES, Camera, CameraClear, GATE_FIT_NAMES, GateFit, Light, LightType, LodGroup, MeshRenderer,
     SkinnedMeshRenderer, SortingGroup, SpriteRenderer, camera_view, focal_length_to_fov, fov_to_focal_length,
@@ -76,6 +78,7 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<Light>("Light", true);
     ComponentRegistry::register_type::<PostProcess>("PostProcess", true);
     ComponentRegistry::register_type::<Volume>("Volume", true);
+    ComponentRegistry::register_type::<ReflectionProbe>("ReflectionProbe", true);
     ComponentRegistry::register_type::<LodGroup>("LODGroup", true);
     ComponentRegistry::register_type::<MeshRenderer>("MeshRenderer", true);
     ComponentRegistry::register_type::<SkinnedMeshRenderer>("SkinnedMeshRenderer", false);

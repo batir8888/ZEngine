@@ -25,7 +25,7 @@ use zengine_scene::Scene;
 use zengine_scene::components::{
     AudioReverbZone, AudioSource, BoxCollider, BoxCollider2D, Camera, CapsuleCollider, CapsuleCollider2D,
     CharacterController, CircleCollider2D, EdgeCollider2D, Joint2DRef, Light, LightType, MeshCollider, MeshRenderer,
-    PolygonCollider2D, SphereCollider, SpriteRenderer, Terrain, Volume, resolve_post_settings,
+    PolygonCollider2D, ReflectionProbe, SphereCollider, SpriteRenderer, Terrain, Volume, resolve_post_settings,
 };
 use zengine_ui::uitk::Key;
 
@@ -2726,6 +2726,22 @@ impl EditorApp {
                         draw_sphere(r, pos, rz.min_distance, Color::rgba(0.8, 0.55, 1.0, 0.8), 48);
                         draw_sphere(r, pos, rz.max_distance, Color::rgba(0.8, 0.55, 1.0, 0.4), 48);
                     }
+                }
+                if let Some(rp) = c.downcast_ref::<ReflectionProbe>() {
+                    // Reflection probe box (world axes) and its blend distance.
+                    let (center, half) = (pos + rp.center, rp.size * 0.5);
+                    let pc = Color::rgba(1.0, 0.85, 0.35, 0.9);
+                    r.draw_box(&Aabb { min: center - half, max: center + half }, pc, true);
+                    if rp.blend_distance > 0.0 {
+                        let inner =
+                            (half - Vec3::new(rp.blend_distance, rp.blend_distance, rp.blend_distance)).max(Vec3::ZERO);
+                        r.draw_box(
+                            &Aabb { min: center - inner, max: center + inner },
+                            Color::rgba(1.0, 0.85, 0.35, 0.35),
+                            true,
+                        );
+                    }
+                    draw_sphere(r, pos, 0.25, pc, 24);
                 }
                 if let Some(vol) = c.downcast_ref::<Volume>().filter(|v| !v.is_global) {
                     // Local post-processing volume.

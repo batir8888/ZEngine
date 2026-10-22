@@ -402,6 +402,13 @@ public class CameraProbe : MonoBehaviour
         other.targetTexture = gone;
         gone.Release();
         new GameObject("Cam5:" + gone.IsCreated() + ":" + (other.targetTexture == null));
+        var probe = new GameObject("Probe").AddComponent<ReflectionProbe>();
+        probe.refreshMode = ReflectionProbeRefresh.ViaScripting;
+        probe.size = new Vector3(4f, 5f, 6f);
+        probe.boxProjection = true;
+        int first = probe.RenderProbe(), second = probe.RenderProbe();
+        new GameObject("Cam6:" + probe.refreshMode + ":" + probe.size.y + ":" + probe.boxProjection + ":" + first + ":" + second
+                       + ":" + (probe.gameObject.GetComponent<ReflectionProbe>() == probe) + ":" + probe.bounds.size.z);
     }
 }
 "#;
@@ -421,6 +428,7 @@ fn cameras(e: &Engine, root: &Path) {
         "Cam3:0.5:0.5:48:True",
         "Cam4:True",
         "Cam5:False:True",
+        "Cam6:ViaScripting:5:True:1:2:True:6",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Cam")).collect::<Vec<_>>());
     }
