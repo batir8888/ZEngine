@@ -89,12 +89,12 @@ powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\
 
 | Профиль | Для чего | Настройки |
 |---|---|---|
-| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3` без полной отладочной информации |
+| `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
 | `release` (`--release`) | бенчмарки, тесты в release | обычный release, быстро пересобирается |
 | `dist` (`--profile dist`) | `scripts\dist.ps1 -Config Release` | fat LTO, `codegen-units = 1`: на 5–25% быстрее release, сборка — минуты |
 
 На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
-временно добавьте `[profile.dev.package.<крейт>] opt-level = 0`.
+временно добавьте `[profile.dev.package.<крейт>]` с `opt-level = 0` и `debug = "full"`.
 
 Тесты (бывшие smoke-тесты C++ — интеграционные тесты крейтов; тестам скриптинга нужен .NET SDK, они сами
 собирают `managed\`):

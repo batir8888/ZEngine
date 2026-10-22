@@ -57,15 +57,16 @@ symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm
 
 # Dev builds: our crates get light optimization (opt-level 1 compiles and links no slower than 0 here, and runs scenes,
 # UI and spawning 5-20x faster); dependencies (wgpu, naga, rapier, symphonia, image...) are fully optimized once and
-# cached, keeping only line tables (backtraces, crash reports), which also keeps the PDBs and link times small. Build
-# scripts and proc macros (serde derive) run optimized. To step through a crate in a debugger with every variable
-# visible, temporarily add `[profile.dev.package.<crate>] opt-level = 0`.
+# cached. Everything keeps only line tables (backtraces, crash reports): full debug info of our crates doubled the
+# PDBs, each test executable carrying the whole engine, for variables that opt-level 1 mostly optimizes out anyway.
+# Build scripts and proc macros (serde derive) run optimized. To step through a crate in a debugger with every
+# variable visible, temporarily add `[profile.dev.package.<crate>]` with `opt-level = 0` and `debug = "full"`.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
-debug = "line-tables-only"
 
 [profile.dev.build-override]
 opt-level = 3
