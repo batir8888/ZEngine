@@ -1,0 +1,146 @@
+//! Probe baking: open probes get the realtime ambient light, roofs occlude it, emissive surfaces and lights bounce,
+//! Baked lights add direct light; jobs publish passes, cancel and resume; lighting data round-trips through JSON.
+
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material};
+use zengine_gi::{BakeJob, BakeScene, BakeSettings, LightingData, VolumeSpec};
+use zengine_math::{Aabb, Color, Quat, Vec3};
+use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+use zengine_scene::{Scene, static_flags};
+
+fn scene() -> Scene {
+    register_builtin_components();
+    let mut s = Scene::new();
+    s.settings.ambient = Color::rgba(0.5, 0.5, 0.5, 1.0);
+    s.settings.ambient_intensity = 1.0;
+    s
+}
+
+/// A static (Contribute GI) object.
+fn object(s: &mut Scene, mesh: &str, material: &str, pos: Vec3, scale: Vec3) -> u32 {
+    let go = s.create("Object", None);
+    s.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    {
+        let mut t = s.transform_mut(go);
+        t.local_position = pos;
+        t.local_scale = scale;
+    }
+    let id = s.add_component(go, "MeshRenderer").unwrap();
+    let mr = s.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = mesh.into();
+    mr.material = material.into();
+    go
+}
+
+/// The ambient light of the single probe grid at `p` for normal `n` after a full bake.
+fn bake_at(db: &mut AssetDatabase, s: &Scene, p: Vec3, n: Vec3) -> [f32; 3] {
+    let bounds = Aabb { min: p - Vec3::new(0.5, 0.5, 0.5), max: p + Vec3::new(0.5, 0.5, 0.5) };
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(db, s),
+        &[VolumeSpec { bounds, spacing: 1.0 }],
+        BakeSettings { probe_samples: 1024, bounces: 2, passes: 2 },
+    );
+    job.wait();
+    let data = job.take_result().expect("result");
+    data.probe_grids[0].sample(p, n)
+}
+
+const AMBIENT: f32 = 0.217_637_64; // 0.5^2.2
+
+#[test]
+fn an_open_probe_gets_the_realtime_ambient_light() {
+    let mut db = AssetDatabase::new();
+    let s = scene();
+    let up = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    let down = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+    // The shaders' ambient term: ambient * (0.8 + 0.2 n.y).
+    assert!((up[0] - AMBIENT).abs() < 0.01 * AMBIENT * 10.0, "{up:?}");
+    assert!((down[0] - AMBIENT * 0.6).abs() < 0.03, "{down:?}");
+}
+
+#[test]
+fn geometry_occludes_bounces_and_emits() {
+    let mut db = AssetDatabase::new();
+    let grey = Material { color: Color::rgba(0.8, 0.8, 0.8, 1.0), ..Default::default() };
+    let glow = Material { shader: "Unlit".into(), color: Color::rgba(1.0, 0.0, 0.0, 1.0), ..Default::default() };
+    db.register_transient_material("test:grey", Some(Arc::new(grey)));
+    db.register_transient_material("test:glow", Some(Arc::new(glow)));
+
+    // A roof: the sky above is gone, the probe under it gets far less light from above.
+    let mut s = scene();
+    let roof = object(&mut s, "builtin:Plane", "test:grey", Vec3::new(0.0, 1.0, 0.0), Vec3::new(4.0, 1.0, 4.0));
+    s.transform_mut(roof).local_rotation = Quat::euler(Vec3::new(180.0, 0.0, 0.0)); // facing down
+    let covered = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    assert!(covered[0] < AMBIENT * 0.6, "under a roof: {covered:?}");
+
+    // A red glowing wall next to the probe colours what faces it.
+    let mut s = scene();
+    s.settings.ambient = Color::BLACK;
+    let wall = object(&mut s, "builtin:Quad", "test:glow", Vec3::new(1.0, 0.0, 0.0), Vec3::new(3.0, 3.0, 1.0));
+    s.transform_mut(wall).local_rotation = Quat::euler(Vec3::new(0.0, 90.0, 0.0)); // the quad's -Z face to -X
+    let toward = bake_at(&mut db, &s, Vec3::ZERO, Vec3::RIGHT);
+    let away = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0));
+    assert!(toward[0] > 0.2 && toward[1] < 0.01, "facing the red wall: {toward:?}");
+    assert!(away[0] < toward[0] * 0.2, "facing away: {away:?}");
+}
+
+#[test]
+fn lights_bounce_and_baked_lights_add_direct_light() {
+    let mut db = AssetDatabase::new();
+    let white = Material { color: Color::WHITE, ..Default::default() };
+    db.register_transient_material("test:white", Some(Arc::new(white)));
+    let mut s = scene();
+    s.settings.ambient = Color::BLACK;
+    // A white floor lit from above: its bounced light reaches a probe above it from below.
+    object(&mut s, "builtin:Plane", "test:white", Vec3::new(0.0, -1.0, 0.0), Vec3::new(4.0, 1.0, 4.0));
+    let sun = s.create("Sun", None);
+    s.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(90.0, 0.0, 0.0)); // pointing down
+    let lid = s.add_component(sun, "Light").unwrap();
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 1; // Mixed: bounces baked
+    let mixed = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+    let mixed_up = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    assert!(mixed[0] > 0.3, "bounced sunlight from the floor: {mixed:?}");
+    assert!(mixed_up[0] < 0.05, "Mixed lights add no direct light: {mixed_up:?}");
+
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 2; // Baked: direct light too
+    let baked_up = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    assert!(baked_up[0] > 0.8, "a Baked light lights the probe directly: {baked_up:?}");
+
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 0; // Realtime: not baked at all
+    let realtime = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+    assert!(realtime[0] < 0.01, "{realtime:?}");
+}
+
+#[test]
+fn jobs_publish_passes_cancel_and_resume() {
+    let mut db = AssetDatabase::new();
+    let s = scene();
+    let bounds = Aabb { min: Vec3::new(-4.0, 0.0, -4.0), max: Vec3::new(4.0, 2.0, 4.0) };
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &s),
+        &[VolumeSpec { bounds, spacing: 1.0 }],
+        BakeSettings { probe_samples: 64, bounces: 1, passes: 4 },
+    );
+    job.cancel();
+    job.wait();
+    assert!(!job.is_running());
+    let (done, all) = job.passes();
+    assert_eq!(all, 4);
+    if done < 4 {
+        job.resume();
+        job.wait();
+    }
+    assert!(job.is_done() && job.passes().0 == 4);
+    let data = job.take_result().expect("final result");
+    assert!(job.take_result().is_none(), "a result is handed out once");
+    let g = &data.probe_grids[0];
+    assert_eq!(g.counts, [9, 3, 9]);
+    assert_eq!(g.probes.len(), 9 * 3 * 9);
+    assert!((job.progress() - 1.0).abs() < 1e-6);
+
+    // Through JSON and back.
+    let back = LightingData::from_json(&data.to_json()).expect("parsed");
+    assert_eq!(back, *data);
+    assert!(LightingData::from_json(&serde_json::json!({"format": "other"})).is_none());
+}

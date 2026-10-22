@@ -13,6 +13,7 @@ zengine-platform.workspace = true
 zengine-scene.workspace = true
 zengine-assets.workspace = true
 zengine-tilemap.workspace = true
+zengine-gi.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "naga-ir"] }

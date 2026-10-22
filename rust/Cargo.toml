@@ -29,6 +29,7 @@ zengine-render = { path = "crates/zengine-render" }
 zengine-script = { path = "crates/zengine-script" }
 zengine-ui = { path = "crates/zengine-ui" }
 zengine-remote = { path = "crates/zengine-remote" }
+zengine-gi = { path = "crates/zengine-gi" }
 rand = "0.8"
 rustc-hash = "1.1"
 mimalloc = { version = "0.1", default-features = false }

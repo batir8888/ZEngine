@@ -115,6 +115,8 @@ pub struct SceneSettings {
     pub fog_density: f32,
     pub fog_start: f32,
     pub fog_end: f32,
+    /// Baked lighting of the scene (a `.lighting` asset reference; empty: none).
+    pub lighting_data: String,
 }
 
 impl Default for SceneSettings {
@@ -132,6 +134,7 @@ impl Default for SceneSettings {
             fog_density: 0.02,
             fog_start: 20.0,
             fog_end: 120.0,
+            lighting_data: String::new(),
         }
     }
 }

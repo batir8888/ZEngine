@@ -249,7 +249,12 @@ pub struct Light {
     pub shadow_strength: f32,
     /// Normal-offset scale of point and spot shadows (texels of the shadow map).
     pub shadow_bias: f32,
+    /// How the light takes part in baked lighting (Unity's `LightmapBakeType`): 0 Realtime (not baked), 1 Mixed
+    /// (realtime direct light, baked bounces), 2 Baked (direct and bounced light baked, no realtime light).
+    pub lightmapping: i32,
 }
+
+pub const LIGHTMAPPING_NAMES: [&str; 3] = ["Realtime", "Mixed", "Baked"];
 
 impl Default for Light {
     fn default() -> Self {
@@ -262,6 +267,7 @@ impl Default for Light {
             shadows: true,
             shadow_strength: 1.0,
             shadow_bias: 1.0,
+            lightmapping: 1,
         }
     }
 }
@@ -280,6 +286,7 @@ impl Component for Light {
         ar.bool(&p("shadows"), &mut self.shadows);
         ar.float(&p_range("shadowStrength", 0.0, 1.0), &mut self.shadow_strength);
         ar.float(&p_range("shadowBias", 0.0, 4.0), &mut self.shadow_bias);
+        ar.choice(&p("lightmapping"), &mut self.lightmapping, &LIGHTMAPPING_NAMES);
     }
 }
 

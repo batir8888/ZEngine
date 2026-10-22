@@ -53,6 +53,10 @@ pub struct FrameCb {
     pub probe_pos: [[f32; 4]; VIEW_PROBES],
     pub probe_params: [[f32; 4]; VIEW_PROBES],
     pub probe_count: [f32; 4],
+    /// Baked light probe grid: box (min.w = probe spacing), x on, yzw probes along x, y, z.
+    pub gi_min: [f32; 4],
+    pub gi_max: [f32; 4],
+    pub gi_params: [f32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

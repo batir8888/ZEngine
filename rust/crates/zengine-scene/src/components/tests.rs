@@ -161,9 +161,10 @@ fn json_matches_cpp_layout() {
         &keys[..8],
         &["isGlobal", "priority", "weight", "blendDistance", "size", "overrideExposure", "exposure", "tonemap"]
     );
-    assert_eq!(keys.len(), 5 + 8 + 23);
+    // 5 volume fields, 9 override flags (screen-space reflections added to the C++ 8), 27 effect parameters.
+    assert_eq!(keys.len(), 5 + 9 + 27);
     // PostProcess has no override flags.
-    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 23);
+    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 27);
 }
 
 #[test]

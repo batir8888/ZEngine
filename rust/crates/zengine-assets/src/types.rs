@@ -443,6 +443,8 @@ pub enum AssetType {
     ScriptableObject,
     /// .renderTexture: a texture cameras draw into (see [`Texture::render_texture_from_json`]).
     RenderTexture,
+    /// .lighting: the baked lighting of a scene (zengine-gi `LightingData`).
+    LightingData,
 }
 
 impl AssetType {
@@ -465,6 +467,7 @@ impl AssetType {
             StyleSheet => "Style Sheet",
             ScriptableObject => "ScriptableObject",
             RenderTexture => "Render Texture",
+            LightingData => "Lighting Data",
             Audio => "Audio",
             Text => "Text",
             Animation => "Animation",
@@ -502,6 +505,7 @@ impl AssetType {
             ".uss" => StyleSheet,
             ".asset" => ScriptableObject,
             ".rendertexture" => RenderTexture,
+            ".lighting" => LightingData,
             ".wav" | ".ogg" | ".mp3" => Audio,
             ".txt" | ".json" | ".md" => Text,
             ".asmdef" | ".asmref" => AssemblyDefinition,

@@ -4191,6 +4191,7 @@ dependencies = [
  "zengine-audio",
  "zengine-core",
  "zengine-engine",
+ "zengine-gi",
  "zengine-math",
  "zengine-nav",
  "zengine-physics",
@@ -4224,6 +4225,18 @@ dependencies = [
  "zengine-script",
  "zengine-tilemap",
  "zengine-ui",
+]
+
+[[package]]
+name = "zengine-gi"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
 ]
 
 [[package]]
@@ -4342,6 +4355,7 @@ dependencies = [
  "wgpu",
  "zengine-assets",
  "zengine-core",
+ "zengine-gi",
  "zengine-math",
  "zengine-platform",
  "zengine-scene",

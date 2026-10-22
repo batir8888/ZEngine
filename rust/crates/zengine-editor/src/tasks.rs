@@ -40,7 +40,18 @@ impl EditorApp {
     /// The running background tasks: script compilation and the Progress tasks of scripts.
     pub fn update_background_tasks(&mut self) {
         let e = self.engine.clone();
+        self.poll_lighting_bake();
         self.tasks.clear();
+        if let Some(job) = self.lighting_window.job.as_ref().filter(|j| j.is_running()) {
+            let (pass, passes) = job.passes();
+            self.tasks.push(BackgroundTask {
+                id: -2,
+                name: "Generating lighting".into(),
+                description: format!("Light probes, pass {} of {passes}", (pass + 1).min(passes)),
+                progress: job.progress(),
+                ..Default::default()
+            });
+        }
         if e.script_rebuild_running() {
             self.tasks.push(BackgroundTask {
                 id: -1,

@@ -33,6 +33,7 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
 mod draw_list;
+mod gi;
 mod probes;
 use draw_list::{DrawKind, DrawList};
 
@@ -572,6 +573,8 @@ pub struct Renderer {
     in_probe: bool,
     probe_frames: u64,
     probe_bake: u64,
+    /// The uploaded light probe grid of baked lighting.
+    gi: Option<gi::GiVolume>,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -723,6 +726,7 @@ impl Renderer {
             in_probe: false,
             probe_frames: 0,
             probe_bake: 0,
+            gi: None,
             gpu,
         })
     }
@@ -967,6 +971,7 @@ impl Renderer {
             (_, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth,
             (wgpu::TextureViewDimension::D2Array, _) => &self.fallbacks.white_array,
             (wgpu::TextureViewDimension::CubeArray, _) => &self.fallbacks.cube_array,
+            (wgpu::TextureViewDimension::D3, _) => &self.fallbacks.volume,
             _ => &self.fallbacks.black, // D3D reads zeros from an unbound slot
         }
     }
@@ -1459,7 +1464,9 @@ impl Renderer {
         let mut lights = Vec::new();
         for (id, l) in scene.iter::<Light>() {
             let go = scene.component_owner(id).expect("live component");
-            if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+            // Baked lights light through baked lighting only.
+            if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) || l.lightmapping == 2
+            {
                 continue;
             }
             lights.push(LightInfo {
@@ -1718,6 +1725,7 @@ impl Renderer {
         f.debug_params[0] = draw_mode as i32 as f32;
         let t = vp.time;
         f.time_params = [t / 20.0, t, t * 2.0, t * 3.0];
+        let gi_views = self.update_gi(db, scene, vp, &mut f);
         let frame_ref = self.push_cb(&f);
 
         let shadow_view = if do_shadow { self.shadow.as_ref().map(|s| s.array.clone()) } else { None };
@@ -1729,6 +1737,9 @@ impl Renderer {
             let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler);
             if let Some(v) = &probe_view {
                 b = b.tex(20, v);
+            }
+            if let Some(g) = &gi_views {
+                b = b.tex(21, &g[0]).tex(22, &g[1]).tex(23, &g[2]);
             }
             if let Some(v) = &shadow_view {
                 b = b.tex(1, v);

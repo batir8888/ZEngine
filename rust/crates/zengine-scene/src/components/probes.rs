@@ -1,4 +1,4 @@
-//! Lighting probes: reflection probes (FR-GFX-09).
+//! Lighting probes (FR-GFX-09): reflection probes and light probe volumes.
 
 use zengine_math::{Color, Vec3};
 
@@ -84,5 +84,32 @@ impl Component for ReflectionProbe {
         ar.int(&p("cullingMask").layer_mask(), &mut self.culling_mask);
         ar.bool(&p("solidBackground"), &mut self.solid_background);
         ar.colour(&p("background"), &mut self.background);
+    }
+}
+
+/// A box of light probes for baked lighting (Lighting > Generate Lighting): a grid with `spacing` between probes
+/// over the box (world axes, `center` relative to the object). Surfaces and dynamic objects inside take their
+/// ambient light from the probes: bounced light, emissive surfaces, occluded ambient light, baked lights.
+#[derive(Clone, Debug)]
+pub struct ProbeVolume {
+    pub size: Vec3,
+    pub center: Vec3,
+    pub spacing: f32,
+}
+
+impl Default for ProbeVolume {
+    fn default() -> Self {
+        Self { size: Vec3::new(10.0, 5.0, 10.0), center: Vec3::ZERO, spacing: 1.0 }
+    }
+}
+
+impl Component for ProbeVolume {
+    fn type_name(&self) -> &'static str {
+        "ProbeVolume"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.vector(&p("size"), &mut self.size);
+        ar.vector(&p("center"), &mut self.center);
+        ar.float(&p_range("spacing", 0.1, 20.0), &mut self.spacing);
     }
 }
