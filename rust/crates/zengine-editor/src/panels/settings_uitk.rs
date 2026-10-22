@@ -971,6 +971,21 @@ impl EditorApp {
         *density.kind().format.borrow_mut() = "%.4f".into();
         f.show_if(density, |a| a.scene().settings.fog_mode == 2);
         f.end();
+        f.begin_section("Reflection Probes", true);
+        f.note(
+            "Baked probes capture the objects marked Reflection Probe Static once; bake them again after changing \
+             those objects. Realtime probes capture everything (On Awake, Every Frame or Via Scripting).",
+        );
+        f.btn(
+            "Bake Reflection Probes",
+            |a| {
+                if let Some(r) = a.renderer.as_mut() {
+                    r.bake_reflection_probes();
+                }
+            },
+            "",
+        );
+        f.end();
         f.note("Settings are stored in the scene file.");
         f.end();
     }

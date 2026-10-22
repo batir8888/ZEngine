@@ -15,6 +15,8 @@ pub fn color(c: Color) -> [f32; 4] {
 pub const MAX_LIGHTS: usize = 8;
 pub const LOCAL_SHADOW_SLICES: usize = 16;
 pub const SHADOW_CASCADES: usize = 4;
+/// Reflection probes a view samples.
+pub const VIEW_PROBES: usize = 4;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -44,6 +46,13 @@ pub struct FrameCb {
     pub cascade_params: [f32; 4],
     pub cascade_texel: [f32; 4],
     pub camera_fwd: [f32; 4],
+    /// Reflection probes: world box, capture position (w intensity), x cube array index, y blend distance,
+    /// z box projection, w highest mip; probe_count.x is how many.
+    pub probe_min: [[f32; 4]; VIEW_PROBES],
+    pub probe_max: [[f32; 4]; VIEW_PROBES],
+    pub probe_pos: [[f32; 4]; VIEW_PROBES],
+    pub probe_params: [[f32; 4]; VIEW_PROBES],
+    pub probe_count: [f32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

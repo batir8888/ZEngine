@@ -27,6 +27,13 @@ cbuffer FrameCB : register(b0) {
     float4 cascadeParams;   // x: cascade count, y: blend band (fraction of a cascade's far distance)
     float4 cascadeTexel;    // world size of a shadow texel per cascade (normal offset)
     float4 cameraFwd;       // xyz: camera forward (view depth)
+    // Reflection probes (best first): world box, capture position (w intensity), x cube array index,
+    // y blend distance, z box projection, w highest mip; probeCount.x probes.
+    float4 probeMin[4];
+    float4 probeMax[4];
+    float4 probePos[4];
+    float4 probeParams[4];
+    float4 probeCount;
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -45,8 +52,10 @@ Texture2D skyTex : register(t3);
 Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
 Texture2D occlusionTex : register(t17);               // R occlusion
 Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
+TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
 SamplerState samLinear : register(s0);
 SamplerComparisonState samShadow : register(s1);
+SamplerState samProbe : register(s3);
 
 #define _Time timeParams
 #define _WorldSpaceCameraPos (cameraPos.xyz)
@@ -204,6 +213,30 @@ float3 ZEngineEnvironment(float3 dir, float roughness) {
     return ToLinear(lerp(c, avg, roughness * roughness));
 }
 
+// Reflected light at wpos: the reflection probes whose boxes contain it (blended in from their faces, the best
+// first, box projected when asked), the rest from the sky.
+float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
+    float3 acc = 0;
+    float covered = 0;
+    int n = (int)probeCount.x;
+    for (int i = 0; i < n && covered < 0.999; ++i) {
+        float3 lo = probeMin[i].xyz, hi = probeMax[i].xyz;
+        float3 inside = min(wpos - lo, hi - wpos);
+        float depth = min(inside.x, min(inside.y, inside.z));
+        if (depth <= 0.0) continue;
+        float w = saturate(depth / max(probeParams[i].y, 1e-3)) * (1.0 - covered);
+        float3 d = dir;
+        if (probeParams[i].z > 0.5) {   // box projection: where the ray leaves the box, seen from the capture point
+            float3 t = max((hi - wpos) / dir, (lo - wpos) / dir);
+            d = wpos + dir * min(t.x, min(t.y, t.z)) - probePos[i].xyz;
+        }
+        float3 c = probeTex.SampleLevel(samProbe, float4(d, probeParams[i].x), roughness * probeParams[i].w).rgb;
+        acc += c * probePos[i].w * w;
+        covered += w;
+    }
+    return acc + ZEngineEnvironment(dir, roughness) * (1.0 - covered);
+}
+
 // Split-sum environment BRDF (analytic fit): scale and bias applied to F0.
 float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
     const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
@@ -242,7 +275,7 @@ float3 ZEnginePBR(float3 albedo, float metallic, float roughness, float ao, floa
     }
     float3 R = reflect(-V, N);
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
-    float3 ambientSpec = ZEngineEnvironment(R, roughness) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
+    float3 ambientSpec = ZEngineReflection(R, roughness, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
     return albedo * (1.0 - metallic) * (ZEngineAmbient(N) * ao + diffuse) + spec + ambientSpec;
 }
 

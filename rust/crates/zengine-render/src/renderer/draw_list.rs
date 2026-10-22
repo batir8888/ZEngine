@@ -175,6 +175,8 @@ impl Renderer {
             let (go, kind) = (r.go, r.kind);
             if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
                 || hidden.is_some_and(|h| h.contains(&go))
+                || (vp.static_flags != 0
+                    && scene.get(go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
                 || (!lod_hidden.is_empty() && lod_hidden.contains(&go))
             {
                 continue;

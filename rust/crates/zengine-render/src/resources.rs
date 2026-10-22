@@ -325,6 +325,8 @@ pub struct Fallbacks {
     pub white_array: View,
     pub depth_array: View,
     pub depth: View,
+    /// A black cube array (no reflection probes).
+    pub cube_array: View,
 }
 
 impl Fallbacks {
@@ -368,6 +370,27 @@ impl Fallbacks {
                 ..Default::default()
             }))
         };
+        let cube_array = {
+            let t = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("fallback cube array"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0; 24],
+            );
+            View::new(t.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                ..Default::default()
+            }))
+        };
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("fallback depth"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -405,6 +428,7 @@ impl Fallbacks {
                 ..Default::default()
             })),
             depth: View::new(depth_tex.create_view(&Default::default())),
+            cube_array,
         }
     }
 }

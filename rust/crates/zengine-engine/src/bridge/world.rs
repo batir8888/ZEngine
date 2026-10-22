@@ -483,6 +483,13 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             }
             r.num(1.0)
         }
+        // ReflectionProbe.RenderProbe: a Via Scripting probe draws its cubemap again; the request count.
+        "render.probeRender" => {
+            let mut scene = e.scene().borrow_mut();
+            let Some(p) = scene.get_as_mut::<zengine_scene::components::ReflectionProbe>(id_of(k)) else { return 0 };
+            p.render_requests += 1;
+            r.num(p.render_requests as f32)
+        }
         // A skinned renderer's bone objects as space-separated ids (0 where one is gone).
         "render.getBones" => {
             let scene = e.scene().borrow();

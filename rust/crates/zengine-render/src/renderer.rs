@@ -33,6 +33,7 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
 mod draw_list;
+mod probes;
 use draw_list::{DrawKind, DrawList};
 
 pub const SHADOW_SIZE: u32 = 2048;
@@ -99,6 +100,8 @@ pub struct ViewParams<'a> {
     pub viewport: Option<[u32; 4]>,
     /// Motion blur history: a camera's id when several cameras draw into one target (0: the target's own).
     pub history: u64,
+    /// Only objects with all of these static flags are drawn (0: every object); baked reflection probes.
+    pub static_flags: i32,
 }
 
 impl Default for ViewParams<'_> {
@@ -130,6 +133,7 @@ impl Default for ViewParams<'_> {
             keep_depth: false,
             viewport: None,
             history: 0,
+            static_flags: 0,
         }
     }
 }
@@ -560,6 +564,14 @@ pub struct Renderer {
     history: FastMap<u64, Mat4>,
     /// The main pass of the view being drawn writes the g-buffer (screen-space reflections on).
     gbuffer_pass: bool,
+    /// Reflection probes: the cube array, per probe component its cubemap, the scratch face target, whether a
+    /// probe face is being drawn, views drawn (slot ages) and Bake Reflection Probes requests.
+    probe_array: Option<probes::ProbeArray>,
+    probe_states: FastMap<ObjectId, probes::ProbeState>,
+    probe_rt: Option<RenderTarget>,
+    in_probe: bool,
+    probe_frames: u64,
+    probe_bake: u64,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -705,6 +717,12 @@ impl Renderer {
             viewport_rt: None,
             history: FastMap::default(),
             gbuffer_pass: false,
+            probe_array: None,
+            probe_states: FastMap::default(),
+            probe_rt: None,
+            in_probe: false,
+            probe_frames: 0,
+            probe_bake: 0,
             gpu,
         })
     }
@@ -948,6 +966,7 @@ impl Renderer {
             (wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth_array,
             (_, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth,
             (wgpu::TextureViewDimension::D2Array, _) => &self.fallbacks.white_array,
+            (wgpu::TextureViewDimension::CubeArray, _) => &self.fallbacks.cube_array,
             _ => &self.fallbacks.black, // D3D reads zeros from an unbound slot
         }
     }
@@ -1505,6 +1524,9 @@ impl Renderer {
             }
         }
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
+        // Reflection probes first: their cubemaps are drawn with this same renderer.
+        let mut probe_cb = FrameCb::zeroed();
+        self.update_probes(db, scene, vp, &mut probe_cb);
         self.meshes.prune();
         self.textures.prune();
         self.tilemaps.begin_frame();
@@ -1678,6 +1700,11 @@ impl Renderer {
         for (dst, m) in f.local_shadow_vp.iter_mut().zip(&local_vp).take(slice_count) {
             *dst = cb::mat(m);
         }
+        f.probe_min = probe_cb.probe_min;
+        f.probe_max = probe_cb.probe_max;
+        f.probe_pos = probe_cb.probe_pos;
+        f.probe_params = probe_cb.probe_params;
+        f.probe_count = probe_cb.probe_count;
         f.fog_color = cb::color(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
         for c in 0..3 {
@@ -1695,9 +1722,14 @@ impl Renderer {
 
         let shadow_view = if do_shadow { self.shadow.as_ref().map(|s| s.array.clone()) } else { None };
         let local_view = if slice_count > 0 { self.local_shadow.as_ref().map(|s| s.array.clone()) } else { None };
+        let probe_view = self.probe_array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| a.view.clone());
+        let probe_sampler = self.samplers.ui.clone();
         // Bindings every mesh draw shares.
         let shared = |b: Binds| {
-            let mut b = b.cb(0, frame_ref);
+            let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler);
+            if let Some(v) = &probe_view {
+                b = b.tex(20, v);
+            }
             if let Some(v) = &shadow_view {
                 b = b.tex(1, v);
             }
