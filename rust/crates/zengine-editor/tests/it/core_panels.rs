@@ -254,7 +254,8 @@ fn inspector_binds_fields_filters_and_menus() {
         .filter(|b| !b.has_class("insp-hidden"))
         .map(|b| b.q("", "zengine-component__title", "").unwrap().text())
         .collect();
-    assert_eq!(shown, vec!["Transform".to_string()]);
+    // Transform's Scale and Mesh Renderer's Scale In Lightmap; the collider has no such row.
+    assert_eq!(shown, vec!["Transform".to_string(), "Mesh Renderer".to_string()]);
     let pos = root.query("", "", "").into_iter().find(|e| e.binding_path() == "position").unwrap();
     assert!(pos.has_class("insp-hidden"));
     app.inspector_uitk.filter.clear();

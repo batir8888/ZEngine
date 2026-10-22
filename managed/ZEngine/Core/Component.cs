@@ -309,6 +309,8 @@ namespace ZEngine
 
     public sealed class MeshRenderer : Renderer
     {
+        // Lightmap texels relative to the bake's texels per unit; 0: no lightmap (baked light from the probes).
+        public float scaleInLightmap { get => Native.GetFloat(id, "scaleInLightmap", 1f); set => Native.SetFloat(id, "scaleInLightmap", value); }
         // Per-renderer values for custom shader properties (they win over the material and global values).
         public void SetPropertyBlock(MaterialPropertyBlock? block)
             => Native.Service("render.setBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture), block?.ToJson() ?? "{}");

@@ -34,6 +34,7 @@ use crate::uniforms::{Arena, UniformRef};
 
 mod draw_list;
 mod gi;
+mod lightmaps;
 mod probes;
 use draw_list::{DrawKind, DrawList};
 
@@ -224,6 +225,9 @@ struct Programs {
     mesh_g: Arc<Program>,
     mesh_inst_g: Arc<Program>,
     skinned_g: Arc<Program>,
+    /// Lightmapped static meshes (lightmap UVs as a second stream), without and with the g-buffer.
+    mesh_lm: Arc<Program>,
+    mesh_lm_g: Arc<Program>,
     shadow_inst: Arc<Program>,
     shadow_skinned: Arc<Program>,
     sky: Arc<Program>,
@@ -575,6 +579,8 @@ pub struct Renderer {
     probe_bake: u64,
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume>,
+    /// The lightmaps of baked lighting.
+    lightmaps: lightmaps::LightmapState,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
@@ -647,6 +653,8 @@ impl Renderer {
             mesh_g: prog("Mesh + g-buffer", "VSMesh", Some("PSMeshG"))?,
             mesh_inst_g: prog("Mesh (instanced) + g-buffer", "VSMeshInst", Some("PSMeshG"))?,
             skinned_g: prog("Mesh (skinned) + g-buffer", "VSSkinned", Some("PSMeshG"))?,
+            mesh_lm: prog("Mesh (lightmapped)", "VSMeshLM", Some("PSMesh"))?,
+            mesh_lm_g: prog("Mesh (lightmapped) + g-buffer", "VSMeshLM", Some("PSMeshG"))?,
             shadow_skinned: prog("Shadow (skinned)", "VSSkinned", None)?,
             shadow_inst: prog("Shadow (instanced)", "VSMeshInst", None)?,
             sky: prog("Sky", "VSSky", Some("PSSky"))?,
@@ -727,6 +735,7 @@ impl Renderer {
             probe_frames: 0,
             probe_bake: 0,
             gi: None,
+            lightmaps: Default::default(),
             gpu,
         })
     }
@@ -1726,6 +1735,7 @@ impl Renderer {
         let t = vp.time;
         f.time_params = [t / 20.0, t, t * 2.0, t * 3.0];
         let gi_views = self.update_gi(db, scene, vp, &mut f);
+        self.update_lightmaps(db, scene);
         let frame_ref = self.push_cb(&f);
 
         let shadow_view = if do_shadow { self.shadow.as_ref().map(|s| s.array.clone()) } else { None };
@@ -2002,10 +2012,17 @@ impl Renderer {
                 return;
             }
             let r = &this.draws[it.rec];
-            let (gpu, tint, receive, world, normal, tris, go) =
+            let (mut gpu, tint, receive, world, normal, tris, go) =
                 (r.gpu.clone(), r.tint, r.receive_shadows, r.world, r.normal, (r.mesh.indices.len() / 3) as i32, r.go);
             let instanced = n >= 2;
             let skin = r.skin;
+            // Static objects baked with lightmaps (never instanced: each has its own lightmap rectangle).
+            let lightmapped = if n == 1 && skin.is_none() && it.shader.is_none() && draw_mode == DrawMode::Shaded {
+                let mesh = r.mesh.clone();
+                this.lightmap_of(db, go, &mesh)
+            } else {
+                None
+            };
             let mut o = ObjectCb::zeroed();
             if instanced {
                 o.world = cb::mat(&Mat4::IDENTITY);
@@ -2017,12 +2034,22 @@ impl Renderer {
             o.tint = cb::color(tint);
             let (fade, invert) =
                 if instanced { (1.0, false) } else { this.lod.fade.get(&go).copied().unwrap_or((1.0, false)) };
-            o.lod_fade = [fade, if invert { 1.0 } else { 0.0 }, if receive { 0.0 } else { 1.0 }, 0.0];
+            o.lod_fade = [
+                fade,
+                if invert { 1.0 } else { 0.0 },
+                if receive { 0.0 } else { 1.0 },
+                if lightmapped.is_some() { 1.0 } else { 0.0 },
+            ];
+            if let Some(lm) = &lightmapped {
+                o.lightmap_st = lm.scale_offset;
+            }
             let obj_ref = this.push_cb(&o);
             let mb = material(this, db, &it.mat);
             let (mat_ref, views, sampler) = (mb.0, &mb.1, &mb.2);
             let g = this.gbuffer_pass;
-            let (program, vertex) = if skin.is_some() {
+            let (program, vertex) = if lightmapped.is_some() {
+                (if g { &this.programs.mesh_lm_g } else { &this.programs.mesh_lm }.clone(), VertexKind::MeshLightmapped)
+            } else if skin.is_some() {
                 (if g { &this.programs.skinned_g } else { &this.programs.skinned }.clone(), VertexKind::Skinned)
             } else if instanced {
                 (
@@ -2064,10 +2091,19 @@ impl Renderer {
             if let Some(bones) = skin {
                 binds = binds.cb(4, bones); // skinned vertices are already in world space
             }
+            if let Some(lm) = &lightmapped {
+                binds = binds.tex(24, &lm.atlas);
+            }
             let (bind_group, offsets) = this.bind(&program, &binds);
+            if let Some(lm) = &lightmapped {
+                gpu = lm.mesh.gpu.clone();
+            }
             let mut vbs: SmallVec<[(wgpu::Buffer, u64); 3]> = smallvec![(gpu.vb.clone(), 0)];
             if let Some(skin_vb) = gpu.skin_vb.as_ref().filter(|_| skin.is_some()) {
                 vbs.push((skin_vb.clone(), 0));
+            }
+            if let Some(lm) = &lightmapped {
+                vbs.push((lm.mesh.uv2.clone(), 0));
             }
             if instanced {
                 let inst: Vec<InstanceData> = (at..at + n)
@@ -2116,6 +2152,8 @@ impl Renderer {
                     && Arc::ptr_eq(&a.mat, &b.mat)
                     && ra.receive_shadows == rb.receive_shadows
                     && ra.tint == rb.tint
+                    && !this.is_lightmapped(ra.go)
+                    && !this.is_lightmapped(rb.go)
             };
             let (start, first) = (std::time::Instant::now(), main.len());
             let mut i = 0;

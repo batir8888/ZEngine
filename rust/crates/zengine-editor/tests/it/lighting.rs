@@ -1,5 +1,6 @@
-//! Lighting > Generate Lighting: the scene's probe volumes are baked on background threads, each pass is written
-//! next to the scene and the scene points at it; Clear Baked Data unhooks it.
+//! Lighting > Generate Lighting: the scene's probe volumes and the lightmaps of its static objects are baked on
+//! background threads, each pass is written next to the scene and the scene points at it; Clear Baked Data unhooks
+//! it.
 
 use zengine_editor::app::{Args, EditorApp};
 use zengine_editor::gui;
@@ -47,7 +48,7 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
     let Some(mut app) = open_app(dir.path()) else { return };
     frames(&mut app, 2);
     assert_eq!(app.scene().path, "Assets/Scenes/Main.scene");
-    // Without a probe volume nothing is baked.
+    // Without static objects or a probe volume nothing is baked.
     app.generate_lighting();
     assert!(app.lighting_window.job.is_none());
 
@@ -63,6 +64,8 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
         pv.spacing = 2.0;
     }
     app.lighting_window.settings.probe_samples = 64;
+    app.lighting_window.settings.lightmap_samples = 16;
+    app.lighting_window.settings.texels_per_unit = 2.0;
     app.generate_lighting();
     assert!(app.lighting_window.job.is_some());
     app.lighting_window.job.as_mut().unwrap().wait();
@@ -73,6 +76,8 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
     let text = std::fs::read_to_string(&file).expect("written next to the scene");
     let data = zengine_gi::LightingData::from_json(&serde_json::from_str(&text).unwrap()).unwrap();
     assert_eq!(data.probe_grids[0].counts, [4, 3, 4]);
+    // The template's static meshes got lightmaps.
+    assert!(!data.lightmaps.is_empty() && !data.renderers.is_empty());
     assert_eq!(app.lighting_bake_status(), "Done");
     frames(&mut app, 2); // the views draw with the baked probes
 

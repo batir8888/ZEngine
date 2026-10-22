@@ -1,0 +1,298 @@
+//! Lightmaps: static renderers get a rectangle of an atlas sized by their surface area (texels per unit), their
+//! triangles are rasterized into it through the lightmap UVs, and every covered texel is a point on a surface the
+//! baker gathers light for. After tracing, the noisy bounced light is smoothed (edge-aware) and empty texels next
+//! to covered ones take their neighbours' light, so filtering never reads black.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Mesh};
+use zengine_core::ObjectId;
+use zengine_math::{Mat4, Vec2, Vec3};
+use zengine_scene::components::MeshRenderer;
+use zengine_scene::{Scene, static_flags};
+
+use crate::unwrap::{Unwrap, unwrap};
+
+/// A static renderer to give a lightmap.
+#[derive(Clone)]
+pub struct LightmapTarget {
+    pub object: ObjectId,
+    pub mesh_ref: String,
+    pub mesh: Arc<Mesh>,
+    pub world: Mat4,
+    /// Unity's Scale In Lightmap: more (or fewer) texels than its area gives.
+    pub scale: f32,
+}
+
+/// The renderers of `scene` that get lightmaps: MeshRenderers on objects marked Contribute GI (enabled, active, rigid
+/// meshes, Scale In Lightmap above 0).
+pub fn lightmap_targets(db: &mut AssetDatabase, scene: &Scene) -> Vec<LightmapTarget> {
+    let mut out = Vec::new();
+    for (id, mr) in scene.iter::<MeshRenderer>() {
+        let Some(go) = scene.component_owner(id) else { continue };
+        let static_gi = scene.get(go).is_some_and(|g| g.static_flags & static_flags::CONTRIBUTE_GI != 0);
+        if !static_gi
+            || mr.lightmap_scale <= 0.0
+            || !scene.component(id).is_some_and(|e| e.enabled)
+            || !scene.active_in_hierarchy(go)
+        {
+            continue;
+        }
+        let Some(mesh) = db.load_mesh(&mr.mesh) else { continue };
+        if mesh.is_skinned() || mesh.indices.is_empty() {
+            continue;
+        }
+        out.push(LightmapTarget {
+            object: go,
+            mesh_ref: mr.mesh.clone(),
+            mesh,
+            world: scene.local_to_world(go),
+            scale: mr.lightmap_scale,
+        });
+    }
+    out
+}
+
+/// Where a renderer's lightmap is: atlas, pixel rectangle and the UV transform (lightmap UV * xy + zw).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightmapEntry {
+    pub object: ObjectId,
+    pub mesh_ref: String,
+    pub atlas: u32,
+    pub rect: [u32; 4],
+    pub scale_offset: [f32; 4],
+}
+
+/// A point of a surface a texel stands for.
+#[derive(Clone, Copy, Debug)]
+pub struct Texel {
+    pub atlas: u32,
+    pub x: u32,
+    pub y: u32,
+    pub position: Vec3,
+    pub normal: Vec3,
+    /// World size of the texel (smoothing distances).
+    pub size: f32,
+}
+
+/// The atlases, where every renderer is, the UVs of every mesh, and the texels to bake.
+pub struct LightmapLayout {
+    pub sizes: Vec<[u32; 2]>,
+    pub entries: Vec<LightmapEntry>,
+    pub unwraps: HashMap<String, Unwrap>,
+    pub texels: Vec<Texel>,
+}
+
+/// Pixels between rectangles of an atlas (bilinear filtering and dilation stay inside a renderer).
+const GAP: u32 = 2;
+
+fn surface_area(mesh: &Mesh, world: &Mat4) -> f32 {
+    mesh.indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| {
+            let p = t.map(|i| world.transform_point(mesh.vertices[i as usize].position));
+            (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5
+        })
+        .sum()
+}
+
+/// Lays out lightmaps for `targets`: `texels_per_unit` texels along a world unit, atlases up to `max_size`.
+pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -> LightmapLayout {
+    let max_size = max_size.clamp(64, 4096);
+    let mut unwraps: HashMap<String, Unwrap> = HashMap::new();
+    // (target, side in pixels)
+    let mut rects: Vec<(usize, u32)> = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
+        let uw = unwraps.entry(t.mesh_ref.clone()).or_insert_with(|| unwrap(&t.mesh, 0.01));
+        let area = surface_area(&t.mesh, &t.world);
+        // The charts cover `coverage` of the square: the square needs area / coverage texels' worth of space.
+        let texels = area / uw.coverage.max(0.05) * (texels_per_unit * t.scale.max(0.0)).powi(2);
+        let side = (texels.sqrt().ceil() as u32).clamp(8, max_size - 2 * GAP);
+        rects.push((i, side));
+    }
+    // Shelves, largest first, into as many atlases as it takes.
+    rects.sort_by_key(|r| std::cmp::Reverse(r.1));
+    let mut sizes: Vec<[u32; 2]> = Vec::new();
+    let mut entries: Vec<LightmapEntry> = Vec::new();
+    let (mut x, mut y, mut shelf) = (GAP, GAP, 0u32);
+    for &(i, side) in &rects {
+        if sizes.is_empty() {
+            sizes.push([max_size, max_size]);
+        }
+        if x + side + GAP > max_size {
+            x = GAP;
+            y += shelf + GAP;
+            shelf = 0;
+        }
+        if y + side + GAP > max_size {
+            sizes.push([max_size, max_size]);
+            (x, y, shelf) = (GAP, GAP, 0);
+        }
+        let atlas = sizes.len() as u32 - 1;
+        let s = max_size as f32;
+        // Half a texel inside the rectangle on each side: texel centres at the chart edges.
+        entries.push(LightmapEntry {
+            object: targets[i].object,
+            mesh_ref: targets[i].mesh_ref.clone(),
+            atlas,
+            rect: [x, y, side, side],
+            scale_offset: [
+                (side as f32 - 1.0) / s,
+                (side as f32 - 1.0) / s,
+                (x as f32 + 0.5) / s,
+                (y as f32 + 0.5) / s,
+            ],
+        });
+        x += side + GAP;
+        shelf = shelf.max(side);
+    }
+    // Shrink the last atlas to what it uses (a power of two).
+    if let Some(a) = sizes.len().checked_sub(1) {
+        let used = entries
+            .iter()
+            .filter(|e| e.atlas as usize == a)
+            .map(|e| (e.rect[0] + e.rect[2]).max(e.rect[1] + e.rect[3]) + GAP)
+            .max()
+            .unwrap_or(0);
+        let side = used.next_power_of_two().clamp(64, max_size);
+        if side < sizes[a][0] {
+            let k = sizes[a][0] as f32 / side as f32;
+            sizes[a] = [side, side];
+            for e in entries.iter_mut().filter(|e| e.atlas as usize == a) {
+                for v in &mut e.scale_offset {
+                    *v *= k;
+                }
+            }
+        }
+    }
+    let mut texels = Vec::new();
+    for e in &entries {
+        let t = targets.iter().find(|t| t.object == e.object).expect("target");
+        rasterize(t, &unwraps[&t.mesh_ref], e, sizes[e.atlas as usize], &mut texels);
+    }
+    LightmapLayout { sizes, entries, unwraps, texels }
+}
+
+/// The texels of renderer `t` in its rectangle: pixel centres inside its triangles (in lightmap UVs).
+fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2], out: &mut Vec<Texel>) {
+    let normal_m = t.world.inverse().transposed();
+    let mut covered: HashMap<(u32, u32), ()> = HashMap::new();
+    let so = e.scale_offset;
+    let to_px = |uv: Vec2| Vec2::new((uv.x * so[0] + so[2]) * size[0] as f32, (uv.y * so[1] + so[3]) * size[1] as f32);
+    for tri in uw.indices.as_chunks::<3>().0 {
+        let v = tri.map(|i| (uw.uv2[i as usize], &t.mesh.vertices[uw.remap[i as usize] as usize]));
+        let px = v.map(|(uv, _)| to_px(uv));
+        let wp = v.map(|(_, vx)| t.world.transform_point(vx.position));
+        let wn = v.map(|(_, vx)| normal_m.transform_dir(vx.normal));
+        let geo = (wp[1] - wp[0]).cross(wp[2] - wp[0]);
+        let texel_area = {
+            let a2 = ((px[1].x - px[0].x) * (px[2].y - px[0].y) - (px[2].x - px[0].x) * (px[1].y - px[0].y)).abs();
+            if a2 < 1e-9 { continue } else { geo.length() / a2 }
+        };
+        let (lo_x, hi_x) =
+            (px.iter().map(|p| p.x).fold(f32::MAX, f32::min), px.iter().map(|p| p.x).fold(f32::MIN, f32::max));
+        let (lo_y, hi_y) =
+            (px.iter().map(|p| p.y).fold(f32::MAX, f32::min), px.iter().map(|p| p.y).fold(f32::MIN, f32::max));
+        let d = (px[1].x - px[0].x) * (px[2].y - px[0].y) - (px[2].x - px[0].x) * (px[1].y - px[0].y);
+        for y in (lo_y.floor().max(0.0) as u32)..=(hi_y.ceil().min(size[1] as f32 - 1.0) as u32) {
+            for x in (lo_x.floor().max(0.0) as u32)..=(hi_x.ceil().min(size[0] as f32 - 1.0) as u32) {
+                let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let w1 = ((c.x - px[0].x) * (px[2].y - px[0].y) - (px[2].x - px[0].x) * (c.y - px[0].y)) / d;
+                let w2 = ((px[1].x - px[0].x) * (c.y - px[0].y) - (c.x - px[0].x) * (px[1].y - px[0].y)) / d;
+                let w0 = 1.0 - w1 - w2;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 || covered.contains_key(&(x, y)) {
+                    continue;
+                }
+                covered.insert((x, y), ());
+                let mut n = (wn[0] * w0 + wn[1] * w1 + wn[2] * w2).normalize();
+                if !n.x.is_finite() || n.length() < 0.5 {
+                    n = geo.normalize();
+                }
+                out.push(Texel {
+                    atlas: e.atlas,
+                    x,
+                    y,
+                    position: wp[0] * w0 + wp[1] * w1 + wp[2] * w2,
+                    normal: n,
+                    size: texel_area.sqrt(),
+                });
+            }
+        }
+    }
+}
+
+/// Edge-aware smoothing of a lightmap's bounced light (5x5, by distance, normal and position). `light` / `valid`
+/// are row-major `size`; `points` has the position, normal and texel size of each covered texel.
+pub fn smooth(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[Option<(Vec3, Vec3, f32)>]) {
+    let (w, h) = (size[0] as i32, size[1] as i32);
+    let src = light.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            let Some((p, n, s)) = points[i].filter(|_| valid[i]) else { continue };
+            let mut acc = [0.0f32; 3];
+            let mut wsum = 0.0;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let (qx, qy) = (x + dx, y + dy);
+                    if qx < 0 || qy < 0 || qx >= w || qy >= h {
+                        continue;
+                    }
+                    let j = (qy * w + qx) as usize;
+                    let Some((q, m, _)) = points[j].filter(|_| valid[j]) else { continue };
+                    let wd = (-((dx * dx + dy * dy) as f32) / 4.5).exp();
+                    let wn = n.dot(m).max(0.0).powi(8);
+                    let wp = (-((q - p).length() / (2.0 * s.max(1e-4))).powi(2)).exp();
+                    let wgt = wd * wn * wp;
+                    for k in 0..3 {
+                        acc[k] += src[j][k] * wgt;
+                    }
+                    wsum += wgt;
+                }
+            }
+            if wsum > 0.0 {
+                light[i] = acc.map(|v| v / wsum);
+            }
+        }
+    }
+}
+
+/// Empty texels next to covered ones take their neighbours' average (a few rings): bilinear filtering at chart
+/// edges never reads black.
+pub fn dilate(size: [u32; 2], light: &mut [[f32; 3]], valid: &mut [bool]) {
+    let (w, h) = (size[0] as i32, size[1] as i32);
+    for _ in 0..3 {
+        let cur = light.to_vec();
+        let was = valid.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                if was[i] {
+                    continue;
+                }
+                let mut acc = [0.0f32; 3];
+                let mut n = 0;
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    let (qx, qy) = (x + dx, y + dy);
+                    if qx < 0 || qy < 0 || qx >= w || qy >= h {
+                        continue;
+                    }
+                    let j = (qy * w + qx) as usize;
+                    if was[j] {
+                        for k in 0..3 {
+                            acc[k] += cur[j][k];
+                        }
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    light[i] = acc.map(|v| v / n as f32);
+                    valid[i] = true;
+                }
+            }
+        }
+    }
+}

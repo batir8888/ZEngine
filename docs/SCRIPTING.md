@@ -322,10 +322,14 @@ PostProcess или Volume), то фокус на `focusDistance`, а глуби�
 
 Отражения зондов получают встроенный материал и шейдеры, которые считают свет через `ZEnginePBR`.
 
-**Запечённое освещение.** Lighting → Generate Lighting запекает зонды освещения в объёмах `ProbeVolume`: сетка
-зондов с шагом `spacing` в коробке `size`. Запекание идёт в фоне по проходам, каждый проход сразу виден в окнах;
-его можно отменить и продолжить. Результат — файл `<папка сцены>/<имя сцены>/LightingData.lighting`, сцена
-ссылается на него (Clear Baked Data — отвязать).
+**Запечённое освещение.** Lighting → Generate Lighting запекает:
+
+* lightmap-ы статических объектов (флаг Contribute GI) — развёртка UV строится сама, плотность задают Lightmap texels
+  per unit окна и `MeshRenderer.scaleInLightmap` (0 — без lightmap);
+* зонды освещения в объёмах `ProbeVolume` — сетка зондов с шагом `spacing` в коробке `size`.
+
+Запекание идёт в фоне по проходам, каждый проход сразу виден в окнах; его можно отменить и продолжить. Результат —
+файл `<папка сцены>/<имя сцены>/LightingData.lighting`, сцена ссылается на него (Clear Baked Data — отвязать).
 
 Трассируются статические объекты с флагом Contribute GI. В зонды попадает:
 
@@ -334,8 +338,10 @@ PostProcess или Volume), то фокус на `focusDistance`, а глуби�
 * окружающий свет с затенением;
 * прямой свет источников Baked.
 
-Внутри объёма поверхности и динамические объекты берут окружающий свет из зондов (с плавным переходом на один шаг
-сетки за его краем), снаружи — из настроек сцены. Режим источника задаёт `Light.lightmapBakeType`:
+Объекты с lightmap берут окружающий свет из него. Остальные (динамические и без lightmap) внутри объёма берут его
+из зондов (с плавным переходом на один шаг сетки за краем объёма), снаружи — из настроек сцены. Lightmap получают
+встроенный материал; объекты с пользовательскими шейдерами берут свет из зондов. Режим источника задаёт
+`Light.lightmapBakeType`:
 
 * Realtime — только в реальном времени, в запекание не входит;
 * Mixed — прямой свет в реальном времени, отражённый запекается;
@@ -815,7 +821,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `RenderTexture` | `new RenderTexture(w, h, depth), width, height, filterMode, wrapMode, Create, IsCreated, Release, GetTemporary/ReleaseTemporary`; приводится к строке-ссылке на текстуру (`image.sprite = rt`, `MaterialPropertyBlock.SetTexture`) |
 | `Light` | `type, color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias, lightmapBakeType (Realtime, Mixed, Baked)` |
 | `ReflectionProbe` | `refreshMode (Baked, OnAwake, EveryFrame, ViaScripting), size, center, bounds, boxProjection, blendDistance, importance, intensity, resolution, nearClipPlane, farClipPlane, cullingMask, backgroundColor, solidBackground, RenderProbe()` |
-| `MeshRenderer` | `color (tint), castShadows, receiveShadows, mesh, material` (ссылки на ассеты строкой) |
+| `MeshRenderer` | `color (tint), castShadows, receiveShadows, scaleInLightmap, mesh, material` (ссылки на ассеты строкой) |
 | `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, position, rotation, MovePosition, MoveRotation, AddForce, AddTorque, AddRelativeForce/Torque, AddForceAtPosition, AddExplosionForce, GetPointVelocity` |
 | `BoxCollider / SphereCollider / CapsuleCollider / MeshCollider` | `isTrigger, friction, bounciness, size/radius/height, sharedMesh, convex` |
 | `CharacterController` | `Move(Vector3), SimpleMove, isGrounded, velocity, height, radius, slopeLimit, stepOffset, skinWidth` |

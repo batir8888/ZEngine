@@ -39,7 +39,8 @@ fn bake_at(db: &mut AssetDatabase, s: &Scene, p: Vec3, n: Vec3) -> [f32; 3] {
     let mut job = BakeJob::start(
         BakeScene::from_scene(db, s),
         &[VolumeSpec { bounds, spacing: 1.0 }],
-        BakeSettings { probe_samples: 1024, bounces: 2, passes: 2 },
+        &[],
+        BakeSettings { probe_samples: 1024, bounces: 2, passes: 2, ..Default::default() },
     );
     job.wait();
     let data = job.take_result().expect("result");
@@ -120,7 +121,8 @@ fn jobs_publish_passes_cancel_and_resume() {
     let mut job = BakeJob::start(
         BakeScene::from_scene(&mut db, &s),
         &[VolumeSpec { bounds, spacing: 1.0 }],
-        BakeSettings { probe_samples: 64, bounces: 1, passes: 4 },
+        &[],
+        BakeSettings { probe_samples: 64, bounces: 1, passes: 4, ..Default::default() },
     );
     job.cancel();
     job.wait();

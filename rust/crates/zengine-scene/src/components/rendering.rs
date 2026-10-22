@@ -297,6 +297,9 @@ pub struct MeshRenderer {
     pub tint: Color,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
+    /// Lightmap texels relative to the bake's texels per unit (Unity's Scale In Lightmap); 0: no lightmap, the
+    /// object takes baked light from the probes.
+    pub lightmap_scale: f32,
     /// Runtime overrides of custom-shader properties (MaterialPropertyBlock); not saved.
     pub property_block: Json,
     /// Runtime extra shader keywords; not saved.
@@ -312,6 +315,7 @@ impl Default for MeshRenderer {
             tint: Color::rgba(1.0, 1.0, 1.0, 1.0),
             cast_shadows: true,
             receive_shadows: true,
+            lightmap_scale: 1.0,
             property_block: Json::Object(Map::new()),
             keywords: Vec::new(),
         }
@@ -328,6 +332,7 @@ impl Component for MeshRenderer {
         ar.colour(&p("tint"), &mut self.tint);
         ar.bool(&p("castShadows"), &mut self.cast_shadows);
         ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
+        ar.float(&p_range("scaleInLightmap", 0.0, 10.0), &mut self.lightmap_scale);
     }
 }
 

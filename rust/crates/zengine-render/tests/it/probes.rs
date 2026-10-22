@@ -130,6 +130,7 @@ fn baked_light_probes_light_what_is_inside_them() {
             counts: [2, 2, 2],
             probes: vec![red; 8],
         }],
+        ..Default::default()
     };
     std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
     let mut db = AssetDatabase::new();
@@ -177,4 +178,81 @@ fn baked_light_probes_light_what_is_inside_them() {
     // Red ambient light (the grey sky still shows in the specular reflection).
     assert!(inside[0] > 100 && inside[0] as i32 > 4 * inside[1] as i32, "inside the probes: red {inside:?}");
     assert_eq!(far, outside, "outside the probes' box nothing changes");
+}
+
+#[test]
+fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
+    use zengine_gi::{BakeJob, BakeScene, BakeSettings, lightmap_targets};
+    use zengine_scene::components::Light;
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+    let mut scene = Scene::new();
+    scene.settings.ambient = Color::BLACK;
+    // A white floor and a cube on it, both static; a Baked point light above the middle of the floor.
+    let floor = object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+    let block = object(&mut scene, "builtin:Cube", "test:white", Vec3::new(2.0, 0.5, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    for go in [floor, block] {
+        scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    }
+    let lamp = scene.create("Lamp", None);
+    scene.transform_mut(lamp).local_position = Vec3::new(0.0, 2.0, 0.0);
+    let lid = scene.add_component(lamp, "Light").unwrap();
+    {
+        let l = scene.get_as_mut::<Light>(lid).unwrap();
+        l.light_type = 1;
+        l.range = 8.0;
+        l.intensity = 4.0;
+        l.color = Color::WHITE;
+        l.lightmapping = 2;
+    }
+    // Looking straight down: +X to the right, +Z up the image.
+    let eye = Vec3::new(0.0, 10.0, 0.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::FORWARD),
+        proj: Mat4::ortho_lh(12.0, 12.0, 0.1, 50.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(W, W);
+    let red_at = |px: &[u8], x: f32, z: f32| {
+        let (cx, cy) = (((x / 12.0 + 0.5) * W as f32) as usize, ((0.5 - z / 12.0) * W as f32) as usize);
+        px[(cy * W as usize + cx) * 4] as i32
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let dark = r.readback_rgba(&rt).unwrap();
+    assert!(red_at(&dark, -1.0, 0.0) < 10, "a Baked light does not light in real time");
+
+    let targets = lightmap_targets(&mut db, &scene);
+    assert_eq!(targets.len(), 2);
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &scene),
+        &[],
+        &targets,
+        BakeSettings { lightmap_samples: 32, passes: 1, texels_per_unit: 6.0, ..Default::default() },
+    );
+    job.wait();
+    let data = job.take_result().unwrap();
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px = r.readback_rgba(&rt).unwrap();
+    let (under, lit, shadow) = (red_at(&px, -0.5, 0.0), red_at(&px, -3.2, 0.0), red_at(&px, 3.2, 0.0));
+    assert!(under > 150, "under the lamp: {under}");
+    assert!(lit > 60 && lit < under, "farther from the lamp: {lit}");
+    assert!(shadow < lit / 2, "behind the cube: {shadow} vs {lit} on the open side");
+    assert!(red_at(&px, 2.0, 0.0) > 100, "the cube's top is lit too");
 }

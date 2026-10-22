@@ -439,6 +439,8 @@ pub enum VertexKind {
     MeshInstanced,
     /// Mesh vertices plus a second stream of joint indices (u8 x4) and weights.
     Skinned,
+    /// Mesh vertices plus a second stream of lightmap UVs (location 3).
+    MeshLightmapped,
     /// Position, colour.
     Line,
     /// Position, uv, colour (sprites, particles).
@@ -451,6 +453,7 @@ const MESH_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Flo
 const INST_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
     3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
 const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![3 => Uint8x4, 4 => Float32x4];
+const UV2_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x2];
 const LINE_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
 const PARTICLE_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
@@ -477,6 +480,7 @@ impl VertexKind {
                 },
             ],
             VertexKind::Skinned => vec![vertex(32, &MESH_ATTRS), vertex(20, &SKIN_ATTRS)],
+            VertexKind::MeshLightmapped => vec![vertex(32, &MESH_ATTRS), vertex(8, &UV2_ATTRS)],
             VertexKind::Line => vec![vertex(28, &LINE_ATTRS)],
             VertexKind::Particle => vec![vertex(36, &PARTICLE_ATTRS)],
             VertexKind::Ui => vec![vertex(52, &UI_ATTRS)],

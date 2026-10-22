@@ -11,9 +11,12 @@
 pub mod bake;
 pub mod bvh;
 pub mod data;
+pub mod lightmap;
 pub mod scene;
 pub mod trace;
+pub mod unwrap;
 
 pub use bake::{BakeJob, BakeSettings, VolumeSpec};
-pub use data::{LightingData, ProbeCoeffs, ProbeGrid};
+pub use data::{LightingData, Lightmap, LightmapUvs, ProbeCoeffs, ProbeGrid};
+pub use lightmap::{LightmapEntry, LightmapTarget, lightmap_targets};
 pub use scene::{BakeLight, BakeScene, LightMode, Surface};
