@@ -5,8 +5,14 @@ namespace ZEngine
 {
     public enum ForceMode { Force = 0, Impulse = 1, VelocityChange = 2, Acceleration = 3 }
 
-    public class Collider : Component
+    public unsafe class Collider : Component
     {
+        // A disabled collider takes no part in the simulation or in queries.
+        public bool enabled
+        {
+            get => Native.Api.CompGetEnabled(id) != 0;
+            set => Native.Api.CompSetEnabled(id, value ? 1 : 0);
+        }
         public bool isTrigger { get => Native.GetBool(id, "isTrigger"); set => Native.SetBool(id, "isTrigger", value); }
         public float friction { get => Native.GetFloat(id, "friction", 0.5f); set => Native.SetFloat(id, "friction", value); }
         public float bounciness { get => Native.GetFloat(id, "bounciness"); set => Native.SetFloat(id, "bounciness", value); }
@@ -56,11 +62,16 @@ namespace ZEngine
         public bool convex { get => Native.GetBool(id, "convex", true); set => Native.SetBool(id, "convex", value); }
     }
 
-    // Capsule that is moved by script with collide-and-slide and stair stepping.
-    public sealed unsafe class CharacterController : Component
+    // Capsule that is moved by script with collide-and-slide and stair stepping. A Collider, as in Unity: queries and
+    // RaycastHit.collider report it; disabling it removes the capsule and Move does nothing until it is enabled.
+    public sealed unsafe class CharacterController : Collider
     {
         public float height { get => Native.GetFloat(id, "height", 2f); set => Native.SetFloat(id, "height", value); }
         public float radius { get => Native.GetFloat(id, "radius", 0.5f); set => Native.SetFloat(id, "radius", value); }
+        // Capsule centre in the object's local space.
+        public Vector3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
+        // What the last Move touched.
+        public CollisionFlags collisionFlags { get; private set; }
         public float slopeLimit { get => Native.GetFloat(id, "slopeLimit", 45f); set => Native.SetFloat(id, "slopeLimit", value); }
         public float stepOffset { get => Native.GetFloat(id, "stepOffset", 0.3f); set => Native.SetFloat(id, "stepOffset", value); }
         public float skinWidth { get => Native.GetFloat(id, "skinWidth", 0.05f); set => Native.SetFloat(id, "skinWidth", value); }
@@ -77,7 +88,8 @@ namespace ZEngine
         {
             float* m = stackalloc float[3] { motion.x, motion.y, motion.z };
             int flags = Native.Api.CcMove(goId, m);
-            return flags < 0 ? CollisionFlags.None : (CollisionFlags)flags;
+            collisionFlags = flags < 0 ? CollisionFlags.None : (CollisionFlags)flags;
+            return collisionFlags;
         }
 
         // Moves with a horizontal speed (units per second), applying gravity.

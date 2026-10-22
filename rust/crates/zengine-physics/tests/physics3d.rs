@@ -203,6 +203,43 @@ fn character() {
 }
 
 #[test]
+fn character_follows_its_component_state() {
+    let (mut s, mut db) = setup();
+    ground(&mut s, 0.0);
+    let hero = s.create("Hero", None);
+    s.transform_mut(hero).local_position = Vec3::new(0.0, 1.0, 0.0);
+    let cc = s.add_component(hero, "CharacterController").unwrap();
+    let mut w = PhysicsWorld::new();
+    w.initialize(&mut db, &mut s);
+    run(&mut w, &mut db, &mut s, 1);
+
+    // Disabled: Move does nothing, even before the next step removes the capsule.
+    s.component_mut(cc).unwrap().enabled = false;
+    assert_eq!(w.move_character(&mut s, hero, Vec3::new(1.0, 0.0, 0.0)), -1);
+    assert!(near(s.position(hero).x, 0.0, 1e-4));
+    // Enabled again: it moves at once.
+    s.component_mut(cc).unwrap().enabled = true;
+    assert!(w.move_character(&mut s, hero, Vec3::new(1.0, 0.0, 0.0)) >= 0);
+    assert!(near(s.position(hero).x, 1.0, 0.05), "{:?}", s.position(hero));
+
+    // Added this frame, no step yet: it moves too.
+    let late = s.create("Late", None);
+    s.transform_mut(late).local_position = Vec3::new(5.0, 1.0, 0.0);
+    s.add_component(late, "CharacterController");
+    assert!(w.move_character(&mut s, late, Vec3::new(0.0, 0.0, 1.0)) >= 0);
+    assert!(near(s.position(late).z, 1.0, 0.05), "{:?}", s.position(late));
+
+    // A new centre rebuilds the capsule: lifted by 0.5, the character settles 0.5 lower.
+    s.get_as_mut::<zengine_scene::components::CharacterController>(cc).unwrap().center = Vec3::new(0.0, 0.5, 0.0);
+    run(&mut w, &mut db, &mut s, 1);
+    for _ in 0..60 {
+        w.move_character(&mut s, hero, Vec3::new(0.0, -0.1, 0.0));
+    }
+    assert!(w.character_grounded(hero));
+    assert!(near(s.position(hero).y, 0.5, 0.1), "{:?}", s.position(hero));
+}
+
+#[test]
 fn joints() {
     // A hinge swings a pendulum, a fixed joint carries a second body, a spring holds a ball near its start.
     let (mut s, mut db) = setup();

@@ -351,8 +351,32 @@ unsafe extern "C" fn go_get_active_self(id: u32) -> i32 {
 unsafe extern "C" fn go_get_active_in_hierarchy(id: u32) -> i32 {
     bridge("go_get_active_in_hierarchy", 0, |e| e.scene().borrow().active_in_hierarchy(id) as i32)
 }
+/// While playing, the scripts below `id` get Awake / OnEnable / OnDisable before this returns (Start waits for the
+/// next frame), as in Unity.
 unsafe extern "C" fn go_set_active(id: u32, active: i32) {
-    bridge("go_set_active", (), |e| e.scene().borrow_mut().set_active(id, active != 0))
+    bridge("go_set_active", (), |e| {
+        let scripts = {
+            let mut s = e.scene().borrow_mut();
+            if s.get(id).is_none_or(|g| g.active_self() == (active != 0)) {
+                return;
+            }
+            s.set_active(id, active != 0);
+            scripts_below(&s, id)
+        };
+        e.scripts().sync_components(e.scene(), &scripts);
+    })
+}
+
+/// Script components of `root` and its descendants.
+fn scripts_below(s: &Scene, root: ObjectId) -> Vec<ObjectId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(go) = stack.pop() {
+        let Some(g) = s.get(go) else { continue };
+        out.extend(g.components().iter().copied().filter(|&c| s.get_as::<ScriptComponent>(c).is_some()));
+        stack.extend(g.children().iter().copied());
+    }
+    out
 }
 
 unsafe extern "C" fn go_find(name: *const c_char) -> u32 {
@@ -497,10 +521,17 @@ unsafe extern "C" fn comp_get_enabled(comp: u32) -> i32 {
     })
 }
 
+/// A script's OnEnable / OnDisable runs before this returns while playing.
 unsafe extern "C" fn comp_set_enabled(comp: u32, enabled: i32) {
     bridge("comp_set_enabled", (), |e| {
-        if let Some(c) = e.scene().borrow_mut().component_mut(comp) {
+        let script = {
+            let mut s = e.scene().borrow_mut();
+            let Some(c) = s.component_mut(comp) else { return };
             c.enabled = enabled != 0;
+            s.get_as::<ScriptComponent>(comp).is_some()
+        };
+        if script {
+            e.scripts().sync_components(e.scene(), &[comp]);
         }
     })
 }

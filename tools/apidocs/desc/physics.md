@@ -106,7 +106,7 @@ GetRelativePointVelocity: Возвращает скорость точки те�
 
 @@ ZEngine.Collider
 # class Collider : Component
-summary: Базовый класс 3D-коллайдеров (`BoxCollider`, `SphereCollider`, `CapsuleCollider`, `MeshCollider`): общие параметры формы контакта и режим триггера.
+summary: Базовый класс 3D-коллайдеров (`BoxCollider`, `SphereCollider`, `CapsuleCollider`, `MeshCollider`, `CharacterController`): общие параметры формы контакта и режим триггера.
 remarks: Коллайдер без `Rigidbody` на том же объекте — статический; для объекта, который часто двигается, добавьте кинематический `Rigidbody`. Размеры коллайдеров умножаются на мировой масштаб объекта. Матрица столкновений слоёв задаётся в Project Settings, на запросы (`Physics.Raycast` и др.) она не влияет — там работает только маска слоёв.
 example: Триггерная зона и сбор предметов
 ```csharp
@@ -130,6 +130,8 @@ public class Pickup : MonoBehaviour
 members:
 # public Collider()
 .ctor: Создаёт компонент; создавайте через `AddComponent` конкретного наследника.
+# public bool enabled { get; set; }
+enabled: Включён ли коллайдер. Выключенный не участвует в симуляции и в запросах `Physics`; тело объекта пересобирается на следующем шаге физики.
 # public bool isTrigger { get; set; }
 isTrigger: true, если коллайдер — триггер: не создаёт физического столкновения, а только сообщения `OnTriggerEnter`/`OnTriggerExit`. Событие возникает, когда в паре участвует движущееся тело.
 # public float friction { get; set; }
@@ -181,9 +183,9 @@ sharedMesh: Ссылка на меш-ассет строкой; пустая с�
 convex: true, если используется выпуклая оболочка меша (по умолчанию true); false — точная треугольная геометрия, только для статических тел.
 
 @@ ZEngine.CharacterController
-# sealed class CharacterController : Component
+# sealed class CharacterController : Collider
 summary: Капсульный контроллер персонажа, который двигается вызовами `Move`/`SimpleMove` со скольжением по поверхностям, подъёмом по ступеням и ограничением уклона, без участия силовой симуляции.
-remarks: Контроллер работает без `Rigidbody`. Тело создаётся при следующем шаге физики, поэтому сразу после `AddComponent` `Move` вернёт `CollisionFlags.None`. Динамические тела при касании толкаются. Контроллер сообщает о перекрытии триггеров (`OnTriggerEnter`/`OnTriggerExit`); `OnCollisionEnter` для него не вызывается. Центр капсулы доступен только в Inspector. `skinWidth` в текущей реализации не влияет на движение.
+remarks: Контроллер работает без `Rigidbody`. Как в Unity, это `Collider`: его находят `GetComponent<Collider>()`, `RaycastHit.collider` и `Physics.Overlap*`. `Move` сразу после `AddComponent` или включения уже двигает персонажа; выключенный (`enabled = false`) или неактивный контроллер не двигается, а его капсула пропадает из физики на следующем шаге. Динамические тела при касании толкаются. Контроллер сообщает о перекрытии триггеров (`OnTriggerEnter`/`OnTriggerExit`); `OnCollisionEnter` для него не вызывается. Свойства `isTrigger`, `friction` и `bounciness` у контроллера не действуют. `skinWidth` в текущей реализации не влияет на движение.
 example: Ходьба и прыжок
 ```csharp
 using ZEngine;
@@ -225,6 +227,10 @@ members:
 height: Полная высота капсулы в локальных единицах (по умолчанию 2); умножается на масштаб по Y.
 # public float radius { get; set; }
 radius: Радиус капсулы (по умолчанию 0.5); умножается на большую из компонент масштаба X и Z.
+# public Vector3 center { get; set; }
+center: Центр капсулы в локальных координатах объекта (по умолчанию ноль); изменение пересоздаёт капсулу на следующем шаге физики.
+# public CollisionFlags collisionFlags { get; }
+collisionFlags: Флаги касаний последнего `Move` (или `SimpleMove`) этого контроллера.
 # public float slopeLimit { get; set; }
 slopeLimit: Максимальный угол уклона в градусах, по которому можно стоять и подниматься (по умолчанию 45; значение ограничивается диапазоном 0–89).
 # public float stepOffset { get; set; }
@@ -236,7 +242,7 @@ isGrounded: true, если после последнего `Move`/`SimpleMove` �
 # public Vector3 velocity { get; }
 velocity: Фактическая скорость контроллера за последний `Move`: смещение, делённое на 1/60 с (а не на реальный `deltaTime`).
 # public CollisionFlags Move(Vector3 motion)
-Move: Двигает контроллер на смещение `motion` (в мировых единицах за этот вызов, не скорость) со скольжением по препятствиям; сразу обновляет `transform.position`. Возвращает флаги касаний (`Sides`, `Above`, `Below`) или `None`, если тело ещё не создано.
+Move: Двигает контроллер на смещение `motion` (в мировых единицах за этот вызов, не скорость) со скольжением по препятствиям; сразу обновляет `transform.position`. Возвращает флаги касаний (`Sides`, `Above`, `Below`); `None` и никакого движения, если контроллер выключен или объект неактивен.
 # public bool SimpleMove(Vector3 speed)
 SimpleMove: Двигает контроллер по горизонтали со скоростью `speed` (единиц/с; компонента Y игнорируется), добавляя смещение `gravity * deltaTime` за вызов без накопления вертикальной скорости. Возвращает `isGrounded`.
 
@@ -413,7 +419,7 @@ RaycastBatch: Выполняет набор лучей и записывает �
 @@ ZEngine.RaycastHit
 # struct RaycastHit
 summary: Результат запроса `Physics.Raycast` и аналогов: точка, нормаль, расстояние и объект попадания.
-remarks: Это структура: при промахе запросы записывают `default` (нулевые векторы, `gameObject == null`). `collider` и `rigidbody` находятся по объекту попадания: `collider` — первый `Collider` объекта (при нескольких коллайдерах не обязательно тот, в который попал луч), `rigidbody` — `Rigidbody` того же объекта (не родителя). У попавшего в `CharacterController` или Terrain `collider` равен null, а `gameObject` задан.
+remarks: Это структура: при промахе запросы записывают `default` (нулевые векторы, `gameObject == null`). `collider` и `rigidbody` находятся по объекту попадания: `collider` — первый `Collider` объекта (при нескольких коллайдерах не обязательно тот, в который попал луч), `rigidbody` — `Rigidbody` того же объекта (не родителя). У попавшего в `CharacterController` `collider` — сам контроллер; у попавшего в Terrain `collider` равен null, а `gameObject` задан.
 members:
 # public Vector3 point
 point: Точка попадания в мировых координатах.

@@ -289,6 +289,8 @@ struct Snap {
     failed: bool,
     mask: i32,
     enabled: bool,
+    /// The owner is active in hierarchy (Awake may run).
+    object_active: bool,
     /// enabled && active in hierarchy
     active: bool,
 }
@@ -297,6 +299,7 @@ fn snap(scene: &RefCell<Scene>, id: ObjectId) -> Option<Snap> {
     let s = scene.borrow();
     let e = s.component(id)?;
     let sc = e.data.downcast_ref::<ScriptComponent>()?;
+    let object_active = s.active_in_hierarchy(e.owner);
     Some(Snap {
         owner: e.owner,
         handle: sc.managed_handle,
@@ -307,7 +310,8 @@ fn snap(scene: &RefCell<Scene>, id: ObjectId) -> Option<Snap> {
         failed: sc.failed,
         mask: sc.message_mask,
         enabled: e.enabled,
-        active: e.enabled && s.active_in_hierarchy(e.owner),
+        object_active,
+        active: e.enabled && object_active,
     })
 }
 
@@ -1215,15 +1219,16 @@ impl ScriptSystem {
         });
     }
 
-    /// Awake (once), then the OnEnable/OnDisable transition for the component's current state.
+    /// Awake (once, when the object is active, even if the script is disabled), then the OnEnable/OnDisable
+    /// transition for the component's current state. Instances on inactive objects wait here until activation.
     fn awake_and_enable(&self, scene: &RefCell<Scene>, api: &ManagedApi, id: ObjectId) {
         let Some(s) = snap(scene, id).filter(|s| s.created) else { return };
-        if !s.awoken {
+        if !s.awoken && s.object_active {
             with_sc(scene, id, |sc| sc.awoken = true);
             invoke(api, s.handle, ScriptMessage::Awake);
         }
         let Some(s) = snap(scene, id).filter(|s| s.created) else { return };
-        if s.active && !s.enabled_called {
+        if s.active && s.awoken && !s.enabled_called {
             with_sc(scene, id, |sc| sc.enabled_called = true);
             invoke(api, s.handle, ScriptMessage::OnEnable);
         } else if !s.active && s.enabled_called {
@@ -1279,13 +1284,11 @@ impl ScriptSystem {
             return;
         }
         let Some(api) = self.managed_api() else { return };
-        // Pass 0: create managed instances, so that Awake can resolve sibling scripts.
+        // Pass 0: create managed instances, so that Awake can resolve sibling scripts. Scripts on inactive objects
+        // and disabled scripts get one too (GetComponent finds them, as in Unity); their messages wait.
         let list = self.ordered_scripts(scene);
         for &id in list.iter() {
-            if let Some(s) = snap(scene, id)
-                && !s.created
-                && s.active
-            {
+            if snap(scene, id).is_some_and(|s| !s.created) {
                 self.create_instance(scene, id);
             }
         }
@@ -1313,7 +1316,8 @@ impl ScriptSystem {
         }
     }
 
-    /// Instantiates scripts added during the current frame (Awake + OnEnable now, Start with the next prepare).
+    /// Instantiates scripts added during the current frame (Awake + OnEnable now when their object is active, Start
+    /// with the next prepare).
     pub fn flush_pending(&self, scene: &RefCell<Scene>) {
         self.process_removed();
         if !self.playing() {
@@ -1325,23 +1329,34 @@ impl ScriptSystem {
         }
         let Some(api) = self.managed_api() else { return };
         for &id in &ids {
-            if let Some(s) = snap(scene, id)
-                && !s.created
-                && s.active
-            {
+            if snap(scene, id).is_some_and(|s| !s.created) {
                 self.create_instance(scene, id);
             }
         }
         for &id in &ids {
-            let Some(s) = snap(scene, id).filter(|s| s.created) else { continue };
-            if !s.awoken {
-                with_sc(scene, id, |sc| sc.awoken = true);
-                invoke(&api, s.handle, ScriptMessage::Awake);
+            self.awake_and_enable(scene, &api, id);
+        }
+    }
+
+    /// Runs the activation messages of `components` now (SetActive, `enabled`): Awake / OnEnable for the ones that
+    /// became active, OnDisable for the ones that stopped being active. Start waits for the next prepare. The
+    /// components run in execution order.
+    pub fn sync_components(&self, scene: &RefCell<Scene>, components: &[ObjectId]) {
+        self.process_removed();
+        if !self.playing() || components.is_empty() {
+            return;
+        }
+        let Some(api) = self.managed_api() else { return };
+        let wanted: FastSet<ObjectId> = components.iter().copied().collect();
+        let list: Vec<ObjectId> =
+            self.ordered_scripts(scene).iter().copied().filter(|id| wanted.contains(id)).collect();
+        for &id in &list {
+            if snap(scene, id).is_some_and(|s| !s.created) {
+                self.create_instance(scene, id);
             }
-            if let Some(s) = snap(scene, id).filter(|s| s.created && !s.enabled_called) {
-                with_sc(scene, id, |sc| sc.enabled_called = true);
-                invoke(&api, s.handle, ScriptMessage::OnEnable);
-            }
+        }
+        for &id in &list {
+            self.awake_and_enable(scene, &api, id);
         }
     }
 
@@ -1446,6 +1461,7 @@ impl ScriptSystem {
                 for cid in comps {
                     if let Some(s) = snap(scene, cid)
                         && s.created
+                        && s.awoken
                         && s.handle != 0
                         && s.enabled
                     {

@@ -60,6 +60,7 @@ namespace ZEngine
             if (t == typeof(Camera)) return "Camera";
             if (t == typeof(Light)) return "Light";
             if (t == typeof(MeshRenderer)) return "MeshRenderer";
+            if (t == typeof(SkinnedMeshRenderer)) return "SkinnedMeshRenderer";
             if (t == typeof(Rigidbody)) return "Rigidbody";
             if (t == typeof(BoxCollider)) return "BoxCollider";
             if (t == typeof(SphereCollider)) return "SphereCollider";
@@ -119,6 +120,7 @@ namespace ZEngine
                 "Camera" => new Camera(),
                 "Light" => new Light(),
                 "MeshRenderer" => new MeshRenderer(),
+                "SkinnedMeshRenderer" => new SkinnedMeshRenderer(),
                 "Rigidbody" => new Rigidbody(),
                 "BoxCollider" => new BoxCollider(),
                 "SphereCollider" => new SphereCollider(),
@@ -231,7 +233,8 @@ namespace ZEngine
         public float shadowBias { get => Native.GetFloat(id, "shadowBias", 1f); set => Native.SetFloat(id, "shadowBias", value); }
     }
 
-    public sealed class MeshRenderer : Behaviour
+    // What the mesh renderers share (GetComponent<Renderer>() finds either kind).
+    public abstract class Renderer : Behaviour
     {
         // Multiplied with the material's base color.
         public Color color { get => Native.GetColor(id, "tint"); set => Native.SetColor(id, "tint", value); }
@@ -240,7 +243,10 @@ namespace ZEngine
         // Asset references: "builtin:<Name>" or an asset GUID.
         public string mesh { get => Native.GetString(id, "mesh"); set => Native.SetString(id, "mesh", value); }
         public string material { get => Native.GetString(id, "material"); set => Native.SetString(id, "material", value); }
+    }
 
+    public sealed class MeshRenderer : Renderer
+    {
         // Per-renderer values for custom shader properties (they win over the material and global values).
         public void SetPropertyBlock(MaterialPropertyBlock? block)
             => Native.Service("render.setBlock", id.ToString(System.Globalization.CultureInfo.InvariantCulture), block?.ToJson() ?? "{}");
@@ -250,5 +256,34 @@ namespace ZEngine
         // Keywords enabled for this renderer only (in addition to the material's and the global ones).
         public void EnableKeyword(string keyword) => Native.Service("render.keyword", id.ToString(System.Globalization.CultureInfo.InvariantCulture), keyword + "|1");
         public void DisableKeyword(string keyword) => Native.Service("render.keyword", id.ToString(System.Globalization.CultureInfo.InvariantCulture), keyword + "|0");
+    }
+
+    // A mesh deformed by bone objects (models with skeletal animation get one per skinned mesh).
+    public sealed class SkinnedMeshRenderer : Renderer
+    {
+        // One Transform per joint of the mesh's skin (null where the bone object is gone).
+        public Transform?[] bones
+        {
+            get
+            {
+                string text = Native.ServiceStringLarge("render.getBones", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (text.Length == 0) return Array.Empty<Transform?>();
+                string[] ids = text.Split(' ');
+                var result = new Transform?[ids.Length];
+                for (int i = 0; i < ids.Length; i++)
+                    result[i] = uint.TryParse(ids[i], out uint go) ? GameObject.FromId(go)?.transform : null;
+                return result;
+            }
+            set
+            {
+                var ids = new System.Text.StringBuilder();
+                foreach (Transform? t in value ?? Array.Empty<Transform?>())
+                {
+                    if (ids.Length > 0) ids.Append(' ');
+                    ids.Append(t is null ? 0u : t.goId);
+                }
+                Native.Service("render.setBones", id.ToString(System.Globalization.CultureInfo.InvariantCulture), ids.ToString());
+            }
+        }
     }
 }
