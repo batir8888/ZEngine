@@ -43,7 +43,9 @@ cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
     row_major float4x4 worldInvT;
     float4 tint;
-    float4 lodFade;   // x: part of the pixels kept (LOD cross-fade), y: 1 = complementary pattern
+    float4 lodFade;   // x: part of the pixels kept (LOD cross-fade), y: 1 = complementary pattern, z: no shadows,
+                      // w: 1 = lightmapped
+    float4 lightmapST;   // lightmap UV * xy + zw
 };
 cbuffer BoneCB : register(b4) {
     row_major float4x4 bones[256];
@@ -272,7 +274,8 @@ float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
 
 // Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
 // reflectance scale (0.25 = 4%) and a world-space normal.
-float3 ZEnginePBR(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N, float3 wpos) {
+float3 ZEnginePBRAmbient(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,
+                         float3 wpos, float3 ambientLight) {
     float3 V = normalize(cameraPos.xyz - wpos);
     float NdV = max(dot(N, V), 1e-3);
     roughness = clamp(roughness, 0.0, 1.0);
@@ -299,7 +302,12 @@ float3 ZEnginePBR(float3 albedo, float metallic, float roughness, float ao, floa
     float3 R = reflect(-V, N);
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
     float3 ambientSpec = ZEngineReflection(R, roughness, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
-    return albedo * (1.0 - metallic) * (ZEngineAmbientAt(N, wpos) * ao + diffuse) + spec + ambientSpec;
+    return albedo * (1.0 - metallic) * (ambientLight * ao + diffuse) + spec + ambientSpec;
+}
+
+// ZEnginePBRAmbient with the ambient light of the point (baked probes or the scene's ambient light).
+float3 ZEnginePBR(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N, float3 wpos) {
+    return ZEnginePBRAmbient(albedo, metallic, roughness, ao, specularScale, N, wpos, ZEngineAmbientAt(N, wpos));
 }
 
 // Lit color of a surface (albedo in linear space) with ambient, lights and shadows; fog is applied separately.

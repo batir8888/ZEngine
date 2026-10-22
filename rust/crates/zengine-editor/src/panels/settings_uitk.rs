@@ -973,9 +973,9 @@ impl EditorApp {
         f.end();
         f.begin_section("Global Illumination", true);
         f.note(
-            "Generate Lighting bakes the light probes of the scene's ProbeVolumes from its static objects (Contribute \
-             GI): bounced light of Mixed and Baked lights, emissive surfaces and occluded ambient light, plus the \
-             direct light of Baked lights. The views update after each pass.",
+            "Generate Lighting bakes lightmaps for the static objects (Contribute GI) and the light probes of the \
+             scene's ProbeVolumes: bounced light of Mixed and Baked lights, emissive surfaces and occluded ambient \
+             light, plus the direct light of Baked lights. The views update after each pass.",
         );
         f.number(
             "Samples per probe",
@@ -984,10 +984,28 @@ impl EditorApp {
             |a, v| a.lighting_window.settings.probe_samples = v.clamp(16.0, 65536.0) as u32,
         );
         f.number(
+            "Samples per texel",
+            true,
+            |a| a.lighting_window.settings.lightmap_samples as f64,
+            |a, v| a.lighting_window.settings.lightmap_samples = v.clamp(16.0, 65536.0) as u32,
+        );
+        f.number(
             "Bounces",
             true,
             |a| a.lighting_window.settings.bounces as f64,
             |a, v| a.lighting_window.settings.bounces = v.clamp(0.0, 8.0) as u32,
+        );
+        f.number(
+            "Lightmap texels per unit",
+            false,
+            |a| a.lighting_window.settings.texels_per_unit as f64,
+            |a, v| a.lighting_window.settings.texels_per_unit = v.clamp(0.25, 256.0) as f32,
+        );
+        f.choice(
+            "Max lightmap size",
+            |_| ["256", "512", "1024", "2048", "4096"].map(String::from).to_vec(),
+            |a| (a.lighting_window.settings.max_lightmap_size.max(256).ilog2() as i32 - 8).clamp(0, 4),
+            |a, i| a.lighting_window.settings.max_lightmap_size = 256 << i.clamp(0, 4),
         );
         f.progress(
             |a| a.lighting_window.job.as_ref().map_or(0.0, |j| j.progress()),

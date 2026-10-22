@@ -9,12 +9,14 @@ cbuffer MaterialCB : register(b2) {
     float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map
 };
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
+Texture2D lightmapTex : register(t24);   // baked light of lightmapped objects (linear)
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
     float3 wpos : TEXCOORD0;
     float3 nrm : TEXCOORD1;
     float2 uv : TEXCOORD2;
+    float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws)
 };
 
 VSOut VSMesh(VSIn i) {
@@ -24,6 +26,20 @@ VSOut VSMesh(VSIn i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
+    o.uv2 = 0;
+    return o;
+}
+
+// Lightmapped static objects: the lightmap UVs come as a second stream.
+struct VSInLM { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; float2 uv2 : TEXCOORD1; };
+VSOut VSMeshLM(VSInLM i) {
+    VSOut o;
+    float4 wp = mul(float4(i.pos, 1.0), world);
+    o.wpos = wp.xyz;
+    o.pos = mul(wp, viewProj);
+    o.nrm = mul(i.nrm, (float3x3)worldInvT);
+    o.uv = i.uv;
+    o.uv2 = i.uv2 * lightmapST.xy + lightmapST.zw;
     return o;
 }
 
@@ -42,6 +58,7 @@ VSOut VSMeshInst(VSInInst i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
+    o.uv2 = 0;
     return o;
 }
 
@@ -58,6 +75,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)m);
     o.uv = i.uv;
+    o.uv2 = 0;
     return o;
 }
 
@@ -144,7 +162,9 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf) {
     }
     if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.Sample(samLinear, muv).r, misc4.z);
     if (dm == 4) metallic = 0.0;
-    float3 lit = ZEnginePBR(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos) + em;
+    // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
+    float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
+    float3 lit = ZEnginePBRAmbient(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos, ambientLight) + em;
     float3 F0 = lerp((0.16 * misc.x).xxx, albedo, saturate(metallic));
     gbuf = float4(EncodeNormal(N), (1.0 - saturate(roughness)) * (1.0 - fog), dot(F0, 1.0 / 3.0));
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);

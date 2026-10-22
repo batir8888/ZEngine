@@ -65,7 +65,10 @@ pub struct ObjectCb {
     pub world: [f32; 16],
     pub world_inv_t: [f32; 16],
     pub tint: [f32; 4],
+    /// x part of the pixels kept (LOD cross-fade), y complementary pattern, z no shadows, w lightmapped.
     pub lod_fade: [f32; 4],
+    /// Lightmap UV transform: lightmap UV * xy + zw.
+    pub lightmap_st: [f32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

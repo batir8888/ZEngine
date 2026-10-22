@@ -1,6 +1,6 @@
-//! The bake job: probe grids traced on a background thread (and its worker threads) in passes. Each pass adds rays
-//! to every probe and publishes the result so far (progressive preview); a job can be cancelled and resumed where
-//! it stopped.
+//! The bake job: probe grids and lightmap texels traced on a background thread (and its worker threads) in passes.
+//! Each pass adds rays to every probe and texel and publishes the result so far (progressive preview); a job can be
+//! cancelled and resumed where it stopped.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,23 +8,36 @@ use std::thread::JoinHandle;
 
 use zengine_math::{Aabb, Vec3};
 
-use crate::data::{LightingData, ProbeCoeffs, ProbeGrid};
+use crate::data::{LightingData, Lightmap, LightmapUvs, ProbeCoeffs, ProbeGrid};
+use crate::lightmap::{LightmapLayout, LightmapTarget, dilate, layout, smooth};
 use crate::scene::{BakeScene, LightMode};
-use crate::trace::{Rng, sphere};
+use crate::trace::{Rng, cosine, sphere};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BakeSettings {
     /// Rays per probe in all.
     pub probe_samples: u32,
+    /// Rays per lightmap texel in all.
+    pub lightmap_samples: u32,
     /// Bounces after the first hit.
     pub bounces: u32,
     /// The rays come in this many passes, each publishing a result.
     pub passes: u32,
+    /// Lightmap texels along a world unit, and the largest atlas side.
+    pub texels_per_unit: f32,
+    pub max_lightmap_size: u32,
 }
 
 impl Default for BakeSettings {
     fn default() -> Self {
-        BakeSettings { probe_samples: 512, bounces: 2, passes: 4 }
+        BakeSettings {
+            probe_samples: 512,
+            lightmap_samples: 256,
+            bounces: 2,
+            passes: 4,
+            texels_per_unit: 8.0,
+            max_lightmap_size: 1024,
+        }
     }
 }
 
@@ -55,8 +68,24 @@ struct GridSums {
     probes: Vec<ProbeSum>,
 }
 
+/// Sums of one lightmap texel: light arriving over the cosine lobe, rays, rays that hit the back of a surface (the
+/// texel is inside geometry), and the direct light of baked lights.
+#[derive(Clone, Copy, Default)]
+struct TexelSum {
+    sum: [f64; 3],
+    rays: u32,
+    back: u32,
+    direct: [f32; 3],
+}
+
+struct LightmapSums {
+    layout: LightmapLayout,
+    texels: Vec<TexelSum>,
+}
+
 struct State {
     grids: Vec<GridSums>,
+    lightmaps: Option<LightmapSums>,
     /// Passes done.
     pass: u32,
     result: Option<(u32, Arc<LightingData>)>,
@@ -81,8 +110,13 @@ pub struct BakeJob {
 }
 
 impl BakeJob {
-    /// Starts baking `volumes` of `scene` on a background thread.
-    pub fn start(scene: BakeScene, volumes: &[VolumeSpec], settings: BakeSettings) -> BakeJob {
+    /// Starts baking `volumes` of `scene` and lightmaps for `lightmapped` renderers on a background thread.
+    pub fn start(
+        scene: BakeScene,
+        volumes: &[VolumeSpec],
+        lightmapped: &[LightmapTarget],
+        settings: BakeSettings,
+    ) -> BakeJob {
         let grids = volumes
             .iter()
             .map(|v| {
@@ -95,14 +129,21 @@ impl BakeJob {
                 }
             })
             .collect();
+        let lightmaps = (!lightmapped.is_empty()).then(|| {
+            let layout = layout(lightmapped, settings.texels_per_unit, settings.max_lightmap_size);
+            let texels = vec![TexelSum::default(); layout.texels.len()];
+            LightmapSums { layout, texels }
+        });
+        let passes = settings.passes.max(1);
         let shared = Arc::new(Shared {
             scene,
             settings: BakeSettings {
-                passes: settings.passes.max(1),
-                probe_samples: settings.probe_samples.max(settings.passes.max(1)),
+                passes,
+                probe_samples: settings.probe_samples.max(passes),
+                lightmap_samples: settings.lightmap_samples.max(passes),
                 ..settings
             },
-            state: Mutex::new(State { grids, pass: 0, result: None }),
+            state: Mutex::new(State { grids, lightmaps, pass: 0, result: None }),
             cancel: AtomicBool::new(false),
             running: AtomicBool::new(false),
             progress: AtomicU32::new(0),
@@ -183,85 +224,82 @@ impl Drop for BakeJob {
 
 fn run(shared: &Shared) {
     let settings = shared.settings;
-    let per_pass = settings.probe_samples / settings.passes;
     loop {
-        let (pass, mut grids) = {
+        let (pass, mut grids, mut lightmaps) = {
             let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.pass >= settings.passes {
                 break;
             }
-            (s.pass, std::mem::take(&mut s.grids))
+            (s.pass, std::mem::take(&mut s.grids), s.lightmaps.take())
         };
-        let total: usize = grids.iter().map(|g| g.probes.len()).sum::<usize>() * settings.passes as usize;
-        let done_before = grids.iter().map(|g| g.probes.len()).sum::<usize>() * pass as usize;
-        let finished = AtomicUsize::new(0);
+        let probes: usize = grids.iter().map(|g| g.probes.len()).sum();
+        let texels = lightmaps.as_ref().map_or(0, |l| l.texels.len());
+        let per_pass = probes + texels;
+        let progress =
+            Progress { done: AtomicUsize::new(per_pass * pass as usize), total: per_pass * settings.passes as usize };
         let mut complete = true;
         for (gi, g) in grids.iter_mut().enumerate() {
-            if !trace_grid(shared, g, gi, pass, per_pass, &finished, done_before, total) {
+            if !trace_grid(shared, g, gi, pass, &progress) {
                 complete = false;
                 break;
             }
         }
+        if complete && let Some(l) = lightmaps.as_mut() {
+            complete = trace_texels(shared, l, pass, &progress);
+        }
         let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if complete {
             s.pass = pass + 1;
-            let data = LightingData { probe_grids: grids.iter().map(finish_grid).collect() };
+            let mut data = LightingData { probe_grids: grids.iter().map(finish_grid).collect(), ..Default::default() };
+            if let Some(l) = &lightmaps {
+                finish_lightmaps(l, &mut data);
+            }
             s.result = Some((s.pass, Arc::new(data)));
-            s.grids = grids;
-        } else {
-            // Cancelled mid-pass: the partial pass is dropped (a resume traces it again).
-            s.grids = grids;
-            break;
         }
-        if shared.cancel.load(Ordering::SeqCst) {
+        // Cancelled mid-pass: the partial pass was dropped (a resume traces it again).
+        s.grids = grids;
+        s.lightmaps = lightmaps;
+        if !complete || shared.cancel.load(Ordering::SeqCst) {
             break;
         }
     }
     shared.running.store(false, Ordering::SeqCst);
 }
 
-/// One pass over grid `g` on all cores. False when cancelled (the grid's sums of this pass are then undone).
-#[allow(clippy::too_many_arguments)]
-fn trace_grid(
-    shared: &Shared,
-    g: &mut GridSums,
-    grid_index: usize,
-    pass: u32,
-    rays: u32,
-    finished: &AtomicUsize,
-    done_before: usize,
+/// Units (probes, texels) done so far of all passes.
+struct Progress {
+    done: AtomicUsize,
     total: usize,
-) -> bool {
-    let snapshot: Vec<ProbeSum> = g.probes.clone();
-    let positions: Vec<Vec3> = {
-        let c = g.grid.counts;
-        (0..c[2])
-            .flat_map(|k| (0..c[1]).flat_map(move |j| (0..c[0]).map(move |i| (i, j, k))))
-            .map(|(i, j, k)| g.grid.position(i, j, k))
-            .collect()
-    };
+}
+
+impl Progress {
+    fn add(&self, shared: &Shared) {
+        let d = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        shared.progress.store((d * 1000 / self.total.max(1)).min(1000) as u32, Ordering::Relaxed);
+    }
+}
+
+/// `work(i)` for every i < n on all cores. None when cancelled before all were done.
+fn parallel<T: Send>(
+    shared: &Shared,
+    n: usize,
+    progress: &Progress,
+    work: impl Fn(usize) -> T + Sync,
+) -> Option<Vec<T>> {
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).max(1);
-    let results: Vec<Vec<(usize, ProbeSum)>> = std::thread::scope(|scope| {
+    let results: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
                     let mut out = Vec::new();
-                    loop {
-                        if shared.cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    while !shared.cancel.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= positions.len() {
+                        if i >= n {
                             break;
                         }
-                        let mut p = g.probes[i];
-                        let seed = ((grid_index as u64) << 40) ^ ((i as u64) << 16) ^ pass as u64;
-                        trace_probe(&shared.scene, positions[i], &mut p, pass, rays, shared.settings, seed);
-                        out.push((i, p));
-                        let f = finished.fetch_add(1, Ordering::Relaxed) + 1;
-                        let pm = ((done_before + f) * 1000 / total.max(1)) as u32;
-                        shared.progress.store(pm.min(1000), Ordering::Relaxed);
+                        out.push((i, work(i)));
+                        progress.add(shared);
                     }
                     out
                 })
@@ -269,17 +307,120 @@ fn trace_grid(
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
-    if shared.cancel.load(Ordering::SeqCst) {
-        let all: usize = results.iter().map(Vec::len).sum();
-        if all < positions.len() {
-            g.probes = snapshot;
-            return false;
+    if results.iter().map(Vec::len).sum::<usize>() < n {
+        return None;
+    }
+    let mut all: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (i, v) in results.into_iter().flatten() {
+        all[i] = Some(v);
+    }
+    Some(all.into_iter().map(|v| v.expect("traced")).collect())
+}
+
+/// One pass over grid `g`. False when cancelled (its sums stay as before the pass).
+fn trace_grid(shared: &Shared, g: &mut GridSums, grid_index: usize, pass: u32, progress: &Progress) -> bool {
+    let rays = shared.settings.probe_samples / shared.settings.passes;
+    let c = g.grid.counts;
+    let positions: Vec<Vec3> = (0..c[2])
+        .flat_map(|k| (0..c[1]).flat_map(move |j| (0..c[0]).map(move |i| (i, j, k))))
+        .map(|(i, j, k)| g.grid.position(i, j, k))
+        .collect();
+    let probes = &g.probes;
+    let traced = parallel(shared, positions.len(), progress, |i| {
+        let mut p = probes[i];
+        let seed = ((grid_index as u64) << 40) ^ ((i as u64) << 16) ^ pass as u64;
+        trace_probe(&shared.scene, positions[i], &mut p, pass, rays, shared.settings, seed);
+        p
+    });
+    match traced {
+        Some(p) => {
+            g.probes = p;
+            true
         }
+        None => false,
     }
-    for (i, p) in results.into_iter().flatten() {
-        g.probes[i] = p;
+}
+
+/// One pass over the lightmap texels. False when cancelled (their sums stay as before the pass).
+fn trace_texels(shared: &Shared, l: &mut LightmapSums, pass: u32, progress: &Progress) -> bool {
+    let rays = shared.settings.lightmap_samples / shared.settings.passes;
+    let (points, sums) = (&l.layout.texels, &l.texels);
+    let scene = &shared.scene;
+    let traced = parallel(shared, points.len(), progress, |i| {
+        let t = points[i];
+        let mut s = sums[i];
+        let mut rng = Rng::new(((i as u64) << 20) ^ pass as u64 ^ 0x5bd1_e995);
+        // A little off the surface (rays from a texel at a wall must not start behind it).
+        let origin = t.position + t.normal * (t.size * 0.25).clamp(1e-3, 0.05);
+        if pass == 0 {
+            s.direct = scene.direct(origin, t.normal, true);
+        }
+        for _ in 0..rays {
+            let d = cosine(t.normal, rng.float(), rng.float());
+            s.rays += 1;
+            match scene.radiance(origin, d, shared.settings.bounces.saturating_sub(1), &mut rng) {
+                Some(c) => {
+                    for (k, v) in c.iter().enumerate() {
+                        s.sum[k] += *v as f64;
+                    }
+                }
+                None => s.back += 1,
+            }
+        }
+        s
+    });
+    match traced {
+        Some(t) => {
+            l.texels = t;
+            true
+        }
+        None => false,
     }
-    true
+}
+
+/// The lightmap atlases from the sums: bounced light smoothed, direct light added, texels inside geometry (a third
+/// of their rays hit the backs of surfaces) and the empty texels around charts filled from their neighbours.
+fn finish_lightmaps(l: &LightmapSums, data: &mut LightingData) {
+    for (a, &size) in l.layout.sizes.iter().enumerate() {
+        let n = (size[0] * size[1]) as usize;
+        let mut light = vec![[0.0f32; 3]; n];
+        let mut valid = vec![false; n];
+        let mut points: Vec<Option<(Vec3, Vec3, f32)>> = vec![None; n];
+        let mut direct = vec![[0.0f32; 3]; n];
+        for (t, s) in l.layout.texels.iter().zip(&l.texels).filter(|(t, _)| t.atlas as usize == a) {
+            let i = (t.y * size[0] + t.x) as usize;
+            if s.rays == 0 || s.back as f32 > s.rays as f32 / 3.0 {
+                continue;
+            }
+            light[i] = s.sum.map(|v| (v / s.rays as f64) as f32);
+            direct[i] = s.direct;
+            valid[i] = true;
+            points[i] = Some((t.position, t.normal, t.size));
+        }
+        smooth(size, &mut light, &valid, &points);
+        for ((l, d), v) in light.iter_mut().zip(&direct).zip(&valid) {
+            if *v {
+                for k in 0..3 {
+                    l[k] += d[k];
+                }
+            }
+        }
+        dilate(size, &mut light, &mut valid);
+        data.lightmaps.push(Lightmap { width: size[0], height: size[1], texels: light });
+    }
+    data.renderers = l.layout.entries.clone();
+    data.mesh_uvs = l
+        .layout
+        .unwraps
+        .iter()
+        .map(|(mesh, u)| LightmapUvs {
+            mesh: mesh.clone(),
+            remap: u.remap.clone(),
+            indices: u.indices.clone(),
+            uv2: u.uv2.iter().map(|v| [v.x, v.y]).collect(),
+        })
+        .collect();
+    data.mesh_uvs.sort_by(|a, b| a.mesh.cmp(&b.mesh));
 }
 
 /// `rays` more rays for the probe at `pos` (stratified over the sphere, jittered per pass).

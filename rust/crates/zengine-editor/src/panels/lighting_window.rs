@@ -2,7 +2,8 @@
 //! (`Scene::settings`), reflection probes, and baked global illumination (FR-GFX-09). Its content is
 //! `build_lighting_ui` in `settings_uitk`.
 //!
-//! Generate Lighting traces the scene's probe volumes on background threads ([`zengine_gi::BakeJob`]); every pass
+//! Generate Lighting traces the scene's probe volumes and the lightmaps of its static objects on background threads
+//! ([`zengine_gi::BakeJob`]); every pass
 //! writes `<scene folder>/<scene name>/LightingData.lighting` and points the scene at it, so the views show the
 //! lighting getting better while it bakes. A cancelled bake resumes where it stopped.
 
@@ -56,22 +57,31 @@ impl EditorApp {
             return;
         }
         let volumes = self.probe_volume_specs();
-        if volumes.is_empty() {
-            self.set_status("No probe volume to bake: add a ProbeVolume (Add Component > ProbeVolume)", 2);
-            return;
-        }
-        let bake_scene = {
+        let (bake_scene, lightmapped) = {
             let e = self.engine.clone();
             let scene = e.scene().borrow();
-            BakeScene::from_scene(&mut e.db().borrow_mut(), &scene)
+            let mut db = e.db().borrow_mut();
+            (BakeScene::from_scene(&mut db, &scene), zengine_gi::lightmap_targets(&mut db, &scene))
         };
+        if volumes.is_empty() && lightmapped.is_empty() {
+            self.set_status(
+                "Nothing to bake: mark static objects Contribute GI (lightmaps) or add a ProbeVolume (light probes)",
+                2,
+            );
+            return;
+        }
         let (dir, stem) = match scene_path.rsplit_once('/') {
             Some((d, f)) => (d.to_string(), f.trim_end_matches(".scene").to_string()),
             None => (String::new(), scene_path.trim_end_matches(".scene").to_string()),
         };
         self.lighting_window.target = format!("{dir}/{stem}/LightingData.lighting");
-        self.lighting_window.job = Some(BakeJob::start(bake_scene, &volumes, self.lighting_window.settings));
-        zengine_core::log_info!("Generating lighting: {} probe volume(s)", volumes.len());
+        self.lighting_window.job =
+            Some(BakeJob::start(bake_scene, &volumes, &lightmapped, self.lighting_window.settings));
+        zengine_core::log_info!(
+            "Generating lighting: {} probe volume(s), {} lightmapped renderer(s)",
+            volumes.len(),
+            lightmapped.len()
+        );
     }
 
     /// Writes the latest pass of the running bake and points the scene at it (called every frame).
