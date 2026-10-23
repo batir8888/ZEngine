@@ -154,17 +154,19 @@ impl Renderer {
 
     fn create_probe_array(&self, size: u32) -> ProbeArray {
         let mips = size.ilog2() + 1;
+        // Drawn and sampled as sRGB: an sRGB texture where views cannot reinterpret (OpenGL).
+        let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("reflection probes"),
             size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 6 * SLOTS as u32 },
             mip_level_count: mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: COLOR_FORMAT,
+            format: if view_formats { COLOR_FORMAT } else { COLOR_SRGB },
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[COLOR_SRGB],
+            view_formats: if view_formats { &[COLOR_SRGB] } else { &[] },
         });
         let view = View::new(texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(COLOR_SRGB),

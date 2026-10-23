@@ -625,6 +625,8 @@ pub struct Renderer {
     /// The depth of the last view that drew particles (its depth view, view-projection, size): Collide with Depth
     /// Buffer reads it in the next simulation.
     pub(crate) vfx_depth: Option<(View, Mat4, u32, u32)>,
+    /// The device runs on OpenGL (the fallback API: no shadows).
+    opengl: bool,
     /// GrabPass textures by name: (texture, sampled view, format, width, height).
     grab_textures: HashMap<String, (wgpu::Texture, View, wgpu::TextureFormat, u32, u32)>,
     /// The main target of the view being drawn (format, width, height): what grabs copy.
@@ -801,7 +803,7 @@ impl Renderer {
         };
         Ok(Renderer {
             programs,
-            pipelines: PipelineCache::default(),
+            pipelines: PipelineCache::new(wgpu::DownlevelFlags::all() - gpu.adapter.get_downlevel_capabilities().flags),
             uniforms: Arena::uniforms(device),
             streams: Arena::vertices(device),
             bind_groups: FastMap::default(),
@@ -858,6 +860,7 @@ impl Renderer {
             main_draws: Vec::new(),
             vfx_sorts: Vec::new(),
             vfx_depth: None,
+            opengl: gpu.adapter.get_info().backend == wgpu::Backend::Gl,
             grab_textures: HashMap::new(),
             grab_target: (COLOR_SRGB, 1, 1),
             grab_points: Vec::new(),
@@ -1049,7 +1052,8 @@ impl Renderer {
             return self.render_texture(tex);
         }
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-        self.textures.get_or(tex, || resources::upload_texture(device, queue, tex))
+        let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        self.textures.get_or(tex, || resources::upload_texture(device, queue, tex, view_formats))
     }
 
     /// The GPU texture of render texture `tex` (black while a camera draws into it).
@@ -1058,7 +1062,8 @@ impl Renderer {
         if key == self.drawing_into {
             let black = self.black_texture.clone();
             let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-            return self.textures.get_or(&black, || resources::upload_texture(device, queue, &black));
+            let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+            return self.textures.get_or(&black, || resources::upload_texture(device, queue, &black, view_formats));
         }
         if let Some(r) = self.render_textures.get(&key).filter(|r| r.asset.strong_count() > 0) {
             return Some(r.gpu.clone());
@@ -1492,11 +1497,16 @@ impl Renderer {
                     pipeline: pipeline.clone(),
                     bind_group: bg.clone(),
                     offsets: offsets.clone(),
-                    vbs: smallvec![(g.vb.clone(), 0), (ivb.clone(), ioff)],
+                    // The group's instances from the buffer offset, not from a first instance (OpenGL reads per
+                    // instance data from instance 0 whatever the draw's first instance).
+                    vbs: smallvec![
+                        (g.vb.clone(), 0),
+                        (ivb.clone(), ioff + (i * std::mem::size_of::<InstanceData>()) as u64)
+                    ],
                     ib: Some(g.ib.clone()),
                     count: g.index_count,
                     first: 0,
-                    instances: i as u32..(i + n) as u32,
+                    instances: 0..n as u32,
                     scissor: None,
                 });
                 i += n;
@@ -1693,7 +1703,8 @@ impl Renderer {
                 color: Color::rgba(l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity, 1.0),
                 range: l.range,
                 cos_half: (l.spot_angle * 0.5 * DEG2RAD).cos(),
-                shadows: l.shadows,
+                // OpenGL draws without shadows (its shadow maps read back inconsistently).
+                shadows: l.shadows && !self.opengl,
                 strength: l.shadow_strength,
                 bias: l.shadow_bias,
                 spot_half: clamp(l.spot_angle * 0.5, 0.5, 85.0) * DEG2RAD,
@@ -3424,8 +3435,10 @@ impl Renderer {
         {
             return view.clone();
         }
-        // The sRGB main target is an RGBA8 texture drawn through its sRGB view: copied as RGBA8, sampled as sRGB.
-        let base = if format == COLOR_SRGB { COLOR_FORMAT } else { format };
+        // The sRGB main target is an RGBA8 texture drawn through its sRGB view: copied as RGBA8, sampled as sRGB
+        // (on OpenGL, without views of other formats, it is an sRGB texture).
+        let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+        let base = if format == COLOR_SRGB && view_formats { COLOR_FORMAT } else { format };
         let views = [COLOR_SRGB];
         let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(name),
@@ -3435,7 +3448,7 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format: base,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: if format == COLOR_SRGB { &views } else { &[] },
+            view_formats: if base != format { &views } else { &[] },
         });
         let view =
             View::new(tex.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() }));

@@ -62,17 +62,21 @@ pub enum GraphicsApi {
     D3D12,
     Vulkan,
     Metal,
+    /// OpenGL (desktop) or OpenGL ES through EGL / WGL: the fallback for machines without the others.
+    OpenGL,
 }
+
+const ALL_APIS: [GraphicsApi; 4] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::Metal, GraphicsApi::OpenGL];
 
 impl GraphicsApi {
     /// The APIs of this platform, in the default priority order.
     pub fn supported() -> Vec<GraphicsApi> {
         if cfg!(windows) {
-            vec![GraphicsApi::D3D12, GraphicsApi::Vulkan]
+            vec![GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL]
         } else if cfg!(target_vendor = "apple") {
             vec![GraphicsApi::Metal]
         } else {
-            vec![GraphicsApi::Vulkan]
+            vec![GraphicsApi::Vulkan, GraphicsApi::OpenGL]
         }
     }
 
@@ -81,6 +85,7 @@ impl GraphicsApi {
             GraphicsApi::D3D12 => "Direct3D 12",
             GraphicsApi::Vulkan => "Vulkan",
             GraphicsApi::Metal => "Metal",
+            GraphicsApi::OpenGL => "OpenGL",
         }
     }
 
@@ -90,11 +95,12 @@ impl GraphicsApi {
             GraphicsApi::D3D12 => "d3d12",
             GraphicsApi::Vulkan => "vulkan",
             GraphicsApi::Metal => "metal",
+            GraphicsApi::OpenGL => "opengl",
         }
     }
 
     pub fn from_key(key: &str) -> Option<GraphicsApi> {
-        [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::Metal].into_iter().find(|g| g.key() == key)
+        ALL_APIS.into_iter().find(|g| g.key() == key)
     }
 
     pub fn backend(self) -> wgpu::Backend {
@@ -102,11 +108,12 @@ impl GraphicsApi {
             GraphicsApi::D3D12 => wgpu::Backend::Dx12,
             GraphicsApi::Vulkan => wgpu::Backend::Vulkan,
             GraphicsApi::Metal => wgpu::Backend::Metal,
+            GraphicsApi::OpenGL => wgpu::Backend::Gl,
         }
     }
 
     pub fn from_backend(b: wgpu::Backend) -> Option<GraphicsApi> {
-        [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::Metal].into_iter().find(|g| g.backend() == b)
+        ALL_APIS.into_iter().find(|g| g.backend() == b)
     }
 }
 
@@ -203,7 +210,23 @@ impl Gpu {
 
     /// A device without a window (tools, tests, headless runs).
     pub fn headless() -> Result<Arc<Gpu>, String> {
-        Self::new(Self::new_instance(), None)
+        match Self::new(Self::new_instance(), None) {
+            // Without D3D12 / Vulkan / Metal: OpenGL.
+            Err(e) if std::env::var_os("WGPU_BACKEND").is_none() => {
+                Self::headless_api(GraphicsApi::OpenGL).map_err(|gl| format!("{e}; OpenGL: {gl}"))
+            }
+            r => r,
+        }
+    }
+
+    /// A device without a window on `api` (tools, tests).
+    pub fn headless_api(api: GraphicsApi) -> Result<Arc<Gpu>, String> {
+        let ray_tracing = RAY_TRACING.load(Ordering::Relaxed);
+        Self::new_with(
+            wgpu::Instance::new(instance_descriptor(Some(api.backend().into()), ray_tracing)),
+            None,
+            ray_tracing,
+        )
     }
 
     /// A device without a window with ray queries when the adapter has them (tests).

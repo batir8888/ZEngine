@@ -68,6 +68,9 @@ pub struct ProjectSettings {
     pub shadow_cascades: i32,
     /// Distance from the camera the cascades cover.
     pub shadow_distance: f32,
+    /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
+    /// default order.
+    pub graphics_apis: Vec<String>,
     /// Ray tracing: GPU devices are made with ray queries (DX12 or Vulkan) for compute kernels that trace rays
     /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
     /// Read when the editor or the player starts.
@@ -105,6 +108,7 @@ impl Default for ProjectSettings {
             shadow_cascades: 4,
             shadow_distance: 150.0,
             ray_tracing: false,
+            graphics_apis: Vec::new(),
             layer_names: Self::default_layer_names(),
             collision_matrix: Self::default_collision_matrix(),
         }
@@ -136,7 +140,7 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 
 impl ProjectSettings {
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 28] = [
+    pub const KEYS: [&'static str; 29] = [
         "productName",
         "companyName",
         "version",
@@ -163,6 +167,7 @@ impl ProjectSettings {
         "shadowCascades",
         "shadowDistance",
         "rayTracing",
+        "graphicsApis",
         "layers",
         "collisionMatrix",
     ];
@@ -290,6 +295,9 @@ impl ProjectSettings {
         if self.ray_tracing {
             j.insert("rayTracing".into(), json!(true));
         }
+        if !self.graphics_apis.is_empty() {
+            j.insert("graphicsApis".into(), json!(self.graphics_apis));
+        }
         let names: Map<String, Json> = self
             .layer_names
             .iter()
@@ -325,6 +333,7 @@ impl ProjectSettings {
             ("shadowCascades", json!(self.shadow_cascades)),
             ("shadowDistance", f(self.shadow_distance)),
             ("rayTracing", json!(self.ray_tracing)),
+            ("graphicsApis", json!(self.graphics_apis)),
         ];
         for (k, v) in rest {
             m.entry(k).or_insert(v);
@@ -417,6 +426,11 @@ impl ProjectSettings {
         s.shadow_cascades = get_i32(j, "shadowCascades", s.shadow_cascades).clamp(1, 4);
         s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
         s.ray_tracing = get_bool(j, "rayTracing", false);
+        s.graphics_apis = j
+            .get("graphicsApis")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
         if let Some(m) = j.get("layers").and_then(Json::as_object) {
             s.layer_names = std::array::from_fn(|_| String::new());
             for (k, v) in m {

@@ -6,7 +6,7 @@
 
 | Слой | Технология |
 |---|---|
-| Ядро движка, рендеринг, физика, аудио, редактор | **Rust** (cargo-воркспейс `rust/`), wgpu (Direct3D 12 / Vulkan / Metal), собственный UI Toolkit (редактор) |
+| Ядро движка, рендеринг, физика, аудио, редактор | **Rust** (cargo-воркспейс `rust/`), wgpu (Direct3D 12 / Vulkan / Metal / OpenGL), собственный UI Toolkit (редактор) |
 | Шейдеры | HLSL → DXC (SPIR-V) → naga |
 | Скриптинг | **C# 14 на .NET 10 / CoreCLR** (Mono не используется), компиляция Roslyn прямо в редакторе |
 | Физика | Rapier (3D и 2D) |
@@ -63,7 +63,7 @@
 
 ## Требования
 
-* Windows 10/11 x64 с GPU Direct3D 12 или Vulkan (основная платформа); Linux и macOS собираются, но пока не проверены
+* Windows 10/11 x64 с GPU Direct3D 12 или Vulkan (основная платформа; без них — OpenGL, пока без теней); Linux и macOS собираются, но пока не проверены
 * Rust 1.99.1 (`rustup`), .NET 10 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Linux](#linux)

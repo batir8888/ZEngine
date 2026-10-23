@@ -28,7 +28,7 @@ use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_ca
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
-use zengine_render::{Gpu, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_render::{Gpu, GraphicsApi, RenderTarget, Renderer, UiDrawData, ViewParams};
 
 pub use args::{Args, is_server_build};
 pub use signals::{request_stop, reset_stop, stop_requested};
@@ -303,15 +303,20 @@ impl FpsMeter {
     }
 }
 
-/// A window with a renderer presenting to it.
+/// A window with a renderer presenting to it, on the first of the project's graphics APIs that works (the
+/// platform's order when the project sets none).
 fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
     let (w, h) = (args.width.max(1) as u32, args.height.max(1) as u32);
     let window = Window::create("ZEngine Player", w, h, true).map_err(|e| format!("Failed to create window: {e}"))?;
-    let instance = Gpu::new_instance();
-    let surface = instance
-        .create_surface(window.native().clone())
-        .map_err(|e| format!("Cannot create the window surface: {e}"))?;
-    let gpu = Gpu::new(instance, Some(&surface))?;
+    let keys = zengine_engine::ProjectSettings::read(&args.project).graphics_apis;
+    let mut order: Vec<GraphicsApi> = keys.iter().filter_map(|k| GraphicsApi::from_key(k.trim())).collect();
+    order.retain(|g| GraphicsApi::supported().contains(g));
+    if order.is_empty() {
+        order = GraphicsApi::supported();
+    }
+    let (gpu, surface) = Gpu::with_priority(&order, |instance| {
+        instance.create_surface(window.native().clone()).map_err(|e| format!("Cannot create the window surface: {e}"))
+    })?;
     let mut renderer = Renderer::new(gpu)?;
     renderer.set_surface(Some(surface), window.width(), window.height());
     Ok((window, renderer))

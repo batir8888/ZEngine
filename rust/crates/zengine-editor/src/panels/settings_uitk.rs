@@ -813,6 +813,20 @@ impl EditorApp {
         );
         f.end();
 
+        // The graphics APIs the game tries, in order (the editor's own are in Preferences).
+        f.begin_section("Graphics APIs", false);
+        f.text_in(
+            "Order",
+            |a| a.engine.settings().graphics_apis.join(", "),
+            |a, v| {
+                a.engine.settings_mut().graphics_apis =
+                    v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+            },
+            true,
+        );
+        f.note("d3d12, vulkan, metal, opengl; empty: the platform's order (Windows: d3d12, vulkan, opengl).");
+        f.end();
+
         // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
         f.begin_section("Ray Tracing", true);
         f.bool(
