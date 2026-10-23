@@ -430,6 +430,117 @@ PartOut VSParticle(PartIn i) {
 }
 float4 PSParticle(PartOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) * i.col; }
 
+// ---- sprites and tiles lit by 2D lights (FR-GFX-16) ----
+// Light2DCB lists the lights of the view; the batch's ObjectCB tint carries x: sorting layer index, y: shadow
+// caster id of the sprite when it does not shadow itself (0: none), z: 1 with a normal map (normalTex).
+cbuffer Light2DCB : register(b5) {
+    float4 l2dCount;        // x lights, y shadow map bins
+    float4 l2dLit;          // sorting layers some light targets, 8 bits per component (layers 0..31)
+    float4 l2dPos[16];      // xy position, z height for normal mapping (<= 0: none), w type (2 sprite, 3 point, 4 global)
+    float4 l2dColor[16];    // rgb colour * intensity, w shadow map row (< 0: no shadows)
+    float4 l2dShape[16];    // point: inner, outer radius, cos(inner half angle), cos(outer half angle);
+                            // sprite: half width, half height, cookie slot
+    float4 l2dDir[16];      // xy axis (point: cone direction; sprite: x axis), z falloff exponent, w shadow intensity
+    float4 l2dLayers[16];   // sorting layers the light targets, 8 bits per component
+};
+// Per light row, per angle bin: nearest occluder distance / outer radius, its caster id (read with Load).
+Texture2D<float2> l2dShadow : register(t27);
+Texture2D l2dCookie0 : register(t28);
+Texture2D l2dCookie1 : register(t29);
+Texture2D l2dCookie2 : register(t30);
+Texture2D l2dCookie3 : register(t31);
+struct SpriteIn { float3 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 axis : TEXCOORD1; };
+struct SpriteOut {
+    float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 axis : TEXCOORD1; float3 wpos : TEXCOORD2;
+};
+SpriteOut VSSprite(SpriteIn i) {
+    SpriteOut o;
+    o.pos = mul(float4(i.pos, 1.0), viewProj);
+    o.uv = i.uv;
+    o.col = i.col;
+    o.axis = i.axis;
+    o.wpos = i.pos;
+    return o;
+}
+// Bit `layer` of a mask with 8 bits per component.
+bool L2DBit(float4 mask, float layer) {
+    int l = (int)layer;
+    float c = mask[clamp(l / 8, 0, 3)];
+    return fmod(floor(c / exp2((float)(l % 8))), 2.0) >= 1.0;
+}
+float L2DShadow(int k, float2 d, float r, float caster) {
+    float bins = l2dCount.y;
+    float u = (atan2(d.y, d.x) / 6.2831853 + 0.5) * bins;
+    float dist = r / max(l2dShape[k].y, 1e-4);
+    int row = (int)l2dColor[k].w;
+    float s = 0.0;
+    [unroll] for (int t = -1; t <= 1; t++) {
+        int bin = ((int)floor(u) + t + (int)bins) % (int)bins;
+        float2 m = l2dShadow.Load(int3(bin, row, 0));
+        bool own = caster > 0.5 && abs(m.y - caster) < 0.5;
+        s += (!own && dist > m.x + 0.01) ? 1.0 : 0.0;
+    }
+    return s / 3.0;
+}
+float4 L2DCookie(float slot, float2 uv) {
+    if (slot < 0.5) return l2dCookie0.Sample(samUI, uv);
+    if (slot < 1.5) return l2dCookie1.Sample(samUI, uv);
+    if (slot < 2.5) return l2dCookie2.Sample(samUI, uv);
+    return l2dCookie3.Sample(samUI, uv);
+}
+// The light reaching a point of sorting layer `layer` with normal N (z toward the viewer).
+float3 Light2DAt(float3 wpos, float3 N, bool normalMapped, float layer, float caster) {
+    float3 sum = 0.0;
+    int n = (int)l2dCount.x;
+    for (int k = 0; k < n; k++) {
+        if (!L2DBit(l2dLayers[k], layer)) continue;
+        float type = l2dPos[k].w;
+        float3 col = l2dColor[k].rgb;
+        if (type > 3.5) {   // global
+            sum += col;
+            continue;
+        }
+        float2 d = wpos.xy - l2dPos[k].xy;
+        float att = 0.0;
+        if (type > 2.5) {   // point
+            float r = length(d);
+            float inner = l2dShape[k].x;
+            float outer = max(l2dShape[k].y, inner + 1e-4);
+            att = pow(1.0 - saturate((r - inner) / (outer - inner)), l2dDir[k].z);
+            float c = r > 1e-4 ? dot(d / r, l2dDir[k].xy) : 1.0;
+            att *= saturate((c - l2dShape[k].w) / max(l2dShape[k].z - l2dShape[k].w, 1e-4));
+            if (l2dColor[k].w >= 0.0 && att > 0.0) att *= 1.0 - l2dDir[k].w * L2DShadow(k, d, r, caster);
+        } else {            // sprite: its cookie over the light's rectangle
+            float2 ax = l2dDir[k].xy;
+            float2 ay = float2(-ax.y, ax.x);
+            float2 uv = float2(dot(d, ax) / l2dShape[k].x, -dot(d, ay) / l2dShape[k].y) * 0.5 + 0.5;
+            if (any(uv < 0.0) || any(uv > 1.0)) continue;
+            float4 ck = L2DCookie(l2dShape[k].z, uv);
+            col *= ck.rgb * ck.a;
+            att = 1.0;
+        }
+        float h = l2dPos[k].z;
+        if (normalMapped && h > 0.0) att *= saturate(dot(N, normalize(float3(-d, h))));
+        sum += col * att;
+    }
+    return sum;
+}
+float4 PSSprite(SpriteOut i) : SV_Target {
+    float4 c = albedoTex.Sample(samUI, i.uv) * i.col;
+    if (l2dCount.x < 0.5 || !L2DBit(l2dLit, tint.x)) return c;   // a layer no 2D light targets stays unlit
+    bool normalMapped = tint.z > 0.5;
+    float3 N = float3(0.0, 0.0, 1.0);
+    if (normalMapped) {
+        // The normal map is in the sprite's space (x right, y up, flips mirror it): into the 2D world frame.
+        float3 n = normalTex.Sample(samUI, i.uv).xyz * 2.0 - 1.0;
+        float2 right = normalize(i.axis.xy);
+        float2 up = float2(-right.y, right.x);
+        N = normalize(float3(right * (n.x * i.axis.z) + up * (n.y * i.axis.w), max(n.z, 0.0)));
+    }
+    c.rgb *= Light2DAt(i.wpos, N, normalMapped, tint.x, tint.y);
+    return c;
+}
+
 // ---- UI (pixel coordinates, colours are already linear) ----
 // Batched like Unity's UI Toolkit: one draw samples up to 8 textures (the vertex picks one, 255: untextured) and
 // clips to a per-vertex rectangle in target pixels, so texture and clip changes don't split draws.

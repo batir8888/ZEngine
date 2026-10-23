@@ -1,0 +1,38 @@
+using ZEngine.Interop;
+
+namespace ZEngine.Rendering.Universal
+{
+    // A light for sprites and tilemaps (Unity's Light2D). Without enabled 2D lights in view sprites are unlit; with
+    // some, a sorting layer that a light targets is lit by the sum of its lights and the others stay unlit.
+    public sealed class Light2D : Behaviour
+    {
+        // Parametric is not used and Freeform lights are not drawn.
+        public enum LightType { Parametric = 0, Freeform = 1, Sprite = 2, Point = 3, Global = 4 }
+        public enum NormalMapQuality { Fast = 0, Accurate = 1, Disabled = 2 }
+
+        public LightType lightType { get => (LightType)Native.GetInt(id, "lightType", 3); set => Native.SetInt(id, "lightType", (int)value); }
+        public Color color { get => Native.GetColor(id, "color"); set => Native.SetColor(id, "color", value); }
+        public float intensity { get => Native.GetFloat(id, "intensity", 1f); set => Native.SetFloat(id, "intensity", value); }
+        // Point lights: full intensity inside the inner radius and angle, fading out to the outer ones (degrees, the
+        // whole cone along the object's up axis; 360 = all around).
+        public float pointLightInnerRadius { get => Native.GetFloat(id, "pointLightInnerRadius"); set => Native.SetFloat(id, "pointLightInnerRadius", value); }
+        public float pointLightOuterRadius { get => Native.GetFloat(id, "pointLightOuterRadius", 1f); set => Native.SetFloat(id, "pointLightOuterRadius", value); }
+        public float pointLightInnerAngle { get => Native.GetFloat(id, "pointLightInnerAngle", 360f); set => Native.SetFloat(id, "pointLightInnerAngle", value); }
+        public float pointLightOuterAngle { get => Native.GetFloat(id, "pointLightOuterAngle", 360f); set => Native.SetFloat(id, "pointLightOuterAngle", value); }
+        public float falloffIntensity { get => Native.GetFloat(id, "falloffIntensity", 0.5f); set => Native.SetFloat(id, "falloffIntensity", value); }
+        // Sorting layer names, comma separated, or "All".
+        public string targetSortingLayers { get => Native.GetString(id, "targetSortingLayers"); set => Native.SetString(id, "targetSortingLayers", value); }
+        public bool shadowsEnabled { get => Native.GetBool(id, "shadowsEnabled"); set => Native.SetBool(id, "shadowsEnabled", value); }
+        public float shadowIntensity { get => Native.GetFloat(id, "shadowIntensity", 0.75f); set => Native.SetFloat(id, "shadowIntensity", value); }
+        public NormalMapQuality normalMapQuality { get => (NormalMapQuality)Native.GetInt(id, "normalMapQuality", 2); set => Native.SetInt(id, "normalMapQuality", (int)value); }
+        public float normalMapDistance { get => Native.GetFloat(id, "normalMapDistance", 3f); set => Native.SetFloat(id, "normalMapDistance", value); }
+    }
+
+    // Makes the object's shape cast 2D shadows from point lights with shadows enabled (its sprite's rectangle, or
+    // the shape path set in the scene).
+    public sealed class ShadowCaster2D : Behaviour
+    {
+        public bool castsShadows { get => Native.GetBool(id, "castsShadows", true); set => Native.SetBool(id, "castsShadows", value); }
+        public bool selfShadows { get => Native.GetBool(id, "selfShadows"); set => Native.SetBool(id, "selfShadows", value); }
+    }
+}

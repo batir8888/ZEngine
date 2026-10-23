@@ -69,6 +69,8 @@ const ALL: &[&str] = &[
     "UIToggle",
     "UISlider",
     "Script",
+    "Light2D",
+    "ShadowCaster2D",
 ];
 
 fn write(c: &mut dyn Component) -> Json {

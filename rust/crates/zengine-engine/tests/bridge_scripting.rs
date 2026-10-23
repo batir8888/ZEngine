@@ -409,6 +409,15 @@ public class CameraProbe : MonoBehaviour
         int first = probe.RenderProbe(), second = probe.RenderProbe();
         new GameObject("Cam6:" + probe.refreshMode + ":" + probe.size.y + ":" + probe.boxProjection + ":" + first + ":" + second
                        + ":" + (probe.gameObject.GetComponent<ReflectionProbe>() == probe) + ":" + probe.bounds.size.z);
+        var light2d = new GameObject("Light2D").AddComponent<ZEngine.Rendering.Universal.Light2D>();
+        light2d.lightType = ZEngine.Rendering.Universal.Light2D.LightType.Global;
+        light2d.pointLightOuterRadius = 4.5f;
+        light2d.targetSortingLayers = "Front, Back";
+        var caster = light2d.gameObject.AddComponent<ZEngine.Rendering.Universal.ShadowCaster2D>();
+        caster.selfShadows = true;
+        new GameObject("Cam7:" + light2d.lightType + ":" + light2d.pointLightOuterRadius + ":" + light2d.targetSortingLayers
+                       + ":" + caster.castsShadows + ":" + caster.selfShadows
+                       + ":" + (light2d.GetComponent<ZEngine.Rendering.Universal.ShadowCaster2D>() == caster));
     }
 }
 "#;
@@ -429,6 +438,7 @@ fn cameras(e: &Engine, root: &Path) {
         "Cam4:True",
         "Cam5:False:True",
         "Cam6:ViaScripting:5:True:1:2:True:6",
+        "Cam7:Global:4.5:Front, Back:True:True:True",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Cam")).collect::<Vec<_>>());
     }

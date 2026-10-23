@@ -6,6 +6,7 @@ mod cameras;
 mod draw_list;
 mod frame_debugger;
 mod lighting;
+mod lights2d;
 mod particles;
 mod precompile;
 mod probes;

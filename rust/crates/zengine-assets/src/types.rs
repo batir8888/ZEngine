@@ -197,6 +197,9 @@ pub struct Texture {
     pub sprite_border: [i32; 4],
     /// A render texture: no pixels here, cameras draw into its GPU target of `width` x `height`.
     pub render_target: bool,
+    /// Sprites: the normal map lit by 2D lights (the secondary texture `_NormalMap` of the .meta importer, a
+    /// texture reference; empty without one).
+    pub normal_map: String,
 }
 
 impl Default for Texture {
@@ -217,6 +220,7 @@ impl Default for Texture {
             mips: Vec::new(),
             sprite_border: [0; 4],
             render_target: false,
+            normal_map: String::new(),
         }
     }
 }

@@ -524,6 +524,8 @@ pub enum VertexKind {
     Line,
     /// Position, uv, colour (sprites, particles).
     Particle,
+    /// Position, uv, colour, sprite axis and flips (sprites and tiles lit by 2D lights).
+    Sprite,
     /// 2D position, uv, colour, clip rectangle, texture slot (batched UI).
     Ui,
 }
@@ -536,6 +538,8 @@ const UV2_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Floa
 const LINE_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
 const PARTICLE_ATTRS: [wgpu::VertexAttribute; 3] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
+const SPRITE_ATTRS: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
 const UI_ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32];
 
@@ -562,6 +566,7 @@ impl VertexKind {
             VertexKind::MeshLightmapped => vec![vertex(32, &MESH_ATTRS), vertex(8, &UV2_ATTRS)],
             VertexKind::Line => vec![vertex(28, &LINE_ATTRS)],
             VertexKind::Particle => vec![vertex(36, &PARTICLE_ATTRS)],
+            VertexKind::Sprite => vec![vertex(52, &SPRITE_ATTRS)],
             VertexKind::Ui => vec![vertex(52, &UI_ATTRS)],
         }
     }

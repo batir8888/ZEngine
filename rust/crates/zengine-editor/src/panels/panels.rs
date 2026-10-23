@@ -1999,6 +1999,16 @@ impl EditorApp {
         // Block compression (BC1, BC3 with alpha): a quarter to an eighth of the memory, faster to load.
         ui::combo("##compression", &mut s.compression, &["None", "Normal Quality (BC1 / BC3)"]);
         let s = *s;
+        if s.texture_type == TextureImportSettings::SPRITE {
+            // Secondary textures: the normal map 2D lights read (written to the .meta right away).
+            let mut normal = self.db().sprite_normal_map(r);
+            if self.asset_picker("Normal Map", &mut normal, "Texture") {
+                let ok = self.db().set_secondary_texture(&rec.path, "_NormalMap", &normal);
+                if !ok {
+                    self.set_status(&format!("Could not write the normal map of {}", rec.path), 0);
+                }
+            }
+        }
         let dirty = s != self.panels.tex_settings_applied;
         ui::begin_disabled(!dirty);
         if ui::button("Revert") {
