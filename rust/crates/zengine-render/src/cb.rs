@@ -149,6 +149,8 @@ pub struct SpriteLitVertex {
 
 /// Most 2D lights in a view (see `Light2DCB` in builtin.hlsl).
 pub const MAX_LIGHTS_2D: usize = 16;
+/// Points of all freeform 2D lights of a view (two per float4).
+pub const MAX_FREEFORM_POINTS_2D: usize = 256;
 
 /// The 2D lights of a view (b5).
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -161,6 +163,8 @@ pub struct Light2dCb {
     pub shape: [[f32; 4]; MAX_LIGHTS_2D],
     pub dir: [[f32; 4]; MAX_LIGHTS_2D],
     pub layers: [[f32; 4]; MAX_LIGHTS_2D],
+    /// Freeform light polygons (world xy, two points per float4).
+    pub poly: [[f32; 4]; MAX_FREEFORM_POINTS_2D / 2],
 }
 
 /// pow(c, 2.2) for vertex colours (sprites, tiles, particles): a table with linear interpolation over [0, 1]

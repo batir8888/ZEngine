@@ -436,12 +436,15 @@ float4 PSParticle(PartOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) 
 cbuffer Light2DCB : register(b5) {
     float4 l2dCount;        // x lights, y shadow map bins
     float4 l2dLit;          // sorting layers some light targets, 8 bits per component (layers 0..31)
-    float4 l2dPos[16];      // xy position, z height for normal mapping (<= 0: none), w type (2 sprite, 3 point, 4 global)
+    float4 l2dPos[16];      // xy position, z height for normal mapping (<= 0: none), w type (1 freeform, 2 sprite,
+                            // 3 point, 4 global)
     float4 l2dColor[16];    // rgb colour * intensity, w shadow map row (< 0: no shadows)
     float4 l2dShape[16];    // point: inner, outer radius, cos(inner half angle), cos(outer half angle);
-                            // sprite: half width, half height, cookie slot
-    float4 l2dDir[16];      // xy axis (point: cone direction; sprite: x axis), z falloff exponent, w shadow intensity
+                            // sprite: half width, half height, cookie slot; freeform: first point, points, falloff size
+    float4 l2dDir[16];      // xy axis (point: cone direction; sprite: x axis; freeform: x shadow reach), z falloff
+                            // exponent, w shadow intensity
     float4 l2dLayers[16];   // sorting layers the light targets, 8 bits per component
+    float4 l2dPoly[128];    // freeform polygons: world xy, two points per float4
 };
 // Per light row, per angle bin: nearest occluder distance / outer radius, its caster id (read with Load).
 Texture2D<float2> l2dShadow : register(t27);
@@ -468,10 +471,10 @@ bool L2DBit(float4 mask, float layer) {
     float c = mask[clamp(l / 8, 0, 3)];
     return fmod(floor(c / exp2((float)(l % 8))), 2.0) >= 1.0;
 }
-float L2DShadow(int k, float2 d, float r, float caster) {
+float L2DShadow(int k, float2 d, float r, float outer, float caster) {
     float bins = l2dCount.y;
     float u = (atan2(d.y, d.x) / 6.2831853 + 0.5) * bins;
-    float dist = r / max(l2dShape[k].y, 1e-4);
+    float dist = r / max(outer, 1e-4);
     int row = (int)l2dColor[k].w;
     float s = 0.0;
     [unroll] for (int t = -1; t <= 1; t++) {
@@ -481,6 +484,29 @@ float L2DShadow(int k, float2 d, float r, float caster) {
         s += (!own && dist > m.x + 0.01) ? 1.0 : 0.0;
     }
     return s / 3.0;
+}
+float2 L2DPoint(int e) {
+    float4 v = l2dPoly[e / 2];
+    return (e % 2) == 0 ? v.xy : v.zw;
+}
+// Freeform light k at p: 1 inside its polygon, fading with the distance to it over the falloff size outside.
+float L2DFreeform(int k, float2 p) {
+    int first = (int)l2dShape[k].x;
+    int n = (int)l2dShape[k].y;
+    float dmin = 1e9;
+    bool inside = false;
+    float2 b = L2DPoint(first + n - 1);
+    for (int i = 0; i < n; i++) {
+        float2 a = L2DPoint(first + i);
+        float2 ab = b - a;
+        float t = saturate(dot(p - a, ab) / max(dot(ab, ab), 1e-8));
+        dmin = min(dmin, length(p - a - ab * t));
+        if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)) inside = !inside;
+        b = a;
+    }
+    if (inside) return 1.0;
+    float size = l2dShape[k].z;
+    return size > 1e-4 ? pow(1.0 - saturate(dmin / size), l2dDir[k].z) : 0.0;
 }
 float4 L2DCookie(float slot, float2 uv) {
     if (slot < 0.5) return l2dCookie0.Sample(samUI, uv);
@@ -509,7 +535,10 @@ float3 Light2DAt(float3 wpos, float3 N, bool normalMapped, float layer, float ca
             att = pow(1.0 - saturate((r - inner) / (outer - inner)), l2dDir[k].z);
             float c = r > 1e-4 ? dot(d / r, l2dDir[k].xy) : 1.0;
             att *= saturate((c - l2dShape[k].w) / max(l2dShape[k].z - l2dShape[k].w, 1e-4));
-            if (l2dColor[k].w >= 0.0 && att > 0.0) att *= 1.0 - l2dDir[k].w * L2DShadow(k, d, r, caster);
+            if (l2dColor[k].w >= 0.0 && att > 0.0) att *= 1.0 - l2dDir[k].w * L2DShadow(k, d, r, outer, caster);
+        } else if (type < 1.5) {    // freeform
+            att = L2DFreeform(k, wpos.xy);
+            if (l2dColor[k].w >= 0.0 && att > 0.0) att *= 1.0 - l2dDir[k].w * L2DShadow(k, d, length(d), l2dDir[k].x, caster);
         } else {            // sprite: its cookie over the light's rectangle
             float2 ax = l2dDir[k].xy;
             float2 ay = float2(-ax.y, ax.x);

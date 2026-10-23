@@ -8,9 +8,9 @@ use zengine_nav::NavHit;
 use zengine_physics::{ForceMode, RaycastHit2D};
 use zengine_scene::Component;
 use zengine_scene::components::{
-    DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, MeshRenderer, NavMeshAgent,
-    NavMeshSurface, NavPathStatus, PolygonCollider2D, SkinnedMeshRenderer, SliderJoint2D, SpringJoint2D, Tilemap,
-    WheelJoint2D, grid_of,
+    DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, Light2D, MeshRenderer,
+    NavMeshAgent, NavMeshSurface, NavPathStatus, PolygonCollider2D, ShadowCaster2D, SkinnedMeshRenderer, SliderJoint2D,
+    SpringJoint2D, Tilemap, WheelJoint2D, grid_of,
 };
 use zengine_tilemap::TileAsset;
 
@@ -198,9 +198,16 @@ fn joint_base_mut(c: &mut dyn Component) -> Option<&mut Joint2DBase> {
     c.downcast_mut::<FixedJoint2D>().map(|j| &mut j.base)
 }
 
+/// The point list of a polygon / edge collider or the shape path of a 2D light or shadow caster.
 fn points_mut(c: &mut dyn Component) -> Option<&mut Json> {
     if c.is::<PolygonCollider2D>() {
         return c.downcast_mut::<PolygonCollider2D>().map(|p| &mut p.points);
+    }
+    if c.is::<Light2D>() {
+        return c.downcast_mut::<Light2D>().map(|l| &mut l.shape_path);
+    }
+    if c.is::<ShadowCaster2D>() {
+        return c.downcast_mut::<ShadowCaster2D>().map(|s| &mut s.shape_path);
     }
     c.downcast_mut::<EdgeCollider2D>().map(|p| &mut p.points)
 }

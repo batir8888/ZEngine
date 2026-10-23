@@ -10,6 +10,7 @@ use crate::{Archive, Component, p, p_asset, p_range};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Light2DType {
+    /// A polygon (`shape_path`) lit evenly, fading out over `shape_light_falloff_size` around it.
     Freeform = 1,
     /// The light's shape is a sprite (a cookie) at the object.
     Sprite = 2,
@@ -19,7 +20,7 @@ pub enum Light2DType {
     Global = 4,
 }
 
-/// Choice names by `lightType` value (0 and 1 are kept for Unity's numbering; Freeform lights are not drawn).
+/// Choice names by `lightType` value (0 is kept for Unity's numbering).
 pub const LIGHT2D_TYPE_NAMES: [&str; 5] = ["Parametric", "Freeform", "Sprite", "Point", "Global"];
 pub const NORMAL_MAP_QUALITY_NAMES: [&str; 3] = ["Fast", "Accurate", "Disabled"];
 
@@ -50,6 +51,9 @@ pub struct Light2D {
     pub normal_map_quality: i32,
     /// Height of the light above the sprites for normal mapping.
     pub normal_map_distance: f32,
+    /// Freeform lights: the polygon (object space, `[[x, y], ...]`) and how far the light fades out around it.
+    pub shape_path: Json,
+    pub shape_light_falloff_size: f32,
 }
 
 impl Default for Light2D {
@@ -69,11 +73,23 @@ impl Default for Light2D {
             shadow_intensity: 0.75,
             normal_map_quality: 2,
             normal_map_distance: 3.0,
+            shape_path: Self::default_shape(),
+            shape_light_falloff_size: 0.5,
         }
     }
 }
 
 impl Light2D {
+    /// Unity's default freeform shape: a square of one unit.
+    pub fn default_shape() -> Json {
+        serde_json::json!([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
+    }
+
+    /// The freeform shape's points (object space).
+    pub fn points(&self) -> Vec<[f32; 2]> {
+        path_points(&self.shape_path)
+    }
+
     /// Whether the light targets the sorting layer `name`.
     pub fn targets(&self, name: &str) -> bool {
         let t = self.target_sorting_layers.trim();
@@ -100,6 +116,11 @@ impl Component for Light2D {
         ar.float(&p_range("shadowIntensity", 0.0, 1.0), &mut self.shadow_intensity);
         ar.choice(&p("normalMapQuality"), &mut self.normal_map_quality, &NORMAL_MAP_QUALITY_NAMES);
         ar.float(&p("normalMapDistance"), &mut self.normal_map_distance);
+        ar.float(&p("shapeLightFalloffSize"), &mut self.shape_light_falloff_size);
+        ar.raw(&p("shapePath").hidden(), &mut self.shape_path);
+        if ar.reading() && !self.shape_path.is_array() {
+            self.shape_path = Self::default_shape();
+        }
     }
 }
 
@@ -120,18 +141,22 @@ impl Default for ShadowCaster2D {
     }
 }
 
+/// The points of a shape path `[[x, y], ...]`.
+fn path_points(path: &Json) -> Vec<[f32; 2]> {
+    path.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let a = v.as_array()?;
+            Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32])
+        })
+        .collect()
+}
+
 impl ShadowCaster2D {
     /// The shape's points (object space).
     pub fn points(&self) -> Vec<[f32; 2]> {
-        self.shape_path
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| {
-                let a = v.as_array()?;
-                Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32])
-            })
-            .collect()
+        path_points(&self.shape_path)
     }
 }
 
