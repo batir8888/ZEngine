@@ -48,9 +48,14 @@
 //!             Tags { "LightMode" = "ShadowCaster" }
 //!             HLSLPROGRAM ... ENDHLSL
 //!         }
+//!         UsePass "Custom/Other/OUTLINE"
 //!     }
 //! }
 //! ```
+//!
+//! `UsePass "Shader/Name/PASS"` takes the pass named PASS (names compare without case, as Unity's upper-case
+//! ones) of the shader named "Shader/Name", with its states and that shader's HLSLINCLUDE code; its program sees
+//! this shader's properties. The [`crate::shaders::ShaderLibrary`] resolves it when it loads the shader.
 //!
 //! Passes without a LightMode (or Always, ForwardBase, UniversalForward, SRPDefaultUnlit) are drawn one after
 //! another in the main pass; a ShadowCaster pass draws the object into the shadow maps. As in Unity, a shader
@@ -131,6 +136,10 @@ pub struct ShaderPass {
     pub offset: [f32; 2],
     /// `Stencil { ... }`: None without one.
     pub stencil: Option<StencilDesc>,
+    /// `UsePass "Shader/Name/PASS"` not resolved yet (the pass is a placeholder).
+    pub use_pass: String,
+    /// A pass taken from another shader: that shader's file and HLSLINCLUDE blocks.
+    pub origin: Option<(String, Vec<(usize, String)>)>,
     pub vertex_entry: String,
     pub fragment_entry: String,
     /// Each set: one keyword is active ("_" = none).
@@ -155,6 +164,8 @@ impl Default for ShaderPass {
             color_mask: 15,
             offset: [0.0; 2],
             stencil: None,
+            use_pass: String::new(),
+            origin: None,
             vertex_entry: String::new(),
             fragment_entry: String::new(),
             keyword_sets: Vec::new(),
@@ -829,7 +840,15 @@ impl Parser {
                 self.state().offset = [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0)];
             }
             "Queue" if w.len() > 1 => self.s.queue = queue_value(arg(1)),
-            "UsePass" | "GrabPass" => self.error(line_no, &format!("{head} is not supported")),
+            "UsePass" => match (t.find('"'), t.rfind('"')) {
+                (Some(a), Some(b)) if b > a + 1 && self.pass.is_none() => {
+                    let name = t[a + 1..b].to_owned();
+                    self.s.passes.push(ShaderPass { use_pass: name, ..Default::default() });
+                }
+                _ if self.pass.is_some() => self.error(line_no, "UsePass goes in a SubShader, not in a Pass"),
+                _ => self.error(line_no, "UsePass \"Shader/Name/PASS\" expected"),
+            },
+            "GrabPass" => self.error(line_no, &format!("{head} is not supported")),
             // Unity commands without an effect here.
             "Fallback" | "FallBack" if w.len() > 1 => {
                 let rest = t[head.len()..].trim();
@@ -885,17 +904,8 @@ impl Parser {
             p.keyword_sets.splice(0..0, inc.keyword_sets.iter().cloned());
             p.feature_sets.splice(0..0, inc.feature_sets.iter().copied());
         }
+        self.s.summarize();
         let s = &mut self.s;
-        if let Some(first) = s.passes.iter().find(|p| p.is_forward()).or(s.passes.first()).cloned() {
-            (s.cull, s.zwrite, s.ztest, s.blend) = (first.cull, first.zwrite, first.ztest, first.blend);
-            (s.vertex_entry, s.fragment_entry) = (first.vertex_entry, first.fragment_entry);
-            (s.program, s.program_line) = (first.program, first.program_line);
-        }
-        for set in s.passes.iter().flat_map(|p| &p.keyword_sets) {
-            if !s.keyword_sets.contains(set) {
-                s.keyword_sets.push(set.clone());
-            }
-        }
         if s.name.is_empty() {
             let stem = Path::new(&path).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             s.name = if stem.is_empty() { path.clone() } else { stem };
@@ -908,6 +918,22 @@ impl Parser {
 }
 
 impl ShaderAsset {
+    /// The shader-level states, entry points and program (of the first pass drawn in the main pass) and the keyword
+    /// sets of all passes, from the passes.
+    pub fn summarize(&mut self) {
+        if let Some(first) = self.passes.iter().find(|p| p.is_forward()).or(self.passes.first()).cloned() {
+            (self.cull, self.zwrite, self.ztest, self.blend) = (first.cull, first.zwrite, first.ztest, first.blend);
+            (self.vertex_entry, self.fragment_entry) = (first.vertex_entry, first.fragment_entry);
+            (self.program, self.program_line) = (first.program, first.program_line);
+        }
+        self.keyword_sets.clear();
+        for set in self.passes.iter().flat_map(|p| &p.keyword_sets) {
+            if !self.keyword_sets.contains(set) {
+                self.keyword_sets.push(set.clone());
+            }
+        }
+    }
+
     pub fn transparent(&self) -> bool {
         self.blend != 0 || self.queue >= 2500 || self.passes.iter().any(|p| p.is_forward() && p.blend != 0)
     }
@@ -943,10 +969,15 @@ impl ShaderAsset {
     /// `#line` markers into the file (`#include`s not expanded yet).
     pub fn pass_source(&self, pass: &ShaderPass) -> String {
         let mut src = self.generated_header();
-        for (line, code) in &self.includes {
-            src += &format!("#line {line} \"{}\"\n{code}", self.path);
+        // A pass of another shader (UsePass) comes with that shader's includes and file.
+        let (path, includes) = match &pass.origin {
+            Some((path, includes)) => (path, includes),
+            None => (&self.path, &self.includes),
+        };
+        for (line, code) in includes {
+            src += &format!("#line {line} \"{path}\"\n{code}");
         }
-        src + &format!("#line {} \"{}\"\n{}", pass.program_line, self.path, pass.program)
+        src + &format!("#line {} \"{path}\"\n{}", pass.program_line, pass.program)
     }
 
     /// Constant buffer and texture declarations prepended to the program.

@@ -467,3 +467,86 @@ fn stencil_masks() {
     let (inside, _) = shot(&mut r, &mut db, &mut sc);
     assert!(inside[1] < 10, "reference 2 is not 1: {inside:?}");
 }
+
+/// Takes the outline pass of Test/Outlined (with its HLSLINCLUDE code), then draws itself blue.
+const BORROWER: &str = r#"Shader "Test/Borrower" {
+    SubShader {
+        UsePass "Test/Outlined/OUTLINE"
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+            float4 frag() : SV_Target { return float4(0, 0, 1, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+#[test]
+fn use_pass_takes_a_pass_of_another_shader() {
+    register_builtin_components();
+    let parsed = ShaderAsset::parse(BORROWER, "Assets/Borrower.shader");
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!(parsed.passes[0].use_pass, "Test/Outlined/OUTLINE");
+    let Some(mut r) = renderer() else { return };
+    let missing = BORROWER.replace("Test/Outlined/OUTLINE", "Test/Outlined/NOPE");
+    let (dir, mut db) = project(&[
+        ("Assets/Outlined.shader", OUTLINED),
+        ("Assets/Borrower.shader", BORROWER),
+        ("Assets/Missing.shader", &missing),
+    ]);
+    let shader = db.ref_from_path("Assets/Borrower.shader");
+    let mat = material(&mut db, dir.path(), "Borrower", &Material { shader, ..Default::default() });
+    let mut sc = Scene::new();
+    let cube = sc.create("Cube", None);
+    let id = sc.add_component(cube, "MeshRenderer").unwrap();
+    {
+        let mr = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+        mr.mesh = "builtin:Cube".into();
+        mr.material = mat;
+    }
+    sc.transform_mut(cube).local_scale = Vec3::new(2.0, 2.0, 2.0);
+    let eye = Vec3::new(0.0, 0.0, -6.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(6.0, 6.0, 0.1, 20.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        draw_debug_lines: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(SIZE as u32, SIZE as u32);
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    assert_eq!(r.shader_error("Assets/Borrower.shader"), "");
+    let px = r.readback_rgba(&rt).unwrap();
+    let (center, rim) = (rgb(&px, 0.0, 0.0, 6.0), rgb(&px, 1.25, 0.0, 6.0));
+    println!("use pass: center {center:?}, rim {rim:?}");
+    assert!(center[2] > 200 && center[0] < 30, "its own pass: {center:?}");
+    assert!(rim[0] > 200 && rim[2] < 30, "the outline of Test/Outlined: {rim:?}");
+    assert_eq!(r.stats().draw_calls, 2);
+
+    // The pass follows its shader's file: a yellow outline.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    files::write_text_file(
+        dir.path().join("Assets/Outlined.shader"),
+        &OUTLINED.replace("float4(1, 0, 0, 1)", "float4(1, 1, 0, 1)"),
+    )
+    .unwrap();
+    db.refresh();
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    let rim = rgb(&r.readback_rgba(&rt).unwrap(), 1.25, 0.0, 6.0);
+    assert!(rim[0] > 200 && rim[1] > 200, "updated outline: {rim:?}");
+
+    // A pass that does not exist is reported.
+    let m = r.shaders().load(&db, &db.ref_from_path("Assets/Missing.shader")).unwrap();
+    assert!(
+        m.errors.iter().any(|e| e.contains("UsePass \"Test/Outlined/NOPE\": no such shader or pass")),
+        "{:?}",
+        m.errors
+    );
+    assert_eq!(m.passes.len(), 1);
+}
