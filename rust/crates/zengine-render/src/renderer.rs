@@ -3457,7 +3457,8 @@ impl Renderer {
     /// Upscales `src` into `dst`: AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by `sharpness`
     /// stops, 0 the sharpest) when `fsr`, else bilinear. Both hold encoded (sRGB) colours, as FSR expects.
     pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
-        let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("upscale") });
+        let mut enc =
+            self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("upscale") });
         let mut p = cb::PostCb::zeroed();
         p.v[8..12].copy_from_slice(&[
             src.width as f32 / dst.width.max(1) as f32,
@@ -3474,37 +3475,37 @@ impl Renderer {
                 _ => RenderTarget::new(&self.gpu.device, dst.width, dst.height),
             };
             let (easu, rcas) = (self.programs.easu.clone(), self.programs.rcas.clone());
-            self.post_pass(&mut enc, &easu, &mid.unorm_view, mid.unorm_format, c, [
-                Some(&src.unorm_view),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ]);
+            self.post_pass(
+                &mut enc,
+                &easu,
+                &mid.unorm_view,
+                mid.unorm_format,
+                c,
+                [Some(&src.unorm_view), None, None, None, None, None],
+            );
             // RCAS reads the upscaled image at its own size.
             let mut q = p;
             q.v[36..38].copy_from_slice(&[dst.width as f32, dst.height as f32]);
             let c2 = self.push_cb(&q);
-            self.post_pass(&mut enc, &rcas, &dst.unorm_view, dst.unorm_format, c2, [
-                Some(&mid.unorm_view),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ]);
+            self.post_pass(
+                &mut enc,
+                &rcas,
+                &dst.unorm_view,
+                dst.unorm_format,
+                c2,
+                [Some(&mid.unorm_view), None, None, None, None, None],
+            );
             self.fsr_mid = Some(mid);
         } else {
             let copy = self.programs.copy.clone();
-            self.post_pass(&mut enc, &copy, &dst.unorm_view, dst.unorm_format, c, [
-                Some(&src.unorm_view),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ]);
+            self.post_pass(
+                &mut enc,
+                &copy,
+                &dst.unorm_view,
+                dst.unorm_format,
+                c,
+                [Some(&src.unorm_view), None, None, None, None, None],
+            );
         }
         self.submit(enc);
     }
