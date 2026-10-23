@@ -673,6 +673,7 @@ pub struct EditorApp {
     pub timeline_window: panels::timeline_window::State,
     pub timeline_uitk: panels::timeline_uitk::State,
     pub shader_graph_window: panels::shader_graph_window::State,
+    pub vfx_graph_window: panels::vfx_graph_window::State,
     pub shader_editor: panels::shader_editor::State,
     pub tile_palette_window: panels::tile_palette_window::State,
     pub ui_builder_window: panels::ui_builder_window::State,
@@ -839,6 +840,7 @@ impl EditorApp {
             timeline_window: Default::default(),
             timeline_uitk: Default::default(),
             shader_graph_window: Default::default(),
+            vfx_graph_window: Default::default(),
             shader_editor: Default::default(),
             tile_palette_window: Default::default(),
             ui_builder_window: Default::default(),
@@ -1507,6 +1509,7 @@ impl EditorApp {
         self.fps_smooth = self.fps_smooth * 0.95 + (1.0 / dt.max(1e-4)) * 0.05;
         if self.has_project {
             self.tick_engine();
+            self.update_visual_effects();
         }
         if self.auto.active {
             // Deterministic frame: scripted input only, fixed time step.
@@ -1531,6 +1534,16 @@ impl EditorApp {
         if let Some(w) = &self.window {
             gui::apply_cursor(w.native());
             gui::apply_mouse_warp(w.native());
+        }
+    }
+
+    /// Advances the scene's visual effects once per editor frame (by game time in Play mode, else by the editor's
+    /// clock, so effects run in the Scene view too).
+    fn update_visual_effects(&mut self) {
+        let e = self.engine.clone();
+        let time = if self.editing() { gui::get_time() as f32 } else { e.time.get() as f32 };
+        if let Some(r) = self.renderer.as_mut() {
+            r.update_effects(&mut e.db().borrow_mut(), &e.scene().borrow(), time);
         }
     }
 
@@ -1755,6 +1768,9 @@ impl EditorApp {
         }
         if self.shader_graph_open() {
             self.draw_shader_graph_window();
+        }
+        if self.vfx_graph_open() {
+            self.draw_vfx_graph_window();
         }
         if self.show.timeline {
             self.draw_timeline_window();

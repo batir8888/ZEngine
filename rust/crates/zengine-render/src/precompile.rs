@@ -25,6 +25,7 @@ use crate::program::precompile_stage;
 use crate::renderer::BUILTIN_STAGES;
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
+use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
 
 /// Variants of one pass past this many are not precompiled (they compile when first used).
 pub const MAX_PASS_VARIANTS: usize = 4096;
@@ -91,15 +92,16 @@ pub fn pass_variants(s: &ShaderAsset, pass: usize, materials: &[&Material]) -> (
 type Job = (Arc<String>, String, Stage, Vec<String>, bool);
 
 /// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use (`shaders`: every shader
-/// of the build, references; those no material uses get the variants of a material without keywords), and the
-/// kernels of the `.compute` assets `compute` (references), and writes the manifest. Stages already in `dir` are
-/// kept.
+/// of the build, references; those no material uses get the variants of a material without keywords), the kernels
+/// of the `.compute` assets `compute` and the stages of the visual effect graphs `effects` (references), and writes
+/// the manifest. Stages already in `dir` are kept.
 pub fn precompile(
     db: &mut AssetDatabase,
     dir: &Path,
     materials: &[Arc<Material>],
     shaders: &[String],
     compute: &[String],
+    effects: &[String],
 ) -> PrecompileReport {
     let mut report = PrecompileReport::default();
     let mut jobs: Vec<Job> = Vec::new();
@@ -174,6 +176,26 @@ pub fn precompile(
                         KERNEL_DEFINES.map(str::to_owned).into(),
                         false,
                     ));
+                }
+            }
+            Err(e) => report.errors.push(e),
+        }
+    }
+    for r in effects {
+        let path = db.path_from_ref(r);
+        let graph = zengine_core::files::read_text_file(db.absolute_path(&path))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+            .and_then(|j| VfxAsset::from_json(&j));
+        let Some(graph) = graph else {
+            report.errors.push(format!("{path}: not a visual effect graph"));
+            continue;
+        };
+        match effect_source(db, &graph, &path) {
+            Ok(source) => {
+                let source = Arc::new(source);
+                for (entry, stage) in VFX_STAGES {
+                    jobs.push((source.clone(), entry.to_owned(), stage, VFX_DEFINES.map(str::to_owned).into(), false));
                 }
             }
             Err(e) => report.errors.push(e),

@@ -20,6 +20,7 @@ pub mod sprites;
 pub mod target;
 mod tilemaps;
 pub mod uniforms;
+pub mod vfx;
 
 pub use capture::FrameEvent;
 pub use gpu::{Gpu, GraphicsApi};

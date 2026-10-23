@@ -262,11 +262,7 @@ impl Renderer {
 
     /// The world polygons of the enabled ShadowCaster2D components (id = 1 + index), and the ids of those that do
     /// not shadow themselves by object.
-    fn shadow_casters_2d(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &Scene,
-    ) -> (Vec<Caster2d>, FastMap<ObjectId, f32>) {
+    fn shadow_casters_2d(&mut self, db: &mut AssetDatabase, scene: &Scene) -> (Vec<Caster2d>, FastMap<ObjectId, f32>) {
         let (mut out, mut own) = (Vec::new(), FastMap::default());
         for &cid in scene.view::<ShadowCaster2D>().iter() {
             let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };

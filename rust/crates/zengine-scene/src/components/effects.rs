@@ -2,7 +2,7 @@
 
 use std::f32::consts::TAU;
 
-use zengine_core::ObjectId;
+use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 
 use crate::{Archive, Component, Scene, p, p_asset, p_range};
@@ -426,6 +426,78 @@ impl ParticleSystem {
             p.position += p.velocity * dt;
             p.rotation += p.angular_velocity * dt;
             i += 1;
+        }
+    }
+}
+
+/// Plays a visual effect graph (`.vfx`, GPU particles; Unity's VisualEffect). `property_overrides` holds the values
+/// of exposed properties set on this effect (`{"name": [x, y, z, w]}`). Events (SendEvent, Play, Stop) and Reinit
+/// count up at run time; the renderer acts on the new ones.
+#[derive(Clone, Debug)]
+pub struct VisualEffect {
+    pub visual_effect_asset: String,
+    /// Sent when the effect starts (its play event starts spawning); empty: the effect waits for Play.
+    pub initial_event_name: String,
+    pub play_rate: f32,
+    pub pause: bool,
+    pub property_overrides: Json,
+    /// Run time: events sent so far by name, and Reinit calls.
+    pub events: std::collections::BTreeMap<String, u32>,
+    pub reinits: u32,
+}
+
+impl Default for VisualEffect {
+    fn default() -> Self {
+        Self {
+            visual_effect_asset: String::new(),
+            initial_event_name: "OnPlay".into(),
+            play_rate: 1.0,
+            pause: false,
+            property_overrides: Json::Object(Default::default()),
+            events: Default::default(),
+            reinits: 0,
+        }
+    }
+}
+
+impl VisualEffect {
+    /// The overridden property values by name.
+    pub fn overrides(&self) -> std::collections::BTreeMap<String, [f32; 4]> {
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in self.property_overrides.as_object().into_iter().flatten() {
+            let mut f = [0.0f32; 4];
+            match v {
+                Json::Number(n) => f[0] = n.as_f64().unwrap_or(0.0) as f32,
+                Json::Bool(b) => f[0] = if *b { 1.0 } else { 0.0 },
+                Json::Array(a) => {
+                    for (i, x) in a.iter().take(4).enumerate() {
+                        f[i] = x.as_f64().unwrap_or(0.0) as f32;
+                    }
+                }
+                _ => continue,
+            }
+            out.insert(k.clone(), f);
+        }
+        out
+    }
+
+    pub fn send_event(&mut self, name: &str) {
+        *self.events.entry(name.to_owned()).or_default() += 1;
+    }
+}
+
+impl Component for VisualEffect {
+    fn type_name(&self) -> &'static str {
+        "VisualEffect"
+    }
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.asset_ref(&p_asset("visualEffectAsset", "VisualEffect"), &mut self.visual_effect_asset);
+        ar.text(&p("initialEventName"), &mut self.initial_event_name);
+        ar.float(&p_range("playRate", 0.0, 10.0), &mut self.play_rate);
+        ar.bool(&p("pause"), &mut self.pause);
+        ar.raw(&p("propertyOverrides").hidden(), &mut self.property_overrides);
+        if ar.reading() && !self.property_overrides.is_object() {
+            self.property_overrides = Json::Object(Default::default());
         }
     }
 }

@@ -1155,6 +1155,16 @@ public class Jumper : MonoBehaviour
   (`SkinnedMeshRenderer`) и `Animator` с первой анимацией. Подресурсы доступны в пикерах (`Модель/Меш`).
 * **Частицы**: GameObject → Particle System; свойства — в Inspector, из скрипта: `Play()`, `Stop()`, `Emit(n)`,
   `emissionRate`, `startColor` и др.
+* **Граф визуальных эффектов** (GPU-частицы, до миллионов): Create → Visual Effects → Visual Effect Graph создаёт
+  `.vfx` и открывает окно графа — четыре контекста, как в Unity: Spawn (частиц в секунду, всплески по времени или
+  по событию, события запуска и остановки), Initialize (ёмкость и блоки начальных значений: время жизни, позиция в
+  сфере или коробке, скорость, цвет, размер), Update (гравитация, сила, сопротивление, турбулентность, отскок от
+  плоскости; возраст и гибель — всегда) и Output (смешивание, текстура, мировое или локальное пространство, цвет и
+  размер по времени жизни). Настройка блока — значение или открытое свойство графа (слева). Компонент
+  `VisualEffect` проигрывает граф; из скрипта (`ZEngine.VFX`): `SetFloat/SetVector3/SetVector4/SetBool/SetInt`,
+  `Get…`, `Has…`, `ResetOverride`, `SendEvent("OnHit")`, `Play()`, `Stop()`, `Reinit()`, `playRate`, `pause`.
+  Симуляция и отрисовка — на GPU (вычислительные шейдеры), граф компилируется в HLSL и при сборке игры —
+  заранее.
 * **Спрайты**: GameObject → Sprite; `SpriteRenderer` поддерживает листы кадров (`columns/rows/frame`, свойство
   `frame` анимируется клипами), `sortingOrder`, `pointFilter`. В окне Scene включите «2D» для ортографического вида.
 * **2D-освещение** (тот же единый пайплайн): компонент `Light2D` (`ZEngine.Rendering.Universal`) — `Global`

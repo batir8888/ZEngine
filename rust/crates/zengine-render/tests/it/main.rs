@@ -19,3 +19,4 @@ mod sprites;
 mod ssr;
 mod tilemap;
 mod ui_batching;
+mod vfx;

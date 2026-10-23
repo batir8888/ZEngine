@@ -34,6 +34,7 @@ pub mod script_ide;
 pub mod settings_uitk;
 pub mod shader_editor;
 pub mod shader_graph_window;
+pub mod vfx_graph_window;
 pub mod test_runner_window;
 pub mod tile_palette_window;
 pub mod timeline_uitk;

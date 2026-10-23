@@ -508,7 +508,8 @@ impl EditorApp {
             let mut db = self.db();
             let assets: Vec<(String, AssetType)> =
                 db.all().iter().map(|x| (x.guid.to_string(), x.asset_type)).collect();
-            let (mut materials, mut shader_refs, mut compute) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut materials, mut shader_refs) = (Vec::new(), Vec::new());
+            let (mut compute, mut effects) = (Vec::new(), Vec::new());
             for (guid, ty) in assets {
                 match ty {
                     AssetType::Material => materials.extend(db.load_material(&guid)),
@@ -519,10 +520,12 @@ impl EditorApp {
                         }
                     }
                     AssetType::ComputeShader => compute.push(guid),
+                    AssetType::VisualEffect => effects.push(guid),
                     _ => {}
                 }
             }
-            let shaders = zengine_render::precompile::precompile(&mut db, &staging, &materials, &shader_refs, &compute);
+            let shaders =
+                zengine_render::precompile::precompile(&mut db, &staging, &materials, &shader_refs, &compute, &effects);
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.
             for f in std::fs::read_dir(&staging).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {

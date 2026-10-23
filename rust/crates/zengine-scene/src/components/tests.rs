@@ -71,6 +71,7 @@ const ALL: &[&str] = &[
     "Script",
     "Light2D",
     "ShadowCaster2D",
+    "VisualEffect",
 ];
 
 fn write(c: &mut dyn Component) -> Json {

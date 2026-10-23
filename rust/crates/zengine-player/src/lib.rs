@@ -215,6 +215,8 @@ pub fn fallback_view_params(engine: &Engine, width: u32, height: u32) -> ViewPar
 /// Draws one frame of the game into `rt`: the scene through its cameras (render texture cameras first, then those
 /// of display `display` by depth; the fallback view without one), then the UI on top. `ui` is reused.
 pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
+    // Visual effects advance once per frame; the cameras only draw them.
+    renderer.update_effects(&mut engine.db().borrow_mut(), &engine.scene().borrow(), engine.time.get() as f32);
     let passes = camera_passes(engine, rt.width, rt.height, 0, &base_view_params(engine));
     if !draw_camera_passes(renderer, engine, &passes, rt) {
         let vp = fallback_view_params(engine, rt.width, rt.height);

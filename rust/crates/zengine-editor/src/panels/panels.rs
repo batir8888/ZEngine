@@ -2449,6 +2449,14 @@ impl EditorApp {
             }
             menu::end_menu();
         }
+        if menu::begin_menu("Visual Effects", true) {
+            if menu::menu_item("Visual Effect Graph", None, false, true) {
+                let p = self.create_vfx_asset(&folder);
+                self.select_new_asset(p.clone());
+                self.open_vfx_graph(&p);
+            }
+            menu::end_menu();
+        }
         if menu::menu_item("Input Actions", None, false, true) {
             let p = self.create_input_actions_asset(&folder);
             self.select_new_asset(p);
@@ -2635,6 +2643,8 @@ impl EditorApp {
             self.open_prefab_stage(&r.path);
         } else if is_graph {
             self.open_shader_graph(&r.path);
+        } else if r.asset_type == AssetType::VisualEffect {
+            self.open_vfx_graph(&r.path);
         } else if r.asset_type == AssetType::TilePalette {
             self.show.tile_palette = true;
         } else if r.asset_type == AssetType::VisualTreeAsset {

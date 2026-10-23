@@ -22,7 +22,7 @@ mod tests;
 
 pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
-pub use effects::{EmitterTransform, Particle, ParticleSystem, WindSource, WindZone};
+pub use effects::{EmitterTransform, Particle, ParticleSystem, VisualEffect, WindSource, WindZone};
 pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
 pub use navigation::{
     NAV_AREA_JUMP, NAV_AREA_NOT_WALKABLE, NAV_AREA_WALKABLE, NAV_MAX_AREAS, NavBuildSettings, NavMeshAgent,
@@ -98,6 +98,7 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<WindZone>("WindZone", true);
     ComponentRegistry::register_type::<PlayableDirector>("PlayableDirector", true);
     ComponentRegistry::register_type::<ParticleSystem>("ParticleSystem", true);
+    ComponentRegistry::register_type::<VisualEffect>("VisualEffect", true);
     ComponentRegistry::register_type::<MeshCollider>("MeshCollider", true);
     ComponentRegistry::register_type::<CharacterController>("CharacterController", true);
     ComponentRegistry::register_type::<FixedJoint>("FixedJoint", true);
