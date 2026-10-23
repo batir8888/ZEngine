@@ -447,6 +447,51 @@ cs.Dispatch(k, 1024 / 64, 1, 1);
 buffer.GetData(results);
 ```
 
+Ядра можно писать и на WGSL: `#pragma language wgsl` в начале файла, ядро — функция `@compute`, ресурсы — в
+`@group(0)` с любыми номерами `@binding`, значения `cs.SetFloat` попадают в поля `var<uniform>`-структур по имени.
+Такие ядра компилирует naga прямо в игре (без DXC и без предкомпиляции).
+
+**Трассировка лучей** (inline, лучевые запросы в вычислительных ядрах): включается в Project Settings → Ray Tracing и
+действует после перезапуска редактора; нужна видеокарта с аппаратной трассировкой на DX12 или Vulkan
+(`SystemInfo.supportsInlineRayTracing`). На DX12 шейдеры тогда компилирует библиотека DXC, и Windows-сборки кладут
+её рядом с игрой (`dxc/bin/x64`, около 24 МБ). Сцена для лучей — `RayTracingAccelerationStructure` из
+`ZEngine.Rendering`: в режиме Automatic в неё попадают все включённые MeshRenderer на слоях маски (заново при каждом
+`Build()`), в Manual — добавленные `AddInstance(renderer, mask, id)` (положение запоминается при добавлении и
+`UpdateInstanceTransform`). Ядро — на WGSL:
+
+```wgsl
+#pragma language wgsl
+#pragma kernel Trace
+enable wgpu_ray_query;
+
+@group(0) @binding(0) var scene: acceleration_structure;
+@group(0) @binding(1) var<storage, read_write> hits: array<f32>;
+
+@compute @workgroup_size(64)
+fn Trace(@builtin(global_invocation_id) id: vec3<u32>) {
+    var rq: ray_query;
+    let origin = vec3<f32>(f32(id.x) * 0.1, 1.0, -10.0);
+    rayQueryInitialize(&rq, scene, RayDesc(0u, 0xFFu, 0.0, 100.0, origin, vec3<f32>(0.0, 0.0, 1.0)));
+    rayQueryProceed(&rq);
+    let hit = rayQueryGetCommittedIntersection(&rq);
+    hits[id.x] = select(-1.0, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
+}
+```
+
+```csharp
+using ZEngine.Rendering;
+
+var rtas = new RayTracingAccelerationStructure(new RayTracingAccelerationStructure.Settings(
+    RayTracingAccelerationStructure.ManagementMode.Automatic, RayTracingAccelerationStructure.RayTracingModeMask.Everything, -1));
+rtas.Build();                    // после изменений сцены — снова
+cs.SetRayTracingAccelerationStructure(k, "scene", rtas);
+cs.Dispatch(k, 1024 / 64, 1, 1);
+```
+
+В попадании есть расстояние `t`, `instance_custom_data` (параметр `id` у `AddInstance`, по умолчанию — номер
+экземпляра), `instance_index`, `primitive_index`, `barycentrics`, `front_face` и матрицы экземпляра. Скиннинговые меши
+и террейны в структуру не попадают; ядер трассировки на HLSL и шейдеров `.raytrace` нет.
+
 ### Shader Graph
 
 **Create → Shader → Lit Shader Graph** (или Unlit, Sub Graph) открывает редактор графа: правый клик — добавить узел

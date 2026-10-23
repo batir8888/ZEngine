@@ -1915,6 +1915,7 @@ public class GpuProbe : MonoBehaviour
         Shader.DisableKeyword("FANCY_ON");
         Shader.SetGlobalFloat("_GlobalWind", 0.5f);
         new GameObject("Keyword:" + on + ":" + Shader.IsKeywordEnabled("FANCY_ON"));
+        new GameObject("Inline:" + SystemInfo.supportsInlineRayTracing);
     }
 }
 "#,
@@ -1923,7 +1924,14 @@ public class GpuProbe : MonoBehaviour
     host(e, "GpuHost", "GpuProbe");
     assert!(e.enter_play());
     tick(e, 3, DT);
-    for n in ["Supported:True", "Compute:8:109:325", "HasKernel:False", "Block:2.5:1:True", "Keyword:True:False"] {
+    for n in [
+        "Supported:True",
+        "Compute:8:109:325",
+        "HasKernel:False",
+        "Block:2.5:1:True",
+        "Keyword:True:False",
+        "Inline:False",
+    ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     assert_eq!(zengine_render::shader::shader_globals().values.get("_GlobalWind").map(|v| v.x), Some(0.5));
@@ -1935,9 +1943,101 @@ public class GpuProbe : MonoBehaviour
             s.destroy_immediate(h);
         }
     }
+    ray_tracing(e, root);
     zengine_render::shader::shader_globals().values.clear();
     zengine_engine::bridge::set_renderer(None);
 }
+
+/// RayTracingAccelerationStructure from scripts, on a device with ray queries (skipped without one).
+fn ray_tracing(e: &Engine, root: &Path) {
+    let gpu = match zengine_render::Gpu::headless_ray_tracing() {
+        Ok(g) if g.ray_tracing() => g,
+        _ => {
+            println!("ray tracing from scripts: no ray queries, skipped");
+            return;
+        }
+    };
+    // Lent for the ticks, as the player and the editor hand their renderer to scripts (it takes precedence over the
+    // shared one of the compute section).
+    let mut rt = zengine_render::Renderer::new(gpu).unwrap();
+    write(&root.join("Assets/Shaders/Trace.compute"), TRACE);
+    e.db().borrow_mut().refresh();
+    write(&root.join("Assets/Scripts/RtProbe.cs"), RT_PROBE);
+    rebuild(e);
+    host(e, "RtHost", "RtProbe");
+    assert!(zengine_engine::bridge::lend_renderer(&mut rt, || e.enter_play()));
+    zengine_engine::bridge::lend_renderer(&mut rt, || tick(e, 3, DT));
+    // Manual: only the far cube (id 42), hit by the second ray at 7.5; automatic: both cubes on layer 9.
+    for n in ["Manual:True:1:-10:75:42", "Auto:2:45:75", "Inline:True:False"] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e));
+    }
+    e.exit_play();
+    let mut s = e.scene().borrow_mut();
+    if let Some(h) = s.find_by_name("RtHost") {
+        s.destroy_immediate(h);
+    }
+}
+
+const TRACE: &str = r#"#pragma language wgsl
+#pragma kernel Trace
+enable wgpu_ray_query;
+
+@group(0) @binding(0) var scene: acceleration_structure;
+@group(0) @binding(1) var<storage, read_write> hits: array<vec4<f32>>;
+
+@compute @workgroup_size(2)
+fn Trace(@builtin(global_invocation_id) id: vec3<u32>) {
+    var rq: ray_query;
+    let o = vec3<f32>(f32(id.x) * 2.0, 0.0, 0.0);
+    rayQueryInitialize(&rq, scene, RayDesc(0u, 0xFFu, 0.0, 100.0, o, vec3<f32>(0.0, 0.0, 1.0)));
+    rayQueryProceed(&rq);
+    let hit = rayQueryGetCommittedIntersection(&rq);
+    let t = select(-1.0, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
+    hits[id.x] = vec4<f32>(t, f32(hit.instance_custom_data), 0.0, 0.0);
+}
+"#;
+
+const RT_PROBE: &str = r#"using ZEngine;
+using ZEngine.Rendering;
+
+public class RtProbe : MonoBehaviour
+{
+    static int Tenths(float t) => Mathf.RoundToInt(t * 10);
+
+    void Start()
+    {
+        var near = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        near.transform.position = new Vector3(0, 0, 5);
+        var far = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        far.transform.position = new Vector3(2, 0, 8);
+        near.layer = 9;
+        far.layer = 9;
+        var cs = ComputeShader.Find("Assets/Shaders/Trace.compute");
+        int k = cs.FindKernel("Trace");
+        using var hits = new ComputeBuffer(2, 16);
+        var data = new float[8];
+        var manual = new RayTracingAccelerationStructure();
+        int h = manual.AddInstance(far.GetComponent<MeshRenderer>(), id: 42);
+        manual.Build();
+        cs.SetRayTracingAccelerationStructure(k, "scene", manual);
+        cs.SetBuffer(k, "hits", hits);
+        cs.Dispatch(k, 1, 1, 1);
+        hits.GetData(data);
+        new GameObject("Manual:" + (h > 0) + ":" + manual.GetInstanceCount() + ":" + Tenths(data[0]) + ":" + Tenths(data[4]) + ":" + data[5]);
+        manual.Release();
+
+        var settings = new RayTracingAccelerationStructure.Settings(RayTracingAccelerationStructure.ManagementMode.Automatic,
+            RayTracingAccelerationStructure.RayTracingModeMask.Everything, 1 << 9);
+        using var auto = new RayTracingAccelerationStructure(settings);
+        auto.Build();
+        cs.SetRayTracingAccelerationStructure(k, "scene", auto);
+        cs.Dispatch(k, 1, 1, 1);
+        hits.GetData(data);
+        new GameObject("Auto:" + auto.GetInstanceCount() + ":" + Tenths(data[0]) + ":" + Tenths(data[4]));
+        new GameObject("Inline:" + SystemInfo.supportsInlineRayTracing + ":" + SystemInfo.supportsRayTracingShaders);
+    }
+}
+"#;
 
 fn navigation(e: &Engine, root: &Path) {
     write(

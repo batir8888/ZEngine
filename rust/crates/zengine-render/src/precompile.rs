@@ -165,6 +165,9 @@ pub fn precompile(
             report.errors.extend(c.errors.iter().cloned());
             continue;
         }
+        if c.wgsl {
+            continue; // naga compiles WGSL kernels at run time, without DXC
+        }
         match kernel_source(db, &c) {
             Ok(source) => {
                 let source = Arc::new(source);

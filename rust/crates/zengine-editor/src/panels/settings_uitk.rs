@@ -812,6 +812,20 @@ impl EditorApp {
         );
         f.end();
 
+        // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
+        f.begin_section("Ray Tracing", true);
+        f.bool(
+            "Ray tracing (DX12, Vulkan)",
+            |a| a.engine.settings().ray_tracing,
+            |a, v| a.engine.settings_mut().ray_tracing = v,
+        );
+        f.tip(
+            "Inline ray tracing: WGSL compute kernels trace rays through RayTracingAccelerationStructure.\n\
+             Applies after restarting the editor. On DX12 shaders then compile with DXC, whose library\n\
+             (about 24 MB) Windows builds include.",
+        );
+        f.end();
+
         // Layers & collision matrix
         f.begin_section("Layers & Collision Matrix", false);
         let names = f.add(Foldout::new("Layer names"));

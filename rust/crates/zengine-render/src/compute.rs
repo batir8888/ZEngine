@@ -1,6 +1,8 @@
 //! Compute shaders (.compute assets): kernels compiled per file version, constants set by name, structured
-//! buffers, dispatch and readback. The API scripts use (ComputeShader / ComputeBuffer).
+//! buffers, acceleration structures (WGSL kernels with ray queries), dispatch and readback. The API scripts use
+//! (ComputeShader / ComputeBuffer).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -8,7 +10,8 @@ use zengine_assets::AssetDatabase;
 use zengine_core::log_error;
 
 use crate::dxc::Stage;
-use crate::program::{Program, build_stage};
+use crate::gpu::Gpu;
+use crate::program::{BindKind, Program, StageCode, build_stage, reflect};
 use crate::renderer::Renderer;
 use crate::shader::{ComputeShaderAsset, expand_includes, resolve_include};
 
@@ -30,6 +33,9 @@ struct Kernel {
     vars: BTreeMap<String, Var>,
     /// Buffer resources by name: (binding, writable).
     resources: BTreeMap<String, (u32, bool)>,
+    /// Acceleration structures by name: binding.
+    accels: BTreeMap<String, u32>,
+    /// Buffers and acceleration structures set by name (ids).
     bound: BTreeMap<String, i32>,
 }
 
@@ -66,18 +72,65 @@ pub fn kernel_source(db: &AssetDatabase, asset: &ComputeShaderAsset) -> Result<S
 
 pub const KERNEL_DEFINES: [&str; 1] = ["ZENGINE=1"];
 
-fn build_kernel(device: &wgpu::Device, source: &str, path: &str, name: &str) -> Result<Kernel, String> {
-    let defines = KERNEL_DEFINES.map(str::to_owned);
-    let stage = build_stage(device, source, name, Stage::Compute, &defines)?;
-    // Reflection again from the naga module for constant names and the thread group size.
-    let words = crate::program::compile_cached(source, name, Stage::Compute, &defines)?;
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-    let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{path}: {e}"))?;
+/// A WGSL kernel: naga's WGSL front end (no DXC, so release builds compile it too). Ray queries need a device
+/// that has them (the project's Ray Tracing setting on a DX12 or Vulkan GPU).
+fn wgsl_stage(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<(StageCode, naga::Module), String> {
+    // The `#line` marks of expanded includes are not WGSL.
+    let source: String = source.split_inclusive('\n').filter(|l| !l.starts_with("#line ")).collect();
+    let source = source.as_str();
+    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string_with_path(source, path))?;
+    if !module.entry_points.iter().any(|e| e.name == name && e.stage == naga::ShaderStage::Compute) {
+        return Err(format!("{path}: no @compute function '{name}'"));
+    }
+    let traces = module.types.iter().any(|(_, t)| {
+        matches!(t.inner, naga::TypeInner::AccelerationStructure { .. } | naga::TypeInner::RayQuery { .. })
+    });
+    if traces && !gpu.ray_tracing() {
+        return Err(format!(
+            "{path}: ray queries need the Ray Tracing project setting (Project Settings > Ray Tracing, then a restart) \
+             and a DX12 or Vulkan GPU with ray tracing"
+        ));
+    }
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| e.emit_to_string_with_path(source, path))?;
+    let bindings = reflect(&module, wgpu::ShaderStages::COMPUTE);
+    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let wgpu_module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Naga(Cow::Owned(module.clone())),
+    });
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(format!("{path}: {e}"));
+    }
+    Ok((StageCode { module: wgpu_module, entry: name.to_owned(), bindings, outputs: 0 }, module))
+}
+
+fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str, wgsl: bool) -> Result<Kernel, String> {
+    let device = &gpu.device;
+    let (stage, module) = if wgsl {
+        wgsl_stage(gpu, source, path, name)?
+    } else {
+        let defines = KERNEL_DEFINES.map(str::to_owned);
+        let stage = build_stage(device, source, name, Stage::Compute, &defines)?;
+        // Reflection again from the naga module for constant names and the thread group size.
+        let words = crate::program::compile_cached(source, name, Stage::Compute, &defines)?;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+        let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{path}: {e}"))?;
+        (stage, module)
+    };
+    // Kernels bind constants, buffers and acceleration structures only (bind_compute fills nothing else).
+    if let Some(b) = stage.bindings.iter().find(|b| {
+        !matches!(b.kind, BindKind::Uniform { .. } | BindKind::Storage { .. } | BindKind::AccelerationStructure)
+    }) {
+        return Err(format!("{path}: kernel {name}: '{}' is not a buffer or an acceleration structure", b.name));
+    }
     let group = module.entry_points.iter().find(|e| e.name == name).map_or([1, 1, 1], |e| e.workgroup_size);
     let mut cbuffers = Vec::new();
     let mut vars = BTreeMap::new();
     let mut resources = BTreeMap::new();
+    let mut accels = BTreeMap::new();
     for (_, g) in module.global_variables.iter() {
         let Some(b) = &g.binding else { continue };
         match g.space {
@@ -92,11 +145,17 @@ fn build_kernel(device: &wgpu::Device, source: &str, path: &str, name: &str) -> 
                     (b.binding, access.contains(naga::StorageAccess::STORE)),
                 );
             }
+            naga::AddressSpace::Handle
+                if matches!(module.types[g.ty].inner, naga::TypeInner::AccelerationStructure { .. }) =>
+            {
+                accels.insert(g.name.clone().unwrap_or_default(), b.binding);
+            }
             _ => {}
         }
     }
     let program = Arc::new(Program::new_compute(device, name, stage));
     let cs = program.cs.as_ref().expect("compute stage");
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(name),
         layout: Some(&program.pipeline_layout),
@@ -105,6 +164,9 @@ fn build_kernel(device: &wgpu::Device, source: &str, path: &str, name: &str) -> 
         compilation_options: Default::default(),
         cache: None,
     });
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(format!("{path}: kernel {name}: {e}"));
+    }
     Ok(Kernel {
         name: name.to_owned(),
         program: Some(program),
@@ -113,6 +175,7 @@ fn build_kernel(device: &wgpu::Device, source: &str, path: &str, name: &str) -> 
         cbuffers,
         vars,
         resources,
+        accels,
         bound: BTreeMap::new(),
     })
 }
@@ -129,7 +192,7 @@ impl Renderer {
             let source = kernel_source(db, &asset);
             let mut kernels = Vec::new();
             for k in &asset.kernels {
-                let built = source.clone().and_then(|src| build_kernel(&self.gpu().device, &src, &asset.path, k));
+                let built = source.clone().and_then(|src| build_kernel(self.gpu(), &src, &asset.path, k, asset.wgsl));
                 match built {
                     Ok(kernel) => kernels.push(kernel),
                     Err(e) => {
@@ -143,6 +206,7 @@ impl Renderer {
                             cbuffers: Vec::new(),
                             vars: BTreeMap::new(),
                             resources: BTreeMap::new(),
+                            accels: BTreeMap::new(),
                             bound: BTreeMap::new(),
                         });
                     }
@@ -183,6 +247,7 @@ impl Renderer {
         }
     }
 
+    /// Sets a buffer, or an acceleration structure ([`Renderer::rtas_create`]), of a kernel by name.
     pub fn compute_set_buffer(
         &mut self,
         db: &mut AssetDatabase,
@@ -226,6 +291,20 @@ impl Renderer {
             .iter()
             .map(|(name, (binding, _))| (name.clone(), *binding, k.bound.get(name).copied()))
             .collect();
+        let accels: Vec<(String, u32, Option<i32>)> =
+            k.accels.iter().map(|(name, binding)| (name.clone(), *binding, k.bound.get(name).copied())).collect();
+        let mut tlas = Vec::new();
+        for (name, binding, id) in accels {
+            let Some(id) = id else {
+                log_error!("Compute kernel {kernel_name}: no acceleration structure set for '{name}'");
+                return false;
+            };
+            let Some(t) = self.rtas_tlas(id) else {
+                log_error!("Compute kernel {kernel_name}: the acceleration structure of '{name}' is not built");
+                return false;
+            };
+            tlas.push((binding, t));
+        }
         let mut storage = Vec::new();
         for (name, binding, id) in wanted {
             let Some(id) = id else {
@@ -238,7 +317,7 @@ impl Renderer {
             };
             storage.push((binding, b.id, b.buffer.clone()));
         }
-        let mut binds = crate::renderer::ComputeBinds { cbs: Vec::new(), storage };
+        let mut binds = crate::renderer::ComputeBinds { cbs: Vec::new(), storage, tlas };
         for ((binding, _), data) in cbuffers.iter().zip(&cb_data) {
             let r = self.push_uniform_bytes(data);
             binds.cbs.push((*binding, r));

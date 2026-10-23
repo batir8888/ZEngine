@@ -9,7 +9,9 @@ use zengine_platform::http::{self, HttpRequestSpec, PollState};
 use zengine_platform::input;
 use zengine_script::NativeApi;
 
-use super::{bridge, copy_str, editor_hooks, guard, read_color, read3, read3_at, renderer, text, write};
+use super::{
+    bridge, copy_str, editor_hooks, guard, has_renderer, read_color, read3, read3_at, text, with_renderer, write,
+};
 use crate::DebugLine;
 
 // ---- application ---------------------------------------------------------------------------------------------------
@@ -277,11 +279,9 @@ unsafe extern "C" fn compute_call(
     out: *mut i32,
 ) -> i32 {
     bridge("compute_call", -1, |e| {
-        let r = renderer();
         if op == 9 {
-            return r.is_some() as i32;
+            return has_renderer() as i32;
         }
-        let Some(r) = r else { return -1 };
         // SAFETY: NUL-terminated strings.
         let (mut shader, name) = unsafe { (text(s1), text(s2)) };
         let mut db = e.db().borrow_mut();
@@ -297,8 +297,7 @@ unsafe extern "C" fn compute_call(
             if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } }
         };
         let data_len = bytes.max(0) as usize;
-        let mut r = r.borrow_mut();
-        match op {
+        with_renderer(|r| match op {
             0 => r.compute_find_kernel(&mut db, &shader, &name),
             1 => {
                 r.compute_set_value(&mut db, &shader, &name, raw(floats.cast(), n_floats.max(0) as usize * 4));
@@ -340,8 +339,40 @@ unsafe extern "C" fn compute_call(
                 }
                 _ => 0,
             },
+            // Ray tracing acceleration structures (ints: id first).
+            11 => r.rtas_create(int(0) != 0, int(1) as u32),
+            12 => {
+                r.rtas_release(int(0));
+                1
+            }
+            13 => {
+                let scene = e.scene().borrow();
+                r.rtas_add_renderer(&mut db, &scene, int(0), int(1) as u32, int(2) as u8, int(3) as u32)
+            }
+            14 => {
+                r.rtas_remove(int(0), int(1), int(2) as u32);
+                1
+            }
+            15 => {
+                let scene = e.scene().borrow();
+                let (mask, id) = match int(2) {
+                    1 => (Some(int(3) as u8), None),
+                    2 => (None, Some(int(3) as u32)),
+                    _ => (None, None),
+                };
+                r.rtas_update(&scene, int(0), int(1) as u32, mask, id);
+                1
+            }
+            16 => {
+                r.rtas_clear(int(0));
+                1
+            }
+            17 => r.rtas_build(&mut db, &mut e.scene().borrow_mut(), int(0)) as i32,
+            18 => r.rtas_instance_count(int(0)) as i32,
+            19 => r.gpu().ray_tracing() as i32,
             _ => -1,
-        }
+        })
+        .unwrap_or(-1)
     })
 }
 

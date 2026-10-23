@@ -5,9 +5,10 @@
 //! the `f32`, as nlohmann did: 0.02 is written as 0.019999999552965164).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::{Map, json};
-use zengine_core::Json;
+use zengine_core::{Json, files};
 use zengine_math::{Vec2, Vec3};
 use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
 
@@ -67,6 +68,10 @@ pub struct ProjectSettings {
     pub shadow_cascades: i32,
     /// Distance from the camera the cascades cover.
     pub shadow_distance: f32,
+    /// Ray tracing: GPU devices are made with ray queries (DX12 or Vulkan) for compute kernels that trace rays
+    /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
+    /// Read when the editor or the player starts.
+    pub ray_tracing: bool,
     pub layer_names: [String; 32],
     pub collision_matrix: [u32; 32],
 }
@@ -99,6 +104,7 @@ impl Default for ProjectSettings {
             fixed_timestep: 0.02,
             shadow_cascades: 4,
             shadow_distance: 150.0,
+            ray_tracing: false,
             layer_names: Self::default_layer_names(),
             collision_matrix: Self::default_collision_matrix(),
         }
@@ -130,7 +136,7 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 
 impl ProjectSettings {
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 27] = [
+    pub const KEYS: [&'static str; 28] = [
         "productName",
         "companyName",
         "version",
@@ -156,6 +162,7 @@ impl ProjectSettings {
         "fixedTimestep",
         "shadowCascades",
         "shadowDistance",
+        "rayTracing",
         "layers",
         "collisionMatrix",
     ];
@@ -280,6 +287,9 @@ impl ProjectSettings {
         if self.shadow_distance != 150.0 {
             j.insert("shadowDistance".into(), f(self.shadow_distance));
         }
+        if self.ray_tracing {
+            j.insert("rayTracing".into(), json!(true));
+        }
         let names: Map<String, Json> = self
             .layer_names
             .iter()
@@ -314,11 +324,21 @@ impl ProjectSettings {
             ("buildOutput", json!(self.build_output)),
             ("shadowCascades", json!(self.shadow_cascades)),
             ("shadowDistance", f(self.shadow_distance)),
+            ("rayTracing", json!(self.ray_tracing)),
         ];
         for (k, v) in rest {
             m.entry(k).or_insert(v);
         }
         j
+    }
+
+    /// The settings of the project at `root` (defaults when the file is missing): for what is needed before the
+    /// engine opens the project, such as the Ray Tracing setting GPU devices are made with.
+    pub fn read(root: &Path) -> Self {
+        files::read_text_file(root.join("ProjectSettings").join("ProjectSettings.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+            .map_or_else(Self::default, |j| Self::from_json(&j))
     }
 
     /// Reads settings; missing or malformed keys keep their defaults, values are clamped like C++.
@@ -396,6 +416,7 @@ impl ProjectSettings {
         s.fixed_timestep = get_f32(j, "fixedTimestep", s.fixed_timestep).clamp(0.001, 0.1);
         s.shadow_cascades = get_i32(j, "shadowCascades", s.shadow_cascades).clamp(1, 4);
         s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
+        s.ray_tracing = get_bool(j, "rayTracing", false);
         if let Some(m) = j.get("layers").and_then(Json::as_object) {
             s.layer_names = std::array::from_fn(|_| String::new());
             for (k, v) in m {

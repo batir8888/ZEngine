@@ -430,6 +430,29 @@ impl EditorApp {
                         .into(),
                 ),
             }
+        } else if e.settings().ray_tracing && !linux_target {
+            // Ray tracing on DX12: wgpu compiles shaders with DXC's library (ray queries need shader model 6.5).
+            let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+            let dxc = self.build_dxc_dir();
+            match dxc.as_ref().map(|d| d.join("bin").join(arch)).filter(|b| b.join("dxcompiler.dll").is_file()) {
+                Some(bin) => {
+                    for n in ["dxcompiler.dll", "dxil.dll"] {
+                        if bin.join(n).is_file() {
+                            put(&mut r, &bin.join(n), &format!("dxc/bin/{arch}/{n}"));
+                        }
+                    }
+                    let dxc = dxc.expect("found");
+                    for f in std::fs::read_dir(&dxc).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
+                        let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if f.is_file() && (n.starts_with("LICENSE") || n.starts_with("LICENCE")) {
+                            put(&mut r, &f, &format!("dxc/{n}"));
+                        }
+                    }
+                }
+                None => r.warnings.push(
+                    "Ray tracing: DXC's dxcompiler.dll was not found; on DX12 the game runs without ray tracing".into(),
+                ),
+            }
         }
         let server_skips = |p: &Path| {
             server

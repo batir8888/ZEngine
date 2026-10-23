@@ -170,6 +170,12 @@ namespace ZEngine
             int* a = stackalloc int[2] { kernel, buffer.handle };
             Call(3, name, a, 2);
         }
+        // A WGSL kernel's `var name: acceleration_structure` (ray queries).
+        public void SetRayTracingAccelerationStructure(int kernel, string name, Rendering.RayTracingAccelerationStructure accelerationStructure)
+        {
+            int* a = stackalloc int[2] { kernel, accelerationStructure.handle };
+            Call(3, name, a, 2);
+        }
         public void Dispatch(int kernel, int threadGroupsX, int threadGroupsY, int threadGroupsZ)
         {
             int* a = stackalloc int[4] { kernel, threadGroupsX, threadGroupsY, threadGroupsZ };
@@ -180,6 +186,11 @@ namespace ZEngine
     public static class SystemInfo
     {
         public static bool supportsComputeShaders => ComputeShader.supported;
+        // Ray queries in compute kernels (the Ray Tracing project setting on a DX12 or Vulkan GPU that has them).
+        public static bool supportsInlineRayTracing => Rendering.RayTracingAccelerationStructure.Call(19) == 1;
+        public static bool supportsRayTracing => supportsInlineRayTracing;
+        // Ray tracing shaders (.raytrace) are not supported: trace rays from compute kernels.
+        public static bool supportsRayTracingShaders => false;
         public static string operatingSystem => Environment.OSVersion.VersionString;
         public static int processorCount => Environment.ProcessorCount;
     }
