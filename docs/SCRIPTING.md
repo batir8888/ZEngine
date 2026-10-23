@@ -438,6 +438,10 @@ Shader "Custom/Outlined" {
 `Comp [_StencilComp]` (числа `CompareFunction` / `StencilOp`, как в Unity). Так делаются маски, порталы и
 «окна» — маска с `ColorMask 0` и `Pass Replace` в ранней очереди, объекты за ней с `Comp Equal`.
 
+`UsePass "Custom/Other/OUTLINE"` внутри `SubShader` берёт проход с именем `OUTLINE` (регистр не важен) у шейдера
+`Custom/Other` — с его состояниями и блоками HLSLINCLUDE; программа прохода видит свойства текущего шейдера.
+Правка исходного шейдера пересобирает и тот, что взял его проход.
+
 Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
 `meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
 `Shader.EnableKeyword("GLOW_ON")`, `Shader.SetGlobalFloat("_Wind", 1)`.

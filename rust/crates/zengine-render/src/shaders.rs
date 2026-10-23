@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use zengine_assets::AssetDatabase;
+use zengine_assets::{AssetDatabase, AssetType};
 use zengine_core::{Json, files};
 
 use crate::shader::{ComputeShaderAsset, ShaderAsset};
@@ -23,6 +23,10 @@ pub struct ShaderLibrary {
     /// Graph file stamp -> the sub graphs it calls.
     graph_deps: HashMap<String, (u64, Vec<String>)>,
     transient: HashMap<String, (u64, Arc<ShaderAsset>)>,
+    /// Shaders whose passes a shader takes with UsePass (references).
+    use_deps: HashMap<String, Vec<String>>,
+    /// Shaders being loaded (UsePass cycles).
+    loading: Vec<String>,
 }
 
 fn is_graph(path: &str) -> bool {
@@ -59,6 +63,10 @@ impl ShaderLibrary {
         let mut stamp = db.asset_file_stamp(r);
         let path = db.path_from_ref(r);
         if stamp == 0 || !is_graph(&path) {
+            // The shaders it takes passes from.
+            for d in self.use_deps.get(r).into_iter().flatten() {
+                stamp = stamp.wrapping_mul(1099511628211) ^ db.asset_file_stamp(d);
+            }
             return stamp;
         }
         // Graphs: also the sub graphs they call (recursively, at most a few levels). A graph's sub graph list
@@ -126,11 +134,64 @@ impl ShaderLibrary {
                 }
             }
         } else {
-            ShaderAsset::parse(&text, &path)
+            let mut s = ShaderAsset::parse(&text, &path);
+            self.resolve_use_passes(db, r, &mut s);
+            s
         };
         let a = Arc::new(asset);
         self.shaders.insert(r.to_owned(), (stamp, a.clone()));
         Some(a)
+    }
+
+    /// Replaces the UsePass placeholders of `s` (loaded from `r`) with the named passes of other shaders (found by
+    /// their `Shader "..."` names among the project's shaders).
+    fn resolve_use_passes(&mut self, db: &AssetDatabase, r: &str, s: &mut ShaderAsset) {
+        if s.passes.iter().all(|p| p.use_pass.is_empty()) {
+            self.use_deps.remove(r);
+            return;
+        }
+        self.loading.push(r.to_owned());
+        let shaders: Vec<String> = db
+            .all()
+            .iter()
+            .filter(|a| a.asset_type == AssetType::Shader)
+            .map(|a| a.guid.to_string())
+            .filter(|g| !self.loading.contains(g))
+            .collect();
+        let mut deps = Vec::new();
+        let mut passes = Vec::with_capacity(s.passes.len());
+        for p in std::mem::take(&mut s.passes) {
+            if p.use_pass.is_empty() {
+                passes.push(p);
+                continue;
+            }
+            let (shader_name, pass_name) = p.use_pass.rsplit_once('/').unwrap_or(("", p.use_pass.as_str()));
+            let mut found = None;
+            for g in &shaders {
+                if let Some(other) = self.load(db, g).filter(|o| o.name == shader_name) {
+                    found = other
+                        .passes
+                        .iter()
+                        .find(|q| q.use_pass.is_empty() && q.name.eq_ignore_ascii_case(pass_name))
+                        .map(|q| (g.clone(), other.clone(), q.clone()));
+                    break;
+                }
+            }
+            match found {
+                Some((g, other, mut q)) => {
+                    if q.origin.is_none() {
+                        q.origin = Some((other.path.clone(), other.includes.clone()));
+                    }
+                    deps.push(g);
+                    passes.push(q);
+                }
+                None => s.errors.push(format!("{}: UsePass \"{}\": no such shader or pass", s.path, p.use_pass)),
+            }
+        }
+        s.passes = passes;
+        s.summarize();
+        self.loading.pop();
+        self.use_deps.insert(r.to_owned(), deps);
     }
 
     /// The parsed .compute asset; reloaded when the file changes.
@@ -152,6 +213,7 @@ impl ShaderLibrary {
     }
 
     pub fn clear(&mut self) {
+        self.use_deps.clear();
         self.shaders.clear();
         self.compute.clear();
         self.stamps.clear();
