@@ -141,21 +141,34 @@ pub fn precompile(
             }
             let p = &s.passes[pass];
             let shipped = manifest.entry((s.path.clone(), pass)).or_default();
+            // Shaders with virtual textures also with them as ordinary textures (devices without virtual
+            // texturing, e.g. OpenGL, add ZE_VT_FALLBACK to the variant's keywords).
+            let virtual_textures = s.properties.iter().any(|p| p.virtual_texture);
             for keywords in variants.into_iter().take(MAX_PASS_VARIANTS) {
-                let (source, defines) = match custom::variant_input(db, &s, pass, &keywords) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        report.errors.push(e);
-                        continue;
-                    }
-                };
-                // What `custom::build` compiles: the vertex stage with semantics (input mapping) and without.
-                let source = Arc::new(source);
-                jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), true));
-                jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), false));
-                jobs.push((source, p.fragment_entry.clone(), Stage::Fragment, defines, false));
-                shipped.push(keywords);
-                report.variants += 1;
+                let mut sets = vec![keywords.clone()];
+                if virtual_textures {
+                    sets.push(keywords.iter().cloned().chain(["ZE_VT_FALLBACK".to_owned()]).collect());
+                }
+                let mut ok = true;
+                for set in &sets {
+                    let (source, defines) = match custom::variant_input(db, &s, pass, set) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            report.errors.push(e);
+                            ok = false;
+                            break;
+                        }
+                    };
+                    // What `custom::build` compiles: the vertex stage with semantics (input mapping) and without.
+                    let source = Arc::new(source);
+                    jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), true));
+                    jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), false));
+                    jobs.push((source, p.fragment_entry.clone(), Stage::Fragment, defines, false));
+                }
+                if ok {
+                    shipped.push(keywords);
+                    report.variants += 1;
+                }
             }
         }
     }

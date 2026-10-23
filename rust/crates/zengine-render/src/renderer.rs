@@ -20,7 +20,7 @@ use zengine_scene::components::{
 use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
 use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::custom::{self, CustomProgram};
-use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage};
+use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::gpu::Gpu;
 use crate::program::{
     BindKind, Blend, DepthMode, LayoutOverrides, PipelineCache, PipelineKey, Program, VertexKind, build_stage,
@@ -39,10 +39,13 @@ mod lightmaps;
 mod lights2d;
 mod probes;
 mod streaming;
+mod vt;
 use draw_list::{DrawKind, DrawList};
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
+pub use vt::VirtualTextureStats;
+use vt::VirtualTexturing;
 
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
@@ -570,6 +573,8 @@ pub struct Renderer {
     textures: Cache<Texture, GpuTexture>,
     /// Mipmap streaming of textures imported with Streaming Mipmaps.
     streaming: Streaming,
+    /// Virtual textures of `[VirtualTexture]` shader properties.
+    vt: VirtualTexturing,
     samplers: Samplers,
     fallbacks: Fallbacks,
     shadow: Option<ShadowMap>,
@@ -827,6 +832,7 @@ impl Renderer {
             meshes: Cache::default(),
             textures: Cache::default(),
             streaming: Streaming::default(),
+            vt: VirtualTexturing::default(),
             samplers: Samplers::new(device),
             fallbacks: Fallbacks::new(device, &gpu.queue),
             shadow: None,
@@ -1582,6 +1588,7 @@ impl Renderer {
             for (reg, view, sampler) in textures.as_ref().unwrap_or(&material.textures) {
                 binds = binds.tex(*reg, view).sam(*reg, sampler);
             }
+            let binds = self.bind_vt_feedback(binds);
             for (cp, pipeline, _) in &material.passes {
                 let (bind_group, offsets) = self.bind(&cp.program, &binds);
                 draws.push(Prepared {
@@ -1813,6 +1820,7 @@ impl Renderer {
         self.meshes.prune();
         self.textures.prune();
         self.update_streaming();
+        self.update_virtual_textures();
         self.tilemaps.begin_frame();
         self.stats = RendererStats::default();
         self.timers.harvest(&self.gpu.device, false);
@@ -3245,7 +3253,12 @@ impl Renderer {
         let mut passes = Vec::with_capacity(indices.len());
         for i in indices {
             // A build's player draws with the variants it shipped (the closest one for stripped keywords).
-            let active = crate::precompile::shipped_variant(&s.path, i, custom::active_keywords(s, i, mat, keywords));
+            let mut active =
+                crate::precompile::shipped_variant(&s.path, i, custom::active_keywords(s, i, mat, keywords));
+            // Virtual texture properties as ordinary textures where the device cannot do virtual texturing.
+            if !self.supports_virtual_textures() && s.properties.iter().any(|p| p.virtual_texture) {
+                active.push("ZE_VT_FALLBACK".into());
+            }
             let cp = self.custom_program(db, &mat.shader, s, i, &active)?;
             let p = &s.passes[i];
             let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };
@@ -3297,9 +3310,9 @@ impl Renderer {
             let pipeline = self.pipeline(&cp.program, &key);
             passes.push((cp, pipeline, stencil_ref));
         }
-        let (values, textures) = custom::property_values(s, mat, None);
+        let (mut values, textures) = custom::property_values(s, mat, None);
+        let textures = self.custom_textures(db, s, &textures, &mut values);
         let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
-        let textures = self.custom_textures(db, &textures);
         Some(Arc::new(CustomMaterial { passes, props, textures, grabs }))
     }
 
@@ -3347,9 +3360,10 @@ impl Renderer {
         // A per-renderer property block: this draw's own constants and textures.
         let own = self.draws[rec].block.as_ref().map(|block| custom::property_values(s, mat, Some(block)));
         match own {
-            Some((values, textures)) => {
+            Some((mut values, textures)) => {
+                let textures = self.custom_textures(db, s, &textures, &mut values);
                 let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
-                (obj_ref, props, Some(self.custom_textures(db, &textures)))
+                (obj_ref, props, Some(textures))
             }
             None => (obj_ref, cm.props, None),
         }
@@ -3388,10 +3402,48 @@ impl Renderer {
     }
 
     /// Views and samplers of a custom shader's texture properties (t4.. / s4..), from [`custom::property_values`].
-    fn custom_textures(&mut self, db: &mut AssetDatabase, textures: &[String]) -> CustomTextures {
-        let mut out = Vec::with_capacity(textures.len());
+    /// Virtual texture properties bind their page tables (and the tile cache once) and write their constants into
+    /// `values`.
+    fn custom_textures(
+        &mut self,
+        db: &mut AssetDatabase,
+        s: &ShaderAsset,
+        textures: &[String],
+        values: &mut [f32],
+    ) -> CustomTextures {
+        let mut out = Vec::with_capacity(textures.len() + 2);
+        let virtual_props: Vec<bool> = s
+            .properties
+            .iter()
+            .filter(|p| p.prop_type == crate::shader::PropertyType::Texture)
+            .map(|p| p.virtual_texture)
+            .collect();
+        let vt_on = self.supports_virtual_textures();
+        let (mut vt_index, vt_base) = (0, s.properties.len().max(1) * 4);
         for (i, t) in textures.iter().enumerate() {
             let reg = 4 + i as u32;
+            if virtual_props.get(i) == Some(&true) {
+                vt_index += 1;
+                if vt_on {
+                    let tex = match t.strip_prefix("default:") {
+                        Some(d) => Some(self.vt_default(d)),
+                        None => db.load_texture(t),
+                    };
+                    // Compressed textures cannot be virtual: white instead.
+                    let vt = tex.and_then(|t| self.virtual_texture(&t)).or_else(|| {
+                        let white = self.vt_default("white");
+                        self.virtual_texture(&white)
+                    });
+                    if let Some((view, params)) = vt {
+                        let at = vt_base + (vt_index - 1) * 4;
+                        if let Some(v) = values.get_mut(at..at + 4) {
+                            v.copy_from_slice(&params);
+                        }
+                        out.push((reg, view, self.samplers.linear.clone()));
+                    }
+                    continue;
+                }
+            }
             let (view, sampler) = match t.strip_prefix("default:") {
                 Some(d) => (
                     match d {
@@ -3412,7 +3464,23 @@ impl Renderer {
             };
             out.push((reg, view, sampler));
         }
+        if vt_on
+            && vt_index > 0
+            && let Some((srgb, linear, _)) = self.vt_shared()
+        {
+            let reg = crate::shader::VT_CACHE_REGISTER;
+            out.push((reg, srgb, self.samplers.ui.clone()));
+            out.push((reg + 1, linear, self.samplers.ui.clone()));
+        }
         out
+    }
+
+    /// The feedback buffer of virtual textures (u1) in `binds`, when there is one.
+    fn bind_vt_feedback(&self, mut binds: Binds) -> Binds {
+        if let Some((_, _, (id, buffer))) = self.vt_shared() {
+            binds.storage.push((UAV_BASE + crate::shader::VT_FEEDBACK_UAV, id, buffer));
+        }
+        binds
     }
 
     /// One draw with a material's own shader (each of its forward passes); false when the shader cannot be used
@@ -3439,6 +3507,7 @@ impl Renderer {
         for (reg, view, sampler) in own_textures.as_ref().unwrap_or(&cm.textures) {
             binds = binds.tex(*reg, view).sam(*reg, sampler);
         }
+        binds = self.bind_vt_feedback(binds);
         for (i, name) in s.grab_names().iter().enumerate() {
             let view = self.grab_view(name);
             let reg = crate::shader::GRAB_REGISTER + i as u32;

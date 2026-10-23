@@ -22,3 +22,4 @@ mod streaming;
 mod tilemap;
 mod ui_batching;
 mod vfx;
+mod virtual_textures;

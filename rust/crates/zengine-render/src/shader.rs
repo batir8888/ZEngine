@@ -104,6 +104,8 @@ pub struct ShaderProperty {
     pub value: [f32; 4],
     /// Default texture: white, black, gray, bump.
     pub texture: String,
+    /// `[VirtualTexture]` 2D property: sampled with `ZE_SAMPLE_VT` through a page table (virtual texturing).
+    pub virtual_texture: bool,
 }
 
 impl Default for ShaderProperty {
@@ -116,6 +118,7 @@ impl Default for ShaderProperty {
             max: 1.0,
             value: [0.0; 4],
             texture: "white".into(),
+            virtual_texture: false,
         }
     }
 }
@@ -188,6 +191,54 @@ impl Default for ShaderPass {
 
 /// Texture register of a shader's first GrabPass texture (the second one takes the next).
 pub const GRAB_REGISTER: u32 = 12;
+/// Virtual texturing: the tile cache (sRGB view; the linear one is the next register, the sampler this one) and the
+/// feedback buffer.
+pub const VT_CACHE_REGISTER: u32 = 14;
+pub const VT_FEEDBACK_UAV: u32 = 1;
+
+/// Sampling of `[VirtualTexture]` properties, after the generated declarations. `_VT`: size in texels (x, y), mip
+/// levels | 256 for colour (sRGB) | 512 for clamped (z), first feedback word (w). Page table entries: cache slot x,
+/// y and the level of the tile in bits 0-7, 8-15, 16-23.
+const VT_LIBRARY: &str = r#"#ifdef ZE_VT_FALLBACK
+#define ZE_SAMPLE_VT(name, uv) name.Sample(sampler##name, uv)
+#else
+Texture2D _ZEngineVTCacheSrgb : register(t14);
+Texture2D _ZEngineVTCache : register(t15);
+SamplerState sampler_ZEngineVTCache : register(s14);
+RWStructuredBuffer<uint> _ZEngineVTFeedback : register(u1);
+float4 ZEngineSampleVT(Texture2D<uint> pageTable, float4 vt, float2 uv) {
+    uint flags = (uint)vt.z;
+    uint levels = flags & 255u;
+    float2 size = vt.xy;
+    float2 t = uv * size;
+    float2 dx = ddx(t), dy = ddy(t);
+    float lod = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8));
+    uint level = (uint)clamp(floor(lod), 0.0, (float)(levels - 1u));
+    float2 w = (flags & 512u) != 0u ? clamp(uv, 0.0, 0.99999) : frac(uv);
+    uint tw, th, tl;
+    pageTable.GetDimensions(0, tw, th, tl);
+    uint2 dims = max(uint2(tw, th) >> level, uint2(1u, 1u));
+    float2 lsize = max(floor(size / exp2((float)level)), 1.0);
+    uint2 page = min((uint2)(w * lsize / 128.0), dims - 1u);
+    uint offset = (uint)vt.w;
+    for (uint l = 0u; l < level; l++) {
+        uint2 d = max(uint2(tw, th) >> l, uint2(1u, 1u));
+        offset += d.x * d.y;
+    }
+    _ZEngineVTFeedback[offset + page.y * dims.x + page.x] = 1u;
+    uint e = pageTable.Load(int3(page, level));
+    float el = (float)((e >> 16) & 255u);
+    float2 esize = max(floor(size / exp2(el)), 1.0);
+    float2 local = w * esize - floor(w * esize / 128.0) * 128.0;
+    uint cw, ch;
+    _ZEngineVTCache.GetDimensions(cw, ch);
+    float2 p = (float2(e & 255u, (e >> 8) & 255u) * 136.0 + 4.0 + local) / float2(cw, ch);
+    if ((flags & 256u) != 0u) return _ZEngineVTCacheSrgb.SampleLevel(sampler_ZEngineVTCache, p, 0);
+    return _ZEngineVTCache.SampleLevel(sampler_ZEngineVTCache, p, 0);
+}
+#define ZE_SAMPLE_VT(name, uv) ZEngineSampleVT(name##_PageTable, name##_VT, uv)
+#endif
+"#;
 
 /// A stencil setting: a number, or a material property holding it (`[_StencilRef]`).
 #[derive(Clone, Debug, PartialEq)]
@@ -654,6 +705,14 @@ impl Parser {
         if t == "{" {
             return;
         }
+        // Attributes before the name: [VirtualTexture]; the others ([HDR], [NoScaleOffset], ...) do not change
+        // anything here.
+        let (mut t, mut virtual_texture) = (t, false);
+        while let Some(rest) = t.strip_prefix('[') {
+            let Some(close) = rest.find(']') else { break };
+            virtual_texture |= ieq(rest[..close].trim(), "VirtualTexture");
+            t = rest[close + 1..].trim_start();
+        }
         let Some((name, display, ty, range, default)) = parse_property_line(t) else {
             self.error(line_no, &format!("cannot read property: {t}"));
             return;
@@ -679,6 +738,13 @@ impl Parser {
             return;
         };
         parse_default(&default, &mut p);
+        if virtual_texture {
+            if p.prop_type == PropertyType::Texture {
+                p.virtual_texture = true;
+            } else {
+                self.error(line_no, &format!("[VirtualTexture] needs a 2D property: {}", p.name));
+            }
+        }
         self.s.properties.push(p);
     }
 
@@ -1035,6 +1101,17 @@ impl ShaderAsset {
         for p in &self.properties {
             match p.prop_type {
                 PropertyType::Color | PropertyType::Vector => cb += &format!("    float4 {};\n", p.name),
+                PropertyType::Texture if p.virtual_texture => {
+                    // Its page table in the property's register (an ordinary texture with ZE_VT_FALLBACK).
+                    cb += &format!("    float4 {}_ST;\n", p.name);
+                    tex += &format!(
+                        "#ifdef ZE_VT_FALLBACK\nTexture2D {0} : register(t{1});\nSamplerState sampler{0} : \
+                         register(s{1});\n#else\nTexture2D<uint> {0}_PageTable : register(t{1});\n#endif\n",
+                        p.name,
+                        4 + ti
+                    );
+                    ti += 1;
+                }
                 PropertyType::Texture => {
                     cb += &format!("    float4 {}_ST;\n", p.name);
                     tex += &format!("Texture2D {} : register(t{});\n", p.name, 4 + ti);
@@ -1056,11 +1133,18 @@ impl ShaderAsset {
         if self.properties.is_empty() {
             cb += "    float4 _zengineUnused;\n";
         }
+        // Virtual textures: their constants after the property slots (see `VT_LIBRARY`).
+        for p in self.properties.iter().filter(|p| p.virtual_texture) {
+            cb += &format!("    float4 {}_VT;\n", p.name);
+        }
         cb += "};\n";
         // GrabPass textures (t12, t13).
         for (i, name) in self.grab_names().iter().enumerate() {
             tex += &format!("Texture2D {name} : register(t{});\n", GRAB_REGISTER + i as u32);
             tex += &format!("SamplerState sampler{name} : register(s{});\n", GRAB_REGISTER + i as u32);
+        }
+        if self.properties.iter().any(|p| p.virtual_texture) {
+            tex += VT_LIBRARY;
         }
         cb + &tex
     }
@@ -1078,7 +1162,7 @@ impl ShaderAsset {
 
     /// Size of the property constant buffer in floats.
     pub fn cbuffer_floats(&self) -> usize {
-        self.properties.len().max(1) * 4
+        (self.properties.len().max(1) + self.properties.iter().filter(|p| p.virtual_texture).count()) * 4
     }
 
     /// float4 slot of a property (textures: their _ST).
