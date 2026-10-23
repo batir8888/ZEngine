@@ -370,6 +370,8 @@ public class Inventory : MonoBehaviour
     [TextArea(2, 5)] public string notes = "";
     [SerializeField] List<string> tags = new();
     public int totalCount;
+    public Transform[] targets;
+    public int[] counts;
 
     void Start()
     {
@@ -405,6 +407,9 @@ public class Inventory : MonoBehaviour
     assert!(find("waypoints").is_some_and(|x| x.element[0].ty == "ref"));
     assert!(find("notes").is_some_and(|x| x.lines == 5));
     assert!(find("tags").is_some()); // private [SerializeField] List<string>
+    // Arrays without an initializer: null in the defaults instance, described as empty arrays.
+    assert!(find("targets").is_some_and(|x| x.element[0].ty == "ref" && x.value == json!([])));
+    assert!(find("counts").is_some_and(|x| x.element[0].ty == "int" && x.value == json!([])));
     assert!(scripts.describe("NoSuchType").is_empty());
 
     // Serialized fields reach the instance; live values and inspector edits.

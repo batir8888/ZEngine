@@ -582,6 +582,7 @@ namespace ZEngine
         static object? CreateDefault(Type t)
         {
             if (t == typeof(string)) return "";
+            if (t.IsArray) return Array.CreateInstance(t.GetElementType()!, 0);   // arrays have no constructor to call
             try { return Activator.CreateInstance(t, nonPublic: true); }
             catch (Exception)
             {
