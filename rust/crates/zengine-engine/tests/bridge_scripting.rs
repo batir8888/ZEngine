@@ -418,6 +418,12 @@ public class CameraProbe : MonoBehaviour
         new GameObject("Cam7:" + light2d.lightType + ":" + light2d.pointLightOuterRadius + ":" + light2d.targetSortingLayers
                        + ":" + caster.castsShadows + ":" + caster.selfShadows
                        + ":" + (light2d.GetComponent<ZEngine.Rendering.Universal.ShadowCaster2D>() == caster));
+        int defaultPoints = light2d.shapePath.Length;
+        light2d.SetShapePath(new[] { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 2f, 0f) });
+        caster.SetShapePath(new[] { new Vector3(0f, 0f, 0f), new Vector3(1f, 1f, 0f) });
+        light2d.shapeLightFalloffSize = 0.25f;
+        new GameObject("Free:" + defaultPoints + ":" + light2d.shapePath.Length + ":" + light2d.shapePath[2].y + ":"
+                       + caster.shapePath.Length + ":" + light2d.shapeLightFalloffSize);
         var vfx = new GameObject("Vfx").AddComponent<ZEngine.VFX.VisualEffect>();
         vfx.SetFloat("Rate", 25f);
         vfx.SetVector3("Wind", new Vector3(1f, 2f, 3f));
@@ -448,6 +454,7 @@ fn cameras(e: &Engine, root: &Path) {
         "Cam5:False:True",
         "Cam6:ViaScripting:5:True:1:2:True:6",
         "Cam7:Global:4.5:Front, Back:True:True:True",
+        "Free:4:3:2:2:0.25",
         "Cam8:25:3:False:2:OnPlay:True",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Cam")).collect::<Vec<_>>());

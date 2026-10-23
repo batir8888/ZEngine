@@ -283,3 +283,49 @@ fn normal_maps_shadows_cookies_and_tilemaps() {
     println!("tilemap: near {near}, far {far}");
     assert!(near > 200 && far < 10, "{near} {far}");
 }
+
+/// Freeform lights: their polygon is lit evenly, the light fades over the falloff size around it and follows the
+/// object's transform; a shadow caster inside the reach shadows it.
+#[test]
+fn freeform_lights() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut rt = r.create_render_target(SIZE as u32, SIZE as u32);
+    let mut s = Scene::new();
+    sprite(&mut s, Vec3::ZERO, 10.0, "Default", "");
+    let (lgo, lid) = light(&mut s, Vec3::ZERO, |l| {
+        l.light_type = 1;
+        l.shape_path = json!([[-2.0, -2.0], [2.0, -2.0], [0.0, 2.0]]);
+        l.shape_light_falloff_size = 1.0;
+    });
+    let shot = shoot(&mut r, &mut db, &mut s, &mut rt);
+    let (inside, edge, near, far) = (shot.at(1.5, -1.5), shot.at(0.0, 1.5), shot.at(0.0, -2.5), shot.at(4.0, 4.0));
+    println!("freeform: inside {inside}, edge {edge}, near {near}, far {far}");
+    assert!(inside > 245 && edge > 245, "even inside the polygon: {inside} {edge}");
+    assert!((20..235).contains(&near) && far < 10, "fading outside: {near} {far}");
+    // Turned upside down: the corner at (1.5, -1.5) falls outside the polygon (half a unit beyond its edge).
+    s.transform_mut(lgo).local_rotation = Quat::euler(Vec3::new(0.0, 0.0, 180.0));
+    let shot = shoot(&mut r, &mut db, &mut s, &mut rt);
+    let turned = shot.at(1.5, -1.5);
+    assert!(turned < inside - 40 && shot.at(0.0, -1.0) > 245, "follows the transform: {turned}");
+    s.transform_mut(lgo).local_rotation = Quat::IDENTITY;
+    // A wide falloff of 0 ends the light at the polygon's edge.
+    s.get_as_mut::<Light2D>(lid).unwrap().shape_light_falloff_size = 0.0;
+    let shot = shoot(&mut r, &mut db, &mut s, &mut rt);
+    assert!(shot.at(0.0, -2.5) < 10, "no falloff");
+    // Shadows from a caster between the object's centre and the polygon's corner.
+    {
+        let l = s.get_as_mut::<Light2D>(lid).unwrap();
+        l.shape_light_falloff_size = 1.0;
+        l.shadows_enabled = true;
+        l.shadow_intensity = 1.0;
+    }
+    let caster = s.create("Caster", None);
+    let cid = s.add_component(caster, "ShadowCaster2D").unwrap();
+    s.get_as_mut::<ShadowCaster2D>(cid).unwrap().shape_path =
+        json!([[0.6, -0.4], [1.2, -0.4], [1.2, -1.0], [0.6, -1.0]]);
+    let shot = shoot(&mut r, &mut db, &mut s, &mut rt);
+    println!("freeform shadow: behind {} beside {}", shot.at(1.5, -1.5), shot.at(-1.5, -1.5));
+    assert!(shot.at(1.5, -1.5) < 60 && shot.at(-1.5, -1.5) > 245, "shadowed behind the caster only");
+}

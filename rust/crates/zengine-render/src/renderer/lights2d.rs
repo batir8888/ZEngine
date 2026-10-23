@@ -16,7 +16,7 @@ use zengine_scene::components::{Light2D, Light2DType, ShadowCaster2D, SpriteRend
 
 use super::{Binds, Prepared, Renderer, ViewParams};
 use crate::capture::FrameEvent;
-use crate::cb::{self, Light2dCb, MAX_LIGHTS_2D, ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::cb::{self, Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::program::{Blend, DepthMode, PipelineKey, VertexKind};
 use crate::resources::View;
 use crate::sprites::sorting_layer_index;
@@ -156,8 +156,8 @@ impl Renderer {
         for &cid in scene.view::<Light2D>().iter() {
             let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
             let Some(l) = e.data.downcast_ref::<Light2D>() else { continue };
-            if !e.enabled || !scene.active_in_hierarchy(go) || l.light_type == 1 {
-                continue; // Freeform lights are not drawn
+            if !e.enabled || !scene.active_in_hierarchy(go) {
+                continue;
             }
             let pos = scene.position(go);
             let reach = match l.light_type {
@@ -182,6 +182,7 @@ impl Renderer {
         let mut slots = 0;
         let (casters, no_self_shadow) = self.shadow_casters_2d(db, scene);
         let mut rows: Vec<Vec<[f32; 2]>> = Vec::new();
+        let mut poly_points = 0usize;
         for (k, (_, go, l)) in lights.iter().enumerate() {
             let world = scene.local_to_world(*go);
             let origin = world.transform_point(Vec3::ZERO);
@@ -231,6 +232,39 @@ impl Renderer {
                     if l.shadows_enabled && l.shadow_intensity > 0.0 && !casters.is_empty() {
                         f.color[k][3] = rows.len() as f32;
                         rows.push(shadow_row(Vec2::new(origin.x, origin.y), outer, &casters));
+                    }
+                }
+                t if t == Light2DType::Freeform as i32 => {
+                    // The polygon in world space; lit inside, fading over the falloff size outside.
+                    let pts: Vec<Vec2> = l
+                        .points()
+                        .iter()
+                        .map(|p| {
+                            let w = world.transform_point(Vec3::new(p[0], p[1], 0.0));
+                            Vec2::new(w.x, w.y)
+                        })
+                        .collect();
+                    if pts.len() < 3 || poly_points + pts.len() > MAX_FREEFORM_POINTS_2D {
+                        f.color[k] = [0.0; 4];
+                        continue;
+                    }
+                    for (i, p) in pts.iter().enumerate() {
+                        let e = poly_points + i;
+                        let slot = &mut f.poly[e / 2];
+                        slot[(e % 2) * 2] = p.x;
+                        slot[(e % 2) * 2 + 1] = p.y;
+                    }
+                    let falloff_size = l.shape_light_falloff_size.max(0.0);
+                    f.shape[k] = [poly_points as f32, pts.len() as f32, falloff_size, 0.0];
+                    poly_points += pts.len();
+                    // Shadows: from the object's position over the polygon's reach.
+                    let o = Vec2::new(origin.x, origin.y);
+                    let outer = pts.iter().map(|p| (p.x - o.x).hypot(p.y - o.y)).fold(0.0f32, f32::max) + falloff_size;
+                    let falloff = 0.5 + 3.0 * l.falloff_intensity.clamp(0.0, 1.0);
+                    f.dir[k] = [outer.max(0.001), 0.0, falloff, l.shadow_intensity.clamp(0.0, 1.0)];
+                    if l.shadows_enabled && l.shadow_intensity > 0.0 && !casters.is_empty() {
+                        f.color[k][3] = rows.len() as f32;
+                        rows.push(shadow_row(o, outer.max(0.001), &casters));
                     }
                 }
                 t if t == Light2DType::Sprite as i32 => {

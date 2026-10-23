@@ -2746,6 +2746,15 @@ impl EditorApp {
                         draw_sphere(r, pos, rz.max_distance, Color::rgba(0.8, 0.55, 1.0, 0.4), 48);
                     }
                 }
+                if let Some(l) = c.downcast_ref::<Light2D>().filter(|l| l.light_type == 1) {
+                    // 2D freeform light: its polygon in the sprites' plane.
+                    let pts: Vec<Vec3> =
+                        l.points().iter().map(|p| world.transform_point(Vec3::new(p[0], p[1], 0.0))).collect();
+                    let lc = Color::rgba(1.0, 0.92, 0.45, 0.9);
+                    for (i, a) in pts.iter().enumerate() {
+                        r.draw_line(*a, pts[(i + 1) % pts.len()], lc, false);
+                    }
+                }
                 if let Some(l) = c.downcast_ref::<Light2D>().filter(|l| l.light_type == 3) {
                     // 2D point light: inner and outer radius in the sprites' plane, and the cone's edges.
                     let lc = Color::rgba(1.0, 0.92, 0.45, 0.9);
