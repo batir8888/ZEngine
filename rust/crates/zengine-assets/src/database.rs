@@ -752,12 +752,13 @@ impl AssetDatabase {
             Some(Arc::new(builtin_texture(name)))
         } else {
             // Import cache (Library/Imported/<guid>/texture.ptex), else decode the file (and fill the cache).
+            let normal_map = self.sprite_normal_map(r);
             self.make_texture_job(r).and_then(|mut job| {
                 import::run_texture_job(&mut job);
                 if job.tex.is_none() && !job.error.is_empty() {
                     log_error!("Failed to decode texture '{}': {}", self.path_from_ref(r), job.error);
                 }
-                job.tex.map(Arc::new)
+                job.tex.map(|t| Arc::new(Texture { normal_map, ..t }))
             })
         };
         self.texture_cache.insert(r.to_owned(), tex.clone());
@@ -798,9 +799,52 @@ impl AssetDatabase {
         self.importer_settings(path).map(|j| TextureImportSettings::from_json(&j)).unwrap_or_default()
     }
 
-    /// Rewrites the .meta; the next load reimports with the new settings.
+    /// The secondary textures of a sprite texture (`importer.secondaryTextures`: name -> texture reference).
+    pub fn secondary_textures(&self, path: &str) -> Map<String, Json> {
+        self.importer_settings(path)
+            .and_then(|j| j.get("secondaryTextures").and_then(Json::as_object).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The normal map of the sprite texture `r` lit by 2D lights (secondary texture `_NormalMap`), "" without one.
+    pub fn sprite_normal_map(&self, r: &str) -> String {
+        let path = self.path_from_ref(r);
+        let s = self.secondary_textures(&path);
+        s.get("_NormalMap").and_then(Json::as_str).unwrap_or("").to_owned()
+    }
+
+    /// Sets (or with "" removes) a secondary texture of a sprite texture in its .meta.
+    pub fn set_secondary_texture(&mut self, path: &str, name: &str, texture: &str) -> bool {
+        let mut importer = self.importer_settings(path).filter(Json::is_object).unwrap_or(Json::Object(Map::new()));
+        let mut s = self.secondary_textures(path);
+        if texture.is_empty() {
+            s.remove(name);
+        } else {
+            s.insert(name.to_owned(), texture.into());
+        }
+        let o = importer.as_object_mut().expect("object");
+        if s.is_empty() {
+            o.remove("secondaryTextures");
+        } else {
+            o.insert("secondaryTextures".into(), Json::Object(s));
+        }
+        if !self.set_importer_settings(path, AssetType::Texture, importer) {
+            return false;
+        }
+        let guid = self.ref_from_path(path);
+        self.texture_cache.remove(&guid);
+        self.cache_generation += 1;
+        true
+    }
+
+    /// Rewrites the .meta; the next load reimports with the new settings (the secondary textures are kept).
     pub fn set_texture_import_settings(&mut self, path: &str, s: &TextureImportSettings) -> bool {
-        if !self.set_importer_settings(path, AssetType::Texture, s.to_json()) {
+        let mut importer = s.to_json();
+        let secondary = self.secondary_textures(path);
+        if !secondary.is_empty() {
+            importer["secondaryTextures"] = Json::Object(secondary);
+        }
+        if !self.set_importer_settings(path, AssetType::Texture, importer) {
             return false;
         }
         let guid = self.ref_from_path(path);

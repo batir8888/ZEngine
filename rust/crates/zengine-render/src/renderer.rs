@@ -18,7 +18,7 @@ use zengine_scene::components::{
 };
 
 use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
-use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteVertex};
+use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage};
 use crate::gpu::Gpu;
@@ -35,8 +35,10 @@ use crate::uniforms::{Arena, UniformRef};
 mod draw_list;
 mod gi;
 mod lightmaps;
+mod lights2d;
 mod probes;
 use draw_list::{DrawKind, DrawList};
+use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
@@ -250,6 +252,8 @@ struct Programs {
     sky: Arc<Program>,
     line: Arc<Program>,
     particle: Arc<Program>,
+    /// Sprites and tiles lit by 2D lights.
+    sprite: Arc<Program>,
     ui: Arc<Program>,
     bright: Arc<Program>,
     blur: Arc<Program>,
@@ -621,6 +625,8 @@ pub struct Renderer {
     probe_bake: u64,
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume>,
+    /// Shadow maps of 2D point lights.
+    shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
     lightmaps: lightmaps::LightmapState,
     /// Baked occlusion culling of the scene drawn last: the data and each occludee's index.
@@ -680,7 +686,7 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 21] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 23] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -690,6 +696,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 21] = [
     ("VSParticle", Stage::Vertex),
     ("VSUI", Stage::Vertex),
     ("VSFull", Stage::Vertex),
+    ("VSSprite", Stage::Vertex),
     ("PSMesh", Stage::Fragment),
     ("PSMeshG", Stage::Fragment),
     ("PSSky", Stage::Fragment),
@@ -702,6 +709,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 21] = [
     ("PSComposite", Stage::Fragment),
     ("PSCopy", Stage::Fragment),
     ("PSSsr", Stage::Fragment),
+    ("PSSprite", Stage::Fragment),
 ];
 
 impl Renderer {
@@ -736,6 +744,13 @@ impl Renderer {
             sky: prog("Sky", "VSSky", Some("PSSky"))?,
             line: prog("Line", "VSLine", Some("PSLine"))?,
             particle: prog("Particle", "VSParticle", Some("PSParticle"))?,
+            // The 2D shadow maps are float textures read with Load.
+            sprite: prog_with(
+                "Sprite (2D lights)",
+                "VSSprite",
+                Some("PSSprite"),
+                &LayoutOverrides { unfilterable_textures: vec![SRV_BASE + 27], non_filtering_samplers: vec![] },
+            )?,
             ui: prog("UI", "VSUI", Some("PSUI"))?,
             bright: prog_with("Post bright", "VSFull", Some("PSBright"), &post)?,
             blur: prog_with("Post blur", "VSFull", Some("PSBlur"), &post)?,
@@ -814,6 +829,7 @@ impl Renderer {
             probe_frames: 0,
             probe_bake: 0,
             gi: None,
+            shadow_2d: None,
             lightmaps: Default::default(),
             occlusion: None,
             gpu,
@@ -2358,7 +2374,9 @@ impl Renderer {
             }
         }
 
-        // ---- sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written
+        // ---- sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written.
+        // With 2D lights in view the same quads also go into a lit stream (sprite program) with their axes, sorting
+        // layers, shadow caster ids and normal maps.
         let sprites_start = std::time::Instant::now();
         let mut verts = std::mem::take(&mut self.sprite_verts);
         verts.clear();
@@ -2370,6 +2388,9 @@ impl Renderer {
                 self.sprite_textures.0 = epoch;
                 self.sprite_textures.1.clear();
             }
+            let lights2d = if order.is_empty() { None } else { self.prepare_lights2d(db, scene, vp, &frustum) };
+            let mut lit_verts: Vec<SpriteLitVertex> = Vec::new();
+            let mut lit_batches: Vec<LitBatch> = Vec::new();
             let mut batches: Vec<crate::tilemaps::SpriteBatch> = Vec::new();
             let now = crate::tilemaps::now();
             for id in order {
@@ -2377,22 +2398,33 @@ impl Renderer {
                 if self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
                     continue;
                 }
-                if scene.get_as::<TilemapRenderer>(id).is_some() {
+                if let Some(tr) = scene.get_as::<TilemapRenderer>(id) {
                     // Tilemap: one quad per cell, batched by texture.
+                    let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &tr.sorting_layer) as f32;
+                    let (v0, b0) = (verts.len(), batches.len());
                     let t = &mut self.tilemaps;
                     crate::tilemaps::append_tilemap(t, db, scene, id, now, &frustum, &mut verts, &mut batches);
+                    if lights2d.is_some() && verts.len() > v0 {
+                        let axis = world_axis(&scene.local_to_world(go), 1.0, 1.0);
+                        // The new vertices by batch (the first may continue the batch before).
+                        let mut start: usize = batches[..b0.saturating_sub(1)].iter().map(|b| b.2 as usize).sum();
+                        for (tex, point, count) in batches[b0.saturating_sub(1)..].iter().cloned() {
+                            let (a, b) = (start.max(v0), start + count as usize);
+                            start = b;
+                            if a >= b {
+                                continue;
+                            }
+                            lit_verts.extend(verts[a..b].iter().map(|v| lit_vertex(v, axis)));
+                            push_lit(&mut lit_batches, LitBatch::new(tex, point, (b - a) as u32, layer, 0.0));
+                        }
+                    }
                     continue;
                 }
                 let world = scene.local_to_world(go);
                 let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
                 let tex = self.sprite_texture(db, id, &sp.sprite);
                 let (cols, rows) = (sp.columns.max(1), sp.rows.max(1));
-                let (mut w, mut h) = (1.0f32, 1.0f32);
-                if let Some(t) = &tex {
-                    let ppu = sp.pixels_per_unit.max(0.001);
-                    w = t.width as f32 / cols as f32 / ppu;
-                    h = t.height as f32 / rows as f32 / ppu;
-                }
+                let (w, h) = lights2d::sprite_size(tex.as_ref(), sp);
                 let frame = sp.frame.clamp(0, cols * rows - 1);
                 let mut u0 = (frame % cols) as f32 / cols as f32;
                 let mut u1 = u0 + 1.0 / cols as f32;
@@ -2432,6 +2464,14 @@ impl Renderer {
                     });
                 }
                 let point = sp.point_filter;
+                if let Some(l2d) = &lights2d {
+                    let flip = |f: bool| if f { -1.0 } else { 1.0 };
+                    let axis = world_axis(&world, flip(sp.flip_x), flip(sp.flip_y));
+                    lit_verts.extend(verts[verts.len() - 6..].iter().map(|v| lit_vertex(v, axis)));
+                    let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &sp.sorting_layer) as f32;
+                    let caster = l2d.no_self_shadow.get(&go).copied().unwrap_or(0.0);
+                    push_lit(&mut lit_batches, LitBatch::new(tex.clone(), point, 6, layer, caster));
+                }
                 match batches.last_mut() {
                     Some(b) if b.1 == point && b.0.as_ref().map(Arc::as_ptr) == tex.as_ref().map(Arc::as_ptr) => {
                         b.2 += 6
@@ -2439,7 +2479,9 @@ impl Renderer {
                     _ => batches.push((tex, point, 6)),
                 }
             }
-            if !verts.is_empty() {
+            if let Some(l2d) = lights2d.filter(|_| !lit_verts.is_empty()) {
+                self.draw_lit_sprites(db, &mut main, frame_ref, main_format, &l2d, &lit_verts, lit_batches);
+            } else if !verts.is_empty() {
                 let stream = self.push_stream(bytemuck::cast_slice(&verts));
                 let program = self.programs.particle.clone();
                 let mut key = PipelineKey::new(&program, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));

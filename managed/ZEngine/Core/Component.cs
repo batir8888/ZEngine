@@ -60,6 +60,8 @@ namespace ZEngine
             if (t == typeof(Camera)) return "Camera";
             if (t == typeof(Light)) return "Light";
             if (t == typeof(ReflectionProbe)) return "ReflectionProbe";
+            if (t == typeof(Rendering.Universal.Light2D)) return "Light2D";
+            if (t == typeof(Rendering.Universal.ShadowCaster2D)) return "ShadowCaster2D";
             if (t == typeof(MeshRenderer)) return "MeshRenderer";
             if (t == typeof(SkinnedMeshRenderer)) return "SkinnedMeshRenderer";
             if (t == typeof(Rigidbody)) return "Rigidbody";
@@ -121,6 +123,8 @@ namespace ZEngine
                 "Camera" => new Camera(),
                 "Light" => new Light(),
                 "ReflectionProbe" => new ReflectionProbe(),
+                "Light2D" => new Rendering.Universal.Light2D(),
+                "ShadowCaster2D" => new Rendering.Universal.ShadowCaster2D(),
                 "MeshRenderer" => new MeshRenderer(),
                 "SkinnedMeshRenderer" => new SkinnedMeshRenderer(),
                 "Rigidbody" => new Rigidbody(),

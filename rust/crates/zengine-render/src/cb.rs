@@ -137,6 +137,32 @@ pub struct SpriteVertex {
     pub color: [f32; 4],
 }
 
+/// A sprite or tile vertex lit by 2D lights: the sprite's world x axis (xy) and its flips (z, w: -1 flipped).
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct SpriteLitVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub axis: [f32; 4],
+}
+
+/// Most 2D lights in a view (see `Light2DCB` in builtin.hlsl).
+pub const MAX_LIGHTS_2D: usize = 16;
+
+/// The 2D lights of a view (b5).
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct Light2dCb {
+    pub count: [f32; 4],
+    pub lit_layers: [f32; 4],
+    pub pos: [[f32; 4]; MAX_LIGHTS_2D],
+    pub color: [[f32; 4]; MAX_LIGHTS_2D],
+    pub shape: [[f32; 4]; MAX_LIGHTS_2D],
+    pub dir: [[f32; 4]; MAX_LIGHTS_2D],
+    pub layers: [[f32; 4]; MAX_LIGHTS_2D],
+}
+
 /// pow(c, 2.2) for vertex colours (sprites, tiles, particles): a table with linear interpolation over [0, 1]
 /// (error far below one 8-bit step), the exact function outside it.
 pub fn gamma_to_linear(c: f32) -> f32 {

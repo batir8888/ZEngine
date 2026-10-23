@@ -24,8 +24,9 @@ use zengine_render::{DrawMode, RenderTarget, Renderer, UiDrawData, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     AudioReverbZone, AudioSource, BoxCollider, BoxCollider2D, Camera, CapsuleCollider, CapsuleCollider2D,
-    CharacterController, CircleCollider2D, EdgeCollider2D, Joint2DRef, Light, LightType, MeshCollider, MeshRenderer,
-    PolygonCollider2D, ReflectionProbe, SphereCollider, SpriteRenderer, Terrain, Volume, resolve_post_settings,
+    CharacterController, CircleCollider2D, EdgeCollider2D, Joint2DRef, Light, Light2D, LightType, MeshCollider,
+    MeshRenderer, PolygonCollider2D, ReflectionProbe, SphereCollider, SpriteRenderer, Terrain, Volume,
+    resolve_post_settings,
 };
 use zengine_ui::uitk::Key;
 
@@ -2743,6 +2744,31 @@ impl EditorApp {
                     } else if let Some(rz) = c.downcast_ref::<AudioReverbZone>() {
                         draw_sphere(r, pos, rz.min_distance, Color::rgba(0.8, 0.55, 1.0, 0.8), 48);
                         draw_sphere(r, pos, rz.max_distance, Color::rgba(0.8, 0.55, 1.0, 0.4), 48);
+                    }
+                }
+                if let Some(l) = c.downcast_ref::<Light2D>().filter(|l| l.light_type == 3) {
+                    // 2D point light: inner and outer radius in the sprites' plane, and the cone's edges.
+                    let lc = Color::rgba(1.0, 0.92, 0.45, 0.9);
+                    r.draw_circle(pos, Vec3::RIGHT, Vec3::UP, l.outer_radius, lc, false, 48);
+                    if l.inner_radius > 0.0 {
+                        r.draw_circle(
+                            pos,
+                            Vec3::RIGHT,
+                            Vec3::UP,
+                            l.inner_radius,
+                            Color::rgba(1.0, 0.92, 0.45, 0.45),
+                            false,
+                            48,
+                        );
+                    }
+                    if l.outer_angle < 359.9 {
+                        let up = world.transform_point(Vec3::UP) - world.transform_point(Vec3::ZERO);
+                        let base = up.y.atan2(up.x);
+                        for a in [-0.5, 0.5] {
+                            let t = base + (l.outer_angle * a).to_radians();
+                            let edge = Vec3::new(t.cos(), t.sin(), 0.0) * l.outer_radius;
+                            r.draw_line(pos, pos + edge, lc, false);
+                        }
                     }
                 }
                 if let Some(rp) = c.downcast_ref::<ReflectionProbe>() {

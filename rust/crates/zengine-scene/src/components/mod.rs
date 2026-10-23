@@ -3,6 +3,7 @@
 mod animation;
 mod audio;
 mod effects;
+mod light2d;
 mod navigation;
 mod physics;
 mod physics2d;
@@ -22,6 +23,7 @@ mod tests;
 pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, WindSource, WindZone};
+pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
 pub use navigation::{
     NAV_AREA_JUMP, NAV_AREA_NOT_WALKABLE, NAV_AREA_WALKABLE, NAV_MAX_AREAS, NavBuildSettings, NavMeshAgent,
     NavMeshModifier, NavMeshModifierVolume, NavMeshObstacle, NavMeshSurface, NavPathStatus, OffMeshLink,
@@ -91,6 +93,8 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<Terrain>("Terrain", true);
     ComponentRegistry::register_type::<SpriteRenderer>("SpriteRenderer", true);
     ComponentRegistry::register_type::<SortingGroup>("SortingGroup", true);
+    ComponentRegistry::register_type::<Light2D>("Light2D", true);
+    ComponentRegistry::register_type::<ShadowCaster2D>("ShadowCaster2D", true);
     ComponentRegistry::register_type::<WindZone>("WindZone", true);
     ComponentRegistry::register_type::<PlayableDirector>("PlayableDirector", true);
     ComponentRegistry::register_type::<ParticleSystem>("ParticleSystem", true);
