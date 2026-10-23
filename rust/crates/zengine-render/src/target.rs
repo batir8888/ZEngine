@@ -19,6 +19,8 @@ pub struct RenderTarget {
     pub srgb_view: View,
     /// UNORM view: the encoded image (UI display, gamma-space UI drawing).
     pub unorm_view: View,
+    /// The format of `unorm_view` (sRGB on OpenGL, which cannot view a texture in another format).
+    pub unorm_format: wgpu::TextureFormat,
     pub depth: wgpu::Texture,
     /// The depth aspect, for sampling.
     pub depth_view: View,
@@ -73,6 +75,7 @@ impl RenderTarget {
                 format: Some(if srgb_only { COLOR_SRGB } else { COLOR_FORMAT }),
                 ..Default::default()
             })),
+            unorm_format: if srgb_only { COLOR_SRGB } else { COLOR_FORMAT },
             color,
             depth_view: View::new(depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::DepthOnly,

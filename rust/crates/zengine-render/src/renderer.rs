@@ -262,6 +262,9 @@ struct Programs {
     composite: Arc<Program>,
     copy: Arc<Program>,
     ssr: Arc<Program>,
+    /// AMD FSR 1: upscaling and sharpening.
+    easu: Arc<Program>,
+    rcas: Arc<Program>,
 }
 
 /// The target of a render texture (a [`Texture`] with `render_target` set) and its view for sampling.
@@ -627,6 +630,10 @@ pub struct Renderer {
     pub(crate) vfx_depth: Option<(View, Mat4, u32, u32)>,
     /// The device runs on OpenGL (the fallback API: no shadows).
     opengl: bool,
+    /// Upscaling: the low resolution target views are drawn into, and the full resolution one between EASU and
+    /// RCAS.
+    low_res: Option<RenderTarget>,
+    fsr_mid: Option<RenderTarget>,
     /// GrabPass textures by name: (texture, sampled view, format, width, height).
     grab_textures: HashMap<String, (wgpu::Texture, View, wgpu::TextureFormat, u32, u32)>,
     /// The main target of the view being drawn (format, width, height): what grabs copy.
@@ -728,7 +735,7 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 23] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 25] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -752,6 +759,8 @@ pub const BUILTIN_STAGES: [(&str, Stage); 23] = [
     ("PSCopy", Stage::Fragment),
     ("PSSsr", Stage::Fragment),
     ("PSSprite", Stage::Fragment),
+    ("PSEasu", Stage::Fragment),
+    ("PSRcas", Stage::Fragment),
 ];
 
 impl Renderer {
@@ -800,6 +809,8 @@ impl Renderer {
             composite: prog_with("Post composite", "VSFull", Some("PSComposite"), &post)?,
             copy: prog_with("Copy", "VSFull", Some("PSCopy"), &post)?,
             ssr: prog_with("Post SSR", "VSFull", Some("PSSsr"), &post)?,
+            easu: prog_with("FSR EASU", "VSFull", Some("PSEasu"), &post)?,
+            rcas: prog_with("FSR RCAS", "VSFull", Some("PSRcas"), &post)?,
         };
         Ok(Renderer {
             programs,
@@ -861,6 +872,8 @@ impl Renderer {
             vfx_sorts: Vec::new(),
             vfx_depth: None,
             opengl: gpu.adapter.get_info().backend == wgpu::Backend::Gl,
+            low_res: None,
+            fsr_mid: None,
             grab_textures: HashMap::new(),
             grab_target: (COLOR_SRGB, 1, 1),
             grab_points: Vec::new(),
@@ -3424,6 +3437,76 @@ impl Renderer {
         }
         self.stats.objects += 1;
         true
+    }
+
+    /// The target views are drawn into before an upscale to `width` x `height` at `scale` (0.25..1): kept between
+    /// frames; give it back with [`Renderer::put_low_res`].
+    pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
+        let s = scale.clamp(0.25, 1.0);
+        let (w, h) = (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1));
+        match self.low_res.take() {
+            Some(rt) if (rt.width, rt.height) == (w, h) => rt,
+            _ => RenderTarget::new(&self.gpu.device, w, h),
+        }
+    }
+
+    pub fn put_low_res(&mut self, rt: RenderTarget) {
+        self.low_res = Some(rt);
+    }
+
+    /// Upscales `src` into `dst`: AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by `sharpness`
+    /// stops, 0 the sharpest) when `fsr`, else bilinear. Both hold encoded (sRGB) colours, as FSR expects.
+    pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
+        let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("upscale") });
+        let mut p = cb::PostCb::zeroed();
+        p.v[8..12].copy_from_slice(&[
+            src.width as f32 / dst.width.max(1) as f32,
+            src.height as f32 / dst.height.max(1) as f32,
+            1.0 / src.width.max(1) as f32,
+            1.0 / src.height.max(1) as f32,
+        ]);
+        p.v[12] = (-sharpness.max(0.0)).exp2();
+        p.v[36..38].copy_from_slice(&[src.width as f32, src.height as f32]);
+        let c = self.push_cb(&p);
+        if fsr {
+            let mid = match self.fsr_mid.take() {
+                Some(rt) if (rt.width, rt.height) == (dst.width, dst.height) => rt,
+                _ => RenderTarget::new(&self.gpu.device, dst.width, dst.height),
+            };
+            let (easu, rcas) = (self.programs.easu.clone(), self.programs.rcas.clone());
+            self.post_pass(&mut enc, &easu, &mid.unorm_view, mid.unorm_format, c, [
+                Some(&src.unorm_view),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]);
+            // RCAS reads the upscaled image at its own size.
+            let mut q = p;
+            q.v[36..38].copy_from_slice(&[dst.width as f32, dst.height as f32]);
+            let c2 = self.push_cb(&q);
+            self.post_pass(&mut enc, &rcas, &dst.unorm_view, dst.unorm_format, c2, [
+                Some(&mid.unorm_view),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]);
+            self.fsr_mid = Some(mid);
+        } else {
+            let copy = self.programs.copy.clone();
+            self.post_pass(&mut enc, &copy, &dst.unorm_view, dst.unorm_format, c, [
+                Some(&src.unorm_view),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]);
+        }
+        self.submit(enc);
     }
 
     /// The GrabPass texture `name`, sized and formatted as the view's main target (sampled with its colour

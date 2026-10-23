@@ -430,6 +430,112 @@ PartOut VSParticle(PartIn i) {
 }
 float4 PSParticle(PartOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) * i.col; }
 
+// ---- AMD FidelityFX Super Resolution 1 (FR-GFX-15): EASU upscaling and RCAS sharpening, after AMD's ffx_fsr1.h
+// (MIT licence). hdrTex (t0) is the source in perceptual (sRGB-encoded) values; p2.xy = source size / output size,
+// p2.zw = 1 / source size, p3.x = RCAS sharpness as exp2(-stops), p9.xy = source size in pixels.
+float FsrLuma(float3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
+float3 FsrTap(int2 p) { return hdrTex.Load(int3(clamp(p, int2(0, 0), int2(p9.xy) - 1), 0)).rgb; }
+// Direction and length of the edge through one of the four nearest source pixels (bilinear weight w):
+// a above, b left, c the pixel, d right, e below.
+void FsrEasuSet(inout float2 dir, inout float len, float w, float a, float b, float c, float d, float e) {
+    float lenX = max(abs(d - c), abs(c - b));
+    float dirX = d - b;
+    lenX = saturate(abs(dirX) / max(lenX, 1e-5));
+    dir.x += dirX * w;
+    len += lenX * lenX * w;
+    float lenY = max(abs(e - c), abs(c - a));
+    float dirY = e - a;
+    lenY = saturate(abs(dirY) / max(lenY, 1e-5));
+    dir.y += dirY * w;
+    len += lenY * lenY * w;
+}
+// One tap of the anisotropic Lanczos-2 approximation along the edge.
+void FsrEasuTap(inout float3 aC, inout float aW, float2 off, float2 dir, float2 len, float lob, float clp, float3 c) {
+    float2 v = float2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = 1.5625 * wB - 0.5625;
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+float4 PSEasu(FsOut i) : SV_Target {
+    // The output pixel in source pixels (centres at +0.5), split into the top-left tap and the fraction.
+    float2 pp = i.pos.xy * p2.xy - 0.5;
+    float2 fp = floor(pp);
+    pp -= fp;
+    int2 f0 = int2(fp);
+    //    b c
+    //  e f g h
+    //  i j k l
+    //    n o
+    float3 b = FsrTap(f0 + int2(0, -1)), c = FsrTap(f0 + int2(1, -1));
+    float3 e = FsrTap(f0 + int2(-1, 0)), f = FsrTap(f0), g = FsrTap(f0 + int2(1, 0)), h = FsrTap(f0 + int2(2, 0));
+    float3 ii = FsrTap(f0 + int2(-1, 1)), j = FsrTap(f0 + int2(0, 1)), k = FsrTap(f0 + int2(1, 1)), l = FsrTap(f0 + int2(2, 1));
+    float3 n = FsrTap(f0 + int2(0, 2)), o = FsrTap(f0 + int2(1, 2));
+    float bL = FsrLuma(b), cL = FsrLuma(c), eL = FsrLuma(e), fL = FsrLuma(f), gL = FsrLuma(g), hL = FsrLuma(h);
+    float iL = FsrLuma(ii), jL = FsrLuma(j), kL = FsrLuma(k), lL = FsrLuma(l), nL = FsrLuma(n), oL = FsrLuma(o);
+    float2 dir = 0.0;
+    float len = 0.0;
+    FsrEasuSet(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
+    FsrEasuSet(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);
+    FsrEasuSet(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);
+    FsrEasuSet(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);
+    // Normalized direction (x axis when there is none); the length shapes the kernel's stretch and lobe.
+    float dirR = dir.x * dir.x + dir.y * dir.y;
+    bool zero = dirR < 1.0 / 32768.0;
+    dir = zero ? float2(1.0, 0.0) : dir * rsqrt(dirR);
+    len = len * 0.5;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
+    float clp = 1.0 / lob;
+    float3 aC = 0.0;
+    float aW = 0.0;
+    FsrEasuTap(aC, aW, float2(0.0, -1.0) - pp, dir, len2, lob, clp, b);
+    FsrEasuTap(aC, aW, float2(1.0, -1.0) - pp, dir, len2, lob, clp, c);
+    FsrEasuTap(aC, aW, float2(-1.0, 1.0) - pp, dir, len2, lob, clp, ii);
+    FsrEasuTap(aC, aW, float2(0.0, 1.0) - pp, dir, len2, lob, clp, j);
+    FsrEasuTap(aC, aW, float2(0.0, 0.0) - pp, dir, len2, lob, clp, f);
+    FsrEasuTap(aC, aW, float2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);
+    FsrEasuTap(aC, aW, float2(1.0, 1.0) - pp, dir, len2, lob, clp, k);
+    FsrEasuTap(aC, aW, float2(2.0, 1.0) - pp, dir, len2, lob, clp, l);
+    FsrEasuTap(aC, aW, float2(2.0, 0.0) - pp, dir, len2, lob, clp, h);
+    FsrEasuTap(aC, aW, float2(1.0, 0.0) - pp, dir, len2, lob, clp, g);
+    FsrEasuTap(aC, aW, float2(1.0, 2.0) - pp, dir, len2, lob, clp, o);
+    FsrEasuTap(aC, aW, float2(0.0, 2.0) - pp, dir, len2, lob, clp, n);
+    // No ringing: within the range of the four nearest source pixels.
+    float3 mn = min(min(f, g), min(j, k));
+    float3 mx = max(max(f, g), max(j, k));
+    return float4(clamp(aC / aW, mn, mx), 1.0);
+}
+float4 PSRcas(FsOut i) : SV_Target {
+    //    b
+    //  d e f
+    //    h
+    int2 sp = int2(i.pos.xy);
+    float3 b = FsrTap(sp + int2(0, -1)), d = FsrTap(sp + int2(-1, 0)), e = FsrTap(sp), f = FsrTap(sp + int2(1, 0));
+    float3 h = FsrTap(sp + int2(0, 1));
+    float bL = FsrLuma(b), dL = FsrLuma(d), eL = FsrLuma(e), fL = FsrLuma(f), hL = FsrLuma(h);
+    // Less sharpening on noise.
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+    nz = saturate(abs(nz) / max(range, 1e-5));
+    nz = -0.5 * nz + 1.0;
+    // The largest negative lobe that does not clip, per channel.
+    float3 mn4 = min(min(b, d), min(f, h));
+    float3 mx4 = max(max(b, d), max(f, h));
+    float3 hitMin = mn4 / max(4.0 * mx4, 1e-5);
+    float3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, -1e-5);
+    float3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * p3.x * nz;
+    return float4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);
+}
+
 // ---- sprites and tiles lit by 2D lights (FR-GFX-16) ----
 // Light2DCB lists the lights of the view; the batch's ObjectCB tint carries x: sorting layer index, y: shadow
 // caster id of the sprite when it does not shadow itself (0: none), z: 1 with a normal map (normalTex).

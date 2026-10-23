@@ -166,3 +166,68 @@ fn opengl_draws_the_same_frame() {
     println!("OpenGL vs primary: mean channel difference {diff:.3}");
     assert!(diff < 2.0, "mean channel difference {diff:.3}");
 }
+
+/// Upscaling a half resolution frame: AMD FSR 1 (EASU + RCAS) is sharper than bilinear and stays as close to the
+/// full resolution frame.
+#[test]
+fn fsr_upscaling() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = Scene::new();
+    mesh(&mut scene, "Ground", Vec3::ZERO, Some("builtin:Plane"), Some("builtin:Checker"));
+    mesh(&mut scene, "Sphere", Vec3::new(0.5, 0.5, 0.0), Some("builtin:Sphere"), Some("builtin:Blue"));
+    let light = scene.create("Light", None);
+    scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(light, "Light").unwrap();
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 320.0 / 180.0, 0.1, 100.0),
+        ..Default::default()
+    };
+    let mut truth = r.create_render_target(320, 180);
+    r.render_scene(&mut db, &mut scene, &vp, &mut truth);
+    let truth = r.readback_rgba(&truth).unwrap();
+    let mut low = r.take_low_res(320, 180, 0.5);
+    assert_eq!((low.width, low.height), (160, 90));
+    r.render_scene(&mut db, &mut scene, &vp, &mut low);
+    let out = r.create_render_target(320, 180);
+    let mut shots = Vec::new();
+    for fsr in [false, true] {
+        r.upscale(&low, &out, fsr, 0.2);
+        shots.push(r.readback_rgba(&out).unwrap());
+    }
+    r.put_low_res(low);
+    let err = |a: &[u8]| {
+        a.iter()
+            .zip(&truth)
+            .enumerate()
+            .filter(|(i, _)| i % 4 != 3)
+            .map(|(_, (x, y))| (*x as i32 - *y as i32).abs() as f64)
+            .sum::<f64>()
+            / (320.0 * 180.0 * 3.0)
+    };
+    // Sharpness: mean horizontal and vertical luma steps.
+    let sharp = |a: &[u8]| {
+        let luma = |x: usize, y: usize| {
+            let i = (y * 320 + x) * 4;
+            a[i] as f64 * 0.3 + a[i + 1] as f64 * 0.59 + a[i + 2] as f64 * 0.11
+        };
+        let mut s = 0.0;
+        for y in 0..179 {
+            for x in 0..319 {
+                s += (luma(x + 1, y) - luma(x, y)).abs() + (luma(x, y + 1) - luma(x, y)).abs();
+            }
+        }
+        s / (319.0 * 179.0)
+    };
+    let (eb, ef) = (err(&shots[0]), err(&shots[1]));
+    let (sb, sf, st) = (sharp(&shots[0]), sharp(&shots[1]), sharp(&truth));
+    println!(
+        "bilinear: error {eb:.2} sharpness {sb:.2}; FSR: error {ef:.2} sharpness {sf:.2}; full: sharpness {st:.2}"
+    );
+    assert!(sf > sb * 1.1, "FSR is sharper than bilinear");
+    assert!(ef < eb * 1.1 && ef < 15.0, "and as close to the full resolution frame");
+}

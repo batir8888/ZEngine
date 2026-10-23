@@ -827,6 +827,33 @@ impl EditorApp {
         f.note("d3d12, vulkan, metal, opengl; empty: the platform's order (Windows: d3d12, vulkan, opengl).");
         f.end();
 
+        // Upscaling of the game's frames (the scene at a lower resolution, then up to the window).
+        f.begin_section("Upscaling", false);
+        f.choice(
+            "Upscaling",
+            |_| zengine_engine::UPSCALING_NAMES.map(String::from).to_vec(),
+            |a| a.engine.settings().upscaling,
+            |a, v| a.engine.settings_mut().upscaling = v.clamp(0, 2),
+        );
+        f.range(
+            "Render scale",
+            0.25,
+            1.0,
+            |a| a.engine.settings().render_scale,
+            |a, v| a.engine.settings_mut().render_scale = v.clamp(0.25, 1.0),
+            false,
+        );
+        f.range(
+            "FSR sharpness",
+            0.0,
+            1.0,
+            |a| a.engine.settings().fsr_sharpness,
+            |a, v| a.engine.settings_mut().fsr_sharpness = v.clamp(0.0, 1.0),
+            false,
+        );
+        f.note("FSR 1: AMD FidelityFX Super Resolution (edge-adaptive upscaling and sharpening). The UI stays sharp.");
+        f.end();
+
         // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
         f.begin_section("Ray Tracing", true);
         f.bool(
