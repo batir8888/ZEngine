@@ -15,6 +15,8 @@
 //! Blend Off      Off | Alpha | Additive | Premultiplied
 //! ColorMask RGBA 0 | any of R, G, B, A
 //! Offset 0, 0    slope factor, constant units of the depth bias
+//! Stencil { Ref 1 ReadMask 255 WriteMask 255 Comp Always Pass Replace Fail Keep ZFail Keep }
+//!                values or [_Property] (Unity's CompareFunction / StencilOp numbers)
 //! Queue Geometry Background | Geometry | AlphaTest | Transparent | Overlay (+/- n) | <number>
 //! HLSLPROGRAM
 //! #pragma vertex vert
@@ -127,6 +129,8 @@ pub struct ShaderPass {
     pub color_mask: u8,
     /// `Offset factor, units`: slope factor and constant units of the depth bias.
     pub offset: [f32; 2],
+    /// `Stencil { ... }`: None without one.
+    pub stencil: Option<StencilDesc>,
     pub vertex_entry: String,
     pub fragment_entry: String,
     /// Each set: one keyword is active ("_" = none).
@@ -150,6 +154,7 @@ impl Default for ShaderPass {
             blend: 0,
             color_mask: 15,
             offset: [0.0; 2],
+            stencil: None,
             vertex_entry: String::new(),
             fragment_entry: String::new(),
             keyword_sets: Vec::new(),
@@ -157,6 +162,91 @@ impl Default for ShaderPass {
             program: String::new(),
             program_line: 1,
         }
+    }
+}
+
+/// A stencil setting: a number, or a material property holding it (`[_StencilRef]`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StencilValue {
+    Value(u32),
+    Property(String),
+}
+
+/// The stencil test of a pass. Comparisons and operations are numbered as Unity's `CompareFunction` (0 disabled,
+/// 1 never, 2 less, 3 equal, 4 less-equal, 5 greater, 6 not-equal, 7 greater-equal, 8 always) and `StencilOp`
+/// (0 keep, 1 zero, 2 replace, 3 increment-saturate, 4 decrement-saturate, 5 invert, 6 increment-wrap,
+/// 7 decrement-wrap); front and back faces share them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StencilDesc {
+    pub reference: StencilValue,
+    pub read_mask: StencilValue,
+    pub write_mask: StencilValue,
+    pub comp: StencilValue,
+    pub pass: StencilValue,
+    pub fail: StencilValue,
+    pub zfail: StencilValue,
+}
+
+impl Default for StencilDesc {
+    fn default() -> Self {
+        let v = StencilValue::Value;
+        StencilDesc {
+            reference: v(0),
+            read_mask: v(255),
+            write_mask: v(255),
+            comp: v(8),
+            pass: v(0),
+            fail: v(0),
+            zfail: v(0),
+        }
+    }
+}
+
+impl StencilDesc {
+    /// Applies one `Key value` pair of a Stencil block.
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        const COMPS: [&str; 9] =
+            ["Disabled", "Never", "Less", "Equal", "LEqual", "Greater", "NotEqual", "GEqual", "Always"];
+        const OPS: [&str; 8] = ["Keep", "Zero", "Replace", "IncrSat", "DecrSat", "Invert", "IncrWrap", "DecrWrap"];
+        let named = |names: &[&str]| -> Result<StencilValue, String> {
+            if let Some(p) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+                return Ok(StencilValue::Property(p.to_owned()));
+            }
+            if let Ok(n) = value.parse::<u32>() {
+                return Ok(StencilValue::Value(n));
+            }
+            match names.iter().position(|n| ieq(n, value)) {
+                Some(i) => Ok(StencilValue::Value(i as u32)),
+                None if ieq(value, "LessEqual") => Ok(StencilValue::Value(4)),
+                None if ieq(value, "GreaterEqual") => Ok(StencilValue::Value(7)),
+                None => Err(format!("unknown stencil value {value}")),
+            }
+        };
+        let k = key.to_ascii_lowercase();
+        let k = k.trim_end_matches("front").trim_end_matches("back");
+        match k {
+            "ref" => self.reference = named(&[])?,
+            "readmask" => self.read_mask = named(&[])?,
+            "writemask" => self.write_mask = named(&[])?,
+            "comp" => self.comp = named(&COMPS)?,
+            "pass" => self.pass = named(&OPS)?,
+            "fail" => self.fail = named(&OPS)?,
+            "zfail" => self.zfail = named(&OPS)?,
+            _ => return Err(format!("unknown stencil setting {key}")),
+        }
+        Ok(())
+    }
+
+    /// Settings of `Key value` tokens (one line or a whole one-line block).
+    fn apply_tokens(&mut self, tokens: &[&str]) -> Result<(), String> {
+        for pair in tokens.chunks(2) {
+            match pair {
+                [k, v] => self.set(k, v)?,
+                [k] => return Err(format!("stencil setting {k} without a value")),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -579,6 +669,14 @@ impl Parser {
         self.pending = None;
         match self.blocks.last() {
             Some(Block::Tags) => return self.tags(t),
+            Some(Block::Stencil) if !self.skipping() => {
+                let tokens: Vec<&str> = t.split_whitespace().collect();
+                let st = self.state().stencil.get_or_insert_with(StencilDesc::default);
+                if let Err(e) = st.apply_tokens(&tokens) {
+                    self.error(line_no, &e);
+                }
+                return;
+            }
             Some(Block::Stencil) => return,
             _ => {}
         }
@@ -632,8 +730,26 @@ impl Parser {
                 }
             }
             "Stencil" => {
-                self.error(line_no, "Stencil is not supported");
-                block(self, Block::Stencil);
+                self.state().stencil.get_or_insert_with(StencilDesc::default);
+                let rest = t["Stencil".len()..].trim();
+                if let Some(inner) = rest.strip_prefix('{').and_then(|r| r.trim_end().strip_suffix('}')) {
+                    // `Stencil { Ref 1 Comp Always }` on one line.
+                    let tokens: Vec<&str> = inner.split_whitespace().collect();
+                    let st = self.state().stencil.as_mut().expect("set");
+                    if let Err(e) = st.apply_tokens(&tokens) {
+                        self.error(line_no, &e);
+                    }
+                } else {
+                    let inner = rest.strip_prefix('{').unwrap_or("").trim();
+                    if !inner.is_empty() {
+                        let tokens: Vec<&str> = inner.split_whitespace().collect();
+                        let st = self.state().stencil.as_mut().expect("set");
+                        if let Err(e) = st.apply_tokens(&tokens) {
+                            self.error(line_no, &e);
+                        }
+                    }
+                    block(self, Block::Stencil);
+                }
             }
             "HLSLPROGRAM" | "CGPROGRAM" => {
                 let code = match &self.pass {

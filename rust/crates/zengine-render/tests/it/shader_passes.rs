@@ -176,14 +176,14 @@ fn shaderlab_form_parses_into_passes() {
 
     // Mistakes are reported with their lines.
     let bad = ShaderAsset::parse(
-        "Shader \"Bad\" {\n SubShader {\n  Pass {\n   Cull Off\n  }\n  Pass {\n   Stencil { Ref 1 }\n   ZTest Sideways\n   HLSLPROGRAM\n   ENDHLSL\n  }\n }\n}\n",
+        "Shader \"Bad\" {\n SubShader {\n  Pass {\n   Cull Off\n  }\n  Pass {\n   Stencil { Ref 1 Comp Sometimes }\n   ZTest Sideways\n   HLSLPROGRAM\n   ENDHLSL\n  }\n }\n}\n",
         "Assets/Bad.shader",
     );
     assert_eq!(
         bad.errors,
         [
             "Assets/Bad.shader(5): Pass without HLSLPROGRAM",
-            "Assets/Bad.shader(7): Stencil is not supported",
+            "Assets/Bad.shader(7): unknown stencil value Sometimes",
             "Assets/Bad.shader(8): unknown ZTest Sideways",
         ]
     );
@@ -352,4 +352,118 @@ fn shadow_caster_passes() {
     assert!(shade[0].0 < lit - 50 && shade[1].0 < lit - 50, "{shade:?}");
     assert!(shade[3].0 > lit - 6 && shade[3].1 < lit - 50, "lifted: {:?}", shade[3]);
     assert!(shade[4].0 > lit - 6 && shade[4].1 > lit - 6, "no caster: {:?}", shade[4]);
+}
+
+/// Writes the stencil reference (a material property) where it draws, nothing to the colour or depth.
+const STENCIL_MASK: &str = r#"Shader "Test/StencilMask" {
+    Properties { _Ref ("Ref", Int) = 1 }
+    SubShader {
+        Tags { "Queue" = "Geometry" }
+        Pass {
+            ColorMask 0
+            ZWrite Off
+            Stencil {
+                Ref [_Ref]
+                Comp Always
+                Pass Replace
+            }
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+            float4 frag() : SV_Target { return 1; }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// Green only where the stencil holds 1 (`Comp Equal`), or with STENCIL_COMP the comparison from a property.
+const STENCIL_SEEN: &str = r#"Shader "Test/StencilSeen" {
+    Properties { _Comp ("Comp", Float) = 3 }
+    SubShader {
+        Tags { "Queue" = "Geometry+1" }
+        Pass {
+            Stencil { Ref 1 Comp [_Comp] }
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+            float4 frag() : SV_Target { return float4(0, 1, 0, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+#[test]
+fn stencil_masks() {
+    register_builtin_components();
+    let parsed = ShaderAsset::parse(STENCIL_MASK, "Assets/Mask.shader");
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let st = parsed.passes[0].stencil.clone().expect("stencil");
+    use zengine_render::shader::StencilValue::{Property, Value};
+    assert_eq!((st.reference, st.comp, st.pass), (Property("_Ref".into()), Value(8), Value(2)));
+    let bad = ShaderAsset::parse(&STENCIL_MASK.replace("Pass Replace", "Pass Explode"), "Assets/Bad.shader");
+    assert!(bad.errors.iter().any(|e| e.contains("unknown stencil value Explode")), "{:?}", bad.errors);
+
+    let Some(mut r) = renderer() else { return };
+    let (dir, mut db) = project(&[("Assets/Mask.shader", STENCIL_MASK), ("Assets/Seen.shader", STENCIL_SEEN)]);
+    let (mask_shader, seen_shader) = (db.ref_from_path("Assets/Mask.shader"), db.ref_from_path("Assets/Seen.shader"));
+    let mask = material(&mut db, dir.path(), "Mask", &Material { shader: mask_shader, ..Default::default() });
+    let seen = material(&mut db, dir.path(), "Seen", &Material { shader: seen_shader, ..Default::default() });
+    let mut sc = Scene::new();
+    let cube = |sc: &mut Scene, name: &str, mat: &str, scale: f32, z: f32| {
+        let go = sc.create(name, None);
+        let id = sc.add_component(go, "MeshRenderer").unwrap();
+        let mr = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+        mr.mesh = "builtin:Cube".into();
+        mr.material = mat.into();
+        let mut t = sc.transform_mut(go);
+        t.local_scale = Vec3::new(scale, scale, 0.1);
+        t.local_position = Vec3::new(0.0, 0.0, z);
+    };
+    cube(&mut sc, "Mask", &mask, 2.0, -1.0);
+    cube(&mut sc, "Seen", &seen, 5.0, 1.0);
+    let eye = Vec3::new(0.0, 0.0, -6.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(6.0, 6.0, 0.1, 20.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        draw_debug_lines: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(SIZE as u32, SIZE as u32);
+    let mut shot = |r: &mut Renderer, db: &mut AssetDatabase, sc: &mut Scene| {
+        r.render_scene(db, sc, &vp, &mut rt);
+        assert_eq!(r.shader_error("Assets/Mask.shader"), "");
+        assert_eq!(r.shader_error("Assets/Seen.shader"), "");
+        let px = r.readback_rgba(&rt).unwrap();
+        (rgb(&px, 0.0, 0.0, 6.0), rgb(&px, 2.0, 0.0, 6.0))
+    };
+    let (inside, outside) = shot(&mut r, &mut db, &mut sc);
+    println!("stencil equal: inside {inside:?}, outside {outside:?}");
+    assert!(inside[1] > 200 && outside[1] < 10, "seen through the mask only");
+    // NotEqual (6) from the material: a hole where the mask is.
+    let set = |sc: &mut Scene, db: &mut AssetDatabase, name: &str, shader: &str, props: serde_json::Value| {
+        let mut m = Material { shader: db.ref_from_path(shader), ..Default::default() };
+        m.shader_properties = props;
+        let tag: String = m.shader_properties.to_string().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let mref = material(db, dir.path(), &format!("{name}{tag}"), &m);
+        let go = sc.find_by_name(name).unwrap();
+        let id = sc.find_component::<MeshRenderer>(go).unwrap();
+        sc.get_as_mut::<MeshRenderer>(id).unwrap().material = mref;
+    };
+    set(&mut sc, &mut db, "Seen", "Assets/Seen.shader", json!({"_Comp": 6}));
+    let (inside, outside) = shot(&mut r, &mut db, &mut sc);
+    assert!(inside[1] < 10 && outside[1] > 200, "a hole: {inside:?} {outside:?}");
+    // The mask's reference from its material: 2 no longer matches Equal 1.
+    set(&mut sc, &mut db, "Mask", "Assets/Mask.shader", json!({"_Ref": 2}));
+    set(&mut sc, &mut db, "Seen", "Assets/Seen.shader", json!({"_Comp": 3}));
+    let (inside, _) = shot(&mut r, &mut db, &mut sc);
+    assert!(inside[1] < 10, "reference 2 is not 1: {inside:?}");
 }

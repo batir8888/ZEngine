@@ -1,6 +1,6 @@
 //! Render targets: an RGBA8 colour texture rendered through its sRGB view (linear lighting, hardware gamma
-//! encode) and read through its UNORM view (already encoded, ready for UI display), plus a depth buffer that
-//! post-processing can sample.
+//! encode) and read through its UNORM view (already encoded, ready for UI display), plus a depth-stencil buffer
+//! whose depth post-processing can sample.
 
 use zengine_math::Mat4;
 
@@ -8,7 +8,8 @@ use crate::resources::View;
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const COLOR_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Depth and stencil (Stencil blocks of shader passes) of the views.
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
 pub struct RenderTarget {
     pub width: u32,
@@ -19,7 +20,10 @@ pub struct RenderTarget {
     /// UNORM view: the encoded image (UI display, gamma-space UI drawing).
     pub unorm_view: View,
     pub depth: wgpu::Texture,
+    /// The depth aspect, for sampling.
     pub depth_view: View,
+    /// Depth and stencil: the attachment.
+    pub depth_target: View,
     /// Last frame's camera (motion blur).
     pub prev_view_proj: Mat4,
     pub has_prev: bool,
@@ -59,7 +63,11 @@ impl RenderTarget {
             ),
             unorm_view: View::new(color.create_view(&Default::default())),
             color,
-            depth_view: View::new(depth.create_view(&Default::default())),
+            depth_view: View::new(depth.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::DepthOnly,
+                ..Default::default()
+            })),
+            depth_target: View::new(depth.create_view(&Default::default())),
             depth,
             prev_view_proj: Mat4::IDENTITY,
             has_prev: false,

@@ -371,6 +371,7 @@ Properties {
 }
 Cull Back        // Off | Front | Back;  ZWrite On|Off;  ZTest LEqual|Less|Greater|GEqual|Equal|NotEqual|Always|Never;
                  // Blend Off|Alpha|Additive|Premultiplied;  ColorMask 0|RGBA;  Offset factor, units;  Queue Geometry+1
+                 // Stencil { Ref 1 ReadMask 255 WriteMask 255 Comp Equal Pass Replace Fail Keep ZFail Keep }
 HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
@@ -430,6 +431,12 @@ Shader "Custom/Outlined" {
 теней не отбрасывает, если не указан `Fallback "Standard"` (или любой другой): тогда тень рисует встроенный проход
 по исходной форме меша. Шаблон Lit Shader содержит `Fallback`, графы Shader Graph — свой проход ShadowCaster. Проходы с другими `LightMode` не рисуются; из нескольких `SubShader`
 берётся первый. Одиночный `#pragma shader_feature KEYWORD` означает «выключено или KEYWORD», как в Unity.
+
+Объекты рисуются по очередям (`Queue`): сначала меньшие, внутри очереди непрозрачные — группами по шейдеру и
+материалу от ближних к дальним, прозрачные — от дальних к ближним. Блок `Stencil` (в проходе или для всех проходов)
+задаёт тест и запись трафарета; любое значение можно взять из свойства материала: `Ref [_StencilRef]`,
+`Comp [_StencilComp]` (числа `CompareFunction` / `StencilOp`, как в Unity). Так делаются маски, порталы и
+«окна» — маска с `ColorMask 0` и `Pass Replace` в ранней очереди, объекты за ней с `Comp Equal`.
 
 Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
 `meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
