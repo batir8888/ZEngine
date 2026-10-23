@@ -1519,6 +1519,16 @@ impl EditorApp {
         }
     }
 
+    /// Runs `f` (calls into the scripts) with the renderer lent to them, so that compute shaders and ray tracing work
+    /// in editor code too (windows, menus, inspectors, overlays, build callbacks). The editor's own `renderer` is
+    /// None meanwhile; while a view has taken it, nothing is lent.
+    pub fn with_scripts_renderer<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(mut r) = self.renderer.take() else { return f(self) };
+        let out = zengine_engine::bridge::lend_renderer(&mut r, || f(self));
+        self.renderer = Some(r);
+        out
+    }
+
     /// One frame of editor logic and UI (everything but rendering the views and presenting): engine tick, panels,
     /// menus, dialogs, undo. Tests drive the editor through it (`size`: the back buffer in pixels).
     pub fn frame(&mut self, dt: f32, size: Vec2) {
@@ -1829,7 +1839,7 @@ impl EditorApp {
         self.draw_dialogs();
         {
             let _s = zengine_platform::profiler::Scope::new("Editor.ScriptWindows");
-            self.update_script_windows();
+            self.with_scripts_renderer(|a| a.update_script_windows());
         }
         self.run_deferred();
         let dirty = crate::dock::with_dock(|d| {

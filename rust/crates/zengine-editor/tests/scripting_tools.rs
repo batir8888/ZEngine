@@ -448,6 +448,19 @@ public static class ToolsMenu {
         Debug.Log("spin active=" + (ToolManager.activeToolType == typeof(SpinTool)));
     }
     public static void ExitWith() => EditorApplication.Exit(7);
+    [MenuItem("Tools/Compute")] static void Compute() {
+        if (!SystemInfo.supportsComputeShaders) { Debug.Log("compute menu=unsupported"); return; }
+        var cs = ComputeShader.Find("Assets/Shaders/Square.compute");
+        int k = cs.FindKernel("Square");
+        using var buf = new ComputeBuffer(8, sizeof(int));
+        buf.SetData(new[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+        cs.SetInt("offset", 100);
+        cs.SetBuffer(k, "values", buf);
+        cs.Dispatch(k, 1, 1, 1);
+        var d = new int[8];
+        buf.GetData(d);
+        Debug.Log("compute menu=" + d[3]);
+    }
 }
 [EditorTool("Spin")] public class SpinTool : EditorTool { }
 public class MyWindow : EditorWindow {
@@ -525,6 +538,15 @@ fn editor_scripting_with_managed_code() {
     let root = dir.path().join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
     write(&root.join("Assets/Scripts/Editor/ToolsMenu.cs"), TOOLS_MENU);
+    write(
+        &root.join("Assets/Shaders/Square.compute"),
+        "#pragma kernel Square
+RWStructuredBuffer<int> values;
+int offset;
+[numthreads(8, 1, 1)]
+         void Square(uint3 id : SV_DispatchThreadID) { values[id.x] = values[id.x] * values[id.x] + offset; }
+",
+    );
     write(&root.join("Assets/Scripts/Mover.cs"), MOVER);
     write(&root.join("Assets/Scripts/Editor/MoverEditor.cs"), MOVER_EDITOR);
     let (mut app, _) = open_app(dir.path(), Some(&exe_dir));
@@ -559,6 +581,15 @@ fn editor_scripting_with_managed_code() {
     assert!(app.invoke_script_menu("CONTEXT/Light/Dim", light));
     assert_eq!(log_count("ctx light=True"), 1);
     assert!(!app.invoke_script_menu("Tools/Missing", 0));
+    // Compute shaders from a menu run on the editor's renderer, lent to the scripts for the call.
+    assert!(app.invoke_script_menu("Tools/Compute", 0));
+    assert_eq!(log_count("compute menu=unsupported"), 1, "no renderer yet");
+    if let Ok(r) = zengine_render::Renderer::headless() {
+        app.renderer = Some(r);
+        assert!(app.invoke_script_menu("Tools/Compute", 0));
+        assert_eq!(log_count("compute menu=116"), 1);
+        assert!(app.renderer.is_some(), "given back after the call");
+    }
 
     // A menu chosen in the menu bar runs after the menu closes; Selection.activeGameObject reaches the editor.
     app.choose_menu_item(&mut |a: &mut EditorApp| a.draw_script_top_menus(), "Tools/Sub/Make Cube");

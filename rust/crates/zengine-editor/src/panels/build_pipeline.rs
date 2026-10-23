@@ -353,7 +353,8 @@ impl EditorApp {
         step(&mut r, "Validate and compile editor scripts", &mut step_start);
 
         // ---- pre-process callbacks ([IPreprocessBuildWithReport]) ----
-        let hook = e.scripts().call(&json!({"cmd": "buildCallback", "phase": "pre", "report": r.to_json()}));
+        let pre = json!({"cmd": "buildCallback", "phase": "pre", "report": r.to_json()});
+        let hook = self.with_scripts_renderer(|_| e.scripts().call(&pre));
         if hook.is_object() {
             r.warnings.extend(
                 hook.get("messages")
@@ -696,7 +697,8 @@ impl EditorApp {
         self.build_pipeline.last_build_exe = out_dir.join(&exe_name);
 
         // ---- post-process callbacks ([IPostprocessBuildWithReport]) ----
-        let hook = e.scripts().call(&json!({"cmd": "buildCallback", "phase": "post", "report": r.to_json()}));
+        let post = json!({"cmd": "buildCallback", "phase": "post", "report": r.to_json()});
+        let hook = self.with_scripts_renderer(|_| e.scripts().call(&post));
         if hook.is_object() {
             r.warnings.extend(
                 hook.get("messages")

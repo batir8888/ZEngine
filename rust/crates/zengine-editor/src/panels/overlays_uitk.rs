@@ -379,7 +379,7 @@ impl EditorApp {
             let ty = o.type_name.clone();
             form.imgui(move |a: &mut EditorApp| {
                 a.begin_script_gui_pass();
-                a.engine.scripts().call(&json!({"cmd": "overlayGUI", "type": ty}));
+                a.with_scripts_renderer(|a| a.engine.scripts().call(&json!({"cmd": "overlayGUI", "type": ty})));
                 a.end_script_gui_pass();
             });
         } else {
