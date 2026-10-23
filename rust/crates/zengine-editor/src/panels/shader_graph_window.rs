@@ -1,10 +1,11 @@
-//! The Shader Graph editor (C++ `ShaderGraphWindow.cpp`, FR-GFX-06): node canvas (pan, connect, move, delete, inline
-//! input defaults), blackboard (graph settings, properties, keywords), node inspector, main / node previews rendered
-//! with the renderer, its own undo stack, and the generated code window. Opens .shadergraph and .shadersubgraph
-//! assets; saves them with 2-space indentation like the C++ editor.
+//! The Shader Graph editor (C++ `ShaderGraphWindow.cpp`, FR-GFX-06): node canvas (pan, zoom, connect, move, select
+//! by area, delete, inline input defaults, groups, minimap), blackboard (graph settings, properties, keywords), node
+//! and group inspector, main / node previews rendered with the renderer, its own undo stack, and the generated code
+//! window. Opens .shadergraph and .shadersubgraph assets; saves them with 2-space indentation like the C++ editor.
 //!
 //! Automation: `"create-graph:<sub|unlit|lit>"`, `"graph-add:<type>|x y"`, "graph-connect:a b c d",
-//! `"graph-preview:<node>"`, "graph-save" (`"open-graph:<path>"` is in `automation`).
+//! `"graph-preview:<node>"`, `"graph-select:<nodes>"`, `"graph-group:<nodes>"`, `"graph-zoom:<z>"`, "graph-frame",
+//! "graph-save" (`"open-graph:<path>"` is in `automation`).
 
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use zengine_core::{Json, files};
 use zengine_math::{Color, Mat4, Quat, Vec2, Vec3};
 use zengine_render::shader::{PropertyType, ShaderAsset};
 use zengine_render::shadergraph::{
-    SGKeyword, SGNode, SGPort, SGProperty, ShaderGraph, database_loader, generate_shader, shader_graph_node_types,
+    SGGroup, SGKeyword, SGNode, SGPort, SGProperty, ShaderGraph, database_loader, generate_shader,
+    shader_graph_node_types,
 };
 use zengine_render::{RenderTarget, ViewParams};
 use zengine_scene::Scene;
@@ -33,6 +35,13 @@ use crate::panels::timeline_uitk::{f32_json, json_color_field, json_floats, json
 const NODE_WIDTH: f32 = 190.0;
 const TITLE_H: f32 = 22.0;
 const ROW_H: f32 = 20.0;
+/// Groups: the margin around their nodes and the title bar (graph units).
+const GROUP_PAD: f32 = 16.0;
+const GROUP_TITLE_H: f32 = 24.0;
+const MIN_ZOOM: f32 = 0.25;
+const MAX_ZOOM: f32 = 2.0;
+const MINIMAP_W: f32 = 180.0;
+const MINIMAP_H: f32 = 120.0;
 const MAIN_SHADER_REF: &str = "5ead0000000000000000000000000001";
 const MAIN_MATERIAL_REF: &str = "5ead0000000000000000000000000002";
 const NODE_SHADER_REF: &str = "5ead0000000000000000000000000003";
@@ -69,8 +78,20 @@ pub struct State {
     pub undo: Vec<Json>,
     pub redo: Vec<Json>,
     pub pan: Vec2,
+    /// Screen pixels per graph unit.
+    pub zoom: f32,
     pub add_at: Vec2,
+    /// The node the inspector shows, and every selected node (it included).
     pub selected: i32,
+    pub selection: Vec<i32>,
+    /// The selected group, the one being moved by its title, the one of the context menu.
+    pub selected_group: i32,
+    pub drag_group: i32,
+    pub ctx_group: i32,
+    /// Where a selection rectangle started (graph units).
+    pub band: Option<Vec2>,
+    pub minimap: bool,
+    pub minimap_drag: bool,
     pub drag_from_node: i32,
     pub drag_from_port: i32,
     pub connect_from_node: i32,
@@ -122,8 +143,16 @@ impl Default for State {
             undo: Vec::new(),
             redo: Vec::new(),
             pan: Vec2::new(40.0, 40.0),
+            zoom: 1.0,
             add_at: Vec2::default(),
             selected: -1,
+            selection: Vec::new(),
+            selected_group: -1,
+            drag_group: -1,
+            ctx_group: -1,
+            band: None,
+            minimap: true,
+            minimap_drag: false,
             drag_from_node: -1,
             drag_from_port: 0,
             connect_from_node: -1,
@@ -153,6 +182,60 @@ impl Default for State {
             canvas: Canvas::new("Shader Graph"),
             drag_installed: false,
         }
+    }
+}
+
+impl State {
+    /// Selects one node (none for -1).
+    pub fn select_node(&mut self, id: i32) {
+        self.selected = id;
+        self.selection = if id >= 0 { vec![id] } else { Vec::new() };
+    }
+}
+
+/// The frame of a group around its nodes (graph units): their bounds, a margin and the title bar.
+fn group_rect(g: &ShaderGraph, group: &SGGroup, infos: &[NodeInfo]) -> Option<(Vec2, Vec2)> {
+    let (a, b) = nodes_bounds(g, infos, Some(&group.nodes))?;
+    Some((a - Vec2::new(GROUP_PAD, GROUP_PAD + GROUP_TITLE_H), b + Vec2::new(GROUP_PAD, GROUP_PAD)))
+}
+
+/// The bounds of the nodes `ids` (all without), graph units.
+fn nodes_bounds(g: &ShaderGraph, infos: &[NodeInfo], ids: Option<&[i32]>) -> Option<(Vec2, Vec2)> {
+    let mut out: Option<(Vec2, Vec2)> = None;
+    for (n, ni) in g.nodes.iter().zip(infos) {
+        if ids.is_some_and(|ids| !ids.contains(&n.id)) {
+            continue;
+        }
+        let (a, b) = (Vec2::new(n.x, n.y), Vec2::new(n.x + NODE_WIDTH, n.y + ni.height));
+        out = Some(match out {
+            None => (a, b),
+            Some((lo, hi)) => (Vec2::new(lo.x.min(a.x), lo.y.min(a.y)), Vec2::new(hi.x.max(b.x), hi.y.max(b.y))),
+        });
+    }
+    out
+}
+
+/// Pans and zooms so that the nodes `ids` fill a canvas of `size` (zoom at most 1).
+fn frame_nodes(s: &mut State, ids: &[i32], infos: &[NodeInfo], size: Vec2) {
+    let Some((lo, hi)) = nodes_bounds(&s.graph, infos, Some(ids)) else { return };
+    let margin = 40.0;
+    let k = ((size.x - margin * 2.0) / (hi.x - lo.x).max(1.0)).min((size.y - margin * 2.0) / (hi.y - lo.y).max(1.0));
+    s.zoom = k.clamp(MIN_ZOOM, 1.0);
+    s.pan = size * 0.5 - (lo + hi) * 0.5 * s.zoom;
+}
+
+/// The minimap's box (screen), where it draws the graph (`at` is graph point `lo`) and its scale.
+struct Minimap {
+    a: Vec2,
+    b: Vec2,
+    at: Vec2,
+    lo: Vec2,
+    k: f32,
+}
+
+impl Minimap {
+    fn at_graph(&self, p: Vec2) -> Vec2 {
+        self.at + (p - self.lo) * self.k
     }
 }
 
@@ -243,6 +326,8 @@ enum Hit {
     In,
     Out,
     Field,
+    Group,
+    Minimap,
 }
 
 impl EditorApp {
@@ -330,7 +415,7 @@ impl EditorApp {
             s.graph.connect(s.connect_from_node, s.connect_from_port, id, 0, &loader);
         }
         s.connect_from_node = -1;
-        s.selected = id;
+        s.select_node(id);
         drop(loader);
         drop(db);
         self.graph_commit();
@@ -550,27 +635,32 @@ impl EditorApp {
         let avail = gui::content_region_avail();
         let canvas_at = gui::cursor_screen_pos();
         let canvas_w = (avail.x - right_w - 8.0).max(100.0);
-        let mut delete_node = -1;
+        let mut delete = Vec::new();
         let mut open_add = false;
         let mut changed = false;
         let mut canvas = std::mem::take(&mut self.shader_graph_window.canvas);
         canvas.draw("##canvas", Vec2::new(canvas_w, avail.y), |dl| {
-            changed = self.draw_graph_canvas(dl, &mut delete_node, &mut open_add);
+            changed = self.draw_graph_canvas(dl, &mut delete, &mut open_add);
         });
         self.shader_graph_window.canvas = canvas;
         if open_add {
             self.open_add_node_menu();
         }
-        if delete_node >= 0 {
+        if !delete.is_empty() {
             let s = &mut self.shader_graph_window;
-            let fixed =
-                s.graph.find(delete_node).is_none_or(|n| n.node_type == "Master" || n.node_type == "SubgraphOutput");
-            if !fixed {
-                s.graph.remove_node(delete_node);
-                if s.preview_node == delete_node {
-                    s.preview_node = -1;
+            let mut removed = false;
+            for id in delete {
+                let fixed = s.graph.find(id).is_none_or(|n| n.node_type == "Master" || n.node_type == "SubgraphOutput");
+                if !fixed {
+                    s.graph.remove_node(id);
+                    if s.preview_node == id {
+                        s.preview_node = -1;
+                    }
+                    removed = true;
                 }
-                s.selected = -1;
+            }
+            if removed {
+                s.select_node(-1);
                 self.graph_commit();
             }
         }
@@ -604,27 +694,48 @@ impl EditorApp {
     }
 
     /// The node canvas: drawing and interaction. True when an inline value changed (committed on release).
-    fn draw_graph_canvas(&mut self, dl: &mut Canvas, delete_node: &mut i32, open_add: &mut bool) -> bool {
+    fn draw_graph_canvas(&mut self, dl: &mut Canvas, delete: &mut Vec<i32>, open_add: &mut bool) -> bool {
         let e = self.engine.clone();
         let db = e.db().borrow();
         let loader = database_loader(&db);
         let mut changed = false;
         let (c0, csize, m) = (dl.origin(), dl.size(), dl.mouse);
+        let c1 = c0 + csize;
         let s = &mut self.shader_graph_window;
-        // Pan: middle drag, or right drag that did not start a link.
-        if dl.dragging(2, 6.0) || (dl.dragging(1, 6.0) && s.drag_from_node < 0) {
-            s.pan.x += dl.mouse_delta.x;
-            s.pan.y += dl.mouse_delta.y;
-            s.panned = true;
-        }
-        let origin = Vec2::new(c0.x + s.pan.x, c0.y + s.pan.y);
         let infos = node_infos(&s.graph, &db);
         let info = |id: i32| infos.iter().find(|i| i.id == id);
+        // Pan: middle drag, or right drag that did not start a link.
+        if dl.dragging(2, 6.0) || (dl.dragging(1, 6.0) && s.drag_from_node < 0) {
+            s.pan = s.pan + dl.mouse_delta;
+            s.panned = true;
+        }
+        // Zoom: the wheel, about the pointer.
+        if dl.hovered && dl.wheel != 0.0 {
+            let z = (s.zoom * 1.15f32.powf(dl.wheel)).clamp(MIN_ZOOM, MAX_ZOOM);
+            let at = (m - c0 - s.pan) * (1.0 / s.zoom);
+            s.pan = m - c0 - at * z;
+            s.zoom = z;
+        }
+        // Frame: F the selection (or everything), A everything.
+        let (frame_sel, frame_all) = (dl.focused && dl.key_pressed(Key::F), dl.focused && dl.key_pressed(Key::A));
+        if frame_sel || frame_all {
+            let ids: Vec<i32> = if frame_sel && !s.selection.is_empty() {
+                s.selection.clone()
+            } else {
+                s.graph.nodes.iter().map(|n| n.id).collect()
+            };
+            frame_nodes(s, &ids, &infos, csize);
+        }
+        let z = s.zoom;
+        let origin = c0 + s.pan;
+        let to_screen = |p: Vec2| origin + p * z;
+        let to_graph = |p: Vec2| (p - origin) * (1.0 / z);
+        let font = dl.font_size() * z;
         let port_pos = |n: &SGNode, port: i32, output: bool| {
-            Vec2::new(
-                origin.x + n.x + if output { NODE_WIDTH } else { 0.0 },
-                origin.y + n.y + TITLE_H + port as f32 * ROW_H + ROW_H * 0.5 + 3.0,
-            )
+            to_screen(Vec2::new(
+                n.x + if output { NODE_WIDTH } else { 0.0 },
+                n.y + TITLE_H + port as f32 * ROW_H + ROW_H * 0.5 + 3.0,
+            ))
         };
         // Inline default of an unconnected input: the field's span (None when the row has no room).
         let field_of = |g: &ShaderGraph, n: &SGNode, ni: &NodeInfo, i: usize, dl: &Canvas| -> Option<Field> {
@@ -640,27 +751,53 @@ impl EditorApp {
                 }
             }
             // The field fills the row up to the node's edge (or up to the middle when an output shares the row).
-            f.x0 = pp.x + 14.0 + dl.calc_text_size(&p.name).x;
-            f.x1 = origin.x + n.x + if i < ni.outs.len() { NODE_WIDTH * 0.5 } else { NODE_WIDTH - 6.0 };
+            f.x0 = pp.x + 14.0 * z + dl.calc_text_size_sized(&p.name, font).x;
+            f.x1 =
+                to_screen(Vec2::new(n.x + if i < ni.outs.len() { NODE_WIDTH * 0.5 } else { NODE_WIDTH - 6.0 }, 0.0)).x;
             f.y = pp.y;
-            (f.x1 - f.x0 >= 24.0).then_some(f)
+            (f.x1 - f.x0 >= 24.0 * z).then_some(f)
         };
+        let groups: Vec<(i32, Vec2, Vec2)> = s
+            .graph
+            .groups
+            .iter()
+            .filter_map(|g| group_rect(&s.graph, g, &infos).map(|(a, b)| (g.id, to_screen(a), to_screen(b))))
+            .collect();
+        // The minimap: the nodes and the view, in the lower right corner.
+        let mini = s.minimap.then(|| {
+            let (b, size) = (c1 - Vec2::new(10.0, 30.0), Vec2::new(MINIMAP_W, MINIMAP_H));
+            let (mut lo, mut hi) = (to_graph(c0), to_graph(c1));
+            if let Some((a, b)) = nodes_bounds(&s.graph, &infos, None) {
+                (lo, hi) = (Vec2::new(lo.x.min(a.x), lo.y.min(a.y)), Vec2::new(hi.x.max(b.x), hi.y.max(b.y)));
+            }
+            let k = (size.x / (hi.x - lo.x).max(1.0)).min(size.y / (hi.y - lo.y).max(1.0));
+            // Centred in the box: graph point p is at at + (p - lo) * k.
+            let at = b - size + (size - (hi - lo) * k) * 0.5;
+            Minimap { a: b - size, b, at, lo, k }
+        });
 
-        // ---- hit testing (the top-most node first)
-        let (mut hit, mut hit_node, mut hit_port, mut hit_comp) = (Hit::None, -1, -1, -1);
+        // ---- hit testing (the minimap, then the top-most node, then group titles)
+        let (mut hit, mut hit_node, mut hit_port, mut hit_comp, mut hit_group) = (Hit::None, -1, -1, -1, -1);
+        let reach = (7.0 * z).max(4.0);
         if dl.hovered {
+            if mini.as_ref().is_some_and(|mm| m.x >= mm.a.x && m.x < mm.b.x && m.y >= mm.a.y && m.y < mm.b.y) {
+                hit = Hit::Minimap;
+            }
             for (k, n) in s.graph.nodes.iter().enumerate().rev() {
+                if hit != Hit::None {
+                    break;
+                }
                 let ni = &infos[k];
                 for i in 0..ni.ins.len() {
                     let pp = port_pos(n, i as i32, false);
-                    if (m.x - pp.x).abs() <= 7.0 && (m.y - pp.y).abs() <= 7.0 {
+                    if (m.x - pp.x).abs() <= reach && (m.y - pp.y).abs() <= reach {
                         (hit, hit_node, hit_port) = (Hit::In, n.id, i as i32);
                         break;
                     }
                     if let Some(f) = field_of(&s.graph, n, ni, i, dl)
                         && m.x >= f.x0
                         && m.x < f.x1
-                        && (m.y - f.y).abs() <= 8.0
+                        && (m.y - f.y).abs() <= 8.0 * z
                     {
                         (hit, hit_node, hit_port) = (Hit::Field, n.id, i as i32);
                         hit_comp = (((m.x - f.x0) / ((f.x1 - f.x0) / f.dims as f32)) as i32).clamp(0, f.dims - 1);
@@ -670,7 +807,7 @@ impl EditorApp {
                 if hit == Hit::None {
                     for o in 0..ni.outs.len() {
                         let pp = port_pos(n, o as i32, true);
-                        if (m.x - pp.x).abs() <= 7.0 && (m.y - pp.y).abs() <= 7.0 {
+                        if (m.x - pp.x).abs() <= reach && (m.y - pp.y).abs() <= reach {
                             (hit, hit_node, hit_port) = (Hit::Out, n.id, o as i32);
                             break;
                         }
@@ -679,28 +816,48 @@ impl EditorApp {
                 if hit != Hit::None {
                     break;
                 }
-                let (ax, ay) = (origin.x + n.x, origin.y + n.y);
-                if m.x >= ax && m.x < ax + NODE_WIDTH && m.y >= ay && m.y < ay + ni.height {
-                    hit = if m.y < ay + TITLE_H { Hit::Title } else { Hit::Body };
+                let (a, b) = (to_screen(Vec2::new(n.x, n.y)), to_screen(Vec2::new(n.x + NODE_WIDTH, n.y + ni.height)));
+                if m.x >= a.x && m.x < b.x && m.y >= a.y && m.y < b.y {
+                    hit = if m.y < a.y + TITLE_H * z { Hit::Title } else { Hit::Body };
                     hit_node = n.id;
-                    break;
                 }
+            }
+            if hit == Hit::None
+                && let Some((id, _, _)) = groups
+                    .iter()
+                    .rev()
+                    .find(|(_, a, b)| m.x >= a.x && m.x < b.x && m.y >= a.y && m.y < a.y + GROUP_TITLE_H * z)
+            {
+                (hit, hit_group) = (Hit::Group, *id);
             }
         }
 
         // ---- drawing
-        let c1 = Vec2::new(c0.x + csize.x, c0.y + csize.y);
         dl.add_rect_filled(c0, c1, gui::rgba(28, 29, 33, 255), 0.0);
         let grid = gui::rgba(40, 42, 47, 255);
-        let mut x = s.pan.x % 32.0;
+        let step = 32.0 * z;
+        let mut x = s.pan.x.rem_euclid(step);
         while x < csize.x {
             dl.add_line(Vec2::new(c0.x + x, c0.y), Vec2::new(c0.x + x, c1.y), grid, 1.0);
-            x += 32.0;
+            x += step;
         }
-        let mut y = s.pan.y % 32.0;
+        let mut y = s.pan.y.rem_euclid(step);
         while y < csize.y {
             dl.add_line(Vec2::new(c0.x, c0.y + y), Vec2::new(c1.x, c0.y + y), grid, 1.0);
-            y += 32.0;
+            y += step;
+        }
+        // Groups: a frame around their nodes, the title on top.
+        for (id, a, b) in &groups {
+            let sel = s.selected_group == *id;
+            dl.add_rect_filled(*a, *b, gui::rgba(70, 76, 88, 70), 6.0 * z);
+            dl.add_rect_filled(*a, Vec2::new(b.x, a.y + GROUP_TITLE_H * z), gui::rgba(70, 76, 88, 130), 6.0 * z);
+            let border = if sel { gui::rgba(255, 200, 80, 255) } else { gui::rgba(90, 96, 110, 200) };
+            dl.add_rect(*a, *b, border, 6.0 * z, if sel { 2.0 } else { 1.0 });
+            if let Some(g) = s.graph.group(*id) {
+                dl.push_clip_rect(*a, *b);
+                dl.add_text_sized(*a + Vec2::new(10.0, 4.0) * z, gui::rgba(225, 228, 235, 255), &g.title, font * 1.15);
+                dl.pop_clip_rect();
+            }
         }
         // Links.
         for ed in &s.graph.edges {
@@ -709,28 +866,30 @@ impl EditorApp {
             let col = info(a.id)
                 .and_then(|i| i.outs.get(ed.from_port.max(0) as usize))
                 .map_or(gui::rgba(200, 200, 200, 255), |p| port_color(p.dims));
-            let dx = 40.0f32.max((p1.x - p0.x).abs() * 0.5);
-            dl.add_bezier_cubic(p0, Vec2::new(p0.x + dx, p0.y), Vec2::new(p1.x - dx, p1.y), p1, col, 2.5);
+            let dx = (40.0 * z).max((p1.x - p0.x).abs() * 0.5);
+            dl.add_bezier_cubic(p0, Vec2::new(p0.x + dx, p0.y), Vec2::new(p1.x - dx, p1.y), p1, col, 2.5 * z.max(0.5));
         }
         // Nodes.
+        let text = |dl: &Canvas, p: Vec2, c: gui::Col32, t: &str| dl.add_text_sized(p, c, t, font);
         for (k, n) in s.graph.nodes.iter().enumerate() {
             let ni = &infos[k];
-            let a = Vec2::new(origin.x + n.x, origin.y + n.y);
-            let b = Vec2::new(a.x + NODE_WIDTH, a.y + ni.height);
+            let a = to_screen(Vec2::new(n.x, n.y));
+            let b = to_screen(Vec2::new(n.x + NODE_WIDTH, n.y + ni.height));
             if b.x < c0.x || a.x > c1.x || b.y < c0.y || a.y > c1.y {
                 continue;
             }
-            let sel = s.selected == n.id;
+            let sel = s.selection.contains(&n.id);
             let cc = category_color(&n.node_type);
-            dl.add_rect_filled(a, b, gui::rgba(48, 50, 56, 245), 6.0);
-            dl.add_rect_filled(a, Vec2::new(b.x, a.y + TITLE_H), cc, 6.0);
+            let round = 6.0 * z;
+            dl.add_rect_filled(a, b, gui::rgba(48, 50, 56, 245), round);
+            dl.add_rect_filled(a, Vec2::new(b.x, a.y + TITLE_H * z), cc, round);
             // Square lower corners.
-            dl.add_rect_filled(Vec2::new(a.x, a.y + TITLE_H - 6.0), Vec2::new(b.x, a.y + TITLE_H), cc, 0.0);
+            dl.add_rect_filled(Vec2::new(a.x, a.y + (TITLE_H - 6.0) * z), Vec2::new(b.x, a.y + TITLE_H * z), cc, 0.0);
             let border = if sel { gui::rgba(255, 200, 80, 255) } else { gui::rgba(20, 20, 24, 255) };
-            dl.add_rect(a, b, border, 6.0, if sel { 2.0 } else { 1.0 });
-            dl.add_text(Vec2::new(a.x + 8.0, a.y + 4.0), gui::rgba(240, 240, 245, 255), &ni.title);
+            dl.add_rect(a, b, border, round, if sel { 2.0 } else { 1.0 });
+            text(dl, a + Vec2::new(8.0, 4.0) * z, gui::rgba(240, 240, 245, 255), &ni.title);
             if s.preview_node == n.id {
-                dl.add_text(Vec2::new(b.x - 18.0, a.y + 4.0), gui::rgba(255, 220, 120, 255), "P");
+                text(dl, Vec2::new(b.x - 18.0 * z, a.y + 4.0 * z), gui::rgba(255, 220, 120, 255), "P");
             }
             // Inputs (with inline defaults when not connected).
             for (i, p) in ni.ins.iter().enumerate() {
@@ -738,19 +897,19 @@ impl EditorApp {
                 let connected = s.graph.input_edge(n.id, i as i32).is_some();
                 let pc = port_color(p.dims);
                 if connected {
-                    dl.add_circle_filled(pp, 5.0, pc);
+                    dl.add_circle_filled(pp, 5.0 * z, pc);
                 } else {
-                    dl.add_circle(pp, 5.0, pc, 1.5);
+                    dl.add_circle(pp, 5.0 * z, pc, 1.5);
                 }
                 if hit == Hit::In && hit_node == n.id && hit_port == i as i32 {
-                    dl.add_circle(pp, 7.5, gui::rgba(255, 255, 255, 160), 1.0);
+                    dl.add_circle(pp, 7.5 * z, gui::rgba(255, 255, 255, 160), 1.0);
                 }
-                dl.add_text(Vec2::new(pp.x + 9.0, pp.y - 7.0), gui::rgba(210, 210, 215, 255), &p.name);
+                text(dl, Vec2::new(pp.x + 9.0 * z, pp.y - font * 0.55), gui::rgba(210, 210, 215, 255), &p.name);
                 let Some(f) = field_of(&s.graph, n, ni, i, dl) else { continue };
                 let cw = (f.x1 - f.x0) / f.dims as f32;
                 for c in 0..f.dims {
-                    let fa = Vec2::new(f.x0 + c as f32 * cw, f.y - 8.0);
-                    let fb = Vec2::new(f.x0 + (c + 1) as f32 * cw - 2.0, f.y + 8.0);
+                    let fa = Vec2::new(f.x0 + c as f32 * cw, f.y - 8.0 * z);
+                    let fb = Vec2::new(f.x0 + (c + 1) as f32 * cw - 2.0 * z, f.y + 8.0 * z);
                     let active = s.field_node == n.id && s.field_port == i as i32 && s.field_comp == c;
                     let over = hit == Hit::Field && hit_node == n.id && hit_port == i as i32 && hit_comp == c;
                     let bg = if active {
@@ -760,12 +919,13 @@ impl EditorApp {
                     } else {
                         gui::rgba(32, 33, 38, 255)
                     };
-                    dl.add_rect_filled(fa, fb, bg, 3.0);
+                    dl.add_rect_filled(fa, fb, bg, 3.0 * z);
                     let v = f.v[c as usize];
                     let txt = if f.dims == 1 { format!("{v:.2}") } else { format!("{v:.1}") };
-                    let ts = dl.calc_text_size(&txt);
+                    let ts = dl.calc_text_size_sized(&txt, font);
                     dl.push_clip_rect(fa, fb);
-                    dl.add_text(
+                    text(
+                        dl,
                         Vec2::new((fa.x + fb.x - ts.x) * 0.5, f.y - ts.y * 0.5),
                         gui::rgba(200, 202, 210, 255),
                         &txt,
@@ -776,12 +936,12 @@ impl EditorApp {
             // Outputs.
             for (o, p) in ni.outs.iter().enumerate() {
                 let pp = port_pos(n, o as i32, true);
-                dl.add_circle_filled(pp, 5.0, port_color(p.dims));
+                dl.add_circle_filled(pp, 5.0 * z, port_color(p.dims));
                 if hit == Hit::Out && hit_node == n.id && hit_port == o as i32 {
-                    dl.add_circle(pp, 7.5, gui::rgba(255, 255, 255, 160), 1.0);
+                    dl.add_circle(pp, 7.5 * z, gui::rgba(255, 255, 255, 160), 1.0);
                 }
-                let ts = dl.calc_text_size(&p.name);
-                dl.add_text(Vec2::new(pp.x - 9.0 - ts.x, pp.y - 7.0), gui::rgba(210, 210, 215, 255), &p.name);
+                let ts = dl.calc_text_size_sized(&p.name, font);
+                text(dl, Vec2::new(pp.x - 9.0 * z - ts.x, pp.y - font * 0.55), gui::rgba(210, 210, 215, 255), &p.name);
             }
         }
         // Link being dragged.
@@ -789,7 +949,7 @@ impl EditorApp {
             && let Some(a) = s.graph.find(s.drag_from_node)
         {
             let (p0, p1) = (port_pos(a, s.drag_from_port, true), m);
-            let dx = 40.0f32.max((p1.x - p0.x).abs() * 0.5);
+            let dx = (40.0 * z).max((p1.x - p0.x).abs() * 0.5);
             dl.add_bezier_cubic(
                 p0,
                 Vec2::new(p0.x + dx, p0.y),
@@ -799,14 +959,42 @@ impl EditorApp {
                 2.0,
             );
         }
+        // Selection rectangle.
+        if let Some(start) = s.band {
+            let a = to_screen(start);
+            let (lo, hi) = (Vec2::new(a.x.min(m.x), a.y.min(m.y)), Vec2::new(a.x.max(m.x), a.y.max(m.y)));
+            dl.add_rect_filled(lo, hi, gui::rgba(90, 160, 255, 40), 0.0);
+            dl.add_rect(lo, hi, gui::rgba(90, 160, 255, 200), 0.0, 1.0);
+        }
+        if let Some(mm) = &mini {
+            dl.add_rect_filled(mm.a, mm.b, gui::rgba(18, 19, 22, 225), 4.0);
+            dl.push_clip_rect(mm.a, mm.b);
+            for (gid, _, _) in &groups {
+                if let Some((a, b)) = s.graph.group(*gid).and_then(|g| group_rect(&s.graph, g, &infos)) {
+                    dl.add_rect(mm.at_graph(a), mm.at_graph(b), gui::rgba(110, 118, 135, 200), 2.0, 1.0);
+                }
+            }
+            for (k, n) in s.graph.nodes.iter().enumerate() {
+                let (a, b) = (Vec2::new(n.x, n.y), Vec2::new(n.x + NODE_WIDTH, n.y + infos[k].height));
+                let c = if s.selection.contains(&n.id) {
+                    gui::rgba(255, 200, 80, 255)
+                } else {
+                    category_color(&n.node_type)
+                };
+                dl.add_rect_filled(mm.at_graph(a), mm.at_graph(b), c, 1.0);
+            }
+            dl.add_rect(mm.at_graph(to_graph(c0)), mm.at_graph(to_graph(c1)), gui::rgba(235, 235, 240, 220), 0.0, 1.0);
+            dl.pop_clip_rect();
+            dl.add_rect(mm.a, mm.b, gui::rgba(70, 72, 80, 255), 4.0, 1.0);
+        }
         if dl.drag_over().get("type").and_then(Json::as_str) == Some("sgProperty") {
             dl.add_rect(c0, c1, gui::rgba(90, 160, 255, 200), 0.0, 2.0);
         }
         dl.add_text(
             Vec2::new(c0.x + 8.0, c1.y - 20.0),
             gui::rgba(120, 120, 130, 255),
-            "Right-click: add node   Drag output -> input: connect   Drag a field: edit   Middle/right drag: pan   Del: \
-             delete",
+            "Right-click: add node   Drag output -> input: connect   Drag on empty space: select   Ctrl+G: group   \
+             Wheel: zoom   Middle/right drag: pan   F / A: frame selection / all   Del: delete",
         );
         if hit == Hit::Field || s.field_node >= 0 {
             dl.set_cursor(Cursor::ResizeHorizontal);
@@ -829,6 +1017,7 @@ impl EditorApp {
 
         // ---- interaction
         let mut commit = false;
+        let additive = dl.ctrl || dl.shift;
         if dl.clicked(0) {
             match hit {
                 Hit::Out => {
@@ -845,7 +1034,7 @@ impl EditorApp {
                     }
                 }
                 Hit::Field => {
-                    s.selected = hit_node;
+                    s.select_node(hit_node);
                     s.field_node = hit_node;
                     s.field_port = hit_port;
                     s.field_comp = hit_comp;
@@ -858,26 +1047,88 @@ impl EditorApp {
                     }
                 }
                 Hit::Title | Hit::Body => {
-                    s.selected = hit_node;
+                    if additive {
+                        // Ctrl / Shift: in or out of the selection.
+                        if let Some(i) = s.selection.iter().position(|&x| x == hit_node) {
+                            s.selection.remove(i);
+                            s.selected = s.selection.last().copied().unwrap_or(-1);
+                        } else {
+                            s.selection.push(hit_node);
+                            s.selected = hit_node;
+                        }
+                    } else if s.selection.contains(&hit_node) {
+                        s.selected = hit_node; // keeps the selection to move it together
+                    } else {
+                        s.select_node(hit_node);
+                    }
+                    s.selected_group = -1;
                     s.drag_node = hit_node;
                 }
-                Hit::None => s.selected = -1,
+                Hit::Group => {
+                    s.select_node(-1);
+                    s.selected_group = hit_group;
+                    s.drag_group = hit_group;
+                }
+                Hit::Minimap => s.minimap_drag = true,
+                Hit::None => {
+                    if !additive {
+                        s.select_node(-1);
+                    }
+                    s.selected_group = -1;
+                    s.band = Some(to_graph(m));
+                }
             }
         }
-        // Moving a node by its title or body.
-        if s.drag_node >= 0 {
+        // The minimap moves the view to the point under the pointer.
+        if s.minimap_drag {
             if !dl.down(0) {
-                s.drag_node = -1;
+                s.minimap_drag = false;
+            } else if let Some(mm) = &mini {
+                let p = mm.lo + (m - mm.at) * (1.0 / mm.k);
+                s.pan = csize * 0.5 - p * z;
+            }
+        }
+        // Selecting by area: the nodes the rectangle touches.
+        if let Some(start) = s.band
+            && !dl.down(0)
+        {
+            let end = to_graph(m);
+            let (lo, hi) =
+                (Vec2::new(start.x.min(end.x), start.y.min(end.y)), Vec2::new(start.x.max(end.x), start.y.max(end.y)));
+            if hi.x - lo.x > 2.0 / z || hi.y - lo.y > 2.0 / z {
+                for (k, n) in s.graph.nodes.iter().enumerate() {
+                    let inside = n.x < hi.x && n.x + NODE_WIDTH > lo.x && n.y < hi.y && n.y + infos[k].height > lo.y;
+                    if inside && !s.selection.contains(&n.id) {
+                        s.selection.push(n.id);
+                    }
+                }
+                s.selected = s.selection.last().copied().unwrap_or(-1);
+            }
+            s.band = None;
+        }
+        // Moving a node by its title or body (with the rest of the selection), or a group by its title.
+        let moving: Vec<i32> = if s.drag_node >= 0 {
+            if s.selection.contains(&s.drag_node) { s.selection.clone() } else { vec![s.drag_node] }
+        } else if s.drag_group >= 0 {
+            s.graph.group(s.drag_group).map(|g| g.nodes.clone()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if s.drag_node >= 0 || s.drag_group >= 0 {
+            if !dl.down(0) {
+                (s.drag_node, s.drag_group) = (-1, -1);
                 if s.moved {
                     s.moved = false;
                     commit = true;
                 }
             } else if dl.dragging(0, 2.0) && (dl.mouse_delta.x != 0.0 || dl.mouse_delta.y != 0.0) {
-                let d = dl.mouse_delta;
-                if let Some(n) = s.graph.find_mut(s.drag_node) {
-                    n.x += d.x;
-                    n.y += d.y;
-                    s.moved = true;
+                let d = dl.mouse_delta * (1.0 / z);
+                for id in &moving {
+                    if let Some(n) = s.graph.find_mut(*id) {
+                        n.x += d.x;
+                        n.y += d.y;
+                        s.moved = true;
+                    }
                 }
             }
         }
@@ -904,18 +1155,26 @@ impl EditorApp {
                 _ => s.field_node = -1,
             }
         }
-        // Right button: on a node its menu, on empty space (without panning) the add-node menu.
+        // Right button: on a node or a group its menu, on empty space (without panning) the add-node menu.
         if dl.clicked(1) {
-            s.right_pending = hit_node < 0;
+            s.right_pending = hit_node < 0 && hit_group < 0;
             if hit_node >= 0 {
+                if !s.selection.contains(&hit_node) {
+                    s.select_node(hit_node);
+                }
                 s.selected = hit_node;
                 s.ctx_node = hit_node;
                 menu::open_popup("##nodectx");
+            } else if hit_group >= 0 {
+                s.select_node(-1);
+                s.selected_group = hit_group;
+                s.ctx_group = hit_group;
+                menu::open_popup("##groupctx");
             }
         }
         if dl.released(1) {
             if s.right_pending && !s.panned {
-                s.add_at = Vec2::new(m.x - origin.x, m.y - origin.y);
+                s.add_at = to_graph(m);
                 *open_add = true;
             }
             s.right_pending = false;
@@ -934,13 +1193,14 @@ impl EditorApp {
                     status = Some("Cannot connect these ports (type mismatch or cycle)");
                 }
             } else if hit != Hit::Out {
-                s.add_at = Vec2::new(m.x - origin.x, m.y - origin.y);
+                s.add_at = to_graph(m);
                 s.connect_from_node = s.drag_from_node;
                 s.connect_from_port = s.drag_from_port;
                 *open_add = true;
             }
             s.drag_from_node = -1;
         }
+        let mut group_selection = dl.focused && dl.ctrl && dl.key_pressed(Key::G);
         if menu::begin_popup("##nodectx") {
             let ctx = s.ctx_node;
             if let Some(n) = s.graph.find(ctx).cloned() {
@@ -950,27 +1210,55 @@ impl EditorApp {
                     s.preview_node = n.id;
                     s.preview_port = 0;
                 }
+                if menu::menu_item("Group Selection", Some("Ctrl+G"), false, true) {
+                    group_selection = true;
+                }
+                if s.graph.group_of(ctx).is_some() && menu::menu_item("Remove from Group", None, false, true) {
+                    s.graph.ungroup_nodes(&[ctx]);
+                    commit = true;
+                }
                 if !fixed && menu::menu_item("Delete", Some("Del"), false, true) {
-                    *delete_node = n.id;
+                    delete.extend(s.selection.iter().copied());
                 }
                 if !fixed && menu::menu_item("Duplicate", None, false, true) {
                     let id = s.graph.add_node(&n.node_type, n.x + 30.0, n.y + 30.0);
                     if let Some(nn) = s.graph.find_mut(id) {
                         nn.params = n.params.clone();
                     }
-                    s.selected = id;
+                    s.select_node(id);
                     commit = true;
                 }
             }
             menu::end_popup();
         }
-        if dl.focused && s.selected >= 0 && dl.key_pressed(Key::Delete) {
-            *delete_node = s.selected;
+        if menu::begin_popup("##groupctx") {
+            if s.graph.group(s.ctx_group).is_some() && menu::menu_item("Ungroup", Some("Del"), false, true) {
+                let nodes = s.graph.group(s.ctx_group).map(|g| g.nodes.clone()).unwrap_or_default();
+                s.graph.ungroup_nodes(&nodes);
+                s.selected_group = -1;
+                commit = true;
+            }
+            menu::end_popup();
+        }
+        if group_selection && !s.selection.is_empty() {
+            s.selected_group = s.graph.add_group("Group", &s.selection);
+            commit = true;
+        }
+        if dl.focused && dl.key_pressed(Key::Delete) {
+            if !s.selection.is_empty() {
+                delete.extend(s.selection.iter().copied());
+            } else if let Some(g) = s.graph.group(s.selected_group).cloned() {
+                // A group goes, its nodes stay.
+                s.graph.ungroup_nodes(&g.nodes);
+                s.selected_group = -1;
+                commit = true;
+            }
         }
         // Properties dragged from the blackboard become Property nodes.
         let drop = dl.dropped().clone();
         if drop.get("type").and_then(Json::as_str) == Some("sgProperty") {
-            let id = s.graph.add_node("Property", m.x - origin.x, m.y - origin.y);
+            let at = to_graph(m);
+            let id = s.graph.add_node("Property", at.x, at.y);
             if let Some(n) = s.graph.find_mut(id) {
                 n.params["property"] = json!(drop.get("name").and_then(Json::as_str).unwrap_or(""));
             }
@@ -1006,8 +1294,43 @@ impl EditorApp {
             let (ty, rest) = a.split_once('|').unwrap_or((a, ""));
             let v: Vec<f32> = rest.split_whitespace().map_while(|x| x.parse().ok()).collect();
             let (x, y) = (v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0));
-            self.shader_graph_window.selected = self.shader_graph_window.graph.add_node(ty, x, y);
+            let id = self.shader_graph_window.graph.add_node(ty, x, y);
+            self.shader_graph_window.select_node(id);
             self.graph_commit();
+            return true;
+        }
+        let ids = |a: &str| -> Vec<i32> { a.split_whitespace().map_while(|x| x.parse().ok()).collect() };
+        if let Some(a) = c.strip_prefix("graph-select:")
+            && open
+        {
+            let s = &mut self.shader_graph_window;
+            s.selection = ids(a);
+            s.selected = s.selection.last().copied().unwrap_or(-1);
+            s.selected_group = -1;
+            return true;
+        }
+        if let Some(a) = c.strip_prefix("graph-group:")
+            && open
+        {
+            let s = &mut self.shader_graph_window;
+            s.selected_group = s.graph.add_group("Group", &ids(a));
+            s.select_node(-1);
+            self.graph_commit();
+            return true;
+        }
+        if let Some(a) = c.strip_prefix("graph-zoom:")
+            && open
+        {
+            self.shader_graph_window.zoom = a.trim().parse::<f32>().unwrap_or(1.0).clamp(MIN_ZOOM, MAX_ZOOM);
+            return true;
+        }
+        if c == "graph-frame" && open {
+            let e = self.engine.clone();
+            let infos = node_infos(&self.shader_graph_window.graph, &e.db().borrow());
+            let s = &mut self.shader_graph_window;
+            let all: Vec<i32> = s.graph.nodes.iter().map(|n| n.id).collect();
+            let size = s.canvas.size();
+            frame_nodes(s, &all, &infos, size);
             return true;
         }
         if let Some(a) = c.strip_prefix("graph-connect:")
@@ -1094,6 +1417,8 @@ impl EditorApp {
         let redo = f.btn("Redo", |a| a.shader_graph_window.want_redo = true, "");
         f.enable_if(redo, |a| !a.shader_graph_window.redo.is_empty());
         f.bool_at("", |a| &mut a.shader_graph_window.show_code).set_text("Generated Code");
+        f.bool_at("", |a| &mut a.shader_graph_window.minimap).set_text("Minimap");
+        f.dyn_text(|a| format!("{:.0}%", a.shader_graph_window.zoom * 100.0), "sg-path");
         f.end();
     }
 
@@ -1360,7 +1685,7 @@ impl EditorApp {
                 let db = e.db().borrow();
                 let s = &a.shader_graph_window;
                 let g = &s.graph;
-                let mut k = format!("{}|{}|", s.selected, s.preview_node);
+                let mut k = format!("{}|{}|{}|", s.selected, s.preview_node, s.selected_group);
                 if let Some(n) = g.find(s.selected) {
                     let outs = g.outputs(n, &database_loader(&db)).len();
                     k += &format!("{}|{}|{}", n.node_type, pstr(n, "mode", ""), outs);
@@ -1414,6 +1739,34 @@ impl EditorApp {
         let e = self.engine.clone();
         let g = self.shader_graph_window.graph.clone();
         let Some(n) = g.find(self.shader_graph_window.selected).cloned() else {
+            let gid = self.shader_graph_window.selected_group;
+            if let Some(group) = g.group(gid) {
+                b.text("Group", "sg-title");
+                b.note(&format!("{} node(s)", group.nodes.len()));
+                b.text_in(
+                    "Title",
+                    move |a| a.shader_graph_window.graph.group(gid).map(|g| g.title.clone()).unwrap_or_default(),
+                    move |a, v| {
+                        if let Some(g) = a.shader_graph_window.graph.group_mut(gid) {
+                            g.title = v;
+                        }
+                        a.graph_commit();
+                    },
+                    true,
+                );
+                b.btn(
+                    "Ungroup",
+                    move |a| {
+                        let s = &mut a.shader_graph_window;
+                        let nodes = s.graph.group(gid).map(|g| g.nodes.clone()).unwrap_or_default();
+                        s.graph.ungroup_nodes(&nodes);
+                        s.selected_group = -1;
+                        a.graph_commit();
+                    },
+                    "",
+                );
+                return;
+            }
             b.note("Select a node to edit it.");
             return;
         };

@@ -335,6 +335,37 @@ fn shader_graph_create_edit_undo_and_save() {
     let j: Json = serde_json::from_str(&text).unwrap();
     assert_eq!(j["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(j["edges"].as_array().unwrap().len(), 2);
+    assert!(j.get("groups").is_none());
+
+    // Groups: the inspector edits the selected one; one undo step.
+    cmd(&mut app, &format!("graph-group:2 {mul}"));
+    let gid = app.shader_graph_window.selected_group;
+    assert_eq!(app.shader_graph_window.graph.group(gid).map(|g| g.nodes.clone()), Some(vec![2, mul]));
+    frames(&mut app, 3);
+    let insp = window_root(&app, "Shader Graph Inspector");
+    assert!(has_button(insp, "Ungroup"), "{:?}", labels(insp));
+    app.shader_graph_window.want_undo = true;
+    frames(&mut app, 1);
+    assert!(app.shader_graph_window.graph.groups.is_empty());
+    app.shader_graph_window.want_redo = true;
+    frames(&mut app, 1);
+    assert_eq!(app.shader_graph_window.graph.groups.len(), 1);
+    // Zoom and framing: the canvas draws at any zoom; framing fits the nodes.
+    cmd(&mut app, "graph-zoom:0.5");
+    frames(&mut app, 2);
+    assert!(app.shader_graph_window.canvas.shape_count() > 0);
+    assert_eq!(app.shader_graph_window.zoom, 0.5);
+    cmd(&mut app, "graph-frame");
+    let z = app.shader_graph_window.zoom;
+    assert!((0.25..=1.0).contains(&z) && z != 0.5, "{z}");
+    // Deleting a node takes it out of its group.
+    cmd(&mut app, &format!("graph-select:{mul}"));
+    assert_eq!(app.shader_graph_window.selection, [mul]);
+    cmd(&mut app, "graph-save");
+    let j = read_json(&app, &path);
+    assert_eq!(j["groups"][0]["nodes"], json!([2, mul]));
+    app.shader_graph_window.graph.remove_node(mul);
+    assert_eq!(app.shader_graph_window.graph.groups[0].nodes, [2]);
 
     // Sub graphs.
     let sub = app.create_shader_graph_asset("Assets", true, "Lit");

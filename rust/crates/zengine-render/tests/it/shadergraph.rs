@@ -854,3 +854,26 @@ fn lit_and_unlit_graphs_compile_through_naga() {
     let failures = compile_all(&jobs, &includes);
     assert!(failures.is_empty(), "{} of {} failed:\n{}", failures.len(), jobs.len(), failures.join("\n\n"));
 }
+
+#[test]
+fn groups_round_trip_and_follow_their_nodes() {
+    let mut g = ShaderGraph::new_graph(false);
+    let a = g.add_node("Multiply", 0.0, 0.0);
+    let b = g.add_node("Add", 0.0, 100.0);
+    assert!(g.to_json().get("groups").is_none(), "graphs without groups keep the C++ layout");
+    let gid = g.add_group("Lighting", &[a, b]);
+    assert!(gid > b);
+    let j = g.to_json();
+    assert_eq!(j["groups"], json!([{"id": gid, "title": "Lighting", "nodes": [a, b]}]));
+    let back = ShaderGraph::from_json(&j).unwrap();
+    assert_eq!(back.groups, g.groups);
+    assert!(back.next_id > gid);
+    // A node grouped again leaves its old group; removed nodes leave theirs; empty groups go.
+    let other = g.add_group("Other", &[b]);
+    assert_eq!(g.group(gid).unwrap().nodes, [a]);
+    assert_eq!(g.group_of(b).map(|x| x.id), Some(other));
+    g.remove_node(b);
+    assert!(g.group(other).is_none() && g.group_of(b).is_none());
+    g.ungroup_nodes(&[a]);
+    assert!(g.groups.is_empty());
+}
