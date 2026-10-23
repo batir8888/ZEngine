@@ -1,18 +1,20 @@
 //! The Visual Effect Graph editor (FR-GFX-07): a `.vfx` asset as its four contexts side by side, as Unity's VFX
 //! Graph stacks them: Spawn (rate, bursts, play and stop events), Initialize (capacity and blocks), Update (blocks)
-//! and Output (blend, texture, space and blocks), with the exposed properties on the left. A block setting is a value
-//! or one of the properties. Its own undo stack; saved with 2-space indentation.
+//! and Output (blend, texture or mesh, space, sorting and blocks), with the exposed properties and the operators on
+//! the left. A block setting (or an operator's input) is a value, one of the properties or an operator's result. Its
+//! own undo stack; saved with 2-space indentation.
 //!
 //! Automation: "create-vfx", `"open-vfx:<path>"`, `"vfx-add:<Initialize|Update|Output>|<block>"`,
-//! `"vfx-property:<name>|<Float|Vector3|Color|Bool>"`, "vfx-undo", "vfx-save".
+//! `"vfx-property:<name>|<Float|Vector3|Color|Bool>"`, `"vfx-operator:<type>"`,
+//! `"vfx-bind:<Initialize|Update|Output>|<block index>|<setting>|<operator index>"`, "vfx-undo", "vfx-save".
 
 use std::rc::Rc;
 
 use zengine_core::{Json, files};
 use zengine_math::Vec2;
 use zengine_render::vfx::{
-    VFX_BLOCKS, VFX_VALUE_TYPES, VfxAsset, VfxBlock, VfxBurst, VfxContext, VfxProperty, VfxValue, VfxValueType,
-    block_type,
+    VFX_BLENDS, VFX_BLOCKS, VFX_OPERATORS, VFX_VALUE_TYPES, VfxAsset, VfxBlock, VfxBurst, VfxContext, VfxOperator,
+    VfxProperty, VfxValue, VfxValueType, block_type, operator_type,
 };
 use zengine_ui::uitk::StyleSheet;
 
@@ -68,6 +70,44 @@ fn burst(a: &mut EditorApp, i: usize) -> Option<&mut VfxBurst> {
 }
 
 /// The setting `name` of block `i` of context `c`.
+fn operator_input<'a>(a: &'a mut EditorApp, i: usize, name: &str) -> Option<&'a mut VfxValue> {
+    graph(a).operators.get_mut(i)?.inputs.get_mut(name)
+}
+
+/// The choices of a binding: "(value)", the properties, then the operators ("#i Type").
+fn binding_options(g: &VfxAsset) -> Vec<String> {
+    let mut options = vec!["(value)".to_string()];
+    options.extend(g.properties.iter().map(|p| p.name.clone()));
+    options.extend(g.operators.iter().enumerate().map(|(i, o)| format!("#{i} {}", o.op)));
+    options
+}
+
+/// Every binding of the graph (rate, block settings, operator inputs).
+fn for_each_value(g: &mut VfxAsset, f: &mut dyn FnMut(&mut VfxValue)) {
+    f(&mut g.rate);
+    for c in CONTEXTS {
+        for b in blocks_mut(g, c) {
+            b.settings.values_mut().for_each(&mut *f);
+        }
+    }
+    for o in &mut g.operators {
+        o.inputs.values_mut().for_each(&mut *f);
+    }
+}
+
+/// Removes operator `i`: settings bound to it get a value, later operators move up.
+fn remove_operator(g: &mut VfxAsset, i: usize) {
+    if i >= g.operators.len() {
+        return;
+    }
+    g.operators.remove(i);
+    for_each_value(g, &mut |v| match v {
+        VfxValue::Operator(k) if *k == i => *v = VfxValue::Literal([0.0; 4]),
+        VfxValue::Operator(k) if *k > i => *k -= 1,
+        _ => {}
+    });
+}
+
 fn setting<'a>(a: &'a mut EditorApp, c: VfxContext, i: usize, name: &str) -> Option<&'a mut VfxValue> {
     blocks_mut(graph(a), c).get_mut(i)?.settings.get_mut(name)
 }
@@ -176,16 +216,22 @@ impl EditorApp {
         // Structure changes (blocks, bindings, properties, bursts) rebuild the columns; values are synced in place.
         let key = |a: &mut EditorApp| {
             let g = &a.vfx_graph_window.asset;
-            let mut k = format!("{}|{:?}|", g.bursts.len(), g.rate);
+            let bound = |n: &str, v: &VfxValue| match v {
+                VfxValue::Property(p) => format!("{n}={p};"),
+                VfxValue::Operator(i) => format!("{n}=#{i};"),
+                VfxValue::Literal(_) => String::new(),
+            };
+            let mut k = format!("{}|{:?}|{}|", g.bursts.len(), g.rate, g.mesh.is_empty());
             k.extend(g.properties.iter().map(|p| format!("{}:{:?};", p.name, p.value_type)));
+            for o in &g.operators {
+                k += &format!("|{}:{:?}:", o.op, o.value_type);
+                k.extend(o.inputs.iter().map(|(n, v)| bound(n, v)));
+            }
             for c in CONTEXTS {
                 k += "|";
                 for b in blocks(g, c) {
                     k += &format!("{}{},", b.block_type, b.enabled);
-                    k.extend(b.settings.iter().map(|(n, v)| match v {
-                        VfxValue::Property(p) => format!("{n}={p};"),
-                        VfxValue::Literal(_) => String::new(),
-                    }));
+                    k.extend(b.settings.iter().map(|(n, v)| bound(n, v)));
                 }
             }
             k
@@ -261,12 +307,68 @@ impl EditorApp {
             },
             "",
         );
+
+        // Operators: computations a setting can be bound to.
+        b.text("Operators", "vfx-title");
+        let options = binding_options(&g);
+        for (i, o) in g.operators.iter().enumerate() {
+            b.begin_section(&format!("#{i} {}", o.op), true);
+            b.choice(
+                "Type",
+                |_| VFX_VALUE_TYPES[..3].iter().map(|s| s.to_string()).collect(),
+                move |a| graph(a).operators.get(i).map_or(0, |o| o.value_type as i32),
+                move |a, t| {
+                    if let Some(o) = graph(a).operators.get_mut(i) {
+                        o.value_type = VfxValueType::from_name(VFX_VALUE_TYPES[t.clamp(0, 2) as usize]);
+                    }
+                    a.vfx_commit();
+                },
+            );
+            if let Some(t) = operator_type(&o.op) {
+                for (name, ty, _) in t.inputs {
+                    let name: &'static str = name;
+                    let current = o.inputs.get(name).cloned().unwrap_or(VfxValue::Literal([0.0; 4]));
+                    binding_field(
+                        b,
+                        name,
+                        ty.unwrap_or(o.value_type),
+                        &options,
+                        &current,
+                        move |a| operator_input(a, i, name),
+                        |a| a.vfx_commit(),
+                    );
+                }
+            }
+            b.btn(
+                "Remove",
+                move |a| {
+                    remove_operator(graph(a), i);
+                    a.vfx_commit();
+                },
+                "",
+            );
+            b.end();
+        }
+        let ops: Vec<String> = VFX_OPERATORS.iter().map(|o| o.name.to_string()).collect();
+        let ops = Rc::new(ops);
+        let ops2 = ops.clone();
+        b.choice(
+            "+ Operator",
+            move |_| (*ops).clone(),
+            |_| -1,
+            move |a, i| {
+                if let Some(n) = ops2.get(i.max(0) as usize) {
+                    graph(a).operators.push(VfxOperator::new(n));
+                    a.vfx_commit();
+                }
+            },
+        );
         b.end();
 
         // ---- spawn
         b.begin_scroll("vfx-col");
         b.text("Spawn", "vfx-title");
-        let props: Vec<String> = g.properties.iter().map(|p| p.name.clone()).collect();
+        let props = binding_options(&g);
         binding_field(
             b,
             "Rate (per second)",
@@ -371,10 +473,32 @@ impl EditorApp {
                 VfxContext::Output => {
                     b.choice(
                         "Blend",
-                        |_| vec!["Alpha".into(), "Additive".into()],
+                        |_| VFX_BLENDS.map(String::from).to_vec(),
                         |a| graph(a).blend,
                         |a, i| {
-                            graph(a).blend = i.clamp(0, 1);
+                            graph(a).blend = i.clamp(0, 2);
+                            a.vfx_commit();
+                        },
+                    );
+                    b.text_in(
+                        "Mesh",
+                        |a| {
+                            let m = graph(a).mesh.clone();
+                            if m.starts_with("builtin:") { m } else { a.db().path_from_ref(&m) }
+                        },
+                        |a, v| {
+                            let r =
+                                if v.is_empty() || v.starts_with("builtin:") { v } else { a.db().ref_from_path(&v) };
+                            graph(a).mesh = r;
+                            a.vfx_commit();
+                        },
+                        true,
+                    );
+                    b.bool(
+                        "Sort",
+                        |a| graph(a).sort,
+                        |a, v| {
+                            graph(a).sort = v;
                             a.vfx_commit();
                         },
                     );
@@ -490,6 +614,29 @@ impl EditorApp {
             self.vfx_commit();
             return true;
         }
+        if let Some(t) = c.strip_prefix("vfx-operator:")
+            && open
+        {
+            if operator_type(t).is_some() {
+                graph(self).operators.push(VfxOperator::new(t));
+                self.vfx_commit();
+            }
+            return true;
+        }
+        if let Some(a) = c.strip_prefix("vfx-bind:")
+            && open
+        {
+            let parts: Vec<&str> = a.split('|').collect();
+            if let [ctx, block, name, op] = parts[..]
+                && let Some(cx) = CONTEXTS.into_iter().find(|x| context_name(*x) == ctx)
+                && let (Ok(bi), Ok(oi)) = (block.parse::<usize>(), op.parse::<usize>())
+                && let Some(v) = setting(self, cx, bi, name)
+            {
+                *v = VfxValue::Operator(oi);
+                self.vfx_commit();
+            }
+            return true;
+        }
         if c == "vfx-undo" && open {
             self.vfx_undo(false);
             return true;
@@ -511,12 +658,7 @@ fn rename_property(g: &mut VfxAsset, i: usize, name: &str) {
             *v = VfxValue::Property(name.to_owned());
         }
     };
-    rebind(&mut g.rate);
-    for c in CONTEXTS {
-        for b in blocks_mut(g, c) {
-            b.settings.values_mut().for_each(rebind);
-        }
-    }
+    for_each_value(g, &mut |v| rebind(v));
 }
 
 /// A field for a value of type `ty` (float, vector3, colour, bool).
@@ -554,26 +696,33 @@ fn binding_field(
     at: impl Fn(&mut EditorApp) -> Option<&mut VfxValue> + Clone + 'static,
     commit: impl Fn(&mut EditorApp) + Clone + 'static,
 ) {
-    let mut options = vec!["(value)".to_string()];
-    options.extend(props.iter().cloned());
+    // `props`: the choices of [`binding_options`] ("(value)", properties, operators).
+    let options = props.to_vec();
     let opts = options.clone();
     let (at1, at2, at3) = (at.clone(), at.clone(), at);
     let (c1, c2) = (commit.clone(), commit);
     b.choice(
         label,
         move |_| options.clone(),
-        move |a| match at1(a).cloned() {
-            Some(VfxValue::Property(p)) => opts.iter().position(|o| *o == p).map_or(0, |i| i as i32),
-            _ => 0,
+        move |a| {
+            let props = graph(a).properties.len();
+            match at1(a).cloned() {
+                Some(VfxValue::Property(p)) => opts.iter().position(|o| *o == p).map_or(0, |i| i as i32),
+                Some(VfxValue::Operator(k)) => (1 + props + k) as i32,
+                _ => 0,
+            }
         },
         move |a, i| {
             let props: Vec<String> = graph(a).properties.iter().map(|p| p.name.clone()).collect();
+            let operators = graph(a).operators.len();
             if let Some(v) = at2(a) {
+                let i = i.max(0) as usize;
                 *v = match i {
-                    i if i >= 1 && (i as usize) <= props.len() => VfxValue::Property(props[i as usize - 1].clone()),
+                    i if i >= 1 && i <= props.len() => VfxValue::Property(props[i - 1].clone()),
+                    i if i > props.len() && i <= props.len() + operators => VfxValue::Operator(i - 1 - props.len()),
                     _ => VfxValue::Literal(match v {
                         VfxValue::Literal(x) => *x,
-                        VfxValue::Property(_) => [0.0; 4],
+                        _ => [0.0; 4],
                     }),
                 };
             }

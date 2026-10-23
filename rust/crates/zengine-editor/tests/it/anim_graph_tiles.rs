@@ -405,9 +405,17 @@ fn vfx_graph_create_edit_undo_save_and_play() {
     cmd(&mut app, "vfx-undo");
     assert!(app.vfx_graph_window.asset.properties.is_empty());
     assert!(app.vfx_graph_window.asset.update.iter().any(|b| b.block_type == "Turbulence"));
+    // An operator bound to a setting: Initialize block 0 (Set Lifetime) min = #0 Multiply.
+    cmd(&mut app, "vfx-operator:Multiply");
+    cmd(&mut app, "vfx-bind:Initialize|0|min|0");
+    frames(&mut app, 2);
+    assert_eq!(app.vfx_graph_window.asset.operators.len(), 1);
+    assert_eq!(app.vfx_graph_window.asset.initialize[0].settings["min"], zengine_render::vfx::VfxValue::Operator(0));
     cmd(&mut app, "vfx-save");
     assert!(!app.vfx_graph_window.dirty);
     let j = read_json(&app, &path);
+    assert_eq!(j["operators"][0]["type"], "Multiply");
+    assert_eq!(j["initialize"]["blocks"][0]["settings"]["min"]["operator"], 0);
     let update: Vec<String> =
         j["update"]["blocks"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect();
     assert_eq!(update, ["Gravity", "Linear Drag", "Turbulence"]);

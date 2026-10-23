@@ -317,7 +317,7 @@ impl Renderer {
             };
             storage.push((binding, b.id, b.buffer.clone()));
         }
-        let mut binds = crate::renderer::ComputeBinds { cbs: Vec::new(), storage, tlas };
+        let mut binds = crate::renderer::ComputeBinds { cbs: Vec::new(), storage, tlas, textures: Vec::new() };
         for ((binding, _), data) in cbuffers.iter().zip(&cb_data) {
             let r = self.push_uniform_bytes(data);
             binds.cbs.push((*binding, r));
