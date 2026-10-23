@@ -77,6 +77,21 @@ pub fn active_keywords(s: &ShaderAsset, pass: usize, mat: &Material, renderer_ke
     s.passes.get(pass).map(|p| p.resolve_keywords(&enabled)).unwrap_or_default()
 }
 
+/// A stencil setting of `s`: its number, or the material's value of the property it names (ints and floats).
+pub fn stencil_number(s: &ShaderAsset, mat: &Material, v: &crate::shader::StencilValue) -> u32 {
+    match v {
+        crate::shader::StencilValue::Value(n) => *n,
+        crate::shader::StencilValue::Property(name) => {
+            let Some(slot) = s.property_slot(name) else { return 0 };
+            let set = mat.shader_properties.get(name.as_str());
+            let x = set
+                .and_then(|v| v.as_f64().or_else(|| v.as_array()?.first()?.as_f64()))
+                .map_or(s.properties[slot].value[0], |v| v as f32);
+            x.max(0.0).round() as u32
+        }
+    }
+}
+
 /// Property values: defaults < material < global values < renderer block. Returns the constant buffer floats
 /// (ints stored as their bits) and the texture of each texture property (`"default:<name>"` for defaults).
 pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) -> (Vec<f32>, Vec<String>) {

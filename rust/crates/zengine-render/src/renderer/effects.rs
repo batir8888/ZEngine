@@ -326,6 +326,7 @@ impl Renderer {
             binds.storage.push((crate::dxc::SRV_BASE + 5, buffer_id, buffer));
             let (bind_group, offsets) = self.bind(&program, &binds);
             out.push(Prepared {
+                stencil: 0,
                 pipeline,
                 bind_group,
                 offsets,

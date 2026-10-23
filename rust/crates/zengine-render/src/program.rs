@@ -644,6 +644,54 @@ pub struct PipelineKey {
     pub color_mask: u8,
     /// Without a colour target, the fragment stage still runs (shadow casters of shader passes that clip).
     pub depth_only_fragment: bool,
+    /// Stencil test and writes (Stencil blocks of shader passes); the reference value is set per draw.
+    pub stencil: Option<StencilKey>,
+}
+
+/// The stencil state of a pipeline (front and back faces alike).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StencilKey {
+    pub compare: wgpu::CompareFunction,
+    pub pass: wgpu::StencilOperation,
+    pub fail: wgpu::StencilOperation,
+    pub depth_fail: wgpu::StencilOperation,
+    pub read_mask: u8,
+    pub write_mask: u8,
+}
+
+impl StencilKey {
+    /// From Unity's numbering of `CompareFunction` and `StencilOp` (see [`crate::shader::StencilDesc`]).
+    pub fn from_unity(comp: u32, pass: u32, fail: u32, zfail: u32, read_mask: u32, write_mask: u32) -> Self {
+        use wgpu::CompareFunction as C;
+        use wgpu::StencilOperation as O;
+        let op = |o: u32| match o {
+            1 => O::Zero,
+            2 => O::Replace,
+            3 => O::IncrementClamp,
+            4 => O::DecrementClamp,
+            5 => O::Invert,
+            6 => O::IncrementWrap,
+            7 => O::DecrementWrap,
+            _ => O::Keep,
+        };
+        StencilKey {
+            compare: match comp {
+                1 => C::Never,
+                2 => C::Less,
+                3 => C::Equal,
+                4 => C::LessEqual,
+                5 => C::Greater,
+                6 => C::NotEqual,
+                7 => C::GreaterEqual,
+                _ => C::Always,
+            },
+            pass: op(pass),
+            fail: op(fail),
+            depth_fail: op(zfail),
+            read_mask: read_mask.min(255) as u8,
+            write_mask: write_mask.min(255) as u8,
+        }
+    }
 }
 
 impl PipelineKey {
@@ -668,6 +716,7 @@ impl PipelineKey {
             gbuffer: None,
             color_mask: 15,
             depth_only_fragment: false,
+            stencil: None,
         }
     }
 }
@@ -715,7 +764,20 @@ impl PipelineCache {
                     DepthMode::Compare(f, _) => f,
                     _ => wgpu::CompareFunction::LessEqual,
                 }),
-                stencil: wgpu::StencilState::default(),
+                stencil: key.stencil.map_or_else(wgpu::StencilState::default, |s| {
+                    let face = wgpu::StencilFaceState {
+                        compare: s.compare,
+                        fail_op: s.fail,
+                        depth_fail_op: s.depth_fail,
+                        pass_op: s.pass,
+                    };
+                    wgpu::StencilState {
+                        front: face,
+                        back: face,
+                        read_mask: s.read_mask as u32,
+                        write_mask: s.write_mask as u32,
+                    }
+                }),
                 bias: wgpu::DepthBiasState {
                     constant: key.depth_bias,
                     slope_scale: key.slope_bias_milli as f32 / 1000.0,

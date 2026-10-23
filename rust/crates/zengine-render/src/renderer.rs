@@ -276,7 +276,7 @@ struct RenderTexture {
 struct CustomMaterial {
     /// Program and pipeline of each pass drawn, in order: the forward passes in the main pass, the ShadowCaster pass
     /// in shadow maps.
-    passes: Vec<(Arc<CustomProgram>, wgpu::RenderPipeline)>,
+    passes: Vec<(Arc<CustomProgram>, wgpu::RenderPipeline, u32)>,
     /// Property constants without a renderer block.
     props: UniformRef,
     /// Register, view and sampler of each texture property.
@@ -318,6 +318,8 @@ struct Prepared {
     first: u32,
     instances: std::ops::Range<u32>,
     scissor: Option<[u32; 4]>,
+    /// Stencil reference value (pipelines with a stencil test).
+    stencil: u32,
 }
 
 /// Timestamp writes of a timed pass (see `Renderer::pass_timing`).
@@ -357,8 +359,13 @@ fn replay_sections(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], sections
 }
 
 fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
+    let mut stencil = 0;
     for d in draws {
         pass.set_pipeline(&d.pipeline);
+        if d.stencil != stencil {
+            pass.set_stencil_reference(d.stencil);
+            stencil = d.stencil;
+        }
         pass.set_bind_group(0, &d.bind_group, &d.offsets);
         for (i, (b, off)) in d.vbs.iter().enumerate() {
             pass.set_vertex_buffer(i as u32, b.slice(*off..));
@@ -1456,6 +1463,7 @@ impl Renderer {
                 let g = self.draws[keyed[i].1].gpu.clone();
                 let n = if capturing { 1 } else { keyed[i..].iter().take_while(|e| e.0 == g.id).count() };
                 draws.push(Prepared {
+                    stencil: 0,
                     pipeline: pipeline.clone(),
                     bind_group: bg.clone(),
                     offsets: offsets.clone(),
@@ -1489,6 +1497,7 @@ impl Renderer {
             let (bind_group, offsets) =
                 self.bind(&program, &Binds::default().cb(0, frame_ref).cb(1, obj_ref).cb(4, bones));
             draws.push(Prepared {
+                stencil: 0,
                 pipeline,
                 bind_group,
                 offsets,
@@ -1513,9 +1522,10 @@ impl Renderer {
             for (reg, view, sampler) in textures.as_ref().unwrap_or(&material.textures) {
                 binds = binds.tex(*reg, view).sam(*reg, sampler);
             }
-            for (cp, pipeline) in &material.passes {
+            for (cp, pipeline, _) in &material.passes {
                 let (bind_group, offsets) = self.bind(&cp.program, &binds);
                 draws.push(Prepared {
+                    stencil: 0,
                     pipeline: pipeline.clone(),
                     bind_group,
                     offsets,
@@ -1997,6 +2007,7 @@ impl Renderer {
             let binds = shared(Binds::default()).sam(0, &self.samplers.linear.clone());
             let (bind_group, offsets) = self.bind(&program, &binds);
             main.push(Prepared {
+                stencil: 0,
                 pipeline,
                 bind_group,
                 offsets,
@@ -2052,22 +2063,34 @@ impl Renderer {
                 opaque.push(item)
             }
         }
-        // Sorted on packed keys that end with the list position: the order of a stable sort, no Item moves while
-        // sorting. Transparent objects back to front.
-        let mut keys: Vec<u128> =
-            transparent.iter().enumerate().map(|(k, it)| ((!order_bits(it.dist) as u128) << 32) | k as u128).collect();
+        // Render queues first, as in Unity (a shader's Queue; built-in materials: Geometry, AlphaTest for cutout,
+        // Transparent). Sorted on packed keys that end with the list position: the order of a stable sort, no Item
+        // moves while sorting. Transparent objects back to front within a queue.
+        let queue = |i: &Item| match &i.shader {
+            Some(s) => s.queue.clamp(0, 65535) as u64,
+            None if i.mat.blend_mode == 2 => 3000,
+            None if i.mat.blend_mode == 1 => 2450,
+            None => 2000,
+        };
+        let mut keys: Vec<u128> = transparent
+            .iter()
+            .enumerate()
+            .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128)
+            .collect();
         keys.sort_unstable();
         permute(&mut transparent, &keys);
         // Opaque objects grouped by shader, material and mesh (fewer state changes; by address and id, through
         // their ranks), near to far within a group.
         let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64);
+        let queue_ranks = Ranks::new(opaque.iter().map(queue));
         let shader_ranks = Ranks::new(opaque.iter().map(sp));
         let mat_ranks = Ranks::new(opaque.iter().map(|i| Arc::as_ptr(&i.mat) as u64));
         let mesh_ranks = Ranks::new(opaque.iter().map(|i| i.mesh));
-        if shader_ranks.fits(16) && mat_ranks.fits(24) && mesh_ranks.fits(24) {
+        if queue_ranks.fits(4) && shader_ranks.fits(12) && mat_ranks.fits(24) && mesh_ranks.fits(24) {
             keys.clear();
             keys.extend(opaque.iter().enumerate().map(|(k, it)| {
-                let group = shader_ranks.of(sp(it)) << 48
+                let group = queue_ranks.of(queue(it)) << 60
+                    | shader_ranks.of(sp(it)) << 48
                     | mat_ranks.of(Arc::as_ptr(&it.mat) as u64) << 24
                     | mesh_ranks.of(it.mesh);
                 (group as u128) << 64 | (order_bits(it.dist) as u128) << 32 | k as u128
@@ -2076,8 +2099,9 @@ impl Renderer {
             permute(&mut opaque, &keys);
         } else {
             opaque.sort_by(|a, b| {
-                sp(a)
-                    .cmp(&sp(b))
+                queue(a)
+                    .cmp(&queue(b))
+                    .then(sp(a).cmp(&sp(b)))
                     .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
                     .then(a.mesh.cmp(&b.mesh))
                     .then(a.dist.total_cmp(&b.dist))
@@ -2326,6 +2350,7 @@ impl Renderer {
                 vbs.push(this.push_stream(bytemuck::cast_slice(&inst)));
             }
             out.push(Prepared {
+                stencil: 0,
                 pipeline,
                 bind_group,
                 offsets,
@@ -2542,6 +2567,7 @@ impl Renderer {
                     let binds = Binds::default().cb(0, frame_ref).tex(0, &view).sam(2, &sampler);
                     let (bind_group, offsets) = self.bind(&program, &binds);
                     main.push(Prepared {
+                        stencil: 0,
                         pipeline: pipeline.clone(),
                         bind_group,
                         offsets,
@@ -2643,6 +2669,7 @@ impl Renderer {
                 let binds = Binds::default().cb(0, frame_ref).tex(0, &view).sam(2, &self.samplers.ui.clone());
                 let (bind_group, offsets) = self.bind(&program, &binds);
                 main.push(Prepared {
+                    stencil: 0,
                     pipeline,
                     bind_group,
                     offsets,
@@ -2706,6 +2733,7 @@ impl Renderer {
                 key.depth_mode = depth;
                 let pipeline = self.pipeline(&program, &key);
                 main.push(Prepared {
+                    stencil: 0,
                     pipeline,
                     bind_group: bind_group.clone(),
                     offsets: offsets.clone(),
@@ -2752,6 +2780,7 @@ impl Renderer {
                 wgpu::LoadOp::Clear(wgpu::Color { r: lin(cc.r), g: lin(cc.g), b: lin(cc.b), a: 1.0 })
             };
             let depth_load = if vp.keep_depth { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(1.0) };
+            let stencil_load = if vp.keep_depth { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0) };
             let timing = self.pass_timing("GPU.Main");
             let gbuffer_attachment = gbuffer.as_ref().map(|g| wgpu::RenderPassColorAttachment {
                 view: &g.view,
@@ -2775,9 +2804,9 @@ impl Renderer {
                 label: Some("main"),
                 color_attachments: &attachments[..if gbuffer.is_some() { 2 } else { 1 }],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &rt.depth_view.view,
+                    view: &rt.depth_target.view,
                     depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations { load: stencil_load, store: wgpu::StoreOp::Store }),
                 }),
                 timestamp_writes: timestamp_writes(&timing),
                 ..Default::default()
@@ -3055,6 +3084,22 @@ impl Renderer {
                 (z, write) => DepthMode::Compare(ZTEST_COMPARE[z.clamp(0, 7) as usize], write),
             };
             key.color_mask = p.color_mask;
+            // Stencil: numbers or material properties; the reference value goes with each draw.
+            let mut stencil_ref = 0;
+            if let (Some(st), Some(_)) = (&p.stencil, color) {
+                let n = |v: &crate::shader::StencilValue| custom::stencil_number(s, mat, v);
+                stencil_ref = n(&st.reference) & 255;
+                if n(&st.comp) != 0 {
+                    key.stencil = Some(crate::program::StencilKey::from_unity(
+                        n(&st.comp),
+                        n(&st.pass),
+                        n(&st.fail),
+                        n(&st.zfail),
+                        n(&st.read_mask),
+                        n(&st.write_mask),
+                    ));
+                }
+            }
             key.depth_bias = p.offset[1] as i32;
             key.slope_bias_milli = (p.offset[0] * 1000.0) as i32;
             if color.is_none() {
@@ -3065,7 +3110,7 @@ impl Renderer {
                 key.depth_only_fragment = true;
             }
             let pipeline = self.pipeline(&cp.program, &key);
-            passes.push((cp, pipeline));
+            passes.push((cp, pipeline, stencil_ref));
         }
         let (values, textures) = custom::property_values(s, mat, None);
         let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
@@ -3209,9 +3254,10 @@ impl Renderer {
         for (reg, view, sampler) in own_textures.as_ref().unwrap_or(&cm.textures) {
             binds = binds.tex(*reg, view).sam(*reg, sampler);
         }
-        for (cp, pipeline) in &cm.passes {
+        for (cp, pipeline, stencil) in &cm.passes {
             let (bind_group, offsets) = self.bind(&cp.program, &binds);
             out.push(Prepared {
+                stencil: *stencil,
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
@@ -3320,6 +3366,7 @@ impl Renderer {
         }
         let (bind_group, offsets) = self.bind(program, &binds);
         let draw = Prepared {
+            stencil: 0,
             pipeline,
             bind_group,
             offsets,
@@ -3574,6 +3621,7 @@ impl Renderer {
             }
             let (bind_group, offsets) = self.bind(&program, &binds);
             draws.push(Prepared {
+                stencil: 0,
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
