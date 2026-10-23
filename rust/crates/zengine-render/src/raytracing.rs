@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
-use zengine_assets::{AssetDatabase, Mesh};
-use zengine_core::{ObjectId, log_error};
-use zengine_math::Mat4;
+use zengine_assets::{AssetDatabase, Mesh, Vertex};
+use zengine_core::{Json, ObjectId, log_error};
+use zengine_math::{Mat4, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::MeshRenderer;
+use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain};
 
 use crate::renderer::Renderer;
 
@@ -25,8 +25,8 @@ struct Instance {
     id: u32,
 }
 
-/// An acceleration structure of a script: manual (instances added one by one) or automatic (every mesh renderer
-/// of the scene on a layer of `layer_mask`, gathered again by each build).
+/// An acceleration structure of a script: manual (instances added one by one) or automatic (every renderer of the
+/// scene on a layer of `layer_mask`, gathered again by each build).
 pub(crate) struct Rtas {
     automatic: bool,
     layer_mask: u32,
@@ -55,14 +55,70 @@ fn instance_transform(world: &Mat4) -> [f32; 12] {
     t
 }
 
-/// The mesh of `go`'s enabled mesh renderer (skinned meshes and terrains are not traced).
-fn renderer_mesh(db: &mut AssetDatabase, scene: &Scene, go: ObjectId) -> Option<Arc<Mesh>> {
-    let id = scene.find_component::<MeshRenderer>(go)?;
-    if !scene.component(id).is_some_and(|c| c.enabled) {
-        return None;
+/// `mesh` posed by the joint matrices of `bones` (world space, as the skinning shader does it).
+fn skin_on_cpu(scene: &Scene, mesh: &Mesh, bones: &[ObjectId]) -> Mesh {
+    let palette: Vec<Mat4> = (0..mesh.bind_poses.len())
+        .map(|j| match bones.get(j) {
+            Some(&b) if b != 0 && scene.is_alive(b) => mesh.bind_poses[j] * scene.local_to_world(b),
+            _ => Mat4 { m: [[0.0; 4]; 4] },
+        })
+        .collect();
+    let vertices = mesh
+        .vertices
+        .iter()
+        .zip(&mesh.skin)
+        .map(|(v, s)| {
+            let mut p = Vec3::ZERO;
+            for (&j, &w) in s.joints.iter().zip(&s.weights) {
+                if w > 0.0
+                    && let Some(m) = palette.get(j as usize)
+                {
+                    p += m.transform_point(v.position) * w;
+                }
+            }
+            Vertex { position: p, ..*v }
+        })
+        .collect();
+    Mesh { name: mesh.name.clone(), vertices, indices: mesh.indices.clone(), ..Default::default() }
+}
+
+/// What `go`'s first enabled renderer traces: (mesh, world). A skinned mesh is posed on the CPU into world space
+/// (identity world); a terrain gives its current height mesh.
+fn renderer_geometry(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) -> Option<(Arc<Mesh>, Mat4)> {
+    let enabled = |scene: &Scene, c: ObjectId| scene.component(c).is_some_and(|e| e.enabled);
+    if let Some(id) = scene.find_component::<MeshRenderer>(go)
+        && enabled(scene, id)
+    {
+        let mesh = db.load_mesh(&scene.get_as::<MeshRenderer>(id)?.mesh)?;
+        return (!mesh.indices.is_empty()).then(|| (mesh, scene.local_to_world(go)));
     }
-    let mesh = db.load_mesh(&scene.get_as::<MeshRenderer>(id)?.mesh)?;
-    (!mesh.is_skinned() && !mesh.indices.is_empty()).then_some(mesh)
+    if let Some(id) = scene.find_component::<SkinnedMeshRenderer>(go)
+        && enabled(scene, id)
+    {
+        let sm = scene.get_as::<SkinnedMeshRenderer>(id)?;
+        let mesh = db.load_mesh(&sm.mesh)?;
+        if mesh.indices.is_empty() {
+            return None;
+        }
+        if !mesh.is_skinned() || mesh.bind_poses.is_empty() {
+            return Some((mesh, scene.local_to_world(go)));
+        }
+        let ref_id = |j: &Json| {
+            let r = j.as_object()?.get("$ref")?;
+            r.as_u64().map(|u| u as ObjectId).or_else(|| r.as_i64().map(|i| i as ObjectId))
+        };
+        let bones: Vec<ObjectId> =
+            sm.bones.as_array().map_or_else(Vec::new, |a| a.iter().map(|b| ref_id(b).unwrap_or(0)).collect());
+        return Some((Arc::new(skin_on_cpu(scene, &mesh, &bones)), Mat4::IDENTITY));
+    }
+    if let Some(id) = scene.find_component::<Terrain>(go)
+        && enabled(scene, id)
+    {
+        let terrain = scene.get_as_mut::<Terrain>(id)?;
+        let mesh = db.terrain_mesh(id, terrain);
+        return (!mesh.indices.is_empty()).then(|| (mesh, scene.local_to_world(go)));
+    }
+    None
 }
 
 impl Renderer {
@@ -79,19 +135,22 @@ impl Renderer {
         self.rtas.remove(&rtas);
     }
 
-    /// Adds `go`'s mesh renderer with its current transform; returns the instance handle (-1 when `go` has no
-    /// traceable mesh renderer). `id` [`INSTANCE_ID_INDEX`]: the instance's index in the built structure.
+    /// Adds `go`'s renderer (mesh, skinned mesh in its current pose, terrain) with its current transform; returns
+    /// the instance handle (-1 when `go` has no traceable renderer). `id` [`INSTANCE_ID_INDEX`]: the instance's
+    /// index in the built structure.
     pub fn rtas_add_renderer(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &Scene,
+        scene: &mut Scene,
         rtas: i32,
         go: ObjectId,
         mask: u8,
         id: u32,
     ) -> i32 {
-        let Some(mesh) = renderer_mesh(db, scene, go) else { return -1 };
-        let world = scene.local_to_world(go);
+        if !self.rtas.contains_key(&rtas) {
+            return -1;
+        }
+        let Some((mesh, world)) = renderer_geometry(db, scene, go) else { return -1 };
         let Some(r) = self.rtas.get_mut(&rtas) else { return -1 };
         let handle = r.next_handle;
         r.next_handle += 1;
@@ -110,12 +169,28 @@ impl Renderer {
         }
     }
 
-    /// Takes the transform of `go` again for its instances (and the mask / id when given).
-    pub fn rtas_update(&mut self, scene: &Scene, rtas: i32, go: ObjectId, mask: Option<u8>, id: Option<u32>) {
-        let world = scene.local_to_world(go);
+    /// Takes the transform (and a skinned mesh's pose, a terrain's heights) of `go` again for its instances, and
+    /// the mask / id when given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rtas_update(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        rtas: i32,
+        go: ObjectId,
+        mask: Option<u8>,
+        id: Option<u32>,
+    ) {
+        if !self.rtas.get(&rtas).is_some_and(|r| r.instances.values().any(|i| i.owner == go)) {
+            return;
+        }
+        let geometry = renderer_geometry(db, scene, go);
         if let Some(r) = self.rtas.get_mut(&rtas) {
             for i in r.instances.values_mut().filter(|i| i.owner == go) {
-                i.world = world;
+                if let Some((mesh, world)) = &geometry {
+                    i.mesh = mesh.clone();
+                    i.world = *world;
+                }
                 i.mask = mask.unwrap_or(i.mask);
                 i.id = id.unwrap_or(i.id);
             }
@@ -152,14 +227,27 @@ impl Renderer {
         let (automatic, layer_mask) = (r.automatic, r.layer_mask);
         let instances: Vec<(Arc<Mesh>, Mat4, u8, u32)> = if automatic {
             scene.update_world_matrices();
+            let mut objects: Vec<(u64, ObjectId)> = Vec::new();
+            let pairs = [
+                scene.first_of_each::<MeshRenderer>(),
+                scene.first_of_each::<SkinnedMeshRenderer>(),
+                scene.first_of_each::<Terrain>(),
+            ];
+            for (go, _) in pairs.into_iter().flatten() {
+                if let Some(g) = scene.get(go) {
+                    objects.push((g.creation_index(), go));
+                }
+            }
+            objects.sort_unstable();
+            objects.dedup();
             let mut out = Vec::new();
-            for (go, _) in scene.first_of_each::<MeshRenderer>() {
+            for (_, go) in objects {
                 let on_layer = scene.get(go).is_some_and(|g| layer_mask & (1u32 << (g.layer & 31)) != 0);
                 if !on_layer || !scene.active_in_hierarchy(go) {
                     continue;
                 }
-                if let Some(mesh) = renderer_mesh(db, scene, go) {
-                    out.push((mesh, scene.local_to_world(go), 0xFF, INSTANCE_ID_INDEX));
+                if let Some((mesh, world)) = renderer_geometry(db, scene, go) {
+                    out.push((mesh, world, 0xFF, INSTANCE_ID_INDEX));
                 }
             }
             out

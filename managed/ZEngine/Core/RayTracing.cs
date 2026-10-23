@@ -6,11 +6,12 @@ namespace ZEngine.Rendering
     // Instances of mesh renderers that compute kernels trace rays through (Unity's RayTracingAccelerationStructure).
     // Kernels are WGSL (`#pragma language wgsl`, `enable wgpu_ray_query;`) with a `var name: acceleration_structure`
     // set by ComputeShader.SetRayTracingAccelerationStructure; needs the Ray Tracing project setting on a DX12 or
-    // Vulkan GPU (SystemInfo.supportsInlineRayTracing). Skinned meshes and terrains are not traced.
+    // Vulkan GPU (SystemInfo.supportsInlineRayTracing). Skinned meshes are traced in their pose when built or updated.
     public sealed unsafe class RayTracingAccelerationStructure : IDisposable
     {
         // Manual: instances added one by one (transforms taken when added or updated). Automatic: every enabled
-        // MeshRenderer of the scene on a layer of the layer mask, gathered again by each Build.
+        // MeshRenderer, SkinnedMeshRenderer and Terrain of the scene on a layer of the layer mask, gathered again by
+        // each Build.
         public enum ManagementMode { Manual = 0, Automatic = 1 }
 
         [Flags]
