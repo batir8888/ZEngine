@@ -9,6 +9,7 @@ pub mod compute;
 pub mod custom;
 pub mod dxc;
 pub mod gpu;
+pub mod passthrough;
 pub mod precompile;
 pub mod program;
 pub mod raytracing;

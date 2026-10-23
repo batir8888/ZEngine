@@ -114,6 +114,48 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+const RAYTRACE_TEMPLATE: &str = r#"// A ray tracing shader, run from C#:
+//   var rts = RayTracingShader.Find("Assets/#NAME#.raytrace");
+//   rts.SetAccelerationStructure("_Scene", rtas); rts.SetBuffer("_Output", buffer); rts.SetInts("_Size", w, h);
+//   rts.Dispatch("RayGen", w, h, 1);
+RaytracingAccelerationStructure _Scene;
+RWStructuredBuffer<float4> _Output;
+uint2 _Size;
+float4x4 _CameraToWorld;
+float4x4 _InverseProjection;
+
+struct RayPayload { float4 color; };
+
+[shader("raygeneration")]
+void RayGen()
+{
+    uint2 id = DispatchRaysIndex().xy;
+    float2 uv = (id + 0.5) / _Size * 2.0 - 1.0;
+    float3 dir = mul(_InverseProjection, float4(uv.x, -uv.y, 1, 1)).xyz;
+    RayDesc ray;
+    ray.Origin = mul(_CameraToWorld, float4(0, 0, 0, 1)).xyz;
+    ray.Direction = normalize(mul(_CameraToWorld, float4(dir, 0)).xyz);
+    ray.TMin = 0.001;
+    ray.TMax = 1000.0;
+    RayPayload payload;
+    payload.color = 0;
+    TraceRay(_Scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray, payload);
+    _Output[id.y * _Size.x + id.x] = payload.color;
+}
+
+[shader("miss")]
+void Miss(inout RayPayload payload)
+{
+    payload.color = float4(0.2, 0.3, 0.5, 1);
+}
+
+[shader("closesthit")]
+void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes attr)
+{
+    payload.color = float4(attr.barycentrics, 1 - attr.barycentrics.x - attr.barycentrics.y, 1);
+}
+"#;
+
 /// C++ `%g` for the Default column (shortest representation, up to 6 significant digits).
 fn fmt_g(v: f32) -> String {
     if v == 0.0 {
@@ -216,20 +258,16 @@ impl EditorApp {
 
 /// Entry points other modules call (Project window, Inspector).
 impl EditorApp {
-    /// A new `.shader` / `.compute` asset (kind: 0 unlit, 1 lit, 2 compute): its path.
+    /// A new `.shader` / `.compute` / `.raytrace` asset (kind: 0 unlit, 1 lit, 2 compute, 3 ray tracing): its path.
     pub fn create_shader_asset(&mut self, folder: &str, kind: i32) -> String {
         let mut db = self.db();
-        let base = match kind {
-            2 => "NewComputeShader",
-            1 => "NewLitShader",
-            _ => "NewUnlitShader",
+        let (base, ext, template) = match kind {
+            3 => ("NewRayTracingShader", ".raytrace", RAYTRACE_TEMPLATE),
+            2 => ("NewComputeShader", ".compute", COMPUTE_TEMPLATE),
+            1 => ("NewLitShader", ".shader", LIT_TEMPLATE),
+            _ => ("NewUnlitShader", ".shader", UNLIT_TEMPLATE),
         };
-        let path = db.unique_path(folder, base, if kind == 2 { ".compute" } else { ".shader" });
-        let template = match kind {
-            2 => COMPUTE_TEMPLATE,
-            1 => LIT_TEMPLATE,
-            _ => UNLIT_TEMPLATE,
-        };
+        let path = db.unique_path(folder, base, ext);
         let stem =
             std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let _ = files::write_text_file(db.absolute_path(&path), &template.replace("#NAME#", &stem));

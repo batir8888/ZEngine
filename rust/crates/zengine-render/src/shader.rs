@@ -1154,6 +1154,9 @@ pub struct ComputeShaderAsset {
 
 impl ComputeShaderAsset {
     pub fn parse(text: &str, path: &str) -> ComputeShaderAsset {
+        if path.to_ascii_lowercase().ends_with(".raytrace") {
+            return Self::parse_raytrace(text, path);
+        }
         let mut c = ComputeShaderAsset { path: path.to_owned(), ..Default::default() };
         let mut lines: Vec<&str> = text.split('\n').collect();
         if lines.last() == Some(&"") {
@@ -1180,6 +1183,260 @@ impl ComputeShaderAsset {
         if c.kernels.is_empty() {
             c.errors.push(format!("{path}: no '#pragma kernel <name>'"));
         }
+        c
+    }
+}
+
+/// A ray tracing function of a `.raytrace` file.
+struct RtFunction {
+    /// raygeneration, miss, closesthit, anyhit, intersection or callable.
+    kind: String,
+    name: String,
+    params: String,
+    /// The `[shader("...")]` attribute and the body (with its braces) in the text.
+    attr: std::ops::Range<usize>,
+    body: std::ops::Range<usize>,
+}
+
+/// The ray tracing functions of a `.raytrace` file.
+fn ray_tracing_functions(text: &str) -> Vec<RtFunction> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find("[shader(\"").map(|i| i + from) {
+        let k0 = i + "[shader(\"".len();
+        let Some(k1) = text[k0..].find('"').map(|k| k + k0) else { break };
+        let kind = text[k0..k1].to_owned();
+        let Some(close) = text[k1..].find(']').map(|c| c + k1 + 1) else { break };
+        from = close;
+        // `void Name(params) { body }`
+        let rest = &text[close..];
+        let Some(v) = rest.find("void") else { continue };
+        let after = &rest[v + 4..];
+        let Some(p0) = after.find('(') else { continue };
+        let name = after[..p0].trim().to_owned();
+        let Some(p1) = after[p0..].find(')').map(|p| p + p0) else { continue };
+        let params = after[p0 + 1..p1].trim().to_owned();
+        let body_start = close + v + 4 + p1;
+        let Some(b0) = text[body_start..].find('{').map(|b| b + body_start) else { continue };
+        let mut depth = 0;
+        let mut end = b0;
+        for (j, c) in text[b0..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = b0 + j + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(RtFunction { kind, name, params, attr: i..close, body: b0..end });
+    }
+    out
+}
+
+/// The emulation of the ray tracing intrinsics a `.raytrace` file's functions call (see
+/// [`ComputeShaderAsset::parse_raytrace`]).
+const RAYTRACE_PRELUDE: &str = r#"uint3 _ZEngineRayDims;
+static uint3 ze_RayIndex;
+static float3 ze_RayOrigin;
+static float3 ze_RayDir;
+static float3 ze_ObjOrigin;
+static float3 ze_ObjDir;
+static float ze_RayT;
+static float ze_RayTMinValue;
+static uint ze_RayFlagsValue;
+static uint ze_InstanceIDValue;
+static uint ze_InstanceIndexValue;
+static uint ze_PrimitiveIndexValue;
+static uint ze_GeometryIndexValue;
+static uint ze_HitKindValue;
+static float3x4 ze_ObjectToWorldValue;
+static float3x4 ze_WorldToObjectValue;
+uint3 ze_DispatchRaysIndex() { return ze_RayIndex; }
+uint3 ze_DispatchRaysDimensions() { return _ZEngineRayDims; }
+float3 ze_WorldRayOrigin() { return ze_RayOrigin; }
+float3 ze_WorldRayDirection() { return ze_RayDir; }
+float3 ze_ObjectRayOrigin() { return ze_ObjOrigin; }
+float3 ze_ObjectRayDirection() { return ze_ObjDir; }
+float ze_RayTCurrent() { return ze_RayT; }
+float ze_RayTMin() { return ze_RayTMinValue; }
+uint ze_RayFlags() { return ze_RayFlagsValue; }
+uint ze_InstanceID() { return ze_InstanceIDValue; }
+uint ze_InstanceIndex() { return ze_InstanceIndexValue; }
+uint ze_PrimitiveIndex() { return ze_PrimitiveIndexValue; }
+uint ze_GeometryIndex() { return ze_GeometryIndexValue; }
+uint ze_HitKind() { return ze_HitKindValue; }
+float3x4 ze_ObjectToWorld3x4() { return ze_ObjectToWorldValue; }
+float3x4 ze_WorldToObject3x4() { return ze_WorldToObjectValue; }
+float4x3 ze_ObjectToWorld4x3() { return transpose(ze_ObjectToWorldValue); }
+float4x3 ze_WorldToObject4x3() { return transpose(ze_WorldToObjectValue); }
+#define DispatchRaysIndex ze_DispatchRaysIndex
+#define DispatchRaysDimensions ze_DispatchRaysDimensions
+#define WorldRayOrigin ze_WorldRayOrigin
+#define WorldRayDirection ze_WorldRayDirection
+#define ObjectRayOrigin ze_ObjectRayOrigin
+#define ObjectRayDirection ze_ObjectRayDirection
+#define RayTCurrent ze_RayTCurrent
+#define RayTMin ze_RayTMin
+#define RayFlags ze_RayFlags
+#define InstanceID ze_InstanceID
+#define InstanceIndex ze_InstanceIndex
+#define PrimitiveIndex ze_PrimitiveIndex
+#define GeometryIndex ze_GeometryIndex
+#define HitKind ze_HitKind
+#define ObjectToWorld3x4 ze_ObjectToWorld3x4
+#define WorldToObject3x4 ze_WorldToObject3x4
+#define ObjectToWorld4x3 ze_ObjectToWorld4x3
+#define WorldToObject4x3 ze_WorldToObject4x3
+#define ObjectToWorld ze_ObjectToWorld3x4
+#define WorldToObject ze_WorldToObject3x4
+#define TraceRay ze_TraceRay
+"#;
+
+impl ComputeShaderAsset {
+    /// A `.raytrace` shader (Unity's RayTracingShader), emulated with inline ray tracing: each
+    /// `[shader("raygeneration")]` function becomes the compute kernel `RayGen_<name>` (8 x 8 threads per group over
+    /// the dispatch's width x height x depth). `TraceRay` traces with a ray query and calls the closest hit shader
+    /// its hit group index names (closest hit shaders in file order) or the miss shader of its miss index;
+    /// `DispatchRaysIndex`, `WorldRayOrigin`, `RayTCurrent`, `InstanceID`, `PrimitiveIndex`, `ObjectToWorld3x4`...
+    /// are emulated. Rays start in ray generation shaders only (a recursion depth of 1), the geometry is opaque (no
+    /// any hit or intersection shaders) and all hit and miss shaders share one payload type.
+    pub fn parse_raytrace(text: &str, path: &str) -> ComputeShaderAsset {
+        let mut c = ComputeShaderAsset { path: path.to_owned(), ..Default::default() };
+        let functions = ray_tracing_functions(text);
+        // The file without the [shader(...)] attributes and pragmas (lengths kept: line numbers stay).
+        let mut user: Vec<u8> = text.as_bytes().to_vec();
+        for f in &functions {
+            for b in &mut user[f.attr.clone()] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+        }
+        let user = String::from_utf8_lossy(&user)
+            .split('\n')
+            .map(|l| if l.trim_start().starts_with("#pragma") { " ".repeat(l.len()) } else { l.to_owned() })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let of = |kind: &str| functions.iter().filter(|f| f.kind == kind).collect::<Vec<_>>();
+        let (raygens, misses, hits) = (of("raygeneration"), of("miss"), of("closesthit"));
+        for f in &functions {
+            if !matches!(f.kind.as_str(), "raygeneration" | "miss" | "closesthit") {
+                c.errors.push(format!("{path}: {} shaders are not supported ({}): geometry is opaque", f.kind, f.name));
+            }
+        }
+        for f in misses.iter().chain(&hits) {
+            if text[f.body.clone()].contains("TraceRay(") {
+                c.errors.push(format!(
+                    "{path}: {} calls TraceRay: rays start in ray generation shaders only (max recursion depth 1)",
+                    f.name
+                ));
+            }
+        }
+        if raygens.is_empty() {
+            c.errors.push(format!("{path}: no [shader(\"raygeneration\")] function"));
+        }
+        // The payload: the first parameter of the miss and closest hit shaders (`inout T payload`).
+        let payload_of = |params: &str| {
+            let first = params.split(',').next().unwrap_or("").trim();
+            let words: Vec<&str> = first.split_whitespace().collect();
+            match words.as_slice() {
+                ["inout", t, _] => Some(t.to_string()),
+                [t, _] => Some(t.to_string()),
+                _ => None,
+            }
+        };
+        let payloads: Vec<String> = misses.iter().chain(&hits).filter_map(|f| payload_of(&f.params)).collect();
+        if payloads.windows(2).any(|w| w[0] != w[1]) {
+            c.errors.push(format!("{path}: the hit and miss shaders take different payload types"));
+        }
+        let mut source = String::from(RAYTRACE_PRELUDE);
+        // TraceRay is declared before the first ray generation shader (after the payload type).
+        let first_raygen = raygens.iter().map(|f| f.attr.start).min().unwrap_or(user.len()).min(user.len());
+        let decl = payloads.first().map(|p| {
+            format!(
+                "void ze_TraceRay(RaytracingAccelerationStructure ze_as, uint ze_flags, uint ze_mask, uint ze_hit, \
+                 uint ze_stride, uint ze_miss, RayDesc ze_ray, inout {p} ze_payload)"
+            )
+        });
+        source += &format!("#line 1 \"{path}\"\n");
+        let line_at = |at: usize| user[..at].matches('\n').count() + 1;
+        match &decl {
+            Some(d) => {
+                source += &user[..first_raygen];
+                source += &format!("{d};\n#line {} \"{path}\"\n", line_at(first_raygen));
+                source += &user[first_raygen..];
+            }
+            None => source += &user,
+        }
+        source += "\n";
+        if let Some(d) = decl {
+            let calls = |list: &[&RtFunction], index: &str, args: &str| {
+                let mut s = String::new();
+                for (i, f) in list.iter().enumerate() {
+                    s += &format!(
+                        "        {}if ({index} == {i}u) {}({args});\n",
+                        if i > 0 { "else " } else { "" },
+                        f.name
+                    );
+                }
+                if let Some(f) = list.first() {
+                    s += &format!("        else {}({args});\n", f.name);
+                }
+                s
+            };
+            source += &format!(
+                "{d} {{
+    RayQuery<RAY_FLAG_NONE> ze_q;
+    ze_q.TraceRayInline(ze_as, ze_flags, ze_mask, ze_ray);
+    while (ze_q.Proceed()) {{
+        if (ze_q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) ze_q.CommitNonOpaqueTriangleHit();
+    }}
+    ze_RayOrigin = ze_ray.Origin;
+    ze_RayDir = ze_ray.Direction;
+    ze_RayTMinValue = ze_ray.TMin;
+    ze_RayFlagsValue = ze_flags;
+    if (ze_q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {{
+        ze_RayT = ze_q.CommittedRayT();
+        ze_InstanceIDValue = ze_q.CommittedInstanceID();
+        ze_InstanceIndexValue = ze_q.CommittedInstanceIndex();
+        ze_PrimitiveIndexValue = ze_q.CommittedPrimitiveIndex();
+        ze_GeometryIndexValue = ze_q.CommittedGeometryIndex();
+        ze_HitKindValue = ze_q.CommittedTriangleFrontFace() ? HIT_KIND_TRIANGLE_FRONT_FACE : HIT_KIND_TRIANGLE_BACK_FACE;
+        ze_ObjectToWorldValue = ze_q.CommittedObjectToWorld3x4();
+        ze_WorldToObjectValue = ze_q.CommittedWorldToObject3x4();
+        ze_ObjOrigin = ze_q.CommittedObjectRayOrigin();
+        ze_ObjDir = ze_q.CommittedObjectRayDirection();
+        BuiltInTriangleIntersectionAttributes ze_attr;
+        ze_attr.barycentrics = ze_q.CommittedTriangleBarycentrics();
+{}    }} else {{
+        ze_RayT = ze_ray.TMax;
+{}    }}
+}}
+",
+                calls(&hits, "ze_hit", "ze_payload, ze_attr"),
+                calls(&misses, "ze_miss", "ze_payload"),
+            );
+        }
+        for f in &raygens {
+            let kernel = format!("RayGen_{}", f.name);
+            source += &format!(
+                "[numthreads(8, 8, 1)]
+void {kernel}(uint3 ze_id : SV_DispatchThreadID) {{
+    if (any(ze_id >= _ZEngineRayDims)) return;
+    ze_RayIndex = ze_id;
+    {}();
+}}
+",
+                f.name
+            );
+            c.kernels.push(kernel);
+        }
+        c.source = source;
         c
     }
 }

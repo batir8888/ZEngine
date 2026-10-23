@@ -507,7 +507,8 @@ impl AssetType {
             ".gltf" | ".glb" | ".fbx" => Model,
             ".cs" => Script,
             ".hlsl" | ".shader" | ".shadergraph" | ".shadersubgraph" => Shader,
-            ".compute" => ComputeShader,
+            // .raytrace: ray tracing shaders, run as compute kernels with ray queries.
+            ".compute" | ".raytrace" => ComputeShader,
             ".timeline" => Timeline,
             ".tile" => Tile,
             ".palette" => TilePalette,

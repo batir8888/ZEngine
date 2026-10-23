@@ -80,4 +80,43 @@ namespace ZEngine.Rendering
 
         public void Dispose() => Release();
     }
+
+    // A ray tracing shader (Unity's RayTracingShader: a .raytrace file with [shader("raygeneration")], "miss" and
+    // "closesthit" functions), run as compute kernels with inline ray tracing: Dispatch runs a ray generation shader
+    // over width x height x depth rays, TraceRay calls the closest hit or miss shader. Values and buffers apply to all
+    // of its ray generation shaders. Rays start in ray generation shaders only; geometry is opaque.
+    public sealed class RayTracingShader
+    {
+        readonly ComputeShader cs;
+        RayTracingShader(ComputeShader cs) { this.cs = cs; }
+
+        public string assetPath => cs.assetPath;
+
+        // By project path ("Assets/Shaders/Reflections.raytrace") or asset GUID.
+        public static RayTracingShader? Find(string pathOrGuid)
+        {
+            var cs = ComputeShader.Find(pathOrGuid);
+            return cs == null ? null : new RayTracingShader(cs);
+        }
+
+        public void SetAccelerationStructure(string name, RayTracingAccelerationStructure accelerationStructure) =>
+            cs.SetRayTracingAccelerationStructure(-1, name, accelerationStructure);
+        public void SetBuffer(string name, ComputeBuffer buffer) => cs.SetBuffer(-1, name, buffer);
+        public void SetFloat(string name, float val) => cs.SetFloat(name, val);
+        public void SetFloats(string name, params float[] values) => cs.SetFloats(name, values);
+        public void SetInt(string name, int val) => cs.SetInt(name, val);
+        public void SetInts(string name, params int[] values) => cs.SetInts(name, values);
+        public void SetBool(string name, bool val) => cs.SetBool(name, val);
+        public void SetVector(string name, Vector4 val) => cs.SetVector(name, val);
+        public void SetMatrix(string name, Matrix4x4 val) => cs.SetMatrix(name, val);
+        // The closest hit shaders are the file's own (hit group index = their order in the file).
+        public void SetShaderPass(string passName) { }
+
+        public void Dispatch(string rayGenFunctionName, int width, int height, int depth, Camera? camera = null)
+        {
+            int kernel = cs.FindKernel("RayGen_" + rayGenFunctionName);
+            cs.SetInts("_ZEngineRayDims", width, height, depth);
+            cs.Dispatch(kernel, (width + 7) / 8, (height + 7) / 8, Math.Max(depth, 1));
+        }
+    }
 }

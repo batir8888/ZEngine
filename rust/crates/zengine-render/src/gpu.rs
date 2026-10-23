@@ -142,6 +142,8 @@ impl Gpu {
         if ray_query {
             features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
             limits = limits.using_minimum_supported_acceleration_structure_values();
+            // HLSL ray query kernels go to the device as DXC compiled them (naga cannot read them).
+            features |= adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ZEngine"),
