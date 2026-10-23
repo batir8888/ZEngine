@@ -217,6 +217,7 @@ pub fn fallback_view_params(engine: &Engine, width: u32, height: u32) -> ViewPar
 pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
     // Visual effects advance once per frame; the cameras only draw them.
     renderer.update_effects(&mut engine.db().borrow_mut(), &engine.scene().borrow(), engine.time.get() as f32);
+    renderer.set_texture_streaming(engine.settings().texture_streaming());
     // Upscaling (Project Settings): the scene at the render scale, then up to the window (AMD FSR 1 or bilinear);
     // the UI at full size.
     let (upscaling, scale, sharpness) = {

@@ -8,7 +8,7 @@ namespace ZEngine
     // A texture cameras draw into (Camera.targetTexture): a `.renderTexture` asset or one made here. It works wherever
     // a texture reference does (UI Image.sprite, MaterialPropertyBlock.SetTexture, renderer materials): it converts
     // to its reference string. Made ones exist on the GPU from first use (or Create) until Release.
-    public sealed class RenderTexture : AssetObject
+    public sealed class RenderTexture : Texture
     {
         // Wrappers by reference: the same texture is the same object (Camera.targetTexture == rt).
         static readonly Dictionary<string, RenderTexture> s_byReference = new(StringComparer.Ordinal);

@@ -38,8 +38,11 @@ mod gi;
 mod lightmaps;
 mod lights2d;
 mod probes;
+mod streaming;
 use draw_list::{DrawKind, DrawList};
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
+use streaming::{StreamHint, Streaming};
+pub use streaming::{StreamingStats, TextureStreaming};
 
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
@@ -565,6 +568,8 @@ pub struct Renderer {
     submits: u64,
     meshes: Cache<Mesh, GpuMesh>,
     textures: Cache<Texture, GpuTexture>,
+    /// Mipmap streaming of textures imported with Streaming Mipmaps.
+    streaming: Streaming,
     samplers: Samplers,
     fallbacks: Fallbacks,
     shadow: Option<ShadowMap>,
@@ -821,6 +826,7 @@ impl Renderer {
             submits: 0,
             meshes: Cache::default(),
             textures: Cache::default(),
+            streaming: Streaming::default(),
             samplers: Samplers::new(device),
             fallbacks: Fallbacks::new(device, &gpu.queue),
             shadow: None,
@@ -1063,6 +1069,12 @@ impl Renderer {
     fn gpu_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
         if tex.render_target {
             return self.render_texture(tex);
+        }
+        if tex.streaming_mipmaps
+            && self.streaming.settings.is_some()
+            && let Some(g) = self.streamed_texture(tex)
+        {
+            return Some(g);
         }
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
@@ -1800,6 +1812,7 @@ impl Renderer {
         self.update_probes(db, scene, vp, &mut probe_cb);
         self.meshes.prune();
         self.textures.prune();
+        self.update_streaming();
         self.tilemaps.begin_frame();
         self.stats = RendererStats::default();
         self.timers.harvest(&self.gpu.device, false);
@@ -1818,7 +1831,10 @@ impl Renderer {
 
         // ---- shadows
         self.view_time = vp.time;
+        // Shadow casters take the texture levels the visible objects ask for.
+        self.streaming.hint = StreamHint::Ignore;
         self.prepare_casters(db);
+        self.streaming.hint = StreamHint::Full;
         let mut scene_bounds = Aabb::default();
         for &i in &self.frame_draws {
             let r = &self.draws[i];
@@ -2090,6 +2106,11 @@ impl Renderer {
         frustum.cull(self.draws.bounds(), &mut self.cull_visible);
         // Baked occlusion culling: the camera's cell and the occludees seen from it.
         let occlusion = if vp.occlusion_culling { self.occlusion_cell(db, scene, vp.camera_pos) } else { None };
+        // Mipmap streaming: the largest size on screen of the objects of each material, in pixels (the textures'
+        // level is chosen from it).
+        let mut cover: FastMap<usize, f32> = FastMap::default();
+        let streaming = self.streaming.settings.is_some();
+        let (proj_y, ortho, half_h) = (vp.proj.m[1][1].abs(), vp.proj.m[3][3] != 0.0, rt.height as f32 * 0.5);
         for &i in &self.frame_draws {
             let r = &self.draws[i];
             if !self.cull_visible[i]
@@ -2102,6 +2123,14 @@ impl Renderer {
             }
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
             let dist = (r.world.translation() - vp.camera_pos).length();
+            if streaming && r.bounds.is_valid() {
+                let size = (r.bounds.max - r.bounds.min).length();
+                let depth = if ortho { 1.0 } else { (dist - size * 0.5).max(0.01) };
+                let tiling = mat.tiling.x.abs().max(mat.tiling.y.abs()).max(0.01);
+                let px = size * proj_y * half_h / depth * tiling;
+                let c = cover.entry(Arc::as_ptr(&mat) as usize).or_insert(0.0);
+                *c = c.max(px);
+            }
             let shader = if Material::is_custom_shader(&mat.shader) {
                 let shaders = &mut self.shaders;
                 shader_of.entry(Arc::as_ptr(&mat) as usize).or_insert_with(|| shaders.load(db, &mat.shader)).clone()
@@ -2241,6 +2270,8 @@ impl Renderer {
                            overlay: bool,
                            out: &mut Vec<Prepared>| {
             let it = &items[at];
+            this.streaming.hint =
+                cover.get(&(Arc::as_ptr(&it.mat) as usize)).map_or(StreamHint::Full, |&px| StreamHint::Pixels(px));
             if this.capture.capturing {
                 // Frame debugger only: the event strings are not built for normal frames.
                 let r = &this.draws[it.rec];
@@ -2483,6 +2514,8 @@ impl Renderer {
                 main.append(&mut overlay);
             }
         }
+
+        self.streaming.hint = StreamHint::Full;
 
         // ---- sprites: sorted by sorting order (then back to front), alpha blended, depth tested but not written.
         // With 2D lights in view the same quads also go into a lit stream (sprite program) with their axes, sorting

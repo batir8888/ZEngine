@@ -1978,6 +1978,15 @@ impl EditorApp {
         }
         ui::begin_field("Generate Mip Maps");
         ui::checkbox("##mips", &mut s.mipmaps);
+        if s.mipmaps {
+            // Mipmap streaming (Project Settings > Texture Streaming): the GPU holds the levels objects need.
+            ui::begin_field("Streaming Mipmaps");
+            ui::checkbox("##streaming", &mut s.streaming_mipmaps);
+            if s.streaming_mipmaps {
+                ui::begin_field("Mip Map Priority");
+                ui::slider_int("##streamprio", &mut s.streaming_priority, -128, 127);
+            }
+        }
         ui::begin_field("Wrap Mode");
         ui::combo("##wrap", &mut s.wrap, &["Repeat", "Clamp", "Mirror"]);
         ui::begin_field("Filter Mode");

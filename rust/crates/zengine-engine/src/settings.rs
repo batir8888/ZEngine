@@ -79,6 +79,11 @@ pub struct ProjectSettings {
     pub upscaling: i32,
     pub render_scale: f32,
     pub fsr_sharpness: f32,
+    /// Mipmap streaming of textures imported with Streaming Mipmaps: the GPU holds the levels their objects need,
+    /// within `streaming_budget_mb` of texture memory, dropping at most `streaming_max_level_reduction` levels.
+    pub texture_streaming: bool,
+    pub streaming_budget_mb: f32,
+    pub streaming_max_level_reduction: i32,
     /// Ray tracing: GPU devices are made with ray queries (DX12 or Vulkan) for compute kernels that trace rays
     /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
     /// Read when the editor or the player starts.
@@ -120,6 +125,9 @@ impl Default for ProjectSettings {
             upscaling: 0,
             render_scale: 1.0,
             fsr_sharpness: 0.9,
+            texture_streaming: false,
+            streaming_budget_mb: 512.0,
+            streaming_max_level_reduction: 2,
             layer_names: Self::default_layer_names(),
             collision_matrix: Self::default_collision_matrix(),
         }
@@ -151,7 +159,7 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 
 impl ProjectSettings {
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 32] = [
+    pub const KEYS: [&'static str; 35] = [
         "productName",
         "companyName",
         "version",
@@ -182,9 +190,20 @@ impl ProjectSettings {
         "upscaling",
         "renderScale",
         "fsrSharpness",
+        "streamingMipmaps",
+        "streamingMipmapsMemoryBudget",
+        "streamingMipmapsMaxLevelReduction",
         "layers",
         "collisionMatrix",
     ];
+
+    /// The renderer's texture streaming (None when off).
+    pub fn texture_streaming(&self) -> Option<zengine_render::TextureStreaming> {
+        self.texture_streaming.then(|| zengine_render::TextureStreaming {
+            budget_mb: self.streaming_budget_mb,
+            max_level_reduction: self.streaming_max_level_reduction.clamp(0, 7) as u32,
+        })
+    }
 
     pub fn default_layer_names() -> [String; 32] {
         let mut n: [String; 32] = std::array::from_fn(|_| String::new());
@@ -317,6 +336,11 @@ impl ProjectSettings {
             j.insert("renderScale".into(), f(self.render_scale));
             j.insert("fsrSharpness".into(), f(self.fsr_sharpness));
         }
+        if self.texture_streaming {
+            j.insert("streamingMipmaps".into(), json!(true));
+            j.insert("streamingMipmapsMemoryBudget".into(), f(self.streaming_budget_mb));
+            j.insert("streamingMipmapsMaxLevelReduction".into(), json!(self.streaming_max_level_reduction));
+        }
         let names: Map<String, Json> = self
             .layer_names
             .iter()
@@ -356,6 +380,9 @@ impl ProjectSettings {
             ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 2) as usize])),
             ("renderScale", f(self.render_scale)),
             ("fsrSharpness", f(self.fsr_sharpness)),
+            ("streamingMipmaps", json!(self.texture_streaming)),
+            ("streamingMipmapsMemoryBudget", f(self.streaming_budget_mb)),
+            ("streamingMipmapsMaxLevelReduction", json!(self.streaming_max_level_reduction)),
         ];
         for (k, v) in rest {
             m.entry(k).or_insert(v);
@@ -455,6 +482,9 @@ impl ProjectSettings {
             .unwrap_or(0) as i32;
         s.render_scale = get_f32(j, "renderScale", 1.0).clamp(0.25, 1.0);
         s.fsr_sharpness = get_f32(j, "fsrSharpness", 0.9).clamp(0.0, 1.0);
+        s.texture_streaming = get_bool(j, "streamingMipmaps", false);
+        s.streaming_budget_mb = get_f32(j, "streamingMipmapsMemoryBudget", 512.0).max(0.0);
+        s.streaming_max_level_reduction = get_i32(j, "streamingMipmapsMaxLevelReduction", 2).clamp(0, 7);
         s.graphics_apis = j
             .get("graphicsApis")
             .and_then(Json::as_array)

@@ -83,6 +83,10 @@ pub struct TextureImportSettings {
     pub compression: i32,
     /// Sprites: the 9-slice border in source pixels, left, bottom, right, top (Unity's `spriteBorder`).
     pub sprite_border: [i32; 4],
+    /// Mipmap streaming: the GPU holds only the mip levels the visible objects need (when the project streams
+    /// textures); textures with a higher priority keep their detail first under the memory budget.
+    pub streaming_mipmaps: bool,
+    pub streaming_priority: i32,
 }
 
 impl Default for TextureImportSettings {
@@ -97,6 +101,8 @@ impl Default for TextureImportSettings {
             max_size: 8192,
             compression: 0,
             sprite_border: [0; 4],
+            streaming_mipmaps: false,
+            streaming_priority: 0,
         }
     }
 }
@@ -126,6 +132,10 @@ impl TextureImportSettings {
         if self.sprite_border != [0; 4] {
             j.insert("spriteBorder".into(), self.sprite_border.to_vec().into());
         }
+        if self.streaming_mipmaps {
+            j.insert("streamingMipmaps".into(), true.into());
+            j.insert("streamingMipmapsPriority".into(), self.streaming_priority.into());
+        }
         Json::Object(j)
     }
 
@@ -151,6 +161,8 @@ impl TextureImportSettings {
                 s.sprite_border[i] = v.as_i64().map_or(0, |v| v.clamp(0, 1 << 16) as i32);
             }
         }
+        s.streaming_mipmaps = flag("streamingMipmaps", false);
+        s.streaming_priority = int("streamingMipmapsPriority", 0).clamp(-128, 127);
         s
     }
 }
@@ -200,6 +212,9 @@ pub struct Texture {
     /// Sprites: the normal map lit by 2D lights (the secondary texture `_NormalMap` of the .meta importer, a
     /// texture reference; empty without one).
     pub normal_map: String,
+    /// See [`TextureImportSettings::streaming_mipmaps`].
+    pub streaming_mipmaps: bool,
+    pub streaming_priority: i32,
 }
 
 impl Default for Texture {
@@ -221,6 +236,8 @@ impl Default for Texture {
             sprite_border: [0; 4],
             render_target: false,
             normal_map: String::new(),
+            streaming_mipmaps: false,
+            streaming_priority: 0,
         }
     }
 }

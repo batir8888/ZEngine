@@ -1258,6 +1258,10 @@ public class Jumper : MonoBehaviour
 * **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
 * **Апскейлинг** (Project Settings → Upscaling): сцена рисуется в разрешении Render Scale (0.25–1) от окна и
   поднимается билинейно или AMD FidelityFX Super Resolution 1 (FSR Sharpness — резкость); UI — в полном разрешении.
+* **Стриминг мипов** (Project Settings → Texture Streaming, флаг Streaming Mipmaps в настройках импорта текстуры):
+  на GPU у текстуры только уровни, нужные объектам по их размеру на экране, в пределах бюджета памяти; из скриптов —
+  `QualitySettings.streamingMipmapsActive`, `streamingMipmapsMemoryBudget` (МБ), `streamingMipmapsMaxLevelReduction`
+  и счётчики `Texture.currentTextureMemory`, `Texture.streamingTextureCount` и другие (в байтах, по последнему виду).
 
 ```csharp
 using ZEngine;

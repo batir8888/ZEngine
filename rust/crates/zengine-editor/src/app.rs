@@ -1571,6 +1571,8 @@ impl EditorApp {
         let time = if self.editing() { gui::get_time() as f32 } else { e.time.get() as f32 };
         if let Some(r) = self.renderer.as_mut() {
             r.update_effects(&mut e.db().borrow_mut(), &e.scene().borrow(), time);
+            // Mipmap streaming as the project sets it (Scene and Game views alike).
+            r.set_texture_streaming(e.settings().texture_streaming());
         }
     }
 

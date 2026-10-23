@@ -304,6 +304,38 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             1
         }
         "app.getVSync" => r.num(e.v_sync_count.get() as f32),
+        // QualitySettings.streamingMipmaps*: active, budget (MB), max level reduction.
+        "quality.getStreaming" => {
+            let s = e.settings();
+            r.num(match k {
+                "budget" => s.streaming_budget_mb,
+                "maxReduction" => s.streaming_max_level_reduction as f32,
+                _ => s.texture_streaming as i32 as f32,
+            })
+        }
+        "quality.setStreaming" => {
+            let mut s = e.settings_mut();
+            match k {
+                "budget" => s.streaming_budget_mb = f.max(0.0),
+                "maxReduction" => s.streaming_max_level_reduction = (f as i32).clamp(0, 7),
+                _ => s.texture_streaming = f != 0.0,
+            }
+            1
+        }
+        // Texture memory counters of the renderer: "streaming pending uploads current desired target nonStreaming".
+        "render.textureMemory" => {
+            let s = super::with_renderer(|r| r.streaming_stats()).unwrap_or_default();
+            r.str(&format!(
+                "{} {} {} {} {} {} {}",
+                s.streaming_textures,
+                s.pending,
+                s.uploads,
+                s.current_bytes,
+                s.desired_bytes,
+                s.target_bytes,
+                s.non_streaming_bytes
+            ))
+        }
         "screen.setFullscreen" => {
             e.fullscreen_request.set(if f != 0.0 { 1 } else { 0 });
             1

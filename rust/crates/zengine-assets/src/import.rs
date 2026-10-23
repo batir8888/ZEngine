@@ -368,6 +368,8 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     tex.filter_mode = s.filter;
     tex.aniso_level = s.aniso;
     tex.sprite_border = s.sprite_border;
+    tex.streaming_mipmaps = s.streaming_mipmaps;
+    tex.streaming_priority = s.streaming_priority;
     if s.compression == 1 {
         compress_texture(&mut tex);
     }
@@ -407,6 +409,8 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
         aniso_level: i32_at(60),
         // Not in the cache file: the settings it was made with are the job's (their hash is part of the key).
         sprite_border: job.settings.sprite_border,
+        streaming_mipmaps: job.settings.streaming_mipmaps,
+        streaming_priority: job.settings.streaming_priority,
         ..Default::default()
     };
     let levels = u32_at(64);
