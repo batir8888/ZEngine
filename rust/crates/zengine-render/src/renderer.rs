@@ -2943,7 +2943,8 @@ impl Renderer {
         }
         let mut passes = Vec::with_capacity(indices.len());
         for i in indices {
-            let active = custom::active_keywords(s, i, mat, keywords);
+            // A build's player draws with the variants it shipped (the closest one for stripped keywords).
+            let active = crate::precompile::shipped_variant(&s.path, i, custom::active_keywords(s, i, mat, keywords));
             let cp = self.custom_program(db, &mat.shader, s, i, &active)?;
             let p = &s.passes[i];
             let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };

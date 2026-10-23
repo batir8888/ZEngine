@@ -7,7 +7,7 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec3};
-use zengine_render::precompile::{pass_variants, precompile};
+use zengine_render::precompile::{nearest_variant, pass_variants, precompile};
 use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
 use zengine_render::renderer::BUILTIN_STAGES;
 use zengine_render::shader::ShaderAsset;
@@ -64,6 +64,18 @@ const SHADER: &str = r#"Shader "Test/Variants" {
 }
 "#;
 
+/// A shader no material uses: its variants for a material without keywords are shipped (`Shader.Find`).
+const UNUSED: &str = r#"Shader "Test/Unused"
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile _ X_ON
+#include "ZEngine.hlsl"
+float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+float4 frag() : SV_Target { return 1; }
+ENDHLSL
+"#;
+
 const COMPUTE: &str = "#pragma kernel Main\nRWStructuredBuffer<float> data;\n\
                        [numthreads(64, 1, 1)]\nvoid Main(uint3 id : SV_DispatchThreadID) { data[id.x] = 1; }\n";
 
@@ -101,7 +113,12 @@ fn variants_follow_the_materials() {
     .iter()
     .map(|k| keywords(k))
     .collect();
-    assert_eq!((v, stripped), (expect, 6));
+    assert_eq!((v, stripped), (expect.clone(), 6));
+    // A stripped variant is drawn with the closest shipped one: most keywords in common, then fewest others.
+    let near = |k: &[&str]| nearest_variant(&expect, &keywords(k)).cloned();
+    assert_eq!(near(&["A_ON"]), Some(keywords(&[])));
+    assert_eq!(near(&["FOG_ON", "A_ON"]), Some(keywords(&["FOG_ON"])));
+    assert_eq!(near(&["FOG_ON", "DETAIL_ON", "A_ON"]), Some(keywords(&["FOG_ON", "DETAIL_ON"])));
     // The ShadowCaster pass has only the multi_compile set: nothing to strip.
     let (v, stripped) = pass_variants(&s, 1, &[&plain]);
     assert_eq!((v, stripped), (vec![keywords(&[]), keywords(&["FOG_ON"])], 0));
@@ -148,6 +165,7 @@ fn builds_ship_the_variants_their_materials_use() {
     let root = dir.path();
     write(root, "Assets/Variants.shader", SHADER);
     write(root, "Assets/Fill.compute", COMPUTE);
+    write(root, "Assets/Unused.shader", UNUSED);
     let mut db = AssetDatabase::new();
     db.set_project_root(root);
     db.refresh();
@@ -157,16 +175,24 @@ fn builds_ship_the_variants_their_materials_use() {
     let refs: Vec<String> =
         used.iter().enumerate().map(|(i, mat)| material(&mut db, root, &format!("M{i}"), mat)).collect();
     let compute = db.ref_from_path("Assets/Fill.compute");
+    let shaders = [shader.clone(), db.ref_from_path("Assets/Unused.shader")];
 
-    // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants (3 stages each), 1 kernel
+    // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants, 2 of the unused shader (3 stages
+    // each), 1 kernel and the manifest
     let cache = root.join("Build").join("ShaderCache");
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
-    let report = precompile(&mut db, &cache, &mats, std::slice::from_ref(&compute));
+    let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute));
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!((report.variants, report.stripped), (8, 6));
-    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 8 * 3 + 1);
+    assert_eq!((report.variants, report.stripped), (10, 6));
+    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 10 * 3 + 1 + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
-    let again = precompile(&mut db, &cache, &mats, std::slice::from_ref(&compute));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();
+    let count = |path: &str, pass: &str| manifest["shaders"][path][pass].as_array().map_or(0, Vec::len);
+    assert_eq!(count("Assets/Variants.shader", "0"), 6);
+    assert_eq!(count("Assets/Variants.shader", "1"), 2);
+    assert_eq!(count("Assets/Unused.shader", "0"), 2);
+    let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute));
     assert_eq!(again.files, report.files);
 
     // ---- the player: everything it compiles is in the shipped cache, the built-in programs included
@@ -195,9 +221,10 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(r.compute_find_kernel(&mut db, &compute, "Main"), 0);
     assert_eq!(shipped_misses() - before, 0, "stages missing from the precompiled cache");
 
-    // A shader_feature keyword no material of the build enables was stripped: it compiles when used.
+    // A shader_feature keyword no material of the build enables was stripped: the player draws with the closest
+    // shipped variant and compiles nothing (a release player has no compiler).
     let stripped = material(&mut db, root, "Stripped", &m(&["A_ON"]));
     r.render_scene(&mut db, &mut scene(&[stripped]), &vp, &mut rt);
     assert_eq!(r.shader_error("Assets/Variants.shader"), "");
-    assert_eq!(shipped_misses() - before, 3, "the A_ON variant: vertex (twice) and fragment stage");
+    assert_eq!(shipped_misses() - before, 0, "the A_ON variant is not compiled");
 }

@@ -2,7 +2,8 @@
 //!
 //! HLSL stays the engine's single shader language (built-in shaders, `.shader` assets, generated shader graph
 //! code). DXC is looked up through `ZENGINE_DXC`, next to the executable (`dxc/bin/x64/dxc.exe`, `dxc/bin/dxc`,
-//! `dxc/dxc`), in the workspace's `.dxc` folder for development builds, then on PATH.
+//! `dxc/dxc`), in the workspace's `.dxc` folder for development builds, then on PATH. `ZENGINE_DXC=off` turns the
+//! compiler off (a release player: only its precompiled shaders).
 //!
 //! D3D registers are moved into descriptor set 0 at fixed bases, so one bind group serves a draw:
 //! `b<n>` -> binding `CB_BASE + n`, `t<n>` -> `SRV_BASE + n`, `s<n>` -> `SAMPLER_BASE + n`, `u<n>` -> `UAV_BASE + n`.
@@ -38,10 +39,13 @@ impl Stage {
 static DXC: LazyLock<PathBuf> = LazyLock::new(find_dxc);
 
 fn find_dxc() -> PathBuf {
-    if let Ok(p) = std::env::var("ZENGINE_DXC")
-        && Path::new(&p).is_file()
-    {
-        return p.into();
+    if let Ok(p) = std::env::var("ZENGINE_DXC") {
+        if p.eq_ignore_ascii_case("off") {
+            return PathBuf::new();
+        }
+        if Path::new(&p).is_file() {
+            return p.into();
+        }
     }
     let exe = if cfg!(windows) { "dxc.exe" } else { "dxc" };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
@@ -82,6 +86,9 @@ fn compile_args(
     defines: &[String],
     extra: &[&str],
 ) -> Result<Vec<u32>, String> {
+    if dxc_path().as_os_str().is_empty() {
+        return Err(format!("{entry}: the shader compiler is off (ZENGINE_DXC=off)"));
+    }
     let dir = std::env::temp_dir().join("zengine-dxc");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Unique names per call: compiles run on several threads.

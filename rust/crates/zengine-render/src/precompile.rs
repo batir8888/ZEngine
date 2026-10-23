@@ -4,14 +4,19 @@
 //! Compiled: the built-in programs; for every `.shader` and shader graph that materials use, each pass that is
 //! drawn (forward and ShadowCaster) in every keyword combination the materials can select: all keywords of the
 //! multi_compile sets, and of the shader_feature sets only those some material enables (the other variants are
-//! stripped, as in Unity); the kernels of the `.compute` assets.
+//! stripped, as in Unity); shaders no material uses as a material without keywords would (`Shader.Find`); the
+//! kernels of the `.compute` assets.
+//!
+//! A manifest ([`MANIFEST`]) lists the variants of each pass. A player draws a pass only with them: for keywords
+//! that were stripped it takes the closest shipped variant ([`shipped_variant`]); release builds have no compiler.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use zengine_assets::{AssetDatabase, Material};
+use zengine_core::{Json, log_warn};
 
 use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
@@ -23,6 +28,12 @@ use crate::shaders::ShaderLibrary;
 
 /// Variants of one pass past this many are not precompiled (they compile when first used).
 pub const MAX_PASS_VARIANTS: usize = 4096;
+
+/// The manifest of a precompiled cache: `{"shaders": {"<shader path>": {"<pass>": [[keywords], ...]}}}`.
+pub const MANIFEST: &str = "variants.json";
+
+/// Precompiled variants per (shader path, pass).
+type Manifest = BTreeMap<(String, usize), Vec<Vec<String>>>;
 
 #[derive(Debug, Default)]
 pub struct PrecompileReport {
@@ -79,12 +90,15 @@ pub fn pass_variants(s: &ShaderAsset, pass: usize, materials: &[&Material]) -> (
 /// One stage to compile: source, entry point, stage, defines, SPIR-V with semantics (vertex input mapping).
 type Job = (Arc<String>, String, Stage, Vec<String>, bool);
 
-/// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use, and the kernels of the
-/// `.compute` assets `compute` (references). Stages already in `dir` are kept.
+/// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use (`shaders`: every shader
+/// of the build, references; those no material uses get the variants of a material without keywords), and the
+/// kernels of the `.compute` assets `compute` (references), and writes the manifest. Stages already in `dir` are
+/// kept.
 pub fn precompile(
     db: &mut AssetDatabase,
     dir: &Path,
     materials: &[Arc<Material>],
+    shaders: &[String],
     compute: &[String],
 ) -> PrecompileReport {
     let mut report = PrecompileReport::default();
@@ -98,6 +112,11 @@ pub fn precompile(
     for m in materials.iter().filter(|m| Material::is_custom_shader(&m.shader)) {
         by_shader.entry(m.shader.as_str()).or_default().push(m);
     }
+    let unused = Material::default();
+    for r in shaders {
+        by_shader.entry(r.as_str()).or_insert_with(|| vec![&unused]);
+    }
+    let mut manifest = Manifest::new();
     for (shader_ref, mats) in &by_shader {
         let Some(s) = library.load(db, shader_ref) else {
             report.errors.push(format!("Shader {shader_ref} of {} material(s) is missing", mats.len()));
@@ -119,6 +138,7 @@ pub fn precompile(
                 ));
             }
             let p = &s.passes[pass];
+            let shipped = manifest.entry((s.path.clone(), pass)).or_default();
             for keywords in variants.into_iter().take(MAX_PASS_VARIANTS) {
                 let (source, defines) = match custom::variant_input(db, &s, pass, &keywords) {
                     Ok(v) => v,
@@ -132,6 +152,7 @@ pub fn precompile(
                 jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), true));
                 jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), false));
                 jobs.push((source, p.fragment_entry.clone(), Stage::Fragment, defines, false));
+                shipped.push(keywords);
                 report.variants += 1;
             }
         }
@@ -164,6 +185,10 @@ pub fn precompile(
             Err(e) => report.errors.push(e),
         }
     }
+    match write_manifest(dir, &manifest) {
+        Ok(file) => report.files.push(file),
+        Err(e) => report.errors.push(e),
+    }
     report.files.sort();
     report.files.dedup();
     report
@@ -190,4 +215,77 @@ fn compile_all(jobs: &[Job], dir: &Path) -> Vec<Result<PathBuf, String>> {
     let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
     results.sort_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Writes the manifest (left alone when unchanged, so incremental builds do not copy it again).
+fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<PathBuf, String> {
+    let mut shaders = serde_json::Map::new();
+    for ((path, pass), variants) in manifest {
+        let entry = shaders.entry(path.clone()).or_insert_with(|| Json::Object(serde_json::Map::new()));
+        entry[pass.to_string()] = serde_json::json!(variants);
+    }
+    let text = serde_json::to_string_pretty(&serde_json::json!({"shaders": shaders})).unwrap_or_default() + "\n";
+    let file = dir.join(MANIFEST);
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(file)
+}
+
+/// The manifests of the shipped caches, by folder.
+static SHIPPED: RwLock<Vec<(PathBuf, Manifest)>> = RwLock::new(Vec::new());
+
+/// Reads the manifest of a shipped cache folder ([`crate::program::add_shipped_cache`]).
+pub(crate) fn load_manifest(dir: &Path) {
+    let Some(j) = std::fs::read_to_string(dir.join(MANIFEST)).ok().and_then(|t| serde_json::from_str::<Json>(&t).ok())
+    else {
+        return;
+    };
+    let mut m = Manifest::new();
+    for (path, passes) in j.get("shaders").and_then(Json::as_object).into_iter().flatten() {
+        for (pass, variants) in passes.as_object().into_iter().flatten() {
+            let Ok(pass) = pass.parse::<usize>() else { continue };
+            let list: Vec<Vec<String>> = serde_json::from_value(variants.clone()).unwrap_or_default();
+            m.insert((path.clone(), pass), list);
+        }
+    }
+    let mut s = SHIPPED.write().unwrap_or_else(|e| e.into_inner());
+    s.retain(|(d, _)| d != dir);
+    s.push((dir.to_path_buf(), m));
+}
+
+pub(crate) fn unload_manifest(dir: &Path) {
+    SHIPPED.write().unwrap_or_else(|e| e.into_inner()).retain(|(d, _)| d != dir);
+}
+
+/// The variant of `variants` closest to `active`: the most keywords in common, then the fewest others.
+pub fn nearest_variant<'a>(variants: &'a [Vec<String>], active: &[String]) -> Option<&'a Vec<String>> {
+    variants.iter().max_by_key(|v| {
+        let common = v.iter().filter(|k| active.contains(k)).count();
+        (common, std::cmp::Reverse(v.len() - common))
+    })
+}
+
+/// The keywords to draw pass `pass` of the shader at `path` with: `active` when no shipped cache knows the shader
+/// or one has this variant, else the closest shipped variant (a build strips variants; its player has no
+/// compiler). The substitution is logged once per variant.
+pub fn shipped_variant(path: &str, pass: usize, active: Vec<String>) -> Vec<String> {
+    let shipped = SHIPPED.read().unwrap_or_else(|e| e.into_inner());
+    let key = (path.to_owned(), pass);
+    let lists: Vec<&Vec<Vec<String>>> = shipped.iter().filter_map(|(_, m)| m.get(&key)).collect();
+    if lists.is_empty() || lists.iter().any(|l| l.contains(&active)) {
+        return active;
+    }
+    let all: Vec<Vec<String>> = lists.into_iter().flatten().cloned().collect();
+    let Some(near) = nearest_variant(&all, &active).cloned() else { return active };
+    static LOGGED: Mutex<BTreeSet<(String, usize, Vec<String>)>> = Mutex::new(BTreeSet::new());
+    if LOGGED.lock().unwrap_or_else(|e| e.into_inner()).insert((key.0, pass, active.clone())) {
+        log_warn!(
+            "Shader {path} pass {pass}: variant [{}] was stripped from the build; drawing with [{}]",
+            active.join(" "),
+            near.join(" ")
+        );
+    }
+    near
 }
