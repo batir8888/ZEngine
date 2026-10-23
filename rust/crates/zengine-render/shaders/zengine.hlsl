@@ -87,6 +87,10 @@ struct ZEngineAttributes { float3 positionOS : POSITION; float3 normalOS : NORMA
 float3 ZEngineObjectToWorld(float3 p) { return mul(float4(p, 1.0), world).xyz; }
 float4 ZEngineWorldToClip(float3 p) { return mul(float4(p, 1.0), viewProj); }
 float4 ZEngineObjectToClip(float3 p) { return ZEngineWorldToClip(ZEngineObjectToWorld(p)); }
+// Texture coordinates (xy / w) of a clip position for sampling a GrabPass texture or the screen, as Unity's
+// ComputeGrabScreenPos / ComputeScreenPos (v grows downwards).
+float4 ComputeGrabScreenPos(float4 pos) { float4 o = pos * 0.5; o.xy = float2(o.x, -o.y) + o.w; o.zw = pos.zw; return o; }
+float4 ComputeScreenPos(float4 pos) { return ComputeGrabScreenPos(pos); }
 float3 ZEngineObjectToWorldNormal(float3 n) { return normalize(mul(n, (float3x3)worldInvT)); }
 
 // Cotangent frame from screen-space derivatives (no tangents in the vertex format).

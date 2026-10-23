@@ -281,6 +281,8 @@ struct CustomMaterial {
     props: UniformRef,
     /// Register, view and sampler of each texture property.
     textures: CustomTextures,
+    /// GrabPasses: (index into `passes` they come before, texture, for every object).
+    grabs: Vec<(usize, String, bool)>,
 }
 
 /// Register, view and sampler of each texture property of a custom shader.
@@ -617,6 +619,13 @@ pub struct Renderer {
     palette: Vec<[f32; 16]>,
     /// Scratch: the prepared draws of the main pass and of a shadow pass.
     main_draws: Vec<Prepared>,
+    /// GrabPass textures by name: (texture, sampled view, format, width, height).
+    grab_textures: HashMap<String, (wgpu::Texture, View, wgpu::TextureFormat, u32, u32)>,
+    /// The main target of the view being drawn (format, width, height): what grabs copy.
+    grab_target: (wgpu::TextureFormat, u32, u32),
+    /// This view's grabs (index of the main pass draw they come before, texture) and the named ones done.
+    grab_points: Vec<(usize, String)>,
+    grabbed: Vec<String>,
     shadow_draws: Vec<Prepared>,
     /// Scratch of a shadow pass: instanced and skinned casters, instanced casters by mesh, instance data.
     shadow_batch: Vec<usize>,
@@ -697,7 +706,9 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         *slot = Some(PostTarget { view: View::new(tex.create_view(&Default::default())), width: w, height: h });
@@ -837,6 +848,10 @@ impl Renderer {
             sprite_textures: (0, FastMap::default()),
             palette: Vec::new(),
             main_draws: Vec::new(),
+            grab_textures: HashMap::new(),
+            grab_target: (COLOR_SRGB, 1, 1),
+            grab_points: Vec::new(),
+            grabbed: Vec::new(),
             shadow_draws: Vec::new(),
             shadow_batch: Vec::new(),
             shadow_skinned: Vec::new(),
@@ -1988,6 +2003,9 @@ impl Renderer {
         // Screen-space reflections need the surfaces' normals and smoothness: a second target of the main pass.
         let gbuffer = (post_on && vp.post.ssr && draw_mode == DrawMode::Shaded)
             .then(|| ensure_post(&self.gpu.device, &mut self.post.gbuffer, rt.width, rt.height));
+        self.grab_target = (main_format, rt.width, rt.height);
+        self.grab_points.clear();
+        self.grabbed.clear();
         self.gbuffer_pass = gbuffer.is_some();
 
         // ---- sky
@@ -2791,30 +2809,92 @@ impl Renderer {
                     store: wgpu::StoreOp::Store,
                 },
             });
-            let attachments = [
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &main_view.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
-                }),
-                gbuffer_attachment,
-            ];
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main"),
-                color_attachments: &attachments[..if gbuffer.is_some() { 2 } else { 1 }],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &rt.depth_target.view,
-                    depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: Some(wgpu::Operations { load: stencil_load, store: wgpu::StoreOp::Store }),
-                }),
-                timestamp_writes: timestamp_writes(&timing),
-                ..Default::default()
-            });
-            if self.timers.inside_passes() {
-                replay_sections(&mut pass, &main, &sections, &mut self.timers);
+            let grabs = std::mem::take(&mut self.grab_points);
+            if grabs.is_empty() {
+                let attachments = [
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &main_view.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
+                    }),
+                    gbuffer_attachment,
+                ];
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("main"),
+                    color_attachments: &attachments[..if gbuffer.is_some() { 2 } else { 1 }],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &rt.depth_target.view,
+                        depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: Some(wgpu::Operations { load: stencil_load, store: wgpu::StoreOp::Store }),
+                    }),
+                    timestamp_writes: timestamp_writes(&timing),
+                    ..Default::default()
+                });
+                if self.timers.inside_passes() {
+                    replay_sections(&mut pass, &main, &sections, &mut self.timers);
+                } else {
+                    replay(&mut pass, &main);
+                }
             } else {
-                replay(&mut pass, &main);
+                // GrabPass: the main pass stops before each grab, the target is copied into the grab texture, and the
+                // pass goes on from what it holds.
+                let mut start = 0;
+                for k in 0..=grabs.len() {
+                    let end = grabs.get(k).map_or(main.len(), |g| g.0.min(main.len()));
+                    let first = k == 0;
+                    let keep = |l: wgpu::LoadOp<f32>| if first { l } else { wgpu::LoadOp::Load };
+                    let attachments = [
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &main_view.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: if first { color_load } else { wgpu::LoadOp::Load },
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        gbuffer.as_ref().map(|g| wgpu::RenderPassColorAttachment {
+                            view: &g.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: if first {
+                                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                                } else {
+                                    wgpu::LoadOp::Load
+                                },
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ];
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("main"),
+                        color_attachments: &attachments[..if gbuffer.is_some() { 2 } else { 1 }],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &rt.depth_target.view,
+                            depth_ops: Some(wgpu::Operations { load: keep(depth_load), store: wgpu::StoreOp::Store }),
+                            stencil_ops: Some(wgpu::Operations {
+                                load: if first { stencil_load } else { wgpu::LoadOp::Load },
+                                store: wgpu::StoreOp::Store,
+                            }),
+                        }),
+                        timestamp_writes: if first { timestamp_writes(&timing) } else { None },
+                        ..Default::default()
+                    });
+                    replay(&mut pass, &main[start..end]);
+                    drop(pass);
+                    if let Some((_, name)) = grabs.get(k)
+                        && let Some((tex, ..)) = self.grab_textures.get(name)
+                    {
+                        enc.copy_texture_to_texture(
+                            main_view.view.texture().as_image_copy(),
+                            tex.as_image_copy(),
+                            wgpu::Extent3d { width: rt.width, height: rt.height, depth_or_array_layers: 1 },
+                        );
+                    }
+                    start = end;
+                }
             }
         }
         main.clear();
@@ -3054,6 +3134,17 @@ impl Renderer {
             Some(_) => s.forward_passes().map(|(i, _)| i).collect(),
             None => s.shadow_caster().map(|(i, _)| i).into_iter().collect(),
         };
+        // GrabPasses: before the forward passes that follow them.
+        let grabs: Vec<(usize, String, bool)> = match color {
+            Some(_) => s
+                .passes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.grab.is_empty())
+                .map(|(i, p)| (indices.iter().filter(|&&f| f < i).count(), p.grab.clone(), p.grab_each))
+                .collect(),
+            None => Vec::new(),
+        };
         if indices.is_empty() {
             return None;
         }
@@ -3115,7 +3206,7 @@ impl Renderer {
         let (values, textures) = custom::property_values(s, mat, None);
         let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
         let textures = self.custom_textures(db, &textures);
-        Some(Arc::new(CustomMaterial { passes, props, textures }))
+        Some(Arc::new(CustomMaterial { passes, props, textures, grabs }))
     }
 
     /// [`Self::custom_material`] of draw `rec`, once per material, shader, renderer keywords and target per frame.
@@ -3254,7 +3345,19 @@ impl Renderer {
         for (reg, view, sampler) in own_textures.as_ref().unwrap_or(&cm.textures) {
             binds = binds.tex(*reg, view).sam(*reg, sampler);
         }
-        for (cp, pipeline, stencil) in &cm.passes {
+        for (i, name) in s.grab_names().iter().enumerate() {
+            let view = self.grab_view(name);
+            let reg = crate::shader::GRAB_REGISTER + i as u32;
+            binds = binds.tex(reg, &view).sam(reg, &self.samplers.ui.clone());
+        }
+        for (k, (cp, pipeline, stencil)) in cm.passes.iter().enumerate() {
+            // The view so far is copied before this pass (named grabs: for the first object only).
+            for (at, name, each) in &cm.grabs {
+                if *at == k && (*each || !self.grabbed.contains(name)) {
+                    self.grabbed.push(name.clone());
+                    self.grab_points.push((out.len(), name.clone()));
+                }
+            }
             let (bind_group, offsets) = self.bind(&cp.program, &binds);
             out.push(Prepared {
                 stencil: *stencil,
@@ -3273,6 +3376,34 @@ impl Renderer {
         }
         self.stats.objects += 1;
         true
+    }
+
+    /// The GrabPass texture `name`, sized and formatted as the view's main target (sampled with its colour
+    /// encoding).
+    fn grab_view(&mut self, name: &str) -> View {
+        let (format, w, h) = self.grab_target;
+        if let Some((_, view, f, tw, th)) = self.grab_textures.get(name)
+            && (*f, *tw, *th) == (format, w, h)
+        {
+            return view.clone();
+        }
+        // The sRGB main target is an RGBA8 texture drawn through its sRGB view: copied as RGBA8, sampled as sRGB.
+        let base = if format == COLOR_SRGB { COLOR_FORMAT } else { format };
+        let views = [COLOR_SRGB];
+        let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(name),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: base,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: if format == COLOR_SRGB { &views } else { &[] },
+        });
+        let view =
+            View::new(tex.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() }));
+        self.grab_textures.insert(name.to_owned(), (tex, view.clone(), format, w, h));
+        view
     }
 
     // ------------------------------------------------------------------ post-processing

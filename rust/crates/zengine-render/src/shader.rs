@@ -57,6 +57,10 @@
 //! ones) of the shader named "Shader/Name", with its states and that shader's HLSLINCLUDE code; its program sees
 //! this shader's properties. The [`crate::shaders::ShaderLibrary`] resolves it when it loads the shader.
 //!
+//! `GrabPass { }` copies what the view holds so far into `_GrabTexture` before the next passes of each object that
+//! uses it; `GrabPass { "_Name" }` does so once per frame, for the first object. The passes after it sample it as
+//! a texture of that name (`ComputeGrabScreenPos` gives its coordinates); at most two names per shader.
+//!
 //! Passes without a LightMode (or Always, ForwardBase, UniversalForward, SRPDefaultUnlit) are drawn one after
 //! another in the main pass; a ShadowCaster pass draws the object into the shadow maps. As in Unity, a shader
 //! without one casts no shadows unless it names a `Fallback` (the built-in caster then draws the object). Passes
@@ -140,6 +144,10 @@ pub struct ShaderPass {
     pub use_pass: String,
     /// A pass taken from another shader: that shader's file and HLSLINCLUDE blocks.
     pub origin: Option<(String, Vec<(usize, String)>)>,
+    /// A GrabPass: the texture it fills (`_GrabTexture` when unnamed), "" for a drawn pass.
+    pub grab: String,
+    /// An unnamed GrabPass: it grabs for every object, a named one once per frame.
+    pub grab_each: bool,
     pub vertex_entry: String,
     pub fragment_entry: String,
     /// Each set: one keyword is active ("_" = none).
@@ -166,6 +174,8 @@ impl Default for ShaderPass {
             stencil: None,
             use_pass: String::new(),
             origin: None,
+            grab: String::new(),
+            grab_each: false,
             vertex_entry: String::new(),
             fragment_entry: String::new(),
             keyword_sets: Vec::new(),
@@ -175,6 +185,9 @@ impl Default for ShaderPass {
         }
     }
 }
+
+/// Texture register of a shader's first GrabPass texture (the second one takes the next).
+pub const GRAB_REGISTER: u32 = 12;
 
 /// A stencil setting: a number, or a material property holding it (`[_StencilRef]`).
 #[derive(Clone, Debug, PartialEq)]
@@ -285,7 +298,7 @@ impl ShaderPass {
             "UniversalForwardOnly",
             "SRPDefaultUnlit",
         ];
-        FORWARD.iter().any(|m| ieq(m, &self.light_mode))
+        self.grab.is_empty() && FORWARD.iter().any(|m| ieq(m, &self.light_mode))
     }
 
     pub fn is_shadow_caster(&self) -> bool {
@@ -499,6 +512,7 @@ enum Block {
     Pass,
     Tags,
     Stencil,
+    Grab,
     Other,
 }
 
@@ -531,6 +545,8 @@ struct Parser {
     top: ShaderPass,
     top_program: Option<(String, usize)>,
     subshaders: usize,
+    /// The open GrabPass block's texture name ("" until one is given).
+    grab_name: String,
 }
 
 impl Parser {
@@ -571,7 +587,13 @@ impl Parser {
     }
 
     fn close(&mut self, line_no: usize) {
-        if self.blocks.pop() == Some(Block::Pass)
+        let block = self.blocks.pop();
+        if block == Some(Block::Grab) {
+            let name = std::mem::take(&mut self.grab_name);
+            self.push_grab(name);
+            return;
+        }
+        if block == Some(Block::Pass)
             && let Some((p, has_program)) = self.pass.take()
         {
             if has_program {
@@ -580,6 +602,13 @@ impl Parser {
                 self.error(line_no, "Pass without HLSLPROGRAM");
             }
         }
+    }
+
+    /// A GrabPass into texture `name` (unnamed: `_GrabTexture`, every object).
+    fn push_grab(&mut self, name: String) {
+        let each = name.is_empty();
+        let grab = if each { "_GrabTexture".to_owned() } else { name };
+        self.s.passes.push(ShaderPass { grab, grab_each: each, ..Default::default() });
     }
 
     /// A line of HLSL (or its end).
@@ -680,6 +709,10 @@ impl Parser {
         self.pending = None;
         match self.blocks.last() {
             Some(Block::Tags) => return self.tags(t),
+            Some(Block::Grab) => {
+                self.grab_name = t.trim_matches('"').to_owned();
+                return;
+            }
             Some(Block::Stencil) if !self.skipping() => {
                 let tokens: Vec<&str> = t.split_whitespace().collect();
                 let st = self.state().stencil.get_or_insert_with(StencilDesc::default);
@@ -848,7 +881,18 @@ impl Parser {
                 _ if self.pass.is_some() => self.error(line_no, "UsePass goes in a SubShader, not in a Pass"),
                 _ => self.error(line_no, "UsePass \"Shader/Name/PASS\" expected"),
             },
-            "GrabPass" => self.error(line_no, &format!("{head} is not supported")),
+            "GrabPass" => {
+                let rest = t["GrabPass".len()..].trim();
+                if self.pass.is_some() {
+                    self.error(line_no, "GrabPass goes in a SubShader, not in a Pass");
+                } else if let Some(inner) = rest.strip_prefix('{').and_then(|r| r.trim_end().strip_suffix('}')) {
+                    // `GrabPass { }` or `GrabPass { "_Name" }` on one line.
+                    self.push_grab(inner.trim().trim_matches('"').to_owned());
+                } else {
+                    self.grab_name = rest.strip_prefix('{').unwrap_or("").trim().trim_matches('"').to_owned();
+                    block(self, Block::Grab);
+                }
+            }
             // Unity commands without an effect here.
             "Fallback" | "FallBack" if w.len() > 1 => {
                 let rest = t[head.len()..].trim();
@@ -912,6 +956,9 @@ impl Parser {
         }
         if s.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).count() > 8 {
             s.errors.push(format!("{path}: at most 8 texture properties"));
+        }
+        if s.grab_names().len() > 2 {
+            s.errors.push(format!("{path}: at most 2 GrabPass textures"));
         }
         self.s
     }
@@ -1010,7 +1057,23 @@ impl ShaderAsset {
             cb += "    float4 _zengineUnused;\n";
         }
         cb += "};\n";
+        // GrabPass textures (t12, t13).
+        for (i, name) in self.grab_names().iter().enumerate() {
+            tex += &format!("Texture2D {name} : register(t{});\n", GRAB_REGISTER + i as u32);
+            tex += &format!("SamplerState sampler{name} : register(s{});\n", GRAB_REGISTER + i as u32);
+        }
         cb + &tex
+    }
+
+    /// The textures of the shader's GrabPasses, each once, in order.
+    pub fn grab_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for p in self.passes.iter().filter(|p| !p.grab.is_empty()) {
+            if !names.contains(&p.grab) {
+                names.push(p.grab.clone());
+            }
+        }
+        names
     }
 
     /// Size of the property constant buffer in floats.
@@ -1047,6 +1110,7 @@ impl ShaderAsset {
             top: ShaderPass::default(),
             top_program: None,
             subshaders: 0,
+            grab_name: String::new(),
         };
         let mut lines: Vec<&str> = text.split('\n').collect();
         if lines.len() > 1 && lines.last() == Some(&"") {

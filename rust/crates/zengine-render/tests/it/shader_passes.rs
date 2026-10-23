@@ -550,3 +550,131 @@ fn use_pass_takes_a_pass_of_another_shader() {
     );
     assert_eq!(m.passes.len(), 1);
 }
+
+fn flat(name: &str, color: &str) -> String {
+    format!(
+        r#"Shader "Test/{name}" {{
+    SubShader {{
+        Pass {{
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(ZEngineAttributes v) : SV_POSITION {{ return ZEngineObjectToClip(v.positionOS); }}
+            float4 frag() : SV_Target {{ return float4({color}, 1); }}
+            ENDHLSL
+        }}
+    }}
+}}
+"#
+    )
+}
+
+/// Draws the inverse of what is behind it, read from a GrabPass texture.
+const INVERT: &str = r#"Shader "Test/Invert" {
+    SubShader {
+        Tags { "Queue" = "Transparent" }
+        GrabPass { }
+        Pass {
+            ZWrite Off
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float4 grab : TEXCOORD0; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS);
+                o.grab = ComputeGrabScreenPos(o.pos);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                float3 c = _GrabTexture.Sample(sampler_GrabTexture, i.grab.xy / i.grab.w).rgb;
+                return float4(1 - c, 1);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+#[test]
+fn grab_pass_reads_what_is_behind() {
+    register_builtin_components();
+    let parsed = ShaderAsset::parse(INVERT, "Assets/Invert.shader");
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!((parsed.passes[0].grab.as_str(), parsed.passes[0].grab_each), ("_GrabTexture", true));
+    assert_eq!(parsed.forward_passes().count(), 1);
+    let named_src = INVERT
+        .replace("GrabPass { }", "GrabPass\n        {\n            \"_BG\"\n        }")
+        .replace("_GrabTexture", "_BG");
+    let named = ShaderAsset::parse(&named_src, "Assets/Named.shader");
+    assert!(named.errors.is_empty(), "{:?}", named.errors);
+    assert_eq!((named.passes[0].grab.as_str(), named.passes[0].grab_each), ("_BG", false));
+
+    let Some(mut r) = renderer() else { return };
+    let (red, gray) = (flat("Red", "1, 0, 0"), flat("Gray", "0.5, 0.5, 0.5"));
+    let (dir, mut db) = project(&[
+        ("Assets/Red.shader", &red),
+        ("Assets/Gray.shader", &gray),
+        ("Assets/Invert.shader", INVERT),
+        ("Assets/Named.shader", &named_src),
+    ]);
+    let mut mats = std::collections::HashMap::new();
+    for name in ["Red", "Gray", "Invert", "Named"] {
+        let shader = db.ref_from_path(&format!("Assets/{name}.shader"));
+        mats.insert(name, material(&mut db, dir.path(), name, &Material { shader, ..Default::default() }));
+    }
+    let eye = Vec3::new(0.0, 0.0, -6.0);
+    let post = std::cell::Cell::new(false);
+    let shot = |r: &mut Renderer, db: &mut AssetDatabase, objects: &[(&str, f32, f32, f32)]| {
+        let mut sc = Scene::new();
+        for (mat, x, z, w) in objects {
+            let go = sc.create(mat, None);
+            let id = sc.add_component(go, "MeshRenderer").unwrap();
+            let mr = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+            mr.mesh = "builtin:Cube".into();
+            mr.material = mats[mat].clone();
+            let mut t = sc.transform_mut(go);
+            t.local_position = Vec3::new(*x, 0.0, *z);
+            t.local_scale = Vec3::new(*w, 2.0, 0.1);
+        }
+        let mut vp = ViewParams {
+            camera_pos: eye,
+            view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+            proj: Mat4::ortho_lh(6.0, 6.0, 0.1, 20.0),
+            use_skybox: false,
+            clear_color: Color::BLACK,
+            draw_debug_lines: false,
+            ..Default::default()
+        };
+        vp.post.enabled = post.get();
+        let mut rt = r.create_render_target(SIZE as u32, SIZE as u32);
+        r.render_scene(db, &mut sc, &vp, &mut rt);
+        for name in ["Invert", "Named"] {
+            assert_eq!(r.shader_error(&format!("Assets/{name}.shader")), "");
+        }
+        r.readback_rgba(&rt).unwrap()
+    };
+    // Over a mid gray (0.5 linear): its inverse is the same gray, so the grab keeps the colour encoding.
+    let px = shot(&mut r, &mut db, &[("Gray", 0.0, 2.0, 6.0), ("Invert", 0.0, 0.0, 2.0)]);
+    let (inside, outside) = (rgb(&px, 0.0, 0.0, 6.0), rgb(&px, 2.0, 0.0, 6.0));
+    println!("grab gray: inside {inside:?} outside {outside:?}");
+    assert!((inside[0] - outside[0]).abs() <= 3, "sRGB in, sRGB out: {inside:?} {outside:?}");
+    // Over red: cyan. Two overlapping inverters each grab (unnamed): the overlap is inverted twice, red again.
+    let px = shot(&mut r, &mut db, &[("Red", 0.0, 2.0, 6.0), ("Invert", -0.75, 1.0, 2.0), ("Invert", 0.75, 0.0, 2.0)]);
+    let (left, overlap, right) = (rgb(&px, -1.25, 0.0, 6.0), rgb(&px, 0.0, 0.0, 6.0), rgb(&px, 1.25, 0.0, 6.0));
+    println!("grab each: left {left:?} overlap {overlap:?} right {right:?}");
+    assert!(left[0] < 30 && left[1] > 220 && right[1] > 220, "cyan over red");
+    assert!(overlap[0] > 220 && overlap[1] < 30, "inverted twice: {overlap:?}");
+    // A named grab happens once, before the first object: the second inverts the red of the frame's start.
+    let px = shot(&mut r, &mut db, &[("Red", 0.0, 2.0, 6.0), ("Named", -0.75, 1.0, 2.0), ("Named", 0.75, 0.0, 2.0)]);
+    let overlap = rgb(&px, 0.0, 0.0, 6.0);
+    assert!(overlap[0] < 30 && overlap[1] > 220, "one grab per frame: {overlap:?}");
+    // With post-processing the main target is HDR: the grab copies it as it is.
+    post.set(true);
+    let px = shot(&mut r, &mut db, &[("Red", 0.0, 2.0, 6.0), ("Invert", 0.0, 0.0, 2.0)]);
+    let (inside, outside) = (rgb(&px, 0.0, 0.0, 6.0), rgb(&px, 2.0, 0.0, 6.0));
+    println!("grab hdr: inside {inside:?} outside {outside:?}");
+    assert!(inside[0] < 60 && inside[1] > 150 && outside[0] > 150 && outside[1] < 60, "cyan over red in HDR");
+}
