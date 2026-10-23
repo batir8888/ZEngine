@@ -25,6 +25,7 @@ use zengine_script::{ScriptFieldInfo, ScriptableClass};
 use crate::app::{Dialog, EditorApp};
 use crate::component_ops::{component_key, single_instance_component};
 use crate::imtk::ui;
+use crate::panels::script_fields::{self, ValueCtx};
 use crate::{gui, menu, platform};
 
 /// "moveSpeed" -> "Move Speed" (C++ `Pretty`).
@@ -88,9 +89,6 @@ pub fn parent_of(p: &str) -> String {
 }
 fn jstr(j: &Json, k: &str) -> String {
     j.get(k).and_then(Json::as_str).unwrap_or("").to_string()
-}
-fn json_f(j: &Json, i: usize, def: f32) -> f32 {
-    j.as_array().and_then(|a| a.get(i)).and_then(Json::as_f64).map_or(def, |v| v as f32)
 }
 /// C `atoi`: the leading integer of `s` (0 when there is none).
 fn atoi(s: &str) -> i32 {
@@ -268,6 +266,10 @@ pub struct State {
     pub model_clip_names: Vec<String>,
     /// Live script field values while playing: script component -> (read at, values).
     pub live_field_cache: HashMap<ObjectId, (f64, Json)>,
+    /// What the inspector attributes read from script instances: script component -> (read at, state).
+    pub inspector_state_cache: HashMap<ObjectId, (f64, Json)>,
+    /// `inspectorMembers` of script classes, for one code generation.
+    pub script_members: (i32, HashMap<String, Rc<Json>>),
     /// ScriptableObject asset shown in the Inspector: (path, file modified time, content).
     pub scriptable_doc: Option<(String, Option<std::time::SystemTime>, Json)>,
     /// Terrain brush of the Terrain inspector (the Scene view sculpts with it while `scene_view.terrain_sculpt`).
@@ -290,6 +292,8 @@ impl Default for State {
             model_settings_applied: Default::default(),
             model_clip_names: Vec::new(),
             live_field_cache: HashMap::new(),
+            inspector_state_cache: HashMap::new(),
+            script_members: (-1, HashMap::new()),
             scriptable_doc: None,
             terrain_mode: 0,
             terrain_radius: 8.0,
@@ -673,296 +677,6 @@ impl EditorApp {
 
 // ------------------------------------------------------------------ script fields
 
-/// What a script value field may reference: the scene's objects and the project's assets.
-struct ValueCtx<'a> {
-    scene: &'a Scene,
-    db: &'a AssetDatabase,
-    /// ScriptableObject assets of the project: (guid, class).
-    scriptable_assets: &'a [(String, String)],
-    scriptable_classes: &'a [ScriptableClass],
-    /// Editing an asset (a ScriptableObject): scene object references cannot be stored.
-    in_asset: bool,
-}
-
-impl ValueCtx<'_> {
-    /// Whether the asset `guid` fits an asset field: its type, and for ScriptableObject fields its class.
-    fn asset_fits(&self, f: &ScriptFieldInfo, rec: &AssetRecord, want: AssetType) -> bool {
-        if rec.asset_type != want || rec.is_folder {
-            return false;
-        }
-        if want != AssetType::ScriptableObject || f.asset_class.is_empty() {
-            return true;
-        }
-        let g = rec.guid.to_string();
-        let Some((_, class)) = self.scriptable_assets.iter().find(|(a, _)| *a == g) else { return false };
-        zengine_script::find_scriptable(self.scriptable_classes, class).is_some_and(|c| c.is_a(&f.asset_class))
-    }
-}
-
-/// Draws one serialized script value (recursively for lists and nested structs). True when `out` changed.
-fn draw_script_value(f: &ScriptFieldInfo, label: &str, current: &Json, out: &mut Json, ctx: &ValueCtx) -> bool {
-    if f.space > 0.0 {
-        ui::dummy(Vec2::new(0.0, f.space));
-    }
-    if !f.header.is_empty() {
-        ui::spacing();
-        ui::text_disabled(&f.header);
-    }
-    let mut changed = false;
-    *out = current.clone();
-
-    if f.ty == "list" && !f.element.is_empty() {
-        let elem = &f.element[0];
-        let mut items: Vec<Json> = current.as_array().cloned().unwrap_or_default();
-        let open = ui::tree_node_ex(&format!("{label}##list"), 0);
-        if !f.tooltip.is_empty() && ui::is_item_hovered() {
-            ui::set_tooltip(&f.tooltip);
-        }
-        ui::same_line();
-        ui::set_next_item_width(90.0);
-        let mut n = items.len() as i32;
-        if ui::input_int("##size", &mut n) {
-            let n = n.clamp(0, 100000) as usize;
-            items.truncate(n);
-            while items.len() < n {
-                // New entries copy the last one.
-                let v = items.last().cloned().unwrap_or_else(|| elem.value.clone());
-                items.push(v);
-            }
-            changed = true;
-        }
-        if open {
-            let mut remove_at = None;
-            for (i, item) in items.iter_mut().enumerate() {
-                if ui::small_button(&format!("-##{i}")) {
-                    remove_at = Some(i);
-                }
-                if ui::is_item_hovered() {
-                    ui::set_tooltip("Remove element");
-                }
-                ui::same_line();
-                let mut v = Json::Null;
-                if draw_script_value(elem, &format!("Element {i}"), &item.clone(), &mut v, ctx) {
-                    *item = v;
-                    changed = true;
-                }
-            }
-            if let Some(i) = remove_at {
-                items.remove(i);
-                changed = true;
-            }
-            if ui::small_button("+") {
-                let v = items.last().cloned().unwrap_or_else(|| elem.value.clone());
-                items.push(v);
-                changed = true;
-            }
-            if ui::is_item_hovered() {
-                ui::set_tooltip("Add element");
-            }
-            ui::tree_pop();
-        }
-        if changed {
-            *out = Json::Array(items);
-        }
-        return changed;
-    }
-
-    if f.ty == "struct" {
-        let mut obj = if current.is_object() { current.clone() } else { f.value.clone() };
-        if !obj.is_object() {
-            obj = Json::Object(Default::default());
-        }
-        let open = ui::tree_node_ex(&format!("{label}##struct"), 0);
-        if !f.tooltip.is_empty() && ui::is_item_hovered() {
-            ui::set_tooltip(&f.tooltip);
-        }
-        if open {
-            for c in &f.fields {
-                let cur = obj.get(&c.name).cloned().unwrap_or_else(|| c.value.clone());
-                let mut v = Json::Null;
-                if draw_script_value(c, &pretty(&c.name), &cur, &mut v, ctx) {
-                    obj[c.name.as_str()] = v;
-                    changed = true;
-                }
-            }
-            ui::tree_pop();
-        }
-        if changed {
-            *out = obj;
-        }
-        return changed;
-    }
-
-    ui::begin_field(label);
-    match f.ty.as_str() {
-        "int" => {
-            let mut v = current.as_f64().map_or(0, |x| x as i32);
-            let c = if f.has_range {
-                ui::slider_int("##v", &mut v, f.range_min as i32, f.range_max as i32)
-            } else {
-                ui::drag_int("##v", &mut v, 0, 0)
-            };
-            if c {
-                if f.has_min {
-                    v = v.max(f.min_value.ceil() as i32);
-                }
-                *out = Json::from(v);
-                changed = true;
-            }
-        }
-        "float" => {
-            let mut v = current.as_f64().map_or(0.0, |x| x as f32);
-            let c = if f.has_range {
-                ui::slider_float("##v", &mut v, f.range_min, f.range_max)
-            } else {
-                ui::drag_float("##v", &mut v, 0.0, 0.0)
-            };
-            if c {
-                if f.has_min {
-                    v = v.max(f.min_value);
-                }
-                *out = Json::from(v);
-                changed = true;
-            }
-        }
-        "bool" => {
-            let mut v = current.as_bool().unwrap_or(false);
-            if ui::checkbox("##v", &mut v) {
-                *out = Json::from(v);
-                changed = true;
-            }
-        }
-        "string" => {
-            let mut v = current.as_str().unwrap_or("").to_string();
-            if f.lines > 0 {
-                // Multi-line text goes below the label, full width.
-                ui::new_line();
-                ui::set_next_item_width(-1.0);
-            }
-            if ui::input_text("##v", &mut v, f.lines) {
-                *out = Json::from(v);
-                changed = true;
-            }
-        }
-        "Vector2" => {
-            let mut v = [json_f(current, 0, 0.0), json_f(current, 1, 0.0)];
-            if ui::drag_float2("##v", &mut v, 0.0, 0.0) {
-                *out = serde_json::json!([v[0], v[1]]);
-                changed = true;
-            }
-        }
-        "Vector3" => {
-            let mut v = [json_f(current, 0, 0.0), json_f(current, 1, 0.0), json_f(current, 2, 0.0)];
-            if ui::drag_float3("##v", &mut v, 0.0, 0.0) {
-                *out = serde_json::json!([v[0], v[1], v[2]]);
-                changed = true;
-            }
-        }
-        "Vector4" => {
-            let mut v =
-                [json_f(current, 0, 0.0), json_f(current, 1, 0.0), json_f(current, 2, 0.0), json_f(current, 3, 0.0)];
-            if ui::drag_float4("##v", &mut v, 0.0, 0.0) {
-                *out = serde_json::json!([v[0], v[1], v[2], v[3]]);
-                changed = true;
-            }
-        }
-        "Color" => {
-            let mut v =
-                [json_f(current, 0, 1.0), json_f(current, 1, 1.0), json_f(current, 2, 1.0), json_f(current, 3, 1.0)];
-            if ui::color_edit4("##v", &mut v) {
-                *out = serde_json::json!([v[0], v[1], v[2], v[3]]);
-                changed = true;
-            }
-        }
-        "enum" => {
-            let cur = current.as_str().unwrap_or("").to_string();
-            if ui::begin_combo("##v", &cur) {
-                for n in &f.enum_names {
-                    if ui::selectable(n, *n == cur) {
-                        *out = Json::from(n.clone());
-                        changed = true;
-                    }
-                }
-                ui::end_combo();
-            }
-        }
-        "asset" => {
-            // Project asset reference: a picker of assets of the field's type, or drop one from the Project panel.
-            let r = current.get("$asset").and_then(Json::as_str).unwrap_or("").to_string();
-            let want = crate::panels::settings_uitk::asset_type_for_picker(&f.asset_type);
-            let path = ctx.db.path_from_ref(&r);
-            let mut display = if r.is_empty() {
-                "None".to_string()
-            } else if path.is_empty() {
-                "(missing)".to_string()
-            } else {
-                stem(&path)
-            };
-            let kind = if f.asset_class.is_empty() { f.asset_type.as_str() } else { short_class(&f.asset_class) };
-            display += &format!(" ({kind})");
-            if ui::begin_combo("##v", &display) {
-                if ui::selectable("None", r.is_empty()) {
-                    *out = serde_json::json!({"$asset": ""});
-                    changed = true;
-                }
-                for rec in ctx.db.all() {
-                    if !ctx.asset_fits(f, rec, want) {
-                        continue;
-                    }
-                    let g = rec.guid.to_string();
-                    if ui::selectable(&format!("{}##{g}", stem(&rec.path)), g == r) {
-                        *out = serde_json::json!({"$asset": g});
-                        changed = true;
-                    }
-                }
-                ui::end_combo();
-            }
-            if let Some(pl) = ui::accept_drag_drop_payload("ZENGINE_ASSET")
-                && let Some(rec) = ctx.db.find_by_path(&pl.text())
-                && ctx.asset_fits(f, rec, want)
-            {
-                *out = serde_json::json!({"$asset": rec.guid.to_string()});
-                changed = true;
-            }
-        }
-        "ref" if ctx.in_asset => {
-            ui::text_disabled(&format!("{} (scene objects cannot be referenced from assets)", f.ref_type));
-        }
-        "ref" => {
-            let id = current.get("$ref").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
-            let mut display = ctx.scene.get(id).filter(|_| id != 0).map_or("None".to_string(), |g| g.name.clone());
-            if !f.ref_type.is_empty() && f.ref_type != "GameObject" {
-                display += &format!(" ({})", f.ref_type);
-            }
-            if ui::begin_combo("##v", &display) {
-                if ui::selectable("None", id == 0) {
-                    *out = serde_json::json!({"$ref": 0});
-                    changed = true;
-                }
-                for &o in ctx.scene.objects() {
-                    let Some(g) = ctx.scene.get(o) else { continue };
-                    if ui::selectable(&format!("{}##{}", g.name, g.id), g.id == id) {
-                        *out = serde_json::json!({"$ref": g.id});
-                        changed = true;
-                    }
-                }
-                ui::end_combo();
-            }
-            if let Some(pl) = ui::accept_drag_drop_payload("ZENGINE_GO")
-                && let Some(dropped) = pl.object_id()
-            {
-                *out = serde_json::json!({"$ref": dropped});
-                changed = true;
-            }
-        }
-        _ => ui::text_disabled("(unsupported)"),
-    }
-    if !f.tooltip.is_empty() && ui::is_item_hovered() {
-        ui::set_tooltip(&f.tooltip);
-    }
-    changed
-}
-
 impl EditorApp {
     /// The fields of a script component (immediate-mode items): `[CustomEditor]` classes draw themselves; while
     /// playing the running instance's values are shown and edits reach it too.
@@ -986,8 +700,11 @@ impl EditorApp {
             return;
         }
         let fields = e.scripts().describe(&ty);
-        if fields.is_empty() {
-            ui::text_disabled("No serialized fields.");
+        let members = self.script_inspector_members(&ty);
+        let extras: &[Json] = members.get("members").and_then(Json::as_array).map_or(&[], Vec::as_slice);
+        if fields.is_empty() && extras.is_empty() {
+            ui::text_styled("No serialized fields.", "sf-empty");
+            return;
         }
         // While playing, show the live values; edits are applied to the running instance (and reverted on Stop).
         // The running values are read from the instance 10 times a second (a managed call and a JSON round trip).
@@ -1008,28 +725,34 @@ impl EditorApp {
                 self.panels.live_field_cache.clear();
             }
         }
-        let mut edits = Vec::new();
-        {
+        let go = self.scene().component_owner(sc).unwrap_or(0);
+        // Values the attributes read from the instance (conditions on properties, dropdowns, validation).
+        let state = if members.get("dynamic").and_then(Json::as_bool) == Some(true) {
+            self.script_inspector_state(&ty, sc, go)
+        } else {
+            Json::Null
+        };
+        let values = script_fields::current_values(&fields, &stored, live.then_some(&live_values));
+        let (edits, invoke) = {
             let (assets, classes) = self.scriptable_picker_data(&fields);
             let scene = self.scene();
             let db = self.db();
             let ctx = ValueCtx {
                 scene: &scene,
                 db: &db,
-                scriptable_assets: &assets,
-                scriptable_classes: &classes,
+                scriptable_assets: assets,
+                scriptable_classes: classes,
                 in_asset: false,
+                state: &state,
+                playing: e.scripts().playing(),
+                scope: &ty,
+                invoke: Default::default(),
             };
-            for f in fields.iter() {
-                let current = match live_values.get(&f.name) {
-                    Some(v) if live => v.clone(),
-                    _ => stored.get(&f.name).cloned().unwrap_or_else(|| f.value.clone()),
-                };
-                let mut out = Json::Null;
-                if draw_script_value(f, &pretty(&f.name), &current, &mut out, &ctx) {
-                    edits.push((f.name.clone(), out));
-                }
-            }
+            let edits = script_fields::draw_script_members(&fields, extras, &values, &ctx);
+            (edits, ctx.invoke.into_inner())
+        };
+        if !edits.is_empty() {
+            self.panels.inspector_state_cache.remove(&sc);
         }
         for (name, out) in edits {
             if let Some(s) = self.scene_mut().get_as_mut::<ScriptComponent>(sc) {
@@ -1045,16 +768,62 @@ impl EditorApp {
             }
             self.mark_changed("Edit Script Field");
         }
+        // Buttons and [OnValueChanged]: the running instance, else the edit-mode one (its changes are stored).
+        for method in invoke {
+            self.script_call(
+                &serde_json::json!({"cmd": "inspectorInvoke", "type": ty, "comp": sc, "go": go, "method": method}),
+            );
+            self.panels.live_field_cache.remove(&sc);
+            self.panels.inspector_state_cache.remove(&sc);
+        }
+    }
+
+    /// `[Button]` methods and `[ShowInInspector]` members of a script class (managed `inspectorMembers`), cached until
+    /// the code reloads.
+    fn script_inspector_members(&mut self, ty: &str) -> Rc<Json> {
+        let generation = self.engine.scripts().code_generation();
+        if self.panels.script_members.0 != generation {
+            self.panels.script_members = (generation, HashMap::new());
+        }
+        if let Some(m) = self.panels.script_members.1.get(ty) {
+            return m.clone();
+        }
+        let r = if self.engine.scripts().ready() {
+            self.script_call(&serde_json::json!({"cmd": "inspectorMembers", "type": ty}))
+        } else {
+            Json::Null
+        };
+        let r = Rc::new(r);
+        self.panels.script_members.1.insert(ty.to_string(), r.clone());
+        r
+    }
+
+    /// What the inspector attributes of a script read from its instance (managed `inspectorState`), read 10 times a
+    /// second.
+    fn script_inspector_state(&mut self, ty: &str, sc: ObjectId, go: ObjectId) -> Json {
+        let t = gui::get_time();
+        if let Some((at, v)) = self.panels.inspector_state_cache.get(&sc)
+            && t >= *at
+            && t - *at <= 0.1
+        {
+            return v.clone();
+        }
+        let v = self.script_call(&serde_json::json!({"cmd": "inspectorState", "type": ty, "comp": sc, "go": go}));
+        if self.panels.inspector_state_cache.len() > 64 {
+            self.panels.inspector_state_cache.clear();
+        }
+        self.panels.inspector_state_cache.insert(sc, (t, v.clone()));
+        v
     }
 
     /// What the asset pickers of ScriptableObject fields need: the project's ScriptableObject assets with their
     /// classes, and the classes of the loaded code (empty when no field needs them).
-    fn scriptable_picker_data(&self, fields: &[ScriptFieldInfo]) -> (Vec<(String, String)>, Rc<[ScriptableClass]>) {
+    fn scriptable_picker_data(&self, fields: &[ScriptFieldInfo]) -> (Rc<[(String, String)]>, Rc<[ScriptableClass]>) {
         fn needs(f: &ScriptFieldInfo) -> bool {
             !f.asset_class.is_empty() || f.element.iter().any(needs) || f.fields.iter().any(needs)
         }
         if !fields.iter().any(needs) {
-            return (Vec::new(), Rc::from(Vec::new()));
+            return (Rc::from(Vec::new()), Rc::from(Vec::new()));
         }
         let mut db = self.db();
         let paths: Vec<(String, String)> = db
@@ -1063,7 +832,8 @@ impl EditorApp {
             .filter(|r| r.asset_type == AssetType::ScriptableObject)
             .map(|r| (r.guid.to_string(), r.path.clone()))
             .collect();
-        let assets = paths.into_iter().map(|(g, p)| (g, db.scriptable_class(&p))).collect();
+        let assets: Vec<(String, String)> = paths.into_iter().map(|(g, p)| (g, db.scriptable_class(&p))).collect();
+        let assets = Rc::from(assets);
         (assets, self.engine.scripts().scriptable_classes())
     }
 
@@ -1096,29 +866,28 @@ impl EditorApp {
         ui::separator();
         let fields = e.scripts().describe(&class);
         if fields.is_empty() {
-            ui::text_disabled("No serialized fields.");
+            ui::text_styled("No serialized fields.", "sf-empty");
         }
         let stored = doc.get("fields").cloned().unwrap_or(Json::Null);
-        let mut edits = Vec::new();
-        {
+        let values = script_fields::current_values(&fields, &stored, None);
+        let edits = {
             let (assets, classes) = self.scriptable_picker_data(&fields);
             let scene = self.scene();
             let db = self.db();
+            // Assets have no instance in the editor: buttons and members read from one are not shown.
             let ctx = ValueCtx {
                 scene: &scene,
                 db: &db,
-                scriptable_assets: &assets,
-                scriptable_classes: &classes,
+                scriptable_assets: assets,
+                scriptable_classes: classes,
                 in_asset: true,
+                state: &Json::Null,
+                playing: e.scripts().playing(),
+                scope: &class,
+                invoke: Default::default(),
             };
-            for f in fields.iter() {
-                let current = stored.get(&f.name).cloned().unwrap_or_else(|| f.value.clone());
-                let mut out = Json::Null;
-                if draw_script_value(f, &pretty(&f.name), &current, &mut out, &ctx) {
-                    edits.push((f.name.clone(), out));
-                }
-            }
-        }
+            script_fields::draw_script_members(&fields, &[], &values, &ctx)
+        };
         if edits.is_empty() {
             return;
         }
@@ -2249,11 +2018,6 @@ impl EditorApp {
 
 fn write_text(path: &Path, text: &str) -> bool {
     files::write_text_file(path, text).is_ok()
-}
-
-/// "Game.Configs.Balance" -> "Balance".
-fn short_class(name: &str) -> &str {
-    name.rsplit(['.', '+']).next().unwrap_or(name)
 }
 
 impl EditorApp {

@@ -32,6 +32,8 @@ const INSPECTOR_USS: &str = r#"
 .zengine-inspector__content { padding: 2px 0 12px 0; }
 .zengine-inspector .unity-base-field__label { width: 38%; min-width: 80px; }
 .zengine-inspector .unity-composite-field__field > .unity-base-field__label { width: auto; min-width: 12px; }
+/* Script fields (immediate-mode rows) line up with the component fields. */
+.zengine-inspector .imtk-field-label { width: 38%; min-width: 80px; }
 .zengine-selection-note { color: #FFD166; padding: 2px 6px; }
 .zengine-go-header { flex-direction: row; align-items: center; padding: 4px 4px 2px 4px; }
 .zengine-component__icon { width: 16px; height: 16px; flex-shrink: 0; margin: 0 3px 0 1px; }

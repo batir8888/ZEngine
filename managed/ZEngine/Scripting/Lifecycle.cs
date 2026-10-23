@@ -270,6 +270,12 @@ namespace ZEngine
                     return ZEngineEditor.InspectorHost.HasManagedInspector(root.GetProperty("type").GetString() ?? "") ? "{\"custom\":true}" : "{\"custom\":false}";
                 case "inspectorGUI":
                     return ZEngineEditor.InspectorHost.InspectorGUI(root);
+                case "inspectorMembers":
+                    return ScriptHost.InspectorMembers(root);
+                case "inspectorState":
+                    return ScriptHost.InspectorState(root);
+                case "inspectorInvoke":
+                    return ScriptHost.InspectorInvoke(root);
                 case "undoPerformed":
                     ZEngineEditor.Undo.RaisePerformed();
                     return "{}";

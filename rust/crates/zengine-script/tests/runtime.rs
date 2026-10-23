@@ -184,6 +184,7 @@ fn managed_runtime_end_to_end() {
 
     assembly_layout(&scripts, &root, &defines);
     field_descriptors(&scripts, &root, &defines);
+    inspector_attributes(&scripts, &root, &defines);
     play_lifecycle(&scripts, &root, &defines);
     hot_reload(&scripts, &root, &defines);
     execution_order_and_edit_mode(&scripts, &root, &defines);
@@ -439,6 +440,96 @@ public class Inventory : MonoBehaviour
     assert_eq!(live(scripts, &scene, comp)["ids"].as_array().unwrap().len(), 3);
     scripts.end_play(&scene);
     assert_eq!(scripts.live_fields(0), json!({}));
+}
+
+/// Inspector attributes: the "inspector" objects of the field schemas, flag enums, the members a class shows besides
+/// its fields, values read from the instance, button calls.
+fn inspector_attributes(scripts: &ScriptSystem, root: &Path, defines: &[String]) {
+    write(
+        &root.join("Assets/Scripts/Tuned.cs"),
+        r#"using System;
+using ZEngine;
+
+[Flags] public enum Mask { None = 0, A = 1, B = 2, C = 4 }
+
+public class Tuned : MonoBehaviour
+{
+    [FoldoutGroup("Stats"), LabelText("HP"), ProgressBar(0, 100)] public float hp = 50;
+    [TabGroup("T", "Main"), ShowIf("hp", 50f), Indent] public int shown;
+    [ShowIf("IsLow"), InfoBox("Low!", InfoMessageType.Warning)] public int low;
+    public Mask mask = Mask.A | Mask.C;
+    [ValidateInput("Positive", "must be positive")] public int count = -1;
+    [ValueDropdown("Names"), Required] public string pick = "x";
+    [ListDrawerSettings(HideAddButton = true), MinValue(0)] public int[] values = { 1 };
+    public Collider hit;
+    public Tuned other;
+    public GameObject any;
+    [ShowInInspector] int Doubled => count * 2;
+    bool IsLow => hp < 10;
+    bool Positive(int v) => v > 0;
+    static string[] Names() => new[] { "x", "y" };
+    [Button("Fill Up"), PropertyOrder(-1)] void Fill() { hp = 100; }
+}
+public class Elite : Tuned { }
+"#,
+    );
+    let r = scripts.compile_and_load(root, &root.join("Library/ScriptAssemblies/Assembly-CSharp.dll"), defines);
+    assert!(r.is_ok(), "{r:?}");
+
+    let f = scripts.describe("Tuned");
+    let find = |n: &str| f.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n}"));
+    let hp = &find("hp").inspector;
+    assert_eq!(hp["label"], "HP");
+    assert_eq!(hp["groups"], json!([{"path": "Stats", "kind": "foldout", "label": "Stats", "expanded": false}]));
+    assert_eq!(hp["progressBar"]["max"], 100.0);
+    let shown = &find("shown").inspector;
+    assert_eq!(shown["conds"], json!([{"kind": "show", "member": "hp", "value": 50}]));
+    assert_eq!(shown["groups"][0]["kind"], "tabs");
+    assert_eq!(shown["groups"][1], json!({"path": "T/Main", "kind": "tab", "label": "Main"}));
+    assert_eq!(shown["indent"], 1);
+    assert_eq!(find("low").inspector["infoBoxes"], json!([{"text": "Low!", "type": 2}]));
+    let mask = find("mask");
+    assert!(mask.enum_flags && mask.enum_values == [0, 1, 2, 4] && mask.value == "A, C", "{mask:?}");
+    assert!(mask.inspector.is_null(), "no inspector attributes");
+    assert_eq!(find("count").inspector["validate"], "Positive");
+    assert_eq!(find("pick").inspector["dropdown"], "Names");
+    assert!(find("pick").inspector["required"].is_object());
+    assert_eq!(find("values").inspector["list"]["hideAdd"], true);
+    assert_eq!(find("values").inspector["minValue"], 0.0);
+    // Reference fields list the component types that fit them (derived ones included).
+    let hit = &find("hit").ref_accepts;
+    assert!(hit.iter().any(|n| n == "BoxCollider") && hit.iter().any(|n| n == "MeshCollider"), "{hit:?}");
+    assert!(!hit.iter().any(|n| n == "Rigidbody"));
+    let other = &find("other").ref_accepts;
+    assert!(other.len() == 2 && other.iter().any(|n| n == "Tuned") && other.iter().any(|n| n == "Elite"), "{other:?}");
+    assert!(find("any").ref_accepts.is_empty());
+
+    let m = scripts.call(&json!({"cmd": "inspectorMembers", "type": "Tuned"}));
+    assert_eq!(m["dynamic"], true, "{m}");
+    let members = m["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2, "{m}");
+    let doubled = members.iter().find(|x| x["name"] == "Doubled").unwrap();
+    assert_eq!(doubled["kind"], "shown");
+    let fill = members.iter().find(|x| x["name"] == "Fill").unwrap();
+    assert!(fill["kind"] == "button" && fill["label"] == "Fill Up" && fill["inspector"]["order"] == -1.0, "{fill}");
+
+    // Values read from the running instance, and a button call.
+    let scene = RefCell::new(Scene::new());
+    let comp = add_script(&scene, "Tuned", "Tuned");
+    let go = scene.borrow().component_owner(comp).unwrap();
+    scripts.begin_play(&scene);
+    let state = scripts.call(&json!({"cmd": "inspectorState", "type": "Tuned", "comp": comp, "go": go}));
+    assert_eq!(state["values"], json!({"IsLow": false}), "{state}");
+    assert_eq!(state["shown"]["Doubled"], "-2");
+    assert_eq!(state["validate"]["count"], json!({"message": "must be positive", "type": 3}));
+    assert_eq!(state["dropdowns"]["Names"], json!([{"text": "x", "value": "x"}, {"text": "y", "value": "y"}]));
+    let r = scripts.call(&json!({"cmd": "inspectorInvoke", "type": "Tuned", "comp": comp, "go": go, "method": "Fill"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!((live(scripts, &scene, comp)["hp"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+    let r = scripts.call(&json!({"cmd": "inspectorInvoke", "type": "Tuned", "comp": comp, "go": go, "method": "Nope"}));
+    assert_eq!(r["ok"], false);
+    scripts.end_play(&scene);
+    std::fs::remove_file(root.join("Assets/Scripts/Tuned.cs")).unwrap();
 }
 
 /// Lifecycle messages, pending scripts, removal, physics and animation events.

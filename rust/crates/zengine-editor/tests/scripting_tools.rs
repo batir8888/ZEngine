@@ -12,6 +12,7 @@ use zengine_core::Json;
 use zengine_editor::app::{Args, EditorApp, Tool};
 use zengine_editor::gui;
 use zengine_editor::host::{self, UiHost};
+use zengine_editor::imtk::ui;
 use zengine_editor::menu;
 use zengine_editor::panels::editor_scripting::{
     self, CanvasInput, HandleDraw, RecordingCanvas, editor_service, parse_menu_shortcut, script_progress,
@@ -521,6 +522,57 @@ static class MySettings {
 }
 "#;
 
+const ATTRIBUTES: &str = r#"using ZEngine;
+public enum Kind { Melee, Ranged }
+public class Archer : MonoBehaviour {
+    [Title("Combat")] public Kind kind = Kind.Melee;
+    [ShowIf("kind", Kind.Ranged), FoldoutGroup("Bow")] public float range = 10;
+    [OnValueChanged("Recalc")] public int level = 1;
+    [ReadOnly] public int power = 10;
+    [Required] public Transform target;
+    [ShowInInspector] bool Veteran => level >= 10;
+    void Recalc() { power = level * 10; }
+    [Button("Max Level")] void MaxLevel() { level = 99; Recalc(); }
+    [Button, ShowIf("Veteran")] void Retire() { }
+}
+public class Tagged : MonoBehaviour {
+    public bool on;
+    [ShowIf("on"), LabelText("Visible Speed")] public float speed = 1;
+    [Button] void Ping() => Debug.Log("tagged ping");
+}
+"#;
+
+/// Whether `text` is shown under `root`: an element has it and none of its containers is hidden.
+fn shown_text(root: Element, text: &str) -> bool {
+    let mut found = false;
+    root.visit(&mut |e| {
+        if e.text() != text && e.label() != text {
+            return;
+        }
+        let mut cur = Some(e);
+        while let Some(x) = cur {
+            if x.inline_style_text().contains("display: none") {
+                return;
+            }
+            cur = x.parent();
+        }
+        found = true;
+    });
+    found
+}
+
+/// Clicks the button labelled `text` (reported by the next pass).
+fn press(root: Element, text: &str) {
+    let mut hit = false;
+    root.visit(&mut |e| {
+        if e.text() == text && e.is::<zengine_ui::uitk::Button>() {
+            e.set_user_value("changed", true);
+            hit = true;
+        }
+    });
+    assert!(hit, "button {text}");
+}
+
 fn add_script(app: &EditorApp, name: &str, ty: &str, fields: Json) -> (zengine_core::ObjectId, zengine_core::ObjectId) {
     let mut s = app.scene_mut();
     let go = s.create(name, None);
@@ -549,6 +601,11 @@ int offset;
     );
     write(&root.join("Assets/Scripts/Mover.cs"), MOVER);
     write(&root.join("Assets/Scripts/Editor/MoverEditor.cs"), MOVER_EDITOR);
+    write(&root.join("Assets/Scripts/Archer.cs"), ATTRIBUTES);
+    write(
+        &root.join("Assets/Scripts/Editor/TaggedEditor.cs"),
+        "using ZEngineEditor;\n[CustomEditor(typeof(Tagged))] public class TaggedEditor : Editor { }\n",
+    );
     let (mut app, _) = open_app(dir.path(), Some(&exe_dir));
     assert!(app.engine.scripts().ready(), "scripting did not start");
     assert!(app.engine.scripts_ok(), "{}", app.engine.script_diagnostics());
@@ -649,6 +706,44 @@ int offset;
     assert_eq!(app.scene().get_as::<ScriptComponent>(comp).unwrap().fields["speed"], serde_json::json!(7.5));
     assert!(find_text(insp.root(), "custom editor"), "the managed inspector built its GUI");
     assert!(app.changed_this_frame && app.change_label == "Edit Script Field");
+
+    // ---- inspector attributes: conditions, messages, buttons and [OnValueChanged] in edit mode
+    assert!(!app.has_managed_inspector("Archer"));
+    let (archer, acomp) = add_script(&app, "Archer", "Archer", serde_json::json!({"kind": "Melee"}));
+    app.select(archer);
+    let attrs = UiHost::new("Attributes test");
+    let pass = |app: &mut EditorApp| ui::pass(attrs.root(), || app.draw_script_inspector(acomp));
+    pass(&mut app);
+    let r = attrs.root();
+    assert!(shown_text(r, "Combat") && shown_text(r, "Kind") && shown_text(r, "Target is required."));
+    assert!(!shown_text(r, "Range") && !shown_text(r, "Bow"), "ShowIf(kind, Ranged) hides the field and its group");
+    assert!(shown_text(r, "Max Level") && !shown_text(r, "Retire"));
+    app.scene_mut().get_as_mut::<ScriptComponent>(acomp).unwrap().fields["kind"] = serde_json::json!("Ranged");
+    pass(&mut app);
+    assert!(shown_text(r, "Bow"), "the condition reads the stored field at once");
+    press(r, "Max Level");
+    app.changed_this_frame = false;
+    pass(&mut app);
+    app.run_deferred();
+    let fields = app.scene().get_as::<ScriptComponent>(acomp).unwrap().fields.clone();
+    assert_eq!(
+        (fields["level"].clone(), fields["power"].clone()),
+        (serde_json::json!(99), serde_json::json!(990)),
+        "{fields}"
+    );
+    assert!(app.changed_this_frame, "the button's changes are recorded for undo");
+    app.panels.inspector_state_cache.clear();
+    pass(&mut app);
+    assert!(shown_text(r, "Retire"), "ShowIf on a property, read from the edit-mode instance");
+    // A [CustomEditor] drawing the default inspector honours the attributes too.
+    let (tagged, tcomp) = add_script(&app, "Tagged", "Tagged", serde_json::json!({"on": false}));
+    app.select(tagged);
+    let tinsp = UiHost::new("Tagged test");
+    editor_scripting::run_toolkit_gui(tinsp.root(), || app.draw_managed_inspector(tcomp));
+    assert!(!find_text(tinsp.root(), "Visible Speed") && find_text(tinsp.root(), "Ping"));
+    app.scene_mut().get_as_mut::<ScriptComponent>(tcomp).unwrap().fields["on"] = serde_json::json!(true);
+    editor_scripting::run_toolkit_gui(tinsp.root(), || app.draw_managed_inspector(tcomp));
+    assert!(find_text(tinsp.root(), "Visible Speed"));
 
     // ---- gizmos and scene handles
     let (beacon, bcomp) = add_script(&app, "Beacon", "Beacon", serde_json::json!({"radius": 3}));

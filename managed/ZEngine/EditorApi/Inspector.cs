@@ -50,7 +50,19 @@ namespace ZEngineEditor
             for (bool enter = true; it.NextVisible(enter); enter = false)
                 EditorGUILayout.PropertyField(it, true);
             so.ApplyModifiedProperties();
-            return EditorGUI.EndChangeCheck();
+            bool changed = EditorGUI.EndChangeCheck();
+            // [Button] methods, called on every inspected object.
+            if (target != null)
+                foreach (var (method, label) in ScriptHost.InspectorButtons(target.GetType()))
+                {
+                    var (visible, enabled) = ScriptHost.InspectorVisibility(method, target);
+                    if (!visible) continue;
+                    EditorGUI.BeginDisabledGroup(!enabled);
+                    if (GUILayout.Button(label))
+                        foreach (ZEngine.Object t in targets) ScriptHost.InvokeInspectorMethod(method, t);
+                    EditorGUI.EndDisabledGroup();
+                }
+            return changed;
         }
     }
 
@@ -167,9 +179,37 @@ namespace ZEngineEditor
             bool isField = !property.propertyPath.EndsWith("]", StringComparison.Ordinal);   // list elements carry no field attributes
             if (isField)
             {
+                // Inspector attributes: conditions, labels and messages, evaluated on the inspected object.
+                FieldInfo? fi = property.FieldInfo;
+                object? owner = property.serializedObject.targetObject;
+                bool enabled = true;
+                if (fi != null)
+                {
+                    bool visible;
+                    (visible, enabled) = ScriptHost.InspectorVisibility(fi, owner);
+                    if (!visible) return false;
+                    if (label == null && ScriptHost.InspectorLabel(fi, owner) is { } lt) text = lt;
+                }
                 if (d.Space > 0) Space(d.Space);
                 if (!string.IsNullOrEmpty(d.Header)) BoldLabel(d.Header!);
+                if (fi != null)
+                {
+                    foreach (TitleAttribute t in fi.GetCustomAttributes<TitleAttribute>(true)) BoldLabel(t.title);
+                    foreach (var (message, type) in ScriptHost.InspectorInfoBoxes(fi, owner)) HelpBox(message, (MessageType)type);
+                }
+                if (!enabled)
+                {
+                    EditorGUI.BeginDisabledGroup(true);
+                    try { return DrawProperty(property, d, text, includeChildren, options); }
+                    finally { EditorGUI.EndDisabledGroup(); }
+                }
             }
+            return DrawProperty(property, d, text, includeChildren, options);
+        }
+
+        static bool DrawProperty(SerializedProperty property, ScriptHost.FieldDesc d, string text, bool includeChildren, GUILayoutOption[] options)
+        {
+            bool isField = !property.propertyPath.EndsWith("]", StringComparison.Ordinal);
             PropertyDrawer? drawer = Drawers.For(isField ? property.FieldInfo : null, d.FieldType);
             if (drawer != null)
             {

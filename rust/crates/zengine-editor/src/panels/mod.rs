@@ -30,6 +30,7 @@ pub mod panels;
 pub mod profiler_window;
 pub mod project_uitk;
 pub mod scene_view;
+pub mod script_fields;
 pub mod script_ide;
 pub mod settings_uitk;
 pub mod shader_editor;

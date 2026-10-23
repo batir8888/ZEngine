@@ -39,8 +39,13 @@ pub struct ScriptFieldInfo {
     /// Default value.
     pub value: Json,
     pub enum_names: Vec<String>,
+    /// enum with \[Flags\]: the value of each name (the Inspector edits it as a mask).
+    pub enum_flags: bool,
+    pub enum_values: Vec<i64>,
     /// ref: managed type name (GameObject, Transform, script class...).
     pub ref_type: String,
+    /// ref: the component types (native type names, script classes) that fit the field; empty: any object.
+    pub ref_accepts: Vec<String>,
     /// asset: native asset type of the picker ("Tile", "AnimationClip", "ScriptableObject"...).
     pub asset_type: String,
     /// asset of type ScriptableObject: the field's class (assets of it or of a derived class fit).
@@ -60,6 +65,8 @@ pub struct ScriptFieldInfo {
     pub element: Vec<ScriptFieldInfo>,
     /// struct: nested field schemas.
     pub fields: Vec<ScriptFieldInfo>,
+    /// Inspector attributes (\[LabelText\], \[ShowIf\], \[FoldoutGroup\]...): a JSON object, null without any.
+    pub inspector: Json,
 }
 
 impl ScriptFieldInfo {
@@ -77,10 +84,18 @@ impl ScriptFieldInfo {
             tooltip: s("tooltip"),
             space: num("space").unwrap_or(0.0),
             lines: f.get("lines").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            enum_flags: f.get("flags").and_then(Json::as_bool).unwrap_or(false),
+            inspector: f.get("inspector").filter(|v| v.is_object()).cloned().unwrap_or(Json::Null),
             ..Default::default()
         };
         if let Some(names) = f.get("enum").and_then(|v| v.as_array()) {
             fi.enum_names = names.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+        }
+        if let Some(names) = f.get("refAccepts").and_then(|v| v.as_array()) {
+            fi.ref_accepts = names.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+        }
+        if let Some(values) = f.get("enumValues").and_then(|v| v.as_array()) {
+            fi.enum_values = values.iter().filter_map(Json::as_i64).collect();
         }
         if f.get("min").is_some() && f.get("max").is_some() {
             fi.has_range = true;

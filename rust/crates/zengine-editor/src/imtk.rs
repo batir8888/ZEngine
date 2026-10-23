@@ -113,6 +113,45 @@ const USS: &str = r#"
 .imtk-swatch { border-width: 1px; border-color: #232323; border-radius: 2px; flex-shrink: 0; }
 .imtk-image { flex-shrink: 0; }
 .imtk-mask { flex-grow: 1; flex-shrink: 1; }
+.imtk-container { flex-direction: column; flex-grow: 1; flex-shrink: 1; min-width: 0; }
+.imtk-container--row { flex-direction: row; align-items: flex-start; }
+.imtk-drag-bar { flex-grow: 1; flex-shrink: 1; min-width: 30px; margin: 1px 3px; }
+.imtk-menu-button { width: 16px; min-height: 16px; -unity-text-align: middle-center; padding: 0; margin: 0 1px; border-radius: 2px; color: #A8A8A8; flex-shrink: 0; }
+.imtk-menu-button:hover { background-color: #555555; color: #E0E0E0; }
+.imtk-line > .sg-toolbar { flex-grow: 1; flex-shrink: 1; }
+.sf-prop .imtk-tree, .sf-foldout-group .imtk-tree { flex-shrink: 1; min-width: 0; }
+.sf-prop .unity-foldout__content, .sf-foldout-group .unity-foldout__content { min-width: 0; }
+.sf-prop .imtk-line > .unity-help-box, .sf-box .imtk-line > .unity-help-box { flex-grow: 1; flex-shrink: 1; margin: 2px 3px; }
+.sf-header { -unity-font-style: bold; padding: 7px 3px 1px 3px; flex-grow: 1; }
+.sf-title { -unity-font-style: bold; padding: 7px 3px 1px 3px; flex-grow: 1; }
+.sf-title--plain { -unity-font-style: normal; }
+.sf-subtitle { color: #8A8A8A; padding: 0 3px 1px 3px; flex-grow: 1; }
+.sf-ruled { border-bottom-width: 1px; border-color: #505050; margin-bottom: 3px; padding-bottom: 2px; }
+.sf-box { border-width: 1px; border-color: #2B2B2B; border-radius: 3px; background-color: rgba(255, 255, 255, 0.025); margin: 3px 0 4px 0; padding: 0 2px 3px 0; }
+.sf-box__title { -unity-font-style: bold; padding: 3px 4px; flex-grow: 1; border-bottom-width: 1px; border-color: #2B2B2B; margin-bottom: 2px; }
+.sf-box__title--center { -unity-text-align: middle-center; }
+.sf-group-foldout { margin: 2px 0; border-width: 1px; border-color: #2B2B2B; border-radius: 3px; }
+.sf-group-foldout > .unity-foldout__toggle { background-color: #393939; min-height: 20px; padding: 0 2px; -unity-font-style: bold; }
+.sf-group-foldout > .unity-foldout__toggle:hover { background-color: #444444; }
+.imtk-tree.sf-group-foldout > .unity-foldout__content { margin-left: 6px; padding: 2px 2px 3px 0; }
+.sf-group-title { -unity-font-style: bold; padding: 4px 3px 1px 3px; }
+.sf-hgroup__row { flex-grow: 1; }
+.sf-hgroup__col { flex-grow: 1; flex-basis: 0; min-width: 0; margin-right: 3px; }
+.sf-hgroup__col .imtk-field-label { width: auto; min-width: 0; max-width: 50%; padding-right: 6px; }
+.sf-tabs { margin: 3px 0 4px 0; border-width: 1px; border-color: #2B2B2B; border-radius: 3px; }
+.sf-tabs .sg-toolbar { margin: 0; }
+.sf-tabs__page { padding: 3px 2px 2px 0; }
+.sf-list__header { flex-grow: 1; }
+.sf-list { margin: 0 0 3px 14px; border-width: 1px; border-color: #2B2B2B; border-radius: 3px; background-color: rgba(0, 0, 0, 0.12); padding: 2px 2px 0 0; }
+.sf-list__index { color: #8A8A8A; min-width: 20px; -unity-text-align: middle-right; padding: 0 6px 0 0; flex-shrink: 0; }
+.sf-list__empty { color: #7A7A7A; -unity-font-style: italic; padding: 2px 6px; }
+.sf-list__pager { color: #8A8A8A; flex-grow: 1; }
+.sf-list__footer { justify-content: flex-end; margin: 1px 0 2px 0; flex-grow: 1; }
+.sf-list__footer > .unity-button { min-width: 22px; margin: 0 1px; }
+.sf-suffix { color: #8A8A8A; padding: 0 4px 0 2px; flex-shrink: 0; }
+.sf-shown { color: #C8C8C8; flex-grow: 1; padding: 1px 3px; }
+.sf-empty { color: #7A7A7A; -unity-font-style: italic; padding: 2px 3px; }
+.sf-button { margin: 2px 3px; }
 .imtk-code { flex-grow: 1; flex-shrink: 1; flex-basis: 0; min-width: 0; margin: 2px 3px; background-color: #1E1E1E; border-width: 1px; border-color: #2B2B2B; border-radius: 3px; }
 "#;
 
@@ -863,7 +902,7 @@ pub fn call(op_code: i32, label: &str, label_right: bool, text: Option<&str>, in
     result
 }
 
-fn scene_object_name(id: ObjectId) -> Option<String> {
+pub(crate) fn scene_object_name(id: ObjectId) -> Option<String> {
     let e = zengine_engine::Engine::current()?;
     let s = e.scene().try_borrow().ok()?;
     s.get(id).map(|g| g.name.clone())
@@ -942,6 +981,9 @@ pub mod ui {
     const K_OBJECT: i32 = 1016;
     const K_MASK: i32 = 1017;
     const K_CODE: i32 = 1018;
+    const K_CONTAINER: i32 = 1019;
+    const K_DRAG_BAR: i32 = 1020;
+    const K_MENU_BUTTON: i32 = 1021;
 
     thread_local! {
         /// Menus of combos and masks, by element handle.
@@ -1969,6 +2011,10 @@ pub mod ui {
         fn line(&mut self, a: Vec2, b: Vec2, col: gui::Col32, thickness: f32);
         fn text(&mut self, p: Vec2, col: gui::Col32, text: &str);
         fn image(&mut self, tex: &Arc<Texture>, a: Vec2, b: Vec2, uv0: Vec2, uv1: Vec2, tint: gui::Col32);
+        /// The size of the item.
+        fn size(&self) -> Vec2;
+        /// The size of `text` in the item's font.
+        fn text_size(&self, text: &str) -> Vec2;
     }
 
     struct PainterDrawing<'a, 'b> {
@@ -1976,6 +2022,7 @@ pub mod ui {
         font: String,
         font_size: f32,
         scale: f32,
+        size: Vec2,
     }
 
     impl Drawing for PainterDrawing<'_, '_> {
@@ -2017,6 +2064,29 @@ pub mod ui {
                 col(tint),
             );
         }
+        fn size(&self) -> Vec2 {
+            self.size
+        }
+        fn text_size(&self, text: &str) -> Vec2 {
+            let t =
+                uitk::layout_text(text, &self.font, self.font_size, 1.0, 0.0, false, TextAnchor::UpperLeft, 0.0, 0.0);
+            Vec2::new(t.width, t.line_height)
+        }
+    }
+
+    /// Paints a `draw` / `drag_bar` item with its draw function.
+    fn paint_drawn(raw: Element, p: &mut Painter, r: Rect) {
+        let Some(f) = DRAW_FNS.with(|m| m.borrow().get(&raw.handle()).cloned()) else { return };
+        let st = raw.style();
+        let scale = raw.panel().map_or(1.0, |p| p.text_scale());
+        let mut d = PainterDrawing {
+            p,
+            font: st.font.clone(),
+            font_size: if st.font_size > 0.0 { st.font_size } else { 13.0 },
+            scale,
+            size: Vec2::new(r.w, r.h),
+        };
+        f(&mut d);
     }
 
     /// A custom-drawn item (`draw` paints into its rectangle, local coordinates). True when it was clicked (left).
@@ -2028,18 +2098,7 @@ pub mod ui {
             let x = VisualElement::new();
             x.add_class("imtk-image");
             let raw = x.el();
-            x.set_generate_visual_content(move |p: &mut Painter, _r: Rect| {
-                let Some(f) = DRAW_FNS.with(|m| m.borrow().get(&raw.handle()).cloned()) else { return };
-                let st = raw.style();
-                let scale = raw.panel().map_or(1.0, |p| p.text_scale());
-                let mut d = PainterDrawing {
-                    p,
-                    font: st.font.clone(),
-                    font_size: if st.font_size > 0.0 { st.font_size } else { 13.0 },
-                    scale,
-                };
-                f(&mut d);
-            });
+            x.set_generate_visual_content(move |p: &mut Painter, r: Rect| paint_drawn(raw, p, r));
             x.register_callback(EventType::PointerDown, move |ev| {
                 if ev.button == 0 {
                     raw.set_user_value("changed", true);
@@ -2255,5 +2314,168 @@ pub mod ui {
     /// The last item of the pass (for code that styles it further).
     pub fn last_item() -> Option<Element> {
         last()
+    }
+
+    // ---------------------------------------------------------------- containers and composite items
+
+    /// A container for the next items, matched by `key` (so its items survive changes of the items before it): rows
+    /// of items when `lines`, else items side by side (`horizontal`) or stacked. `cls`: its classes. Ended with
+    /// [`end_container`]; returns the element for styles that change between passes.
+    pub fn begin_container(key: &str, cls: &str, lines: bool, horizontal: bool) -> Option<Element> {
+        if !active() {
+            return None;
+        }
+        let c = cls.to_string();
+        let e = take(K_CONTAINER, &format!("{cls}|{key}"), &move || {
+            let x = VisualElement::new();
+            x.add_class("imtk-container");
+            form::add_classes(x.el(), &c);
+            x.upcast()
+        })?;
+        e.enable_class("imtk-container--row", horizontal);
+        super::push(e, lines, horizontal);
+        Some(e)
+    }
+    pub fn end_container() {
+        end_group();
+    }
+
+    /// A message box (`kind`: 0 none, 1 info, 2 warning, 3 error).
+    pub fn help_box(text: &str, kind: i32) {
+        if active() {
+            super::call(op::HELP_BOX, "", false, Some(text), &[kind as f32], &mut []);
+        }
+    }
+
+    /// A label with the classes `cls`.
+    pub fn text_styled(s: &str, cls: &str) {
+        if active() {
+            text_item(s, cls, None);
+        }
+    }
+
+    /// A row of buttons with `selected` highlighted. Returns the clicked index.
+    pub fn toolbar(items: &[String], selected: i32) -> Option<i32> {
+        if !active() {
+            return None;
+        }
+        let mut out = [selected as f32];
+        let r = super::call(op::TOOLBAR, "", false, Some(&items.join("\n")), &[selected as f32], &mut out);
+        (r != 0).then_some(out[0] as i32)
+    }
+
+    /// A custom-drawn bar that follows the pointer while the left button drags on it: returns the pointer's x as a
+    /// fraction of the width (0..1) and whether the press started since the last pass.
+    pub fn drag_bar(id: &str, height: f32, draw: impl Fn(&mut dyn Drawing) + 'static) -> Option<(f32, bool)> {
+        if !active() {
+            return None;
+        }
+        let e = take(K_DRAG_BAR, id, &|| {
+            let x = VisualElement::new();
+            x.add_class("imtk-drag-bar");
+            let raw = x.el();
+            x.set_generate_visual_content(move |p: &mut Painter, r: Rect| paint_drawn(raw, p, r));
+            let at = move |pos: Vec2| {
+                let w = raw.layout().w.max(1.0);
+                raw.set_user_value("frac", (pos.x / w).clamp(0.0, 1.0) as f64);
+                raw.set_user_value("changed", true);
+            };
+            x.register_callback(EventType::PointerDown, move |ev| {
+                if ev.button != 0 {
+                    return;
+                }
+                if let Some(p) = raw.panel() {
+                    p.capture_pointer(raw);
+                }
+                raw.set_user_value("drag", true);
+                raw.set_user_value("press", true);
+                at(ev.local_position);
+                ev.stop_propagation();
+            });
+            x.register_callback(EventType::PointerMove, move |ev| {
+                if raw.user_value("drag").and_then(|v| v.as_bool()) == Some(true) {
+                    at(ev.local_position);
+                }
+            });
+            x.register_callback(EventType::PointerUp, move |_| {
+                raw.set_user_value("drag", false);
+                if let Some(p) = raw.panel() {
+                    p.release_pointer(raw);
+                }
+            });
+            x.upcast()
+        })?;
+        e.set_style("height", &form::px(height.max(1.0)));
+        DRAW_FNS.with(|m| m.borrow_mut().insert(e.handle(), Rc::new(draw)));
+        e.mark_dirty_repaint();
+        if !super::changed(e) {
+            return None;
+        }
+        let frac = e.user_value("frac").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let press = e.user_value("press").and_then(|v| v.as_bool()) == Some(true);
+        e.set_user_value("press", false);
+        Some((frac, press))
+    }
+
+    /// A small button (`text`, or a "more" mark when empty) that opens a menu of `items` ("" = separator). Returns
+    /// the picked index.
+    pub fn menu_button(id: &str, text: &str, tooltip: &str, items: &[&str]) -> Option<usize> {
+        if !active() {
+            return None;
+        }
+        let t = text.to_string();
+        let b = take(K_MENU_BUTTON, id, &move || {
+            let x = Label::new(&t);
+            x.add_class("imtk-menu-button");
+            let raw = x.el();
+            if t.is_empty() {
+                // A vertical "more" mark.
+                x.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
+                    let c = raw.style().color;
+                    for i in -1..=1 {
+                        let y = r.h * 0.5 - 1.0 + i as f32 * 4.0;
+                        p.fill_rect(Rect::new(r.w * 0.5 - 1.0, y, 2.0, 2.0), c, Some(&[1.0; 4]));
+                    }
+                });
+            }
+            x.register_callback(EventType::PointerDown, move |ev| {
+                if ev.button != 0 {
+                    return;
+                }
+                let Some(panel) = raw.panel() else { return };
+                let items = COMBO_MENUS.with(|m| m.borrow().get(&raw.handle()).cloned()).unwrap_or_default();
+                if items.is_empty() {
+                    return;
+                }
+                let wb = raw.world_bound();
+                uitk::show_menu(&panel, Vec2::new(wb.x, wb.bottom() + 1.0), items, 120.0);
+                ev.stop_propagation();
+            });
+            x.upcast()
+        })?;
+        if b.tooltip() != tooltip {
+            b.set_tooltip(tooltip);
+        }
+        let pick =
+            if super::changed(b) { b.user_value("pick").and_then(|v| v.as_u64()).map(|v| v as usize) } else { None };
+        let menu = items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if s.is_empty() {
+                    return MenuItem::separator();
+                }
+                MenuItem {
+                    text: s.to_string(),
+                    action: Some(Rc::new(move || {
+                        b.set_user_value("pick", i as u64);
+                        b.set_user_value("changed", true);
+                    })),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        COMBO_MENUS.with(|m| m.borrow_mut().insert(b.handle(), menu));
+        pick
     }
 }
