@@ -700,6 +700,11 @@ impl Canvas {
         self.panel.as_ref()
     }
     /// Screen pixels per logical pixel of the panel.
+    /// The font size of [`Canvas::add_text`] (the element's style).
+    pub fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }

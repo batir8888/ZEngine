@@ -66,6 +66,14 @@ impl Default for SGNode {
     }
 }
 
+/// A group of nodes on the canvas: a titled frame around them that moves them together.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SGGroup {
+    pub id: i32,
+    pub title: String,
+    pub nodes: Vec<i32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SGEdge {
     pub from_node: i32,
@@ -128,6 +136,8 @@ pub struct ShaderGraph {
     pub keywords: Vec<SGKeyword>,
     pub nodes: Vec<SGNode>,
     pub edges: Vec<SGEdge>,
+    pub groups: Vec<SGGroup>,
+    /// The next id of a node or group.
     pub next_id: i32,
 }
 
@@ -143,6 +153,7 @@ impl Default for ShaderGraph {
             keywords: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
+            groups: Vec::new(),
             next_id: 1,
         }
     }
@@ -642,6 +653,37 @@ impl ShaderGraph {
     pub fn remove_node(&mut self, id: i32) {
         self.nodes.retain(|n| n.id != id);
         self.edges.retain(|e| e.from_node != id && e.to_node != id);
+        self.ungroup_nodes(&[id]);
+    }
+
+    /// A new group of `nodes` (out of the groups they were in); its id.
+    pub fn add_group(&mut self, title: &str, nodes: &[i32]) -> i32 {
+        self.ungroup_nodes(nodes);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.groups.push(SGGroup { id, title: title.to_owned(), nodes: nodes.to_vec() });
+        id
+    }
+
+    /// Takes `nodes` out of their groups; groups left empty go.
+    pub fn ungroup_nodes(&mut self, nodes: &[i32]) {
+        for g in &mut self.groups {
+            g.nodes.retain(|n| !nodes.contains(n));
+        }
+        self.groups.retain(|g| !g.nodes.is_empty());
+    }
+
+    pub fn group(&self, id: i32) -> Option<&SGGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn group_mut(&mut self, id: i32) -> Option<&mut SGGroup> {
+        self.groups.iter_mut().find(|g| g.id == id)
+    }
+
+    /// The group a node is in.
+    pub fn group_of(&self, node: i32) -> Option<&SGGroup> {
+        self.groups.iter().find(|g| g.nodes.contains(&node))
     }
 
     pub fn input_edge(&self, node: i32, port: i32) -> Option<&SGEdge> {
@@ -781,7 +823,7 @@ impl ShaderGraph {
             .collect();
         let edges: Vec<Json> =
             self.edges.iter().map(|e| json!([e.from_node, e.from_port, e.to_node, e.to_port])).collect();
-        json!({
+        let mut j = json!({
             "format": if self.subgraph { "zengine.shadersubgraph" } else { "zengine.shadergraph" },
             "version": 1,
             "target": self.target,
@@ -792,7 +834,14 @@ impl ShaderGraph {
             "keywords": kws,
             "nodes": nodes,
             "edges": edges,
-        })
+        });
+        // Graphs without groups keep the C++ layout.
+        if !self.groups.is_empty() {
+            let groups: Vec<Json> =
+                self.groups.iter().map(|g| json!({"id": g.id, "title": g.title, "nodes": g.nodes})).collect();
+            j["groups"] = Json::Array(groups);
+        }
+        j
     }
 
     /// Reads a .shadergraph / .shadersubgraph document; None when it is not one.
@@ -853,6 +902,15 @@ impl ShaderGraph {
                 let i = |k: usize| get_i32(&a[k]).unwrap_or(0);
                 g.edges.push(SGEdge { from_node: i(0), from_port: i(1), to_node: i(2), to_port: i(3) });
             }
+        }
+        for gr in items(j.get("groups")) {
+            let group = SGGroup {
+                id: value_i32(gr, "id", 0),
+                title: value_str(gr, "title", "Group"),
+                nodes: items(gr.get("nodes")).iter().filter_map(get_i32).collect(),
+            };
+            g.next_id = g.next_id.max(group.id + 1);
+            g.groups.push(group);
         }
         Some(g)
     }
