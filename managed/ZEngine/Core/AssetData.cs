@@ -68,7 +68,29 @@ namespace ZEngine
         public void RecalculateBounds() { }
     }
 
-    public sealed class Texture2D : AssetObject
+    // Base of textures. The statics are the renderer's texture memory in bytes and its mipmap streaming counters
+    // (QualitySettings.streamingMipmapsActive), as of the last view drawn.
+    public abstract class Texture : AssetObject
+    {
+        static ulong Counter(int i)
+        {
+            var parts = Native.ServiceString("render.textureMemory").Split(' ');
+            return i < parts.Length && ulong.TryParse(parts[i], out var v) ? v : 0;
+        }
+        // Textures with Streaming Mipmaps on the GPU, and of them the ones not yet at their target level.
+        public static ulong streamingTextureCount => Counter(0);
+        public static ulong streamingTexturePendingLoadCount => Counter(1);
+        // Uploads of streamed textures with new mip levels so far.
+        public static ulong streamingMipmapUploadCount => Counter(2);
+        // All textures as they are on the GPU.
+        public static ulong currentTextureMemory => Counter(3);
+        // Streamed textures at the levels their objects need (plus the others), before and after the budget.
+        public static ulong desiredTextureMemory => Counter(4);
+        public static ulong targetTextureMemory => Counter(5);
+        public static ulong nonStreamingTextureMemory => Counter(6);
+    }
+
+    public sealed class Texture2D : Texture
     {
         public int width { get; private set; }
         public int height { get; private set; }

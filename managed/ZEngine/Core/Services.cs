@@ -269,6 +269,25 @@ namespace ZEngine
             get => (int)Native.ServiceFloat("app.getVSync", "", 1f);
             set => Native.Service("app.setVSync", "", "", value);
         }
+
+        // Mipmap streaming of textures imported with Streaming Mipmaps (Project Settings > Texture Streaming): the GPU
+        // holds the mip levels their objects need, within the budget of all texture memory (megabytes), dropping at
+        // most streamingMipmapsMaxLevelReduction levels of a texture.
+        public static bool streamingMipmapsActive
+        {
+            get => Native.ServiceFloat("quality.getStreaming", "active") != 0f;
+            set => Native.Service("quality.setStreaming", "active", "", value ? 1f : 0f);
+        }
+        public static float streamingMipmapsMemoryBudget
+        {
+            get => Native.ServiceFloat("quality.getStreaming", "budget", 512f);
+            set => Native.Service("quality.setStreaming", "budget", "", value);
+        }
+        public static int streamingMipmapsMaxLevelReduction
+        {
+            get => (int)Native.ServiceFloat("quality.getStreaming", "maxReduction", 2f);
+            set => Native.Service("quality.setStreaming", "maxReduction", "", value);
+        }
     }
 
     // Screenshots of the game view.

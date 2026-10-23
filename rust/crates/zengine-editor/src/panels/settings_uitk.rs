@@ -813,6 +813,30 @@ impl EditorApp {
         );
         f.end();
 
+        // Mipmap streaming: textures imported with Streaming Mipmaps keep the levels their objects need on the GPU.
+        f.begin_section("Texture Streaming", false);
+        f.bool(
+            "Streaming mipmaps",
+            |a| a.engine.settings().texture_streaming,
+            |a, v| a.engine.settings_mut().texture_streaming = v,
+        );
+        f.number(
+            "Memory budget (MB)",
+            false,
+            |a| a.engine.settings().streaming_budget_mb as f64,
+            |a, v| a.engine.settings_mut().streaming_budget_mb = v.clamp(0.0, 1048576.0) as f32,
+        );
+        f.range(
+            "Max level reduction",
+            0.0,
+            7.0,
+            |a| a.engine.settings().streaming_max_level_reduction as f32,
+            |a, v| a.engine.settings_mut().streaming_max_level_reduction = v.round() as i32,
+            true,
+        );
+        f.note("For textures with Streaming Mipmaps in their import settings; the budget counts all textures.");
+        f.end();
+
         // The graphics APIs the game tries, in order (the editor's own are in Preferences).
         f.begin_section("Graphics APIs", false);
         f.text_in(

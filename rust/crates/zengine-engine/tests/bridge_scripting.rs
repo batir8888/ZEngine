@@ -2268,6 +2268,12 @@ public class ServiceProbe : MonoBehaviour
         new GameObject("Required:" + (GetComponent<Rigidbody>() != null));
         new GameObject("Product:" + Application.productName + ":" + (Application.persistentDataPath.Length > 0));
         var pad = Gamepad.isConnected;   // must not throw without a controller
+        QualitySettings.streamingMipmapsActive = true;
+        QualitySettings.streamingMipmapsMemoryBudget = 128f;
+        QualitySettings.streamingMipmapsMaxLevelReduction = 3;
+        new GameObject("Streaming:" + QualitySettings.streamingMipmapsActive + ":" + QualitySettings.streamingMipmapsMemoryBudget
+                       + ":" + QualitySettings.streamingMipmapsMaxLevelReduction + ":" + Texture.currentTextureMemory
+                       + ":" + Texture.streamingTextureCount);
     }
 }
 "#,
@@ -2277,12 +2283,20 @@ public class ServiceProbe : MonoBehaviour
     host(e, "ServiceHost", "ServiceProbe");
     assert!(e.enter_play());
     tick(e, 3, DT);
-    for n in ["Prefs:42:Ada Lovelace:0.25:False:7", "Required:True", "Product:SmokeProject:True"] {
+    // No renderer lent here: the texture memory counters read 0.
+    let streaming = "Streaming:True:128:3:0:0";
+    for n in ["Prefs:42:Ada Lovelace:0.25:False:7", "Required:True", "Product:SmokeProject:True", streaming] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     assert!(!e.debug_lines().is_empty());
     assert_eq!(e.target_frame_rate.get(), 144.0);
     assert!(e.cursor_visible.get() == 0 && e.cursor_lock.get() == 1);
+    {
+        let mut s = e.settings_mut();
+        let ts = s.texture_streaming().expect("streaming on");
+        assert_eq!((ts.budget_mb, ts.max_level_reduction), (128.0, 3));
+        s.texture_streaming = false;
+    }
     let prefs_file = e.persistent_data_path().join("prefs.json");
     assert!(prefs_file.exists());
     e.exit_play();

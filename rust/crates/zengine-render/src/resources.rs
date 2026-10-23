@@ -63,6 +63,25 @@ impl<A, G> Default for Cache<A, G> {
 }
 
 impl<A, G> Cache<A, G> {
+    /// The GPU copy of `asset`, if there is one.
+    pub fn get(&self, asset: &Arc<A>) -> Option<Arc<G>> {
+        self.map.get(&(Arc::as_ptr(asset) as usize)).filter(|(w, _)| w.strong_count() > 0).map(|(_, g)| g.clone())
+    }
+    /// Sets (or replaces) the GPU copy of `asset`.
+    pub fn insert(&mut self, asset: &Arc<A>, g: Arc<G>) {
+        self.map.insert(Arc::as_ptr(asset) as usize, (Arc::downgrade(asset), g));
+    }
+    /// Drops the GPU copy of the asset at address `key`.
+    pub fn remove_key(&mut self, key: usize) {
+        self.map.remove(&key);
+    }
+    pub fn contains_key(&self, key: usize) -> bool {
+        self.map.get(&key).is_some_and(|(w, _)| w.strong_count() > 0)
+    }
+    /// The GPU copies by asset address.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Arc<G>)> {
+        self.map.iter().map(|(k, (_, g))| (*k, g))
+    }
     pub fn get_or(&mut self, asset: &Arc<A>, make: impl FnOnce() -> Option<G>) -> Option<Arc<G>> {
         let key = Arc::as_ptr(asset) as usize;
         if let Some((w, g)) = self.map.get(&key)
@@ -153,9 +172,70 @@ pub fn upload_texture(
     if tex.width <= 0 || tex.height <= 0 {
         return None;
     }
-    let (w, h) = (tex.width as u32, tex.height as u32);
-    let compressed = tex.format != TextureFormat::Rgba8 && !tex.mips.is_empty();
-    let (format, srgb_format, levels): (wgpu::TextureFormat, wgpu::TextureFormat, Vec<Vec<u8>>) = if compressed {
+    let generated = generate_mips(tex);
+    upload_levels(device, queue, tex, &texture_levels(tex, &generated), 0, view_formats)
+}
+
+fn is_compressed(tex: &Texture) -> bool {
+    tex.format != TextureFormat::Rgba8 && !tex.mips.is_empty()
+}
+
+/// The mipmaps made for an RGBA8 texture, levels 1.. (none for compressed textures, which carry theirs, or without
+/// mipmaps).
+pub fn generate_mips(tex: &Texture) -> Vec<Vec<u8>> {
+    let (w, h) = (tex.width.max(0) as usize, tex.height.max(0) as usize);
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if is_compressed(tex) || !tex.mipmaps || tex.rgba.len() < w * h * 4 {
+        return out;
+    }
+    let (mut lw, mut lh) = (w, h);
+    while lw > 1 || lh > 1 {
+        let (next, nw, nh) = zengine_assets::import::next_mip(out.last().unwrap_or(&tex.rgba), lw, lh, tex.srgb);
+        out.push(next);
+        lw = nw;
+        lh = nh;
+    }
+    out
+}
+
+/// The mip chain of `tex`, level 0 first: its compressed levels, or the image and `generated` ([`generate_mips`]).
+pub fn texture_levels<'a>(tex: &'a Texture, generated: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+    if is_compressed(tex) {
+        tex.mips.iter().map(Vec::as_slice).collect()
+    } else {
+        std::iter::once(tex.rgba.as_slice()).chain(generated.iter().map(Vec::as_slice)).collect()
+    }
+}
+
+/// GPU memory of a texture with all its mip levels.
+pub fn texture_bytes(t: &wgpu::Texture) -> u64 {
+    let f = t.format();
+    let (bw, bh) = f.block_dimensions();
+    let block = f.block_copy_size(None).unwrap_or(4) as u64;
+    (0..t.mip_level_count())
+        .map(|l| {
+            let (w, h) = ((t.width() >> l).max(1), (t.height() >> l).max(1));
+            w.div_ceil(bw) as u64 * h.div_ceil(bh) as u64 * block * t.depth_or_array_layers() as u64
+        })
+        .sum()
+}
+
+/// Uploads levels `top..` of `tex` (`levels` starts at level `top`): a texture the size of level `top` (mipmap
+/// streaming).
+pub fn upload_levels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &Texture,
+    levels: &[&[u8]],
+    top: u32,
+    view_formats: bool,
+) -> Option<GpuTexture> {
+    if tex.width <= 0 || tex.height <= 0 || levels.is_empty() {
+        return None;
+    }
+    let (w, h) = (((tex.width as u32) >> top).max(1), ((tex.height as u32) >> top).max(1));
+    let compressed = is_compressed(tex);
+    let (format, srgb_format) = if compressed {
         if !device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
             return None;
         }
@@ -163,24 +243,12 @@ pub fn upload_texture(
         (
             if bc3 { wgpu::TextureFormat::Bc3RgbaUnorm } else { wgpu::TextureFormat::Bc1RgbaUnorm },
             if bc3 { wgpu::TextureFormat::Bc3RgbaUnormSrgb } else { wgpu::TextureFormat::Bc1RgbaUnormSrgb },
-            tex.mips.clone(),
         )
     } else {
-        if tex.rgba.len() < (w * h * 4) as usize {
+        if levels[0].len() < (w * h * 4) as usize {
             return None;
         }
-        let mut levels = vec![tex.rgba.clone()];
-        if tex.mipmaps {
-            let (mut lw, mut lh) = (w as usize, h as usize);
-            while lw > 1 || lh > 1 {
-                let (next, nw, nh) =
-                    zengine_assets::import::next_mip(levels.last().expect("level 0"), lw, lh, tex.srgb);
-                levels.push(next);
-                lw = nw;
-                lh = nh;
-            }
-        }
-        (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb, levels)
+        (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb)
     };
     let own = if tex.srgb { srgb_format } else { format };
     let (format, srgb_format) = if view_formats { (format, srgb_format) } else { (own, own) };

@@ -26,5 +26,7 @@ pub mod vfx;
 
 pub use capture::FrameEvent;
 pub use gpu::{Gpu, GraphicsApi};
-pub use renderer::{DrawMode, Renderer, RendererStats, UiBatch, UiDrawData, UiVertex, ViewParams};
+pub use renderer::{
+    DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDrawData, UiVertex, ViewParams,
+};
 pub use target::RenderTarget;
