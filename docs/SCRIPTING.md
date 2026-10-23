@@ -492,8 +492,8 @@ cs.Dispatch(k, 1024 / 64, 1, 1);
 экземпляра), `instance_index`, `primitive_index`, `barycentrics`, `front_face` и матрицы экземпляра. Скиннинговые меши
 попадают в структуру в текущей позе (Automatic — при каждом `Build()`, Manual — при `UpdateInstanceTransform`),
 террейны — своей сеткой высот; ядер трассировки на HLSL и шейдеров `.raytrace` нет. Вычислительные шейдеры
-и трассировка работают в коде кадра (Awake, Start, Update, `[ExecuteAlways]`), но не в окнах и меню редактора и не
-в колбэках отрисовки.
+и трассировка работают в коде кадра (Awake, Start, Update, `[ExecuteAlways]`) и в редакторном коде (EditorWindow,
+MenuItem, инспекторы, оверлеи), но не в колбэках отрисовки.
 
 ### Shader Graph
 

@@ -967,7 +967,7 @@ impl EditorApp {
         });
         self.sync_service_mirror();
         super::begin_gui_pass();
-        let r = e.scripts().call(&cmd);
+        let r = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
         end_scene_gui();
         // The GUI box shows while the script draws into it; the pointer over it belongs to the box, not to the handles.
         let (gui_used, draws) = SCENE.with(|s| {

@@ -365,7 +365,7 @@ impl EditorApp {
                     b.imgui(move |a| {
                         a.begin_script_gui_pass();
                         let cmd = serde_json::json!({"cmd": "settingsGUI", "index": index, "search": ""});
-                        a.engine.scripts().call(&cmd);
+                        a.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
                         a.end_script_gui_pass();
                     });
                     b.end();

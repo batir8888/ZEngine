@@ -738,9 +738,10 @@ impl EditorApp {
         });
     }
 
-    pub(crate) fn script_call(&self, cmd: &Json) -> Json {
+    /// A call into the scripts, with the renderer lent to them ([`EditorApp::with_scripts_renderer`]).
+    pub(crate) fn script_call(&mut self, cmd: &Json) -> Json {
         self.sync_service_mirror();
-        self.engine.scripts().call(cmd)
+        self.with_scripts_renderer(|a| a.engine.scripts().call(cmd))
     }
 
     // ------------------------------------------------------------------ menus
@@ -1430,11 +1431,11 @@ impl EditorApp {
         let mut cmd = json!({"cmd": "inspectorGUI", "type": ty, "targets": targets});
         self.sync_service_mirror();
         begin_gui_pass();
-        let mut r = self.engine.scripts().call(&cmd);
+        let mut r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
         if r.get("multi").and_then(Json::as_bool) == Some(false) {
             // An editor without [CanEditMultipleObjects].
             cmd["targets"] = json!([first]);
-            r = self.engine.scripts().call(&cmd);
+            r = self.with_scripts_renderer(|a| a.engine.scripts().call(&cmd));
         }
         end_gui_pass();
         if let Some(changes) = r.get("changes") {
