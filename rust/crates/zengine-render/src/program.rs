@@ -310,8 +310,10 @@ thread_local! {
     static SHIPPED_MISSES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Adds a folder of precompiled SPIR-V (a build's `Library/ShaderCache`), searched before the user's cache.
+/// Adds a folder of precompiled SPIR-V (a build's `Library/ShaderCache`), searched before the user's cache, and
+/// its manifest of shader variants (see [`crate::precompile::shipped_variant`]).
 pub fn add_shipped_cache(dir: PathBuf) {
+    crate::precompile::load_manifest(&dir);
     let mut s = SHIPPED.write().unwrap_or_else(|e| e.into_inner());
     if !s.contains(&dir) {
         s.push(dir);
@@ -319,6 +321,7 @@ pub fn add_shipped_cache(dir: PathBuf) {
 }
 
 pub fn remove_shipped_cache(dir: &Path) {
+    crate::precompile::unload_manifest(dir);
     SHIPPED.write().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
 }
 

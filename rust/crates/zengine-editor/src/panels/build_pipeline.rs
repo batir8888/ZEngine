@@ -5,8 +5,8 @@
 //! `asset_tools_uitk`).
 //!
 //! Layout of a build: `<Product>[.exe]` (the player), `managed/`, `dotnet/` (the .NET runtime, so players need no
-//! .NET install), `dxc/` (the player compiles the shader variants missing from its precompiled ones with DXC at
-//! run time), `fonts/` (when the editor has one), `Assets/`, `Packages/<name>/`, `Library/Imported/`,
+//! .NET install), `dxc/` (development builds only: the shader compiler, for shaders the build did not precompile),
+//! `fonts/` (when the editor has one), `Assets/`, `Packages/<name>/`, `Library/Imported/`,
 //! `Library/ShaderCache/` (the precompiled shaders: built-in programs, the variants the materials use, compute
 //! kernels), `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
@@ -393,8 +393,9 @@ impl EditorApp {
             let _ = zengine_core::files::write_text_file(&boot, "{\n  \"server\": true\n}\n");
             put(&mut r, &boot, "boot.json");
             r.warnings.push("Dedicated server build: textures, audio clips and fonts are not included".into());
-        } else {
-            // The player compiles the HLSL shaders on first use with the DirectX Shader Compiler shipped next to it.
+        } else if development {
+            // Development builds carry the DirectX Shader Compiler for shaders the build did not precompile (a
+            // release player draws with its precompiled variants only).
             match self.build_dxc_dir() {
                 Some(dxc) => {
                     // The executable and its libraries: bin/<arch> of the Windows release, bin + lib on Linux
@@ -507,15 +508,21 @@ impl EditorApp {
             let mut db = self.db();
             let assets: Vec<(String, AssetType)> =
                 db.all().iter().map(|x| (x.guid.to_string(), x.asset_type)).collect();
-            let (mut materials, mut compute) = (Vec::new(), Vec::new());
+            let (mut materials, mut shader_refs, mut compute) = (Vec::new(), Vec::new(), Vec::new());
             for (guid, ty) in assets {
                 match ty {
                     AssetType::Material => materials.extend(db.load_material(&guid)),
+                    AssetType::Shader => {
+                        let path = db.path_from_ref(&guid);
+                        if path.ends_with(".shader") || path.ends_with(".shadergraph") {
+                            shader_refs.push(guid);
+                        }
+                    }
                     AssetType::ComputeShader => compute.push(guid),
                     _ => {}
                 }
             }
-            let shaders = zengine_render::precompile::precompile(&mut db, &staging, &materials, &compute);
+            let shaders = zengine_render::precompile::precompile(&mut db, &staging, &materials, &shader_refs, &compute);
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.
             for f in std::fs::read_dir(&staging).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
@@ -527,7 +534,8 @@ impl EditorApp {
                 let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 put(&mut r, f, &format!("Library/ShaderCache/{name}"));
             }
-            r.warnings.extend(shaders.errors.iter().map(|e| format!("Shader: {e}")));
+            let note = if development { "" } else { " (a release build has no shader compiler: not drawn)" };
+            r.warnings.extend(shaders.errors.iter().map(|e| format!("Shader{note}: {e}")));
             (r.shader_variants, r.stripped_variants) = (shaders.variants, shaders.stripped);
             log_info!(
                 "Build: {} shader stages precompiled ({} variants, {} stripped)",

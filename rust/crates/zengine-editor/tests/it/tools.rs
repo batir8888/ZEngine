@@ -328,6 +328,7 @@ fn player_build_copies_the_game_incrementally() {
     assert!(out.join("managed").join("ZEngine.dll").is_file());
     assert!(!out.join("managed").join("Microsoft.CodeAnalysis.dll").exists(), "Roslyn is editor-only");
     assert!(!out.join("managed").join("ZEngine.pdb").exists(), "no symbols outside development builds");
+    assert!(!out.join("dxc").exists(), "no shader compiler outside development builds");
     // The .NET runtime goes along: hostfxr, the newest accepted framework and the license, not the muxer.
     let dotnet = out.join("dotnet");
     assert!(dotnet.join("host/fxr/10.0.5").join(HOSTFXR).is_file());
