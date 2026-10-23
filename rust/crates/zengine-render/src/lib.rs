@@ -28,5 +28,6 @@ pub use capture::FrameEvent;
 pub use gpu::{Gpu, GraphicsApi};
 pub use renderer::{
     DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDrawData, UiVertex, ViewParams,
+    VirtualTextureStats,
 };
 pub use target::RenderTarget;
