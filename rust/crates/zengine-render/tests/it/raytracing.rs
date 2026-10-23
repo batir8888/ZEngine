@@ -520,3 +520,179 @@ fn skinned_meshes_and_terrains_are_traced() {
         assert!((g - w).abs() < 0.02, "{got:?} vs {want:?}");
     }
 }
+
+/// The WGSL tracer of [`TRACE`] in HLSL (inline ray tracing as in Unity: `RayQuery`, `TraceRayInline`).
+const TRACE_HLSL: &str = "#pragma kernel Trace
+RaytracingAccelerationStructure scene;
+StructuredBuffer<float2> origins;
+RWStructuredBuffer<float4> hits;
+float origin_z;
+uint mask;
+uint count;
+
+[numthreads(8, 1, 1)]
+void Trace(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    RayDesc ray;
+    ray.Origin = float3(origins[id.x], origin_z);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0.0;
+    ray.TMax = 1000.0;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
+    q.Proceed();
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        hits[id.x] = float4(q.CommittedRayT(), (float)q.CommittedInstanceID(), (float)q.CommittedInstanceIndex(), 1.0);
+    } else {
+        hits[id.x] = float4(-1.0, 0.0, 0.0, 0.0);
+    }
+}
+";
+
+/// HLSL kernels with ray queries (passed to the device as SPIR-V on Vulkan, DXIL on DX12) hit what the WGSL ones
+/// hit, custom ids and masks included.
+#[test]
+fn hlsl_ray_queries_match_wgsl() {
+    register_builtin_components();
+    let Some(mut r) = rt_renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    let wgsl = compute(&mut db, dir.path(), "Trace", TRACE);
+    let hlsl = compute(&mut db, dir.path(), "TraceHlsl", TRACE_HLSL);
+    let kw = r.compute_find_kernel(&mut db, &wgsl, "Trace");
+    let kh = r.compute_find_kernel(&mut db, &hlsl, "Trace");
+    assert_eq!((kw, kh), (0, 0), "{}", r.shader_error("Assets/TraceHlsl.compute"));
+    assert_eq!(r.compute_thread_group_size(&mut db, &hlsl, kh), Some([8, 1, 1]));
+
+    let mut scene = Scene::new();
+    let cube = object(
+        &mut scene,
+        "builtin:Cube",
+        Vec3::new(0.0, 0.0, 5.0),
+        Vec3::new(20.0, 35.0, 0.0),
+        Vec3::new(1.0, 1.5, 2.0),
+    );
+    let sphere = object(
+        &mut scene,
+        "builtin:Sphere",
+        Vec3::new(3.0, 0.3, 6.0),
+        Vec3::new(0.0, 0.0, 30.0),
+        Vec3::new(2.0, 1.0, 1.0),
+    );
+    let rays: Vec<[f32; 2]> = (0..40).map(|i| [-1.2 + i as f32 * 0.13, 0.2 + (i % 3) as f32 * 0.15]).collect();
+    let origins = r.compute_create_buffer(rays.len() as i32, 8);
+    let hits = r.compute_create_buffer(rays.len() as i32, 16);
+    assert!(r.compute_set_data(origins, bytemuck::cast_slice(&rays), 0));
+    let manual = r.rtas_create(false, 0);
+    r.rtas_add_renderer(&mut db, &mut scene, manual, cube, 0x01, 10);
+    r.rtas_add_renderer(&mut db, &mut scene, manual, sphere, 0x02, 20);
+    assert!(r.rtas_build(&mut db, &mut scene, manual));
+    for mask in [0xFFu32, 0x02] {
+        let w = Tracer { kernel: kw, shader: wgsl.clone(), origins, hits, rays: rays.clone() }
+            .trace(&mut r, &mut db, manual, mask)
+            .unwrap();
+        let h = Tracer { kernel: kh, shader: hlsl.clone(), origins, hits, rays: rays.clone() }
+            .trace(&mut r, &mut db, manual, mask)
+            .expect("the HLSL kernel dispatches");
+        assert!(w.iter().filter(|x| x[3] > 0.5).count() >= 10, "rays hit");
+        for (i, (a, b)) in w.iter().zip(&h).enumerate() {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-4 && a[1] == b[1] && a[2] == b[2] && a[3] == b[3],
+                "ray {i} mask {mask:#x}: WGSL {a:?} HLSL {b:?}"
+            );
+        }
+    }
+}
+
+/// A ray tracing shader (Unity's `.raytrace`): a ray generation shader, a miss and a closest hit shader.
+const RAYTRACE: &str = r#"#pragma max_recursion_depth 1
+RaytracingAccelerationStructure _Scene;
+StructuredBuffer<float2> _Origins;
+RWStructuredBuffer<float4> _Hits;
+
+struct Payload { float4 value; };
+
+[shader("raygeneration")]
+void Shoot()
+{
+    uint i = DispatchRaysIndex().x;
+    RayDesc ray;
+    ray.Origin = float3(_Origins[i], 0.0);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0.0;
+    ray.TMax = 1000.0;
+    Payload p;
+    p.value = 0;
+    TraceRay(_Scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray, p);
+    _Hits[i] = p.value;
+}
+
+[shader("miss")]
+void Miss(inout Payload p)
+{
+    p.value = float4(-1.0, 0.0, 0.0, 0.0);
+}
+
+[shader("closesthit")]
+void Hit(inout Payload p, BuiltInTriangleIntersectionAttributes attr)
+{
+    p.value = float4(RayTCurrent(), (float)InstanceID(), (float)InstanceIndex(), 1.0);
+}
+"#;
+
+/// `.raytrace` shaders run as compute kernels (one per ray generation shader) with TraceRay on ray queries: the
+/// hits match the WGSL tracer's; recursion and any hit shaders are reported.
+#[test]
+fn ray_tracing_shaders_run_as_kernels() {
+    register_builtin_components();
+    let parsed = zengine_render::shader::ComputeShaderAsset::parse(RAYTRACE, "Assets/Shoot.raytrace");
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    assert_eq!(parsed.kernels, ["RayGen_Shoot"]);
+    let recursive = RAYTRACE
+        .replace("p.value = float4(-1.0", "TraceRay(_Scene, 0, 0xFF, 0, 1, 0, (RayDesc)0, p); p.value = float4(-1.0");
+    let bad = zengine_render::shader::ComputeShaderAsset::parse(&recursive, "Assets/Bad.raytrace");
+    assert!(bad.errors.iter().any(|e| e.contains("max recursion depth 1")), "{:?}", bad.errors);
+    let any_hit = RAYTRACE.replace("[shader(\"miss\")]", "[shader(\"anyhit\")]");
+    let bad = zengine_render::shader::ComputeShaderAsset::parse(&any_hit, "Assets/Bad.raytrace");
+    assert!(bad.errors.iter().any(|e| e.contains("anyhit shaders are not supported")), "{:?}", bad.errors);
+
+    let Some(mut r) = rt_renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    files::write_text_file(dir.path().join("Assets/Shoot.raytrace"), RAYTRACE).unwrap();
+    db.refresh();
+    let rts = db.ref_from_path("Assets/Shoot.raytrace");
+    let wgsl = compute(&mut db, dir.path(), "Trace", TRACE);
+    let kernel = r.compute_find_kernel(&mut db, &rts, "RayGen_Shoot");
+    assert_eq!(kernel, 0, "{}", r.shader_error("Assets/Shoot.raytrace"));
+
+    let mut scene = Scene::new();
+    object(&mut scene, "builtin:Cube", Vec3::new(0.0, 0.0, 5.0), Vec3::new(20.0, 35.0, 0.0), Vec3::new(1.0, 1.5, 2.0));
+    object(&mut scene, "builtin:Sphere", Vec3::new(3.0, 0.3, 6.0), Vec3::new(0.0, 0.0, 30.0), Vec3::new(2.0, 1.0, 1.0));
+    let rays: Vec<[f32; 2]> = (0..40).map(|i| [-1.2 + i as f32 * 0.13, 0.2 + (i % 3) as f32 * 0.15]).collect();
+    let origins = r.compute_create_buffer(rays.len() as i32, 8);
+    let hits = r.compute_create_buffer(rays.len() as i32, 16);
+    assert!(r.compute_set_data(origins, bytemuck::cast_slice(&rays), 0));
+    let auto = r.rtas_create(true, u32::MAX);
+    assert!(r.rtas_build(&mut db, &mut scene, auto));
+    let kw = r.compute_find_kernel(&mut db, &wgsl, "Trace");
+    let want = Tracer { kernel: kw, shader: wgsl, origins, hits, rays: rays.clone() }
+        .trace(&mut r, &mut db, auto, 0xFF)
+        .unwrap();
+
+    // As RayTracingShader.Set* / Dispatch do: every kernel, then the dimensions and 8 x 8 thread groups.
+    r.compute_set_buffer(&mut db, &rts, -1, "_Scene", auto);
+    r.compute_set_buffer(&mut db, &rts, -1, "_Origins", origins);
+    r.compute_set_buffer(&mut db, &rts, -1, "_Hits", hits);
+    let dims: [u32; 3] = [rays.len() as u32, 1, 1];
+    r.compute_set_value(&mut db, &rts, "_ZEngineRayDims", bytemuck::cast_slice(&dims));
+    assert!(r.compute_dispatch(&mut db, &rts, kernel, (rays.len() as u32).div_ceil(8), 1, 1));
+    let mut got = vec![[0f32; 4]; rays.len()];
+    assert!(r.compute_get_data(hits, bytemuck::cast_slice_mut(&mut got), 0));
+    assert!(want.iter().filter(|x| x[3] > 0.5).count() >= 10);
+    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+        assert!((a[0] - b[0]).abs() < 1e-4 && a[1..] == b[1..], "ray {i}: WGSL {a:?} .raytrace {b:?}");
+    }
+}

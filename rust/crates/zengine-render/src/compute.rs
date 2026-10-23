@@ -106,7 +106,63 @@ fn wgsl_stage(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<(StageC
     Ok((StageCode { module: wgpu_module, entry: name.to_owned(), bindings, outputs: 0 }, module))
 }
 
+/// A kernel of an HLSL source with ray queries: passthrough to the device ([`crate::passthrough`]).
+fn build_ray_query_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel, String> {
+    let defines = KERNEL_DEFINES.map(str::to_owned);
+    let (stage, reflection) = crate::passthrough::build(gpu, source, path, name, &defines)?;
+    let mut cbuffers = Vec::new();
+    let mut vars = BTreeMap::new();
+    let mut resources = BTreeMap::new();
+    let mut accels = BTreeMap::new();
+    for (binding, rname, kind) in &reflection.resources {
+        match kind {
+            BindKind::Uniform { size } => {
+                for (m, offset, size) in reflection.members.get(rname).into_iter().flatten() {
+                    vars.insert(m.clone(), Var { cbuffer: cbuffers.len(), offset: *offset, size: *size });
+                }
+                cbuffers.push((*binding, *size as usize));
+            }
+            BindKind::Storage { read_only } if !rname.is_empty() => {
+                resources.insert(rname.clone(), (*binding, !read_only));
+            }
+            BindKind::AccelerationStructure => {
+                accels.insert(rname.clone(), *binding);
+            }
+            _ => {}
+        }
+    }
+    let device = &gpu.device;
+    let program = Arc::new(Program::new_compute(device, name, stage));
+    let cs = program.cs.as_ref().expect("compute stage");
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(name),
+        layout: Some(&program.pipeline_layout),
+        module: &cs.module,
+        entry_point: Some(&cs.entry),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(format!("{path}: kernel {name}: {e}"));
+    }
+    Ok(Kernel {
+        name: name.to_owned(),
+        program: Some(program),
+        pipeline: Some(pipeline),
+        group: reflection.group,
+        cbuffers,
+        vars,
+        resources,
+        accels,
+        bound: BTreeMap::new(),
+    })
+}
+
 fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str, wgsl: bool) -> Result<Kernel, String> {
+    if !wgsl && crate::passthrough::uses_ray_queries(source) {
+        return build_ray_query_kernel(gpu, source, path, name);
+    }
     let device = &gpu.device;
     let (stage, module) = if wgsl {
         wgsl_stage(gpu, source, path, name)?
@@ -247,7 +303,8 @@ impl Renderer {
         }
     }
 
-    /// Sets a buffer, or an acceleration structure ([`Renderer::rtas_create`]), of a kernel by name.
+    /// Sets a buffer, or an acceleration structure ([`Renderer::rtas_create`]), of a kernel (negative: of all of
+    /// them) by name.
     pub fn compute_set_buffer(
         &mut self,
         db: &mut AssetDatabase,
@@ -256,10 +313,13 @@ impl Renderer {
         name: &str,
         buffer: i32,
     ) {
-        if let Some(st) = self.compute_state(db, shader_ref)
-            && let Some(k) = usize::try_from(kernel).ok().and_then(|i| st.kernels.get_mut(i))
-        {
-            k.bound.insert(name.to_owned(), buffer);
+        if let Some(st) = self.compute_state(db, shader_ref) {
+            // A negative kernel: every kernel (RayTracingShader.SetBuffer).
+            for (i, k) in st.kernels.iter_mut().enumerate() {
+                if kernel < 0 || i as i32 == kernel {
+                    k.bound.insert(name.to_owned(), buffer);
+                }
+            }
         }
     }
 

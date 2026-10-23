@@ -286,7 +286,7 @@ fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindG
 }
 
 /// FNV-1a over the parts (each followed by a separator).
-fn hash_parts(parts: &[&str]) -> u64 {
+pub(crate) fn hash_parts(parts: &[&str]) -> u64 {
     let mut h = 1469598103934665603u64;
     for p in parts {
         for c in p.bytes() {
@@ -329,6 +329,11 @@ pub fn add_shipped_cache(dir: PathBuf) {
 pub fn remove_shipped_cache(dir: &Path) {
     crate::precompile::unload_manifest(dir);
     SHIPPED.write().unwrap_or_else(|e| e.into_inner()).retain(|d| d != dir);
+}
+
+/// The shader caches of builds in use (searched before the user's cache).
+pub(crate) fn shipped_caches() -> Vec<PathBuf> {
+    SHIPPED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// How many stages this thread compiled (or took from the user's cache) while shipped caches were set: the

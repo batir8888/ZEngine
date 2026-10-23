@@ -1968,6 +1968,7 @@ fn ray_tracing(e: &Engine, root: &Path) {
     // shared one of the compute section).
     let mut rt = zengine_render::Renderer::new(gpu).unwrap();
     write(&root.join("Assets/Shaders/Trace.compute"), TRACE);
+    write(&root.join("Assets/Shaders/Shoot.raytrace"), SHOOT);
     e.db().borrow_mut().refresh();
     write(&root.join("Assets/Scripts/RtProbe.cs"), RT_PROBE);
     rebuild(e);
@@ -1975,7 +1976,7 @@ fn ray_tracing(e: &Engine, root: &Path) {
     assert!(zengine_engine::bridge::lend_renderer(&mut rt, || e.enter_play()));
     zengine_engine::bridge::lend_renderer(&mut rt, || tick(e, 3, DT));
     // Manual: only the far cube (id 42), hit by the second ray at 7.5; automatic: both cubes on layer 9.
-    for n in ["Manual:True:1:-10:75:42", "Auto:2:45:75", "Inline:True:False"] {
+    for n in ["Manual:True:1:-10:75:42", "Auto:2:45:75", "Rts:45:75", "Inline:True:False"] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     e.exit_play();
@@ -2002,6 +2003,29 @@ fn Trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = select(-1.0, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
     hits[id.x] = vec4<f32>(t, f32(hit.instance_custom_data), 0.0, 0.0);
 }
+"#;
+
+const SHOOT: &str = r#"RaytracingAccelerationStructure _Scene;
+RWStructuredBuffer<float4> _Hits;
+struct Payload { float t; };
+[shader("raygeneration")]
+void Shoot()
+{
+    uint i = DispatchRaysIndex().x;
+    RayDesc ray;
+    ray.Origin = float3(i * 2.0, 0, 0);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    Payload p;
+    p.t = 0;
+    TraceRay(_Scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray, p);
+    _Hits[i] = float4(p.t, 0, 0, 0);
+}
+[shader("miss")]
+void Miss(inout Payload p) { p.t = -1; }
+[shader("closesthit")]
+void Hit(inout Payload p, BuiltInTriangleIntersectionAttributes attr) { p.t = RayTCurrent(); }
 "#;
 
 const RT_PROBE: &str = r#"using ZEngine;
@@ -2041,6 +2065,13 @@ public class RtProbe : MonoBehaviour
         cs.Dispatch(k, 1, 1, 1);
         hits.GetData(data);
         new GameObject("Auto:" + auto.GetInstanceCount() + ":" + Tenths(data[0]) + ":" + Tenths(data[4]));
+        // The same rays from a ray tracing shader (.raytrace).
+        var rts = RayTracingShader.Find("Assets/Shaders/Shoot.raytrace");
+        rts.SetAccelerationStructure("_Scene", auto);
+        rts.SetBuffer("_Hits", hits);
+        rts.Dispatch("Shoot", 2, 1, 1);
+        hits.GetData(data);
+        new GameObject("Rts:" + Tenths(data[0]) + ":" + Tenths(data[4]));
         new GameObject("Inline:" + SystemInfo.supportsInlineRayTracing + ":" + SystemInfo.supportsRayTracingShaders);
     }
 }

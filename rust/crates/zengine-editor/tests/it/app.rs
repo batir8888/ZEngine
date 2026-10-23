@@ -398,3 +398,21 @@ fn ray_tracing_project_opened_later_asks_for_a_restart() {
     frames(&mut app, 2); // the dialog draws
     app.shutdown();
 }
+
+/// Create > Shader > Ray Tracing Shader: a template that compiles into its ray generation kernel.
+#[test]
+fn ray_tracing_shader_template_compiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    let path = app.create_shader_asset("Assets", 3);
+    assert!(path.ends_with("NewRayTracingShader.raytrace"), "{path}");
+    let Ok(gpu) = zengine_render::Gpu::headless_ray_tracing() else { return };
+    if !gpu.ray_tracing() {
+        eprintln!("skipped: no ray queries");
+        return;
+    }
+    let mut r = zengine_render::Renderer::new(gpu).unwrap();
+    let mut db = app.db();
+    let rts = db.ref_from_path(&path);
+    assert_eq!(r.compute_find_kernel(&mut db, &rts, "RayGen_RayGen"), 0, "{}", r.shader_error(&path));
+}

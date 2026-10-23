@@ -473,7 +473,8 @@ buffer.GetData(results);
 её рядом с игрой (`dxc/bin/x64`, около 24 МБ). Сцена для лучей — `RayTracingAccelerationStructure` из
 `ZEngine.Rendering`: в режиме Automatic в неё попадают все включённые MeshRenderer, SkinnedMeshRenderer и Terrain на слоях маски (заново при каждом
 `Build()`), в Manual — добавленные `AddInstance(renderer, mask, id)` (положение запоминается при добавлении и
-`UpdateInstanceTransform`). Ядро — на WGSL:
+`UpdateInstanceTransform`). Ядро — на HLSL, как в Unity (`RaytracingAccelerationStructure`, `RayQuery<>`,
+`TraceRayInline`, `Proceed`, `CommittedRayT`, `CommittedInstanceID`...), или на WGSL:
 
 ```wgsl
 #pragma language wgsl
@@ -507,7 +508,16 @@ cs.Dispatch(k, 1024 / 64, 1, 1);
 В попадании есть расстояние `t`, `instance_custom_data` (параметр `id` у `AddInstance`, по умолчанию — номер
 экземпляра), `instance_index`, `primitive_index`, `barycentrics`, `front_face` и матрицы экземпляра. Скиннинговые меши
 попадают в структуру в текущей позе (Automatic — при каждом `Build()`, Manual — при `UpdateInstanceTransform`),
-террейны — своей сеткой высот; ядер трассировки на HLSL и шейдеров `.raytrace` нет. Вычислительные шейдеры
+террейны — своей сеткой высот. HLSL-ядра с лучевыми запросами уходят на устройство как их собрал DXC (SPIR-V на
+Vulkan, DXIL на DX12); ресурсы — буферы и структура ускорения в пространстве регистров 0.
+
+**Шейдеры трассировки** `.raytrace` (Create → Shader → Ray Tracing Shader, `ZEngine.Rendering.RayTracingShader`):
+функции `[shader("raygeneration")]`, `[shader("miss")]` и `[shader("closesthit")]` в одном файле; `TraceRay` вызывает
+closest hit (индекс группы попаданий — номер closest hit в файле) или miss (по индексу), работают `DispatchRaysIndex`,
+`WorldRayOrigin`, `RayTCurrent`, `InstanceID`, `PrimitiveIndex`, `ObjectToWorld3x4` и др. Из C#:
+`rts.SetAccelerationStructure("_Scene", rtas)`, `SetBuffer`, `SetFloat`..., `Dispatch("RayGen", width, height, 1)`.
+Лучи пускаются только из raygeneration (глубина рекурсии 1), геометрия непрозрачная (без any hit и intersection).
+Вычислительные шейдеры
 и трассировка работают в коде кадра (Awake, Start, Update, `[ExecuteAlways]`) и в редакторном коде (EditorWindow,
 MenuItem, инспекторы, оверлеи), но не в колбэках отрисовки.
 

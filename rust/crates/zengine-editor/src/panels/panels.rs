@@ -2429,7 +2429,9 @@ impl EditorApp {
             self.select_new_asset(p);
         }
         if menu::begin_menu("Shader", true) {
-            for (label, kind) in [("Unlit Shader", 0), ("Lit Shader", 1), ("Compute Shader", 2)] {
+            for (label, kind) in
+                [("Unlit Shader", 0), ("Lit Shader", 1), ("Compute Shader", 2), ("Ray Tracing Shader", 3)]
+            {
                 if menu::menu_item(label, None, false, true) {
                     let p = self.create_shader_asset(&folder, kind);
                     self.select_new_asset(p);

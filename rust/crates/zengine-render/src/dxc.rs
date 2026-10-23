@@ -70,13 +70,64 @@ pub fn dxc_path() -> &'static Path {
 /// Compiles `source` (with `#include`s already resolved) to SPIR-V words. `defines` are `NAME` or `NAME=VALUE`.
 /// Errors carry DXC's diagnostics.
 pub fn compile(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
-    compile_args(source, entry, stage, defines, &[])
+    compile_args(source, entry, stage, defines, &[], "vulkan1.1")
 }
 
 /// Like [`compile`], with `-fspv-reflect`: the SPIR-V carries the HLSL semantics of the stage inputs
 /// (UserSemantic decorations). Used only to map vertex inputs; naga does not read this flavour.
 pub fn compile_reflect(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
-    compile_args(source, entry, stage, defines, &["-fspv-reflect"])
+    compile_args(source, entry, stage, defines, &["-fspv-reflect"], "vulkan1.1")
+}
+
+/// A compute kernel with ray queries to SPIR-V (Vulkan 1.2, SPV_KHR_ray_query).
+pub fn compile_ray_query(source: &str, entry: &str, defines: &[String]) -> Result<Vec<u32>, String> {
+    compile_args(source, entry, Stage::Compute, defines, &[], "vulkan1.2")
+}
+
+/// A compute kernel to DXIL (shader model 6.5: ray queries), with DXC's listing (its resource binding table).
+/// Registers are DXC's own (space 0); dxil.dll next to DXC signs the code.
+pub fn compile_dxil(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    if dxc_path().as_os_str().is_empty() {
+        return Err(format!("{entry}: the shader compiler is off (ZENGINE_DXC=off)"));
+    }
+    let dir = std::env::temp_dir().join("zengine-dxc");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = format!("{}-dxil-{n}", std::process::id());
+    let (hlsl, out, lst) =
+        (dir.join(format!("{stem}.hlsl")), dir.join(format!("{stem}.dxil")), dir.join(format!("{stem}.txt")));
+    std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
+    let mut args: Vec<String> =
+        ["-T", "cs_6_5", "-E", entry, "-HV", "2018", "-O3"].iter().map(|s| s.to_string()).collect();
+    args.extend(defines.iter().map(|d| format!("-D{d}")));
+    args.extend([
+        "-Fo".into(),
+        out.to_string_lossy().into_owned(),
+        "-Fc".into(),
+        lst.to_string_lossy().into_owned(),
+        hlsl.to_string_lossy().into_owned(),
+    ]);
+    let mut cmd = std::process::Command::new(dxc_path());
+    cmd.args(&args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let result = run_with_timeout(cmd, Duration::from_secs(120));
+    let _ = std::fs::remove_file(&hlsl);
+    let result = result.map_err(|e| format!("cannot run {}: {e}", dxc_path().display()))?;
+    let (code, listing) = (std::fs::read(&out), std::fs::read_to_string(&lst));
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&lst);
+    let diag = String::from_utf8_lossy(&result.stderr).replace(hlsl.to_string_lossy().as_ref(), "shader");
+    match (code, listing) {
+        (Ok(c), Ok(l)) if result.status.success() && !c.is_empty() => Ok((c, l)),
+        _ => {
+            Err(if diag.trim().is_empty() { format!("dxc failed ({})", result.status) } else { diag.trim().to_owned() })
+        }
+    }
 }
 
 fn compile_args(
@@ -85,6 +136,7 @@ fn compile_args(
     stage: Stage,
     defines: &[String],
     extra: &[&str],
+    env: &str,
 ) -> Result<Vec<u32>, String> {
     if dxc_path().as_os_str().is_empty() {
         return Err(format!("{entry}: the shader compiler is off (ZENGINE_DXC=off)"));
@@ -105,7 +157,7 @@ fn compile_args(
         stage.profile(),
         "-E",
         entry,
-        "-fspv-target-env=vulkan1.1",
+        &format!("-fspv-target-env={env}"),
         "-fvk-use-dx-layout",
         "-HV",
         "2018",

@@ -168,6 +168,19 @@ pub fn precompile(
         if c.wgsl {
             continue; // naga compiles WGSL kernels at run time, without DXC
         }
+        if let Ok(source) = kernel_source(db, &c)
+            && crate::passthrough::uses_ray_queries(&source)
+        {
+            // Ray query kernels: their SPIR-V (Vulkan) and DXIL (DX12) as the device takes them.
+            let defines: Vec<String> = KERNEL_DEFINES.map(str::to_owned).into();
+            for k in &c.kernels {
+                match crate::passthrough::precompile(dir, &source, k, &defines) {
+                    Ok(files) => report.files.extend(files),
+                    Err(e) => report.errors.push(format!("{}: kernel {k}: {e}", c.path)),
+                }
+            }
+            continue;
+        }
         match kernel_source(db, &c) {
             Ok(source) => {
                 let source = Arc::new(source);
