@@ -200,11 +200,14 @@ impl Renderer {
         self.vt.next_offset += pages;
         self.vt.vts.insert(key, vt);
         self.ensure_vt_resources();
-        // The coarsest level always resident: every page falls back to it.
+        // The coarsest level always resident: every page falls back to it. Without a slot for it (every slot
+        // pinned) the texture is not virtual.
         let coarsest = page_key(levels - 1, 0, 0);
-        if let Some(slot) = self.load_tile(key, coarsest) {
-            self.vt.slots[slot as usize].pinned = true;
-        }
+        let Some(slot) = self.load_tile(key, coarsest, true) else {
+            self.vt.vts.remove(&key);
+            return None;
+        };
+        self.vt.slots[slot as usize].pinned = true;
         self.write_page_table(key);
         Some(())
     }
@@ -251,9 +254,11 @@ impl Renderer {
         Some((srgb.clone(), linear.clone(), (*id, buffer.clone())))
     }
 
-    /// Loads page `page` of virtual texture `key` into a free (or the least recently used) cache slot.
-    fn load_tile(&mut self, key: usize, page: u32) -> Option<u32> {
+    /// Loads page `page` of virtual texture `key` into a free (or the least recently used) cache slot; `any` may
+    /// also take a slot used in this update.
+    fn load_tile(&mut self, key: usize, page: u32, any: bool) -> Option<u32> {
         let tick = self.vt.tick;
+        let tex = self.vt.vts.get(&key)?.asset.upgrade()?;
         let slot = match self.vt.slots.iter().position(|s| s.owner.is_none()) {
             Some(s) => s,
             None => {
@@ -262,18 +267,18 @@ impl Renderer {
                     .slots
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| !s.pinned && s.used < tick)
+                    .filter(|(_, s)| !s.pinned && (any || s.used < tick))
                     .min_by_key(|(_, s)| s.used)?;
                 let (owner, old) = self.vt.slots[s].owner.expect("a used slot");
                 if let Some(o) = self.vt.vts.get_mut(&owner) {
                     o.resident.remove(&old);
                     o.dirty = true;
                 }
+                self.vt.slots[s] = SlotUse::default();
                 s
             }
         };
-        let vt = self.vt.vts.get(&key)?;
-        let tex = vt.asset.upgrade()?;
+        let vt = &self.vt.vts[&key];
         let (level, y, x) = (page >> 26, (page >> 13) & 0x1fff, page & 0x1fff);
         let [lw, lh] = vt.level_size(level);
         let data = vt.level_data(&tex, level);
@@ -402,7 +407,7 @@ impl Renderer {
         }
         missing.sort_by_key(|&(k, p)| (std::cmp::Reverse(p >> 26), k, p));
         for (key, page) in missing.into_iter().take(TILES_PER_VIEW) {
-            if self.load_tile(key, page).is_none() {
+            if self.load_tile(key, page, false).is_none() {
                 break;
             }
         }

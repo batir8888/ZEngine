@@ -60,8 +60,9 @@ pub(super) enum StreamHint {
 }
 
 /// Views a request is remembered for: a texture seen close by one view (the Scene view) and far by another (the
-/// Game view) keeps its finer level instead of being uploaded again for every view.
-const WINDOW: usize = 8;
+/// Game view, cameras, the six faces of each realtime reflection probe) keeps its finer level instead of being
+/// uploaded again every frame.
+const WINDOW: usize = 32;
 /// Bytes uploaded per view when loading finer levels (at least one texture).
 const UPLOAD_BYTES: u64 = 16 << 20;
 
