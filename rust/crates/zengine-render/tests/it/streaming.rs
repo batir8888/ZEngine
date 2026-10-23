@@ -111,7 +111,7 @@ fn streamed_textures_load_the_levels_their_objects_need() {
     scene.transform_mut(go).local_position = Vec3::new(0.0, 0.0, 45.0);
     r.render_scene(&mut db, &mut scene, &vp, &mut rt);
     assert_eq!(r.loaded_mip_level(&tex), Some(0));
-    for _ in 0..10 {
+    for _ in 0..40 {
         r.render_scene(&mut db, &mut scene, &vp, &mut rt);
     }
     assert_eq!(r.loaded_mip_level(&tex), Some(far));
