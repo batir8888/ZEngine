@@ -281,7 +281,7 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     if s.starts_with("anim.") {
         return world::animation(e, s, k, v, r);
     }
-    if s.starts_with("shader.") || s.starts_with("render.") {
+    if s.starts_with("shader.") || s.starts_with("render.") || s.starts_with("vfx.") {
         return world::rendering(e, s, k, v, r);
     }
     if s.starts_with("nav.") {

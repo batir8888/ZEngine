@@ -1,5 +1,5 @@
 //! `engine_call` services of the world systems: tilemaps ("tile."), 2D physics ("p2d."), animation playables
-//! ("anim."), shaders and renderers ("shader.", "render."), navigation ("nav.").
+//! ("anim."), shaders and renderers ("shader.", "render.", "vfx."), navigation ("nav.").
 
 use serde_json::json;
 use zengine_core::{Json, ObjectId, log_info};
@@ -482,6 +482,47 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
                 q.push(id);
             }
             r.num(1.0)
+        }
+        // VisualEffect: events (SendEvent, Play, Stop), Reinit, and exposed property values ("x y z w"; get falls back
+        // to the graph's default; has answers whether the graph exposes the property).
+        "vfx.event" | "vfx.reinit" | "vfx.set" | "vfx.reset" => {
+            let mut scene = e.scene().borrow_mut();
+            let Some(ve) = scene.get_as_mut::<zengine_scene::components::VisualEffect>(id_of(k)) else { return 0 };
+            match s {
+                "vfx.event" => ve.send_event(v),
+                "vfx.reinit" => ve.reinits += 1,
+                "vfx.set" => {
+                    let (prop, rest) = v.split_once(' ').unwrap_or((v, ""));
+                    let mut x = [0.0f32; 4];
+                    scan_f32(rest, &mut x);
+                    if !ve.property_overrides.is_object() {
+                        ve.property_overrides = Json::Object(Default::default());
+                    }
+                    ve.property_overrides[prop] = Json::from(x.map(|f| f as f64).to_vec());
+                }
+                _ => {
+                    if let Some(o) = ve.property_overrides.as_object_mut() {
+                        o.remove(v);
+                    }
+                }
+            }
+            r.num(1.0)
+        }
+        "vfx.get" | "vfx.has" => {
+            let scene = e.scene().borrow();
+            let Some(ve) = scene.get_as::<zengine_scene::components::VisualEffect>(id_of(k)) else { return 0 };
+            let db = e.db().borrow();
+            let path = db.path_from_ref(&ve.visual_effect_asset);
+            let graph = zengine_core::files::read_text_file(db.absolute_path(&path))
+                .ok()
+                .and_then(|t| serde_json::from_str::<Json>(&t).ok())
+                .and_then(|j| zengine_render::vfx::VfxAsset::from_json(&j));
+            let exposed = graph.as_ref().and_then(|g| g.properties.iter().find(|p| p.name == v));
+            if s == "vfx.has" {
+                return r.num(if exposed.is_some() { 1.0 } else { 0.0 });
+            }
+            let value = ve.overrides().get(v).copied().or(exposed.map(|p| p.value)).unwrap_or([0.0; 4]);
+            r.str(&value.map(|f| f.to_string()).join(" "))
         }
         // ReflectionProbe.RenderProbe: a Via Scripting probe draws its cubemap again; the request count.
         "render.probeRender" => {

@@ -418,6 +418,15 @@ public class CameraProbe : MonoBehaviour
         new GameObject("Cam7:" + light2d.lightType + ":" + light2d.pointLightOuterRadius + ":" + light2d.targetSortingLayers
                        + ":" + caster.castsShadows + ":" + caster.selfShadows
                        + ":" + (light2d.GetComponent<ZEngine.Rendering.Universal.ShadowCaster2D>() == caster));
+        var vfx = new GameObject("Vfx").AddComponent<ZEngine.VFX.VisualEffect>();
+        vfx.SetFloat("Rate", 25f);
+        vfx.SetVector3("Wind", new Vector3(1f, 2f, 3f));
+        vfx.SendEvent("Boom");
+        vfx.Play();
+        vfx.Reinit();
+        vfx.playRate = 2f;
+        new GameObject("Cam8:" + vfx.GetFloat("Rate") + ":" + vfx.GetVector3("Wind").z + ":" + vfx.HasFloat("Rate") + ":" + vfx.playRate
+                       + ":" + vfx.initialEventName + ":" + (vfx.GetComponent<ZEngine.VFX.VisualEffect>() == vfx));
     }
 }
 "#;
@@ -439,6 +448,7 @@ fn cameras(e: &Engine, root: &Path) {
         "Cam5:False:True",
         "Cam6:ViaScripting:5:True:1:2:True:6",
         "Cam7:Global:4.5:Front, Back:True:True:True",
+        "Cam8:25:3:False:2:OnPlay:True",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Cam")).collect::<Vec<_>>());
     }

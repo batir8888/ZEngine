@@ -177,6 +177,8 @@ impl EditorApp {
                     self.open_prefab_stage(&p);
                 } else if let Some(p) = arg("open-graph:") {
                     self.open_shader_graph(&p);
+                } else if let Some(p) = arg("open-vfx:") {
+                    self.open_vfx_graph(&p);
                 } else if let Some(a) = arg("material-shader:") {
                     // material-shader:<material path>|<shader path>
                     let (m, sh) = a.split_once('|').unwrap_or((&a, ""));
@@ -251,6 +253,7 @@ impl EditorApp {
             || self.animation_automation(c)
             || self.timeline_test_command(c)
             || self.shader_graph_test_command(c)
+            || self.vfx_graph_test_command(c)
             || self.shader_test_command(c)
             || self.vcs_test_command(c)
             || self.packages_test_command(c)

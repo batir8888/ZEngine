@@ -166,6 +166,9 @@ fn builds_ship_the_variants_their_materials_use() {
     write(root, "Assets/Variants.shader", SHADER);
     write(root, "Assets/Fill.compute", COMPUTE);
     write(root, "Assets/Unused.shader", UNUSED);
+    let mut sparks = zengine_render::vfx::VfxAsset::default();
+    sparks.bursts.push(zengine_render::vfx::VfxBurst { time: 0.0, count: 50.0, event: String::new() });
+    write(root, "Assets/Sparks.vfx", &serde_json::to_string_pretty(&sparks.to_json()).unwrap());
     let mut db = AssetDatabase::new();
     db.set_project_root(root);
     db.refresh();
@@ -176,15 +179,16 @@ fn builds_ship_the_variants_their_materials_use() {
         used.iter().enumerate().map(|(i, mat)| material(&mut db, root, &format!("M{i}"), mat)).collect();
     let compute = db.ref_from_path("Assets/Fill.compute");
     let shaders = [shader.clone(), db.ref_from_path("Assets/Unused.shader")];
+    let effects = [db.ref_from_path("Assets/Sparks.vfx")];
 
     // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants, 2 of the unused shader (3 stages
-    // each), 1 kernel and the manifest
+    // each), 1 kernel, the 4 stages of the effect and the manifest
     let cache = root.join("Build").join("ShaderCache");
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
-    let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute));
+    let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!((report.variants, report.stripped), (10, 6));
-    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 10 * 3 + 1 + 1);
+    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 10 * 3 + 1 + 4 + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();
@@ -192,7 +196,7 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Variants.shader", "0"), 6);
     assert_eq!(count("Assets/Variants.shader", "1"), 2);
     assert_eq!(count("Assets/Unused.shader", "0"), 2);
-    let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute));
+    let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
 
     // ---- the player: everything it compiles is in the shipped cache, the built-in programs included
@@ -216,8 +220,16 @@ fn builds_ship_the_variants_their_materials_use() {
         ..Default::default()
     };
     let mut rt = r.create_render_target(32, 32);
-    r.render_scene(&mut db, &mut scene(&refs), &vp, &mut rt);
+    let mut sc = scene(&refs);
+    let fx = sc.create("Sparks", None);
+    let fx = sc.add_component(fx, "VisualEffect").unwrap();
+    sc.get_as_mut::<zengine_scene::components::VisualEffect>(fx).unwrap().visual_effect_asset = effects[0].clone();
+    r.update_effects(&mut db, &sc, 0.0);
+    r.update_effects(&mut db, &sc, 0.1);
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
     assert_eq!(r.shader_error("Assets/Variants.shader"), "");
+    assert_eq!(r.shader_error("Assets/Sparks.vfx"), "");
+    assert!(r.effect_alive_count(fx).unwrap() >= 50);
     assert_eq!(r.compute_find_kernel(&mut db, &compute, "Main"), 0);
     assert_eq!(shipped_misses() - before, 0, "stages missing from the precompiled cache");
 

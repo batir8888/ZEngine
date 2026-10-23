@@ -33,6 +33,7 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
 mod draw_list;
+mod effects;
 mod gi;
 mod lightmaps;
 mod lights2d;
@@ -511,6 +512,8 @@ struct Binds {
     cbs: SmallVec<[(u32, UniformRef); 6]>,
     textures: SmallVec<[(u32, View); 10]>,
     samplers: SmallVec<[(u32, SamplerRef); 6]>,
+    /// Storage buffers by binding (t / u registers already mapped): (binding, stable id, buffer).
+    storage: SmallVec<[(u32, u64, wgpu::Buffer); 2]>,
 }
 
 /// A cached bind group: its full key (program and resource ids) and the last submission that used it.
@@ -584,6 +587,11 @@ pub struct Renderer {
     pub(crate) compute: HashMap<String, crate::compute::ComputeState>,
     pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
     pub(crate) next_compute_buffer: i32,
+    /// Storage buffers of draws without one bound.
+    fallback_storage: wgpu::Buffer,
+    /// Visual effects: their programs by asset version and their particle buffers by component.
+    effect_programs: HashMap<String, Option<Arc<effects::EffectPrograms>>>,
+    effects: FastMap<ObjectId, effects::EffectState>,
     lod: crate::sprites::LodState,
     tilemaps: crate::tilemaps::TilemapCaches,
     capture: Capture,
@@ -796,6 +804,14 @@ impl Renderer {
             compute: HashMap::new(),
             compute_buffers: HashMap::new(),
             next_compute_buffer: 1,
+            fallback_storage: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("empty storage"),
+                size: 64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
+            effect_programs: HashMap::new(),
+            effects: FastMap::default(),
             lod: crate::sprites::LodState::default(),
             tilemaps: Default::default(),
             capture: Capture::default(),
@@ -1104,7 +1120,10 @@ impl Renderer {
                     let s = binds.samplers.iter().find(|(reg, _)| *reg == b.binding).map(|(_, s)| s.id);
                     key.push(s.unwrap_or(if *comparison { self.samplers.shadow.id } else { self.samplers.linear.id }));
                 }
-                BindKind::Storage { .. } => {}
+                BindKind::Storage { .. } => {
+                    let id = binds.storage.iter().find(|(b0, _, _)| *b0 == b.binding).map_or(0, |s| s.1);
+                    key.push(id | 1 << 41);
+                }
             }
         }
         let hash = key.iter().fold(0u64, |h, &k| (h.rotate_left(5) ^ k).wrapping_mul(0x517c_c1b7_2722_0a95));
@@ -1117,8 +1136,8 @@ impl Renderer {
         // A new group: the resources again, by the key (fallbacks are found the same way).
         let group = {
             let mut entries: SmallVec<[wgpu::BindGroupEntry<'_>; 24]> = SmallVec::new();
-            let mut at = 1;
-            for b in &program.bindings {
+            // Every binding has its entry in the key, after the program id.
+            for (at, b) in (1..).zip(program.bindings.iter()) {
                 let resource = match &b.kind {
                     BindKind::Uniform { size } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: self.uniforms.buffer((key[at] & 0xffff_ffff) as u32),
@@ -1134,9 +1153,11 @@ impl Renderer {
                         let fallback = if *comparison { &self.samplers.shadow } else { &self.samplers.linear };
                         wgpu::BindingResource::Sampler(&s.unwrap_or(fallback).sampler)
                     }
-                    BindKind::Storage { .. } => continue,
+                    BindKind::Storage { .. } => match binds.storage.iter().find(|(b0, _, _)| *b0 == b.binding) {
+                        Some((_, _, buf)) => buf.as_entire_binding(),
+                        None => self.fallback_storage.as_entire_binding(),
+                    },
                 };
-                at += 1;
                 entries.push(wgpu::BindGroupEntry { binding: b.binding, resource });
             }
             self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2624,6 +2645,10 @@ impl Renderer {
             }
         }
 
+        // ---- visual effects (simulated by update_effects, once per frame)
+        if vp.particles {
+            self.draw_effects(db, scene, vp, frame_ref, main_format, &mut main);
+        }
         cpu_track("CPU.Particles", particles_start);
 
         // ---- debug lines

@@ -73,6 +73,7 @@ namespace ZEngine
             if (t == typeof(AudioListener)) return "AudioListener";
             if (t == typeof(Animator)) return "Animator";
             if (t == typeof(ParticleSystem)) return "ParticleSystem";
+            if (t == typeof(VFX.VisualEffect)) return "VisualEffect";
             if (t == typeof(MeshCollider)) return "MeshCollider";
             if (t == typeof(CharacterController)) return "CharacterController";
             if (t == typeof(FixedJoint)) return "FixedJoint";
@@ -136,6 +137,7 @@ namespace ZEngine
                 "AudioListener" => new AudioListener(),
                 "Animator" => new Animator(),
                 "ParticleSystem" => new ParticleSystem(),
+                "VisualEffect" => new VFX.VisualEffect(),
                 "MeshCollider" => new MeshCollider(),
                 "CharacterController" => new CharacterController(),
                 "FixedJoint" => new FixedJoint(),

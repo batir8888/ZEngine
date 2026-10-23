@@ -377,6 +377,52 @@ fn shader_graph_create_edit_undo_and_save() {
     assert!(app.toolkit_host("Generated Shader Code").is_some());
 }
 
+// ------------------------------------------------------------------ visual effect graph
+
+#[test]
+fn vfx_graph_create_edit_undo_save_and_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 2);
+    cmd(&mut app, "create-vfx");
+    let path = app.selected_asset.clone();
+    assert_eq!(path, "Assets/NewVisualEffect.vfx");
+    assert_eq!(read_json(&app, &path)["format"], "zengine.vfx");
+    cmd(&mut app, &format!("open-vfx:{path}"));
+    assert!(app.vfx_graph_open());
+    frames(&mut app, 3);
+    let root = window_root(&app, "Visual Effect Graph");
+    let l = labels(root);
+    for want in ["Properties", "Spawn", "Initialize", "Update", "Output", "Gravity", "Color over Life"] {
+        assert!(l.iter().any(|x| x == want), "{want} missing: {l:?}");
+    }
+    // A block and a property, one undo step each; the block shows after a rebuild.
+    cmd(&mut app, "vfx-add:Update|Turbulence");
+    cmd(&mut app, "vfx-property:Tint|Color");
+    frames(&mut app, 2);
+    assert!(labels(window_root(&app, "Visual Effect Graph")).iter().any(|x| x == "Turbulence"));
+    assert!(app.vfx_graph_window.dirty);
+    cmd(&mut app, "vfx-undo");
+    assert!(app.vfx_graph_window.asset.properties.is_empty());
+    assert!(app.vfx_graph_window.asset.update.iter().any(|b| b.block_type == "Turbulence"));
+    cmd(&mut app, "vfx-save");
+    assert!(!app.vfx_graph_window.dirty);
+    let j = read_json(&app, &path);
+    let update: Vec<String> =
+        j["update"]["blocks"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect();
+    assert_eq!(update, ["Gravity", "Linear Drag", "Turbulence"]);
+    // A VisualEffect in the scene plays in the editor (the frame updates effects without errors).
+    let go = app.create_object("Sparks", None);
+    let guid = app.db().ref_from_path(&path);
+    let id = app.scene_mut().add_component(go, "VisualEffect").unwrap();
+    app.scene_mut().get_as_mut::<zengine_scene::components::VisualEffect>(id).unwrap().visual_effect_asset = guid;
+    frames(&mut app, 5);
+    if let Some(r) = app.renderer.as_mut() {
+        assert_eq!(r.shader_error(&path), "");
+        assert!(r.effect_alive_count(id).is_some(), "the effect has its particle buffer");
+    }
+}
+
 // ------------------------------------------------------------------ animation
 
 fn write_clip(app: &mut EditorApp, path: &str) {
