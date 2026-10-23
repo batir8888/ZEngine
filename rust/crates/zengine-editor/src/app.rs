@@ -1251,6 +1251,19 @@ impl EditorApp {
             self.dialog = Dialog::SafeMode;
         }
         self.offer_scene_recovery();
+        // The GPU device was made when the editor started: a project with Ray Tracing opened from the start screen
+        // needs a restart (which opens it again).
+        if !self.batch
+            && self.renderer.is_some()
+            && self.engine.settings().ray_tracing
+            && !zengine_render::gpu::ray_tracing_requested()
+        {
+            log_warn!("Ray Tracing is on in Project Settings, but the editor started without it: restart the editor");
+            if self.dialog == Dialog::None {
+                self.dialog_text = "This project uses Ray Tracing; the editor started without it.".into();
+                self.dialog = Dialog::RestartRequired;
+            }
+        }
         // Remember in the recent list.
         self.recent_projects.retain(|p| p != root);
         self.recent_projects.insert(0, root.to_path_buf());

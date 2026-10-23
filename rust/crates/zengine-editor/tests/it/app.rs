@@ -366,3 +366,35 @@ fn recent_scenes_follow_the_open_scene() {
     assert!(app.recent_scenes().is_empty());
     app.shutdown();
 }
+
+/// The GPU device is made when the editor starts: a project with Ray Tracing opened in an editor started without it
+/// asks for a restart (which opens the project again with ray queries).
+#[test]
+fn ray_tracing_project_opened_later_asks_for_a_restart() {
+    let renderer = match zengine_render::Renderer::headless() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    zengine_editor::platform::set_thread_user_data_dir(Some(dir.path().join("user")));
+    let root = dir.path().join("Proj");
+    assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
+    let mut settings = zengine_engine::ProjectSettings::read(&root);
+    settings.ray_tracing = true;
+    let file = root.join("ProjectSettings").join("ProjectSettings.json");
+    std::fs::write(&file, serde_json::to_string_pretty(&settings.to_json()).unwrap()).unwrap();
+    assert!(zengine_engine::ProjectSettings::read(&root).ray_tracing);
+    let mut app = EditorApp::new(Args::default());
+    app.ephemeral = true;
+    app.shortcuts.dir = Some(dir.path().join("Shortcuts"));
+    app.register_commands();
+    app.renderer = Some(renderer);
+    assert!(app.open_project(&root));
+    assert_eq!(app.dialog, Dialog::RestartRequired);
+    assert!(app.dialog_text.contains("Ray Tracing"), "{}", app.dialog_text);
+    frames(&mut app, 2); // the dialog draws
+    app.shutdown();
+}

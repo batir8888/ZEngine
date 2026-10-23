@@ -497,6 +497,7 @@ impl EditorApp {
             |a| {
                 a.prefs.graphics_apis = a.graphics_api_draft.iter().filter(|r| r.1).map(|r| r.0).collect();
                 a.save_preferences();
+                a.dialog_text.clear();
                 a.dialog = Dialog::RestartRequired;
             },
             "",
@@ -817,7 +818,14 @@ impl EditorApp {
         f.bool(
             "Ray tracing (DX12, Vulkan)",
             |a| a.engine.settings().ray_tracing,
-            |a, v| a.engine.settings_mut().ray_tracing = v,
+            |a, v| {
+                a.engine.settings_mut().ray_tracing = v;
+                // The GPU device is made when the editor starts.
+                if v != zengine_render::gpu::ray_tracing_requested() {
+                    a.dialog_text = "Ray Tracing changes how the GPU device is made.".into();
+                    a.dialog = Dialog::RestartRequired;
+                }
+            },
         );
         f.tip(
             "Inline ray tracing: WGSL compute kernels trace rays through RayTracingAccelerationStructure.\n\

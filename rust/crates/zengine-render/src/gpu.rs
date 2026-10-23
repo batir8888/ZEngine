@@ -21,6 +21,11 @@ pub fn request_ray_tracing(on: bool) {
     RAY_TRACING.store(on, Ordering::Relaxed);
 }
 
+/// Whether devices made from now on ask for ray queries ([`request_ray_tracing`]).
+pub fn ray_tracing_requested() -> bool {
+    RAY_TRACING.load(Ordering::Relaxed)
+}
+
 /// The DXC library wgpu's DX12 backend can load: next to the executable (`dxc/bin/x64`) or by the DXC in use.
 fn dxcompiler_dll() -> Option<PathBuf> {
     let name = if cfg!(windows) { "dxcompiler.dll" } else { "libdxcompiler.so" };
