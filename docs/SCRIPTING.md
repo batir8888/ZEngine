@@ -455,7 +455,7 @@ buffer.GetData(results);
 действует после перезапуска редактора; нужна видеокарта с аппаратной трассировкой на DX12 или Vulkan
 (`SystemInfo.supportsInlineRayTracing`). На DX12 шейдеры тогда компилирует библиотека DXC, и Windows-сборки кладут
 её рядом с игрой (`dxc/bin/x64`, около 24 МБ). Сцена для лучей — `RayTracingAccelerationStructure` из
-`ZEngine.Rendering`: в режиме Automatic в неё попадают все включённые MeshRenderer на слоях маски (заново при каждом
+`ZEngine.Rendering`: в режиме Automatic в неё попадают все включённые MeshRenderer, SkinnedMeshRenderer и Terrain на слоях маски (заново при каждом
 `Build()`), в Manual — добавленные `AddInstance(renderer, mask, id)` (положение запоминается при добавлении и
 `UpdateInstanceTransform`). Ядро — на WGSL:
 
@@ -490,7 +490,8 @@ cs.Dispatch(k, 1024 / 64, 1, 1);
 
 В попадании есть расстояние `t`, `instance_custom_data` (параметр `id` у `AddInstance`, по умолчанию — номер
 экземпляра), `instance_index`, `primitive_index`, `barycentrics`, `front_face` и матрицы экземпляра. Скиннинговые меши
-и террейны в структуру не попадают; ядер трассировки на HLSL и шейдеров `.raytrace` нет. Вычислительные шейдеры
+попадают в структуру в текущей позе (Automatic — при каждом `Build()`, Manual — при `UpdateInstanceTransform`),
+террейны — своей сеткой высот; ядер трассировки на HLSL и шейдеров `.raytrace` нет. Вычислительные шейдеры
 и трассировка работают в коде кадра (Awake, Start, Update, `[ExecuteAlways]`), но не в окнах и меню редактора и не
 в колбэках отрисовки.
 

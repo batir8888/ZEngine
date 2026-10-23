@@ -4,12 +4,15 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use zengine_assets::AssetDatabase;
+use std::sync::Arc;
+
+use serde_json::json;
+use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_core::files;
-use zengine_math::{DEG2RAD, Mat4, Quat, Vec3};
+use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Gpu, Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{MeshRenderer, register_builtin_components};
+use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain, register_builtin_components};
 
 fn renderer() -> Option<Renderer> {
     match Renderer::headless() {
@@ -155,6 +158,10 @@ fn wgsl_kernels_and_their_errors() {
 /// The closest hit of a ray from `o` along +Z on the triangles of `mesh` placed by `world` (CPU reference).
 fn cpu_hit(db: &mut AssetDatabase, mesh: &str, world: &Mat4, o: Vec3) -> Option<f32> {
     let m = db.load_mesh(mesh).unwrap();
+    cpu_hit_mesh(&m, world, o)
+}
+
+fn cpu_hit_mesh(m: &Mesh, world: &Mat4, o: Vec3) -> Option<f32> {
     let p: Vec<Vec3> = m.vertices.iter().map(|v| world.transform_point(v.position)).collect();
     let d = Vec3::new(0.0, 0.0, 1.0);
     let mut best: Option<f32> = None;
@@ -303,11 +310,11 @@ fn rays_hit_the_scene_mesh_renderers() {
 
     // ---- manual: instances with ids and masks
     let manual = r.rtas_create(false, 0);
-    let h_cube = r.rtas_add_renderer(&mut db, &scene, manual, cube, 0x01, 10);
-    let h_sphere = r.rtas_add_renderer(&mut db, &scene, manual, sphere, 0x02, 20);
+    let h_cube = r.rtas_add_renderer(&mut db, &mut scene, manual, cube, 0x01, 10);
+    let h_sphere = r.rtas_add_renderer(&mut db, &mut scene, manual, sphere, 0x02, 20);
     assert!(h_cube > 0 && h_sphere > 0 && h_cube != h_sphere);
     let empty = scene.create("Empty", None);
-    assert_eq!(r.rtas_add_renderer(&mut db, &scene, manual, empty, 0xFF, 0), -1);
+    assert_eq!(r.rtas_add_renderer(&mut db, &mut scene, manual, empty, 0xFF, 0), -1);
     assert!(r.rtas_build(&mut db, &mut scene, manual));
     let ids = |go: u32| Some(if go == cube { 10.0 } else { 20.0 });
     check(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap(), &want, &ids);
@@ -317,7 +324,7 @@ fn rays_hit_the_scene_mesh_renderers() {
     scene.transform_mut(sphere).local_position = Vec3::new(-0.5, 0.3, 9.0);
     assert!(r.rtas_build(&mut db, &mut scene, manual));
     check(&tracer.trace(&mut r, &mut db, manual, 0x02).unwrap(), &sphere_only, &ids);
-    r.rtas_update(&scene, manual, sphere, None, Some(21));
+    r.rtas_update(&mut db, &mut scene, manual, sphere, None, Some(21));
     assert!(r.rtas_build(&mut db, &mut scene, manual));
     let moved = expected(&mut db, &mut scene, &objects[1..]);
     check(&tracer.trace(&mut r, &mut db, manual, 0x02).unwrap(), &moved, &|_| Some(21.0));
@@ -330,7 +337,7 @@ fn rays_hit_the_scene_mesh_renderers() {
     assert_eq!(r.rtas_instance_count(manual), 0);
     assert!(tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap().iter().all(|h| h[3] == 0.0));
     // The default id is the instance's index.
-    r.rtas_add_renderer(&mut db, &scene, manual, sphere, 0xFF, zengine_render::raytracing::INSTANCE_ID_INDEX);
+    r.rtas_add_renderer(&mut db, &mut scene, manual, sphere, 0xFF, zengine_render::raytracing::INSTANCE_ID_INDEX);
     assert!(r.rtas_build(&mut db, &mut scene, manual));
     check(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap(), &moved, &|_| Some(0.0));
     r.rtas_release(manual);
@@ -381,4 +388,135 @@ fn frames_on_a_ray_tracing_device_match() {
         .sum::<f64>()
         / (320.0 * 180.0);
     assert!(diff < 1.0, "mean channel difference {diff:.3}");
+}
+
+const MODEL: &str = "0123456789abcdef0123456789abcdef";
+
+/// A quad 2 units wide in the XY plane: the left half follows bone 0, the right half bone 1 (bind poses: identity).
+struct Strip;
+impl SubAssetProvider for Strip {
+    fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
+        guid == MODEL
+    }
+    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
+        let v = |x: f32, y: f32| Vertex {
+            position: Vec3::new(x, y, 0.0),
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            uv: Vec2::new(0.0, 0.0),
+        };
+        let w = |bone: u8| SkinWeight { joints: [bone, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] };
+        Some(Arc::new(Mesh {
+            name: "strip".into(),
+            vertices: vec![
+                v(-1.0, -0.5),
+                v(-1.0, 0.5),
+                v(0.0, 0.5),
+                v(0.0, -0.5),
+                v(0.0, -0.5),
+                v(0.0, 0.5),
+                v(1.0, 0.5),
+                v(1.0, -0.5),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            skin: vec![w(0), w(0), w(0), w(0), w(1), w(1), w(1), w(1)],
+            bind_poses: vec![Mat4::IDENTITY, Mat4::IDENTITY],
+            ..Default::default()
+        }))
+    }
+    fn texture(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Texture>> {
+        None
+    }
+    fn material(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Material>> {
+        None
+    }
+    fn invalidate(&mut self, _: &str) {}
+    fn invalidate_all(&mut self) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Skinned meshes are traced in their pose (taken again by updates and automatic builds), terrains by their height
+/// mesh.
+#[test]
+fn skinned_meshes_and_terrains_are_traced() {
+    register_builtin_components();
+    let Some(mut r) = rt_renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.set_provider(Some(Box::new(Strip)));
+    let shader = compute(&mut db, dir.path(), "Trace", TRACE);
+    let kernel = r.compute_find_kernel(&mut db, &shader, "Trace");
+    assert_eq!(kernel, 0, "{}", r.shader_error("Assets/Trace.compute"));
+    let rays: Vec<[f32; 2]> = vec![[-0.5, 0.0], [0.5, 0.0], [3.0, 0.0]];
+    let origins = r.compute_create_buffer(rays.len() as i32, 8);
+    let hits = r.compute_create_buffer(rays.len() as i32, 16);
+    assert!(r.compute_set_data(origins, bytemuck::cast_slice(&rays), 0));
+    let tracer = Tracer { kernel, shader, origins, hits, rays };
+
+    let mut scene = Scene::new();
+    let b0 = scene.create("Bone0", None);
+    let b1 = scene.create("Bone1", None);
+    scene.transform_mut(b0).local_position = Vec3::new(0.0, 0.0, 5.0);
+    scene.transform_mut(b1).local_position = Vec3::new(0.0, 0.0, 8.0);
+    let strip = scene.create("Strip", None);
+    let sm = scene.add_component(strip, "SkinnedMeshRenderer").unwrap();
+    {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = format!("{MODEL}#m0.0");
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+    }
+    let t = |h: &[[f32; 4]]| h.iter().map(|h| (h[0] * 100.0).round() / 100.0).collect::<Vec<_>>();
+    let manual = r.rtas_create(false, 0);
+    assert!(r.rtas_add_renderer(&mut db, &mut scene, manual, strip, 0xFF, 1) > 0);
+    let auto = r.rtas_create(true, u32::MAX);
+    assert!(r.rtas_build(&mut db, &mut scene, manual) && r.rtas_build(&mut db, &mut scene, auto));
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap()), [5.0, 8.0, -1.0]);
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, auto, 0xFF).unwrap()), [5.0, 8.0, -1.0]);
+    // A new pose: the automatic structure takes it at its next build, the manual one once updated.
+    scene.transform_mut(b1).local_position = Vec3::new(0.0, 0.0, 6.0);
+    assert!(r.rtas_build(&mut db, &mut scene, manual) && r.rtas_build(&mut db, &mut scene, auto));
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap()), [5.0, 8.0, -1.0]);
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, auto, 0xFF).unwrap()), [5.0, 6.0, -1.0]);
+    r.rtas_update(&mut db, &mut scene, manual, strip, None, None);
+    assert!(r.rtas_build(&mut db, &mut scene, manual));
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap()), [5.0, 6.0, -1.0]);
+
+    // A terrain stood up to face the rays, with a raised corner: hits where the CPU finds its height mesh.
+    let mut scene = Scene::new();
+    let go = scene.create("Terrain", None);
+    {
+        let mut tr = scene.transform_mut(go);
+        tr.local_position = Vec3::new(-1.0, -1.0, 10.0);
+        tr.local_rotation = Quat::euler(Vec3::new(-90.0, 0.0, 0.0));
+    }
+    let tid = scene.add_component(go, "Terrain").unwrap();
+    {
+        let terrain = scene.get_as_mut::<Terrain>(tid).unwrap();
+        terrain.resolution = 9;
+        terrain.size = Vec3::new(8.0, 4.0, 8.0);
+        terrain.data = vec![0; 81];
+        terrain.data[9 + 1] = u16::MAX; // the sample at (1, 1)
+        terrain.mesh_dirty = true;
+    }
+    let world = scene.local_to_world(go);
+    let mesh = {
+        let terrain = scene.get_as_mut::<Terrain>(tid).unwrap();
+        db.terrain_mesh(tid, terrain)
+    };
+    let want: Vec<f32> = tracer
+        .rays
+        .iter()
+        .map(|o| cpu_hit_mesh(&mesh, &world, Vec3::new(o[0], o[1], 0.0)).map_or(-1.0, |t| (t * 100.0).round() / 100.0))
+        .collect();
+    assert!(want.iter().filter(|&&t| t > 0.0).count() >= 2, "{want:?}");
+    assert!(want.iter().any(|&t| t > 0.0 && (t - 10.0).abs() > 0.5), "the raised corner is hit: {want:?}");
+    let terrain_rtas = r.rtas_create(true, u32::MAX);
+    assert!(r.rtas_build(&mut db, &mut scene, terrain_rtas));
+    assert_eq!(r.rtas_instance_count(terrain_rtas), 1);
+    let got = t(&tracer.trace(&mut r, &mut db, terrain_rtas, 0xFF).unwrap());
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).abs() < 0.02, "{got:?} vs {want:?}");
+    }
 }

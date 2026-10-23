@@ -346,21 +346,21 @@ unsafe extern "C" fn compute_call(
                 1
             }
             13 => {
-                let scene = e.scene().borrow();
-                r.rtas_add_renderer(&mut db, &scene, int(0), int(1) as u32, int(2) as u8, int(3) as u32)
+                let mut scene = e.scene().borrow_mut();
+                r.rtas_add_renderer(&mut db, &mut scene, int(0), int(1) as u32, int(2) as u8, int(3) as u32)
             }
             14 => {
                 r.rtas_remove(int(0), int(1), int(2) as u32);
                 1
             }
             15 => {
-                let scene = e.scene().borrow();
+                let mut scene = e.scene().borrow_mut();
                 let (mask, id) = match int(2) {
                     1 => (Some(int(3) as u8), None),
                     2 => (None, Some(int(3) as u32)),
                     _ => (None, None),
                 };
-                r.rtas_update(&scene, int(0), int(1) as u32, mask, id);
+                r.rtas_update(&mut db, &mut scene, int(0), int(1) as u32, mask, id);
                 1
             }
             16 => {
