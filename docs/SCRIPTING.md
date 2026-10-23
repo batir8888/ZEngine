@@ -442,6 +442,11 @@ Shader "Custom/Outlined" {
 `Custom/Other` — с его состояниями и блоками HLSLINCLUDE; программа прохода видит свойства текущего шейдера.
 Правка исходного шейдера пересобирает и тот, что взял его проход.
 
+`GrabPass { }` перед проходом копирует то, что уже нарисовано, в текстуру `_GrabTexture` (для каждого объекта
+заново); `GrabPass { "_Background" }` — в текстуру с этим именем один раз за кадр, для первого объекта. Проходы
+после него читают её как обычную текстуру: `_GrabTexture.Sample(sampler_GrabTexture, i.grab.xy / i.grab.w)`, где
+`i.grab = ComputeGrabScreenPos(o.pos)` (так делаются стекло, искажение, инверсия фона).
+
 Материал с таким шейдером показывает его свойства и ключевые слова в Inspector. Из скриптов:
 `meshRenderer.SetPropertyBlock(block)` (значения для одного объекта), `meshRenderer.EnableKeyword`,
 `Shader.EnableKeyword("GLOW_ON")`, `Shader.SetGlobalFloat("_Wind", 1)`.
