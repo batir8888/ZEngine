@@ -89,22 +89,25 @@ fn compile_shader(
     if !asset.errors.is_empty() {
         return Err(format!("parse: {:?}", asset.errors));
     }
-    let src = format!("{}#line {} \"{}\"\n{}", asset.generated_header(), asset.program_line, path, asset.program);
     let mut resolve = |name: &str, _from: &str| {
         if name == "ZEngine.hlsl" {
             return Some((shader::ZENGINE_LIBRARY.to_owned(), "ZEngine.hlsl".to_owned()));
         }
         includes.get(name).map(|t| (t.clone(), name.to_owned()))
     };
-    let expanded = shader::expand_includes(&src, path, 1, &mut resolve)?;
-    for (entry, stage) in [(&asset.vertex_entry, Stage::Vertex), (&asset.fragment_entry, Stage::Fragment)] {
-        let words =
-            dxc::compile(&expanded, entry, stage, defines).map_err(|e| format!("{entry} {defines:?}: dxc: {e}"))?;
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let module = naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options::default())
-            .map_err(|e| format!("{entry} {defines:?}: naga parse: {e:?}"))?;
-        let mut v = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
-        v.validate(&module).map_err(|e| format!("{entry} {defines:?}: naga validate: {:?}", e.into_inner()))?;
+    // Every pass (the forward pass and the ShadowCaster pass of a graph).
+    for pass in &asset.passes {
+        let expanded = shader::expand_includes(&asset.pass_source(pass), path, 1, &mut resolve)?;
+        for (entry, stage) in [(&pass.vertex_entry, Stage::Vertex), (&pass.fragment_entry, Stage::Fragment)] {
+            let words =
+                dxc::compile(&expanded, entry, stage, defines).map_err(|e| format!("{entry} {defines:?}: dxc: {e}"))?;
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let module = naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options::default())
+                .map_err(|e| format!("{entry} {defines:?}: naga parse: {e:?}"))?;
+            let mut v =
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+            v.validate(&module).map_err(|e| format!("{entry} {defines:?}: naga validate: {:?}", e.into_inner()))?;
+        }
     }
     Ok(())
 }

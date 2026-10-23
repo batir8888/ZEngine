@@ -95,6 +95,8 @@ float4 frag(V2F i) : SV_Target {
     return float4(ZEngineApplyFog(color, i.wpos), 1);
 }
 ENDHLSL
+// Shadows: the built-in caster (a shader without a ShadowCaster pass or a Fallback casts none).
+Fallback "Standard"
 "#;
 
 const COMPUTE_TEMPLATE: &str = r#"#pragma kernel CSMain

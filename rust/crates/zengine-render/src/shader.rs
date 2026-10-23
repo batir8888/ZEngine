@@ -51,8 +51,9 @@
 //! ```
 //!
 //! Passes without a LightMode (or Always, ForwardBase, UniversalForward, SRPDefaultUnlit) are drawn one after
-//! another in the main pass; a ShadowCaster pass draws the object into the shadow maps (without one the built-in
-//! caster does); passes with other LightModes are not drawn. Only the first SubShader is used.
+//! another in the main pass; a ShadowCaster pass draws the object into the shadow maps. As in Unity, a shader
+//! without one casts no shadows unless it names a `Fallback` (the built-in caster then draws the object). Passes
+//! with other LightModes are not drawn. Only the first SubShader is used.
 //!
 //! Properties become a constant buffer (one float4 slot each) and textures t4.. with samplers s4..; a texture
 //! property also gets `<name>_ST` (tiling xy, offset zw). Keywords from multi_compile / shader_feature select
@@ -220,6 +221,9 @@ pub struct ShaderAsset {
     pub passes: Vec<ShaderPass>,
     /// HLSLINCLUDE blocks: (line of the code, code), put before every pass's program.
     pub includes: Vec<(usize, String)>,
+    /// `Fallback "..."` ("" without one, "Off"): a shader to use where this one has no pass, here the built-in
+    /// shadow caster.
+    pub fallback: String,
     pub errors: Vec<String>,
     /// The whole file (for shader graphs: the generated code).
     pub source: String,
@@ -243,6 +247,7 @@ impl Default for ShaderAsset {
             program_line: 1,
             passes: Vec::new(),
             includes: Vec::new(),
+            fallback: String::new(),
             errors: Vec::new(),
             source: String::new(),
         }
@@ -710,8 +715,11 @@ impl Parser {
             "Queue" if w.len() > 1 => self.s.queue = queue_value(arg(1)),
             "UsePass" | "GrabPass" => self.error(line_no, &format!("{head} is not supported")),
             // Unity commands without an effect here.
-            "LOD" | "Fallback" | "FallBack" | "CustomEditor" | "Lighting" | "AlphaToMask" | "ZClip"
-            | "Conservative" => {}
+            "Fallback" | "FallBack" if w.len() > 1 => {
+                let rest = t[head.len()..].trim();
+                self.s.fallback = rest.trim_matches('"').to_owned();
+            }
+            "LOD" | "CustomEditor" | "Lighting" | "AlphaToMask" | "ZClip" | "Conservative" => {}
             _ if opens => {
                 self.error(line_no, &format!("unexpected '{t}'"));
                 self.open(Block::Other);
@@ -791,6 +799,12 @@ impl ShaderAsset {
     /// The passes drawn in the main pass, in order, with their indices.
     pub fn forward_passes(&self) -> impl Iterator<Item = (usize, &ShaderPass)> {
         self.passes.iter().enumerate().filter(|(_, p)| p.is_forward())
+    }
+
+    /// Objects with this shader cast shadows: with its ShadowCaster pass, or the built-in caster of a Fallback
+    /// shader (as in Unity, a shader with neither casts none).
+    pub fn casts_shadows(&self) -> bool {
+        self.shadow_caster().is_some() || (!self.fallback.is_empty() && !ieq(&self.fallback, "Off"))
     }
 
     /// The ShadowCaster pass and its index.
