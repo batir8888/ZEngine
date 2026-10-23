@@ -1453,8 +1453,10 @@ pub fn generate_shader(
         };
     }
 
+    // The ShaderLab form: the code in HLSLINCLUDE, a forward pass and a ShadowCaster pass (vertex offset and alpha
+    // clip apply to the shadow too).
     let mut s = String::new();
-    s += &format!("Shader \"{name}\"\n");
+    s += &format!("Shader \"{name}\" {{\n");
     s += "Properties {\n";
     if !g.subgraph {
         for p in &g.properties {
@@ -1463,11 +1465,12 @@ pub fn generate_shader(
         }
     }
     s += "}\n";
+    s += "SubShader {\n";
     s += &format!("Cull {}\n", ["Off", "Front", "Back"][g.cull.clamp(0, 2) as usize]);
     if g.transparent && preview_node.is_none() {
         s += "Blend Alpha\nZWrite Off\nQueue Transparent\n";
     }
-    s += "HLSLPROGRAM\n#pragma vertex vert\n#pragma fragment frag\n";
+    s += "HLSLINCLUDE\n";
     s.extend(sh.keywords.iter().map(|k| {
         let feature = g.keywords.iter().find(|x| x.name == *k).is_some_and(|x| x.shader_feature);
         format!("#pragma {} _ {k}\n", if feature { "shader_feature" } else { "multi_compile" })
@@ -1505,7 +1508,14 @@ pub fn generate_shader(
     s += &sub_defaults;
     s += &ps.body;
     s += &fragment;
-    s += "}\nENDHLSL\n";
+    s += "}\n";
+    // The shadow keeps what frag clips; the rest of frag is dead code there.
+    s += "float4 fragShadow(V2F i, bool front : SV_IsFrontFace) : SV_Target {\n    frag(i, front);\n    return 0;\n}\n";
+    s += "ENDHLSL\n";
+    s += "Pass {\nHLSLPROGRAM\n#pragma vertex vert\n#pragma fragment frag\nENDHLSL\n}\n";
+    s += "Pass {\nTags { \"LightMode\" = \"ShadowCaster\" }\nZWrite On\nBlend Off\nHLSLPROGRAM\n#pragma vertex vert\n\
+          #pragma fragment fragShadow\nENDHLSL\n}\n";
+    s += "}\n}\n";
     out.errors = sh.errors;
     out.shader_text = s;
     out

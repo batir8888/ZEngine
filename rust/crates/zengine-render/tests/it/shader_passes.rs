@@ -103,7 +103,7 @@ const CASTER: &str = r#"Shader "Test/Caster" {
 }
 "#;
 
-/// The same shader without a ShadowCaster pass: the built-in caster draws its shadow.
+/// The same shader without a ShadowCaster pass: no shadow (with `Fallback`, the built-in caster draws it).
 const PLAIN: &str = r#"Shader "Test/Plain"
 HLSLPROGRAM
 #pragma vertex vert
@@ -171,6 +171,8 @@ fn shaderlab_form_parses_into_passes() {
     let q = &p.passes[0];
     assert_eq!((q.cull, q.ztest, q.color_mask, q.offset, q.blend), (0, 3, 3, [-1.0, -2.0], 2));
     assert!(p.queue == 3010 && p.transparent() && p.cull == 0 && p.vertex_entry == "vert");
+    assert!(!p.casts_shadows(), "no ShadowCaster pass, no Fallback");
+    assert!(s.fallback == "Unlit" && s.casts_shadows() && c.casts_shadows());
 
     // Mistakes are reported with their lines.
     let bad = ShaderAsset::parse(
@@ -299,13 +301,23 @@ fn shadow_scene(block_mat: &str) -> Scene {
 fn shadow_caster_passes() {
     register_builtin_components();
     let Some(mut r) = renderer() else { return };
-    let (dir, mut db) = project(&[("Assets/Caster.shader", CASTER), ("Assets/Plain.shader", PLAIN)]);
+    let fallback = format!(
+        "{PLAIN}Fallback \"Standard\"
+"
+    );
+    let (dir, mut db) = project(&[
+        ("Assets/Caster.shader", CASTER),
+        ("Assets/Plain.shader", PLAIN),
+        ("Assets/Fallback.shader", &fallback),
+    ]);
     let (caster, plain) = (db.ref_from_path("Assets/Caster.shader"), db.ref_from_path("Assets/Plain.shader"));
+    let fallback = db.ref_from_path("Assets/Fallback.shader");
     let mats = [
-        ("plain", Material { shader: plain, ..Default::default() }),
+        ("fallback", Material { shader: fallback, ..Default::default() }),
         ("caster", Material { shader: caster.clone(), ..Default::default() }),
         ("clipped", Material { shader: caster.clone(), keywords: vec!["CLIP_ALL".into()], ..Default::default() }),
         ("lifted", Material { shader: caster, shader_properties: json!({"_Lift": 1.0}), ..Default::default() }),
+        ("plain", Material { shader: plain, ..Default::default() }),
     ];
     let mut rt = r.create_render_target(SIZE as u32, SIZE as u32);
     let eye = Vec3::new(0.0, 0.0, -8.0);
@@ -335,7 +347,9 @@ fn shadow_caster_passes() {
     }
     let lit = shade[2].0; // nothing casts with every pixel clipped
     assert!(lit > 80 && shade[2].1 > 80, "clipped caster: {:?}", shade[2]);
-    // The built-in caster and the ShadowCaster pass shade the same spot; the lifted pass (time 2) moves it up.
+    // The built-in caster (Fallback) and the ShadowCaster pass shade the same spot; the lifted pass (time 2) moves
+    // it up; a shader with neither casts nothing, as in Unity.
     assert!(shade[0].0 < lit - 50 && shade[1].0 < lit - 50, "{shade:?}");
     assert!(shade[3].0 > lit - 6 && shade[3].1 < lit - 50, "lifted: {:?}", shade[3]);
+    assert!(shade[4].0 > lit - 6 && shade[4].1 > lit - 6, "no caster: {:?}", shade[4]);
 }

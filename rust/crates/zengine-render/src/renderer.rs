@@ -571,8 +571,9 @@ pub struct Renderer {
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
     /// This frame's custom shader materials: (material, shader, shadow caster pass) -> per renderer keyword list.
     custom_frame: FastMap<(usize, usize, bool), Vec<CustomVariant>>,
-    /// This view's shadow casters with a ShadowCaster pass, by draw.
+    /// This view's shadow casters with a ShadowCaster pass, by draw, and the draws whose shader casts no shadows.
     casters: FastMap<usize, CasterDraw>,
+    no_shadow: FastSet<usize>,
     /// The view's time (shader `_Time`), for the shadow passes.
     view_time: f32,
     shader_errors: HashMap<String, String>,
@@ -774,6 +775,7 @@ impl Renderer {
             custom: HashMap::new(),
             custom_frame: FastMap::default(),
             casters: FastMap::default(),
+            no_shadow: FastSet::default(),
             view_time: 0.0,
             shader_errors: HashMap::new(),
             compute: HashMap::new(),
@@ -1321,7 +1323,7 @@ impl Renderer {
         }
         let visible = |i: usize| {
             let r = &self.draws[i];
-            if !r.cast_shadows {
+            if !r.cast_shadows || self.no_shadow.contains(&i) {
                 return false;
             }
             let inside =
@@ -3035,21 +3037,32 @@ impl Renderer {
         }
     }
 
-    /// The view's shadow casters whose shaders have a ShadowCaster pass (skinned ones keep the built-in caster).
+    /// The view's shadow casters whose shaders have a ShadowCaster pass (skinned ones keep the built-in caster), and
+    /// those whose shaders cast no shadows (neither a ShadowCaster pass nor a Fallback).
     fn prepare_casters(&mut self, db: &mut AssetDatabase) {
         self.casters.clear();
+        self.no_shadow.clear();
         let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         for k in 0..self.frame_draws.len() {
             let i = self.frame_draws[k];
             let r = &self.draws[i];
-            if !r.cast_shadows || r.skin.is_some() {
+            if !r.cast_shadows {
                 continue;
             }
+            let skinned = r.skin.is_some();
             let Some(mat) = r.mat.clone().filter(|m| Material::is_custom_shader(&m.shader)) else { continue };
             let shaders = &mut self.shaders;
             let shader =
                 shader_of.entry(Arc::as_ptr(&mat) as usize).or_insert_with(|| shaders.load(db, &mat.shader)).clone();
-            let Some(s) = shader.filter(|s| s.shadow_caster().is_some()) else { continue };
+            // A shader that cannot be used is drawn by the built-in path, shadows included.
+            let Some(s) = shader.filter(|s| s.errors.is_empty()) else { continue };
+            if !s.casts_shadows() {
+                self.no_shadow.insert(i);
+                continue;
+            }
+            if skinned || s.shadow_caster().is_none() {
+                continue;
+            }
             let Some(material) = self.frame_custom_material(db, &s, &mat, i, None) else { continue };
             let (object, props, textures) = self.custom_object(db, &s, &mat, i, &material);
             self.casters.insert(i, CasterDraw { material, object, props, textures });
