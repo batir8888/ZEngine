@@ -230,8 +230,11 @@ impl Renderer {
                 enc.clear_buffer(&buffer, 0, None);
             }
             let cb = self.push_uniform_bytes(bytemuck::bytes_of(&c));
-            let binds =
-                super::ComputeBinds { cbs: vec![(CB_BASE + 6, cb)], storage: vec![(UAV_BASE, buffer_id, buffer)] };
+            let binds = super::ComputeBinds {
+                cbs: vec![(CB_BASE + 6, cb)],
+                storage: vec![(UAV_BASE, buffer_id, buffer)],
+                tlas: Vec::new(),
+            };
             let (spawn_group, spawn_offsets) = self.bind_compute(&programs.spawn.0, &binds);
             let (update_group, update_offsets) = self.bind_compute(&programs.update.0, &binds);
             let mut pass =

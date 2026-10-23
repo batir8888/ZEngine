@@ -10,6 +10,7 @@ mod lights2d;
 mod particles;
 mod precompile;
 mod probes;
+mod raytracing;
 mod render;
 mod shader_passes;
 mod shadergraph;

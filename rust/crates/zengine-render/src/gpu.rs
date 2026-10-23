@@ -1,6 +1,8 @@
 //! The wgpu device: one per process, shared by every renderer, window surface and offscreen target.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Optional features used when the adapter has them (each has a fallback).
 const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
@@ -8,6 +10,46 @@ const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
     .union(wgpu::Features::POLYGON_MODE_LINE)
     .union(wgpu::Features::TIMESTAMP_QUERY)
     .union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES);
+
+/// Devices made from now on ask for ray queries (the project's Ray Tracing setting).
+static RAY_TRACING: AtomicBool = AtomicBool::new(false);
+
+/// Asks the devices made from now on for ray queries (inline ray tracing in compute shaders), on DX12 and Vulkan
+/// adapters that have them. On DX12 wgpu then compiles shaders with DXC (`dxcompiler.dll` of the shader compiler
+/// folder), which ray queries need.
+pub fn request_ray_tracing(on: bool) {
+    RAY_TRACING.store(on, Ordering::Relaxed);
+}
+
+/// The DXC library wgpu's DX12 backend can load: next to the executable (`dxc/bin/x64`) or by the DXC in use.
+fn dxcompiler_dll() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "dxcompiler.dll" } else { "libdxcompiler.so" };
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        candidates.push(dir.join("dxc").join("bin").join(arch).join(name));
+    }
+    if let Some(dir) = crate::dxc::dxc_path().parent() {
+        candidates.push(dir.join(name));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// An instance descriptor for `backends` (None: from `WGPU_BACKEND`, else the primary ones), DX12 compiling with
+/// DXC when ray tracing is asked for.
+fn instance_descriptor(backends: Option<wgpu::Backends>, ray_tracing: bool) -> wgpu::InstanceDescriptor {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+    match backends {
+        Some(b) => desc.backends = b,
+        None if std::env::var_os("WGPU_BACKEND").is_none() => desc.backends = wgpu::Backends::PRIMARY,
+        None => {}
+    }
+    if ray_tracing && let Some(dll) = dxcompiler_dll() {
+        desc.backend_options.dx12.shader_compiler =
+            wgpu::Dx12Compiler::DynamicDxc { dxc_path: dll.to_string_lossy().into_owned() };
+    }
+    desc
+}
 
 /// A graphics API the renderer runs on (the editor's Preferences list them in priority order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +115,15 @@ pub struct Gpu {
 impl Gpu {
     /// A device for the primary backend (D3D12, Vulkan or Metal). `surface` makes the adapter able to present to it.
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Arc<Gpu>, String> {
+        Self::new_with(instance, surface, RAY_TRACING.load(Ordering::Relaxed))
+    }
+
+    /// [`Gpu::new`], with ray queries when `ray_tracing` and the adapter has them.
+    pub fn new_with(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        ray_tracing: bool,
+    ) -> Result<Arc<Gpu>, String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -80,26 +131,38 @@ impl Gpu {
             apply_limit_buckets: false,
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
-        let features = adapter.features() & WANTED;
-        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        let mut features = adapter.features() & WANTED;
+        let mut limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        let ray_query = ray_tracing && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        if ray_query {
+            features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            limits = limits.using_minimum_supported_acceleration_structure_values();
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ZEngine"),
             required_features: features,
             required_limits: limits,
+            // SAFETY: only the ray query features are experimental; asked for by the project's setting.
+            experimental_features: if ray_query {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
             ..Default::default()
         }))
         .map_err(|e| format!("cannot create the GPU device: {e}"))?;
+        if ray_query {
+            zengine_core::log_info!("Ray tracing: ray queries on");
+        } else if ray_tracing {
+            zengine_core::log_warn!("Ray tracing: this GPU or graphics API has no ray queries (DX12 needs DXC)");
+        }
         let info = adapter.get_info();
         zengine_core::log_info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
         Ok(Arc::new(Gpu { instance, adapter, device, queue }))
     }
 
     pub fn new_instance() -> wgpu::Instance {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
-        if std::env::var_os("WGPU_BACKEND").is_none() {
-            desc.backends = wgpu::Backends::PRIMARY;
-        }
-        wgpu::Instance::new(desc)
+        wgpu::Instance::new(instance_descriptor(None, RAY_TRACING.load(Ordering::Relaxed)))
     }
 
     /// A device on the first API of `order` that works, falling back to the next ones, with the window surface
@@ -116,8 +179,7 @@ impl Gpu {
         }
         let mut errors = Vec::new();
         for (i, api) in order.iter().enumerate() {
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
-            desc.backends = api.backend().into();
+            let desc = instance_descriptor(Some(api.backend().into()), RAY_TRACING.load(Ordering::Relaxed));
             let instance = wgpu::Instance::new(desc);
             match make_surface(&instance).and_then(|s| Ok((Self::new(instance, Some(&s))?, s))) {
                 Ok(r) => return Ok(r),
@@ -135,6 +197,16 @@ impl Gpu {
     /// A device without a window (tools, tests, headless runs).
     pub fn headless() -> Result<Arc<Gpu>, String> {
         Self::new(Self::new_instance(), None)
+    }
+
+    /// A device without a window with ray queries when the adapter has them (tests).
+    pub fn headless_ray_tracing() -> Result<Arc<Gpu>, String> {
+        Self::new_with(wgpu::Instance::new(instance_descriptor(None, true)), None, true)
+    }
+
+    /// The device has ray queries (inline ray tracing in compute shaders).
+    pub fn ray_tracing(&self) -> bool {
+        self.has(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
     }
 
     pub fn has(&self, f: wgpu::Features) -> bool {

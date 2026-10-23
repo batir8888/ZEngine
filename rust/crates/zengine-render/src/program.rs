@@ -33,6 +33,8 @@ pub enum BindKind {
     Storage {
         read_only: bool,
     },
+    /// A top level acceleration structure (ray queries).
+    AccelerationStructure,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +71,9 @@ pub fn reflect(module: &naga::Module, stage: wgpu::ShaderStages) -> Vec<Binding>
             (naga::AddressSpace::Uniform, _) => BindKind::Uniform { size: inner.size(module.to_ctx()) as u64 },
             (naga::AddressSpace::Storage { access }, _) => {
                 BindKind::Storage { read_only: !access.contains(naga::StorageAccess::STORE) }
+            }
+            (naga::AddressSpace::Handle, naga::TypeInner::AccelerationStructure { .. }) => {
+                BindKind::AccelerationStructure
             }
             (naga::AddressSpace::Handle, naga::TypeInner::Sampler { comparison }) => {
                 BindKind::Sampler { comparison: *comparison }
@@ -255,6 +260,7 @@ fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindG
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
+                BindKind::AccelerationStructure => wgpu::BindingType::AccelerationStructure { vertex_return: false },
                 BindKind::Texture { dim, sample } => wgpu::BindingType::Texture {
                     sample_type: if ov.unfilterable_textures.contains(&b.binding)
                         || RAW_DEPTH_TEXTURES.contains(&b.binding)

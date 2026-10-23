@@ -587,6 +587,10 @@ pub struct Renderer {
     pub(crate) compute: HashMap<String, crate::compute::ComputeState>,
     pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
     pub(crate) next_compute_buffer: i32,
+    /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
+    pub(crate) rtas: HashMap<i32, crate::raytracing::Rtas>,
+    pub(crate) next_rtas: i32,
+    pub(crate) blas: HashMap<usize, crate::raytracing::BlasEntry>,
     /// Storage buffers of draws without one bound.
     fallback_storage: wgpu::Buffer,
     /// Visual effects: their programs by asset version and their particle buffers by component.
@@ -648,6 +652,8 @@ type OccludeeIndex = Arc<FastMap<ObjectId, usize>>;
 pub(crate) struct ComputeBinds {
     pub cbs: Vec<(u32, UniformRef)>,
     pub storage: Vec<(u32, u64, wgpu::Buffer)>,
+    /// Acceleration structures by binding (ray queries).
+    pub tlas: Vec<(u32, Arc<wgpu::Tlas>)>,
 }
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -804,6 +810,9 @@ impl Renderer {
             compute: HashMap::new(),
             compute_buffers: HashMap::new(),
             next_compute_buffer: 1,
+            rtas: HashMap::new(),
+            next_rtas: 1,
+            blas: HashMap::new(),
             fallback_storage: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("empty storage"),
                 size: 64,
@@ -1124,6 +1133,8 @@ impl Renderer {
                     let id = binds.storage.iter().find(|(b0, _, _)| *b0 == b.binding).map_or(0, |s| s.1);
                     key.push(id | 1 << 41);
                 }
+                // Draw programs do not trace rays (compute programs bind theirs in bind_compute).
+                BindKind::AccelerationStructure => key.push(0),
             }
         }
         let hash = key.iter().fold(0u64, |h, &k| (h.rotate_left(5) ^ k).wrapping_mul(0x517c_c1b7_2722_0a95));
@@ -1153,6 +1164,7 @@ impl Renderer {
                         let fallback = if *comparison { &self.samplers.shadow } else { &self.samplers.linear };
                         wgpu::BindingResource::Sampler(&s.unwrap_or(fallback).sampler)
                     }
+                    BindKind::AccelerationStructure => continue,
                     BindKind::Storage { .. } => match binds.storage.iter().find(|(b0, _, _)| *b0 == b.binding) {
                         Some((_, _, buf)) => buf.as_entire_binding(),
                         None => self.fallback_storage.as_entire_binding(),
@@ -2896,13 +2908,15 @@ impl Renderer {
         self.submit(enc);
     }
 
-    /// Bind group of a compute program (constant buffers with dynamic offsets, storage buffers).
+    /// Bind group of a compute program (constant buffers with dynamic offsets, storage buffers, acceleration
+    /// structures).
     pub(crate) fn bind_compute(&mut self, program: &Program, binds: &ComputeBinds) -> (wgpu::BindGroup, Vec<u32>) {
         let mut offsets = Vec::new();
-        /// A constant buffer (arena chunk, size) or a storage buffer.
+        /// A constant buffer (arena chunk, size), a storage buffer or an acceleration structure.
         enum Src {
             Cb(u32, u64),
             Storage(wgpu::Buffer),
+            Tlas(Arc<wgpu::Tlas>),
         }
         let mut entries_src: Vec<(u32, Src)> = Vec::new();
         for b in &program.bindings {
@@ -2933,6 +2947,11 @@ impl Renderer {
                         });
                     entries_src.push((b.binding, Src::Storage(buf)));
                 }
+                BindKind::AccelerationStructure => {
+                    if let Some((_, t)) = binds.tlas.iter().find(|(reg, _)| *reg == b.binding) {
+                        entries_src.push((b.binding, Src::Tlas(t.clone())));
+                    }
+                }
                 _ => {}
             }
         }
@@ -2947,6 +2966,7 @@ impl Renderer {
                         size: wgpu::BufferSize::new(*size),
                     }),
                     Src::Storage(buf) => buf.as_entire_binding(),
+                    Src::Tlas(t) => t.as_binding(),
                 },
             })
             .collect();

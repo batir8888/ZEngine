@@ -787,7 +787,13 @@ impl EditorApp {
         if self.prefs.console_clear_on_play {
             zengine_core::log::clear();
         }
-        if self.engine.enter_play() {
+        // Awake and OnEnable may use compute shaders: the renderer is lent to scripts meanwhile.
+        let e = self.engine.clone();
+        let entered = match self.renderer.as_mut() {
+            Some(r) => zengine_engine::bridge::lend_renderer(r, || e.enter_play()),
+            None => e.enter_play(),
+        };
+        if entered {
             self.focus_window("Game");
             self.set_status("Play Mode", 0);
         } else {

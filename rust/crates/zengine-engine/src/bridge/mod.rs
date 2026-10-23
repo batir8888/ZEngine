@@ -23,9 +23,10 @@ mod systems;
 pub mod uitk;
 mod world;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
 use zengine_core::log_error;
@@ -62,6 +63,8 @@ pub struct EditorHooks {
 thread_local! {
     static EDITOR_HOOKS: RefCell<EditorHooks> = RefCell::new(EditorHooks::default());
     static RENDERER: RefCell<Weak<RefCell<Renderer>>> = const { RefCell::new(Weak::new()) };
+    /// The renderer a host lends to scripts during [`lend_renderer`] (taken out while a bridge call uses it).
+    static LENT: Cell<Option<NonNull<Renderer>>> = const { Cell::new(None) };
 }
 
 /// Installs the editor hooks for this thread (C++ `SetEditorHooks`).
@@ -79,8 +82,42 @@ pub fn set_renderer(renderer: Option<&Rc<RefCell<Renderer>>>) {
     RENDERER.with(|r| *r.borrow_mut() = renderer.map_or_else(Weak::new, Rc::downgrade));
 }
 
-pub(crate) fn renderer() -> Option<Rc<RefCell<Renderer>>> {
-    RENDERER.with(|r| r.borrow().upgrade())
+/// Runs `f` (script code: an engine tick, entering Play mode) with `renderer` lent to the scripts' compute shaders
+/// and ray tracing, for hosts that own their renderer (the player, the editor); [`set_renderer`] shares one instead.
+pub fn lend_renderer<T>(renderer: &mut Renderer, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<NonNull<Renderer>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LENT.with(|l| l.set(self.0));
+        }
+    }
+    let _restore = Restore(LENT.with(|l| l.replace(Some(NonNull::from(renderer)))));
+    f()
+}
+
+/// Whether scripts have a renderer now (lent or shared).
+pub(crate) fn has_renderer() -> bool {
+    LENT.with(|l| l.get().is_some()) || RENDERER.with(|r| r.borrow().strong_count() > 0)
+}
+
+/// Runs `f` on the renderer scripts may use: the lent one, else the shared one. None without one (or while it is
+/// in use further up the stack).
+pub(crate) fn with_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
+    if let Some(mut p) = LENT.with(Cell::take) {
+        struct Back(NonNull<Renderer>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                LENT.with(|l| l.set(Some(self.0)));
+            }
+        }
+        let _back = Back(p);
+        // SAFETY: `lend_renderer` holds the exclusive borrow while the pointer is lent, and the pointer is out of
+        // LENT while this reference lives, so no other reference to the renderer exists.
+        return Some(f(unsafe { p.as_mut() }));
+    }
+    let rc = RENDERER.with(|r| r.borrow().upgrade())?;
+    let mut r = rc.try_borrow_mut().ok()?;
+    Some(f(&mut r))
 }
 
 /// Releases what scripts created and did not hand to the engine (C++ `UITKBridgeReset`): called through the

@@ -128,6 +128,7 @@ impl EditorApp {
             "test-runner" => self.show.test_runner = true,
             "shortcuts" => self.show.shortcuts = true,
             "prefs" => self.show.prefs = true,
+            "settings" => self.show.settings = true,
             "safe-mode" => {
                 self.dialog = crate::app::Dialog::None;
                 self.enter_safe_mode();

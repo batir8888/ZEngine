@@ -11,6 +11,7 @@ pub mod dxc;
 pub mod gpu;
 pub mod precompile;
 pub mod program;
+pub mod raytracing;
 pub mod renderer;
 pub mod resources;
 pub mod shader;

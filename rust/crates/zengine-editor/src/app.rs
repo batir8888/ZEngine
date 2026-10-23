@@ -1003,6 +1003,10 @@ impl EditorApp {
             || !a.bench.as_os_str().is_empty()
             || (a.headless && a.remote);
         self.load_preferences(); // before the graphics: they pick the graphics API
+        if !project.as_os_str().is_empty() {
+            // The project's Ray Tracing setting decides how the device is made (a change applies at the next start).
+            zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&project).ray_tracing);
+        }
         if let Err(e) = self.init_graphics() {
             log_error!("{e}");
             return 1;
@@ -1663,10 +1667,18 @@ impl EditorApp {
         }
         {
             let _s = zengine_platform::profiler::Scope::new("Engine.Tick");
-            e.tick(self.delta_time);
-            if e.state() == PlayState::Edit {
-                // [ExecuteAlways]
-                e.editor_update(self.delta_time);
+            let dt = self.delta_time;
+            let tick = || {
+                e.tick(dt);
+                if e.state() == PlayState::Edit {
+                    // [ExecuteAlways]
+                    e.editor_update(dt);
+                }
+            };
+            // Scripts' compute shaders and ray tracing run on the editor's renderer.
+            match self.renderer.as_mut() {
+                Some(r) => zengine_engine::bridge::lend_renderer(r, tick),
+                None => tick(),
             }
         }
         if e.quit_requested.get() {

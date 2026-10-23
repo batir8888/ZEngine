@@ -327,6 +327,7 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     if shipped.is_dir() {
         zengine_render::program::add_shipped_cache(shipped);
     }
+    zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&args.project).ray_tracing);
     // Window + renderer. Declared before the engine: the engine shuts down first.
     let (mut window, mut renderer) = if args.headless {
         match Renderer::headless() {
@@ -388,7 +389,7 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
         log_warn!("Start scene '{scene_path}' not found; showing an empty scene");
         engine.new_scene("Untitled");
     }
-    if !engine.enter_play() {
+    if !zengine_engine::bridge::lend_renderer(&mut renderer, || engine.enter_play()) {
         log_error!("Could not start the game");
         return EXIT_GAME_FAILED;
     }
@@ -448,7 +449,7 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
         last = now;
 
         engine.input_enabled.set(true);
-        engine.tick(dt);
+        zengine_engine::bridge::lend_renderer(&mut renderer, || engine.tick(dt));
         if engine.quit_requested.get() {
             break;
         }
