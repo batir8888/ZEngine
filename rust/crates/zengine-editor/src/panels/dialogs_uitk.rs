@@ -230,10 +230,22 @@ impl EditorApp {
                         b.end();
                     }
                     Dialog::RestartRequired => {
-                        b.text("The graphics API list has changed.", "dlg-text");
+                        // `dialog_text`: what changed (empty: the graphics API list).
+                        let what =
+                            if a.dialog_text.is_empty() { "The graphics API list has changed." } else { &a.dialog_text };
+                        b.text(what, "dlg-text");
                         b.text("Restart the editor to apply it.", "dlg-text");
                         b.begin_box("dlg-buttons");
-                        b.btn("Restart Now", |a| a.restart_editor(), "");
+                        b.btn(
+                            "Restart Now",
+                            |a| {
+                                if !a.dialog_text.is_empty() {
+                                    a.engine.save_project_settings(); // the restart reads the project's settings
+                                }
+                                a.restart_editor()
+                            },
+                            "",
+                        );
                         b.btn("Later", close, "");
                         b.end();
                     }
