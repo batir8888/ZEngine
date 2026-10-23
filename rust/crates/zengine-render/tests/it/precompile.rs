@@ -182,13 +182,13 @@ fn builds_ship_the_variants_their_materials_use() {
     let effects = [db.ref_from_path("Assets/Sparks.vfx")];
 
     // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants, 2 of the unused shader (3 stages
-    // each), 1 kernel, the 4 stages of the effect and the manifest
+    // each), 1 kernel, the stages of the effect and the manifest
     let cache = root.join("Build").join("ShaderCache");
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
     let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!((report.variants, report.stripped), (10, 6));
-    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 10 * 3 + 1 + 4 + 1);
+    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 10 * 3 + 1 + zengine_render::vfx::VFX_STAGES.len() + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();

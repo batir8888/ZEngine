@@ -476,8 +476,13 @@ impl Program {
     }
 
     pub fn new_compute(device: &wgpu::Device, name: &str, cs: StageCode) -> Program {
+        Self::new_compute_with(device, name, cs, &LayoutOverrides::default())
+    }
+
+    /// [`Program::new_compute`] with layout overrides (unfilterable textures).
+    pub fn new_compute_with(device: &wgpu::Device, name: &str, cs: StageCode, ov: &LayoutOverrides) -> Program {
         let bindings = merge(std::slice::from_ref(&cs.bindings));
-        let (bind_group_layout, pipeline_layout) = Self::layouts(device, name, &bindings, &LayoutOverrides::default());
+        let (bind_group_layout, pipeline_layout) = Self::layouts(device, name, &bindings, ov);
         Program {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name: name.to_owned(),

@@ -5,11 +5,14 @@
 //!   the play and stop events start and stop it.
 //! - Initialize: the capacity (particle slots on the GPU) and blocks that set each new particle.
 //! - Update: blocks applied every frame (forces, drag, turbulence, collision); age and death always.
-//! - Output: quads facing the camera (blend, texture, space) and blocks over the particles' life.
+//! - Output: quads facing the camera or a mesh per particle (blend, texture, space, sorting back to front) and
+//!   blocks over the particles' life.
 //!
-//! A block setting is a literal or an exposed property, which VisualEffect components override. The graph becomes
-//! HLSL ([`generate`]): compute kernels `CSSpawn` and `CSUpdate` over the particle buffer, and `VSVfx` / `PSVfx`
-//! drawing it. The renderer simulates once per frame and draws in every view.
+//! A block setting is a literal, an exposed property (which VisualEffect components override) or an operator: a
+//! computation over values, properties, other operators and the particle's attributes (Add, Lerp, Sine, Time,
+//! Random Range, Get Position...). The graph becomes HLSL ([`generate`]): compute kernels `CSSpawn` and `CSUpdate`
+//! over the particle buffer, `CSSortKeys` / `CSSortStep` sorting them by distance, and `VSVfx` / `VSVfxMesh` /
+//! `PSVfx` drawing them. The renderer simulates once per frame and draws (and sorts) in every view.
 
 use std::collections::BTreeMap;
 
@@ -29,8 +32,19 @@ pub const MAX_VFX_CAPACITY: u32 = 4_000_000;
 pub const VFX_PARTICLE_BYTES: u64 = 64;
 
 /// The entry points of an effect's program: (entry, stage).
-pub const VFX_STAGES: [(&str, Stage); 4] =
-    [("CSSpawn", Stage::Compute), ("CSUpdate", Stage::Compute), ("VSVfx", Stage::Vertex), ("PSVfx", Stage::Fragment)];
+pub const VFX_STAGES: [(&str, Stage); 7] = [
+    ("CSSpawn", Stage::Compute),
+    ("CSUpdate", Stage::Compute),
+    ("CSSortKeys", Stage::Compute),
+    ("CSSortStep", Stage::Compute),
+    ("VSVfx", Stage::Vertex),
+    ("VSVfxMesh", Stage::Vertex),
+    ("PSVfx", Stage::Fragment),
+];
+/// Output blend modes by `VfxAsset::blend`.
+pub const VFX_BLENDS: [&str; 3] = ["Alpha", "Additive", "Opaque"];
+/// Operators one value may chain (deeper chains, or cycles, are errors).
+pub const MAX_VFX_OPERATOR_DEPTH: usize = 32;
 /// Defines every stage is compiled with.
 pub const VFX_DEFINES: [&str; 1] = ["ZENGINE=1"];
 
@@ -66,11 +80,139 @@ pub struct VfxProperty {
     pub value: [f32; 4],
 }
 
-/// A block setting: a literal, or the value of an exposed property.
+/// A block setting: a literal, the value of an exposed property, or the result of an operator (index into
+/// [`VfxAsset::operators`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum VfxValue {
     Literal([f32; 4]),
     Property(String),
+    Operator(usize),
+}
+
+/// An operator node: its type ([`VFX_OPERATORS`]), the type of its values (the editor's fields) and its inputs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VfxOperator {
+    pub op: String,
+    pub value_type: VfxValueType,
+    pub inputs: BTreeMap<String, VfxValue>,
+}
+
+impl VfxOperator {
+    /// An operator of type `op` with its default inputs.
+    pub fn new(op: &str) -> VfxOperator {
+        let t = operator_type(op);
+        let inputs = t
+            .map(|t| t.inputs.iter().map(|(n, _, v)| ((*n).to_owned(), VfxValue::Literal(*v))).collect())
+            .unwrap_or_default();
+        let value_type = t.map_or(VfxValueType::Float, |t| t.value_type);
+        VfxOperator { op: op.to_owned(), value_type, inputs }
+    }
+}
+
+/// An operator type: inputs (name, type when not the operator's own, default) and an HLSL float4 expression with
+/// `$input` for each input's float4. Expressions may read the particle (`position`, `velocity`, `age`,
+/// `lifetime`, `index`), `rng` and the time (`vfxTime.y`).
+pub struct VfxOperatorType {
+    pub name: &'static str,
+    /// The type of its result (and, for arithmetic, of its inputs) a new operator gets.
+    pub value_type: VfxValueType,
+    pub inputs: &'static [(&'static str, Option<VfxValueType>, [f32; 4])],
+    pub code: &'static str,
+}
+
+/// The operators a graph can use.
+pub const VFX_OPERATORS: &[VfxOperatorType] = &[
+    VfxOperatorType {
+        name: "Add",
+        value_type: Float,
+        inputs: &[("a", None, [0.0; 4]), ("b", None, [0.0; 4])],
+        code: "($a + $b)",
+    },
+    VfxOperatorType {
+        name: "Subtract",
+        value_type: Float,
+        inputs: &[("a", None, [0.0; 4]), ("b", None, [0.0; 4])],
+        code: "($a - $b)",
+    },
+    VfxOperatorType {
+        name: "Multiply",
+        value_type: Float,
+        inputs: &[("a", None, [1.0; 4]), ("b", None, [1.0; 4])],
+        code: "($a * $b)",
+    },
+    VfxOperatorType {
+        name: "Divide",
+        value_type: Float,
+        inputs: &[("a", None, [1.0; 4]), ("b", None, [1.0; 4])],
+        code: "($a / (abs($b) < 1e-6 ? sign($b + 1e-30) * 1e-6 : $b))",
+    },
+    VfxOperatorType {
+        name: "Lerp",
+        value_type: Float,
+        inputs: &[("a", None, [0.0; 4]), ("b", None, [1.0; 4]), ("t", Some(Float), [0.5, 0.0, 0.0, 0.0])],
+        code: "lerp($a, $b, $t.x)",
+    },
+    VfxOperatorType {
+        name: "Min",
+        value_type: Float,
+        inputs: &[("a", None, [0.0; 4]), ("b", None, [0.0; 4])],
+        code: "min($a, $b)",
+    },
+    VfxOperatorType {
+        name: "Max",
+        value_type: Float,
+        inputs: &[("a", None, [0.0; 4]), ("b", None, [0.0; 4])],
+        code: "max($a, $b)",
+    },
+    VfxOperatorType {
+        name: "Clamp",
+        value_type: Float,
+        inputs: &[("value", None, [0.0; 4]), ("min", None, [0.0; 4]), ("max", None, [1.0; 4])],
+        code: "clamp($value, $min, $max)",
+    },
+    VfxOperatorType { name: "Abs", value_type: Float, inputs: &[("a", None, [0.0; 4])], code: "abs($a)" },
+    VfxOperatorType { name: "Sine", value_type: Float, inputs: &[("a", None, [0.0; 4])], code: "sin($a)" },
+    VfxOperatorType { name: "Cosine", value_type: Float, inputs: &[("a", None, [0.0; 4])], code: "cos($a)" },
+    VfxOperatorType {
+        name: "Length",
+        value_type: Float,
+        inputs: &[("a", Some(Vector3), [0.0; 4])],
+        code: "length($a.xyz).xxxx",
+    },
+    VfxOperatorType {
+        name: "Normalize",
+        value_type: Vector3,
+        inputs: &[("a", None, [0.0, 1.0, 0.0, 0.0])],
+        code: "float4(normalize($a.xyz + float3(0.0, 1e-9, 0.0)), 0.0)",
+    },
+    VfxOperatorType {
+        name: "Combine",
+        value_type: Vector3,
+        inputs: &[("x", Some(Float), [0.0; 4]), ("y", Some(Float), [0.0; 4]), ("z", Some(Float), [0.0; 4])],
+        code: "float4($x.x, $y.x, $z.x, 0.0)",
+    },
+    VfxOperatorType {
+        name: "Random Range",
+        value_type: Float,
+        inputs: &[("min", None, [0.0; 4]), ("max", None, [1.0; 4])],
+        code: "lerp($min, $max, VfxRand(rng))",
+    },
+    VfxOperatorType { name: "Time", value_type: Float, inputs: &[], code: "vfxTime.yyyy" },
+    VfxOperatorType { name: "Get Position", value_type: Vector3, inputs: &[], code: "float4(position, 1.0)" },
+    VfxOperatorType { name: "Get Velocity", value_type: Vector3, inputs: &[], code: "float4(velocity, 0.0)" },
+    VfxOperatorType { name: "Get Age", value_type: Float, inputs: &[], code: "age.xxxx" },
+    VfxOperatorType { name: "Get Lifetime", value_type: Float, inputs: &[], code: "lifetime.xxxx" },
+    VfxOperatorType {
+        name: "Age Over Lifetime",
+        value_type: Float,
+        inputs: &[],
+        code: "saturate(age / max(lifetime, 1e-4)).xxxx",
+    },
+    VfxOperatorType { name: "Particle Index", value_type: Float, inputs: &[], code: "((float)index).xxxx" },
+];
+
+pub fn operator_type(name: &str) -> Option<&'static VfxOperatorType> {
+    VFX_OPERATORS.iter().find(|o| o.name == name)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,13 +248,18 @@ pub struct VfxAsset {
     pub initialize: Vec<VfxBlock>,
     pub update: Vec<VfxBlock>,
     pub output: Vec<VfxBlock>,
-    /// 0 alpha, 1 additive.
+    /// 0 alpha, 1 additive, 2 opaque (depth written; for meshes).
     pub blend: i32,
     /// Texture of the quads ("" = a soft disc).
     pub texture: String,
     /// Particles live in world space (they stay where they were spawned when the object moves) or in the object's.
     pub world_space: bool,
+    /// Output: drawn back to front (sorted by distance to the camera in each view).
+    pub sort: bool,
+    /// Output: a mesh per particle (scaled by its size) instead of camera-facing quads; "" = quads.
+    pub mesh: String,
     pub properties: Vec<VfxProperty>,
+    pub operators: Vec<VfxOperator>,
 }
 
 impl Default for VfxAsset {
@@ -135,7 +282,10 @@ impl Default for VfxAsset {
             blend: 1,
             texture: String::new(),
             world_space: true,
+            sort: false,
+            mesh: String::new(),
             properties: Vec::new(),
+            operators: Vec::new(),
         }
     }
 }
@@ -233,6 +383,12 @@ pub const VFX_BLOCKS: &[VfxBlockType] = &[
         code: "if (position.y < $height.x && velocity.y < 0.0) { position.y = $height.x; velocity.y = -velocity.y * $bounce.x; }",
     },
     VfxBlockType {
+        name: "Collide with Depth Buffer",
+        context: Update,
+        settings: &[("bounce", Float, [0.5, 0.0, 0.0, 0.0]), ("thickness", Float, [0.5, 0.0, 0.0, 0.0])],
+        code: "VfxDepthCollide(position, velocity, $bounce.x, $thickness.x);",
+    },
+    VfxBlockType {
         name: "Color over Life",
         context: Output,
         settings: &[("start", Color, [1.0, 1.0, 1.0, 1.0]), ("end", Color, [1.0, 1.0, 1.0, 0.0])],
@@ -279,24 +435,29 @@ fn value_json(v: &VfxValue) -> Json {
     match v {
         VfxValue::Literal(f) => json!(f.iter().map(|x| *x as f64).collect::<Vec<_>>()),
         VfxValue::Property(p) => json!({"property": p}),
+        VfxValue::Operator(i) => json!({"operator": i}),
     }
 }
 
 fn value_from(j: Option<&Json>, def: [f32; 4]) -> VfxValue {
-    match j.and_then(|j| j.get("property")).and_then(Json::as_str) {
-        Some(p) => VfxValue::Property(p.to_owned()),
+    if let Some(p) = j.and_then(|j| j.get("property")).and_then(Json::as_str) {
+        return VfxValue::Property(p.to_owned());
+    }
+    match j.and_then(|j| j.get("operator")).and_then(Json::as_u64) {
+        Some(i) => VfxValue::Operator(i as usize),
         None => VfxValue::Literal(floats(j, def)),
     }
+}
+
+fn values_json(values: &BTreeMap<String, VfxValue>) -> Json {
+    Json::Object(values.iter().map(|(k, v)| (k.clone(), value_json(v))).collect::<Map<String, Json>>())
 }
 
 fn blocks_json(blocks: &[VfxBlock]) -> Json {
     Json::Array(
         blocks
             .iter()
-            .map(|b| {
-                let settings: Map<String, Json> = b.settings.iter().map(|(k, v)| (k.clone(), value_json(v))).collect();
-                json!({"type": b.block_type, "enabled": b.enabled, "settings": settings})
-            })
+            .map(|b| json!({"type": b.block_type, "enabled": b.enabled, "settings": values_json(&b.settings)}))
             .collect(),
     )
 }
@@ -311,7 +472,7 @@ fn blocks_from(j: Option<&Json>) -> Vec<VfxBlock> {
         for (k, v) in block.settings.iter_mut() {
             let def = match v {
                 VfxValue::Literal(f) => *f,
-                VfxValue::Property(_) => [0.0; 4],
+                _ => [0.0; 4],
             };
             if let Some(s) = given.and_then(|g| g.get(k)) {
                 *v = value_from(Some(s), def);
@@ -331,15 +492,22 @@ impl VfxAsset {
             .collect();
         let bursts: Vec<Json> =
             self.bursts.iter().map(|b| json!({"time": b.time, "count": b.count, "event": b.event})).collect();
+        let operators: Vec<Json> = self
+            .operators
+            .iter()
+            .map(|o| json!({"type": o.op, "valueType": o.value_type.name(), "inputs": values_json(&o.inputs)}))
+            .collect();
         json!({
             "format": VFX_FORMAT,
             "version": 1,
             "properties": props,
+            "operators": operators,
             "spawn": {"rate": value_json(&self.rate), "bursts": bursts, "playEvent": self.play_event, "stopEvent": self.stop_event},
             "initialize": {"capacity": self.capacity, "blocks": blocks_json(&self.initialize)},
             "update": {"blocks": blocks_json(&self.update)},
-            "output": {"blend": if self.blend == 1 { "Additive" } else { "Alpha" }, "texture": self.texture,
-                       "worldSpace": self.world_space, "blocks": blocks_json(&self.output)},
+            "output": {"blend": VFX_BLENDS[self.blend.clamp(0, 2) as usize], "texture": self.texture,
+                       "worldSpace": self.world_space, "sort": self.sort, "mesh": self.mesh,
+                       "blocks": blocks_json(&self.output)},
         })
     }
 
@@ -359,7 +527,30 @@ impl VfxAsset {
                 value: floats(p.get("value"), [0.0; 4]),
             })
             .collect();
-        let mut a = VfxAsset { properties, ..Default::default() };
+        let operators = j
+            .get("operators")
+            .and_then(Json::as_array)
+            .into_iter()
+            .flatten()
+            .map(|o| {
+                let mut op = VfxOperator::new(o.get("type").and_then(Json::as_str).unwrap_or(""));
+                if let Some(t) = o.get("valueType").and_then(Json::as_str) {
+                    op.value_type = VfxValueType::from_name(t);
+                }
+                let given = o.get("inputs");
+                for (k, v) in op.inputs.iter_mut() {
+                    let def = match v {
+                        VfxValue::Literal(f) => *f,
+                        _ => [0.0; 4],
+                    };
+                    if let Some(s) = given.and_then(|g| g.get(k)) {
+                        *v = value_from(Some(s), def);
+                    }
+                }
+                op
+            })
+            .collect();
+        let mut a = VfxAsset { properties, operators, ..Default::default() };
         let sp = j.get("spawn");
         a.rate = value_from(sp.and_then(|s| s.get("rate")), [0.0; 4]);
         a.bursts = sp
@@ -388,7 +579,13 @@ impl VfxAsset {
         a.update = blocks_from(j.get("update").and_then(|u| u.get("blocks")));
         let out = j.get("output");
         a.output = blocks_from(out.and_then(|o| o.get("blocks")));
-        a.blend = if text(out, "blend", "Additive") == "Alpha" { 0 } else { 1 };
+        a.blend = match text(out, "blend", "Additive").as_str() {
+            "Alpha" => 0,
+            "Opaque" => 2,
+            _ => 1,
+        };
+        a.sort = out.and_then(|o| o.get("sort")).and_then(Json::as_bool).unwrap_or(false);
+        a.mesh = text(out, "mesh", "");
         a.texture = text(out, "texture", "");
         a.world_space = out.and_then(|o| o.get("worldSpace")).and_then(Json::as_bool).unwrap_or(true);
         Some(a)
@@ -399,8 +596,21 @@ impl VfxAsset {
         self.properties.iter().position(|p| p.name == name)
     }
 
-    /// The value of `v`: its literal, or the property's value from `overrides` (by name) or its default.
+    /// The value of `v`: its literal, the property's value from `overrides` (by name) or its default, or its
+    /// operator's result at time 0.
     pub fn evaluate(&self, v: &VfxValue, overrides: &BTreeMap<String, [f32; 4]>) -> [f32; 4] {
+        self.evaluate_at(v, overrides, 0.0, 0)
+    }
+
+    /// [`VfxAsset::evaluate`] on the CPU at `time` (the spawn rate): operators on particle attributes give 0, Random
+    /// Range its middle.
+    pub fn evaluate_at(
+        &self,
+        v: &VfxValue,
+        overrides: &BTreeMap<String, [f32; 4]>,
+        time: f32,
+        depth: usize,
+    ) -> [f32; 4] {
         match v {
             VfxValue::Literal(f) => *f,
             VfxValue::Property(p) => overrides
@@ -408,6 +618,53 @@ impl VfxAsset {
                 .copied()
                 .or_else(|| self.properties.iter().find(|x| &x.name == p).map(|x| x.value))
                 .unwrap_or([0.0; 4]),
+            VfxValue::Operator(i) => {
+                let Some(o) = self.operators.get(*i).filter(|_| depth < MAX_VFX_OPERATOR_DEPTH) else {
+                    return [0.0; 4];
+                };
+                let input =
+                    |n: &str| o.inputs.get(n).map_or([0.0; 4], |v| self.evaluate_at(v, overrides, time, depth + 1));
+                let map2 = |f: &dyn Fn(f32, f32) -> f32| {
+                    let (a, b) = (input("a"), input("b"));
+                    [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])]
+                };
+                let map1 = |f: &dyn Fn(f32) -> f32| input("a").map(f);
+                match o.op.as_str() {
+                    "Add" => map2(&|a, b| a + b),
+                    "Subtract" => map2(&|a, b| a - b),
+                    "Multiply" => map2(&|a, b| a * b),
+                    "Divide" => map2(&|a, b| if b.abs() < 1e-6 { a / 1e-6_f32.copysign(b) } else { a / b }),
+                    "Min" => map2(&f32::min),
+                    "Max" => map2(&f32::max),
+                    "Lerp" => {
+                        let (a, b, t) = (input("a"), input("b"), input("t")[0]);
+                        [0, 1, 2, 3].map(|k| a[k] + (b[k] - a[k]) * t)
+                    }
+                    "Clamp" => {
+                        let (v, lo, hi) = (input("value"), input("min"), input("max"));
+                        [0, 1, 2, 3].map(|k| v[k].max(lo[k]).min(hi[k]))
+                    }
+                    "Abs" => map1(&f32::abs),
+                    "Sine" => map1(&f32::sin),
+                    "Cosine" => map1(&f32::cos),
+                    "Length" => {
+                        let a = input("a");
+                        [(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt(); 4]
+                    }
+                    "Normalize" => {
+                        let a = input("a");
+                        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
+                        [a[0] / l, a[1] / l, a[2] / l, 0.0]
+                    }
+                    "Combine" => [input("x")[0], input("y")[0], input("z")[0], 0.0],
+                    "Random Range" => {
+                        let (lo, hi) = (input("min"), input("max"));
+                        [0, 1, 2, 3].map(|k| (lo[k] + hi[k]) * 0.5)
+                    }
+                    "Time" => [time; 4],
+                    _ => [0.0; 4],
+                }
+            }
         }
     }
 
@@ -436,6 +693,45 @@ fn hlsl_float(v: f32) -> String {
     }
 }
 
+/// The HLSL float4 expression of a value (operators expanded; cycles and missing ones are errors).
+fn value_expr(a: &VfxAsset, v: &VfxValue, depth: usize, errors: &mut Vec<String>) -> String {
+    match v {
+        VfxValue::Literal(v) => format!("float4({})", v.map(hlsl_float).join(", ")),
+        VfxValue::Property(p) => match a.property_index(p).filter(|&i| i < MAX_VFX_PROPERTIES) {
+            Some(i) => format!("vfxProps[{i}]"),
+            None => {
+                errors.push(format!("no property '{p}'"));
+                "float4(0, 0, 0, 0)".to_owned()
+            }
+        },
+        VfxValue::Operator(i) => {
+            if depth >= MAX_VFX_OPERATOR_DEPTH {
+                errors.push(format!("operator {i}: a cycle (or more than {MAX_VFX_OPERATOR_DEPTH} chained operators)"));
+                return "float4(0, 0, 0, 0)".to_owned();
+            }
+            let Some(o) = a.operators.get(*i) else {
+                errors.push(format!("no operator {i}"));
+                return "float4(0, 0, 0, 0)".to_owned();
+            };
+            let Some(t) = operator_type(&o.op) else {
+                errors.push(format!("unknown operator '{}'", o.op));
+                return "float4(0, 0, 0, 0)".to_owned();
+            };
+            let mut code = t.code.to_owned();
+            let mut names: Vec<&str> = t.inputs.iter().map(|s| s.0).collect();
+            names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+            for name in names {
+                let expr = match o.inputs.get(name) {
+                    Some(v) => value_expr(a, v, depth + 1, errors),
+                    None => "float4(0, 0, 0, 0)".to_owned(),
+                };
+                code = code.replace(&format!("${name}"), &format!("({expr})"));
+            }
+            format!("({code})")
+        }
+    }
+}
+
 /// The code of the enabled blocks of one context, settings replaced by their values.
 fn blocks_code(a: &VfxAsset, blocks: &[VfxBlock], context: VfxContext, errors: &mut Vec<String>) -> String {
     let mut out = String::new();
@@ -449,17 +745,12 @@ fn blocks_code(a: &VfxAsset, blocks: &[VfxBlock], context: VfxContext, errors: &
         let mut names: Vec<&str> = t.settings.iter().map(|s| s.0).collect();
         names.sort_by_key(|n| std::cmp::Reverse(n.len()));
         for name in names {
+            let mut problems = Vec::new();
             let expr = match b.settings.get(name) {
-                Some(VfxValue::Property(p)) => match a.property_index(p).filter(|&i| i < MAX_VFX_PROPERTIES) {
-                    Some(i) => format!("vfxProps[{i}]"),
-                    None => {
-                        errors.push(format!("block '{}': no property '{p}'", b.block_type));
-                        "float4(0, 0, 0, 0)".to_owned()
-                    }
-                },
-                Some(VfxValue::Literal(v)) => format!("float4({})", v.map(hlsl_float).join(", ")),
+                Some(v) => value_expr(a, v, 0, &mut problems),
                 None => "float4(0, 0, 0, 0)".to_owned(),
             };
+            errors.extend(problems.into_iter().map(|p| format!("block '{}': {p}", b.block_type)));
             code = code.replace(&format!("${name}"), &format!("({expr})"));
         }
         out += "        ";
@@ -473,16 +764,24 @@ fn blocks_code(a: &VfxAsset, blocks: &[VfxBlock], context: VfxContext, errors: &
 const VFX_COMMON: &str = r#"#include "ZEngine.hlsl"
 struct VfxParticle { float4 posAge; float4 velLife; float4 color; float4 misc; };   // misc: size, rotation, seed, alive
 RWStructuredBuffer<VfxParticle> vfxParticles : register(u0);
+RWStructuredBuffer<uint2> vfxSort : register(u1);              // (key, slot): sorted back to front
 StructuredBuffer<VfxParticle> vfxParticlesRO : register(t5);
+StructuredBuffer<uint2> vfxSortRO : register(t7);
 Texture2D vfxTex : register(t6);
 SamplerState vfxSam : register(s6);
+Texture2D<float> vfxDepth : register(t8);                     // a view's depth (Collide with Depth Buffer)
 cbuffer VfxCB : register(b6) {
     row_major float4x4 vfxWorld;
     float4 vfxTime;       // x dt, y time, z particles to spawn, w first slot
-    float4 vfxInfo;       // x capacity, y frame, z world space, w textured
+    float4 vfxInfo;       // x capacity, y frame, z world space, w sorted (draw)
     float4 vfxCamRight;
     float4 vfxCamUp;
     float4 vfxProps[16];
+    row_major float4x4 vfxDepthViewProj;
+    row_major float4x4 vfxDepthInvViewProj;
+    float4 vfxDepthInfo;  // x width, y height, z 1 with a depth buffer
+    float4 vfxSortInfo;   // x j, y k, z entries (a power of two); camera position for the keys in vfxCamPos
+    float4 vfxCamPos;
 };
 uint VfxHash(uint x) {
     x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
@@ -504,11 +803,42 @@ float3 VfxNoise(float3 p, float t) {
                   sin(p.z * 1.9 + t * 1.3) + cos(p.x * 2.1 + t),
                   sin(p.x * 2.2 - t) + cos(p.y * 1.6 + t * 0.9)) * 0.5;
 }
+// The world position of depth-buffer texel px (the depth view's inverse view-projection).
+float3 VfxDepthWorld(int2 px) {
+    int2 size = int2(vfxDepthInfo.xy);
+    px = clamp(px, int2(0, 0), size - 1);
+    float d = vfxDepth.Load(int3(px, 0));
+    float2 ndc = float2((px.x + 0.5) / size.x * 2.0 - 1.0, 1.0 - (px.y + 0.5) / size.y * 2.0);
+    float4 w = mul(float4(ndc, d, 1.0), vfxDepthInvViewProj);
+    return w.xyz / w.w;
+}
+// Collision with the surfaces a view saw (its depth buffer of the last frame): a particle behind a surface by less
+// than `thickness` is put back on it and bounces off its normal.
+void VfxDepthCollide(inout float3 position, inout float3 velocity, float bounce, float thickness) {
+    if (vfxDepthInfo.z < 0.5) return;
+    float4 c = mul(float4(position, 1.0), vfxDepthViewProj);
+    if (c.w <= 1e-5) return;
+    float3 ndc = c.xyz / c.w;
+    if (any(abs(ndc.xy) > 1.0) || ndc.z < 0.0 || ndc.z > 1.0) return;
+    int2 size = int2(vfxDepthInfo.xy);
+    int2 px = int2((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y);
+    float d = vfxDepth.Load(int3(clamp(px, int2(0, 0), size - 1), 0));
+    if (ndc.z <= d || d >= 1.0) return;   // in front of the surface, or nothing drawn there
+    float3 surface = VfxDepthWorld(px);
+    if (distance(surface, position) > thickness) return;
+    float3 n = normalize(cross(VfxDepthWorld(px + int2(0, 1)) - surface, VfxDepthWorld(px + int2(1, 0)) - surface));
+    float3 toCam = vfxCamPos.xyz - surface;
+    if (dot(n, toCam) < 0.0) n = -n;
+    position = surface + n * 0.001;
+    float vn = dot(velocity, n);
+    if (vn < 0.0) velocity -= (1.0 + bounce) * vn * n;
+}
 "#;
 
 /// The HLSL of an effect: kernels CSSpawn (vfxTime.z threads from slot vfxTime.w, ring-wise; slots still alive are
-/// kept, so a full buffer spawns nothing) and CSUpdate, and VSVfx / PSVfx (6 vertices per slot; dead slots fall
-/// outside the view).
+/// kept, so a full buffer spawns nothing), CSUpdate, CSSortKeys / CSSortStep (a bitonic sort of (key, slot) by
+/// distance to vfxCamPos, far first), and VSVfx (6 vertices per slot; dead slots fall outside the view) / VSVfxMesh
+/// (a mesh instance per slot) with PSVfx.
 pub fn generate(a: &VfxAsset) -> VfxCode {
     let mut errors = Vec::new();
     if a.properties.len() > MAX_VFX_PROPERTIES {
@@ -526,6 +856,7 @@ void CSSpawn(uint3 id : SV_DispatchThreadID) {
     VfxParticle p = vfxParticles[slot];
     if (p.misc.w > 0.5) return;   // still alive: the buffer is full
     uint rng = VfxHash(slot * 9781u + (uint)vfxInfo.y * 6271u + 1u);
+    uint index = slot;
     float3 position = 0.0;
     float3 velocity = 0.0;
     float lifetime = 1.0;
@@ -565,6 +896,7 @@ void CSUpdate(uint3 id : SV_DispatchThreadID) {
     float3 velocity = p.velLife.xyz;
     float4 color = p.color;
     float size = p.misc.x;
+    uint index = i;
     uint rng = VfxHash(i * 7919u + (uint)vfxInfo.y * 104729u);
 "#;
     s += &update;
@@ -575,10 +907,55 @@ void CSUpdate(uint3 id : SV_DispatchThreadID) {
     p.misc.x = size;
     vfxParticles[i] = p;
 }
+// One (key, slot) per entry of the sort (a power of two): far particles first, dead ones and padding last.
+[numthreads(256, 1, 1)]
+void CSSortKeys(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x + id.y * 65535u * 256u;
+    if (i >= (uint)vfxSortInfo.z) return;
+    uint key = 0xFFFFFFFFu;
+    if (i < (uint)vfxInfo.x) {
+        VfxParticle p = vfxParticles[i];
+        if (p.misc.w > 0.5) {
+            float3 wpos = vfxInfo.z > 0.5 ? p.posAge.xyz : mul(float4(p.posAge.xyz, 1.0), vfxWorld).xyz;
+            key = ~asuint(distance(wpos, vfxCamPos.xyz));
+        }
+    }
+    vfxSort[i] = uint2(key, i);
+}
+// One step (j, k) of the bitonic sort, ascending keys.
+[numthreads(256, 1, 1)]
+void CSSortStep(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x + id.y * 65535u * 256u;
+    uint j = (uint)vfxSortInfo.x;
+    uint k = (uint)vfxSortInfo.y;
+    uint l = i ^ j;
+    if (l <= i || l >= (uint)vfxSortInfo.z) return;
+    uint2 a = vfxSort[i];
+    uint2 b = vfxSort[l];
+    bool ascending = (i & k) == 0;
+    if ((a.x > b.x) == ascending) {
+        vfxSort[i] = b;
+        vfxSort[l] = a;
+    }
+}
 struct VfxOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; };
+// The particle drawn as instance or quad `n` (in sorted order when sorted).
+uint VfxSlot(uint n) { return vfxInfo.w > 0.5 ? vfxSortRO[n].y : n; }
+// Output blocks over particle `p` (its slot `index`): colour and size of this frame.
+void VfxOutput(VfxParticle p, uint index, inout float4 color, inout float size) {
+    float t = saturate(p.posAge.w / max(p.velLife.w, 1e-4));
+    float3 position = p.posAge.xyz;
+    float3 velocity = p.velLife.xyz;
+    float age = p.posAge.w;
+    float lifetime = p.velLife.w;
+    uint rng = VfxHash(index * 6151u + 7u);
+"#;
+    s += &output;
+    s += r#"}
 VfxOut VSVfx(uint vid : SV_VertexID) {
     VfxOut o;
-    VfxParticle p = vfxParticlesRO[vid / 6u];
+    uint index = VfxSlot(vid / 6u);
+    VfxParticle p = vfxParticlesRO[index];
     static const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
     float2 c = corners[vid % 6u];
     o.uv = float2(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
@@ -587,15 +964,36 @@ VfxOut VSVfx(uint vid : SV_VertexID) {
         o.col = 0.0;
         return o;
     }
-    float t = saturate(p.posAge.w / max(p.velLife.w, 1e-4));
     float4 color = p.color;
     float size = p.misc.x;
-"#;
-    s += &output;
-    s += r#"    float3 wpos = vfxInfo.z > 0.5 ? p.posAge.xyz : mul(float4(p.posAge.xyz, 1.0), vfxWorld).xyz;
+    VfxOutput(p, index, color, size);
+    float3 wpos = vfxInfo.z > 0.5 ? p.posAge.xyz : mul(float4(p.posAge.xyz, 1.0), vfxWorld).xyz;
     wpos += (vfxCamRight.xyz * c.x + vfxCamUp.xyz * c.y) * (size * 0.5);
     o.pos = mul(float4(wpos, 1.0), viewProj);
     o.col = color;
+    return o;
+}
+struct VfxMeshIn { float3 pos : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD0; };
+// A mesh per particle: scaled by its size at its position, lit by a fixed light from above the camera.
+VfxOut VSVfxMesh(VfxMeshIn v, uint iid : SV_InstanceID) {
+    VfxOut o;
+    uint index = VfxSlot(iid);
+    VfxParticle p = vfxParticlesRO[index];
+    o.uv = v.uv;
+    if (p.misc.w < 0.5) {
+        o.pos = float4(2.0, 2.0, 2.0, 1.0);
+        o.col = 0.0;
+        return o;
+    }
+    float4 color = p.color;
+    float size = p.misc.x;
+    VfxOutput(p, index, color, size);
+    float3 wpos = vfxInfo.z > 0.5 ? p.posAge.xyz : mul(float4(p.posAge.xyz, 1.0), vfxWorld).xyz;
+    float3 n = vfxInfo.z > 0.5 ? v.normal : normalize(mul(float4(v.normal, 0.0), vfxWorld).xyz);
+    float3 offset = vfxInfo.z > 0.5 ? v.pos : mul(float4(v.pos, 0.0), vfxWorld).xyz;
+    o.pos = mul(float4(wpos + offset * size, 1.0), viewProj);
+    float3 light = normalize(vfxCamUp.xyz - vfxCamRight.xyz * 0.3 + cross(vfxCamRight.xyz, vfxCamUp.xyz) * -0.5);
+    o.col = float4(color.rgb * (0.55 + 0.45 * saturate(dot(n, light))), color.a);
     return o;
 }
 float4 PSVfx(VfxOut i) : SV_Target {

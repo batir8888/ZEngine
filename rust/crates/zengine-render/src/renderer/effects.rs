@@ -15,18 +15,24 @@ use zengine_scene::components::VisualEffect;
 
 use super::{Binds, Prepared, Renderer, ViewParams};
 use crate::capture::FrameEvent;
-use crate::dxc::{CB_BASE, Stage, UAV_BASE};
+use crate::dxc::{CB_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::program::{Blend, DepthMode, LayoutOverrides, PipelineKey, Program, VertexKind, build_stage};
 use crate::target::DEPTH_FORMAT;
 use crate::uniforms::UniformRef;
 use crate::vfx::{MAX_VFX_CAPACITY, MAX_VFX_PROPERTIES, VFX_DEFINES, VFX_PARTICLE_BYTES, VfxAsset, effect_source};
 
+type Kernel = (Arc<Program>, wgpu::ComputePipeline);
+
 /// The compiled stages of an effect graph.
 pub(crate) struct EffectPrograms {
     pub asset: Arc<VfxAsset>,
-    spawn: (Arc<Program>, wgpu::ComputePipeline),
-    update: (Arc<Program>, wgpu::ComputePipeline),
+    spawn: Kernel,
+    update: Kernel,
+    sort_keys: Kernel,
+    sort_step: Kernel,
     draw: Arc<Program>,
+    /// Output as meshes.
+    draw_mesh: Arc<Program>,
 }
 
 /// One VisualEffect component's particles and spawn state.
@@ -49,6 +55,8 @@ pub(crate) struct EffectState {
     frame: u32,
     events_seen: BTreeMap<String, u32>,
     reinits_seen: u32,
+    /// Sorted outputs: the (key, slot) buffer, its id and entries (a power of two).
+    sort: Option<(wgpu::Buffer, u64, u32)>,
 }
 
 /// `VfxCB` (b6) of the effect HLSL.
@@ -61,6 +69,11 @@ struct VfxCb {
     cam_right: [f32; 4],
     cam_up: [f32; 4],
     props: [[f32; 4]; MAX_VFX_PROPERTIES],
+    depth_view_proj: [f32; 16],
+    depth_inv_view_proj: [f32; 16],
+    depth_info: [f32; 4],
+    sort_info: [f32; 4],
+    cam_pos: [f32; 4],
 }
 
 static NEXT_BUFFER: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +131,7 @@ impl Renderer {
     /// Called once per frame before the views are drawn (each view only draws the particles).
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
         let ids: Vec<ObjectId> = scene.view::<VisualEffect>().to_vec();
+        let depth = self.vfx_depth.clone();
         let mut live = FastSet::default();
         let mut work: Vec<(ObjectId, VfxCb, u32, bool)> = Vec::new();
         let limits = self.gpu.device.limits();
@@ -159,6 +173,7 @@ impl Renderer {
                     frame: 0,
                     events_seen: ve.events.clone(),
                     reinits_seen: ve.reinits,
+                    sort: None,
                 };
                 if !ve.initial_event_name.is_empty() {
                     st.event(&ve.initial_event_name);
@@ -189,7 +204,7 @@ impl Renderer {
             let overrides = ve.overrides();
             let mut n = std::mem::take(&mut st.pending);
             if st.playing {
-                st.carry += asset.evaluate(&asset.rate, &overrides)[0].max(0.0) * dt;
+                st.carry += asset.evaluate_at(&asset.rate, &overrides, time, 0)[0].max(0.0) * dt;
                 st.since_play += dt;
                 for (b, fired) in asset.bursts.iter().zip(st.fired.iter_mut()) {
                     if b.event.is_empty() && !*fired && st.since_play >= b.time {
@@ -205,14 +220,18 @@ impl Renderer {
                 continue;
             }
             let world = scene.local_to_world(go);
-            let c = VfxCb {
-                world: bytemuck::cast(world.m),
-                time: [dt, time, n as f32, st.head as f32],
-                info: [st.capacity as f32, st.frame as f32, if asset.world_space { 1.0 } else { 0.0 }, 0.0],
-                cam_right: [0.0; 4],
-                cam_up: [0.0; 4],
-                props: asset.property_values(&overrides),
-            };
+            let mut c = VfxCb::zeroed();
+            c.world = bytemuck::cast(world.m);
+            c.time = [dt, time, n as f32, st.head as f32];
+            c.info = [st.capacity as f32, st.frame as f32, if asset.world_space { 1.0 } else { 0.0 }, 0.0];
+            c.props = asset.property_values(&overrides);
+            if let Some((_, vpm, w, h)) = &depth {
+                c.depth_view_proj = bytemuck::cast(vpm.m);
+                c.depth_inv_view_proj = bytemuck::cast(vpm.inverse().m);
+                c.depth_info = [*w as f32, *h as f32, 1.0, 0.0];
+                let cam = vpm.inverse().transform_point(zengine_math::Vec3::new(0.0, 0.0, 0.0));
+                c.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+            }
             st.head = ((st.head as u64 + n as u64) % st.capacity as u64) as u32;
             st.frame = st.frame.wrapping_add(1);
             work.push((cid, c, n, clear));
@@ -234,6 +253,7 @@ impl Renderer {
                 cbs: vec![(CB_BASE + 6, cb)],
                 storage: vec![(UAV_BASE, buffer_id, buffer)],
                 tlas: Vec::new(),
+                textures: depth.iter().map(|d| (SRV_BASE + 8, d.0.clone())).collect(),
             };
             let (spawn_group, spawn_offsets) = self.bind_compute(&programs.spawn.0, &binds);
             let (update_group, update_offsets) = self.bind_compute(&programs.update.0, &binds);
@@ -302,43 +322,121 @@ impl Renderer {
             }) {
                 continue;
             }
-            let c = VfxCb {
-                world: bytemuck::cast(scene.local_to_world(go).m),
-                time: [0.0; 4],
-                info: [capacity as f32, 0.0, if asset.world_space { 1.0 } else { 0.0 }, 0.0],
-                cam_right,
-                cam_up,
-                props: asset.property_values(&ve.overrides()),
-            };
+            let mut c = VfxCb::zeroed();
+            c.world = bytemuck::cast(scene.local_to_world(go).m);
+            c.info = [capacity as f32, 0.0, if asset.world_space { 1.0 } else { 0.0 }, 0.0];
+            (c.cam_right, c.cam_up) = (cam_right, cam_up);
+            c.props = asset.property_values(&ve.overrides());
+            c.cam_pos = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, 0.0];
+            // Back to front: (key, slot) pairs sorted for this view before its main pass.
+            let sorted = asset.sort.then(|| self.sort_effect(cid, &programs, &c, &buffer, buffer_id)).flatten();
+            c.info[3] = if sorted.is_some() { 1.0 } else { 0.0 };
             let cb = self.push_uniform_bytes(bytemuck::bytes_of(&c));
-            let tex = if asset.texture.is_empty() { "builtin:Soft" } else { asset.texture.as_str() };
+            let mesh =
+                (!asset.mesh.is_empty()).then(|| db.load_mesh(&asset.mesh)).flatten().and_then(|m| self.gpu_mesh(&m));
+            let tex = match (asset.texture.is_empty(), mesh.is_some()) {
+                (false, _) => asset.texture.as_str(),
+                (true, false) => "builtin:Soft",
+                (true, true) => "builtin:White",
+            };
             let view = db
                 .load_texture(tex)
                 .and_then(|t| self.gpu_texture(&t))
                 .map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone());
-            let program = programs.draw.clone();
-            let mut key = PipelineKey::new(&program, VertexKind::None, Some(format), Some(DEPTH_FORMAT));
-            key.cull = None;
-            key.depth_mode = DepthMode::Test;
-            key.blend = if asset.blend == 1 { Blend::Additive } else { Blend::Alpha };
+            let program = if mesh.is_some() { programs.draw_mesh.clone() } else { programs.draw.clone() };
+            let vertex = if mesh.is_some() { VertexKind::Mesh } else { VertexKind::None };
+            let mut key = PipelineKey::new(&program, vertex, Some(format), Some(DEPTH_FORMAT));
+            key.cull = if mesh.is_some() { Some(wgpu::Face::Back) } else { None };
+            (key.blend, key.depth_mode) = match asset.blend {
+                1 => (Blend::Additive, DepthMode::Test),
+                2 => (Blend::Opaque, DepthMode::TestWrite),
+                _ => (Blend::Alpha, DepthMode::Test),
+            };
             let pipeline = self.pipeline(&program, &key);
             let mut binds = Binds::default().cb(0, frame_ref).cb(6, cb).tex(6, &view).sam(6, &self.samplers.ui.clone());
-            binds.storage.push((crate::dxc::SRV_BASE + 5, buffer_id, buffer));
+            binds.storage.push((SRV_BASE + 5, buffer_id, buffer));
+            if let Some((sort, sort_id, _)) = sorted {
+                binds.storage.push((SRV_BASE + 7, sort_id, sort));
+            }
             let (bind_group, offsets) = self.bind(&program, &binds);
-            out.push(Prepared {
-                stencil: 0,
-                pipeline,
-                bind_group,
-                offsets,
-                vbs: SmallVec::new(),
-                ib: None,
-                count: capacity * 6,
-                first: 0,
-                instances: 0..1,
-                scissor: None,
-            });
+            let draw = match &mesh {
+                Some(m) => Prepared {
+                    stencil: 0,
+                    pipeline,
+                    bind_group,
+                    offsets,
+                    vbs: smallvec::smallvec![(m.vb.clone(), 0)],
+                    ib: Some(m.ib.clone()),
+                    count: m.index_count,
+                    first: 0,
+                    instances: 0..capacity,
+                    scissor: None,
+                },
+                None => Prepared {
+                    stencil: 0,
+                    pipeline,
+                    bind_group,
+                    offsets,
+                    vbs: SmallVec::new(),
+                    ib: None,
+                    count: capacity * 6,
+                    first: 0,
+                    instances: 0..1,
+                    scissor: None,
+                },
+            };
+            out.push(draw);
             self.stats.draw_calls += 1;
         }
+    }
+
+    /// Queues the bitonic sort of effect `cid`'s particles by distance to the view's camera (`c.cam_pos`) for the
+    /// view's main pass; returns the sort buffer, its id and entries.
+    fn sort_effect(
+        &mut self,
+        cid: ObjectId,
+        programs: &Arc<EffectPrograms>,
+        c: &VfxCb,
+        particles: &wgpu::Buffer,
+        particles_id: u64,
+    ) -> Option<(wgpu::Buffer, u64, u32)> {
+        let st = self.effects.get_mut(&cid)?;
+        let n = st.capacity.next_power_of_two().max(2);
+        if st.sort.as_ref().is_none_or(|s| s.2 != n) {
+            let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("visual effect sort"),
+                size: n as u64 * 8,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            st.sort = Some((buffer, NEXT_BUFFER.fetch_add(1, Ordering::Relaxed) | 1 << 44, n));
+        }
+        let (sort, sort_id, _) = st.sort.clone().expect("made above");
+        let groups = n.div_ceil(256);
+        let step = |this: &mut Self, kernel: &Kernel, j: u32, k: u32| {
+            let mut cb = *c;
+            cb.sort_info = [j as f32, k as f32, n as f32, 0.0];
+            let r = this.push_uniform_bytes(bytemuck::bytes_of(&cb));
+            let binds = super::ComputeBinds {
+                cbs: vec![(CB_BASE + 6, r)],
+                storage: vec![(UAV_BASE, particles_id, particles.clone()), (UAV_BASE + 1, sort_id, sort.clone())],
+                tlas: Vec::new(),
+                textures: Vec::new(),
+            };
+            let (group, offsets) = this.bind_compute(&kernel.0, &binds);
+            this.vfx_sorts.push((kernel.1.clone(), group, offsets, groups));
+        };
+        step(self, &programs.sort_keys, 0, 0);
+        let mut k = 2;
+        while k <= n {
+            let mut j = k / 2;
+            while j > 0 {
+                step(self, &programs.sort_step, j, k);
+                j /= 2;
+            }
+            k *= 2;
+        }
+        Some((sort, sort_id, n))
     }
 
     /// The particles of a VisualEffect component (a GPU readback, for tests and tools): per slot position, age,
@@ -382,9 +480,11 @@ fn build_effect(device: &wgpu::Device, db: &AssetDatabase, path: &str) -> Result
     let asset = VfxAsset::from_json(&j).ok_or_else(|| format!("{path}: not a visual effect graph"))?;
     let source = effect_source(db, &asset, path)?;
     let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();
-    let kernel = |entry: &str| -> Result<(Arc<Program>, wgpu::ComputePipeline), String> {
+    // The depth texture of Collide with Depth Buffer is read with Load (a depth format: not filterable).
+    let ov = LayoutOverrides { unfilterable_textures: vec![SRV_BASE + 8], non_filtering_samplers: vec![] };
+    let kernel = |entry: &str| -> Result<Kernel, String> {
         let cs = build_stage(device, &source, entry, Stage::Compute, &defines)?;
-        let program = Arc::new(Program::new_compute(device, &format!("{path} {entry}"), cs));
+        let program = Arc::new(Program::new_compute_with(device, &format!("{path} {entry}"), cs, &ov));
         let stage = program.cs.as_ref().expect("compute stage");
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),
@@ -398,8 +498,14 @@ fn build_effect(device: &wgpu::Device, db: &AssetDatabase, path: &str) -> Result
     };
     let spawn = kernel("CSSpawn")?;
     let update = kernel("CSUpdate")?;
-    let vs = build_stage(device, &source, "VSVfx", Stage::Vertex, &defines)?;
-    let fs = build_stage(device, &source, "PSVfx", Stage::Fragment, &defines)?;
-    let draw = Arc::new(Program::new(device, path, vs, Some(fs), &LayoutOverrides::default()));
-    Ok(EffectPrograms { asset: Arc::new(asset), spawn, update, draw })
+    let sort_keys = kernel("CSSortKeys")?;
+    let sort_step = kernel("CSSortStep")?;
+    let draw_program = |vs_entry: &str| -> Result<Arc<Program>, String> {
+        let vs = build_stage(device, &source, vs_entry, Stage::Vertex, &defines)?;
+        let fs = build_stage(device, &source, "PSVfx", Stage::Fragment, &defines)?;
+        Ok(Arc::new(Program::new(device, path, vs, Some(fs), &LayoutOverrides::default())))
+    };
+    let draw = draw_program("VSVfx")?;
+    let draw_mesh = draw_program("VSVfxMesh")?;
+    Ok(EffectPrograms { asset: Arc::new(asset), spawn, update, sort_keys, sort_step, draw, draw_mesh })
 }

@@ -619,6 +619,12 @@ pub struct Renderer {
     palette: Vec<[f32; 16]>,
     /// Scratch: the prepared draws of the main pass and of a shadow pass.
     main_draws: Vec<Prepared>,
+    /// Visual effect sorts of the view being drawn, run before its main pass: (pipeline, bind group, offsets,
+    /// workgroups).
+    pub(crate) vfx_sorts: Vec<(wgpu::ComputePipeline, wgpu::BindGroup, Vec<u32>, u32)>,
+    /// The depth of the last view that drew particles (its depth view, view-projection, size): Collide with Depth
+    /// Buffer reads it in the next simulation.
+    pub(crate) vfx_depth: Option<(View, Mat4, u32, u32)>,
     /// GrabPass textures by name: (texture, sampled view, format, width, height).
     grab_textures: HashMap<String, (wgpu::Texture, View, wgpu::TextureFormat, u32, u32)>,
     /// The main target of the view being drawn (format, width, height): what grabs copy.
@@ -670,6 +676,8 @@ pub(crate) struct ComputeBinds {
     pub storage: Vec<(u32, u64, wgpu::Buffer)>,
     /// Acceleration structures by binding (ray queries).
     pub tlas: Vec<(u32, Arc<wgpu::Tlas>)>,
+    /// Sampled textures by binding (without one: white).
+    pub textures: Vec<(u32, View)>,
 }
 
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -848,6 +856,8 @@ impl Renderer {
             sprite_textures: (0, FastMap::default()),
             palette: Vec::new(),
             main_draws: Vec::new(),
+            vfx_sorts: Vec::new(),
+            vfx_depth: None,
             grab_textures: HashMap::new(),
             grab_target: (COLOR_SRGB, 1, 1),
             grab_points: Vec::new(),
@@ -2809,6 +2819,19 @@ impl Renderer {
                     store: wgpu::StoreOp::Store,
                 },
             });
+            // Visual effects drawn back to front: their particles sorted for this view first.
+            let sorts = std::mem::take(&mut self.vfx_sorts);
+            if !sorts.is_empty() {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("vfx sort"),
+                    timestamp_writes: None,
+                });
+                for (pipeline, group, offsets, groups) in &sorts {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, group, offsets);
+                    pass.dispatch_workgroups((*groups).min(65535), groups.div_ceil(65535), 1);
+                }
+            }
             let grabs = std::mem::take(&mut self.grab_points);
             if grabs.is_empty() {
                 let attachments = [
@@ -2900,6 +2923,10 @@ impl Renderer {
         main.clear();
         self.main_draws = main;
         self.gbuffer_pass = false;
+        if vp.particles {
+            // Depth collisions of visual effects use what this view saw.
+            self.vfx_depth = Some((rt.depth_view.clone(), vp.view * vp.proj, rt.width, rt.height));
+        }
         cpu_track("CPU.Record", record_start);
         if vp.post.enabled {
             let mut effects = "tonemap".to_owned();
@@ -3026,6 +3053,7 @@ impl Renderer {
             Cb(u32, u64),
             Storage(wgpu::Buffer),
             Tlas(Arc<wgpu::Tlas>),
+            Texture(View),
         }
         let mut entries_src: Vec<(u32, Src)> = Vec::new();
         for b in &program.bindings {
@@ -3061,6 +3089,14 @@ impl Renderer {
                         entries_src.push((b.binding, Src::Tlas(t.clone())));
                     }
                 }
+                BindKind::Texture { .. } => {
+                    let view = binds
+                        .textures
+                        .iter()
+                        .find(|(reg, _)| *reg == b.binding)
+                        .map_or_else(|| self.fallbacks.white.clone(), |(_, v)| v.clone());
+                    entries_src.push((b.binding, Src::Texture(view)));
+                }
                 _ => {}
             }
         }
@@ -3076,6 +3112,7 @@ impl Renderer {
                     }),
                     Src::Storage(buf) => buf.as_entire_binding(),
                     Src::Tlas(t) => t.as_binding(),
+                    Src::Texture(v) => wgpu::BindingResource::TextureView(&v.view),
                 },
             })
             .collect();
