@@ -142,7 +142,14 @@ pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
 
 /// RGBA8 (mip chain made here on the CPU, like D3D GenerateMips: averaged in the view's colour space) or the
 /// imported BC1/BC3 chain. `None` when the data is empty or block compression is unsupported.
-pub fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &Texture) -> Option<GpuTexture> {
+/// A texture of the asset on the GPU. `view_formats`: the device can view it as sRGB and linear (without, OpenGL,
+/// both views read it in the asset's own encoding).
+pub fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &Texture,
+    view_formats: bool,
+) -> Option<GpuTexture> {
     if tex.width <= 0 || tex.height <= 0 {
         return None;
     }
@@ -175,15 +182,17 @@ pub fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &Texture)
         }
         (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb, levels)
     };
+    let own = if tex.srgb { srgb_format } else { format };
+    let (format, srgb_format) = if view_formats { (format, srgb_format) } else { (own, own) };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(&tex.name),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: if view_formats { format } else { own },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[srgb_format],
+        view_formats: if view_formats { std::slice::from_ref(&srgb_format) } else { &[] },
     });
     for (level, data) in levels.iter().enumerate() {
         let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));

@@ -751,14 +751,21 @@ fn blend_state(b: Blend) -> Option<wgpu::BlendState> {
 }
 
 /// Render pipelines by key; built on first use.
-#[derive(Default)]
 pub struct PipelineCache {
     pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
+    /// What the device cannot do (OpenGL): pipelines leave it out.
+    pub downlevel: wgpu::DownlevelFlags,
 }
 
 impl PipelineCache {
+    /// A cache for a device that lacks the `missing` downlevel capabilities.
+    pub fn new(missing: wgpu::DownlevelFlags) -> Self {
+        PipelineCache { pipelines: FastMap::default(), downlevel: missing }
+    }
+
     pub fn get(&mut self, device: &wgpu::Device, program: &Program, key: &PipelineKey) -> &wgpu::RenderPipeline {
         debug_assert_eq!(key.program, program.id);
+        let missing = self.downlevel;
         self.pipelines.entry(*key).or_insert_with(|| {
             let vs = program.vs.as_ref().expect("render program");
             let buffers: Vec<Option<wgpu::VertexBufferLayout<'static>>> =
@@ -791,7 +798,11 @@ impl PipelineCache {
                 bias: wgpu::DepthBiasState {
                     constant: key.depth_bias,
                     slope_scale: key.slope_bias_milli as f32 / 1000.0,
-                    clamp: if key.depth_bias > 0 { 0.01 } else { 0.0 },
+                    clamp: if key.depth_bias > 0 && !missing.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP) {
+                        0.01
+                    } else {
+                        0.0
+                    },
                 },
             });
             let writes_gbuffer = program.fs.as_ref().is_some_and(|f| f.outputs > 1)

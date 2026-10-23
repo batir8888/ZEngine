@@ -32,19 +32,27 @@ pub struct RenderTarget {
 impl RenderTarget {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> RenderTarget {
         let (w, h) = (width.max(1), height.max(1));
-        let color = device.create_texture(&wgpu::TextureDescriptor {
+        let color_desc = |format, view_formats| wgpu::TextureDescriptor {
             label: Some("render target"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: COLOR_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[COLOR_SRGB],
-        });
+            view_formats,
+        };
+        // OpenGL has no reinterpreting views: there the texture is sRGB and both views read it decoded.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut color = device.create_texture(&color_desc(COLOR_FORMAT, &[COLOR_SRGB]));
+        let mut srgb_only = false;
+        if pollster::block_on(scope.pop()).is_some() {
+            color = device.create_texture(&color_desc(COLOR_SRGB, &[]));
+            srgb_only = true;
+        }
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("depth"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -61,7 +69,10 @@ impl RenderTarget {
             srgb_view: View::new(
                 color.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_SRGB), ..Default::default() }),
             ),
-            unorm_view: View::new(color.create_view(&Default::default())),
+            unorm_view: View::new(color.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(if srgb_only { COLOR_SRGB } else { COLOR_FORMAT }),
+                ..Default::default()
+            })),
             color,
             depth_view: View::new(depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::DepthOnly,

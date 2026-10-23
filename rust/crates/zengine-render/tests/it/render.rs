@@ -118,3 +118,51 @@ fn smoke_scene_renders() {
         assert!(mean < 3.0, "mean difference {mean:.2} against the C++ frame; see {out:?}");
     }
 }
+
+/// The same frame on OpenGL (the fallback API) as on the primary one, but for the shadows (none on OpenGL): they
+/// stay within the shadowed parts of the image.
+#[test]
+fn opengl_draws_the_same_frame() {
+    register_builtin_components();
+    let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
+        Ok(g) => g,
+        Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
+    };
+    println!("OpenGL: {}", gpu.adapter.get_info().name);
+    let mut gl = Renderer::new(gpu).unwrap();
+    let Some(mut primary) = renderer() else { return };
+    let frame = |r: &mut Renderer| {
+        let mut db = AssetDatabase::new();
+        let mut scene = Scene::new();
+        mesh(&mut scene, "Ground", Vec3::ZERO, Some("builtin:Plane"), None);
+        let cube = mesh(&mut scene, "Cube", Vec3::new(-1.5, 0.5, 0.0), None, Some("builtin:Red"));
+        scene.transform_mut(cube).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
+        mesh(&mut scene, "Sphere", Vec3::new(0.5, 0.5, 0.0), Some("builtin:Sphere"), Some("builtin:Blue"));
+        let light = scene.create("Light", None);
+        scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+        scene.add_component(light, "Light").unwrap();
+        let mut rt = r.create_render_target(320, 180);
+        let eye = Vec3::new(0.0, 3.5, -7.0);
+        let vp = ViewParams {
+            camera_pos: eye,
+            view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
+            proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 320.0 / 180.0, 0.1, 100.0),
+            ..Default::default()
+        };
+        r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+        r.readback_rgba(&rt).unwrap()
+    };
+    let (a, b) = (frame(&mut gl), frame(&mut primary));
+    let colors: HashSet<[u8; 4]> = a.as_chunks::<4>().0.iter().step_by(31).copied().collect();
+    assert!(colors.len() > 20, "{} colours on OpenGL", colors.len());
+    let diff: f64 = a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .map(|(x, y)| (0..3).map(|c| (x[c] as i32 - y[c] as i32).unsigned_abs()).max().unwrap() as f64)
+        .sum::<f64>()
+        / (320.0 * 180.0);
+    println!("OpenGL vs primary: mean channel difference {diff:.3}");
+    assert!(diff < 2.0, "mean channel difference {diff:.3}");
+}
