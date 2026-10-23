@@ -13,7 +13,7 @@ using ZEngine.Interop;
 namespace ZEngine
 {
     // Loads user script assemblies into a collectible AssemblyLoadContext and manages script instances.
-    internal static unsafe class ScriptHost
+    internal static unsafe partial class ScriptHost
     {
         sealed class ScriptLoadContext : AssemblyLoadContext
         {
@@ -48,6 +48,7 @@ namespace ZEngine
             public bool IsArray;              // list: T[] (otherwise List<T>)
             public List<FieldDesc>? Children; // struct: serialized fields of a [Serializable] type
             public bool HasComponentRef;      // value holds component references (resolved after all scripts exist)
+            public string? Inspector;         // inspector attributes (InspectorSchema.cs): JSON object, null without any
         }
 
         sealed class ScriptType
@@ -224,6 +225,8 @@ namespace ZEngine
             Debug.ClearStackCache();   // method handles of the unloaded code may be reused
             s_editShadows.Clear();
             s_schemas.Clear();
+            s_inspectorTypes.Clear();
+            s_refAccepts.Clear();
             s_fieldLists.Clear();
             ScriptableAssets.Clear();
             s_types.Clear();
@@ -512,6 +515,7 @@ namespace ZEngine
                     d.Name = f.Name;
                     var range = f.GetCustomAttribute<RangeAttribute>();
                     if (range != null) { d.HasRange = true; d.Min = range.min; d.Max = range.max; }
+                    if (f.GetCustomAttribute<PropertyRangeAttribute>() is { } pr) { d.HasRange = true; d.Min = (float)pr.min; d.Max = (float)pr.max; }
                     var min = f.GetCustomAttribute<MinAttribute>();
                     if (min != null) { d.HasMin = true; d.MinValue = min.min; }
                     d.Header = f.GetCustomAttribute<HeaderAttribute>()?.header;
@@ -520,6 +524,7 @@ namespace ZEngine
                     foreach (SpaceAttribute sp in f.GetCustomAttributes<SpaceAttribute>()) d.Space += sp.height;
                     if (f.GetCustomAttribute<MultilineAttribute>() is { } ml) d.Lines = Math.Max(1, ml.lines);
                     if (f.GetCustomAttribute<TextAreaAttribute>() is { } ta) d.Lines = Math.Max(1, Math.Max(ta.minLines, ta.maxLines));
+                    d.Inspector = InspectorJson(f);
                     list.Add(d);
                 }
             }
@@ -1089,6 +1094,13 @@ namespace ZEngine
             w.WriteStartArray();
             foreach (string n in Enum.GetNames(enumType)) w.WriteStringValue(n);
             w.WriteEndArray();
+            if (!enumType.IsDefined(typeof(FlagsAttribute), false)) return;
+            // Flag enums: the Inspector edits them as masks of these values.
+            w.WriteBoolean("flags", true);
+            w.WritePropertyName("enumValues");
+            w.WriteStartArray();
+            foreach (object v in Enum.GetValues(enumType)) w.WriteNumberValue(Convert.ToInt64(v));
+            w.WriteEndArray();
         }
 
         internal static string ListTypesJson()
@@ -1137,7 +1149,14 @@ namespace ZEngine
             w.WritePropertyName("value");
             WriteValue(w, f, dv);
             if (f.Kind == "enum") WriteEnumNames(w, f.FieldType);
+            if (f.Inspector != null) { w.WritePropertyName("inspector"); w.WriteRawValue(f.Inspector, skipInputValidation: true); }
             if (f.Kind == "ref") w.WriteString("refType", f.FieldType.Name);
+            if (f.Kind == "ref" && RefAccepts(f.FieldType) is { Length: > 0 } accepts)
+            {
+                w.WriteStartArray("refAccepts");
+                foreach (string n in accepts) w.WriteStringValue(n);
+                w.WriteEndArray();
+            }
             if (f.Kind == "asset") w.WriteString("assetType", AssetFields.NativeType(f.FieldType));
             if (f.Kind == "asset" && typeof(ScriptableObject).IsAssignableFrom(f.FieldType) && f.FieldType != typeof(ScriptableObject)) w.WriteString("assetClass", f.FieldType.FullName ?? f.FieldType.Name);
             if (f.HasRange) { w.WriteNumber("min", f.Min); w.WriteNumber("max", f.Max); }

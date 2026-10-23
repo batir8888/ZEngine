@@ -89,11 +89,61 @@ public class Inventory : MonoBehaviour
 }
 ```
 
-В Inspector список показывается свёрнутым деревом с полем размера, кнопками «+» / «−»; новый элемент копирует
-последний. Атрибуты отображения: `[Header]`, `[Tooltip]`, `[Space]`, `[Range]` (int и float), `[Min]`,
-`[Multiline]`, `[TextArea]`, `[HideInInspector]`. В сцене значения хранятся JSON‑объектами и массивами,
-ссылки — как `{"$ref": id}`, ссылки на ассеты — как `{"$asset": guid}`; ссылки на компоненты разрешаются после
-создания всех скриптов, перед первым `Awake`.
+В Inspector список — сворачиваемый заголовок с числом элементов и рамка с элементами: у каждого индекс и меню
+(«Move Up», «Move Down», «Duplicate», «Remove»), внизу кнопки «+» / «−»; новый элемент копирует последний, элементы
+структур подписаны первым строковым полем. Длинные списки листаются страницами по 50. Ссылки на объекты сцены
+предлагают только объекты с нужным компонентом (поиск, перетаскивание из Hierarchy, щелчок показывает объект), ссылки
+на ассеты — ассеты нужного типа. Атрибуты Unity: `[Header]`, `[Tooltip]`, `[Space]`, `[Range]` (int и float),
+`[Min]`, `[Multiline]`, `[TextArea]`, `[HideInInspector]`, `[ColorUsage]`; перечисления с `[Flags]` редактируются
+маской. В сцене значения хранятся JSON‑объектами и массивами, ссылки — как `{"$ref": id}`, ссылки на ассеты — как
+`{"$asset": guid}`; ссылки на компоненты разрешаются после создания всех скриптов, перед первым `Awake`.
+
+### Атрибуты Inspector
+
+Атрибуты в духе Odin Inspector (namespace `ZEngine`) меняют только вид поля в Inspector, но не то, что сохраняется.
+Работают для скриптов и `ScriptableObject`; `[CustomEditor]` и рисовальщики свойств (`DrawDefaultInspector`,
+`EditorGUILayout.PropertyField`) понимают условия, `[LabelText]`, `[ReadOnly]`, `[Title]`, `[InfoBox]` и кнопки.
+
+```csharp
+public class Enemy : MonoBehaviour
+{
+    [Title("Враг", "Поведение и параметры")]
+    [Required] public Transform target;
+    [EnumToggleButtons] public Mode mode;
+    [ShowIf("mode", Mode.Chase), SuffixLabel("м/с")] public float chaseSpeed = 6;
+
+    [FoldoutGroup("Stats"), ProgressBar(0, 100)] public float health = 70;
+    [FoldoutGroup("Stats"), MinMaxSlider(0, 20, true)] public Vector2 damage = new(3, 8);
+    [TabGroup("Tabs", "Loot"), ValueDropdown(nameof(LootNames))] public string drop = "Gem";
+    [BoxGroup("Spawn"), TableList] public List<Wave> waves = new();
+    [OnValueChanged(nameof(Recalc))] public int level = 1;
+    [ReadOnly] public int power;
+
+    [ShowInInspector] bool IsBoss => level >= 5;
+    static IEnumerable<string> LootNames() => new[] { "Gem", "Coin" };
+    void Recalc() => power = level * 10;
+    [Button("Heal", ButtonSizes.Medium)] void Heal() => health = 100;
+}
+```
+
+| Назначение | Атрибуты |
+|---|---|
+| Подписи и раскладка | `[LabelText("Имя")]` (`"$member"` — текст из члена), `[HideLabel]`, `[LabelWidth(px)]`, `[Title(title, subtitle)]`, `[PropertySpace(до, после)]`, `[Indent(n)]`, `[PropertyOrder(n)]`, `[GUIColor(r, g, b)]` |
+| Группы | `[FoldoutGroup("Имя", expanded)]`, `[BoxGroup("Имя")]`, `[TabGroup("Группа", "Вкладка")]`, `[HorizontalGroup("Имя", width)]`; пути `"A/B"` вкладывают группы друг в друга, группа без видимых полей скрыта |
+| Условия | `[ShowIf]`, `[HideIf]`, `[EnableIf]`, `[DisableIf]` (`"member"`, `"!member"` или `("member", значение)`; для `[Flags]` — наличие флага), `[ReadOnly]`, `[HideInPlayMode]`, `[HideInEditorMode]`, `[DisableInPlayMode]`, `[DisableInEditorMode]` |
+| Сообщения и проверки | `[InfoBox("текст", InfoMessageType, "visibleIf")]`, `[Required]`, `[ValidateInput("Метод", "сообщение")]` (`bool Метод(T value)`, можно с `ref string message`), `[MinValue]`, `[MaxValue]`, `[PropertyRange(min, max)]` |
+| Вид значения | `[SuffixLabel("м/с")]`, `[ProgressBar(min, max, r, g, b)]` (тянется мышью), `[EnumToggleButtons]`, `[MinMaxSlider(min, max, showFields)]` для `Vector2`, `[DisplayAsString]`, `[ValueDropdown("Член")]` (значения или `ValueDropdownList<T>`), `[InlineButton("Метод", "Подпись")]` |
+| Списки | `[ListDrawerSettings(ShowIndexLabels, HideAddButton, HideRemoveButton, IsReadOnly, DefaultExpandedState, NumberOfItemsPerPage, ListElementLabelName)]`, `[TableList]` — список структур таблицей |
+| Члены класса | `[Button("Подпись", ButtonSizes.Medium)]` на методе без параметров (или с параметрами по умолчанию), `[OnValueChanged("Метод")]`, `[ShowInInspector]` — свойство или несериализуемое поле только для чтения |
+
+Условие сначала ищет сериализуемое поле того же объекта (вложенной структуры), затем поле компонента, затем поле,
+свойство или метод без параметров у экземпляра скрипта: во время Play — у работающего, в режиме редактирования — у
+экземпляра редактора с сохранёнными значениями (его читают 10 раз в секунду). Кнопки, `[InlineButton]` и
+`[OnValueChanged]` вызывают метод у того же экземпляра; изменения полей, сделанные методом в режиме редактирования,
+записываются в компонент с отменой (Undo). У `ScriptableObject` нет экземпляра в редакторе: для них работают условия по
+полям, а кнопки и `[ShowInInspector]` не показываются. Атрибуты, применимые к значению (`[Range]`, `[MinValue]`,
+`[SuffixLabel]`, `[ValueDropdown]`...), на массиве или списке действуют на его элементы. Состояние сворачивания групп и
+списков и выбранная вкладка запоминаются до перезапуска редактора.
 
 ## Игровые конфигурации: `ScriptableObject`
 
