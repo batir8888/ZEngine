@@ -217,10 +217,23 @@ pub fn fallback_view_params(engine: &Engine, width: u32, height: u32) -> ViewPar
 pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
     // Visual effects advance once per frame; the cameras only draw them.
     renderer.update_effects(&mut engine.db().borrow_mut(), &engine.scene().borrow(), engine.time.get() as f32);
-    let passes = camera_passes(engine, rt.width, rt.height, 0, &base_view_params(engine));
-    if !draw_camera_passes(renderer, engine, &passes, rt) {
-        let vp = fallback_view_params(engine, rt.width, rt.height);
-        renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, rt);
+    // Upscaling (Project Settings): the scene at the render scale, then up to the window (AMD FSR 1 or bilinear);
+    // the UI at full size.
+    let (upscaling, scale, sharpness) = {
+        let s = engine.settings();
+        (s.upscaling, s.render_scale, s.fsr_sharpness)
+    };
+    let mut low = (upscaling != 0 && scale < 0.999).then(|| renderer.take_low_res(rt.width, rt.height, scale));
+    let scene_rt = low.as_mut().unwrap_or(rt);
+    let passes = camera_passes(engine, scene_rt.width, scene_rt.height, 0, &base_view_params(engine));
+    if !draw_camera_passes(renderer, engine, &passes, scene_rt) {
+        let vp = fallback_view_params(engine, scene_rt.width, scene_rt.height);
+        renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, scene_rt);
+    }
+    if let Some(low) = low {
+        // Sharpness 1 (the sharpest) .. 0 as FSR's 0 .. 2 stops.
+        renderer.upscale(&low, rt, upscaling == 2, (1.0 - sharpness.clamp(0.0, 1.0)) * 2.0);
+        renderer.put_low_res(low);
     }
     engine.build_ui(rt.width as i32, rt.height as i32, ui);
     renderer.draw_ui(ui, rt);

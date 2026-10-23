@@ -1256,6 +1256,8 @@ public class Jumper : MonoBehaviour
   Тени: `ShadowCaster2D` на объекте (форма — прямоугольник его спрайта или `shapePath`) и `shadowsEnabled` /
   `shadowIntensity` у точечного или Freeform-источника (`ShadowCaster2D.SetShapePath` задаёт форму из скрипта); `selfShadows` — затенять ли объект собственной формой.
 * **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
+* **Апскейлинг** (Project Settings → Upscaling): сцена рисуется в разрешении Render Scale (0.25–1) от окна и
+  поднимается билинейно или AMD FidelityFX Super Resolution 1 (FSR Sharpness — резкость); UI — в полном разрешении.
 
 ```csharp
 using ZEngine;

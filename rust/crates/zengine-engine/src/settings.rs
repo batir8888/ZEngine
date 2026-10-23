@@ -12,6 +12,9 @@ use zengine_core::{Json, files};
 use zengine_math::{Vec2, Vec3};
 use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
 
+/// Upscaling modes of [`ProjectSettings::upscaling`] by value.
+pub const UPSCALING_NAMES: [&str; 3] = ["Off", "Bilinear", "FSR 1"];
+
 /// A scene of the Build Settings list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildScene {
@@ -71,6 +74,11 @@ pub struct ProjectSettings {
     /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
     /// default order.
     pub graphics_apis: Vec<String>,
+    /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FidelityFX Super Resolution 1; the scenes are drawn at
+    /// `render_scale` (0.25..1) of the window, the UI at full size. `fsr_sharpness` 0..1 (1 the sharpest).
+    pub upscaling: i32,
+    pub render_scale: f32,
+    pub fsr_sharpness: f32,
     /// Ray tracing: GPU devices are made with ray queries (DX12 or Vulkan) for compute kernels that trace rays
     /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
     /// Read when the editor or the player starts.
@@ -109,6 +117,9 @@ impl Default for ProjectSettings {
             shadow_distance: 150.0,
             ray_tracing: false,
             graphics_apis: Vec::new(),
+            upscaling: 0,
+            render_scale: 1.0,
+            fsr_sharpness: 0.9,
             layer_names: Self::default_layer_names(),
             collision_matrix: Self::default_collision_matrix(),
         }
@@ -140,7 +151,7 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 
 impl ProjectSettings {
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 29] = [
+    pub const KEYS: [&'static str; 32] = [
         "productName",
         "companyName",
         "version",
@@ -168,6 +179,9 @@ impl ProjectSettings {
         "shadowDistance",
         "rayTracing",
         "graphicsApis",
+        "upscaling",
+        "renderScale",
+        "fsrSharpness",
         "layers",
         "collisionMatrix",
     ];
@@ -298,6 +312,11 @@ impl ProjectSettings {
         if !self.graphics_apis.is_empty() {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
         }
+        if self.upscaling != 0 {
+            j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 2) as usize]));
+            j.insert("renderScale".into(), f(self.render_scale));
+            j.insert("fsrSharpness".into(), f(self.fsr_sharpness));
+        }
         let names: Map<String, Json> = self
             .layer_names
             .iter()
@@ -334,6 +353,9 @@ impl ProjectSettings {
             ("shadowDistance", f(self.shadow_distance)),
             ("rayTracing", json!(self.ray_tracing)),
             ("graphicsApis", json!(self.graphics_apis)),
+            ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 2) as usize])),
+            ("renderScale", f(self.render_scale)),
+            ("fsrSharpness", f(self.fsr_sharpness)),
         ];
         for (k, v) in rest {
             m.entry(k).or_insert(v);
@@ -426,6 +448,13 @@ impl ProjectSettings {
         s.shadow_cascades = get_i32(j, "shadowCascades", s.shadow_cascades).clamp(1, 4);
         s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
         s.ray_tracing = get_bool(j, "rayTracing", false);
+        s.upscaling = j
+            .get("upscaling")
+            .and_then(Json::as_str)
+            .and_then(|n| UPSCALING_NAMES.iter().position(|x| *x == n))
+            .unwrap_or(0) as i32;
+        s.render_scale = get_f32(j, "renderScale", 1.0).clamp(0.25, 1.0);
+        s.fsr_sharpness = get_f32(j, "fsrSharpness", 0.9).clamp(0.0, 1.0);
         s.graphics_apis = j
             .get("graphicsApis")
             .and_then(Json::as_array)
