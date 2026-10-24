@@ -212,7 +212,7 @@ namespace ZEngine
 
             static bool IsManaged(ITypeSymbol t)
             {
-                if (t is ITypeParameterSymbol) return false;
+                if (t is ITypeParameterSymbol || t.TypeKind == TypeKind.Error) return false;   // C# errors are reported by the compiler
                 if (t is IPointerTypeSymbol or IFunctionPointerTypeSymbol) return false;
                 if (t.IsReferenceType) return true;
                 if (t is INamedTypeSymbol nt && nt.IsValueType)
@@ -245,7 +245,7 @@ namespace ZEngine
                 if (t == null) return null;
                 string ns = t.ContainingNamespace?.ToDisplayString() ?? "";
                 string full = t.OriginalDefinition.ToDisplayString();
-                if (full == "ZEngine.Random" && m.IsStatic)
+                if (full == "ZEngine.Random" && m.IsStatic && m.Name != "CreateFromIndex")
                     return $"'{t.Name}.{m.Name}' uses the global random state; use a Random instance (new Random(seed)) in Burst code";
                 if (s_allowedTypes.Contains(full)) return null;
                 foreach (string a in s_allowedNamespaces)

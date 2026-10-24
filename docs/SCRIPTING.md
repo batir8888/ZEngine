@@ -1025,7 +1025,8 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `Input` | `GetKey/Down/Up, GetMouseButton/Down/Up, mousePosition, mouseScrollDelta, GetAxis/GetAxisRaw("Horizontal"/"Vertical"/"Mouse X"/"Mouse Y")` |
 | `Time` | `time, deltaTime, fixedDeltaTime, fixedTime, unscaledTime, unscaledDeltaTime, realtimeSinceStartup, frameCount, timeScale` |
 | `SceneManager` | `LoadScene(nameOrPath)` |
-| `Mathf, Vector2/3/4, Quaternion, Matrix4x4, Color, Plane, Bounds, Rect, Ray, LayerMask, Pose, Random, Debug, Application, Screen` | как в привычных движках; см. раздел «Математика» |
+| `Mathf, Vector2/3/4, Vector2Int/3Int/4Int, Vector*Bool, Vector*Double, Quaternion, Matrix2x2/3x3/4x4, Color, Plane, Bounds, Rect, Ray, LayerMask, Pose, Random, Debug, Application, Screen` | как в привычных движках, математика едина с `Unity.Mathematics`; см. разделы «Математика» и «Единая математика» |
+| `ZEngine.Jobs`, `ZEngine.Collections`, `ZEngine.Burst` | задания, нативные контейнеры и Burst; см. раздел «Задания, Burst и нативные коллекции» |
 
 ## Математика (SIMD) и выбор объектов мышью
 
@@ -1065,7 +1066,216 @@ void Update()
 ```
 
 Ограничения первой вехи: нет `async` с возвратом в главный поток (используйте корутины), нет
-`ExecuteInEditMode`, нет Burst/Jobs, `DontDestroyOnLoad` отсутствует, порядок выполнения скриптов не настраивается.
+`ExecuteInEditMode`, `DontDestroyOnLoad` отсутствует, порядок выполнения скриптов не настраивается.
+
+## Единая математика
+
+В эталоне две математики: `UnityEngine.Mathf` + `Vector3` для обычного кода и `Unity.Mathematics` (`math`, `float3`,
+`int3`, `bool3`, `quaternion`, `float4x4`, `noise`, `Random`) для заданий и Burst. В ZEngine она одна: одни типы и один
+класс функций `Mathf`, одинаковые в `MonoBehaviour`, заданиях и Burst-коде. Псевдонимов `float3`/`math` нет.
+
+| Unity.Mathematics | ZEngine |
+|---|---|
+| `float2/3/4` | `Vector2/3/4` |
+| `int2/3/4` | `Vector2Int/3Int/4Int` |
+| `double2/3/4` | `Vector2Double/3Double/4Double` |
+| `bool2/3/4` | `Vector2Bool/3Bool/4Bool` |
+| `float2x2`, `float3x3`, `float4x4` | `Matrix2x2`, `Matrix3x3`, `Matrix4x4` |
+| `quaternion` | `Quaternion` |
+| `math.*`, `noise.*` | `Mathf.*` |
+| `Unity.Mathematics.Random` | `Random` (экземпляр) |
+
+Типов `uint`/`half`-векторов и матриц из `int`/`double` нет. Все типы — неуправляемые структуры, их можно хранить в
+`NativeArray` и полях заданий.
+
+**Векторы** получили то, что было только в `Unity.Mathematics`:
+
+- свизлы — `v.xy`, `v.zyx`, `v.xxyy` (все сочетания из 2–4 компонент; присваивание — для неповторяющихся: `v.xz = …`);
+- покомпонентные операторы `+ - * / %` вектор–вектор и вектор–скаляр (в том числе `Vector3 * Vector3`), у
+  целочисленных — ещё `& | ^ ~ << >>`, у логических — `& | ^ !`;
+- сравнения `< <= > >=`, возвращающие логический вектор: `Mathf.All(a < b)`, `Mathf.Select(f, t, a < b)`;
+- конструкторы `new Vector3(1f)`, `new Vector4(v3, w)`, `new Vector3(v2, z)`…; преобразования: целые → `float` и
+  `float` → `double` неявно, обратно явно (с отбрасыванием дробной части).
+
+Оператор `==` у `Vector2/3/4` по-прежнему сравнивает с допуском и возвращает `bool`; покомпонентное точное сравнение —
+`Mathf.Equal(a, b)` / `Mathf.NotEqual`.
+
+**`Mathf`** — по-прежнему всё из `UnityEngine.Mathf`, плюс перегрузки для `double` и всех векторов (функции
+применяются покомпонентно): тригонометрия (`Sin`…`Atan2`, `Sinh/Cosh/Tanh`, `SinCos`), `Sqrt`, `Rsqrt`, `Rcp`, `Pow`,
+`Exp/Exp2/Exp10`, `Log/Log2/Log10`, округления (`Floor`, `Ceil`, `Round`, `Trunc`, `Frac`, `Modf`, `Fmod`), `Min`,
+`Max`, `Clamp`, `Clamp01`, интерполяция (`Lerp`, `LerpUnclamped`, `InverseLerp(Unclamped)`, `Remap`, `Step`,
+`SmoothStep`, `HermiteStep`), `Mad`, `Radians`, `Degrees`, `IsNaN/IsInfinity/IsFinite`; векторные `Dot`, `Cross`,
+`Magnitude`, `SqrMagnitude`, `Distance`, `SqrDistance`, `Normalize`, `Reflect`, `Refract`, `Project`, `FaceForward`,
+`ComponentSum`, `MinComponent`, `MaxComponent`, `Any`, `All`, `Select`; битовые (`CountBits`,
+`LeadingZeroCount`, `TrailingZeroCount`, `ReverseBits`, `RotateLeft/Right`, `FloorLog2`, `CeilLog2`,
+`NextPowerOfTwo`); побитовые преобразования (`AsInt`, `AsUInt`, `AsFloat`, `AsDouble`…); `Hash` векторов;
+матрицы и кватернионы (`Mul`, `Transpose`, `Inverse`, `Determinant`, `Rotate`, `Conjugate`, `Slerp`, `Nlerp`);
+`FloatToHalf`/`HalfToFloat`; шум `ClassicNoise`, `PeriodicNoise`, `SimplexNoise`, `CellularNoise` (алгоритмы
+webgl-noise, как в `Unity.Mathematics.noise`) рядом с прежним `PerlinNoise`; константы `E`, `Tau`, `Sqrt2`, `Ln2`,
+`Ln10`, `Log2E`, `Log10E`, `PIDouble`.
+
+Где два эталонных API одинаково называют разные вещи, у старого имени остался смысл `Mathf`, а смысл
+`Unity.Mathematics` получил новое имя. Где они по-разному называют одно и то же, оставлено имя из `Mathf`/`Vector3`:
+
+| `Unity.Mathematics` | ZEngine | Почему |
+|---|---|---|
+| `math.sign(0) == 0` | `Mathf.Signum` | `Mathf.Sign(0f) == 1` (как в `Mathf`; векторные перегрузки так же) |
+| `math.lerp` (без ограничения) | `Mathf.LerpUnclamped` | `Mathf.Lerp` ограничивает `t` отрезком 0..1, и для векторов тоже |
+| `math.unlerp` | `Mathf.InverseLerpUnclamped` | `InverseLerp` ограничен |
+| `math.smoothstep(a, b, x)` | `Mathf.HermiteStep(a, b, x)` | `Mathf.SmoothStep(from, to, t)` интерполирует между `from` и `to` |
+| `math.saturate` | `Mathf.Clamp01` | одно и то же |
+| `math.length`, `lengthsq`, `distancesq` | `Mathf.Magnitude`, `SqrMagnitude`, `SqrDistance` | имена `Vector3` |
+| `math.normalizesafe(v, d)` | `Mathf.Normalize(v, d)` | `Mathf.Normalize(v)` для слишком короткого вектора даёт ноль, как `Vector3.normalized` |
+| `math.csum`, `cmin`, `cmax` | `Mathf.ComponentSum`, `MinComponent`, `MaxComponent` | |
+| `math.select(a, b, c)` | `Mathf.Select(a, b, c)` | тот же порядок аргументов |
+| `math.ceilpow2` | `Mathf.NextPowerOfTwo` | |
+
+Углы: тригонометрия и `Radians`/`Degrees` работают в радианах, а `Quaternion.Euler`, `AngleAxis`, `Vector3.Angle`,
+`Matrix2x2.Rotate` — в градусах, как в движке.
+
+**`Random`** — один тип. Статические члены (`Random.value`, `Range`, `insideUnitSphere`, `InitState`…) работают с общим
+генератором главного потока. Экземпляр — генератор xorshift32 (алгоритм `Unity.Mathematics.Random`), структура из
+одного поля `state`, без выделений памяти: `new Random(seed)` (seed ≠ 0), `Random.CreateFromIndex(i)` для задания на
+каждый индекс, `NextBool`, `NextInt`, `NextUInt`, `NextFloat`, `NextDouble`, `NextVector2/3/4`,
+`NextVector2Int/3Int/4Int`, `NextDirection2/3`, `NextRotation`. Одинаковое зерно даёт одинаковую последовательность на
+всех платформах. В Burst-коде статический `Random` запрещён (BC1007): используйте экземпляр, по одному на поток или индекс.
+
+Повторяющийся код (свизлы, операторы, покомпонентные перегрузки `Mathf`) генерирует `tools/mathgen/gen.py` в
+`managed/ZEngine/Math/Generated`; править нужно генератор. Новые операторы делают неоднозначными смешанные выражения
+`Vector3 * Vector2` и `Vector4 * Vector2` (раньше они молча вычислялись как `Vector2`), а также `Color * Vector4` — приведите один из операндов явно.
+
+## Задания, Burst и нативные коллекции
+
+Пространства имён `ZEngine.Jobs`, `ZEngine.Collections` и `ZEngine.Burst` повторяют `Unity.Jobs`, `Unity.Collections` и
+`Unity.Burst`. Математика для заданий — та же единая (`Vector3`, `Mathf`, `Random`…), отдельного `Unity.Mathematics` нет
+(см. «Единая математика»).
+
+```csharp
+using ZEngine;
+using ZEngine.Burst;
+using ZEngine.Collections;
+using ZEngine.Jobs;
+
+[BurstCompile]
+struct MoveJob : IJobParallelFor
+{
+    [ReadOnly] public NativeArray<Vector3> Velocity;
+    public NativeArray<Vector3> Position;
+    public float Dt;
+    public void Execute(int i) => Position[i] += Velocity[i] * Dt;
+}
+
+public class Swarm : MonoBehaviour
+{
+    NativeArray<Vector3> pos, vel;
+    JobHandle handle;
+
+    void Awake()
+    {
+        pos = new NativeArray<Vector3>(10000, Allocator.Persistent);
+        vel = new NativeArray<Vector3>(10000, Allocator.Persistent);
+    }
+
+    void Update()
+    {
+        handle = new MoveJob { Velocity = vel, Position = pos, Dt = Time.deltaTime }.Schedule(pos.Length, 256);
+        JobHandle.ScheduleBatchedJobs();
+    }
+
+    void LateUpdate() => handle.Complete();   // теперь pos снова можно читать в главном потоке
+
+    void OnDestroy()
+    {
+        handle.Complete();
+        pos.Dispose();
+        vel.Dispose();
+    }
+}
+```
+
+**Задания.** `IJob`, `IJobParallelFor`, `IJobFor` (`Schedule` — все индексы по порядку в одном потоке,
+`ScheduleParallel`, `Run`), `IJobParallelForBatch` (`ScheduleBatch`), `IJobParallelForDefer` (длина берётся из
+`NativeList` в момент старта, после зависимостей); у всех есть варианты `…ByRef`. `JobHandle`: `Complete`,
+`IsCompleted`, `CombineDependencies`, `CompleteAll`, `ScheduleBatchedJobs`. Задания выполняют фоновые потоки (ядра − 1,
+`JobsUtility.JobWorkerCount`), главный поток помогает им, пока ждёт в `Complete()`. Пакеты индексов потоки разбирают
+динамически (work stealing); цикл `Execute` JIT специализирует под структуру задания и встраивает в него её `Execute`.
+Задание запускается сразу при `Schedule`. Исключение в задании выводится в консоль при `Complete()` или на следующем
+кадре. Перед перезагрузкой кода и при выходе из Play все задания завершаются. Из заданий нельзя вызывать API движка
+(объекты сцены, `Time`, `Input`…): оно работает только в главном потоке.
+
+**Контейнеры.** `NativeArray<T>` (`ReadOnly`, `GetSubArray`, `Reinterpret`, `AsSpan`, копирование, сортировка и поиск),
+`NativeSlice<T>`, `NativeList<T>` (`ParallelWriter`, `AsArray`, `AsDeferredJobArray`), `NativeQueue<T>`,
+`NativeHashMap<K,V>`, `NativeHashSet<T>`, `NativeParallelMultiHashMap<K,V>`, `NativeReference<T>`,
+`FixedString32Bytes…FixedString4096Bytes`, низкоуровневые `UnsafeList<T>`, `UnsafeUtility`,
+`NativeArrayUnsafeUtility`. Элементы — неуправляемые структуры (`unmanaged`). `ParallelWriter` есть и у
+`NativeHashMap` (в эталоне он только у `NativeParallelHashMap`, которого здесь нет). Ключи хеш-таблиц хешируются через
+`GetHashCode`: в своих структурах-ключах переопределите его. Копии контейнера делят одну память, освобождает её одна из
+них (`Dispose()` или `Dispose(JobHandle)` после заданий). Время жизни памяти:
+
+| Аллокатор | Время жизни |
+|---|---|
+| `Temp` | кадр; внутри задания — до конца задания. Освобождается сама |
+| `TempJob` | до 4 кадров, для передачи данных заданиям; более старые выделения — предупреждение |
+| `Persistent` | до `Dispose()` |
+
+Неосвобождённая память `TempJob`/`Persistent`, выделенная в Play, выводится предупреждением при выходе из Play, вся
+остальная — при перезагрузке кода, и после этого освобождается. `NativeLeakDetection.Mode = EnabledWithStackTrace`
+добавляет к отчёту стек выделения.
+
+**Проверки безопасности** включены в редакторе и выключены в собранной игре (`JobsUtility.JobDebuggerEnabled`,
+переменная окружения `ZENGINE_JOBS_SAFETY=0|1`). Каждое обращение к контейнеру проверяет индекс и то, что контейнер не
+освобождён. `Schedule` проверяет поля задания (их состав определяется один раз на тип задания) и бросает
+`InvalidOperationException`, если:
+
+- два задания пишут в один контейнер или одно пишет, а другое читает, и между ними нет зависимости;
+- контейнер не создан или уже освобождён;
+- параллельное задание пишет в контейнер без поддержки параллельной записи (в `NativeList` пишите через
+  `AsParallelWriter()`) или один и тот же контейнер стоит в двух полях задания (aliasing);
+- в задании есть поле ссылочного типа.
+
+Пока задание выполняется, главный поток не может писать в его контейнеры, а читать — те, в которые оно пишет (до
+`Complete()` бросается исключение). Внутри задания запись в поле `[ReadOnly]` и чтение из `[WriteOnly]` бросают
+исключение; параллельное задание пишет в `NativeArray` только в индексах своего пакета
+(`[NativeDisableParallelForRestriction]` снимает ограничение). `[ReadOnly]` — тот же атрибут `ZEngine.ReadOnlyAttribute`,
+что и в инспекторе, поэтому `using ZEngine;` и `using ZEngine.Collections;` не конфликтуют. Поддерживаются также
+`[DeallocateOnJobCompletion]`, `[NativeSetThreadIndex]` и `[NativeDisableContainerSafetyRestriction]`.
+
+**Burst.** Скрипты исполняет CoreCLR, поэтому машинный код Burst-заданий даёт RyuJIT (SIMD через
+`System.Runtime.Intrinsics`), а не LLVM. Компиляция Burst в ZEngine состоит из трёх частей.
+
+1. При сборке скриптов код, достижимый из точек входа (`Execute` заданий `[BurstCompile]`, статические методы
+   `[BurstCompile]` и вызываемые ими методы проекта), проверяется на соответствие подмножеству HPC#. Нарушения — ошибки
+   сборки:
+
+   | Код | Нарушение |
+   |---|---|
+   | BC1001 | создание управляемого объекта, массива или строки (конкатенация, интерполяция) |
+   | BC1002 | статическое поле без `readonly` (используйте `SharedStatic<T>`) |
+   | BC1003 | управляемый тип у локальной переменной, параметра или поля; вызов метода у объекта класса |
+   | BC1004 | упаковка (boxing) |
+   | BC1005 | `try/catch` (`try/finally` и `using` можно) |
+   | BC1006 | лямбды и делегаты (используйте `FunctionPointer<T>`) |
+   | BC1007 | API движка (работает только в главном потоке), статический `Random`, управляемые методы BCL |
+   | BC1008 | метод `[BurstDiscard]` возвращает значение или имеет `out`-параметры |
+
+   Аргументы `Debug.Log*` и выражение `throw new X("…")` проверке не подлежат. Правила свои и проще правил эталонного
+   Burst; коды с ним не совпадают.
+2. Исходники переписываются без добавления строк (номера строк в отладчике и сообщениях не сдвигаются): методы
+   Burst-типов получают `MethodImpl(AggressiveOptimization)` — полную оптимизацию JIT сразу, без кода нулевого уровня;
+   `Execute` параллельных заданий — `AggressiveInlining`, чтобы цикл задания встроил его; методы `[BurstDiscard]` сразу
+   возвращаются, пока выполняется Burst-код (`BurstRuntime.IsBurstExecuting`).
+3. При загрузке скриптов Burst-задания и функции компилируются заранее: синхронно для `CompileSynchronously` (или при
+   `BurstCompiler.Options.EnableBurstCompileSynchronously`), остальные — в фоновом потоке.
+
+Burst-задания с `[BurstCompile(DisableSafetyChecks = true)]` или при `BurstCompiler.Options.EnableBurstSafetyChecks =
+false` выполняются без проверок контейнеров. `BurstCompiler.Options.EnableBurstCompilation = false` превращает
+Burst-код в обычный управляемый. Замер (1 000 000 `float`, 15 потоков, `out[i] = in[i]² + 1`): Burst — 0,7 мс, Burst
+выключен — 1,2 мс, Burst без проверок — 0,23 мс, тот же цикл в главном потоке — 4,6 мс.
+
+`BurstCompiler.CompileFunctionPointer<T>(метод)` возвращает `FunctionPointer<T>` (вызов — `Invoke`). Сборки скриптов
+выгружаемые, а делегаты их типов в настоящие нативные указатели не превращаются, поэтому `Value` — описатель, который
+`Invoke` превращает обратно в делегат; при перезагрузке кода указатели освобождаются.
+`SharedStatic<T>.GetOrCreate<TContext>()` — статическая память, общая для заданий и главного потока.
 
 ## Анимация
 

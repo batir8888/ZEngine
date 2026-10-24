@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{has, managed_dir, named, names, tick, write};
+use common::{has, log_count, managed_dir, named, names, tick, write};
 use serde_json::json;
 use zengine_core::{Json, ObjectId};
 use zengine_engine::{Engine, EngineConfig, create_project_on_disk};
@@ -235,6 +235,7 @@ fn scripts_through_the_bridge() {
     services(&engine, &root);
     audio(&engine, &root);
     component_lookup(&engine, &root);
+    jobs_and_burst(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
     cameras(&engine, &root);
@@ -2350,6 +2351,136 @@ public class LookupOther : MonoBehaviour { }
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     e.exit_play();
+}
+
+const JOBS_PROBE_CS: &str = r#"using System;
+using ZEngine;
+using ZEngine.Burst;
+using ZEngine.Collections;
+using ZEngine.Jobs;
+using ZEngine.Jobs.LowLevel.Unsafe;
+
+[BurstCompile]
+public struct ScaleJob : IJobParallelFor
+{
+    [ReadOnly] public NativeArray<Vector3> Input;
+    public NativeArray<Vector3> Output;
+    public NativeArray<int> Threads;
+    public float Scale;
+    public void Execute(int i)
+    {
+        Output[i] = Input[i] * Scale;
+        Threads[i] = JobsUtility.ThreadIndex;
+    }
+}
+
+[BurstCompile]
+public struct SumJob : IJob
+{
+    [ReadOnly] public NativeArray<Vector3> Values;
+    public NativeReference<float> Result;
+    public void Execute()
+    {
+        float s = 0f;
+        for (int i = 0; i < Values.Length; i++) s += Values[i].y;
+        Result.Value = s;
+    }
+}
+
+// The unified math inside Burst code: Mathf on vectors, swizzles, noise and a per-job Random instance.
+[BurstCompile]
+public struct NoiseJob : IJobFor
+{
+    public NativeArray<float> Out;
+    public uint Seed;
+    public void Execute(int i)
+    {
+        var rng = ZEngine.Random.CreateFromIndex(Seed + (uint)i);   // System.Random is imported too
+        Vector3 v = Mathf.Normalize(new Vector3(i + 1, rng.NextFloat(1f, 2f), 0f));
+        Out[i] = Mathf.SimplexNoise(v.xy * 4f) + Mathf.Clamp01(v).x;
+    }
+}
+
+public class JobsProbe : MonoBehaviour
+{
+    NativeArray<int> leaked;   // never disposed: reported when Play mode ends
+
+    void Start()
+    {
+        const int n = 100000;
+        var input = new NativeArray<Vector3>(n, Allocator.TempJob);
+        var output = new NativeArray<Vector3>(n, Allocator.TempJob);
+        var threads = new NativeArray<int>(n, Allocator.TempJob);
+        var sum = new NativeReference<float>(Allocator.TempJob);
+        for (int i = 0; i < n; i++) input[i] = new Vector3(i, 1f, 0f);
+        JobHandle scale = new ScaleJob { Input = input, Output = output, Threads = threads, Scale = 2f }.Schedule(n, 256);
+        bool mainAccess = false, conflict = false;
+        try { Vector3 v = output[0]; } catch (InvalidOperationException) { mainAccess = true; }
+        try { new SumJob { Values = output, Result = sum }.Schedule(); } catch (InvalidOperationException) { conflict = true; }
+        JobHandle total = new SumJob { Values = output, Result = sum }.Schedule(scale);
+        total.Complete();
+        bool right = output[777] == new Vector3(1554f, 2f, 0f) && sum.Value == 2f * n;
+        var seen = new NativeHashSet<int>(16, Allocator.Temp);
+        for (int i = 0; i < n; i++) seen.Add(threads[i]);
+        new GameObject("Jobs1:" + right + ":" + (seen.Count > 1) + ":" + mainAccess + ":" + conflict + ":" + scale.IsCompleted);
+        input.Dispose();
+        output.Dispose();
+        threads.Dispose();
+        sum.Dispose();
+        var noise = new NativeArray<float>(64, Allocator.TempJob);
+        new NoiseJob { Out = noise, Seed = 7 }.ScheduleParallel(noise.Length, 8, default).Complete();
+        var again = new NativeArray<float>(64, Allocator.TempJob);
+        new NoiseJob { Out = again, Seed = 7 }.Run(again.Length);
+        bool deterministic = noise.ArraysEqual(again) && noise[5] != noise[6];
+        noise.Dispose();
+        again.Dispose();
+        bool rules = Mathf.Sign(0f) == 1f && Mathf.Signum(0f) == 0f && Mathf.Lerp(0f, 10f, 2f) == 10f
+                     && Mathf.LerpUnclamped(0f, 10f, 2f) == 20f && Mathf.HermiteStep(0f, 2f, 1f) == 0.5f
+                     && Mathf.SmoothStep(0f, 2f, 0.5f) == 1f && new Vector3(1f, 2f, 3f).zyx == new Vector3(3f, 2f, 1f)
+                     && Mathf.All(new Vector3(1f, 2f, 3f) < new Vector3(2f, 3f, 4f)) && Mathf.Sin(new Vector3Int(0, 0, 0)) == Vector3.zero;
+        new GameObject("Jobs3:" + deterministic + ":" + rules);
+        leaked = new NativeArray<int>(8, Allocator.Persistent);
+        new GameObject("Jobs2:" + BurstCompiler.IsEnabled + ":" + (BurstCompiler.CompiledMethodCount > 0) + ":" + (JobsUtility.JobWorkerCount > 0)
+                       + ":" + JobsUtility.JobDebuggerEnabled);
+    }
+}
+"#;
+
+/// Jobs, native containers and Burst through the engine: a parallel-for over worker threads with a dependent job,
+/// the scheduling and main-thread safety checks, Burst precompilation at load, the play-end leak report and a
+/// Burst compile error (BC) that fails the script build.
+fn jobs_and_burst(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/JobsProbe.cs"), JOBS_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Jobs");
+    host(e, "Jobs", "JobsProbe");
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    assert!(has(e, "Jobs1:True:True:True:True:True"), "{:?}", names(e));
+    assert!(has(e, "Jobs2:True:True:True:True"), "{:?}", names(e));
+    assert!(has(e, "Jobs3:True:True"), "{:?}", names(e));
+    let leaks = log_count("were not disposed when Play mode ended");
+    e.exit_play();
+    assert_eq!(log_count("were not disposed when Play mode ended"), leaks + 1);
+
+    write(
+        &root.join("Assets/Scripts/BurstBroken.cs"),
+        r#"using ZEngine.Burst;
+using ZEngine.Jobs;
+
+[BurstCompile]
+public struct BurstBroken : IJob
+{
+    public void Execute() { var list = new System.Collections.Generic.List<int>(); }
+}
+"#,
+    );
+    assert!(!e.rebuild_scripts());
+    let diags = e.script_diagnostics();
+    assert!(diags.contains("BC1001") && diags.contains("BurstBroken.Execute"), "{diags}");
+    std::fs::remove_file(root.join("Assets/Scripts/BurstBroken.cs")).unwrap();
+    std::fs::remove_file(root.join("Assets/Scripts/JobsProbe.cs")).unwrap();
+    rebuild(e);
 }
 
 fn audio(e: &Engine, root: &Path) {
