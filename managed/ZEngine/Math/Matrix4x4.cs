@@ -6,7 +6,7 @@ namespace ZEngine
 {
     // 4x4 matrix, column-vector convention (p' = M * p): m<row><column>, translation in m03/m13/m23. The fields are
     // laid out row after row, so a row is one 128-bit register; products, transforms and batches use packed SIMD.
-    public struct Matrix4x4 : IEquatable<Matrix4x4>
+    public partial struct Matrix4x4 : IEquatable<Matrix4x4>
     {
         public float m00, m01, m02, m03;
         public float m10, m11, m12, m13;

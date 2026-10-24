@@ -7,7 +7,7 @@ namespace ZEngine
 {
     // Same conventions as the native engine: left-handed, Euler order Z, X, Y. Products and rotations run on packed
     // SIMD registers (see Simd).
-    public struct Quaternion : IEquatable<Quaternion>, IFormattable
+    public partial struct Quaternion : IEquatable<Quaternion>, IFormattable
     {
         public float x, y, z, w;
         public Quaternion(float x, float y, float z, float w) { this.x = x; this.y = y; this.z = z; this.w = w; }

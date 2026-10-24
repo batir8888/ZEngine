@@ -50,7 +50,7 @@ namespace ZEngine
         public static Vector128<float> Lerp(Vector128<float> a, Vector128<float> b, float t) => a + (b - a) * Vector128.Create(t);
     }
 
-    public struct Vector2 : IEquatable<Vector2>, IFormattable
+    public partial struct Vector2 : IEquatable<Vector2>, IFormattable
     {
         public float x, y;
         public Vector2(float x, float y) { this.x = x; this.y = y; }
@@ -172,7 +172,7 @@ namespace ZEngine
         }
     }
 
-    public struct Vector3 : IEquatable<Vector3>, IFormattable
+    public partial struct Vector3 : IEquatable<Vector3>, IFormattable
     {
         public float x, y, z;
         public Vector3(float x, float y, float z) { this.x = x; this.y = y; this.z = z; }
@@ -370,7 +370,7 @@ namespace ZEngine
         }
     }
 
-    public struct Vector4 : IEquatable<Vector4>, IFormattable
+    public partial struct Vector4 : IEquatable<Vector4>, IFormattable
     {
         public float x, y, z, w;
         public Vector4(float x, float y, float z, float w) { this.x = x; this.y = y; this.z = z; this.w = w; }
