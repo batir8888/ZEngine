@@ -95,6 +95,7 @@ namespace ZEngine
         {
             if (phase == 0)
             {
+                Jobs.JobsRuntime.OnFrame();
                 InputSystem.InputSystem.Update();
             }
             else
@@ -364,9 +365,21 @@ namespace ZEngine
                 "exitingPlayMode" => typeof(OnExitingPlayModeAttribute),
                 _ => null
             };
+            switch (evt)
+            {
+                case "codeDeinitializing": Jobs.JobsRuntime.OnCodeDeinitializing(); break;
+                case "codeLoaded": Jobs.JobsRuntime.OnCodeLoaded(AllTypes()); break;
+                case "enteringPlayMode": Jobs.JobsRuntime.OnEnteringPlayMode(); break;
+                case "exitingPlayMode": Jobs.JobsRuntime.OnExitingPlayMode(); break;
+            }
             if (evt == "codeUnloading") ZEngineEditor.EditorHost.OnCodeUnloading();
             if (evt is "codeUnloading" or "exitingEditMode") ScriptHost.ClearEditModeInstances();
             if (attr != null) RunStatic(m => m.IsDefined(attr));
+            switch (evt)
+            {
+                case "codeUnloading": Jobs.JobsRuntime.OnCodeUnloading(); break;
+                case "enteringEditMode": Jobs.JobsRuntime.OnPlayObjectsDestroyed(); break;
+            }
             switch (evt)
             {
                 case "codeLoaded": if (Application.isEditor) ZEngineEditor.EditorHost.OnCodeLoaded(); break;
