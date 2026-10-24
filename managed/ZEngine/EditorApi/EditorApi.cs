@@ -557,6 +557,7 @@ namespace ZEngineEditor
         internal static string Tick(bool selection, bool hierarchy, bool project)
         {
             if (++ScriptHost.s_editFrame == 0) ScriptHost.s_editFrame = 1;
+            ZEngine.Jobs.JobsRuntime.OnFrame();
             if (selection) Selection.RaiseChanged();
             if (hierarchy) EditorApplication.RaiseHierarchyChanged();
             if (project) EditorApplication.RaiseProjectChanged();

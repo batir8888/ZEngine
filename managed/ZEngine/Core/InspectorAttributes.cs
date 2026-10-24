@@ -173,8 +173,9 @@ namespace ZEngine
         public DisableIfAttribute(string condition, object? optionalValue) : base(condition, optionalValue) { }
     }
 
-    // Shown but not editable.
-    [AttributeUsage(AttributeTargets.Field | AttributeTargets.Property)]
+    // Shown but not editable. On a native container field of a job it declares read-only access (the job system lets
+    // jobs that only read a container run in parallel, and writes to it throw).
+    [AttributeUsage(AttributeTargets.Field | AttributeTargets.Property | AttributeTargets.Parameter)]
     public sealed class ReadOnlyAttribute : Attribute { }
 
     [AttributeUsage(AttributeTargets.Field | AttributeTargets.Property | AttributeTargets.Method)]
