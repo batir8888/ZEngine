@@ -131,10 +131,13 @@ namespace ZEngine
     // ------------------------------------------------------------------ Debug
     public static unsafe class Debug
     {
+        static readonly object s_testLog = new();
+
         // Levels: 0 log, 1 warning, 2 error, 3 exception. Messages carry the script call stack (first line = message).
         static void Write(int level, string msg)
         {
-            if (Testing.TestRunner.Active) Testing.TestRunner.OnLog(level, msg);   // test output and LogAssert
+            if (Testing.TestRunner.Active)
+                lock (s_testLog) Testing.TestRunner.OnLog(level, msg);   // test output and LogAssert (jobs log from worker threads)
             fixed (byte* p = Native.Utf8(msg)) Native.Api.Log(level, p);
         }
 
