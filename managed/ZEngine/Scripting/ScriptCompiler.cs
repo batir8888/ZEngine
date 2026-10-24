@@ -232,6 +232,7 @@ namespace ZEngine
                         deterministic: true,
                         platform: Platform.AnyCpu);
                     CSharpCompilation compilation = CSharpCompilation.Create(u.Name, trees, refs, options);
+                    compilation = BurstCompilation.Process(compilation, u.Name, unitDiags, out bool burstErrors);
 
                     using var pe = new MemoryStream();
                     using var pdb = new MemoryStream();
@@ -239,7 +240,7 @@ namespace ZEngine
                         debugInformationFormat: Microsoft.CodeAnalysis.Emit.DebugInformationFormat.PortablePdb));
                     foreach (Diagnostic d in emit.Diagnostics)
                         if (d.Severity >= DiagnosticSeverity.Warning) unitDiags.Add(CompileDiagnostic.FromRoslyn(d, u.Name));
-                    if (!emit.Success)
+                    if (!emit.Success || burstErrors)
                     {
                         failed.Add(u.Name);
                         ok = false;
