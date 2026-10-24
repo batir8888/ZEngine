@@ -2,7 +2,7 @@ using System;
 
 namespace ZEngine
 {
-    public static class Mathf
+    public static partial class Mathf
     {
         public const float PI = 3.14159265358979f;
         public const float Deg2Rad = PI / 180f;
@@ -10,6 +10,14 @@ namespace ZEngine
         public const float Epsilon = 1.401298E-45f;
         public const float Infinity = float.PositiveInfinity;
         public const float NegativeInfinity = float.NegativeInfinity;
+        public const float E = 2.71828182845904523536f;
+        public const float Tau = 6.28318530717958647692f;
+        public const float Sqrt2 = 1.41421356237309504880f;
+        public const float Ln2 = 0.69314718055994530942f;
+        public const float Ln10 = 2.30258509299404568402f;
+        public const float Log2E = 1.44269504088896340736f;
+        public const float Log10E = 0.43429448190325182765f;
+        public const double PIDouble = 3.14159265358979323846;
 
         public static float Sin(float f) => MathF.Sin(f);
         public static float Cos(float f) => MathF.Cos(f);

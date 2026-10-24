@@ -5,7 +5,7 @@ using System.Collections.Generic;
 // Integer vectors and bounds (tilemap cells, grids).
 namespace ZEngine
 {
-    public struct Vector2Int : IEquatable<Vector2Int>
+    public partial struct Vector2Int : IEquatable<Vector2Int>
     {
         public int x, y;
         public Vector2Int(int x, int y) { this.x = x; this.y = y; }
@@ -29,7 +29,7 @@ namespace ZEngine
         public override string ToString() => $"({x}, {y})";
     }
 
-    public struct Vector3Int : IEquatable<Vector3Int>
+    public partial struct Vector3Int : IEquatable<Vector3Int>
     {
         public int x, y, z;
         public Vector3Int(int x, int y, int z = 0) { this.x = x; this.y = y; this.z = z; }
