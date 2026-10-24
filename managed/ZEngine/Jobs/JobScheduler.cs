@@ -211,13 +211,19 @@ namespace ZEngine.Jobs
             JobsUtility.t_IsWorker = true;
             while (true)
             {
-                if (me <= WorkerCount && s_queue.TryDequeue(out JobData? job))
-                {
-                    job.RunWorkItem();
-                    continue;
-                }
+                if (me <= WorkerCount && RunOne()) continue;
                 s_signal.Wait(me <= WorkerCount ? Timeout.Infinite : 50);
             }
+        }
+
+        // Kept out of the loops so no stack slot of an idle thread still references the last job (and through it
+        // the script types, which would keep the script assemblies from unloading).
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static bool RunOne()
+        {
+            if (!s_queue.TryDequeue(out JobData? job)) return false;
+            job.RunWorkItem();
+            return true;
         }
 
         internal static void MakeReady(JobData job)
@@ -548,9 +554,8 @@ namespace ZEngine.Jobs
             var spin = new SpinWait();
             while (job.State != 2)
             {
-                if (s_queue.TryDequeue(out JobData? item))
+                if (RunOne())   // help instead of idling
                 {
-                    item.RunWorkItem();   // help instead of idling
                     spin = new SpinWait();
                     continue;
                 }

@@ -39,7 +39,8 @@ namespace ZEngine.Jobs
             BurstCompiler.OnCodeUnloading();
         }
 
-        internal static void OnEnteringPlayMode()
+        // Play mode is about to start (also called once more when it stops: EnterPlay ignores it while playing).
+        internal static void OnPlayStarting()
         {
             Configure();
             NativeAllocations.EnterPlay();
@@ -47,7 +48,7 @@ namespace ZEngine.Jobs
 
         internal static void OnExitingPlayMode() => JobScheduler.CompleteAll();
 
-        // Play mode objects are gone (their OnDestroy had the chance to dispose): leaks are reported now.
+        // Play mode ended and its objects are gone (their OnDestroy had the chance to dispose): leaks are reported now.
         internal static void OnPlayObjectsDestroyed()
         {
             JobScheduler.CompleteAll();

@@ -118,6 +118,7 @@ namespace ZEngine
                     return "{\"json\":" + JsonSerializer.Serialize(ScriptHost.NewScriptableJson(root.GetProperty("type").GetString() ?? "")) + "}";
                 case "scriptableReset":   // play mode starts or stops: its own instances (changes made while playing are not kept)
                     ScriptableAssets.Clear();
+                    Jobs.JobsRuntime.OnPlayStarting();
                     return "{}";
                 case "scriptableChanged":   // an asset file was edited: loaded instances take the new values
                     ScriptableAssets.Reload(root.GetProperty("guid").GetString() ?? "");
@@ -154,7 +155,8 @@ namespace ZEngine
                     return UIElements.UITK.BindItem(root);
                 case "uitkSelection":
                     return UIElements.UITK.Selection(root);
-                case "playablesReset":
+                case "playablesReset":   // play mode ended, its objects are gone
+                    Jobs.JobsRuntime.OnPlayObjectsDestroyed();
                     UIElements.UITK.Reset();
                     Timeline.TimelineRuntime.Reset();
                     Playables.PlayableGraphRegistry.DestroyAll();
@@ -369,7 +371,7 @@ namespace ZEngine
             {
                 case "codeDeinitializing": Jobs.JobsRuntime.OnCodeDeinitializing(); break;
                 case "codeLoaded": Jobs.JobsRuntime.OnCodeLoaded(AllTypes()); break;
-                case "enteringPlayMode": Jobs.JobsRuntime.OnEnteringPlayMode(); break;
+                case "enteringPlayMode": Jobs.JobsRuntime.OnPlayStarting(); break;
                 case "exitingPlayMode": Jobs.JobsRuntime.OnExitingPlayMode(); break;
             }
             if (evt == "codeUnloading") ZEngineEditor.EditorHost.OnCodeUnloading();
@@ -378,7 +380,6 @@ namespace ZEngine
             switch (evt)
             {
                 case "codeUnloading": Jobs.JobsRuntime.OnCodeUnloading(); break;
-                case "enteringEditMode": Jobs.JobsRuntime.OnPlayObjectsDestroyed(); break;
             }
             switch (evt)
             {

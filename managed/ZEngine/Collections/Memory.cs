@@ -182,6 +182,7 @@ namespace ZEngine.Collections
         {
             lock (s_lock)
             {
+                if (s_inPlay) return;
                 s_inPlay = true;
                 s_playSession++;
             }
