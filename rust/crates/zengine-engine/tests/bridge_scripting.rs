@@ -644,6 +644,54 @@ public class Mover : MonoBehaviour
     );
     rebuild(e);
     assert!(e.scripts().has_type("Mover"));
+
+    // The jobs sample from docs/SCRIPTING.md ("Задания, Burst и нативные коллекции") too.
+    write(
+        &scripts.join("DocJobsSample.cs"),
+        r#"using ZEngine;
+using ZEngine.Burst;
+using ZEngine.Collections;
+using ZEngine.Jobs;
+
+[BurstCompile]
+struct MoveJob : IJobParallelFor
+{
+    [ReadOnly] public NativeArray<Vector3> Velocity;
+    public NativeArray<Vector3> Position;
+    public float Dt;
+    public void Execute(int i) => Position[i] += Velocity[i] * Dt;
+}
+
+public class Swarm : MonoBehaviour
+{
+    NativeArray<Vector3> pos, vel;
+    JobHandle handle;
+
+    void Awake()
+    {
+        pos = new NativeArray<Vector3>(10000, Allocator.Persistent);
+        vel = new NativeArray<Vector3>(10000, Allocator.Persistent);
+    }
+
+    void Update()
+    {
+        handle = new MoveJob { Velocity = vel, Position = pos, Dt = Time.deltaTime }.Schedule(pos.Length, 256);
+        JobHandle.ScheduleBatchedJobs();
+    }
+
+    void LateUpdate() => handle.Complete();   // теперь pos снова можно читать в главном потоке
+
+    void OnDestroy()
+    {
+        handle.Complete();
+        pos.Dispose();
+        vel.Dispose();
+    }
+}
+"#,
+    );
+    rebuild(e);
+    assert!(e.scripts().has_type("Swarm"));
 }
 
 const PHYSICS_PROBE_CS: &str = r#"using ZEngine;
