@@ -27,28 +27,28 @@ namespace ZEngine.Rendering.Universal
         public NormalMapQuality normalMapQuality { get => (NormalMapQuality)Native.GetInt(id, "normalMapQuality", 2); set => Native.SetInt(id, "normalMapQuality", (int)value); }
         public float normalMapDistance { get => Native.GetFloat(id, "normalMapDistance", 3f); set => Native.SetFloat(id, "normalMapDistance", value); }
         // Freeform lights: the polygon (object space; z is ignored) and how far the light fades out around it.
-        public Vector3[] shapePath => ShapePath.Get(id);
-        public void SetShapePath(Vector3[] path) => ShapePath.Set(id, path);
+        public float3[] shapePath => ShapePath.Get(id);
+        public void SetShapePath(float3[] path) => ShapePath.Set(id, path);
         public float shapeLightFalloffSize { get => Native.GetFloat(id, "shapeLightFalloffSize", 0.5f); set => Native.SetFloat(id, "shapeLightFalloffSize", value); }
     }
 
     // Shape paths of 2D lights and shadow casters through the collider points service.
     static class ShapePath
     {
-        public static Vector3[] Get(uint id)
+        public static float3[] Get(uint id)
         {
-            var list = new System.Collections.Generic.List<Vector3>();
+            var list = new System.Collections.Generic.List<float3>();
             foreach (string p in Native.ServiceStringLarge("p2d.points", P2D.Id(id)).Split(';', System.StringSplitOptions.RemoveEmptyEntries))
             {
                 var f = P2D.Floats(p);
-                if (f.Length >= 2) list.Add(new Vector3(f[0], f[1], 0f));
+                if (f.Length >= 2) list.Add(new float3(f[0], f[1], 0f));
             }
             return list.ToArray();
         }
-        public static void Set(uint id, Vector3[] path)
+        public static void Set(uint id, float3[] path)
         {
             var sb = new System.Text.StringBuilder();
-            foreach (Vector3 p in path) sb.Append(P2D.F(p.x)).Append(' ').Append(P2D.F(p.y)).Append(';');
+            foreach (float3 p in path) sb.Append(P2D.F(p.x)).Append(' ').Append(P2D.F(p.y)).Append(';');
             Native.Service("p2d.points", P2D.Id(id), sb.ToString());
         }
     }
@@ -60,7 +60,7 @@ namespace ZEngine.Rendering.Universal
         public bool castsShadows { get => Native.GetBool(id, "castsShadows", true); set => Native.SetBool(id, "castsShadows", value); }
         public bool selfShadows { get => Native.GetBool(id, "selfShadows"); set => Native.SetBool(id, "selfShadows", value); }
         // The polygon that casts shadows (object space); empty: the sprite's rectangle.
-        public Vector3[] shapePath => ShapePath.Get(id);
-        public void SetShapePath(Vector3[] path) => ShapePath.Set(id, path);
+        public float3[] shapePath => ShapePath.Get(id);
+        public void SetShapePath(float3[] path) => ShapePath.Set(id, path);
     }
 }

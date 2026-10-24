@@ -311,8 +311,8 @@ namespace ZEngineEditor
         public static int Popup(Rect position, string label, int selectedIndex, string[] displayedOptions) => EditorGUILayout.Popup(label, selectedIndex, displayedOptions);
         public static Color ColorField(Rect position, string label, Color value) => EditorGUILayout.ColorField(label, value);
         public static Color ColorField(Rect position, GUIContent label, Color value) => EditorGUILayout.ColorField(label.text, value);
-        public static Vector2 Vector2Field(Rect position, string label, Vector2 value) => EditorGUILayout.Vector2Field(label, value);
-        public static Vector3 Vector3Field(Rect position, string label, Vector3 value) => EditorGUILayout.Vector3Field(label, value);
+        public static float2 Vector2Field(Rect position, string label, float2 value) => EditorGUILayout.Vector2Field(label, value);
+        public static float3 Vector3Field(Rect position, string label, float3 value) => EditorGUILayout.Vector3Field(label, value);
         public static ZEngine.Object? ObjectField(Rect position, string label, ZEngine.Object? obj, Type objType, bool allowSceneObjects)
             => EditorGUILayout.ObjectField(label, obj, objType, allowSceneObjects);
         public static void HelpBox(Rect position, string message, MessageType type) => EditorGUILayout.HelpBox(message, type);

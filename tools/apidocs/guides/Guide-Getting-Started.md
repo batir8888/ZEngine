@@ -17,7 +17,7 @@ public class Mover : MonoBehaviour
 {
     [Header("Движение")]
     [Range(0f, 20f)] public float speed = 5f;          // публичное поле видно в Inspector
-    public Vector3 direction = Vector3.forward;
+    public float3 direction = math.forward();
     public GameObject target;                           // ссылка на объект сцены
 
     void Start() => Debug.Log($"{name} стартовал");
@@ -25,10 +25,10 @@ public class Mover : MonoBehaviour
     void Update()
     {
         // перемещение в мировых координатах, независимо от частоты кадров
-        transform.Translate(direction.normalized * (speed * Time.deltaTime), Space.World);
+        transform.Translate(math.normalizesafe(direction) * (speed * Time.deltaTime), Space.World);
 
         if (Input.GetKeyDown(KeyCode.Space))
-            GetComponent<Rigidbody>()?.AddForce(Vector3.up * 5f, ForceMode.Impulse);
+            GetComponent<Rigidbody>()?.AddForce(math.up() * 5f, ForceMode.Impulse);
     }
 
     void OnCollisionEnter(Collision c) => Debug.Log($"столкновение с {c.gameObject.name}");
@@ -57,7 +57,7 @@ public class Spawner : MonoBehaviour
         for (int i = 0; i < count; i++)
         {
             // клонирование: позиция, поворот, родитель
-            GameObject clone = Instantiate(prefab, new Vector3(i * 2f, 0f, 0f), Quaternion.identity, transform)!;
+            GameObject clone = Instantiate(prefab, new float3(i * 2f, 0f, 0f), quaternion.identity, transform)!;
             clone.name = $"Clone {i}";
             clone.AddComponent<Rigidbody>().mass = 2f;
         }

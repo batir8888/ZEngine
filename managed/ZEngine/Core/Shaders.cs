@@ -20,7 +20,7 @@ namespace ZEngine
         public static bool IsKeywordEnabled(string keyword) => Native.ServiceFloat("shader.isKeyword", keyword) != 0f;
         public static void SetGlobalFloat(string name, float value) => Native.Service("shader.setGlobal", name, V(value, 0, 0, 0));
         public static void SetGlobalInt(string name, int value) => SetGlobalFloat(name, value);
-        public static void SetGlobalVector(string name, Vector4 value) => Native.Service("shader.setGlobal", name, V(value.x, value.y, value.z, value.w));
+        public static void SetGlobalVector(string name, float4 value) => Native.Service("shader.setGlobal", name, V(value.x, value.y, value.z, value.w));
         public static void SetGlobalColor(string name, Color value) => Native.Service("shader.setGlobal", name, V(value.r, value.g, value.b, value.a));
     }
 
@@ -33,12 +33,12 @@ namespace ZEngine
         public void Clear() => _values.Clear();
         public void SetFloat(string name, float value) => _values[name] = value;
         public void SetInt(string name, int value) => _values[name] = (float)value;
-        public void SetVector(string name, Vector4 value) => _values[name] = new[] { value.x, value.y, value.z, value.w };
+        public void SetVector(string name, float4 value) => _values[name] = new[] { value.x, value.y, value.z, value.w };
         public void SetColor(string name, Color value) => _values[name] = new[] { value.r, value.g, value.b, value.a };
         // Texture asset reference ("builtin:<Name>" or a GUID).
         public void SetTexture(string name, string textureRef) => _values[name] = textureRef;
         public float GetFloat(string name) => _values.TryGetValue(name, out object? v) && v is float f ? f : 0f;
-        public Vector4 GetVector(string name) => _values.TryGetValue(name, out object? v) && v is float[] a ? new Vector4(a[0], a[1], a[2], a[3]) : default;
+        public float4 GetVector(string name) => _values.TryGetValue(name, out object? v) && v is float[] a ? new float4(a[0], a[1], a[2], a[3]) : default;
         public Color GetColor(string name) => _values.TryGetValue(name, out object? v) && v is float[] a ? new Color(a[0], a[1], a[2], a[3]) : default;
         public bool HasProperty(string name) => _values.ContainsKey(name);
 
@@ -158,11 +158,11 @@ namespace ZEngine
         public void SetInt(string name, int v) => SetInts(name, v);
         public void SetInts(string name, params int[] values) { fixed (int* p = values) Call(2, name, p, values.Length); }
         public void SetBool(string name, bool v) => SetInt(name, v ? 1 : 0);
-        public void SetVector(string name, Vector4 v) => SetFloats(name, v.x, v.y, v.z, v.w);
-        public void SetMatrix(string name, Matrix4x4 m)
+        public void SetVector(string name, float4 v) => SetFloats(name, v.x, v.y, v.z, v.w);
+        public void SetMatrix(string name, float4x4 m)
         {
             var f = new float[16];
-            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) f[r * 4 + c] = m[r, c];
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) f[r * 4 + c] = m[c][r];   // row-major
             SetFloats(name, f);
         }
         public void SetBuffer(int kernel, string name, ComputeBuffer buffer)

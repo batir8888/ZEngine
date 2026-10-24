@@ -20,14 +20,14 @@ namespace ZEngine
 
     public sealed unsafe class BoxCollider : Collider
     {
-        public Vector3 center
+        public float3 center
         {
-            get { float* v = stackalloc float[3]; fixed (byte* n = Native.Id("center")) Native.Api.PropGetVec3(id, n, v); return new Vector3(v[0], v[1], v[2]); }
+            get { float* v = stackalloc float[3]; fixed (byte* n = Native.Id("center")) Native.Api.PropGetVec3(id, n, v); return new float3(v[0], v[1], v[2]); }
             set { float* v = stackalloc float[3] { value.x, value.y, value.z }; fixed (byte* n = Native.Id("center")) Native.Api.PropSetVec3(id, n, v); }
         }
-        public Vector3 size
+        public float3 size
         {
-            get { float* v = stackalloc float[3]; fixed (byte* n = Native.Id("size")) Native.Api.PropGetVec3(id, n, v); return new Vector3(v[0], v[1], v[2]); }
+            get { float* v = stackalloc float[3]; fixed (byte* n = Native.Id("size")) Native.Api.PropGetVec3(id, n, v); return new float3(v[0], v[1], v[2]); }
             set { float* v = stackalloc float[3] { value.x, value.y, value.z }; fixed (byte* n = Native.Id("size")) Native.Api.PropSetVec3(id, n, v); }
         }
     }
@@ -69,7 +69,7 @@ namespace ZEngine
         public float height { get => Native.GetFloat(id, "height", 2f); set => Native.SetFloat(id, "height", value); }
         public float radius { get => Native.GetFloat(id, "radius", 0.5f); set => Native.SetFloat(id, "radius", value); }
         // Capsule centre in the object's local space.
-        public Vector3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
+        public float3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
         // What the last Move touched.
         public CollisionFlags collisionFlags { get; private set; }
         public float slopeLimit { get => Native.GetFloat(id, "slopeLimit", 45f); set => Native.SetFloat(id, "slopeLimit", value); }
@@ -78,13 +78,13 @@ namespace ZEngine
 
         public bool isGrounded => Native.Api.CcIsGrounded(goId) != 0;
 
-        public Vector3 velocity
+        public float3 velocity
         {
-            get { float* v = stackalloc float[3]; Native.Api.CcGetVelocity(goId, v); return new Vector3(v[0], v[1], v[2]); }
+            get { float* v = stackalloc float[3]; Native.Api.CcGetVelocity(goId, v); return new float3(v[0], v[1], v[2]); }
         }
 
         // Moves by `motion` this frame. Returns what the character touched.
-        public CollisionFlags Move(Vector3 motion)
+        public CollisionFlags Move(float3 motion)
         {
             float* m = stackalloc float[3] { motion.x, motion.y, motion.z };
             int flags = Native.Api.CcMove(goId, m);
@@ -93,9 +93,9 @@ namespace ZEngine
         }
 
         // Moves with a horizontal speed (units per second), applying gravity.
-        public bool SimpleMove(Vector3 speed)
+        public bool SimpleMove(float3 speed)
         {
-            Vector3 m = (new Vector3(speed.x, 0f, speed.z) + Physics.gravity) * Time.deltaTime;
+            float3 m = (new float3(speed.x, 0f, speed.z) + Physics.gravity) * Time.deltaTime;
             Move(m);
             return isGrounded;
         }
@@ -168,70 +168,70 @@ namespace ZEngine
             }
         }
 
-        public Vector3 velocity
+        public float3 velocity
         {
-            get { float* v = stackalloc float[3]; return Native.Api.RbGetVelocity(goId, v) != 0 ? new Vector3(v[0], v[1], v[2]) : Vector3.zero; }
+            get { float* v = stackalloc float[3]; return Native.Api.RbGetVelocity(goId, v) != 0 ? new float3(v[0], v[1], v[2]) : float3.zero; }
             set { float* v = stackalloc float[3] { value.x, value.y, value.z }; Native.Api.RbSetVelocity(goId, v); }
         }
 
-        public Vector3 angularVelocity
+        public float3 angularVelocity
         {
-            get { float* v = stackalloc float[3]; return Native.Api.RbGetAngularVelocity(goId, v) != 0 ? new Vector3(v[0], v[1], v[2]) : Vector3.zero; }
+            get { float* v = stackalloc float[3]; return Native.Api.RbGetAngularVelocity(goId, v) != 0 ? new float3(v[0], v[1], v[2]) : float3.zero; }
             set { float* v = stackalloc float[3] { value.x, value.y, value.z }; Native.Api.RbSetAngularVelocity(goId, v); }
         }
 
-        public void AddForce(Vector3 force, ForceMode mode = ForceMode.Force)
+        public void AddForce(float3 force, ForceMode mode = ForceMode.Force)
         {
             float* v = stackalloc float[3] { force.x, force.y, force.z };
             Native.Api.RbAddForce(goId, v, (int)mode);
         }
 
-        public void AddTorque(Vector3 torque, ForceMode mode = ForceMode.Force)
+        public void AddTorque(float3 torque, ForceMode mode = ForceMode.Force)
         {
             float* v = stackalloc float[3] { torque.x, torque.y, torque.z };
             Native.Api.RbAddTorque(goId, v, (int)mode);
         }
 
-        public Vector3 position { get => transform.position; set => transform.position = value; }
-        public Quaternion rotation { get => transform.rotation; set => transform.rotation = value; }
-        public Vector3 worldCenterOfMass => transform.position;
+        public float3 position { get => transform.position; set => transform.position = value; }
+        public quaternion rotation { get => transform.rotation; set => transform.rotation = value; }
+        public float3 worldCenterOfMass => transform.position;
 
         // Moves the body to the pose (for kinematic bodies this is the intended way of driving them).
-        public void MovePosition(Vector3 position) { transform.position = position; }
-        public void MoveRotation(Quaternion rot) { transform.rotation = rot; }
+        public void MovePosition(float3 position) { transform.position = position; }
+        public void MoveRotation(quaternion rot) { transform.rotation = rot; }
 
-        public void AddRelativeForce(Vector3 force, ForceMode mode = ForceMode.Force) => AddForce(transform.rotation * force, mode);
-        public void AddRelativeTorque(Vector3 torque, ForceMode mode = ForceMode.Force) => AddTorque(transform.rotation * torque, mode);
+        public void AddRelativeForce(float3 force, ForceMode mode = ForceMode.Force) => AddForce(math.mul(transform.rotation, force), mode);
+        public void AddRelativeTorque(float3 torque, ForceMode mode = ForceMode.Force) => AddTorque(math.mul(transform.rotation, torque), mode);
 
         // Force applied at a world point: the push plus the torque it makes about the centre of mass.
-        public void AddForceAtPosition(Vector3 force, Vector3 position, ForceMode mode = ForceMode.Force)
+        public void AddForceAtPosition(float3 force, float3 position, ForceMode mode = ForceMode.Force)
         {
             AddForce(force, mode);
-            AddTorque(Vector3.Cross(position - worldCenterOfMass, force), mode);
+            AddTorque(math.cross(position - worldCenterOfMass, force), mode);
         }
 
         // Pushes the body away from `explosionPosition`; the force falls off linearly to zero at the radius.
-        public void AddExplosionForce(float explosionForce, Vector3 explosionPosition, float explosionRadius, float upwardsModifier = 0f,
+        public void AddExplosionForce(float explosionForce, float3 explosionPosition, float explosionRadius, float upwardsModifier = 0f,
                                       ForceMode mode = ForceMode.Force)
         {
-            Vector3 dir = worldCenterOfMass - explosionPosition;
-            float dist = dir.magnitude;
+            float3 dir = worldCenterOfMass - explosionPosition;
+            float dist = math.length(dir);
             if (explosionRadius > 0f && dist > explosionRadius) return;
             float falloff = explosionRadius > 0f ? 1f - dist / explosionRadius : 1f;
             dir.y += upwardsModifier;
-            if (dir.sqrMagnitude < 1e-10f) dir = Vector3.up;
-            AddForce(dir.normalized * (explosionForce * falloff), mode);
+            if (math.lengthsq(dir) < 1e-10f) dir = math.up();
+            AddForce(math.normalizesafe(dir) * (explosionForce * falloff), mode);
         }
 
         // Velocity of a world point of the body (linear + rotation about the centre of mass).
-        public Vector3 GetPointVelocity(Vector3 worldPoint) => velocity + Vector3.Cross(angularVelocity, worldPoint - worldCenterOfMass);
-        public Vector3 GetRelativePointVelocity(Vector3 relativePoint) => GetPointVelocity(transform.TransformPoint(relativePoint));
+        public float3 GetPointVelocity(float3 worldPoint) => velocity + math.cross(angularVelocity, worldPoint - worldCenterOfMass);
+        public float3 GetRelativePointVelocity(float3 relativePoint) => GetPointVelocity(transform.TransformPoint(relativePoint));
     }
 
     public struct ContactPoint
     {
-        public Vector3 point;
-        public Vector3 normal;
+        public float3 point;
+        public float3 normal;
     }
 
     public sealed class Collision
@@ -240,7 +240,7 @@ namespace ZEngine
         public Transform transform => gameObject.transform;
         public Collider? collider => gameObject.GetComponent<Collider>();
         public Rigidbody? rigidbody => gameObject.GetComponent<Rigidbody>();
-        public Vector3 relativeVelocity { get; }
+        public float3 relativeVelocity { get; }
         public ContactPoint[] contacts { get; }
 
         internal unsafe Collision(GameObject other, float* data)
@@ -248,8 +248,8 @@ namespace ZEngine
             gameObject = other;
             if (data != null)
             {
-                relativeVelocity = new Vector3(data[6], data[7], data[8]);
-                contacts = new[] { new ContactPoint { normal = new Vector3(data[0], data[1], data[2]), point = new Vector3(data[3], data[4], data[5]) } };
+                relativeVelocity = new float3(data[6], data[7], data[8]);
+                contacts = new[] { new ContactPoint { normal = new float3(data[0], data[1], data[2]), point = new float3(data[3], data[4], data[5]) } };
             }
             else
             {
@@ -260,8 +260,8 @@ namespace ZEngine
 
     public struct RaycastHit
     {
-        public Vector3 point;
-        public Vector3 normal;
+        public float3 point;
+        public float3 normal;
         public float distance;
         public GameObject? gameObject;
         public Transform? transform => gameObject?.transform;
@@ -273,13 +273,13 @@ namespace ZEngine
 
     public static unsafe class Physics
     {
-        public static Vector3 gravity
+        public static float3 gravity
         {
-            get { float* v = stackalloc float[3]; Native.Api.PhysGetGravity(v); return new Vector3(v[0], v[1], v[2]); }
+            get { float* v = stackalloc float[3]; Native.Api.PhysGetGravity(v); return new float3(v[0], v[1], v[2]); }
             set { float* v = stackalloc float[3] { value.x, value.y, value.z }; Native.Api.PhysSetGravity(v); }
         }
 
-        public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance = float.PositiveInfinity)
+        public static bool Raycast(float3 origin, float3 direction, out RaycastHit hit, float maxDistance = float.PositiveInfinity)
         {
             float* o = stackalloc float[3] { origin.x, origin.y, origin.z };
             float* d = stackalloc float[3] { direction.x, direction.y, direction.z };
@@ -294,24 +294,24 @@ namespace ZEngine
             hit = new RaycastHit
             {
                 distance = r[0],
-                point = new Vector3(r[1], r[2], r[3]),
-                normal = new Vector3(r[4], r[5], r[6]),
+                point = new float3(r[1], r[2], r[3]),
+                normal = new float3(r[4], r[5], r[6]),
                 gameObject = GameObject.FromId(go)
             };
             return true;
         }
 
-        public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance = float.PositiveInfinity)
+        public static bool Raycast(float3 origin, float3 direction, float maxDistance = float.PositiveInfinity)
             => Raycast(origin, direction, out _, maxDistance);
 
         // Overloads that take no hit; the trigger mode is `queryTriggers`, or Collide for QueryTriggerInteraction.
-        public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, bool queryTriggers = false)
+        public static bool Raycast(float3 origin, float3 direction, float maxDistance, int layerMask, bool queryTriggers = false)
             => Query(0, origin, direction, 0f, maxDistance, layerMask, queryTriggers, out _);
 
         public static bool Raycast(Ray ray, float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => Query(0, ray.origin, ray.direction, 0f, maxDistance, layerMask, queryTriggers, out _);
 
-        public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance, int layerMask,
+        public static bool Raycast(float3 origin, float3 direction, out RaycastHit hit, float maxDistance, int layerMask,
                                    QueryTriggerInteraction queryTriggerInteraction)
             => Query(0, origin, direction, 0f, maxDistance, layerMask, queryTriggerInteraction == QueryTriggerInteraction.Collide, out hit);
 
@@ -325,30 +325,30 @@ namespace ZEngine
                                       int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => Query(1, ray.origin, ray.direction, radius, maxDistance, layerMask, queryTriggers, out hit);
 
-        public static Collider[] OverlapSphere(Vector3 position, float radius, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
+        public static Collider[] OverlapSphere(float3 position, float radius, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
             => OverlapSphere(position, radius, layerMask, queryTriggerInteraction == QueryTriggerInteraction.Collide);
 
         public const int DefaultRaycastLayers = ~0;
 
-        public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance, int layerMask, bool queryTriggers = false)
+        public static bool Raycast(float3 origin, float3 direction, out RaycastHit hit, float maxDistance, int layerMask, bool queryTriggers = false)
             => Query(0, origin, direction, 0f, maxDistance, layerMask, queryTriggers, out hit);
 
-        public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out RaycastHit hit,
+        public static bool SphereCast(float3 origin, float radius, float3 direction, out RaycastHit hit,
                                       float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => Query(1, origin, direction, radius, maxDistance, layerMask, queryTriggers, out hit);
 
-        public static bool CheckSphere(Vector3 center, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+        public static bool CheckSphere(float3 center, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => OverlapSphere(center, radius, layerMask, queryTriggers).Length > 0;
 
         // Colliders overlapping the sphere (the first collider of every object that touches it).
-        public static Collider[] OverlapSphere(Vector3 center, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
-            => Overlap(2, center, new Vector3(0, 0, 0), Quaternion.identity, radius, layerMask, queryTriggers);
+        public static Collider[] OverlapSphere(float3 center, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+            => Overlap(2, center, new float3(0, 0, 0), quaternion.identity, radius, layerMask, queryTriggers);
 
-        public static Collider[] OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion? orientation = null,
+        public static Collider[] OverlapBox(float3 center, float3 halfExtents, quaternion? orientation = null,
                                             int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
-            => Overlap(3, center, halfExtents, orientation ?? Quaternion.identity, 0f, layerMask, queryTriggers);
+            => Overlap(3, center, halfExtents, orientation ?? quaternion.identity, 0f, layerMask, queryTriggers);
 
-        static bool Query(int kind, Vector3 origin, Vector3 direction, float radius, float maxDistance, int layerMask, bool triggers, out RaycastHit hit)
+        static bool Query(int kind, float3 origin, float3 direction, float radius, float maxDistance, int layerMask, bool triggers, out RaycastHit hit)
         {
             float* o = stackalloc float[3] { origin.x, origin.y, origin.z };
             float* d = stackalloc float[3] { direction.x, direction.y, direction.z };
@@ -363,18 +363,18 @@ namespace ZEngine
             hit = new RaycastHit
             {
                 distance = r[0],
-                point = new Vector3(r[1], r[2], r[3]),
-                normal = new Vector3(r[4], r[5], r[6]),
+                point = new float3(r[1], r[2], r[3]),
+                normal = new float3(r[4], r[5], r[6]),
                 gameObject = GameObject.FromId(go)
             };
             return true;
         }
 
-        static Collider[] Overlap(int kind, Vector3 center, Vector3 half, Quaternion rot, float radius, int layerMask, bool triggers)
+        static Collider[] Overlap(int kind, float3 center, float3 half, quaternion rot, float radius, int layerMask, bool triggers)
         {
             float* c = stackalloc float[3] { center.x, center.y, center.z };
             float* h = stackalloc float[3] { half.x, half.y, half.z };
-            float* q = stackalloc float[4] { rot.x, rot.y, rot.z, rot.w };
+            float* q = stackalloc float[4] { rot.value.x, rot.value.y, rot.value.z, rot.value.w };
             float* hit = stackalloc float[7];
             uint* ids = stackalloc uint[64];
             int n = Native.Api.PhysQuery(kind, c, h, q, radius, 0f, layerMask, triggers ? 1 : 0, hit, ids, 64);
@@ -394,29 +394,29 @@ namespace ZEngine
             => Query(0, ray.origin, ray.direction, 0f, maxDistance, layerMask, queryTriggers, out hit);
 
         // True when something lies on the segment start..end.
-        public static bool Linecast(Vector3 start, Vector3 end, out RaycastHit hit, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+        public static bool Linecast(float3 start, float3 end, out RaycastHit hit, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
-            Vector3 d = end - start;
-            float len = d.magnitude;
+            float3 d = end - start;
+            float len = math.length(d);
             if (len < 1e-6f) { hit = default; return false; }
             return Query(0, start, d / len, 0f, len, layerMask, queryTriggers, out hit);
         }
 
-        public static bool Linecast(Vector3 start, Vector3 end, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+        public static bool Linecast(float3 start, float3 end, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => Linecast(start, end, out _, layerMask, queryTriggers);
 
         // ---- sweeps of boxes and capsules ------------------------------------------------------------
-        public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, out RaycastHit hit, Quaternion? orientation = null,
+        public static bool BoxCast(float3 center, float3 halfExtents, float3 direction, out RaycastHit hit, quaternion? orientation = null,
                                    float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
-            Quaternion q = orientation ?? Quaternion.identity;
+            quaternion q = orientation ?? quaternion.identity;
             float* c = stackalloc float[3] { center.x, center.y, center.z };
             float* p = stackalloc float[6] { direction.x, direction.y, direction.z, halfExtents.x, halfExtents.y, halfExtents.z };
-            float* r = stackalloc float[4] { q.x, q.y, q.z, q.w };
+            float* r = stackalloc float[4] { q.value.x, q.value.y, q.value.z, q.value.w };
             return Single(4, c, p, r, 0f, maxDistance, layerMask, queryTriggers, out hit);
         }
 
-        public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, out RaycastHit hit,
+        public static bool CapsuleCast(float3 point1, float3 point2, float radius, float3 direction, out RaycastHit hit,
                                        float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
             float* pts = stackalloc float[6] { point1.x, point1.y, point1.z, point2.x, point2.y, point2.z };
@@ -424,14 +424,14 @@ namespace ZEngine
             return Single(5, pts, d, null, radius, maxDistance, layerMask, queryTriggers, out hit);
         }
 
-        public static bool CheckBox(Vector3 center, Vector3 halfExtents, Quaternion? orientation = null,
+        public static bool CheckBox(float3 center, float3 halfExtents, quaternion? orientation = null,
                                     int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => OverlapBox(center, halfExtents, orientation, layerMask, queryTriggers).Length > 0;
 
-        public static bool CheckCapsule(Vector3 start, Vector3 end, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
+        public static bool CheckCapsule(float3 start, float3 end, float radius, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
             => OverlapCapsule(start, end, radius, layerMask, queryTriggers).Length > 0;
 
-        public static Collider[] OverlapCapsule(Vector3 point0, Vector3 point1, float radius, int layerMask = DefaultRaycastLayers,
+        public static Collider[] OverlapCapsule(float3 point0, float3 point1, float radius, int layerMask = DefaultRaycastLayers,
                                                 bool queryTriggers = false)
         {
             float* pts = stackalloc float[6] { point0.x, point0.y, point0.z, point1.x, point1.y, point1.z };
@@ -442,7 +442,7 @@ namespace ZEngine
         }
 
         // Fills `results` without allocating; returns the number of colliders written.
-        public static int OverlapSphereNonAlloc(Vector3 position, float radius, Collider[] results, int layerMask = DefaultRaycastLayers,
+        public static int OverlapSphereNonAlloc(float3 position, float radius, Collider[] results, int layerMask = DefaultRaycastLayers,
                                                 bool queryTriggers = false)
         {
             Collider[] all = OverlapSphere(position, radius, layerMask, queryTriggers);
@@ -454,7 +454,7 @@ namespace ZEngine
         // ---- "all hits" queries: every object along the sweep, nearest first ----------------------------------------
         const int MaxQueryResults = 256;
 
-        public static RaycastHit[] RaycastAll(Vector3 origin, Vector3 direction, float maxDistance = float.PositiveInfinity,
+        public static RaycastHit[] RaycastAll(float3 origin, float3 direction, float maxDistance = float.PositiveInfinity,
                                               int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
             float* o = stackalloc float[3] { origin.x, origin.y, origin.z };
@@ -475,7 +475,7 @@ namespace ZEngine
             return n;
         }
 
-        public static RaycastHit[] SphereCastAll(Vector3 origin, float radius, Vector3 direction, float maxDistance = float.PositiveInfinity,
+        public static RaycastHit[] SphereCastAll(float3 origin, float radius, float3 direction, float maxDistance = float.PositiveInfinity,
                                                  int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
             float* o = stackalloc float[3] { origin.x, origin.y, origin.z };
@@ -483,17 +483,17 @@ namespace ZEngine
             return Multi(0x101, o, d, null, radius, maxDistance, layerMask, queryTriggers);
         }
 
-        public static RaycastHit[] BoxCastAll(Vector3 center, Vector3 halfExtents, Vector3 direction, Quaternion? orientation = null,
+        public static RaycastHit[] BoxCastAll(float3 center, float3 halfExtents, float3 direction, quaternion? orientation = null,
                                               float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
-            Quaternion q = orientation ?? Quaternion.identity;
+            quaternion q = orientation ?? quaternion.identity;
             float* c = stackalloc float[3] { center.x, center.y, center.z };
             float* p = stackalloc float[6] { direction.x, direction.y, direction.z, halfExtents.x, halfExtents.y, halfExtents.z };
-            float* r = stackalloc float[4] { q.x, q.y, q.z, q.w };
+            float* r = stackalloc float[4] { q.value.x, q.value.y, q.value.z, q.value.w };
             return Multi(0x104, c, p, r, 0f, maxDistance, layerMask, queryTriggers);
         }
 
-        public static RaycastHit[] CapsuleCastAll(Vector3 point1, Vector3 point2, float radius, Vector3 direction,
+        public static RaycastHit[] CapsuleCastAll(float3 point1, float3 point2, float radius, float3 direction,
                                                   float maxDistance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers, bool queryTriggers = false)
         {
             float* pts = stackalloc float[6] { point1.x, point1.y, point1.z, point2.x, point2.y, point2.z };
@@ -541,8 +541,8 @@ namespace ZEngine
         static RaycastHit MakeHit(float* r, uint go) => new RaycastHit
         {
             distance = r[0],
-            point = new Vector3(r[1], r[2], r[3]),
-            normal = new Vector3(r[4], r[5], r[6]),
+            point = new float3(r[1], r[2], r[3]),
+            normal = new float3(r[4], r[5], r[6]),
             gameObject = GameObject.FromId(go)
         };
 
@@ -561,13 +561,13 @@ namespace ZEngine
     // One ray of a Physics.RaycastBatch call.
     public struct RaycastCommand
     {
-        public Vector3 from;
-        public Vector3 direction;
+        public float3 from;
+        public float3 direction;
         public float distance;
         public int layerMask;
         public bool queryTriggers;
 
-        public RaycastCommand(Vector3 from, Vector3 direction, float distance = float.PositiveInfinity, int layerMask = Physics.DefaultRaycastLayers)
+        public RaycastCommand(float3 from, float3 direction, float distance = float.PositiveInfinity, int layerMask = Physics.DefaultRaycastLayers)
         {
             this.from = from;
             this.direction = direction;
@@ -579,9 +579,9 @@ namespace ZEngine
 
     public struct Ray
     {
-        public Vector3 origin;
-        public Vector3 direction;
-        public Ray(Vector3 origin, Vector3 direction) { this.origin = origin; this.direction = direction.normalized; }
-        public Vector3 GetPoint(float distance) => origin + direction * distance;
+        public float3 origin;
+        public float3 direction;
+        public Ray(float3 origin, float3 direction) { this.origin = origin; this.direction = math.normalizesafe(direction); }
+        public float3 GetPoint(float distance) => origin + direction * distance;
     }
 }

@@ -239,9 +239,9 @@ public class TriangleImporter : ScriptedImporter
         float size = float.Parse(File.ReadAllText(ctx.fullPath), System.Globalization.CultureInfo.InvariantCulture);
         var mesh = new Mesh
         {
-            vertices = new[] { new Vector3(0, 0, 0), new Vector3(size, 0, 0), new Vector3(0, size, 0) },
+            vertices = new[] { new float3(0, 0, 0), new float3(size, 0, 0), new float3(0, size, 0) },
             triangles = new[] { 0, 1, 2 },
-            uv = new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(0, 1) },
+            uv = new[] { new float2(0, 0), new float2(1, 0), new float2(0, 1) },
         };
         mesh.RecalculateNormals();
         ctx.AddObjectToAsset("mesh", mesh);
@@ -291,7 +291,7 @@ filterMode: Режим фильтрации текстуры. По умолча�
 anisoLevel: Уровень анизотропной фильтрации. По умолчанию 8.
 # public int maxTextureSize { get; set; }
 maxTextureSize: Максимальный размер текстуры в пикселях; большие текстуры уменьшаются. По умолчанию 8192.
-# public Vector4 spriteBorder { get; set; }
+# public float4 spriteBorder { get; set; }
 spriteBorder: Рамка спрайта для 9-slice в пикселях исходного изображения: `x` — слева, `y` — снизу, `z` — справа, `w` — сверху (как `Sprite.border` в Unity). Её используют `Image` типов `Sliced` и `Tiled`. По умолчанию нулевая.
 
 @@ ZEngineEditor.AssetImporters.TextureImporterType
@@ -566,10 +566,10 @@ Popup: Выпадающий список из строк `displayedOptions`; в�
 # public static Color ColorField(Rect position, string label, Color value)
 # public static Color ColorField(Rect position, GUIContent label, Color value)
 ColorField: Поле выбора цвета; возвращает новый цвет.
-# public static Vector2 Vector2Field(Rect position, string label, Vector2 value)
-Vector2Field: Поле ввода `Vector2`; возвращает новое значение.
-# public static Vector3 Vector3Field(Rect position, string label, Vector3 value)
-Vector3Field: Поле ввода `Vector3`; возвращает новое значение.
+# public static float2 Vector2Field(Rect position, string label, float2 value)
+Vector2Field: Поле ввода `float2`; возвращает новое значение.
+# public static float3 Vector3Field(Rect position, string label, float3 value)
+Vector3Field: Поле ввода `float3`; возвращает новое значение.
 # public static Object? ObjectField(Rect position, string label, Object? obj, Type objType, bool allowSceneObjects)
 ObjectField: Поле ссылки на объект сцены (`GameObject` или компонент типа `objType`); возвращает выбранный объект или исходный, если выбор не менялся.
 # public static void HelpBox(Rect position, string message, MessageType type)
@@ -666,12 +666,12 @@ ToggleLeft: Переключатель, у которого флажок сто�
 Slider: Ползунок значения от `leftValue` до `rightValue`; перегрузка без `label` рисует без подписи. Возвращает новое значение.
 # public static int IntSlider(string label, int value, int leftValue, int rightValue, params GUILayoutOption[] options)
 IntSlider: Ползунок целого значения от `leftValue` до `rightValue`; возвращает новое значение.
-# public static Vector2 Vector2Field(string label, Vector2 value, params GUILayoutOption[] options)
-Vector2Field: Поле ввода `Vector2`; возвращает новое значение.
-# public static Vector3 Vector3Field(string label, Vector3 value, params GUILayoutOption[] options)
-Vector3Field: Поле ввода `Vector3`; возвращает новое значение.
-# public static Vector4 Vector4Field(string label, Vector4 value, params GUILayoutOption[] options)
-Vector4Field: Поле ввода `Vector4`; возвращает новое значение.
+# public static float2 Vector2Field(string label, float2 value, params GUILayoutOption[] options)
+Vector2Field: Поле ввода `float2`; возвращает новое значение.
+# public static float3 Vector3Field(string label, float3 value, params GUILayoutOption[] options)
+Vector3Field: Поле ввода `float3`; возвращает новое значение.
+# public static float4 Vector4Field(string label, float4 value, params GUILayoutOption[] options)
+Vector4Field: Поле ввода `float4`; возвращает новое значение.
 # public static Color ColorField(string label, Color value, params GUILayoutOption[] options)
 ColorField: Поле выбора цвета; возвращает новый цвет.
 # public static bool Foldout(bool foldout, string content, bool toggleOnLabelClick = true)
@@ -699,7 +699,7 @@ EndHorizontal: Завершает горизонтальную группу.
 BeginVertical: Начинает вертикальную группу; завершите вызовом `EndVertical`.
 # public static void EndVertical()
 EndVertical: Завершает вертикальную группу.
-# public static Vector2 BeginScrollView(Vector2 scrollPosition, params GUILayoutOption[] options)
+# public static float2 BeginScrollView(float2 scrollPosition, params GUILayoutOption[] options)
 BeginScrollView: Начинает прокручиваемую область и возвращает её текущее смещение; завершите вызовом `EndScrollView`. Высоту ограничивает `GUILayout.Height(..)`.
 # public static void EndScrollView()
 EndScrollView: Завершает прокручиваемую область.
@@ -774,7 +774,7 @@ class SpinTool : EditorTool
         {
             Transform tr = ((Component)o).transform;
             EditorGUI.BeginChangeCheck();
-            Quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
+            quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
             if (EditorGUI.EndChangeCheck())
             {
                 Undo.RecordObject(tr, "Spin");
@@ -929,9 +929,9 @@ public class ClickWindow : EditorWindow
 members:
 # protected EditorWindow()
 .ctor: Защищённый конструктор; окна создаёт `GetWindow` или `CreateWindow`.
-# public Vector2 minSize
+# public float2 minSize
 minSize: Минимальный размер окна в пикселях. По умолчанию (100, 100).
-# public Vector2 maxSize
+# public float2 maxSize
 maxSize: Максимальный размер окна. Значение хранится, но редактор его не применяет. По умолчанию (4000, 4000).
 # public bool wantsMouseMove
 wantsMouseMove: Совместимость: нужны ли события движения мыши. Значение хранится и не используется.
@@ -993,9 +993,9 @@ members:
 .ctor: Создаёт событие типа `Repaint` с нулевыми значениями. Обычно используется `Event.current`.
 # public EventType type
 type: Тип события.
-# public Vector2 mousePosition
+# public float2 mousePosition
 mousePosition: Положение курсора в пикселях от левого верхнего угла Scene view.
-# public Vector2 delta
+# public float2 delta
 delta: Смещение курсора с предыдущего события в пикселях.
 # public int button
 button: Номер кнопки мыши (0 — левая, 1 — правая, 2 — средняя).
@@ -1110,11 +1110,11 @@ static class SelectionHandles
         if (t == null) return;
 
         Handles.color = Color.cyan;
-        Handles.DrawWireDisc(t.position, Vector3.up, 2f);
-        Handles.Label(t.position + Vector3.up * 2.2f, t.name);
+        Handles.DrawWireDisc(t.position, math.up(), 2f);
+        Handles.Label(t.position + math.up() * 2.2f, t.name);
 
         EditorGUI.BeginChangeCheck();
-        Vector3 p = Handles.PositionHandle(t.position, t.rotation);
+        float3 p = Handles.PositionHandle(t.position, t.rotation);
         if (EditorGUI.EndChangeCheck())
         {
             Undo.RecordObject(t, "Move");
@@ -1126,13 +1126,13 @@ static class SelectionHandles
 members:
 # public static Color color
 color: Цвет рисуемых линий, фигур, подписей и шапок. По умолчанию белый.
-# public static Matrix4x4 matrix
+# public static float4x4 matrix
 matrix: Матрица, применяемая ко всем координатам рисования и манипуляторов (локальное пространство -> мировое). По умолчанию единичная.
 # public static bool lighting
 lighting: Совместимость: значение хранится, но на отрисовку не влияет. По умолчанию true.
 # public static float lineThickness
 lineThickness: Совместимость: значение хранится, но на отрисовку не влияет (толщину задают параметры методов). По умолчанию 1.
-# public static Matrix4x4 inverseMatrix { get; }
+# public static float4x4 inverseMatrix { get; }
 inverseMatrix: Матрица, обратная `matrix`.
 # public static Color xAxisColor { get; }
 xAxisColor: Цвет оси X (красный).
@@ -1144,58 +1144,58 @@ zAxisColor: Цвет оси Z (синий).
 centerColor: Цвет центрального манипулятора (светло-серый).
 # public static Color selectedColor { get; }
 selectedColor: Цвет выбранного манипулятора (жёлтый).
-# public static void DrawLine(Vector3 p1, Vector3 p2)
-# public static void DrawLine(Vector3 p1, Vector3 p2, float thickness)
+# public static void DrawLine(float3 p1, float3 p2)
+# public static void DrawLine(float3 p1, float3 p2, float thickness)
 DrawLine: Рисует отрезок от `p1` до `p2` цветом `color`. `thickness` — толщина в пикселях (0 — стандартная).
-# public static void DrawLines(Vector3[] lineSegments)
+# public static void DrawLines(float3[] lineSegments)
 DrawLines: Рисует набор отрезков по парам точек массива (0–1, 2–3 и т. д.); нечётная последняя точка игнорируется.
-# public static void DrawPolyLine(params Vector3[] points)
+# public static void DrawPolyLine(params float3[] points)
 DrawPolyLine: Рисует ломаную через точки `points` стандартной толщиной.
-# public static void DrawAAPolyLine(params Vector3[] points)
-# public static void DrawAAPolyLine(float width, params Vector3[] points)
+# public static void DrawAAPolyLine(params float3[] points)
+# public static void DrawAAPolyLine(float width, params float3[] points)
 DrawAAPolyLine: Рисует сглаженную ломаную через точки `points`; `width` — толщина в пикселях (без аргумента 2).
-# public static void DrawDottedLine(Vector3 p1, Vector3 p2, float screenSpaceSize)
+# public static void DrawDottedLine(float3 p1, float3 p2, float screenSpaceSize)
 DrawDottedLine: Рисует пунктирный отрезок; `screenSpaceSize` — размер штриха в пикселях экрана.
-# public static void DrawWireDisc(Vector3 center, Vector3 normal, float radius, float thickness = 0f)
+# public static void DrawWireDisc(float3 center, float3 normal, float radius, float thickness = 0f)
 DrawWireDisc: Рисует контур окружности с центром `center`, плоскостью с нормалью `normal` и радиусом `radius`; `thickness` — толщина (0 — стандартная).
-# public static void DrawSolidDisc(Vector3 center, Vector3 normal, float radius)
+# public static void DrawSolidDisc(float3 center, float3 normal, float radius)
 DrawSolidDisc: Рисует закрашенный диск с центром `center`, нормалью `normal` и радиусом `radius`.
-# public static void DrawWireArc(Vector3 center, Vector3 normal, Vector3 from, float angle, float radius, float thickness = 0f)
+# public static void DrawWireArc(float3 center, float3 normal, float3 from, float angle, float radius, float thickness = 0f)
 DrawWireArc: Рисует контур дуги: от направления `from` на угол `angle` (градусы) вокруг `normal`; `thickness` — толщина (0 — стандартная).
-# public static void DrawSolidArc(Vector3 center, Vector3 normal, Vector3 from, float angle, float radius)
+# public static void DrawSolidArc(float3 center, float3 normal, float3 from, float angle, float radius)
 DrawSolidArc: Рисует закрашенный сектор: от направления `from` на угол `angle` (градусы) вокруг `normal`.
-# public static void DrawWireCube(Vector3 center, Vector3 size)
+# public static void DrawWireCube(float3 center, float3 size)
 DrawWireCube: Рисует контур параллелепипеда с центром `center` и размерами `size`, выровненного по осям `matrix`.
-# public static void Label(Vector3 position, string text)
-# public static void Label(Vector3 position, GUIContent content)
+# public static void Label(float3 position, string text)
+# public static void Label(float3 position, GUIContent content)
 Label: Рисует текст в точке мира `position` цветом `color`. Перегрузка с `GUIContent` использует только `text`.
-# public static void DotHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+# public static void DotHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
 DotHandleCap: Рисует шапку-точку в `position` при `eventType` = `Repaint`; для других событий ничего не делает. `rotation` и `controlID` не используются.
-# public static void RectangleHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+# public static void RectangleHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
 RectangleHandleCap: Рисует шапку-прямоугольник в `position` при `eventType` = `Repaint`; для других событий ничего не делает.
-# public static void CircleHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+# public static void CircleHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
 CircleHandleCap: Рисует шапку-окружность в `position` при `eventType` = `Repaint`; для других событий ничего не делает.
-# public static void SphereHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+# public static void SphereHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
 SphereHandleCap: Рисует шапку-сферу в `position` при `eventType` = `Repaint`; для других событий ничего не делает.
-# public static void CubeHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+# public static void CubeHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
 CubeHandleCap: Рисует шапку-куб в `position` при `eventType` = `Repaint`; для других событий ничего не делает.
-# public static void ArrowHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
-ArrowHandleCap: Рисует стрелку длиной `size` из `position` вдоль `rotation * Vector3.forward` при `eventType` = `Repaint`; для других событий ничего не делает.
-# public static void ConeHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+# public static void ArrowHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
+ArrowHandleCap: Рисует стрелку длиной `size` из `position` вдоль `math.mul(rotation, math.forward())` при `eventType` = `Repaint`; для других событий ничего не делает.
+# public static void ConeHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
 ConeHandleCap: Рисует шапку-конус в `position` при `eventType` = `Repaint`; для других событий ничего не делает.
-# public static Vector3 FreeMoveHandle(Vector3 position, float size, Vector3 snap, Handles.CapFunction capFunction)
-# public static Vector3 FreeMoveHandle(Vector3 position, Quaternion rotation, float size, Vector3 snap, Handles.CapFunction capFunction)
+# public static float3 FreeMoveHandle(float3 position, float size, float3 snap, Handles.CapFunction capFunction)
+# public static float3 FreeMoveHandle(float3 position, quaternion rotation, float size, float3 snap, Handles.CapFunction capFunction)
 FreeMoveHandle: Рисует манипулятор свободного перемещения и возвращает новую позицию при перетаскивании или `position`, если не двигают. `size` — размер шапки, `capFunction` — стандартная шапка `Handles.*HandleCap`. `snap` и `rotation` не учитываются.
-# public static Vector3 Slider(Vector3 position, Vector3 direction)
-# public static Vector3 Slider(Vector3 position, Vector3 direction, float size, Handles.CapFunction capFunction, float snap)
+# public static float3 Slider(float3 position, float3 direction)
+# public static float3 Slider(float3 position, float3 direction, float size, Handles.CapFunction capFunction, float snap)
 Slider: Рисует манипулятор перемещения вдоль `direction` и возвращает новую позицию. Перегрузка без шапки использует стрелку размера `HandleUtility.GetHandleSize(position)`. `snap` — шаг привязки вдоль направления (0 — без привязки).
-# public static Vector3 PositionHandle(Vector3 position, Quaternion rotation)
+# public static float3 PositionHandle(float3 position, quaternion rotation)
 PositionHandle: Рисует три оси перемещения в `position`, ориентированные по `rotation`; возвращает новую позицию.
-# public static Quaternion RotationHandle(Quaternion rotation, Vector3 position)
+# public static quaternion RotationHandle(quaternion rotation, float3 position)
 RotationHandle: Рисует манипулятор вращения в `position` с ориентацией `rotation`; возвращает новый поворот.
-# public static float RadiusHandle(Quaternion rotation, Vector3 position, float radius)
+# public static float RadiusHandle(quaternion rotation, float3 position, float radius)
 RadiusHandle: Рисует манипулятор радиуса в `position`; возвращает новый радиус (не меньше 0) или `radius`, если его не меняют.
-# public static bool Button(Vector3 position, Quaternion direction, float size, float pickSize, Handles.CapFunction capFunction)
+# public static bool Button(float3 position, quaternion direction, float size, float pickSize, Handles.CapFunction capFunction)
 Button: Рисует кнопку-шапку и возвращает true в кадре, когда по ней щёлкнули. `size` — размер шапки, `pickSize` — размер зоны выбора; `direction` не используется.
 # public static void BeginGUI()
 BeginGUI: Начинает 2D-панель в левом верхнем углу окна Scene, в которой работают `GUILayout`/`EditorGUILayout`; завершите вызовом `EndGUI`.
@@ -1220,13 +1220,13 @@ using ZEngineEditor;
 
 public class Gate : MonoBehaviour
 {
-    public Vector3 size = new Vector3(2, 3, 0.2f);
+    public float3 size = new float3(2, 3, 0.2f);
 
     void OnDrawGizmosSelected()
     {
-        Matrix4x4 local = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one);
+        float4x4 local = float4x4.TRS(transform.position, transform.rotation, new float3(1f));
         using (new Handles.DrawingScope(Color.green, local))
-            Handles.DrawWireCube(Vector3.zero, size);   // внутри — локальные координаты
+            Handles.DrawWireCube(float3.zero, size);   // внутри — локальные координаты
     }
 }
 ```
@@ -1239,9 +1239,9 @@ Dispose: Восстанавливает прежние `Handles.color` и `Handl
 # static class HandleUtility
 summary: Вспомогательные функции для манипуляторов Scene view: размер на экране и преобразование мировых точек в экранные.
 members:
-# public static float GetHandleSize(Vector3 position)
+# public static float GetHandleSize(float3 position)
 GetHandleSize: Возвращает мировой размер, при котором объект в точке `position` выглядит на экране постоянным (около 80 пикселей). Нужен для размера шапок.
-# public static Vector2 WorldToGUIPoint(Vector3 world)
+# public static float2 WorldToGUIPoint(float3 world)
 WorldToGUIPoint: Переводит мировую точку в пиксели окна Scene от левого верхнего угла (для `Event.mousePosition` и `Handles.BeginGUI`).
 # public static void Repaint()
 Repaint: Заглушка: ничего не делает (Scene view перерисовывается каждый кадр).
@@ -1537,9 +1537,9 @@ static class PivotLabel
     static void Draw(SceneView view)
     {
         Handles.color = Color.yellow;
-        Handles.DrawWireDisc(view.pivot, Vector3.up, 0.25f);
+        Handles.DrawWireDisc(view.pivot, math.up(), 0.25f);
         string mode = view.orthographic ? "ortho" : "persp";
-        Handles.Label(view.pivot + Vector3.up * 0.4f, mode);
+        Handles.Label(view.pivot + math.up() * 0.4f, mode);
     }
 }
 ```
@@ -1550,11 +1550,11 @@ members:
 lastActiveSceneView: Окно Scene, с которым работает редактор (последнее активное).
 # public static SceneView? currentDrawingSceneView { get; }
 currentDrawingSceneView: Окно Scene, которое сейчас рисуется; в текущей реализации то же, что `lastActiveSceneView`.
-# public Vector3 pivot { get; }
+# public float3 pivot { get; }
 pivot: Точка в мире, вокруг которой вращается камера вида.
-# public Vector3 cameraPosition { get; }
+# public float3 cameraPosition { get; }
 cameraPosition: Положение камеры вида в мировых координатах.
-# public Vector3 cameraForward { get; }
+# public float3 cameraForward { get; }
 cameraForward: Направление взгляда камеры вида в мировых координатах.
 # public bool orthographic { get; }
 orthographic: true, если вид ортографический (2D).
@@ -1698,7 +1698,7 @@ using ZEngineEditor;
 
 public class Waypoints : MonoBehaviour
 {
-    public List<Vector3> points = new List<Vector3>();
+    public List<float3> points = new List<float3>();
 }
 
 static class WaypointTools
@@ -1709,7 +1709,7 @@ static class WaypointTools
         var so = new SerializedObject(cmd.context);
         SerializedProperty points = so.FindProperty("points");
         points.InsertArrayElementAtIndex(points.arraySize);   // копия последнего элемента
-        points.GetArrayElementAtIndex(points.arraySize - 1).vector3Value = Vector3.up;
+        points.GetArrayElementAtIndex(points.arraySize - 1).vector3Value = math.up();
         so.ApplyModifiedProperties();
     }
 }
@@ -1730,9 +1730,9 @@ depth: Глубина вложенности: 0 для поля верхнего
 # public bool editable { get; }
 editable: Всегда true.
 # public SerializedPropertyType propertyType { get; }
-propertyType: Тип значения свойства: `Integer`, `Float`, `Boolean`, `String`, `Vector2`/`3`/`4`, `Color`, `Enum`, `ObjectReference` или `Generic` для составных.
+propertyType: Тип значения свойства: `Integer`, `Float`, `Boolean`, `String`, `Vector2`/`3`/`4` (поля `float2`/`float3`/`float4`), `Color`, `Enum`, `ObjectReference` или `Generic` для составных.
 # public string type { get; }
-type: Имя типа поля (`Type.Name`), например `Single`, `Vector3`.
+type: Имя типа поля (`Type.Name`), например `Single`, `float3`.
 # public bool isArray { get; }
 isArray: true, если свойство — список или массив.
 # public bool hasChildren { get; }
@@ -1755,12 +1755,12 @@ doubleValue: Значение поля `double`; для нечисловых —
 boolValue: Значение поля `bool`; для не-логических — false.
 # public string stringValue { get; set; }
 stringValue: Значение поля `string`; для не-строковых — пустая строка. Присвоение `null` записывает пустую строку.
-# public Vector2 vector2Value { get; set; }
-vector2Value: Значение поля `Vector2`.
-# public Vector3 vector3Value { get; set; }
-vector3Value: Значение поля `Vector3`.
-# public Vector4 vector4Value { get; set; }
-vector4Value: Значение поля `Vector4`.
+# public float2 vector2Value { get; set; }
+vector2Value: Значение поля `float2`.
+# public float3 vector3Value { get; set; }
+vector3Value: Значение поля `float3`.
+# public float4 vector4Value { get; set; }
+vector4Value: Значение поля `float4`.
 # public Color colorValue { get; set; }
 colorValue: Значение поля `Color`; если поле не цвет, — белый.
 # public string[] enumNames { get; }
@@ -1803,7 +1803,7 @@ ToString: Возвращает `propertyPath`.
 @@ ZEngineEditor.SerializedPropertyType
 # enum SerializedPropertyType
 summary: Тип значения `SerializedProperty` (`propertyType`).
-remarks: Реально возвращаются `Generic`, `Integer`, `Boolean`, `Float`, `String`, `Color`, `ObjectReference`, `Enum`, `Vector2`, `Vector3`, `Vector4`; `LayerMask`, `Rect`, `ArraySize` и `Character` определены для совместимости.
+remarks: Реально возвращаются `Generic`, `Integer`, `Boolean`, `Float`, `String`, `Color`, `ObjectReference`, `Enum`, `Vector2`, `Vector3`, `Vector4` (для полей `float2`, `float3`, `float4`); `LayerMask`, `Rect`, `ArraySize` и `Character` определены для совместимости.
 members:
 # Generic = -1
 Generic: Составное значение (вложенный класс, структура, список).
@@ -1824,11 +1824,11 @@ LayerMask: Маска слоёв (в текущей реализации не в
 # Enum = 7
 Enum: Перечисление.
 # Vector2 = 8
-Vector2: Двумерный вектор.
+Vector2: Двумерный вектор (`float2`).
 # Vector3 = 9
-Vector3: Трёхмерный вектор.
+Vector3: Трёхмерный вектор (`float3`).
 # Vector4 = 10
-Vector4: Четырёхмерный вектор.
+Vector4: Четырёхмерный вектор (`float4`).
 # Rect = 11
 Rect: Прямоугольник (в текущей реализации не возвращается).
 # ArraySize = 12
@@ -1933,7 +1933,7 @@ static class RotateTools
         foreach (Transform t in Selection.transforms)
         {
             Undo.RecordObject(t, "Randomize Rotation");   // до изменения
-            t.eulerAngles = new Vector3(0, Random.Range(0f, 360f), 0);
+            t.eulerAngles = new float3(0, Random.Range(0f, 360f), 0);
         }
     }
 }

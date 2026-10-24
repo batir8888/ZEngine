@@ -228,7 +228,7 @@ namespace ZEngine
         }
 
         // Lines are drawn in the editor's Scene and Game views for `duration` seconds (0 = one frame).
-        public static void DrawLine(Vector3 start, Vector3 end, Color? color = null, float duration = 0f)
+        public static void DrawLine(float3 start, float3 end, Color? color = null, float duration = 0f)
         {
             Color c = color ?? Color.white;
             float* a = stackalloc float[3] { start.x, start.y, start.z };
@@ -237,7 +237,7 @@ namespace ZEngine
             Native.Api.DebugDrawLine(a, b, col, duration);
         }
 
-        public static void DrawRay(Vector3 start, Vector3 dir, Color? color = null, float duration = 0f)
+        public static void DrawRay(float3 start, float3 dir, Color? color = null, float duration = 0f)
             => DrawLine(start, start + dir, color, duration);
     }
 
@@ -495,8 +495,8 @@ namespace ZEngine
     public static unsafe class Gamepad
     {
         public static bool isConnected => Native.Api.GamepadConnected() != 0;
-        public static Vector2 leftStick => new(Native.Api.GamepadAxis(0), Native.Api.GamepadAxis(1));
-        public static Vector2 rightStick => new(Native.Api.GamepadAxis(2), Native.Api.GamepadAxis(3));
+        public static float2 leftStick => new(Native.Api.GamepadAxis(0), Native.Api.GamepadAxis(1));
+        public static float2 rightStick => new(Native.Api.GamepadAxis(2), Native.Api.GamepadAxis(3));
         public static float leftTrigger => Native.Api.GamepadAxis(4);
         public static float rightTrigger => Native.Api.GamepadAxis(5);
         public static bool GetButton(GamepadButton b) => Native.Api.GamepadButton((int)b) != 0;
@@ -508,7 +508,7 @@ namespace ZEngine
     public struct Touch
     {
         public int fingerId;
-        public Vector2 position, deltaPosition, rawPosition;
+        public float2 position, deltaPosition, rawPosition;
         public TouchPhase phase;
         public float pressure, maximumPossiblePressure, radius, deltaTime;
         public int tapCount;
@@ -522,7 +522,7 @@ namespace ZEngine
     {
         public bool inRange, tip, eraser, barrelButton;
         public bool tipPressedThisFrame, tipReleasedThisFrame, barrelButtonPressedThisFrame;
-        public Vector2 position, delta, tilt;
+        public float2 position, delta, tilt;
         public float pressure, twist;
         public static bool supported => Current().supportedFlag;
         bool supportedFlag;
@@ -541,8 +541,8 @@ namespace ZEngine
             if (v.Length >= 16)
             {
                 p.inRange = F(0) != 0; p.tip = F(1) != 0;
-                p.position = new Vector2(F(2), F(3)); p.delta = new Vector2(F(4), F(5));
-                p.pressure = F(6); p.tilt = new Vector2(F(7), F(8)); p.twist = F(9);
+                p.position = new float2(F(2), F(3)); p.delta = new float2(F(4), F(5));
+                p.pressure = F(6); p.tilt = new float2(F(7), F(8)); p.twist = F(9);
                 p.eraser = F(10) != 0; p.barrelButton = F(11) != 0;
                 p.tipPressedThisFrame = F(12) != 0; p.tipReleasedThisFrame = F(13) != 0; p.barrelButtonPressedThisFrame = F(14) != 0;
                 p.supportedFlag = F(15) != 0;
@@ -576,7 +576,7 @@ namespace ZEngine
                     float F(int i) => float.Parse(f[i], System.Globalization.CultureInfo.InvariantCulture);
                     var t = new Touch
                     {
-                        fingerId = (int)F(0), position = new Vector2(F(1), F(2)), deltaPosition = new Vector2(F(3), F(4)),
+                        fingerId = (int)F(0), position = new float2(F(1), F(2)), deltaPosition = new float2(F(3), F(4)),
                         phase = (TouchPhase)(int)F(5), pressure = F(6), maximumPossiblePressure = 1f, radius = F(7), tapCount = (int)F(8),
                         deltaTime = Time.deltaTime, type = TouchType.Direct,
                     };
@@ -601,7 +601,7 @@ namespace ZEngine
         public static bool simulateMouseWithTouches => true;
 
         // Desktop Windows has no motion sensors: these stay at rest.
-        public static Vector3 acceleration => Vector3.zero;
+        public static float3 acceleration => float3.zero;
         public static Gyroscope gyro { get; } = new Gyroscope();
 
         public static bool GetKey(KeyCode key) => Native.Api.InputKeyDown((int)key) != 0;
@@ -612,12 +612,12 @@ namespace ZEngine
         public static bool GetMouseButtonUp(int button) => Native.Api.InputMouseReleased(button) != 0;
 
         // Bottom-left origin, in pixels.
-        public static Vector3 mousePosition
+        public static float3 mousePosition
         {
-            get { float* v = stackalloc float[2]; Native.Api.InputMousePosition(v); return new Vector3(v[0], v[1], 0f); }
+            get { float* v = stackalloc float[2]; Native.Api.InputMousePosition(v); return new float3(v[0], v[1], 0f); }
         }
 
-        public static Vector2 mouseScrollDelta => new(0f, Native.Api.InputMouseWheel());
+        public static float2 mouseScrollDelta => new(0f, Native.Api.InputMouseWheel());
 
         static float Raw(string axis)
         {
@@ -655,10 +655,10 @@ namespace ZEngine
         public sealed class Gyroscope
         {
             public bool enabled { get => false; set { } }
-            public Vector3 rotationRate => Vector3.zero;
-            public Vector3 gravity => new Vector3(0f, -1f, 0f);
-            public Vector3 userAcceleration => Vector3.zero;
-            public Quaternion attitude => Quaternion.identity;
+            public float3 rotationRate => float3.zero;
+            public float3 gravity => new float3(0f, -1f, 0f);
+            public float3 userAcceleration => float3.zero;
+            public quaternion attitude => quaternion.identity;
         }
 
         public static float GetAxis(string axisName)
@@ -670,8 +670,8 @@ namespace ZEngine
                 {
                     s_axisFrame = frame;
                     float dt = Time.deltaTime;
-                    s_horizontal = Mathf.MoveTowards(s_horizontal, Raw("Horizontal"), 8f * dt);
-                    s_vertical = Mathf.MoveTowards(s_vertical, Raw("Vertical"), 8f * dt);
+                    s_horizontal = math.movetowards(s_horizontal, Raw("Horizontal"), 8f * dt);
+                    s_vertical = math.movetowards(s_vertical, Raw("Vertical"), 8f * dt);
                 }
                 return axisName == "Horizontal" ? s_horizontal : s_vertical;
             }

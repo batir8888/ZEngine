@@ -29,7 +29,7 @@ API ZEngine строится по образцу Unity, поэтому боль�
 | `SceneManager` | `LoadScene` выполняется в конце кадра; additive и async-загрузки нет |
 | Датчики и `Input` | `Input.gyro`, `Input.acceleration` — заглушки; `KeyCode.LeftShift`/`RightShift` неразличимы |
 | `SerializeReference` | Нет — полиморфные ссылки не сериализуются |
-| Burst / Jobs / Collections | Нет |
+| Burst / Jobs / Collections | Есть (`ZEngine.Burst/Jobs/Collections`); Burst — проверка HPC# и полная оптимизация JIT, машинный код даёт RyuJIT, а не LLVM |
 | `async` и главный поток | Нет возврата в главный поток; используйте корутины (`WebRequest` умеет `await`) |
 | Сброс статики на входе в Play | Включается настройкой *Reset script statics on Play* |
 | Отладчик | Встроенного нет; подключайтесь IDE-инструментами к проекту `.sln` |
@@ -38,10 +38,10 @@ API ZEngine строится по образцу Unity, поэтому боль�
 
 | Тип | Отличие |
 |---|---|
-| [[Quaternion]] | `eulerAngles` — только чтение; присваивайте через `Quaternion.Euler(...)` |
-| [[Vector3]] | Нет `Vector3 * Vector3` и `Vector3 / Vector3` — используйте `Vector3.Scale` |
-| [[Matrix4x4]] | Нет `Matrix4x4 * Vector3`; используйте `MultiplyPoint*` и `MultiplyVector`. `LookAt` возвращает видовую матрицу |
-| [[Mathf]] | `Round`/`RoundToInt` округляют к чётному; `Sign(0)` возвращает `1` |
+| [[float3]], [[float2]], [[float4]] | Вместо `Vector2`/`Vector3`/`Vector4` — типы в духе Unity.Mathematics. `*` и `/` покомпонентные (бывший `Vector3.Scale`); `==` и `!=` сравнивают точно, без допуска, и возвращают логический вектор (`bool3` для `float3`) — в условиях `math.all(a == b)` / `math.any(a != b)`. Неявных преобразований `float3` ↔ `float2` нет: `v.xy`, `new float3(p, 0f)`. Длина и направление — `math.length`, `math.normalizesafe` (`math.normalize` нулевого вектора даёт NaN); `Vector2Int`/`Vector3Int` — `int2`/`int3` |
+| [[quaternion]] | Углы в радианах: `quaternion.Euler(math.radians(new float3(x, y, z)))`, `quaternion.AxisAngle(axis, angle)` (ось единичная, порядок аргументов обратный `AngleAxis`), `math.Euler(q)` возвращает радианы в диапазоне −π..π. Операторов `*` и `==` нет: композиция и поворот вектора — `math.mul(a, b)`, `math.mul(q, v)`, сравнение — `math.dot` или `Equals`. `LookRotation` требует единичных неколлинеарных векторов, для произвольных — `LookRotationSafe`. API `Transform` (`eulerAngles`, `Rotate`, `RotateAround`) остаётся в градусах |
+| [[float4x4]] | `*` покомпонентный, произведение матриц — `math.mul(a, b)` (порядок как у `a * b` в Unity); точка и вектор — `math.transform(m, p)` и `math.rotate(m, v)`, с делением на w — `math.transformpoint`. `float4x4.LookAt` строит матрицу объекта в мир, а не видовую |
+| [[math]] | Вместо `Mathf` — функции в нижнем регистре. `math.lerp` не ограничивает `t` (`math.lerp(a, b, math.saturate(t))` — как `Mathf.Lerp`); `math.smoothstep(min, max, x)` возвращает 0..1, а не значение между `from` и `to`; `math.sign(0)` равно `0`; угловые функции (`angle`, `signedangle`, `deltaangle`, `lerpangle`, `movetowardsangle`, `smoothdampangle`) работают в радианах; `smoothdamp` принимает `deltaTime` последним аргументом. Шум — в [[noise]]: `noise.perlin(new float2(x, y))` вместо `Mathf.PerlinNoise` |
 | [[Camera]] | `current` всегда равна `main`; нет `targetTexture`, `clearFlags`, нормализованного `rect` |
 | [[Material]], [[Mesh]], [[Texture2D]] | Это данные для `ScriptedImporter`; в `MeshRenderer.mesh/material` назначаются строки-ссылки (`"builtin:Имя"` или GUID) |
 | [[GUI]], [[GUILayout]] | Работают только в редакторе (окна, инспекторы, оверлеи); в плеере ничего не рисуют. Для интерфейса игры — [[Guide-UI|Canvas-UI или UI Toolkit]] |
@@ -57,7 +57,7 @@ API ZEngine строится по образцу Unity, поэтому боль�
 * UI: `InputField`, `ScrollView` и раскладки в Canvas-UI (в UI Toolkit есть `ScrollView`, `ListView`, `TextField`).
 * Гуманоидный риг и ретаргетинг, IK, root motion, подавтоматы аниматора.
 * Terrain: слои текстур, деревья и трава.
-* XR, DOTS, облачные сервисы, магазин пакетов.
+* XR, ECS (Entities), облачные сервисы, магазин пакетов.
 * Сетевая игра (кроме HTTP-запросов `WebRequest`).
 
 > **Совет.** Если привычного члена не нашлось, поищите его в [[API-Index|алфавитном указателе]] — часть

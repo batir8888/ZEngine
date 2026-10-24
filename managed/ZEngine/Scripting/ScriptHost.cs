@@ -34,7 +34,7 @@ namespace ZEngine
         {
             public FieldInfo? Info;           // null for list elements
             public string Name = "";
-            public string Kind = "";          // int float bool string Vector2 Vector3 Vector4 Color enum ref list struct
+            public string Kind = "";          // int float bool string float2 float3 float4 Color enum ref list struct
             public Type FieldType = null!;
             public bool HasRange;
             public float Min, Max;
@@ -562,9 +562,9 @@ namespace ZEngine
             if (t == typeof(float) || t == typeof(double)) return "float";
             if (t == typeof(bool)) return "bool";
             if (t == typeof(string)) return "string";
-            if (t == typeof(Vector2)) return "Vector2";
-            if (t == typeof(Vector3)) return "Vector3";
-            if (t == typeof(Vector4)) return "Vector4";
+            if (t == typeof(float2)) return "Vector2";
+            if (t == typeof(float3)) return "Vector3";
+            if (t == typeof(float4)) return "Vector4";
             if (t == typeof(Color)) return "Color";
             if (t.IsEnum) return "enum";
             if (t == typeof(GameObject) || typeof(Component).IsAssignableFrom(t)) return "ref";
@@ -618,19 +618,19 @@ namespace ZEngine
                 case "string": w.WriteStringValue(v as string ?? ""); break;
                 case "Vector2":
                     {
-                        var x = v is Vector2 q ? q : default;
+                        var x = v is float2 q ? q : default;
                         w.WriteStartArray(); w.WriteNumberValue(x.x); w.WriteNumberValue(x.y); w.WriteEndArray();
                         break;
                     }
                 case "Vector3":
                     {
-                        var x = v is Vector3 q ? q : default;
+                        var x = v is float3 q ? q : default;
                         w.WriteStartArray(); w.WriteNumberValue(x.x); w.WriteNumberValue(x.y); w.WriteNumberValue(x.z); w.WriteEndArray();
                         break;
                     }
                 case "Vector4":
                     {
-                        var x = v is Vector4 q ? q : default;
+                        var x = v is float4 q ? q : default;
                         w.WriteStartArray(); w.WriteNumberValue(x.x); w.WriteNumberValue(x.y); w.WriteNumberValue(x.z); w.WriteNumberValue(x.w); w.WriteEndArray();
                         break;
                     }
@@ -700,13 +700,13 @@ namespace ZEngine
                     case "bool": value = e.ValueKind == JsonValueKind.True; return true;
                     case "string": value = e.ValueKind == JsonValueKind.String ? e.GetString() : ""; return true;
                     case "Vector2":
-                        value = new Vector2(e[0].GetSingle(), e[1].GetSingle());
+                        value = new float2(e[0].GetSingle(), e[1].GetSingle());
                         return true;
                     case "Vector3":
-                        value = new Vector3(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle());
+                        value = new float3(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle());
                         return true;
                     case "Vector4":
-                        value = new Vector4(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle(), e[3].GetSingle());
+                        value = new float4(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle(), e[3].GetSingle());
                         return true;
                     case "Color":
                         value = new Color(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle(), e.GetArrayLength() > 3 ? e[3].GetSingle() : 1f);

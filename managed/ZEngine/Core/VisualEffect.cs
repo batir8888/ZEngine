@@ -26,13 +26,13 @@ namespace ZEngine.VFX
         public void SetFloat(string name, float v) => Set(name, v, 0f, 0f, 0f);
         public void SetInt(string name, int v) => Set(name, v, 0f, 0f, 0f);
         public void SetBool(string name, bool v) => Set(name, v ? 1f : 0f, 0f, 0f, 0f);
-        public void SetVector3(string name, Vector3 v) => Set(name, v.x, v.y, v.z, 0f);
-        public void SetVector4(string name, Vector4 v) => Set(name, v.x, v.y, v.z, v.w);
+        public void SetVector3(string name, float3 v) => Set(name, v.x, v.y, v.z, 0f);
+        public void SetVector4(string name, float4 v) => Set(name, v.x, v.y, v.z, v.w);
         public float GetFloat(string name) => Get(name)[0];
         public int GetInt(string name) => (int)Get(name)[0];
         public bool GetBool(string name) => Get(name)[0] > 0.5f;
-        public Vector3 GetVector3(string name) { var f = Get(name); return new Vector3(f[0], f[1], f[2]); }
-        public Vector4 GetVector4(string name) { var f = Get(name); return new Vector4(f[0], f[1], f[2], f[3]); }
+        public float3 GetVector3(string name) { var f = Get(name); return new float3(f[0], f[1], f[2]); }
+        public float4 GetVector4(string name) { var f = Get(name); return new float4(f[0], f[1], f[2], f[3]); }
         // Back to the graph's value.
         public void ResetOverride(string name) => Native.Service("vfx.reset", Key, name);
 

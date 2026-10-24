@@ -358,7 +358,7 @@ public struct Item
 public class Stats
 {
     [Min(0)] public float health = 100f;
-    public Vector3 spawn = new Vector3(1, 2, 3);
+    public float3 spawn = new float3(1, 2, 3);
     public Transform anchor;
 }
 

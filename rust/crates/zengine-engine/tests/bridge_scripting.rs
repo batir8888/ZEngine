@@ -89,7 +89,7 @@ public class SmokeTest : MonoBehaviour
     int updates;
 
     // C# 14: the 'field' keyword in a property accessor.
-    public int Score { get; set => field = Mathf.Max(0, value); }
+    public int Score { get; set => field = math.max(0, value); }
 
     void Awake()
     {
@@ -106,7 +106,7 @@ public class SmokeTest : MonoBehaviour
         Score = -5;                              // clamped to 0 by the C# 14 field-backed accessor
         var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
         cube.name = "SmokeCube";
-        cube.transform.position = new Vector3(1, 2, 3);
+        cube.transform.position = new float3(1, 2, 3);
         var clone = Instantiate(cube);
         clone.name = "SmokeClone";
         StartCoroutine(Routine());
@@ -144,7 +144,7 @@ public struct Item
 public class Stats
 {
     [Min(0)] public float health = 100f;
-    public Vector3 spawn = new Vector3(1, 2, 3);
+    public float3 spawn = new float3(1, 2, 3);
     public Transform anchor;
 }
 
@@ -316,15 +316,15 @@ public class GapProbe : MonoBehaviour
     {
         if (++frame != 3) return;   // the character's capsule is in the physics world by now
         var cc = hero.GetComponent<CharacterController>();
-        cc.center = new Vector3(0f, 0.25f, 0f);
-        bool hit = Physics.Raycast(hero.transform.position + Vector3.up * 5f, Vector3.down, out RaycastHit h, 10f);
+        cc.center = new float3(0f, 0.25f, 0f);
+        bool hit = Physics.Raycast(hero.transform.position + math.up() * 5f, math.down(), out RaycastHit h, 10f);
         new GameObject("Gap1:" + (hero.GetComponent<Collider>() is CharacterController) + ":" + (hit && h.collider == cc) + ":" + (cc.center.y == 0.25f));
         cc.enabled = false;
-        Vector3 before = hero.transform.position;
-        var flags = cc.Move(new Vector3(1f, 0f, 0f));
+        float3 before = hero.transform.position;
+        var flags = cc.Move(new float3(1f, 0f, 0f));
         new GameObject("Gap2:" + (hero.transform.position.x == before.x) + ":" + flags + ":" + cc.enabled);
         cc.enabled = true;
-        cc.Move(new Vector3(1f, 0f, 0f));
+        cc.Move(new float3(1f, 0f, 0f));
         new GameObject("Gap3:" + (hero.transform.position.x - before.x > 0.9f));
 
         var a = new GameObject("BoneA");
@@ -337,7 +337,7 @@ public class GapProbe : MonoBehaviour
                        + (bones[2] == b.transform) + ":" + (GetComponent<Renderer>() == skin) + ":" + skin.color.g);
 
         Time.captureFramerate = 50;
-        new GameObject("Gap5:" + (Mathf.Abs(Time.captureDeltaTime - 0.02f) < 1e-6f) + ":" + Time.captureFramerate);
+        new GameObject("Gap5:" + (math.abs(Time.captureDeltaTime - 0.02f) < 1e-6f) + ":" + Time.captureFramerate);
         ScreenCapture.CaptureScreenshot("Shots/probe.png");
     }
 }
@@ -389,10 +389,10 @@ public class CameraProbe : MonoBehaviour
         cam.usePhysicalProperties = true;
         cam.focalLength = 50f;
         cam.gateFit = Camera.GateFitMode.Vertical;
-        new GameObject("Cam2:" + Mathf.Round(Camera.FocalLengthToFieldOfView(50f, 24f)) + ":" + cam.gateFit + ":" + cam.sensorSize.y);
+        new GameObject("Cam2:" + math.round(Camera.FocalLengthToFieldOfView(50f, 24f)) + ":" + cam.gateFit + ":" + cam.sensorSize.y);
         // Screen points are pixels of the camera's target; viewport points run over its rect (the right half).
-        Vector3 v = cam.ScreenToViewportPoint(new Vector3(48f, 16f, 0f));
-        Vector3 back = cam.ViewportToScreenPoint(v);
+        float3 v = cam.ScreenToViewportPoint(new float3(48f, 16f, 0f));
+        float3 back = cam.ViewportToScreenPoint(v);
         new GameObject("Cam3:" + v.x + ":" + v.y + ":" + back.x + ":" + ((string)rt).StartsWith("rt:"));
         cam.Render();
         var other = new GameObject("Mirror").AddComponent<Camera>();
@@ -405,7 +405,7 @@ public class CameraProbe : MonoBehaviour
         new GameObject("Cam5:" + gone.IsCreated() + ":" + (other.targetTexture == null));
         var probe = new GameObject("Probe").AddComponent<ReflectionProbe>();
         probe.refreshMode = ReflectionProbeRefresh.ViaScripting;
-        probe.size = new Vector3(4f, 5f, 6f);
+        probe.size = new float3(4f, 5f, 6f);
         probe.boxProjection = true;
         int first = probe.RenderProbe(), second = probe.RenderProbe();
         new GameObject("Cam6:" + probe.refreshMode + ":" + probe.size.y + ":" + probe.boxProjection + ":" + first + ":" + second
@@ -420,14 +420,14 @@ public class CameraProbe : MonoBehaviour
                        + ":" + caster.castsShadows + ":" + caster.selfShadows
                        + ":" + (light2d.GetComponent<ZEngine.Rendering.Universal.ShadowCaster2D>() == caster));
         int defaultPoints = light2d.shapePath.Length;
-        light2d.SetShapePath(new[] { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 2f, 0f) });
-        caster.SetShapePath(new[] { new Vector3(0f, 0f, 0f), new Vector3(1f, 1f, 0f) });
+        light2d.SetShapePath(new[] { new float3(-1f, 0f, 0f), new float3(1f, 0f, 0f), new float3(0f, 2f, 0f) });
+        caster.SetShapePath(new[] { new float3(0f, 0f, 0f), new float3(1f, 1f, 0f) });
         light2d.shapeLightFalloffSize = 0.25f;
         new GameObject("Free:" + defaultPoints + ":" + light2d.shapePath.Length + ":" + light2d.shapePath[2].y + ":"
                        + caster.shapePath.Length + ":" + light2d.shapeLightFalloffSize);
         var vfx = new GameObject("Vfx").AddComponent<ZEngine.VFX.VisualEffect>();
         vfx.SetFloat("Rate", 25f);
-        vfx.SetVector3("Wind", new Vector3(1f, 2f, 3f));
+        vfx.SetVector3("Wind", new float3(1f, 2f, 3f));
         vfx.SendEvent("Boom");
         vfx.Play();
         vfx.Reinit();
@@ -613,19 +613,19 @@ public class Mover : MonoBehaviour
 {
     [Header("Движение")]
     [Range(0f, 20f)] public float speed = 5f;
-    public Vector3 direction = Vector3.forward;
+    public float3 direction = math.forward();
     public GameObject target;
     [SerializeField] int hits;
     [HideInInspector] public float hidden;
 
-    public int Score { get; set => field = Mathf.Max(0, value); }
+    public int Score { get; set => field = math.max(0, value); }
 
     void Start() => Debug.Log($"{name} started");
 
     void Update()
     {
-        transform.Translate(direction.normalized * (speed * Time.deltaTime), Space.World);
-        if (Input.GetKeyDown(KeyCode.Space)) GetComponent<Rigidbody>()?.AddForce(Vector3.up * 5f, ForceMode.Impulse);
+        transform.Translate(math.normalizesafe(direction) * (speed * Time.deltaTime), Space.World);
+        if (Input.GetKeyDown(KeyCode.Space)) GetComponent<Rigidbody>()?.AddForce(math.up() * 5f, ForceMode.Impulse);
     }
 
     void OnCollisionEnter(Collision c) { hits++; Debug.Log($"hit {c.gameObject.name}"); }
@@ -656,21 +656,21 @@ using ZEngine.Jobs;
 [BurstCompile]
 struct MoveJob : IJobParallelFor
 {
-    [ReadOnly] public NativeArray<Vector3> Velocity;
-    public NativeArray<Vector3> Position;
+    [ReadOnly] public NativeArray<float3> Velocity;
+    public NativeArray<float3> Position;
     public float Dt;
     public void Execute(int i) => Position[i] += Velocity[i] * Dt;
 }
 
 public class Swarm : MonoBehaviour
 {
-    NativeArray<Vector3> pos, vel;
+    NativeArray<float3> pos, vel;
     JobHandle handle;
 
     void Awake()
     {
-        pos = new NativeArray<Vector3>(10000, Allocator.Persistent);
-        vel = new NativeArray<Vector3>(10000, Allocator.Persistent);
+        pos = new NativeArray<float3>(10000, Allocator.Persistent);
+        vel = new NativeArray<float3>(10000, Allocator.Persistent);
     }
 
     void Update()
@@ -702,7 +702,7 @@ public class PhysicsProbe : MonoBehaviour
     void Start()
     {
         RaycastHit hit;
-        if (Physics.Raycast(new Vector3(0, 20, 3), Vector3.down, out hit))
+        if (Physics.Raycast(new float3(0, 20, 3), math.down(), out hit))
         {
             var marker = new GameObject("RayHit:" + hit.gameObject.name);
             marker.transform.position = hit.point;
@@ -725,10 +725,10 @@ public class LauncherProbe : MonoBehaviour
     {
         GameObject ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         ball.name = "Shot";
-        ball.transform.position = new Vector3(30, 5, 30);
+        ball.transform.position = new float3(30, 5, 30);
         Rigidbody rb = ball.AddComponent<Rigidbody>();
         rb.mass = 2f;
-        rb.AddForce(Vector3.forward * force, ForceMode.Impulse);
+        rb.AddForce(math.forward() * force, ForceMode.Impulse);
     }
 }
 "#;
@@ -742,24 +742,24 @@ public class QueryProbe : MonoBehaviour
     {
         var a = GameObject.CreatePrimitive(PrimitiveType.Cube);
         a.name = "QA";
-        a.transform.position = new Vector3(100, 1, 0);
+        a.transform.position = new float3(100, 1, 0);
         var b = GameObject.CreatePrimitive(PrimitiveType.Cube);
         b.name = "QB";
-        b.transform.position = new Vector3(105, 1, 0);
+        b.transform.position = new float3(105, 1, 0);
     }
     void Update()
     {
         if (++frame != 5) return;   // colliders created in Start join the simulation on the next step
-        Vector3 o = new Vector3(95, 1, 0);
-        RaycastHit[] all = Physics.RaycastAll(o, Vector3.right, 50f);
-        bool box = Physics.BoxCast(o, new Vector3(0.2f, 0.2f, 0.2f), Vector3.right, out RaycastHit bh, null, 50f);
-        bool cap = Physics.CapsuleCast(new Vector3(95, 0.8f, 0), new Vector3(95, 1.2f, 0), 0.2f, Vector3.right, out RaycastHit ch, 50f);
-        RaycastHit[] caps = Physics.CapsuleCastAll(new Vector3(95, 0.8f, 0), new Vector3(95, 1.2f, 0), 0.2f, Vector3.right, 50f);
-        Collider[] ov = Physics.OverlapCapsule(new Vector3(100, 0.8f, 0), new Vector3(100, 1.2f, 0), 0.3f);
-        var cmds = new[] { new RaycastCommand(o, Vector3.right, 50f), new RaycastCommand(o, Vector3.up, 50f) };
+        float3 o = new float3(95, 1, 0);
+        RaycastHit[] all = Physics.RaycastAll(o, math.right(), 50f);
+        bool box = Physics.BoxCast(o, new float3(0.2f, 0.2f, 0.2f), math.right(), out RaycastHit bh, null, 50f);
+        bool cap = Physics.CapsuleCast(new float3(95, 0.8f, 0), new float3(95, 1.2f, 0), 0.2f, math.right(), out RaycastHit ch, 50f);
+        RaycastHit[] caps = Physics.CapsuleCastAll(new float3(95, 0.8f, 0), new float3(95, 1.2f, 0), 0.2f, math.right(), 50f);
+        Collider[] ov = Physics.OverlapCapsule(new float3(100, 0.8f, 0), new float3(100, 1.2f, 0), 0.3f);
+        var cmds = new[] { new RaycastCommand(o, math.right(), 50f), new RaycastCommand(o, math.up(), 50f) };
         var res = new RaycastHit[2];
         Physics.RaycastBatch(cmds, res);
-        bool line = Physics.Linecast(o, new Vector3(110, 1, 0)) && !Physics.Linecast(o, new Vector3(99, 1, 0));
+        bool line = Physics.Linecast(o, new float3(110, 1, 0)) && !Physics.Linecast(o, new float3(99, 1, 0));
         int bd = box ? (int)System.Math.Round(bh.distance * 10) : -1;
         int cd = cap ? (int)System.Math.Round(ch.distance * 10) : -1;
         string first = all.Length > 0 ? all[0].gameObject.name : "none";
@@ -777,22 +777,22 @@ public class ApiProbe : MonoBehaviour
     Camera cam;
     GameObject parent, childA, childB;
     readonly StringBuilder log = new StringBuilder();
-    static bool Near(float a, float b, float eps = 1e-3f) => Mathf.Abs(a - b) <= eps;
-    static bool Near(Vector3 a, Vector3 b, float eps = 1e-3f) => (a - b).magnitude <= eps;
+    static bool Near(float a, float b, float eps = 1e-3f) => math.abs(a - b) <= eps;
+    static bool Near(float3 a, float3 b, float eps = 1e-3f) => math.length(a - b) <= eps;
     void Check(string name, bool ok) { log.Append(name).Append('=').Append(ok ? "1" : "0").Append(';'); }
     void Tick() { ticks++; }
 
     void Start()
     {
         var camGo = new GameObject("ApiCam");
-        camGo.transform.position = new Vector3(60, 0, -10);
+        camGo.transform.position = new float3(60, 0, -10);
         cam = camGo.AddComponent<Camera>();
         cam.fieldOfView = 90f;
         cam.nearClipPlane = 1f;
         cam.farClipPlane = 100f;
         var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
         cube.name = "ApiCube";
-        cube.transform.position = new Vector3(60, 0, 0);
+        cube.transform.position = new float3(60, 0, 0);
         InvokeRepeating("Tick", 0.05f, 0.05f);
     }
 
@@ -808,65 +808,65 @@ public class ApiProbe : MonoBehaviour
         int w = Screen.width, h = Screen.height;
         float asp = (float)w / h;
         Check("aspect", Near(cam.aspect, asp));
-        Ray r = cam.ScreenPointToRay(new Vector3(w * 0.5f, h * 0.5f, 0));
-        Check("rayOrigin", Near(r.origin, new Vector3(60, 0, -9)));
-        Check("rayDir", Near(r.direction, Vector3.forward));
-        Ray rc = cam.ScreenPointToRay(new Vector3(w, h, 0));
-        Check("cornerDir", Near(rc.direction, new Vector3(asp, 1f, 1f).normalized));
-        Vector3 wp = cam.ScreenToWorldPoint(new Vector3(w, h, 10));
-        Check("s2w", Near(wp, new Vector3(60 + asp * 10, 10, 0)));
-        Check("w2s", Near(cam.WorldToScreenPoint(wp), new Vector3(w, h, 10), 0.05f));
-        Check("viewport", Near(cam.WorldToViewportPoint(new Vector3(60, 0, 0)), new Vector3(0.5f, 0.5f, 10f)));
-        Check("behind", cam.WorldToScreenPoint(new Vector3(60, 0, -20)).z < 0f);
-        Vector3 ndc = (cam.projectionMatrix * cam.worldToCameraMatrix).MultiplyPoint(wp);
+        Ray r = cam.ScreenPointToRay(new float3(w * 0.5f, h * 0.5f, 0));
+        Check("rayOrigin", Near(r.origin, new float3(60, 0, -9)));
+        Check("rayDir", Near(r.direction, math.forward()));
+        Ray rc = cam.ScreenPointToRay(new float3(w, h, 0));
+        Check("cornerDir", Near(rc.direction, math.normalize(new float3(asp, 1f, 1f))));
+        float3 wp = cam.ScreenToWorldPoint(new float3(w, h, 10));
+        Check("s2w", Near(wp, new float3(60 + asp * 10, 10, 0)));
+        Check("w2s", Near(cam.WorldToScreenPoint(wp), new float3(w, h, 10), 0.05f));
+        Check("viewport", Near(cam.WorldToViewportPoint(new float3(60, 0, 0)), new float3(0.5f, 0.5f, 10f)));
+        Check("behind", cam.WorldToScreenPoint(new float3(60, 0, -20)).z < 0f);
+        float3 ndc = math.transformpoint(math.mul(cam.projectionMatrix, cam.worldToCameraMatrix), wp);
         Check("matrix", Near(ndc.x, 1f, 0.01f) && Near(ndc.y, 1f, 0.01f));
-        bool hit = Physics.Raycast(cam.ScreenPointToRay(new Vector3(w * 0.5f, h * 0.5f, 0)), out RaycastHit hh, 100f);
+        bool hit = Physics.Raycast(cam.ScreenPointToRay(new float3(w * 0.5f, h * 0.5f, 0)), out RaycastHit hh, 100f);
         Check("pick", hit && hh.gameObject.name == "ApiCube" && Near(hh.distance, 8.5f, 0.05f));
 
         cam.orthographic = true;
         cam.orthographicSize = 5f;
-        Vector3 ow = cam.ScreenToWorldPoint(new Vector3(w * 0.75f, h * 0.5f, 3f));
-        Check("ortho", Near(ow, new Vector3(60 + 0.5f * 5f * asp, 0, -7)));
-        Ray orr = cam.ScreenPointToRay(new Vector3(w * 0.75f, h * 0.5f, 0));
-        Check("orthoRay", Near(orr.direction, Vector3.forward) && Near(orr.origin.x, 60 + 0.5f * 5f * asp));
-        Check("orthoM", Near(cam.projectionMatrix.m00, 1f / (5f * asp), 1e-4f));
+        float3 ow = cam.ScreenToWorldPoint(new float3(w * 0.75f, h * 0.5f, 3f));
+        Check("ortho", Near(ow, new float3(60 + 0.5f * 5f * asp, 0, -7)));
+        Ray orr = cam.ScreenPointToRay(new float3(w * 0.75f, h * 0.5f, 0));
+        Check("orthoRay", Near(orr.direction, math.forward()) && Near(orr.origin.x, 60 + 0.5f * 5f * asp));
+        Check("orthoM", Near(cam.projectionMatrix.c0.x, 1f / (5f * asp), 1e-4f));
         cam.orthographic = false;
         Check("allCameras", Camera.allCamerasCount >= 1);
 
-        Vector3 a = new Vector3(1, 2, 3), b = new Vector3(4, 5, 6);
-        Check("dot", Near(Vector3.Dot(a, b), 32f));
-        Check("ops", Near(a + b, new Vector3(5, 7, 9)) && Near(a - b, new Vector3(-3, -3, -3)) && Near(a * 2f, new Vector3(2, 4, 6)));
-        Check("norm", Near(new Vector3(3, 4, 0).normalized.magnitude, 1f) && Near(new Vector3(3, 4, 0).magnitude, 5f));
-        Check("cross", Near(Vector3.Cross(Vector3.right, Vector3.up), Vector3.forward));
-        Check("slerp", Near(Vector3.Slerp(Vector3.right, Vector3.up, 0.5f), new Vector3(0.7071f, 0.7071f, 0f), 0.01f));
-        Check("signed", Near(Vector3.SignedAngle(Vector3.forward, Vector3.right, Vector3.up), 90f, 0.01f));
-        Check("rot", Near(Quaternion.Euler(0, 90, 0) * Vector3.forward, Vector3.right));
-        Check("fromTo", Near(Quaternion.FromToRotation(Vector3.up, Vector3.right) * Vector3.up, Vector3.right));
-        Quaternion qa = Quaternion.AngleAxis(30, Vector3.up), qb = Quaternion.AngleAxis(60, Vector3.up);
-        Check("qmul", Near((qa * qb) * Vector3.forward, Quaternion.AngleAxis(90, Vector3.up) * Vector3.forward));
-        Check("qlerp", Near(Quaternion.Angle(Quaternion.Lerp(Quaternion.identity, qb, 0.5f), qa), 0f, 0.5f));
-        Matrix4x4 m = Matrix4x4.TRS(new Vector3(1, 2, 3), Quaternion.Euler(0, 90, 0), new Vector3(2, 2, 2));
-        Check("trs", Near(m.MultiplyPoint3x4(new Vector3(1, 0, 0)), new Vector3(1, 2, 1)));
-        Check("inv", Near((m.inverse * m).MultiplyPoint3x4(new Vector3(4, 5, 6)), new Vector3(4, 5, 6)));
-        var pts = new[] { new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 0, 1) };
-        var outp = new Vector3[3];
-        m.MultiplyPoints3x4(pts, outp);
-        Check("batch", Near(outp[0], m.MultiplyPoint3x4(pts[0])) && Near(outp[2], m.MultiplyPoint3x4(pts[2])));
-        Check("det", Near(m.determinant, 8f, 1e-3f) && m.ValidTRS());
-        Plane pl = new Plane(Vector3.up, new Vector3(0, 2, 0));
-        bool pr = pl.Raycast(new Ray(Vector3.zero, Vector3.up), out float en);
-        Check("plane", pr && Near(en, 2f) && Near(pl.GetDistanceToPoint(new Vector3(0, 5, 0)), 3f));
-        var bb = new Bounds(Vector3.zero, new Vector3(2, 2, 2));
-        bool bi = bb.IntersectRay(new Ray(new Vector3(-5, 0, 0), Vector3.right), out float bd);
-        Check("bounds", bi && Near(bd, 4f) && bb.Contains(Vector3.zero) && !bb.Contains(new Vector3(2.5f, 0, 0)));
+        float3 a = new float3(1, 2, 3), b = new float3(4, 5, 6);
+        Check("dot", Near(math.dot(a, b), 32f));
+        Check("ops", Near(a + b, new float3(5, 7, 9)) && Near(a - b, new float3(-3, -3, -3)) && Near(a * 2f, new float3(2, 4, 6)));
+        Check("norm", Near(math.length(math.normalize(new float3(3, 4, 0))), 1f) && Near(math.length(new float3(3, 4, 0)), 5f));
+        Check("cross", Near(math.cross(math.right(), math.up()), math.forward()));
+        Check("slerp", Near(math.slerp(math.right(), math.up(), 0.5f), new float3(0.7071f, 0.7071f, 0f), 0.01f));
+        Check("signed", Near(math.degrees(math.signedangle(math.forward(), math.right(), math.up())), 90f, 0.01f));
+        Check("rot", Near(math.mul(quaternion.Euler(0, math.PIHALF, 0), math.forward()), math.right()));
+        Check("fromTo", Near(math.mul(quaternion.FromToRotation(math.up(), math.right()), math.up()), math.right()));
+        quaternion qa = quaternion.AxisAngle(math.up(), math.radians(30)), qb = quaternion.AxisAngle(math.up(), math.radians(60));
+        Check("qmul", Near(math.mul(math.mul(qa, qb), math.forward()), math.mul(quaternion.RotateY(math.PIHALF), math.forward())));
+        Check("qlerp", Near(math.degrees(math.angle(math.nlerp(quaternion.identity, qb, 0.5f), qa)), 0f, 0.5f));
+        float4x4 m = float4x4.TRS(new float3(1, 2, 3), quaternion.EulerZXY(0, math.PIHALF, 0), new float3(2, 2, 2));
+        Check("trs", Near(math.transform(m, new float3(1, 0, 0)), new float3(1, 2, 1)));
+        Check("inv", Near(math.transform(math.mul(math.inverse(m), m), new float3(4, 5, 6)), new float3(4, 5, 6)));
+        var pts = new[] { new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1) };
+        var outp = new float3[3];
+        math.transform(m, pts, outp);
+        Check("batch", Near(outp[0], math.transform(m, pts[0])) && Near(outp[2], math.transform(m, pts[2])));
+        Check("det", Near(math.determinant(m), 8f, 1e-3f));
+        Plane pl = new Plane(math.up(), new float3(0, 2, 0));
+        bool pr = pl.Raycast(new Ray(float3.zero, math.up()), out float en);
+        Check("plane", pr && Near(en, 2f) && Near(pl.GetDistanceToPoint(new float3(0, 5, 0)), 3f));
+        var bb = new Bounds(float3.zero, new float3(2, 2, 2));
+        bool bi = bb.IntersectRay(new Ray(new float3(-5, 0, 0), math.right()), out float bd);
+        Check("bounds", bi && Near(bd, 4f) && bb.Contains(float3.zero) && !bb.Contains(new float3(2.5f, 0, 0)));
         float vel = 0f, cur = 0f;
-        for (int i = 0; i < 300; i++) cur = Mathf.SmoothDamp(cur, 10f, ref vel, 0.2f, float.PositiveInfinity, 0.016f);
+        for (int i = 0; i < 300; i++) cur = math.smoothdamp(cur, 10f, ref vel, 0.2f, float.PositiveInfinity, 0.016f);
         Check("smooth", Near(cur, 10f, 0.05f));
-        float pn = Mathf.PerlinNoise(1.37f, 2.91f);
+        float pn = noise.perlin(new float2(1.37f, 2.91f));
         Check("perlin", pn >= 0f && pn <= 1f);
         Color.RGBToHSV(Color.HSVToRGB(0.3f, 0.6f, 0.8f), out float hue, out float sat, out float val);
         Check("hsv", Near(hue, 0.3f) && Near(sat, 0.6f) && Near(val, 0.8f));
-        Check("pow2", Mathf.NextPowerOfTwo(100) == 128 && Mathf.ClosestPowerOfTwo(100) == 128 && Mathf.IsPowerOfTwo(64));
+        Check("pow2", math.ceilpow2(100) == 128 && math.closestpow2(100) == 128 && math.ispow2(64));
 
         parent = new GameObject("ApiParent");
         childA = new GameObject("ApiA");
@@ -971,37 +971,37 @@ public class Physics2DProbe : MonoBehaviour
         rb = GetComponent<Rigidbody2D>();
         rb.gravityScale = 1f;
         var box = GetComponent<BoxCollider2D>();
-        box.size = new Vector2(1, 1);
+        box.size = new float2(1, 1);
         var hook = new GameObject("Hook");
-        hook.transform.position = new Vector3(6, 6, 0);
+        hook.transform.position = new float3(6, 6, 0);
         hook.AddComponent<CircleCollider2D>().radius = 0.25f;
         var hrb = hook.AddComponent<Rigidbody2D>();
         var hinge = hook.AddComponent<HingeJoint2D>();
-        hinge.anchor = new Vector2(-1, 0);
+        hinge.anchor = new float2(-1, 0);
         var poly = new GameObject("Poly").AddComponent<PolygonCollider2D>();
-        poly.transform.position = new Vector3(-6, 0, 0);
-        poly.points = new[] { new Vector2(-1, 0), new Vector2(1, 0), new Vector2(0, 2) };
+        poly.transform.position = new float3(-6, 0, 0);
+        poly.points = new[] { new float2(-1, 0), new float2(1, 0), new float2(0, 2) };
     }
     void OnCollisionEnter2D(Collision2D c) { if (hits++ == 0) first = c.gameObject.name + ":" + (c.contactCount > 0 && c.GetContact(0).normal.y > 0.5f); }
     void OnTriggerEnter2D(Collider2D other) => triggers++;
     void OnTriggerExit2D(Collider2D other) => exits++;
     void FixedUpdate()
     {
-        if (++frame == 90) rb.AddForce(new Vector2(3, 0), ForceMode2D.Impulse);   // after landing
+        if (++frame == 90) rb.AddForce(new float2(3, 0), ForceMode2D.Impulse);   // after landing
         if (frame != 150) return;
-        RaycastHit2D hit = Physics2D.Raycast(new Vector2(transform.position.x, 10), Vector2.down);
-        int all = Physics2D.RaycastAll(new Vector2(transform.position.x, 10), Vector2.down, 50f).Length;
-        Collider2D? over = Physics2D.OverlapCircle(new Vector2(transform.position.x, transform.position.y), 0.1f);
-        RaycastHit2D cc = Physics2D.CircleCast(new Vector2(-6, 5), 0.2f, Vector2.down);
+        RaycastHit2D hit = Physics2D.Raycast(new float2(transform.position.x, 10), new float2(0f, -1f));
+        int all = Physics2D.RaycastAll(new float2(transform.position.x, 10), new float2(0f, -1f), 50f).Length;
+        Collider2D? over = Physics2D.OverlapCircle(new float2(transform.position.x, transform.position.y), 0.1f);
+        RaycastHit2D cc = Physics2D.CircleCast(new float2(-6, 5), 0.2f, new float2(0f, -1f));
         Physics2D.queriesHitTriggers = true;
-        RaycastHit2D trig = Physics2D.Raycast(new Vector2(0, 2.5f), Vector2.right, 1f);
+        RaycastHit2D trig = Physics2D.Raycast(new float2(0, 2.5f), new float2(1f, 0f), 1f);
         Physics2D.queriesHitTriggers = false;
         var hook = GameObject.Find("Hook");
         var hinge = hook.GetComponent<HingeJoint2D>();
-        float r = (hook.transform.position - new Vector3(5, 6, 0)).magnitude;
+        float r = math.length(hook.transform.position - new float3(5, 6, 0));
         string pts = GameObject.Find("Poly").GetComponent<PolygonCollider2D>().points.Length.ToString();
-        new GameObject($"P2D:{hits > 0}:{first}:{triggers}:{exits}:{(hit ? hit.transform.name : "miss")}:{Mathf.RoundToInt(hit.point.y * 10)}:{all}:" +
-                       $"{over?.name}:{(cc ? Mathf.RoundToInt(cc.distance * 10) : -1)}:{(trig ? trig.collider.name : "none")}:{Mathf.RoundToInt(r * 10)}:" +
+        new GameObject($"P2D:{hits > 0}:{first}:{triggers}:{exits}:{(hit ? hit.transform.name : "miss")}:{(int)math.round(hit.point.y * 10)}:{all}:" +
+                       $"{over?.name}:{(cc ? (int)math.round(cc.distance * 10) : -1)}:{(trig ? trig.collider.name : "none")}:{(int)math.round(r * 10)}:" +
                        $"{hinge.connectedBody == null}:{pts}:{transform.position.x > 0.3f}:{Physics2D.gravity.y:0.00}:{rb.mass:0.0}");
     }
 }
@@ -1060,14 +1060,14 @@ public class TileProbe : MonoBehaviour
     int frame;
     void Start()
     {
-        map.BoxFill(Vector3Int.zero, wall, -5, -1, 5, -1);                 // floor (-5..5, -1)
+        map.BoxFill(int3.zero, wall, -5, -1, 5, -1);                 // floor (-5..5, -1)
         Tile deco = Tile.Create("builtin:white", 1, 1, 0, Tile.ColliderType.None, Color.green);
-        map.SetTile(new Vector3Int(0, 3, 0), deco);
-        map.SetTiles(new[] { new Vector3Int(10, 0, 0), new Vector3Int(11, 0, 0) }, new TileBase[] { wall, wall });
-        map.SetColor(new Vector3Int(10, 0, 0), Color.red);
-        map.SetTileOrientation(new Vector3Int(11, 0, 0), 1, true);
+        map.SetTile(new int3(0, 3, 0), deco);
+        map.SetTiles(new[] { new int3(10, 0, 0), new int3(11, 0, 0) }, new TileBase[] { wall, wall });
+        map.SetColor(new int3(10, 0, 0), Color.red);
+        map.SetTileOrientation(new int3(11, 0, 0), 1, true);
         var ball = new GameObject("TileBall");
-        ball.transform.position = new Vector3(0.5f, 4, 0);
+        ball.transform.position = new float3(0.5f, 4, 0);
         ball.AddComponent<CircleCollider2D>().radius = 0.25f;
         ball.AddComponent<Rigidbody2D>();
     }
@@ -1075,17 +1075,17 @@ public class TileProbe : MonoBehaviour
     {
         if (++frame != 60) return;
         var b = map.cellBounds;
-        Vector3Int c = map.WorldToCell(new Vector3(-2.5f, -0.5f, 0));
-        Vector3 w = map.GetCellCenterWorld(new Vector3Int(2, 3, 0));
-        var o = map.GetTileOrientation(new Vector3Int(11, 0, 0));
-        var g = map.GetTile(new Vector3Int(0, 3, 0)) as Tile;
+        int3 c = map.WorldToCell(new float3(-2.5f, -0.5f, 0));
+        float3 w = map.GetCellCenterWorld(new int3(2, 3, 0));
+        var o = map.GetTileOrientation(new int3(11, 0, 0));
+        var g = map.GetTile(new int3(0, 3, 0)) as Tile;
         float y = GameObject.Find("TileBall").transform.position.y;
-        string s = $"T:{map.GetTile(new Vector3Int(-5, -1, 0))?.name}:{map.HasTile(new Vector3Int(6, -1, 0))}:{map.GetUsedTilesCount()}:" +
-                   $"{b.xMin},{b.yMin},{b.size.x},{b.size.y}:{c.x},{c.y}:{w.x:0.0},{w.y:0.0}:{map.GetColor(new Vector3Int(10, 0, 0)).g:0}:" +
-                   $"{o.quarterTurns}{o.flipX}:{g?.colliderType}:{(wall as Tile)?.colliderType}:{layoutOk()}:{Mathf.RoundToInt(y * 100)}";
-        map.FloodFill(new Vector3Int(0, 0, 0), wall);    // empty area inside the used bounds
+        string s = $"T:{map.GetTile(new int3(-5, -1, 0))?.name}:{map.HasTile(new int3(6, -1, 0))}:{map.GetUsedTilesCount()}:" +
+                   $"{b.xMin},{b.yMin},{b.size.x},{b.size.y}:{c.x},{c.y}:{w.x:0.0},{w.y:0.0}:{map.GetColor(new int3(10, 0, 0)).g:0}:" +
+                   $"{o.quarterTurns}{o.flipX}:{g?.colliderType}:{(wall as Tile)?.colliderType}:{layoutOk()}:{(int)math.round(y * 100)}";
+        map.FloodFill(new int3(0, 0, 0), wall);    // empty area inside the used bounds
         map.SwapTile(wall, g);
-        s += $":{map.GetUsedTilesCount()}:{map.GetTile(new Vector3Int(-5, -1, 0))?.name}";
+        s += $":{map.GetUsedTilesCount()}:{map.GetTile(new int3(-5, -1, 0))?.name}";
         new GameObject(s);
     }
     bool layoutOk() => map.layoutGrid != null && map.cellLayout == GridLayout.CellLayout.Rectangle && map.cellSize.x == 1f;
@@ -1478,15 +1478,15 @@ public class UiProbe : MonoBehaviour
         var b = new GameObject("ProbeButton");
         b.transform.SetParent(canvasGo.transform);
         var rt = b.AddComponent<RectTransform>();
-        rt.sizeDelta = new Vector2(200, 80);
-        rt.anchoredPosition = new Vector2(0, 0);
+        rt.sizeDelta = new float2(200, 80);
+        rt.anchoredPosition = new float2(0, 0);
         b.AddComponent<Image>().color = Color.red;
         var btn = b.AddComponent<Button>();
         btn.onClick += () => { clicks++; new GameObject("UiClick:" + clicks); };
 
         var t = new GameObject("ProbeLabel");
         t.transform.SetParent(b.transform);
-        t.AddComponent<RectTransform>().sizeDelta = new Vector2(200, 80);
+        t.AddComponent<RectTransform>().sizeDelta = new float2(200, 80);
         var text = t.AddComponent<Text>();
         text.text = "Click me";
         text.alignment = TextAnchor.MiddleCenter;
@@ -1739,10 +1739,10 @@ public class PlayableProbe : MonoBehaviour
         output.SetSourcePlayable(mixer);
         g.Evaluate();
         var p = target.transform.localPosition;
-        new GameObject("Mix:" + Mathf.RoundToInt(p.x * 10) + ":" + Mathf.RoundToInt(p.y * 10));
+        new GameObject("Mix:" + (int)math.round(p.x * 10) + ":" + (int)math.round(p.y * 10));
 
         // Layer mixer: an additive layer adds MoveY on top of MoveX.
-        target.transform.localPosition = Vector3.zero;
+        target.transform.localPosition = float3.zero;
         var layers = AnimationLayerMixerPlayable.Create(g, 2);
         var a2 = AnimationClipPlayable.Create(g, x);
         var b2 = AnimationClipPlayable.Create(g, y);
@@ -1756,7 +1756,7 @@ public class PlayableProbe : MonoBehaviour
         output.SetSourcePlayable(layers);
         g.Evaluate();
         p = target.transform.localPosition;
-        new GameObject("Layers:" + Mathf.RoundToInt(p.x * 10) + ":" + Mathf.RoundToInt(p.y * 10));
+        new GameObject("Layers:" + (int)math.round(p.x * 10) + ":" + (int)math.round(p.y * 10));
 
         // Script playable under a script output gets the output's user data.
         var script = ScriptPlayable<Counter>.Create(g);
@@ -1772,7 +1772,7 @@ public class PlayableProbe : MonoBehaviour
         new GameObject("Destroyed:" + g.IsValid());
 
         // Game-time graph: the clip plays by itself and stops at its end (non-looping).
-        target.transform.localPosition = Vector3.zero;
+        target.transform.localPosition = float3.zero;
         autoClip = AnimationPlayableUtilities.PlayClip(target, x, out auto);
     }
 
@@ -1782,7 +1782,7 @@ public class PlayableProbe : MonoBehaviour
         if (frame == 40)
         {
             var t = GameObject.Find("Puppet").transform.localPosition;
-            new GameObject("Auto:" + Mathf.RoundToInt(t.x) + ":" + autoClip.IsDone() + ":" + auto.IsDone());
+            new GameObject("Auto:" + (int)math.round(t.x) + ":" + autoClip.IsDone() + ":" + auto.IsDone());
             auto.Destroy();
         }
     }
@@ -1840,7 +1840,7 @@ public class ScaleBehaviour : PlayableBehaviour
     public float scale;
     public override void ProcessFrame(Playable p, FrameData info, object data)
     {
-        if (data is Transform t && info.weight > 0) t.localScale = Vector3.one * scale;
+        if (data is Transform t && info.weight > 0) t.localScale = new float3(1f) * scale;
     }
 }
 [TrackClipType(typeof(ScaleClip))]
@@ -1849,7 +1849,7 @@ public class ScaleTrack : TrackAsset { }
 
 public class Receiver : MonoBehaviour
 {
-    void OnBoom(string p) { new GameObject("Boom:" + p + ":" + Mathf.RoundToInt((float)GameObject.Find("Director").GetComponent<PlayableDirector>().time * 100)); }
+    void OnBoom(string p) { new GameObject("Boom:" + p + ":" + (int)math.round((float)GameObject.Find("Director").GetComponent<PlayableDirector>().time * 100)); }
 }
 
 public class TimelineProbe : MonoBehaviour
@@ -2082,14 +2082,14 @@ using ZEngine.Rendering;
 
 public class RtProbe : MonoBehaviour
 {
-    static int Tenths(float t) => Mathf.RoundToInt(t * 10);
+    static int Tenths(float t) => (int)math.round(t * 10);
 
     void Start()
     {
         var near = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        near.transform.position = new Vector3(0, 0, 5);
+        near.transform.position = new float3(0, 0, 5);
         var far = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        far.transform.position = new Vector3(2, 0, 8);
+        far.transform.position = new float3(2, 0, 8);
         near.layer = 9;
         far.layer = 9;
         var cs = ComputeShader.Find("Assets/Shaders/Trace.compute");
@@ -2139,32 +2139,32 @@ public class NavProbe : MonoBehaviour
     void Start()
     {
         var ground = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        ground.transform.position = new Vector3(0, -0.5f, 0);
-        ground.transform.localScale = new Vector3(20, 1, 20);
+        ground.transform.position = new float3(0, -0.5f, 0);
+        ground.transform.localScale = new float3(20, 1, 20);
         var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        wall.transform.position = new Vector3(0, 1, 0);
-        wall.transform.localScale = new Vector3(0.5f, 2, 12);
+        wall.transform.position = new float3(0, 1, 0);
+        wall.transform.localScale = new float3(0.5f, 2, 12);
         var surface = gameObject.AddComponent<NavMeshSurface>();
         new GameObject("Built:" + surface.BuildNavMesh());
         var path = new NavMeshPath();
-        bool ok = NavMesh.CalculatePath(new Vector3(-5, 0, 0), new Vector3(5, 0, 0), NavMesh.AllAreas, path);
+        bool ok = NavMesh.CalculatePath(new float3(-5, 0, 0), new float3(5, 0, 0), NavMesh.AllAreas, path);
         new GameObject("Path:" + ok + ":" + path.status + ":" + (path.corners.Length >= 3));
         NavMeshHit hit;
-        new GameObject("Sample:" + NavMesh.SamplePosition(new Vector3(0, 0, 0), out hit, 2f, NavMesh.AllAreas) + ":" + (hit.distance > 0.5f));
-        new GameObject("Ray:" + NavMesh.Raycast(new Vector3(-5, 0, 0), new Vector3(5, 0, 0), out hit, NavMesh.AllAreas));
+        new GameObject("Sample:" + NavMesh.SamplePosition(new float3(0, 0, 0), out hit, 2f, NavMesh.AllAreas) + ":" + (hit.distance > 0.5f));
+        new GameObject("Ray:" + NavMesh.Raycast(new float3(-5, 0, 0), new float3(5, 0, 0), out hit, NavMesh.AllAreas));
         new GameObject("Area:" + NavMesh.GetAreaFromName("Jump"));
         var a = new GameObject("Walker");
-        a.transform.position = new Vector3(-5, 0, 0);
+        a.transform.position = new float3(-5, 0, 0);
         agent = a.AddComponent<NavMeshAgent>();
         agent.speed = 6;
         agent.acceleration = 30;
-        new GameObject("Dest:" + agent.SetDestination(new Vector3(5, 0, 0)) + ":" + agent.hasPath);
+        new GameObject("Dest:" + agent.SetDestination(new float3(5, 0, 0)) + ":" + agent.hasPath);
     }
     void Update()
     {
         frame++;
         if (frame == 200)
-            new GameObject("Arrived:" + (agent.remainingDistance < 0.3f) + ":" + (Vector3.Distance(agent.transform.position, new Vector3(5, 0, 0)) < 0.4f) +
+            new GameObject("Arrived:" + (agent.remainingDistance < 0.3f) + ":" + (math.distance(agent.transform.position, new float3(5, 0, 0)) < 0.4f) +
                            ":" + agent.isOnNavMesh + ":" + agent.pathStatus);
     }
 }
@@ -2207,12 +2207,12 @@ public class TouchProbe : MonoBehaviour
         for (int i = 0; i < Input.touchCount; i++)
         {
             Touch t = Input.GetTouch(i);
-            new GameObject("T" + t.fingerId + ":" + t.phase + ":" + Mathf.RoundToInt(t.position.x) + "," + Mathf.RoundToInt(t.position.y) +
-                           ":d" + Mathf.RoundToInt(t.deltaPosition.x) + ":tap" + t.tapCount);
+            new GameObject("T" + t.fingerId + ":" + t.phase + ":" + (int)math.round(t.position.x) + "," + (int)math.round(t.position.y) +
+                           ":d" + (int)math.round(t.deltaPosition.x) + ":tap" + t.tapCount);
         }
         if (press.WasPressedThisFrame()) new GameObject("ActionPressed");
         Pen p = Pen.current;
-        if (p != null && p.tipPressedThisFrame) new GameObject("PenDown:" + Mathf.RoundToInt(p.pressure * 100) + ":" + Mathf.RoundToInt(p.tilt.x) + (p.barrelButton ? ":barrel" : ""));
+        if (p != null && p.tipPressedThisFrame) new GameObject("PenDown:" + (int)math.round(p.pressure * 100) + ":" + (int)math.round(p.tilt.x) + (p.barrelButton ? ":barrel" : ""));
         if (p != null && p.tipReleasedThisFrame) new GameObject("PenUp");
     }
 }
@@ -2308,7 +2308,7 @@ public class ServiceProbe : MonoBehaviour
         PlayerPrefs.SetString("name", "Ada Lovelace");
         PlayerPrefs.SetFloat("vol", 0.25f);
         PlayerPrefs.Save();
-        Debug.DrawLine(Vector3.zero, new Vector3(1, 2, 3), Color.red, 5f);
+        Debug.DrawLine(float3.zero, new float3(1, 2, 3), Color.red, 5f);
         Application.targetFrameRate = 144;
         Cursor.visible = false;
         Cursor.lockState = CursorLockMode.Locked;
@@ -2411,8 +2411,8 @@ using ZEngine.Jobs.LowLevel.Unsafe;
 [BurstCompile]
 public struct ScaleJob : IJobParallelFor
 {
-    [ReadOnly] public NativeArray<Vector3> Input;
-    public NativeArray<Vector3> Output;
+    [ReadOnly] public NativeArray<float3> Input;
+    public NativeArray<float3> Output;
     public NativeArray<int> Threads;
     public float Scale;
     public void Execute(int i)
@@ -2425,7 +2425,7 @@ public struct ScaleJob : IJobParallelFor
 [BurstCompile]
 public struct SumJob : IJob
 {
-    [ReadOnly] public NativeArray<Vector3> Values;
+    [ReadOnly] public NativeArray<float3> Values;
     public NativeReference<float> Result;
     public void Execute()
     {
@@ -2435,7 +2435,7 @@ public struct SumJob : IJob
     }
 }
 
-// The unified math inside Burst code: Mathf on vectors, swizzles, noise and a per-job Random instance.
+// The unified math inside Burst code: math on vectors, swizzles, noise and a per-job Random instance.
 [BurstCompile]
 public struct NoiseJob : IJobFor
 {
@@ -2444,8 +2444,8 @@ public struct NoiseJob : IJobFor
     public void Execute(int i)
     {
         var rng = ZEngine.Random.CreateFromIndex(Seed + (uint)i);   // System.Random is imported too
-        Vector3 v = Mathf.Normalize(new Vector3(i + 1, rng.NextFloat(1f, 2f), 0f));
-        Out[i] = Mathf.SimplexNoise(v.xy * 4f) + Mathf.Clamp01(v).x;
+        float3 v = math.normalizesafe(new float3(i + 1, rng.NextFloat(1f, 2f), 0f));
+        Out[i] = noise.snoise(v.xy * 4f) + math.saturate(v).x;
     }
 }
 
@@ -2456,18 +2456,18 @@ public class JobsProbe : MonoBehaviour
     void Start()
     {
         const int n = 100000;
-        var input = new NativeArray<Vector3>(n, Allocator.TempJob);
-        var output = new NativeArray<Vector3>(n, Allocator.TempJob);
+        var input = new NativeArray<float3>(n, Allocator.TempJob);
+        var output = new NativeArray<float3>(n, Allocator.TempJob);
         var threads = new NativeArray<int>(n, Allocator.TempJob);
         var sum = new NativeReference<float>(Allocator.TempJob);
-        for (int i = 0; i < n; i++) input[i] = new Vector3(i, 1f, 0f);
+        for (int i = 0; i < n; i++) input[i] = new float3(i, 1f, 0f);
         JobHandle scale = new ScaleJob { Input = input, Output = output, Threads = threads, Scale = 2f }.Schedule(n, 256);
         bool mainAccess = false, conflict = false;
-        try { Vector3 v = output[0]; } catch (InvalidOperationException) { mainAccess = true; }
+        try { float3 v = output[0]; } catch (InvalidOperationException) { mainAccess = true; }
         try { new SumJob { Values = output, Result = sum }.Schedule(); } catch (InvalidOperationException) { conflict = true; }
         JobHandle total = new SumJob { Values = output, Result = sum }.Schedule(scale);
         total.Complete();
-        bool right = output[777] == new Vector3(1554f, 2f, 0f) && sum.Value == 2f * n;
+        bool right = math.all(output[777] == new float3(1554f, 2f, 0f)) && sum.Value == 2f * n;
         var seen = new NativeHashSet<int>(16, Allocator.Temp);
         for (int i = 0; i < n; i++) seen.Add(threads[i]);
         new GameObject("Jobs1:" + right + ":" + (seen.Count > 1) + ":" + mainAccess + ":" + conflict + ":" + scale.IsCompleted);
@@ -2482,10 +2482,10 @@ public class JobsProbe : MonoBehaviour
         bool deterministic = noise.ArraysEqual(again) && noise[5] != noise[6];
         noise.Dispose();
         again.Dispose();
-        bool rules = Mathf.Sign(0f) == 1f && Mathf.Signum(0f) == 0f && Mathf.Lerp(0f, 10f, 2f) == 10f
-                     && Mathf.LerpUnclamped(0f, 10f, 2f) == 20f && Mathf.HermiteStep(0f, 2f, 1f) == 0.5f
-                     && Mathf.SmoothStep(0f, 2f, 0.5f) == 1f && new Vector3(1f, 2f, 3f).zyx == new Vector3(3f, 2f, 1f)
-                     && Mathf.All(new Vector3(1f, 2f, 3f) < new Vector3(2f, 3f, 4f)) && Mathf.Sin(new Vector3Int(0, 0, 0)) == Vector3.zero;
+        bool rules = math.sign(0f) == 0f && math.lerp(0f, 10f, 2f) == 20f && math.smoothstep(0f, 2f, 1f) == 0.5f
+                     && math.all(new float3(1f, 2f, 3f).zyx == new float3(3f, 2f, 1f))
+                     && math.all(new float3(1f, 2f, 3f) < new float3(2f, 3f, 4f)) && math.all(math.sin(new int3(0, 0, 0)) == float3.zero)
+                     && math.all(math.float3(1f, 2f, 3f) == new float3(1f, 2f, 3f));
         new GameObject("Jobs3:" + deterministic + ":" + rules);
         leaked = new NativeArray<int>(8, Allocator.Persistent);
         new GameObject("Jobs2:" + BurstCompiler.IsEnabled + ":" + (BurstCompiler.CompiledMethodCount > 0) + ":" + (JobsUtility.JobWorkerCount > 0)

@@ -149,14 +149,14 @@ namespace ZEngine.Interop
             }
         }
 
-        internal static Vector3 GetVec3(uint comp, string name)
+        internal static float3 GetVec3(uint comp, string name)
         {
             float* v = stackalloc float[3];
             v[0] = v[1] = v[2] = 0f;
             fixed (byte* n = Id(name)) Api.PropGetVec3(comp, n, v);
-            return new Vector3(v[0], v[1], v[2]);
+            return new float3(v[0], v[1], v[2]);
         }
-        internal static void SetVec3(uint comp, string name, Vector3 value)
+        internal static void SetVec3(uint comp, string name, float3 value)
         {
             float* v = stackalloc float[3] { value.x, value.y, value.z };
             fixed (byte* n = Id(name)) Api.PropSetVec3(comp, n, v);
@@ -171,14 +171,14 @@ namespace ZEngine.Interop
             return r;
         }
 
-        internal static Vector2 GetVec2(uint comp, string name)
+        internal static float2 GetVec2(uint comp, string name)
         {
             float* v = stackalloc float[3];
             v[0] = v[1] = v[2] = 0f;
             fixed (byte* n = Id(name)) Api.PropGetVec3(comp, n, v);
-            return new Vector2(v[0], v[1]);
+            return new float2(v[0], v[1]);
         }
-        internal static void SetVec2(uint comp, string name, Vector2 value)
+        internal static void SetVec2(uint comp, string name, float2 value)
         {
             float* v = stackalloc float[3] { value.x, value.y, 0f };
             fixed (byte* n = Id(name)) Api.PropSetVec3(comp, n, v);

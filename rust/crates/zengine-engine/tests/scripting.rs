@@ -94,7 +94,7 @@ using ZEngine.Testing;
 public class Mover : MonoBehaviour
 {
     public float speed = 2f;
-    void Update() { transform.position += Vector3.right * speed * Time.deltaTime; }
+    void Update() { transform.position += math.right() * speed * Time.deltaTime; }
 }
 
 public class Thrower : MonoBehaviour { void Update() { throw new System.Exception("bad"); } }

@@ -42,9 +42,9 @@ namespace ZEngine
             set => Native.SetBool(id, "continuous", value == CollisionDetectionMode2D.Continuous);
         }
 
-        public Vector2 velocity
+        public float2 velocity
         {
-            get { var f = P2D.Floats(Native.ServiceString("p2d.velocity", Go)); return f.Length >= 2 ? new Vector2(f[0], f[1]) : Vector2.zero; }
+            get { var f = P2D.Floats(Native.ServiceString("p2d.velocity", Go)); return f.Length >= 2 ? new float2(f[0], f[1]) : float2.zero; }
             set => Native.Service("p2d.setVelocity", Go, P2D.F(value.x) + " " + P2D.F(value.y));
         }
         public float angularVelocity
@@ -52,16 +52,16 @@ namespace ZEngine
             get { var f = P2D.Floats(Native.ServiceString("p2d.velocity", Go)); return f.Length >= 3 ? f[2] : 0f; }
             set => Native.Service("p2d.setAngular", Go, P2D.F(value));
         }
-        public Vector2 position => new(transform.position.x, transform.position.y);
+        public float2 position => new(transform.position.x, transform.position.y);
         public float rotation => transform.eulerAngles.z;
 
-        public void AddForce(Vector2 force, ForceMode2D mode = ForceMode2D.Force)
+        public void AddForce(float2 force, ForceMode2D mode = ForceMode2D.Force)
             => Native.Service("p2d.force", Go, P2D.F(force.x) + " " + P2D.F(force.y) + " " + (int)mode);
-        public void AddForceAtPosition(Vector2 force, Vector2 position, ForceMode2D mode = ForceMode2D.Force)
+        public void AddForceAtPosition(float2 force, float2 position, ForceMode2D mode = ForceMode2D.Force)
             => Native.Service("p2d.forceAt", Go, $"{P2D.F(force.x)} {P2D.F(force.y)} {P2D.F(position.x)} {P2D.F(position.y)} {(int)mode}");
         public void AddTorque(float torque, ForceMode2D mode = ForceMode2D.Force) => Native.Service("p2d.torque", Go, P2D.F(torque) + " " + (int)mode);
         // Kinematic bodies: moves to the position over the next physics step (pushing dynamic bodies).
-        public void MovePosition(Vector2 position) => Native.Service("p2d.move", Go, P2D.F(position.x) + " " + P2D.F(position.y));
+        public void MovePosition(float2 position) => Native.Service("p2d.move", Go, P2D.F(position.x) + " " + P2D.F(position.y));
         public void MoveRotation(float angle) => Native.Service("p2d.rotate", Go, P2D.F(angle));
         public bool IsAwake() => Native.ServiceFloat("p2d.isAwake", Go) != 0f;
         public void WakeUp() => Native.Service("p2d.setAwake", Go, "1");
@@ -70,7 +70,7 @@ namespace ZEngine
 
     public class Collider2D : Behaviour
     {
-        public Vector2 offset { get => Native.GetVec2(id, "offset"); set => Native.SetVec2(id, "offset", value); }
+        public float2 offset { get => Native.GetVec2(id, "offset"); set => Native.SetVec2(id, "offset", value); }
         public bool isTrigger { get => Native.GetBool(id, "isTrigger"); set => Native.SetBool(id, "isTrigger", value); }
         public bool usedByEffector { get => Native.GetBool(id, "usedByEffector"); set => Native.SetBool(id, "usedByEffector", value); }
         public bool usedByComposite { get => Native.GetBool(id, "usedByComposite"); set => Native.SetBool(id, "usedByComposite", value); }
@@ -89,7 +89,7 @@ namespace ZEngine
 
     public sealed class BoxCollider2D : Collider2D
     {
-        public Vector2 size { get => Native.GetVec2(id, "size"); set => Native.SetVec2(id, "size", value); }
+        public float2 size { get => Native.GetVec2(id, "size"); set => Native.SetVec2(id, "size", value); }
         public float edgeRadius { get => Native.GetFloat(id, "edgeRadius"); set => Native.SetFloat(id, "edgeRadius", value); }
     }
     public sealed class CircleCollider2D : Collider2D
@@ -98,28 +98,28 @@ namespace ZEngine
     }
     public sealed class CapsuleCollider2D : Collider2D
     {
-        public Vector2 size { get => Native.GetVec2(id, "size"); set => Native.SetVec2(id, "size", value); }
+        public float2 size { get => Native.GetVec2(id, "size"); set => Native.SetVec2(id, "size", value); }
         public CapsuleDirection2D direction { get => (CapsuleDirection2D)Native.GetInt(id, "direction"); set => Native.SetInt(id, "direction", (int)value); }
     }
 
     public abstract class PointsCollider2D : Collider2D
     {
-        public Vector2[] points
+        public float2[] points
         {
             get
             {
-                var list = new List<Vector2>();
+                var list = new List<float2>();
                 foreach (string p in Native.ServiceStringLarge("p2d.points", P2D.Id(id)).Split(';', StringSplitOptions.RemoveEmptyEntries))
                 {
                     var f = P2D.Floats(p);
-                    if (f.Length >= 2) list.Add(new Vector2(f[0], f[1]));
+                    if (f.Length >= 2) list.Add(new float2(f[0], f[1]));
                 }
                 return list.ToArray();
             }
             set
             {
                 var sb = new System.Text.StringBuilder();
-                foreach (Vector2 p in value) sb.Append(P2D.F(p.x)).Append(' ').Append(P2D.F(p.y)).Append(';');
+                foreach (float2 p in value) sb.Append(P2D.F(p.x)).Append(' ').Append(P2D.F(p.y)).Append(';');
                 Native.Service("p2d.points", P2D.Id(id), sb.ToString());
             }
         }
@@ -141,8 +141,8 @@ namespace ZEngine
             get { uint go = (uint)Native.ServiceValue("p2d.connected", P2D.Id(id), ""); return go != 0 ? GameObject.FromId(go)?.GetComponent<Rigidbody2D>() : null; }
             set => Native.ServiceValue("p2d.connected", P2D.Id(id), value != null ? P2D.Id(value.gameObject.id) : "0");
         }
-        public Vector2 anchor { get => Native.GetVec2(id, "anchor"); set => Native.SetVec2(id, "anchor", value); }
-        public Vector2 connectedAnchor { get => Native.GetVec2(id, "connectedAnchor"); set => Native.SetVec2(id, "connectedAnchor", value); }
+        public float2 anchor { get => Native.GetVec2(id, "anchor"); set => Native.SetVec2(id, "anchor", value); }
+        public float2 connectedAnchor { get => Native.GetVec2(id, "connectedAnchor"); set => Native.SetVec2(id, "connectedAnchor", value); }
         public bool autoConfigureConnectedAnchor { get => Native.GetBool(id, "autoConfigureConnectedAnchor", true); set => Native.SetBool(id, "autoConfigureConnectedAnchor", value); }
         public bool enableCollision { get => Native.GetBool(id, "enableCollision"); set => Native.SetBool(id, "enableCollision", value); }
     }
@@ -227,7 +227,7 @@ namespace ZEngine
     // ------------------------------------------------------------------ queries and contacts
     public struct RaycastHit2D
     {
-        public Vector2 point, normal;
+        public float2 point, normal;
         public float distance, fraction;
         internal uint goId, colliderId;
         public Collider2D? collider => colliderId != 0 && GameObject.FromId(goId) is { } go ? go.GetComponent<Collider2D>() : null;
@@ -241,14 +241,14 @@ namespace ZEngine
             if (f.Length < 9 || f[0] == 0) return default;
             return new RaycastHit2D
             {
-                goId = (uint)f[1], colliderId = (uint)f[2], point = new Vector2(f[3], f[4]), normal = new Vector2(f[5], f[6]), distance = f[7], fraction = f[8],
+                goId = (uint)f[1], colliderId = (uint)f[2], point = new float2(f[3], f[4]), normal = new float2(f[5], f[6]), distance = f[7], fraction = f[8],
             };
         }
     }
 
     public struct ContactPoint2D
     {
-        public Vector2 point, normal;
+        public float2 point, normal;
     }
 
     public sealed class Collision2D
@@ -257,7 +257,7 @@ namespace ZEngine
         public Transform transform => gameObject.transform;
         public Collider2D? collider => gameObject.GetComponent<Collider2D>();
         public Rigidbody2D? rigidbody => collider?.attachedRigidbody;
-        public Vector2 relativeVelocity { get; }
+        public float2 relativeVelocity { get; }
         public ContactPoint2D[] contacts { get; }
         public int contactCount => contacts.Length;
         public ContactPoint2D GetContact(int index) => contacts[index];
@@ -267,8 +267,8 @@ namespace ZEngine
             gameObject = other;
             if (data != null)
             {
-                relativeVelocity = new Vector2(data[6], data[7]);
-                contacts = new[] { new ContactPoint2D { normal = new Vector2(data[0], data[1]), point = new Vector2(data[3], data[4]) } };
+                relativeVelocity = new float2(data[6], data[7]);
+                contacts = new[] { new ContactPoint2D { normal = new float2(data[0], data[1]), point = new float2(data[3], data[4]) } };
             }
             else contacts = Array.Empty<ContactPoint2D>();
         }
@@ -280,18 +280,18 @@ namespace ZEngine
         public const int AllLayers = -1;
         public static bool queriesHitTriggers { get; set; } = false;
 
-        public static Vector2 gravity
+        public static float2 gravity
         {
-            get { var f = P2D.Floats(Native.ServiceString("p2d.gravity")); return f.Length >= 2 ? new Vector2(f[0], f[1]) : new Vector2(0, -9.81f); }
+            get { var f = P2D.Floats(Native.ServiceString("p2d.gravity")); return f.Length >= 2 ? new float2(f[0], f[1]) : new float2(0, -9.81f); }
             set => Native.Service("p2d.setGravity", "", P2D.F(value.x) + " " + P2D.F(value.y));
         }
 
         static string Opt(int mask) => mask.ToString(CultureInfo.InvariantCulture) + (queriesHitTriggers ? " 1" : " 0");
         static string N(params float[] v) => string.Join(' ', Array.ConvertAll(v, P2D.F));
 
-        public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        public static RaycastHit2D Raycast(float2 origin, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
             => RaycastHit2D.Parse(Native.ServiceString("p2d.raycast", N(origin.x, origin.y, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask)));
-        public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        public static RaycastHit2D[] RaycastAll(float2 origin, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
         {
             var list = new List<RaycastHit2D>();
             foreach (string h in Native.ServiceStringLarge("p2d.raycastAll", N(origin.x, origin.y, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask))
@@ -299,8 +299,8 @@ namespace ZEngine
                 if (RaycastHit2D.Parse(h) is { } hit && hit) list.Add(hit);
             return list.ToArray();
         }
-        public static RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask = DefaultRaycastLayers)
-            => Raycast(start, end - start, (end - start).magnitude, layerMask);
+        public static RaycastHit2D Linecast(float2 start, float2 end, int layerMask = DefaultRaycastLayers)
+            => Raycast(start, end - start, math.length(end - start), layerMask);
 
         static Collider2D[] Colliders(string ids)
         {
@@ -309,18 +309,18 @@ namespace ZEngine
                 if (GameObject.FromId(uint.Parse(s, CultureInfo.InvariantCulture))?.GetComponent<Collider2D>() is { } c) list.Add(c);
             return list.ToArray();
         }
-        public static Collider2D[] OverlapCircleAll(Vector2 point, float radius, int layerMask = AllLayers)
+        public static Collider2D[] OverlapCircleAll(float2 point, float radius, int layerMask = AllLayers)
             => Colliders(Native.ServiceStringLarge("p2d.overlapCircle", N(point.x, point.y, radius), Opt(layerMask)));
-        public static Collider2D? OverlapCircle(Vector2 point, float radius, int layerMask = AllLayers) => OverlapCircleAll(point, radius, layerMask) is { Length: > 0 } a ? a[0] : null;
-        public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle, int layerMask = AllLayers)
+        public static Collider2D? OverlapCircle(float2 point, float radius, int layerMask = AllLayers) => OverlapCircleAll(point, radius, layerMask) is { Length: > 0 } a ? a[0] : null;
+        public static Collider2D[] OverlapBoxAll(float2 point, float2 size, float angle, int layerMask = AllLayers)
             => Colliders(Native.ServiceStringLarge("p2d.overlapBox", N(point.x, point.y, size.x, size.y, angle), Opt(layerMask)));
-        public static Collider2D? OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask = AllLayers) => OverlapBoxAll(point, size, angle, layerMask) is { Length: > 0 } a ? a[0] : null;
-        public static Collider2D[] OverlapPointAll(Vector2 point, int layerMask = AllLayers)
+        public static Collider2D? OverlapBox(float2 point, float2 size, float angle, int layerMask = AllLayers) => OverlapBoxAll(point, size, angle, layerMask) is { Length: > 0 } a ? a[0] : null;
+        public static Collider2D[] OverlapPointAll(float2 point, int layerMask = AllLayers)
             => Colliders(Native.ServiceStringLarge("p2d.overlapPoint", N(point.x, point.y), Opt(layerMask)));
-        public static Collider2D? OverlapPoint(Vector2 point, int layerMask = AllLayers) => OverlapPointAll(point, layerMask) is { Length: > 0 } a ? a[0] : null;
-        public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        public static Collider2D? OverlapPoint(float2 point, int layerMask = AllLayers) => OverlapPointAll(point, layerMask) is { Length: > 0 } a ? a[0] : null;
+        public static RaycastHit2D CircleCast(float2 origin, float radius, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
             => RaycastHit2D.Parse(Native.ServiceString("p2d.circleCast", N(origin.x, origin.y, radius, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask)));
-        public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        public static RaycastHit2D BoxCast(float2 origin, float2 size, float angle, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
             => RaycastHit2D.Parse(Native.ServiceString("p2d.boxCast", N(origin.x, origin.y, size.x, size.y, angle, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask)));
     }
 }

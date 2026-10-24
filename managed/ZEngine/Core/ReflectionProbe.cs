@@ -11,8 +11,8 @@ namespace ZEngine
     public sealed class ReflectionProbe : Behaviour
     {
         public ReflectionProbeRefresh refreshMode { get => (ReflectionProbeRefresh)Native.GetInt(id, "refreshMode"); set => Native.SetInt(id, "refreshMode", (int)value); }
-        public Vector3 size { get => Native.GetVec3(id, "size"); set => Native.SetVec3(id, "size", value); }
-        public Vector3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
+        public float3 size { get => Native.GetVec3(id, "size"); set => Native.SetVec3(id, "size", value); }
+        public float3 center { get => Native.GetVec3(id, "center"); set => Native.SetVec3(id, "center", value); }
         public Bounds bounds => new(transform.position + center, size);
         public bool boxProjection { get => Native.GetBool(id, "boxProjection"); set => Native.SetBool(id, "boxProjection", value); }
         public float blendDistance { get => Native.GetFloat(id, "blendDistance", 1f); set => Native.SetFloat(id, "blendDistance", value); }

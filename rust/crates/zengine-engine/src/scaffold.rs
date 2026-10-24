@@ -16,7 +16,7 @@ const SPINNER_CS: &str = "using ZEngine;\n\n\
 // Rotates the object continuously. Fields appear in the Inspector.\n\
 public class Spinner : MonoBehaviour\n\
 {\n\
-\x20   public Vector3 degreesPerSecond = new Vector3(0f, 45f, 0f);\n\n\
+\x20   public float3 degreesPerSecond = new float3(0f, 45f, 0f);\n\n\
 \x20   void Update()\n\
 \x20   {\n\
 \x20       transform.Rotate(degreesPerSecond * Time.deltaTime);\n\
@@ -29,7 +29,7 @@ public class Bobbing : MonoBehaviour\n\
 {\n\
 \x20   [Range(0f, 3f)] public float amplitude = 0.5f;\n\
 \x20   public float speed = 2f;\n\n\
-\x20   Vector3 start;\n\n\
+\x20   float3 start;\n\n\
 \x20   void Start()\n\
 \x20   {\n\
 \x20       start = transform.position;\n\
@@ -37,7 +37,7 @@ public class Bobbing : MonoBehaviour\n\
 \x20   }\n\n\
 \x20   void Update()\n\
 \x20   {\n\
-\x20       transform.position = start + Vector3.up * (Mathf.Sin(Time.time * speed) * amplitude);\n\
+\x20       transform.position = start + math.up() * (math.sin(Time.time * speed) * amplitude);\n\
 \x20   }\n\
 }\n";
 
@@ -53,7 +53,7 @@ public class Launcher : MonoBehaviour\n\
 \x20       GameObject ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);\n\
 \x20       ball.name = \"Ball\";\n\
 \x20       ball.transform.position = transform.position + transform.forward * 1.5f;\n\
-\x20       ball.transform.localScale = Vector3.one * ballSize;\n\
+\x20       ball.transform.localScale = new float3(ballSize);\n\
 \x20       Rigidbody rb = ball.AddComponent<Rigidbody>();\n\
 \x20       rb.mass = 2f;\n\
 \x20       rb.AddForce(transform.forward * force, ForceMode.Impulse);\n\
@@ -70,7 +70,7 @@ public class FlyCamera : MonoBehaviour\n\
 \x20   float yaw, pitch;\n\n\
 \x20   void Start()\n\
 \x20   {\n\
-\x20       Vector3 e = transform.eulerAngles;\n\
+\x20       float3 e = transform.eulerAngles;\n\
 \x20       pitch = e.x;\n\
 \x20       yaw = e.y;\n\
 \x20   }\n\n\
@@ -80,12 +80,12 @@ public class FlyCamera : MonoBehaviour\n\
 \x20       {\n\
 \x20           yaw += Input.GetAxis(\"Mouse X\") * lookSensitivity * 10f;\n\
 \x20           pitch -= Input.GetAxis(\"Mouse Y\") * lookSensitivity * 10f;\n\
-\x20           pitch = Mathf.Clamp(pitch, -89f, 89f);\n\
-\x20           transform.eulerAngles = new Vector3(pitch, yaw, 0f);\n\
+\x20           pitch = math.clamp(pitch, -89f, 89f);\n\
+\x20           transform.eulerAngles = new float3(pitch, yaw, 0f);\n\
 \x20       }\n\
-\x20       Vector3 move = transform.right * Input.GetAxisRaw(\"Horizontal\") + transform.forward * Input.GetAxisRaw(\"Vertical\");\n\
-\x20       if (Input.GetKey(KeyCode.E)) move += Vector3.up;\n\
-\x20       if (Input.GetKey(KeyCode.Q)) move -= Vector3.up;\n\
+\x20       float3 move = transform.right * Input.GetAxisRaw(\"Horizontal\") + transform.forward * Input.GetAxisRaw(\"Vertical\");\n\
+\x20       if (Input.GetKey(KeyCode.E)) move += math.up();\n\
+\x20       if (Input.GetKey(KeyCode.Q)) move -= math.up();\n\
 \x20       transform.position += move * (moveSpeed * Time.deltaTime);\n\
 \x20   }\n\
 }\n";

@@ -18,7 +18,7 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <TieredPGO>true</TieredPGO>
     <TieredCompilationQuickJitForLoops>true</TieredCompilationQuickJitForLoops>
-    <NoWarn>$(NoWarn);CS1591;CS0649;CS0169</NoWarn>
+    <NoWarn>$(NoWarn);CS1591;CS0649;CS0169;CS8981</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

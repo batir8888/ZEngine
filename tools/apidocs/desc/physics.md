@@ -1,7 +1,7 @@
 @@ ZEngine.Rigidbody
 # sealed class Rigidbody : Component
 summary: Компонент твёрдого тела 3D-физики: подчиняет объект симуляции (гравитация, силы, столкновения) или, в режиме `isKinematic`, позволяет двигать объект из кода, толкая другие тела.
-remarks: Тело создаётся, только если на том же объекте есть хотя бы один включённый `Collider` (или Terrain); без коллайдера `Rigidbody` не симулируется, `velocity` возвращает `Vector3.zero`, а силы отбрасываются. Коллайдер без `Rigidbody` образует статическое тело. Силы и скорость действуют только на динамическое тело (не `isKinematic`); для кинематического они игнорируются. Изменение `position`/`rotation` у динамического тела телепортирует его и обнуляет линейную и угловую скорость. Силы с режимом `Force`/`Acceleration` действуют один шаг физики, поэтому вызывайте их из `FixedUpdate`. Центр масс для `AddForceAtPosition` и `GetPointVelocity` — это позиция `Transform` (`worldCenterOfMass`), а не вычисленный по форме.
+remarks: Тело создаётся, только если на том же объекте есть хотя бы один включённый `Collider` (или Terrain); без коллайдера `Rigidbody` не симулируется, `velocity` возвращает `float3.zero`, а силы отбрасываются. Коллайдер без `Rigidbody` образует статическое тело. Силы и скорость действуют только на динамическое тело (не `isKinematic`); для кинематического они игнорируются. Изменение `position`/`rotation` у динамического тела телепортирует его и обнуляет линейную и угловую скорость. Силы с режимом `Force`/`Acceleration` действуют один шаг физики, поэтому вызывайте их из `FixedUpdate`. Центр масс для `AddForceAtPosition` и `GetPointVelocity` — это позиция `Transform` (`worldCenterOfMass`), а не вычисленный по форме.
 example: Движение и прыжок
 ```csharp
 using ZEngine;
@@ -23,11 +23,11 @@ public class BallController : MonoBehaviour
 
     void FixedUpdate()
     {
-        var dir = new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
+        var dir = new float3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
         rb.AddForce(dir * moveForce, ForceMode.Force);
         if (jumpRequested)
         {
-            rb.AddForce(Vector3.up * jumpImpulse, ForceMode.Impulse);
+            rb.AddForce(math.up() * jumpImpulse, ForceMode.Impulse);
             jumpRequested = false;
         }
     }
@@ -73,35 +73,35 @@ freezeRotation: true, если вращение заблокировано по 
 continuous: true, если включено непрерывное обнаружение столкновений (быстрые тела не пролетают сквозь тонкую геометрию); по умолчанию false.
 # public RigidbodyConstraints constraints { get; set; }
 constraints: Маска заморозки позиции и вращения по осям (мировые оси для позиции). Значение собирается из отдельных флагов; `freezeRotation` в маске не отражается.
-# public Vector3 velocity { get; set; }
+# public float3 velocity { get; set; }
 velocity: Линейная скорость в единицах в секунду (мировые координаты). Без созданного тела возвращает нулевой вектор; для кинематического тела запись игнорируется.
-# public Vector3 angularVelocity { get; set; }
+# public float3 angularVelocity { get; set; }
 angularVelocity: Угловая скорость в радианах в секунду (мировые оси, вектор оси вращения). Для кинематического тела запись игнорируется.
-# public Vector3 position { get; set; }
+# public float3 position { get; set; }
 position: Позиция тела в мировых координатах; то же, что `transform.position`. Для динамического тела запись телепортирует его и обнуляет скорости.
-# public Quaternion rotation { get; set; }
+# public quaternion rotation { get; set; }
 rotation: Поворот тела в мировых координатах; то же, что `transform.rotation`. Для динамического тела запись телепортирует его и обнуляет скорости.
-# public Vector3 worldCenterOfMass { get; }
+# public float3 worldCenterOfMass { get; }
 worldCenterOfMass: Центр масс в мировых координатах; в текущей реализации равен `transform.position`.
-# public void AddForce(Vector3 force, ForceMode mode = ForceMode.Force)
+# public void AddForce(float3 force, ForceMode mode = ForceMode.Force)
 AddForce: Прикладывает силу к центру тела (мировые оси). Режим `mode` задаёт смысл вектора: `Force` и `Impulse` зависят от массы, `VelocityChange` и `Acceleration` её игнорируют. Для кинематического тела игнорируется.
-# public void AddTorque(Vector3 torque, ForceMode mode = ForceMode.Force)
+# public void AddTorque(float3 torque, ForceMode mode = ForceMode.Force)
 AddTorque: Прикладывает вращающий момент (мировые оси). `Impulse` и `VelocityChange` дают мгновенный угловой импульс, `Force` и `Acceleration` — непрерывный момент; на массу режимы `VelocityChange`/`Acceleration` не пересчитываются.
-# public void MovePosition(Vector3 position)
+# public void MovePosition(float3 position)
 MovePosition: Перемещает тело в указанную мировую позицию, устанавливая `transform.position` немедленно; для кинематического тела так двигать правильно (физика получит скорость от смещения).
-# public void MoveRotation(Quaternion rot)
+# public void MoveRotation(quaternion rot)
 MoveRotation: Поворачивает тело в указанное мировое вращение, устанавливая `transform.rotation` немедленно.
-# public void AddRelativeForce(Vector3 force, ForceMode mode = ForceMode.Force)
+# public void AddRelativeForce(float3 force, ForceMode mode = ForceMode.Force)
 AddRelativeForce: Как `AddForce`, но вектор силы задан в локальных осях тела (поворачивается на `transform.rotation`).
-# public void AddRelativeTorque(Vector3 torque, ForceMode mode = ForceMode.Force)
+# public void AddRelativeTorque(float3 torque, ForceMode mode = ForceMode.Force)
 AddRelativeTorque: Как `AddTorque`, но вектор момента задан в локальных осях тела.
-# public void AddForceAtPosition(Vector3 force, Vector3 position, ForceMode mode = ForceMode.Force)
+# public void AddForceAtPosition(float3 force, float3 position, ForceMode mode = ForceMode.Force)
 AddForceAtPosition: Прикладывает силу в мировой точке: центральную силу плюс момент `Cross(position - worldCenterOfMass, force)`. Режим применяется и к силе, и к моменту.
-# public void AddExplosionForce(float explosionForce, Vector3 explosionPosition, float explosionRadius, float upwardsModifier = 0f, ForceMode mode = ForceMode.Force)
+# public void AddExplosionForce(float explosionForce, float3 explosionPosition, float explosionRadius, float upwardsModifier = 0f, ForceMode mode = ForceMode.Force)
 AddExplosionForce: Отталкивает тело от точки взрыва с линейным затуханием до нуля на `explosionRadius` (за радиусом ничего не происходит; при радиусе 0 затухания нет). `upwardsModifier` добавляется к вертикальной составляющей направления, подбрасывая тело; момент не создаётся.
-# public Vector3 GetPointVelocity(Vector3 worldPoint)
+# public float3 GetPointVelocity(float3 worldPoint)
 GetPointVelocity: Возвращает скорость точки тела, заданной в мировых координатах (линейная скорость плюс вклад вращения).
-# public Vector3 GetRelativePointVelocity(Vector3 relativePoint)
+# public float3 GetRelativePointVelocity(float3 relativePoint)
 GetRelativePointVelocity: Возвращает скорость точки тела, заданной в локальных координатах объекта.
 
 @@ ZEngine.Collider
@@ -145,9 +145,9 @@ summary: Коллайдер в форме прямоугольного пара�
 members:
 # public BoxCollider()
 .ctor: Создаёт коллайдер-параллелепипед размером (1, 1, 1).
-# public Vector3 center { get; set; }
+# public float3 center { get; set; }
 center: Центр коробки в локальных координатах объекта (по умолчанию нулевой).
-# public Vector3 size { get; set; }
+# public float3 size { get; set; }
 size: Размер коробки по трём осям в локальных единицах (по умолчанию (1, 1, 1)); умножается на мировой масштаб объекта.
 
 @@ ZEngine.SphereCollider
@@ -201,7 +201,7 @@ public class Walker : MonoBehaviour
 
     void Update()
     {
-        Vector3 move = new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical")) * speed;
+        float3 move = new float3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical")) * speed;
 
         if (cc.isGrounded)
         {
@@ -227,7 +227,7 @@ members:
 height: Полная высота капсулы в локальных единицах (по умолчанию 2); умножается на масштаб по Y.
 # public float radius { get; set; }
 radius: Радиус капсулы (по умолчанию 0.5); умножается на большую из компонент масштаба X и Z.
-# public Vector3 center { get; set; }
+# public float3 center { get; set; }
 center: Центр капсулы в локальных координатах объекта (по умолчанию ноль); изменение пересоздаёт капсулу на следующем шаге физики.
 # public CollisionFlags collisionFlags { get; }
 collisionFlags: Флаги касаний последнего `Move` (или `SimpleMove`) этого контроллера.
@@ -239,11 +239,11 @@ stepOffset: Максимальная высота ступени, которую
 skinWidth: Толщина «кожи» контакта (по умолчанию 0.05); изменение пересоздаёт контроллер, но на результат `Move` в текущей реализации не влияет.
 # public bool isGrounded { get; }
 isGrounded: true, если после последнего `Move`/`SimpleMove` контроллер стоит на поверхности с допустимым уклоном; до первого движения — false.
-# public Vector3 velocity { get; }
+# public float3 velocity { get; }
 velocity: Фактическая скорость контроллера за последний `Move`: смещение, делённое на 1/60 с (а не на реальный `deltaTime`).
-# public CollisionFlags Move(Vector3 motion)
+# public CollisionFlags Move(float3 motion)
 Move: Двигает контроллер на смещение `motion` (в мировых единицах за этот вызов, не скорость) со скольжением по препятствиям; сразу обновляет `transform.position`. Возвращает флаги касаний (`Sides`, `Above`, `Below`); `None` и никакого движения, если контроллер выключен или объект неактивен.
-# public bool SimpleMove(Vector3 speed)
+# public bool SimpleMove(float3 speed)
 SimpleMove: Двигает контроллер по горизонтали со скоростью `speed` (единиц/с; компонента Y игнорируется), добавляя смещение `gravity * deltaTime` за вызов без накопления вертикальной скорости. Возвращает `isGrounded`.
 
 @@ ZEngine.Joint
@@ -349,7 +349,7 @@ public class Sensors : MonoBehaviour
     {
         // Земля под ногами: короткий луч вниз, только слой Default.
         int ground = LayerMask.GetMask("Default");
-        bool grounded = Physics.Raycast(transform.position, Vector3.down, 1.1f, ground);
+        bool grounded = Physics.Raycast(transform.position, math.down(), 1.1f, ground);
 
         // Все коллайдеры в радиусе 5 (триггеры учитываем).
         Collider[] near = Physics.OverlapSphere(transform.position, 5f, Physics.DefaultRaycastLayers, true);
@@ -364,54 +364,54 @@ public class Sensors : MonoBehaviour
 members:
 # public const int DefaultRaycastLayers = -1
 DefaultRaycastLayers: Маска слоёв по умолчанию (-1): учитываются все слои, включая `Ignore Raycast`.
-# public static Vector3 gravity { get; set; }
+# public static float3 gravity { get; set; }
 gravity: Вектор гравитации мира в единицах/с² (по умолчанию (0, −9.81, 0)); можно менять во время игры.
-# public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance = Infinityf)
-# public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance = Infinityf)
-# public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, bool queryTriggers = false)
+# public static bool Raycast(float3 origin, float3 direction, out RaycastHit hit, float maxDistance = Infinityf)
+# public static bool Raycast(float3 origin, float3 direction, float maxDistance = Infinityf)
+# public static bool Raycast(float3 origin, float3 direction, float maxDistance, int layerMask, bool queryTriggers = false)
 # public static bool Raycast(Ray ray, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
-# public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
+# public static bool Raycast(float3 origin, float3 direction, out RaycastHit hit, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
 # public static bool Raycast(Ray ray, out RaycastHit hit, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
-# public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hit, float maxDistance, int layerMask, bool queryTriggers = false)
+# public static bool Raycast(float3 origin, float3 direction, out RaycastHit hit, float maxDistance, int layerMask, bool queryTriggers = false)
 # public static bool Raycast(Ray ray, out RaycastHit hit, float maxDistance = Infinityf)
 # public static bool Raycast(Ray ray, out RaycastHit hit, float maxDistance, int layerMask, bool queryTriggers = false)
 Raycast: Пускает луч и сообщает, есть ли попадание. Перегрузки: с `out RaycastHit hit` возвращают данные ближайшего попадания; без `hit` — только `bool`; принимают `Ray` или пару `origin`/`direction`, `maxDistance`, `layerMask`, а триггеры задаются либо `bool queryTriggers`, либо `QueryTriggerInteraction` (только `Collide` включает триггеры). Без `layerMask` проверяются все слои.
 # public static RaycastHit[] RaycastAll(Ray ray, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
-# public static RaycastHit[] RaycastAll(Vector3 origin, Vector3 direction, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static RaycastHit[] RaycastAll(float3 origin, float3 direction, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 # public static RaycastHit[] RaycastAll(Ray ray, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 RaycastAll: Возвращает все попадания луча (ближайшее на каждый объект), отсортированные по расстоянию; пустой массив при промахе. Принимает `Ray` либо `origin`/`direction`; триггеры — `bool` или `QueryTriggerInteraction`.
 # public static bool SphereCast(Ray ray, float radius, out RaycastHit hit, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
-# public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out RaycastHit hit, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static bool SphereCast(float3 origin, float radius, float3 direction, out RaycastHit hit, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 SphereCast: Протягивает сферу радиуса `radius` вдоль луча и возвращает ближайшее попадание (`hit.distance` — путь центра сферы, `hit.point` — точка касания). Перегрузки принимают `Ray` или `origin` + `direction`. Вне Play всегда false.
-# public static Collider[] OverlapSphere(Vector3 position, float radius, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
-# public static Collider[] OverlapSphere(Vector3 center, float radius, int layerMask = -1, bool queryTriggers = false)
+# public static Collider[] OverlapSphere(float3 position, float radius, int layerMask, QueryTriggerInteraction queryTriggerInteraction)
+# public static Collider[] OverlapSphere(float3 center, float radius, int layerMask = -1, bool queryTriggers = false)
 OverlapSphere: Возвращает коллайдеры, пересекающие сферу (по одному на объект, порядок не связан с расстоянием, максимум 64). Перегрузка с `QueryTriggerInteraction` вместо `bool queryTriggers`.
-# public static bool CheckSphere(Vector3 center, float radius, int layerMask = -1, bool queryTriggers = false)
+# public static bool CheckSphere(float3 center, float radius, int layerMask = -1, bool queryTriggers = false)
 CheckSphere: Возвращает true, если сферу пересекает хотя бы один коллайдер выбранных слоёв.
-# public static Collider[] OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion? orientation = default, int layerMask = -1, bool queryTriggers = false)
+# public static Collider[] OverlapBox(float3 center, float3 halfExtents, quaternion? orientation = default, int layerMask = -1, bool queryTriggers = false)
 OverlapBox: Возвращает коллайдеры, пересекающие коробку с центром `center`, половинными размерами `halfExtents` и ориентацией `orientation` (null — без поворота); максимум 64.
-# public static bool Linecast(Vector3 start, Vector3 end, out RaycastHit hit, int layerMask = -1, bool queryTriggers = false)
-# public static bool Linecast(Vector3 start, Vector3 end, int layerMask = -1, bool queryTriggers = false)
+# public static bool Linecast(float3 start, float3 end, out RaycastHit hit, int layerMask = -1, bool queryTriggers = false)
+# public static bool Linecast(float3 start, float3 end, int layerMask = -1, bool queryTriggers = false)
 Linecast: Проверяет отрезок от `start` до `end`: true, если на нём есть коллайдер; перегрузка с `out RaycastHit` возвращает ближайшее попадание. При `start == end` всегда false.
-# public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, out RaycastHit hit, Quaternion? orientation = default, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static bool BoxCast(float3 center, float3 halfExtents, float3 direction, out RaycastHit hit, quaternion? orientation = default, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 BoxCast: Протягивает коробку (`center`, `halfExtents`, `orientation`) вдоль `direction` и возвращает ближайшее попадание. Порядок аргументов: `direction` и `out hit` идут перед `orientation` (отличается от Unity).
-# public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, out RaycastHit hit, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static bool CapsuleCast(float3 point1, float3 point2, float radius, float3 direction, out RaycastHit hit, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 CapsuleCast: Протягивает капсулу, заданную центрами полусфер `point1`, `point2` и радиусом, вдоль `direction`; возвращает ближайшее попадание.
-# public static bool CheckBox(Vector3 center, Vector3 halfExtents, Quaternion? orientation = default, int layerMask = -1, bool queryTriggers = false)
+# public static bool CheckBox(float3 center, float3 halfExtents, quaternion? orientation = default, int layerMask = -1, bool queryTriggers = false)
 CheckBox: Возвращает true, если коробку пересекает хотя бы один коллайдер выбранных слоёв.
-# public static bool CheckCapsule(Vector3 start, Vector3 end, float radius, int layerMask = -1, bool queryTriggers = false)
+# public static bool CheckCapsule(float3 start, float3 end, float radius, int layerMask = -1, bool queryTriggers = false)
 CheckCapsule: Возвращает true, если капсулу (центры полусфер `start`, `end`, радиус) пересекает хотя бы один коллайдер выбранных слоёв.
-# public static Collider[] OverlapCapsule(Vector3 point0, Vector3 point1, float radius, int layerMask = -1, bool queryTriggers = false)
+# public static Collider[] OverlapCapsule(float3 point0, float3 point1, float radius, int layerMask = -1, bool queryTriggers = false)
 OverlapCapsule: Возвращает коллайдеры, пересекающие капсулу с центрами полусфер `point0`, `point1` и радиусом `radius` (по одному на объект, максимум 256).
-# public static int OverlapSphereNonAlloc(Vector3 position, float radius, Collider[] results, int layerMask = -1, bool queryTriggers = false)
+# public static int OverlapSphereNonAlloc(float3 position, float radius, Collider[] results, int layerMask = -1, bool queryTriggers = false)
 OverlapSphereNonAlloc: Записывает пересекающие сферу коллайдеры в `results` и возвращает их число; лишние сверх длины массива отбрасываются. Внутри всё равно выделяет временный массив.
 # public static int RaycastNonAlloc(Ray ray, RaycastHit[] results, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 RaycastNonAlloc: Записывает попадания луча в `results` (по возрастанию расстояния) и возвращает их число; лишние сверх длины массива отбрасываются.
-# public static RaycastHit[] SphereCastAll(Vector3 origin, float radius, Vector3 direction, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static RaycastHit[] SphereCastAll(float3 origin, float radius, float3 direction, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 SphereCastAll: Возвращает все попадания развёртки сферы (ближайшее на объект), по возрастанию расстояния, максимум 256.
-# public static RaycastHit[] BoxCastAll(Vector3 center, Vector3 halfExtents, Vector3 direction, Quaternion? orientation = default, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static RaycastHit[] BoxCastAll(float3 center, float3 halfExtents, float3 direction, quaternion? orientation = default, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 BoxCastAll: Возвращает все попадания развёртки коробки (ближайшее на объект), по возрастанию расстояния, максимум 256.
-# public static RaycastHit[] CapsuleCastAll(Vector3 point1, Vector3 point2, float radius, Vector3 direction, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
+# public static RaycastHit[] CapsuleCastAll(float3 point1, float3 point2, float radius, float3 direction, float maxDistance = Infinityf, int layerMask = -1, bool queryTriggers = false)
 CapsuleCastAll: Возвращает все попадания развёртки капсулы (ближайшее на объект), по возрастанию расстояния, максимум 256.
 # public static void RaycastBatch(ReadOnlySpan<RaycastCommand> commands, Span<RaycastHit> results)
 RaycastBatch: Выполняет набор лучей и записывает ближайшее попадание команды `i` в `results[i]` (`default`, если попадания нет); обрабатывается минимум из длин обоих массивов, выполняется последовательно.
@@ -421,9 +421,9 @@ RaycastBatch: Выполняет набор лучей и записывает �
 summary: Результат запроса `Physics.Raycast` и аналогов: точка, нормаль, расстояние и объект попадания.
 remarks: Это структура: при промахе запросы записывают `default` (нулевые векторы, `gameObject == null`). `collider` и `rigidbody` находятся по объекту попадания: `collider` — первый `Collider` объекта (при нескольких коллайдерах не обязательно тот, в который попал луч), `rigidbody` — `Rigidbody` того же объекта (не родителя). У попавшего в `CharacterController` `collider` — сам контроллер; у попавшего в Terrain `collider` равен null, а `gameObject` задан.
 members:
-# public Vector3 point
+# public float3 point
 point: Точка попадания в мировых координатах.
-# public Vector3 normal
+# public float3 normal
 normal: Нормаль поверхности в точке попадания (мировые координаты).
 # public float distance
 distance: Расстояние от начала луча (для развёрток — путь формы) до попадания.
@@ -440,11 +440,11 @@ rigidbody: `Rigidbody` объекта попадания; null, если его 
 # struct RaycastCommand
 summary: Описание одного луча для пакетного запроса `Physics.RaycastBatch`.
 members:
-# public RaycastCommand(Vector3 from, Vector3 direction, float distance = Infinityf, int layerMask = -1)
+# public RaycastCommand(float3 from, float3 direction, float distance = Infinityf, int layerMask = -1)
 .ctor: Создаёт команду луча; `distance` по умолчанию бесконечно, `layerMask` — `Physics.DefaultRaycastLayers`, `queryTriggers` — false.
-# public Vector3 from
+# public float3 from
 from: Начало луча в мировых координатах.
-# public Vector3 direction
+# public float3 direction
 direction: Направление луча (нормализуется при выполнении).
 # public float distance
 distance: Максимальная длина луча; бесконечность или значение `<= 0` означает 100 000 единиц.
@@ -467,7 +467,7 @@ public class ImpactDamage : MonoBehaviour
 
     void OnCollisionEnter(Collision collision)
     {
-        float speed = collision.relativeVelocity.magnitude;
+        float speed = math.length(collision.relativeVelocity);
         if (speed < threshold) return;
 
         Debug.Log($"Сильный удар ({speed:F1}) об {collision.gameObject.name}");
@@ -485,7 +485,7 @@ transform: `Transform` другого объекта.
 collider: Первый `Collider` другого объекта; null, если коллайдеров нет.
 # public Rigidbody? rigidbody { get; }
 rigidbody: `Rigidbody` другого объекта; null, если его нет.
-# public Vector3 relativeVelocity { get; }
+# public float3 relativeVelocity { get; }
 relativeVelocity: Относительная скорость тел в момент контакта (для сильного удара — вдоль нормали).
 # public ContactPoint[] contacts { get; }
 contacts: Точки контакта; в текущей реализации не более одной (пустой массив, если данных нет).
@@ -494,9 +494,9 @@ contacts: Точки контакта; в текущей реализации н
 # struct ContactPoint
 summary: Точка контакта двух коллайдеров: положение и нормаль.
 members:
-# public Vector3 point
+# public float3 point
 point: Точка контакта в мировых координатах.
-# public Vector3 normal
+# public float3 normal
 normal: Нормаль контакта (мировые координаты); направлена от получателя сообщения к другому объекту.
 
 @@ ZEngine.ForceMode
@@ -576,12 +576,12 @@ public class Sensors2D : MonoBehaviour
     {
         // Земля под ногами: луч вниз, исключая слой самого объекта.
         int mask = ~(1 << gameObject.layer);
-        RaycastHit2D ground = Physics2D.Raycast(transform.position, Vector2.down, 0.6f, mask);
+        RaycastHit2D ground = Physics2D.Raycast(transform.position.xy, new float2(0f, -1f), 0.6f, mask);
         if (ground)
             Debug.Log($"Стоим на {ground.collider.gameObject.name}, нормаль {ground.normal}");
 
         // Ближайший коллайдер в радиусе 3.
-        Collider2D enemy = Physics2D.OverlapCircle(transform.position, 3f);
+        Collider2D enemy = Physics2D.OverlapCircle(transform.position.xy, 3f);
         if (enemy != null) Debug.Log($"Рядом {enemy.gameObject.name}");
     }
 }
@@ -593,29 +593,29 @@ DefaultRaycastLayers: Маска слоёв по умолчанию для лу�
 AllLayers: Маска, включающая все слои (-1); значение по умолчанию у `Overlap*`.
 # public static bool queriesHitTriggers { get; set; }
 queriesHitTriggers: true, если запросы попадают в триггер-коллайдеры; по умолчанию false. Статическая настройка, действует на все запросы.
-# public static Vector2 gravity { get; set; }
+# public static float2 gravity { get; set; }
 gravity: Гравитация 2D-мира в единицах/с² (по умолчанию (0, −9.81)); запись обновляет и текущий мир, и значение в настройках проекта.
-# public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance = Infinityf, int layerMask = -5)
+# public static RaycastHit2D Raycast(float2 origin, float2 direction, float distance = Infinityf, int layerMask = -5)
 Raycast: Пускает луч и возвращает ближайшее попадание; при промахе — `default` (приводится к false).
-# public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance = Infinityf, int layerMask = -5)
+# public static RaycastHit2D[] RaycastAll(float2 origin, float2 direction, float distance = Infinityf, int layerMask = -5)
 RaycastAll: Возвращает все попадания луча (одно на коллайдер, ближайшее) по возрастанию расстояния; пустой массив при промахе.
-# public static RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask = -5)
+# public static RaycastHit2D Linecast(float2 start, float2 end, int layerMask = -5)
 Linecast: Проверяет отрезок от `start` до `end` и возвращает ближайшее попадание; при `start == end` — промах.
-# public static Collider2D[] OverlapCircleAll(Vector2 point, float radius, int layerMask = -1)
+# public static Collider2D[] OverlapCircleAll(float2 point, float radius, int layerMask = -1)
 OverlapCircleAll: Возвращает все коллайдеры, пересекающие круг (по одному на объект — первый `Collider2D` объекта).
-# public static Collider2D? OverlapCircle(Vector2 point, float radius, int layerMask = -1)
+# public static Collider2D? OverlapCircle(float2 point, float radius, int layerMask = -1)
 OverlapCircle: Возвращает один коллайдер из пересекающих круг (не обязательно ближайший) или null.
-# public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle, int layerMask = -1)
+# public static Collider2D[] OverlapBoxAll(float2 point, float2 size, float angle, int layerMask = -1)
 OverlapBoxAll: Возвращает все коллайдеры, пересекающие прямоугольник с центром `point`, полным размером `size`, повёрнутый на `angle` градусов вокруг Z.
-# public static Collider2D? OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask = -1)
+# public static Collider2D? OverlapBox(float2 point, float2 size, float angle, int layerMask = -1)
 OverlapBox: Возвращает один коллайдер из пересекающих прямоугольник или null.
-# public static Collider2D[] OverlapPointAll(Vector2 point, int layerMask = -1)
+# public static Collider2D[] OverlapPointAll(float2 point, int layerMask = -1)
 OverlapPointAll: Возвращает все коллайдеры, содержащие точку `point`.
-# public static Collider2D? OverlapPoint(Vector2 point, int layerMask = -1)
+# public static Collider2D? OverlapPoint(float2 point, int layerMask = -1)
 OverlapPoint: Возвращает один коллайдер, содержащий точку, или null.
-# public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance = Infinityf, int layerMask = -5)
+# public static RaycastHit2D CircleCast(float2 origin, float radius, float2 direction, float distance = Infinityf, int layerMask = -5)
 CircleCast: Протягивает круг радиуса `radius` вдоль `direction` и возвращает ближайшее попадание (`distance` — путь центра круга).
-# public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance = Infinityf, int layerMask = -5)
+# public static RaycastHit2D BoxCast(float2 origin, float2 size, float angle, float2 direction, float distance = Infinityf, int layerMask = -5)
 BoxCast: Протягивает прямоугольник (`size`, `angle` в градусах) вдоль `direction` и возвращает ближайшее попадание.
 
 @@ ZEngine.Rigidbody2D
@@ -637,10 +637,10 @@ public class Mover2D : MonoBehaviour
     void FixedUpdate()
     {
         // Горизонтальная скорость задаётся напрямую, вертикальная остаётся от физики.
-        rb.velocity = new Vector2(Input.GetAxis("Horizontal") * speed, rb.velocity.y);
+        rb.velocity = new float2(Input.GetAxis("Horizontal") * speed, rb.velocity.y);
 
-        if (Input.GetKey(KeyCode.Space) && Mathf.Abs(rb.velocity.y) < 0.01f)
-            rb.AddForce(Vector2.up * jumpImpulse, ForceMode2D.Impulse);
+        if (Input.GetKey(KeyCode.Space) && math.abs(rb.velocity.y) < 0.01f)
+            rb.AddForce(new float2(0f, 1f) * jumpImpulse, ForceMode2D.Impulse);
     }
 }
 ```
@@ -665,21 +665,21 @@ freezeRotation: true, если вращение тела вокруг Z забл
 simulated: true, если тело участвует в симуляции (по умолчанию true); при false тело не создаётся (силы и скорость не действуют), а коллайдеры объекта остаются в мире как статические.
 # public CollisionDetectionMode2D collisionDetectionMode { get; set; }
 collisionDetectionMode: Режим обнаружения столкновений: `Discrete` или `Continuous` (для быстрых тел, не пролетающих сквозь тонкие коллайдеры).
-# public Vector2 velocity { get; set; }
+# public float2 velocity { get; set; }
 velocity: Линейная скорость в единицах/с. Запись немедленно меняет скорость тела.
 # public float angularVelocity { get; set; }
 angularVelocity: Угловая скорость в градусах/с.
-# public Vector2 position { get; }
+# public float2 position { get; }
 position: Позиция тела (XY) в мировых координатах; только чтение, берётся из `Transform`.
 # public float rotation { get; }
 rotation: Угол поворота вокруг Z в градусах; только чтение, берётся из `transform.eulerAngles.z`.
-# public void AddForce(Vector2 force, ForceMode2D mode = ForceMode2D.Force)
+# public void AddForce(float2 force, ForceMode2D mode = ForceMode2D.Force)
 AddForce: Прикладывает силу к центру тела; `ForceMode2D.Force` действует непрерывно, `Impulse` — мгновенно (зависят от массы). Вне Play игнорируется.
-# public void AddForceAtPosition(Vector2 force, Vector2 position, ForceMode2D mode = ForceMode2D.Force)
+# public void AddForceAtPosition(float2 force, float2 position, ForceMode2D mode = ForceMode2D.Force)
 AddForceAtPosition: Прикладывает силу в мировой точке `position`, создавая и линейное, и вращательное воздействие.
 # public void AddTorque(float torque, ForceMode2D mode = ForceMode2D.Force)
 AddTorque: Прикладывает вращающий момент вокруг Z (`Force` — непрерывный, `Impulse` — мгновенный).
-# public void MovePosition(Vector2 position)
+# public void MovePosition(float2 position)
 MovePosition: Задаёт телу скорость, при которой оно за 1/50 с придёт в позицию `position`; предназначен для кинематических тел (толкает динамические).
 # public void MoveRotation(float angle)
 MoveRotation: Поворачивает тело к углу `angle` (градусы) аналогично `MovePosition`.
@@ -716,7 +716,7 @@ public class OneWayPlatform : MonoBehaviour
 members:
 # public Collider2D()
 .ctor: Создаёт компонент; создавайте через `AddComponent` конкретного наследника.
-# public Vector2 offset { get; set; }
+# public float2 offset { get; set; }
 offset: Смещение формы коллайдера от центра объекта в локальных координатах.
 # public bool isTrigger { get; set; }
 isTrigger: true, если коллайдер — триггер (сообщения `OnTriggerEnter2D`/`OnTriggerExit2D`, без физического отклика).
@@ -737,7 +737,7 @@ summary: Коллайдер 2D в форме прямоугольника.
 members:
 # public BoxCollider2D()
 .ctor: Создаёт прямоугольный коллайдер размером (1, 1).
-# public Vector2 size { get; set; }
+# public float2 size { get; set; }
 size: Ширина и высота прямоугольника в локальных единицах (по умолчанию (1, 1)).
 # public float edgeRadius { get; set; }
 edgeRadius: Радиус скругления углов (по умолчанию 0); увеличивает размер формы на эту величину по краям.
@@ -757,7 +757,7 @@ summary: Коллайдер 2D в форме капсулы (прямоугол�
 members:
 # public CapsuleCollider2D()
 .ctor: Создаёт вертикальную капсулу размером (0.5, 1).
-# public Vector2 size { get; set; }
+# public float2 size { get; set; }
 size: Размеры капсулы (по умолчанию (0.5, 1)): для `Vertical` X — диаметр, Y — полная длина; для `Horizontal` — наоборот.
 # public CapsuleDirection2D direction { get; set; }
 direction: Ориентация капсулы: `Vertical` или `Horizontal`.
@@ -794,7 +794,7 @@ summary: Базовый класс 2D-коллайдеров, форма кот�
 members:
 # protected PointsCollider2D()
 .ctor: Защищённый конструктор; создавайте `PolygonCollider2D` или `EdgeCollider2D` через `AddComponent`.
-# public Vector2[] points { get; set; }
+# public float2[] points { get; set; }
 points: Вершины в локальных координатах объекта (смещение `offset` добавляется отдельно). Геттер возвращает копию: после изменения массива присвойте его обратно. Присваивание заменяет форму целиком.
 
 @@ ZEngine.Collision2D
@@ -814,7 +814,7 @@ public class FallDamage2D : MonoBehaviour
         ContactPoint2D contact = collision.GetContact(0);
         // Нормаль смотрит от другого объекта к нам: вверх означает приземление на пол.
         bool landedOnGround = contact.normal.y > 0.7f;
-        float impact = collision.relativeVelocity.magnitude;
+        float impact = math.length(collision.relativeVelocity);
         if (landedOnGround && impact > 8f)
             Debug.Log($"Урон от падения: {impact:F1}, точка {contact.point}");
     }
@@ -829,7 +829,7 @@ transform: `Transform` другого объекта.
 collider: Первый `Collider2D` другого объекта; null, если коллайдеров нет.
 # public Rigidbody2D? rigidbody { get; }
 rigidbody: `Rigidbody2D`, к которому прикреплён коллайдер другого объекта (на нём или предках); null для статических коллайдеров.
-# public Vector2 relativeVelocity { get; }
+# public float2 relativeVelocity { get; }
 relativeVelocity: Относительная скорость тел в момент контакта.
 # public ContactPoint2D[] contacts { get; }
 contacts: Точки контакта; в текущей реализации не более одной.
@@ -842,9 +842,9 @@ GetContact: Возвращает точку контакта по индексу
 # struct ContactPoint2D
 summary: Точка контакта двух 2D-коллайдеров: положение и нормаль.
 members:
-# public Vector2 point
+# public float2 point
 point: Точка контакта в мировых координатах.
-# public Vector2 normal
+# public float2 normal
 normal: Нормаль контакта; направлена от другого объекта к получателю сообщения.
 
 @@ ZEngine.RaycastHit2D
@@ -852,9 +852,9 @@ normal: Нормаль контакта; направлена от другог�
 summary: Результат 2D-запроса (`Physics2D.Raycast`, `Linecast`, `CircleCast`, `BoxCast`): точка, нормаль, расстояние и коллайдер.
 remarks: Приводится к `bool` неявно: `if (Physics2D.Raycast(...))` истинно при попадании. При промахе структура равна `default`: `collider == null`, векторы и числа нулевые.
 members:
-# public Vector2 point
+# public float2 point
 point: Точка попадания в мировых координатах.
-# public Vector2 normal
+# public float2 normal
 normal: Нормаль поверхности в точке попадания.
 # public float distance
 distance: Расстояние от начала запроса до попадания в мировых единицах.
@@ -885,7 +885,7 @@ public class RopeLink : MonoBehaviour
     {
         var hinge = gameObject.AddComponent<HingeJoint2D>();
         hinge.connectedBody = previous;
-        hinge.anchor = new Vector2(-0.5f, 0f);      // крепление на левом краю звена
+        hinge.anchor = new float2(-0.5f, 0f);      // крепление на левом краю звена
         hinge.autoConfigureConnectedAnchor = true;  // точка на соседнем теле подберётся сама
         hinge.useLimits = true;
         hinge.limits = new JointAngleLimits2D { min = -30f, max = 30f };
@@ -897,9 +897,9 @@ members:
 .ctor: Защищённый конструктор; создавайте конкретные суставы через `AddComponent`.
 # public Rigidbody2D? connectedBody { get; set; }
 connectedBody: Присоединённое тело; null закрепляет второй конец в мире.
-# public Vector2 anchor { get; set; }
+# public float2 anchor { get; set; }
 anchor: Точка крепления на теле этого объекта в локальных координатах.
-# public Vector2 connectedAnchor { get; set; }
+# public float2 connectedAnchor { get; set; }
 connectedAnchor: Точка крепления на присоединённом теле (в его локальных координатах) или, без `connectedBody`, в мировых координатах; используется при `autoConfigureConnectedAnchor` равном false.
 # public bool autoConfigureConnectedAnchor { get; set; }
 autoConfigureConnectedAnchor: true, если точка на втором теле подбирается автоматически под `anchor` (по умолчанию true).

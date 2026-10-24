@@ -14,7 +14,7 @@ public class ClickToMove : MonoBehaviour
     void Update()
     {
         Camera cam = Camera.main!;
-        Vector3 screen = cam.WorldToScreenPoint(transform.position);   // мир → экран
+        float3 screen = cam.WorldToScreenPoint(transform.position);   // мир → экран
         if (Input.GetMouseButtonDown(0))
         {
             Ray ray = cam.ScreenPointToRay(Input.mousePosition);
@@ -129,7 +129,7 @@ public class HeroAnimation : MonoBehaviour
 
     void Update()
     {
-        anim.SetFloat("speed", Mathf.Abs(Input.GetAxis("Vertical")));
+        anim.SetFloat("speed", math.abs(Input.GetAxis("Vertical")));
         if (Input.GetKeyDown(KeyCode.Space)) anim.SetTrigger("jump");
         anim.SetLayerWeight(1, 0.5f);                  // слои
         anim.Play("Wave", 1, 0);

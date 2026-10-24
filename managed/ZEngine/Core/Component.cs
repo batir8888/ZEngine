@@ -254,9 +254,9 @@ namespace ZEngine
         public bool usePhysicalProperties { get => Native.GetBool(id, "physicalCamera"); set => Native.SetBool(id, "physicalCamera", value); }
         // Millimetres.
         public float focalLength { get => Native.GetFloat(id, "focalLength", 50f); set => Native.SetFloat(id, "focalLength", value); }
-        public Vector2 sensorSize { get => Native.GetVec2(id, "sensorSize"); set => Native.SetVec2(id, "sensorSize", value); }
+        public float2 sensorSize { get => Native.GetVec2(id, "sensorSize"); set => Native.SetVec2(id, "sensorSize", value); }
         // Image centre offset in fractions of the sensor.
-        public Vector2 lensShift { get => Native.GetVec2(id, "lensShift"); set => Native.SetVec2(id, "lensShift", value); }
+        public float2 lensShift { get => Native.GetVec2(id, "lensShift"); set => Native.SetVec2(id, "lensShift", value); }
         public GateFitMode gateFit { get => (GateFitMode)Native.GetInt(id, "gateFit", 2); set => Native.SetInt(id, "gateFit", (int)value); }
         // f-number; with the focus distance it sets the depth of field of the camera's post-processing.
         public float aperture { get => Native.GetFloat(id, "aperture", 16f); set => Native.SetFloat(id, "aperture", value); }
@@ -268,9 +268,9 @@ namespace ZEngine
         public enum GateFitMode { None = 0, Vertical = 1, Horizontal = 2, Fill = 3, Overscan = 4 }
 
         public static float FocalLengthToFieldOfView(float focalLength, float sensorSize)
-            => 2f * MathF.Atan(sensorSize / (2f * MathF.Max(focalLength, 1e-4f))) * Mathf.Rad2Deg;
+            => 2f * MathF.Atan(sensorSize / (2f * MathF.Max(focalLength, 1e-4f))) * math.TODEGREES;
         public static float FieldOfViewToFocalLength(float fieldOfView, float sensorSize)
-            => sensorSize / (2f * MathF.Tan(Math.Clamp(fieldOfView, 1e-3f, 179.9f) * Mathf.Deg2Rad * 0.5f));
+            => sensorSize / (2f * MathF.Tan(Math.Clamp(fieldOfView, 1e-3f, 179.9f) * math.TORADIANS * 0.5f));
 
         // Draws the camera into its target with the next frame, also when the camera is disabled (render on demand).
         public void Render() => Native.Service("render.cameraRender", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -294,7 +294,7 @@ namespace ZEngine
         // Normal-offset scale of spot and point shadows in shadow-map texels.
         public float shadowBias { get => Native.GetFloat(id, "shadowBias", 1f); set => Native.SetFloat(id, "shadowBias", value); }
         // Area lights: width and height (Rectangle) or radius in x (Disc).
-        public Vector2 areaSize { get => Native.GetVec2(id, "areaSize"); set => Native.SetVec2(id, "areaSize", value); }
+        public float2 areaSize { get => Native.GetVec2(id, "areaSize"); set => Native.SetVec2(id, "areaSize", value); }
         // Soft shadows (realtime and baked): radius of a point or spot light, angular diameter (degrees) of a
         // directional light; 0 keeps them hard.
         public float shadowRadius { get => Native.GetFloat(id, "shadowRadius"); set => Native.SetFloat(id, "shadowRadius", value); }

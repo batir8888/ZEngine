@@ -75,7 +75,7 @@ const MOVER_CS: &str = r#"using ZEngine;
 public class BenchMover : MonoBehaviour
 {
     public float speed = 45f;
-    Vector3 start;
+    float3 start;
 
     void Start() { start = transform.position; }
 
@@ -83,7 +83,7 @@ public class BenchMover : MonoBehaviour
     {
         transform.Rotate(0, speed * Time.deltaTime, 0);
         var p = start;
-        p.y += Mathf.Sin(Time.time * 2f + start.x * 0.3f) * 0.5f;
+        p.y += math.sin(Time.time * 2f + start.x * 0.3f) * 0.5f;
         transform.position = p;
     }
 }
@@ -116,7 +116,7 @@ public class BenchGizmo : MonoBehaviour
     public float size = 1f;
     public Color tint = Color.cyan;
     void Update() { transform.Rotate(0, 30f * Time.deltaTime, 0); }
-    void OnDrawGizmos() { Gizmos.color = tint; Gizmos.DrawWireCube(transform.position, Vector3.one * size); }
+    void OnDrawGizmos() { Gizmos.color = tint; Gizmos.DrawWireCube(transform.position, new float3(1f) * size); }
     void OnDrawGizmosSelected() { Gizmos.DrawWireSphere(transform.position, size); }
 }
 "#;

@@ -54,7 +54,7 @@ namespace ZEngine
             return GameObject.FromId(cloneId);
         }
 
-        public static GameObject? Instantiate(GameObject original, Vector3 position, Quaternion rotation, Transform? parent = null)
+        public static GameObject? Instantiate(GameObject original, float3 position, quaternion rotation, Transform? parent = null)
         {
             GameObject? clone = Instantiate(original, parent);
             if (clone != null)
@@ -73,7 +73,7 @@ namespace ZEngine
             GameObject? clone = Instantiate(original.gameObject, parent);
             return clone?.GetComponent(original.GetType()) as T;
         }
-        public static T? Instantiate<T>(T original, Vector3 position, Quaternion rotation, Transform? parent = null) where T : Component
+        public static T? Instantiate<T>(T original, float3 position, quaternion rotation, Transform? parent = null) where T : Component
         {
             T? clone = Instantiate(original, parent);
             if (clone != null)

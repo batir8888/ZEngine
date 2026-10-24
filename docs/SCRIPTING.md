@@ -26,19 +26,19 @@ public class Mover : MonoBehaviour
 {
     [Header("Движение")]
     [Range(0f, 20f)] public float speed = 5f;      // поле видно в Inspector
-    public Vector3 direction = Vector3.forward;
+    public float3 direction = math.forward();
     public GameObject target;                       // ссылка на объект сцены
     [SerializeField] int hits;                      // закрытое, но сериализуемое
     [HideInInspector] public float hidden;          // сериализуется, но не показывается
 
-    public int Score { get; set => field = Mathf.Max(0, value); }   // C# 14: ключевое слово field
+    public int Score { get; set => field = math.max(0, value); }   // C# 14: ключевое слово field
 
     void Start() => Debug.Log($"{name} стартовал");
 
     void Update()
     {
-        transform.Translate(direction.normalized * (speed * Time.deltaTime), Space.World);
-        if (Input.GetKeyDown(KeyCode.Space)) GetComponent<Rigidbody>()?.AddForce(Vector3.up * 5f, ForceMode.Impulse);
+        transform.Translate(math.normalizesafe(direction) * (speed * Time.deltaTime), Space.World);
+        if (Input.GetKeyDown(KeyCode.Space)) GetComponent<Rigidbody>()?.AddForce(math.up() * 5f, ForceMode.Impulse);
     }
 
     void OnCollisionEnter(Collision c) { hits++; Debug.Log($"столкновение с {c.gameObject.name}"); }
@@ -70,7 +70,7 @@ public class Mover : MonoBehaviour
 Публичные поля (кроме `[NonSerialized]`) и закрытые с `[SerializeField]` следующих типов:
 
 * целые (`int`, `long`, `short`, `byte`, беззнаковые), `float`/`double`, `bool`, `string`, `enum`;
-* `Vector2`, `Vector3`, `Vector4`, `Color`;
+* `float2`, `float3`, `float4`, `Color`;
 * ссылки на объекты сцены: `GameObject`, `Transform` и любые наследники `Component` (включая ваши скрипты);
 * ссылки на ассеты проекта: `TileBase`/`Tile` (`.tile`), `AnimationClip` и наследники `ScriptableObject` (`.asset`, см.
   ниже) — назначаются в Inspector списком или перетаскиванием из окна Project;
@@ -113,7 +113,7 @@ public class Enemy : MonoBehaviour
     [ShowIf("mode", Mode.Chase), SuffixLabel("м/с")] public float chaseSpeed = 6;
 
     [FoldoutGroup("Stats"), ProgressBar(0, 100)] public float health = 70;
-    [FoldoutGroup("Stats"), MinMaxSlider(0, 20, true)] public Vector2 damage = new(3, 8);
+    [FoldoutGroup("Stats"), MinMaxSlider(0, 20, true)] public float2 damage = new(3, 8);
     [TabGroup("Tabs", "Loot"), ValueDropdown(nameof(LootNames))] public string drop = "Gem";
     [BoxGroup("Spawn"), TableList] public List<Wave> waves = new();
     [OnValueChanged(nameof(Recalc))] public int level = 1;
@@ -132,7 +132,7 @@ public class Enemy : MonoBehaviour
 | Группы | `[FoldoutGroup("Имя", expanded)]`, `[BoxGroup("Имя")]`, `[TabGroup("Группа", "Вкладка")]`, `[HorizontalGroup("Имя", width)]`; пути `"A/B"` вкладывают группы друг в друга, группа без видимых полей скрыта |
 | Условия | `[ShowIf]`, `[HideIf]`, `[EnableIf]`, `[DisableIf]` (`"member"`, `"!member"` или `("member", значение)`; для `[Flags]` — наличие флага), `[ReadOnly]`, `[HideInPlayMode]`, `[HideInEditorMode]`, `[DisableInPlayMode]`, `[DisableInEditorMode]` |
 | Сообщения и проверки | `[InfoBox("текст", InfoMessageType, "visibleIf")]`, `[Required]`, `[ValidateInput("Метод", "сообщение")]` (`bool Метод(T value)`, можно с `ref string message`), `[MinValue]`, `[MaxValue]`, `[PropertyRange(min, max)]` |
-| Вид значения | `[SuffixLabel("м/с")]`, `[ProgressBar(min, max, r, g, b)]` (тянется мышью), `[EnumToggleButtons]`, `[MinMaxSlider(min, max, showFields)]` для `Vector2`, `[DisplayAsString]`, `[ValueDropdown("Член")]` (значения или `ValueDropdownList<T>`), `[InlineButton("Метод", "Подпись")]` |
+| Вид значения | `[SuffixLabel("м/с")]`, `[ProgressBar(min, max, r, g, b)]` (тянется мышью), `[EnumToggleButtons]`, `[MinMaxSlider(min, max, showFields)]` для `float2`, `[DisplayAsString]`, `[ValueDropdown("Член")]` (значения или `ValueDropdownList<T>`), `[InlineButton("Метод", "Подпись")]` |
 | Списки | `[ListDrawerSettings(ShowIndexLabels, HideAddButton, HideRemoveButton, IsReadOnly, DefaultExpandedState, NumberOfItemsPerPage, ListElementLabelName)]`, `[TableList]` — список структур таблицей |
 | Члены класса | `[Button("Подпись", ButtonSizes.Medium)]` на методе без параметров (или с параметрами по умолчанию), `[OnValueChanged("Метод")]`, `[ShowInInspector]` — свойство или несериализуемое поле только для чтения |
 
@@ -309,7 +309,7 @@ public class PlayerTests
         Assert.IsNotNull(go);
     }
 
-    [Test, Performance] public void Fast() => Measure.Method(() => Physics.Raycast(Vector3.zero, Vector3.down), 3, 20);
+    [Test, Performance] public void Fast() => Measure.Method(() => Physics.Raycast(float3.zero, math.down()), 3, 20);
 }
 ```
 
@@ -341,8 +341,8 @@ public class Minimap : MonoBehaviour
     void Start()
     {
         var cam = new GameObject("Minimap Camera").AddComponent<Camera>();
-        cam.transform.position = new Vector3(0f, 40f, 0f);
-        cam.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+        cam.transform.position = new float3(0f, 40f, 0f);
+        cam.transform.rotation = quaternion.Euler(90f, 0f, 0f);
         cam.orthographic = true;
         cam.orthographicSize = 30f;
         cam.targetTexture = new RenderTexture(256, 256, 24);
@@ -701,7 +701,7 @@ public class Hero : MonoBehaviour
 
     void Update()
     {
-        Vector2 m = move.ReadValue<Vector2>();
+        float2 m = move.ReadValue<float2>();
         if (jump.WasPressedThisFrame()) { /* ... */ }
     }
 
@@ -789,7 +789,7 @@ static class Tools
 
 ```csharp
 [CliCommand("level.spawn", "Creates N cubes and returns their names")]
-static List<string> Spawn([CliArg("How many")] int count, Vector3 start = default, bool selectThem = false) { ... }
+static List<string> Spawn([CliArg("How many")] int count, float3 start = default, bool selectThem = false) { ... }
 ```
 
 Разовый код без команды — `zengine scripts eval "Object.FindObjectsByType<Light>(FindObjectsSortMode.None).Length"`.
@@ -867,7 +867,7 @@ public class TurretEditor : Editor
     void OnSceneGUI()                                           // Handles в окне Scene для выделенного объекта
     {
         var t = (Turret)target;
-        t.range = Handles.RadiusHandle(Quaternion.identity, t.transform.position, t.range);
+        t.range = Handles.RadiusHandle(quaternion.identity, t.transform.position, t.range);
         Handles.Label(t.transform.position, "range " + t.range);
     }
 }
@@ -899,13 +899,13 @@ public class Beacon : MonoBehaviour
 {
     public float radius = 2;
     void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(transform.position, radius); }
-    void OnDrawGizmosSelected() { Gizmos.matrix = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one); Gizmos.DrawFrustum(Vector3.zero, 60, 5, 0.3f, 1.7f); }
+    void OnDrawGizmosSelected() { Gizmos.matrix = float4x4.TRS(transform.position, transform.rotation, new float3(1f)); Gizmos.DrawFrustum(float3.zero, 60, 5, 0.3f, 1.7f); }
 }
 
 static class BeaconGizmos
 {
     [DrawGizmo(GizmoType.Selected | GizmoType.NonSelected)]
-    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(b.transform.position, Vector3.up);
+    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(b.transform.position, math.up());
 }
 ```
 
@@ -932,7 +932,7 @@ class SpinTool : EditorTool
         foreach (var t in targets)
         {
             var tr = ((Component)t).transform;
-            Quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
+            quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
             if (r != tr.rotation) { Undo.RecordObject(tr, "Spin"); tr.rotation = r; }
         }
     }
@@ -1016,7 +1016,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `MeshRenderer` | `color (tint), castShadows, receiveShadows, scaleInLightmap, mesh, material` (ссылки на ассеты строкой) |
 | `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, position, rotation, MovePosition, MoveRotation, AddForce, AddTorque, AddRelativeForce/Torque, AddForceAtPosition, AddExplosionForce, GetPointVelocity` |
 | `BoxCollider / SphereCollider / CapsuleCollider / MeshCollider` | `isTrigger, friction, bounciness, size/radius/height, sharedMesh, convex` |
-| `CharacterController` | `Move(Vector3), SimpleMove, isGrounded, velocity, height, radius, slopeLimit, stepOffset, skinWidth` |
+| `CharacterController` | `Move(float3), SimpleMove, isGrounded, velocity, height, radius, slopeLimit, stepOffset, skinWidth` |
 | `FixedJoint / HingeJoint / SpringJoint` | `connectedBody, enableCollision`, шарнир: `useLimits, minAngle, maxAngle`, пружина: `frequency, damping, minDistance, maxDistance` |
 | `Physics` | `gravity, Raycast(…, layerMask), Linecast, SphereCast, BoxCast, CapsuleCast, RaycastAll, SphereCastAll, BoxCastAll, CapsuleCastAll, RaycastNonAlloc, OverlapSphere(NonAlloc), OverlapBox, OverlapCapsule, CheckSphere/Box/Capsule, RaycastBatch(RaycastCommand[])` |
 | `Animator` (`ZEngine`) | `Play(state), SetFloat/SetBool/SetInteger/SetTrigger/ResetTrigger, Get*, currentStateName, normalizedTime, isInTransition, speed, controller` |
@@ -1025,31 +1025,87 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `Input` | `GetKey/Down/Up, GetMouseButton/Down/Up, mousePosition, mouseScrollDelta, GetAxis/GetAxisRaw("Horizontal"/"Vertical"/"Mouse X"/"Mouse Y")` |
 | `Time` | `time, deltaTime, fixedDeltaTime, fixedTime, unscaledTime, unscaledDeltaTime, realtimeSinceStartup, frameCount, timeScale` |
 | `SceneManager` | `LoadScene(nameOrPath)` |
-| `Mathf, Vector2/3/4, Vector2Int/3Int/4Int, Vector*Bool, Vector*Double, Quaternion, Matrix2x2/3x3/4x4, Color, Plane, Bounds, Rect, Ray, LayerMask, Pose, Random, Debug, Application, Screen` | как в привычных движках, математика едина с `Unity.Mathematics`; см. разделы «Математика» и «Единая математика» |
+| `float2/3/4, int2/3/4, bool*, double*, quaternion, float4x4…, math, noise` | математика в стиле `Unity.Mathematics`, см. раздел «Математика» |
+| `Color, Plane, Bounds, Rect, Ray, LayerMask, Pose, Random, Debug, Application, Screen` | как в привычных движках |
 | `ZEngine.Jobs`, `ZEngine.Collections`, `ZEngine.Burst` | задания, нативные контейнеры и Burst; см. раздел «Задания, Burst и нативные коллекции» |
 
-## Математика (SIMD) и выбор объектов мышью
+## Математика (`float3`, `quaternion`, `math`)
 
-Типы `Vector2/3/4`, `Quaternion`, `Matrix4x4` и `Color` совместимы по членам с привычными движками. Внутри они
-считаются на упакованных SIMD-регистрах (`System.Runtime.Intrinsics`: SSE/AVX на x64, NEON на ARM64): скалярное и
-векторное произведения, операции `+ - *`, `Lerp`, `Normalize`, умножение кватернионов и поворот вектора, произведение
-матриц, `MultiplyPoint*`. Для массивов точек — пакетные `Matrix4x4.MultiplyPoints3x4/MultiplyVectors` и
-`Transform.TransformPoints/InverseTransformPoints/TransformVectors/TransformDirections` (на `Span<Vector3>`; результат
-может быть тем же буфером).
+В эталоне две математики: `UnityEngine.Mathf` + `Vector3`/`Quaternion`/`Matrix4x4` для обычного кода и
+`Unity.Mathematics` (`math`, `float3`, `quaternion`, `float4x4`) для заданий и Burst. В ZEngine она одна — в стиле
+`Unity.Mathematics`, в пространстве имён `ZEngine`. Ею пользуется весь API движка (`transform.position` — `float3`,
+`transform.rotation` — `quaternion`, `Camera.projectionMatrix` — `float4x4`, `RectTransform.anchoredPosition` —
+`float2`), обычные скрипты, задания и Burst-код. Типов `Vector2/3/4`, `Vector2Int/3Int`, `Quaternion`, `Matrix4x4` и
+класса `Mathf` нет.
 
-Состав: `Vector3` — `Slerp(Unclamped)`, `RotateTowards`, `SmoothDamp`, `SignedAngle`, `OrthoNormalize`, `Project(OnPlane)`,
-`Reflect`, `ClampMagnitude`, `Min/Max/Scale`, индексатор и бесконечности; `Vector2` — `Angle`, `SignedAngle`, `Perpendicular`,
-`SmoothDamp`, …; `Vector4` — полный набор; `Quaternion` — `FromToRotation`, `Lerp(Unclamped)`, `SlerpUnclamped`, `ToAngleAxis`,
-`SetLookRotation`, `Normalize`; `Matrix4x4` — `Perspective`, `Ortho`, `Frustum`, `LookAt`, `SetTRS`, `determinant`, `ValidTRS`,
-`GetPosition`; `Mathf` — `SmoothDamp(Angle)`, `MoveTowardsAngle`, `PerlinNoise`, `Log10`, `NextPowerOfTwo`,
-`ClosestPowerOfTwo`, `IsPowerOfTwo`, `GammaToLinearSpace`, `LinearToGammaSpace`; `Color` — `HSVToRGB`, `RGBToHSV`,
-`grayscale`, `linear`, `gamma`; `Random` — `insideUnitCircle`, `onUnitCircle`, `rotation(Uniform)`, `ColorHSV`;
-геометрия — `Plane` (`Raycast`, `GetDistanceToPoint`, `ClosestPointOnPlane`, …), `Bounds` (`IntersectRay`, `Encapsulate`,
-`Contains`, `ClosestPoint`, …), `Rect`, `Pose`, `LayerMask` (`NameToLayer`, `LayerToName`, `GetMask`).
+**Типы** — те же, что в `Unity.Mathematics`: `bool2…4`, `int2…4`, `uint2…4`, `float2…4`, `double2…4`, `half` и
+`half2…4`, матрицы всех размеров от 2x2 до 4x4 из `bool`/`int`/`uint`/`float`/`double` (поля `c0…c3` — столбцы),
+`quaternion` (поле `float4 value`), `RigidTransform`. Векторы: поля `x y z w`, свизлы (`v.xy`, `v.zyx`, `v.xxyy`;
+присваивание — для неповторяющихся компонент), покомпонентные операторы `+ - * / % ++ --`, у целых — битовые и сдвиги.
+Сравнения, в том числе `==` и `!=`, работают покомпонентно и возвращают логический вектор: условие пишется как
+`math.all(a == b)` или `math.any(a < b)`. Скаляр неявно превращается в вектор (`float3 v = 1f;`), целые векторы — в
+вещественные; обратные преобразования и `double` → `float` явные; обрезки `float3` → `float2` нет (`v.xy`). Функции-
+конструкторы `math.float3(1, 2, 3)` после `using static ZEngine.math;` пишутся как `float3(1, 2, 3)`.
+
+**`math`** — весь набор функций `Unity.Mathematics.math` с теми же именами и смыслом: тригонометрия, `sqrt`, `rsqrt`,
+`pow`, `exp/exp2/exp10`, `log/log2/log10`, округления, `min/max/clamp/saturate`, `lerp` (без ограничения `t`),
+`unlerp`, `remap`, `step`, `smoothstep(edge0, edge1, x)`, `sign` (0 для 0), `select`, `any/all`, `dot`, `cross`,
+`length/lengthsq`, `distance/distancesq`, `normalize/normalizesafe`, `reflect`, `refract`, `project/projectsafe`,
+`csum/cmin/cmax`, битовые функции, `as*`, `hash`, `f32tof16/f16tof32`, `mul` для всех сочетаний матриц и векторов,
+`transpose`, `inverse`, `fastinverse`, `determinant`, `transform`/`rotate`, кватернионные `mul`, `rotate`, `inverse`,
+`conjugate`, `slerp`, `nlerp`, `angle`, `forward/up/right(q)`, `EulerXYZ…EulerZYX(q)`, константы `PI`, `TAU`, `E`,
+`EPSILON`, `INFINITY`, `TODEGREES`, `TORADIANS`… Все углы — в радианах. **`noise`** — `cnoise`, `pnoise`, `snoise`,
+`srnoise`, `srdnoise`, `psrnoise`, `psrdnoise`, `cellular`, `cellular2x2`, `cellular2x2x2` и `perlin` (прежний
+`Mathf.PerlinNoise`, значения 0..1).
+
+Чего нет в `Unity.Mathematics`, но было в `Mathf`/`Vector3`, добавлено в `math` в том же стиле (строчные имена,
+радианы): `movetowards`, `movetowardsangle`, `deltaangle`, `lerpangle`, `repeat`, `pingpong`, `smoothdamp`,
+`smoothdampangle` (время кадра передаётся параметром), `approximately`, `angle`/`signedangle` векторов, `slerp` и
+`rotatetowards` векторов, `clamplength`, `projectonplane`, `orthonormalize`, `perpendicular`, `closestpow2`,
+`gammatolinear`/`lineartogamma`, `transformpoint` (с делением на `w`), `lossyscale(float4x4)`, пакетные
+`transform`/`rotate` на `Span<float3>`; у `quaternion` — ещё `FromToRotation`.
+
+| Unity (`Mathf`, `Vector3`, `Quaternion`, `Matrix4x4`) | ZEngine |
+|---|---|
+| `Vector3.up`, `Vector3.one` | `math.up()`, `new float3(1f)` |
+| `v.normalized`, `v.magnitude`, `v.sqrMagnitude` | `math.normalizesafe(v)`, `math.length(v)`, `math.lengthsq(v)` |
+| `Vector3.Dot`, `Cross`, `Distance` | `math.dot`, `math.cross`, `math.distance` |
+| `Vector3.Lerp(a, b, t)`, `Mathf.Lerp` (с ограничением) | `math.lerp(a, b, math.saturate(t))` |
+| `Mathf.Clamp01`, `Mathf.InverseLerp` | `math.saturate`, `math.saturate(math.unlerp(a, b, v))` |
+| `Mathf.Sign(x)` (1 для 0) | `math.sign(x)` (0 для 0) |
+| `Mathf.SmoothStep(from, to, t)` | `math.lerp(from, to, math.smoothstep(0f, 1f, t))` |
+| `Mathf.RoundToInt(x)`, `Mathf.Deg2Rad` | `(int)math.round(x)`, `math.TORADIANS` |
+| `Vector3.Angle(a, b)` (градусы) | `math.degrees(math.angle(a, b))` |
+| `Quaternion.Euler(x, y, z)` (градусы) | `quaternion.Euler(math.radians(new float3(x, y, z)))` |
+| `Quaternion.AngleAxis(deg, axis)` | `quaternion.AxisAngle(axis, math.radians(deg))` |
+| `Quaternion.LookRotation(f, up)` | `quaternion.LookRotationSafe(f, up)` |
+| `q * v`, `q1 * q2` | `math.mul(q, v)`, `math.mul(q1, q2)` |
+| `q.eulerAngles` | `math.degrees(math.EulerZXY(q))` (−180…180; `transform.eulerAngles` даёт 0…360) |
+| `Matrix4x4.TRS`, `m.MultiplyPoint3x4(p)`, `m.inverse` | `float4x4.TRS`, `math.transform(m, p)`, `math.inverse(m)` |
+| `Matrix4x4.Perspective(fovDeg, …)`, `Ortho(l, r, b, t, n, f)` | `float4x4.PerspectiveFov(math.radians(fov), …)`, `float4x4.OrthoOffCenter(…)` |
+| `if (a == b)` для векторов | `if (math.all(a == b))` |
+
+API движка, унаследованный от эталона, говорит в градусах, как и раньше: `transform.eulerAngles`,
+`transform.Rotate(x, y, z)`, `Camera.fieldOfView`, `Rigidbody2D.rotation`.
+
+**`Random`** — один тип. Статические члены — общий генератор главного потока, как в `UnityEngine.Random`:
+`Random.value`, `Range`, `InitState`, `insideUnitSphere` (`float3`), `insideUnitCircle` (`float2`), `rotation`
+(`quaternion`), `ColorHSV`. Экземпляр — генератор `Unity.Mathematics.Random` (xorshift32, одно поле `state`, без
+выделений памяти) для заданий: `new Random(seed)` (seed ≠ 0), `Random.CreateFromIndex(i)`, `NextBool`, `NextInt2`,
+`NextFloat3(min, max)`, `NextFloat3Direction`, `NextQuaternionRotation`… Одинаковое зерно даёт одинаковую
+последовательность на всех платформах. В Burst-коде статические члены запрещены (BC1007).
+
+`Color`, `Color32`, `Rect`, `Bounds`, `BoundsInt`, `Plane`, `Ray`, `Pose`, `LayerMask` остались типами движка, их поля
+— `float2`/`float3`/`quaternion`/`int3`; `Color` неявно превращается в `float4` и обратно. Умножение `float4x4` и
+кватернионов идёт на SIMD-регистрах (`System.Runtime.Intrinsics`). Повторяющийся код библиотеки (типы, свизлы,
+операторы, покомпонентные перегрузки `math`) генерирует `tools/mathgen/gen.py` в `managed/ZEngine/Math/Generated`;
+править нужно генератор.
+
+### Экранные координаты и выбор объектов мышью
 
 Экранные координаты — пиксели игрового экрана с началом в левом нижнем углу (как `Input.mousePosition`), `z` — расстояние
 от плоскости камеры вдоль её оси; координаты вьюпорта — 0..1. Луч `ScreenPointToRay` начинается на ближней плоскости.
-Матрицы камеры следуют соглашениям OpenGL (камера смотрит в −Z, глубина клипа −1..1), как `Matrix4x4.Perspective`.
+Матрицы камеры следуют соглашениям OpenGL (камера смотрит в −Z, глубина клипа −1..1), как `float4x4.PerspectiveFov`.
 
 ```csharp
 void Update()
@@ -1060,7 +1116,7 @@ void Update()
         Debug.Log($"{hit.gameObject.name} at {hit.point}");
 
     // Точка на плоскости земли под курсором:
-    var ground = new Plane(Vector3.up, Vector3.zero);
+    var ground = new Plane(math.up(), float3.zero);
     if (ground.Raycast(ray, out float t)) transform.position = ray.GetPoint(t);
 }
 ```
@@ -1068,87 +1124,11 @@ void Update()
 Ограничения первой вехи: нет `async` с возвратом в главный поток (используйте корутины), нет
 `ExecuteInEditMode`, `DontDestroyOnLoad` отсутствует, порядок выполнения скриптов не настраивается.
 
-## Единая математика
-
-В эталоне две математики: `UnityEngine.Mathf` + `Vector3` для обычного кода и `Unity.Mathematics` (`math`, `float3`,
-`int3`, `bool3`, `quaternion`, `float4x4`, `noise`, `Random`) для заданий и Burst. В ZEngine она одна: одни типы и один
-класс функций `Mathf`, одинаковые в `MonoBehaviour`, заданиях и Burst-коде. Псевдонимов `float3`/`math` нет.
-
-| Unity.Mathematics | ZEngine |
-|---|---|
-| `float2/3/4` | `Vector2/3/4` |
-| `int2/3/4` | `Vector2Int/3Int/4Int` |
-| `double2/3/4` | `Vector2Double/3Double/4Double` |
-| `bool2/3/4` | `Vector2Bool/3Bool/4Bool` |
-| `float2x2`, `float3x3`, `float4x4` | `Matrix2x2`, `Matrix3x3`, `Matrix4x4` |
-| `quaternion` | `Quaternion` |
-| `math.*`, `noise.*` | `Mathf.*` |
-| `Unity.Mathematics.Random` | `Random` (экземпляр) |
-
-Типов `uint`/`half`-векторов и матриц из `int`/`double` нет. Все типы — неуправляемые структуры, их можно хранить в
-`NativeArray` и полях заданий.
-
-**Векторы** получили то, что было только в `Unity.Mathematics`:
-
-- свизлы — `v.xy`, `v.zyx`, `v.xxyy` (все сочетания из 2–4 компонент; присваивание — для неповторяющихся: `v.xz = …`);
-- покомпонентные операторы `+ - * / %` вектор–вектор и вектор–скаляр (в том числе `Vector3 * Vector3`), у
-  целочисленных — ещё `& | ^ ~ << >>`, у логических — `& | ^ !`;
-- сравнения `< <= > >=`, возвращающие логический вектор: `Mathf.All(a < b)`, `Mathf.Select(f, t, a < b)`;
-- конструкторы `new Vector3(1f)`, `new Vector4(v3, w)`, `new Vector3(v2, z)`…; преобразования: целые → `float` и
-  `float` → `double` неявно, обратно явно (с отбрасыванием дробной части).
-
-Оператор `==` у `Vector2/3/4` по-прежнему сравнивает с допуском и возвращает `bool`; покомпонентное точное сравнение —
-`Mathf.Equal(a, b)` / `Mathf.NotEqual`.
-
-**`Mathf`** — по-прежнему всё из `UnityEngine.Mathf`, плюс перегрузки для `double` и всех векторов (функции
-применяются покомпонентно): тригонометрия (`Sin`…`Atan2`, `Sinh/Cosh/Tanh`, `SinCos`), `Sqrt`, `Rsqrt`, `Rcp`, `Pow`,
-`Exp/Exp2/Exp10`, `Log/Log2/Log10`, округления (`Floor`, `Ceil`, `Round`, `Trunc`, `Frac`, `Modf`, `Fmod`), `Min`,
-`Max`, `Clamp`, `Clamp01`, интерполяция (`Lerp`, `LerpUnclamped`, `InverseLerp(Unclamped)`, `Remap`, `Step`,
-`SmoothStep`, `HermiteStep`), `Mad`, `Radians`, `Degrees`, `IsNaN/IsInfinity/IsFinite`; векторные `Dot`, `Cross`,
-`Magnitude`, `SqrMagnitude`, `Distance`, `SqrDistance`, `Normalize`, `Reflect`, `Refract`, `Project`, `FaceForward`,
-`ComponentSum`, `MinComponent`, `MaxComponent`, `Any`, `All`, `Select`; битовые (`CountBits`,
-`LeadingZeroCount`, `TrailingZeroCount`, `ReverseBits`, `RotateLeft/Right`, `FloorLog2`, `CeilLog2`,
-`NextPowerOfTwo`); побитовые преобразования (`AsInt`, `AsUInt`, `AsFloat`, `AsDouble`…); `Hash` векторов;
-матрицы и кватернионы (`Mul`, `Transpose`, `Inverse`, `Determinant`, `Rotate`, `Conjugate`, `Slerp`, `Nlerp`);
-`FloatToHalf`/`HalfToFloat`; шум `ClassicNoise`, `PeriodicNoise`, `SimplexNoise`, `CellularNoise` (алгоритмы
-webgl-noise, как в `Unity.Mathematics.noise`) рядом с прежним `PerlinNoise`; константы `E`, `Tau`, `Sqrt2`, `Ln2`,
-`Ln10`, `Log2E`, `Log10E`, `PIDouble`.
-
-Где два эталонных API одинаково называют разные вещи, у старого имени остался смысл `Mathf`, а смысл
-`Unity.Mathematics` получил новое имя. Где они по-разному называют одно и то же, оставлено имя из `Mathf`/`Vector3`:
-
-| `Unity.Mathematics` | ZEngine | Почему |
-|---|---|---|
-| `math.sign(0) == 0` | `Mathf.Signum` | `Mathf.Sign(0f) == 1` (как в `Mathf`; векторные перегрузки так же) |
-| `math.lerp` (без ограничения) | `Mathf.LerpUnclamped` | `Mathf.Lerp` ограничивает `t` отрезком 0..1, и для векторов тоже |
-| `math.unlerp` | `Mathf.InverseLerpUnclamped` | `InverseLerp` ограничен |
-| `math.smoothstep(a, b, x)` | `Mathf.HermiteStep(a, b, x)` | `Mathf.SmoothStep(from, to, t)` интерполирует между `from` и `to` |
-| `math.saturate` | `Mathf.Clamp01` | одно и то же |
-| `math.length`, `lengthsq`, `distancesq` | `Mathf.Magnitude`, `SqrMagnitude`, `SqrDistance` | имена `Vector3` |
-| `math.normalizesafe(v, d)` | `Mathf.Normalize(v, d)` | `Mathf.Normalize(v)` для слишком короткого вектора даёт ноль, как `Vector3.normalized` |
-| `math.csum`, `cmin`, `cmax` | `Mathf.ComponentSum`, `MinComponent`, `MaxComponent` | |
-| `math.select(a, b, c)` | `Mathf.Select(a, b, c)` | тот же порядок аргументов |
-| `math.ceilpow2` | `Mathf.NextPowerOfTwo` | |
-
-Углы: тригонометрия и `Radians`/`Degrees` работают в радианах, а `Quaternion.Euler`, `AngleAxis`, `Vector3.Angle`,
-`Matrix2x2.Rotate` — в градусах, как в движке.
-
-**`Random`** — один тип. Статические члены (`Random.value`, `Range`, `insideUnitSphere`, `InitState`…) работают с общим
-генератором главного потока. Экземпляр — генератор xorshift32 (алгоритм `Unity.Mathematics.Random`), структура из
-одного поля `state`, без выделений памяти: `new Random(seed)` (seed ≠ 0), `Random.CreateFromIndex(i)` для задания на
-каждый индекс, `NextBool`, `NextInt`, `NextUInt`, `NextFloat`, `NextDouble`, `NextVector2/3/4`,
-`NextVector2Int/3Int/4Int`, `NextDirection2/3`, `NextRotation`. Одинаковое зерно даёт одинаковую последовательность на
-всех платформах. В Burst-коде статический `Random` запрещён (BC1007): используйте экземпляр, по одному на поток или индекс.
-
-Повторяющийся код (свизлы, операторы, покомпонентные перегрузки `Mathf`) генерирует `tools/mathgen/gen.py` в
-`managed/ZEngine/Math/Generated`; править нужно генератор. Новые операторы делают неоднозначными смешанные выражения
-`Vector3 * Vector2` и `Vector4 * Vector2` (раньше они молча вычислялись как `Vector2`), а также `Color * Vector4` — приведите один из операндов явно.
-
 ## Задания, Burst и нативные коллекции
 
 Пространства имён `ZEngine.Jobs`, `ZEngine.Collections` и `ZEngine.Burst` повторяют `Unity.Jobs`, `Unity.Collections` и
-`Unity.Burst`. Математика для заданий — та же единая (`Vector3`, `Mathf`, `Random`…), отдельного `Unity.Mathematics` нет
-(см. «Единая математика»).
+`Unity.Burst`. Математика в заданиях та же, что везде (`float3`, `quaternion`, `math`, `noise`, экземплярный `Random`;
+см. «Математика»).
 
 ```csharp
 using ZEngine;
@@ -1159,21 +1139,21 @@ using ZEngine.Jobs;
 [BurstCompile]
 struct MoveJob : IJobParallelFor
 {
-    [ReadOnly] public NativeArray<Vector3> Velocity;
-    public NativeArray<Vector3> Position;
+    [ReadOnly] public NativeArray<float3> Velocity;
+    public NativeArray<float3> Position;
     public float Dt;
     public void Execute(int i) => Position[i] += Velocity[i] * Dt;
 }
 
 public class Swarm : MonoBehaviour
 {
-    NativeArray<Vector3> pos, vel;
+    NativeArray<float3> pos, vel;
     JobHandle handle;
 
     void Awake()
     {
-        pos = new NativeArray<Vector3>(10000, Allocator.Persistent);
-        vel = new NativeArray<Vector3>(10000, Allocator.Persistent);
+        pos = new NativeArray<float3>(10000, Allocator.Persistent);
+        vel = new NativeArray<float3>(10000, Allocator.Persistent);
     }
 
     void Update()
@@ -1294,7 +1274,7 @@ public class Hero : MonoBehaviour
     void Start() => anim = GetComponent<Animator>();
     void Update()
     {
-        anim.SetFloat("speed", Mathf.Abs(Input.GetAxis("Vertical")));
+        anim.SetFloat("speed", math.abs(Input.GetAxis("Vertical")));
         if (Input.GetKeyDown(KeyCode.Space)) anim.SetTrigger("jump");
     }
 }
@@ -1447,10 +1427,10 @@ public class Digger : MonoBehaviour
     public Tilemap map;
     public TileBase rock;      // ассет .tile, назначается в Inspector
 
-    void Start() => map.BoxFill(Vector3Int.zero, rock, -10, -5, 10, -1);
+    void Start() => map.BoxFill(int3.zero, rock, -10, -5, 10, -1);
     void Update()
     {
-        Vector3Int cell = map.WorldToCell(transform.position + Vector3.down);
+        int3 cell = map.WorldToCell(transform.position + math.down());
         if (Input.GetKeyDown(KeyCode.Space) && map.GetTile(cell) == rock) map.SetTile(cell, null);
     }
 }
@@ -1476,8 +1456,8 @@ public class Jumper : MonoBehaviour
     void Start() => rb = GetComponent<Rigidbody2D>();
     void FixedUpdate()
     {
-        bool grounded = Physics2D.Raycast(rb.position, Vector2.down, 0.6f, ~(1 << gameObject.layer));
-        if (grounded && Input.GetKeyDown(KeyCode.Space)) rb.AddForce(Vector2.up * 6f, ForceMode2D.Impulse);
+        bool grounded = Physics2D.Raycast(rb.position, new float2(0f, -1f), 0.6f, ~(1 << gameObject.layer));
+        if (grounded && Input.GetKeyDown(KeyCode.Space)) rb.AddForce(new float2(0f, 1f) * 6f, ForceMode2D.Impulse);
     }
     void OnCollisionEnter2D(Collision2D c) => Debug.Log($"{c.gameObject.name}, нормаль {c.GetContact(0).normal}");
     void OnTriggerEnter2D(Collider2D other) => Destroy(other.gameObject);
@@ -1513,7 +1493,7 @@ public class Jumper : MonoBehaviour
 * **2D-освещение** (тот же единый пайплайн): компонент `Light2D` (`ZEngine.Rendering.Universal`) — `Global`
   (ровный свет), `Point` (внутренний и внешний радиус, внутренний и внешний угол конуса вдоль оси Y объекта, спад
   `falloffIntensity`) и `Sprite` (форма — текстура `lightCookieSprite` размером 100 пикселей на единицу, масштаб —
-  объекта) и `Freeform` (многоугольник `SetShapePath(Vector3[])` в пространстве объекта светит ровно, снаружи свет
+  объекта) и `Freeform` (многоугольник `SetShapePath(float3[])` в пространстве объекта светит ровно, снаружи свет
   гаснет на расстоянии `shapeLightFalloffSize`). `targetSortingLayers` — слои сортировки через запятую или `All`. Пока в кадре нет включённых 2D-источников,
   спрайты и тайлмапы рисуются без освещения, как раньше; с ними слой, на который светит хотя бы один источник,
   освещается суммой своих источников (темно там, куда свет не достаёт), остальные слои остаются неосвещёнными.

@@ -136,7 +136,7 @@ public class TurretEditor : Editor
     void OnSceneGUI()                                      // Handles в окне Scene для выделенного объекта
     {
         var t = (Turret)target;
-        t.range = Handles.RadiusHandle(Quaternion.identity, t.transform.position, t.range);
+        t.range = Handles.RadiusHandle(quaternion.identity, t.transform.position, t.range);
         Handles.Label(t.transform.position, "range " + t.range);
     }
 }
@@ -180,15 +180,15 @@ public class Beacon : MonoBehaviour
 
     void OnDrawGizmosSelected()
     {
-        Gizmos.matrix = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one);
-        Gizmos.DrawFrustum(Vector3.zero, 60, 5, 0.3f, 1.7f);
+        Gizmos.matrix = float4x4.TRS(transform.position, transform.rotation, new float3(1f));
+        Gizmos.DrawFrustum(float3.zero, 60, 5, 0.3f, 1.7f);
     }
 }
 
 static class BeaconGizmos
 {
     [DrawGizmo(GizmoType.Selected | GizmoType.NonSelected)]
-    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(b.transform.position, Vector3.up);
+    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(b.transform.position, math.up());
 }
 ```
 
@@ -216,8 +216,8 @@ class SpinTool : EditorTool
         foreach (var t in targets)
         {
             var tr = ((Component)t).transform;
-            Quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
-            if (r != tr.rotation) { Undo.RecordObject(tr, "Spin"); tr.rotation = r; }
+            quaternion r = Handles.RotationHandle(tr.rotation, tr.position);
+            if (math.dot(r, tr.rotation) <= 1f - 1e-6f) { Undo.RecordObject(tr, "Spin"); tr.rotation = r; }
         }
     }
 }

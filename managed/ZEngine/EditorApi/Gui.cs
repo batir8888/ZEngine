@@ -11,30 +11,31 @@ namespace ZEngine
     {
         public float x, y, width, height;
         public Rect(float x, float y, float width, float height) { this.x = x; this.y = y; this.width = width; this.height = height; }
-        public Rect(Vector2 position, Vector2 size) : this(position.x, position.y, size.x, size.y) { }
+        public Rect(float2 position, float2 size) : this(position.x, position.y, size.x, size.y) { }
         public Rect(Rect source) : this(source.x, source.y, source.width, source.height) { }
         public static Rect zero => default;
         public static Rect MinMaxRect(float xmin, float ymin, float xmax, float ymax) => new(xmin, ymin, xmax - xmin, ymax - ymin);
         public void Set(float x, float y, float width, float height) { this.x = x; this.y = y; this.width = width; this.height = height; }
 
-        public Vector2 position { get => new(x, y); set { x = value.x; y = value.y; } }
-        public Vector2 size { get => new(width, height); set { width = value.x; height = value.y; } }
-        public Vector2 center { get => new(x + width * 0.5f, y + height * 0.5f); set { x = value.x - width * 0.5f; y = value.y - height * 0.5f; } }
-        public Vector2 min { get => new(xMin, yMin); set { xMin = value.x; yMin = value.y; } }
-        public Vector2 max { get => new(xMax, yMax); set { xMax = value.x; yMax = value.y; } }
+        public float2 position { get => new(x, y); set { x = value.x; y = value.y; } }
+        public float2 size { get => new(width, height); set { width = value.x; height = value.y; } }
+        public float2 center { get => new(x + width * 0.5f, y + height * 0.5f); set { x = value.x - width * 0.5f; y = value.y - height * 0.5f; } }
+        public float2 min { get => new(xMin, yMin); set { xMin = value.x; yMin = value.y; } }
+        public float2 max { get => new(xMax, yMax); set { xMax = value.x; yMax = value.y; } }
         public float xMin { get => x; set { float xm = xMax; x = value; width = xm - x; } }
         public float yMin { get => y; set { float ym = yMax; y = value; height = ym - y; } }
         public float xMax { get => x + width; set => width = value - x; }
         public float yMax { get => y + height; set => height = value - y; }
 
-        public bool Contains(Vector2 point) => point.x >= xMin && point.x < xMax && point.y >= yMin && point.y < yMax;
-        public bool Contains(Vector3 point) => point.x >= xMin && point.x < xMax && point.y >= yMin && point.y < yMax;
+        public bool Contains(float2 point) => point.x >= xMin && point.x < xMax && point.y >= yMin && point.y < yMax;
+        public bool Contains(float3 point) => point.x >= xMin && point.x < xMax && point.y >= yMin && point.y < yMax;
         public bool Overlaps(Rect other) => other.xMax > xMin && other.xMin < xMax && other.yMax > yMin && other.yMin < yMax;
         // Point inside the rectangle for normalized coordinates (0,0 = min corner, 1,1 = max corner).
-        public static Vector2 NormalizedToPoint(Rect rectangle, Vector2 normalizedRectCoordinates)
-            => new(Mathf.Lerp(rectangle.x, rectangle.xMax, normalizedRectCoordinates.x), Mathf.Lerp(rectangle.y, rectangle.yMax, normalizedRectCoordinates.y));
-        public static Vector2 PointToNormalized(Rect rectangle, Vector2 point)
-            => new(Mathf.InverseLerp(rectangle.x, rectangle.xMax, point.x), Mathf.InverseLerp(rectangle.y, rectangle.yMax, point.y));
+        public static float2 NormalizedToPoint(Rect rectangle, float2 normalizedRectCoordinates)
+            => new(math.lerp(rectangle.x, rectangle.xMax, math.saturate(normalizedRectCoordinates.x)), math.lerp(rectangle.y, rectangle.yMax, math.saturate(normalizedRectCoordinates.y)));
+        public static float2 PointToNormalized(Rect rectangle, float2 point)
+            => new(InverseLerp(rectangle.x, rectangle.xMax, point.x), InverseLerp(rectangle.y, rectangle.yMax, point.y));
+        static float InverseLerp(float a, float b, float v) => a != b ? math.saturate(math.unlerp(a, b, v)) : 0f;
 
         public static bool operator ==(Rect a, Rect b) => a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
         public static bool operator !=(Rect a, Rect b) => !(a == b);
@@ -194,13 +195,13 @@ namespace ZEngine
         public static void EndHorizontal() => Gui.Call(GuiOp.EndHorizontal, "", "", default, default);
         public static void BeginVertical(params GUILayoutOption[] options) => Gui.Call(GuiOp.BeginVertical, "", "", default, default);
         public static void EndVertical() => Gui.Call(GuiOp.EndVertical, "", "", default, default);
-        public static Vector2 BeginScrollView(Vector2 scrollPosition, params GUILayoutOption[] options)
+        public static float2 BeginScrollView(float2 scrollPosition, params GUILayoutOption[] options)
         {
             float h = 0;
             if (options != null) foreach (var o in options) if (o.height >= 0) h = o.height;
             Span<float> outv = stackalloc float[2] { scrollPosition.x, scrollPosition.y };
             Gui.Call(GuiOp.BeginScroll, "", "", stackalloc float[] { scrollPosition.x, scrollPosition.y, h }, outv);
-            return new Vector2(outv[0], outv[1]);
+            return new float2(outv[0], outv[1]);
         }
         public static void EndScrollView() => Gui.Call(GuiOp.EndScroll, "", "", default, default);
 
@@ -319,23 +320,23 @@ namespace ZEngineEditor
         public static int IntSlider(string label, int value, int leftValue, int rightValue, params GUILayoutOption[] options)
             => (int)Gui.Float(GuiOp.IntSlider, label, stackalloc float[] { value, leftValue, rightValue }, options);
 
-        public static Vector2 Vector2Field(string label, Vector2 value, params GUILayoutOption[] options)
+        public static float2 Vector2Field(string label, float2 value, params GUILayoutOption[] options)
         {
             Span<float> v = stackalloc float[2] { value.x, value.y };
             Gui.Vector(label, v, options);
-            return new Vector2(v[0], v[1]);
+            return new float2(v[0], v[1]);
         }
-        public static Vector3 Vector3Field(string label, Vector3 value, params GUILayoutOption[] options)
+        public static float3 Vector3Field(string label, float3 value, params GUILayoutOption[] options)
         {
             Span<float> v = stackalloc float[3] { value.x, value.y, value.z };
             Gui.Vector(label, v, options);
-            return new Vector3(v[0], v[1], v[2]);
+            return new float3(v[0], v[1], v[2]);
         }
-        public static Vector4 Vector4Field(string label, Vector4 value, params GUILayoutOption[] options)
+        public static float4 Vector4Field(string label, float4 value, params GUILayoutOption[] options)
         {
             Span<float> v = stackalloc float[4] { value.x, value.y, value.z, value.w };
             Gui.Vector(label, v, options);
-            return new Vector4(v[0], v[1], v[2], v[3]);
+            return new float4(v[0], v[1], v[2], v[3]);
         }
         public static Color ColorField(string label, Color value, params GUILayoutOption[] options)
         {
@@ -392,7 +393,7 @@ namespace ZEngineEditor
         public static void EndHorizontal() => GUILayout.EndHorizontal();
         public static void BeginVertical(params GUILayoutOption[] options) => GUILayout.BeginVertical(options);
         public static void EndVertical() => GUILayout.EndVertical();
-        public static Vector2 BeginScrollView(Vector2 scrollPosition, params GUILayoutOption[] options) => GUILayout.BeginScrollView(scrollPosition, options);
+        public static float2 BeginScrollView(float2 scrollPosition, params GUILayoutOption[] options) => GUILayout.BeginScrollView(scrollPosition, options);
         public static void EndScrollView() => GUILayout.EndScrollView();
 
         public sealed class HorizontalScope : IDisposable
@@ -409,8 +410,8 @@ namespace ZEngineEditor
 
         public sealed class ScrollViewScope : IDisposable
         {
-            public Vector2 scrollPosition;
-            public ScrollViewScope(Vector2 scrollPosition, params GUILayoutOption[] options) { this.scrollPosition = BeginScrollView(scrollPosition, options); }
+            public float2 scrollPosition;
+            public ScrollViewScope(float2 scrollPosition, params GUILayoutOption[] options) { this.scrollPosition = BeginScrollView(scrollPosition, options); }
             public void Dispose() => EndScrollView();
         }
     }

@@ -208,9 +208,9 @@ namespace ZEngineEditor
         }
         float F(int i) => Node is JsonArray a && i < a.Count && a[i] is JsonValue v && v.TryGetValue(out double d) ? (float)d : 0f;
         static JsonArray Arr(params float[] v) => new(v.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
-        public Vector2 vector2Value { get => new(F(0), F(1)); set => SetNode(_ => Arr(value.x, value.y)); }
-        public Vector3 vector3Value { get => new(F(0), F(1), F(2)); set => SetNode(_ => Arr(value.x, value.y, value.z)); }
-        public Vector4 vector4Value { get => new(F(0), F(1), F(2), F(3)); set => SetNode(_ => Arr(value.x, value.y, value.z, value.w)); }
+        public float2 vector2Value { get => new(F(0), F(1)); set => SetNode(_ => Arr(value.x, value.y)); }
+        public float3 vector3Value { get => new(F(0), F(1), F(2)); set => SetNode(_ => Arr(value.x, value.y, value.z)); }
+        public float4 vector4Value { get => new(F(0), F(1), F(2), F(3)); set => SetNode(_ => Arr(value.x, value.y, value.z, value.w)); }
         public Color colorValue
         {
             get => Node is JsonArray a && a.Count >= 3 ? new Color(F(0), F(1), F(2), a.Count > 3 ? F(3) : 1f) : Color.white;

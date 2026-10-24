@@ -18,8 +18,8 @@ namespace ZEngineEditor
     {
         public static Event current { get; internal set; } = new();
         public EventType type = EventType.Repaint;
-        public Vector2 mousePosition;
-        public Vector2 delta;
+        public float2 mousePosition;
+        public float2 delta;
         public int button;
         public bool shift, control, alt;
         public bool command => control;
@@ -46,9 +46,9 @@ namespace ZEngineEditor
         public static event Action<SceneView>? duringSceneGui;
         public static SceneView? lastActiveSceneView { get; } = new();
         public static SceneView? currentDrawingSceneView => lastActiveSceneView;
-        public Vector3 pivot => new(m_info[6], m_info[7], m_info[8]);
-        public Vector3 cameraPosition => new(m_info[0], m_info[1], m_info[2]);
-        public Vector3 cameraForward => new(m_info[3], m_info[4], m_info[5]);
+        public float3 pivot => new(m_info[6], m_info[7], m_info[8]);
+        public float3 cameraPosition => new(m_info[0], m_info[1], m_info[2]);
+        public float3 cameraForward => new(m_info[3], m_info[4], m_info[5]);
         public bool orthographic => m_info[9] != 0;
         public void Repaint() { }
         public static void RepaintAll() { }
@@ -67,21 +67,21 @@ namespace ZEngineEditor
     public static class HandleUtility
     {
         // World-space size that appears constant on screen (about 80 pixels) at `position`.
-        public static float GetHandleSize(Vector3 position)
+        public static float GetHandleSize(float3 position)
         {
             Span<float> o = stackalloc float[1] { 1 };
-            Vector3 p = Handles.matrix.MultiplyPoint3x4(position);
+            float3 p = math.transform(Handles.matrix, position);
             Handles.Op(216, "", stackalloc float[] { p.x, p.y, p.z }, o);
             return o[0];
         }
 
         // Position in pixels from the top-left corner of the Scene view.
-        public static Vector2 WorldToGUIPoint(Vector3 world)
+        public static float2 WorldToGUIPoint(float3 world)
         {
             Span<float> o = stackalloc float[2];
-            Vector3 p = Handles.matrix.MultiplyPoint3x4(world);
+            float3 p = math.transform(Handles.matrix, world);
             Handles.Op(217, "", stackalloc float[] { p.x, p.y, p.z }, o);
-            return new Vector2(o[0], o[1]);
+            return new float2(o[0], o[1]);
         }
 
         public static void Repaint() { }
@@ -90,11 +90,11 @@ namespace ZEngineEditor
 
     public static class Handles
     {
-        public delegate void CapFunction(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType);
+        public delegate void CapFunction(int controlID, float3 position, quaternion rotation, float size, EventType eventType);
 
         public static Color color = Color.white;
-        public static Matrix4x4 matrix = Matrix4x4.identity;
-        public static Matrix4x4 inverseMatrix => matrix.inverse;
+        public static float4x4 matrix = float4x4.identity;
+        public static float4x4 inverseMatrix => math.inverse(matrix);
         public static Color xAxisColor => new(0.86f, 0.25f, 0.22f, 1);
         public static Color yAxisColor => new(0.55f, 0.82f, 0.29f, 1);
         public static Color zAxisColor => new(0.23f, 0.53f, 0.92f, 1);
@@ -106,16 +106,17 @@ namespace ZEngineEditor
         internal static void Reset()
         {
             color = Color.white;
-            matrix = Matrix4x4.identity;
+            matrix = float4x4.identity;
         }
 
         internal static int Op(int op, string text, ReadOnlySpan<float> input, Span<float> output) => Gui.RawOp(op, "", text, input, output);
 
-        static Vector3 P(Vector3 p) => matrix.MultiplyPoint3x4(p);
-        static Vector3 D(Vector3 d) => matrix.MultiplyVector(d);
-        static Vector3 InvP(Vector3 p) => matrix.isIdentity ? p : matrix.inverse.MultiplyPoint3x4(p);
-        static float S(float size) => size * Math.Max(matrix.lossyScale.x, Math.Max(matrix.lossyScale.y, matrix.lossyScale.z));
-        static Quaternion R(Quaternion q) => matrix.isIdentity ? q : matrix.rotation * q;
+        static float3 P(float3 p) => math.transform(matrix, p);
+        static float3 D(float3 d) => math.rotate(matrix, d);
+        static float3 InvP(float3 p) => matrix.Equals(float4x4.identity) ? p : math.transform(math.inverse(matrix), p);
+        static float S(float size) => size * math.cmax(math.lossyscale(matrix));
+        static quaternion MatrixRotation => quaternion.LookRotationSafe(matrix.c2.xyz, matrix.c1.xyz);
+        static quaternion R(quaternion q) => matrix.Equals(float4x4.identity) ? q : math.mul(MatrixRotation, q);
 
         static int CapKind(CapFunction? cap) => cap?.Method.DeclaringType == typeof(Handles) ? cap.Method.Name switch
         {
@@ -130,167 +131,167 @@ namespace ZEngineEditor
         } : 0;
 
         // ---- drawing
-        public static void DrawLine(Vector3 p1, Vector3 p2) => DrawLine(p1, p2, 0);
-        public static void DrawLine(Vector3 p1, Vector3 p2, float thickness)
+        public static void DrawLine(float3 p1, float3 p2) => DrawLine(p1, p2, 0);
+        public static void DrawLine(float3 p1, float3 p2, float thickness)
         {
-            Vector3 a = P(p1), b = P(p2);
+            float3 a = P(p1), b = P(p2);
             Op(200, "", stackalloc float[] { color.r, color.g, color.b, color.a, a.x, a.y, a.z, b.x, b.y, b.z, thickness }, default);
         }
 
-        public static void DrawLines(Vector3[] lineSegments)
+        public static void DrawLines(float3[] lineSegments)
         {
             for (int i = 0; i + 1 < lineSegments.Length; i += 2) DrawLine(lineSegments[i], lineSegments[i + 1]);
         }
 
-        public static void DrawPolyLine(params Vector3[] points) => DrawAAPolyLine(0, points);
-        public static void DrawAAPolyLine(params Vector3[] points) => DrawAAPolyLine(2, points);
-        public static void DrawAAPolyLine(float width, params Vector3[] points)
+        public static void DrawPolyLine(params float3[] points) => DrawAAPolyLine(0, points);
+        public static void DrawAAPolyLine(params float3[] points) => DrawAAPolyLine(2, points);
+        public static void DrawAAPolyLine(float width, params float3[] points)
         {
             if (points == null || points.Length < 2) return;
             var data = new float[5 + points.Length * 3];
             data[0] = color.r; data[1] = color.g; data[2] = color.b; data[3] = color.a; data[4] = width;
             for (int i = 0; i < points.Length; i++)
             {
-                Vector3 p = P(points[i]);
+                float3 p = P(points[i]);
                 data[5 + i * 3] = p.x; data[6 + i * 3] = p.y; data[7 + i * 3] = p.z;
             }
             Op(207, "", data, default);
         }
 
-        public static void DrawDottedLine(Vector3 p1, Vector3 p2, float screenSpaceSize)
+        public static void DrawDottedLine(float3 p1, float3 p2, float screenSpaceSize)
         {
-            Vector3 a = P(p1), b = P(p2);
+            float3 a = P(p1), b = P(p2);
             Op(206, "", stackalloc float[] { color.r, color.g, color.b, color.a, a.x, a.y, a.z, b.x, b.y, b.z, screenSpaceSize }, default);
         }
 
-        public static void DrawWireDisc(Vector3 center, Vector3 normal, float radius, float thickness = 0)
+        public static void DrawWireDisc(float3 center, float3 normal, float radius, float thickness = 0)
         {
-            Vector3 c = P(center), n = D(normal);
+            float3 c = P(center), n = D(normal);
             Op(201, "", stackalloc float[] { color.r, color.g, color.b, color.a, c.x, c.y, c.z, n.x, n.y, n.z, S(radius), thickness }, default);
         }
 
-        public static void DrawSolidDisc(Vector3 center, Vector3 normal, float radius)
+        public static void DrawSolidDisc(float3 center, float3 normal, float radius)
         {
-            Vector3 c = P(center), n = D(normal);
+            float3 c = P(center), n = D(normal);
             Op(203, "", stackalloc float[] { color.r, color.g, color.b, color.a, c.x, c.y, c.z, n.x, n.y, n.z, S(radius) }, default);
         }
 
-        public static void DrawWireArc(Vector3 center, Vector3 normal, Vector3 from, float angle, float radius, float thickness = 0)
+        public static void DrawWireArc(float3 center, float3 normal, float3 from, float angle, float radius, float thickness = 0)
         {
-            Vector3 c = P(center), n = D(normal), f = D(from);
+            float3 c = P(center), n = D(normal), f = D(from);
             Op(202, "", stackalloc float[] { color.r, color.g, color.b, color.a, c.x, c.y, c.z, n.x, n.y, n.z, f.x, f.y, f.z, angle, S(radius), thickness }, default);
         }
 
-        public static void DrawSolidArc(Vector3 center, Vector3 normal, Vector3 from, float angle, float radius)
+        public static void DrawSolidArc(float3 center, float3 normal, float3 from, float angle, float radius)
         {
-            Vector3 c = P(center), n = D(normal), f = D(from);
+            float3 c = P(center), n = D(normal), f = D(from);
             Op(204, "", stackalloc float[] { color.r, color.g, color.b, color.a, c.x, c.y, c.z, n.x, n.y, n.z, f.x, f.y, f.z, angle, S(radius) }, default);
         }
 
-        public static void DrawWireCube(Vector3 center, Vector3 size)
+        public static void DrawWireCube(float3 center, float3 size)
         {
-            Vector3 h = size * 0.5f;
-            Span<Vector3> c = stackalloc Vector3[8];
+            float3 h = size * 0.5f;
+            Span<float3> c = stackalloc float3[8];
             for (int i = 0; i < 8; i++)
-                c[i] = center + new Vector3((i & 1) != 0 ? h.x : -h.x, (i & 2) != 0 ? h.y : -h.y, (i & 4) != 0 ? h.z : -h.z);
+                c[i] = center + new float3((i & 1) != 0 ? h.x : -h.x, (i & 2) != 0 ? h.y : -h.y, (i & 4) != 0 ? h.z : -h.z);
             ReadOnlySpan<int> e = stackalloc int[] { 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 1, 3, 4, 6, 5, 7, 0, 4, 1, 5, 2, 6, 3, 7 };
             for (int i = 0; i < e.Length; i += 2) DrawLine(c[e[i]], c[e[i + 1]]);
         }
 
-        public static void Label(Vector3 position, string text)
+        public static void Label(float3 position, string text)
         {
-            Vector3 p = P(position);
+            float3 p = P(position);
             Op(205, text ?? "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z }, default);
         }
-        public static void Label(Vector3 position, GUIContent content) => Label(position, content.text);
+        public static void Label(float3 position, GUIContent content) => Label(position, content.text);
 
         // ---- caps (drawn directly when called with EventType.Repaint)
-        static void Cap(int kind, Vector3 position, float size, EventType eventType)
+        static void Cap(int kind, float3 position, float size, EventType eventType)
         {
             if (eventType != EventType.Repaint) return;
-            Vector3 p = P(position);
+            float3 p = P(position);
             Op(219, "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z, S(size), kind }, default);
         }
-        public static void DotHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) => Cap(0, position, size, eventType);
-        public static void RectangleHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) => Cap(1, position, size, eventType);
-        public static void CircleHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) => Cap(2, position, size, eventType);
-        public static void SphereHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) => Cap(3, position, size, eventType);
-        public static void CubeHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) => Cap(4, position, size, eventType);
-        public static void ArrowHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType)
+        public static void DotHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType) => Cap(0, position, size, eventType);
+        public static void RectangleHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType) => Cap(1, position, size, eventType);
+        public static void CircleHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType) => Cap(2, position, size, eventType);
+        public static void SphereHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType) => Cap(3, position, size, eventType);
+        public static void CubeHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType) => Cap(4, position, size, eventType);
+        public static void ArrowHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType)
         {
             if (eventType != EventType.Repaint) return;
-            DrawLine(position, position + rotation * Vector3.forward * size);
-            Cap(6, position + rotation * Vector3.forward * size, size * 0.2f, eventType);
+            DrawLine(position, position + math.mul(rotation, math.forward()) * size);
+            Cap(6, position + math.mul(rotation, math.forward()) * size, size * 0.2f, eventType);
         }
-        public static void ConeHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) => Cap(6, position, size, eventType);
+        public static void ConeHandleCap(int controlID, float3 position, quaternion rotation, float size, EventType eventType) => Cap(6, position, size, eventType);
 
         // ---- interactive handles
-        public static Vector3 FreeMoveHandle(Vector3 position, float size, Vector3 snap, CapFunction capFunction)
+        public static float3 FreeMoveHandle(float3 position, float size, float3 snap, CapFunction capFunction)
             => FreeMove(position, size, CapKind(capFunction));
-        public static Vector3 FreeMoveHandle(Vector3 position, Quaternion rotation, float size, Vector3 snap, CapFunction capFunction)
+        public static float3 FreeMoveHandle(float3 position, quaternion rotation, float size, float3 snap, CapFunction capFunction)
             => FreeMove(position, size, CapKind(capFunction));
 
-        static Vector3 FreeMove(Vector3 position, float size, int cap)
+        static float3 FreeMove(float3 position, float size, int cap)
         {
-            Vector3 p = P(position);
+            float3 p = P(position);
             Span<float> o = stackalloc float[3] { p.x, p.y, p.z };
             if (Op(210, "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z, S(size), cap }, o) <= 0) return position;
             GUI.changed = true;
-            return InvP(new Vector3(o[0], o[1], o[2]));
+            return InvP(new float3(o[0], o[1], o[2]));
         }
 
-        public static Vector3 Slider(Vector3 position, Vector3 direction) => Slider(position, direction, HandleUtility.GetHandleSize(position), ArrowHandleCap, 0);
-        public static Vector3 Slider(Vector3 position, Vector3 direction, float size, CapFunction capFunction, float snap)
+        public static float3 Slider(float3 position, float3 direction) => Slider(position, direction, HandleUtility.GetHandleSize(position), ArrowHandleCap, 0);
+        public static float3 Slider(float3 position, float3 direction, float size, CapFunction capFunction, float snap)
         {
-            Vector3 p = P(position), d = D(direction).normalized;
+            float3 p = P(position), d = math.normalizesafe(D(direction));
             Span<float> o = stackalloc float[3] { p.x, p.y, p.z };
             if (Op(211, "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z, d.x, d.y, d.z, S(size), CapKind(capFunction) }, o) <= 0) return position;
             GUI.changed = true;
-            Vector3 r = new(o[0], o[1], o[2]);
+            float3 r = new(o[0], o[1], o[2]);
             if (snap > 0)
             {
-                float along = Vector3.Dot(r - p, d);
+                float along = math.dot(r - p, d);
                 r = p + d * (MathF.Round(along / snap) * snap);
             }
             return InvP(r);
         }
 
-        public static Vector3 PositionHandle(Vector3 position, Quaternion rotation)
+        public static float3 PositionHandle(float3 position, quaternion rotation)
         {
-            Vector3 p = P(position);
-            Quaternion q = R(rotation);
+            float3 p = P(position);
+            quaternion q = R(rotation);
             Span<float> o = stackalloc float[3] { p.x, p.y, p.z };
-            if (Op(212, "", stackalloc float[] { p.x, p.y, p.z, q.x, q.y, q.z, q.w }, o) <= 0) return position;
+            if (Op(212, "", stackalloc float[] { p.x, p.y, p.z, q.value.x, q.value.y, q.value.z, q.value.w }, o) <= 0) return position;
             GUI.changed = true;
-            return InvP(new Vector3(o[0], o[1], o[2]));
+            return InvP(new float3(o[0], o[1], o[2]));
         }
 
-        public static Quaternion RotationHandle(Quaternion rotation, Vector3 position)
+        public static quaternion RotationHandle(quaternion rotation, float3 position)
         {
-            Vector3 p = P(position);
-            Quaternion q = R(rotation);
+            float3 p = P(position);
+            quaternion q = R(rotation);
             Span<float> o = stackalloc float[2];
-            if (Op(213, "", stackalloc float[] { p.x, p.y, p.z, q.x, q.y, q.z, q.w }, o) <= 0) return rotation;
+            if (Op(213, "", stackalloc float[] { p.x, p.y, p.z, q.value.x, q.value.y, q.value.z, q.value.w }, o) <= 0) return rotation;
             GUI.changed = true;
-            Vector3 axis = q * ((int)o[0] switch { 0 => Vector3.right, 1 => Vector3.up, _ => Vector3.forward });
-            Quaternion world = Quaternion.AngleAxis(o[1], axis) * q;
-            return matrix.isIdentity ? world : Quaternion.Inverse(matrix.rotation) * world;
+            float3 axis = math.mul(q, (int)o[0] switch { 0 => math.right(), 1 => math.up(), _ => math.forward() });
+            quaternion world = math.mul(quaternion.AxisAngle(axis, math.radians(o[1])), q);   // the handle reports degrees
+            return matrix.Equals(float4x4.identity) ? world : math.mul(math.inverse(MatrixRotation), world);
         }
 
-        public static float RadiusHandle(Quaternion rotation, Vector3 position, float radius)
+        public static float RadiusHandle(quaternion rotation, float3 position, float radius)
         {
-            Vector3 p = P(position);
-            Quaternion q = R(rotation);
+            float3 p = P(position);
+            quaternion q = R(rotation);
             Span<float> o = stackalloc float[1] { S(radius) };
-            if (Op(214, "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z, q.x, q.y, q.z, q.w, S(radius) }, o) <= 0) return radius;
+            if (Op(214, "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z, q.value.x, q.value.y, q.value.z, q.value.w, S(radius) }, o) <= 0) return radius;
             GUI.changed = true;
             float scale = S(1);
             return scale > 1e-6f ? Math.Max(0, o[0] / scale) : radius;
         }
 
-        public static bool Button(Vector3 position, Quaternion direction, float size, float pickSize, CapFunction capFunction)
+        public static bool Button(float3 position, quaternion direction, float size, float pickSize, CapFunction capFunction)
         {
-            Vector3 p = P(position);
+            float3 p = P(position);
             return Op(215, "", stackalloc float[] { color.r, color.g, color.b, color.a, p.x, p.y, p.z, S(size), S(pickSize), CapKind(capFunction) }, default) > 0;
         }
 
@@ -301,11 +302,11 @@ namespace ZEngineEditor
         public sealed class DrawingScope : IDisposable
         {
             readonly Color m_color;
-            readonly Matrix4x4 m_matrix;
+            readonly float4x4 m_matrix;
             public DrawingScope() : this(color, matrix) { }
             public DrawingScope(Color color) : this(color, matrix) { }
-            public DrawingScope(Matrix4x4 matrix) : this(color, matrix) { }
-            public DrawingScope(Color c, Matrix4x4 m)
+            public DrawingScope(float4x4 matrix) : this(color, matrix) { }
+            public DrawingScope(Color c, float4x4 m)
             {
                 m_color = color;
                 m_matrix = matrix;
@@ -313,7 +314,7 @@ namespace ZEngineEditor
                 matrix = m;
             }
             public Color originalColor => m_color;
-            public Matrix4x4 originalMatrix => m_matrix;
+            public float4x4 originalMatrix => m_matrix;
             public void Dispose() { color = m_color; matrix = m_matrix; }
         }
     }
@@ -434,8 +435,8 @@ namespace ZEngineEditor
             if (root.TryGetProperty("event", out JsonElement e))
             {
                 ev.type = (EventType)(e.TryGetProperty("type", out JsonElement t) ? t.GetInt32() : 7);
-                if (e.TryGetProperty("mouse", out JsonElement m)) ev.mousePosition = new Vector2(m[0].GetSingle(), m[1].GetSingle());
-                if (e.TryGetProperty("delta", out JsonElement dl)) ev.delta = new Vector2(dl[0].GetSingle(), dl[1].GetSingle());
+                if (e.TryGetProperty("mouse", out JsonElement m)) ev.mousePosition = new float2(m[0].GetSingle(), m[1].GetSingle());
+                if (e.TryGetProperty("delta", out JsonElement dl)) ev.delta = new float2(dl[0].GetSingle(), dl[1].GetSingle());
                 ev.button = e.TryGetProperty("button", out JsonElement b) ? b.GetInt32() : 0;
                 ev.shift = e.TryGetProperty("shift", out JsonElement sh) && sh.ValueKind == JsonValueKind.True;
                 ev.control = e.TryGetProperty("ctrl", out JsonElement ct) && ct.ValueKind == JsonValueKind.True;

@@ -42,6 +42,15 @@ NS_PREFIX = OrderedDict([
     ('ZEngine.InputSystem', 'InputSystem-'),
     ('ZEngine.Tilemaps', 'Tilemaps-'),
     ('ZEngine.Scripting.LifecycleManagement', 'CodeLifecycle-'),
+    ('ZEngine.Jobs', 'Jobs-'),
+    ('ZEngine.Jobs.LowLevel.Unsafe', 'Jobs-'),
+    ('ZEngine.Collections', 'Collections-'),
+    ('ZEngine.Collections.LowLevel.Unsafe', 'Collections-'),
+    ('ZEngine.Burst', 'Burst-'),
+    ('ZEngine.Burst.CompilerServices', 'Burst-'),
+    ('ZEngine.Rendering', 'Rendering-'),
+    ('ZEngine.Rendering.Universal', 'Rendering-'),
+    ('ZEngine.VFX', 'VFX-'),
     ('ZEngineEditor', 'Editor-'),
     ('ZEngineEditor.AssetImporters', 'Editor-'),
     ('ZEngineEditor.EditorTools', 'Editor-'),
@@ -63,6 +72,15 @@ NS_TITLE = {
     'ZEngine.InputSystem': ('ZEngine.InputSystem', 'Input System: действия, карты, привязки, перепривязка.'),
     'ZEngine.Tilemaps': ('ZEngine.Tilemaps', 'Тайлмапы: Tilemap, рендерер и коллайдер.'),
     'ZEngine.Scripting.LifecycleManagement': ('ZEngine.Scripting.LifecycleManagement', 'Атрибуты жизненного цикла кода: загрузка, выгрузка, режимы редактора.'),
+    'ZEngine.Jobs': ('ZEngine.Jobs', 'Задания: IJob, IJobParallelFor, IJobFor, JobHandle и зависимости.'),
+    'ZEngine.Jobs.LowLevel.Unsafe': ('ZEngine.Jobs.LowLevel.Unsafe', 'Низкоуровневое API заданий: JobsUtility.'),
+    'ZEngine.Collections': ('ZEngine.Collections', 'Нативные контейнеры для заданий и Burst: NativeArray, NativeList, NativeHashMap, FixedString.'),
+    'ZEngine.Collections.LowLevel.Unsafe': ('ZEngine.Collections.LowLevel.Unsafe', 'Небезопасные контейнеры и память: UnsafeList, UnsafeUtility, AtomicSafetyHandle.'),
+    'ZEngine.Burst': ('ZEngine.Burst', 'Burst: BurstCompile, BurstCompiler, FunctionPointer, SharedStatic.'),
+    'ZEngine.Burst.CompilerServices': ('ZEngine.Burst.CompilerServices', 'Подсказки компилятору Burst.'),
+    'ZEngine.Rendering': ('ZEngine.Rendering', 'Конвейер рендера и его настройки.'),
+    'ZEngine.Rendering.Universal': ('ZEngine.Rendering.Universal', 'Компоненты универсального конвейера рендера.'),
+    'ZEngine.VFX': ('ZEngine.VFX', 'Графы визуальных эффектов (VisualEffect).'),
     'ZEngineEditor': ('ZEngineEditor', 'API расширения редактора: окна, Inspector, SerializedObject, Handles, Undo, Selection.'),
     'ZEngineEditor.AssetImporters': ('ZEngineEditor.AssetImporters', 'Импорт ассетов: ScriptedImporter, AssetPostprocessor, настройки импортёров.'),
     'ZEngineEditor.EditorTools': ('ZEngineEditor.EditorTools', 'Инструменты сцены (EditorTool).'),
@@ -72,7 +90,9 @@ NS_TITLE = {
 SECTION_OF_NS = [
     ('Runtime', ['ZEngine', 'ZEngine.UI', 'ZEngine.UIElements', 'ZEngine.AI', 'ZEngine.Tilemaps',
                  'ZEngine.InputSystem', 'ZEngine.Networking', 'ZEngine.Playables', 'ZEngine.Animations',
-                 'ZEngine.Audio', 'ZEngine.Timeline']),
+                 'ZEngine.Audio', 'ZEngine.Timeline', 'ZEngine.Rendering', 'ZEngine.Rendering.Universal', 'ZEngine.VFX']),
+    ('Задания, Burst и коллекции', ['ZEngine.Jobs', 'ZEngine.Jobs.LowLevel.Unsafe', 'ZEngine.Collections',
+                                   'ZEngine.Collections.LowLevel.Unsafe', 'ZEngine.Burst', 'ZEngine.Burst.CompilerServices']),
     ('Инструменты и жизненный цикл', ['ZEngine.Scripting.LifecycleManagement', 'ZEngine.Testing', 'ZEngine.Build']),
     ('Редактор', ['ZEngineEditor', 'ZEngineEditor.AssetImporters', 'ZEngineEditor.EditorTools', 'ZEngineEditor.Overlays']),
 ]
@@ -251,6 +271,9 @@ def desc_cell(s):
     return esc_cell(s) if s else '—'
 
 
+SWIZZLE = re.compile(r'^[xyzw]{2,4}$')
+
+
 def render_members(t, tdesc, ctx_ns, lines, anchor_names, heading='##'):
     """Append member sections of type t to lines."""
     # constructors
@@ -265,8 +288,11 @@ def render_members(t, tdesc, ctx_ns, lines, anchor_names, heading='##'):
         if d:
             lines.append(d + '\n')
 
-    # properties
+    # properties; swizzles of the math vectors (xy, zyx, xxyy...) are summarized in one line
     props = t.get('properties', [])
+    swizzles = [p for p in props if not p['isStatic'] and SWIZZLE.match(p['name'])]
+    if swizzles:
+        props = [p for p in props if p not in swizzles]
     for static in (False, True):
         ps = [p for p in props if p['isStatic'] == static]
         if not ps:
@@ -288,6 +314,12 @@ def render_members(t, tdesc, ctx_ns, lines, anchor_names, heading='##'):
                 nm += ' *(virtual)*'
             lines.append(f"| {nm} | {type_md(p['type'], ctx_ns)} | {acc} | {desc_cell(d)} |")
         lines.append('')
+    if swizzles:
+        comps = sorted({c for p in swizzles for c in p['name']}, key='xyzw'.index)
+        lines.append(f"{heading} Свизлы\n")
+        lines.append(f"{len(swizzles)} свойств из 2–4 компонент `{''.join(comps)}` в любом порядке и с повторами "
+                     f"(`{swizzles[0]['name']}`, `{swizzles[-1]['name']}`…): возвращают вектор того же типа элементов; "
+                     "присваивание — для сочетаний без повторов (`v.xz = …`).\n")
 
     # fields
     fields = t.get('fields', [])
@@ -698,7 +730,8 @@ for t in types:
     names = set()
     for k in ('ctors',):
         if t.get(k): names.add('.ctor')
-    for p in t.get('properties', []): names.add(p['name'])
+    for p in t.get('properties', []):
+        if p['isStatic'] or not SWIZZLE.match(p['name']): names.add(p['name'])   # swizzles share one summary line
     for f in t.get('fields', []): names.add(f['name'])
     for e in t.get('events', []): names.add(e['name'])
     for m in t.get('methods', []): names.add('operator ' + m['name'][3:] if m['isOperator'] else m['name'])

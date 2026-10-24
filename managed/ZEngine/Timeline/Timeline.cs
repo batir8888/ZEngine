@@ -425,7 +425,7 @@ namespace ZEngine.Timeline
             if (t == typeof(int)) return (int)v;
             if (t == typeof(bool)) return (bool)v;
             if (t == typeof(string)) return (string?)v;
-            if (t == typeof(Vector3) && v is JsonArray a3) return new Vector3((float)a3[0]!, (float)a3[1]!, (float)a3[2]!);
+            if (t == typeof(float3) && v is JsonArray a3) return new float3((float)a3[0]!, (float)a3[1]!, (float)a3[2]!);
             if (t == typeof(Color) && v is JsonArray ac) return new Color((float)ac[0]!, (float)ac[1]!, (float)ac[2]!, ac.Count > 3 ? (float)ac[3]! : 1f);
             if (t.IsEnum) return Enum.ToObject(t, (int)v);
             return JsonSerializer.Deserialize(v.ToJsonString(), t);
