@@ -54,16 +54,16 @@ public class Sequence : MonoBehaviour
     IEnumerator Start()                       // Start сам может быть корутиной
     {
         yield return new WaitUntil(() => opened);
-        yield return StartCoroutine(Slide(door, Vector3.up * 3f, 1.5f));
+        yield return StartCoroutine(Slide(door, math.up() * 3f, 1.5f));
         Debug.Log("дверь открыта");
     }
 
-    IEnumerator Slide(Transform t, Vector3 delta, float seconds)
+    IEnumerator Slide(Transform t, float3 delta, float seconds)
     {
-        Vector3 from = t.position, to = from + delta;
+        float3 from = t.position, to = from + delta;
         for (float e = 0; e < seconds; e += Time.deltaTime)
         {
-            t.position = Vector3.Lerp(from, to, e / seconds);
+            t.position = math.lerp(from, to, e / seconds);
             yield return null;
         }
         t.position = to;

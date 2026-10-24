@@ -653,7 +653,7 @@ members:
 @@ ZEngine.UIElements.PointerEventBase
 # abstract class PointerEventBase : EventBase
 summary: Базовый класс событий указателя: координаты, кнопка, количество кликов и модификаторы.
-remarks: Координаты — в пикселях панели; ось Y направлена вниз. `Vector3.z` всегда равен 0.
+remarks: Координаты — в пикселях панели; ось Y направлена вниз. `float3.z` всегда равен 0.
 example: Перетаскивание элемента мышью
 ```csharp
 using ZEngine;
@@ -689,11 +689,11 @@ public class DragWindow : MonoBehaviour
 members:
 # protected PointerEventBase()
 .ctor: Защищённый конструктор; события создаёт движок.
-# public Vector3 position { get; }
+# public float3 position { get; }
 position: Позиция указателя в координатах панели.
-# public Vector3 localPosition { get; }
+# public float3 localPosition { get; }
 localPosition: Позиция указателя в локальных координатах `currentTarget`.
-# public Vector3 deltaPosition { get; }
+# public float3 deltaPosition { get; }
 deltaPosition: Смещение указателя с предыдущего события (для колеса — величина прокрутки).
 # public int button { get; }
 button: Номер кнопки мыши (0 — левая, 1 — правая, 2 — средняя).
@@ -838,7 +838,7 @@ members:
 .ctor: Создаёт область прокрутки: по умолчанию вертикальную или с заданным режимом.
 # public ScrollViewMode mode { set; }
 mode: Задаёт направления прокрутки.
-# public Vector2 scrollOffset { get; set; }
+# public float2 scrollOffset { get; set; }
 scrollOffset: Текущее смещение прокрутки в пикселях (x — по горизонтали, y — по вертикали).
 
 @@ ZEngine.UIElements.ScrollViewMode
@@ -1038,9 +1038,9 @@ justifyContent: Выравнивание дочерних элементов п�
 overflow: Поведение содержимого за границами элемента (USS `overflow`).
 # public float rotate { set; }
 rotate: Поворот элемента в градусах (USS `rotate`).
-# public Vector2 scale { set; }
+# public float2 scale { set; }
 scale: Масштаб элемента по осям X и Y (USS `scale`).
-# public Vector2 translate { set; }
+# public float2 translate { set; }
 translate: Смещение элемента в пикселях по осям X и Y (USS `translate`).
 # public void Set(string ussProperty, string value)
 Set: Устанавливает inline-значение произвольного USS-свойства строкой (например `"transition"`); пустая строка удаляет inline-значение.
@@ -1356,16 +1356,16 @@ Q: Возвращает первого потомка заданного тип�
 Query: Создаёт построитель запроса по всем потомкам заданного типа с начальными фильтрами по имени и классу; результат получают через `ToList`, `First`, `ForEach` и др.
 
 @@ ZEngine.UIElements.Vector2Field
-# class Vector2Field : BaseField<Vector2>
-summary: Поле ввода двумерного вектора `Vector2`.
+# class Vector2Field : BaseField<float2>
+summary: Поле ввода двумерного вектора `float2`.
 members:
 # public Vector2Field()
 # public Vector2Field(string label)
 .ctor: Создаёт поле; перегрузка со `label` задаёт подпись.
 
 @@ ZEngine.UIElements.Vector3Field
-# class Vector3Field : BaseField<Vector3>
-summary: Поле ввода трёхмерного вектора `Vector3`.
+# class Vector3Field : BaseField<float3>
+summary: Поле ввода трёхмерного вектора `float3`.
 members:
 # public Vector3Field()
 # public Vector3Field(string label)
@@ -1560,7 +1560,7 @@ summary: Событие прокрутки колеса мыши над элем
 members:
 # public WheelEvent()
 .ctor: Создаёт пустое событие; события приходят от движка.
-# public Vector3 delta { get; }
+# public float3 delta { get; }
 delta: Величина прокрутки колеса (то же, что `deltaPosition`).
 
 @@ ZEngine.UIElements.WhiteSpace

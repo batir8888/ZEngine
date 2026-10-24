@@ -13,32 +13,32 @@ namespace ZEngine
 
         // The Grid component holding the layout (this object or a parent).
         internal virtual uint LayoutComponent => id;
-        public Vector3 cellSize { get => Native.GetVec3(LayoutComponent, "cellSize"); set => Native.SetVec3(LayoutComponent, "cellSize", value); }
-        public Vector3 cellGap { get => Native.GetVec3(LayoutComponent, "cellGap"); set => Native.SetVec3(LayoutComponent, "cellGap", value); }
+        public float3 cellSize { get => Native.GetVec3(LayoutComponent, "cellSize"); set => Native.SetVec3(LayoutComponent, "cellSize", value); }
+        public float3 cellGap { get => Native.GetVec3(LayoutComponent, "cellGap"); set => Native.SetVec3(LayoutComponent, "cellGap", value); }
         public CellLayout cellLayout { get => (CellLayout)Native.GetInt(LayoutComponent, "cellLayout"); set => Native.SetInt(LayoutComponent, "cellLayout", (int)value); }
 
         // Conversions use this object's transform: tiles of a Tilemap live in the tilemap's own space.
-        public Vector3Int WorldToCell(Vector3 world)
+        public int3 WorldToCell(float3 world)
         {
             var f = Tiles.Floats(Native.ServiceString("tile.toCell", Tiles.Id(id), Tiles.N(world.x, world.y, world.z)));
-            return f.Length >= 2 ? new Vector3Int((int)f[0], (int)f[1], 0) : Vector3Int.zero;
+            return f.Length >= 2 ? new int3((int)f[0], (int)f[1], 0) : int3.zero;
         }
-        public Vector3Int LocalToCell(Vector3 local) => WorldToCell(transform.TransformPoint(local));
-        public Vector3 GetCellCenterWorld(Vector3Int cell)
+        public int3 LocalToCell(float3 local) => WorldToCell(transform.TransformPoint(local));
+        public float3 GetCellCenterWorld(int3 cell)
         {
             var f = Tiles.Floats(Native.ServiceString("tile.toWorld", Tiles.Id(id), cell.x + " " + cell.y));
-            return f.Length >= 3 ? new Vector3(f[0], f[1], f[2]) : Vector3.zero;
+            return f.Length >= 3 ? new float3(f[0], f[1], f[2]) : float3.zero;
         }
-        public Vector3 GetCellCenterLocal(Vector3Int cell) => transform.InverseTransformPoint(GetCellCenterWorld(cell));
+        public float3 GetCellCenterLocal(int3 cell) => transform.InverseTransformPoint(GetCellCenterWorld(cell));
         // Rectangle grids: the cell's lower-left corner; other layouts: the cell centre (as Unity does).
-        public Vector3 CellToWorld(Vector3Int cell)
+        public float3 CellToWorld(int3 cell)
         {
-            Vector3 c = GetCellCenterWorld(cell);
+            float3 c = GetCellCenterWorld(cell);
             if (cellLayout != CellLayout.Rectangle) return c;
-            Vector3 s = cellSize;
-            return c - transform.TransformVector(new Vector3(s.x * 0.5f, s.y * 0.5f, 0));
+            float3 s = cellSize;
+            return c - transform.TransformVector(new float3(s.x * 0.5f, s.y * 0.5f, 0));
         }
-        public Vector3 CellToLocal(Vector3Int cell) => transform.InverseTransformPoint(CellToWorld(cell));
+        public float3 CellToLocal(int3 cell) => transform.InverseTransformPoint(CellToWorld(cell));
     }
 
     public sealed class Grid : GridLayout { }
@@ -116,29 +116,29 @@ namespace ZEngine
 
             public Color color { get => Native.GetColor(id, "color"); set => Native.SetColor(id, "color", value); }
             public float animationFrameRate { get => Native.GetFloat(id, "animationFrameRate", 1); set => Native.SetFloat(id, "animationFrameRate", value); }
-            public Vector3 tileAnchor { get => Native.GetVec3(id, "tileAnchor"); set => Native.SetVec3(id, "tileAnchor", value); }
+            public float3 tileAnchor { get => Native.GetVec3(id, "tileAnchor"); set => Native.SetVec3(id, "tileAnchor", value); }
             public Grid? layoutGrid => GetComponentInParent<Grid>();
 
-            public void SetTile(Vector3Int position, TileBase? tile) => Native.Service("tile.set", Me, $"{position.x} {position.y} 0 {tile?.reference ?? ""}");
-            public void SetTiles(Vector3Int[] positions, TileBase?[] tiles)
+            public void SetTile(int3 position, TileBase? tile) => Native.Service("tile.set", Me, $"{position.x} {position.y} 0 {tile?.reference ?? ""}");
+            public void SetTiles(int3[] positions, TileBase?[] tiles)
             {
                 var sb = new StringBuilder();
                 for (int i = 0; i < positions.Length && i < tiles.Length; i++)
                     sb.Append(positions[i].x).Append(' ').Append(positions[i].y).Append(" 0 ").Append(tiles[i]?.reference ?? "-").Append(';');
                 Native.Service("tile.setMany", Me, sb.ToString());
             }
-            public TileBase? GetTile(Vector3Int position) => Tile.FromRef(Native.ServiceString("tile.get", Me, position.x + " " + position.y));
-            public T? GetTile<T>(Vector3Int position) where T : TileBase => GetTile(position) as T;
-            public bool HasTile(Vector3Int position) => !string.IsNullOrEmpty(Native.ServiceString("tile.get", Me, position.x + " " + position.y));
-            public void BoxFill(Vector3Int position, TileBase? tile, int startX, int startY, int endX, int endY)
+            public TileBase? GetTile(int3 position) => Tile.FromRef(Native.ServiceString("tile.get", Me, position.x + " " + position.y));
+            public T? GetTile<T>(int3 position) where T : TileBase => GetTile(position) as T;
+            public bool HasTile(int3 position) => !string.IsNullOrEmpty(Native.ServiceString("tile.get", Me, position.x + " " + position.y));
+            public void BoxFill(int3 position, TileBase? tile, int startX, int startY, int endX, int endY)
                 => Native.Service("tile.box", Me, $"{position.x + startX} {position.y + startY} {position.x + endX} {position.y + endY} 0 {tile?.reference ?? ""}");
-            public void FloodFill(Vector3Int position, TileBase? tile) => Native.ServiceValue("tile.flood", Me, $"{position.x} {position.y} 0 {tile?.reference ?? ""}");
+            public void FloodFill(int3 position, TileBase? tile) => Native.ServiceValue("tile.flood", Me, $"{position.x} {position.y} 0 {tile?.reference ?? ""}");
             public void SwapTile(TileBase changeTile, TileBase newTile) => Native.ServiceValue("tile.swap", Me, changeTile.reference + " " + newTile.reference);
             public void ClearAllTiles() => Native.Service("tile.clear", Me);
             public int GetUsedTilesCount() => (int)Native.ServiceValue("tile.count", Me, "");
             public void CompressBounds() { }
             public void RefreshAllTiles() { }
-            public void RefreshTile(Vector3Int position) { }
+            public void RefreshTile(int3 position) { }
 
             // Extent of the painted cells (empty bounds when there are none).
             public BoundsInt cellBounds
@@ -151,32 +151,32 @@ namespace ZEngine
                 }
             }
 
-            public Color GetColor(Vector3Int position)
+            public Color GetColor(int3 position)
             {
                 var f = Tiles.Floats(Native.ServiceString("tile.cell", Me, position.x + " " + position.y));
                 return f.Length >= 5 ? new Color(f[1], f[2], f[3], f[4]) : Color.white;
             }
-            public void SetColor(Vector3Int position, Color color)
+            public void SetColor(int3 position, Color color)
                 => Native.Service("tile.setColor", Me, $"{position.x} {position.y} {Tiles.N(color.r, color.g, color.b, color.a)}");
 
             // Per-cell orientation: quarter turns counter-clockwise and flips.
-            public void SetTileOrientation(Vector3Int position, int quarterTurns, bool flipX = false, bool flipY = false)
+            public void SetTileOrientation(int3 position, int quarterTurns, bool flipX = false, bool flipY = false)
             {
                 int flags = (((quarterTurns % 4) + 4) % 4) | (flipX ? 4 : 0) | (flipY ? 8 : 0);
                 Native.Service("tile.setFlags", Me, $"{position.x} {position.y} {flags}");
             }
-            public (int quarterTurns, bool flipX, bool flipY) GetTileOrientation(Vector3Int position)
+            public (int quarterTurns, bool flipX, bool flipY) GetTileOrientation(int3 position)
             {
                 var f = Tiles.Floats(Native.ServiceString("tile.cell", Me, position.x + " " + position.y));
                 int flags = f.Length >= 1 ? (int)f[0] : 0;
                 return (flags & 3, (flags & 4) != 0, (flags & 8) != 0);
             }
-            public void SetTransformMatrix(Vector3Int position, Matrix4x4 m)
+            public void SetTransformMatrix(int3 position, float4x4 m)
             {
                 // Quarter turns from the X axis direction, flips from the sign of the scale.
-                Vector3 ax = m.MultiplyVector(Vector3.right), ay = m.MultiplyVector(Vector3.up);
+                float3 ax = math.rotate(m, math.right()), ay = math.rotate(m, math.up());
                 bool flipped = ax.x * ay.y - ax.y * ay.x < 0;
-                if (flipped) ax = new Vector3(-ax.x, -ax.y, 0);
+                if (flipped) ax = new float3(-ax.x, -ax.y, 0);
                 int turns = (int)MathF.Round(MathF.Atan2(ax.y, ax.x) / (MathF.PI * 0.5f));
                 SetTileOrientation(position, turns, flipped, false);
             }

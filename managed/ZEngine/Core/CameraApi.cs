@@ -52,7 +52,7 @@ namespace ZEngine
             get
             {
                 if (!usePhysicalProperties) return fieldOfView;
-                Vector2 s = sensorSize;
+                float2 s = sensorSize;
                 float sw = MathF.Max(s.x, 1e-3f), sh = MathF.Max(s.y, 1e-3f), a = aspect;
                 bool fitHeight = gateFit switch
                 {
@@ -65,7 +65,7 @@ namespace ZEngine
             }
         }
 
-        float TanHalfFov => MathF.Tan(EffectiveFov * Mathf.Deg2Rad * 0.5f);
+        float TanHalfFov => MathF.Tan(EffectiveFov * math.TORADIANS * 0.5f);
 
         // Perspective: tangents of the half field of view across and up, and the image centre in normalized device
         // coordinates (a physical camera's lens shift).
@@ -74,13 +74,13 @@ namespace ZEngine
             ox = oy = 0f;
             if (usePhysicalProperties)
             {
-                Vector2 shift = lensShift;
+                float2 shift = lensShift;
                 ox = 2f * shift.x;
                 oy = 2f * shift.y;
                 if (gateFit == GateFitMode.None)
                 {
                     // The sensor stretched to the screen: each axis keeps its own field of view.
-                    Vector2 s = sensorSize;
+                    float2 s = sensorSize;
                     float f = MathF.Max(focalLength, 1e-4f);
                     tx = MathF.Max(s.x, 1e-3f) / (2f * f);
                     ty = MathF.Max(s.y, 1e-3f) / (2f * f);
@@ -92,34 +92,34 @@ namespace ZEngine
         }
 
         // Camera-space offset (x right, y up, z forward) of normalized device coordinates at depth z.
-        Vector3 LocalFromNdc(float nx, float ny, float z)
+        float3 LocalFromNdc(float nx, float ny, float z)
         {
             if (orthographic)
             {
                 float s = orthographicSize;
-                return new Vector3(nx * s * aspect, ny * s, z);
+                return new float3(nx * s * aspect, ny * s, z);
             }
             Lens(out float tx, out float ty, out float ox, out float oy);
-            return new Vector3((nx - ox) * tx * z, (ny - oy) * ty * z, z);
+            return new float3((nx - ox) * tx * z, (ny - oy) * ty * z, z);
         }
 
         static float Safe(float v) => MathF.Abs(v) < 1e-8f ? (v < 0f ? -1e-8f : 1e-8f) : v;
 
         // ---- screen / viewport -> world ---------------------------------------------------------------------
-        public Vector3 ScreenToWorldPoint(Vector3 position) => ViewportToWorldPoint(ScreenToViewportPoint(position));
+        public float3 ScreenToWorldPoint(float3 position) => ViewportToWorldPoint(ScreenToViewportPoint(position));
 
-        public Vector3 ViewportToWorldPoint(Vector3 position)
+        public float3 ViewportToWorldPoint(float3 position)
         {
             Transform tr = transform;
-            return tr.position + tr.rotation * LocalFromNdc(position.x * 2f - 1f, position.y * 2f - 1f, position.z);
+            return tr.position + math.mul(tr.rotation, LocalFromNdc(position.x * 2f - 1f, position.y * 2f - 1f, position.z));
         }
 
-        public Vector3 ScreenToViewportPoint(Vector3 position)
+        public float3 ScreenToViewportPoint(float3 position)
         {
             Rect r = pixelRect;
             return new((position.x - r.x) / Safe(r.width), (position.y - r.y) / Safe(r.height), position.z);
         }
-        public Vector3 ViewportToScreenPoint(Vector3 position)
+        public float3 ViewportToScreenPoint(float3 position)
         {
             Rect r = pixelRect;
             return new(r.x + position.x * r.width, r.y + position.y * r.height, position.z);
@@ -127,10 +127,10 @@ namespace ZEngine
 
         // ---- world -> screen / viewport ---------------------------------------------------------------------
         // Points behind the camera get a negative z.
-        public Vector3 WorldToViewportPoint(Vector3 position)
+        public float3 WorldToViewportPoint(float3 position)
         {
             Transform tr = transform;
-            Vector3 local = Quaternion.Inverse(tr.rotation) * (position - tr.position);
+            float3 local = math.mul(math.inverse(tr.rotation), position - tr.position);
             float a = aspect, nx, ny;
             if (orthographic)
             {
@@ -145,63 +145,63 @@ namespace ZEngine
                 nx = local.x / (z * Safe(tx)) + ox;
                 ny = local.y / (z * Safe(ty)) + oy;
             }
-            return new Vector3(nx * 0.5f + 0.5f, ny * 0.5f + 0.5f, local.z);
+            return new float3(nx * 0.5f + 0.5f, ny * 0.5f + 0.5f, local.z);
         }
 
-        public Vector3 WorldToScreenPoint(Vector3 position) => ViewportToScreenPoint(WorldToViewportPoint(position));
+        public float3 WorldToScreenPoint(float3 position) => ViewportToScreenPoint(WorldToViewportPoint(position));
 
         // ---- rays ------------------------------------------------------------------------------------------
         // The ray starts on the near clip plane and goes through the point.
-        public Ray ScreenPointToRay(Vector3 pos) => ViewportPointToRay(ScreenToViewportPoint(new Vector3(pos.x, pos.y, 0f)));
+        public Ray ScreenPointToRay(float3 pos) => ViewportPointToRay(ScreenToViewportPoint(new float3(pos.x, pos.y, 0f)));
 
-        public Ray ViewportPointToRay(Vector3 pos)
+        public Ray ViewportPointToRay(float3 pos)
         {
             float nx = pos.x * 2f - 1f, ny = pos.y * 2f - 1f;
             Transform tr = transform;
-            Quaternion q = tr.rotation;
+            quaternion q = tr.rotation;
             float near = nearClipPlane;
             if (orthographic)
-                return new Ray(tr.position + q * LocalFromNdc(nx, ny, near), q * Vector3.forward);
-            return new Ray(tr.position + q * LocalFromNdc(nx, ny, near), q * LocalFromNdc(nx, ny, 1f));
+                return new Ray(tr.position + math.mul(q, LocalFromNdc(nx, ny, near)), math.mul(q, math.forward()));
+            return new Ray(tr.position + math.mul(q, LocalFromNdc(nx, ny, near)), math.mul(q, LocalFromNdc(nx, ny, 1f)));
         }
 
-        // ---- matrices (OpenGL conventions, like Matrix4x4.Perspective / Ortho) -------------------------------
-        public Matrix4x4 worldToCameraMatrix
+        // ---- matrices (OpenGL conventions, like float4x4.PerspectiveFov / OrthoOffCenter) -------------------------------
+        public float4x4 worldToCameraMatrix
         {
             get
             {
                 Transform tr = transform;
-                Matrix4x4 view = Matrix4x4.TRS(tr.position, tr.rotation, Vector3.one).inverse;
-                return Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) * view;
+                float4x4 view = math.inverse(float4x4.TRS(tr.position, tr.rotation, new float3(1f)));
+                return math.mul(float4x4.Scale(new float3(1f, 1f, -1f)), view);
             }
         }
 
-        public Matrix4x4 cameraToWorldMatrix => worldToCameraMatrix.inverse;
+        public float4x4 cameraToWorldMatrix => math.inverse(worldToCameraMatrix);
 
-        public Matrix4x4 projectionMatrix
+        public float4x4 projectionMatrix
         {
             get
             {
                 if (orthographic)
                 {
                     float s = orthographicSize, a = aspect;
-                    return Matrix4x4.Ortho(-s * a, s * a, -s, s, nearClipPlane, farClipPlane);
+                    return float4x4.OrthoOffCenter(-s * a, s * a, -s, s, nearClipPlane, farClipPlane);
                 }
-                Matrix4x4 m = Matrix4x4.Perspective(EffectiveFov, aspect, nearClipPlane, farClipPlane);
+                float4x4 m = float4x4.PerspectiveFov(math.radians(EffectiveFov), aspect, nearClipPlane, farClipPlane);
                 if (usePhysicalProperties)
                 {
                     // Per-axis fields of view (gate fit None) and the lens shift (column 2: the view looks along -z).
                     Lens(out float tx, out float ty, out float ox, out float oy);
-                    m.m00 = 1f / tx;
-                    m.m11 = 1f / ty;
-                    m.m02 = -ox;
-                    m.m12 = -oy;
+                    m.c0.x = 1f / tx;
+                    m.c1.y = 1f / ty;
+                    m.c2.x = -ox;
+                    m.c2.y = -oy;
                 }
                 return m;
             }
         }
 
-        public Matrix4x4 cameraToClipMatrix => projectionMatrix * worldToCameraMatrix;
+        public float4x4 cameraToClipMatrix => math.mul(projectionMatrix, worldToCameraMatrix);
 
         // ---- enumeration -----------------------------------------------------------------------------------
         // Enabled cameras of active objects, lowest depth first.

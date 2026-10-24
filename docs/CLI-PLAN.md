@@ -301,7 +301,7 @@
 - В `managed/ZEngine/EditorApi` добавляются:
   - `[CliCommand(string name, string description, MainThread = true)]` на static-метод;
   - `[CliArg(string name, string description)]` на параметры.
-- Поддерживаемые типы: string, числа, bool, enum, `Vector3`, массивы и JSON-объекты.
+- Поддерживаемые типы: string, числа, bool, enum, `float3`, массивы и JSON-объекты.
 - Возвращаемое значение сериализуется в JSON.
 - ScriptHost после компиляции собирает реестр. Новые команды `call_managed`: `{"cmd":"cliList"}` и `{"cmd":"cliRun","name":…,"args":{…}}`; они вызываются через `ScriptSystem::call` (`zengine-script/src/system.rs:462`).
 - **Live:** RPC `cmd.list/cmd.run`.

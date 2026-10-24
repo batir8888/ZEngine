@@ -9,8 +9,8 @@ using ZEngine.AI;
 
 public class NavQueries : MonoBehaviour
 {
-    public Vector3 desired;
-    public Vector3 goal;
+    public float3 desired;
+    public float3 goal;
 
     void Start()
     {
@@ -25,7 +25,7 @@ public class NavQueries : MonoBehaviour
         {
             float length = 0f;
             for (int i = 1; i < path.corners.Length; i++)
-                length += Vector3.Distance(path.corners[i - 1], path.corners[i]);
+                length += math.distance(path.corners[i - 1], path.corners[i]);
             Debug.Log($"Путь: {length:F1} м, углов: {path.corners.Length}");
         }
 
@@ -38,11 +38,11 @@ public class NavQueries : MonoBehaviour
 members:
 # public const int AllAreas = -1
 AllAreas: Маска областей, включающая все области навигации (`-1`: установлены все биты).
-# public static bool CalculatePath(Vector3 sourcePosition, Vector3 targetPosition, int areaMask, NavMeshPath path)
+# public static bool CalculatePath(float3 sourcePosition, float3 targetPosition, int areaMask, NavMeshPath path)
 CalculatePath: Строит путь по навигационной сетке от `sourcePosition` до `targetPosition` и записывает углы и статус в `path`; `areaMask` — битовая маска допустимых областей. Возвращает `true`, если найден путь хотя бы с одним углом (`PathComplete` или `PathPartial`); если цель недостижима, строится частичный путь к ближайшей достижимой точке.
-# public static bool SamplePosition(Vector3 sourcePosition, out NavMeshHit hit, float maxDistance, int areaMask)
+# public static bool SamplePosition(float3 sourcePosition, out NavMeshHit hit, float maxDistance, int areaMask)
 SamplePosition: Ищет ближайшую точку навигационной сетки к `sourcePosition` в радиусе `maxDistance` среди областей из `areaMask`. Возвращает `true` и заполняет `hit` (`position`, `distance`, `mask`), если точка найдена.
-# public static bool Raycast(Vector3 sourcePosition, Vector3 targetPosition, out NavMeshHit hit, int areaMask)
+# public static bool Raycast(float3 sourcePosition, float3 targetPosition, out NavMeshHit hit, int areaMask)
 Raycast: Трассирует прямую по навигационной сетке от `sourcePosition` к `targetPosition`. Возвращает `true`, если прямая заблокирована (край сетки, вырезанный участок или запрещённая область), и тогда `hit.position` — точка остановки; `false`, если прямая проходима целиком. Если начало не лежит на сетке, возвращается `true` с позицией начала.
 # public static int GetAreaFromName(string areaName)
 GetAreaFromName: Возвращает индекс области навигации по имени из настроек проекта или `-1`, если такой области нет.
@@ -104,7 +104,7 @@ public class Chaser : MonoBehaviour
     void Update()
     {
         if (target == null) return;
-        float distance = Vector3.Distance(transform.position, target.position);
+        float distance = math.distance(transform.position, target.position);
         agent.isStopped = distance <= attackRange;     // в зоне атаки стоим
         if (!agent.isStopped) agent.SetDestination(target.position);
         if (agent.pathStatus == NavMeshPathStatus.PathInvalid)
@@ -153,31 +153,31 @@ remainingDistance: Оставшаяся длина пути до цели, м (�
 isStopped: Если `true`, агент остановлен и не движется по пути (цель и путь сохраняются); `false` возобновляет движение.
 # public NavMeshPathStatus pathStatus { get; }
 pathStatus: Статус текущего пути: `PathComplete`, `PathPartial` (цель недостижима, путь ведёт к ближайшей достижимой точке) или `PathInvalid`.
-# public Vector3 velocity { get; }
+# public float3 velocity { get; }
 velocity: Текущая скорость агента в мировых координатах, м/с.
-# public Vector3 desiredVelocity { get; }
+# public float3 desiredVelocity { get; }
 desiredVelocity: Желаемая скорость; в текущей реализации совпадает с `velocity`.
 # public bool isOnOffMeshLink { get; }
 isOnOffMeshLink: `true`, пока агент проходит `OffMeshLink`.
 # public bool isOnNavMesh { get; }
 isOnNavMesh: `true`, если агент стоит на навигационной сетке (в пределах половины своей высоты).
-# public Vector3 destination { get; set; }
+# public float3 destination { get; set; }
 destination: Текущая цель в мировых координатах; присваивание равносильно `SetDestination`.
-# public Vector3 nextPosition { get; }
+# public float3 nextPosition { get; }
 nextPosition: Позиция агента на сетке, рассчитанная навигацией (без `baseOffset`); при `updatePosition = false` объект на неё не переставляется.
-# public Vector3 steeringTarget { get; }
+# public float3 steeringTarget { get; }
 steeringTarget: Ближайший угол пути, к которому агент движется сейчас; без пути — `nextPosition`.
 # public NavMeshPath path { get; }
 path: Копия текущего пути агента (`NavMeshPath`) с углами и статусом; каждое обращение создаёт новый объект.
-# public bool SetDestination(Vector3 target)
+# public bool SetDestination(float3 target)
 SetDestination: Задаёт цель и сразу строит путь. Возвращает `true`, если путь найден; при `false` путь сбрасывается, а `pathStatus` становится `PathInvalid`.
-# public bool CalculatePath(Vector3 targetPosition, NavMeshPath p)
+# public bool CalculatePath(float3 targetPosition, NavMeshPath p)
 CalculatePath: Строит путь от позиции агента до `targetPosition` с учётом `areaMask` агента и записывает его в `p`, не меняя цель агента. Возвращает `true`, если путь найден.
 # public void ResetPath()
 ResetPath: Сбрасывает цель и текущий путь; агент останавливается.
-# public bool Warp(Vector3 newPosition)
+# public bool Warp(float3 newPosition)
 Warp: Мгновенно переносит агента в `newPosition` (по высоте прижимает к сетке), сбрасывает скорость, цель и путь. Возвращает `true` при успехе.
-# public void Move(Vector3 offset)
+# public void Move(float3 offset)
 Move: Сдвигает агента на `offset` (мировые координаты), не позволяя выйти за границу сетки; цель и путь не меняются.
 # public void CompleteOffMeshLink()
 CompleteOffMeshLink: Завершает проход по `OffMeshLink`: переносит агента в конец связи и продолжает путь. Нужен при `autoTraverseOffMeshLink = false`.
@@ -188,10 +188,10 @@ SetAreaCost: Задаёт стоимость области `areaIndex`; выз�
 # struct NavMeshHit
 summary: Результат запросов `NavMesh.SamplePosition` и `NavMesh.Raycast`.
 members:
-# public Vector3 position
+# public float3 position
 position: Найденная точка на сетке (мировые координаты) или точка, в которой остановился луч.
-# public Vector3 normal
-normal: Нормаль поверхности; в текущей реализации всегда `Vector3.up`.
+# public float3 normal
+normal: Нормаль поверхности; в текущей реализации всегда `math.up()`.
 # public float distance
 distance: Расстояние от исходной точки до `position`, м.
 # public int mask
@@ -216,7 +216,7 @@ public class DoorBlocker : MonoBehaviour
     {
         obstacle = GetComponent<NavMeshObstacle>();
         obstacle.shape = NavMeshObstacleShape.Box;
-        obstacle.size = new Vector3(2f, 3f, 0.3f);
+        obstacle.size = new float3(2f, 3f, 0.3f);
         obstacle.carvingMoveThreshold = 0.05f;
     }
 
@@ -230,9 +230,9 @@ members:
 .ctor: Конструктор по умолчанию. Компонент создают через `GameObject.AddComponent<NavMeshObstacle>()` или в Inspector.
 # public NavMeshObstacleShape shape { get; set; }
 shape: Форма объёма: `Capsule` или `Box`. По умолчанию `Box`.
-# public Vector3 center { get; set; }
+# public float3 center { get; set; }
 center: Центр объёма в локальных координатах объекта.
-# public Vector3 size { get; set; }
+# public float3 size { get; set; }
 size: Размер объёма. Для `Box` — полные размеры по осям; для `Capsule` `x` — диаметр (радиус × 2), `y` — высота.
 # public bool carving { get; set; }
 carving: Если `true`, препятствие вырезает область из навигационной сетки. По умолчанию `false`.
@@ -254,13 +254,13 @@ summary: Путь по навигационной сетке: список уг�
 members:
 # public NavMeshPath()
 .ctor: Создаёт пустой путь со статусом `PathInvalid`.
-# public Vector3[] corners { get; }
+# public float3[] corners { get; }
 corners: Угловые точки пути в мировых координатах от начала к цели; пустой массив, если пути нет.
 # public NavMeshPathStatus status { get; }
 status: Статус пути; по умолчанию `PathInvalid`.
 # public void ClearCorners()
 ClearCorners: Очищает углы и сбрасывает статус в `PathInvalid`.
-# public int GetCornersNonAlloc(Vector3[] results)
+# public int GetCornersNonAlloc(float3[] results)
 GetCornersNonAlloc: Копирует углы пути в `results` без выделения памяти (не больше длины массива) и возвращает число скопированных углов.
 
 @@ ZEngine.AI.NavMeshPathStatus
@@ -418,7 +418,7 @@ public class CrossFade : MonoBehaviour
 
     void Update()
     {
-        float w = Mathf.PingPong(Time.time * 0.5f, 1f);   // 0..1..0
+        float w = math.pingpong(Time.time * 0.5f, 1f);   // 0..1..0
         mixer.SetInputWeight(0, 1f - w);
         mixer.SetInputWeight(1, w);
     }
@@ -675,14 +675,14 @@ performed: `true`, если событие — срабатывание дейс
 # public bool canceled { get; }
 canceled: `true`, если событие — отмена воздействия (`phase == Canceled`).
 # public T ReadValue<T>() where T : struct
-ReadValue: Читает текущее значение действия (`Vector2`, `Vector3`, `float` или `bool`); то же, что `action.ReadValue<T>()`.
+ReadValue: Читает текущее значение действия (`float2`, `float3`, `float` или `bool`); то же, что `action.ReadValue<T>()`.
 # public bool ReadValueAsButton()
 ReadValueAsButton: Возвращает `true`, если действие сейчас нажато (`action.IsPressed()`).
 
 @@ ZEngine.InputSystem.InputAction
 # sealed class InputAction
 summary: Именованное действие игрока («Прыжок», «Движение»), привязанное к одному или нескольким контролам устройств; позволяет читать значение и подписываться на события.
-remarks: Подсистема действий отделяет логику игры от конкретных клавиш: действия объединяются в карты (`InputActionMap`) и ассеты `.inputactions` (`InputActionAsset`); привязки (`InputBinding`) указывают пути контролов вроде `<Keyboard>/space`, `<Mouse>/delta`, `<Gamepad>/leftStick`, а композиты (`2DVector`, `1DAxis`, `ButtonWithOneModifier`) собирают значение из нескольких контролов. Включённые действия (`Enable`) вычисляются движком один раз за кадр перед `Update`; побеждает привязка с наибольшей величиной. Тип значения определяет `expectedControlType`: для `"Vector2"` сохраняются обе компоненты, иначе используется только `x`. Классический `Input` продолжает работать независимо.
+remarks: Подсистема действий отделяет логику игры от конкретных клавиш: действия объединяются в карты (`InputActionMap`) и ассеты `.inputactions` (`InputActionAsset`); привязки (`InputBinding`) указывают пути контролов вроде `<Keyboard>/space`, `<Mouse>/delta`, `<Gamepad>/leftStick`, а композиты (`2DVector`, `1DAxis`, `ButtonWithOneModifier`) собирают значение из нескольких контролов. Включённые действия (`Enable`) вычисляются движком один раз за кадр перед `Update`; побеждает привязка с наибольшей величиной. Тип значения определяет `expectedControlType`: для `"float2"` сохраняются обе компоненты, иначе используется только `x`. Классический `Input` продолжает работать независимо.
 example: Действие, созданное в коде: прыжок и движение
 ```csharp
 using ZEngine;
@@ -719,8 +719,8 @@ public class HeroInput : MonoBehaviour
 
     void Update()
     {
-        Vector2 dir = move.ReadValue<Vector2>();
-        transform.Translate(new Vector3(dir.x, 0f, dir.y) * (5f * Time.deltaTime));
+        float2 dir = move.ReadValue<float2>();
+        transform.Translate(new float3(dir.x, 0f, dir.y) * (5f * Time.deltaTime));
     }
 }
 ```
@@ -755,7 +755,7 @@ name: Имя действия; по нему действие ищется в к
 # public InputActionType type
 type: Тип действия: `Value`, `Button` или `PassThrough`. По умолчанию `Button`.
 # public string expectedControlType
-expectedControlType: Ожидаемый тип значения: `"Button"` (по умолчанию), `"Axis"` или `"Vector2"`. Только для `"Vector2"` сохраняются обе компоненты значения; иначе значение читается из `x`.
+expectedControlType: Ожидаемый тип значения: `"Button"` (по умолчанию), `"Axis"` или `"Vector2"` (строка, как в Unity; значение читается как `float2`). Только для `"Vector2"` сохраняются обе компоненты значения; иначе значение читается из `x`.
 # public string processors
 processors: Процессоры, применяемые к значению действия, через `;`: `invert`, `scale(factor=2)`, `normalize`, `clamp(min,max)`, `axisDeadzone`, `stickDeadzone`.
 # public string interactions
@@ -785,7 +785,7 @@ Enable: Включает действие: оно начинает обновл�
 # public void Disable()
 Disable: Отключает действие; если оно было нажато, вызывается `canceled`, а значение сбрасывается.
 # public T ReadValue<T>() where T : struct
-ReadValue: Читает текущее значение действия: `Vector2`, `Vector3` (z = 0), `float` (компонента `x`) или `bool` (нажато ли). Другие типы вызывают `InvalidOperationException`.
+ReadValue: Читает текущее значение действия: `float2`, `float3` (z = 0), `float` (компонента `x`) или `bool` (нажато ли). Другие типы вызывают `InvalidOperationException`.
 # public bool IsPressed()
 IsPressed: `true`, пока контрол удерживается выше порога `InputSystem.pressPoint`.
 # public bool WasPressedThisFrame()
@@ -840,7 +840,7 @@ public class PlayerControls : MonoBehaviour
 
     void Update()
     {
-        Vector2 m = move.ReadValue<Vector2>();
+        float2 m = move.ReadValue<float2>();
         if (jump.WasPressedThisFrame()) Debug.Log($"прыжок при движении {m}");
     }
 }
@@ -981,14 +981,14 @@ MaskByGroup: Возвращает маску привязок для групп�
 @@ ZEngine.InputSystem.InputControls
 # static class InputControls
 summary: Прямое чтение состояния устройств по путям контролов (`<Keyboard>/space`, `<Mouse>/delta`, `<Gamepad>/leftStick`, `<Touchscreen>/primaryTouch/position`, `<Pen>/pressure`).
-remarks: Значение любого контрола представлено как `Vector2`: кнопки и одномерные оси используют `x`, стики, позиция и дельта мыши — обе компоненты. Неизвестный путь или неизвестное устройство читаются как `(0, 0)`. Чтение `Read` напрямую опрашивает устройства и не учитывает значения, заданные `InputSystem.SetSimulatedValue`.
+remarks: Значение любого контрола представлено как `float2`: кнопки и одномерные оси используют `x`, стики, позиция и дельта мыши — обе компоненты. Неизвестный путь или неизвестное устройство читаются как `(0, 0)`. Чтение `Read` напрямую опрашивает устройства и не учитывает значения, заданные `InputSystem.SetSimulatedValue`.
 members:
 # public static IEnumerable<string> AllControls()
 AllControls: Перечисляет известные пути контролов клавиатуры, мыши, геймпада, сенсорного экрана и пера.
 # public static string DeviceOf(string path)
 DeviceOf: Возвращает имя устройства из пути (`Keyboard`, `Mouse`, `Gamepad`...) или пустую строку, если путь неправильный.
-# public static Vector2 Read(string path)
-Read: Возвращает текущее значение контрола как `Vector2`: у кнопок `x` равно 0 или 1, у осей значение в `x`, у стиков, позиции и дельты — обе компоненты.
+# public static float2 Read(string path)
+Read: Возвращает текущее значение контрола как `float2`: у кнопок `x` равно 0 или 1, у осей значение в `x`, у стиков, позиции и дельты — обе компоненты.
 # public static bool IsButton(string path)
 IsButton: `true`, если контрол — кнопка (клавиша, кнопка мыши или геймпада, триггер геймпада, нажатие экрана, перо: `tip`, `barrelButton`, `eraser`, `inRange`).
 
@@ -1015,9 +1015,9 @@ pressPoint: Порог актуации, начиная с которого ко
 defaultDeadzoneMin: Нижняя граница мёртвой зоны по умолчанию для процессоров `axisDeadzone` и `stickDeadzone` (0.125).
 # public static float defaultDeadzoneMax
 defaultDeadzoneMax: Верхняя граница мёртвой зоны по умолчанию для тех же процессоров (0.925).
-# public static void SetSimulatedValue(string controlPath, Vector2 value)
+# public static void SetSimulatedValue(string controlPath, float2 value)
 # public static void SetSimulatedValue(string controlPath, float value)
-SetSimulatedValue: Подменяет значение контрола `controlPath` на `value` (`Vector2` либо `float` — в `x`) до вызова `ClearSimulatedValues`; предназначено для тестов. Подмена действует на действия, но не на `InputControls.Read`.
+SetSimulatedValue: Подменяет значение контрола `controlPath` на `value` (`float2` либо `float` — в `x`) до вызова `ClearSimulatedValues`; предназначено для тестов. Подмена действует на действия, но не на `InputControls.Read`.
 # public static void ClearSimulatedValues()
 ClearSimulatedValues: Снимает все подменённые значения контролов.
 
@@ -1445,8 +1445,8 @@ using ZEngine.Playables;
 
 public class MoveBehaviour : PlayableBehaviour
 {
-    public Vector3 target;
-    Vector3 start;
+    public float3 target;
+    float3 start;
     bool started;
 
     public override void OnBehaviourPlay(Playable playable, FrameData info)
@@ -1459,13 +1459,13 @@ public class MoveBehaviour : PlayableBehaviour
         if (playerData is not Transform tr) return;      // данные выхода: привязанный Transform
         if (!started) { start = tr.position; started = true; }
         float t = (float)(playable.GetTime() / 2.0);      // за 2 секунды
-        tr.position = Vector3.Lerp(start, target, Mathf.Clamp01(t));
+        tr.position = math.lerp(start, target, math.saturate(t));
     }
 }
 
 public class MoveRunner : MonoBehaviour
 {
-    public Vector3 target = new Vector3(0, 3, 0);
+    public float3 target = new float3(0, 3, 0);
     PlayableGraph graph;
 
     void Start()
@@ -1727,9 +1727,9 @@ public class MathTests
     [Test]
     public void Clamp_Works()
     {
-        Assert.AreEqual(1f, Mathf.Clamp01(5f));
-        Assert.AreApproximatelyEqual(0.5f, Mathf.Lerp(0f, 1f, 0.5f), 1e-4f);
-        Assert.IsTrue(Vector3.Distance(Vector3.zero, Vector3.one) > 1f, "диагональ куба длиннее ребра");
+        Assert.AreEqual(1f, math.saturate(5f));
+        Assert.AreApproximatelyEqual(0.5f, math.lerp(0f, 1f, 0.5f), 1e-4f);
+        Assert.IsTrue(math.distance(float3.zero, new float3(1f)) > 1f, "диагональ куба длиннее ребра");
     }
 
     [Test]
@@ -1737,7 +1737,7 @@ public class MathTests
     {
         var ex = Assert.Throws<ArgumentNullException>(() => new System.IO.StreamReader((System.IO.Stream)null!));
         Assert.IsNotNull(ex);
-        Assert.DoesNotThrow(() => Mathf.Clamp(1, 0, 2));
+        Assert.DoesNotThrow(() => math.clamp(1, 0, 2));
     }
 
     [Test]
@@ -1901,7 +1901,7 @@ public class PerfTests
     public void Raycast_IsFast()
     {
         SampleGroup g = Measure.Method(
-            () => Physics.Raycast(Vector3.zero, Vector3.down),
+            () => Physics.Raycast(float3.zero, math.down()),
             warmupCount: 3, measurementCount: 20, iterationsPerMeasurement: 10);
         Assert.Less(g.Median, 1.0, "медиана замера, мс");   // 1 мс на вызов
         Measure.Custom("Samples", g.Samples.Count, "count");
@@ -2184,7 +2184,7 @@ parameter: Строковый параметр метода; пусто — ме
 @@ ZEngine.Timeline.PlayableAsset
 # abstract class PlayableAsset
 summary: Базовый класс содержимого клипа Timeline: создаёт узел графа, который работает, пока клип активен.
-remarks: Наследуйте класс, чтобы сделать собственный тип клипа: открытые поля примитивных типов, `Vector3`, `Color` и перечислений заполняются из данных клипа. Привяжите тип к своей дорожке атрибутом `[TrackClipType]`.
+remarks: Наследуйте класс, чтобы сделать собственный тип клипа: открытые поля примитивных типов, `float3`, `Color` и перечислений заполняются из данных клипа. Привяжите тип к своей дорожке атрибутом `[TrackClipType]`.
 members:
 # protected PlayableAsset()
 .ctor: Защищённый конструктор для производных типов.
@@ -2422,7 +2422,7 @@ public class LightColorBehaviour : PlayableBehaviour
         if (playerData is Light light && info.weight > 0f)
         {
             light.color = Color.Lerp(light.color, color, info.weight);
-            light.intensity = Mathf.Lerp(light.intensity, intensity, info.weight);
+            light.intensity = math.lerp(light.intensity, intensity, math.saturate(info.weight));
         }
     }
 }
@@ -2539,7 +2539,7 @@ public class SetupCanvas : MonoBehaviour
     {
         var canvas = GetComponent<Canvas>();
         canvas.scaleMode = CanvasScaleMode.ScaleWithScreenSize;
-        canvas.referenceResolution = new Vector2(1920, 1080);
+        canvas.referenceResolution = new float2(1920, 1080);
         canvas.matchWidthOrHeight = 0.5f;   // поровну по ширине и высоте
         canvas.sortingOrder = 10;           // поверх других холстов
     }
@@ -2554,7 +2554,7 @@ sortingOrder: Порядок отрисовки холстов: больше —
 scaleMode: Режим масштабирования: `ConstantPixelSize` или `ScaleWithScreenSize`.
 # public float scaleFactor { get; set; }
 scaleFactor: Множитель масштаба в режиме `ConstantPixelSize`: пикселей на единицу холста (по умолчанию 1; не меньше 0.01).
-# public Vector2 referenceResolution { get; set; }
+# public float2 referenceResolution { get; set; }
 referenceResolution: Опорное разрешение в режиме `ScaleWithScreenSize` (по умолчанию 1920×1080).
 # public float matchWidthOrHeight { get; set; }
 matchWidthOrHeight: Баланс между шириной и высотой в режиме `ScaleWithScreenSize`: 0 — по ширине, 1 — по высоте (по умолчанию 0.5, интерполяция логарифмическая).
@@ -2656,16 +2656,16 @@ public class Layout : MonoBehaviour
     void Start()
     {
         // Панель на всю область родителя с отступом 20 единиц.
-        panel.anchorMin = Vector2.zero;
-        panel.anchorMax = Vector2.one;
-        panel.sizeDelta = new Vector2(-40f, -40f);   // size = размер родителя + sizeDelta
-        panel.anchoredPosition = Vector2.zero;
+        panel.anchorMin = float2.zero;
+        panel.anchorMax = new float2(1f);
+        panel.sizeDelta = new float2(-40f, -40f);   // size = размер родителя + sizeDelta
+        panel.anchoredPosition = float2.zero;
 
         // Значок 64x64 в правом верхнем углу родителя.
-        icon.anchorMin = icon.anchorMax = new Vector2(1f, 1f);
-        icon.pivot = new Vector2(1f, 1f);
-        icon.sizeDelta = new Vector2(64f, 64f);
-        icon.anchoredPosition = new Vector2(-10f, -10f);
+        icon.anchorMin = icon.anchorMax = new float2(1f, 1f);
+        icon.pivot = new float2(1f, 1f);
+        icon.sizeDelta = new float2(64f, 64f);
+        icon.anchoredPosition = new float2(-10f, -10f);
         icon.rotation = 15f;                         // градусов против часовой стрелки
     }
 }
@@ -2673,17 +2673,17 @@ public class Layout : MonoBehaviour
 members:
 # public RectTransform()
 .ctor: Конструктор по умолчанию. Компонент создаётся вместе с элементом интерфейса (меню GameObject → UI).
-# public Vector2 anchoredPosition { get; set; }
+# public float2 anchoredPosition { get; set; }
 anchoredPosition: Смещение опорной точки (`pivot`) элемента от точки его якорей, в единицах холста. По умолчанию (0, 0).
-# public Vector2 sizeDelta { get; set; }
+# public float2 sizeDelta { get; set; }
 sizeDelta: Размер элемента относительно прямоугольника якорей: при совпадающих якорях — абсолютный размер, при растянутых — добавка к размеру. По умолчанию (100, 100).
-# public Vector2 anchorMin { get; set; }
+# public float2 anchorMin { get; set; }
 anchorMin: Левый нижний якорь в долях прямоугольника родителя (0..1). По умолчанию (0.5, 0.5).
-# public Vector2 anchorMax { get; set; }
+# public float2 anchorMax { get; set; }
 anchorMax: Правый верхний якорь в долях прямоугольника родителя (0..1). По умолчанию (0.5, 0.5).
-# public Vector2 pivot { get; set; }
+# public float2 pivot { get; set; }
 pivot: Опорная точка внутри элемента в долях его размера (0..1); вокруг неё выполняются поворот и масштаб. По умолчанию (0.5, 0.5).
-# public Vector2 localScale { get; set; }
+# public float2 localScale { get; set; }
 localScale: Масштаб элемента по осям относительно опорной точки (двумерный, в отличие от `Transform.localScale`). По умолчанию (1, 1).
 # public float rotation { get; set; }
 rotation: Поворот элемента вокруг опорной точки, градусов против часовой стрелки. По умолчанию 0.

@@ -109,8 +109,8 @@ namespace ZEngine.UIElements
             long l => JsonValue.Create(l),
             float f => JsonValue.Create(f),
             double d => JsonValue.Create(d),
-            Vector2 v2 => new JsonArray(v2.x, v2.y),
-            Vector3 v3 => new JsonArray(v3.x, v3.y, v3.z),
+            float2 v2 => new JsonArray(v2.x, v2.y),
+            float3 v3 => new JsonArray(v3.x, v3.y, v3.z),
             Color c => new JsonArray(c.r, c.g, c.b, c.a),
             IEnumerable<string> list => new JsonArray(list.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()),
             IEnumerable<int> ints => new JsonArray(ints.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()),
@@ -128,8 +128,8 @@ namespace ZEngine.UIElements
             else if (t == typeof(long)) r = e.ValueKind == JsonValueKind.Number ? (long)Math.Round(e.GetDouble()) : 0L;
             else if (t == typeof(float)) r = e.ValueKind == JsonValueKind.Number ? e.GetSingle() : 0f;
             else if (t == typeof(double)) r = e.ValueKind == JsonValueKind.Number ? e.GetDouble() : 0.0;
-            else if (t == typeof(Vector2)) r = e.ValueKind == JsonValueKind.Array && e.GetArrayLength() >= 2 ? new Vector2(e[0].GetSingle(), e[1].GetSingle()) : default(Vector2);
-            else if (t == typeof(Vector3)) r = e.ValueKind == JsonValueKind.Array && e.GetArrayLength() >= 3 ? new Vector3(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle()) : default(Vector3);
+            else if (t == typeof(float2)) r = e.ValueKind == JsonValueKind.Array && e.GetArrayLength() >= 2 ? new float2(e[0].GetSingle(), e[1].GetSingle()) : default(float2);
+            else if (t == typeof(float3)) r = e.ValueKind == JsonValueKind.Array && e.GetArrayLength() >= 3 ? new float3(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle()) : default(float3);
             else if (t == typeof(Color)) r = e.ValueKind == JsonValueKind.Array && e.GetArrayLength() >= 3
                                                   ? new Color(e[0].GetSingle(), e[1].GetSingle(), e[2].GetSingle(), e.GetArrayLength() > 3 ? e[3].GetSingle() : 1f) : default(Color);
             return r is T ok ? ok : default!;
@@ -216,9 +216,9 @@ namespace ZEngine.UIElements
 
     public abstract class PointerEventBase : EventBase
     {
-        public Vector3 position { get; private set; }
-        public Vector3 localPosition { get; private set; }
-        public Vector3 deltaPosition { get; private set; }
+        public float3 position { get; private set; }
+        public float3 localPosition { get; private set; }
+        public float3 deltaPosition { get; private set; }
         public int button { get; private set; }
         public int clickCount { get; private set; }
         public EventModifiers modifiers { get; private set; }
@@ -230,9 +230,9 @@ namespace ZEngine.UIElements
             var p = e.GetProperty("pos");
             var l = e.GetProperty("local");
             var d = e.GetProperty("delta");
-            position = new Vector3(p[0].GetSingle(), p[1].GetSingle(), 0);
-            localPosition = new Vector3(l[0].GetSingle(), l[1].GetSingle(), 0);
-            deltaPosition = new Vector3(d[0].GetSingle(), d[1].GetSingle(), 0);
+            position = new float3(p[0].GetSingle(), p[1].GetSingle(), 0);
+            localPosition = new float3(l[0].GetSingle(), l[1].GetSingle(), 0);
+            deltaPosition = new float3(d[0].GetSingle(), d[1].GetSingle(), 0);
             button = e.GetProperty("button").GetInt32();
             clickCount = e.GetProperty("clicks").GetInt32();
             modifiers = (EventModifiers)e.GetProperty("mods").GetInt32();
@@ -245,7 +245,7 @@ namespace ZEngine.UIElements
     public sealed class PointerLeaveEvent : PointerEventBase { }
     public sealed class ClickEvent : PointerEventBase { }
     public sealed class ContextClickEvent : PointerEventBase { }
-    public sealed class WheelEvent : PointerEventBase { public Vector3 delta => deltaPosition; }
+    public sealed class WheelEvent : PointerEventBase { public float3 delta => deltaPosition; }
 
     public abstract class KeyboardEventBase : EventBase
     {
@@ -318,7 +318,7 @@ namespace ZEngine.UIElements
         internal string uss;
         public static implicit operator StyleColor(Color c) => new()
         {
-            uss = string.Format(CultureInfo.InvariantCulture, "rgba({0}, {1}, {2}, {3})", Mathf.RoundToInt(c.r * 255), Mathf.RoundToInt(c.g * 255), Mathf.RoundToInt(c.b * 255), c.a)
+            uss = string.Format(CultureInfo.InvariantCulture, "rgba({0}, {1}, {2}, {3})", (int)math.round(c.r * 255), (int)math.round(c.g * 255), (int)math.round(c.b * 255), c.a)
         };
         public static implicit operator StyleColor(StyleKeyword k) => new() { uss = "" };
     }
@@ -424,8 +424,8 @@ namespace ZEngine.UIElements
         public StyleEnum<Justify> justifyContent { set => S("justify-content", value.uss); }
         public StyleEnum<Overflow> overflow { set => S("overflow", value.uss); }
         public float rotate { set => S("rotate", value.ToString("R", CultureInfo.InvariantCulture) + "deg"); }
-        public Vector2 scale { set => S("scale", value.x.ToString("R", CultureInfo.InvariantCulture) + " " + value.y.ToString("R", CultureInfo.InvariantCulture)); }
-        public Vector2 translate { set => S("translate", value.x.ToString("R", CultureInfo.InvariantCulture) + "px " + value.y.ToString("R", CultureInfo.InvariantCulture) + "px"); }
+        public float2 scale { set => S("scale", value.x.ToString("R", CultureInfo.InvariantCulture) + " " + value.y.ToString("R", CultureInfo.InvariantCulture)); }
+        public float2 translate { set => S("translate", value.x.ToString("R", CultureInfo.InvariantCulture) + "px " + value.y.ToString("R", CultureInfo.InvariantCulture) + "px"); }
     }
 
     public sealed class ResolvedStyle
@@ -863,7 +863,7 @@ namespace ZEngine.UIElements
         public ScrollView(ScrollViewMode mode) { this.mode = mode; }
         internal ScrollView(uint h) : base(h) { }
         public ScrollViewMode mode { set => UITK.Set(handle, "mode", value.ToString()); }
-        public Vector2 scrollOffset { get => UITK.FromJson<Vector2>(UITK.Get(handle, "scrollOffset")); set => UITK.Set(handle, "scrollOffset", UITK.ToNode(value)); }
+        public float2 scrollOffset { get => UITK.FromJson<float2>(UITK.Get(handle, "scrollOffset")); set => UITK.Set(handle, "scrollOffset", UITK.ToNode(value)); }
     }
 
     public enum SelectionType { None, Single, Multiple }
@@ -945,7 +945,7 @@ namespace ZEngine.UIElements
         public IEnumerable<string> choices { set => UITK.Set(handle, "choices", UITK.ToNode(value.ToList())); }
     }
 
-    public class Vector2Field : BaseField<Vector2>
+    public class Vector2Field : BaseField<float2>
     {
         internal override string NativeType => "Vector2Field";
         public Vector2Field() { }
@@ -953,7 +953,7 @@ namespace ZEngine.UIElements
         internal Vector2Field(uint h) : base(h) { }
     }
 
-    public class Vector3Field : BaseField<Vector3>
+    public class Vector3Field : BaseField<float3>
     {
         internal override string NativeType => "Vector3Field";
         public Vector3Field() { }

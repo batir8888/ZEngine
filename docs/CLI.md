@@ -206,7 +206,7 @@ using ZEngineEditor;
 public static class LevelTools
 {
     [CliCommand("level.spawn", "Creates spinning cubes")]
-    static List<string> Spawn([CliArg("How many")] int count, float speed = 45f, Vector3 start = default) { ... }
+    static List<string> Spawn([CliArg("How many")] int count, float speed = 45f, float3 start = default) { ... }
 }
 ```
 
@@ -214,7 +214,7 @@ public static class LevelTools
 zengine cmd run level.spawn --arg count=3 --arg start=1,0,0
 ```
 
-Аргументы принимают строки, числа, `bool`, enum по имени, `Vector2/3/4`, `Quaternion`, `Color` (`[x, y, z]` или
+Аргументы принимают строки, числа, `bool`, enum по имени, `float2/3/4`, `quaternion`, `Color` (`[x, y, z]` или
 `"x,y,z"`), массивы, `List<T>` и объекты (System.Text.Json); параметр со значением по умолчанию необязателен,
 `[CliArg(name: …)]` переименовывает аргумент. Возвращаемое значение (или `null` для `void`) приходит в
 `data.result`. Метод выполняется на главном потоке редактора; незавершённый `Task` — ошибка. Неверные объявления

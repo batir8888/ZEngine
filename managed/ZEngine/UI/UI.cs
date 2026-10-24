@@ -6,12 +6,12 @@ namespace ZEngine.UI
     // Position, size and anchoring of a UI element (relative to its parent rectangle).
     public sealed class RectTransform : Component
     {
-        public Vector2 anchoredPosition { get => Native.GetVec2(id, "anchoredPosition"); set => Native.SetVec2(id, "anchoredPosition", value); }
-        public Vector2 sizeDelta { get => Native.GetVec2(id, "sizeDelta"); set => Native.SetVec2(id, "sizeDelta", value); }
-        public Vector2 anchorMin { get => Native.GetVec2(id, "anchorMin"); set => Native.SetVec2(id, "anchorMin", value); }
-        public Vector2 anchorMax { get => Native.GetVec2(id, "anchorMax"); set => Native.SetVec2(id, "anchorMax", value); }
-        public Vector2 pivot { get => Native.GetVec2(id, "pivot"); set => Native.SetVec2(id, "pivot", value); }
-        public Vector2 localScale { get => Native.GetVec2(id, "scale"); set => Native.SetVec2(id, "scale", value); }
+        public float2 anchoredPosition { get => Native.GetVec2(id, "anchoredPosition"); set => Native.SetVec2(id, "anchoredPosition", value); }
+        public float2 sizeDelta { get => Native.GetVec2(id, "sizeDelta"); set => Native.SetVec2(id, "sizeDelta", value); }
+        public float2 anchorMin { get => Native.GetVec2(id, "anchorMin"); set => Native.SetVec2(id, "anchorMin", value); }
+        public float2 anchorMax { get => Native.GetVec2(id, "anchorMax"); set => Native.SetVec2(id, "anchorMax", value); }
+        public float2 pivot { get => Native.GetVec2(id, "pivot"); set => Native.SetVec2(id, "pivot", value); }
+        public float2 localScale { get => Native.GetVec2(id, "scale"); set => Native.SetVec2(id, "scale", value); }
         // Counter-clockwise rotation in degrees.
         public float rotation { get => Native.GetFloat(id, "rotation"); set => Native.SetFloat(id, "rotation", value); }
     }
@@ -24,7 +24,7 @@ namespace ZEngine.UI
         public int sortingOrder { get => Native.GetInt(id, "sortOrder"); set => Native.SetInt(id, "sortOrder", value); }
         public CanvasScaleMode scaleMode { get => (CanvasScaleMode)Native.GetInt(id, "scaleMode"); set => Native.SetInt(id, "scaleMode", (int)value); }
         public float scaleFactor { get => Native.GetFloat(id, "scaleFactor", 1f); set => Native.SetFloat(id, "scaleFactor", value); }
-        public Vector2 referenceResolution { get => Native.GetVec2(id, "referenceResolution"); set => Native.SetVec2(id, "referenceResolution", value); }
+        public float2 referenceResolution { get => Native.GetVec2(id, "referenceResolution"); set => Native.SetVec2(id, "referenceResolution", value); }
         public float matchWidthOrHeight { get => Native.GetFloat(id, "match", 0.5f); set => Native.SetFloat(id, "match", value); }
     }
 

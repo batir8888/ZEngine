@@ -425,11 +425,11 @@ public class InputProbe : MonoBehaviour {
         if (jump.WasPressedThisFrame()) pressedFrames++;
         switch (frame) {
             case 1: InputSystem.SetSimulatedValue("<Keyboard>/d", 1); InputSystem.SetSimulatedValue("<Keyboard>/w", 1); break;
-            case 2: { var v = move.ReadValue<Vector2>(); moveX = v.x; moveY = v.y; }
+            case 2: { var v = move.ReadValue<float2>(); moveX = v.x; moveY = v.y; }
                     InputSystem.ClearSimulatedValues(); InputSystem.SetSimulatedValue("<Keyboard>/space", 1); break;
             case 3: InputSystem.ClearSimulatedValues(); break;
-            case 4: InputSystem.SetSimulatedValue("<Gamepad>/leftStick", new Vector2(0.05f, 0)); InputSystem.SetSimulatedValue("<Keyboard>/e", 1); break;
-            case 5: deadMove = move.ReadValue<Vector2>().magnitude; break;
+            case 4: InputSystem.SetSimulatedValue("<Gamepad>/leftStick", new float2(0.05f, 0)); InputSystem.SetSimulatedValue("<Keyboard>/e", 1); break;
+            case 5: deadMove = math.length(move.ReadValue<float2>()); break;
             case 20: InputSystem.ClearSimulatedValues(); asset.bindingMask = "Gamepad"; InputSystem.SetSimulatedValue("<Keyboard>/space", 1); break;
             case 22: maskBlocked = jumps == 1; InputSystem.ClearSimulatedValues(); InputSystem.SetSimulatedValue("<Gamepad>/buttonSouth", 1); break;
             case 24: InputSystem.ClearSimulatedValues(); asset.bindingMask = null;
@@ -586,7 +586,7 @@ fn inspectors(e: &Engine, root: &Path) {
         r#"using System.Collections.Generic;
 using ZEngine;
 public enum MoveMode { Walk, Run, Fly }
-[System.Serializable] public struct MoveInner { public string label; public Vector3 offset; }
+[System.Serializable] public struct MoveInner { public string label; public float3 offset; }
 public class Mover : MonoBehaviour {
     public float speed = 1;
     public List<int> items = new();
@@ -625,7 +625,7 @@ public class MoverEditor : Editor {
             items.arraySize = 3;
             items.GetArrayElementAtIndex(2).intValue = 9;
             serializedObject.FindProperty("inner.label").stringValue = "deep";
-            serializedObject.FindProperty("inner").FindPropertyRelative("offset").vector3Value = new Vector3(1, 2, 3);
+            serializedObject.FindProperty("inner").FindPropertyRelative("offset").vector3Value = new float3(1, 2, 3);
             serializedObject.FindProperty("mode").enumValueIndex = 2;
             Debug.Log("path " + items.GetArrayElementAtIndex(2).propertyPath + " found=" + (serializedObject.FindProperty("items.Array.data[2]") != null));
         }
@@ -696,10 +696,10 @@ fn gizmos(e: &Engine, root: &Path) {
         r#"using ZEngine;
 public class Beacon : MonoBehaviour {
     public float radius = 2;
-    void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(Vector3.zero, radius); }
+    void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(float3.zero, radius); }
     void OnDrawGizmosSelected() {
-        Gizmos.matrix = Matrix4x4.TRS(new Vector3(10, 0, 0), Quaternion.Euler(0, 90, 0), Vector3.one * 2);
-        Gizmos.DrawLine(Vector3.zero, Vector3.forward);
+        Gizmos.matrix = float4x4.TRS(new float3(10, 0, 0), quaternion.RotateY(math.PIHALF), new float3(2f));
+        Gizmos.DrawLine(float3.zero, math.forward());
     }
 }
 "#,
@@ -712,14 +712,14 @@ using ZEngineEditor;
 public class BeaconEditor : Editor {
     void OnSceneGUI() {
         var b = (Beacon)target;
-        float r = Handles.RadiusHandle(Quaternion.identity, b.transform.position, b.radius);
+        float r = Handles.RadiusHandle(quaternion.identity, b.transform.position, b.radius);
         Handles.Label(b.transform.position, "beacon");
         b.radius = r + 0.5f;   // headless: handles return their input, so this is the only change
     }
 }
 public static class BeaconGizmos {
     [DrawGizmo(GizmoType.Selected | GizmoType.Active)]
-    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(new Vector3(0, 5, 0), Vector3.up);
+    static void Draw(Beacon b, GizmoType type) => Gizmos.DrawRay(new float3(0, 5, 0), math.up());
 }
 "#,
     );
@@ -816,8 +816,8 @@ public class CubeDescImporter : ScriptedImporter {
         string[] c = File.ReadAllText(Path.Combine(Path.GetDirectoryName(ctx.fullPath)!, "palette.txt")).Split(',');
         var mesh = new Mesh { name = "Box" };
         float h = size * 0.5f;
-        mesh.vertices = new[] { new Vector3(-h,-h,-h), new Vector3(h,-h,-h), new Vector3(h,h,-h), new Vector3(-h,h,-h) };
-        mesh.uv = new[] { new Vector2(0,0), new Vector2(1,0), new Vector2(1,1), new Vector2(0,1) };
+        mesh.vertices = new[] { new float3(-h,-h,-h), new float3(h,-h,-h), new float3(h,h,-h), new float3(-h,h,-h) };
+        mesh.uv = new[] { new float2(0,0), new float2(1,0), new float2(1,1), new float2(0,1) };
         mesh.triangles = new[] { 0, 2, 1, 0, 3, 2 };
         mesh.RecalculateNormals();
         var tex = new Texture2D(2, 2);

@@ -489,7 +489,7 @@ const MOVER: &str = r#"using ZEngine;
 public class Mover : MonoBehaviour { public float speed = 1; }
 public class Beacon : MonoBehaviour {
     public float radius = 2;
-    void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(Vector3.zero, radius); }
+    void OnDrawGizmos() { Gizmos.color = Color.red; Gizmos.DrawWireSphere(float3.zero, radius); }
 }
 "#;
 
@@ -509,7 +509,7 @@ public class MoverEditor : Editor {
 public class BeaconEditor : Editor {
     void OnSceneGUI() {
         var b = (Beacon)target;
-        float r = Handles.RadiusHandle(Quaternion.identity, b.transform.position, b.radius);
+        float r = Handles.RadiusHandle(quaternion.identity, b.transform.position, b.radius);
         Handles.Label(b.transform.position, "beacon");
         b.radius = r + 0.5f;
     }

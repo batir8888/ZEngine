@@ -4,10 +4,11 @@ using System.Runtime.CompilerServices;
 namespace ZEngine
 {
     // Random numbers, two ways:
-    //  - the static members draw from one shared generator (Random.value, Random.Range, ...; reseeded by InitState);
-    //  - an instance is a small xorshift32 generator (the algorithm of Unity.Mathematics.Random): a struct holding only
-    //    `state`, so it allocates nothing and fits in jobs and native containers. Instances are independent: give each
-    //    thread its own. The same seed gives the same sequence on every platform.
+    //  - the static members (Unity's Random API) draw from one shared generator: Random.value, Random.Range, ...,
+    //    reseeded by Random.InitState(int);
+    //  - an instance is the xorshift32 generator of Unity.Mathematics.Random: a struct holding only `state`, so it
+    //    allocates nothing and fits in jobs and native containers. Instances are independent: give each thread its
+    //    own. The same seed gives the same sequence on every platform.
     public struct Random
     {
         static System.Random s_rng = new();
@@ -15,51 +16,59 @@ namespace ZEngine
         public static float value => (float)s_rng.NextDouble();
         public static float Range(float min, float max) => min + (max - min) * (float)s_rng.NextDouble();
         public static int Range(int minInclusive, int maxExclusive) => s_rng.Next(minInclusive, maxExclusive);
-        public static Vector3 insideUnitSphere
+        public static float3 insideUnitSphere
         {
             get
             {
                 while (true)
                 {
-                    var v = new Vector3(Range(-1f, 1f), Range(-1f, 1f), Range(-1f, 1f));
-                    if (v.sqrMagnitude <= 1f) return v;
+                    var v = new float3(Range(-1f, 1f), Range(-1f, 1f), Range(-1f, 1f));
+                    if (math.lengthsq(v) <= 1f) return v;
                 }
             }
         }
-        public static Vector3 onUnitSphere => insideUnitSphere.normalized;
+        public static float3 onUnitSphere
+        {
+            get
+            {
+                float3 v = insideUnitSphere;
+                float sqr = math.lengthsq(v);
+                return sqr > 1e-10f ? v / MathF.Sqrt(sqr) : float3.zero;
+            }
+        }
 
-        public static Vector2 insideUnitCircle
+        public static float2 insideUnitCircle
         {
             get
             {
                 while (true)
                 {
-                    var v = new Vector2(Range(-1f, 1f), Range(-1f, 1f));
-                    if (v.sqrMagnitude <= 1f) return v;
+                    var v = new float2(Range(-1f, 1f), Range(-1f, 1f));
+                    if (math.lengthsq(v) <= 1f) return v;
                 }
             }
         }
 
-        public static Vector2 onUnitCircle
+        public static float2 onUnitCircle
         {
             get
             {
-                float a = Range(0f, 2f * Mathf.PI);
-                return new Vector2(MathF.Cos(a), MathF.Sin(a));
+                float a = Range(0f, 2f * math.PI);
+                return new float2(MathF.Cos(a), MathF.Sin(a));
             }
         }
 
         // Uniformly distributed random rotation (Shoemake's method).
-        public static Quaternion rotationUniform
+        public static quaternion rotationUniform
         {
             get
             {
-                float u1 = value, u2 = value * 2f * Mathf.PI, u3 = value * 2f * Mathf.PI;
+                float u1 = value, u2 = value * 2f * math.PI, u3 = value * 2f * math.PI;
                 float a = MathF.Sqrt(1f - u1), b = MathF.Sqrt(u1);
-                return new Quaternion(a * MathF.Sin(u2), a * MathF.Cos(u2), b * MathF.Sin(u3), b * MathF.Cos(u3));
+                return new quaternion(a * MathF.Sin(u2), a * MathF.Cos(u2), b * MathF.Sin(u3), b * MathF.Cos(u3));
             }
         }
-        public static Quaternion rotation => rotationUniform;
+        public static quaternion rotation => rotationUniform;
 
         public static Color ColorHSV() => ColorHSV(0f, 1f, 0f, 1f, 0f, 1f, 1f, 1f);
         public static Color ColorHSV(float hueMin, float hueMax) => ColorHSV(hueMin, hueMax, 0f, 1f, 0f, 1f, 1f, 1f);
@@ -75,16 +84,16 @@ namespace ZEngine
             return c;
         }
 
-        // ------------------------------------------------------------ instance generator
+        // ------------------------------------------------------------ instance generator (Unity.Mathematics.Random)
 
         // The xorshift32 state; never zero in a seeded generator (default(Random) is unseeded and throws when used).
         public uint state;
 
         // A generator seeded with a nonzero value.
-        public Random(uint seed)
+        public Random(uint seed = 0x6E624EB7u)
         {
             state = seed;
-            if (seed == 0u) throw new ArgumentException("Seed must be nonzero", nameof(seed));
+            CheckInitState();
             NextState();
         }
 
@@ -97,20 +106,36 @@ namespace ZEngine
             return new Random(WangHash(index + 62u));
         }
 
-        // Reseeds this generator (seed nonzero); the instance counterpart of the static InitState.
-        public void SetState(uint seed)
+        // Reseeds this generator (seed nonzero).
+        public void InitState(uint seed = 0x6E624EB7u)
         {
-            if (seed == 0u) throw new ArgumentException("Seed must be nonzero", nameof(seed));
             state = seed;
+            CheckInitState();
             NextState();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public bool NextBool() => (NextState() & 1u) == 1u;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public bool2 NextBool2() { uint v = NextState(); return (new uint2(v) & new uint2(1, 2)) == 0u; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public bool3 NextBool3() { uint v = NextState(); return (new uint3(v) & new uint3(1, 2, 4)) == 0u; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public bool4 NextBool4() { uint v = NextState(); return (new uint4(v) & new uint4(1, 2, 4, 8)) == 0u; }
 
         // Uniform in int.MinValue..int.MaxValue.
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public int NextInt() => (int)NextState() ^ int.MinValue;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public int2 NextInt2() => new int2((int)NextState(), (int)NextState()) ^ int.MinValue;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public int3 NextInt3() => new int3((int)NextState(), (int)NextState(), (int)NextState()) ^ int.MinValue;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int4 NextInt4() => new int4((int)NextState(), (int)NextState(), (int)NextState(), (int)NextState()) ^ int.MinValue;
+
         // Uniform in 0..max-1 (max >= 0).
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public int NextInt(int max) => (int)((NextState() * (ulong)max) >> 32);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int2 NextInt2(int2 max) => new int2((int)((NextState() * (ulong)max.x) >> 32), (int)((NextState() * (ulong)max.y) >> 32));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int3 NextInt3(int3 max) => new int3((int)((NextState() * (ulong)max.x) >> 32), (int)((NextState() * (ulong)max.y) >> 32), (int)((NextState() * (ulong)max.z) >> 32));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int4 NextInt4(int4 max) => new int4((int)((NextState() * (ulong)max.x) >> 32), (int)((NextState() * (ulong)max.y) >> 32),
+                                                   (int)((NextState() * (ulong)max.z) >> 32), (int)((NextState() * (ulong)max.w) >> 32));
+
         // Uniform in min..max-1 (min <= max).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int NextInt(int min, int max)
@@ -118,79 +143,176 @@ namespace ZEngine
             uint range = (uint)(max - min);
             return (int)((NextState() * (ulong)range) >> 32) + min;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int2 NextInt2(int2 min, int2 max)
+        {
+            uint2 range = (uint2)(max - min);
+            return new int2((int)((NextState() * (ulong)range.x) >> 32), (int)((NextState() * (ulong)range.y) >> 32)) + min;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int3 NextInt3(int3 min, int3 max)
+        {
+            uint3 range = (uint3)(max - min);
+            return new int3((int)((NextState() * (ulong)range.x) >> 32), (int)((NextState() * (ulong)range.y) >> 32), (int)((NextState() * (ulong)range.z) >> 32)) + min;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int4 NextInt4(int4 min, int4 max)
+        {
+            uint4 range = (uint4)(max - min);
+            return new int4((int)((NextState() * (ulong)range.x) >> 32), (int)((NextState() * (ulong)range.y) >> 32),
+                            (int)((NextState() * (ulong)range.z) >> 32), (int)((NextState() * (ulong)range.w) >> 32)) + min;
+        }
 
         // Uniform in 0..uint.MaxValue - 1.
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public uint NextUInt() => NextState() - 1u;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public uint2 NextUInt2() => new uint2(NextState(), NextState()) - 1u;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public uint3 NextUInt3() => new uint3(NextState(), NextState(), NextState()) - 1u;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public uint4 NextUInt4() => new uint4(NextState(), NextState(), NextState(), NextState()) - 1u;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public uint NextUInt(uint max) => (uint)(((NextState() - 1u) * (ulong)max) >> 32);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint2 NextUInt2(uint2 max) => new uint2((uint)(((NextState() - 1u) * (ulong)max.x) >> 32), (uint)(((NextState() - 1u) * (ulong)max.y) >> 32));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint3 NextUInt3(uint3 max) => new uint3((uint)(((NextState() - 1u) * (ulong)max.x) >> 32), (uint)(((NextState() - 1u) * (ulong)max.y) >> 32),
+                                                       (uint)(((NextState() - 1u) * (ulong)max.z) >> 32));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint4 NextUInt4(uint4 max) => new uint4((uint)(((NextState() - 1u) * (ulong)max.x) >> 32), (uint)(((NextState() - 1u) * (ulong)max.y) >> 32),
+                                                       (uint)(((NextState() - 1u) * (ulong)max.z) >> 32), (uint)(((NextState() - 1u) * (ulong)max.w) >> 32));
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public uint NextUInt(uint min, uint max)
         {
             uint range = max - min;
             return (uint)(((NextState() - 1u) * (ulong)range) >> 32) + min;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint2 NextUInt2(uint2 min, uint2 max)
+        {
+            uint2 range = max - min;
+            return new uint2((uint)(((NextState() - 1u) * (ulong)range.x) >> 32), (uint)(((NextState() - 1u) * (ulong)range.y) >> 32)) + min;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint3 NextUInt3(uint3 min, uint3 max)
+        {
+            uint3 range = max - min;
+            return new uint3((uint)(((NextState() - 1u) * (ulong)range.x) >> 32), (uint)(((NextState() - 1u) * (ulong)range.y) >> 32),
+                             (uint)(((NextState() - 1u) * (ulong)range.z) >> 32)) + min;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint4 NextUInt4(uint4 min, uint4 max)
+        {
+            uint4 range = max - min;
+            return new uint4((uint)(((NextState() - 1u) * (ulong)range.x) >> 32), (uint)(((NextState() - 1u) * (ulong)range.y) >> 32),
+                             (uint)(((NextState() - 1u) * (ulong)range.z) >> 32), (uint)(((NextState() - 1u) * (ulong)range.w) >> 32)) + min;
+        }
 
         // Uniform in [0, 1).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float NextFloat() => math.asfloat(0x3f800000u | (NextState() >> 9)) - 1.0f;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float NextFloat() => BitConverter.UInt32BitsToSingle(0x3f800000u | (NextState() >> 9)) - 1f;
+        public float2 NextFloat2() => math.asfloat(0x3f800000u | (new uint2(NextState(), NextState()) >> 9)) - 1.0f;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public float3 NextFloat3() => math.asfloat(0x3f800000u | (new uint3(NextState(), NextState(), NextState()) >> 9)) - 1.0f;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public float4 NextFloat4() => math.asfloat(0x3f800000u | (new uint4(NextState(), NextState(), NextState(), NextState()) >> 9)) - 1.0f;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public float NextFloat(float max) => NextFloat() * max;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float2 NextFloat2(float2 max) => NextFloat2() * max;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float3 NextFloat3(float3 max) => NextFloat3() * max;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float4 NextFloat4(float4 max) => NextFloat4() * max;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public float NextFloat(float min, float max) => NextFloat() * (max - min) + min;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float2 NextFloat2(float2 min, float2 max) => NextFloat2() * (max - min) + min;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float3 NextFloat3(float3 min, float3 max) => NextFloat3() * (max - min) + min;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public float4 NextFloat4(float4 min, float4 max) => NextFloat4() * (max - min) + min;
 
         // Uniform in [0, 1).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public double NextDouble()
         {
             ulong sx = ((ulong)NextState() << 20) ^ NextState();
-            return BitConverter.UInt64BitsToDouble(0x3ff0000000000000ul | sx) - 1.0;
+            return math.asdouble(0x3ff0000000000000ul | sx) - 1.0;
         }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public double2 NextDouble2()
+        {
+            ulong sx = ((ulong)NextState() << 20) ^ NextState();
+            ulong sy = ((ulong)NextState() << 20) ^ NextState();
+            return new double2(math.asdouble(0x3ff0000000000000ul | sx), math.asdouble(0x3ff0000000000000ul | sy)) - 1.0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public double3 NextDouble3()
+        {
+            ulong sx = ((ulong)NextState() << 20) ^ NextState();
+            ulong sy = ((ulong)NextState() << 20) ^ NextState();
+            ulong sz = ((ulong)NextState() << 20) ^ NextState();
+            return new double3(math.asdouble(0x3ff0000000000000ul | sx), math.asdouble(0x3ff0000000000000ul | sy), math.asdouble(0x3ff0000000000000ul | sz)) - 1.0;
+        }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public double4 NextDouble4()
+        {
+            ulong sx = ((ulong)NextState() << 20) ^ NextState();
+            ulong sy = ((ulong)NextState() << 20) ^ NextState();
+            ulong sz = ((ulong)NextState() << 20) ^ NextState();
+            ulong sw = ((ulong)NextState() << 20) ^ NextState();
+            return new double4(math.asdouble(0x3ff0000000000000ul | sx), math.asdouble(0x3ff0000000000000ul | sy),
+                               math.asdouble(0x3ff0000000000000ul | sz), math.asdouble(0x3ff0000000000000ul | sw)) - 1.0;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public double NextDouble(double max) => NextDouble() * max;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public double2 NextDouble2(double2 max) => NextDouble2() * max;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public double3 NextDouble3(double3 max) => NextDouble3() * max;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public double4 NextDouble4(double4 max) => NextDouble4() * max;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public double NextDouble(double min, double max) => NextDouble() * (max - min) + min;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public double2 NextDouble2(double2 min, double2 max) => NextDouble2() * (max - min) + min;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public double3 NextDouble3(double3 min, double3 max) => NextDouble3() * (max - min) + min;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public double4 NextDouble4(double4 min, double4 max) => NextDouble4() * (max - min) + min;
 
-        // Componentwise uniform vectors in [0, 1), [0, max) or [min, max).
-        public Vector2 NextVector2() => new(NextFloat(), NextFloat());
-        public Vector2 NextVector2(Vector2 max) => NextVector2() * max;
-        public Vector2 NextVector2(Vector2 min, Vector2 max) => NextVector2() * (max - min) + min;
-        public Vector3 NextVector3() => new(NextFloat(), NextFloat(), NextFloat());
-        public Vector3 NextVector3(Vector3 max) => NextVector3() * max;
-        public Vector3 NextVector3(Vector3 min, Vector3 max) => NextVector3() * (max - min) + min;
-        public Vector4 NextVector4() => new(NextFloat(), NextFloat(), NextFloat(), NextFloat());
-        public Vector4 NextVector4(Vector4 max) => NextVector4() * max;
-        public Vector4 NextVector4(Vector4 min, Vector4 max) => NextVector4() * (max - min) + min;
-
-        // Componentwise uniform integer vectors in 0..max-1 or min..max-1.
-        public Vector2Int NextVector2Int(Vector2Int max) => new(NextInt(max.x), NextInt(max.y));
-        public Vector2Int NextVector2Int(Vector2Int min, Vector2Int max) => new(NextInt(min.x, max.x), NextInt(min.y, max.y));
-        public Vector3Int NextVector3Int(Vector3Int max) => new(NextInt(max.x), NextInt(max.y), NextInt(max.z));
-        public Vector3Int NextVector3Int(Vector3Int min, Vector3Int max) => new(NextInt(min.x, max.x), NextInt(min.y, max.y), NextInt(min.z, max.z));
-        public Vector4Int NextVector4Int(Vector4Int max) => new(NextInt(max.x), NextInt(max.y), NextInt(max.z), NextInt(max.w));
-        public Vector4Int NextVector4Int(Vector4Int min, Vector4Int max)
-            => new(NextInt(min.x, max.x), NextInt(min.y, max.y), NextInt(min.z, max.z), NextInt(min.w, max.w));
-
-        // Uniformly distributed unit vector in the plane.
-        public Vector2 NextDirection2()
+        // Uniformly distributed unit vectors.
+        public float2 NextFloat2Direction()
         {
-            (float s, float c) = MathF.SinCos(NextFloat() * Mathf.Tau);
-            return new Vector2(c, s);
+            float angle = NextFloat() * math.PI * 2.0f;
+            math.sincos(angle, out float s, out float c);
+            return new float2(c, s);
         }
 
-        // Uniformly distributed unit vector in space.
-        public Vector3 NextDirection3()
+        public double2 NextDouble2Direction()
         {
-            Vector2 rnd = NextVector2();
-            float z = rnd.x * 2f - 1f;
-            float r = MathF.Sqrt(MathF.Max(1f - z * z, 0f));
-            (float s, float c) = MathF.SinCos(rnd.y * Mathf.Tau);
-            return new Vector3(c * r, s * r, z);
+            double angle = NextDouble() * math.PI_DBL * 2.0;
+            math.sincos(angle, out double s, out double c);
+            return new double2(c, s);
+        }
+
+        public float3 NextFloat3Direction()
+        {
+            float2 rnd = NextFloat2();
+            float z = rnd.x * 2.0f - 1.0f;
+            float r = math.sqrt(math.max(1.0f - z * z, 0.0f));
+            float angle = rnd.y * math.PI * 2.0f;
+            math.sincos(angle, out float s, out float c);
+            return new float3(c * r, s * r, z);
+        }
+
+        public double3 NextDouble3Direction()
+        {
+            double2 rnd = NextDouble2();
+            double z = rnd.x * 2.0 - 1.0;
+            double r = math.sqrt(math.max(1.0 - z * z, 0.0));
+            double angle = rnd.y * math.PI_DBL * 2.0;
+            math.sincos(angle, out double s, out double c);
+            return new double3(c * r, s * r, z);
         }
 
         // Uniformly distributed rotation (w >= 0).
-        public Quaternion NextRotation()
+        public quaternion NextQuaternionRotation()
         {
-            Vector3 rnd = NextVector3(new Vector3(Mathf.Tau, Mathf.Tau, 1f));
-            float i = MathF.Sqrt(1f - rnd.z), j = MathF.Sqrt(rnd.z);
-            (float s0, float c0) = MathF.SinCos(rnd.x);
-            (float s1, float c1) = MathF.SinCos(rnd.y);
-            var q = new Quaternion(i * s0, i * c0, j * s1, j * c1);
-            return q.w < 0f ? new Quaternion(-q.x, -q.y, -q.z, -q.w) : q;
+            float3 rnd = NextFloat3(new float3(2.0f * math.PI, 2.0f * math.PI, 1.0f));
+            float u1 = rnd.z;
+            float2 thetaRho = rnd.xy;
+            float i = math.sqrt(1.0f - u1), j = math.sqrt(u1);
+            math.sincos(thetaRho, out float2 sinThetaRho, out float2 cosThetaRho);
+            var q = new quaternion(i * sinThetaRho.x, i * cosThetaRho.x, j * sinThetaRho.y, j * cosThetaRho.y);
+            return new quaternion(q.value.w < 0.0f ? -q.value : q.value);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -202,6 +324,11 @@ namespace ZEngine
             state ^= state >> 17;
             state ^= state << 5;
             return t;
+        }
+
+        readonly void CheckInitState()
+        {
+            if (state == 0u) throw new ArgumentException("Seed must be nonzero");
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

@@ -232,7 +232,7 @@ namespace ZEngine
 
             static readonly HashSet<string> s_allowedTypes = new()
             {
-                "ZEngine.Mathf", "ZEngine.Debug", "System.Math", "System.MathF", "System.Threading.Interlocked", "System.Threading.Volatile",
+                "ZEngine.math", "ZEngine.noise", "ZEngine.Debug", "System.Math", "System.MathF", "System.Threading.Interlocked", "System.Threading.Volatile",
                 "System.MemoryExtensions", "System.BitConverter", "System.Span<T>", "System.ReadOnlySpan<T>", "System.Runtime.InteropServices.MemoryMarshal",
                 "System.Runtime.InteropServices.NativeMemory", "System.Buffer",
             };

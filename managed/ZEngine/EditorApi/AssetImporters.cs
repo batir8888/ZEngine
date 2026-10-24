@@ -147,13 +147,13 @@ namespace ZEngineEditor.AssetImporters
 
         // Sprites: the 9-slice border in pixels of the source image (UI Image types Sliced and Tiled), x = left,
         // y = bottom, z = right, w = top, as Unity's Sprite.border.
-        public Vector4 spriteBorder
+        public float4 spriteBorder
         {
             get
             {
-                if (settings["spriteBorder"] is not JsonArray a) return new Vector4(0f, 0f, 0f, 0f);
+                if (settings["spriteBorder"] is not JsonArray a) return new float4(0f, 0f, 0f, 0f);
                 float At(int i) => i < a.Count && float.TryParse(a[i]?.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : 0f;
-                return new Vector4(At(0), At(1), At(2), At(3));
+                return new float4(At(0), At(1), At(2), At(3));
             }
             set
             {

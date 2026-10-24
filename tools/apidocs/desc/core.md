@@ -42,7 +42,7 @@ public class Finder : MonoBehaviour
     void Update()
     {
         if (!body) return;          // не назначен или уже уничтожен
-        body.AddForce(Vector3.up);
+        body.AddForce(math.up());
     }
 }
 ```
@@ -72,10 +72,10 @@ Destroy: Уничтожает `GameObject` вместе с дочерними о
 DestroyImmediate: Уничтожает объект. В текущей реализации ведёт себя как `Destroy` без задержки: `GameObject` удаляется в конце кадра.
 # public static GameObject? Instantiate(GameObject original)
 # public static GameObject? Instantiate(GameObject original, Transform? parent)
-# public static GameObject? Instantiate(GameObject original, Vector3 position, Quaternion rotation, Transform? parent = null)
+# public static GameObject? Instantiate(GameObject original, float3 position, quaternion rotation, Transform? parent = null)
 # public static T? Instantiate<T>(T original) where T : Component
 # public static T? Instantiate<T>(T original, Transform? parent) where T : Component
-# public static T? Instantiate<T>(T original, Vector3 position, Quaternion rotation, Transform? parent = null) where T : Component
+# public static T? Instantiate<T>(T original, float3 position, quaternion rotation, Transform? parent = null) where T : Component
 Instantiate: Создаёт копию объекта вместе с дочерними объектами и компонентами и возвращает её (`null`, если оригинал `null` или уничтожен). Варианты: без параметров — копия в корне сцены с позой оригинала; `parent` — копия становится дочерней; `position, rotation` — копия помещается в заданную мировую позицию и поворот (при необходимости под `parent`). Для компонента копируется весь его объект, возвращается соответствующий компонент копии. Скрипты копии доступны сразу (`GetComponent<T>()` после `Instantiate`); у активной копии `Awake`/`OnEnable` выполняются до возврата, у неактивной (копия неактивного шаблона) — при `SetActive(true)`.
 # public static T[] FindObjectsByType<T>(FindObjectsSortMode sortMode) where T : Component
 # public static T[] FindObjectsByType<T>(FindObjectsInactive findObjectsInactive, FindObjectsSortMode sortMode) where T : Component
@@ -109,7 +109,7 @@ public class Builder : MonoBehaviour
         // Шар с физикой над сценой.
         GameObject ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);
         ball.name = "Ball";
-        ball.transform.position = new Vector3(0f, 5f, 0f);
+        ball.transform.position = new float3(0f, 5f, 0f);
         Rigidbody rb = ball.AddComponent<Rigidbody>();
         rb.mass = 2f;
 
@@ -367,7 +367,7 @@ public class Mover : MonoBehaviour
 
         // Вперёд по локальной оси Z и поворот вокруг мировой оси Y.
         transform.Translate(0f, 0f, v * speed * Time.deltaTime, Space.Self);
-        transform.Rotate(Vector3.up, h * turnSpeed * Time.deltaTime, Space.World);
+        transform.Rotate(math.up(), h * turnSpeed * Time.deltaTime, Space.World);
     }
 }
 ```
@@ -392,7 +392,7 @@ public class Orbit : MonoBehaviour
     void Update()
     {
         if (center == null) return;
-        transform.RotateAround(center.position, Vector3.up, degreesPerSecond * Time.deltaTime);
+        transform.RotateAround(center.position, math.up(), degreesPerSecond * Time.deltaTime);
         transform.LookAt(center);
     }
 }
@@ -400,27 +400,27 @@ public class Orbit : MonoBehaviour
 members:
 # public Transform()
 .ctor: Создаёт обёртку компонента; `Transform` создаётся вместе с `GameObject` и добавлять его отдельно не нужно.
-# public Vector3 position { get; set; }
+# public float3 position { get; set; }
 position: Позиция в мировых координатах.
-# public Vector3 localPosition { get; set; }
+# public float3 localPosition { get; set; }
 localPosition: Позиция относительно родителя (в мировых координатах, если родителя нет).
-# public Quaternion rotation { get; set; }
+# public quaternion rotation { get; set; }
 rotation: Поворот в мировых координатах (кватернион).
-# public Quaternion localRotation { get; set; }
+# public quaternion localRotation { get; set; }
 localRotation: Поворот относительно родителя.
-# public Vector3 localScale { get; set; }
+# public float3 localScale { get; set; }
 localScale: Масштаб относительно родителя.
-# public Vector3 lossyScale { get; }
+# public float3 lossyScale { get; }
 lossyScale: Приблизительный глобальный масштаб (только чтение); при поворотах и неравномерном масштабе родителей не точен.
-# public Vector3 eulerAngles { get; set; }
+# public float3 eulerAngles { get; set; }
 eulerAngles: Поворот в мировых координатах в виде углов Эйлера в градусах.
-# public Vector3 localEulerAngles { get; set; }
+# public float3 localEulerAngles { get; set; }
 localEulerAngles: Поворот относительно родителя в виде углов Эйлера в градусах.
-# public Vector3 forward { get; set; }
-forward: Направление локальной оси Z в мировых координатах. Присваивание разворачивает объект так, чтобы он смотрел вдоль заданного вектора (верх — `Vector3.up`).
-# public Vector3 right { get; }
+# public float3 forward { get; set; }
+forward: Направление локальной оси Z в мировых координатах. Присваивание разворачивает объект так, чтобы он смотрел вдоль заданного вектора (верх — `math.up()`).
+# public float3 right { get; }
 right: Направление локальной оси X в мировых координатах.
-# public Vector3 up { get; }
+# public float3 up { get; }
 up: Направление локальной оси Y в мировых координатах.
 # public Transform? parent { get; set; }
 parent: Родительский `Transform` или `null` для корневого объекта. Присваивание равно `SetParent(value, true)`: мировая поза объекта сохраняется.
@@ -428,9 +428,9 @@ parent: Родительский `Transform` или `null` для корнево
 root: Корневой `Transform` иерархии (сам объект, если родителя нет).
 # public int childCount { get; }
 childCount: Количество прямых потомков.
-# public Matrix4x4 localToWorldMatrix { get; }
+# public float4x4 localToWorldMatrix { get; }
 localToWorldMatrix: Матрица перехода из локального пространства в мировое (позиция, поворот и `lossyScale`).
-# public Matrix4x4 worldToLocalMatrix { get; }
+# public float4x4 worldToLocalMatrix { get; }
 worldToLocalMatrix: Матрица перехода из мирового пространства в локальное (обратная к `localToWorldMatrix`).
 # public Transform GetChild(int index)
 GetChild: Возвращает потомка по индексу (0…`childCount`-1). Индекс вне диапазона вызывает исключение.
@@ -448,56 +448,56 @@ SetAsFirstSibling: Перемещает объект на первое мест�
 SetAsLastSibling: Перемещает объект на последнее место среди потомков родителя.
 # public void DetachChildren()
 DetachChildren: Отсоединяет всех потомков от этого объекта; они становятся корневыми и сохраняют мировую позу.
-# public void SetPositionAndRotation(Vector3 position, Quaternion rotation)
+# public void SetPositionAndRotation(float3 position, quaternion rotation)
 SetPositionAndRotation: Задаёт мировые позицию и поворот за один вызов.
-# public void GetPositionAndRotation(out Vector3 position, out Quaternion rotation)
+# public void GetPositionAndRotation(out float3 position, out quaternion rotation)
 GetPositionAndRotation: Возвращает мировые позицию и поворот через `out`-параметры.
-# public void SetLocalPositionAndRotation(Vector3 localPosition, Quaternion localRotation)
+# public void SetLocalPositionAndRotation(float3 localPosition, quaternion localRotation)
 SetLocalPositionAndRotation: Задаёт локальные позицию и поворот за один вызов.
-# public void GetLocalPositionAndRotation(out Vector3 localPosition, out Quaternion localRotation)
+# public void GetLocalPositionAndRotation(out float3 localPosition, out quaternion localRotation)
 GetLocalPositionAndRotation: Возвращает локальные позицию и поворот через `out`-параметры.
-# public Vector3 TransformDirection(float x, float y, float z)
-# public Vector3 TransformDirection(Vector3 d)
+# public float3 TransformDirection(float x, float y, float z)
+# public float3 TransformDirection(float3 d)
 TransformDirection: Переводит направление из локального пространства в мировое. Учитывает только поворот: масштаб и позиция не применяются.
-# public Vector3 TransformPoint(float x, float y, float z)
-# public Vector3 TransformPoint(Vector3 p)
+# public float3 TransformPoint(float x, float y, float z)
+# public float3 TransformPoint(float3 p)
 TransformPoint: Переводит точку из локального пространства в мировое с учётом позиции, поворота и масштаба.
-# public Vector3 InverseTransformDirection(float x, float y, float z)
-# public Vector3 InverseTransformDirection(Vector3 d)
+# public float3 InverseTransformDirection(float x, float y, float z)
+# public float3 InverseTransformDirection(float3 d)
 InverseTransformDirection: Переводит направление из мирового пространства в локальное (только поворот).
-# public Vector3 InverseTransformPoint(float x, float y, float z)
-# public Vector3 InverseTransformPoint(Vector3 p)
+# public float3 InverseTransformPoint(float x, float y, float z)
+# public float3 InverseTransformPoint(float3 p)
 InverseTransformPoint: Переводит точку из мирового пространства в локальное. Ось с нулевым масштабом даёт 0.
-# public void TransformPoints(ReadOnlySpan<Vector3> positions, Span<Vector3> transformedPositions)
+# public void TransformPoints(ReadOnlySpan<float3> positions, Span<float3> transformedPositions)
 TransformPoints: Переводит массив точек из локального пространства в мировое (пакетный вариант `TransformPoint`). Обрабатывается меньшая из длин буферов.
-# public void InverseTransformPoints(ReadOnlySpan<Vector3> positions, Span<Vector3> transformedPositions)
+# public void InverseTransformPoints(ReadOnlySpan<float3> positions, Span<float3> transformedPositions)
 InverseTransformPoints: Переводит массив точек из мирового пространства в локальное.
-# public void TransformVectors(ReadOnlySpan<Vector3> vectors, Span<Vector3> transformedVectors)
+# public void TransformVectors(ReadOnlySpan<float3> vectors, Span<float3> transformedVectors)
 TransformVectors: Переводит массив векторов из локального пространства в мировое с учётом поворота и масштаба (без смещения).
-# public void InverseTransformVectors(ReadOnlySpan<Vector3> vectors, Span<Vector3> transformedVectors)
+# public void InverseTransformVectors(ReadOnlySpan<float3> vectors, Span<float3> transformedVectors)
 InverseTransformVectors: Переводит массив векторов из мирового пространства в локальное с учётом поворота и масштаба.
-# public void TransformDirections(ReadOnlySpan<Vector3> directions, Span<Vector3> transformedDirections)
+# public void TransformDirections(ReadOnlySpan<float3> directions, Span<float3> transformedDirections)
 TransformDirections: Переводит массив направлений из локального пространства в мировое (только поворот, длины сохраняются).
-# public void InverseTransformDirections(ReadOnlySpan<Vector3> directions, Span<Vector3> transformedDirections)
+# public void InverseTransformDirections(ReadOnlySpan<float3> directions, Span<float3> transformedDirections)
 InverseTransformDirections: Переводит массив направлений из мирового пространства в локальное (только поворот).
 # public void SetParent(Transform? p, bool worldPositionStays = true)
 SetParent: Делает `p` родителем объекта (`null` — корневой объект). При `worldPositionStays` = `true` мировая поза сохраняется (локальные значения пересчитываются), при `false` сохраняются локальные значения.
-# public void Translate(Vector3 translation, Space relativeTo = Space.Self)
+# public void Translate(float3 translation, Space relativeTo = Space.Self)
 # public void Translate(float x, float y, float z, Space relativeTo = Space.Self)
 Translate: Сдвигает объект на вектор `translation` (либо на `x, y, z`). В `Space.Self` (по умолчанию) сдвиг задаётся в локальных осях объекта, в `Space.World` — в мировых.
-# public void Rotate(Vector3 eulers, Space relativeTo = Space.Self)
+# public void Rotate(float3 eulers, Space relativeTo = Space.Self)
 # public void Rotate(float x, float y, float z, Space relativeTo = Space.Self)
-# public void Rotate(Vector3 axis, float angle, Space relativeTo = Space.Self)
+# public void Rotate(float3 axis, float angle, Space relativeTo = Space.Self)
 Rotate: Поворачивает объект. `eulers` (или `x, y, z`) — углы Эйлера в градусах; вариант `axis, angle` — поворот на `angle` градусов вокруг оси. В `Space.Self` (по умолчанию) поворот применяется в локальных осях, в `Space.World` — в мировых.
-# public void RotateAround(Vector3 point, Vector3 axis, float angle)
+# public void RotateAround(float3 point, float3 axis, float angle)
 RotateAround: Поворачивает объект вокруг мировой точки `point` по мировой оси `axis` на `angle` градусов, меняя и позицию, и поворот.
-# public void LookAt(Vector3 worldPosition, Vector3 worldUp)
-# public void LookAt(Vector3 worldPosition)
+# public void LookAt(float3 worldPosition, float3 worldUp)
+# public void LookAt(float3 worldPosition)
 # public void LookAt(Transform target)
-LookAt: Поворачивает объект так, чтобы ось `forward` смотрела на цель (мировая точка или `Transform`). `worldUp` задаёт направление «вверх» (по умолчанию `Vector3.up`). Если цель совпадает с позицией объекта, ничего не меняется.
-# public Vector3 TransformVector(Vector3 v)
+LookAt: Поворачивает объект так, чтобы ось `forward` смотрела на цель (мировая точка или `Transform`). `worldUp` задаёт направление «вверх» (по умолчанию `math.up()`). Если цель совпадает с позицией объекта, ничего не меняется.
+# public float3 TransformVector(float3 v)
 TransformVector: Переводит вектор из локального пространства в мировое с учётом поворота и масштаба (без смещения).
-# public Vector3 InverseTransformVector(Vector3 v)
+# public float3 InverseTransformVector(float3 v)
 InverseTransformVector: Переводит вектор из мирового пространства в локальное с учётом поворота и масштаба.
 # public IEnumerator GetEnumerator()
 GetEnumerator: Перечисляет прямых потомков (`Transform`) в порядке их индексов; позволяет писать `foreach (Transform child in transform)`.
@@ -833,7 +833,7 @@ public class Probe : MonoBehaviour
     void Update()
     {
         Debug.DrawRay(transform.position, transform.forward * 5f, Color.green);   // один кадр
-        Debug.DrawLine(transform.position, Vector3.zero, Color.yellow, 2f);        // 2 секунды
+        Debug.DrawLine(transform.position, float3.zero, Color.yellow, 2f);         // 2 секунды
 
         if (Physics.Raycast(transform.position, transform.forward, out RaycastHit hit, 5f))
             Debug.Log($"Луч попал в {hit.gameObject.name}");
@@ -859,9 +859,9 @@ LogWarningFormat: Выводит предупреждение, форматир�
 LogErrorFormat: Выводит сообщение об ошибке, форматируя строку через `string.Format`.
 # public static void Assert(bool condition, string? message = null)
 Assert: Если `condition` равно `false`, выводит ошибку `Assertion failed` с необязательным `message`. Выполнение не прерывается.
-# public static void DrawLine(Vector3 start, Vector3 end, Color? color = default, float duration = 0f)
+# public static void DrawLine(float3 start, float3 end, Color? color = default, float duration = 0f)
 DrawLine: Рисует линию между двумя мировыми точками в окнах Scene и Game на `duration` секунд (0 — один кадр). Цвет по умолчанию — белый.
-# public static void DrawRay(Vector3 start, Vector3 dir, Color? color = default, float duration = 0f)
+# public static void DrawRay(float3 start, float3 dir, Color? color = default, float duration = 0f)
 DrawRay: Рисует луч от `start` в направлении и на длину вектора `dir` (линия от `start` до `start + dir`).
 
 @@ ZEngine.Screen
@@ -899,8 +899,8 @@ public class MouseLook : MonoBehaviour
     void Update()
     {
         float yaw = Input.GetAxis("Mouse X") * sensitivity;
-        pitch = Mathf.Clamp(pitch - Input.GetAxis("Mouse Y") * sensitivity, -85f, 85f);
-        transform.localRotation = Quaternion.Euler(pitch, 0f, 0f);
+        pitch = math.clamp(pitch - Input.GetAxis("Mouse Y") * sensitivity, -85f, 85f);
+        transform.localRotation = quaternion.Euler(math.radians(new float3(pitch, 0f, 0f)));
         transform.parent?.Rotate(0f, yaw, 0f);
     }
 }
@@ -1002,7 +1002,7 @@ public class Walker : MonoBehaviour
     void Update()
     {
         // Оси "Horizontal"/"Vertical": WASD, стрелки или левый стик геймпада, со сглаживанием.
-        Vector3 move = new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
+        float3 move = new float3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
         transform.Translate(move * (speed * Time.deltaTime), Space.World);
 
         if (Input.GetKeyDown(KeyCode.Space)) Debug.Log("прыжок");
@@ -1048,13 +1048,13 @@ stylusTouchSupported: `true`, если поддерживается перо (с
 multiTouchEnabled: Флаг мультитача; в текущей реализации хранится, но поведение не меняет (по умолчанию `true`).
 # public static bool simulateMouseWithTouches { get; }
 simulateMouseWithTouches: Всегда `true`: касания дополнительно приходят как события мыши.
-# public static Vector3 acceleration { get; }
-acceleration: Показания акселерометра; на настольной Windows всегда `Vector3.zero`.
+# public static float3 acceleration { get; }
+acceleration: Показания акселерометра; на настольной Windows всегда `float3.zero`.
 # public static Input.Gyroscope gyro { get; }
 gyro: Гироскоп; заглушка с постоянными значениями «в покое» (датчиков на настольной Windows нет).
-# public static Vector3 mousePosition { get; }
+# public static float3 mousePosition { get; }
 mousePosition: Позиция курсора в пикселях игрового экрана с началом в левом нижнем углу; `z` равно 0.
-# public static Vector2 mouseScrollDelta { get; }
+# public static float2 mouseScrollDelta { get; }
 mouseScrollDelta: Прокрутка колеса мыши за кадр; значение в `y`, `x` всегда 0.
 # public static Touch GetTouch(int index)
 GetTouch: Возвращает касание по индексу (0…`touchCount`-1). Индекс вне диапазона вызывает `ArgumentOutOfRangeException`.
@@ -1080,10 +1080,10 @@ GetAxis: Возвращает значение оси. Для `Horizontal` и `V
 summary: Заглушка гироскопа (`Input.gyro`). Датчиков на настольной Windows нет, поэтому значения постоянны.
 members:
 enabled: Всегда `false`; присваивание игнорируется.
-rotationRate: Скорость вращения; всегда `Vector3.zero`.
+rotationRate: Скорость вращения; всегда `float3.zero`.
 gravity: Вектор гравитации; всегда `(0, -1, 0)`.
-userAcceleration: Ускорение без гравитации; всегда `Vector3.zero`.
-attitude: Ориентация устройства; всегда `Quaternion.identity`.
+userAcceleration: Ускорение без гравитации; всегда `float3.zero`.
+attitude: Ориентация устройства; всегда `quaternion.identity`.
 
 @@ ZEngine.KeyCode
 # enum KeyCode
@@ -1293,7 +1293,7 @@ public class PadMover : MonoBehaviour
     {
         if (!Gamepad.isConnected) return;
 
-        Vector2 stick = Gamepad.leftStick;                   // -1..1 по каждой оси
+        float2 stick = Gamepad.leftStick;                    // -1..1 по каждой оси
         transform.Translate(stick.x * Time.deltaTime * 5f, 0f, stick.y * Time.deltaTime * 5f);
 
         float boost = Gamepad.rightTrigger;                  // 0..1
@@ -1306,9 +1306,9 @@ public class PadMover : MonoBehaviour
 members:
 # public static bool isConnected { get; }
 isConnected: `true`, если подключён геймпад.
-# public static Vector2 leftStick { get; }
+# public static float2 leftStick { get; }
 leftStick: Левый стик: `x` — вправо, `y` — вверх, значения от -1 до 1.
-# public static Vector2 rightStick { get; }
+# public static float2 rightStick { get; }
 rightStick: Правый стик: `x` — вправо, `y` — вверх, значения от -1 до 1.
 # public static float leftTrigger { get; }
 leftTrigger: Левый триггер от 0 (отпущен) до 1 (нажат до конца).
@@ -1392,11 +1392,11 @@ tipPressedThisFrame: `true` в кадре, когда кончик коснул�
 tipReleasedThisFrame: `true` в кадре, когда кончик оторвался от экрана.
 # public bool barrelButtonPressedThisFrame
 barrelButtonPressedThisFrame: `true` в кадре, когда была нажата боковая кнопка.
-# public Vector2 position
+# public float2 position
 position: Позиция пера в пикселях игрового экрана (начало — левый нижний угол).
-# public Vector2 delta
+# public float2 delta
 delta: Сдвиг пера с прошлого кадра в пикселях.
-# public Vector2 tilt
+# public float2 tilt
 tilt: Наклон пера по осям X и Y в градусах.
 # public float pressure
 pressure: Сила нажатия от 0 до 1.
@@ -1413,11 +1413,11 @@ summary: Данные одного касания пальцем (или пер�
 members:
 # public int fingerId
 fingerId: Идентификатор пальца, неизменный на всём протяжении касания.
-# public Vector2 position
+# public float2 position
 position: Позиция касания в пикселях игрового экрана (начало — левый нижний угол).
-# public Vector2 deltaPosition
+# public float2 deltaPosition
 deltaPosition: Сдвиг касания с прошлого кадра в пикселях.
-# public Vector2 rawPosition
+# public float2 rawPosition
 rawPosition: Позиция касания без обработки; в текущей реализации совпадает с `position`.
 # public TouchPhase phase
 phase: Фаза касания (`TouchPhase`).
@@ -1549,7 +1549,7 @@ public class GameBootstrap : MonoBehaviour
 public class CameraFollow : MonoBehaviour
 {
     public Transform target;
-    void LateUpdate() { if (target != null) transform.position = target.position + Vector3.back * 10f; }
+    void LateUpdate() { if (target != null) transform.position = target.position + math.back() * 10f; }
 }
 ```
 members:
@@ -1580,7 +1580,7 @@ public class Billboard : MonoBehaviour
     {
         Camera cam = Camera.main;
         if (cam == null) return;
-        if (!Application.isPlaying) Debug.DrawRay(transform.position, Vector3.up, Color.cyan);
+        if (!Application.isPlaying) Debug.DrawRay(transform.position, math.up(), Color.cyan);
         transform.rotation = cam.transform.rotation;   // всегда лицом к камере, даже в Edit mode
     }
 }

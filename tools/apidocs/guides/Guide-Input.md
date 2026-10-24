@@ -20,7 +20,7 @@ public class Player : MonoBehaviour
     {
         float h = Input.GetAxis("Horizontal");
         float v = Input.GetAxis("Vertical");
-        transform.Translate(new Vector3(h, 0, v) * (speed * Time.deltaTime));
+        transform.Translate(new float3(h, 0, v) * (speed * Time.deltaTime));
 
         if (Input.GetKeyDown(KeyCode.Space)) Debug.Log("прыжок");
         if (Input.GetMouseButton(0)) Debug.Log($"мышь: {Input.mousePosition}");
@@ -70,8 +70,8 @@ public class Hero : MonoBehaviour
 
     void Update()
     {
-        Vector2 m = move.ReadValue<Vector2>();
-        transform.Translate(new Vector3(m.x, 0, m.y) * Time.deltaTime);
+        float2 m = move.ReadValue<float2>();
+        transform.Translate(new float3(m.x, 0, m.y) * Time.deltaTime);
         if (jump.WasPressedThisFrame()) Debug.Log("нажат прыжок");
     }
 
@@ -91,7 +91,7 @@ public class Hero : MonoBehaviour
 `input.bindingMask = "Gamepad"` оставляет привязки только одной схемы управления.
 
 > **Действия из кода.** У `InputAction`, созданного в коде, `expectedControlType` по умолчанию `"Button"`: чтобы
-> `ReadValue<Vector2>()` вернул обе компоненты, задайте `"Vector2"`. Действия из ассета `.inputactions` берут тип из ассета.
+> `ReadValue<float2>()` вернул обе компоненты, задайте `"Vector2"` (имя типа значения, как в Unity). Действия из ассета `.inputactions` берут тип из ассета.
 
 Основные типы: [[InputSystem-InputActionAsset|InputActionAsset]], [[InputSystem-InputActionMap|InputActionMap]],
 [[InputSystem-InputAction|InputAction]], [[InputSystem-InputBinding|InputBinding]],

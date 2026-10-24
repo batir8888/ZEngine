@@ -44,7 +44,7 @@ public class Spinner : MonoBehaviour
 | Область | Пространство имён | Ключевые типы |
 |---|---|---|
 | Основа | [[ZEngine]] | [[GameObject]] · [[Component]] · [[MonoBehaviour]] · [[Transform]] · [[Object]] |
-| Математика | [[ZEngine]] | [[Vector3]] · [[Quaternion]] · [[Matrix4x4]] · [[Mathf]] · [[Color]] · [[Bounds]] · [[Ray]] |
+| Математика | [[ZEngine]] | [[float3]] · [[quaternion]] · [[float4x4]] · [[math]] · [[Color]] · [[Bounds]] · [[Ray]] |
 | Физика | [[ZEngine]] | [[Rigidbody]] · [[Collider]] · [[Physics]] · [[CharacterController]] · [[Rigidbody2D]] · [[Physics2D]] |
 | Графика и звук | [[ZEngine]] | [[Camera]] · [[Light]] · [[MeshRenderer]] · [[Material]] · [[AudioSource]] · [[Animator]] · [[ParticleSystem]] |
 | Ввод | [[ZEngine]] | [[Input]] · [[KeyCode]] · [[Gamepad]] · [[Touch]] |

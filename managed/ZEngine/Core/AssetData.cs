@@ -30,38 +30,38 @@ namespace ZEngine
 
     public sealed class Mesh : AssetObject
     {
-        public Vector3[] vertices = Array.Empty<Vector3>();
-        public Vector3[] normals = Array.Empty<Vector3>();
-        public Vector2[] uv = Array.Empty<Vector2>();
+        public float3[] vertices = Array.Empty<float3>();
+        public float3[] normals = Array.Empty<float3>();
+        public float2[] uv = Array.Empty<float2>();
         public int[] triangles = Array.Empty<int>();
         public int vertexCount => vertices.Length;
 
         public void Clear()
         {
-            vertices = Array.Empty<Vector3>();
-            normals = Array.Empty<Vector3>();
-            uv = Array.Empty<Vector2>();
+            vertices = Array.Empty<float3>();
+            normals = Array.Empty<float3>();
+            uv = Array.Empty<float2>();
             triangles = Array.Empty<int>();
         }
 
-        public void SetVertices(List<Vector3> v) => vertices = v.ToArray();
-        public void SetNormals(List<Vector3> n) => normals = n.ToArray();
-        public void SetUVs(int channel, List<Vector2> u) { if (channel == 0) uv = u.ToArray(); }
+        public void SetVertices(List<float3> v) => vertices = v.ToArray();
+        public void SetNormals(List<float3> n) => normals = n.ToArray();
+        public void SetUVs(int channel, List<float2> u) { if (channel == 0) uv = u.ToArray(); }
         public void SetTriangles(int[] t, int submesh) => triangles = t;
         public void SetTriangles(List<int> t, int submesh) => triangles = t.ToArray();
 
         // Smooth normals: the face normals around each vertex, area weighted.
         public void RecalculateNormals()
         {
-            var n = new Vector3[vertices.Length];
+            var n = new float3[vertices.Length];
             for (int i = 0; i + 2 < triangles.Length; i += 3)
             {
                 int a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
                 if ((uint)a >= n.Length || (uint)b >= n.Length || (uint)c >= n.Length) continue;
-                Vector3 f = Vector3.Cross(vertices[b] - vertices[a], vertices[c] - vertices[a]);
+                float3 f = math.cross(vertices[b] - vertices[a], vertices[c] - vertices[a]);
                 n[a] += f; n[b] += f; n[c] += f;
             }
-            for (int i = 0; i < n.Length; i++) n[i] = n[i].normalized;
+            for (int i = 0; i < n.Length; i++) n[i] = math.normalizesafe(n[i]);
             normals = n;
         }
 

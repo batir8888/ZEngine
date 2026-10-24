@@ -72,39 +72,39 @@ namespace ZEngine.InputSystem
         }
 
         // Value of a control as a 2D vector (buttons and axes use x).
-        public static Vector2 Read(string path)
+        public static float2 Read(string path)
         {
             string device = DeviceOf(path), control = ControlOf(path);
             switch (device)
             {
                 case "Keyboard":
-                    return new Vector2(s_keys.TryGetValue(control, out int vk) && Native.Api.InputKeyDown(vk) != 0 ? 1f : 0f, 0f);
+                    return new float2(s_keys.TryGetValue(control, out int vk) && Native.Api.InputKeyDown(vk) != 0 ? 1f : 0f, 0f);
                 case "Mouse":
                     switch (control)
                     {
-                        case "leftButton": return new Vector2(Native.Api.InputMouseDown(0) != 0 ? 1 : 0, 0);
-                        case "rightButton": return new Vector2(Native.Api.InputMouseDown(1) != 0 ? 1 : 0, 0);
-                        case "middleButton": return new Vector2(Native.Api.InputMouseDown(2) != 0 ? 1 : 0, 0);
-                        case "position": { float* v = stackalloc float[2]; Native.Api.InputMousePosition(v); return new Vector2(v[0], v[1]); }
-                        case "delta": { float* d = stackalloc float[2]; Native.Api.InputMouseDelta(d); return new Vector2(d[0], d[1]); }
-                        case "scroll": return new Vector2(0, Native.Api.InputMouseWheel());
-                        case "scroll/y": return new Vector2(Native.Api.InputMouseWheel(), 0);
+                        case "leftButton": return new float2(Native.Api.InputMouseDown(0) != 0 ? 1 : 0, 0);
+                        case "rightButton": return new float2(Native.Api.InputMouseDown(1) != 0 ? 1 : 0, 0);
+                        case "middleButton": return new float2(Native.Api.InputMouseDown(2) != 0 ? 1 : 0, 0);
+                        case "position": { float* v = stackalloc float[2]; Native.Api.InputMousePosition(v); return new float2(v[0], v[1]); }
+                        case "delta": { float* d = stackalloc float[2]; Native.Api.InputMouseDelta(d); return new float2(d[0], d[1]); }
+                        case "scroll": return new float2(0, Native.Api.InputMouseWheel());
+                        case "scroll/y": return new float2(Native.Api.InputMouseWheel(), 0);
                     }
                     break;
                 case "Gamepad":
-                    if (s_padButtons.TryGetValue(control, out int b)) return new Vector2(Native.Api.GamepadButton(b) != 0 ? 1 : 0, 0);
+                    if (s_padButtons.TryGetValue(control, out int b)) return new float2(Native.Api.GamepadButton(b) != 0 ? 1 : 0, 0);
                     switch (control)
                     {
-                        case "leftStick": return new Vector2(Native.Api.GamepadAxis(0), Native.Api.GamepadAxis(1));
-                        case "rightStick": return new Vector2(Native.Api.GamepadAxis(2), Native.Api.GamepadAxis(3));
-                        case "leftStick/x": return new Vector2(Native.Api.GamepadAxis(0), 0);
-                        case "leftStick/y": return new Vector2(Native.Api.GamepadAxis(1), 0);
-                        case "rightStick/x": return new Vector2(Native.Api.GamepadAxis(2), 0);
-                        case "rightStick/y": return new Vector2(Native.Api.GamepadAxis(3), 0);
-                        case "leftTrigger": return new Vector2(Native.Api.GamepadAxis(4), 0);
-                        case "rightTrigger": return new Vector2(Native.Api.GamepadAxis(5), 0);
+                        case "leftStick": return new float2(Native.Api.GamepadAxis(0), Native.Api.GamepadAxis(1));
+                        case "rightStick": return new float2(Native.Api.GamepadAxis(2), Native.Api.GamepadAxis(3));
+                        case "leftStick/x": return new float2(Native.Api.GamepadAxis(0), 0);
+                        case "leftStick/y": return new float2(Native.Api.GamepadAxis(1), 0);
+                        case "rightStick/x": return new float2(Native.Api.GamepadAxis(2), 0);
+                        case "rightStick/y": return new float2(Native.Api.GamepadAxis(3), 0);
+                        case "leftTrigger": return new float2(Native.Api.GamepadAxis(4), 0);
+                        case "rightTrigger": return new float2(Native.Api.GamepadAxis(5), 0);
                         case "dpad":
-                            return new Vector2((Native.Api.GamepadButton(13) != 0 ? 1 : 0) - (Native.Api.GamepadButton(12) != 0 ? 1 : 0),
+                            return new float2((Native.Api.GamepadButton(13) != 0 ? 1 : 0) - (Native.Api.GamepadButton(12) != 0 ? 1 : 0),
                                                (Native.Api.GamepadButton(10) != 0 ? 1 : 0) - (Native.Api.GamepadButton(11) != 0 ? 1 : 0));
                     }
                     break;
@@ -119,10 +119,10 @@ namespace ZEngine.InputSystem
                 bool down = t is { } tt && tt.phase != TouchPhase.Ended && tt.phase != TouchPhase.Canceled;
                 switch (part)
                 {
-                    case "press": return new Vector2(down ? 1 : 0, 0);
+                    case "press": return new float2(down ? 1 : 0, 0);
                     case "position": return t?.position ?? default;
                     case "delta": return t?.deltaPosition ?? default;
-                    case "pressure": return new Vector2(down ? t!.Value.pressure : 0f, 0);
+                    case "pressure": return new float2(down ? t!.Value.pressure : 0f, 0);
                 }
             }
             if (device == "Pen")
@@ -130,15 +130,15 @@ namespace ZEngine.InputSystem
                 Pen p = Pen.Current();
                 switch (control)
                 {
-                    case "tip": return new Vector2(p.tip ? 1 : 0, 0);
-                    case "pressure": return new Vector2(p.pressure, 0);
+                    case "tip": return new float2(p.tip ? 1 : 0, 0);
+                    case "pressure": return new float2(p.pressure, 0);
                     case "position": return p.position;
                     case "delta": return p.delta;
                     case "tilt": return p.tilt;
-                    case "twist": return new Vector2(p.twist, 0);
-                    case "barrelButton": return new Vector2(p.barrelButton ? 1 : 0, 0);
-                    case "eraser": return new Vector2(p.eraser ? 1 : 0, 0);
-                    case "inRange": return new Vector2(p.inRange ? 1 : 0, 0);
+                    case "twist": return new float2(p.twist, 0);
+                    case "barrelButton": return new float2(p.barrelButton ? 1 : 0, 0);
+                    case "eraser": return new float2(p.eraser ? 1 : 0, 0);
+                    case "inRange": return new float2(p.inRange ? 1 : 0, 0);
                 }
             }
             return default;
@@ -154,9 +154,9 @@ namespace ZEngine.InputSystem
         }
 
         // Tests can feed control values; overridden paths ignore the device.
-        internal static readonly Dictionary<string, Vector2> Simulated = new(StringComparer.OrdinalIgnoreCase);
+        internal static readonly Dictionary<string, float2> Simulated = new(StringComparer.OrdinalIgnoreCase);
 
-        internal static Vector2 Value(string path) => Simulated.TryGetValue(path, out Vector2 v) ? v : Read(path);
+        internal static float2 Value(string path) => Simulated.TryGetValue(path, out float2 v) ? v : Read(path);
     }
 
     // ------------------------------------------------------------------ bindings
@@ -203,7 +203,7 @@ namespace ZEngine.InputSystem
         public InputActionPhase phase { get; private set; } = InputActionPhase.Disabled;
         public bool triggered => WasPerformedThisFrame();
 
-        Vector2 _value;
+        float2 _value;
         bool _pressed, _pressedThisFrame, _releasedThisFrame, _performedThisFrame;
         float _pressStart;
         bool _holdPerformed;
@@ -263,10 +263,10 @@ namespace ZEngine.InputSystem
         public T ReadValue<T>() where T : struct
         {
             object v;
-            if (typeof(T) == typeof(Vector2)) v = _value;
+            if (typeof(T) == typeof(float2)) v = _value;
             else if (typeof(T) == typeof(float)) v = _value.x;
             else if (typeof(T) == typeof(bool)) v = _pressed;
-            else if (typeof(T) == typeof(Vector3)) v = new Vector3(_value.x, _value.y, 0);
+            else if (typeof(T) == typeof(float3)) v = new float3(_value.x, _value.y, 0);
             else throw new InvalidOperationException($"Cannot read {typeof(T).Name} from action '{name}'");
             return (T)v;
         }
@@ -300,20 +300,20 @@ namespace ZEngine.InputSystem
         // ---- evaluation (once per frame) ----
         internal void Update(float time, string? mask)
         {
-            Vector2 raw = Evaluate(mask);
+            float2 raw = Evaluate(mask);
             raw = InputSystem.ApplyProcessors(processors, raw);
             bool isVector = expectedControlType == "Vector2";
-            float magnitude = isVector ? raw.magnitude : Math.Abs(raw.x);
+            float magnitude = isVector ? math.length(raw) : Math.Abs(raw.x);
             bool down = magnitude >= InputSystem.pressPoint;
             _pressedThisFrame = down && !_pressed;
             _releasedThisFrame = !down && _pressed;
             _performedThisFrame = false;
-            Vector2 previous = _value;
-            _value = isVector ? raw : new Vector2(raw.x, 0);
+            float2 previous = _value;
+            _value = isVector ? raw : new float2(raw.x, 0);
 
             if (type == InputActionType.PassThrough)
             {
-                if (_value != previous || down) { _performedThisFrame = true; Fire(performed, InputActionPhase.Performed); }
+                if (math.any(_value != previous) || down) { _performedThisFrame = true; Fire(performed, InputActionPhase.Performed); }
                 _pressed = down;
                 return;
             }
@@ -333,7 +333,7 @@ namespace ZEngine.InputSystem
                     Fire(performed, InputActionPhase.Performed);
                 }
             }
-            else if (down && type == InputActionType.Value && iname == "" && _value != previous)
+            else if (down && type == InputActionType.Value && iname == "" && math.any(_value != previous))
             {
                 _performedThisFrame = true;   // value actions report every change while actuated
                 Fire(performed, InputActionPhase.Performed);
@@ -368,25 +368,25 @@ namespace ZEngine.InputSystem
         }
 
         // Strongest binding wins (largest magnitude); composites combine their parts.
-        Vector2 Evaluate(string? mask)
+        float2 Evaluate(string? mask)
         {
-            Vector2 best = default;
+            float2 best = default;
             float bestMag = 0;
             for (int i = 0; i < bindings.Count; i++)
             {
                 InputBinding b = bindings[i];
                 if (b.isPartOfComposite) continue;
-                Vector2 v;
+                float2 v;
                 if (b.isComposite)
                 {
-                    Dictionary<string, Vector2> parts = s_compositeParts;   // reused every frame
+                    Dictionary<string, float2> parts = s_compositeParts;   // reused every frame
                     parts.Clear();
                     for (int j = i + 1; j < bindings.Count && bindings[j].isPartOfComposite; j++)
                     {
                         InputBinding part = bindings[j];
                         if (!InputSystem.InMask(part.groups, mask)) continue;
-                        Vector2 pv = InputSystem.ApplyProcessors(part.processors, InputControls.Value(part.effectivePath));
-                        if (!parts.TryGetValue(part.name, out Vector2 cur) || pv.magnitude > cur.magnitude) parts[part.name] = pv;
+                        float2 pv = InputSystem.ApplyProcessors(part.processors, InputControls.Value(part.effectivePath));
+                        if (!parts.TryGetValue(part.name, out float2 cur) || math.length(pv) > math.length(cur)) parts[part.name] = pv;
                     }
                     v = Composite(b.path, parts);
                 }
@@ -395,32 +395,32 @@ namespace ZEngine.InputSystem
                     if (!InputSystem.InMask(b.groups, mask)) continue;
                     v = InputSystem.ApplyProcessors(b.processors, InputControls.Value(b.effectivePath));
                 }
-                float m = v.magnitude;
+                float m = math.length(v);
                 if (m > bestMag) { best = v; bestMag = m; }
             }
             return best;
         }
 
-        static readonly Dictionary<string, Vector2> s_compositeParts = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, float2> s_compositeParts = new(StringComparer.OrdinalIgnoreCase);
 
-        static Vector2 Composite(string kind, Dictionary<string, Vector2> p)
+        static float2 Composite(string kind, Dictionary<string, float2> p)
         {
-            float Get(string n) => p.TryGetValue(n, out Vector2 v) ? v.x : 0f;
+            float Get(string n) => p.TryGetValue(n, out float2 v) ? v.x : 0f;
             int paren = kind.IndexOf('(');
             switch (paren >= 0 ? kind[..paren] : kind)
             {
                 case "2DVector":
                 case "Dpad":
                 {
-                    var v = new Vector2(Get("right") - Get("left"), Get("up") - Get("down"));
-                    return v.magnitude > 1f ? v.normalized : v;
+                    var v = new float2(Get("right") - Get("left"), Get("up") - Get("down"));
+                    return math.length(v) > 1f ? math.normalizesafe(v) : v;
                 }
                 case "1DAxis":
                 case "Axis":
-                    return new Vector2(Get("positive") - Get("negative"), 0);
+                    return new float2(Get("positive") - Get("negative"), 0);
                 case "ButtonWithOneModifier":
                 case "OneModifier":
-                    return Get("modifier") >= InputSystem.pressPoint ? new Vector2(Get("button"), 0) : default;
+                    return Get("modifier") >= InputSystem.pressPoint ? new float2(Get("button"), 0) : default;
                 default:
                     return default;
             }
@@ -456,7 +456,7 @@ namespace ZEngine.InputSystem
             {
                 if (_exclude.Contains(path) || path.Equals(_cancelPath, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!InputControls.IsButton(path) && !path.Contains("Stick")) continue;
-                if (InputControls.Value(path).magnitude < 0.6f) continue;
+                if (math.length(InputControls.Value(path)) < 0.6f) continue;
                 selectedControl = path;
                 _action.ApplyBindingOverride(_binding, path);
                 completed = true;
@@ -691,8 +691,8 @@ namespace ZEngine.InputSystem
         }
 
         // Test hook: pretend a control has a value until cleared.
-        public static void SetSimulatedValue(string controlPath, Vector2 value) => InputControls.Simulated[controlPath] = value;
-        public static void SetSimulatedValue(string controlPath, float value) => InputControls.Simulated[controlPath] = new Vector2(value, 0);
+        public static void SetSimulatedValue(string controlPath, float2 value) => InputControls.Simulated[controlPath] = value;
+        public static void SetSimulatedValue(string controlPath, float value) => InputControls.Simulated[controlPath] = new float2(value, 0);
         public static void ClearSimulatedValues() => InputControls.Simulated.Clear();
 
         // The first entry of an interaction or processor list: name and numeric arguments (cached; do not modify).
@@ -720,7 +720,7 @@ namespace ZEngine.InputSystem
             return (name.Trim(), args);
         }
 
-        internal static Vector2 ApplyProcessors(string list, Vector2 v)
+        internal static float2 ApplyProcessors(string list, float2 v)
         {
             if (string.IsNullOrWhiteSpace(list)) return v;
             foreach (string item in SplitCached(list))
@@ -729,23 +729,23 @@ namespace ZEngine.InputSystem
                 float A(string k, float def) => args.TryGetValue(k, out float x) ? x : def;
                 switch (name)
                 {
-                    case "invert": v = new Vector2(-v.x, -v.y); break;
-                    case "invertVector2": v = new Vector2(A("invertX", 1) != 0 ? -v.x : v.x, A("invertY", 1) != 0 ? -v.y : v.y); break;
+                    case "invert": v = new float2(-v.x, -v.y); break;
+                    case "invertVector2": v = new float2(A("invertX", 1) != 0 ? -v.x : v.x, A("invertY", 1) != 0 ? -v.y : v.y); break;
                     case "scale": v *= A("factor", 1); break;
-                    case "scaleVector2": v = new Vector2(v.x * A("x", 1), v.y * A("y", 1)); break;
-                    case "normalize": v = v.magnitude > 1e-6f ? v.normalized : v; break;
-                    case "clamp": v = new Vector2(Mathf.Clamp(v.x, A("min", 0), A("max", 1)), v.y); break;
+                    case "scaleVector2": v = new float2(v.x * A("x", 1), v.y * A("y", 1)); break;
+                    case "normalize": v = math.length(v) > 1e-6f ? math.normalizesafe(v) : v; break;
+                    case "clamp": v = new float2(math.clamp(v.x, A("min", 0), A("max", 1)), v.y); break;
                     case "axisDeadzone":
                     {
                         float min = A("min", defaultDeadzoneMin), max = A("max", defaultDeadzoneMax), a = Math.Abs(v.x);
-                        v = new Vector2(a < min ? 0 : Math.Sign(v.x) * Mathf.Clamp01((a - min) / (max - min)), v.y);
+                        v = new float2(a < min ? 0 : Math.Sign(v.x) * math.saturate((a - min) / (max - min)), v.y);
                         break;
                     }
                     case "stickDeadzone":
                     case "deadzone":
                     {
-                        float min = A("min", defaultDeadzoneMin), max = A("max", defaultDeadzoneMax), m = v.magnitude;
-                        v = m < min ? default : v.normalized * Mathf.Clamp01((m - min) / (max - min));
+                        float min = A("min", defaultDeadzoneMin), max = A("max", defaultDeadzoneMax), m = math.length(v);
+                        v = m < min ? default : math.normalizesafe(v) * math.saturate((m - min) / (max - min));
                         break;
                     }
                 }

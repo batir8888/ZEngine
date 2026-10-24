@@ -25,7 +25,7 @@ public class Jump : MonoBehaviour
     void Update()
     {
         if (grounded && Input.GetKeyDown(KeyCode.Space))
-            body.AddForce(Vector3.up * force, ForceMode.Impulse);
+            body.AddForce(math.up() * force, ForceMode.Impulse);
     }
 
     void OnCollisionEnter(Collision c) => grounded = true;
@@ -59,7 +59,7 @@ public class Picker : MonoBehaviour
             Debug.Log($"{hit.gameObject.name} в точке {hit.point}, нормаль {hit.normal}");
 
         // точка на плоскости земли под курсором
-        var ground = new Plane(Vector3.up, Vector3.zero);
+        var ground = new Plane(math.up(), float3.zero);
         if (ground.Raycast(ray, out float t)) transform.position = ray.GetPoint(t);
     }
 }
@@ -98,9 +98,9 @@ public class Jumper : MonoBehaviour
 
     void FixedUpdate()
     {
-        bool grounded = Physics2D.Raycast(rb.position, Vector2.down, 0.6f, ~(1 << gameObject.layer));
+        bool grounded = Physics2D.Raycast(rb.position, new float2(0f, -1f), 0.6f, ~(1 << gameObject.layer));
         if (grounded && Input.GetKeyDown(KeyCode.Space))
-            rb.AddForce(Vector2.up * 6f, ForceMode2D.Impulse);
+            rb.AddForce(new float2(0f, 1f) * 6f, ForceMode2D.Impulse);
     }
 
     void OnCollisionEnter2D(Collision2D c) => Debug.Log($"{c.gameObject.name}, нормаль {c.GetContact(0).normal}");

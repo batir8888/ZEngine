@@ -259,10 +259,10 @@ const SPINNER: &str = "using ZEngine;\n\npublic enum SpinAxis { X, Y, Z }\n\npub
 
 const TOOLS: &str = "using System.Collections.Generic;\nusing ZEngine;\nusing ZEngineEditor;\n\npublic static class LevelTools\n{\n    \
     [CliCommand(\"level.spawn\", \"Creates spinning cubes\")]\n    \
-    static List<string> Spawn([CliArg(\"How many\")] int count, float speed = 45f, Vector3 start = default)\n    {\n        \
+    static List<string> Spawn([CliArg(\"How many\")] int count, float speed = 45f, float3 start = default)\n    {\n        \
     var names = new List<string>();\n        for (int i = 0; i < count; i++)\n        {\n            \
     var go = GameObject.CreatePrimitive(PrimitiveType.Cube);\n            go.name = \"Cube\" + i;\n            \
-    go.transform.position = start + new Vector3(i * 2, 0, 0);\n            go.AddComponent<Spinner>().speed = speed;\n            \
+    go.transform.position = start + new float3(i * 2, 0, 0);\n            go.AddComponent<Spinner>().speed = speed;\n            \
     names.Add(go.name);\n        }\n        return names;\n    }\n\n    \
     [CliCommand(\"level.stats\")]\n    static int Stats() => Object.FindObjectsByType<Spinner>(FindObjectsSortMode.None).Length;\n}\n";
 
@@ -352,7 +352,7 @@ fn script_commands_in_a_hidden_editor() {
     assert_eq!(spawn["args"][0]["name"], "count");
     assert_eq!(spawn["args"][0]["required"], true);
     assert_eq!(spawn["args"][0]["schema"]["type"], "integer");
-    assert_eq!(spawn["args"][2]["schema"]["csharpType"], "Vector3");
+    assert_eq!(spawn["args"][2]["schema"]["csharpType"], "float3");
     let (code, env) = zengine(&root, &["cmd", "run", "level.spawn", "--arg", "count=2", "--arg", "start=1,0,0"]);
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["result"], serde_json::json!(["Cube0", "Cube1"]));
@@ -379,9 +379,9 @@ fn script_commands_in_a_hidden_editor() {
     assert_eq!(props["speed"]["maximum"], 720.0);
     assert_eq!(props["axis"]["enum"], serde_json::json!(["X", "Y", "Z"]));
     assert_eq!(props["target"]["x-refType"], "GameObject");
-    let (code, env) = zengine(&root, &["schema", "api", "--filter", "ZEngine.Vector3"]);
+    let (code, env) = zengine(&root, &["schema", "api", "--filter", "ZEngine.float3"]);
     assert_eq!(code, 0, "{env}");
-    assert!(env["data"]["types"].as_array().unwrap().iter().any(|t| t["fullName"] == "ZEngine.Vector3"), "{env}");
+    assert!(env["data"]["types"].as_array().unwrap().iter().any(|t| t["fullName"] == "ZEngine.float3"), "{env}");
 
     // Files: a script from a template, the IDE projects.
     let (code, env) = zengine(&root, &["scripts", "new", "EnemyAI"]);

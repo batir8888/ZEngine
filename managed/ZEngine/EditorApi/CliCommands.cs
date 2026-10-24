@@ -13,7 +13,7 @@ namespace ZEngineEditor
     // A static method of editor code that the `zengine` CLI and AI agents can call: `zengine cmd run <name> --arg
     // key=value`, listed with its parameters by `zengine cmd list`. It runs on the main thread of the editor (the
     // running one, or a hidden one the CLI starts). Parameters take JSON values: strings, numbers, bools, enums by name,
-    // Vector2/3/4, Quaternion and Color as [x, y, z] or "x,y,z", arrays, lists and objects; optional parameters keep
+    // float2/3/4, quaternion and Color as [x, y, z] or "x,y,z", arrays, lists and objects; optional parameters keep
     // their default. The return value comes back as JSON (engine objects as {type, name, id}).
     //
     //     [CliCommand("level.stats", "Counts the enemies of the open scene")]

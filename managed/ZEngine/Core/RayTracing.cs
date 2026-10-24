@@ -107,8 +107,8 @@ namespace ZEngine.Rendering
         public void SetInt(string name, int val) => cs.SetInt(name, val);
         public void SetInts(string name, params int[] values) => cs.SetInts(name, values);
         public void SetBool(string name, bool val) => cs.SetBool(name, val);
-        public void SetVector(string name, Vector4 val) => cs.SetVector(name, val);
-        public void SetMatrix(string name, Matrix4x4 val) => cs.SetMatrix(name, val);
+        public void SetVector(string name, float4 val) => cs.SetVector(name, val);
+        public void SetMatrix(string name, float4x4 val) => cs.SetMatrix(name, val);
         // The closest hit shaders are the file's own (hit group index = their order in the file).
         public void SetShaderPass(string passName) { }
 

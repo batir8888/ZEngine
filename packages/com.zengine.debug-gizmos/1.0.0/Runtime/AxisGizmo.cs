@@ -9,7 +9,7 @@ namespace ZEnginePackages.DebugGizmos
 
         void OnDrawGizmos()
         {
-            Vector3 p = transform.position;
+            float3 p = transform.position;
             Gizmos.color = Color.red;
             Gizmos.DrawLine(p, p + transform.right * length);
             Gizmos.color = Color.green;

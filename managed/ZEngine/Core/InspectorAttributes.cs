@@ -281,7 +281,7 @@ namespace ZEngine
     [AttributeUsage(AttributeTargets.Field)]
     public sealed class EnumToggleButtonsAttribute : Attribute { }
 
-    // A Vector2 / Vector2Int edited as a min-max range between the limits.
+    // A float2 / int2 edited as a min-max range between the limits.
     [AttributeUsage(AttributeTargets.Field)]
     public sealed class MinMaxSliderAttribute : Attribute
     {

@@ -33,7 +33,7 @@ public class Inventory : MonoBehaviour
     [HideInInspector] public float hidden;       // сохраняется, не показывается
     [NonSerialized] public float runtimeOnly;    // не сохраняется
 
-    public int Score { get; set => field = Mathf.Max(0, value); }   // C# 14: ключевое слово field
+    public int Score { get; set => field = math.max(0, value); }   // C# 14: ключевое слово field
 }
 ```
 
@@ -42,7 +42,7 @@ public class Inventory : MonoBehaviour
 | Категория | Типы |
 |---|---|
 | Числа и строки | `int`, `long`, `short`, `byte`, беззнаковые, `float`, `double`, `bool`, `string`, `enum` |
-| Векторы | [[Vector2]], [[Vector3]], [[Vector4]], [[Color]] |
+| Векторы | [[float2]], [[float3]], [[float4]], [[Color]] |
 | Объекты сцены | [[GameObject]], [[Transform]] и любые наследники [[Component]] (включая ваши скрипты) |
 | Ассеты проекта | [[TileBase]] / [[Tile]] (`.tile`) и [[AnimationClip]] — назначаются списком или перетаскиванием из Project |
 | Коллекции | `T[]` и `List<T>` любого из перечисленных типов (вложенные коллекции не сериализуются) |

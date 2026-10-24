@@ -66,19 +66,19 @@ namespace ZEngine
                 case JsonElement je: je.WriteTo(w); return;
                 case JsonDocument jd: jd.RootElement.WriteTo(w); return;
                 case Type t: w.WriteStringValue(t.FullName ?? t.Name); return;
-                case Vector2 v2: w.WriteStartObject(); WriteFloat(w, "x", v2.x); WriteFloat(w, "y", v2.y); w.WriteEndObject(); return;
-                case Vector3 v3: w.WriteStartObject(); WriteFloat(w, "x", v3.x); WriteFloat(w, "y", v3.y); WriteFloat(w, "z", v3.z); w.WriteEndObject(); return;
-                case Vector4 v4:
+                case float2 v2: w.WriteStartObject(); WriteFloat(w, "x", v2.x); WriteFloat(w, "y", v2.y); w.WriteEndObject(); return;
+                case float3 v3: w.WriteStartObject(); WriteFloat(w, "x", v3.x); WriteFloat(w, "y", v3.y); WriteFloat(w, "z", v3.z); w.WriteEndObject(); return;
+                case float4 v4:
                     w.WriteStartObject(); WriteFloat(w, "x", v4.x); WriteFloat(w, "y", v4.y); WriteFloat(w, "z", v4.z); WriteFloat(w, "w", v4.w); w.WriteEndObject();
                     return;
-                case Quaternion q:
-                    w.WriteStartObject(); WriteFloat(w, "x", q.x); WriteFloat(w, "y", q.y); WriteFloat(w, "z", q.z); WriteFloat(w, "w", q.w); w.WriteEndObject();
+                case quaternion q:
+                    w.WriteStartObject(); WriteFloat(w, "x", q.value.x); WriteFloat(w, "y", q.value.y); WriteFloat(w, "z", q.value.z); WriteFloat(w, "w", q.value.w); w.WriteEndObject();
                     return;
                 case Color col:
                     w.WriteStartObject(); WriteFloat(w, "r", col.r); WriteFloat(w, "g", col.g); WriteFloat(w, "b", col.b); WriteFloat(w, "a", col.a); w.WriteEndObject();
                     return;
-                case Vector2Int i2: w.WriteStartObject(); w.WriteNumber("x", i2.x); w.WriteNumber("y", i2.y); w.WriteEndObject(); return;
-                case Vector3Int i3: w.WriteStartObject(); w.WriteNumber("x", i3.x); w.WriteNumber("y", i3.y); w.WriteNumber("z", i3.z); w.WriteEndObject(); return;
+                case int2 i2: w.WriteStartObject(); w.WriteNumber("x", i2.x); w.WriteNumber("y", i2.y); w.WriteEndObject(); return;
+                case int3 i3: w.WriteStartObject(); w.WriteNumber("x", i3.x); w.WriteNumber("y", i3.y); w.WriteNumber("z", i3.z); w.WriteEndObject(); return;
                 case Object o: WriteEngineObject(w, o); return;
                 case Delegate del: w.WriteStringValue(del.Method.DeclaringType?.Name + "." + del.Method.Name); return;
             }
@@ -287,15 +287,15 @@ namespace ZEngine
                     value = Convert.ChangeType(x, t, CultureInfo.InvariantCulture);
                     return true;
                 }
-                if (t == typeof(Vector2) || t == typeof(Vector3) || t == typeof(Vector4) || t == typeof(Quaternion) || t == typeof(Color))
+                if (t == typeof(float2) || t == typeof(float3) || t == typeof(float4) || t == typeof(quaternion) || t == typeof(Color))
                 {
-                    int n = t == typeof(Vector2) ? 2 : t == typeof(Vector3) ? 3 : 4;
+                    int n = t == typeof(float2) ? 2 : t == typeof(float3) ? 3 : 4;
                     float[]? f;
                     if (v.ValueKind == JsonValueKind.Object)
                     {
                         f = t == typeof(Color)
                             ? new[] { Field(v, "r", 0), Field(v, "g", 0), Field(v, "b", 0), Field(v, "a", 1) }
-                            : new[] { Field(v, "x", 0), Field(v, "y", 0), Field(v, "z", 0), Field(v, "w", t == typeof(Quaternion) ? 1 : 0) };
+                            : new[] { Field(v, "x", 0), Field(v, "y", 0), Field(v, "z", 0), Field(v, "w", t == typeof(quaternion) ? 1 : 0) };
                     }
                     else f = Floats(v, t == typeof(Color) ? 3 : n, n);
                     if (f == null)
@@ -304,10 +304,10 @@ namespace ZEngine
                         return false;
                     }
                     float G(int i) => i < f.Length ? f[i] : (t == typeof(Color) && i == 3 ? 1f : 0f);
-                    value = t == typeof(Vector2) ? new Vector2(G(0), G(1)) :
-                            t == typeof(Vector3) ? new Vector3(G(0), G(1), G(2)) :
-                            t == typeof(Vector4) ? new Vector4(G(0), G(1), G(2), G(3)) :
-                            t == typeof(Quaternion) ? new Quaternion(G(0), G(1), G(2), G(3)) :
+                    value = t == typeof(float2) ? new float2(G(0), G(1)) :
+                            t == typeof(float3) ? new float3(G(0), G(1), G(2)) :
+                            t == typeof(float4) ? new float4(G(0), G(1), G(2), G(3)) :
+                            t == typeof(quaternion) ? new quaternion(G(0), G(1), G(2), G(3)) :
                             (object)new Color(G(0), G(1), G(2), G(3));
                     return true;
                 }
@@ -382,9 +382,9 @@ namespace ZEngine
             }
             else if (t == typeof(float) || t == typeof(double) || t == typeof(decimal)) w.WriteString("type", "number");
             else if (t.IsPrimitive) w.WriteString("type", "integer");
-            else if (t == typeof(Vector2) || t == typeof(Vector3) || t == typeof(Vector4) || t == typeof(Quaternion) || t == typeof(Color))
+            else if (t == typeof(float2) || t == typeof(float3) || t == typeof(float4) || t == typeof(quaternion) || t == typeof(Color))
             {
-                int n = t == typeof(Vector2) ? 2 : t == typeof(Vector3) ? 3 : 4;
+                int n = t == typeof(float2) ? 2 : t == typeof(float3) ? 3 : 4;
                 w.WriteString("type", "array");
                 w.WriteStartObject("items");
                 w.WriteString("type", "number");

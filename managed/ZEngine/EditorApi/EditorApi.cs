@@ -59,8 +59,8 @@ namespace ZEngineEditor
         [Obsolete("Use titleContent instead.")]
         public string title { get => titleContent.text; set => m_title = value ?? ""; }
 
-        public Vector2 minSize = new(100, 100);
-        public Vector2 maxSize = new(4000, 4000);
+        public float2 minSize = new(100, 100);
+        public float2 maxSize = new(4000, 4000);
         public bool wantsMouseMove;
         public bool autoRepaintOnSceneChange;
 

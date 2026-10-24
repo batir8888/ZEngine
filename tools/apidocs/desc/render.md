@@ -18,7 +18,7 @@ public class ClickPicker : MonoBehaviour
             Debug.Log($"Попали в {hit.gameObject.name} в точке {hit.point}");
 
         // Пересечение луча с горизонтальной плоскостью y = 0.
-        var ground = new Plane(Vector3.up, Vector3.zero);
+        var ground = new Plane(math.up(), float3.zero);
         if (ground.Raycast(ray, out float t))
             transform.position = ray.GetPoint(t);
     }
@@ -38,11 +38,11 @@ public class OffscreenMarker : MonoBehaviour
         if (cam == null || target == null) return;
 
         // x, y — 0..1 в пределах экрана; z < 0, если точка позади камеры.
-        Vector3 vp = cam.WorldToViewportPoint(target.position);
+        float3 vp = cam.WorldToViewportPoint(target.position);
         bool visible = vp.z > 0f && vp.x >= 0f && vp.x <= 1f && vp.y >= 0f && vp.y <= 1f;
         if (!visible) return;
 
-        Vector3 px = cam.WorldToScreenPoint(target.position);
+        float3 px = cam.WorldToScreenPoint(target.position);
         Debug.Log($"Цель на экране в пикселях: {px.x:F0}, {px.y:F0}");
     }
 }
@@ -57,7 +57,7 @@ aspect: Соотношение ширины к высоте; пока не за�
 worldToCameraMatrix: Матрица вида: переводит мировые координаты в пространство камеры (OpenGL: камера смотрит в −Z).
 cameraToWorldMatrix: Матрица, обратная `worldToCameraMatrix`: из пространства камеры в мировое.
 projectionMatrix: Матрица проекции (перспективная или ортографическая по `orthographic`) на основе `fieldOfView`/`orthographicSize`, `aspect` и плоскостей отсечения.
-cameraToClipMatrix: Произведение `projectionMatrix * worldToCameraMatrix`, то есть преобразование из мировых координат сразу в clip-пространство (название не совпадает с Unity, где такого свойства нет).
+cameraToClipMatrix: Произведение `math.mul(projectionMatrix, worldToCameraMatrix)`, то есть преобразование из мировых координат сразу в clip-пространство (название не совпадает с Unity, где такого свойства нет).
 allCameras: Включённые камеры активных объектов сцены, отсортированные по возрастанию `depth`; массив создаётся заново при каждом обращении.
 allCamerasCount: Количество элементов в `allCameras` (массив при этом создаётся заново).
 current: Камера, рендерящая игровой вид; в этом движке совпадает с `main`. `null`, если камер нет.
@@ -104,7 +104,7 @@ public class TorchFlicker : MonoBehaviour
 
     void Update()
     {
-        float n = Mathf.PerlinNoise(Time.time * speed, 0f);
+        float n = noise.perlin(new float2(Time.time * speed, 0f));
         lightSource.intensity = baseIntensity + (n - 0.5f) * 2f * amplitude;
     }
 }
@@ -197,7 +197,7 @@ public class HitFlash : MonoBehaviour
     void Update()
     {
         if (timer > 0f) timer -= Time.deltaTime;
-        float k = Mathf.Clamp01(timer / duration);
+        float k = math.saturate(timer / duration);
         // Переопределяем только для этого рендерера; материал остаётся общим.
         block.SetColor("_FlashColor", new Color(1f, 1f, 1f, k));
         rend.SetPropertyBlock(block);
@@ -262,11 +262,11 @@ isEmpty: true, если в блоке нет ни одного значения.
 Clear: Удаляет все значения из блока.
 SetFloat: Задаёт значение типа `float` для свойства шейдера с указанным именем.
 SetInt: Задаёт целое значение (хранится как `float`).
-SetVector: Задаёт значение `Vector4`.
+SetVector: Задаёт значение `float4`.
 SetColor: Задаёт значение `Color`.
 SetTexture: Задаёт текстуру по ссылке на ассет (`"builtin:<Имя>"` или GUID).
 GetFloat: Возвращает число по имени свойства; 0, если свойства нет или оно не числовое.
-GetVector: Возвращает `Vector4` по имени свойства; нулевой вектор, если свойства нет или оно другого типа.
+GetVector: Возвращает `float4` по имени свойства; нулевой вектор, если свойства нет или оно другого типа.
 GetColor: Возвращает `Color` по имени свойства; `default` (прозрачный чёрный), если свойства нет или оно другого типа.
 HasProperty: true, если в блоке задано свойство с таким именем.
 
@@ -286,10 +286,10 @@ public static class QuadBuilder
         var mesh = new Mesh { name = "Quad" };
         mesh.vertices = new[]
         {
-            new Vector3(-h, -h, 0), new Vector3(h, -h, 0),
-            new Vector3(h, h, 0),   new Vector3(-h, h, 0),
+            new float3(-h, -h, 0), new float3(h, -h, 0),
+            new float3(h, h, 0),   new float3(-h, h, 0),
         };
-        mesh.uv = new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(1, 1), new Vector2(0, 1) };
+        mesh.uv = new[] { new float2(0, 0), new float2(1, 0), new float2(1, 1), new float2(0, 1) };
         mesh.triangles = new[] { 0, 2, 1, 0, 3, 2 };   // два треугольника по индексам вершин
         mesh.RecalculateNormals();
         return mesh;
@@ -394,7 +394,7 @@ public class WindController : MonoBehaviour
     {
         // Доступно в шейдерах как _Wind и _WindDir.
         Shader.SetGlobalFloat("_Wind", strength);
-        Shader.SetGlobalVector("_WindDir", new Vector4(1f, 0f, 0.3f, 0f));
+        Shader.SetGlobalVector("_WindDir", new float4(1f, 0f, 0.3f, 0f));
 
         // Выбор варианта шейдера (#pragma multi_compile _ GLOW_ON).
         if (glow) Shader.EnableKeyword("GLOW_ON");
@@ -408,7 +408,7 @@ DisableKeyword: Отключает глобальное ключевое сло�
 IsKeywordEnabled: true, если глобальное ключевое слово включено.
 SetGlobalFloat: Задаёт глобальное числовое свойство шейдеров с указанным именем.
 SetGlobalInt: Задаёт глобальное целое свойство (хранится как `float`).
-SetGlobalVector: Задаёт глобальное свойство `Vector4`.
+SetGlobalVector: Задаёт глобальное свойство `float4`.
 SetGlobalColor: Задаёт глобальное свойство `Color`.
 
 @@ ZEngine.ComputeShader
@@ -437,7 +437,7 @@ public class ComputeDemo : MonoBehaviour
         cs.SetFloat("time", Time.time);
         cs.Dispatch(kernel, count / (int)x, 1, 1);
 
-        var results = new Vector4[count];
+        var results = new float4[count];
         buffer.GetData(results);
         buffer.Release();
         Debug.Log($"Первый элемент: {results[0]}");
@@ -456,8 +456,8 @@ SetFloats: Задаёт переменную-массив или вектор и
 SetInt: Задаёт скалярную переменную `int` шейдера по имени.
 SetInts: Задаёт переменную-массив или вектор из нескольких `int`.
 SetBool: Задаёт булеву переменную (передаётся как 0/1).
-SetVector: Задаёт переменную `float4` из `Vector4`.
-SetMatrix: Задаёт матричную переменную `float4x4` из `Matrix4x4`.
+SetVector: Задаёт переменную `float4` из `float4`.
+SetMatrix: Задаёт матричную переменную `float4x4` из `float4x4`.
 SetBuffer: Привязывает `ComputeBuffer` к буферу шейдера с указанным именем для данного ядра.
 Dispatch: Запускает ядро на заданном числе групп потоков по X, Y, Z; при ошибке пишет сообщение в лог (исключения нет).
 
@@ -545,7 +545,7 @@ public class HeroAnimation : MonoBehaviour
 
     void Update()
     {
-        float move = Mathf.Abs(Input.GetAxis("Vertical"));
+        float move = math.abs(Input.GetAxis("Vertical"));
         anim.SetFloat("speed", move);
         anim.SetBool("running", move > 0.5f);
 
@@ -574,7 +574,7 @@ public class WaveLayer : MonoBehaviour
         if (anim.layerCount > 1)
         {
             float target = Input.GetKey(KeyCode.G) ? 1f : 0f;
-            float w = Mathf.MoveTowards(anim.GetLayerWeight(1), target, Time.deltaTime * 4f);
+            float w = math.movetowards(anim.GetLayerWeight(1), target, Time.deltaTime * 4f);
             anim.SetLayerWeight(1, w);
         }
         if (Input.GetKeyDown(KeyCode.G)) anim.Play("Wave", 1, 0f);
@@ -800,10 +800,10 @@ public class Sentry : MonoBehaviour
     void OnDrawGizmosSelected()
     {
         // Рисуем в локальных координатах объекта: конус зрения вдоль +Z.
-        Gizmos.matrix = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one);
+        Gizmos.matrix = float4x4.TRS(transform.position, transform.rotation, new float3(1f));
         Gizmos.color = new Color(1f, 0.3f, 0.3f, 1f);
-        Gizmos.DrawFrustum(Vector3.zero, fov, radius, 0.5f, 1.7f);
-        Gizmos.DrawRay(Vector3.zero, Vector3.forward * radius);
+        Gizmos.DrawFrustum(float3.zero, fov, radius, 0.5f, 1.7f);
+        Gizmos.DrawRay(float3.zero, math.forward() * radius);
     }
 }
 ```
@@ -844,7 +844,7 @@ public class PanelDrawer
     string playerName = "Hero";
     float volume = 0.5f;
     int tab;
-    Vector2 scroll;
+    float2 scroll;
 
     // Вызывается из OnGUI окна редактора или инспектора.
     public void Draw()
@@ -935,8 +935,8 @@ public class TileSpawner : MonoBehaviour
 
         for (int x = 0; x < 8; x++)
         {
-            map.SetTile(new Vector3Int(x, 0, 0), floor);
-            map.SetTile(new Vector3Int(x, 1, 0), wall);
+            map.SetTile(new int3(x, 0, 0), floor);
+            map.SetTile(new int3(x, 1, 0), wall);
         }
     }
 }
@@ -1001,10 +1001,10 @@ public class CellCursor : MonoBehaviour
     void Update()
     {
         Ray ray = Camera.main.ScreenPointToRay(Input.mousePosition);
-        var plane = new Plane(Vector3.forward, Vector3.zero);   // плоскость XY
+        var plane = new Plane(math.forward(), float3.zero);   // плоскость XY
         if (!plane.Raycast(ray, out float t)) return;
 
-        Vector3Int cell = map.WorldToCell(ray.GetPoint(t));
+        int3 cell = map.WorldToCell(ray.GetPoint(t));
         marker.position = map.GetCellCenterWorld(cell);
         Debug.Log($"Ячейка {cell}, тайл: {map.GetTile(cell)}");
     }
@@ -1034,7 +1034,7 @@ HexagonFlat: Гексагональная сетка с «плоской» ор�
 @@ ZEngine.Tilemaps.Tilemap
 # sealed class Tilemap : GridLayout
 summary: Слой тайлов: хранит тайлы по целочисленным ячейкам и позволяет их читать, ставить, заливать и красить.
-remarks: Ячейки хранятся в пространстве объекта слоя: смещение слоя смещает тайлы. Позиция — `Vector3Int`, но координата `z` игнорируется (плоская карта). `CompressBounds`, `RefreshAllTiles` и `RefreshTile` — заглушки: границы считаются по занятым ячейкам автоматически, обновление не требуется.
+remarks: Ячейки хранятся в пространстве объекта слоя: смещение слоя смещает тайлы. Позиция — `int3`, но координата `z` игнорируется (плоская карта). `CompressBounds`, `RefreshAllTiles` и `RefreshTile` — заглушки: границы считаются по занятым ячейкам автоматически, обновление не требуется.
 example: Заполнение области и копание
 ```csharp
 using ZEngine;
@@ -1048,13 +1048,13 @@ public class Digger : MonoBehaviour
     void Start()
     {
         // Прямоугольник ячеек от (-10, -5) до (10, -1) относительно (0, 0).
-        map.BoxFill(Vector3Int.zero, rock, -10, -5, 10, -1);
+        map.BoxFill(int3.zero, rock, -10, -5, 10, -1);
         Debug.Log($"Тайлов: {map.GetUsedTilesCount()}, границы: {map.cellBounds}");
     }
 
     void Update()
     {
-        Vector3Int cell = map.WorldToCell(transform.position + Vector3.down);
+        int3 cell = map.WorldToCell(transform.position + math.down());
         if (Input.GetKeyDown(KeyCode.Space) && map.HasTile(cell))
             map.SetTile(cell, null);      // null удаляет тайл
     }
@@ -1071,7 +1071,7 @@ public class TileEffects : MonoBehaviour
 
     void Start()
     {
-        var p = new Vector3Int(2, 3, 0);
+        var p = new int3(2, 3, 0);
         map.SetColor(p, new Color(1f, 0.5f, 0.5f, 1f));
         map.SetTileOrientation(p, 1, flipX: true);          // поворот на 90° и отражение
 

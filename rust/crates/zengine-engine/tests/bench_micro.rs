@@ -274,13 +274,13 @@ fn bench_spawn(r: &mut Results, dir: &Path) {
 const BENCH_MOVER_CS: &str = r#"using ZEngine;
 public class BenchMover : MonoBehaviour
 {
-    Vector3 start;
+    float3 start;
     void Start() { start = transform.position; }
     void Update()
     {
         transform.Rotate(0, 45f * Time.deltaTime, 0);
         var p = start;
-        p.y += Mathf.Sin(Time.time * 2f + start.x) * 0.5f;
+        p.y += math.sin(Time.time * 2f + start.x) * 0.5f;
         transform.position = p;
     }
 }

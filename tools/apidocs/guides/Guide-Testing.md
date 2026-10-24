@@ -49,7 +49,7 @@ public class PlayerTests
     }
 
     [Test, Performance]
-    public void Fast() => Measure.Method(() => Physics.Raycast(Vector3.zero, Vector3.down), 3, 20);
+    public void Fast() => Measure.Method(() => Physics.Raycast(float3.zero, math.down()), 3, 20);
 }
 ```
 
