@@ -46,6 +46,9 @@ pub struct ProjectSettings {
     pub server_build: bool,
     /// Build Settings platform: 0 Windows x64, 1 Linux x64, -1 this machine's platform.
     pub build_target: i32,
+    /// Build Settings scripting backend: 0 CoreCLR (JIT, the .NET runtime goes along), 1 NativeAOT (the scripts
+    /// compiled to native code with the engine's managed layer into one game library).
+    pub scripting_backend: i32,
     /// Last output folder (project-relative or absolute).
     pub build_output: String,
     /// The project's mixer asset (groups, effects, snapshots).
@@ -106,6 +109,7 @@ impl Default for ProjectSettings {
             development_build: false,
             server_build: false,
             build_target: -1,
+            scripting_backend: 0,
             build_output: String::new(),
             audio_mixer: String::new(),
             max_real_voices: 32,
@@ -159,7 +163,7 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 
 impl ProjectSettings {
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 35] = [
+    pub const KEYS: [&'static str; 36] = [
         "productName",
         "companyName",
         "version",
@@ -172,6 +176,7 @@ impl ProjectSettings {
         "developmentBuild",
         "serverBuild",
         "buildTarget",
+        "scriptingBackend",
         "buildOutput",
         "maxRealVoices",
         "sortingLayers",
@@ -311,6 +316,9 @@ impl ProjectSettings {
         if self.build_target >= 0 {
             j.insert("buildTarget".into(), json!(self.build_target));
         }
+        if self.scripting_backend != 0 {
+            j.insert("scriptingBackend".into(), json!(self.scripting_backend));
+        }
         if !self.build_output.is_empty() {
             j.insert("buildOutput".into(), json!(self.build_output));
         }
@@ -372,6 +380,7 @@ impl ProjectSettings {
             ("developmentBuild", json!(self.development_build)),
             ("serverBuild", json!(self.server_build)),
             ("buildTarget", json!(self.build_target)),
+            ("scriptingBackend", json!(self.scripting_backend)),
             ("buildOutput", json!(self.build_output)),
             ("shadowCascades", json!(self.shadow_cascades)),
             ("shadowDistance", f(self.shadow_distance)),
@@ -427,6 +436,7 @@ impl ProjectSettings {
         s.development_build = get_bool(j, "developmentBuild", false);
         s.server_build = get_bool(j, "serverBuild", false);
         s.build_target = get_i32(j, "buildTarget", -1);
+        s.scripting_backend = get_i32(j, "scriptingBackend", 0).clamp(0, 1);
         s.build_output = get_str(j, "buildOutput", "");
         s.max_real_voices = get_i32(j, "maxRealVoices", s.max_real_voices).clamp(1, 255);
         if let Some(a) = j.get("sortingLayers").and_then(Json::as_array) {

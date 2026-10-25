@@ -42,7 +42,32 @@ namespace ZEngine
         public Color GetColor(string name) => _values.TryGetValue(name, out object? v) && v is float[] a ? new Color(a[0], a[1], a[2], a[3]) : default;
         public bool HasProperty(string name) => _values.ContainsKey(name);
 
-        internal string ToJson() => JsonSerializer.Serialize(_values);
+        // Written by hand: serializing the object values through JsonSerializer needs dynamic code (NativeAOT players).
+        internal string ToJson()
+        {
+            using var ms = new System.IO.MemoryStream();
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                foreach (KeyValuePair<string, object> kv in _values)
+                {
+                    w.WritePropertyName(kv.Key);
+                    switch (kv.Value)
+                    {
+                        case float f: w.WriteNumberValue(f); break;
+                        case string s: w.WriteStringValue(s); break;
+                        case float[] a:
+                            w.WriteStartArray();
+                            foreach (float x in a) w.WriteNumberValue(x);
+                            w.WriteEndArray();
+                            break;
+                        default: w.WriteNullValue(); break;
+                    }
+                }
+                w.WriteEndObject();
+            }
+            return Encoding.UTF8.GetString(ms.ToArray());
+        }
         internal void FromJson(string json)
         {
             _values.Clear();

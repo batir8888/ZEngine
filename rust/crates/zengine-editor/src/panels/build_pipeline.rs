@@ -11,8 +11,17 @@
 //! kernels), `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
 //!
-//! Deviations: building for another OS than the host is not supported (the C++ editor took a prebuilt player from
-//! `Players/<platform>/`).
+//! Other platforms: a build for another OS than the editor's takes that OS's prebuilt player, .NET runtime and
+//! shader compiler from `players/<rid>/` next to the editor (`zengine-player[.exe]`, `dotnet/`, `dxc/`; the dist
+//! scripts lay it out, `ZENGINE_PLAYERS_DIR` names another folder), as the C++ editor took them from
+//! `Players/<platform>/`. A Linux build made on Windows is also packed into `<output>.tar.gz`, which keeps the
+//! executable bits that a Windows file system does not store.
+//!
+//! Scripting backends: CoreCLR (the layout above) or NativeAOT, for this machine's OS only: ZEngine (the editor's
+//! `managed/aot/ZEngine.dll`, built without Roslyn) and the player script assemblies are compiled by `dotnet publish`
+//! of `Library/AotBuild/GameAssembly.csproj` into `managed/GameAssembly.dll|.so`, with `rd.xml` directives for the
+//! generic instantiations the scripts' fields use; the build has no `dotnet/`, and `Library/ScriptAssemblies/` holds
+//! only the manifest.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +45,8 @@ pub struct BuildReport {
     pub time: String,
     /// "WindowsStandalone64" | "LinuxStandalone64".
     pub platform: String,
+    /// "CoreCLR" | "NativeAOT".
+    pub scripting_backend: String,
     pub scenes: Vec<String>,
     pub warnings: Vec<String>,
     /// (name, milliseconds).
@@ -68,6 +79,7 @@ impl BuildReport {
             "error": self.error,
             "outputPath": self.output_path,
             "platform": self.platform,
+            "scriptingBackend": self.scripting_backend,
             "developmentBuild": self.development,
             "result": if self.success { "Succeeded" } else { "Failed" },
             "scenes": self.scenes,
@@ -104,6 +116,7 @@ impl BuildReport {
         r.error = s("error", "");
         r.output_path = s("outputPath", "");
         r.platform = s("platform", "WindowsStandalone64");
+        r.scripting_backend = s("scriptingBackend", "CoreCLR");
         r.development = j.get("developmentBuild").and_then(Json::as_bool).unwrap_or(false);
         r.total_size = j.get("totalSize").and_then(Json::as_u64).unwrap_or(0);
         r.total_ms = j.get("totalMs").and_then(Json::as_f64).unwrap_or(0.0);
@@ -143,7 +156,218 @@ pub struct State {
 
 /// The player executable's file name on this platform.
 pub fn player_file_name() -> &'static str {
-    if cfg!(windows) { "zengine-player.exe" } else { "zengine-player" }
+    Target::host().player_file_name()
+}
+
+/// A platform players are built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Windows,
+    Linux,
+}
+
+impl Target {
+    /// The platform of this machine.
+    pub fn host() -> Target {
+        if cfg!(windows) { Target::Windows } else { Target::Linux }
+    }
+
+    /// The Build Settings index (0 Windows, 1 Linux); any other is this machine's platform.
+    pub fn from_index(i: i32) -> Target {
+        match i {
+            0 => Target::Windows,
+            1 => Target::Linux,
+            _ => Target::host(),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Windows => "Windows",
+            Target::Linux => "Linux",
+        }
+    }
+
+    /// The report's platform (asmdef platform names).
+    pub fn platform(self) -> &'static str {
+        match self {
+            Target::Windows => "WindowsStandalone64",
+            Target::Linux => "LinuxStandalone64",
+        }
+    }
+
+    /// The .NET runtime identifier, also the folder below `players/`. Players for another OS are x64.
+    pub fn rid(self) -> &'static str {
+        let arm = self == Target::host() && cfg!(target_arch = "aarch64");
+        match (self, arm) {
+            (Target::Windows, false) => "win-x64",
+            (Target::Windows, true) => "win-arm64",
+            (Target::Linux, false) => "linux-x64",
+            (Target::Linux, true) => "linux-arm64",
+        }
+    }
+
+    /// The architecture folder of DXC's Windows release (`bin/<arch>`).
+    fn dxc_arch(self) -> &'static str {
+        if self.rid().ends_with("arm64") { "arm64" } else { "x64" }
+    }
+
+    pub fn player_file_name(self) -> &'static str {
+        match self {
+            Target::Windows => "zengine-player.exe",
+            Target::Linux => "zengine-player",
+        }
+    }
+}
+
+/// What a player build of one platform takes from the editor's installation.
+struct PlayerSupport {
+    exe: PathBuf,
+    /// The `dotnet/` files (source, path below `dotnet/`), or why there are none.
+    dotnet: Result<Vec<(PathBuf, String)>, String>,
+    /// The shader compiler's installation (`bin/<arch>` of the Windows release, `bin` + `lib` on Linux).
+    dxc: Option<PathBuf>,
+}
+
+/// Packs the build folder `out_dir` (its files `rels`) into `<out_dir>.tar.gz`, below a folder named like it, with
+/// the executable bit on `executables`.
+fn write_tar_gz(out_dir: &Path, rels: &BTreeSet<String>, executables: &[&str]) -> Result<PathBuf, String> {
+    let name = out_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Build".into());
+    let archive = out_dir.with_file_name(format!("{name}.tar.gz"));
+    let file = std::fs::File::create(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(file), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    for rel in rels {
+        let src = out_dir.join(rel);
+        let mut f = std::fs::File::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        let mut h = tar::Header::new_gnu();
+        h.set_size(meta.len());
+        h.set_mode(if executables.contains(&rel.as_str()) { 0o755 } else { 0o644 });
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        h.set_mtime(mtime.map_or(0, |d| d.as_secs()));
+        tar.append_data(&mut h, format!("{name}/{rel}"), &mut f).map_err(|e| e.to_string())?;
+    }
+    let gz = tar.into_inner().map_err(|e| e.to_string())?;
+    gz.finish().and_then(|mut w| std::io::Write::flush(&mut w)).map_err(|e| e.to_string())?;
+    Ok(archive)
+}
+
+/// `dotnet` of an installed .NET SDK: in the .NET roots the runtime host searches, else on PATH.
+fn dotnet_sdk() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "dotnet.exe" } else { "dotnet" };
+    let has_sdk = |exe: &Path| exe.is_file() && exe.parent().is_some_and(|d| d.join("sdk").is_dir());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    zengine_script::runtime::dotnet_roots()
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .map(|d| d.join(name))
+        .find(|exe| has_sdk(exe))
+}
+
+/// The project NativeAOT compiles: no sources of its own, ZEngine (its NativeAOT flavor, which exports
+/// `zengine_initialize`) and the script assemblies, all rooted (scripts are found through reflection), and with
+/// `rd_xml` the runtime directives for the generic instantiations their fields use (`rd.xml` next to it).
+fn aot_project(rid: &str, zengine: &Path, scripts: &[PathBuf], rd_xml: bool, development: bool) -> String {
+    let xml = |p: &Path| {
+        p.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    };
+    let mut refs = String::new();
+    for dll in std::iter::once(zengine).chain(scripts.iter().map(PathBuf::as_path)) {
+        let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = xml(Path::new(&name));
+        refs.push_str(&format!(
+            "    <Reference Include=\"{name}\"><HintPath>{}</HintPath></Reference>\n    <TrimmerRootAssembly \
+             Include=\"{name}\" />\n",
+            xml(dll)
+        ));
+    }
+    format!(
+        r#"<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Written by the ZEngine editor for NativeAOT player builds (rewritten by every build). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>GameAssembly</AssemblyName>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <RuntimeIdentifier>{rid}</RuntimeIdentifier>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
+    <NoWarn>$(NoWarn);IL2104;IL3053</NoWarn>
+    <DebugType>{debug}</DebugType>
+{isa}  </PropertyGroup>
+  <ItemGroup>
+{refs}    <UnmanagedEntryPointsAssembly Include="ZEngine" />
+{rd}  </ItemGroup>
+</Project>
+"#,
+        debug = if development { "portable" } else { "none" },
+        // SSE4.2 and POPCNT (every x64 CPU since 2009): the math's Vector128 floor/round paths are hardware ones.
+        isa = if rid.ends_with("x64") { "    <IlcInstructionSet>x86-64-v2</IlcInstructionSet>\n" } else { "" },
+        rd = if rd_xml { "    <RdXmlFile Include=\"rd.xml\" />\n" } else { "" },
+    )
+}
+
+/// Compiles ZEngine and the script assemblies with NativeAOT (`dotnet publish` in `dir`, with `dir/rd.xml` when it
+/// is there): the game library and, in development builds, its symbols, as (file, name in `managed/`).
+fn publish_aot(
+    target: Target,
+    zengine: &Path,
+    scripts: &[PathBuf],
+    dir: &Path,
+    development: bool,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let dotnet = dotnet_sdk().ok_or(
+        "NativeAOT needs the .NET 10 SDK (https://dot.net), and the platform linker: Visual Studio's \"Desktop \
+         development with C++\" on Windows, clang or gcc on Linux",
+    )?;
+    let project = dir.join("GameAssembly.csproj");
+    let publish = dir.join("publish");
+    let _ = std::fs::remove_dir_all(&publish);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let rd_xml = dir.join("rd.xml").is_file();
+    zengine_core::files::write_text_file(&project, &aot_project(target.rid(), zengine, scripts, rd_xml, development))
+        .map_err(|e| format!("{}: {e}", project.display()))?;
+    let mut cmd = std::process::Command::new(&dotnet);
+    cmd.arg("publish").arg(&project).args(["-c", "Release", "-nologo", "-v:minimal", "-o"]).arg(&publish);
+    cmd.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1").env("DOTNET_NOLOGO", "1").current_dir(dir);
+    // The NativeAOT build finds MSVC's linker through vcvarsall.bat, which runs vswhere from PATH.
+    if cfg!(windows)
+        && let Some(pf) = std::env::var_os("ProgramFiles(x86)")
+    {
+        let installer = PathBuf::from(pf).join("Microsoft Visual Studio").join("Installer");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined = std::env::join_paths(std::iter::once(installer).chain(std::env::split_paths(&path)));
+        if let Ok(p) = joined {
+            cmd.env("PATH", p);
+        }
+    }
+    log_info!("Build: NativeAOT compile ({} publish {})", dotnet.display(), project.display());
+    let out = cmd.output().map_err(|e| format!("Cannot run {}: {e}", dotnet.display()))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let lib =
+        if target == Target::Windows { zengine_script::AOT_LIBRARY_WINDOWS } else { zengine_script::AOT_LIBRARY_LINUX };
+    if !out.status.success() || !publish.join(lib).is_file() {
+        let mut errors: Vec<&str> = Vec::new();
+        for l in text.lines().map(str::trim).filter(|l| l.contains("error")) {
+            if !errors.contains(&l) && errors.len() < 20 {
+                errors.push(l);
+            }
+        }
+        let tail: Vec<&str> = text.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+        let detail = if errors.is_empty() { tail.join("\n") } else { errors.join("\n") };
+        return Err(format!("NativeAOT compilation failed ({}):\n{detail}", project.display()));
+    }
+    let symbols = if target == Target::Windows { "GameAssembly.pdb" } else { "GameAssembly.so.dbg" };
+    let mut files = vec![(publish.join(lib), lib.to_string())];
+    if development && publish.join(symbols).is_file() {
+        files.push((publish.join(symbols), symbols.to_string()));
+    }
+    Ok(files)
 }
 
 /// The report category of a file of the build (C++ `Category`).
@@ -154,6 +378,7 @@ fn category(rel: &str) -> &'static str {
     match e.as_str() {
         ".meta" => return "Metadata",
         _ if rel.starts_with("Library/ShaderCache/") => return "Shaders",
+        _ if rel.starts_with("managed/GameAssembly.") => return "Scripts",
         _ if top == "Library" => return "Scripts",
         _ if matches!(top, "managed" | "dotnet" | "fonts" | "dxc") || e == ".exe" => return "Engine",
         _ if top == "ProjectSettings" => return "Settings",
@@ -269,6 +494,46 @@ impl EditorApp {
             .map(Path::to_path_buf)
     }
 
+    /// The prebuilt players of every platform: `players/` next to the editor, else `ZENGINE_PLAYERS_DIR`.
+    fn players_dir(&self) -> PathBuf {
+        let local = self.exe_dir.join("players");
+        let env = zengine_platform::os::get_env("ZENGINE_PLAYERS_DIR");
+        if local.is_dir() || env.is_empty() { local } else { PathBuf::from(env) }
+    }
+
+    /// The player, .NET runtime and shader compiler of `target`: this machine's from the editor's folder and the
+    /// installed .NET, another OS's from `players/<rid>/`.
+    fn player_support(&self, target: Target, managed: &Path) -> Result<PlayerSupport, String> {
+        let name = target.player_file_name();
+        let dir = self.players_dir().join(target.rid());
+        if target == Target::host() {
+            let local = self.exe_dir.join(name);
+            let exe = if local.is_file() || !dir.join(name).is_file() { local } else { dir.join(name) };
+            if !exe.is_file() {
+                return Err(format!(
+                    "{name} was not found next to the editor ({}). Build it with `cargo build -p zengine-player`.",
+                    self.exe_dir.display()
+                ));
+            }
+            let dotnet = zengine_script::runtime_bundle_files(managed);
+            return Ok(PlayerSupport { exe, dotnet, dxc: self.build_dxc_dir() });
+        }
+        let exe = dir.join(name);
+        if !exe.is_file() {
+            return Err(format!(
+                "The {} player was not found: {} is missing. Editor distributions carry the players of every \
+                 platform in players/<rid>/ (scripts/dist.ps1 -Players, scripts/build-linux.sh --players); \
+                 ZENGINE_PLAYERS_DIR names another folder with {}/.",
+                target.name(),
+                exe.display(),
+                target.rid()
+            ));
+        }
+        let dotnet =
+            zengine_script::target_runtime_bundle_files(&dir.join("dotnet"), managed, target == Target::Windows);
+        Ok(PlayerSupport { exe, dotnet, dxc: Some(dir.join("dxc")).filter(|d| d.is_dir()) })
+    }
+
     /// Builds the player into `out_dir` (C++ `RunBuild`).
     pub fn run_build(&mut self, out_dir: &Path, development: bool) -> BuildReport {
         let e = self.engine.clone();
@@ -312,37 +577,46 @@ impl EditorApp {
             }
         }
         // Target platform: --build-target, else the Build Settings choice, else this machine's.
-        let host_target = if cfg!(windows) { 0 } else { 1 };
-        let mut target = match self.args.build_target.as_str() {
-            "windows" => 0,
-            "linux" => 1,
-            "" => e.settings().build_target,
+        let target = match self.args.build_target.as_str() {
+            "windows" => Target::Windows,
+            "linux" => Target::Linux,
+            "" => Target::from_index(e.settings().build_target),
             other => return fail(r, format!("Unknown build target '{other}' (windows, linux)")),
         };
-        if target != 0 && target != 1 {
-            target = host_target;
-        }
-        let linux_target = target == 1;
-        r.platform = if linux_target { "LinuxStandalone64" } else { "WindowsStandalone64" }.into();
-        if target != host_target {
+        r.platform = target.platform().into();
+        let managed = self.build_managed_dir();
+        let support = match self.player_support(target, &managed) {
+            Ok(s) => s,
+            Err(err) => return fail(r, err),
+        };
+        // Scripting backend: --scripting-backend, else the Build Settings choice.
+        let aot = match self.args.scripting_backend.as_str() {
+            "aot" => true,
+            "coreclr" => false,
+            "" => e.settings().scripting_backend == 1,
+            other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
+        };
+        r.scripting_backend = if aot { "NativeAOT" } else { "CoreCLR" }.into();
+        let aot_zengine = managed.join("aot").join("ZEngine.dll");
+        if aot && target != Target::host() {
             return fail(
                 r,
                 format!(
-                    "Building a {} player from {} is not supported. Open the project in the editor on {} and build there.",
-                    if linux_target { "Linux" } else { "Windows" },
-                    if cfg!(windows) { "Windows" } else { "this platform" },
-                    if linux_target { "Linux" } else { "Windows" }
+                    "NativeAOT compiles for the OS it runs on only: build the {} player with CoreCLR, or with NativeAOT \
+                     in the editor on {}.",
+                    target.name(),
+                    target.name()
                 ),
             );
         }
-        let player_exe = self.exe_dir.join(player_file_name());
-        if !player_exe.is_file() {
+        if aot && !aot_zengine.is_file() {
             return fail(
                 r,
                 format!(
-                    "{} was not found next to the editor ({}). Build it with `cargo build -p zengine-player`.",
-                    player_file_name(),
-                    self.exe_dir.display()
+                    "{} (ZEngine without the C# compiler, for NativeAOT) is missing. Editor distributions carry it; \
+                     otherwise build it with `dotnet build managed/ZEngine -c Release -p:ZEngineAot=true \
+                     -p:BaseIntermediateOutputPath=obj/aot/ -o <managed>/aot`.",
+                    aot_zengine.display()
                 ),
             );
         }
@@ -384,8 +658,8 @@ impl EditorApp {
         // ---- engine ----
         let product: String =
             e.settings().product_name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-        let exe_name = if linux_target { product.clone() } else { format!("{product}.exe") };
-        put(&mut r, &player_exe, &exe_name);
+        let exe_name = if target == Target::Linux { product.clone() } else { format!("{product}.exe") };
+        put(&mut r, &support.exe, &exe_name);
         let server = e.settings().server_build || self.args.server_build;
         if server {
             // The player starts as a dedicated server; graphics-only and audio content is left out.
@@ -397,11 +671,11 @@ impl EditorApp {
         } else if development {
             // Development builds carry the DirectX Shader Compiler for shaders the build did not precompile (a
             // release player draws with its precompiled variants only).
-            match self.build_dxc_dir() {
+            match &support.dxc {
                 Some(dxc) => {
                     // The executable and its libraries: bin/<arch> of the Windows release, bin + lib on Linux
                     // (headers and import libraries stay behind), and the license files.
-                    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+                    let arch = target.dxc_arch();
                     let parts: Vec<String> = if dxc.join("bin").join(arch).is_dir() {
                         vec![format!("bin/{arch}")]
                     } else if dxc.join("bin").is_dir() {
@@ -412,29 +686,35 @@ impl EditorApp {
                     for part in parts {
                         let (files, err) = walk_files(&dxc.join(&part));
                         for f in files {
-                            put(&mut r, &f, &format!("dxc/{}", rel_path(&f, &dxc)));
+                            put(&mut r, &f, &format!("dxc/{}", rel_path(&f, dxc)));
                         }
                         if let Some(err) = err {
                             r.warnings.push(format!("Shader compiler copy incomplete: {err}"));
                         }
                     }
-                    for f in std::fs::read_dir(&dxc).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
+                    for f in std::fs::read_dir(dxc).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
                         let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         if f.is_file() && (n.starts_with("LICENSE") || n.starts_with("LICENCE")) {
                             put(&mut r, &f, &format!("dxc/{n}"));
                         }
                     }
                 }
-                None => r.warnings.push(
+                None if target == Target::host() => r.warnings.push(
                     "The dxc folder (shader compiler) was not found next to the editor; the game will need DXC \
                      installed (ZENGINE_DXC or PATH)"
                         .into(),
                 ),
+                None => r.warnings.push(format!(
+                    "players/{}/dxc (the {} shader compiler) was not found; the game will need DXC installed \
+                     (ZENGINE_DXC or PATH)",
+                    target.rid(),
+                    target.name()
+                )),
             }
-        } else if e.settings().ray_tracing && !linux_target {
+        } else if e.settings().ray_tracing && target == Target::Windows {
             // Ray tracing on DX12: wgpu compiles shaders with DXC's library (ray queries need shader model 6.5).
-            let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-            let dxc = self.build_dxc_dir();
+            let arch = target.dxc_arch();
+            let dxc = support.dxc.clone();
             match dxc.as_ref().map(|d| d.join("bin").join(arch)).filter(|b| b.join("dxcompiler.dll").is_file()) {
                 Some(bin) => {
                     for n in ["dxcompiler.dll", "dxil.dll"] {
@@ -476,8 +756,9 @@ impl EditorApp {
                         | ".otf"
                 )
         };
-        let managed = self.build_managed_dir();
-        if let Ok(rd) = std::fs::read_dir(&managed) {
+        // NativeAOT: the managed layer is compiled into the game library with the scripts (below), and there is no
+        // .NET runtime to bundle.
+        if !aot && let Ok(rd) = std::fs::read_dir(&managed) {
             let mut entries: Vec<PathBuf> = rd.filter_map(|x| x.ok().map(|x| x.path())).collect();
             entries.sort();
             for f in entries {
@@ -495,10 +776,11 @@ impl EditorApp {
         }
         // The .NET runtime goes along in dotnet/: the managed layer is framework-dependent, and players should not
         // have to install .NET for the scripts to run.
-        match zengine_script::runtime_bundle_files(&managed) {
+        match &support.dotnet {
+            _ if aot => {}
             Ok(files) => {
                 for (f, rel) in files {
-                    put(&mut r, &f, &format!("dotnet/{rel}"));
+                    put(&mut r, f, &format!("dotnet/{rel}"));
                 }
             }
             Err(err) => r.warnings.push(format!(
@@ -630,8 +912,21 @@ impl EditorApp {
         step(&mut r, "Copy content", &mut step_start);
 
         // ---- scripts for the player (no ZENGINE_EDITOR, editor-only assemblies left out, optimized) ----
+        // NativeAOT compiles them in Library/AotBuild; only their manifest goes into the build.
+        let aot_dir = root.join("Library").join("AotBuild");
+        if aot && !e.scripts().ready() {
+            return fail(
+                r,
+                "NativeAOT needs the scripts compiled, and the .NET runtime of the editor is not running".into(),
+            );
+        }
+        let mut aot_scripts = Vec::new();
         if e.script_assembly_path().exists() && e.scripts().ready() {
-            let scripts_out = out_dir.join("Library").join("ScriptAssemblies");
+            let scripts_out =
+                if aot { aot_dir.join("ScriptAssemblies") } else { out_dir.join("Library").join("ScriptAssemblies") };
+            if aot {
+                let _ = std::fs::remove_dir_all(&scripts_out);
+            }
             let _ = std::fs::create_dir_all(&scripts_out);
             let mut defines = e.settings().scripting_define_list();
             if development {
@@ -645,7 +940,19 @@ impl EditorApp {
                 Ok(diag) if !diag.is_empty() => r.warnings.push(diag),
                 Ok(_) => {}
             }
-            if let Ok(rd) = std::fs::read_dir(&scripts_out) {
+            if aot {
+                aot_scripts = std::fs::read_dir(&scripts_out)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.ok().map(|x| x.path()))
+                    .filter(|f| f.extension().is_some_and(|x| x == "dll"))
+                    .collect();
+                aot_scripts.sort();
+                let manifest = "Library/ScriptAssemblies/Assemblies.json";
+                if sync_file(&scripts_out.join("Assemblies.json"), &out_dir.join(manifest), &mut r) {
+                    written.insert(manifest.into());
+                }
+            } else if let Ok(rd) = std::fs::read_dir(&scripts_out) {
                 for f in rd.filter_map(|x| x.ok().map(|x| x.path())) {
                     if !development && f.extension().is_some_and(|x| x == "pdb") {
                         let _ = std::fs::remove_file(&f);
@@ -657,6 +964,33 @@ impl EditorApp {
             }
         }
         step(&mut r, "Compile player scripts", &mut step_start);
+
+        // ---- NativeAOT: ZEngine and the script assemblies compiled into managed/GameAssembly.dll|.so ----
+        if aot {
+            // Runtime directives: reflection there sees only the generic instantiations named ahead of time.
+            let rd = aot_dir.join("rd.xml");
+            let _ = std::fs::remove_file(&rd);
+            if !aot_scripts.is_empty() {
+                let cmd = json!({"cmd": "aotDirectives", "dir": aot_dir.join("ScriptAssemblies").to_string_lossy(),
+                    "out": rd.to_string_lossy()});
+                let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
+                if let Some(err) = reply.get("error").and_then(Json::as_str) {
+                    r.warnings.push(format!("NativeAOT: no runtime directives for the scripts' generic types ({err})"));
+                }
+            }
+            match publish_aot(target, &aot_zengine, &aot_scripts, &aot_dir, development) {
+                Ok(files) => {
+                    for (src, name) in files {
+                        let rel = format!("managed/{name}");
+                        if sync_file(&src, &out_dir.join(&rel), &mut r) {
+                            written.insert(rel);
+                        }
+                    }
+                }
+                Err(err) => return fail(r, err),
+            }
+            step(&mut r, "NativeAOT compile", &mut step_start);
+        }
 
         // ---- incremental: files of earlier builds that are not part of this one are removed (Logs stay) ----
         // Skipped when a copy walk stopped early: files of the previous build may still be valid.
@@ -682,10 +1016,11 @@ impl EditorApp {
         step(&mut r, "Finalize", &mut step_start);
 
         r.success = true;
+        let executables = [exe_name.as_str(), "dxc/bin/dxc"];
         #[cfg(unix)]
-        {
+        if target == Target::Linux {
             use std::os::unix::fs::PermissionsExt;
-            for p in [out_dir.join(&exe_name), out_dir.join("dxc").join("bin").join("dxc")] {
+            for p in executables.map(|x| out_dir.join(x)) {
                 if let Ok(m) = std::fs::metadata(&p) {
                     let mut perm = m.permissions();
                     perm.set_mode(perm.mode() | 0o111);
@@ -693,8 +1028,24 @@ impl EditorApp {
                 }
             }
         }
-        // "Build And Run" starts the game.
-        self.build_pipeline.last_build_exe = out_dir.join(&exe_name);
+        // Windows file systems do not keep the executable bit: a Linux build goes to Linux as a tar.gz with it.
+        if target == Target::Linux && !cfg!(unix) {
+            match write_tar_gz(out_dir, &written, &executables) {
+                Ok(archive) => {
+                    log_info!("Build: packed into {}", archive.display());
+                    r.warnings.push(format!(
+                        "Linux build made on Windows: copy {} to the Linux machine and unpack it there (tar xzf); \
+                         the folder alone loses the executable bit of {exe_name}",
+                        archive.display()
+                    ));
+                }
+                Err(err) => r.warnings.push(format!("Cannot pack the build into a tar.gz: {err}")),
+            }
+            step(&mut r, "Pack tar.gz", &mut step_start);
+        }
+        // "Build And Run" starts the game (a build for another OS does not run here).
+        self.build_pipeline.last_build_exe =
+            if target == Target::host() { out_dir.join(&exe_name) } else { PathBuf::new() };
 
         // ---- post-process callbacks ([IPostprocessBuildWithReport]) ----
         let post = json!({"cmd": "buildCallback", "phase": "post", "report": r.to_json()});

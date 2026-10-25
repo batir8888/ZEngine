@@ -465,7 +465,7 @@ namespace ZEngine.Collections
         public readonly struct ReadOnly : IEnumerable<KVPair<TKey, TValue>>
         {
             readonly HashMapData<TKey, TValue>* m_Data;
-            readonly AtomicSafetyHandle m_Safety;
+            internal readonly AtomicSafetyHandle m_Safety;
 
             internal ReadOnly(HashMapData<TKey, TValue>* data, AtomicSafetyHandle safety)
             {

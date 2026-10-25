@@ -206,6 +206,7 @@ fn info(root: &Path) -> CliResult<Report> {
         "buildTarget": target,
         "developmentBuild": s.development_build,
         "serverBuild": s.server_build,
+        "scriptingBackend": if s.scripting_backend == 1 { "aot" } else { "coreclr" },
         "editorVersion": v.editor_version,
         "format": v.format,
         "versionCheck": version_check_name(check),

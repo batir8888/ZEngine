@@ -1,16 +1,20 @@
-# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun]
+# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun] [-Players linux-x64,win-x64]
 # Builds the editor and the player and lays out a relocatable folder (default: dist/) the way the editor and the
 # player look for their files next to the executable:
 #   zengine-editor(.exe), zengine-player(.exe)   the Rust binaries
 #   zengine(.exe)                                 the command line (zengine-cli)
 #   managed/        ZEngine.dll and Roslyn (C# scripting; ReadyToRun-precompiled unless -NoReadyToRun)
+#   managed/aot/    ZEngine.dll without Roslyn, for NativeAOT player builds
 #   packages/       built-in packages
 #   fonts/          DefaultFont.ttf (the default runtime UI font)
 #   dxc/            the shader compiler (from rust/.dxc, see scripts/fetch-dxc.ps1)
+#   players/<rid>/  with -Players: the player, .NET runtime and shader compiler of another OS, for building games
+#                   for it from this editor (scripts/players.ps1)
 param(
     [ValidateSet("Release", "Debug")][string]$Config = "Release",
     [string]$Prefix = "",
-    [switch]$NoReadyToRun
+    [switch]$NoReadyToRun,
+    [string[]]$Players = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,6 +52,9 @@ if ($NoReadyToRun) {
     & dotnet publish $csproj -c Release -r $rid --self-contained false -p:PublishReadyToRun=true -o $managed --nologo -v:minimal
 }
 if ($LASTEXITCODE -ne 0) { throw "dotnet failed" }
+# The NativeAOT flavor builds into its own obj folder, so it does not disturb the regular build's restore.
+& dotnet build $csproj -c Release -p:ZEngineAot=true -p:BaseIntermediateOutputPath=obj/aot/ -o (Join-Path $managed "aot") --nologo -v:minimal
+if ($LASTEXITCODE -ne 0) { throw "dotnet failed (NativeAOT flavor)" }
 Get-ChildItem $managed -Recurse -Filter *.pdb | Remove-Item -Force
 
 Write-Host "=== Packages, fonts, shader compiler, docs"
@@ -65,6 +72,10 @@ if (Test-Path $dxc) {
     Write-Warning "rust/.dxc is missing (scripts/fetch-dxc.ps1): the editor and the player will look for DXC on PATH"
 }
 Copy-Item -Force (Join-Path $root "README.md"), (Join-Path $root "LICENSE-THIRD-PARTY.md") $Prefix
+
+foreach ($p in ($Players | ForEach-Object { $_ -split "," } | Where-Object { $_ })) {
+    & (Join-Path $PSScriptRoot "players.ps1") -Rid $p -Prefix $Prefix -Config $Config
+}
 
 Write-Host ""
 Write-Host "dist ready: $Prefix"

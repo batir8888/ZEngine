@@ -21,9 +21,22 @@
     <NoWarn>$(NoWarn);CS1591;CS0649;CS0169;CS8981</NoWarn>
   </PropertyGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(ZEngineAot)' != 'true'">
     <!-- Roslyn: compiles user scripts inside the editor. Not touched by the player. -->
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
+  </ItemGroup>
+
+  <!-- The NativeAOT flavor (-p:ZEngineAot=true): the same assembly without Roslyn, compiled together with the game's
+       script assemblies into one native library by NativeAOT builds (the editor's managed/aot/ZEngine.dll). -->
+  <PropertyGroup Condition="'$(ZEngineAot)' == 'true'">
+    <DefineConstants>$(DefineConstants);ZENGINE_AOT</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup>
+    <!-- The flavor builds with BaseIntermediateOutputPath=obj/aot/: neither obj folder holds sources. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ZEngineAot)' == 'true'">
+    <Compile Remove="Scripting/ScriptEval.cs;Burst/BurstCompilation.cs" />
   </ItemGroup>
 
 </Project>

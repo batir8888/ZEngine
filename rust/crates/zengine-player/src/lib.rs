@@ -67,11 +67,12 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
     code
 }
 
-/// The managed runtime folder: `managed/` next to the executable when it holds ZEngine.dll, else
-/// `ZENGINE_MANAGED_DIR` (development runs from the cargo target folder); empty = scripting disabled.
+/// The managed runtime folder: `managed/` next to the executable when it holds ZEngine.dll (or the game library of a
+/// NativeAOT build), else `ZENGINE_MANAGED_DIR` (development runs from the cargo target folder); empty = scripting
+/// disabled.
 pub fn managed_dir(exe_dir: &Path) -> PathBuf {
     let managed = exe_dir.join("managed");
-    if managed.join("ZEngine.dll").exists() {
+    if managed.join("ZEngine.dll").exists() || zengine_script::aot_library(&managed).is_file() {
         return managed;
     }
     if let Some(dir) = std::env::var_os("ZENGINE_MANAGED_DIR").map(PathBuf::from)
@@ -84,13 +85,16 @@ pub fn managed_dir(exe_dir: &Path) -> PathBuf {
 
 /// The engine configuration of a player (`graphics` true) or a dedicated server (false: no audio either). Scripts
 /// come from the prebuilt `Library/ScriptAssemblies/Assembly-CSharp.dll`; they are compiled when `--compile` is
-/// given or the assembly is missing. The native API is left to the engine (the full C# bridge).
+/// given or the assembly is missing. A NativeAOT build has them in its game library (and no compiler). The native
+/// API is left to the engine (the full C# bridge).
 pub fn engine_config(args: &Args, exe_dir: &Path, graphics: bool) -> EngineConfig {
     let prebuilt = args.project.join("Library").join("ScriptAssemblies").join("Assembly-CSharp.dll");
+    let managed_dir = managed_dir(exe_dir);
+    let aot = zengine_script::aot_library(&managed_dir).is_file();
     EngineConfig {
         project_root: args.project.clone(),
-        managed_dir: managed_dir(exe_dir),
-        compile_scripts: args.compile || !prebuilt.exists(),
+        managed_dir,
+        compile_scripts: !aot && (args.compile || !prebuilt.exists()),
         prebuilt_assembly: prebuilt,
         audio: graphics && !args.no_audio,
         graphics,

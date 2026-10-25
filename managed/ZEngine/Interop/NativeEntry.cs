@@ -5,12 +5,20 @@ using System.Text;
 
 namespace ZEngine.Interop
 {
-    // Bound by the native host through hostfxr (UnmanagedCallersOnly). Exchanges the two function tables.
+    // Bound by the native host through hostfxr (UnmanagedCallersOnly). Exchanges the two function tables. In the
+    // NativeAOT flavor (ZENGINE_AOT: no Roslyn) the game library exports Initialize as `zengine_initialize`.
     public static unsafe class NativeEntry
     {
         const ulong ExpectedNativeApiSize = 0; // validated against sizeof at runtime
+#if ZENGINE_AOT
+        const string AotNoCompiler = "a NativeAOT player has no C# compiler: its scripts are compiled into the game library";
+#endif
 
+#if ZENGINE_AOT
+        [UnmanagedCallersOnly(EntryPoint = "zengine_initialize", CallConvs = new[] { typeof(CallConvCdecl) })]
+#else
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+#endif
         public static int Initialize(void* nativeApi, void* managedApi)
         {
             try
@@ -174,7 +182,12 @@ namespace ZEngine.Interop
                     foreach (var e in d.EnumerateArray()) defines.Add(e.GetString() ?? "");
                 string platform = Get("platform");
                 if (platform.Length == 0) platform = AssemblyLayout.EditorPlatform;
+#if ZENGINE_AOT
+                bool ok = false;
+                string diagnostics = AotNoCompiler;
+#else
                 bool ok = ScriptCompiler.CompileProject(Get("projectRoot"), Get("outDir"), platform, defines, out string diagnostics);
+#endif
                 Native.WriteUtf8(diagnostics, diag, diagCap);
                 return ok ? 1 : 0;
             }
@@ -190,7 +203,12 @@ namespace ZEngine.Interop
         {
             try
             {
+#if ZENGINE_AOT
+                bool ok = false;
+                string diagnostics = AotNoCompiler;
+#else
                 bool ok = ScriptCompiler.Compile(Native.FromUtf8(sourceDir), Native.FromUtf8(outDll), out string diagnostics);
+#endif
                 Native.WriteUtf8(diagnostics, diag, diagCap);
                 return ok ? 1 : 0;
             }

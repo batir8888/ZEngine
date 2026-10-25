@@ -7,6 +7,9 @@
 //! `load_assembly_and_get_function_pointer`. Initialize copies the engine's [`NativeApi`] and fills a
 //! [`ManagedApi`]. Script assemblies are loaded later by the managed side into a collectible
 //! AssemblyLoadContext (`ManagedApi::load_scripts` / `unload_scripts`).
+//!
+//! A NativeAOT player build has no .NET runtime: its game library ([`aot_library`], ZEngine and the scripts
+//! compiled to native code) is loaded instead and exports the same entry point as `zengine_initialize`.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -178,6 +181,11 @@ fn registered_install_location() -> Option<PathBuf> {
 
 /// The newest hostfxr in `<root>/host/fxr/<version>/`.
 fn newest_hostfxr(root: &Path) -> Option<PathBuf> {
+    newest_hostfxr_named(root, HOSTFXR_LIB)
+}
+
+/// The newest `<root>/host/fxr/<version>/<lib>` (`lib`: hostfxr of the OS the runtime is for).
+fn newest_hostfxr_named(root: &Path, lib: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root.join("host").join("fxr")).ok()?;
     let mut best: Option<([i32; 3], PathBuf)> = None;
     for e in entries.flatten() {
@@ -185,7 +193,7 @@ fn newest_hostfxr(root: &Path) -> Option<PathBuf> {
             continue;
         }
         let Some(v) = parse_version(&e.file_name().to_string_lossy()) else { continue };
-        let lib = e.path().join(HOSTFXR_LIB);
+        let lib = e.path().join(lib);
         if !lib.exists() {
             continue;
         }
@@ -200,6 +208,16 @@ fn newest_hostfxr(root: &Path) -> Option<PathBuf> {
 pub fn find_hostfxr() -> Option<PathBuf> {
     dotnet_roots().iter().find_map(|root| newest_hostfxr(root))
 }
+
+/// The game library of a NativeAOT player build in `managed_dir` (ZEngine and the script assemblies compiled to
+/// native code; no .NET runtime): `GameAssembly.dll` on Windows, `GameAssembly.so` elsewhere.
+pub fn aot_library(managed_dir: &Path) -> PathBuf {
+    managed_dir.join(if cfg!(windows) { AOT_LIBRARY_WINDOWS } else { AOT_LIBRARY_LINUX })
+}
+
+/// [`aot_library`]'s file name on Windows and on Linux.
+pub const AOT_LIBRARY_WINDOWS: &str = "GameAssembly.dll";
+pub const AOT_LIBRARY_LINUX: &str = "GameAssembly.so";
 
 /// The .NET root a player build ships: `dotnet/` next to `managed/`. Laid out like an installation
 /// (`host/fxr/<version>/`, `shared/Microsoft.NETCore.App/<version>/`), so hostfxr resolves the framework there.
@@ -258,15 +276,40 @@ pub fn runtime_bundle_files(managed_dir: &Path) -> Result<Vec<(PathBuf, String)>
     let (name, min) = required_framework(managed_dir)
         .ok_or_else(|| format!("cannot read ZEngine.runtimeconfig.json in '{}'", managed_dir.display()))?;
     for root in std::iter::once(bundled_dotnet_root(managed_dir)).chain(dotnet_roots()) {
-        let (Some(fxr), Some(fw)) = (newest_hostfxr(&root), newest_framework(&root, &name, min)) else { continue };
-        let mut files = vec![fxr];
-        files_below(&fw, &mut files)?;
-        files
-            .extend(["LICENSE.txt", "ThirdPartyNotices.txt"].map(|n| root.join(n)).into_iter().filter(|p| p.is_file()));
-        let rel = |f: &Path| f.strip_prefix(&root).unwrap_or(f).to_string_lossy().replace('\\', "/");
-        return Ok(files.into_iter().map(|f| (f.clone(), rel(&f))).collect());
+        if let Some(files) = bundle_from(&root, &name, min, HOSTFXR_LIB)? {
+            return Ok(files);
+        }
     }
     Err(format!("no .NET installation with {name} {}.x found", min[0]))
+}
+
+/// The `dotnet/` files of a player for another OS (`windows`: a Windows player, else a Linux one), from `root`: a
+/// .NET runtime of that OS laid out like an installation (`host/fxr/<version>/`,
+/// `shared/Microsoft.NETCore.App/<version>/`), which editor distributions carry in `players/<rid>/dotnet`. Picked
+/// like [`runtime_bundle_files`] picks them.
+pub fn target_runtime_bundle_files(
+    root: &Path,
+    managed_dir: &Path,
+    windows: bool,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let (name, min) = required_framework(managed_dir)
+        .ok_or_else(|| format!("cannot read ZEngine.runtimeconfig.json in '{}'", managed_dir.display()))?;
+    let lib = if windows { "hostfxr.dll" } else { "libhostfxr.so" };
+    bundle_from(root, &name, min, lib)?
+        .ok_or_else(|| format!("'{}' has no {lib} or no {name} {}.x", root.display(), min[0]))
+}
+
+/// hostfxr (`lib`), the newest framework `name` accepts and the license files of the .NET root `root`, as (source
+/// file, path relative to `root`); `None` when hostfxr or the framework is missing.
+fn bundle_from(root: &Path, name: &str, min: [i32; 3], lib: &str) -> Result<Option<Vec<(PathBuf, String)>>, String> {
+    let (Some(fxr), Some(fw)) = (newest_hostfxr_named(root, lib), newest_framework(root, name, min)) else {
+        return Ok(None);
+    };
+    let mut files = vec![fxr];
+    files_below(&fw, &mut files)?;
+    files.extend(["LICENSE.txt", "ThirdPartyNotices.txt"].map(|n| root.join(n)).into_iter().filter(|p| p.is_file()));
+    let rel = |f: &Path| f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/");
+    Ok(Some(files.into_iter().map(|f| (f.clone(), rel(&f))).collect()))
 }
 
 /// The hosted CoreCLR and the managed function table.
@@ -299,6 +342,10 @@ impl ManagedRuntime {
 
     fn start_inner(&mut self, managed_dir: &Path, native_api: &NativeApi) -> Result<(), String> {
         self.dir = managed_dir.to_path_buf();
+        let aot = aot_library(managed_dir);
+        if aot.is_file() {
+            return self.start_aot(&aot, native_api);
+        }
         let assembly = managed_dir.join("ZEngine.dll");
         let runtime_config = managed_dir.join("ZEngine.runtimeconfig.json");
         if !assembly.exists() || !runtime_config.exists() {
@@ -372,7 +419,33 @@ impl ManagedRuntime {
         }
         // SAFETY: NativeEntry.Initialize is `int Initialize(void* nativeApi, void* managedApi)`.
         let init: InitFn = unsafe { std::mem::transmute::<*mut c_void, InitFn>(init) };
+        self.exchange_tables(init, native_api)?;
+        log_info!(
+            "CoreCLR started (.NET managed layer loaded from '{}', host '{}')",
+            managed_dir.display(),
+            hostfxr_path.display()
+        );
+        Ok(())
+    }
 
+    /// A NativeAOT player: the game library holds the managed layer and the scripts compiled ahead of time, and
+    /// exports NativeEntry.Initialize as `zengine_initialize`.
+    fn start_aot(&mut self, lib_path: &Path, native_api: &NativeApi) -> Result<(), String> {
+        // SAFETY: loading the game library runs the NativeAOT runtime's initializers, which have no preconditions.
+        let lib = unsafe { Library::new(lib_path) }
+            .map_err(|e| format!("Failed to load the game library '{}': {e}", lib_path.display()))?;
+        // The NativeAOT runtime cannot be unloaded either: the library stays loaded until exit.
+        let lib: &'static Library = Box::leak(Box::new(lib));
+        // SAFETY: the export is NativeEntry.Initialize, `int (void* nativeApi, void* managedApi)`.
+        let init = unsafe { lib.get::<InitFn>(b"zengine_initialize\0") }
+            .map_err(|_| format!("'{}' does not export zengine_initialize", lib_path.display()))?;
+        self.exchange_tables(*init, native_api)?;
+        log_info!("NativeAOT game library loaded from '{}'", lib_path.display());
+        Ok(())
+    }
+
+    /// Hands the native table to managed code, which fills the managed one.
+    fn exchange_tables(&mut self, init: InitFn, native_api: &NativeApi) -> Result<(), String> {
         let native = Box::new(*native_api);
         let mut api = ManagedApi::new();
         // SAFETY: both tables are valid for the call; managed code copies `native` and fills `api`.
@@ -383,11 +456,6 @@ impl ManagedRuntime {
         self.native = Some(native);
         self.api = Some(api);
         self.running = true;
-        log_info!(
-            "CoreCLR started (.NET managed layer loaded from '{}', host '{}')",
-            managed_dir.display(),
-            hostfxr_path.display()
-        );
         Ok(())
     }
 

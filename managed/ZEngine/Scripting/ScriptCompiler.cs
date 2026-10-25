@@ -5,8 +5,10 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+#if !ZENGINE_AOT
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+#endif
 
 namespace ZEngine
 {
@@ -57,6 +59,7 @@ namespace ZEngine
             return d;
         }
 
+#if !ZENGINE_AOT
         internal static CompileDiagnostic FromRoslyn(Diagnostic r, string assembly)
         {
             var d = new CompileDiagnostic
@@ -77,6 +80,7 @@ namespace ZEngine
             }
             return d;
         }
+#endif
 
         internal void Write(Utf8JsonWriter w)
         {
@@ -116,6 +120,7 @@ namespace ZEngine
     }
 
     // Compiles Assets/**/*.cs with Roslyn (C# 14, .NET 10 APIs) into script assemblies (see AssemblyLayout).
+#if !ZENGINE_AOT
     internal static class ScriptCompiler
     {
         static List<MetadataReference>? s_refs;
@@ -292,4 +297,5 @@ namespace ZEngine
             return Convert.ToHexString(sha.GetHashAndReset());
         }
     }
+#endif
 }
