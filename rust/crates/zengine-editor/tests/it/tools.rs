@@ -13,7 +13,7 @@ use zengine_editor::panels::profiler_window::{SortBy, State as ProfilerState, bu
 use zengine_math::Vec2;
 use zengine_platform::Profiler;
 use zengine_render::GraphicsApi;
-use zengine_ui::uitk::{Button, Element, Event, EventType, Foldout, Label, TextField, Toggle};
+use zengine_ui::uitk::{Button, Element, Event, EventType, Label, TextField, Toggle};
 
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
 
@@ -102,19 +102,26 @@ fn project_settings_and_preferences_edit_the_settings() {
     product.set_value("Renamed", true);
     frames(&mut app, 1);
     assert_eq!(app.engine.settings().product_name, "Renamed");
-    // Tags: a row per tag, rebuilt when the list changes; "Tags" opens its section.
+    // One page shows at a time: Player first.
+    let shown = |name: &str| !root.query(&format!("page:{name}"), "", "")[0].style().display_none;
+    assert!(shown("Player") && !shown("Tags & Layers"));
+    // Tags: a row per tag, rebuilt when the list changes; "Tags" opens its page.
     app.engine.settings_mut().tags.push("Enemy".into());
     app.settings_section = "Tags".into();
     frames(&mut app, 2);
     assert!(has_label(root, "Enemy"));
     assert!(app.settings_section.is_empty());
-    let tags = root
-        .query("", "ed-section", "")
-        .into_iter()
-        .filter_map(|e| e.downcast::<Foldout>())
-        .find(|f| has_label(f.toggle().el(), "Tags"))
-        .expect("Tags section");
-    assert!(tags.value());
+    assert!(shown("Tags & Layers") && !shown("Player"));
+    // The search lists the pages whose fields match it.
+    let search = root.query("", "st-search", "")[0].downcast::<TextField>().unwrap();
+    search.set_value("gravity", true);
+    frames(&mut app, 2);
+    let items: Vec<String> = root.query("", "st-item", "").iter().map(|b| b.text()).collect();
+    assert_eq!(items, vec!["Physics".to_string()]);
+    assert!(shown("Physics"));
+    search.set_value("", true);
+    frames(&mut app, 2);
+    assert!(root.query("", "st-item", "").len() >= 9);
     // Collision matrix: one toggle per pair of named layers.
     let names = app.engine.settings().layer_names.iter().filter(|n| !n.is_empty()).count();
     assert_eq!(root.query("", "ed-matrix-cell", "").len(), names * names);

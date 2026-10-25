@@ -12,13 +12,16 @@
 //! Project settings and the scene's settings live behind the engine's `RefCell`s, so their fields are bound with
 //! get / set closures instead of the C++ references (`TextAt` and friends).
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use zengine_assets::AssetType;
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Vec3};
 use zengine_scene::components::NavMeshSurface;
-use zengine_ui::uitk::{ColorField, EventType, Foldout, Handle, TabView, TextField, VectorField, VisualElement};
+use zengine_ui::uitk::{
+    ColorField, Element, EventType, Handle, StyleSheet, TabView, TextField, VectorField, VisualElement,
+};
 
 use crate::app::{Dialog, EditorApp};
 use crate::form::{Form, ObjectField, ObjectFieldExt, editing};
@@ -216,6 +219,265 @@ fn solution_format_index(s: &str) -> i32 {
 
 const UI_SCALES: [f32; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
+// ------------------------------------------------------------------ settings window layout
+
+const SETTINGS_USS: &str = r#"
+.st-split { flex-direction: row; flex-grow: 1; flex-shrink: 1; }
+.st-side { width: 200px; flex-shrink: 0; background-color: #2B2B2B; border-right-width: 1px; border-color: #1E1E1E; padding: 8px 0 6px 0; }
+.st-search { margin: 0 8px 8px 8px; }
+.st-nav { flex-grow: 1; }
+.st-nav-group { color: #7E7E7E; font-size: 12px; padding: 10px 14px 3px 14px; }
+.ed-window .st-item {
+    background-color: rgba(0, 0, 0, 0); border-width: 0; border-left-width: 3px; border-color: rgba(0, 0, 0, 0); border-radius: 0;
+    -unity-text-align: middle-left; padding: 0 10px 0 13px; margin: 0; min-height: 26px; color: #C4C4C4;
+}
+.ed-window .st-item:hover { background-color: #353535; color: #E8E8E8; }
+.ed-window .st-item--on, .ed-window .st-item--on:hover { background-color: #3A3F47; border-color: #4C8BF5; color: #FFFFFF; }
+.st-nav-empty { color: #7E7E7E; padding: 6px 14px; white-space: normal; }
+.st-main { flex-grow: 1; flex-shrink: 1; background-color: #333333; }
+.st-block { flex-grow: 1; }
+.st-page { flex-grow: 1; }
+.st-title { font-size: 20px; -unity-font-style: bold; color: #EAEAEA; padding: 0 0 2px 2px; }
+.st-desc { color: #8C8C8C; white-space: normal; padding: 0 0 12px 2px; }
+.st-group { background-color: #2C2C2C; border-width: 1px; border-color: #242424; border-radius: 6px; padding: 6px 10px 8px 8px; margin: 0 0 10px 0; flex-shrink: 0; }
+.st-group__title { -unity-font-style: bold; color: #D0D0D0; padding: 2px 2px 6px 2px; }
+.st-group .ed-note { padding: 2px 2px 4px 2px; }
+.st-list-row { flex-direction: row; align-items: center; min-height: 22px; padding: 0 2px; border-radius: 3px; flex-shrink: 0; }
+.st-list-row:hover { background-color: #353535; }
+.st-list-row > .unity-label { flex-grow: 1; flex-shrink: 1; }
+.st-footer { background-color: #2B2B2B; padding: 6px 10px; }
+.st-status { color: #8C8C8C; }
+.st-status--dirty { color: #FFD966; }
+.ed-window .st-primary { background-color: #2F6CB5; border-color: #1E4F8A; color: #FFFFFF; min-width: 96px; min-height: 24px; }
+.ed-window .st-primary:hover { background-color: #3A7BC8; }
+.ed-window .st-primary:disabled { background-color: #3A4656; color: #9AA4B1; }
+"#;
+
+thread_local! {
+    static SETTINGS_SHEET: Rc<StyleSheet> = StyleSheet::parse(SETTINGS_USS, "builtin:settings.uss");
+}
+
+/// The styles of settings windows (st-* classes), also used by Build Settings.
+pub(crate) fn use_settings_styles(f: &Form<EditorApp>) {
+    f.root().add_style_sheet(SETTINGS_SHEET.with(|s| s.clone()));
+}
+
+/// A page of a settings window: its sidebar entry and its content.
+struct Page {
+    title: String,
+    /// Sidebar group ("" for the window's own pages, "Scripts" for `[SettingsProvider]` pages).
+    group: String,
+    el: Element,
+    /// The rebuilt block that holds the page (script pages), shown only while one of its pages is.
+    holder: Option<Element>,
+    /// Lower-case texts of the page's labels (search), gathered on the first search.
+    keywords: Option<String>,
+    visible: bool,
+    shown: Option<bool>,
+}
+
+#[derive(Default)]
+struct PagesState {
+    pages: Vec<Page>,
+    selected: String,
+    search: String,
+    search_field: Option<Handle<TextField>>,
+    main: Option<Element>,
+    /// The sidebar buttons and their pages' titles.
+    nav: Vec<(String, Element)>,
+}
+
+/// The sidebar of a settings window (search, page list) and its pages, one shown at a time. Every page is built
+/// up front (hidden ones have `display: none`), so fields keep their bindings whatever page is open.
+#[derive(Clone, Default)]
+pub struct Pages(Rc<RefCell<PagesState>>);
+
+impl Pages {
+    /// Opens the page titled `title` (clears the search so that it is listed).
+    pub fn select(&self, title: &str) {
+        let field = {
+            let mut s = self.0.borrow_mut();
+            s.selected = title.to_string();
+            s.search.clear();
+            s.search_field
+        };
+        if let Some(t) = field {
+            t.set_value("", false);
+        }
+    }
+
+    pub fn selected(&self) -> String {
+        self.0.borrow().selected.clone()
+    }
+
+    /// Filters the pages by the search, keeps a listed page selected and shows only that one.
+    fn apply(&self) {
+        let mut s = self.0.borrow_mut();
+        s.pages.retain(|p| p.el.is_alive());
+        let q = s.search.trim().to_lowercase();
+        for p in &mut s.pages {
+            p.visible = q.is_empty() || p.title.to_lowercase().contains(&q) || {
+                let el = p.el;
+                p.keywords
+                    .get_or_insert_with(|| {
+                        el.query("", "", "Label").iter().map(|l| l.text().to_lowercase()).collect::<Vec<_>>().join("\n")
+                    })
+                    .contains(&q)
+            };
+        }
+        if !s.pages.iter().any(|p| p.visible && p.title == s.selected)
+            && let Some(first) = s.pages.iter().find(|p| p.visible).or(s.pages.first())
+        {
+            s.selected = first.title.clone();
+        }
+        let selected = s.selected.clone();
+        for (title, b) in &s.nav {
+            if b.has_class("st-item--on") != (*title == selected) {
+                b.enable_class("st-item--on", *title == selected);
+            }
+        }
+        for p in &mut s.pages {
+            let show = p.title == selected;
+            if p.shown != Some(show) {
+                p.shown = Some(show);
+                p.el.set_style("display", if show { "" } else { "none" });
+            }
+        }
+        // Blocks of rebuilt pages take space only while they show one.
+        let holders: Vec<(Element, bool)> =
+            s.pages.iter().filter_map(|p| p.holder.map(|h| (h, p.title == selected))).collect();
+        for (h, _) in &holders {
+            let on = holders.iter().any(|(x, show)| x == h && *show);
+            if h.has_class("st-block--on") != on {
+                h.enable_class("st-block--on", on);
+                h.set_style("display", if on { "" } else { "none" });
+            }
+        }
+    }
+
+    /// The sidebar entries: one button per listed page, under its group's caption (rebuilt when the list changes;
+    /// the selection only moves a class).
+    fn nav_key(&self) -> String {
+        let s = self.0.borrow();
+        let mut k = String::new();
+        for p in s.pages.iter().filter(|p| p.visible) {
+            k += "\n";
+            k += &p.title;
+        }
+        k
+    }
+
+    fn build_nav(&self, b: &mut Form<EditorApp>) {
+        let s = self.0.borrow();
+        let mut group = String::new();
+        let mut nav = Vec::new();
+        for p in s.pages.iter().filter(|p| p.visible) {
+            if p.group != group {
+                group = p.group.clone();
+                b.text(&group, "st-nav-group");
+            }
+            let item = b.btn_plain(&p.title, "st-item");
+            item.enable_class("st-item--on", p.title == s.selected);
+            let (pages, title) = (self.clone(), p.title.clone());
+            item.set_clicked(move || pages.0.borrow_mut().selected = title.clone());
+            nav.push((p.title.clone(), item.el()));
+        }
+        if nav.is_empty() {
+            b.text("No settings match the search.", "st-nav-empty");
+        }
+        drop(s);
+        self.0.borrow_mut().nav = nav;
+    }
+}
+
+/// Starts a settings window: the sidebar, then the page area that [`begin_page`] fills; ended by [`end_pages`].
+fn begin_pages(f: &mut Form<EditorApp>) -> Pages {
+    use_settings_styles(f);
+    let pages = Pages::default();
+    f.begin_box("st-split");
+    f.begin_box("st-side");
+    let search = f.add(TextField::new(""));
+    search.add_class("st-search");
+    search.input().set_placeholder("Search");
+    pages.0.borrow_mut().search_field = Some(search);
+    {
+        let pages = pages.clone();
+        f.on_sync(move |_| {
+            let v = search.value();
+            if v != pages.0.borrow().search {
+                pages.0.borrow_mut().search = v;
+            }
+        });
+    }
+    f.begin_scroll("st-nav");
+    {
+        let (a, b) = (pages.clone(), pages.clone());
+        f.rebuilding(move |_| a.nav_key(), move |f, _| b.build_nav(f), "");
+    }
+    f.end();
+    f.end();
+    let main = f.begin_box("st-main");
+    pages.0.borrow_mut().main = Some(main);
+    pages
+}
+
+fn end_pages(f: &mut Form<EditorApp>, pages: &Pages) {
+    f.end();
+    f.end();
+    let pages = pages.clone();
+    f.on_sync(move |_| pages.apply());
+}
+
+/// A page with its title and description (ended by `f.end()`); `group`: the sidebar caption it is listed under.
+fn begin_page(f: &mut Form<EditorApp>, pages: &Pages, title: &str, group: &str, desc: &str) {
+    let parent = f.current();
+    let page = f.begin_scroll("st-page");
+    page.el().set_name(&format!("page:{title}"));
+    pad_page(page.el());
+    f.text(title, "st-title");
+    if !desc.is_empty() {
+        f.text(desc, "st-desc");
+    }
+    let mut s = pages.0.borrow_mut();
+    let holder = (s.main != Some(parent)).then_some(parent);
+    s.pages.push(Page {
+        title: title.to_string(),
+        group: group.to_string(),
+        el: page.el(),
+        holder,
+        keywords: None,
+        visible: true,
+        shown: None,
+    });
+}
+
+/// The margins of a page's content (inline: the forms' scroll views style their content too).
+pub(crate) fn pad_page(page: Element) {
+    for c in page.query("", "unity-scroll-view__content-container", "") {
+        c.set_inline_style("padding: 14px 18px 18px 18px");
+    }
+}
+
+/// A card of related fields on a page (ended by `f.end()`).
+pub(crate) fn begin_group(f: &mut Form<EditorApp>, title: &str) {
+    f.begin_box("st-group");
+    if !title.is_empty() {
+        f.text(title, "st-group__title");
+    }
+}
+
+/// The Project Settings page that shows a section (search hits, the Inspector's "Add Tag...", sections of older
+/// versions).
+fn settings_page_of(section: &str) -> &str {
+    match section {
+        "Tags" | "Sorting Layers" | "Layers" => "Tags & Layers",
+        "Physics & Time" | "Layers & Collision Matrix" => "Physics",
+        "Shadows" | "Texture Streaming" => "Quality",
+        "Upscaling" | "Ray Tracing" | "Graphics APIs" => "Graphics",
+        s => s,
+    }
+}
+
 impl EditorApp {
     /// An asset reference field (picker, drag & drop, ping) for forms; refs are GUIDs or "builtin:..." names
     /// (`asset_type`: an Inspector field type name, see [`asset_type_for_picker`]).
@@ -329,10 +591,10 @@ impl EditorApp {
         of
     }
 
-    /// `[SettingsProvider]` pages from scripts (`scope`: 0 user, 1 project): a section per page whose guiHandler
-    /// builds its UI in an immediate-mode block.
-    pub fn script_settings_ui(&mut self, f: &mut Form<EditorApp>, scope: i64) {
-        let pages = move |a: &EditorApp| -> Vec<(String, i64)> {
+    /// `[SettingsProvider]` pages from scripts (`scope`: 0 user, 1 project): a sidebar page each, under "Scripts",
+    /// whose guiHandler builds its UI in an immediate-mode block.
+    fn script_settings_pages(&mut self, f: &mut Form<EditorApp>, pages: &Pages, scope: i64) {
+        let list = move |a: &EditorApp| -> Vec<(String, i64)> {
             a.editor_scripting
                 .script_settings
                 .as_array()
@@ -349,19 +611,20 @@ impl EditorApp {
                 })
                 .unwrap_or_default()
         };
+        let pages = pages.clone();
         f.rebuilding(
             move |a| {
                 a.refresh_script_extras();
                 let mut k = a.engine.scripts().code_generation().to_string();
-                for (label, _) in pages(a) {
+                for (label, _) in list(a) {
                     k += "|";
                     k += &label;
                 }
                 k
             },
             move |b, a| {
-                for (label, index) in pages(a) {
-                    b.begin_section(if label.is_empty() { "Settings" } else { &label }, false);
+                for (label, index) in list(a) {
+                    begin_page(b, &pages, if label.is_empty() { "Settings" } else { &label }, "Scripts", "");
                     b.imgui(move |a| {
                         a.begin_script_gui_pass();
                         let cmd = serde_json::json!({"cmd": "settingsGUI", "index": index, "search": ""});
@@ -371,7 +634,7 @@ impl EditorApp {
                     b.end();
                 }
             },
-            "",
+            "st-block",
         );
     }
 
@@ -379,9 +642,10 @@ impl EditorApp {
 
     pub fn build_preferences_ui(&mut self, f: &mut Form<EditorApp>) {
         let save = |a: &mut EditorApp| a.save_preferences();
-        f.begin_scroll("");
-        f.begin_section("General", true);
-        f.choice_at_with("Editor theme", vec!["Dark".into(), "Light".into()], |a| &mut a.prefs.theme, save);
+        let pages = begin_pages(f);
+
+        begin_page(f, &pages, "General", "", "How the editor picks up changes and who may drive it.");
+        begin_group(f, "Assets and scripts");
         f.bool_at_with("Auto refresh", |a| &mut a.prefs.auto_refresh, save);
         f.tip("Pick up changed assets and scripts automatically.\nOff: use Assets > Refresh.");
         f.choice_at_with(
@@ -398,6 +662,8 @@ impl EditorApp {
             "Continue playing: running scripts switch to the new code and keep their serialized fields\n\
              (OnDisable / OnEnable are called; coroutines and non-serialized state are lost).",
         );
+        f.end();
+        begin_group(f, "Automation");
         f.bool_at_with("Allow local agents", |a| &mut a.prefs.allow_local_agents, |a| {
             a.save_preferences();
             a.sync_remote_server();
@@ -406,10 +672,14 @@ impl EditorApp {
             "Run the control server the zengine CLI and AI agents on this computer use to drive the editor\n\
              (127.0.0.1 only; the token is in Temp/ZEngineRemote.json). Off: only editors started with --remote.",
         );
+        f.note("The zengine CLI and AI agents on this computer drive the editor through a local control server.");
+        f.end();
         f.end();
 
-        // Display: the interface scale applies immediately and is stored per user.
-        f.begin_section("Display", true);
+        // Appearance: the interface scale applies immediately and is stored per user.
+        begin_page(f, &pages, "Appearance", "", "The look and size of the editor interface.");
+        begin_group(f, "Interface");
+        f.choice_at_with("Editor theme", vec!["Dark".into(), "Light".into()], |a| &mut a.prefs.theme, save);
         f.choice(
             "UI scale",
             |_| UI_SCALES.iter().map(|s| format!("{}%", (s * 100.0).round() as i32)).collect(),
@@ -428,17 +698,27 @@ impl EditorApp {
             },
         );
         f.tip("Scales the whole editor interface (text, panels, menus). 3D views keep their sharpness.");
+        f.note("The scale applies at once; 3D views keep their sharpness.");
+        f.end();
         f.end();
 
         // Graphics: the API list is read at startup, so it is edited as a draft and applied with a restart.
         super::asset_tools_uitk::use_styles(f);
-        f.begin_section("Graphics", true);
+        begin_page(
+            f,
+            &pages,
+            "Graphics",
+            "",
+            "The graphics API the editor renders with. Changes apply after a restart.",
+        );
+        begin_group(f, "Device");
         f.info("Active", |a| a.graphics_active.clone());
-        f.text("Graphics APIs", "ed-header");
-        f.tip("The editor starts on the first API that works on this machine; the ones below it are fallbacks.");
+        f.end();
+        begin_group(f, "Graphics APIs");
+        f.note("The editor starts on the first API that works on this machine; the ones below it are fallbacks.");
         // A row per supported API (the count never changes): rows follow the draft, so reordering rebuilds nothing.
         for i in 0..self.graphics_api_draft.len() {
-            f.begin_row("ed-check-row");
+            f.begin_row("ed-check-row st-list-row");
             f.bool(
                 "",
                 move |a| a.graphics_api_draft.get(i).is_some_and(|r| r.1),
@@ -500,13 +780,15 @@ impl EditorApp {
                 a.dialog_text.clear();
                 a.dialog = Dialog::RestartRequired;
             },
-            "",
+            "st-primary",
         );
         f.enable_if(apply, changed);
         f.end();
         f.end();
-        self.script_settings_ui(f, 0); // [SettingsProvider] pages with SettingsScope.User
         f.end();
+
+        self.script_settings_pages(f, &pages, 0); // [SettingsProvider] pages with SettingsScope.User
+        end_pages(f, &pages);
     }
 
     // ------------------------------------------------------------------ Project Settings
@@ -522,12 +804,48 @@ impl EditorApp {
                 )
             };
         }
-        f.begin_scroll("");
+        let pages = begin_pages(f);
+        // Search hits and the Inspector's "Add Tag..." open a page by the name of a section.
+        {
+            let pages = pages.clone();
+            f.on_sync(move |a| {
+                if a.settings_section.is_empty() {
+                    return;
+                }
+                pages.select(settings_page_of(&a.settings_section));
+                a.settings_section.clear();
+            });
+        }
+
         // Player
-        f.begin_section("Player", true);
+        begin_page(f, &pages, "Player", "", "What the game is called and how it starts.");
+        begin_group(f, "Identification");
         text!("Product name", product_name);
         text!("Company name", company_name);
         text!("Version", version);
+        f.end();
+        begin_group(f, "Startup");
+        let scenes = |a: &mut EditorApp| -> Vec<String> {
+            a.db().all().iter().filter(|r| r.asset_type == AssetType::Scene).map(|r| r.path.clone()).collect()
+        };
+        f.choice(
+            "Start scene",
+            scenes,
+            move |a| {
+                let s = scenes(a);
+                let start = a.engine.settings().start_scene.clone();
+                s.iter().position(|p| *p == start).map_or(-1, |i| i as i32)
+            },
+            move |a, i| {
+                let s = scenes(a);
+                if let Some(p) = s.get(i.max(0) as usize).filter(|_| i >= 0) {
+                    a.engine.settings_mut().start_scene = p.clone();
+                }
+            },
+        );
+        f.note("Builds start with the first scene of File > Build Settings.");
+        f.end();
+        begin_group(f, "Scripting");
         f.choice(
             "Script solution",
             |_| vec!["Auto".into(), ".sln".into(), ".slnx".into()],
@@ -547,65 +865,12 @@ impl EditorApp {
         );
         text!("Scripting defines", scripting_defines);
         f.tip("Preprocessor symbols for all scripts, separated by ';'.\nScripts are recompiled when this changes.");
-        let scenes = |a: &mut EditorApp| -> Vec<String> {
-            a.db().all().iter().filter(|r| r.asset_type == AssetType::Scene).map(|r| r.path.clone()).collect()
-        };
-        f.choice(
-            "Start scene",
-            scenes,
-            move |a| {
-                let s = scenes(a);
-                let start = a.engine.settings().start_scene.clone();
-                s.iter().position(|p| *p == start).map_or(-1, |i| i as i32)
-            },
-            move |a, i| {
-                let s = scenes(a);
-                if let Some(p) = s.get(i.max(0) as usize).filter(|_| i >= 0) {
-                    a.engine.settings_mut().start_scene = p.clone();
-                }
-            },
-        );
         f.end();
-
-        // Audio
-        f.begin_section("Audio", false);
-        let mixers = |a: &mut EditorApp| -> Vec<(String, String)> {
-            let mut out = vec![("None (Master only)".to_string(), String::new())];
-            out.extend(
-                a.db()
-                    .all()
-                    .iter()
-                    .filter(|r| r.asset_type == AssetType::AudioMixer)
-                    .map(|r| (r.path.clone(), r.guid.to_string())),
-            );
-            out
-        };
-        f.choice(
-            "Mixer",
-            move |a| mixers(a).into_iter().map(|m| m.0).collect(),
-            move |a| {
-                let cur = a.engine.settings().audio_mixer.clone();
-                mixers(a).iter().position(|m| m.1 == cur).unwrap_or(0) as i32
-            },
-            move |a, i| {
-                if let Some(m) = mixers(a).get(i.max(0) as usize).filter(|_| i >= 0) {
-                    a.engine.settings_mut().audio_mixer = m.1.clone();
-                }
-            },
-        );
-        f.range(
-            "Max real voices",
-            1.0,
-            128.0,
-            |a| a.engine.settings().max_real_voices as f32,
-            |a, v| a.engine.settings_mut().max_real_voices = v.round() as i32,
-            true,
-        );
-        f.tip("Sources beyond this count keep playing silently (lowest priority first).");
         f.end();
 
         // Editor
-        f.begin_section("Editor", true);
+        begin_page(f, &pages, "Editor", "", "How the editor runs this project.");
+        begin_group(f, "Play mode");
         f.bool(
             "Reset script statics on Play",
             |a| a.engine.settings().reload_scripts_on_play,
@@ -615,113 +880,23 @@ impl EditorApp {
             "Reload script assemblies when entering Play mode, so static fields start fresh.\n\
              Turn off for faster entering of Play mode (statics then keep their values between sessions).",
         );
+        f.note("Off: entering Play mode is faster, and static fields keep their values between sessions.");
         f.end();
-
-        // Tags
-        let tags = f.begin_section("Tags", false);
-        f.note(
-            "Built-in: Untagged, Respawn, Finish, EditorOnly (removed from builds), MainCamera, Player, GameController",
-        );
-        f.rebuilding(
-            |a| join(&a.engine.settings().tags),
-            |b, a| {
-                let tags = a.engine.settings().tags.clone();
-                for tag in tags {
-                    b.begin_row("");
-                    let t = tag.clone();
-                    b.btn("-", move |a| a.engine.settings_mut().tags.retain(|x| *x != t), "ed-mini");
-                    b.text(&tag, "");
-                    b.end();
-                }
-            },
-            "",
-        );
-        add_name_row(f, "New tag", "Add Tag", |a, n| {
-            if a.engine.settings().all_tags().iter().any(|t| t == n) {
-                return false;
-            }
-            a.engine.settings_mut().tags.push(n.to_string());
-            true
-        });
         f.end();
-
-        // Sorting layers
-        let sorting = f.begin_section("Sorting Layers", false);
-        f.note("Sprites draw layer by layer (later layers on top), then by Order in Layer.");
-        f.rebuilding(
-            |a| join(&a.engine.settings().sorting_layers),
-            |b, a| {
-                b.text("Default", "ed-cell--dim");
-                let layers = a.engine.settings().sorting_layers.clone();
-                for (i, name) in layers.iter().enumerate() {
-                    b.begin_row("");
-                    b.btn(
-                        "-",
-                        move |a| {
-                            let l = &mut a.engine.settings_mut().sorting_layers;
-                            if i < l.len() {
-                                l.remove(i);
-                            }
-                        },
-                        "ed-mini",
-                    );
-                    let up = b.btn(
-                        "^",
-                        move |a| {
-                            let l = &mut a.engine.settings_mut().sorting_layers;
-                            if i > 0 && i < l.len() {
-                                l.swap(i, i - 1);
-                            }
-                        },
-                        "ed-mini",
-                    );
-                    up.set_enabled(i > 0);
-                    b.text(name, "");
-                    b.end();
-                }
-            },
-            "",
-        );
-        add_name_row(f, "New sorting layer", "Add Layer", |a, n| {
-            if a.engine.settings().all_sorting_layers().iter().any(|t| t == n) {
-                return false;
-            }
-            a.engine.settings_mut().sorting_layers.push(n.to_string());
-            true
-        });
-        f.choice(
-            "Transparency Sort Mode",
-            |_| vec!["Default".into(), "Perspective".into(), "Orthographic".into(), "Custom Axis".into()],
-            |a| a.engine.settings().transparency_sort_mode,
-            |a, i| a.engine.settings_mut().transparency_sort_mode = i,
-        );
-        let axis = vector_in(
-            f,
-            "Transparency Sort Axis",
-            3,
-            |a| vec3(a.engine.settings().transparency_sort_axis),
-            |a, v| a.engine.settings_mut().transparency_sort_axis = Vec3::new(v[0], v[1], v[2]),
-        );
-        f.show_if(axis, |a| a.engine.settings().transparency_sort_mode == 3);
-        f.end();
-        f.on_sync(move |a| {
-            if a.settings_section.is_empty() {
-                return;
-            }
-            tags.set_value(a.settings_section == "Tags", false);
-            sorting.set_value(a.settings_section == "Sorting Layers", false);
-            a.settings_section.clear();
-        });
 
         // Script execution order
-        f.begin_section("Script Execution Order", false);
+        begin_page(f, &pages, "Script Execution Order", "", "The order in which script classes get their callbacks.");
+        begin_group(f, "");
         f.note("Lower values run first. Unset classes use [DefaultExecutionOrder] (or 0).");
         f.rebuilding(
             |a| join(&a.engine.scripts().script_types()),
             |b, a| {
                 let types = a.engine.scripts().script_types();
+                if types.is_empty() {
+                    b.text("No script classes yet.", "ed-cell--dim");
+                }
                 for ty in types.iter() {
-                    b.begin_row("");
+                    b.begin_row("st-list-row");
                     let custom = {
                         let ty = ty.clone();
                         move |a: &mut EditorApp| a.engine.settings().execution_order.contains_key(&ty)
@@ -766,79 +941,51 @@ impl EditorApp {
             "",
         );
         f.end();
+        f.end();
 
-        // Physics & time
-        f.begin_section("Physics & Time", true);
-        vector_in(
-            f,
-            "Gravity",
-            3,
-            |a| vec3(a.engine.settings().gravity),
-            |a, v| a.engine.settings_mut().gravity = Vec3::new(v[0], v[1], v[2]),
-        );
-        vector_in(
-            f,
-            "Gravity 2D",
-            2,
-            |a| {
-                let g = a.engine.settings().gravity_2d;
-                vec![g.x, g.y]
+        // Audio
+        begin_page(f, &pages, "Audio", "", "The mixer the game starts with and how many voices it plays.");
+        begin_group(f, "");
+        let mixers = |a: &mut EditorApp| -> Vec<(String, String)> {
+            let mut out = vec![("None (Master only)".to_string(), String::new())];
+            out.extend(
+                a.db()
+                    .all()
+                    .iter()
+                    .filter(|r| r.asset_type == AssetType::AudioMixer)
+                    .map(|r| (r.path.clone(), r.guid.to_string())),
+            );
+            out
+        };
+        f.choice(
+            "Mixer",
+            move |a| mixers(a).into_iter().map(|m| m.0).collect(),
+            move |a| {
+                let cur = a.engine.settings().audio_mixer.clone();
+                mixers(a).iter().position(|m| m.1 == cur).unwrap_or(0) as i32
             },
-            |a, v| a.engine.settings_mut().gravity_2d = zengine_math::Vec2::new(v[0], v[1]),
+            move |a, i| {
+                if let Some(m) = mixers(a).get(i.max(0) as usize).filter(|_| i >= 0) {
+                    a.engine.settings_mut().audio_mixer = m.1.clone();
+                }
+            },
         );
-        let ts = f.number(
-            "Fixed timestep",
-            false,
-            |a| a.engine.settings().fixed_timestep as f64,
-            |a, v| a.engine.settings_mut().fixed_timestep = v.clamp(0.001, 0.1) as f32,
-        );
-        *ts.kind().format.borrow_mut() = "%.4f".into();
-        f.end();
-
-        // Shadows of the directional light: cascades split the view so near shadows stay sharp in large scenes.
-        f.begin_section("Shadows", true);
         f.range(
-            "Shadow cascades",
+            "Max real voices",
             1.0,
-            4.0,
-            |a| a.engine.settings().shadow_cascades as f32,
-            |a, v| a.engine.settings_mut().shadow_cascades = v.round() as i32,
+            128.0,
+            |a| a.engine.settings().max_real_voices as f32,
+            |a, v| a.engine.settings_mut().max_real_voices = v.round() as i32,
             true,
         );
-        f.number(
-            "Shadow distance",
-            false,
-            |a| a.engine.settings().shadow_distance as f64,
-            |a, v| a.engine.settings_mut().shadow_distance = v.clamp(1.0, 100000.0) as f32,
-        );
+        f.tip("Sources beyond this count keep playing silently (lowest priority first).");
+        f.end();
         f.end();
 
-        // Mipmap streaming: textures imported with Streaming Mipmaps keep the levels their objects need on the GPU.
-        f.begin_section("Texture Streaming", false);
-        f.bool(
-            "Streaming mipmaps",
-            |a| a.engine.settings().texture_streaming,
-            |a, v| a.engine.settings_mut().texture_streaming = v,
-        );
-        f.number(
-            "Memory budget (MB)",
-            false,
-            |a| a.engine.settings().streaming_budget_mb as f64,
-            |a, v| a.engine.settings_mut().streaming_budget_mb = v.clamp(0.0, 1048576.0) as f32,
-        );
-        f.range(
-            "Max level reduction",
-            0.0,
-            7.0,
-            |a| a.engine.settings().streaming_max_level_reduction as f32,
-            |a, v| a.engine.settings_mut().streaming_max_level_reduction = v.round() as i32,
-            true,
-        );
-        f.note("For textures with Streaming Mipmaps in their import settings; the budget counts all textures.");
-        f.end();
-
+        // Graphics
+        begin_page(f, &pages, "Graphics", "", "Graphics APIs, upscaling and ray tracing of the game.");
         // The graphics APIs the game tries, in order (the editor's own are in Preferences).
-        f.begin_section("Graphics APIs", false);
+        begin_group(f, "Graphics APIs");
         f.text_in(
             "Order",
             |a| a.engine.settings().graphics_apis.join(", "),
@@ -850,9 +997,8 @@ impl EditorApp {
         );
         f.note("d3d12, vulkan, metal, opengl; empty: the platform's order (Windows: d3d12, vulkan, opengl).");
         f.end();
-
         // Upscaling of the game's frames (the scene at a lower resolution, then up to the window).
-        f.begin_section("Upscaling", false);
+        begin_group(f, "Upscaling");
         f.choice(
             "Upscaling",
             |_| zengine_engine::UPSCALING_NAMES.map(String::from).to_vec(),
@@ -877,9 +1023,8 @@ impl EditorApp {
         );
         f.note("FSR 1: AMD FidelityFX Super Resolution (edge-adaptive upscaling and sharpening). The UI stays sharp.");
         f.end();
-
         // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
-        f.begin_section("Ray Tracing", true);
+        begin_group(f, "Ray Tracing");
         f.bool(
             "Ray tracing (DX12, Vulkan)",
             |a| a.engine.settings().ray_tracing,
@@ -897,22 +1042,78 @@ impl EditorApp {
              Applies after restarting the editor. On DX12 shaders then compile with DXC, whose library\n\
              (about 24 MB) Windows builds include.",
         );
+        f.note("Applies after restarting the editor.");
+        f.end();
         f.end();
 
-        // Layers & collision matrix
-        f.begin_section("Layers & Collision Matrix", false);
-        let names = f.add(Foldout::new("Layer names"));
-        names.set_value(false, false);
-        f.push(names.el());
-        for i in 0..32usize {
-            f.text_in(
-                &format!("Layer {i}"),
-                move |a| a.engine.settings().layer_names[i].clone(),
-                move |a, v| a.engine.settings_mut().layer_names[i] = v,
-                true,
-            );
-        }
+        // Quality
+        begin_page(f, &pages, "Quality", "", "Shadows and texture memory.");
+        // Shadows of the directional light: cascades split the view so near shadows stay sharp in large scenes.
+        begin_group(f, "Shadows");
+        f.range(
+            "Shadow cascades",
+            1.0,
+            4.0,
+            |a| a.engine.settings().shadow_cascades as f32,
+            |a, v| a.engine.settings_mut().shadow_cascades = v.round() as i32,
+            true,
+        );
+        f.number(
+            "Shadow distance",
+            false,
+            |a| a.engine.settings().shadow_distance as f64,
+            |a, v| a.engine.settings_mut().shadow_distance = v.clamp(1.0, 100000.0) as f32,
+        );
+        f.note("Cascades split the view of the directional light, so that near shadows stay sharp in large scenes.");
         f.end();
+        // Mipmap streaming: textures imported with Streaming Mipmaps keep the levels their objects need on the GPU.
+        begin_group(f, "Texture Streaming");
+        f.bool(
+            "Streaming mipmaps",
+            |a| a.engine.settings().texture_streaming,
+            |a, v| a.engine.settings_mut().texture_streaming = v,
+        );
+        f.number(
+            "Memory budget (MB)",
+            false,
+            |a| a.engine.settings().streaming_budget_mb as f64,
+            |a, v| a.engine.settings_mut().streaming_budget_mb = v.clamp(0.0, 1048576.0) as f32,
+        );
+        f.range(
+            "Max level reduction",
+            0.0,
+            7.0,
+            |a| a.engine.settings().streaming_max_level_reduction as f32,
+            |a, v| a.engine.settings_mut().streaming_max_level_reduction = v.round() as i32,
+            true,
+        );
+        f.note("For textures with Streaming Mipmaps in their import settings; the budget counts all textures.");
+        f.end();
+        f.end();
+
+        // Physics
+        begin_page(f, &pages, "Physics", "", "Gravity and which layers collide.");
+        begin_group(f, "Gravity");
+        vector_in(
+            f,
+            "Gravity",
+            3,
+            |a| vec3(a.engine.settings().gravity),
+            |a, v| a.engine.settings_mut().gravity = Vec3::new(v[0], v[1], v[2]),
+        );
+        vector_in(
+            f,
+            "Gravity 2D",
+            2,
+            |a| {
+                let g = a.engine.settings().gravity_2d;
+                vec![g.x, g.y]
+            },
+            |a, v| a.engine.settings_mut().gravity_2d = zengine_math::Vec2::new(v[0], v[1]),
+        );
+        f.end();
+        begin_group(f, "Layer Collision Matrix");
+        f.note("Objects on two layers collide when their box is checked. Name layers on the Tags & Layers page.");
         f.rebuilding(
             |a| join(&a.engine.settings().layer_names),
             |b, a| {
@@ -951,18 +1152,176 @@ impl EditorApp {
             "",
         );
         f.end();
-
-        self.script_settings_ui(f, 1); // [SettingsProvider] pages with SettingsScope.Project
         f.end();
-        f.begin_box("ed-footer");
-        f.btn(
-            "Save",
-            |a| {
-                if a.engine.save_project_settings() {
-                    a.set_status("Project settings saved", 0);
+
+        // Time
+        begin_page(f, &pages, "Time", "", "The fixed step of physics and FixedUpdate.");
+        begin_group(f, "");
+        let ts = f.number(
+            "Fixed timestep",
+            false,
+            |a| a.engine.settings().fixed_timestep as f64,
+            |a, v| a.engine.settings_mut().fixed_timestep = v.clamp(0.001, 0.1) as f32,
+        );
+        *ts.kind().format.borrow_mut() = "%.4f".into();
+        f.dyn_text(
+            |a| format!("{:.1} physics steps per second", 1.0 / a.engine.settings().fixed_timestep.max(0.001)),
+            "ed-note",
+        );
+        f.end();
+        f.end();
+
+        // Tags & layers
+        begin_page(f, &pages, "Tags & Layers", "", "Tags, sorting layers of sprites and names of the 32 layers.");
+        begin_group(f, "Tags");
+        f.note(
+            "Built-in: Untagged, Respawn, Finish, EditorOnly (removed from builds), MainCamera, Player, GameController",
+        );
+        f.rebuilding(
+            |a| join(&a.engine.settings().tags),
+            |b, a| {
+                let tags = a.engine.settings().tags.clone();
+                for tag in tags {
+                    b.begin_row("st-list-row");
+                    b.text(&tag, "");
+                    let t = tag.clone();
+                    let remove = b.btn("", move |a| a.engine.settings_mut().tags.retain(|x| *x != t), "ed-mini");
+                    super::asset_tools_uitk::glyph_button(remove, 2, "Remove the tag");
+                    b.end();
                 }
             },
             "",
+        );
+        add_name_row(f, "New tag", "Add Tag", |a, n| {
+            if a.engine.settings().all_tags().iter().any(|t| t == n) {
+                return false;
+            }
+            a.engine.settings_mut().tags.push(n.to_string());
+            true
+        });
+        f.end();
+
+        begin_group(f, "Sorting Layers");
+        f.note("Sprites draw layer by layer (later layers on top), then by Order in Layer.");
+        f.rebuilding(
+            |a| join(&a.engine.settings().sorting_layers),
+            |b, a| {
+                b.begin_row("st-list-row");
+                b.text("Default", "ed-cell--dim");
+                b.end();
+                let layers = a.engine.settings().sorting_layers.clone();
+                for (i, name) in layers.iter().enumerate() {
+                    b.begin_row("st-list-row");
+                    b.text(name, "");
+                    let up = b.btn(
+                        "",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().sorting_layers;
+                            if i > 0 && i < l.len() {
+                                l.swap(i, i - 1);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    super::asset_tools_uitk::glyph_button(up, 0, "Move up");
+                    up.set_enabled(i > 0);
+                    let remove = b.btn(
+                        "",
+                        move |a| {
+                            let l = &mut a.engine.settings_mut().sorting_layers;
+                            if i < l.len() {
+                                l.remove(i);
+                            }
+                        },
+                        "ed-mini",
+                    );
+                    super::asset_tools_uitk::glyph_button(remove, 2, "Remove the sorting layer");
+                    b.end();
+                }
+            },
+            "",
+        );
+        add_name_row(f, "New sorting layer", "Add Layer", |a, n| {
+            if a.engine.settings().all_sorting_layers().iter().any(|t| t == n) {
+                return false;
+            }
+            a.engine.settings_mut().sorting_layers.push(n.to_string());
+            true
+        });
+        f.choice(
+            "Transparency Sort Mode",
+            |_| vec!["Default".into(), "Perspective".into(), "Orthographic".into(), "Custom Axis".into()],
+            |a| a.engine.settings().transparency_sort_mode,
+            |a, i| a.engine.settings_mut().transparency_sort_mode = i,
+        );
+        let axis = vector_in(
+            f,
+            "Transparency Sort Axis",
+            3,
+            |a| vec3(a.engine.settings().transparency_sort_axis),
+            |a, v| a.engine.settings_mut().transparency_sort_axis = Vec3::new(v[0], v[1], v[2]),
+        );
+        f.show_if(axis, |a| a.engine.settings().transparency_sort_mode == 3);
+        f.end();
+
+        begin_group(f, "Layers");
+        for i in 0..32usize {
+            f.text_in(
+                &format!("Layer {i}"),
+                move |a| a.engine.settings().layer_names[i].clone(),
+                move |a, v| a.engine.settings_mut().layer_names[i] = v,
+                true,
+            );
+        }
+        f.end();
+        f.end();
+
+        self.script_settings_pages(f, &pages, 1); // [SettingsProvider] pages with SettingsScope.Project
+        end_pages(f, &pages);
+
+        // Unsaved changes: the settings against ProjectSettings.json (read again when the file changes).
+        let check = Rc::new(Cell::new(0u32));
+        let dirty = Rc::new(Cell::new(false));
+        {
+            let (check, dirty) = (check.clone(), dirty.clone());
+            let mut disk: (Option<std::time::SystemTime>, Json) = (None, Json::Null);
+            f.on_sync(move |a| {
+                let n = check.get();
+                check.set(if n == 0 { 20 } else { n - 1 });
+                if n != 0 {
+                    return;
+                }
+                let file = a.project_root.join("ProjectSettings").join("ProjectSettings.json");
+                let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+                if mtime.is_none() || disk.0 != mtime {
+                    disk = (mtime, zengine_engine::ProjectSettings::read(&a.project_root).to_json());
+                }
+                dirty.set(a.engine.settings().to_json() != disk.1);
+            });
+        }
+        f.begin_box("ed-footer st-footer");
+        let status = f.dyn_text(
+            {
+                let dirty = dirty.clone();
+                move |_| if dirty.get() { "Unsaved changes" } else { "All changes saved" }.to_string()
+            },
+            "st-status",
+        );
+        f.on_sync(move |_| {
+            if status.el().has_class("st-status--dirty") != dirty.get() {
+                status.el().enable_class("st-status--dirty", dirty.get());
+            }
+        });
+        f.flex();
+        f.btn(
+            "Save",
+            move |a| {
+                if a.engine.save_project_settings() {
+                    a.set_status("Project settings saved", 0);
+                }
+                check.set(0);
+            },
+            "st-primary",
         );
         f.end();
     }

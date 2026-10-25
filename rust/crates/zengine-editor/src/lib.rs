@@ -111,6 +111,7 @@ pub mod menu;
 pub mod menus;
 pub mod panels;
 pub mod platform;
+pub mod progress;
 pub mod remote;
 pub mod search;
 pub mod shell;

@@ -113,7 +113,7 @@ impl EditorApp {
                 self.show.build = true;
             }
             if menu::menu_item("Build And Run", self.shortcut_text("File/Build And Run").as_deref(), false, editing) {
-                self.build_and_run();
+                self.request_build_and_run();
             }
             self.draw_script_menu_items("File/", 0, true);
             menu::separator();

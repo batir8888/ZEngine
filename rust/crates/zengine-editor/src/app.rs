@@ -497,6 +497,8 @@ pub struct EditorApp {
     pub engine: Rc<Engine>,
     pub window: Option<Window>,
     pub renderer: Option<Renderer>,
+    /// The start-up screen or the build progress window while one of them is open (`progress.rs`).
+    pub progress: Option<crate::progress::ProgressScreen>,
     pub args: Args,
     pub exe_dir: PathBuf,
     pub project_root: PathBuf,
@@ -717,6 +719,7 @@ impl EditorApp {
             engine,
             window: None,
             renderer: None,
+            progress: None,
             exe_dir,
             project_root: PathBuf::new(),
             has_project: false,
@@ -1025,11 +1028,16 @@ impl EditorApp {
 
         if !project.as_os_str().is_empty() {
             let t0 = Instant::now();
+            // The start-up screen while the project opens (the scripts compile, the scene loads).
+            let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.begin_progress(&name, &project.to_string_lossy(), true, false);
+            self.report_progress("Opening the project", 0.0, "");
             if !self.open_project(&project) {
                 log_error!("Could not open project '{}'", project.display());
             } else if !a.scene.is_empty() {
                 self.request_open_scene(&a.scene);
             }
+            self.end_progress();
             self.project_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
         }
         if !a.bench.as_os_str().is_empty() {
@@ -1216,7 +1224,7 @@ impl EditorApp {
             compile_scripts: true,
             ..Default::default()
         };
-        if !self.engine.initialize(cfg) {
+        if !self.with_progress_hook(0.05, 0.85, |a| a.engine.initialize(cfg)) {
             return false;
         }
         self.has_project = true;
@@ -1237,9 +1245,11 @@ impl EditorApp {
                     .unwrap_or_default();
             }
         }
+        self.report_progress("Opening the scene", 0.87, &scene_path);
         if scene_path.is_empty() || !self.engine.open_scene(&scene_path) {
             self.engine.build_default_scene();
         }
+        self.report_progress("Restoring the windows", 0.95, "");
         self.reset_undo();
         self.selected = 0;
         self.current_folder = "Assets".into();
@@ -1535,6 +1545,8 @@ impl EditorApp {
     /// One frame of editor logic and UI (everything but rendering the views and presenting): engine tick, panels,
     /// menus, dialogs, undo. Tests drive the editor through it (`size`: the back buffer in pixels).
     pub fn frame(&mut self, dt: f32, size: Vec2) {
+        // A build the UI asked for runs before the frame: its progress window draws frames of its own.
+        self.run_requested_build();
         self.delta_time = dt;
         self.fps_smooth = self.fps_smooth * 0.95 + (1.0 / dt.max(1e-4)) * 0.05;
         if self.has_project {
@@ -2316,7 +2328,7 @@ impl EditorApp {
     pub fn draw_preferences(&mut self) {
         self.dock_window(
             "Preferences",
-            Vec2::new(480.0, 380.0),
+            Vec2::new(780.0, 520.0),
             |a| &mut a.show.prefs,
             |app| {
                 app.toolkit_window("Preferences", |f, app| app.build_preferences_ui(f), None, 0.0, 0.0);
@@ -2327,7 +2339,7 @@ impl EditorApp {
     pub fn draw_project_settings(&mut self) {
         self.dock_window(
             "Project Settings",
-            Vec2::new(520.0, 460.0),
+            Vec2::new(860.0, 600.0),
             |a| &mut a.show.settings,
             |app| {
                 app.toolkit_window("Project Settings", |f, app| app.build_project_settings_ui(f), None, 0.0, 0.0);
@@ -2345,6 +2357,11 @@ impl EditorApp {
         self.set_status("Opening the C# project...", 0);
     }
 
+    /// File > Build And Run: builds at the next frame (see [`EditorApp::request_build`]).
+    pub fn request_build_and_run(&mut self) {
+        self.build_pipeline.requested = Some(Box::new(|a: &mut EditorApp| a.build_and_run()));
+    }
+
     pub fn build_and_run(&mut self) {
         let out = {
             let mut ps = self.engine.settings_mut();
@@ -2353,9 +2370,11 @@ impl EditorApp {
             }
             PathBuf::from(&ps.build_output)
         };
-        let (ok, _msg) = self.build_player(&out);
+        let (ok, msg) = self.build_player(&out);
         let exe = self.build_pipeline.last_build_exe.clone();
-        if ok && !exe.as_os_str().is_empty() {
+        if !ok && msg == panels::build_pipeline::BUILD_CANCELLED {
+            self.set_status(&msg, 1);
+        } else if ok && !exe.as_os_str().is_empty() {
             if !zengine_platform::os::spawn_detached(&exe, &[]) {
                 platform::open_with_shell(&exe);
             }

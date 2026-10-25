@@ -22,14 +22,19 @@
 //! of `Library/AotBuild/GameAssembly.csproj` into `managed/GameAssembly.dll|.so`, with `rd.xml` directives for the
 //! generic instantiations the scripts' fields use; the build has no `dotnet/`, and `Library/ScriptAssemblies/` holds
 //! only the manifest.
+//!
+//! Progress: builds the UI asks for run before the next frame ([`EditorApp::request_build`]), so that the build
+//! window of `progress.rs` can draw frames of its own: the steps with their times, the file being copied, and Cancel,
+//! checked between files and steps (it kills a running `dotnet publish`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 use std::time::{Instant, SystemTime};
 
 use serde_json::{Map, json};
 use zengine_assets::AssetType;
-use zengine_core::{Json, log, log_error, log_info};
+use zengine_core::{Json, log, log_error, log_info, log_warn};
 use zengine_math::Vec2;
 
 use crate::app::{Dialog, EditorApp};
@@ -146,12 +151,33 @@ impl BuildReport {
     }
 }
 
+/// The error of a build the user cancelled.
+pub const BUILD_CANCELLED: &str = "Build cancelled";
+
+/// The steps of a build in order, with their weights in the progress bar (rough shares of a first build's time).
+const BUILD_STEPS: [(&str, f32); 11] = [
+    ("Validate and compile editor scripts", 10.0),
+    ("Pre-process callbacks", 1.0),
+    ("Copy engine", 8.0),
+    ("Import textures", 10.0),
+    ("Compile shaders", 20.0),
+    ("Copy content", 20.0),
+    ("Compile player scripts", 12.0),
+    ("NativeAOT compile", 60.0),
+    ("Finalize", 3.0),
+    ("Pack tar.gz", 6.0),
+    ("Post-process callbacks", 1.0),
+];
+
 #[derive(Default)]
 pub struct State {
     pub last_build: BuildReport,
     pub last_build_loaded: bool,
     /// The executable of the last successful build (Build And Run starts it).
     pub last_build_exe: PathBuf,
+    /// A build asked for by the UI, run at the start of the next frame (between frames, where its progress window
+    /// can be drawn).
+    pub requested: Option<Box<dyn FnOnce(&mut EditorApp)>>,
 }
 
 /// The player executable's file name on this platform.
@@ -312,6 +338,37 @@ fn aot_project(rid: &str, zengine: &Path, scripts: &[PathBuf], rd_xml: bool, dev
     )
 }
 
+/// Runs `cmd` to the end like `Command::output`, calling `tick` every 30 ms meanwhile (the progress window); None when
+/// `tick` returned true (cancel): the process is killed.
+fn output_polled(cmd: &mut std::process::Command, tick: &mut dyn FnMut() -> bool) -> std::io::Result<Option<Output>> {
+    use std::io::Read;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let pipe = |p: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut v);
+            }
+            v
+        })
+    };
+    let stdout = pipe(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let stderr = pipe(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout.join().unwrap_or_default();
+            let stderr = stderr.join().unwrap_or_default();
+            return Ok(Some(Output { status, stdout, stderr }));
+        }
+        if tick() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 /// Compiles ZEngine and the script assemblies with NativeAOT (`dotnet publish` in `dir`, with `dir/rd.xml` when it
 /// is there): the game library and, in development builds, its symbols, as (file, name in `managed/`).
 fn publish_aot(
@@ -320,6 +377,7 @@ fn publish_aot(
     scripts: &[PathBuf],
     dir: &Path,
     development: bool,
+    tick: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let dotnet = dotnet_sdk().ok_or(
         "NativeAOT needs the .NET 10 SDK (https://dot.net), and the platform linker: Visual Studio's \"Desktop \
@@ -347,7 +405,8 @@ fn publish_aot(
         }
     }
     log_info!("Build: NativeAOT compile ({} publish {})", dotnet.display(), project.display());
-    let out = cmd.output().map_err(|e| format!("Cannot run {}: {e}", dotnet.display()))?;
+    let out = output_polled(&mut cmd, tick).map_err(|e| format!("Cannot run {}: {e}", dotnet.display()))?;
+    let Some(out) = out else { return Err(BUILD_CANCELLED.into()) };
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let lib =
         if target == Target::Windows { zengine_script::AOT_LIBRARY_WINDOWS } else { zengine_script::AOT_LIBRARY_LINUX };
@@ -555,12 +614,54 @@ impl EditorApp {
             r.success = false;
             r.error = msg;
             r.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            log_error!("Build failed: {}", r.error);
+            if r.error == BUILD_CANCELLED {
+                log_warn!("{BUILD_CANCELLED}");
+            } else {
+                log_error!("Build failed: {}", r.error);
+            }
             r
         };
         if self.prefs.console_clear_on_build {
             log::clear();
         }
+        // The steps for the progress window (the same choices as below; a bad choice fails at once anyway).
+        {
+            let s = e.settings();
+            let target = match self.args.build_target.as_str() {
+                "linux" => Target::Linux,
+                "windows" => Target::Windows,
+                _ => Target::from_index(s.build_target),
+            };
+            let aot = match self.args.scripting_backend.as_str() {
+                "aot" => true,
+                "coreclr" => false,
+                _ => s.scripting_backend == 1,
+            };
+            let server = s.server_build || self.args.server_build;
+            let title = format!("Building the {} player", target.name());
+            drop(s);
+            self.set_progress_title(&title);
+            let plan: Vec<(&str, f32)> = BUILD_STEPS
+                .iter()
+                .copied()
+                .filter(|(name, _)| match *name {
+                    "Import textures" | "Compile shaders" => !server,
+                    "NativeAOT compile" => aot,
+                    "Pack tar.gz" => target == Target::Linux && !cfg!(unix),
+                    _ => true,
+                })
+                .collect();
+            self.set_progress_steps(&plan);
+        }
+        // Reports the step to the progress window; a cancel there ends the build.
+        macro_rules! progress {
+            ($step:expr, $fraction:expr, $detail:expr) => {
+                if self.report_progress($step, $fraction, $detail) {
+                    return fail(r, BUILD_CANCELLED.into());
+                }
+            };
+        }
+        progress!("Validate and compile editor scripts", 0.0, "");
 
         // ---- validate ----
         // The player reads the copied ProjectSettings.json, so Build Settings edits must be on disk first.
@@ -625,6 +726,7 @@ impl EditorApp {
             return fail(r, format!("Script compilation failed:\n{diag}"));
         }
         step(&mut r, "Validate and compile editor scripts", &mut step_start);
+        progress!("Pre-process callbacks", 0.0, "");
 
         // ---- pre-process callbacks ([IPreprocessBuildWithReport]) ----
         let pre = json!({"cmd": "buildCallback", "phase": "pre", "report": r.to_json()});
@@ -643,6 +745,7 @@ impl EditorApp {
             }
         }
         step(&mut r, "Pre-process callbacks", &mut step_start);
+        progress!("Copy engine", 0.0, "");
 
         if let Err(err) = std::fs::create_dir_all(out_dir) {
             return fail(r, format!("Cannot create output folder: {err}"));
@@ -779,7 +882,8 @@ impl EditorApp {
         match &support.dotnet {
             _ if aot => {}
             Ok(files) => {
-                for (f, rel) in files {
+                for (i, (f, rel)) in files.iter().enumerate() {
+                    progress!("Copy engine", 0.3 + 0.7 * i as f32 / files.len() as f32, rel);
                     put(&mut r, f, &format!("dotnet/{rel}"));
                 }
             }
@@ -797,6 +901,7 @@ impl EditorApp {
 
         // ---- texture import cache: every texture decoded (and compressed) now, so the player loads ready data ----
         if !server {
+            progress!("Import textures", 0.0, "");
             let mut db = self.db();
             let textures: Vec<String> =
                 db.all().iter().filter(|x| x.asset_type == AssetType::Texture).map(|x| x.guid.to_string()).collect();
@@ -806,6 +911,7 @@ impl EditorApp {
                 log_info!("Build: imported {decoded} texture(s) into the cache");
             }
             step(&mut r, "Import textures", &mut step_start);
+            progress!("Compile shaders", 0.0, "Built-in programs, material variants and compute kernels");
 
             // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
             // kernels, compiled into Library/ShaderCache so that the player does not run DXC for them (the variants
@@ -856,14 +962,18 @@ impl EditorApp {
         }
 
         // ---- content (everything under Assets but script sources and assembly definitions) ----
+        progress!("Copy content", 0.0, "");
         let root = self.project_root.clone();
         let is_script = |p: &Path| matches!(inner_ext(p).as_str(), ".cs" | ".asmdef" | ".asmref");
         let (files, err) = walk_files(&root.join("Assets"));
-        for f in files {
-            if is_script(&f) || server_skips(&f) {
+        let n = files.len().max(1) as f32;
+        for (i, f) in files.iter().enumerate() {
+            if is_script(f) || server_skips(f) {
                 continue;
             }
-            put(&mut r, &f, &rel_path(&f, &root));
+            let rel = rel_path(f, &root);
+            progress!("Copy content", 0.6 * i as f32 / n, &rel);
+            put(&mut r, f, &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -874,6 +984,7 @@ impl EditorApp {
         }
         // Package contents go to Packages/<name>/ (the player finds them there through their package.json).
         for (name, dir) in zengine_project::PackageManager::read_mounts(&root) {
+            progress!("Copy content", 0.6, &format!("Packages/{name}"));
             let (files, err) = walk_files(&dir);
             for f in files {
                 let rel = rel_path(&f, &dir);
@@ -892,11 +1003,14 @@ impl EditorApp {
         }
         // Artifacts of imported assets (texture cache, ScriptedImporter output): the player loads them as they are.
         let (files, err) = walk_files(&root.join("Library").join("Imported"));
-        for f in files {
+        let n = files.len().max(1) as f32;
+        for (i, f) in files.iter().enumerate() {
             if server && f.file_name().is_some_and(|n| n == "texture.ptex") {
                 continue; // servers draw nothing
             }
-            put(&mut r, &f, &rel_path(&f, &root));
+            let rel = rel_path(f, &root);
+            progress!("Copy content", 0.8 + 0.2 * i as f32 / n, &rel);
+            put(&mut r, f, &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -910,6 +1024,7 @@ impl EditorApp {
             }
         }
         step(&mut r, "Copy content", &mut step_start);
+        progress!("Compile player scripts", 0.0, "C# (Roslyn), without ZENGINE_EDITOR");
 
         // ---- scripts for the player (no ZENGINE_EDITOR, editor-only assemblies left out, optimized) ----
         // NativeAOT compiles them in Library/AotBuild; only their manifest goes into the build.
@@ -967,6 +1082,7 @@ impl EditorApp {
 
         // ---- NativeAOT: ZEngine and the script assemblies compiled into managed/GameAssembly.dll|.so ----
         if aot {
+            progress!("NativeAOT compile", 0.0, "dotnet publish (this can take a few minutes)");
             // Runtime directives: reflection there sees only the generic instantiations named ahead of time.
             let rd = aot_dir.join("rd.xml");
             let _ = std::fs::remove_file(&rd);
@@ -978,7 +1094,13 @@ impl EditorApp {
                     r.warnings.push(format!("NativeAOT: no runtime directives for the scripts' generic types ({err})"));
                 }
             }
-            match publish_aot(target, &aot_zengine, &aot_scripts, &aot_dir, development) {
+            // dotnet publish reports no progress: the bar moves towards the end of the step as time passes.
+            let started = Instant::now();
+            let mut tick = || {
+                let t = started.elapsed().as_secs_f32();
+                self.report_progress("NativeAOT compile", 0.95 * (1.0 - (-t / 60.0).exp()), "")
+            };
+            match publish_aot(target, &aot_zengine, &aot_scripts, &aot_dir, development, &mut tick) {
                 Ok(files) => {
                     for (src, name) in files {
                         let rel = format!("managed/{name}");
@@ -992,6 +1114,7 @@ impl EditorApp {
             step(&mut r, "NativeAOT compile", &mut step_start);
         }
 
+        progress!("Finalize", 0.0, "");
         // ---- incremental: files of earlier builds that are not part of this one are removed (Logs stay) ----
         // Skipped when a copy walk stopped early: files of the previous build may still be valid.
         if copy_ok {
@@ -1030,6 +1153,7 @@ impl EditorApp {
         }
         // Windows file systems do not keep the executable bit: a Linux build goes to Linux as a tar.gz with it.
         if target == Target::Linux && !cfg!(unix) {
+            progress!("Pack tar.gz", 0.0, "");
             match write_tar_gz(out_dir, &written, &executables) {
                 Ok(archive) => {
                     log_info!("Build: packed into {}", archive.display());
@@ -1048,6 +1172,7 @@ impl EditorApp {
             if target == Target::host() { out_dir.join(&exe_name) } else { PathBuf::new() };
 
         // ---- post-process callbacks ([IPostprocessBuildWithReport]) ----
+        progress!("Post-process callbacks", 0.0, "");
         let post = json!({"cmd": "buildCallback", "phase": "post", "report": r.to_json()});
         let hook = self.with_scripts_renderer(|_| e.scripts().call(&post));
         if hook.is_object() {
@@ -1060,6 +1185,7 @@ impl EditorApp {
             );
         }
         step(&mut r, "Post-process callbacks", &mut step_start);
+        self.report_progress("Done", 1.0, "");
         r.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         log_info!(
             "Build succeeded: {} files ({} copied, {} up to date, {} removed), {:.1} MB in {:.0} ms",
@@ -1077,7 +1203,9 @@ impl EditorApp {
     /// Library/LastBuildReport.json.
     pub fn build_player(&mut self, out_dir: &Path) -> (bool, String) {
         let development = self.engine.settings().development_build || self.args.development_build;
+        self.begin_progress("Building the player", &out_dir.to_string_lossy(), false, true);
         let report = self.run_build(out_dir, development);
+        self.end_progress();
         let lib = self.project_root.join("Library");
         let _ = std::fs::create_dir_all(&lib);
         let _ = zengine_core::files::write_text_file(
@@ -1103,11 +1231,40 @@ impl EditorApp {
         (true, msg)
     }
 
-    /// The Build Player dialog's Build button: builds into `path_buf` and shows the result in the dialog.
+    /// Build Settings' Build / Build And Run: builds into the output folder of the settings at the next frame.
+    pub fn request_build(&mut self, run: bool) {
+        self.build_pipeline.requested = Some(Box::new(move |a: &mut EditorApp| {
+            let out = PathBuf::from(&a.engine.settings().build_output);
+            let (ok, err) = a.build_player(&out);
+            match (ok, err == BUILD_CANCELLED) {
+                (true, _) => a.set_status("Build succeeded", 0),
+                (false, true) => a.set_status(BUILD_CANCELLED, 1),
+                (false, false) => a.set_status("Build failed — see the report", 2),
+            }
+            let exe = a.build_pipeline.last_build_exe.clone();
+            if ok && run && !exe.as_os_str().is_empty() {
+                platform::open_with_shell(&exe);
+            }
+        }));
+    }
+
+    /// Runs the build [`EditorApp::request_build`] asked for (called before a frame starts).
+    pub fn run_requested_build(&mut self) {
+        if let Some(build) = self.build_pipeline.requested.take() {
+            build(self);
+        }
+    }
+
+    /// The Build Player dialog's Build button: builds at the next frame.
+    pub fn request_build_from_dialog(&mut self) {
+        self.build_pipeline.requested = Some(Box::new(|a: &mut EditorApp| a.build_from_dialog()));
+    }
+
+    /// Builds into `path_buf` and shows the result in the Build Player dialog.
     pub fn build_from_dialog(&mut self) {
         let out = PathBuf::from(&self.path_buf);
         let (ok, msg) = self.build_player(&out);
-        self.dialog_text = if ok { msg } else { format!("Build FAILED\n\n{msg}") };
+        self.dialog_text = if ok || msg == BUILD_CANCELLED { msg } else { format!("Build FAILED\n\n{msg}") };
         if ok {
             self.set_status("Build succeeded", 0);
         }
@@ -1117,7 +1274,7 @@ impl EditorApp {
     pub fn draw_build_window(&mut self) {
         self.dock_window(
             "Build Settings",
-            Vec2::new(620.0, 560.0),
+            Vec2::new(900.0, 640.0),
             |a| &mut a.show.build,
             |app| app.toolkit_window("Build Settings", |f, app| app.build_build_settings_ui(f), None, 0.0, 0.0),
         );

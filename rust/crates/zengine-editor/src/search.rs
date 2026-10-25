@@ -42,15 +42,18 @@ impl Default for SearchState {
     }
 }
 
-const SETTINGS_SECTIONS: [&str; 9] = [
+const SETTINGS_SECTIONS: [&str; 12] = [
     "Player",
-    "Audio",
     "Editor",
+    "Script Execution Order",
+    "Audio",
+    "Graphics",
+    "Quality",
+    "Physics",
+    "Time",
+    "Tags & Layers",
     "Tags",
     "Sorting Layers",
-    "Navigation Areas",
-    "Script Execution Order",
-    "Physics & Time",
     "Layers & Collision Matrix",
 ];
 

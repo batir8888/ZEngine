@@ -1406,8 +1406,8 @@ Lock/Unlock (Git LFS). «Create Repository Here» создаёт репозит�
 
 ## Слои и физика
 
-Имена слоёв и матрица столкновений — в Project Settings → *Layers & Collision Matrix*; гравитация и шаг
-физики — в *Physics & Time*. Запросы принимают маску слоёв (`1 << layer`) и флаг учёта триггеров.
+Имена слоёв — в Project Settings → *Tags & Layers*, гравитация и матрица столкновений — в *Physics*, шаг
+физики — в *Time*. Запросы принимают маску слоёв (`1 << layer`) и флаг учёта триггеров.
 
 Варианты `*All` возвращают все объекты на пути (ближайшее попадание на объект, по возрастанию расстояния, не более
 256), `*NonAlloc` заполняют переданный массив. `RaycastBatch` выполняет набор лучей за один вызов и пишет
@@ -1450,7 +1450,7 @@ public class Digger : MonoBehaviour
 Collider2D**, суставы `*Joint2D` и эффекторы `*Effector2D`. Коллайдеры без Rigidbody2D — статические; коллайдеры
 дочерних объектов без собственного тела входят в тело родителя. Эффектор работает с коллайдером своего объекта,
 отмеченным *Used By Effector* (Area/Point/Buoyancy — триггер, Surface/Platform — обычный коллайдер). Гравитация 2D —
-Project Settings → *Physics & Time*, матрица слоёв общая с 3D.
+Project Settings → *Physics*, матрица слоёв общая с 3D.
 
 ```csharp
 public class Jumper : MonoBehaviour

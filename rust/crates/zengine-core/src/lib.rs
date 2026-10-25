@@ -6,6 +6,7 @@ pub mod base64;
 pub mod files;
 mod guid;
 pub mod log;
+pub mod progress;
 
 pub use guid::Guid;
 pub use log::{LogEntry, LogLevel};

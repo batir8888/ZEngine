@@ -19,10 +19,31 @@ use crate::app::EditorApp;
 use crate::form::{Form, Queue, row_index};
 use crate::{icons, platform};
 
-use super::build_pipeline::BuildReport;
+use super::build_pipeline::{BuildReport, Target};
+
+/// The platforms of Build Settings, by `ProjectSettings::build_target`.
+const PLATFORMS: [&str; 2] = ["Windows x64", "Linux x64"];
 
 const ASSET_TOOLS_USS: &str = r#"
-.bs-scenes { height: 160px; flex-shrink: 0; margin: 2px 4px; border-width: 1px; border-color: #232323; background-color: #282828; border-radius: 3px; }
+.bs-scenes { height: 132px; flex-shrink: 0; margin: 0 0 4px 0; border-width: 1px; border-color: #232323; background-color: #262626; border-radius: 4px; }
+.bs-scene { min-height: 22px; padding: 0 2px; }
+.bs-scene:hover { background-color: #303030; }
+.bs-empty { color: #7E7E7E; padding: 8px; -unity-text-align: middle-center; }
+.bs-group-head { margin: 0; }
+.bs-group-head .st-group__title { padding-bottom: 4px; }
+.bs-result { margin: 0 0 4px 0; }
+.bs-badge { padding: 1px 8px; border-radius: 9px; -unity-font-style: bold; margin: 0 8px 0 0; flex-shrink: 0; }
+.bs-badge--ok { background-color: #2B5536; color: #A4E8B5; }
+.bs-badge--fail { background-color: #6B2B2B; color: #FFB8B3; }
+.bs-error { padding: 4px 2px; }
+.bs-chips { flex-wrap: wrap; align-items: flex-start; margin: 4px 0 6px 0; }
+.bs-chip { background-color: #363636; border-radius: 5px; padding: 4px 10px; margin: 0 6px 4px 0; flex-shrink: 0; }
+.bs-chip__value { -unity-font-style: bold; color: #EDEDED; font-size: 15px; padding: 0; }
+.bs-chip__caption { color: #8C8C8C; font-size: 11px; padding: 0; }
+.bs-step { flex-direction: row; align-items: center; min-height: 20px; flex-shrink: 0; }
+.bs-step__name { width: 220px; flex-shrink: 0; padding: 0 4px 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bs-step .unity-progress-bar { flex-grow: 1; flex-shrink: 1; margin: 1px 6px 1px 0; }
+.bs-size { width: 80px; flex-shrink: 0; -unity-text-align: middle-right; color: #A8A8A8; padding-right: 4px; }
 .bs-scenes--drop { border-color: #3A79BB; background-color: #22314B; }
 .bs-missing { color: #FF7B76; }
 .bs-index { width: 30px; color: #8A8A8A; -unity-text-align: middle-right; padding-right: 6px; }
@@ -32,7 +53,6 @@ const ASSET_TOOLS_USS: &str = r#"
 .bs-actions { justify-content: flex-end; margin-top: 6px; }
 .bs-actions > .unity-button { min-width: 96px; min-height: 22px; }
 .ed-check-row .unity-toggle { margin: 0 2px 0 4px; flex-grow: 0; }
-.bs-cat .unity-progress-bar { width: 220px; flex-grow: 0; margin: 1px 6px 1px 4px; }
 .pkg-status-0 { color: #7BD88F; }
 .pkg-status-1 { color: #FFCC59; }
 .pkg-status-2 { color: #99BFFF; }
@@ -143,11 +163,129 @@ fn mem_key(it: &Json) -> String {
     format!("{}|{}", text(it, "category"), text(it, "id"))
 }
 
+/// A labelled bar (0..1) with `title` on it.
+fn bar(f: &mut Form<EditorApp>, frac: f32, title: &str) {
+    let bar = f.add(ProgressBar::new());
+    bar.kind().low_value.set(0.0);
+    bar.kind().high_value.set(1.0);
+    bar.set_value(frac.clamp(0.0, 1.0));
+    bar.set_title(title);
+}
+
+/// A "value / caption" tile of the build summary.
+fn chip(f: &mut Form<EditorApp>, value: &str, caption: &str) {
+    f.begin_box("bs-chip");
+    f.text(value, "bs-chip__value");
+    f.text(caption, "bs-chip__caption");
+    f.end();
+}
+
+fn duration_text(ms: f64) -> String {
+    if ms >= 60000.0 {
+        format!("{}m {:02}s", (ms / 60000.0) as i64, ((ms % 60000.0) / 1000.0) as i64)
+    } else if ms >= 1000.0 {
+        format!("{:.1} s", ms / 1000.0)
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+/// The Last Build card of Build Settings: result, summary tiles, time per step, size by category, largest files and
+/// warnings.
+fn build_report_card(b: &mut Form<EditorApp>, r: &BuildReport) {
+    super::settings_uitk::begin_group(b, "Last Build");
+    b.begin_row("bs-result");
+    if r.success {
+        b.text("Succeeded", "bs-badge bs-badge--ok");
+    } else {
+        b.text("Failed", "bs-badge bs-badge--fail");
+    }
+    let platform = PLATFORMS.iter().find(|p| r.platform.contains(&p[..5])).copied().unwrap_or(r.platform.as_str());
+    let what = [platform, r.scripting_backend.as_str(), if r.development { "development" } else { "" }]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    b.text(&if what.is_empty() { r.time.clone() } else { format!("{}  ·  {what}", r.time) }, "ed-cell--dim");
+    b.end();
+    if !r.success {
+        b.text(&r.error, "ed-error bs-error").set_style("white-space", "normal");
+    } else {
+        b.begin_row("bs-chips");
+        chip(b, &bytes(r.total_size as f64), "total size");
+        chip(b, &r.files.len().to_string(), "files");
+        chip(b, &duration_text(r.total_ms), "build time");
+        chip(b, &format!("{} / {} / {}", r.copied, r.skipped, r.removed), "copied / up to date / removed");
+        b.end();
+        if !r.output_path.is_empty() {
+            b.info("Output", {
+                let p = r.output_path.clone();
+                move |_| p.clone()
+            });
+        }
+    }
+    if r.shader_variants + r.stripped_variants > 0 {
+        b.info("Shader variants", {
+            let t = format!(
+                "{} precompiled, {} stripped (shader_feature keywords no material enables)",
+                r.shader_variants, r.stripped_variants
+            );
+            move |_| t.clone()
+        });
+    }
+    if !r.steps.is_empty() {
+        b.begin_section("Steps", false);
+        let total: f64 = r.steps.iter().map(|s| s.1).sum::<f64>().max(1.0);
+        for (name, ms) in &r.steps {
+            b.begin_row("bs-step");
+            b.text(name, "bs-step__name");
+            bar(b, (*ms / total) as f32, &duration_text(*ms));
+            b.end();
+        }
+        b.end();
+    }
+    if !r.files.is_empty() {
+        b.begin_section("Size by category", true);
+        let mut cats: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, cat, size) in &r.files {
+            *cats.entry(cat.clone()).or_default() += size;
+        }
+        let mut sorted: Vec<(String, u64)> = cats.into_iter().collect();
+        sorted.sort_by_key(|x| std::cmp::Reverse(x.1));
+        for (cat, size) in sorted {
+            let frac = if r.total_size > 0 { size as f32 / r.total_size as f32 } else { 0.0 };
+            b.begin_row("bs-step");
+            b.text(&cat, "bs-step__name");
+            bar(b, frac, &format!("{:.1}%", frac * 100.0));
+            b.text(&bytes(size as f64), "bs-size");
+            b.end();
+        }
+        b.end();
+        b.begin_section("Largest files", false);
+        for (path, _, size) in r.files.iter().take(15) {
+            b.begin_row("st-list-row");
+            b.text(path, "ed-cell ed-cell--grow");
+            b.text(&bytes(*size as f64), "bs-size");
+            b.end();
+        }
+        b.end();
+    }
+    if !r.warnings.is_empty() {
+        b.begin_section(&format!("Warnings ({})", r.warnings.len()), false);
+        for w in &r.warnings {
+            b.text(w, "ed-warn").set_style("white-space", "normal");
+        }
+        b.end();
+    }
+    b.end();
+}
+
 impl EditorApp {
     // ------------------------------------------------------------------ Build Settings
 
     pub fn build_build_settings_ui(&mut self, f: &mut Form<EditorApp>) {
         use_styles(f);
+        super::settings_uitk::use_settings_styles(f);
         // The player reads the copied ProjectSettings.json, so list edits are written to disk right away.
         let mut saved_key: Option<String> = None;
         f.on_sync(move |a| {
@@ -181,17 +319,80 @@ impl EditorApp {
             if s.build_output.is_empty() {
                 s.build_output = default_out(&s.product_name);
             }
+            if s.build_target != 0 && s.build_target != 1 {
+                s.build_target = if cfg!(windows) { 0 } else { 1 };
+            }
         });
-        f.begin_scroll("bs-root");
-        f.header("Scenes In Build");
+
+        f.begin_box("st-split bs-root");
+        // Platforms: the target of the build.
+        f.begin_box("st-side");
+        f.text("Platforms", "st-nav-group");
+        for (i, name) in PLATFORMS.iter().enumerate() {
+            let item = f.btn(name, move |a| a.engine.settings_mut().build_target = i as i32, "st-item");
+            f.on_sync(move |a| {
+                let on = a.engine.settings().build_target == i as i32;
+                if item.el().has_class("st-item--on") != on {
+                    item.el().enable_class("st-item--on", on);
+                }
+            });
+            if Target::from_index(i as i32) == Target::host() {
+                item.set_tooltip("This machine's platform");
+                item.set_text(&format!("{name}  (this PC)"));
+            }
+        }
+        f.end();
+
+        f.begin_box("st-main");
+        let page = f.begin_scroll("st-page");
+        super::settings_uitk::pad_page(page.el());
+        f.dyn_text(|a| PLATFORMS[a.engine.settings().build_target.clamp(0, 1) as usize].to_string(), "st-title");
+        f.dyn_text(
+            |a| {
+                let target = Target::from_index(a.engine.settings().build_target);
+                if target == Target::host() {
+                    format!("A {} player built on this machine.", target.name())
+                } else {
+                    format!(
+                        "A {} player made with players/{}/ next to the editor (its player, .NET runtime and shader \
+                         compiler).",
+                        target.name(),
+                        target.rid()
+                    )
+                }
+            },
+            "st-desc",
+        );
+
+        // Scenes in build.
+        f.begin_box("st-group");
+        f.begin_row("bs-group-head");
+        f.text("Scenes In Build", "st-group__title");
+        f.flex();
+        f.dyn_text(
+            |a| {
+                let s = a.engine.settings();
+                let on = s.build_scenes.iter().filter(|b| b.enabled).count();
+                match s.build_scenes.len() {
+                    0 => "No scenes".to_string(),
+                    n if n == on => format!("{n} scene(s)"),
+                    n => format!("{on} of {n} scenes"),
+                }
+            },
+            "ed-cell--dim",
+        );
+        f.end();
         let scenes = f.begin_scroll("bs-scenes");
         f.rebuilding(
             |a| build_scenes_key(a),
             |b, a| {
                 let list = a.engine.settings().build_scenes.clone();
+                if list.is_empty() {
+                    b.text("Drop scenes here from the Project panel.", "bs-empty");
+                }
                 let mut index = 0;
                 for (i, sc) in list.iter().enumerate() {
-                    b.begin_row("ed-check-row");
+                    b.begin_row("ed-check-row bs-scene");
                     b.bool(
                         "",
                         move |a| a.engine.settings().build_scenes.get(i).is_some_and(|s| s.enabled),
@@ -296,25 +497,10 @@ impl EditorApp {
         });
         f.note("Drag scenes here from the Project panel. Index 0 starts the game.").add_class("bs-hint");
         f.end();
+        f.end();
 
-        f.header("Player");
-        f.choice(
-            "Platform",
-            |_| vec!["Windows x64".into(), "Linux x64".into()],
-            |a| {
-                let mut s = a.engine.settings_mut();
-                if s.build_target != 0 && s.build_target != 1 {
-                    s.build_target = if cfg!(windows) { 0 } else { 1 };
-                }
-                s.build_target
-            },
-            |a, i| a.engine.settings_mut().build_target = i,
-        );
-        f.tip(
-            "A build for another platform takes its player, .NET runtime and shader compiler from players/<rid>/ next \
-             to the editor.\nA Linux build made on Windows is also packed into <output>.tar.gz (keeps the executable \
-             bit).",
-        );
+        // Player options.
+        super::settings_uitk::begin_group(f, "Player");
         f.choice(
             "Scripting Backend",
             |_| vec!["CoreCLR (JIT)".into(), "NativeAOT".into()],
@@ -327,6 +513,11 @@ impl EditorApp {
              Needs the .NET 10 SDK and the platform linker (Visual Studio C++ tools, clang or gcc), and builds for \
              this machine's OS only.",
         );
+        let aot_other = f.help("NativeAOT builds for this machine's OS only: use CoreCLR for this platform.", 2);
+        f.show_if(aot_other, |a| {
+            let s = a.engine.settings();
+            s.scripting_backend == 1 && Target::from_index(s.build_target) != Target::host()
+        });
         f.bool(
             "Development Build",
             |a| a.engine.settings().development_build,
@@ -342,9 +533,12 @@ impl EditorApp {
             "Headless player for game servers: no window, graphics or audio; textures, audio clips and fonts are left \
              out.\nScripts see ZENGINE_SERVER and Application.isBatchMode.",
         );
+        f.end();
+
+        super::settings_uitk::begin_group(f, "Output");
         f.begin_row("");
         f.text_in(
-            "Output",
+            "Folder",
             |a| a.engine.settings().build_output.clone(),
             |a, v| a.engine.settings_mut().build_output = v,
             true,
@@ -359,20 +553,17 @@ impl EditorApp {
             "",
         );
         f.end();
-        f.begin_row("bs-actions");
-        let do_build = |a: &mut EditorApp, run: bool| {
-            let out = std::path::PathBuf::from(&a.engine.settings().build_output);
-            let (ok, _) = a.build_player(&out);
-            a.set_status(if ok { "Build succeeded" } else { "Build failed — see the report" }, if ok { 0 } else { 2 });
-            let exe = a.build_pipeline.last_build_exe.clone();
-            if ok && run && !exe.as_os_str().is_empty() {
-                platform::open_with_shell(&exe);
-            }
-        };
-        let build = f.btn("Build", move |a| do_build(a, false), "");
-        f.enable_if(build, |a| a.editing());
-        let build_run = f.btn("Build And Run", move |a| do_build(a, true), "");
-        f.enable_if(build_run, |a| a.editing());
+        f.dyn_text(
+            |a| match Target::from_index(a.engine.settings().build_target) {
+                Target::Linux if !cfg!(unix) => {
+                    "Files of earlier builds that this one does not make are removed. A Linux build made here is also \
+                     packed into <folder>.tar.gz, which keeps the executable bit."
+                        .to_string()
+                }
+                _ => "Files of earlier builds that this one does not make are removed.".to_string(),
+            },
+            "ed-note",
+        );
         f.end();
 
         // Last build report.
@@ -386,74 +577,38 @@ impl EditorApp {
                 if r.time.is_empty() {
                     return;
                 }
-                b.header("Last Build");
-                if r.success {
-                    b.text(
-                        &format!(
-                            "Succeeded {} — {:.1} MB, {} files, {:.0} ms ({} copied, {} up to date, {} removed)",
-                            r.time,
-                            r.total_size as f64 / (1024.0 * 1024.0),
-                            r.files.len(),
-                            r.total_ms,
-                            r.copied,
-                            r.skipped,
-                            r.removed
-                        ),
-                        "ed-ok",
-                    );
-                } else {
-                    b.text(&format!("Failed {}: {}", r.time, r.error), "ed-error").set_style("white-space", "normal");
-                }
-                if r.shader_variants + r.stripped_variants > 0 {
-                    b.text(
-                        &format!(
-                            "Shader variants: {} precompiled, {} stripped (shader_feature keywords no material enables)",
-                            r.shader_variants, r.stripped_variants
-                        ),
-                        "",
-                    );
-                }
-                b.begin_section("Steps", false);
-                for (name, ms) in &r.steps {
-                    b.text(&format!("{ms:8.0} ms  {name}"), "");
-                }
-                b.end();
-                if !r.files.is_empty() {
-                    b.begin_section("Size by category", true);
-                    let mut cats: BTreeMap<String, u64> = BTreeMap::new();
-                    for (_, cat, size) in &r.files {
-                        *cats.entry(cat.clone()).or_default() += size;
-                    }
-                    let mut sorted: Vec<(String, u64)> = cats.into_iter().collect();
-                    sorted.sort_by_key(|x| std::cmp::Reverse(x.1));
-                    for (cat, size) in sorted {
-                        let frac = if r.total_size > 0 { size as f32 / r.total_size as f32 } else { 0.0 };
-                        b.begin_row("bs-cat");
-                        let bar = b.add(ProgressBar::new());
-                        bar.kind().low_value.set(0.0);
-                        bar.kind().high_value.set(1.0);
-                        bar.set_value(frac);
-                        bar.set_title(&format!("{:.1}%", frac * 100.0));
-                        b.text(&format!("{cat:<10} {:8.1} KB", size as f64 / 1024.0), "");
-                        b.end();
-                    }
-                    b.end();
-                    b.begin_section("Largest files", false);
-                    for (path, _, size) in r.files.iter().take(15) {
-                        b.text(&format!("{:10.1} KB  {path}", *size as f64 / 1024.0), "");
-                    }
-                    b.end();
-                }
-                if !r.warnings.is_empty() {
-                    b.begin_section("Warnings", false);
-                    for w in &r.warnings {
-                        b.text(w, "ed-warn").set_style("white-space", "normal");
-                    }
-                    b.end();
-                }
+                build_report_card(b, &r);
             },
             "",
         );
+        f.end(); // page
+        f.end(); // main
+        f.end(); // split
+
+        f.begin_box("ed-footer st-footer");
+        f.dyn_text(
+            |a| {
+                let s = a.engine.settings();
+                let backend = if s.scripting_backend == 1 { "NativeAOT" } else { "CoreCLR" };
+                let kind = if s.server_build {
+                    "server"
+                } else if s.development_build {
+                    "development"
+                } else {
+                    "release"
+                };
+                format!("{}, {backend}, {kind}", PLATFORMS[s.build_target.clamp(0, 1) as usize])
+            },
+            "st-status",
+        );
+        f.flex();
+        let build = f.btn("Build", |a| a.request_build(false), "");
+        f.enable_if(build, |a| a.editing());
+        let build_run = f.btn("Build And Run", |a| a.request_build(true), "st-primary");
+        f.enable_if(build_run, |a| {
+            a.editing() && Target::from_index(a.engine.settings().build_target) == Target::host()
+        });
+        f.tip("Builds, then starts the game (builds for this machine's platform only)");
         f.end();
     }
 
