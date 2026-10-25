@@ -4,6 +4,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 #pragma warning disable CS8981 // the lowercase type name math, as in Unity.Mathematics
 namespace ZEngine
@@ -18,7 +19,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float abs(float x) => MathF.Abs(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 abs(float2 x) => new float2(MathF.Abs(x.x), MathF.Abs(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 abs(float3 x) => new float3(MathF.Abs(x.x), MathF.Abs(x.y), MathF.Abs(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 abs(float4 x) => new float4(MathF.Abs(x.x), MathF.Abs(x.y), MathF.Abs(x.z), MathF.Abs(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 abs(float4 x) => F(Vector128.Abs(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double abs(double x) => Math.Abs(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 abs(double2 x) => new double2(Math.Abs(x.x), Math.Abs(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 abs(double3 x) => new double3(Math.Abs(x.x), Math.Abs(x.y), Math.Abs(x.z));
@@ -106,7 +107,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float sqrt(float x) => MathF.Sqrt(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 sqrt(float2 x) => new float2(MathF.Sqrt(x.x), MathF.Sqrt(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 sqrt(float3 x) => new float3(MathF.Sqrt(x.x), MathF.Sqrt(x.y), MathF.Sqrt(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 sqrt(float4 x) => new float4(MathF.Sqrt(x.x), MathF.Sqrt(x.y), MathF.Sqrt(x.z), MathF.Sqrt(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 sqrt(float4 x) => F(Vector128.Sqrt(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double sqrt(double x) => Math.Sqrt(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 sqrt(double2 x) => new double2(Math.Sqrt(x.x), Math.Sqrt(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 sqrt(double3 x) => new double3(Math.Sqrt(x.x), Math.Sqrt(x.y), Math.Sqrt(x.z));
@@ -114,7 +115,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float rsqrt(float x) => 1f / MathF.Sqrt(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 rsqrt(float2 x) => new float2(1f / MathF.Sqrt(x.x), 1f / MathF.Sqrt(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 rsqrt(float3 x) => new float3(1f / MathF.Sqrt(x.x), 1f / MathF.Sqrt(x.y), 1f / MathF.Sqrt(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 rsqrt(float4 x) => new float4(1f / MathF.Sqrt(x.x), 1f / MathF.Sqrt(x.y), 1f / MathF.Sqrt(x.z), 1f / MathF.Sqrt(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 rsqrt(float4 x) => F(Vector128<float>.One / Vector128.Sqrt(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double rsqrt(double x) => 1.0 / Math.Sqrt(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 rsqrt(double2 x) => new double2(1.0 / Math.Sqrt(x.x), 1.0 / Math.Sqrt(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 rsqrt(double3 x) => new double3(1.0 / Math.Sqrt(x.x), 1.0 / Math.Sqrt(x.y), 1.0 / Math.Sqrt(x.z));
@@ -122,7 +123,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float rcp(float x) => 1f / x;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 rcp(float2 x) => new float2(1f / x.x, 1f / x.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 rcp(float3 x) => new float3(1f / x.x, 1f / x.y, 1f / x.z);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 rcp(float4 x) => new float4(1f / x.x, 1f / x.y, 1f / x.z, 1f / x.w);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 rcp(float4 x) => F(Vector128<float>.One / V(x));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double rcp(double x) => 1.0 / x;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 rcp(double2 x) => new double2(1.0 / x.x, 1.0 / x.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 rcp(double3 x) => new double3(1.0 / x.x, 1.0 / x.y, 1.0 / x.z);
@@ -186,7 +187,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float floor(float x) => MathF.Floor(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 floor(float2 x) => new float2(MathF.Floor(x.x), MathF.Floor(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 floor(float3 x) => new float3(MathF.Floor(x.x), MathF.Floor(x.y), MathF.Floor(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 floor(float4 x) => new float4(MathF.Floor(x.x), MathF.Floor(x.y), MathF.Floor(x.z), MathF.Floor(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 floor(float4 x) => F(Vector128.Floor(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double floor(double x) => Math.Floor(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 floor(double2 x) => new double2(Math.Floor(x.x), Math.Floor(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 floor(double3 x) => new double3(Math.Floor(x.x), Math.Floor(x.y), Math.Floor(x.z));
@@ -194,7 +195,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float ceil(float x) => MathF.Ceiling(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 ceil(float2 x) => new float2(MathF.Ceiling(x.x), MathF.Ceiling(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 ceil(float3 x) => new float3(MathF.Ceiling(x.x), MathF.Ceiling(x.y), MathF.Ceiling(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 ceil(float4 x) => new float4(MathF.Ceiling(x.x), MathF.Ceiling(x.y), MathF.Ceiling(x.z), MathF.Ceiling(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 ceil(float4 x) => F(Vector128.Ceiling(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double ceil(double x) => Math.Ceiling(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 ceil(double2 x) => new double2(Math.Ceiling(x.x), Math.Ceiling(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 ceil(double3 x) => new double3(Math.Ceiling(x.x), Math.Ceiling(x.y), Math.Ceiling(x.z));
@@ -202,7 +203,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float round(float x) => MathF.Round(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 round(float2 x) => new float2(MathF.Round(x.x), MathF.Round(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 round(float3 x) => new float3(MathF.Round(x.x), MathF.Round(x.y), MathF.Round(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 round(float4 x) => new float4(MathF.Round(x.x), MathF.Round(x.y), MathF.Round(x.z), MathF.Round(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 round(float4 x) => F(Vector128.Round(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double round(double x) => Math.Round(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 round(double2 x) => new double2(Math.Round(x.x), Math.Round(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 round(double3 x) => new double3(Math.Round(x.x), Math.Round(x.y), Math.Round(x.z));
@@ -210,7 +211,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float trunc(float x) => MathF.Truncate(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 trunc(float2 x) => new float2(MathF.Truncate(x.x), MathF.Truncate(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 trunc(float3 x) => new float3(MathF.Truncate(x.x), MathF.Truncate(x.y), MathF.Truncate(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 trunc(float4 x) => new float4(MathF.Truncate(x.x), MathF.Truncate(x.y), MathF.Truncate(x.z), MathF.Truncate(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 trunc(float4 x) => F(Vector128.Truncate(V(x)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double trunc(double x) => Math.Truncate(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 trunc(double2 x) => new double2(Math.Truncate(x.x), Math.Truncate(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 trunc(double3 x) => new double3(Math.Truncate(x.x), Math.Truncate(x.y), Math.Truncate(x.z));
@@ -218,7 +219,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float frac(float x) => x - MathF.Floor(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 frac(float2 x) => new float2(x.x - MathF.Floor(x.x), x.y - MathF.Floor(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 frac(float3 x) => new float3(x.x - MathF.Floor(x.x), x.y - MathF.Floor(x.y), x.z - MathF.Floor(x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 frac(float4 x) => new float4(x.x - MathF.Floor(x.x), x.y - MathF.Floor(x.y), x.z - MathF.Floor(x.z), x.w - MathF.Floor(x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 frac(float4 x) => x - floor(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double frac(double x) => x - Math.Floor(x);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 frac(double2 x) => new double2(x.x - Math.Floor(x.x), x.y - Math.Floor(x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 frac(double3 x) => new double3(x.x - Math.Floor(x.x), x.y - Math.Floor(x.y), x.z - Math.Floor(x.z));
@@ -242,7 +243,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float min(float x, float y) => float.IsNaN(y) || x < y ? x : y;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 min(float2 x, float2 y) => new float2(float.IsNaN(y.x) || x.x < y.x ? x.x : y.x, float.IsNaN(y.y) || x.y < y.y ? x.y : y.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 min(float3 x, float3 y) => new float3(float.IsNaN(y.x) || x.x < y.x ? x.x : y.x, float.IsNaN(y.y) || x.y < y.y ? x.y : y.y, float.IsNaN(y.z) || x.z < y.z ? x.z : y.z);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 min(float4 x, float4 y) => new float4(float.IsNaN(y.x) || x.x < y.x ? x.x : y.x, float.IsNaN(y.y) || x.y < y.y ? x.y : y.y, float.IsNaN(y.z) || x.z < y.z ? x.z : y.z, float.IsNaN(y.w) || x.w < y.w ? x.w : y.w);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 min(float4 x, float4 y) => F(Vector128.ConditionalSelect(Vector128.LessThan(V(x), V(y)) | ~Vector128.Equals(V(y), V(y)), V(x), V(y)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double min(double x, double y) => double.IsNaN(y) || x < y ? x : y;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 min(double2 x, double2 y) => new double2(double.IsNaN(y.x) || x.x < y.x ? x.x : y.x, double.IsNaN(y.y) || x.y < y.y ? x.y : y.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 min(double3 x, double3 y) => new double3(double.IsNaN(y.x) || x.x < y.x ? x.x : y.x, double.IsNaN(y.y) || x.y < y.y ? x.y : y.y, double.IsNaN(y.z) || x.z < y.z ? x.z : y.z);
@@ -258,7 +259,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float max(float x, float y) => float.IsNaN(y) || x > y ? x : y;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 max(float2 x, float2 y) => new float2(float.IsNaN(y.x) || x.x > y.x ? x.x : y.x, float.IsNaN(y.y) || x.y > y.y ? x.y : y.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 max(float3 x, float3 y) => new float3(float.IsNaN(y.x) || x.x > y.x ? x.x : y.x, float.IsNaN(y.y) || x.y > y.y ? x.y : y.y, float.IsNaN(y.z) || x.z > y.z ? x.z : y.z);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 max(float4 x, float4 y) => new float4(float.IsNaN(y.x) || x.x > y.x ? x.x : y.x, float.IsNaN(y.y) || x.y > y.y ? x.y : y.y, float.IsNaN(y.z) || x.z > y.z ? x.z : y.z, float.IsNaN(y.w) || x.w > y.w ? x.w : y.w);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 max(float4 x, float4 y) => F(Vector128.ConditionalSelect(Vector128.GreaterThan(V(x), V(y)) | ~Vector128.Equals(V(y), V(y)), V(x), V(y)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double max(double x, double y) => double.IsNaN(y) || x > y ? x : y;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 max(double2 x, double2 y) => new double2(double.IsNaN(y.x) || x.x > y.x ? x.x : y.x, double.IsNaN(y.y) || x.y > y.y ? x.y : y.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 max(double3 x, double3 y) => new double3(double.IsNaN(y.x) || x.x > y.x ? x.x : y.x, double.IsNaN(y.y) || x.y > y.y ? x.y : y.y, double.IsNaN(y.z) || x.z > y.z ? x.z : y.z);
@@ -274,7 +275,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float clamp(float valueToClamp, float lowerBound, float upperBound) => max(lowerBound, min(upperBound, valueToClamp));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 clamp(float2 valueToClamp, float2 lowerBound, float2 upperBound) => new float2(max(lowerBound.x, min(upperBound.x, valueToClamp.x)), max(lowerBound.y, min(upperBound.y, valueToClamp.y)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 clamp(float3 valueToClamp, float3 lowerBound, float3 upperBound) => new float3(max(lowerBound.x, min(upperBound.x, valueToClamp.x)), max(lowerBound.y, min(upperBound.y, valueToClamp.y)), max(lowerBound.z, min(upperBound.z, valueToClamp.z)));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 clamp(float4 valueToClamp, float4 lowerBound, float4 upperBound) => new float4(max(lowerBound.x, min(upperBound.x, valueToClamp.x)), max(lowerBound.y, min(upperBound.y, valueToClamp.y)), max(lowerBound.z, min(upperBound.z, valueToClamp.z)), max(lowerBound.w, min(upperBound.w, valueToClamp.w)));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 clamp(float4 valueToClamp, float4 lowerBound, float4 upperBound) => max(lowerBound, min(upperBound, valueToClamp));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double clamp(double valueToClamp, double lowerBound, double upperBound) => max(lowerBound, min(upperBound, valueToClamp));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 clamp(double2 valueToClamp, double2 lowerBound, double2 upperBound) => new double2(max(lowerBound.x, min(upperBound.x, valueToClamp.x)), max(lowerBound.y, min(upperBound.y, valueToClamp.y)));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 clamp(double3 valueToClamp, double3 lowerBound, double3 upperBound) => new double3(max(lowerBound.x, min(upperBound.x, valueToClamp.x)), max(lowerBound.y, min(upperBound.y, valueToClamp.y)), max(lowerBound.z, min(upperBound.z, valueToClamp.z)));
@@ -282,7 +283,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float saturate(float x) => clamp(x, 0f, 1f);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 saturate(float2 x) => new float2(clamp(x.x, 0f, 1f), clamp(x.y, 0f, 1f));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 saturate(float3 x) => new float3(clamp(x.x, 0f, 1f), clamp(x.y, 0f, 1f), clamp(x.z, 0f, 1f));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 saturate(float4 x) => new float4(clamp(x.x, 0f, 1f), clamp(x.y, 0f, 1f), clamp(x.z, 0f, 1f), clamp(x.w, 0f, 1f));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 saturate(float4 x) => clamp(x, 0.0f, 1.0f);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double saturate(double x) => clamp(x, 0.0, 1.0);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 saturate(double2 x) => new double2(clamp(x.x, 0.0, 1.0), clamp(x.y, 0.0, 1.0));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 saturate(double3 x) => new double3(clamp(x.x, 0.0, 1.0), clamp(x.y, 0.0, 1.0), clamp(x.z, 0.0, 1.0));
@@ -290,21 +291,21 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float lerp(float start, float end, float t) => start + t * (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 lerp(float2 start, float2 end, float2 t) => new float2(start.x + t.x * (end.x - start.x), start.y + t.y * (end.y - start.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 lerp(float3 start, float3 end, float3 t) => new float3(start.x + t.x * (end.x - start.x), start.y + t.y * (end.y - start.y), start.z + t.z * (end.z - start.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 lerp(float4 start, float4 end, float4 t) => new float4(start.x + t.x * (end.x - start.x), start.y + t.y * (end.y - start.y), start.z + t.z * (end.z - start.z), start.w + t.w * (end.w - start.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 lerp(float4 start, float4 end, float4 t) => start + t * (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double lerp(double start, double end, double t) => start + t * (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 lerp(double2 start, double2 end, double2 t) => new double2(start.x + t.x * (end.x - start.x), start.y + t.y * (end.y - start.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 lerp(double3 start, double3 end, double3 t) => new double3(start.x + t.x * (end.x - start.x), start.y + t.y * (end.y - start.y), start.z + t.z * (end.z - start.z));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double4 lerp(double4 start, double4 end, double4 t) => new double4(start.x + t.x * (end.x - start.x), start.y + t.y * (end.y - start.y), start.z + t.z * (end.z - start.z), start.w + t.w * (end.w - start.w));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 lerp(float2 start, float2 end, float t) => new float2(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 lerp(float3 start, float3 end, float t) => new float3(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y), start.z + t * (end.z - start.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 lerp(float4 start, float4 end, float t) => new float4(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y), start.z + t * (end.z - start.z), start.w + t * (end.w - start.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 lerp(float4 start, float4 end, float t) => start + t * (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 lerp(double2 start, double2 end, double t) => new double2(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 lerp(double3 start, double3 end, double t) => new double3(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y), start.z + t * (end.z - start.z));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double4 lerp(double4 start, double4 end, double t) => new double4(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y), start.z + t * (end.z - start.z), start.w + t * (end.w - start.w));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float unlerp(float start, float end, float x) => (x - start) / (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 unlerp(float2 start, float2 end, float2 x) => new float2((x.x - start.x) / (end.x - start.x), (x.y - start.y) / (end.y - start.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 unlerp(float3 start, float3 end, float3 x) => new float3((x.x - start.x) / (end.x - start.x), (x.y - start.y) / (end.y - start.y), (x.z - start.z) / (end.z - start.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 unlerp(float4 start, float4 end, float4 x) => new float4((x.x - start.x) / (end.x - start.x), (x.y - start.y) / (end.y - start.y), (x.z - start.z) / (end.z - start.z), (x.w - start.w) / (end.w - start.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 unlerp(float4 start, float4 end, float4 x) => (x - start) / (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double unlerp(double start, double end, double x) => (x - start) / (end - start);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 unlerp(double2 start, double2 end, double2 x) => new double2((x.x - start.x) / (end.x - start.x), (x.y - start.y) / (end.y - start.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 unlerp(double3 start, double3 end, double3 x) => new double3((x.x - start.x) / (end.x - start.x), (x.y - start.y) / (end.y - start.y), (x.z - start.z) / (end.z - start.z));
@@ -312,7 +313,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float remap(float srcStart, float srcEnd, float dstStart, float dstEnd, float x) => dstStart + ((x - srcStart) / (srcEnd - srcStart)) * (dstEnd - dstStart);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 remap(float2 srcStart, float2 srcEnd, float2 dstStart, float2 dstEnd, float2 x) => new float2(dstStart.x + ((x.x - srcStart.x) / (srcEnd.x - srcStart.x)) * (dstEnd.x - dstStart.x), dstStart.y + ((x.y - srcStart.y) / (srcEnd.y - srcStart.y)) * (dstEnd.y - dstStart.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 remap(float3 srcStart, float3 srcEnd, float3 dstStart, float3 dstEnd, float3 x) => new float3(dstStart.x + ((x.x - srcStart.x) / (srcEnd.x - srcStart.x)) * (dstEnd.x - dstStart.x), dstStart.y + ((x.y - srcStart.y) / (srcEnd.y - srcStart.y)) * (dstEnd.y - dstStart.y), dstStart.z + ((x.z - srcStart.z) / (srcEnd.z - srcStart.z)) * (dstEnd.z - dstStart.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 remap(float4 srcStart, float4 srcEnd, float4 dstStart, float4 dstEnd, float4 x) => new float4(dstStart.x + ((x.x - srcStart.x) / (srcEnd.x - srcStart.x)) * (dstEnd.x - dstStart.x), dstStart.y + ((x.y - srcStart.y) / (srcEnd.y - srcStart.y)) * (dstEnd.y - dstStart.y), dstStart.z + ((x.z - srcStart.z) / (srcEnd.z - srcStart.z)) * (dstEnd.z - dstStart.z), dstStart.w + ((x.w - srcStart.w) / (srcEnd.w - srcStart.w)) * (dstEnd.w - dstStart.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 remap(float4 srcStart, float4 srcEnd, float4 dstStart, float4 dstEnd, float4 x) => dstStart + ((x - srcStart) / (srcEnd - srcStart)) * (dstEnd - dstStart);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double remap(double srcStart, double srcEnd, double dstStart, double dstEnd, double x) => dstStart + ((x - srcStart) / (srcEnd - srcStart)) * (dstEnd - dstStart);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 remap(double2 srcStart, double2 srcEnd, double2 dstStart, double2 dstEnd, double2 x) => new double2(dstStart.x + ((x.x - srcStart.x) / (srcEnd.x - srcStart.x)) * (dstEnd.x - dstStart.x), dstStart.y + ((x.y - srcStart.y) / (srcEnd.y - srcStart.y)) * (dstEnd.y - dstStart.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 remap(double3 srcStart, double3 srcEnd, double3 dstStart, double3 dstEnd, double3 x) => new double3(dstStart.x + ((x.x - srcStart.x) / (srcEnd.x - srcStart.x)) * (dstEnd.x - dstStart.x), dstStart.y + ((x.y - srcStart.y) / (srcEnd.y - srcStart.y)) * (dstEnd.y - dstStart.y), dstStart.z + ((x.z - srcStart.z) / (srcEnd.z - srcStart.z)) * (dstEnd.z - dstStart.z));
@@ -328,7 +329,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float mad(float mulA, float mulB, float addC) => mulA * mulB + addC;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 mad(float2 mulA, float2 mulB, float2 addC) => new float2(mulA.x * mulB.x + addC.x, mulA.y * mulB.y + addC.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 mad(float3 mulA, float3 mulB, float3 addC) => new float3(mulA.x * mulB.x + addC.x, mulA.y * mulB.y + addC.y, mulA.z * mulB.z + addC.z);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 mad(float4 mulA, float4 mulB, float4 addC) => new float4(mulA.x * mulB.x + addC.x, mulA.y * mulB.y + addC.y, mulA.z * mulB.z + addC.z, mulA.w * mulB.w + addC.w);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 mad(float4 mulA, float4 mulB, float4 addC) => mulA * mulB + addC;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double mad(double mulA, double mulB, double addC) => mulA * mulB + addC;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 mad(double2 mulA, double2 mulB, double2 addC) => new double2(mulA.x * mulB.x + addC.x, mulA.y * mulB.y + addC.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 mad(double3 mulA, double3 mulB, double3 addC) => new double3(mulA.x * mulB.x + addC.x, mulA.y * mulB.y + addC.y, mulA.z * mulB.z + addC.z);
@@ -337,14 +338,14 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double smoothstep(double xMin, double xMax, double x) { double t = saturate((x - xMin) / (xMax - xMin)); return t * t * (3.0 - (2.0 * t)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 smoothstep(float2 xMin, float2 xMax, float2 x) => new float2(smoothstep(xMin.x, xMax.x, x.x), smoothstep(xMin.y, xMax.y, x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 smoothstep(float3 xMin, float3 xMax, float3 x) => new float3(smoothstep(xMin.x, xMax.x, x.x), smoothstep(xMin.y, xMax.y, x.y), smoothstep(xMin.z, xMax.z, x.z));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 smoothstep(float4 xMin, float4 xMax, float4 x) => new float4(smoothstep(xMin.x, xMax.x, x.x), smoothstep(xMin.y, xMax.y, x.y), smoothstep(xMin.z, xMax.z, x.z), smoothstep(xMin.w, xMax.w, x.w));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 smoothstep(float4 xMin, float4 xMax, float4 x) { float4 t = saturate((x - xMin) / (xMax - xMin)); return t * t * (3.0f - (2.0f * t)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 smoothstep(double2 xMin, double2 xMax, double2 x) => new double2(smoothstep(xMin.x, xMax.x, x.x), smoothstep(xMin.y, xMax.y, x.y));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 smoothstep(double3 xMin, double3 xMax, double3 x) => new double3(smoothstep(xMin.x, xMax.x, x.x), smoothstep(xMin.y, xMax.y, x.y), smoothstep(xMin.z, xMax.z, x.z));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double4 smoothstep(double4 xMin, double4 xMax, double4 x) => new double4(smoothstep(xMin.x, xMax.x, x.x), smoothstep(xMin.y, xMax.y, x.y), smoothstep(xMin.z, xMax.z, x.z), smoothstep(xMin.w, xMax.w, x.w));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float step(float threshold, float x) => x >= threshold ? 1f : 0f;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 step(float2 threshold, float2 x) => new float2(x.x >= threshold.x ? 1f : 0f, x.y >= threshold.y ? 1f : 0f);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 step(float3 threshold, float3 x) => new float3(x.x >= threshold.x ? 1f : 0f, x.y >= threshold.y ? 1f : 0f, x.z >= threshold.z ? 1f : 0f);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 step(float4 threshold, float4 x) => new float4(x.x >= threshold.x ? 1f : 0f, x.y >= threshold.y ? 1f : 0f, x.z >= threshold.z ? 1f : 0f, x.w >= threshold.w ? 1f : 0f);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 step(float4 threshold, float4 x) => F(Vector128.GreaterThanOrEqual(V(x), V(threshold)) & Vector128<float>.One);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double step(double threshold, double x) => x >= threshold ? 1.0 : 0.0;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 step(double2 threshold, double2 x) => new double2(x.x >= threshold.x ? 1.0 : 0.0, x.y >= threshold.y ? 1.0 : 0.0);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 step(double3 threshold, double3 x) => new double3(x.x >= threshold.x ? 1.0 : 0.0, x.y >= threshold.y ? 1.0 : 0.0, x.z >= threshold.z ? 1.0 : 0.0);
@@ -356,7 +357,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float sign(float x) => (x > 0f ? 1f : 0f) - (x < 0f ? 1f : 0f);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 sign(float2 x) => new float2((x.x > 0f ? 1f : 0f) - (x.x < 0f ? 1f : 0f), (x.y > 0f ? 1f : 0f) - (x.y < 0f ? 1f : 0f));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 sign(float3 x) => new float3((x.x > 0f ? 1f : 0f) - (x.x < 0f ? 1f : 0f), (x.y > 0f ? 1f : 0f) - (x.y < 0f ? 1f : 0f), (x.z > 0f ? 1f : 0f) - (x.z < 0f ? 1f : 0f));
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 sign(float4 x) => new float4((x.x > 0f ? 1f : 0f) - (x.x < 0f ? 1f : 0f), (x.y > 0f ? 1f : 0f) - (x.y < 0f ? 1f : 0f), (x.z > 0f ? 1f : 0f) - (x.z < 0f ? 1f : 0f), (x.w > 0f ? 1f : 0f) - (x.w < 0f ? 1f : 0f));
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 sign(float4 x) => F((Vector128.GreaterThan(V(x), Vector128<float>.Zero) & Vector128<float>.One) - (Vector128.LessThan(V(x), Vector128<float>.Zero) & Vector128<float>.One));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double sign(double x) => (x > 0.0 ? 1.0 : 0.0) - (x < 0.0 ? 1.0 : 0.0);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 sign(double2 x) => new double2((x.x > 0.0 ? 1.0 : 0.0) - (x.x < 0.0 ? 1.0 : 0.0), (x.y > 0.0 ? 1.0 : 0.0) - (x.y < 0.0 ? 1.0 : 0.0));
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 sign(double3 x) => new double3((x.x > 0.0 ? 1.0 : 0.0) - (x.x < 0.0 ? 1.0 : 0.0), (x.y > 0.0 ? 1.0 : 0.0) - (x.y < 0.0 ? 1.0 : 0.0), (x.z > 0.0 ? 1.0 : 0.0) - (x.z < 0.0 ? 1.0 : 0.0));
@@ -372,7 +373,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float square(float x) => x * x;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 square(float2 x) => new float2(x.x * x.x, x.y * x.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 square(float3 x) => new float3(x.x * x.x, x.y * x.y, x.z * x.z);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 square(float4 x) => new float4(x.x * x.x, x.y * x.y, x.z * x.z, x.w * x.w);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 square(float4 x) => x * x;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double square(double x) => x * x;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 square(double2 x) => new double2(x.x * x.x, x.y * x.y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 square(double3 x) => new double3(x.x * x.x, x.y * x.y, x.z * x.z);
@@ -380,7 +381,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float radians(float x) => x * TORADIANS;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 radians(float2 x) => new float2(x.x * TORADIANS, x.y * TORADIANS);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 radians(float3 x) => new float3(x.x * TORADIANS, x.y * TORADIANS, x.z * TORADIANS);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 radians(float4 x) => new float4(x.x * TORADIANS, x.y * TORADIANS, x.z * TORADIANS, x.w * TORADIANS);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 radians(float4 x) => x * TORADIANS;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double radians(double x) => x * TORADIANS_DBL;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 radians(double2 x) => new double2(x.x * TORADIANS_DBL, x.y * TORADIANS_DBL);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 radians(double3 x) => new double3(x.x * TORADIANS_DBL, x.y * TORADIANS_DBL, x.z * TORADIANS_DBL);
@@ -388,7 +389,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float degrees(float x) => x * TODEGREES;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float2 degrees(float2 x) => new float2(x.x * TODEGREES, x.y * TODEGREES);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float3 degrees(float3 x) => new float3(x.x * TODEGREES, x.y * TODEGREES, x.z * TODEGREES);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 degrees(float4 x) => new float4(x.x * TODEGREES, x.y * TODEGREES, x.z * TODEGREES, x.w * TODEGREES);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 degrees(float4 x) => x * TODEGREES;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double degrees(double x) => x * TODEGREES_DBL;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double2 degrees(double2 x) => new double2(x.x * TODEGREES_DBL, x.y * TODEGREES_DBL);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static double3 degrees(double3 x) => new double3(x.x * TODEGREES_DBL, x.y * TODEGREES_DBL, x.z * TODEGREES_DBL);
