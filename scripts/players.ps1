@@ -1,0 +1,144 @@
+# Usage: scripts/players.ps1 -Rid linux-x64|win-x64 [-Prefix <folder>] [-Config Release|Debug]
+# Lays out <Prefix>/players/<rid>/ (default: dist/players/<rid>/): what the editor needs to build games for that OS
+# from this one (see "Сборка под другую ОС" in README.md):
+#   zengine-player(.exe)   the player of that OS
+#   dotnet/                its .NET runtime (Microsoft.NETCore.App.Runtime.<rid> from NuGet, laid out like an
+#                          installation: host/fxr/<version>/, shared/Microsoft.NETCore.App/<version>/)
+#   dxc/                   its shader compiler (DirectXShaderCompiler release from GitHub)
+# The player of another OS is cross-compiled:
+#   linux-x64 on Windows   cargo-zigbuild with zig as the linker (cargo install cargo-zigbuild; zig on PATH or
+#                          pip install ziglang), against glibc 2.28 and link stubs of libasound.so.2 and libudev.so.1
+#                          (the real libraries are loaded on the Linux machine)
+#   win-x64 on Linux       the x86_64-pc-windows-gnu target with mingw-w64 (x86_64-w64-mingw32-gcc)
+param(
+    [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64")][string]$Rid,
+    [string]$Prefix = "",
+    [ValidateSet("Release", "Debug")][string]$Config = "Release"
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+if (-not $Prefix) { $Prefix = Join-Path $root "dist" }
+$isWin = [System.Environment]::OSVersion.Platform -eq "Win32NT"
+$hostRid = if ($isWin) { "win-x64" } else { "linux-x64" }
+$out = Join-Path (Join-Path $Prefix "players") $Rid
+$exe = if ($Rid -eq "win-x64") { "zengine-player.exe" } else { "zengine-player" }
+$targetDir = if ($Config -eq "Release") { "dist" } else { "debug" }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-players-" + [Guid]::NewGuid())
+New-Item -ItemType Directory -Force $tmp, $out | Out-Null
+
+$DxcVersion = "v1.9.2609"
+$DxcAsset = @{ "win-x64" = "dxc_2026_09_29.zip"; "linux-x64" = "linux_dxc_2026_09_28.x86_x64.tar.gz" }
+
+function Need($cmd, $hint) {
+    if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "'$cmd' not found. $hint" }
+}
+
+try {
+    # ---- the player ----
+    $cargoArgs = @("-p", "zengine-player")
+    if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
+    Push-Location (Join-Path $root "rust")
+    try {
+        if ($Rid -eq $hostRid) {
+            Write-Host "=== Player for $Rid (this machine)"
+            & cargo build @cargoArgs
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+            $built = Join-Path $root "rust/target/$targetDir/$exe"
+        } elseif ($Rid -eq "linux-x64") {
+            Write-Host "=== Player for linux-x64 (cargo-zigbuild)"
+            $triple = "x86_64-unknown-linux-gnu"
+            if (-not (Get-Command zig -ErrorAction SilentlyContinue)) {
+                # zig from the ziglang pip package
+                $zigDir = & python -c "import ziglang, os; print(os.path.dirname(ziglang.__file__))" 2>$null
+                if ($LASTEXITCODE -ne 0 -or -not $zigDir) { throw "zig not found: put zig on PATH or run 'pip install ziglang'" }
+                $env:PATH = $zigDir + [IO.Path]::PathSeparator + $env:PATH
+            }
+            & cargo zigbuild --help *> $null
+            if ($LASTEXITCODE -ne 0) { throw "cargo-zigbuild not found: cargo install cargo-zigbuild" }
+            & rustup target add $triple
+            if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
+            # Link stubs: every function the -sys crates declare, in libraries with the real sonames.
+            $stubs = Join-Path $root "rust/target/zigbuild-stubs"
+            New-Item -ItemType Directory -Force $stubs | Out-Null
+            $meta = & cargo metadata --format-version 1 --filter-platform $triple | ConvertFrom-Json
+            foreach ($s in @(@{ Crate = "alsa-sys"; Lib = "asound"; Soname = "libasound.so.2" },
+                             @{ Crate = "libudev-sys"; Lib = "udev"; Soname = "libudev.so.1" })) {
+                $pkg = $meta.packages | Where-Object { $_.name -eq $s.Crate } | Select-Object -First 1
+                if (-not $pkg) { throw "$($s.Crate) is not in the dependency tree" }
+                $src = Join-Path (Split-Path -Parent $pkg.manifest_path) "src"
+                $names = Get-ChildItem $src -Recurse -Filter *.rs | Select-String -Pattern "pub fn (\w+)\s*\(" -AllMatches |
+                    ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+                $c = Join-Path $stubs "lib$($s.Lib).c"
+                ($names | ForEach-Object { "void $_(void) {}" }) -join "`n" | Set-Content -Encoding ascii $c
+                & zig cc -target x86_64-linux-gnu.2.28 -shared -o (Join-Path $stubs "lib$($s.Lib).so") $c "-Wl,-soname,$($s.Soname)"
+                if ($LASTEXITCODE -ne 0) { throw "zig cc failed for the $($s.Lib) stub" }
+            }
+            $stubPath = $stubs.Replace("\", "/")
+            # (TOML literal strings: Windows PowerShell drops double quotes from native arguments)
+            $overrides = @(
+                "target.$triple.alsa.rustc-link-lib=['asound']", "target.$triple.alsa.rustc-link-search=['$stubPath']",
+                "target.$triple.libudev.rustc-link-lib=['udev']", "target.$triple.libudev.rustc-link-search=['$stubPath']",
+                "target.$triple.libudev.rustc-cfg=['hwdb']"
+            )
+            $configArgs = @()
+            foreach ($o in $overrides) { $configArgs += "--config", $o }
+            & cargo zigbuild @cargoArgs --target "$triple.2.28" @configArgs
+            if ($LASTEXITCODE -ne 0) { throw "cargo zigbuild failed" }
+            $built = Join-Path $root "rust/target/$triple/$targetDir/$exe"
+        } else {
+            Write-Host "=== Player for win-x64 (mingw-w64)"
+            $triple = "x86_64-pc-windows-gnu"
+            Need "x86_64-w64-mingw32-gcc" "Install mingw-w64 (Debian/Ubuntu: mingw-w64, Fedora: mingw64-gcc)."
+            & rustup target add $triple
+            if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
+            & cargo build @cargoArgs --target $triple
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+            $built = Join-Path $root "rust/target/$triple/$targetDir/$exe"
+        }
+    } finally { Pop-Location }
+    Copy-Item -Force $built (Join-Path $out $exe)
+
+    # ---- the .NET runtime: the version this machine's newest .NET 10 runtime has ----
+    Need "dotnet" "Install the .NET 10 SDK."
+    $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (10\.\d+\.\d+) ") { $Matches[1] } } |
+        Sort-Object { [Version]$_ } | Select-Object -Last 1
+    if (-not $version) { throw "no .NET 10 runtime installed (dotnet --list-runtimes)" }
+    Write-Host "=== .NET runtime $version for $Rid"
+    $id = "microsoft.netcore.app.runtime.$Rid"
+    $pkgZip = Join-Path $tmp "$id.zip"
+    Invoke-WebRequest -UseBasicParsing -Uri "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg" -OutFile $pkgZip
+    $pkg = Join-Path $tmp "pkg"
+    Expand-Archive -Path $pkgZip -DestinationPath $pkg -Force
+    $dotnet = Join-Path $out "dotnet"
+    if (Test-Path $dotnet) { Remove-Item -Recurse -Force $dotnet }
+    $fxr = Join-Path $dotnet "host/fxr/$version"
+    $fw = Join-Path $dotnet "shared/Microsoft.NETCore.App/$version"
+    New-Item -ItemType Directory -Force $fxr, $fw | Out-Null
+    $hostfxr = if ($Rid -eq "win-x64") { "hostfxr.dll" } else { "libhostfxr.so" }
+    Copy-Item (Join-Path $pkg "runtimes/$Rid/lib/net10.0/*") $fw
+    Get-ChildItem (Join-Path $pkg "runtimes/$Rid/native") | ForEach-Object {
+        Copy-Item $_.FullName $(if ($_.Name -eq $hostfxr) { $fxr } else { $fw })
+    }
+    Copy-Item (Join-Path $pkg "LICENSE.TXT") (Join-Path $dotnet "LICENSE.txt")
+    Copy-Item (Join-Path $pkg "THIRD-PARTY-NOTICES.TXT") (Join-Path $dotnet "ThirdPartyNotices.txt")
+
+    # ---- the shader compiler ----
+    Write-Host "=== DXC $DxcVersion for $Rid"
+    $asset = $DxcAsset[$Rid]
+    $archive = Join-Path $tmp $asset
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DxcVersion/$asset" -OutFile $archive
+    $dxc = Join-Path $out "dxc"
+    if (Test-Path $dxc) { Remove-Item -Recurse -Force $dxc }
+    New-Item -ItemType Directory -Force $dxc | Out-Null
+    if ($asset.EndsWith(".zip")) {
+        Expand-Archive -Path $archive -DestinationPath $dxc -Force
+    } else {
+        & tar -xzf $archive -C $dxc
+        if ($LASTEXITCODE -ne 0) { throw "tar failed for $asset" }
+    }
+} finally {
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}
+Write-Host ""
+Write-Host "players/$Rid ready: $out"

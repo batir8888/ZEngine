@@ -4263,9 +4263,11 @@ name = "zengine-editor"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "mimalloc",
  "rfd",
  "serde_json",
+ "tar",
  "tempfile",
  "windows",
  "windows-sys 0.61.2",
@@ -4389,6 +4391,7 @@ dependencies = [
  "zengine-remote",
  "zengine-render",
  "zengine-scene",
+ "zengine-script",
 ]
 
 [[package]]

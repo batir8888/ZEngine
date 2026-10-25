@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using ZEngine.Burst;
 using ZEngine.Collections;
 using ZEngine.Collections.LowLevel.Unsafe;
@@ -19,14 +20,17 @@ namespace ZEngine.Jobs
         public FieldInfo Safety = null!;
         public bool ReadOnly, WriteOnly, DisableParallelFor, Deallocate, MinMax, AtomicWrite, ContainerReadOnly;
         public FieldInfo? MinIndex, MaxIndex, Length, Buffer;
+        public bool Deferred;                  // the four fields above are there (IJobParallelForDefer lists)
+        public ContainerLayout? Layout;        // in place of the FieldInfos: a generic engine container without dynamic code
 
         public bool StaticallyWritable => !ReadOnly && !ContainerReadOnly;
     }
 
     // Per job type: which containers it holds and small IL helpers (built once with DynamicMethod) that visit their
     // safety handles, patch batch ranges, resolve deferred arrays and set thread indices on a copy of the job. Being a
-    // generic static class over the user's type, it is unloaded together with the script assemblies.
-    internal static class JobReflection<T> where T : struct
+    // generic static class over the user's type, it is unloaded together with the script assemblies. Without dynamic
+    // code (NativeAOT players) the helpers address the fields by their offsets instead.
+    internal static unsafe class JobReflection<T> where T : struct
     {
         internal static readonly BurstCompileAttribute? Burst;
         internal static readonly ContainerInfo[] Containers = Array.Empty<ContainerInfo>();
@@ -60,20 +64,20 @@ namespace ZEngine.Jobs
                 var threadIndices = new List<FieldInfo[]>();
                 Walk(typeof(T), new List<FieldInfo>(), NameOf(typeof(T)), containers, threadIndices, 0);
                 Containers = containers.ToArray();
-                if (Containers.Length > 0) s_visit = BuildVisit();
+                if (Containers.Length > 0) s_visit = Emit ? BuildVisit() : OffsetVisit();
                 List<ContainerInfo> ranged = containers.FindAll(c => c.MinMax && c.StaticallyWritable && !c.DisableParallelFor);
                 if (ranged.Count > 0)
                 {
-                    s_range = BuildRange(ranged);
+                    s_range = Emit ? BuildRange(ranged) : OffsetRange(ranged);
                     HasRangeRestriction = true;
                 }
-                List<ContainerInfo> deferred = containers.FindAll(c => c.Buffer != null && c.Length != null && c.MinIndex != null && c.MaxIndex != null);
-                if (deferred.Count > 0) s_defer = BuildDefer(deferred);
-                if (threadIndices.Count > 0) s_threadIndex = BuildThreadIndex(threadIndices);
+                List<ContainerInfo> deferred = containers.FindAll(c => c.Deferred);
+                if (deferred.Count > 0) s_defer = Emit ? BuildDefer(deferred) : OffsetDefer(deferred);
+                if (threadIndices.Count > 0) s_threadIndex = Emit ? BuildThreadIndex(threadIndices) : OffsetThreadIndex(threadIndices);
                 List<ContainerInfo> dealloc = containers.FindAll(c => c.Deallocate);
                 if (dealloc.Count > 0)
                 {
-                    s_dispose = BuildDispose(dealloc);
+                    s_dispose = Emit ? BuildDispose(dealloc) : OffsetDispose(dealloc);
                     HasDeallocate = true;
                 }
             }
@@ -122,7 +126,11 @@ namespace ZEngine.Jobs
                 if (!ft.IsPrimitive && !ft.IsEnum && !ft.IsPointer && depth < 16)
                 {
                     bool refs;
-                    try { refs = (bool)typeof(RuntimeHelpers).GetMethod(nameof(RuntimeHelpers.IsReferenceOrContainsReferences))!.MakeGenericMethod(ft).Invoke(null, null)!; }
+                    try
+                    {
+                        refs = Emit ? (bool)typeof(RuntimeHelpers).GetMethod(nameof(RuntimeHelpers.IsReferenceOrContainsReferences))!.MakeGenericMethod(ft).Invoke(null, null)!
+                                    : FindManagedField(ft, p, depth + 1) != null;
+                    }
                     catch (Exception) { refs = true; }
                     if (refs) return FindManagedField(ft, p, depth + 1) ?? p;
                 }
@@ -159,17 +167,25 @@ namespace ZEngine.Jobs
                 if (ft.IsDefined(typeof(NativeContainerAttribute), false))
                 {
                     if (f.IsDefined(typeof(NativeDisableContainerSafetyRestrictionAttribute))) continue;
-                    FieldInfo? safety = ft.GetField("m_Safety", Instance);
-                    if (safety == null || safety.FieldType != typeof(AtomicSafetyHandle))
+                    // Without dynamic code the fields of a generic container are not visible to reflection: the
+                    // engine's containers have their layout in a table.
+                    ContainerLayout? layout = Emit ? null : ContainerLayout.Of(ft);
+                    FieldInfo? safety = layout != null ? null : ft.GetField("m_Safety", Instance);
+                    if (layout == null && (safety == null || safety.FieldType != typeof(AtomicSafetyHandle)))
                         foreach (FieldInfo cf in ft.GetFields(Instance))
                             if (cf.FieldType == typeof(AtomicSafetyHandle)) { safety = cf; break; }
-                    if (safety == null) continue;
+                    if (safety == null && layout == null)
+                    {
+                        if (!Emit && ft.IsConstructedGenericType) ContainerLayout.WarnUnknown(ft, p);
+                        continue;
+                    }
                     var info = new ContainerInfo
                     {
                         Path = p,
                         Chain = Append(chain, f),
                         Type = ft,
-                        Safety = safety,
+                        Layout = layout,
+                        Safety = safety!,
                         ReadOnly = f.IsDefined(typeof(ReadOnlyAttribute)),
                         WriteOnly = f.IsDefined(typeof(WriteOnlyAttribute)),
                         DisableParallelFor = f.IsDefined(typeof(NativeDisableParallelForRestrictionAttribute)),
@@ -180,6 +196,14 @@ namespace ZEngine.Jobs
                     };
                     if (info.Deallocate && !ft.IsDefined(typeof(NativeContainerSupportsDeallocateOnJobCompletionAttribute), false))
                         throw new InvalidOperationException($"{p} is marked [DeallocateOnJobCompletion] but {NameOf(ft)} does not support it.");
+                    bool deferrable = ft.IsDefined(typeof(NativeContainerSupportsDeferredConvertListToArray), false);
+                    if (layout != null)
+                    {
+                        info.MinMax &= layout.MinIndex >= 0 && layout.MaxIndex >= 0 && layout.Length >= 0;
+                        info.Deferred = deferrable && layout.Buffer >= 0 && layout.Length >= 0 && layout.MinIndex >= 0 && layout.MaxIndex >= 0;
+                        outContainers.Add(info);
+                        continue;
+                    }
                     FieldInfo? min = ft.GetField("m_MinIndex", Instance), max = ft.GetField("m_MaxIndex", Instance), len = ft.GetField("m_Length", Instance);
                     if (min?.FieldType == typeof(int) && max?.FieldType == typeof(int) && len?.FieldType == typeof(int))
                     {
@@ -188,9 +212,9 @@ namespace ZEngine.Jobs
                         info.Length = len;
                     }
                     else info.MinMax = false;
-                    if (ft.IsDefined(typeof(NativeContainerSupportsDeferredConvertListToArray), false) &&
-                        ft.GetField("m_Buffer", Instance) is { FieldType.IsPointer: true } buf)
+                    if (deferrable && ft.GetField("m_Buffer", Instance) is { FieldType.IsPointer: true } buf)
                         info.Buffer = buf;
+                    info.Deferred = info.Buffer != null && info.Length != null && info.MinIndex != null && info.MaxIndex != null;
                     outContainers.Add(info);
                     continue;
                 }
@@ -207,6 +231,8 @@ namespace ZEngine.Jobs
             r[^1] = f;
             return r;
         }
+
+        static bool Emit => RuntimeFeature.IsDynamicCodeSupported;
 
         // ---- IL helpers ----------------------------------------------------------------------------------------------
         static DynamicMethod NewMethod(string name, params Type[] args)
@@ -305,6 +331,102 @@ namespace ZEngine.Jobs
             }
             il.Emit(OpCodes.Ret);
             return dm.CreateDelegate<RefFn>();
+        }
+
+        // ---- the same helpers without dynamic code: T holds no references, so its fields are bytes at fixed offsets --
+        // The offset of a (nested) field of T, measured on a pinned boxed T.
+        static int Offset(FieldInfo[] chain)
+        {
+            object box = RuntimeHelpers.GetUninitializedObject(typeof(T));
+            GCHandle h = GCHandle.Alloc(box, GCHandleType.Pinned);
+            try
+            {
+                TypedReference tr = TypedReference.MakeTypedReference(box, chain);
+#pragma warning disable CS8500   // a TypedReference starts with the address it refers to
+                return (int)((byte*)*(IntPtr*)&tr - (byte*)h.AddrOfPinnedObject());
+#pragma warning restore CS8500
+            }
+            finally { h.Free(); }
+        }
+
+        // The offset in T of a field of a container: by its FieldInfo, or `layoutOffset` from the container's layout.
+        static int Field(ContainerInfo c, FieldInfo? f, int layoutOffset)
+            => c.Layout != null ? Offset(c.Chain) + layoutOffset : Offset([.. c.Chain, f!]);
+
+        static ref F At<F>(ref T job, int offset) => ref Unsafe.As<byte, F>(ref Unsafe.Add(ref Unsafe.As<T, byte>(ref job), offset));
+
+        static VisitFn OffsetVisit()
+        {
+            int[] safety = Array.ConvertAll(Containers, c => Field(c, c.Safety, c.Layout?.Safety ?? 0));
+            return (ref T job, JobSafetyVisitor visitor) =>
+            {
+                for (int i = 0; i < safety.Length; i++) visitor.Visit(i, ref At<AtomicSafetyHandle>(ref job, safety[i]));
+            };
+        }
+
+        static RangeFn OffsetRange(List<ContainerInfo> ranged)
+        {
+            var o = ranged.ConvertAll(c => (min: Field(c, c.MinIndex, c.Layout?.MinIndex ?? 0), max: Field(c, c.MaxIndex, c.Layout?.MaxIndex ?? 0),
+                                            len: Field(c, c.Length, c.Layout?.Length ?? 0)));
+            return (ref T job, int min, int max) =>
+            {
+                foreach (var c in o)
+                    JobSafetyVisitor.SetRange(ref At<int>(ref job, c.min), ref At<int>(ref job, c.max), At<int>(ref job, c.len), min, max);
+            };
+        }
+
+        static RefFn OffsetDefer(List<ContainerInfo> deferred)
+        {
+            var o = deferred.ConvertAll(c => (buf: Field(c, c.Buffer, c.Layout?.Buffer ?? 0), len: Field(c, c.Length, c.Layout?.Length ?? 0),
+                                              min: Field(c, c.MinIndex, c.Layout?.MinIndex ?? 0), max: Field(c, c.MaxIndex, c.Layout?.MaxIndex ?? 0)));
+            return (ref T job) =>
+            {
+                foreach (var c in o)
+                {
+                    void* buffer = (void*)At<nint>(ref job, c.buf);
+                    JobSafetyVisitor.ResolveDeferred(ref buffer, ref At<int>(ref job, c.len), ref At<int>(ref job, c.min), ref At<int>(ref job, c.max));
+                    At<nint>(ref job, c.buf) = (nint)buffer;
+                }
+            };
+        }
+
+        static IndexFn OffsetThreadIndex(List<FieldInfo[]> fields)
+        {
+            int[] o = fields.ConvertAll(Offset).ToArray();
+            return (ref T job, int index) =>
+            {
+                foreach (int offset in o) At<int>(ref job, offset) = index;
+            };
+        }
+
+        // A generic engine container is disposed in place through its layout's instantiation; any other runs Dispose on
+        // a boxed copy, which is copied back (Dispose clears its fields).
+        static RefFn OffsetDispose(List<ContainerInfo> dealloc)
+        {
+            var o = dealloc.ConvertAll(c => (offset: Offset(c.Chain), type: c.Type, layout: c.Layout?.Dispose,
+                                             size: c.Layout?.Size ?? RuntimeHelpers.SizeOf(c.Type.TypeHandle)));
+            return (ref T job) =>
+            {
+                foreach (var c in o)
+                {
+                    if (c.layout != null)
+                    {
+                        c.layout(ref At<byte>(ref job, c.offset));
+                        continue;
+                    }
+                    object box = RuntimeHelpers.GetUninitializedObject(c.type);
+                    GCHandle h = GCHandle.Alloc(box, GCHandleType.Pinned);
+                    try
+                    {
+                        ref byte data = ref *(byte*)h.AddrOfPinnedObject();
+                        ref byte field = ref At<byte>(ref job, c.offset);
+                        Unsafe.CopyBlockUnaligned(ref data, ref field, (uint)c.size);
+                        ((IDisposable)box).Dispose();
+                        Unsafe.CopyBlockUnaligned(ref field, ref data, (uint)c.size);
+                    }
+                    finally { h.Free(); }
+                }
+            };
         }
     }
 

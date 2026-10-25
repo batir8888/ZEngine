@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds ZEngine on Linux (x86_64).
-# Usage: scripts/build-linux.sh [--debug] [--test] [--dist [<folder>]] [--no-ready-to-run] [--skip-dxc]
+# Usage: scripts/build-linux.sh [--debug] [--test] [--dist [<folder>]] [--no-ready-to-run] [--skip-dxc] [--players]
 #   (default)            cargo build --release, then managed/, packages/, fonts/, dxc/ next to
 #                        rust/target/release/zengine-editor, zengine-player, zengine (ready to run)
 #   --debug              cargo build (dev profile) instead of --release
@@ -9,12 +9,16 @@
 #                        Release uses the dist profile (fat LTO)
 #   --no-ready-to-run    plain IL build of the managed layer instead of ReadyToRun
 #   --skip-dxc           do not download DXC into rust/.dxc (use ZENGINE_DXC or dxc on PATH)
+#   --players            with --dist: also players/win-x64/ (the Windows player cross-compiled with mingw-w64, its
+#                        .NET runtime and DXC), so that the editor builds games for Windows too (scripts/players.ps1
+#                        does the same with pwsh)
 # Without a .NET 10 SDK on PATH it is installed into ~/.dotnet (dotnet-install.sh, no sudo).
 # System packages are listed in README.md (Linux section).
 set -euo pipefail
 
 DXC_VERSION="v1.9.2609"
 DXC_ASSET="linux_dxc_2026_09_28.x86_x64.tar.gz"
+DXC_WINDOWS_ASSET="dxc_2026_09_29.zip"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 config=release
@@ -22,6 +26,7 @@ run_tests=0
 dist=""
 ready_to_run=1
 fetch_dxc=1
+players=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -33,11 +38,13 @@ while [ $# -gt 0 ]; do
             ;;
         --no-ready-to-run) ready_to_run=0 ;;
         --skip-dxc) fetch_dxc=0 ;;
-        -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --players) players=1 ;;
+        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
+if [ "$players" -eq 1 ] && [ -z "$dist" ]; then echo "error: --players needs --dist" >&2; exit 2; fi
 
 need() {
     command -v "$1" >/dev/null 2>&1 || { echo "error: '$1' not found. $2" >&2; exit 1; }
@@ -140,6 +147,9 @@ lay_out_runtime() {
     else
         dotnet build "$csproj" -c Release -o "$out/managed" --nologo -v:minimal
     fi
+    # The NativeAOT flavor (no Roslyn) builds into its own obj folder, so it does not disturb the regular restore.
+    dotnet build "$csproj" -c Release -p:ZEngineAot=true -p:BaseIntermediateOutputPath=obj/aot/ \
+        -o "$out/managed/aot" --nologo -v:minimal
     find "$out/managed" -name '*.pdb' -delete
 
     echo "=== Packages, fonts, shader compiler -> $out"
@@ -155,6 +165,45 @@ lay_out_runtime() {
     fi
 }
 
+# players/win-x64: the Windows player (x86_64-pc-windows-gnu, mingw-w64), the .NET runtime of the same version as
+# this machine's (Microsoft.NETCore.App.Runtime.win-x64 from NuGet, laid out like an installation) and DXC.
+lay_out_windows_player() {
+    local out="$1"
+    need x86_64-w64-mingw32-gcc "Install mingw-w64 (Debian/Ubuntu: mingw-w64, Fedora: mingw64-gcc)."
+    need unzip "Install unzip."
+    echo "=== Player for win-x64 -> $out"
+    rustup target add x86_64-pc-windows-gnu
+    local profile_args=() profile_dir=debug
+    if [ "$config" = release ]; then profile_args=(--profile dist); profile_dir=dist; fi
+    cargo build -p zengine-player --target x86_64-pc-windows-gnu "${profile_args[@]}"
+    mkdir -p "$out"
+    cp -f "$root/rust/target/x86_64-pc-windows-gnu/$profile_dir/zengine-player.exe" "$out/"
+
+    local version
+    version="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(10\.[0-9]*\.[0-9]*\) .*/\1/p' | sort -V | tail -1)"
+    [ -n "$version" ] || { echo "error: no .NET 10 runtime installed (dotnet --list-runtimes)" >&2; exit 1; }
+    echo "=== .NET runtime $version for win-x64"
+    local tmp id="microsoft.netcore.app.runtime.win-x64"
+    tmp="$(mktemp -d)"
+    curl -fL --retry 3 -o "$tmp/runtime.zip" "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg"
+    unzip -q "$tmp/runtime.zip" -d "$tmp/pkg"
+    rm -rf "$out/dotnet"
+    local fxr="$out/dotnet/host/fxr/$version" fw="$out/dotnet/shared/Microsoft.NETCore.App/$version"
+    mkdir -p "$fxr" "$fw"
+    cp "$tmp/pkg/runtimes/win-x64/lib/net10.0/"* "$tmp/pkg/runtimes/win-x64/native/"* "$fw/"
+    mv "$fw/hostfxr.dll" "$fxr/"
+    cp "$tmp/pkg/LICENSE.TXT" "$out/dotnet/LICENSE.txt"
+    cp "$tmp/pkg/THIRD-PARTY-NOTICES.TXT" "$out/dotnet/ThirdPartyNotices.txt"
+
+    echo "=== DXC $DXC_VERSION for win-x64"
+    curl -fL --retry 3 -o "$tmp/dxc.zip" \
+        "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_VERSION/$DXC_WINDOWS_ASSET"
+    rm -rf "$out/dxc"
+    mkdir -p "$out/dxc"
+    unzip -q "$tmp/dxc.zip" -d "$out/dxc"
+    rm -rf "$tmp"
+}
+
 if [ -n "$dist" ]; then
     mkdir -p "$dist"
     for name in zengine-editor zengine-player zengine; do
@@ -162,6 +211,7 @@ if [ -n "$dist" ]; then
     done
     lay_out_runtime "$dist"
     cp -f "$root/README.md" "$root/LICENSE-THIRD-PARTY.md" "$dist/"
+    if [ "$players" -eq 1 ]; then lay_out_windows_player "$dist/players/win-x64"; fi
     echo ""
     echo "dist ready: $dist"
 else

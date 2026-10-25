@@ -1,7 +1,8 @@
 //! ZEngine C# scripting: .NET hosting through hostfxr, the script system, script solutions and templates.
 //!
 //! - [`interop`]: the `#[repr(C)]` native <-> managed tables of `Interop.h` ([`NativeApi`], [`ManagedApi`]).
-//! - [`runtime`]: hostfxr discovery and CoreCLR start-up ([`ManagedRuntime`]).
+//! - [`runtime`]: hostfxr discovery and CoreCLR start-up, or the game library of a NativeAOT player
+//!   ([`ManagedRuntime`]).
 //! - [`system`]: [`ScriptSystem`], the script component lifecycle driven from the engine.
 //! - [`solution`]: .sln / .slnx / .csproj generation for external IDEs.
 //! - [`templates`]: new-script templates and `create_script_asset`.
@@ -19,7 +20,10 @@ pub mod system;
 pub mod templates;
 
 pub use interop::{INTEROP_VERSION, ManagedApi, NativeApi, PhysicsMessage, ScriptMessage};
-pub use runtime::{ManagedRuntime, bundled_dotnet_root, find_hostfxr, runtime_bundle_files};
+pub use runtime::{
+    AOT_LIBRARY_LINUX, AOT_LIBRARY_WINDOWS, ManagedRuntime, aot_library, bundled_dotnet_root, find_hostfxr,
+    runtime_bundle_files, target_runtime_bundle_files,
+};
 pub use solution::{
     CsprojSpec, ScriptSolutionFiles, build_csproj, build_csproj_default, build_sln, build_sln_single, build_slnx,
     project_guid, script_project_specs, script_solution_name, write_script_solution,

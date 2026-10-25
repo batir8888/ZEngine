@@ -122,9 +122,10 @@ namespace ZEngine.Burst
         // ---- code lifecycle -----------------------------------------------------------------------------------------
         // Scripts were loaded: Burst jobs and static methods are JIT-compiled with full optimization, synchronously
         // for CompileSynchronously (or with Options.EnableBurstCompileSynchronously), the rest on a worker thread.
+        // A NativeAOT player has all of it compiled ahead of time (and no MakeGenericType over the user's jobs).
         internal static void OnCodeLoaded(IEnumerable<Type> types)
         {
-            if (!IsEnabled) return;
+            if (!IsEnabled || !RuntimeFeature.IsDynamicCodeSupported) return;
             var sync = new List<MethodBase>();
             var async = new List<MethodBase>();
             foreach (Type t in types)

@@ -12,7 +12,8 @@ using ZEngine.Interop;
 
 namespace ZEngine
 {
-    // Loads user script assemblies into a collectible AssemblyLoadContext and manages script instances.
+    // Loads user script assemblies into a collectible AssemblyLoadContext and manages script instances. A NativeAOT
+    // player (ZENGINE_AOT) has them compiled into the game library: Load takes them from there by name.
     internal static unsafe partial class ScriptHost
     {
         sealed class ScriptLoadContext : AssemblyLoadContext
@@ -165,11 +166,20 @@ namespace ZEngine
             {
                 // All assemblies of the manifest next to `path` (dependency order); a lone dll otherwise.
                 string dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+#if ZENGINE_AOT
+                // Only the manifest ships: the assemblies are not files.
+                List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).ToList();
+#else
                 List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).Where(File.Exists).ToList();
+#endif
                 if (files.Count == 0) files.Add(path);
 
-                var alc = new ScriptLoadContext();
                 var loaded = new List<Assembly>();
+#if ZENGINE_AOT
+                foreach (string file in files)
+                    loaded.Add(Assembly.Load(Path.GetFileNameWithoutExtension(file)));
+#else
+                var alc = new ScriptLoadContext();
                 foreach (string file in files)
                 {
                     string pdbPath = Path.ChangeExtension(file, ".pdb");
@@ -187,6 +197,7 @@ namespace ZEngine
                     loaded.Add(asm);
                 }
                 s_alc = alc;
+#endif
                 s_assemblies.Clear();
                 s_assemblies.AddRange(loaded);
                 s_loadDir = dir;
@@ -1099,7 +1110,8 @@ namespace ZEngine
             w.WriteBoolean("flags", true);
             w.WritePropertyName("enumValues");
             w.WriteStartArray();
-            foreach (object v in Enum.GetValues(enumType)) w.WriteNumberValue(Convert.ToInt64(v));
+            // (underlying values: an array of the enum type may not exist in a NativeAOT player)
+            foreach (object v in Enum.GetValuesAsUnderlyingType(enumType)) w.WriteNumberValue(Convert.ToInt64(v));
             w.WriteEndArray();
         }
 

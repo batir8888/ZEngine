@@ -56,6 +56,7 @@ fn optional_keys_round_trip() {
     s.development_build = true;
     s.server_build = true;
     s.build_target = 1;
+    s.scripting_backend = 1;
     s.build_output = "Build".into();
     s.shadow_cascades = 2;
     s.shadow_distance = 80.0;
@@ -87,6 +88,7 @@ fn optional_keys_round_trip() {
             "developmentBuild",
             "serverBuild",
             "buildTarget",
+            "scriptingBackend",
             "buildOutput",
             "maxRealVoices",
             "gravity",

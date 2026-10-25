@@ -88,6 +88,40 @@ powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\
 компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). При запуске из
 `rust\target` без `dist` путь к управляемому слою задаёт переменная `ZENGINE_MANAGED_DIR`.
 
+#### Сборка игр под другую ОС и NativeAOT
+
+Build Settings (и `zengine build --target windows|linux --backend coreclr|aot`) собирают игру под Windows x64 или
+Linux x64 с любой из этих ОС, со скриптами на одном из двух бэкендов:
+
+| Бэкенд | Что в сборке | Под какую ОС |
+|---|---|---|
+| CoreCLR (JIT) | `managed\` (ZEngine.dll и сборки скриптов) и `dotnet\` (рантайм .NET, ставить .NET игрокам не нужно) | любую |
+| NativeAOT | `managed\GameAssembly.dll` / `GameAssembly.so`: ZEngine и скрипты, скомпилированные в машинный код (без рантайма .NET, быстрее старт, меньше сборка) | только ОС, на которой работает редактор |
+
+Плеер, рантайм .NET и DXC другой ОС редактор берёт из `players\<rid>\` рядом с собой (`win-x64`, `linux-x64`) или из
+папки в `ZENGINE_PLAYERS_DIR`. Их раскладывает dist-скрипт:
+
+```bat
+powershell -ExecutionPolicy Bypass -File scripts\dist.ps1 -Players linux-x64   rem или отдельно: scripts\players.ps1 -Rid linux-x64
+```
+
+Linux-плеер с Windows собирается кросс-компиляцией: `cargo install cargo-zigbuild`, zig (`pip install ziglang` или
+`zig` в PATH), `rustup target add x86_64-unknown-linux-gnu` (скрипт добавит сам). Плеер линкуется с glibc 2.28 и с
+заглушками `libasound.so.2` и `libudev.so.1`, настоящие библиотеки подгружаются на машине игрока. Рантайм .NET
+скачивается из NuGet (`Microsoft.NETCore.App.Runtime.<rid>` той же версии, что установлена здесь), DXC берётся с GitHub.
+На Linux то же делает `scripts/build-linux.sh --dist --players` (Windows-плеер через mingw-w64,
+`x86_64-pc-windows-gnu`). Linux-сборка, сделанная на Windows, дополнительно упаковывается в `<папка>.tar.gz`: только
+так сохраняется бит исполнения у плеера. Переносите на Linux этот архив, а не папку.
+
+NativeAOT нужен .NET 10 SDK и линкер платформы: на Windows — Visual Studio с «Desktop development with C++», на
+Linux — clang или gcc. Редактор пишет `Library\AotBuild\GameAssembly.csproj` и вызывает `dotnet publish`. Первая
+сборка скачивает ILCompiler из NuGet, следующие занимают около 15 с. Для компиляции нужен вариант ZEngine.dll без
+Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вручную —
+`dotnet build managed\ZEngine -c Release -p:ZEngineAot=true -p:BaseIntermediateOutputPath=obj/aot/ -o <managed>\aot`.
+Под NativeAOT рефлексия видит только заранее известные generic-инстанциации. Поэтому редактор пишет для типов полей
+скриптов (`List<Item>`, `NativeArray<float>`…) директивы `rd.xml`, а Jobs и Burst обходятся без генерации кода.
+Отличия от CoreCLR: нет `zengine scripts eval` в плеере и горячей перезагрузки скриптов (в собранной игре её и так нет).
+
 Профили cargo (`rust\Cargo.toml`, линкер — `rust\.cargo\config.toml`):
 
 | Профиль | Для чего | Настройки |

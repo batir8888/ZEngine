@@ -418,7 +418,12 @@ impl Engine {
                 log_error!("Scripting is unavailable (managed runtime failed to start)");
             } else if cfg.compile_scripts {
                 self.rebuild_scripts();
-            } else if !cfg.prebuilt_assembly.as_os_str().is_empty() && cfg.prebuilt_assembly.exists() {
+            } else if !cfg.prebuilt_assembly.as_os_str().is_empty()
+                && (cfg.prebuilt_assembly.exists()
+                    || zengine_script::aot_library(&cfg.managed_dir).is_file()
+                        && cfg.prebuilt_assembly.with_file_name("Assemblies.json").is_file())
+            {
+                // (a NativeAOT game library has the assemblies compiled in: only their manifest is a file)
                 self.scripts_ok.set(self.scripts.load_assembly(&cfg.prebuilt_assembly, true));
             }
         }

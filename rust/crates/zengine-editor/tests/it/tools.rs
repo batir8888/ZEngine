@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use zengine_core::Json;
 use zengine_editor::app::{Args, Dialog, EditorApp};
 use zengine_editor::gui;
-use zengine_editor::panels::build_pipeline::{BuildReport, player_file_name};
+use zengine_editor::panels::build_pipeline::{BuildReport, Target, player_file_name};
 use zengine_editor::panels::dev_tools_uitk::{aggregate_status, script_location};
 use zengine_editor::panels::profiler_window::{SortBy, State as ProfilerState, build_rows, frame_stats};
 use zengine_math::Vec2;
@@ -369,10 +369,57 @@ fn player_build_copies_the_game_incrementally() {
     let (ok, _) = app.build_player(&out);
     assert!(ok);
     assert!(zengine_player_boot(&out));
-    // Building for the other platform is refused with a message.
-    app.engine.settings_mut().build_target = if cfg!(windows) { 1 } else { 0 };
+    // The other platform: without its prebuilt player the build names the folder it looks in.
+    app.engine.settings_mut().server_build = false;
+    let other = if cfg!(windows) { Target::Linux } else { Target::Windows };
+    app.engine.settings_mut().build_target = if other == Target::Linux { 1 } else { 0 };
+    let other_out = dir.path().join("OtherOut");
+    let (ok, msg) = app.build_player(&other_out);
+    assert!(!ok && msg.contains(&format!("players{}{}", std::path::MAIN_SEPARATOR, other.rid())), "{msg}");
+    // With players/<rid>/ (player, .NET runtime of that OS, DXC) the build takes everything platform-specific there.
+    let players = app.exe_dir.join("players").join(other.rid());
+    std::fs::create_dir_all(&players).unwrap();
+    std::fs::write(players.join(other.player_file_name()), b"other player").unwrap();
+    let other_fxr = if other == Target::Windows { "hostfxr.dll" } else { "libhostfxr.so" };
+    let dotnet = players.join("dotnet");
+    std::fs::create_dir_all(dotnet.join("host/fxr/10.0.7")).unwrap();
+    std::fs::write(dotnet.join("host/fxr/10.0.7").join(other_fxr), b"fxr").unwrap();
+    let fw = dotnet.join("shared/Microsoft.NETCore.App/10.0.7");
+    std::fs::create_dir_all(&fw).unwrap();
+    std::fs::write(fw.join("System.Private.CoreLib.dll"), b"c").unwrap();
+    let (ok, msg) = app.build_player(&other_out);
+    assert!(ok, "{msg}");
+    let exe = if other == Target::Windows { "Proj.exe" } else { "Proj" };
+    assert_eq!(std::fs::read(other_out.join(exe)).unwrap(), b"other player");
+    assert!(other_out.join("dotnet/host/fxr/10.0.7").join(other_fxr).is_file());
+    assert!(!other_out.join("dotnet/host/fxr/10.0.5").exists(), "not this machine's runtime");
+    assert_eq!(app.build_pipeline.last_build.platform, other.platform());
+    assert!(app.build_pipeline.last_build_exe.as_os_str().is_empty(), "a build for another OS does not run here");
+    if other == Target::Linux {
+        // Built on Windows: a tar.gz keeps the executable bit of the player.
+        let archive = dir.path().join("OtherOut.tar.gz");
+        let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
+        let mut tar = tar::Archive::new(gz);
+        let modes: Vec<(String, u32)> = tar
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.path().unwrap().to_string_lossy().replace('\\', "/"), e.header().mode().unwrap())
+            })
+            .collect();
+        assert!(modes.contains(&("OtherOut/Proj".into(), 0o755)), "{modes:?}");
+        assert!(modes.iter().any(|(p, m)| p == &format!("OtherOut/{start}") && *m == 0o644), "{modes:?}");
+    }
+    // NativeAOT compiles for this machine's OS only, and needs managed/aot/ZEngine.dll (the flavor without Roslyn).
+    app.engine.settings_mut().scripting_backend = 1;
+    let (ok, msg) = app.build_player(&other_out);
+    assert!(!ok && msg.contains("NativeAOT compiles for the OS it runs on only"), "{msg}");
+    assert_eq!(app.build_pipeline.last_build.scripting_backend, "NativeAOT");
+    app.engine.settings_mut().build_target = -1;
     let (ok, msg) = app.build_player(&out);
-    assert!(!ok && msg.contains("not supported"), "{msg}");
+    assert!(!ok && msg.contains(&format!("aot{}ZEngine.dll", std::path::MAIN_SEPARATOR)), "{msg}");
+    app.engine.settings_mut().scripting_backend = 0;
     app.shutdown();
 }
 

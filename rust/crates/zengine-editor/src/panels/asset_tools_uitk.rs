@@ -310,7 +310,23 @@ impl EditorApp {
             },
             |a, i| a.engine.settings_mut().build_target = i,
         );
-        f.tip("The player is built for this machine's platform; to build for another one, open the project there.");
+        f.tip(
+            "A build for another platform takes its player, .NET runtime and shader compiler from players/<rid>/ next \
+             to the editor.\nA Linux build made on Windows is also packed into <output>.tar.gz (keeps the executable \
+             bit).",
+        );
+        f.choice(
+            "Scripting Backend",
+            |_| vec!["CoreCLR (JIT)".into(), "NativeAOT".into()],
+            |a| a.engine.settings().scripting_backend.clamp(0, 1),
+            |a, i| a.engine.settings_mut().scripting_backend = i,
+        );
+        f.tip(
+            "CoreCLR: the scripts run on the .NET runtime that goes along with the game.\nNativeAOT: the scripts and \
+             the engine's C# layer are compiled to native code (GameAssembly.dll/.so; no .NET runtime, faster start). \
+             Needs the .NET 10 SDK and the platform linker (Visual Studio C++ tools, clang or gcc), and builds for \
+             this machine's OS only.",
+        );
         f.bool(
             "Development Build",
             |a| a.engine.settings().development_build,

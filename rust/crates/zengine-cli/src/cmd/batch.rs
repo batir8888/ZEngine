@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::json;
 use zengine_core::Json;
 
-use crate::cli::{BuildCmd, BuildSub, BuildTarget, EditorCmd, Global, RunArgs, TestCmd, TestPlatform};
+use crate::cli::{
+    BuildCmd, BuildSub, BuildTarget, EditorCmd, Global, RunArgs, ScriptingBackend, TestCmd, TestPlatform,
+};
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::{Out, Report};
 use crate::project;
@@ -74,7 +76,7 @@ fn with_diagnostics_data(mut e: CliError, data: Json) -> CliError {
 
 pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
     match &b.sub {
-        Some(BuildSub::Targets) => return Ok(targets()),
+        Some(BuildSub::Targets) => return Ok(targets(g)),
         Some(BuildSub::Report) => {
             let root = project::find(g.project.as_deref())?;
             let p = root.join("Library").join("LastBuildReport.json");
@@ -113,6 +115,14 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
         args.push(match t {
             BuildTarget::Windows => "windows",
             BuildTarget::Linux => "linux",
+        }
+        .into());
+    }
+    if let Some(backend) = b.args.backend {
+        args.push("--scripting-backend".into());
+        args.push(match backend {
+            ScriptingBackend::Coreclr => "coreclr",
+            ScriptingBackend::Aot => "aot",
         }
         .into());
     }
@@ -169,16 +179,34 @@ fn build_summary(r: &Json) -> String {
     )
 }
 
-fn targets() -> Report {
+/// This machine's OS builds with both backends; another OS needs its prebuilt player in the editor's
+/// `players/<rid>/` (or `ZENGINE_PLAYERS_DIR`) and builds with CoreCLR only.
+fn targets(g: &Global) -> Report {
     let host = if cfg!(windows) { "windows" } else { "linux" };
-    let data = json!({
-        "host": host,
-        "targets": [
-            {"name": "windows", "platform": "WindowsStandalone64", "available": cfg!(windows)},
-            {"name": "linux", "platform": "LinuxStandalone64", "available": cfg!(target_os = "linux")},
-        ],
+    let editor_dir =
+        spawn::find_tool(Tool::Editor, g.editor.as_deref()).ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let players = editor_dir.map(|d| d.join("players")).filter(|p| p.is_dir()).or_else(|| {
+        std::env::var_os("ZENGINE_PLAYERS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
     });
-    Report::new(data).human(format!("{host} (this machine; cross-building is not supported)"))
+    let mut list = Vec::new();
+    let mut human = Vec::new();
+    for (name, platform, rid, exe) in [
+        ("windows", "WindowsStandalone64", "win-x64", "zengine-player.exe"),
+        ("linux", "LinuxStandalone64", "linux-x64", "zengine-player"),
+    ] {
+        let is_host = name == host;
+        let player = players.as_ref().map(|p| p.join(rid).join(exe)).filter(|p| p.is_file());
+        let available = is_host || player.is_some();
+        let backends: &[&str] = if is_host { &["coreclr", "aot"] } else if available { &["coreclr"] } else { &[] };
+        list.push(json!({"name": name, "platform": platform, "available": available, "host": is_host,
+                         "backends": backends, "player": player.as_ref().map(|p| p.display().to_string())}));
+        human.push(match (is_host, available) {
+            (true, _) => format!("{name}: this machine (coreclr, aot)"),
+            (false, true) => format!("{name}: coreclr (players/{rid})"),
+            (false, false) => format!("{name}: not available (no players/{rid} next to the editor)"),
+        });
+    }
+    Report::new(json!({"host": host, "targets": list})).human(human.join("\n"))
 }
 
 // ------------------------------------------------------------------------------------------------ test

@@ -286,9 +286,12 @@ pub struct BuildArgs {
     /// Development build, whatever the Build Settings say
     #[arg(long)]
     pub development: bool,
-    /// Target platform instead of the Build Settings one (only this machine's OS can be built: `build targets`)
+    /// Target platform instead of the Build Settings one (another OS needs the editor's players/<rid>/: `build targets`)
     #[arg(long, value_enum)]
     pub target: Option<BuildTarget>,
+    /// Scripting backend instead of the Build Settings one (aot: NativeAOT, for this machine's OS only)
+    #[arg(long, value_enum)]
+    pub backend: Option<ScriptingBackend>,
     /// Dedicated server build (no window, renderer or audio; textures, audio and fonts left out)
     #[arg(long)]
     pub server: bool,
@@ -300,11 +303,19 @@ pub enum BuildTarget {
     Linux,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ScriptingBackend {
+    /// CoreCLR with the JIT; the .NET runtime goes along
+    Coreclr,
+    /// NativeAOT: the scripts compiled to native code (needs the .NET SDK and the platform linker)
+    Aot,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum BuildSub {
     /// The last build report (Library/LastBuildReport.json)
     Report,
-    /// Build targets this machine can build
+    /// Build targets and scripting backends this machine can build
     Targets,
 }
 

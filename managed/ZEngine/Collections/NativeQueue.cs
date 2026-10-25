@@ -204,7 +204,7 @@ namespace ZEngine.Collections
         public readonly struct ReadOnly
         {
             readonly QueueData<T>* m_Data;
-            readonly AtomicSafetyHandle m_Safety;
+            internal readonly AtomicSafetyHandle m_Safety;
 
             internal ReadOnly(QueueData<T>* data, AtomicSafetyHandle safety)
             {
@@ -322,7 +322,7 @@ namespace ZEngine.Collections
         public readonly struct ReadOnly
         {
             readonly void* m_Data;
-            readonly AtomicSafetyHandle m_Safety;
+            internal readonly AtomicSafetyHandle m_Safety;
 
             internal ReadOnly(void* data, AtomicSafetyHandle safety)
             {

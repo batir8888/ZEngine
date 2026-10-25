@@ -27,6 +27,8 @@ zengine-remote.workspace = true
 zengine-gi.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+tar.workspace = true
+flate2.workspace = true
 rfd = "0.17"
 
 [target.'cfg(windows)'.dependencies]

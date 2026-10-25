@@ -127,6 +127,10 @@ namespace ZEngine
                     RunStatic(m => m.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>() is { } a &&
                                    (int)a.loadType == root.GetProperty("loadType").GetInt32());
                     return "{\"ok\":true}";
+#if !ZENGINE_AOT
+                case "aotDirectives":   // NativeAOT build: rd.xml for the generic instantiations of the player's scripts
+                    return AotDirectives.Write(root);
+#endif
                 case "loadError":   // why the last LoadScripts failed
                     return "{\"error\":" + JsonSerializer.Serialize(ScriptHost.LastLoadError) + "}";
                 case "editorInit":
@@ -286,7 +290,11 @@ namespace ZEngine
                     return ZEngineEditor.EditorHost.ExecuteMethod(root.GetProperty("method").GetString() ?? "");
                 // ---- `zengine` CLI ----
                 case "eval":
+#if ZENGINE_AOT
+                    return "{\"error\":\"eval needs the C# compiler, which a NativeAOT player does not have\"}";
+#else
                     return ScriptEval.Run(root.TryGetProperty("code", out JsonElement code) ? code.GetString() ?? "" : "");
+#endif
                 case "cliList":
                     return ZEngineEditor.CliHost.List();
                 case "cliRun":
