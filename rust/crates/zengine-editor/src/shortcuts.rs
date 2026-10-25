@@ -245,7 +245,7 @@ impl EditorApp {
         self.add_command("File/Build Settings...", "Global", "Ctrl+Shift+B", |a| a.show.build = true);
         self.add_command("File/Build And Run", "Global", "Ctrl+B", |a| {
             if a.editing() {
-                a.build_and_run()
+                a.request_build_and_run()
             }
         });
         self.add_command("Edit/Undo", "Global", "Ctrl+Z", |a| a.do_undo());

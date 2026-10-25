@@ -12,7 +12,7 @@ use serde_json::json;
 use zengine_anim::AnimationSystem;
 use zengine_assets::{AssetDatabase, ImportHooks};
 use zengine_audio::AudioSystem;
-use zengine_core::{Json, ObjectId, files, log_error, log_info, log_warn};
+use zengine_core::{Json, ObjectId, files, log_error, log_info, log_warn, progress};
 use zengine_math::{Color, Quat, Vec2, Vec3};
 use zengine_nav::NavigationSystem;
 use zengine_physics::{Physics2DWorld, PhysicsEvent, PhysicsEventKind, PhysicsWorld};
@@ -382,6 +382,7 @@ impl Engine {
             db.set_project_root(&cfg.project_root);
             zengine_anim::install(&mut db);
             if cfg.compile_scripts && !cfg.project_root.as_os_str().is_empty() {
+                progress::report("Resolving packages", 0.0);
                 // Editor: resolve Packages/manifest.json (the offline package cache ships next to the executable).
                 let mut pm = self.packages.borrow_mut();
                 let builtin = if cfg.managed_dir.as_os_str().is_empty() {
@@ -398,6 +399,7 @@ impl Engine {
                 }
                 db.set_package_mounts(pm.mounts());
             }
+            progress::report("Scanning assets", 0.1);
             db.refresh();
         }
 
@@ -414,9 +416,11 @@ impl Engine {
             let api = cfg.native_api.unwrap_or_else(crate::bridge::native_api);
             self.scripts.set_editor(cfg.compile_scripts);
             self.scripts.set_execution_order(&self.settings.borrow().execution_order);
+            progress::report("Starting the .NET runtime", 0.35);
             if !self.scripts.initialize(&cfg.managed_dir, &api) {
                 log_error!("Scripting is unavailable (managed runtime failed to start)");
             } else if cfg.compile_scripts {
+                progress::report("Compiling scripts", 0.55);
                 self.rebuild_scripts();
             } else if !cfg.prebuilt_assembly.as_os_str().is_empty()
                 && (cfg.prebuilt_assembly.exists()
@@ -428,6 +432,7 @@ impl Engine {
             }
         }
         self.initialized.set(true);
+        progress::report("Engine ready", 1.0);
         true
     }
 

@@ -846,6 +846,18 @@ pub fn new_frame(delta_time: f32, display: Vec2) {
     }
 }
 
+/// Keeps the windows of the previous frame on screen as they were drawn, for a frame drawn over a UI that is not
+/// running (the build progress window over the editor), but those whose name starts with `except` (the windows the
+/// caller draws again). Call it right after [`new_frame`].
+pub fn keep_previous_frame(except: &str) {
+    with(|c| {
+        let f = c.frame;
+        for w in c.windows.iter_mut().filter(|w| w.last_frame == f - 1 && !w.name.starts_with(except)) {
+            w.last_frame = f;
+        }
+    });
+}
+
 pub fn get_time() -> f64 {
     with(|c| c.time)
 }

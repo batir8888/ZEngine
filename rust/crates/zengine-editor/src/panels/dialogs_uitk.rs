@@ -333,7 +333,7 @@ impl EditorApp {
                             b.end();
                             b.note("The folder is replaced. Scripts are compiled into the player assembly.");
                             b.begin_box("dlg-buttons");
-                            b.btn("Build", |a| a.build_from_dialog(), "");
+                            b.btn("Build", |a| a.request_build_from_dialog(), "");
                             b.btn("Cancel", close, "");
                             b.end();
                         } else {
