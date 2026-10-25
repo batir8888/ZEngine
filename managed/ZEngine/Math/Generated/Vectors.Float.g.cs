@@ -222,41 +222,41 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public float4(float x, float y, float z, float w) { this = F(Vector128.Create(x, y, z, w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float x, float y, float2 zw) { this.x = x; this.y = y; this.z = zw.x; this.w = zw.y; }
+        public float4(float x, float y, float2 zw) { this = F(Vector128.Create(x, y, zw.x, zw.y)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float x, float2 yz, float w) { this.x = x; this.y = yz.x; this.z = yz.y; this.w = w; }
+        public float4(float x, float2 yz, float w) { this = F(Vector128.Create(x, yz.x, yz.y, w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float x, float3 yzw) { this.x = x; this.y = yzw.x; this.z = yzw.y; this.w = yzw.z; }
+        public float4(float x, float3 yzw) { this = F(Vector128.Create(x, yzw.x, yzw.y, yzw.z)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float2 xy, float z, float w) { this.x = xy.x; this.y = xy.y; this.z = z; this.w = w; }
+        public float4(float2 xy, float z, float w) { this = F(Vector128.Create(xy.x, xy.y, z, w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float2 xy, float2 zw) { this.x = xy.x; this.y = xy.y; this.z = zw.x; this.w = zw.y; }
+        public float4(float2 xy, float2 zw) { this = F(Vector128.Create(xy.x, xy.y, zw.x, zw.y)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float3 xyz, float w) { this.x = xyz.x; this.y = xyz.y; this.z = xyz.z; this.w = w; }
+        public float4(float3 xyz, float w) { this = F(Vector128.Create(xyz.x, xyz.y, xyz.z, w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(float4 xyzw) { this.x = xyzw.x; this.y = xyzw.y; this.z = xyzw.z; this.w = xyzw.w; }
+        public float4(float4 xyzw) { this = xyzw; }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public float4(float v) { this = F(Vector128.Create(v)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(bool v) { this.x = v ? 1f : 0f; this.y = v ? 1f : 0f; this.z = v ? 1f : 0f; this.w = v ? 1f : 0f; }
+        public float4(bool v) { this = F(Vector128.Create(v ? 1f : 0f)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(bool4 v) { this.x = v.x ? 1f : 0f; this.y = v.y ? 1f : 0f; this.z = v.z ? 1f : 0f; this.w = v.w ? 1f : 0f; }
+        public float4(bool4 v) { this = F(Vector128.Create(v.x ? 1f : 0f, v.y ? 1f : 0f, v.z ? 1f : 0f, v.w ? 1f : 0f)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(int v) { this.x = (float)v; this.y = (float)v; this.z = (float)v; this.w = (float)v; }
+        public float4(int v) { this = F(Vector128.Create((float)v)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(int4 v) { this.x = (float)v.x; this.y = (float)v.y; this.z = (float)v.z; this.w = (float)v.w; }
+        public float4(int4 v) { this = F(Vector128.Create((float)v.x, (float)v.y, (float)v.z, (float)v.w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(uint v) { this.x = (float)v; this.y = (float)v; this.z = (float)v; this.w = (float)v; }
+        public float4(uint v) { this = F(Vector128.Create((float)v)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(uint4 v) { this.x = (float)v.x; this.y = (float)v.y; this.z = (float)v.z; this.w = (float)v.w; }
+        public float4(uint4 v) { this = F(Vector128.Create((float)v.x, (float)v.y, (float)v.z, (float)v.w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(half v) { this.x = (float)v; this.y = (float)v; this.z = (float)v; this.w = (float)v; }
+        public float4(half v) { this = F(Vector128.Create((float)v)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(half4 v) { this.x = (float)v.x; this.y = (float)v.y; this.z = (float)v.z; this.w = (float)v.w; }
+        public float4(half4 v) { this = F(Vector128.Create((float)v.x, (float)v.y, (float)v.z, (float)v.w)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(double v) { this.x = (float)v; this.y = (float)v; this.z = (float)v; this.w = (float)v; }
+        public float4(double v) { this = F(Vector128.Create((float)v)); }
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public float4(double4 v) { this.x = (float)v.x; this.y = (float)v.y; this.z = (float)v.z; this.w = (float)v.w; }
+        public float4(double4 v) { this = F(Vector128.Create((float)v.x, (float)v.y, (float)v.z, (float)v.w)); }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static implicit operator float4(float v) => new float4(v);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static explicit operator float4(bool v) => new float4(v);
