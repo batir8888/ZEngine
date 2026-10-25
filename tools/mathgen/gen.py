@@ -8,6 +8,8 @@
 #     mul/transpose/determinant/inverse.
 # Hand-written code (half, quaternion, RigidTransform, matrix statics, noise, Random, Unity-only helpers) lives next
 # to the generated files.
+# float4 arithmetic and the cheap componentwise functions of float4 run on one Vector128<float> (V/F in
+# float4.Simd.cs); they give the same bits as the scalar formulas.
 #
 # Run:  python tools/mathgen/gen.py
 # Writes managed/ZEngine/Math/Generated/*.g.cs (LF line endings) and deletes stale *.g.cs files there; commit the
@@ -163,6 +165,11 @@ def gen_vector(w, b, n):
         w(f'public static readonly {T} zero;')
     w()
     for params, body in vector_ctors(b, n):
+        # float4 from scalars is built in a register: four stores read back by one 16-byte load stall the CPU.
+        if b == 'float' and n == 4 and params == [(S, ch) for ch in c]:
+            body = ['this = F(Vector128.Create(x, y, z, w));']
+        elif b == 'float' and n == 4 and params == [(S, 'v')]:
+            body = ['this = F(Vector128.Create(v));']
         w(INL)
         w(f'public {T}({", ".join(f"{t} {p}" for t, p in params)}) {{ {" ".join(body)} }}')
     w()
@@ -174,7 +181,13 @@ def gen_vector(w, b, n):
         w(f'{INL} public static {kw} operator {T}({src}{n} v) => new {T}(v);')
     w()
 
+    simd = b == 'float' and n == 4
+
     def binop(op, ret, lt, rt, le, re):
+        if simd and op in '+-*/' and ret == T:
+            v = lambda t, e: f'V({e})' if t == T else f'Vector128.Create({e})'
+            w(f'{INL} public static {ret} operator {op}({lt} lhs, {rt} rhs) => F({v(lt, "lhs")} {op} {v(rt, "rhs")});')
+            return
         w(f'{INL} public static {ret} operator {op}({lt} lhs, {rt} rhs) => new {ret}({", ".join(f"{le(ch)} {op} {re(ch)}" for ch in c)});')
 
     vl = lambda ch: f'lhs.{ch}'
@@ -191,12 +204,19 @@ def gen_vector(w, b, n):
         for op in ['*', '+', '-', '/', '%']:
             three(op, T)
         one = lit(b, 1)
-        w(f'{INL} public static {T} operator ++({T} val) => new {T}({", ".join(f"val.{ch} + {one}" for ch in c)});')
-        w(f'{INL} public static {T} operator --({T} val) => new {T}({", ".join(f"val.{ch} - {one}" for ch in c)});')
+        if simd:
+            w(f'{INL} public static {T} operator ++({T} val) => F(V(val) + Vector128<float>.One);')
+            w(f'{INL} public static {T} operator --({T} val) => F(V(val) - Vector128<float>.One);')
+        else:
+            w(f'{INL} public static {T} operator ++({T} val) => new {T}({", ".join(f"val.{ch} + {one}" for ch in c)});')
+            w(f'{INL} public static {T} operator --({T} val) => new {T}({", ".join(f"val.{ch} - {one}" for ch in c)});')
         for op in ['<', '<=', '>', '>=']:
             three(op, B)
         neg = (lambda ch: f'unchecked((uint)-val.{ch})') if b == 'uint' else (lambda ch: f'-val.{ch}')
-        w(f'{INL} public static {T} operator -({T} val) => new {T}({", ".join(neg(ch) for ch in c)});')
+        if simd:   # flips the sign bit, as the scalar negation (0 - x would turn -0 into +0)
+            w(f'{INL} public static {T} operator -({T} val) => F(V(val) ^ Vector128.Create(-0.0f));')
+        else:
+            w(f'{INL} public static {T} operator -({T} val) => new {T}({", ".join(neg(ch) for ch in c)});')
         w(f'{INL} public static {T} operator +({T} val) => new {T}({", ".join(f"+val.{ch}" for ch in c)});')
     if b in ('int', 'uint'):
         w(f'{INL} public static {T} operator <<({T} x, int n) => new {T}({", ".join(f"x.{ch} << n" for ch in c)});')
@@ -258,7 +278,7 @@ def file_vectors(b):
     w = Writer()
     w(HEADER)
     for u in ['System', 'System.ComponentModel', 'System.Globalization', 'System.Runtime.CompilerServices',
-              'System.Runtime.InteropServices']:
+              'System.Runtime.InteropServices'] + (['System.Runtime.Intrinsics'] if b == 'float' else []):
         w(f'using {u};')
     w()
     w('namespace ZEngine')
@@ -477,6 +497,29 @@ FNS = [
        fams=('float',)),
 ]
 
+# float4 versions of the componentwise functions: 'VEC' applies the formula to whole vectors (float4 operators and
+# functions), a string is the body; $name is a parameter. Each gives the bits of the scalar formula.
+SIMD4 = {
+    'abs': 'F(Vector128.Abs(V($x)))',
+    'sqrt': 'F(Vector128.Sqrt(V($x)))',
+    'rsqrt': 'F(Vector128<float>.One / Vector128.Sqrt(V($x)))',
+    'rcp': 'F(Vector128<float>.One / V($x))',
+    'floor': 'F(Vector128.Floor(V($x)))',
+    'ceil': 'F(Vector128.Ceiling(V($x)))',
+    'round': 'F(Vector128.Round(V($x)))',
+    'trunc': 'F(Vector128.Truncate(V($x)))',
+    'frac': '$x - floor($x)',
+    'clamp': 'VEC', 'lerp': 'VEC', 'unlerp': 'VEC', 'remap': 'VEC', 'mad': 'VEC', 'square': 'VEC',
+    'radians': 'VEC', 'degrees': 'VEC',
+    'saturate': 'clamp($x, 0.0f, 1.0f)',
+    # The scalar min/max: y unless x is smaller (larger) or y is NaN.
+    'min': 'F(Vector128.ConditionalSelect(Vector128.LessThan(V($x), V($y)) | ~Vector128.Equals(V($y), V($y)), V($x), V($y)))',
+    'max': 'F(Vector128.ConditionalSelect(Vector128.GreaterThan(V($x), V($y)) | ~Vector128.Equals(V($y), V($y)), V($x), V($y)))',
+    'step': 'F(Vector128.GreaterThanOrEqual(V($x), V($threshold)) & Vector128<float>.One)',
+    'sign': 'F((Vector128.GreaterThan(V($x), Vector128<float>.Zero) & Vector128<float>.One) - (Vector128.LessThan(V($x), Vector128<float>.Zero) & Vector128<float>.One))',
+    'smoothstep': ('float4 t = saturate((x - xMin) / (xMax - xMin));', 't * t * (3.0f - (2.0f * t))'),
+}
+
 FAM_LITS = {b: {'zero': lit(b, 0), 'one': lit(b, 1), 'two': lit(b, 2), 'three': lit(b, 3)} for b in NUMERIC}
 FAM_LITS['bool'] = {}
 
@@ -517,6 +560,13 @@ def gen_fn(w, f, b, mode, n):
     expr = f.expr[b] if isinstance(f.expr, dict) else f.expr
     ret = type_of(f.ret, b, mode, n)
     params = ', '.join(f'{type_of(k, b, mode, n)} {p}' for k, p in f.params)
+    if b == 'float' and mode == 'vector' and n == 4 and f.name in SIMD4:
+        body = SIMD4[f.name]
+        if isinstance(body, tuple):
+            w(f'{INL} public static {ret} {f.name}({params}) {{ {body[0]} return {body[1]}; }}')
+            return
+        w(f'{INL} public static {ret} {f.name}({params}) => {subst(expr if body == "VEC" else body, b, f.params, None)};')
+        return
     body = subst(expr, b, f.params, None) if mode == 'scalar' else \
         f'new {ret}({", ".join(subst(expr, b, f.params, ch) for ch in comps(n))})'
     if f.pre:
@@ -553,7 +603,10 @@ def gen_vector_math(w, b):
         for params, _ in vector_ctors(b, n):
             w(f'{INL} public static {T} {T}({", ".join(f"{t} {p}" for t, p in params)}) => new {T}({", ".join(p for _, p in params)});')
         if b in NUMERIC:
-            w(f'{INL} public static {b} dot({T} x, {T} y) => {" + ".join(f"x.{ch} * y.{ch}" for ch in c)};')
+            if T == 'float4':   # summed in the scalar order (float4.Simd.cs)
+                w(f'{INL} public static float dot(float4 x, float4 y) => Dot(x, y);')
+            else:
+                w(f'{INL} public static {b} dot({T} x, {T} y) => {" + ".join(f"x.{ch} * y.{ch}" for ch in c)};')
             w(f'{INL} public static {b} csum({T} x) => {" + ".join(f"x.{ch}" for ch in c)};')
             mn, mx = f'x.{c[0]}', f'x.{c[0]}'
             for ch in c[1:]:
@@ -692,7 +745,7 @@ public static {S}4x4 fastinverse({S}4x4 m)
 def file_math():
     w = Writer()
     w(HEADER)
-    for u in ['System', 'System.Numerics', 'System.Runtime.CompilerServices']:
+    for u in ['System', 'System.Numerics', 'System.Runtime.CompilerServices', 'System.Runtime.Intrinsics']:
         w(f'using {u};')
     w()
     w(PRAGMA)

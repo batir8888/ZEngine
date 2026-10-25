@@ -272,7 +272,7 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 float4(half4 v) => new float4(v);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 float4(double v) => new float4(v);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4 float4(double4 v) => new float4(v);
-        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float dot(float4 x, float4 y) => x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float dot(float4 x, float4 y) => Dot(x, y);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float csum(float4 x) => x.x + x.y + x.z + x.w;
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float cmin(float4 x) => min(min(min(x.x, x.y), x.z), x.w);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float cmax(float4 x) => max(max(max(x.x, x.y), x.z), x.w);
