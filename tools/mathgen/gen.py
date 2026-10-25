@@ -165,11 +165,19 @@ def gen_vector(w, b, n):
         w(f'public static readonly {T} zero;')
     w()
     for params, body in vector_ctors(b, n):
-        # float4 from scalars is built in a register: four stores read back by one 16-byte load stall the CPU.
-        if b == 'float' and n == 4 and params == [(S, ch) for ch in c]:
-            body = ['this = F(Vector128.Create(x, y, z, w));']
-        elif b == 'float' and n == 4 and params == [(S, 'v')]:
-            body = ['this = F(Vector128.Create(v));']
+        # float4 is built in a register: four field stores read back by one 16-byte load stall the CPU.
+        if b == 'float' and n == 4:
+            if params == [(S, 'v')]:
+                body = ['this = F(Vector128.Create(v));']
+            else:
+                parts = [line[len(f'this.{ch} = '):-1] for line, ch in zip(body, c)]
+                assert len(body) == 4 and all(line.startswith(f'this.{ch} = ') for line, ch in zip(body, c)), body
+                if params == [(T, 'xyzw')]:
+                    body = ['this = xyzw;']
+                elif len(set(parts)) == 1:
+                    body = [f'this = F(Vector128.Create({parts[0]}));']
+                else:
+                    body = [f'this = F(Vector128.Create({", ".join(parts)}));']
         w(INL)
         w(f'public {T}({", ".join(f"{t} {p}" for t, p in params)}) {{ {" ".join(body)} }}')
     w()
