@@ -66,3 +66,10 @@ pub const COLLISION_BELOW: i32 = 4;
 
 /// Per layer: the layers it collides with (bit i = layer i).
 pub type CollisionMatrix = [u32; 32];
+
+/// Whether a world scale component moved away from the one shapes were built with. A lossy scale is decomposed from
+/// the world matrix, so it changes in the last bits whenever the object turns: comparing exact values rebuilt every
+/// turning body on each check (with 2000 bodies, every spawn rebuilt about half of them).
+fn scale_changed(built: f32, now: f32) -> bool {
+    (built - now).abs() > 1e-4 * built.abs().max(now.abs()).max(1e-3)
+}

@@ -32,6 +32,7 @@ use zengine_scene::components::{
 
 use crate::{
     COLLISION_ABOVE, COLLISION_BELOW, COLLISION_SIDES, CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind,
+    scale_changed,
 };
 
 /// Marks the sensor capsule that represents a CharacterController (bit of the collider's user data; the low 64
@@ -129,6 +130,7 @@ fn enabled(scene: &Scene, cid: ObjectId) -> bool {
 
 // ---- signatures: anything that requires rebuilding a body ------------------------------------------
 
+/// Everything a body is built from but its world scale (compared with a tolerance: see [`scale_changed`]).
 fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
     let Some(obj) = scene.get(go) else { return 0 };
     let mut h = hash_u(HASH_SEED, obj.layer as u32 as u64);
@@ -178,10 +180,6 @@ fn body_signature(scene: &Scene, go: ObjectId) -> u64 {
                 }
             }
         }
-    }
-    let s = scene.lossy_scale(go);
-    for f in [s.x, s.y, s.z] {
-        h = hash_f(h, f);
     }
     h
 }
@@ -251,6 +249,8 @@ struct BodyInfo {
     last_pos: Vec3,
     last_rot: Quat,
     signature: u64,
+    /// World scale the shapes were built with.
+    scale: Vec3,
     /// Cached rigidbody parameters to detect inspector / script changes.
     drag: f32,
     angular_drag: f32,
@@ -586,6 +586,7 @@ impl Sim {
             last_pos: pos,
             last_rot: rot,
             signature: body_signature(scene, go),
+            scale,
             drag: rb.as_ref().map_or(-1.0, |r| r.drag),
             angular_drag: rb.as_ref().map_or(-1.0, |r| r.angular_drag),
             use_gravity: rb.as_ref().is_none_or(|r| r.use_gravity),
@@ -790,6 +791,10 @@ impl Sim {
                 !scene.is_alive(**go)
                     || !scene.active_in_hierarchy(**go)
                     || body_signature(scene, **go) != info.signature
+                    || {
+                        let (a, b) = (info.scale, scene.lossy_scale(**go));
+                        scale_changed(a.x, b.x) || scale_changed(a.y, b.y) || scale_changed(a.z, b.z)
+                    }
             })
             .map(|(go, _)| *go)
             .collect();
