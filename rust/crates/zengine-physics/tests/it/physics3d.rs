@@ -617,3 +617,46 @@ fn character_rides_kinematic_platform() {
     }
     assert!(s.position(h).x - x0 > 0.8, "not carried: {:?}", s.position(h));
 }
+
+/// A scaled down crate resting on the ground (its lossy scale is exact while it is not turned).
+fn turned_crate(s: &mut Scene) -> ObjectId {
+    let g = s.create("Crate", None);
+    let mut t = s.transform_mut(g);
+    t.local_position = Vec3::new(0.0, 0.26, 0.0);
+    t.local_scale = Vec3::new(0.5, 0.5, 0.5);
+    drop(t);
+    s.add_component(g, "BoxCollider");
+    s.add_component(g, "Rigidbody");
+    g
+}
+
+#[test]
+fn structure_changes_keep_bodies() {
+    // Scale noise from a body's rotation does not rebuild it when other objects are created: a rebuild would enter
+    // its contacts again (and rebuilding thousands of bodies on every spawn made each spawn a long frame).
+    let (mut s, mut db) = setup();
+    let g = ground(&mut s, 0.0);
+    let c = turned_crate(&mut s);
+    let mut w = PhysicsWorld::new();
+    w.initialize(&mut db, &mut s);
+    let mut all = run(&mut w, &mut db, &mut s, 10);
+    // Spun around, it comes to rest turned: its lossy scale, decomposed from the rotated world matrix, is off in the
+    // last bits now.
+    w.set_angular_velocity(c, Vec3::new(0.0, 3.0, 0.0));
+    all.extend(run(&mut w, &mut db, &mut s, 120));
+    let ls = s.lossy_scale(c);
+    assert!(ls.x != 0.5 || ls.y != 0.5 || ls.z != 0.5, "the setup must give a noisy lossy scale: {ls:?}");
+    for i in 0..5 {
+        boxed(&mut s, "Spawned", Vec3::new(10.0 + 2.0 * i as f32, 0.5, 10.0), Vec3::new(1.0, 1.0, 1.0), false);
+        all.extend(run(&mut w, &mut db, &mut s, 2));
+    }
+    assert_eq!(count(&all, PhysicsEventKind::CollisionEnter, c, g), 1);
+    assert_eq!(count(&all, PhysicsEventKind::CollisionExit, c, g), 0);
+
+    // A real scale change rebuilds the body: the crate grows and rests higher.
+    assert!(near(s.position(c).y, 0.25, 0.05), "{:?}", s.position(c));
+    s.transform_mut(c).local_scale = Vec3::new(1.0, 1.0, 1.0);
+    s.bump_structure();
+    run(&mut w, &mut db, &mut s, 60);
+    assert!(near(s.position(c).y, 0.5, 0.05), "{:?}", s.position(c));
+}

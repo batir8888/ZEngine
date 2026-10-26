@@ -34,7 +34,7 @@ use zengine_scene::components::{
     PlatformEffector2D, PointEffector2D, Rigidbody2D, SurfaceEffector2D, points2d,
 };
 
-use crate::{CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind};
+use crate::{CollisionMatrix, ForceMode, PhysicsEvent, PhysicsEventKind, scale_changed};
 
 /// Result of a 2D raycast or shape cast.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -261,6 +261,8 @@ struct ShapeRec {
     colliders: Vec<ColliderHandle>,
     /// Hash of what the shapes were built from (`signature`); 0 before the first build.
     signature: u64,
+    /// World scale the shapes were built with (compared with a tolerance: see [`scale_changed`]).
+    scale: Vec2,
     seen: bool,
 }
 
@@ -428,11 +430,11 @@ impl Impl {
         }
     }
 
-    /// Identifies everything a collider's Rapier shapes are built from; a change rebuilds them. A hash of the
-    /// formatted values (checked for every collider every step: no string is built).
-    fn signature(scene: &Scene, c: Collider2DRef, go: ObjectId, body_go: ObjectId) -> u64 {
+    /// Identifies everything a collider's Rapier shapes are built from but the scale (`pc` is the collider's pose);
+    /// a change rebuilds them. A hash of the formatted values (checked for every collider every step: no string is
+    /// built).
+    fn signature(scene: &Scene, c: Collider2DRef, pc: &Pose2D, go: ObjectId, body_go: ObjectId) -> u64 {
         use std::fmt::Write as _;
-        let pc = pose_of(scene, go);
         let layer = scene.get(go).map_or(0, |g| g.layer);
         let mut h = SigHash::default();
         let _ = match c {
@@ -444,7 +446,7 @@ impl Impl {
             // The cells are summed up by the shape key (zengine_tilemap::update_tilemap_colliders).
             Collider2DRef::Tilemap(x) => write!(h, "{:?}|tm{}", x.base, x.shape_key),
         };
-        let _ = write!(h, "|{body_go}|{layer}|{},{}", pc.scale.x, pc.scale.y);
+        let _ = write!(h, "|{body_go}|{layer}");
         if body_go != go {
             let pb = pose_of(scene, body_go);
             let _ = write!(h, "|{:.4},{:.4},{:.4}", pc.p.x - pb.p.x, pc.p.y - pb.p.y, pc.angle - pb.angle);
@@ -622,10 +624,15 @@ impl Impl {
             if !self.bodies.get(&owner).is_some_and(|b| b.seen) {
                 self.ensure_body(scene, owner, None);
             }
-            let sig = Self::signature(scene, c, go, owner);
+            let pc = pose_of(scene, go);
+            let sig = Self::signature(scene, c, &pc, go, owner);
             let rec = self.shapes.entry(id).or_default();
             rec.seen = true;
-            if rec.signature == sig && rec.body_go == owner {
+            if rec.signature == sig
+                && rec.body_go == owner
+                && !scale_changed(rec.scale.x, pc.scale.x)
+                && !scale_changed(rec.scale.y, pc.scale.y)
+            {
                 continue;
             }
             let old = std::mem::take(&mut rec.colliders);
@@ -633,6 +640,7 @@ impl Impl {
             rec.body_go = owner;
             rec.go = go;
             rec.signature = sig;
+            rec.scale = pc.scale;
             self.remove_colliders(&old);
             if old_body != 0
                 && old_body != owner
