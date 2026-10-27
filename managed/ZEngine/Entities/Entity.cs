@@ -28,6 +28,13 @@ namespace ZEngine.Entities
     // An element of a DynamicBuffer<T>: a resizable array per entity.
     public interface IBufferElementData { }
 
+    // A value shared by many entities (a struct; it may hold references, such as a Mesh and a Material). Entities with
+    // equal values share chunks: the value is a property of the chunk, not stored per entity. Changing it moves the
+    // entity to another chunk; queries can filter by it (SetSharedComponentFilter, WithSharedComponentFilter).
+    // Values are compared with EqualityComparer<T>.Default (implement IEquatable<T> for speed) and kept while the
+    // world lives.
+    public interface ISharedComponentData { }
+
     // Entities with this tag are skipped by queries unless they ask for it (EntityQueryOptions.IncludeDisabled).
     // GameObject entities get it while their GameObject is inactive in the hierarchy.
     public struct Disabled : IComponentData { }
@@ -62,6 +69,7 @@ namespace ZEngine.Entities
         public Type GetManagedType() => TypeManager.GetType(TypeIndex);
         public bool IsBuffer => TypeManager.GetInfo(TypeIndex).Kind == ComponentKind.Buffer;
         public bool IsManagedComponent => TypeManager.GetInfo(TypeIndex).Kind == ComponentKind.Managed;
+        public bool IsSharedComponent => TypeManager.GetInfo(TypeIndex).Kind == ComponentKind.Shared;
         public bool IsZeroSized => TypeManager.GetInfo(TypeIndex).SizeInChunk == 0;
 
         public static bool operator ==(ComponentType a, ComponentType b) => a.TypeIndex == b.TypeIndex && a.AccessModeType == b.AccessModeType;

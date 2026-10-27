@@ -171,6 +171,7 @@ namespace ZEngine.Entities
         public BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData
             => new(isReadOnly, GlobalSystemVersion);
         public EntityTypeHandle GetEntityTypeHandle() => default;
+        public SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(TypeManager.GetTypeIndex<T>());
         public EntityStorageInfoLookup GetEntityStorageInfoLookup() => new(EntityManager.m_Store);
     }
 
@@ -217,6 +218,7 @@ namespace ZEngine.Entities
         public ComponentTypeHandle<T> GetComponentTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => m_State.GetComponentTypeHandle<T>(isReadOnly);
         public BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => m_State.GetBufferTypeHandle<T>(isReadOnly);
         public EntityTypeHandle GetEntityTypeHandle() => default;
+        public SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(TypeManager.GetTypeIndex<T>());
     }
 
     // A system that updates other systems, sorted by UpdateBefore/UpdateAfter and OrderFirst/OrderLast.

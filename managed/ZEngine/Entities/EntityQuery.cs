@@ -69,18 +69,37 @@ namespace ZEngine.Entities
     }
 
     // Up to two components whose change makes a chunk pass a change filter (chunks pass when either changed since the
-    // version; version 0 lets everything pass).
+    // version; version 0 lets everything pass), and up to two shared component values the chunks must have (their
+    // archetypes, in fact: a value index of -1 matches nothing).
     internal struct ChangeFilter
     {
         public int Type0, Type1;
         public uint Version;
+        public int SharedType0, SharedValue0, SharedType1, SharedValue1;
         public bool Active => Type0 != 0;
+        public bool SharedActive => SharedType0 != 0;
 
         public void Add(int typeIndex)
         {
             if (Type0 == 0 || Type0 == typeIndex) Type0 = typeIndex;
             else if (Type1 == 0 || Type1 == typeIndex) Type1 = typeIndex;
             else throw new InvalidOperationException("A query can have at most two change filters");
+        }
+
+        public void AddShared(int typeIndex, int value)
+        {
+            if (SharedType0 == 0 || SharedType0 == typeIndex) (SharedType0, SharedValue0) = (typeIndex, value);
+            else if (SharedType1 == 0 || SharedType1 == typeIndex) (SharedType1, SharedValue1) = (typeIndex, value);
+            else throw new InvalidOperationException("A query can have at most two shared component filters");
+        }
+
+        public void ResetShared() => SharedType0 = SharedValue0 = SharedType1 = SharedValue1 = 0;
+
+        internal bool PassesShared(Archetype a)
+        {
+            if (SharedType0 == 0) return true;
+            if (a.SharedValueOf(SharedType0) != SharedValue0) return false;
+            return SharedType1 == 0 || a.SharedValueOf(SharedType1) == SharedValue1;
         }
 
         internal static bool DidChange(uint changeVersion, uint since) => since == 0 || (int)(changeVersion - since) > 0;
@@ -118,7 +137,7 @@ namespace ZEngine.Entities
             while (m_Archetype < m_Archetypes.Count)
             {
                 Archetype a = m_Archetypes[m_Archetype];
-                if (++m_Chunk < a.ChunkCount)
+                if (++m_Chunk < a.ChunkCount && (m_Chunk > 0 || m_Filter.PassesShared(a)))
                 {
                     chunk = a.ChunkAt(m_Chunk);
                     if (m_Filter.Passes(chunk)) return true;
@@ -271,8 +290,29 @@ namespace ZEngine.Entities
         }
 
         public void AddChangedVersionFilter(ComponentType type) => m_Filter.Add(type.TypeIndex);
+
+        // Only the entities whose shared component has this value (replaces the query's shared component filters).
+        public void SetSharedComponentFilter<T>(T value) where T : struct, ISharedComponentData
+        {
+            m_Filter.ResetShared();
+            AddSharedComponentFilter(value);
+        }
+
+        public void SetSharedComponentFilter<T1, T2>(T1 value1, T2 value2) where T1 : struct, ISharedComponentData where T2 : struct, ISharedComponentData
+        {
+            m_Filter.ResetShared();
+            AddSharedComponentFilter(value1);
+            AddSharedComponentFilter(value2);
+        }
+
+        public void AddSharedComponentFilter<T>(T value) where T : struct, ISharedComponentData
+            => m_Filter.AddShared(TypeManager.GetTypeIndex<T>(), m_Manager.m_Shared.Of<T>().IndexOf(value, true));
+
+        public void SetSharedComponentFilterManaged<T>(T value) where T : struct, ISharedComponentData => SetSharedComponentFilter(value);
+        public void AddSharedComponentFilterManaged<T>(T value) where T : struct, ISharedComponentData => AddSharedComponentFilter(value);
+
         public void ResetFilter() => m_Filter = default;
-        public bool HasFilter() => m_Filter.Active;
+        public bool HasFilter() => m_Filter.Active || m_Filter.SharedActive;
 
         internal ChunkIterator Chunks() => new(m_Data, Filter);
 
@@ -302,6 +342,7 @@ namespace ZEngine.Entities
         public bool IsEmpty => CalculateEntityCount() == 0;
         public bool IsEmptyIgnoreFilter => CalculateEntityCountWithoutFiltering() == 0;
 
+        // Whether the entity's archetype matches (filters aside).
         public bool Matches(Entity entity)
         {
             if (!m_Manager.Exists(entity)) return false;
@@ -488,6 +529,26 @@ namespace ZEngine.Entities
 
         public bool DidChange<T>(ref ComponentTypeHandle<T> handle, uint version) where T : unmanaged, IComponentData
             => ChangeFilter.DidChange(GetChangeVersion(ref handle), version);
+
+        public bool Has<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData => m_Chunk->Archetype->IndexOf(handle.m_TypeIndex) >= 0;
+
+        // The index of the chunk's value of a shared component in the world (equal values, equal indices; -1 when the
+        // chunk does not have it).
+        public int GetSharedComponentIndex<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData
+        {
+            int i = m_Chunk->Archetype->IndexOf(handle.m_TypeIndex);
+            return i < 0 ? -1 : m_Chunk->Archetype->SharedValues[i];
+        }
+
+        public T GetSharedComponent<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData
+        {
+            int v = GetSharedComponentIndex(handle);
+            if (v < 0) throw new ArgumentException($"The chunk has no {typeof(T).Name}");
+            return SharedComponentStore.FromHandle(m_Chunk->Archetype->Store).Of<T>().Values[v];
+        }
+
+        public T GetSharedComponent<T>(SharedComponentTypeHandle<T> handle, EntityManager entityManager) where T : struct, ISharedComponentData => GetSharedComponent(handle);
+        public T GetSharedComponentManaged<T>(SharedComponentTypeHandle<T> handle, EntityManager entityManager) where T : struct, ISharedComponentData => GetSharedComponent(handle);
 
         public bool Equals(ArchetypeChunk other) => m_Chunk == other.m_Chunk;
         public override bool Equals(object? obj) => obj is ArchetypeChunk c && Equals(c);

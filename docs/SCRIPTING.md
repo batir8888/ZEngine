@@ -1341,6 +1341,18 @@ public class Spawner : MonoBehaviour
 `EntityCommandBuffer`. Готовый `EntityQuery` даёт `SystemAPI.QueryBuilder().WithAll<A>().Build()` или
 `state.GetEntityQuery(...)` (`CalculateEntityCount`, `ToEntityArray`, `ToComponentDataArray`, синглтоны).
 
+**Разделяемые компоненты.** `ISharedComponentData` — структура (может хранить ссылки, например `Mesh` и `Material`),
+одно значение на группу сущностей: сущности с равными значениями лежат в одних чанках, значение хранится не у каждой
+сущности, а у чанка (точнее, у архетипа: архетипы, различающиеся только значениями, — «братья» с одним
+`EntityArchetype`). `em.AddSharedComponent(e, v)`, `SetSharedComponent` (переносит сущность в чанки нового значения),
+`GetSharedComponent<T>(e)`, `GetAllUniqueSharedComponents(list)`; варианты с суффиксом `Managed` — те же вызовы.
+Фильтр по значению: `query.SetSharedComponentFilter(v)` / `AddSharedComponentFilter` и
+`SystemAPI.Query<...>().WithSharedComponentFilter(v)`; в чанке — `chunk.GetSharedComponent(handle)` и
+`GetSharedComponentIndex(handle)` (равные значения — равные индексы), `handle = SystemAPI.GetSharedComponentTypeHandle<T>()`.
+Буфер команд: `ecb.AddSharedComponent` / `SetSharedComponent` (главный поток). Значения сравниваются через
+`EqualityComparer<T>.Default` (реализуйте `IEquatable<T>`) и хранятся, пока жив мир. Типичное применение — группировка
+по мешу и материалу для отрисовки, по команде, по уровню детализации.
+
 **Задания.** `IJobEntity<T1…T4>` планируется через запрос: `Query<...>().ScheduleParallel(job)` / `.Schedule(job)` /
 `.Run(job)`. `IJobChunk` — `job.ScheduleParallel(query)`, данные чанка через `ComponentTypeHandle<T>` /
 `BufferTypeHandle<T>`, доступ к другим сущностям — `ComponentLookup<T>` / `BufferLookup<T>`. Зависимости заданий
@@ -1386,8 +1398,7 @@ foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
 объектов — 0,3 мс (30 нс на объект). С оптимизацией Debug (по умолчанию в редакторе) код систем медленнее в 3–5 раз.
 
 **Ограничения.** Сущности без GameObject пока не рисуются (инстансинг — FR-DOTS-03). Нет включаемых компонентов
-(`IEnableableComponent`), разделяемых компонентов (`ISharedComponentData`), подсцен и запекания в редакторе: бейкеры
-работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
+(`IEnableableComponent`), подсцен и запекания в редакторе: бейкеры работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
 Play пересоздаёт миры: сущности без GameObject и данные, добавленные объектам через `AddComponentData`, теряются, а
 объекты с MonoBehaviour-компонентами и бейкерами связываются заново. С NativeAOT ECS не проверялся.
 

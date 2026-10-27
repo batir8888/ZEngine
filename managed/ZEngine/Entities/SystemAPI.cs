@@ -27,6 +27,7 @@ namespace ZEngine.Entities
         public static ComponentTypeHandle<T> GetComponentTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => new(isReadOnly, CurrentManager.GlobalSystemVersion);
         public static BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => new(isReadOnly, CurrentManager.GlobalSystemVersion);
         public static EntityTypeHandle GetEntityTypeHandle() => default;
+        public static SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(TypeManager.GetTypeIndex<T>());
         public static unsafe EntityStorageInfoLookup GetEntityStorageInfoLookup() => new(CurrentManager.m_Store);
 
         // ---- singletons ----------------------------------------------------------------------------------------------

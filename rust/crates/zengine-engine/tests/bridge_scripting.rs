@@ -2534,6 +2534,7 @@ public struct BurstBroken : IJob
 }
 
 const ECS_PROBE_CS: &str = r#"using System;
+using System.Collections.Generic;
 using ZEngine;
 using ZEngine.Collections;
 using ZEngine.Entities;
@@ -2543,6 +2544,7 @@ using ZEngine.Burst;
 
 public struct Velocity : IComponentData { public float3 Value; }
 public struct Lifetime : IComponentData { public int Frames; }
+public struct EcsTeam : ISharedComponentData { public int Id; }
 public struct Rise : IComponentData { public float Speed; }
 public struct Range : IComponentData { public float Value; }
 public struct Hit : IBufferElementData { public int Value; }
@@ -2749,6 +2751,43 @@ public class EcsProbe : MonoBehaviour
             sleeperGo.SetActive(true);
             new GameObject("Ecs4:" + doomed2Gone);
         }
+        else if (frame == 5)
+        {
+            // Shared components: equal values share chunks, queries filter by value, a command buffer sets values.
+            var team = em.CreateArchetype(typeof(LocalTransform), typeof(EcsTeam));
+            Entity a = em.CreateEntity(team), b = em.CreateEntity(team), c = em.CreateEntity(team);
+            em.SetSharedComponent(a, new EcsTeam { Id = 1 });
+            em.SetSharedComponent(b, new EcsTeam { Id = 1 });
+            em.AddSharedComponent(c, new EcsTeam { Id = 2 });
+            bool sameArchetype = em.GetArchetype(a) == em.GetArchetype(c) && em.GetArchetype(a) == team;
+            EntityQuery q = em.CreateEntityQuery(typeof(EcsTeam));
+            q.SetSharedComponentFilter(new EcsTeam { Id = 1 });
+            int ones = q.CalculateEntityCount();
+            int twos = 0, threes = 0;
+            foreach (var t in SystemAPI.Query<RefRO<LocalTransform>>().WithSharedComponentFilter(new EcsTeam { Id = 2 })) twos++;
+            foreach (var t in SystemAPI.Query<RefRO<LocalTransform>>().WithSharedComponentFilter(new EcsTeam { Id = 3 })) threes++;
+            var ecb = new EntityCommandBuffer(Allocator.Temp);
+            ecb.SetSharedComponent(a, new EcsTeam { Id = 3 });
+            Entity d = ecb.CreateEntity();
+            ecb.AddSharedComponent(d, new EcsTeam { Id = 3 });
+            ecb.Playback(em);
+            ecb.Dispose();
+            q.SetSharedComponentFilter(new EcsTeam { Id = 3 });
+            int threesAfter = q.CalculateEntityCount();
+            Entity copy = em.Instantiate(c);
+            int sum = 0;
+            q.ResetFilter();
+            var chunks = q.ToArchetypeChunkArray(Allocator.Temp);
+            foreach (ArchetypeChunk ch in chunks) sum += ch.GetSharedComponent(em.GetSharedComponentTypeHandle<EcsTeam>()).Id * ch.Count;
+            chunks.Dispose();
+            var values = new List<EcsTeam>();
+            em.GetAllUniqueSharedComponents(values);
+            em.RemoveComponent<EcsTeam>(b);
+            new GameObject("Ecs5:" + sameArchetype + ":" + ones + ":" + twos + ":" + threes + ":" + threesAfter + ":"
+                           + em.GetSharedComponent<EcsTeam>(copy).Id + ":" + sum + ":" + values.Count + ":" + !em.HasComponent<EcsTeam>(b));
+            foreach (Entity e in new[] { a, b, c, copy }) em.DestroyEntity(e);
+            em.DestroyEntity(q);
+        }
         else if (frame == 6)
         {
             EntityQuery moving = SystemAPI.QueryBuilder().WithAll<Velocity>().Build();
@@ -2802,6 +2841,7 @@ fn entities(e: &Engine, root: &Path) {
             "Ecs0:True:False:True",
             "Ecs3:True:True:True:True:1:1,3,3:2:1:False",
             "Ecs4:True",
+            "Ecs5:True:2:1:0:2:2:11:4:True",
             "Ecs6:990:5:True:990:True:5:5:5:7:3:False:True",
             "Ecs7:True:True:True:5",
         ] {
