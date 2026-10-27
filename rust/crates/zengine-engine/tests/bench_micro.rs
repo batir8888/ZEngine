@@ -310,6 +310,7 @@ public class BenchGetComponent : MonoBehaviour
 const BENCH_ECS_CS: &str = r#"using ZEngine;
 using ZEngine.Collections;
 using ZEngine.Entities;
+using ZEngine.Rendering;
 using ZEngine.Transforms;
 
 public struct BenchVel : IComponentData { public float3 Value; }
@@ -369,6 +370,25 @@ public class BenchSpawnJobs : MonoBehaviour
 public class BenchSpawnLoop : BenchSpawnJobs
 {
     protected override bool Jobs => false;
+}
+
+// The job's 100k moving entities, drawn (two RenderMesh values): the batches go to the renderer every frame.
+public class BenchSpawnRender : MonoBehaviour
+{
+    void Start()
+    {
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        var archetype = em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(BenchVel), typeof(RenderMesh));
+        var all = new NativeArray<Entity>(100000, Allocator.Temp);
+        em.CreateEntity(archetype, all);
+        for (int i = 0; i < all.Length; i++)
+        {
+            em.SetComponentData(all[i], LocalTransform.FromPosition(new float3(i % 300, 0f, i / 300)));
+            em.SetComponentData(all[i], new BenchVel { Value = new float3(1f, 0f, 0f) });
+            em.SetSharedComponent(all[i], new RenderMesh("builtin:Cube", i % 2 == 0 ? "builtin:Red" : "builtin:Green"));
+        }
+        all.Dispose();
+    }
 }
 
 public class BenchSpawnMono : MonoBehaviour
@@ -524,7 +544,8 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
     // The ECS, added last so that its systems don't run in the ticks above: moving 100k entities by a parallel
     // IJobEntity and by a main-thread foreach, against 10k GameObjects moved by MonoBehaviour.Update and 10k
     // GameObject entities moved by the job (their transforms synced both ways), and the sync of 10k GameObject entities
-    // that stand still. Each minus the tick of the empty scene. Scripts are optimized (the editor's Release code
+    // that stand still, and the job's entities drawn (their instance batches handed to the renderer, which this
+    // headless tick does not run). Each minus the tick of the empty scene. Scripts are optimized (the editor's Release code
     // optimization, as in a player build).
     engine.scripts().set_release_code(true);
     common::write(&scripts.join("BenchEcs.cs"), BENCH_ECS_CS);
@@ -553,6 +574,7 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
     r.record("entities.mono10k", tick_with("BenchSpawnMono") - empty, "ms/tick");
     r.record("entities.linked10k", tick_with("BenchSpawnLinked") - empty, "ms/tick");
     r.record("entities.linkedStatic10k", tick_with("BenchSpawnLinkedStatic") - empty, "ms/tick");
+    r.record("entities.render100k", tick_with("BenchSpawnRender") - empty, "ms/tick");
     engine.shutdown();
 }
 
@@ -601,7 +623,7 @@ fn micro_benchmarks() {
     bench_scripts(&mut r, tmp.path());
     bench_recorder();
     // Differences between two timings (the cost of one part of a tick) only have to be finite.
-    const DIFFERENCES: [&str; 12] = [
+    const DIFFERENCES: [&str; 13] = [
         "scripts.debugLog",
         "scripts.sendMessage",
         "scripts.transformPosition",
@@ -614,6 +636,7 @@ fn micro_benchmarks() {
         "entities.mono10k",
         "entities.linked10k",
         "entities.linkedStatic10k",
+        "entities.render100k",
     ];
     for (name, v) in &r.0 {
         let x = v["value"].as_f64().unwrap();

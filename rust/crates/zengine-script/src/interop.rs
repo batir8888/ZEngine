@@ -232,6 +232,11 @@ pub struct NativeApi {
     pub tf_read_many: Option<unsafe extern "C" fn(ids: *const u32, n: i32, out: *mut f32, state: *mut u8)>,
     /// Sets world position and rotation; the local scale is multiplied by new / current world scale x.
     pub tf_write_many: Option<unsafe extern "C" fn(ids: *const u32, n: i32, data: *const f32)>,
+    /// Replaces the scene's instance batches (ECS rendering). Per batch: "mesh\0material\0" in `refs` and four ints
+    /// in `batches` (instance count, layer, flags: 1 cast shadows, 2 receive shadows, 0); `matrices` holds 16 floats per
+    /// instance, batch after batch.
+    pub render_instances:
+        Option<unsafe extern "C" fn(refs: *const u8, batches: *const i32, count: i32, matrices: *const f32)>,
 }
 
 impl NativeApi {
@@ -360,7 +365,7 @@ impl Default for ManagedApi {
 
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
-const _: () = assert!(size_of::<NativeApi>() == 8 + 109 * P);
+const _: () = assert!(size_of::<NativeApi>() == 8 + 110 * P);
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -380,6 +385,7 @@ const _: () = assert!(offset_of!(NativeApi, editor_gui) == 8 + 99 * P);
 const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 101 * P);
 const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 106 * P);
 const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 108 * P);
+const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 109 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

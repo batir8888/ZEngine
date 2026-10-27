@@ -1353,6 +1353,26 @@ public class Spawner : MonoBehaviour
 `EqualityComparer<T>.Default` (реализуйте `IEquatable<T>`) и хранятся, пока жив мир. Типичное применение — группировка
 по мешу и материалу для отрисовки, по команде, по уровню детализации.
 
+**Отрисовка сущностей.** Сущность без GameObject рисуется, если у неё есть разделяемый компонент
+`ZEngine.Rendering.RenderMesh` (`mesh`, `material` — ссылки на ассеты, как у `MeshRenderer`: `"builtin:Cube"` или GUID;
+`layer`, `castShadows`, `receiveShadows`) и `LocalToWorld`:
+
+```csharp
+var e = em.CreateEntity(typeof(LocalTransform));
+em.SetComponentData(e, LocalTransform.FromPosition(new float3(0f, 1f, 0f)));
+RenderMeshUtility.AddComponents(e, em, new RenderMesh("builtin:Cube", "builtin:Red"));
+```
+
+`EntitiesGraphicsSystem` (группа представления) в конце кадра передаёт рендеру пакеты: по одному на значение
+`RenderMesh`, с мировыми матрицами экземпляров; если с прошлого кадра ни один чанк не менялся, рендер рисует прежние
+пакеты. Рендер отсекает экземпляры по пирамиде видимости и слоям камеры и рисует непрозрачные экземпляры одного меша и
+материала одним вызовом с инстансингом, тени — тоже. `gameObject.ConvertToEntity()` даёт `RenderMesh` объектам с
+включённым `MeshRenderer`. Сущности с `Disabled` и префабы не рисуются; цвет `Renderer.color`, свойства материала на
+экземпляр, LOD и выбор мышью в редакторе для сущностей не поддерживаются. Замер: 100 000 движущихся сущностей (два
+значения `RenderMesh`) — 2,3 мс на кадр в скриптах (`entities.render100k`, вместе с заданием, которое их двигает) и
+16–24 мс в рендере (256×256, тени; каждый экземпляр рендер пока обрабатывает как отдельную запись — отсечение,
+сортировка, данные экземпляра; рисуются они двумя вызовами).
+
 **Задания.** `IJobEntity<T1…T4>` планируется через запрос: `Query<...>().ScheduleParallel(job)` / `.Schedule(job)` /
 `.Run(job)`. `IJobChunk` — `job.ScheduleParallel(query)`, данные чанка через `ComponentTypeHandle<T>` /
 `BufferTypeHandle<T>`, доступ к другим сущностям — `ComponentLookup<T>` / `BufferLookup<T>`. Зависимости заданий
@@ -1397,8 +1417,8 @@ foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
 сущности, которые двигает задание, с синхронизацией Transform в обе стороны — 1,6 мс; синхронизация 10 000 неподвижных
 объектов — 0,3 мс (30 нс на объект). С оптимизацией Debug (по умолчанию в редакторе) код систем медленнее в 3–5 раз.
 
-**Ограничения.** Сущности без GameObject пока не рисуются (инстансинг — FR-DOTS-03). Нет включаемых компонентов
-(`IEnableableComponent`), подсцен и запекания в редакторе: бейкеры работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
+**Ограничения.** Нет включаемых компонентов (`IEnableableComponent`), подсцен и запекания в редакторе: бейкеры
+работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
 Play пересоздаёт миры: сущности без GameObject и данные, добавленные объектам через `AddComponentData`, теряются, а
 объекты с MonoBehaviour-компонентами и бейкерами связываются заново. С NativeAOT ECS не проверялся.
 

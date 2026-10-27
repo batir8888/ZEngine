@@ -3,9 +3,9 @@
 use std::ffi::c_char;
 
 use zengine_core::ObjectId;
-use zengine_math::{Color, Quat, Vec3};
+use zengine_math::{Color, Mat4, Quat, Vec3};
 use zengine_scene::components::{MeshRenderer, ScriptComponent, add_primitive_collider};
-use zengine_scene::{Archive, PropInfo, Scene, SceneSerializer, Transform};
+use zengine_scene::{Archive, InstanceBatch, PropInfo, Scene, SceneSerializer, Transform};
 use zengine_script::NativeApi;
 
 use super::{arg, bridge, copy_str, read_color, read_quat, read3, text, write, write3};
@@ -683,6 +683,51 @@ unsafe extern "C" fn tf_write_many(ids: *const u32, n: i32, data: *const f32) {
         }
     })
 }
+/// ECS rendering: the scene's instance batches (see `NativeApi::render_instances`).
+unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, count: i32, matrices: *const f32) {
+    bridge("render_instances", (), |e| {
+        let count = count.max(0) as usize;
+        // SAFETY: the caller passes `count` batches of four ints, two NUL-terminated strings per batch and 16 floats per
+        // instance.
+        let infos =
+            if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(batches.cast::<[i32; 4]>(), count) } };
+        let total: usize = infos.iter().map(|b| b[0].max(0) as usize).sum();
+        let all = if total == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(matrices.cast::<[[f32; 4]; 4]>(), total) }
+        };
+        let mut text = refs;
+        let mut next = || {
+            // SAFETY: see above.
+            let s = unsafe { std::ffi::CStr::from_ptr(text.cast()) };
+            text = unsafe { text.add(s.to_bytes().len() + 1) };
+            s.to_string_lossy().into_owned()
+        };
+        // The previous batches' matrix buffers are reused: fresh large allocations each frame cost page faults.
+        let mut s = e.scene().borrow_mut();
+        let mut spare: Vec<Vec<Mat4>> = s.set_instances(Vec::new()).into_iter().map(|b| b.matrices).collect();
+        let mut out = Vec::with_capacity(count);
+        let mut at = 0;
+        for b in infos {
+            let n = b[0].max(0) as usize;
+            let (mesh, material) = (next(), next());
+            let mut matrices = spare.pop().unwrap_or_default();
+            matrices.clear();
+            matrices.extend(all[at..at + n].iter().map(|&m| Mat4 { m }));
+            out.push(InstanceBatch {
+                mesh,
+                material,
+                matrices,
+                layer: b[1],
+                cast_shadows: b[2] & 1 != 0,
+                receive_shadows: b[2] & 2 != 0,
+            });
+            at += n;
+        }
+        s.set_instances(out);
+    })
+}
 unsafe extern "C" fn tf_get_parent(go: u32) -> u32 {
     bridge("tf_get_parent", 0, |e| with_go(e, go, |s| s.transform(go).parent()).flatten().unwrap_or(0))
 }
@@ -780,6 +825,7 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.tf_get_lossy_scale = Some(tf_get_lossy_scale);
     a.tf_read_many = Some(tf_read_many);
     a.tf_write_many = Some(tf_write_many);
+    a.render_instances = Some(render_instances);
     a.tf_get_parent = Some(tf_get_parent);
     a.tf_set_parent = Some(tf_set_parent);
     a.tf_child_count = Some(tf_child_count);

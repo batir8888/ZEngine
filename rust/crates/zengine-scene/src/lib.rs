@@ -15,7 +15,9 @@ mod transform;
 
 pub use archive::{Archive, JsonReader, JsonWriter, PropInfo, p, p_asset, p_range};
 pub use component::{Component, ComponentRegistry};
-pub use scene::{GameObject, Scene, SceneListener, SceneSettings, StructureChange, SubtreeChange, static_flags};
+pub use scene::{
+    GameObject, InstanceBatch, Scene, SceneListener, SceneSettings, StructureChange, SubtreeChange, static_flags,
+};
 pub use serializer::SceneSerializer;
 pub use storage::ComponentEntry;
 pub use transform::{Transform, TransformRef};

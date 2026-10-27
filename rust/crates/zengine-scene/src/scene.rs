@@ -176,6 +176,20 @@ struct ChangeLog {
 const CHANGE_LOG_CAP: usize = 1 << 16;
 
 static NEXT_SCENE_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_INSTANCES_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Meshes drawn without game objects (ECS entities with a RenderMesh): one batch per mesh, material and settings, with
+/// the world matrices of its instances. The scripts hand them over whenever they change ([`Scene::set_instances`]).
+#[derive(Clone, Debug, Default)]
+pub struct InstanceBatch {
+    /// Asset references as in MeshRenderer: "builtin:<Name>" or an asset GUID (empty material: the default).
+    pub mesh: String,
+    pub material: String,
+    pub matrices: Vec<Mat4>,
+    pub layer: i32,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
+}
 
 pub struct Scene {
     pub name: String,
@@ -209,6 +223,8 @@ pub struct Scene {
     listener: Option<Box<dyn SceneListener>>,
     /// Scratch for [`Scene::mark_dirty`].
     dirty_stack: Vec<ObjectId>,
+    instances: Vec<InstanceBatch>,
+    instances_version: u64,
 }
 
 impl Default for Scene {
@@ -268,7 +284,23 @@ impl Scene {
             next_seq: 1,
             listener: None,
             dirty_stack: Vec::new(),
+            instances: Vec::new(),
+            instances_version: 0,
         }
+    }
+
+    /// The instance batches to draw (see [`InstanceBatch`]).
+    pub fn instances(&self) -> &[InstanceBatch] {
+        &self.instances
+    }
+    /// Changes with every [`Scene::set_instances`], unique across scenes (0: never set).
+    pub fn instances_version(&self) -> u64 {
+        self.instances_version
+    }
+    /// Replaces the instance batches; returns the previous ones (their buffers can be reused).
+    pub fn set_instances(&mut self, batches: Vec<InstanceBatch>) -> Vec<InstanceBatch> {
+        self.instances_version = NEXT_INSTANCES_VERSION.fetch_add(1, Ordering::Relaxed);
+        std::mem::replace(&mut self.instances, batches)
     }
 
     // ------------------------------------------------------------------ ids and versions

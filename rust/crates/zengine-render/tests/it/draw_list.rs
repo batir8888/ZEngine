@@ -7,8 +7,8 @@ use zengine_assets::AssetDatabase;
 use zengine_core::{FastSet, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
-use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+use zengine_scene::{InstanceBatch, Scene};
 
 const SIZE: u32 = 32;
 
@@ -273,4 +273,48 @@ fn structural_edits_keep_the_draws_in_object_order() {
     }
     s.flush_destroyed();
     check("batch destroy", &mut s);
+}
+
+/// Instance batches (ECS entities) draw without game objects: one instanced draw per batch, culled by layer, kept
+/// when renderers are added after them, gone when the batches are cleared.
+#[test]
+fn instance_batches_draw_as_one_instanced_run() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let all = view(None, -1);
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Nothing);
+    let empty = r.stats().draw_calls;
+
+    let batch = |layer: i32| InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Red".into(),
+        matrices: (0..50)
+            .map(|i| Mat4::from_translation(Vec3::new((i % 10) as f32 * 0.4 - 1.8, (i / 10) as f32 * 0.4 - 0.8, 1.0)))
+            .collect(),
+        layer,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    s.set_instances(vec![batch(0)]);
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Red);
+    assert_eq!(r.stats().draw_calls, empty + 1, "50 instances of one mesh and material: one draw");
+
+    // A renderer created later (the list grows past the instance records): both draw, the green cube off-centre.
+    cube(&mut s, -6.0, "builtin:Green");
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Red);
+    let front = cube(&mut s, 0.0, "builtin:Green").0;
+    s.transform_mut(front).local_position = Vec3::new(0.0, 0.0, -2.0);
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Green);
+    s.destroy_immediate(front);
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Red);
+
+    // Layers: a camera that does not see layer 5 does not draw the batch.
+    s.set_instances(vec![batch(5)]);
+    assert_eq!(center(&mut r, &mut db, &mut s, &view(None, !(1 << 5)), &mut rt), Seen::Nothing);
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Red);
+
+    s.set_instances(Vec::new());
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Nothing);
 }
