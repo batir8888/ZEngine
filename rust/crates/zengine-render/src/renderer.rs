@@ -2166,7 +2166,7 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|(d, idx, cell)| idx.get(&r.go).is_some_and(|&k| !d.is_visible(*cell, k)))
             {
-                self.stats.culled += 1;
+                self.stats.culled += r.instances.as_ref().map_or(1, |c| c.count as i32);
                 continue;
             }
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
