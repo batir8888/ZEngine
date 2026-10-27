@@ -318,3 +318,95 @@ fn instance_batches_draw_as_one_instanced_run() {
     s.set_instances(Vec::new());
     assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Nothing);
 }
+
+#[test]
+fn instance_batches_draw_their_visible_chunks() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    // Instances far off to the side, except `seen` at the centre of the view at depth `z`.
+    let batch = |material: &str, n: usize, seen: usize, z: f32| InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: material.into(),
+        matrices: (0..n)
+            .map(|i| {
+                let p = if i == seen { Vec3::new(0.0, 0.0, z) } else { Vec3::new(50.0 + i as f32 * 2.0, 0.0, z) };
+                Mat4::from_translation(p)
+            })
+            .collect(),
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    let shadowed = ViewParams { shadows: true, ..view(None, -1) };
+    // The visible instance is in a later chunk of its batch: drawn from its place in the batch's instances.
+    s.set_instances(vec![batch("builtin:Red", 3000, 2000, 1.0)]);
+    assert_eq!(center(&mut r, &mut db, &mut s, &view(None, -1), &mut rt), Seen::Red);
+    assert!(r.stats().objects < 3000, "chunks out of view are culled: {}", r.stats().objects);
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Red);
+
+    // Two batches, the second one's instance in front.
+    s.set_instances(vec![batch("builtin:Red", 3000, 2000, 1.0), batch("builtin:Green", 700, 600, 0.0)]);
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Green);
+    s.set_instances(vec![batch("builtin:Red", 3000, 2000, 1.0), batch("builtin:Green", 700, 10, 3.0)]);
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Red);
+}
+
+/// Frame times of 100k instanced cubes (a 316 x 316 grid seen from above at an angle, shadows on), static and moved
+/// every frame, at 256 x 256: `cargo test --release -p zengine-render --test it instance_frame_times -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn instance_frame_times() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(256, 256);
+    let eye = Vec3::new(0.0, 120.0, -260.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.0, -40.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.3, 1000.0),
+        use_skybox: false,
+        shadows: true,
+        ..Default::default()
+    };
+    let grid = |t: f32| InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Red".into(),
+        matrices: (0..100_000)
+            .map(|i| {
+                let (x, z) = ((i % 316) as f32 * 1.5 - 237.0, (i / 316) as f32 * 1.5 - 237.0);
+                Mat4::from_translation(Vec3::new(x, (x * 0.05 + t).sin(), z))
+            })
+            .collect(),
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    let mut frame = |r: &mut Renderer, s: &mut Scene| {
+        let t = std::time::Instant::now();
+        r.render_scene(&mut db, s, &vp, &mut rt);
+        r.readback_rgba(&rt).unwrap();
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    const FRAMES: usize = 40;
+    let empty = median((0..FRAMES).map(|_| frame(&mut r, &mut s)).collect());
+    s.set_instances(vec![grid(0.0)]);
+    let still = median((0..FRAMES).map(|_| frame(&mut r, &mut s)).collect());
+    let draws = r.stats().draw_calls;
+    let moving = median(
+        (0..FRAMES)
+            .map(|k| {
+                s.set_instances(vec![grid(k as f32 * 0.1)]);
+                frame(&mut r, &mut s)
+            })
+            .collect(),
+    );
+    println!("instances: empty {empty:.2} ms, static {still:.2} ms, moving {moving:.2} ms, {draws} draw calls");
+}

@@ -40,7 +40,7 @@ mod lights2d;
 mod probes;
 mod streaming;
 mod vt;
-use draw_list::{DrawKind, DrawList};
+use draw_list::{DrawKind, DrawList, InstanceRange};
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
@@ -421,6 +421,8 @@ struct DrawRec {
     bones: Vec<ObjectId>,
     /// Skinned: this frame's bone palette (bind pose * bone world), shared by every pass.
     skin: Option<UniformRef>,
+    /// A chunk of an instance batch: its instances, drawn with their matrices instead of `world`.
+    instances: Option<InstanceRange>,
 }
 
 #[derive(Clone)]
@@ -1462,10 +1464,12 @@ impl Renderer {
             (std::mem::take(&mut self.shadow_batch), std::mem::take(&mut self.shadow_skinned));
         batch.clear();
         skinned.clear();
-        let mut own = Vec::new();
+        let (mut own, mut chunks) = (Vec::new(), Vec::new());
         for &i in casters.unwrap_or(&self.frame_draws) {
             if visible(i) {
-                if self.draws[i].skin.is_some() {
+                if self.draws[i].instances.is_some() {
+                    chunks.push(i)
+                } else if self.draws[i].skin.is_some() {
                     skinned.push(i)
                 } else if self.casters.contains_key(&i) {
                     own.push(i)
@@ -1541,6 +1545,42 @@ impl Renderer {
                     scissor: None,
                 });
                 i += n;
+            }
+        }
+        // Instance batch chunks: their batch's instance runs (one run per chunk when capturing).
+        if !chunks.is_empty() {
+            let program = self.programs.shadow_inst.clone();
+            let mut key = PipelineKey::new(&program, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
+            key.depth_bias = SHADOW_BIAS;
+            key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
+            let pipeline = self.pipeline(&program, &key);
+            let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
+            if capturing {
+                chunks.retain(|&i| self.capture.record(|| shadow_event(&self.draws[i])));
+            }
+            let mut runs = Vec::new();
+            let groups: Vec<&[usize]> = if capturing { chunks.chunks(1).collect() } else { vec![&chunks[..]] };
+            for group in groups {
+                self.draws.chunk_runs(group.iter().copied(), &mut runs);
+                for &(rec, first, count) in &runs {
+                    let r = &self.draws[rec];
+                    let (g, buffer) = (&r.gpu, &r.instances.as_ref().expect("chunk").buffer);
+                    draws.push(Prepared {
+                        stencil: 0,
+                        pipeline: pipeline.clone(),
+                        bind_group: bg.clone(),
+                        offsets: offsets.clone(),
+                        vbs: smallvec![
+                            (g.vb.clone(), 0),
+                            (buffer.clone(), first as u64 * std::mem::size_of::<InstanceData>() as u64)
+                        ],
+                        ib: Some(g.ib.clone()),
+                        count: g.index_count,
+                        first: 0,
+                        instances: 0..count,
+                        scissor: None,
+                    });
+                }
             }
         }
         // Skinned casters: one draw each with their bone palette (vertices are already in world space).
@@ -2099,7 +2139,7 @@ impl Renderer {
         // ---- meshes: opaque + cutout first, then transparent objects back to front
         struct Item {
             rec: usize,
-            /// GPU mesh id (sort key).
+            /// GPU mesh id, or a batch's for instance chunks (sort key).
             mesh: u64,
             mat: Arc<Material>,
             dist: f32,
@@ -2145,7 +2185,9 @@ impl Renderer {
             } else {
                 None
             };
-            let item = Item { rec: i, mesh: r.gpu.id, mat, dist, shader };
+            // Chunks of an instance batch sort next to each other, apart from renderers of the same mesh.
+            let mesh = r.instances.as_ref().map_or(r.gpu.id, |c| u64::MAX - c.batch as u64);
+            let item = Item { rec: i, mesh, mat, dist, shader };
             if item.mat.blend_mode == 2 || item.shader.as_ref().is_some_and(|s| s.transparent()) {
                 transparent.push(item)
             } else {
@@ -2340,15 +2382,17 @@ impl Renderer {
             let r = &this.draws[it.rec];
             let (mut gpu, tint, receive, world, normal, tris, go) =
                 (r.gpu.clone(), r.tint, r.receive_shadows, r.world, r.normal, (r.mesh.indices.len() / 3) as i32, r.go);
-            let instanced = n >= 2;
+            let chunked = r.instances.is_some();
+            let instanced = n >= 2 || chunked;
             let skin = r.skin;
             // Static objects baked with lightmaps (never instanced: each has its own lightmap rectangle).
-            let lightmapped = if n == 1 && skin.is_none() && it.shader.is_none() && draw_mode == DrawMode::Shaded {
-                let mesh = r.mesh.clone();
-                this.lightmap_of(db, go, &mesh)
-            } else {
-                None
-            };
+            let lightmapped =
+                if n == 1 && !chunked && skin.is_none() && it.shader.is_none() && draw_mode == DrawMode::Shaded {
+                    let mesh = r.mesh.clone();
+                    this.lightmap_of(db, go, &mesh)
+                } else {
+                    None
+                };
             let mut o = ObjectCb::zeroed();
             if instanced {
                 o.world = cb::mat(&Mat4::IDENTITY);
@@ -2431,6 +2475,32 @@ impl Renderer {
             if let Some(lm) = &lightmapped {
                 vbs.push((lm.mesh.uv2.clone(), 0));
             }
+            if chunked {
+                // Instance chunks: the runs of their batch's buffer.
+                let mut runs = Vec::new();
+                this.draws.chunk_runs(items[at..at + n].iter().map(|it| it.rec), &mut runs);
+                for &(rec, first, count) in &runs {
+                    let buffer = &this.draws[rec].instances.as_ref().expect("chunk").buffer;
+                    let mut vbs = vbs.clone();
+                    vbs.push((buffer.clone(), first as u64 * std::mem::size_of::<InstanceData>() as u64));
+                    out.push(Prepared {
+                        stencil: 0,
+                        pipeline: pipeline.clone(),
+                        bind_group: bind_group.clone(),
+                        offsets: offsets.clone(),
+                        vbs,
+                        ib: Some(gpu.ib.clone()),
+                        count: gpu.index_count,
+                        first: 0,
+                        instances: 0..count,
+                        scissor: None,
+                    });
+                    this.stats.draw_calls += 1;
+                    this.stats.objects += count as i32;
+                    this.stats.triangles += tris * count as i32;
+                }
+                return;
+            }
             if instanced {
                 let inst: Vec<InstanceData> = (at..at + n)
                     .map(|k| {
@@ -2468,7 +2538,12 @@ impl Renderer {
             // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow receiving.
             let same = |this: &Self, a: &Item, b: &Item| {
                 let (ra, rb) = (&this.draws[a.rec], &this.draws[b.rec]);
+                if let (Some(x), Some(y)) = (&ra.instances, &rb.instances) {
+                    return !this.capture.capturing && x.batch == y.batch; // chunks of one batch: its runs
+                }
                 !this.capture.capturing
+                    && ra.instances.is_none()
+                    && rb.instances.is_none()
                     && a.shader.is_none()
                     && b.shader.is_none()
                     && ra.skin.is_none()
