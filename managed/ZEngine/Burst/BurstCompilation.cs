@@ -56,24 +56,24 @@ namespace ZEngine
 
         sealed class Analyzer
         {
-            readonly CSharpCompilation m_Compilation;
-            readonly string m_Assembly;
-            readonly Dictionary<SyntaxTree, SemanticModel> m_Models = new();
-            readonly HashSet<IMethodSymbol> m_Visited = new(SymbolEqualityComparer.Default);
-            readonly HashSet<(string, int, string)> m_Reported = new();
+            readonly CSharpCompilation _compilation;
+            readonly string _assembly;
+            readonly Dictionary<SyntaxTree, SemanticModel> _models = new();
+            readonly HashSet<IMethodSymbol> _visited = new(SymbolEqualityComparer.Default);
+            readonly HashSet<(string, int, string)> _reported = new();
             internal readonly List<CompileDiagnostic> Diagnostics = new();
             internal readonly Dictionary<SyntaxTree, List<TextChange>> Rewrites = new();
-            readonly HashSet<int> m_Rewritten = new();   // span starts already edited (per tree, keyed with tree hash)
+            readonly HashSet<int> _rewritten = new();   // span starts already edited (per tree, keyed with tree hash)
 
             internal Analyzer(CSharpCompilation compilation, string assembly)
             {
-                m_Compilation = compilation;
-                m_Assembly = assembly;
+                _compilation = compilation;
+                _assembly = assembly;
             }
 
             SemanticModel Model(SyntaxTree t)
             {
-                if (!m_Models.TryGetValue(t, out SemanticModel? m)) m_Models[t] = m = m_Compilation.GetSemanticModel(t);
+                if (!_models.TryGetValue(t, out SemanticModel? m)) _models[t] = m = _compilation.GetSemanticModel(t);
                 return m;
             }
 
@@ -82,7 +82,7 @@ namespace ZEngine
             internal void Run()
             {
                 var entries = new List<(IMethodSymbol Method, string Entry)>();
-                foreach (SyntaxTree tree in m_Compilation.SyntaxTrees)
+                foreach (SyntaxTree tree in _compilation.SyntaxTrees)
                 {
                     SemanticModel model = Model(tree);
                     SyntaxNode root = tree.GetRoot();
@@ -146,7 +146,7 @@ namespace ZEngine
                             a.Name.ToString().EndsWith(".MethodImplAttribute", StringComparison.Ordinal))
                             return;   // the user chose already
                 int pos = modifiers.Count > 0 ? modifiers[0].SpanStart : returnType?.SpanStart ?? decl.ChildTokens().First(t => t.IsKind(SyntaxKind.IdentifierToken)).SpanStart;
-                if (!m_Rewritten.Add(HashCode.Combine(decl.SyntaxTree, pos))) return;
+                if (!_rewritten.Add(HashCode.Combine(decl.SyntaxTree, pos))) return;
                 ChangesOf(decl.SyntaxTree).Add(new TextChange(new TextSpan(pos, 0), attribute));
             }
 
@@ -171,7 +171,7 @@ namespace ZEngine
             void Report(string id, Location location, string message, string? entry)
             {
                 FileLinePositionSpan span = location.GetMappedLineSpan();
-                if (!m_Reported.Add((span.Path, span.StartLinePosition.Line * 10000 + span.StartLinePosition.Character, id))) return;
+                if (!_reported.Add((span.Path, span.StartLinePosition.Line * 10000 + span.StartLinePosition.Character, id))) return;
                 Diagnostics.Add(new CompileDiagnostic
                 {
                     File = span.Path,
@@ -182,7 +182,7 @@ namespace ZEngine
                     Severity = "error",
                     Id = id,
                     Message = entry != null ? $"Burst: {message} (in Burst code reached from {entry})" : "Burst: " + message,
-                    Assembly = m_Assembly,
+                    Assembly = _assembly,
                 });
             }
 
@@ -193,11 +193,11 @@ namespace ZEngine
                 while (queue.Count > 0)
                 {
                     IMethodSymbol m = queue.Dequeue();
-                    if (!m_Visited.Add(m.OriginalDefinition)) continue;
+                    if (!_visited.Add(m.OriginalDefinition)) continue;
                     foreach (SyntaxReference r in m.OriginalDefinition.DeclaringSyntaxReferences)
                     {
                         SyntaxNode node = r.GetSyntax();
-                        if (!m_Compilation.SyntaxTrees.Contains(node.SyntaxTree)) continue;
+                        if (!_compilation.SyntaxTrees.Contains(node.SyntaxTree)) continue;
                         SemanticModel model = Model(node.SyntaxTree);
                         foreach (IParameterSymbol p in m.Parameters)
                             if (IsManaged(p.Type) && node is BaseMethodDeclarationSyntax bm && bm.ParameterList.Parameters.ElementAtOrDefault(p.Ordinal) is { } ps)
@@ -354,7 +354,7 @@ namespace ZEngine
                     return;
                 }
                 if (Has(target.OriginalDefinition, BurstDiscardName)) return;   // skipped while Burst code runs
-                bool inSource = target.OriginalDefinition.DeclaringSyntaxReferences.Any(r => m_Compilation.SyntaxTrees.Contains(r.SyntaxTree));
+                bool inSource = target.OriginalDefinition.DeclaringSyntaxReferences.Any(r => _compilation.SyntaxTrees.Contains(r.SyntaxTree));
                 if (inSource)
                 {
                     if (target.ContainingType is { TypeKind: TypeKind.Class } && !target.IsStatic)

@@ -19,7 +19,7 @@ namespace ZEngine.Entities
         // Read by jobs through ArchetypeChunk while the main thread may add values: List growth swaps in a copy, so a
         // reader sees an array that holds every index handed out before.
         internal readonly List<T> Values = new() { default };
-        readonly Dictionary<T, int> m_Index = new(EqualityComparer<T>.Default) { [default] = 0 };
+        readonly Dictionary<T, int> _index = new(EqualityComparer<T>.Default) { [default] = 0 };
 
         public override int Count => Values.Count;
         public override object GetBoxed(int index) => Values[index];
@@ -28,31 +28,31 @@ namespace ZEngine.Entities
         // The value's index; a new value gets one when `add`, else -1.
         public int IndexOf(in T value, bool add)
         {
-            if (m_Index.TryGetValue(value, out int i)) return i;
+            if (_index.TryGetValue(value, out int i)) return i;
             if (!add) return -1;
             i = Values.Count;
             Values.Add(value);
-            m_Index[value] = i;
+            _index[value] = i;
             return i;
         }
     }
 
     internal sealed class SharedComponentStore
     {
-        readonly Dictionary<int, SharedValues> m_ByType = new();
+        readonly Dictionary<int, SharedValues> _byType = new();
 
         internal SharedValues<T> Of<T>() where T : struct
         {
             int t = TypeManager.GetTypeIndex<T>();
-            if (!m_ByType.TryGetValue(t, out SharedValues? v)) m_ByType[t] = v = new SharedValues<T>();
+            if (!_byType.TryGetValue(t, out SharedValues? v)) _byType[t] = v = new SharedValues<T>();
             return (SharedValues<T>)v;
         }
 
         // By type index (command buffer playback, untyped access).
         internal SharedValues Of(int typeIndex)
         {
-            if (!m_ByType.TryGetValue(typeIndex, out SharedValues? v))
-                m_ByType[typeIndex] = v = (SharedValues)Activator.CreateInstance(typeof(SharedValues<>).MakeGenericType(TypeManager.GetType(typeIndex)))!;
+            if (!_byType.TryGetValue(typeIndex, out SharedValues? v))
+                _byType[typeIndex] = v = (SharedValues)Activator.CreateInstance(typeof(SharedValues<>).MakeGenericType(TypeManager.GetType(typeIndex)))!;
             return v;
         }
 
@@ -61,7 +61,7 @@ namespace ZEngine.Entities
             get
             {
                 int n = 0;
-                foreach (SharedValues v in m_ByType.Values) n += v.Count;
+                foreach (SharedValues v in _byType.Values) n += v.Count;
                 return n;
             }
         }
@@ -80,7 +80,7 @@ namespace ZEngine.Entities
             EntityInChunk* loc = Locate(entity);
             Archetype a = ArchetypeOf(loc);
             if (!a.Has(t)) a = WithType(a, t);
-            Move(entity, loc, WithSharedValue(a, t, m_Shared.Of<T>().IndexOf(value, true)));
+            Move(entity, loc, WithSharedValue(a, t, _shared.Of<T>().IndexOf(value, true)));
         }
 
         public void AddSharedComponent<T>(EntityQuery query, T value) where T : struct, ISharedComponentData
@@ -96,7 +96,7 @@ namespace ZEngine.Entities
             EntityInChunk* loc = Locate(entity);
             Archetype a = ArchetypeOf(loc);
             if (!a.Has(t)) throw new ArgumentException($"{entity} has no {typeof(T).Name}");
-            Move(entity, loc, WithSharedValue(a, t, m_Shared.Of<T>().IndexOf(value, true)));
+            Move(entity, loc, WithSharedValue(a, t, _shared.Of<T>().IndexOf(value, true)));
         }
 
         public void SetSharedComponent<T>(EntityQuery query, T value) where T : struct, ISharedComponentData
@@ -109,7 +109,7 @@ namespace ZEngine.Entities
         {
             int v = ArchetypeOf(Locate(entity)).SharedValueOf(SharedType<T>());
             if (v < 0) throw new ArgumentException($"{entity} has no {typeof(T).Name}");
-            return m_Shared.Of<T>().Values[v];
+            return _shared.Of<T>().Values[v];
         }
 
         // The reference engine's names for shared components that hold references (here the same calls).
@@ -121,12 +121,12 @@ namespace ZEngine.Entities
         public void GetAllUniqueSharedComponents<T>(List<T> values) where T : struct, ISharedComponentData
         {
             values.Clear();
-            values.AddRange(m_Shared.Of<T>().Values);
+            values.AddRange(_shared.Of<T>().Values);
         }
 
         public void GetAllUniqueSharedComponentsManaged<T>(List<T> values) where T : struct, ISharedComponentData => GetAllUniqueSharedComponents(values);
 
-        public int GetSharedComponentCount() => m_Shared.Count;
+        public int GetSharedComponentCount() => _shared.Count;
 
         public SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(SharedType<T>());
 
@@ -140,15 +140,15 @@ namespace ZEngine.Entities
                 if (!add) throw new ArgumentException($"{entity} has no {TypeManager.GetType(typeIndex).Name}");
                 a = WithType(a, typeIndex);
             }
-            Move(entity, loc, WithSharedValue(a, typeIndex, m_Shared.Of(typeIndex).IndexOfBoxed(value)));
+            Move(entity, loc, WithSharedValue(a, typeIndex, _shared.Of(typeIndex).IndexOfBoxed(value)));
         }
     }
 
     // Access to a shared component of ArchetypeChunk (IJobChunk, chunk loops).
     public readonly struct SharedComponentTypeHandle<T> where T : struct, ISharedComponentData
     {
-        internal readonly int m_TypeIndex;
-        internal SharedComponentTypeHandle(int typeIndex) { m_TypeIndex = typeIndex; }
+        internal readonly int _typeIndex;
+        internal SharedComponentTypeHandle(int typeIndex) { _typeIndex = typeIndex; }
 
         public void Update(ref SystemState state) { }
         public void Update(SystemBase system) { }

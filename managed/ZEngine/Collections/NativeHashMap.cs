@@ -262,30 +262,30 @@ namespace ZEngine.Collections
     public unsafe struct NativeHashMap<TKey, TValue> : IDisposable, IEnumerable<KVPair<TKey, TValue>>
         where TKey : unmanaged, IEquatable<TKey> where TValue : unmanaged
     {
-        internal HashMapData<TKey, TValue>* m_Data;
-        internal AtomicSafetyHandle m_Safety;
+        internal HashMapData<TKey, TValue>* _data;
+        internal AtomicSafetyHandle _safety;
 
         public NativeHashMap(int initialCapacity, Allocator allocator)
         {
             if (allocator <= Allocator.None) throw new ArgumentException("Allocator must be Temp, TempJob or Persistent", nameof(allocator));
-            m_Safety = AtomicSafetyHandle.Create();
-            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref m_Safety);
-            m_Data = HashMapData<TKey, TValue>.Create(initialCapacity, allocator, m_Safety);
+            _safety = AtomicSafetyHandle.Create();
+            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref _safety);
+            _data = HashMapData<TKey, TValue>.Create(initialCapacity, allocator, _safety);
         }
 
-        public readonly bool IsCreated => m_Data != null;
+        public readonly bool IsCreated => _data != null;
         public readonly bool IsEmpty => !IsCreated || Count == 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckRead()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckWrite()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
         }
 
         public readonly int Count
@@ -293,7 +293,7 @@ namespace ZEngine.Collections
             get
             {
                 CheckRead();
-                return m_Data->Count;
+                return _data->Count;
             }
         }
 
@@ -302,19 +302,19 @@ namespace ZEngine.Collections
             readonly get
             {
                 CheckRead();
-                return m_Data->Capacity;
+                return _data->Capacity;
             }
             set
             {
                 CheckWrite();
-                m_Data->Resize(value);
+                _data->Resize(value);
             }
         }
 
         public bool TryAdd(TKey key, TValue item)
         {
             CheckWrite();
-            return m_Data->TryAdd(key, item);
+            return _data->TryAdd(key, item);
         }
 
         public void Add(TKey key, TValue item)
@@ -325,21 +325,21 @@ namespace ZEngine.Collections
         public bool Remove(TKey key)
         {
             CheckWrite();
-            return m_Data->Remove(key, false) > 0;
+            return _data->Remove(key, false) > 0;
         }
 
         public readonly bool TryGetValue(TKey key, out TValue item)
         {
             CheckRead();
-            int i = m_Data->Find(key);
-            item = i >= 0 ? m_Data->Values[i] : default;
+            int i = _data->Find(key);
+            item = i >= 0 ? _data->Values[i] : default;
             return i >= 0;
         }
 
         public readonly bool ContainsKey(TKey key)
         {
             CheckRead();
-            return m_Data->Find(key) >= 0;
+            return _data->Find(key) >= 0;
         }
 
         public TValue this[TKey key]
@@ -352,110 +352,110 @@ namespace ZEngine.Collections
             set
             {
                 CheckWrite();
-                int i = m_Data->Find(key);
-                if (i >= 0) m_Data->Values[i] = value;
-                else m_Data->AddEntry(key, value);
+                int i = _data->Find(key);
+                if (i >= 0) _data->Values[i] = value;
+                else _data->AddEntry(key, value);
             }
         }
 
         public void Clear()
         {
             CheckWrite();
-            m_Data->Clear();
+            _data->Clear();
         }
 
         public void TrimExcess()
         {
             CheckWrite();
-            m_Data->Resize(m_Data->Count);
+            _data->Resize(_data->Count);
         }
 
         public readonly NativeArray<TKey> GetKeyArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<TKey>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            m_Data->CopyKeys((TKey*)r.m_Buffer);
+            var r = new NativeArray<TKey>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            _data->CopyKeys((TKey*)r._buffer);
             return r;
         }
 
         public readonly NativeArray<TValue> GetValueArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<TValue>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            m_Data->CopyValues((TValue*)r.m_Buffer);
+            var r = new NativeArray<TValue>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            _data->CopyValues((TValue*)r._buffer);
             return r;
         }
 
         public readonly NativeKeyValueArrays<TKey, TValue> GetKeyValueArrays(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeKeyValueArrays<TKey, TValue>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            m_Data->CopyKeys((TKey*)r.Keys.m_Buffer);
-            m_Data->CopyValues((TValue*)r.Values.m_Buffer);
+            var r = new NativeKeyValueArrays<TKey, TValue>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            _data->CopyKeys((TKey*)r.Keys._buffer);
+            _data->CopyValues((TValue*)r.Values._buffer);
             return r;
         }
 
         public void Dispose()
         {
-            if (m_Data == null)
+            if (_data == null)
             {
-                if (m_Safety.m_Node == null) return;
+                if (_safety._node == null) return;
                 throw new ObjectDisposedException(null, "The NativeHashMap is already disposed.");
             }
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
-            AtomicSafetyHandle.Release(m_Safety);
-            HashMapData<TKey, TValue>.Destroy(m_Data);
-            m_Data = null;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(_safety);
+            AtomicSafetyHandle.Release(_safety);
+            HashMapData<TKey, TValue>.Destroy(_data);
+            _data = null;
         }
 
         public JobHandle Dispose(JobHandle inputDeps)
         {
-            if (m_Data == null) return inputDeps;
-            if (m_Data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
-            nint d = (nint)m_Data;
-            JobHandle h = JobScheduler.ScheduleDispose(m_Data, m_Data->Allocator, m_Safety, inputDeps, () => ((HashMapData<TKey, TValue>*)d)->FreeArrays());
-            m_Data = null;
+            if (_data == null) return inputDeps;
+            if (_data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
+            nint d = (nint)_data;
+            JobHandle h = JobScheduler.ScheduleDispose(_data, _data->Allocator, _safety, inputDeps, () => ((HashMapData<TKey, TValue>*)d)->FreeArrays());
+            _data = null;
             return h;
         }
 
         public readonly ReadOnly AsReadOnly()
         {
             CheckRead();
-            return new ReadOnly(m_Data, AtomicSafetyHandle.AsReadOnly(m_Safety));
+            return new ReadOnly(_data, AtomicSafetyHandle.AsReadOnly(_safety));
         }
 
-        public ParallelWriter AsParallelWriter() => new(m_Data, m_Safety);
+        public ParallelWriter AsParallelWriter() => new(_data, _safety);
 
         public Enumerator GetEnumerator()
         {
             CheckRead();
-            return new Enumerator(m_Data, m_Safety);
+            return new Enumerator(_data, _safety);
         }
         IEnumerator<KVPair<TKey, TValue>> IEnumerable<KVPair<TKey, TValue>>.GetEnumerator() => GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
         public struct Enumerator : IEnumerator<KVPair<TKey, TValue>>
         {
-            readonly HashMapData<TKey, TValue>* m_Data;
-            readonly AtomicSafetyHandle m_Safety;
-            int m_Bucket, m_Entry;
+            readonly HashMapData<TKey, TValue>* _data;
+            readonly AtomicSafetyHandle _safety;
+            int _bucket, _entry;
 
             internal Enumerator(HashMapData<TKey, TValue>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
-                m_Bucket = -1;
-                m_Entry = -1;
+                _data = data;
+                _safety = safety;
+                _bucket = -1;
+                _entry = -1;
             }
 
             public void Dispose() { }
             public bool MoveNext()
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-                return m_Data->MoveNext(ref m_Bucket, ref m_Entry);
+                if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+                return _data->MoveNext(ref _bucket, ref _entry);
             }
-            public void Reset() { m_Bucket = -1; m_Entry = -1; }
-            public KVPair<TKey, TValue> Current => new(m_Data->Keys[m_Entry], m_Data->Values[m_Entry]);
+            public void Reset() { _bucket = -1; _entry = -1; }
+            public KVPair<TKey, TValue> Current => new(_data->Keys[_entry], _data->Values[_entry]);
             object IEnumerator.Current => Current;
         }
 
@@ -464,53 +464,53 @@ namespace ZEngine.Collections
         [StructLayout(LayoutKind.Sequential)]
         public readonly struct ReadOnly : IEnumerable<KVPair<TKey, TValue>>
         {
-            readonly HashMapData<TKey, TValue>* m_Data;
-            internal readonly AtomicSafetyHandle m_Safety;
+            readonly HashMapData<TKey, TValue>* _data;
+            internal readonly AtomicSafetyHandle _safety;
 
             internal ReadOnly(HashMapData<TKey, TValue>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
             void CheckRead()
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
+                if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
             }
 
-            public bool IsCreated => m_Data != null;
-            public int Count { get { CheckRead(); return m_Data->Count; } }
+            public bool IsCreated => _data != null;
+            public int Count { get { CheckRead(); return _data->Count; } }
             public bool TryGetValue(TKey key, out TValue item)
             {
                 CheckRead();
-                int i = m_Data->Find(key);
-                item = i >= 0 ? m_Data->Values[i] : default;
+                int i = _data->Find(key);
+                item = i >= 0 ? _data->Values[i] : default;
                 return i >= 0;
             }
             public bool ContainsKey(TKey key)
             {
                 CheckRead();
-                return m_Data->Find(key) >= 0;
+                return _data->Find(key) >= 0;
             }
             public TValue this[TKey key] => TryGetValue(key, out TValue v) ? v : throw new ArgumentException($"Key: {key} is not present in the NativeHashMap.");
             public NativeArray<TKey> GetKeyArray(Allocator allocator)
             {
                 CheckRead();
-                var r = new NativeArray<TKey>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-                m_Data->CopyKeys((TKey*)r.m_Buffer);
+                var r = new NativeArray<TKey>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+                _data->CopyKeys((TKey*)r._buffer);
                 return r;
             }
             public NativeArray<TValue> GetValueArray(Allocator allocator)
             {
                 CheckRead();
-                var r = new NativeArray<TValue>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-                m_Data->CopyValues((TValue*)r.m_Buffer);
+                var r = new NativeArray<TValue>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+                _data->CopyValues((TValue*)r._buffer);
                 return r;
             }
             public Enumerator GetEnumerator()
             {
                 CheckRead();
-                return new Enumerator(m_Data, m_Safety);
+                return new Enumerator(_data, _safety);
             }
             IEnumerator<KVPair<TKey, TValue>> IEnumerable<KVPair<TKey, TValue>>.GetEnumerator() => GetEnumerator();
             IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
@@ -522,29 +522,29 @@ namespace ZEngine.Collections
         [StructLayout(LayoutKind.Sequential)]
         public struct ParallelWriter
         {
-            internal HashMapData<TKey, TValue>* m_Data;
-            internal AtomicSafetyHandle m_Safety;
+            internal HashMapData<TKey, TValue>* _data;
+            internal AtomicSafetyHandle _safety;
 
             internal ParallelWriter(HashMapData<TKey, TValue>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
-            public readonly int Capacity => m_Data->Capacity;
+            public readonly int Capacity => _data->Capacity;
 
             public bool TryAdd(TKey key, TValue item)
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
-                m_Data->EnterLock();
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
+                _data->EnterLock();
                 try
                 {
-                    if (m_Data->Find(key) >= 0) return false;
-                    if (!m_Data->AddEntry(key, item, grow: false))
-                        throw new InvalidOperationException($"The NativeHashMap is full (capacity {m_Data->Capacity}): reserve capacity before writing in parallel.");
+                    if (_data->Find(key) >= 0) return false;
+                    if (!_data->AddEntry(key, item, grow: false))
+                        throw new InvalidOperationException($"The NativeHashMap is full (capacity {_data->Capacity}): reserve capacity before writing in parallel.");
                     return true;
                 }
-                finally { m_Data->ExitLock(); }
+                finally { _data->ExitLock(); }
             }
         }
     }
@@ -555,64 +555,64 @@ namespace ZEngine.Collections
     [DebuggerDisplay("Count = {Count}")]
     public unsafe struct NativeHashSet<T> : IDisposable, IEnumerable<T> where T : unmanaged, IEquatable<T>
     {
-        internal HashMapData<T, byte>* m_Data;
-        internal AtomicSafetyHandle m_Safety;
+        internal HashMapData<T, byte>* _data;
+        internal AtomicSafetyHandle _safety;
 
         public NativeHashSet(int initialCapacity, Allocator allocator)
         {
             if (allocator <= Allocator.None) throw new ArgumentException("Allocator must be Temp, TempJob or Persistent", nameof(allocator));
-            m_Safety = AtomicSafetyHandle.Create();
-            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref m_Safety);
-            m_Data = HashMapData<T, byte>.Create(initialCapacity, allocator, m_Safety);
+            _safety = AtomicSafetyHandle.Create();
+            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref _safety);
+            _data = HashMapData<T, byte>.Create(initialCapacity, allocator, _safety);
         }
 
         readonly void CheckRead()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
         }
 
         readonly void CheckWrite()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
         }
 
-        public readonly bool IsCreated => m_Data != null;
+        public readonly bool IsCreated => _data != null;
         public readonly bool IsEmpty => !IsCreated || Count == 0;
-        public readonly int Count { get { CheckRead(); return m_Data->Count; } }
+        public readonly int Count { get { CheckRead(); return _data->Count; } }
         public int Capacity
         {
-            readonly get { CheckRead(); return m_Data->Capacity; }
-            set { CheckWrite(); m_Data->Resize(value); }
+            readonly get { CheckRead(); return _data->Capacity; }
+            set { CheckWrite(); _data->Resize(value); }
         }
 
         public bool Add(T item)
         {
             CheckWrite();
-            return m_Data->TryAdd(item, 0);
+            return _data->TryAdd(item, 0);
         }
 
         public bool Remove(T item)
         {
             CheckWrite();
-            return m_Data->Remove(item, false) > 0;
+            return _data->Remove(item, false) > 0;
         }
 
         public readonly bool Contains(T item)
         {
             CheckRead();
-            return m_Data->Find(item) >= 0;
+            return _data->Find(item) >= 0;
         }
 
         public void Clear()
         {
             CheckWrite();
-            m_Data->Clear();
+            _data->Clear();
         }
 
         public void TrimExcess()
         {
             CheckWrite();
-            m_Data->Resize(m_Data->Count);
+            _data->Resize(_data->Count);
         }
 
         public void UnionWith(NativeArray<T> other)
@@ -628,95 +628,95 @@ namespace ZEngine.Collections
         public readonly NativeArray<T> ToNativeArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<T>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            m_Data->CopyKeys((T*)r.m_Buffer);
+            var r = new NativeArray<T>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            _data->CopyKeys((T*)r._buffer);
             return r;
         }
 
         public void Dispose()
         {
-            if (m_Data == null)
+            if (_data == null)
             {
-                if (m_Safety.m_Node == null) return;
+                if (_safety._node == null) return;
                 throw new ObjectDisposedException(null, "The NativeHashSet is already disposed.");
             }
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
-            AtomicSafetyHandle.Release(m_Safety);
-            HashMapData<T, byte>.Destroy(m_Data);
-            m_Data = null;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(_safety);
+            AtomicSafetyHandle.Release(_safety);
+            HashMapData<T, byte>.Destroy(_data);
+            _data = null;
         }
 
         public JobHandle Dispose(JobHandle inputDeps)
         {
-            if (m_Data == null) return inputDeps;
-            if (m_Data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
-            nint d = (nint)m_Data;
-            JobHandle h = JobScheduler.ScheduleDispose(m_Data, m_Data->Allocator, m_Safety, inputDeps, () => ((HashMapData<T, byte>*)d)->FreeArrays());
-            m_Data = null;
+            if (_data == null) return inputDeps;
+            if (_data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
+            nint d = (nint)_data;
+            JobHandle h = JobScheduler.ScheduleDispose(_data, _data->Allocator, _safety, inputDeps, () => ((HashMapData<T, byte>*)d)->FreeArrays());
+            _data = null;
             return h;
         }
 
-        public ParallelWriter AsParallelWriter() => new(m_Data, m_Safety);
+        public ParallelWriter AsParallelWriter() => new(_data, _safety);
 
         [NativeContainer]
         [NativeContainerIsAtomicWriteOnly]
         [StructLayout(LayoutKind.Sequential)]
         public struct ParallelWriter
         {
-            internal HashMapData<T, byte>* m_Data;
-            internal AtomicSafetyHandle m_Safety;
+            internal HashMapData<T, byte>* _data;
+            internal AtomicSafetyHandle _safety;
 
             internal ParallelWriter(HashMapData<T, byte>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
             public bool Add(T item)
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
-                m_Data->EnterLock();
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
+                _data->EnterLock();
                 try
                 {
-                    if (m_Data->Find(item) >= 0) return false;
-                    if (!m_Data->AddEntry(item, 0, grow: false))
-                        throw new InvalidOperationException($"The NativeHashSet is full (capacity {m_Data->Capacity}): reserve capacity before writing in parallel.");
+                    if (_data->Find(item) >= 0) return false;
+                    if (!_data->AddEntry(item, 0, grow: false))
+                        throw new InvalidOperationException($"The NativeHashSet is full (capacity {_data->Capacity}): reserve capacity before writing in parallel.");
                     return true;
                 }
-                finally { m_Data->ExitLock(); }
+                finally { _data->ExitLock(); }
             }
         }
 
         public Enumerator GetEnumerator()
         {
             CheckRead();
-            return new Enumerator(m_Data, m_Safety);
+            return new Enumerator(_data, _safety);
         }
         IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
         public struct Enumerator : IEnumerator<T>
         {
-            readonly HashMapData<T, byte>* m_Data;
-            readonly AtomicSafetyHandle m_Safety;
-            int m_Bucket, m_Entry;
+            readonly HashMapData<T, byte>* _data;
+            readonly AtomicSafetyHandle _safety;
+            int _bucket, _entry;
 
             internal Enumerator(HashMapData<T, byte>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
-                m_Bucket = -1;
-                m_Entry = -1;
+                _data = data;
+                _safety = safety;
+                _bucket = -1;
+                _entry = -1;
             }
 
             public void Dispose() { }
             public bool MoveNext()
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-                return m_Data->MoveNext(ref m_Bucket, ref m_Entry);
+                if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+                return _data->MoveNext(ref _bucket, ref _entry);
             }
-            public void Reset() { m_Bucket = -1; m_Entry = -1; }
-            public T Current => m_Data->Keys[m_Entry];
+            public void Reset() { _bucket = -1; _entry = -1; }
+            public T Current => _data->Keys[_entry];
             object IEnumerator.Current => Current;
         }
     }
@@ -728,87 +728,87 @@ namespace ZEngine.Collections
     public unsafe struct NativeParallelMultiHashMap<TKey, TValue> : IDisposable, IEnumerable<KVPair<TKey, TValue>>
         where TKey : unmanaged, IEquatable<TKey> where TValue : unmanaged
     {
-        internal HashMapData<TKey, TValue>* m_Data;
-        internal AtomicSafetyHandle m_Safety;
+        internal HashMapData<TKey, TValue>* _data;
+        internal AtomicSafetyHandle _safety;
 
         public NativeParallelMultiHashMap(int capacity, Allocator allocator)
         {
             if (allocator <= Allocator.None) throw new ArgumentException("Allocator must be Temp, TempJob or Persistent", nameof(allocator));
-            m_Safety = AtomicSafetyHandle.Create();
-            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref m_Safety);
-            m_Data = HashMapData<TKey, TValue>.Create(capacity, allocator, m_Safety);
+            _safety = AtomicSafetyHandle.Create();
+            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref _safety);
+            _data = HashMapData<TKey, TValue>.Create(capacity, allocator, _safety);
         }
 
         readonly void CheckRead()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
         }
 
         readonly void CheckWrite()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
         }
 
-        public readonly bool IsCreated => m_Data != null;
+        public readonly bool IsCreated => _data != null;
         public readonly bool IsEmpty => !IsCreated || Count() == 0;
         public readonly int Count()
         {
             CheckRead();
-            return m_Data->Count;
+            return _data->Count;
         }
         public int Capacity
         {
-            readonly get { CheckRead(); return m_Data->Capacity; }
-            set { CheckWrite(); m_Data->Resize(value); }
+            readonly get { CheckRead(); return _data->Capacity; }
+            set { CheckWrite(); _data->Resize(value); }
         }
 
         public void Add(TKey key, TValue item)
         {
             CheckWrite();
-            m_Data->AddEntry(key, item);
+            _data->AddEntry(key, item);
         }
 
         public int Remove(TKey key)
         {
             CheckWrite();
-            return m_Data->Remove(key, true);
+            return _data->Remove(key, true);
         }
 
         public void Clear()
         {
             CheckWrite();
-            m_Data->Clear();
+            _data->Clear();
         }
 
         public readonly bool ContainsKey(TKey key)
         {
             CheckRead();
-            return m_Data->Find(key) >= 0;
+            return _data->Find(key) >= 0;
         }
 
         public readonly int CountValuesForKey(TKey key)
         {
             CheckRead();
             int n = 0;
-            for (int i = m_Data->Find(key); i >= 0; i = m_Data->FindNext(i)) n++;
+            for (int i = _data->Find(key); i >= 0; i = _data->FindNext(i)) n++;
             return n;
         }
 
         public readonly bool TryGetFirstValue(TKey key, out TValue item, out NativeParallelMultiHashMapIterator<TKey> it)
         {
             CheckRead();
-            int i = m_Data->Find(key);
+            int i = _data->Find(key);
             it = new NativeParallelMultiHashMapIterator<TKey> { key = key, EntryIndex = i };
-            item = i >= 0 ? m_Data->Values[i] : default;
+            item = i >= 0 ? _data->Values[i] : default;
             return i >= 0;
         }
 
         public readonly bool TryGetNextValue(out TValue item, ref NativeParallelMultiHashMapIterator<TKey> it)
         {
             CheckRead();
-            int i = it.EntryIndex >= 0 ? m_Data->FindNext(it.EntryIndex) : -1;
+            int i = it.EntryIndex >= 0 ? _data->FindNext(it.EntryIndex) : -1;
             it.EntryIndex = i;
-            item = i >= 0 ? m_Data->Values[i] : default;
+            item = i >= 0 ? _data->Values[i] : default;
             return i >= 0;
         }
 
@@ -816,40 +816,40 @@ namespace ZEngine.Collections
         {
             CheckWrite();
             if (it.EntryIndex < 0) throw new InvalidOperationException("The iterator does not point at a value");
-            m_Data->Values[it.EntryIndex] = item;
+            _data->Values[it.EntryIndex] = item;
         }
 
         // The values of one key.
         public readonly ValuesEnumerator GetValuesForKey(TKey key)
         {
             CheckRead();
-            return new ValuesEnumerator(m_Data, key);
+            return new ValuesEnumerator(_data, key);
         }
 
         public struct ValuesEnumerator : IEnumerator<TValue>, IEnumerable<TValue>
         {
-            readonly HashMapData<TKey, TValue>* m_Data;
-            readonly TKey m_Key;
-            int m_Entry;
-            bool m_Started;
+            readonly HashMapData<TKey, TValue>* _data;
+            readonly TKey _key;
+            int _entry;
+            bool _started;
 
             internal ValuesEnumerator(HashMapData<TKey, TValue>* data, TKey key)
             {
-                m_Data = data;
-                m_Key = key;
-                m_Entry = -1;
-                m_Started = false;
+                _data = data;
+                _key = key;
+                _entry = -1;
+                _started = false;
             }
 
             public bool MoveNext()
             {
-                m_Entry = m_Started ? (m_Entry >= 0 ? m_Data->FindNext(m_Entry) : -1) : m_Data->Find(m_Key);
-                m_Started = true;
-                return m_Entry >= 0;
+                _entry = _started ? (_entry >= 0 ? _data->FindNext(_entry) : -1) : _data->Find(_key);
+                _started = true;
+                return _entry >= 0;
             }
-            public void Reset() { m_Started = false; m_Entry = -1; }
+            public void Reset() { _started = false; _entry = -1; }
             public void Dispose() { }
-            public TValue Current => m_Data->Values[m_Entry];
+            public TValue Current => _data->Values[_entry];
             object IEnumerator.Current => Current;
             public ValuesEnumerator GetEnumerator() => this;
             IEnumerator<TValue> IEnumerable<TValue>.GetEnumerator() => this;
@@ -859,16 +859,16 @@ namespace ZEngine.Collections
         public readonly NativeArray<TKey> GetKeyArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<TKey>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            m_Data->CopyKeys((TKey*)r.m_Buffer);
+            var r = new NativeArray<TKey>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            _data->CopyKeys((TKey*)r._buffer);
             return r;
         }
 
         public readonly NativeArray<TValue> GetValueArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<TValue>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            m_Data->CopyValues((TValue*)r.m_Buffer);
+            var r = new NativeArray<TValue>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            _data->CopyValues((TValue*)r._buffer);
             return r;
         }
 
@@ -889,62 +889,62 @@ namespace ZEngine.Collections
 
         public void Dispose()
         {
-            if (m_Data == null)
+            if (_data == null)
             {
-                if (m_Safety.m_Node == null) return;
+                if (_safety._node == null) return;
                 throw new ObjectDisposedException(null, "The NativeParallelMultiHashMap is already disposed.");
             }
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
-            AtomicSafetyHandle.Release(m_Safety);
-            HashMapData<TKey, TValue>.Destroy(m_Data);
-            m_Data = null;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(_safety);
+            AtomicSafetyHandle.Release(_safety);
+            HashMapData<TKey, TValue>.Destroy(_data);
+            _data = null;
         }
 
         public JobHandle Dispose(JobHandle inputDeps)
         {
-            if (m_Data == null) return inputDeps;
-            if (m_Data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
-            nint d = (nint)m_Data;
-            JobHandle h = JobScheduler.ScheduleDispose(m_Data, m_Data->Allocator, m_Safety, inputDeps, () => ((HashMapData<TKey, TValue>*)d)->FreeArrays());
-            m_Data = null;
+            if (_data == null) return inputDeps;
+            if (_data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
+            nint d = (nint)_data;
+            JobHandle h = JobScheduler.ScheduleDispose(_data, _data->Allocator, _safety, inputDeps, () => ((HashMapData<TKey, TValue>*)d)->FreeArrays());
+            _data = null;
             return h;
         }
 
-        public ParallelWriter AsParallelWriter() => new(m_Data, m_Safety);
+        public ParallelWriter AsParallelWriter() => new(_data, _safety);
 
         [NativeContainer]
         [NativeContainerIsAtomicWriteOnly]
         [StructLayout(LayoutKind.Sequential)]
         public struct ParallelWriter
         {
-            internal HashMapData<TKey, TValue>* m_Data;
-            internal AtomicSafetyHandle m_Safety;
+            internal HashMapData<TKey, TValue>* _data;
+            internal AtomicSafetyHandle _safety;
 
             internal ParallelWriter(HashMapData<TKey, TValue>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
-            public readonly int Capacity => m_Data->Capacity;
+            public readonly int Capacity => _data->Capacity;
 
             public void Add(TKey key, TValue item)
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
-                m_Data->EnterLock();
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
+                _data->EnterLock();
                 try
                 {
-                    if (!m_Data->AddEntry(key, item, grow: false))
-                        throw new InvalidOperationException($"The NativeParallelMultiHashMap is full (capacity {m_Data->Capacity}): reserve capacity before writing in parallel.");
+                    if (!_data->AddEntry(key, item, grow: false))
+                        throw new InvalidOperationException($"The NativeParallelMultiHashMap is full (capacity {_data->Capacity}): reserve capacity before writing in parallel.");
                 }
-                finally { m_Data->ExitLock(); }
+                finally { _data->ExitLock(); }
             }
         }
 
         public NativeHashMap<TKey, TValue>.Enumerator GetEnumerator()
         {
             CheckRead();
-            return new NativeHashMap<TKey, TValue>.Enumerator(m_Data, m_Safety);
+            return new NativeHashMap<TKey, TValue>.Enumerator(_data, _safety);
         }
         IEnumerator<KVPair<TKey, TValue>> IEnumerable<KVPair<TKey, TValue>>.GetEnumerator() => GetEnumerator();
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();

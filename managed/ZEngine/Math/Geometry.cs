@@ -6,58 +6,58 @@ namespace ZEngine
     // Plane in the form dot(normal, p) + distance = 0 (distance is minus the signed offset of the plane from the origin).
     public struct Plane : IFormattable
     {
-        float3 m_Normal;
-        float m_Distance;
+        float3 _normal;
+        float _distance;
 
-        public float3 normal { get => m_Normal; set => m_Normal = value; }
-        public float distance { get => m_Distance; set => m_Distance = value; }
+        public float3 normal { get => _normal; set => _normal = value; }
+        public float distance { get => _distance; set => _distance = value; }
 
         public Plane(float3 inNormal, float3 inPoint)
         {
-            m_Normal = GeometryMath.Normalized(inNormal);
-            m_Distance = -math.dot(m_Normal, inPoint);
+            _normal = GeometryMath.Normalized(inNormal);
+            _distance = -math.dot(_normal, inPoint);
         }
 
         public Plane(float3 inNormal, float d)
         {
-            m_Normal = GeometryMath.Normalized(inNormal);
-            m_Distance = d;
+            _normal = GeometryMath.Normalized(inNormal);
+            _distance = d;
         }
 
         public Plane(float3 a, float3 b, float3 c)
         {
-            m_Normal = GeometryMath.Normalized(math.cross(b - a, c - a));
-            m_Distance = -math.dot(m_Normal, a);
+            _normal = GeometryMath.Normalized(math.cross(b - a, c - a));
+            _distance = -math.dot(_normal, a);
         }
 
         public void SetNormalAndPosition(float3 inNormal, float3 inPoint)
         {
-            m_Normal = GeometryMath.Normalized(inNormal);
-            m_Distance = -math.dot(m_Normal, inPoint);
+            _normal = GeometryMath.Normalized(inNormal);
+            _distance = -math.dot(_normal, inPoint);
         }
 
         public void Set3Points(float3 a, float3 b, float3 c)
         {
-            m_Normal = GeometryMath.Normalized(math.cross(b - a, c - a));
-            m_Distance = -math.dot(m_Normal, a);
+            _normal = GeometryMath.Normalized(math.cross(b - a, c - a));
+            _distance = -math.dot(_normal, a);
         }
 
-        public void Flip() { m_Normal = -m_Normal; m_Distance = -m_Distance; }
-        public Plane flipped => new(-m_Normal, -m_Distance);
+        public void Flip() { _normal = -_normal; _distance = -_distance; }
+        public Plane flipped => new(-_normal, -_distance);
 
-        public void Translate(float3 translation) { m_Distance += math.dot(m_Normal, translation); }
-        public static Plane Translate(Plane plane, float3 translation) => new(plane.m_Normal, plane.m_Distance + math.dot(plane.m_Normal, translation));
+        public void Translate(float3 translation) { _distance += math.dot(_normal, translation); }
+        public static Plane Translate(Plane plane, float3 translation) => new(plane._normal, plane._distance + math.dot(plane._normal, translation));
 
-        public float3 ClosestPointOnPlane(float3 point) => point - m_Normal * GetDistanceToPoint(point);
-        public float GetDistanceToPoint(float3 point) => math.dot(m_Normal, point) + m_Distance;
+        public float3 ClosestPointOnPlane(float3 point) => point - _normal * GetDistanceToPoint(point);
+        public float GetDistanceToPoint(float3 point) => math.dot(_normal, point) + _distance;
         public bool GetSide(float3 point) => GetDistanceToPoint(point) > 0f;
         public bool SameSide(float3 inPt0, float3 inPt1) => (GetDistanceToPoint(inPt0) > 0f) == (GetDistanceToPoint(inPt1) > 0f);
 
         // Distance along the ray to the plane; false when the ray is parallel to it or points away.
         public bool Raycast(Ray ray, out float enter)
         {
-            float vdot = math.dot(ray.direction, m_Normal);
-            float ndot = -math.dot(ray.origin, m_Normal) - m_Distance;
+            float vdot = math.dot(ray.direction, _normal);
+            float ndot = -math.dot(ray.origin, _normal) - _distance;
             if (math.approximately(vdot, 0f)) { enter = 0f; return false; }
             enter = ndot / vdot;
             return enter > 0f;
@@ -69,28 +69,28 @@ namespace ZEngine
         {
             format ??= "0.##";
             IFormatProvider p = provider ?? CultureInfo.InvariantCulture;
-            return string.Format(p, "(normal:{0}, distance:{1})", GeometryMath.Format(m_Normal, format, p), m_Distance.ToString(format, p));
+            return string.Format(p, "(normal:{0}, distance:{1})", GeometryMath.Format(_normal, format, p), _distance.ToString(format, p));
         }
     }
 
     // Axis-aligned box stored as centre and half-size.
     public struct Bounds : IEquatable<Bounds>, IFormattable
     {
-        float3 m_Center;
-        float3 m_Extents;
+        float3 _center;
+        float3 _extents;
 
-        public Bounds(float3 center, float3 size) { m_Center = center; m_Extents = size * 0.5f; }
+        public Bounds(float3 center, float3 size) { _center = center; _extents = size * 0.5f; }
 
-        public float3 center { get => m_Center; set => m_Center = value; }
-        public float3 size { get => m_Extents * 2f; set => m_Extents = value * 0.5f; }
-        public float3 extents { get => m_Extents; set => m_Extents = value; }
-        public float3 min { get => m_Center - m_Extents; set => SetMinMax(value, max); }
-        public float3 max { get => m_Center + m_Extents; set => SetMinMax(min, value); }
+        public float3 center { get => _center; set => _center = value; }
+        public float3 size { get => _extents * 2f; set => _extents = value * 0.5f; }
+        public float3 extents { get => _extents; set => _extents = value; }
+        public float3 min { get => _center - _extents; set => SetMinMax(value, max); }
+        public float3 max { get => _center + _extents; set => SetMinMax(min, value); }
 
         public void SetMinMax(float3 min, float3 max)
         {
-            m_Extents = (max - min) * 0.5f;
-            m_Center = min + m_Extents;
+            _extents = (max - min) * 0.5f;
+            _center = min + _extents;
         }
 
         public void Encapsulate(float3 point) => SetMinMax(math.min(min, point), math.max(max, point));
@@ -99,8 +99,8 @@ namespace ZEngine
             Encapsulate(bounds.center - bounds.extents);
             Encapsulate(bounds.center + bounds.extents);
         }
-        public void Expand(float amount) { m_Extents += new float3(amount) * 0.5f; }
-        public void Expand(float3 amount) { m_Extents += amount * 0.5f; }
+        public void Expand(float amount) { _extents += new float3(amount) * 0.5f; }
+        public void Expand(float3 amount) { _extents += amount * 0.5f; }
 
         public bool Intersects(Bounds bounds)
         {
@@ -145,18 +145,18 @@ namespace ZEngine
         public bool IntersectRay(Ray ray) => IntersectRay(ray, out _);
 
         // Approximate, like the comparison of the Unity vectors.
-        public static bool operator ==(Bounds a, Bounds b) => GeometryMath.Approx(a.m_Center, b.m_Center) && GeometryMath.Approx(a.m_Extents, b.m_Extents);
+        public static bool operator ==(Bounds a, Bounds b) => GeometryMath.Approx(a._center, b._center) && GeometryMath.Approx(a._extents, b._extents);
         public static bool operator !=(Bounds a, Bounds b) => !(a == b);
-        public bool Equals(Bounds o) => m_Center.Equals(o.m_Center) && m_Extents.Equals(o.m_Extents);
+        public bool Equals(Bounds o) => _center.Equals(o._center) && _extents.Equals(o._extents);
         public override bool Equals(object? obj) => obj is Bounds b && Equals(b);
-        public override int GetHashCode() => HashCode.Combine(m_Center, m_Extents);
+        public override int GetHashCode() => HashCode.Combine(_center, _extents);
         public override string ToString() => ToString(null, null);
         public string ToString(string? format) => ToString(format, null);
         public string ToString(string? format, IFormatProvider? provider)
         {
             format ??= "0.##";
             IFormatProvider p = provider ?? CultureInfo.InvariantCulture;
-            return string.Format(p, "Center: {0}, Extents: {1}", GeometryMath.Format(m_Center, format, p), GeometryMath.Format(m_Extents, format, p));
+            return string.Format(p, "Center: {0}, Extents: {1}", GeometryMath.Format(_center, format, p), GeometryMath.Format(_extents, format, p));
         }
     }
 
@@ -177,11 +177,11 @@ namespace ZEngine
     // A set of layers as a bit mask (bit i = layer i); converts to and from int where the physics queries expect one.
     public struct LayerMask : IEquatable<LayerMask>
     {
-        int m_Mask;
-        public int value { get => m_Mask; set => m_Mask = value; }
+        int _mask;
+        public int value { get => _mask; set => _mask = value; }
 
-        public static implicit operator int(LayerMask mask) => mask.m_Mask;
-        public static implicit operator LayerMask(int intVal) => new() { m_Mask = intVal };
+        public static implicit operator int(LayerMask mask) => mask._mask;
+        public static implicit operator LayerMask(int intVal) => new() { _mask = intVal };
 
         // Index of the layer with this name in Project Settings, or -1.
         public static int NameToLayer(string layerName) => (int)Native_NameToLayer(layerName);
@@ -203,10 +203,10 @@ namespace ZEngine
 
         static float Native_NameToLayer(string name) => string.IsNullOrEmpty(name) ? -1f : Interop.Native.ServiceFloat("layer.nameToLayer", name, -1f);
 
-        public bool Equals(LayerMask o) => m_Mask == o.m_Mask;
+        public bool Equals(LayerMask o) => _mask == o._mask;
         public override bool Equals(object? obj) => obj is LayerMask m && Equals(m);
-        public override int GetHashCode() => m_Mask;
-        public override string ToString() => m_Mask.ToString(CultureInfo.InvariantCulture);
+        public override int GetHashCode() => _mask;
+        public override string ToString() => _mask.ToString(CultureInfo.InvariantCulture);
     }
 
     // Helpers that keep the Unity semantics of the geometry types (zero for tiny normals, approximate equality,

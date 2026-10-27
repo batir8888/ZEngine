@@ -20,7 +20,7 @@ namespace ZEngine.Jobs
             bool editor;
             try { editor = Application.isEditor; }
             catch (Exception) { editor = true; }
-            AtomicSafetyHandle.s_Enabled = env switch { "0" => false, "1" => true, _ => editor };
+            AtomicSafetyHandle.s_enabled = env switch { "0" => false, "1" => true, _ => editor };
         }
 
         internal static void OnCodeLoaded(IEnumerable<Type> types)

@@ -87,7 +87,7 @@ namespace ZEngine.Collections
             var b = new Block
             {
                 Ptr = (nint)p, Size = size, Allocator = allocator, Frame = s_frame, PlaySession = s_inPlay ? s_playSession : 0,
-                Node = (nint)owner.m_Node, NodeVersion = owner.m_Version,
+                Node = (nint)owner._node, NodeVersion = owner._version,
             };
             if (allocator == Allocator.Temp)
             {
@@ -139,7 +139,7 @@ namespace ZEngine.Collections
         {
             if (b.Node != 0)
             {
-                var h = new AtomicSafetyHandle { m_Node = (SafetyNode*)b.Node, m_Version = b.NodeVersion };
+                var h = new AtomicSafetyHandle { _node = (SafetyNode*)b.Node, _version = b.NodeVersion };
                 AtomicSafetyHandle.Release(h);
             }
             NativeMemory.AlignedFree((void*)b.Ptr);

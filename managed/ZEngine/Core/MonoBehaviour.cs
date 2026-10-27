@@ -30,7 +30,7 @@ namespace ZEngine
             foreach (Coroutine c in instance.Coroutines) c.Stopped = true;
         }
 
-        Dictionary<string, List<Coroutine>>? m_Invokes;
+        Dictionary<string, List<Coroutine>>? _invokes;
 
         // Calls the method (no parameters, any visibility) after `time` seconds.
         public void Invoke(string methodName, float time) => StartInvoke(methodName, time, 0f, false);
@@ -42,8 +42,8 @@ namespace ZEngine
         {
             if (instance == null) return;
             Coroutine co = StartCoroutine(InvokeRoutine(methodName, time, rate, repeat));
-            m_Invokes ??= new Dictionary<string, List<Coroutine>>();
-            if (!m_Invokes.TryGetValue(methodName, out List<Coroutine>? list)) m_Invokes[methodName] = list = new List<Coroutine>();
+            _invokes ??= new Dictionary<string, List<Coroutine>>();
+            if (!_invokes.TryGetValue(methodName, out List<Coroutine>? list)) _invokes[methodName] = list = new List<Coroutine>();
             list.RemoveAll(c => c.Finished || c.Stopped);
             list.Add(co);
         }
@@ -69,26 +69,26 @@ namespace ZEngine
 
         public void CancelInvoke()
         {
-            if (m_Invokes == null) return;
-            foreach (List<Coroutine> list in m_Invokes.Values)
+            if (_invokes == null) return;
+            foreach (List<Coroutine> list in _invokes.Values)
                 foreach (Coroutine c in list) c.Stopped = true;
-            m_Invokes.Clear();
+            _invokes.Clear();
         }
 
         public void CancelInvoke(string methodName)
         {
-            if (m_Invokes == null || !m_Invokes.TryGetValue(methodName, out List<Coroutine>? list)) return;
+            if (_invokes == null || !_invokes.TryGetValue(methodName, out List<Coroutine>? list)) return;
             foreach (Coroutine c in list) c.Stopped = true;
-            m_Invokes.Remove(methodName);
+            _invokes.Remove(methodName);
         }
 
         public bool IsInvoking(string methodName)
-            => m_Invokes != null && m_Invokes.TryGetValue(methodName, out List<Coroutine>? list) && list.Exists(c => !c.Finished && !c.Stopped);
+            => _invokes != null && _invokes.TryGetValue(methodName, out List<Coroutine>? list) && list.Exists(c => !c.Finished && !c.Stopped);
 
         public bool IsInvoking()
         {
-            if (m_Invokes == null) return false;
-            foreach (List<Coroutine> list in m_Invokes.Values)
+            if (_invokes == null) return false;
+            foreach (List<Coroutine> list in _invokes.Values)
                 if (list.Exists(c => !c.Finished && !c.Stopped)) return true;
             return false;
         }

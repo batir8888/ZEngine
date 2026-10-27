@@ -43,9 +43,9 @@ namespace ZEngine.Entities
     // becomes an entity by itself; the baker runs once, when that happens (or when the component is added later).
     public abstract class Baker<TAuthoring> : IBaker where TAuthoring : MonoBehaviour
     {
-        Entity m_Entity;
-        EntityManager? m_Manager;
-        TAuthoring? m_Authoring;
+        Entity _entity;
+        EntityManager? _manager;
+        TAuthoring? _authoring;
 
         public abstract void Bake(TAuthoring authoring);
 
@@ -53,21 +53,21 @@ namespace ZEngine.Entities
 
         void IBaker.Bake(MonoBehaviour authoring, Entity entity, EntityManager manager)
         {
-            m_Entity = entity;
-            m_Manager = manager;
-            m_Authoring = (TAuthoring)authoring;
-            try { Bake(m_Authoring); }
+            _entity = entity;
+            _manager = manager;
+            _authoring = (TAuthoring)authoring;
+            try { Bake(_authoring); }
             finally
             {
-                m_Manager = null;
-                m_Authoring = null;
+                _manager = null;
+                _authoring = null;
             }
         }
 
-        EntityManager Manager => m_Manager ?? throw new InvalidOperationException("Bakers can only be used inside Bake");
-        TAuthoring Authoring => m_Authoring ?? throw new InvalidOperationException("Bakers can only be used inside Bake");
+        EntityManager Manager => _manager ?? throw new InvalidOperationException("Bakers can only be used inside Bake");
+        TAuthoring Authoring => _authoring ?? throw new InvalidOperationException("Bakers can only be used inside Bake");
 
-        protected Entity GetEntity(TransformUsageFlags flags = TransformUsageFlags.Dynamic) => m_Entity;
+        protected Entity GetEntity(TransformUsageFlags flags = TransformUsageFlags.Dynamic) => _entity;
         protected Entity GetEntity(GameObject gameObject, TransformUsageFlags flags = TransformUsageFlags.Dynamic) => gameObject.entity;
         protected Entity GetEntity(Component component, TransformUsageFlags flags = TransformUsageFlags.Dynamic) => component.gameObject.entity;
 
@@ -111,26 +111,26 @@ namespace ZEngine.Entities
     // Disabled tag while it is inactive. Destroying either one destroys the other.
     internal static unsafe class Companions
     {
-        static readonly Dictionary<uint, Entity> s_ByGameObject = new();
-        static readonly List<MonoBehaviour> s_Pending = new();
-        static readonly Dictionary<Type, bool> s_LinksByItself = new();
-        static Dictionary<Type, List<IBaker>>? s_Bakers;
-        static World? s_World;          // the world the links belong to
-        static bool s_Unlinking;
+        static readonly Dictionary<uint, Entity> s_byGameObject = new();
+        static readonly List<MonoBehaviour> s_pending = new();
+        static readonly Dictionary<Type, bool> s_linksByItself = new();
+        static Dictionary<Type, List<IBaker>>? s_bakers;
+        static World? s_world;          // the world the links belong to
+        static bool s_unlinking;
 
         // Scratch of the bulk transform calls (main thread).
-        static uint[] s_Ids = new uint[256];
-        static LocalTransform[] s_Values = new LocalTransform[256];
-        static byte[] s_States = new byte[256];
+        static uint[] s_ids = new uint[256];
+        static LocalTransform[] s_values = new LocalTransform[256];
+        static byte[] s_states = new byte[256];
 
         static World? LinkWorld()
         {
             World? w = World.DefaultGameObjectInjectionWorld;
             if (w == null) return null;
-            if (w != s_World)
+            if (w != s_world)
             {
-                s_ByGameObject.Clear();
-                s_World = w;
+                s_byGameObject.Clear();
+                s_world = w;
                 w.EntityManager.OnLinkedEntityDestroyed = OnEntityDestroyed;
             }
             return w;
@@ -138,29 +138,29 @@ namespace ZEngine.Entities
 
         internal static void OnWorldDisposing(World w)
         {
-            if (w != s_World) return;
-            s_ByGameObject.Clear();
-            s_World = null;
+            if (w != s_world) return;
+            s_byGameObject.Clear();
+            s_world = null;
         }
 
         internal static void Reset()
         {
-            s_ByGameObject.Clear();
-            s_Pending.Clear();
-            s_World = null;
+            s_byGameObject.Clear();
+            s_pending.Clear();
+            s_world = null;
         }
 
         internal static void OnCodeUnloading()
         {
             Reset();
-            s_LinksByItself.Clear();
-            s_Bakers = null;
+            s_linksByItself.Clear();
+            s_bakers = null;
         }
 
         static Dictionary<Type, List<IBaker>> Bakers()
         {
-            if (s_Bakers != null) return s_Bakers;
-            s_Bakers = new Dictionary<Type, List<IBaker>>();
+            if (s_bakers != null) return s_bakers;
+            s_bakers = new Dictionary<Type, List<IBaker>>();
             var assemblies = new List<Assembly> { typeof(World).Assembly };
             assemblies.AddRange(ScriptHost.Assemblies);
             foreach (Assembly asm in assemblies)
@@ -174,28 +174,28 @@ namespace ZEngine.Entities
                     try
                     {
                         var baker = (IBaker)Activator.CreateInstance(t, nonPublic: true)!;
-                        if (!s_Bakers.TryGetValue(baker.AuthoringType, out List<IBaker>? list)) s_Bakers[baker.AuthoringType] = list = new List<IBaker>();
+                        if (!s_bakers.TryGetValue(baker.AuthoringType, out List<IBaker>? list)) s_bakers[baker.AuthoringType] = list = new List<IBaker>();
                         list.Add(baker);
                     }
                     catch (Exception e) { Debug.LogError($"Failed to create baker {t.Name}: {(e.InnerException ?? e).Message}"); }
                 }
             }
-            return s_Bakers;
+            return s_bakers;
         }
 
         static bool LinksByItself(Type t)
         {
-            if (s_LinksByItself.TryGetValue(t, out bool r)) return r;
+            if (s_linksByItself.TryGetValue(t, out bool r)) return r;
             r = typeof(IComponentData).IsAssignableFrom(t) || t.IsDefined(typeof(ConvertToEntityAttribute), true);
             if (EntitiesRuntime.HasBakers)
                 for (Type? b = t; !r && b != null && b != typeof(MonoBehaviour); b = b.BaseType) r = Bakers().ContainsKey(b);
-            return s_LinksByItself[t] = r;
+            return s_linksByItself[t] = r;
         }
 
         internal static bool TryGet(uint go, out Entity e)
         {
             e = default;
-            return s_World is { IsCreated: true } w && s_ByGameObject.TryGetValue(go, out e) && w.EntityManager.Exists(e);
+            return s_world is { IsCreated: true } w && s_byGameObject.TryGetValue(go, out e) && w.EntityManager.Exists(e);
         }
 
         static bool Alive(MonoBehaviour mb) => mb.instance is { Destroyed: false };
@@ -206,15 +206,15 @@ namespace ZEngine.Entities
         // update, or right away when something asks for the entity.
         internal static void OnScriptCreated(MonoBehaviour mb)
         {
-            if (!LinksByItself(mb.GetType()) && !s_ByGameObject.ContainsKey(mb.goId)) return;
-            s_Pending.Add(mb);
+            if (!LinksByItself(mb.GetType()) && !s_byGameObject.ContainsKey(mb.goId)) return;
+            s_pending.Add(mb);
         }
 
         internal static void OnScriptDestroyed(MonoBehaviour mb)
         {
-            s_Pending.Remove(mb);
-            if (s_Unlinking || mb is not IComponentData || !TryGet(mb.goId, out Entity e)) return;
-            EntityManager m = s_World!.EntityManager;
+            s_pending.Remove(mb);
+            if (s_unlinking || mb is not IComponentData || !TryGet(mb.goId, out Entity e)) return;
+            EntityManager m = s_world!.EntityManager;
             int t = TypeManager.GetTypeIndex(mb.GetType());
             if (ReferenceEquals(m.GetObjectOrNull(e, t), mb)) m.RemoveComponent(e, new ComponentType { TypeIndex = t });
         }
@@ -222,13 +222,13 @@ namespace ZEngine.Entities
         // Links the GameObjects of pending MonoBehaviours (each ECS phase starts with it).
         internal static void Flush()
         {
-            if (s_Pending.Count == 0 || LinkWorld() == null) return;
+            if (s_pending.Count == 0 || LinkWorld() == null) return;
             List<GameObject>? convert = null;
             // Link takes the other pending MonoBehaviours of the same GameObject off the list.
-            while (s_Pending.Count > 0)
+            while (s_pending.Count > 0)
             {
-                MonoBehaviour mb = s_Pending[^1];
-                s_Pending.RemoveAt(s_Pending.Count - 1);
+                MonoBehaviour mb = s_pending[^1];
+                s_pending.RemoveAt(s_pending.Count - 1);
                 if (!Alive(mb)) continue;
                 if (mb.GetType().IsDefined(typeof(ConvertToEntityAttribute), true)) (convert ??= new List<GameObject>()).Add(mb.gameObject);
                 if (TryGet(mb.goId, out Entity e)) AddBehaviour(e, mb);
@@ -241,7 +241,7 @@ namespace ZEngine.Entities
 
         static void AddBehaviour(Entity e, MonoBehaviour mb)
         {
-            EntityManager m = s_World!.EntityManager;
+            EntityManager m = s_world!.EntityManager;
             if (mb is IComponentData) m.AddComponentObject(e, mb);
             if (!EntitiesRuntime.HasBakers) return;
             for (Type? t = mb.GetType(); t != null && t != typeof(MonoBehaviour); t = t.BaseType)
@@ -262,7 +262,7 @@ namespace ZEngine.Entities
             if (!go.Exists) throw new InvalidOperationException("The GameObject was destroyed");
             EntityManager m = w.EntityManager;
             Entity e = m.CreateEntity(ComponentType.ReadWrite<CompanionLink>(), ComponentType.ReadWrite<LocalTransform>(), ComponentType.ReadWrite<LocalToWorld>());
-            s_ByGameObject[go.id] = e;
+            s_byGameObject[go.id] = e;
             m.AddComponentObject(e, go);
             m.SetName(e, go.name);
             uint id = go.id;
@@ -276,7 +276,7 @@ namespace ZEngine.Entities
             // Its MonoBehaviours become components and run their bakers (pending ones are handled here).
             foreach (MonoBehaviour mb in go.GetComponents<MonoBehaviour>())
             {
-                s_Pending.Remove(mb);
+                s_pending.Remove(mb);
                 AddBehaviour(e, mb);
             }
             return e;
@@ -319,8 +319,8 @@ namespace ZEngine.Entities
         // An entity linked to a GameObject was destroyed through the EntityManager: so is the GameObject.
         static void OnEntityDestroyed(Entity e, uint go)
         {
-            s_ByGameObject.Remove(go);
-            if (s_Unlinking) return;
+            s_byGameObject.Remove(go);
+            if (s_unlinking) return;
             GameObject? obj = GameObject.FromId(go);
             if (obj != null) Object.Destroy(obj);
         }
@@ -329,12 +329,12 @@ namespace ZEngine.Entities
 
         static void Reserve(int n)
         {
-            if (s_Ids.Length >= n) return;
+            if (s_ids.Length >= n) return;
             // Keeps what is there: Push grows the buffers while filling them.
-            int cap = Math.Max(n, s_Ids.Length * 2);
-            Array.Resize(ref s_Ids, cap);
-            Array.Resize(ref s_Values, cap);
-            Array.Resize(ref s_States, cap);
+            int cap = Math.Max(n, s_ids.Length * 2);
+            Array.Resize(ref s_ids, cap);
+            Array.Resize(ref s_values, cap);
+            Array.Resize(ref s_states, cap);
         }
 
         // GameObjects that moved since the last sync update their entity's LocalTransform; dead ones lose their entity,
@@ -350,11 +350,11 @@ namespace ZEngine.Entities
             while (it.Next(out Chunk* c))
             {
                 var link = (CompanionLink*)Chunk.Column(c, c->Archetype->IndexOf(linkType));
-                for (int i = 0; i < c->Count; i++) s_Ids[k++] = link[i].GameObjectId;
+                for (int i = 0; i < c->Count; i++) s_ids[k++] = link[i].GameObjectId;
             }
-            fixed (uint* ids = s_Ids)
-            fixed (LocalTransform* values = s_Values)
-            fixed (byte* states = s_States)
+            fixed (uint* ids = s_ids)
+            fixed (LocalTransform* values = s_values)
+            fixed (byte* states = s_states)
                 Native.Api.TfReadMany(ids, n, (float*)values, states);
             List<Entity>? dead = null, disable = null, enable = null;
             k = 0;
@@ -370,7 +370,7 @@ namespace ZEngine.Entities
                 bool changed = false;
                 for (int i = 0; i < c->Count; i++, k++)
                 {
-                    byte state = s_States[k];
+                    byte state = s_states[k];
                     if (state == 0)
                     {
                         (dead ??= new List<Entity>()).Add(entities[i]);
@@ -378,10 +378,10 @@ namespace ZEngine.Entities
                     }
                     if (state == 2 && !disabled) (disable ??= new List<Entity>()).Add(entities[i]);
                     else if (state == 1 && disabled) (enable ??= new List<Entity>()).Add(entities[i]);
-                    if (!Same(s_Values[k], link[i].Synced))
+                    if (!Same(s_values[k], link[i].Synced))
                     {
-                        local[i] = s_Values[k];
-                        link[i].Synced = s_Values[k];
+                        local[i] = s_values[k];
+                        link[i].Synced = s_values[k];
                         changed = true;
                     }
                 }
@@ -389,12 +389,12 @@ namespace ZEngine.Entities
             }
             if (dead != null)
             {
-                s_Unlinking = true;
+                s_unlinking = true;
                 try
                 {
                     foreach (Entity e in dead) m.DestroyEntity(e);
                 }
-                finally { s_Unlinking = false; }
+                finally { s_unlinking = false; }
             }
             if (disable != null) foreach (Entity e in disable) m.AddComponent<Disabled>(e);
             if (enable != null) foreach (Entity e in enable) m.RemoveComponent<Disabled>(e);
@@ -415,14 +415,14 @@ namespace ZEngine.Entities
                 {
                     if (Same(local[i], link[i].Synced)) continue;
                     Reserve(n + 1);
-                    s_Ids[n] = link[i].GameObjectId;
-                    s_Values[n++] = local[i];
+                    s_ids[n] = link[i].GameObjectId;
+                    s_values[n++] = local[i];
                     link[i].Synced = local[i];
                 }
             }
             if (n == 0) return;
-            fixed (uint* ids = s_Ids)
-            fixed (LocalTransform* values = s_Values)
+            fixed (uint* ids = s_ids)
+            fixed (LocalTransform* values = s_values)
                 Native.Api.TfWriteMany(ids, n, (float*)values);
         }
 
@@ -443,11 +443,11 @@ namespace ZEngine.Entities
     [UpdateAfter(typeof(BeginSimulationEntityCommandBufferSystem))]
     public class CopyTransformFromGameObjectSystem : SystemBase
     {
-        EntityQuery m_Links = null!;
+        EntityQuery _links = null!;
 
         protected override void OnCreate()
         {
-            m_Links = GetEntityQuery(new EntityQueryDesc
+            _links = GetEntityQuery(new EntityQueryDesc
             {
                 All = new[] { ComponentType.ReadWrite<CompanionLink>(), ComponentType.ReadWrite<LocalTransform>() },
                 Options = EntityQueryOptions.IncludeDisabledEntities | EntityQueryOptions.IncludePrefab,
@@ -457,8 +457,8 @@ namespace ZEngine.Entities
         protected override void OnUpdate()
         {
             Companions.Flush();
-            m_Links.CompleteDependency();
-            Companions.Pull(EntityManager, m_Links);
+            _links.CompleteDependency();
+            Companions.Pull(EntityManager, _links);
         }
     }
 
@@ -469,22 +469,22 @@ namespace ZEngine.Entities
     [UpdateBefore(typeof(EndSimulationEntityCommandBufferSystem))]
     public class CopyTransformToGameObjectSystem : SystemBase
     {
-        EntityQuery m_Links = null!;
+        EntityQuery _links = null!;
 
         protected override void OnCreate()
         {
-            m_Links = GetEntityQuery(new EntityQueryDesc
+            _links = GetEntityQuery(new EntityQueryDesc
             {
                 All = new[] { ComponentType.ReadWrite<CompanionLink>(), ComponentType.ReadOnly<LocalTransform>() },
                 Options = EntityQueryOptions.IncludeDisabledEntities | EntityQueryOptions.IncludePrefab,
             });
-            m_Links.SetChangedVersionFilter(ComponentType.ReadOnly<LocalTransform>());
+            _links.SetChangedVersionFilter(ComponentType.ReadOnly<LocalTransform>());
         }
 
         protected override void OnUpdate()
         {
-            m_Links.CompleteDependency();
-            Companions.Push(m_Links);
+            _links.CompleteDependency();
+            Companions.Push(_links);
         }
     }
 

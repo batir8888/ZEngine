@@ -18,35 +18,35 @@ namespace ZEngine.Entities
     // while iterating: record them in an EntityCommandBuffer.
     public unsafe struct QueryEnumerable<T1>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerable(EntityManager manager, uint lastSystemVersion)
         {
-            m_Manager = manager;
-            m_State = default;
-            m_State.Filter.Version = lastSystemVersion;
-            QueryElement<T1>.Describe(ref m_State);
+            _manager = manager;
+            _state = default;
+            _state.Filter.Version = lastSystemVersion;
+            QueryElement<T1>.Describe(ref _state);
         }
 
-        public QueryEnumerable<T1> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerable<T1> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerable<T1> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerable<T1> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerable<T1> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerable<T1> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerable<T1> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerable<T1> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -54,66 +54,66 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerable<T1> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
-        public QueryEnumerableWithEntity<T1> WithEntityAccess() => new(m_Manager, m_State);
+        public QueryEnumerableWithEntity<T1> WithEntityAccess() => new(_manager, _state);
 
-        public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
+        public EntityQuery ToEntityQuery() => new(_manager, _state.Resolve(_manager), SystemState.Current) { _filter = _state.Filter };
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            ElementColumn m_C0;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            ElementColumn _c0;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_C0 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _c0 = default;
             }
 
             // Rows of chunks where only some entities match (enableable components) are skipped one by one.
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public T1 Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => QueryElement<T1>.Get(m_C0, m_Index);
+                get => QueryElement<T1>.Get(_c0, _index);
             }
         }
 
@@ -125,29 +125,29 @@ namespace ZEngine.Entities
 
         public void Run<TJob>(TJob job) where TJob : struct, IJobEntity<T1>
         {
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityJobs.BeforeRun(m_Manager, access);
+            EntityJobs.BeforeRun(_manager, access);
             foreach (var v1 in this) job.Execute(v1);
         }
 
         JobHandle Schedule<TJob>(ref TJob job, JobHandle dependency, bool parallel) where TJob : struct, IJobEntity<T1>
         {
             QueryElement<T1>.CheckJob();
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityQueryData q = m_State.Resolve(m_Manager);
-            var data = new EntityJobData<TJob, T1> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, m_State.Filter), Enabled = q.Enabled };
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            EntityQueryData q = _state.Resolve(_manager);
+            var data = new EntityJobData<TJob, T1> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, _state.Filter), Enabled = q.Enabled };
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             for (int k = 0; k < data.Chunks.Length; k++)
             {
                 EntityJobChunk* ch = chunks + k;
-                ElementColumn c0 = QueryElement<T1>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c0 = QueryElement<T1>.Resolve(_manager, ch->Chunk);
                 ch->P0 = c0.Ptr;
                 ch->S0 = c0.Size;
             }
             int count = data.Chunks.Length;
-            return EntityJobs.Track(m_Manager, access, dependency,
+            return EntityJobs.Track(_manager, access, dependency,
                 after => JobScheduler.Schedule<EntityJobData<TJob, T1>, EntityJobRunner<TJob, T1>>(ref data, count, 1, parallel, after));
         }
     }
@@ -155,33 +155,33 @@ namespace ZEngine.Entities
     // SystemAPI.Query(...).WithEntityAccess(): the entity comes last.
     public unsafe struct QueryEnumerableWithEntity<T1>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerableWithEntity(EntityManager manager, QueryBuilderState state)
         {
-            m_Manager = manager;
-            m_State = state;
+            _manager = manager;
+            _state = state;
         }
 
-        public QueryEnumerableWithEntity<T1> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerableWithEntity<T1> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerableWithEntity<T1> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerableWithEntity<T1> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerableWithEntity<T1> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerableWithEntity<T1> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerableWithEntity<T1> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerableWithEntity<T1> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -189,65 +189,65 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerableWithEntity<T1> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            Chunk* m_Chunk;
-            ElementColumn m_C0;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            Chunk* _chunk;
+            ElementColumn _c0;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_Chunk = null;
-                m_C0 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _chunk = null;
+                _c0 = default;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_Chunk = c;
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _chunk = c;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, Entity) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), Chunk.Entities(m_Chunk)[m_Index]);
+                get => (QueryElement<T1>.Get(_c0, _index), Chunk.Entities(_chunk)[_index]);
             }
         }
     }
@@ -263,7 +263,7 @@ namespace ZEngine.Entities
     {
         public static unsafe void Run(ref EntityJobData<TJob, T1> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -279,7 +279,7 @@ namespace ZEngine.Entities
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public static unsafe void RunBurst(ref EntityJobData<TJob, T1> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -295,7 +295,7 @@ namespace ZEngine.Entities
         // Queries with enableable components: the rows that match are tested when the job runs.
         static unsafe void RunMasked(ref EntityJobData<TJob, T1> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             ulong* mask = stackalloc ulong[32];
             for (int c = begin; c < end; c++)
             {
@@ -319,36 +319,36 @@ namespace ZEngine.Entities
     // while iterating: record them in an EntityCommandBuffer.
     public unsafe struct QueryEnumerable<T1, T2>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerable(EntityManager manager, uint lastSystemVersion)
         {
-            m_Manager = manager;
-            m_State = default;
-            m_State.Filter.Version = lastSystemVersion;
-            QueryElement<T1>.Describe(ref m_State);
-            QueryElement<T2>.Describe(ref m_State);
+            _manager = manager;
+            _state = default;
+            _state.Filter.Version = lastSystemVersion;
+            QueryElement<T1>.Describe(ref _state);
+            QueryElement<T2>.Describe(ref _state);
         }
 
-        public QueryEnumerable<T1, T2> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerable<T1, T2> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerable<T1, T2> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1, T2> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerable<T1, T2> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1, T2> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerable<T1, T2> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerable<T1, T2> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1, T2> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1, T2> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerable<T1, T2> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerable<T1, T2> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -356,69 +356,69 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerable<T1, T2> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
-        public QueryEnumerableWithEntity<T1, T2> WithEntityAccess() => new(m_Manager, m_State);
+        public QueryEnumerableWithEntity<T1, T2> WithEntityAccess() => new(_manager, _state);
 
-        public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
+        public EntityQuery ToEntityQuery() => new(_manager, _state.Resolve(_manager), SystemState.Current) { _filter = _state.Filter };
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            ElementColumn m_C0;
-            ElementColumn m_C1;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            ElementColumn _c0;
+            ElementColumn _c1;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_C0 = default;
-                m_C1 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _c0 = default;
+                _c1 = default;
             }
 
             // Rows of chunks where only some entities match (enableable components) are skipped one by one.
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_C1 = QueryElement<T2>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _c1 = QueryElement<T2>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, T2) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), QueryElement<T2>.Get(m_C1, m_Index));
+                get => (QueryElement<T1>.Get(_c0, _index), QueryElement<T2>.Get(_c1, _index));
             }
         }
 
@@ -430,9 +430,9 @@ namespace ZEngine.Entities
 
         public void Run<TJob>(TJob job) where TJob : struct, IJobEntity<T1, T2>
         {
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityJobs.BeforeRun(m_Manager, access);
+            EntityJobs.BeforeRun(_manager, access);
             foreach (var (v1, v2) in this) job.Execute(v1, v2);
         }
 
@@ -440,23 +440,23 @@ namespace ZEngine.Entities
         {
             QueryElement<T1>.CheckJob();
             QueryElement<T2>.CheckJob();
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityQueryData q = m_State.Resolve(m_Manager);
-            var data = new EntityJobData<TJob, T1, T2> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, m_State.Filter), Enabled = q.Enabled };
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            EntityQueryData q = _state.Resolve(_manager);
+            var data = new EntityJobData<TJob, T1, T2> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, _state.Filter), Enabled = q.Enabled };
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             for (int k = 0; k < data.Chunks.Length; k++)
             {
                 EntityJobChunk* ch = chunks + k;
-                ElementColumn c0 = QueryElement<T1>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c0 = QueryElement<T1>.Resolve(_manager, ch->Chunk);
                 ch->P0 = c0.Ptr;
                 ch->S0 = c0.Size;
-                ElementColumn c1 = QueryElement<T2>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c1 = QueryElement<T2>.Resolve(_manager, ch->Chunk);
                 ch->P1 = c1.Ptr;
                 ch->S1 = c1.Size;
             }
             int count = data.Chunks.Length;
-            return EntityJobs.Track(m_Manager, access, dependency,
+            return EntityJobs.Track(_manager, access, dependency,
                 after => JobScheduler.Schedule<EntityJobData<TJob, T1, T2>, EntityJobRunner<TJob, T1, T2>>(ref data, count, 1, parallel, after));
         }
     }
@@ -464,33 +464,33 @@ namespace ZEngine.Entities
     // SystemAPI.Query(...).WithEntityAccess(): the entity comes last.
     public unsafe struct QueryEnumerableWithEntity<T1, T2>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerableWithEntity(EntityManager manager, QueryBuilderState state)
         {
-            m_Manager = manager;
-            m_State = state;
+            _manager = manager;
+            _state = state;
         }
 
-        public QueryEnumerableWithEntity<T1, T2> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerableWithEntity<T1, T2> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerableWithEntity<T1, T2> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1, T2> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerableWithEntity<T1, T2> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1, T2> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerableWithEntity<T1, T2> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerableWithEntity<T1, T2> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1, T2> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1, T2> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerableWithEntity<T1, T2> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -498,68 +498,68 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerableWithEntity<T1, T2> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            Chunk* m_Chunk;
-            ElementColumn m_C0;
-            ElementColumn m_C1;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            Chunk* _chunk;
+            ElementColumn _c0;
+            ElementColumn _c1;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_Chunk = null;
-                m_C0 = default;
-                m_C1 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _chunk = null;
+                _c0 = default;
+                _c1 = default;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_Chunk = c;
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_C1 = QueryElement<T2>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _chunk = c;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _c1 = QueryElement<T2>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, T2, Entity) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), QueryElement<T2>.Get(m_C1, m_Index), Chunk.Entities(m_Chunk)[m_Index]);
+                get => (QueryElement<T1>.Get(_c0, _index), QueryElement<T2>.Get(_c1, _index), Chunk.Entities(_chunk)[_index]);
             }
         }
     }
@@ -575,7 +575,7 @@ namespace ZEngine.Entities
     {
         public static unsafe void Run(ref EntityJobData<TJob, T1, T2> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -591,7 +591,7 @@ namespace ZEngine.Entities
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public static unsafe void RunBurst(ref EntityJobData<TJob, T1, T2> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -607,7 +607,7 @@ namespace ZEngine.Entities
         // Queries with enableable components: the rows that match are tested when the job runs.
         static unsafe void RunMasked(ref EntityJobData<TJob, T1, T2> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             ulong* mask = stackalloc ulong[32];
             for (int c = begin; c < end; c++)
             {
@@ -631,37 +631,37 @@ namespace ZEngine.Entities
     // while iterating: record them in an EntityCommandBuffer.
     public unsafe struct QueryEnumerable<T1, T2, T3>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerable(EntityManager manager, uint lastSystemVersion)
         {
-            m_Manager = manager;
-            m_State = default;
-            m_State.Filter.Version = lastSystemVersion;
-            QueryElement<T1>.Describe(ref m_State);
-            QueryElement<T2>.Describe(ref m_State);
-            QueryElement<T3>.Describe(ref m_State);
+            _manager = manager;
+            _state = default;
+            _state.Filter.Version = lastSystemVersion;
+            QueryElement<T1>.Describe(ref _state);
+            QueryElement<T2>.Describe(ref _state);
+            QueryElement<T3>.Describe(ref _state);
         }
 
-        public QueryEnumerable<T1, T2, T3> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2, T3> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerable<T1, T2, T3> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerable<T1, T2, T3> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2, T3> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1, T2, T3> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerable<T1, T2, T3> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2, T3> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1, T2, T3> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerable<T1, T2, T3> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2, T3> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerable<T1, T2, T3> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1, T2, T3> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1, T2, T3> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerable<T1, T2, T3> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2, T3> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2, T3> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerable<T1, T2, T3> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -669,72 +669,72 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerable<T1, T2, T3> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
-        public QueryEnumerableWithEntity<T1, T2, T3> WithEntityAccess() => new(m_Manager, m_State);
+        public QueryEnumerableWithEntity<T1, T2, T3> WithEntityAccess() => new(_manager, _state);
 
-        public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
+        public EntityQuery ToEntityQuery() => new(_manager, _state.Resolve(_manager), SystemState.Current) { _filter = _state.Filter };
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            ElementColumn m_C0;
-            ElementColumn m_C1;
-            ElementColumn m_C2;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            ElementColumn _c0;
+            ElementColumn _c1;
+            ElementColumn _c2;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_C0 = default;
-                m_C1 = default;
-                m_C2 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _c0 = default;
+                _c1 = default;
+                _c2 = default;
             }
 
             // Rows of chunks where only some entities match (enableable components) are skipped one by one.
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_C1 = QueryElement<T2>.Resolve(m_Manager, c);
-                m_C2 = QueryElement<T3>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _c1 = QueryElement<T2>.Resolve(_manager, c);
+                _c2 = QueryElement<T3>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, T2, T3) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), QueryElement<T2>.Get(m_C1, m_Index), QueryElement<T3>.Get(m_C2, m_Index));
+                get => (QueryElement<T1>.Get(_c0, _index), QueryElement<T2>.Get(_c1, _index), QueryElement<T3>.Get(_c2, _index));
             }
         }
 
@@ -746,9 +746,9 @@ namespace ZEngine.Entities
 
         public void Run<TJob>(TJob job) where TJob : struct, IJobEntity<T1, T2, T3>
         {
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityJobs.BeforeRun(m_Manager, access);
+            EntityJobs.BeforeRun(_manager, access);
             foreach (var (v1, v2, v3) in this) job.Execute(v1, v2, v3);
         }
 
@@ -757,26 +757,26 @@ namespace ZEngine.Entities
             QueryElement<T1>.CheckJob();
             QueryElement<T2>.CheckJob();
             QueryElement<T3>.CheckJob();
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityQueryData q = m_State.Resolve(m_Manager);
-            var data = new EntityJobData<TJob, T1, T2, T3> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, m_State.Filter), Enabled = q.Enabled };
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            EntityQueryData q = _state.Resolve(_manager);
+            var data = new EntityJobData<TJob, T1, T2, T3> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, _state.Filter), Enabled = q.Enabled };
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             for (int k = 0; k < data.Chunks.Length; k++)
             {
                 EntityJobChunk* ch = chunks + k;
-                ElementColumn c0 = QueryElement<T1>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c0 = QueryElement<T1>.Resolve(_manager, ch->Chunk);
                 ch->P0 = c0.Ptr;
                 ch->S0 = c0.Size;
-                ElementColumn c1 = QueryElement<T2>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c1 = QueryElement<T2>.Resolve(_manager, ch->Chunk);
                 ch->P1 = c1.Ptr;
                 ch->S1 = c1.Size;
-                ElementColumn c2 = QueryElement<T3>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c2 = QueryElement<T3>.Resolve(_manager, ch->Chunk);
                 ch->P2 = c2.Ptr;
                 ch->S2 = c2.Size;
             }
             int count = data.Chunks.Length;
-            return EntityJobs.Track(m_Manager, access, dependency,
+            return EntityJobs.Track(_manager, access, dependency,
                 after => JobScheduler.Schedule<EntityJobData<TJob, T1, T2, T3>, EntityJobRunner<TJob, T1, T2, T3>>(ref data, count, 1, parallel, after));
         }
     }
@@ -784,33 +784,33 @@ namespace ZEngine.Entities
     // SystemAPI.Query(...).WithEntityAccess(): the entity comes last.
     public unsafe struct QueryEnumerableWithEntity<T1, T2, T3>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerableWithEntity(EntityManager manager, QueryBuilderState state)
         {
-            m_Manager = manager;
-            m_State = state;
+            _manager = manager;
+            _state = state;
         }
 
-        public QueryEnumerableWithEntity<T1, T2, T3> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerableWithEntity<T1, T2, T3> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerableWithEntity<T1, T2, T3> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1, T2, T3> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerableWithEntity<T1, T2, T3> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1, T2, T3> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerableWithEntity<T1, T2, T3> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerableWithEntity<T1, T2, T3> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1, T2, T3> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1, T2, T3> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerableWithEntity<T1, T2, T3> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -818,71 +818,71 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerableWithEntity<T1, T2, T3> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            Chunk* m_Chunk;
-            ElementColumn m_C0;
-            ElementColumn m_C1;
-            ElementColumn m_C2;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            Chunk* _chunk;
+            ElementColumn _c0;
+            ElementColumn _c1;
+            ElementColumn _c2;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_Chunk = null;
-                m_C0 = default;
-                m_C1 = default;
-                m_C2 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _chunk = null;
+                _c0 = default;
+                _c1 = default;
+                _c2 = default;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_Chunk = c;
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_C1 = QueryElement<T2>.Resolve(m_Manager, c);
-                m_C2 = QueryElement<T3>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _chunk = c;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _c1 = QueryElement<T2>.Resolve(_manager, c);
+                _c2 = QueryElement<T3>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, T2, T3, Entity) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), QueryElement<T2>.Get(m_C1, m_Index), QueryElement<T3>.Get(m_C2, m_Index), Chunk.Entities(m_Chunk)[m_Index]);
+                get => (QueryElement<T1>.Get(_c0, _index), QueryElement<T2>.Get(_c1, _index), QueryElement<T3>.Get(_c2, _index), Chunk.Entities(_chunk)[_index]);
             }
         }
     }
@@ -898,7 +898,7 @@ namespace ZEngine.Entities
     {
         public static unsafe void Run(ref EntityJobData<TJob, T1, T2, T3> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -914,7 +914,7 @@ namespace ZEngine.Entities
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public static unsafe void RunBurst(ref EntityJobData<TJob, T1, T2, T3> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -930,7 +930,7 @@ namespace ZEngine.Entities
         // Queries with enableable components: the rows that match are tested when the job runs.
         static unsafe void RunMasked(ref EntityJobData<TJob, T1, T2, T3> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             ulong* mask = stackalloc ulong[32];
             for (int c = begin; c < end; c++)
             {
@@ -954,38 +954,38 @@ namespace ZEngine.Entities
     // while iterating: record them in an EntityCommandBuffer.
     public unsafe struct QueryEnumerable<T1, T2, T3, T4>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerable(EntityManager manager, uint lastSystemVersion)
         {
-            m_Manager = manager;
-            m_State = default;
-            m_State.Filter.Version = lastSystemVersion;
-            QueryElement<T1>.Describe(ref m_State);
-            QueryElement<T2>.Describe(ref m_State);
-            QueryElement<T3>.Describe(ref m_State);
-            QueryElement<T4>.Describe(ref m_State);
+            _manager = manager;
+            _state = default;
+            _state.Filter.Version = lastSystemVersion;
+            QueryElement<T1>.Describe(ref _state);
+            QueryElement<T2>.Describe(ref _state);
+            QueryElement<T3>.Describe(ref _state);
+            QueryElement<T4>.Describe(ref _state);
         }
 
-        public QueryEnumerable<T1, T2, T3, T4> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerable<T1, T2, T3, T4> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerable<T1, T2, T3, T4> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1, T2, T3, T4> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerable<T1, T2, T3, T4> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerable<T1, T2, T3, T4> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerable<T1, T2, T3, T4> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerable<T1, T2, T3, T4> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1, T2, T3, T4> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerable<T1, T2, T3, T4> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerable<T1, T2, T3, T4> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerable<T1, T2, T3, T4> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -993,75 +993,75 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerable<T1, T2, T3, T4> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithEntityAccess() => new(m_Manager, m_State);
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithEntityAccess() => new(_manager, _state);
 
-        public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
+        public EntityQuery ToEntityQuery() => new(_manager, _state.Resolve(_manager), SystemState.Current) { _filter = _state.Filter };
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            ElementColumn m_C0;
-            ElementColumn m_C1;
-            ElementColumn m_C2;
-            ElementColumn m_C3;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            ElementColumn _c0;
+            ElementColumn _c1;
+            ElementColumn _c2;
+            ElementColumn _c3;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_C0 = default;
-                m_C1 = default;
-                m_C2 = default;
-                m_C3 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _c0 = default;
+                _c1 = default;
+                _c2 = default;
+                _c3 = default;
             }
 
             // Rows of chunks where only some entities match (enableable components) are skipped one by one.
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_C1 = QueryElement<T2>.Resolve(m_Manager, c);
-                m_C2 = QueryElement<T3>.Resolve(m_Manager, c);
-                m_C3 = QueryElement<T4>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _c1 = QueryElement<T2>.Resolve(_manager, c);
+                _c2 = QueryElement<T3>.Resolve(_manager, c);
+                _c3 = QueryElement<T4>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, T2, T3, T4) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), QueryElement<T2>.Get(m_C1, m_Index), QueryElement<T3>.Get(m_C2, m_Index), QueryElement<T4>.Get(m_C3, m_Index));
+                get => (QueryElement<T1>.Get(_c0, _index), QueryElement<T2>.Get(_c1, _index), QueryElement<T3>.Get(_c2, _index), QueryElement<T4>.Get(_c3, _index));
             }
         }
 
@@ -1073,9 +1073,9 @@ namespace ZEngine.Entities
 
         public void Run<TJob>(TJob job) where TJob : struct, IJobEntity<T1, T2, T3, T4>
         {
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityJobs.BeforeRun(m_Manager, access);
+            EntityJobs.BeforeRun(_manager, access);
             foreach (var (v1, v2, v3, v4) in this) job.Execute(v1, v2, v3, v4);
         }
 
@@ -1085,29 +1085,29 @@ namespace ZEngine.Entities
             QueryElement<T2>.CheckJob();
             QueryElement<T3>.CheckJob();
             QueryElement<T4>.CheckJob();
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityQueryData q = m_State.Resolve(m_Manager);
-            var data = new EntityJobData<TJob, T1, T2, T3, T4> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, m_State.Filter), Enabled = q.Enabled };
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            EntityQueryData q = _state.Resolve(_manager);
+            var data = new EntityJobData<TJob, T1, T2, T3, T4> { Job = job, Chunks = JobChunkExtensions.CollectChunks(q, _state.Filter), Enabled = q.Enabled };
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             for (int k = 0; k < data.Chunks.Length; k++)
             {
                 EntityJobChunk* ch = chunks + k;
-                ElementColumn c0 = QueryElement<T1>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c0 = QueryElement<T1>.Resolve(_manager, ch->Chunk);
                 ch->P0 = c0.Ptr;
                 ch->S0 = c0.Size;
-                ElementColumn c1 = QueryElement<T2>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c1 = QueryElement<T2>.Resolve(_manager, ch->Chunk);
                 ch->P1 = c1.Ptr;
                 ch->S1 = c1.Size;
-                ElementColumn c2 = QueryElement<T3>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c2 = QueryElement<T3>.Resolve(_manager, ch->Chunk);
                 ch->P2 = c2.Ptr;
                 ch->S2 = c2.Size;
-                ElementColumn c3 = QueryElement<T4>.Resolve(m_Manager, ch->Chunk);
+                ElementColumn c3 = QueryElement<T4>.Resolve(_manager, ch->Chunk);
                 ch->P3 = c3.Ptr;
                 ch->S3 = c3.Size;
             }
             int count = data.Chunks.Length;
-            return EntityJobs.Track(m_Manager, access, dependency,
+            return EntityJobs.Track(_manager, access, dependency,
                 after => JobScheduler.Schedule<EntityJobData<TJob, T1, T2, T3, T4>, EntityJobRunner<TJob, T1, T2, T3, T4>>(ref data, count, 1, parallel, after));
         }
     }
@@ -1115,33 +1115,33 @@ namespace ZEngine.Entities
     // SystemAPI.Query(...).WithEntityAccess(): the entity comes last.
     public unsafe struct QueryEnumerableWithEntity<T1, T2, T3, T4>
     {
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerableWithEntity(EntityManager manager, QueryBuilderState state)
         {
-            m_Manager = manager;
-            m_State = state;
+            _manager = manager;
+            _state = state;
         }
 
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAll<TC>() { var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAll<TC>() { var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }
         public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAny<TC>() { var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAny<TC>() { var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithNone<TC>() { var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithNone<TC>() { var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }
         public QueryEnumerableWithEntity<T1, T2, T3, T4> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAbsent<TC>() { var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithAbsent<TC>() { var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithPresent<TC>() { var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithDisabled<TC>() { var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
-        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithOptions(EntityQueryOptions options) { var r = this; r.m_State.Options |= options; return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithPresent<TC>() { var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithDisabled<TC>() { var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithOptions(EntityQueryOptions options) { var r = this; r._state.Options |= options; return r; }
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public QueryEnumerableWithEntity<T1, T2, T3, T4> WithChangeFilter<TC>()
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }
         // Only the entities whose shared component has this value (it joins the query).
@@ -1149,74 +1149,74 @@ namespace ZEngine.Entities
         {
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }
         public QueryEnumerableWithEntity<T1, T2, T3, T4> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            Chunk* m_Chunk;
-            ElementColumn m_C0;
-            ElementColumn m_C1;
-            ElementColumn m_C2;
-            ElementColumn m_C3;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            Chunk* _chunk;
+            ElementColumn _c0;
+            ElementColumn _c1;
+            ElementColumn _c2;
+            ElementColumn _c3;
 
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_Chunk = null;
-                m_C0 = default;
-                m_C1 = default;
-                m_C2 = default;
-                m_C3 = default;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _chunk = null;
+                _c0 = default;
+                _c1 = default;
+                _c2 = default;
+                _c3 = default;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }
 
             bool NextChunk()
             {
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }
-                m_Chunk = c;
-                m_C0 = QueryElement<T1>.Resolve(m_Manager, c);
-                m_C1 = QueryElement<T2>.Resolve(m_Manager, c);
-                m_C2 = QueryElement<T3>.Resolve(m_Manager, c);
-                m_C3 = QueryElement<T4>.Resolve(m_Manager, c);
-                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _chunk = c;
+                _c0 = QueryElement<T1>.Resolve(_manager, c);
+                _c1 = QueryElement<T2>.Resolve(_manager, c);
+                _c2 = QueryElement<T3>.Resolve(_manager, c);
+                _c3 = QueryElement<T4>.Resolve(_manager, c);
+                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }
 
             public (T1, T2, T3, T4, Entity) Current
             {
                 [MethodImpl(MethodImplOptions.AggressiveInlining)]
-                get => (QueryElement<T1>.Get(m_C0, m_Index), QueryElement<T2>.Get(m_C1, m_Index), QueryElement<T3>.Get(m_C2, m_Index), QueryElement<T4>.Get(m_C3, m_Index), Chunk.Entities(m_Chunk)[m_Index]);
+                get => (QueryElement<T1>.Get(_c0, _index), QueryElement<T2>.Get(_c1, _index), QueryElement<T3>.Get(_c2, _index), QueryElement<T4>.Get(_c3, _index), Chunk.Entities(_chunk)[_index]);
             }
         }
     }
@@ -1232,7 +1232,7 @@ namespace ZEngine.Entities
     {
         public static unsafe void Run(ref EntityJobData<TJob, T1, T2, T3, T4> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -1248,7 +1248,7 @@ namespace ZEngine.Entities
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public static unsafe void RunBurst(ref EntityJobData<TJob, T1, T2, T3, T4> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {
                 RunMasked(ref data, begin, end);
@@ -1264,7 +1264,7 @@ namespace ZEngine.Entities
         // Queries with enableable components: the rows that match are tested when the job runs.
         static unsafe void RunMasked(ref EntityJobData<TJob, T1, T2, T3, T4> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             ulong* mask = stackalloc ulong[32];
             for (int c = begin; c < end; c++)
             {

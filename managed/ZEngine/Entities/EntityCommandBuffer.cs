@@ -41,40 +41,40 @@ namespace ZEngine.Entities
             public Allocator Allocator;
         }
 
-        [NativeDisableUnsafePtrRestriction] internal Data* m_Data;
+        [NativeDisableUnsafePtrRestriction] internal Data* _data;
 
         public EntityCommandBuffer(Allocator allocator)
         {
-            m_Data = (Data*)NativeMemory.AllocZeroed((nuint)sizeof(Data));
-            m_Data->Allocator = allocator;
+            _data = (Data*)NativeMemory.AllocZeroed((nuint)sizeof(Data));
+            _data->Allocator = allocator;
         }
 
-        public bool IsCreated => m_Data != null;
-        public bool IsEmpty => m_Data == null || m_Data->Length == 0;
+        public bool IsCreated => _data != null;
+        public bool IsEmpty => _data == null || _data->Length == 0;
 
         // Managed components recorded with AddComponent(Entity, object): main thread only, so they live outside the
         // native stream, keyed by the buffer.
-        static readonly Dictionary<nint, List<object>> s_Objects = new();
+        static readonly Dictionary<nint, List<object>> s_objects = new();
 
         public void Dispose()
         {
-            if (m_Data == null) return;
-            if (m_Data->Buffer != null) NativeMemory.Free(m_Data->Buffer);
-            lock (s_Objects) s_Objects.Remove((nint)m_Data);
-            NativeMemory.Free(m_Data);
-            m_Data = null;
+            if (_data == null) return;
+            if (_data->Buffer != null) NativeMemory.Free(_data->Buffer);
+            lock (s_objects) s_objects.Remove((nint)_data);
+            NativeMemory.Free(_data);
+            _data = null;
         }
 
         void Check()
         {
-            if (m_Data == null) throw new ObjectDisposedException("EntityCommandBuffer", "The command buffer was disposed (or never created)");
+            if (_data == null) throw new ObjectDisposedException("EntityCommandBuffer", "The command buffer was disposed (or never created)");
         }
 
         byte* Record(Op op, int sortKey, Entity entity, int typeIndex, int dataSize)
         {
             Check();
             int size = (sizeof(Header) + dataSize + 7) & ~7;
-            Data* d = m_Data;
+            Data* d = _data;
             while (Interlocked.CompareExchange(ref d->Lock, 1, 0) != 0) Thread.SpinWait(4);
             try
             {
@@ -102,7 +102,7 @@ namespace ZEngine.Entities
             }
         }
 
-        Entity Placeholder() => new() { Index = -Interlocked.Increment(ref m_Data->Created), Version = 0 };
+        Entity Placeholder() => new() { Index = -Interlocked.Increment(ref _data->Created), Version = 0 };
 
         // ---- commands -------------------------------------------------------------------------------------------------
 
@@ -156,9 +156,9 @@ namespace ZEngine.Entities
         {
             Check();
             int at;
-            lock (s_Objects)
+            lock (s_objects)
             {
-                if (!s_Objects.TryGetValue((nint)m_Data, out List<object>? list)) s_Objects[(nint)m_Data] = list = new List<object>();
+                if (!s_objects.TryGetValue((nint)_data, out List<object>? list)) s_objects[(nint)_data] = list = new List<object>();
                 at = list.Count;
                 list.Add(value);
             }
@@ -192,7 +192,7 @@ namespace ZEngine.Entities
         public ParallelWriter AsParallelWriter()
         {
             Check();
-            m_Data->Parallel = 1;
+            _data->Parallel = 1;
             return new ParallelWriter(this);
         }
 
@@ -200,19 +200,19 @@ namespace ZEngine.Entities
         // each thread), so a deterministic key (such as the entity index or the chunk index) gives deterministic results.
         public struct ParallelWriter
         {
-            EntityCommandBuffer m_Buffer;
-            internal ParallelWriter(EntityCommandBuffer buffer) { m_Buffer = buffer; }
+            EntityCommandBuffer _buffer;
+            internal ParallelWriter(EntityCommandBuffer buffer) { _buffer = buffer; }
 
-            public Entity CreateEntity(int sortKey) => m_Buffer.CreateEntity(sortKey, -1);
-            public Entity CreateEntity(int sortKey, EntityArchetype archetype) => m_Buffer.CreateEntity(sortKey, archetype.Archetype?.Index ?? -1);
-            public Entity Instantiate(int sortKey, Entity prefab) => m_Buffer.Instantiate(sortKey, prefab);
-            public void DestroyEntity(int sortKey, Entity entity) => m_Buffer.Record(Op.Destroy, sortKey, entity, 0, 0);
-            public void AddComponent<T>(int sortKey, Entity entity, T component) where T : unmanaged, IComponentData => m_Buffer.Add(sortKey, entity, component);
-            public void AddComponent<T>(int sortKey, Entity entity) where T : unmanaged => m_Buffer.Record(Op.Add, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
-            public void SetComponent<T>(int sortKey, Entity entity, T component) where T : unmanaged, IComponentData => m_Buffer.Set(sortKey, entity, component);
-            public void RemoveComponent<T>(int sortKey, Entity entity) => m_Buffer.Record(Op.Remove, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
-            public void AppendToBuffer<T>(int sortKey, Entity entity, T element) where T : unmanaged, IBufferElementData => m_Buffer.Append(sortKey, entity, element);
-            public void SetComponentEnabled<T>(int sortKey, Entity entity, bool value) => m_Buffer.Record(value ? Op.Enable : Op.Disable, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
+            public Entity CreateEntity(int sortKey) => _buffer.CreateEntity(sortKey, -1);
+            public Entity CreateEntity(int sortKey, EntityArchetype archetype) => _buffer.CreateEntity(sortKey, archetype.Archetype?.Index ?? -1);
+            public Entity Instantiate(int sortKey, Entity prefab) => _buffer.Instantiate(sortKey, prefab);
+            public void DestroyEntity(int sortKey, Entity entity) => _buffer.Record(Op.Destroy, sortKey, entity, 0, 0);
+            public void AddComponent<T>(int sortKey, Entity entity, T component) where T : unmanaged, IComponentData => _buffer.Add(sortKey, entity, component);
+            public void AddComponent<T>(int sortKey, Entity entity) where T : unmanaged => _buffer.Record(Op.Add, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
+            public void SetComponent<T>(int sortKey, Entity entity, T component) where T : unmanaged, IComponentData => _buffer.Set(sortKey, entity, component);
+            public void RemoveComponent<T>(int sortKey, Entity entity) => _buffer.Record(Op.Remove, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
+            public void AppendToBuffer<T>(int sortKey, Entity entity, T element) where T : unmanaged, IBufferElementData => _buffer.Append(sortKey, entity, element);
+            public void SetComponentEnabled<T>(int sortKey, Entity entity, bool value) => _buffer.Record(value ? Op.Enable : Op.Disable, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
         }
 
         // ---- playback -----------------------------------------------------------------------------------------------------
@@ -220,7 +220,7 @@ namespace ZEngine.Entities
         public void Playback(EntityManager manager)
         {
             Check();
-            Data* d = m_Data;
+            Data* d = _data;
             if (d->PlayedBack != 0) throw new InvalidOperationException("The command buffer was already played back");
             d->PlayedBack = 1;
             var records = new List<nint>();
@@ -234,7 +234,7 @@ namespace ZEngine.Entities
                 });
             var created = new Entity[d->Created + 1];
             List<object>? objects;
-            lock (s_Objects) s_Objects.TryGetValue((nint)d, out objects);
+            lock (s_objects) s_objects.TryGetValue((nint)d, out objects);
             Entity Resolve(Entity e) => e.Index < 0 ? created[-e.Index] : e;
             foreach (nint r in records)
             {
@@ -317,41 +317,41 @@ namespace ZEngine.Entities
     // buffer during its update.
     public abstract class EntityCommandBufferSystem : SystemBase
     {
-        static readonly List<EntityCommandBufferSystem?> s_Registry = new();
-        readonly List<EntityCommandBuffer> m_Pending = new();
-        JobHandle m_Producers;
-        int m_Id = -1;
+        static readonly List<EntityCommandBufferSystem?> s_registry = new();
+        readonly List<EntityCommandBuffer> _pending = new();
+        JobHandle _producers;
+        int _id = -1;
 
         public EntityCommandBuffer CreateCommandBuffer()
         {
             var ecb = new EntityCommandBuffer(Allocator.TempJob);
-            m_Pending.Add(ecb);
-            if (SystemState.Current is { } s && s != m_State)
+            _pending.Add(ecb);
+            if (SystemState.Current is { } s && s != _state)
             {
-                s.m_CommandBufferSystems ??= new List<EntityCommandBufferSystem>();
-                if (!s.m_CommandBufferSystems.Contains(this)) s.m_CommandBufferSystems.Add(this);
+                s._commandBufferSystems ??= new List<EntityCommandBufferSystem>();
+                if (!s._commandBufferSystems.Contains(this)) s._commandBufferSystems.Add(this);
             }
             return ecb;
         }
 
-        public void AddJobHandleForProducer(JobHandle producerJob) => m_Producers = JobHandle.CombineDependencies(m_Producers, producerJob);
+        public void AddJobHandleForProducer(JobHandle producerJob) => _producers = JobHandle.CombineDependencies(_producers, producerJob);
 
         // For the Singleton component of each system (SystemAPI.GetSingleton<...Singleton>().CreateCommandBuffer(...)).
         protected int RegistryId
         {
             get
             {
-                if (m_Id < 0)
+                if (_id < 0)
                 {
-                    m_Id = s_Registry.Count;
-                    s_Registry.Add(this);
+                    _id = s_registry.Count;
+                    s_registry.Add(this);
                 }
-                return m_Id;
+                return _id;
             }
         }
 
         internal static EntityCommandBuffer CreateFor(int id) =>
-            (id >= 0 && id < s_Registry.Count ? s_Registry[id] : null)?.CreateCommandBuffer()
+            (id >= 0 && id < s_registry.Count ? s_registry[id] : null)?.CreateCommandBuffer()
             ?? throw new InvalidOperationException("The command buffer system of this singleton no longer exists");
 
         protected override void OnCreate() => CreateSingleton();
@@ -361,11 +361,11 @@ namespace ZEngine.Entities
 
         protected override void OnUpdate()
         {
-            m_Producers.Complete();
-            m_Producers = default;
+            _producers.Complete();
+            _producers = default;
             // Playback can create more buffers (rare): they wait for the next update.
-            var buffers = m_Pending.ToArray();
-            m_Pending.Clear();
+            var buffers = _pending.ToArray();
+            _pending.Clear();
             foreach (EntityCommandBuffer ecb in buffers)
             {
                 EntityCommandBuffer b = ecb;
@@ -377,14 +377,14 @@ namespace ZEngine.Entities
 
         protected override void OnDestroy()
         {
-            m_Producers.Complete();
-            foreach (EntityCommandBuffer ecb in m_Pending)
+            _producers.Complete();
+            foreach (EntityCommandBuffer ecb in _pending)
             {
                 EntityCommandBuffer b = ecb;
                 b.Dispose();
             }
-            m_Pending.Clear();
-            if (m_Id >= 0) s_Registry[m_Id] = null;
+            _pending.Clear();
+            if (_id >= 0) s_registry[_id] = null;
         }
 
         protected void AddSingleton<T>(T singleton) where T : unmanaged, IComponentData
@@ -400,10 +400,10 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 
     [UpdateInGroup(typeof(InitializationSystemGroup), OrderLast = true)]
@@ -411,10 +411,10 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 
     [UpdateInGroup(typeof(FixedStepSimulationSystemGroup), OrderFirst = true)]
@@ -422,10 +422,10 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 
     [UpdateInGroup(typeof(FixedStepSimulationSystemGroup), OrderLast = true)]
@@ -433,10 +433,10 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 
     [UpdateInGroup(typeof(SimulationSystemGroup), OrderFirst = true)]
@@ -444,10 +444,10 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 
     [UpdateInGroup(typeof(SimulationSystemGroup), OrderLast = true)]
@@ -455,10 +455,10 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 
     [UpdateInGroup(typeof(PresentationSystemGroup), OrderFirst = true)]
@@ -466,9 +466,9 @@ namespace ZEngine.Entities
     {
         public struct Singleton : IComponentData
         {
-            internal int m_Id;
-            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(m_Id);
+            internal int _id;
+            public EntityCommandBuffer CreateCommandBuffer(WorldUnmanaged world) => CreateFor(_id);
         }
-        protected override void CreateSingleton() => AddSingleton(new Singleton { m_Id = RegistryId });
+        protected override void CreateSingleton() => AddSingleton(new Singleton { _id = RegistryId });
     }
 }

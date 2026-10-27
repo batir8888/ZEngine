@@ -13,15 +13,15 @@ def arity(n: int) -> str:
     ts = [f"T{i + 1}" for i in range(n)]
     targs = ", ".join(ts)
     tuple_t = ts[0] if n == 1 else f"({targs})"
-    cols = "".join(f"            ElementColumn m_C{i};\n" for i in range(n))
-    resolve = "".join(f"                m_C{i} = QueryElement<{t}>.Resolve(m_Manager, c);\n" for i, t in enumerate(ts))
-    gets = ", ".join(f"QueryElement<{t}>.Get(m_C{i}, m_Index)" for i, t in enumerate(ts))
+    cols = "".join(f"            ElementColumn _c{i};\n" for i in range(n))
+    resolve = "".join(f"                _c{i} = QueryElement<{t}>.Resolve(_manager, c);\n" for i, t in enumerate(ts))
+    gets = ", ".join(f"QueryElement<{t}>.Get(_c{i}, _index)" for i, t in enumerate(ts))
     current = gets if n == 1 else f"({gets})"
-    clear = "".join(f"                m_C{i} = default;\n" for i in range(n))
-    describe = "".join(f"            QueryElement<{t}>.Describe(ref m_State);\n" for t in ts)
+    clear = "".join(f"                _c{i} = default;\n" for i in range(n))
+    describe = "".join(f"            QueryElement<{t}>.Describe(ref _state);\n" for t in ts)
     check_job = "".join(f"            QueryElement<{t}>.CheckJob();\n" for t in ts)
     fill = "".join(
-        f"                ElementColumn c{i} = QueryElement<{t}>.Resolve(m_Manager, ch->Chunk);\n"
+        f"                ElementColumn c{i} = QueryElement<{t}>.Resolve(_manager, ch->Chunk);\n"
         f"                ch->P{i} = c{i}.Ptr;\n"
         f"                ch->S{i} = c{i}.Size;\n"
         for i, t in enumerate(ts)
@@ -31,9 +31,9 @@ def arity(n: int) -> str:
     names = ", ".join(f"v{i + 1}" for i in range(n))
     deconstruct = f"var {names}" if n == 1 else f"var ({names})"
     tuple_e = f"({targs}, Entity)"
-    current_e = f"({gets}, Chunk.Entities(m_Chunk)[m_Index])"
+    current_e = f"({gets}, Chunk.Entities(_chunk)[_index])"
     jd = f"EntityJobData<TJob, {targs}>"
-    runner_loop = f"""            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+    runner_loop = f"""            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             if (data.Enabled.Active)
             {{
                 RunMasked(ref data, begin, end);
@@ -47,7 +47,7 @@ def arity(n: int) -> str:
     masked_loop = f"""        // Queries with enableable components: the rows that match are tested when the job runs.
         static unsafe void RunMasked(ref {jd} data, int begin, int end)
         {{
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             ulong* mask = stackalloc ulong[32];
             for (int c = begin; c < end; c++)
             {{
@@ -60,24 +60,24 @@ def arity(n: int) -> str:
 """
 
     def with_methods(name: str) -> str:
-        return f"""        public {name}<{targs}> WithAll<TC>() {{ var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }}
+        return f"""        public {name}<{targs}> WithAll<TC>() {{ var r = this; r._state.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }}
         public {name}<{targs}> WithAll<TC1, TC2>() => WithAll<TC1>().WithAll<TC2>();
-        public {name}<{targs}> WithAny<TC>() {{ var r = this; r.m_State.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }}
+        public {name}<{targs}> WithAny<TC>() {{ var r = this; r._state.AddAny(TypeManager.GetTypeIndex<TC>()); return r; }}
         public {name}<{targs}> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
-        public {name}<{targs}> WithNone<TC>() {{ var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }}
+        public {name}<{targs}> WithNone<TC>() {{ var r = this; r._state.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }}
         public {name}<{targs}> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public {name}<{targs}> WithAbsent<TC>() {{ var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }}
+        public {name}<{targs}> WithAbsent<TC>() {{ var r = this; r._state.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }}
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public {name}<{targs}> WithPresent<TC>() {{ var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }}
-        public {name}<{targs}> WithDisabled<TC>() {{ var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }}
-        public {name}<{targs}> WithOptions(EntityQueryOptions options) {{ var r = this; r.m_State.Options |= options; return r; }}
+        public {name}<{targs}> WithPresent<TC>() {{ var r = this; r._state.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }}
+        public {name}<{targs}> WithDisabled<TC>() {{ var r = this; r._state.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }}
+        public {name}<{targs}> WithOptions(EntityQueryOptions options) {{ var r = this; r._state.Options |= options; return r; }}
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public {name}<{targs}> WithChangeFilter<TC>()
         {{
             var r = this;
             int t = TypeManager.GetTypeIndex<TC>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.Add(t);
+            r._state.AddAll(t, true);
+            r._state.Filter.Add(t);
             return r;
         }}
         // Only the entities whose shared component has this value (it joins the query).
@@ -85,8 +85,8 @@ def arity(n: int) -> str:
         {{
             var r = this;
             int t = TypeManager.GetTypeIndex<TS>();
-            r.m_State.AddAll(t, true);
-            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            r._state.AddAll(t, true);
+            r._state.Filter.AddShared(t, _manager._shared.Of<TS>().IndexOf(value, false));
             return r;
         }}
         public {name}<{targs}> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
@@ -104,61 +104,61 @@ def arity(n: int) -> str:
     // while iterating: record them in an EntityCommandBuffer.
     public unsafe struct QueryEnumerable<{targs}>
     {{
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerable(EntityManager manager, uint lastSystemVersion)
         {{
-            m_Manager = manager;
-            m_State = default;
-            m_State.Filter.Version = lastSystemVersion;
+            _manager = manager;
+            _state = default;
+            _state.Filter.Version = lastSystemVersion;
 {describe}        }}
 
-{with_methods("QueryEnumerable")}        public QueryEnumerableWithEntity<{targs}> WithEntityAccess() => new(m_Manager, m_State);
+{with_methods("QueryEnumerable")}        public QueryEnumerableWithEntity<{targs}> WithEntityAccess() => new(_manager, _state);
 
-        public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) {{ m_Filter = m_State.Filter }};
+        public EntityQuery ToEntityQuery() => new(_manager, _state.Resolve(_manager), SystemState.Current) {{ _filter = _state.Filter }};
 
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {{
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
 {cols}
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {{
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
 {clear}            }}
 
             // Rows of chunks where only some entities match (enableable components) are skipped one by one.
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {{
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }}
 
             bool NextChunk()
             {{
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {{
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }}
-{resolve}                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+{resolve}                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }}
 
@@ -177,25 +177,25 @@ def arity(n: int) -> str:
 
         public void Run<TJob>(TJob job) where TJob : struct, IJobEntity<{targs}>
         {{
-            QueryBuilderState access = m_State;
+            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityJobs.BeforeRun(m_Manager, access);
+            EntityJobs.BeforeRun(_manager, access);
             foreach ({deconstruct} in this) job.Execute({names});
         }}
 
         JobHandle Schedule<TJob>(ref TJob job, JobHandle dependency, bool parallel) where TJob : struct, IJobEntity<{targs}>
         {{
-{check_job}            QueryBuilderState access = m_State;
+{check_job}            QueryBuilderState access = _state;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            EntityQueryData q = m_State.Resolve(m_Manager);
-            var data = new {jd} {{ Job = job, Chunks = JobChunkExtensions.CollectChunks(q, m_State.Filter), Enabled = q.Enabled }};
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            EntityQueryData q = _state.Resolve(_manager);
+            var data = new {jd} {{ Job = job, Chunks = JobChunkExtensions.CollectChunks(q, _state.Filter), Enabled = q.Enabled }};
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             for (int k = 0; k < data.Chunks.Length; k++)
             {{
                 EntityJobChunk* ch = chunks + k;
 {fill}            }}
             int count = data.Chunks.Length;
-            return EntityJobs.Track(m_Manager, access, dependency,
+            return EntityJobs.Track(_manager, access, dependency,
                 after => JobScheduler.Schedule<{jd}, EntityJobRunner<TJob, {targs}>>(ref data, count, 1, parallel, after));
         }}
     }}
@@ -203,59 +203,59 @@ def arity(n: int) -> str:
     // SystemAPI.Query(...).WithEntityAccess(): the entity comes last.
     public unsafe struct QueryEnumerableWithEntity<{targs}>
     {{
-        readonly EntityManager m_Manager;
-        QueryBuilderState m_State;
+        readonly EntityManager _manager;
+        QueryBuilderState _state;
 
         internal QueryEnumerableWithEntity(EntityManager manager, QueryBuilderState state)
         {{
-            m_Manager = manager;
-            m_State = state;
+            _manager = manager;
+            _state = state;
         }}
 
 {with_methods("QueryEnumerableWithEntity")}
-        public Enumerator GetEnumerator() => new(m_Manager, m_State);
+        public Enumerator GetEnumerator() => new(_manager, _state);
 
         public struct Enumerator
         {{
-            readonly EntityManager m_Manager;
-            ChunkIterator m_Chunks;
-            readonly int m_Structural;
-            int m_Index, m_Count;
-            Chunk* m_Chunk;
+            readonly EntityManager _manager;
+            ChunkIterator _chunks;
+            readonly int _structural;
+            int _index, _count;
+            Chunk* _chunk;
 {cols}
             internal Enumerator(EntityManager manager, QueryBuilderState state)
             {{
                 EntityQueryData data = state.Resolve(manager);
                 manager.CompleteForMainThread(data);
-                m_Manager = manager;
-                m_Chunks = new ChunkIterator(data, state.Filter);
-                m_Structural = manager.StructuralVersion;
-                m_Index = m_Count = 0;
-                m_Chunk = null;
+                _manager = manager;
+                _chunks = new ChunkIterator(data, state.Filter);
+                _structural = manager.StructuralVersion;
+                _index = _count = 0;
+                _chunk = null;
 {clear}            }}
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+            public bool MoveNext() => ++_index < _count && !_chunks.Masked || NextMatch();
 
             bool NextMatch()
             {{
-                for (; m_Index < m_Count; m_Index++)
-                    if (m_Chunks.Passes(m_Index)) return true;
+                for (; _index < _count; _index++)
+                    if (_chunks.Passes(_index)) return true;
                 return NextChunk();
             }}
 
             bool NextChunk()
             {{
-                if (m_Manager.StructuralVersion != m_Structural) throw EntityJobs.StructuralChangeWhileIterating();
-                if (!m_Chunks.Next(out Chunk* c))
+                if (_manager.StructuralVersion != _structural) throw EntityJobs.StructuralChangeWhileIterating();
+                if (!_chunks.Next(out Chunk* c))
                 {{
-                    m_Count = 0;
+                    _count = 0;
                     return false;
                 }}
-                m_Chunk = c;
-{resolve}                m_Index = 0;
-                m_Count = c->Count;
-                while (!m_Chunks.Passes(m_Index)) m_Index++;
+                _chunk = c;
+{resolve}                _index = 0;
+                _count = c->Count;
+                while (!_chunks.Passes(_index)) _index++;
                 return true;
             }}
 

@@ -74,38 +74,38 @@ namespace ZEngine.Collections
     [DebuggerDisplay("Count = {Count}")]
     public unsafe struct NativeQueue<T> : IDisposable where T : unmanaged
     {
-        internal QueueData<T>* m_Data;
-        internal AtomicSafetyHandle m_Safety;
+        internal QueueData<T>* _data;
+        internal AtomicSafetyHandle _safety;
 
         public NativeQueue(Allocator allocator)
         {
             if (allocator <= Allocator.None) throw new ArgumentException("Allocator must be Temp, TempJob or Persistent", nameof(allocator));
-            m_Safety = AtomicSafetyHandle.Create();
-            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref m_Safety);
-            m_Data = (QueueData<T>*)NativeAllocations.Alloc(sizeof(QueueData<T>), 16, allocator, m_Safety);
-            *m_Data = new QueueData<T> { Allocator = allocator };
+            _safety = AtomicSafetyHandle.Create();
+            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref _safety);
+            _data = (QueueData<T>*)NativeAllocations.Alloc(sizeof(QueueData<T>), 16, allocator, _safety);
+            *_data = new QueueData<T> { Allocator = allocator };
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckRead()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckWrite()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
         }
 
-        public readonly bool IsCreated => m_Data != null;
-        public readonly int Count { get { CheckRead(); return m_Data->Count; } }
+        public readonly bool IsCreated => _data != null;
+        public readonly int Count { get { CheckRead(); return _data->Count; } }
         public readonly bool IsEmpty() => !IsCreated || Count == 0;
 
         public void Enqueue(T value)
         {
             CheckWrite();
-            m_Data->Enqueue(value);
+            _data->Enqueue(value);
         }
 
         public T Dequeue()
@@ -117,84 +117,84 @@ namespace ZEngine.Collections
         public bool TryDequeue(out T item)
         {
             CheckWrite();
-            return m_Data->TryDequeue(out item);
+            return _data->TryDequeue(out item);
         }
 
         public readonly T Peek()
         {
             CheckRead();
-            if (m_Data->Count == 0) throw new InvalidOperationException("Trying to peek into an empty queue");
-            return m_Data->Items[m_Data->Head];
+            if (_data->Count == 0) throw new InvalidOperationException("Trying to peek into an empty queue");
+            return _data->Items[_data->Head];
         }
 
         public void Clear()
         {
             CheckWrite();
-            m_Data->Head = 0;
-            m_Data->Count = 0;
+            _data->Head = 0;
+            _data->Count = 0;
         }
 
         public readonly NativeArray<T> ToArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<T>(m_Data->Count, allocator, NativeArrayOptions.UninitializedMemory);
-            for (int i = 0; i < m_Data->Count; i++) ((T*)r.m_Buffer)[i] = m_Data->Items[(m_Data->Head + i) % m_Data->Capacity];
+            var r = new NativeArray<T>(_data->Count, allocator, NativeArrayOptions.UninitializedMemory);
+            for (int i = 0; i < _data->Count; i++) ((T*)r._buffer)[i] = _data->Items[(_data->Head + i) % _data->Capacity];
             return r;
         }
 
         public void Dispose()
         {
-            if (m_Data == null)
+            if (_data == null)
             {
-                if (m_Safety.m_Node == null) return;
+                if (_safety._node == null) return;
                 throw new ObjectDisposedException(null, "The NativeQueue is already disposed.");
             }
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
-            AtomicSafetyHandle.Release(m_Safety);
-            Allocator a = m_Data->Allocator;
-            m_Data->FreeItems();
-            NativeAllocations.Free(m_Data, a);
-            m_Data = null;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(_safety);
+            AtomicSafetyHandle.Release(_safety);
+            Allocator a = _data->Allocator;
+            _data->FreeItems();
+            NativeAllocations.Free(_data, a);
+            _data = null;
         }
 
         public JobHandle Dispose(JobHandle inputDeps)
         {
-            if (m_Data == null) return inputDeps;
-            if (m_Data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
-            nint d = (nint)m_Data;
-            JobHandle h = JobScheduler.ScheduleDispose(m_Data, m_Data->Allocator, m_Safety, inputDeps, () => ((QueueData<T>*)d)->FreeItems());
-            m_Data = null;
+            if (_data == null) return inputDeps;
+            if (_data->Allocator == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
+            nint d = (nint)_data;
+            JobHandle h = JobScheduler.ScheduleDispose(_data, _data->Allocator, _safety, inputDeps, () => ((QueueData<T>*)d)->FreeItems());
+            _data = null;
             return h;
         }
 
         public readonly ReadOnly AsReadOnly()
         {
             CheckRead();
-            return new ReadOnly(m_Data, AtomicSafetyHandle.AsReadOnly(m_Safety));
+            return new ReadOnly(_data, AtomicSafetyHandle.AsReadOnly(_safety));
         }
 
-        public ParallelWriter AsParallelWriter() => new(m_Data, m_Safety);
+        public ParallelWriter AsParallelWriter() => new(_data, _safety);
 
         [NativeContainer]
         [NativeContainerIsAtomicWriteOnly]
         [StructLayout(LayoutKind.Sequential)]
         public struct ParallelWriter
         {
-            internal QueueData<T>* m_Data;
-            internal AtomicSafetyHandle m_Safety;
+            internal QueueData<T>* _data;
+            internal AtomicSafetyHandle _safety;
 
             internal ParallelWriter(QueueData<T>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
             public void Enqueue(T value)
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
-                m_Data->EnterLock();
-                try { m_Data->Enqueue(value); }
-                finally { m_Data->ExitLock(); }
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
+                _data->EnterLock();
+                try { _data->Enqueue(value); }
+                finally { _data->ExitLock(); }
             }
         }
 
@@ -203,31 +203,31 @@ namespace ZEngine.Collections
         [StructLayout(LayoutKind.Sequential)]
         public readonly struct ReadOnly
         {
-            readonly QueueData<T>* m_Data;
-            internal readonly AtomicSafetyHandle m_Safety;
+            readonly QueueData<T>* _data;
+            internal readonly AtomicSafetyHandle _safety;
 
             internal ReadOnly(QueueData<T>* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
-            public bool IsCreated => m_Data != null;
+            public bool IsCreated => _data != null;
             public int Count
             {
                 get
                 {
-                    if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-                    return m_Data->Count;
+                    if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+                    return _data->Count;
                 }
             }
             public T this[int index]
             {
                 get
                 {
-                    if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-                    if ((uint)index >= (uint)m_Data->Count) throw new IndexOutOfRangeException($"Index {index} is out of range of '{m_Data->Count}' Count.");
-                    return m_Data->Items[(m_Data->Head + index) % m_Data->Capacity];
+                    if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+                    if ((uint)index >= (uint)_data->Count) throw new IndexOutOfRangeException($"Index {index} is out of range of '{_data->Count}' Count.");
+                    return _data->Items[(_data->Head + index) % _data->Capacity];
                 }
             }
         }
@@ -240,40 +240,40 @@ namespace ZEngine.Collections
     [DebuggerDisplay("Value = {Value}")]
     public unsafe struct NativeReference<T> : IDisposable, IEquatable<NativeReference<T>> where T : unmanaged
     {
-        internal void* m_Data;
-        internal AtomicSafetyHandle m_Safety;
-        internal Allocator m_AllocatorLabel;
+        internal void* _data;
+        internal AtomicSafetyHandle _safety;
+        internal Allocator _allocatorLabel;
 
         public NativeReference(Allocator allocator, NativeArrayOptions options = NativeArrayOptions.ClearMemory)
         {
             if (allocator <= Allocator.None) throw new ArgumentException("Allocator must be Temp, TempJob or Persistent", nameof(allocator));
-            m_Safety = AtomicSafetyHandle.Create();
-            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref m_Safety);
-            m_Data = NativeAllocations.Alloc(sizeof(T), UnsafeUtility.AlignOf<T>(), allocator, m_Safety);
-            m_AllocatorLabel = allocator;
-            if (options == NativeArrayOptions.ClearMemory) NativeMemory.Clear(m_Data, (nuint)sizeof(T));
+            _safety = AtomicSafetyHandle.Create();
+            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref _safety);
+            _data = NativeAllocations.Alloc(sizeof(T), UnsafeUtility.AlignOf<T>(), allocator, _safety);
+            _allocatorLabel = allocator;
+            if (options == NativeArrayOptions.ClearMemory) NativeMemory.Clear(_data, (nuint)sizeof(T));
         }
 
         public NativeReference(T value, Allocator allocator) : this(allocator, NativeArrayOptions.UninitializedMemory)
         {
-            *(T*)m_Data = value;
+            *(T*)_data = value;
         }
 
-        public readonly bool IsCreated => m_Data != null;
+        public readonly bool IsCreated => _data != null;
 
         public T Value
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             readonly get
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-                return *(T*)m_Data;
+                if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+                return *(T*)_data;
             }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
-                *(T*)m_Data = value;
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
+                *(T*)_data = value;
             }
         }
 
@@ -282,67 +282,67 @@ namespace ZEngine.Collections
 
         public readonly void* GetUnsafePtr()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
-            return m_Data;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
+            return _data;
         }
 
         public readonly void* GetUnsafeReadOnlyPtr()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-            return m_Data;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+            return _data;
         }
 
         public void Dispose()
         {
-            if (m_Data == null)
+            if (_data == null)
             {
-                if (m_Safety.m_Node == null) return;
+                if (_safety._node == null) return;
                 throw new ObjectDisposedException(null, "The NativeReference is already disposed.");
             }
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
-            AtomicSafetyHandle.Release(m_Safety);
-            NativeAllocations.Free(m_Data, m_AllocatorLabel);
-            m_Data = null;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(_safety);
+            AtomicSafetyHandle.Release(_safety);
+            NativeAllocations.Free(_data, _allocatorLabel);
+            _data = null;
         }
 
         public JobHandle Dispose(JobHandle inputDeps)
         {
-            if (m_Data == null) return inputDeps;
-            if (m_AllocatorLabel == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
-            JobHandle h = JobScheduler.ScheduleDispose(m_Data, m_AllocatorLabel, m_Safety, inputDeps);
-            m_Data = null;
+            if (_data == null) return inputDeps;
+            if (_allocatorLabel == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
+            JobHandle h = JobScheduler.ScheduleDispose(_data, _allocatorLabel, _safety, inputDeps);
+            _data = null;
             return h;
         }
 
-        public readonly ReadOnly AsReadOnly() => new(m_Data, AtomicSafetyHandle.AsReadOnly(m_Safety));
+        public readonly ReadOnly AsReadOnly() => new(_data, AtomicSafetyHandle.AsReadOnly(_safety));
 
         [NativeContainer]
         [NativeContainerIsReadOnly]
         [StructLayout(LayoutKind.Sequential)]
         public readonly struct ReadOnly
         {
-            readonly void* m_Data;
-            internal readonly AtomicSafetyHandle m_Safety;
+            readonly void* _data;
+            internal readonly AtomicSafetyHandle _safety;
 
             internal ReadOnly(void* data, AtomicSafetyHandle safety)
             {
-                m_Data = data;
-                m_Safety = safety;
+                _data = data;
+                _safety = safety;
             }
 
             public T Value
             {
                 get
                 {
-                    if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
-                    return *(T*)m_Data;
+                    if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
+                    return *(T*)_data;
                 }
             }
         }
 
-        public readonly bool Equals(NativeReference<T> other) => m_Data == other.m_Data;
+        public readonly bool Equals(NativeReference<T> other) => _data == other._data;
         public override readonly bool Equals(object? obj) => obj is NativeReference<T> r && Equals(r);
-        public override readonly int GetHashCode() => ((nint)m_Data).GetHashCode();
+        public override readonly int GetHashCode() => ((nint)_data).GetHashCode();
         public static bool operator ==(NativeReference<T> left, NativeReference<T> right) => left.Equals(right);
         public static bool operator !=(NativeReference<T> left, NativeReference<T> right) => !left.Equals(right);
     }

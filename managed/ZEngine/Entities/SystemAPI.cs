@@ -24,13 +24,13 @@ namespace ZEngine.Entities
         public static bool IsComponentEnabled<T>(Entity entity) => CurrentManager.IsComponentEnabled<T>(entity);
         public static void SetComponentEnabled<T>(Entity entity, bool value) => CurrentManager.SetComponentEnabled<T>(entity, value);
 
-        public static unsafe ComponentLookup<T> GetComponentLookup<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => new(CurrentManager.m_Store, isReadOnly);
-        public static unsafe BufferLookup<T> GetBufferLookup<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => new(CurrentManager.m_Store, isReadOnly);
+        public static unsafe ComponentLookup<T> GetComponentLookup<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => new(CurrentManager._store, isReadOnly);
+        public static unsafe BufferLookup<T> GetBufferLookup<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => new(CurrentManager._store, isReadOnly);
         public static ComponentTypeHandle<T> GetComponentTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => new(isReadOnly, CurrentManager.GlobalSystemVersion);
         public static BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => new(isReadOnly, CurrentManager.GlobalSystemVersion);
         public static EntityTypeHandle GetEntityTypeHandle() => default;
         public static SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(TypeManager.GetTypeIndex<T>());
-        public static unsafe EntityStorageInfoLookup GetEntityStorageInfoLookup() => new(CurrentManager.m_Store);
+        public static unsafe EntityStorageInfoLookup GetEntityStorageInfoLookup() => new(CurrentManager._store);
 
         // ---- singletons ----------------------------------------------------------------------------------------------
 
@@ -65,30 +65,30 @@ namespace ZEngine.Entities
     // Builds an EntityQuery from component types (read-write by default; WithAllRW/WithAll for explicit access).
     public struct EntityQueryBuilder
     {
-        QueryBuilderState m_State;
+        QueryBuilderState _state;
 
-        public EntityQueryBuilder(Collections.Allocator allocator) { m_State = default; }
+        public EntityQueryBuilder(Collections.Allocator allocator) { _state = default; }
 
-        public EntityQueryBuilder WithAll<T>() { m_State.AddAll(TypeManager.GetTypeIndex<T>(), true); return this; }
+        public EntityQueryBuilder WithAll<T>() { _state.AddAll(TypeManager.GetTypeIndex<T>(), true); return this; }
         public EntityQueryBuilder WithAll<T1, T2>() => WithAll<T1>().WithAll<T2>();
         public EntityQueryBuilder WithAll<T1, T2, T3>() => WithAll<T1>().WithAll<T2>().WithAll<T3>();
-        public EntityQueryBuilder WithAllRW<T>() { m_State.AddAll(TypeManager.GetTypeIndex<T>(), false); return this; }
+        public EntityQueryBuilder WithAllRW<T>() { _state.AddAll(TypeManager.GetTypeIndex<T>(), false); return this; }
         public EntityQueryBuilder WithAllRW<T1, T2>() => WithAllRW<T1>().WithAllRW<T2>();
-        public EntityQueryBuilder WithAny<T>() { m_State.AddAny(TypeManager.GetTypeIndex<T>()); return this; }
+        public EntityQueryBuilder WithAny<T>() { _state.AddAny(TypeManager.GetTypeIndex<T>()); return this; }
         public EntityQueryBuilder WithAny<T1, T2>() => WithAny<T1>().WithAny<T2>();
-        public EntityQueryBuilder WithNone<T>() { m_State.AddNone(TypeManager.GetTypeIndex<T>()); return this; }
+        public EntityQueryBuilder WithNone<T>() { _state.AddNone(TypeManager.GetTypeIndex<T>()); return this; }
         public EntityQueryBuilder WithNone<T1, T2>() => WithNone<T1>().WithNone<T2>();
-        public EntityQueryBuilder WithAbsent<T>() { m_State.AddAbsent(TypeManager.GetTypeIndex<T>()); return this; }
+        public EntityQueryBuilder WithAbsent<T>() { _state.AddAbsent(TypeManager.GetTypeIndex<T>()); return this; }
         // Enableable components: the entities that have it, enabled or not / only disabled.
-        public EntityQueryBuilder WithPresent<T>() { m_State.AddPresent(TypeManager.GetTypeIndex<T>(), true); return this; }
-        public EntityQueryBuilder WithPresentRW<T>() { m_State.AddPresent(TypeManager.GetTypeIndex<T>(), false); return this; }
-        public EntityQueryBuilder WithDisabled<T>() { m_State.AddDisabled(TypeManager.GetTypeIndex<T>(), true); return this; }
-        public EntityQueryBuilder WithDisabledRW<T>() { m_State.AddDisabled(TypeManager.GetTypeIndex<T>(), false); return this; }
-        public EntityQueryBuilder WithOptions(EntityQueryOptions options) { m_State.Options |= options; return this; }
+        public EntityQueryBuilder WithPresent<T>() { _state.AddPresent(TypeManager.GetTypeIndex<T>(), true); return this; }
+        public EntityQueryBuilder WithPresentRW<T>() { _state.AddPresent(TypeManager.GetTypeIndex<T>(), false); return this; }
+        public EntityQueryBuilder WithDisabled<T>() { _state.AddDisabled(TypeManager.GetTypeIndex<T>(), true); return this; }
+        public EntityQueryBuilder WithDisabledRW<T>() { _state.AddDisabled(TypeManager.GetTypeIndex<T>(), false); return this; }
+        public EntityQueryBuilder WithOptions(EntityQueryOptions options) { _state.Options |= options; return this; }
 
-        public EntityQuery Build(ref SystemState state) => state.GetEntityQuery(m_State.Resolve(state.EntityManager));
-        public EntityQuery Build(SystemBase system) => Build(ref system.m_State);
-        public EntityQuery Build(EntityManager manager) => new(manager, m_State.Resolve(manager), null);
+        public EntityQuery Build(ref SystemState state) => state.GetEntityQuery(_state.Resolve(state.EntityManager));
+        public EntityQuery Build(SystemBase system) => Build(ref system._state);
+        public EntityQuery Build(EntityManager manager) => new(manager, _state.Resolve(manager), null);
 
         // Inside a system: a query of the current system; elsewhere: of the default world.
         public EntityQuery Build() => SystemState.Current is { } s ? Build(ref s) : Build(SystemAPI.CurrentManager);

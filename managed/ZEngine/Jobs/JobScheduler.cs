@@ -305,17 +305,17 @@ namespace ZEngine.Jobs
             {
                 JobData? dep = Resolve(dependsOn);
                 job.Deps = dep != null ? new[] { dep } : Array.Empty<JobData>();
-                if (AtomicSafetyHandle.s_Enabled)
+                if (AtomicSafetyHandle.s_enabled)
                 {
                     bool unchecked_ = JobReflection<T>.Burst is { } b && BurstCompiler.IsEnabled &&
                                       (b.DisableSafetyChecks || !BurstCompiler.Options.EnableBurstSafetyChecks);
                     var v = new JobSafetyVisitor(job, JobReflection<T>.Containers, parallel, unchecked_);
-                    if (extraRead.m_Node != null) v.ValidateExtra(extraRead);
+                    if (extraRead._node != null) v.ValidateExtra(extraRead);
                     JobReflection<T>.Visit(ref data, v);
                     AllocSlot(job);
                     v.Register();
                     JobReflection<T>.Visit(ref data, v);
-                    if (extraRead.m_Node != null) v.RegisterExtra(extraRead);
+                    if (extraRead._node != null) v.RegisterExtra(extraRead);
                     job.Restrict = parallel && !unchecked_ && JobReflection<T>.HasRangeRestriction;
                 }
                 else AllocSlot(job);
@@ -333,7 +333,7 @@ namespace ZEngine.Jobs
             T copy = data;
             bool burst = JobReflection<T>.Burst != null && BurstCompiler.IsEnabled;
             int[]? flags = null;
-            if (AtomicSafetyHandle.s_Enabled)
+            if (AtomicSafetyHandle.s_enabled)
             {
                 bool unchecked_ = burst && (JobReflection<T>.Burst!.DisableSafetyChecks || !BurstCompiler.Options.EnableBurstSafetyChecks);
                 var probe = new CombinedJob { Name = NameOf(typeof(T)) };
@@ -387,17 +387,17 @@ namespace ZEngine.Jobs
                 var job = new DisposeJob { Buffer = buffer, Allocator = allocator, Safety = safety, Extra = extra, Name = "Dispose" };
                 JobData? dep = Resolve(dependsOn);
                 job.Deps = dep != null ? new[] { dep } : Array.Empty<JobData>();
-                if (AtomicSafetyHandle.s_Enabled && safety.m_Node != null)
+                if (AtomicSafetyHandle.s_enabled && safety._node != null)
                 {
                     AtomicSafetyHandle.CheckExistsAndThrow(safety);
-                    if (s_access.TryGetValue(((nint)safety.m_Node, safety.m_Version), out NodeAccess? acc))
+                    if (s_access.TryGetValue(((nint)safety._node, safety._version), out NodeAccess? acc))
                         foreach (JobData other in Concat(acc.Writers, acc.Readers))
                             if (!DependsOn(job, other))
                                 throw new InvalidOperationException(
                                     $"The previously scheduled job {other.Name} uses the native container you are disposing. " +
                                     $"Pass its JobHandle (or one that depends on it) to Dispose(JobHandle).");
                 }
-                if (safety.m_Node != null) safety.m_Node->Disposed = 1;
+                if (safety._node != null) safety._node->Disposed = 1;
                 AllocSlot(job);
                 Link(job);
                 return new JobHandle(job.Slot, s_versions[job.Slot]);
@@ -444,8 +444,8 @@ namespace ZEngine.Jobs
 
         static JobData? Resolve(JobHandle h)
         {
-            if (h.m_Slot <= 0 || h.m_Slot >= s_slotCount || s_versions[h.m_Slot] != h.m_Version) return null;
-            return s_slots[h.m_Slot];
+            if (h._slot <= 0 || h._slot >= s_slotCount || s_versions[h._slot] != h._version) return null;
+            return s_slots[h._slot];
         }
 
         // `job` waits for `target` (directly or through its dependencies), or `target` is already released.
@@ -486,7 +486,7 @@ namespace ZEngine.Jobs
         // ---- safety registration (called by JobSafetyVisitor under s_lock) ---------------------------------------
         internal static void CheckConflicts(JobData job, AtomicSafetyHandle h, bool write, string path)
         {
-            if (!s_access.TryGetValue(((nint)h.m_Node, h.m_Version), out NodeAccess? acc)) return;
+            if (!s_access.TryGetValue(((nint)h._node, h._version), out NodeAccess? acc)) return;
             foreach (JobData w in acc.Writers)
                 if (!DependsOn(job, w))
                     throw new InvalidOperationException(
@@ -504,12 +504,12 @@ namespace ZEngine.Jobs
 
         internal static void RegisterAccess(JobData job, AtomicSafetyHandle h, bool write)
         {
-            var key = ((nint)h.m_Node, h.m_Version);
+            var key = ((nint)h._node, h._version);
             if (!s_access.TryGetValue(key, out NodeAccess? acc)) s_access[key] = acc = new NodeAccess();
             (write ? acc.Writers : acc.Readers).Add(job);
-            if (write) h.m_Node->Writers++; else h.m_Node->Readers++;
-            h.m_Node->LastJob = job.Slot;
-            (job.Accesses ??= new List<Access>()).Add(new Access { Node = (nint)h.m_Node, Version = h.m_Version, Write = write });
+            if (write) h._node->Writers++; else h._node->Readers++;
+            h._node->LastJob = job.Slot;
+            (job.Accesses ??= new List<Access>()).Add(new Access { Node = (nint)h._node, Version = h._version, Write = write });
         }
 
         static void ReleaseAccesses(JobData job)
@@ -540,7 +540,7 @@ namespace ZEngine.Jobs
 
         internal static void Complete(JobHandle h)
         {
-            if (h.m_Slot == 0) return;
+            if (h._slot == 0) return;
             CheckMainThread("JobHandle.Complete");
             JobData? job;
             lock (s_lock) job = Resolve(h);

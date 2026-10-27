@@ -41,7 +41,7 @@ namespace ZEngine.Collections
 
 namespace ZEngine.Collections.LowLevel.Unsafe
 {
-    // A struct the job system treats as a native container: its AtomicSafetyHandle fields (named m_Safety) are
+    // A struct the job system treats as a native container: its AtomicSafetyHandle fields (named _safety) are
     // checked and patched when a job that holds it is scheduled.
     [AttributeUsage(AttributeTargets.Struct)]
     public sealed class NativeContainerAttribute : Attribute { }
@@ -53,8 +53,8 @@ namespace ZEngine.Collections.LowLevel.Unsafe
     [AttributeUsage(AttributeTargets.Struct)]
     public sealed class NativeContainerIsAtomicWriteOnlyAttribute : Attribute { }
 
-    // Parallel jobs restrict the container's writes to the batch's index range (fields m_MinIndex, m_MaxIndex,
-    // m_Length).
+    // Parallel jobs restrict the container's writes to the batch's index range (fields _minIndex, _maxIndex,
+    // _length).
     [AttributeUsage(AttributeTargets.Struct)]
     public sealed class NativeContainerSupportsMinMaxWriteRestrictionAttribute : Attribute { }
 

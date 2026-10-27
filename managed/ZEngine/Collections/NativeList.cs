@@ -217,14 +217,14 @@ namespace ZEngine.Collections.LowLevel.Unsafe
 
         public struct Enumerator : IEnumerator<T>
         {
-            readonly T* m_Ptr;
-            readonly int m_Length;
-            int m_Index;
-            public Enumerator(T* ptr, int length) { m_Ptr = ptr; m_Length = length; m_Index = -1; }
+            readonly T* _ptr;
+            readonly int _length;
+            int _index;
+            public Enumerator(T* ptr, int length) { _ptr = ptr; _length = length; _index = -1; }
             public void Dispose() { }
-            public bool MoveNext() => ++m_Index < m_Length;
-            public void Reset() => m_Index = -1;
-            public T Current => m_Ptr[m_Index];
+            public bool MoveNext() => ++_index < _length;
+            public void Reset() => _index = -1;
+            public T Current => _ptr[_index];
             object IEnumerator.Current => Current;
         }
     }
@@ -239,8 +239,8 @@ namespace ZEngine.Collections
     [DebuggerDisplay("Length = {Length}, Capacity = {Capacity}")]
     public unsafe struct NativeList<T> : IDisposable, IEnumerable<T> where T : unmanaged
     {
-        internal UnsafeList<T>* m_ListData;
-        internal AtomicSafetyHandle m_Safety;
+        internal UnsafeList<T>* _listData;
+        internal AtomicSafetyHandle _safety;
 
         public NativeList(Allocator allocator) : this(1, allocator) { }
 
@@ -248,32 +248,32 @@ namespace ZEngine.Collections
         {
             if (allocator <= Allocator.None) throw new ArgumentException("Allocator must be Temp, TempJob or Persistent", nameof(allocator));
             if (initialCapacity < 0) throw new ArgumentOutOfRangeException(nameof(initialCapacity));
-            m_Safety = AtomicSafetyHandle.Create();
-            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref m_Safety);
-            m_ListData = (UnsafeList<T>*)NativeAllocations.Alloc(sizeof(UnsafeList<T>), 16, allocator, m_Safety);
-            *m_ListData = new UnsafeList<T>(initialCapacity, allocator);
+            _safety = AtomicSafetyHandle.Create();
+            if (JobsUtility.IsExecutingJob) AtomicSafetyHandle.UseSecondaryVersion(ref _safety);
+            _listData = (UnsafeList<T>*)NativeAllocations.Alloc(sizeof(UnsafeList<T>), 16, allocator, _safety);
+            *_listData = new UnsafeList<T>(initialCapacity, allocator);
         }
 
-        public readonly bool IsCreated => m_ListData != null;
+        public readonly bool IsCreated => _listData != null;
         public readonly bool IsEmpty => !IsCreated || Length == 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckRead()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckReadAndThrow(_safety);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckWrite()
         {
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+            if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         readonly void CheckIndex(int index)
         {
-            if ((uint)index >= (uint)m_ListData->m_length)
-                throw new IndexOutOfRangeException($"Index {index} is out of range in NativeList of '{m_ListData->m_length}' Length.");
+            if ((uint)index >= (uint)_listData->m_length)
+                throw new IndexOutOfRangeException($"Index {index} is out of range in NativeList of '{_listData->m_length}' Length.");
         }
 
         public int Length
@@ -281,12 +281,12 @@ namespace ZEngine.Collections
             readonly get
             {
                 CheckRead();
-                return m_ListData->m_length;
+                return _listData->m_length;
             }
             set
             {
                 CheckWrite();
-                m_ListData->Resize(value, NativeArrayOptions.ClearMemory);
+                _listData->Resize(value, NativeArrayOptions.ClearMemory);
             }
         }
 
@@ -295,12 +295,12 @@ namespace ZEngine.Collections
             readonly get
             {
                 CheckRead();
-                return m_ListData->m_capacity;
+                return _listData->m_capacity;
             }
             set
             {
                 CheckWrite();
-                m_ListData->SetCapacity(value);
+                _listData->SetCapacity(value);
             }
         }
 
@@ -309,76 +309,76 @@ namespace ZEngine.Collections
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             readonly get
             {
-                if (m_Safety.Checked()) { AtomicSafetyHandle.CheckReadAndThrow(m_Safety); CheckIndex(index); }
-                return m_ListData->Ptr[index];
+                if (_safety.Checked()) { AtomicSafetyHandle.CheckReadAndThrow(_safety); CheckIndex(index); }
+                return _listData->Ptr[index];
             }
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
-                if (m_Safety.Checked()) { AtomicSafetyHandle.CheckWriteAndThrow(m_Safety); CheckIndex(index); }
-                m_ListData->Ptr[index] = value;
+                if (_safety.Checked()) { AtomicSafetyHandle.CheckWriteAndThrow(_safety); CheckIndex(index); }
+                _listData->Ptr[index] = value;
             }
         }
 
         public readonly ref T ElementAt(int index)
         {
-            if (m_Safety.Checked()) { AtomicSafetyHandle.CheckWriteAndThrow(m_Safety); CheckIndex(index); }
-            return ref m_ListData->Ptr[index];
+            if (_safety.Checked()) { AtomicSafetyHandle.CheckWriteAndThrow(_safety); CheckIndex(index); }
+            return ref _listData->Ptr[index];
         }
 
         public void Add(in T value)
         {
             CheckWrite();
-            m_ListData->Add(value);
+            _listData->Add(value);
         }
 
         public void AddNoResize(T value)
         {
             CheckWrite();
-            m_ListData->AddNoResize(value);
+            _listData->AddNoResize(value);
         }
 
         public void AddRange(NativeArray<T> array)
         {
             CheckWrite();
             array.CheckRead();
-            m_ListData->AddRange(array.m_Buffer, array.Length);
+            _listData->AddRange(array._buffer, array.Length);
         }
 
         public void AddRange(ReadOnlySpan<T> span)
         {
             CheckWrite();
-            fixed (T* p = span) m_ListData->AddRange(p, span.Length);
+            fixed (T* p = span) _listData->AddRange(p, span.Length);
         }
 
         public void AddRange(void* ptr, int count)
         {
             CheckWrite();
-            m_ListData->AddRange(ptr, count);
+            _listData->AddRange(ptr, count);
         }
 
         public void AddRangeNoResize(void* ptr, int count)
         {
             CheckWrite();
-            m_ListData->AddRangeNoResize(ptr, count);
+            _listData->AddRangeNoResize(ptr, count);
         }
 
         public void AddRangeNoResize(NativeList<T> list)
         {
             CheckWrite();
-            m_ListData->AddRangeNoResize(list.m_ListData->Ptr, list.Length);
+            _listData->AddRangeNoResize(list._listData->Ptr, list.Length);
         }
 
         public void AddReplicate(in T value, int count)
         {
             CheckWrite();
-            m_ListData->AddReplicate(value, count);
+            _listData->AddReplicate(value, count);
         }
 
         public void InsertRange(int index, int count)
         {
             CheckWrite();
-            m_ListData->InsertRange(index, count);
+            _listData->InsertRange(index, count);
         }
 
         public void InsertRangeWithBeginEnd(int begin, int end) => InsertRange(begin, end - begin);
@@ -386,37 +386,37 @@ namespace ZEngine.Collections
         public void RemoveAt(int index)
         {
             CheckWrite();
-            m_ListData->RemoveAt(index);
+            _listData->RemoveAt(index);
         }
 
         public void RemoveAtSwapBack(int index)
         {
             CheckWrite();
-            m_ListData->RemoveAtSwapBack(index);
+            _listData->RemoveAtSwapBack(index);
         }
 
         public void RemoveRange(int index, int count)
         {
             CheckWrite();
-            m_ListData->RemoveRange(index, count);
+            _listData->RemoveRange(index, count);
         }
 
         public void RemoveRangeSwapBack(int index, int count)
         {
             CheckWrite();
-            m_ListData->RemoveRangeSwapBack(index, count);
+            _listData->RemoveRangeSwapBack(index, count);
         }
 
         public void Clear()
         {
             CheckWrite();
-            m_ListData->Clear();
+            _listData->Clear();
         }
 
         public void Resize(int length, NativeArrayOptions options)
         {
             CheckWrite();
-            m_ListData->Resize(length, options);
+            _listData->Resize(length, options);
         }
 
         public void ResizeUninitialized(int length) => Resize(length, NativeArrayOptions.UninitializedMemory);
@@ -424,39 +424,39 @@ namespace ZEngine.Collections
         public void SetCapacity(int capacity)
         {
             CheckWrite();
-            m_ListData->SetCapacity(capacity);
+            _listData->SetCapacity(capacity);
         }
 
         public void TrimExcess()
         {
             CheckWrite();
-            m_ListData->TrimExcess();
+            _listData->TrimExcess();
         }
 
         public void CopyFrom(NativeArray<T> array)
         {
             CheckWrite();
             array.CheckRead();
-            m_ListData->Resize(array.Length);
-            UnsafeUtility.MemCpy(m_ListData->Ptr, array.m_Buffer, (long)array.Length * sizeof(T));
+            _listData->Resize(array.Length);
+            UnsafeUtility.MemCpy(_listData->Ptr, array._buffer, (long)array.Length * sizeof(T));
         }
 
         public void CopyFrom(in NativeList<T> other)
         {
             CheckWrite();
             other.CheckRead();
-            m_ListData->CopyFrom(*other.m_ListData);
+            _listData->CopyFrom(*other._listData);
         }
 
         // A NativeArray view of the current elements (shares the memory: don't resize the list while using it).
         public readonly NativeArray<T> AsArray()
         {
             CheckRead();
-            int length = m_ListData->m_length;
+            int length = _listData->m_length;
             return new NativeArray<T>
             {
-                m_Buffer = m_ListData->Ptr, m_Length = length, m_MinIndex = 0, m_MaxIndex = length - 1,
-                m_Safety = m_Safety, m_AllocatorLabel = Allocator.None,
+                _buffer = _listData->Ptr, _length = length, _minIndex = 0, _maxIndex = length - 1,
+                _safety = _safety, _allocatorLabel = Allocator.None,
             };
         }
 
@@ -465,70 +465,70 @@ namespace ZEngine.Collections
         {
             return new NativeArray<T>
             {
-                m_Buffer = (byte*)m_ListData + 1, m_Length = 0, m_MinIndex = 0, m_MaxIndex = -1,
-                m_Safety = m_Safety, m_AllocatorLabel = Allocator.None,
+                _buffer = (byte*)_listData + 1, _length = 0, _minIndex = 0, _maxIndex = -1,
+                _safety = _safety, _allocatorLabel = Allocator.None,
             };
         }
 
         public readonly NativeArray<T>.ReadOnly AsReadOnly()
         {
             CheckRead();
-            return new NativeArray<T>.ReadOnly(m_ListData->Ptr, m_ListData->m_length, AtomicSafetyHandle.AsReadOnly(m_Safety));
+            return new NativeArray<T>.ReadOnly(_listData->Ptr, _listData->m_length, AtomicSafetyHandle.AsReadOnly(_safety));
         }
 
         public readonly NativeArray<T> ToArray(Allocator allocator)
         {
             CheckRead();
-            var r = new NativeArray<T>(m_ListData->m_length, allocator, NativeArrayOptions.UninitializedMemory);
-            UnsafeUtility.MemCpy(r.m_Buffer, m_ListData->Ptr, (long)m_ListData->m_length * sizeof(T));
+            var r = new NativeArray<T>(_listData->m_length, allocator, NativeArrayOptions.UninitializedMemory);
+            UnsafeUtility.MemCpy(r._buffer, _listData->Ptr, (long)_listData->m_length * sizeof(T));
             return r;
         }
 
         public readonly T[] ToArray()
         {
             CheckRead();
-            return new ReadOnlySpan<T>(m_ListData->Ptr, m_ListData->m_length).ToArray();
+            return new ReadOnlySpan<T>(_listData->Ptr, _listData->m_length).ToArray();
         }
 
         public readonly Span<T> AsSpan()
         {
             CheckWrite();
-            return new Span<T>(m_ListData->Ptr, m_ListData->m_length);
+            return new Span<T>(_listData->Ptr, _listData->m_length);
         }
 
         public readonly ReadOnlySpan<T> AsReadOnlySpan()
         {
             CheckRead();
-            return new ReadOnlySpan<T>(m_ListData->Ptr, m_ListData->m_length);
+            return new ReadOnlySpan<T>(_listData->Ptr, _listData->m_length);
         }
 
-        public readonly UnsafeList<T>* GetUnsafeList() => m_ListData;
+        public readonly UnsafeList<T>* GetUnsafeList() => _listData;
 
         public void Dispose()
         {
-            if (m_ListData == null)
+            if (_listData == null)
             {
-                if (m_Safety.m_Node == null) return;
+                if (_safety._node == null) return;
                 throw new ObjectDisposedException(null, "The NativeList is already disposed.");
             }
-            if (m_Safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(m_Safety);
-            AtomicSafetyHandle.Release(m_Safety);
-            UnsafeList<T>.Destroy(m_ListData);
-            m_ListData = null;
+            if (_safety.Checked()) AtomicSafetyHandle.CheckDeallocateAndThrow(_safety);
+            AtomicSafetyHandle.Release(_safety);
+            UnsafeList<T>.Destroy(_listData);
+            _listData = null;
         }
 
         public JobHandle Dispose(JobHandle inputDeps)
         {
-            if (m_ListData == null) return inputDeps;
-            Allocator a = m_ListData->Allocator;
+            if (_listData == null) return inputDeps;
+            Allocator a = _listData->Allocator;
             if (a == Allocator.Temp) throw new InvalidOperationException("Temp memory can not be disposed by a job: use Dispose().");
-            nint list = (nint)m_ListData;
-            JobHandle h = JobScheduler.ScheduleDispose(m_ListData, a, m_Safety, inputDeps, () => ((UnsafeList<T>*)list)->Dispose());
-            m_ListData = null;
+            nint list = (nint)_listData;
+            JobHandle h = JobScheduler.ScheduleDispose(_listData, a, _safety, inputDeps, () => ((UnsafeList<T>*)list)->Dispose());
+            _listData = null;
             return h;
         }
 
-        public ParallelWriter AsParallelWriter() => new(m_ListData, m_Safety);
+        public ParallelWriter AsParallelWriter() => new(_listData, _safety);
 
         // Adds from many threads at once (capacity must be reserved first).
         [NativeContainer]
@@ -537,19 +537,19 @@ namespace ZEngine.Collections
         public struct ParallelWriter
         {
             public UnsafeList<T>* ListData;
-            internal AtomicSafetyHandle m_Safety;
+            internal AtomicSafetyHandle _safety;
 
             internal ParallelWriter(UnsafeList<T>* list, AtomicSafetyHandle safety)
             {
                 ListData = list;
-                m_Safety = safety;
+                _safety = safety;
             }
 
             public readonly void* Ptr => ListData->Ptr;
 
             public void AddNoResize(T value)
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
                 int i = Interlocked.Increment(ref ListData->m_length) - 1;
                 if (i >= ListData->m_capacity)
                 {
@@ -561,7 +561,7 @@ namespace ZEngine.Collections
 
             public void AddRangeNoResize(void* ptr, int count)
             {
-                if (m_Safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(m_Safety);
+                if (_safety.Checked()) AtomicSafetyHandle.CheckWriteAndThrow(_safety);
                 int i = Interlocked.Add(ref ListData->m_length, count) - count;
                 if (i + count > ListData->m_capacity)
                 {
@@ -571,7 +571,7 @@ namespace ZEngine.Collections
                 UnsafeUtility.MemCpy(ListData->Ptr + i, ptr, (long)count * sizeof(T));
             }
 
-            public void AddRangeNoResize(NativeList<T> list) => AddRangeNoResize(list.m_ListData->Ptr, list.Length);
+            public void AddRangeNoResize(NativeList<T> list) => AddRangeNoResize(list._listData->Ptr, list.Length);
         }
 
         public NativeArray<T>.Enumerator GetEnumerator()

@@ -13,7 +13,7 @@ namespace ZEngine.Entities
     {
         internal static readonly QueryElementKind Kind;
         internal static readonly int TypeIndex;
-        static readonly string? s_Error;
+        static readonly string? s_error;
 
         static QueryElement()
         {
@@ -24,24 +24,24 @@ namespace ZEngine.Entities
                 TypeIndex = e.ElementTypeIndex;
                 if (Kind is QueryElementKind.EnabledReadWrite or QueryElementKind.EnabledReadOnly)
                 {
-                    if (!TypeManager.IsEnableable(TypeIndex)) s_Error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is not an IEnableableComponent";
+                    if (!TypeManager.IsEnableable(TypeIndex)) s_error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is not an IEnableableComponent";
                 }
                 else if (Kind != QueryElementKind.Buffer && TypeManager.GetKind(TypeIndex) == ComponentKind.Tag)
-                    s_Error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is a tag without data; use WithAll<{TypeManager.GetType(TypeIndex).Name}>()";
+                    s_error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is a tag without data; use WithAll<{TypeManager.GetType(TypeIndex).Name}>()";
                 else if (TypeManager.GetKind(TypeIndex) == ComponentKind.Shared)
-                    s_Error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is a shared component; filter by it with WithSharedComponentFilter or read it from the chunk";
+                    s_error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is a shared component; filter by it with WithSharedComponentFilter or read it from the chunk";
             }
             else if (!typeof(T).IsValueType)
             {
                 Kind = QueryElementKind.Managed;
                 TypeIndex = TypeManager.GetTypeIndex(typeof(T));
             }
-            else s_Error = $"{typeof(T).Name} cannot be queried: use RefRW<T>, RefRO<T>, DynamicBuffer<T>, Entity or a managed component class";
+            else s_error = $"{typeof(T).Name} cannot be queried: use RefRW<T>, RefRO<T>, DynamicBuffer<T>, Entity or a managed component class";
         }
 
         internal static void Check()
         {
-            if (s_Error != null) throw new InvalidOperationException(s_Error);
+            if (s_error != null) throw new InvalidOperationException(s_error);
         }
 
         internal static bool Writes => Kind is QueryElementKind.ReadWrite or QueryElementKind.Buffer or QueryElementKind.Managed or QueryElementKind.EnabledReadWrite;
@@ -114,14 +114,14 @@ namespace ZEngine.Entities
     internal unsafe struct QueryBuilderState
     {
         const int Max = 16;
-        fixed int m_All[Max];
-        fixed int m_Write[Max];
-        fixed int m_Any[Max];
-        fixed int m_None[Max];
-        fixed int m_Present[Max];
-        fixed int m_Disabled[Max];
-        fixed int m_Absent[Max];
-        int m_AllCount, m_WriteCount, m_AnyCount, m_NoneCount, m_PresentCount, m_DisabledCount, m_AbsentCount;
+        fixed int _all[Max];
+        fixed int _write[Max];
+        fixed int _any[Max];
+        fixed int _none[Max];
+        fixed int _present[Max];
+        fixed int _disabled[Max];
+        fixed int _absent[Max];
+        int _allCount, _writeCount, _anyCount, _noneCount, _presentCount, _disabledCount, _absentCount;
         public EntityQueryOptions Options;
         public ChangeFilter Filter;
 
@@ -138,45 +138,45 @@ namespace ZEngine.Entities
 
         public void AddAll(int type, bool readOnly)
         {
-            fixed (int* all = m_All) Insert(all, ref m_AllCount, type);
-            if (!readOnly) fixed (int* w = m_Write) Insert(w, ref m_WriteCount, type);
+            fixed (int* all = _all) Insert(all, ref _allCount, type);
+            if (!readOnly) fixed (int* w = _write) Insert(w, ref _writeCount, type);
         }
 
         public void AddAny(int type)
         {
-            fixed (int* any = m_Any) Insert(any, ref m_AnyCount, type);
+            fixed (int* any = _any) Insert(any, ref _anyCount, type);
         }
 
         public void AddNone(int type)
         {
-            fixed (int* none = m_None) Insert(none, ref m_NoneCount, type);
+            fixed (int* none = _none) Insert(none, ref _noneCount, type);
         }
 
         // Enableable components: present (enabled or not), disabled.
         public void AddPresent(int type, bool readOnly)
         {
-            fixed (int* present = m_Present) Insert(present, ref m_PresentCount, type);
-            if (!readOnly) fixed (int* w = m_Write) Insert(w, ref m_WriteCount, type);
+            fixed (int* present = _present) Insert(present, ref _presentCount, type);
+            if (!readOnly) fixed (int* w = _write) Insert(w, ref _writeCount, type);
         }
 
         public void AddDisabled(int type, bool readOnly)
         {
-            fixed (int* disabled = m_Disabled) Insert(disabled, ref m_DisabledCount, type);
-            if (!readOnly) fixed (int* w = m_Write) Insert(w, ref m_WriteCount, type);
+            fixed (int* disabled = _disabled) Insert(disabled, ref _disabledCount, type);
+            if (!readOnly) fixed (int* w = _write) Insert(w, ref _writeCount, type);
         }
 
         public void AddAbsent(int type)
         {
-            fixed (int* absent = m_Absent) Insert(absent, ref m_AbsentCount, type);
+            fixed (int* absent = _absent) Insert(absent, ref _absentCount, type);
         }
 
         public EntityQueryData Resolve(EntityManager m)
         {
-            fixed (int* all = m_All, any = m_Any, none = m_None, w = m_Write, present = m_Present, disabled = m_Disabled, absent = m_Absent)
-                return m.GetOrCreateQueryData(new ReadOnlySpan<int>(all, m_AllCount), new ReadOnlySpan<int>(any, m_AnyCount),
-                                              new ReadOnlySpan<int>(none, m_NoneCount), new ReadOnlySpan<int>(w, m_WriteCount), Options,
-                                              new ReadOnlySpan<int>(present, m_PresentCount), new ReadOnlySpan<int>(disabled, m_DisabledCount),
-                                              new ReadOnlySpan<int>(absent, m_AbsentCount));
+            fixed (int* all = _all, any = _any, none = _none, w = _write, present = _present, disabled = _disabled, absent = _absent)
+                return m.GetOrCreateQueryData(new ReadOnlySpan<int>(all, _allCount), new ReadOnlySpan<int>(any, _anyCount),
+                                              new ReadOnlySpan<int>(none, _noneCount), new ReadOnlySpan<int>(w, _writeCount), Options,
+                                              new ReadOnlySpan<int>(present, _presentCount), new ReadOnlySpan<int>(disabled, _disabledCount),
+                                              new ReadOnlySpan<int>(absent, _absentCount));
         }
     }
 
@@ -200,7 +200,7 @@ namespace ZEngine.Entities
     // The component lookups and handles among the fields of a job struct (found once per job type).
     internal static class JobComponentAccess<TJob> where TJob : struct
     {
-        static readonly FieldInfo[] s_Fields = Find();
+        static readonly FieldInfo[] s_fields = Find();
 
         static FieldInfo[] Find()
         {
@@ -212,9 +212,9 @@ namespace ZEngine.Entities
 
         internal static void Collect(ref TJob job, ref QueryBuilderState q)
         {
-            if (s_Fields.Length == 0) return;
+            if (s_fields.Length == 0) return;
             object boxed = job;
-            foreach (FieldInfo f in s_Fields)
+            foreach (FieldInfo f in s_fields)
                 if (f.GetValue(boxed) is IComponentAccess a && a.AccessTypeIndex != 0) q.AddAll(a.AccessTypeIndex, a.AccessReadOnly);
         }
     }
@@ -229,9 +229,9 @@ namespace ZEngine.Entities
             EntityQueryData deps = q.Resolve(m);
             SystemState? system = SystemState.Current;
             if (system != null) input = JobHandle.CombineDependencies(input, system.Dependency);
-            JobHandle after = m.m_Deps.GetDependency(deps.Reads, deps.Writes, input);
+            JobHandle after = m._deps.GetDependency(deps.Reads, deps.Writes, input);
             JobHandle handle = schedule(after);
-            m.m_Deps.AddDependency(deps.Reads, deps.Writes, handle);
+            m._deps.AddDependency(deps.Reads, deps.Writes, handle);
             if (system != null) system.Dependency = handle;
             return handle;
         }
@@ -267,7 +267,7 @@ namespace ZEngine.Entities
         // With enableable components in the query the chunk carries the mask of its matching rows (ChunkEntityEnumerator).
         public static unsafe void Run(ref JobChunkData<T> data, int begin, int end)
         {
-            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            var chunks = (EntityJobChunk*)data.Chunks._buffer;
             ulong* mask = stackalloc ulong[32];
             for (int i = begin; i < end; i++)
             {
@@ -296,7 +296,7 @@ namespace ZEngine.Entities
         public static void Run<T>(this T jobData, EntityQuery query) where T : struct, IJobChunk
         {
             QueryBuilderState access = Access(ref jobData, query);
-            EntityJobs.BeforeRun(query.m_Manager, access);
+            EntityJobs.BeforeRun(query._manager, access);
             ChunkIterator it = query.Chunks();
             int i = 0;
             while (it.Next(out Chunk* c))
@@ -306,8 +306,8 @@ namespace ZEngine.Entities
         static QueryBuilderState Access<T>(ref T job, EntityQuery query) where T : struct
         {
             var q = new QueryBuilderState();
-            foreach (int t in query.m_Data.Reads) q.AddAll(t, true);
-            foreach (int t in query.m_Data.Writes) q.AddAll(t, false);
+            foreach (int t in query._data.Reads) q.AddAll(t, true);
+            foreach (int t in query._data.Writes) q.AddAll(t, false);
             JobComponentAccess<T>.Collect(ref job, ref q);
             return q;
         }
@@ -315,9 +315,9 @@ namespace ZEngine.Entities
         static JobHandle Schedule<T>(ref T job, EntityQuery query, JobHandle dependsOn, bool parallel) where T : struct, IJobChunk
         {
             QueryBuilderState access = Access(ref job, query);
-            var data = new JobChunkData<T> { Job = job, Chunks = CollectChunks(query.m_Data, query.Filter), Enabled = query.m_Data.Enabled };
+            var data = new JobChunkData<T> { Job = job, Chunks = CollectChunks(query._data, query.Filter), Enabled = query._data.Enabled };
             int count = data.Chunks.Length;
-            return EntityJobs.Track(query.m_Manager, access, dependsOn,
+            return EntityJobs.Track(query._manager, access, dependsOn,
                 after => JobScheduler.Schedule<JobChunkData<T>, JobChunkRunner<T>>(ref data, count, 1, parallel, after));
         }
 
