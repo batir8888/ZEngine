@@ -5,7 +5,7 @@ using ZEngine.UI;
 
 namespace ZEngine
 {
-    public unsafe class Component : Object
+    public unsafe partial class Component : Object
     {
         static readonly Dictionary<uint, Component> s_cache = new();
         // Script components with a running instance. Their wrapper is the MonoBehaviour currently running them, which

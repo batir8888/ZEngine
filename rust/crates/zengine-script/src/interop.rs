@@ -226,6 +226,12 @@ pub struct NativeApi {
             out: *mut i32,
         ) -> i32,
     >,
+    /// Transforms of many game objects at once (ECS companions), 8 floats each laid out like the C# LocalTransform:
+    /// world position, world (lossy) scale x, world rotation. `state` gets 0 for dead objects, 1 active, 2 inactive in the
+    /// hierarchy.
+    pub tf_read_many: Option<unsafe extern "C" fn(ids: *const u32, n: i32, out: *mut f32, state: *mut u8)>,
+    /// Sets world position and rotation; the local scale is multiplied by new / current world scale x.
+    pub tf_write_many: Option<unsafe extern "C" fn(ids: *const u32, n: i32, data: *const f32)>,
 }
 
 impl NativeApi {
@@ -354,7 +360,7 @@ impl Default for ManagedApi {
 
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
-const _: () = assert!(size_of::<NativeApi>() == 8 + 107 * P);
+const _: () = assert!(size_of::<NativeApi>() == 8 + 109 * P);
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -373,6 +379,7 @@ const _: () = assert!(offset_of!(NativeApi, engine_call) == 8 + 94 * P);
 const _: () = assert!(offset_of!(NativeApi, editor_gui) == 8 + 99 * P);
 const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 101 * P);
 const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 106 * P);
+const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 108 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

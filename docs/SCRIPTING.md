@@ -1260,6 +1260,122 @@ Burst-код в обычный управляемый. Замер (1 000 000 `fl
 `Invoke` превращает обратно в делегат; при перезагрузке кода указатели освобождаются.
 `SharedStatic<T>.GetOrCreate<TContext>()` — статическая память, общая для заданий и главного потока.
 
+## ECS (`ZEngine.Entities`)
+
+ECS в духе Unity Entities 1.x: сущности (`Entity`), компоненты-данные (`IComponentData`, буферы `IBufferElementData`,
+теги — пустые структуры), архетипы и чанки по 16 КБ в нативной памяти (компоненты лежат столбцами), системы
+(`ISystem`, `SystemBase`), группы, запросы, задания по сущностям и буферы команд. Отличие от эталона — «ECS для всех»:
+GameObject становится сущностью мира по умолчанию без запекания и подсцен, а MonoBehaviour — её компонентом.
+
+```csharp
+using ZEngine;
+using ZEngine.Burst;
+using ZEngine.Entities;
+using ZEngine.Transforms;
+
+public struct Velocity : IComponentData { public float3 Value; }
+
+[BurstCompile]
+public struct VelocityJob : IJobEntity<RefRW<LocalTransform>, RefRO<Velocity>>
+{
+    public float Dt;
+    public void Execute(RefRW<LocalTransform> t, RefRO<Velocity> v) => t.ValueRW.Position += v.ValueRO.Value * Dt;
+}
+
+public struct VelocitySystem : ISystem
+{
+    public void OnUpdate(ref SystemState state)
+    {
+        // Параллельно по чанкам; зависимости по типам компонентов собираются сами.
+        state.Dependency = SystemAPI.Query<RefRW<LocalTransform>, RefRO<Velocity>>()
+            .ScheduleParallel(new VelocityJob { Dt = SystemAPI.Time.DeltaTime }, state.Dependency);
+    }
+}
+
+public class Spawner : MonoBehaviour
+{
+    void Start()
+    {
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        Entity e = em.CreateEntity(typeof(LocalTransform), typeof(LocalToWorld), typeof(Velocity));
+        em.SetComponentData(e, LocalTransform.FromPosition(0, 1, 0));
+        em.SetComponentData(e, new Velocity { Value = new float3(1, 0, 0) });
+
+        // Этот объект — тоже сущность: система выше двигает и его, Transform обновится сам.
+        gameObject.AddComponentData(new Velocity { Value = new float3(0, 1, 0) });
+    }
+}
+```
+
+`IJobEntity` здесь — обобщённый интерфейс с типами элементов запроса: генераторов исходного кода нет, поэтому
+`partial` и выведение параметров из `Execute`, как в эталоне, не нужны.
+
+**Мир и кадр.** `World.DefaultGameObjectInjectionWorld` создаётся в Play: на первом кадре, если в скриптах есть системы,
+иначе при первом обращении. В проекте без ECS он не создаётся и кадр ничего не стоит. Системы находит
+`DefaultWorldInitialization` (свои миры — через `ICustomBootstrap`, исключить систему — `[DisableAutoCreation]`). Группы
+выполняются так:
+
+| Группа | Когда |
+|---|---|
+| `InitializationSystemGroup` | в начале кадра, до `Update` |
+| `FixedStepSimulationSystemGroup` | на каждом шаге физики, после `FixedUpdate` |
+| `SimulationSystemGroup` | после `Update`; в конце — `TransformSystemGroup` (`LocalToWorld`) |
+| `PresentationSystemGroup` | перед `LateUpdate` |
+
+Порядок систем задают `[UpdateInGroup(typeof(...), OrderFirst/OrderLast)]`, `[UpdateBefore]`, `[UpdateAfter]`. Система
+выполняется каждый кадр; `[RequireMatchingQueriesForUpdate]` пропускает её, пока её запросы пусты, а
+`state.RequireForUpdate<T>()` — пока нет сущностей с `T`. В конце Play и перед перезагрузкой кода миры удаляются.
+
+**Запросы.** `SystemAPI.Query<T1…T4>()` — элементы `RefRW<T>`, `RefRO<T>`, `DynamicBuffer<T>`, классы управляемых
+компонентов (в том числе MonoBehaviour); `.WithAll/WithAny/WithNone/WithAbsent<T>()`, `.WithChangeFilter<T>()` (чанки,
+которые писали после прошлого запуска системы), `.WithOptions(...)` (`IncludePrefab`, `IncludeDisabledEntities`),
+`.WithEntityAccess()` (последний элемент кортежа — `Entity`). Запрос не выделяет память, его описание кэшируется
+миром. Структурное изменение во время `foreach` бросает `InvalidOperationException`: такие изменения пишут в
+`EntityCommandBuffer`. Готовый `EntityQuery` даёт `SystemAPI.QueryBuilder().WithAll<A>().Build()` или
+`state.GetEntityQuery(...)` (`CalculateEntityCount`, `ToEntityArray`, `ToComponentDataArray`, синглтоны).
+
+**Задания.** `IJobEntity<T1…T4>` планируется через запрос: `Query<...>().ScheduleParallel(job)` / `.Schedule(job)` /
+`.Run(job)`. `IJobChunk` — `job.ScheduleParallel(query)`, данные чанка через `ComponentTypeHandle<T>` /
+`BufferTypeHandle<T>`, доступ к другим сущностям — `ComponentLookup<T>` / `BufferLookup<T>`. Зависимости заданий
+отслеживаются по типам компонентов: чтение в главном потоке (`GetComponentData`, `foreach`) дожидается заданий, которые
+пишут этот тип. В заданиях доступны только неуправляемые компоненты.
+
+**Буферы команд.** `EntityCommandBuffer` (и `AsParallelWriter()` для заданий: команды применяются в порядке `sortKey`)
+создаёт, копирует и удаляет сущности, добавляет и меняет компоненты; созданные им сущности временные до применения.
+Системы `Begin/EndInitialization`, `Begin/EndFixedStepSimulation`, `Begin/EndSimulation` и `BeginPresentation`
+`EntityCommandBufferSystem` применяют буферы в своих точках кадра:
+
+```csharp
+var ecb = SystemAPI.GetSingleton<EndSimulationEntityCommandBufferSystem.Singleton>().CreateCommandBuffer(state.WorldUnmanaged);
+foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
+    if (--life.ValueRW.Frames <= 0) ecb.DestroyEntity(e);
+```
+
+**GameObject как сущность.** `gameObject.entity` (и `component.entity`) создаёт сущность объекта при первом обращении;
+`AddComponentData`, `GetComponentData`, `SetComponentData`, `GetComponentDataRW`, `RemoveComponentData`, `AddBuffer` и
+`GetBuffer` у `GameObject` работают с ней же. Объект становится сущностью и сам, если на нём есть MonoBehaviour,
+который реализует `IComponentData`, имеет `Baker<T>` или помечен `[ConvertToEntity]`. У такой сущности:
+
+- `LocalTransform` и `LocalToWorld` синхронизированы с Transform в обе стороны: изменения объекта попадают в сущность в
+  начале `SimulationSystemGroup`, изменения сущности — в объект в её конце. Позиция и поворот мировые, `Scale` — мировой
+  масштаб по X; при записи локальный масштаб умножается на отношение, так что неравномерный масштаб сохраняется;
+- компоненты-объекты: сам `GameObject` и его MonoBehaviour, реализующие `IComponentData`. Их можно запрашивать
+  (`foreach (Health h in SystemAPI.Query<Health>())`), но только в главном потоке;
+- тег `Disabled`, пока объект неактивен в иерархии (такие сущности запросы пропускают);
+- общая судьба: удаление сущности удаляет объект, и наоборот.
+
+`Baker<TAuthoring>` выполняется один раз, когда объект становится сущностью (или когда на него позже добавили
+компонент): `GetEntity()`, `AddComponent`, `AddBuffer`, `CreateAdditionalEntity`. `gameObject.ConvertToEntity()`
+превращает объект с детьми в обычные сущности (дети получают `Parent`, мировой `LocalToWorld` считает
+`LocalToWorldSystem`), а объект удаляет.
+
+Замер (`bench_micro`, без графики, медиана трёх прогонов, время кадра сверх пустой сцены): 100 000 сущностей, которые двигает `IJobEntity` с `LocalToWorld`, — 1,3 мс; то же через `foreach` в главном потоке — 2,6 мс; 10 000 GameObject с `Update`, двигающим `transform.position`, — 6,2 мс; те же 10 000 объектов как сущности, которые двигает задание, с синхронизацией Transform — 2,9 мс. В редакторе скрипты собираются для отладки и JIT их не оптимизирует; с оптимизацией (как в сборке игры) `foreach` стоит около 4 нс на сущность, а задание по 100 000 сущностей — 0,5 мс.
+
+**Ограничения.** Сущности без GameObject пока не рисуются (инстансинг — FR-DOTS-03). Нет включаемых компонентов
+(`IEnableableComponent`), разделяемых компонентов (`ISharedComponentData`), подсцен и запекания в редакторе: бейкеры
+работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Сущности без
+GameObject теряются при перезагрузке кода в Play. С NativeAOT ECS не проверялся.
+
 ## Анимация
 
 `.anim` — клип со свойствами, которые меняются во времени (позиция, Эйлер, масштаб, любое числовое свойство

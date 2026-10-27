@@ -1280,6 +1280,7 @@ impl Engine {
             if ready {
                 let _p = profile!("Scripts.FixedUpdate");
                 self.scripts.fixed_update(&self.scene);
+                self.scripts.frame_update(2, fixed); // ECS FixedStepSimulationSystemGroup
             }
             self.physics_step(fixed);
             self.fixed_accumulator.set(self.fixed_accumulator.get() - fixed as f64);
@@ -1293,6 +1294,10 @@ impl Engine {
             let _p = profile!("Scripts.Update");
             self.scripts.frame_update(0, dt); // input actions: events fire before Update
             self.scripts.update(&self.scene);
+        }
+        if ready {
+            let _p = profile!("Entities");
+            self.scripts.frame_update(3, dt); // ECS SimulationSystemGroup
         }
         if ready {
             let _p = profile!("Playables");
@@ -1334,6 +1339,7 @@ impl Engine {
         }
         if ready {
             let _p = profile!("Scripts.LateUpdate");
+            self.scripts.frame_update(4, dt); // ECS PresentationSystemGroup
             self.scripts.late_update(&self.scene);
             self.scripts.flush_pending(&self.scene);
         }

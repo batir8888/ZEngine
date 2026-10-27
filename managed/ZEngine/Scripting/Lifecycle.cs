@@ -71,7 +71,9 @@ namespace ZEngine
     // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n} | {"cmd":"editorInit"}
     internal static class Lifecycle
     {
-        // Per-frame host work (ManagedApi.FrameUpdate): 0 = input actions (before Update), 1 = timelines and playables.
+        // Per-frame host work (ManagedApi.FrameUpdate): 0 = input actions and the ECS initialization group (before Update),
+        // 1 = timelines and playables, 2 = the ECS fixed step group (each fixed step), 3 = the ECS simulation group (after
+        // Update), 4 = the ECS presentation group (before LateUpdate).
         // Animation events: the parameter is chosen like the reference engine's, AnimationEvent first, then string,
         // float or int by the method signature. Returns how many methods ran.
         internal static int AnimationEvent(uint go, string function, string stringParameter, float floatParameter, int intParameter, float time)
@@ -93,15 +95,20 @@ namespace ZEngine
 
         internal static void FrameUpdate(int phase, float dt)
         {
-            if (phase == 0)
+            switch (phase)
             {
-                Jobs.JobsRuntime.OnFrame();
-                InputSystem.InputSystem.Update();
-            }
-            else
-            {
-                Timeline.TimelineRuntime.Update(dt);
-                Playables.PlayableGraphRegistry.Update(dt);
+                case 0:
+                    Jobs.JobsRuntime.OnFrame();
+                    InputSystem.InputSystem.Update();
+                    Entities.EntitiesRuntime.Update(phase, dt);
+                    break;
+                case 1:
+                    Timeline.TimelineRuntime.Update(dt);
+                    Playables.PlayableGraphRegistry.Update(dt);
+                    break;
+                default:
+                    Entities.EntitiesRuntime.Update(phase, dt);
+                    break;
             }
         }
 
@@ -160,6 +167,7 @@ namespace ZEngine
                 case "uitkSelection":
                     return UIElements.UITK.Selection(root);
                 case "playablesReset":   // play mode ended, its objects are gone
+                    Entities.EntitiesRuntime.OnPlayObjectsDestroyed();
                     Jobs.JobsRuntime.OnPlayObjectsDestroyed();
                     UIElements.UITK.Reset();
                     Timeline.TimelineRuntime.Reset();
@@ -377,8 +385,8 @@ namespace ZEngine
             };
             switch (evt)
             {
-                case "codeDeinitializing": Jobs.JobsRuntime.OnCodeDeinitializing(); break;
-                case "codeLoaded": Jobs.JobsRuntime.OnCodeLoaded(AllTypes()); break;
+                case "codeDeinitializing": Entities.EntitiesRuntime.OnCodeDeinitializing(); Jobs.JobsRuntime.OnCodeDeinitializing(); break;
+                case "codeLoaded": Jobs.JobsRuntime.OnCodeLoaded(AllTypes()); Entities.EntitiesRuntime.OnCodeLoaded(AllTypes()); break;
                 case "enteringPlayMode": Jobs.JobsRuntime.OnPlayStarting(); break;
                 case "exitingPlayMode": Jobs.JobsRuntime.OnExitingPlayMode(); break;
             }
@@ -387,7 +395,7 @@ namespace ZEngine
             if (attr != null) RunStatic(m => m.IsDefined(attr));
             switch (evt)
             {
-                case "codeUnloading": Jobs.JobsRuntime.OnCodeUnloading(); break;
+                case "codeUnloading": Entities.EntitiesRuntime.OnCodeUnloading(); Jobs.JobsRuntime.OnCodeUnloading(); break;
             }
             switch (evt)
             {
