@@ -196,6 +196,12 @@ namespace ZEngine.Entities
             s.Dependency = default;
             Invoke(s, Callback.Update);
             s.LastSystemVersion = EntityManager.GlobalSystemVersion;
+            // Jobs of this update may record into command buffers it made: their playback waits for them.
+            if (s.m_CommandBufferSystems is { Count: > 0 } ecbSystems)
+            {
+                foreach (EntityCommandBufferSystem ecb in ecbSystems) ecb.AddJobHandleForProducer(s.Dependency);
+                ecbSystems.Clear();
+            }
         }
 
         // Updates the initialization, simulation and presentation groups (the fixed step group is the engine's).

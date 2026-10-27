@@ -291,7 +291,8 @@ namespace ZEngine.Entities
     }
 
     // Plays back the command buffers made by its CreateCommandBuffer when it updates, after the jobs that recorded
-    // into them (AddJobHandleForProducer) are complete.
+    // into them are complete: those of AddJobHandleForProducer and the final Dependency of each system that made a
+    // buffer during its update.
     public abstract class EntityCommandBufferSystem : SystemBase
     {
         static readonly List<EntityCommandBufferSystem?> s_Registry = new();
@@ -303,6 +304,11 @@ namespace ZEngine.Entities
         {
             var ecb = new EntityCommandBuffer(Allocator.TempJob);
             m_Pending.Add(ecb);
+            if (SystemState.Current is { } s && s != m_State)
+            {
+                s.m_CommandBufferSystems ??= new List<EntityCommandBufferSystem>();
+                if (!s.m_CommandBufferSystems.Contains(this)) s.m_CommandBufferSystems.Add(this);
+            }
             return ecb;
         }
 

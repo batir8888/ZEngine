@@ -2562,16 +2562,49 @@ public struct DriftSystem : ISystem
     }
 }
 
-// Entities whose time is up are destroyed by the end-of-simulation command buffer.
+[BurstCompile]
+public struct ExpireJob : IJobEntity<Entity, RefRW<Lifetime>>
+{
+    public EntityCommandBuffer.ParallelWriter Ecb;
+    public void Execute(Entity e, RefRW<Lifetime> life)
+    {
+        if (--life.ValueRW.Frames <= 0) Ecb.DestroyEntity(e.Index, e);
+    }
+}
+
+// Entities whose time is up are destroyed by the end-of-simulation command buffer, recorded from a parallel job.
 [UpdateAfter(typeof(DriftSystem))]
 public struct LifetimeSystem : ISystem
 {
     public void OnUpdate(ref SystemState state)
     {
         var ecb = SystemAPI.GetSingleton<EndSimulationEntityCommandBufferSystem.Singleton>().CreateCommandBuffer(state.WorldUnmanaged);
-        foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
-            if (--life.ValueRW.Frames <= 0) ecb.DestroyEntity(e);
+        state.Dependency = SystemAPI.Query<Entity, RefRW<Lifetime>>().ScheduleParallel(new ExpireJob { Ecb = ecb.AsParallelWriter() }, state.Dependency);
     }
+}
+
+public struct FixedMarker : IComponentData { }
+
+// Runs once per fixed step and leaves an entity there through the fixed step command buffer.
+[UpdateInGroup(typeof(FixedStepSimulationSystemGroup))]
+public struct FixedCountSystem : ISystem
+{
+    public static int Count;
+    public void OnCreate(ref SystemState state) => Count = 0;
+    public void OnUpdate(ref SystemState state)
+    {
+        Count++;
+        var ecb = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>().CreateCommandBuffer(state.WorldUnmanaged);
+        ecb.AddComponent<FixedMarker>(ecb.CreateEntity());
+    }
+}
+
+[UpdateInGroup(typeof(PresentationSystemGroup))]
+public class PresentCountSystem : SystemBase
+{
+    public static int Count;
+    protected override void OnCreate() => Count = 0;
+    protected override void OnUpdate() => Count++;
 }
 
 // Moves GameObjects through their entities.
@@ -2629,7 +2662,7 @@ public struct CountJob : IJobChunk
 
 public class EcsProbe : MonoBehaviour
 {
-    int frame;
+    int frame, fixedSteps;
     EntityManager em;
     Entity pushed, sleeper, doomed, doomed2, tree, small;
     GameObject mover, pushedGo, sleeperGo, doomed2Go;
@@ -2676,6 +2709,8 @@ public class EcsProbe : MonoBehaviour
         new GameObject("Ecs0:" + (tree != Entity.Null) + ":" + em.HasComponent<CompanionLink>(tree) + ":" + mover.hasEntity);
     }
 
+    void FixedUpdate() => fixedSteps++;
+
     void Update()
     {
         frame++;
@@ -2699,9 +2734,13 @@ public class EcsProbe : MonoBehaviour
                 leafPos = l2w.ValueRO.Position;
                 if (parent.ValueRO.Value != tree) converted = -100;
             }
+            int linked = SystemAPI.QueryBuilder().WithAll<CompanionLink>().Build().CalculateEntityCount();
+            int linkedAll = SystemAPI.QueryBuilder().WithAll<CompanionLink>().WithOptions(EntityQueryOptions.IncludeDisabledEntities).Build().CalculateEntityCount();
+            bool sawSleeper = false;
+            foreach (var (t, e) in SystemAPI.Query<RefRO<LocalTransform>>().WithAll<CompanionLink>().WithEntityAccess()) sawSleeper |= e == sleeper;
             new GameObject("Ecs3:" + pulled + ":" + disabled + ":" + doomedGone + ":" + (GameObject.Find("Tree") == null) + ":"
                            + converted + ":" + F(leafPos.x) + "," + F(leafPos.y) + "," + F(leafPos.z) + ":"
-                           + F(em.GetComponentData<LocalTransform>(small).Scale));
+                           + F(em.GetComponentData<LocalTransform>(small).Scale) + ":" + (linkedAll - linked) + ":" + sawSleeper);
         }
         else if (frame == 4)
         {
@@ -2738,6 +2777,9 @@ public class EcsProbe : MonoBehaviour
                            + F(mover.transform.position.y) + ":" + F(em.GetComponentData<LocalTransform>(moverEntity).Position.y) + ":" + h.hp + ":"
                            + em.GetComponentData<Range>(turret).Value + ":" + em.GetBuffer<Hit>(turret)[0].Value + ":"
                            + em.HasComponent<Disabled>(sleeper) + ":" + (em.GetComponentObject<GameObject>(moverEntity) == mover));
+            int markers = SystemAPI.QueryBuilder().WithAll<FixedMarker>().Build().CalculateEntityCount();
+            new GameObject("Ecs7:" + (fixedSteps > 0) + ":" + (FixedCountSystem.Count == fixedSteps) + ":" + (markers == fixedSteps) + ":"
+                           + PresentCountSystem.Count + (FixedCountSystem.Count == fixedSteps ? "" : " fixed " + FixedCountSystem.Count + "/" + fixedSteps + " markers " + markers));
         }
     }
 }
@@ -2757,9 +2799,10 @@ fn entities(e: &Engine, root: &Path) {
         tick(e, 6, DT);
         for n in [
             "Ecs0:True:False:True",
-            "Ecs3:True:True:True:True:1:1,3,3:2",
+            "Ecs3:True:True:True:True:1:1,3,3:2:1:False",
             "Ecs4:True",
             "Ecs6:990:5:True:990:True:5:5:5:7:3:False:True",
+            "Ecs7:True:True:True:5",
         ] {
             assert!(has(e, n), "{n} missing: {:?}", names(e));
         }
@@ -2784,6 +2827,25 @@ fn entities(e: &Engine, root: &Path) {
     assert!(e.scene().borrow().position(spawner).y > 0.02);
     e.exit_play();
     std::fs::remove_file(root.join("Assets/Scripts/DocEcsSample.cs")).unwrap();
+
+    // Burst checks entity jobs like other jobs.
+    write(
+        &root.join("Assets/Scripts/BurstEntityBroken.cs"),
+        r#"using ZEngine.Burst;
+using ZEngine.Entities;
+using ZEngine.Transforms;
+
+[BurstCompile]
+public struct BurstEntityBroken : IJobEntity<RefRW<LocalTransform>>
+{
+    public void Execute(RefRW<LocalTransform> t) { var list = new System.Collections.Generic.List<int>(); }
+}
+"#,
+    );
+    assert!(!e.rebuild_scripts());
+    let diags = e.script_diagnostics();
+    assert!(diags.contains("BC1001") && diags.contains("BurstEntityBroken.Execute"), "{diags}");
+    std::fs::remove_file(root.join("Assets/Scripts/BurstEntityBroken.cs")).unwrap();
     rebuild(e);
 }
 
