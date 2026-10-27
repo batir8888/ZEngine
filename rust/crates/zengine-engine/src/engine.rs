@@ -1120,6 +1120,7 @@ impl Engine {
         self.state.set(PlayState::Edit);
         self.step_requested.set(false);
         self.pending_scene_load.borrow_mut().clear();
+        self.scene.borrow_mut().set_instances(Vec::new()); // entities drawn during play
         if let Some(snapshot) = self.play_snapshot.borrow_mut().take() {
             let mut s = self.scene.borrow_mut();
             SceneSerializer::load(&mut s, &snapshot);

@@ -282,8 +282,8 @@ namespace ZEngine.Entities
             return e;
         }
 
-        // Plain entity copies of a GameObject and its children (children get a Parent); the GameObjects are destroyed
-        // unless asked to stay.
+        // Plain entity copies of a GameObject and its children (children get a Parent, objects with an enabled
+        // MeshRenderer a RenderMesh); the GameObjects are destroyed unless asked to stay.
         internal static Entity ConvertToEntity(GameObject go, bool destroyGameObject)
         {
             World w = LinkWorld() ?? throw new InvalidOperationException("GameObjects become entities in Play mode only (there is no default world)");
@@ -302,6 +302,15 @@ namespace ZEngine.Entities
                 Transform t = go.transform;
                 m.AddComponentData(e, new Parent { Value = parent });
                 m.SetComponentData(e, LocalTransform.FromPositionRotationScale(t.localPosition, t.localRotation, t.localScale.x));
+            }
+            if (go.GetComponent<MeshRenderer>() is { enabled: true } r)
+            {
+                Rendering.RenderMeshUtility.AddComponents(e, m, new Rendering.RenderMesh(r.mesh, r.material)
+                {
+                    layer = go.layer,
+                    castShadows = r.castShadows,
+                    receiveShadows = r.receiveShadows,
+                });
             }
             foreach (Transform child in go.transform) Convert(m, child.gameObject, e);
             return e;

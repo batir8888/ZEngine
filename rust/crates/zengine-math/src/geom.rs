@@ -148,6 +148,13 @@ impl AabbSoa {
         self.max_y.push(hi.y);
         self.max_z.push(hi.z);
     }
+    /// Keeps the first `len` boxes.
+    pub fn truncate(&mut self, len: usize) {
+        for v in [&mut self.min_x, &mut self.min_y, &mut self.min_z, &mut self.max_x, &mut self.max_y, &mut self.max_z]
+        {
+            v.truncate(len);
+        }
+    }
     /// Replaces box `i`.
     pub fn set(&mut self, i: usize, b: &Aabb) {
         let (lo, hi) = Self::corners(b);

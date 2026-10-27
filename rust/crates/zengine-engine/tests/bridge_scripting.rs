@@ -238,6 +238,7 @@ fn scripts_through_the_bridge() {
     jobs_and_burst(&engine, &root);
     entities(&engine, &root);
     code_optimization(&engine, &root);
+    entity_rendering(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
     cameras(&engine, &root);
@@ -2887,6 +2888,82 @@ public struct BurstEntityBroken : IJobEntity<RefRW<LocalTransform>>
     let diags = e.script_diagnostics();
     assert!(diags.contains("BC1001") && diags.contains("BurstEntityBroken.Execute"), "{diags}");
     std::fs::remove_file(root.join("Assets/Scripts/BurstEntityBroken.cs")).unwrap();
+    rebuild(e);
+}
+
+const RENDER_PROBE_CS: &str = r#"using ZEngine;
+using ZEngine.Collections;
+using ZEngine.Entities;
+using ZEngine.Rendering;
+using ZEngine.Transforms;
+
+public class RenderProbe : MonoBehaviour
+{
+    int frame;
+    EntityManager em;
+    Entity first;
+
+    void Start()
+    {
+        em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        var archetype = em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld));
+        var all = em.CreateEntity(archetype, 30, Allocator.Temp);
+        for (int i = 0; i < all.Length; i++)
+        {
+            em.SetComponentData(all[i], LocalTransform.FromPosition(new float3(i, 0f, 0f)));
+            RenderMeshUtility.AddComponents(all[i], em, new RenderMesh("builtin:Cube", i < 20 ? "builtin:Red" : "builtin:Green") { layer = 3 });
+        }
+        first = all[0];
+        all.Dispose();
+        var ball = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        ball.transform.position = new float3(0f, 5f, 0f);
+        ball.ConvertToEntity();
+    }
+
+    void Update()
+    {
+        if (++frame == 4) em.SetComponentData(first, LocalTransform.FromPosition(new float3(0f, 7f, 0f)));
+    }
+}
+"#;
+
+/// ECS rendering: entities with RenderMesh become the scene's instance batches (one per RenderMesh value), handed
+/// over again only when they change, GameObject.ConvertToEntity keeps MeshRenderers visible, and exit Play clears
+/// them.
+fn entity_rendering(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/RenderProbe.cs"), RENDER_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Render");
+    host(e, "RenderHost", "RenderProbe");
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    let batches = |e: &Engine| {
+        let s = e.scene().borrow();
+        let mut v: Vec<(String, String, usize, i32, f32)> = s
+            .instances()
+            .iter()
+            .map(|b| {
+                let top = b.matrices.iter().map(|m| m.translation().y).fold(f32::MIN, f32::max);
+                (b.mesh.clone(), b.material.clone(), b.matrices.len(), b.layer, top)
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        (v, s.instances_version())
+    };
+    let (v, version) = batches(e);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert_eq!((v[0].2, v[0].3, v[0].4), (10, 3, 0.0), "{v:?}");
+    assert_eq!((v[1].1.as_str(), v[1].2), ("builtin:Red", 20), "{v:?}");
+    assert_eq!((v[2].0.as_str(), v[2].2, v[2].4), ("builtin:Sphere", 1, 5.0), "{v:?}");
+    assert!(e.scene().borrow().find_by_name("Sphere").is_none(), "converted and destroyed");
+    tick(e, 1, DT);
+    assert_eq!(batches(e).1, version, "nothing changed: the batches stay");
+    tick(e, 2, DT);
+    let (v, moved) = batches(e);
+    assert!(moved != version && v[1].4 == 7.0, "{v:?}");
+    e.exit_play();
+    assert!(e.scene().borrow().instances().is_empty());
+    std::fs::remove_file(root.join("Assets/Scripts/RenderProbe.cs")).unwrap();
     rebuild(e);
 }
 

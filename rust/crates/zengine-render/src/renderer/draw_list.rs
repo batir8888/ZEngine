@@ -45,6 +45,11 @@ pub(super) struct DrawList {
     index: FastMap<ObjectId, usize>,
     /// Gather count of the last use (lists of other scenes are dropped when unused for a while).
     last_used: u64,
+    /// Records of the scene's instance batches ([`Scene::instances`]) come after the renderers' slots, from `tail` on,
+    /// made for batches version `tail_version` (0: none). They are not in `order`, `index` or `free`; the list drops
+    /// them before it grows and makes them again when the batches change.
+    tail: usize,
+    tail_version: u64,
 }
 
 impl DrawList {
@@ -62,7 +67,16 @@ impl DrawList {
     fn seq(&self, i: u32) -> u64 {
         self.seqs[i as usize]
     }
+    fn drop_tail(&mut self) {
+        if self.tail_version != 0 {
+            self.recs.truncate(self.tail);
+            self.seqs.truncate(self.tail);
+            self.bounds.truncate(self.tail);
+            self.tail_version = 0;
+        }
+    }
     fn clear(&mut self) {
+        self.tail_version = 0;
         self.recs.clear();
         self.seqs.clear();
         self.bounds.clear();
@@ -81,6 +95,7 @@ impl DrawList {
                 i
             }
             None => {
+                self.drop_tail();
                 self.recs.push(Some(r));
                 self.seqs.push(seq);
                 self.bounds.push(&b);
@@ -198,6 +213,59 @@ impl Renderer {
             self.frame_draws.push(i);
         }
         self.lod.hidden = lod_hidden;
+
+        // Entities: the instance records (none in views of static objects, such as probe bakes).
+        if self.draws.tail_version != scene.instances_version() {
+            self.build_instance_tail(db, scene);
+        }
+        if vp.static_flags == 0 && self.draws.tail_version != 0 {
+            for i in self.draws.tail..self.draws.recs.len() {
+                if ((vp.culling_mask >> (self.draws[i].layer & 31)) & 1) != 0 {
+                    self.frame_draws.push(i);
+                }
+            }
+        }
+    }
+
+    /// Makes the records of the scene's instance batches: one plain mesh record per instance, without a game object
+    /// (`go` 0), so that culling, sorting, instanced runs and shadows treat them like mesh renderers.
+    fn build_instance_tail(&mut self, db: &mut AssetDatabase, scene: &Scene) {
+        self.draws.drop_tail();
+        let tail = self.draws.recs.len();
+        for b in scene.instances() {
+            let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
+            let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
+            let mat = db.load_material(&b.material);
+            let cast = b.cast_shadows && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
+            let list = &mut self.draws;
+            for w in &b.matrices {
+                let bounds = mesh_bounds(&mesh, w);
+                list.recs.push(Some(DrawRec {
+                    go: 0,
+                    kind: DrawKind::Mesh,
+                    layer: b.layer,
+                    slot: u32::MAX,
+                    name: String::new(),
+                    mesh: mesh.clone(),
+                    gpu: gpu.clone(),
+                    mat: mat.clone(),
+                    bounds,
+                    tint: Color::WHITE,
+                    cast_shadows: cast,
+                    receive_shadows: b.receive_shadows,
+                    world: *w,
+                    normal: w.inverse().transposed(),
+                    block: None,
+                    keywords: Vec::new(),
+                    bones: Vec::new(),
+                    skin: None,
+                }));
+                list.seqs.push(u64::MAX);
+                list.bounds.push(&bounds);
+            }
+        }
+        self.draws.tail = tail;
+        self.draws.tail_version = scene.instances_version();
     }
 
     /// Makes `draws` the list of scene `uid`, keeping a few lists of other scenes rendered by this renderer.

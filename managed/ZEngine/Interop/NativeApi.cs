@@ -144,6 +144,10 @@ namespace ZEngine.Interop
         // transforms in bulk (ECS GameObject sync): 8 floats per object, laid out like LocalTransform
         public delegate* unmanaged[Cdecl]<uint*, int, float*, byte*, void> TfReadMany;
         public delegate* unmanaged[Cdecl]<uint*, int, float*, void> TfWriteMany;
+
+        // ECS rendering: the instance batches of the scene (per batch "mesh material ", four ints and 16 floats per
+        // instance)
+        public delegate* unmanaged[Cdecl]<byte*, int*, int, float*, void> RenderInstances;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.
