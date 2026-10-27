@@ -379,6 +379,14 @@ public class BenchSpawnMono : MonoBehaviour
     }
 }
 
+public class BenchSpawnLinkedStatic : MonoBehaviour
+{
+    void Start()
+    {
+        for (int i = 0; i < 10000; i++) { var e = new GameObject("S" + i).entity; }
+    }
+}
+
 public class BenchSpawnLinked : MonoBehaviour
 {
     void Start()
@@ -515,9 +523,10 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
 
     // The ECS, added last so that its systems don't run in the ticks above: moving 100k entities by a parallel
     // IJobEntity and by a main-thread foreach, against 10k GameObjects moved by MonoBehaviour.Update and 10k
-    // GameObject entities moved by the job (their transforms synced both ways). Each minus the tick of the empty
-    // scene. Scripts are compiled for debugging in the editor, so the per-entity code is not optimized here (a player
-    // build is).
+    // GameObject entities moved by the job (their transforms synced both ways), and the sync of 10k GameObject entities
+    // that stand still. Each minus the tick of the empty scene. Scripts are optimized (the editor's Release code
+    // optimization, as in a player build).
+    engine.scripts().set_release_code(true);
     common::write(&scripts.join("BenchEcs.cs"), BENCH_ECS_CS);
     assert!(engine.rebuild_scripts(), "{}", engine.script_diagnostics());
     // Warmed up for half a second: tiered JIT promotes the hot engine code (LocalToWorld, the sync) after a delay.
@@ -543,6 +552,7 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
     r.record("entities.foreach100k", tick_with("BenchSpawnLoop") - empty, "ms/tick");
     r.record("entities.mono10k", tick_with("BenchSpawnMono") - empty, "ms/tick");
     r.record("entities.linked10k", tick_with("BenchSpawnLinked") - empty, "ms/tick");
+    r.record("entities.linkedStatic10k", tick_with("BenchSpawnLinkedStatic") - empty, "ms/tick");
     engine.shutdown();
 }
 
@@ -591,7 +601,7 @@ fn micro_benchmarks() {
     bench_scripts(&mut r, tmp.path());
     bench_recorder();
     // Differences between two timings (the cost of one part of a tick) only have to be finite.
-    const DIFFERENCES: [&str; 11] = [
+    const DIFFERENCES: [&str; 12] = [
         "scripts.debugLog",
         "scripts.sendMessage",
         "scripts.transformPosition",
@@ -603,6 +613,7 @@ fn micro_benchmarks() {
         "entities.foreach100k",
         "entities.mono10k",
         "entities.linked10k",
+        "entities.linkedStatic10k",
     ];
     for (name, v) in &r.0 {
         let x = v["value"].as_f64().unwrap();

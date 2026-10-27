@@ -884,6 +884,19 @@ impl Scene {
     pub fn position(&self, go: ObjectId) -> Vec3 {
         self.local_to_world(go).translation()
     }
+    /// World position, rotation and X scale (mirroring folded in, like [`Scene::lossy_scale`]) by transform slot: one
+    /// world matrix update and no id lookups (bulk transform reads).
+    pub fn world_pose_at_slot(&self, s: u32) -> (Vec3, Quat, f32) {
+        let w = self.tf.world_of(s);
+        let m = &w.m;
+        let (r0, r1, r2) = (
+            Vec3::new(m[0][0], m[0][1], m[0][2]),
+            Vec3::new(m[1][0], m[1][1], m[1][2]),
+            Vec3::new(m[2][0], m[2][1], m[2][2]),
+        );
+        let sx = if r0.cross(r1).dot(r2) < 0.0 { -r0.length() } else { r0.length() };
+        (w.translation(), self.tf.world_rotation[s as usize].get(), sx)
+    }
     pub fn rotation(&self, go: ObjectId) -> Quat {
         let s = self.slot(go);
         self.tf.world_of(s);
