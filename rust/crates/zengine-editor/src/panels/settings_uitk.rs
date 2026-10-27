@@ -662,6 +662,20 @@ impl EditorApp {
             "Continue playing: running scripts switch to the new code and keep their serialized fields\n\
              (OnDisable / OnEnable are called; coroutines and non-serialized state are lost).",
         );
+        f.choice_at_with(
+            "Code optimization",
+            vec!["Debug".into(), "Release".into()],
+            |a| &mut a.prefs.code_optimization,
+            |a| {
+                let release = a.prefs.code_optimization == 1;
+                a.set_code_optimization(release);
+            },
+        );
+        f.tip(
+            "Debug: scripts can be stepped through in a debugger, but run several times slower.\n\
+             Release: the JIT optimizes them, as in a player build (which is always Release).\n\
+             Switching recompiles the scripts. Also on the status bar.",
+        );
         f.end();
         begin_group(f, "Automation");
         f.bool_at_with("Allow local agents", |a| &mut a.prefs.allow_local_agents, |a| {

@@ -256,6 +256,20 @@ impl EditorApp {
         // What is selected.
         let sel = f.dyn_text(|a| a.selection_summary(), "sb-sel");
         sel.set_picking_mode(PickingMode::Ignore);
+        // Code optimization of the scripts (click: switch and recompile).
+        let opt = f.btn("", |a| a.set_code_optimization(a.prefs.code_optimization == 0), "sb-btn");
+        f.on_sync(move |a| {
+            let release = a.prefs.code_optimization == 1;
+            let t = if release { "Release" } else { "Debug" };
+            if opt.text() != t {
+                opt.set_text(t);
+                opt.set_tooltip(if release {
+                    "Code optimization: Release (scripts are optimized, debugging is limited). Click: Debug"
+                } else {
+                    "Code optimization: Debug (scripts can be debugged and run slower). Click: Release"
+                });
+            }
+        });
         f.end();
     }
 

@@ -257,6 +257,8 @@ struct State {
     /// next time the scene is seen.
     stale_handles: FastSet<isize>,
     editor: bool,
+    /// Editor assemblies compiled optimized ([`ScriptSystem::set_release_code`]).
+    release_code: bool,
     code_generation: i32,
     after_scene_load_pending: bool,
     assembly_loaded: bool,
@@ -282,6 +284,7 @@ impl Default for State {
             edit_instances: BTreeMap::new(),
             stale_handles: FastSet::default(),
             editor: false,
+            release_code: false,
             code_generation: 0,
             after_scene_load_pending: false,
             assembly_loaded: false,
@@ -487,7 +490,11 @@ impl ScriptSystem {
     /// function table. This is the seam to the engine: it builds the [`NativeApi`] (its port of ScriptBridge) and
     /// passes it here, as the C++ engine passes `MakeNativeApi()`.
     pub fn initialize(&self, managed_dir: &Path, native_api: &NativeApi) -> bool {
-        self.runtime.borrow_mut().start(managed_dir, native_api).is_ok()
+        let ok = self.runtime.borrow_mut().start(managed_dir, native_api).is_ok();
+        if ok && self.release_code() {
+            self.set_release_code(true);
+        }
+        ok
     }
 
     pub fn shutdown(&self) {
@@ -530,6 +537,18 @@ impl ScriptSystem {
     }
     pub fn is_editor(&self) -> bool {
         self.st.borrow().editor
+    }
+    /// Code optimization of the editor's script assemblies (the reference editor's Debug / Release switch): Release
+    /// lets the JIT optimize them, Debug keeps them debuggable. Takes effect with the next compilation (player builds
+    /// are always optimized).
+    pub fn set_release_code(&self, release: bool) {
+        self.st.borrow_mut().release_code = release;
+        if self.ready() {
+            self.call(&json!({"cmd": "codeOptimization", "release": release}));
+        }
+    }
+    pub fn release_code(&self) -> bool {
+        self.st.borrow().release_code
     }
     /// Changes every time script code is loaded or unloaded (editor caches of menus, windows, inspectors).
     pub fn code_generation(&self) -> i32 {

@@ -137,6 +137,9 @@ namespace ZEngine
 #if !ZENGINE_AOT
                 case "aotDirectives":   // NativeAOT build: rd.xml for the generic instantiations of the player's scripts
                     return AotDirectives.Write(root);
+                case "codeOptimization":   // editor: the next compilation builds Debug or Release assemblies
+                    ScriptCompiler.EditorRelease = root.GetProperty("release").GetBoolean();
+                    return "{\"ok\":true}";
 #endif
                 case "loadError":   // why the last LoadScripts failed
                     return "{\"error\":" + JsonSerializer.Serialize(ScriptHost.LastLoadError) + "}";
