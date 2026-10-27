@@ -15,7 +15,7 @@ namespace ZEngine.Entities
     // not).
     public unsafe struct EntityCommandBuffer : IDisposable
     {
-        enum Op : int { Create, Instantiate, Destroy, Add, Set, Remove, Append, AddObject, AddShared, SetShared }
+        enum Op : int { Create, Instantiate, Destroy, Add, Set, Remove, Append, AddObject, AddShared, SetShared, Enable, Disable }
 
         [StructLayout(LayoutKind.Sequential)]
         struct Header
@@ -136,6 +136,8 @@ namespace ZEngine.Entities
         public void RemoveComponent<T>(Entity entity) => Record(Op.Remove, 0, entity, TypeManager.GetTypeIndex<T>(), 0);
         public void RemoveComponent(Entity entity, ComponentType type) => Record(Op.Remove, 0, entity, type.TypeIndex, 0);
         public void AppendToBuffer<T>(Entity entity, T element) where T : unmanaged, IBufferElementData => Append(0, entity, element);
+        public void SetComponentEnabled<T>(Entity entity, bool value) => Record(value ? Op.Enable : Op.Disable, 0, entity, TypeManager.GetTypeIndex<T>(), 0);
+        public void SetComponentEnabled(Entity entity, ComponentType type, bool value) => Record(value ? Op.Enable : Op.Disable, 0, entity, type.TypeIndex, 0);
 
         // Adds (or replaces) an empty buffer.
         public void AddBuffer<T>(Entity entity) where T : unmanaged, IBufferElementData => Record(Op.Add, 0, entity, TypeManager.GetTypeIndex<T>(), 0);
@@ -210,6 +212,7 @@ namespace ZEngine.Entities
             public void SetComponent<T>(int sortKey, Entity entity, T component) where T : unmanaged, IComponentData => m_Buffer.Set(sortKey, entity, component);
             public void RemoveComponent<T>(int sortKey, Entity entity) => m_Buffer.Record(Op.Remove, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
             public void AppendToBuffer<T>(int sortKey, Entity entity, T element) where T : unmanaged, IBufferElementData => m_Buffer.Append(sortKey, entity, element);
+            public void SetComponentEnabled<T>(int sortKey, Entity entity, bool value) => m_Buffer.Record(value ? Op.Enable : Op.Disable, sortKey, entity, TypeManager.GetTypeIndex<T>(), 0);
         }
 
         // ---- playback -----------------------------------------------------------------------------------------------------
@@ -268,6 +271,10 @@ namespace ZEngine.Entities
                     case Op.AddShared:
                     case Op.SetShared:
                         manager.SetSharedComponentBoxed(Resolve(h->Entity), h->TypeIndex, objects![*(int*)payload], h->Op == Op.AddShared);
+                        break;
+                    case Op.Enable:
+                    case Op.Disable:
+                        manager.SetComponentEnabled(Resolve(h->Entity), h->TypeIndex, h->Op == Op.Enable);
                         break;
                 }
             }

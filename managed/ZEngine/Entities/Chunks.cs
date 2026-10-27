@@ -21,11 +21,13 @@ namespace ZEngine.Entities
         public int Capacity;        // entities per chunk
         public int EntityOffset;    // offset of the Entity column from the chunk start
         public int ManagedCount;
+        public int EnableableCount;
         public int* Types;
         public int* Offsets;        // column offset from the chunk start (0 for tags and managed components)
         public int* Sizes;          // bytes per entity (0 for tags and managed components)
         public int* ManagedSlots;   // index into the chunk's managed arrays (-1 for unmanaged types)
         public int* SharedValues;   // shared components: the value index in the world's store (-1 for other types)
+        public int* EnableOffsets;  // enableable components: offset of the enabled bits (one per row) from the chunk start, else 0
         public byte* Kinds;         // ComponentKind
         public nint Store;          // GCHandle of the world's SharedComponentStore
 
@@ -64,6 +66,7 @@ namespace ZEngine.Entities
         public static uint* ChangeVersions(Chunk* c) => (uint*)((byte*)c + HeaderSize);
         public static Entity* Entities(Chunk* c) => (Entity*)((byte*)c + c->Archetype->EntityOffset);
         public static byte* Column(Chunk* c, int indexInArchetype) => (byte*)c + c->Archetype->Offsets[indexInArchetype];
+        public static ulong* EnableBits(Chunk* c, int indexInArchetype) => (ulong*)((byte*)c + c->Archetype->EnableOffsets[indexInArchetype]);
     }
 
     internal static unsafe class ChunkMemory
@@ -76,14 +79,15 @@ namespace ZEngine.Entities
             int n = types.Length;
             var data = (ArchetypeData*)NativeMemory.AllocZeroed((nuint)sizeof(ArchetypeData));
             data->TypeCount = n;
-            data->Types = (int*)NativeMemory.Alloc((nuint)Math.Max(1, n * 5 * sizeof(int)));
+            data->Types = (int*)NativeMemory.Alloc((nuint)Math.Max(1, n * 6 * sizeof(int)));
             data->Offsets = data->Types + n;
             data->Sizes = data->Offsets + n;
             data->ManagedSlots = data->Sizes + n;
             data->SharedValues = data->ManagedSlots + n;
+            data->EnableOffsets = data->SharedValues + n;
             data->Store = store;
             data->Kinds = (byte*)NativeMemory.AllocZeroed((nuint)Math.Max(1, n));
-            int perEntity = sizeof(Entity), columns = 1, managed = 0;
+            int perEntity = sizeof(Entity), columns = 1, managed = 0, enableable = 0;
             for (int i = 0; i < n; i++)
             {
                 ComponentTypeInfo info = TypeManager.GetInfo(types[i]);
@@ -92,12 +96,16 @@ namespace ZEngine.Entities
                 data->Kinds[i] = (byte)info.Kind;
                 data->ManagedSlots[i] = info.Kind == ComponentKind.Managed ? managed++ : -1;
                 data->SharedValues[i] = shared[i];
+                data->EnableOffsets[i] = 0;
+                if (info.Enableable) enableable++;
                 perEntity += info.SizeInChunk;
                 if (info.SizeInChunk > 0) columns++;
             }
             data->ManagedCount = managed;
+            data->EnableableCount = enableable;
             int start = Align16(Chunk.HeaderSize + n * sizeof(uint));
-            int capacity = Math.Max(1, (Chunk.Size - start - 16 * columns) / perEntity);
+            // Enableable components take a bit per entity (a row mask holds at most 2048 rows).
+            int capacity = Math.Max(1, Math.Min(2048, (Chunk.Size - start - 16 * (columns + enableable)) * 8 / (perEntity * 8 + enableable)));
             while (true)
             {
                 int at = start;
@@ -108,6 +116,12 @@ namespace ZEngine.Entities
                     int size = data->Sizes[i];
                     data->Offsets[i] = size > 0 ? at : 0;
                     if (size > 0) at = Align16(at + capacity * size);
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    if (!TypeManager.GetInfo(types[i]).Enableable) continue;
+                    data->EnableOffsets[i] = at;
+                    at = Align16(at + (capacity + 63) / 64 * sizeof(ulong));
                 }
                 if (at <= Chunk.Size || capacity == 1) break;
                 capacity--;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using ZEngine.Collections;
 using ZEngine.Collections.LowLevel.Unsafe;
@@ -20,6 +21,11 @@ namespace ZEngine.Entities
         public ComponentType[] All = Array.Empty<ComponentType>();
         public ComponentType[] Any = Array.Empty<ComponentType>();
         public ComponentType[] None = Array.Empty<ComponentType>();
+        // Enableable components: Present matches them enabled or not, Disabled only disabled; Absent excludes the
+        // entities that have them at all (None also takes those whose component is disabled).
+        public ComponentType[] Present = Array.Empty<ComponentType>();
+        public ComponentType[] Disabled = Array.Empty<ComponentType>();
+        public ComponentType[] Absent = Array.Empty<ComponentType>();
         public EntityQueryOptions Options;
     }
 
@@ -28,22 +34,38 @@ namespace ZEngine.Entities
     internal sealed class EntityQueryData
     {
         internal readonly int[] All, Any, None;     // sorted type indices
-        internal readonly int[] Reads, Writes;      // of All and Any, by access mode
+        internal readonly int[] Present, DisabledTypes, Absent;
+        internal readonly int[] Reads, Writes;      // by access mode (enabled bits that the query tests are read)
         internal readonly EntityQueryOptions Options;
         internal readonly List<Archetype> Matching = new();
+        internal EnabledFilter Enabled;             // per entity, when the query involves enableable components
         readonly bool m_IncludeDisabled, m_IncludePrefab;
 
-        internal EntityQueryData(int[] all, int[] any, int[] none, int[] reads, int[] writes, EntityQueryOptions options)
+        internal EntityQueryData(int[] all, int[] any, int[] none, int[] present, int[] disabledTypes, int[] absent, int[] reads, int[] writes, EntityQueryOptions options)
         {
             All = all;
             Any = any;
             None = none;
+            Present = present;
+            DisabledTypes = disabledTypes;
+            Absent = absent;
             Reads = reads;
             Writes = writes;
             Options = options;
             int disabled = TypeManager.GetTypeIndex<Disabled>(), prefab = TypeManager.GetTypeIndex<Prefab>();
-            m_IncludeDisabled = (options & EntityQueryOptions.IncludeDisabledEntities) != 0 || Array.IndexOf(all, disabled) >= 0 || Array.IndexOf(any, disabled) >= 0;
-            m_IncludePrefab = (options & EntityQueryOptions.IncludePrefab) != 0 || Array.IndexOf(all, prefab) >= 0 || Array.IndexOf(any, prefab) >= 0;
+            m_IncludeDisabled = (options & EntityQueryOptions.IncludeDisabledEntities) != 0 || Array.IndexOf(all, disabled) >= 0 || Array.IndexOf(any, disabled) >= 0 || Array.IndexOf(present, disabled) >= 0;
+            m_IncludePrefab = (options & EntityQueryOptions.IncludePrefab) != 0 || Array.IndexOf(all, prefab) >= 0 || Array.IndexOf(any, prefab) >= 0 || Array.IndexOf(present, prefab) >= 0;
+            foreach (int t in all)
+                if (TypeManager.IsEnableable(t)) Enabled.Add(t, EnabledFilter.Enabled);
+            foreach (int t in disabledTypes)
+            {
+                if (!TypeManager.IsEnableable(t)) throw new ArgumentException($"WithDisabled: {TypeManager.GetType(t).Name} is not an IEnableableComponent");
+                Enabled.Add(t, EnabledFilter.Disabled);
+            }
+            foreach (int t in none)
+                if (TypeManager.IsEnableable(t)) Enabled.Add(t, EnabledFilter.None);
+            if (Array.Exists(any, TypeManager.IsEnableable))
+                foreach (int t in any) Enabled.Add(t, TypeManager.IsEnableable(t) ? EnabledFilter.AnyEnableable : EnabledFilter.AnyOther);
         }
 
         internal void TryAdd(Archetype a)
@@ -52,8 +74,15 @@ namespace ZEngine.Entities
             if (a.Prefab && !m_IncludePrefab) return;
             foreach (int t in All)
                 if (!a.Has(t)) return;
-            foreach (int t in None)
+            foreach (int t in Present)
+                if (!a.Has(t)) return;
+            foreach (int t in DisabledTypes)
+                if (!a.Has(t)) return;
+            foreach (int t in Absent)
                 if (a.Has(t)) return;
+            // An enableable WithNone component may be on the entity, disabled.
+            foreach (int t in None)
+                if (a.Has(t) && !TypeManager.IsEnableable(t)) return;
             if (Any.Length > 0)
             {
                 bool any = false;
@@ -64,8 +93,10 @@ namespace ZEngine.Entities
             Matching.Add(a);
         }
 
-        internal bool SameAs(ReadOnlySpan<int> all, ReadOnlySpan<int> any, ReadOnlySpan<int> none, ReadOnlySpan<int> writes, EntityQueryOptions options)
-            => Options == options && all.SequenceEqual(All) && any.SequenceEqual(Any) && none.SequenceEqual(None) && writes.SequenceEqual(Writes);
+        internal bool SameAs(ReadOnlySpan<int> all, ReadOnlySpan<int> any, ReadOnlySpan<int> none, ReadOnlySpan<int> writes, EntityQueryOptions options,
+                             ReadOnlySpan<int> present, ReadOnlySpan<int> disabled, ReadOnlySpan<int> absent)
+            => Options == options && all.SequenceEqual(All) && any.SequenceEqual(Any) && none.SequenceEqual(None) && writes.SequenceEqual(Writes)
+               && present.SequenceEqual(Present) && disabled.SequenceEqual(DisabledTypes) && absent.SequenceEqual(Absent);
     }
 
     // Up to two components whose change makes a chunk pass a change filter (chunks pass when either changed since the
@@ -117,37 +148,68 @@ namespace ZEngine.Entities
         }
     }
 
-    // Walks the non-empty chunks of a query's archetypes that pass a filter.
+    // Walks the chunks of a query's archetypes that pass a filter. With enableable components in the query it skips
+    // the chunks where no entity matches; where only some do, Masked is set and Passes tells which rows. Jobs leave
+    // the bits out (`enabled` false): earlier jobs may still change them, so their runners test them when they run.
     internal unsafe struct ChunkIterator
     {
-        readonly List<Archetype> m_Archetypes;
+        readonly EntityQueryData m_Data;
         readonly ChangeFilter m_Filter;
+        readonly bool m_Enabled;
         int m_Archetype, m_Chunk;
+        MaskWords m_Mask;
+        public bool Masked;
+        public int EntityCount;     // of the current chunk, that match
 
-        public ChunkIterator(EntityQueryData data, ChangeFilter filter)
+        public ChunkIterator(EntityQueryData data, ChangeFilter filter, bool enabled = true)
         {
-            m_Archetypes = data.Matching;
+            m_Data = data;
             m_Filter = filter;
+            m_Enabled = enabled && data.Enabled.Active;
             m_Archetype = 0;
             m_Chunk = -1;
+            Masked = false;
+            EntityCount = 0;
         }
 
         public bool Next(out Chunk* chunk)
         {
-            while (m_Archetype < m_Archetypes.Count)
+            List<Archetype> archetypes = m_Data.Matching;
+            while (m_Archetype < archetypes.Count)
             {
-                Archetype a = m_Archetypes[m_Archetype];
+                Archetype a = archetypes[m_Archetype];
                 if (++m_Chunk < a.ChunkCount && (m_Chunk > 0 || m_Filter.PassesShared(a)))
                 {
                     chunk = a.ChunkAt(m_Chunk);
-                    if (m_Filter.Passes(chunk)) return true;
-                    continue;
+                    if (!m_Filter.Passes(chunk)) continue;
+                    if (!m_Enabled)
+                    {
+                        EntityCount = chunk->Count;
+                        return true;
+                    }
+                    int rows;
+                    fixed (ulong* mask = &m_Mask[0]) rows = m_Data.Enabled.Compute(chunk, mask);
+                    if (rows == 0) continue;
+                    Masked = rows == 2;
+                    fixed (ulong* mask = &m_Mask[0]) EntityCount = Masked ? EnabledFilter.Count(mask, chunk->Count) : chunk->Count;
+                    return true;
                 }
                 m_Archetype++;
                 m_Chunk = -1;
             }
             chunk = null;
             return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool Passes(int row) => !Masked || (m_Mask[row >> 6] & (1UL << row)) != 0;
+
+        [UnscopedRef] public Span<ulong> Mask => m_Mask;
+
+        // The chunk for IJobChunk.Execute: the mask points into this iterator (valid until Next).
+        public ArchetypeChunk ArchetypeChunk(Chunk* c)
+        {
+            fixed (ulong* mask = &m_Mask[0]) return new ArchetypeChunk(c, Masked ? mask : null);
         }
     }
 
@@ -177,11 +239,18 @@ namespace ZEngine.Entities
             foreach (ComponentType t in desc.None) none.Add(t.TypeIndex);
             foreach (ComponentType t in desc.All)
                 if (t.AccessModeType == ComponentType.AccessMode.Exclude) none.Add(t.TypeIndex);
-            return GetOrCreateQueryData(all, any, none, desc.Options);
+            var present = new List<(int, bool)>();
+            foreach (ComponentType t in desc.Present) present.Add((t.TypeIndex, t.AccessModeType == ComponentType.AccessMode.ReadOnly));
+            var disabled = new List<(int, bool)>();
+            foreach (ComponentType t in desc.Disabled) disabled.Add((t.TypeIndex, t.AccessModeType == ComponentType.AccessMode.ReadOnly));
+            var absent = new List<int>();
+            foreach (ComponentType t in desc.Absent) absent.Add(t.TypeIndex);
+            return GetOrCreateQueryData(all, any, none, desc.Options, present, disabled, absent);
         }
 
         // (type, readOnly) pairs; a type both read and written counts as written.
-        internal EntityQueryData GetOrCreateQueryData(List<(int type, bool readOnly)> all, List<(int type, bool readOnly)> any, List<int> none, EntityQueryOptions options)
+        internal EntityQueryData GetOrCreateQueryData(List<(int type, bool readOnly)> all, List<(int type, bool readOnly)> any, List<int> none, EntityQueryOptions options,
+                                                      List<(int type, bool readOnly)> present, List<(int type, bool readOnly)> disabled, List<int> absent)
         {
             CheckAlive();
             static int[] Types(List<(int type, bool readOnly)> l)
@@ -198,20 +267,22 @@ namespace ZEngine.Entities
                     if (n == 0 || sorted[n - 1] != sorted[i]) sorted[n++] = sorted[i];
                 return n == sorted.Length ? sorted : sorted[..n];
             }
-            int[] allTypes = Types(all), anyTypes = Types(any);
-            int[] noneTypes = none.ToArray();
-            Array.Sort(noneTypes);
-            noneTypes = Dedup(noneTypes);
+            static int[] Sorted(List<int> l)
+            {
+                int[] r = l.ToArray();
+                Array.Sort(r);
+                return Dedup(r);
+            }
             var writes = new List<int>();
             foreach (var (t, ro) in all) if (!ro) writes.Add(t);
             foreach (var (t, ro) in any) if (!ro) writes.Add(t);
-            int[] writeTypes = writes.ToArray();
-            Array.Sort(writeTypes);
-            writeTypes = Dedup(writeTypes);
-            return GetOrCreateQueryData(allTypes, anyTypes, noneTypes, writeTypes, options);
+            foreach (var (t, ro) in present) if (!ro) writes.Add(t);
+            foreach (var (t, ro) in disabled) if (!ro) writes.Add(t);
+            return GetOrCreateQueryData(Types(all), Types(any), Sorted(none), Sorted(writes), options, Types(present), Types(disabled), Sorted(absent));
         }
 
-        internal EntityQueryData GetOrCreateQueryData(ReadOnlySpan<int> all, ReadOnlySpan<int> any, ReadOnlySpan<int> none, ReadOnlySpan<int> writes, EntityQueryOptions options)
+        internal EntityQueryData GetOrCreateQueryData(ReadOnlySpan<int> all, ReadOnlySpan<int> any, ReadOnlySpan<int> none, ReadOnlySpan<int> writes, EntityQueryOptions options,
+                                                      ReadOnlySpan<int> present = default, ReadOnlySpan<int> disabled = default, ReadOnlySpan<int> absent = default)
         {
             var h = new HashCode();
             foreach (int t in all) h.Add(t);
@@ -221,20 +292,33 @@ namespace ZEngine.Entities
             foreach (int t in none) h.Add(t);
             h.Add(-3);
             foreach (int t in writes) h.Add(t);
+            h.Add(-4);
+            foreach (int t in present) h.Add(t);
+            h.Add(-5);
+            foreach (int t in disabled) h.Add(t);
+            h.Add(-6);
+            foreach (int t in absent) h.Add(t);
             h.Add((int)options);
             int hash = h.ToHashCode();
             if (m_QueryCache.TryGetValue(hash, out List<EntityQueryData>? list))
             {
                 foreach (EntityQueryData q in list)
-                    if (q.SameAs(all, any, none, writes, options)) return q;
+                    if (q.SameAs(all, any, none, writes, options, present, disabled, absent)) return q;
             }
             else m_QueryCache[hash] = list = new List<EntityQueryData>(1);
             var reads = new List<int>();
-            foreach (int t in all)
-                if (writes.IndexOf(t) < 0) reads.Add(t);
-            foreach (int t in any)
-                if (writes.IndexOf(t) < 0 && !reads.Contains(t)) reads.Add(t);
-            var data = new EntityQueryData(all.ToArray(), any.ToArray(), none.ToArray(), reads.ToArray(), writes.ToArray(), options);
+            static void Read(List<int> reads, ReadOnlySpan<int> writes, ReadOnlySpan<int> types, bool enableableOnly)
+            {
+                foreach (int t in types)
+                    if (writes.IndexOf(t) < 0 && !reads.Contains(t) && (!enableableOnly || TypeManager.IsEnableable(t))) reads.Add(t);
+            }
+            Read(reads, writes, all, false);
+            Read(reads, writes, any, false);
+            Read(reads, writes, present, false);
+            Read(reads, writes, disabled, false);
+            Read(reads, writes, none, true);
+            var data = new EntityQueryData(all.ToArray(), any.ToArray(), none.ToArray(), present.ToArray(), disabled.ToArray(), absent.ToArray(),
+                                           reads.ToArray(), writes.ToArray(), options);
             foreach (Archetype a in m_Archetypes) data.TryAdd(a);
             list.Add(data);
             m_Queries.Add(data);
@@ -314,20 +398,41 @@ namespace ZEngine.Entities
         public void ResetFilter() => m_Filter = default;
         public bool HasFilter() => m_Filter.Active || m_Filter.SharedActive;
 
-        internal ChunkIterator Chunks() => new(m_Data, Filter);
+        // Main-thread iteration. Enabled bits are written by jobs without a structural change: wait for those first.
+        internal ChunkIterator Chunks()
+        {
+            if (m_Data.Enabled.Active) CompleteBitWriters();
+            return new(m_Data, Filter);
+        }
+
+        void CompleteBitWriters()
+        {
+            foreach (int t in m_Data.Reads) m_Manager.m_Deps.CompleteRead(t);
+            foreach (int t in m_Data.Writes) m_Manager.m_Deps.CompleteRead(t);
+        }
 
         public int CalculateEntityCount()
         {
             int n = 0;
             ChunkIterator it = Chunks();
-            while (it.Next(out Chunk* c)) n += c->Count;
+            while (it.Next(out _)) n += it.EntityCount;
             return n;
         }
 
+        // Without change and shared component filters (enableable components still count).
         public int CalculateEntityCountWithoutFiltering()
         {
+            if (m_Data.Enabled.Active) return new EntityQuery(m_Manager, m_Data, null).CalculateEntityCount();
             int n = 0;
             foreach (Archetype a in m_Data.Matching) n += a.EntityCount;
+            return n;
+        }
+
+        // All the chunks of the matching archetypes: the range of IJobChunk's unfilteredChunkIndex.
+        public int CalculateChunkCountWithoutFiltering()
+        {
+            int n = 0;
+            foreach (Archetype a in m_Data.Matching) n += a.ChunkCount;
             return n;
         }
 
@@ -342,12 +447,33 @@ namespace ZEngine.Entities
         public bool IsEmpty => CalculateEntityCount() == 0;
         public bool IsEmptyIgnoreFilter => CalculateEntityCountWithoutFiltering() == 0;
 
-        // Whether the entity's archetype matches (filters aside).
+        // Whether the entity matches (change and shared component filters aside; enableable components count).
         public bool Matches(Entity entity)
         {
             if (!m_Manager.Exists(entity)) return false;
-            Chunk* c = m_Manager.m_Store->Entities[entity.Index].Chunk;
-            return m_Data.Matching.Contains(m_Manager.ArchetypeAt(c->ArchetypeIndex));
+            EntityInChunk loc = m_Manager.m_Store->Entities[entity.Index];
+            if (!m_Data.Matching.Contains(m_Manager.ArchetypeAt(loc.Chunk->ArchetypeIndex))) return false;
+            if (!m_Data.Enabled.Active) return true;
+            CompleteBitWriters();
+            return m_Data.Enabled.Passes(loc.Chunk, loc.IndexInChunk);
+        }
+
+        // Copies the rows of the iterator's chunk that match, `size` bytes each.
+        static void CopyRows(ref ChunkIterator it, Chunk* c, byte* column, byte* array, int size, bool toChunk)
+        {
+            if (!it.Masked)
+            {
+                long bytes = (long)c->Count * size;
+                if (bytes > 0) Buffer.MemoryCopy(toChunk ? array : column, toChunk ? column : array, bytes, bytes);
+                return;
+            }
+            for (int r = 0; r < c->Count; r++)
+            {
+                if (!it.Passes(r)) continue;
+                if (toChunk) Buffer.MemoryCopy(array, column + r * size, size, size);
+                else Buffer.MemoryCopy(column + r * size, array, size, size);
+                array += size;
+            }
         }
 
         public NativeArray<Entity> ToEntityArray(Allocator allocator)
@@ -357,8 +483,8 @@ namespace ZEngine.Entities
             ChunkIterator it = Chunks();
             while (it.Next(out Chunk* c))
             {
-                Buffer.MemoryCopy(Chunk.Entities(c), (Entity*)result.m_Buffer + n, (long)c->Count * sizeof(Entity), (long)c->Count * sizeof(Entity));
-                n += c->Count;
+                CopyRows(ref it, c, (byte*)Chunk.Entities(c), (byte*)((Entity*)result.m_Buffer + n), sizeof(Entity), false);
+                n += it.EntityCount;
             }
             return result;
         }
@@ -374,9 +500,8 @@ namespace ZEngine.Entities
             {
                 int i = c->Archetype->IndexOf(t);
                 if (i < 0) throw new InvalidOperationException($"The query does not require {typeof(T).Name}");
-                long bytes = (long)c->Count * sizeof(T);
-                if (bytes > 0) Buffer.MemoryCopy(Chunk.Column(c, i), (T*)result.m_Buffer + n, bytes, bytes);
-                n += c->Count;
+                CopyRows(ref it, c, Chunk.Column(c, i), (byte*)((T*)result.m_Buffer + n), sizeof(T), false);
+                n += it.EntityCount;
             }
             return result;
         }
@@ -392,10 +517,9 @@ namespace ZEngine.Entities
             {
                 int i = c->Archetype->IndexOf(t);
                 if (i < 0) throw new InvalidOperationException($"The query does not require {typeof(T).Name}");
-                long bytes = (long)c->Count * sizeof(T);
-                if (bytes > 0) Buffer.MemoryCopy((T*)values.m_Buffer + n, Chunk.Column(c, i), bytes, bytes);
+                CopyRows(ref it, c, Chunk.Column(c, i), (byte*)((T*)values.m_Buffer + n), sizeof(T), true);
                 Chunk.ChangeVersions(c)[i] = m_Manager.GlobalSystemVersion;
-                n += c->Count;
+                n += it.EntityCount;
             }
         }
 
@@ -411,7 +535,8 @@ namespace ZEngine.Entities
                 int i = c->Archetype->IndexOf(t);
                 if (i < 0 || c->Archetype->ManagedSlots[i] < 0) throw new InvalidOperationException($"The query does not require {typeof(T).Name}");
                 object?[] objects = m_Manager.ManagedArrays(c)![c->Archetype->ManagedSlots[i]];
-                for (int k = 0; k < c->Count; k++) result[n++] = (T)objects[k]!;
+                for (int k = 0; k < c->Count; k++)
+                    if (it.Passes(k)) result[n++] = (T)objects[k]!;
             }
             return result;
         }
@@ -429,16 +554,17 @@ namespace ZEngine.Entities
 
         Entity Single(string what)
         {
-            Chunk* found = null;
+            Entity found = Entity.Null;
             ChunkIterator it = Chunks();
             while (it.Next(out Chunk* c))
             {
-                if (c->Count == 0) continue;
-                if (found != null || c->Count > 1) throw new InvalidOperationException($"{what}: the query matches more than one entity");
-                found = c;
+                if (it.EntityCount == 0) continue;
+                if (found != Entity.Null || it.EntityCount > 1) throw new InvalidOperationException($"{what}: the query matches more than one entity");
+                for (int r = 0; r < c->Count; r++)
+                    if (it.Passes(r)) { found = Chunk.Entities(c)[r]; break; }
             }
-            if (found == null) throw new InvalidOperationException($"{what}: the query matches no entity");
-            return Chunk.Entities(found)[0];
+            if (found == Entity.Null) throw new InvalidOperationException($"{what}: the query matches no entity");
+            return found;
         }
 
         public Entity GetSingletonEntity() => Single("GetSingletonEntity");
@@ -468,11 +594,17 @@ namespace ZEngine.Entities
         public void AddDependency(JobHandle job) => m_Manager.m_Deps.AddDependency(m_Data.Reads, m_Data.Writes, job);
     }
 
-    // A chunk of a query's entities as seen by IJobChunk and EntityQuery.ToArchetypeChunkArray.
+    // A chunk of a query's entities as seen by IJobChunk and EntityQuery.ToArchetypeChunkArray. When the query
+    // involves enableable components, IJobChunk gets the chunks where some entity matches; iterate the matching rows
+    // with ChunkEntityEnumerator (ToArchetypeChunkArray has no row mask: test the bits with IsComponentEnabled). Size
+    // per-chunk arrays of such jobs by CalculateChunkCountWithoutFiltering: CalculateChunkCount counts the chunks
+    // that match now, before the job's dependencies run.
     public readonly unsafe struct ArchetypeChunk : IEquatable<ArchetypeChunk>
     {
         internal readonly Chunk* m_Chunk;
-        internal ArchetypeChunk(Chunk* chunk) { m_Chunk = chunk; }
+        internal readonly ulong* m_Mask;    // the rows that match, null when all do
+        internal ArchetypeChunk(Chunk* chunk) { m_Chunk = chunk; m_Mask = null; }
+        internal ArchetypeChunk(Chunk* chunk, ulong* mask) { m_Chunk = chunk; m_Mask = mask; }
 
         public int Count => m_Chunk->Count;
         public int Capacity => m_Chunk->Capacity;
@@ -548,6 +680,34 @@ namespace ZEngine.Entities
         }
 
         public T GetSharedComponent<T>(SharedComponentTypeHandle<T> handle, EntityManager entityManager) where T : struct, ISharedComponentData => GetSharedComponent(handle);
+
+        // Enableable components of the chunk's entities (Set marks the component as changed; safe from parallel jobs).
+        public bool IsComponentEnabled<T>(ref ComponentTypeHandle<T> handle, int entityIndexInChunk) where T : unmanaged, IComponentData
+            => EnableBit.Get(EnableBits(handle.m_TypeIndex, false, 0), entityIndexInChunk);
+
+        public void SetComponentEnabled<T>(ref ComponentTypeHandle<T> handle, int entityIndexInChunk, bool value) where T : unmanaged, IComponentData
+        {
+            if (handle.m_IsReadOnly) throw new InvalidOperationException($"ComponentTypeHandle<{typeof(T).Name}> is read-only");
+            EnableBit.SetAtomic(EnableBits(handle.m_TypeIndex, true, handle.m_GlobalSystemVersion), entityIndexInChunk, value);
+        }
+
+        public bool IsComponentEnabled<T>(ref BufferTypeHandle<T> handle, int entityIndexInChunk) where T : unmanaged, IBufferElementData
+            => EnableBit.Get(EnableBits(handle.m_TypeIndex, false, 0), entityIndexInChunk);
+
+        public void SetComponentEnabled<T>(ref BufferTypeHandle<T> handle, int entityIndexInChunk, bool value) where T : unmanaged, IBufferElementData
+        {
+            if (handle.m_IsReadOnly) throw new InvalidOperationException($"BufferTypeHandle<{typeof(T).Name}> is read-only");
+            EnableBit.SetAtomic(EnableBits(handle.m_TypeIndex, true, handle.m_GlobalSystemVersion), entityIndexInChunk, value);
+        }
+
+        ulong* EnableBits(int typeIndex, bool write, uint version)
+        {
+            int i = m_Chunk->Archetype->IndexOf(typeIndex);
+            if (i < 0) throw new ArgumentException($"The chunk has no {TypeManager.GetType(typeIndex).Name}");
+            if (m_Chunk->Archetype->EnableOffsets[i] == 0) throw new InvalidOperationException($"{TypeManager.GetType(typeIndex).Name} is not an IEnableableComponent");
+            if (write) Chunk.ChangeVersions(m_Chunk)[i] = version;
+            return Chunk.EnableBits(m_Chunk, i);
+        }
         public T GetSharedComponentManaged<T>(SharedComponentTypeHandle<T> handle, EntityManager entityManager) where T : struct, ISharedComponentData => GetSharedComponent(handle);
 
         public bool Equals(ArchetypeChunk other) => m_Chunk == other.m_Chunk;

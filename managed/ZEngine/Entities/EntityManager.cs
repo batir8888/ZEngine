@@ -266,6 +266,9 @@ namespace ZEngine.Entities
             a.NotFull.Add((nint)c);
             uint* versions = Chunk.ChangeVersions(c);
             for (int i = 0; i < d->TypeCount; i++) versions[i] = m_Store->GlobalSystemVersion;
+            if (d->EnableableCount > 0)
+                for (int i = 0; i < d->TypeCount; i++)
+                    if (d->EnableOffsets[i] != 0) NativeMemory.Clear(Chunk.EnableBits(c, i), (nuint)((d->Capacity + 63) / 64 * sizeof(ulong)));
             if (d->ManagedCount > 0)
             {
                 var arrays = new object?[d->ManagedCount][];
@@ -327,7 +330,7 @@ namespace ZEngine.Entities
             return c;
         }
 
-        // Zeroes the component memory of rows (buffer headers become empty buffers).
+        // Zeroes the component memory of rows (buffer headers become empty buffers) and enables their components.
         static void ClearRows(Chunk* c, int first, int count)
         {
             ArchetypeData* d = c->Archetype;
@@ -335,6 +338,11 @@ namespace ZEngine.Entities
             {
                 int size = d->Sizes[i];
                 if (size > 0) NativeMemory.Clear(Chunk.Column(c, i) + first * size, (nuint)(count * size));
+                if (d->EnableOffsets[i] != 0)
+                {
+                    ulong* bits = Chunk.EnableBits(c, i);
+                    for (int r = first; r < first + count; r++) bits[r >> 6] |= 1UL << r;
+                }
             }
         }
 
@@ -378,6 +386,14 @@ namespace ZEngine.Entities
             }
             if (managed != null)
                 foreach (object?[] arr in managed) arr[last] = null;
+            if (d->EnableableCount > 0)
+                for (int i = 0; i < d->TypeCount; i++)
+                {
+                    if (d->EnableOffsets[i] == 0) continue;
+                    ulong* bits = Chunk.EnableBits(c, i);
+                    EnableBit.Set(bits, row, EnableBit.Get(bits, last));
+                    EnableBit.Set(bits, last, false);
+                }
             bool wasFull = c->Count == c->Capacity;
             c->Count--;
             a.EntityCount--;
@@ -535,6 +551,8 @@ namespace ZEngine.Entities
                 }
                 else if (d->ManagedSlots[di] >= 0)
                     dm![d->ManagedSlots[di]][toRow] = shared ? sm![s->ManagedSlots[si]][fromRow] : null;
+                if (d->EnableOffsets[di] != 0)
+                    EnableBit.Set(Chunk.EnableBits(to, di), toRow, !shared || EnableBit.Get(Chunk.EnableBits(from, si), fromRow));
                 if (shared) si++;
             }
             for (; si < s->TypeCount; si++) DisposeColumn(from, si, fromRow, sm);
@@ -625,6 +643,8 @@ namespace ZEngine.Entities
                         object? value = sm![s->ManagedSlots[si]][fromRow];
                         dm![d->ManagedSlots[di]][to->IndexInChunk] = value is ICloneable c ? c.Clone() : value;
                     }
+                    if (d->EnableOffsets[di] != 0)
+                        EnableBit.Set(Chunk.EnableBits(to->Chunk, di), to->IndexInChunk, EnableBit.Get(Chunk.EnableBits(from, si), fromRow));
                 }
             }
         }

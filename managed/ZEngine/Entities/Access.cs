@@ -8,7 +8,7 @@ using ZEngine.Collections.LowLevel.Unsafe;
 
 namespace ZEngine.Entities
 {
-    internal enum QueryElementKind : byte { ReadWrite, ReadOnly, Buffer, Entity, Managed }
+    internal enum QueryElementKind : byte { ReadWrite, ReadOnly, Buffer, Entity, Managed, EnabledReadWrite, EnabledReadOnly }
 
     // Implemented by the wrappers a query can yield (RefRW, RefRO, DynamicBuffer): tells the query which component
     // the generic argument stands for without reflection over generic instantiations.
@@ -312,6 +312,27 @@ namespace ZEngine.Entities
             EntityInChunk* loc = m_Store->Entities + entity.Index;
             int i = loc->Chunk->Archetype->IndexOf(m_TypeIndex);
             return i >= 0 && ChangeFilter.DidChange(Chunk.ChangeVersions(loc->Chunk)[i], version);
+        }
+
+        // Enableable components (IEnableableComponent): the entity's bit. Setting it from parallel jobs is safe (atomic).
+        public bool IsComponentEnabled(Entity entity) => EnableBit.Get(Bits(entity, false, out int row), row);
+
+        public void SetComponentEnabled(Entity entity, bool value)
+        {
+            if (m_IsReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
+            EnableBit.SetAtomic(Bits(entity, true, out int row), row, value);
+        }
+
+        ulong* Bits(Entity entity, bool write, out int row)
+        {
+            if (!m_Store->Exists(entity)) throw new ArgumentException($"{entity} does not exist");
+            EntityInChunk* loc = m_Store->Entities + entity.Index;
+            int i = loc->Chunk->Archetype->IndexOf(m_TypeIndex);
+            if (i < 0) throw Missing(entity);
+            if (loc->Chunk->Archetype->EnableOffsets[i] == 0) throw new InvalidOperationException($"{typeof(T).Name} is not an IEnableableComponent");
+            if (write) Chunk.ChangeVersions(loc->Chunk)[i] = m_GlobalSystemVersion;
+            row = loc->IndexInChunk;
+            return Chunk.EnableBits(loc->Chunk, i);
         }
 
         static Exception Missing(Entity entity) => new ArgumentException($"{entity} has no {typeof(T).Name}");

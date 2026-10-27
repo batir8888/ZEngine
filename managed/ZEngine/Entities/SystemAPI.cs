@@ -21,6 +21,8 @@ namespace ZEngine.Entities
         public static DynamicBuffer<T> GetBuffer<T>(Entity entity) where T : unmanaged, IBufferElementData => CurrentManager.GetBuffer<T>(entity);
         public static bool HasBuffer<T>(Entity entity) where T : unmanaged, IBufferElementData => CurrentManager.HasBuffer<T>(entity);
         public static bool Exists(Entity entity) => CurrentManager.Exists(entity);
+        public static bool IsComponentEnabled<T>(Entity entity) => CurrentManager.IsComponentEnabled<T>(entity);
+        public static void SetComponentEnabled<T>(Entity entity, bool value) => CurrentManager.SetComponentEnabled<T>(entity, value);
 
         public static unsafe ComponentLookup<T> GetComponentLookup<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => new(CurrentManager.m_Store, isReadOnly);
         public static unsafe BufferLookup<T> GetBufferLookup<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => new(CurrentManager.m_Store, isReadOnly);
@@ -76,7 +78,12 @@ namespace ZEngine.Entities
         public EntityQueryBuilder WithAny<T1, T2>() => WithAny<T1>().WithAny<T2>();
         public EntityQueryBuilder WithNone<T>() { m_State.AddNone(TypeManager.GetTypeIndex<T>()); return this; }
         public EntityQueryBuilder WithNone<T1, T2>() => WithNone<T1>().WithNone<T2>();
-        public EntityQueryBuilder WithAbsent<T>() => WithNone<T>();
+        public EntityQueryBuilder WithAbsent<T>() { m_State.AddAbsent(TypeManager.GetTypeIndex<T>()); return this; }
+        // Enableable components: the entities that have it, enabled or not / only disabled.
+        public EntityQueryBuilder WithPresent<T>() { m_State.AddPresent(TypeManager.GetTypeIndex<T>(), true); return this; }
+        public EntityQueryBuilder WithPresentRW<T>() { m_State.AddPresent(TypeManager.GetTypeIndex<T>(), false); return this; }
+        public EntityQueryBuilder WithDisabled<T>() { m_State.AddDisabled(TypeManager.GetTypeIndex<T>(), true); return this; }
+        public EntityQueryBuilder WithDisabledRW<T>() { m_State.AddDisabled(TypeManager.GetTypeIndex<T>(), false); return this; }
         public EntityQueryBuilder WithOptions(EntityQueryOptions options) { m_State.Options |= options; return this; }
 
         public EntityQuery Build(ref SystemState state) => state.GetEntityQuery(m_State.Resolve(state.EntityManager));

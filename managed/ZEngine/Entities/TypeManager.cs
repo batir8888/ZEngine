@@ -21,6 +21,7 @@ namespace ZEngine.Entities
         public ComponentKind Kind;
         public int SizeInChunk;     // bytes per entity in the chunk (0 for tags and managed components)
         public int ElementSize;     // buffers: bytes per element
+        public bool Enableable;     // IEnableableComponent (data, tag or buffer)
     }
 
     // Component types by index. Indices are handed out on first use and stay valid for the process, except that the
@@ -42,6 +43,7 @@ namespace ZEngine.Entities
         public static Type GetType(int typeIndex) => GetInfo(typeIndex).Type;
         public static ComponentKind GetKind(int typeIndex) => GetInfo(typeIndex).Kind;
         public static int GetSizeInChunk(int typeIndex) => GetInfo(typeIndex).SizeInChunk;
+        public static bool IsEnableable(int typeIndex) => GetInfo(typeIndex).Enableable;
 
         internal static ComponentTypeInfo GetInfo(int typeIndex)
         {
@@ -86,6 +88,12 @@ namespace ZEngine.Entities
                 info.Kind = ComponentKind.Managed;
             }
             else throw new ArgumentException($"{type.Name} cannot be a component (use a struct or a non-abstract class)");
+            if (typeof(IEnableableComponent).IsAssignableFrom(type))
+            {
+                if (info.Kind is ComponentKind.Managed or ComponentKind.Shared)
+                    throw new ArgumentException($"{type.Name}: only component structs and buffer elements can be enableable");
+                info.Enableable = true;
+            }
 
             if (s_count == s_infos.Length)
             {
@@ -119,7 +127,7 @@ namespace ZEngine.Entities
                     ComponentTypeInfo? info = s_infos[i];
                     if (info == null || info.Type.Assembly == engine || !info.Type.Assembly.IsCollectible) continue;
                     s_byType.Remove(info.Type);
-                    s_infos[i] = new ComponentTypeInfo { Index = i, Type = typeof(UnloadedComponent), Kind = info.Kind, SizeInChunk = info.SizeInChunk, ElementSize = info.ElementSize };
+                    s_infos[i] = new ComponentTypeInfo { Index = i, Type = typeof(UnloadedComponent), Kind = info.Kind, SizeInChunk = info.SizeInChunk, ElementSize = info.ElementSize, Enableable = info.Enableable };
                 }
             }
         }

@@ -1353,6 +1353,31 @@ public class Spawner : MonoBehaviour
 `EqualityComparer<T>.Default` (реализуйте `IEquatable<T>`) и хранятся, пока жив мир. Типичное применение — группировка
 по мешу и материалу для отрисовки, по команде, по уровню детализации.
 
+**Включаемые компоненты.** Компонент-данные, тег или элемент буфера с интерфейсом `IEnableableComponent` можно
+выключить у отдельной сущности без структурного изменения: компонент остаётся на сущности со своим значением, сущность
+не переезжает в другой чанк, а запросы видят её так, будто компонента нет. Новые компоненты включены. Удобно для
+состояний, которые часто переключаются: оглушение, выделение, «нужен пересчёт».
+
+```csharp
+public struct Stunned : IComponentData, IEnableableComponent { public float Time; }
+
+em.SetComponentEnabled<Stunned>(e, true);                              // а также ecb, ComponentLookup, ArchetypeChunk
+foreach (var (t, s) in SystemAPI.Query<RefRW<LocalTransform>, RefRO<Stunned>>()) { }   // только оглушённые
+foreach (var (t, s) in SystemAPI.Query<RefRO<LocalTransform>, EnabledRefRW<Stunned>>())
+    s.ValueRW = false;                                                 // все, у кого компонент есть
+```
+
+`WithAll<T>`, `RefRW<T>`/`RefRO<T>` и `IJobEntity` берут сущности с включённым компонентом, `WithNone<T>` — без
+компонента или с выключенным, `WithDisabled<T>` — только с выключенным, `WithPresent<T>` и `EnabledRefRW<T>` /
+`EnabledRefRO<T>` — с компонентом в любом состоянии, `WithAbsent<T>` — совсем без компонента, `WithAny` учитывает
+включённость. Те же правила у `CalculateEntityCount`, `ToEntityArray`, `ToComponentDataArray`, синглтонов и
+`Matches`. `IJobChunk` получает чанки, где подходит хоть одна сущность; подходящие строки перебирает
+`ChunkEntityEnumerator` (`while (e.NextEntityIndex(out int i))`), а `unfilteredChunkIndex` лежит в пределах
+`CalculateChunkCountWithoutFiltering()`. Флаг переключают `EntityManager.SetComponentEnabled`,
+`ComponentLookup.SetComponentEnabled` и `ArchetypeChunk.SetComponentEnabled` (из параллельных заданий безопасно),
+`ecb.SetComponentEnabled`; переключение отмечает компонент изменённым. Задания проверяют флаги, когда выполняются, так
+что видят переключения из заданий, от которых зависят; запросы в главном потоке сначала дожидаются таких заданий.
+
 **Отрисовка сущностей.** Сущность без GameObject рисуется, если у неё есть разделяемый компонент
 `ZEngine.Rendering.RenderMesh` (`mesh`, `material` — ссылки на ассеты, как у `MeshRenderer`: `"builtin:Cube"` или GUID;
 `layer`, `castShadows`, `receiveShadows`) и `LocalToWorld`:
@@ -1417,8 +1442,7 @@ foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
 сущности, которые двигает задание, с синхронизацией Transform в обе стороны — 1,6 мс; синхронизация 10 000 неподвижных
 объектов — 0,3 мс (30 нс на объект). С оптимизацией Debug (по умолчанию в редакторе) код систем медленнее в 3–5 раз.
 
-**Ограничения.** Нет включаемых компонентов (`IEnableableComponent`), подсцен и запекания в редакторе: бейкеры
-работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
+**Ограничения.** Нет подсцен и запекания в редакторе: бейкеры работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
 Play пересоздаёт миры: сущности без GameObject и данные, добавленные объектам через `AddComponentData`, теряются, а
 объекты с MonoBehaviour-компонентами и бейкерами связываются заново. С NativeAOT ECS не проверялся.
 
