@@ -4,7 +4,7 @@ using ZEngine.Interop;
 
 namespace ZEngine
 {
-    public sealed unsafe class GameObject : Object
+    public sealed unsafe partial class GameObject : Object
     {
         static readonly Dictionary<uint, GameObject> s_cache = new();
         Transform? _transform;

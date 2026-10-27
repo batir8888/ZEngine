@@ -1,0 +1,166 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace ZEngine.Entities
+{
+    // A DynamicBuffer as stored in a chunk: the elements live in their own heap block.
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct BufferHeader
+    {
+        public byte* Pointer;
+        public int Length;
+        public int Capacity;
+    }
+
+    // The layout of an archetype's chunks, in native memory so that jobs can address components without the managed
+    // Archetype object. Arrays have TypeCount entries, in type index order.
+    internal unsafe struct ArchetypeData
+    {
+        public int TypeCount;
+        public int Capacity;        // entities per chunk
+        public int EntityOffset;    // offset of the Entity column from the chunk start
+        public int ManagedCount;
+        public int* Types;
+        public int* Offsets;        // column offset from the chunk start (0 for tags and managed components)
+        public int* Sizes;          // bytes per entity (0 for tags and managed components)
+        public int* ManagedSlots;   // index into the chunk's managed arrays (-1 for unmanaged types)
+        public byte* Kinds;         // ComponentKind
+
+        // Position of a type in the arrays, -1 when the archetype does not have it (types are sorted: binary search).
+        public int IndexOf(int typeIndex)
+        {
+            int lo = 0, hi = TypeCount - 1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                int t = Types[mid];
+                if (t == typeIndex) return mid;
+                if (t < typeIndex) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            return -1;
+        }
+    }
+
+    // Header of a 16 KiB chunk: entities of one archetype as structure-of-arrays. The per-type change versions follow
+    // the header, then the Entity column and one column per component with memory.
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct Chunk
+    {
+        public const int Size = 16 * 1024;
+        public const int HeaderSize = 64;
+
+        public ArchetypeData* Archetype;
+        public int Count;
+        public int Capacity;
+        public int ListIndex;       // position in Archetype.Chunks
+        public int NotFullIndex;    // position in Archetype.NotFull, -1 when full
+        public int ManagedIndex;    // the chunk's managed arrays in the world's ManagedStore, -1 without managed types
+        public int ArchetypeIndex;  // World archetype list position (Archetype.Index)
+
+        public static uint* ChangeVersions(Chunk* c) => (uint*)((byte*)c + HeaderSize);
+        public static Entity* Entities(Chunk* c) => (Entity*)((byte*)c + c->Archetype->EntityOffset);
+        public static byte* Column(Chunk* c, int indexInArchetype) => (byte*)c + c->Archetype->Offsets[indexInArchetype];
+    }
+
+    internal static unsafe class ChunkMemory
+    {
+        static int Align16(int v) => (v + 15) & ~15;
+
+        // Fills in the layout of an archetype with the given sorted types.
+        internal static ArchetypeData* CreateLayout(int[] types)
+        {
+            int n = types.Length;
+            var data = (ArchetypeData*)NativeMemory.AllocZeroed((nuint)sizeof(ArchetypeData));
+            data->TypeCount = n;
+            data->Types = (int*)NativeMemory.Alloc((nuint)Math.Max(1, n * 4 * sizeof(int)));
+            data->Offsets = data->Types + n;
+            data->Sizes = data->Offsets + n;
+            data->ManagedSlots = data->Sizes + n;
+            data->Kinds = (byte*)NativeMemory.AllocZeroed((nuint)Math.Max(1, n));
+            int perEntity = sizeof(Entity), columns = 1, managed = 0;
+            for (int i = 0; i < n; i++)
+            {
+                ComponentTypeInfo info = TypeManager.GetInfo(types[i]);
+                data->Types[i] = types[i];
+                data->Sizes[i] = info.SizeInChunk;
+                data->Kinds[i] = (byte)info.Kind;
+                data->ManagedSlots[i] = info.Kind == ComponentKind.Managed ? managed++ : -1;
+                perEntity += info.SizeInChunk;
+                if (info.SizeInChunk > 0) columns++;
+            }
+            data->ManagedCount = managed;
+            int start = Align16(Chunk.HeaderSize + n * sizeof(uint));
+            int capacity = Math.Max(1, (Chunk.Size - start - 16 * columns) / perEntity);
+            while (true)
+            {
+                int at = start;
+                data->EntityOffset = at;
+                at = Align16(at + capacity * sizeof(Entity));
+                for (int i = 0; i < n; i++)
+                {
+                    int size = data->Sizes[i];
+                    data->Offsets[i] = size > 0 ? at : 0;
+                    if (size > 0) at = Align16(at + capacity * size);
+                }
+                if (at <= Chunk.Size || capacity == 1) break;
+                capacity--;
+            }
+            data->Capacity = capacity;
+            return data;
+        }
+
+        internal static void FreeLayout(ArchetypeData* data)
+        {
+            NativeMemory.Free(data->Types);
+            NativeMemory.Free(data->Kinds);
+            NativeMemory.Free(data);
+        }
+
+        internal static Chunk* Allocate() => (Chunk*)NativeMemory.AlignedAlloc(Chunk.Size, 64);
+        internal static void Free(Chunk* c) => NativeMemory.AlignedFree(c);
+    }
+
+    // The entities that have exactly one set of component types.
+    internal sealed unsafe class Archetype
+    {
+        public readonly int Index;
+        public readonly int[] Types;    // sorted type indices
+        public readonly ArchetypeData* Data;
+        public readonly List<nint> Chunks = new();
+        public readonly List<nint> NotFull = new();
+        public readonly bool Disabled, Prefab;
+        public readonly bool HasBuffers, HasManaged;
+        public int EntityCount;
+        public readonly Dictionary<int, Archetype> AddEdges = new(), RemoveEdges = new();
+
+        public Archetype(int index, int[] types)
+        {
+            Index = index;
+            Types = types;
+            Data = ChunkMemory.CreateLayout(types);
+            int disabled = TypeManager.GetTypeIndex<Disabled>(), prefab = TypeManager.GetTypeIndex<Prefab>();
+            foreach (int t in types)
+            {
+                if (t == disabled) Disabled = true;
+                if (t == prefab) Prefab = true;
+                ComponentKind k = TypeManager.GetKind(t);
+                if (k == ComponentKind.Buffer) HasBuffers = true;
+                if (k == ComponentKind.Managed) HasManaged = true;
+            }
+        }
+
+        public int ChunkCount => Chunks.Count;
+        public Chunk* ChunkAt(int i) => (Chunk*)Chunks[i];
+
+        public bool Has(int typeIndex) => Array.BinarySearch(Types, typeIndex) >= 0;
+
+        public override string ToString()
+        {
+            var names = new string[Types.Length];
+            for (int i = 0; i < names.Length; i++) names[i] = TypeManager.GetType(Types[i]).Name;
+            return $"Archetype({string.Join(", ", names)})";
+        }
+    }
+}

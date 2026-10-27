@@ -630,6 +630,63 @@ unsafe extern "C" fn tf_get_lossy_scale(go: u32, out: *mut f32) {
         }
     })
 }
+/// Bulk read for the ECS: `n` objects, 8 floats and one state byte each (see `NativeApi::tf_read_many`).
+unsafe extern "C" fn tf_read_many(ids: *const u32, n: i32, out: *mut f32, state: *mut u8) {
+    bridge("tf_read_many", (), |e| {
+        if n <= 0 {
+            return;
+        }
+        // SAFETY: the caller passes n ids, 8n floats and n state bytes.
+        let (ids, out, state) = unsafe {
+            (
+                std::slice::from_raw_parts(ids, n as usize),
+                std::slice::from_raw_parts_mut(out.cast::<[f32; 8]>(), n as usize),
+                std::slice::from_raw_parts_mut(state, n as usize),
+            )
+        };
+        let s = e.scene().borrow();
+        for ((&go, o), st) in ids.iter().zip(out.iter_mut()).zip(state.iter_mut()) {
+            if !s.is_alive(go) {
+                *st = 0;
+                continue;
+            }
+            *st = if s.active_in_hierarchy(go) { 1 } else { 2 };
+            let p = s.position(go);
+            let q = s.rotation(go);
+            *o = [p.x, p.y, p.z, s.lossy_scale(go).x, q.x, q.y, q.z, q.w];
+        }
+    })
+}
+/// Bulk write for the ECS (see `NativeApi::tf_write_many`); dead objects are skipped.
+unsafe extern "C" fn tf_write_many(ids: *const u32, n: i32, data: *const f32) {
+    bridge("tf_write_many", (), |e| {
+        if n <= 0 {
+            return;
+        }
+        // SAFETY: the caller passes n ids and 8n floats.
+        let (ids, data) = unsafe {
+            (
+                std::slice::from_raw_parts(ids, n as usize),
+                std::slice::from_raw_parts(data.cast::<[f32; 8]>(), n as usize),
+            )
+        };
+        let mut s = e.scene().borrow_mut();
+        for (&go, d) in ids.iter().zip(data) {
+            if !s.is_alive(go) {
+                continue;
+            }
+            s.set_position(go, Vec3::new(d[0], d[1], d[2]));
+            s.set_rotation(go, Quat::new(d[4], d[5], d[6], d[7]).normalized());
+            // The world scale carries bit noise from the rotation: only a real change rescales (and so rebuilds
+            // physics bodies).
+            let old = s.lossy_scale(go).x;
+            if (d[3] - old).abs() > old.abs() * 1e-5 {
+                let mut t = s.transform_mut(go);
+                t.local_scale = if old != 0.0 { t.local_scale * (d[3] / old) } else { Vec3::new(d[3], d[3], d[3]) };
+            }
+        }
+    })
+}
 unsafe extern "C" fn tf_get_parent(go: u32) -> u32 {
     bridge("tf_get_parent", 0, |e| with_go(e, go, |s| s.transform(go).parent()).flatten().unwrap_or(0))
 }
@@ -725,6 +782,8 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.tf_get_local_scale = Some(tf_get_local_scale);
     a.tf_set_local_scale = Some(tf_set_local_scale);
     a.tf_get_lossy_scale = Some(tf_get_lossy_scale);
+    a.tf_read_many = Some(tf_read_many);
+    a.tf_write_many = Some(tf_write_many);
     a.tf_get_parent = Some(tf_get_parent);
     a.tf_set_parent = Some(tf_set_parent);
     a.tf_child_count = Some(tf_child_count);

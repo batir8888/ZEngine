@@ -1,0 +1,315 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+
+namespace ZEngine.Entities
+{
+    // Entities and the systems that work on them. In Play mode the default world (DefaultGameObjectInjectionWorld) is
+    // created on first use with every system of the project and updated by the engine's frame loop; GameObjects that
+    // become entities live in it.
+    public sealed class World : IDisposable
+    {
+        static readonly List<World> s_All = new();
+        public static IReadOnlyList<World> All => s_All;
+        internal static World? s_Default;
+
+        // The world of GameObject entities and of the engine's frame loop. In Play mode it is created with every system
+        // of the project on first use (or on the first frame when the project has systems).
+        public static World? DefaultGameObjectInjectionWorld
+        {
+            get
+            {
+                if (s_Default is not { IsCreated: true }) s_Default = EntitiesRuntime.CreateDefaultWorld() ?? s_Default;
+                return s_Default is { IsCreated: true } ? s_Default : null;
+            }
+            set => s_Default = value;
+        }
+
+        public string Name { get; }
+        public EntityManager EntityManager { get; }
+        public bool IsCreated { get; private set; } = true;
+        public WorldUnmanaged Unmanaged => new(this);
+        internal TimeData m_Time;
+        public TimeData Time => m_Time;
+
+        readonly List<SystemState> m_Systems = new();
+        readonly Dictionary<int, SystemState> m_ById = new();
+        readonly Dictionary<Type, SystemState> m_ByType = new();
+        int m_NextId = 1;
+
+        public World(string name)
+        {
+            Name = name;
+            EntityManager = new EntityManager(this);
+            s_All.Add(this);
+        }
+
+        public override string ToString() => Name;
+
+        public void SetTime(TimeData time) => m_Time = time;
+
+        public IReadOnlyList<SystemState> Systems => m_Systems;
+
+        // ---- creating and finding systems -----------------------------------------------------------------------------
+
+        public T CreateSystemManaged<T>() where T : SystemBase => (T)CreateState(typeof(T)).m_Managed!;
+        public SystemBase CreateSystemManaged(Type type) => CreateState(type).m_Managed ?? throw new ArgumentException($"{type.Name} is not a SystemBase");
+        public SystemHandle CreateSystem<T>() where T : struct, ISystem => CreateState(typeof(T)).SystemHandle;
+        public SystemHandle CreateSystem(Type type) => CreateState(type).SystemHandle;
+
+        public T? GetExistingSystemManaged<T>() where T : SystemBase => m_ByType.TryGetValue(typeof(T), out SystemState? s) ? (T?)s.m_Managed : null;
+        public SystemBase? GetExistingSystemManaged(Type type) => m_ByType.TryGetValue(type, out SystemState? s) ? s.m_Managed : null;
+        public T GetOrCreateSystemManaged<T>() where T : SystemBase => GetExistingSystemManaged<T>() ?? CreateSystemManaged<T>();
+        public SystemBase GetOrCreateSystemManaged(Type type) => GetExistingSystemManaged(type) ?? CreateSystemManaged(type);
+
+        public SystemHandle GetExistingSystem<T>() => GetExistingSystem(typeof(T));
+        public SystemHandle GetExistingSystem(Type type) => m_ByType.TryGetValue(type, out SystemState? s) ? s.SystemHandle : SystemHandle.Null;
+        public SystemHandle GetOrCreateSystem<T>() => GetOrCreateSystem(typeof(T));
+        public SystemHandle GetOrCreateSystem(Type type) => m_ByType.TryGetValue(type, out SystemState? s) ? s.SystemHandle : CreateState(type).SystemHandle;
+
+        // The state of a system (for ISystem structs: their data is the boxed struct, see GetSystem).
+        public SystemState GetSystemState(SystemHandle system) => StateOf(system);
+
+        // The current value of an ISystem struct (a copy).
+        public T GetSystem<T>(SystemHandle system) where T : struct, ISystem => (T)StateOf(system).m_Struct!;
+
+        internal SystemState StateOf(SystemHandle h)
+        {
+            if (h.m_World != this || !m_ById.TryGetValue(h.m_Id, out SystemState? s)) throw new ArgumentException("The system does not exist in this world");
+            return s;
+        }
+
+        SystemState CreateState(Type type)
+        {
+            CheckCreated();
+            var s = new SystemState(this, type, m_NextId++);
+            if (typeof(SystemBase).IsAssignableFrom(type) && !type.IsAbstract)
+            {
+                var system = (SystemBase)Activator.CreateInstance(type, nonPublic: true)!;
+                system.m_State = s;
+                s.m_Managed = system;
+            }
+            else if (type.IsValueType && typeof(ISystem).IsAssignableFrom(type))
+                s.m_Struct = (ISystem)Activator.CreateInstance(type)!;
+            else throw new ArgumentException($"{type.Name} is neither a SystemBase class nor an ISystem struct");
+            m_Systems.Add(s);
+            m_ById[s.SystemHandle.m_Id] = s;
+            m_ByType.TryAdd(type, s);
+            Invoke(s, Callback.Create);
+            s.m_Created = true;
+            return s;
+        }
+
+        public void DestroySystemManaged(SystemBase system) => DestroySystem(system.SystemHandle);
+
+        public void DestroySystem(SystemHandle system)
+        {
+            SystemState s = StateOf(system);
+            foreach (SystemState g in m_Systems)
+                if (g.m_Managed is ComponentSystemGroup group) group.m_Systems.Remove(s);
+            Destroy(s);
+            m_Systems.Remove(s);
+            m_ById.Remove(s.SystemHandle.m_Id);
+            if (m_ByType.TryGetValue(s.SystemType, out SystemState? first) && first == s)
+            {
+                m_ByType.Remove(s.SystemType);
+                foreach (SystemState other in m_Systems)
+                    if (other.SystemType == s.SystemType) { m_ByType[s.SystemType] = other; break; }
+            }
+        }
+
+        void Destroy(SystemState s)
+        {
+            s.Dependency.Complete();
+            if (s.m_Running)
+            {
+                s.m_Running = false;
+                Invoke(s, Callback.Stop);
+            }
+            Invoke(s, Callback.Destroy);
+        }
+
+        // ---- updating -----------------------------------------------------------------------------------------------
+
+        enum Callback { Create, Start, Update, Stop, Destroy }
+
+        void Invoke(SystemState s, Callback what)
+        {
+            SystemState? previous = SystemState.Current;
+            SystemState.Current = s;
+            try
+            {
+                if (s.m_Managed is { } m)
+                {
+                    switch (what)
+                    {
+                        case Callback.Create: m.InvokeCreate(); break;
+                        case Callback.Start: m.InvokeStartRunning(); break;
+                        case Callback.Update: m.InvokeUpdate(); break;
+                        case Callback.Stop: m.InvokeStopRunning(); break;
+                        case Callback.Destroy: m.InvokeDestroy(); break;
+                    }
+                }
+                else if (s.m_Struct is { } st)
+                {
+                    SystemState state = s;
+                    switch (what)
+                    {
+                        case Callback.Create: st.OnCreate(ref state); break;
+                        case Callback.Start: (st as ISystemStartStop)?.OnStartRunning(ref state); break;
+                        case Callback.Update: st.OnUpdate(ref state); break;
+                        case Callback.Stop: (st as ISystemStartStop)?.OnStopRunning(ref state); break;
+                        case Callback.Destroy: st.OnDestroy(ref state); break;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+            }
+            finally
+            {
+                SystemState.Current = previous;
+            }
+        }
+
+        internal void UpdateSystem(SystemState s)
+        {
+            if (!IsCreated || !s.m_Created) return;
+            bool run = s.Enabled && (s.m_Managed?.ShouldRunSystem() ?? s.ShouldRunSystem());
+            if (!run)
+            {
+                if (s.m_Running)
+                {
+                    s.m_Running = false;
+                    Invoke(s, Callback.Stop);
+                }
+                return;
+            }
+            if (!s.m_Running)
+            {
+                s.m_Running = true;
+                Invoke(s, Callback.Start);
+            }
+            EntityManager.BumpGlobalSystemVersion();
+            s.Dependency = default;
+            Invoke(s, Callback.Update);
+            s.LastSystemVersion = EntityManager.GlobalSystemVersion;
+        }
+
+        // Updates the initialization, simulation and presentation groups (the fixed step group is the engine's).
+        public void Update()
+        {
+            foreach (Type root in new[] { typeof(InitializationSystemGroup), typeof(SimulationSystemGroup), typeof(PresentationSystemGroup) })
+                GetExistingSystemManaged(root)?.Update();
+        }
+
+        void CheckCreated()
+        {
+            if (!IsCreated) throw new ObjectDisposedException(Name, "The world was disposed");
+        }
+
+        public void Dispose()
+        {
+            if (!IsCreated) return;
+            Companions.OnWorldDisposing(this);
+            EntityManager.CompleteAllTrackedJobs();
+            for (int i = m_Systems.Count - 1; i >= 0; i--) Destroy(m_Systems[i]);
+            m_Systems.Clear();
+            m_ById.Clear();
+            m_ByType.Clear();
+            EntityManager.Dispose();
+            IsCreated = false;
+            s_All.Remove(this);
+            if (s_Default == this) s_Default = null;
+        }
+
+        internal static void DisposeAll()
+        {
+            for (int i = s_All.Count - 1; i >= 0; i--)
+            {
+                try { s_All[i].Dispose(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+        }
+    }
+
+    // Replaces the default world setup: return true after creating the world yourself (set
+    // World.DefaultGameObjectInjectionWorld to make it the one GameObjects and the frame loop use).
+    public interface ICustomBootstrap
+    {
+        bool Initialize(string defaultWorldName);
+    }
+
+    public static class DefaultWorldInitialization
+    {
+        public static World Initialize(string defaultWorldName, bool editorWorld = false)
+        {
+            foreach (Type t in ProjectTypes())
+            {
+                if (t.IsAbstract || t.IsInterface || !typeof(ICustomBootstrap).IsAssignableFrom(t) || t.IsGenericTypeDefinition) continue;
+                var bootstrap = (ICustomBootstrap)Activator.CreateInstance(t, nonPublic: true)!;
+                if (bootstrap.Initialize(defaultWorldName))
+                    return World.DefaultGameObjectInjectionWorld ?? throw new InvalidOperationException($"{t.Name}.Initialize did not set World.DefaultGameObjectInjectionWorld");
+            }
+            var world = new World(defaultWorldName);
+            World.DefaultGameObjectInjectionWorld = world;
+            AddSystemsToRootLevelSystemGroups(world, GetAllSystems());
+            return world;
+        }
+
+        static IEnumerable<Type> ProjectTypes()
+        {
+            Type[] engine;
+            try { engine = typeof(World).Assembly.GetTypes(); }
+            catch (ReflectionTypeLoadException e) { engine = e.Types.Where(t => t != null).ToArray()!; }
+            foreach (Type t in engine) yield return t;
+            foreach (Assembly asm in ScriptHost.Assemblies)
+            {
+                Type[] types;
+                try { types = asm.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray()!; }
+                foreach (Type t in types) yield return t;
+            }
+        }
+
+        static bool IsSystem(Type t) =>
+            !t.IsAbstract && !t.IsGenericTypeDefinition && !t.ContainsGenericParameters &&
+            ((t.IsClass && typeof(SystemBase).IsAssignableFrom(t)) || (t.IsValueType && typeof(ISystem).IsAssignableFrom(t)));
+
+        // Every system of the engine and the project's scripts, except [DisableAutoCreation] ones.
+        public static IReadOnlyList<Type> GetAllSystems()
+        {
+            var list = new List<Type>();
+            foreach (Type t in ProjectTypes())
+                if (IsSystem(t) && !t.IsDefined(typeof(DisableAutoCreationAttribute), false)) list.Add(t);
+            return list;
+        }
+
+        // Creates the root groups and the systems, puts every system into its [UpdateInGroup] group (default:
+        // SimulationSystemGroup) and sorts the groups.
+        public static void AddSystemsToRootLevelSystemGroups(World world, IEnumerable<Type> systems)
+        {
+            Type[] roots = { typeof(InitializationSystemGroup), typeof(FixedStepSimulationSystemGroup), typeof(SimulationSystemGroup), typeof(PresentationSystemGroup) };
+            foreach (Type r in roots) world.GetOrCreateSystemManaged(r);
+            var created = new List<SystemHandle>();
+            foreach (Type t in systems)
+                if (Array.IndexOf(roots, t) < 0) created.Add(world.GetOrCreateSystem(t));
+            foreach (SystemHandle h in created)
+            {
+                SystemState s = world.StateOf(h);
+                Type groupType = s.SystemType.GetCustomAttribute<UpdateInGroupAttribute>(true)?.GroupType ?? typeof(SimulationSystemGroup);
+                if (!typeof(ComponentSystemGroup).IsAssignableFrom(groupType))
+                {
+                    Debug.LogError($"{s.SystemType.Name}: [UpdateInGroup({groupType.Name})] is not a ComponentSystemGroup");
+                    continue;
+                }
+                var group = (ComponentSystemGroup)world.GetOrCreateSystemManaged(groupType);
+                group.AddSystemToUpdateList(s);
+            }
+            foreach (SystemState s in world.Systems)
+                if (s.m_Managed is ComponentSystemGroup g) g.SortSystems();
+        }
+    }
+}

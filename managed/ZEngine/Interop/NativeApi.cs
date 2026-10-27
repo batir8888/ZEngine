@@ -140,6 +140,10 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<int, void> HttpRelease;
         public delegate* unmanaged[Cdecl]<byte*, int, int*, byte*, int, int> DecodeImage;
         public delegate* unmanaged[Cdecl]<int, byte*, byte*, int*, int, float*, int, void*, int, int*, int> ComputeCall;
+
+        // transforms in bulk (ECS GameObject sync): 8 floats per object, laid out like LocalTransform
+        public delegate* unmanaged[Cdecl]<uint*, int, float*, byte*, void> TfReadMany;
+        public delegate* unmanaged[Cdecl]<uint*, int, float*, void> TfWriteMany;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

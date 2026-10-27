@@ -341,6 +341,7 @@ namespace ZEngine
             if (s_byComp.TryGetValue(compId, out ScriptInstance? previous)) UnindexByObject(previous);
             s_byComp[compId] = inst;
             IndexByObject(inst);
+            Entities.Companions.OnScriptCreated(mb);
             return GCHandle.ToIntPtr(GCHandle.Alloc(inst));
         }
 
@@ -492,6 +493,7 @@ namespace ZEngine
                 inst.Coroutines.Clear();
                 if (s_byComp.TryGetValue(inst.Target.id, out ScriptInstance? current) && current == inst) s_byComp.Remove(inst.Target.id);
                 UnindexByObject(inst);
+                Entities.Companions.OnScriptDestroyed(inst.Target);
                 inst.Target.instance = null;
             }
             h.Free();

@@ -307,6 +307,87 @@ public class BenchGetComponent : MonoBehaviour
 }
 "#;
 
+const BENCH_ECS_CS: &str = r#"using ZEngine;
+using ZEngine.Collections;
+using ZEngine.Entities;
+using ZEngine.Transforms;
+
+public struct BenchVel : IComponentData { public float3 Value; }
+public struct BenchVelLoop : IComponentData { public float3 Value; }
+
+public struct BenchMoveJob : IJobEntity<RefRW<LocalTransform>, RefRO<BenchVel>>
+{
+    public float Dt;
+    public void Execute(RefRW<LocalTransform> t, RefRO<BenchVel> v) => t.ValueRW.Position += v.ValueRO.Value * Dt;
+}
+
+public struct BenchJobSystem : ISystem
+{
+    public void OnUpdate(ref SystemState state)
+    {
+        state.Dependency = SystemAPI.Query<RefRW<LocalTransform>, RefRO<BenchVel>>()
+            .ScheduleParallel(new BenchMoveJob { Dt = SystemAPI.Time.DeltaTime }, state.Dependency);
+    }
+}
+
+public struct BenchLoopSystem : ISystem
+{
+    public void OnUpdate(ref SystemState state)
+    {
+        float dt = SystemAPI.Time.DeltaTime;
+        foreach (var (t, v) in SystemAPI.Query<RefRW<LocalTransform>, RefRO<BenchVelLoop>>())
+            t.ValueRW.Position += v.ValueRO.Value * dt;
+    }
+}
+
+public class BenchMono : MonoBehaviour
+{
+    public float3 velocity = new float3(1f, 0f, 0f);
+    void Update() => transform.position += velocity * Time.deltaTime;
+}
+
+public class BenchSpawnJobs : MonoBehaviour
+{
+    protected virtual bool Jobs => true;
+    void Start()
+    {
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        var archetype = Jobs ? em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(BenchVel))
+                             : em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(BenchVelLoop));
+        var all = new NativeArray<Entity>(100000, Allocator.Temp);
+        em.CreateEntity(archetype, all);
+        for (int i = 0; i < all.Length; i++)
+        {
+            em.SetComponentData(all[i], LocalTransform.FromPosition(new float3(i % 300, 0f, i / 300)));
+            if (Jobs) em.SetComponentData(all[i], new BenchVel { Value = new float3(1f, 0f, 0f) });
+            else em.SetComponentData(all[i], new BenchVelLoop { Value = new float3(1f, 0f, 0f) });
+        }
+        all.Dispose();
+    }
+}
+
+public class BenchSpawnLoop : BenchSpawnJobs
+{
+    protected override bool Jobs => false;
+}
+
+public class BenchSpawnMono : MonoBehaviour
+{
+    void Start()
+    {
+        for (int i = 0; i < 10000; i++) new GameObject("M" + i).AddComponent<BenchMono>();
+    }
+}
+
+public class BenchSpawnLinked : MonoBehaviour
+{
+    void Start()
+    {
+        for (int i = 0; i < 10000; i++) new GameObject("L" + i).AddComponentData(new BenchVel { Value = new float3(1f, 0f, 0f) });
+    }
+}
+"#;
+
 fn add_script(engine: &Engine, name: &str, ty: &str) -> zengine_core::ObjectId {
     let mut s = engine.scene().borrow_mut();
     let go = s.create(name, None);
@@ -431,6 +512,37 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
         (tick_with_order("BenchGetComponent", true) - empty) * 1000.0 / 1000.0,
         "us/call",
     );
+
+    // The ECS, added last so that its systems don't run in the ticks above: moving 100k entities by a parallel
+    // IJobEntity and by a main-thread foreach, against 10k GameObjects moved by MonoBehaviour.Update and 10k
+    // GameObject entities moved by the job (their transforms synced both ways). Each minus the tick of the empty
+    // scene. Scripts are compiled for debugging in the editor, so the per-entity code is not optimized here (a player
+    // build is).
+    common::write(&scripts.join("BenchEcs.cs"), BENCH_ECS_CS);
+    assert!(engine.rebuild_scripts(), "{}", engine.script_diagnostics());
+    // Warmed up for half a second: tiered JIT promotes the hot engine code (LocalToWorld, the sync) after a delay.
+    let tick_with = |ty: &str| {
+        engine.new_scene("Ecs");
+        add_script(&engine, "Ecs", ty);
+        assert!(engine.enter_play());
+        let warm = Instant::now();
+        while warm.elapsed().as_secs_f64() < 0.5 {
+            engine.tick(dt);
+        }
+        let t0 = Instant::now();
+        const N: i32 = 100;
+        for _ in 0..N {
+            engine.tick(dt);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / N as f64;
+        engine.exit_play();
+        ms
+    };
+    let empty = tick_with("BenchEmpty");
+    r.record("entities.job100k", tick_with("BenchSpawnJobs") - empty, "ms/tick");
+    r.record("entities.foreach100k", tick_with("BenchSpawnLoop") - empty, "ms/tick");
+    r.record("entities.mono10k", tick_with("BenchSpawnMono") - empty, "ms/tick");
+    r.record("entities.linked10k", tick_with("BenchSpawnLinked") - empty, "ms/tick");
     engine.shutdown();
 }
 
@@ -479,7 +591,7 @@ fn micro_benchmarks() {
     bench_scripts(&mut r, tmp.path());
     bench_recorder();
     // Differences between two timings (the cost of one part of a tick) only have to be finite.
-    const DIFFERENCES: [&str; 7] = [
+    const DIFFERENCES: [&str; 11] = [
         "scripts.debugLog",
         "scripts.sendMessage",
         "scripts.transformPosition",
@@ -487,6 +599,10 @@ fn micro_benchmarks() {
         "scripts.getComponentPastScript",
         "scripts.managedAllocPerTick",
         "scripts.gen0PerKTicks",
+        "entities.job100k",
+        "entities.foreach100k",
+        "entities.mono10k",
+        "entities.linked10k",
     ];
     for (name, v) in &r.0 {
         let x = v["value"].as_f64().unwrap();

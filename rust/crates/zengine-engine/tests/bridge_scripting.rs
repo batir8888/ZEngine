@@ -236,6 +236,7 @@ fn scripts_through_the_bridge() {
     audio(&engine, &root);
     component_lookup(&engine, &root);
     jobs_and_burst(&engine, &root);
+    entities(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
     cameras(&engine, &root);
@@ -2528,6 +2529,261 @@ public struct BurstBroken : IJob
     assert!(diags.contains("BC1001") && diags.contains("BurstBroken.Execute"), "{diags}");
     std::fs::remove_file(root.join("Assets/Scripts/BurstBroken.cs")).unwrap();
     std::fs::remove_file(root.join("Assets/Scripts/JobsProbe.cs")).unwrap();
+    rebuild(e);
+}
+
+const ECS_PROBE_CS: &str = r#"using System;
+using ZEngine;
+using ZEngine.Collections;
+using ZEngine.Entities;
+using ZEngine.Jobs;
+using ZEngine.Transforms;
+using ZEngine.Burst;
+
+public struct Velocity : IComponentData { public float3 Value; }
+public struct Lifetime : IComponentData { public int Frames; }
+public struct Rise : IComponentData { public float Speed; }
+public struct Range : IComponentData { public float Value; }
+public struct Hit : IBufferElementData { public int Value; }
+
+[BurstCompile]
+public struct DriftJob : IJobEntity<RefRW<LocalTransform>, RefRO<Velocity>>
+{
+    public float Dt;
+    public void Execute(RefRW<LocalTransform> t, RefRO<Velocity> v) => t.ValueRW.Position += v.ValueRO.Value * Dt;
+}
+
+public struct DriftSystem : ISystem
+{
+    public void OnUpdate(ref SystemState state)
+    {
+        state.Dependency = SystemAPI.Query<RefRW<LocalTransform>, RefRO<Velocity>>()
+            .ScheduleParallel(new DriftJob { Dt = SystemAPI.Time.DeltaTime }, state.Dependency);
+    }
+}
+
+// Entities whose time is up are destroyed by the end-of-simulation command buffer.
+[UpdateAfter(typeof(DriftSystem))]
+public struct LifetimeSystem : ISystem
+{
+    public void OnUpdate(ref SystemState state)
+    {
+        var ecb = SystemAPI.GetSingleton<EndSimulationEntityCommandBufferSystem.Singleton>().CreateCommandBuffer(state.WorldUnmanaged);
+        foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
+            if (--life.ValueRW.Frames <= 0) ecb.DestroyEntity(e);
+    }
+}
+
+// Moves GameObjects through their entities.
+public class RiseSystem : SystemBase
+{
+    protected override void OnUpdate()
+    {
+        float dt = SystemAPI.Time.DeltaTime;
+        foreach (var (t, r) in SystemAPI.Query<RefRW<LocalTransform>, RefRO<Rise>>())
+            t.ValueRW.Position.y += r.ValueRO.Speed * dt;
+    }
+}
+
+// A MonoBehaviour that is a component of its GameObject's entity.
+public class Health : MonoBehaviour, IComponentData
+{
+    public int hp = 10;
+}
+
+public class DamageSystem : SystemBase
+{
+    protected override void OnUpdate()
+    {
+        foreach (Health h in SystemAPI.Query<Health>()) h.hp--;
+    }
+}
+
+public class Turret : MonoBehaviour
+{
+    public float range = 7f;
+}
+
+public class TurretBaker : Baker<Turret>
+{
+    public override void Bake(Turret authoring)
+    {
+        Entity e = GetEntity(TransformUsageFlags.Dynamic);
+        AddComponent(e, new Range { Value = authoring.range });
+        AddBuffer<Hit>(e).Add(new Hit { Value = 3 });
+    }
+}
+
+public struct CountJob : IJobChunk
+{
+    [ReadOnly] public ComponentTypeHandle<Velocity> Velocities;
+    public NativeArray<float> Sums;
+    public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex)
+    {
+        NativeArray<Velocity> v = chunk.GetNativeArray(ref Velocities);
+        float s = 0f;
+        for (int i = 0; i < chunk.Count; i++) s += v[i].Value.x;
+        Sums[unfilteredChunkIndex] = s;
+    }
+}
+
+public class EcsProbe : MonoBehaviour
+{
+    int frame;
+    EntityManager em;
+    Entity pushed, sleeper, doomed, doomed2, tree, small;
+    GameObject mover, pushedGo, sleeperGo, doomed2Go;
+
+    static string F(float v) => MathF.Round(v, 3).ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    void Start()
+    {
+        em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        var archetype = em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(Velocity));
+        var batch = new NativeArray<Entity>(1000, Allocator.Temp);
+        em.CreateEntity(archetype, batch);
+        foreach (Entity e in batch)
+        {
+            em.SetComponentData(e, LocalTransform.Identity);
+            em.SetComponentData(e, new Velocity { Value = new float3(1f, 0f, 0f) });
+        }
+        for (int i = 0; i < 10; i++) em.AddComponentData(batch[i], new Lifetime { Frames = 3 });
+        batch.Dispose();
+
+        mover = new GameObject("Mover");
+        mover.AddComponentData(new Rise { Speed = 60f });
+        pushedGo = new GameObject("Pushed");
+        pushed = pushedGo.entity;
+        sleeperGo = new GameObject("Sleeper");
+        sleeper = sleeperGo.entity;
+        doomed = new GameObject("Doomed").entity;
+        doomed2Go = new GameObject("Doomed2");
+        doomed2 = doomed2Go.entity;
+        new GameObject("Patient").AddComponent<Health>();
+        new GameObject("Turret").AddComponent<Turret>();
+        var big = new GameObject("Big");
+        big.transform.localScale = new float3(2f, 2f, 2f);
+        var smallGo = new GameObject("Small");
+        smallGo.transform.SetParent(big.transform, false);
+        small = smallGo.entity;
+
+        var root = new GameObject("Tree");
+        root.transform.position = new float3(1f, 2f, 3f);
+        var leaf = new GameObject("Leaf");
+        leaf.transform.SetParent(root.transform, false);
+        leaf.transform.localPosition = new float3(0f, 1f, 0f);
+        tree = root.ConvertToEntity();
+        new GameObject("Ecs0:" + (tree != Entity.Null) + ":" + em.HasComponent<CompanionLink>(tree) + ":" + mover.hasEntity);
+    }
+
+    void Update()
+    {
+        frame++;
+        if (frame == 2)
+        {
+            pushedGo.transform.position = new float3(5f, 0f, 0f);
+            sleeperGo.SetActive(false);
+            em.DestroyEntity(doomed);
+            Destroy(doomed2Go);
+        }
+        else if (frame == 3)
+        {
+            bool pulled = em.GetComponentData<LocalTransform>(pushed).Position.x == 5f;
+            bool disabled = em.HasComponent<Disabled>(sleeper);
+            bool doomedGone = GameObject.Find("Doomed") == null && !em.Exists(doomed);
+            int converted = 0;
+            float3 leafPos = default;
+            foreach (var (l2w, parent) in SystemAPI.Query<RefRO<LocalToWorld>, RefRO<Parent>>())
+            {
+                converted++;
+                leafPos = l2w.ValueRO.Position;
+                if (parent.ValueRO.Value != tree) converted = -100;
+            }
+            new GameObject("Ecs3:" + pulled + ":" + disabled + ":" + doomedGone + ":" + (GameObject.Find("Tree") == null) + ":"
+                           + converted + ":" + F(leafPos.x) + "," + F(leafPos.y) + "," + F(leafPos.z) + ":"
+                           + F(em.GetComponentData<LocalTransform>(small).Scale));
+        }
+        else if (frame == 4)
+        {
+            bool doomed2Gone = !em.Exists(doomed2);
+            sleeperGo.SetActive(true);
+            new GameObject("Ecs4:" + doomed2Gone);
+        }
+        else if (frame == 6)
+        {
+            EntityQuery moving = SystemAPI.QueryBuilder().WithAll<Velocity>().Build();
+            int count = moving.CalculateEntityCount();
+            float x = 0f;
+            bool same = true;
+            foreach (var t in SystemAPI.Query<RefRO<LocalTransform>>().WithAll<Velocity>())
+            {
+                if (x == 0f) x = t.ValueRO.Position.x;
+                same &= t.ValueRO.Position.x == x;
+            }
+            var sums = new NativeArray<float>(moving.CalculateChunkCount(), Allocator.TempJob);
+            new CountJob { Velocities = SystemAPI.GetComponentTypeHandle<Velocity>(true), Sums = sums }.ScheduleParallel(moving).Complete();
+            float total = 0f;
+            foreach (float s in sums) total += s;
+            sums.Dispose();
+            bool threw = false;
+            try
+            {
+                foreach (var v in SystemAPI.Query<RefRO<Velocity>>()) em.CreateEntity();
+            }
+            catch (InvalidOperationException) { threw = true; }
+            Entity moverEntity = mover.entity;
+            Health h = GameObject.Find("Patient").GetComponent<Health>();
+            Entity turret = GameObject.Find("Turret").entity;
+            new GameObject("Ecs6:" + count + ":" + MathF.Round(x / Time.deltaTime) + ":" + same + ":" + total + ":" + threw + ":"
+                           + F(mover.transform.position.y) + ":" + F(em.GetComponentData<LocalTransform>(moverEntity).Position.y) + ":" + h.hp + ":"
+                           + em.GetComponentData<Range>(turret).Value + ":" + em.GetBuffer<Hit>(turret)[0].Value + ":"
+                           + em.HasComponent<Disabled>(sleeper) + ":" + (em.GetComponentObject<GameObject>(moverEntity) == mover));
+        }
+    }
+}
+"#;
+
+/// The ECS through the engine: systems of the default world with IJobEntity / IJobChunk jobs and a command buffer,
+/// GameObjects as entities (component data on GameObjects, MonoBehaviours as components, bakers, transforms synced
+/// both ways, Disabled for inactive objects, destroying either side) and GameObject.ConvertToEntity.
+fn entities(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/EcsProbe.cs"), ECS_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Entities");
+    host(e, "Ecs", "EcsProbe");
+    // Twice: the default world and the links of the first Play session must not leak into the second.
+    for _ in 0..2 {
+        assert!(e.enter_play());
+        tick(e, 6, DT);
+        for n in [
+            "Ecs0:True:False:True",
+            "Ecs3:True:True:True:True:1:1,3,3:2",
+            "Ecs4:True",
+            "Ecs6:990:5:True:990:True:5:5:5:7:3:False:True",
+        ] {
+            assert!(has(e, n), "{n} missing: {:?}", names(e));
+        }
+        let mover = find(e, "Mover");
+        assert!(near(e.scene().borrow().position(mover).y, 6.0, 1e-3));
+        e.exit_play();
+    }
+    std::fs::remove_file(root.join("Assets/Scripts/EcsProbe.cs")).unwrap();
+
+    // The first sample of the ECS section of docs/SCRIPTING.md compiles as written and moves its GameObject.
+    let doc =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/SCRIPTING.md")).unwrap();
+    let section = &doc[doc.find("## ECS (`ZEngine.Entities`)").unwrap()..];
+    let start = section.find("```csharp\n").unwrap() + "```csharp\n".len();
+    let sample = &section[start..start + section[start..].find("```").unwrap()];
+    write(&root.join("Assets/Scripts/DocEcsSample.cs"), sample);
+    rebuild(e);
+    e.new_scene("DocEcs");
+    let spawner = host(e, "Spawner", "Spawner");
+    assert!(e.enter_play());
+    tick(e, 3, DT);
+    assert!(e.scene().borrow().position(spawner).y > 0.02);
+    e.exit_play();
+    std::fs::remove_file(root.join("Assets/Scripts/DocEcsSample.cs")).unwrap();
     rebuild(e);
 }
 
