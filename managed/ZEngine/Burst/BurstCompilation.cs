@@ -24,8 +24,16 @@ namespace ZEngine
         const string DiscardGuard = "if (global::ZEngine.Burst.BurstRuntime.IsBurstExecuting) return; ";
 
         static readonly string[] s_jobInterfaces =
-            { "ZEngine.Jobs.IJob", "ZEngine.Jobs.IJobParallelFor", "ZEngine.Jobs.IJobFor", "ZEngine.Jobs.IJobParallelForBatch", "ZEngine.Jobs.IJobParallelForDefer" };
-        static readonly HashSet<string> s_parallelInterfaces = new() { "ZEngine.Jobs.IJobParallelFor", "ZEngine.Jobs.IJobFor", "ZEngine.Jobs.IJobParallelForDefer" };
+        {
+            "ZEngine.Jobs.IJob", "ZEngine.Jobs.IJobParallelFor", "ZEngine.Jobs.IJobFor", "ZEngine.Jobs.IJobParallelForBatch", "ZEngine.Jobs.IJobParallelForDefer",
+            "ZEngine.Entities.IJobChunk", "ZEngine.Entities.IJobEntity<T1>", "ZEngine.Entities.IJobEntity<T1, T2>",
+            "ZEngine.Entities.IJobEntity<T1, T2, T3>", "ZEngine.Entities.IJobEntity<T1, T2, T3, T4>",
+        };
+        static readonly HashSet<string> s_parallelInterfaces = new()
+        {
+            "ZEngine.Jobs.IJobParallelFor", "ZEngine.Jobs.IJobFor", "ZEngine.Jobs.IJobParallelForDefer", "ZEngine.Entities.IJobEntity<T1>",
+            "ZEngine.Entities.IJobEntity<T1, T2>", "ZEngine.Entities.IJobEntity<T1, T2, T3>", "ZEngine.Entities.IJobEntity<T1, T2, T3, T4>",
+        };
 
         internal static CSharpCompilation Process(CSharpCompilation compilation, string assembly, List<CompileDiagnostic> diags, out bool errors)
         {

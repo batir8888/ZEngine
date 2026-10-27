@@ -117,6 +117,7 @@ namespace ZEngine.Entities
         internal bool m_RequireMatching;
         internal bool m_Running;
         internal bool m_Created;
+        internal List<EntityCommandBufferSystem>? m_CommandBufferSystems;   // made buffers of these during this update
 
         internal SystemState(World world, Type type, int id)
         {
