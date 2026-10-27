@@ -7,8 +7,8 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
-use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+use zengine_scene::{InstanceBatch, Scene};
 
 const SIZE: usize = 64;
 
@@ -295,6 +295,48 @@ fn shadows_directional_spot_point() {
         let v = at(&zero, SHADOW_X, 0.0);
         assert!(v > lit_off - 6, "{name}: shadowStrength 0: {v}, unshadowed {lit_off}");
     }
+}
+
+/// An ECS instance batch casts shadows from each instance's place: the block is instance 2000 of 3000 (a later
+/// chunk of the batch), the others are far to the side, out of the shadow maps.
+#[test]
+fn instance_batches_cast_shadows() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    let scene = || {
+        let mut sc = shadow_scene(&rig, 0, true, true, None);
+        let block = sc.find_by_name("Block").unwrap();
+        sc.destroy_immediate(block);
+        let size = Vec3::new(0.4, 0.4, 0.4);
+        let matrices = (0..3000)
+            .map(|i| {
+                let p = if i == 2000 {
+                    rig.p(0.5, 0.0, -1.5)
+                } else {
+                    rig.p(100.0 + (i % 55) as f32 * 0.2, (i / 55) as f32 * 0.2, 8.0)
+                };
+                Mat4::trs(p, Quat::IDENTITY, size)
+            })
+            .collect();
+        sc.set_instances(vec![InstanceBatch {
+            mesh: "builtin:Cube".into(),
+            material: String::new(),
+            matrices,
+            layer: 0,
+            cast_shadows: true,
+            receive_shadows: true,
+        }]);
+        sc
+    };
+    let off = h.render(&mut db, &mut scene(), &rig, false);
+    let on = h.render(&mut db, &mut scene(), &rig, true);
+    let (lit_off, lit_on) = (at(&off, SHADOW_X, 0.0), at(&on, SHADOW_X, 0.0));
+    assert!(lit_off > 80, "wall at x=1.6 without shadows: {lit_off}");
+    assert!(lit_on < lit_off - 50, "the instance must shade the wall: off {lit_off}, on {lit_on}");
+    let (far_off, far_on) = (at(&off, LIT_X, 0.0), at(&on, LIT_X, 0.0));
+    assert!((far_on - far_off).abs() <= 3, "the rest of the wall changed: {far_off} -> {far_on}");
 }
 
 #[test]
