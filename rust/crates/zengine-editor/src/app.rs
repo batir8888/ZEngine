@@ -261,6 +261,8 @@ pub struct EditorPrefs {
     pub graphics_apis: Vec<GraphicsApi>,
     /// Run the control server for local agents (the `zengine` CLI) whenever a project is open (NFR-SEC-04: off).
     pub allow_local_agents: bool,
+    /// Code optimization of the project's scripts in the editor: 0 Debug (debuggable), 1 Release (optimized).
+    pub code_optimization: i32,
 }
 
 impl Default for EditorPrefs {
@@ -278,6 +280,7 @@ impl Default for EditorPrefs {
             layout: "Default".into(),
             graphics_apis: GraphicsApi::supported(),
             allow_local_agents: false,
+            code_optimization: 0,
         }
     }
 }
@@ -1224,6 +1227,7 @@ impl EditorApp {
             compile_scripts: true,
             ..Default::default()
         };
+        self.engine.scripts().set_release_code(self.prefs.code_optimization == 1);
         if !self.with_progress_hook(0.05, 0.85, |a| a.engine.initialize(cfg)) {
             return false;
         }
@@ -2044,6 +2048,23 @@ impl EditorApp {
 
     // ------------------------------------------------------------------ preferences
 
+    /// Switches the scripts' code optimization (Preferences, status bar) and recompiles them: right away in edit mode,
+    /// in Play as Preferences > Script changes while playing says.
+    pub fn set_code_optimization(&mut self, release: bool) {
+        self.prefs.code_optimization = release as i32;
+        self.save_preferences();
+        if self.engine.scripts().release_code() == release {
+            return;
+        }
+        self.engine.scripts().set_release_code(release);
+        self.pending_script_changes = true;
+        if self.engine.state() == PlayState::Edit {
+            self.engine.begin_rebuild_scripts_async();
+        }
+        let mode = if release { "Release" } else { "Debug" };
+        self.set_status(&format!("Code optimization: {mode} (recompiling)"), 0);
+    }
+
     pub fn load_preferences(&mut self) {
         let Ok(text) = zengine_core::files::read_text_file(platform::user_data_dir().join("preferences.json")) else {
             return;
@@ -2067,6 +2088,7 @@ impl EditorApp {
         p.shortcut_profile = string("shortcutProfile", &p.shortcut_profile);
         p.layout = string("layout", &p.layout);
         p.allow_local_agents = boolean("allowLocalAgents", p.allow_local_agents);
+        p.code_optimization = int("codeOptimization", p.code_optimization).clamp(0, 1);
         if let Some(list) = j.get("graphicsApis").and_then(|v| v.as_array()) {
             let supported = GraphicsApi::supported();
             let mut apis = Vec::new();
@@ -2098,6 +2120,7 @@ impl EditorApp {
             "layout": self.current_layout,
             "graphicsApis": p.graphics_apis.iter().map(|g| g.key()).collect::<Vec<_>>(),
             "allowLocalAgents": p.allow_local_agents,
+            "codeOptimization": p.code_optimization,
         })
     }
 

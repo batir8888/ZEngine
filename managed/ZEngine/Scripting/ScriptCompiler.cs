@@ -153,6 +153,10 @@ namespace ZEngine
             return refs;
         }
 
+        // Code optimization of the editor's assemblies (Preferences, like the reference editor's Debug / Release
+        // switch): Debug keeps them debuggable, Release lets the JIT optimize them. Player builds are always Release.
+        internal static volatile bool EditorRelease;
+
         // Editor compilation of <projectRoot>/Assets into the folder of `outDll` (kept for the original entry point).
         internal static bool Compile(string sourceDir, string outDll, out string diagnostics)
         {
@@ -231,7 +235,7 @@ namespace ZEngine
 
                     var options = new CSharpCompilationOptions(
                         OutputKind.DynamicallyLinkedLibrary,
-                        optimizationLevel: platform == AssemblyLayout.EditorPlatform ? OptimizationLevel.Debug : OptimizationLevel.Release,
+                        optimizationLevel: platform == AssemblyLayout.EditorPlatform && !EditorRelease ? OptimizationLevel.Debug : OptimizationLevel.Release,
                         allowUnsafe: u.AllowUnsafe,
                         nullableContextOptions: NullableContextOptions.Disable,
                         deterministic: true,
@@ -285,6 +289,7 @@ namespace ZEngine
             void Add(string s) { sha.AppendData(Encoding.UTF8.GetBytes(s)); sha.AppendData(new byte[] { 0 }); }
             Add(typeof(ScriptCompiler).Assembly.ManifestModule.ModuleVersionId.ToString());
             Add(platform);
+            Add(platform == AssemblyLayout.EditorPlatform && !EditorRelease ? "debug" : "release");
             Add(u.Name);
             Add(u.AllowUnsafe ? "unsafe" : "safe");
             foreach (string d in u.Defines) Add(d);

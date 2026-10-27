@@ -228,6 +228,12 @@ Preferences → *Script changes while playing*: «Recompile and continue playing
 после выхода. Project Settings → *Reset script statics on Play* перезагружает сборки при каждом входе в Play (статические
 поля начинаются заново; в CoreCLR это ≈ 5 мс).
 
+**Оптимизация кода.** Preferences → *Code optimization* (и кнопка `Debug`/`Release` справа в строке состояния, как в
+эталонном редакторе): в режиме Debug (по умолчанию) сборки скриптов в редакторе собираются для отладки и JIT их не
+оптимизирует, в режиме Release — оптимизирует, как в сборке игры (она всегда Release). Переключение перекомпилирует
+скрипты; в Play — так, как велит *Script changes while playing*. Горячие циклы (системы ECS, `foreach` по тысячам
+объектов) в Debug медленнее в 3–5 раз.
+
 ## Жизненный цикл кода
 
 Статические методы без параметров с атрибутами из `ZEngine.Scripting.LifecycleManagement` вызываются при загрузке и

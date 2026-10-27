@@ -759,7 +759,9 @@ impl Engine {
 
     fn script_hash(&self) -> (u64, bool) {
         let (h, any) = hash_script_sources(&self.db.borrow());
-        (fnv_bytes(h, &self.settings.borrow().scripting_defines), any)
+        let h = fnv_bytes(h, &self.settings.borrow().scripting_defines);
+        // Switching the code optimization recompiles like a changed script.
+        (fnv_bytes(h, if self.scripts.release_code() { "release" } else { "" }), any)
     }
 
     /// Polls source timestamps: true when scripts changed since the last compilation.

@@ -237,6 +237,7 @@ fn scripts_through_the_bridge() {
     component_lookup(&engine, &root);
     jobs_and_burst(&engine, &root);
     entities(&engine, &root);
+    code_optimization(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
     cameras(&engine, &root);
@@ -2846,6 +2847,44 @@ public struct BurstEntityBroken : IJobEntity<RefRW<LocalTransform>>
     let diags = e.script_diagnostics();
     assert!(diags.contains("BC1001") && diags.contains("BurstEntityBroken.Execute"), "{diags}");
     std::fs::remove_file(root.join("Assets/Scripts/BurstEntityBroken.cs")).unwrap();
+    rebuild(e);
+}
+
+/// Code optimization of the editor's scripts: Debug assemblies by default, Release after the switch (a changed
+/// script hash, so the editor recompiles), Debug again.
+fn code_optimization(e: &Engine, root: &Path) {
+    write(
+        &root.join("Assets/Scripts/OptProbe.cs"),
+        r#"using System.Diagnostics;
+using System.Reflection;
+using ZEngine;
+
+public class OptProbe : MonoBehaviour
+{
+    void Start()
+    {
+        var d = typeof(OptProbe).Assembly.GetCustomAttribute<DebuggableAttribute>();
+        new GameObject("Opt:" + (d != null && d.IsJITOptimizerDisabled));
+    }
+}
+"#,
+    );
+    rebuild(e);
+    for release in [false, true, false] {
+        if release != e.scripts().release_code() {
+            e.scripts().set_release_code(release);
+            assert!(e.script_sources_changed());
+            rebuild(e);
+        }
+        e.new_scene("Opt");
+        host(e, "Opt", "OptProbe");
+        assert!(e.enter_play());
+        tick(e, 1, DT);
+        let n = format!("Opt:{}", if release { "False" } else { "True" });
+        assert!(has(e, &n), "{n} missing: {:?}", names(e));
+        e.exit_play();
+    }
+    std::fs::remove_file(root.join("Assets/Scripts/OptProbe.cs")).unwrap();
     rebuild(e);
 }
 
