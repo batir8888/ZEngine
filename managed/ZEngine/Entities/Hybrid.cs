@@ -420,6 +420,7 @@ namespace ZEngine.Entities
         static bool Same(in LocalTransform a, in LocalTransform b)
         {
             // Bitwise (NaN equals itself, -0 differs from 0): 32 bytes as four longs.
+            System.Diagnostics.Debug.Assert(sizeof(LocalTransform) == 32, "LocalTransform changed: update Companions.Same");
             fixed (LocalTransform* pa = &a, pb = &b)
             {
                 ulong* x = (ulong*)pa, y = (ulong*)pb;

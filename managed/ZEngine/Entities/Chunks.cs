@@ -25,7 +25,9 @@ namespace ZEngine.Entities
         public int* Offsets;        // column offset from the chunk start (0 for tags and managed components)
         public int* Sizes;          // bytes per entity (0 for tags and managed components)
         public int* ManagedSlots;   // index into the chunk's managed arrays (-1 for unmanaged types)
+        public int* SharedValues;   // shared components: the value index in the world's store (-1 for other types)
         public byte* Kinds;         // ComponentKind
+        public nint Store;          // GCHandle of the world's SharedComponentStore
 
         // Position of a type in the arrays, -1 when the archetype does not have it (types are sorted: binary search).
         public int IndexOf(int typeIndex)
@@ -69,15 +71,17 @@ namespace ZEngine.Entities
         static int Align16(int v) => (v + 15) & ~15;
 
         // Fills in the layout of an archetype with the given sorted types.
-        internal static ArchetypeData* CreateLayout(int[] types)
+        internal static ArchetypeData* CreateLayout(int[] types, int[] shared, nint store)
         {
             int n = types.Length;
             var data = (ArchetypeData*)NativeMemory.AllocZeroed((nuint)sizeof(ArchetypeData));
             data->TypeCount = n;
-            data->Types = (int*)NativeMemory.Alloc((nuint)Math.Max(1, n * 4 * sizeof(int)));
+            data->Types = (int*)NativeMemory.Alloc((nuint)Math.Max(1, n * 5 * sizeof(int)));
             data->Offsets = data->Types + n;
             data->Sizes = data->Offsets + n;
             data->ManagedSlots = data->Sizes + n;
+            data->SharedValues = data->ManagedSlots + n;
+            data->Store = store;
             data->Kinds = (byte*)NativeMemory.AllocZeroed((nuint)Math.Max(1, n));
             int perEntity = sizeof(Entity), columns = 1, managed = 0;
             for (int i = 0; i < n; i++)
@@ -87,6 +91,7 @@ namespace ZEngine.Entities
                 data->Sizes[i] = info.SizeInChunk;
                 data->Kinds[i] = (byte)info.Kind;
                 data->ManagedSlots[i] = info.Kind == ComponentKind.Managed ? managed++ : -1;
+                data->SharedValues[i] = shared[i];
                 perEntity += info.SizeInChunk;
                 if (info.SizeInChunk > 0) columns++;
             }
@@ -122,11 +127,15 @@ namespace ZEngine.Entities
         internal static void Free(Chunk* c) => NativeMemory.AlignedFree(c);
     }
 
-    // The entities that have exactly one set of component types.
+    // The entities that have exactly one set of component types and, for the shared components among them, one set of
+    // values: archetypes that differ only in shared values are siblings with the same Base.
     internal sealed unsafe class Archetype
     {
         public readonly int Index;
         public readonly int[] Types;    // sorted type indices
+        public readonly int[] Shared;   // per type: the shared value index (-1 for other types)
+        public readonly bool HasShared;
+        public Archetype Base;          // the sibling with default shared values (this one without shared components)
         public readonly ArchetypeData* Data;
         public readonly List<nint> Chunks = new();
         public readonly List<nint> NotFull = new();
@@ -134,12 +143,17 @@ namespace ZEngine.Entities
         public readonly bool HasBuffers, HasManaged;
         public int EntityCount;
         public readonly Dictionary<int, Archetype> AddEdges = new(), RemoveEdges = new();
+        public readonly Dictionary<long, Archetype> SharedEdges = new();   // (type << 32 | value) -> sibling
 
-        public Archetype(int index, int[] types)
+        public Archetype(int index, int[] types, int[] shared, nint store)
         {
             Index = index;
             Types = types;
-            Data = ChunkMemory.CreateLayout(types);
+            Shared = shared;
+            Base = this;
+            foreach (int v in shared)
+                if (v >= 0) HasShared = true;
+            Data = ChunkMemory.CreateLayout(types, shared, store);
             int disabled = TypeManager.GetTypeIndex<Disabled>(), prefab = TypeManager.GetTypeIndex<Prefab>();
             foreach (int t in types)
             {
@@ -155,6 +169,13 @@ namespace ZEngine.Entities
         public Chunk* ChunkAt(int i) => (Chunk*)Chunks[i];
 
         public bool Has(int typeIndex) => Array.BinarySearch(Types, typeIndex) >= 0;
+
+        // The value index of a shared component (-1 when the archetype does not have it).
+        public int SharedValueOf(int typeIndex)
+        {
+            int i = Array.BinarySearch(Types, typeIndex);
+            return i >= 0 ? Shared[i] : -1;
+        }
 
         public override string ToString()
         {

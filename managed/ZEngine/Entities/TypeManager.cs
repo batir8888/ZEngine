@@ -11,6 +11,7 @@ namespace ZEngine.Entities
         Tag,        // struct without fields: no memory
         Buffer,     // IBufferElementData: a BufferHeader in the chunk, elements on the heap
         Managed,    // class: an object reference in the chunk's managed arrays
+        Shared,     // ISharedComponentData: no memory per entity, the value index is part of the archetype
     }
 
     internal sealed class ComponentTypeInfo
@@ -53,7 +54,11 @@ namespace ZEngine.Entities
         static int Register(Type type)
         {
             var info = new ComponentTypeInfo { Index = s_count, Type = type };
-            if (type.IsValueType)
+            if (type.IsValueType && typeof(ISharedComponentData).IsAssignableFrom(type))
+            {
+                info.Kind = ComponentKind.Shared;
+            }
+            else if (type.IsValueType)
             {
                 if (ContainsReferences(type))
                     throw new ArgumentException($"{type.Name}: a component struct may only hold unmanaged data (use a class for managed data)");

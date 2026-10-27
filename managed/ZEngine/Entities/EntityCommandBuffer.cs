@@ -15,7 +15,7 @@ namespace ZEngine.Entities
     // not).
     public unsafe struct EntityCommandBuffer : IDisposable
     {
-        enum Op : int { Create, Instantiate, Destroy, Add, Set, Remove, Append, AddObject }
+        enum Op : int { Create, Instantiate, Destroy, Add, Set, Remove, Append, AddObject, AddShared, SetShared }
 
         [StructLayout(LayoutKind.Sequential)]
         struct Header
@@ -141,14 +141,26 @@ namespace ZEngine.Entities
         public void AddBuffer<T>(Entity entity) where T : unmanaged, IBufferElementData => Record(Op.Add, 0, entity, TypeManager.GetTypeIndex<T>(), 0);
 
         // A managed component (main thread only).
-        public void AddComponent(Entity entity, object component)
+        public void AddComponent(Entity entity, object component) => RecordObject(Op.AddObject, entity, TypeManager.GetTypeIndex(component.GetType()), component);
+
+        // Shared components (main thread only): AddSharedComponent adds the component or sets its value.
+        public void AddSharedComponent<T>(Entity entity, T value) where T : struct, ISharedComponentData => RecordObject(Op.AddShared, entity, TypeManager.GetTypeIndex<T>(), value);
+        public void SetSharedComponent<T>(Entity entity, T value) where T : struct, ISharedComponentData => RecordObject(Op.SetShared, entity, TypeManager.GetTypeIndex<T>(), value);
+        public void AddSharedComponentManaged<T>(Entity entity, T value) where T : struct, ISharedComponentData => AddSharedComponent(entity, value);
+        public void SetSharedComponentManaged<T>(Entity entity, T value) where T : struct, ISharedComponentData => SetSharedComponent(entity, value);
+
+        // The object lives outside the native stream, keyed by the buffer; the record holds its position in the list.
+        void RecordObject(Op op, Entity entity, int typeIndex, object value)
         {
-            Record(Op.AddObject, 0, entity, TypeManager.GetTypeIndex(component.GetType()), 0);
+            Check();
+            int at;
             lock (s_Objects)
             {
                 if (!s_Objects.TryGetValue((nint)m_Data, out List<object>? list)) s_Objects[(nint)m_Data] = list = new List<object>();
-                list.Add(component);
+                at = list.Count;
+                list.Add(value);
             }
+            *(int*)Record(op, 0, entity, typeIndex, sizeof(int)) = at;
         }
 
         void Add<T>(int sortKey, Entity entity, T component) where T : unmanaged
@@ -220,7 +232,6 @@ namespace ZEngine.Entities
             var created = new Entity[d->Created + 1];
             List<object>? objects;
             lock (s_Objects) s_Objects.TryGetValue((nint)d, out objects);
-            int nextObject = 0;
             Entity Resolve(Entity e) => e.Index < 0 ? created[-e.Index] : e;
             foreach (nint r in records)
             {
@@ -252,7 +263,11 @@ namespace ZEngine.Entities
                         manager.AppendToBufferRaw(Resolve(h->Entity), h->TypeIndex, payload, h->DataSize);
                         break;
                     case Op.AddObject:
-                        manager.AddComponentObject(Resolve(h->Entity), objects![nextObject++]);
+                        manager.AddComponentObject(Resolve(h->Entity), objects![*(int*)payload]);
+                        break;
+                    case Op.AddShared:
+                    case Op.SetShared:
+                        manager.SetSharedComponentBoxed(Resolve(h->Entity), h->TypeIndex, objects![*(int*)payload], h->Op == Op.AddShared);
                         break;
                 }
             }

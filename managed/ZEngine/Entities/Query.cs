@@ -24,6 +24,8 @@ namespace ZEngine.Entities
                 TypeIndex = e.ElementTypeIndex;
                 if (Kind != QueryElementKind.Buffer && TypeManager.GetKind(TypeIndex) == ComponentKind.Tag)
                     s_Error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is a tag without data; use WithAll<{TypeManager.GetType(TypeIndex).Name}>()";
+                else if (TypeManager.GetKind(TypeIndex) == ComponentKind.Shared)
+                    s_Error = $"{typeof(T).Name}: {TypeManager.GetType(TypeIndex).Name} is a shared component; filter by it with WithSharedComponentFilter or read it from the chunk";
             }
             else if (!typeof(T).IsValueType)
             {

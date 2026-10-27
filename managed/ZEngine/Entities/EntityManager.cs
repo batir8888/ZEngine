@@ -26,11 +26,12 @@ namespace ZEngine.Entities
         public bool Exists(Entity e) => (uint)e.Index < (uint)Capacity && Entities[e.Index].Version == e.Version && Entities[e.Index].Chunk != null;
     }
 
-    // A set of component types to create entities with (EntityManager.CreateArchetype).
+    // A set of component types to create entities with (EntityManager.CreateArchetype); their shared components get
+    // the default values. Entities that differ only in shared values have the same EntityArchetype.
     public readonly struct EntityArchetype : IEquatable<EntityArchetype>
     {
         internal readonly Archetype? Archetype;
-        internal EntityArchetype(Archetype a) { Archetype = a; }
+        internal EntityArchetype(Archetype a) { Archetype = a.Base; }
 
         public bool Valid => Archetype != null;
         public int ChunkCapacity => Archetype is { } a ? GetCapacity(a) : 0;
@@ -71,6 +72,8 @@ namespace ZEngine.Entities
         readonly Stack<int> m_ManagedFree = new();
         readonly Stack<nint> m_ChunkPool = new();
         internal readonly ComponentDependencies m_Deps = new();
+        internal readonly SharedComponentStore m_Shared = new();
+        readonly GCHandle m_SharedHandle;
         readonly Dictionary<int, string> m_Names = new();
         internal int StructuralVersion;
         bool m_Disposed;
@@ -83,6 +86,7 @@ namespace ZEngine.Entities
             World = world;
             m_Store = (EntityStore*)NativeMemory.AllocZeroed((nuint)sizeof(EntityStore));
             m_Store->GlobalSystemVersion = 1;
+            m_SharedHandle = GCHandle.Alloc(m_Shared);
             Grow(1024);
             GetOrCreateArchetype(ReadOnlySpan<int>.Empty);
         }
@@ -125,6 +129,7 @@ namespace ZEngine.Entities
             m_Managed.Clear();
             NativeMemory.Free(m_Store->Entities);
             NativeMemory.Free(m_Store);
+            m_SharedHandle.Free();
             m_Queries.Clear();
             m_QueryCache.Clear();
         }
@@ -161,27 +166,53 @@ namespace ZEngine.Entities
             return types[..n];
         }
 
-        static int HashOf(ReadOnlySpan<int> types)
+        static int HashOf(ReadOnlySpan<int> types, ReadOnlySpan<int> shared)
         {
             var h = new HashCode();
             foreach (int t in types) h.Add(t);
+            foreach (int v in shared) h.Add(v);
             return h.ToHashCode();
         }
 
-        internal Archetype GetOrCreateArchetype(ReadOnlySpan<int> sortedTypes)
+        // The archetype of the types with the default value of each shared component.
+        internal Archetype GetOrCreateArchetype(ReadOnlySpan<int> sortedTypes) => Derive(null, sortedTypes, 0, 0);
+
+        // The archetype of the types and, per type, the shared value index (-1 for other types).
+        Archetype GetOrCreateArchetype(ReadOnlySpan<int> sortedTypes, ReadOnlySpan<int> shared)
         {
-            int hash = HashOf(sortedTypes);
+            int hash = HashOf(sortedTypes, shared);
             if (m_ArchetypeByHash.TryGetValue(hash, out List<Archetype>? list))
             {
                 foreach (Archetype a in list)
-                    if (sortedTypes.SequenceEqual(a.Types)) return a;
+                    if (sortedTypes.SequenceEqual(a.Types) && shared.SequenceEqual(a.Shared)) return a;
             }
             else m_ArchetypeByHash[hash] = list = new List<Archetype>(1);
-            var created = new Archetype(m_Archetypes.Count, sortedTypes.ToArray());
+            var created = new Archetype(m_Archetypes.Count, sortedTypes.ToArray(), shared.ToArray(), GCHandle.ToIntPtr(m_SharedHandle));
             list.Add(created);
             m_Archetypes.Add(created);
+            if (created.HasShared)
+            {
+                Span<int> defaults = stackalloc int[shared.Length];
+                for (int i = 0; i < defaults.Length; i++) defaults[i] = shared[i] >= 0 ? 0 : -1;
+                created.Base = GetOrCreateArchetype(sortedTypes, defaults);
+            }
             foreach (EntityQueryData q in m_Queries) q.TryAdd(created);
             return created;
+        }
+
+        // The archetype of `sortedTypes` whose shared components keep their values from `from` (the default for those
+        // it lacks), except that shared component `type` gets value `value`.
+        Archetype Derive(Archetype? from, ReadOnlySpan<int> sortedTypes, int type, int value)
+        {
+            Span<int> shared = stackalloc int[sortedTypes.Length];
+            for (int i = 0; i < sortedTypes.Length; i++)
+            {
+                int t = sortedTypes[i];
+                if (TypeManager.GetKind(t) != ComponentKind.Shared) shared[i] = -1;
+                else if (t == type) shared[i] = value;
+                else shared[i] = from != null ? Math.Max(0, from.SharedValueOf(t)) : 0;
+            }
+            return GetOrCreateArchetype(sortedTypes, shared);
         }
 
         Archetype WithType(Archetype a, int typeIndex)
@@ -190,7 +221,7 @@ namespace ZEngine.Entities
             Span<int> types = stackalloc int[a.Types.Length + 1];
             a.Types.CopyTo(types);
             types[^1] = typeIndex;
-            r = GetOrCreateArchetype(SortUnique(types));
+            r = Derive(a, SortUnique(types), 0, 0);
             a.AddEdges[typeIndex] = r;
             return r;
         }
@@ -202,8 +233,19 @@ namespace ZEngine.Entities
             int n = 0;
             foreach (int t in a.Types)
                 if (t != typeIndex) types[n++] = t;
-            r = GetOrCreateArchetype(types[..n]);
+            r = Derive(a, types[..n], 0, 0);
             a.RemoveEdges[typeIndex] = r;
+            return r;
+        }
+
+        // The sibling of `a` where shared component `typeIndex` (which `a` has) has value index `value`.
+        internal Archetype WithSharedValue(Archetype a, int typeIndex, int value)
+        {
+            if (a.SharedValueOf(typeIndex) == value) return a;
+            long key = ((long)typeIndex << 32) | (uint)value;
+            if (a.SharedEdges.TryGetValue(key, out Archetype? r)) return r;
+            r = Derive(a, a.Types, typeIndex, value);
+            a.SharedEdges[key] = r;
             return r;
         }
 
@@ -546,7 +588,7 @@ namespace ZEngine.Entities
                 if (TypeManager.GetKind(t) == ComponentKind.Managed && typeof(ZEngine.Object).IsAssignableFrom(TypeManager.GetType(t))) continue;
                 types[n++] = t;
             }
-            Archetype dst = GetOrCreateArchetype(types[..n]);
+            Archetype dst = Derive(src, types[..n], 0, 0);
             CreateEntities(dst, output);
             loc = m_Store->Entities + prefab.Index;
             Chunk* from = loc->Chunk;
@@ -610,6 +652,8 @@ namespace ZEngine.Entities
         public string GetName(Entity entity) => Exists(entity) && m_Names.TryGetValue(entity.Index, out string? n) ? n : "";
 
         public EntityArchetype GetArchetype(Entity entity) => new(ArchetypeOf(Locate(entity)));
+
+        internal Archetype ArchetypeOf(Entity entity) => ArchetypeOf(Locate(entity));
 
         public ComponentType[] GetComponentTypes(Entity entity, Allocator allocator = Allocator.Temp) => GetArchetype(entity).GetComponentTypes();
 

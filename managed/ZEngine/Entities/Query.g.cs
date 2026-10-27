@@ -46,6 +46,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerable<T1> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerable<T1> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
         public QueryEnumerableWithEntity<T1> WithEntityAccess() => new(m_Manager, m_State);
 
         public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
@@ -158,6 +168,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerableWithEntity<T1> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerableWithEntity<T1> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
         public Enumerator GetEnumerator() => new(m_Manager, m_State);
 
@@ -279,6 +299,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerable<T1, T2> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerable<T1, T2> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
         public QueryEnumerableWithEntity<T1, T2> WithEntityAccess() => new(m_Manager, m_State);
 
         public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
@@ -398,6 +428,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerableWithEntity<T1, T2> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerableWithEntity<T1, T2> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
         public Enumerator GetEnumerator() => new(m_Manager, m_State);
 
@@ -523,6 +563,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerable<T1, T2, T3> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerable<T1, T2, T3> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
         public QueryEnumerableWithEntity<T1, T2, T3> WithEntityAccess() => new(m_Manager, m_State);
 
         public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
@@ -649,6 +699,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerableWithEntity<T1, T2, T3> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerableWithEntity<T1, T2, T3> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
         public Enumerator GetEnumerator() => new(m_Manager, m_State);
 
@@ -778,6 +838,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerable<T1, T2, T3, T4> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerable<T1, T2, T3, T4> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
         public QueryEnumerableWithEntity<T1, T2, T3, T4> WithEntityAccess() => new(m_Manager, m_State);
 
         public EntityQuery ToEntityQuery() => new(m_Manager, m_State.Resolve(m_Manager), SystemState.Current) { m_Filter = m_State.Filter };
@@ -911,6 +981,16 @@ namespace ZEngine.Entities
             r.m_State.Filter.Add(t);
             return r;
         }
+        // Only the entities whose shared component has this value (it joins the query).
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }
+        public QueryEnumerableWithEntity<T1, T2, T3, T4> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 
         public Enumerator GetEnumerator() => new(m_Manager, m_State);
 

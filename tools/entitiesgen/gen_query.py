@@ -58,6 +58,16 @@ def arity(n: int) -> str:
             r.m_State.Filter.Add(t);
             return r;
         }}
+        // Only the entities whose shared component has this value (it joins the query).
+        public {name}<{targs}> WithSharedComponentFilter<TS>(TS value) where TS : struct, ISharedComponentData
+        {{
+            var r = this;
+            int t = TypeManager.GetTypeIndex<TS>();
+            r.m_State.AddAll(t, true);
+            r.m_State.Filter.AddShared(t, m_Manager.m_Shared.Of<TS>().IndexOf(value, false));
+            return r;
+        }}
+        public {name}<{targs}> WithSharedComponentFilterManaged<TS>(TS value) where TS : struct, ISharedComponentData => WithSharedComponentFilter(value);
 """
 
     return f"""    // ---- {n} element{"s" if n > 1 else ""} {"-" * (100 - len(str(n)) - 18)}
