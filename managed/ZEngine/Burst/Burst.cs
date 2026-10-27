@@ -195,15 +195,15 @@ namespace ZEngine.Burst
     // A pointer to a Burst static method (BurstCompiler.CompileFunctionPointer); blittable, so jobs can hold it.
     public readonly struct FunctionPointer<T> where T : Delegate
     {
-        readonly nint m_Ptr;
+        readonly nint _ptr;
 
-        public FunctionPointer(IntPtr ptr) { m_Ptr = ptr; }
+        public FunctionPointer(IntPtr ptr) { _ptr = ptr; }
 
-        public IntPtr Value => m_Ptr;
-        public bool IsCreated => m_Ptr != 0;
+        public IntPtr Value => _ptr;
+        public bool IsCreated => _ptr != 0;
 
         // The delegate to call.
-        public T Invoke => BurstCompiler.Resolve(m_Ptr) as T
+        public T Invoke => BurstCompiler.Resolve(_ptr) as T
             ?? throw new InvalidOperationException("The function pointer is not created or its scripts were reloaded");
     }
 
@@ -240,12 +240,12 @@ namespace ZEngine.Burst
     // Native memory shared by managed and Burst code, keyed by a context type (statics that jobs may use).
     public readonly unsafe struct SharedStatic<T> where T : struct
     {
-        readonly void* m_Buffer;
+        readonly void* _buffer;
 
-        SharedStatic(void* buffer) { m_Buffer = buffer; }
+        SharedStatic(void* buffer) { _buffer = buffer; }
 
-        public ref T Data => ref Unsafe.AsRef<T>(m_Buffer);
-        public void* UnsafeDataPointer => m_Buffer;
+        public ref T Data => ref Unsafe.AsRef<T>(_buffer);
+        public void* UnsafeDataPointer => _buffer;
 
         public static SharedStatic<T> GetOrCreate<TContext>(uint alignment = 0) => new(SharedStaticStorage.Get<TContext, T>(alignment));
         public static SharedStatic<T> GetOrCreate<TContext, TSubContext>(uint alignment = 0) => new(SharedStaticStorage.Get<(TContext, TSubContext), T>(alignment));

@@ -9,8 +9,8 @@ namespace ZEngine.Entities
     {
         internal const int PhaseInitialization = 0, PhaseFixedStep = 2, PhaseSimulation = 3, PhasePresentation = 4;
 
-        static bool s_HasProjectSystems;
-        static bool s_Creating;
+        static bool s_hasProjectSystems;
+        static bool s_creating;
 
         // Whether the scripts have bakers (MonoBehaviours of projects without them never look for any).
         internal static bool HasBakers { get; private set; }
@@ -19,36 +19,36 @@ namespace ZEngine.Entities
         // when something uses it.
         internal static void OnCodeLoaded(IEnumerable<Type> types)
         {
-            s_HasProjectSystems = HasBakers = false;
+            s_hasProjectSystems = HasBakers = false;
             foreach (Type t in types)
             {
                 if (t.IsAbstract) continue;
                 if (typeof(IBaker).IsAssignableFrom(t)) HasBakers = true;
                 if (t.IsDefined(typeof(DisableAutoCreationAttribute), false)) continue;
                 if ((t.IsClass && typeof(SystemBase).IsAssignableFrom(t)) || (t.IsValueType && typeof(ISystem).IsAssignableFrom(t)))
-                    s_HasProjectSystems = true;
+                    s_hasProjectSystems = true;
             }
         }
 
         // World.DefaultGameObjectInjectionWorld when there is none yet: made in Play mode only.
         internal static World? CreateDefaultWorld()
         {
-            if (s_Creating) return null;
+            if (s_creating) return null;
             bool playing;
             try { playing = Application.isPlaying; }
             catch (Exception) { playing = false; }
             if (!playing) return null;
-            s_Creating = true;
+            s_creating = true;
             try { return DefaultWorldInitialization.Initialize("Default World"); }
-            finally { s_Creating = false; }
+            finally { s_creating = false; }
         }
 
         internal static void Update(int phase, float dt)
         {
-            World? w = World.s_Default;
+            World? w = World.s_default;
             if (w is not { IsCreated: true })
             {
-                if (!s_HasProjectSystems) return;
+                if (!s_hasProjectSystems) return;
                 w = World.DefaultGameObjectInjectionWorld;
                 if (w == null) return;
             }

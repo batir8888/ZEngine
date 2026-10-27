@@ -20,14 +20,14 @@ namespace ZEngine
 
         sealed class ScanContext : AssemblyLoadContext
         {
-            readonly string m_Dir;
+            readonly string _dir;
 
-            public ScanContext(string dir) : base("ZEngineAotScan", isCollectible: true) { m_Dir = dir; }
+            public ScanContext(string dir) : base("ZEngineAotScan", isCollectible: true) { _dir = dir; }
 
             protected override Assembly? Load(AssemblyName name)
             {
                 if (name.Name == "ZEngine") return typeof(AotDirectives).Assembly;
-                string path = Path.Combine(m_Dir, name.Name + ".dll");
+                string path = Path.Combine(_dir, name.Name + ".dll");
                 return File.Exists(path) ? LoadImage(path) : null;
             }
 

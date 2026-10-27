@@ -53,61 +53,61 @@ namespace ZEngine.Jobs
             d[typeof(NativeArray<>)] = new ContainerLayout
             {
                 Size = sizeof(NativeArray<byte>),
-                Safety = At(&array, &array.m_Safety),
-                MinIndex = At(&array, &array.m_MinIndex),
-                MaxIndex = At(&array, &array.m_MaxIndex),
-                Length = At(&array, &array.m_Length),
-                Buffer = At(&array, &array.m_Buffer),
+                Safety = At(&array, &array._safety),
+                MinIndex = At(&array, &array._minIndex),
+                MaxIndex = At(&array, &array._maxIndex),
+                Length = At(&array, &array._length),
+                Buffer = At(&array, &array._buffer),
                 Dispose = (ref byte c) => Unsafe.As<byte, NativeArray<byte>>(ref c).Dispose(),
             };
             NativeArray<byte>.ReadOnly arrayRead = default;
-            d[typeof(NativeArray<>.ReadOnly)] = SafetyOnly(arrayRead, arrayRead.m_Safety);
+            d[typeof(NativeArray<>.ReadOnly)] = SafetyOnly(arrayRead, arrayRead._safety);
 
             NativeSlice<byte> slice = default;
             d[typeof(NativeSlice<>)] = new ContainerLayout
             {
                 Size = sizeof(NativeSlice<byte>),
-                Safety = At(&slice, &slice.m_Safety),
-                MinIndex = At(&slice, &slice.m_MinIndex),
-                MaxIndex = At(&slice, &slice.m_MaxIndex),
-                Length = At(&slice, &slice.m_Length),
+                Safety = At(&slice, &slice._safety),
+                MinIndex = At(&slice, &slice._minIndex),
+                MaxIndex = At(&slice, &slice._maxIndex),
+                Length = At(&slice, &slice._length),
             };
 
             NativeList<byte> list = default;
-            d[typeof(NativeList<>)] = SafetyOnly(list, list.m_Safety);
+            d[typeof(NativeList<>)] = SafetyOnly(list, list._safety);
             NativeList<byte>.ParallelWriter listWriter = default;
-            d[typeof(NativeList<>.ParallelWriter)] = SafetyOnly(listWriter, listWriter.m_Safety);
+            d[typeof(NativeList<>.ParallelWriter)] = SafetyOnly(listWriter, listWriter._safety);
 
             NativeQueue<byte> queue = default;
-            d[typeof(NativeQueue<>)] = SafetyOnly(queue, queue.m_Safety);
+            d[typeof(NativeQueue<>)] = SafetyOnly(queue, queue._safety);
             NativeQueue<byte>.ParallelWriter queueWriter = default;
-            d[typeof(NativeQueue<>.ParallelWriter)] = SafetyOnly(queueWriter, queueWriter.m_Safety);
+            d[typeof(NativeQueue<>.ParallelWriter)] = SafetyOnly(queueWriter, queueWriter._safety);
             NativeQueue<byte>.ReadOnly queueRead = default;
-            d[typeof(NativeQueue<>.ReadOnly)] = SafetyOnly(queueRead, queueRead.m_Safety);
+            d[typeof(NativeQueue<>.ReadOnly)] = SafetyOnly(queueRead, queueRead._safety);
 
             NativeReference<byte> reference = default;
-            ContainerLayout r = SafetyOnly(reference, reference.m_Safety);
+            ContainerLayout r = SafetyOnly(reference, reference._safety);
             r.Dispose = (ref byte c) => Unsafe.As<byte, NativeReference<byte>>(ref c).Dispose();
             d[typeof(NativeReference<>)] = r;
             NativeReference<byte>.ReadOnly referenceRead = default;
-            d[typeof(NativeReference<>.ReadOnly)] = SafetyOnly(referenceRead, referenceRead.m_Safety);
+            d[typeof(NativeReference<>.ReadOnly)] = SafetyOnly(referenceRead, referenceRead._safety);
 
             NativeHashMap<byte, byte> map = default;
-            d[typeof(NativeHashMap<,>)] = SafetyOnly(map, map.m_Safety);
+            d[typeof(NativeHashMap<,>)] = SafetyOnly(map, map._safety);
             NativeHashMap<byte, byte>.ReadOnly mapRead = default;
-            d[typeof(NativeHashMap<,>.ReadOnly)] = SafetyOnly(mapRead, mapRead.m_Safety);
+            d[typeof(NativeHashMap<,>.ReadOnly)] = SafetyOnly(mapRead, mapRead._safety);
             NativeHashMap<byte, byte>.ParallelWriter mapWriter = default;
-            d[typeof(NativeHashMap<,>.ParallelWriter)] = SafetyOnly(mapWriter, mapWriter.m_Safety);
+            d[typeof(NativeHashMap<,>.ParallelWriter)] = SafetyOnly(mapWriter, mapWriter._safety);
 
             NativeHashSet<byte> set = default;
-            d[typeof(NativeHashSet<>)] = SafetyOnly(set, set.m_Safety);
+            d[typeof(NativeHashSet<>)] = SafetyOnly(set, set._safety);
             NativeHashSet<byte>.ParallelWriter setWriter = default;
-            d[typeof(NativeHashSet<>.ParallelWriter)] = SafetyOnly(setWriter, setWriter.m_Safety);
+            d[typeof(NativeHashSet<>.ParallelWriter)] = SafetyOnly(setWriter, setWriter._safety);
 
             NativeParallelMultiHashMap<byte, byte> multi = default;
-            d[typeof(NativeParallelMultiHashMap<,>)] = SafetyOnly(multi, multi.m_Safety);
+            d[typeof(NativeParallelMultiHashMap<,>)] = SafetyOnly(multi, multi._safety);
             NativeParallelMultiHashMap<byte, byte>.ParallelWriter multiWriter = default;
-            d[typeof(NativeParallelMultiHashMap<,>.ParallelWriter)] = SafetyOnly(multiWriter, multiWriter.m_Safety);
+            d[typeof(NativeParallelMultiHashMap<,>.ParallelWriter)] = SafetyOnly(multiWriter, multiWriter._safety);
             return d;
         }
     }

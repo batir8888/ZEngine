@@ -21,13 +21,13 @@ namespace ZEngine.Entities
     // Read-write access to a component in its chunk (valid until the next structural change).
     public readonly unsafe struct RefRW<T> : IQueryElement where T : unmanaged, IComponentData
     {
-        internal readonly T* m_Ptr;
-        internal RefRW(T* ptr) { m_Ptr = ptr; }
-        public RefRW(ref T value) { m_Ptr = (T*)Unsafe.AsPointer(ref value); }
+        internal readonly T* _ptr;
+        internal RefRW(T* ptr) { _ptr = ptr; }
+        public RefRW(ref T value) { _ptr = (T*)Unsafe.AsPointer(ref value); }
 
-        public ref T ValueRW => ref *m_Ptr;
-        public ref readonly T ValueRO => ref *m_Ptr;
-        public bool IsValid => m_Ptr != null;
+        public ref T ValueRW => ref *_ptr;
+        public ref readonly T ValueRO => ref *_ptr;
+        public bool IsValid => _ptr != null;
 
         int IQueryElement.ElementTypeIndex => TypeManager.GetTypeIndex<T>();
         QueryElementKind IQueryElement.ElementKind => QueryElementKind.ReadWrite;
@@ -36,12 +36,12 @@ namespace ZEngine.Entities
     // Read-only access to a component in its chunk.
     public readonly unsafe struct RefRO<T> : IQueryElement where T : unmanaged, IComponentData
     {
-        internal readonly T* m_Ptr;
-        internal RefRO(T* ptr) { m_Ptr = ptr; }
-        public RefRO(in T value) { m_Ptr = (T*)Unsafe.AsPointer(ref Unsafe.AsRef(in value)); }
+        internal readonly T* _ptr;
+        internal RefRO(T* ptr) { _ptr = ptr; }
+        public RefRO(in T value) { _ptr = (T*)Unsafe.AsPointer(ref Unsafe.AsRef(in value)); }
 
-        public ref readonly T ValueRO => ref *m_Ptr;
-        public bool IsValid => m_Ptr != null;
+        public ref readonly T ValueRO => ref *_ptr;
+        public bool IsValid => _ptr != null;
 
         int IQueryElement.ElementTypeIndex => TypeManager.GetTypeIndex<T>();
         QueryElementKind IQueryElement.ElementKind => QueryElementKind.ReadOnly;
@@ -50,28 +50,28 @@ namespace ZEngine.Entities
     // The resizable array of an entity's IBufferElementData (valid until the next structural change of the entity).
     public unsafe struct DynamicBuffer<T> : IQueryElement, IEnumerable<T> where T : unmanaged, IBufferElementData
     {
-        [NativeDisableUnsafePtrRestriction] internal BufferHeader* m_Header;
-        internal DynamicBuffer(BufferHeader* header) { m_Header = header; }
+        [NativeDisableUnsafePtrRestriction] internal BufferHeader* _header;
+        internal DynamicBuffer(BufferHeader* header) { _header = header; }
 
-        public bool IsCreated => m_Header != null;
+        public bool IsCreated => _header != null;
         public int Length
         {
-            get => m_Header->Length;
+            get => _header->Length;
             set => ResizeUninitialized(value);
         }
         public int Capacity
         {
-            get => m_Header->Capacity;
+            get => _header->Capacity;
             set => SetCapacity(value);
         }
-        public bool IsEmpty => m_Header->Length == 0;
+        public bool IsEmpty => _header->Length == 0;
 
         public ref T this[int index]
         {
             get
             {
-                if ((uint)index >= (uint)m_Header->Length) throw new IndexOutOfRangeException($"Index {index} is out of range of '{m_Header->Length}' Length.");
-                return ref ((T*)m_Header->Pointer)[index];
+                if ((uint)index >= (uint)_header->Length) throw new IndexOutOfRangeException($"Index {index} is out of range of '{_header->Length}' Length.");
+                return ref ((T*)_header->Pointer)[index];
             }
         }
 
@@ -79,10 +79,10 @@ namespace ZEngine.Entities
 
         void SetCapacity(int capacity)
         {
-            if (capacity < m_Header->Length) throw new ArgumentOutOfRangeException(nameof(capacity), "Capacity must be >= Length");
-            if (capacity == m_Header->Capacity) return;
-            m_Header->Pointer = capacity == 0 ? Free(m_Header->Pointer) : (byte*)NativeMemory.Realloc(m_Header->Pointer, (nuint)(capacity * sizeof(T)));
-            m_Header->Capacity = capacity;
+            if (capacity < _header->Length) throw new ArgumentOutOfRangeException(nameof(capacity), "Capacity must be >= Length");
+            if (capacity == _header->Capacity) return;
+            _header->Pointer = capacity == 0 ? Free(_header->Pointer) : (byte*)NativeMemory.Realloc(_header->Pointer, (nuint)(capacity * sizeof(T)));
+            _header->Capacity = capacity;
         }
 
         static byte* Free(byte* p)
@@ -93,75 +93,75 @@ namespace ZEngine.Entities
 
         public void EnsureCapacity(int capacity)
         {
-            if (capacity > m_Header->Capacity) SetCapacity(Math.Max(capacity, Math.Max(8, m_Header->Capacity * 2)));
+            if (capacity > _header->Capacity) SetCapacity(Math.Max(capacity, Math.Max(8, _header->Capacity * 2)));
         }
 
-        public void TrimExcess() => SetCapacity(m_Header->Length);
+        public void TrimExcess() => SetCapacity(_header->Length);
 
         public void ResizeUninitialized(int length)
         {
             if (length < 0) throw new ArgumentOutOfRangeException(nameof(length));
             EnsureCapacity(length);
-            m_Header->Length = length;
+            _header->Length = length;
         }
 
         public void Resize(int length, NativeArrayOptions options)
         {
-            int old = m_Header->Length;
+            int old = _header->Length;
             ResizeUninitialized(length);
             if (options == NativeArrayOptions.ClearMemory && length > old)
-                NativeMemory.Clear((T*)m_Header->Pointer + old, (nuint)((length - old) * sizeof(T)));
+                NativeMemory.Clear((T*)_header->Pointer + old, (nuint)((length - old) * sizeof(T)));
         }
 
         public int Add(T element)
         {
-            int i = m_Header->Length;
+            int i = _header->Length;
             EnsureCapacity(i + 1);
-            ((T*)m_Header->Pointer)[i] = element;
-            m_Header->Length = i + 1;
+            ((T*)_header->Pointer)[i] = element;
+            _header->Length = i + 1;
             return i;
         }
 
         public void AddRange(ReadOnlySpan<T> elements)
         {
-            int at = m_Header->Length;
+            int at = _header->Length;
             ResizeUninitialized(at + elements.Length);
-            elements.CopyTo(new Span<T>((T*)m_Header->Pointer + at, elements.Length));
+            elements.CopyTo(new Span<T>((T*)_header->Pointer + at, elements.Length));
         }
 
-        public void AddRange(NativeArray<T> elements) => AddRange(new ReadOnlySpan<T>(elements.m_Buffer, elements.Length));
+        public void AddRange(NativeArray<T> elements) => AddRange(new ReadOnlySpan<T>(elements._buffer, elements.Length));
 
         public void Insert(int index, T element)
         {
-            int n = m_Header->Length;
+            int n = _header->Length;
             if ((uint)index > (uint)n) throw new IndexOutOfRangeException();
             ResizeUninitialized(n + 1);
-            T* p = (T*)m_Header->Pointer;
+            T* p = (T*)_header->Pointer;
             Buffer.MemoryCopy(p + index, p + index + 1, (long)(n - index) * sizeof(T), (long)(n - index) * sizeof(T));
             p[index] = element;
         }
 
         public void RemoveRange(int index, int count)
         {
-            int n = m_Header->Length;
+            int n = _header->Length;
             if (index < 0 || count < 0 || index + count > n) throw new ArgumentOutOfRangeException(nameof(index));
-            T* p = (T*)m_Header->Pointer;
+            T* p = (T*)_header->Pointer;
             Buffer.MemoryCopy(p + index + count, p + index, (long)(n - index - count) * sizeof(T), (long)(n - index - count) * sizeof(T));
-            m_Header->Length = n - count;
+            _header->Length = n - count;
         }
 
         public void RemoveAt(int index) => RemoveRange(index, 1);
 
         public void RemoveAtSwapBack(int index)
         {
-            int n = m_Header->Length;
+            int n = _header->Length;
             if ((uint)index >= (uint)n) throw new IndexOutOfRangeException();
-            T* p = (T*)m_Header->Pointer;
+            T* p = (T*)_header->Pointer;
             p[index] = p[n - 1];
-            m_Header->Length = n - 1;
+            _header->Length = n - 1;
         }
 
-        public void Clear() => m_Header->Length = 0;
+        public void Clear() => _header->Length = 0;
 
         public void CopyFrom(ReadOnlySpan<T> values)
         {
@@ -169,17 +169,17 @@ namespace ZEngine.Entities
             values.CopyTo(AsSpan());
         }
 
-        public void CopyFrom(NativeArray<T> values) => CopyFrom(new ReadOnlySpan<T>(values.m_Buffer, values.Length));
+        public void CopyFrom(NativeArray<T> values) => CopyFrom(new ReadOnlySpan<T>(values._buffer, values.Length));
         public void CopyFrom(DynamicBuffer<T> other) => CopyFrom(other.AsSpan());
 
-        public Span<T> AsSpan() => new((T*)m_Header->Pointer, m_Header->Length);
+        public Span<T> AsSpan() => new((T*)_header->Pointer, _header->Length);
 
         // A view of the elements (invalid once the buffer grows or the entity changes).
-        public NativeArray<T> AsNativeArray() => NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>(m_Header->Pointer, m_Header->Length, Allocator.None);
+        public NativeArray<T> AsNativeArray() => NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>(_header->Pointer, _header->Length, Allocator.None);
 
         public NativeArray<T> ToNativeArray(Allocator allocator) => new(AsSpan(), allocator);
 
-        public void* GetUnsafePtr() => m_Header->Pointer;
+        public void* GetUnsafePtr() => _header->Pointer;
 
         public Enumerator GetEnumerator() => new(this);
         IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
@@ -187,13 +187,13 @@ namespace ZEngine.Entities
 
         public struct Enumerator : IEnumerator<T>
         {
-            readonly DynamicBuffer<T> m_Buffer;
-            int m_Index;
-            internal Enumerator(DynamicBuffer<T> buffer) { m_Buffer = buffer; m_Index = -1; }
-            public bool MoveNext() => ++m_Index < m_Buffer.Length;
-            public T Current => ((T*)m_Buffer.m_Header->Pointer)[m_Index];
+            readonly DynamicBuffer<T> _buffer;
+            int _index;
+            internal Enumerator(DynamicBuffer<T> buffer) { _buffer = buffer; _index = -1; }
+            public bool MoveNext() => ++_index < _buffer.Length;
+            public T Current => ((T*)_buffer._header->Pointer)[_index];
             object IEnumerator.Current => Current;
-            public void Reset() => m_Index = -1;
+            public void Reset() => _index = -1;
             public void Dispose() { }
         }
 
@@ -204,17 +204,17 @@ namespace ZEngine.Entities
     // The buffers of the entities of one chunk (ArchetypeChunk.GetBufferAccessor).
     public readonly unsafe struct BufferAccessor<T> where T : unmanaged, IBufferElementData
     {
-        readonly BufferHeader* m_Headers;
-        readonly int m_Length;
-        internal BufferAccessor(BufferHeader* headers, int length) { m_Headers = headers; m_Length = length; }
+        readonly BufferHeader* _headers;
+        readonly int _length;
+        internal BufferAccessor(BufferHeader* headers, int length) { _headers = headers; _length = length; }
 
-        public int Length => m_Length;
+        public int Length => _length;
         public DynamicBuffer<T> this[int index]
         {
             get
             {
-                if ((uint)index >= (uint)m_Length) throw new IndexOutOfRangeException();
-                return new DynamicBuffer<T>(m_Headers + index);
+                if ((uint)index >= (uint)_length) throw new IndexOutOfRangeException();
+                return new DynamicBuffer<T>(_headers + index);
             }
         }
     }
@@ -222,50 +222,50 @@ namespace ZEngine.Entities
     // Random access to a component by entity, from the main thread or jobs (Unity's ComponentDataFromEntity).
     public unsafe struct ComponentLookup<T> : IComponentAccess where T : unmanaged, IComponentData
     {
-        int IComponentAccess.AccessTypeIndex => m_TypeIndex;
-        bool IComponentAccess.AccessReadOnly => m_IsReadOnly;
+        int IComponentAccess.AccessTypeIndex => _typeIndex;
+        bool IComponentAccess.AccessReadOnly => _isReadOnly;
 
-        [NativeDisableUnsafePtrRestriction] internal EntityStore* m_Store;
-        internal int m_TypeIndex;
-        internal bool m_IsReadOnly;
-        internal bool m_IsTag;
-        internal uint m_GlobalSystemVersion;
+        [NativeDisableUnsafePtrRestriction] internal EntityStore* _store;
+        internal int _typeIndex;
+        internal bool _isReadOnly;
+        internal bool _isTag;
+        internal uint _globalSystemVersion;
 
         internal ComponentLookup(EntityStore* store, bool isReadOnly)
         {
-            m_Store = store;
-            m_TypeIndex = TypeManager.GetTypeIndex<T>();
-            m_IsReadOnly = isReadOnly;
-            m_IsTag = TypeManager.GetKind(m_TypeIndex) == ComponentKind.Tag;
-            m_GlobalSystemVersion = store->GlobalSystemVersion;
+            _store = store;
+            _typeIndex = TypeManager.GetTypeIndex<T>();
+            _isReadOnly = isReadOnly;
+            _isTag = TypeManager.GetKind(_typeIndex) == ComponentKind.Tag;
+            _globalSystemVersion = store->GlobalSystemVersion;
         }
 
-        public bool IsReadOnly => m_IsReadOnly;
-        public void Update(ref SystemState state) => m_GlobalSystemVersion = state.GlobalSystemVersion;
-        public void Update(SystemBase system) => m_GlobalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
+        public bool IsReadOnly => _isReadOnly;
+        public void Update(ref SystemState state) => _globalSystemVersion = state.GlobalSystemVersion;
+        public void Update(SystemBase system) => _globalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
 
-        public bool EntityExists(Entity entity) => m_Store->Exists(entity);
+        public bool EntityExists(Entity entity) => _store->Exists(entity);
 
         T* Find(Entity entity, bool write)
         {
-            if (!m_Store->Exists(entity)) return null;
-            EntityInChunk* loc = m_Store->Entities + entity.Index;
+            if (!_store->Exists(entity)) return null;
+            EntityInChunk* loc = _store->Entities + entity.Index;
             ArchetypeData* d = loc->Chunk->Archetype;
-            int i = d->IndexOf(m_TypeIndex);
+            int i = d->IndexOf(_typeIndex);
             if (i < 0) return null;
-            if (write) Chunk.ChangeVersions(loc->Chunk)[i] = m_GlobalSystemVersion;
+            if (write) Chunk.ChangeVersions(loc->Chunk)[i] = _globalSystemVersion;
             return (T*)(Chunk.Column(loc->Chunk, i) + loc->IndexInChunk * d->Sizes[i]);
         }
 
         public bool HasComponent(Entity entity)
         {
-            if (!m_Store->Exists(entity)) return false;
-            return m_Store->Entities[entity.Index].Chunk->Archetype->IndexOf(m_TypeIndex) >= 0;
+            if (!_store->Exists(entity)) return false;
+            return _store->Entities[entity.Index].Chunk->Archetype->IndexOf(_typeIndex) >= 0;
         }
 
         public bool TryGetComponent(Entity entity, out T component)
         {
-            if (m_IsTag) { component = default; return HasComponent(entity); }
+            if (_isTag) { component = default; return HasComponent(entity); }
             T* p = Find(entity, false);
             component = p != null ? *p : default;
             return p != null;
@@ -275,14 +275,14 @@ namespace ZEngine.Entities
         {
             get
             {
-                if (m_IsTag) return HasComponent(entity) ? default : throw Missing(entity);
+                if (_isTag) return HasComponent(entity) ? default : throw Missing(entity);
                 T* p = Find(entity, false);
                 return p != null ? *p : throw Missing(entity);
             }
             set
             {
-                if (m_IsReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
-                if (m_IsTag) return;
+                if (_isReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
+                if (_isTag) return;
                 T* p = Find(entity, true);
                 if (p == null) throw Missing(entity);
                 *p = value;
@@ -291,12 +291,12 @@ namespace ZEngine.Entities
 
         public RefRW<T> GetRefRW(Entity entity)
         {
-            if (m_IsReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
+            if (_isReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
             T* p = Find(entity, true);
             return p != null ? new RefRW<T>(p) : throw Missing(entity);
         }
 
-        public RefRW<T> GetRefRWOptional(Entity entity) => m_IsReadOnly ? default : new RefRW<T>(Find(entity, true));
+        public RefRW<T> GetRefRWOptional(Entity entity) => _isReadOnly ? default : new RefRW<T>(Find(entity, true));
 
         public RefRO<T> GetRefRO(Entity entity)
         {
@@ -308,9 +308,9 @@ namespace ZEngine.Entities
 
         public bool DidChange(Entity entity, uint version)
         {
-            if (!m_Store->Exists(entity)) return false;
-            EntityInChunk* loc = m_Store->Entities + entity.Index;
-            int i = loc->Chunk->Archetype->IndexOf(m_TypeIndex);
+            if (!_store->Exists(entity)) return false;
+            EntityInChunk* loc = _store->Entities + entity.Index;
+            int i = loc->Chunk->Archetype->IndexOf(_typeIndex);
             return i >= 0 && ChangeFilter.DidChange(Chunk.ChangeVersions(loc->Chunk)[i], version);
         }
 
@@ -319,18 +319,18 @@ namespace ZEngine.Entities
 
         public void SetComponentEnabled(Entity entity, bool value)
         {
-            if (m_IsReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
+            if (_isReadOnly) throw new InvalidOperationException($"ComponentLookup<{typeof(T).Name}> is read-only");
             EnableBit.SetAtomic(Bits(entity, true, out int row), row, value);
         }
 
         ulong* Bits(Entity entity, bool write, out int row)
         {
-            if (!m_Store->Exists(entity)) throw new ArgumentException($"{entity} does not exist");
-            EntityInChunk* loc = m_Store->Entities + entity.Index;
-            int i = loc->Chunk->Archetype->IndexOf(m_TypeIndex);
+            if (!_store->Exists(entity)) throw new ArgumentException($"{entity} does not exist");
+            EntityInChunk* loc = _store->Entities + entity.Index;
+            int i = loc->Chunk->Archetype->IndexOf(_typeIndex);
             if (i < 0) throw Missing(entity);
             if (loc->Chunk->Archetype->EnableOffsets[i] == 0) throw new InvalidOperationException($"{typeof(T).Name} is not an IEnableableComponent");
-            if (write) Chunk.ChangeVersions(loc->Chunk)[i] = m_GlobalSystemVersion;
+            if (write) Chunk.ChangeVersions(loc->Chunk)[i] = _globalSystemVersion;
             row = loc->IndexInChunk;
             return Chunk.EnableBits(loc->Chunk, i);
         }
@@ -341,40 +341,40 @@ namespace ZEngine.Entities
     // Random access to a buffer by entity.
     public unsafe struct BufferLookup<T> : IComponentAccess where T : unmanaged, IBufferElementData
     {
-        int IComponentAccess.AccessTypeIndex => m_TypeIndex;
-        bool IComponentAccess.AccessReadOnly => m_IsReadOnly;
+        int IComponentAccess.AccessTypeIndex => _typeIndex;
+        bool IComponentAccess.AccessReadOnly => _isReadOnly;
 
-        [NativeDisableUnsafePtrRestriction] internal EntityStore* m_Store;
-        internal int m_TypeIndex;
-        internal bool m_IsReadOnly;
-        internal uint m_GlobalSystemVersion;
+        [NativeDisableUnsafePtrRestriction] internal EntityStore* _store;
+        internal int _typeIndex;
+        internal bool _isReadOnly;
+        internal uint _globalSystemVersion;
 
         internal BufferLookup(EntityStore* store, bool isReadOnly)
         {
-            m_Store = store;
-            m_TypeIndex = TypeManager.GetTypeIndex<T>();
-            m_IsReadOnly = isReadOnly;
-            m_GlobalSystemVersion = store->GlobalSystemVersion;
+            _store = store;
+            _typeIndex = TypeManager.GetTypeIndex<T>();
+            _isReadOnly = isReadOnly;
+            _globalSystemVersion = store->GlobalSystemVersion;
         }
 
-        public void Update(ref SystemState state) => m_GlobalSystemVersion = state.GlobalSystemVersion;
-        public void Update(SystemBase system) => m_GlobalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
+        public void Update(ref SystemState state) => _globalSystemVersion = state.GlobalSystemVersion;
+        public void Update(SystemBase system) => _globalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
 
         BufferHeader* Find(Entity entity)
         {
-            if (!m_Store->Exists(entity)) return null;
-            EntityInChunk* loc = m_Store->Entities + entity.Index;
+            if (!_store->Exists(entity)) return null;
+            EntityInChunk* loc = _store->Entities + entity.Index;
             ArchetypeData* d = loc->Chunk->Archetype;
-            int i = d->IndexOf(m_TypeIndex);
+            int i = d->IndexOf(_typeIndex);
             if (i < 0) return null;
-            if (!m_IsReadOnly) Chunk.ChangeVersions(loc->Chunk)[i] = m_GlobalSystemVersion;
+            if (!_isReadOnly) Chunk.ChangeVersions(loc->Chunk)[i] = _globalSystemVersion;
             return (BufferHeader*)Chunk.Column(loc->Chunk, i) + loc->IndexInChunk;
         }
 
         public bool HasBuffer(Entity entity)
         {
-            if (!m_Store->Exists(entity)) return false;
-            return m_Store->Entities[entity.Index].Chunk->Archetype->IndexOf(m_TypeIndex) >= 0;
+            if (!_store->Exists(entity)) return false;
+            return _store->Entities[entity.Index].Chunk->Archetype->IndexOf(_typeIndex) >= 0;
         }
 
         public bool TryGetBuffer(Entity entity, out DynamicBuffer<T> buffer)
@@ -397,8 +397,8 @@ namespace ZEngine.Entities
     // Whether entities exist, from jobs.
     public unsafe struct EntityStorageInfoLookup
     {
-        [NativeDisableUnsafePtrRestriction] internal EntityStore* m_Store;
-        internal EntityStorageInfoLookup(EntityStore* store) { m_Store = store; }
-        public bool Exists(Entity entity) => m_Store->Exists(entity);
+        [NativeDisableUnsafePtrRestriction] internal EntityStore* _store;
+        internal EntityStorageInfoLookup(EntityStore* store) { _store = store; }
+        public bool Exists(Entity entity) => _store->Exists(entity);
     }
 }

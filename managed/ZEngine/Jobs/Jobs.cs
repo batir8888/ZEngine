@@ -40,13 +40,13 @@ namespace ZEngine.Jobs
     // A scheduled job (or a group of them). Complete() waits for it and gives its containers back to the main thread.
     public struct JobHandle : IEquatable<JobHandle>
     {
-        internal int m_Slot;
-        internal int m_Version;
+        internal int _slot;
+        internal int _version;
 
         internal JobHandle(int slot, int version)
         {
-            m_Slot = slot;
-            m_Version = version;
+            _slot = slot;
+            _version = version;
         }
 
         // Waits for the job and its dependencies; afterwards the main thread may use their containers again.
@@ -92,9 +92,9 @@ namespace ZEngine.Jobs
         // `dependency` is `job` itself, one of its dependencies, or already completed.
         public static bool CheckFenceIsDependencyOrDidSyncFence(JobHandle job, JobHandle dependency) => JobScheduler.IsDependencyOrCompleted(job, dependency);
 
-        public readonly bool Equals(JobHandle other) => m_Slot == other.m_Slot && m_Version == other.m_Version;
+        public readonly bool Equals(JobHandle other) => _slot == other._slot && _version == other._version;
         public override readonly bool Equals(object? obj) => obj is JobHandle h && Equals(h);
-        public override readonly int GetHashCode() => HashCode.Combine(m_Slot, m_Version);
+        public override readonly int GetHashCode() => HashCode.Combine(_slot, _version);
         public static bool operator ==(JobHandle a, JobHandle b) => a.Equals(b);
         public static bool operator !=(JobHandle a, JobHandle b) => !a.Equals(b);
     }
@@ -158,10 +158,10 @@ namespace ZEngine.Jobs
         // The length is the list's length when the job starts (after `dependsOn`).
         public static JobHandle Schedule<T, U>(this T jobData, NativeList<U> list, int innerloopBatchCount, JobHandle dependsOn = default)
             where T : struct, IJobParallelForDefer where U : unmanaged
-            => JobScheduler.ScheduleDeferred<T>(ref jobData, &list.m_ListData->m_length, list.m_Safety, innerloopBatchCount, dependsOn);
+            => JobScheduler.ScheduleDeferred<T>(ref jobData, &list._listData->m_length, list._safety, innerloopBatchCount, dependsOn);
         public static JobHandle ScheduleByRef<T, U>(ref this T jobData, NativeList<U> list, int innerloopBatchCount, JobHandle dependsOn = default)
             where T : struct, IJobParallelForDefer where U : unmanaged
-            => JobScheduler.ScheduleDeferred<T>(ref jobData, &list.m_ListData->m_length, list.m_Safety, innerloopBatchCount, dependsOn);
+            => JobScheduler.ScheduleDeferred<T>(ref jobData, &list._listData->m_length, list._safety, innerloopBatchCount, dependsOn);
         // The length is read from `forEachCount` when the job starts.
         public static JobHandle Schedule<T>(this T jobData, int* forEachCount, int innerloopBatchCount, JobHandle dependsOn = default)
             where T : struct, IJobParallelForDefer
@@ -263,8 +263,8 @@ namespace ZEngine.Jobs.LowLevel.Unsafe
         // The editor's Jobs > Safety Checks: container and scheduling checks (on in the editor, off in players).
         public static bool JobDebuggerEnabled
         {
-            get => ZEngine.Collections.LowLevel.Unsafe.AtomicSafetyHandle.s_Enabled;
-            set => ZEngine.Collections.LowLevel.Unsafe.AtomicSafetyHandle.s_Enabled = value;
+            get => ZEngine.Collections.LowLevel.Unsafe.AtomicSafetyHandle.s_enabled;
+            set => ZEngine.Collections.LowLevel.Unsafe.AtomicSafetyHandle.s_enabled = value;
         }
 
         public static bool JobCompilerEnabled

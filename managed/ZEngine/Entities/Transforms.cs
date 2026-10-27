@@ -90,18 +90,18 @@ namespace ZEngine.Transforms
     [UpdateInGroup(typeof(TransformSystemGroup))]
     public partial struct LocalToWorldSystem : ISystem
     {
-        EntityQuery m_Roots;
-        EntityQuery m_Children;
+        EntityQuery _roots;
+        EntityQuery _children;
 
         public void OnCreate(ref SystemState state)
         {
-            m_Roots = state.GetEntityQuery(new EntityQueryDesc
+            _roots = state.GetEntityQuery(new EntityQueryDesc
             {
                 All = new[] { ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadWrite<LocalToWorld>() },
                 None = new[] { ComponentType.ReadOnly<Parent>() },
             });
-            m_Roots.SetChangedVersionFilter(ComponentType.ReadOnly<LocalTransform>());
-            m_Children = state.GetEntityQuery(ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<Parent>(), ComponentType.ReadWrite<LocalToWorld>());
+            _roots.SetChangedVersionFilter(ComponentType.ReadOnly<LocalTransform>());
+            _children = state.GetEntityQuery(ComponentType.ReadOnly<LocalTransform>(), ComponentType.ReadOnly<Parent>(), ComponentType.ReadWrite<LocalToWorld>());
         }
 
         public void OnUpdate(ref SystemState state)
@@ -111,7 +111,7 @@ namespace ZEngine.Transforms
                 Local = state.GetComponentTypeHandle<LocalTransform>(true),
                 World = state.GetComponentTypeHandle<LocalToWorld>(),
             };
-            roots.ScheduleParallel(m_Roots);
+            roots.ScheduleParallel(_roots);
             var children = new ChildJob
             {
                 Local = state.GetComponentTypeHandle<LocalTransform>(true),
@@ -120,7 +120,7 @@ namespace ZEngine.Transforms
                 LocalLookup = state.GetComponentLookup<LocalTransform>(true),
                 ParentLookup = state.GetComponentLookup<Parent>(true),
             };
-            children.ScheduleParallel(m_Children);
+            children.ScheduleParallel(_children);
         }
 
         struct RootJob : IJobChunk

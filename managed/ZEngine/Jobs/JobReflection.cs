@@ -115,6 +115,11 @@ namespace ZEngine.Jobs
 
         const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
+        // A field of a container by its role: Unity's names for custom containers (m_Safety, m_Length...), else the
+        // engine's own (_safety, _length...).
+        static FieldInfo? ContainerField(Type t, string unityName)
+            => t.GetField(unityName, Instance) ?? t.GetField("_" + char.ToLowerInvariant(unityName[2]) + unityName[3..], Instance);
+
         static string? FindManagedField(Type t, string path, int depth)
         {
             if (depth > 16) return null;
@@ -170,7 +175,7 @@ namespace ZEngine.Jobs
                     // Without dynamic code the fields of a generic container are not visible to reflection: the
                     // engine's containers have their layout in a table.
                     ContainerLayout? layout = Emit ? null : ContainerLayout.Of(ft);
-                    FieldInfo? safety = layout != null ? null : ft.GetField("m_Safety", Instance);
+                    FieldInfo? safety = layout != null ? null : ContainerField(ft, "m_Safety");
                     if (layout == null && (safety == null || safety.FieldType != typeof(AtomicSafetyHandle)))
                         foreach (FieldInfo cf in ft.GetFields(Instance))
                             if (cf.FieldType == typeof(AtomicSafetyHandle)) { safety = cf; break; }
@@ -204,7 +209,7 @@ namespace ZEngine.Jobs
                         outContainers.Add(info);
                         continue;
                     }
-                    FieldInfo? min = ft.GetField("m_MinIndex", Instance), max = ft.GetField("m_MaxIndex", Instance), len = ft.GetField("m_Length", Instance);
+                    FieldInfo? min = ContainerField(ft, "m_MinIndex"), max = ContainerField(ft, "m_MaxIndex"), len = ContainerField(ft, "m_Length");
                     if (min?.FieldType == typeof(int) && max?.FieldType == typeof(int) && len?.FieldType == typeof(int))
                     {
                         info.MinIndex = min;
@@ -212,7 +217,7 @@ namespace ZEngine.Jobs
                         info.Length = len;
                     }
                     else info.MinMax = false;
-                    if (deferrable && ft.GetField("m_Buffer", Instance) is { FieldType.IsPointer: true } buf)
+                    if (deferrable && ContainerField(ft, "m_Buffer") is { FieldType.IsPointer: true } buf)
                         info.Buffer = buf;
                     info.Deferred = info.Buffer != null && info.Length != null && info.MinIndex != null && info.MaxIndex != null;
                     outContainers.Add(info);
@@ -437,67 +442,67 @@ namespace ZEngine.Jobs
 
         internal static readonly JobSafetyVisitor ClearFlags = new(Mode.Clear);
 
-        readonly JobData? m_Job;
-        readonly ContainerInfo[] m_Infos = Array.Empty<ContainerInfo>();
-        readonly bool m_Parallel, m_Unchecked;
-        Mode m_Mode;
-        readonly List<(nint Node, bool Write, string Path)> m_Seen = new();
-        int[]? m_Flags;
+        readonly JobData? _job;
+        readonly ContainerInfo[] _infos = Array.Empty<ContainerInfo>();
+        readonly bool _parallel, _unchecked;
+        Mode _mode;
+        readonly List<(nint Node, bool Write, string Path)> _seen = new();
+        int[]? _flags;
 
         internal JobSafetyVisitor(JobData job, ContainerInfo[] infos, bool parallel, bool unchecked_)
         {
-            m_Job = job;
-            m_Infos = infos;
-            m_Parallel = parallel;
-            m_Unchecked = unchecked_;
-            m_Mode = Mode.Validate;
+            _job = job;
+            _infos = infos;
+            _parallel = parallel;
+            _unchecked = unchecked_;
+            _mode = Mode.Validate;
         }
 
         // Puts back the flags saved by PatchOnly (RunByRef writes the job back to the caller).
         internal JobSafetyVisitor(int[] flags)
         {
-            m_Flags = flags;
-            m_Mode = Mode.Restore;
+            _flags = flags;
+            _mode = Mode.Restore;
         }
 
-        JobSafetyVisitor(Mode mode) { m_Mode = mode; }
+        JobSafetyVisitor(Mode mode) { _mode = mode; }
 
-        internal void Register() => m_Mode = Mode.Register;
+        internal void Register() => _mode = Mode.Register;
 
         internal int[] PatchOnly()
         {
-            m_Mode = Mode.Patch;
-            return m_Flags = new int[m_Infos.Length];
+            _mode = Mode.Patch;
+            return _flags = new int[_infos.Length];
         }
 
-        static bool IsShared(in AtomicSafetyHandle h) => h.m_Node == AtomicSafetyHandle.GetTempUnsafePtrSliceHandle().m_Node;
+        static bool IsShared(in AtomicSafetyHandle h) => h._node == AtomicSafetyHandle.GetTempUnsafePtrSliceHandle()._node;
 
-        bool IsWrite(ContainerInfo info, in AtomicSafetyHandle h) => info.StaticallyWritable && (h.m_Flags & AtomicSafetyHandle.ReadOnlyFlag) == 0;
+        bool IsWrite(ContainerInfo info, in AtomicSafetyHandle h) => info.StaticallyWritable && (h._flags & AtomicSafetyHandle.ReadOnlyFlag) == 0;
 
         internal void Visit(int index, ref AtomicSafetyHandle h)
         {
-            switch (m_Mode)
+            switch (_mode)
             {
                 case Mode.Clear:
-                    h.m_Flags = 0;
+                    h._flags = 0;
                     return;
                 case Mode.Restore:
-                    h.m_Flags = m_Flags![index];
+                    h._flags = _flags![index];
                     return;
             }
-            ContainerInfo info = m_Infos[index];
+            ContainerInfo info = _infos[index];
             bool write = IsWrite(info, h);
-            switch (m_Mode)
+            switch (_mode)
             {
                 case Mode.Validate:
                     Validate(info, h, write);
                     break;
                 case Mode.Register:
-                    if (!IsShared(h)) JobScheduler.RegisterAccess(m_Job!, h, write);
+                    if (!IsShared(h)) JobScheduler.RegisterAccess(_job!, h, write);
                     Patch(info, ref h, write);
                     break;
                 case Mode.Patch:
-                    m_Flags![index] = h.m_Flags;
+                    _flags![index] = h._flags;
                     Patch(info, ref h, write);
                     break;
             }
@@ -505,31 +510,31 @@ namespace ZEngine.Jobs
 
         void Validate(ContainerInfo info, in AtomicSafetyHandle h, bool write)
         {
-            if (h.m_Node == null)
+            if (h._node == null)
                 throw new InvalidOperationException($"{info.Path} has not been assigned or constructed. All containers must be valid when scheduling a job.");
-            if (h.m_Node->Version != h.m_Version || h.m_Node->Disposed != 0)
+            if (h._node->Version != h._version || h._node->Disposed != 0)
                 throw new InvalidOperationException($"{info.Path} has been deallocated. All containers must be valid when scheduling a job.");
             if (IsShared(h)) return;
-            if (m_Parallel && write && !info.MinMax && !info.AtomicWrite && !info.DisableParallelFor)
+            if (_parallel && write && !info.MinMax && !info.AtomicWrite && !info.DisableParallelFor)
                 throw new InvalidOperationException(
                     $"{info.Path} is not declared [ReadOnly] in a parallel job. The container does not support parallel writing. " +
                     "Please use a more suitable container type (for example its ParallelWriter).");
-            foreach ((nint node, bool w, string path) in m_Seen)
-                if (node == (nint)h.m_Node && (w || write))
+            foreach ((nint node, bool w, string path) in _seen)
+                if (node == (nint)h._node && (w || write))
                     throw new InvalidOperationException(
                         $"The writeable native container {(write ? info.Path : path)} is the same container as {(write ? path : info.Path)}; " +
                         "two containers of a job may not be the same (aliasing).");
-            m_Seen.Add(((nint)h.m_Node, write, info.Path));
-            JobScheduler.CheckConflicts(m_Job!, h, write, info.Path);
+            _seen.Add(((nint)h._node, write, info.Path));
+            JobScheduler.CheckConflicts(_job!, h, write, info.Path);
         }
 
         void Patch(ContainerInfo info, ref AtomicSafetyHandle h, bool write)
         {
-            int flags = AtomicSafetyHandle.InJob | (h.m_Flags & AtomicSafetyHandle.UncheckedFlag);
+            int flags = AtomicSafetyHandle.InJob | (h._flags & AtomicSafetyHandle.UncheckedFlag);
             if (!write) flags |= AtomicSafetyHandle.ReadOnlyFlag;
             if (info.WriteOnly) flags |= AtomicSafetyHandle.WriteOnlyFlag;
-            if (m_Unchecked) flags |= AtomicSafetyHandle.UncheckedFlag;
-            h.m_Flags = flags;
+            if (_unchecked) flags |= AtomicSafetyHandle.UncheckedFlag;
+            h._flags = flags;
         }
 
         internal void ValidateExtra(AtomicSafetyHandle h)
@@ -540,7 +545,7 @@ namespace ZEngine.Jobs
 
         internal void RegisterExtra(AtomicSafetyHandle h)
         {
-            if (!IsShared(h)) JobScheduler.RegisterAccess(m_Job!, h, false);
+            if (!IsShared(h)) JobScheduler.RegisterAccess(_job!, h, false);
         }
 
         // Called by the range helper for every batch: restricts the container to [min, max] (clamped to its length).

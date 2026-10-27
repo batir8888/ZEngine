@@ -60,23 +60,23 @@ namespace ZEngine.Entities
     {
         public World World { get; }
 
-        internal readonly EntityStore* m_Store;
-        int[] m_Free = new int[256];
-        int m_FreeCount;
-        int m_Used;                 // slots handed out so far
-        int m_Count;                // live entities
+        internal readonly EntityStore* _store;
+        int[] _free = new int[256];
+        int _freeCount;
+        int _used;                 // slots handed out so far
+        int _count;                // live entities
 
-        internal readonly List<Archetype> m_Archetypes = new();
-        readonly Dictionary<int, List<Archetype>> m_ArchetypeByHash = new();
-        internal readonly List<object?[][]?> m_Managed = new();
-        readonly Stack<int> m_ManagedFree = new();
-        readonly Stack<nint> m_ChunkPool = new();
-        internal readonly ComponentDependencies m_Deps = new();
-        internal readonly SharedComponentStore m_Shared = new();
-        readonly GCHandle m_SharedHandle;
-        readonly Dictionary<int, string> m_Names = new();
+        internal readonly List<Archetype> _archetypes = new();
+        readonly Dictionary<int, List<Archetype>> _archetypeByHash = new();
+        internal readonly List<object?[][]?> _managed = new();
+        readonly Stack<int> _managedFree = new();
+        readonly Stack<nint> _chunkPool = new();
+        internal readonly ComponentDependencies _deps = new();
+        internal readonly SharedComponentStore _shared = new();
+        readonly GCHandle _sharedHandle;
+        readonly Dictionary<int, string> _names = new();
         internal int StructuralVersion;
-        bool m_Disposed;
+        bool _disposed;
 
         // Called with the entity's GameObject id when an entity linked to a GameObject is destroyed (see Hybrid).
         internal Action<Entity, uint>? OnLinkedEntityDestroyed;
@@ -84,36 +84,36 @@ namespace ZEngine.Entities
         internal EntityManager(World world)
         {
             World = world;
-            m_Store = (EntityStore*)NativeMemory.AllocZeroed((nuint)sizeof(EntityStore));
-            m_Store->GlobalSystemVersion = 1;
-            m_SharedHandle = GCHandle.Alloc(m_Shared);
+            _store = (EntityStore*)NativeMemory.AllocZeroed((nuint)sizeof(EntityStore));
+            _store->GlobalSystemVersion = 1;
+            _sharedHandle = GCHandle.Alloc(_shared);
             Grow(1024);
             GetOrCreateArchetype(ReadOnlySpan<int>.Empty);
         }
 
-        public bool IsCreated => !m_Disposed;
-        public int EntityCount => m_Count;
-        public uint GlobalSystemVersion => m_Store->GlobalSystemVersion;
-        internal void BumpGlobalSystemVersion() => m_Store->GlobalSystemVersion++;
+        public bool IsCreated => !_disposed;
+        public int EntityCount => _count;
+        public uint GlobalSystemVersion => _store->GlobalSystemVersion;
+        internal void BumpGlobalSystemVersion() => _store->GlobalSystemVersion++;
 
         void Grow(int capacity)
         {
             var grown = (EntityInChunk*)NativeMemory.AllocZeroed((nuint)(capacity * sizeof(EntityInChunk)));
-            if (m_Store->Entities != null)
+            if (_store->Entities != null)
             {
-                Buffer.MemoryCopy(m_Store->Entities, grown, capacity * sizeof(EntityInChunk), m_Store->Capacity * sizeof(EntityInChunk));
-                NativeMemory.Free(m_Store->Entities);
+                Buffer.MemoryCopy(_store->Entities, grown, capacity * sizeof(EntityInChunk), _store->Capacity * sizeof(EntityInChunk));
+                NativeMemory.Free(_store->Entities);
             }
-            m_Store->Entities = grown;
-            m_Store->Capacity = capacity;
+            _store->Entities = grown;
+            _store->Capacity = capacity;
         }
 
         internal void Dispose()
         {
-            if (m_Disposed) return;
-            m_Deps.CompleteAll();
-            m_Disposed = true;
-            foreach (Archetype a in m_Archetypes)
+            if (_disposed) return;
+            _deps.CompleteAll();
+            _disposed = true;
+            foreach (Archetype a in _archetypes)
             {
                 for (int c = 0; c < a.ChunkCount; c++)
                 {
@@ -123,27 +123,27 @@ namespace ZEngine.Entities
                 }
                 ChunkMemory.FreeLayout(a.Data);
             }
-            while (m_ChunkPool.Count > 0) ChunkMemory.Free((Chunk*)m_ChunkPool.Pop());
-            m_Archetypes.Clear();
-            m_ArchetypeByHash.Clear();
-            m_Managed.Clear();
-            NativeMemory.Free(m_Store->Entities);
-            NativeMemory.Free(m_Store);
-            m_SharedHandle.Free();
-            m_Queries.Clear();
-            m_QueryCache.Clear();
+            while (_chunkPool.Count > 0) ChunkMemory.Free((Chunk*)_chunkPool.Pop());
+            _archetypes.Clear();
+            _archetypeByHash.Clear();
+            _managed.Clear();
+            NativeMemory.Free(_store->Entities);
+            NativeMemory.Free(_store);
+            _sharedHandle.Free();
+            _queries.Clear();
+            _queryCache.Clear();
         }
 
         void CheckAlive()
         {
-            if (m_Disposed) throw new ObjectDisposedException("EntityManager", "The world of this EntityManager was disposed");
+            if (_disposed) throw new ObjectDisposedException("EntityManager", "The world of this EntityManager was disposed");
         }
 
         // Every structural change completes the world's jobs first: they hold pointers into chunks.
         void BeforeStructuralChange()
         {
             CheckAlive();
-            m_Deps.CompleteAll();
+            _deps.CompleteAll();
             StructuralVersion++;
         }
 
@@ -181,22 +181,22 @@ namespace ZEngine.Entities
         Archetype GetOrCreateArchetype(ReadOnlySpan<int> sortedTypes, ReadOnlySpan<int> shared)
         {
             int hash = HashOf(sortedTypes, shared);
-            if (m_ArchetypeByHash.TryGetValue(hash, out List<Archetype>? list))
+            if (_archetypeByHash.TryGetValue(hash, out List<Archetype>? list))
             {
                 foreach (Archetype a in list)
                     if (sortedTypes.SequenceEqual(a.Types) && shared.SequenceEqual(a.Shared)) return a;
             }
-            else m_ArchetypeByHash[hash] = list = new List<Archetype>(1);
-            var created = new Archetype(m_Archetypes.Count, sortedTypes.ToArray(), shared.ToArray(), GCHandle.ToIntPtr(m_SharedHandle));
+            else _archetypeByHash[hash] = list = new List<Archetype>(1);
+            var created = new Archetype(_archetypes.Count, sortedTypes.ToArray(), shared.ToArray(), GCHandle.ToIntPtr(_sharedHandle));
             list.Add(created);
-            m_Archetypes.Add(created);
+            _archetypes.Add(created);
             if (created.HasShared)
             {
                 Span<int> defaults = stackalloc int[shared.Length];
                 for (int i = 0; i < defaults.Length; i++) defaults[i] = shared[i] >= 0 ? 0 : -1;
                 created.Base = GetOrCreateArchetype(sortedTypes, defaults);
             }
-            foreach (EntityQueryData q in m_Queries) q.TryAdd(created);
+            foreach (EntityQueryData q in _queries) q.TryAdd(created);
             return created;
         }
 
@@ -254,7 +254,7 @@ namespace ZEngine.Entities
         Chunk* ChunkWithSpace(Archetype a)
         {
             if (a.NotFull.Count > 0) return (Chunk*)a.NotFull[^1];
-            Chunk* c = m_ChunkPool.Count > 0 ? (Chunk*)m_ChunkPool.Pop() : ChunkMemory.Allocate();
+            Chunk* c = _chunkPool.Count > 0 ? (Chunk*)_chunkPool.Pop() : ChunkMemory.Allocate();
             ArchetypeData* d = a.Data;
             c->Archetype = d;
             c->Count = 0;
@@ -265,7 +265,7 @@ namespace ZEngine.Entities
             c->NotFullIndex = a.NotFull.Count;
             a.NotFull.Add((nint)c);
             uint* versions = Chunk.ChangeVersions(c);
-            for (int i = 0; i < d->TypeCount; i++) versions[i] = m_Store->GlobalSystemVersion;
+            for (int i = 0; i < d->TypeCount; i++) versions[i] = _store->GlobalSystemVersion;
             if (d->EnableableCount > 0)
                 for (int i = 0; i < d->TypeCount; i++)
                     if (d->EnableOffsets[i] != 0) NativeMemory.Clear(Chunk.EnableBits(c, i), (nuint)((d->Capacity + 63) / 64 * sizeof(ulong)));
@@ -273,15 +273,15 @@ namespace ZEngine.Entities
             {
                 var arrays = new object?[d->ManagedCount][];
                 for (int i = 0; i < arrays.Length; i++) arrays[i] = new object?[d->Capacity];
-                if (m_ManagedFree.Count > 0)
+                if (_managedFree.Count > 0)
                 {
-                    c->ManagedIndex = m_ManagedFree.Pop();
-                    m_Managed[c->ManagedIndex] = arrays;
+                    c->ManagedIndex = _managedFree.Pop();
+                    _managed[c->ManagedIndex] = arrays;
                 }
                 else
                 {
-                    c->ManagedIndex = m_Managed.Count;
-                    m_Managed.Add(arrays);
+                    c->ManagedIndex = _managed.Count;
+                    _managed.Add(arrays);
                 }
             }
             else c->ManagedIndex = -1;
@@ -308,10 +308,10 @@ namespace ZEngine.Entities
             a.Chunks.RemoveAt(a.Chunks.Count - 1);
             if (c->ManagedIndex >= 0)
             {
-                m_Managed[c->ManagedIndex] = null;
-                m_ManagedFree.Push(c->ManagedIndex);
+                _managed[c->ManagedIndex] = null;
+                _managedFree.Push(c->ManagedIndex);
             }
-            if (m_ChunkPool.Count < 256) m_ChunkPool.Push((nint)c);
+            if (_chunkPool.Count < 256) _chunkPool.Push((nint)c);
             else ChunkMemory.Free(c);
         }
 
@@ -326,7 +326,7 @@ namespace ZEngine.Entities
             if (c->Count == c->Capacity) RemoveNotFull(a, c);
             // A structural change counts as a change of every component of the chunk.
             uint* versions = Chunk.ChangeVersions(c);
-            for (int i = 0; i < a.Data->TypeCount; i++) versions[i] = m_Store->GlobalSystemVersion;
+            for (int i = 0; i < a.Data->TypeCount; i++) versions[i] = _store->GlobalSystemVersion;
             return c;
         }
 
@@ -368,7 +368,7 @@ namespace ZEngine.Entities
             ArchetypeData* d = c->Archetype;
             if (dispose && a.HasBuffers) FreeBuffers(c, row, 1);
             int last = c->Count - 1;
-            object?[][]? managed = c->ManagedIndex >= 0 ? m_Managed[c->ManagedIndex] : null;
+            object?[][]? managed = c->ManagedIndex >= 0 ? _managed[c->ManagedIndex] : null;
             if (row != last)
             {
                 Entity moved = Chunk.Entities(c)[last];
@@ -382,7 +382,7 @@ namespace ZEngine.Entities
                 }
                 if (managed != null)
                     foreach (object?[] arr in managed) arr[row] = arr[last];
-                m_Store->Entities[moved.Index].IndexInChunk = row;
+                _store->Entities[moved.Index].IndexInChunk = row;
             }
             if (managed != null)
                 foreach (object?[] arr in managed) arr[last] = null;
@@ -409,22 +409,22 @@ namespace ZEngine.Entities
 
         int AllocateIndex()
         {
-            if (m_FreeCount > 0) return m_Free[--m_FreeCount];
-            if (m_Used == m_Store->Capacity) Grow(m_Store->Capacity * 2);
-            m_Store->Entities[m_Used].Version = 1;
-            return m_Used++;
+            if (_freeCount > 0) return _free[--_freeCount];
+            if (_used == _store->Capacity) Grow(_store->Capacity * 2);
+            _store->Entities[_used].Version = 1;
+            return _used++;
         }
 
         void FreeIndex(int index)
         {
-            EntityInChunk* e = m_Store->Entities + index;
+            EntityInChunk* e = _store->Entities + index;
             e->Chunk = null;
             e->Version++;
-            if (m_FreeCount == m_Free.Length) Array.Resize(ref m_Free, m_Free.Length * 2);
-            m_Free[m_FreeCount++] = index;
+            if (_freeCount == _free.Length) Array.Resize(ref _free, _free.Length * 2);
+            _free[_freeCount++] = index;
         }
 
-        public Entity CreateEntity() => CreateEntity(new EntityArchetype(m_Archetypes[0]));
+        public Entity CreateEntity() => CreateEntity(new EntityArchetype(_archetypes[0]));
 
         public Entity CreateEntity(params ComponentType[] types) => CreateEntity(CreateArchetype(types));
 
@@ -438,12 +438,12 @@ namespace ZEngine.Entities
         public NativeArray<Entity> CreateEntity(EntityArchetype archetype, int count, Allocator allocator)
         {
             var result = new NativeArray<Entity>(count, allocator, NativeArrayOptions.UninitializedMemory);
-            CreateEntities(archetype.Archetype ?? throw new ArgumentException("Invalid archetype"), new Span<Entity>(result.m_Buffer, count));
+            CreateEntities(archetype.Archetype ?? throw new ArgumentException("Invalid archetype"), new Span<Entity>(result._buffer, count));
             return result;
         }
 
         public void CreateEntity(EntityArchetype archetype, NativeArray<Entity> entities)
-            => CreateEntities(archetype.Archetype ?? throw new ArgumentException("Invalid archetype"), new Span<Entity>(entities.m_Buffer, entities.Length));
+            => CreateEntities(archetype.Archetype ?? throw new ArgumentException("Invalid archetype"), new Span<Entity>(entities._buffer, entities.Length));
 
         // Fills whole chunks at a time: the fast path for spawning many entities.
         void CreateEntities(Archetype a, Span<Entity> output)
@@ -458,7 +458,7 @@ namespace ZEngine.Entities
                 for (int k = 0; k < n; k++)
                 {
                     int index = AllocateIndex();
-                    EntityInChunk* slot = m_Store->Entities + index;
+                    EntityInChunk* slot = _store->Entities + index;
                     slot->Chunk = c;
                     slot->IndexInChunk = first + k;
                     var e = new Entity { Index = index, Version = slot->Version };
@@ -467,20 +467,20 @@ namespace ZEngine.Entities
                 }
                 done += n;
             }
-            m_Count += output.Length;
+            _count += output.Length;
         }
 
-        public bool Exists(Entity entity) => !m_Disposed && m_Store->Exists(entity);
+        public bool Exists(Entity entity) => !_disposed && _store->Exists(entity);
 
         EntityInChunk* Locate(Entity entity)
         {
             CheckAlive();
-            if (!m_Store->Exists(entity))
+            if (!_store->Exists(entity))
                 throw new ArgumentException(entity == Entity.Null ? "Entity.Null is not an entity" : $"{entity} does not exist (it was destroyed or belongs to another world)");
-            return m_Store->Entities + entity.Index;
+            return _store->Entities + entity.Index;
         }
 
-        Archetype ArchetypeOf(EntityInChunk* loc) => m_Archetypes[loc->Chunk->ArchetypeIndex];
+        Archetype ArchetypeOf(EntityInChunk* loc) => _archetypes[loc->Chunk->ArchetypeIndex];
 
         public void DestroyEntity(Entity entity)
         {
@@ -498,8 +498,8 @@ namespace ZEngine.Entities
             BeforeStructuralChange();
             RemoveRow(a, loc->Chunk, loc->IndexInChunk, true);
             FreeIndex(entity.Index);
-            m_Names.Remove(entity.Index);
-            m_Count--;
+            _names.Remove(entity.Index);
+            _count--;
         }
 
         public void DestroyEntity(NativeArray<Entity> entities)
@@ -529,8 +529,8 @@ namespace ZEngine.Entities
             Chunk* to = AllocateRows(dst, 1, out int toRow, out _);
             ArchetypeData* s = from->Archetype;
             ArchetypeData* d = to->Archetype;
-            object?[][]? sm = from->ManagedIndex >= 0 ? m_Managed[from->ManagedIndex] : null;
-            object?[][]? dm = to->ManagedIndex >= 0 ? m_Managed[to->ManagedIndex] : null;
+            object?[][]? sm = from->ManagedIndex >= 0 ? _managed[from->ManagedIndex] : null;
+            object?[][]? dm = to->ManagedIndex >= 0 ? _managed[to->ManagedIndex] : null;
             Chunk.Entities(to)[toRow] = entity;
             int si = 0;
             for (int di = 0; di < d->TypeCount; di++)
@@ -584,11 +584,11 @@ namespace ZEngine.Entities
         public NativeArray<Entity> Instantiate(Entity prefab, int count, Allocator allocator)
         {
             var result = new NativeArray<Entity>(count, allocator, NativeArrayOptions.UninitializedMemory);
-            Instantiate(prefab, new Span<Entity>(result.m_Buffer, count));
+            Instantiate(prefab, new Span<Entity>(result._buffer, count));
             return result;
         }
 
-        public void Instantiate(Entity prefab, NativeArray<Entity> output) => Instantiate(prefab, new Span<Entity>(output.m_Buffer, output.Length));
+        public void Instantiate(Entity prefab, NativeArray<Entity> output) => Instantiate(prefab, new Span<Entity>(output._buffer, output.Length));
 
         // Copies of an entity without its Prefab tag. Copies of a GameObject's entity are plain entities: they get its
         // data components, but not the GameObject, its MonoBehaviours or the link (a quick way to spawn many entities
@@ -608,16 +608,16 @@ namespace ZEngine.Entities
             }
             Archetype dst = Derive(src, types[..n], 0, 0);
             CreateEntities(dst, output);
-            loc = m_Store->Entities + prefab.Index;
+            loc = _store->Entities + prefab.Index;
             Chunk* from = loc->Chunk;
             int fromRow = loc->IndexInChunk;
             ArchetypeData* s = from->Archetype;
-            object?[][]? sm = from->ManagedIndex >= 0 ? m_Managed[from->ManagedIndex] : null;
+            object?[][]? sm = from->ManagedIndex >= 0 ? _managed[from->ManagedIndex] : null;
             foreach (Entity e in output)
             {
-                EntityInChunk* to = m_Store->Entities + e.Index;
+                EntityInChunk* to = _store->Entities + e.Index;
                 ArchetypeData* d = to->Chunk->Archetype;
-                object?[][]? dm = to->Chunk->ManagedIndex >= 0 ? m_Managed[to->Chunk->ManagedIndex] : null;
+                object?[][]? dm = to->Chunk->ManagedIndex >= 0 ? _managed[to->Chunk->ManagedIndex] : null;
                 for (int di = 0; di < d->TypeCount; di++)
                 {
                     int si = s->IndexOf(d->Types[di]);
@@ -652,9 +652,9 @@ namespace ZEngine.Entities
         public NativeArray<Entity> GetAllEntities(Allocator allocator = Allocator.Temp)
         {
             CheckAlive();
-            var result = new NativeArray<Entity>(m_Count, allocator, NativeArrayOptions.UninitializedMemory);
+            var result = new NativeArray<Entity>(_count, allocator, NativeArrayOptions.UninitializedMemory);
             int n = 0;
-            foreach (Archetype a in m_Archetypes)
+            foreach (Archetype a in _archetypes)
                 for (int c = 0; c < a.ChunkCount; c++)
                 {
                     Chunk* chunk = a.ChunkAt(c);
@@ -666,10 +666,10 @@ namespace ZEngine.Entities
         public void SetName(Entity entity, string name)
         {
             Locate(entity);
-            m_Names[entity.Index] = name;
+            _names[entity.Index] = name;
         }
 
-        public string GetName(Entity entity) => Exists(entity) && m_Names.TryGetValue(entity.Index, out string? n) ? n : "";
+        public string GetName(Entity entity) => Exists(entity) && _names.TryGetValue(entity.Index, out string? n) ? n : "";
 
         public EntityArchetype GetArchetype(Entity entity) => new(ArchetypeOf(Locate(entity)));
 
@@ -686,7 +686,7 @@ namespace ZEngine.Entities
         bool HasComponent(Entity entity, int typeIndex)
         {
             if (!Exists(entity)) return false;
-            return m_Store->Entities[entity.Index].Chunk->Archetype->IndexOf(typeIndex) >= 0;
+            return _store->Entities[entity.Index].Chunk->Archetype->IndexOf(typeIndex) >= 0;
         }
 
         // Adds a component with default (zeroed) data. Returns false when the entity already had it.
@@ -754,10 +754,10 @@ namespace ZEngine.Entities
             if (i < 0) throw new ArgumentException($"{entity} has no {TypeManager.GetType(typeIndex).Name}");
             if (write)
             {
-                m_Deps.CompleteWrite(typeIndex);
-                Chunk.ChangeVersions(loc->Chunk)[i] = m_Store->GlobalSystemVersion;
+                _deps.CompleteWrite(typeIndex);
+                Chunk.ChangeVersions(loc->Chunk)[i] = _store->GlobalSystemVersion;
             }
-            else m_Deps.CompleteRead(typeIndex);
+            else _deps.CompleteRead(typeIndex);
             return Chunk.Column(loc->Chunk, i) + loc->IndexInChunk * d->Sizes[i];
         }
 
@@ -792,10 +792,10 @@ namespace ZEngine.Entities
         internal object? GetObjectOrNull(Entity entity, int typeIndex)
         {
             if (!Exists(entity)) return null;
-            EntityInChunk* loc = m_Store->Entities + entity.Index;
+            EntityInChunk* loc = _store->Entities + entity.Index;
             ArchetypeData* d = loc->Chunk->Archetype;
             int i = d->IndexOf(typeIndex);
-            return i < 0 || d->ManagedSlots[i] < 0 ? null : m_Managed[loc->Chunk->ManagedIndex]![d->ManagedSlots[i]][loc->IndexInChunk];
+            return i < 0 || d->ManagedSlots[i] < 0 ? null : _managed[loc->Chunk->ManagedIndex]![d->ManagedSlots[i]][loc->IndexInChunk];
         }
 
         public T GetComponentObject<T>(Entity entity) where T : class
@@ -804,7 +804,7 @@ namespace ZEngine.Entities
             ArchetypeData* d = loc->Chunk->Archetype;
             int i = d->IndexOf(TypeManager.GetTypeIndex<T>());
             if (i < 0 || d->ManagedSlots[i] < 0) throw new ArgumentException($"{entity} has no {typeof(T).Name}");
-            return (T)m_Managed[loc->Chunk->ManagedIndex]![d->ManagedSlots[i]][loc->IndexInChunk]!;
+            return (T)_managed[loc->Chunk->ManagedIndex]![d->ManagedSlots[i]][loc->IndexInChunk]!;
         }
 
         void SetObject(Entity entity, int typeIndex, object value)
@@ -813,8 +813,8 @@ namespace ZEngine.Entities
             ArchetypeData* d = loc->Chunk->Archetype;
             int i = d->IndexOf(typeIndex);
             if (i < 0 || d->ManagedSlots[i] < 0) throw new ArgumentException($"{entity} has no {TypeManager.GetType(typeIndex).Name}");
-            m_Managed[loc->Chunk->ManagedIndex]![d->ManagedSlots[i]][loc->IndexInChunk] = value;
-            Chunk.ChangeVersions(loc->Chunk)[i] = m_Store->GlobalSystemVersion;
+            _managed[loc->Chunk->ManagedIndex]![d->ManagedSlots[i]][loc->IndexInChunk] = value;
+            Chunk.ChangeVersions(loc->Chunk)[i] = _store->GlobalSystemVersion;
         }
 
         // ---- buffers ---------------------------------------------------------------------------------------------------
@@ -830,78 +830,78 @@ namespace ZEngine.Entities
 
         // ---- singletons and jobs -------------------------------------------------------------------------------------
 
-        public void CompleteAllTrackedJobs() => m_Deps.CompleteAll();
+        public void CompleteAllTrackedJobs() => _deps.CompleteAll();
 
-        internal Archetype ArchetypeAt(int index) => m_Archetypes[index];
-        internal object?[][]? ManagedArrays(Chunk* c) => c->ManagedIndex >= 0 ? m_Managed[c->ManagedIndex] : null;
+        internal Archetype ArchetypeAt(int index) => _archetypes[index];
+        internal object?[][]? ManagedArrays(Chunk* c) => c->ManagedIndex >= 0 ? _managed[c->ManagedIndex] : null;
     }
 
     // Which jobs use which component types: main-thread access and structural changes complete just the jobs they
     // conflict with, and new jobs are scheduled after them.
     internal sealed class ComponentDependencies
     {
-        JobHandle[] m_Writers = new JobHandle[64];
-        JobHandle[] m_Readers = new JobHandle[64];
-        JobHandle m_All;
-        bool m_Any;
+        JobHandle[] _writers = new JobHandle[64];
+        JobHandle[] _readers = new JobHandle[64];
+        JobHandle _all;
+        bool _any;
 
         void Ensure(int typeIndex)
         {
-            if (typeIndex < m_Writers.Length) return;
-            int n = Math.Max(typeIndex + 1, m_Writers.Length * 2);
-            Array.Resize(ref m_Writers, n);
-            Array.Resize(ref m_Readers, n);
+            if (typeIndex < _writers.Length) return;
+            int n = Math.Max(typeIndex + 1, _writers.Length * 2);
+            Array.Resize(ref _writers, n);
+            Array.Resize(ref _readers, n);
         }
 
         // The jobs a new job that reads `reads` and writes `writes` must wait for.
         internal JobHandle GetDependency(ReadOnlySpan<int> reads, ReadOnlySpan<int> writes, JobHandle input)
         {
-            if (!m_Any) return input;
+            if (!_any) return input;
             JobHandle h = input;
             foreach (int t in reads)
-                if (t < m_Writers.Length) h = JobHandle.CombineDependencies(h, m_Writers[t]);
+                if (t < _writers.Length) h = JobHandle.CombineDependencies(h, _writers[t]);
             foreach (int t in writes)
-                if (t < m_Writers.Length) h = JobHandle.CombineDependencies(h, m_Writers[t], m_Readers[t]);
+                if (t < _writers.Length) h = JobHandle.CombineDependencies(h, _writers[t], _readers[t]);
             return h;
         }
 
         internal void AddDependency(ReadOnlySpan<int> reads, ReadOnlySpan<int> writes, JobHandle job)
         {
-            m_Any = true;
+            _any = true;
             foreach (int t in reads)
             {
                 Ensure(t);
-                m_Readers[t] = JobHandle.CombineDependencies(m_Readers[t], job);
+                _readers[t] = JobHandle.CombineDependencies(_readers[t], job);
             }
             foreach (int t in writes)
             {
                 Ensure(t);
-                m_Writers[t] = job;
-                m_Readers[t] = default;
+                _writers[t] = job;
+                _readers[t] = default;
             }
-            m_All = JobHandle.CombineDependencies(m_All, job);
+            _all = JobHandle.CombineDependencies(_all, job);
         }
 
         internal void CompleteRead(int typeIndex)
         {
-            if (m_Any && typeIndex < m_Writers.Length) m_Writers[typeIndex].Complete();
+            if (_any && typeIndex < _writers.Length) _writers[typeIndex].Complete();
         }
 
         internal void CompleteWrite(int typeIndex)
         {
-            if (!m_Any || typeIndex >= m_Writers.Length) return;
-            m_Writers[typeIndex].Complete();
-            m_Readers[typeIndex].Complete();
+            if (!_any || typeIndex >= _writers.Length) return;
+            _writers[typeIndex].Complete();
+            _readers[typeIndex].Complete();
         }
 
         internal void CompleteAll()
         {
-            if (!m_Any) return;
-            m_All.Complete();
-            Array.Clear(m_Writers);
-            Array.Clear(m_Readers);
-            m_All = default;
-            m_Any = false;
+            if (!_any) return;
+            _all.Complete();
+            Array.Clear(_writers);
+            Array.Clear(_readers);
+            _all = default;
+            _any = false;
         }
     }
 }

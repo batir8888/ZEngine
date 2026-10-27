@@ -50,24 +50,24 @@ namespace ZEngine.Rendering
     [UpdateInGroup(typeof(PresentationSystemGroup))]
     public sealed unsafe partial class EntitiesGraphicsSystem : SystemBase
     {
-        EntityQuery m_Query = null!;
-        int m_Structural = -1;
-        bool m_Submitted, m_Drawn;
-        readonly Dictionary<int, int> m_BatchOf = new();     // shared value index -> batch
-        readonly List<int> m_Values = new();                 // batch -> shared value index
-        int[] m_Counts = new int[16];
-        int[] m_Infos = new int[64];
-        float4x4[] m_Matrices = new float4x4[1024];
-        byte[] m_Refs = new byte[1024];
+        EntityQuery _query = null!;
+        int _structural = -1;
+        bool _submitted, _drawn;
+        readonly Dictionary<int, int> _batchOf = new();     // shared value index -> batch
+        readonly List<int> _values = new();                 // batch -> shared value index
+        int[] _counts = new int[16];
+        int[] _infos = new int[64];
+        float4x4[] _matrices = new float4x4[1024];
+        byte[] _refs = new byte[1024];
 
         protected override void OnCreate()
         {
-            m_Query = GetEntityQuery(ComponentType.ReadOnly<RenderMesh>(), ComponentType.ReadOnly<LocalToWorld>());
+            _query = GetEntityQuery(ComponentType.ReadOnly<RenderMesh>(), ComponentType.ReadOnly<LocalToWorld>());
         }
 
         protected override void OnDestroy()
         {
-            if (m_Drawn) Submit(0, 0, 0);
+            if (_drawn) Submit(0, 0, 0);
         }
 
         protected override void OnUpdate()
@@ -76,47 +76,47 @@ namespace ZEngine.Rendering
             int l2w = TypeManager.GetTypeIndex<LocalToWorld>();
             uint since = LastSystemVersion;
             // The transform jobs mark LocalToWorld as changed when they run: wait for them before looking.
-            m_Query.CompleteDependency();
-            bool changed = !m_Submitted || m.StructuralVersion != m_Structural;
-            ChunkIterator it = m_Query.Chunks();
+            _query.CompleteDependency();
+            bool changed = !_submitted || m.StructuralVersion != _structural;
+            ChunkIterator it = _query.Chunks();
             while (!changed && it.Next(out Chunk* c))
                 changed = ChangeFilter.DidChange(Chunk.ChangeVersions(c)[c->Archetype->IndexOf(l2w)], since);
             if (!changed) return;
 
             // Batches by RenderMesh value, then the instances of each batch side by side.
             int shared = TypeManager.GetTypeIndex<RenderMesh>();
-            m_BatchOf.Clear();
-            m_Values.Clear();
+            _batchOf.Clear();
+            _values.Clear();
             int total = 0;
-            it = m_Query.Chunks();
+            it = _query.Chunks();
             while (it.Next(out Chunk* c))
             {
                 int value = c->Archetype->SharedValues[c->Archetype->IndexOf(shared)];
-                if (!m_BatchOf.TryGetValue(value, out int b))
+                if (!_batchOf.TryGetValue(value, out int b))
                 {
-                    m_BatchOf[value] = b = m_Values.Count;
-                    m_Values.Add(value);
-                    if (m_Counts.Length < m_Values.Count) Array.Resize(ref m_Counts, m_Values.Count * 2);
-                    m_Counts[b] = 0;
+                    _batchOf[value] = b = _values.Count;
+                    _values.Add(value);
+                    if (_counts.Length < _values.Count) Array.Resize(ref _counts, _values.Count * 2);
+                    _counts[b] = 0;
                 }
-                m_Counts[b] += c->Count;
+                _counts[b] += c->Count;
                 total += c->Count;
             }
-            if (m_Matrices.Length < total) m_Matrices = new float4x4[Math.Max(total, m_Matrices.Length * 2)];
-            if (m_Infos.Length < m_Values.Count * 4) m_Infos = new int[m_Values.Count * 8];
-            Span<int> at = m_Values.Count <= 256 ? stackalloc int[m_Values.Count] : new int[m_Values.Count];
-            for (int b = 0, start = 0; b < m_Values.Count; b++)
+            if (_matrices.Length < total) _matrices = new float4x4[Math.Max(total, _matrices.Length * 2)];
+            if (_infos.Length < _values.Count * 4) _infos = new int[_values.Count * 8];
+            Span<int> at = _values.Count <= 256 ? stackalloc int[_values.Count] : new int[_values.Count];
+            for (int b = 0, start = 0; b < _values.Count; b++)
             {
                 at[b] = start;
-                start += m_Counts[b];
+                start += _counts[b];
             }
-            fixed (float4x4* dst = m_Matrices)
+            fixed (float4x4* dst = _matrices)
             {
-                it = m_Query.Chunks();
+                it = _query.Chunks();
                 while (it.Next(out Chunk* c))
                 {
                     ArchetypeData* d = c->Archetype;
-                    int b = m_BatchOf[d->SharedValues[d->IndexOf(shared)]];
+                    int b = _batchOf[d->SharedValues[d->IndexOf(shared)]];
                     long bytes = (long)c->Count * sizeof(float4x4);
                     Buffer.MemoryCopy(Chunk.Column(c, d->IndexOf(l2w)), dst + at[b], bytes, bytes);
                     at[b] += c->Count;
@@ -124,41 +124,41 @@ namespace ZEngine.Rendering
             }
 
             // Asset references and settings per batch.
-            List<RenderMesh> values = m.m_Shared.Of<RenderMesh>().Values;
+            List<RenderMesh> values = m._shared.Of<RenderMesh>().Values;
             int bytesUsed = 0;
-            for (int b = 0; b < m_Values.Count; b++)
+            for (int b = 0; b < _values.Count; b++)
             {
-                RenderMesh r = values[m_Values[b]];
+                RenderMesh r = values[_values[b]];
                 AppendRef(ref bytesUsed, r.mesh);
                 AppendRef(ref bytesUsed, r.material);
-                m_Infos[b * 4] = m_Counts[b];
-                m_Infos[b * 4 + 1] = r.layer;
-                m_Infos[b * 4 + 2] = (r.castShadows ? 1 : 0) | (r.receiveShadows ? 2 : 0);
-                m_Infos[b * 4 + 3] = 0;
+                _infos[b * 4] = _counts[b];
+                _infos[b * 4 + 1] = r.layer;
+                _infos[b * 4 + 2] = (r.castShadows ? 1 : 0) | (r.receiveShadows ? 2 : 0);
+                _infos[b * 4 + 3] = 0;
             }
-            Submit(m_Values.Count, total, bytesUsed);
-            m_Submitted = true;
-            m_Structural = m.StructuralVersion;
+            Submit(_values.Count, total, bytesUsed);
+            _submitted = true;
+            _structural = m.StructuralVersion;
         }
 
         void AppendRef(ref int used, string? text)
         {
             text ??= "";
             int need = used + Encoding.UTF8.GetMaxByteCount(text.Length) + 1;
-            if (m_Refs.Length < need) Array.Resize(ref m_Refs, Math.Max(need, m_Refs.Length * 2));
-            used += Encoding.UTF8.GetBytes(text, 0, text.Length, m_Refs, used);
-            m_Refs[used++] = 0;
+            if (_refs.Length < need) Array.Resize(ref _refs, Math.Max(need, _refs.Length * 2));
+            used += Encoding.UTF8.GetBytes(text, 0, text.Length, _refs, used);
+            _refs[used++] = 0;
         }
 
         void Submit(int batches, int instances, int refBytes)
         {
             if (Native.Api.RenderInstances == null) return;
-            if (refBytes == 0) m_Refs[0] = 0;
-            fixed (byte* refs = m_Refs)
-            fixed (int* infos = m_Infos)
-            fixed (float4x4* matrices = m_Matrices)
+            if (refBytes == 0) _refs[0] = 0;
+            fixed (byte* refs = _refs)
+            fixed (int* infos = _infos)
+            fixed (float4x4* matrices = _matrices)
                 Native.Api.RenderInstances(refs, infos, batches, (float*)matrices);
-            m_Drawn = batches > 0;
+            _drawn = batches > 0;
         }
     }
 }

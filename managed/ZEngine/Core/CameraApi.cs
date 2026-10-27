@@ -10,7 +10,7 @@ namespace ZEngine
     // over the camera's rect.
     public sealed partial class Camera
     {
-        float? m_Aspect;
+        float? _aspect;
 
         public int cullingMask { get => Native.GetInt(id, "cullingMask", -1); set => Native.SetInt(id, "cullingMask", value); }
 
@@ -37,13 +37,13 @@ namespace ZEngine
         {
             get
             {
-                if (m_Aspect.HasValue) return m_Aspect.Value;
+                if (_aspect.HasValue) return _aspect.Value;
                 int h = pixelHeight;
                 return h > 0 ? (float)pixelWidth / h : 1f;
             }
-            set => m_Aspect = value;
+            set => _aspect = value;
         }
-        public void ResetAspect() { m_Aspect = null; }
+        public void ResetAspect() { _aspect = null; }
 
         // The vertical field of view the camera renders with: a physical camera's comes from its lens, sensor and gate
         // fit at the current aspect.

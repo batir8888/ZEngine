@@ -68,14 +68,14 @@ namespace ZEngine.Entities
     // Identifies a system of a world (ISystem structs have no object to hold on to).
     public readonly struct SystemHandle : IEquatable<SystemHandle>
     {
-        internal readonly int m_Id;
-        internal readonly World? m_World;
-        internal SystemHandle(World world, int id) { m_World = world; m_Id = id; }
+        internal readonly int _id;
+        internal readonly World? _world;
+        internal SystemHandle(World world, int id) { _world = world; _id = id; }
 
         public static SystemHandle Null => default;
-        public bool Equals(SystemHandle other) => m_Id == other.m_Id && m_World == other.m_World;
+        public bool Equals(SystemHandle other) => _id == other._id && _world == other._world;
         public override bool Equals(object? obj) => obj is SystemHandle h && Equals(h);
-        public override int GetHashCode() => m_Id;
+        public override int GetHashCode() => _id;
         public static bool operator ==(SystemHandle a, SystemHandle b) => a.Equals(b);
         public static bool operator !=(SystemHandle a, SystemHandle b) => !a.Equals(b);
     }
@@ -84,12 +84,12 @@ namespace ZEngine.Entities
     // EntityManager.
     public readonly struct WorldUnmanaged
     {
-        internal readonly World? m_World;
-        internal WorldUnmanaged(World world) { m_World = world; }
-        public EntityManager EntityManager => m_World!.EntityManager;
-        public TimeData Time => m_World!.Time;
-        public string Name => m_World!.Name;
-        public bool IsCreated => m_World is { IsCreated: true };
+        internal readonly World? _world;
+        internal WorldUnmanaged(World world) { _world = world; }
+        public EntityManager EntityManager => _world!.EntityManager;
+        public TimeData Time => _world!.Time;
+        public string Name => _world!.Name;
+        public bool IsCreated => _world is { IsCreated: true };
     }
 
     // The state of one system: its world, queries, dependency and versions. ISystem methods get it by ref;
@@ -110,21 +110,21 @@ namespace ZEngine.Entities
         public uint GlobalSystemVersion => EntityManager.GlobalSystemVersion;
         public string DebugName => SystemType.Name;
 
-        internal ISystem? m_Struct;             // boxed ISystem
-        internal SystemBase? m_Managed;
-        internal readonly List<EntityQuery> m_Queries = new();
-        internal readonly List<EntityQuery> m_Required = new();
-        internal bool m_RequireMatching;
-        internal bool m_Running;
-        internal bool m_Created;
-        internal List<EntityCommandBufferSystem>? m_CommandBufferSystems;   // made buffers of these during this update
+        internal ISystem? _struct;             // boxed ISystem
+        internal SystemBase? _managed;
+        internal readonly List<EntityQuery> _queries = new();
+        internal readonly List<EntityQuery> _required = new();
+        internal bool _requireMatching;
+        internal bool _running;
+        internal bool _created;
+        internal List<EntityCommandBufferSystem>? _commandBufferSystems;   // made buffers of these during this update
 
         internal SystemState(World world, Type type, int id)
         {
             World = world;
             SystemType = type;
             SystemHandle = new SystemHandle(world, id);
-            m_RequireMatching = type.IsDefined(typeof(RequireMatchingQueriesForUpdateAttribute), true);
+            _requireMatching = type.IsDefined(typeof(RequireMatchingQueriesForUpdateAttribute), true);
         }
 
         public TimeData WorldTime => World.Time;
@@ -134,28 +134,28 @@ namespace ZEngine.Entities
         public EntityQuery GetEntityQuery(EntityQueryDesc desc)
         {
             var q = new EntityQuery(EntityManager, EntityManager.QueryData(desc), this);
-            m_Queries.Add(q);
+            _queries.Add(q);
             return q;
         }
 
         internal EntityQuery GetEntityQuery(EntityQueryData data)
         {
             var q = new EntityQuery(EntityManager, data, this);
-            m_Queries.Add(q);
+            _queries.Add(q);
             return q;
         }
 
         public void RequireForUpdate<T>() => RequireForUpdate(GetEntityQuery(ComponentType.ReadOnly<T>()));
-        public void RequireForUpdate(EntityQuery query) => m_Required.Add(query);
+        public void RequireForUpdate(EntityQuery query) => _required.Add(query);
 
         // False while a RequireForUpdate query has no entities, or (with [RequireMatchingQueriesForUpdate]) while none
         // of the system's queries has.
         public bool ShouldRunSystem()
         {
-            foreach (EntityQuery q in m_Required)
+            foreach (EntityQuery q in _required)
                 if (q.IsEmptyIgnoreFilter) return false;
-            if (!m_RequireMatching || m_Queries.Count == 0) return true;
-            foreach (EntityQuery q in m_Queries)
+            if (!_requireMatching || _queries.Count == 0) return true;
+            foreach (EntityQuery q in _queries)
                 if (!q.IsEmptyIgnoreFilter) return true;
             return false;
         }
@@ -163,32 +163,32 @@ namespace ZEngine.Entities
         public void CompleteDependency() => Dependency.Complete();
 
         public ComponentLookup<T> GetComponentLookup<T>(bool isReadOnly = false) where T : unmanaged, IComponentData
-            => new(EntityManager.m_Store, isReadOnly);
+            => new(EntityManager._store, isReadOnly);
         public BufferLookup<T> GetBufferLookup<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData
-            => new(EntityManager.m_Store, isReadOnly);
+            => new(EntityManager._store, isReadOnly);
         public ComponentTypeHandle<T> GetComponentTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IComponentData
             => new(isReadOnly, GlobalSystemVersion);
         public BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData
             => new(isReadOnly, GlobalSystemVersion);
         public EntityTypeHandle GetEntityTypeHandle() => default;
         public SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(TypeManager.GetTypeIndex<T>());
-        public EntityStorageInfoLookup GetEntityStorageInfoLookup() => new(EntityManager.m_Store);
+        public EntityStorageInfoLookup GetEntityStorageInfoLookup() => new(EntityManager._store);
     }
 
     // A system as a class: override OnUpdate (and the other callbacks as needed).
     public abstract class SystemBase
     {
-        internal SystemState m_State = null!;
+        internal SystemState _state = null!;
 
-        public World World => m_State.World;
-        public EntityManager EntityManager => m_State.EntityManager;
-        public SystemState CheckedStateRef => m_State;
-        public SystemHandle SystemHandle => m_State.SystemHandle;
-        public bool Enabled { get => m_State.Enabled; set => m_State.Enabled = value; }
-        public JobHandle Dependency { get => m_State.Dependency; set => m_State.Dependency = value; }
-        public uint LastSystemVersion => m_State.LastSystemVersion;
-        public uint GlobalSystemVersion => m_State.GlobalSystemVersion;
-        public ref readonly TimeData Time => ref World.m_Time;
+        public World World => _state.World;
+        public EntityManager EntityManager => _state.EntityManager;
+        public SystemState CheckedStateRef => _state;
+        public SystemHandle SystemHandle => _state.SystemHandle;
+        public bool Enabled { get => _state.Enabled; set => _state.Enabled = value; }
+        public JobHandle Dependency { get => _state.Dependency; set => _state.Dependency = value; }
+        public uint LastSystemVersion => _state.LastSystemVersion;
+        public uint GlobalSystemVersion => _state.GlobalSystemVersion;
+        public ref readonly TimeData Time => ref World._time;
 
         protected virtual void OnCreate() { }
         protected virtual void OnStartRunning() { }
@@ -203,20 +203,20 @@ namespace ZEngine.Entities
         internal void InvokeUpdate() => OnUpdate();
 
         // Updates the system now (normally its group does).
-        public void Update() => World.UpdateSystem(m_State);
+        public void Update() => World.UpdateSystem(_state);
 
-        public virtual bool ShouldRunSystem() => m_State.ShouldRunSystem();
+        public virtual bool ShouldRunSystem() => _state.ShouldRunSystem();
 
-        protected internal EntityQuery GetEntityQuery(params ComponentType[] all) => m_State.GetEntityQuery(all);
-        protected internal EntityQuery GetEntityQuery(EntityQueryDesc desc) => m_State.GetEntityQuery(desc);
-        protected void RequireForUpdate<T>() => m_State.RequireForUpdate<T>();
-        protected void RequireForUpdate(EntityQuery query) => m_State.RequireForUpdate(query);
-        public void CompleteDependency() => m_State.CompleteDependency();
+        protected internal EntityQuery GetEntityQuery(params ComponentType[] all) => _state.GetEntityQuery(all);
+        protected internal EntityQuery GetEntityQuery(EntityQueryDesc desc) => _state.GetEntityQuery(desc);
+        protected void RequireForUpdate<T>() => _state.RequireForUpdate<T>();
+        protected void RequireForUpdate(EntityQuery query) => _state.RequireForUpdate(query);
+        public void CompleteDependency() => _state.CompleteDependency();
 
-        public ComponentLookup<T> GetComponentLookup<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => m_State.GetComponentLookup<T>(isReadOnly);
-        public BufferLookup<T> GetBufferLookup<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => m_State.GetBufferLookup<T>(isReadOnly);
-        public ComponentTypeHandle<T> GetComponentTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => m_State.GetComponentTypeHandle<T>(isReadOnly);
-        public BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => m_State.GetBufferTypeHandle<T>(isReadOnly);
+        public ComponentLookup<T> GetComponentLookup<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => _state.GetComponentLookup<T>(isReadOnly);
+        public BufferLookup<T> GetBufferLookup<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => _state.GetBufferLookup<T>(isReadOnly);
+        public ComponentTypeHandle<T> GetComponentTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IComponentData => _state.GetComponentTypeHandle<T>(isReadOnly);
+        public BufferTypeHandle<T> GetBufferTypeHandle<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => _state.GetBufferTypeHandle<T>(isReadOnly);
         public EntityTypeHandle GetEntityTypeHandle() => default;
         public SharedComponentTypeHandle<T> GetSharedComponentTypeHandle<T>() where T : struct, ISharedComponentData => new(TypeManager.GetTypeIndex<T>());
     }
@@ -224,37 +224,37 @@ namespace ZEngine.Entities
     // A system that updates other systems, sorted by UpdateBefore/UpdateAfter and OrderFirst/OrderLast.
     public abstract class ComponentSystemGroup : SystemBase
     {
-        internal readonly List<SystemState> m_Systems = new();
-        bool m_Dirty;
+        internal readonly List<SystemState> _systems = new();
+        bool _dirty;
 
-        public IReadOnlyList<SystemState> Systems => m_Systems;
+        public IReadOnlyList<SystemState> Systems => _systems;
 
-        public void AddSystemToUpdateList(SystemBase system) => AddSystemToUpdateList(system.m_State);
+        public void AddSystemToUpdateList(SystemBase system) => AddSystemToUpdateList(system._state);
         public void AddSystemToUpdateList(SystemHandle system) => AddSystemToUpdateList(World.StateOf(system));
 
         internal void AddSystemToUpdateList(SystemState state)
         {
-            if (m_Systems.Contains(state)) return;
-            m_Systems.Add(state);
-            m_Dirty = true;
+            if (_systems.Contains(state)) return;
+            _systems.Add(state);
+            _dirty = true;
         }
 
-        public void RemoveSystemFromUpdateList(SystemBase system) => m_Dirty |= m_Systems.Remove(system.m_State);
-        public void RemoveSystemFromUpdateList(SystemHandle system) => m_Dirty |= m_Systems.Remove(World.StateOf(system));
+        public void RemoveSystemFromUpdateList(SystemBase system) => _dirty |= _systems.Remove(system._state);
+        public void RemoveSystemFromUpdateList(SystemHandle system) => _dirty |= _systems.Remove(World.StateOf(system));
 
         public void SortSystems()
         {
-            m_Dirty = false;
-            SystemSorter.Sort(m_Systems, GetType());
+            _dirty = false;
+            SystemSorter.Sort(_systems, GetType());
         }
 
         public override bool ShouldRunSystem() => true;
 
         protected override void OnUpdate()
         {
-            if (m_Dirty) SortSystems();
+            if (_dirty) SortSystems();
             // Systems may be removed while the group runs: iterate over the current list.
-            for (int i = 0; i < m_Systems.Count; i++) World.UpdateSystem(m_Systems[i]);
+            for (int i = 0; i < _systems.Count; i++) World.UpdateSystem(_systems[i]);
         }
     }
 

@@ -39,7 +39,7 @@ namespace ZEngine.Entities
         internal readonly EntityQueryOptions Options;
         internal readonly List<Archetype> Matching = new();
         internal EnabledFilter Enabled;             // per entity, when the query involves enableable components
-        readonly bool m_IncludeDisabled, m_IncludePrefab;
+        readonly bool _includeDisabled, _includePrefab;
 
         internal EntityQueryData(int[] all, int[] any, int[] none, int[] present, int[] disabledTypes, int[] absent, int[] reads, int[] writes, EntityQueryOptions options)
         {
@@ -53,8 +53,8 @@ namespace ZEngine.Entities
             Writes = writes;
             Options = options;
             int disabled = TypeManager.GetTypeIndex<Disabled>(), prefab = TypeManager.GetTypeIndex<Prefab>();
-            m_IncludeDisabled = (options & EntityQueryOptions.IncludeDisabledEntities) != 0 || Array.IndexOf(all, disabled) >= 0 || Array.IndexOf(any, disabled) >= 0 || Array.IndexOf(present, disabled) >= 0;
-            m_IncludePrefab = (options & EntityQueryOptions.IncludePrefab) != 0 || Array.IndexOf(all, prefab) >= 0 || Array.IndexOf(any, prefab) >= 0 || Array.IndexOf(present, prefab) >= 0;
+            _includeDisabled = (options & EntityQueryOptions.IncludeDisabledEntities) != 0 || Array.IndexOf(all, disabled) >= 0 || Array.IndexOf(any, disabled) >= 0 || Array.IndexOf(present, disabled) >= 0;
+            _includePrefab = (options & EntityQueryOptions.IncludePrefab) != 0 || Array.IndexOf(all, prefab) >= 0 || Array.IndexOf(any, prefab) >= 0 || Array.IndexOf(present, prefab) >= 0;
             foreach (int t in all)
                 if (TypeManager.IsEnableable(t)) Enabled.Add(t, EnabledFilter.Enabled);
             foreach (int t in disabledTypes)
@@ -70,8 +70,8 @@ namespace ZEngine.Entities
 
         internal void TryAdd(Archetype a)
         {
-            if (a.Disabled && !m_IncludeDisabled) return;
-            if (a.Prefab && !m_IncludePrefab) return;
+            if (a.Disabled && !_includeDisabled) return;
+            if (a.Prefab && !_includePrefab) return;
             foreach (int t in All)
                 if (!a.Has(t)) return;
             foreach (int t in Present)
@@ -153,70 +153,70 @@ namespace ZEngine.Entities
     // the bits out (`enabled` false): earlier jobs may still change them, so their runners test them when they run.
     internal unsafe struct ChunkIterator
     {
-        readonly EntityQueryData m_Data;
-        readonly ChangeFilter m_Filter;
-        readonly bool m_Enabled;
-        int m_Archetype, m_Chunk;
-        MaskWords m_Mask;
+        readonly EntityQueryData _data;
+        readonly ChangeFilter _filter;
+        readonly bool _enabled;
+        int _archetype, _chunk;
+        MaskWords _mask;
         public bool Masked;
         public int EntityCount;     // of the current chunk, that match
 
         public ChunkIterator(EntityQueryData data, ChangeFilter filter, bool enabled = true)
         {
-            m_Data = data;
-            m_Filter = filter;
-            m_Enabled = enabled && data.Enabled.Active;
-            m_Archetype = 0;
-            m_Chunk = -1;
+            _data = data;
+            _filter = filter;
+            _enabled = enabled && data.Enabled.Active;
+            _archetype = 0;
+            _chunk = -1;
             Masked = false;
             EntityCount = 0;
         }
 
         public bool Next(out Chunk* chunk)
         {
-            List<Archetype> archetypes = m_Data.Matching;
-            while (m_Archetype < archetypes.Count)
+            List<Archetype> archetypes = _data.Matching;
+            while (_archetype < archetypes.Count)
             {
-                Archetype a = archetypes[m_Archetype];
-                if (++m_Chunk < a.ChunkCount && (m_Chunk > 0 || m_Filter.PassesShared(a)))
+                Archetype a = archetypes[_archetype];
+                if (++_chunk < a.ChunkCount && (_chunk > 0 || _filter.PassesShared(a)))
                 {
-                    chunk = a.ChunkAt(m_Chunk);
-                    if (!m_Filter.Passes(chunk)) continue;
-                    if (!m_Enabled)
+                    chunk = a.ChunkAt(_chunk);
+                    if (!_filter.Passes(chunk)) continue;
+                    if (!_enabled)
                     {
                         EntityCount = chunk->Count;
                         return true;
                     }
                     int rows;
-                    fixed (ulong* mask = &m_Mask[0]) rows = m_Data.Enabled.Compute(chunk, mask);
+                    fixed (ulong* mask = &_mask[0]) rows = _data.Enabled.Compute(chunk, mask);
                     if (rows == 0) continue;
                     Masked = rows == 2;
-                    fixed (ulong* mask = &m_Mask[0]) EntityCount = Masked ? EnabledFilter.Count(mask, chunk->Count) : chunk->Count;
+                    fixed (ulong* mask = &_mask[0]) EntityCount = Masked ? EnabledFilter.Count(mask, chunk->Count) : chunk->Count;
                     return true;
                 }
-                m_Archetype++;
-                m_Chunk = -1;
+                _archetype++;
+                _chunk = -1;
             }
             chunk = null;
             return false;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly bool Passes(int row) => !Masked || (m_Mask[row >> 6] & (1UL << row)) != 0;
+        public readonly bool Passes(int row) => !Masked || (_mask[row >> 6] & (1UL << row)) != 0;
 
-        [UnscopedRef] public Span<ulong> Mask => m_Mask;
+        [UnscopedRef] public Span<ulong> Mask => _mask;
 
         // The chunk for IJobChunk.Execute: the mask points into this iterator (valid until Next).
         public ArchetypeChunk ArchetypeChunk(Chunk* c)
         {
-            fixed (ulong* mask = &m_Mask[0]) return new ArchetypeChunk(c, Masked ? mask : null);
+            fixed (ulong* mask = &_mask[0]) return new ArchetypeChunk(c, Masked ? mask : null);
         }
     }
 
     public sealed unsafe partial class EntityManager
     {
-        internal readonly List<EntityQueryData> m_Queries = new();
-        internal readonly Dictionary<int, List<EntityQueryData>> m_QueryCache = new();
+        internal readonly List<EntityQueryData> _queries = new();
+        internal readonly Dictionary<int, List<EntityQueryData>> _queryCache = new();
 
         public EntityQuery CreateEntityQuery(params ComponentType[] all) => CreateEntityQuery(new EntityQueryDesc { All = all });
 
@@ -300,12 +300,12 @@ namespace ZEngine.Entities
             foreach (int t in absent) h.Add(t);
             h.Add((int)options);
             int hash = h.ToHashCode();
-            if (m_QueryCache.TryGetValue(hash, out List<EntityQueryData>? list))
+            if (_queryCache.TryGetValue(hash, out List<EntityQueryData>? list))
             {
                 foreach (EntityQueryData q in list)
                     if (q.SameAs(all, any, none, writes, options, present, disabled, absent)) return q;
             }
-            else m_QueryCache[hash] = list = new List<EntityQueryData>(1);
+            else _queryCache[hash] = list = new List<EntityQueryData>(1);
             var reads = new List<int>();
             static void Read(List<int> reads, ReadOnlySpan<int> writes, ReadOnlySpan<int> types, bool enableableOnly)
             {
@@ -319,17 +319,17 @@ namespace ZEngine.Entities
             Read(reads, writes, none, true);
             var data = new EntityQueryData(all.ToArray(), any.ToArray(), none.ToArray(), present.ToArray(), disabled.ToArray(), absent.ToArray(),
                                            reads.ToArray(), writes.ToArray(), options);
-            foreach (Archetype a in m_Archetypes) data.TryAdd(a);
+            foreach (Archetype a in _archetypes) data.TryAdd(a);
             list.Add(data);
-            m_Queries.Add(data);
+            _queries.Add(data);
             return data;
         }
 
         // Main-thread access to a query's components: complete the jobs that conflict with it.
         internal void CompleteForMainThread(EntityQueryData q)
         {
-            foreach (int t in q.Reads) m_Deps.CompleteRead(t);
-            foreach (int t in q.Writes) m_Deps.CompleteWrite(t);
+            foreach (int t in q.Reads) _deps.CompleteRead(t);
+            foreach (int t in q.Writes) _deps.CompleteWrite(t);
         }
     }
 
@@ -337,78 +337,78 @@ namespace ZEngine.Entities
     // SystemBase.GetEntityQuery or SystemAPI.QueryBuilder.
     public sealed unsafe class EntityQuery
     {
-        internal readonly EntityManager m_Manager;
-        internal readonly EntityQueryData m_Data;
-        internal readonly SystemState? m_Owner;
-        internal ChangeFilter m_Filter;
+        internal readonly EntityManager _manager;
+        internal readonly EntityQueryData _data;
+        internal readonly SystemState? _owner;
+        internal ChangeFilter _filter;
 
         internal EntityQuery(EntityManager manager, EntityQueryData data, SystemState? owner)
         {
-            m_Manager = manager;
-            m_Data = data;
-            m_Owner = owner;
+            _manager = manager;
+            _data = data;
+            _owner = owner;
         }
 
         internal ChangeFilter Filter
         {
             get
             {
-                ChangeFilter f = m_Filter;
-                if (f.Active) f.Version = m_Owner?.LastSystemVersion ?? 0;
+                ChangeFilter f = _filter;
+                if (f.Active) f.Version = _owner?.LastSystemVersion ?? 0;
                 return f;
             }
         }
 
-        public EntityManager EntityManager => m_Manager;
+        public EntityManager EntityManager => _manager;
 
         public void SetChangedVersionFilter(ComponentType type)
         {
-            m_Filter = default;
-            m_Filter.Add(type.TypeIndex);
+            _filter = default;
+            _filter.Add(type.TypeIndex);
         }
 
         public void SetChangedVersionFilter(ComponentType[] types)
         {
-            m_Filter = default;
-            foreach (ComponentType t in types) m_Filter.Add(t.TypeIndex);
+            _filter = default;
+            foreach (ComponentType t in types) _filter.Add(t.TypeIndex);
         }
 
-        public void AddChangedVersionFilter(ComponentType type) => m_Filter.Add(type.TypeIndex);
+        public void AddChangedVersionFilter(ComponentType type) => _filter.Add(type.TypeIndex);
 
         // Only the entities whose shared component has this value (replaces the query's shared component filters).
         public void SetSharedComponentFilter<T>(T value) where T : struct, ISharedComponentData
         {
-            m_Filter.ResetShared();
+            _filter.ResetShared();
             AddSharedComponentFilter(value);
         }
 
         public void SetSharedComponentFilter<T1, T2>(T1 value1, T2 value2) where T1 : struct, ISharedComponentData where T2 : struct, ISharedComponentData
         {
-            m_Filter.ResetShared();
+            _filter.ResetShared();
             AddSharedComponentFilter(value1);
             AddSharedComponentFilter(value2);
         }
 
         public void AddSharedComponentFilter<T>(T value) where T : struct, ISharedComponentData
-            => m_Filter.AddShared(TypeManager.GetTypeIndex<T>(), m_Manager.m_Shared.Of<T>().IndexOf(value, true));
+            => _filter.AddShared(TypeManager.GetTypeIndex<T>(), _manager._shared.Of<T>().IndexOf(value, true));
 
         public void SetSharedComponentFilterManaged<T>(T value) where T : struct, ISharedComponentData => SetSharedComponentFilter(value);
         public void AddSharedComponentFilterManaged<T>(T value) where T : struct, ISharedComponentData => AddSharedComponentFilter(value);
 
-        public void ResetFilter() => m_Filter = default;
-        public bool HasFilter() => m_Filter.Active || m_Filter.SharedActive;
+        public void ResetFilter() => _filter = default;
+        public bool HasFilter() => _filter.Active || _filter.SharedActive;
 
         // Main-thread iteration. Enabled bits are written by jobs without a structural change: wait for those first.
         internal ChunkIterator Chunks()
         {
-            if (m_Data.Enabled.Active) CompleteBitWriters();
-            return new(m_Data, Filter);
+            if (_data.Enabled.Active) CompleteBitWriters();
+            return new(_data, Filter);
         }
 
         void CompleteBitWriters()
         {
-            foreach (int t in m_Data.Reads) m_Manager.m_Deps.CompleteRead(t);
-            foreach (int t in m_Data.Writes) m_Manager.m_Deps.CompleteRead(t);
+            foreach (int t in _data.Reads) _manager._deps.CompleteRead(t);
+            foreach (int t in _data.Writes) _manager._deps.CompleteRead(t);
         }
 
         public int CalculateEntityCount()
@@ -422,9 +422,9 @@ namespace ZEngine.Entities
         // Without change and shared component filters (enableable components still count).
         public int CalculateEntityCountWithoutFiltering()
         {
-            if (m_Data.Enabled.Active) return new EntityQuery(m_Manager, m_Data, null).CalculateEntityCount();
+            if (_data.Enabled.Active) return new EntityQuery(_manager, _data, null).CalculateEntityCount();
             int n = 0;
-            foreach (Archetype a in m_Data.Matching) n += a.EntityCount;
+            foreach (Archetype a in _data.Matching) n += a.EntityCount;
             return n;
         }
 
@@ -432,7 +432,7 @@ namespace ZEngine.Entities
         public int CalculateChunkCountWithoutFiltering()
         {
             int n = 0;
-            foreach (Archetype a in m_Data.Matching) n += a.ChunkCount;
+            foreach (Archetype a in _data.Matching) n += a.ChunkCount;
             return n;
         }
 
@@ -450,12 +450,12 @@ namespace ZEngine.Entities
         // Whether the entity matches (change and shared component filters aside; enableable components count).
         public bool Matches(Entity entity)
         {
-            if (!m_Manager.Exists(entity)) return false;
-            EntityInChunk loc = m_Manager.m_Store->Entities[entity.Index];
-            if (!m_Data.Matching.Contains(m_Manager.ArchetypeAt(loc.Chunk->ArchetypeIndex))) return false;
-            if (!m_Data.Enabled.Active) return true;
+            if (!_manager.Exists(entity)) return false;
+            EntityInChunk loc = _manager._store->Entities[entity.Index];
+            if (!_data.Matching.Contains(_manager.ArchetypeAt(loc.Chunk->ArchetypeIndex))) return false;
+            if (!_data.Enabled.Active) return true;
             CompleteBitWriters();
-            return m_Data.Enabled.Passes(loc.Chunk, loc.IndexInChunk);
+            return _data.Enabled.Passes(loc.Chunk, loc.IndexInChunk);
         }
 
         // Copies the rows of the iterator's chunk that match, `size` bytes each.
@@ -483,7 +483,7 @@ namespace ZEngine.Entities
             ChunkIterator it = Chunks();
             while (it.Next(out Chunk* c))
             {
-                CopyRows(ref it, c, (byte*)Chunk.Entities(c), (byte*)((Entity*)result.m_Buffer + n), sizeof(Entity), false);
+                CopyRows(ref it, c, (byte*)Chunk.Entities(c), (byte*)((Entity*)result._buffer + n), sizeof(Entity), false);
                 n += it.EntityCount;
             }
             return result;
@@ -492,7 +492,7 @@ namespace ZEngine.Entities
         public NativeArray<T> ToComponentDataArray<T>(Allocator allocator) where T : unmanaged, IComponentData
         {
             int t = TypeManager.GetTypeIndex<T>();
-            m_Manager.m_Deps.CompleteRead(t);
+            _manager._deps.CompleteRead(t);
             var result = new NativeArray<T>(CalculateEntityCount(), allocator, NativeArrayOptions.UninitializedMemory);
             int n = 0;
             ChunkIterator it = Chunks();
@@ -500,7 +500,7 @@ namespace ZEngine.Entities
             {
                 int i = c->Archetype->IndexOf(t);
                 if (i < 0) throw new InvalidOperationException($"The query does not require {typeof(T).Name}");
-                CopyRows(ref it, c, Chunk.Column(c, i), (byte*)((T*)result.m_Buffer + n), sizeof(T), false);
+                CopyRows(ref it, c, Chunk.Column(c, i), (byte*)((T*)result._buffer + n), sizeof(T), false);
                 n += it.EntityCount;
             }
             return result;
@@ -509,7 +509,7 @@ namespace ZEngine.Entities
         public void CopyFromComponentDataArray<T>(NativeArray<T> values) where T : unmanaged, IComponentData
         {
             int t = TypeManager.GetTypeIndex<T>();
-            m_Manager.m_Deps.CompleteWrite(t);
+            _manager._deps.CompleteWrite(t);
             if (values.Length != CalculateEntityCount()) throw new ArgumentException("The array length must match the query's entity count");
             int n = 0;
             ChunkIterator it = Chunks();
@@ -517,8 +517,8 @@ namespace ZEngine.Entities
             {
                 int i = c->Archetype->IndexOf(t);
                 if (i < 0) throw new InvalidOperationException($"The query does not require {typeof(T).Name}");
-                CopyRows(ref it, c, Chunk.Column(c, i), (byte*)((T*)values.m_Buffer + n), sizeof(T), true);
-                Chunk.ChangeVersions(c)[i] = m_Manager.GlobalSystemVersion;
+                CopyRows(ref it, c, Chunk.Column(c, i), (byte*)((T*)values._buffer + n), sizeof(T), true);
+                Chunk.ChangeVersions(c)[i] = _manager.GlobalSystemVersion;
                 n += it.EntityCount;
             }
         }
@@ -534,7 +534,7 @@ namespace ZEngine.Entities
             {
                 int i = c->Archetype->IndexOf(t);
                 if (i < 0 || c->Archetype->ManagedSlots[i] < 0) throw new InvalidOperationException($"The query does not require {typeof(T).Name}");
-                object?[] objects = m_Manager.ManagedArrays(c)![c->Archetype->ManagedSlots[i]];
+                object?[] objects = _manager.ManagedArrays(c)![c->Archetype->ManagedSlots[i]];
                 for (int k = 0; k < c->Count; k++)
                     if (it.Passes(k)) result[n++] = (T)objects[k]!;
             }
@@ -568,10 +568,10 @@ namespace ZEngine.Entities
         }
 
         public Entity GetSingletonEntity() => Single("GetSingletonEntity");
-        public T GetSingleton<T>() where T : unmanaged, IComponentData => m_Manager.GetComponentData<T>(Single("GetSingleton<" + typeof(T).Name + ">"));
-        public void SetSingleton<T>(T value) where T : unmanaged, IComponentData => m_Manager.SetComponentData(Single("SetSingleton<" + typeof(T).Name + ">"), value);
-        public RefRW<T> GetSingletonRW<T>() where T : unmanaged, IComponentData => new RefRW<T>(ref m_Manager.GetComponentDataRW<T>(Single("GetSingletonRW<" + typeof(T).Name + ">")));
-        public DynamicBuffer<T> GetSingletonBuffer<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => m_Manager.GetBuffer<T>(Single("GetSingletonBuffer"), isReadOnly);
+        public T GetSingleton<T>() where T : unmanaged, IComponentData => _manager.GetComponentData<T>(Single("GetSingleton<" + typeof(T).Name + ">"));
+        public void SetSingleton<T>(T value) where T : unmanaged, IComponentData => _manager.SetComponentData(Single("SetSingleton<" + typeof(T).Name + ">"), value);
+        public RefRW<T> GetSingletonRW<T>() where T : unmanaged, IComponentData => new RefRW<T>(ref _manager.GetComponentDataRW<T>(Single("GetSingletonRW<" + typeof(T).Name + ">")));
+        public DynamicBuffer<T> GetSingletonBuffer<T>(bool isReadOnly = false) where T : unmanaged, IBufferElementData => _manager.GetBuffer<T>(Single("GetSingletonBuffer"), isReadOnly);
 
         public bool TryGetSingletonEntity<T>(out Entity entity)
         {
@@ -583,15 +583,15 @@ namespace ZEngine.Entities
         public bool TryGetSingleton<T>(out T value) where T : unmanaged, IComponentData
         {
             if (!TryGetSingletonEntity<T>(out Entity e)) { value = default; return false; }
-            value = m_Manager.GetComponentData<T>(e);
+            value = _manager.GetComponentData<T>(e);
             return true;
         }
 
         // ---- jobs --------------------------------------------------------------------------------------------------------
 
-        public void CompleteDependency() => m_Manager.CompleteForMainThread(m_Data);
-        public JobHandle GetDependency() => m_Manager.m_Deps.GetDependency(m_Data.Reads, m_Data.Writes, default);
-        public void AddDependency(JobHandle job) => m_Manager.m_Deps.AddDependency(m_Data.Reads, m_Data.Writes, job);
+        public void CompleteDependency() => _manager.CompleteForMainThread(_data);
+        public JobHandle GetDependency() => _manager._deps.GetDependency(_data.Reads, _data.Writes, default);
+        public void AddDependency(JobHandle job) => _manager._deps.AddDependency(_data.Reads, _data.Writes, job);
     }
 
     // A chunk of a query's entities as seen by IJobChunk and EntityQuery.ToArchetypeChunkArray. When the query
@@ -601,165 +601,165 @@ namespace ZEngine.Entities
     // that match now, before the job's dependencies run.
     public readonly unsafe struct ArchetypeChunk : IEquatable<ArchetypeChunk>
     {
-        internal readonly Chunk* m_Chunk;
-        internal readonly ulong* m_Mask;    // the rows that match, null when all do
-        internal ArchetypeChunk(Chunk* chunk) { m_Chunk = chunk; m_Mask = null; }
-        internal ArchetypeChunk(Chunk* chunk, ulong* mask) { m_Chunk = chunk; m_Mask = mask; }
+        internal readonly Chunk* _chunk;
+        internal readonly ulong* _mask;    // the rows that match, null when all do
+        internal ArchetypeChunk(Chunk* chunk) { _chunk = chunk; _mask = null; }
+        internal ArchetypeChunk(Chunk* chunk, ulong* mask) { _chunk = chunk; _mask = mask; }
 
-        public int Count => m_Chunk->Count;
-        public int Capacity => m_Chunk->Capacity;
-        public bool Full => m_Chunk->Count == m_Chunk->Capacity;
-        public bool Invalid() => m_Chunk == null;
+        public int Count => _chunk->Count;
+        public int Capacity => _chunk->Capacity;
+        public bool Full => _chunk->Count == _chunk->Capacity;
+        public bool Invalid() => _chunk == null;
 
         public NativeArray<Entity> GetNativeArray(EntityTypeHandle handle)
-            => NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<Entity>(Chunk.Entities(m_Chunk), m_Chunk->Count, Allocator.None);
+            => NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<Entity>(Chunk.Entities(_chunk), _chunk->Count, Allocator.None);
 
-        public ReadOnlySpan<Entity> GetEntities() => new(Chunk.Entities(m_Chunk), m_Chunk->Count);
+        public ReadOnlySpan<Entity> GetEntities() => new(Chunk.Entities(_chunk), _chunk->Count);
 
-        public bool Has<T>(ref ComponentTypeHandle<T> handle) where T : unmanaged, IComponentData => m_Chunk->Archetype->IndexOf(handle.m_TypeIndex) >= 0;
-        public bool Has<T>() => m_Chunk->Archetype->IndexOf(TypeManager.GetTypeIndex<T>()) >= 0;
+        public bool Has<T>(ref ComponentTypeHandle<T> handle) where T : unmanaged, IComponentData => _chunk->Archetype->IndexOf(handle._typeIndex) >= 0;
+        public bool Has<T>() => _chunk->Archetype->IndexOf(TypeManager.GetTypeIndex<T>()) >= 0;
 
         byte* Column(int typeIndex, bool write, uint version, out int index)
         {
-            index = m_Chunk->Archetype->IndexOf(typeIndex);
+            index = _chunk->Archetype->IndexOf(typeIndex);
             if (index < 0) return null;
-            if (write) Chunk.ChangeVersions(m_Chunk)[index] = version;
-            return Chunk.Column(m_Chunk, index);
+            if (write) Chunk.ChangeVersions(_chunk)[index] = version;
+            return Chunk.Column(_chunk, index);
         }
 
         // The component column of the chunk (empty when the chunk does not have the component). Writable handles mark
         // the column as changed.
         public NativeArray<T> GetNativeArray<T>(ref ComponentTypeHandle<T> handle) where T : unmanaged, IComponentData
         {
-            byte* p = Column(handle.m_TypeIndex, !handle.m_IsReadOnly, handle.m_GlobalSystemVersion, out _);
-            return NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>(p, p == null ? 0 : m_Chunk->Count, Allocator.None);
+            byte* p = Column(handle._typeIndex, !handle._isReadOnly, handle._globalSystemVersion, out _);
+            return NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>(p, p == null ? 0 : _chunk->Count, Allocator.None);
         }
 
         public Span<T> GetSpan<T>(ref ComponentTypeHandle<T> handle) where T : unmanaged, IComponentData
         {
-            byte* p = Column(handle.m_TypeIndex, !handle.m_IsReadOnly, handle.m_GlobalSystemVersion, out _);
-            return p == null ? Span<T>.Empty : new Span<T>(p, m_Chunk->Count);
+            byte* p = Column(handle._typeIndex, !handle._isReadOnly, handle._globalSystemVersion, out _);
+            return p == null ? Span<T>.Empty : new Span<T>(p, _chunk->Count);
         }
 
         public ReadOnlySpan<T> GetReadOnlySpan<T>(ref ComponentTypeHandle<T> handle) where T : unmanaged, IComponentData
         {
-            byte* p = Column(handle.m_TypeIndex, false, 0, out _);
-            return p == null ? ReadOnlySpan<T>.Empty : new ReadOnlySpan<T>(p, m_Chunk->Count);
+            byte* p = Column(handle._typeIndex, false, 0, out _);
+            return p == null ? ReadOnlySpan<T>.Empty : new ReadOnlySpan<T>(p, _chunk->Count);
         }
 
         public BufferAccessor<T> GetBufferAccessor<T>(ref BufferTypeHandle<T> handle) where T : unmanaged, IBufferElementData
         {
-            byte* p = Column(handle.m_TypeIndex, !handle.m_IsReadOnly, handle.m_GlobalSystemVersion, out _);
-            return new BufferAccessor<T>((BufferHeader*)p, p == null ? 0 : m_Chunk->Count);
+            byte* p = Column(handle._typeIndex, !handle._isReadOnly, handle._globalSystemVersion, out _);
+            return new BufferAccessor<T>((BufferHeader*)p, p == null ? 0 : _chunk->Count);
         }
 
         public uint GetChangeVersion<T>(ref ComponentTypeHandle<T> handle) where T : unmanaged, IComponentData
         {
-            int i = m_Chunk->Archetype->IndexOf(handle.m_TypeIndex);
-            return i < 0 ? 0 : Chunk.ChangeVersions(m_Chunk)[i];
+            int i = _chunk->Archetype->IndexOf(handle._typeIndex);
+            return i < 0 ? 0 : Chunk.ChangeVersions(_chunk)[i];
         }
 
         public bool DidChange<T>(ref ComponentTypeHandle<T> handle, uint version) where T : unmanaged, IComponentData
             => ChangeFilter.DidChange(GetChangeVersion(ref handle), version);
 
-        public bool Has<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData => m_Chunk->Archetype->IndexOf(handle.m_TypeIndex) >= 0;
+        public bool Has<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData => _chunk->Archetype->IndexOf(handle._typeIndex) >= 0;
 
         // The index of the chunk's value of a shared component in the world (equal values, equal indices; -1 when the
         // chunk does not have it).
         public int GetSharedComponentIndex<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData
         {
-            int i = m_Chunk->Archetype->IndexOf(handle.m_TypeIndex);
-            return i < 0 ? -1 : m_Chunk->Archetype->SharedValues[i];
+            int i = _chunk->Archetype->IndexOf(handle._typeIndex);
+            return i < 0 ? -1 : _chunk->Archetype->SharedValues[i];
         }
 
         public T GetSharedComponent<T>(SharedComponentTypeHandle<T> handle) where T : struct, ISharedComponentData
         {
             int v = GetSharedComponentIndex(handle);
             if (v < 0) throw new ArgumentException($"The chunk has no {typeof(T).Name}");
-            return SharedComponentStore.FromHandle(m_Chunk->Archetype->Store).Of<T>().Values[v];
+            return SharedComponentStore.FromHandle(_chunk->Archetype->Store).Of<T>().Values[v];
         }
 
         public T GetSharedComponent<T>(SharedComponentTypeHandle<T> handle, EntityManager entityManager) where T : struct, ISharedComponentData => GetSharedComponent(handle);
 
         // Enableable components of the chunk's entities (Set marks the component as changed; safe from parallel jobs).
         public bool IsComponentEnabled<T>(ref ComponentTypeHandle<T> handle, int entityIndexInChunk) where T : unmanaged, IComponentData
-            => EnableBit.Get(EnableBits(handle.m_TypeIndex, false, 0), entityIndexInChunk);
+            => EnableBit.Get(EnableBits(handle._typeIndex, false, 0), entityIndexInChunk);
 
         public void SetComponentEnabled<T>(ref ComponentTypeHandle<T> handle, int entityIndexInChunk, bool value) where T : unmanaged, IComponentData
         {
-            if (handle.m_IsReadOnly) throw new InvalidOperationException($"ComponentTypeHandle<{typeof(T).Name}> is read-only");
-            EnableBit.SetAtomic(EnableBits(handle.m_TypeIndex, true, handle.m_GlobalSystemVersion), entityIndexInChunk, value);
+            if (handle._isReadOnly) throw new InvalidOperationException($"ComponentTypeHandle<{typeof(T).Name}> is read-only");
+            EnableBit.SetAtomic(EnableBits(handle._typeIndex, true, handle._globalSystemVersion), entityIndexInChunk, value);
         }
 
         public bool IsComponentEnabled<T>(ref BufferTypeHandle<T> handle, int entityIndexInChunk) where T : unmanaged, IBufferElementData
-            => EnableBit.Get(EnableBits(handle.m_TypeIndex, false, 0), entityIndexInChunk);
+            => EnableBit.Get(EnableBits(handle._typeIndex, false, 0), entityIndexInChunk);
 
         public void SetComponentEnabled<T>(ref BufferTypeHandle<T> handle, int entityIndexInChunk, bool value) where T : unmanaged, IBufferElementData
         {
-            if (handle.m_IsReadOnly) throw new InvalidOperationException($"BufferTypeHandle<{typeof(T).Name}> is read-only");
-            EnableBit.SetAtomic(EnableBits(handle.m_TypeIndex, true, handle.m_GlobalSystemVersion), entityIndexInChunk, value);
+            if (handle._isReadOnly) throw new InvalidOperationException($"BufferTypeHandle<{typeof(T).Name}> is read-only");
+            EnableBit.SetAtomic(EnableBits(handle._typeIndex, true, handle._globalSystemVersion), entityIndexInChunk, value);
         }
 
         ulong* EnableBits(int typeIndex, bool write, uint version)
         {
-            int i = m_Chunk->Archetype->IndexOf(typeIndex);
+            int i = _chunk->Archetype->IndexOf(typeIndex);
             if (i < 0) throw new ArgumentException($"The chunk has no {TypeManager.GetType(typeIndex).Name}");
-            if (m_Chunk->Archetype->EnableOffsets[i] == 0) throw new InvalidOperationException($"{TypeManager.GetType(typeIndex).Name} is not an IEnableableComponent");
-            if (write) Chunk.ChangeVersions(m_Chunk)[i] = version;
-            return Chunk.EnableBits(m_Chunk, i);
+            if (_chunk->Archetype->EnableOffsets[i] == 0) throw new InvalidOperationException($"{TypeManager.GetType(typeIndex).Name} is not an IEnableableComponent");
+            if (write) Chunk.ChangeVersions(_chunk)[i] = version;
+            return Chunk.EnableBits(_chunk, i);
         }
         public T GetSharedComponentManaged<T>(SharedComponentTypeHandle<T> handle, EntityManager entityManager) where T : struct, ISharedComponentData => GetSharedComponent(handle);
 
-        public bool Equals(ArchetypeChunk other) => m_Chunk == other.m_Chunk;
+        public bool Equals(ArchetypeChunk other) => _chunk == other._chunk;
         public override bool Equals(object? obj) => obj is ArchetypeChunk c && Equals(c);
-        public override int GetHashCode() => ((nint)m_Chunk).GetHashCode();
-        public static bool operator ==(ArchetypeChunk a, ArchetypeChunk b) => a.m_Chunk == b.m_Chunk;
-        public static bool operator !=(ArchetypeChunk a, ArchetypeChunk b) => a.m_Chunk != b.m_Chunk;
+        public override int GetHashCode() => ((nint)_chunk).GetHashCode();
+        public static bool operator ==(ArchetypeChunk a, ArchetypeChunk b) => a._chunk == b._chunk;
+        public static bool operator !=(ArchetypeChunk a, ArchetypeChunk b) => a._chunk != b._chunk;
     }
 
     // Access to a component in ArchetypeChunk (IJobChunk). Get it from SystemState/SystemBase/SystemAPI and call Update
     // each frame when it is kept in a field.
     public struct ComponentTypeHandle<T> : IComponentAccess where T : unmanaged, IComponentData
     {
-        int IComponentAccess.AccessTypeIndex => m_TypeIndex;
-        bool IComponentAccess.AccessReadOnly => m_IsReadOnly;
+        int IComponentAccess.AccessTypeIndex => _typeIndex;
+        bool IComponentAccess.AccessReadOnly => _isReadOnly;
 
-        internal int m_TypeIndex;
-        internal bool m_IsReadOnly;
-        internal uint m_GlobalSystemVersion;
+        internal int _typeIndex;
+        internal bool _isReadOnly;
+        internal uint _globalSystemVersion;
 
         internal ComponentTypeHandle(bool isReadOnly, uint version)
         {
-            m_TypeIndex = TypeManager.GetTypeIndex<T>();
-            m_IsReadOnly = isReadOnly;
-            m_GlobalSystemVersion = version;
+            _typeIndex = TypeManager.GetTypeIndex<T>();
+            _isReadOnly = isReadOnly;
+            _globalSystemVersion = version;
         }
 
-        public bool IsReadOnly => m_IsReadOnly;
-        public uint GlobalSystemVersion => m_GlobalSystemVersion;
-        public void Update(ref SystemState state) => m_GlobalSystemVersion = state.GlobalSystemVersion;
-        public void Update(SystemBase system) => m_GlobalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
+        public bool IsReadOnly => _isReadOnly;
+        public uint GlobalSystemVersion => _globalSystemVersion;
+        public void Update(ref SystemState state) => _globalSystemVersion = state.GlobalSystemVersion;
+        public void Update(SystemBase system) => _globalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
     }
 
     public struct BufferTypeHandle<T> : IComponentAccess where T : unmanaged, IBufferElementData
     {
-        int IComponentAccess.AccessTypeIndex => m_TypeIndex;
-        bool IComponentAccess.AccessReadOnly => m_IsReadOnly;
+        int IComponentAccess.AccessTypeIndex => _typeIndex;
+        bool IComponentAccess.AccessReadOnly => _isReadOnly;
 
-        internal int m_TypeIndex;
-        internal bool m_IsReadOnly;
-        internal uint m_GlobalSystemVersion;
+        internal int _typeIndex;
+        internal bool _isReadOnly;
+        internal uint _globalSystemVersion;
 
         internal BufferTypeHandle(bool isReadOnly, uint version)
         {
-            m_TypeIndex = TypeManager.GetTypeIndex<T>();
-            m_IsReadOnly = isReadOnly;
-            m_GlobalSystemVersion = version;
+            _typeIndex = TypeManager.GetTypeIndex<T>();
+            _isReadOnly = isReadOnly;
+            _globalSystemVersion = version;
         }
 
-        public bool IsReadOnly => m_IsReadOnly;
-        public void Update(ref SystemState state) => m_GlobalSystemVersion = state.GlobalSystemVersion;
-        public void Update(SystemBase system) => m_GlobalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
+        public bool IsReadOnly => _isReadOnly;
+        public void Update(ref SystemState state) => _globalSystemVersion = state.GlobalSystemVersion;
+        public void Update(SystemBase system) => _globalSystemVersion = system.CheckedStateRef.GlobalSystemVersion;
     }
 
     public struct EntityTypeHandle

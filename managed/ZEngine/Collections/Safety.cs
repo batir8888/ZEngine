@@ -27,25 +27,25 @@ namespace ZEngine.Collections.LowLevel.Unsafe
     [StructLayout(LayoutKind.Sequential)]
     public unsafe struct AtomicSafetyHandle
     {
-        internal SafetyNode* m_Node;
-        internal int m_Version;
-        internal int m_Flags;
+        internal SafetyNode* _node;
+        internal int _version;
+        internal int _flags;
 
         internal const int InJob = 1, ReadOnlyFlag = 2, WriteOnlyFlag = 4, UncheckedFlag = 8;
 
         // Global switch (the editor's Jobs > Safety Checks): on in the editor, off in players; ZENGINE_JOBS_SAFETY=0|1
         // overrides it. Checks are skipped entirely while it is off.
-        internal static bool s_Enabled = true;
+        internal static bool s_enabled = true;
 
-        public static bool SafetyChecksEnabled => s_Enabled;
+        public static bool SafetyChecksEnabled => s_enabled;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal readonly bool Checked() => s_Enabled && (m_Flags & UncheckedFlag) == 0;
+        internal readonly bool Checked() => s_enabled && (_flags & UncheckedFlag) == 0;
 
         public static AtomicSafetyHandle Create()
         {
             SafetyNode* n = SafetyNodePool.Rent();
-            return new AtomicSafetyHandle { m_Node = n, m_Version = n->Version };
+            return new AtomicSafetyHandle { _node = n, _version = n->Version };
         }
 
         // A handle that is never disposed (for containers that wrap foreign memory).
@@ -54,60 +54,60 @@ namespace ZEngine.Collections.LowLevel.Unsafe
         static AtomicSafetyHandle CreateStatic()
         {
             SafetyNode* n = SafetyNodePool.Rent();
-            return new AtomicSafetyHandle { m_Node = n, m_Version = n->Version };
+            return new AtomicSafetyHandle { _node = n, _version = n->Version };
         }
 
-        public static bool IsDefaultValue(in AtomicSafetyHandle handle) => handle.m_Node == null;
-        public static bool IsHandleValid(in AtomicSafetyHandle handle) => handle.m_Node != null && handle.m_Node->Version == handle.m_Version;
+        public static bool IsDefaultValue(in AtomicSafetyHandle handle) => handle._node == null;
+        public static bool IsHandleValid(in AtomicSafetyHandle handle) => handle._node != null && handle._node->Version == handle._version;
 
         // Disposes the container's node; every copy of the handle becomes invalid.
         public static void Release(AtomicSafetyHandle handle)
         {
-            if (handle.m_Node == null) return;
-            if (handle.m_Node->Version != handle.m_Version) return;
-            SafetyNodePool.Return(handle.m_Node);
+            if (handle._node == null) return;
+            if (handle._node->Version != handle._version) return;
+            SafetyNodePool.Return(handle._node);
         }
 
         public static void CheckDeallocateAndThrow(in AtomicSafetyHandle handle)
         {
             if (!handle.Checked()) return;
             CheckExistsAndThrow(handle);
-            if ((handle.m_Flags & InJob) == 0 && (handle.m_Node->Readers | handle.m_Node->Writers) != 0)
+            if ((handle._flags & InJob) == 0 && (handle._node->Readers | handle._node->Writers) != 0)
                 throw new InvalidOperationException(
                     $"The native container can not be disposed because it is used by the scheduled job {JobName(handle)}. " +
                     "Call JobHandle.Complete() on the job first, or use Dispose(JobHandle).");
-            if ((handle.m_Flags & InJob) != 0 && (handle.m_Flags & ReadOnlyFlag) != 0)
+            if ((handle._flags & InJob) != 0 && (handle._flags & ReadOnlyFlag) != 0)
                 throw new InvalidOperationException("The native container is declared [ReadOnly] in the job and can not be disposed there.");
         }
 
         public static void CheckExistsAndThrow(in AtomicSafetyHandle handle)
         {
-            if (handle.m_Node == null) ThrowNotCreated();
-            if (handle.m_Node->Version != handle.m_Version || ((handle.m_Flags & InJob) == 0 && handle.m_Node->Disposed != 0)) ThrowDisposed();
+            if (handle._node == null) ThrowNotCreated();
+            if (handle._node->Version != handle._version || ((handle._flags & InJob) == 0 && handle._node->Disposed != 0)) ThrowDisposed();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void CheckReadAndThrow(in AtomicSafetyHandle handle)
         {
-            SafetyNode* n = handle.m_Node;
-            if (n == null || n->Version != handle.m_Version) CheckExistsAndThrow(handle);
-            if ((handle.m_Flags & InJob) == 0)
+            SafetyNode* n = handle._node;
+            if (n == null || n->Version != handle._version) CheckExistsAndThrow(handle);
+            if ((handle._flags & InJob) == 0)
             {
                 if ((n->Writers | n->Disposed) != 0) ThrowMainThreadRead(handle);
             }
-            else if ((handle.m_Flags & WriteOnlyFlag) != 0) ThrowWriteOnly();
+            else if ((handle._flags & WriteOnlyFlag) != 0) ThrowWriteOnly();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void CheckWriteAndThrow(in AtomicSafetyHandle handle)
         {
-            SafetyNode* n = handle.m_Node;
-            if (n == null || n->Version != handle.m_Version) CheckExistsAndThrow(handle);
-            if ((handle.m_Flags & InJob) == 0)
+            SafetyNode* n = handle._node;
+            if (n == null || n->Version != handle._version) CheckExistsAndThrow(handle);
+            if ((handle._flags & InJob) == 0)
             {
                 if ((n->Readers | n->Writers | n->Disposed) != 0) ThrowMainThreadWrite(handle);
             }
-            else if ((handle.m_Flags & ReadOnlyFlag) != 0) ThrowReadOnly();
+            else if ((handle._flags & ReadOnlyFlag) != 0) ThrowReadOnly();
         }
 
         // Reading the length is allowed while jobs only read the container.
@@ -116,19 +116,19 @@ namespace ZEngine.Collections.LowLevel.Unsafe
         // A read-only view of the handle (NativeArray.AsReadOnly and friends).
         public static AtomicSafetyHandle AsReadOnly(AtomicSafetyHandle handle)
         {
-            handle.m_Flags |= ReadOnlyFlag;
+            handle._flags |= ReadOnlyFlag;
             return handle;
         }
 
         // Treats the handle as if a job used it: the main-thread checks are skipped (used by containers created inside
         // jobs and by NativeArrayUnsafeUtility).
-        public static void UseSecondaryVersion(ref AtomicSafetyHandle handle) => handle.m_Flags |= InJob;
+        public static void UseSecondaryVersion(ref AtomicSafetyHandle handle) => handle._flags |= InJob;
         public static void SetAllowReadOrWriteAccess(ref AtomicSafetyHandle handle, bool allow)
         {
-            if (allow) handle.m_Flags |= UncheckedFlag; else handle.m_Flags &= ~UncheckedFlag;
+            if (allow) handle._flags |= UncheckedFlag; else handle._flags &= ~UncheckedFlag;
         }
 
-        static string JobName(in AtomicSafetyHandle h) => JobScheduler.NameOfSlot(h.m_Node->LastJob);
+        static string JobName(in AtomicSafetyHandle h) => JobScheduler.NameOfSlot(h._node->LastJob);
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void ThrowNotCreated() => throw new NullReferenceException("The native container has not been created (it is a default value) or was already disposed.");
@@ -141,15 +141,15 @@ namespace ZEngine.Collections.LowLevel.Unsafe
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void ThrowMainThreadRead(in AtomicSafetyHandle h)
         {
-            if (h.m_Node->Disposed != 0) ThrowDisposed();
+            if (h._node->Disposed != 0) ThrowDisposed();
             throw new InvalidOperationException($"The previously scheduled job {JobName(h)} writes to the native container. " +
                                                 "You must call JobHandle.Complete() on the job before you can read from the container safely.");
         }
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void ThrowMainThreadWrite(in AtomicSafetyHandle h)
         {
-            if (h.m_Node->Disposed != 0) ThrowDisposed();
-            string what = h.m_Node->Writers != 0 ? "writes to" : "reads from";
+            if (h._node->Disposed != 0) ThrowDisposed();
+            string what = h._node->Writers != 0 ? "writes to" : "reads from";
             throw new InvalidOperationException($"The previously scheduled job {JobName(h)} {what} the native container. " +
                                                 "You must call JobHandle.Complete() on the job before you can write to the container safely.");
         }

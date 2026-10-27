@@ -37,7 +37,7 @@ namespace ZEngine.Entities
     [InlineArray(32)]
     internal struct MaskWords
     {
-        ulong m_Word;
+        ulong _word;
     }
 
     // What a query asks of the enableable components, per entity: enabled (WithAll, query elements), disabled
@@ -47,17 +47,17 @@ namespace ZEngine.Entities
         public const byte Enabled = 0, Disabled = 1, None = 2, AnyEnableable = 3, AnyOther = 4;
         const int Max = 16;
 
-        fixed int m_Types[Max];
-        fixed byte m_Modes[Max];
-        int m_Count;
+        fixed int _types[Max];
+        fixed byte _modes[Max];
+        int _count;
 
-        public readonly bool Active => m_Count > 0;
+        public readonly bool Active => _count > 0;
 
         public void Add(int typeIndex, byte mode)
         {
-            if (m_Count == Max) throw new InvalidOperationException($"A query can filter at most {Max} enableable components");
-            m_Types[m_Count] = typeIndex;
-            m_Modes[m_Count++] = mode;
+            if (_count == Max) throw new InvalidOperationException($"A query can filter at most {Max} enableable components");
+            _types[_count] = typeIndex;
+            _modes[_count++] = mode;
         }
 
         // The rows of the chunk that pass: 0 none, 1 all, 2 those set in `mask` (one bit per row).
@@ -71,10 +71,10 @@ namespace ZEngine.Entities
             ArchetypeData* d = c->Archetype;
             ulong* any = stackalloc ulong[words];
             bool anyClause = false, anyMet = false, anyBits = false;
-            for (int k = 0; k < m_Count; k++)
+            for (int k = 0; k < _count; k++)
             {
-                int i = d->IndexOf(m_Types[k]);
-                byte mode = m_Modes[k];
+                int i = d->IndexOf(_types[k]);
+                byte mode = _modes[k];
                 if (mode is AnyOther or AnyEnableable) anyClause = true;
                 if (mode == AnyOther) anyMet |= i >= 0;
                 if (i < 0 || mode == AnyOther) continue;
@@ -123,28 +123,28 @@ namespace ZEngine.Entities
     // while (e.NextEntityIndex(out int i)) { ... }.
     public unsafe struct ChunkEntityEnumerator
     {
-        readonly ulong* m_Mask;
-        readonly int m_Count;
-        int m_Index;
+        readonly ulong* _mask;
+        readonly int _count;
+        int _index;
 
         public ChunkEntityEnumerator(in ArchetypeChunk chunk)
         {
-            m_Mask = chunk.m_Mask;
-            m_Count = chunk.Count;
-            m_Index = -1;
+            _mask = chunk._mask;
+            _count = chunk.Count;
+            _index = -1;
         }
 
         public bool NextEntityIndex(out int index)
         {
-            while (++m_Index < m_Count)
+            while (++_index < _count)
             {
-                if (m_Mask == null || EnableBit.Get(m_Mask, m_Index))
+                if (_mask == null || EnableBit.Get(_mask, _index))
                 {
-                    index = m_Index;
+                    index = _index;
                     return true;
                 }
             }
-            index = m_Count;
+            index = _count;
             return false;
         }
     }
@@ -153,29 +153,29 @@ namespace ZEngine.Entities
     // not (as WithPresent).
     public readonly unsafe struct EnabledRefRW<T> : IQueryElement where T : unmanaged, IEnableableComponent
     {
-        readonly ulong* m_Bits;
-        readonly int m_Index;
+        readonly ulong* _bits;
+        readonly int _index;
 
         int IQueryElement.ElementTypeIndex => TypeManager.GetTypeIndex<T>();
         QueryElementKind IQueryElement.ElementKind => QueryElementKind.EnabledReadWrite;
 
-        public bool ValueRO => EnableBit.Get(m_Bits, m_Index);
+        public bool ValueRO => EnableBit.Get(_bits, _index);
         public bool ValueRW
         {
-            get => EnableBit.Get(m_Bits, m_Index);
-            set => EnableBit.SetAtomic(m_Bits, m_Index, value);
+            get => EnableBit.Get(_bits, _index);
+            set => EnableBit.SetAtomic(_bits, _index, value);
         }
     }
 
     public readonly unsafe struct EnabledRefRO<T> : IQueryElement where T : unmanaged, IEnableableComponent
     {
-        readonly ulong* m_Bits;
-        readonly int m_Index;
+        readonly ulong* _bits;
+        readonly int _index;
 
         int IQueryElement.ElementTypeIndex => TypeManager.GetTypeIndex<T>();
         QueryElementKind IQueryElement.ElementKind => QueryElementKind.EnabledReadOnly;
 
-        public bool ValueRO => EnableBit.Get(m_Bits, m_Index);
+        public bool ValueRO => EnableBit.Get(_bits, _index);
     }
 
     // The layout of EnabledRefRW/RO, made by QueryElement.
@@ -196,7 +196,7 @@ namespace ZEngine.Entities
         {
             EntityInChunk* loc = Locate(entity);
             int i = EnableIndex(loc, entity, typeIndex);
-            m_Deps.CompleteRead(typeIndex);
+            _deps.CompleteRead(typeIndex);
             return EnableBit.Get(Chunk.EnableBits(loc->Chunk, i), loc->IndexInChunk);
         }
 
@@ -205,8 +205,8 @@ namespace ZEngine.Entities
         {
             EntityInChunk* loc = Locate(entity);
             int i = EnableIndex(loc, entity, typeIndex);
-            m_Deps.CompleteWrite(typeIndex);
-            Chunk.ChangeVersions(loc->Chunk)[i] = m_Store->GlobalSystemVersion;
+            _deps.CompleteWrite(typeIndex);
+            Chunk.ChangeVersions(loc->Chunk)[i] = _store->GlobalSystemVersion;
             EnableBit.Set(Chunk.EnableBits(loc->Chunk, i), loc->IndexInChunk, value);
         }
 

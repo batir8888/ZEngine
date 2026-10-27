@@ -10,9 +10,9 @@ namespace ZEngine.Entities
     // become entities live in it.
     public sealed class World : IDisposable
     {
-        static readonly List<World> s_All = new();
-        public static IReadOnlyList<World> All => s_All;
-        internal static World? s_Default;
+        static readonly List<World> s_all = new();
+        public static IReadOnlyList<World> All => s_all;
+        internal static World? s_default;
 
         // The world of GameObject entities and of the engine's frame loop. In Play mode it is created with every system
         // of the project on first use (or on the first frame when the project has systems).
@@ -20,84 +20,84 @@ namespace ZEngine.Entities
         {
             get
             {
-                if (s_Default is not { IsCreated: true }) s_Default = EntitiesRuntime.CreateDefaultWorld() ?? s_Default;
-                return s_Default is { IsCreated: true } ? s_Default : null;
+                if (s_default is not { IsCreated: true }) s_default = EntitiesRuntime.CreateDefaultWorld() ?? s_default;
+                return s_default is { IsCreated: true } ? s_default : null;
             }
-            set => s_Default = value;
+            set => s_default = value;
         }
 
         public string Name { get; }
         public EntityManager EntityManager { get; }
         public bool IsCreated { get; private set; } = true;
         public WorldUnmanaged Unmanaged => new(this);
-        internal TimeData m_Time;
-        public TimeData Time => m_Time;
+        internal TimeData _time;
+        public TimeData Time => _time;
 
-        readonly List<SystemState> m_Systems = new();
-        readonly Dictionary<int, SystemState> m_ById = new();
-        readonly Dictionary<Type, SystemState> m_ByType = new();
-        int m_NextId = 1;
+        readonly List<SystemState> _systems = new();
+        readonly Dictionary<int, SystemState> _byId = new();
+        readonly Dictionary<Type, SystemState> _byType = new();
+        int _nextId = 1;
 
         public World(string name)
         {
             Name = name;
             EntityManager = new EntityManager(this);
-            s_All.Add(this);
+            s_all.Add(this);
         }
 
         public override string ToString() => Name;
 
-        public void SetTime(TimeData time) => m_Time = time;
+        public void SetTime(TimeData time) => _time = time;
 
-        public IReadOnlyList<SystemState> Systems => m_Systems;
+        public IReadOnlyList<SystemState> Systems => _systems;
 
         // ---- creating and finding systems -----------------------------------------------------------------------------
 
-        public T CreateSystemManaged<T>() where T : SystemBase => (T)CreateState(typeof(T)).m_Managed!;
-        public SystemBase CreateSystemManaged(Type type) => CreateState(type).m_Managed ?? throw new ArgumentException($"{type.Name} is not a SystemBase");
+        public T CreateSystemManaged<T>() where T : SystemBase => (T)CreateState(typeof(T))._managed!;
+        public SystemBase CreateSystemManaged(Type type) => CreateState(type)._managed ?? throw new ArgumentException($"{type.Name} is not a SystemBase");
         public SystemHandle CreateSystem<T>() where T : struct, ISystem => CreateState(typeof(T)).SystemHandle;
         public SystemHandle CreateSystem(Type type) => CreateState(type).SystemHandle;
 
-        public T? GetExistingSystemManaged<T>() where T : SystemBase => m_ByType.TryGetValue(typeof(T), out SystemState? s) ? (T?)s.m_Managed : null;
-        public SystemBase? GetExistingSystemManaged(Type type) => m_ByType.TryGetValue(type, out SystemState? s) ? s.m_Managed : null;
+        public T? GetExistingSystemManaged<T>() where T : SystemBase => _byType.TryGetValue(typeof(T), out SystemState? s) ? (T?)s._managed : null;
+        public SystemBase? GetExistingSystemManaged(Type type) => _byType.TryGetValue(type, out SystemState? s) ? s._managed : null;
         public T GetOrCreateSystemManaged<T>() where T : SystemBase => GetExistingSystemManaged<T>() ?? CreateSystemManaged<T>();
         public SystemBase GetOrCreateSystemManaged(Type type) => GetExistingSystemManaged(type) ?? CreateSystemManaged(type);
 
         public SystemHandle GetExistingSystem<T>() => GetExistingSystem(typeof(T));
-        public SystemHandle GetExistingSystem(Type type) => m_ByType.TryGetValue(type, out SystemState? s) ? s.SystemHandle : SystemHandle.Null;
+        public SystemHandle GetExistingSystem(Type type) => _byType.TryGetValue(type, out SystemState? s) ? s.SystemHandle : SystemHandle.Null;
         public SystemHandle GetOrCreateSystem<T>() => GetOrCreateSystem(typeof(T));
-        public SystemHandle GetOrCreateSystem(Type type) => m_ByType.TryGetValue(type, out SystemState? s) ? s.SystemHandle : CreateState(type).SystemHandle;
+        public SystemHandle GetOrCreateSystem(Type type) => _byType.TryGetValue(type, out SystemState? s) ? s.SystemHandle : CreateState(type).SystemHandle;
 
         // The state of a system (for ISystem structs: their data is the boxed struct, see GetSystem).
         public SystemState GetSystemState(SystemHandle system) => StateOf(system);
 
         // The current value of an ISystem struct (a copy).
-        public T GetSystem<T>(SystemHandle system) where T : struct, ISystem => (T)StateOf(system).m_Struct!;
+        public T GetSystem<T>(SystemHandle system) where T : struct, ISystem => (T)StateOf(system)._struct!;
 
         internal SystemState StateOf(SystemHandle h)
         {
-            if (h.m_World != this || !m_ById.TryGetValue(h.m_Id, out SystemState? s)) throw new ArgumentException("The system does not exist in this world");
+            if (h._world != this || !_byId.TryGetValue(h._id, out SystemState? s)) throw new ArgumentException("The system does not exist in this world");
             return s;
         }
 
         SystemState CreateState(Type type)
         {
             CheckCreated();
-            var s = new SystemState(this, type, m_NextId++);
+            var s = new SystemState(this, type, _nextId++);
             if (typeof(SystemBase).IsAssignableFrom(type) && !type.IsAbstract)
             {
                 var system = (SystemBase)Activator.CreateInstance(type, nonPublic: true)!;
-                system.m_State = s;
-                s.m_Managed = system;
+                system._state = s;
+                s._managed = system;
             }
             else if (type.IsValueType && typeof(ISystem).IsAssignableFrom(type))
-                s.m_Struct = (ISystem)Activator.CreateInstance(type)!;
+                s._struct = (ISystem)Activator.CreateInstance(type)!;
             else throw new ArgumentException($"{type.Name} is neither a SystemBase class nor an ISystem struct");
-            m_Systems.Add(s);
-            m_ById[s.SystemHandle.m_Id] = s;
-            m_ByType.TryAdd(type, s);
+            _systems.Add(s);
+            _byId[s.SystemHandle._id] = s;
+            _byType.TryAdd(type, s);
             Invoke(s, Callback.Create);
-            s.m_Created = true;
+            s._created = true;
             return s;
         }
 
@@ -106,25 +106,25 @@ namespace ZEngine.Entities
         public void DestroySystem(SystemHandle system)
         {
             SystemState s = StateOf(system);
-            foreach (SystemState g in m_Systems)
-                if (g.m_Managed is ComponentSystemGroup group) group.m_Systems.Remove(s);
+            foreach (SystemState g in _systems)
+                if (g._managed is ComponentSystemGroup group) group._systems.Remove(s);
             Destroy(s);
-            m_Systems.Remove(s);
-            m_ById.Remove(s.SystemHandle.m_Id);
-            if (m_ByType.TryGetValue(s.SystemType, out SystemState? first) && first == s)
+            _systems.Remove(s);
+            _byId.Remove(s.SystemHandle._id);
+            if (_byType.TryGetValue(s.SystemType, out SystemState? first) && first == s)
             {
-                m_ByType.Remove(s.SystemType);
-                foreach (SystemState other in m_Systems)
-                    if (other.SystemType == s.SystemType) { m_ByType[s.SystemType] = other; break; }
+                _byType.Remove(s.SystemType);
+                foreach (SystemState other in _systems)
+                    if (other.SystemType == s.SystemType) { _byType[s.SystemType] = other; break; }
             }
         }
 
         void Destroy(SystemState s)
         {
             s.Dependency.Complete();
-            if (s.m_Running)
+            if (s._running)
             {
-                s.m_Running = false;
+                s._running = false;
                 Invoke(s, Callback.Stop);
             }
             Invoke(s, Callback.Destroy);
@@ -140,7 +140,7 @@ namespace ZEngine.Entities
             SystemState.Current = s;
             try
             {
-                if (s.m_Managed is { } m)
+                if (s._managed is { } m)
                 {
                     switch (what)
                     {
@@ -151,7 +151,7 @@ namespace ZEngine.Entities
                         case Callback.Destroy: m.InvokeDestroy(); break;
                     }
                 }
-                else if (s.m_Struct is { } st)
+                else if (s._struct is { } st)
                 {
                     SystemState state = s;
                     switch (what)
@@ -176,20 +176,20 @@ namespace ZEngine.Entities
 
         internal void UpdateSystem(SystemState s)
         {
-            if (!IsCreated || !s.m_Created) return;
-            bool run = s.Enabled && (s.m_Managed?.ShouldRunSystem() ?? s.ShouldRunSystem());
+            if (!IsCreated || !s._created) return;
+            bool run = s.Enabled && (s._managed?.ShouldRunSystem() ?? s.ShouldRunSystem());
             if (!run)
             {
-                if (s.m_Running)
+                if (s._running)
                 {
-                    s.m_Running = false;
+                    s._running = false;
                     Invoke(s, Callback.Stop);
                 }
                 return;
             }
-            if (!s.m_Running)
+            if (!s._running)
             {
-                s.m_Running = true;
+                s._running = true;
                 Invoke(s, Callback.Start);
             }
             EntityManager.BumpGlobalSystemVersion();
@@ -197,7 +197,7 @@ namespace ZEngine.Entities
             Invoke(s, Callback.Update);
             s.LastSystemVersion = EntityManager.GlobalSystemVersion;
             // Jobs of this update may record into command buffers it made: their playback waits for them.
-            if (s.m_CommandBufferSystems is { Count: > 0 } ecbSystems)
+            if (s._commandBufferSystems is { Count: > 0 } ecbSystems)
             {
                 foreach (EntityCommandBufferSystem ecb in ecbSystems) ecb.AddJobHandleForProducer(s.Dependency);
                 ecbSystems.Clear();
@@ -221,21 +221,21 @@ namespace ZEngine.Entities
             if (!IsCreated) return;
             Companions.OnWorldDisposing(this);
             EntityManager.CompleteAllTrackedJobs();
-            for (int i = m_Systems.Count - 1; i >= 0; i--) Destroy(m_Systems[i]);
-            m_Systems.Clear();
-            m_ById.Clear();
-            m_ByType.Clear();
+            for (int i = _systems.Count - 1; i >= 0; i--) Destroy(_systems[i]);
+            _systems.Clear();
+            _byId.Clear();
+            _byType.Clear();
             EntityManager.Dispose();
             IsCreated = false;
-            s_All.Remove(this);
-            if (s_Default == this) s_Default = null;
+            s_all.Remove(this);
+            if (s_default == this) s_default = null;
         }
 
         internal static void DisposeAll()
         {
-            for (int i = s_All.Count - 1; i >= 0; i--)
+            for (int i = s_all.Count - 1; i >= 0; i--)
             {
-                try { s_All[i].Dispose(); }
+                try { s_all[i].Dispose(); }
                 catch (Exception e) { Debug.LogException(e); }
             }
         }
@@ -315,7 +315,7 @@ namespace ZEngine.Entities
                 group.AddSystemToUpdateList(s);
             }
             foreach (SystemState s in world.Systems)
-                if (s.m_Managed is ComponentSystemGroup g) g.SortSystems();
+                if (s._managed is ComponentSystemGroup g) g.SortSystems();
         }
     }
 }
