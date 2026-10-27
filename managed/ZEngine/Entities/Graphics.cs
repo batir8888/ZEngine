@@ -75,12 +75,13 @@ namespace ZEngine.Rendering
             EntityManager m = EntityManager;
             int l2w = TypeManager.GetTypeIndex<LocalToWorld>();
             uint since = LastSystemVersion;
+            // The transform jobs mark LocalToWorld as changed when they run: wait for them before looking.
+            m_Query.CompleteDependency();
             bool changed = !m_Submitted || m.StructuralVersion != m_Structural;
             ChunkIterator it = m_Query.Chunks();
             while (!changed && it.Next(out Chunk* c))
                 changed = ChangeFilter.DidChange(Chunk.ChangeVersions(c)[c->Archetype->IndexOf(l2w)], since);
             if (!changed) return;
-            m_Query.CompleteDependency();
 
             // Batches by RenderMesh value, then the instances of each batch side by side.
             int shared = TypeManager.GetTypeIndex<RenderMesh>();
