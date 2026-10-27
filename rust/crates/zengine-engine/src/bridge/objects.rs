@@ -646,14 +646,13 @@ unsafe extern "C" fn tf_read_many(ids: *const u32, n: i32, out: *mut f32, state:
         };
         let s = e.scene().borrow();
         for ((&go, o), st) in ids.iter().zip(out.iter_mut()).zip(state.iter_mut()) {
-            if !s.is_alive(go) {
+            let Some(g) = s.get(go) else {
                 *st = 0;
                 continue;
-            }
-            *st = if s.active_in_hierarchy(go) { 1 } else { 2 };
-            let p = s.position(go);
-            let q = s.rotation(go);
-            *o = [p.x, p.y, p.z, s.lossy_scale(go).x, q.x, q.y, q.z, q.w];
+            };
+            *st = if s.active_in_hierarchy_of(g) { 1 } else { 2 };
+            let (p, q, scale) = s.world_pose_at_slot(g.transform_slot());
+            *o = [p.x, p.y, p.z, scale, q.x, q.y, q.z, q.w];
         }
     })
 }
@@ -672,14 +671,11 @@ unsafe extern "C" fn tf_write_many(ids: *const u32, n: i32, data: *const f32) {
         };
         let mut s = e.scene().borrow_mut();
         for (&go, d) in ids.iter().zip(data) {
-            if !s.is_alive(go) {
-                continue;
-            }
-            s.set_position(go, Vec3::new(d[0], d[1], d[2]));
-            s.set_rotation(go, Quat::new(d[4], d[5], d[6], d[7]).normalized());
-            // The world scale carries bit noise from the rotation: only a real change rescales (and so rebuilds
-            // physics bodies).
-            let old = s.lossy_scale(go).x;
+            let Some(slot) = s.get(go).map(|g| g.transform_slot()) else { continue };
+            // The world scale before the move (the rotation adds bit noise to it): only a real change rescales (and
+            // so rebuilds physics bodies).
+            let old = s.world_pose_at_slot(slot).2;
+            s.set_world_pose(go, Vec3::new(d[0], d[1], d[2]), Quat::new(d[4], d[5], d[6], d[7]).normalized());
             if (d[3] - old).abs() > old.abs() * 1e-5 {
                 let mut t = s.transform_mut(go);
                 t.local_scale = if old != 0.0 { t.local_scale * (d[3] / old) } else { Vec3::new(d[3], d[3], d[3]) };

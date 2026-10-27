@@ -321,10 +321,11 @@ namespace ZEngine.Entities
         static void Reserve(int n)
         {
             if (s_Ids.Length >= n) return;
+            // Keeps what is there: Push grows the buffers while filling them.
             int cap = Math.Max(n, s_Ids.Length * 2);
-            s_Ids = new uint[cap];
-            s_Values = new LocalTransform[cap];
-            s_States = new byte[cap];
+            Array.Resize(ref s_Ids, cap);
+            Array.Resize(ref s_Values, cap);
+            Array.Resize(ref s_States, cap);
         }
 
         // GameObjects that moved since the last sync update their entity's LocalTransform; dead ones lose their entity,
@@ -418,8 +419,12 @@ namespace ZEngine.Entities
 
         static bool Same(in LocalTransform a, in LocalTransform b)
         {
+            // Bitwise (NaN equals itself, -0 differs from 0): 32 bytes as four longs.
             fixed (LocalTransform* pa = &a, pb = &b)
-                return new ReadOnlySpan<byte>(pa, sizeof(LocalTransform)).SequenceEqual(new ReadOnlySpan<byte>(pb, sizeof(LocalTransform)));
+            {
+                ulong* x = (ulong*)pa, y = (ulong*)pb;
+                return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) == 0;
+            }
         }
     }
 
