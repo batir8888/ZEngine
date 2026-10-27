@@ -34,11 +34,30 @@ def arity(n: int) -> str:
     current_e = f"({gets}, Chunk.Entities(m_Chunk)[m_Index])"
     jd = f"EntityJobData<TJob, {targs}>"
     runner_loop = f"""            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            if (data.Enabled.Active)
+            {{
+                RunMasked(ref data, begin, end);
+                return;
+            }}
             for (int c = begin; c < end; c++)
             {{
                 EntityJobChunk ch = chunks[c];
                 for (int i = 0; i < ch.Count; i++) data.Job.Execute({at});
             }}"""
+    masked_loop = f"""        // Queries with enableable components: the rows that match are tested when the job runs.
+        static unsafe void RunMasked(ref {jd} data, int begin, int end)
+        {{
+            var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
+            ulong* mask = stackalloc ulong[32];
+            for (int c = begin; c < end; c++)
+            {{
+                EntityJobChunk ch = chunks[c];
+                int rows = data.Enabled.Compute(ch.Chunk, mask);
+                for (int i = 0; i < ch.Count; i++)
+                    if (rows == 1 || (rows == 2 && (mask[i >> 6] & (1UL << i)) != 0)) data.Job.Execute({at});
+            }}
+        }}
+"""
 
     def with_methods(name: str) -> str:
         return f"""        public {name}<{targs}> WithAll<TC>() {{ var r = this; r.m_State.AddAll(TypeManager.GetTypeIndex<TC>(), true); return r; }}
@@ -47,7 +66,10 @@ def arity(n: int) -> str:
         public {name}<{targs}> WithAny<TC1, TC2>() => WithAny<TC1>().WithAny<TC2>();
         public {name}<{targs}> WithNone<TC>() {{ var r = this; r.m_State.AddNone(TypeManager.GetTypeIndex<TC>()); return r; }}
         public {name}<{targs}> WithNone<TC1, TC2>() => WithNone<TC1>().WithNone<TC2>();
-        public {name}<{targs}> WithAbsent<TC>() => WithNone<TC>();
+        public {name}<{targs}> WithAbsent<TC>() {{ var r = this; r.m_State.AddAbsent(TypeManager.GetTypeIndex<TC>()); return r; }}
+        // Enableable components: the entities that have it, enabled or not / only disabled.
+        public {name}<{targs}> WithPresent<TC>() {{ var r = this; r.m_State.AddPresent(TypeManager.GetTypeIndex<TC>(), true); return r; }}
+        public {name}<{targs}> WithDisabled<TC>() {{ var r = this; r.m_State.AddDisabled(TypeManager.GetTypeIndex<TC>(), true); return r; }}
         public {name}<{targs}> WithOptions(EntityQueryOptions options) {{ var r = this; r.m_State.Options |= options; return r; }}
         // Only chunks where the component changed since the system last ran (it joins the query, read-only).
         public {name}<{targs}> WithChangeFilter<TC>()
@@ -115,8 +137,16 @@ def arity(n: int) -> str:
                 m_Index = m_Count = 0;
 {clear}            }}
 
+            // Rows of chunks where only some entities match (enableable components) are skipped one by one.
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count || NextChunk();
+            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+
+            bool NextMatch()
+            {{
+                for (; m_Index < m_Count; m_Index++)
+                    if (m_Chunks.Passes(m_Index)) return true;
+                return NextChunk();
+            }}
 
             bool NextChunk()
             {{
@@ -128,6 +158,7 @@ def arity(n: int) -> str:
                 }}
 {resolve}                m_Index = 0;
                 m_Count = c->Count;
+                while (!m_Chunks.Passes(m_Index)) m_Index++;
                 return true;
             }}
 
@@ -156,7 +187,8 @@ def arity(n: int) -> str:
         {{
 {check_job}            QueryBuilderState access = m_State;
             JobComponentAccess<TJob>.Collect(ref job, ref access);
-            var data = new {jd} {{ Job = job, Chunks = JobChunkExtensions.CollectChunks(m_State.Resolve(m_Manager), m_State.Filter) }};
+            EntityQueryData q = m_State.Resolve(m_Manager);
+            var data = new {jd} {{ Job = job, Chunks = JobChunkExtensions.CollectChunks(q, m_State.Filter), Enabled = q.Enabled }};
             var chunks = (EntityJobChunk*)data.Chunks.m_Buffer;
             for (int k = 0; k < data.Chunks.Length; k++)
             {{
@@ -203,7 +235,14 @@ def arity(n: int) -> str:
 {clear}            }}
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public bool MoveNext() => ++m_Index < m_Count || NextChunk();
+            public bool MoveNext() => ++m_Index < m_Count && !m_Chunks.Masked || NextMatch();
+
+            bool NextMatch()
+            {{
+                for (; m_Index < m_Count; m_Index++)
+                    if (m_Chunks.Passes(m_Index)) return true;
+                return NextChunk();
+            }}
 
             bool NextChunk()
             {{
@@ -216,6 +255,7 @@ def arity(n: int) -> str:
                 m_Chunk = c;
 {resolve}                m_Index = 0;
                 m_Count = c->Count;
+                while (!m_Chunks.Passes(m_Index)) m_Index++;
                 return true;
             }}
 
@@ -231,6 +271,7 @@ def arity(n: int) -> str:
     {{
         public TJob Job;
         [ReadOnly, DeallocateOnJobCompletion] public NativeArray<EntityJobChunk> Chunks;
+        public EnabledFilter Enabled;
     }}
 
     internal struct EntityJobRunner<TJob, {targs}> : IRangeRunner<{jd}> where TJob : struct, IJobEntity<{targs}>
@@ -245,7 +286,8 @@ def arity(n: int) -> str:
         {{
 {runner_loop}
         }}
-    }}
+
+{masked_loop}    }}
 
 """
 

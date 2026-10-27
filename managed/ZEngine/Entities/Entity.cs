@@ -71,6 +71,7 @@ namespace ZEngine.Entities
         public bool IsManagedComponent => TypeManager.GetInfo(TypeIndex).Kind == ComponentKind.Managed;
         public bool IsSharedComponent => TypeManager.GetInfo(TypeIndex).Kind == ComponentKind.Shared;
         public bool IsZeroSized => TypeManager.GetInfo(TypeIndex).SizeInChunk == 0;
+        public bool IsEnableable => TypeManager.GetInfo(TypeIndex).Enableable;
 
         public static bool operator ==(ComponentType a, ComponentType b) => a.TypeIndex == b.TypeIndex && a.AccessModeType == b.AccessModeType;
         public static bool operator !=(ComponentType a, ComponentType b) => !(a == b);

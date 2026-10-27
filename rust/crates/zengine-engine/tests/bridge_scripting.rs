@@ -239,6 +239,7 @@ fn scripts_through_the_bridge() {
     entities(&engine, &root);
     code_optimization(&engine, &root);
     entity_rendering(&engine, &root);
+    enableable_components(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
     cameras(&engine, &root);
@@ -2964,6 +2965,172 @@ fn entity_rendering(e: &Engine, root: &Path) {
     e.exit_play();
     assert!(e.scene().borrow().instances().is_empty());
     std::fs::remove_file(root.join("Assets/Scripts/RenderProbe.cs")).unwrap();
+    rebuild(e);
+}
+
+const ENABLE_PROBE_CS: &str = r#"using System;
+using ZEngine;
+using ZEngine.Burst;
+using ZEngine.Collections;
+using ZEngine.Entities;
+using ZEngine.Jobs;
+
+public struct Stunned : IComponentData, IEnableableComponent { public float Time; }
+public struct Alive : IComponentData, IEnableableComponent { }
+public struct Speed : IComponentData { public float Value; }
+public struct Moved : IComponentData { }
+
+[BurstCompile]
+public struct HaltJob : IJobEntity<RefRW<Speed>, RefRO<Stunned>>
+{
+    public void Execute(RefRW<Speed> s, RefRO<Stunned> st) => s.ValueRW.Value = 0f;
+}
+
+// Enables Stunned through a lookup from a parallel job; CountJob, scheduled after it, sees the result.
+public struct StunJob : IJobEntity<Entity, RefRO<Speed>>
+{
+    public ComponentLookup<Stunned> Stunned;
+
+    public void Execute(Entity e, RefRO<Speed> s)
+    {
+        if (Stunned.HasComponent(e)) Stunned.SetComponentEnabled(e, true);
+    }
+}
+
+public struct CountJob : IJobEntity<RefRO<Stunned>>
+{
+    public NativeArray<int> Count;
+    public void Execute(RefRO<Stunned> s) => Count[0]++;
+}
+
+public struct WakeJob : IJobChunk
+{
+    public ComponentTypeHandle<Stunned> Stunned;
+    public NativeArray<int> Seen;
+
+    public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex)
+    {
+        var rows = new ChunkEntityEnumerator(chunk);
+        while (rows.NextEntityIndex(out int i))
+        {
+            Seen[0]++;
+            chunk.SetComponentEnabled(ref Stunned, i, false);
+        }
+    }
+}
+
+public class EnableProbe : MonoBehaviour
+{
+    int frame;
+
+    void Update()
+    {
+        if (++frame != 2) return;
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        var all = em.CreateEntity(em.CreateArchetype(typeof(Speed), typeof(Stunned), typeof(Alive)), 200, Allocator.Temp);
+        for (int i = 0; i < all.Length; i++)
+        {
+            em.SetComponentData(all[i], new Speed { Value = 1f });
+            if (i % 3 == 0) em.SetComponentEnabled<Stunned>(all[i], false);
+        }
+        Entity plain = em.CreateEntity(typeof(Speed));
+        em.SetComponentData(plain, new Speed { Value = 1f });
+
+        EntityQuery stunned = SystemAPI.QueryBuilder().WithAll<Stunned>().Build();
+        int s1 = stunned.CalculateEntityCount();
+        int none = SystemAPI.QueryBuilder().WithAll<Speed>().WithNone<Stunned>().Build().CalculateEntityCount();
+        int disabled = SystemAPI.QueryBuilder().WithAll<Speed>().WithDisabled<Stunned>().Build().CalculateEntityCount();
+        int present = SystemAPI.QueryBuilder().WithPresent<Stunned>().Build().CalculateEntityCount();
+        int absent = SystemAPI.QueryBuilder().WithAll<Speed>().WithAbsent<Stunned>().Build().CalculateEntityCount();
+        int any = SystemAPI.QueryBuilder().WithAny<Stunned, Moved>().Build().CalculateEntityCount();
+        int iterated = 0;
+        foreach (var (sp, st) in SystemAPI.Query<RefRO<Speed>, RefRO<Stunned>>()) iterated++;
+        var ids = stunned.ToEntityArray(Allocator.Temp);
+        bool idsOk = ids.Length == 133;
+        foreach (Entity e in ids) idsOk &= em.IsComponentEnabled<Stunned>(e);
+        ids.Dispose();
+
+        SystemAPI.Query<RefRW<Speed>, RefRO<Stunned>>().ScheduleParallel(new HaltJob()).Complete();
+        float sum = 0f;
+        foreach (var sp in SystemAPI.Query<RefRO<Speed>>()) sum += sp.ValueRO.Value;
+
+        int toggled = 0;
+        foreach (var (sp, en) in SystemAPI.Query<RefRO<Speed>, EnabledRefRW<Stunned>>())
+        {
+            toggled++;
+            en.ValueRW = !en.ValueRO;
+        }
+        int s2 = stunned.CalculateEntityCount();
+        var seen = new NativeArray<int>(1, Allocator.TempJob);
+        new WakeJob { Stunned = SystemAPI.GetComponentTypeHandle<Stunned>(), Seen = seen }.Schedule(stunned).Complete();
+        int woke = seen[0];
+        seen.Dispose();
+        int s3 = stunned.CalculateEntityCount();
+
+        var ecb = new EntityCommandBuffer(Allocator.Temp);
+        ecb.SetComponentEnabled<Stunned>(all[5], true);
+        ecb.Playback(em);
+        ecb.Dispose();
+        int s4 = stunned.CalculateEntityCount();
+        Entity single = stunned.GetSingletonEntity();
+        var lookup = SystemAPI.GetComponentLookup<Stunned>();
+        bool viaLookup = lookup.IsComponentEnabled(all[5]);
+        lookup.SetComponentEnabled(all[5], false);
+        int s5 = stunned.CalculateEntityCount();
+
+        // Structural changes keep the bits: moving to another archetype, the last row filling a removed one, copies.
+        em.SetComponentEnabled<Alive>(all[10], false);
+        em.AddComponent<Moved>(all[10]);
+        em.DestroyEntity(all[0]);
+        Entity copy = em.Instantiate(all[10]);
+        bool kept = !em.IsComponentEnabled<Alive>(all[10]) && !em.IsComponentEnabled<Alive>(copy)
+                    && em.IsComponentEnabled<Alive>(all[199]) && em.IsComponentEnabled<Alive>(all[198]) && em.IsComponentEnabled<Alive>(all[11]);
+        int alive = SystemAPI.QueryBuilder().WithAll<Alive>().Build().CalculateEntityCount();
+
+        em.SetComponentData(all[1], new Stunned { Time = 4f });
+        em.SetComponentData(all[2], new Stunned { Time = 5f });
+        em.SetComponentEnabled<Stunned>(all[1], true);
+        em.SetComponentEnabled<Stunned>(all[2], true);
+        var times = stunned.ToComponentDataArray<Stunned>(Allocator.Temp);
+        float timeSum = 0f;
+        foreach (Stunned t in times) timeSum += t.Time;
+        bool matches = stunned.Matches(all[1]) && !stunned.Matches(all[3]);
+        bool threw = false;
+        try { em.SetComponentEnabled<Speed>(plain, false); }
+        catch (ArgumentException) { threw = true; }
+
+        // Jobs test the bits when they run, main-thread queries wait for the jobs that write them (the chunk of
+        // all[10] and its copy is all disabled when both jobs are scheduled).
+        var counter = new NativeArray<int>(1, Allocator.TempJob);
+        SystemAPI.Query<Entity, RefRO<Speed>>().ScheduleParallel(new StunJob { Stunned = SystemAPI.GetComponentLookup<Stunned>() });
+        JobHandle counted = SystemAPI.Query<RefRO<Stunned>>().Schedule(new CountJob { Count = counter });
+        int afterJobs = stunned.CalculateEntityCount();
+        counted.Complete();
+        int jobSaw = counter[0];
+        counter.Dispose();
+        new GameObject("Enable:" + s1 + ":" + none + ":" + disabled + ":" + present + ":" + absent + ":" + any + ":" + iterated + ":" + idsOk + ":"
+                       + sum + ":" + toggled + ":" + s2 + ":" + woke + ":" + s3 + ":" + s4 + ":" + (single == all[5]) + ":" + viaLookup + ":" + s5 + ":"
+                       + kept + ":" + alive + ":" + times.Length + ":" + timeSum + ":" + matches + ":" + threw + ":" + afterJobs + ":" + jobSaw);
+        times.Dispose();
+        all.Dispose();
+    }
+}
+"#;
+
+/// Enableable components: toggled per entity without structural changes, honored by entity counts and arrays,
+/// foreach, IJobEntity, IJobChunk (ChunkEntityEnumerator), WithNone / WithDisabled / WithPresent / WithAbsent /
+/// WithAny, EnabledRefRW, command buffers and lookups, and kept through archetype moves, removals and copies.
+fn enableable_components(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/EnableProbe.cs"), ENABLE_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Enable");
+    host(e, "EnableHost", "EnableProbe");
+    assert!(e.enter_play());
+    tick(e, 3, DT);
+    let n = "Enable:133:68:67:200:1:133:133:True:68:200:67:67:0:1:True:True:0:True:198:2:9:True:True:200:200";
+    assert!(has(e, n), "{n} missing: {:?}", names(e));
+    e.exit_play();
+    std::fs::remove_file(root.join("Assets/Scripts/EnableProbe.cs")).unwrap();
     rebuild(e);
 }
 
