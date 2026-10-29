@@ -37,14 +37,14 @@ const PROJECT_USS: &str = r#"
 .proj-folder { flex-direction: row; align-items: center; flex-grow: 1; }
 .proj-folder-icon { width: 14px; height: 11px; margin-right: 4px; flex-shrink: 0; }
 .proj-folder-name { padding: 0; white-space: nowrap; }
-.proj-folder--drop { background-color: rgba(76, 139, 245, 0.35); }
+.proj-folder--drop { background-color: var(--accent-soft); }
 .proj-grid-scroll { flex-grow: 1; }
 .proj-grid { flex-direction: row; flex-wrap: wrap; padding: 6px; }
 .proj-tile { margin: 3px; border-radius: 4px; }
-.proj-tile:hover { background-color: rgba(255, 255, 255, 0.06); }
+.proj-tile:hover { background-color: var(--row-hover); }
 .proj-tile--selected { background-color: var(--selection); }
 .proj-tile--selected:hover { background-color: var(--selection); }
-.proj-tile--drop { background-color: rgba(76, 139, 245, 0.45); }
+.proj-tile--drop { background-color: var(--accent-soft); }
 .proj-icon { margin: 6px 6px 0 6px; flex-grow: 1; }
 .proj-label { -unity-text-align: upper-center; padding: 0 3px 4px 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 90%; }
 .proj-empty { color: var(--text-muted); padding: 12px; }

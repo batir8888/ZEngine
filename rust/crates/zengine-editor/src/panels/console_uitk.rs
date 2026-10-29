@@ -259,7 +259,7 @@ impl EditorApp {
                 } else {
                     icons::Id::Info
                 };
-                icons::draw(p, r, id, icons::DEFAULT_TINT);
+                icons::draw(p, r, id, icons::default_tint());
             });
             row.add(Label::new("")).add_class("con-row__text");
             row.add(Label::new("")).add_class("con-badge");

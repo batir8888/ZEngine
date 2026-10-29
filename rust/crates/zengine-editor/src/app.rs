@@ -249,8 +249,13 @@ pub struct EditorPrefs {
     /// 0 after finished playing, 1 recompile and continue, 2 stop playing.
     pub script_changes_while_playing: i32,
     pub auto_refresh: bool,
-    /// 0 dark, 1 light.
+    /// The editor's theme, an index into `theme::THEMES` (0 Original, 1 Dark, 2 Light).
     pub theme: i32,
+    /// The colours of each theme, `[theme][token]` in the order of `theme::TOKENS` (the theme's own unless the
+    /// user changed them), as edited by colour fields.
+    pub theme_colors: Vec<Vec<[f32; 4]>>,
+    /// Corner radii and sizes of the editor's controls.
+    pub theme_shape: crate::theme::Shape,
     /// Editor UI scale (0.75 .. 2).
     pub ui_scale: f32,
     pub console_collapse: bool,
@@ -267,12 +272,38 @@ pub struct EditorPrefs {
     pub code_optimization: i32,
 }
 
+fn gui_color(c: gui::Col32) -> [f32; 4] {
+    let c = gui::to_color(c);
+    [c.r, c.g, c.b, c.a]
+}
+
+impl EditorPrefs {
+    /// The look the preferences pick: the theme with its colours and the shapes.
+    pub fn look(&self) -> crate::theme::Look {
+        let theme = self.theme.clamp(0, crate::theme::THEMES.len() as i32 - 1) as usize;
+        let colors = self.theme_colors[theme]
+            .iter()
+            .map(|c| gui::from_color(zengine_math::Color::rgba(c[0], c[1], c[2], c[3])))
+            .collect();
+        crate::theme::Look { theme, colors, shape: self.theme_shape }
+    }
+
+    /// Gives `theme` its own colours back.
+    pub fn reset_theme_colors(&mut self, theme: usize) {
+        self.theme_colors[theme] = crate::theme::preset_colors(theme).into_iter().map(gui_color).collect();
+    }
+}
+
 impl Default for EditorPrefs {
     fn default() -> Self {
         Self {
             script_changes_while_playing: 1,
             auto_refresh: true,
             theme: 0,
+            theme_colors: (0..crate::theme::THEMES.len())
+                .map(|t| crate::theme::preset_colors(t).into_iter().map(gui_color).collect())
+                .collect(),
+            theme_shape: crate::theme::Shape::default(),
             ui_scale: 1.0,
             console_collapse: false,
             console_clear_on_play: false,
@@ -1016,6 +1047,7 @@ impl EditorApp {
             || !a.bench.as_os_str().is_empty()
             || (a.headless && a.remote);
         self.load_preferences(); // before the graphics: they pick the graphics API
+        self.apply_look();
         if !project.as_os_str().is_empty() {
             // The project's Ray Tracing setting decides how the device is made (a change applies at the next start).
             zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&project).ray_tracing);
@@ -1461,7 +1493,7 @@ impl EditorApp {
                 self.render_views();
             }
             if let Some(r) = self.renderer.as_mut() {
-                r.begin_backbuffer(crate::theme::clear_color(crate::theme::BG_APP));
+                r.begin_backbuffer(crate::theme::clear_color(crate::theme::color("bg-app")));
                 let _s = zengine_platform::profiler::Scope::new("Editor.GuiRender");
                 gui::render(r);
             }
@@ -2085,7 +2117,34 @@ impl EditorApp {
         let string = |k: &str, d: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
         p.script_changes_while_playing = int("scriptChangesWhilePlaying", p.script_changes_while_playing).clamp(0, 2);
         p.auto_refresh = boolean("autoRefresh", p.auto_refresh);
-        p.theme = int("theme", p.theme).clamp(0, 1);
+        // The theme by name ("theme" was an unused Dark/Light index).
+        let theme_name = string("editorTheme", crate::theme::THEMES[0]);
+        p.theme = crate::theme::THEMES.iter().position(|t| *t == theme_name).unwrap_or(0) as i32;
+        for (t, name) in crate::theme::THEMES.iter().enumerate() {
+            p.reset_theme_colors(t);
+            let Some(changed) = j.get("editorColors").and_then(|c| c.get(*name)).and_then(Json::as_object) else {
+                continue;
+            };
+            for (token, value) in changed {
+                if let (Some(i), Some(c)) =
+                    (crate::theme::token_index(token), value.as_str().and_then(crate::theme::parse_color))
+                {
+                    p.theme_colors[t][i] = gui_color(c);
+                }
+            }
+        }
+        if let Some(sh) = j.get("editorShape") {
+            let num = |k: &str, d: f32| sh.get(k).and_then(Json::as_f64).map_or(d, |v| v as f32);
+            let d = crate::theme::Shape::default();
+            p.theme_shape = crate::theme::Shape {
+                radius: num("radius", d.radius),
+                tab_radius: num("tabRadius", d.tab_radius),
+                panel_radius: num("panelRadius", d.panel_radius),
+                control_height: num("controlHeight", d.control_height),
+                scrollbar: num("scrollbar", d.scrollbar),
+            }
+            .clamped();
+        }
         p.ui_scale = (j.get("uiScale").and_then(|v| v.as_f64()).unwrap_or(p.ui_scale as f64) as f32).clamp(0.75, 2.0);
         p.console_collapse = boolean("consoleCollapse", p.console_collapse);
         p.console_clear_on_play = boolean("consoleClearOnPlay", p.console_clear_on_play);
@@ -2116,7 +2175,15 @@ impl EditorApp {
         serde_json::json!({
             "scriptChangesWhilePlaying": p.script_changes_while_playing,
             "autoRefresh": p.auto_refresh,
-            "theme": p.theme,
+            "editorTheme": crate::theme::THEMES[p.theme.clamp(0, crate::theme::THEMES.len() as i32 - 1) as usize],
+            "editorColors": self.changed_theme_colors(),
+            "editorShape": {
+                "radius": p.theme_shape.radius as f64,
+                "tabRadius": p.theme_shape.tab_radius as f64,
+                "panelRadius": p.theme_shape.panel_radius as f64,
+                "controlHeight": p.theme_shape.control_height as f64,
+                "scrollbar": p.theme_shape.scrollbar as f64,
+            },
             "uiScale": p.ui_scale as f64,
             "consoleCollapse": p.console_collapse,
             "consoleClearOnPlay": p.console_clear_on_play,
@@ -2128,6 +2195,30 @@ impl EditorApp {
             "allowLocalAgents": p.allow_local_agents,
             "codeOptimization": p.code_optimization,
         })
+    }
+
+    /// The colours the user changed, by theme and token (`{"Dark": {"accent": "#3A79BB"}}`).
+    fn changed_theme_colors(&self) -> Json {
+        let mut out = serde_json::Map::new();
+        for (t, name) in crate::theme::THEMES.iter().enumerate() {
+            let preset = crate::theme::preset_colors(t);
+            let mut changed = serde_json::Map::new();
+            for (i, c) in self.prefs.theme_colors[t].iter().enumerate() {
+                let c = gui::from_color(zengine_math::Color::rgba(c[0], c[1], c[2], c[3]));
+                if c != preset[i] {
+                    changed.insert(crate::theme::TOKENS[i].name.into(), crate::theme::hex_color(c).into());
+                }
+            }
+            if !changed.is_empty() {
+                out.insert((*name).into(), changed.into());
+            }
+        }
+        out.into()
+    }
+
+    /// Makes the preferences' look the editor's (panels restyle on their next frame).
+    pub fn apply_look(&self) {
+        crate::theme::set(self.prefs.look());
     }
 
     pub fn save_preferences(&self) {

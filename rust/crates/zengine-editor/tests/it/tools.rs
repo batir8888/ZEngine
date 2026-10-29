@@ -145,6 +145,56 @@ fn project_settings_and_preferences_edit_the_settings() {
 }
 
 #[test]
+fn editor_theme_colours_and_shapes_persist_and_apply() {
+    use zengine_editor::theme::{self, Look};
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    std::fs::create_dir_all(dir.path().join("user")).unwrap();
+    std::fs::write(
+        dir.path().join("user").join("preferences.json"),
+        serde_json::json!({
+            "theme": 1,
+            "editorTheme": "Light",
+            "editorColors": {"Light": {"accent": "#112233", "no-such-token": "#000000"}, "Dark": {"bg-panel": "#101010"}},
+            "editorShape": {"radius": 0, "scrollbar": 99},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.load_preferences();
+    app.apply_look();
+    // The theme by name (the old "theme" index is ignored), its changed colours, the shapes clamped.
+    assert_eq!(app.prefs.theme, 2);
+    theme::with(|l| {
+        assert_eq!(l.theme, 2);
+        assert_eq!(l.color("accent"), gui::rgb(0x11, 0x22, 0x33));
+        assert_eq!(l.color("bg-panel"), Look::new(2).color("bg-panel"));
+        assert_eq!((l.shape.radius, l.shape.tab_radius, l.shape.scrollbar), (0.0, 5.0, 16.0));
+    });
+    // Only changed colours are written, by theme.
+    let j = app.preferences_json();
+    assert_eq!(j["editorTheme"], "Light");
+    assert_eq!(j["editorColors"], serde_json::json!({"Dark": {"bg-panel": "#101010"}, "Light": {"accent": "#112233"}}));
+    assert_eq!(j["editorShape"]["radius"], 0.0);
+    // Preferences > Customization: the shapes and a field for every colour.
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    let root = window_root(&app, "Prefs Test");
+    for label in ["Customization", "Control corners", "Field height", "Scroll bar width"] {
+        assert!(has_label(root, label), "{label}");
+    }
+    for t in theme::TOKENS {
+        assert!(has_label(root, t.label), "{}", t.label);
+    }
+    // Reset colours gives the theme its own back; the look follows.
+    click(button(root, "Reset colours"));
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    assert_eq!(theme::color("accent"), Look::new(2).color("accent"));
+    assert!(app.preferences_json()["editorColors"].get("Light").is_none());
+    theme::set(Look::new(0));
+    app.shutdown();
+}
+
+#[test]
 fn graphics_api_list_applies_with_a_restart_dialog() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path());

@@ -68,7 +68,8 @@ thread_local! {
     static VIEW_TEXTURES: RefCell<HashMap<u64, Arc<Texture>>> = RefCell::new(HashMap::new());
     static TIP: RefCell<TipState> = RefCell::new(TipState::default());
     static TIP_HOST: RefCell<LeakOnExit<(UiHost, Handle<Label>)>> = const { RefCell::new(LeakOnExit(None)) };
-    static EDITOR_SHEET: RefCell<Option<Rc<StyleSheet>>> = const { RefCell::new(None) };
+    /// The editor sheet and the [`theme::generation`] it was built for.
+    static EDITOR_SHEET: RefCell<Option<(u64, Rc<StyleSheet>)>> = const { RefCell::new(None) };
 }
 
 /// UI Toolkit Debugger: the element outlined in its panel (0: none).
@@ -135,48 +136,59 @@ pub fn external_view(t: &Arc<Texture>) -> Option<View> {
 
 const EDITOR_FONT_SIZE: &str = "16px";
 
-/// Editor-wide style sheet (font, sizes) shared by every hosted panel.
+/// Editor-wide style sheet (font, sizes, the look) shared by every hosted panel; a new one when the look changed.
 pub fn editor_sheet() -> Rc<StyleSheet> {
+    let generation = theme::generation();
     EDITOR_SHEET.with(|s| {
-        s.borrow_mut()
-            .get_or_insert_with(|| {
-                // The editor font: Roboto shipped next to the editor (fonts/DefaultFont.ttf), else Segoe UI. Font
-                // sizes are ascent-to-descent heights: Roboto at 14px matches Segoe UI at 16px.
-                let mut font = String::new();
-                let mut size = EDITOR_FONT_SIZE.to_string();
-                let roboto = zengine_platform::os::executable_path()
-                    .parent()
-                    .map(|d| d.join("fonts").join("DefaultFont.ttf"))
-                    .unwrap_or_default();
-                if roboto.exists() {
-                    font = roboto.to_string_lossy().replace('\\', "/");
-                    size = "14px".into();
+        let mut s = s.borrow_mut();
+        if s.as_ref().is_some_and(|(g, _)| *g != generation) {
+            *s = None;
+        }
+        s.get_or_insert_with(|| {
+            let shape = theme::with(|l| l.shape.clamped());
+            // The editor font: Roboto shipped next to the editor (fonts/DefaultFont.ttf), else Segoe UI. Font
+            // sizes are ascent-to-descent heights: Roboto at 14px matches Segoe UI at 16px.
+            let mut font = String::new();
+            let mut size = EDITOR_FONT_SIZE.to_string();
+            let roboto = zengine_platform::os::executable_path()
+                .parent()
+                .map(|d| d.join("fonts").join("DefaultFont.ttf"))
+                .unwrap_or_default();
+            if roboto.exists() {
+                font = roboto.to_string_lossy().replace('\\', "/");
+                size = "14px".into();
+            }
+            for f in ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"] {
+                if font.is_empty() && std::path::Path::new(f).exists() {
+                    font = f.into();
                 }
-                for f in ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"] {
-                    if font.is_empty() && std::path::Path::new(f).exists() {
-                        font = f.into();
-                    }
-                }
-                let mut css = if font.is_empty() {
-                    format!(".unity-editor-panel {{ font-size: {size}; }}\n")
-                } else {
-                    format!(".unity-editor-panel {{ font-size: {size}; -unity-font: url('file:{font}'); }}\n")
-                };
-                // The palette (theme.rs) on every editor panel, over the dark theme's variables.
-                css += &format!(".unity-editor-panel {{ {}}}\n", theme::variables());
-                // Unity 6 density: 18 px fields and buttons, 1 px spacing.
-                css += ".unity-editor-panel .unity-base-field { min-height: 18px; }\n";
-                css += ".unity-editor-panel .unity-button { min-height: 18px; }\n";
-                css += ".unity-editor-panel .unity-text-input, .unity-editor-panel .unity-base-popup-field__input { min-height: 16px; }\n";
-                css += theme::CONTROLS_USS;
-                // Play mode tints the editor's chrome (title bar, dock gaps and tab strips, status bar).
-                css += ".play-mode.tb-root, .play-mode .tb-root { background-color: var(--play-tint); }\n";
-                css += ".play-mode.dock-root, .play-mode .dock-root { background-color: var(--play-tint); }\n";
-                css += ".play-mode .dock-bar { background-color: var(--play-bar); }\n";
-                css += ".play-mode .sb { background-color: var(--play-tint); }\n";
-                StyleSheet::parse(&css, "builtin:editor.uss")
-            })
-            .clone()
+            }
+            let mut css = if font.is_empty() {
+                format!(".unity-editor-panel {{ font-size: {size}; }}\n")
+            } else {
+                format!(".unity-editor-panel {{ font-size: {size}; -unity-font: url('file:{font}'); }}\n")
+            };
+            // The palette (theme.rs) on every editor panel, over the dark theme's variables.
+            css += &format!(".unity-editor-panel {{ {}}}\n", theme::variables());
+            // Unity 6 density: 18 px fields and buttons by default, 1 px spacing.
+            let h = shape.control_height.round();
+            css += &format!(".unity-editor-panel .unity-base-field {{ min-height: {h}px; }}\n");
+            css += &format!(".unity-editor-panel .unity-button {{ min-height: {h}px; }}\n");
+            css += &format!(
+                ".unity-editor-panel .unity-text-input, .unity-editor-panel .unity-base-popup-field__input \
+                     {{ min-height: {}px; }}\n",
+                h - 2.0
+            );
+            css += theme::CONTROLS_USS;
+            // Play mode tints the editor's chrome (title bar, dock gaps and tab strips, status bar).
+            css += ".play-mode.tb-root, .play-mode .tb-root { background-color: var(--play-tint); }\n";
+            css += ".play-mode.dock-root, .play-mode .dock-root { background-color: var(--play-tint); }\n";
+            css += ".play-mode .dock-bar { background-color: var(--play-bar); }\n";
+            css += ".play-mode .sb { background-color: var(--play-tint); }\n";
+            (generation, StyleSheet::parse(&css, "builtin:editor.uss"))
+        })
+        .1
+        .clone()
     })
 }
 
@@ -219,6 +231,8 @@ pub struct UiHost {
     overlay_first: u32,
     origin: Vec2,
     drag: Option<DragPayload>,
+    /// The editor sheet among the panel's theme sheets (replaced when the look changes).
+    editor_sheet: Rc<StyleSheet>,
     /// Called when a drag starts on an element: the payload, or None (no drag).
     pub drag_source: Option<Box<dyn Fn(Element) -> Option<DragPayload>>>,
 }
@@ -227,8 +241,9 @@ impl UiHost {
     pub fn new(debug_name: &str) -> UiHost {
         let panel = Panel::new(true);
         *panel.debug_name.borrow_mut() = debug_name.to_string();
+        let sheet = editor_sheet();
         panel.add_theme_sheet(uitk::default_theme("dark"));
-        panel.add_theme_sheet(editor_sheet());
+        panel.add_theme_sheet(sheet.clone());
         panel.add_theme_sheet(form::form_sheet());
         panel.set_get_clipboard(gui::clipboard_text);
         panel.set_set_clipboard(gui::set_clipboard_text);
@@ -260,8 +275,24 @@ impl UiHost {
             overlay_first: 0,
             origin: Vec2::default(),
             drag: None,
+            editor_sheet: sheet,
             drag_source: None,
         }
+    }
+
+    /// Restyles the panel with the current look when it changed since the last frame.
+    fn follow_look(&mut self) {
+        let sheet = editor_sheet();
+        if Rc::ptr_eq(&sheet, &self.editor_sheet) {
+            return;
+        }
+        let sheets = self.panel.theme_sheets();
+        self.panel.clear_theme_sheets();
+        for s in sheets {
+            self.panel.add_theme_sheet(if Rc::ptr_eq(&s, &self.editor_sheet) { sheet.clone() } else { s });
+        }
+        self.editor_sheet = sheet;
+        self.batches_valid = false;
     }
 
     pub fn panel(&self) -> &Rc<PanelInner> {
@@ -297,6 +328,7 @@ impl UiHost {
         size.y = size.y.max(1.0);
         let origin = gui::cursor_screen_pos();
         self.origin = origin;
+        self.follow_look();
         let p = self.panel.inner().clone();
         p.set_render_scale(gui::pixel_ratio().x);
         let scale = p.scale.get();
@@ -808,7 +840,7 @@ pub fn draw_tooltip_layer() {
         host.root().set_inline_style("background-color: rgba(0, 0, 0, 0); align-items: flex-start");
         let label = host.root().add(Label::new(""));
         label.set_inline_style(
-            "background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: 5px; \
+            "background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius); \
              padding: 3px 8px; color: var(--text-strong); white-space: nowrap; align-self: flex-start; flex-grow: 0",
         );
         (host, label)

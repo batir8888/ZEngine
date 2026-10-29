@@ -543,7 +543,7 @@ impl EditorApp {
                     return;
                 }
                 let on = active.value();
-                let t = icons::DEFAULT_TINT;
+                let t = icons::default_tint();
                 let tint = Color::rgba(t.r, t.g, t.b, if on { 1.0 } else { 0.3 });
                 let ir = Rect::new(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0);
                 icons::draw(p, ir, icons::for_game_object(&scene, go), tint);
@@ -706,7 +706,7 @@ impl EditorApp {
         let icon = f.add(VisualElement::new());
         icon.add_class("zengine-component__icon");
         let kind = icons::for_component(type_name);
-        icon.set_generate_visual_content(move |p, r| icons::draw(p, r, kind, icons::DEFAULT_TINT));
+        icon.set_generate_visual_content(move |p, r| icons::draw(p, r, kind, icons::default_tint()));
         if let (true, Target::Component(c)) = (can_disable, target) {
             let en = f.add(Toggle::new(""));
             en.add_class("zengine-component__enabled");

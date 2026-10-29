@@ -387,7 +387,7 @@ impl EditorApp {
     fn draw_palette_canvas(&mut self, dl: &mut Canvas, pal: Option<&TilePaletteAsset>) {
         let hovered = dl.hovered;
         let (p0, p1) = (dl.origin(), dl.max());
-        dl.add_rect_filled(p0, p1, gui::rgba(32, 33, 37, 255), 0.0);
+        dl.add_rect_filled(p0, p1, crate::theme::color("canvas"), 0.0);
         dl.push_clip_rect(p0, p1);
         let st = &mut self.tile_palette_window;
         let z = st.zoom;

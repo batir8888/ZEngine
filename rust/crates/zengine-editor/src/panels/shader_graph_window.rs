@@ -833,8 +833,8 @@ impl EditorApp {
         }
 
         // ---- drawing
-        dl.add_rect_filled(c0, c1, gui::rgba(28, 29, 33, 255), 0.0);
-        let grid = gui::rgba(40, 42, 47, 255);
+        dl.add_rect_filled(c0, c1, crate::theme::color("canvas"), 0.0);
+        let grid = crate::theme::color("canvas-grid");
         let step = 32.0 * z;
         let mut x = s.pan.x.rem_euclid(step);
         while x < csize.x {

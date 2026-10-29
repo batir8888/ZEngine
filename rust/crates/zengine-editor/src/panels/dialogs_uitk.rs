@@ -36,7 +36,7 @@ const DIALOG_USS: &str = r#"
 .stats-title { -unity-font-style: bold; border-bottom-width: 1px; border-color: var(--line-strong); margin-bottom: 3px; }
 .progress { padding: 8px 10px; flex-grow: 1; }
 .sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: var(--bg-app); padding: 0 4px; }
-.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-label); border-radius: 4px; }
+.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-label); border-radius: var(--radius); }
 .sb-log:hover { background-color: var(--bg-hover); }
 .sb-log--icon { padding-left: 21px; }
 .sb-log--warn { color: var(--warn); }
@@ -44,7 +44,7 @@ const DIALOG_USS: &str = r#"
 .sb-right { flex-shrink: 0; padding: 0 6px; white-space: nowrap; color: var(--text-muted); }
 .sb-btn {
     flex-direction: row; align-items: center; flex-shrink: 0; min-height: 0; height: 18px; margin: 0 2px 0 0; padding: 0 8px;
-    border-width: 0; border-radius: 4px; background-color: rgba(0, 0, 0, 0); color: var(--text-label);
+    border-width: 0; border-radius: var(--radius); background-color: rgba(0, 0, 0, 0); color: var(--text-label);
 }
 .sb-btn:hover { background-color: var(--bg-hover); color: var(--text-strong); }
 .sb-btn--on { background-color: var(--bg-pressed); color: var(--text-strong); }
@@ -54,12 +54,12 @@ const DIALOG_USS: &str = r#"
 .toast-root { flex-direction: column; align-items: flex-end; justify-content: flex-end; background-color: rgba(0, 0, 0, 0); }
 .toast {
     flex-direction: row; align-items: center; min-width: 240px; max-width: 420px; height: 32px; margin-top: 6px; padding: 0 12px 0 34px;
-    background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: 6px;
+    background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-panel);
 }
 .toast:hover { background-color: var(--bg-raised); }
 .toast__text { padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); flex-shrink: 1; }
 .sb-right--error { color: var(--error); }
-.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 4px; }
+.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: var(--radius); }
 .sb-task:hover { background-color: var(--bg-hover); }
 .sb-task__icon { width: 14px; height: 14px; margin-right: 6px; }
 .sb-task__name { width: 160px; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -629,7 +629,7 @@ impl EditorApp {
                     _ => icons::Id::Info,
                 };
                 bx.set_generate_visual_content(move |p: &mut Painter, r: Rect| {
-                    icons::draw(p, Rect::new(11.0, (r.h - 16.0) * 0.5, 16.0, 16.0), id, icons::DEFAULT_TINT)
+                    icons::draw(p, Rect::new(11.0, (r.h - 16.0) * 0.5, 16.0, 16.0), id, icons::default_tint())
                 });
                 bx.register_callback(EventType::Click, |_| {
                     crate::app::defer(|a| {
