@@ -150,7 +150,8 @@ fn gizmo_settings_round_trip() {
     "skybox": true,
     "fog": false,
     "post": false,
-    "particles": true
+    "particles": true,
+    "antialiasing": true
   },
   "layerHidden": 5,
   "layerLocked": 0,
