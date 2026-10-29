@@ -89,6 +89,18 @@ fn arrow_line(p: &mut Painter, a: Vec2, b: Vec2, c: Color) {
 /// Unity-style icons of the transform tools (the Scene view toolbar's tool buttons).
 pub(crate) fn tool_glyph(p: &mut Painter, r: Rect, c: Color, t: Tool) {
     let (cx, cy) = (r.w * 0.5, r.h * 0.5);
+    let svg = match t {
+        Tool::Hand => "hand",
+        Tool::Move => "arrows-out-cardinal",
+        Tool::Rotate => "arrows-clockwise",
+        Tool::Scale => "arrows-out-simple",
+        Tool::Rect => "selection",
+        Tool::Transform => "arrows-out",
+        Tool::Custom => "",
+    };
+    if !svg.is_empty() && crate::icons::draw_svg(p, Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0), svg, c) {
+        return;
+    }
     let v = Vec2::new;
     match t {
         Tool::Hand => {
