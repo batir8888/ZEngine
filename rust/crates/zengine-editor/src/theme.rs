@@ -135,7 +135,7 @@ pub struct Shape {
     pub panel_radius: f32,
     /// The height of fields and buttons.
     pub control_height: f32,
-    /// The height of tree and list rows (Hierarchy, Project, Console; [`row_height`]).
+    /// The height of tree rows (the Hierarchy and the Project folders; [`row_height`]).
     pub row_height: f32,
     /// The space above and below each field (`--spacing`).
     pub spacing: f32,
