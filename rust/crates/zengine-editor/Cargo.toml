@@ -29,6 +29,7 @@ serde_json.workspace = true
 chrono.workspace = true
 tar.workspace = true
 flate2.workspace = true
+resvg.workspace = true
 rfd = "0.17"
 
 [target.'cfg(windows)'.dependencies]

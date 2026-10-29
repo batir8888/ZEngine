@@ -1,16 +1,226 @@
-//! The editor's icons (C++ `EditorIcons.h` / `.cpp`): small vector glyphs drawn with the UI Toolkit Painter, shared
-//! by the Hierarchy, Inspector, Project, Console, status bar and toolbars. Icons are designed on a 16 x 16 grid and
-//! scaled to fit the rectangle they are drawn in.
+//! The editor's icons (C++ `EditorIcons.h` / `.cpp`), shared by the Hierarchy, Inspector, Project, Console, status
+//! bar and toolbars.
 //!
-//! One minimal line style: outlines of one stroke width in one colour per icon (the tint, or a single accent colour
-//! for lights and prefabs), no shading, highlights or shadows. Only the console levels are filled badges.
+//! Icons are Phosphor SVGs (`icons/`, MIT) rasterised by resvg at the physical pixel size they are drawn at and
+//! cached as alpha masks, tinted when drawn: one colour per icon (the tint, or a single accent colour for lights,
+//! prefabs and console levels). Small icons use the regular style, large ones (Project tiles) the duotone style;
+//! folders and console levels are filled. The vector glyphs below (16 x 16 grid, drawn with the Painter) are the
+//! fallback when an icon cannot be rasterised.
 
-use zengine_assets::AssetType;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use zengine_assets::{AssetType, Texture};
 use zengine_core::ObjectId;
 use zengine_math::{Color, Vec2};
 use zengine_scene::Scene;
 use zengine_scene::components::{Camera, Light};
 use zengine_ui::uitk::{Painter, Rect};
+
+// ------------------------------------------------------------------ SVG icons
+
+/// The SVG styles shipped in `icons/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Style {
+    Regular,
+    Duotone,
+    Fill,
+}
+
+/// Icons drawn at least this many logical pixels use the duotone style.
+const DUOTONE_FROM: f32 = 28.0;
+
+macro_rules! svgs {
+    ($($name:literal),* $(,)?) => {
+        /// (name, regular, duotone) of every shipped icon.
+        const SVGS: &[(&str, &[u8], &[u8])] = &[$((
+            $name,
+            include_bytes!(concat!("../icons/regular/", $name, ".svg")),
+            include_bytes!(concat!("../icons/duotone/", $name, ".svg")),
+        )),*];
+    };
+}
+svgs!(
+    "cube",
+    "video-camera",
+    "sun",
+    "lightbulb",
+    "flashlight",
+    "speaker-high",
+    "sparkle",
+    "layout",
+    "arrows-out-cardinal",
+    "polygon",
+    "bounding-box",
+    "atom",
+    "person-simple-run",
+    "file-code",
+    "puzzle-piece",
+    "folder",
+    "globe-hemisphere-west",
+    "drop-half",
+    "image",
+    "cube-focus",
+    "palette",
+    "waveform",
+    "film-strip",
+    "flow-arrow",
+    "sliders-horizontal",
+    "text-aa",
+    "file-text",
+    "file",
+    "arrow-left",
+    "arrow-right",
+    "clock-counter-clockwise",
+    "dots-three-vertical",
+    "plus",
+    "magnifying-glass",
+    "hand",
+    "arrows-clockwise",
+    "arrows-out-simple",
+    "selection",
+    "arrows-out",
+    "info",
+    "warning",
+    "x-circle",
+);
+
+/// The filled icons (folders, console levels, prefabs).
+const FILLED: &[(&str, &[u8])] = &[
+    ("folder", include_bytes!("../icons/fill/folder.svg")),
+    ("info", include_bytes!("../icons/fill/info.svg")),
+    ("warning", include_bytes!("../icons/fill/warning.svg")),
+    ("x-circle", include_bytes!("../icons/fill/x-circle.svg")),
+    ("cube", include_bytes!("../icons/fill/cube.svg")),
+];
+
+fn svg_bytes(name: &str, style: Style) -> Option<&'static [u8]> {
+    match style {
+        Style::Fill => FILLED.iter().find(|f| f.0 == name).map(|f| f.1),
+        _ => SVGS.iter().find(|s| s.0 == name).map(|s| if style == Style::Duotone { s.2 } else { s.1 }),
+    }
+}
+
+thread_local! {
+    /// Rasterised icons by (name, style, pixel size); None when the SVG failed to load.
+    static MASKS: RefCell<HashMap<(&'static str, Style, u32), Option<Arc<Texture>>>> = RefCell::new(HashMap::new());
+}
+
+/// A white texture of `px` x `px` whose alpha is the icon's coverage.
+fn rasterise(svg: &[u8], px: u32) -> Option<Texture> {
+    let tree = resvg::usvg::Tree::from_data(svg, &resvg::usvg::Options::default()).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
+    let k = px as f32 / tree.size().width().max(tree.size().height());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut pixmap.as_mut());
+    let rgba = pixmap.data().as_chunks::<4>().0.iter().flat_map(|c| [255, 255, 255, c[3]]).collect();
+    Some(Texture {
+        name: "EditorIcon".into(),
+        width: px as i32,
+        height: px as i32,
+        source_width: px as i32,
+        source_height: px as i32,
+        srgb: false,
+        rgba,
+        ..Default::default()
+    })
+}
+
+fn mask(name: &'static str, style: Style, px: u32) -> Option<Arc<Texture>> {
+    MASKS.with(|m| {
+        m.borrow_mut()
+            .entry((name, style, px))
+            .or_insert_with(|| rasterise(svg_bytes(name, style)?, px).map(Arc::new))
+            .clone()
+    })
+}
+
+/// Draws the SVG icon `name` centred in `r` (square, the smaller side) in `c`, pixel-aligned at the painter's scale.
+/// False when there is no such icon (the caller falls back to its own drawing).
+pub fn draw_svg(p: &mut Painter, r: Rect, name: &'static str, c: Color) -> bool {
+    let side = r.w.min(r.h);
+    let style = if side >= DUOTONE_FROM { Style::Duotone } else { Style::Regular };
+    draw_styled(p, r, name, style, c)
+}
+
+fn draw_styled(p: &mut Painter, r: Rect, name: &'static str, style: Style, c: Color) -> bool {
+    let side = r.w.min(r.h);
+    let xf = p.transform;
+    // Device pixels per logical pixel: the transform's scale times the panel's pixel ratio.
+    let scale = (xf.a * xf.a + xf.b * xf.b).sqrt().max(1e-3) * p.pixel_ratio.max(0.01);
+    let px = (side * scale).round().clamp(1.0, 512.0) as u32;
+    let Some(tex) = mask(name, style, px) else { return false };
+    let s = px as f32 / scale;
+    let (x, y) = (r.x + (r.w - s) * 0.5, r.y + (r.h - s) * 0.5);
+    // Whole device pixels for the top-left corner, so the mask maps 1:1 onto the screen.
+    let o = xf.apply(Vec2::new(x, y));
+    let pr = p.pixel_ratio.max(0.01);
+    let snapped = Vec2::new((o.x * pr).round() / pr, (o.y * pr).round() / pr);
+    let k = scale / pr;
+    let at = Rect::new(x + (snapped.x - o.x) / k, y + (snapped.y - o.y) / k, s, s);
+    p.image(at, Some(&tex), Rect::new(0.0, 0.0, 1.0, 1.0), c);
+    true
+}
+
+/// The SVG of an icon id and its style override (filled icons).
+fn svg_of(id: Id) -> Option<(&'static str, Option<Style>)> {
+    Some(match id {
+        Id::None => return None,
+        Id::GameObject => ("cube", None),
+        Id::Prefab => ("cube", Some(Style::Fill)),
+        Id::Camera => ("video-camera", None),
+        Id::LightDirectional => ("sun", None),
+        Id::LightPoint => ("lightbulb", None),
+        Id::LightSpot => ("flashlight", None),
+        Id::Audio => ("speaker-high", None),
+        Id::Particles => ("sparkle", None),
+        Id::Canvas => ("layout", None),
+        Id::Transform => ("arrows-out-cardinal", None),
+        Id::MeshRenderer => ("polygon", None),
+        Id::Collider => ("bounding-box", None),
+        Id::Rigidbody => ("atom", None),
+        Id::Animator => ("person-simple-run", None),
+        Id::Script => ("file-code", None),
+        Id::Component => ("puzzle-piece", None),
+        Id::Info => ("info", Some(Style::Fill)),
+        Id::Warning => ("warning", Some(Style::Fill)),
+        Id::Error => ("x-circle", Some(Style::Fill)),
+        Id::Folder => ("folder", Some(Style::Fill)),
+        Id::Scene => ("globe-hemisphere-west", None),
+        Id::Material => ("drop-half", None),
+        Id::Texture => ("image", None),
+        Id::Model => ("cube-focus", None),
+        Id::Shader => ("palette", None),
+        Id::AudioClip => ("waveform", None),
+        Id::Animation => ("film-strip", None),
+        Id::Controller => ("flow-arrow", None),
+        Id::Mixer => ("sliders-horizontal", None),
+        Id::Font => ("text-aa", None),
+        Id::Text => ("file-text", None),
+        Id::Asset => ("file", None),
+        Id::Back => ("arrow-left", None),
+        Id::Forward => ("arrow-right", None),
+        Id::History => ("clock-counter-clockwise", None),
+        Id::Menu => ("dots-three-vertical", None),
+        Id::Plus => ("plus", None),
+        Id::Search => ("magnifying-glass", None),
+    })
+}
+
+/// The colour of an SVG icon: lights, particles, prefabs, colliders and console levels keep their own.
+fn svg_color(id: Id, tint: Color) -> Color {
+    let own = |c: Color| Color::rgba(c.r, c.g, c.b, tint.a);
+    match id {
+        Id::LightDirectional | Id::LightPoint | Id::LightSpot => own(yellow()),
+        Id::Particles => own(rgb(240, 160, 90)),
+        Id::Prefab => own(theme_color("accent-strong")),
+        Id::Collider => own(theme_color("ok")),
+        Id::Info => own(theme_color("text-muted")),
+        Id::Warning => own(theme_color("warn")),
+        Id::Error => own(theme_color("error")),
+        _ => tint,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Id {
@@ -224,6 +434,12 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
     let side = r.w.min(r.h);
     if side <= 0.0 || id == Id::None {
         return;
+    }
+    if let Some((name, style)) = svg_of(id) {
+        let style = style.unwrap_or(if side >= DUOTONE_FROM { Style::Duotone } else { Style::Regular });
+        if draw_styled(p, r, name, style, svg_color(id, tint)) {
+            return;
+        }
     }
     let mut d = Pen { p, ox: r.x + (r.w - side) * 0.5, oy: r.y + (r.h - side) * 0.5, s: side / 16.0, alpha: tint.a };
     let t = Color::rgba(tint.r, tint.g, tint.b, 1.0);
@@ -498,5 +714,30 @@ pub fn for_asset(t: AssetType, folder: bool) -> Id {
         AssetType::VisualTreeAsset | AssetType::StyleSheet => Id::Canvas,
         AssetType::ScriptableObject => Id::Script,
         _ => Id::Asset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_shipped_icon_rasterises() {
+        let covered = |t: &Texture| t.rgba.chunks(4).filter(|p| p[3] > 128).count();
+        for &(name, ..) in SVGS {
+            for (style, px) in [(Style::Regular, 16), (Style::Duotone, 64)] {
+                let t = rasterise(svg_bytes(name, style).unwrap(), px).unwrap_or_else(|| panic!("{name}"));
+                assert_eq!((t.width, t.rgba.len()), (px as i32, (px * px * 4) as usize));
+                assert!(covered(&t) >= 3, "{name} {style:?} {px}: {} px", covered(&t));
+            }
+        }
+        for &(name, svg) in FILLED {
+            assert!(rasterise(svg, 16).is_some_and(|t| covered(&t) > 40), "{name}");
+        }
+        // Every icon id that has an SVG names a shipped one.
+        for id in [Id::GameObject, Id::Prefab, Id::Folder, Id::Error, Id::Search, Id::Controller, Id::Font] {
+            let (name, style) = svg_of(id).unwrap();
+            assert!(svg_bytes(name, style.unwrap_or(Style::Regular)).is_some(), "{id:?}");
+        }
     }
 }

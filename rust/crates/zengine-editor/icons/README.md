@@ -1,0 +1,1 @@
+Иконки редактора — [Phosphor Icons](https://phosphoricons.com) 2.1 (`@phosphor-icons/core`), лицензия MIT (`LICENSE`). Варианты: `regular` — мелкие иконки, `duotone` — крупные (плитки Project), `fill` — папки и значки консоли. Файлы встраиваются в редактор (`src/icons.rs`, `include_bytes!`).
