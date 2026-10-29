@@ -26,7 +26,7 @@ const DIAGNOSTICS_USS: &str = r#"
 .prof-graph:focus { border-color: var(--accent); }
 .prof-graph__title { position: absolute; left: 6px; top: 2px; color: var(--text-label); font-size: 90%; }
 .prof-summary { flex-direction: row; flex-wrap: wrap; align-items: center; padding: 3px 2px 0 2px; flex-shrink: 0; }
-.prof-chip { padding: 1px 7px; margin: 1px 2px; border-radius: 8px; background-color: var(--bg-hover); color: var(--text); flex-shrink: 0; }
+.prof-chip { padding: 1px 7px; margin: 1px 2px; border-radius: 8px; background-color: var(--bg-raised); color: var(--text); flex-shrink: 0; }
 .prof-chip--main { background-color: var(--ok-tint); color: #E6F2E8; -unity-font-style: bold; }
 .prof-chip--warn { background-color: var(--warn-tint); color: #F4DFA8; }
 .prof-chip--bad { background-color: var(--error-tint); color: #F6C3BF; }

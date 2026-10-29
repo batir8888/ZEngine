@@ -223,7 +223,7 @@ const UI_SCALES: [f32; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
 const SETTINGS_USS: &str = r#"
 .st-split { flex-direction: row; flex-grow: 1; flex-shrink: 1; }
-.st-side { width: 200px; flex-shrink: 0; background-color: var(--bg-hover); border-right-width: 1px; border-color: var(--line); padding: 8px 0 6px 0; }
+.st-side { width: 200px; flex-shrink: 0; background-color: var(--bg-chrome); border-right-width: 1px; border-color: var(--line); padding: 8px 0 6px 0; }
 .st-search { margin: 0 8px 8px 8px; }
 .st-nav { flex-grow: 1; }
 .st-nav-group { color: var(--text-muted); font-size: 12px; padding: 10px 14px 3px 14px; }
@@ -234,18 +234,18 @@ const SETTINGS_USS: &str = r#"
 .ed-window .st-item:hover { background-color: var(--bg-header); color: var(--text-strong); }
 .ed-window .st-item--on, .ed-window .st-item--on:hover { background-color: var(--accent-tint); border-color: var(--accent); color: var(--text-strong); }
 .st-nav-empty { color: var(--text-muted); padding: 6px 14px; white-space: normal; }
-.st-main { flex-grow: 1; flex-shrink: 1; background-color: var(--bg-hover); }
+.st-main { flex-grow: 1; flex-shrink: 1; background-color: var(--bg-panel); }
 .st-block { flex-grow: 1; }
 .st-page { flex-grow: 1; }
 .st-title { font-size: 20px; -unity-font-style: bold; color: var(--text-strong); padding: 0 0 2px 2px; }
 .st-desc { color: var(--text-muted); white-space: normal; padding: 0 0 12px 2px; }
-.st-group { background-color: var(--bg-sunken); border-width: 1px; border-color: var(--line-soft); border-radius: 6px; padding: 6px 10px 8px 8px; margin: 0 0 10px 0; flex-shrink: 0; }
+.st-group { background-color: var(--bg-header); border-width: 1px; border-color: var(--line); border-radius: 6px; padding: 6px 10px 8px 8px; margin: 0 0 10px 0; flex-shrink: 0; }
 .st-group__title { -unity-font-style: bold; color: var(--text); padding: 2px 2px 6px 2px; }
 .st-group .ed-note { padding: 2px 2px 4px 2px; }
 .st-list-row { flex-direction: row; align-items: center; min-height: 22px; padding: 0 2px; border-radius: 3px; flex-shrink: 0; }
 .st-list-row:hover { background-color: var(--bg-header); }
 .st-list-row > .unity-label { flex-grow: 1; flex-shrink: 1; }
-.st-footer { background-color: var(--bg-hover); padding: 6px 10px; }
+.st-footer { background-color: var(--bg-chrome); border-top-width: 1px; border-color: var(--line); padding: 6px 10px; }
 .st-status { color: var(--text-muted); }
 .st-status--dirty { color: var(--warn); }
 .ed-window .st-primary { background-color: var(--accent); border-color: var(--accent); color: var(--text-strong); min-width: 96px; min-height: 24px; }

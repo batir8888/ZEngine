@@ -132,7 +132,7 @@ const USS: &str = r#"
 .sf-box__title--center { -unity-text-align: middle-center; }
 .sf-group-foldout { margin: 2px 0; border-width: 1px; border-color: var(--line-soft); border-radius: 3px; }
 .sf-group-foldout > .unity-foldout__toggle { background-color: var(--bg-header); min-height: 20px; padding: 0 2px; -unity-font-style: bold; }
-.sf-group-foldout > .unity-foldout__toggle:hover { background-color: var(--bg-pressed); }
+.sf-group-foldout > .unity-foldout__toggle:hover { background-color: var(--bg-raised); }
 .imtk-tree.sf-group-foldout > .unity-foldout__content { margin-left: 6px; padding: 2px 2px 3px 0; }
 .sf-group-title { -unity-font-style: bold; padding: 4px 3px 1px 3px; }
 .sf-hgroup__row { flex-grow: 1; }
