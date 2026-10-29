@@ -364,3 +364,13 @@ fn render() {
     println!("text pixels: {bright}");
     assert!(bright > 150, "{bright}");
 }
+
+#[test]
+fn a_font_file_finds_its_bold_face_next_to_it() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts");
+    let face = |f: &str| zengine_ui::font::bold_face(&format!("file:{}", dir.join(f).to_string_lossy()));
+    assert!(face("Inter-Regular.ttf").is_some_and(|b| b.ends_with("/Inter-SemiBold.ttf")));
+    // Roboto ships without a bold face (faux bold), and asset references are not files.
+    assert_eq!(face("Roboto-Medium.ttf"), None);
+    assert_eq!(zengine_ui::font::bold_face("builtin:Default"), None);
+}

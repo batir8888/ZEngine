@@ -813,7 +813,8 @@ impl EditorApp {
                 a.save_preferences();
             },
         );
-        f.tip("Scales the whole editor interface (text, panels, menus). 3D views keep their sharpness.");
+        f.tip("Scales the whole editor interface (text, panels, menus) on top of the Windows display scale. 3D \
+               views keep their sharpness.");
         f.note("The scale applies at once; 3D views keep their sharpness.");
         f.end();
         f.end();

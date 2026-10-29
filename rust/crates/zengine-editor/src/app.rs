@@ -1598,7 +1598,7 @@ impl EditorApp {
             let f = self.frame_counter;
             self.run_automation(f);
         }
-        gui::set_ui_scale(self.prefs.ui_scale);
+        gui::set_ui_scale(self.ui_scale());
         gui::new_frame(self.delta_time, size);
         let safe_bar = if self.has_project && self.safe_mode { SAFE_MODE_BAR_HEIGHT } else { 0.0 };
         gui::set_work_insets(MENU_BAR_HEIGHT + safe_bar, if self.has_project { STATUS_BAR_HEIGHT } else { 0.0 });
@@ -2217,6 +2217,16 @@ impl EditorApp {
     }
 
     /// Makes the preferences' look the editor's (panels restyle on their next frame).
+    /// Device pixels per UI unit: the UI scale preference on top of the system display scale. Scripted runs keep
+    /// 1.0 for the system part so their click coordinates do not depend on the machine.
+    pub fn ui_scale(&self) -> f32 {
+        let system = match &self.window {
+            Some(w) if !self.ephemeral => w.scale_factor(),
+            _ => 1.0,
+        };
+        self.prefs.ui_scale * system
+    }
+
     pub fn apply_look(&self) {
         crate::theme::set(self.prefs.look());
     }

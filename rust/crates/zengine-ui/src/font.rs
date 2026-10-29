@@ -119,6 +119,33 @@ const SYSTEM_FONTS: &[&str] = &[
 const CANDIDATES: &[(u32, u32)] =
     &[(0x20, 0x7E), (0xA0, 0xFF), (0x100, 0x17F), (0x400, 0x4FF), (0x2010, 0x2027), (0x20AC, 0x20AC), (0x2190, 0x2193)];
 
+/// Weights a bold face may replace, and the bold faces looked for next to such a file, best first.
+const REGULAR_SUFFIXES: &[&str] = &["-Regular", "-Medium", "-Book", ""];
+const BOLD_SUFFIXES: &[&str] = &["-SemiBold", "-Bold"];
+
+static BOLD_FACES: LazyLock<Mutex<FastMap<String, Option<String>>>> = LazyLock::new(Default::default);
+
+/// The bold face of a font file: `"file:<dir>/Inter-Regular.ttf"` gives `"file:<dir>/Inter-SemiBold.ttf"` when that
+/// file exists. None for other references and fonts without one (text is then drawn with faux bold).
+pub fn bold_face(font_ref: &str) -> Option<String> {
+    let path = font_ref.strip_prefix("file:")?;
+    let mut faces = BOLD_FACES.lock().unwrap_or_else(|e| e.into_inner());
+    faces
+        .entry(font_ref.to_owned())
+        .or_insert_with(|| {
+            let p = Path::new(path);
+            let (stem, ext) = (p.file_stem()?.to_str()?, p.extension()?.to_str()?);
+            REGULAR_SUFFIXES.iter().filter_map(|s| stem.strip_suffix(s)).find_map(|family| {
+                BOLD_SUFFIXES
+                    .iter()
+                    .map(|b| p.with_file_name(format!("{family}{b}.{ext}")))
+                    .find(|f| f.is_file())
+                    .map(|f| format!("file:{}", f.to_string_lossy().replace('\\', "/")))
+            })
+        })
+        .clone()
+}
+
 /// The UI font in the source tree (`assets/fonts`), for development builds and tests.
 fn repository_font() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts/Roboto-Medium.ttf")

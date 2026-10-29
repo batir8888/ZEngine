@@ -168,6 +168,10 @@ impl Window {
     pub fn is_fullscreen(&self) -> bool {
         self.native().fullscreen().is_some()
     }
+    /// Device pixels per point of the monitor the window is on (the system display scale: 1.5 at 150 %).
+    pub fn scale_factor(&self) -> f32 {
+        self.native().scale_factor() as f32
+    }
     pub fn set_client_size(&self, width: u32, height: u32) {
         if width > 0 && height > 0 && !self.is_fullscreen() {
             let _ = self.native().request_inner_size(PhysicalSize::new(width, height));

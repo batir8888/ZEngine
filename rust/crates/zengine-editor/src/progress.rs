@@ -406,7 +406,7 @@ impl EditorApp {
         if self.window.is_none() || self.renderer.is_none() || self.args.headless || self.batch {
             return;
         }
-        let mut s = ProgressScreen::new(title, subtitle, splash, cancellable, self.prefs.ui_scale);
+        let mut s = ProgressScreen::new(title, subtitle, splash, cancellable, self.ui_scale());
         s.focus = gui::focused_window();
         self.progress = Some(s);
     }

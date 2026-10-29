@@ -63,6 +63,10 @@ if (Test-Path $packages) { Remove-Item -Recurse -Force $packages }
 Copy-Item -Recurse (Join-Path $root "packages") $packages
 New-Item -ItemType Directory -Force (Join-Path $Prefix "fonts") | Out-Null
 Copy-Item -Force (Join-Path $root "assets/fonts/Roboto-Medium.ttf") (Join-Path $Prefix "fonts/DefaultFont.ttf")
+# The editor UI font (Inter) with its bold face and licence.
+foreach ($f in "Inter-Regular.ttf", "Inter-SemiBold.ttf", "Inter-OFL.txt") {
+    Copy-Item -Force (Join-Path $root "assets/fonts/$f") (Join-Path $Prefix "fonts/$f")
+}
 $dxc = Join-Path $root "rust/.dxc"
 if (Test-Path $dxc) {
     $dxcOut = Join-Path $Prefix "dxc"
