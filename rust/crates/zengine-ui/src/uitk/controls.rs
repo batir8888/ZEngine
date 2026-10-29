@@ -24,6 +24,18 @@ use super::style::{TextAnchor, pseudo};
 use super::util::{atoi, c_format, fmt_g, next_cp_index, prev_cp_index, strtod, strtod_full, strtof, utf8};
 use super::uxml::register_element;
 
+/// The font a text element is laid out with (the bold face for bold text when the font has one), and whether bold
+/// still has to be faked.
+fn face_of(s: &super::style::ComputedStyle) -> (String, bool) {
+    if s.font_style & 1 == 0 {
+        return (s.font.clone(), false);
+    }
+    match crate::font::bold_face(&s.font) {
+        Some(bold) => (bold, false),
+        None => (s.font.clone(), true),
+    }
+}
+
 // ------------------------------------------------------------------ helpers
 
 pub(crate) fn scale_of(e: Element) -> f32 {
@@ -104,9 +116,10 @@ impl TextData {
         let scale = scale_of(e);
         let wrap = !s.no_wrap && wm != MeasureMode::Undefined;
         let text = self.text.borrow().clone();
+        let (font, _) = face_of(&s);
         let mut m = measure_text(
             if text.is_empty() { " " } else { &text },
-            &s.font,
+            &font,
             s.font_size,
             scale,
             if wm != MeasureMode::Undefined { width } else { 0.0 },
@@ -133,9 +146,10 @@ impl TextData {
         let ellipsis = s.ellipsis && s.no_wrap;
         let mut c = self.paint.borrow_mut();
         let atlas_changed = c.layout.atlas.as_ref().is_some_and(|a| a.glyphs.len() != c.glyphs);
+        let (font, faux_bold) = face_of(&s);
         if !c.valid
             || c.text != text
-            || c.font != s.font
+            || c.font != font
             || c.font_size != s.font_size
             || c.scale != scale
             || c.width != cr.w
@@ -146,14 +160,14 @@ impl TextData {
             || atlas_changed
         {
             let mut t =
-                layout_text(&text, &s.font, s.font_size, scale, cr.w, !s.no_wrap, s.text_align, cr.w, s.letter_spacing);
+                layout_text(&text, &font, s.font_size, scale, cr.w, !s.no_wrap, s.text_align, cr.w, s.letter_spacing);
             if ellipsis && t.width > cr.w + 0.5 && cr.w > 0.0 {
                 // Longest prefix for which "text…" fits (binary search over code point boundaries).
                 let cuts: Vec<usize> = text.char_indices().map(|(i, _)| i).filter(|&i| i > 0).collect();
                 let fit = |len: usize| {
                     layout_text(
                         &format!("{}\u{2026}", &text[..len]),
-                        &s.font,
+                        &font,
                         s.font_size,
                         scale,
                         cr.w,
@@ -178,7 +192,7 @@ impl TextData {
                 t = best;
             }
             c.text = text;
-            c.font = s.font.clone();
+            c.font = font;
             c.font_size = s.font_size;
             c.scale = scale;
             c.width = cr.w;
@@ -200,8 +214,8 @@ impl TextData {
             y += cr.h - t.height;
         }
         p.text(t, Vec2::new(cr.x, y), s.color);
-        if s.font_style & 1 != 0 {
-            // faux bold: no bold face in the atlas
+        if faux_bold {
+            // faux bold: no bold face next to the font file
             p.text(t, Vec2::new(cr.x + 0.6 / scale, y), s.color);
         }
     }

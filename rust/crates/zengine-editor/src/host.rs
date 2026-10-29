@@ -135,6 +135,16 @@ pub fn external_view(t: &Arc<Texture>) -> Option<View> {
 }
 
 const EDITOR_FONT_SIZE: &str = "16px";
+/// The editor's UI font (Inter; its SemiBold face next to it draws bold text), shipped in `fonts/` next to the
+/// editor and in the repository's `assets/fonts` for development builds.
+const EDITOR_FONT: &str = "Inter-Regular.ttf";
+
+/// The editor font file: next to the executable, else in the source tree.
+fn editor_font_file() -> Option<std::path::PathBuf> {
+    let exe = zengine_platform::os::executable_path().parent().map(|d| d.join("fonts").join(EDITOR_FONT));
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts").join(EDITOR_FONT);
+    exe.into_iter().chain([repo]).find(|p| p.is_file())
+}
 
 /// Editor-wide style sheet (font, sizes, the look) shared by every hosted panel; a new one when the look changed.
 pub fn editor_sheet() -> Rc<StyleSheet> {
@@ -146,17 +156,13 @@ pub fn editor_sheet() -> Rc<StyleSheet> {
         }
         s.get_or_insert_with(|| {
             let shape = theme::with(|l| l.shape.clamped());
-            // The editor font: Roboto shipped next to the editor (fonts/DefaultFont.ttf), else Segoe UI. Font
-            // sizes are ascent-to-descent heights: Roboto at 14px matches Segoe UI at 16px.
+            // The editor font: Inter (see `editor_font_file`), else Segoe UI. Font sizes are ascent-to-descent
+            // heights: Inter at 15px matches Segoe UI at 16px.
             let mut font = String::new();
             let mut size = EDITOR_FONT_SIZE.to_string();
-            let roboto = zengine_platform::os::executable_path()
-                .parent()
-                .map(|d| d.join("fonts").join("DefaultFont.ttf"))
-                .unwrap_or_default();
-            if roboto.exists() {
-                font = roboto.to_string_lossy().replace('\\', "/");
-                size = "14px".into();
+            if let Some(f) = editor_font_file() {
+                font = std::path::absolute(&f).unwrap_or(f).to_string_lossy().replace('\\', "/");
+                size = "15px".into();
             }
             for f in ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"] {
                 if font.is_empty() && std::path::Path::new(f).exists() {
