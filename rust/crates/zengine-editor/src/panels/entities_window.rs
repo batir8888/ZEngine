@@ -541,10 +541,10 @@ impl EditorApp {
 const SYSTEMS_USS: &str = r#"
 .sys-search { flex-grow: 1; margin-left: 6px; }
 .sys-row { flex-direction: row; align-items: center; min-height: 20px; padding: 0 4px; }
-.sys-row:hover { background-color: #3A3A3A; }
-.sys-row--selected { background-color: #2C5D87; }
-.sys-row--off .ed-cell { color: #7F7F7F; }
+.sys-row:hover { background-color: var(--bg-raised); }
+.sys-row--selected { background-color: var(--selection); }
+.sys-row--off .ed-cell { color: var(--text-muted); }
 .sys-enabled { width: 22px; flex-shrink: 0; margin: 0; }
 .sys-name--group { -unity-font-style: bold; }
-.sys-details { flex-shrink: 0; min-height: 90px; padding: 4px 6px; border-top-width: 1px; border-color: #232323; }
+.sys-details { flex-shrink: 0; min-height: 90px; padding: 4px 6px; border-top-width: 1px; border-color: var(--line); }
 "#;

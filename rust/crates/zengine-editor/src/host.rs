@@ -19,6 +19,7 @@ use zengine_ui::uitk::{
 
 use crate::form;
 use crate::gui;
+use crate::theme;
 
 // ------------------------------------------------------------------ immediate-mode containers
 
@@ -161,16 +162,18 @@ pub fn editor_sheet() -> Rc<StyleSheet> {
                 } else {
                     format!(".unity-editor-panel {{ font-size: {size}; -unity-font: url('file:{font}'); }}\n")
                 };
+                // The palette (theme.rs) on every editor panel, over the dark theme's variables.
+                css += &format!(".unity-editor-panel {{ {}}}\n", theme::variables());
                 // Unity 6 density: 18 px fields and buttons, 1 px spacing.
                 css += ".unity-editor-panel .unity-base-field { min-height: 18px; }\n";
                 css += ".unity-editor-panel .unity-button { min-height: 18px; }\n";
                 css += ".unity-editor-panel .unity-text-input, .unity-editor-panel .unity-base-popup-field__input { min-height: 16px; }\n";
-                css += ".unity-editor-panel .unity-toggle__checkmark { color: #D2D2D2; }\n";
+                css += theme::CONTROLS_USS;
                 // Play mode tints the editor's chrome (title bar, dock gaps and tab strips, status bar).
-                css += ".play-mode.tb-root, .play-mode .tb-root { background-color: #1D2635; }\n";
-                css += ".play-mode.dock-root, .play-mode .dock-root { background-color: #1D2635; }\n";
-                css += ".play-mode .dock-bar { background-color: #26303F; }\n";
-                css += ".play-mode .sb { background-color: #1D2635; }\n";
+                css += ".play-mode.tb-root, .play-mode .tb-root { background-color: var(--play-tint); }\n";
+                css += ".play-mode.dock-root, .play-mode .dock-root { background-color: var(--play-tint); }\n";
+                css += ".play-mode .dock-bar { background-color: var(--play-bar); }\n";
+                css += ".play-mode .sb { background-color: var(--play-tint); }\n";
                 StyleSheet::parse(&css, "builtin:editor.uss")
             })
             .clone()
@@ -805,8 +808,8 @@ pub fn draw_tooltip_layer() {
         host.root().set_inline_style("background-color: rgba(0, 0, 0, 0); align-items: flex-start");
         let label = host.root().add(Label::new(""));
         label.set_inline_style(
-            "background-color: #373737; border-width: 1px; border-color: #191919; border-radius: 3px; \
-             padding: 3px 7px; color: #E4E4E4; white-space: nowrap; align-self: flex-start; flex-grow: 0",
+            "background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: 5px; \
+             padding: 3px 8px; color: var(--text-strong); white-space: nowrap; align-self: flex-start; flex-grow: 0",
         );
         (host, label)
     });

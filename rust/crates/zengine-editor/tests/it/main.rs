@@ -13,5 +13,6 @@ mod frame_debugger;
 mod gui;
 mod lighting;
 mod scene_views;
+mod theme;
 mod tools;
 mod widgets;

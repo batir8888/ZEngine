@@ -118,6 +118,7 @@ pub mod shell;
 pub mod shortcuts;
 pub mod stages;
 pub mod tasks;
+pub mod theme;
 pub mod undo;
 pub mod windows;
 

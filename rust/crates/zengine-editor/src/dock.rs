@@ -21,55 +21,60 @@ use zengine_ui::uitk::{Element, EventType, Label, Painter, Rect, StyleSheet, Vis
 
 use crate::gui;
 use crate::host::{LeakOnExit, UiHost};
+use crate::theme;
 
-const TAB_BAR_H: f32 = 22.0;
-const SPLITTER: f32 = 3.0;
-const TITLE_H: f32 = 24.0;
+const TAB_BAR_H: f32 = 26.0;
+const SPLITTER: f32 = 4.0;
+const TITLE_H: f32 = 26.0;
 const BORDER: f32 = 4.0;
 const MIN_W: f32 = 160.0;
 const MIN_H: f32 = 90.0;
-/// #383838, Unity's window background.
-const WINDOW_BG: gui::Col32 = gui::rgb(56, 56, 56);
+/// The window background under docked windows' panels.
+const WINDOW_BG: gui::Col32 = theme::BG_PANEL;
 
 const DOCK_USS: &str = r#"
-.dock-root { background-color: #191919; }
-.dock-bar { position: absolute; flex-direction: row; align-items: flex-end; background-color: #282828; overflow: hidden; }
-.dock-tab {
-    flex-direction: row; align-items: center; height: 21px; padding: 0 3px 0 10px; margin: 0 1px 0 0; flex-shrink: 1;
-    background-color: #353535; border-radius: 2px 2px 0 0; min-width: 50px; max-width: 180px;
+.dock-root { background-color: var(--bg-app); }
+.dock-bar {
+    position: absolute; flex-direction: row; align-items: flex-end; background-color: var(--bg-chrome); overflow: hidden;
+    border-radius: 6px 6px 0 0; padding-left: 2px;
 }
-.dock-tab:hover { background-color: #303030; }
-.dock-tab--active, .dock-tab--active:hover { background-color: #3C3C3C; }
-.dock-tab__title { padding: 0 4px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; color: #A0A0A0; }
-.dock-tab--active .dock-tab__title { color: #D2D2D2; }
-.dock-tab__close { width: 16px; height: 16px; border-radius: 2px; flex-shrink: 0; color: #7A7A7A; opacity: 0; }
+.dock-tab {
+    flex-direction: row; align-items: center; height: 24px; padding: 0 4px 0 12px; margin: 0 1px 0 0; flex-shrink: 1;
+    border-radius: 5px 5px 0 0; min-width: 56px; max-width: 190px;
+}
+.dock-tab:hover { background-color: var(--bg-hover); }
+.dock-tab--active, .dock-tab--active:hover { background-color: var(--bg-panel); }
+.dock-tab__title { padding: 0 4px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 1; color: var(--text-muted); }
+.dock-tab:hover .dock-tab__title { color: var(--text-label); }
+.dock-tab--active .dock-tab__title { color: var(--text); }
+.dock-tab__close { width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0; color: var(--text-muted); opacity: 0; }
 .dock-tab:hover .dock-tab__close, .dock-tab--active .dock-tab__close { opacity: 1; }
-.dock-tab__close:hover { background-color: #555555; color: #EEEEEE; }
-.dock-tab--focused, .dock-tab--focused:hover { border-top-width: 2px; border-color: #3A79BB; padding-bottom: 2px; }
-.dock-tab--focused .dock-tab__title { color: #EEEEEE; }
-.dock-bar__fill { flex-grow: 1; flex-shrink: 1; min-width: 0; height: 21px; }
-.dock-bar__menu { width: 18px; height: 18px; margin: 0 3px 1px 2px; border-radius: 2px; flex-shrink: 0; color: #8A8A8A; }
-.dock-bar__menu:hover { background-color: #3F3F3F; color: #E0E0E0; }
-.dock-bar--maximized { background-color: #23303D; }
+.dock-tab__close:hover { background-color: var(--bg-pressed); color: var(--text-strong); }
+.dock-tab--focused, .dock-tab--focused:hover { border-top-width: 2px; border-color: var(--accent); padding-bottom: 2px; }
+.dock-tab--focused .dock-tab__title { color: var(--text-strong); }
+.dock-bar__fill { flex-grow: 1; flex-shrink: 1; min-width: 0; height: 24px; }
+.dock-bar__menu { width: 20px; height: 20px; margin: 0 3px 2px 2px; border-radius: 4px; flex-shrink: 0; color: var(--text-muted); }
+.dock-bar__menu:hover { background-color: var(--bg-hover); color: var(--text-strong); }
+.dock-bar--maximized { background-color: var(--accent-tint); }
 .dock-splitter { position: absolute; }
-.dock-splitter:hover { background-color: #2C5D87; }
+.dock-splitter:hover { background-color: var(--accent); }
 .dock-splitter--h { cursor: resize-horizontal; }
 .dock-splitter--v { cursor: resize-vertical; }
-.dock-drop { position: absolute; background-color: rgba(76, 139, 245, 0.28); border-width: 2px; border-color: #3A79BB; border-radius: 3px; }
-.dock-drop--root { background-color: rgba(76, 139, 245, 0.20); border-color: #6FA8FF; }
-.dock-target { position: absolute; border-width: 1px; border-color: rgba(76, 139, 245, 0.55); border-radius: 3px; }
-.dock-caret { position: absolute; width: 2px; background-color: #6FA8FF; border-radius: 1px; }
-.dock-ghost { position: absolute; background-color: #2C5D87; border-radius: 3px; padding: 2px 8px; color: #F0F0F2; }
-.dock-ghost__hint { color: #A9C7EA; padding-left: 6px; }
-.float-frame { background-color: #282828; border-width: 1px; border-color: #191919; }
-.float-frame--focused { border-color: #3A79BB; }
+.dock-drop { position: absolute; background-color: rgba(76, 139, 245, 0.22); border-width: 2px; border-color: var(--accent); border-radius: 6px; }
+.dock-drop--root { background-color: rgba(76, 139, 245, 0.16); border-color: var(--accent-strong); }
+.dock-target { position: absolute; border-width: 1px; border-color: rgba(76, 139, 245, 0.55); border-radius: 6px; }
+.dock-caret { position: absolute; width: 2px; background-color: var(--accent-strong); border-radius: 1px; }
+.dock-ghost { position: absolute; background-color: var(--selection); border-radius: 6px; padding: 3px 10px; color: var(--text-strong); }
+.dock-ghost__hint { color: var(--accent-strong); padding-left: 6px; }
+.float-frame { background-color: var(--bg-chrome); border-width: 1px; border-color: var(--line-strong); border-radius: 8px; }
+.float-frame--focused { border-color: var(--accent); }
 .float-title {
-    position: absolute; flex-direction: row; align-items: center; padding: 0 4px 0 10px; background-color: #3C3C3C;
+    position: absolute; flex-direction: row; align-items: center; padding: 0 4px 0 12px; background-color: var(--bg-chrome);
+    border-radius: 8px 8px 0 0;
 }
-.float-frame--focused .float-title { background-color: #3C3C3C; }
-.float-title__text { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #A8A8A8; }
-.float-frame--focused .float-title__text { color: #E4E4E4; }
-.float-title .dock-tab__close { opacity: 1; color: #A8A8A8; }
+.float-title__text { flex-grow: 1; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-label); }
+.float-frame--focused .float-title__text { color: var(--text-strong); }
+.float-title .dock-tab__close { opacity: 1; color: var(--text-label); }
 .float-edge { position: absolute; }
 .float-edge--h { cursor: resize-horizontal; }
 .float-edge--v { cursor: resize-vertical; }

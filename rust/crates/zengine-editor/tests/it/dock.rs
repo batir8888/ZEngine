@@ -134,7 +134,7 @@ fn floating_window_gets_a_frame_and_saves_its_rectangle() {
     let saved = with_dock(|d| d.save());
     let r = saved["floating"]["Lighting"].as_array().unwrap().clone();
     assert_eq!(r[2], json!(308.0));
-    assert_eq!(r[3], json!(228.0));
+    assert_eq!(r[3], json!(230.0));
     // Loading it back restores the frame.
     let mut d = DockManager::default();
     d.load(&saved);

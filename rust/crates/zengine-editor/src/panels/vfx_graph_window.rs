@@ -750,17 +750,17 @@ fn binding_field(
 }
 
 const VFX_USS: &str = r#"
-.vfx-bar { flex-direction: row; align-items: center; flex-shrink: 0; padding: 2px 4px; background-color: #3C3C3C; }
+.vfx-bar { flex-direction: row; align-items: center; flex-shrink: 0; padding: 2px 4px; background-color: var(--bg-header); }
 .vfx-bar .unity-button { min-height: 18px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
-.vfx-path { color: #B8B8B8; padding: 0 8px 0 2px; flex-shrink: 1; white-space: nowrap; overflow: hidden; }
+.vfx-path { color: var(--text-label); padding: 0 8px 0 2px; flex-shrink: 1; white-space: nowrap; overflow: hidden; }
 .vfx-row { flex-direction: row; flex-grow: 1; }
-.vfx-col { flex-grow: 1; flex-basis: 0; min-width: 170px; margin: 2px; background-color: #282828; border-width: 1px; border-color: #232323; }
+.vfx-col { flex-grow: 1; flex-basis: 0; min-width: 170px; margin: 2px; background-color: var(--bg-chrome); border-width: 1px; border-color: var(--line); }
 .vfx-col .unity-base-field__label { width: 70px; min-width: 40px; }
-.vfx-title { -unity-font-style: bold; padding: 6px 4px 2px 4px; color: #D8D8D8; border-bottom-width: 1px; border-color: #474747; margin-bottom: 3px; }
-.vfx-subtitle { -unity-font-style: bold; padding: 4px 4px 2px 4px; color: #B8B8B8; }
-.vfx-block { margin: 3px 2px; padding: 2px; background-color: #333336; border-width: 1px; border-color: #1E1E1E; border-radius: 3px; }
+.vfx-title { -unity-font-style: bold; padding: 6px 4px 2px 4px; color: var(--text); border-bottom-width: 1px; border-color: var(--line-strong); margin-bottom: 3px; }
+.vfx-subtitle { -unity-font-style: bold; padding: 4px 4px 2px 4px; color: var(--text-label); }
+.vfx-block { margin: 3px 2px; padding: 2px; background-color: var(--bg-popup); border-width: 1px; border-color: var(--line); border-radius: 3px; }
 .vfx-block-head { flex-direction: row; align-items: center; }
-.vfx-block-title { flex-grow: 1; -unity-font-style: bold; color: #E0E0E0; }
+.vfx-block-title { flex-grow: 1; -unity-font-style: bold; color: var(--text-strong); }
 "#;
 
 thread_local! {

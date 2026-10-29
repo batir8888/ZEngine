@@ -15,25 +15,25 @@ use crate::gui;
 use crate::icons;
 
 const STATUS_USS: &str = r#"
-.sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: #191919; padding: 0 4px; }
-.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #C4C4C4; border-radius: 2px; }
-.sb-log:hover { background-color: #2B2B2B; }
+.sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: var(--bg-app); padding: 0 4px; }
+.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-label); border-radius: 4px; }
+.sb-log:hover { background-color: var(--bg-hover); }
 .sb-log--icon { padding-left: 21px; }
-.sb-log--warn { color: #F4BC02; }
-.sb-log--error { color: #FF6B60; }
-.sb-btn { flex-direction: row; align-items: center; min-height: 0; height: 18px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: 2px; background-color: rgba(0, 0, 0, 0); color: #C4C4C4; flex-shrink: 0; }
-.sb-btn:hover { background-color: #2B2B2B; }
-.sb-btn--on { background-color: #383838; }
+.sb-log--warn { color: var(--warn); }
+.sb-log--error { color: var(--error); }
+.sb-btn { flex-direction: row; align-items: center; min-height: 0; height: 18px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: 4px; background-color: rgba(0, 0, 0, 0); color: var(--text-label); flex-shrink: 0; }
+.sb-btn:hover { background-color: var(--bg-hover); color: var(--text-strong); }
+.sb-btn--on { background-color: var(--bg-pressed); color: var(--text-strong); }
 .sb-btn--icon { padding-left: 25px; }
 .sb-count { padding: 0 0 0 17px; margin-left: 6px; }
-.sb-sep { width: 1px; height: 12px; margin: 0 6px 0 4px; background-color: #383838; flex-shrink: 0; }
-.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 2px; }
-.sb-task:hover { background-color: #2B2B2B; }
+.sb-sep { width: 1px; height: 12px; margin: 0 6px 0 4px; background-color: var(--line); flex-shrink: 0; }
+.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 4px; }
+.sb-task:hover { background-color: var(--bg-hover); }
 .sb-task__icon { width: 14px; height: 14px; margin-right: 6px; }
 .sb-task__name { width: 160px; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sb-sel { flex-shrink: 0; max-width: 320px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #9A9A9A; }
-.sb-max { background-color: #23303D; color: #A9C7EA; }
-.sb-max:hover { background-color: #2C5D87; color: #F0F0F2; }
+.sb-sel { flex-shrink: 0; max-width: 320px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-muted); }
+.sb-max { background-color: var(--accent-tint); color: var(--accent-strong); }
+.sb-max:hover { background-color: var(--selection); color: var(--text-strong); }
 "#;
 
 impl EditorApp {

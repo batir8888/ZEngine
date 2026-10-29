@@ -866,7 +866,7 @@ impl EditorApp {
                 b.set_name("scene-gui");
                 b.set_inline_style(
                     "position: absolute; left: 110px; top: 8px; width: 270px; background-color: rgba(30, 31, 36, 0.9); \
-                     border-width: 1px; border-color: #232323; border-radius: 4px; padding: 4px",
+                     border-width: 1px; border-color: var(--line); border-radius: 4px; padding: 4px",
                 );
                 s.gui_box = Some(b.el());
             }
