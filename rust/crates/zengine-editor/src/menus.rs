@@ -43,7 +43,7 @@ pub struct MenuState {
 
 const MENU_BAR_USS: &str = r#"
 .mb { flex-direction: row; align-items: center; flex-shrink: 0; }
-.mb-title { min-height: 0; padding: 0 7px; margin: 0; border-width: 0; border-radius: 3px; background-color: rgba(0, 0, 0, 0); }
+.mb-title { min-height: 0; padding: 0 7px; margin: 0; border-width: 0; border-radius: var(--radius); background-color: rgba(0, 0, 0, 0); }
 "#;
 
 thread_local! {

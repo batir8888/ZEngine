@@ -2442,7 +2442,7 @@ impl EditorApp {
                     let tab = f.text("Game (Maximized)", "");
                     // As a focused dock tab (dock.rs).
                     tab.set_inline_style(
-                        "height: 24px; padding: 0 12px; background-color: var(--bg-panel); border-radius: 5px 5px 0 0; \
+                        "height: 24px; padding: 0 12px; background-color: var(--bg-panel); border-radius: var(--radius-tab) var(--radius-tab) 0 0; \
                          border-top-width: 2px; border-color: var(--accent); color: var(--text-strong); \
                          -unity-text-align: middle-left",
                     );

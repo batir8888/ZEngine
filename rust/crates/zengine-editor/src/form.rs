@@ -57,13 +57,13 @@ const FORM_USS: &str = r#"
 .ed-tool-toggle { margin: 1px 2px; }
 .ed-tool-toggle .unity-toggle__checkmark { width: 0; height: 0; border-width: 0; margin: 0; }
 .ed-tool-toggle .unity-toggle__input {
-    background-color: var(--button); border-radius: 3px; padding: 0 8px; min-height: 18px; border-width: 1px; border-color: var(--line);
+    background-color: var(--button); border-radius: var(--radius); padding: 0 8px; min-height: 18px; border-width: 1px; border-color: var(--line);
 }
 .ed-tool-toggle .unity-toggle__input:hover { background-color: var(--button-hover); }
 .ed-tool-toggle:checked .unity-toggle__input { background-color: var(--button-pressed); }
 .ed-tool-toggle .unity-toggle__text { margin: 0; padding: 0; }
 .ed-flex { flex-grow: 1; }
-.ed-popup { background-color: var(--menu); border-width: 1px; border-color: var(--border); border-radius: 3px; padding: 6px; }
+.ed-popup { background-color: var(--menu); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-panel); padding: 6px; }
 .ed-block { flex-shrink: 0; }
 .ed-note { color: var(--text-muted); white-space: normal; padding: 2px 4px; }
 .ed-header { -unity-font-style: bold; padding: 4px 4px 2px 4px; }
@@ -95,7 +95,7 @@ const FORM_USS: &str = r#"
 .ed-footer .unity-button { min-height: 20px; padding: 0 12px; }
 .zengine-object-field__input {
     flex-direction: row; align-items: center; background-color: var(--input); border-width: 1px; border-color: var(--input-border);
-    border-radius: 3px; padding: 0 0 0 5px; min-height: 18px;
+    border-radius: var(--radius); padding: 0 0 0 5px; min-height: 18px;
 }
 .zengine-object-field__input:hover { border-color: var(--input-hover); }
 .zengine-object-field--drop .zengine-object-field__input { border-color: var(--focus); background-color: var(--accent-tint); }
@@ -103,7 +103,7 @@ const FORM_USS: &str = r#"
 .zengine-object-field__value--none { color: var(--text-muted); }
 .zengine-object-field__picker { width: 20px; height: 18px; flex-shrink: 0; border-left-width: 1px; border-color: var(--input-border); }
 .zengine-object-field__picker:hover { background-color: var(--button-hover); }
-.zengine-search-popup { background-color: var(--menu); border-width: 1px; border-color: var(--border); border-radius: 3px; padding: 4px; }
+.zengine-search-popup { background-color: var(--menu); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-panel); padding: 4px; }
 .zengine-search-popup .unity-text-field { margin: 0 0 4px 0; }
 .zengine-search-popup .unity-list-view { height: 220px; }
 "#;
@@ -745,6 +745,15 @@ impl<C: 'static> Form<C> {
         r: impl Fn(&mut C) -> &mut [f32; 4] + 'static,
         alpha: bool,
     ) -> Handle<ColorField> {
+        self.color_at_with(label, r, alpha, |_| {})
+    }
+    pub fn color_at_with(
+        &mut self,
+        label: &str,
+        r: impl Fn(&mut C) -> &mut [f32; 4] + 'static,
+        alpha: bool,
+        changed: impl Fn(&mut C) + 'static,
+    ) -> Handle<ColorField> {
         let f = self.add(ColorField::new(label));
         f.kind().show_alpha.set(alpha);
         let r = Rc::new(r);
@@ -760,6 +769,7 @@ impl<C: 'static> Form<C> {
                 if alpha {
                     v[3] = col.a;
                 }
+                changed(c);
             },
         );
         self.syncers.push(Box::new(move |c| {

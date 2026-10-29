@@ -172,6 +172,14 @@ impl EditorApp {
                     }
                 } else if let Some(t) = arg("tool:") {
                     self.set_custom_tool(&t);
+                } else if let Some(t) = arg("theme:") {
+                    // Switches the editor's theme (Original, Dark, Light) as Preferences does.
+                    let Some(i) = crate::theme::THEMES.iter().position(|n| n.eq_ignore_ascii_case(&t)) else {
+                        return false;
+                    };
+                    self.prefs.theme = i as i32;
+                    self.apply_look();
+                    self.save_preferences();
                 } else if let Some(p) = arg("open-scene:") {
                     self.request_open_scene(&p);
                 } else if let Some(p) = arg("open-prefab:") {

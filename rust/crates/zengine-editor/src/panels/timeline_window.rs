@@ -24,6 +24,7 @@ use crate::component_ops::{component_props, set_component_props};
 use crate::gui;
 use crate::menu;
 use crate::panels::canvas_uitk::Canvas;
+use crate::theme;
 
 const HEADER_W: f32 = 230.0;
 const TRACK_H: f32 = 46.0;
@@ -541,7 +542,7 @@ impl EditorApp {
         }
 
         // ---- drawing
-        dl.add_rect_filled(o, o1, gui::rgba(28, 29, 32, 255), 0.0);
+        dl.add_rect_filled(o, o1, theme::color("canvas"), 0.0);
         dl.push_clip_rect(Vec2::new(o.x, o.y + RULER_H), o1);
         for (ti, tr) in tracks.iter().enumerate() {
             let y = track_y(ti);
@@ -554,7 +555,7 @@ impl EditorApp {
             let ty = js(tr, "type", "Animation");
             let col = track_color(&ty, &s.custom_types);
             let muted = jb(tr, "muted", false);
-            let bg = if muted { gui::rgba(30, 30, 33, 255) } else { gui::rgba(34, 36, 41, 255) };
+            let bg = if muted { theme::color("canvas") } else { theme::color("canvas-ruler") };
             dl.add_rect_filled(Vec2::new(o.x, y), Vec2::new(o1.x, y + TRACK_H - 2.0), bg, 0.0);
             if s.sel_track == ti as i32 && s.sel_clip < 0 && s.sel_marker < 0 {
                 dl.add_rect(
@@ -613,7 +614,7 @@ impl EditorApp {
         }
         dl.pop_clip_rect();
         // Ruler.
-        dl.add_rect_filled(o, Vec2::new(o1.x, o.y + RULER_H), gui::rgba(40, 42, 48, 255), 0.0);
+        dl.add_rect_filled(o, Vec2::new(o1.x, o.y + RULER_H), theme::color("canvas-ruler"), 0.0);
         let step = if pps > 200.0 {
             0.1
         } else if pps > 80.0 {
@@ -628,11 +629,11 @@ impl EditorApp {
             dl.add_line(
                 Vec2::new(x, o.y + if major { 6.0 } else { 14.0 }),
                 Vec2::new(x, o.y + RULER_H),
-                gui::rgba(120, 120, 130, 255),
+                theme::color("canvas-text"),
                 1.0,
             );
             if major {
-                dl.add_text(Vec2::new(x + 3.0, o.y + 2.0), gui::rgba(170, 170, 180, 255), &format!("{}s", tt.round()));
+                dl.add_text(Vec2::new(x + 3.0, o.y + 2.0), theme::color("canvas-text"), &format!("{}s", tt.round()));
             }
             tt += step;
         }

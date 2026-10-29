@@ -35,6 +35,7 @@ use crate::gui;
 use crate::menu;
 use crate::panels::canvas_uitk::Canvas;
 use crate::panels::timeline_uitk::json_vector_field;
+use crate::theme;
 
 /// Row height of the property list and the dope sheet rows next to it (they line up).
 const ROW_H: f32 = 20.0;
@@ -796,28 +797,28 @@ impl EditorApp {
         let y_to_v = |y: f32| vmin + (curve_bottom - y) / (curve_bottom - curve_top) * (vmax - vmin);
 
         dl.push_clip_rect(p0, p1);
-        dl.add_rect_filled(p0, p1, gui::rgba(30, 31, 34, 255), 0.0);
+        dl.add_rect_filled(p0, p1, theme::color("canvas"), 0.0);
         // Grid.
         let step = [0.01f32, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0]
             .into_iter()
             .find(|s| s * zoom >= 50.0)
             .unwrap_or(1.0);
-        let label_col = gui::rgba(170, 172, 180, 255);
+        let label_col = theme::color("canvas-text");
         let mut t = (scroll / step).floor() * step;
         while t_to_x(t) < p1.x {
             let x = t_to_x(t);
-            dl.add_line(Vec2::new(x, p0.y + ruler_h), Vec2::new(x, p1.y), gui::rgba(255, 255, 255, 18), 1.0);
+            dl.add_line(Vec2::new(x, p0.y + ruler_h), Vec2::new(x, p1.y), theme::color("canvas-grid"), 1.0);
             dl.add_text(Vec2::new(x + 3.0, p0.y + 5.0), label_col, &fmt_g(t as f64, 2));
             t += step;
         }
-        dl.add_rect_filled(p0, Vec2::new(p1.x, p0.y + ruler_h), gui::rgba(40, 41, 46, 255), 0.0);
+        dl.add_rect_filled(p0, Vec2::new(p1.x, p0.y + ruler_h), theme::color("canvas-ruler"), 0.0);
         let mut t = (scroll / step).floor() * step;
         while t_to_x(t) < p1.x {
             let x = t_to_x(t);
             dl.add_line(
                 Vec2::new(x, p0.y + ruler_h - 8.0),
                 Vec2::new(x, p0.y + ruler_h),
-                gui::rgba(200, 200, 205, 255),
+                theme::color("canvas-text"),
                 1.0,
             );
             dl.add_text(Vec2::new(x + 3.0, p0.y + 5.0), label_col, &fmt_g(t as f64, 2));
@@ -910,8 +911,8 @@ impl EditorApp {
             for i in 0..=4 {
                 let v = vmin + (vmax - vmin) * i as f32 / 4.0;
                 let y = v_to_y(v);
-                dl.add_line(Vec2::new(p0.x, y), Vec2::new(p1.x, y), gui::rgba(255, 255, 255, 18), 1.0);
-                dl.add_text(Vec2::new(p0.x + 4.0, y - 14.0), gui::rgba(150, 152, 160, 255), &fmt_g(v as f64, 3));
+                dl.add_line(Vec2::new(p0.x, y), Vec2::new(p1.x, y), theme::color("canvas-grid"), 1.0);
+                dl.add_text(Vec2::new(p0.x + 4.0, y - 14.0), theme::color("canvas-text"), &fmt_g(v as f64, 3));
             }
             let sb = a.sel_binding as usize;
             let curve = &clip.bindings[sb].curve;
@@ -1142,15 +1143,15 @@ impl EditorApp {
         let (hovered, mouse) = (dl.hovered, dl.mouse);
 
         dl.push_clip_rect(p0, p1);
-        dl.add_rect_filled(p0, p1, gui::rgba(28, 29, 32, 255), 0.0);
+        dl.add_rect_filled(p0, p1, theme::color("canvas"), 0.0);
         let mut x = a.pan.x % 24.0;
         while x < avail.x {
-            dl.add_line(Vec2::new(p0.x + x, p0.y), Vec2::new(p0.x + x, p1.y), gui::rgba(255, 255, 255, 10), 1.0);
+            dl.add_line(Vec2::new(p0.x + x, p0.y), Vec2::new(p0.x + x, p1.y), theme::color("canvas-grid"), 1.0);
             x += 24.0;
         }
         let mut y = a.pan.y % 24.0;
         while y < avail.y {
-            dl.add_line(Vec2::new(p0.x, p0.y + y), Vec2::new(p1.x, p0.y + y), gui::rgba(255, 255, 255, 10), 1.0);
+            dl.add_line(Vec2::new(p0.x, p0.y + y), Vec2::new(p1.x, p0.y + y), theme::color("canvas-grid"), 1.0);
             y += 24.0;
         }
 

@@ -206,11 +206,17 @@ impl Pen<'_, '_> {
 }
 
 fn yellow() -> Color {
-    rgb(242, 210, 75)
+    theme_color("warn")
 }
 
-/// The default tint of line-art icons.
-pub const DEFAULT_TINT: Color = Color { r: 0.77, g: 0.77, b: 0.77, a: 1.0 };
+fn theme_color(name: &str) -> Color {
+    crate::gui::to_color(crate::theme::color(name))
+}
+
+/// The default tint of line-art icons: the text colour of the editor's look.
+pub fn default_tint() -> Color {
+    theme_color("text")
+}
 
 /// Draws an icon centred in `r` (square, the smaller side). `tint` colours the line-art icons; coloured icons
 /// (lights, prefab, console levels, ...) keep their own colours and take `tint`'s alpha.
@@ -223,8 +229,8 @@ pub fn draw(p: &mut Painter, r: Rect, id: Id, tint: Color) {
     let t = Color::rgba(tint.r, tint.g, tint.b, 1.0);
     match id {
         Id::GameObject | Id::Model => d.wire_cube(t),
-        Id::Prefab => d.wire_cube(rgb(110, 170, 250)),
-        Id::Collider => d.wire_cube(rgb(126, 209, 126)),
+        Id::Prefab => d.wire_cube(theme_color("accent-strong")),
+        Id::Collider => d.wire_cube(theme_color("ok")),
         Id::MeshRenderer => {
             // A subdivided triangle: a mesh.
             d.outline(&[(8.0, 2.0), (14.5, 13.5), (1.5, 13.5)], t);

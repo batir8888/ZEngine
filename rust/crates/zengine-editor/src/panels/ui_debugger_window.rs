@@ -21,7 +21,7 @@ const DEBUGGER_USS: &str = r#"
 .dbg-toolbar { flex-direction: row; align-items: center; padding: 3px; border-bottom-width: 1px; border-color: var(--line); flex-shrink: 0; }
 .dbg-toolbar .unity-dropdown-field { flex-grow: 1; }
 .dbg-toolbar .unity-dropdown-field .unity-base-field__label { width: 48px; min-width: 48px; }
-.dbg-pick--on { background-color: #4770B8; }
+.dbg-pick--on { background-color: var(--accent); }
 .dbg-split { flex-direction: row; flex-grow: 1; }
 .dbg-tree { width: 44%; min-width: 160px; border-right-width: 1px; border-color: var(--line); }
 .dbg-tree .unity-list-view { flex-grow: 1; }

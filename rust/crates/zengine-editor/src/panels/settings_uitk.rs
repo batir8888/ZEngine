@@ -239,16 +239,16 @@ const SETTINGS_USS: &str = r#"
 .st-page { flex-grow: 1; }
 .st-title { font-size: 20px; -unity-font-style: bold; color: var(--text-strong); padding: 0 0 2px 2px; }
 .st-desc { color: var(--text-muted); white-space: normal; padding: 0 0 12px 2px; }
-.st-group { background-color: var(--bg-header); border-width: 1px; border-color: var(--line); border-radius: 6px; padding: 6px 10px 8px 8px; margin: 0 0 10px 0; flex-shrink: 0; }
+.st-group { background-color: var(--bg-header); border-width: 1px; border-color: var(--line); border-radius: var(--radius-panel); padding: 6px 10px 8px 8px; margin: 0 0 10px 0; flex-shrink: 0; }
 .st-group__title { -unity-font-style: bold; color: var(--text); padding: 2px 2px 6px 2px; }
 .st-group .ed-note { padding: 2px 2px 4px 2px; }
-.st-list-row { flex-direction: row; align-items: center; min-height: 22px; padding: 0 2px; border-radius: 3px; flex-shrink: 0; }
+.st-list-row { flex-direction: row; align-items: center; min-height: 22px; padding: 0 2px; border-radius: var(--radius-small); flex-shrink: 0; }
 .st-list-row:hover { background-color: var(--bg-header); }
 .st-list-row > .unity-label { flex-grow: 1; flex-shrink: 1; }
 .st-footer { background-color: var(--bg-chrome); border-top-width: 1px; border-color: var(--line); padding: 6px 10px; }
 .st-status { color: var(--text-muted); }
 .st-status--dirty { color: var(--warn); }
-.ed-window .st-primary { background-color: var(--accent); border-color: var(--accent); color: var(--text-strong); min-width: 96px; min-height: 24px; }
+.ed-window .st-primary { background-color: var(--accent); border-color: var(--accent); color: var(--on-accent); min-width: 96px; min-height: 24px; }
 .ed-window .st-primary:hover { background-color: var(--accent); }
 .ed-window .st-primary:disabled { background-color: var(--accent-tint); color: var(--text-label); }
 "#;
@@ -640,6 +640,98 @@ impl EditorApp {
 
     // ------------------------------------------------------------------ Preferences
 
+    /// Preferences > Customization: the shapes and every colour of the current theme, applied as they change.
+    fn build_customization_page(&mut self, f: &mut Form<EditorApp>, pages: &Pages) {
+        use crate::theme::Shape;
+        let apply = |a: &mut EditorApp| {
+            a.apply_look();
+            a.save_preferences();
+        };
+        begin_page(
+            f,
+            pages,
+            "Customization",
+            "",
+            "Colours and shapes of the editor interface. Changes apply at once; colours are kept per theme.",
+        );
+        begin_group(f, "Theme");
+        f.choice_at_with(
+            "Editor theme",
+            crate::theme::THEMES.iter().map(|t| t.to_string()).collect(),
+            |a| &mut a.prefs.theme,
+            apply,
+        );
+        f.begin_row("bs-actions");
+        f.btn(
+            "Reset colours",
+            move |a| {
+                let t = a.prefs.theme.clamp(0, crate::theme::THEMES.len() as i32 - 1) as usize;
+                a.prefs.reset_theme_colors(t);
+                apply(a);
+            },
+            "",
+        );
+        f.tip("Gives the current theme its own colours back.");
+        f.btn(
+            "Reset shapes",
+            move |a| {
+                a.prefs.theme_shape = Shape::default();
+                apply(a);
+            },
+            "",
+        );
+        f.end();
+        f.end();
+
+        begin_group(f, "Shapes");
+        let shape = |label: &str, f: &mut Form<EditorApp>, lo: f32, hi: f32, r: fn(&mut Shape) -> &mut f32| {
+            f.range(
+                label,
+                lo,
+                hi,
+                move |a| *r(&mut a.prefs.theme_shape),
+                move |a, v| {
+                    *r(&mut a.prefs.theme_shape) = v.round();
+                    apply(a);
+                },
+                true,
+            );
+        };
+        shape("Control corners", f, 0.0, 9.0, |s| &mut s.radius);
+        f.tip("Corner radius of buttons, fields, check boxes and list rows (pixels).");
+        shape("Tab corners", f, 0.0, 12.0, |s| &mut s.tab_radius);
+        shape("Panel corners", f, 0.0, 14.0, |s| &mut s.panel_radius);
+        f.tip("Corner radius of menus, popups, groups and tab strips; floating windows get two pixels more.");
+        shape("Field height", f, 16.0, 28.0, |s| &mut s.control_height);
+        f.tip("The height of fields and buttons (pixels).");
+        shape("Scroll bar width", f, 5.0, 16.0, |s| &mut s.scrollbar);
+        f.end();
+
+        let mut group = "";
+        for (i, t) in crate::theme::TOKENS.iter().enumerate() {
+            if t.group != group {
+                if !group.is_empty() {
+                    f.end();
+                }
+                group = t.group;
+                begin_group(f, group);
+            }
+            let alpha = t.colors.iter().any(|c| c >> 24 != 255);
+            f.color_at_with(
+                t.label,
+                move |a| {
+                    let theme = a.prefs.theme.clamp(0, crate::theme::THEMES.len() as i32 - 1) as usize;
+                    &mut a.prefs.theme_colors[theme][i]
+                },
+                alpha,
+                apply,
+            );
+            f.tip(&format!("--{}", t.name));
+        }
+        f.end();
+        f.end();
+    }
+
     pub fn build_preferences_ui(&mut self, f: &mut Form<EditorApp>) {
         let save = |a: &mut EditorApp| a.save_preferences();
         let pages = begin_pages(f);
@@ -693,7 +785,17 @@ impl EditorApp {
         // Appearance: the interface scale applies immediately and is stored per user.
         begin_page(f, &pages, "Appearance", "", "The look and size of the editor interface.");
         begin_group(f, "Interface");
-        f.choice_at_with("Editor theme", vec!["Dark".into(), "Light".into()], |a| &mut a.prefs.theme, save);
+        f.choice_at_with(
+            "Editor theme",
+            crate::theme::THEMES.iter().map(|t| t.to_string()).collect(),
+            |a| &mut a.prefs.theme,
+            |a| {
+                a.apply_look();
+                a.save_preferences();
+            },
+        );
+        f.tip("Original: the ZEngine slate. Dark: the classic neutral greys. Light: light surfaces, dark text.\n\
+               Colours and shapes of each theme can be changed on the Customization page.");
         f.choice(
             "UI scale",
             |_| UI_SCALES.iter().map(|s| format!("{}%", (s * 100.0).round() as i32)).collect(),
@@ -715,6 +817,8 @@ impl EditorApp {
         f.note("The scale applies at once; 3D views keep their sharpness.");
         f.end();
         f.end();
+
+        self.build_customization_page(f, &pages);
 
         // Graphics: the API list is read at startup, so it is edited as a draft and applied with a restart.
         super::asset_tools_uitk::use_styles(f);

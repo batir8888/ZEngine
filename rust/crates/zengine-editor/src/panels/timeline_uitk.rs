@@ -37,9 +37,9 @@ const TIMELINE_USS: &str = r#"
 .tl-grid > .unity-base-field { width: 210px; flex-grow: 0; }
 .tl-grid .unity-base-field__label { width: 80px; }
 .tl-tracks { flex-grow: 1; background-color: var(--bg-chrome); overflow: hidden; }
-.tl-tracks__ruler { height: 24px; flex-direction: row; align-items: center; padding: 0 8px; background-color: #28292E; }
+.tl-tracks__ruler { height: 24px; flex-direction: row; align-items: center; padding: 0 8px; background-color: var(--canvas-ruler); }
 .tl-tracks__body { position: absolute; left: 0; right: 0; }
-.tl-track { flex-direction: row; height: 44px; margin-bottom: 2px; background-color: #2D2F35; }
+.tl-track { flex-direction: row; height: 44px; margin-bottom: 2px; background-color: var(--bg-raised); }
 .tl-track--sel { background-color: var(--accent-tint); }
 .tl-track__strip { width: 4px; flex-shrink: 0; }
 .tl-track__col { flex-grow: 1; flex-shrink: 1; padding: 1px 4px; }

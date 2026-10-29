@@ -393,7 +393,7 @@ impl ProgressScreen {
             }
         }
         // The editor's backdrop, as its frames.
-        renderer.begin_backbuffer(crate::theme::clear_color(crate::theme::BG_APP));
+        renderer.begin_backbuffer(crate::theme::clear_color(crate::theme::color("bg-app")));
         gui::render(renderer);
         renderer.present(false);
     }

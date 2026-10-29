@@ -710,8 +710,8 @@ fn make_row(weak: &Weak<Engine>, shared: &Rc<RefCell<Shared>>, q: &Queue<EditorA
         let weak = weak.clone();
         icon.set_generate_visual_content(move |p, rc| {
             match decode_row(row_raw(r)) {
-                Some(EcsRow::World(_)) => return icons::draw(p, rc, icons::Id::Scene, icons::DEFAULT_TINT),
-                Some(EcsRow::Entity { .. }) => return icons::draw(p, rc, icons::Id::Component, icons::DEFAULT_TINT),
+                Some(EcsRow::World(_)) => return icons::draw(p, rc, icons::Id::Scene, icons::default_tint()),
+                Some(EcsRow::Entity { .. }) => return icons::draw(p, rc, icons::Id::Component, icons::default_tint()),
                 Some(EcsRow::More(_)) => return,
                 None => {}
             }
@@ -720,7 +720,8 @@ fn make_row(weak: &Weak<Engine>, shared: &Rc<RefCell<Shared>>, q: &Queue<EditorA
             let id = row_id(r);
             if scene.is_alive(id) {
                 let a = if scene.active_in_hierarchy(id) { 1.0 } else { 0.45 };
-                icons::draw(p, rc, icons::for_game_object(&scene, id), Color::rgba(0.77, 0.77, 0.77, a));
+                let t = icons::default_tint();
+                icons::draw(p, rc, icons::for_game_object(&scene, id), Color::rgba(t.r, t.g, t.b, a));
             }
         });
     }

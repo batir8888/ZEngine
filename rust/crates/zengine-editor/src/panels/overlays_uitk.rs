@@ -60,7 +60,7 @@ const OVERLAY_USS: &str = r#"
 
 const OVERLAY_FRAME_USS: &str = r#"
 .scene-ovs { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
-.scene-ov { position: absolute; background-color: rgba(29, 32, 38, 0.94); border-width: 1px; border-color: var(--line-strong); border-radius: 6px; padding: 2px 6px 4px 6px; min-width: 70px; }
+.scene-ov { position: absolute; background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-panel); padding: 2px 6px 4px 6px; min-width: 70px; }
 .scene-ov__head { flex-direction: row; align-items: center; min-height: 20px; cursor: move-arrow; }
 .scene-ov__arrow { width: 14px; height: 14px; flex-shrink: 0; margin-right: 4px; }
 .scene-ov__title { white-space: nowrap; -unity-font-style: bold; padding: 0; }

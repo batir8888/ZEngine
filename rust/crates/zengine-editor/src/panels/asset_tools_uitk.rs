@@ -33,8 +33,8 @@ const ASSET_TOOLS_USS: &str = r#"
 .bs-group-head .st-group__title { padding-bottom: 4px; }
 .bs-result { margin: 0 0 4px 0; }
 .bs-badge { padding: 1px 8px; border-radius: 9px; -unity-font-style: bold; margin: 0 8px 0 0; flex-shrink: 0; }
-.bs-badge--ok { background-color: var(--ok-tint); color: #A4E8B5; }
-.bs-badge--fail { background-color: var(--error-tint); color: #FFB8B3; }
+.bs-badge--ok { background-color: var(--ok-tint); color: var(--ok); }
+.bs-badge--fail { background-color: var(--error-tint); color: var(--error); }
 .bs-error { padding: 4px 2px; }
 .bs-chips { flex-wrap: wrap; align-items: flex-start; margin: 4px 0 6px 0; }
 .bs-chip { background-color: var(--bg-raised); border-radius: 5px; padding: 4px 10px; margin: 0 6px 4px 0; flex-shrink: 0; }

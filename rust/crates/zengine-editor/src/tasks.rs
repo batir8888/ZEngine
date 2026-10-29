@@ -16,18 +16,18 @@ use crate::icons;
 
 const STATUS_USS: &str = r#"
 .sb { flex-direction: row; align-items: center; flex-grow: 1; background-color: var(--bg-app); padding: 0 4px; }
-.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-label); border-radius: 4px; }
+.sb-log { flex-grow: 1; flex-shrink: 1; padding: 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-label); border-radius: var(--radius); }
 .sb-log:hover { background-color: var(--bg-hover); }
 .sb-log--icon { padding-left: 21px; }
 .sb-log--warn { color: var(--warn); }
 .sb-log--error { color: var(--error); }
-.sb-btn { flex-direction: row; align-items: center; min-height: 0; height: 18px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: 4px; background-color: rgba(0, 0, 0, 0); color: var(--text-label); flex-shrink: 0; }
+.sb-btn { flex-direction: row; align-items: center; min-height: 0; height: 18px; margin: 0 2px; padding: 0 8px; border-width: 0; border-radius: var(--radius); background-color: rgba(0, 0, 0, 0); color: var(--text-label); flex-shrink: 0; }
 .sb-btn:hover { background-color: var(--bg-hover); color: var(--text-strong); }
 .sb-btn--on { background-color: var(--bg-pressed); color: var(--text-strong); }
 .sb-btn--icon { padding-left: 25px; }
 .sb-count { padding: 0 0 0 17px; margin-left: 6px; }
 .sb-sep { width: 1px; height: 12px; margin: 0 6px 0 4px; background-color: var(--line); flex-shrink: 0; }
-.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: 4px; }
+.sb-task { flex-direction: row; align-items: center; flex-shrink: 0; padding: 0 6px; border-radius: var(--radius); }
 .sb-task:hover { background-color: var(--bg-hover); }
 .sb-task__icon { width: 14px; height: 14px; margin-right: 6px; }
 .sb-task__name { width: 160px; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -157,10 +157,10 @@ impl EditorApp {
         warns.set_picking_mode(PickingMode::Ignore);
         errs.set_picking_mode(PickingMode::Ignore);
         warns.set_generate_visual_content(|p: &mut Painter, r: Rect| {
-            icons::draw(p, Rect::new(1.0, (r.h - 13.0) * 0.5, 13.0, 13.0), icons::Id::Warning, icons::DEFAULT_TINT)
+            icons::draw(p, Rect::new(1.0, (r.h - 13.0) * 0.5, 13.0, 13.0), icons::Id::Warning, icons::default_tint())
         });
         errs.set_generate_visual_content(|p: &mut Painter, r: Rect| {
-            icons::draw(p, Rect::new(1.0, (r.h - 13.0) * 0.5, 13.0, 13.0), icons::Id::Error, icons::DEFAULT_TINT)
+            icons::draw(p, Rect::new(1.0, (r.h - 13.0) * 0.5, 13.0, 13.0), icons::Id::Error, icons::default_tint())
         });
         f.end();
         f.on_sync(move |a| {
@@ -192,7 +192,7 @@ impl EditorApp {
                     1 => icons::Id::Warning,
                     _ => icons::Id::Info,
                 };
-                icons::draw(p, Rect::new(4.0, (r.h - 14.0) * 0.5, 14.0, 14.0), id, icons::DEFAULT_TINT);
+                icons::draw(p, Rect::new(4.0, (r.h - 14.0) * 0.5, 14.0, 14.0), id, icons::default_tint());
             });
         }
         f.on_sync(move |a| {
@@ -224,7 +224,7 @@ impl EditorApp {
                     p.arc_to(Vec2::new(cx, cy), 5.0, a0, a0 + 270.0);
                     p.stroke(Color::rgba(0.55, 0.75, 1.0, 1.0), 1.6);
                 } else {
-                    icons::draw(p, Rect::new(0.0, 0.0, r.w, r.h), icons::Id::Info, icons::DEFAULT_TINT);
+                    icons::draw(p, Rect::new(0.0, 0.0, r.w, r.h), icons::Id::Info, icons::default_tint());
                 }
             });
         }
