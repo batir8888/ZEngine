@@ -2933,6 +2933,7 @@ impl EditorApp {
                         (self.cam.forward() + Vec3::new(0.0, -0.6, 0.0) + self.cam.right() * 0.3).normalize();
                     vp.fog = self.scene_fx.fog;
                     vp.particles = self.scene_fx.particles;
+                    vp.fxaa = self.scene_fx.antialiasing;
                     if self.scene_fx.post && self.draw_mode == DrawMode::Shaded as i32 {
                         let scene = e.scene().borrow();
                         let mut main: Option<(ObjectId, i32)> = None;

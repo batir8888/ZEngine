@@ -158,11 +158,13 @@ pub struct SceneFx {
     pub fog: bool,
     pub post: bool,
     pub particles: bool,
+    /// FXAA over the Scene view's image.
+    pub antialiasing: bool,
 }
 
 impl Default for SceneFx {
     fn default() -> Self {
-        Self { lighting: true, skybox: true, fog: true, post: false, particles: true }
+        Self { lighting: true, skybox: true, fog: true, post: false, particles: true, antialiasing: true }
     }
 }
 

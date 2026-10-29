@@ -268,6 +268,73 @@ float4 PSBlur(FsOut i) : SV_Target {
 }
 // The target's image so far into the HDR buffer (a camera that keeps the colour of the cameras before it).
 float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
+// FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
+// space (t0, the target's UNORM view). p2.zw: one texel.
+float FxaaLuma(float2 uv) { return dot(hdrTex.SampleLevel(samPostLin, uv, 0).rgb, float3(0.299, 0.587, 0.114)); }
+float4 PSFxaa(FsOut i) : SV_Target {
+    float2 t = p2.zw;
+    float2 uv = i.uv;
+    float3 rgbM = hdrTex.SampleLevel(samPostLin, uv, 0).rgb;
+    float lM = dot(rgbM, float3(0.299, 0.587, 0.114));
+    float lN = FxaaLuma(uv + float2(0.0, -t.y));
+    float lS = FxaaLuma(uv + float2(0.0, t.y));
+    float lW = FxaaLuma(uv + float2(-t.x, 0.0));
+    float lE = FxaaLuma(uv + float2(t.x, 0.0));
+    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
+    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
+    float range = lMax - lMin;
+    if (range < max(0.0312, lMax * 0.125)) {
+        return float4(rgbM, 1.0);
+    }
+    float lNW = FxaaLuma(uv + float2(-t.x, -t.y));
+    float lNE = FxaaLuma(uv + float2(t.x, -t.y));
+    float lSW = FxaaLuma(uv + float2(-t.x, t.y));
+    float lSE = FxaaLuma(uv + float2(t.x, t.y));
+    // Edge direction, and the side of the pixel the edge lies on.
+    float edgeH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
+    float edgeV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
+    bool horz = edgeH >= edgeV;
+    float l1 = horz ? lN : lW;
+    float l2 = horz ? lS : lE;
+    float g1 = abs(l1 - lM);
+    float g2 = abs(l2 - lM);
+    float stepLen = horz ? t.y : t.x;
+    float lLocal = 0.5 * (l2 + lM);
+    float grad = g2;
+    if (g1 >= g2) {
+        stepLen = -stepLen;
+        lLocal = 0.5 * (l1 + lM);
+        grad = g1;
+    }
+    // Walk along the edge both ways until its ends.
+    float2 cuv = uv + (horz ? float2(0.0, stepLen * 0.5) : float2(stepLen * 0.5, 0.0));
+    float2 off = horz ? float2(t.x, 0.0) : float2(0.0, t.y);
+    float2 uv1 = cuv - off;
+    float2 uv2 = cuv + off;
+    float gs = grad * 0.25;
+    float e1 = FxaaLuma(uv1) - lLocal;
+    float e2 = FxaaLuma(uv2) - lLocal;
+    bool d1 = abs(e1) >= gs;
+    bool d2 = abs(e2) >= gs;
+    [unroll] for (int k = 0; k < 10; k++) {
+        float q = k < 4 ? 1.0 : (k < 8 ? 2.0 : 4.0);
+        if (!d1) { uv1 -= off * q; e1 = FxaaLuma(uv1) - lLocal; d1 = abs(e1) >= gs; }
+        if (!d2) { uv2 += off * q; e2 = FxaaLuma(uv2) - lLocal; d2 = abs(e2) >= gs; }
+    }
+    float dist1 = horz ? uv.x - uv1.x : uv.y - uv1.y;
+    float dist2 = horz ? uv2.x - uv.x : uv2.y - uv.y;
+    bool nearer1 = dist1 < dist2;
+    float pixOff = 0.5 - min(dist1, dist2) / max(dist1 + dist2, 1e-6);
+    bool good = ((nearer1 ? e1 : e2) < 0.0) != (lM < lLocal);
+    float fin = good ? pixOff : 0.0;
+    // Sub-pixel aliasing (single-pixel features, thin lines).
+    float lAvg = (2.0 * (lN + lS + lW + lE) + lNW + lNE + lSW + lSE) / 12.0;
+    float s1 = saturate(abs(lAvg - lM) / range);
+    float s2 = (-2.0 * s1 + 3.0) * s1 * s1;
+    fin = max(fin, s2 * s2 * 0.75);
+    float2 fuv = uv + (horz ? float2(0.0, fin * stepLen) : float2(fin * stepLen, 0.0));
+    return float4(hdrTex.SampleLevel(samPostLin, fuv, 0).rgb, 1.0);
+}
 float3 ACES(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
 float Hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 

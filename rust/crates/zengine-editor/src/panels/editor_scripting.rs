@@ -1272,6 +1272,7 @@ impl EditorApp {
             fx.fog = jbool(s, "fog", true);
             fx.post = jbool(s, "post", false);
             fx.particles = jbool(s, "particles", true);
+            fx.antialiasing = jbool(s, "antialiasing", true);
         }
         self.layer_hidden = j.get("layerHidden").and_then(Json::as_u64).unwrap_or(0) as u32;
         self.layer_locked = j.get("layerLocked").and_then(Json::as_u64).unwrap_or(0) as u32;
@@ -1288,7 +1289,7 @@ impl EditorApp {
             "snap": {"move": s.move_ as f64, "rotate": s.rotate as f64, "scale": s.scale as f64, "grid": s.grid,
                      "gridSize": s.grid_size as f64},
             "sceneFx": {"lighting": fx.lighting, "skybox": fx.skybox, "fog": fx.fog, "post": fx.post,
-                        "particles": fx.particles},
+                        "particles": fx.particles, "antialiasing": fx.antialiasing},
             "layerHidden": self.layer_hidden, "layerLocked": self.layer_locked, "handleCenter": self.handle_center,
             "gridOpacity": self.grid_opacity as f64,
         })
