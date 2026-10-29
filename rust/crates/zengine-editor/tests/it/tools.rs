@@ -185,6 +185,17 @@ fn editor_theme_colours_and_shapes_persist_and_apply() {
     for t in theme::TOKENS {
         assert!(has_label(root, t.label), "{}", t.label);
     }
+    // A colour field changes the current theme's colour at once and is saved.
+    let accent = root
+        .query("", "", "ColorField")
+        .into_iter()
+        .filter_map(|e| e.downcast::<zengine_ui::uitk::ColorField>())
+        .find(|c| c.label_element().is_some_and(|l| l.text() == "Accent"))
+        .expect("Accent field");
+    accent.set_value(zengine_math::Color::rgba(1.0, 0.0, 0.0, 1.0), true);
+    app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
+    assert_eq!(theme::color("accent"), gui::rgb(0xFF, 0, 0));
+    assert_eq!(app.preferences_json()["editorColors"]["Light"]["accent"], "#FF0000");
     // Reset colours gives the theme its own back; the look follows.
     click(button(root, "Reset colours"));
     app.toolkit_window("Prefs Test", |f, a| a.build_preferences_ui(f), None, 0.0, 0.0);
