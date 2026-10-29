@@ -157,6 +157,8 @@ lay_out_runtime() {
     cp -R "$root/packages" "$out/packages"
     mkdir -p "$out/fonts"
     cp -f "$root/assets/fonts/Roboto-Medium.ttf" "$out/fonts/DefaultFont.ttf"
+    # The editor UI font (Inter) with its bold face and licence.
+    cp -f "$root/assets/fonts/Inter-Regular.ttf" "$root/assets/fonts/Inter-SemiBold.ttf" "$root/assets/fonts/Inter-OFL.txt" "$out/fonts/"
     if [ -d "$dxc_dir" ]; then
         rm -rf "$out/dxc"
         cp -R "$dxc_dir" "$out/dxc"

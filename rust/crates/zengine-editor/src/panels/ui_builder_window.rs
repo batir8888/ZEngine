@@ -62,6 +62,9 @@ const BUILDER_USS: &str = r#"
 .ub-canvas .unity-collection-view__item--selected { color: var(--text); }
 .ub-canvas .unity-help-box { border-radius: 3px; border-color: var(--border); }
 .ub-canvas .unity-tab__header { border-radius: 3px 3px 0 0; }
+.ub-canvas .unity-base-field { margin-top: 1px; margin-bottom: 1px; }
+.ub-canvas .unity-button, .ub-canvas .unity-base-dropdown__item, .ub-canvas .unity-collection-view__item,
+.ub-canvas .unity-toggle__checkmark, .ub-canvas .unity-base-text-field__input { transition: none; }
 .ub-inspector { flex-grow: 1; }
 .ub-inspector-content { padding: 4px; }
 .ub-inspector .unity-base-field__label { width: 42%; min-width: 70px; }
