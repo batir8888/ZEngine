@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using ZEngine.Collections;
 using ZEngine.Jobs;
 
@@ -23,7 +24,54 @@ namespace ZEngine.Entities
         public int Capacity;
         public uint GlobalSystemVersion;
 
+        // The entities to hand out next: free slots with the version of their next occupant, then slots from `Used`
+        // on (version 1). Command buffers reserve entities from jobs, so these are taken under `Lock` and never touch
+        // the table (it may grow on the main thread meanwhile): a reserved slot beyond `Capacity` is added when the
+        // entity is created.
+        public Entity* Free;
+        public int FreeCount, FreeCapacity;
+        public int Used;
+        public int Lock;
+
         public bool Exists(Entity e) => (uint)e.Index < (uint)Capacity && Entities[e.Index].Version == e.Version && Entities[e.Index].Chunk != null;
+
+        void Enter()
+        {
+            while (Interlocked.CompareExchange(ref Lock, 1, 0) != 0) Thread.SpinWait(4);
+        }
+
+        void Exit() => Volatile.Write(ref Lock, 0);
+
+        // Fills `into` with entities to create (they do not exist until then).
+        public void Take(Span<Entity> into)
+        {
+            Enter();
+            int k = 0;
+            for (; k < into.Length && FreeCount > 0; k++) into[k] = Free[--FreeCount];
+            for (; k < into.Length; k++) into[k] = new Entity { Index = Used++, Version = 1 };
+            Exit();
+        }
+
+        public Entity Take()
+        {
+            Entity e = default;
+            Take(new Span<Entity>(&e, 1));
+            return e;
+        }
+
+        // Gives back a slot: its next occupant gets `nextVersion`.
+        public void Give(int index, int nextVersion)
+        {
+            Enter();
+            if (FreeCount == FreeCapacity)
+            {
+                int cap = Math.Max(256, FreeCapacity * 2);
+                Free = (Entity*)NativeMemory.Realloc(Free, (nuint)(cap * sizeof(Entity)));
+                FreeCapacity = cap;
+            }
+            Free[FreeCount++] = new Entity { Index = index, Version = nextVersion };
+            Exit();
+        }
     }
 
     // A set of component types to create entities with (EntityManager.CreateArchetype); their shared components get
@@ -61,9 +109,6 @@ namespace ZEngine.Entities
         public World World { get; }
 
         internal readonly EntityStore* _store;
-        int[] _free = new int[256];
-        int _freeCount;
-        int _used;                 // slots handed out so far
         int _count;                // live entities
 
         internal readonly List<Archetype> _archetypes = new();
@@ -86,6 +131,7 @@ namespace ZEngine.Entities
             World = world;
             _store = (EntityStore*)NativeMemory.AllocZeroed((nuint)sizeof(EntityStore));
             _store->GlobalSystemVersion = 1;
+            lock (s_liveStores) s_liveStores.Add((nint)_store);
             _sharedHandle = GCHandle.Alloc(_shared);
             Grow(1024);
             GetOrCreateArchetype(ReadOnlySpan<int>.Empty);
@@ -127,7 +173,9 @@ namespace ZEngine.Entities
             _archetypes.Clear();
             _archetypeByHash.Clear();
             _managed.Clear();
+            lock (s_liveStores) s_liveStores.Remove((nint)_store);
             NativeMemory.Free(_store->Entities);
+            NativeMemory.Free(_store->Free);
             NativeMemory.Free(_store);
             _sharedHandle.Free();
             _queries.Clear();
@@ -407,12 +455,26 @@ namespace ZEngine.Entities
 
         // ---- entities ------------------------------------------------------------------------------------------------
 
-        int AllocateIndex()
+        // Stores of live worlds: a command buffer gives back the entities it reserved only while its world lives.
+        static readonly HashSet<nint> s_liveStores = new();
+
+        internal static bool IsLive(EntityStore* store)
         {
-            if (_freeCount > 0) return _free[--_freeCount];
-            if (_used == _store->Capacity) Grow(_store->Capacity * 2);
-            _store->Entities[_used].Version = 1;
-            return _used++;
+            lock (s_liveStores) return s_liveStores.Contains((nint)store);
+        }
+
+        // The table slot of an entity taken from the store (it grows the table to it).
+        EntityInChunk* SlotFor(Entity e)
+        {
+            if (e.Index >= _store->Capacity)
+            {
+                int cap = _store->Capacity;
+                while (cap <= e.Index) cap *= 2;
+                Grow(cap);
+            }
+            EntityInChunk* slot = _store->Entities + e.Index;
+            slot->Version = e.Version;
+            return slot;
         }
 
         void FreeIndex(int index)
@@ -420,9 +482,11 @@ namespace ZEngine.Entities
             EntityInChunk* e = _store->Entities + index;
             e->Chunk = null;
             e->Version++;
-            if (_freeCount == _free.Length) Array.Resize(ref _free, _free.Length * 2);
-            _free[_freeCount++] = index;
+            _store->Give(index, e->Version);
         }
+
+        // A reserved entity the buffer never created goes back to the store, with a new version for the next occupant.
+        internal static void ReleaseReserved(EntityStore* store, Entity e) => store->Give(e.Index, e.Version + 1);
 
         public Entity CreateEntity() => CreateEntity(new EntityArchetype(_archetypes[0]));
 
@@ -445,10 +509,13 @@ namespace ZEngine.Entities
         public void CreateEntity(EntityArchetype archetype, NativeArray<Entity> entities)
             => CreateEntities(archetype.Archetype ?? throw new ArgumentException("Invalid archetype"), new Span<Entity>(entities._buffer, entities.Length));
 
-        // Fills whole chunks at a time: the fast path for spawning many entities.
-        void CreateEntities(Archetype a, Span<Entity> output)
+        // Fills whole chunks at a time: the fast path for spawning many entities. With `reserved`, `output` holds
+        // entities a command buffer reserved: they are the ones created. `notify`: call the debug OnAdded callbacks
+        // (Instantiate does after copying the values).
+        void CreateEntities(Archetype a, Span<Entity> output, bool reserved = false, bool notify = true)
         {
             BeforeStructuralChange();
+            if (!reserved) _store->Take(output);
             int done = 0;
             while (done < output.Length)
             {
@@ -457,18 +524,21 @@ namespace ZEngine.Entities
                 Entity* ids = Chunk.Entities(c) + first;
                 for (int k = 0; k < n; k++)
                 {
-                    int index = AllocateIndex();
-                    EntityInChunk* slot = _store->Entities + index;
+                    Entity e = output[done + k];
+                    EntityInChunk* slot = SlotFor(e);
                     slot->Chunk = c;
                     slot->IndexInChunk = first + k;
-                    var e = new Entity { Index = index, Version = slot->Version };
                     ids[k] = e;
-                    output[done + k] = e;
                 }
                 done += n;
             }
             _count += output.Length;
+            if (notify && a.HasDebugCallbacks) NotifyAdded(output);
         }
+
+        // Command buffer playback: creates an entity it reserved.
+        internal void CreateReserved(Entity e, Archetype a) => CreateEntities(a, new Span<Entity>(&e, 1), true);
+        internal void InstantiateReserved(Entity e, Entity prefab) => Instantiate(prefab, new Span<Entity>(&e, 1), true);
 
         public bool Exists(Entity entity) => !_disposed && _store->Exists(entity);
 
@@ -491,6 +561,13 @@ namespace ZEngine.Entities
             {
                 uint go = GetComponentData<CompanionLink>(entity).GameObjectId;
                 OnLinkedEntityDestroyed(entity, go);
+                if (!Exists(entity)) return;
+                loc = Locate(entity);
+                a = ArchetypeOf(loc);
+            }
+            if (a.HasDebugCallbacks)
+            {
+                NotifyRemoved(entity);
                 if (!Exists(entity)) return;
                 loc = Locate(entity);
                 a = ArchetypeOf(loc);
@@ -591,23 +668,26 @@ namespace ZEngine.Entities
         public void Instantiate(Entity prefab, NativeArray<Entity> output) => Instantiate(prefab, new Span<Entity>(output._buffer, output.Length));
 
         // Copies of an entity without its Prefab tag. Copies of a GameObject's entity are plain entities: they get its
-        // data components, but not the GameObject, its MonoBehaviours or the link (a quick way to spawn many entities
-        // from a GameObject template). Managed components are cloned when they implement ICloneable, else shared.
-        void Instantiate(Entity prefab, Span<Entity> output)
+        // data components, but not the GameObject, its MonoBehaviours, its companion components or the link (a quick
+        // way to spawn many entities from a GameObject template). Managed components are cloned when they implement
+        // ICloneable, else shared.
+        void Instantiate(Entity prefab, Span<Entity> output, bool reserved = false)
         {
             EntityInChunk* loc = Locate(prefab);
             Archetype src = ArchetypeOf(loc);
             Span<int> types = stackalloc int[src.Types.Length];
             int n = 0;
             int prefabTag = TypeManager.GetTypeIndex<Prefab>(), link = TypeManager.GetTypeIndex<CompanionLink>();
+            bool linked = src.Has(link);
             foreach (int t in src.Types)
             {
                 if (t == prefabTag || t == link) continue;
+                if (linked && TypeManager.GetInfo(t).Companion) continue;
                 if (TypeManager.GetKind(t) == ComponentKind.Managed && typeof(ZEngine.Object).IsAssignableFrom(TypeManager.GetType(t))) continue;
                 types[n++] = t;
             }
             Archetype dst = Derive(src, types[..n], 0, 0);
-            CreateEntities(dst, output);
+            CreateEntities(dst, output, reserved, false);
             loc = _store->Entities + prefab.Index;
             Chunk* from = loc->Chunk;
             int fromRow = loc->IndexInChunk;
@@ -647,6 +727,7 @@ namespace ZEngine.Entities
                         EnableBit.Set(Chunk.EnableBits(to->Chunk, di), to->IndexInChunk, EnableBit.Get(Chunk.EnableBits(from, si), fromRow));
                 }
             }
+            if (dst.HasDebugCallbacks) NotifyAdded(output);
         }
 
         public NativeArray<Entity> GetAllEntities(Allocator allocator = Allocator.Temp)
@@ -706,20 +787,25 @@ namespace ZEngine.Entities
             for (int i = 0; i < all.Length; i++) AddComponent(all[i], type.TypeIndex);
         }
 
-        bool AddComponent(Entity entity, int typeIndex)
+        // `notify`: call the debug OnAdded callback (callers that set the value first call it themselves).
+        bool AddComponent(Entity entity, int typeIndex, bool notify = true)
         {
             EntityInChunk* loc = Locate(entity);
             Archetype a = ArchetypeOf(loc);
             if (a.Has(typeIndex)) return false;
-            Move(entity, loc, WithType(a, typeIndex));
+            Archetype dst = WithType(a, typeIndex);
+            Move(entity, loc, dst);
+            if (notify && dst.HasDebugCallbacks) NotifyAdded(entity, typeIndex);
             return true;
         }
 
         // Adds the component (or keeps it) and sets its value.
         public void AddComponentData<T>(Entity entity, T data) where T : unmanaged, IComponentData
         {
-            AddComponent(entity, TypeManager.GetTypeIndex<T>());
+            int t = TypeManager.GetTypeIndex<T>();
+            bool added = AddComponent(entity, t, false);
             SetComponentData(entity, data);
+            if (added) NotifyAdded(entity, t);
         }
 
         public bool RemoveComponent<T>(Entity entity) => RemoveComponent(entity, TypeManager.GetTypeIndex<T>());
@@ -739,6 +825,13 @@ namespace ZEngine.Entities
             EntityInChunk* loc = Locate(entity);
             Archetype a = ArchetypeOf(loc);
             if (!a.Has(typeIndex)) return false;
+            if (a.HasDebugCallbacks)
+            {
+                NotifyRemoved(entity, typeIndex);
+                if (!HasComponent(entity, typeIndex)) return true;
+                loc = Locate(entity);
+                a = ArchetypeOf(loc);
+            }
             Move(entity, loc, WithoutType(a, typeIndex));
             return true;
         }

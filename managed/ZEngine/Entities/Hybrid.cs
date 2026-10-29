@@ -148,12 +148,14 @@ namespace ZEngine.Entities
             s_byGameObject.Clear();
             s_pending.Clear();
             s_world = null;
+            ObjectRefs.Clear();
         }
 
         internal static void OnCodeUnloading()
         {
             Reset();
             s_linksByItself.Clear();
+            s_companionTypes.Clear();
             s_bakers = null;
         }
 
@@ -261,7 +263,20 @@ namespace ZEngine.Entities
             if (TryGet(go.id, out Entity existing)) return existing;
             if (!go.Exists) throw new InvalidOperationException("The GameObject was destroyed");
             EntityManager m = w.EntityManager;
-            Entity e = m.CreateEntity(ComponentType.ReadWrite<CompanionLink>(), ComponentType.ReadWrite<LocalTransform>(), ComponentType.ReadWrite<LocalToWorld>());
+            // The engine components come as CompanionComponent<T>: one archetype for all of it, made at once.
+            var types = new List<ComponentType> { ComponentType.ReadWrite<CompanionLink>(), ComponentType.ReadWrite<LocalTransform>(), ComponentType.ReadWrite<LocalToWorld>() };
+            List<Component>? companions = null;
+            foreach (Component c in go.GetComponents<Component>())
+            {
+                if (!IsCompanion(c)) continue;
+                var companion = new ComponentType { TypeIndex = CompanionType(c.GetType()) };
+                if (types.Contains(companion)) continue;
+                types.Add(companion);
+                (companions ??= new List<Component>()).Add(c);
+            }
+            Entity e = m.CreateEntity(types.ToArray());
+            if (companions != null)
+                foreach (Component c in companions) SetCompanion(m, e, c);
             s_byGameObject[go.id] = e;
             m.AddComponentObject(e, go);
             m.SetName(e, go.name);
@@ -280,6 +295,59 @@ namespace ZEngine.Entities
                 AddBehaviour(e, mb);
             }
             return e;
+        }
+
+        // ---- companion components -------------------------------------------------------------------------------------
+
+        static readonly Dictionary<Type, int> s_companionTypes = new();
+
+        // Engine components (not scripts, not the transform) are the companions of a GameObject entity.
+        static bool IsCompanion(Component c) => c is not MonoBehaviour and not Transform and not UI.RectTransform;
+
+        static int CompanionType(Type component)
+        {
+            if (!s_companionTypes.TryGetValue(component, out int t))
+                s_companionTypes[component] = t = TypeManager.GetTypeIndex(typeof(CompanionComponent<>).MakeGenericType(component));
+            return t;
+        }
+
+        // CompanionComponent<T> holds an ObjectRef<T>, which is just the EntityId.
+        static void SetCompanion(EntityManager m, Entity e, Component c)
+        {
+            EntityId id = c.GetEntityId();
+            m.AddComponentRaw(e, CompanionType(c.GetType()), (byte*)&id);
+        }
+
+        // An engine component was added to a GameObject through a script.
+        internal static void OnComponentAdded(GameObject go, Component c)
+        {
+            if (!IsCompanion(c) || !TryGet(go.id, out Entity e)) return;
+            EntityManager m = s_world!.EntityManager;
+            if (!m.HasComponent(e, new ComponentType { TypeIndex = CompanionType(c.GetType()) })) SetCompanion(m, e, c);
+        }
+
+        // An engine component is about to be destroyed: its companion points to another one of the type, or goes.
+        internal static void OnComponentDestroying(Component c)
+        {
+            if (!IsCompanion(c) || !TryGet(c.goId, out Entity e)) return;
+            EntityManager m = s_world!.EntityManager;
+            int t = CompanionType(c.GetType());
+            var type = new ComponentType { TypeIndex = t };
+            if (!m.HasComponent(e, type)) return;
+            EntityId current;
+            m.ReadComponentRaw(e, t, (byte*)&current);
+            if (current != c.GetEntityId()) return;
+            GameObject? go = GameObject.FromId(c.goId);
+            Component? next = null;
+            if (go != null)
+                foreach (Component other in go.GetComponents<Component>())
+                    if (other.GetType() == c.GetType() && other.id != c.id)
+                    {
+                        next = other;
+                        break;
+                    }
+            if (next != null) SetCompanion(m, e, next);
+            else m.RemoveComponent(e, type);
         }
 
         // Plain entity copies of a GameObject and its children (children get a Parent, objects with an enabled

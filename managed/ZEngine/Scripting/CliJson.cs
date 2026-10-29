@@ -135,11 +135,11 @@ namespace ZEngine
             w.WriteString("type", o.GetType().FullName ?? o.GetType().Name);
             bool alive = o;
             w.WriteString("name", alive ? SafeName(o) : "");
-            w.WriteNumber("id", o.GetInstanceID());
+            w.WriteNumber("id", (int)o.id);
             if (!alive) w.WriteBoolean("destroyed", true);
             else if (o is Component c && c.gameObject is GameObject go && go)
             {
-                w.WriteNumber("gameObject", go.GetInstanceID());
+                w.WriteNumber("gameObject", (int)go.id);
                 w.WriteString("gameObjectName", SafeName(go));
             }
             w.WriteEndObject();

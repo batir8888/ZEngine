@@ -294,6 +294,17 @@ namespace ZEngine
                     return ScriptHost.InspectorState(root);
                 case "inspectorInvoke":
                     return ScriptHost.InspectorInvoke(root);
+                // ---- ECS in the editor (Hierarchy, Inspector, Systems window) ----
+                case "entitiesWorlds":
+                    return Entities.EntitiesDebug.Worlds();
+                case "entitiesList":
+                    return Entities.EntitiesDebug.List(root);
+                case "entitiesInspect":
+                    return Entities.EntitiesDebug.Inspect(root);
+                case "entitiesSystems":
+                    return Entities.EntitiesDebug.Systems(root);
+                case "entitiesSetSystemEnabled":
+                    return Entities.EntitiesDebug.SetEnabled(root);
                 case "undoPerformed":
                     ZEngineEditor.Undo.RaisePerformed();
                     return "{}";

@@ -10,12 +10,13 @@ namespace ZEngine
     public enum PrimitiveType { Cube = 0, Sphere = 1, Capsule = 2, Cylinder = 3, Plane = 4, Quad = 5 }
 
     // Base class for everything that lives in a scene. Mirrors the familiar "destroyed objects compare equal to null" rule.
-    public abstract unsafe class Object
+    public abstract unsafe partial class Object
     {
         internal uint id;
         internal abstract bool Exists { get; }
 
         public abstract string name { get; set; }
+        [Obsolete("Instance IDs are replaced by EntityId: use GetEntityId()")]
         public int GetInstanceID() => (int)id;
 
         public static bool operator ==(Object? a, Object? b)
@@ -100,7 +101,7 @@ namespace ZEngine
         {
             var list = new List<T>();
             Gather(list, findObjectsInactive == FindObjectsInactive.Include);
-            if (sortMode == FindObjectsSortMode.InstanceID) list.Sort((a, b) => a.GetInstanceID().CompareTo(b.GetInstanceID()));
+            if (sortMode == FindObjectsSortMode.InstanceID) list.Sort((a, b) => a.id.CompareTo(b.id));
             return list.ToArray();
         }
 

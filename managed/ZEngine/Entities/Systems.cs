@@ -118,6 +118,10 @@ namespace ZEngine.Entities
         internal bool _running;
         internal bool _created;
         internal List<EntityCommandBufferSystem>? _commandBufferSystems;   // made buffers of these during this update
+        // For the editor's Systems window: the queries SystemAPI.Query resolved in this system's updates, and the
+        // duration of the last update (Stopwatch ticks, nested systems included).
+        internal HashSet<EntityQueryData>? _usedQueries;
+        internal long _updateTicks;
 
         internal SystemState(World world, Type type, int id)
         {

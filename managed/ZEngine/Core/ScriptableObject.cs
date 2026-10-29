@@ -23,9 +23,8 @@ namespace ZEngine
         string m_name = "";
         internal string guid = "";   // asset the instance was loaded from ("" for instances made by CreateInstance)
         bool m_destroyed;
-        static uint s_nextId = 0x80000000;   // own range: distinct instances never compare equal (Object.==, hashing)
-
-        protected ScriptableObject() { id = ++s_nextId; }
+        // Ids of their own (above the scene's): distinct instances never compare equal (Object.==, hashing).
+        protected ScriptableObject() { id = NextManagedId(); }
 
         internal override bool Exists => !m_destroyed;
         public override string name { get => m_name; set => m_name = value ?? ""; }

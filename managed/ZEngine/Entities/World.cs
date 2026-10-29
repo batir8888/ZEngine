@@ -194,7 +194,9 @@ namespace ZEngine.Entities
             }
             EntityManager.BumpGlobalSystemVersion();
             s.Dependency = default;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
             Invoke(s, Callback.Update);
+            s._updateTicks = System.Diagnostics.Stopwatch.GetTimestamp() - start;
             s.LastSystemVersion = EntityManager.GlobalSystemVersion;
             // Jobs of this update may record into command buffers it made: their playback waits for them.
             if (s._commandBufferSystems is { Count: > 0 } ecbSystems)

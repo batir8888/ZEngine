@@ -325,6 +325,8 @@ namespace ZEngineEditor
             return false;
         }
         public static void ClearProgressBar() => Native.Service("editor.progress", "", "", -1);
+        public static ZEngine.Object? EntityIdToObject(EntityId entityId) => Resources.EntityIdToObject(entityId);
+
         public static void SetDirty(ZEngine.Object target)
         {
             if (target is ScriptableObject so) { if (so.guid.Length > 0) ScriptableAssets.Dirty.Add(so); return; }   // saved by AssetDatabase.SaveAssets

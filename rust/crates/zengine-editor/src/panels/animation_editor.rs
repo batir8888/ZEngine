@@ -370,6 +370,7 @@ impl EditorApp {
                 "Physics Debugger" => Some(&mut s.physics_debugger),
                 "Frame Debugger" => Some(&mut s.frame_debugger),
                 "Memory Profiler" => Some(&mut s.memory_profiler),
+                "Systems" => Some(&mut s.entity_systems),
                 "Version Control" => Some(&mut s.vcs),
                 "Package Manager" => Some(&mut s.packages),
                 "Navigation" => Some(&mut s.navigation),

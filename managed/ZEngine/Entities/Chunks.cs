@@ -155,6 +155,7 @@ namespace ZEngine.Entities
         public readonly List<nint> NotFull = new();
         public readonly bool Disabled, Prefab;
         public readonly bool HasBuffers, HasManaged;
+        public readonly bool HasDebugCallbacks;    // a type with IDebugOnAdded / IDebugOnRemoved
         public int EntityCount;
         public readonly Dictionary<int, Archetype> AddEdges = new(), RemoveEdges = new();
         public readonly Dictionary<long, Archetype> SharedEdges = new();   // (type << 32 | value) -> sibling
@@ -176,6 +177,7 @@ namespace ZEngine.Entities
                 ComponentKind k = TypeManager.GetKind(t);
                 if (k == ComponentKind.Buffer) HasBuffers = true;
                 if (k == ComponentKind.Managed) HasManaged = true;
+                if (TypeManager.GetInfo(t) is { OnAdded: not null } or { OnRemoved: not null }) HasDebugCallbacks = true;
             }
         }
 

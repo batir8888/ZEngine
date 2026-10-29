@@ -573,6 +573,65 @@ fn press(root: Element, text: &str) {
     assert!(hit, "button {text}");
 }
 
+const ECS_PROBE: &str = r#"using ZEngine;
+using ZEngine.Entities;
+using ZEngine.Transforms;
+
+public struct ProbeVelocity : IComponentData { public float3 Value; public int Ticks; }
+public struct ProbeStunned : IComponentData, IEnableableComponent { }
+public struct ProbeTrail : IBufferElementData { public float3 Point; }
+
+public partial struct ProbeSpawnSystem : ISystem
+{
+    public void OnUpdate(ref SystemState state) { }
+}
+
+[UpdateAfter(typeof(ProbeSpawnSystem))]
+public class ProbeMoveSystem : SystemBase
+{
+    protected override void OnUpdate()
+    {
+        foreach (var (t, v) in SystemAPI.Query<RefRW<LocalTransform>, RefRW<ProbeVelocity>>())
+        {
+            t.ValueRW.Position += v.ValueRO.Value;
+            v.ValueRW.Ticks++;
+        }
+    }
+}
+
+public class EcsSpawner : MonoBehaviour
+{
+    void Start()
+    {
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        for (int i = 0; i < 3; i++)
+        {
+            Entity e = em.CreateEntity(typeof(LocalTransform), typeof(ProbeVelocity), typeof(ProbeStunned));
+            em.SetName(e, "Probe " + i);
+            em.SetComponentData(e, LocalTransform.FromPosition(i, 0, 0));
+            em.SetComponentData(e, new ProbeVelocity { Value = new float3(0, 1, 0) });
+            em.SetComponentEnabled<ProbeStunned>(e, i != 1);
+            em.AddBuffer<ProbeTrail>(e).Add(new ProbeTrail { Point = new float3(1, 2, 3) });
+        }
+        em.SetName(em.CreateEntity(), "Bare");
+        // A GameObject entity: listed as a GameObject, not under the world.
+        gameObject.AddComponentData(new ProbeVelocity());
+    }
+}
+"#;
+
+/// The texts shown under `root` that start with `prefix` (hidden recycled rows skipped).
+fn texts_starting(root: Element, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    root.visit(&mut |e| {
+        let t = e.text();
+        if t.starts_with(prefix) && shown_text(e, &t) {
+            out.push(t);
+        }
+    });
+    out
+}
+
 fn add_script(app: &EditorApp, name: &str, ty: &str, fields: Json) -> (zengine_core::ObjectId, zengine_core::ObjectId) {
     let mut s = app.scene_mut();
     let go = s.create(name, None);
@@ -602,6 +661,7 @@ int offset;
     write(&root.join("Assets/Scripts/Mover.cs"), MOVER);
     write(&root.join("Assets/Scripts/Editor/MoverEditor.cs"), MOVER_EDITOR);
     write(&root.join("Assets/Scripts/Archer.cs"), ATTRIBUTES);
+    write(&root.join("Assets/Scripts/EcsProbe.cs"), ECS_PROBE);
     write(
         &root.join("Assets/Scripts/Editor/TaggedEditor.cs"),
         "using ZEngineEditor;\n[CustomEditor(typeof(Tagged))] public class TaggedEditor : Editor { }\n",
@@ -782,5 +842,115 @@ int offset;
     app.exit_code = -1;
     assert_eq!(app.execute_method("Nope.Missing"), 1);
     assert!(log_count("--execute-method Nope.Missing failed") >= 1);
+
+    // ---- ECS in the editor: worlds and entities in the Hierarchy, an entity in the Inspector, the Systems window
+    use zengine_editor::panels::entities_window::{EcsRow, decode_row};
+    let (spawner, _) = add_script(&app, "EcsSpawnerHost", "EcsSpawner", serde_json::json!({}));
+    app.select(0);
+    app.enter_play();
+    assert!(app.engine.state() != zengine_engine::PlayState::Edit, "{}", app.engine.script_diagnostics());
+    frames(&mut app, 40);
+    let worlds = app.entities_window.worlds.clone();
+    let world = worlds.iter().find(|w| w.name == "Default World").expect("the default world in the Hierarchy");
+    assert_eq!(world.game_objects, 1, "{world:?}");
+    let names: Vec<&str> = world.listed.iter().map(|e| e.2.as_str()).collect();
+    assert!(names.contains(&"Probe 0") && names.contains(&"Probe 2") && names.contains(&"Bare"), "{names:?}");
+    assert!(!names.contains(&"EcsSpawnerHost"), "GameObject entities show as GameObjects");
+    let hier = app.toolkit_host("Hierarchy").expect("Hierarchy").root();
+    assert_eq!(texts_starting(hier, "World: Default World ("), vec![world.label()], "the world node opens by itself");
+    assert!(find_text(hier, "Probe 1"), "entity rows");
+    assert!(find_text(hier, "EcsSpawnerHost") && app.scene().is_alive(spawner));
+    let probe = world.listed.iter().find(|e| e.2 == "Probe 1").unwrap().clone();
+    let row = zengine_editor::panels::entities_window::entity_row(world.index, probe.0, probe.1);
+    assert_eq!(decode_row(row), Some(EcsRow::Entity { world: world.index, index: probe.0, version: probe.1 }));
+
+    // Selecting an entity shows its components (read-only) in the Inspector.
+    let e = app.entity_of_row(world.index, probe.0, probe.1);
+    app.select_entity(e);
+    frames(&mut app, 3);
+    let insp = app.entities_window.inspect.clone();
+    assert_eq!(insp["exists"], serde_json::json!(true), "{insp}");
+    let comps = insp["components"].as_array().unwrap();
+    let comp = |ty: &str| comps.iter().find(|c| c["type"] == ty).unwrap_or_else(|| panic!("{ty}: {insp}")).clone();
+    let vel = comp("ProbeVelocity");
+    assert!(vel["fields"].as_array().unwrap().iter().any(|f| f["name"] == "Value"), "{vel}");
+    assert_eq!(comp("ProbeStunned")["enabled"], serde_json::json!(false));
+    assert_eq!(comp("ProbeTrail")["length"], serde_json::json!(1));
+    assert!(comp("LocalTransform")["fields"].as_array().unwrap().iter().any(|f| f["name"] == "Position"));
+    let einsp = app.toolkit_host("Entity Inspector").expect("entity inspector").root();
+    assert!(find_text(einsp, "Probe 1") && find_text(einsp, "ProbeVelocity"), "the Inspector shows the entity");
+    assert!(find_text(einsp, "ProbeStunned  (disabled)  [Tag]") && find_text(einsp, "ProbeTrail  [Buffer]"));
+    // Selecting a GameObject drops the entity.
+    app.select(spawner);
+    frames(&mut app, 2);
+    assert!(app.entities_window.selected.is_none());
+
+    // "t:Type" searches by component type: entities and GameObjects.
+    app.hierarchy_uitk.filter = "t:ProbeStunned".into();
+    frames(&mut app, 40);
+    let w = app.entities_window.worlds.iter().find(|w| w.name == "Default World").unwrap();
+    assert_eq!(w.total, 3, "{w:?}");
+    let hier = app.toolkit_host("Hierarchy").unwrap().root();
+    assert!(shown_text(hier, "Probe 0") && !shown_text(hier, "Bare") && !shown_text(hier, "EcsSpawnerHost"));
+    app.hierarchy_uitk.filter = "t:EcsSpawner".into();
+    frames(&mut app, 40);
+    let hier = app.toolkit_host("Hierarchy").unwrap().root();
+    assert!(shown_text(hier, "EcsSpawnerHost") && !shown_text(hier, "Probe 0"));
+    app.hierarchy_uitk.filter.clear();
+
+    // The Systems window: groups and systems in update order, entity counts, timings, scheduling, queries.
+    app.show.entity_systems = true;
+    frames(&mut app, 40);
+    let systems = app.entities_window.systems.clone();
+    let at = |name: &str| systems.iter().position(|s| s.name == name).unwrap_or_else(|| panic!("{name}: {systems:?}"));
+    let sim = at("SimulationSystemGroup");
+    let mover = &systems[at("ProbeMoveSystem")];
+    assert!(systems[sim].group && systems[sim].depth == 0 && mover.depth == 1, "{systems:?}");
+    assert!(at("ProbeSpawnSystem") < at("ProbeMoveSystem") && sim < at("ProbeMoveSystem"));
+    assert_eq!(mover.after, vec!["ProbeSpawnSystem".to_string()]);
+    assert_eq!(mover.scheduling(), "after ProbeSpawnSystem");
+    assert!(mover.enabled && mover.running && mover.ms >= 0.0);
+    assert_eq!(mover.entities, 4, "three probes and the GameObject entity: {mover:?}");
+    assert!(
+        mover.queries.iter().any(|(q, n)| q.contains("RW LocalTransform") && q.contains("RW ProbeVelocity") && *n == 4),
+        "{mover:?}"
+    );
+    assert_eq!(mover.queries.len(), 1, "one query, recorded once over many frames: {mover:?}");
+    let sys = app.toolkit_host("Systems").expect("Systems window").root();
+    assert!(find_text(sys, "ProbeMoveSystem") && find_text(sys, "after ProbeSpawnSystem"));
+    let ty = mover.type_name.clone();
+    app.entities_window.selected_system = ty.clone();
+    frames(&mut app, 2);
+    let sys = app.toolkit_host("Systems").unwrap().root();
+    assert!(!texts_starting(sys, "All: RW LocalTransform").is_empty(), "the selected system's queries");
+    // Turning a system off stops it.
+    app.set_ecs_system_enabled(&ty, false);
+    frames(&mut app, 40);
+    let mover = app.entities_window.systems.iter().find(|s| s.type_name == ty).unwrap().clone();
+    assert!(!mover.enabled && !mover.running, "{mover:?}");
+    let ticks = |app: &mut EditorApp| {
+        app.refresh_entity_inspector(true);
+        app.entities_window.inspect["components"]
+            .as_array()
+            .and_then(|c| c.iter().find(|c| c["type"] == "ProbeVelocity"))
+            .and_then(|c| {
+                c["fields"].as_array()?.iter().find(|f| f["name"] == "Ticks")?["value"].as_str()?.parse::<i32>().ok()
+            })
+            .unwrap_or(-1)
+    };
+    app.select_entity(e);
+    let before = ticks(&mut app);
+    frames(&mut app, 5);
+    assert!(before > 0 && ticks(&mut app) == before, "a disabled system does not update");
+    app.set_ecs_system_enabled(&ty, true);
+    frames(&mut app, 5);
+    assert!(ticks(&mut app) > before);
+
+    app.exit_play();
+    frames(&mut app, 40);
+    assert!(app.entities_window.worlds.is_empty() && app.entities_window.selected.is_none());
+    let hier = app.toolkit_host("Hierarchy").unwrap().root();
+    assert!(texts_starting(hier, "World: ").is_empty(), "no worlds in Edit mode");
+    app.show.entity_systems = false;
     app.shutdown();
 }
