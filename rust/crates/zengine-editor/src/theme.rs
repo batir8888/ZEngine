@@ -54,6 +54,7 @@ pub const TOKENS: &[Token] = &[
     tok("bg-header", SURFACES, "Toolbars and headers", [rgb(0x23, 0x26, 0x2D), rgb(0x37, 0x37, 0x37), rgb(0xEA, 0xEC, 0xEF)]),
     tok("bg-raised", SURFACES, "Raised blocks, hovered headers", [rgb(0x2B, 0x2F, 0x37), rgb(0x40, 0x40, 0x40), rgb(0xDF, 0xE2, 0xE7)]),
     tok("bg-popup", SURFACES, "Menus, popups, tooltips", [rgb(0x25, 0x28, 0x2F), rgb(0x2A, 0x2A, 0x2A), rgb(0xFF, 0xFF, 0xFF)]),
+    tok("shadow", SURFACES, "Shadows of menus and floating windows", [rgba(0, 0, 0, 120), rgba(0, 0, 0, 120), rgba(0x1A, 0x22, 0x30, 46)]),
     // Hover and press overlays of flat buttons on bars (title bar, status bar, tabs): translucent.
     tok("bg-hover", SURFACES, "Hover overlay", [rgba(255, 255, 255, 15), rgba(255, 255, 255, 15), rgba(0, 0, 0, 13)]),
     tok("bg-pressed", SURFACES, "Pressed overlay", [rgba(255, 255, 255, 26), rgba(255, 255, 255, 26), rgba(0, 0, 0, 23)]),
@@ -134,13 +135,25 @@ pub struct Shape {
     pub panel_radius: f32,
     /// The height of fields and buttons.
     pub control_height: f32,
+    /// The height of tree and list rows (Hierarchy, Project, Console; [`row_height`]).
+    pub row_height: f32,
+    /// The space above and below each field (`--spacing`).
+    pub spacing: f32,
     /// The thickness of scroll bars (`--scrollbar`).
     pub scrollbar: f32,
 }
 
 impl Default for Shape {
     fn default() -> Shape {
-        Shape { radius: 4.0, tab_radius: 5.0, panel_radius: 6.0, control_height: 18.0, scrollbar: 9.0 }
+        Shape {
+            radius: 4.0,
+            tab_radius: 5.0,
+            panel_radius: 6.0,
+            control_height: 20.0,
+            row_height: 22.0,
+            spacing: 2.0,
+            scrollbar: 9.0,
+        }
     }
 }
 
@@ -152,6 +165,8 @@ impl Shape {
             tab_radius: self.tab_radius.clamp(0.0, 12.0),
             panel_radius: self.panel_radius.clamp(0.0, 14.0),
             control_height: self.control_height.clamp(16.0, 28.0),
+            row_height: self.row_height.clamp(16.0, 30.0),
+            spacing: self.spacing.clamp(0.0, 6.0),
             scrollbar: self.scrollbar.clamp(5.0, 16.0),
         }
     }
@@ -189,13 +204,15 @@ impl Look {
         let px = |v: f32| format!("{}px", v.round().max(0.0));
         s += &format!(
             "--radius-small: {}; --radius: {}; --radius-tab: {}; --radius-panel: {}; --radius-large: {}; \
-             --scrollbar: {}; ",
+             --scrollbar: {}; --row-height: {}; --spacing: {}; ",
             px(sh.radius - 1.0),
             px(sh.radius),
             px(sh.tab_radius),
             px(sh.panel_radius),
             px(sh.panel_radius + 2.0),
-            px(sh.scrollbar)
+            px(sh.scrollbar),
+            px(sh.row_height),
+            px(sh.spacing)
         );
         s
     }
@@ -236,6 +253,11 @@ pub fn generation() -> u64 {
 }
 
 /// The current colour of token `name`, for code that paints.
+/// The current look's tree and list row height.
+pub fn row_height() -> f32 {
+    with(|l| l.shape.clamped().row_height.round())
+}
+
 pub fn color(name: &str) -> Col32 {
     with(|l| l.color(name))
 }
@@ -300,11 +322,15 @@ pub const CONTROLS_USS: &str = r#"
 .unity-editor-panel .unity-scroller--horizontal { height: var(--scrollbar); }
 .unity-editor-panel .unity-scroller__dragger { border-radius: var(--radius-small); }
 .unity-editor-panel .unity-collection-view__item--selected { color: var(--text-strong); }
-.unity-editor-panel .unity-base-dropdown { border-radius: var(--radius-panel); padding: 4px; border-color: var(--line-strong); }
+.unity-editor-panel .unity-base-dropdown { border-radius: var(--radius-panel); padding: 4px; border-color: var(--line-strong); box-shadow: 0 6px 14px var(--shadow); }
 .unity-editor-panel .unity-base-dropdown__item { border-radius: var(--radius); }
 .unity-editor-panel .unity-base-dropdown__item:hover, .unity-editor-panel .unity-base-dropdown__item--hot { color: var(--text-strong); }
 .unity-editor-panel .unity-base-dropdown__shortcut { color: var(--text-muted); }
 .unity-editor-panel .unity-base-dropdown__separator { background-color: var(--line-strong); margin: 4px 6px; }
 .unity-editor-panel .unity-help-box { border-radius: var(--radius-panel); border-color: var(--line); }
 .unity-editor-panel .unity-tab__header { border-radius: var(--radius) var(--radius) 0 0; }
+.unity-editor-panel .unity-button, .unity-editor-panel .unity-base-dropdown__item, .unity-editor-panel .unity-collection-view__item,
+.unity-editor-panel .unity-toggle__checkmark, .unity-editor-panel .unity-base-text-field__input {
+    transition: background-color 0.12s ease-out, border-color 0.12s ease-out;
+}
 "#;

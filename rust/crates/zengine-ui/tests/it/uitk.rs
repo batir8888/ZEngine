@@ -262,6 +262,30 @@ fn transitions() {
 }
 
 #[test]
+fn box_shadow_paints_around_the_box() {
+    let panel = Panel::new(false);
+    panel.set_size(200.0, 200.0);
+    let e = panel.root().add(VisualElement::new());
+    e.set_inline_style(
+        "position: absolute; left: 50px; top: 50px; width: 40px; height: 20px; border-radius: 4px; \
+         background-color: #FFFFFF; --sh: rgba(0, 0, 0, 0.5); box-shadow: 0 6px 10px var(--sh)",
+    );
+    panel.update(0.0);
+    let s = e.style();
+    assert_eq!(s.shadow, [0.0, 6.0, 10.0, 0.0]);
+    assert!(near(s.shadow_color.a, 0.5, 0.01));
+    let mut dl = DrawList::default();
+    panel.paint(&mut dl);
+    // The shadow reaches below the box (offset + blur) with a translucent black.
+    let below = dl.vertices.iter().filter(|v| v.y > 75.0 && v.r < 0.01 && v.a > 0.0 && v.a < 0.5).count();
+    assert!(below > 0, "no shadow vertices below the box");
+    // `none` turns it off.
+    e.set_style("box-shadow", "none");
+    panel.update(0.0);
+    assert_eq!(e.style().shadow_color.a, 0.0);
+}
+
+#[test]
 fn controls() {
     let mut c = Checks::new();
     let panel = Panel::new(false);

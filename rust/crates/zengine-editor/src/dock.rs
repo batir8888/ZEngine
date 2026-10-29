@@ -62,9 +62,9 @@ const DOCK_USS: &str = r#"
 .dock-drop--root { background-color: var(--accent-soft); border-color: var(--accent-strong); }
 .dock-target { position: absolute; border-width: 1px; border-color: var(--accent); border-radius: var(--radius-panel); }
 .dock-caret { position: absolute; width: 2px; background-color: var(--accent-strong); border-radius: 1px; }
-.dock-ghost { position: absolute; background-color: var(--selection); border-radius: var(--radius-panel); padding: 3px 10px; color: var(--text-strong); }
+.dock-ghost { position: absolute; background-color: var(--selection); border-radius: var(--radius-panel); padding: 3px 10px; color: var(--text-strong); box-shadow: 0 4px 10px var(--shadow); }
 .dock-ghost__hint { color: var(--accent-strong); padding-left: 6px; }
-.float-frame { background-color: var(--bg-chrome); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-large); }
+.float-frame { background-color: var(--bg-chrome); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-large); box-shadow: 0 8px 18px var(--shadow); }
 .float-frame--focused { border-color: var(--accent); }
 .float-title {
     position: absolute; flex-direction: row; align-items: center; padding: 0 4px 0 12px; background-color: var(--bg-chrome);

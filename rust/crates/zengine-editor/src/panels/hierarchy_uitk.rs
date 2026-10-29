@@ -19,7 +19,7 @@ use crate::app::EditorApp;
 use crate::form::{Form, Queue};
 use crate::host::DragPayload;
 use crate::panels::entities_window::{EcsRow, WorldRows, decode_row, entity_row, more_row, world_row};
-use crate::{gui, icons};
+use crate::{gui, icons, theme};
 
 const HIERARCHY_USS: &str = r#"
 .hier-toolbar { flex-direction: row; align-items: center; padding: 1px 3px; flex-shrink: 0; background-color: var(--bg-header); border-bottom-width: 1px; border-color: var(--line); }
@@ -317,7 +317,7 @@ impl EditorApp {
         let tree = f.add(TreeView::new());
         tree.set_name("tree");
         tree.add_class("hier-tree");
-        tree.set_item_height(18.0);
+        tree.set_item_height(theme::row_height());
         tree.set_selection_type(SelectionType::Multiple);
         {
             let (weak, shared) = (weak.clone(), shared.clone());
@@ -481,6 +481,9 @@ impl EditorApp {
             return;
         };
         self.sync_hierarchy_ecs(tree);
+        if tree.list().kind().fixed_item_height.get() != theme::row_height() {
+            tree.set_item_height(theme::row_height());
+        }
         {
             let mut sh = self.hierarchy_uitk.shared.borrow_mut();
             sh.filter = self.hierarchy_uitk.filter.clone();

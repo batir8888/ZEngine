@@ -575,6 +575,23 @@ impl<'a> Painter<'a> {
         self.fill_polygon_aa(&pts, c);
     }
 
+    /// A soft drop shadow of the rounded rectangle `r`: `shadow` is offset x, offset y, blur and spread. Drawn as
+    /// rings of growing size and falling alpha (no blur pass), so it reads as soft at UI sizes.
+    pub fn shadow(&mut self, r: Rect, radii: &[f32; 4], shadow: [f32; 4], c: Color) {
+        let [dx, dy, blur, spread] = shadow;
+        let steps = (blur.max(0.0).ceil() as usize).clamp(1, 12);
+        let base = Rect::new(r.x + dx - spread, r.y + dy - spread, r.w + spread * 2.0, r.h + spread * 2.0);
+        for i in 0..steps {
+            // Outermost ring first; each ring adds its share so the alpha builds up towards the box.
+            let grow = blur * (1.0 - (i as f32 + 0.5) / steps as f32);
+            let rr = Rect::new(base.x - grow, base.y - grow, base.w + grow * 2.0, base.h + grow * 2.0);
+            let rad = radii.map(|x| (x + grow + spread).max(0.0));
+            let mut ci = c;
+            ci.a = c.a / steps as f32;
+            self.fill_rect(rr, ci, Some(&rad));
+        }
+    }
+
     /// Borders with per-side widths (left, top, right, bottom) and colours, following the corner radii.
     pub fn border(&mut self, r: Rect, w: &[f32; 4], colors: &[Color; 4], radii: Option<&[f32; 4]>) {
         if w.iter().all(|&x| x <= 0.0) || self.culled(r) {
@@ -910,6 +927,9 @@ pub(crate) fn paint_element(e: Element, p: &mut Painter) {
     if !s.hidden && p.opacity > 0.001 {
         let r = Rect::new(0.0, 0.0, layout.w, layout.h);
         let radii: [f32; 4] = std::array::from_fn(|i| s.radius[i].resolve(r.w.min(r.h)));
+        if s.shadow_color.a > 0.0 {
+            p.shadow(r, &radii, s.shadow, s.shadow_color);
+        }
         p.fill_rect(r, s.background, Some(&radii));
         if !s.background_image.is_empty()
             && let Some(tex) = panel.as_ref().and_then(|pn| pn.load_texture(&s.background_image))

@@ -2141,6 +2141,8 @@ impl EditorApp {
                 tab_radius: num("tabRadius", d.tab_radius),
                 panel_radius: num("panelRadius", d.panel_radius),
                 control_height: num("controlHeight", d.control_height),
+                row_height: num("rowHeight", d.row_height),
+                spacing: num("spacing", d.spacing),
                 scrollbar: num("scrollbar", d.scrollbar),
             }
             .clamped();
@@ -2182,6 +2184,8 @@ impl EditorApp {
                 "tabRadius": p.theme_shape.tab_radius as f64,
                 "panelRadius": p.theme_shape.panel_radius as f64,
                 "controlHeight": p.theme_shape.control_height as f64,
+                "rowHeight": p.theme_shape.row_height as f64,
+                "spacing": p.theme_shape.spacing as f64,
                 "scrollbar": p.theme_shape.scrollbar as f64,
             },
             "uiScale": p.ui_scale as f64,
@@ -2216,7 +2220,6 @@ impl EditorApp {
         out.into()
     }
 
-    /// Makes the preferences' look the editor's (panels restyle on their next frame).
     /// Device pixels per UI unit: the UI scale preference on top of the system display scale. Scripted runs keep
     /// 1.0 for the system part so their click coordinates do not depend on the machine.
     pub fn ui_scale(&self) -> f32 {
@@ -2227,6 +2230,7 @@ impl EditorApp {
         self.prefs.ui_scale * system
     }
 
+    /// Makes the preferences' look the editor's (panels restyle on their next frame).
     pub fn apply_look(&self) {
         crate::theme::set(self.prefs.look());
     }
