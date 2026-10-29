@@ -168,3 +168,27 @@ fn cameras_draw_into_render_textures_that_materials_sample() {
     let plain = Arc::new(Texture { width: 1, height: 1, rgba: vec![255; 4], ..Default::default() });
     r.render_to_texture(&mut db, &mut scene, &far, &plain);
 }
+
+#[test]
+fn fxaa_softens_the_edges_of_the_image() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = Scene::new();
+    let white = unlit(&mut db, "white", Color::rgba(1.0, 1.0, 1.0, 1.0), "");
+    cube(&mut scene, Vec3::ZERO, 2.0, &white, 0);
+    let mut rt = r.create_render_target(W, W);
+    // A camera rolled by 45 degrees: the cube's edges cross the pixel grid diagonally.
+    let eye = Vec3::new(0.0, 0.0, -5.0);
+    let rolled = ViewParams {
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0).normalize()),
+        ..view(Color::rgba(0.0, 0.0, 0.0, 1.0), 1.0)
+    };
+    // Pixels between black and white.
+    let mut soft = |fxaa: bool| {
+        r.render_scene(&mut db, &mut scene, &ViewParams { fxaa, ..rolled.clone() }, &mut rt);
+        r.readback_rgba(&rt).unwrap().chunks(4).filter(|p| p[0] > 20 && p[0] < 235).count()
+    };
+    let (hard, smooth) = (soft(false), soft(true));
+    assert!(smooth > hard + 20, "edge pixels without FXAA {hard}, with {smooth}");
+}

@@ -97,6 +97,8 @@ pub struct ViewParams<'a> {
     pub draw_mode: DrawMode,
     /// HDR + image effects when `post.enabled` (not ported yet: ignored).
     pub post: PostSettings,
+    /// FXAA over the finished image (gizmos and lines included): the editor's Scene view.
+    pub fxaa: bool,
     /// Editor scene visibility: objects not drawn.
     pub hidden: Option<&'a FastSet<ObjectId>>,
     /// Camera culling mask: objects on layers outside it are not drawn.
@@ -158,6 +160,7 @@ impl Default for ViewParams<'_> {
             transparency_sort_axis: Vec3::UP,
             keep_color: false,
             keep_depth: false,
+            fxaa: false,
             viewport: None,
             history: 0,
             static_flags: 0,
@@ -271,6 +274,7 @@ struct Programs {
     /// AMD FSR 1: upscaling and sharpening.
     easu: Arc<Program>,
     rcas: Arc<Program>,
+    fxaa: Arc<Program>,
 }
 
 /// The target of a render texture (a [`Texture`] with `render_target` set) and its view for sampling.
@@ -646,6 +650,8 @@ pub struct Renderer {
     /// RCAS.
     low_res: Option<RenderTarget>,
     fsr_mid: Option<RenderTarget>,
+    /// The image FXAA reads (the target is its output).
+    fxaa_src: Option<RenderTarget>,
     /// GrabPass textures by name: (texture, sampled view, format, width, height).
     grab_textures: HashMap<String, (wgpu::Texture, View, wgpu::TextureFormat, u32, u32)>,
     /// The main target of the view being drawn (format, width, height): what grabs copy.
@@ -747,7 +753,7 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 25] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 26] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -773,6 +779,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 25] = [
     ("PSSprite", Stage::Fragment),
     ("PSEasu", Stage::Fragment),
     ("PSRcas", Stage::Fragment),
+    ("PSFxaa", Stage::Fragment),
 ];
 
 impl Renderer {
@@ -823,6 +830,7 @@ impl Renderer {
             ssr: prog_with("Post SSR", "VSFull", Some("PSSsr"), &post)?,
             easu: prog_with("FSR EASU", "VSFull", Some("PSEasu"), &post)?,
             rcas: prog_with("FSR RCAS", "VSFull", Some("PSRcas"), &post)?,
+            fxaa: prog_with("FXAA", "VSFull", Some("PSFxaa"), &post)?,
         };
         Ok(Renderer {
             programs,
@@ -888,6 +896,7 @@ impl Renderer {
             opengl: gpu.adapter.get_info().backend == wgpu::Backend::Gl,
             low_res: None,
             fsr_mid: None,
+            fxaa_src: None,
             grab_textures: HashMap::new(),
             grab_target: (COLOR_SRGB, 1, 1),
             grab_points: Vec::new(),
@@ -3106,6 +3115,9 @@ impl Renderer {
                 cpu_track("CPU.PostProcess", start);
             }
         }
+        if vp.fxaa {
+            self.run_fxaa(&mut enc, rt);
+        }
         self.capture.publish();
         self.custom_frame.clear(); // its constants live until the submit
         let submit_start = std::time::Instant::now();
@@ -3923,6 +3935,35 @@ impl Renderer {
             c,
             [Some(hdr), bloom.as_ref(), Some(&depth), ao.as_ref(), dof.as_ref(), ssr.as_ref()],
         );
+    }
+
+    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.
+    fn run_fxaa(&mut self, enc: &mut wgpu::CommandEncoder, rt: &RenderTarget) {
+        let src = match self.fxaa_src.take() {
+            Some(t) if (t.width, t.height) == (rt.width, rt.height) => t,
+            _ => RenderTarget::new(&self.gpu.device, rt.width, rt.height),
+        };
+        let mut p = cb::PostCb::zeroed();
+        p.v[10..12].copy_from_slice(&[1.0 / rt.width.max(1) as f32, 1.0 / rt.height.max(1) as f32]);
+        let c = self.push_cb(&p);
+        let (copy, fxaa) = (self.programs.copy.clone(), self.programs.fxaa.clone());
+        self.post_pass(
+            enc,
+            &copy,
+            &src.unorm_view,
+            src.unorm_format,
+            c,
+            [Some(&rt.unorm_view), None, None, None, None, None],
+        );
+        self.post_pass(
+            enc,
+            &fxaa,
+            &rt.unorm_view,
+            rt.unorm_format,
+            c,
+            [Some(&src.unorm_view), None, None, None, None, None],
+        );
+        self.fxaa_src = Some(src);
     }
 
     // ------------------------------------------------------------------ UI

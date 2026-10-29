@@ -596,6 +596,7 @@ impl EditorApp {
                         item(a, "Fog", |a| &mut a.scene_fx.fog);
                         item(a, "Particles", |a| &mut a.scene_fx.particles);
                         item(a, "Post Processing", |a| &mut a.scene_fx.post);
+                        item(a, "Anti-aliasing", |a| &mut a.scene_fx.antialiasing);
                     },
                     Some(at),
                 );
