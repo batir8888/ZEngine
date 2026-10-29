@@ -55,6 +55,7 @@ const DIALOG_USS: &str = r#"
 .toast {
     flex-direction: row; align-items: center; min-width: 240px; max-width: 420px; height: 32px; margin-top: 6px; padding: 0 12px 0 34px;
     background-color: var(--bg-popup); border-width: 1px; border-color: var(--line-strong); border-radius: var(--radius-panel);
+    box-shadow: 0 4px 12px var(--shadow);
 }
 .toast:hover { background-color: var(--bg-raised); }
 .toast__text { padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); flex-shrink: 1; }

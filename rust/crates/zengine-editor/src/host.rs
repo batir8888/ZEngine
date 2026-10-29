@@ -176,9 +176,12 @@ pub fn editor_sheet() -> Rc<StyleSheet> {
             };
             // The palette (theme.rs) on every editor panel, over the dark theme's variables.
             css += &format!(".unity-editor-panel {{ {}}}\n", theme::variables());
-            // Unity 6 density: 18 px fields and buttons by default, 1 px spacing.
+            // Density: 20 px fields and buttons with 2 px above and below by default (Customization).
             let h = shape.control_height.round();
-            css += &format!(".unity-editor-panel .unity-base-field {{ min-height: {h}px; }}\n");
+            css += &format!(
+                ".unity-editor-panel .unity-base-field {{ min-height: {h}px; margin-top: var(--spacing); \
+                 margin-bottom: var(--spacing); }}\n"
+            );
             css += &format!(".unity-editor-panel .unity-button {{ min-height: {h}px; }}\n");
             css += &format!(
                 ".unity-editor-panel .unity-text-input, .unity-editor-panel .unity-base-popup-field__input \
@@ -397,6 +400,8 @@ impl UiHost {
         p.popup_area.set(Rect { x: -origin.x / scale, y: -origin.y / scale, w: vs.x / scale, h: vs.y / scale });
         let mut escaping = false;
         let mut popup_rect = Rect::default();
+        // How far the popups' shadows reach past them (the popup window paints that much more).
+        let mut shadow_margin = 0.0f32;
         let overlay = p.overlay();
         let popup_window = format!("##uitkpopup_{id}{:p}", self as *const UiHost);
         if overlay.child_count() > 0 {
@@ -409,6 +414,11 @@ impl UiHost {
             for layer in overlay.children() {
                 for c in layer.children() {
                     let r = c.world_bound();
+                    let s = c.style();
+                    if s.shadow_color.a > 0.0 {
+                        let [dx, dy, blur, spread] = s.shadow;
+                        shadow_margin = shadow_margin.max(dx.abs().max(dy.abs()) + blur + spread);
+                    }
                     if !any {
                         popup_rect = r;
                         any = true;
@@ -432,8 +442,9 @@ impl UiHost {
             if escaping {
                 let a = Vec2::new(origin.x + popup_rect.x * scale, origin.y + popup_rect.y * scale);
                 let sz = Vec2::new(popup_rect.w * scale, popup_rect.h * scale);
-                gui::set_next_window_pos(a);
-                gui::set_next_window_size(sz);
+                let m = (shadow_margin * scale).ceil();
+                gui::set_next_window_pos(a - Vec2::new(m, m));
+                gui::set_next_window_size(sz + Vec2::new(m * 2.0, m * 2.0));
                 gui::begin(&popup_window, gui::flags::TOPMOST | gui::flags::NO_FOCUS_ON_APPEARING);
                 let pi = gui::item("##hit", a, sz);
                 gui::end();
@@ -531,8 +542,9 @@ impl UiHost {
         gui::pop_clip_rect();
         if popup && escaping {
             let a = Vec2::new(origin.x + popup_rect.x * scale, origin.y + popup_rect.y * scale);
-            gui::set_next_window_pos(a);
-            gui::set_next_window_size(Vec2::new(popup_rect.w * scale, popup_rect.h * scale));
+            let m = (shadow_margin * scale).ceil();
+            gui::set_next_window_pos(a - Vec2::new(m, m));
+            gui::set_next_window_size(Vec2::new(popup_rect.w * scale + m * 2.0, popup_rect.h * scale + m * 2.0));
             gui::begin(&popup_window, gui::flags::TOPMOST | gui::flags::NO_FOCUS_ON_APPEARING);
             self.overlay_list.clear();
             p.paint_overlay(&mut self.overlay_list);

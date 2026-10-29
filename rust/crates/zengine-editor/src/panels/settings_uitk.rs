@@ -704,6 +704,10 @@ impl EditorApp {
         f.tip("Corner radius of menus, popups, groups and tab strips; floating windows get two pixels more.");
         shape("Field height", f, 16.0, 28.0, |s| &mut s.control_height);
         f.tip("The height of fields and buttons (pixels).");
+        shape("Field spacing", f, 0.0, 6.0, |s| &mut s.spacing);
+        f.tip("The space above and below each field (pixels): 0 packs fields like older editors.");
+        shape("Row height", f, 16.0, 30.0, |s| &mut s.row_height);
+        f.tip("The height of rows in the Hierarchy, the Project folders and lists (pixels).");
         shape("Scroll bar width", f, 5.0, 16.0, |s| &mut s.scrollbar);
         f.end();
 

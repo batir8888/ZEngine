@@ -494,6 +494,10 @@ pub struct ComputedStyle {
     pub image_tint: Color,
     /// 0 stretch-to-fill, 1 scale-and-crop, 2 scale-to-fit.
     pub scale_mode: u8,
+    /// `box-shadow`: offset x, offset y, blur radius, spread (pixels), painted under the background; none while the
+    /// colour is transparent.
+    pub shadow: [f32; 4],
+    pub shadow_color: Color,
     pub color: Color,
     pub font_size: f32,
     /// Font asset reference ("" = default).
@@ -557,6 +561,8 @@ impl Default for ComputedStyle {
             background_image: String::new(),
             image_tint: Color::rgba(1.0, 1.0, 1.0, 1.0),
             scale_mode: 0,
+            shadow: [0.0; 4],
+            shadow_color: Color::rgba(0.0, 0.0, 0.0, 0.0),
             color: black,
             font_size: 12.0,
             font: String::new(),
@@ -919,7 +925,7 @@ fn parse_selector(text: &str) -> Result<ComplexSelector, String> {
     Ok(out)
 }
 
-const SHORTHANDS: [&str; 14] = [
+const SHORTHANDS: [&str; 15] = [
     "margin",
     "padding",
     "border-width",
@@ -934,6 +940,7 @@ const SHORTHANDS: [&str; 14] = [
     "border-right",
     "border-top",
     "border-bottom",
+    "box-shadow",
 ];
 
 fn parse_decl_block(
@@ -1473,6 +1480,20 @@ pub fn apply_property(
                     s.transition_duration.push(dur);
                     s.transition_delay.push(delay);
                     s.transition_ease.push(e);
+                }
+            }
+            "box-shadow" => {
+                // One shadow: <x> <y> [<blur> [<spread>]] <color>, or none.
+                s.shadow = [0.0; 4];
+                s.shadow_color = Color::rgba(0.0, 0.0, 0.0, 0.0);
+                let mut n = 0;
+                for t in v {
+                    if let Some(c) = token_to_color(t) {
+                        s.shadow_color = c;
+                    } else if matches!(t.ty, TokenType::Number | TokenType::Dimension) && n < 4 {
+                        s.shadow[n] = t.num;
+                        n += 1;
+                    }
                 }
             }
             "background" => {

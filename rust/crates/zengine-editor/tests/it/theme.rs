@@ -54,6 +54,8 @@ fn themes_have_every_token_and_print_as_uss() {
     assert!(original.variables().starts_with("--bg-app: #0F1115; "));
     assert!(original.variables().contains("--window: #1D2026; "), "aliases follow their tokens");
     assert!(original.variables().contains("--radius: 4px; --radius-tab: 5px; "));
+    assert!(original.variables().contains("--row-height: 22px; --spacing: 2px; "), "density defaults");
+    assert_eq!(theme::row_height(), 22.0);
     // Light surfaces under dark text, and the reverse in the dark themes.
     let luma = |c: gui::Col32| (c & 0xFF) + ((c >> 8) & 0xFF) + ((c >> 16) & 0xFF);
     for t in 0..theme::THEMES.len() {

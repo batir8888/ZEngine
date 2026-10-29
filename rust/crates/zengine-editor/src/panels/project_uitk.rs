@@ -20,7 +20,7 @@ use crate::app::EditorApp;
 use crate::form::{Form, Queue};
 use crate::host::DragPayload;
 use crate::panels::panels::{parent_of, project_asset_color};
-use crate::{gui, icons};
+use crate::{gui, icons, theme};
 
 const PROJECT_USS: &str = r#"
 .proj-toolbar { flex-direction: row; align-items: center; padding: 1px 3px; flex-shrink: 0; border-bottom-width: 1px; border-color: var(--line); background-color: var(--bg-header); }
@@ -269,7 +269,7 @@ impl EditorApp {
         let tree = f.add(TreeView::new());
         tree.set_name("folders");
         tree.add_class("proj-folders");
-        tree.set_item_height(18.0);
+        tree.set_item_height(theme::row_height());
         {
             let (weak, folders) = (weak.clone(), folders.clone());
             tree.set_children(move |parent| folder_children(&weak, &folders, parent));
@@ -423,6 +423,9 @@ impl EditorApp {
         };
         if !search.has_focus() && !search.input().has_focus() && search.value() != self.project_uitk.filter {
             search.set_value(&self.project_uitk.filter, false);
+        }
+        if tree.list().kind().fixed_item_height.get() != theme::row_height() {
+            tree.set_item_height(theme::row_height());
         }
         let db_version = self.db().version();
         let folders = self.project_uitk.folders.clone();
