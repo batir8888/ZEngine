@@ -54,13 +54,13 @@ const OVERLAY_USS: &str = r#"
 .ov .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .ov-stat { flex-direction: row; }
 .ov-stat .unity-label { padding: 0; white-space: nowrap; }
-.ov-stat__label { width: 80px; color: #A8A8A8; }
-.ov-note { color: #8A8A8A; padding: 0; white-space: normal; font-size: 90%; }
+.ov-stat__label { width: 80px; color: var(--text-label); }
+.ov-note { color: var(--text-muted); padding: 0; white-space: normal; font-size: 90%; }
 "#;
 
 const OVERLAY_FRAME_USS: &str = r#"
 .scene-ovs { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
-.scene-ov { position: absolute; background-color: rgba(42, 42, 42, 0.95); border-width: 1px; border-color: #191919; border-radius: 4px; padding: 2px 6px 4px 6px; min-width: 70px; }
+.scene-ov { position: absolute; background-color: rgba(29, 32, 38, 0.94); border-width: 1px; border-color: var(--line-strong); border-radius: 6px; padding: 2px 6px 4px 6px; min-width: 70px; }
 .scene-ov__head { flex-direction: row; align-items: center; min-height: 20px; cursor: move-arrow; }
 .scene-ov__arrow { width: 14px; height: 14px; flex-shrink: 0; margin-right: 4px; }
 .scene-ov__title { white-space: nowrap; -unity-font-style: bold; padding: 0; }

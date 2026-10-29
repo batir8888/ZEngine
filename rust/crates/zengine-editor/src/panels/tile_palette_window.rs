@@ -146,16 +146,16 @@ fn sheet_uv(columns: i32, rows: i32, frame: i32) -> (Vec2, Vec2, i32) {
 }
 
 const TILES_USS: &str = r#"
-.tp { flex-direction: column; flex-grow: 1; padding: 2px 4px; background-color: #3C3C3C; }
+.tp { flex-direction: column; flex-grow: 1; padding: 2px 4px; background-color: var(--bg-header); }
 .tp-row { flex-direction: row; align-items: center; height: 28px; flex-shrink: 0; }
 .tp-row .unity-button { min-height: 20px; margin: 0 2px 0 0; padding: 0 8px; flex-shrink: 0; }
-.tp-tool--on { background-color: #46607C; }
+.tp-tool--on { background-color: var(--button-pressed); }
 .tp-row .unity-toggle { margin: 0 6px 0 2px; flex-grow: 0; flex-shrink: 0; }
 .tp-row .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .tp-row > .unity-base-field { flex-grow: 1; flex-shrink: 1; margin: 0 4px 0 0; }
 .tp-row .unity-base-field > .unity-base-field__label { width: 70px; min-width: 0; }
-.tp-dim { color: #8A8A8A; padding: 0 2px; }
-.tp-status { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #3C3C3C; }
+.tp-dim { color: var(--text-muted); padding: 0 2px; }
+.tp-status { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: var(--bg-header); }
 .tp-brush { width: 36px; height: 36px; margin-right: 8px; flex-shrink: 0; }
 .tp-status__text { flex-direction: column; flex-grow: 1; }
 .tp-status__text .unity-label { padding: 0; }

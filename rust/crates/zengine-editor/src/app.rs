@@ -1461,8 +1461,7 @@ impl EditorApp {
                 self.render_views();
             }
             if let Some(r) = self.renderer.as_mut() {
-                // #191919
-                r.begin_backbuffer([0.098, 0.098, 0.098, 1.0]);
+                r.begin_backbuffer(crate::theme::clear_color(crate::theme::BG_APP));
                 let _s = zengine_platform::profiler::Scope::new("Editor.GuiRender");
                 gui::render(r);
             }
@@ -2276,7 +2275,7 @@ impl EditorApp {
             move |f, _| {
                 f.text(&text, "dlg-title");
             },
-            Some(".dlg-title { -unity-font-style: bold; padding: 4px 8px; background-color: #3C3C3C; }"),
+            Some(".dlg-title { -unity-font-style: bold; padding: 4px 8px; background-color: var(--bg-header); }"),
             TITLE_H,
             0.0,
         );

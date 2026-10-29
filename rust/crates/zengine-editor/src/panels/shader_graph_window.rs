@@ -1363,21 +1363,21 @@ impl EditorApp {
 // ------------------------------------------------------------------ UI Toolkit panels
 
 const GRAPH_USS: &str = r#"
-.sg-bar { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: #3C3C3C; }
+.sg-bar { flex-direction: row; align-items: center; flex-grow: 1; padding: 0 4px; background-color: var(--bg-header); }
 .sg-bar .unity-button { min-height: 18px; margin: 0 2px; padding: 0 8px; flex-shrink: 0; }
 .sg-bar .unity-toggle { margin: 0 6px 0 4px; flex-grow: 0; flex-shrink: 0; }
 .sg-bar .unity-toggle .unity-toggle__input { flex-grow: 0; }
-.sg-path { color: #B8B8B8; padding: 0 8px 0 2px; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sg-panel { flex-grow: 1; background-color: #282828; border-width: 1px; border-color: #232323; }
+.sg-path { color: var(--text-label); padding: 0 8px 0 2px; flex-shrink: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sg-panel { flex-grow: 1; background-color: var(--bg-chrome); border-width: 1px; border-color: var(--line); }
 .sg-panel .unity-base-field__label { width: 80px; min-width: 50px; }
-.sg-title { -unity-font-style: bold; padding: 6px 4px 2px 4px; color: #C8C8C8; border-bottom-width: 1px; border-color: #474747; margin-bottom: 3px; }
+.sg-title { -unity-font-style: bold; padding: 6px 4px 2px 4px; color: var(--text); border-bottom-width: 1px; border-color: var(--line-strong); margin-bottom: 3px; }
 .sg-row { flex-direction: row; align-items: center; flex-shrink: 0; margin: 1px 0; }
 .sg-row > .unity-base-field { flex-grow: 1; flex-shrink: 1; min-width: 30px; margin: 0 2px; }
 .sg-row .unity-base-field__label { width: auto; min-width: 0; }
 .sg-row .unity-toggle { flex-grow: 0; }
-.sg-error { color: #FF7366; white-space: normal; padding: 2px 4px; }
+.sg-error { color: var(--error); white-space: normal; padding: 2px 4px; }
 .sg-body .unity-text-input { min-height: 110px; }
-.sg-code { flex-grow: 1; background-color: #282828; }
+.sg-code { flex-grow: 1; background-color: var(--bg-chrome); }
 .sg-code__text { white-space: pre; padding: 4px; }
 "#;
 

@@ -22,36 +22,36 @@ use crate::gui;
 use crate::host::UiHost;
 
 const PROGRESS_USS: &str = r#"
-.pg-splash { flex-grow: 1; background-color: #17191E; align-items: center; justify-content: center; }
-.pg-card { width: 540px; padding: 30px 34px 26px 34px; background-color: #22252C; border-radius: 12px; border-width: 1px; border-color: #2F333C; }
+.pg-splash { flex-grow: 1; background-color: var(--bg-app); align-items: center; justify-content: center; }
+.pg-card { width: 540px; padding: 30px 34px 26px 34px; background-color: var(--bg-popup); border-radius: 12px; border-width: 1px; border-color: var(--line); }
 .pg-brand-row { flex-direction: row; align-items: center; margin: 0 0 26px 0; }
 .pg-logo { width: 60px; height: 60px; margin: 0 18px 0 0; flex-shrink: 0; }
-.pg-brand { font-size: 28px; -unity-font-style: bold; color: #F4F5F7; padding: 0; }
-.pg-version { color: #8A90A0; padding: 0; }
-.pg-name { font-size: 16px; -unity-font-style: bold; color: #E4E6EB; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pg-sub { color: #7D8494; padding: 2px 0 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pg-step { color: #D6D9E0; padding: 14px 0 6px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-brand { font-size: 28px; -unity-font-style: bold; color: var(--text-strong); padding: 0; }
+.pg-version { color: var(--text-muted); padding: 0; }
+.pg-name { font-size: 16px; -unity-font-style: bold; color: var(--text-strong); padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-sub { color: var(--text-muted); padding: 2px 0 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-step { color: var(--text); padding: 14px 0 6px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pg-bar { margin: 0; }
-.pg-bar .unity-progress-bar__background { height: 8px; min-height: 8px; border-width: 0; border-radius: 4px; background-color: #14161A; }
-.pg-bar .unity-progress-bar__progress { border-radius: 4px; background-color: #4C8BF5; }
+.pg-bar .unity-progress-bar__background { height: 8px; min-height: 8px; border-width: 0; border-radius: 4px; background-color: var(--input); }
+.pg-bar .unity-progress-bar__progress { border-radius: 4px; background-color: var(--accent); }
 .pg-bar .unity-progress-bar__title-container { display: none; }
 .pg-detail-row { flex-direction: row; align-items: center; margin: 6px 0 0 0; }
-.pg-detail { flex-grow: 1; flex-shrink: 1; color: #7D8494; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pg-percent { flex-shrink: 0; color: #AEB4C2; padding: 0 0 0 10px; -unity-font-style: bold; }
-.pg-modal { flex-grow: 1; background-color: #2A2C31; padding: 16px 18px 14px 18px; }
+.pg-detail { flex-grow: 1; flex-shrink: 1; color: var(--text-muted); padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-percent { flex-shrink: 0; color: var(--text-label); padding: 0 0 0 10px; -unity-font-style: bold; }
+.pg-modal { flex-grow: 1; background-color: var(--bg-panel); padding: 16px 18px 14px 18px; }
 .pg-head { flex-direction: row; align-items: center; }
-.pg-title { flex-grow: 1; flex-shrink: 1; font-size: 16px; -unity-font-style: bold; color: #EDEEF1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pg-elapsed { color: #8A90A0; padding: 0 0 0 10px; flex-shrink: 0; }
+.pg-title { flex-grow: 1; flex-shrink: 1; font-size: 16px; -unity-font-style: bold; color: var(--text-strong); padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pg-elapsed { color: var(--text-muted); padding: 0 0 0 10px; flex-shrink: 0; }
 .pg-modal .pg-sub { padding: 2px 0 0 0; }
-.pg-steps { margin: 14px 0 0 0; padding: 6px 0; border-top-width: 1px; border-color: #3A3D44; }
+.pg-steps { margin: 14px 0 0 0; padding: 6px 0; border-top-width: 1px; border-color: var(--line); }
 .pg-row { flex-direction: row; align-items: center; min-height: 21px; }
-.pg-dot { width: 8px; height: 8px; border-radius: 4px; margin: 0 10px 0 4px; flex-shrink: 0; background-color: #454952; }
-.pg-dot--done { background-color: #5FCB7E; }
-.pg-dot--current { background-color: #4C8BF5; width: 10px; height: 10px; border-radius: 5px; margin: 0 9px 0 3px; }
-.pg-row-name { flex-grow: 1; flex-shrink: 1; color: #7D8494; padding: 0; }
-.pg-row--done .pg-row-name { color: #B9BDC7; }
-.pg-row--current .pg-row-name { color: #F2F3F5; -unity-font-style: bold; }
-.pg-row-time { color: #7D8494; padding: 0; flex-shrink: 0; }
+.pg-dot { width: 8px; height: 8px; border-radius: 4px; margin: 0 10px 0 4px; flex-shrink: 0; background-color: var(--line-strong); }
+.pg-dot--done { background-color: var(--ok); }
+.pg-dot--current { background-color: var(--accent); width: 10px; height: 10px; border-radius: 5px; margin: 0 9px 0 3px; }
+.pg-row-name { flex-grow: 1; flex-shrink: 1; color: var(--text-muted); padding: 0; }
+.pg-row--done .pg-row-name { color: var(--text-label); }
+.pg-row--current .pg-row-name { color: var(--text-strong); -unity-font-style: bold; }
+.pg-row-time { color: var(--text-muted); padding: 0; flex-shrink: 0; }
 .pg-foot { flex-direction: row; justify-content: flex-end; margin: 12px 0 0 0; }
 .pg-foot .unity-button { min-width: 90px; min-height: 24px; }
 "#;
@@ -102,7 +102,7 @@ fn hex(c: u32) -> Color {
 }
 
 /// The ZEngine mark (`assets/branding/zengine-logo.svg`): a rounded tile with a Z running from cyan to violet.
-fn paint_logo(p: &mut Painter, r: Rect) {
+pub fn paint_logo(p: &mut Painter, r: Rect) {
     let s = r.w.min(r.h) / 1024.0;
     let radius = 216.0 * s;
     p.fill_rect(Rect { x: 64.0 * s, y: 64.0 * s, w: 896.0 * s, h: 896.0 * s }, hex(0x1E222D), Some(&[radius; 4]));
@@ -392,8 +392,8 @@ impl ProgressScreen {
                 self.measured = ((last.y + last.h + 14.0) * self.host.panel().scale.get()).ceil();
             }
         }
-        // #191919, as the editor's frames.
-        renderer.begin_backbuffer([0.098, 0.098, 0.098, 1.0]);
+        // The editor's backdrop, as its frames.
+        renderer.begin_backbuffer(crate::theme::clear_color(crate::theme::BG_APP));
         gui::render(renderer);
         renderer.present(false);
     }

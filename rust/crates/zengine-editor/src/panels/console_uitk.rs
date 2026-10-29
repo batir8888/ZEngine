@@ -19,31 +19,31 @@ use crate::panels::panels::script_location_in;
 use crate::{gui, icons};
 
 const CONSOLE_USS: &str = r#"
-.con-toolbar { flex-direction: row; align-items: center; padding: 1px 3px; border-bottom-width: 1px; border-color: #232323; flex-shrink: 0; flex-wrap: wrap; background-color: #3C3C3C; }
+.con-toolbar { flex-direction: row; align-items: center; padding: 1px 3px; border-bottom-width: 1px; border-color: var(--line); flex-shrink: 0; flex-wrap: wrap; background-color: var(--bg-header); }
 .con-toolbar .unity-button { min-height: 19px; margin: 0 2px; background-color: rgba(0, 0, 0, 0); border-width: 0; }
-.con-toolbar .unity-button:hover { background-color: #464646; }
+.con-toolbar .unity-button:hover { background-color: var(--bg-raised); }
 .con-toolbar .unity-toggle { margin: 0 6px 0 2px; }
 .con-toolbar .unity-toggle .unity-toggle__input { flex-grow: 0; }
 .con-search { flex-grow: 1; min-width: 80px; margin: 1px 6px; }
 .con-toolbar .con-filter { margin: 0 1px; padding-left: 19px; border-radius: 2px; min-height: 18px; }
 .con-filter .unity-toggle__checkmark { width: 0; height: 0; border-width: 0; margin: 0; }
 .con-filter .unity-toggle__text { padding: 0 6px 0 1px; }
-.con-filter:hover { background-color: #464646; }
-.con-filter:checked { background-color: #505050; }
+.con-filter:hover { background-color: var(--bg-raised); }
+.con-filter:checked { background-color: var(--button-hover); }
 .con-list { flex-grow: 1; }
-.con-empty { position: absolute; left: 0; right: 0; top: 46px; -unity-text-align: upper-center; color: #7F7F7F; }
+.con-empty { position: absolute; left: 0; right: 0; top: 46px; -unity-text-align: upper-center; color: var(--text-muted); }
 .con-row { flex-direction: row; align-items: center; height: 20px; padding-right: 6px; }
 .con-icon { width: 14px; height: 14px; margin: 0 5px 0 2px; flex-shrink: 0; }
 .con-row__text { flex-grow: 1; flex-shrink: 1; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.con-row--warn .con-row__text { color: #F4BC02; }
-.con-row--error .con-row__text { color: #FF7B76; }
+.con-row--warn .con-row__text { color: var(--warn); }
+.con-row--error .con-row__text { color: var(--error); }
 .con-row--exception .con-row__text { color: #FF7AA2; }
-.con-badge { padding: 0 6px; border-radius: 8px; background-color: #585858; color: #EEEEEE; font-size: 85%; margin-left: 4px; }
-.con-detail { height: 38%; max-height: 180px; min-height: 48px; flex-shrink: 0; border-top-width: 1px; border-color: #232323; background-color: #282828; }
+.con-badge { padding: 0 6px; border-radius: 8px; background-color: var(--button-hover); color: var(--text-strong); font-size: 85%; margin-left: 4px; }
+.con-detail { height: 38%; max-height: 180px; min-height: 48px; flex-shrink: 0; border-top-width: 1px; border-color: var(--line); background-color: var(--bg-chrome); }
 .con-detail-content { padding: 4px 6px; }
 .con-line { padding: 0; white-space: nowrap; }
-.con-line--link { color: #8CC2FF; cursor: link; }
-.con-line--link:hover { color: #B5D8FF; }
+.con-line--link { color: var(--accent-strong); cursor: link; }
+.con-line--link:hover { color: var(--accent-strong); }
 "#;
 
 /// A list row: a log entry and how many identical entries it stands for (collapse).

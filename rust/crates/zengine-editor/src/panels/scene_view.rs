@@ -1711,7 +1711,7 @@ impl EditorApp {
             self.toolkit_panel(
                 "Prefab Stage Bar",
                 |f, _| {
-                    f.root().set_inline_style("background-color: #293D5C; padding: 3px 6px");
+                    f.root().set_inline_style("background-color: var(--accent-tint); padding: 3px 6px");
                     f.imgui(|app: &mut EditorApp| app.draw_stage_bar(false));
                 },
                 None,
@@ -2436,15 +2436,19 @@ impl EditorApp {
             self.toolkit_window(
                 "Game Maximized Title",
                 |f, _| {
-                    f.root().set_inline_style("background-color: #282828; flex-direction: row; align-items: flex-end");
+                    f.root().set_inline_style(
+                        "background-color: var(--bg-chrome); flex-direction: row; align-items: flex-end; padding-left: 2px",
+                    );
                     let tab = f.text("Game (Maximized)", "");
+                    // As a focused dock tab (dock.rs).
                     tab.set_inline_style(
-                        "height: 21px; padding: 2px 12px; background-color: #3C3C3C; border-radius: 2px 2px 0 0; \
-                         color: #D2D2D2",
+                        "height: 24px; padding: 0 12px; background-color: var(--bg-panel); border-radius: 5px 5px 0 0; \
+                         border-top-width: 2px; border-color: var(--accent); color: var(--text-strong); \
+                         -unity-text-align: middle-left",
                     );
                 },
                 None,
-                22.0,
+                26.0,
                 0.0,
             );
             open
