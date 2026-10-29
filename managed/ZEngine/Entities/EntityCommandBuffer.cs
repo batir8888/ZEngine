@@ -10,9 +10,12 @@ using ZEngine.Jobs;
 namespace ZEngine.Entities
 {
     // Structural changes recorded now and played back later on the main thread (during query iteration, from jobs, or
-    // at a fixed point of the frame by an EntityCommandBufferSystem). Entities created by the buffer are placeholders
-    // until playback; commands that name them are remapped to the real entities (Entity fields inside component data are
-    // not).
+    // at a fixed point of the frame by an EntityCommandBufferSystem). The buffer belongs to a world (that of the system
+    // that makes it, else the default world): CreateEntity and Instantiate reserve real entities of it at once, so they
+    // can be stored anywhere, in component data too; they exist (EntityManager.Exists) after playback. A buffer
+    // disposed without playback gives its entities back. A buffer made with no world, or played back into another
+    // one, hands out placeholders instead: playback remaps the commands that name them, but not Entity fields inside
+    // component data.
     public unsafe struct EntityCommandBuffer : IDisposable
     {
         enum Op : int { Create, Instantiate, Destroy, Add, Set, Remove, Append, AddObject, AddShared, SetShared, Enable, Disable }
@@ -39,14 +42,19 @@ namespace ZEngine.Entities
             public int Parallel;        // a ParallelWriter recorded: play back by sort key
             public int PlayedBack;
             public Allocator Allocator;
+            public EntityStore* Store;  // the world whose entities CreateEntity and Instantiate reserve (null: none)
         }
 
         [NativeDisableUnsafePtrRestriction] internal Data* _data;
 
         public EntityCommandBuffer(Allocator allocator)
+            : this(allocator, (SystemState.Current?.World ?? World.DefaultGameObjectInjectionWorld)?.EntityManager) { }
+
+        internal EntityCommandBuffer(Allocator allocator, EntityManager? world)
         {
             _data = (Data*)NativeMemory.AllocZeroed((nuint)sizeof(Data));
             _data->Allocator = allocator;
+            if (world is { IsCreated: true }) _data->Store = world._store;
         }
 
         public bool IsCreated => _data != null;
@@ -59,6 +67,12 @@ namespace ZEngine.Entities
         public void Dispose()
         {
             if (_data == null) return;
+            if (_data->PlayedBack == 0 && _data->Store != null && EntityManager.IsLive(_data->Store))
+                for (long at = 0; at < _data->Length; at += ((Header*)(_data->Buffer + at))->Size)
+                {
+                    var h = (Header*)(_data->Buffer + at);
+                    if (h->Op is Op.Create or Op.Instantiate && h->Entity.Index >= 0) EntityManager.ReleaseReserved(_data->Store, h->Entity);
+                }
             if (_data->Buffer != null) NativeMemory.Free(_data->Buffer);
             lock (s_objects) s_objects.Remove((nint)_data);
             NativeMemory.Free(_data);
@@ -68,6 +82,12 @@ namespace ZEngine.Entities
         void Check()
         {
             if (_data == null) throw new ObjectDisposedException("EntityCommandBuffer", "The command buffer was disposed (or never created)");
+        }
+
+        void CheckRecording()
+        {
+            Check();
+            if (Volatile.Read(ref _data->PlayedBack) != 0) throw new InvalidOperationException("The command buffer was already played back");
         }
 
         byte* Record(Op op, int sortKey, Entity entity, int typeIndex, int dataSize)
@@ -102,7 +122,10 @@ namespace ZEngine.Entities
             }
         }
 
-        Entity Placeholder() => new() { Index = -Interlocked.Increment(ref _data->Created), Version = 0 };
+        // A reserved entity of the buffer's world, else a placeholder (negative index) for playback to remap.
+        Entity NewEntity() => _data->Store != null
+            ? _data->Store->Take()
+            : new Entity { Index = -Interlocked.Increment(ref _data->Created), Version = 0 };
 
         // ---- commands -------------------------------------------------------------------------------------------------
 
@@ -111,8 +134,8 @@ namespace ZEngine.Entities
 
         Entity CreateEntity(int sortKey, int archetype)
         {
-            Check();
-            Entity e = Placeholder();
+            CheckRecording();
+            Entity e = NewEntity();
             Record(Op.Create, sortKey, e, archetype, 0);
             return e;
         }
@@ -121,8 +144,8 @@ namespace ZEngine.Entities
 
         Entity Instantiate(int sortKey, Entity prefab)
         {
-            Check();
-            Entity e = Placeholder();
+            CheckRecording();
+            Entity e = NewEntity();
             *(Entity*)Record(Op.Instantiate, sortKey, e, 0, sizeof(Entity)) = prefab;
             return e;
         }
@@ -232,51 +255,94 @@ namespace ZEngine.Entities
                     var hb = (Header*)b;
                     return ha->SortKey != hb->SortKey ? ha->SortKey.CompareTo(hb->SortKey) : ha->Sequence.CompareTo(hb->Sequence);
                 });
-            var created = new Entity[d->Created + 1];
+            // Reserved entities are created as themselves in their own world; in another world they are remapped.
+            bool own = d->Store == manager._store;
+            var map = new Remap(d->Created, d->Store != null && !own);
             List<object>? objects;
             lock (s_objects) s_objects.TryGetValue((nint)d, out objects);
-            Entity Resolve(Entity e) => e.Index < 0 ? created[-e.Index] : e;
-            foreach (nint r in records)
+            int next = 0;
+            try
             {
-                var h = (Header*)r;
-                byte* payload = (byte*)(h + 1);
-                switch (h->Op)
+                for (; next < records.Count; next++) PlayOne(manager, (Header*)records[next], own, map, objects);
+            }
+            finally
+            {
+                // Entities reserved by the commands that did not run (the one that failed included) go back.
+                if (d->Store != null && EntityManager.IsLive(d->Store))
+                    for (int i = own ? next : 0; i < records.Count; i++)
+                    {
+                        var h = (Header*)records[i];
+                        if (h->Op is Op.Create or Op.Instantiate) EntityManager.ReleaseReserved(d->Store, h->Entity);
+                    }
+            }
+        }
+
+        // The entities created for placeholders (and for reserved entities played back into another world).
+        sealed class Remap
+        {
+            readonly Entity[] _created;
+            readonly Dictionary<Entity, Entity>? _reserved;
+
+            public Remap(int placeholders, bool reserved)
+            {
+                _created = new Entity[placeholders + 1];
+                if (reserved) _reserved = new Dictionary<Entity, Entity>();
+            }
+
+            public void Created(Entity recorded, Entity real)
+            {
+                if (recorded.Index < 0) _created[-recorded.Index] = real;
+                else _reserved![recorded] = real;
+            }
+
+            public Entity Resolve(Entity e) => e.Index < 0 ? _created[-e.Index] : _reserved != null && _reserved.TryGetValue(e, out Entity r) ? r : e;
+        }
+
+        static void PlayOne(EntityManager manager, Header* h, bool own, Remap map, List<object>? objects)
+        {
+            byte* payload = (byte*)(h + 1);
+            switch (h->Op)
+            {
+                case Op.Create:
                 {
-                    case Op.Create:
-                        created[-h->Entity.Index] = h->TypeIndex >= 0
-                            ? manager.CreateEntity(new EntityArchetype(manager.ArchetypeAt(h->TypeIndex)))
-                            : manager.CreateEntity();
-                        break;
-                    case Op.Instantiate:
-                        created[-h->Entity.Index] = manager.Instantiate(Resolve(*(Entity*)payload));
-                        break;
-                    case Op.Destroy:
-                        manager.DestroyEntity(Resolve(h->Entity));
-                        break;
-                    case Op.Add:
-                        manager.AddComponentRaw(Resolve(h->Entity), h->TypeIndex, h->DataSize > 0 ? payload : null);
-                        break;
-                    case Op.Set:
-                        manager.SetComponentRaw(Resolve(h->Entity), h->TypeIndex, payload);
-                        break;
-                    case Op.Remove:
-                        manager.RemoveComponent(Resolve(h->Entity), new ComponentType { TypeIndex = h->TypeIndex });
-                        break;
-                    case Op.Append:
-                        manager.AppendToBufferRaw(Resolve(h->Entity), h->TypeIndex, payload, h->DataSize);
-                        break;
-                    case Op.AddObject:
-                        manager.AddComponentObject(Resolve(h->Entity), objects![*(int*)payload]);
-                        break;
-                    case Op.AddShared:
-                    case Op.SetShared:
-                        manager.SetSharedComponentBoxed(Resolve(h->Entity), h->TypeIndex, objects![*(int*)payload], h->Op == Op.AddShared);
-                        break;
-                    case Op.Enable:
-                    case Op.Disable:
-                        manager.SetComponentEnabled(Resolve(h->Entity), h->TypeIndex, h->Op == Op.Enable);
-                        break;
+                    Archetype a = manager.ArchetypeAt(Math.Max(0, h->TypeIndex));
+                    if (own) manager.CreateReserved(h->Entity, a);
+                    else map.Created(h->Entity, manager.CreateEntity(new EntityArchetype(a)));
+                    break;
                 }
+                case Op.Instantiate:
+                {
+                    Entity prefab = map.Resolve(*(Entity*)payload);
+                    if (own) manager.InstantiateReserved(h->Entity, prefab);
+                    else map.Created(h->Entity, manager.Instantiate(prefab));
+                    break;
+                }
+                case Op.Destroy:
+                    manager.DestroyEntity(map.Resolve(h->Entity));
+                    break;
+                case Op.Add:
+                    manager.AddComponentRaw(map.Resolve(h->Entity), h->TypeIndex, h->DataSize > 0 ? payload : null);
+                    break;
+                case Op.Set:
+                    manager.SetComponentRaw(map.Resolve(h->Entity), h->TypeIndex, payload);
+                    break;
+                case Op.Remove:
+                    manager.RemoveComponent(map.Resolve(h->Entity), new ComponentType { TypeIndex = h->TypeIndex });
+                    break;
+                case Op.Append:
+                    manager.AppendToBufferRaw(map.Resolve(h->Entity), h->TypeIndex, payload, h->DataSize);
+                    break;
+                case Op.AddObject:
+                    manager.AddComponentObject(map.Resolve(h->Entity), objects![*(int*)payload]);
+                    break;
+                case Op.AddShared:
+                case Op.SetShared:
+                    manager.SetSharedComponentBoxed(map.Resolve(h->Entity), h->TypeIndex, objects![*(int*)payload], h->Op == Op.AddShared);
+                    break;
+                case Op.Enable:
+                case Op.Disable:
+                    manager.SetComponentEnabled(map.Resolve(h->Entity), h->TypeIndex, h->Op == Op.Enable);
+                    break;
             }
         }
     }
@@ -286,9 +352,17 @@ namespace ZEngine.Entities
         // Command buffer playback: components by type index and raw bytes.
         internal void AddComponentRaw(Entity entity, int typeIndex, byte* data)
         {
-            if (!AddComponent(entity, typeIndex) && TypeManager.GetKind(typeIndex) == ComponentKind.Buffer)
+            bool added = AddComponent(entity, typeIndex, false);
+            if (!added && TypeManager.GetKind(typeIndex) == ComponentKind.Buffer)
                 ((BufferHeader*)ComponentPtr(entity, typeIndex, true))->Length = 0;
             if (data != null) SetComponentRaw(entity, typeIndex, data);
+            if (added) NotifyAdded(entity, typeIndex);
+        }
+
+        internal void ReadComponentRaw(Entity entity, int typeIndex, byte* into)
+        {
+            int size = TypeManager.GetSizeInChunk(typeIndex);
+            if (size > 0) Buffer.MemoryCopy(ComponentPtr(entity, typeIndex, false), into, size, size);
         }
 
         internal void SetComponentRaw(Entity entity, int typeIndex, byte* data)
@@ -324,7 +398,7 @@ namespace ZEngine.Entities
 
         public EntityCommandBuffer CreateCommandBuffer()
         {
-            var ecb = new EntityCommandBuffer(Allocator.TempJob);
+            var ecb = new EntityCommandBuffer(Allocator.TempJob, EntityManager);
             _pending.Add(ecb);
             if (SystemState.Current is { } s && s != _state)
             {

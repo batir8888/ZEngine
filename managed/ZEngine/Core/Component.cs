@@ -51,7 +51,11 @@ namespace ZEngine
         public void BroadcastMessage(string methodName, object? value = null) => gameObject.BroadcastMessage(methodName, value);
         public void SendMessageUpwards(string methodName, object? value = null) => gameObject.SendMessageUpwards(methodName, value);
 
-        internal virtual void DestroyComponent() => Native.Api.CompDestroy(id);
+        internal virtual void DestroyComponent()
+        {
+            Entities.Companions.OnComponentDestroying(this);
+            Native.Api.CompDestroy(id);
+        }
 
         // ---- wrapper factory ---------------------------------------------------------
         internal static string? NativeTypeName(Type t)

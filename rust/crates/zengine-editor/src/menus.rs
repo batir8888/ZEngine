@@ -402,6 +402,10 @@ impl EditorApp {
             menu::menu_item_toggle("Physics Debugger", None, &mut self.show.physics_debugger, true);
             menu::menu_item_toggle("Frame Debugger", None, &mut self.show.frame_debugger, true);
             menu::menu_item_toggle("Memory Profiler", None, &mut self.show.memory_profiler, true);
+            if menu::begin_menu("Entities", true) {
+                menu::menu_item_toggle("Systems", None, &mut self.show.entity_systems, true);
+                menu::end_menu();
+            }
             menu::menu_item_toggle("Version Control", None, &mut self.show.vcs, true);
             menu::menu_item_toggle("Package Manager", None, &mut self.show.packages, true);
             menu::menu_item_toggle("Navigation", None, &mut self.show.navigation, true);

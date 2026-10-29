@@ -94,9 +94,9 @@ public class SmokeTest : MonoBehaviour
     void Awake()
     {
         Debug.Log("SmokeTest.Awake");
-        Debug.Log($"comp id={GetInstanceID()} gameObject is null: {ReferenceEquals(gameObject, null)}");
+        Debug.Log($"comp id={GetEntityId()} gameObject is null: {ReferenceEquals(gameObject, null)}");
         var go = gameObject;
-        Debug.Log($"go id={go?.GetInstanceID()} name={go?.name}");
+        Debug.Log($"go id={go?.GetEntityId()} name={go?.name}");
         var t = go.transform;
         Debug.Log($"transform is null: {ReferenceEquals(t, null)}");
     }
@@ -240,6 +240,7 @@ fn scripts_through_the_bridge() {
     code_optimization(&engine, &root);
     entity_rendering(&engine, &root);
     enableable_components(&engine, &root);
+    entities_unity66(&engine, &root);
     script_lifecycle(&engine, &root);
     character_and_renderers(&engine, &root);
     cameras(&engine, &root);
@@ -3131,6 +3132,222 @@ fn enableable_components(e: &Engine, root: &Path) {
     assert!(has(e, n), "{n} missing: {:?}", names(e));
     e.exit_play();
     std::fs::remove_file(root.join("Assets/Scripts/EnableProbe.cs")).unwrap();
+    rebuild(e);
+}
+
+const ENTITIES66_PROBE_CS: &str = r#"using System;
+using ZEngine;
+using ZEngine.Collections;
+using ZEngine.Collections.LowLevel.Unsafe;
+using ZEngine.Entities;
+using ZEngine.Jobs;
+using ZEngine.Transforms;
+
+public struct Pace : IComponentData { public float Value; }
+public struct Target : IComponentData { public Entity Value; }
+public struct Spawned : IComponentData { public Entity From; }
+public struct Refs : IComponentData { public ObjectRef<Material> Mat; public ObjectRef<GameObject> Go; }
+public class ProbeAsset : ScriptableObject { }
+
+public struct Watched : IComponentData, IDebugOnAdded, IDebugOnRemoved
+{
+    public int V;
+    public static int Added, Removed, Last;
+    public static void OnAdded(Entity entity, in Watched component) { Added++; Last = component.V; }
+    public static void OnRemoved(Entity entity, in Watched component) { Removed++; Last = -component.V; }
+}
+
+public struct WatchedTag : IComponentData, IDebugOnRemoved
+{
+    public static int Removed;
+    public static void OnRemoved(Entity entity, in WatchedTag component) => Removed++;
+}
+
+public struct BadWatch : IComponentData, IDebugOnAdded
+{
+    public int V;
+    public static void OnAdded(Entity entity, ref BadWatch component) { }
+}
+
+// One entity per Pace entity, from worker threads: the reserved entities are real at once.
+public struct SpawnJob : IJobEntity<Entity, RefRO<Pace>>
+{
+    public EntityCommandBuffer.ParallelWriter Ecb;
+    public void Execute(Entity e, RefRO<Pace> p)
+    {
+        Entity n = Ecb.CreateEntity(e.Index);
+        Ecb.AddComponent(e.Index, n, new Spawned { From = e });
+    }
+}
+
+public class Unity66Probe : MonoBehaviour
+{
+    int frame;
+    GameObject lamp;
+    Entity refsHolder;
+    EntityId lampId, audioId;
+
+    static Material MakeMaterial() => new Material { name = "Probe" };
+
+    void Update()
+    {
+        frame++;
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        if (frame == 2)
+        {
+            // ---- command buffers: reserved entities -----------------------------------------------------------
+            var ecb = new EntityCommandBuffer(Allocator.Temp);
+            Entity a = ecb.CreateEntity();
+            ecb.AddComponent(a, new Pace { Value = 2f });
+            Entity holder = em.CreateEntity(typeof(Target));
+            em.SetComponentData(holder, new Target { Value = a });
+            bool before = a.Index >= 0 && a.Version > 0 && !em.Exists(a);
+            Entity prefab = em.CreateEntity(typeof(Pace));
+            em.SetComponentData(prefab, new Pace { Value = 3f });
+            Entity copy = ecb.Instantiate(prefab);
+            ecb.Playback(em);
+            ecb.Dispose();
+            Entity stored = em.GetComponentData<Target>(holder).Value;
+            bool after = em.Exists(a) && stored == a && em.GetComponentData<Pace>(a).Value == 2f && em.Exists(copy)
+                         && em.GetComponentData<Pace>(copy).Value == 3f;
+
+            var dropped = new EntityCommandBuffer(Allocator.Temp);
+            Entity r = dropped.CreateEntity();
+            dropped.Dispose();
+            Entity reuse = em.CreateEntity();
+            bool released = !em.Exists(r) && reuse.Index == r.Index && reuse.Version == r.Version + 1;
+
+            var par = new EntityCommandBuffer(Allocator.TempJob);
+            SystemAPI.Query<Entity, RefRO<Pace>>().ScheduleParallel(new SpawnJob { Ecb = par.AsParallelWriter() }).Complete();
+            par.Playback(em);
+            par.Dispose();
+            int spawned = 0, spawnedOk = 0;
+            foreach (var (s, e) in SystemAPI.Query<RefRO<Spawned>>().WithEntityAccess())
+            {
+                spawned++;
+                if (em.Exists(s.ValueRO.From) && em.HasComponent<Pace>(s.ValueRO.From) && e.Index >= 0) spawnedOk++;
+            }
+
+            var other = new World("Other");
+            var cross = new EntityCommandBuffer(Allocator.Temp);
+            Entity p = cross.CreateEntity();
+            cross.AddComponent(p, new Pace { Value = 7f });
+            cross.Playback(other.EntityManager);
+            cross.Dispose();
+            var otherPace = other.EntityManager.CreateEntityQuery(typeof(Pace)).ToComponentDataArray<Pace>(Allocator.Temp);
+            bool crossOk = otherPace.Length == 1 && otherPace[0].Value == 7f && !em.Exists(p);
+            otherPace.Dispose();
+            other.Dispose();
+            Entity reuse2 = em.CreateEntity();
+            crossOk &= reuse2.Index == p.Index && reuse2.Version == p.Version + 1;
+            new GameObject("Ecb66:" + before + ":" + after + ":" + released + ":" + spawned + ":" + spawnedOk + ":" + crossOk);
+
+            // ---- companions ----------------------------------------------------------------------------------
+            lamp = new GameObject("Lamp");
+            Light light = lamp.AddComponent<Light>();
+            lamp.AddComponent<BoxCollider>();
+            Entity le = lamp.entity;
+            bool hasLight = em.HasComponent<CompanionComponent<Light>>(le) && em.HasComponent<CompanionComponent<BoxCollider>>(le)
+                            && !em.HasComponent<CompanionComponent<Transform>>(le);
+            bool same = em.GetComponentData<CompanionComponent<Light>>(le).Value == light && em.GetCompanion<Light>(le) == light;
+            bool viaGo = em.GetCompanion<Transform>(le) == lamp.transform && !em.TryGetCompanion<AudioSource>(le, out _);
+            int lights = SystemAPI.QueryBuilder().WithAll<CompanionComponent<Light>>().Build().CalculateEntityCount();
+            AudioSource audio = lamp.AddComponent<AudioSource>();
+            bool added = em.HasComponent<CompanionComponent<AudioSource>>(le) && em.GetCompanion<AudioSource>(le) == audio;
+            Entity lampCopy = em.Instantiate(le);
+            bool copyPlain = !em.HasComponent<CompanionComponent<Light>>(lampCopy) && em.HasComponent<LocalTransform>(lampCopy);
+            Destroy(light);
+            bool removed = !em.HasComponent<CompanionComponent<Light>>(le) && em.HasComponent<CompanionComponent<BoxCollider>>(le);
+            new GameObject("Comp66:" + hasLight + ":" + same + ":" + viaGo + ":" + lights + ":" + added + ":" + copyPlain + ":" + removed);
+
+            // ---- ObjectRef and EntityId ------------------------------------------------------------------------
+            refsHolder = em.CreateEntity(typeof(Refs));
+            em.SetComponentData(refsHolder, new Refs { Mat = MakeMaterial(), Go = lamp });
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Refs refs = em.GetComponentData<Refs>(refsHolder);
+            bool refsOk = refs.Mat.Value?.name == "Probe" && refs.Go.Value == lamp && refs.Go.IsValid() && (GameObject)refs.Go == lamp;
+            lampId = lamp.GetEntityId();
+            audioId = audio.GetEntityId();
+            var asset = ScriptableObject.CreateInstance<ProbeAsset>();
+            bool ids = lampId.IsValid() && !EntityId.None.IsValid() && lampId != audioId
+                       && Resources.EntityIdToObject(lampId) == lamp && Resources.EntityIdToObject<AudioSource>(audioId) == audio
+                       && Resources.EntityIdToObject(asset.GetEntityId()) == asset
+                       && EntityId.FromULong(lampId.ToULong()) == lampId && Resources.EntityIdIsValid(lampId)
+                       && new Material() != new Material();
+            new GameObject("Ids66:" + refsOk + ":" + ids);
+
+            // ---- debug callbacks -----------------------------------------------------------------------------
+            Entity w1 = em.CreateEntity(typeof(Watched));
+            int afterCreate = Watched.Added;
+            Entity w2 = em.CreateEntity();
+            em.AddComponentData(w2, new Watched { V = 5 });
+            int last1 = Watched.Last;
+            em.AddComponentData(w2, new Watched { V = 6 });
+            int afterReAdd = Watched.Added;
+            Entity w3 = em.Instantiate(w2);
+            int last2 = Watched.Last;
+            var wecb = new EntityCommandBuffer(Allocator.Temp);
+            Entity w4 = wecb.CreateEntity();
+            wecb.AddComponent(w4, new Watched { V = 9 });
+            wecb.Playback(em);
+            wecb.Dispose();
+            int last3 = Watched.Last;
+            var batch = em.CreateEntity(em.CreateArchetype(typeof(Watched)), 10, Allocator.Temp);
+            int afterBatch = Watched.Added;
+            em.SetComponentData(w1, new Watched { V = 4 });
+            em.RemoveComponent<Watched>(w1);
+            int last4 = Watched.Last;
+            em.DestroyEntity(w2);
+            int removedCount = Watched.Removed;
+            Entity t = em.CreateEntity(typeof(WatchedTag));
+            em.DestroyEntity(t);
+            bool threw = false;
+            try { em.AddComponent<BadWatch>(em.CreateEntity()); }
+            catch (Exception) { threw = true; }
+            new GameObject("Debug66:" + AtomicSafetyHandle.SafetyChecksEnabled + ":" + afterCreate + ":" + last1 + ":" + afterReAdd + ":" + last2 + ":"
+                           + last3 + ":" + afterBatch + ":" + last4 + ":" + removedCount + ":" + WatchedTag.Removed + ":" + threw);
+            batch.Dispose();
+            em.DestroyEntity(w3);
+            em.DestroyEntity(w4);
+        }
+        else if (frame == 3)
+        {
+            Destroy(lamp);
+        }
+        else if (frame == 4)
+        {
+            Refs refs = em.GetComponentData<Refs>(refsHolder);
+            new GameObject("Gone66:" + (Resources.EntityIdToObject(lampId) == null) + ":" + (Resources.EntityIdToObject(audioId) == null) + ":"
+                           + !refs.Go.IsValid() + ":" + (refs.Mat.Value != null));
+        }
+    }
+}
+"#;
+
+/// Entities 6.6 features: command buffers hand out real entities at once (usable in component data, given back by an
+/// unplayed buffer, remapped into another world, from parallel jobs), companion components of GameObject entities
+/// (CompanionComponent<T>, GetCompanion, kept up to date as components come and go), ObjectRef<T> in component data,
+/// EntityId / Resources.EntityIdToObject, and the IDebugOnAdded / IDebugOnRemoved callbacks.
+fn entities_unity66(e: &Engine, root: &Path) {
+    write(&root.join("Assets/Scripts/Unity66Probe.cs"), ENTITIES66_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Unity66");
+    host(e, "Unity66Host", "Unity66Probe");
+    assert!(e.enter_play());
+    tick(e, 5, DT);
+    for n in [
+        "Ecb66:True:True:True:3:3:True",
+        "Comp66:True:True:True:1:True:True:True",
+        "Ids66:True:True",
+        "Debug66:True:1:5:2:6:9:14:-4:2:1:True",
+        "Gone66:True:True:True:True",
+    ] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e));
+    }
+    e.exit_play();
+    std::fs::remove_file(root.join("Assets/Scripts/Unity66Probe.cs")).unwrap();
     rebuild(e);
 }
 

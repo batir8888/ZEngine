@@ -1012,7 +1012,8 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | Тип | Основное |
 |---|---|
 | `GameObject` | `name, tag, layer, activeSelf, activeInHierarchy, transform, SetActive, AddComponent<T>, GetComponent<T>, GetComponents/InChildren/InParent (includeInactive, в т. ч. по `Type`), SendMessage/BroadcastMessage/SendMessageUpwards, Find, FindWithTag, FindGameObjectsWithTag, CreatePrimitive` |
-| `Object` | `Destroy(obj[, delay]), Instantiate(go или компонент[, parent] / (…, pos, rot[, parent])), FindFirstObjectByType<T>, FindAnyObjectByType<T>, FindObjectsByType<T>(FindObjectsInactive, FindObjectsSortMode), FindObjectOfType<T>, FindObjectsOfType<T>` (неактивные объекты — только по запросу) |
+| `Object` | `Destroy(obj[, delay]), Instantiate(go или компонент[, parent] / (…, pos, rot[, parent])), FindFirstObjectByType<T>, FindAnyObjectByType<T>, FindObjectsByType<T>(FindObjectsInactive, FindObjectsSortMode), FindObjectOfType<T>, FindObjectsOfType<T>, GetEntityId()` (неактивные объекты — только по запросу) |
+| `EntityId` | идентификатор объекта на 8 байт вместо `GetInstanceID()` (он устарел): `GetEntityId()`, `Resources.EntityIdToObject(id)` (и `<T>`), `Resources.EntityIdIsValid`, `EditorUtility.EntityIdToObject`, `ToULong`/`FromULong`, `EntityId.None`. В старшей половине — вид объекта (GameObject, компонент, ScriptableObject или ассет), в младшей — его номер: храните и сериализуйте значение целиком |
 | `Transform` | `position, rotation, localPosition/Rotation/Scale, eulerAngles, forward/right/up, parent, childCount, GetChild, Find (в т. ч. путь `"a/b"`), IsChildOf, SetSiblingIndex/SetAsFirstSibling/SetAsLastSibling, DetachChildren, SetParent, Translate, Rotate, RotateAround, LookAt, TransformPoint/Direction/Vector (+Inverse), Set/GetPositionAndRotation, localToWorldMatrix/worldToLocalMatrix, пакетные TransformPoints/Vectors/Directions (SIMD, Span)` |
 | `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke, InvokeRepeating, CancelInvoke, IsInvoking` |
 | `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, useOcclusionCulling, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
@@ -1405,9 +1406,13 @@ RenderMeshUtility.AddComponents(e, em, new RenderMesh("builtin:Cube", "builtin:R
 пишут этот тип. В заданиях доступны только неуправляемые компоненты.
 
 **Буферы команд.** `EntityCommandBuffer` (и `AsParallelWriter()` для заданий: команды применяются в порядке `sortKey`)
-создаёт, копирует и удаляет сущности, добавляет и меняет компоненты; созданные им сущности временные до применения.
-Системы `Begin/EndInitialization`, `Begin/EndFixedStepSimulation`, `Begin/EndSimulation` и `BeginPresentation`
-`EntityCommandBufferSystem` применяют буферы в своих точках кадра:
+создаёт, копирует и удаляет сущности, добавляет и меняет компоненты. Буфер принадлежит миру — миру системы, которая его
+создала, иначе миру по умолчанию, — и `CreateEntity`/`Instantiate` сразу резервируют в нём настоящие сущности: их
+можно класть куда угодно, в том числе в поля компонентов других сущностей, а `Exists` для них становится `true` после
+применения. Буфер, удалённый без применения, возвращает зарезервированные сущности. Если мира нет или буфер применяют к
+другому миру, он выдаёт временные сущности: команды буфера их подменяют, поля компонентов — нет. Применить буфер можно
+один раз. Системы `Begin/EndInitialization`, `Begin/EndFixedStepSimulation`, `Begin/EndSimulation` и
+`BeginPresentation` `EntityCommandBufferSystem` применяют буферы в своих точках кадра:
 
 ```csharp
 var ecb = SystemAPI.GetSingleton<EndSimulationEntityCommandBufferSystem.Singleton>().CreateCommandBuffer(state.WorldUnmanaged);
@@ -1429,12 +1434,40 @@ foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
 - компоненты-объекты: сам `GameObject` и его MonoBehaviour, реализующие `IComponentData`. Их можно запрашивать
   (`foreach (Health h in SystemAPI.Query<Health>())`), но только в главном потоке;
 - тег `Disabled`, пока объект неактивен в иерархии (такие сущности запросы пропускают);
+- компаньоны: на каждый компонент движка (`Light`, `Camera`, `MeshRenderer`, коллайдеры…, кроме `Transform`) —
+  неуправляемый `CompanionComponent<T>` со ссылкой на него. Их видят запросы (`WithAll<CompanionComponent<Light>>()`) и
+  задания; сам компонент берут в главном потоке: `.Value` или `em.GetCompanion<T>(e)` (`TryGetCompanion`; у сущности
+  GameObject так находится любой его компонент, MonoBehaviour тоже). Компоненты, добавленные и удалённые скриптом
+  после связывания, обновляют компаньонов; копии `Instantiate` их не получают;
 - общая судьба: удаление сущности удаляет объект, и наоборот.
+
+**Ссылки на объекты.** `ObjectRef<T>` (`T` — ассет, GameObject, компонент, ScriptableObject) — неуправляемая ссылка на
+объект: её можно хранить в компонентах-структурах, заданиях и нативных коллекциях. Внутри — `EntityId`; объект дают
+`.Value` и неявное приведение (главный поток), `IsValid()` — жив ли он. Ассеты и ScriptableObject, на которые
+ссылается `ObjectRef`, живут до конца Play. Управляемые компоненты (классы) остаются: в отличие от Entities 6.6 они не
+устарели, на них держится «ECS для всех»; `ObjectRef` и компаньоны — неуправляемая альтернатива для данных, которые
+нужны в заданиях.
+
+**Отладочные колбэки.** Компонент-структура или тег с `IDebugOnAdded` и/или `IDebugOnRemoved` объявляет
+`public static void OnAdded(Entity entity, in T component)` / `OnRemoved(...)`: первый вызывается после добавления
+компонента (и при создании или копировании сущности с ним) с его значением, второй — перед удалением (и при удалении
+сущности). Работают там, где включены проверки безопасности коллекций (в редакторе; в плеере — `ZENGINE_JOBS_SAFETY=1`).
+Неверная сигнатура — ошибка при первом использовании типа. Это инструмент отладки, не игровой логики.
 
 `Baker<TAuthoring>` выполняется один раз, когда объект становится сущностью (или когда на него позже добавили
 компонент): `GetEntity()`, `AddComponent`, `AddBuffer`, `CreateAdditionalEntity`. `gameObject.ConvertToEntity()`
 превращает объект с детьми в обычные сущности (дети получают `Parent`, мировой `LocalToWorld` считает
 `LocalToWorldSystem`), а объект удаляет.
+
+**Сущности в редакторе.** В Play Hierarchy показывает миры ECS («World: Default World (N entities)») и их сущности
+без GameObject: имя из `SetName` или `Entity(index:version)`; сущности GameObject остаются строками объектов. В списке
+не больше 1000 сущностей на мир, остальные — строкой «… N more». Поиск `t:Тип` находит и объекты, и сущности с
+компонентом этого типа. Выбранная сущность показывает в Inspector свои компоненты только для чтения: поля
+структур, длину буфера, разделяемые и управляемые компоненты, выключенные включаемые помечены «(disabled)».
+Окно **Window → Entities → Systems** — дерево групп и систем мира в порядке обновления: флажок включения
+(`Enabled`), число сущностей в запросах системы, время последнего обновления (с вложенными системами) и
+`UpdateBefore`/`UpdateAfter`; у выбранной системы видны её запросы с числом сущностей. Данные редактор берёт у
+управляемого слоя раз в полсекунды.
 
 Замер (`bench_micro`, без графики, скрипты с оптимизацией Release, медиана трёх прогонов, время кадра сверх пустой
 сцены): 100 000 сущностей, которые двигает `IJobEntity` с `LocalToWorld`, — 0,42 мс; то же через `foreach` в главном
@@ -1442,7 +1475,7 @@ foreach (var (life, e) in SystemAPI.Query<RefRW<Lifetime>>().WithEntityAccess())
 сущности, которые двигает задание, с синхронизацией Transform в обе стороны — 1,6 мс; синхронизация 10 000 неподвижных
 объектов — 0,3 мс (30 нс на объект). С оптимизацией Debug (по умолчанию в редакторе) код систем медленнее в 3–5 раз.
 
-**Ограничения.** Нет подсцен и запекания в редакторе: бейкеры работают в Play. `EntityCommandBuffer` не подменяет временные сущности внутри данных компонентов. Перезагрузка кода в
+**Ограничения.** Нет подсцен и запекания в редакторе: бейкеры работают в Play. Перезагрузка кода в
 Play пересоздаёт миры: сущности без GameObject и данные, добавленные объектам через `AddComponentData`, теряются, а
 объекты с MonoBehaviour-компонентами и бейкерами связываются заново. С NativeAOT ECS не проверялся.
 

@@ -24,6 +24,7 @@ namespace ZEngine
     public abstract class AssetObject : Object
     {
         string m_name = "";
+        protected AssetObject() { id = NextManagedId(); }
         internal override bool Exists => true;
         public override string name { get => m_name; set => m_name = value ?? ""; }
     }

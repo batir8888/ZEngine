@@ -18,6 +18,7 @@ use zengine_ui::uitk::{
 use crate::app::EditorApp;
 use crate::form::{Form, Queue};
 use crate::host::DragPayload;
+use crate::panels::entities_window::{EcsRow, WorldRows, decode_row, entity_row, more_row, world_row};
 use crate::{gui, icons};
 
 const HIERARCHY_USS: &str = r#"
@@ -37,6 +38,9 @@ const HIERARCHY_USS: &str = r#"
 .hier-icon { width: 16px; height: 16px; flex-shrink: 0; margin-right: 3px; }
 .hier-toggle--visible { opacity: 1; }
 .hier-rename { position: absolute; }
+.hier-row--ecs .hier-name { color: #A9C8E6; }
+.hier-row--world .hier-name { -unity-font-style: bold; }
+.hier-row--more .hier-name { color: #7F7F7F; -unity-font-style: italic; }
 "#;
 
 /// Children of a Hierarchy row.
@@ -54,8 +58,10 @@ struct Shared {
     hidden: FastSet<ObjectId>,
     locked: FastSet<ObjectId>,
     hovered_row: u32,
-    /// The selection the tree shows.
-    last_selection: Vec<ObjectId>,
+    /// The selection the tree shows (row ids: scene objects and ECS rows).
+    last_selection: Vec<u64>,
+    /// The ECS worlds of Play mode and their listed entities (`EditorApp::entities_window`).
+    ecs: Vec<WorldRows>,
 }
 
 #[derive(Default)]
@@ -67,8 +73,10 @@ pub struct State {
     search: Option<Handle<TextField>>,
     empty: Option<Handle<Label>>,
     stage_bar: Option<Element>,
-    /// (structure version, scene path, filter) the rows were built for.
-    built: Option<(u64, String, String)>,
+    /// (structure version, scene path, filter, ECS rows) the rows were built for.
+    built: Option<(u64, String, String, u64)>,
+    /// ECS worlds the tree has shown this Play session (they open when they first appear).
+    seen_worlds: FastSet<String>,
     /// What the visible rows showed when they were last bound.
     rows_sig: u64,
     pending_create: bool,
@@ -81,8 +89,15 @@ pub struct State {
     queue: Queue<EditorApp>,
 }
 
+/// The row's id as the tree knows it (scene object or ECS row).
+fn row_raw(row: Element) -> u64 {
+    row.user_value("id").and_then(|v| v.as_u64()).unwrap_or(0)
+}
+
+/// The scene object of a row (0 for ECS rows).
 fn row_id(row: Element) -> ObjectId {
-    row.user_value("id").and_then(|v| v.as_u64()).unwrap_or(0) as ObjectId
+    let id = row_raw(row);
+    if decode_row(id).is_some() { 0 } else { id as ObjectId }
 }
 
 /// The Hierarchy row an element belongs to.
@@ -140,8 +155,48 @@ fn toggle_color(hover: bool, set: bool) -> Color {
     }
 }
 
-/// The rows of the tree: roots (without the prefab stage's light), children, or a flat list of search matches.
+/// The listed entities of a world, and a "more" row when the list is capped (or not read yet).
+fn world_entities(w: &WorldRows) -> Vec<u64> {
+    let mut rows: Vec<u64> = w.listed.iter().map(|e| entity_row(w.index, e.0, e.1)).collect();
+    if w.total > w.listed.len() {
+        rows.push(more_row(w.index));
+    }
+    rows
+}
+
+/// The text of an ECS row.
+fn ecs_label(worlds: &[WorldRows], row: EcsRow) -> String {
+    let world = |i: usize| worlds.iter().find(|w| w.index == i);
+    match row {
+        EcsRow::World(i) => world(i).map(|w| w.label()).unwrap_or_default(),
+        EcsRow::More(i) => world(i).map(|w| format!("\u{2026} {} more", w.total - w.listed.len())).unwrap_or_default(),
+        EcsRow::Entity { world: i, index, version } => world(i)
+            .and_then(|w| w.entity_label(index, version))
+            .map_or_else(|| format!("Entity({index})"), str::to_string),
+    }
+}
+
+/// Whether one of the object's components (or scripts) has this type name: the "t:Type" search.
+fn has_component_named(scene: &zengine_scene::Scene, id: ObjectId, name: &str) -> bool {
+    let Some(g) = scene.get(id) else { return false };
+    g.components().iter().any(|&c| {
+        scene.component(c).is_some_and(|e| e.data.type_name().eq_ignore_ascii_case(name))
+            || scene
+                .get_as::<zengine_scene::components::ScriptComponent>(c)
+                .is_some_and(|s| s.script_type.eq_ignore_ascii_case(name))
+    })
+}
+
+/// The rows of the tree: roots (without the prefab stage's light) and the ECS worlds of Play mode, children, or a
+/// flat list of search matches ("t:Type" matches component types).
 fn tree_children(weak: &Weak<Engine>, shared: &RefCell<Shared>, parent: u64) -> Vec<u64> {
+    if let Some(row) = decode_row(parent) {
+        let sh = shared.borrow();
+        return match row {
+            EcsRow::World(i) => sh.ecs.iter().find(|w| w.index == i).map(world_entities).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    }
     let Some(e) = weak.upgrade() else { return Vec::new() };
     let Ok(scene) = e.scene().try_borrow() else { return Vec::new() };
     let sh = shared.borrow();
@@ -150,15 +205,27 @@ fn tree_children(weak: &Weak<Engine>, shared: &RefCell<Shared>, parent: u64) -> 
             return Vec::new();
         }
         let f = sh.filter.to_ascii_lowercase();
-        return scene
+        let ty = f.strip_prefix("t:").map(str::trim);
+        let mut rows: Vec<u64> = scene
             .objects()
             .iter()
-            .filter(|&&id| scene.get(id).is_some_and(|g| g.name.to_ascii_lowercase().contains(&f)))
+            .filter(|&&id| match ty {
+                Some(t) => has_component_named(&scene, id, t),
+                None => scene.get(id).is_some_and(|g| g.name.to_ascii_lowercase().contains(&f)),
+            })
             .map(|&id| id as u64)
             .collect();
+        // The entities were listed with the same search.
+        for w in &sh.ecs {
+            rows.extend(world_entities(w));
+        }
+        return rows;
     }
     if parent == 0 {
-        return scene.roots().iter().filter(|&&r| sh.stage_light != Some(r)).map(|&r| r as u64).collect();
+        let mut rows: Vec<u64> =
+            scene.roots().iter().filter(|&&r| sh.stage_light != Some(r)).map(|&r| r as u64).collect();
+        rows.extend(sh.ecs.iter().map(|w| world_row(w.index)));
+        return rows;
     }
     let id = parent as ObjectId;
     if !scene.is_alive(id) {
@@ -259,6 +326,11 @@ impl EditorApp {
         {
             let weak = weak.clone();
             tree.set_parent_of(move |id| {
+                match decode_row(id) {
+                    Some(EcsRow::World(_)) => return 0,
+                    Some(EcsRow::More(w) | EcsRow::Entity { world: w, .. }) => return world_row(w),
+                    None => {}
+                }
                 let Some(e) = weak.upgrade() else { return 0 };
                 let Ok(scene) = e.scene().try_borrow() else { return 0 };
                 let id = id as ObjectId;
@@ -276,6 +348,19 @@ impl EditorApp {
             let (weak, shared) = (weak.clone(), shared.clone());
             tree.set_bind_item(move |row, id, _| {
                 row.set_user_value("id", id);
+                let ecs = decode_row(id);
+                row.enable_class("hier-row--ecs", ecs.is_some());
+                row.enable_class("hier-row--world", matches!(ecs, Some(EcsRow::World(_))));
+                row.enable_class("hier-row--more", matches!(ecs, Some(EcsRow::More(_))));
+                if let Some(r) = ecs {
+                    row.child_at(ROW_NAME).set_text(&ecs_label(&shared.borrow().ecs, r));
+                    row.child_at(ROW_ICON).mark_dirty_repaint();
+                    row.enable_class("hier-row--inactive", false);
+                    row.enable_class("hier-row--prefab", false);
+                    row.child_at(ROW_EYE).enable_class("hier-toggle--visible", false);
+                    row.child_at(ROW_PICK).enable_class("hier-toggle--visible", false);
+                    return;
+                }
                 let Some(e) = weak.upgrade() else { return };
                 let Ok(scene) = e.scene().try_borrow() else { return };
                 let id = id as ObjectId;
@@ -296,21 +381,36 @@ impl EditorApp {
             tree.set_on_selection_changed(move |ids| {
                 // The most recently added id becomes the primary selection.
                 let mut sh = shared.borrow_mut();
-                let mut primary: ObjectId = 0;
+                let mut primary: u64 = 0;
                 for &id in ids {
-                    if !sh.last_selection.contains(&(id as ObjectId)) {
-                        primary = id as ObjectId;
+                    if !sh.last_selection.contains(&id) {
+                        primary = id;
                     }
                 }
                 if primary == 0 && !ids.is_empty() {
-                    primary = ids[0] as ObjectId;
+                    primary = ids[0];
                 }
-                let extra: Vec<ObjectId> = ids.iter().map(|&i| i as ObjectId).filter(|&i| i != primary).collect();
-                sh.last_selection = ids.iter().map(|&i| i as ObjectId).collect();
-                q.push(move |a: &mut EditorApp| {
-                    a.selected = primary;
-                    a.selected_asset.clear();
-                    a.extra_selection = extra;
+                sh.last_selection = ids.to_vec();
+                // An entity row selects the entity for the Inspector; world and "more" rows select nothing.
+                let ecs = decode_row(primary);
+                let extra: Vec<ObjectId> =
+                    ids.iter().filter(|&&i| i != primary && decode_row(i).is_none()).map(|&i| i as ObjectId).collect();
+                q.push(move |a: &mut EditorApp| match ecs {
+                    Some(EcsRow::Entity { world, index, version }) => {
+                        let e = a.entity_of_row(world, index, version);
+                        a.select_entity(e);
+                    }
+                    Some(_) => {
+                        a.select_entity(None);
+                        a.selected = 0;
+                        a.extra_selection.clear();
+                    }
+                    None => {
+                        a.select_entity(None);
+                        a.selected = primary as ObjectId;
+                        a.selected_asset.clear();
+                        a.extra_selection = extra;
+                    }
                 });
             });
         }
@@ -321,11 +421,12 @@ impl EditorApp {
         {
             let (shared, q) = (shared.clone(), q.clone());
             tree.register_callback(EventType::ContextClick, move |e| match row_of(e.target) {
+                Some(row) if decode_row(row_raw(row)).is_some() => {}
                 Some(row) => {
                     let id = row_id(row);
-                    let selected = shared.borrow().last_selection.contains(&id);
+                    let selected = shared.borrow().last_selection.contains(&(id as u64));
                     if !selected {
-                        shared.borrow_mut().last_selection = vec![id];
+                        shared.borrow_mut().last_selection = vec![id as u64];
                         tree.set_selected_ids(&[id as u64], false);
                     }
                     q.push(move |a: &mut EditorApp| {
@@ -379,6 +480,7 @@ impl EditorApp {
         ) else {
             return;
         };
+        self.sync_hierarchy_ecs(tree);
         {
             let mut sh = self.hierarchy_uitk.shared.borrow_mut();
             sh.filter = self.hierarchy_uitk.filter.clone();
@@ -402,7 +504,9 @@ impl EditorApp {
         // (name, active state, prefab link, the Scene view flags, the hovered row, scrolling).
         let key = {
             let scene = self.scene();
-            (scene.structure_version(), scene.path.clone(), self.hierarchy_uitk.filter.clone())
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.hierarchy_uitk.shared.borrow().ecs.hash(&mut h);
+            (scene.structure_version(), scene.path.clone(), self.hierarchy_uitk.filter.clone(), h.finish())
         };
         if self.hierarchy_uitk.built.as_ref() != Some(&key) {
             self.hierarchy_uitk.built = Some(key);
@@ -426,8 +530,11 @@ impl EditorApp {
             let rows = tree.rows();
             let scene = self.scene();
             for r in rows.iter().skip(first).take(count) {
+                r.id.hash(&mut h);
+                if decode_row(r.id).is_some() {
+                    continue;
+                }
                 let id = r.id as ObjectId;
-                id.hash(&mut h);
                 if let Some(g) = scene.get(id) {
                     g.name.hash(&mut h);
                     (
@@ -448,11 +555,14 @@ impl EditorApp {
         }
 
         // Selection made elsewhere (Scene view, scripts): reflect it, reveal and scroll to the primary object.
-        let mut want: Vec<ObjectId> = Vec::new();
+        let mut want: Vec<u64> = Vec::new();
         if self.selected != 0 {
-            want.push(self.selected);
+            want.push(self.selected as u64);
         }
-        want.extend(self.extra_selection.iter().copied());
+        want.extend(self.extra_selection.iter().map(|&i| i as u64));
+        if let Some(e) = self.entities_window.selected {
+            want.push(entity_row(e.world, e.index, e.version));
+        }
         let mut have = self.hierarchy_uitk.shared.borrow().last_selection.clone();
         want.sort_unstable();
         have.sort_unstable();
@@ -460,20 +570,47 @@ impl EditorApp {
             if self.selected != 0 {
                 tree.expand_to(self.selected as u64);
             }
-            let ids: Vec<u64> = want.iter().map(|&i| i as u64).collect();
-            tree.set_selected_ids(&ids, false);
+            tree.set_selected_ids(&want, false);
             if self.selected != 0 {
                 tree.scroll_to_id(self.selected as u64);
             }
             self.hierarchy_uitk.shared.borrow_mut().last_selection = want;
         }
-        let order: Vec<ObjectId> = tree.rows().iter().map(|r| r.id as ObjectId).collect();
+        let order: Vec<ObjectId> =
+            tree.rows().iter().filter(|r| decode_row(r.id).is_none()).map(|r| r.id as ObjectId).collect();
         self.hierarchy_order_prev = order.clone();
         self.hierarchy_order = order;
 
         // Rename in place: a text field over the row (F2, context menu "Rename").
         if self.renaming_object != 0 && self.hierarchy_uitk.renaming != self.renaming_object {
             self.start_hierarchy_rename(tree);
+        }
+    }
+
+    /// Play mode's ECS worlds: re-reads them (the entities of the open world nodes, or all matches of the search),
+    /// opens worlds the first time they show, and drops the entity selection when an object or asset is selected.
+    fn sync_hierarchy_ecs(&mut self, tree: Handle<TreeView>) {
+        if self.entities_window.selected.is_some() && (self.selected != 0 || !self.selected_asset.is_empty()) {
+            self.select_entity(None);
+        }
+        let filter = self.hierarchy_uitk.filter.trim().to_string();
+        self.refresh_ecs_worlds(&filter, &|w| tree.is_expanded(world_row(w)), false);
+        let mut opened = false;
+        for w in &self.entities_window.worlds {
+            if self.hierarchy_uitk.seen_worlds.insert(w.name.clone()) {
+                tree.set_expanded(world_row(w.index), true);
+                opened = true;
+            }
+        }
+        if opened {
+            self.refresh_ecs_worlds(&filter, &|w| tree.is_expanded(world_row(w)), true);
+        }
+        if self.entities_window.worlds.is_empty() {
+            self.hierarchy_uitk.seen_worlds.clear();
+        }
+        let mut sh = self.hierarchy_uitk.shared.borrow_mut();
+        if sh.ecs != self.entities_window.worlds {
+            sh.ecs = self.entities_window.worlds.clone();
         }
     }
 
@@ -572,6 +709,12 @@ fn make_row(weak: &Weak<Engine>, shared: &Rc<RefCell<Shared>>, q: &Queue<EditorA
     {
         let weak = weak.clone();
         icon.set_generate_visual_content(move |p, rc| {
+            match decode_row(row_raw(r)) {
+                Some(EcsRow::World(_)) => return icons::draw(p, rc, icons::Id::Scene, icons::DEFAULT_TINT),
+                Some(EcsRow::Entity { .. }) => return icons::draw(p, rc, icons::Id::Component, icons::DEFAULT_TINT),
+                Some(EcsRow::More(_)) => return,
+                None => {}
+            }
             let Some(e) = weak.upgrade() else { return };
             let Ok(scene) = e.scene().try_borrow() else { return };
             let id = row_id(r);
@@ -600,7 +743,7 @@ fn make_row(weak: &Weak<Engine>, shared: &Rc<RefCell<Shared>>, q: &Queue<EditorA
     for (el, is_eye) in [(eye, true), (pick, false)] {
         let (q, shared) = (q.clone(), shared.clone());
         el.register_callback(EventType::PointerDown, move |e| {
-            if e.button != 0 {
+            if e.button != 0 || decode_row(row_raw(r)).is_some() {
                 return;
             }
             e.stop_propagation();

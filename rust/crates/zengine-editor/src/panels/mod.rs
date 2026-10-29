@@ -15,6 +15,7 @@ pub mod dev_tools_uitk;
 pub mod diagnostics_uitk;
 pub mod dialogs_uitk;
 pub mod editor_scripting;
+pub mod entities_window;
 pub mod frame_debugger;
 pub mod hierarchy_uitk;
 pub mod input_actions_editor;

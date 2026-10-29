@@ -22,6 +22,8 @@ namespace ZEngine.Entities
         public int SizeInChunk;     // bytes per entity in the chunk (0 for tags and managed components)
         public int ElementSize;     // buffers: bytes per element
         public bool Enableable;     // IEnableableComponent (data, tag or buffer)
+        public bool Companion;      // CompanionComponent<T>
+        public RawDebugCallback? OnAdded, OnRemoved;   // IDebugOnAdded / IDebugOnRemoved
     }
 
     // Component types by index. Indices are handed out on first use and stay valid for the process, except that the
@@ -94,6 +96,9 @@ namespace ZEngine.Entities
                     throw new ArgumentException($"{type.Name}: only component structs and buffer elements can be enableable");
                 info.Enableable = true;
             }
+            info.Companion = type.IsGenericType && type.GetGenericTypeDefinition() == typeof(CompanionComponent<>);
+            info.OnAdded = DebugCallbacks.Find(type, info.Kind, typeof(IDebugOnAdded), "OnAdded");
+            info.OnRemoved = DebugCallbacks.Find(type, info.Kind, typeof(IDebugOnRemoved), "OnRemoved");
 
             if (s_count == s_infos.Length)
             {
@@ -127,7 +132,7 @@ namespace ZEngine.Entities
                     ComponentTypeInfo? info = s_infos[i];
                     if (info == null || info.Type.Assembly == engine || !info.Type.Assembly.IsCollectible) continue;
                     s_byType.Remove(info.Type);
-                    s_infos[i] = new ComponentTypeInfo { Index = i, Type = typeof(UnloadedComponent), Kind = info.Kind, SizeInChunk = info.SizeInChunk, ElementSize = info.ElementSize, Enableable = info.Enableable };
+                    s_infos[i] = new ComponentTypeInfo { Index = i, Type = typeof(UnloadedComponent), Kind = info.Kind, SizeInChunk = info.SizeInChunk, ElementSize = info.ElementSize, Enableable = info.Enableable, Companion = info.Companion };
                 }
             }
         }

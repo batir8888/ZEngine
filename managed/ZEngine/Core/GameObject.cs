@@ -259,7 +259,9 @@ namespace ZEngine
             }
             uint comp;
             fixed (byte* n = Native.Id(native)) comp = Native.Api.GoAddComponent(id, n);
-            return Component.FromId(comp) ?? throw new InvalidOperationException($"Failed to add {native}");
+            Component added = Component.FromId(comp) ?? throw new InvalidOperationException($"Failed to add {native}");
+            Entities.Companions.OnComponentAdded(this, added);
+            return added;
         }
 
         // ---- static helpers --------------------------------------------------------

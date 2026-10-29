@@ -188,6 +188,7 @@ pub struct ShowFlags {
     pub physics_debugger: bool,
     pub frame_debugger: bool,
     pub memory_profiler: bool,
+    pub entity_systems: bool,
     pub vcs: bool,
     pub packages: bool,
     pub navigation: bool,
@@ -224,6 +225,7 @@ impl Default for ShowFlags {
             physics_debugger: false,
             frame_debugger: false,
             memory_profiler: false,
+            entity_systems: false,
             vcs: false,
             packages: false,
             navigation: false,
@@ -705,6 +707,7 @@ pub struct EditorApp {
     pub test_runner_window: panels::test_runner_window::State,
     pub profiler_window: panels::profiler_window::State,
     pub memory_profiler: panels::memory_profiler::State,
+    pub entities_window: panels::entities_window::State,
     pub frame_debugger: panels::frame_debugger::State,
     pub lighting_window: panels::lighting_window::State,
     pub ui_editor: panels::ui_editor::State,
@@ -873,6 +876,7 @@ impl EditorApp {
             test_runner_window: Default::default(),
             profiler_window: Default::default(),
             memory_profiler: Default::default(),
+            entities_window: Default::default(),
             frame_debugger: Default::default(),
             lighting_window: Default::default(),
             ui_editor: Default::default(),
@@ -1810,6 +1814,9 @@ impl EditorApp {
         }
         if self.show.memory_profiler {
             self.draw_memory_profiler();
+        }
+        if self.show.entity_systems {
+            self.draw_entity_systems();
         }
         self.vcs_tick();
         if self.show.vcs {

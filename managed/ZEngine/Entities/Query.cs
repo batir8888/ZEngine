@@ -170,13 +170,18 @@ namespace ZEngine.Entities
             fixed (int* absent = _absent) Insert(absent, ref _absentCount, type);
         }
 
-        public EntityQueryData Resolve(EntityManager m)
+        // `record`: the query is one the running system iterates (the editor's Systems window lists it); job
+        // dependencies, which add the job's lookups, are not.
+        public EntityQueryData Resolve(EntityManager m, bool record = true)
         {
+            EntityQueryData data;
             fixed (int* all = _all, any = _any, none = _none, w = _write, present = _present, disabled = _disabled, absent = _absent)
-                return m.GetOrCreateQueryData(new ReadOnlySpan<int>(all, _allCount), new ReadOnlySpan<int>(any, _anyCount),
+                data = m.GetOrCreateQueryData(new ReadOnlySpan<int>(all, _allCount), new ReadOnlySpan<int>(any, _anyCount),
                                               new ReadOnlySpan<int>(none, _noneCount), new ReadOnlySpan<int>(w, _writeCount), Options,
                                               new ReadOnlySpan<int>(present, _presentCount), new ReadOnlySpan<int>(disabled, _disabledCount),
                                               new ReadOnlySpan<int>(absent, _absentCount));
+            if (record && SystemState.Current is { } s && s.EntityManager == m) (s._usedQueries ??= new HashSet<EntityQueryData>()).Add(data);
+            return data;
         }
     }
 
@@ -226,7 +231,7 @@ namespace ZEngine.Entities
         internal static JobHandle Track(EntityManager m, in QueryBuilderState access, JobHandle input, Func<JobHandle, JobHandle> schedule)
         {
             QueryBuilderState q = access;
-            EntityQueryData deps = q.Resolve(m);
+            EntityQueryData deps = q.Resolve(m, false);
             SystemState? system = SystemState.Current;
             if (system != null) input = JobHandle.CombineDependencies(input, system.Dependency);
             JobHandle after = m._deps.GetDependency(deps.Reads, deps.Writes, input);
@@ -243,7 +248,7 @@ namespace ZEngine.Entities
         internal static void BeforeRun(EntityManager m, in QueryBuilderState access)
         {
             QueryBuilderState q = access;
-            m.CompleteForMainThread(q.Resolve(m));
+            m.CompleteForMainThread(q.Resolve(m, false));
         }
     }
 

@@ -328,6 +328,8 @@ impl EditorApp {
                 0.0,
             );
             self.draw_uitk_inspector();
+        } else if self.entities_window.selected.is_some() {
+            self.draw_entity_inspector();
         } else if !self.selected_asset.is_empty() {
             // Asset inspectors build UI Toolkit elements (ImTk) in a scrolling panel.
             self.toolkit_panel(
