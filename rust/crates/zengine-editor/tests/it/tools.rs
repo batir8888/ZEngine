@@ -524,6 +524,26 @@ fn player_build_copies_the_game_incrementally() {
     assert_eq!(r.platform, "WebGL");
     assert!(r.steps.iter().any(|s| s.0 == "Pack web"));
     assert_eq!(app.build_pipeline.last_build_exe, web_out.join("index.html"));
+    // Build And Run serves the folder: the page, the module as application/wasm (instantiateStreaming needs it),
+    // nothing outside the folder.
+    let url = zengine_editor::panels::web_server::serve(&web_out).unwrap();
+    let addr = url.trim_start_matches("http://").trim_end_matches('/').to_owned();
+    let get = |path: &str| {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        text
+    };
+    let page = get("/");
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("A &lt;Web&gt; Game"), "{page}");
+    let wasm = get("/zengine_player.wasm");
+    assert!(wasm.starts_with("HTTP/1.1 200") && wasm.contains("Content-Type: application/wasm"), "{wasm}");
+    assert!(wasm.ends_with("\r\n\r\nwasm"), "{wasm}");
+    assert!(get("/../Cargo.toml").starts_with("HTTP/1.1 403"));
+    assert!(get("/nope.js").starts_with("HTTP/1.1 404"));
     app.shutdown();
 }
 
