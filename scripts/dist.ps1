@@ -10,7 +10,8 @@
 #   dxc/            the shader compiler (from rust/.dxc, see scripts/fetch-dxc.ps1)
 #   players/<rid>/  with -Players: the player, .NET runtime and shader compiler of another OS, for building games
 #                   for it from this editor (scripts/players.ps1)
-#   players/web/    with -Players web: the browser player (zengine-player.js, zengine_player.wasm) for web builds
+#   players/web/    with -Players web: the browser players for web builds (zengine-player.js, zengine_player.wasm;
+#                   dotnet/_framework/, the one with .NET for games with C# scripts)
 param(
     [ValidateSet("Release", "Debug")][string]$Config = "Release",
     [string]$Prefix = "",

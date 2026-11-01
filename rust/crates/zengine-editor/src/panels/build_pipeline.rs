@@ -1197,6 +1197,13 @@ impl EditorApp {
             );
         }
         let mut aot_scripts = Vec::new();
+        if web && !web_scripts && e.script_assembly_path().exists() {
+            r.warnings.push(
+                "The editor's .NET runtime is not running: the web build takes the player without .NET and runs \
+                 without its C# scripts"
+                    .into(),
+            );
+        }
         if e.script_assembly_path().exists() && e.scripts().ready() {
             let scripts_out =
                 if aot { aot_dir.join("ScriptAssemblies") } else { out_dir.join("Library").join("ScriptAssemblies") };

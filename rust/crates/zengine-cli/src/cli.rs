@@ -301,7 +301,7 @@ pub struct BuildArgs {
 pub enum BuildTarget {
     Windows,
     Linux,
-    /// WebGL 2 in the browser (WebAssembly; C# scripts do not run there yet)
+    /// WebGL 2 in the browser (WebAssembly; C# scripts on the Mono interpreter)
     Web,
 }
 
