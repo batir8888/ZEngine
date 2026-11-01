@@ -1,4 +1,4 @@
-# Usage: scripts/players.ps1 -Rid linux-x64|win-x64 [-Prefix <folder>] [-Config Release|Debug]
+# Usage: scripts/players.ps1 -Rid linux-x64|win-x64|web [-Prefix <folder>] [-Config Release|Debug]
 # Lays out <Prefix>/players/<rid>/ (default: dist/players/<rid>/): what the editor needs to build games for that OS
 # from this one (see "Сборка под другую ОС" in README.md):
 #   zengine-player(.exe)   the player of that OS
@@ -10,8 +10,11 @@
 #                          pip install ziglang), against glibc 2.28 and link stubs of libasound.so.2 and libudev.so.1
 #                          (the real libraries are loaded on the Linux machine)
 #   win-x64 on Linux       the x86_64-pc-windows-gnu target with mingw-w64 (x86_64-w64-mingw32-gcc)
+# -Rid web lays out players/web/ instead: zengine-player.js and zengine_player.wasm, the player for browsers
+# (wasm32-unknown-emscripten with the Emscripten SDK of rust/.emsdk, see scripts/fetch-emsdk.ps1); web builds need
+# no .NET runtime or shader compiler.
 param(
-    [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64")][string]$Rid,
+    [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64", "web")][string]$Rid,
     [string]$Prefix = "",
     [ValidateSet("Release", "Debug")][string]$Config = "Release"
 )
@@ -24,6 +27,36 @@ $hostRid = if ($isWin) { "win-x64" } else { "linux-x64" }
 $out = Join-Path (Join-Path $Prefix "players") $Rid
 $exe = if ($Rid -eq "win-x64") { "zengine-player.exe" } else { "zengine-player" }
 $targetDir = if ($Config -eq "Release") { "dist" } else { "debug" }
+
+if ($Rid -eq "web") {
+    $emsdk = Join-Path $root "rust/.emsdk"
+    if (-not (Test-Path (Join-Path $emsdk "upstream/emscripten/emcc.bat"))) {
+        throw "The Emscripten SDK is not in rust/.emsdk: run scripts/fetch-emsdk.ps1"
+    }
+    $node = Get-ChildItem (Join-Path $emsdk "node") -Directory | Select-Object -First 1
+    $python = Get-ChildItem (Join-Path $emsdk "python") -Directory | Select-Object -First 1
+    $env:EMSDK = $emsdk
+    $env:PATH = (@((Join-Path $emsdk "upstream/emscripten"), (Join-Path $node.FullName "bin"), $python.FullName) -join
+        [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
+    $triple = "wasm32-unknown-emscripten"
+    Write-Host "=== Web player ($triple)"
+    Push-Location (Join-Path $root "rust")
+    try {
+        & rustup target add $triple
+        if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
+        $cargoArgs = @("build", "-p", "zengine-player", "--target", $triple)
+        if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    } finally { Pop-Location }
+    New-Item -ItemType Directory -Force $out | Out-Null
+    foreach ($f in @("zengine-player.js", "zengine_player.wasm")) {
+        Copy-Item -Force (Join-Path $root "rust/target/$triple/$targetDir/$f") (Join-Path $out $f)
+    }
+    Write-Host ""
+    Write-Host "players/web ready: $out"
+    return
+}
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-players-" + [Guid]::NewGuid())
 New-Item -ItemType Directory -Force $tmp, $out | Out-Null
 

@@ -28,6 +28,23 @@ fn timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()
 }
 
+/// Web builds: the browser reports traps in its console; panics still write a report.
+#[cfg(target_os = "emscripten")]
+mod native {
+    use std::path::Path;
+
+    pub type Exception = i32;
+    pub const NO_EXCEPTION: Exception = 0;
+
+    pub fn install() {}
+
+    pub fn describe(_: Exception) -> String {
+        String::new()
+    }
+
+    pub fn write_minidump(_: &Path, _: Exception) {}
+}
+
 /// Installs the process-wide handlers. Reports go to `dir` (created on demand); `app` names the program.
 /// `last_chance` runs inside the handler before the process ends, e.g. to back up unsaved work.
 pub fn install_crash_handler(dir: &Path, app: &str, last_chance: Option<fn()>) {
@@ -235,7 +252,7 @@ mod native {
 /// it). The handler runs on an alternate stack so a stack overflow is reported too. It writes with write(2) to paths
 /// built in fixed buffers from what `install` prepared; the parts that are not async-signal-safe (the log tail and
 /// the last-chance callback) come last, under an alarm so a lock held by the crashed code cannot hang the process.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 mod native {
     use std::ffi::{c_char, c_int, c_void};
     use std::fmt::{self, Write};

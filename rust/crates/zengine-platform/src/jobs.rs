@@ -39,7 +39,8 @@ impl JobSystem {
 
     fn new() -> JobSystem {
         let hw = thread::available_parallelism().map_or(2, |n| n.get()).max(2);
-        let n = (hw - 1).min(15); // the main thread works too (parallel_for)
+        // Web builds have no threads: every job runs on the calling thread.
+        let n = if cfg!(target_os = "emscripten") { 0 } else { (hw - 1).min(15) }; // the main thread works too
         let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() });
         for i in 0..n {
             let q = queue.clone();
@@ -56,6 +57,10 @@ impl JobSystem {
     }
 
     pub fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        if self.workers == 0 {
+            job();
+            return;
+        }
         lock(&self.queue.jobs).push_back(Box::new(job));
         self.queue.wake.notify_one();
     }

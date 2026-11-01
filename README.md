@@ -122,6 +122,27 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 скриптов (`List<Item>`, `NativeArray<float>`…) директивы `rd.xml`, а Jobs и Burst обходятся без генерации кода.
 Отличия от CoreCLR: нет `zengine scripts eval` в плеере и горячей перезагрузки скриптов (в собранной игре её и так нет).
 
+#### Веб-сборки
+
+Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера с WebGL 2: `index.html`,
+`zengine-player.js`, `zengine_player.wasm` и `game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные под WebGL).
+Страницу нужно открывать с HTTP-сервера, не через `file://`: Build And Run сам раздаёт папку сборки на `127.0.0.1` и
+открывает её в браузере по умолчанию, для публикации подойдёт любой статический хостинг (MIME `application/wasm` для
+`.wasm`). Звук запускается после первого клика или нажатия клавиши — так требуют браузеры.
+
+Плеер для браузера редактор берёт из `players\web\`. Его собирает Emscripten SDK 3.1.56 (та же версия, что у .NET
+browser-wasm):
+
+```bat
+powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1      rem Emscripten SDK в rust\.emsdk
+powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web  rem или scripts\dist.ps1 -Players web
+```
+
+Ограничения первой версии: нет скриптов C# (сцена, физика, анимация, UI и звук работают без них; сборка со
+скриптами предупреждает), теней, пробников отражений, compute-шейдеров и VFX Graph; нет HTTP-запросов, геймпадов
+и буфера обмена; потоков нет — задачи и декодирование звука идут на основном потоке. Модуль wasm пока не
+оптимизируется `wasm-opt`.
+
 Профили cargo (`rust\Cargo.toml`, линкер — `rust\.cargo\config.toml`):
 
 | Профиль | Для чего | Настройки |

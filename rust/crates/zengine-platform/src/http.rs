@@ -2,9 +2,11 @@
 //! worker thread; the game polls it. Scripts use ZEngine.Networking.WebRequest.
 
 use std::collections::HashMap;
+#[cfg(not(target_os = "emscripten"))]
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+#[cfg(not(target_os = "emscripten"))]
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -100,6 +102,13 @@ pub fn begin(spec: HttpRequestSpec) -> i32 {
         t.1.insert(id, r.clone());
         id
     };
+    // Web builds have no threads (and no HTTP client yet): the request completes right away.
+    #[cfg(target_os = "emscripten")]
+    {
+        let res = run(&spec, &r);
+        *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
+    }
+    #[cfg(not(target_os = "emscripten"))]
     std::thread::Builder::new()
         .name(format!("zengine-http-{id}"))
         .spawn(move || {
@@ -207,6 +216,12 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(target_os = "emscripten")]
+fn run_http(_: &HttpRequestSpec, url: &str, _: &Request) -> HttpResponse {
+    fail(HttpResultKind::ConnectionError, format!("HTTP requests are not supported in web builds yet: {url}"))
+}
+
+#[cfg(not(target_os = "emscripten"))]
 fn run_http(spec: &HttpRequestSpec, url: &str, r: &Request) -> HttpResponse {
     let mut cfg = ureq::Agent::config_builder().http_status_as_error(false).max_redirects(if spec.follow_redirects {
         10

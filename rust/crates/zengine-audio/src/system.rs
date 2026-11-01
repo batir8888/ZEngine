@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[cfg(not(target_os = "emscripten"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "emscripten"))]
 use cpal::{FromSample, SampleFormat, SizedSample};
 use zengine_assets::AssetDatabase;
 use zengine_core::{Json, ObjectId, files, log_warn};
@@ -29,6 +31,11 @@ use crate::graph::{Command, EffectParams, Garbage, Graph, Renderer, Source, Voic
 use crate::mixer::{AudioImportSettings, AudioMixerAsset, LoadType, atoi, db_to_linear};
 use crate::ring::{Consumer, Producer, ring};
 use crate::stream::{self, PREFILL_SECONDS, StreamFeed, StreamHost, Streamer};
+#[cfg(target_os = "emscripten")]
+use crate::web::{Stream as OutputStream, open_device, start_stream};
+
+#[cfg(not(target_os = "emscripten"))]
+type OutputStream = cpal::Stream;
 
 /// Output rate of the headless graph (and its channel count is always 2).
 const HEADLESS_RATE: u32 = 48000;
@@ -41,6 +48,7 @@ const INITIAL_SLOTS: usize = 64;
 /// Commands (and returned objects) in flight between the main thread and the callback; more wait on this side.
 const QUEUE_SIZE: usize = 1024;
 /// Frames the callback renders at a time when the device does not fix its buffer size (larger buffers are split).
+#[cfg(not(target_os = "emscripten"))]
 const CALLBACK_FRAMES: usize = 4096;
 /// Frames rendered per streaming refill in headless mode.
 const HEADLESS_CHUNK: usize = 1024;
@@ -50,7 +58,7 @@ const DEFAULT_ZONE: [f32; 3] = [0.0, 0.6, 0.5];
 /// Main-thread end of the running engine.
 struct Output {
     /// The device stream (None when headless). Dropped first: it stops the callback, which owns the graph.
-    _stream: Option<cpal::Stream>,
+    _stream: Option<OutputStream>,
     /// Headless: the callback side, run by `read_frames`.
     renderer: Option<Renderer>,
     sample_rate: u32,
@@ -187,6 +195,7 @@ fn group_list(graph: &Graph) -> Vec<(String, f32)> {
 
 /// The device callback: commands, render, conversion. Never locks, allocates or frees (the scratch buffer is
 /// allocated here, larger device buffers are rendered in parts).
+#[cfg(not(target_os = "emscripten"))]
 fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -222,6 +231,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
 }
 
 /// The default output device and its configuration (the graph runs at its rate).
+#[cfg(not(target_os = "emscripten"))]
 fn open_device() -> Option<(cpal::Device, cpal::StreamConfig, SampleFormat)> {
     let device = cpal::default_host().default_output_device()?;
     let config = device.default_output_config().ok()?;
@@ -229,6 +239,7 @@ fn open_device() -> Option<(cpal::Device, cpal::StreamConfig, SampleFormat)> {
     Some((device, config.into(), format))
 }
 
+#[cfg(not(target_os = "emscripten"))]
 fn start_stream(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -381,6 +392,8 @@ impl AudioSystem {
         let renderer = Renderer::new(Box::new(graph), command_rx, garbage_tx);
         let (stream, renderer, streams) = match device {
             Some((device, config, format)) => match start_stream(&device, config, format, renderer) {
+                // Web builds have no threads: the streams are filled every frame (see `update`).
+                Some(s) if cfg!(target_os = "emscripten") => (Some(s), None, StreamHost::Inline(Streamer::default())),
                 Some(s) => (Some(s), None, StreamHost::worker()),
                 None => return self.start_failed(),
             },
@@ -649,22 +662,27 @@ impl AudioSystem {
         }
         let next = AtomicUsize::new(0);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
-        let results: Vec<(usize, Option<Pcm>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((file, mono, _)) = jobs.get(i) else { break };
-                            out.push((i, decode_file(file, *mono)));
-                        }
-                        out
+        // Web builds have no threads: one clip after the other.
+        let results: Vec<(usize, Option<Pcm>)> = if cfg!(target_os = "emscripten") {
+            jobs.iter().enumerate().map(|(i, (file, mono, _))| (i, decode_file(file, *mono))).collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let Some((file, mono, _)) = jobs.get(i) else { break };
+                                out.push((i, decode_file(file, *mono)));
+                            }
+                            out
+                        })
                     })
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        });
+                    .collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
         for (i, pcm) in results {
             if let Some(pcm) = pcm {
                 self.pcm_cache.insert(jobs[i].2.clone(), Arc::new(pcm));
@@ -800,6 +818,9 @@ impl AudioSystem {
     pub fn update(&mut self, scene: &Scene) {
         let Some(out) = &mut self.output else { return };
         out.flush();
+        if cfg!(target_os = "emscripten") {
+            out.streams.pump();
+        }
         let now = Instant::now();
         let dt = (now - self.last_update).as_secs_f32().clamp(1e-4, 0.25);
         self.last_update = now;

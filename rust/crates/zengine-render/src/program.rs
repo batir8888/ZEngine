@@ -394,7 +394,13 @@ pub fn compile_cached_reflect(source: &str, entry: &str, stage: Stage, defines: 
     cached(source, entry, stage, defines, true)
 }
 
+/// Defines the stages of web builds compile with (WebGL 2: no cube map arrays, so no reflection probes); a web
+/// player adds them to every stage, and the editor precompiles web builds with them.
+pub const WEB_DEFINES: [&str; 1] = ["ZENGINE_WEBGL=1"];
+
 fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> Result<Vec<u32>, String> {
+    #[cfg(target_os = "emscripten")]
+    let defines = &[defines, &WEB_DEFINES.map(str::to_owned)].concat();
     let name = cache_name(source, entry, stage, defines, reflect);
     let shipped = SHIPPED.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(words) = shipped.iter().find_map(|d| read_spirv(&d.join(&name))) {

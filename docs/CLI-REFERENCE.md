@@ -192,7 +192,7 @@ mode: batch · writes the project
 |---|---|---|
 | `--out <DIR>` |  | Output folder (default: the Build Settings folder, else Build/<ProductName>) |
 | `--development` |  | Development build, whatever the Build Settings say |
-| `--target <TARGET>` | windows \| linux | Target platform instead of the Build Settings one (another OS needs the editor's players/<rid>/: `build targets`) |
+| `--target <TARGET>` | windows \| linux \| web | Target platform instead of the Build Settings one (another OS needs the editor's players/<rid>/: `build targets`) |
 | `--backend <BACKEND>` | coreclr \| aot | Scripting backend instead of the Build Settings one (aot: NativeAOT, for this machine's OS only) |
 | `--server` |  | Dedicated server build (no window, renderer or audio; textures, audio and fonts left out) |
 

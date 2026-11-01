@@ -68,7 +68,9 @@ Texture2DArray<float> localShadowMap : register(t18);   // spot and point light 
 Texture2DArray<float> shadowMapRaw : register(t25);
 Texture2DArray<float> localShadowMapRaw : register(t26);
 SamplerState samRaw : register(s5);
+#ifndef ZENGINE_WEBGL   // WebGL 2 has no cube map arrays: web builds draw no reflection probes
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
+#endif
 Texture3D giR : register(t21);                          // light probes per channel: constant, normal x, y, z
 Texture3D giG : register(t22);
 Texture3D giB : register(t23);
@@ -163,6 +165,9 @@ float SampleCascade(int c, float3 wpos, float3 N) {
 // Directional shadow: the cascade covering the view depth, blended into the next one (or faded out at the shadow
 // distance) over the last part of its range.
 float SampleShadow(float3 wpos, float3 N) {
+#ifdef ZENGINE_WEBGL   // the GL renderer draws no shadow maps; the filter taps would only slow shader compiles
+    return 1.0;
+#else
     int count = (int)cascadeParams.x;
     if (count <= 1) return SampleCascade(0, wpos, N);
     float d = dot(wpos - cameraPos.xyz, cameraFwd.xyz);
@@ -178,6 +183,7 @@ float SampleShadow(float3 wpos, float3 N) {
         return s;
     }
     return 1.0;
+#endif
 }
 
 // Cube face (+X -X +Y -Y +Z -Z) a direction falls on.
@@ -214,6 +220,9 @@ float SoftLocal(int slice, float2 uv, float z, float4 soft, float3 wpos) {
 
 // Shadow of a spot or point light k (1 = lit). L points from the surface to the light.
 float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
+#ifdef ZENGINE_WEBGL   // no shadow maps on GL, as above
+    return 1.0;
+#else
     float4 ls = lightShadow[k];
     if (ls.x < -0.5) return 1.0;
     int slice = (int)(ls.x + 0.5) + (ls.w > 1.5 ? ZEngineCubeFace(wpos - lightPos[k].xyz) : 0);
@@ -233,7 +242,17 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
         [unroll] for (int x = -1; x <= 1; ++x)
             sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(uv + float2(x, y) * t, slice), ndc.z - 0.00005);
     return lerp(1.0, sum / 9.0, ls.y);
+#endif
 }
+
+// Calls F(i) for the lights 0..count-1 of the frame. WebGL: once per light slot with a literal index, so that the
+// light arrays are read at constant indices (ANGLE on Direct3D 11, Chrome and Edge on Windows, fails to link the lit
+// shaders when a loop counter indexes them; DXC's [unroll] only hints SPIR-V loops).
+#ifdef ZENGINE_WEBGL
+#define ZENGINE_EACH_LIGHT(count, F) {     if (0 < (count)) F(0); if (1 < (count)) F(1); if (2 < (count)) F(2); if (3 < (count)) F(3);     if (4 < (count)) F(4); if (5 < (count)) F(5); if (6 < (count)) F(6); if (7 < (count)) F(7); }
+#else
+#define ZENGINE_EACH_LIGHT(count, F) { for (int zl = 0; zl < (count); ++zl) F(zl); }
+#endif
 
 // Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
 float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
@@ -258,20 +277,25 @@ float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
     return lightColor[k].rgb * (att * s);
 }
 
+// Light k of ZEngineLights.
+void ZEngineAddLight(int k, float3 N, float3 V, float3 wpos, float specular, float shininess, inout float3 diffuse,
+                     inout float3 spec) {
+    float3 L;
+    float3 lc = ZEngineLightRadiance(k, N, wpos, L);
+    float ndl = saturate(dot(N, L));
+    float3 H = normalize(L + V);
+    diffuse += lc * ndl;
+    if (ndl > 0) spec += lc * pow(saturate(dot(N, H)), max(shininess, 1.0)) * specular;
+}
+
 // Diffuse and Blinn-Phong specular light reaching a surface (all lights, with shadows). Kept for shaders written
 // against the old lighting; ZEngineLit and the Standard material use ZEnginePBR.
 void ZEngineLights(float3 N, float3 V, float3 wpos, float specular, float shininess, out float3 diffuse, out float3 spec) {
     diffuse = 0;
     spec = 0;
-    int count = (int)params.x;
-    for (int k = 0; k < count; ++k) {
-        float3 L;
-        float3 lc = ZEngineLightRadiance(k, N, wpos, L);
-        float ndl = saturate(dot(N, L));
-        float3 H = normalize(L + V);
-        diffuse += lc * ndl;
-        if (ndl > 0) spec += lc * pow(saturate(dot(N, H)), max(shininess, 1.0)) * specular;
-    }
+#define ZENGINE_LIGHT(k) ZEngineAddLight(k, N, V, wpos, specular, shininess, diffuse, spec)
+    ZENGINE_EACH_LIGHT((int)params.x, ZENGINE_LIGHT)
+#undef ZENGINE_LIGHT
 }
 
 float3 ZEngineAmbient(float3 N) {
@@ -304,7 +328,12 @@ float3 ZEngineEnvironment(float3 dir, float roughness) {
         float u = atan2(dir.x, dir.z) / 6.2831853 + 0.5;
         float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.1415927;
         uint w, h, levels;
+#ifdef ZENGINE_WEBGL   // GLSL ES 3.0 has no textureQueryLevels: a full mip chain (sampling clamps to the last)
+        skyTex.GetDimensions(w, h);
+        levels = (uint)floor(log2((float)max(max(w, h), 1u))) + 1;
+#else
         skyTex.GetDimensions(0, w, h, levels);
+#endif
         return skyTex.SampleLevel(samLinear, float2(u, v), roughness * (levels - 1)).rgb * skyParams.y;
     }
     float t = dir.y;
@@ -317,6 +346,9 @@ float3 ZEngineEnvironment(float3 dir, float roughness) {
 // Reflected light at wpos: the reflection probes whose boxes contain it (blended in from their faces, the best
 // first, box projected when asked), the rest from the sky.
 float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
+#ifdef ZENGINE_WEBGL
+    return ZEngineEnvironment(dir, roughness);
+#else
     float3 acc = 0;
     float covered = 0;
     int n = (int)probeCount.x;
@@ -336,6 +368,7 @@ float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
         covered += w;
     }
     return acc + ZEngineEnvironment(dir, roughness) * (1.0 - covered);
+#endif
 }
 
 // Split-sum environment BRDF (analytic fit): scale and bias applied to F0.
@@ -346,6 +379,23 @@ float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
     float a004 = min(r.x * r.x, exp2(-9.28 * NdV)) * r.x + r.y;
     float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
     return F0 * ab.x + ab.y;
+}
+
+// Light i of ZEnginePBRAmbient (GGX specular, Lambert diffuse).
+void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float k, float NdV, float3 F0,
+                        inout float3 diffuse, inout float3 spec) {
+    float3 L;
+    float3 radiance = ZEngineLightRadiance(i, N, wpos, L);
+    float NdL = saturate(dot(N, L));
+    if (NdL <= 0.0) return;
+    float3 H = normalize(L + V);
+    float NdH = saturate(dot(N, H)), VdH = saturate(dot(V, H));
+    float d = NdH * NdH * (a2 - 1.0) + 1.0;
+    float D = a2 / (ZENGINE_PI * d * d);
+    float vis = 0.25 / ((NdL * (1.0 - k) + k) * (NdV * (1.0 - k) + k));
+    float3 F = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
+    diffuse += radiance * NdL * (1.0 - F);
+    spec += radiance * NdL * F * (D * vis * ZENGINE_PI);   // PI: lights are specified as radiance, not irradiance
 }
 
 // Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
@@ -360,21 +410,9 @@ float3 ZEnginePBRAmbient(float3 albedo, float metallic, float roughness, float a
     float k = (lr + 1.0) * (lr + 1.0) * 0.125;
     float3 F0 = lerp((0.16 * specularScale).xxx, albedo, metallic);
     float3 diffuse = 0, spec = 0;
-    int count = (int)params.x;
-    for (int i = 0; i < count; ++i) {
-        float3 L;
-        float3 radiance = ZEngineLightRadiance(i, N, wpos, L);
-        float NdL = saturate(dot(N, L));
-        if (NdL <= 0.0) continue;
-        float3 H = normalize(L + V);
-        float NdH = saturate(dot(N, H)), VdH = saturate(dot(V, H));
-        float d = NdH * NdH * (a2 - 1.0) + 1.0;
-        float D = a2 / (ZENGINE_PI * d * d);
-        float vis = 0.25 / ((NdL * (1.0 - k) + k) * (NdV * (1.0 - k) + k));
-        float3 F = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
-        diffuse += radiance * NdL * (1.0 - F);
-        spec += radiance * NdL * F * (D * vis * ZENGINE_PI);   // PI: lights are specified as radiance, not irradiance
-    }
+#define ZENGINE_LIGHT(i) ZEngineAddPBRLight(i, N, V, wpos, a2, k, NdV, F0, diffuse, spec)
+    ZENGINE_EACH_LIGHT((int)params.x, ZENGINE_LIGHT)
+#undef ZENGINE_LIGHT
     float3 R = reflect(-V, N);
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
     float3 ambientSpec = ZEngineReflection(R, roughness, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;

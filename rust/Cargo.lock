@@ -4518,6 +4518,7 @@ dependencies = [
  "libc",
  "libloading",
  "notify",
+ "raw-window-handle",
  "tempfile",
  "ureq",
  "windows-sys 0.61.2",

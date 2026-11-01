@@ -13,6 +13,11 @@ pub mod keys;
 pub mod os;
 pub mod profiler;
 pub mod watcher;
+#[cfg(not(target_os = "emscripten"))]
+pub mod window;
+/// Web builds: the page's canvas through Emscripten's HTML5 API.
+#[cfg(target_os = "emscripten")]
+#[path = "window_web.rs"]
 pub mod window;
 
 pub use frame_limiter::FrameLimiter;
@@ -22,6 +27,7 @@ pub use profiler::Profiler;
 pub use watcher::DirectoryWatcher;
 pub use window::Window;
 /// The window system crate, for code that handles raw window events ([`window::MessageHook`]: the editor's UI).
+#[cfg(not(target_os = "emscripten"))]
 pub use winit;
 
 /// Hybrid-graphics laptops (NVIDIA Optimus, AMD PowerXpress): asks the driver to run the process on the discrete

@@ -514,6 +514,15 @@ pub fn new_frame() {
     input().new_frame(pad);
 }
 
+/// Web builds: no gamepad support yet.
+#[cfg(target_os = "emscripten")]
+mod gamepad {
+    pub fn poll() -> Option<super::GamepadSnapshot> {
+        None
+    }
+}
+
+#[cfg(not(target_os = "emscripten"))]
 mod gamepad {
     use std::cell::RefCell;
     use std::mem::ManuallyDrop;

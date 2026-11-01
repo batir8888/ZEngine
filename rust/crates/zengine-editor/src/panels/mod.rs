@@ -47,5 +47,6 @@ pub mod ui_editor;
 pub mod ui_toolkit_windows;
 pub mod version_control;
 pub mod views_uitk;
+pub mod web_server;
 #[cfg(windows)]
 pub mod vs_automation;
