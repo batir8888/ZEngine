@@ -39,6 +39,10 @@ impl Stage {
 static DXC: LazyLock<PathBuf> = LazyLock::new(find_dxc);
 
 fn find_dxc() -> PathBuf {
+    // Web builds run no processes: only the build's precompiled shaders.
+    if cfg!(target_os = "emscripten") {
+        return PathBuf::new();
+    }
     if let Ok(p) = std::env::var("ZENGINE_DXC") {
         if p.eq_ignore_ascii_case("off") {
             return PathBuf::new();
@@ -62,7 +66,16 @@ fn find_dxc() -> PathBuf {
     candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(exe))
 }
 
-/// The DXC executable in use.
+/// Why `entry` cannot be compiled when [`dxc_path`] is empty.
+fn off_error(entry: &str) -> String {
+    if cfg!(target_os = "emscripten") {
+        format!("{entry}: web builds cannot compile shaders (only the build's precompiled ones)")
+    } else {
+        format!("{entry}: the shader compiler is off (ZENGINE_DXC=off)")
+    }
+}
+
+/// The DXC executable in use (empty: compiling is off).
 pub fn dxc_path() -> &'static Path {
     &DXC
 }
@@ -88,7 +101,7 @@ pub fn compile_ray_query(source: &str, entry: &str, defines: &[String]) -> Resul
 /// Registers are DXC's own (space 0); dxil.dll next to DXC signs the code.
 pub fn compile_dxil(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     if dxc_path().as_os_str().is_empty() {
-        return Err(format!("{entry}: the shader compiler is off (ZENGINE_DXC=off)"));
+        return Err(off_error(entry));
     }
     let dir = std::env::temp_dir().join("zengine-dxc");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -139,7 +152,7 @@ fn compile_args(
     env: &str,
 ) -> Result<Vec<u32>, String> {
     if dxc_path().as_os_str().is_empty() {
-        return Err(format!("{entry}: the shader compiler is off (ZENGINE_DXC=off)"));
+        return Err(off_error(entry));
     }
     let dir = std::env::temp_dir().join("zengine-dxc");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

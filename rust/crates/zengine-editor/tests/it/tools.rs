@@ -488,6 +488,42 @@ fn player_build_copies_the_game_incrementally() {
     let (ok, msg) = app.build_player(&out);
     assert!(!ok && msg.contains(&format!("aot{}ZEngine.dll", std::path::MAIN_SEPARATOR)), "{msg}");
     app.engine.settings_mut().scripting_backend = 0;
+    // Web: without players/web/ the build names it; with it, the output folder holds the page, the player and
+    // game.pak (the game with shaders precompiled for WebGL 2), and Build And Run opens the page.
+    app.engine.settings_mut().build_target = 2;
+    app.engine.settings_mut().product_name = "A <Web> Game".into();
+    let web_out = dir.path().join("WebOut");
+    let (ok, msg) = app.build_player(&web_out);
+    assert!(!ok && msg.contains(&format!("players{}web", std::path::MAIN_SEPARATOR)), "{msg}");
+    let web = app.exe_dir.join("players").join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("zengine-player.js"), b"js").unwrap();
+    std::fs::write(web.join("zengine_player.wasm"), b"wasm").unwrap();
+    let (ok, msg) = app.build_player(&web_out);
+    assert!(ok, "{msg}");
+    let mut names: Vec<String> =
+        std::fs::read_dir(&web_out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["game.pak", "index.html", "zengine-player.js", "zengine_player.wasm"]);
+    assert_eq!(std::fs::read(web_out.join("zengine_player.wasm")).unwrap(), b"wasm");
+    let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
+    assert!(page.contains("<title>A &lt;Web&gt; Game</title>") && page.contains("game.pak"), "{page}");
+    let pak = std::fs::read(web_out.join("game.pak")).unwrap();
+    assert_eq!(&pak[..8], b"ZENGPAK1");
+    let len = u32::from_le_bytes(pak[8..12].try_into().unwrap()) as usize;
+    let index: Vec<Json> = serde_json::from_slice(&pak[12..12 + len]).unwrap();
+    let paths: Vec<&str> = index.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert!(paths.contains(&start.as_str()), "{paths:?}");
+    assert!(paths.contains(&"ProjectSettings/ProjectSettings.json"), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
+    let shaders = paths.iter().filter(|p| p.starts_with("Library/ShaderCache/")).count();
+    assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
+    let sizes: u64 = index.iter().map(|f| f["size"].as_u64().unwrap()).sum();
+    assert_eq!(pak.len() as u64, 12 + len as u64 + sizes);
+    let r = &app.build_pipeline.last_build;
+    assert_eq!(r.platform, "WebGL");
+    assert!(r.steps.iter().any(|s| s.0 == "Pack web"));
+    assert_eq!(app.build_pipeline.last_build_exe, web_out.join("index.html"));
     app.shutdown();
 }
 

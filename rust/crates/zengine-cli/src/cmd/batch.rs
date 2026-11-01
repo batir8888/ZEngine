@@ -115,6 +115,7 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
         args.push(match t {
             BuildTarget::Windows => "windows",
             BuildTarget::Linux => "linux",
+            BuildTarget::Web => "web",
         }
         .into());
     }
@@ -180,11 +181,13 @@ fn build_summary(r: &Json) -> String {
 }
 
 /// This machine's OS builds with both backends; another OS needs its prebuilt player in the editor's
-/// `players/<rid>/` (or `ZENGINE_PLAYERS_DIR`) and builds with CoreCLR only.
+/// `players/<rid>/` (or `ZENGINE_PLAYERS_DIR`) and builds with CoreCLR only. The web needs `players/web/` (or, for
+/// an editor in a cargo target folder, the web player built next to it) and runs no scripts yet.
 fn targets(g: &Global) -> Report {
     let host = if cfg!(windows) { "windows" } else { "linux" };
     let editor_dir =
         spawn::find_tool(Tool::Editor, g.editor.as_deref()).ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let dev_web = editor_dir.as_ref().and_then(|d| d.parent()).map(|t| t.join("wasm32-unknown-emscripten"));
     let players = editor_dir.map(|d| d.join("players")).filter(|p| p.is_dir()).or_else(|| {
         std::env::var_os("ZENGINE_PLAYERS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
     });
@@ -206,6 +209,15 @@ fn targets(g: &Global) -> Report {
             (false, false) => format!("{name}: not available (no players/{rid} next to the editor)"),
         });
     }
+    let web_dirs = players.iter().map(|p| p.join("web"));
+    let dev_dirs = dev_web.iter().flat_map(|t| ["dist", "release", "debug"].map(|p| t.join(p)));
+    let web = web_dirs.chain(dev_dirs).map(|d| d.join("zengine_player.wasm")).find(|w| w.is_file());
+    list.push(json!({"name": "web", "platform": "WebGL", "available": web.is_some(), "host": false,
+                     "backends": [], "player": web.as_ref().map(|p| p.display().to_string())}));
+    human.push(match web {
+        Some(_) => "web: WebGL 2 in the browser, no C# scripts yet (players/web)".to_string(),
+        None => "web: not available (no players/web next to the editor)".to_string(),
+    });
     Report::new(json!({"host": host, "targets": list})).human(human.join("\n"))
 }
 

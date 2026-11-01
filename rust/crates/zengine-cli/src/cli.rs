@@ -301,6 +301,8 @@ pub struct BuildArgs {
 pub enum BuildTarget {
     Windows,
     Linux,
+    /// WebGL 2 in the browser (WebAssembly; C# scripts do not run there yet)
+    Web,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

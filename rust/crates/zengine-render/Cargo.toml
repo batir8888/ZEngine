@@ -23,5 +23,7 @@ bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# GLSL ES output: the web shaders are checked as wgpu's GL backend translates them.
+naga = { version = "30", features = ["spv-in", "glsl-out"] }
 bytemuck = "1"
 image = { workspace = true, features = ["png"] }

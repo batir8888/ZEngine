@@ -68,7 +68,8 @@ impl Renderer {
         vp: &ViewParams<'_>,
         f: &mut FrameCb,
     ) {
-        if self.in_probe || vp.draw_mode != super::DrawMode::Shaded {
+        // Web shaders sample no probes (WebGL 2 has no cube map arrays).
+        if self.in_probe || vp.draw_mode != super::DrawMode::Shaded || cfg!(target_os = "emscripten") {
             return;
         }
         let frustum = Frustum::from_view_proj(&(vp.view * vp.proj));

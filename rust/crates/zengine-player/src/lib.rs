@@ -40,7 +40,12 @@ pub const EXIT_GAME_FAILED: i32 = 2;
 
 /// The executable's entry point: parses the process command line and runs.
 pub fn player_main() -> i32 {
-    let exe_dir = os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default();
+    // Web builds: the page unpacks the game into /game of the virtual file system before main runs.
+    let exe_dir = if cfg!(target_os = "emscripten") {
+        PathBuf::from("/game")
+    } else {
+        os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default()
+    };
     let args = Args::parse(std::env::args_os(), &exe_dir);
     run(args, &exe_dir)
 }
@@ -62,6 +67,10 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
         if args.server { "ZEngine Server" } else { "ZEngine Player" },
         None,
     );
+    #[cfg(target_os = "emscripten")]
+    if !args.server {
+        return run_player_web(args, exe_dir);
+    }
     let code = if args.server { run_server(&args, exe_dir) } else { run_player(&args, exe_dir) };
     log::flush();
     code
@@ -344,122 +353,191 @@ fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
 /// until the window closes, the game quits, `--frames` are done or the benchmark finishes. Headless runs need
 /// `--frames` (or `--bench`); without it they stop after one frame.
 pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
-    // A build's precompiled shaders: the renderer compiles only what is missing there (before it is created: it
-    // compiles the built-in programs right away).
-    let shipped = args.project.join("Library").join("ShaderCache");
-    if shipped.is_dir() {
-        zengine_render::program::add_shipped_cache(shipped);
-    }
-    zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&args.project).ray_tracing);
+    let mut game = match Game::start(args.clone(), exe_dir) {
+        Ok(g) => g,
+        Err(code) => return code,
+    };
+    while game.frame() {}
+    game.finish()
+}
+
+/// [`run_player`] in a browser: the page drives the frame loop (requestAnimationFrame), so this returns only when the
+/// game could not start; otherwise it ends with the page.
+#[cfg(target_os = "emscripten")]
+pub fn run_player_web(args: Args, exe_dir: &Path) -> i32 {
+    let mut game = match Game::start(args, exe_dir) {
+        Ok(g) => Some(g),
+        Err(code) => return code,
+    };
+    zengine_platform::window::run_frames(move || {
+        let running = game.as_mut().is_some_and(Game::frame);
+        if !running && let Some(g) = game.take() {
+            g.finish();
+            log::flush();
+        }
+        running
+    })
+}
+
+/// A running game: what [`run_player`]'s frame loop keeps between frames.
+struct Game {
+    args: Args,
     // Window + renderer. Declared before the engine: the engine shuts down first.
-    let (mut window, mut renderer) = if args.headless {
-        match Renderer::headless() {
-            Ok(r) => (None, r),
-            Err(e) => {
-                log_error!("Renderer initialization failed: {e}");
-                return EXIT_STARTUP_FAILED;
+    window: Option<Window>,
+    renderer: Renderer,
+    /// Headless: the offscreen frame. Windowed: swapped with the renderer's back buffer while a frame is drawn.
+    target: RenderTarget,
+    engine: Rc<Engine>,
+    fps_meter: Option<FpsMeter>,
+    benchmark: bool,
+    bench: Option<BenchRecorder>,
+    load_end: Instant,
+    gc_before: Json,
+    recorder: Option<record::Recorder>,
+    last: Instant,
+    frame: i32,
+    limiter: FrameLimiter,
+    ui: UiDrawData, // reused every frame
+    last_cursor: (i32, i32),
+    remote: Option<remote::Remote>,
+}
+
+impl Game {
+    /// Creates the window (or the offscreen target), the renderer and the engine and enters Play in the start scene;
+    /// the exit code on failure.
+    fn start(args: Args, exe_dir: &Path) -> Result<Game, i32> {
+        // A build's precompiled shaders: the renderer compiles only what is missing there (before it is created: it
+        // compiles the built-in programs right away).
+        let shipped = args.project.join("Library").join("ShaderCache");
+        if shipped.is_dir() {
+            zengine_render::program::add_shipped_cache(shipped);
+        }
+        zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&args.project).ray_tracing);
+        let (window, mut renderer) = if args.headless {
+            match Renderer::headless() {
+                Ok(r) => (None, r),
+                Err(e) => {
+                    log_error!("Renderer initialization failed: {e}");
+                    return Err(EXIT_STARTUP_FAILED);
+                }
+            }
+        } else {
+            match create_window(&args) {
+                Ok((w, r)) => (Some(w), r),
+                Err(e) => {
+                    log_error!("{e}");
+                    return Err(EXIT_STARTUP_FAILED);
+                }
+            }
+        };
+        let target = if args.headless {
+            renderer.create_render_target(args.width.max(1) as u32, args.height.max(1) as u32)
+        } else {
+            renderer.create_render_target(1, 1)
+        };
+
+        let engine: Rc<Engine> = Engine::new();
+        if !engine.initialize(engine_config(&args, exe_dir, true)) {
+            return Err(EXIT_STARTUP_FAILED);
+        }
+        let title = engine.settings().product_name.clone();
+        if let Some(w) = &window {
+            w.set_title(&title);
+            if args.fullscreen {
+                w.set_fullscreen(true);
             }
         }
-    } else {
-        match create_window(args) {
-            Ok((w, r)) => (Some(w), r),
-            Err(e) => {
-                log_error!("{e}");
-                return EXIT_STARTUP_FAILED;
-            }
+        // --show-fps: title and log; a development build: the title.
+        let show_fps = args.show_fps || engine.settings().development_build;
+        let fps_meter = (window.is_some() && show_fps && args.bench.as_os_str().is_empty())
+            .then(|| FpsMeter::new(&title, args.show_fps));
+        // The initial pacing; scripts can still change it (Application.targetFrameRate, QualitySettings.vSyncCount).
+        let limit = frame_limit_setting(&args);
+        let text = match limit {
+            0 => "VSync".to_string(),
+            l if l < 0 => "unlimited".to_string(),
+            l => format!("{l} FPS"),
+        };
+        log_info!("Frame rate limit: {text}");
+        apply_frame_limit(&engine, limit);
+
+        let scene_path = start_scene(&engine, &args);
+        let benchmark = !args.bench.as_os_str().is_empty();
+        let mut bench = benchmark.then(|| {
+            let name =
+                Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            BenchRecorder::new(&name, args.warmup, if args.frames > 0 { args.frames } else { 600 })
+        });
+        let load_start = Instant::now();
+        if !engine.open_scene(&scene_path) {
+            log_warn!("Start scene '{scene_path}' not found; showing an empty scene");
+            engine.new_scene("Untitled");
         }
-    };
-    // Headless: the offscreen frame. Windowed: swapped with the renderer's back buffer while a frame is drawn.
-    let mut target = if args.headless {
-        renderer.create_render_target(args.width.max(1) as u32, args.height.max(1) as u32)
-    } else {
-        renderer.create_render_target(1, 1)
-    };
-
-    let engine: Rc<Engine> = Engine::new();
-    if !engine.initialize(engine_config(args, exe_dir, true)) {
-        return EXIT_STARTUP_FAILED;
-    }
-    let title = engine.settings().product_name.clone();
-    if let Some(w) = &window {
-        w.set_title(&title);
-        if args.fullscreen {
-            w.set_fullscreen(true);
+        if !zengine_engine::bridge::lend_renderer(&mut renderer, || engine.enter_play()) {
+            log_error!("Could not start the game");
+            return Err(EXIT_GAME_FAILED);
         }
-    }
-    // --show-fps: title and log; a development build: the title.
-    let show_fps = args.show_fps || engine.settings().development_build;
-    let mut fps_meter = (window.is_some() && show_fps && args.bench.as_os_str().is_empty())
-        .then(|| FpsMeter::new(&title, args.show_fps));
-    // The initial pacing; scripts can still change it (Application.targetFrameRate, QualitySettings.vSyncCount).
-    let limit = frame_limit_setting(args);
-    let text = match limit {
-        0 => "VSync".to_string(),
-        l if l < 0 => "unlimited".to_string(),
-        l => format!("{l} FPS"),
-    };
-    log_info!("Frame rate limit: {text}");
-    apply_frame_limit(&engine, limit);
+        let load_end = Instant::now();
+        if let Some(b) = &mut bench {
+            b.set("sceneLoadMs", json!(load_end.duration_since(load_start).as_secs_f64() * 1000.0));
+        }
 
-    let scene_path = start_scene(&engine, args);
-    let benchmark = !args.bench.as_os_str().is_empty();
-    let mut bench = benchmark.then(|| {
-        let name = Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        BenchRecorder::new(&name, args.warmup, if args.frames > 0 { args.frames } else { 600 })
-    });
-    let load_start = Instant::now();
-    if !engine.open_scene(&scene_path) {
-        log_warn!("Start scene '{scene_path}' not found; showing an empty scene");
-        engine.new_scene("Untitled");
+        let (sw, sh) = match &window {
+            Some(w) => (w.width() as i32, w.height() as i32),
+            None => (args.width, args.height),
+        };
+        engine.screen_width.set(sw);
+        engine.screen_height.set(sh);
+        // --record: steady game time per frame (scripts may still change Time.captureDeltaTime).
+        let recorder = if args.record.as_os_str().is_empty() {
+            None
+        } else {
+            let fps = args.record_fps.clamp(1, 1000);
+            engine.capture_delta_time.set(1.0 / fps as f32);
+            record::Recorder::start(&args.record, fps)
+        };
+        let remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, false) } else { None };
+        Ok(Game {
+            window,
+            renderer,
+            target,
+            engine,
+            fps_meter,
+            benchmark,
+            bench,
+            load_end,
+            gc_before: Json::Null,
+            recorder,
+            last: Instant::now(),
+            frame: 0,
+            limiter: FrameLimiter::new(),
+            ui: UiDrawData::default(),
+            last_cursor: (-1, -1),
+            remote,
+            args,
+        })
     }
-    if !zengine_engine::bridge::lend_renderer(&mut renderer, || engine.enter_play()) {
-        log_error!("Could not start the game");
-        return EXIT_GAME_FAILED;
-    }
-    let load_end = Instant::now();
-    if let Some(b) = &mut bench {
-        b.set("sceneLoadMs", json!(load_end.duration_since(load_start).as_secs_f64() * 1000.0));
-    }
-    let mut gc_before = Json::Null;
 
-    let (sw, sh) = match &window {
-        Some(w) => (w.width() as i32, w.height() as i32),
-        None => (args.width, args.height),
-    };
-    engine.screen_width.set(sw);
-    engine.screen_height.set(sh);
-    // --record: steady game time per frame (scripts may still change Time.captureDeltaTime).
-    let mut recorder = if args.record.as_os_str().is_empty() {
-        None
-    } else {
-        let fps = args.record_fps.clamp(1, 1000);
-        engine.capture_delta_time.set(1.0 / fps as f32);
-        record::Recorder::start(&args.record, fps)
-    };
-
-    let mut last = Instant::now();
-    let mut frame = 0;
-    let mut limiter = FrameLimiter::new();
-    let mut ui = UiDrawData::default(); // reused every frame
-    let mut last_cursor = (-1, -1);
-    let mut remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, false) } else { None };
-    loop {
-        if let Some(r) = &mut remote {
-            r.drain(&engine);
+    /// One frame: input -> engine tick -> display / cursor requests -> main camera -> UI -> screenshot -> present
+    /// -> frame cap -> benchmark. False when the game is over.
+    fn frame(&mut self) -> bool {
+        let Game { args, window, renderer, target, engine, .. } = self;
+        if let Some(r) = &mut self.remote {
+            r.drain(engine);
             if r.quit {
-                break;
+                return false;
             }
         }
-        if let Some(w) = &mut window {
+        if let Some(w) = window.as_mut() {
             {
                 let _p = profile!("Window.Messages");
                 if !w.pump_messages() {
-                    break;
+                    return false;
                 }
             }
             if w.is_minimized() {
                 std::thread::sleep(Duration::from_millis(30));
-                continue;
+                return true;
             }
             if w.consume_resize() {
                 renderer.resize_backbuffer(w.width(), w.height());
@@ -468,38 +546,39 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
             engine.screen_height.set(w.height() as i32);
         }
         let now = Instant::now();
-        let dt = if args.headless { 1.0 / 60.0 } else { now.duration_since(last).as_secs_f32() };
-        last = now;
+        let dt = if args.headless { 1.0 / 60.0 } else { now.duration_since(self.last).as_secs_f32() };
+        self.last = now;
 
         engine.input_enabled.set(true);
-        zengine_engine::bridge::lend_renderer(&mut renderer, || engine.tick(dt));
+        zengine_engine::bridge::lend_renderer(renderer, || engine.tick(dt));
         if engine.quit_requested.get() {
-            break;
+            return false;
         }
-        if let Some(w) = &mut window {
-            apply_window_requests(w, &engine, &mut last_cursor);
+        if let Some(w) = window.as_mut() {
+            apply_window_requests(w, engine, &mut self.last_cursor);
         }
 
         if window.is_some() {
-            std::mem::swap(renderer.backbuffer(), &mut target);
+            std::mem::swap(renderer.backbuffer(), target);
         }
-        draw_frame(&mut renderer, &engine, &mut target, &mut ui);
+        draw_frame(renderer, engine, target, &mut self.ui);
         let shots = engine.take_screenshot_requests();
-        if !shots.is_empty() || recorder.is_some() {
-            match renderer.readback_rgba(&target) {
+        if !shots.is_empty() || self.recorder.is_some() {
+            match renderer.readback_rgba(target) {
                 Some(px) => {
                     Engine::save_screenshots(&shots, target.width, target.height, &px);
-                    if let Some(rec) = &mut recorder {
+                    if let Some(rec) = &mut self.recorder {
                         rec.push(target.width, target.height, px);
                     }
                 }
                 None => log_error!("Frame readback failed (screenshot / recording)"),
             }
         }
-        frame += 1;
-        let last_frame = !benchmark && args.frames > 0 && frame >= args.frames;
+        self.frame += 1;
+        let frame = self.frame;
+        let last_frame = !self.benchmark && args.frames > 0 && frame >= args.frames;
         if last_frame && !args.screenshot.as_os_str().is_empty() {
-            match renderer.readback_rgba(&target) {
+            match renderer.readback_rgba(target) {
                 Some(px) => {
                     if !zengine_assets::save_png(&args.screenshot, target.width, target.height, &px) {
                         log_error!("Could not write {}", args.screenshot.display());
@@ -508,70 +587,75 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
                 None => log_error!("Screenshot readback failed"),
             }
         }
-        if let Some(r) = &mut remote
+        if let Some(r) = &mut self.remote
             && r.wants_screenshot()
         {
-            let px = renderer.readback_rgba(&target);
+            let px = renderer.readback_rgba(target);
             r.deliver_screenshots(px.as_deref().map(|p| (target.width, target.height, p)));
         }
         let resolution = [target.width, target.height];
         if window.is_some() {
-            std::mem::swap(renderer.backbuffer(), &mut target);
+            std::mem::swap(renderer.backbuffer(), target);
         }
         {
             // Headless: no surface, nothing to show.
             let _p = profile!("Present");
-            renderer.present(window.is_some() && engine.v_sync_count.get() > 0 && !benchmark);
+            renderer.present(window.is_some() && engine.v_sync_count.get() > 0 && !self.benchmark);
         }
-        // Application.targetFrameRate: precise cap.
-        if window.is_some() && !benchmark {
-            limiter.wait(engine.target_frame_rate.get() as f64);
+        // Application.targetFrameRate: precise cap. Browsers pace the frames themselves.
+        if window.is_some() && !self.benchmark && !cfg!(target_os = "emscripten") {
+            self.limiter.wait(engine.target_frame_rate.get() as f64);
         }
         {
             let mut p = Profiler::get();
             p.add("Frame", dt as f64 * 1000.0);
             p.next_frame();
         }
-        if let (Some(m), Some(w)) = (&mut fps_meter, &window) {
+        if let (Some(m), Some(w)) = (&mut self.fps_meter, window.as_ref()) {
             m.frame(w);
         }
         input::new_frame();
-        if let Some(b) = &mut bench {
+        if let Some(b) = &mut self.bench {
             if frame == 1 {
                 b.set("startupMs", json!(BenchRecorder::process_uptime_ms()));
                 // The first frame loads what the scene uses lazily (meshes, textures, shaders): a hitch of its own.
-                b.set("firstFrameMs", json!(load_end.elapsed().as_secs_f64() * 1000.0));
+                b.set("firstFrameMs", json!(self.load_end.elapsed().as_secs_f64() * 1000.0));
             }
             b.end_frame();
             if b.first_measured_frame() {
-                gc_before = BenchRecorder::managed_gc_stats(&engine);
+                self.gc_before = BenchRecorder::managed_gc_stats(engine);
             }
             if b.done() {
-                finish_bench(b, &renderer, &engine, &gc_before, args, resolution);
-                break;
+                finish_bench(b, renderer, engine, &self.gc_before, args, resolution);
+                return false;
             }
         }
-        if let Some(r) = &remote {
-            r.publish(&engine, frame, (resolution[0], resolution[1]), args.headless);
+        if let Some(r) = &self.remote {
+            r.publish(engine, frame, (resolution[0], resolution[1]), args.headless);
         }
         if last_frame {
-            break;
+            return false;
         }
-        if args.headless && args.frames < 0 && !benchmark {
-            if remote.is_none() {
-                break; // safety: headless needs --frames
+        if args.headless && args.frames < 0 && !self.benchmark {
+            if self.remote.is_none() {
+                return false; // safety: headless needs --frames
             }
-            limiter.wait(60.0); // driven by agents until player.quit: real time, without burning a core
+            self.limiter.wait(60.0); // driven by agents until player.quit: real time, without burning a core
         }
+        true
     }
 
-    drop(remote); // agents see the server go before the engine does
-    drop(recorder); // the last frames are on disk before the process ends
-    engine.shutdown();
-    EXIT_OK
+    /// Ends the game: agents see the control server go and the last recorded frames reach the disk before the
+    /// engine shuts down.
+    fn finish(mut self) -> i32 {
+        drop(self.remote.take());
+        drop(self.recorder.take());
+        self.engine.shutdown();
+        EXIT_OK
+    }
 }
 
-/// Writes the benchmark result (renderer statistics, memory, managed allocations) to `--bench`.
+// Writes the benchmark result (renderer statistics, memory, managed allocations) to `--bench`.
 fn finish_bench(
     b: &mut BenchRecorder,
     renderer: &Renderer,

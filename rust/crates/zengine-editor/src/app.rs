@@ -396,7 +396,7 @@ pub struct Args {
     pub build: PathBuf,
     /// `--development-build`: the `--build` makes a development player whatever the Build Settings say.
     pub development_build: bool,
-    /// `--build-target windows|linux`: the target of `--build` instead of the Build Settings one.
+    /// `--build-target windows|linux|web`: the target of `--build` instead of the Build Settings one.
     pub build_target: String,
     /// `--scripting-backend coreclr|aot`: the scripting backend of `--build` instead of the Build Settings one.
     pub scripting_backend: String,
@@ -984,7 +984,7 @@ impl EditorApp {
 
         // Batch modes (no window, for CI):
         //   zengine-editor --create-project <dir>
-        //   zengine-editor --project <dir> --build <outDir> [--development-build] [--build-target windows|linux]
+        //   zengine-editor --project <dir> --build <outDir> [--development-build] [--build-target windows|linux|web]
         //                [--scripting-backend coreclr|aot] [--server-build]
         // Any mode: --log-file <path> (the log file instead of the user folder / <project>/Logs/editor.log).
         //   zengine-editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
@@ -2507,15 +2507,12 @@ impl EditorApp {
             PathBuf::from(&ps.build_output)
         };
         let (ok, msg) = self.build_player(&out);
-        let exe = self.build_pipeline.last_build_exe.clone();
         if !ok && msg == panels::build_pipeline::BUILD_CANCELLED {
             self.set_status(&msg, 1);
-        } else if ok && !exe.as_os_str().is_empty() {
-            if !zengine_platform::os::spawn_detached(&exe, &[]) {
-                platform::open_with_shell(&exe);
-            }
         } else if ok {
-            self.set_status("Built for another platform: run the game there", 1);
+            if !self.run_last_build() {
+                self.set_status("Built for another platform: run the game there", 1);
+            }
         } else {
             self.show.build = true;
             self.set_status("Build failed — see Build Settings", 2);

@@ -727,19 +727,22 @@ float3 Light2DAt(float3 wpos, float3 N, bool normalMapped, float layer, float ca
     }
     return sum;
 }
+// One exit, no early return: naga wraps an early return in a do/while(false) block, and ANGLE's [loop] on it with
+// the light loop inside crashes the Direct3D shader compiler (web builds on Chrome and Edge for Windows).
 float4 PSSprite(SpriteOut i) : SV_Target {
     float4 c = albedoTex.Sample(samUI, i.uv) * i.col;
-    if (l2dCount.x < 0.5 || !L2DBit(l2dLit, tint.x)) return c;   // a layer no 2D light targets stays unlit
-    bool normalMapped = tint.z > 0.5;
-    float3 N = float3(0.0, 0.0, 1.0);
-    if (normalMapped) {
-        // The normal map is in the sprite's space (x right, y up, flips mirror it): into the 2D world frame.
-        float3 n = normalTex.Sample(samUI, i.uv).xyz * 2.0 - 1.0;
-        float2 right = normalize(i.axis.xy);
-        float2 up = float2(-right.y, right.x);
-        N = normalize(float3(right * (n.x * i.axis.z) + up * (n.y * i.axis.w), max(n.z, 0.0)));
+    if (l2dCount.x > 0.5 && L2DBit(l2dLit, tint.x)) {   // a layer no 2D light targets stays unlit
+        bool normalMapped = tint.z > 0.5;
+        float3 N = float3(0.0, 0.0, 1.0);
+        if (normalMapped) {
+            // The normal map is in the sprite's space (x right, y up, flips mirror it): into the 2D world frame.
+            float3 n = normalTex.Sample(samUI, i.uv).xyz * 2.0 - 1.0;
+            float2 right = normalize(i.axis.xy);
+            float2 up = float2(-right.y, right.x);
+            N = normalize(float3(right * (n.x * i.axis.z) + up * (n.y * i.axis.w), max(n.z, 0.0)));
+        }
+        c.rgb *= Light2DAt(i.wpos, N, normalMapped, tint.x, tint.y);
     }
-    c.rgb *= Light2DAt(i.wpos, N, normalMapped, tint.x, tint.y);
     return c;
 }
 

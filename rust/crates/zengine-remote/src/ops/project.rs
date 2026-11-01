@@ -193,6 +193,7 @@ fn info(root: &Path) -> CliResult<Report> {
     let target = match s.build_target {
         0 => "windows",
         1 => "linux",
+        2 => "web",
         _ => "host",
     };
     let data = json!({

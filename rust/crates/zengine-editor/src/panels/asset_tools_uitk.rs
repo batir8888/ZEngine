@@ -22,7 +22,7 @@ use crate::{icons, platform};
 use super::build_pipeline::{BuildReport, Target};
 
 /// The platforms of Build Settings, by `ProjectSettings::build_target`.
-const PLATFORMS: [&str; 2] = ["Windows x64", "Linux x64"];
+const PLATFORMS: [&str; 3] = ["Windows x64", "Linux x64", "Web (WebGL 2)"];
 
 const ASSET_TOOLS_USS: &str = r#"
 .bs-scenes { height: 132px; flex-shrink: 0; margin: 0 0 4px 0; border-width: 1px; border-color: var(--line); background-color: var(--bg-sunken); border-radius: 4px; }
@@ -200,7 +200,11 @@ fn build_report_card(b: &mut Form<EditorApp>, r: &BuildReport) {
     } else {
         b.text("Failed", "bs-badge bs-badge--fail");
     }
-    let platform = PLATFORMS.iter().find(|p| r.platform.contains(&p[..5])).copied().unwrap_or(r.platform.as_str());
+    let platform = PLATFORMS
+        .iter()
+        .find(|p| p.split(' ').next().is_some_and(|os| r.platform.contains(os)))
+        .copied()
+        .unwrap_or(r.platform.as_str());
     let what = [platform, r.scripting_backend.as_str(), if r.development { "development" } else { "" }]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -319,7 +323,7 @@ impl EditorApp {
             if s.build_output.is_empty() {
                 s.build_output = default_out(&s.product_name);
             }
-            if s.build_target != 0 && s.build_target != 1 {
+            if !(0..PLATFORMS.len() as i32).contains(&s.build_target) {
                 s.build_target = if cfg!(windows) { 0 } else { 1 };
             }
         });
@@ -346,11 +350,17 @@ impl EditorApp {
         f.begin_box("st-main");
         let page = f.begin_scroll("st-page");
         super::settings_uitk::pad_page(page.el());
-        f.dyn_text(|a| PLATFORMS[a.engine.settings().build_target.clamp(0, 1) as usize].to_string(), "st-title");
+        f.dyn_text(
+            |a| PLATFORMS[a.engine.settings().build_target.clamp(0, PLATFORMS.len() as i32 - 1) as usize].to_string(),
+            "st-title",
+        );
         f.dyn_text(
             |a| {
                 let target = Target::from_index(a.engine.settings().build_target);
-                if target == Target::host() {
+                if target == Target::Web {
+                    "A page that runs the game in the browser: the player compiled to WebAssembly (players/web/ next                      to the editor), the game packed into game.pak. C# scripts do not run in web builds yet."
+                        .to_string()
+                } else if target == Target::host() {
                     format!("A {} player built on this machine.", target.name())
                 } else {
                     format!(
@@ -516,7 +526,8 @@ impl EditorApp {
         let aot_other = f.help("NativeAOT builds for this machine's OS only: use CoreCLR for this platform.", 2);
         f.show_if(aot_other, |a| {
             let s = a.engine.settings();
-            s.scripting_backend == 1 && Target::from_index(s.build_target) != Target::host()
+            let target = Target::from_index(s.build_target);
+            s.scripting_backend == 1 && target != Target::host() && target != Target::Web
         });
         f.bool(
             "Development Build",
@@ -597,7 +608,10 @@ impl EditorApp {
                 } else {
                     "release"
                 };
-                format!("{}, {backend}, {kind}", PLATFORMS[s.build_target.clamp(0, 1) as usize])
+                format!(
+                    "{}, {backend}, {kind}",
+                    PLATFORMS[s.build_target.clamp(0, PLATFORMS.len() as i32 - 1) as usize]
+                )
             },
             "st-status",
         );
@@ -606,9 +620,10 @@ impl EditorApp {
         f.enable_if(build, |a| a.editing());
         let build_run = f.btn("Build And Run", |a| a.request_build(true), "st-primary");
         f.enable_if(build_run, |a| {
-            a.editing() && Target::from_index(a.engine.settings().build_target) == Target::host()
+            let target = Target::from_index(a.engine.settings().build_target);
+            a.editing() && (target == Target::host() || target == Target::Web)
         });
-        f.tip("Builds, then starts the game (builds for this machine's platform only)");
+        f.tip("Builds, then starts the game (builds for this machine's platform; web builds open in the browser)");
         f.end();
     }
 

@@ -1,7 +1,7 @@
 //! ZEngine audio (port of Audio.h / Audio.cpp and the audio parts of the asset database): clip decoding
 //! (symphonia) and caching per load type, the mixer (groups, volumes, effects, snapshots, exposed values), 3D
 //! sources with rolloff, panning and Doppler, the listener, reverb zones and voice priorities. Output goes through
-//! cpal; a headless mode renders without a device.
+//! cpal (web builds: Web Audio, see `web`); a headless mode renders without a device.
 //!
 //! The output callback is real-time safe: it owns the mixing graph and talks to the main thread and the streaming
 //! worker through lock-free queues only (no locks, allocation, freeing, file I/O or decoding on the callback path).
@@ -14,6 +14,8 @@ mod mixer;
 mod ring;
 mod stream;
 mod system;
+#[cfg(target_os = "emscripten")]
+mod web;
 
 pub use assets::{audio_import_settings, create_mixer_asset, load_mixer, save_mixer, set_audio_import_settings};
 pub use decode::{ClipInfo, Pcm, clip_info, decode_file};

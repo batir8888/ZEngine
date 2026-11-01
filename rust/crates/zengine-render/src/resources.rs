@@ -465,10 +465,13 @@ impl Fallbacks {
                 wgpu::util::TextureDataOrder::LayerMajor,
                 &[0; 24],
             );
-            View::new(t.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::CubeArray),
-                ..Default::default()
-            }))
+            // WebGL 2 has no cube map arrays (and web shaders none to bind it to).
+            let dimension = if cfg!(target_os = "emscripten") {
+                wgpu::TextureViewDimension::Cube
+            } else {
+                wgpu::TextureViewDimension::CubeArray
+            };
+            View::new(t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() }))
         };
         let volume = {
             let t = device.create_texture_with_data(

@@ -17,6 +17,12 @@
 //! `Players/<platform>/`. A Linux build made on Windows is also packed into `<output>.tar.gz`, which keeps the
 //! executable bits that a Windows file system does not store.
 //!
+//! Web (WebGL 2 in the browser): the player compiled to WebAssembly (`zengine-player.js` and
+//! `zengine_player.wasm` from `players/web/`, or the editor's cargo target folder in development), the page
+//! `index.html`, and `game.pak` with what a desktop build has besides its executable, `managed/`, `dotnet/` and
+//! `dxc/` (the content is staged in `Library/WebBuild/`, then packed; the format is in [`write_web_pak`]). C# scripts
+//! do not run in web builds yet. Build And Run serves the folder on 127.0.0.1 ([`super::web_server`]).
+//!
 //! Scripting backends: CoreCLR (the layout above) or NativeAOT, for this machine's OS only: ZEngine (the editor's
 //! `managed/aot/ZEngine.dll`, built without Roslyn) and the player script assemblies are compiled by `dotnet publish`
 //! of `Library/AotBuild/GameAssembly.csproj` into `managed/GameAssembly.dll|.so`, with `rd.xml` directives for the
@@ -155,7 +161,7 @@ impl BuildReport {
 pub const BUILD_CANCELLED: &str = "Build cancelled";
 
 /// The steps of a build in order, with their weights in the progress bar (rough shares of a first build's time).
-const BUILD_STEPS: [(&str, f32); 11] = [
+const BUILD_STEPS: [(&str, f32); 12] = [
     ("Validate and compile editor scripts", 10.0),
     ("Pre-process callbacks", 1.0),
     ("Copy engine", 8.0),
@@ -166,6 +172,7 @@ const BUILD_STEPS: [(&str, f32); 11] = [
     ("NativeAOT compile", 60.0),
     ("Finalize", 3.0),
     ("Pack tar.gz", 6.0),
+    ("Pack web", 6.0),
     ("Post-process callbacks", 1.0),
 ];
 
@@ -190,6 +197,8 @@ pub fn player_file_name() -> &'static str {
 pub enum Target {
     Windows,
     Linux,
+    /// WebGL 2 in the browser (WebAssembly).
+    Web,
 }
 
 impl Target {
@@ -198,11 +207,12 @@ impl Target {
         if cfg!(windows) { Target::Windows } else { Target::Linux }
     }
 
-    /// The Build Settings index (0 Windows, 1 Linux); any other is this machine's platform.
+    /// The Build Settings index (0 Windows, 1 Linux, 2 Web); any other is this machine's platform.
     pub fn from_index(i: i32) -> Target {
         match i {
             0 => Target::Windows,
             1 => Target::Linux,
+            2 => Target::Web,
             _ => Target::host(),
         }
     }
@@ -211,6 +221,7 @@ impl Target {
         match self {
             Target::Windows => "Windows",
             Target::Linux => "Linux",
+            Target::Web => "Web",
         }
     }
 
@@ -219,13 +230,16 @@ impl Target {
         match self {
             Target::Windows => "WindowsStandalone64",
             Target::Linux => "LinuxStandalone64",
+            Target::Web => "WebGL",
         }
     }
 
-    /// The .NET runtime identifier, also the folder below `players/`. Players for another OS are x64.
+    /// The .NET runtime identifier, also the folder below `players/`. Players for another OS are x64; the web
+    /// player has a folder of its own (`players/web/`).
     pub fn rid(self) -> &'static str {
         let arm = self == Target::host() && cfg!(target_arch = "aarch64");
         match (self, arm) {
+            (Target::Web, _) => "web",
             (Target::Windows, false) => "win-x64",
             (Target::Windows, true) => "win-arm64",
             (Target::Linux, false) => "linux-x64",
@@ -242,8 +256,50 @@ impl Target {
         match self {
             Target::Windows => "zengine-player.exe",
             Target::Linux => "zengine-player",
+            Target::Web => "zengine-player.js",
         }
     }
+}
+
+/// The files of the web player (`players/web/`, or a cargo target folder).
+const WEB_PLAYER_FILES: [&str; 2] = ["zengine-player.js", "zengine_player.wasm"];
+
+/// The page of a web build: loads `game.pak` and starts the player (`{{PRODUCT_NAME}}` is the title).
+const WEB_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index.html");
+
+/// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK1`, the length of the index as a
+/// little-endian u32, the index (JSON `[{"path", "size"}]`, paths relative to the game folder), then the files back
+/// to back. The page unpacks it into the player's virtual file system before the game starts. Returns its size.
+fn write_web_pak(dir: &Path, rels: &BTreeSet<String>, pak: &Path) -> Result<u64, String> {
+    use std::io::Write;
+    let mut files = Vec::new();
+    for rel in rels {
+        let size = std::fs::metadata(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?.len();
+        files.push((rel, size));
+    }
+    let index: Vec<Json> = files.iter().map(|(rel, size)| json!({"path": rel, "size": size})).collect();
+    let index = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(pak).map_err(|e| format!("{}: {e}", pak.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
+    out.write_all(b"ZENGPAK1").map_err(write_err)?;
+    out.write_all(&(index.len() as u32).to_le_bytes()).map_err(write_err)?;
+    out.write_all(&index).map_err(write_err)?;
+    for (rel, size) in &files {
+        let src = std::fs::File::open(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+        // Exactly the size in the index, even if the file changed meanwhile.
+        let copied = std::io::copy(&mut std::io::Read::take(src, *size), &mut out).map_err(write_err)?;
+        if copied != *size {
+            return Err(format!("{rel} changed while the build was packed"));
+        }
+    }
+    out.flush().map_err(write_err)?;
+    Ok(12 + index.len() as u64 + files.iter().map(|(_, size)| size).sum::<u64>())
+}
+
+/// `text` with the HTML special characters escaped.
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// What a player build of one platform takes from the editor's installation.
@@ -593,6 +649,27 @@ impl EditorApp {
         Ok(PlayerSupport { exe, dotnet, dxc: Some(dir.join("dxc")).filter(|d| d.is_dir()) })
     }
 
+    /// The folder with the web player: `players/web/` (editor distributions), else, for an editor run from a cargo
+    /// target folder, the newest `wasm32-unknown-emscripten/<profile>/` next to it.
+    fn web_player_dir(&self) -> Result<PathBuf, String> {
+        let complete = |d: &Path| WEB_PLAYER_FILES.iter().all(|f| d.join(f).is_file());
+        let dir = self.players_dir().join(Target::Web.rid());
+        if complete(&dir) {
+            return Ok(dir);
+        }
+        let built = |d: &PathBuf| std::fs::metadata(d.join(WEB_PLAYER_FILES[1])).and_then(|m| m.modified()).ok();
+        let dev = self.exe_dir.parent().map(|t| t.join("wasm32-unknown-emscripten")).and_then(|t| {
+            ["dist", "release", "debug"].iter().map(|p| t.join(p)).filter(|d| complete(d)).max_by_key(built)
+        });
+        dev.ok_or_else(|| {
+            format!(
+                "The web player was not found: {} is missing. Editor distributions carry it (scripts/dist.ps1 \
+                 -Players web); in development build it with scripts/players.ps1 -Rid web.",
+                dir.join(WEB_PLAYER_FILES[1]).display()
+            )
+        })
+    }
+
     /// Builds the player into `out_dir` (C++ `RunBuild`).
     pub fn run_build(&mut self, out_dir: &Path, development: bool) -> BuildReport {
         let e = self.engine.clone();
@@ -630,6 +707,7 @@ impl EditorApp {
             let target = match self.args.build_target.as_str() {
                 "linux" => Target::Linux,
                 "windows" => Target::Windows,
+                "web" => Target::Web,
                 _ => Target::from_index(s.build_target),
             };
             let aot = match self.args.scripting_backend.as_str() {
@@ -646,8 +724,10 @@ impl EditorApp {
                 .copied()
                 .filter(|(name, _)| match *name {
                     "Import textures" | "Compile shaders" => !server,
-                    "NativeAOT compile" => aot,
+                    "NativeAOT compile" => aot && target != Target::Web,
+                    "Compile player scripts" => target != Target::Web,
                     "Pack tar.gz" => target == Target::Linux && !cfg!(unix),
+                    "Pack web" => target == Target::Web,
                     _ => true,
                 })
                 .collect();
@@ -681,14 +761,29 @@ impl EditorApp {
         let target = match self.args.build_target.as_str() {
             "windows" => Target::Windows,
             "linux" => Target::Linux,
+            "web" => Target::Web,
             "" => Target::from_index(e.settings().build_target),
-            other => return fail(r, format!("Unknown build target '{other}' (windows, linux)")),
+            other => return fail(r, format!("Unknown build target '{other}' (windows, linux, web)")),
         };
         r.platform = target.platform().into();
         let managed = self.build_managed_dir();
-        let support = match self.player_support(target, &managed) {
-            Ok(s) => s,
-            Err(err) => return fail(r, err),
+        // The web player is a page: no executable, .NET runtime or shader compiler goes along.
+        let web = target == Target::Web;
+        let web_player = if web {
+            match self.web_player_dir() {
+                Ok(d) => Some(d),
+                Err(err) => return fail(r, err),
+            }
+        } else {
+            None
+        };
+        let support = if web {
+            PlayerSupport { exe: PathBuf::new(), dotnet: Err("web builds have no .NET runtime".into()), dxc: None }
+        } else {
+            match self.player_support(target, &managed) {
+                Ok(s) => s,
+                Err(err) => return fail(r, err),
+            }
         };
         // Scripting backend: --scripting-backend, else the Build Settings choice.
         let aot = match self.args.scripting_backend.as_str() {
@@ -697,9 +792,19 @@ impl EditorApp {
             "" => e.settings().scripting_backend == 1,
             other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
         };
-        r.scripting_backend = if aot { "NativeAOT" } else { "CoreCLR" }.into();
+        r.scripting_backend = if web {
+            "None"
+        } else if aot {
+            "NativeAOT"
+        } else {
+            "CoreCLR"
+        }
+        .into();
+        if web && (e.settings().server_build || self.args.server_build) {
+            return fail(r, "Dedicated servers are not built for the web: choose Windows or Linux.".into());
+        }
         let aot_zengine = managed.join("aot").join("ZEngine.dll");
-        if aot && target != Target::host() {
+        if aot && target != Target::host() && !web {
             return fail(
                 r,
                 format!(
@@ -710,7 +815,7 @@ impl EditorApp {
                 ),
             );
         }
-        if aot && !aot_zengine.is_file() {
+        if aot && !web && !aot_zengine.is_file() {
             return fail(
                 r,
                 format!(
@@ -750,6 +855,13 @@ impl EditorApp {
         if let Err(err) = std::fs::create_dir_all(out_dir) {
             return fail(r, format!("Cannot create output folder: {err}"));
         }
+        // Web: the game folder is staged in the project, then packed into the output folder's game.pak.
+        let web_out = out_dir.to_path_buf();
+        let staging = self.project_root.join("Library").join("WebBuild");
+        let out_dir: &Path = if web { &staging } else { out_dir };
+        if web && let Err(err) = std::fs::create_dir_all(out_dir) {
+            return fail(r, format!("Cannot create {}: {err}", out_dir.display()));
+        }
         let mut written: BTreeSet<String> = BTreeSet::new(); // relative paths that belong to this build
         let mut copy_ok = true; // false when a directory walk stopped early
         let mut put = |r: &mut BuildReport, src: &Path, rel: &str| {
@@ -762,7 +874,9 @@ impl EditorApp {
         let product: String =
             e.settings().product_name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
         let exe_name = if target == Target::Linux { product.clone() } else { format!("{product}.exe") };
-        put(&mut r, &support.exe, &exe_name);
+        if !web {
+            put(&mut r, &support.exe, &exe_name);
+        }
         let server = e.settings().server_build || self.args.server_build;
         if server {
             // The player starts as a dedicated server; graphics-only and audio content is left out.
@@ -771,7 +885,7 @@ impl EditorApp {
             let _ = zengine_core::files::write_text_file(&boot, "{\n  \"server\": true\n}\n");
             put(&mut r, &boot, "boot.json");
             r.warnings.push("Dedicated server build: textures, audio clips and fonts are not included".into());
-        } else if development {
+        } else if development && !web {
             // Development builds carry the DirectX Shader Compiler for shaders the build did not precompile (a
             // release player draws with its precompiled variants only).
             match &support.dxc {
@@ -861,7 +975,10 @@ impl EditorApp {
         };
         // NativeAOT: the managed layer is compiled into the game library with the scripts (below), and there is no
         // .NET runtime to bundle.
-        if !aot && let Ok(rd) = std::fs::read_dir(&managed) {
+        if !aot
+            && !web
+            && let Ok(rd) = std::fs::read_dir(&managed)
+        {
             let mut entries: Vec<PathBuf> = rd.filter_map(|x| x.ok().map(|x| x.path())).collect();
             entries.sort();
             for f in entries {
@@ -880,7 +997,7 @@ impl EditorApp {
         // The .NET runtime goes along in dotnet/: the managed layer is framework-dependent, and players should not
         // have to install .NET for the scripts to run.
         match &support.dotnet {
-            _ if aot => {}
+            _ if aot || web => {}
             Ok(files) => {
                 for (i, (f, rel)) in files.iter().enumerate() {
                     progress!("Copy engine", 0.3 + 0.7 * i as f32 / files.len() as f32, rel);
@@ -916,7 +1033,9 @@ impl EditorApp {
             // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
             // kernels, compiled into Library/ShaderCache so that the player does not run DXC for them (the variants
             // of shader_feature keywords no material enables are stripped)
-            let staging = self.project_root.join("Library").join("ShaderVariants");
+            // (web builds: WebGL 2 variants, without compute kernels and visual effects, which need compute)
+            let staging =
+                self.project_root.join("Library").join(if web { "ShaderVariantsWeb" } else { "ShaderVariants" });
             let mut db = self.db();
             let assets: Vec<(String, AssetType)> =
                 db.all().iter().map(|x| (x.guid.to_string(), x.asset_type)).collect();
@@ -936,8 +1055,19 @@ impl EditorApp {
                     _ => {}
                 }
             }
-            let shaders =
-                zengine_render::precompile::precompile(&mut db, &staging, &materials, &shader_refs, &compute, &effects);
+            if web {
+                (compute, effects) = (Vec::new(), Vec::new());
+            }
+            let extra: &[&str] = if web { &zengine_render::program::WEB_DEFINES } else { &[] };
+            let shaders = zengine_render::precompile::precompile_with(
+                &mut db,
+                &staging,
+                &materials,
+                &shader_refs,
+                &compute,
+                &effects,
+                extra,
+            );
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.
             for f in std::fs::read_dir(&staging).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
@@ -1036,7 +1166,10 @@ impl EditorApp {
             );
         }
         let mut aot_scripts = Vec::new();
-        if e.script_assembly_path().exists() && e.scripts().ready() {
+        if web && e.script_assembly_path().exists() {
+            r.warnings.push("C# scripts do not run in web builds yet: the game runs without its scripts".into());
+        }
+        if !web && e.script_assembly_path().exists() && e.scripts().ready() {
             let scripts_out =
                 if aot { aot_dir.join("ScriptAssemblies") } else { out_dir.join("Library").join("ScriptAssemblies") };
             if aot {
@@ -1081,7 +1214,7 @@ impl EditorApp {
         step(&mut r, "Compile player scripts", &mut step_start);
 
         // ---- NativeAOT: ZEngine and the script assemblies compiled into managed/GameAssembly.dll|.so ----
-        if aot {
+        if aot && !web {
             progress!("NativeAOT compile", 0.0, "dotnet publish (this can take a few minutes)");
             // Runtime directives: reflection there sees only the generic instantiations named ahead of time.
             let rd = aot_dir.join("rd.xml");
@@ -1167,9 +1300,50 @@ impl EditorApp {
             }
             step(&mut r, "Pack tar.gz", &mut step_start);
         }
-        // "Build And Run" starts the game (a build for another OS does not run here).
-        self.build_pipeline.last_build_exe =
-            if target == Target::host() { out_dir.join(&exe_name) } else { PathBuf::new() };
+        // Web: the page, the player and game.pak in the output folder (the staged game stays for the next build).
+        if let Some(player) = &web_player {
+            progress!("Pack web", 0.0, "game.pak");
+            let mut files = Vec::new();
+            match write_web_pak(out_dir, &written, &web_out.join("game.pak")) {
+                Ok(size) => files.push(("game.pak".to_string(), size)),
+                Err(err) => return fail(r, format!("Cannot pack the game: {err}")),
+            }
+            for name in WEB_PLAYER_FILES {
+                let dst = web_out.join(name);
+                sync_file(&player.join(name), &dst, &mut r);
+                files.push((name.to_string(), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+            }
+            let page = WEB_INDEX_HTML.replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name));
+            if let Err(err) = zengine_core::files::write_text_file(web_out.join("index.html"), &page) {
+                return fail(r, format!("Cannot write index.html: {err}"));
+            }
+            files.push(("index.html".to_string(), page.len() as u64));
+            // The report lists what the output folder holds.
+            r.files = files
+                .into_iter()
+                .map(|(rel, size)| {
+                    let cat = if rel == "game.pak" { "Content" } else { "Engine" };
+                    (rel, cat.to_string(), size)
+                })
+                .collect();
+            r.files.sort_by_key(|f| std::cmp::Reverse(f.2));
+            r.total_size = r.files.iter().map(|f| f.2).sum();
+            r.warnings.push(
+                "Web build: open it through a web server (browsers do not load game.pak from a file:// page); \
+                 Build And Run serves it from the editor"
+                    .into(),
+            );
+            step(&mut r, "Pack web", &mut step_start);
+        }
+        // "Build And Run" starts the game (a build for another OS does not run here; a web build opens in the
+        // browser through the editor's web server).
+        self.build_pipeline.last_build_exe = if web {
+            web_out.join("index.html")
+        } else if target == Target::host() {
+            out_dir.join(&exe_name)
+        } else {
+            PathBuf::new()
+        };
 
         // ---- post-process callbacks ([IPostprocessBuildWithReport]) ----
         progress!("Post-process callbacks", 0.0, "");
@@ -1197,6 +1371,29 @@ impl EditorApp {
             r.total_ms
         );
         r
+    }
+
+    /// Starts the last build: its executable, or a web build's page, served by the editor (see
+    /// [`super::web_server`]), in the default browser. False when there is none to run on this machine.
+    pub fn run_last_build(&mut self) -> bool {
+        let exe = self.build_pipeline.last_build_exe.clone();
+        if exe.as_os_str().is_empty() {
+            return false;
+        }
+        if exe.extension().is_some_and(|x| x == "html") {
+            match super::web_server::serve(exe.parent().unwrap_or(Path::new("."))) {
+                Ok(url) => {
+                    zengine_platform::os::open_with_default_app(&url);
+                }
+                Err(err) => {
+                    log_error!("{err}");
+                    self.set_status(&err, 2);
+                }
+            }
+        } else if !zengine_platform::os::spawn_detached(&exe, &[]) {
+            platform::open_with_shell(&exe);
+        }
+        true
     }
 
     /// Builds the player into `out_dir`: (success, message). The report is kept and saved to
@@ -1241,9 +1438,8 @@ impl EditorApp {
                 (false, true) => a.set_status(BUILD_CANCELLED, 1),
                 (false, false) => a.set_status("Build failed — see the report", 2),
             }
-            let exe = a.build_pipeline.last_build_exe.clone();
-            if ok && run && !exe.as_os_str().is_empty() {
-                platform::open_with_shell(&exe);
+            if ok && run {
+                a.run_last_build();
             }
         }));
     }

@@ -11,8 +11,11 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+#[cfg(not(target_os = "emscripten"))]
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(not(target_os = "emscripten"))]
+use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -78,6 +81,7 @@ struct State {
     entries: Mutex<Entries>,
     io: Mutex<Io>,
     wake: Condvar,
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))] // no writer thread to wait for
     drained: Condvar,
     file: Mutex<Option<File>>,
 }
@@ -97,6 +101,8 @@ static STATE: LazyLock<&'static State> = LazyLock::new(|| {
         drained: Condvar::new(),
         file: Mutex::new(None),
     }));
+    // Web builds have no threads: there [`write`] outputs right away.
+    #[cfg(not(target_os = "emscripten"))]
     thread::Builder::new()
         .name("zengine-log".into())
         .spawn(move || s.run())
@@ -109,6 +115,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl State {
+    #[cfg(not(target_os = "emscripten"))]
     fn run(&self) {
         let mut io = lock(&self.io);
         loop {
@@ -118,24 +125,49 @@ impl State {
             let batch = std::mem::take(&mut io.pending);
             let up_to = io.queued;
             drop(io);
-            if STDOUT.load(Ordering::Relaxed) {
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(batch.as_bytes());
-                let _ = out.flush();
-            }
-            #[cfg(windows)]
-            output_debug_string(&batch);
-            if let Some(f) = lock(&self.file).as_mut() {
-                let _ = f.write_all(batch.as_bytes());
-                let _ = f.flush();
-            }
+            self.output(&batch);
             io = lock(&self.io);
             io.written = up_to;
             self.drained.notify_all();
         }
     }
 
+    /// Writes `batch` to stdout, the debugger and the log file.
+    fn output(&self, batch: &str) {
+        if STDOUT.load(Ordering::Relaxed) {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(batch.as_bytes());
+            let _ = out.flush();
+        }
+        #[cfg(windows)]
+        output_debug_string(batch);
+        if let Some(f) = lock(&self.file).as_mut() {
+            let _ = f.write_all(batch.as_bytes());
+            let _ = f.flush();
+        }
+    }
+
+    /// Writes what is queued on the calling thread (web builds, which have no writer thread).
+    #[cfg(target_os = "emscripten")]
+    fn drain(&self) {
+        let batch = {
+            let mut io = lock(&self.io);
+            io.written = io.queued;
+            std::mem::take(&mut io.pending)
+        };
+        if !batch.is_empty() {
+            self.output(&batch);
+        }
+    }
+
     /// Waits (bounded) until everything queued so far is written.
+    #[cfg(target_os = "emscripten")]
+    fn flush(&self) {
+        self.drain();
+    }
+
+    /// Waits (bounded) until everything queued so far is written.
+    #[cfg(not(target_os = "emscripten"))]
     fn flush(&self) {
         let io = lock(&self.io);
         let target = io.queued;
@@ -167,6 +199,8 @@ pub fn write(level: LogLevel, message: String) {
     // Errors do not wait for the writer (a burst of them would stall the frame up to the flush timeout each):
     // the panic and crash handlers flush before the process ends.
     s.wake.notify_one();
+    #[cfg(target_os = "emscripten")]
+    s.drain();
     let mut e = lock(&s.entries);
     if level.is_error() {
         e.errors += 1;

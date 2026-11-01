@@ -8,6 +8,8 @@ pub mod cb;
 pub mod compute;
 pub mod custom;
 pub mod dxc;
+#[cfg(target_os = "emscripten")]
+mod egl_web;
 pub mod gpu;
 pub mod passthrough;
 pub mod precompile;

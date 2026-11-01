@@ -1,4 +1,4 @@
-# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun] [-Players linux-x64,win-x64]
+# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun] [-Players linux-x64,win-x64,web]
 # Builds the editor and the player and lays out a relocatable folder (default: dist/) the way the editor and the
 # player look for their files next to the executable:
 #   zengine-editor(.exe), zengine-player(.exe)   the Rust binaries
@@ -10,6 +10,7 @@
 #   dxc/            the shader compiler (from rust/.dxc, see scripts/fetch-dxc.ps1)
 #   players/<rid>/  with -Players: the player, .NET runtime and shader compiler of another OS, for building games
 #                   for it from this editor (scripts/players.ps1)
+#   players/web/    with -Players web: the browser player (zengine-player.js, zengine_player.wasm) for web builds
 param(
     [ValidateSet("Release", "Debug")][string]$Config = "Release",
     [string]$Prefix = "",

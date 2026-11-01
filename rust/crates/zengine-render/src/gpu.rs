@@ -71,7 +71,9 @@ const ALL_APIS: [GraphicsApi; 4] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, Gra
 impl GraphicsApi {
     /// The APIs of this platform, in the default priority order.
     pub fn supported() -> Vec<GraphicsApi> {
-        if cfg!(windows) {
+        if cfg!(target_os = "emscripten") {
+            vec![GraphicsApi::OpenGL] // WebGL 2
+        } else if cfg!(windows) {
             vec![GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL]
         } else if cfg!(target_vendor = "apple") {
             vec![GraphicsApi::Metal]
@@ -144,7 +146,12 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let mut features = adapter.features() & WANTED;
-        let mut limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // WebGL 2 is below wgpu's default limits (no storage buffers or compute): web builds take what it has.
+        let mut limits = if cfg!(target_os = "emscripten") {
+            adapter.limits()
+        } else {
+            wgpu::Limits::default().using_resolution(adapter.limits())
+        };
         let ray_query = ray_tracing && adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         if ray_query {
             features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;

@@ -345,10 +345,7 @@ impl EditorApp {
                             b.btn(
                                 "Run",
                                 |a| {
-                                    let exe = a.build_pipeline.last_build_exe.clone();
-                                    if !exe.as_os_str().is_empty() {
-                                        platform::open_with_shell(&exe);
-                                    }
+                                    a.run_last_build();
                                 },
                                 "",
                             );

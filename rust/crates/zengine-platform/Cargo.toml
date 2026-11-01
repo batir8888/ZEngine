@@ -9,14 +9,20 @@ license.workspace = true
 [dependencies]
 zengine-core.workspace = true
 zengine-math.workspace = true
+image.workspace = true
+chrono.workspace = true
+
+# Native platforms only: web builds (wasm32-unknown-emscripten) use the browser through Emscripten instead.
+[target.'cfg(not(target_os = "emscripten"))'.dependencies]
 winit.workspace = true
 gilrs.workspace = true
 arboard.workspace = true
 notify.workspace = true
 ureq.workspace = true
-image.workspace = true
 libloading.workspace = true
-chrono.workspace = true
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

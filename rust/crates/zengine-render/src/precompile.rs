@@ -103,6 +103,20 @@ pub fn precompile(
     compute: &[String],
     effects: &[String],
 ) -> PrecompileReport {
+    precompile_with(db, dir, materials, shaders, compute, effects, &[])
+}
+
+/// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them (web
+/// builds: [`crate::program::WEB_DEFINES`]).
+pub fn precompile_with(
+    db: &mut AssetDatabase,
+    dir: &Path,
+    materials: &[Arc<Material>],
+    shaders: &[String],
+    compute: &[String],
+    effects: &[String],
+    extra: &[&str],
+) -> PrecompileReport {
     let mut report = PrecompileReport::default();
     let mut jobs: Vec<Job> = Vec::new();
     let builtin = Arc::new(format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}"));
@@ -229,6 +243,9 @@ pub fn precompile(
             }
             Err(e) => report.errors.push(e),
         }
+    }
+    for job in &mut jobs {
+        job.3.extend(extra.iter().map(|d| (*d).to_owned()));
     }
     for r in compile_all(&jobs, dir) {
         match r {

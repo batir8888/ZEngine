@@ -12,7 +12,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(target_os = "emscripten"))]
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+/// Web builds have no file system to watch: nothing is ever watched.
+#[cfg(target_os = "emscripten")]
+type RecommendedWatcher = ();
 
 #[derive(Default)]
 struct Pending {
@@ -32,6 +37,17 @@ impl DirectoryWatcher {
     pub fn watch(&mut self, dirs: &[PathBuf]) -> bool {
         self.stop();
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
+        #[cfg(target_os = "emscripten")]
+        {
+            let _ = dirs;
+            false
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        self.watch_native(dirs)
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn watch_native(&mut self, dirs: &[PathBuf]) -> bool {
         let pending = self.pending.clone();
         let handler = move |res: notify::Result<notify::Event>| {
             let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
