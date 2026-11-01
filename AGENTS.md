@@ -51,7 +51,7 @@ C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`manag
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
 | `zengine-bench` | генератор проекта для бенчмарков (`zengine-bench-gen`) |
-| `managed/ZEngine` | ZEngine.dll: API скриптов, загрузчик сборок, Roslyn |
+| `managed/ZEngine`, `managed/ZEngine.Web` | ZEngine.dll: API скриптов, загрузчик сборок, Roslyn; хост .NET веб-плеера (Mono browser-wasm + движок) |
 | `packages/`, `assets/` | встроенные пакеты `com.zengine.*`; шрифт по умолчанию, логотип и иконки |
 | `scripts/`, `tools/` | DXC, `dist.ps1`, `bench.cmd`, `build-linux.sh`; генератор справки API, сравнение бенчмарков, логотип |
 | `docs/` | ТЗ, архитектура, скрипты, CLI, покрытие, пробелы API, заметки о переносе на Rust |

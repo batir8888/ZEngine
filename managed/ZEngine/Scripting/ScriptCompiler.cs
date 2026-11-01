@@ -174,7 +174,9 @@ namespace ZEngine
             try
             {
                 bool linuxTarget = platform == AssemblyLayout.LinuxPlayerPlatform || (platform == AssemblyLayout.EditorPlatform && OperatingSystem.IsLinux());
-                var baseDefines = new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "ZENGINE_STANDALONE", linuxTarget ? "ZENGINE_STANDALONE_LINUX" : "ZENGINE_STANDALONE_WIN" };
+                var baseDefines = platform == AssemblyLayout.WebPlayerPlatform
+                    ? new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "ZENGINE_WEBGL" }
+                    : new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "ZENGINE_STANDALONE", linuxTarget ? "ZENGINE_STANDALONE_LINUX" : "ZENGINE_STANDALONE_WIN" };
                 if (platform == AssemblyLayout.EditorPlatform) { baseDefines.Add("ZENGINE_EDITOR"); baseDefines.Add("ZENGINE_INCLUDE_TESTS"); }
                 foreach (string d in userDefines)
                     if (!string.IsNullOrWhiteSpace(d) && !baseDefines.Contains(d.Trim())) baseDefines.Add(d.Trim());

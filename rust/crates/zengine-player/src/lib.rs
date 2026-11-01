@@ -50,6 +50,15 @@ pub fn player_main() -> i32 {
     run(args, &exe_dir)
 }
 
+/// The web player with C# scripts: Mono's host (managed/ZEngine.Web) calls this from its Main with the managed entry
+/// point. The game starts and schedules its frames; this returns to Main, and the page drives the frames.
+#[cfg(target_os = "emscripten")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zengine_web_main(initialize: zengine_script::InitFn) -> i32 {
+    zengine_script::set_web_entry(initialize);
+    player_main()
+}
+
 /// Runs the player or the server for already parsed arguments (C++ `PlayerMain` after `Parse`).
 pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
     args.resolve(exe_dir);
@@ -81,6 +90,10 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
 /// disabled.
 pub fn managed_dir(exe_dir: &Path) -> PathBuf {
     let managed = exe_dir.join("managed");
+    // Web: ZEngine is part of the player's .NET runtime when it has one; the scripts come from the game.
+    if cfg!(target_os = "emscripten") {
+        return if zengine_script::has_web_entry() { managed } else { PathBuf::new() };
+    }
     if managed.join("ZEngine.dll").exists() || zengine_script::aot_library(&managed).is_file() {
         return managed;
     }
@@ -103,7 +116,7 @@ pub fn engine_config(args: &Args, exe_dir: &Path, graphics: bool) -> EngineConfi
     EngineConfig {
         project_root: args.project.clone(),
         managed_dir,
-        compile_scripts: !aot && (args.compile || !prebuilt.exists()),
+        compile_scripts: !aot && !cfg!(target_os = "emscripten") && (args.compile || !prebuilt.exists()),
         prebuilt_assembly: prebuilt,
         audio: graphics && !args.no_audio,
         graphics,
@@ -361,8 +374,8 @@ pub fn run_player(args: &Args, exe_dir: &Path) -> i32 {
     game.finish()
 }
 
-/// [`run_player`] in a browser: the page drives the frame loop (requestAnimationFrame), so this returns only when the
-/// game could not start; otherwise it ends with the page.
+/// [`run_player`] in a browser: the page drives the frame loop (requestAnimationFrame). This returns once the game has
+/// started (or could not start); the game ends with the page.
 #[cfg(target_os = "emscripten")]
 pub fn run_player_web(args: Args, exe_dir: &Path) -> i32 {
     let mut game = match Game::start(args, exe_dir) {
@@ -376,7 +389,8 @@ pub fn run_player_web(args: Args, exe_dir: &Path) -> i32 {
             log::flush();
         }
         running
-    })
+    });
+    EXIT_OK
 }
 
 /// A running game: what [`run_player`]'s frame loop keeps between frames.

@@ -205,9 +205,9 @@ impl Window {
     }
 }
 
-/// Runs `frame` once per browser animation frame until it returns false. Never returns: the page keeps running
-/// the loop after `main` is gone (Emscripten unwinds the native stack), so `frame` owns everything it needs.
-pub fn run_frames(frame: impl FnMut() -> bool + 'static) -> ! {
+/// Runs `frame` once per browser animation frame until it returns false. Returns right away: the page keeps running
+/// the loop after `main` has returned, so `frame` owns everything it needs.
+pub fn run_frames(frame: impl FnMut() -> bool + 'static) {
     extern "C" fn tick(arg: *mut c_void) {
         // SAFETY: `arg` is the leaked box below, used only on this thread.
         let frame = unsafe { &mut *(arg as *mut Box<dyn FnMut() -> bool>) };
@@ -218,8 +218,9 @@ pub fn run_frames(frame: impl FnMut() -> bool + 'static) -> ! {
     }
     let boxed: Box<Box<dyn FnMut() -> bool>> = Box::new(Box::new(frame));
     // SAFETY: the loop calls `tick` with the leaked box for as long as the page lives; 0 fps = requestAnimationFrame.
-    unsafe { emscripten_set_main_loop_arg(tick, Box::into_raw(boxed) as *mut c_void, 0, 1) };
-    unreachable!("emscripten_set_main_loop_arg with simulate_infinite_loop does not return")
+    // No simulated infinite loop: it unwinds by throwing, which cannot pass the .NET host's frames (managed/ZEngine.Web
+    // calls in from Main); the runtime stays alive after main for the loop.
+    unsafe { emscripten_set_main_loop_arg(tick, Box::into_raw(boxed) as *mut c_void, 0, 0) };
 }
 
 /// The system clipboard is asynchronous in browsers: web builds have none yet.
@@ -364,7 +365,7 @@ extern "C" fn on_touch(kind: c_int, e: *const EmscriptenTouchEvent, _: *mut c_vo
     for t in e.touches.iter().take(e.num_touches.clamp(0, 32) as usize).filter(|t| t.is_changed != 0) {
         feed(InputEvent::Pointer(PointerSample {
             kind: PointerKind::Touch,
-            id: t.identifier as i32,
+            id: t.identifier,
             position: to_pixels(t.target_x, t.target_y),
             contact: !ended,
             in_range: !ended,

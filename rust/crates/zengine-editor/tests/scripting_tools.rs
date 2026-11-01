@@ -953,5 +953,35 @@ int offset;
     let hier = app.toolkit_host("Hierarchy").unwrap().root();
     assert!(texts_starting(hier, "World: ").is_empty(), "no worlds in Edit mode");
     app.show.entity_systems = false;
+
+    // ---- Web builds with scripts: the .NET player (players/web/dotnet/_framework/) in place of the light one, the
+    // page that starts it, and the scripts compiled for the web in game.pak; a newer player's files replace the old.
+    let players = exe_dir.join("players");
+    let _ = std::fs::remove_dir_all(&players);
+    let framework = players.join("web").join("dotnet").join("_framework");
+    write(&framework.join("dotnet.js"), "js");
+    write(&framework.join("old.wasm"), "old");
+    let web_out = dir.path().join("WebOut");
+    write(&web_out.join("zengine_player.wasm"), "light player of an earlier build");
+    app.engine.settings_mut().build_target = 2;
+    let (ok, msg) = app.build_player(&web_out);
+    assert!(ok, "{msg}");
+    assert_eq!(app.build_pipeline.last_build.scripting_backend, "Mono");
+    assert!(!web_out.join("zengine_player.wasm").exists());
+    assert_eq!(std::fs::read_to_string(web_out.join("_framework/dotnet.js")).unwrap(), "js");
+    let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
+    assert!(page.contains("./_framework/dotnet.js") && page.contains("game.pak"), "{page}");
+    let pak = std::fs::read(web_out.join("game.pak")).unwrap();
+    let len = u32::from_le_bytes(pak[8..12].try_into().unwrap()) as usize;
+    let index: Vec<Json> = serde_json::from_slice(&pak[12..12 + len]).unwrap();
+    let paths: Vec<&str> = index.iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert!(paths.contains(&"Library/ScriptAssemblies/Assembly-CSharp.dll"), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.ends_with("Editor.dll") || p.starts_with("managed/")), "{paths:?}");
+    std::fs::remove_file(framework.join("old.wasm")).unwrap();
+    write(&framework.join("dotnet.native.wasm"), "new");
+    let (ok, msg) = app.build_player(&web_out);
+    assert!(ok, "{msg}");
+    assert!(!web_out.join("_framework/old.wasm").exists() && web_out.join("_framework/dotnet.native.wasm").is_file());
+    std::fs::remove_dir_all(&players).unwrap();
     app.shutdown();
 }

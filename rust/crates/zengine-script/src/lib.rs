@@ -20,9 +20,11 @@ pub mod system;
 pub mod templates;
 
 pub use interop::{INTEROP_VERSION, ManagedApi, NativeApi, PhysicsMessage, ScriptMessage};
+#[cfg(target_os = "emscripten")]
+pub use runtime::set_web_entry;
 pub use runtime::{
-    AOT_LIBRARY_LINUX, AOT_LIBRARY_WINDOWS, ManagedRuntime, aot_library, bundled_dotnet_root, find_hostfxr,
-    runtime_bundle_files, target_runtime_bundle_files,
+    AOT_LIBRARY_LINUX, AOT_LIBRARY_WINDOWS, InitFn, ManagedRuntime, aot_library, bundled_dotnet_root, find_hostfxr,
+    has_web_entry, runtime_bundle_files, target_runtime_bundle_files,
 };
 pub use solution::{
     CsprojSpec, ScriptSolutionFiles, build_csproj, build_csproj_default, build_sln, build_sln_single, build_slnx,

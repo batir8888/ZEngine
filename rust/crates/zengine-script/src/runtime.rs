@@ -10,6 +10,9 @@
 //!
 //! A NativeAOT player build has no .NET runtime: its game library ([`aot_library`], ZEngine and the scripts
 //! compiled to native code) is loaded instead and exports the same entry point as `zengine_initialize`.
+//!
+//! The web player with scripts is the other way round: Mono (browser-wasm) starts first and hands the address of
+//! NativeEntry.Initialize to the engine ([`set_web_entry`]); the engine is linked into the same WebAssembly module.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -44,7 +47,27 @@ type LoadAssemblyFn = unsafe extern "C" fn(
     reserved: *mut c_void,
     delegate: *mut *mut c_void,
 ) -> i32;
-type InitFn = unsafe extern "C" fn(native: *const NativeApi, managed: *mut ManagedApi) -> i32;
+/// NativeEntry.Initialize: `int Initialize(void* nativeApi, void* managedApi)`.
+pub type InitFn = unsafe extern "C" fn(native: *const NativeApi, managed: *mut ManagedApi) -> i32;
+
+#[cfg(target_os = "emscripten")]
+thread_local! {
+    static WEB_ENTRY: std::cell::Cell<Option<InitFn>> = const { std::cell::Cell::new(None) };
+}
+
+/// Web player: the managed entry point Mono's host passed in (managed/ZEngine.Web); the runtime starts with it.
+#[cfg(target_os = "emscripten")]
+pub fn set_web_entry(init: InitFn) {
+    WEB_ENTRY.set(Some(init));
+}
+
+/// Whether this process has a .NET runtime to start: always, except a web player without one (no scripts).
+pub fn has_web_entry() -> bool {
+    #[cfg(target_os = "emscripten")]
+    return WEB_ENTRY.get().is_some();
+    #[cfg(not(target_os = "emscripten"))]
+    true
+}
 
 /// `hostfxr_delegate_type::hdt_load_assembly_and_get_function_pointer`.
 const HDT_LOAD_ASSEMBLY_AND_GET_FUNCTION_POINTER: i32 = 5;
@@ -342,6 +365,14 @@ impl ManagedRuntime {
 
     fn start_inner(&mut self, managed_dir: &Path, native_api: &NativeApi) -> Result<(), String> {
         self.dir = managed_dir.to_path_buf();
+        #[cfg(target_os = "emscripten")]
+        {
+            let init = WEB_ENTRY.get().ok_or("This web player has no .NET runtime (the build has no scripts)")?;
+            self.exchange_tables(init, native_api)?;
+            log_info!("Mono (.NET browser-wasm) started; scripts load from '{}'", managed_dir.display());
+            return Ok(());
+        }
+        #[allow(unreachable_code)]
         let aot = aot_library(managed_dir);
         if aot.is_file() {
             return self.start_aot(&aot, native_api);
