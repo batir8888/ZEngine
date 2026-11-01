@@ -182,7 +182,8 @@ fn build_summary(r: &Json) -> String {
 
 /// This machine's OS builds with both backends; another OS needs its prebuilt player in the editor's
 /// `players/<rid>/` (or `ZENGINE_PLAYERS_DIR`) and builds with CoreCLR only. The web needs `players/web/` (or, for
-/// an editor in a cargo target folder, the web player built next to it) and runs no scripts yet.
+/// an editor in a cargo target folder, the web player built next to it); C# scripts there need the player with .NET,
+/// `players/web/dotnet/`, and run on Mono.
 fn targets(g: &Global) -> Report {
     let host = if cfg!(windows) { "windows" } else { "linux" };
     let editor_dir =
@@ -212,11 +213,16 @@ fn targets(g: &Global) -> Report {
     let web_dirs = players.iter().map(|p| p.join("web"));
     let dev_dirs = dev_web.iter().flat_map(|t| ["dist", "release", "debug"].map(|p| t.join(p)));
     let web = web_dirs.chain(dev_dirs).map(|d| d.join("zengine_player.wasm")).find(|w| w.is_file());
+    let dotnet_dirs = players.iter().map(|p| p.join("web")).chain(dev_web.clone()).map(|d| d.join("dotnet"));
+    let dotnet = dotnet_dirs.map(|d| d.join("_framework").join("dotnet.js")).find(|f| f.is_file());
+    let backends: &[&str] = if web.is_some() && dotnet.is_some() { &["mono"] } else { &[] };
     list.push(json!({"name": "web", "platform": "WebGL", "available": web.is_some(), "host": false,
-                     "backends": [], "player": web.as_ref().map(|p| p.display().to_string())}));
-    human.push(match web {
-        Some(_) => "web: WebGL 2 in the browser, no C# scripts yet (players/web)".to_string(),
-        None => "web: not available (no players/web next to the editor)".to_string(),
+                     "backends": backends, "player": web.as_ref().map(|p| p.display().to_string()),
+                     "dotnetPlayer": dotnet.as_ref().map(|p| p.display().to_string())}));
+    human.push(match (&web, &dotnet) {
+        (Some(_), Some(_)) => "web: WebGL 2 in the browser, C# scripts on mono (players/web)".to_string(),
+        (Some(_), None) => "web: WebGL 2 in the browser, no C# scripts (no players/web/dotnet)".to_string(),
+        (None, _) => "web: not available (no players/web next to the editor)".to_string(),
     });
     Report::new(json!({"host": host, "targets": list})).human(human.join("\n"))
 }

@@ -358,7 +358,8 @@ impl EditorApp {
             |a| {
                 let target = Target::from_index(a.engine.settings().build_target);
                 if target == Target::Web {
-                    "A page that runs the game in the browser: the player compiled to WebAssembly (players/web/ next                      to the editor), the game packed into game.pak. C# scripts do not run in web builds yet."
+                    "A page that runs the game in the browser: the player compiled to WebAssembly (players/web/ next \
+                     to the editor), the game packed into game.pak. C# scripts run on .NET's Mono interpreter."
                         .to_string()
                 } else if target == Target::host() {
                     format!("A {} player built on this machine.", target.name())
