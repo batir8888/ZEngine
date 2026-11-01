@@ -125,23 +125,33 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 #### Веб-сборки
 
 Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера с WebGL 2: `index.html`,
-`zengine-player.js`, `zengine_player.wasm` и `game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные под WebGL).
+плеер и `game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные под WebGL). Плееров два:
+
+* игра без скриптов C# получает лёгкий плеер — `zengine-player.js` и `zengine_player.wasm`;
+* игра со скриптами — плеер с .NET в `_framework\`: рантайм Mono для browser-wasm и движок, слинкованные в один
+  модуль wasm. Скрипты компилируются под платформу WebGL (define `ZENGINE_WEBGL`, без `ZENGINE_STANDALONE`)
+  и кладутся в `game.pak`; в браузере их выполняет интерпретатор Mono, так что пересобирать плеер под игру не нужно.
+
 Страницу нужно открывать с HTTP-сервера, не через `file://`: Build And Run сам раздаёт папку сборки на `127.0.0.1` и
 открывает её в браузере по умолчанию, для публикации подойдёт любой статический хостинг (MIME `application/wasm` для
 `.wasm`). Звук запускается после первого клика или нажатия клавиши — так требуют браузеры.
 
-Плеер для браузера редактор берёт из `players\web\`. Его собирает Emscripten SDK 3.1.56 (та же версия, что у .NET
-browser-wasm):
+Плееры для браузера редактор берёт из `players\web\` (с .NET — из `players\web\dotnet\`). Их собирают Emscripten SDK
+3.1.56 и, для плеера с .NET, отдельный .NET SDK с workload `wasm-tools` в `rust\.dotnet` (в системный .NET workload
+без прав администратора не поставить; workload приносит свой Emscripten той же версии). Оба скрипта скачивают около
+1,5 ГБ:
 
 ```bat
-powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1      rem Emscripten SDK в rust\.emsdk
-powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web  rem или scripts\dist.ps1 -Players web
+powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk
+powershell -ExecutionPolicy Bypass -File scripts\fetch-dotnet-wasm.ps1  rem .NET SDK + wasm-tools в rust\.dotnet
+powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem или scripts\dist.ps1 -Players web
 ```
 
-Ограничения первой версии: нет скриптов C# (в браузере проверены рендер сцены, физика и звук; сборка
-со скриптами предупреждает), теней, пробников отражений, compute-шейдеров и VFX Graph; нет HTTP-запросов, геймпадов
-и буфера обмена; потоков нет — задачи и декодирование звука идут на основном потоке. Модуль wasm пока не
-оптимизируется `wasm-opt`.
+Ограничения: нет теней, пробников отражений, compute-шейдеров и VFX Graph; нет HTTP-запросов, геймпадов и буфера
+обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
+(без AOT), они не могут вызывать нативный код (`DllImport`, `[UnmanagedCallersOnly]`), сборки не выгружаются.
+Модули wasm не оптимизируются `wasm-opt`, библиотека классов .NET не триммируется: сборка со скриптами весит
+около 45 МБ, без них — около 20 МБ.
 
 Профили cargo (`rust\Cargo.toml`, линкер — `rust\.cargo\config.toml`):
 

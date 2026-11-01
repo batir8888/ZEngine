@@ -122,7 +122,10 @@ namespace ZEngine
         }
 
         static readonly long s_startStamp = System.Diagnostics.Stopwatch.GetTimestamp();
-        static readonly double s_startOffset = (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds;
+        // (a browser page has no process: web players count from the first use)
+        static readonly double s_startOffset = OperatingSystem.IsBrowser()
+            ? 0.0
+            : (DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalSeconds;
         // Real seconds since the process started.
         public static float realtimeSinceStartup
             => (float)(s_startOffset + (double)(System.Diagnostics.Stopwatch.GetTimestamp() - s_startStamp) / System.Diagnostics.Stopwatch.Frequency);

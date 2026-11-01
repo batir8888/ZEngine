@@ -21,6 +21,7 @@ namespace ZEngine
         internal const string EditorPlatform = "Editor";
         internal const string PlayerPlatform = "WindowsStandalone64";
         internal const string LinuxPlayerPlatform = "LinuxStandalone64";
+        internal const string WebPlayerPlatform = "WebGL";
         internal static readonly Version EngineVersion = new Version(0, 4, 0);
 
         internal sealed class Unit

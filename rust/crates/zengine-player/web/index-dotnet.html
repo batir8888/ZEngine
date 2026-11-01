@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{PRODUCT_NAME}}</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+  #status {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, 80vw);
+    font: 14px system-ui, sans-serif; color: #ccc; text-align: center;
+  }
+  #bar { height: 6px; margin-top: 10px; background: #333; border-radius: 3px; overflow: hidden; }
+  #fill { height: 100%; width: 0; background: #4c8dff; transition: width 0.1s; }
+  #status.error { color: #ff7b7b; white-space: pre-wrap; text-align: left; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1"></canvas>
+<div id="status"><div id="text">Loading…</div><div id="bar"><div id="fill"></div></div></div>
+<script type="module">
+  // ZEngine web player with C# scripts: the .NET runtime (Mono, _framework/) with the engine linked in. game.pak holds
+  // the built game ("ZENGPAK1", a little-endian u32 index length, the JSON index [{path, size}], then the files back
+  // to back); it is unpacked into /game before Main starts the engine.
+  const statusBox = document.getElementById('status');
+  const statusText = document.getElementById('text');
+  const fill = document.getElementById('fill');
+  const canvas = document.getElementById('canvas');
+
+  // The last lines of the log, shown when the game stops.
+  const recent = [];
+  for (const level of ['log', 'warn', 'error']) {
+    const write = console[level].bind(console);
+    console[level] = (...args) => {
+      recent.push(args.join(' '));
+      if (recent.length > 12) recent.shift();
+      write(...args);
+    };
+  }
+
+  function fail(message) {
+    statusBox.style.display = '';
+    statusBox.className = 'error';
+    statusText.textContent = `${message}\n\n${recent.join('\n')}`;
+    document.getElementById('bar').style.display = 'none';
+  }
+
+  async function fetchWithProgress(url, onProgress) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    const total = Number(response.headers.get('Content-Length')) || 0;
+    if (!response.body || !total) return new Uint8Array(await response.arrayBuffer());
+    // A compressed transfer reports the compressed length: the progress is then approximate.
+    const chunks = [];
+    let received = 0;
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      onProgress(Math.min(received / total, 1));
+    }
+    const data = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      data.set(c, offset);
+      offset += c.length;
+    }
+    return data;
+  }
+
+  function unpack(Module, pak) {
+    const magic = new TextDecoder().decode(pak.subarray(0, 8));
+    if (magic !== 'ZENGPAK1') throw new Error('game.pak is not a ZEngine package');
+    const view = new DataView(pak.buffer, pak.byteOffset, pak.byteLength);
+    const indexLength = view.getUint32(8, true);
+    const index = JSON.parse(new TextDecoder().decode(pak.subarray(12, 12 + indexLength)));
+    let offset = 12 + indexLength;
+    for (const file of index) {
+      const slash = file.path.lastIndexOf('/');
+      const dir = slash < 0 ? '' : file.path.substring(0, slash);
+      const parent = Module.FS_createPath('/', 'game/' + dir, true, true);
+      Module.FS_createDataFile(parent, file.path.substring(slash + 1), pak.subarray(offset, offset + file.size), true, true, true);
+      offset += file.size;
+    }
+  }
+
+  // glow (wgpu's GL layer) links wasm-bindgen, whose imports come from modules of its own; on Emscripten they are
+  // never called, so they only need to exist. The .NET loader instantiates the module, so its imports get them here.
+  function wasmBindgenStubs() {
+    return new Proxy({}, {
+      get: (_, name) => () => { throw new Error(`wasm-bindgen import called in a web build: ${String(name)}`); },
+    });
+  }
+  function withStubs(imports) {
+    if (imports && typeof imports === 'object' && 'env' in imports) {
+      imports.__wbindgen_placeholder__ ??= wasmBindgenStubs();
+      imports.__wbindgen_externref_xform__ ??= wasmBindgenStubs();
+    }
+    return imports;
+  }
+  const instantiate = WebAssembly.instantiate;
+  const instantiateStreaming = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiate = (source, imports) => instantiate(source, withStubs(imports));
+  WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, withStubs(imports));
+
+  async function start() {
+    const pak = fetchWithProgress('game.pak', (f) => { fill.style.width = `${Math.round(f * 100)}%`; });
+    const { dotnet } = await import('./_framework/dotnet.js');
+    const runtime = await dotnet
+      .withModuleConfig({ canvas, onAbort: (what) => fail(`The game stopped: ${what}`) })
+      .withApplicationArgumentsFromQuery()
+      .create();
+    statusText.textContent = 'Starting…';
+    unpack(runtime.Module, await pak);
+    statusBox.style.display = 'none';
+    canvas.focus();
+    const code = await runtime.runMain();
+    if (code !== 0) fail(`The game stopped (exit code ${code}).`);
+  }
+
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); fail('The WebGL context was lost; reload the page.'); });
+  canvas.addEventListener('pointerdown', () => canvas.focus());
+  if (!document.createElement('canvas').getContext('webgl2')) {
+    fail('This browser has no WebGL 2.');
+  } else {
+    start().catch((e) => fail(`Could not start the game: ${e.message ?? e}`));
+  }
+</script>
+</body>
+</html>

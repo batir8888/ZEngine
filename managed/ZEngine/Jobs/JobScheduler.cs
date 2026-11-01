@@ -174,7 +174,8 @@ namespace ZEngine.Jobs
         static int s_workerCount = -1;
 
         internal static readonly int MaxWorkers = Math.Clamp(Environment.ProcessorCount - 1, 1, JobsUtility.MaxJobThreadCount - 1);
-        internal static int DefaultWorkers => MaxWorkers;
+        // Browsers (web builds) have one thread: jobs run on it when they are completed.
+        internal static int DefaultWorkers => OperatingSystem.IsBrowser() ? 0 : MaxWorkers;
 
         internal static int WorkerCount
         {
@@ -191,7 +192,7 @@ namespace ZEngine.Jobs
         // ---- workers ---------------------------------------------------------------------------------------------
         static void EnsureWorkers()
         {
-            if (Volatile.Read(ref s_started) != 0) return;
+            if (Volatile.Read(ref s_started) != 0 || OperatingSystem.IsBrowser()) return;
             lock (s_lock)
             {
                 if (s_started != 0) return;

@@ -11,8 +11,10 @@
 #                          (the real libraries are loaded on the Linux machine)
 #   win-x64 on Linux       the x86_64-pc-windows-gnu target with mingw-w64 (x86_64-w64-mingw32-gcc)
 # -Rid web lays out players/web/ instead: zengine-player.js and zengine_player.wasm, the player for browsers
-# (wasm32-unknown-emscripten with the Emscripten SDK of rust/.emsdk, see scripts/fetch-emsdk.ps1); web builds need
-# no .NET runtime or shader compiler.
+# (wasm32-unknown-emscripten with the Emscripten SDK of rust/.emsdk, see scripts/fetch-emsdk.ps1), and dotnet/_framework/,
+# the player for games with C# scripts: .NET for browser-wasm (Mono) relinked with the engine as a static library
+# (managed/ZEngine.Web, built with the .NET SDK of rust/.dotnet, see scripts/fetch-dotnet-wasm.ps1; without it this
+# player is skipped). Web builds need no shader compiler.
 param(
     [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64", "web")][string]$Rid,
     [string]$Prefix = "",
@@ -52,6 +54,44 @@ if ($Rid -eq "web") {
     New-Item -ItemType Directory -Force $out | Out-Null
     foreach ($f in @("zengine-player.js", "zengine_player.wasm")) {
         Copy-Item -Force (Join-Path $root "rust/target/$triple/$targetDir/$f") (Join-Path $out $f)
+    }
+
+    # The player with .NET: the engine as a static library, ZEngine.dll without Roslyn (-p:ZEngineWeb=true), and the
+    # .NET runtime relinked with both by the wasm-tools workload.
+    $dotnetRoot = Join-Path $root "rust/.dotnet"
+    $dotnet = Join-Path $dotnetRoot $(if ($isWin) { "dotnet.exe" } else { "dotnet" })
+    if (-not (Test-Path $dotnet)) {
+        Write-Warning "No .NET SDK with wasm-tools in rust/.dotnet (scripts/fetch-dotnet-wasm.ps1): players/web has no player for games with C# scripts"
+    } else {
+        Write-Host "=== Web player with .NET"
+        $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-web-" + [Guid]::NewGuid())
+        Push-Location (Join-Path $root "rust")
+        try {
+            $cargoArgs = @("rustc", "-p", "zengine-player", "--lib", "--crate-type", "staticlib", "--target", $triple)
+            if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
+            & cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) { throw "cargo rustc (staticlib) failed" }
+        } finally { Pop-Location }
+        $env:DOTNET_ROOT = $dotnetRoot
+        $env:DOTNET_MULTILEVEL_LOOKUP = "0"
+        $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+        try {
+            & $dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -p:ZEngineWeb=true `
+                -p:BaseIntermediateOutputPath=obj/web/ -o (Join-Path $tmp "zengine")
+            if ($LASTEXITCODE -ne 0) { throw "dotnet build of ZEngine (web flavor) failed" }
+            & $dotnet publish (Join-Path $root "managed/ZEngine.Web/ZEngine.Web.csproj") -c Release -o (Join-Path $tmp "publish") `
+                "-p:ZEngineWebDll=$(Join-Path $tmp 'zengine/ZEngine.dll')" `
+                "-p:ZEngineNativeLib=$(Join-Path $root "rust/target/$triple/$targetDir/libzengine_player.a")"
+            if ($LASTEXITCODE -ne 0) { throw "dotnet publish of managed/ZEngine.Web failed" }
+            # Also next to the cargo target folder, where an editor run from rust/target finds it.
+            foreach ($dir in @((Join-Path $out "dotnet"), (Join-Path $root "rust/target/$triple/dotnet"))) {
+                if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+                New-Item -ItemType Directory -Force $dir | Out-Null
+                Copy-Item -Recurse (Join-Path $tmp "publish/wwwroot/_framework") $dir
+            }
+        } finally {
+            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+        }
     }
     Write-Host ""
     Write-Host "players/web ready: $out"

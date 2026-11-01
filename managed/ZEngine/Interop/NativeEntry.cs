@@ -6,15 +6,18 @@ using System.Text;
 namespace ZEngine.Interop
 {
     // Bound by the native host through hostfxr (UnmanagedCallersOnly). Exchanges the two function tables. In the
-    // NativeAOT flavor (ZENGINE_AOT: no Roslyn) the game library exports Initialize as `zengine_initialize`.
+    // NativeAOT flavor (ZENGINE_AOT: no Roslyn) the game library exports Initialize as `zengine_initialize`; the web
+    // player (ZENGINE_WEB) passes its address to the engine at startup (managed/ZEngine.Web).
     public static unsafe class NativeEntry
     {
         const ulong ExpectedNativeApiSize = 0; // validated against sizeof at runtime
-#if ZENGINE_AOT
+#if ZENGINE_WEB
+        const string AotNoCompiler = "a web player has no C# compiler: its scripts are compiled by the editor's build";
+#elif ZENGINE_AOT
         const string AotNoCompiler = "a NativeAOT player has no C# compiler: its scripts are compiled into the game library";
 #endif
 
-#if ZENGINE_AOT
+#if ZENGINE_AOT && !ZENGINE_WEB
         [UnmanagedCallersOnly(EntryPoint = "zengine_initialize", CallConvs = new[] { typeof(CallConvCdecl) })]
 #else
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]

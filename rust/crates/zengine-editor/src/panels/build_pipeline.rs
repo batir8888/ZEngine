@@ -20,8 +20,10 @@
 //! Web (WebGL 2 in the browser): the player compiled to WebAssembly (`zengine-player.js` and
 //! `zengine_player.wasm` from `players/web/`, or the editor's cargo target folder in development), the page
 //! `index.html`, and `game.pak` with what a desktop build has besides its executable, `managed/`, `dotnet/` and
-//! `dxc/` (the content is staged in `Library/WebBuild/`, then packed; the format is in [`write_web_pak`]). C# scripts
-//! do not run in web builds yet. Build And Run serves the folder on 127.0.0.1 ([`super::web_server`]).
+//! `dxc/` (the content is staged in `Library/WebBuild/`, then packed; the format is in [`write_web_pak`]). A game
+//! with C# scripts takes the player with the .NET runtime instead (`players/web/dotnet/_framework/`: Mono for
+//! browser-wasm with the engine linked in, see managed/ZEngine.Web), and its script assemblies, compiled for the
+//! WebGL platform, go into `game.pak`. Build And Run serves the folder on 127.0.0.1 ([`super::web_server`]).
 //!
 //! Scripting backends: CoreCLR (the layout above) or NativeAOT, for this machine's OS only: ZEngine (the editor's
 //! `managed/aot/ZEngine.dll`, built without Roslyn) and the player script assemblies are compiled by `dotnet publish`
@@ -266,6 +268,13 @@ const WEB_PLAYER_FILES: [&str; 2] = ["zengine-player.js", "zengine_player.wasm"]
 
 /// The page of a web build: loads `game.pak` and starts the player (`{{PRODUCT_NAME}}` is the title).
 const WEB_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index.html");
+
+/// The page of a web build with scripts: starts the .NET runtime of `_framework/`, which starts the engine.
+const WEB_DOTNET_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index-dotnet.html");
+
+/// The folder of the web player with .NET below the web player's (`players/web/dotnet/`): `_framework/`, as
+/// managed/ZEngine.Web publishes it.
+const WEB_DOTNET_DIR: &str = "dotnet";
 
 /// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK1`, the length of the index as a
 /// little-endian u32, the index (JSON `[{"path", "size"}]`, paths relative to the game folder), then the files back
@@ -670,6 +679,24 @@ impl EditorApp {
         })
     }
 
+    /// The folder with the web player with .NET (`_framework/`): `players/web/dotnet/`, else, for an editor run from a
+    /// cargo target folder, `wasm32-unknown-emscripten/dotnet/` next to it (where scripts/players.ps1 publishes it).
+    fn web_dotnet_dir(&self) -> Result<PathBuf, String> {
+        let complete = |d: &Path| d.join("_framework").join("dotnet.js").is_file();
+        let dir = self.players_dir().join(Target::Web.rid()).join(WEB_DOTNET_DIR);
+        if complete(&dir) {
+            return Ok(dir);
+        }
+        let dev = self.exe_dir.parent().map(|t| t.join("wasm32-unknown-emscripten").join(WEB_DOTNET_DIR));
+        dev.filter(|d| complete(d)).ok_or_else(|| {
+            format!(
+                "The web player with .NET (for C# scripts) was not found: {} is missing. Editor distributions carry \
+                 it (scripts/dist.ps1 -Players web); in development build it with scripts/players.ps1 -Rid web.",
+                dir.join("_framework").join("dotnet.js").display()
+            )
+        })
+    }
+
     /// Builds the player into `out_dir` (C++ `RunBuild`).
     pub fn run_build(&mut self, out_dir: &Path, development: bool) -> BuildReport {
         let e = self.engine.clone();
@@ -769,8 +796,10 @@ impl EditorApp {
         let managed = self.build_managed_dir();
         // The web player is a page: no executable, .NET runtime or shader compiler goes along.
         let web = target == Target::Web;
+        // Web builds with C# scripts run them on the player with the .NET runtime; others take the lighter player.
+        let web_scripts = web && e.script_assembly_path().exists() && e.scripts().ready();
         let web_player = if web {
-            match self.web_player_dir() {
+            match if web_scripts { self.web_dotnet_dir() } else { self.web_player_dir() } {
                 Ok(d) => Some(d),
                 Err(err) => return fail(r, err),
             }
@@ -792,7 +821,9 @@ impl EditorApp {
             "" => e.settings().scripting_backend == 1,
             other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
         };
-        r.scripting_backend = if web {
+        r.scripting_backend = if web_scripts {
+            "Mono"
+        } else if web {
             "None"
         } else if aot {
             "NativeAOT"
@@ -1166,10 +1197,7 @@ impl EditorApp {
             );
         }
         let mut aot_scripts = Vec::new();
-        if web && e.script_assembly_path().exists() {
-            r.warnings.push("C# scripts do not run in web builds yet: the game runs without its scripts".into());
-        }
-        if !web && e.script_assembly_path().exists() && e.scripts().ready() {
+        if e.script_assembly_path().exists() && e.scripts().ready() {
             let scripts_out =
                 if aot { aot_dir.join("ScriptAssemblies") } else { out_dir.join("Library").join("ScriptAssemblies") };
             if aot {
@@ -1308,12 +1336,39 @@ impl EditorApp {
                 Ok(size) => files.push(("game.pak".to_string(), size)),
                 Err(err) => return fail(r, format!("Cannot pack the game: {err}")),
             }
-            for name in WEB_PLAYER_FILES {
-                let dst = web_out.join(name);
-                sync_file(&player.join(name), &dst, &mut r);
-                files.push((name.to_string(), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+            // The player of the other kind may be left from an earlier build.
+            let framework = web_out.join("_framework");
+            if web_scripts {
+                for name in WEB_PLAYER_FILES {
+                    let _ = std::fs::remove_file(web_out.join(name));
+                }
+                let src = player.join("_framework");
+                let (found, err) = walk_files(&src);
+                if let Some(err) = err {
+                    return fail(r, format!("Cannot read the web player {}: {err}", src.display()));
+                }
+                let rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
+                // Files of an earlier version of the player go.
+                for f in walk_files(&framework).0 {
+                    if !rels.contains(&rel_path(&f, &framework)) {
+                        let _ = std::fs::remove_file(f);
+                    }
+                }
+                for rel in &rels {
+                    let dst = framework.join(rel);
+                    sync_file(&src.join(rel), &dst, &mut r);
+                    files.push((format!("_framework/{rel}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&framework);
+                for name in WEB_PLAYER_FILES {
+                    let dst = web_out.join(name);
+                    sync_file(&player.join(name), &dst, &mut r);
+                    files.push((name.to_string(), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                }
             }
-            let page = WEB_INDEX_HTML.replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name));
+            let template = if web_scripts { WEB_DOTNET_INDEX_HTML } else { WEB_INDEX_HTML };
+            let page = template.replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name));
             if let Err(err) = zengine_core::files::write_text_file(web_out.join("index.html"), &page) {
                 return fail(r, format!("Cannot write index.html: {err}"));
             }
