@@ -89,17 +89,20 @@ impl Component for ReflectionProbe {
 
 /// A box of light probes for baked lighting (Lighting > Generate Lighting): a grid with `spacing` between probes
 /// over the box (world axes, `center` relative to the object). Surfaces and dynamic objects inside take their
-/// ambient light from the probes: bounced light, emissive surfaces, occluded ambient light, baked lights.
+/// ambient light from the probes: bounced light, emissive surfaces, occluded ambient light, baked lights. Where
+/// volumes overlap, the one with the denser probes wins.
 #[derive(Clone, Debug)]
 pub struct ProbeVolume {
     pub size: Vec3,
     pub center: Vec3,
     pub spacing: f32,
+    /// How far off a surface its light is sampled, in probe spacings: more keeps light from leaking through walls.
+    pub normal_bias: f32,
 }
 
 impl Default for ProbeVolume {
     fn default() -> Self {
-        Self { size: Vec3::new(10.0, 5.0, 10.0), center: Vec3::ZERO, spacing: 1.0 }
+        Self { size: Vec3::new(10.0, 5.0, 10.0), center: Vec3::ZERO, spacing: 1.0, normal_bias: 0.5 }
     }
 }
 
@@ -111,5 +114,6 @@ impl Component for ProbeVolume {
         ar.vector(&p("size"), &mut self.size);
         ar.vector(&p("center"), &mut self.center);
         ar.float(&p_range("spacing", 0.1, 20.0), &mut self.spacing);
+        ar.float(&p_range("normalBias", 0.0, 1.0), &mut self.normal_bias);
     }
 }

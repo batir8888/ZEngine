@@ -34,10 +34,14 @@ cbuffer FrameCB : register(b0) {
     float4 probePos[4];
     float4 probeParams[4];
     float4 probeCount;
-    // Baked light probe grid: box (giMin.w = probe spacing), giParams x on, yzw probes along x, y, z.
-    float4 giMin;
-    float4 giMax;
-    float4 giParams;
+    // Baked light probe grids, finest first: box (giMin.w probe spacing), where the first probe is in the textures and
+    // how far from there the last one is, how far off a surface it is sampled per axis; giCount.x grids.
+    float4 giMin[8];
+    float4 giMax[8];
+    float4 giFirst[8];
+    float4 giExtent[8];
+    float4 giBias[8];
+    float4 giCount;
     // Soft shadows per light: x the light's size (radius; directional: tan of half its angular diameter; 0 hard),
     // y z near and far plane of its shadow map, w tan of its half field of view.
     float4 lightSoft[8];
@@ -72,6 +76,7 @@ SamplerState samRaw : register(s5);
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
 #endif
 Texture3D giR : register(t21);                          // light probes per channel: constant, normal x, y, z
+                                                        // (all the grids side by side)
 Texture3D giG : register(t22);
 Texture3D giB : register(t23);
 SamplerState samLinear : register(s0);
@@ -303,37 +308,51 @@ float3 ZEngineAmbient(float3 N) {
     return ToLinear(ambient.rgb) * (0.6 + 0.4 * hemi);
 }
 
-// The ambient light at wpos: from the baked light probe grid inside it (fading out over one probe spacing
-// outside), else the scene's ambient light.
+// Grid k's share of what the finer grids left open: all of it in its box, fading out over one probe spacing outside.
+// Sampled off the surface towards N, so that probes behind a wall count less.
+void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4 r, inout float4 g, inout float4 b) {
+    float3 inside = min(wpos - giMin[k].xyz, giMax[k].xyz - wpos);
+    float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin[k].w, 1e-3)) * open;
+    if (w > 0.0) {
+        float3 size = max(giMax[k].xyz - giMin[k].xyz, 1e-4);
+        float3 uvw = giFirst[k].xyz + saturate((wpos + N * giBias[k].xyz - giMin[k].xyz) / size) * giExtent[k].xyz;
+        r += giR.SampleLevel(samProbe, uvw, 0) * w;
+        g += giG.SampleLevel(samProbe, uvw, 0) * w;
+        b += giB.SampleLevel(samProbe, uvw, 0) * w;
+        open -= w;
+    }
+}
+
+// The baked light probes at wpos for a surface facing N, as coefficients per channel, weighted; returns the share of
+// the light they give, the rest being the scene's ambient light.
+float ZEngineProbes(float3 N, float3 wpos, out float4 r, out float4 g, out float4 b) {
+    r = 0;
+    g = 0;
+    b = 0;
+    float open = 1.0;
+#define ZENGINE_GRID(k) ZEngineAddGrid(k, N, wpos, open, r, g, b)
+    ZENGINE_EACH_LIGHT((int)giCount.x, ZENGINE_GRID)
+#undef ZENGINE_GRID
+    return 1.0 - open;
+}
+
+// The ambient light at wpos: from the baked light probes around it, else the scene's ambient light.
 float3 ZEngineAmbientAt(float3 N, float3 wpos) {
-    float3 a = ZEngineAmbient(N);
-    if (giParams.x < 0.5) return a;
-    float3 inside = min(wpos - giMin.xyz, giMax.xyz - wpos);
-    float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin.w, 1e-3));
-    if (w <= 0.0) return a;
-    float3 n = giParams.yzw;
-    float3 uvw = (saturate((wpos - giMin.xyz) / max(giMax.xyz - giMin.xyz, 1e-4)) * (n - 1.0) + 0.5) / n;
+    float4 r, g, b;
+    float w = ZEngineProbes(N, wpos, r, g, b);
     float4 nn = float4(1.0, N);
-    float3 baked = float3(dot(giR.SampleLevel(samProbe, uvw, 0), nn), dot(giG.SampleLevel(samProbe, uvw, 0), nn),
-                          dot(giB.SampleLevel(samProbe, uvw, 0), nn));
-    return lerp(a, max(baked, 0.0), w);
+    return ZEngineAmbient(N) * (1.0 - w) + max(float3(dot(r, nn), dot(g, nn), dot(b, nn)), 0.0);
 }
 
 // The ambient light towards `to` as a multiple of the ambient light towards `from` (0..2), at wpos.
 float3 ZEngineAmbientRatio(float3 to, float3 from, float3 wpos) {
     float3 color = ToLinear(ambient.rgb);
     float3 a = color * (0.6 + 0.4 * (to.y * 0.5 + 0.5)), b = color * (0.6 + 0.4 * (from.y * 0.5 + 0.5));
-    if (giParams.x > 0.5) {
-        float3 inside = min(wpos - giMin.xyz, giMax.xyz - wpos);
-        float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin.w, 1e-3));
-        float3 n = giParams.yzw;
-        float3 uvw = (saturate((wpos - giMin.xyz) / max(giMax.xyz - giMin.xyz, 1e-4)) * (n - 1.0) + 0.5) / n;
-        float4 r = giR.SampleLevel(samProbe, uvw, 0), g = giG.SampleLevel(samProbe, uvw, 0);
-        float4 c = giB.SampleLevel(samProbe, uvw, 0);
-        float4 p = float4(1.0, to), q = float4(1.0, from);
-        a = lerp(a, max(float3(dot(r, p), dot(g, p), dot(c, p)), 0.0), w);
-        b = lerp(b, max(float3(dot(r, q), dot(g, q), dot(c, q)), 0.0), w);
-    }
+    float4 r, g, c;
+    float w = ZEngineProbes(from, wpos, r, g, c);
+    float4 p = float4(1.0, to), q = float4(1.0, from);
+    a = a * (1.0 - w) + max(float3(dot(r, p), dot(g, p), dot(c, p)), 0.0);
+    b = b * (1.0 - w) + max(float3(dot(r, q), dot(g, q), dot(c, q)), 0.0);
     return clamp((a + 1e-3) / (b + 1e-3), 0.0, 2.0);
 }
 

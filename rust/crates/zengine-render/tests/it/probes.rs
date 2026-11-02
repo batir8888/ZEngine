@@ -126,6 +126,7 @@ fn baked_light_probes_light_what_is_inside_them() {
     let red = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let data = LightingData {
         probe_grids: vec![ProbeGrid {
+            object: 0,
             bounds: Aabb { min: Vec3::new(-2.0, -2.0, -2.0), max: Vec3::new(2.0, 2.0, 2.0) },
             counts: [2, 2, 2],
             probes: vec![red; 8],
@@ -178,6 +179,203 @@ fn baked_light_probes_light_what_is_inside_them() {
     // Red ambient light (the grey sky still shows in the specular reflection).
     assert!(inside[0] > 100 && inside[0] as i32 > 4 * inside[1] as i32, "inside the probes: red {inside:?}");
     assert_eq!(far, outside, "outside the probes' box nothing changes");
+}
+
+/// A grid of 2 x 2 x 2 probes giving `rgb` from all directions.
+fn solid_grid(min: Vec3, max: Vec3, rgb: [f32; 3]) -> zengine_gi::ProbeGrid {
+    let [r, g, b] = rgb;
+    zengine_gi::ProbeGrid {
+        object: 0,
+        bounds: zengine_math::Aabb { min, max },
+        counts: [2, 2, 2],
+        probes: vec![[r, 0.0, 0.0, 0.0, g, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0]; 8],
+    }
+}
+
+/// A scene without ambient light whose baked lighting is `grids`, in a project of its own.
+fn scene_with_grids(grids: Vec<zengine_gi::ProbeGrid>) -> (tempfile::TempDir, AssetDatabase, Scene) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let data = zengine_gi::LightingData { probe_grids: grids, ..Default::default() };
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+    let mut scene = Scene::new();
+    scene.settings.ambient = Color::BLACK;
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    (dir, db, scene)
+}
+
+fn probe_shot(r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene, eye: Vec3, target: Vec3) -> Vec<u8> {
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, target, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(70.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(W, H);
+    r.render_scene(db, scene, &vp, &mut rt);
+    r.readback_rgba(&rt).unwrap()
+}
+
+fn pixel(px: &[u8], x: f32, y: f32) -> [u8; 3] {
+    let i = ((y * H as f32) as usize * W as usize + (x * W as f32) as usize) * 4;
+    [px[i], px[i + 1], px[i + 2]]
+}
+
+#[test]
+fn each_pixel_takes_its_light_from_the_probes_around_it() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let (_dir, mut db, mut scene) = scene_with_grids(vec![
+        solid_grid(Vec3::new(-6.0, -2.0, -2.0), Vec3::new(-2.0, 2.0, 2.0), [1.0, 0.0, 0.0]),
+        solid_grid(Vec3::new(2.0, -2.0, -2.0), Vec3::new(6.0, 2.0, 2.0), [0.0, 1.0, 0.0]),
+    ]);
+    // Each cube fills its box, so that its edges would show the neighbouring grid bleeding in.
+    let size = Vec3::new(3.9, 3.9, 3.9);
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::new(-4.0, 0.0, 0.0), size);
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::new(4.0, 0.0, 0.0), size);
+    let px = probe_shot(&mut r, &mut db, &mut scene, Vec3::new(0.0, 0.0, -8.0), Vec3::ZERO);
+    let (left, right) = (pixel(&px, 0.25, 0.5), pixel(&px, 0.75, 0.5));
+    assert!(left[0] > 100 && left[0] as i32 > 4 * left[1] as i32, "the left box is red: {left:?}");
+    assert!(right[1] > 100 && right[1] as i32 > 4 * right[0] as i32, "the right box is green: {right:?}");
+    // What the sky adds in reflections has about as much blue: more than that would be the other grid's light.
+    for x in 0..W {
+        let [red, green, blue] = pixel(&px, x as f32 / W as f32, 0.5);
+        if x < W / 2 {
+            assert!(green <= blue + 8, "green in the red box at {x}: {red} {green} {blue}");
+        } else {
+            assert!(red <= blue + 8, "red in the green box at {x}: {red} {green} {blue}");
+        }
+    }
+}
+
+#[test]
+fn a_finer_grid_wins_inside_a_coarser_one_wherever_the_camera_is() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let (_dir, mut db, mut scene) = scene_with_grids(vec![
+        solid_grid(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0), [0.0, 1.0, 0.0]),
+        solid_grid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, 20.0), [1.0, 0.0, 0.0]),
+    ]);
+    let small = Vec3::new(0.5, 0.5, 0.5);
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::ZERO, small);
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::new(0.0, 0.0, 9.0), Vec3::new(3.0, 3.0, 3.0));
+
+    // From outside the small grid: the cube in it is green.
+    let px = probe_shot(&mut r, &mut db, &mut scene, Vec3::new(0.0, 0.0, -3.0), Vec3::ZERO);
+    let inset = pixel(&px, 0.5, 0.5);
+    assert!(inset[1] > 100 && inset[1] as i32 > 4 * inset[0] as i32, "in the small grid: {inset:?}");
+    // From inside it: the cube far behind is red. (The camera is past the small cube.)
+    let px = probe_shot(&mut r, &mut db, &mut scene, Vec3::new(0.0, 0.0, 0.75), Vec3::new(0.0, 0.0, 9.0));
+    let far = pixel(&px, 0.5, 0.5);
+    assert!(far[0] > 100 && far[0] as i32 > 4 * far[1] as i32, "outside the small grid: {far:?}");
+}
+
+#[test]
+fn a_finer_grid_blends_into_the_coarser_one_at_its_edge() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let (_dir, mut db, mut scene) = scene_with_grids(vec![
+        solid_grid(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(1.0, 1.0, 1.0), [0.0, 1.0, 0.0]),
+        solid_grid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, 20.0), [1.0, 0.0, 0.0]),
+    ]);
+    // A wall through the small grid and beyond its sides. Probes of the small grid are 2 apart: it fades over 2.
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::ZERO, Vec3::new(30.0, 30.0, 0.1));
+    let px = probe_shot(&mut r, &mut db, &mut scene, Vec3::new(0.0, 0.0, -7.0), Vec3::ZERO);
+    let row: Vec<[u8; 3]> = (0..W).map(|x| pixel(&px, x as f32 / W as f32, 0.5)).collect();
+    let centre = row[W as usize / 2];
+    assert!(centre[1] as i32 > 4 * centre[0] as i32, "the small grid in the middle: {centre:?}");
+    assert!(row[0][0] as i32 > 4 * row[0][1] as i32, "the large one at the side: {:?}", row[0]);
+    // In linear light: the fade takes about 13 pixels.
+    let linear = |v: u8| (v as f32 / 255.0).powf(2.2);
+    for w in row.windows(2) {
+        assert!((linear(w[0][1]) - linear(w[1][1])).abs() < 0.12, "no seam: {:?} next to {:?}", w[0], w[1]);
+    }
+}
+
+#[test]
+fn normal_bias_keeps_light_from_leaking_through_a_wall() {
+    use zengine_gi::{BakeJob, BakeScene, BakeSettings, VolumeSpec};
+    use zengine_scene::components::ProbeVolume;
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let (dir, mut db, mut scene) = scene_with_grids(vec![]);
+    let glow = Material { shader: "Unlit".into(), color: Color::rgba(1.0, 0.0, 0.0, 1.0), ..Default::default() };
+    db.register_transient_material("test:glow", Some(Arc::new(glow)));
+    // A closed room divided by a thin wall at x = 1, with a red lamp in the left part. Thin: probes (1.95 apart) are
+    // at x = 0 in the light and x = 1.95 in the dark.
+    let walls = [
+        (Vec3::new(0.0, -0.1, 0.0), Vec3::new(8.4, 0.2, 8.4)),
+        (Vec3::new(0.0, 4.1, 0.0), Vec3::new(8.4, 0.2, 8.4)),
+        (Vec3::new(-4.1, 2.0, 0.0), Vec3::new(0.2, 4.0, 8.4)),
+        (Vec3::new(4.1, 2.0, 0.0), Vec3::new(0.2, 4.0, 8.4)),
+        (Vec3::new(0.0, 2.0, -4.1), Vec3::new(8.4, 4.0, 0.2)),
+        (Vec3::new(0.0, 2.0, 4.1), Vec3::new(8.4, 4.0, 0.2)),
+        (Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.2, 4.0, 8.0)),
+    ];
+    let mut statics: Vec<u32> =
+        walls.iter().map(|&(pos, size)| object(&mut scene, "builtin:Cube", "test:white", pos, size)).collect();
+    statics.push(object(&mut scene, "builtin:Cube", "test:glow", Vec3::new(-2.5, 2.0, 0.0), Vec3::new(2.0, 2.0, 2.0)));
+    for go in statics {
+        scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    }
+    let holder = scene.create("Probes", None);
+    let volume = scene.add_component(holder, "ProbeVolume").unwrap();
+    let bounds = zengine_math::Aabb { min: Vec3::new(-3.9, 0.1, -3.9), max: Vec3::new(3.9, 3.9, 3.9) };
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &scene),
+        &[VolumeSpec { object: holder, bounds, spacing: 2.0 }],
+        &[],
+        BakeSettings { probe_samples: 512, bounces: 2, passes: 1, ..Default::default() },
+    );
+    job.wait();
+    let data = job.take_result().unwrap();
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    db.refresh();
+
+    // From the dark part, the wall's face.
+    let eye = Vec3::new(3.5, 2.0, 0.0);
+    let target = Vec3::new(1.0, 2.0, 0.0);
+    let red = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        let px = probe_shot(r, db, scene, eye, target);
+        let [red, _, blue] = pixel(&px, 0.5, 0.5);
+        red as i32 - blue as i32
+    };
+    scene.get_as_mut::<ProbeVolume>(volume).unwrap().normal_bias = 0.0;
+    let leaking = red(&mut r, &mut db, &mut scene);
+    scene.get_as_mut::<ProbeVolume>(volume).unwrap().normal_bias = ProbeVolume::default().normal_bias;
+    let kept = red(&mut r, &mut db, &mut scene);
+    assert!(leaking > 30, "without the bias the lamp's light comes through: {leaking} (kept {kept})");
+    assert!(kept < 8, "with it the wall stays dark: {kept} (leaking {leaking})");
+}
+
+#[test]
+fn normal_bias_follows_the_probe_spacing_along_each_axis() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    // Wide and flat, as bake makes large volumes: probes are 40 apart across and 0.5 apart upwards. Going up, the light
+    // grows from none on the floor to full.
+    let mut grid = solid_grid(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 1.0, 20.0), [0.0; 3]);
+    grid.counts = [2, 3, 2];
+    grid.probes =
+        (0..12).map(|i| [((i / 2) / 2) as f32 * 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+    let (_dir, mut db, mut scene) = scene_with_grids(vec![grid]);
+    object(&mut scene, "builtin:Cube", "test:white", Vec3::new(0.0, -0.5, 0.0), Vec3::new(30.0, 1.0, 30.0));
+    let px = probe_shot(&mut r, &mut db, &mut scene, Vec3::new(0.0, 5.0, -1.0), Vec3::ZERO);
+    // Half a probe spacing up, 0.25: a quarter of the light. Half of the wide spacing would reach the top.
+    let [red, _, blue] = pixel(&px, 0.5, 0.5);
+    let light = (red as f32 / 255.0).powf(2.2) - (blue as f32 / 255.0).powf(2.2);
+    assert!(light > 0.1 && light < 0.45, "a quarter of the light, not all of it: {light} ({red} {blue})");
 }
 
 #[test]

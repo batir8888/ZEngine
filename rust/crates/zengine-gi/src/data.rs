@@ -14,6 +14,8 @@ pub type ProbeCoeffs = [f32; 12];
 /// A regular grid of probes over a box (one ProbeVolume).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeGrid {
+    /// The object of the volume it was baked from (0: unknown).
+    pub object: zengine_core::ObjectId,
     pub bounds: Aabb,
     /// Probes along x, y, z (at least 2 each); probe (i, j, k) sits at `bounds.min + (i, j, k) * spacing`.
     pub counts: [u32; 3],
@@ -133,6 +135,7 @@ impl LightingData {
             .iter()
             .map(|g| {
                 json!({
+                    "object": g.object,
                     "min": vec3(g.bounds.min),
                     "max": vec3(g.bounds.max),
                     "counts": g.counts,
@@ -198,6 +201,7 @@ impl LightingData {
             }
             let probes = floats.as_chunks::<12>().0.to_vec();
             data.probe_grids.push(ProbeGrid {
+                object: g.get("object").and_then(Json::as_u64).unwrap_or(0) as zengine_core::ObjectId,
                 bounds: Aabb { min, max },
                 counts: [counts[0], counts[1], counts[2]],
                 probes,

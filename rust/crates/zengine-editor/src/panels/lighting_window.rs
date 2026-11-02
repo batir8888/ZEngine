@@ -62,7 +62,7 @@ impl EditorApp {
             }
             let c = scene.position(go) + v.center;
             let half = zengine_math::Vec3::new(v.size.x.abs(), v.size.y.abs(), v.size.z.abs()) * 0.5;
-            out.push(VolumeSpec { bounds: Aabb { min: c - half, max: c + half }, spacing: v.spacing });
+            out.push(VolumeSpec { object: go, bounds: Aabb { min: c - half, max: c + half }, spacing: v.spacing });
         }
         out
     }

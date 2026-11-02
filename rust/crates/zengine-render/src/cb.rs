@@ -17,6 +17,9 @@ pub const LOCAL_SHADOW_SLICES: usize = 16;
 pub const SHADOW_CASCADES: usize = 4;
 /// Reflection probes a view samples.
 pub const VIEW_PROBES: usize = 4;
+/// Baked light probe grids a view can use (`giMin` and the others in zengine.hlsl). WebGL builds visit exactly 8 slots
+/// (`ZENGINE_EACH_LIGHT`).
+pub const VIEW_GRIDS: usize = 8;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -53,10 +56,14 @@ pub struct FrameCb {
     pub probe_pos: [[f32; 4]; VIEW_PROBES],
     pub probe_params: [[f32; 4]; VIEW_PROBES],
     pub probe_count: [f32; 4],
-    /// Baked light probe grid: box (min.w = probe spacing), x on, yzw probes along x, y, z.
-    pub gi_min: [f32; 4],
-    pub gi_max: [f32; 4],
-    pub gi_params: [f32; 4],
+    /// Baked light probe grids, finest first: box (min.w probe spacing), where the first probe is in the textures and
+    /// how far from there the last one is, how far off a surface it is sampled per axis; gi_count.x is how many.
+    pub gi_min: [[f32; 4]; VIEW_GRIDS],
+    pub gi_max: [[f32; 4]; VIEW_GRIDS],
+    pub gi_first: [[f32; 4]; VIEW_GRIDS],
+    pub gi_extent: [[f32; 4]; VIEW_GRIDS],
+    pub gi_bias: [[f32; 4]; VIEW_GRIDS],
+    pub gi_count: [f32; 4],
     /// Soft shadows per light: x the light's size (radius of a point / spot light, tan of half the angular diameter
     /// of a directional one; 0: hard), y z near and far plane of its shadow map, w tan of its half field of view.
     pub light_soft: [[f32; 4]; MAX_LIGHTS],
