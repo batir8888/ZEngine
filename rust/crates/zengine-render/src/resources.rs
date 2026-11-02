@@ -29,11 +29,13 @@ pub struct GpuMesh {
 pub struct View {
     pub id: u64,
     pub view: wgpu::TextureView,
+    /// It stands for an encoded image but reads decoded (`RenderTarget::unorm_view` on OpenGL).
+    pub decoded: bool,
 }
 
 impl View {
     pub fn new(view: wgpu::TextureView) -> Self {
-        View { id: next_id(), view }
+        View { id: next_id(), view, decoded: false }
     }
 }
 

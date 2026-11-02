@@ -222,6 +222,8 @@ pub struct UiDrawData {
 const UI_TEXTURE_SLOTS: usize = 8;
 /// Texture slot of untextured UI geometry: the shader skips sampling.
 const UI_SOLID: u32 = 255;
+/// Flag of a texture slot: the shader encodes what it samples ([`View::decoded`]).
+const UI_ENCODE: u32 = 256;
 
 /// A [`UiVertex`] as the UI shader reads it: with the clip rectangle (target pixels: x0, y0, x1, y1) and the
 /// texture slot of its batch, so batches with different textures and clips share a draw.
@@ -271,6 +273,7 @@ struct Programs {
     composite: Arc<Program>,
     copy: Arc<Program>,
     encode: Arc<Program>,
+    decode: Arc<Program>,
     ssr: Arc<Program>,
     /// The mesh programs writing the targets of screen-space global illumination too, and its passes.
     mesh_gi: Arc<Program>,
@@ -662,6 +665,8 @@ pub struct Renderer {
     fsr_mid: Option<RenderTarget>,
     /// The image FXAA reads (the target is its output).
     fxaa_src: Option<RenderTarget>,
+    /// Where gamma-space UI is blended on OpenGL (see [`Renderer::draw_ui_gamma_layer`]).
+    gamma_ui: Option<PostTarget>,
     /// GrabPass textures by name: (texture, sampled view, format, width, height).
     grab_textures: HashMap<String, (wgpu::Texture, View, wgpu::TextureFormat, u32, u32)>,
     /// The main target of the view being drawn (format, width, height): what grabs copy.
@@ -773,6 +778,16 @@ fn gi_history_texture(device: &wgpu::Device, w: u32, h: u32) -> View {
 }
 
 fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: u32) -> View {
+    ensure_target(device, slot, w, h, HDR_FORMAT)
+}
+
+fn ensure_target(
+    device: &wgpu::Device,
+    slot: &mut Option<PostTarget>,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+) -> View {
     let (w, h) = (w.max(1), h.max(1));
     if slot.as_ref().is_none_or(|t| (t.width, t.height) != (w, h)) {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -781,7 +796,7 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
@@ -794,7 +809,7 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 32] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 33] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -818,6 +833,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 32] = [
     ("PSComposite", Stage::Fragment),
     ("PSCopy", Stage::Fragment),
     ("PSEncode", Stage::Fragment),
+    ("PSDecode", Stage::Fragment),
     ("PSSsr", Stage::Fragment),
     ("PSGiTrace", Stage::Fragment),
     ("PSGiTemporal", Stage::Fragment),
@@ -879,6 +895,7 @@ impl Renderer {
             composite: prog_with("Post composite", "VSFull", Some("PSComposite"), &post)?,
             copy: prog_with("Copy", "VSFull", Some("PSCopy"), &post)?,
             encode: prog_with("Encode", "VSFull", Some("PSEncode"), &post)?,
+            decode: prog_with("Decode", "VSFull", Some("PSDecode"), &post)?,
             ssr: prog_with("Post SSR", "VSFull", Some("PSSsr"), &post)?,
             gi_trace: prog_with("Global illumination: trace", "VSFull", Some("PSGiTrace"), &post)?,
             gi_temporal: prog_with("Global illumination: temporal", "VSFull", Some("PSGiTemporal"), &post)?,
@@ -953,6 +970,7 @@ impl Renderer {
             low_res: None,
             fsr_mid: None,
             fxaa_src: None,
+            gamma_ui: None,
             grab_textures: HashMap::new(),
             grab_target: (COLOR_SRGB, 1, 1),
             grab_points: Vec::new(),
@@ -4262,8 +4280,32 @@ impl Renderer {
         let (target, w, h) = (self.backbuffer.unorm_view.clone(), self.backbuffer.width, self.backbuffer.height);
         // The editor's interface is not part of a captured frame.
         let capturing = std::mem::replace(&mut self.capture.capturing, false);
-        self.draw_ui_into(data, &target, COLOR_FORMAT, w, h, true);
+        if self.backbuffer.unorm_format.is_srgb() {
+            self.draw_ui_gamma_layer(data, w, h);
+        } else {
+            self.draw_ui_into(data, &target, COLOR_FORMAT, w, h, true);
+        }
         self.capture.capturing = capturing;
+    }
+
+    /// [`Renderer::draw_ui_gamma`] on OpenGL: the back buffer encodes what is written to it and blends in linear
+    /// light, so the UI is blended on a copy of its encoded image in a plain texture, which then goes back.
+    fn draw_ui_gamma_layer(&mut self, data: &UiDrawData, w: u32, h: u32) {
+        if data.vertices.is_empty() {
+            return;
+        }
+        let layer = ensure_target(&self.gpu.device, &mut self.gamma_ui, w, h, COLOR_FORMAT);
+        let (back, back_srgb) = (self.backbuffer.unorm_view.clone(), self.backbuffer.srgb_view.clone());
+        let (encode, decode) = (self.programs.encode.clone(), self.programs.decode.clone());
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        let c = self.push_cb(&cb::PostCb::zeroed());
+        self.post_pass(&mut enc, &encode, &layer, COLOR_FORMAT, c, [Some(&back), None, None, None, None, None]);
+        self.submit(enc);
+        self.draw_ui_into(data, &layer, COLOR_FORMAT, w, h, true);
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        let c = self.push_cb(&cb::PostCb::zeroed());
+        self.post_pass(&mut enc, &decode, &back_srgb, COLOR_SRGB, c, [Some(&layer), None, None, None, None, None]);
+        self.submit(enc);
     }
 
     fn draw_ui_into(
@@ -4313,6 +4355,7 @@ impl Renderer {
                 (None, Some(t)) => self.gpu_texture(t).map(|g| g.view.clone()),
                 _ => None,
             };
+            let encode = !format.is_srgb() && view.as_ref().is_some_and(|v| v.decoded);
             let fits = |d: &UiDraw| {
                 view.as_ref().is_none_or(|v| d.views.len() < UI_TEXTURE_SLOTS || d.views.iter().any(|x| x.id == v.id))
             };
@@ -4329,7 +4372,7 @@ impl Renderer {
                     }
                 },
                 None => UI_SOLID,
-            };
+            } | if encode { UI_ENCODE } else { 0 };
             if capturing {
                 let name = match (&b.view, &b.texture) {
                     (Some(_), _) => "render target",
