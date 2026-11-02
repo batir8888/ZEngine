@@ -52,7 +52,7 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
     app.generate_lighting();
     assert!(app.lighting_window.job.is_none());
 
-    {
+    let volume = {
         let mut s = app.scene_mut();
         for go in s.objects().to_vec() {
             s.get_mut(go).unwrap().static_flags |= static_flags::CONTRIBUTE_GI;
@@ -62,7 +62,8 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
         let pv = s.get_as_mut::<ProbeVolume>(id).unwrap();
         pv.size = Vec3::new(6.0, 3.0, 6.0);
         pv.spacing = 2.0;
-    }
+        v
+    };
     app.lighting_window.settings.probe_samples = 64;
     app.lighting_window.settings.lightmap_samples = 16;
     app.lighting_window.settings.texels_per_unit = 2.0;
@@ -76,6 +77,7 @@ fn generate_lighting_bakes_probe_volumes_next_to_the_scene() {
     let text = std::fs::read_to_string(&file).expect("written next to the scene");
     let data = zengine_gi::LightingData::from_json(&serde_json::from_str(&text).unwrap()).unwrap();
     assert_eq!(data.probe_grids[0].counts, [4, 3, 4]);
+    assert_eq!(data.probe_grids[0].object, volume, "the grid names its volume (normalBias stays live)");
     // The template's static meshes got lightmaps.
     assert!(!data.lightmaps.is_empty() && !data.renderers.is_empty());
     assert_eq!(app.lighting_bake_status(), "Done");

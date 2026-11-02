@@ -44,6 +44,8 @@ impl Default for BakeSettings {
 /// A probe grid to bake: a box (world axes) and the distance between probes.
 #[derive(Clone, Copy, Debug)]
 pub struct VolumeSpec {
+    /// The object of the volume (0: none).
+    pub object: zengine_core::ObjectId,
     pub bounds: Aabb,
     pub spacing: f32,
 }
@@ -124,7 +126,7 @@ impl BakeJob {
                 let counts = [count(d.x, v.spacing), count(d.y, v.spacing), count(d.z, v.spacing)];
                 let n = (counts[0] * counts[1] * counts[2]) as usize;
                 GridSums {
-                    grid: ProbeGrid { bounds: v.bounds, counts, probes: vec![[0.0; 12]; n] },
+                    grid: ProbeGrid { object: v.object, bounds: v.bounds, counts, probes: vec![[0.0; 12]; n] },
                     probes: vec![ProbeSum { sum: [0.0; 12], back: 0, rays: 0, direct: [0.0; 12] }; n],
                 }
             })

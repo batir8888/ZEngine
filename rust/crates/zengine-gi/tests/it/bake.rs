@@ -38,7 +38,7 @@ fn bake_at(db: &mut AssetDatabase, s: &Scene, p: Vec3, n: Vec3) -> [f32; 3] {
     let bounds = Aabb { min: p - Vec3::new(0.5, 0.5, 0.5), max: p + Vec3::new(0.5, 0.5, 0.5) };
     let mut job = BakeJob::start(
         BakeScene::from_scene(db, s),
-        &[VolumeSpec { bounds, spacing: 1.0 }],
+        &[VolumeSpec { object: 0, bounds, spacing: 1.0 }],
         &[],
         BakeSettings { probe_samples: 1024, bounces: 2, passes: 2, ..Default::default() },
     );
@@ -120,7 +120,7 @@ fn jobs_publish_passes_cancel_and_resume() {
     let bounds = Aabb { min: Vec3::new(-4.0, 0.0, -4.0), max: Vec3::new(4.0, 2.0, 4.0) };
     let mut job = BakeJob::start(
         BakeScene::from_scene(&mut db, &s),
-        &[VolumeSpec { bounds, spacing: 1.0 }],
+        &[VolumeSpec { object: 7, bounds, spacing: 1.0 }],
         &[],
         BakeSettings { probe_samples: 64, bounces: 1, passes: 4, ..Default::default() },
     );
@@ -144,6 +144,11 @@ fn jobs_publish_passes_cancel_and_resume() {
     // Through JSON and back.
     let back = LightingData::from_json(&data.to_json()).expect("parsed");
     assert_eq!(back, *data);
+    assert_eq!(g.object, 7);
+    // Files baked before grids named their volume.
+    let mut old = data.to_json();
+    old["probeGrids"][0].as_object_mut().unwrap().remove("object");
+    assert_eq!(LightingData::from_json(&old).expect("parsed").probe_grids[0].object, 0);
     assert!(LightingData::from_json(&serde_json::json!({"format": "other"})).is_none());
 }
 
