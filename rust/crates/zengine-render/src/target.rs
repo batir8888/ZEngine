@@ -1,6 +1,6 @@
 //! Render targets: an RGBA8 colour texture rendered through its sRGB view (linear lighting, hardware gamma
-//! encode) and read through its UNORM view (already encoded, ready for UI display), plus a depth-stencil buffer
-//! whose depth post-processing can sample.
+//! encode) and read through its UNORM view (already encoded, ready for UI display; on OpenGL decoded, see
+//! [`RenderTarget::unorm_format`]), plus a depth-stencil buffer whose depth post-processing can sample.
 
 use zengine_math::Mat4;
 
@@ -33,7 +33,8 @@ pub struct RenderTarget {
     pub srgb_view: View,
     /// UNORM view: the encoded image (UI display, gamma-space UI drawing).
     pub unorm_view: View,
-    /// The format of `unorm_view` (sRGB on OpenGL, which cannot view a texture in another format).
+    /// The format of `unorm_view` (sRGB on OpenGL, which cannot view a texture in another format: reads there are
+    /// decoded and writes encoded, so passes from one such view to another keep the colours).
     pub unorm_format: wgpu::TextureFormat,
     pub depth: wgpu::Texture,
     /// The depth aspect, for sampling.
