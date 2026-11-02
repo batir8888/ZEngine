@@ -296,9 +296,15 @@ float4 PSBlur(FsOut i) : SV_Target {
 float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
 // A decoded image to a target that does not encode (the sRGB back buffer of OpenGL to the window): the sRGB curve the
 // hardware decoded it with, so the pixels come out as they are stored.
-float4 PSEncode(FsOut i) : SV_Target {
+float3 EncodeSrgb(float3 c) {
+    c = saturate(c);
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+float4 PSEncode(FsOut i) : SV_Target { return float4(EncodeSrgb(hdrTex.Sample(samPostLin, i.uv).rgb), 1.0); }
+// The reverse: an encoded image to a target that encodes (gamma-space UI back into the sRGB back buffer of OpenGL).
+float4 PSDecode(FsOut i) : SV_Target {
     float3 c = saturate(hdrTex.Sample(samPostLin, i.uv).rgb);
-    return float4(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055, 1.0);
+    return float4(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4), 1.0);
 }
 // FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
 // space (t0, the target's UNORM view). p2.zw: one texel.
@@ -1025,7 +1031,7 @@ float4 PSUI(UIOut i) : SV_Target {
     // Same pixels as a scissor rectangle (x0, y0, x1, y1): pixel centres sit at .5.
     if (any(i.pos.xy < i.clip.xy) || any(i.pos.xy >= i.clip.zw)) discard;
     float4 t = 1.0;
-    switch (i.slot) {
+    switch (i.slot & 255) {
         case 0: t = uiTex0.SampleGrad(samUI, i.uv, dx, dy); break;
         case 1: t = uiTex1.SampleGrad(samUI, i.uv, dx, dy); break;
         case 2: t = uiTex2.SampleGrad(samUI, i.uv, dx, dy); break;
@@ -1036,5 +1042,7 @@ float4 PSUI(UIOut i) : SV_Target {
         case 7: t = uiTex7.SampleGrad(samUI, i.uv, dx, dy); break;
         default: break;
     }
+    // A render target that reads decoded (OpenGL), drawn into a target that does not encode.
+    if ((i.slot & 256) != 0) t.rgb = EncodeSrgb(t.rgb);
     return t * i.col;
 }

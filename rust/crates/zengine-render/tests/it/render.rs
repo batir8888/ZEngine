@@ -3,8 +3,9 @@
 //! compared with the C++ renderer's image of the same scene (`tests/data/smoke_render_cpp.png`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use zengine_assets::AssetDatabase;
+use zengine_assets::{AssetDatabase, Texture};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::resources::View;
 use zengine_render::target::readback_texture;
@@ -242,6 +243,103 @@ fn opengl_shows_the_back_buffer_encoded() {
             &primary_window[..4],
             &primary_window[(SIZE as usize - 1) * 4..SIZE as usize * 4]
         );
+    }
+}
+
+/// The editor's interface on OpenGL, where the back buffer is an sRGB texture, looks as on the primary API: gamma-space
+/// colours stay as authored, blending stays in gamma space, and a render target shown in a panel keeps its brightness.
+#[test]
+fn opengl_draws_the_editor_interface() {
+    const SIZE: u32 = 40;
+    let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
+        Ok(g) => g,
+        Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
+    };
+    let mut gl = Renderer::new(gpu).unwrap();
+    let Some(mut primary) = renderer() else { return };
+    let icon = Arc::new(Texture {
+        width: 1,
+        height: 1,
+        source_width: 1,
+        source_height: 1,
+        mipmaps: false,
+        srgb: false,
+        rgba: vec![200, 100, 50, 255],
+        ..Default::default()
+    });
+    let column = |x: u32, color: [f32; 4]| -> Vec<UiVertex> {
+        let (x0, x1, s) = (x as f32, x as f32 + 8.0, SIZE as f32);
+        let v = |x, y| UiVertex { pos: [x, y], uv: [0.5, 0.5], color };
+        vec![v(x0, 0.0), v(x1, 0.0), v(x1, s), v(x0, 0.0), v(x1, s), v(x0, s)]
+    };
+    let shown = |r: &mut Renderer| {
+        r.resize_backbuffer(SIZE, SIZE);
+        r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
+        // A panel's render target: filled with a linear colour, read through its "encoded" view.
+        let panel = r.create_render_target(SIZE, SIZE);
+        let linear = UiDrawData {
+            width: SIZE,
+            height: SIZE,
+            vertices: (0..5).flat_map(|i| column(i * 8, [0.2, 0.6, 0.1, 1.0])).collect(),
+            batches: vec![UiBatch { first: 0, count: 30, texture: None, view: None, clip: None }],
+        };
+        r.draw_ui(&linear, &panel);
+        // Column 0 stays the background; 1 opaque, 2 half transparent, 3 the render target.
+        let ui = UiDrawData {
+            width: SIZE,
+            height: SIZE,
+            vertices: [column(8, [0.8, 0.2, 0.1, 1.0]), column(16, [1.0, 1.0, 1.0, 0.5]), column(24, [1.0; 4])]
+                .concat(),
+            batches: vec![
+                UiBatch { first: 0, count: 12, texture: None, view: None, clip: None },
+                UiBatch { first: 12, count: 6, texture: None, view: Some(panel.unorm_view.clone()), clip: None },
+            ],
+        };
+        r.draw_ui_gamma(&ui);
+        // A second draw in one frame, with a texture: what the first one left stays.
+        let ui = UiDrawData {
+            width: SIZE,
+            height: SIZE,
+            vertices: column(32, [1.0; 4]),
+            batches: vec![UiBatch { first: 0, count: 6, texture: Some(icon.clone()), view: None, clip: None }],
+        };
+        r.draw_ui_gamma(&ui);
+        let gpu = r.gpu().clone();
+        let stored = r.backbuffer().readback(&gpu.device, &gpu.queue).unwrap();
+        let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("window"),
+            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = View::new(window.create_view(&Default::default()));
+        r.show_backbuffer(&target, wgpu::TextureFormat::Rgba8Unorm, SIZE, SIZE);
+        (stored, readback_texture(&gpu.device, &gpu.queue, &window, SIZE, SIZE).unwrap())
+    };
+    let rgb = |image: &[u8], column: usize| {
+        let p = (20 * SIZE as usize + column * 8 + 4) * 4;
+        [image[p] as i32, image[p + 1] as i32, image[p + 2] as i32]
+    };
+    let (gl_stored, gl_window) = shown(&mut gl);
+    let (primary_stored, primary_window) = shown(&mut primary);
+    // The clear colour goes through a power of 2.2 and back through the sRGB curve, so it is a little off as authored.
+    let (clear, scene) = ([47, 75, 102], [124, 203, 89]);
+    let half_white = [151, 165, 179];
+    for (i, want) in [clear, [204, 51, 26], half_white, scene, [200, 100, 50]].into_iter().enumerate() {
+        for (name, image) in [
+            ("OpenGL stored", &gl_stored),
+            ("OpenGL window", &gl_window),
+            ("primary stored", &primary_stored),
+            ("primary window", &primary_window),
+        ] {
+            let got = rgb(image, i);
+            let off = (0..3).map(|c| (got[c] - want[c]).abs()).max().unwrap();
+            assert!(off <= 2, "{name}, column {i}: {got:?}, want {want:?}");
+        }
     }
 }
 

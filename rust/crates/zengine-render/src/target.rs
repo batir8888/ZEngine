@@ -87,10 +87,13 @@ impl RenderTarget {
             srgb_view: View::new(
                 color.create_view(&wgpu::TextureViewDescriptor { format: Some(COLOR_SRGB), ..Default::default() }),
             ),
-            unorm_view: View::new(color.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(if srgb_only { COLOR_SRGB } else { COLOR_FORMAT }),
-                ..Default::default()
-            })),
+            unorm_view: View {
+                decoded: srgb_only,
+                ..View::new(color.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(if srgb_only { COLOR_SRGB } else { COLOR_FORMAT }),
+                    ..Default::default()
+                }))
+            },
             unorm_format: if srgb_only { COLOR_SRGB } else { COLOR_FORMAT },
             color,
             depth_view: View::new(depth.create_view(&wgpu::TextureViewDescriptor {
