@@ -270,6 +270,7 @@ struct Programs {
     ssao: Arc<Program>,
     composite: Arc<Program>,
     copy: Arc<Program>,
+    encode: Arc<Program>,
     ssr: Arc<Program>,
     /// The mesh programs writing the targets of screen-space global illumination too, and its passes.
     mesh_gi: Arc<Program>,
@@ -793,7 +794,7 @@ fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: 
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 31] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 32] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -816,6 +817,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 31] = [
     ("PSSsao", Stage::Fragment),
     ("PSComposite", Stage::Fragment),
     ("PSCopy", Stage::Fragment),
+    ("PSEncode", Stage::Fragment),
     ("PSSsr", Stage::Fragment),
     ("PSGiTrace", Stage::Fragment),
     ("PSGiTemporal", Stage::Fragment),
@@ -876,6 +878,7 @@ impl Renderer {
             ssao: prog_with("Post SSAO", "VSFull", Some("PSSsao"), &post)?,
             composite: prog_with("Post composite", "VSFull", Some("PSComposite"), &post)?,
             copy: prog_with("Copy", "VSFull", Some("PSCopy"), &post)?,
+            encode: prog_with("Encode", "VSFull", Some("PSEncode"), &post)?,
             ssr: prog_with("Post SSR", "VSFull", Some("PSSsr"), &post)?,
             gi_trace: prog_with("Global illumination: trace", "VSFull", Some("PSGiTrace"), &post)?,
             gi_temporal: prog_with("Global illumination: temporal", "VSFull", Some("PSGiTemporal"), &post)?,
@@ -1107,8 +1110,24 @@ impl Renderer {
             }
         };
         let (format, cw, ch) = (cfg.format, cfg.width, cfg.height);
+        let target = View::new(frame.texture.create_view(&Default::default()));
+        self.show_backbuffer(&target, format, cw, ch);
+        self.gpu.queue.present(frame);
+    }
+
+    /// Copies the encoded image of the back buffer to `target` (any format), as [`Renderer::present`] does to the
+    /// window.
+    pub fn show_backbuffer(&mut self, target: &View, format: wgpu::TextureFormat, cw: u32, ch: u32) {
+        // OpenGL: the back buffer is an sRGB texture, read decoded. The windows of WebGL have no sRGB format.
+        if self.backbuffer.unorm_format.is_srgb() && !format.is_srgb() {
+            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+            let (program, c) = (self.programs.encode.clone(), self.push_cb(&cb::PostCb::zeroed()));
+            let source = self.backbuffer.unorm_view.clone();
+            self.post_pass(&mut enc, &program, target, format, c, [Some(&source), None, None, None, None, None]);
+            self.submit(enc);
+            return;
+        }
         let (w, h) = (cw as f32, ch as f32);
-        let view = frame.texture.create_view(&Default::default());
         // A full-screen UI quad copies the encoded back buffer (any surface format).
         let quad = UiDrawData {
             width: cw,
@@ -1125,9 +1144,7 @@ impl Renderer {
                 clip: None,
             }],
         };
-        let target = View::new(view);
-        self.draw_ui_into(&quad, &target, format, cw, ch, false);
-        self.gpu.queue.present(frame);
+        self.draw_ui_into(&quad, target, format, cw, ch, false);
     }
 
     // ------------------------------------------------------------------ resources

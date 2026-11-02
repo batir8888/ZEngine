@@ -294,6 +294,12 @@ float4 PSBlur(FsOut i) : SV_Target {
 }
 // The target's image so far into the HDR buffer (a camera that keeps the colour of the cameras before it).
 float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
+// A decoded image to a target that does not encode (the sRGB back buffer of OpenGL to the window): the sRGB curve the
+// hardware decoded it with, so the pixels come out as they are stored.
+float4 PSEncode(FsOut i) : SV_Target {
+    float3 c = saturate(hdrTex.Sample(samPostLin, i.uv).rgb);
+    return float4(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055, 1.0);
+}
 // FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
 // space (t0, the target's UNORM view). p2.zw: one texel.
 float FxaaLuma(float2 uv) { return dot(hdrTex.SampleLevel(samPostLin, uv, 0).rgb, float3(0.299, 0.587, 0.114)); }
