@@ -46,6 +46,22 @@ pub struct PostSettings {
     pub ssr_intensity: f32,
     pub ssr_max_distance: f32,
     pub ssr_thickness: f32,
+    // Screen-space ray-traced global illumination: rays from each pixel of the built-in material over the depth buffer
+    // give its ambient occlusion, bent normal and the light bounced from what they hit, up to `ssrtgi_radius` (world
+    // units). Replaces `ssao` while on.
+    pub ssrtgi: bool,
+    /// 0 Low, 1 Medium, 2 High, 3 Ultra, 4 Extreme, 5 Custom (the three settings below).
+    pub ssrtgi_preset: i32,
+    /// 0 quarter, 1 half, 2 full.
+    pub ssrtgi_resolution: i32,
+    pub ssrtgi_rays: i32,
+    pub ssrtgi_steps: i32,
+    pub ssrtgi_radius: f32,
+    pub ssrtgi_thickness: f32,
+    pub ssrtgi_ao_intensity: f32,
+    pub ssrtgi_gi_intensity: f32,
+    pub ssrtgi_bent_normals: bool,
+    pub ssrtgi_denoise: bool,
     /// 0..1
     pub chromatic_aberration: f32,
     /// 0..1
@@ -81,6 +97,17 @@ impl Default for PostSettings {
             ssr_intensity: 1.0,
             ssr_max_distance: 30.0,
             ssr_thickness: 0.5,
+            ssrtgi: false,
+            ssrtgi_preset: 1,
+            ssrtgi_resolution: 1,
+            ssrtgi_rays: 8,
+            ssrtgi_steps: 8,
+            ssrtgi_radius: 8.0,
+            ssrtgi_thickness: 0.5,
+            ssrtgi_ao_intensity: 1.0,
+            ssrtgi_gi_intensity: 1.0,
+            ssrtgi_bent_normals: true,
+            ssrtgi_denoise: true,
             chromatic_aberration: 0.0,
             grain: 0.0,
         }
@@ -106,6 +133,27 @@ impl PostSettings {
     pub const AO: u32 = 64;
     pub const LENS: u32 = 128;
     pub const SSR: u32 = 256;
+    pub const SSRTGI: u32 = 512;
+
+    /// What a preset traces: the divisor of the resolution, rays per pixel and steps per ray.
+    pub fn ssrtgi_quality(&self) -> (u32, u32, u32) {
+        match self.ssrtgi_preset {
+            0 => (4, 1, 8),
+            1 => (2, 2, 12),
+            2 => (2, 4, 16),
+            3 => (1, 4, 24),
+            4 => (1, 8, 32),
+            _ => (
+                match self.ssrtgi_resolution {
+                    0 => 4,
+                    1 => 2,
+                    _ => 1,
+                },
+                self.ssrtgi_rays.clamp(1, 64) as u32,
+                self.ssrtgi_steps.clamp(1, 128) as u32,
+            ),
+        }
+    }
 
     /// Inspector/serialization of the effect parameters; `overrides` (Volume) adds one "override" flag per group.
     pub fn describe(&mut self, ar: &mut dyn Archive, mut overrides: Option<&mut u32>) {
@@ -144,6 +192,18 @@ impl PostSettings {
         ar.float(&p_range("ssrIntensity", 0.0, 1.0), &mut self.ssr_intensity);
         ar.float(&p_range("ssrMaxDistance", 1.0, 500.0), &mut self.ssr_max_distance);
         ar.float(&p_range("ssrThickness", 0.01, 5.0), &mut self.ssr_thickness);
+        group(ar, o, "overrideGlobalIllumination", Self::SSRTGI);
+        ar.bool(&p("globalIllumination"), &mut self.ssrtgi);
+        ar.choice(&p("giPreset"), &mut self.ssrtgi_preset, &["Low", "Medium", "High", "Ultra", "Extreme", "Custom"]);
+        ar.choice(&p("giResolution"), &mut self.ssrtgi_resolution, &["Quarter", "Half", "Full"]);
+        ar.int(&p("giRays"), &mut self.ssrtgi_rays);
+        ar.int(&p("giSteps"), &mut self.ssrtgi_steps);
+        ar.float(&p_range("giRadius", 0.1, 100.0), &mut self.ssrtgi_radius);
+        ar.float(&p_range("giThickness", 0.01, 5.0), &mut self.ssrtgi_thickness);
+        ar.float(&p_range("giOcclusionIntensity", 0.0, 4.0), &mut self.ssrtgi_ao_intensity);
+        ar.float(&p_range("giBounceIntensity", 0.0, 4.0), &mut self.ssrtgi_gi_intensity);
+        ar.bool(&p("giBentNormals"), &mut self.ssrtgi_bent_normals);
+        ar.bool(&p("giDenoise"), &mut self.ssrtgi_denoise);
         group(ar, o, "overrideLens", Self::LENS);
         ar.float(&p_range("chromaticAberration", 0.0, 1.0), &mut self.chromatic_aberration);
         ar.float(&p_range("grain", 0.0, 1.0), &mut self.grain);
@@ -325,6 +385,20 @@ pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos
             effect(&mut s.ssr, pr.ssr, &mut s.ssr_intensity, pr.ssr_intensity, t);
             s.ssr_max_distance = mix(s.ssr_max_distance, pr.ssr_max_distance, t);
             s.ssr_thickness = mix(s.ssr_thickness, pr.ssr_thickness, t);
+        }
+        if o & PostSettings::SSRTGI != 0 {
+            effect(&mut s.ssrtgi, pr.ssrtgi, &mut s.ssrtgi_gi_intensity, pr.ssrtgi_gi_intensity, t);
+            s.ssrtgi_ao_intensity = mix(s.ssrtgi_ao_intensity, pr.ssrtgi_ao_intensity, t);
+            s.ssrtgi_radius = mix(s.ssrtgi_radius, pr.ssrtgi_radius, t);
+            s.ssrtgi_thickness = mix(s.ssrtgi_thickness, pr.ssrtgi_thickness, t);
+            if t > 0.5 {
+                s.ssrtgi_preset = pr.ssrtgi_preset;
+                s.ssrtgi_resolution = pr.ssrtgi_resolution;
+                s.ssrtgi_rays = pr.ssrtgi_rays;
+                s.ssrtgi_steps = pr.ssrtgi_steps;
+                s.ssrtgi_bent_normals = pr.ssrtgi_bent_normals;
+                s.ssrtgi_denoise = pr.ssrtgi_denoise;
+            }
         }
         if o & PostSettings::LENS != 0 {
             s.chromatic_aberration = mix(s.chromatic_aberration, pr.chromatic_aberration, t);

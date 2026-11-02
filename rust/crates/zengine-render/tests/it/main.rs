@@ -18,6 +18,7 @@ mod shaders;
 mod skinning;
 mod sprites;
 mod ssr;
+mod ssrtgi;
 mod streaming;
 mod tilemap;
 mod ui_batching;

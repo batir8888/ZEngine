@@ -164,10 +164,11 @@ fn json_matches_cpp_layout() {
         &keys[..8],
         &["isGlobal", "priority", "weight", "blendDistance", "size", "overrideExposure", "exposure", "tonemap"]
     );
-    // 5 volume fields, 9 override flags (screen-space reflections added to the C++ 8), 27 effect parameters.
-    assert_eq!(keys.len(), 5 + 9 + 27);
+    // 5 volume fields, 10 override flags (screen-space reflections and global illumination added to the C++ 8),
+    // 38 effect parameters.
+    assert_eq!(keys.len(), 5 + 10 + 38);
     // PostProcess has no override flags.
-    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 27);
+    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 38);
 }
 
 #[test]
@@ -370,6 +371,31 @@ fn post_settings_resolve() {
     assert!(s.enabled);
     assert_eq!(s.exposure, 3.0);
     assert_eq!(s.tonemap, 1); // weight 0.5 does not dominate
+}
+
+#[test]
+fn global_illumination_presets_and_volume_override() {
+    let mut s = PostSettings::default();
+    assert!(!s.ssrtgi);
+    assert_eq!(s.ssrtgi_quality(), (2, 2, 12));
+    s.ssrtgi_preset = 4;
+    assert_eq!(s.ssrtgi_quality(), (1, 8, 32));
+    // Custom takes the three settings, within limits.
+    s.ssrtgi_preset = 5;
+    (s.ssrtgi_resolution, s.ssrtgi_rays, s.ssrtgi_steps) = (0, 1000, 0);
+    assert_eq!(s.ssrtgi_quality(), (4, 64, 1));
+
+    let mut scene = Scene::new();
+    let vol = scene.create("Volume", None);
+    let mut v = Volume { overrides: PostSettings::SSRTGI, ..Default::default() };
+    v.profile.ssrtgi = true;
+    v.profile.ssrtgi_preset = 3;
+    v.profile.ssrtgi_radius = 20.0;
+    scene.add(vol, v);
+    let s = resolve_post_settings(&scene, None, Vec3::ZERO);
+    assert!(s.ssrtgi);
+    assert_eq!(s.ssrtgi_preset, 3);
+    assert_eq!(s.ssrtgi_radius, 20.0);
 }
 
 #[test]
