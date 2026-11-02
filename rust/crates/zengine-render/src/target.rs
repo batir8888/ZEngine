@@ -11,6 +11,20 @@ pub const COLOR_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Depth and stencil (Stencil blocks of shader passes) of the views.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
+/// What the denoiser of screen-space global illumination accumulated for one camera in a target: two pairs of
+/// textures, one read and one written per frame.
+pub(crate) struct GiHistory {
+    pub(crate) textures: [[View; 2]; 2],
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// The pair written last.
+    pub(crate) current: usize,
+    /// The camera it belongs to (`ViewParams::history`).
+    pub(crate) camera: u64,
+    /// Frames traced into this history (varies the rays); 0 = nothing to read yet.
+    pub(crate) frames: u32,
+}
+
 pub struct RenderTarget {
     pub width: u32,
     pub height: u32,
@@ -29,6 +43,7 @@ pub struct RenderTarget {
     /// Last frame's camera (motion blur).
     pub prev_view_proj: Mat4,
     pub has_prev: bool,
+    pub(crate) gi_history: Option<GiHistory>,
 }
 
 impl RenderTarget {
@@ -85,6 +100,7 @@ impl RenderTarget {
             depth,
             prev_view_proj: Mat4::IDENTITY,
             has_prev: false,
+            gi_history: None,
         }
     }
 

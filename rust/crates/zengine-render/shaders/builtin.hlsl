@@ -95,9 +95,13 @@ float3 DecodeNormal(float2 f) {
 }
 
 // The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
-// normal incidence; zero where nothing should reflect (unlit, draw modes).
-float4 ShadeMesh(VSOut i, bool front, out float4 gbuf) {
+// normal incidence; zero where nothing should reflect (unlit, draw modes). `indirect` (screen-space global
+// illumination): rgb the indirect light in the colour, a the share of reflections in it. `diffuse`: rgb what bounced
+// light is multiplied by, a this surface's view depth (negative when lightmapped), 0 elsewhere.
+float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out float4 diffuse) {
     gbuf = 0;
+    indirect = 0;
+    diffuse = 0;
     if (lodFade.x < 0.999) {   // LOD cross-fade: ordered dither, the two levels use complementary patterns
         uint2 q = uint2(i.pos.xy) & 3;
         const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
@@ -164,22 +168,39 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf) {
     if (dm == 4) metallic = 0.0;
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
     float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
-    float3 lit = ZEnginePBRAmbient(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos, ambientLight) + em;
+    float3 indirectLight;
+    float specShare;
+    float3 lit = ZEnginePBRParts(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos, ambientLight,
+                                 indirectLight, specShare) + em;
     float3 F0 = lerp((0.16 * misc.x).xxx, albedo, saturate(metallic));
     gbuf = float4(EncodeNormal(N), (1.0 - saturate(roughness)) * (1.0 - fog), dot(F0, 1.0 / 3.0));
+    indirect = float4(indirectLight * (1.0 - fog), specShare);
+    float viewZ = dot(i.wpos - cameraPos.xyz, cameraFwd.xyz);
+    diffuse = float4(albedo * (1.0 - saturate(metallic)) * (1.0 - fog), lodFade.w > 0.5 ? -viewZ : viewZ);
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
 }
 
 float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
-    float4 gbuf;
-    return ShadeMesh(i, front, gbuf);
+    float4 gbuf, indirect, diffuse;
+    return ShadeMesh(i, front, gbuf, indirect, diffuse);
 }
 
 // The same with the g-buffer as a second target (while screen-space reflections are on).
 struct MeshTargets { float4 color : SV_Target0; float4 gbuf : SV_Target1; };
 MeshTargets PSMeshG(VSOut i, bool front : SV_IsFrontFace) {
     MeshTargets o;
-    o.color = ShadeMesh(i, front, o.gbuf);
+    float4 indirect, diffuse;
+    o.color = ShadeMesh(i, front, o.gbuf, indirect, diffuse);
+    return o;
+}
+
+// With the targets of screen-space global illumination as well.
+struct MeshGiTargets {
+    float4 color : SV_Target0; float4 gbuf : SV_Target1; float4 indirect : SV_Target2; float4 diffuse : SV_Target3;
+};
+MeshGiTargets PSMeshGI(VSOut i, bool front : SV_IsFrontFace) {
+    MeshGiTargets o;
+    o.color = ShadeMesh(i, front, o.gbuf, o.indirect, o.diffuse);
     return o;
 }
 
@@ -233,6 +254,11 @@ cbuffer PostCB : register(b3) {
     row_major float4x4 pViewProj;
     row_major float4x4 pPrevViewProj;
     float4 p10;  // screen-space reflections: x intensity, y max distance, z thickness, w steps
+    // Screen-space global illumination:
+    float4 p11;  // x y depth to view depth (projection's z scale and offset), z orthographic, w frame number
+    float4 p12;  // x radius, y thickness, z rays, w steps per ray
+    float4 p13;  // x occlusion intensity, y bounce intensity, z bent normals on, w history usable
+    float4 p14;  // xy size of its textures, z spatial filter step
 };
 Texture2D depthTex : register(t2);
 Texture2D aoTex : register(t3);
@@ -435,6 +461,221 @@ float4 PSSsr(FsOut i) : SV_Target {
     float f = g.w + (1.0 - g.w) * pow(1.0 - ndv, 5.0);
     float w = saturate(g.z * g.z * f * fade * p10.x);
     return float4(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, w);
+}
+
+// ---- screen-space ray-traced global illumination ----
+// Cosine-distributed rays from each pixel of the built-in material are marched over the depth buffer. From them come
+// its ambient occlusion, its bent normal (the mean direction that stays open) and the light its surroundings bounce
+// to it. The denoiser accumulates that over frames, then filters it along surfaces; the resolve corrects the indirect
+// light of the image, which the main pass wrote to a target of its own. Textures: gi rgb bounced light, a occlusion
+// (1 open); surface xy octahedral bent normal, z view depth (0 no data), w frames accumulated.
+Texture2D giDiffuseTex : register(t6);   // the main pass's `diffuse` target
+Texture2D giATex : register(t0);         // temporal, spatial: gi being filtered
+Texture2D giBTex : register(t1);         // temporal, spatial: surface being filtered
+Texture2D giHistATex : register(t3);     // temporal: gi of the last frame
+Texture2D giHistBTex : register(t4);     // temporal: surface of the last frame
+Texture2D giResultTex : register(t1);    // resolve: the filtered gi
+Texture2D giSurfaceTex : register(t3);   // resolve: the filtered surface
+Texture2D giIndirectTex : register(t4);  // resolve: the main pass's `indirect` target
+struct GiTargets { float4 gi : SV_Target0; float4 surface : SV_Target1; };
+
+float ViewDepth(float d) { return p11.z > 0.5 ? (d - p11.y) / p11.x : p11.y / (d - p11.x); }
+float ClipViewDepth(float4 clip) { return p11.z > 0.5 ? (clip.z - p11.y) / p11.x : clip.w; }
+float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
+// The full-resolution pixel under a pixel of a texture of size p14.xy.
+int3 GiFullPixel(float2 p) { return int3(clamp(p, 0.0, p14.xy - 1.0) * p9.xy / p14.xy, 0); }
+// Whether the main pass's targets describe what is in a pixel at this view depth. A custom shader writes none of
+// them, so over a surface of the built-in material they still hold that surface, whose depth does not fit.
+bool GiHasSurface(float tag, float viewZ) { return tag != 0.0 && abs(abs(tag) - viewZ) < 0.01 * viewZ + 0.01; }
+
+GiTargets PSGiTrace(FsOut i) {
+    GiTargets o;
+    o.gi = float4(0.0, 0.0, 0.0, 1.0);
+    o.surface = float4(0.5, 0.5, 0.0, 1.0);
+    int3 pixel = int3(i.uv * p9.xy, 0);
+    float d = depthTex.Load(pixel).r;
+    if (d < 0.99999 && GiHasSurface(giDiffuseTex.Load(pixel).a, ViewDepth(d))) {
+        float3 p = WorldFromDepth((pixel.xy + 0.5) / p9.xy, d);   // that pixel's centre: on the surface
+        float3 n = DecodeNormal(extraTex.Load(pixel).xy);
+        float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
+        float3 b = cross(n, t);
+        float viewZ = dot(p - p7.yzw, p8.xyz);
+        float3 start = p + n * max(0.01, viewZ * 0.002);
+        float radius = p12.x;
+        int rays = max((int)p12.z, 1), steps = max((int)p12.w, 1);
+        float2 cell = i.pos.xy + 5.588238 * fmod(p11.w, 64.0);
+        float noiseA = GradientNoise(cell), noiseB = GradientNoise(cell.yx + 17.0), noiseC = GradientNoise(cell + 41.0);
+        float3 bounced = 0;
+        float occlusion = 0;
+        float3 closed = 0;
+        for (int r = 0; r < rays; ++r) {
+            float u = frac(noiseA + r * 0.618034), a = frac(noiseB + r * 0.754878) * 6.2831853;
+            float s = sqrt(u);
+            float3 dir = t * cos(a) * s + b * sin(a) * s + n * sqrt(1.0 - u);
+            float prevT = 0.0, hitT = -1.0;
+            float2 hitUv = 0;
+            for (int k = 0; k < steps; ++k) {
+                // Steps grow along the ray: fine near the surface, long further away.
+                float f = (k + frac(noiseC + r * 0.569840)) / steps;
+                float rt = radius * f * f + 0.005;
+                float3 q = start + dir * rt;
+                float4 c = mul(float4(q, 1.0), pViewProj);
+                float2 uv = c.xy / max(c.w, 1e-4) * float2(0.5, -0.5) + 0.5;
+                if (c.w <= 1e-4 || any(uv < 0.0) || any(uv > 1.0)) break;
+                float sd = SceneDepth(uv);
+                float behind = dot(q - p7.yzw, p8.xyz) - ViewDepth(sd);
+                if (sd < 0.99999 && behind > 0.0 && behind < max(p12.y, (rt - prevT) * 1.5)) {
+                    // Only what faces the ray stops it. The rest is the ray's own surface seen at a grazing angle,
+                    // or the ray having passed behind something.
+                    int3 at = int3(clamp(uv, 0.0, 0.9999) * p9.xy, 0);
+                    if (!GiHasSurface(giDiffuseTex.Load(at).a, ViewDepth(sd))
+                        || dot(DecodeNormal(extraTex.Load(at).xy), dir) < 0.0) {
+                        hitT = rt;
+                        hitUv = uv;
+                        break;
+                    }
+                }
+                prevT = rt;
+            }
+            if (hitT >= 0.0) {
+                int3 hitPixel = int3(clamp(hitUv, 0.0, 0.9999) * p9.xy, 0);
+                float fall = 1.0 - saturate(hitT / radius);
+                fall = 1.0 - (1.0 - fall) * (1.0 - fall);
+                occlusion += fall;
+                closed += dir * fall;
+                bounced += min(hdrTex.Load(hitPixel).rgb, 16.0) * fall;
+            }
+        }
+        // The mean open direction is 2/3 n minus what closed rays take away: exactly n where nothing occludes.
+        float3 bent = n * (2.0 / 3.0) - closed / rays;
+        bent = dot(bent, n) > 1e-3 ? normalize(bent) : n;
+        o.gi = float4(bounced / rays, 1.0 - occlusion / rays);
+        o.surface = float4(EncodeNormal(bent), viewZ, 1.0);
+    }
+    return o;
+}
+
+// Temporal accumulation: last frame's result where this surface was visible then. Depth that does not fit means the
+// surface was hidden or moved (objects have no motion vectors); then only this frame counts.
+GiTargets PSGiTemporal(FsOut i) {
+    int3 pixel = int3(i.pos.xy, 0);
+    GiTargets o;
+    o.gi = giATex.Load(pixel);
+    o.surface = giBTex.Load(pixel);
+    float2 uv = i.pos.xy / p14.xy;
+    if (o.surface.z > 0.0 && p13.w > 0.5) {
+        float d = SceneDepth(uv);
+        float4 prev = mul(float4(WorldFromDepth(uv, d), 1.0), pPrevViewProj);
+        float2 puv = prev.xy / max(prev.w, 1e-4) * float2(0.5, -0.5) + 0.5;
+        if (prev.w > 1e-4 && all(puv >= 0.0) && all(puv <= 1.0)) {
+            float4 oldSurface = giHistBTex.Load(int3(min(puv * p14.xy, p14.xy - 1.0), 0));
+            float expected = ClipViewDepth(prev);
+            if (oldSurface.z > 0.0 && abs(oldSurface.z - expected) < 0.02 * expected + 0.02) {
+                // Clamped to what the neighbourhood holds now, which keeps light changes from trailing.
+                float4 mean = 0, sq = 0;
+                for (int y = -1; y <= 1; ++y) {
+                    for (int x = -1; x <= 1; ++x) {
+                        int2 at = clamp(pixel.xy + int2(x, y), int2(0, 0), int2(p14.xy) - 1);
+                        float4 c = giATex.Load(int3(at, 0));
+                        mean += c;
+                        sq += c * c;
+                    }
+                }
+                mean /= 9.0;
+                float4 dev = sqrt(max(sq / 9.0 - mean * mean, 0.0));
+                float4 oldGi = clamp(giHistATex.SampleLevel(samPostLin, puv, 0), mean - dev * 3.0, mean + dev * 3.0);
+                float frames = min(oldSurface.w + 1.0, 64.0);
+                float w = max(1.0 / frames, 0.05);
+                o.gi = lerp(oldGi, o.gi, w);
+                o.surface.xy = lerp(oldSurface.xy, o.surface.xy, w);
+                o.surface.w = frames;
+            }
+        }
+    }
+    return o;
+}
+
+// One round of the spatial filter (a-trous, p14.z apart): weighted by how well depth and normal fit the centre.
+GiTargets PSGiSpatial(FsOut i) {
+    int3 pixel = int3(i.pos.xy, 0);
+    GiTargets o;
+    o.gi = giATex.Load(pixel);
+    o.surface = giBTex.Load(pixel);
+    if (o.surface.z > 0.0) {
+        float3 n = DecodeNormal(extraTex.Load(GiFullPixel(i.pos.xy)).xy);
+        float z = o.surface.z;
+        float4 gi = 0;
+        float2 bent = 0;
+        float total = 0;
+        int spread = max((int)p14.z, 1);
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                int2 at = clamp(pixel.xy + int2(x, y) * spread, int2(0, 0), int2(p14.xy) - 1);
+                float4 s = giBTex.Load(int3(at, 0));
+                float3 sn = DecodeNormal(extraTex.Load(GiFullPixel(float2(at) + 0.5)).xy);
+                float nw = max(dot(n, sn), 0.0);
+                nw *= nw; nw *= nw; nw *= nw;
+                float h = (x == 0 ? 1.0 : 0.5) * (y == 0 ? 1.0 : 0.5);
+                float w = h * nw * saturate(1.0 - abs(s.z - z) / (0.02 * z + 0.02)) * (s.z > 0.0 ? 1.0 : 0.0);
+                gi += giATex.Load(int3(at, 0)) * w;
+                bent += s.xy * w;
+                total += w;
+            }
+        }
+        if (total > 1e-4) {
+            o.gi = gi / total;
+            o.surface.xy = bent / total;
+        }
+    }
+    return o;
+}
+
+// The image with its indirect light corrected: occlusion over ambient light and reflections only, the ambient light
+// taken towards the bent normal, plus the bounced light. Everything else (direct light, emission) stays as it was.
+float4 PSGiResolve(FsOut i) : SV_Target {
+    int3 pixel = int3(i.pos.xy, 0);
+    float4 hdr = hdrTex.Load(pixel);
+    float4 diffuse = giDiffuseTex.Load(pixel);
+    float3 result = hdr.rgb;
+    float d = depthTex.Load(pixel).r;
+    float z = ViewDepth(d);
+    if (d < 0.99999 && GiHasSurface(diffuse.a, z)) {
+        float2 q = i.uv * p14.xy - 0.5;
+        float2 base = floor(q), fr = q - base;
+        float4 gi = 0;
+        float2 bentOct = 0;
+        float total = 0;
+        // Bilinear over the filtered result, of this surface only.
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 2; ++x) {
+                int2 at = clamp(int2(base) + int2(x, y), int2(0, 0), int2(p14.xy) - 1);
+                float4 s = giSurfaceTex.Load(int3(at, 0));
+                float bilinear = (x == 0 ? 1.0 - fr.x : fr.x) * (y == 0 ? 1.0 - fr.y : fr.y);
+                float fits = saturate(1.0 - abs(s.z - z) / (0.03 * z + 0.03)) * (s.z > 0.0 ? 1.0 : 0.0);
+                float w = bilinear * (fits + 1e-5);
+                gi += giResultTex.Load(int3(at, 0)) * w;
+                bentOct += s.xy * w;
+                total += w;
+            }
+        }
+        gi /= total;
+        bentOct /= total;
+        float4 g = extraTex.Load(pixel);
+        float4 indirect = giIndirectTex.Load(pixel);
+        float3 n = DecodeNormal(g.xy);
+        float3 wpos = WorldFromDepth(i.uv, d);
+        float ao = pow(saturate(gi.a), p13.x);
+        float3 correctedDiffuse = indirect.rgb * (1.0 - indirect.a) * ao;
+        if (p13.z > 0.5 && diffuse.a > 0.0) {   // a lightmap has no direction to take it towards
+            correctedDiffuse *= ZEngineAmbientRatio(DecodeNormal(bentOct), n, wpos);
+        }
+        float ndv = saturate(dot(n, normalize(p7.yzw - wpos)));
+        float roughness = 1.0 - g.z;
+        float specOcc = saturate(pow(ndv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
+        float3 correctedSpec = indirect.rgb * indirect.a * specOcc;
+        result = max(hdr.rgb - indirect.rgb, 0.0) + correctedDiffuse + correctedSpec + diffuse.rgb * gi.rgb * p13.y;
+    }
+    return float4(result, hdr.a);
 }
 
 float4 PSComposite(FsOut i) : SV_Target {

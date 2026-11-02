@@ -100,6 +100,8 @@ pub struct PostCb {
     pub prev_view_proj: [f32; 16],
     /// p10 (screen-space reflections)
     pub p10: [f32; 4],
+    /// p11..p14 (screen-space ray-traced global illumination)
+    pub gi: [f32; 16],
 }
 
 /// One instance of an instanced draw (VSMeshInst): world rows, then the first three rows of the inverse transpose.

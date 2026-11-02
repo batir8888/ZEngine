@@ -319,6 +319,24 @@ float3 ZEngineAmbientAt(float3 N, float3 wpos) {
     return lerp(a, max(baked, 0.0), w);
 }
 
+// The ambient light towards `to` as a multiple of the ambient light towards `from` (0..2), at wpos.
+float3 ZEngineAmbientRatio(float3 to, float3 from, float3 wpos) {
+    float3 color = ToLinear(ambient.rgb);
+    float3 a = color * (0.6 + 0.4 * (to.y * 0.5 + 0.5)), b = color * (0.6 + 0.4 * (from.y * 0.5 + 0.5));
+    if (giParams.x > 0.5) {
+        float3 inside = min(wpos - giMin.xyz, giMax.xyz - wpos);
+        float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin.w, 1e-3));
+        float3 n = giParams.yzw;
+        float3 uvw = (saturate((wpos - giMin.xyz) / max(giMax.xyz - giMin.xyz, 1e-4)) * (n - 1.0) + 0.5) / n;
+        float4 r = giR.SampleLevel(samProbe, uvw, 0), g = giG.SampleLevel(samProbe, uvw, 0);
+        float4 c = giB.SampleLevel(samProbe, uvw, 0);
+        float4 p = float4(1.0, to), q = float4(1.0, from);
+        a = lerp(a, max(float3(dot(r, p), dot(g, p), dot(c, p)), 0.0), w);
+        b = lerp(b, max(float3(dot(r, q), dot(g, q), dot(c, q)), 0.0), w);
+    }
+    return clamp((a + 1e-3) / (b + 1e-3), 0.0, 2.0);
+}
+
 // ---- physically based shading (metallic / roughness, GGX) -----------------------------------------------
 static const float ZENGINE_PI = 3.14159265;
 
@@ -399,9 +417,10 @@ void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float 
 }
 
 // Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
-// reflectance scale (0.25 = 4%) and a world-space normal.
-float3 ZEnginePBRAmbient(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,
-                         float3 wpos, float3 ambientLight) {
+// reflectance scale (0.25 = 4%) and a world-space normal. Also the indirect light in it and the share of the
+// environment's reflection in that (screen-space global illumination corrects them afterwards).
+float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,
+                       float3 wpos, float3 ambientLight, out float3 indirect, out float specShare) {
     float3 V = normalize(cameraPos.xyz - wpos);
     float NdV = max(dot(N, V), 1e-3);
     roughness = clamp(roughness, 0.0, 1.0);
@@ -416,7 +435,18 @@ float3 ZEnginePBRAmbient(float3 albedo, float metallic, float roughness, float a
     float3 R = reflect(-V, N);
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
     float3 ambientSpec = ZEngineReflection(R, roughness, wpos) * skyParams.z * ZEngineEnvBRDF(F0, roughness, NdV) * specOcc;
-    return albedo * (1.0 - metallic) * (ambientLight * ao + diffuse) + spec + ambientSpec;
+    float3 ambientDiffuse = albedo * (1.0 - metallic) * ambientLight * ao;
+    indirect = ambientDiffuse + ambientSpec;
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    specShare = dot(ambientSpec, luma) / max(dot(indirect, luma), 1e-4);
+    return ambientDiffuse + albedo * (1.0 - metallic) * diffuse + spec + ambientSpec;
+}
+
+float3 ZEnginePBRAmbient(float3 albedo, float metallic, float roughness, float ao, float specularScale, float3 N,
+                         float3 wpos, float3 ambientLight) {
+    float3 indirect;
+    float specShare;
+    return ZEnginePBRParts(albedo, metallic, roughness, ao, specularScale, N, wpos, ambientLight, indirect, specShare);
 }
 
 // ZEnginePBRAmbient with the ambient light of the point (baked probes or the scene's ambient light).

@@ -1,0 +1,293 @@
+//! Screen-space ray-traced global illumination: bounced light on what can see a lit surface, occlusion over the
+//! indirect light only, accumulation that follows what moves.
+
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material};
+use zengine_core::{ObjectId, files};
+use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
+use zengine_render::{DrawMode, RenderTarget, Renderer, ViewParams};
+use zengine_scene::Scene;
+use zengine_scene::components::{MeshRenderer, register_builtin_components};
+
+const W: u32 = 160;
+const H: u32 = 100;
+
+fn renderer() -> Option<Renderer> {
+    match Renderer::headless() {
+        Ok(r) => Some(r),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn object(scene: &mut Scene, mesh: &str, material: &str, pos: Vec3, scale: Vec3) -> ObjectId {
+    let go = scene.create("Object", None);
+    {
+        let mut t = scene.transform_mut(go);
+        t.local_position = pos;
+        t.local_scale = scale;
+    }
+    let id = scene.add_component(go, "MeshRenderer").unwrap();
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = mesh.into();
+    mr.material = material.into();
+    go
+}
+
+fn database() -> AssetDatabase {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let lit = |color| Material { color, metallic: 0.0, roughness: 1.0, ..Default::default() };
+    db.register_transient_material("test:white", Some(Arc::new(lit(Color::WHITE))));
+    db.register_transient_material("test:black", Some(Arc::new(lit(Color::BLACK))));
+    let glow = Material {
+        shader: "Unlit".into(),
+        color: Color::BLACK,
+        emission: Color::rgba(1.0, 0.0, 0.0, 1.0),
+        ..Default::default()
+    };
+    db.register_transient_material("test:glow", Some(Arc::new(glow)));
+    db
+}
+
+/// A scene without any light of its own (`ambient` aside).
+fn dark_scene(ambient: Color) -> Scene {
+    let mut scene = Scene::new();
+    scene.settings.ambient = ambient;
+    scene.settings.sky_top = Color::BLACK;
+    scene.settings.sky_horizon = Color::BLACK;
+    scene.settings.sky_ground = Color::BLACK;
+    scene
+}
+
+fn view() -> ViewParams<'static> {
+    let eye = Vec3::new(0.0, 3.0, -5.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.0, 1.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(50.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    vp.post.enabled = true;
+    vp.post.bloom = false;
+    vp.post.tonemap = 0;
+    vp
+}
+
+/// The image after `frames` frames.
+fn render(
+    r: &mut Renderer,
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    vp: &ViewParams<'_>,
+    rt: &mut RenderTarget,
+    frames: u32,
+) -> Vec<u8> {
+    for _ in 0..frames {
+        r.render_scene(db, scene, vp, rt);
+    }
+    r.readback_rgba(rt).unwrap()
+}
+
+fn at(px: &[u8], x: u32, y: u32) -> [i32; 3] {
+    let i = ((y * W + x) * 4) as usize;
+    [px[i] as i32, px[i + 1] as i32, px[i + 2] as i32]
+}
+
+/// Mean of a channel over a box of pixels.
+fn mean(px: &[u8], xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, channel: usize) -> f32 {
+    let mut sum = 0;
+    let mut n = 0;
+    for y in ys {
+        for x in xs.clone() {
+            sum += at(px, x, y)[channel];
+            n += 1;
+        }
+    }
+    sum as f32 / n as f32
+}
+
+#[test]
+fn a_white_floor_picks_up_light_from_a_glowing_wall() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut scene = dark_scene(Color::BLACK);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    object(&mut scene, "builtin:Cube", "test:glow", Vec3::new(0.0, 1.0, 2.5), Vec3::new(5.0, 2.0, 0.2));
+    let mut vp = view();
+    let mut rt = r.create_render_target(W, H);
+
+    let without = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 1);
+    let floor = 46..98;
+    let plain = mean(&without, 40..120, floor.clone(), 0);
+    assert!(plain < 2.0, "nothing lights the floor without global illumination: {plain}");
+
+    vp.post.ssrtgi = true;
+    r.set_frame_capture(true, -1);
+    let with = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 12);
+    r.set_frame_capture(false, -1);
+    let post = r.frame_events().iter().find(|e| e.pass == "PostProcess").expect("post event");
+    assert!(post.name.contains("SSRTGI"), "{}", post.name);
+    let red = mean(&with, 40..120, floor.clone(), 0);
+    let green = mean(&with, 40..120, floor, 1);
+    assert!(red > 15.0, "red light on the floor: {red}");
+    assert!(green < 2.0, "only red bounces from the wall: {green}");
+    // Stronger next to the wall than far from it.
+    let near = mean(&with, 50..110, 46..56, 0);
+    let far = mean(&with, 50..110, 85..98, 0);
+    assert!(near > far + 30.0, "next to the wall {near}, far from it {far}");
+
+    // Draw modes other than Shaded write no g-buffer: it stays off without errors.
+    vp.draw_mode = DrawMode::Unlit;
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+}
+
+#[test]
+fn direct_light_is_not_occluded() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut scene = dark_scene(Color::BLACK);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    // Black: it occludes without bouncing anything.
+    object(&mut scene, "builtin:Cube", "test:black", Vec3::new(0.0, 0.5, 1.0), Vec3::new(1.0, 1.0, 1.0));
+    let light = scene.create("Light", None);
+    scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(90.0, 0.0, 0.0));
+    scene.add_component(light, "Light").unwrap();
+    let mut vp = view();
+    let mut rt = r.create_render_target(W, H);
+    let without = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 1);
+    vp.post.ssrtgi = true;
+    vp.post.ssrtgi_gi_intensity = 0.0; // occlusion alone: the cube's highlights would bounce
+    let with = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 8);
+    let brightest = mean(&without, 10..30, 70..90, 1);
+    assert!(brightest > 60.0, "the light reaches the floor: {brightest}");
+    let worst = without.iter().zip(&with).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+    assert!(worst <= 2, "direct light changed by {worst} levels");
+}
+
+#[test]
+fn ambient_light_is_occluded_where_surfaces_meet() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut scene = dark_scene(Color::WHITE);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    object(&mut scene, "builtin:Cube", "test:black", Vec3::new(0.0, 1.0, 1.0), Vec3::new(2.0, 2.0, 2.0));
+    let mut vp = view();
+    let mut rt = r.create_render_target(W, H);
+    let without = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 1);
+    vp.post.ssrtgi = true;
+    vp.post.ssrtgi_preset = 2;
+    let with = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 16);
+    // The floor just in front of the cube, and far from it.
+    let contact = (mean(&without, 70..90, 58..62, 1), mean(&with, 70..90, 58..62, 1));
+    let open = (mean(&without, 5..15, 88..96, 1), mean(&with, 5..15, 88..96, 1));
+    assert!(contact.1 < contact.0 - 15.0, "darker at the contact: {} -> {}", contact.0, contact.1);
+    assert!((open.1 - open.0).abs() < 8.0, "unchanged in the open: {} -> {}", open.0, open.1);
+}
+
+/// Draws after the built-in materials, in one flat colour, and writes none of the g-buffer.
+const FLAT: &str = r#"Shader "Test/Flat" {
+    SubShader {
+        Tags { "Queue" = "Geometry+1" }
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; };
+            V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS); return o; }
+            float4 frag(V2F i) : SV_Target { return float4(0.2, 0.2, 0.2, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+#[test]
+fn custom_shaders_keep_their_colour_and_still_occlude() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let dir = tempfile::tempdir().unwrap();
+    files::write_text_file(dir.path().join("Assets/Flat.shader"), FLAT).unwrap();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let shader = db.ref_from_path("Assets/Flat.shader");
+    db.register_transient_material("test:flat", Some(Arc::new(Material { shader, ..Default::default() })));
+
+    let mut scene = dark_scene(Color::WHITE);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    object(&mut scene, "builtin:Cube", "test:flat", Vec3::new(0.0, 1.0, 1.0), Vec3::new(2.0, 2.0, 2.0));
+    let mut vp = view();
+    let mut rt = r.create_render_target(W, H);
+    let without = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 1);
+    assert_eq!(r.shader_error("Assets/Flat.shader"), "");
+    vp.post.ssrtgi = true;
+    vp.post.ssrtgi_preset = 2;
+    let with = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 16);
+    let cube = (mean(&without, 70..90, 35..50, 1), mean(&with, 70..90, 35..50, 1));
+    assert!((cube.0 - cube.1).abs() < 1.0, "its own colour: {} -> {}", cube.0, cube.1);
+    let contact = (mean(&without, 70..90, 58..62, 1), mean(&with, 70..90, 58..62, 1));
+    assert!(contact.1 < contact.0 - 15.0, "the floor before it is darker: {} -> {}", contact.0, contact.1);
+}
+
+/// How much neighbouring pixels of the floor differ (noise).
+fn roughness(px: &[u8]) -> f32 {
+    let mut sum = 0;
+    let mut n = 0;
+    for y in 40..95 {
+        for x in 30..129 {
+            sum += (at(px, x, y)[0] - at(px, x + 1, y)[0]).abs();
+            n += 1;
+        }
+    }
+    sum as f32 / n as f32
+}
+
+#[test]
+fn accumulation_removes_noise() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut scene = dark_scene(Color::BLACK);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    object(&mut scene, "builtin:Cube", "test:glow", Vec3::new(0.0, 1.0, 2.5), Vec3::new(5.0, 2.0, 0.2));
+    let mut vp = view();
+    vp.post.ssrtgi = true;
+    let mut noisy_rt = r.create_render_target(W, H);
+    vp.post.ssrtgi_denoise = false;
+    let noisy = render(&mut r, &mut db, &mut scene, &vp, &mut noisy_rt, 1);
+    let mut clean_rt = r.create_render_target(W, H);
+    vp.post.ssrtgi_denoise = true;
+    let clean = render(&mut r, &mut db, &mut scene, &vp, &mut clean_rt, 24);
+    let (a, b) = (roughness(&noisy), roughness(&clean));
+    assert!(b < a * 0.5, "neighbouring pixels differ by {a} traced, {b} denoised");
+}
+
+#[test]
+fn what_moved_away_leaves_no_trail() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut scene = dark_scene(Color::WHITE);
+    object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    let cube = object(&mut scene, "builtin:Cube", "test:black", Vec3::new(-2.0, 0.5, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let mut vp = view();
+    vp.post.ssrtgi = true;
+    let mut rt = r.create_render_target(W, H);
+    let before = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 16);
+    // The cube leaves; its place on the floor shows the floor at once and settles to the open value quickly.
+    scene.transform_mut(cube).local_position = Vec3::new(20.0, 0.5, 40.0);
+    let after = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 4);
+    let (xs, ys) = (34..44, 50..60);
+    let was = mean(&before, xs.clone(), ys.clone(), 1);
+    let now = mean(&after, xs, ys, 1);
+    let open = mean(&after, 110..130, 50..60, 1);
+    assert!(was < open - 20.0, "the cube was there: {was} against the open {open}");
+    assert!((now - open).abs() < 10.0, "its place shows {now}, the open floor {open}");
+}

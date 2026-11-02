@@ -656,6 +656,9 @@ pub struct PipelineKey {
     /// A second colour target (the g-buffer of screen-space reflections): written by programs with two outputs
     /// when opaque, masked off for everything else.
     pub gbuffer: Option<wgpu::TextureFormat>,
+    /// Two more g-buffer targets of the same format (screen-space global illumination), written by programs with
+    /// four outputs under the same conditions.
+    pub gbuffer_gi: bool,
     /// Channels of the colour target written: R 1, G 2, B 4, A 8 (ColorMask of shader passes).
     pub color_mask: u8,
     /// Without a colour target, the fragment stage still runs (shadow casters of shader passes that clip).
@@ -730,6 +733,7 @@ impl PipelineKey {
             depth_bias: 0,
             slope_bias_milli: 0,
             gbuffer: None,
+            gbuffer_gi: false,
             color_mask: 15,
             depth_only_fragment: false,
             stencil: None,
@@ -811,18 +815,22 @@ impl PipelineCache {
                     },
                 },
             });
-            let writes_gbuffer = program.fs.as_ref().is_some_and(|f| f.outputs > 1)
-                && key.blend == Blend::Opaque
-                && !key.wireframe
-                && key.depth_mode == DepthMode::TestWrite;
+            let outputs = program.fs.as_ref().map_or(0, |f| f.outputs);
+            let writes_gbuffer = key.blend == Blend::Opaque && !key.wireframe && key.depth_mode == DepthMode::TestWrite;
             let mut targets = vec![key.color.map(|format| wgpu::ColorTargetState {
                 format,
                 blend: blend_state(key.blend),
                 write_mask: wgpu::ColorWrites::from_bits_truncate(key.color_mask as u32),
             })];
             if let Some(format) = key.gbuffer {
-                let write_mask = if writes_gbuffer { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
-                targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
+                for index in 1..if key.gbuffer_gi { 4 } else { 2 } {
+                    let write_mask = if writes_gbuffer && outputs > index {
+                        wgpu::ColorWrites::ALL
+                    } else {
+                        wgpu::ColorWrites::empty()
+                    };
+                    targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
+                }
             }
             if key.color.is_none() {
                 targets.clear(); // a depth-only pass has no colour attachments
