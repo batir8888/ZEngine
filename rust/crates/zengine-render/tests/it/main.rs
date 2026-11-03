@@ -5,6 +5,7 @@ mod builtin_shaders;
 mod cameras;
 mod draw_list;
 mod frame_debugger;
+mod gpu_bake;
 mod lighting;
 mod lights2d;
 mod particles;

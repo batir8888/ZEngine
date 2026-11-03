@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use zengine_core::{log_warn, panics};
 use zengine_math::{Aabb, Vec3};
 
 use crate::data::{LightingData, Lightmap, LightmapUvs, ProbeCoeffs, ProbeGrid};
-use crate::lightmap::{LightmapLayout, LightmapTarget, dilate, layout, smooth};
+use crate::lightmap::{LightmapLayout, LightmapTarget, Texel, dilate, layout, smooth};
 use crate::scene::{BakeScene, LightMode};
 use crate::trace::{Rng, cosine, sphere};
 
@@ -58,11 +59,11 @@ fn count(extent: f32, spacing: f32) -> u32 {
 /// Sums of one probe: radiance and radiance times direction per channel, rays that hit the back of a surface,
 /// rays in all, and the direct light of baked lights (already as coefficients).
 #[derive(Clone, Copy)]
-struct ProbeSum {
-    sum: [f64; 12],
-    back: u32,
-    rays: u32,
-    direct: ProbeCoeffs,
+pub struct ProbeSum {
+    pub sum: [f64; 12],
+    pub back: u32,
+    pub rays: u32,
+    pub direct: ProbeCoeffs,
 }
 
 struct GridSums {
@@ -73,11 +74,45 @@ struct GridSums {
 /// Sums of one lightmap texel: light arriving over the cosine lobe, rays, rays that hit the back of a surface (the
 /// texel is inside geometry), and the direct light of baked lights.
 #[derive(Clone, Copy, Default)]
-struct TexelSum {
-    sum: [f64; 3],
-    rays: u32,
-    back: u32,
-    direct: [f32; 3],
+pub struct TexelSum {
+    pub sum: [f64; 3],
+    pub rays: u32,
+    pub back: u32,
+    pub direct: [f32; 3],
+}
+
+/// One pass of a [`RayTracer`].
+pub struct TracePass<'a> {
+    pub pass: u32,
+    /// Rays per probe or texel.
+    pub rays: u32,
+    /// Bounces after the first hit.
+    pub bounces: u32,
+    /// Told apart from other batches of the same pass for the random numbers (the grid's index).
+    pub batch: u32,
+    /// Stop as soon as it is set.
+    pub cancel: &'a AtomicBool,
+    /// Call with how many probes or texels' worth of rays have just been traced.
+    pub advance: &'a dyn Fn(usize),
+}
+
+/// Traces passes somewhere other than this crate's threads, with the same light transport (`trace.rs`): the sums
+/// come in as they stand and go out with the pass added, and with the direct light of baked lights in pass 0.
+pub trait RayTracer: Send {
+    /// Ok(false) when cancelled; an error makes the job finish on the CPU.
+    fn trace_probes(&mut self, at: &[Vec3], pass: &TracePass<'_>, sums: &mut [ProbeSum]) -> Result<bool, String>;
+    /// Ok(false) when cancelled; an error makes the job finish on the CPU.
+    fn trace_texels(&mut self, at: &[Texel], pass: &TracePass<'_>, sums: &mut [TexelSum]) -> Result<bool, String>;
+}
+
+/// Makes the tracer of a job on its background thread (a device and shaders take time); an error leaves it to the CPU.
+pub type TracerFactory = Box<dyn FnOnce(&BakeScene) -> Result<Box<dyn RayTracer>, String> + Send>;
+
+/// The tracer of a job: not made yet, or made.
+enum Tracer {
+    Pending(TracerFactory),
+    Ready(Box<dyn RayTracer>),
+    Cpu,
 }
 
 struct LightmapSums {
@@ -97,6 +132,7 @@ struct Shared {
     scene: BakeScene,
     settings: BakeSettings,
     state: Mutex<State>,
+    tracer: Mutex<Tracer>,
     cancel: AtomicBool,
     running: AtomicBool,
     /// Per mille of all the rays.
@@ -118,6 +154,17 @@ impl BakeJob {
         volumes: &[VolumeSpec],
         lightmapped: &[LightmapTarget],
         settings: BakeSettings,
+    ) -> BakeJob {
+        Self::start_on(scene, volumes, lightmapped, settings, None)
+    }
+
+    /// [`BakeJob::start`], tracing with what `tracer` makes (None: on the CPU).
+    pub fn start_on(
+        scene: BakeScene,
+        volumes: &[VolumeSpec],
+        lightmapped: &[LightmapTarget],
+        settings: BakeSettings,
+        tracer: Option<TracerFactory>,
     ) -> BakeJob {
         let grids = volumes
             .iter()
@@ -146,6 +193,7 @@ impl BakeJob {
                 ..settings
             },
             state: Mutex::new(State { grids, lightmaps, pass: 0, result: None }),
+            tracer: Mutex::new(tracer.map_or(Tracer::Cpu, Tracer::Pending)),
             cancel: AtomicBool::new(false),
             running: AtomicBool::new(false),
             progress: AtomicU32::new(0),
@@ -275,9 +323,32 @@ struct Progress {
 }
 
 impl Progress {
-    fn add(&self, shared: &Shared) {
-        let d = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+    fn add(&self, shared: &Shared, n: usize) {
+        let d = self.done.fetch_add(n, Ordering::Relaxed) + n;
         shared.progress.store((d * 1000 / self.total.max(1)).min(1000) as u32, Ordering::Relaxed);
+    }
+}
+
+/// `trace` with the job's tracer: None to do it on the CPU (there is none, or it failed and is dropped), else whether
+/// it was finished.
+fn on_tracer(shared: &Shared, trace: impl FnOnce(&mut dyn RayTracer) -> Result<bool, String>) -> Option<bool> {
+    let mut slot = shared.tracer.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*slot, Tracer::Pending(_)) {
+        let Tracer::Pending(make) = std::mem::replace(&mut *slot, Tracer::Cpu) else { unreachable!() };
+        // wgpu panics when a device is lost, and that must not end the job's thread.
+        match panics::catch(|| make(&shared.scene)).and_then(|r| r) {
+            Ok(t) => *slot = Tracer::Ready(t),
+            Err(e) => log_warn!("Baking on the CPU: {e}"),
+        }
+    }
+    let Tracer::Ready(tracer) = &mut *slot else { return None };
+    match panics::catch(|| trace(tracer.as_mut())).and_then(|r| r) {
+        Ok(done) => Some(done),
+        Err(e) => {
+            log_warn!("Baking goes on on the CPU: {e}");
+            *slot = Tracer::Cpu;
+            None
+        }
     }
 }
 
@@ -301,7 +372,7 @@ fn parallel<T: Send>(
                             break;
                         }
                         out.push((i, work(i)));
-                        progress.add(shared);
+                        progress.add(shared, 1);
                     }
                     out
                 })
@@ -327,6 +398,19 @@ fn trace_grid(shared: &Shared, g: &mut GridSums, grid_index: usize, pass: u32, p
         .flat_map(|k| (0..c[1]).flat_map(move |j| (0..c[0]).map(move |i| (i, j, k))))
         .map(|(i, j, k)| g.grid.position(i, j, k))
         .collect();
+    let mut sums = g.probes.clone();
+    let on_gpu = on_tracer(shared, |t| {
+        let advance = |n: usize| progress.add(shared, n);
+        let bounces = shared.settings.bounces;
+        let p = TracePass { pass, rays, bounces, batch: grid_index as u32, cancel: &shared.cancel, advance: &advance };
+        t.trace_probes(&positions, &p, &mut sums)
+    });
+    if let Some(done) = on_gpu {
+        if done {
+            g.probes = sums;
+        }
+        return done;
+    }
     let probes = &g.probes;
     let traced = parallel(shared, positions.len(), progress, |i| {
         let mut p = probes[i];
@@ -346,6 +430,19 @@ fn trace_grid(shared: &Shared, g: &mut GridSums, grid_index: usize, pass: u32, p
 /// One pass over the lightmap texels. False when cancelled (their sums stay as before the pass).
 fn trace_texels(shared: &Shared, l: &mut LightmapSums, pass: u32, progress: &Progress) -> bool {
     let rays = shared.settings.lightmap_samples / shared.settings.passes;
+    let mut sums = l.texels.clone();
+    let on_gpu = on_tracer(shared, |t| {
+        let advance = |n: usize| progress.add(shared, n);
+        let bounces = shared.settings.bounces.saturating_sub(1);
+        let p = TracePass { pass, rays, bounces, batch: u32::MAX, cancel: &shared.cancel, advance: &advance };
+        t.trace_texels(&l.layout.texels, &p, &mut sums)
+    });
+    if let Some(done) = on_gpu {
+        if done {
+            l.texels = sums;
+        }
+        return done;
+    }
     let (points, sums) = (&l.layout.texels, &l.texels);
     let scene = &shared.scene;
     let traced = parallel(shared, points.len(), progress, |i| {

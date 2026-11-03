@@ -11,6 +11,7 @@ pub mod dxc;
 #[cfg(target_os = "emscripten")]
 mod egl_web;
 pub mod gpu;
+pub mod gpu_bake;
 pub mod passthrough;
 pub mod precompile;
 pub mod program;

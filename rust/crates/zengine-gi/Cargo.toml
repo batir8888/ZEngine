@@ -1,6 +1,6 @@
 [package]
 name = "zengine-gi"
-description = "ZEngine global illumination baking: a CPU path tracer over static geometry, light probe volumes and lightmaps."
+description = "ZEngine global illumination baking: a path tracer over static geometry, light probe volumes and lightmaps."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

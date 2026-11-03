@@ -9,11 +9,11 @@ pub struct Triangle {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Node {
-    bounds: Aabb,
+pub struct Node {
+    pub bounds: Aabb,
     /// Leaf: first triangle (into `order`) and count; inner: the left child (the right one follows it), count 0.
-    first: u32,
-    count: u32,
+    pub first: u32,
+    pub count: u32,
 }
 
 /// The nearest intersection of a ray: distance, triangle and barycentrics (u for p1, v for p2).
@@ -34,6 +34,7 @@ pub struct Bvh {
 
 const LEAF: usize = 4;
 const BINS: usize = 12;
+const MOST_UNSPLIT: usize = 16;
 
 fn centroid(t: &Triangle) -> Vec3 {
     (t.p[0] + t.p[1] + t.p[2]) * (1.0 / 3.0)
@@ -65,6 +66,15 @@ impl Bvh {
 
     pub fn triangles(&self) -> &[Triangle] {
         &self.tris
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// Triangle indices in the order leaves refer to them.
+    pub fn order(&self) -> &[u32] {
+        &self.order
     }
 
     /// Bounds of everything (the empty box without triangles).
@@ -129,7 +139,9 @@ impl Bvh {
                 best = (cost, s);
             }
         }
-        if best.0 >= area(&bounds) * count as f32 {
+        // A large triangle among small ones (a floor and what stands on it) makes every split look useless: both sides
+        // are as wide as the node. Rays would then test all its triangles, so only small nodes may stay whole.
+        if count <= MOST_UNSPLIT && best.0 >= area(&bounds) * count as f32 {
             return; // splitting does not pay
         }
         // Partition the range: bins below the split first.

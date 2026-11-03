@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material};
-use zengine_gi::{BakeJob, BakeScene, BakeSettings, LightingData, VolumeSpec};
+use zengine_gi::{
+    BakeJob, BakeScene, BakeSettings, LightingData, ProbeSum, RayTracer, Texel, TexelSum, TracePass, TracerFactory,
+    VolumeSpec,
+};
 use zengine_math::{Aabb, Color, Quat, Vec3};
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
 use zengine_scene::{Scene, static_flags};
@@ -194,4 +197,54 @@ fn area_lights_light_one_side_and_soften_baked_shadows() {
     let soft = bake_at(&mut db, &scene_with(2.0), Vec3::ZERO, Vec3::UP);
     assert!(hard[0] < 0.05, "umbra of a point light: {hard:?}");
     assert!(soft[0] > hard[0] + 0.05, "a large light reaches around the blocker: {soft:?}");
+}
+
+/// Adds a constant to its probes for a pass, then fails as it is told to.
+struct FailingTracer {
+    passes_left: u32,
+    panics: bool,
+}
+
+impl RayTracer for FailingTracer {
+    fn trace_probes(&mut self, at: &[Vec3], pass: &TracePass<'_>, sums: &mut [ProbeSum]) -> Result<bool, String> {
+        if self.passes_left == 0 {
+            assert!(!self.panics, "the device was lost");
+            return Err("the device was lost".into());
+        }
+        self.passes_left -= 1;
+        assert_eq!(at.len(), sums.len());
+        (pass.advance)(at.len());
+        for s in sums.iter_mut() {
+            s.sum[0] += 1000.0 * pass.rays as f64;
+            s.rays += pass.rays;
+        }
+        Ok(true)
+    }
+
+    fn trace_texels(&mut self, _: &[Texel], _: &TracePass<'_>, _: &mut [TexelSum]) -> Result<bool, String> {
+        Err("no texels in this test".into())
+    }
+}
+
+#[test]
+fn a_tracer_failing_halfway_leaves_the_rest_of_the_bake_to_the_cpu() {
+    for panics in [false, true] {
+        let mut db = AssetDatabase::new();
+        let s = scene();
+        let bounds = Aabb { min: Vec3::new(-0.5, -0.5, -0.5), max: Vec3::new(0.5, 0.5, 0.5) };
+        let tracer: TracerFactory = Box::new(move |_| Ok(Box::new(FailingTracer { passes_left: 1, panics })));
+        let mut job = BakeJob::start_on(
+            BakeScene::from_scene(&mut db, &s),
+            &[VolumeSpec { object: 0, bounds, spacing: 1.0 }],
+            &[],
+            BakeSettings { probe_samples: 64, bounces: 1, passes: 2, ..Default::default() },
+            Some(tracer),
+        );
+        job.wait();
+        assert!(!job.is_running(), "the job's thread ended properly");
+        assert!(job.is_done(), "{:?}", job.passes());
+        let red = job.take_result().unwrap().probe_grids[0].probes[0][0];
+        // Half of the rays from the tracer (1000 each), the other half from the CPU (the ambient light).
+        assert!((red - 500.0).abs() < 1.0, "panics {panics}: {red}");
+    }
 }

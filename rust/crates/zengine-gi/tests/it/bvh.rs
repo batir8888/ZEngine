@@ -63,3 +63,19 @@ fn closest_and_any_hit_match_brute_force() {
     }
     assert!(hits > 50, "only {hits} rays hit anything");
 }
+
+#[test]
+fn a_large_triangle_does_not_keep_what_stands_on_it_in_one_leaf() {
+    // A floor and small triangles above it: wherever a split falls, one side is as wide as the floor.
+    let mut tris =
+        vec![Triangle { p: [Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(-50.0, 0.0, 50.0)] }];
+    for x in 0..64 {
+        for z in 0..64 {
+            let c = Vec3::new(x as f32 * 0.1 - 3.0, 0.5, z as f32 * 0.1 - 3.0);
+            tris.push(Triangle { p: [c, c + Vec3::new(0.05, 0.0, 0.0), c + Vec3::new(0.0, 0.0, 0.05)] });
+        }
+    }
+    let bvh = Bvh::new(tris);
+    let most = bvh.nodes().iter().map(|n| n.count).max().unwrap();
+    assert!(most <= 16, "the largest leaf has {most} triangles");
+}
