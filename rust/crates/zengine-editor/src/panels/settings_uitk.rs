@@ -1546,6 +1546,12 @@ impl EditorApp {
              scene's ProbeVolumes: bounced light of Mixed and Baked lights, emissive surfaces and occluded ambient \
              light, plus the direct light of Baked lights. The views update after each pass.",
         );
+        f.choice(
+            "Lightmapper",
+            |_| ["GPU", "CPU"].map(String::from).to_vec(),
+            |a| if a.lighting_window.on_gpu { 0 } else { 1 },
+            |a, i| a.lighting_window.on_gpu = i == 0,
+        );
         f.number(
             "Samples per probe",
             true,

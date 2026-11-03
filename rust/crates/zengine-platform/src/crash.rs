@@ -53,6 +53,9 @@ pub fn install_crash_handler(dir: &Path, app: &str, last_chance: Option<fn()>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
+        if zengine_core::panics::caught_here() {
+            return; // handled by the code around it, nothing crashed
+        }
         if IN_HANDLER.swap(true, Ordering::SeqCst) {
             return; // panicked while reporting
         }

@@ -186,6 +186,12 @@ impl Gpu {
         wgpu::Instance::new(instance_descriptor(None, RAY_TRACING.load(Ordering::Relaxed)))
     }
 
+    /// An instance for the primary backends with DX12 compiling with DXC when it can be found: FXC takes about a minute
+    /// over the loops of a long compute shader.
+    pub fn new_instance_for_compute() -> wgpu::Instance {
+        wgpu::Instance::new(instance_descriptor(None, true))
+    }
+
     /// A device on the first API of `order` that works, falling back to the next ones, with the window surface
     /// `make_surface` creates for its instance. `WGPU_BACKEND` (or an empty `order`) picks the backend as
     /// [`Gpu::new_instance`] does.

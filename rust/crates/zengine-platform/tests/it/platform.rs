@@ -192,6 +192,19 @@ fn crash_reports_are_pending_until_acknowledged() {
 }
 
 #[test]
+fn a_panic_the_code_catches_is_no_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    crash::install_crash_handler(dir.path(), "TestApp", None);
+    let caught = zengine_core::panics::catch(|| panic!("the device was lost"));
+    assert_eq!(caught, Err::<(), _>("the device was lost".to_string()));
+    assert!(crash::pending_crash_reports(dir.path()).is_empty());
+    assert!(!zengine_core::panics::caught_here());
+    // Anything else is reported.
+    let _ = std::panic::catch_unwind(|| panic!("a crash"));
+    assert_eq!(crash::pending_crash_reports(dir.path()).len(), 1);
+}
+
+#[test]
 fn http_file_urls_and_images() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("a b.png");

@@ -2,8 +2,8 @@
 //! (`Scene::settings`), reflection probes, and baked global illumination (FR-GFX-09). Its content is
 //! `build_lighting_ui` in `settings_uitk`.
 //!
-//! Generate Lighting traces the scene's probe volumes and the lightmaps of its static objects on background threads
-//! ([`zengine_gi::BakeJob`]); every pass
+//! Generate Lighting traces the scene's probe volumes and the lightmaps of its static objects on the GPU or on
+//! background threads ([`zengine_gi::BakeJob`]); every pass
 //! writes `<scene folder>/<scene name>/LightingData.lighting` and points the scene at it, so the views show the
 //! lighting getting better while it bakes. A cancelled bake resumes where it stopped.
 
@@ -16,6 +16,8 @@ use crate::app::EditorApp;
 pub struct State {
     pub job: Option<BakeJob>,
     pub settings: BakeSettings,
+    /// Lightmapper: trace on the GPU (the CPU when that cannot be done).
+    pub on_gpu: bool,
     /// The `.lighting` file the running job writes (project path).
     pub target: String,
     /// Occlusion culling bake: the job, its cell size and rays' start points per cell, the `.occlusion` file.
@@ -30,6 +32,7 @@ impl Default for State {
         State {
             job: None,
             settings: BakeSettings::default(),
+            on_gpu: true,
             target: String::new(),
             occlusion_job: None,
             cell_size: 4.0,
@@ -93,8 +96,9 @@ impl EditorApp {
             None => (String::new(), scene_path.trim_end_matches(".scene").to_string()),
         };
         self.lighting_window.target = format!("{dir}/{stem}/LightingData.lighting");
+        let tracer = self.lighting_window.on_gpu.then(zengine_render::gpu_bake::tracer);
         self.lighting_window.job =
-            Some(BakeJob::start(bake_scene, &volumes, &lightmapped, self.lighting_window.settings));
+            Some(BakeJob::start_on(bake_scene, &volumes, &lightmapped, self.lighting_window.settings, tracer));
         zengine_core::log_info!(
             "Generating lighting: {} probe volume(s), {} lightmapped renderer(s)",
             volumes.len(),
