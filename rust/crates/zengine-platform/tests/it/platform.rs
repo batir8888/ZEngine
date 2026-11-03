@@ -187,12 +187,47 @@ fn crash_reports_are_pending_until_acknowledged() {
     assert_eq!(pending[0].summary.trim_end(), r.summary.trim_end());
     let text = std::fs::read_to_string(r.folder.join("crash.txt")).unwrap();
     assert!(text.contains("before the crash"));
+    #[cfg(windows)]
+    {
+        let dump = std::fs::read(r.folder.join("crash.dmp")).unwrap();
+        assert!(dump.starts_with(b"MDMP") && dump.len() > 4096, "{} bytes", dump.len());
+    }
     crash::acknowledge_crash_reports(dir.path());
     assert!(crash::pending_crash_reports(dir.path()).is_empty());
 }
 
+/// Set in a test `run_alone` runs again. The panic hook and the crash handler belong to the process, so a panic of
+/// another test would count in these, and a dump that hangs stops any watcher in the process with it.
+const ALONE: &str = "ZENGINE_TEST_ALONE";
+
+fn run_alone(test: &str, value: &std::path::Path) -> std::process::ExitStatus {
+    let mut alone = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(ALONE, value)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = alone.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            alone.kill().unwrap();
+            panic!("{test} froze");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn a_panic_the_code_catches_is_no_crash() {
+    if std::env::var_os(ALONE).is_none() {
+        let status = run_alone("platform::a_panic_the_code_catches_is_no_crash", std::path::Path::new("1"));
+        assert!(status.success());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     crash::install_crash_handler(dir.path(), "TestApp", None);
     let caught = zengine_core::panics::catch(|| panic!("the device was lost"));
@@ -202,6 +237,47 @@ fn a_panic_the_code_catches_is_no_crash() {
     // Anything else is reported.
     let _ = std::panic::catch_unwind(|| panic!("a crash"));
     assert_eq!(crash::pending_crash_reports(dir.path()).len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn an_access_violation_leaves_a_dump_with_the_exception() {
+    if let Some(dir) = std::env::var_os(ALONE) {
+        crash::install_crash_handler(std::path::Path::new(&dir), "TestApp", None);
+        // SAFETY: not safe at all, that is the point.
+        unsafe { std::ptr::null::<u8>().read_volatile() };
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!run_alone("platform::an_access_violation_leaves_a_dump_with_the_exception", dir.path()).success());
+    let pending = crash::pending_crash_reports(dir.path());
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].summary.contains("EXCEPTION_ACCESS_VIOLATION"), "{}", pending[0].summary);
+    let dump = std::fs::read(pending[0].folder.join("crash.dmp")).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(dump[at..at + 4].try_into().unwrap()) as usize;
+    assert!(dump.starts_with(b"MDMP"));
+    const EXCEPTION_STREAM: usize = 6;
+    assert!((0..u32_at(8)).any(|i| u32_at(u32_at(12) + 12 * i) == EXCEPTION_STREAM));
+}
+
+#[test]
+fn reports_written_at_once_do_not_freeze_each_other() {
+    if std::env::var_os(ALONE).is_none() {
+        let status = run_alone("platform::reports_written_at_once_do_not_freeze_each_other", std::path::Path::new("1"));
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..8 {
+                    crash::write_crash_report(dir.path(), "TestApp", "at once");
+                }
+            });
+        }
+    });
+    assert!(!crash::pending_crash_reports(dir.path()).is_empty());
 }
 
 #[test]
