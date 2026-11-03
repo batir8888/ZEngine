@@ -162,13 +162,13 @@ fn json_matches_cpp_layout() {
     let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
     assert_eq!(
         &keys[..8],
-        &["isGlobal", "priority", "weight", "blendDistance", "size", "overrideExposure", "exposure", "tonemap"]
+        &["isGlobal", "priority", "weight", "blendDistance", "size", "overrideExposure", "exposure", "autoExposure"]
     );
     // 5 volume fields, 10 override flags (screen-space reflections and global illumination added to the C++ 8),
-    // 38 effect parameters.
-    assert_eq!(keys.len(), 5 + 10 + 38);
+    // 39 effect parameters.
+    assert_eq!(keys.len(), 5 + 10 + 39);
     // PostProcess has no override flags.
-    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 38);
+    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 39);
 }
 
 #[test]

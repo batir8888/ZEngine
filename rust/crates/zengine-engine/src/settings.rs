@@ -166,7 +166,7 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 
 impl ProjectSettings {
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 36] = [
+    pub const KEYS: [&'static str; 37] = [
         "productName",
         "companyName",
         "version",
@@ -193,6 +193,7 @@ impl ProjectSettings {
         "fixedTimestep",
         "shadowCascades",
         "shadowDistance",
+        "autoLighting",
         "rayTracing",
         "graphicsApis",
         "upscaling",
