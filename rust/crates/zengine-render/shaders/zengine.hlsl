@@ -322,7 +322,19 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4
     float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin[k].w, 1e-3)) * open;
     if (w > 0.0) {
         float3 size = max(giMax[k].xyz - giMin[k].xyz, 1e-4);
-        float3 uvw = giFirst[k].xyz + saturate((wpos + N * giBias[k].xyz - giMin[k].xyz) / size) * giExtent[k].xyz;
+        float3 q = saturate((wpos + N * giBias[k].xyz - giMin[k].xyz) / size);
+#ifndef ZENGINE_WEBGL
+        if (giFirst[k].w > 0.5) {
+            // Real-time grids know where walls cross their cells: light comes from this side of them only.
+            float3 cells = round(size / giMin[k].w);
+            float3 at = q * cells;
+            float3 cell = min(floor(at), cells - 1.0);
+            float3 f = at - cell;
+            float3 wall = giR.Load(int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0)).xyz;
+            q = (cell + lerp(f, step(wall, f), step(wall, 1.5))) / cells;
+        }
+#endif
+        float3 uvw = giFirst[k].xyz + q * giExtent[k].xyz;
         r += giR.SampleLevel(samProbe, uvw, 0) * w;
         g += giG.SampleLevel(samProbe, uvw, 0) * w;
         b += giB.SampleLevel(samProbe, uvw, 0) * w;
@@ -343,10 +355,18 @@ float ZEngineProbes(float3 N, float3 wpos, out float4 r, out float4 g, out float
     return 1.0 - open;
 }
 
-// The ambient light at wpos: from the baked light probes around it, else the scene's ambient light.
+// What ZEngineAmbientAt read for this pixel, for its reflections (share below 0: nothing yet).
+static float zenginePixelProbes = -1.0;
+static float4 zenginePixelR, zenginePixelG, zenginePixelB;
+
+// The ambient light at wpos: from the light probes around it, else the scene's ambient light.
 float3 ZEngineAmbientAt(float3 N, float3 wpos) {
     float4 r, g, b;
     float w = ZEngineProbes(N, wpos, r, g, b);
+    zenginePixelProbes = giCount.x > 0.5 ? w : -1.0;
+    zenginePixelR = r;
+    zenginePixelG = g;
+    zenginePixelB = b;
     float4 nn = float4(1.0, N);
     return ZEngineAmbient(N) * (1.0 - w) + max(float3(dot(r, nn), dot(g, nn), dot(b, nn)), 0.0);
 }
@@ -410,7 +430,18 @@ float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
         acc += c * probePos[i].w * w;
         covered += w;
     }
-    return acc + ZEngineEnvironment(dir, roughness) * (1.0 - covered);
+    float3 sky = ZEngineEnvironment(dir, roughness);
+    if (skyParams.w > 0.5 && zenginePixelProbes >= 0.0 && covered < 0.999) {
+        // The sky only shows where it reaches: the light probes this pixel has read tell how much of it comes from that
+        // side; indoors they also have what is there instead.
+        float4 nn = float4(1.0, dir);
+        float3 there = max(float3(dot(zenginePixelR, nn), dot(zenginePixelG, nn), dot(zenginePixelB, nn)), 0.0)
+                     + ZEngineAmbient(dir) * (1.0 - zenginePixelProbes);
+        const float3 luma = float3(0.2126, 0.7152, 0.0722);
+        float open = saturate(dot(there, luma) / max(dot(ZEngineAmbient(dir), luma), 1e-3));
+        sky = lerp(there, sky, open * open);
+    }
+    return acc + sky * (1.0 - covered);
 #endif
 }
 

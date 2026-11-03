@@ -58,6 +58,7 @@ pub struct FrameCb {
     pub probe_count: [f32; 4],
     /// Baked light probe grids, finest first: box (min.w probe spacing), where the first probe is in the textures and
     /// how far from there the last one is, how far off a surface it is sampled per axis; gi_count.x is how many.
+    /// gi_first.w: first column of what real-time grids know about walls in their cells (0: nothing).
     pub gi_min: [[f32; 4]; VIEW_GRIDS],
     pub gi_max: [[f32; 4]; VIEW_GRIDS],
     pub gi_first: [[f32; 4]; VIEW_GRIDS],

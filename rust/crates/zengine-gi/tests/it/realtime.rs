@@ -1,0 +1,241 @@
+//! The probes that follow the camera: rooms get dark, light bounces, sky and objects change what they hold.
+
+use std::sync::Arc;
+
+use zengine_assets::{Material, Mesh, Vertex};
+use zengine_gi::SkyImage;
+use zengine_gi::realtime::{COUNTS, RealtimeGi, RtLight, RtObject, SPACINGS};
+use zengine_math::{Aabb, Color, Mat4, Quat, Vec2, Vec3};
+
+const UP: Vec3 = Vec3::UP;
+
+/// A unit cube around the origin, faces outwards.
+fn cube() -> Arc<Mesh> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for (n, u, v) in [
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)),
+        (Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        (Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+    ] {
+        let first = vertices.len() as u32;
+        for (a, b) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            let position = n * 0.5 + u * a + v * b;
+            vertices.push(Vertex { position, normal: n, uv: Vec2::new(0.0, 0.0) });
+        }
+        indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+    }
+    let bounds = Aabb { min: Vec3::new(-0.5, -0.5, -0.5), max: Vec3::new(0.5, 0.5, 0.5) };
+    Arc::new(Mesh { vertices, indices, bounds, ..Default::default() })
+}
+
+fn material(color: Color, emission: Color) -> Arc<Material> {
+    Arc::new(Material { color, emission, ..Default::default() })
+}
+
+fn block(id: u64, mesh: &Arc<Mesh>, material: &Arc<Material>, centre: Vec3, size: Vec3) -> RtObject {
+    RtObject {
+        id,
+        mesh: mesh.clone(),
+        material: Some(material.clone()),
+        albedo_map: None,
+        emission_map: None,
+        tint: Color::WHITE,
+        world: Mat4::trs(centre, Quat::IDENTITY, size),
+    }
+}
+
+/// A closed room of inner size 8 x 4 x 8 around (0, 2, 0), with walls `thick`; `hole` leaves out a part of the +x wall.
+fn room(mesh: &Arc<Mesh>, m: &Arc<Material>, thick: f32, hole: bool) -> Vec<RtObject> {
+    let (w, h, t) = (8.0, 4.0, thick);
+    let span = w + 2.0 * t;
+    let mut v = vec![
+        block(1, mesh, m, Vec3::new(0.0, -t * 0.5, 0.0), Vec3::new(span, t, span)),
+        block(2, mesh, m, Vec3::new(0.0, h + t * 0.5, 0.0), Vec3::new(span, t, span)),
+        block(3, mesh, m, Vec3::new(-(w + t) * 0.5, h * 0.5, 0.0), Vec3::new(t, h, span)),
+        block(4, mesh, m, Vec3::new(0.0, h * 0.5, (w + t) * 0.5), Vec3::new(span, h, t)),
+        block(5, mesh, m, Vec3::new(0.0, h * 0.5, -(w + t) * 0.5), Vec3::new(span, h, t)),
+    ];
+    let wall = Vec3::new((w + t) * 0.5, h * 0.5, 0.0);
+    if hole {
+        // A wall with a window of 2 x 2 in its middle.
+        v.push(block(6, mesh, m, wall + Vec3::new(0.0, 0.0, 3.0), Vec3::new(t, h, 4.0)));
+        v.push(block(7, mesh, m, wall + Vec3::new(0.0, 0.0, -3.0), Vec3::new(t, h, 4.0)));
+        v.push(block(8, mesh, m, wall + Vec3::new(0.0, 1.5, 0.0), Vec3::new(t, 1.0, 2.0)));
+        v.push(block(9, mesh, m, wall + Vec3::new(0.0, -1.5, 0.0), Vec3::new(t, 1.0, 2.0)));
+    } else {
+        v.push(block(6, mesh, m, wall, Vec3::new(t, h, span)));
+    }
+    v
+}
+
+fn white_sky() -> Arc<SkyImage> {
+    Arc::new(SkyImage::atmosphere(Vec3::new(0.3, 0.8, 0.5), [1.0; 3]))
+}
+
+fn settle(gi: &mut RealtimeGi) {
+    let mut guard = 0;
+    while gi.step(4096) > 0 {
+        guard += 1;
+        assert!(guard < 200, "keeps tracing");
+    }
+    gi.take_changes();
+    assert!(gi.converged());
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+#[test]
+fn a_closed_room_gets_no_light_from_the_sky() {
+    let mesh = cube();
+    let grey = material(Color::rgba(0.7, 0.7, 0.7, 1.0), Color::BLACK);
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let sky = white_sky();
+    let open = luma(sky.ambient_at(UP));
+    let mut gi = RealtimeGi::new(inside, sky);
+    gi.set_objects(room(&mesh, &grey, 0.4, false));
+    settle(&mut gi);
+    let dark = luma(gi.light(inside, UP));
+    assert!(dark < open * 0.03, "{dark} of {open}");
+    // Outside, the probes of the next grid see the sky.
+    let out = gi.light(Vec3::new(14.0, 6.0, 0.0), UP);
+    assert!(luma(out) > open * 0.5, "{out:?} of {open}");
+}
+
+#[test]
+fn a_window_lets_the_sky_in_and_a_lit_floor_bounces_light() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let inside = Vec3::new(1.0, 1.5, 0.0);
+    let sky = white_sky();
+    let open = luma(sky.ambient_at(UP));
+    let mut gi = RealtimeGi::new(inside, sky);
+    gi.set_objects(room(&mesh, &white, 0.4, true));
+    settle(&mut gi);
+    let near_window = luma(gi.light(Vec3::new(3.0, 1.5, 0.0), Vec3::new(1.0, 0.0, 0.0)));
+    let far_corner = luma(gi.light(Vec3::new(-3.0, 1.5, 3.0), Vec3::new(1.0, 0.0, 0.0)));
+    assert!(near_window > open * 0.2, "{near_window} of {open}");
+    assert!(far_corner < near_window, "{far_corner} against {near_window}");
+    assert!(far_corner > open * 0.01, "{far_corner}");
+
+    // A sun through the window: its spot on the floor lights the ceiling above.
+    let before = luma(gi.light(Vec3::new(1.0, 3.0, 0.0), Vec3::new(0.0, -1.0, 0.0)));
+    gi.set_lights(vec![RtLight {
+        kind: 0,
+        position: Vec3::ZERO,
+        direction: Vec3::new(-0.8, -0.6, 0.0).normalize(),
+        color: [3.0; 3],
+        range: 0.0,
+        cos_half: 0.0,
+        shadows: true,
+    }]);
+    settle(&mut gi);
+    let after = luma(gi.light(Vec3::new(1.0, 3.0, 0.0), Vec3::new(0.0, -1.0, 0.0)));
+    assert!(after > before * 1.5 && after > 0.05, "{after} against {before}");
+}
+
+#[test]
+fn colour_bleeds_from_a_wall() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let glow = material(Color::rgba(0.0, 0.0, 0.0, 1.0), Color::rgba(1.0, 0.0, 0.0, 1.0));
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let mut objects = room(&mesh, &white, 0.4, false);
+    objects.push(block(20, &mesh, &glow, Vec3::new(0.0, 1.5, 2.0), Vec3::new(1.0, 1.0, 1.0)));
+    let mut gi = RealtimeGi::new(inside, white_sky());
+    gi.set_objects(objects);
+    settle(&mut gi);
+    let towards = gi.light(Vec3::new(0.0, 1.5, 0.5), Vec3::new(0.0, 0.0, 1.0));
+    assert!(towards[0] > 0.1 && towards[0] > towards[1] * 5.0, "{towards:?}");
+    let away = gi.light(Vec3::new(0.0, 1.5, 0.5), Vec3::new(0.0, 0.0, -1.0));
+    assert!(towards[0] > away[0], "{towards:?} against {away:?}");
+}
+
+#[test]
+fn probes_inside_a_thick_wall_take_the_light_of_their_neighbours() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let sky = white_sky();
+    let open = luma(sky.ambient_at(UP));
+    let mut gi = RealtimeGi::new(Vec3::new(0.0, 1.5, 0.0), sky);
+    // A block in the open, far thicker than the probes' spacing.
+    gi.set_objects(vec![
+        block(1, &mesh, &white, Vec3::new(0.0, -0.5, 0.0), Vec3::new(60.0, 1.0, 60.0)),
+        block(2, &mesh, &white, Vec3::new(0.0, 3.0, 0.0), Vec3::new(6.0, 6.0, 6.0)),
+    ]);
+    settle(&mut gi);
+    let deep = gi.light(Vec3::new(0.0, 3.0, 0.0), UP);
+    assert!(luma(deep) < open * 3.0, "{deep:?}");
+    let beside = gi.light(Vec3::new(5.0, 1.0, 0.0), UP);
+    assert!(luma(beside) > open * 0.3, "{beside:?} of {open}");
+}
+
+#[test]
+fn moving_an_object_only_renews_what_is_around_it() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let floor = block(1, &mesh, &white, Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0));
+    let boulder = block(2, &mesh, &white, Vec3::new(3.0, 1.0, 0.0), Vec3::new(2.0, 2.0, 2.0));
+    let mut gi = RealtimeGi::new(Vec3::new(0.0, 1.5, 0.0), white_sky());
+    assert!(gi.set_objects(vec![floor.clone(), boulder.clone()]));
+    settle(&mut gi);
+    assert!(!gi.set_objects(vec![floor.clone(), boulder.clone()]), "nothing changed");
+    assert!(gi.converged());
+
+    let at = Vec3::new(3.0, 0.2, 2.0);
+    let shaded = luma(gi.light(at, Vec3::new(0.0, 0.0, -1.0)));
+    let mut moved = boulder.clone();
+    moved.world = Mat4::trs(Vec3::new(-10.0, 1.0, 0.0), Quat::IDENTITY, Vec3::new(2.0, 2.0, 2.0));
+    assert!(gi.set_objects(vec![floor, moved]));
+    assert!(!gi.converged());
+    let mut steps = 0;
+    while gi.step(1) > 0 {
+        steps += 1;
+    }
+    gi.take_changes();
+    // Far fewer updates than all the probes.
+    assert!(steps < 3 * COUNTS.iter().product::<usize>() / 2, "{steps}");
+    let free = luma(gi.light(at, Vec3::new(0.0, 0.0, -1.0)));
+    assert!(free > shaded * 1.1, "{free} against {shaded}");
+}
+
+#[test]
+fn the_grids_follow_the_camera_and_keep_what_stays_inside() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let start = Vec3::new(0.0, 1.5, 0.0);
+    let mut gi = RealtimeGi::new(start, white_sky());
+    gi.set_objects(room(&mesh, &white, 0.4, false));
+    settle(&mut gi);
+    let dark = luma(gi.light(start, UP));
+
+    assert!(!gi.camera_left(start + Vec3::new(1.0, 0.0, 0.0)), "small moves stay");
+    let further = start + Vec3::new(SPACINGS[0] * 3.0, 0.0, 0.0);
+    assert!(gi.camera_left(further));
+    gi.set_camera(further);
+    assert!(!gi.camera_left(further));
+    // The first grid moved by whole probes and nothing else; what it held at the point is still there.
+    let origin = gi.cascade(0).origin();
+    assert_eq!(origin.x, 3.0 - COUNTS[0] as f32 / 2.0);
+    assert!((luma(gi.light(start, UP)) - dark).abs() < 1e-4);
+    assert!(!gi.converged(), "the new probes wait for their rays");
+    settle(&mut gi);
+}
+
+#[test]
+fn grids_as_texels() {
+    let mut gi = RealtimeGi::new(Vec3::ZERO, white_sky());
+    let changes = gi.take_changes();
+    assert_eq!(changes, [true; 3]);
+    assert_eq!(gi.take_changes(), [false; 3]);
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    gi.texels(1, &mut out);
+    for ch in &out {
+        assert_eq!(ch.len(), COUNTS.iter().product::<usize>() * 8);
+    }
+}

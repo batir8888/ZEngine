@@ -145,6 +145,19 @@ impl SkyImage {
         SkyImage::new(pixels, w, h, true)
     }
 
+    /// A sky of an ambient colour, brighter above as the shaders have it (nothing to draw from it).
+    pub fn colours(ambient: Rgb) -> SkyImage {
+        let (w, h) = (COARSE_WIDTH, COARSE_HEIGHT);
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let hemi = direction(x, y, w, h).y * 0.5 + 0.5;
+                pixels.push(ambient.map(|c| c * (0.6 + 0.4 * hemi)));
+            }
+        }
+        SkyImage::new(pixels, w, h, false)
+    }
+
     /// What a panorama shows (None: its pixels are not on the CPU).
     pub fn panorama(t: &Texture, exposure: f32) -> Option<SkyImage> {
         let (w, h) = (t.width.max(0) as usize, t.height.max(0) as usize);

@@ -32,6 +32,23 @@ pub struct Surface {
     pub double_sided: bool,
 }
 
+impl Surface {
+    /// What a material tinted with `tint` reflects and emits; `albedo` and `emission` are the averages of its maps.
+    pub fn of(mat: &Material, tint: Color, albedo: Rgb, emission: Rgb) -> Surface {
+        let colour = Color::rgba(mat.color.r * tint.r, mat.color.g * tint.g, mat.color.b * tint.b, 1.0);
+        let (c, e) = (linear(colour), linear(mat.emission));
+        let unlit = mat.shader == "Unlit";
+        let diffuse = if unlit { 0.0 } else { 1.0 - mat.metallic.clamp(0.0, 1.0) };
+        // Unlit surfaces glow with their colour (they are not lit, so they cannot reflect).
+        let glow = if unlit { [c[0] * albedo[0], c[1] * albedo[1], c[2] * albedo[2]] } else { [0.0; 3] };
+        Surface {
+            albedo: [0, 1, 2].map(|k| (c[k] * albedo[k] * diffuse).min(0.98)),
+            emission: [0, 1, 2].map(|k| e[k] * emission[k] + glow[k]),
+            double_sided: mat.double_sided,
+        }
+    }
+}
+
 /// How a light takes part in baking (Unity's `LightmapBakeType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightMode {
@@ -76,7 +93,7 @@ pub struct BakeScene {
 }
 
 /// The average colour of a texture (linear when it is colour data).
-fn average(t: &Texture) -> Rgb {
+pub(crate) fn average(t: &Texture) -> Rgb {
     if t.rgba.is_empty() {
         return [1.0; 3];
     }
@@ -127,20 +144,8 @@ impl BakeScene {
                             .entry(r.to_owned())
                             .or_insert_with(|| db.load_texture(r).map_or([1.0; 3], |t| average(&t)))
                     };
-                    let tint =
-                        Color::rgba(mat.color.r * mr.tint.r, mat.color.g * mr.tint.g, mat.color.b * mr.tint.b, 1.0);
-                    let (c, a) = (linear(tint), tex(&mat.albedo_map));
-                    let (e, em) = (linear(mat.emission), tex(&mat.emission_map));
-                    let unlit = mat.shader == "Unlit";
-                    let diffuse = if unlit { 0.0 } else { 1.0 - mat.metallic.clamp(0.0, 1.0) };
-                    // Unlit surfaces glow with their colour (they are not lit, so they cannot reflect).
-                    let glow = if unlit { [c[0] * a[0], c[1] * a[1], c[2] * a[2]] } else { [0.0; 3] };
-                    let s = Surface {
-                        albedo: [0, 1, 2].map(|k| (c[k] * a[k] * diffuse).min(0.98)),
-                        emission: [0, 1, 2].map(|k| e[k] * em[k] + glow[k]),
-                        double_sided: mat.double_sided,
-                    };
-                    surfaces.push(s);
+                    let (a, em) = (tex(&mat.albedo_map), tex(&mat.emission_map));
+                    surfaces.push(Surface::of(&mat, mr.tint, a, em));
                     let i = (surfaces.len() - 1) as u32;
                     surface_index.insert(key, i);
                     i

@@ -33,6 +33,7 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, GiH
 use crate::uniforms::{Arena, UniformRef};
 
 mod draw_list;
+mod dynamic_gi;
 mod effects;
 mod environment;
 mod gi;
@@ -117,6 +118,9 @@ pub struct ViewParams<'a> {
     pub shadow_distance: f32,
     /// The out-of-the-box lighting of a 3D camera (the project's Automatic lighting setting).
     pub auto_lighting: bool,
+    /// Who this view is, for its own real-time light probes around the camera (a few views get them); 0: it reads those
+    /// of another view and moves nothing, as reflection captures do.
+    pub gi_view: u64,
     /// Project sorting layers after "Default" (sprites), and the transparency sort mode of 2D objects:
     /// 0 default (depth along the view), 1 perspective (distance), 2 orthographic, 3 custom axis.
     pub sorting_layers: Vec<String>,
@@ -159,6 +163,7 @@ impl Default for ViewParams<'_> {
             shadow_cascades: 4,
             shadow_distance: 150.0,
             auto_lighting: false,
+            gi_view: 0,
             sorting_layers: Vec::new(),
             transparency_sort_mode: 0,
             transparency_sort_axis: Vec3::UP,
@@ -709,6 +714,7 @@ pub struct Renderer {
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume>,
     auto_sky: Option<environment::AutoSky>,
+    dynamic_gi: dynamic_gi::DynamicGi,
     /// Shadow maps of 2D point lights.
     shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
@@ -1027,6 +1033,7 @@ impl Renderer {
             probe_bake: 0,
             gi: None,
             auto_sky: None,
+            dynamic_gi: Default::default(),
             shadow_2d: None,
             lightmaps: Default::default(),
             occlusion: None,
@@ -2185,7 +2192,10 @@ impl Renderer {
         let wire_ok = self.gpu.has(wgpu::Features::POLYGON_MODE_LINE);
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
-        let gi_views = self.update_gi(db, scene, vp, &mut f);
+        let gi_views = match self.update_gi(db, scene, vp, &mut f) {
+            Some(baked) => Some(baked),
+            None => self.update_dynamic_gi(db, scene, vp, &lights, &mut f),
+        };
         self.update_lightmaps(db, scene);
         let frame_ref = self.push_cb(&f);
 

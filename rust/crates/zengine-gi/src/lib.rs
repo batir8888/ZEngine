@@ -16,6 +16,7 @@ pub mod bvh;
 pub mod data;
 pub mod lightmap;
 pub mod occlusion;
+pub mod realtime;
 pub mod scene;
 pub mod sky;
 pub mod trace;

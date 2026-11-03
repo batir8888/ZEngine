@@ -133,6 +133,7 @@ fn main() {
             ..Default::default()
         };
         vp.auto_lighting = mode == "default";
+        vp.gi_view = 1;
         vp.fxaa = vp.auto_lighting;
         vp.post = resolve_camera_post(&scene, None, eye, vp.auto_lighting);
         match mode.as_str() {
@@ -148,10 +149,19 @@ fn main() {
             }
             _ => {}
         }
-        for _ in 0..WARMUP {
+        let start = std::time::Instant::now();
+        let mut settled = None;
+        for frame in 0.. {
             r.render_scene(&mut db, &mut scene, &vp, &mut rt);
             r.collect_gpu_timings(true);
+            if settled.is_none() && frame > 2 && r.lighting_settled() {
+                settled = Some(start.elapsed());
+            }
+            if settled.is_some() && frame >= WARMUP || start.elapsed().as_secs() > 60 {
+                break;
+            }
         }
+        println!("{name}: light settled after {settled:?}");
         let mut tracks: Vec<(&'static str, Vec<f64>)> = Vec::new();
         let mut cpu = Vec::new();
         for _ in 0..MEASURED {
