@@ -959,8 +959,9 @@ impl EditorApp {
                     target.name()
                 )),
             }
-        } else if e.settings().ray_tracing && target == Target::Windows {
-            // Ray tracing on DX12: wgpu compiles shaders with DXC's library (ray queries need shader model 6.5).
+        } else if target == Target::Windows {
+            // DX12: wgpu compiles pipelines at the game's start with DXC's library, much faster than with FXC (and
+            // ray queries need its shader model 6.5).
             let arch = target.dxc_arch();
             let dxc = support.dxc.clone();
             match dxc.as_ref().map(|d| d.join("bin").join(arch)).filter(|b| b.join("dxcompiler.dll").is_file()) {
@@ -979,7 +980,8 @@ impl EditorApp {
                     }
                 }
                 None => r.warnings.push(
-                    "Ray tracing: DXC's dxcompiler.dll was not found; on DX12 the game runs without ray tracing".into(),
+                    "DXC's dxcompiler.dll was not found; on DX12 the game starts much slower (FXC) and has no ray tracing"
+                        .into(),
                 ),
             }
         }

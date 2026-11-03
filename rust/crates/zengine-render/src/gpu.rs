@@ -15,8 +15,7 @@ const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
 static RAY_TRACING: AtomicBool = AtomicBool::new(false);
 
 /// Asks the devices made from now on for ray queries (inline ray tracing in compute shaders), on DX12 and Vulkan
-/// adapters that have them. On DX12 wgpu then compiles shaders with DXC (`dxcompiler.dll` of the shader compiler
-/// folder), which ray queries need.
+/// adapters that have them. On DX12 they need DXC (see [`instance_descriptor`]).
 pub fn request_ray_tracing(on: bool) {
     RAY_TRACING.store(on, Ordering::Relaxed);
 }
@@ -40,16 +39,22 @@ fn dxcompiler_dll() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// An instance descriptor for `backends` (None: from `WGPU_BACKEND`, else the primary ones), DX12 compiling with
-/// DXC when ray tracing is asked for.
-fn instance_descriptor(backends: Option<wgpu::Backends>, ray_tracing: bool) -> wgpu::InstanceDescriptor {
+/// An instance descriptor for `backends` (None: from `WGPU_BACKEND`, else the primary ones). wgpu compiles DX12
+/// pipelines from HLSL at their first use, in every run: DXC takes about 2 s over the first frame where FXC takes
+/// 30 s to 2 min. So `dxc` asks for DXC when its library is found (`WGPU_DX12_COMPILER` chooses another); without it
+/// the compiler is FXC, for the adapters DXC gives no device on.
+fn instance_descriptor(backends: Option<wgpu::Backends>, dxc: bool) -> wgpu::InstanceDescriptor {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
     match backends {
         Some(b) => desc.backends = b,
         None if std::env::var_os("WGPU_BACKEND").is_none() => desc.backends = wgpu::Backends::PRIMARY,
         None => {}
     }
-    if ray_tracing && let Some(dll) = dxcompiler_dll() {
+    if !dxc {
+        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    } else if std::env::var_os("WGPU_DX12_COMPILER").is_none()
+        && let Some(dll) = dxcompiler_dll()
+    {
         desc.backend_options.dx12.shader_compiler =
             wgpu::Dx12Compiler::DynamicDxc { dxc_path: dll.to_string_lossy().into_owned() };
     }
@@ -183,32 +188,42 @@ impl Gpu {
     }
 
     pub fn new_instance() -> wgpu::Instance {
-        wgpu::Instance::new(instance_descriptor(None, RAY_TRACING.load(Ordering::Relaxed)))
-    }
-
-    /// An instance for the primary backends with DX12 compiling with DXC when it can be found: FXC takes about a minute
-    /// over the loops of a long compute shader.
-    pub fn new_instance_for_compute() -> wgpu::Instance {
         wgpu::Instance::new(instance_descriptor(None, true))
     }
 
     /// A device on the first API of `order` that works, falling back to the next ones, with the window surface
     /// `make_surface` creates for its instance. `WGPU_BACKEND` (or an empty `order`) picks the backend as
-    /// [`Gpu::new_instance`] does.
+    /// [`Gpu::new_instance`] does. An API tries FXC before giving up on DX12: DXC gives no device on an adapter
+    /// without shader model 6 or with a broken library.
     pub fn with_priority(
         order: &[GraphicsApi],
         make_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
     ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
+        let open = |backends: Option<wgpu::Backends>| {
+            let attempt = |dxc| {
+                let instance = wgpu::Instance::new(instance_descriptor(backends, dxc));
+                make_surface(&instance).and_then(|s| Ok((Self::new(instance, Some(&s))?, s)))
+            };
+            attempt(true).or_else(|e| {
+                if !backends.is_none_or(|b| b.contains(wgpu::Backends::DX12)) {
+                    return Err(e);
+                }
+                let fxc = attempt(false).map_err(|_| e.clone())?;
+                zengine_core::log_warn!("No device with DXC ({e}): shaders compile with FXC, which takes much longer");
+                Ok(fxc)
+            })
+        };
         if order.is_empty() || std::env::var_os("WGPU_BACKEND").is_some() {
-            let instance = Self::new_instance();
-            let surface = make_surface(&instance)?;
-            return Ok((Self::new(instance, Some(&surface))?, surface));
+            return open(None);
         }
         let mut errors = Vec::new();
         for (i, api) in order.iter().enumerate() {
-            let desc = instance_descriptor(Some(api.backend().into()), RAY_TRACING.load(Ordering::Relaxed));
-            let instance = wgpu::Instance::new(desc);
-            match make_surface(&instance).and_then(|s| Ok((Self::new(instance, Some(&s))?, s))) {
+            if *api == GraphicsApi::D3D12 && dxcompiler_dll().is_none() {
+                zengine_core::log_warn!(
+                    "DXC's dxcompiler.dll was not found: shaders compile with FXC, which takes much longer"
+                );
+            }
+            match open(Some(api.backend().into())) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     if i + 1 < order.len() {
@@ -223,7 +238,7 @@ impl Gpu {
 
     /// A device without a window (tools, tests, headless runs).
     pub fn headless() -> Result<Arc<Gpu>, String> {
-        match Self::new(Self::new_instance(), None) {
+        match Self::new(Self::new_instance(), None).or_else(|e| Self::headless_fxc().map_err(|_| e)) {
             // Without D3D12 / Vulkan / Metal: OpenGL.
             Err(e) if std::env::var_os("WGPU_BACKEND").is_none() => {
                 Self::headless_api(GraphicsApi::OpenGL).map_err(|gl| format!("{e}; OpenGL: {gl}"))
@@ -234,17 +249,17 @@ impl Gpu {
 
     /// A device without a window on `api` (tools, tests).
     pub fn headless_api(api: GraphicsApi) -> Result<Arc<Gpu>, String> {
-        let ray_tracing = RAY_TRACING.load(Ordering::Relaxed);
-        Self::new_with(
-            wgpu::Instance::new(instance_descriptor(Some(api.backend().into()), ray_tracing)),
-            None,
-            ray_tracing,
-        )
+        Self::new(wgpu::Instance::new(instance_descriptor(Some(api.backend().into()), true)), None)
     }
 
     /// A device without a window with ray queries when the adapter has them (tests).
     pub fn headless_ray_tracing() -> Result<Arc<Gpu>, String> {
-        Self::new_with(wgpu::Instance::new(instance_descriptor(None, true)), None, true)
+        Self::new_with(Self::new_instance(), None, true)
+    }
+
+    /// A device without a window on DX12 compiling shaders with FXC (the fallback of [`Gpu::headless`], tests).
+    pub fn headless_fxc() -> Result<Arc<Gpu>, String> {
+        Self::new(wgpu::Instance::new(instance_descriptor(Some(wgpu::Backends::DX12), false)), None)
     }
 
     /// The device has ray queries (inline ray tracing in compute shaders).
