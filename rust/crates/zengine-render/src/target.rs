@@ -25,6 +25,17 @@ pub(crate) struct GiHistory {
     pub(crate) frames: u32,
 }
 
+/// How bright one camera's view has been (automatic exposure): two textures of one pixel, one read and one written per
+/// frame.
+pub(crate) struct ExposureHistory {
+    pub(crate) textures: [View; 2],
+    /// The texture written last.
+    pub(crate) current: usize,
+    /// The camera it belongs to (`ViewParams::history`).
+    pub(crate) camera: u64,
+    pub(crate) last: Option<std::time::Instant>,
+}
+
 pub struct RenderTarget {
     pub width: u32,
     pub height: u32,
@@ -45,6 +56,7 @@ pub struct RenderTarget {
     pub prev_view_proj: Mat4,
     pub has_prev: bool,
     pub(crate) gi_history: Option<GiHistory>,
+    pub(crate) exposure: Option<ExposureHistory>,
 }
 
 impl RenderTarget {
@@ -105,6 +117,7 @@ impl RenderTarget {
             prev_view_proj: Mat4::IDENTITY,
             has_prev: false,
             gi_history: None,
+            exposure: None,
         }
     }
 

@@ -149,7 +149,7 @@ fn gizmo_settings_round_trip() {
     "lighting": true,
     "skybox": true,
     "fog": false,
-    "post": false,
+    "imageEffects": true,
     "particles": true,
     "antialiasing": true
   },

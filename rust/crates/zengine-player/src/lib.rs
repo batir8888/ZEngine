@@ -219,6 +219,7 @@ pub fn base_view_params(engine: &Engine) -> ViewParams<'static> {
         time: engine.time.get() as f32,
         shadow_cascades: settings.shadow_cascades,
         shadow_distance: settings.shadow_distance,
+        auto_lighting: settings.auto_lighting,
         sorting_layers: settings.sorting_layers.clone(),
         transparency_sort_mode: settings.transparency_sort_mode,
         transparency_sort_axis: settings.transparency_sort_axis,

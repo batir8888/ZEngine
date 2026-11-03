@@ -17,6 +17,7 @@ pub mod data;
 pub mod lightmap;
 pub mod occlusion;
 pub mod scene;
+pub mod sky;
 pub mod trace;
 pub mod unwrap;
 
@@ -25,3 +26,4 @@ pub use data::{LightingData, Lightmap, LightmapUvs, ProbeCoeffs, ProbeGrid};
 pub use lightmap::{LightmapEntry, LightmapTarget, Texel, lightmap_targets};
 pub use occlusion::{OcclusionData, OcclusionJob, OcclusionScene};
 pub use scene::{BakeLight, BakeScene, LightMode, Surface};
+pub use sky::SkyImage;

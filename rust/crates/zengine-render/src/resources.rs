@@ -536,23 +536,4 @@ impl Fallbacks {
     }
 }
 
-/// An f32 as IEEE half-precision bits (round to nearest; out of range becomes infinity, tiny values zero).
-pub fn f16_bits(f: f32) -> u16 {
-    let b = f.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let man = b & 0x7f_ffff;
-    if exp >= 31 {
-        return sign | 0x7c00 | if f.is_nan() { 0x200 } else { 0 };
-    }
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        let m = (man | 0x80_0000) >> (1 - exp);
-        return sign | ((m + 0x1000) >> 13) as u16;
-    }
-    let h = ((exp as u32) << 10) | (man >> 13);
-    let round = (man >> 12) & 1;
-    sign | (h + round) as u16
-}
+pub use zengine_math::f16_bits;

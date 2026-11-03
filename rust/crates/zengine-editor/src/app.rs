@@ -164,7 +164,7 @@ pub struct SceneFx {
 
 impl Default for SceneFx {
     fn default() -> Self {
-        Self { lighting: true, skybox: true, fog: true, post: false, particles: true, antialiasing: true }
+        Self { lighting: true, skybox: true, fog: true, post: true, particles: true, antialiasing: true }
     }
 }
 

@@ -70,6 +70,8 @@ pub struct FrameCb {
     /// Directional shadow cascades: world width and depth range of each.
     pub cascade_extent: [f32; 4],
     pub cascade_depth: [f32; 4],
+    /// Ambient light from the sky per channel, as coefficients of (1, n), where sky_params.w > 0.
+    pub sky_ambient: [[f32; 4]; 3],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

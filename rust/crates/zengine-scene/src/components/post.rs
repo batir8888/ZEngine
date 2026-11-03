@@ -10,6 +10,8 @@ use crate::{Archive, Component, Scene, p, p_range};
 pub struct PostSettings {
     pub enabled: bool,
     pub exposure: f32,
+    /// The image adapts to how bright the view is; `exposure` then shifts the result.
+    pub auto_exposure: bool,
     /// 0 none, 1 ACES, 2 Reinhard.
     pub tonemap: i32,
     pub bloom: bool,
@@ -73,6 +75,7 @@ impl Default for PostSettings {
         Self {
             enabled: false,
             exposure: 1.0,
+            auto_exposure: false,
             tonemap: 1,
             bloom: true,
             bloom_threshold: 1.0,
@@ -135,6 +138,19 @@ impl PostSettings {
     pub const SSR: u32 = 256;
     pub const SSRTGI: u32 = 512;
 
+    /// The effects of a 3D camera nobody configured: the out-of-the-box look, cheap enough for any frame.
+    pub fn out_of_the_box() -> Self {
+        Self {
+            enabled: true,
+            auto_exposure: true,
+            bloom_intensity: 0.25,
+            ssao: true, // where global illumination cannot run (OpenGL)
+            ssrtgi: true,
+            ssrtgi_preset: 0,
+            ..Self::default()
+        }
+    }
+
     /// What a preset traces: the divisor of the resolution, rays per pixel and steps per ray.
     pub fn ssrtgi_quality(&self) -> (u32, u32, u32) {
         match self.ssrtgi_preset {
@@ -161,6 +177,7 @@ impl PostSettings {
         let o = &mut overrides;
         group(ar, o, "overrideExposure", Self::EXPOSURE);
         ar.float(&p_range("exposure", 0.0, 8.0), &mut self.exposure);
+        ar.bool(&p("autoExposure"), &mut self.auto_exposure);
         ar.choice(&p("tonemap"), &mut self.tonemap, TONE);
         group(ar, o, "overrideBloom", Self::BLOOM);
         ar.bool(&p("bloom"), &mut self.bloom);
@@ -295,15 +312,33 @@ fn effect(on: &mut bool, target: bool, amount: &mut f32, target_amount: f32, t: 
 /// Effects for a camera: its PostProcess component, then the volumes around `camera_pos`. `enabled` is false
 /// when no component or volume applies.
 pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos: Vec3) -> PostSettings {
+    resolve_camera_post(scene, camera, camera_pos, false)
+}
+
+/// [`resolve_post_settings`] on top of what a camera has by itself: with `out_of_the_box`, a camera without a
+/// PostProcess component starts from [`PostSettings::out_of_the_box`]. A disabled component still means no effects.
+pub fn resolve_camera_post(
+    scene: &Scene,
+    camera: Option<ObjectId>,
+    camera_pos: Vec3,
+    out_of_the_box: bool,
+) -> PostSettings {
     let mut s = PostSettings::default();
     let mut any = false;
-    if let Some(id) = camera.and_then(|c| scene.find_component::<PostProcess>(c))
-        && let Some(e) = scene.component(id)
-        && e.enabled
-        && let Some(pp) = e.data.downcast_ref::<PostProcess>()
-    {
-        s = pp.to_settings(e.enabled);
-        any = true;
+    match camera.and_then(|c| scene.find_component::<PostProcess>(c)).and_then(|id| scene.component(id)) {
+        Some(e) => {
+            if e.enabled
+                && let Some(pp) = e.data.downcast_ref::<PostProcess>()
+            {
+                s = pp.to_settings(e.enabled);
+                any = true;
+            }
+        }
+        None if out_of_the_box => {
+            s = PostSettings::out_of_the_box();
+            any = true;
+        }
+        None => {}
     }
     let mut volumes: Vec<(ObjectId, &Volume)> = Vec::new();
     for (go, id) in scene.first_of_each::<Volume>() {
@@ -347,6 +382,7 @@ pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos
             s.exposure = mix(s.exposure, pr.exposure, t);
             if t > 0.5 {
                 s.tonemap = pr.tonemap;
+                s.auto_exposure = pr.auto_exposure;
             }
         }
         if o & PostSettings::BLOOM != 0 {

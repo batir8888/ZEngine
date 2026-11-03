@@ -106,6 +106,9 @@ pub struct SceneSettings {
     pub sky_horizon: Color,
     pub sky_ground: Color,
     pub ambient_intensity: f32,
+    /// Where sky and ambient light come from under the project's Automatic lighting: 0 an atmosphere over the
+    /// directional light (or the panorama), 1 the colours of these settings.
+    pub environment: i32,
     /// Equirectangular panorama (texture asset reference), empty = gradient sky.
     pub sky_texture: String,
     pub sky_exposure: f32,
@@ -129,6 +132,7 @@ impl Default for SceneSettings {
             sky_horizon: Color::rgba(0.70, 0.75, 0.80, 1.0),
             sky_ground: Color::rgba(0.25, 0.24, 0.23, 1.0),
             ambient_intensity: 1.0,
+            environment: 0,
             sky_texture: String::new(),
             sky_exposure: 1.0,
             fog_mode: 0,

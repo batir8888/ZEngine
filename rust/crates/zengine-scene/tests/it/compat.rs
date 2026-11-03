@@ -48,3 +48,19 @@ fn main_scene_round_trips() {
 fn physics_scene_round_trips() {
     round_trip("Physics.scene");
 }
+
+/// Scenes from before the out-of-the-box sky: colours somebody chose stay, stock ones give way to the atmosphere.
+#[test]
+fn environment_of_older_scenes() {
+    let load = |settings: Json| {
+        let mut scene = Scene::new();
+        let doc = serde_json::json!({"format": "zengine.scene", "settings": settings, "objects": []});
+        assert!(SceneSerializer::load(&mut scene, &doc));
+        scene.settings.environment
+    };
+    assert_eq!(load(serde_json::json!({})), 0);
+    assert_eq!(load(serde_json::json!({"ambientIntensity": 1.0})), 0);
+    assert_eq!(load(serde_json::json!({"ambient": [0.5, 0.1, 0.1, 1.0]})), 1);
+    assert_eq!(load(serde_json::json!({"skyTop": [0.0, 0.0, 0.0, 1.0]})), 1);
+    assert_eq!(load(serde_json::json!({"ambient": [0.5, 0.1, 0.1, 1.0], "environment": 0})), 0);
+}

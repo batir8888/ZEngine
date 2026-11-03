@@ -26,7 +26,7 @@ use zengine_scene::components::{
     AudioReverbZone, AudioSource, BoxCollider, BoxCollider2D, Camera, CapsuleCollider, CapsuleCollider2D,
     CharacterController, CircleCollider2D, EdgeCollider2D, Joint2DRef, Light, Light2D, LightType, MeshCollider,
     MeshRenderer, PolygonCollider2D, ReflectionProbe, SphereCollider, SpriteRenderer, Terrain, Volume,
-    resolve_post_settings,
+    resolve_camera_post,
 };
 use zengine_ui::uitk::Key;
 
@@ -2936,16 +2936,20 @@ impl EditorApp {
                     vp.fxaa = self.scene_fx.antialiasing;
                     if self.scene_fx.post && self.draw_mode == DrawMode::Shaded as i32 {
                         let scene = e.scene().borrow();
-                        let mut main: Option<(ObjectId, i32)> = None;
+                        let mut main: Option<(ObjectId, i32, bool)> = None;
                         for &c in scene.view::<Camera>().iter() {
                             let Some(go) = scene.component_owner(c) else { continue };
                             let Some(ce) = scene.component(c) else { continue };
                             let Some(cam) = ce.data.downcast_ref::<Camera>() else { continue };
                             if ce.enabled && scene.active_in_hierarchy(go) && main.is_none_or(|m| cam.depth < m.1) {
-                                main = Some((go, cam.depth));
+                                main = Some((go, cam.depth, cam.orthographic));
                             }
                         }
-                        vp.post = resolve_post_settings(&scene, main.map(|m| m.0), vp.camera_pos);
+                        // A 2D scene looks here as its camera shows it.
+                        vp.auto_lighting &= !main.is_some_and(|m| m.2);
+                        vp.post = resolve_camera_post(&scene, main.map(|m| m.0), vp.camera_pos, vp.auto_lighting);
+                    } else {
+                        vp.auto_lighting = false;
                     }
                     r.render_scene(&mut e.db().borrow_mut(), &mut e.scene().borrow_mut(), &vp, &mut rt);
                 }
@@ -2963,6 +2967,7 @@ impl EditorApp {
             time: if self.editing() { gui::get_time() as f32 } else { self.engine.time.get() as f32 },
             shadow_cascades: settings.shadow_cascades,
             shadow_distance: settings.shadow_distance,
+            auto_lighting: settings.auto_lighting,
             sorting_layers: settings.sorting_layers.clone(),
             transparency_sort_mode: settings.transparency_sort_mode,
             transparency_sort_axis: settings.transparency_sort_axis,

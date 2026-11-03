@@ -11,7 +11,7 @@ use zengine_core::{Json, NULL_ID, ObjectId, log_warn};
 use zengine_math::Color;
 
 use crate::components::ScriptComponent;
-use crate::{JsonReader, JsonWriter, Scene, Transform};
+use crate::{JsonReader, JsonWriter, Scene, SceneSettings, Transform};
 
 pub struct SceneSerializer;
 
@@ -124,6 +124,7 @@ impl SceneSerializer {
         st.insert("skyHorizon".into(), color_to_json(s.sky_horizon));
         st.insert("skyGround".into(), color_to_json(s.sky_ground));
         st.insert("ambientIntensity".into(), s.ambient_intensity.into());
+        st.insert("environment".into(), s.environment.into());
         if !s.sky_texture.is_empty() {
             st.insert("skyTexture".into(), s.sky_texture.clone().into());
         }
@@ -203,6 +204,11 @@ impl SceneSerializer {
             st.sky_horizon = color_from_json(s.get("skyHorizon"), st.sky_horizon);
             st.sky_ground = color_from_json(s.get("skyGround"), st.sky_ground);
             st.ambient_intensity = get_f32(s, "ambientIntensity", 1.0);
+            // Scenes from before the setting: colours somebody chose stay.
+            let stock = SceneSettings::default();
+            let chosen = (st.ambient, st.sky_top, st.sky_horizon, st.sky_ground)
+                != (stock.ambient, stock.sky_top, stock.sky_horizon, stock.sky_ground);
+            st.environment = get_i32(s, "environment", if chosen { 1 } else { 0 });
             st.sky_texture = get_str(s, "skyTexture", "");
             st.sky_exposure = get_f32(s, "skyExposure", 1.0);
             st.fog_mode = get_i32(s, "fogMode", 0);
