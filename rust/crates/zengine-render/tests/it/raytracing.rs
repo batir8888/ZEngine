@@ -10,7 +10,7 @@ use serde_json::json;
 use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_core::files;
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
-use zengine_render::{Gpu, Renderer, ViewParams};
+use zengine_render::{Gpu, GraphicsApi, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain, register_builtin_components};
 
@@ -344,39 +344,57 @@ fn rays_hit_the_scene_mesh_renderers() {
     assert!(tracer.trace(&mut r, &mut db, manual, 0xFF).is_none(), "released");
 }
 
-/// On DX12 a device with ray tracing compiles every shader with DXC instead of FXC: frames must stay the same.
+/// A plane, a cube and a sphere under a directional light, as `r` draws them.
+fn lit_objects_frame(r: &mut Renderer) -> Vec<u8> {
+    let mut db = AssetDatabase::new();
+    let mut scene = Scene::new();
+    object(&mut scene, "builtin:Plane", Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+    object(&mut scene, "builtin:Cube", Vec3::new(-1.0, 0.5, 0.0), Vec3::new(0.0, 30.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    object(&mut scene, "builtin:Sphere", Vec3::new(1.0, 0.5, 0.0), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+    let light = scene.create("Light", None);
+    scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(light, "Light").unwrap();
+    let eye = Vec3::new(0.0, 3.0, -6.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 320.0 / 180.0, 0.1, 100.0),
+        ..Default::default()
+    };
+    let mut target = r.create_render_target(320, 180);
+    r.render_scene(&mut db, &mut scene, &vp, &mut target);
+    r.readback_rgba(&target).unwrap()
+}
+
+/// A device with ray queries draws what a plain one does.
 #[test]
 fn frames_on_a_ray_tracing_device_match() {
     register_builtin_components();
     let Some(mut rt) = rt_renderer() else { return };
     let Some(mut plain) = renderer() else { return };
-    let frame = |r: &mut Renderer| {
-        let mut db = AssetDatabase::new();
-        let mut scene = Scene::new();
-        object(&mut scene, "builtin:Plane", Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
-        object(
-            &mut scene,
-            "builtin:Cube",
-            Vec3::new(-1.0, 0.5, 0.0),
-            Vec3::new(0.0, 30.0, 0.0),
-            Vec3::new(1.0, 1.0, 1.0),
-        );
-        object(&mut scene, "builtin:Sphere", Vec3::new(1.0, 0.5, 0.0), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
-        let light = scene.create("Light", None);
-        scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
-        scene.add_component(light, "Light").unwrap();
-        let eye = Vec3::new(0.0, 3.0, -6.0);
-        let vp = ViewParams {
-            camera_pos: eye,
-            view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::UP),
-            proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 320.0 / 180.0, 0.1, 100.0),
-            ..Default::default()
-        };
-        let mut target = r.create_render_target(320, 180);
-        r.render_scene(&mut db, &mut scene, &vp, &mut target);
-        r.readback_rgba(&target).unwrap()
+    assert_frames_match(&lit_objects_frame(&mut rt), &lit_objects_frame(&mut plain));
+}
+
+/// On DX12 FXC, the fallback of adapters DXC gives no device on, draws what DXC does. (Without a window the first
+/// adapter is often a Vulkan one, so the test names the API.)
+#[cfg(windows)]
+#[test]
+fn frames_compiled_with_fxc_match() {
+    register_builtin_components();
+    let (dxc, fxc) = match (Gpu::headless_api(GraphicsApi::D3D12), Gpu::headless_fxc()) {
+        (Ok(d), Ok(f)) => (d, f),
+        (Err(e), _) | (_, Err(e)) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+        (Err(e), _) | (_, Err(e)) => panic!("{e}"),
     };
-    let (a, b) = (frame(&mut rt), frame(&mut plain));
+    assert_eq!(fxc.adapter.get_info().backend, wgpu::Backend::Dx12);
+    let (mut dxc, mut fxc) = (Renderer::new(dxc).unwrap(), Renderer::new(fxc).unwrap());
+    assert_frames_match(&lit_objects_frame(&mut dxc), &lit_objects_frame(&mut fxc));
+}
+
+fn assert_frames_match(a: &[u8], b: &[u8]) {
     let colors: HashSet<&[u8; 4]> = a.as_chunks::<4>().0.iter().step_by(31).collect();
     assert!(colors.len() > 20, "{} colours", colors.len());
     let diff: f64 = a

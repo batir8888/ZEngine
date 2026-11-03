@@ -168,7 +168,7 @@ pub struct GpuBaker {
 impl GpuBaker {
     /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU).
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
-        let instance = Gpu::new_instance_for_compute();
+        let instance = Gpu::new_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,

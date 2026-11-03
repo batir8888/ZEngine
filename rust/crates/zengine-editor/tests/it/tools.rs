@@ -370,6 +370,35 @@ fn fake_editor_dir(dir: &Path) -> PathBuf {
 
 const HOSTFXR: &str = if cfg!(windows) { "hostfxr.dll" } else { "libhostfxr.so" };
 
+/// A release build for Windows takes DXC's library (wgpu compiles the DX12 pipelines with it) and not its executable.
+#[cfg(windows)]
+#[test]
+fn windows_build_carries_the_dxc_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    app.exe_dir = fake_editor_dir(dir.path());
+    let bin = app.exe_dir.join("dxc").join("bin").join("x64");
+    std::fs::create_dir_all(&bin).unwrap();
+    for n in ["dxc.exe", "dxcompiler.dll", "dxil.dll"] {
+        std::fs::write(bin.join(n), b"x").unwrap();
+    }
+    std::fs::write(app.exe_dir.join("dxc").join("LICENSE-MS.txt"), b"x").unwrap();
+    let out = dir.path().join("Out");
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    let shipped = out.join("dxc").join("bin").join("x64");
+    assert!(shipped.join("dxcompiler.dll").is_file() && shipped.join("dxil.dll").is_file());
+    assert!(out.join("dxc").join("LICENSE-MS.txt").is_file());
+    assert!(!shipped.join("dxc.exe").exists(), "the executable stays in development builds");
+    // A dedicated server draws nothing.
+    app.engine.settings_mut().server_build = true;
+    let server = dir.path().join("Server");
+    let (ok, msg) = app.build_player(&server);
+    assert!(ok, "{msg}");
+    assert!(!server.join("dxc").exists());
+}
+
 #[test]
 fn player_build_copies_the_game_incrementally() {
     let dir = tempfile::tempdir().unwrap();
@@ -396,7 +425,8 @@ fn player_build_copies_the_game_incrementally() {
     assert!(out.join("managed").join("ZEngine.dll").is_file());
     assert!(!out.join("managed").join("Microsoft.CodeAnalysis.dll").exists(), "Roslyn is editor-only");
     assert!(!out.join("managed").join("ZEngine.pdb").exists(), "no symbols outside development builds");
-    assert!(!out.join("dxc").exists(), "no shader compiler outside development builds");
+    let dxc_exe = if cfg!(windows) { "dxc/bin/x64/dxc.exe" } else { "dxc/bin/dxc" };
+    assert!(!out.join(dxc_exe).exists(), "no shader compiler outside development builds");
     // The .NET runtime goes along: hostfxr, the newest accepted framework and the license, not the muxer.
     let dotnet = out.join("dotnet");
     assert!(dotnet.join("host/fxr/10.0.5").join(HOSTFXR).is_file());
