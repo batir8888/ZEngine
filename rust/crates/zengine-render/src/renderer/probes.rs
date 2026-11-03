@@ -228,6 +228,7 @@ impl Renderer {
                 keep_depth: false,
                 history: 0,
                 occlusion_culling: false,
+                gi_view: 0,
                 post: Default::default(),
                 draw_mode: super::DrawMode::Shaded,
                 wireframe: false,

@@ -33,6 +33,8 @@ pub(super) struct DrawList {
     assets: u64,
     /// [`Scene::change_stamp`] the list is up to date with.
     stamp: u64,
+    /// Grows when a record appears, goes, moves or changes.
+    version: u64,
     recs: Vec<Option<DrawRec>>,
     /// Creation order of each slot's object (kept out of the records: the passes stream those).
     seqs: Vec<u64>,
@@ -74,6 +76,16 @@ impl DrawList {
     /// World bounds of every slot, by slot.
     pub(super) fn bounds(&self) -> &AabbSoa {
         &self.bounds
+    }
+    pub(super) fn version(&self) -> u64 {
+        self.version
+    }
+    /// The records (renderers and instance batches) with their slots.
+    pub(super) fn live_records(&self) -> impl Iterator<Item = (usize, &DrawRec)> {
+        self.recs.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
+    }
+    pub(super) fn len(&self) -> usize {
+        self.recs.len()
     }
     fn rec_mut(&mut self, i: usize) -> &mut DrawRec {
         self.recs[i].as_mut().expect("live record")
@@ -291,6 +303,7 @@ impl Renderer {
     /// with the record's matrix) get one plain mesh record per instance, culled, sorted and shadowed like mesh
     /// renderers.
     fn build_instance_tail(&mut self, db: &mut AssetDatabase, scene: &Scene) {
+        self.draws.version += 1;
         self.draws.drop_tail();
         let tail = self.draws.recs.len();
         let mut chunked = 0;
@@ -489,6 +502,7 @@ impl Renderer {
                     r.normal = scene.normal_at_slot(r.slot);
                     let b = mesh_bounds(&r.mesh, &r.world);
                     list.set_bounds(i, b);
+                    list.version += 1;
                 }
             };
             match scene.changes_since::<Transform>(since) {
@@ -521,6 +535,7 @@ impl Renderer {
         if touched.is_empty() {
             return;
         }
+        self.draws.version += 1;
         touched.sort_unstable();
         touched.dedup();
         let (mut freed, mut added) = (Vec::new(), Vec::new());
@@ -555,6 +570,7 @@ impl Renderer {
     }
 
     fn rebuild_draw_list(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
+        self.draws.version += 1;
         let mut objects: Vec<(u64, ObjectId)> = Vec::new();
         let mut add = |pairs: Vec<(ObjectId, ObjectId)>| {
             for (go, _) in pairs {
@@ -703,6 +719,7 @@ impl Renderer {
         let Some(terrain) = scene.get_as_mut::<Terrain>(tid) else { return false };
         let mesh = db.terrain_mesh(tid, terrain);
         if !Arc::ptr_eq(&mesh, &self.draws[i].mesh) {
+            self.draws.version += 1;
             let Some(gpu) = self.gpu_mesh(&mesh) else { return false };
             let r = self.draws.rec_mut(i);
             r.mesh = mesh;

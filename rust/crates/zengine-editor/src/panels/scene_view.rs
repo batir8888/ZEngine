@@ -2947,6 +2947,7 @@ impl EditorApp {
                         }
                         // A 2D scene looks here as its camera shows it.
                         vp.auto_lighting &= !main.is_some_and(|m| m.2);
+                        vp.gi_view = u64::MAX;
                         vp.post = resolve_camera_post(&scene, main.map(|m| m.0), vp.camera_pos, vp.auto_lighting);
                     } else {
                         vp.auto_lighting = false;
