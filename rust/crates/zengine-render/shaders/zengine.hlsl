@@ -15,7 +15,8 @@ cbuffer FrameCB : register(b0) {
     float4 params;          // x: light count, y: shadows enabled, z: 1/shadow size
     float4 fogColor;
     float4 fogParams;       // x: mode (0 off, 1 linear, 2 exp2), y: density, z: start, w: end
-    float4 skyParams;       // x: has sky texture, y: exposure
+    float4 skyParams;       // x: has sky texture, y: exposure, z: reflection intensity, w: 1 ambient light from the sky,
+                            // 2 and a sun disc along light 0
     float4 debugParams;     // x: draw mode (see DrawMode)
     float4 timeParams;      // t / 20, t, 2t, 3t (seconds)
     float4 lightShadow[8];  // per light: x first slice of localShadowMap (< 0: no shadow), y strength,
@@ -47,6 +48,8 @@ cbuffer FrameCB : register(b0) {
     float4 lightSoft[8];
     float4 cascadeExtent;   // world width of each cascade
     float4 cascadeDepth;    // depth range of each cascade
+    // Ambient light from the sky per channel, as coefficients of (1, n), where skyParams.w > 0.
+    float4 skyAmbient[3];
 };
 cbuffer ObjectCB : register(b1) {
     row_major float4x4 world;
@@ -304,6 +307,10 @@ void ZEngineLights(float3 N, float3 V, float3 wpos, float specular, float shinin
 }
 
 float3 ZEngineAmbient(float3 N) {
+    if (skyParams.w > 0.5) {
+        float4 n = float4(1.0, N);
+        return max(float3(dot(skyAmbient[0], n), dot(skyAmbient[1], n), dot(skyAmbient[2], n)), 0.0);
+    }
     float hemi = N.y * 0.5 + 0.5;
     return ToLinear(ambient.rgb) * (0.6 + 0.4 * hemi);
 }
@@ -346,8 +353,7 @@ float3 ZEngineAmbientAt(float3 N, float3 wpos) {
 
 // The ambient light towards `to` as a multiple of the ambient light towards `from` (0..2), at wpos.
 float3 ZEngineAmbientRatio(float3 to, float3 from, float3 wpos) {
-    float3 color = ToLinear(ambient.rgb);
-    float3 a = color * (0.6 + 0.4 * (to.y * 0.5 + 0.5)), b = color * (0.6 + 0.4 * (from.y * 0.5 + 0.5));
+    float3 a = ZEngineAmbient(to), b = ZEngineAmbient(from);
     float4 r, g, c;
     float w = ZEngineProbes(from, wpos, r, g, c);
     float4 p = float4(1.0, to), q = float4(1.0, from);

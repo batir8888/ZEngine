@@ -171,6 +171,7 @@ fn scene_schema() -> Json {
                     "skyHorizon": num_array(4, 3),
                     "skyGround": num_array(4, 3),
                     "ambientIntensity": {"type": "number", "default": 1.0},
+                    "environment": {"type": "integer", "description": "Under Automatic lighting: 0 atmosphere or panorama, 1 the colours here"},
                     "skyTexture": {"type": "string", "description": "GUID of a texture"},
                     "skyExposure": {"type": "number", "default": 1.0},
                     "fogMode": {"type": "integer", "description": "0 off, 1 linear, 2 exponential squared"},

@@ -374,6 +374,21 @@ fn post_settings_resolve() {
 }
 
 #[test]
+fn out_of_the_box_effects_of_a_camera() {
+    let mut scene = Scene::new();
+    let cam = scene.create("Camera", None);
+    let s = resolve_camera_post(&scene, Some(cam), Vec3::ZERO, true);
+    assert!(s.enabled && s.auto_exposure && s.ssrtgi && s.bloom);
+    assert!(!resolve_camera_post(&scene, Some(cam), Vec3::ZERO, false).enabled);
+    // A camera with its own component keeps exactly that, a disabled one has no effects at all.
+    let id = scene.add(cam, PostProcess::default()).unwrap();
+    let s = resolve_camera_post(&scene, Some(cam), Vec3::ZERO, true);
+    assert!(s.enabled && !s.auto_exposure && !s.ssrtgi);
+    scene.component_mut(id).unwrap().enabled = false;
+    assert!(!resolve_camera_post(&scene, Some(cam), Vec3::ZERO, true).enabled);
+}
+
+#[test]
 fn global_illumination_presets_and_volume_override() {
     let mut s = PostSettings::default();
     assert!(!s.ssrtgi);

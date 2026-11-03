@@ -1170,7 +1170,15 @@ impl EditorApp {
         f.end();
 
         // Quality
-        begin_page(f, &pages, "Quality", "", "Shadows and texture memory.");
+        begin_page(f, &pages, "Quality", "", "Lighting, shadows and texture memory.");
+        begin_group(f, "Lighting");
+        f.bool(
+            "Automatic lighting",
+            |a| a.engine.settings().auto_lighting,
+            |a, v| a.engine.settings_mut().auto_lighting = v,
+        );
+        f.note("3D cameras without a Post Process component get HDR, exposure and global illumination by themselves.");
+        f.end();
         // Shadows of the directional light: cascades split the view so near shadows stay sharp in large scenes.
         begin_group(f, "Shadows");
         f.range(
@@ -1500,6 +1508,15 @@ impl EditorApp {
         f.begin_section("Environment", true);
         color!("Ambient colour", ambient);
         range!("Ambient intensity", ambient_intensity, 0.0, 3.0);
+        f.choice(
+            "Environment",
+            |_| vec!["Atmosphere".into(), "Colours".into()],
+            |a| a.scene().settings.environment,
+            move |a, i| {
+                a.scene_mut().settings.environment = i;
+                changed(a);
+            },
+        );
         self.asset_field(
             f,
             "Sky panorama",

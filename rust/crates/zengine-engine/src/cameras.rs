@@ -7,7 +7,7 @@ use std::sync::Arc;
 use zengine_assets::Texture;
 use zengine_core::ObjectId;
 use zengine_render::{RenderTarget, Renderer, ViewParams};
-use zengine_scene::components::{Camera, CameraClear, PostSettings, camera_view, resolve_post_settings};
+use zengine_scene::components::{Camera, CameraClear, PostSettings, camera_view, resolve_camera_post};
 
 use crate::Engine;
 
@@ -64,7 +64,10 @@ pub fn camera_passes(
         vp.keep_depth = clear == CameraClear::Nothing;
         vp.culling_mask = cam.culling_mask;
         vp.occlusion_culling = cam.use_occlusion_culling;
-        vp.post = resolve_post_settings(&scene, Some(go), vp.camera_pos);
+        // 2D stays as it was authored, and an image over another camera's has been tone mapped once already.
+        vp.auto_lighting = base.auto_lighting && !cam.orthographic && !vp.keep_color;
+        vp.fxaa |= vp.auto_lighting;
+        vp.post = resolve_camera_post(&scene, Some(go), vp.camera_pos, vp.auto_lighting);
         if cam.physical {
             physical_focus(cam, &mut vp.post);
         }

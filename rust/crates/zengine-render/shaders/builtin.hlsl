@@ -219,7 +219,10 @@ float4 PSSky(SkyOut i) : SV_Target {
     if (skyParams.x > 0.5) {
         float u = atan2(dir.x, dir.z) / 6.2831853 + 0.5;
         float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.1415927;
-        return float4(skyTex.Sample(samLinear, float2(u, v)).rgb * skyParams.y, 1.0);
+        // Level 0: derivatives jump where u wraps around.
+        float3 sky = skyTex.SampleLevel(samLinear, float2(u, v), 0.0).rgb * skyParams.y;
+        if (skyParams.w > 1.5) sky += lightColor[0].rgb * 40.0 * smoothstep(0.99985, 0.99995, dot(dir, lightPos[0].xyz));
+        return float4(sky, 1.0);
     }
     float3 c = t > 0 ? lerp(skyHorizon.rgb, skyTop.rgb, pow(saturate(t), 0.55))
                      : lerp(skyHorizon.rgb, skyGround.rgb, pow(saturate(-t), 0.45));
@@ -249,7 +252,7 @@ cbuffer PostCB : register(b3) {
     float4 p6;   // rgb color filter, w temperature (-1..1)
     float4 p7;   // x tint (-1..1), yzw camera position
     float4 p8;   // xyz camera forward, w screen-space reflections on
-    float4 p9;   // xy depth size in pixels
+    float4 p9;   // xy depth size in pixels, z automatic exposure on
     row_major float4x4 pInvViewProj;
     row_major float4x4 pViewProj;
     row_major float4x4 pPrevViewProj;
@@ -690,6 +693,25 @@ float4 PSGiResolve(FsOut i) : SV_Target {
     return float4(result, hdr.a);
 }
 
+// Automatic exposure: the mean log2 luminance of the view (a sparse grid, the middle counting more), followed over
+// time. p2.x is how far it moves this frame; the previous state is in t1.
+float4 PSExposure(FsOut i) : SV_Target {
+    float sum = 0.0, total = 0.0;
+    for (int y = 0; y < 9; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            float2 uv = (float2(x, y) + 0.5) / float2(16.0, 9.0);
+            float2 d = uv - 0.5;
+            float w = 1.0 - 1.5 * dot(d, d);
+            float3 c = hdrTex.SampleLevel(samPostLin, uv, 0.0).rgb;
+            sum += log2(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-3)) * w;
+            total += w;
+        }
+    }
+    return float4(lerp(bloomTex.Load(int3(0, 0, 0)).r, sum / total, p2.x), 0.0, 0.0, 1.0);
+}
+
+Texture2D exposureTex : register(t6);   // PSComposite: the state of PSExposure
+
 float4 PSComposite(FsOut i) : SV_Target {
     float2 uv = i.uv;
     float3 base;
@@ -722,6 +744,7 @@ float4 PSComposite(FsOut i) : SV_Target {
 
     float3 c = base * p0.x;
     if (p1.w > 0.5) c += bloomTex.Sample(samPostLin, uv).rgb * p0.y;
+    if (p9.z > 0.5) c *= clamp(0.22 * exp2(-exposureTex.Load(int3(0, 0, 0)).r), 0.4, 5.0);
     if (p0.w > 1.5) c = c / (1.0 + c);
     else if (p0.w > 0.5) c = ACES(c);
     // Color grading: filter, white balance, hue, saturation, contrast.

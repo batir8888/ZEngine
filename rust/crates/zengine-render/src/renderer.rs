@@ -29,11 +29,12 @@ use crate::resources::{self, Cache, Fallbacks, GpuMesh, GpuTexture, SamplerRef, 
 use crate::shader::ShaderAsset;
 use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use crate::shaders::ShaderLibrary;
-use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, GiHistory, RenderTarget};
+use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, GiHistory, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
 mod draw_list;
 mod effects;
+mod environment;
 mod gi;
 mod lightmaps;
 mod lights2d;
@@ -114,6 +115,8 @@ pub struct ViewParams<'a> {
     /// Project settings: directional shadow cascades (1..4) and their distance.
     pub shadow_cascades: i32,
     pub shadow_distance: f32,
+    /// The out-of-the-box lighting of a 3D camera (the project's Automatic lighting setting).
+    pub auto_lighting: bool,
     /// Project sorting layers after "Default" (sprites), and the transparency sort mode of 2D objects:
     /// 0 default (depth along the view), 1 perspective (distance), 2 orthographic, 3 custom axis.
     pub sorting_layers: Vec<String>,
@@ -155,6 +158,7 @@ impl Default for ViewParams<'_> {
             time: 0.0,
             shadow_cascades: 4,
             shadow_distance: 150.0,
+            auto_lighting: false,
             sorting_layers: Vec::new(),
             transparency_sort_mode: 0,
             transparency_sort_axis: Vec3::UP,
@@ -270,6 +274,7 @@ struct Programs {
     bright: Arc<Program>,
     blur: Arc<Program>,
     ssao: Arc<Program>,
+    exposure: Arc<Program>,
     composite: Arc<Program>,
     copy: Arc<Program>,
     encode: Arc<Program>,
@@ -703,6 +708,7 @@ pub struct Renderer {
     probe_bake: u64,
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume>,
+    auto_sky: Option<environment::AutoSky>,
     /// Shadow maps of 2D point lights.
     shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
@@ -777,6 +783,24 @@ fn gi_history_texture(device: &wgpu::Device, w: u32, h: u32) -> View {
     View::new(tex.create_view(&Default::default()))
 }
 
+/// How fast automatic exposure follows the view (1 / seconds).
+const EXPOSURE_SPEED: f32 = 1.5;
+
+/// A texture of automatic exposure's state.
+fn exposure_texture(device: &wgpu::Device) -> View {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("exposure"),
+        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    View::new(tex.create_view(&Default::default()))
+}
+
 fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: u32) -> View {
     ensure_target(device, slot, w, h, HDR_FORMAT)
 }
@@ -809,7 +833,7 @@ fn ensure_target(
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 33] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 34] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -830,6 +854,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 33] = [
     ("PSBright", Stage::Fragment),
     ("PSBlur", Stage::Fragment),
     ("PSSsao", Stage::Fragment),
+    ("PSExposure", Stage::Fragment),
     ("PSComposite", Stage::Fragment),
     ("PSCopy", Stage::Fragment),
     ("PSEncode", Stage::Fragment),
@@ -892,6 +917,7 @@ impl Renderer {
             bright: prog_with("Post bright", "VSFull", Some("PSBright"), &post)?,
             blur: prog_with("Post blur", "VSFull", Some("PSBlur"), &post)?,
             ssao: prog_with("Post SSAO", "VSFull", Some("PSSsao"), &post)?,
+            exposure: prog_with("Post exposure", "VSFull", Some("PSExposure"), &post)?,
             composite: prog_with("Post composite", "VSFull", Some("PSComposite"), &post)?,
             copy: prog_with("Copy", "VSFull", Some("PSCopy"), &post)?,
             encode: prog_with("Encode", "VSFull", Some("PSEncode"), &post)?,
@@ -1000,6 +1026,7 @@ impl Renderer {
             probe_frames: 0,
             probe_bake: 0,
             gi: None,
+            auto_sky: None,
             shadow_2d: None,
             lightmaps: Default::default(),
             occlusion: None,
@@ -2106,6 +2133,7 @@ impl Renderer {
         f.sky_top = cb::color(st.sky_top);
         f.sky_horizon = cb::color(st.sky_horizon);
         f.sky_ground = cb::color(st.sky_ground);
+        let atmosphere = self.update_environment(db, scene, vp, &mut lights, &mut f);
         for (i, l) in lights.iter().enumerate() {
             if l.light_type == 0 {
                 let to_light = -l.dir.normalize();
@@ -2150,8 +2178,9 @@ impl Renderer {
             f.ambient[c] *= st.ambient_intensity;
         }
         let sky_tex = if st.sky_texture.is_empty() { None } else { db.load_texture(&st.sky_texture.clone()) };
-        let sky_view = sky_tex.as_ref().and_then(|t| self.gpu_texture(t)).map(|g| g.view.clone());
-        f.sky_params = [if sky_view.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, 0.0];
+        let sky_view = sky_tex.as_ref().and_then(|t| self.gpu_texture(t)).map(|g| g.view.clone()).or(atmosphere);
+        f.sky_params =
+            [if sky_view.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, f.sky_params[3]];
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let wire_ok = self.gpu.has(wgpu::Features::POLYGON_MODE_LINE);
         f.debug_params[0] = draw_mode as i32 as f32;
@@ -3917,7 +3946,7 @@ impl Renderer {
             flag(post.ssr && self.post.ssr.is_some()),
             rt.width as f32,
             rt.height as f32,
-            0.0,
+            flag(post.auto_exposure),
             0.0,
         ];
         p.inv_view_proj = cb::mat(&view_proj.inverse());
@@ -4181,6 +4210,9 @@ impl Renderer {
         let depth = rt.depth_view.clone();
         let corrected = gbuffer.zip(gi).map(|(g, gi)| self.run_global_illumination(enc, vp, rt, hdr, g, gi));
         let hdr = corrected.as_ref().unwrap_or(hdr);
+        if vp.post.auto_exposure {
+            self.run_auto_exposure(enc, vp, rt, hdr);
+        }
         let rt = &*rt;
         let gbuffer = gbuffer.filter(|_| vp.post.ssr);
         // Screen-space reflections (full resolution): the reflected colour and its weight, blended in the composite.
@@ -4227,14 +4259,54 @@ impl Renderer {
         let c = self.post_params(vp, rt, (bloom.is_some(), ao.is_some(), dof.is_some()), 0.0, 0.0, 0.0, 0.0);
         let program = self.programs.composite.clone();
         let target = rt.srgb_view.clone();
-        self.post_pass(
+        let adapted = rt.exposure.as_ref().map(|e| e.textures[e.current].clone());
+        self.post_pass_with(
             enc,
             &program,
-            &target,
+            &[&target],
             COLOR_SRGB,
             c,
-            [Some(hdr), bloom.as_ref(), Some(&depth), ao.as_ref(), dof.as_ref(), ssr.as_ref()],
+            &[
+                Some(hdr),
+                bloom.as_ref(),
+                Some(&depth),
+                ao.as_ref(),
+                dof.as_ref(),
+                ssr.as_ref(),
+                adapted.as_ref().filter(|_| vp.post.auto_exposure),
+            ],
+            Binds::default(),
         );
+    }
+
+    /// How bright the view is, followed over time, in the target's exposure state.
+    fn run_auto_exposure(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        hdr: &View,
+    ) {
+        let now = std::time::Instant::now();
+        let mut history = match rt.exposure.take() {
+            Some(e) if e.camera == vp.history => e,
+            _ => ExposureHistory {
+                textures: std::array::from_fn(|_| exposure_texture(&self.gpu.device)),
+                current: 0,
+                camera: vp.history,
+                last: None,
+            },
+        };
+        // At once in a view's first frame.
+        let adapt = history.last.map_or(1.0, |t| 1.0 - (-now.duration_since(t).as_secs_f32() * EXPOSURE_SPEED).exp());
+        let write = 1 - history.current;
+        let c = self.post_params(vp, rt, (false, false, false), adapt, 0.0, 0.0, 0.0);
+        let program = self.programs.exposure.clone();
+        let (old, new) = (history.textures[history.current].clone(), history.textures[write].clone());
+        self.post_pass(enc, &program, &new, HDR_FORMAT, c, [Some(hdr), Some(&old), None, None, None, None]);
+        history.current = write;
+        history.last = Some(now);
+        rt.exposure = Some(history);
     }
 
     /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.

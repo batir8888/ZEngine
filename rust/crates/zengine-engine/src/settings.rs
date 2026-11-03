@@ -74,6 +74,8 @@ pub struct ProjectSettings {
     pub shadow_cascades: i32,
     /// Distance from the camera the cascades cover.
     pub shadow_distance: f32,
+    /// 3D cameras without a PostProcess component get the out-of-the-box lighting.
+    pub auto_lighting: bool,
     /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
     /// default order.
     pub graphics_apis: Vec<String>,
@@ -124,6 +126,7 @@ impl Default for ProjectSettings {
             fixed_timestep: 0.02,
             shadow_cascades: 4,
             shadow_distance: 150.0,
+            auto_lighting: true,
             ray_tracing: false,
             graphics_apis: Vec::new(),
             upscaling: 0,
@@ -333,6 +336,9 @@ impl ProjectSettings {
         if self.shadow_distance != 150.0 {
             j.insert("shadowDistance".into(), f(self.shadow_distance));
         }
+        if !self.auto_lighting {
+            j.insert("autoLighting".into(), json!(false));
+        }
         if self.ray_tracing {
             j.insert("rayTracing".into(), json!(true));
         }
@@ -384,6 +390,7 @@ impl ProjectSettings {
             ("buildOutput", json!(self.build_output)),
             ("shadowCascades", json!(self.shadow_cascades)),
             ("shadowDistance", f(self.shadow_distance)),
+            ("autoLighting", json!(self.auto_lighting)),
             ("rayTracing", json!(self.ray_tracing)),
             ("graphicsApis", json!(self.graphics_apis)),
             ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 2) as usize])),
@@ -484,6 +491,7 @@ impl ProjectSettings {
         s.fixed_timestep = get_f32(j, "fixedTimestep", s.fixed_timestep).clamp(0.001, 0.1);
         s.shadow_cascades = get_i32(j, "shadowCascades", s.shadow_cascades).clamp(1, 4);
         s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
+        s.auto_lighting = get_bool(j, "autoLighting", true);
         s.ray_tracing = get_bool(j, "rayTracing", false);
         s.upscaling = j
             .get("upscaling")

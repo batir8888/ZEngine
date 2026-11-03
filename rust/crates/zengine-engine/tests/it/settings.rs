@@ -60,6 +60,7 @@ fn optional_keys_round_trip() {
     s.build_output = "Build".into();
     s.shadow_cascades = 2;
     s.shadow_distance = 80.0;
+    s.auto_lighting = false;
     s.gravity_2d = Vec2::new(1.0, -3.0);
     s.layer_names[12] = "Enemies".into();
     s.collision_matrix[3] = 0x0F;
@@ -96,6 +97,7 @@ fn optional_keys_round_trip() {
             "fixedTimestep",
             "shadowCascades",
             "shadowDistance",
+            "autoLighting",
             "layers",
             "collisionMatrix"
         ]

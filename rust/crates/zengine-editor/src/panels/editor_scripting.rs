@@ -1270,7 +1270,9 @@ impl EditorApp {
             fx.lighting = jbool(s, "lighting", true);
             fx.skybox = jbool(s, "skybox", true);
             fx.fog = jbool(s, "fog", true);
-            fx.post = jbool(s, "post", false);
+            // Under a new name: "post" was false in every saved file, whoever chose it, and the Scene view now shows
+            // what the game shows.
+            fx.post = jbool(s, "imageEffects", true);
             fx.particles = jbool(s, "particles", true);
             fx.antialiasing = jbool(s, "antialiasing", true);
         }
@@ -1288,7 +1290,7 @@ impl EditorApp {
             "hiddenScripts": c.hidden_scripts.iter().collect::<Vec<_>>(),
             "snap": {"move": s.move_ as f64, "rotate": s.rotate as f64, "scale": s.scale as f64, "grid": s.grid,
                      "gridSize": s.grid_size as f64},
-            "sceneFx": {"lighting": fx.lighting, "skybox": fx.skybox, "fog": fx.fog, "post": fx.post,
+            "sceneFx": {"lighting": fx.lighting, "skybox": fx.skybox, "fog": fx.fog, "imageEffects": fx.post,
                         "particles": fx.particles, "antialiasing": fx.antialiasing},
             "layerHidden": self.layer_hidden, "layerLocked": self.layer_locked, "handleCenter": self.handle_center,
             "gridOpacity": self.grid_opacity as f64,
