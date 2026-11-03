@@ -29,8 +29,9 @@ const OBJECTS_EVERY: u32 = 16;
 const BATCH: usize = 16;
 /// How far off a surface the grids are sampled, in spacings; what is behind a wall is out of reach anyway.
 const GI_BIAS: f32 = 0.5;
-/// How often grids in the making are handed over.
+/// How often grids in the making are handed over: while light comes in, and while it only gets smoother.
 const HAND_OVER_EVERY: Duration = Duration::from_millis(66);
+const HAND_OVER_REFINING: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Inputs {
@@ -54,6 +55,8 @@ struct Shared {
     inputs: Mutex<Inputs>,
     wake: Condvar,
     grids: Mutex<[Grid; CASCADES]>,
+    /// All the light is there and handed over; what the thread does now only makes it smoother.
+    settled: AtomicBool,
     /// The thread has nothing left to do.
     idle: AtomicBool,
 }
@@ -115,13 +118,23 @@ fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
         let start = Instant::now();
         gi.step(BATCH);
         let spent = start.elapsed();
-        if gi.converged() || handed.elapsed() >= HAND_OVER_EVERY {
+        let settled = gi.settled();
+        let was = shared.settled.load(Ordering::Acquire);
+        let every = if settled && was { HAND_OVER_REFINING } else { HAND_OVER_EVERY };
+        if gi.converged() || settled != was || handed.elapsed() >= every {
             hand_over(shared, &mut gi, &mut spare, &mut spare_walls);
             handed = Instant::now();
         }
-        if gi.converged() {
+        {
+            // Under the lock: news that came in the meantime take it back.
+            let i = locked(&shared.inputs);
+            let news = i.objects.is_some() || i.lights.is_some() || i.sky.is_some();
+            shared.settled.store(settled && !news, Ordering::Release);
+        }
+        if settled {
             first = false;
-        } else if !first {
+        }
+        if !first && !gi.converged() {
             std::thread::sleep(spent);
         }
     }
@@ -273,6 +286,7 @@ impl Renderer {
             }),
             wake: Condvar::new(),
             grids: Mutex::default(),
+            settled: AtomicBool::new(false),
             idle: AtomicBool::new(false),
         });
         let (worker, first_sky) = (shared.clone(), sky.clone());
@@ -338,6 +352,7 @@ impl Renderer {
                 p.objects_version = version;
                 p.objects_age = 0;
             }
+            let objects_or_light = objects.is_some() || new_lights || new_sky;
             let mut i = locked(&p.shared.inputs);
             i.camera = camera;
             if let Some(o) = objects {
@@ -348,6 +363,9 @@ impl Renderer {
             }
             if new_sky {
                 i.sky = Some(sky.clone());
+            }
+            if objects_or_light {
+                p.shared.settled.store(false, Ordering::Release);
             }
             drop(i);
             p.shared.idle.store(false, Ordering::Release);
@@ -470,9 +488,17 @@ impl Renderer {
         views
     }
 
-    /// The light probes of every view have nothing left to trace and have handed everything over (tools and tests that
-    /// want a finished picture; a game just sees light settle within a moment).
+    /// The light probes of every view have all their light and have handed it over (tools and tests that want a finished
+    /// picture; a game just sees light settle within a moment). They may still be making it smoother.
     pub fn lighting_settled(&self) -> bool {
+        self.dynamic_gi
+            .views
+            .values()
+            .all(|p| p.shared.settled.load(Ordering::Acquire) && !locked(&p.shared.grids).iter().any(|g| g.fresh))
+    }
+
+    /// The light probes of every view have nothing left to trace at all and have handed everything over.
+    pub fn lighting_refined(&self) -> bool {
         self.dynamic_gi
             .views
             .values()

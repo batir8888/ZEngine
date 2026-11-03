@@ -775,6 +775,10 @@ struct GiInputs {
 }
 
 /// A texture of screen-space global illumination's history.
+/// What rays of the screen-space pass bring back at most under automatic lighting, as a multiple of the light the pixel
+/// already has from the probes.
+const GI_BRIGHTEST: f32 = 4.0;
+
 fn gi_history_texture(device: &wgpu::Device, w: u32, h: u32) -> View {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("global illumination history"),
@@ -4128,7 +4132,7 @@ impl Renderer {
                 w as f32,
                 h as f32,
                 spread,
-                0.0,
+                if vp.auto_lighting { GI_BRIGHTEST } else { 0.0 },
             ];
             p
         };
@@ -4143,7 +4147,7 @@ impl Renderer {
             &[&trace[0], &trace[1]],
             HDR_FORMAT,
             c,
-            &[Some(hdr), None, Some(&depth), None, None, Some(gbuffer), Some(&gi.diffuse)],
+            &[Some(hdr), None, Some(&depth), None, Some(&gi.indirect), Some(gbuffer), Some(&gi.diffuse)],
             Binds::default(),
         );
         if post.ssrtgi_denoise {

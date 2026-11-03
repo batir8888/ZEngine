@@ -3,8 +3,9 @@
 //!
 //! `cargo run --release -p zengine-render --example lighting_lab -- <out dir> [width height] [mode]`
 //! writes `<scene>-<mode>.png` per scene and prints the median GPU milliseconds of every pass.
-//! Modes: `default` (what a scene gets by itself), `off` (no image effects), `post` (image effects without global
-//! illumination), `gi-low`, `gi` (SSRTGI Low, Medium), `gi-dark` (SSRTGI Medium without any ambient light).
+//! Modes: `default` (what a scene gets by itself), `probes` (that without its screen-space pass), `off` (no image
+//! effects), `post` (image effects without global illumination), `gi-low`, `gi` (SSRTGI Low, Medium), `gi-dark` (SSRTGI
+//! Medium without any ambient light). A last argument `frames` also writes raw frames for measuring noise from outside.
 
 use std::sync::Arc;
 
@@ -132,12 +133,13 @@ fn main() {
             history: 1,
             ..Default::default()
         };
-        vp.auto_lighting = mode == "default";
+        vp.auto_lighting = mode == "default" || mode == "probes";
         vp.gi_view = 1;
         vp.fxaa = vp.auto_lighting;
         vp.post = resolve_camera_post(&scene, None, eye, vp.auto_lighting);
         match mode.as_str() {
             "off" => vp.post.enabled = false,
+            "probes" => (vp.post.ssrtgi, vp.post.ssao) = (false, false),
             "post" => vp.post.enabled = true,
             "gi" | "gi-low" | "gi-dark" => {
                 vp.post.enabled = true;
@@ -157,11 +159,11 @@ fn main() {
             if settled.is_none() && frame > 2 && r.lighting_settled() {
                 settled = Some(start.elapsed());
             }
-            if settled.is_some() && frame >= WARMUP || start.elapsed().as_secs() > 60 {
+            if frame > 2 && r.lighting_refined() && frame >= WARMUP || start.elapsed().as_secs() > 60 {
                 break;
             }
         }
-        println!("{name}: light settled after {settled:?}");
+        println!("{name}: light settled after {settled:?}, refined after {:?}", start.elapsed());
         let mut tracks: Vec<(&'static str, Vec<f64>)> = Vec::new();
         let mut cpu = Vec::new();
         for _ in 0..MEASURED {
@@ -190,5 +192,59 @@ fn main() {
         let path = format!("{out}/{name}-{mode}.png");
         image::save_buffer(&path, &px, width, height, image::ColorType::Rgba8).unwrap();
         println!("  {path}");
+        if args.get(4).is_some_and(|a| a == "frames") {
+            write_frames(&mut r, &mut db, &mut scene, vp, &mut rt, &format!("{out}/{name}-{mode}"));
+        }
+    }
+}
+
+/// Raw frames for measuring noise from outside: the view still, the camera moving, right after a cut, an object moving.
+fn write_frames(
+    r: &mut Renderer,
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    mut vp: ViewParams<'_>,
+    rt: &mut zengine_render::RenderTarget,
+    prefix: &str,
+) {
+    const FRAMES: usize = 8;
+    const LEAD_IN: usize = 60;
+    for i in 0..FRAMES {
+        r.render_scene(db, scene, &vp, rt);
+        std::fs::write(format!("{prefix}-still{i:02}.rgba"), r.readback_rgba(rt).unwrap()).unwrap();
+    }
+    let (eye, target) = (vp.camera_pos, vp.camera_pos + Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]));
+    let step = Vec3::new(vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0]) * 0.01;
+    let save = |r: &mut Renderer, rt: &zengine_render::RenderTarget, label: &str, at: usize| {
+        std::fs::write(format!("{prefix}-{label}{at:02}.rgba"), r.readback_rgba(rt).unwrap()).unwrap();
+    };
+    for i in 0..LEAD_IN + FRAMES {
+        let shift = step * i as f32;
+        vp.camera_pos = eye + shift;
+        vp.view = Mat4::look_at_lh(eye + shift, target + shift, Vec3::UP);
+        r.render_scene(db, scene, &vp, rt);
+        if i >= LEAD_IN {
+            save(r, rt, "move", i - LEAD_IN);
+        }
+    }
+    vp.camera_pos = eye;
+    vp.view = Mat4::look_at_lh(eye, target, Vec3::UP);
+    // What a camera cut shows: nothing accumulated yet.
+    vp.history = 2;
+    for i in 0..FRAMES {
+        r.render_scene(db, scene, &vp, rt);
+        save(r, rt, "cut", i);
+    }
+    let go = scene.create("Moving", None);
+    let id = scene.add_component(go, "MeshRenderer").unwrap();
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = "builtin:Sphere".into();
+    mr.material = "lab:plastic".into();
+    for i in 0..LEAD_IN + FRAMES {
+        scene.transform_mut(go).local_position = target + step * (i as f32 * 3.0 - 90.0) + Vec3::UP * 0.5;
+        r.render_scene(db, scene, &vp, rt);
+        if i >= LEAD_IN {
+            save(r, rt, "object", i - LEAD_IN);
+        }
     }
 }

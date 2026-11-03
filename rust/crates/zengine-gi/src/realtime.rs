@@ -17,7 +17,7 @@ use zengine_math::{Aabb, Color, Mat4, Vec3, f16_bits};
 use crate::bvh::{Bvh, Hit, Triangle, slab};
 use crate::scene::{Rgb, Surface, average};
 use crate::sky::SkyImage;
-use crate::trace::{Rng, sphere};
+use crate::trace::sphere;
 
 pub const CASCADES: usize = 3;
 /// Probes of a grid per axis.
@@ -29,11 +29,15 @@ pub const SPACINGS: [f32; CASCADES] = [1.0, 3.0, 9.0];
 const ROUNDS: [usize; 7] = [0, 1, 0, 2, 0, 1, 0];
 /// Updates of a probe until it counts as done, per grid. Each brings one more bounce.
 const UPDATES: [u8; CASCADES] = [8, 6, 4];
+/// Updates after that, once no grid waits for any: plain averages that only take the error of the rays away.
+const REFINED: [u8; CASCADES] = [24, 16, 12];
 /// What an update of a probe traces (and the least share of the new light in the result).
 const RAYS: u32 = 64;
 const MIN_SHARE: f32 = 0.25;
 /// Updates a probe is set back to when something around it changes.
 const RENEWED: u8 = 2;
+/// How far around what changed that happens, in spacings.
+const RENEW_AROUND: f32 = 1.5;
 /// A probe is inside something from this many rays that hit the backs of surfaces. Fewer happen right on a wall: its
 /// rays into the wall tell nothing, the others what is in front of it (moving it would take it through a thin wall).
 const BACK_LIMIT: u32 = RAYS * 9 / 10;
@@ -46,9 +50,18 @@ const MAX_TRIANGLES: usize = 4_000_000;
 const EPS: f32 = 2e-3;
 /// The way to the next probe along an axis is free.
 const NO_WALL: f32 = 2.0;
-/// A wall crosses a cell along an axis when all of four rays through the cell meet something. Smaller things must not
-/// split a cell: its neighbours would not be split alike, which shows as the cell's outline.
+/// A wall crosses a cell along an axis when all of four rays through the cell meet something (or start inside something).
 const WALL_RAYS: u32 = 4;
+/// It counts by what it separates: from this ratio of the light on its two sides on, up to fully at the second. Between
+/// sides alike there is nothing to keep apart, and a cell split where its neighbours are not shows as the cell's outline.
+const WALL_RATIO: [f32; 2] = [1.25, 2.5];
+/// The same for a wall flat across the cell (its rays all ended within `FLAT_WITHIN` spacings of each other): that is what
+/// the outside is behind, and even a little light through it shows as a strip along the corner. Round things are not flat
+/// and need the first ratio, or their cells show around them.
+const FLAT_WALL_RATIO: [f32; 2] = [1.15, 1.5];
+const FLAT_WITHIN: f32 = 0.02;
+/// How far past its ends (in spacings) the way between two probes has to be free.
+const OPEN_MARGIN: f32 = 0.05;
 /// A wall at the cell's very ends leaves everything on one side of it.
 const WALL_MARGIN: f32 = 0.02;
 
@@ -317,7 +330,7 @@ impl World {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Not looked at since it came up or something around it changed.
+    /// Not looked at since it came up, or it held no light of its own when something around it changed.
     New,
     /// Traced.
     Lit,
@@ -333,6 +346,12 @@ struct Probe {
     light: [f32; 12],
     /// Where a wall crosses the cell of which it is the first probe along each axis, in 0..1 (`NO_WALL`: none).
     walls: [f32; 3],
+    /// Bit per axis: nothing at all lies on the way to the next probe along it.
+    open: u8,
+    /// Bit per axis: the wall in `walls` is flat across the cell.
+    flat: u8,
+    /// Something around it moved: `walls` and `open` are to be looked at again.
+    rays_stale: bool,
     updates: u8,
     state: State,
 }
@@ -345,10 +364,13 @@ pub struct Cascade {
     probes: Vec<Probe>,
     /// Probes that need an update.
     pending: usize,
+    /// Probes that could use a better average.
+    refining: usize,
     /// What rays read of it has changed since `take_changes`.
     changed: bool,
     cursor: usize,
     done: u8,
+    refined: u8,
 }
 
 fn index(i: usize, j: usize, k: usize) -> usize {
@@ -401,14 +423,23 @@ impl Cascade {
         }
         out
     }
+    /// A probe with this many updates needs no more.
+    fn leave(&mut self, updates: u8) {
+        if updates < self.done {
+            self.pending -= 1;
+        } else {
+            self.refining -= 1;
+        }
+    }
     fn recount(&mut self) {
-        let done = self.done;
+        let (done, refined) = (self.done, self.refined);
         self.pending = self.probes.iter().filter(|p| p.updates < done).count();
+        self.refining = self.probes.iter().filter(|p| p.updates >= done && p.updates < refined).count();
         self.cursor = 0;
     }
     /// Sets the probes around `b` back.
     fn renew(&mut self, b: &Aabb) {
-        let margin = NEAR * self.spacing;
+        let margin = RENEW_AROUND * self.spacing;
         let origin = self.origin();
         let span = |a: usize| {
             let lo = ((b.min[a] - margin - origin[a]) / self.spacing).floor().max(0.0) as usize;
@@ -420,8 +451,10 @@ impl Cascade {
             for j in ys.clone() {
                 for i in xs.clone() {
                     let p = &mut self.probes[index(i, j, k)];
-                    p.state = State::New;
-                    p.walls = [NO_WALL; 3];
+                    // Light that is there stays until better is found: anything else shows as a dark blot around
+                    // whatever moves.
+                    p.state = if p.state == State::Lit { State::Lit } else { State::New };
+                    p.rays_stale = true;
                     p.updates = p.updates.min(RENEWED);
                 }
             }
@@ -447,8 +480,10 @@ pub struct RealtimeGi {
     objects: Vec<RtObject>,
     lights: Vec<RtLight>,
     sky: Arc<SkyImage>,
-    rng: Rng,
     round: usize,
+    /// Buffers of `texels`.
+    smoothed: Vec<[f32; 12]>,
+    line: Vec<[f32; 12]>,
     trees: FastMap<usize, Arc<MeshTree>>,
     /// Average of a texture, by address (with the texture, so that the address stays its own).
     averages: FastMap<usize, (Arc<Texture>, Rgb)>,
@@ -459,15 +494,25 @@ impl RealtimeGi {
         let open = coefficient_of(&sky);
         let cascades = (0..CASCADES)
             .map(|c| {
-                let probe = Probe { light: open, walls: [NO_WALL; 3], updates: 0, state: State::New };
+                let probe = Probe {
+                    light: open,
+                    walls: [NO_WALL; 3],
+                    open: 0,
+                    flat: 0,
+                    rays_stale: true,
+                    updates: 0,
+                    state: State::New,
+                };
                 Cascade {
                     spacing: SPACINGS[c],
                     corner: corner_around(camera, SPACINGS[c]),
                     probes: vec![probe; PROBES],
                     pending: PROBES,
+                    refining: 0,
                     changed: true,
                     cursor: 0,
                     done: UPDATES[c],
+                    refined: REFINED[c],
                 }
             })
             .collect();
@@ -485,8 +530,9 @@ impl RealtimeGi {
             objects: Vec::new(),
             lights: Vec::new(),
             sky,
-            rng: Rng::new(1),
             round: 0,
+            smoothed: Vec::new(),
+            line: Vec::new(),
             trees: FastMap::default(),
             averages: FastMap::default(),
         }
@@ -498,6 +544,11 @@ impl RealtimeGi {
 
     /// Nothing is left to trace.
     pub fn converged(&self) -> bool {
+        self.cascades.iter().all(|c| c.pending == 0 && c.refining == 0)
+    }
+
+    /// All the light is there: what is left only makes it smoother.
+    pub fn settled(&self) -> bool {
         self.cascades.iter().all(|c| c.pending == 0)
     }
 
@@ -551,7 +602,15 @@ impl RealtimeGi {
                 } else {
                     let place = origin + Vec3::new(i as f32, j as f32, l as f32) * c.spacing;
                     let light = coarse.first().map_or(open, |g| g.blended(place));
-                    Probe { light, walls: [NO_WALL; 3], updates: 0, state: State::New }
+                    Probe {
+                        light,
+                        walls: [NO_WALL; 3],
+                        open: 0,
+                        flat: 0,
+                        rays_stale: true,
+                        updates: 0,
+                        state: State::New,
+                    }
                 };
             }
             c.probes = moved;
@@ -638,7 +697,9 @@ impl RealtimeGi {
         while done < budget && idle < ROUNDS.len() {
             let k = ROUNDS[self.round];
             self.round = (self.round + 1) % ROUNDS.len();
-            if self.cascades[k].pending == 0 {
+            let c = &self.cascades[k];
+            let open = if self.settled() { c.refining > 0 } else { c.pending > 0 };
+            if !open {
                 idle += 1;
                 continue;
             }
@@ -651,52 +712,66 @@ impl RealtimeGi {
 
     fn update_next(&mut self, k: usize) {
         let c = &mut self.cascades[k];
+        let goal = if c.pending > 0 { c.done } else { c.refined };
         let at = loop {
             let at = self.order[c.cursor] as usize;
             c.cursor = (c.cursor + 1) % PROBES;
-            if c.probes[at].updates < c.done {
+            if c.probes[at].updates < goal {
                 break at;
             }
         };
-        let (place, done) = (c.position(at), c.done);
+        let (place, done, refined, updates) = (c.position(at), c.done, c.refined, c.probes[at].updates);
         if c.probes[at].state == State::New && !self.world.near(place, NEAR * c.spacing) {
             let p = &mut c.probes[at];
             p.state = State::Empty;
-            p.updates = done;
-            c.pending -= 1;
+            p.updates = refined;
+            c.leave(updates);
             c.changed = true;
             return;
         }
-        let (new, backs) = self.trace(place);
+        let (new, backs) = self.trace(place, updates);
         let spacing = self.cascades[k].spacing;
-        let walls = (self.cascades[k].probes[at].state == State::New).then(|| self.cell_walls_at(place, spacing));
+        let walls = self.cascades[k].probes[at].rays_stale.then(|| self.cell_walls_at(place, spacing));
         let c = &mut self.cascades[k];
         let p = &mut c.probes[at];
         c.changed = true;
-        if let Some(w) = walls {
+        if let Some((w, open, flat)) = walls {
             p.walls = w;
+            p.open = open;
+            p.flat = flat;
+            p.rays_stale = false;
         }
         if backs >= BACK_LIMIT {
             p.light = [0.0; 12];
             p.state = State::Inside;
-            p.updates = done;
-            c.pending -= 1;
+            p.updates = refined;
+            c.leave(updates);
             return;
         }
-        let share = if p.state == State::Lit { (1.0 / (p.updates as f32 + 1.0)).max(MIN_SHARE) } else { 1.0 };
+        let average = 1.0 / (updates as f32 + 1.0);
+        let share = match p.state {
+            State::Lit if updates < done => average.max(MIN_SHARE),
+            State::Lit => average,
+            _ => 1.0,
+        };
         for (old, v) in p.light.iter_mut().zip(new) {
             *old += (v - *old) * share;
         }
         p.state = State::Lit;
         p.updates += 1;
-        if p.updates >= done {
+        if p.updates == done {
             c.pending -= 1;
+            c.refining += 1;
+        } else if p.updates == refined {
+            c.refining -= 1;
         }
     }
 
     /// The light at `from` from the rays that tell something (see `BACK_LIMIT`), and how many hit a back.
-    fn trace(&mut self, from: Vec3) -> ([f32; 12], u32) {
-        let (shift, spin) = (self.rng.float(), self.rng.float());
+    fn trace(&self, from: Vec3, update: u8) -> ([f32; 12], u32) {
+        // All the probes of an update shoot the same directions: what the rays miss is then alike in neighbours, where
+        // errors of their own would show as blotches on walls. Between updates the directions spread evenly.
+        let (shift, spin) = ((update as f32 * 0.754_877_7).fract(), (update as f32 * 0.569_840_3).fract());
         let mut mean = [0.0f32; 3];
         let mut along = [[0.0f32; 3]; 3];
         let mut towards = [0.0f32; 3];
@@ -737,26 +812,53 @@ impl RealtimeGi {
         (out, backs)
     }
 
-    /// See `Probe::walls`. The rays go through the inside of the cell: along its edges they would slide over floors that
-    /// have just the height of a row of probes, as things in round numbers do.
-    fn cell_walls_at(&self, corner: Vec3, spacing: f32) -> [f32; 3] {
-        [0, 1, 2].map(|axis| {
+    /// See `Probe::walls`, `Probe::open` and `Probe::flat`. The rays go through the inside of the cell: along its edges they would slide
+    /// over floors that have just the height of a row of probes, as things in round numbers do.
+    fn cell_walls_at(&self, corner: Vec3, spacing: f32) -> ([f32; 3], u8, u8) {
+        let (mut open, mut flat) = (0, 0);
+        let walls = [0, 1, 2].map(|axis| {
             let mut dir = Vec3::ZERO;
             dir[axis] = 1.0;
             let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            let (mut sum, mut hits) = (0.0, 0);
-            for (a, b) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+            let start = |a: f32, b: f32| {
                 let mut from = corner;
                 from[u] += a * spacing;
                 from[v] += b * spacing;
+                from
+            };
+            let (mut sum, mut hits, mut solid) = (0.0, 0, 0);
+            let (mut nearest, mut farthest) = (f32::MAX, 0.0f32);
+            for (a, b) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                let from = start(a, b);
                 if let Some(t) = self.world.distance(from, dir, spacing) {
                     sum += t / spacing;
                     hits += 1;
+                    (nearest, farthest) = (nearest.min(t), farthest.max(t));
+                } else if self.world.closest(from, dir).is_some_and(|h| h.back) {
+                    // In another wall, which this one meets in a corner.
+                    solid += 1;
                 }
             }
+            // Past the next probe and from before this one, for what ends right at a probe.
+            let reach = spacing * (1.0 + 2.0 * OPEN_MARGIN);
+            let back = dir * (spacing * OPEN_MARGIN);
+            let free = [(0.0, 0.0), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+                .iter()
+                .all(|&(a, b)| self.world.distance(start(a, b) - back, dir, reach).is_none());
+            if free {
+                open |= 1 << axis;
+            }
+            if farthest - nearest < FLAT_WITHIN * spacing {
+                flat |= 1 << axis;
+            }
             let at = sum / hits.max(1) as f32;
-            if hits >= WALL_RAYS && at > WALL_MARGIN && at < 1.0 - WALL_MARGIN { at } else { NO_WALL }
-        })
+            if hits > 0 && hits + solid >= WALL_RAYS && at > WALL_MARGIN && at < 1.0 - WALL_MARGIN {
+                at
+            } else {
+                NO_WALL
+            }
+        });
+        (walls, open, flat)
     }
 
     /// What a surface sends back along a ray.
@@ -851,29 +953,88 @@ impl RealtimeGi {
         changes
     }
 
-    /// Per cell of grid `k` (named after its first probe) as Rgba16Float rows: where a wall crosses it along each axis,
-    /// in 0..1; 2 for none. The shaders read a pixel's light from its side of it only.
+    /// Per cell of grid `k` (named after its first probe) as Rgba16Float rows, right after `texels`: where a wall crosses
+    /// it along each axis, in 0..1, 2 for none; and how much that counts. The shaders read a pixel's light from its side
+    /// of it only, as far as it counts.
     pub fn cell_walls(&self, k: usize, out: &mut Vec<u8>) {
         out.clear();
         out.reserve(PROBES * 8);
-        for p in &self.cascades[k].probes {
-            for v in [p.walls[0], p.walls[1], p.walls[2], 0.0] {
+        let luma = |at: usize| {
+            let l = &self.smoothed[at];
+            0.2126 * l[0] + 0.7152 * l[4] + 0.0722 * l[8]
+        };
+        for (at, p) in self.cascades[k].probes.iter().enumerate() {
+            let [i, j, l] = coords(at);
+            let mut strength = 0.0f32;
+            if i + 1 < COUNTS[0] && j + 1 < COUNTS[1] && l + 1 < COUNTS[2] {
+                for axis in (0..3).filter(|&a| p.walls[a] < NO_WALL) {
+                    let (mut low, mut high) = (0.0, 0.0);
+                    for corner in 0..8usize {
+                        let c = index(i + (corner & 1), j + ((corner >> 1) & 1), l + ((corner >> 2) & 1));
+                        if (corner >> axis) & 1 == 0 { low += luma(c) } else { high += luma(c) }
+                    }
+                    let ratio = (f32::max(low, high) + 1e-3) / (f32::min(low, high) + 1e-3);
+                    let [from, to] = if p.flat & (1 << axis) != 0 { FLAT_WALL_RATIO } else { WALL_RATIO };
+                    let t = ((ratio - from) / (to - from)).clamp(0.0, 1.0);
+                    strength = strength.max(t * t * (3.0 - 2.0 * t));
+                }
+            }
+            for v in [p.walls[0], p.walls[1], p.walls[2], strength] {
                 out.extend_from_slice(&f16_bits(v).to_le_bytes());
             }
         }
     }
 
-    /// Grid `k` as rows of three Rgba16Float 3D textures: red, green, blue.
-    pub fn texels(&self, k: usize, out: &mut [Vec<u8>; 3]) {
-        let probes = &self.cascades[k].probes;
+    /// Grid `k` as rows of three Rgba16Float 3D textures: red, green, blue. What shaders get is smoothed over the probes
+    /// around, which takes out what is left of the error of the rays; rays keep reading what the probes found.
+    pub fn texels(&mut self, k: usize, out: &mut [Vec<u8>; 3]) {
+        let c = &self.cascades[k];
+        let mut light = std::mem::take(&mut self.smoothed);
+        light.clear();
+        light.extend(c.probes.iter().map(|p| p.light));
+        for axis in 0..3 {
+            smooth_along(c, axis, &mut light, &mut self.line);
+        }
         for (ch, bytes) in out.iter_mut().enumerate() {
             bytes.clear();
             bytes.reserve(PROBES * 8);
-            for p in probes {
-                for v in &p.light[ch * 4..ch * 4 + 4] {
+            for l in &light {
+                for v in &l[ch * 4..ch * 4 + 4] {
                     bytes.extend_from_slice(&f16_bits(*v).to_le_bytes());
                 }
             }
+        }
+        self.smoothed = light;
+    }
+}
+
+/// One pass of a 1 2 1 filter over the rows of grid `c` along `axis`, for traced probes and with those nothing separates
+/// them from. Others are left as they are: they follow from traced ones, and may be as dark as a wall's inside.
+fn smooth_along(c: &Cascade, axis: usize, light: &mut [[f32; 12]], line: &mut Vec<[f32; 12]>) {
+    let stride = [1, COUNTS[0], COUNTS[0] * COUNTS[1]][axis];
+    let n = COUNTS[axis];
+    for start in 0..PROBES {
+        if coords(start)[axis] != 0 {
+            continue;
+        }
+        line.clear();
+        line.extend((0..n).map(|i| light[start + i * stride]));
+        let lit = |i: usize| c.probes[start + i * stride].state == State::Lit;
+        let open = |i: usize| c.probes[start + i * stride].open & (1 << axis) != 0;
+        for i in (0..n).filter(|&i| lit(i)) {
+            let mut sum = line[i].map(|v| v * 2.0);
+            let mut total = 2.0;
+            let mut add = |other: &[f32; 12]| {
+                sum.iter_mut().zip(other).for_each(|(s, o)| *s += o);
+                total += 1.0;
+            };
+            if i > 0 && lit(i - 1) && open(i - 1) {
+                add(&line[i - 1]);
+            }
+            if i + 1 < n && lit(i + 1) && open(i) {
+                add(&line[i + 1]);
+            }
+            light[start + i * stride] = sum.map(|v| v / total);
         }
     }
 }
