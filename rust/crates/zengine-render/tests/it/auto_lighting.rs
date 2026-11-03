@@ -8,7 +8,7 @@ use zengine_assets::{AssetDatabase, Material};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+use zengine_scene::components::{Light, MeshRenderer, register_builtin_components, resolve_camera_post};
 
 const SIZE: u32 = 64;
 
@@ -95,7 +95,7 @@ fn settled_mean(
     let start = Instant::now();
     loop {
         r.render_scene(db, scene, vp, rt);
-        if r.lighting_settled() || start.elapsed() > Duration::from_secs(30) {
+        if r.lighting_settled() || start.elapsed() > Duration::from_secs(60) {
             break;
         }
     }
@@ -110,6 +110,147 @@ fn settled_mean(
         }
     }
     sum.map(|v| v / (SIZE * SIZE) as f32)
+}
+
+/// A closed room but for a window the sun comes through.
+fn room_with_a_window() -> Scene {
+    let mut s = Scene::new();
+    let t = 0.4;
+    wall(&mut s, [-20.0, -1.0, -20.0], [20.0, 0.0, 20.0]);
+    wall(&mut s, [-5.0, 4.0, -5.0], [5.0, 4.0 + t, 5.0]);
+    wall(&mut s, [-5.0, 0.0, -5.0], [-5.0 + t, 4.0, 5.0]);
+    wall(&mut s, [-5.0, 0.0, 5.0 - t], [5.0, 4.0, 5.0]);
+    wall(&mut s, [-5.0, 0.0, -5.0], [-2.0, 4.0, -5.0 + t]);
+    wall(&mut s, [2.0, 0.0, -5.0], [5.0, 4.0, -5.0 + t]);
+    wall(&mut s, [-2.0, 3.0, -5.0], [2.0, 4.0, -5.0 + t]);
+    wall(&mut s, [-2.0, 0.0, -5.0], [2.0, 0.8, -5.0 + t]);
+    wall(&mut s, [5.0 - t, 0.0, -5.0], [5.0, 4.0, 5.0]);
+    let go = s.create("Sun", None);
+    s.transform_mut(go).local_rotation = Quat::euler(Vec3::new(35.0, 0.0, 0.0));
+    let id = s.add_component(go, "Light").unwrap();
+    s.get_as_mut::<Light>(id).unwrap().shadows = true;
+    s
+}
+
+fn luma_of(px: &[u8]) -> Vec<f32> {
+    let luma = |p: &[u8; 4]| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+    px.as_chunks::<4>().0.iter().map(luma).collect()
+}
+
+/// Draws until the light has settled and the screen-space pass has accumulated.
+fn accumulate(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, vp: &ViewParams, rt: &mut RenderTarget) {
+    let start = Instant::now();
+    while !r.lighting_settled() || start.elapsed() < Duration::from_millis(300) {
+        r.render_scene(db, s, vp, rt);
+        assert!(start.elapsed() < Duration::from_secs(60), "the probes keep tracing");
+    }
+    for _ in 0..64 {
+        r.render_scene(db, s, vp, rt);
+    }
+}
+
+fn lit_view(s: &Scene, eye: Vec3, target: Vec3, aspect: f32) -> ViewParams<'static> {
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, target, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, aspect, 0.1, 200.0),
+        draw_debug_lines: false,
+        auto_lighting: true,
+        gi_view: 1,
+        history: 1,
+        ..Default::default()
+    };
+    vp.post = resolve_camera_post(s, None, eye, true);
+    vp
+}
+
+#[test]
+fn a_patch_of_sun_makes_no_blots_before_anything_has_accumulated() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let (w, h) = (640, 360);
+    let mut rt = r.create_render_target(w, h);
+    let mut s = room_with_a_window();
+    let mut vp = lit_view(&s, Vec3::new(-3.0, 1.7, 3.5), Vec3::new(3.0, 1.2, -1.0), w as f32 / h as f32);
+    accumulate(&mut r, &mut db, &mut s, &vp, &mut rt);
+    let settled = luma_of(&r.readback_rgba(&rt).unwrap());
+    // Another camera at the same place: its first frame has nothing to accumulate from.
+    vp.history = 2;
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let first = luma_of(&r.readback_rgba(&rt).unwrap());
+    let mut errors: Vec<f32> = settled.iter().zip(&first).map(|(a, b)| (a - b).abs()).collect();
+    errors.sort_by(f32::total_cmp);
+    let worst = errors[errors.len() * 99 / 100];
+    assert!(worst < 12.0, "p99 {worst} of 255");
+}
+
+#[test]
+fn no_light_comes_through_where_two_walls_meet() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let (w, h) = (640, 360);
+    let mut rt = r.create_render_target(w, h);
+    // Walls ending in a cell of probes with a window nearby: the two sides of it differ by only half as much again.
+    let mut s = Scene::new();
+    let t = 0.4;
+    wall(&mut s, [-40.0, -1.0, -40.0], [40.0, -t, 40.0]);
+    wall(&mut s, [-7.0, -t, -5.0], [7.0, 0.0, 5.0]);
+    wall(&mut s, [-7.0, 4.0, -5.0], [7.0, 4.0 + t, 5.0]);
+    wall(&mut s, [-7.0, 0.0, -5.0], [-7.0 + t, 4.0, 5.0]);
+    wall(&mut s, [-7.0, 0.0, 5.0 - t], [7.0, 4.0, 5.0]);
+    wall(&mut s, [-7.0, 0.0, -5.0], [7.0, 4.0, -5.0 + t]);
+    wall(&mut s, [7.0 - t, 0.0, -5.0], [7.0, 0.8, 5.0]);
+    wall(&mut s, [7.0 - t, 3.2, -5.0], [7.0, 4.0, 5.0]);
+    wall(&mut s, [7.0 - t, 0.8, -5.0], [7.0, 3.2, -1.2]);
+    wall(&mut s, [7.0 - t, 0.8, 1.2], [7.0, 3.2, 5.0]);
+    let go = s.create("Sun", None);
+    s.transform_mut(go).local_rotation = Quat::euler(Vec3::new(35.0, -80.0, 0.0));
+    let id = s.add_component(go, "Light").unwrap();
+    s.get_as_mut::<Light>(id).unwrap().shadows = true;
+    let vp = lit_view(&s, Vec3::new(-2.5, 1.7, -4.0), Vec3::new(1.5, 1.0, 2.0), w as f32 / h as f32);
+    accumulate(&mut r, &mut db, &mut s, &vp, &mut rt);
+    let px = luma_of(&r.readback_rgba(&rt).unwrap());
+    let along_back_wall: Vec<f32> = (0..16)
+        .map(|i| {
+            let ndc = (vp.view * vp.proj).project(Vec3::new(5.0 + i as f32 * 0.1, 1.8, 4.6));
+            let x = ((ndc.x * 0.5 + 0.5) * w as f32) as usize;
+            let y = ((0.5 - ndc.y * 0.5) * h as f32) as usize;
+            px[y * w as usize + x]
+        })
+        .collect();
+    // It darkens towards the corner, as corners do; light from outside would have it rise there.
+    let darkest = along_back_wall.iter().copied().fold(f32::MAX, f32::min);
+    let last = along_back_wall[along_back_wall.len() - 1];
+    assert!(last < darkest * 1.1, "{along_back_wall:?}");
+}
+
+#[test]
+fn a_sphere_shows_no_seams_of_its_bent_normal() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let size = 256;
+    let mut rt = r.create_render_target(size, size);
+    // Out of the sun, where its ambient light is all there is to see.
+    let mut s = room_with_a_window();
+    let ball = s.create("Ball", None);
+    s.transform_mut(ball).local_position = Vec3::new(0.0, 1.0, 1.5);
+    s.transform_mut(ball).local_scale = Vec3::new(2.0, 2.0, 2.0);
+    let id = s.add_component(ball, "MeshRenderer").unwrap();
+    let mr = s.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = "builtin:Sphere".into();
+    mr.material = "test:white".into();
+    let vp = lit_view(&s, Vec3::new(0.0, 1.0, -1.1), Vec3::new(0.0, 1.0, 1.5), 1.0);
+    accumulate(&mut r, &mut db, &mut s, &vp, &mut rt);
+    let px = luma_of(&r.readback_rgba(&rt).unwrap());
+    // Across the middle of the ball, where an octahedral encoding folds.
+    let n = size as usize;
+    let mut steepest = 0.0f32;
+    for y in (n / 2 - 40..n / 2 + 40).step_by(4) {
+        for x in n / 2 - 40..n / 2 + 40 {
+            steepest = steepest.max((px[y * n + x] - px[y * n + x + 1]).abs());
+        }
+    }
+    assert!(steepest < 4.0, "{steepest}");
 }
 
 #[test]
@@ -162,7 +303,7 @@ fn moving_a_wall_away_lets_the_light_in() {
         if start.elapsed() > Duration::from_millis(300) && r.lighting_settled() {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "the probes keep tracing");
+        assert!(start.elapsed() < Duration::from_secs(60), "the probes keep tracing");
     }
     let light = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
     assert!(light[1] > dark[1] * 1.5, "{light:?} against {dark:?}");

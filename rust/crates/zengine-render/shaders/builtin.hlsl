@@ -483,7 +483,8 @@ float4 PSSsr(FsOut i) : SV_Target {
 // its ambient occlusion, its bent normal (the mean direction that stays open) and the light its surroundings bounce
 // to it. The denoiser accumulates that over frames, then filters it along surfaces; the resolve corrects the indirect
 // light of the image, which the main pass wrote to a target of its own. Textures: gi rgb bounced light, a occlusion
-// (1 open); surface xy octahedral bent normal, z view depth (0 no data), w frames accumulated.
+// (1 open); surface xy bent normal as seen from the camera, z view depth (0 no data), w frames accumulated. Filtering
+// takes averages of that xy: there is no fold in it as in an octahedral encoding, whose folds show as seams on spheres.
 Texture2D giDiffuseTex : register(t6);   // the main pass's `diffuse` target
 Texture2D giATex : register(t0);         // temporal, spatial: gi being filtered
 Texture2D giBTex : register(t1);         // temporal, spatial: surface being filtered
@@ -502,11 +503,28 @@ int3 GiFullPixel(float2 p) { return int3(clamp(p, 0.0, p14.xy - 1.0) * p9.xy / p
 // Whether the main pass's targets describe what is in a pixel at this view depth. A custom shader writes none of
 // them, so over a surface of the built-in material they still hold that surface, whose depth does not fit.
 bool GiHasSurface(float tag, float viewZ) { return tag != 0.0 && abs(abs(tag) - viewZ) < 0.01 * viewZ + 0.01; }
+// The camera's right and up (p8.xyz is where it looks).
+void GiViewAxes(out float3 right, out float3 up) {
+    float3 side = cross(float3(0, 1, 0), p8.xyz);
+    right = dot(side, side) > 1e-6 ? normalize(side) : float3(1, 0, 0);
+    up = cross(p8.xyz, right);
+}
+float2 GiEncodeBent(float3 n) {
+    float3 right, up;
+    GiViewAxes(right, up);
+    return float2(dot(n, right), dot(n, up));
+}
+// Bent normals face the camera, give or take the odd grazing surface.
+float3 GiDecodeBent(float2 e) {
+    float3 right, up;
+    GiViewAxes(right, up);
+    return normalize(right * e.x + up * e.y - p8.xyz * sqrt(max(1.0 - dot(e, e), 0.0)));
+}
 
 GiTargets PSGiTrace(FsOut i) {
     GiTargets o;
     o.gi = float4(0.0, 0.0, 0.0, 1.0);
-    o.surface = float4(0.5, 0.5, 0.0, 1.0);
+    o.surface = float4(0.0, 0.0, 0.0, 1.0);
     int3 pixel = int3(i.uv * p9.xy, 0);
     float d = depthTex.Load(pixel).r;
     if (d < 0.99999 && GiHasSurface(giDiffuseTex.Load(pixel).a, ViewDepth(d))) {
@@ -520,6 +538,13 @@ GiTargets PSGiTrace(FsOut i) {
         int rays = max((int)p12.z, 1), steps = max((int)p12.w, 1);
         float2 cell = i.pos.xy + 5.588238 * fmod(p11.w, 64.0);
         float noiseA = GradientNoise(cell), noiseB = GradientNoise(cell.yx + 17.0), noiseC = GradientNoise(cell + 41.0);
+        // With light probes around, what a pixel gets from afar is there already, and one ray that happens to meet a
+        // patch of sun only makes a blot. This pass then brings what is close and about as bright as the pixel's light.
+        float brightest = 16.0;
+        if (p14.w > 0.0) {
+            float3 own = giIndirectTex.Load(pixel).rgb;
+            brightest = p14.w * max(own.r, max(own.g, own.b));
+        }
         float3 bounced = 0;
         float occlusion = 0;
         float3 closed = 0;
@@ -558,14 +583,14 @@ GiTargets PSGiTrace(FsOut i) {
                 fall = 1.0 - (1.0 - fall) * (1.0 - fall);
                 occlusion += fall;
                 closed += dir * fall;
-                bounced += min(hdrTex.Load(hitPixel).rgb, 16.0) * fall;
+                bounced += min(min(hdrTex.Load(hitPixel).rgb, 16.0), brightest) * fall;
             }
         }
         // The mean open direction is 2/3 n minus what closed rays take away: exactly n where nothing occludes.
         float3 bent = n * (2.0 / 3.0) - closed / rays;
         bent = dot(bent, n) > 1e-3 ? normalize(bent) : n;
         o.gi = float4(bounced / rays, 1.0 - occlusion / rays);
-        o.surface = float4(EncodeNormal(bent), viewZ, 1.0);
+        o.surface = float4(GiEncodeBent(bent), viewZ, 1.0);
     }
     return o;
 }
@@ -658,31 +683,42 @@ float4 PSGiResolve(FsOut i) : SV_Target {
         float2 q = i.uv * p14.xy - 0.5;
         float2 base = floor(q), fr = q - base;
         float4 gi = 0;
-        float2 bentOct = 0;
+        float2 bentXy = 0;
         float total = 0;
-        // Bilinear over the filtered result, of this surface only.
-        for (int y = 0; y < 2; ++y) {
-            for (int x = 0; x < 2; ++x) {
-                int2 at = clamp(int2(base) + int2(x, y), int2(0, 0), int2(p14.xy) - 1);
-                float4 s = giSurfaceTex.Load(int3(at, 0));
-                float bilinear = (x == 0 ? 1.0 - fr.x : fr.x) * (y == 0 ? 1.0 - fr.y : fr.y);
-                float fits = saturate(1.0 - abs(s.z - z) / (0.03 * z + 0.03)) * (s.z > 0.0 ? 1.0 : 0.0);
-                float w = bilinear * (fits + 1e-5);
-                gi += giResultTex.Load(int3(at, 0)) * w;
-                bentOct += s.xy * w;
-                total += w;
+        float4 g = extraTex.Load(pixel);
+        float3 n = DecodeNormal(g.xy);
+        // Bilinear over the filtered result, of this surface only: a texel of another one (whose light may be anything)
+        // shows as a notch along the edge. Where none is near, wider; where none is at all, no correction.
+        float2 own = GiEncodeBent(n);
+        for (int reach = 0; reach < 2 && total < 1e-3; ++reach) {
+            for (int y = -reach; y < 2 + reach; ++y) {
+                for (int x = -reach; x < 2 + reach; ++x) {
+                    int2 at = clamp(int2(base) + int2(x, y), int2(0, 0), int2(p14.xy) - 1);
+                    float4 s = giSurfaceTex.Load(int3(at, 0));
+                    float bilinear = reach > 0 ? 1.0 : (x == 0 ? 1.0 - fr.x : fr.x) * (y == 0 ? 1.0 - fr.y : fr.y);
+                    float fits = saturate(1.0 - abs(s.z - z) / (0.03 * z + 0.03)) * (s.z > 0.0 ? 1.0 : 0.0);
+                    // A bent normal is close enough to the normal to tell surfaces apart, and at hand.
+                    float2 apart = s.xy - own;
+                    float w = bilinear * fits * saturate(1.5 - dot(apart, apart) * 4.0);
+                    gi += giResultTex.Load(int3(at, 0)) * w;
+                    bentXy += s.xy * w;
+                    total += w;
+                }
             }
         }
-        gi /= total;
-        bentOct /= total;
-        float4 g = extraTex.Load(pixel);
+        if (total > 0.0) {
+            gi /= total;
+            bentXy /= total;
+        } else {
+            gi = float4(0.0, 0.0, 0.0, 1.0);
+            bentXy = own;
+        }
         float4 indirect = giIndirectTex.Load(pixel);
-        float3 n = DecodeNormal(g.xy);
         float3 wpos = WorldFromDepth(i.uv, d);
         float ao = pow(saturate(gi.a), p13.x);
         float3 correctedDiffuse = indirect.rgb * (1.0 - indirect.a) * ao;
         if (p13.z > 0.5 && diffuse.a > 0.0) {   // a lightmap has no direction to take it towards
-            correctedDiffuse *= ZEngineAmbientRatio(DecodeNormal(bentOct), n, wpos);
+            correctedDiffuse *= ZEngineAmbientRatio(GiDecodeBent(bentXy), n, wpos);
         }
         float ndv = saturate(dot(n, normalize(p7.yzw - wpos)));
         float roughness = 1.0 - g.z;

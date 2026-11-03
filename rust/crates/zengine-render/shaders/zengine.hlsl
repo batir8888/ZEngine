@@ -330,8 +330,8 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4
             float3 at = q * cells;
             float3 cell = min(floor(at), cells - 1.0);
             float3 f = at - cell;
-            float3 wall = giR.Load(int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0)).xyz;
-            q = (cell + lerp(f, step(wall, f), step(wall, 1.5))) / cells;
+            float4 wall = giR.Load(int4(int3(cell) + int3((int)giFirst[k].w, 0, 0), 0));
+            q = (cell + lerp(f, step(wall.xyz, f), step(wall.xyz, 1.5) * wall.w)) / cells;
         }
 #endif
         float3 uvw = giFirst[k].xyz + q * giExtent[k].xyz;

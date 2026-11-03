@@ -78,12 +78,31 @@ fn white_sky() -> Arc<SkyImage> {
 
 fn settle(gi: &mut RealtimeGi) {
     let mut guard = 0;
-    while gi.step(4096) > 0 {
+    while !gi.settled() {
+        gi.step(4096);
         guard += 1;
         assert!(guard < 200, "keeps tracing");
     }
     gi.take_changes();
-    assert!(gi.converged());
+}
+
+/// The value of a half float.
+fn half(b: &[u8]) -> f32 {
+    let bits = u16::from_le_bytes([b[0], b[1]]);
+    let (exp, frac) = ((bits >> 10) & 31, (bits & 1023) as f32 / 1024.0);
+    let v = if exp == 0 { frac * 2f32.powi(-14) } else { (1.0 + frac) * 2f32.powi(exp as i32 - 15) };
+    if bits >> 15 == 1 { -v } else { v }
+}
+
+/// Texel `at` of a grid's bytes, as four numbers.
+fn texel(bytes: &[u8], at: usize) -> [f32; 4] {
+    [0, 1, 2, 3].map(|c| half(&bytes[(at * 4 + c) * 2..]))
+}
+
+/// The texel of grid `k` at a place: the nearest probe's, or the cell that has it for its first probe.
+fn texel_at(gi: &RealtimeGi, k: usize, p: Vec3) -> usize {
+    let q = (p - gi.cascade(k).origin()) * (1.0 / SPACINGS[k]);
+    (q.z.floor() as usize * COUNTS[1] + q.y.floor() as usize) * COUNTS[0] + q.x.floor() as usize
 }
 
 fn luma(c: [f32; 3]) -> f32 {
@@ -185,17 +204,17 @@ fn moving_an_object_only_renews_what_is_around_it() {
     assert!(gi.set_objects(vec![floor.clone(), boulder.clone()]));
     settle(&mut gi);
     assert!(!gi.set_objects(vec![floor.clone(), boulder.clone()]), "nothing changed");
-    assert!(gi.converged());
+    assert!(gi.settled());
 
     let at = Vec3::new(3.0, 0.2, 2.0);
     let shaded = luma(gi.light(at, Vec3::new(0.0, 0.0, -1.0)));
     let mut moved = boulder.clone();
     moved.world = Mat4::trs(Vec3::new(-10.0, 1.0, 0.0), Quat::IDENTITY, Vec3::new(2.0, 2.0, 2.0));
     assert!(gi.set_objects(vec![floor, moved]));
-    assert!(!gi.converged());
+    assert!(!gi.settled());
     let mut steps = 0;
-    while gi.step(1) > 0 {
-        steps += 1;
+    while !gi.settled() {
+        steps += gi.step(1);
     }
     gi.take_changes();
     // Far fewer updates than all the probes.
@@ -225,6 +244,96 @@ fn the_grids_follow_the_camera_and_keep_what_stays_inside() {
     assert!((luma(gi.light(start, UP)) - dark).abs() < 1e-4);
     assert!(!gi.converged(), "the new probes wait for their rays");
     settle(&mut gi);
+}
+
+#[test]
+fn what_moves_leaves_the_light_around_it() {
+    let mesh = cube();
+    let grey = material(Color::rgba(0.7, 0.7, 0.7, 1.0), Color::BLACK);
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let mut gi = RealtimeGi::new(inside, white_sky());
+    // Most of the light here has bounced around: it is what probes around read from each other.
+    gi.set_lights(vec![RtLight {
+        kind: 0,
+        position: Vec3::ZERO,
+        direction: Vec3::new(-0.8, -0.5, 0.1).normalize(),
+        color: [3.0; 3],
+        range: 0.0,
+        cos_half: 0.0,
+        shadows: true,
+    }]);
+    let mut objects = room(&mesh, &grey, 0.3, true);
+    objects.push(block(101, &mesh, &grey, Vec3::new(-2.0, 0.25, -2.0), Vec3::new(0.5, 0.5, 0.5)));
+    gi.set_objects(objects.clone());
+    settle(&mut gi);
+    let at = Vec3::new(-1.5, 1.0, -1.5);
+    let before = luma(gi.light(at, UP));
+    assert!(before > 0.01, "{before}");
+    objects.last_mut().unwrap().world =
+        Mat4::trs(Vec3::new(-1.9, 0.25, -2.0), Quat::IDENTITY, Vec3::new(0.5, 0.5, 0.5));
+    gi.set_objects(objects);
+    // Rays that meet probes around it right now must not find them empty.
+    for _ in 0..60 {
+        gi.step(256);
+        let now = luma(gi.light(at, UP));
+        assert!((now - before).abs() < before * 0.25, "{now} against {before}");
+    }
+}
+
+#[test]
+fn walls_count_by_the_light_they_keep_apart() {
+    let mesh = cube();
+    let grey = material(Color::rgba(0.7, 0.7, 0.7, 1.0), Color::BLACK);
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let mut gi = RealtimeGi::new(inside, white_sky());
+    let mut objects = room(&mesh, &grey, 0.3, false);
+    // A wall in the room, with the same darkness to both sides.
+    objects.push(block(100, &mesh, &grey, Vec3::new(-1.5, 1.5, 0.0), Vec3::new(0.3, 3.0, 8.0)));
+    gi.set_objects(objects);
+    settle(&mut gi);
+    let (mut out, mut walls) = ([Vec::new(), Vec::new(), Vec::new()], Vec::new());
+    gi.texels(0, &mut out);
+    gi.cell_walls(0, &mut walls);
+    let cell = |p: Vec3| texel(&walls, texel_at(&gi, 0, p));
+    let outer = cell(Vec3::new(4.1, 1.5, 0.5));
+    assert!(outer[0] < 1.5 && outer[3] > 0.9, "the dark room and the sky: {outer:?}");
+    let within = cell(Vec3::new(-1.5, 1.5, 0.5));
+    assert!(within[0] < 1.5 && within[3] < 0.1, "dark to both sides: {within:?}");
+}
+
+#[test]
+fn shaders_get_light_smoother_than_the_rays_found_it_and_not_through_walls() {
+    let mesh = cube();
+    let grey = material(Color::rgba(0.7, 0.7, 0.7, 1.0), Color::BLACK);
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let mut gi = RealtimeGi::new(inside, white_sky());
+    gi.set_lights(vec![RtLight {
+        kind: 0,
+        position: Vec3::ZERO,
+        direction: Vec3::new(-0.8, -0.5, 0.1).normalize(),
+        color: [3.0; 3],
+        range: 0.0,
+        cos_half: 0.0,
+        shadows: true,
+    }]);
+    gi.set_objects(room(&mesh, &grey, 0.3, true));
+    settle(&mut gi);
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    gi.texels(0, &mut out);
+    let (mut rough, mut smooth) = (0.0, 0.0);
+    let towards_up = |t: [f32; 4]| t[0] + t[2];
+    let row: Vec<Vec3> = (-3..=3).map(|z| Vec3::new(-1.0, 2.0, z as f32)).collect();
+    for pair in row.windows(2) {
+        let found = |p: Vec3| gi.light(p, UP)[0];
+        let given = |p: Vec3| towards_up(texel(&out[0], texel_at(&gi, 0, p)));
+        rough += (found(pair[1]) - found(pair[0])).abs();
+        smooth += (given(pair[1]) - given(pair[0])).abs();
+    }
+    assert!(smooth < rough, "{smooth} against {rough}");
+    // A corner of the room stays darker than the sunny outside just behind its wall.
+    let within = towards_up(texel(&out[1], texel_at(&gi, 0, Vec3::new(3.0, 2.0, -3.0))));
+    let without = towards_up(texel(&out[1], texel_at(&gi, 0, Vec3::new(6.0, 2.0, -3.0))));
+    assert!(within < without * 0.5, "{within} against {without}");
 }
 
 #[test]
