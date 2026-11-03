@@ -38,9 +38,10 @@ fn headless_player_runs_frames() {
     let (w, h, px) = zengine_assets::import::decode_image_bytes(&bytes).unwrap();
     assert_eq!((w, h), (64, 48));
     let pixel = |x: usize, y: usize| -> [u8; 4] { px[(y * 64 + x) * 4..][..4].try_into().unwrap() };
-    // Corners show the camera's green background; the centre the red cube in front of it.
+    // Corners show the camera's green background (tone mapped and exposed, as everything under Automatic lighting);
+    // the centre the red cube in front of it.
     let corner = pixel(1, 1);
-    assert!(corner[1] > 200 && corner[0] < 40 && corner[2] < 40, "corner {corner:?}");
+    assert!(corner[1] > 150 && corner[0] < 40 && corner[2] < 40, "corner {corner:?}");
     let centre = pixel(32, 24);
     assert!(centre[0] > centre[1] && centre[0] > centre[2], "centre {centre:?}");
 

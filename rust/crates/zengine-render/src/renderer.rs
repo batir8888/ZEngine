@@ -3223,14 +3223,17 @@ impl Renderer {
         }
         cpu_track("CPU.Record", record_start);
         if vp.post.enabled {
+            // What the view asks for, not what this frame ran: a frame debugger stop before this event turns them off.
+            let lit = draw_mode == DrawMode::Shaded;
+            let gi = lit && vp.post.ssrtgi && !self.opengl;
             let mut effects = "tonemap".to_owned();
             for (on, name) in [
                 (vp.post.bloom, ", bloom"),
-                (vp.post.ssao && !gi_on, ", AO"),
-                (gi_on, ", SSRTGI"),
+                (vp.post.ssao && !gi, ", AO"),
+                (gi, ", SSRTGI"),
                 (vp.post.dof, ", depth of field"),
                 (vp.post.motion_blur, ", motion blur"),
-                (gbuffer.is_some() && vp.post.ssr, ", SSR"),
+                (lit && vp.post.ssr, ", SSR"),
             ] {
                 if on {
                     effects += name;
