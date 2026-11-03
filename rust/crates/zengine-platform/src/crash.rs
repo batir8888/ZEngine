@@ -147,15 +147,22 @@ fn write(dir: &Path, app: &str, reason: &str, detail: &str, exception: native::E
 #[cfg(windows)]
 mod native {
     use std::path::Path;
+    use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, EXCEPTION_ACCESS_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        CloseHandle, EXCEPTION_ACCESS_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE, S_FALSE,
     };
     use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpWithDataSegs,
+        EXCEPTION_POINTERS, IsProcessSnapshotCallback, MINIDUMP_CALLBACK_INFORMATION, MINIDUMP_CALLBACK_INPUT,
+        MINIDUMP_CALLBACK_OUTPUT, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpWithDataSegs,
         MiniDumpWithIndirectlyReferencedMemory, MiniDumpWithThreadInfo, MiniDumpWriteDump, SetUnhandledExceptionFilter,
+    };
+    use windows_sys::Win32::System::Diagnostics::ProcessSnapshotting::{
+        PSS_CAPTURE_FLAGS, PSS_CAPTURE_THREAD_CONTEXT, PSS_CAPTURE_THREADS, PSS_CAPTURE_VA_CLONE, PSS_CREATE_BREAKAWAY,
+        PSS_CREATE_BREAKAWAY_OPTIONAL, PSS_CREATE_RELEASE_SECTION, PSS_CREATE_USE_VM_ALLOCATIONS, PssCaptureSnapshot,
+        PssFreeSnapshot,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
 
@@ -164,6 +171,16 @@ mod native {
 
     const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    const SNAPSHOT: PSS_CAPTURE_FLAGS = PSS_CAPTURE_VA_CLONE
+        | PSS_CAPTURE_THREADS
+        | PSS_CAPTURE_THREAD_CONTEXT
+        | PSS_CREATE_BREAKAWAY
+        | PSS_CREATE_BREAKAWAY_OPTIONAL
+        | PSS_CREATE_USE_VM_ALLOCATIONS
+        | PSS_CREATE_RELEASE_SECTION;
+    /// CONTEXT_ALL: the system headers define it by architecture.
+    const THREAD_CONTEXT: u32 = if cfg!(target_arch = "aarch64") { 0x0040_001F } else { 0x0010_001F };
 
     pub fn install() {
         // SAFETY: `handler` has the required signature and stays valid for the life of the process.
@@ -213,9 +230,30 @@ mod native {
         )
     }
 
+    /// Tells the dump that the process it was given is a snapshot.
+    unsafe extern "system" fn snapshot_callback(
+        _: *mut std::ffi::c_void,
+        input: *const MINIDUMP_CALLBACK_INPUT,
+        output: *mut MINIDUMP_CALLBACK_OUTPUT,
+    ) -> i32 {
+        // SAFETY: DbgHelp passes valid pointers.
+        unsafe {
+            if (*input).CallbackType == IsProcessSnapshotCallback as u32 {
+                (*output).Anonymous.Status = S_FALSE;
+            }
+        }
+        1
+    }
+
     /// Threads, stacks and data segments: enough to see where it crashed in a debugger.
+    /// Written from a snapshot: a dump of the live process suspends its other threads, and hangs for good when one of
+    /// them holds a lock it needs (the heap, the loader, another dump), before the last-chance backup has run.
     pub fn write_minidump(path: &Path, info: Exception) {
         use std::os::windows::ffi::OsStrExt;
+        // DbgHelp is single-threaded. The dump shows every thread, so a second report goes without one, and a crash in
+        // here cannot wait for itself.
+        static WRITING: Mutex<()> = Mutex::new(());
+        let Ok(_only_one) = WRITING.try_lock() else { return };
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         // SAFETY: plain Win32 calls with valid arguments; the handle is closed below.
         unsafe {
@@ -236,15 +274,23 @@ mod native {
                 ExceptionPointers: info as *mut _,
                 ClientPointers: 0,
             };
-            MiniDumpWriteDump(
-                GetCurrentProcess(),
-                GetCurrentProcessId(),
-                f,
-                MiniDumpWithDataSegs | MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory,
-                if info.is_null() { std::ptr::null() } else { &mei },
-                std::ptr::null(),
-                std::ptr::null(),
-            );
+            let callback = MINIDUMP_CALLBACK_INFORMATION {
+                CallbackRoutine: Some(snapshot_callback),
+                CallbackParam: std::ptr::null_mut(),
+            };
+            let mut snapshot = std::ptr::null_mut();
+            if PssCaptureSnapshot(GetCurrentProcess(), SNAPSHOT, THREAD_CONTEXT, &mut snapshot) == 0 {
+                MiniDumpWriteDump(
+                    snapshot,
+                    GetCurrentProcessId(),
+                    f,
+                    MiniDumpWithDataSegs | MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory,
+                    if info.is_null() { std::ptr::null() } else { &mei },
+                    std::ptr::null(),
+                    &callback,
+                );
+                PssFreeSnapshot(GetCurrentProcess(), snapshot);
+            }
             CloseHandle(f);
         }
     }
