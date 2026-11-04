@@ -11,6 +11,8 @@ use zengine_scene::components::{Light, MeshRenderer, register_builtin_components
 use zengine_scene::{InstanceBatch, Scene};
 
 const SIZE: u32 = 64;
+/// As long as the probes may take: their threads have low priority, and with all the other tests running they wait.
+const PROBE_TIME: Duration = Duration::from_secs(240);
 
 /// One of these tests at a time. Each waits for threads of low priority: drawing away side by side with all the cores
 /// taken, they would keep those threads off the CPU for as long as they wait, and the GPU busy for every other test.
@@ -107,12 +109,12 @@ fn settled_mean(
     let start = Instant::now();
     loop {
         r.render_scene(db, scene, vp, rt);
-        if r.lighting_settled() || start.elapsed() > Duration::from_secs(60) {
+        if r.lighting_settled() {
             break;
         }
+        assert!(start.elapsed() < PROBE_TIME, "the probes keep tracing");
         pause();
     }
-    assert!(r.lighting_settled(), "the probes keep tracing");
     // The last grids may have been taken in the frame that said so.
     r.render_scene(db, scene, vp, rt);
     let px = r.readback_rgba(rt).unwrap();
@@ -150,14 +152,15 @@ fn luma_of(px: &[u8]) -> Vec<f32> {
     px.as_chunks::<4>().0.iter().map(luma).collect()
 }
 
-/// Draws until the light has settled and the screen-space pass has accumulated.
+/// Draws until the probes have nothing left to trace (settled probes may still be refining, and how far they get depends
+/// on the time they are given) and the screen-space pass has accumulated.
 fn accumulate(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, vp: &ViewParams, rt: &mut RenderTarget) {
     let start = Instant::now();
     r.render_scene(db, s, vp, rt);
-    while !r.lighting_settled() {
+    while !r.lighting_refined() {
         pause();
         r.render_scene(db, s, vp, rt);
-        assert!(start.elapsed() < Duration::from_secs(60), "the probes keep tracing");
+        assert!(start.elapsed() < PROBE_TIME, "the probes keep tracing");
     }
     for _ in 0..64 {
         r.render_scene(db, s, vp, rt);
@@ -284,6 +287,34 @@ fn a_closed_room_stays_dark_and_a_yard_gets_a_blue_ambient_light() {
     let mut closed = closed_room();
     let dark = settled_mean(&mut r, &mut db, &mut closed, &vp, &mut rt);
     assert!(dark[1] < bright[1] * 0.2, "{dark:?} against {bright:?}");
+}
+
+/// Light that bounces comes from all lights of a scene: here from the 13th, which the view itself leaves out, because
+/// it shines at the wall behind the camera.
+#[test]
+fn bounced_light_comes_from_lights_out_of_view_and_beyond_many_others() {
+    let _alone = alone();
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp = view(true);
+    let lamp = |s: &mut Scene, ty: i32, pos: Vec3, range: f32, intensity: f32| {
+        let go = s.create("Lamp", None);
+        s.transform_mut(go).local_position = pos;
+        s.transform_mut(go).local_rotation = Quat::look_rotation(Vec3::new(0.0, 0.0, -1.0), Vec3::UP);
+        let id = s.add_component(go, "Light").unwrap();
+        let l = s.get_as_mut::<Light>(id).unwrap();
+        (l.light_type, l.range, l.intensity, l.spot_angle) = (ty, range, intensity, 40.0);
+    };
+    let mut room = closed_room();
+    for i in 0..12 {
+        lamp(&mut room, 1, Vec3::new(500.0 + i as f32 * 10.0, 2.0, 0.0), 2.0, 1.0);
+    }
+    let dark = settled_mean(&mut r, &mut db, &mut room, &vp, &mut rt);
+    lamp(&mut room, 2, Vec3::new(0.0, 2.0, -3.6), 3.0, 40.0);
+    let lit = settled_mean(&mut r, &mut db, &mut room, &vp, &mut rt);
+    assert_eq!(r.stats().lights, 1, "the sun alone reaches the view directly");
+    assert!(lit[1] > dark[1] + 0.02, "{lit:?} against {dark:?}");
 }
 
 #[test]

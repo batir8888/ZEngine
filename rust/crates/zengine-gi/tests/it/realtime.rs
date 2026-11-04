@@ -151,6 +151,8 @@ fn a_window_lets_the_sky_in_and_a_lit_floor_bounces_light() {
         color: [3.0; 3],
         range: 0.0,
         cos_half: 0.0,
+        cos_inner: 1.0,
+        inverse_square: false,
         shadows: true,
     }]);
     settle(&mut gi);
@@ -320,6 +322,8 @@ fn sun_light() -> RtLight {
         color: [3.0, 3.0, 3.0],
         range: 10.0,
         cos_half: 0.0,
+        cos_inner: 1.0,
+        inverse_square: false,
         shadows: true,
     }
 }
@@ -575,6 +579,8 @@ fn what_moves_leaves_the_light_around_it() {
         color: [3.0; 3],
         range: 0.0,
         cos_half: 0.0,
+        cos_inner: 1.0,
+        inverse_square: false,
         shadows: true,
     }]);
     let mut objects = room(&mesh, &grey, 0.3, true);
@@ -629,6 +635,8 @@ fn shaders_get_light_smoother_than_the_rays_found_it_and_not_through_walls() {
         color: [3.0; 3],
         range: 0.0,
         cos_half: 0.0,
+        cos_inner: 1.0,
+        inverse_square: false,
         shadows: true,
     }]);
     gi.set_objects(room(&mesh, &grey, 0.3, true));

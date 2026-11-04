@@ -102,7 +102,9 @@ struct GpuLight {
     shadows: u32,
     area: [f32; 2],
     mode: u32,
-    pad: u32,
+    inverse_square: u32,
+    cos_inner: f32,
+    pad: [u32; 3],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -251,7 +253,9 @@ impl GpuBaker {
                     zengine_gi::LightMode::Mixed => 1,
                     zengine_gi::LightMode::Baked => 2,
                 },
-                pad: 0,
+                inverse_square: l.inverse_square as u32,
+                cos_inner: l.cos_inner,
+                pad: [0; 3],
             })
             .collect();
         let most_binding = device.limits().max_storage_buffer_binding_size;

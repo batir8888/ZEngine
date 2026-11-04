@@ -252,6 +252,9 @@ pub struct Light {
     pub intensity: f32,
     pub range: f32,
     pub spot_angle: f32,
+    /// Spot lights: full angle of the part at full strength, from there the light fades to `spot_angle`. Negative: 70 %
+    /// of `spot_angle`.
+    pub inner_spot_angle: f32,
     pub shadows: bool,
     /// 0 = no darkening .. 1 = fully dark.
     pub shadow_strength: f32,
@@ -270,6 +273,17 @@ pub struct Light {
 
 pub const LIGHTMAPPING_NAMES: [&str; 3] = ["Realtime", "Mixed", "Baked"];
 
+impl Light {
+    /// Cosines of half the outer and half the inner angle of a spot light (inner above outer).
+    pub fn spot_cosines(&self) -> (f32, f32) {
+        const RAD: f32 = std::f32::consts::PI / 360.0;
+        let outer = self.spot_angle.clamp(1.0, 179.0);
+        let inner = if self.inner_spot_angle < 0.0 { outer * 0.7 } else { self.inner_spot_angle.min(outer) };
+        let (cos_outer, cos_inner) = ((outer * RAD).cos(), (inner * RAD).cos());
+        (cos_outer, cos_inner.max(cos_outer + 1e-3))
+    }
+}
+
 impl Default for Light {
     fn default() -> Self {
         Self {
@@ -278,6 +292,7 @@ impl Default for Light {
             intensity: 1.0,
             range: 10.0,
             spot_angle: 40.0,
+            inner_spot_angle: -1.0,
             shadows: true,
             shadow_strength: 1.0,
             shadow_bias: 1.0,
@@ -300,6 +315,7 @@ impl Component for Light {
         ar.float(&p_range("intensity", 0.0, 20.0), &mut self.intensity);
         ar.float(&p("range"), &mut self.range);
         ar.float(&p_range("spotAngle", 1.0, 179.0), &mut self.spot_angle);
+        ar.float(&p_range("innerSpotAngle", -1.0, 179.0), &mut self.inner_spot_angle);
         ar.bool(&p("shadows"), &mut self.shadows);
         ar.float(&p_range("shadowStrength", 0.0, 1.0), &mut self.shadow_strength);
         ar.float(&p_range("shadowBias", 0.0, 4.0), &mut self.shadow_bias);

@@ -13,7 +13,8 @@ pub fn color(c: Color) -> [f32; 4] {
 }
 
 pub const MAX_LIGHTS: usize = 8;
-pub const LOCAL_SHADOW_SLICES: usize = 16;
+/// Slices of the point and spot lights' shadow map at most (grown to what a view needs).
+pub const LOCAL_SHADOW_SLICES: usize = 64;
 pub const SHADOW_CASCADES: usize = 4;
 /// Reflection probes a view samples.
 pub const VIEW_PROBES: usize = 4;
@@ -43,7 +44,6 @@ pub struct FrameCb {
     pub time_params: [f32; 4],
     pub light_shadow: [[f32; 4]; MAX_LIGHTS],
     pub shadow_params: [f32; 4],
-    pub local_shadow_vp: [[f32; 16]; LOCAL_SHADOW_SLICES],
     pub cascade_vp: [[f32; 16]; SHADOW_CASCADES],
     pub cascade_splits: [f32; 4],
     pub cascade_params: [f32; 4],
@@ -73,6 +73,11 @@ pub struct FrameCb {
     pub cascade_depth: [f32; 4],
     /// Ambient light from the sky per channel, as coefficients of (1, n), where sky_params.w > 0.
     pub sky_ambient: [[f32; 4]; 3],
+    /// Spot edge and falloff per light: x y scale and offset of the cosine off the axis, z 1 by the inverse square.
+    pub light_cone: [[f32; 4]; MAX_LIGHTS],
+    /// The light grid (native builds): x depth its slices start from, y slices per doubling of depth, z point and spot
+    /// lights, w row of the first shadow view-projection in the light buffer.
+    pub light_grid: [f32; 4],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]

@@ -17,6 +17,7 @@ fn scene() -> Scene {
     let mut s = Scene::new();
     s.settings.ambient = Color::rgba(0.5, 0.5, 0.5, 1.0);
     s.settings.ambient_intensity = 1.0;
+    s.settings.light_falloff = 0; // what these tests expect of a lamp is in the old curve
     s
 }
 

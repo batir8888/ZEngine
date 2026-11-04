@@ -12,7 +12,8 @@ cbuffer FrameCB : register(b0) {
     float4 lightPos[8];     // xyz: position, or direction *toward* the light; w: range
     float4 lightColor[8];   // rgb: color*intensity; w: type (0 dir, 1 point, 2 spot)
     float4 lightDir[8];     // xyz: spot axis; w: cos(half angle)
-    float4 params;          // x: light count, y: shadows enabled, z: 1/shadow size
+    float4 params;          // x: lights to visit (native: the directional ones, the grid has the others),
+                            // y: shadows enabled, z: 1/shadow size
     float4 fogColor;
     float4 fogParams;       // x: mode (0 off, 1 linear, 2 exp2), y: density, z: start, w: end
     float4 skyParams;       // x: has sky texture, y: exposure, z: reflection intensity, w: 1 ambient light from the sky,
@@ -22,7 +23,6 @@ cbuffer FrameCB : register(b0) {
     float4 lightShadow[8];  // per light: x first slice of localShadowMap (< 0: no shadow), y strength,
                             // z texel size per unit distance (normal offset), w faces (1 spot, 6 point)
     float4 shadowParams;    // x: 1 / local shadow map size
-    row_major float4x4 localShadowVP[16];   // one view-projection per slice (point lights use six: +X -X +Y -Y +Z -Z)
     row_major float4x4 cascadeVP[4];        // directional shadow cascades (slices of shadowMap)
     float4 cascadeSplits;   // view depth where each cascade ends
     float4 cascadeParams;   // x: cascade count, y: blend band (fraction of a cascade's far distance)
@@ -50,6 +50,11 @@ cbuffer FrameCB : register(b0) {
     float4 cascadeDepth;    // depth range of each cascade
     // Ambient light from the sky per channel, as coefficients of (1, n), where skyParams.w > 0.
     float4 skyAmbient[3];
+    // Per light: x y scale and offset of the cosine off a spot's axis, z 1 falls by the inverse square of the distance.
+    float4 lightCone[8];
+    // x: depth the light grid's slices start from, y: slices per doubling of depth, z: point and spot lights,
+    // w: row of the first shadow view-projection in zengineLightData.
+    float4 lightGrid;
 };
 cbuffer ObjectCB : register(b1) {
 #ifdef ZENGINE_INSTANCING
@@ -93,6 +98,27 @@ Texture2D skyTex : register(t3);
 Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
 Texture2D occlusionTex : register(t17);               // R occlusion
 Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
+#ifdef ZENGINE_WEBGL
+// No storage buffers: the view's most significant lights are in the frame constants.
+#define ZENGINE_LIGHT_POS(k) lightPos[k]
+#define ZENGINE_LIGHT_COLOR(k) lightColor[k]
+#define ZENGINE_LIGHT_DIR(k) lightDir[k]
+#define ZENGINE_LIGHT_SHADOW(k) lightShadow[k]
+#define ZENGINE_LIGHT_SOFT(k) lightSoft[k]
+#define ZENGINE_LIGHT_CONE(k) lightCone[k]
+#else
+// All lights of the view, six rows each (the frame constants' lightPos, lightColor, lightDir, lightShadow, lightSoft,
+// lightCone), then four rows per view-projection of a local shadow slice (point lights use six: +X -X +Y -Y +Z -Z).
+StructuredBuffer<float4> zengineLightData : register(t32);
+// 16 x 9 x 24 cells (first index << 8 | count), then the lists of lights they point at.
+StructuredBuffer<uint> zengineLightGrid : register(t33);
+#define ZENGINE_LIGHT_POS(k) zengineLightData[(k) * 6]
+#define ZENGINE_LIGHT_COLOR(k) zengineLightData[(k) * 6 + 1]
+#define ZENGINE_LIGHT_DIR(k) zengineLightData[(k) * 6 + 2]
+#define ZENGINE_LIGHT_SHADOW(k) zengineLightData[(k) * 6 + 3]
+#define ZENGINE_LIGHT_SOFT(k) zengineLightData[(k) * 6 + 4]
+#define ZENGINE_LIGHT_CONE(k) zengineLightData[(k) * 6 + 5]
+#endif
 // The same shadow maps read as plain depth values (a texture is either compared or read in SPIR-V for naga),
 // with a point sampler.
 Texture2DArray<float> shadowMapRaw : register(t25);
@@ -254,18 +280,20 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
 #ifdef ZENGINE_WEBGL   // no shadow maps on GL, as above
     return 1.0;
 #else
-    float4 ls = lightShadow[k];
+    float4 ls = ZENGINE_LIGHT_SHADOW(k);
     if (ls.x < -0.5) return 1.0;
-    int slice = (int)(ls.x + 0.5) + (ls.w > 1.5 ? ZEngineCubeFace(wpos - lightPos[k].xyz) : 0);
+    int slice = (int)(ls.x + 0.5) + (ls.w > 1.5 ? ZEngineCubeFace(wpos - ZENGINE_LIGHT_POS(k).xyz) : 0);
     float texel = dist * ls.z;
     float ndl = saturate(dot(N, L));
     float3 p = wpos + N * (texel * (1.0 + 2.0 * (1.0 - ndl))) + L * (texel * 0.5);
-    float4 c = mul(float4(p, 1.0), localShadowVP[slice]);
+    int row = (int)lightGrid.w + slice * 4;
+    float4 c = p.x * zengineLightData[row] + p.y * zengineLightData[row + 1] + p.z * zengineLightData[row + 2]
+        + zengineLightData[row + 3];
     if (c.w <= 1e-4) return 1.0;
     float3 ndc = c.xyz / c.w;
     float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ndc.z > 1.0) return 1.0;
-    float4 soft = lightSoft[k];
+    float4 soft = ZENGINE_LIGHT_SOFT(k);
     if (soft.x > 0.0) return lerp(1.0, SoftLocal(slice, uv, ndc.z, soft, wpos), ls.y);
     float t = shadowParams.x;
     float sum = 0;
@@ -285,27 +313,59 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
 #define ZENGINE_EACH_LIGHT(count, F) { for (int zl = 0; zl < (count); ++zl) F(zl); }
 #endif
 
+// Every light that reaches `wpos`: F(k) with the light's index.
+#ifdef ZENGINE_WEBGL
+#define ZENGINE_EACH_LIGHT_AT(wpos, F) ZENGINE_EACH_LIGHT((int)params.x, F)
+#else
+// The light grid's cell of a point: the screen tile and the depth slice it is in.
+uint ZEngineLightCell(float3 wpos) {
+    float4 c = mul(float4(wpos, 1.0), viewProj);
+    float2 uv = saturate(c.xy / max(c.w, 1e-4) * 0.5 + 0.5);
+    float z = dot(wpos - cameraPos.xyz, cameraFwd.xyz);
+    uint s = (uint)clamp(log2(max(z, lightGrid.x) / lightGrid.x) * lightGrid.y, 0.0, 23.0);
+    return min((uint)(uv.x * 16.0), 15u) + 16u * (min((uint)(uv.y * 9.0), 8u) + 9u * s);
+}
+#define ZENGINE_EACH_LIGHT_AT(wpos, F) { \
+    ZENGINE_EACH_LIGHT((int)params.x, F) \
+    if (lightGrid.z > 0.5) { \
+        uint zcell = zengineLightGrid[ZEngineLightCell(wpos)]; \
+        uint zfirst = zcell >> 8; \
+        uint zcount = zcell & 255u; \
+        for (uint zi = 0u; zi < zcount; ++zi) F((int)zengineLightGrid[zfirst + zi]); \
+    } }
+#endif
+
 // Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
 float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
-    float type = lightColor[k].w;
+    float type = ZENGINE_LIGHT_COLOR(k).w;
     float att = 1.0, s = 1.0;
     bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
     if (type < 0.5) {
-        L = normalize(lightPos[k].xyz);
+        L = normalize(ZENGINE_LIGHT_POS(k).xyz);
         if (k == 0 && params.y > 0.5 && receive) s = lerp(1.0, SampleShadow(wpos, N), lightShadow[0].y);   // y: strength
     } else {
-        float3 d = lightPos[k].xyz - wpos;
-        float dist = length(d);
+        float4 lp = ZENGINE_LIGHT_POS(k);
+        float4 cone = ZENGINE_LIGHT_CONE(k);
+        float3 d = lp.xyz - wpos;
+        float d2 = dot(d, d);
+        float dist = sqrt(d2);
         L = d / max(dist, 1e-4);
-        att = saturate(1.0 - dist / max(lightPos[k].w, 1e-3));
-        att *= att;
+        float r = max(lp.w, 1e-3);
+        if (cone.z > 0.5) {
+            float q = d2 / (r * r);
+            att = saturate(1.0 - q * q);
+            att = att * att / max(d2, 1e-4);
+        } else {
+            att = saturate(1.0 - dist / r);
+            att *= att;
+        }
         if (type > 1.5) {
-            float c = dot(-L, lightDir[k].xyz);
-            att *= smoothstep(lightDir[k].w, lightDir[k].w + 0.08, c);
+            float t = saturate(dot(-L, ZENGINE_LIGHT_DIR(k).xyz) * cone.x + cone.y);
+            att *= t * t;
         }
         if (att > 0.0 && receive) s = ZEngineLocalShadow(k, wpos, N, L, dist);
     }
-    return lightColor[k].rgb * (att * s);
+    return ZENGINE_LIGHT_COLOR(k).rgb * (att * s);
 }
 
 // Light k of ZEngineLights.
@@ -325,7 +385,7 @@ void ZEngineLights(float3 N, float3 V, float3 wpos, float specular, float shinin
     diffuse = 0;
     spec = 0;
 #define ZENGINE_LIGHT(k) ZEngineAddLight(k, N, V, wpos, specular, shininess, diffuse, spec)
-    ZENGINE_EACH_LIGHT((int)params.x, ZENGINE_LIGHT)
+    ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
 #undef ZENGINE_LIGHT
 }
 
@@ -509,7 +569,7 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     float3 F0 = lerp((0.16 * specularScale).xxx, albedo, metallic);
     float3 diffuse = 0, spec = 0;
 #define ZENGINE_LIGHT(i) ZEngineAddPBRLight(i, N, V, wpos, a2, k, NdV, F0, diffuse, spec)
-    ZENGINE_EACH_LIGHT((int)params.x, ZENGINE_LIGHT)
+    ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
 #undef ZENGINE_LIGHT
     float3 R = reflect(-V, N);
     float specOcc = saturate(pow(NdV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);

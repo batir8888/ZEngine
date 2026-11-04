@@ -134,12 +134,9 @@ impl BakeScene {
             let d = from - p;
             let dist = d.length();
             let to = d * (1.0 / dist.max(1e-4));
-            let mut att = (1.0 - dist / l.range.max(1e-3)).clamp(0.0, 1.0);
-            att *= att;
+            let mut att = crate::light_falloff(l.inverse_square, dist, l.range);
             if l.kind == 2 {
-                let c = (-to).dot(l.direction);
-                let t = ((c - l.cos_half) / 0.08).clamp(0.0, 1.0);
-                att *= t * t * (3.0 - 2.0 * t);
+                att *= crate::spot_edge((-to).dot(l.direction), l.cos_half, l.cos_inner);
             }
             if l.kind >= 3 {
                 att *= (-to).dot(l.direction).max(0.0); // area lights light one side, by the cosine

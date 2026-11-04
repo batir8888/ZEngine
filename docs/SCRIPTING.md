@@ -389,6 +389,15 @@ PostProcess или Volume), то фокус на `focusDistance`, а глуби�
   низкое солнце краснеет, солнце видно на небе. Панорама сцены (`skyTexture`) рисуется вместо атмосферы и даёт окружающий
   свет сама. Параметр сцены `environment` (окно Lighting, Environment): 0 — атмосфера или панорама, 1 — цвета из настроек
   сцены. Старые сцены, где цвета неба или `ambient` меняли, загружаются с 1, поэтому их цвета сохраняются.
+* **Сколько ламп.** Предела числа Point и Spot нет: на Windows и Linux каждый пиксель считает только лампы вокруг себя
+  (сетка 16 × 9 × 24 ячейки по экрану и глубине, в ячейке не больше 255 самых значимых). Лампа вне поля зрения не стоит
+  кадру ничего, но её отражённый свет зонды учитывают. На вебе в кадре 8 самых значимых ламп вида (ярче и ближе к камере).
+  Тени Point и Spot получают самые значимые лампы, пока хватает 64 слоёв: Point занимает 6 слоёв, Spot один. Лампа без
+  слоёв светит без тени. Память растёт с числом слоёв: 16, 32 или 64 слоя по 4 МБ.
+* **Спад света.** Параметр сцены `lightFalloff` (окно Lighting): 1 — обратный квадрат расстояния с окном у конца дальности,
+  `(1 - (d/r)^4)^2 / d^2`, как в URP; 0 — прежняя кривая `(1 - d/r)^2`. Новые сцены получают 1, сцены без этого параметра
+  загружаются с 0 и выглядят как раньше. Запечённый свет после смены параметра нужно запечь заново. Край конуса Spot идёт
+  от `Light.innerSpotAngle` (полный угол на полной силе, по умолчанию 70 % `spotAngle`) до `spotAngle`.
 * **Зонды в реальном времени.** Вокруг камеры стоят три вложенные сетки по 32 × 16 × 32 зонда с шагом 1, 3 и 9 м.
   Фоновый поток трассирует их на CPU, кадр только читает результат, поэтому стоимость кадра не зависит от сцены. Свет
   неба не проходит через стены, а цветной свет отражается от поверхностей с цветом текстуры в точке попадания. Большую
@@ -1121,7 +1130,7 @@ Task.Run(async () => { for (int i = 0; i <= 100 && !cancel; i++) { Progress.Repo
 | `MonoBehaviour` | `enabled, StartCoroutine, StopCoroutine, StopAllCoroutines, Invoke, InvokeRepeating, CancelInvoke, IsInvoking` |
 | `Camera` | `main, current, allCameras, fieldOfView, nearClipPlane, farClipPlane, orthographic, orthographicSize, aspect, pixelWidth/Height, pixelRect, cullingMask, backgroundColor, depth, clearFlags, rect, targetTexture, targetDisplay, useOcclusionCulling, Render()`; физическая камера: `usePhysicalProperties, focalLength, sensorSize, lensShift, gateFit, aperture, focusDistance, iso, shutterSpeed, FocalLengthToFieldOfView, FieldOfViewToFocalLength`; **`ScreenPointToRay`, `ViewportPointToRay`, `ScreenToWorldPoint`, `ViewportToWorldPoint`, `WorldToScreenPoint`, `WorldToViewportPoint`, `ScreenToViewportPoint`, `ViewportToScreenPoint`, `worldToCameraMatrix`, `projectionMatrix`, `cameraToWorldMatrix`** |
 | `RenderTexture` | `new RenderTexture(w, h, depth), width, height, filterMode, wrapMode, Create, IsCreated, Release, GetTemporary/ReleaseTemporary`; приводится к строке-ссылке на текстуру (`image.sprite = rt`, `MaterialPropertyBlock.SetTexture`) |
-| `Light` | `type (Directional, Point, Spot, Rectangle, Disc), color, intensity, range, spotAngle, shadows, shadowStrength, shadowBias, shadowRadius, shadowAngle, areaSize, lightmapBakeType (Realtime, Mixed, Baked)` |
+| `Light` | `type (Directional, Point, Spot, Rectangle, Disc), color, intensity, range, spotAngle, innerSpotAngle, shadows, shadowStrength, shadowBias, shadowRadius, shadowAngle, areaSize, lightmapBakeType (Realtime, Mixed, Baked)` |
 | `ReflectionProbe` | `refreshMode (Baked, OnAwake, EveryFrame, ViaScripting), size, center, bounds, boxProjection, blendDistance, importance, intensity, resolution, nearClipPlane, farClipPlane, cullingMask, backgroundColor, solidBackground, RenderProbe()` |
 | `MeshRenderer` | `color (tint), castShadows, receiveShadows, scaleInLightmap, mesh, material` (ссылки на ассеты строкой) |
 | `Rigidbody` | `mass, drag, angularDrag, useGravity, isKinematic, freezeRotation, constraints, continuous, velocity, angularVelocity, position, rotation, MovePosition, MoveRotation, AddForce, AddTorque, AddRelativeForce/Torque, AddForceAtPosition, AddExplosionForce, GetPointVelocity` |

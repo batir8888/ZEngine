@@ -38,6 +38,7 @@ mod effects;
 mod environment;
 mod gi;
 mod instance_cull;
+mod light_clusters;
 mod lightmaps;
 mod lights2d;
 mod probes;
@@ -53,7 +54,7 @@ use vt::VirtualTexturing;
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
 pub const LOCAL_SHADOW_SIZE: u32 = 1024;
-pub const LOCAL_SHADOW_SLICES: usize = 16;
+pub const LOCAL_SHADOW_SLICES: usize = cb::LOCAL_SHADOW_SLICES;
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Depth bias of shadow casters: constant, and slope x 1000.
 const SHADOW_BIAS: i32 = 1500;
@@ -550,11 +551,16 @@ struct DrawRec {
 
 #[derive(Clone)]
 struct LightInfo {
+    /// The component (None: the default light of a view without scene lighting).
+    id: Option<ObjectId>,
     pos: Vec3,
     dir: Vec3,
     color: Color,
     range: f32,
     cos_half: f32,
+    /// Cosine of half the angle at full strength; the falloff by the inverse square of the distance.
+    cos_inner: f32,
+    inverse_square: bool,
     light_type: i32,
     shadows: bool,
     strength: f32,
@@ -704,6 +710,11 @@ pub struct Renderer {
     fallbacks: Fallbacks,
     shadow: Option<ShadowMap>,
     local_shadow: Option<ShadowMap>,
+    /// Per view (`ViewParams::gi_view`): the lights with shadow slices, who keep them against slightly better ones.
+    shadow_holders: FastMap<u64, FastSet<ObjectId>>,
+    light_grid: light_clusters::LightGrid,
+    light_data: Option<light_clusters::GrowingBuffer>,
+    light_cells: Option<light_clusters::GrowingBuffer>,
     lines_depth: Vec<LineVertex>,
     lines_overlay: Vec<LineVertex>,
     stash_depth: Vec<LineVertex>,
@@ -1063,6 +1074,10 @@ impl Renderer {
             fallbacks: Fallbacks::new(device, &gpu.queue),
             shadow: None,
             local_shadow: None,
+            shadow_holders: FastMap::default(),
+            light_grid: Default::default(),
+            light_data: None,
+            light_cells: None,
             lines_depth: Vec::new(),
             lines_overlay: Vec::new(),
             stash_depth: Vec::new(),
@@ -2176,6 +2191,8 @@ impl Renderer {
         f.light_view_proj = f.cascade_vp[0];
     }
 
+    /// All real-time lights of the scene, in an order that depends on the scene alone: real-time light probes compare
+    /// this list from frame to frame.
     fn gather_lights(&self, scene: &Scene, vp: &ViewParams<'_>) -> Vec<LightInfo> {
         let mut lights = Vec::new();
         for (id, l) in scene.iter::<Light>() {
@@ -2188,13 +2205,17 @@ impl Renderer {
             {
                 continue;
             }
+            let (cos_half, cos_inner) = l.spot_cosines();
             lights.push(LightInfo {
+                id: Some(id),
                 light_type: l.light_type,
                 pos: scene.position(go),
                 dir: scene.forward(go),
                 color: Color::rgba(l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity, 1.0),
                 range: l.range,
-                cos_half: (l.spot_angle * 0.5 * DEG2RAD).cos(),
+                cos_half,
+                cos_inner,
+                inverse_square: scene.settings.light_falloff == 1,
                 // OpenGL draws without shadows (its shadow maps read back inconsistently).
                 shadows: l.shadows && !self.opengl,
                 strength: l.shadow_strength,
@@ -2212,12 +2233,15 @@ impl Renderer {
         if !vp.scene_lighting {
             // Scene view with lighting off: a default light that follows the camera.
             lights = vec![LightInfo {
+                id: None,
                 light_type: 0,
                 pos: Vec3::ZERO,
                 dir: vp.default_light_dir.normalize(),
                 color: Color::WHITE,
                 range: 0.0,
                 cos_half: 0.0,
+                cos_inner: 1.0,
+                inverse_square: false,
                 shadows: false,
                 strength: 1.0,
                 bias: 1.0,
@@ -2229,7 +2253,6 @@ impl Renderer {
         }
         // Directional first, shadow-casting directional before the others.
         lights.sort_by_key(|l| (l.light_type != 0, !(l.light_type == 0 && l.shadows)));
-        lights.truncate(cb::MAX_LIGHTS);
         lights
     }
 
@@ -2289,7 +2312,13 @@ impl Renderer {
         self.custom_frame.clear();
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
 
-        let mut lights = self.gather_lights(scene, vp);
+        let mut all_lights = self.gather_lights(scene, vp);
+        let mut lights = light_clusters::view_lights(
+            &all_lights,
+            &Frustum::from_view_proj(&(vp.view * vp.proj)),
+            vp.camera_pos,
+            (!light_clusters::LIGHT_BUFFER).then_some(cb::MAX_LIGHTS),
+        );
         self.stats.lights = lights.len() as i32;
         {
             let _g = zengine_platform::profile!("Render.Gather");
@@ -2337,9 +2366,15 @@ impl Renderer {
                         && frustum.intersects_sphere(l.pos, l.range)
                 })
                 .collect();
-            candidates.sort_by(|&a, &b| {
-                (lights[a].pos - vp.camera_pos).length().total_cmp(&(lights[b].pos - vp.camera_pos).length())
-            });
+            // The most significant lights first; one that has slices keeps them against slightly better ones, so that
+            // shadows do not come and go as lights trade places.
+            let holders = self.shadow_holders.entry(vp.gi_view).or_default();
+            let worth = |l: &LightInfo| {
+                let held = l.id.is_some_and(|id| holders.contains(&id));
+                light_clusters::significance(l, vp.camera_pos) * if held { 1.25 } else { 1.0 }
+            };
+            candidates.sort_by(|&a, &b| worth(&lights[b]).total_cmp(&worth(&lights[a])));
+            let mut held = FastSet::default();
             for i in candidates {
                 let need = if lights[i].light_type == 1 { 6 } else { 1 };
                 if slice_count + need > LOCAL_SHADOW_SLICES {
@@ -2347,11 +2382,15 @@ impl Renderer {
                 }
                 lights[i].slice = slice_count as i32;
                 slice_count += need;
+                held.extend(lights[i].id);
             }
+            *holders = held;
             if slice_count > 0 {
-                if self.local_shadow.is_none() {
+                // The map grows with what views ask for: 16 slices are 64 MB.
+                if self.local_shadow.as_ref().is_none_or(|s| s.layers.len() < slice_count) {
+                    let layers = slice_count.next_power_of_two().clamp(16, LOCAL_SHADOW_SLICES);
                     self.local_shadow =
-                        Some(ShadowMap::new(&self.gpu.device, LOCAL_SHADOW_SIZE, LOCAL_SHADOW_SLICES, "local shadows"));
+                        Some(ShadowMap::new(&self.gpu.device, LOCAL_SHADOW_SIZE, layers, "local shadows"));
                 }
                 let layers = self.local_shadow.as_ref().expect("created").layers.clone();
                 const MARGIN: f32 = 1.02; // faces overlap a little so that filtering stays inside them
@@ -2434,38 +2473,86 @@ impl Renderer {
         f.sky_horizon = cb::color(st.sky_horizon);
         f.sky_ground = cb::color(st.sky_ground);
         let atmosphere = self.update_environment(db, scene, vp, &mut lights, &mut f);
-        for (i, l) in lights.iter().enumerate() {
-            if l.light_type == 0 {
-                let to_light = -l.dir.normalize();
-                f.light_pos[i] = [to_light.x, to_light.y, to_light.z, 0.0];
-            } else {
-                f.light_pos[i] = [l.pos.x, l.pos.y, l.pos.z, l.range];
-            }
-            f.light_color[i] = [l.color.r, l.color.g, l.color.b, l.light_type as f32];
-            let d = l.dir.normalize();
-            f.light_dir[i] = [d.x, d.y, d.z, l.cos_half];
+        // Real-time probes see the sun as the view does. Both lists start with the directional lights.
+        for (a, l) in all_lights.iter_mut().zip(&lights).take_while(|(_, l)| l.light_type == 0) {
+            *a = l.clone();
         }
-        f.params = [lights.len() as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / SHADOW_SIZE as f32, 0.0];
-        for s in &mut f.light_shadow {
+        // A row per property of every light: the light buffer has them all, the frame constants the first ones.
+        let mut light_rows: Vec<[f32; 4]> =
+            Vec::with_capacity(lights.len() * light_clusters::LIGHT_ROWS + slice_count * 4);
+        for (i, l) in lights.iter().enumerate() {
+            let d = l.dir.normalize();
+            let pos = if l.light_type == 0 { [-d.x, -d.y, -d.z, 0.0] } else { [l.pos.x, l.pos.y, l.pos.z, l.range] };
+            let mut shadow = [-1.0, 0.0, 0.0, 0.0];
+            let mut soft = [0.0; 4];
+            if i == 0 && do_shadow {
+                shadow[1] = clamp(l.strength, 0.0, 1.0); // strength of the directional shadow
+                soft[0] = l.soft;
+            }
+            if l.slice >= 0 {
+                shadow = [
+                    l.slice as f32,
+                    clamp(l.strength, 0.0, 1.0),
+                    l.texel_per_dist * l.bias,
+                    if l.light_type == 1 { 6.0 } else { 1.0 },
+                ];
+                // Near plane 0.05 and the light's range, as the local shadow maps are drawn.
+                soft = [l.soft, 0.05, l.range, l.texel_per_dist * LOCAL_SHADOW_SIZE as f32 * 0.5];
+            }
+            let scale = 1.0 / (l.cos_inner - l.cos_half).max(1e-3);
+            let cone = [scale, -l.cos_half * scale, if l.inverse_square { 1.0 } else { 0.0 }, 0.0];
+            let rows = [
+                pos,
+                [l.color.r, l.color.g, l.color.b, l.light_type as f32],
+                [d.x, d.y, d.z, l.cos_half],
+                shadow,
+                soft,
+                cone,
+            ];
+            light_rows.extend_from_slice(&rows);
+            if i < cb::MAX_LIGHTS {
+                [
+                    f.light_pos[i],
+                    f.light_color[i],
+                    f.light_dir[i],
+                    f.light_shadow[i],
+                    f.light_soft[i],
+                    f.light_cone[i],
+                ] = rows;
+            }
+        }
+        let directional = lights.iter().filter(|l| l.light_type == 0).count();
+        let visit = if light_clusters::LIGHT_BUFFER { directional } else { lights.len() };
+        f.params = [visit as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / SHADOW_SIZE as f32, 0.0];
+        for s in &mut f.light_shadow[lights.len().min(cb::MAX_LIGHTS)..] {
             s[0] = -1.0;
         }
-        if do_shadow {
-            f.light_shadow[0][1] = clamp(lights[0].strength, 0.0, 1.0); // strength of the directional shadow
-            f.light_soft[0][0] = lights[0].soft;
-        }
-        for (i, l) in lights.iter().enumerate().filter(|(_, l)| l.slice >= 0) {
-            f.light_shadow[i] = [
-                l.slice as f32,
-                clamp(l.strength, 0.0, 1.0),
-                l.texel_per_dist * l.bias,
-                if l.light_type == 1 { 6.0 } else { 1.0 },
-            ];
-            // Near plane 0.05 and the light's range, as the local shadow maps are drawn.
-            f.light_soft[i] = [l.soft, 0.05, l.range, l.texel_per_dist * LOCAL_SHADOW_SIZE as f32 * 0.5];
-        }
         f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
-        for (dst, m) in f.local_shadow_vp.iter_mut().zip(&local_vp).take(slice_count) {
-            *dst = cb::mat(m);
+        let mut light_storage = None;
+        if light_clusters::LIGHT_BUFFER && !lights.is_empty() {
+            f.light_grid[3] = light_rows.len() as f32;
+            for m in local_vp.iter().take(slice_count) {
+                light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
+            }
+            let spheres: Vec<(u32, Vec3, f32)> = lights
+                .iter()
+                .enumerate()
+                .skip(directional)
+                .map(|(i, l)| {
+                    let (c, r) = light_clusters::reach(l);
+                    (i as u32, c, r)
+                })
+                .collect();
+            let grid = self.light_grid.build(&spheres, &vp.view, &vp.proj);
+            (f.light_grid[0], f.light_grid[1]) = (grid[0], grid[1]);
+            f.light_grid[2] = spheres.len() as f32;
+            let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+            let data = bytemuck::cast_slice(&light_rows);
+            light_clusters::GrowingBuffer::write(&mut self.light_data, device, queue, data, "lights");
+            let cells = bytemuck::cast_slice(&self.light_grid.words);
+            light_clusters::GrowingBuffer::write(&mut self.light_cells, device, queue, cells, "light grid");
+            let (d, c) = (self.light_data.as_ref().expect("written"), self.light_cells.as_ref().expect("written"));
+            light_storage = Some([(SRV_BASE + 32, d.id, d.buffer.clone()), (SRV_BASE + 33, c.id, c.buffer.clone())]);
         }
         f.probe_min = probe_cb.probe_min;
         f.probe_max = probe_cb.probe_max;
@@ -2487,7 +2574,7 @@ impl Renderer {
         f.time_params = time_params(vp.time);
         let gi_views = match self.update_gi(db, scene, vp, &mut f) {
             Some(baked) => Some(baked),
-            None => self.update_dynamic_gi(db, scene, vp, &lights, &mut f),
+            None => self.update_dynamic_gi(db, scene, vp, &all_lights, &mut f),
         };
         self.update_lightmaps(db, scene);
         let frame_ref = self.push_cb(&f);
@@ -2500,6 +2587,9 @@ impl Renderer {
         // Bindings every mesh draw shares.
         let shared = |b: Binds| {
             let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler).sam(5, &raw_sampler);
+            if let Some(buffers) = &light_storage {
+                b.storage.extend(buffers.iter().cloned());
+            }
             if let Some(v) = &probe_view {
                 b = b.tex(20, v);
             }
@@ -4985,7 +5075,7 @@ impl Renderer {
             + self
                 .local_shadow
                 .as_ref()
-                .map_or(0, |_| (LOCAL_SHADOW_SIZE * LOCAL_SHADOW_SIZE * 4) as usize * LOCAL_SHADOW_SLICES);
+                .map_or(0, |s| (LOCAL_SHADOW_SIZE * LOCAL_SHADOW_SIZE * 4) as usize * s.layers.len());
         (shadows + self.uniforms.capacity() + self.streams.capacity()) as f64 / (1024.0 * 1024.0)
     }
 

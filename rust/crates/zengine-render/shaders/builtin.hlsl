@@ -832,7 +832,8 @@ float4 PSComposite(FsOut i) : SV_Target {
     if (abs(p5.w) > 0.01) c = HueShift(c, p5.w);
     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
     c = lerp(l.xxx, c, p1.x);
-    c = (c - 0.18) * p1.y + 0.18;
+    // Contrast as a power around middle grey: ratios stay, darks are not pushed below black.
+    if (abs(p1.y - 1.0) > 1e-3) c = 0.18 * pow(max(c, 0.0) / 0.18, max(p1.y, 0.0));
     float2 d = uv - 0.5;
     c *= saturate(1.0 - p0.z * dot(d, d) * 2.5);
     if (p5.y > 0) c += (Hash(uv * p9.xy + p5.z) - 0.5) * p5.y * 0.15;   // film grain
