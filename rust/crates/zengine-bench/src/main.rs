@@ -52,9 +52,11 @@ HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
 #pragma multi_compile _ GLOW_ON
+#pragma multi_compile_instancing
 #include "ZEngine.hlsl"
 struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 V2F vert(ZEngineAttributes v) {
+    ZENGINE_SETUP_INSTANCE(v);
     V2F o;
     o.pos = ZEngineObjectToClip(v.positionOS);
     o.uv = TRANSFORM_TEX(v.uv, _Mask);

@@ -329,11 +329,12 @@ type CustomTextures = Vec<(u32, View, SamplerRef)>;
 /// A custom shader material's frame state for one renderer keyword list (None: the shader cannot be used).
 type CustomVariant = (Vec<String>, Option<Arc<CustomMaterial>>);
 
-/// A shadow caster drawn with its shader's ShadowCaster pass: the pass, the object's constants, the properties and
-/// the textures of its renderer block (None: the material's).
+/// A shadow caster drawn with its shader's ShadowCaster pass: the pass, the object's constants (None: instanced, with
+/// other casters of the same pass, mesh and tint), the properties and the textures of its renderer block (None: the
+/// material's).
 struct CasterDraw {
     material: Arc<CustomMaterial>,
-    object: UniformRef,
+    object: Option<UniformRef>,
     props: UniformRef,
     textures: Option<CustomTextures>,
 }
@@ -637,7 +638,7 @@ pub struct Renderer {
     shaders: ShaderLibrary,
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
     /// This frame's custom shader materials: (material, shader, shadow caster pass) -> per renderer keyword list.
-    custom_frame: FastMap<(usize, usize, bool), Vec<CustomVariant>>,
+    custom_frame: FastMap<(usize, usize, bool, bool), Vec<CustomVariant>>,
     /// This view's shadow casters with a ShadowCaster pass, by draw, and the draws whose shader casts no shadows.
     casters: FastMap<usize, CasterDraw>,
     /// The view's built-in cutout materials that cast shadows, by material.
@@ -1793,7 +1794,24 @@ impl Renderer {
             });
         }
         // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures.
-        for &i in &own {
+        // Instanced ones together: same pass, mesh and tint.
+        let caster_key = |this: &Self, i: usize| {
+            let (c, r) = (&this.casters[&i], &this.draws[i]);
+            let tint = [r.tint.r, r.tint.g, r.tint.b, r.tint.a].map(f32::to_bits);
+            (c.object.is_none(), Arc::as_ptr(&c.material) as usize, r.gpu.id, tint)
+        };
+        own.sort_by_cached_key(|&i| caster_key(self, i));
+        let mut at = 0;
+        while at < own.len() {
+            let i = own[at];
+            let key = caster_key(self, i);
+            let n = if key.0 && !capturing {
+                own[at..].iter().take_while(|&&j| caster_key(self, j) == key).count()
+            } else {
+                1
+            };
+            let run = at..at + n;
+            at += n;
             if !self.capture.record(|| shadow_event(&self.draws[i])) {
                 continue;
             }
@@ -1801,6 +1819,14 @@ impl Renderer {
             let (material, object, props) = (c.material.clone(), c.object, c.props);
             let textures = c.textures.clone();
             let gpu = self.draws[i].gpu.clone();
+            let mut vbs: SmallVec<[(wgpu::Buffer, u64); 3]> = smallvec![(gpu.vb.clone(), 0)];
+            let object = match object {
+                Some(object) => object,
+                None => {
+                    vbs.push(self.push_instances(&own[run.clone()]));
+                    self.push_run_object(i)
+                }
+            };
             let mut binds = Binds::default().cb(0, frame_ref).cb(1, object).cb(2, props);
             for (reg, view, sampler) in textures.as_ref().unwrap_or(&material.textures) {
                 binds = binds.tex(*reg, view).sam(*reg, sampler);
@@ -1813,11 +1839,11 @@ impl Renderer {
                     pipeline: pipeline.clone(),
                     bind_group,
                     offsets,
-                    vbs: smallvec![(gpu.vb.clone(), 0)],
+                    vbs: vbs.clone(),
                     ib: Some(gpu.ib.clone()),
                     count: gpu.index_count,
                     first: 0,
-                    instances: 0..1,
+                    instances: 0..n as u32,
                     scissor: None,
                 });
             }
@@ -2677,14 +2703,15 @@ impl Renderer {
                 }
             }
             if let Some(shader) = &it.shader
-                && n == 1
                 && this.draws[it.rec].skin.is_none()
                 && !overdraw
                 && !overlay
                 && draw_mode != DrawMode::Wireframe
-                && this.prepare_custom(db, shader, &it.mat, it.rec, main_format, &shared, out)
             {
-                return;
+                let run: SmallVec<[usize; 16]> = items[at..at + n].iter().map(|it| it.rec).collect();
+                if this.prepare_custom(db, shader, &it.mat, &run, main_format, &shared, out) {
+                    return;
+                }
             }
             let r = &this.draws[it.rec];
             let (mut gpu, tint, receive, world, normal, tris, go) =
@@ -2854,11 +2881,22 @@ impl Renderer {
                 if let (Some(x), Some(y)) = (&ra.instances, &rb.instances) {
                     return !this.capture.capturing && x.batch == y.batch; // chunks of one batch: its runs
                 }
+                // Custom shaders: those that declare instancing, without a renderer's own properties.
+                let shaders = match (&a.shader, &b.shader) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => {
+                        Arc::ptr_eq(x, y)
+                            && x.instanced_forward()
+                            && ra.block.is_none()
+                            && rb.block.is_none()
+                            && ra.keywords == rb.keywords
+                    }
+                    _ => false,
+                };
                 !this.capture.capturing
+                    && shaders
                     && ra.instances.is_none()
                     && rb.instances.is_none()
-                    && a.shader.is_none()
-                    && b.shader.is_none()
                     && ra.skin.is_none()
                     && rb.skin.is_none()
                     && !this.lod.fade.contains_key(&ra.go)
@@ -3630,6 +3668,7 @@ impl Renderer {
         mat: &Material,
         keywords: &[String],
         color: Option<wgpu::TextureFormat>,
+        instanced: bool,
     ) -> Option<Arc<CustomMaterial>> {
         let indices: Vec<usize> = match color {
             Some(_) => s.forward_passes().map(|(i, _)| i).collect(),
@@ -3658,10 +3697,17 @@ impl Renderer {
             if !self.supports_virtual_textures() && s.properties.iter().any(|p| p.virtual_texture) {
                 active.push("ZE_VT_FALLBACK".into());
             }
+            if instanced {
+                active.push(custom::INSTANCING.into());
+            }
             let cp = self.custom_program(db, &mat.shader, s, i, &active)?;
             let p = &s.passes[i];
             let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };
-            let mut key = PipelineKey::new(&cp.program, VertexKind::MeshMapped(cp.inputs), color, Some(depth));
+            let vertex = match cp.instance.filter(|_| instanced) {
+                Some(rows) => VertexKind::MeshMappedInstanced(cp.inputs, rows),
+                None => VertexKind::MeshMapped(cp.inputs),
+            };
+            let mut key = PipelineKey::new(&cp.program, vertex, color, Some(depth));
             key.cull = match p.cull {
                 0 => None,
                 1 => Some(wgpu::Face::Front),
@@ -3723,8 +3769,9 @@ impl Renderer {
         mat: &Arc<Material>,
         rec: usize,
         color: Option<wgpu::TextureFormat>,
+        instanced: bool,
     ) -> Option<Arc<CustomMaterial>> {
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, color.is_none());
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, color.is_none(), instanced);
         let keywords = &self.draws[rec].keywords;
         let cached =
             self.custom_frame.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)).map(|e| e.1.clone());
@@ -3732,7 +3779,7 @@ impl Renderer {
             Some(c) => c,
             None => {
                 let keywords = keywords.clone();
-                let c = self.custom_material(db, s, mat, &keywords, color);
+                let c = self.custom_material(db, s, mat, &keywords, color, instanced);
                 self.custom_frame.entry(key).or_default().push((keywords, c.clone()));
                 c
             }
@@ -3766,6 +3813,25 @@ impl Renderer {
             }
             None => (obj_ref, cm.props, None),
         }
+    }
+
+    /// The instance stream of records `recs`, for this frame.
+    fn push_instances(&mut self, recs: &[usize]) -> (wgpu::Buffer, u64) {
+        let mut inst = std::mem::take(&mut self.shadow_instances);
+        inst.clear();
+        inst.extend(recs.iter().map(|&i| InstanceData::new(&self.draws[i].world, Some(&self.draws[i].normal))));
+        let stream = self.push_stream(bytemuck::cast_slice(&inst));
+        self.shadow_instances = inst;
+        stream
+    }
+
+    /// The object constants an instanced run of custom shader draws shares (`rec`: one of them).
+    fn push_run_object(&mut self, rec: usize) -> UniformRef {
+        let r = &self.draws[rec];
+        let mut o = ObjectCb::zeroed();
+        o.tint = cb::color(r.tint);
+        o.lod_fade = [1.0, 0.0, if r.receive_shadows { 0.0 } else { 1.0 }, 0.0];
+        self.push_cb(&o)
     }
 
     /// What a shadow map binds for the built-in cutout material `mat`, once per view.
@@ -3830,9 +3896,16 @@ impl Renderer {
             if skinned || s.shadow_caster().is_none() {
                 continue;
             }
-            let Some(material) = self.frame_custom_material(db, &s, &mat, i, None) else { continue };
-            let (object, props, textures) = self.custom_object(db, &s, &mat, i, &material);
-            self.casters.insert(i, CasterDraw { material, object, props, textures });
+            let instanced = self.draws[i].block.is_none() && s.shadow_caster().is_some_and(|(_, p)| p.instancing);
+            let Some(material) = self.frame_custom_material(db, &s, &mat, i, None, instanced) else { continue };
+            let caster = if instanced {
+                let props = material.props;
+                CasterDraw { material, object: None, props, textures: None }
+            } else {
+                let (object, props, textures) = self.custom_object(db, &s, &mat, i, &material);
+                CasterDraw { material, object: Some(object), props, textures }
+            };
+            self.casters.insert(i, caster);
         }
     }
 
@@ -3926,14 +3999,23 @@ impl Renderer {
         db: &mut AssetDatabase,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        rec: usize,
+        run: &[usize],
         color: wgpu::TextureFormat,
         shared: &dyn Fn(Binds) -> Binds,
         out: &mut Vec<Prepared>,
     ) -> bool {
-        let Some(cm) = self.frame_custom_material(db, s, mat, rec, Some(color)) else { return false };
+        let rec = run[0];
+        let n = run.len();
+        let instanced = n > 1;
+        let Some(cm) = self.frame_custom_material(db, s, mat, rec, Some(color), instanced) else { return false };
         let (gpu, tris) = (self.draws[rec].gpu.clone(), (self.draws[rec].mesh.indices.len() / 3) as i32);
-        let (obj_ref, props_ref, own_textures) = self.custom_object(db, s, mat, rec, &cm);
+        let mut vbs: SmallVec<[(wgpu::Buffer, u64); 3]> = smallvec![(gpu.vb.clone(), 0)];
+        let (obj_ref, props_ref, own_textures) = if instanced {
+            vbs.push(self.push_instances(run));
+            (self.push_run_object(rec), cm.props, None)
+        } else {
+            self.custom_object(db, s, mat, rec, &cm)
+        };
         let mut binds = shared(Binds::default())
             .cb(1, obj_ref)
             .cb(2, props_ref)
@@ -3962,17 +4044,17 @@ impl Renderer {
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
-                vbs: smallvec![(gpu.vb.clone(), 0)],
+                vbs: vbs.clone(),
                 ib: Some(gpu.ib.clone()),
                 count: gpu.index_count,
                 first: 0,
-                instances: 0..1,
+                instances: 0..n as u32,
                 scissor: None,
             });
             self.stats.draw_calls += 1;
-            self.stats.triangles += tris;
+            self.stats.triangles += tris * n as i32;
         }
-        self.stats.objects += 1;
+        self.stats.objects += n as i32;
         true
     }
 
