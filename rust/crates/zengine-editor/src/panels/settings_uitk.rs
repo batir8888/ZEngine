@@ -1509,6 +1509,15 @@ impl EditorApp {
         color!("Ambient colour", ambient);
         range!("Ambient intensity", ambient_intensity, 0.0, 3.0);
         f.choice(
+            "Light falloff",
+            |_| vec!["Linear (old scenes)".into(), "Inverse square".into()],
+            |a| a.scene().settings.light_falloff,
+            move |a, i| {
+                a.scene_mut().settings.light_falloff = i;
+                changed(a);
+            },
+        );
+        f.choice(
             "Environment",
             |_| vec!["Atmosphere".into(), "Colours".into()],
             |a| a.scene().settings.environment,

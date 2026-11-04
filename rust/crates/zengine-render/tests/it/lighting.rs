@@ -86,6 +86,7 @@ fn at(px: &[u8], x: f32, y: f32) -> i32 {
 fn shadow_scene(rig: &Rig, light_type: i32, shadows: bool, wall_receives: bool, shadow_strength: Option<f32>) -> Scene {
     let mut sc = Scene::new();
     sc.settings.ambient = Color::BLACK;
+    sc.settings.light_falloff = 0; // the light stays bright over the distances here
     let wall = sc.create("Wall", None);
     let id = sc.add_component(wall, "MeshRenderer").unwrap();
     {

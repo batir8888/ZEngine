@@ -137,6 +137,9 @@ pub struct RtLight {
     pub color: Rgb,
     pub range: f32,
     pub cos_half: f32,
+    pub cos_inner: f32,
+    /// By the inverse square of the distance (`SceneSettings::light_falloff`).
+    pub inverse_square: bool,
     pub shadows: bool,
 }
 
@@ -719,6 +722,9 @@ fn light_change(a: &RtLight, b: &RtLight) -> LightChange {
         // Half a degree and ten, as one minus their cosines.
         change = change.max(of(1.0 - a.direction.dot(b.direction), 4e-5, 0.015));
     }
+    if a.inverse_square != b.inverse_square {
+        return LightChange::Large;
+    }
     if a.kind != 0 {
         let range = a.range.max(b.range).max(1e-3);
         change = change.max(of((a.position - b.position).length() / range, 0.005, 0.25));
@@ -726,6 +732,7 @@ fn light_change(a: &RtLight, b: &RtLight) -> LightChange {
     }
     if a.kind == 2 {
         change = change.max(of((a.cos_half - b.cos_half).abs(), 0.002, 0.05));
+        change = change.max(of((a.cos_inner - b.cos_inner).abs(), 0.002, 0.05));
     }
     change
 }
@@ -1564,11 +1571,9 @@ impl RealtimeGi {
             let d = l.position - p;
             let dist = d.length();
             let to = d * (1.0 / dist.max(1e-4));
-            let mut att = (1.0 - dist / l.range.max(1e-3)).clamp(0.0, 1.0);
-            att *= att;
+            let mut att = crate::light_falloff(l.inverse_square, dist, l.range);
             if l.kind == 2 {
-                let t = (((-to).dot(l.direction) - l.cos_half) / 0.08).clamp(0.0, 1.0);
-                att *= t * t * (3.0 - 2.0 * t);
+                att *= crate::spot_edge((-to).dot(l.direction), l.cos_half, l.cos_inner);
             }
             (to, dist, att)
         };

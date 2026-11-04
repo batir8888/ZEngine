@@ -109,6 +109,9 @@ pub struct SceneSettings {
     /// Where sky and ambient light come from under the project's Automatic lighting: 0 an atmosphere over the
     /// directional light (or the panorama), 1 the colours of these settings.
     pub environment: i32,
+    /// How point and spot lights fade with distance: 0 `(1 - d/r)^2` (scenes from before the setting), 1 by the inverse
+    /// square of the distance, ending smoothly at the range: `(1 - (d/r)^4)^2 / d^2`, as Unity's URP.
+    pub light_falloff: i32,
     /// Equirectangular panorama (texture asset reference), empty = gradient sky.
     pub sky_texture: String,
     pub sky_exposure: f32,
@@ -133,6 +136,7 @@ impl Default for SceneSettings {
             sky_ground: Color::rgba(0.25, 0.24, 0.23, 1.0),
             ambient_intensity: 1.0,
             environment: 0,
+            light_falloff: 1,
             sky_texture: String::new(),
             sky_exposure: 1.0,
             fog_mode: 0,

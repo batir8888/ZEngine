@@ -219,6 +219,8 @@ fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
             color: [l.color.r, l.color.g, l.color.b],
             range: l.range,
             cos_half: l.cos_half,
+            cos_inner: l.cos_inner,
+            inverse_square: l.inverse_square,
             shadows: l.shadows,
         })
         .collect()

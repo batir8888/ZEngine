@@ -59,7 +59,11 @@ struct Light {
     shadows: u32,
     area: vec2<f32>,
     mode: u32,
-    pad: u32,
+    inverse_square: u32,
+    cos_inner: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 struct Unit {
@@ -238,11 +242,18 @@ fn light_from(l: Light, p: vec3<f32>, n: vec3<f32>, origin: vec3<f32>, to_sun: v
         let d = origin - p;
         dist = length(d);
         to_light = d * (1.0 / max(dist, 1e-4));
-        att = clamp(1.0 - dist / max(l.range, 1e-3), 0.0, 1.0);
-        att *= att;
+        let r = max(l.range, 1e-3);
+        if (l.inverse_square != 0u) {
+            let q = dist * dist / (r * r);
+            let w = clamp(1.0 - q * q, 0.0, 1.0);
+            att = w * w / max(dist * dist, 1e-4);
+        } else {
+            att = clamp(1.0 - dist / r, 0.0, 1.0);
+            att *= att;
+        }
         if (l.kind == 2) {
-            let t = clamp((dot(-to_light, l.direction) - l.cos_half) / 0.08, 0.0, 1.0);
-            att *= t * t * (3.0 - 2.0 * t);
+            let t = clamp((dot(-to_light, l.direction) - l.cos_half) / max(l.cos_inner - l.cos_half, 1e-3), 0.0, 1.0);
+            att *= t * t;
         }
         if (l.kind >= 3) {
             att *= max(dot(-to_light, l.direction), 0.0); // area lights light one side, by the cosine

@@ -125,6 +125,7 @@ impl SceneSerializer {
         st.insert("skyGround".into(), color_to_json(s.sky_ground));
         st.insert("ambientIntensity".into(), s.ambient_intensity.into());
         st.insert("environment".into(), s.environment.into());
+        st.insert("lightFalloff".into(), s.light_falloff.into());
         if !s.sky_texture.is_empty() {
             st.insert("skyTexture".into(), s.sky_texture.clone().into());
         }
@@ -209,6 +210,8 @@ impl SceneSerializer {
             let chosen = (st.ambient, st.sky_top, st.sky_horizon, st.sky_ground)
                 != (stock.ambient, stock.sky_top, stock.sky_horizon, stock.sky_ground);
             st.environment = get_i32(s, "environment", if chosen { 1 } else { 0 });
+            // Scenes from before the setting keep their look.
+            st.light_falloff = get_i32(s, "lightFalloff", 0);
             st.sky_texture = get_str(s, "skyTexture", "");
             st.sky_exposure = get_f32(s, "skyExposure", 1.0);
             st.fog_mode = get_i32(s, "fogMode", 0);

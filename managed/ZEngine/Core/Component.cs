@@ -292,6 +292,8 @@ namespace ZEngine
         public float intensity { get => Native.GetFloat(id, "intensity", 1f); set => Native.SetFloat(id, "intensity", value); }
         public float range { get => Native.GetFloat(id, "range", 10f); set => Native.SetFloat(id, "range", value); }
         public float spotAngle { get => Native.GetFloat(id, "spotAngle", 40f); set => Native.SetFloat(id, "spotAngle", value); }
+        // Full angle at full strength, from there the light fades to spotAngle. Negative: 70 % of spotAngle.
+        public float innerSpotAngle { get => Native.GetFloat(id, "innerSpotAngle", -1f); set => Native.SetFloat(id, "innerSpotAngle", value); }
         public bool shadows { get => Native.GetBool(id, "shadows", true); set => Native.SetBool(id, "shadows", value); }
         // 0 = the light casts no visible shadow .. 1 = fully dark.
         public float shadowStrength { get => Native.GetFloat(id, "shadowStrength", 1f); set => Native.SetFloat(id, "shadowStrength", value); }

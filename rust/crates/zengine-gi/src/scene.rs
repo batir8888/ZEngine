@@ -77,6 +77,9 @@ pub struct BakeLight {
     pub color: Rgb,
     pub range: f32,
     pub cos_half: f32,
+    pub cos_inner: f32,
+    /// By the inverse square of the distance (`SceneSettings::light_falloff`).
+    pub inverse_square: bool,
     pub shadows: bool,
     pub mode: LightMode,
 }
@@ -187,7 +190,9 @@ impl BakeScene {
                 },
                 color: [l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity],
                 range: l.range,
-                cos_half: (l.spot_angle * 0.5 * DEG2RAD).cos(),
+                cos_half: l.spot_cosines().0,
+                cos_inner: l.spot_cosines().1,
+                inverse_square: scene.settings.light_falloff == 1,
                 shadows: l.shadows,
                 mode: light_mode(l),
             });
