@@ -3,9 +3,10 @@
 //!
 //! `cargo run --release -p zengine-render --example lighting_lab -- <out dir> [width height] [mode]`
 //! writes `<scene>-<mode>.png` per scene and prints the median GPU milliseconds of every pass.
-//! Modes: `default` (what a scene gets by itself), `probes` (that without its screen-space pass), `off` (no image
-//! effects), `post` (image effects without global illumination), `gi-low`, `gi` (SSRTGI Low, Medium), `gi-dark` (SSRTGI
-//! Medium without any ambient light). A last argument `frames` also writes raw frames for measuring noise from outside.
+//! Modes: `default` (what a scene gets by itself), `no-ssr` (that without reflections), `probes` (that without its
+//! screen-space passes), `off` (no image effects), `post` (image effects without global illumination), `gi-low`, `gi`
+//! (SSRTGI Low, Medium), `gi-dark` (SSRTGI Medium without any ambient light). A last argument `frames` also writes raw
+//! frames for measuring noise from outside.
 //!
 //! Mode `dynamic` measures light on the move instead of a still picture: how soon it stands in a new scene, how soon it
 //! follows a door that opens, how far probes get per second and what a frame costs while they work.
@@ -13,11 +14,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zengine_assets::{AssetDatabase, Material};
-use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
+use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
-use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components, resolve_camera_post};
+use zengine_scene::{InstanceBatch, Scene};
 
 const WARMUP: u32 = 180;
 const MEASURED: u32 = 120;
@@ -37,6 +38,29 @@ fn database() -> AssetDatabase {
     lit("lab:gold", Color::rgba(1.0, 0.77, 0.34, 1.0), 1.0, 0.2);
     lit("lab:steel", Color::rgba(0.62, 0.62, 0.64, 1.0), 1.0, 0.45);
     lit("lab:plastic", Color::rgba(0.85, 0.85, 0.85, 1.0), 0.0, 0.15);
+    lit("lab:polished", Color::rgba(0.25, 0.25, 0.27, 1.0), 0.0, 0.08);
+    // Leaves: a texture with holes, in rays as on screen.
+    let (mut rgba, size) = (Vec::new(), 32usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (u, v) = (x as f32 / size as f32 - 0.5, y as f32 / size as f32 - 0.5);
+            let inside = (u * 9.0).sin() * (v * 11.0).cos() + (u * 23.0 + v * 17.0).sin() * 0.5 > 0.2;
+            rgba.extend_from_slice(&[52, 110, 38, if inside { 255 } else { 0 }]);
+        }
+    }
+    let leaves = Texture { width: size as i32, height: size as i32, srgb: true, rgba, ..Default::default() };
+    db.register_transient_texture("lab:leaves", Some(Arc::new(leaves)));
+    let foliage = Material {
+        color: Color::WHITE,
+        roughness: 0.8,
+        blend_mode: 1,
+        cutoff: 0.5,
+        double_sided: true,
+        albedo_map: "lab:leaves".into(),
+        tiling: Vec2::new(3.0, 3.0),
+        ..Default::default()
+    };
+    db.register_transient_material("lab:foliage", Some(Arc::new(foliage)));
     db
 }
 
@@ -109,6 +133,52 @@ fn yard() -> (Scene, Vec3, Vec3) {
     cube(&mut s, "lab:green", [-1.0, 0.0, 8.0], [1.0, 2.0, 10.0]);
     sun(&mut s, 42.0, 35.0, 1.0);
     (s, Vec3::new(0.0, 1.8, -9.0), Vec3::new(0.0, 1.5, 6.0))
+}
+
+/// A polished floor between columns: what reflections cost when most of the screen shows them.
+fn hall() -> (Scene, Vec3, Vec3) {
+    let mut s = Scene::new();
+    cube(&mut s, "lab:polished", [-12.0, -1.0, -20.0], [12.0, 0.0, 30.0]);
+    for i in 0..8 {
+        let z = i as f32 * 5.0 - 10.0;
+        let colour = ["lab:red", "lab:white", "lab:blue", "lab:green"][i % 4];
+        cube(&mut s, colour, [-7.0, 0.0, z], [-6.0, 6.0, z + 1.0]);
+        cube(&mut s, colour, [6.0, 0.0, z], [7.0, 6.0, z + 1.0]);
+    }
+    object(&mut s, "builtin:Sphere", "lab:gold", Vec3::new(0.0, 1.0, 6.0), Vec3::new(2.0, 2.0, 2.0));
+    sun(&mut s, 42.0, 35.0, 1.0);
+    (s, Vec3::new(0.0, 1.8, -12.0), Vec3::new(0.0, 0.6, 6.0))
+}
+
+/// Sun under a canopy of alpha tested instances: what is under it gets light through the holes, and no walls are made.
+fn canopy() -> (Scene, Vec3, Vec3) {
+    let mut s = Scene::new();
+    cube(&mut s, "lab:ground", [-40.0, -1.0, -40.0], [40.0, 0.0, 40.0]);
+    for z in [-6.0f32, 2.0, 10.0] {
+        cube(&mut s, "lab:steel", [-6.5, 0.0, z], [-6.0, 4.0, z + 0.5]);
+        cube(&mut s, "lab:steel", [6.0, 0.0, z], [6.5, 4.0, z + 0.5]);
+    }
+    object(&mut s, "builtin:Sphere", "lab:plastic", Vec3::new(0.0, 0.75, 3.0), Vec3::new(1.5, 1.5, 1.5));
+    let mut matrices = Vec::new();
+    for layer in 0..2 {
+        for x in -3..=3 {
+            for z in -3..=4 {
+                let centre = Vec3::new(x as f32 * 2.5, 4.1 + layer as f32 * 0.5, z as f32 * 2.5);
+                let turn = Quat::euler(Vec3::new(0.0, (x * 37 + z * 13 + layer * 53) as f32, 0.0));
+                matrices.push(Mat4::trs(centre, turn, Vec3::new(2.0, 0.02, 2.0)));
+            }
+        }
+    }
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "lab:foliage".into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    }]);
+    sun(&mut s, 60.0, 35.0, 1.0);
+    (s, Vec3::new(0.0, 1.7, -9.0), Vec3::new(0.0, 1.2, 4.0))
 }
 
 /// Where the door of `door_room` turns, at the wall's outer face.
@@ -326,7 +396,8 @@ fn main() {
         dynamic(&mut r, &mut db, &mut rt, width, height);
         return;
     }
-    for (name, (mut scene, eye, target)) in [("room", room()), ("yard", yard())] {
+    for (name, (mut scene, eye, target)) in [("room", room()), ("yard", yard()), ("hall", hall()), ("canopy", canopy())]
+    {
         let mut vp = ViewParams {
             camera_pos: eye,
             view: Mat4::look_at_lh(eye, target, Vec3::UP),
@@ -335,13 +406,14 @@ fn main() {
             history: 1,
             ..Default::default()
         };
-        vp.auto_lighting = mode == "default" || mode == "probes";
+        vp.auto_lighting = mode == "default" || mode == "probes" || mode == "no-ssr";
         vp.gi_view = 1;
         vp.fxaa = vp.auto_lighting;
         vp.post = resolve_camera_post(&scene, None, eye, vp.auto_lighting);
         match mode.as_str() {
             "off" => vp.post.enabled = false,
-            "probes" => (vp.post.ssrtgi, vp.post.ssao) = (false, false),
+            "probes" => (vp.post.ssrtgi, vp.post.ssao, vp.post.ssr) = (false, false, false),
+            "no-ssr" => vp.post.ssr = false,
             "post" => vp.post.enabled = true,
             "gi" | "gi-low" | "gi-dark" => {
                 vp.post.enabled = true;
