@@ -1,6 +1,6 @@
 # Usage: scripts/players.ps1 -Rid linux-x64|win-x64|web [-Prefix <folder>] [-Config Release|Debug]
 # Lays out <Prefix>/players/<rid>/ (default: dist/players/<rid>/): what the editor needs to build games for that OS
-# from this one (see "Сборка под другую ОС" in README.md):
+# from this one (see "Сборка игр под другую ОС" in docs/BUILD.md):
 #   zengine-player(.exe)   the player of that OS
 #   dotnet/                its .NET runtime (Microsoft.NETCore.App.Runtime.<rid> from NuGet, laid out like an
 #                          installation: host/fxr/<version>/, shared/Microsoft.NETCore.App/<version>/)
