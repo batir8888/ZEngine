@@ -270,6 +270,8 @@ struct Programs {
     mesh_lm_g: Arc<Program>,
     shadow_inst: Arc<Program>,
     shadow_skinned: Arc<Program>,
+    shadow_cutout_inst: Arc<Program>,
+    shadow_cutout_skinned: Arc<Program>,
     sky: Arc<Program>,
     line: Arc<Program>,
     particle: Arc<Program>,
@@ -334,6 +336,13 @@ struct CasterDraw {
     object: UniformRef,
     props: UniformRef,
     textures: Option<CustomTextures>,
+}
+
+/// What a shadow map binds for a built-in cutout material.
+struct CutoutCaster {
+    material: UniformRef,
+    albedo: View,
+    sampler: SamplerRef,
 }
 
 /// A SpriteRenderer's sprite reference and its texture.
@@ -631,6 +640,8 @@ pub struct Renderer {
     custom_frame: FastMap<(usize, usize, bool), Vec<CustomVariant>>,
     /// This view's shadow casters with a ShadowCaster pass, by draw, and the draws whose shader casts no shadows.
     casters: FastMap<usize, CasterDraw>,
+    /// The view's built-in cutout materials that cast shadows, by material.
+    cutouts: FastMap<usize, CutoutCaster>,
     no_shadow: FastSet<usize>,
     /// The view's time (shader `_Time`), for the shadow passes.
     view_time: f32,
@@ -843,7 +854,7 @@ fn ensure_target(
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 34] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 35] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -857,6 +868,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 34] = [
     ("PSMesh", Stage::Fragment),
     ("PSMeshG", Stage::Fragment),
     ("PSMeshGI", Stage::Fragment),
+    ("PSShadowCutout", Stage::Fragment),
     ("PSSky", Stage::Fragment),
     ("PSLine", Stage::Fragment),
     ("PSParticle", Stage::Fragment),
@@ -913,6 +925,8 @@ impl Renderer {
             mesh_lm_gi: prog("Mesh (lightmapped) + GI targets", "VSMeshLM", Some("PSMeshGI"))?,
             shadow_skinned: prog("Shadow (skinned)", "VSSkinned", None)?,
             shadow_inst: prog("Shadow (instanced)", "VSMeshInst", None)?,
+            shadow_cutout_inst: prog("Shadow (cutout, instanced)", "VSMeshInst", Some("PSShadowCutout"))?,
+            shadow_cutout_skinned: prog("Shadow (cutout, skinned)", "VSSkinned", Some("PSShadowCutout"))?,
             sky: prog("Sky", "VSSky", Some("PSSky"))?,
             line: prog("Line", "VSLine", Some("PSLine"))?,
             particle: prog("Particle", "VSParticle", Some("PSParticle"))?,
@@ -974,6 +988,7 @@ impl Renderer {
             custom: HashMap::new(),
             custom_frame: FastMap::default(),
             casters: FastMap::default(),
+            cutouts: FastMap::default(),
             no_shadow: FastSet::default(),
             view_time: 0.0,
             shader_errors: HashMap::new(),
@@ -1601,10 +1616,17 @@ impl Renderer {
             (std::mem::take(&mut self.shadow_batch), std::mem::take(&mut self.shadow_skinned));
         batch.clear();
         skinned.clear();
-        let (mut own, mut chunks) = (Vec::new(), Vec::new());
+        let (mut own, mut chunks, mut cutouts) = (Vec::new(), Vec::new(), Vec::new());
         for &i in casters.unwrap_or(&self.frame_draws) {
             if visible(i) {
-                if self.draws[i].instances.is_some() {
+                let cutout = !self.cutouts.is_empty()
+                    && self.draws[i]
+                        .mat
+                        .as_ref()
+                        .is_some_and(|m| self.cutouts.contains_key(&(Arc::as_ptr(m) as usize)));
+                if cutout {
+                    cutouts.push(i)
+                } else if self.draws[i].instances.is_some() {
                     chunks.push(i)
                 } else if self.draws[i].skin.is_some() {
                     skinned.push(i)
@@ -1782,6 +1804,10 @@ impl Renderer {
                 });
             }
         }
+        if capturing {
+            cutouts.retain(|&i| self.capture.record(|| shadow_event(&self.draws[i])));
+        }
+        self.cutout_shadow_draws(frame_ref, &mut cutouts, &mut draws);
         let timing = self.pass_timing(track);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
@@ -1799,6 +1825,125 @@ impl Renderer {
         draws.clear();
         self.shadow_draws = draws;
         (self.shadow_batch, self.shadow_skinned, self.shadow_keyed) = (batch, skinned, keyed);
+    }
+
+    /// The draws of built-in cutout casters `recs` into a shadow map, per material and alpha of the tint (what the
+    /// pixels are dropped by) and instanced per mesh like the others.
+    fn cutout_shadow_draws(&mut self, frame_ref: UniformRef, recs: &mut [usize], draws: &mut Vec<Prepared>) {
+        let capturing = self.capture.capturing;
+        let group_of = |r: &DrawRec| (r.mat.as_ref().map_or(0, |m| Arc::as_ptr(m) as usize), r.tint.a.to_bits());
+        recs.sort_by_key(|&i| (group_of(&self.draws[i]), self.draws[i].gpu.id));
+        let mut start = 0;
+        while start < recs.len() {
+            let group = group_of(&self.draws[recs[start]]);
+            let n = recs[start..].iter().take_while(|&&i| group_of(&self.draws[i]) == group).count();
+            let mine = &recs[start..start + n];
+            start += n;
+            let double_sided = self.draws[mine[0]].mat.as_ref().is_some_and(|m| m.double_sided);
+            let c = &self.cutouts[&group.0];
+            let (material, albedo, sampler) = (c.material, c.albedo.clone(), c.sampler.clone());
+            let mut o = ObjectCb::zeroed();
+            o.world = cb::mat(&Mat4::IDENTITY);
+            o.tint = cb::color(self.draws[mine[0]].tint);
+            let object = self.push_cb(&o);
+            let binds =
+                || Binds::default().cb(0, frame_ref).cb(1, object).cb(2, material).tex(0, &albedo).sam(0, &sampler);
+            let pipeline = |this: &mut Self, program: &Arc<Program>, vertex| {
+                let mut key = PipelineKey::new(program, vertex, None, Some(SHADOW_FORMAT));
+                key.depth_bias = SHADOW_BIAS;
+                key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
+                key.depth_only_fragment = true;
+                if double_sided {
+                    key.cull = None;
+                }
+                this.pipeline(program, &key)
+            };
+            let of = |this: &Self, chunk: bool, skin: bool| -> Vec<usize> {
+                let kind = |r: &DrawRec| r.instances.is_some() == chunk && r.skin.is_some() == skin;
+                mine.iter().copied().filter(|&i| kind(&this.draws[i])).collect()
+            };
+            let (plain, chunks, skinned) = (of(self, false, false), of(self, true, false), of(self, false, true));
+            if !plain.is_empty() || !chunks.is_empty() {
+                let program = self.programs.shadow_cutout_inst.clone();
+                let pipeline = pipeline(self, &program, VertexKind::MeshInstanced);
+                let (bind_group, offsets) = self.bind(&program, &binds());
+                if !plain.is_empty() {
+                    let mut inst = std::mem::take(&mut self.shadow_instances);
+                    inst.clear();
+                    inst.extend(plain.iter().map(|&i| InstanceData::new(&self.draws[i].world, None)));
+                    let (ivb, ioff) = self.push_stream(bytemuck::cast_slice(&inst));
+                    self.shadow_instances = inst;
+                    let mut i = 0;
+                    while i < plain.len() {
+                        let g = self.draws[plain[i]].gpu.clone();
+                        let n = if capturing {
+                            1
+                        } else {
+                            plain[i..].iter().take_while(|&&k| self.draws[k].gpu.id == g.id).count()
+                        };
+                        draws.push(Prepared {
+                            stencil: 0,
+                            pipeline: pipeline.clone(),
+                            bind_group: bind_group.clone(),
+                            offsets: offsets.clone(),
+                            vbs: smallvec![
+                                (g.vb.clone(), 0),
+                                (ivb.clone(), ioff + (i * std::mem::size_of::<InstanceData>()) as u64)
+                            ],
+                            ib: Some(g.ib.clone()),
+                            count: g.index_count,
+                            first: 0,
+                            instances: 0..n as u32,
+                            scissor: None,
+                        });
+                        i += n;
+                    }
+                }
+                let mut runs = Vec::new();
+                for chunk in chunks.chunks(if capturing { 1 } else { chunks.len().max(1) }) {
+                    self.draws.chunk_runs(chunk.iter().copied(), &mut runs);
+                    for &(rec, first, count) in &runs {
+                        let r = &self.draws[rec];
+                        let (g, buffer) = (&r.gpu, &r.instances.as_ref().expect("chunk").buffer);
+                        draws.push(Prepared {
+                            stencil: 0,
+                            pipeline: pipeline.clone(),
+                            bind_group: bind_group.clone(),
+                            offsets: offsets.clone(),
+                            vbs: smallvec![
+                                (g.vb.clone(), 0),
+                                (buffer.clone(), first as u64 * std::mem::size_of::<InstanceData>() as u64)
+                            ],
+                            ib: Some(g.ib.clone()),
+                            count: g.index_count,
+                            first: 0,
+                            instances: 0..count,
+                            scissor: None,
+                        });
+                    }
+                }
+            }
+            if !skinned.is_empty() {
+                let program = self.programs.shadow_cutout_skinned.clone();
+                let pipeline = pipeline(self, &program, VertexKind::Skinned);
+                for &i in &skinned {
+                    let (gpu, bones) = (self.draws[i].gpu.clone(), self.draws[i].skin.expect("skinned"));
+                    let (bind_group, offsets) = self.bind(&program, &binds().cb(4, bones));
+                    draws.push(Prepared {
+                        stencil: 0,
+                        pipeline: pipeline.clone(),
+                        bind_group,
+                        offsets,
+                        vbs: smallvec![(gpu.vb.clone(), 0), (gpu.skin_vb.clone().expect("skin buffer"), 0)],
+                        ib: Some(gpu.ib.clone()),
+                        count: gpu.index_count,
+                        first: 0,
+                        instances: 0..1,
+                        scissor: None,
+                    });
+                }
+            }
+        }
     }
 
     /// Directional light cascades for this view: renders them and fills the cascade constants of `f`.
@@ -3615,11 +3760,35 @@ impl Renderer {
         }
     }
 
-    /// The view's shadow casters whose shaders have a ShadowCaster pass (skinned ones keep the built-in caster), and
-    /// those whose shaders cast no shadows (neither a ShadowCaster pass nor a Fallback).
+    /// What a shadow map binds for the built-in cutout material `mat`, once per view.
+    fn prepare_cutout_caster(&mut self, db: &mut AssetDatabase, mat: &Arc<Material>) {
+        let key = Arc::as_ptr(mat) as usize;
+        if self.cutouts.contains_key(&key) {
+            return;
+        }
+        let mut m = MaterialCb::zeroed();
+        m.color = cb::color(mat.color);
+        m.tiling = [mat.tiling.x, mat.tiling.y, 0.0, 0.0];
+        m.misc2 = [mat.blend_mode as f32, mat.cutoff, 0.0, 0.0];
+        let (mut albedo, mut sampler) = (self.fallbacks.white.clone(), self.samplers.linear.clone());
+        if !mat.albedo_map.is_empty()
+            && let Some(t) = db.load_texture(&mat.albedo_map)
+            && let Some(g) = self.gpu_texture(&t)
+        {
+            albedo = g.view.clone();
+            m.misc[3] = 1.0;
+            sampler = self.samplers.for_texture(&self.gpu.device, &t);
+        }
+        let material = self.push_cb(&m);
+        self.cutouts.insert(key, CutoutCaster { material, albedo, sampler });
+    }
+
+    /// The view's shadow casters whose shaders have a ShadowCaster pass (skinned ones keep the built-in caster), those
+    /// whose shaders cast no shadows (neither a ShadowCaster pass nor a Fallback), and built-in cutout materials.
     fn prepare_casters(&mut self, db: &mut AssetDatabase) {
         self.casters.clear();
         self.no_shadow.clear();
+        self.cutouts.clear();
         let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         for k in 0..self.frame_draws.len() {
             let i = self.frame_draws[k];
@@ -3628,12 +3797,20 @@ impl Renderer {
                 continue;
             }
             let skinned = r.skin.is_some();
-            let Some(mat) = r.mat.clone().filter(|m| Material::is_custom_shader(&m.shader)) else { continue };
-            let shaders = &mut self.shaders;
-            let shader =
-                shader_of.entry(Arc::as_ptr(&mat) as usize).or_insert_with(|| shaders.load(db, &mat.shader)).clone();
+            let Some(mat) = r.mat.clone() else { continue };
             // A shader that cannot be used is drawn by the built-in path, shadows included.
-            let Some(s) = shader.filter(|s| s.errors.is_empty()) else { continue };
+            let shader = if Material::is_custom_shader(&mat.shader) {
+                let shaders = &mut self.shaders;
+                shader_of.entry(Arc::as_ptr(&mat) as usize).or_insert_with(|| shaders.load(db, &mat.shader)).clone()
+            } else {
+                None
+            };
+            let Some(s) = shader.filter(|s| s.errors.is_empty()) else {
+                if mat.blend_mode == 1 {
+                    self.prepare_cutout_caster(db, &mat);
+                }
+                continue;
+            };
             if !s.casts_shadows() {
                 self.no_shadow.insert(i);
                 continue;

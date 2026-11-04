@@ -180,6 +180,13 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
 }
 
+// The shadow of a cutout material: light comes through its holes.
+void PSShadowCutout(VSOut i) {
+    float alpha = matColor.a * tint.a;
+    if (misc.w > 0.5) alpha *= albedoTex.Sample(samLinear, i.uv * tiling.xy).a;
+    clip(alpha - misc2.y);
+}
+
 float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
     float4 gbuf, indirect, diffuse;
     return ShadeMesh(i, front, gbuf, indirect, diffuse);
