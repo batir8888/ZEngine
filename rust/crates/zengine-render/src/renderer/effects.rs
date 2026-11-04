@@ -362,6 +362,7 @@ impl Renderer {
             let draw = match &mesh {
                 Some(m) => Prepared {
                     stencil: 0,
+                    indirect: None,
                     pipeline,
                     bind_group,
                     offsets,
@@ -374,6 +375,7 @@ impl Renderer {
                 },
                 None => Prepared {
                     stencil: 0,
+                    indirect: None,
                     pipeline,
                     bind_group,
                     offsets,

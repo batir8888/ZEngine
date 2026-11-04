@@ -55,6 +55,8 @@ pub(super) struct DrawList {
     /// GPU instance data of the chunked batches, by batch (kept across versions, grown when too small); scratch:
     /// a chunk's instance data on its way there, the chunks' bounds.
     instance_buffers: Vec<wgpu::Buffer>,
+    /// Culling on the GPU of the big ones, by batch ([`super::instance_cull`]).
+    pub(super) culls: Vec<Option<instance_cull::CullBatch>>,
     instance_scratch: Vec<InstanceData>,
     chunk_bounds: Vec<Aabb>,
 }
@@ -70,6 +72,8 @@ pub(super) struct InstanceRange {
     pub batch: u32,
     pub first: u32,
     pub count: u32,
+    /// Instances of the whole batch.
+    pub total: u32,
 }
 
 impl DrawList {
@@ -344,6 +348,7 @@ impl Renderer {
                             batch: chunked as u32,
                             first: (k * CHUNK_INSTANCES) as u32,
                             count: ws.len() as u32,
+                            total: b.matrices.len() as u32,
                         }),
                     }));
                     list.seqs.push(u64::MAX);
@@ -391,11 +396,12 @@ impl Renderer {
     fn instance_buffer(&mut self, k: usize, matrices: &[Mat4], mesh: &Aabb, bounds: &mut Vec<Aabb>) -> wgpu::Buffer {
         let list = &mut self.draws;
         let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
+        let storage = if self.opengl { wgpu::BufferUsages::empty() } else { wgpu::BufferUsages::STORAGE };
         if list.instance_buffers.get(k).is_none_or(|b| b.size() < size) {
             let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instances"),
                 size: size.next_power_of_two(),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             match list.instance_buffers.get_mut(k) {
