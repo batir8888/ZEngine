@@ -108,23 +108,9 @@ fn skinned_mesh_follows_its_bones() {
     assert!(lit(&mut r, &mut db, &mut scene, &mut rt, 44, 14), "right half is now above");
 }
 
-/// A skinned cutout shades the wall behind it with its solid half only: the holes let the light through.
-#[test]
-fn a_skinned_cutout_lets_light_through_its_holes() {
-    register_builtin_components();
-    let mut r = match Renderer::headless() {
-        Ok(r) => r,
-        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
-        Err(e) => panic!("{e}"),
-    };
-    let mut db = AssetDatabase::new();
-    db.set_provider(Some(Box::new(Stub)));
-    let rgba = [255u8, 255, 0, 0].iter().flat_map(|&a| [255, 255, 255, a]).collect();
-    let t = Texture { width: 4, height: 1, mipmaps: false, rgba, ..Default::default() };
-    db.register_transient_texture("test:half", Some(Arc::new(t)));
-    let m = Material { blend_mode: 1, cutoff: 0.5, albedo_map: "test:half".into(), ..Default::default() };
-    db.register_transient_material("test:cutout", Some(Arc::new(m)));
-
+/// A wall, the two-bone strip 1.5 in front of it turned by `turn`, and a light that moves its shadow by 1.125 to the
+/// right; the strip is 2 wide around x = 0.
+fn strip_before_a_wall(material: &str, turn: Quat) -> Scene {
     let mut scene = Scene::new();
     scene.settings.ambient = Color::BLACK;
     let wall = scene.create("Wall", None);
@@ -135,11 +121,13 @@ fn a_skinned_cutout_lets_light_through_its_holes() {
         t.local_position = Vec3::new(0.0, 0.0, 3.0);
         t.local_scale = Vec3::new(12.0, 12.0, 1.0);
     }
-    // The strip is 2 wide around 0, x < 0 solid; the light moves the shadow by 4.5 * 0.25 = 1.125 to the right.
     let bones: Vec<_> = (0..2)
         .map(|_| {
             let b = scene.create("Bone", None);
-            scene.transform_mut(b).local_position = Vec3::new(0.0, 0.0, -1.5);
+            let mut t = scene.transform_mut(b);
+            t.local_position = Vec3::new(0.0, 0.0, -1.5);
+            t.local_rotation = turn;
+            drop(t);
             b
         })
         .collect();
@@ -148,7 +136,7 @@ fn a_skinned_cutout_lets_light_through_its_holes() {
     {
         let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
         s.mesh = format!("{MODEL}#m0.0");
-        s.material = "test:cutout".into();
+        s.material = material.into();
         s.bones = json!([{"$ref": bones[0]}, {"$ref": bones[1]}]);
     }
     let l = scene.create("Light", None);
@@ -160,7 +148,19 @@ fn a_skinned_cutout_lets_light_through_its_holes() {
         light.shadows = true;
     }
     scene.transform_mut(l).local_rotation = Quat::look_rotation(Vec3::new(0.25, 0.0, 1.0), Vec3::UP);
+    scene
+}
 
+/// The wall of [`strip_before_a_wall`] without shadows at x = 1.6, and the pixels with shadows.
+fn shaded_wall(db: &mut AssetDatabase, scene: &mut Scene) -> Option<(i32, Vec<u8>)> {
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            return None;
+        }
+        Err(e) => panic!("{e}"),
+    };
     let mut rt = r.create_render_target(64, 64);
     let eye = Vec3::new(0.0, 0.0, -8.0);
     let mut vp = ViewParams {
@@ -173,13 +173,49 @@ fn a_skinned_cutout_lets_light_through_its_holes() {
         shadows: false,
         ..Default::default()
     };
-    let at = |px: &[u8], x: f32| px[(32 * 64 + (32.0 + x * 64.0 / 12.0).round() as usize) * 4] as i32;
-    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
-    let lit = at(&r.readback_rgba(&rt).unwrap(), 1.6);
+    r.render_scene(db, scene, &vp, &mut rt);
+    let lit = wall_at(&r.readback_rgba(&rt).unwrap(), 1.6);
     assert!(lit > 80, "the wall without shadows: {lit}");
     vp.shadows = true;
-    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
-    let px = r.readback_rgba(&rt).unwrap();
-    assert!(at(&px, 0.6) < lit - 50, "the solid half shades the wall: {}, {lit} lit", at(&px, 0.6));
-    assert!(at(&px, 1.6) > lit - 10, "the holes let the light through: {}, {lit} lit", at(&px, 1.6));
+    r.render_scene(db, scene, &vp, &mut rt);
+    Some((lit, r.readback_rgba(&rt).unwrap()))
+}
+
+fn wall_at(px: &[u8], x: f32) -> i32 {
+    px[(32 * 64 + (32.0 + x * 64.0 / 12.0).round() as usize) * 4] as i32
+}
+
+/// A skinned cutout shades the wall behind it with its solid half only: the holes let the light through.
+#[test]
+fn a_skinned_cutout_lets_light_through_its_holes() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let rgba = [255u8, 255, 0, 0].iter().flat_map(|&a| [255, 255, 255, a]).collect();
+    let t = Texture { width: 4, height: 1, mipmaps: false, rgba, ..Default::default() };
+    db.register_transient_texture("test:half", Some(Arc::new(t)));
+    let m = Material { blend_mode: 1, cutoff: 0.5, albedo_map: "test:half".into(), ..Default::default() };
+    db.register_transient_material("test:cutout", Some(Arc::new(m)));
+    let mut scene = strip_before_a_wall("test:cutout", Quat::IDENTITY);
+    let Some((lit, px)) = shaded_wall(&mut db, &mut scene) else { return };
+    assert!(wall_at(&px, 0.6) < lit - 50, "the solid half shades the wall: {}, {lit} lit", wall_at(&px, 0.6));
+    assert!(wall_at(&px, 1.6) > lit - 10, "the holes let the light through: {}, {lit} lit", wall_at(&px, 1.6));
+}
+
+/// A double-sided skinned mesh casts when the light sees its back, a one-sided one does not.
+#[test]
+fn a_double_sided_skinned_mesh_casts_from_behind() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    for (name, double_sided) in [("test:one", false), ("test:two", true)] {
+        db.register_transient_material(name, Some(Arc::new(Material { double_sided, ..Default::default() })));
+    }
+    let behind = Quat::look_rotation(Vec3::new(0.0, 0.0, -1.0), Vec3::UP);
+    let mut two = strip_before_a_wall("test:two", behind);
+    let Some((lit, px)) = shaded_wall(&mut db, &mut two) else { return };
+    assert!(wall_at(&px, 1.6) < lit - 50, "double-sided from behind: {}, {lit} lit", wall_at(&px, 1.6));
+    let mut one = strip_before_a_wall("test:one", behind);
+    let Some((lit, px)) = shaded_wall(&mut db, &mut one) else { return };
+    assert!(wall_at(&px, 1.6) > lit - 10, "one-sided from behind: {}, {lit} lit", wall_at(&px, 1.6));
 }

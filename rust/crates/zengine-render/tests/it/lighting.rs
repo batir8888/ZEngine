@@ -425,6 +425,81 @@ fn cutout_casters_let_light_through_their_holes() {
     assert!(at(&on, holes_x, 0.0) < lit - 50, "double-sided, from behind: {}, {lit} lit", at(&on, holes_x, 0.0));
 }
 
+/// A solid double-sided caster shades what is behind it whichever side the light sees, a one-sided one only from its
+/// front; both kinds may share a mesh.
+#[test]
+fn double_sided_casters_cast_from_both_sides() {
+    register_builtin_components();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    let mut db = AssetDatabase::new();
+    for (name, double_sided) in [("test:one", false), ("test:two", true)] {
+        db.register_transient_material(name, Some(Arc::new(Material { double_sided, ..Default::default() })));
+    }
+    let bare = || {
+        let mut sc = shadow_scene(&rig, 0, true, true, None);
+        let block = sc.find_by_name("Block").unwrap();
+        sc.destroy_immediate(block);
+        sc
+    };
+    let front = rig.rot();
+    let behind = Quat::look_rotation(rig.fwd * -1.0, rig.up);
+    let size = Vec3::new(2.0, 2.0, 1.0);
+    let quad = |sc: &mut Scene, material: &str, y: f32, rotation: Quat| {
+        let go = sc.create("Quad", None);
+        let id = sc.add_component(go, "MeshRenderer").unwrap();
+        {
+            let m = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+            m.mesh = "builtin:Quad".into();
+            m.material = material.into();
+        }
+        let mut t = sc.transform_mut(go);
+        t.local_position = rig.p(0.0, y, -1.5);
+        t.local_rotation = rotation;
+        t.local_scale = size;
+    };
+    // The quads are 2 wide around x = 0 and the light moves their shadows by 1.125: x = 1.6 is the shadow, right of them.
+    let x = 1.6;
+    let lit = at(&h.render(&mut db, &mut bare(), &rig, false), x, 3.0);
+    assert!(lit > 80, "the wall without shadows: {lit}");
+
+    let mut sc = bare();
+    quad(&mut sc, "test:two", 3.0, behind);
+    quad(&mut sc, "test:one", -3.0, behind);
+    quad(&mut sc, "test:one", 0.0, front);
+    let on = h.render(&mut db, &mut sc, &rig, true);
+    assert!(at(&on, x, 3.0) < lit - 50, "double-sided from behind: {}, {lit} lit", at(&on, x, 3.0));
+    assert!(at(&on, x, -3.0) > lit - 10, "one-sided from behind: {}, {lit} lit", at(&on, x, -3.0));
+    assert!(at(&on, x, 0.0) < lit - 50, "one-sided from the front: {}, {lit} lit", at(&on, x, 0.0));
+
+    // Instance chunks: a quad is instance 2000 of 3000, the others are out of the shadow maps.
+    let batch = |y: f32, material: &str| {
+        let matrices = (0..3000)
+            .map(|i| {
+                let p = if i == 2000 {
+                    rig.p(0.0, y, -1.5)
+                } else {
+                    rig.p(100.0 + (i % 55) as f32 * 3.0, (i / 55) as f32 * 3.0, 8.0)
+                };
+                Mat4::trs(p, behind, size)
+            })
+            .collect();
+        InstanceBatch {
+            mesh: "builtin:Quad".into(),
+            material: material.into(),
+            matrices,
+            layer: 0,
+            cast_shadows: true,
+            receive_shadows: true,
+        }
+    };
+    let mut sc = bare();
+    sc.set_instances(vec![batch(3.0, "test:two"), batch(-3.0, "test:one")]);
+    let on = h.render(&mut db, &mut sc, &rig, true);
+    assert!(at(&on, x, 3.0) < lit - 50, "double-sided instances: {}, {lit} lit", at(&on, x, 3.0));
+    assert!(at(&on, x, -3.0) > lit - 10, "one-sided instances: {}, {lit} lit", at(&on, x, -3.0));
+}
+
 #[test]
 fn point_light_shadow_cube_faces() {
     // The same arrangement seen along every axis must shade the wall.
