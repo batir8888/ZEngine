@@ -339,6 +339,92 @@ fn instance_batches_cast_shadows() {
     assert!((far_on - far_off).abs() <= 3, "the rest of the wall changed: {far_off} -> {far_on}");
 }
 
+/// The left half of a quad (or the part of small u) solid, the rest holes.
+fn half_holes(db: &mut AssetDatabase, double_sided: bool) {
+    let rgba = [255u8, 255, 0, 0].iter().flat_map(|&a| [255, 255, 255, a]).collect();
+    let t = Texture { width: 4, height: 1, mipmaps: false, rgba, ..Default::default() };
+    db.register_transient_texture("test:half", Some(Arc::new(t)));
+    let m = Material { blend_mode: 1, cutoff: 0.5, double_sided, albedo_map: "test:half".into(), ..Default::default() };
+    db.register_transient_material("test:cutout", Some(Arc::new(m)));
+}
+
+/// Light comes through the holes of a cutout caster, whichever way it is drawn; solid casters next to it stay solid.
+#[test]
+fn cutout_casters_let_light_through_their_holes() {
+    register_builtin_components();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    let mut db = AssetDatabase::new();
+    // A solid cube at x = -3, its shadow at about -1.9. The quad is 2 wide around 0: x < 0 solid, the shadow moves by
+    // 1.125, so that the solid half shades 0.125..1.125 (seen through the holes) and the holes 1.125..2.125.
+    let quad_at = rig.p(0.0, 0.0, -1.5);
+    let quad_size = Vec3::new(2.0, 2.0, 1.0);
+    let bare = || {
+        let mut sc = shadow_scene(&rig, 0, true, true, None);
+        let block = sc.find_by_name("Block").unwrap();
+        sc.transform_mut(block).local_position = rig.p(-3.0, 0.0, -1.5);
+        sc
+    };
+    let quad = |sc: &mut Scene, rotation: Quat, tint: Color| {
+        let go = sc.create("Quad", None);
+        let id = sc.add_component(go, "MeshRenderer").unwrap();
+        {
+            let m = sc.get_as_mut::<MeshRenderer>(id).unwrap();
+            m.mesh = "builtin:Quad".into();
+            m.material = "test:cutout".into();
+            m.tint = tint;
+        }
+        let mut t = sc.transform_mut(go);
+        t.local_position = quad_at;
+        t.local_rotation = rotation;
+        t.local_scale = quad_size;
+    };
+    half_holes(&mut db, false);
+    let (solid_x, holes_x, cube_x) = (0.6, 1.6, -1.9);
+    let lit = at(&h.render(&mut db, &mut bare(), &rig, false), holes_x, 0.0);
+    assert!(lit > 80, "the wall without shadows: {lit}");
+
+    let mut plain = bare();
+    quad(&mut plain, rig.rot(), Color::WHITE);
+    let on = h.render(&mut db, &mut plain, &rig, true);
+    assert!(at(&on, solid_x, 0.0) < lit - 50, "the solid half shades the wall: {}, {lit} lit", at(&on, solid_x, 0.0));
+    assert!(at(&on, holes_x, 0.0) > lit - 10, "the holes let the light through: {}, {lit} lit", at(&on, holes_x, 0.0));
+    assert!(at(&on, cube_x, 0.0) < lit - 50, "the solid cube still casts: {}", at(&on, cube_x, 0.0));
+
+    // Instance chunks: the quad is instance 2000 of 3000, the others are out of the shadow maps.
+    let mut batch = bare();
+    let matrices = (0..3000)
+        .map(|i| {
+            let p = if i == 2000 { quad_at } else { rig.p(100.0 + (i % 55) as f32 * 3.0, (i / 55) as f32 * 3.0, 8.0) };
+            Mat4::trs(p, rig.rot(), quad_size)
+        })
+        .collect();
+    batch.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Quad".into(),
+        material: "test:cutout".into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    }]);
+    let on = h.render(&mut db, &mut batch, &rig, true);
+    assert!(at(&on, solid_x, 0.0) < lit - 50, "instances: solid {}, {lit} lit", at(&on, solid_x, 0.0));
+    assert!(at(&on, holes_x, 0.0) > lit - 10, "instances: holes {}, {lit} lit", at(&on, holes_x, 0.0));
+
+    // The tint's alpha counts as in the picture: below the cutoff nothing is left of the quad.
+    let mut faded = bare();
+    quad(&mut faded, rig.rot(), Color::rgba(1.0, 1.0, 1.0, 0.2));
+    let on = h.render(&mut db, &mut faded, &rig, true);
+    assert!(at(&on, solid_x, 0.0) > lit - 10, "a quad cut away by its tint: {}, {lit} lit", at(&on, solid_x, 0.0));
+
+    // A double-sided quad seen from behind by the light (and mirrored by that: its solid half is at x > 0) casts too.
+    half_holes(&mut db, true);
+    let mut behind = bare();
+    quad(&mut behind, Quat::look_rotation(rig.fwd * -1.0, rig.up), Color::WHITE);
+    let on = h.render(&mut db, &mut behind, &rig, true);
+    assert!(at(&on, holes_x, 0.0) < lit - 50, "double-sided, from behind: {}, {lit} lit", at(&on, holes_x, 0.0));
+}
+
 #[test]
 fn point_light_shadow_cube_faces() {
     // The same arrangement seen along every axis must shade the wall.
