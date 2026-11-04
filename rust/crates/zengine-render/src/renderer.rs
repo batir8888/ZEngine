@@ -406,6 +406,68 @@ fn replay_sections(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], sections
     replay(pass, &draws[at..]);
 }
 
+/// Finishes a frame's first command encoder on a thread of its own: wgpu encodes the passes in `finish`, which takes
+/// long in frames with many draws, while the main thread goes on preparing the next passes. None on the web, which
+/// has no threads.
+struct EncoderThread {
+    #[cfg(not(target_os = "emscripten"))]
+    work: Option<(std::sync::mpsc::Sender<wgpu::CommandEncoder>, std::sync::mpsc::Receiver<wgpu::CommandBuffer>)>,
+    /// Encoders out, not yet back.
+    pending: usize,
+    /// Command buffers to submit before the next ones.
+    finished: Vec<wgpu::CommandBuffer>,
+}
+
+impl EncoderThread {
+    fn new() -> Self {
+        Self {
+            #[cfg(not(target_os = "emscripten"))]
+            work: None,
+            pending: 0,
+            finished: Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn finish(&mut self, enc: wgpu::CommandEncoder) {
+        let (tx, _) = self.work.get_or_insert_with(|| {
+            let (send_work, work) = std::sync::mpsc::channel::<wgpu::CommandEncoder>();
+            let (send_done, done) = std::sync::mpsc::channel();
+            let body = move || {
+                for enc in work {
+                    if send_done.send(enc.finish()).is_err() {
+                        break;
+                    }
+                }
+            };
+            std::thread::Builder::new().name("Render encoder".into()).spawn(body).expect("encoder thread");
+            (send_work, done)
+        });
+        tx.send(enc).expect("encoder thread");
+        self.pending += 1;
+    }
+
+    #[cfg(target_os = "emscripten")]
+    fn finish(&mut self, enc: wgpu::CommandEncoder) {
+        self.finished.push(enc.finish());
+    }
+
+    /// The command buffers encoded so far, in order, waiting for the thread.
+    fn take(&mut self) -> Vec<wgpu::CommandBuffer> {
+        #[cfg(not(target_os = "emscripten"))]
+        if let Some((_, done)) = &self.work {
+            for _ in 0..self.pending {
+                self.finished.push(done.recv().expect("encoder thread"));
+            }
+        }
+        self.pending = 0;
+        std::mem::take(&mut self.finished)
+    }
+}
+
+/// Fewer shadow draws than this stay on the frame's encoder (handing them over would cost more than it saves).
+const ENCODER_THREAD_MIN_DRAWS: usize = 64;
+
 /// Vertex buffer slots whose binding [`replay`] remembers (the draws use at most three).
 const REPLAY_SLOTS: usize = 4;
 
@@ -657,6 +719,9 @@ pub struct Renderer {
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
     /// This frame's custom shader materials: (material, shader, shadow caster pass) -> per renderer keyword list.
     custom_frame: FastMap<(usize, usize, bool, bool), Vec<CustomVariant>>,
+    encoder_thread: EncoderThread,
+    /// Draws of this frame's shadow passes so far.
+    shadow_draw_count: usize,
     /// This view's shadow casters with a ShadowCaster pass, by draw, and the draws whose shader casts no shadows.
     casters: FastMap<usize, CasterDraw>,
     /// The view's built-in cutout materials that cast shadows, by material.
@@ -1008,6 +1073,8 @@ impl Renderer {
             shaders: ShaderLibrary::default(),
             custom: HashMap::new(),
             custom_frame: FastMap::default(),
+            encoder_thread: EncoderThread::new(),
+            shadow_draw_count: 0,
             casters: FastMap::default(),
             cutouts: FastMap::default(),
             no_shadow: FastSet::default(),
@@ -1456,7 +1523,10 @@ impl Renderer {
         self.uniforms.flush(&self.gpu.queue);
         self.streams.flush(&self.gpu.queue);
         self.timers.resolve(&mut enc);
-        self.gpu.queue.submit([enc.finish()]);
+        let last = enc.finish();
+        let mut buffers = self.encoder_thread.take();
+        buffers.push(last);
+        self.gpu.queue.submit(buffers);
         self.timers.submitted();
         self.uniforms.reset();
         self.streams.reset();
@@ -1882,6 +1952,7 @@ impl Renderer {
             timestamp_writes: timestamp_writes(&timing),
             ..Default::default()
         });
+        self.shadow_draw_count += draws.len();
         replay(&mut pass, &draws);
         drop(pass);
         draws.clear();
@@ -2329,6 +2400,12 @@ impl Renderer {
         if slice_count > 0 {
             cpu_track("CPU.Local shadows", local_start);
         }
+        // The shadow passes get encoded while the main pass is being prepared.
+        if self.shadow_draw_count >= ENCODER_THREAD_MIN_DRAWS {
+            let next = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene") });
+            self.encoder_thread.finish(std::mem::replace(&mut enc, next));
+        }
+        self.shadow_draw_count = 0;
 
         // ---- frame constants
         f.view_proj = cb::mat(&view_proj);
