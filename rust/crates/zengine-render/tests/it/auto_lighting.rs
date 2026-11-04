@@ -140,7 +140,8 @@ fn luma_of(px: &[u8]) -> Vec<f32> {
 /// Draws until the light has settled and the screen-space pass has accumulated.
 fn accumulate(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, vp: &ViewParams, rt: &mut RenderTarget) {
     let start = Instant::now();
-    while !r.lighting_settled() || start.elapsed() < Duration::from_millis(300) {
+    r.render_scene(db, s, vp, rt);
+    while !r.lighting_settled() {
         r.render_scene(db, s, vp, rt);
         assert!(start.elapsed() < Duration::from_secs(60), "the probes keep tracing");
     }
@@ -296,15 +297,7 @@ fn moving_a_wall_away_lets_the_light_in() {
     // The ceiling goes.
     let ceiling = s.objects().iter().copied().find(|&go| s.position(go).y > 4.0);
     s.destroy_immediate(ceiling.unwrap());
-    let start = Instant::now();
-    loop {
-        r.render_scene(&mut db, &mut s, &vp, &mut rt);
-        // The list of objects reaches the thread some frames later.
-        if start.elapsed() > Duration::from_millis(300) && r.lighting_settled() {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(60), "the probes keep tracing");
-    }
+    // Waits for the list of objects as well: it reaches the thread some frames later.
     let light = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
     assert!(light[1] > dark[1] * 1.5, "{light:?} against {dark:?}");
 }

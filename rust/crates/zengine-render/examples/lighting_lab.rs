@@ -6,8 +6,12 @@
 //! Modes: `default` (what a scene gets by itself), `probes` (that without its screen-space pass), `off` (no image
 //! effects), `post` (image effects without global illumination), `gi-low`, `gi` (SSRTGI Low, Medium), `gi-dark` (SSRTGI
 //! Medium without any ambient light). A last argument `frames` also writes raw frames for measuring noise from outside.
+//!
+//! Mode `dynamic` measures light on the move instead of a still picture: how soon it stands in a new scene, how soon it
+//! follows a door that opens, how far probes get per second and what a frame costs while they work.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use zengine_assets::{AssetDatabase, Material};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
@@ -107,9 +111,203 @@ fn yard() -> (Scene, Vec3, Vec3) {
     (s, Vec3::new(0.0, 1.8, -9.0), Vec3::new(0.0, 1.5, 6.0))
 }
 
+/// Where the door of `door_room` turns, at the wall's outer face.
+const HINGE: Vec3 = Vec3 { x: 7.0, y: 0.0, z: -0.75 };
+const DOOR_SIZE: Vec3 = Vec3 { x: 0.4, y: 2.4, z: 1.5 };
+
+/// The door of `door_room`, turned `degrees` outwards around its hinge.
+fn place_door(scene: &mut Scene, door: zengine_scene::ObjectId, degrees: f32) {
+    let turn = Quat::euler(Vec3::new(0.0, degrees, 0.0));
+    let centre = Vec3::new(-DOOR_SIZE.x * 0.5, DOOR_SIZE.y * 0.5, DOOR_SIZE.z * 0.5);
+    let mut t = scene.transform_mut(door);
+    t.local_position = HINGE + turn.rotate(centre);
+    t.local_rotation = turn;
+}
+
+/// A closed room with one door, far from what the camera looks at: all the light there comes through the door, and only
+/// once it has come through the room.
+fn door_room(open: bool) -> (Scene, zengine_scene::ObjectId, Vec3, Vec3) {
+    let mut s = Scene::new();
+    const T: f32 = 0.4;
+    cube(&mut s, "lab:white", [-7.0, -T, -5.0], [7.0, 0.0, 5.0]);
+    cube(&mut s, "lab:white", [-7.0, 4.0, -5.0], [7.0, 4.0 + T, 5.0]);
+    cube(&mut s, "lab:red", [-7.0, 0.0, -5.0], [-7.0 + T, 4.0, 5.0]);
+    cube(&mut s, "lab:white", [-7.0, 0.0, 5.0 - T], [7.0, 4.0, 5.0]);
+    cube(&mut s, "lab:white", [-7.0, 0.0, -5.0], [7.0, 4.0, -5.0 + T]);
+    // The wall with the door: 1.5 wide, 2.4 high.
+    cube(&mut s, "lab:green", [7.0 - T, 0.0, -5.0], [7.0, 4.0, -0.75]);
+    cube(&mut s, "lab:green", [7.0 - T, 0.0, 0.75], [7.0, 4.0, 5.0]);
+    cube(&mut s, "lab:green", [7.0 - T, 2.4, -0.75], [7.0, 4.0, 0.75]);
+    cube(&mut s, "lab:ground", [-40.0, -1.0, -40.0], [40.0, -T, 40.0]);
+    object(&mut s, "builtin:Cube", "lab:white", Vec3::ZERO, DOOR_SIZE);
+    let door = s.objects().last().copied().unwrap();
+    place_door(&mut s, door, if open { -100.0 } else { 0.0 });
+    sun(&mut s, 35.0, -80.0, 1.0);
+    (s, door, Vec3::new(3.0, 1.7, -3.0), Vec3::new(-6.0, 1.2, 1.0))
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v.get(v.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// The mean of a frame: with no image effects, it is what the probes say.
+fn brightness(r: &mut Renderer, rt: &zengine_render::RenderTarget) -> f64 {
+    let px = r.readback_rgba(rt).unwrap();
+    let pixels = px.as_chunks::<4>().0;
+    pixels.iter().map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64).sum::<f64>()
+        / pixels.len() as f64
+}
+
+fn view(eye: Vec3, target: Vec3, width: u32, height: u32) -> ViewParams<'static> {
+    ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, target, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, width as f32 / height as f32, 0.1, 500.0),
+        draw_debug_lines: false,
+        history: 1,
+        auto_lighting: true,
+        gi_view: 1,
+        ..Default::default()
+    }
+}
+
+/// Renders until `until` says so or `limit` is over; how long that took.
+fn render_until(
+    r: &mut Renderer,
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    vp: &ViewParams<'_>,
+    rt: &mut zengine_render::RenderTarget,
+    limit: Duration,
+    mut until: impl FnMut(&mut Renderer, &zengine_render::RenderTarget) -> bool,
+) -> Option<Duration> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        r.render_scene(db, scene, vp, rt);
+        r.collect_gpu_timings(true);
+        if until(r, rt) {
+            return Some(start.elapsed());
+        }
+    }
+    None
+}
+
+/// Median milliseconds per track of `frames` frames, each after `before` has had its say.
+fn frame_cost(
+    r: &mut Renderer,
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    vp: &mut ViewParams<'_>,
+    rt: &mut zengine_render::RenderTarget,
+    frames: u32,
+    mut before: impl FnMut(&mut Scene, &mut ViewParams<'_>, u32),
+) -> Vec<(&'static str, f64)> {
+    let mut tracks: Vec<(&'static str, Vec<f64>)> = Vec::new();
+    for frame in 0..frames {
+        before(scene, vp, frame);
+        r.render_scene(db, scene, vp, rt);
+        for (track, ms) in r.collect_gpu_timings(true) {
+            match tracks.iter_mut().find(|t| t.0 == track) {
+                Some(t) => t.1.push(ms),
+                None => tracks.push((track, vec![ms])),
+            }
+        }
+    }
+    tracks.into_iter().map(|(track, values)| (track, median(values))).collect()
+}
+
+fn print_cost(label: &str, tracks: &[(&'static str, f64)]) {
+    let post = tracks.iter().find(|t| t.0 == "GPU.PostProcess").map_or(0.0, |t| t.1);
+    let main = tracks.iter().find(|t| t.0 == "GPU.Main").map_or(0.0, |t| t.1);
+    println!("  {label}: GPU.PostProcess {post:.3} ms, GPU.Main {main:.3} ms");
+}
+
+/// See the module's description.
+fn dynamic(r: &mut Renderer, db: &mut AssetDatabase, rt: &mut zengine_render::RenderTarget, width: u32, height: u32) {
+    const LIMIT: Duration = Duration::from_secs(60);
+    // What the room looks like when it has always had its door open.
+    let (mut open, _, eye, target) = door_room(true);
+    let mut plain = view(eye, target, width, height);
+    plain.post.enabled = false;
+    render_until(r, db, &mut open, &plain, rt, LIMIT, |r, _| r.lighting_settled());
+    let wanted = brightness(r, rt);
+
+    // Light in a new scene.
+    let (mut scene, door, eye, target) = door_room(false);
+    let mut plain = view(eye, target, width, height);
+    plain.post.enabled = false;
+    let first = render_until(r, db, &mut scene, &plain, rt, LIMIT, |r, _| r.lighting_settled());
+    let settled = r.lighting_stats();
+    let refined = render_until(r, db, &mut scene, &plain, rt, LIMIT, |r, _| r.lighting_refined());
+    let closed = brightness(r, rt);
+    let done = r.lighting_stats();
+    println!(
+        "door room: settled after {first:?}, refined {refined:?} later, {} updates to settle, {} to refine; \
+         {} lit, {} empty, {} inside, {} new",
+        settled.updates,
+        done.updates - settled.updates,
+        done.lit,
+        done.empty,
+        done.inside,
+        done.new,
+    );
+    if let Some(first) = first {
+        println!("  {:.2} Mrays/s while the light came in", settled.rays as f64 / first.as_secs_f64() / 1e6);
+    }
+
+    // The door opens over a second.
+    let start = Instant::now();
+    let opened = Duration::from_secs(1);
+    let before = r.lighting_stats().updates;
+    while start.elapsed() < opened {
+        let share = start.elapsed().as_secs_f32() / opened.as_secs_f32();
+        place_door(&mut scene, door, -100.0 * share);
+        r.render_scene(db, &mut scene, &plain, rt);
+        r.collect_gpu_timings(true);
+    }
+    place_door(&mut scene, door, -100.0);
+    let mut reached = [None; 3];
+    let shares = [0.5, 0.75, 0.9];
+    let mut latest = closed;
+    render_until(r, db, &mut scene, &plain, rt, Duration::from_secs(45), |r, rt| {
+        latest = brightness(r, rt);
+        let share = (latest - closed) / (wanted - closed).max(1e-3);
+        for (at, s) in reached.iter_mut().zip(shares) {
+            if at.is_none() && share >= s {
+                *at = Some(start.elapsed());
+            }
+        }
+        reached[2].is_some() || r.lighting_refined()
+    });
+    println!(
+        "  door: mean {closed:.1} closed, {latest:.1} now, {wanted:.1} wanted; 50/75/90 % after {reached:?}; {} updates",
+        r.lighting_stats().updates - before,
+    );
+
+    // What a frame costs in a still room, and with the camera on its way through a large scene.
+    let (mut yard_scene, eye, target) = yard();
+    let mut vp = view(eye, target, width, height);
+    vp.fxaa = true;
+    vp.post = resolve_camera_post(&yard_scene, None, eye, true);
+    render_until(r, db, &mut yard_scene, &vp, rt, LIMIT, |r, _| r.lighting_refined());
+    let still = frame_cost(r, db, &mut yard_scene, &mut vp, rt, MEASURED, |_, _, _| {});
+    print_cost("yard still", &still);
+    let before = r.lighting_stats().updates;
+    let moving = Instant::now();
+    // Walking pace: at the frame rates of this tool the grids move all along.
+    let walking = frame_cost(r, db, &mut yard_scene, &mut vp, rt, 600, |_, vp, _| {
+        let shift = Vec3::new(0.0, 0.0, moving.elapsed().as_secs_f32() * 3.0);
+        vp.camera_pos = eye + shift;
+        vp.view = Mat4::look_at_lh(eye + shift, target + shift, Vec3::UP);
+    });
+    print_cost("yard walking", &walking);
+    println!(
+        "  walking: {:.1} s, {} updates, {} pending at the end",
+        moving.elapsed().as_secs_f32(),
+        r.lighting_stats().updates - before,
+        r.lighting_stats().pending,
+    );
 }
 
 fn main() {
@@ -124,6 +322,10 @@ fn main() {
     println!("{:?}", r.gpu().adapter.get_info().name);
     let mut db = database();
     let mut rt = r.create_render_target(width, height);
+    if mode == "dynamic" {
+        dynamic(&mut r, &mut db, &mut rt, width, height);
+        return;
+    }
     for (name, (mut scene, eye, target)) in [("room", room()), ("yard", yard())] {
         let mut vp = ViewParams {
             camera_pos: eye,

@@ -223,6 +223,239 @@ fn moving_an_object_only_renews_what_is_around_it() {
     assert!(free > shaded * 1.1, "{free} against {shaded}");
 }
 
+/// Until nothing is left to trace, for as long as it may take.
+fn converge(gi: &mut RealtimeGi) {
+    let mut guard = 0;
+    while !gi.converged() {
+        gi.step(4096);
+        guard += 1;
+        assert!(guard < 400, "keeps tracing");
+    }
+    gi.take_changes();
+}
+
+/// A closed room of inner size 14 x 4 x 10 with a door in its +x wall, the light far from it being all that comes through.
+fn long_room(mesh: &Arc<Mesh>, m: &Arc<Material>) -> Vec<RtObject> {
+    let (t, h) = (0.4, 4.0);
+    vec![
+        block(1, mesh, m, Vec3::new(0.0, -t * 0.5, 0.0), Vec3::new(14.8, t, 10.8)),
+        block(2, mesh, m, Vec3::new(0.0, h + t * 0.5, 0.0), Vec3::new(14.8, t, 10.8)),
+        block(3, mesh, m, Vec3::new(-7.2, h * 0.5, 0.0), Vec3::new(t, h, 10.8)),
+        block(4, mesh, m, Vec3::new(0.0, h * 0.5, 5.2), Vec3::new(14.8, h, t)),
+        block(5, mesh, m, Vec3::new(0.0, h * 0.5, -5.2), Vec3::new(14.8, h, t)),
+        block(6, mesh, m, Vec3::new(7.2, h * 0.5, 3.0), Vec3::new(t, h, 4.0)),
+        block(7, mesh, m, Vec3::new(7.2, h * 0.5, -3.0), Vec3::new(t, h, 4.0)),
+        block(8, mesh, m, Vec3::new(7.2, 3.2, 0.0), Vec3::new(t, 1.6, 2.0)),
+    ]
+}
+
+/// The door of `long_room`, turned around its hinge at the wall's outer face.
+fn door(mesh: &Arc<Mesh>, m: &Arc<Material>, degrees: f32) -> RtObject {
+    let turn = Quat::euler(Vec3::new(0.0, degrees, 0.0));
+    let hinge = Vec3::new(7.4, 0.0, -1.0);
+    let centre = hinge + turn.rotate(Vec3::new(-0.2, 1.2, 1.0));
+    RtObject { id: 9, world: Mat4::trs(centre, turn, Vec3::new(0.4, 2.4, 2.0)), ..block(9, mesh, m, centre, Vec3::ONE) }
+}
+
+#[test]
+fn a_door_that_opens_lights_the_room_behind_it() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let camera = Vec3::new(0.0, 1.5, 0.0);
+    let far = Vec3::new(-5.0, 1.5, 0.0);
+    let toward_door = Vec3::new(1.0, 0.0, 0.0);
+    let scene = |degrees: f32| {
+        let mut v = long_room(&mesh, &white);
+        v.push(door(&mesh, &white, degrees));
+        v
+    };
+    // What the far end holds when the door has always been open.
+    let mut open = RealtimeGi::new(camera, white_sky());
+    open.set_objects(scene(-100.0));
+    converge(&mut open);
+    let wanted = luma(open.light(far, toward_door));
+
+    let mut gi = RealtimeGi::new(camera, white_sky());
+    gi.set_objects(scene(0.0));
+    converge(&mut gi);
+    let closed = luma(gi.light(far, toward_door));
+    assert!(wanted > closed * 2.0 + 1e-3, "the far end has to depend on the door: {closed} against {wanted}");
+    // It swings open bit by bit: at no moment does its box differ much from the one before.
+    for degrees in 1..=20 {
+        gi.set_objects(scene(degrees as f32 * -5.0));
+        gi.step(64);
+    }
+    converge(&mut gi);
+    let now = luma(gi.light(far, toward_door));
+    assert!(now > closed + (wanted - closed) * 0.5, "{now}: {closed} closed, {wanted} when always open");
+}
+
+#[test]
+fn small_things_moving_leave_far_probes_alone() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let floor = block(1, &mesh, &white, Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0));
+    let ball = |x: f32| block(2, &mesh, &white, Vec3::new(x, 0.5, 0.0), Vec3::new(0.1, 0.1, 0.1));
+    let mut gi = RealtimeGi::new(Vec3::new(0.0, 1.5, 0.0), white_sky());
+    gi.set_objects(vec![floor.clone(), ball(0.0)]);
+    converge(&mut gi);
+    let far = Vec3::new(10.0, 0.5, 8.0);
+    let before = gi.stats().updates;
+    let updates = gi.cascade(0).updates_at(far);
+    for i in 1..20 {
+        gi.set_objects(vec![floor.clone(), ball(i as f32 * 0.1)]);
+    }
+    assert_eq!(gi.cascade(0).updates_at(far), updates);
+    converge(&mut gi);
+    // Only what is around it, however often: a sweep alone would look at all of the grids.
+    let traced = gi.stats().updates - before;
+    assert!(traced < COUNTS.iter().product::<usize>() as u64, "{traced}");
+}
+
+fn sun_light() -> RtLight {
+    RtLight {
+        kind: 0,
+        position: Vec3::ZERO,
+        direction: Vec3::new(-0.3, -0.8, 0.5).normalize(),
+        color: [3.0, 3.0, 3.0],
+        range: 10.0,
+        cos_half: 0.0,
+        shadows: true,
+    }
+}
+
+#[test]
+fn a_light_that_only_wavers_or_changes_what_does_not_count_makes_no_work() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let mut gi = RealtimeGi::new(Vec3::new(1.0, 1.5, 0.0), white_sky());
+    gi.set_objects(room(&mesh, &white, 0.4, true));
+    gi.set_lights(vec![sun_light()]);
+    converge(&mut gi);
+    assert!(gi.converged());
+    // A sun has no place, and a tiny difference in its colour is as good as none.
+    let mut moved = sun_light();
+    moved.position = Vec3::new(50.0, 2.0, 1.0);
+    moved.range = 3.0;
+    moved.color = [3.0, 3.01, 3.0];
+    gi.set_lights(vec![moved]);
+    assert!(gi.converged());
+
+    // So is a point light's direction.
+    let lamp = RtLight { kind: 1, position: Vec3::new(0.0, 2.0, 0.0), range: 5.0, ..sun_light() };
+    gi.set_lights(vec![lamp]);
+    converge(&mut gi);
+    let mut turned = lamp;
+    turned.direction = Vec3::new(1.0, 0.0, 0.0);
+    turned.position = Vec3::new(0.001, 2.0, 0.0);
+    gi.set_lights(vec![turned]);
+    assert!(gi.converged());
+}
+
+#[test]
+fn a_light_creeping_along_is_noticed_in_the_end() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let mut gi = RealtimeGi::new(Vec3::new(1.0, 1.5, 0.0), white_sky());
+    gi.set_objects(room(&mesh, &white, 0.4, true));
+    gi.set_lights(vec![sun_light()]);
+    converge(&mut gi);
+    // Every step on its own is nothing.
+    let mut noticed = false;
+    for i in 1..200 {
+        let mut l = sun_light();
+        l.color = [3.0 - i as f32 * 0.002; 3];
+        gi.set_lights(vec![l]);
+        noticed |= !gi.converged();
+    }
+    assert!(noticed);
+}
+
+#[test]
+fn a_lamp_only_renews_what_it_reaches() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let floor = block(1, &mesh, &white, Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0));
+    let lamp = RtLight { kind: 1, position: Vec3::new(-6.0, 1.0, 0.0), range: 2.0, ..sun_light() };
+    let mut gi = RealtimeGi::new(Vec3::new(0.0, 1.5, 0.0), white_sky());
+    gi.set_objects(vec![floor]);
+    gi.set_lights(vec![lamp]);
+    converge(&mut gi);
+    let far = Vec3::new(10.0, 0.5, 8.0);
+    let (near, far_updates) = (Vec3::new(-6.0, 0.5, 0.0), gi.cascade(0).updates_at(far));
+    let near_updates = gi.cascade(0).updates_at(near);
+    let mut brighter = lamp;
+    brighter.color = [9.0; 3];
+    gi.set_lights(vec![brighter]);
+    assert_eq!(gi.cascade(0).updates_at(far), far_updates, "out of its reach");
+    assert!(gi.cascade(0).updates_at(near) < near_updates, "within its reach");
+}
+
+#[test]
+fn a_new_sky_that_gives_the_same_light_changes_nothing() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let mut gi = RealtimeGi::new(Vec3::new(1.0, 1.5, 0.0), white_sky());
+    gi.set_objects(room(&mesh, &white, 0.4, true));
+    converge(&mut gi);
+    gi.set_sky(white_sky());
+    assert!(gi.converged());
+    // Another sun means other light.
+    gi.set_sky(Arc::new(SkyImage::atmosphere(Vec3::new(-0.8, 0.1, 0.2), [1.0, 0.5, 0.2])));
+    assert!(!gi.converged());
+}
+
+#[test]
+fn another_light_leaves_empty_air_empty() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let mut gi = RealtimeGi::new(Vec3::new(1.0, 1.5, 0.0), white_sky());
+    gi.set_objects(room(&mesh, &white, 0.4, true));
+    converge(&mut gi);
+    let empty = gi.stats().empty;
+    assert!(empty > 0);
+    gi.set_lights(vec![sun_light()]);
+    converge(&mut gi);
+    assert_eq!(gi.stats().empty, empty, "they got traced");
+}
+
+#[test]
+fn what_is_ahead_gets_its_light_first() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let camera = Vec3::new(0.0, 1.5, 0.0);
+    let mut gi = RealtimeGi::new(camera, white_sky());
+    gi.set_forward(Vec3::new(1.0, 0.0, 0.0));
+    gi.set_objects(vec![block(1, &mesh, &white, Vec3::new(0.0, -0.5, 0.0), Vec3::new(80.0, 1.0, 80.0))]);
+    gi.step(1500);
+    let (ahead, behind) = (camera + Vec3::new(6.0, 0.0, 0.0), camera + Vec3::new(-6.0, 0.0, 0.0));
+    assert!(gi.cascade(0).updates_at(ahead) > gi.cascade(0).updates_at(behind));
+}
+
+#[test]
+fn threads_find_what_one_finds() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let inside = Vec3::new(1.0, 1.5, 0.0);
+    let run = |threads: usize| {
+        let mut gi = RealtimeGi::new(inside, white_sky());
+        gi.set_objects(room(&mesh, &white, 0.4, true));
+        gi.set_lights(vec![sun_light()]);
+        let mut guard = 0;
+        while !gi.settled() {
+            gi.step_on_threads(4096, threads, || {});
+            guard += 1;
+            assert!(guard < 200, "keeps tracing");
+        }
+        gi.take_changes();
+        [Vec3::new(1.0, 1.5, 0.0), Vec3::new(-3.0, 1.0, 3.0), Vec3::new(3.0, 2.0, -2.0)].map(|p| luma(gi.light(p, UP)))
+    };
+    let (one, three) = (run(1), run(3));
+    for (a, b) in one.iter().zip(three) {
+        assert!((a - b).abs() < a.max(b) * 0.25 + 1e-3, "{one:?} against {three:?}");
+    }
+}
+
 #[test]
 fn the_grids_follow_the_camera_and_keep_what_stays_inside() {
     let mesh = cube();
