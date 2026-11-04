@@ -406,28 +406,46 @@ fn replay_sections(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], sections
     replay(pass, &draws[at..]);
 }
 
+/// Vertex buffer slots whose binding [`replay`] remembers (the draws use at most three).
+const REPLAY_SLOTS: usize = 4;
+
 fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
     let mut stencil = 0;
+    // What the pass has bound: wgpu encodes every call, and sorted draws repeat most of them.
+    let mut last: Option<&Prepared> = None;
+    let mut slots: [Option<(&wgpu::Buffer, u64)>; REPLAY_SLOTS] = [None; REPLAY_SLOTS];
     for d in draws {
-        pass.set_pipeline(&d.pipeline);
+        if last.is_none_or(|l| l.pipeline != d.pipeline) {
+            pass.set_pipeline(&d.pipeline);
+        }
         if d.stencil != stencil {
             pass.set_stencil_reference(d.stencil);
             stencil = d.stencil;
         }
-        pass.set_bind_group(0, &d.bind_group, &d.offsets);
+        if last.is_none_or(|l| l.bind_group != d.bind_group || l.offsets != d.offsets) {
+            pass.set_bind_group(0, &d.bind_group, &d.offsets);
+        }
         for (i, (b, off)) in d.vbs.iter().enumerate() {
-            pass.set_vertex_buffer(i as u32, b.slice(*off..));
+            if i >= REPLAY_SLOTS || slots[i] != Some((b, *off)) {
+                pass.set_vertex_buffer(i as u32, b.slice(*off..));
+                if i < REPLAY_SLOTS {
+                    slots[i] = Some((b, *off));
+                }
+            }
         }
         if let Some([x, y, w, h]) = d.scissor {
             pass.set_scissor_rect(x, y, w, h);
         }
         match &d.ib {
             Some(ib) => {
-                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                if last.is_none_or(|l| l.ib.as_ref() != Some(ib)) {
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                }
                 pass.draw_indexed(0..d.count, 0, d.instances.clone());
             }
             None => pass.draw(d.first..d.first + d.count, d.instances.clone()),
         }
+        last = Some(d);
     }
 }
 
