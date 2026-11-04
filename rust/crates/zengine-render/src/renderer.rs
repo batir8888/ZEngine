@@ -37,6 +37,7 @@ mod dynamic_gi;
 mod effects;
 mod environment;
 mod gi;
+mod instance_cull;
 mod lightmaps;
 mod lights2d;
 mod probes;
@@ -368,6 +369,8 @@ struct Prepared {
     scissor: Option<[u32; 4]>,
     /// Stencil reference value (pipelines with a stencil test).
     stencil: u32,
+    /// Draw with these indirect arguments (written by a compute pass) instead of `count` and `instances`.
+    indirect: Option<wgpu::Buffer>,
 }
 
 /// Timestamp writes of a timed pass (see `Renderer::pass_timing`).
@@ -503,7 +506,10 @@ fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
                 if last.is_none_or(|l| l.ib.as_ref() != Some(ib)) {
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 }
-                pass.draw_indexed(0..d.count, 0, d.instances.clone());
+                match &d.indirect {
+                    Some(args) => pass.draw_indexed_indirect(args, 0),
+                    None => pass.draw_indexed(0..d.count, 0, d.instances.clone()),
+                }
             }
             None => pass.draw(d.first..d.first + d.count, d.instances.clone()),
         }
@@ -720,6 +726,7 @@ pub struct Renderer {
     /// This frame's custom shader materials: (material, shader, shadow caster pass) -> per renderer keyword list.
     custom_frame: FastMap<(usize, usize, bool, bool), Vec<CustomVariant>>,
     encoder_thread: EncoderThread,
+    instance_cull: instance_cull::InstanceCull,
     /// Draws of this frame's shadow passes so far.
     shadow_draw_count: usize,
     /// This view's shadow casters with a ShadowCaster pass, by draw, and the draws whose shader casts no shadows.
@@ -1074,6 +1081,7 @@ impl Renderer {
             custom: HashMap::new(),
             custom_frame: FastMap::default(),
             encoder_thread: EncoderThread::new(),
+            instance_cull: Default::default(),
             shadow_draw_count: 0,
             casters: FastMap::default(),
             cutouts: FastMap::default(),
@@ -1796,6 +1804,7 @@ impl Renderer {
                 };
                 draws.push(Prepared {
                     stencil: 0,
+                    indirect: None,
                     pipeline,
                     bind_group: bg.clone(),
                     offsets: offsets.clone(),
@@ -1836,6 +1845,7 @@ impl Renderer {
                     let (g, buffer) = (&r.gpu, &r.instances.as_ref().expect("chunk").buffer);
                     draws.push(Prepared {
                         stencil: 0,
+                        indirect: None,
                         pipeline,
                         bind_group: bg.clone(),
                         offsets: offsets.clone(),
@@ -1870,6 +1880,7 @@ impl Renderer {
                 self.bind(&program, &Binds::default().cb(0, frame_ref).cb(1, obj_ref).cb(4, bones));
             draws.push(Prepared {
                 stencil: 0,
+                indirect: None,
                 pipeline,
                 bind_group,
                 offsets,
@@ -1924,6 +1935,7 @@ impl Renderer {
                 let (bind_group, offsets) = self.bind(&cp.program, &binds);
                 draws.push(Prepared {
                     stencil: 0,
+                    indirect: None,
                     pipeline: pipeline.clone(),
                     bind_group,
                     offsets,
@@ -2006,6 +2018,7 @@ impl Renderer {
                         };
                         draws.push(Prepared {
                             stencil: 0,
+                            indirect: None,
                             pipeline: pipeline.clone(),
                             bind_group: bind_group.clone(),
                             offsets: offsets.clone(),
@@ -2030,6 +2043,7 @@ impl Renderer {
                         let (g, buffer) = (&r.gpu, &r.instances.as_ref().expect("chunk").buffer);
                         draws.push(Prepared {
                             stencil: 0,
+                            indirect: None,
                             pipeline: pipeline.clone(),
                             bind_group: bind_group.clone(),
                             offsets: offsets.clone(),
@@ -2054,6 +2068,7 @@ impl Renderer {
                     let (bind_group, offsets) = self.bind(&program, &binds().cb(4, bones));
                     draws.push(Prepared {
                         stencil: 0,
+                        indirect: None,
                         pipeline: pipeline.clone(),
                         bind_group,
                         offsets,
@@ -2552,6 +2567,7 @@ impl Renderer {
             let (bind_group, offsets) = self.bind(&program, &binds);
             main.push(Prepared {
                 stencil: 0,
+                indirect: None,
                 pipeline,
                 bind_group,
                 offsets,
@@ -2910,6 +2926,34 @@ impl Renderer {
             if let Some(lm) = &lightmapped {
                 vbs.push((lm.mesh.uv2.clone(), 0));
             }
+            if chunked && !overdraw && !overlay {
+                // A big batch: all its instances, culled on the GPU. The statistics count those of its visible chunks.
+                let recs = || items[at..at + n].iter().map(|it| it.rec);
+                let first = recs().next().expect("a run");
+                if let Some((visible, args)) = this.cull_instances(first, &view_proj) {
+                    let mut vbs = vbs.clone();
+                    vbs.push((visible, 0));
+                    out.push(Prepared {
+                        stencil: 0,
+                        indirect: Some(args),
+                        pipeline,
+                        bind_group,
+                        offsets,
+                        vbs,
+                        ib: Some(gpu.ib.clone()),
+                        count: gpu.index_count,
+                        first: 0,
+                        instances: 0..0,
+                        scissor: None,
+                    });
+                    this.stats.draw_calls += 1;
+                    let count: i32 =
+                        recs().map(|i| this.draws[i].instances.as_ref().map_or(0, |c| c.count as i32)).sum();
+                    this.stats.objects += count;
+                    this.stats.triangles += tris * count;
+                    return;
+                }
+            }
             if chunked {
                 // Instance chunks: the runs of their batch's buffer.
                 let mut runs = Vec::new();
@@ -2920,6 +2964,7 @@ impl Renderer {
                     vbs.push((buffer.clone(), first as u64 * std::mem::size_of::<InstanceData>() as u64));
                     out.push(Prepared {
                         stencil: 0,
+                        indirect: None,
                         pipeline: pipeline.clone(),
                         bind_group: bind_group.clone(),
                         offsets: offsets.clone(),
@@ -2947,6 +2992,7 @@ impl Renderer {
             }
             out.push(Prepared {
                 stencil: 0,
+                indirect: None,
                 pipeline,
                 bind_group,
                 offsets,
@@ -3182,6 +3228,7 @@ impl Renderer {
                     let (bind_group, offsets) = self.bind(&program, &binds);
                     main.push(Prepared {
                         stencil: 0,
+                        indirect: None,
                         pipeline: pipeline.clone(),
                         bind_group,
                         offsets,
@@ -3284,6 +3331,7 @@ impl Renderer {
                 let (bind_group, offsets) = self.bind(&program, &binds);
                 main.push(Prepared {
                     stencil: 0,
+                    indirect: None,
                     pipeline,
                     bind_group,
                     offsets,
@@ -3348,6 +3396,7 @@ impl Renderer {
                 let pipeline = self.pipeline(&program, &key);
                 main.push(Prepared {
                     stencil: 0,
+                    indirect: None,
                     pipeline,
                     bind_group: bind_group.clone(),
                     offsets: offsets.clone(),
@@ -3423,6 +3472,7 @@ impl Renderer {
                     pass.dispatch_workgroups((*groups).min(65535), groups.div_ceil(65535), 1);
                 }
             }
+            self.run_instance_culls(&mut enc);
             let grabs = std::mem::take(&mut self.grab_points);
             if grabs.is_empty() {
                 let attachments = [
@@ -4136,6 +4186,7 @@ impl Renderer {
             let (bind_group, offsets) = self.bind(&cp.program, &binds);
             out.push(Prepared {
                 stencil: *stencil,
+                indirect: None,
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
@@ -4387,6 +4438,7 @@ impl Renderer {
         let (bind_group, offsets) = self.bind(program, &binds);
         let draw = Prepared {
             stencil: 0,
+            indirect: None,
             pipeline,
             bind_group,
             offsets,
@@ -4893,6 +4945,7 @@ impl Renderer {
             let (bind_group, offsets) = self.bind(&program, &binds);
             draws.push(Prepared {
                 stencil: 0,
+                indirect: None,
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,

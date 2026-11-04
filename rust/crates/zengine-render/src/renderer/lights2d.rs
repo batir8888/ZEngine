@@ -471,6 +471,7 @@ impl Renderer {
             let (bind_group, offsets) = self.bind(&program, &binds);
             out.push(Prepared {
                 stencil: 0,
+                indirect: None,
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
