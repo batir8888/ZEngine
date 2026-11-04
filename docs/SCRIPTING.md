@@ -570,6 +570,28 @@ Shader "Custom/Outlined" {
 `Comp [_StencilComp]` (числа `CompareFunction` / `StencilOp`, как в Unity). Так делаются маски, порталы и
 «окна» — маска с `ColorMask 0` и `Pass Replace` в ранней очереди, объекты за ней с `Comp Equal`.
 
+**Инстансинг.** Шейдер с `#pragma multi_compile_instancing` рисует объекты с одним мешем и материалом одним вызовом, и
+в основном проходе, и в картах теней. В шейдере нужны две строки: вход экземпляра и настройка в начале вершинной функции
+(`ZEngineAttributes` уже содержит вход, в своей структуре вершины добавьте `ZENGINE_INSTANCE_INPUT`):
+
+```hlsl
+#pragma multi_compile_instancing
+#include "ZEngine.hlsl"
+V2F vert(ZEngineAttributes v) {
+    ZENGINE_SETUP_INSTANCE(v);
+    V2F o;
+    o.pos = ZEngineObjectToClip(v.positionOS);
+    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    return o;
+}
+```
+
+После `ZENGINE_SETUP_INSTANCE` матрицы `world` и `worldInvT` и функции `ZEngineObjectTo...` дают данные экземпляра.
+В пиксельном шейдере этих матриц нет: нужные значения передавайте из вершинного. Графы Shader Graph объявляют инстансинг
+сами, если их пиксельная часть не читает матрицу объекта. Объекты со своим `MaterialPropertyBlock`, разными ключевыми
+словами рендерера или цветом `Renderer.color` и скиннинговые рисуются отдельно. Прозрачные объекты тоже рисуются по одному:
+их порядок важнее.
+
 `UsePass "Custom/Other/OUTLINE"` внутри `SubShader` берёт проход с именем `OUTLINE` (регистр не важен) у шейдера
 `Custom/Other` — с его состояниями и блоками HLSLINCLUDE; программа прохода видит свойства текущего шейдера.
 Правка исходного шейдера пересобирает и тот, что взял его проход.

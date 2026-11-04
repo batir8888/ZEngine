@@ -163,6 +163,13 @@ pub fn precompile_with(
                 if virtual_textures {
                     sets.push(keywords.iter().cloned().chain(["ZE_VT_FALLBACK".to_owned()]).collect());
                 }
+                if p.instancing {
+                    let instanced: Vec<Vec<String>> = sets
+                        .iter()
+                        .map(|set| set.iter().cloned().chain([custom::INSTANCING.to_owned()]).collect())
+                        .collect();
+                    sets.extend(instanced);
+                }
                 let mut ok = true;
                 for set in &sets {
                     let (source, defines) = match custom::variant_input(db, &s, pass, set) {

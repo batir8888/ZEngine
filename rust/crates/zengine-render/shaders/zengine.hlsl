@@ -52,13 +52,36 @@ cbuffer FrameCB : register(b0) {
     float4 skyAmbient[3];
 };
 cbuffer ObjectCB : register(b1) {
+#ifdef ZENGINE_INSTANCING
+    row_major float4x4 zengineObjectWorld;      // unused: the matrices come with the instance
+    row_major float4x4 zengineObjectWorldInvT;
+#else
     row_major float4x4 world;
     row_major float4x4 worldInvT;
+#endif
     float4 tint;
     float4 lodFade;   // x: part of the pixels kept (LOD cross-fade), y: 1 = complementary pattern, z: no shadows,
                       // w: 1 = lightmapped
     float4 lightmapST;   // lightmap UV * xy + zw
 };
+// `#pragma multi_compile_instancing`: objects with one mesh and material draw as one instanced draw. The vertex input
+// declares ZENGINE_INSTANCE_INPUT and the vertex entry starts with ZENGINE_SETUP_INSTANCE(v). The object matrices then
+// exist in the vertex stage only: the fragment stage must not read world or worldInvT.
+#ifdef ZENGINE_INSTANCING
+static float4x4 world;
+static float4x4 worldInvT;
+#define ZENGINE_INSTANCE_INPUT \
+    float4 zengineWorld0 : ZENGINE_INSTANCE0; float4 zengineWorld1 : ZENGINE_INSTANCE1; \
+    float4 zengineWorld2 : ZENGINE_INSTANCE2; float4 zengineWorld3 : ZENGINE_INSTANCE3; \
+    float4 zengineNormal0 : ZENGINE_INSTANCE4; float4 zengineNormal1 : ZENGINE_INSTANCE5; \
+    float4 zengineNormal2 : ZENGINE_INSTANCE6;
+#define ZENGINE_SETUP_INSTANCE(v) \
+    world = float4x4(v.zengineWorld0, v.zengineWorld1, v.zengineWorld2, v.zengineWorld3); \
+    worldInvT = float4x4(v.zengineNormal0, v.zengineNormal1, v.zengineNormal2, float4(0, 0, 0, 1))
+#else
+#define ZENGINE_INSTANCE_INPUT
+#define ZENGINE_SETUP_INSTANCE(v)
+#endif
 cbuffer BoneCB : register(b4) {
     row_major float4x4 bones[256];
 };
@@ -92,7 +115,7 @@ SamplerState samProbe : register(s3);
 
 float3 ToLinear(float3 c) { return pow(max(c, 0.0), 2.2); }
 
-struct ZEngineAttributes { float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; };
+struct ZEngineAttributes { float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; ZENGINE_INSTANCE_INPUT };
 
 float3 ZEngineObjectToWorld(float3 p) { return mul(float4(p, 1.0), world).xyz; }
 float4 ZEngineWorldToClip(float3 p) { return mul(float4(p, 1.0), viewProj); }

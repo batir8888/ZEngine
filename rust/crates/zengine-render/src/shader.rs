@@ -157,6 +157,8 @@ pub struct ShaderPass {
     pub keyword_sets: Vec<Vec<String>>,
     /// Per keyword set: declared with shader_feature (builds leave out the variants no material uses).
     pub feature_sets: Vec<bool>,
+    /// `#pragma multi_compile_instancing`: the pass can draw many objects as one instanced draw.
+    pub instancing: bool,
     /// HLSL between HLSLPROGRAM and ENDHLSL (pragmas removed, line numbers kept).
     pub program: String,
     /// Line of the program in the file (for error messages).
@@ -183,6 +185,7 @@ impl Default for ShaderPass {
             fragment_entry: String::new(),
             keyword_sets: Vec::new(),
             feature_sets: Vec::new(),
+            instancing: false,
             program: String::new(),
             program_line: 1,
         }
@@ -541,6 +544,8 @@ fn read_pragma(t: &str, p: &mut ShaderPass) {
         p.vertex_entry = w[2].into();
     } else if w.len() >= 3 && w[1] == "fragment" {
         p.fragment_entry = w[2].into();
+    } else if w.len() == 2 && w[1] == "multi_compile_instancing" {
+        p.instancing = true;
     } else if w.len() >= 3 && (w[1].starts_with("multi_compile") || w[1].starts_with("shader_feature")) {
         let feature = w[1].starts_with("shader_feature");
         let mut set: Vec<String> =
@@ -992,6 +997,7 @@ impl Parser {
                     fragment_entry: top.fragment_entry,
                     keyword_sets: top.keyword_sets,
                     feature_sets: top.feature_sets,
+                    instancing: top.instancing,
                     program,
                     program_line,
                     ..self.base.clone()
@@ -1013,6 +1019,7 @@ impl Parser {
             }
             p.keyword_sets.splice(0..0, inc.keyword_sets.iter().cloned());
             p.feature_sets.splice(0..0, inc.feature_sets.iter().copied());
+            p.instancing |= inc.instancing;
         }
         self.s.summarize();
         let s = &mut self.s;
@@ -1060,6 +1067,14 @@ impl ShaderAsset {
     /// shader (as in Unity, a shader with neither casts none).
     pub fn casts_shadows(&self) -> bool {
         self.shadow_caster().is_some() || (!self.fallback.is_empty() && !ieq(&self.fallback, "Off"))
+    }
+
+    /// Objects with this shader can draw as instanced runs in the main pass: every forward pass declares instancing and
+    /// nothing grabs the screen between objects.
+    pub fn instanced_forward(&self) -> bool {
+        self.errors.is_empty()
+            && self.passes.iter().all(|p| p.grab.is_empty())
+            && self.forward_passes().all(|(_, p)| p.instancing)
     }
 
     /// The ShadowCaster pass and its index.

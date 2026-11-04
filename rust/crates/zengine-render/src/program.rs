@@ -165,6 +165,9 @@ pub fn input_semantics(words: &[u32]) -> Vec<(String, u32)> {
 pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], String> {
     let mut loc = [255u8; 3];
     for (sem, l) in semantics {
+        if sem.starts_with(INSTANCE_SEMANTIC) {
+            continue;
+        }
         let slot = match sem.as_str() {
             "POSITION" | "POSITION0" => 0,
             "NORMAL" | "NORMAL0" => 1,
@@ -174,6 +177,23 @@ pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], Stri
         loc[slot] = *l as u8;
     }
     Ok(loc)
+}
+
+/// Semantic of ZENGINE_INSTANCE_INPUT, followed by the number of the row.
+const INSTANCE_SEMANTIC: &str = "ZENGINE_INSTANCE";
+
+/// Locations of the rows of ZENGINE_INSTANCE_INPUT (255: a row the shader does not use, which the compiler removed;
+/// None: no row at all, the vertex entry does not read them).
+pub fn instance_input_locations(semantics: &[(String, u32)]) -> Option<[u8; 7]> {
+    let mut loc = [255; 7];
+    let mut any = false;
+    for (sem, l) in semantics {
+        if let Some(row) = sem.strip_prefix(INSTANCE_SEMANTIC).and_then(|n| n.parse::<usize>().ok()) {
+            *loc.get_mut(row)? = *l as u8;
+            any = true;
+        }
+    }
+    any.then_some(loc)
 }
 
 /// A compiled stage: the naga module and its entry point.
@@ -538,6 +558,8 @@ pub enum VertexKind {
     MeshMapped([u8; 3]),
     /// Mesh vertices plus a per-instance stream: world rows, normal rows.
     MeshInstanced,
+    /// [`VertexKind::MeshMapped`] plus the per-instance stream, read at the given locations.
+    MeshMappedInstanced([u8; 3], [u8; 7]),
     /// Mesh vertices plus a second stream of joint indices (u8 x4) and weights.
     Skinned,
     /// Mesh vertices plus a second stream of lightmap UVs (location 3).
@@ -584,6 +606,14 @@ impl VertexKind {
                     attributes: &INST_ATTRS,
                 },
             ],
+            VertexKind::MeshMappedInstanced(loc, inst) => vec![
+                vertex(32, mapped_attributes(loc)),
+                wgpu::VertexBufferLayout {
+                    array_stride: 112,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: mapped_instance_attributes(inst),
+                },
+            ],
             VertexKind::Skinned => vec![vertex(32, &MESH_ATTRS), vertex(20, &SKIN_ATTRS)],
             VertexKind::MeshLightmapped => vec![vertex(32, &MESH_ATTRS), vertex(8, &UV2_ATTRS)],
             VertexKind::Line => vec![vertex(28, &LINE_ATTRS)],
@@ -592,6 +622,26 @@ impl VertexKind {
             VertexKind::Ui => vec![vertex(52, &UI_ATTRS)],
         }
     }
+}
+
+/// Per-instance attributes (world rows, normal rows) at the given locations (kept for the life of the process).
+fn mapped_instance_attributes(loc: [u8; 7]) -> &'static [wgpu::VertexAttribute] {
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<HashMap<[u8; 7], &'static [wgpu::VertexAttribute]>>> = LazyLock::new(Default::default);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    c.entry(loc).or_insert_with(|| {
+        let attrs: Vec<wgpu::VertexAttribute> = loc
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l != 255)
+            .map(|(i, &l)| wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: i as u64 * 16,
+                shader_location: l as u32,
+            })
+            .collect();
+        Box::leak(attrs.into_boxed_slice())
+    })
 }
 
 /// Mesh attributes at the given locations (kept for the life of the process: one per distinct mapping).

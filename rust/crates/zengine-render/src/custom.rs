@@ -9,15 +9,21 @@ use zengine_core::Json;
 
 use crate::dxc::Stage;
 use crate::program::{
-    LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics, mesh_input_locations,
+    LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics, instance_input_locations,
+    mesh_input_locations,
 };
 use crate::shader::{PropertyType, ShaderAsset, expand_includes, resolve_include, shader_globals};
+
+/// The keyword of the variants drawn as instanced runs (`#pragma multi_compile_instancing`).
+pub const INSTANCING: &str = "ZENGINE_INSTANCING";
 
 /// A compiled variant of a shader asset's pass.
 pub struct CustomProgram {
     pub program: Arc<Program>,
     /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
     pub inputs: [u8; 3],
+    /// Locations of the instance rows in an instanced variant.
+    pub instance: Option<[u8; 7]>,
 }
 
 /// What DXC compiles for a variant of pass `pass`: the full source (generated property declarations, HLSLINCLUDE
@@ -51,11 +57,19 @@ pub fn build(
     let p = &s.passes[pass];
     let semantics = input_semantics(&compile_cached_reflect(&source, &p.vertex_entry, Stage::Vertex, &defines)?);
     let inputs = mesh_input_locations(&semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
+    let instance = instance_input_locations(&semantics);
+    if instance.is_none() && keywords.iter().any(|k| k == INSTANCING) {
+        return Err(format!(
+            "Shader '{}': multi_compile_instancing needs ZENGINE_INSTANCE_INPUT in the vertex input and \
+             ZENGINE_SETUP_INSTANCE(v) in the vertex entry",
+            s.name
+        ));
+    }
     let vs = build_stage(device, &source, &p.vertex_entry, Stage::Vertex, &defines)?;
     let fs = build_stage(device, &source, &p.fragment_entry, Stage::Fragment, &defines)?;
     let name = if p.name.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, p.name) };
     let program = Arc::new(Program::new(device, &name, vs, Some(fs), &LayoutOverrides::default()));
-    Ok(CustomProgram { program, inputs })
+    Ok(CustomProgram { program, inputs, instance })
 }
 
 /// The program key: shader reference, file stamp, pass and active keywords.
