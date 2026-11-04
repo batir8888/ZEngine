@@ -48,6 +48,9 @@ pub struct PostSettings {
     pub ssr_intensity: f32,
     pub ssr_max_distance: f32,
     pub ssr_thickness: f32,
+    /// Half resolution, fewer steps, nothing traced for what could not show: the out-of-the-box look's. Never saved, a
+    /// scene's own settings stay as they were.
+    pub ssr_half: bool,
     // Screen-space ray-traced global illumination: rays from each pixel of the built-in material over the depth buffer
     // give its ambient occlusion, bent normal and the light bounced from what they hit, up to `ssrtgi_radius` (world
     // units). Replaces `ssao` while on.
@@ -100,6 +103,7 @@ impl Default for PostSettings {
             ssr_intensity: 1.0,
             ssr_max_distance: 30.0,
             ssr_thickness: 0.5,
+            ssr_half: false,
             ssrtgi: false,
             ssrtgi_preset: 1,
             ssrtgi_resolution: 1,
@@ -147,6 +151,8 @@ impl PostSettings {
             ssao: true, // where global illumination cannot run (OpenGL)
             ssrtgi: true,
             ssrtgi_preset: 0,
+            ssr: true,
+            ssr_half: true,
             ..Self::default()
         }
     }
@@ -421,6 +427,9 @@ pub fn resolve_camera_post(
             effect(&mut s.ssr, pr.ssr, &mut s.ssr_intensity, pr.ssr_intensity, t);
             s.ssr_max_distance = mix(s.ssr_max_distance, pr.ssr_max_distance, t);
             s.ssr_thickness = mix(s.ssr_thickness, pr.ssr_thickness, t);
+            if t > 0.5 {
+                s.ssr_half = false;
+            }
         }
         if o & PostSettings::SSRTGI != 0 {
             effect(&mut s.ssrtgi, pr.ssrtgi, &mut s.ssrtgi_gi_intensity, pr.ssrtgi_gi_intensity, t);

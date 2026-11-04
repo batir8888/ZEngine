@@ -2245,7 +2245,7 @@ impl Renderer {
         let shaded = post_on && draw_mode == DrawMode::Shaded;
         let gi_on = shaded && vp.post.ssrtgi && !self.opengl;
         // Screen-space reflections need the surfaces' normals and smoothness: a second target of the main pass.
-        let gbuffer = (shaded && (vp.post.ssr || gi_on))
+        let gbuffer = (shaded && (self.ssr_on(&vp.post) || gi_on))
             .then(|| ensure_post(&self.gpu.device, &mut self.post.gbuffer, rt.width, rt.height));
         let gi_targets = gi_on.then(|| {
             let device = &self.gpu.device;
@@ -3237,7 +3237,7 @@ impl Renderer {
                 (gi, ", SSRTGI"),
                 (vp.post.dof, ", depth of field"),
                 (vp.post.motion_blur, ", motion blur"),
-                (lit && vp.post.ssr, ", SSR"),
+                (lit && self.ssr_on(&vp.post), ", SSR"),
             ] {
                 if on {
                     effects += name;
@@ -3960,17 +3960,24 @@ impl Renderer {
             fwd.x,
             fwd.y,
             fwd.z,
-            flag(post.ssr && self.post.ssr.is_some()),
+            flag(self.ssr_on(post) && self.post.ssr.is_some()),
             rt.width as f32,
             rt.height as f32,
             flag(post.auto_exposure),
-            0.0,
+            flag(post.ssr_half),
         ];
         p.inv_view_proj = cb::mat(&view_proj.inverse());
         p.view_proj = cb::mat(&view_proj);
         p.prev_view_proj = cb::mat(&prev);
-        p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), 48.0];
+        let ssr_steps = if post.ssr_half { 32.0 } else { 48.0 };
+        p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), ssr_steps];
         p
+    }
+
+    /// Whether a view gets its reflections: the out-of-the-box look does without them where it does without global
+    /// illumination for the price of a frame (OpenGL, the web player); whoever asks for them gets them everywhere.
+    fn ssr_on(&self, post: &PostSettings) -> bool {
+        post.ssr && !(post.ssr_half && self.opengl)
     }
 
     /// One fullscreen pass into `target`: sources bound to t0..t4.
@@ -4231,10 +4238,11 @@ impl Renderer {
             self.run_auto_exposure(enc, vp, rt, hdr);
         }
         let rt = &*rt;
-        let gbuffer = gbuffer.filter(|_| vp.post.ssr);
-        // Screen-space reflections (full resolution): the reflected colour and its weight, blended in the composite.
+        let gbuffer = gbuffer.filter(|_| self.ssr_on(&vp.post));
+        // Screen-space reflections: the reflected colour and its weight, blended in the composite.
         let ssr = gbuffer.map(|g| {
-            let a = ensure_post(&device, &mut self.post.ssr, rt.width, rt.height);
+            let div = if vp.post.ssr_half { 2 } else { 1 };
+            let a = ensure_post(&device, &mut self.post.ssr, rt.width / div, rt.height / div);
             let c = self.post_params(vp, rt, (false, false, false), 0.0, 0.0, 0.0, 0.0);
             let program = self.programs.ssr.clone();
             self.post_pass(enc, &program, &a, HDR_FORMAT, c, [Some(hdr), None, Some(&depth), None, None, Some(g)]);

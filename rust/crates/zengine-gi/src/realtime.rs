@@ -5,8 +5,12 @@
 //!
 //! A ray from a probe that leaves the scene brings the sky. One that meets a surface brings what the surface emits and
 //! reflects: the lights there (with shadow rays) and what the grids hold there already, so that light bounces further
-//! with every round. Rigid meshes get a ray tree each, shared by all their instances, under a tree of the objects;
-//! skinned meshes, transparent surfaces and instance batches are not in it.
+//! with every round. Rigid meshes get a ray tree each, shared by all their instances, under a tree of the objects, and
+//! rays read the colours and the holes of their textures from tiles; skinned meshes and transparent surfaces are not in it.
+//!
+//! What gets traced is a matter of what changed. Around something that moved probes start over; something large also has
+//! the `Lit` probes of a wide area looked at once, with the rays of their last update, and those whose light is not what it
+//! was pass it on to their neighbours. That is how light finds its way through a door without tracing a house per frame.
 
 use std::sync::Arc;
 

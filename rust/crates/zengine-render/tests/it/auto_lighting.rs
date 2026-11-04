@@ -1,7 +1,7 @@
 //! The out-of-the-box lighting in frames: a sky over a sun, real-time probes that keep it out of closed rooms, and
 //! settings that switch it off.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use zengine_assets::{AssetDatabase, Material};
@@ -11,6 +11,18 @@ use zengine_scene::components::{Light, MeshRenderer, register_builtin_components
 use zengine_scene::{InstanceBatch, Scene};
 
 const SIZE: u32 = 64;
+
+/// One of these tests at a time. Each waits for threads of low priority: drawing away side by side with all the cores
+/// taken, they would keep those threads off the CPU for as long as they wait, and the GPU busy for every other test.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Between two frames of waiting for the probes: their threads need the CPU, not more frames.
+fn pause() {
+    std::thread::sleep(Duration::from_millis(2));
+}
 
 fn renderer() -> Option<Renderer> {
     match Renderer::headless() {
@@ -98,6 +110,7 @@ fn settled_mean(
         if r.lighting_settled() || start.elapsed() > Duration::from_secs(60) {
             break;
         }
+        pause();
     }
     assert!(r.lighting_settled(), "the probes keep tracing");
     // The last grids may have been taken in the frame that said so.
@@ -142,6 +155,7 @@ fn accumulate(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, vp: &View
     let start = Instant::now();
     r.render_scene(db, s, vp, rt);
     while !r.lighting_settled() {
+        pause();
         r.render_scene(db, s, vp, rt);
         assert!(start.elapsed() < Duration::from_secs(60), "the probes keep tracing");
     }
@@ -167,6 +181,7 @@ fn lit_view(s: &Scene, eye: Vec3, target: Vec3, aspect: f32) -> ViewParams<'stat
 
 #[test]
 fn a_patch_of_sun_makes_no_blots_before_anything_has_accumulated() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let (w, h) = (640, 360);
@@ -187,6 +202,7 @@ fn a_patch_of_sun_makes_no_blots_before_anything_has_accumulated() {
 
 #[test]
 fn no_light_comes_through_where_two_walls_meet() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let (w, h) = (640, 360);
@@ -227,6 +243,7 @@ fn no_light_comes_through_where_two_walls_meet() {
 
 #[test]
 fn a_sphere_shows_no_seams_of_its_bent_normal() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let size = 256;
@@ -256,6 +273,7 @@ fn a_sphere_shows_no_seams_of_its_bent_normal() {
 
 #[test]
 fn a_closed_room_stays_dark_and_a_yard_gets_a_blue_ambient_light() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let mut rt = r.create_render_target(SIZE, SIZE);
@@ -270,6 +288,7 @@ fn a_closed_room_stays_dark_and_a_yard_gets_a_blue_ambient_light() {
 
 #[test]
 fn without_the_setting_the_scene_lights_as_it_always_did() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let mut rt = r.create_render_target(SIZE, SIZE);
@@ -288,6 +307,7 @@ fn without_the_setting_the_scene_lights_as_it_always_did() {
 
 #[test]
 fn a_roof_of_instances_keeps_the_sky_out() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let mut rt = r.create_render_target(SIZE, SIZE);
@@ -327,6 +347,7 @@ fn a_roof_of_instances_keeps_the_sky_out() {
 
 #[test]
 fn moving_a_wall_away_lets_the_light_in() {
+    let _alone = alone();
     let Some(mut r) = renderer() else { return };
     let mut db = database();
     let mut rt = r.create_render_target(SIZE, SIZE);

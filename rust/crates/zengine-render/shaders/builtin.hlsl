@@ -419,18 +419,26 @@ float3 HueShift(float3 c, float deg) {
 // Screen-space reflections: from each pixel with a smooth surface in the g-buffer, a ray along the mirror direction
 // is marched over the depth buffer; where it passes just behind the depth of what is on screen, that is reflected.
 // Output: the reflected colour and its weight (smoothness, Fresnel, fades at the screen edges and far along the ray).
+// p9.w: half resolution, where nothing is traced for a weight that could not show and the dither stays, since nothing
+// accumulates what an animated one would average out.
 Texture2D extraTex : register(t5);   // PSSsr: the g-buffer; PSComposite: the reflections
+float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 float4 PSSsr(FsOut i) : SV_Target {
     float d = SceneDepth(i.uv);
     if (d >= 0.99999) return 0;
-    float4 g = extraTex.Load(int3(i.pos.xy, 0));
+    float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * p9.xy, 0));
     if (g.z < 0.05) return 0;
     float3 p = WorldFromDepth(i.uv, d);
     float3 n = DecodeNormal(g.xy);
     float3 v = normalize(p - p7.yzw);
     float3 r = reflect(v, n);
+    float ndv = saturate(dot(n, -v));
+    float f = g.w + (1.0 - g.w) * pow(1.0 - ndv, 5.0);
+    // A sharp mirror image is no likeness of what a rough surface shows: half resolution keeps it to polished ones.
+    float gloss = g.z * g.z * (p9.w > 0.5 ? smoothstep(0.55, 0.8, g.z) : 1.0);
+    if (p9.w > 0.5 && gloss * f * p10.x < 0.02) return 0;
     int steps = max((int)p10.w, 1);
-    float jitter = Hash(i.pos.xy + p5.z);
+    float jitter = p9.w > 0.5 ? GradientNoise(i.pos.xy) : Hash(i.pos.xy + p5.z);
     float3 start = p + n * 0.02;
     float2 hitUv = 0;
     float hitT = -1;
@@ -471,10 +479,11 @@ float4 PSSsr(FsOut i) : SV_Target {
     }
     if (hitT < 0.0) return 0;
     float2 edge = saturate(min(hitUv, 1.0 - hitUv) * 10.0);
-    float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate(-dot(r, v) * 4.0 + 4.0);
-    float ndv = saturate(dot(n, -v));
-    float f = g.w + (1.0 - g.w) * pow(1.0 - ndv, 5.0);
-    float w = saturate(g.z * g.z * f * fade * p10.x);
+    // A ray along the view may be lost behind what is on screen, but it is also what a floor mirrors far away: half
+    // resolution lets it through until it is nearly parallel.
+    float grazing = p9.w > 0.5 ? 24.0 : 4.0;
+    float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate((1.0 - dot(r, v)) * grazing);
+    float w = saturate(gloss * f * fade * p10.x);
     return float4(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, w);
 }
 
@@ -497,7 +506,6 @@ struct GiTargets { float4 gi : SV_Target0; float4 surface : SV_Target1; };
 
 float ViewDepth(float d) { return p11.z > 0.5 ? (d - p11.y) / p11.x : p11.y / (d - p11.x); }
 float ClipViewDepth(float4 clip) { return p11.z > 0.5 ? (clip.z - p11.y) / p11.x : clip.w; }
-float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 // The full-resolution pixel under a pixel of a texture of size p14.xy.
 int3 GiFullPixel(float2 p) { return int3(clamp(p, 0.0, p14.xy - 1.0) * p9.xy / p14.xy, 0); }
 // Whether the main pass's targets describe what is in a pixel at this view depth. A custom shader writes none of
@@ -748,6 +756,34 @@ float4 PSExposure(FsOut i) : SV_Target {
 
 Texture2D exposureTex : register(t6);   // PSComposite: the state of PSExposure
 
+// Reflections of half resolution at a pixel of the full one: of the four texels around it, those on its surface. Without
+// that, what is reflected on a floor would spill over what stands in front of it. Weighted by alpha, or the colour would
+// darken towards texels that found nothing.
+float4 SsrUpsampled(float2 uv) {
+    if (extraTex.Sample(samPostLin, uv).a <= 0.0) return 0;
+    float centre = length(WorldFromDepth(uv, SceneDepth(uv)) - p7.yzw);
+    float2 size = floor(p9.xy * 0.5);
+    float2 at = uv * size - 0.5;
+    int2 first = int2(floor(at));
+    float2 share = at - floor(at);
+    float3 colour = 0;
+    float alpha = 0, total = 0;
+    [unroll] for (int y = 0; y <= 1; ++y) {
+        [unroll] for (int x = 0; x <= 1; ++x) {
+            int2 texel = clamp(first + int2(x, y), int2(0, 0), int2(size) - 1);
+            float2 tuv = (float2(texel) + 0.5) / size;
+            float apart = abs(length(WorldFromDepth(tuv, SceneDepth(tuv)) - p7.yzw) - centre);
+            float same = saturate(1.0 - apart / (0.02 * centre + 0.01));
+            float w = (x == 0 ? 1.0 - share.x : share.x) * (y == 0 ? 1.0 - share.y : share.y) * max(same, 1e-3);
+            float4 s = extraTex.Load(int3(texel, 0));
+            colour += s.rgb * s.a * w;
+            alpha += s.a * w;
+            total += w;
+        }
+    }
+    return float4(colour / max(alpha, 1e-5), alpha / max(total, 1e-5));
+}
+
 float4 PSComposite(FsOut i) : SV_Target {
     float2 uv = i.uv;
     float3 base;
@@ -774,7 +810,7 @@ float4 PSComposite(FsOut i) : SV_Target {
     }
     if (p4.y > 0.5) base *= lerp(1.0, aoTex.Sample(samPostLin, uv).r, p4.z);
     if (p8.w > 0.5) {   // screen-space reflections
-        float4 refl = extraTex.Sample(samPostLin, uv);
+        float4 refl = p9.w > 0.5 ? SsrUpsampled(uv) : extraTex.Sample(samPostLin, uv);
         base = lerp(base, refl.rgb, refl.a);
     }
 
