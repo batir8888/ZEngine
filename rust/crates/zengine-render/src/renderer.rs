@@ -643,6 +643,8 @@ pub struct Renderer {
     /// The view's built-in cutout materials that cast shadows, by material.
     cutouts: FastMap<usize, CutoutCaster>,
     no_shadow: FastSet<usize>,
+    /// The view's shadow casters with double-sided materials: their back faces cast too.
+    two_sided: FastSet<usize>,
     /// The view's time (shader `_Time`), for the shadow passes.
     view_time: f32,
     shader_errors: HashMap<String, String>,
@@ -699,7 +701,7 @@ pub struct Renderer {
     /// Scratch of a shadow pass: instanced and skinned casters, instanced casters by mesh, instance data.
     shadow_batch: Vec<usize>,
     shadow_skinned: Vec<usize>,
-    shadow_keyed: Vec<(u64, usize)>,
+    shadow_keyed: Vec<((u64, bool), usize)>,
     shadow_instances: Vec<InstanceData>,
     /// Render textures by the address of their texture asset.
     render_textures: FastMap<usize, RenderTexture>,
@@ -990,6 +992,7 @@ impl Renderer {
             casters: FastMap::default(),
             cutouts: FastMap::default(),
             no_shadow: FastSet::default(),
+            two_sided: FastSet::default(),
             view_time: 0.0,
             shader_errors: HashMap::new(),
             compute: HashMap::new(),
@@ -1571,6 +1574,19 @@ impl Renderer {
             || (!self.lod.hidden.is_empty() && self.lod.hidden.contains(&go))
     }
 
+    /// The pipeline of shadow casters drawn by `program`: the casters' bias, the fragment stage (if it has one) for
+    /// clip().
+    fn shadow_pipeline(&mut self, program: &Program, vertex: VertexKind, two_sided: bool) -> wgpu::RenderPipeline {
+        let mut key = PipelineKey::new(program, vertex, None, Some(SHADOW_FORMAT));
+        key.depth_bias = SHADOW_BIAS;
+        key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
+        key.depth_only_fragment = true;
+        if two_sided {
+            key.cull = None;
+        }
+        self.pipeline(program, &key)
+    }
+
     /// Depth-only pass of the shadow casters into `target`; casters outside the sphere (when given) are skipped.
     /// `casters`: indices into the frame's draws to consider (None: all).
     fn render_shadow_depth(
@@ -1667,8 +1683,8 @@ impl Renderer {
         // made unique with the position are sorted fully).
         let mut keyed = std::mem::take(&mut self.shadow_keyed);
         keyed.clear();
-        keyed.extend(batch.iter().map(|&i| (self.draws[i].gpu.id, i)));
-        keyed.sort_by_key(|&(id, _)| id);
+        keyed.extend(batch.iter().map(|&i| ((self.draws[i].gpu.id, self.two_sided.contains(&i)), i)));
+        keyed.sort_by_key(|&(key, _)| key);
         let mut draws = std::mem::take(&mut self.shadow_draws);
         if !keyed.is_empty() {
             let mut inst = std::mem::take(&mut self.shadow_instances);
@@ -1677,18 +1693,21 @@ impl Renderer {
             let (ivb, ioff) = self.push_stream(bytemuck::cast_slice(&inst));
             self.shadow_instances = inst;
             let program = self.programs.shadow_inst.clone();
-            let mut key = PipelineKey::new(&program, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
-            key.depth_bias = SHADOW_BIAS;
-            key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
-            let pipeline = self.pipeline(&program, &key);
+            let pipeline = self.shadow_pipeline(&program, VertexKind::MeshInstanced, false);
             let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             let mut i = 0;
             while i < keyed.len() {
-                let g = self.draws[keyed[i].1].gpu.clone();
-                let n = if capturing { 1 } else { keyed[i..].iter().take_while(|e| e.0 == g.id).count() };
+                let (group, rec) = keyed[i];
+                let g = self.draws[rec].gpu.clone();
+                let n = if capturing { 1 } else { keyed[i..].iter().take_while(|e| e.0 == group).count() };
+                let pipeline = if group.1 {
+                    self.shadow_pipeline(&program, VertexKind::MeshInstanced, true)
+                } else {
+                    pipeline.clone()
+                };
                 draws.push(Prepared {
                     stencil: 0,
-                    pipeline: pipeline.clone(),
+                    pipeline,
                     bind_group: bg.clone(),
                     offsets: offsets.clone(),
                     // The group's instances from the buffer offset, not from a first instance (OpenGL reads per
@@ -1709,10 +1728,7 @@ impl Renderer {
         // Instance batch chunks: their batch's instance runs (one run per chunk when capturing).
         if !chunks.is_empty() {
             let program = self.programs.shadow_inst.clone();
-            let mut key = PipelineKey::new(&program, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
-            key.depth_bias = SHADOW_BIAS;
-            key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
-            let pipeline = self.pipeline(&program, &key);
+            let pipeline = self.shadow_pipeline(&program, VertexKind::MeshInstanced, false);
             let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             if capturing {
                 chunks.retain(|&i| self.capture.record(|| shadow_event(&self.draws[i])));
@@ -1722,11 +1738,16 @@ impl Renderer {
             for group in groups {
                 self.draws.chunk_runs(group.iter().copied(), &mut runs);
                 for &(rec, first, count) in &runs {
+                    let pipeline = if self.two_sided.contains(&rec) {
+                        self.shadow_pipeline(&program, VertexKind::MeshInstanced, true)
+                    } else {
+                        pipeline.clone()
+                    };
                     let r = &self.draws[rec];
                     let (g, buffer) = (&r.gpu, &r.instances.as_ref().expect("chunk").buffer);
                     draws.push(Prepared {
                         stencil: 0,
-                        pipeline: pipeline.clone(),
+                        pipeline,
                         bind_group: bg.clone(),
                         offsets: offsets.clone(),
                         vbs: smallvec![
@@ -1755,10 +1776,7 @@ impl Renderer {
                 self.push_cb(&o)
             });
             let program = self.programs.shadow_skinned.clone();
-            let mut key = PipelineKey::new(&program, VertexKind::Skinned, None, Some(SHADOW_FORMAT));
-            key.depth_bias = SHADOW_BIAS;
-            key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
-            let pipeline = self.pipeline(&program, &key);
+            let pipeline = self.shadow_pipeline(&program, VertexKind::Skinned, self.two_sided.contains(&i));
             let (bind_group, offsets) =
                 self.bind(&program, &Binds::default().cb(0, frame_ref).cb(1, obj_ref).cb(4, bones));
             draws.push(Prepared {
@@ -1848,16 +1866,6 @@ impl Renderer {
             let object = self.push_cb(&o);
             let binds =
                 || Binds::default().cb(0, frame_ref).cb(1, object).cb(2, material).tex(0, &albedo).sam(0, &sampler);
-            let pipeline = |this: &mut Self, program: &Arc<Program>, vertex| {
-                let mut key = PipelineKey::new(program, vertex, None, Some(SHADOW_FORMAT));
-                key.depth_bias = SHADOW_BIAS;
-                key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
-                key.depth_only_fragment = true;
-                if double_sided {
-                    key.cull = None;
-                }
-                this.pipeline(program, &key)
-            };
             let of = |this: &Self, chunk: bool, skin: bool| -> Vec<usize> {
                 let kind = |r: &DrawRec| r.instances.is_some() == chunk && r.skin.is_some() == skin;
                 mine.iter().copied().filter(|&i| kind(&this.draws[i])).collect()
@@ -1865,7 +1873,7 @@ impl Renderer {
             let (plain, chunks, skinned) = (of(self, false, false), of(self, true, false), of(self, false, true));
             if !plain.is_empty() || !chunks.is_empty() {
                 let program = self.programs.shadow_cutout_inst.clone();
-                let pipeline = pipeline(self, &program, VertexKind::MeshInstanced);
+                let pipeline = self.shadow_pipeline(&program, VertexKind::MeshInstanced, double_sided);
                 let (bind_group, offsets) = self.bind(&program, &binds());
                 if !plain.is_empty() {
                     let mut inst = std::mem::take(&mut self.shadow_instances);
@@ -1925,7 +1933,7 @@ impl Renderer {
             }
             if !skinned.is_empty() {
                 let program = self.programs.shadow_cutout_skinned.clone();
-                let pipeline = pipeline(self, &program, VertexKind::Skinned);
+                let pipeline = self.shadow_pipeline(&program, VertexKind::Skinned, double_sided);
                 for &i in &skinned {
                     let (gpu, bones) = (self.draws[i].gpu.clone(), self.draws[i].skin.expect("skinned"));
                     let (bind_group, offsets) = self.bind(&program, &binds().cb(4, bones));
@@ -3788,6 +3796,7 @@ impl Renderer {
     fn prepare_casters(&mut self, db: &mut AssetDatabase) {
         self.casters.clear();
         self.no_shadow.clear();
+        self.two_sided.clear();
         self.cutouts.clear();
         let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         for k in 0..self.frame_draws.len() {
@@ -3798,6 +3807,9 @@ impl Renderer {
             }
             let skinned = r.skin.is_some();
             let Some(mat) = r.mat.clone() else { continue };
+            if mat.double_sided {
+                self.two_sided.insert(i);
+            }
             // A shader that cannot be used is drawn by the built-in path, shadows included.
             let shader = if Material::is_custom_shader(&mat.shader) {
                 let shaders = &mut self.shaders;
