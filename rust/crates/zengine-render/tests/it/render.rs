@@ -154,7 +154,7 @@ fn shapes_frame(r: &mut Renderer, fxaa: bool, upscale: Option<bool>) -> Vec<u8> 
     r.readback_rgba(&rt).unwrap()
 }
 
-/// The same frame on OpenGL (the fallback API) as on the primary one, but for the shadows (none on OpenGL): they
+/// The same frame on OpenGL (the API of web builds) as on the primary one, but for the shadows (none on OpenGL): they
 /// stay within the shadowed parts of the image.
 #[test]
 fn opengl_draws_the_same_frame() {
