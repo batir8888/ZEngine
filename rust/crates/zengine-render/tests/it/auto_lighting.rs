@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use zengine_assets::{AssetDatabase, Material};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
-use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components, resolve_camera_post};
+use zengine_scene::{InstanceBatch, Scene};
 
 const SIZE: u32 = 64;
 
@@ -284,6 +284,45 @@ fn without_the_setting_the_scene_lights_as_it_always_did() {
         settled_mean(&mut r, &mut db, &mut closed, &vp, &mut rt)
     };
     assert_ne!(stock, auto);
+}
+
+#[test]
+fn a_roof_of_instances_keeps_the_sky_out() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp = view(true);
+    // No sun: nothing but the probes can tell a roof is there.
+    let walls = || {
+        let mut s = Scene::new();
+        let t = 0.4;
+        wall(&mut s, [-30.0, -1.0, -30.0], [30.0, 0.0, 30.0]);
+        wall(&mut s, [-5.0, 0.0, -5.0], [-5.0 + t, 4.0, 5.0]);
+        wall(&mut s, [5.0 - t, 0.0, -5.0], [5.0, 4.0, 5.0]);
+        wall(&mut s, [-5.0, 0.0, -5.0], [5.0, 4.0, -5.0 + t]);
+        wall(&mut s, [-5.0, 0.0, 5.0 - t], [5.0, 4.0, 5.0]);
+        s
+    };
+    let open = settled_mean(&mut r, &mut db, &mut walls(), &vp, &mut rt);
+    // Tiles that no game object stands for.
+    let mut matrices = Vec::new();
+    for x in -5..5 {
+        for z in -5..5 {
+            let centre = Vec3::new(x as f32 + 0.5, 4.2, z as f32 + 0.5);
+            matrices.push(Mat4::trs(centre, Quat::IDENTITY, Vec3::new(1.0, 0.4, 1.0)));
+        }
+    }
+    let mut roofed = walls();
+    roofed.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "test:white".into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    }]);
+    let dark = settled_mean(&mut r, &mut db, &mut roofed, &vp, &mut rt);
+    assert!(dark[1] < open[1] * 0.6, "{dark:?} against {open:?}");
 }
 
 #[test]

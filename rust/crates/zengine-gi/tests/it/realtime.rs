@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zengine_assets::{Material, Mesh, Vertex};
+use zengine_assets::{Material, Mesh, Texture, TextureFormat, Vertex};
 use zengine_gi::SkyImage;
 use zengine_gi::realtime::{COUNTS, RealtimeGi, RtLight, RtObject, SPACINGS};
 use zengine_math::{Aabb, Color, Mat4, Quat, Vec2, Vec3};
@@ -430,6 +430,88 @@ fn what_is_ahead_gets_its_light_first() {
     gi.step(1500);
     let (ahead, behind) = (camera + Vec3::new(6.0, 0.0, 0.0), camera + Vec3::new(-6.0, 0.0, 0.0));
     assert!(gi.cascade(0).updates_at(ahead) > gi.cascade(0).updates_at(behind));
+}
+
+fn texture(rgba: [u8; 4]) -> Arc<Texture> {
+    Arc::new(Texture { width: 2, height: 2, srgb: true, rgba: rgba.repeat(4), ..Default::default() })
+}
+
+fn with_map(id: u64, mesh: &Arc<Mesh>, m: &Arc<Material>, map: &Arc<Texture>, centre: Vec3, size: Vec3) -> RtObject {
+    RtObject { albedo_map: Some(map.clone()), ..block(id, mesh, m, centre, size) }
+}
+
+#[test]
+fn light_comes_through_the_holes_of_a_cutout_ceiling_only() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let fence = Arc::new(Material { blend_mode: 1, color: Color::rgba(0.8, 0.8, 0.8, 1.0), ..Default::default() });
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let run = |alpha: u8| {
+        let mut objects = room(&mesh, &white, 0.4, false);
+        objects.retain(|o| o.id != 2);
+        objects.push(with_map(
+            2,
+            &mesh,
+            &fence,
+            &texture([200, 200, 200, alpha]),
+            Vec3::new(0.0, 4.2, 0.0),
+            Vec3::new(8.8, 0.4, 8.8),
+        ));
+        let mut gi = RealtimeGi::new(inside, white_sky());
+        gi.set_objects(objects);
+        settle(&mut gi);
+        luma(gi.light(inside, UP))
+    };
+    let (holes, solid) = (run(0), run(255));
+    assert!(holes > solid * 4.0 + 1e-3, "{holes} through holes, {solid} through none");
+}
+
+#[test]
+fn a_cutout_is_no_wall_for_the_cells_it_crosses() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.8, 0.8, 0.8, 1.0), Color::BLACK);
+    let run = |blend_mode: i32| {
+        let m = Arc::new(Material { blend_mode, color: Color::rgba(0.8, 0.8, 0.8, 1.0), ..Default::default() });
+        let map = texture([200, 200, 200, 255]);
+        // Thin and in the middle of the cells along z: the sun is on one side only.
+        let fence = with_map(2, &mesh, &m, &map, Vec3::new(0.0, 2.0, 0.5), Vec3::new(30.0, 8.0, 0.1));
+        let floor = block(1, &mesh, &white, Vec3::new(0.0, -0.5, 0.0), Vec3::new(40.0, 1.0, 40.0));
+        let mut gi = RealtimeGi::new(Vec3::new(0.0, 1.5, 0.0), white_sky());
+        gi.set_objects(vec![floor, fence]);
+        settle(&mut gi);
+        let (mut rows, mut bytes) = (<[Vec<u8>; 3]>::default(), Vec::new());
+        gi.texels(0, &mut rows);
+        gi.cell_walls(0, &mut bytes);
+        let at = texel_at(&gi, 0, Vec3::new(0.0, 2.5, 0.2));
+        texel(&bytes, at)[2]
+    };
+    assert!(run(0) < 1.5, "an opaque one is a wall");
+    assert!(run(1) > 1.5, "a cutout one is not");
+}
+
+#[test]
+fn a_compressed_map_gives_its_colour_to_the_bounce() {
+    let mesh = cube();
+    let white = material(Color::rgba(0.9, 0.9, 0.9, 1.0), Color::BLACK);
+    // One block of BC1, pure red: both end colours 0xF800, all texels the first.
+    let red = Arc::new(Texture {
+        width: 4,
+        height: 4,
+        srgb: true,
+        format: TextureFormat::Bc1,
+        mips: vec![vec![0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0]],
+        ..Default::default()
+    });
+    let lamp = RtLight { kind: 1, position: Vec3::new(0.0, 2.0, 0.0), range: 8.0, shadows: false, ..sun_light() };
+    let inside = Vec3::new(0.0, 1.5, 0.0);
+    let mut objects = room(&mesh, &white, 0.4, false);
+    objects.push(with_map(20, &mesh, &white, &red, Vec3::new(0.0, 2.0, 2.0), Vec3::new(3.0, 3.0, 1.0)));
+    let mut gi = RealtimeGi::new(inside, white_sky());
+    gi.set_objects(objects);
+    gi.set_lights(vec![lamp]);
+    settle(&mut gi);
+    let towards = gi.light(Vec3::new(0.0, 2.0, 0.7), Vec3::new(0.0, 0.0, 1.0));
+    assert!(towards[0] > towards[1] * 1.5, "{towards:?}");
 }
 
 #[test]

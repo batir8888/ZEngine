@@ -32,6 +32,15 @@ pub struct Bvh {
     tris: Vec<Triangle>,
 }
 
+/// What a ray makes of a triangle it hit.
+enum Seen {
+    Stop,
+    /// Whatever else counts is nearer.
+    Nearer,
+    /// As if it were not there.
+    Through,
+}
+
 const LEAF: usize = 4;
 const BINS: usize = 12;
 const MOST_UNSPLIT: usize = 16;
@@ -164,28 +173,50 @@ impl Bvh {
 
     /// The nearest triangle along `dir` from `origin` closer than `max_t`.
     pub fn closest(&self, origin: Vec3, dir: Vec3, max_t: f32) -> Option<Hit> {
-        let mut best: Option<Hit> = None;
-        self.walk(origin, dir, max_t, |t, tri, u, v| {
-            if best.is_none_or(|b| t < b.t) {
-                best = Some(Hit { t, tri, u, v });
-            }
-            false
-        });
-        best
+        self.closest_where(origin, dir, max_t, |_, _, _| true)
     }
 
     /// Whether anything is along `dir` from `origin` closer than `max_t` (shadow rays).
     pub fn occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+        self.occluded_where(origin, dir, max_t, |_, _, _| true)
+    }
+
+    /// The same as [`Bvh::closest`] over the points that `solid` (triangle, u, v) lets count: holes of alpha tested surfaces.
+    pub fn closest_where(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        solid: impl Fn(u32, f32, f32) -> bool,
+    ) -> Option<Hit> {
+        let mut best: Option<Hit> = None;
+        self.walk(origin, dir, max_t, |t, tri, u, v| {
+            if !solid(tri, u, v) {
+                return Seen::Through;
+            }
+            if best.is_none_or(|b| t < b.t) {
+                best = Some(Hit { t, tri, u, v });
+            }
+            Seen::Nearer
+        });
+        best
+    }
+
+    /// The same as [`Bvh::occluded`] over the points that `solid` lets count.
+    pub fn occluded_where(&self, origin: Vec3, dir: Vec3, max_t: f32, solid: impl Fn(u32, f32, f32) -> bool) -> bool {
         let mut hit = false;
-        self.walk(origin, dir, max_t, |_, _, _, _| {
+        self.walk(origin, dir, max_t, |_, tri, u, v| {
+            if !solid(tri, u, v) {
+                return Seen::Through;
+            }
             hit = true;
-            true
+            Seen::Stop
         });
         hit
     }
 
-    /// Visits the triangles the ray hits (nearer than the best so far for closest-hit); `found` returns true to stop.
-    fn walk(&self, origin: Vec3, dir: Vec3, mut max_t: f32, mut found: impl FnMut(f32, u32, f32, f32) -> bool) {
+    /// Visits the triangles the ray hits (nearer than the best so far for closest-hit).
+    fn walk(&self, origin: Vec3, dir: Vec3, mut max_t: f32, mut found: impl FnMut(f32, u32, f32, f32) -> Seen) {
         if self.nodes.is_empty() {
             return;
         }
@@ -203,10 +234,11 @@ impl Bvh {
                     if let Some((t, u, v)) = intersect(&self.tris[i as usize], origin, dir)
                         && t < max_t
                     {
-                        if found(t, i, u, v) {
-                            return;
+                        match found(t, i, u, v) {
+                            Seen::Stop => return,
+                            Seen::Nearer => max_t = t,
+                            Seen::Through => {}
                         }
-                        max_t = t;
                     }
                 }
             } else if sp + 2 <= stack.len() {
