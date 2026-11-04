@@ -312,7 +312,7 @@ impl Component for Light {
         const TYPES: &[&str] = &["Directional", "Point", "Spot", "Rectangle", "Disc"];
         ar.choice(&p("type"), &mut self.light_type, TYPES);
         ar.colour(&p("color"), &mut self.color);
-        ar.float(&p_range("intensity", 0.0, 20.0), &mut self.intensity);
+        ar.float(&p_range("intensity", 0.0, 200.0), &mut self.intensity);
         ar.float(&p("range"), &mut self.range);
         ar.float(&p_range("spotAngle", 1.0, 179.0), &mut self.spot_angle);
         ar.float(&p_range("innerSpotAngle", -1.0, 179.0), &mut self.inner_spot_angle);
