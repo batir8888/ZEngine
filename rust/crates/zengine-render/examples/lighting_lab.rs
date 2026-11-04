@@ -294,7 +294,31 @@ fn print_cost(label: &str, tracks: &[(&'static str, f64)]) {
 }
 
 /// See the module's description.
-fn dynamic(r: &mut Renderer, db: &mut AssetDatabase, rt: &mut zengine_render::RenderTarget, width: u32, height: u32) {
+fn dynamic(
+    r: &mut Renderer,
+    db: &mut AssetDatabase,
+    rt: &mut zengine_render::RenderTarget,
+    (width, height): (u32, u32),
+    out: &str,
+) {
+    // Through the whole stack, with time for the exposure to follow; the measuring goes without effects.
+    let save = |r: &mut Renderer,
+                db: &mut AssetDatabase,
+                scene: &mut Scene,
+                rt: &mut zengine_render::RenderTarget,
+                (eye, target): (Vec3, Vec3),
+                name: &str| {
+        let mut vp = view(eye, target, width, height);
+        vp.fxaa = true;
+        vp.post = resolve_camera_post(scene, None, eye, true);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            r.render_scene(db, scene, &vp, rt);
+            r.collect_gpu_timings(true);
+        }
+        let px = r.readback_rgba(rt).unwrap();
+        image::save_buffer(format!("{out}/{name}.png"), &px, width, height, image::ColorType::Rgba8).unwrap();
+    };
     const LIMIT: Duration = Duration::from_secs(60);
     // What the room looks like when it has always had its door open.
     let (mut open, _, eye, target) = door_room(true);
@@ -311,6 +335,7 @@ fn dynamic(r: &mut Renderer, db: &mut AssetDatabase, rt: &mut zengine_render::Re
     let settled = r.lighting_stats();
     let refined = render_until(r, db, &mut scene, &plain, rt, LIMIT, |r, _| r.lighting_refined());
     let closed = brightness(r, rt);
+    save(r, db, &mut scene, rt, (eye, target), "door-closed");
     let done = r.lighting_stats();
     println!(
         "door room: settled after {first:?}, refined {refined:?} later, {} updates to settle, {} to refine; \
@@ -350,6 +375,7 @@ fn dynamic(r: &mut Renderer, db: &mut AssetDatabase, rt: &mut zengine_render::Re
         }
         reached[2].is_some() || r.lighting_refined()
     });
+    save(r, db, &mut scene, rt, (eye, target), "door-open");
     println!(
         "  door: mean {closed:.1} closed, {latest:.1} now, {wanted:.1} wanted; 50/75/90 % after {reached:?}; {} updates",
         r.lighting_stats().updates - before,
@@ -393,7 +419,7 @@ fn main() {
     let mut db = database();
     let mut rt = r.create_render_target(width, height);
     if mode == "dynamic" {
-        dynamic(&mut r, &mut db, &mut rt, width, height);
+        dynamic(&mut r, &mut db, &mut rt, (width, height), &out);
         return;
     }
     for (name, (mut scene, eye, target)) in [("room", room()), ("yard", yard()), ("hall", hall()), ("canopy", canopy())]
