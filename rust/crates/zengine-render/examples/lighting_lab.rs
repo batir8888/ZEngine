@@ -335,7 +335,6 @@ fn dynamic(
     let settled = r.lighting_stats();
     let refined = render_until(r, db, &mut scene, &plain, rt, LIMIT, |r, _| r.lighting_refined());
     let closed = brightness(r, rt);
-    save(r, db, &mut scene, rt, (eye, target), "door-closed");
     let done = r.lighting_stats();
     println!(
         "door room: settled after {first:?}, refined {refined:?} later, {} updates to settle, {} to refine; \
@@ -350,6 +349,8 @@ fn dynamic(
     if let Some(first) = first {
         println!("  {:.2} Mrays/s while the light came in", settled.rays as f64 / first.as_secs_f64() / 1e6);
     }
+
+    save(r, db, &mut scene, rt, (eye, target), "door-closed");
 
     // The door opens over a second.
     let start = Instant::now();
@@ -375,11 +376,11 @@ fn dynamic(
         }
         reached[2].is_some() || r.lighting_refined()
     });
-    save(r, db, &mut scene, rt, (eye, target), "door-open");
     println!(
         "  door: mean {closed:.1} closed, {latest:.1} now, {wanted:.1} wanted; 50/75/90 % after {reached:?}; {} updates",
         r.lighting_stats().updates - before,
     );
+    save(r, db, &mut scene, rt, (eye, target), "door-open");
 
     // What a frame costs in a still room, and with the camera on its way through a large scene.
     let (mut yard_scene, eye, target) = yard();
