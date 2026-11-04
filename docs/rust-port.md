@@ -10,7 +10,7 @@ Decisions:
 
 - **New workspace, module by module** — no C++/Rust FFI bridge; each crate is ported with its tests
   (C++ smoke tests become `cargo test` integration tests).
-- **Rendering on wgpu** (D3D12 / Vulkan / Metal). The D3D11 renderer and the D3D11-on-Vulkan shim
+- **Rendering on wgpu** (D3D12 on Windows, Vulkan on Linux, WebGL 2 in web builds until WebGPU replaces it). The D3D11 renderer and the D3D11-on-Vulkan shim
   (`engine/src/gpu`) are not ported. HLSL stays the only shader language: DXC compiles it to SPIR-V,
   naga reads that into wgpu (see "Shaders" below).
 - **Physics on Rapier** (rapier3d / rapier2d, pure Rust) instead of Box3D / Box2D. The API and the

@@ -66,12 +66,11 @@ fn instance_descriptor(backends: Option<wgpu::Backends>, dxc: bool) -> wgpu::Ins
 pub enum GraphicsApi {
     D3D12,
     Vulkan,
-    Metal,
-    /// OpenGL (desktop) or OpenGL ES through EGL / WGL: the fallback for machines without the others.
+    /// WebGL 2 in web builds (native builds have it in tests only, which check what web builds run on).
     OpenGL,
 }
 
-const ALL_APIS: [GraphicsApi; 4] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::Metal, GraphicsApi::OpenGL];
+const ALL_APIS: [GraphicsApi; 3] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL];
 
 impl GraphicsApi {
     /// The APIs of this platform, in the default priority order.
@@ -79,11 +78,9 @@ impl GraphicsApi {
         if cfg!(target_os = "emscripten") {
             vec![GraphicsApi::OpenGL] // WebGL 2
         } else if cfg!(windows) {
-            vec![GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL]
-        } else if cfg!(target_vendor = "apple") {
-            vec![GraphicsApi::Metal]
+            vec![GraphicsApi::D3D12]
         } else {
-            vec![GraphicsApi::Vulkan, GraphicsApi::OpenGL]
+            vec![GraphicsApi::Vulkan]
         }
     }
 
@@ -91,7 +88,6 @@ impl GraphicsApi {
         match self {
             GraphicsApi::D3D12 => "Direct3D 12",
             GraphicsApi::Vulkan => "Vulkan",
-            GraphicsApi::Metal => "Metal",
             GraphicsApi::OpenGL => "OpenGL",
         }
     }
@@ -101,7 +97,6 @@ impl GraphicsApi {
         match self {
             GraphicsApi::D3D12 => "d3d12",
             GraphicsApi::Vulkan => "vulkan",
-            GraphicsApi::Metal => "metal",
             GraphicsApi::OpenGL => "opengl",
         }
     }
@@ -114,7 +109,6 @@ impl GraphicsApi {
         match self {
             GraphicsApi::D3D12 => wgpu::Backend::Dx12,
             GraphicsApi::Vulkan => wgpu::Backend::Vulkan,
-            GraphicsApi::Metal => wgpu::Backend::Metal,
             GraphicsApi::OpenGL => wgpu::Backend::Gl,
         }
     }
@@ -132,7 +126,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// A device for the primary backend (D3D12, Vulkan or Metal). `surface` makes the adapter able to present to it.
+    /// A device for the platform's backend (D3D12 on Windows, Vulkan on Linux). `surface` makes the adapter able to present to it.
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Arc<Gpu>, String> {
         Self::new_with(instance, surface, RAY_TRACING.load(Ordering::Relaxed))
     }
@@ -238,13 +232,8 @@ impl Gpu {
 
     /// A device without a window (tools, tests, headless runs).
     pub fn headless() -> Result<Arc<Gpu>, String> {
-        match Self::new(Self::new_instance(), None).or_else(|e| Self::headless_fxc().map_err(|_| e)) {
-            // Without D3D12 / Vulkan / Metal: OpenGL.
-            Err(e) if std::env::var_os("WGPU_BACKEND").is_none() => {
-                Self::headless_api(GraphicsApi::OpenGL).map_err(|gl| format!("{e}; OpenGL: {gl}"))
-            }
-            r => r,
-        }
+        Self::new(Self::new_instance(), None)
+            .or_else(|e| if cfg!(windows) { Self::headless_fxc().map_err(|_| e) } else { Err(e) })
     }
 
     /// A device without a window on `api` (tools, tests).

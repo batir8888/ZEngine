@@ -16,10 +16,24 @@ zengine-tilemap.workspace = true
 zengine-gi.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "gles", "naga-ir"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir"] }
 naga = { version = "30", features = ["spv-in", "wgsl-in"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
+
+# One graphics API per platform.
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "emscripten")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["gles"] }
+
+# Tests of native builds check on desktop OpenGL what web builds run on.
+[target.'cfg(not(target_os = "emscripten"))'.dev-dependencies]
+wgpu = { version = "30", default-features = false, features = ["gles"] }
 
 [dev-dependencies]
 tempfile.workspace = true
