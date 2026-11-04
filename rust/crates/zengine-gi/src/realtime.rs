@@ -38,6 +38,27 @@ const MIN_SHARE: f32 = 0.25;
 const RENEWED: u8 = 2;
 /// How far around what changed that happens, in spacings.
 const RENEW_AROUND: f32 = 1.5;
+/// What changed farther away than that shows only through a sweep: every lit probe around it is traced once more, and
+/// those that have changed start over. This far around an object, in its radiuses; closer, it is a good share of a
+/// probe's rays.
+const SWEEP_AROUND: f32 = 10.0;
+/// An object sets off a sweep once its box overlaps the one of its last sweep by no more than this: a door turning around
+/// its hinge has hardly moved its centre.
+const MOVED_OVERLAP: f32 = 0.7;
+/// More places to sweep at once than this become one.
+const SWEEP_PLACES: usize = 8;
+/// A probe that was set back has changed when its light differs by this share...
+const CHANGED: f32 = 0.25;
+/// ...and a swept probe when what the same rays find differs by this one: nothing but a change can make them differ.
+const SWEEP_CHANGED: f32 = 0.1;
+/// Either of whatever is more, its old light, its new light or this share of the sky: what is far below that does not show.
+const CHANGED_FLOOR: f32 = 0.02;
+/// The share of a swept probe's new light when it follows a light that changes.
+const SWEEP_SHARE: f32 = 0.5;
+/// Probes taken at a time per thread when several trace: starting threads must not count next to the work.
+const THREAD_BATCH: usize = 128;
+/// Probes behind the camera wait as if they were this many times as far (in squares of distance).
+const BEHIND: f32 = 3.0;
 /// A probe is inside something from this many rays that hit the backs of surfaces. Fewer happen right on a wall: its
 /// rays into the wall tell nothing, the others what is in front of it (moving it would take it through a thin wall).
 const BACK_LIMIT: u32 = RAYS * 9 / 10;
@@ -82,13 +103,16 @@ pub struct RtObject {
 impl RtObject {
     /// Nothing about it that rays can see has changed.
     fn same(&self, o: &RtObject) -> bool {
-        Arc::ptr_eq(&self.mesh, &o.mesh)
-            && self.world == o.world
-            && self.tint == o.tint
-            && match (&self.material, &o.material) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
+        self.world == o.world && !self.looks_different(o)
+    }
+    /// Other than where it is.
+    fn looks_different(&self, o: &RtObject) -> bool {
+        !Arc::ptr_eq(&self.mesh, &o.mesh)
+            || self.tint != o.tint
+            || match (&self.material, &o.material) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                (None, None) => false,
+                _ => true,
             }
     }
     fn bounds(&self) -> Aabb {
@@ -340,6 +364,16 @@ enum State {
     Inside,
 }
 
+/// What a probe is to be traced once more for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    No,
+    /// Something moved: it starts over if its light has changed.
+    Object,
+    /// A light changed a little: its new light goes in.
+    Light,
+}
+
 #[derive(Clone, Copy)]
 struct Probe {
     /// Per channel: the constant and the normal's x, y, z.
@@ -354,6 +388,15 @@ struct Probe {
     rays_stale: bool,
     updates: u8,
     state: State,
+    sweep: Sweep,
+    /// Its light when something set it back (below 0: nothing has): once it has found its new light, the probes next to
+    /// it have to look too if that has changed.
+    before: f32,
+    /// What the rays of update `Cascade::done - 1` found (below 0: not known). Directions depend on the number of an update
+    /// only, so a sweep tracing them again tells a change from noise, which it could not by the average.
+    found: f32,
+    /// In a batch that is being traced.
+    taken: bool,
 }
 
 /// One grid. Texture layout: x fastest, z slowest.
@@ -366,6 +409,9 @@ pub struct Cascade {
     pending: usize,
     /// Probes that could use a better average.
     refining: usize,
+    /// Probes to be swept, and how many of these for a light.
+    sweeping: usize,
+    sweeping_light: usize,
     /// What rays read of it has changed since `take_changes`.
     changed: bool,
     cursor: usize,
@@ -423,42 +469,245 @@ impl Cascade {
         }
         out
     }
-    /// A probe with this many updates needs no more.
-    fn leave(&mut self, updates: u8) {
-        if updates < self.done {
+    /// Gives probe `at` a number of updates, with the counts that follow from it.
+    fn set_updates(&mut self, at: usize, updates: u8) {
+        let old = self.probes[at].updates;
+        if old < self.done {
             self.pending -= 1;
-        } else {
+        } else if old < self.refined {
             self.refining -= 1;
         }
+        if updates < self.done {
+            self.pending += 1;
+        } else if updates < self.refined {
+            self.refining += 1;
+        }
+        self.probes[at].updates = updates;
+    }
+    fn set_sweep(&mut self, at: usize, sweep: Sweep) {
+        match self.probes[at].sweep {
+            Sweep::No => {}
+            Sweep::Object => self.sweeping -= 1,
+            Sweep::Light => {
+                self.sweeping -= 1;
+                self.sweeping_light -= 1;
+            }
+        }
+        match sweep {
+            Sweep::No => {}
+            Sweep::Object => self.sweeping += 1,
+            Sweep::Light => {
+                self.sweeping += 1;
+                self.sweeping_light += 1;
+            }
+        }
+        self.probes[at].sweep = sweep;
     }
     fn recount(&mut self) {
         let (done, refined) = (self.done, self.refined);
         self.pending = self.probes.iter().filter(|p| p.updates < done).count();
         self.refining = self.probes.iter().filter(|p| p.updates >= done && p.updates < refined).count();
+        self.sweeping = self.probes.iter().filter(|p| p.sweep != Sweep::No).count();
+        self.sweeping_light = self.probes.iter().filter(|p| p.sweep == Sweep::Light).count();
         self.cursor = 0;
     }
-    /// Sets the probes around `b` back.
-    fn renew(&mut self, b: &Aabb) {
-        let margin = RENEW_AROUND * self.spacing;
+    /// The probes in `b` and `margin` around it (the grid is all of it without `b`), by their numbers along each axis.
+    fn span(&self, b: Option<&Aabb>, margin: f32) -> [std::ops::RangeInclusive<usize>; 3] {
         let origin = self.origin();
-        let span = |a: usize| {
-            let lo = ((b.min[a] - margin - origin[a]) / self.spacing).floor().max(0.0) as usize;
-            let hi = ((b.max[a] + margin - origin[a]) / self.spacing).ceil().max(0.0) as usize;
-            lo..=hi.min(COUNTS[a] - 1)
-        };
-        let (xs, ys, zs) = (span(0), span(1), span(2));
+        [0, 1, 2].map(|a| match b {
+            Some(b) => {
+                let lo = ((b.min[a] - margin - origin[a]) / self.spacing).floor().max(0.0) as usize;
+                let hi = ((b.max[a] + margin - origin[a]) / self.spacing).ceil().max(0.0) as usize;
+                lo..=hi.min(COUNTS[a] - 1)
+            }
+            None => 0..=COUNTS[a] - 1,
+        })
+    }
+    /// Sets the probes around `b` back, where something has moved.
+    fn renew(&mut self, b: &Aabb) {
+        let [xs, ys, zs] = self.span(Some(b), RENEW_AROUND * self.spacing);
         for k in zs {
             for j in ys.clone() {
                 for i in xs.clone() {
-                    let p = &mut self.probes[index(i, j, k)];
+                    let at = index(i, j, k);
+                    let p = &mut self.probes[at];
                     // Light that is there stays until better is found: anything else shows as a dark blot around
                     // whatever moves.
                     p.state = if p.state == State::Lit { State::Lit } else { State::New };
                     p.rays_stale = true;
+                    if p.state == State::Lit && p.before < 0.0 {
+                        p.before = luma_of(&p.light);
+                    }
                     p.updates = p.updates.min(RENEWED);
+                    if p.state != State::Lit {
+                        p.sweep = Sweep::No;
+                    }
                 }
             }
         }
+    }
+    /// Sets the lit probes in `b` and `margin` around it back, where a light has changed much. Nothing has moved there and
+    /// probes without light of their own stay as they are.
+    fn renew_light(&mut self, b: Option<&Aabb>, margin: f32) {
+        let [xs, ys, zs] = self.span(b, margin);
+        for k in zs {
+            for j in ys.clone() {
+                for i in xs.clone() {
+                    let at = index(i, j, k);
+                    let p = &mut self.probes[at];
+                    if p.state == State::Lit && p.updates > RENEWED {
+                        if p.before < 0.0 {
+                            p.before = luma_of(&p.light);
+                        }
+                        self.set_updates(at, RENEWED);
+                    }
+                }
+            }
+        }
+    }
+    /// Has the lit probes in `b` and `margin` around it swept, those that are not being set right anyway.
+    fn sweep(&mut self, b: Option<&Aabb>, margin: f32, sweep: Sweep) {
+        let [xs, ys, zs] = self.span(b, margin);
+        for k in zs {
+            for j in ys.clone() {
+                for i in xs.clone() {
+                    let at = index(i, j, k);
+                    let p = &self.probes[at];
+                    if p.state == State::Lit && p.updates >= self.done && p.sweep != Sweep::Light {
+                        self.set_sweep(at, sweep);
+                    }
+                }
+            }
+        }
+    }
+    /// Has the probes that nothing separates from probe `at` looked at.
+    fn sweep_next_to(&mut self, at: usize) {
+        let [i, j, k] = coords(at);
+        let c = [i, j, k];
+        for axis in 0..3 {
+            let stride = [1, COUNTS[0], COUNTS[0] * COUNTS[1]][axis];
+            // The bit of a cell is about the way to the next probe along the axis.
+            let forward = c[axis] + 1 < COUNTS[axis] && self.probes[at].open & (1 << axis) != 0;
+            let back = c[axis] > 0 && self.probes[at - stride].open & (1 << axis) != 0;
+            for (near, free) in [(at + stride, forward), (at.wrapping_sub(stride), back)] {
+                if free {
+                    let p = &self.probes[near];
+                    if p.state == State::Lit && p.updates >= self.done && p.sweep == Sweep::No {
+                        self.set_sweep(near, Sweep::Object);
+                    }
+                }
+            }
+        }
+    }
+    /// How many updates the probe nearest to `p` has had (`p` must be inside the grid).
+    pub fn updates_at(&self, p: Vec3) -> u8 {
+        self.nearest(p).updates
+    }
+}
+
+fn luma_of(c: &[f32; 12]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[4] + 0.0722 * c[8]
+}
+
+/// How much a light has changed for what it brings.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LightChange {
+    None,
+    Small,
+    Large,
+}
+
+/// Compares what counts for the kind of light. The thresholds come from what shows: a light that wavers by less cannot be
+/// told apart in what the probes hold, and rays bring more noise than that.
+fn light_change(a: &RtLight, b: &RtLight) -> LightChange {
+    if a.kind != b.kind || a.shadows != b.shadows {
+        return LightChange::Large;
+    }
+    let of = |v: f32, small: f32, large: f32| {
+        if v > large {
+            LightChange::Large
+        } else if v > small {
+            LightChange::Small
+        } else {
+            LightChange::None
+        }
+    };
+    let most = (0..3).fold(1e-3f32, |m, i| m.max(a.color[i]).max(b.color[i]));
+    let difference = (0..3).fold(0.0f32, |m, i| m.max((a.color[i] - b.color[i]).abs()));
+    let mut change = of(difference / most, 0.02, 0.3);
+    if a.kind != 1 {
+        // Half a degree and ten, as one minus their cosines.
+        change = change.max(of(1.0 - a.direction.dot(b.direction), 4e-5, 0.015));
+    }
+    if a.kind != 0 {
+        let range = a.range.max(b.range).max(1e-3);
+        change = change.max(of((a.position - b.position).length() / range, 0.005, 0.25));
+        change = change.max(of((a.range - b.range).abs() / range, 0.02, 0.25));
+    }
+    if a.kind == 2 {
+        change = change.max(of((a.cos_half - b.cos_half).abs(), 0.002, 0.05));
+    }
+    change
+}
+
+/// How much of what two boxes hold they share.
+fn overlap(a: &Aabb, b: &Aabb) -> f32 {
+    if !(0..3).all(|i| a.min[i] <= b.max[i] && b.min[i] <= a.max[i]) {
+        return 0.0;
+    }
+    let volume = |min: Vec3, max: Vec3| {
+        let d = max - min;
+        // Thin things count too: a flat box has no volume to share.
+        (d.x + 1e-2) * (d.y + 1e-2) * (d.z + 1e-2)
+    };
+    let shared = volume(a.min.max(b.min), a.max.min(b.max));
+    shared / (volume(a.min, a.max) + volume(b.min, b.max) - shared).max(1e-6)
+}
+
+/// What gets a probe traced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// It has no light yet, or the wrong one.
+    Pending,
+    Sweep,
+    /// Its light can only get smoother.
+    Refine,
+}
+
+/// A probe to trace.
+#[derive(Clone, Copy)]
+struct Job {
+    grid: usize,
+    at: usize,
+    tier: Tier,
+    place: Vec3,
+    spacing: f32,
+    /// What the probe had when it was taken.
+    updates: u8,
+    /// Which update's rays to trace.
+    rays: u8,
+    /// Look at the cell's walls too.
+    walls: bool,
+}
+
+/// What tracing a [`Job`] found.
+struct Traced {
+    light: [f32; 12],
+    backs: u32,
+    walls: Option<([f32; 3], u8, u8)>,
+}
+
+/// Where a sweep goes for an object that was in one box and is in another: the two together and how far around them.
+fn sweep_of(was: &Aabb, now: &Aabb) -> (Aabb, f32) {
+    let mut both = *was;
+    both.encapsulate(now);
+    let size = now.max - now.min;
+    (both, size.length() * 0.5 * SWEEP_AROUND)
+}
+
+fn blend(light: &mut [f32; 12], new: &[f32; 12], share: f32) {
+    for (old, v) in light.iter_mut().zip(new) {
+        *old += (v - *old) * share;
     }
 }
 
@@ -471,11 +720,47 @@ fn light_towards(c: &[f32; 12], n: Vec3) -> Rgb {
     [0, 4, 8].map(|o| (c[o] + c[o + 1] * n.x + c[o + 2] * n.y + c[o + 3] * n.z).max(0.0))
 }
 
+/// How much the probes have done and where they stand, for tools that measure them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProbeStats {
+    /// Updates traced so far, each of `RAYS` rays.
+    pub updates: u64,
+    pub rays: u64,
+    pub lit: usize,
+    pub empty: usize,
+    pub inside: usize,
+    pub new: usize,
+    /// Probes waiting for light, and for a better average.
+    pub pending: usize,
+    pub refining: usize,
+}
+
+impl ProbeStats {
+    pub fn add(&mut self, o: &ProbeStats) {
+        self.updates += o.updates;
+        self.rays += o.rays;
+        self.lit += o.lit;
+        self.empty += o.empty;
+        self.inside += o.inside;
+        self.new += o.new;
+        self.pending += o.pending;
+        self.refining += o.refining;
+    }
+}
+
 /// See the module's description.
 pub struct RealtimeGi {
     cascades: Vec<Cascade>,
-    /// Probes of a grid from its centre outwards.
-    order: Vec<u32>,
+    /// See [`ProbeStats::updates`].
+    traced: u64,
+    /// Probes of a grid from its centre outwards, those ahead first, for each of four ways of looking.
+    orders: [Vec<u32>; 4],
+    /// Which of `orders` goes.
+    looking: usize,
+    /// The box of an object at its last sweep.
+    swept_at: FastMap<u64, Aabb>,
+    /// Numbers the rays of sweeps for lights, whose light goes in: all with the same rays would stay as noisy as one.
+    light_round: u8,
     world: World,
     objects: Vec<RtObject>,
     lights: Vec<RtLight>,
@@ -502,6 +787,10 @@ impl RealtimeGi {
                     rays_stale: true,
                     updates: 0,
                     state: State::New,
+                    sweep: Sweep::No,
+                    before: -1.0,
+                    found: -1.0,
+                    taken: false,
                 };
                 Cascade {
                     spacing: SPACINGS[c],
@@ -509,6 +798,8 @@ impl RealtimeGi {
                     probes: vec![probe; PROBES],
                     pending: PROBES,
                     refining: 0,
+                    sweeping: 0,
+                    sweeping_light: 0,
                     changed: true,
                     cursor: 0,
                     done: UPDATES[c],
@@ -517,15 +808,23 @@ impl RealtimeGi {
             })
             .collect();
         let middle = COUNTS.map(|n| (n as f32 - 1.0) * 0.5);
-        let mut order: Vec<u32> = (0..PROBES as u32).collect();
-        order.sort_by_key(|&at| {
-            let [i, j, k] = coords(at as usize);
-            let d = Vec3::new(i as f32 - middle[0], j as f32 - middle[1], k as f32 - middle[2]);
-            (d.dot(d) * 4.0) as u32
+        let orders = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].map(|(x, z)| {
+            let mut order: Vec<u32> = (0..PROBES as u32).collect();
+            order.sort_by_key(|&at| {
+                let [i, j, k] = coords(at as usize);
+                let d = Vec3::new(i as f32 - middle[0], j as f32 - middle[1], k as f32 - middle[2]);
+                let behind = if d.x * x + d.z * z < 0.0 { BEHIND } else { 1.0 };
+                (d.dot(d) * behind * 4.0) as u32
+            });
+            order
         });
         RealtimeGi {
             cascades,
-            order,
+            traced: 0,
+            orders,
+            looking: 0,
+            swept_at: FastMap::default(),
+            light_round: 0,
             world: World::default(),
             objects: Vec::new(),
             lights: Vec::new(),
@@ -542,37 +841,114 @@ impl RealtimeGi {
         &self.cascades[k]
     }
 
+    pub fn stats(&self) -> ProbeStats {
+        let mut s = ProbeStats { updates: self.traced, rays: self.traced * RAYS as u64, ..Default::default() };
+        for c in &self.cascades {
+            s.pending += c.pending;
+            s.refining += c.refining;
+            for p in &c.probes {
+                match p.state {
+                    State::New => s.new += 1,
+                    State::Lit => s.lit += 1,
+                    State::Empty => s.empty += 1,
+                    State::Inside => s.inside += 1,
+                }
+            }
+        }
+        s
+    }
+
     /// Nothing is left to trace.
     pub fn converged(&self) -> bool {
-        self.cascades.iter().all(|c| c.pending == 0 && c.refining == 0)
+        self.cascades.iter().all(|c| c.pending == 0 && c.refining == 0 && c.sweeping == 0)
     }
 
-    /// All the light is there: what is left only makes it smoother.
+    /// All the light is there: what is left makes it smoother, or looks at whether things that moved far away matter here.
     pub fn settled(&self) -> bool {
-        self.cascades.iter().all(|c| c.pending == 0)
+        self.cascades.iter().all(|c| c.pending == 0 && c.sweeping_light == 0)
     }
 
-    fn renew_all(&mut self) {
+    /// Probes waiting for light: a lot of them is worth more threads than the steady trickle of a scene that moves.
+    pub fn backlog(&self) -> usize {
+        self.cascades.iter().map(|c| c.pending).sum()
+    }
+
+    /// A light has changed: in `b` and a spacing around it, everywhere without one.
+    fn light_changed(&mut self, b: Option<&Aabb>, change: LightChange) {
         for c in &mut self.cascades {
-            for p in &mut c.probes {
-                p.updates = p.updates.min(RENEWED);
+            let margin = c.spacing;
+            match change {
+                LightChange::None => {}
+                LightChange::Small => c.sweep(b, margin, Sweep::Light),
+                LightChange::Large => c.renew_light(b, margin),
             }
-            c.recount();
             c.changed = true;
         }
     }
 
+    /// Takes over the lights that have changed so that it shows. The others stay as they were last taken over: a light
+    /// creeping along is noticed in the end, however slowly it goes.
     pub fn set_lights(&mut self, lights: Vec<RtLight>) {
-        if self.lights != lights {
+        if lights.len() != self.lights.len() {
             self.lights = lights;
-            self.renew_all();
+            self.light_changed(None, LightChange::Large);
+            return;
+        }
+        for (i, &new) in lights.iter().enumerate() {
+            let old = self.lights[i];
+            let change = light_change(&old, &new);
+            if change == LightChange::None {
+                continue;
+            }
+            self.lights[i] = new;
+            if new.kind == 0 {
+                self.light_changed(None, change);
+            } else {
+                let mut b = Aabb::default();
+                for l in [old, new] {
+                    let r = Vec3::new(l.range, l.range, l.range);
+                    b.encapsulate(&Aabb { min: l.position - r, max: l.position + r });
+                }
+                self.light_changed(Some(&b), change);
+            }
         }
     }
 
+    /// Rays read the new sky from now on; what probes hold changes only if it means other light for them.
     pub fn set_sky(&mut self, sky: Arc<SkyImage>) {
-        if !Arc::ptr_eq(&self.sky, &sky) {
-            self.sky = sky;
-            self.renew_all();
+        if Arc::ptr_eq(&self.sky, &sky) {
+            return;
+        }
+        let (old, new) = (coefficient_of(&self.sky), coefficient_of(&sky));
+        let most = old.iter().chain(&new).fold(1e-3f32, |m, v| m.max(v.abs()));
+        let difference = old.iter().zip(&new).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / most;
+        self.sky = sky;
+        let change = if difference > 0.3 {
+            LightChange::Large
+        } else if difference > 0.01 {
+            LightChange::Small
+        } else {
+            LightChange::None
+        };
+        if change != LightChange::None {
+            self.light_changed(None, change);
+        }
+    }
+
+    /// Which way the camera looks: what is ahead goes first.
+    pub fn set_forward(&mut self, forward: Vec3) {
+        let looking = if forward.x.abs() >= forward.z.abs() {
+            if forward.x >= 0.0 { 0 } else { 1 }
+        } else if forward.z >= 0.0 {
+            2
+        } else {
+            3
+        };
+        if looking != self.looking {
+            self.looking = looking;
+            for c in &mut self.cascades {
+                c.cursor = 0;
+            }
         }
     }
 
@@ -610,6 +986,10 @@ impl RealtimeGi {
                         rays_stale: true,
                         updates: 0,
                         state: State::New,
+                        sweep: Sweep::No,
+                        before: -1.0,
+                        found: -1.0,
+                        taken: false,
                     }
                 };
             }
@@ -624,6 +1004,7 @@ impl RealtimeGi {
     pub fn set_objects(&mut self, objects: Vec<RtObject>) -> bool {
         let before: FastMap<u64, &RtObject> = self.objects.iter().map(|o| (o.id, o)).collect();
         let mut changed: Vec<Aabb> = Vec::new();
+        let mut sweeps: Vec<(Aabb, f32)> = Vec::new();
         let mut kept = 0;
         for o in &objects {
             match before.get(&o.id) {
@@ -632,8 +1013,21 @@ impl RealtimeGi {
                     kept += 1;
                     changed.push(b.bounds());
                     changed.push(o.bounds());
+                    let bounds = o.bounds();
+                    let was = self.swept_at.get(&o.id).copied().unwrap_or_else(|| b.bounds());
+                    if b.looks_different(o) || overlap(&was, &bounds) <= MOVED_OVERLAP {
+                        sweeps.push(sweep_of(&was, &bounds));
+                        self.swept_at.insert(o.id, bounds);
+                    }
                 }
-                None => changed.push(o.bounds()),
+                None => {
+                    let bounds = o.bounds();
+                    changed.push(bounds);
+                    self.swept_at.insert(o.id, bounds);
+                    if !before.is_empty() {
+                        sweeps.push(sweep_of(&bounds, &bounds));
+                    }
+                }
             }
         }
         if changed.is_empty() && kept == self.objects.len() {
@@ -641,16 +1035,34 @@ impl RealtimeGi {
         }
         if kept != self.objects.len() {
             let ids: FastMap<u64, ()> = objects.iter().map(|o| (o.id, ())).collect();
-            changed.extend(self.objects.iter().filter(|o| !ids.contains_key(&o.id)).map(RtObject::bounds));
+            for o in self.objects.iter().filter(|o| !ids.contains_key(&o.id)) {
+                let bounds = o.bounds();
+                changed.push(bounds);
+                sweeps.push(sweep_of(&bounds, &bounds));
+                self.swept_at.remove(&o.id);
+            }
         }
         drop(before);
         self.objects = objects;
         self.place_objects();
+        if sweeps.len() > SWEEP_PLACES {
+            let mut all = Aabb::default();
+            let mut margin = 0.0f32;
+            for (b, m) in &sweeps {
+                all.encapsulate(b);
+                margin = margin.max(*m);
+            }
+            sweeps = vec![(all, margin)];
+        }
         for c in &mut self.cascades {
             for b in changed.iter().filter(|b| b.is_valid()) {
                 c.renew(b);
             }
+            // What the sweep needs to know of the probes comes from their numbers.
             c.recount();
+            for (b, margin) in sweeps.iter().filter(|s| s.0.is_valid()) {
+                c.sweep(Some(b), *margin, Sweep::Object);
+            }
         }
         true
     }
@@ -693,77 +1105,220 @@ impl RealtimeGi {
     /// Up to `budget` probes get an update; how many did. 0: nothing is left to trace.
     pub fn step(&mut self, budget: usize) -> usize {
         let mut done = 0;
-        let mut idle = 0;
-        while done < budget && idle < ROUNDS.len() {
-            let k = ROUNDS[self.round];
-            self.round = (self.round + 1) % ROUNDS.len();
-            let c = &self.cascades[k];
-            let open = if self.settled() { c.refining > 0 } else { c.pending > 0 };
-            if !open {
-                idle += 1;
-                continue;
+        while done < budget {
+            let mut jobs = Vec::with_capacity(1);
+            let looked = self.take_jobs(1, &mut jobs);
+            if looked == 0 {
+                break;
             }
-            idle = 0;
-            self.update_next(k);
-            done += 1;
+            done += looked;
+            for job in jobs {
+                let traced = self.run_job(&job);
+                self.finish_job(&job, traced);
+            }
         }
         done
     }
 
-    fn update_next(&mut self, k: usize) {
-        let c = &mut self.cascades[k];
-        let goal = if c.pending > 0 { c.done } else { c.refined };
-        let at = loop {
-            let at = self.order[c.cursor] as usize;
-            c.cursor = (c.cursor + 1) % PROBES;
-            if c.probes[at].updates < goal {
-                break at;
-            }
-        };
-        let (place, done, refined, updates) = (c.position(at), c.done, c.refined, c.probes[at].updates);
-        if c.probes[at].state == State::New && !self.world.near(place, NEAR * c.spacing) {
-            let p = &mut c.probes[at];
-            p.state = State::Empty;
-            p.updates = refined;
-            c.leave(updates);
-            c.changed = true;
-            return;
+    /// The same on `threads` threads: a batch at a time, whose probes see one another's light as it was before. Each
+    /// helper calls `prepare` first.
+    pub fn step_on_threads(&mut self, budget: usize, threads: usize, prepare: fn()) -> usize {
+        if threads <= 1 {
+            return self.step(budget);
         }
-        let (new, backs) = self.trace(place, updates);
-        let spacing = self.cascades[k].spacing;
-        let walls = self.cascades[k].probes[at].rays_stale.then(|| self.cell_walls_at(place, spacing));
+        let mut done = 0;
+        let mut jobs = Vec::new();
+        while done < budget {
+            jobs.clear();
+            let looked = self.take_jobs((budget - done).min(THREAD_BATCH * threads), &mut jobs);
+            if looked == 0 {
+                break;
+            }
+            done += looked;
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let this = &*self;
+            let work = |out: &mut Vec<(usize, Traced)>| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(job) = jobs.get(i) else { break };
+                    out.push((i, this.run_job(job)));
+                }
+            };
+            let mut results: Vec<(usize, Traced)> = Vec::with_capacity(jobs.len());
+            std::thread::scope(|scope| {
+                let helpers: Vec<_> = (1..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            prepare();
+                            let mut out = Vec::new();
+                            work(&mut out);
+                            out
+                        })
+                    })
+                    .collect();
+                work(&mut results);
+                for h in helpers {
+                    if let Ok(mut out) = h.join() {
+                        results.append(&mut out);
+                    }
+                }
+            });
+            // In the order they were taken, so that the outcome does not depend on the threads' timing.
+            results.sort_by_key(|r| r.0);
+            for (i, traced) in results {
+                self.finish_job(&jobs[i], traced);
+            }
+        }
+        done
+    }
+
+    /// Takes up to `want` probes to trace, in the order of `ROUNDS`; how many it has looked at, which includes those that
+    /// turned out to need no rays.
+    fn take_jobs(&mut self, want: usize, jobs: &mut Vec<Job>) -> usize {
+        let mut looked = 0;
+        let mut idle = 0;
+        while looked < want && idle < ROUNDS.len() {
+            let k = ROUNDS[self.round];
+            self.round = (self.round + 1) % ROUNDS.len();
+            let (pending, sweeping) = self.cascades.iter().fold((0, 0), |s, c| (s.0 + c.pending, s.1 + c.sweeping));
+            let c = &self.cascades[k];
+            let (open, tier) = if pending > 0 {
+                (c.pending > 0, Tier::Pending)
+            } else if sweeping > 0 {
+                (c.sweeping > 0, Tier::Sweep)
+            } else {
+                (c.refining > 0, Tier::Refine)
+            };
+            if open && self.take_job(k, tier, jobs) {
+                idle = 0;
+                looked += 1;
+            } else {
+                idle += 1;
+            }
+        }
+        looked
+    }
+
+    /// The next probe of grid `k` for what `tier` asks. False: there is none that is not taken already.
+    fn take_job(&mut self, k: usize, tier: Tier, jobs: &mut Vec<Job>) -> bool {
         let c = &mut self.cascades[k];
-        let p = &mut c.probes[at];
+        let order = &self.orders[self.looking];
+        let mut found = None;
+        for _ in 0..PROBES {
+            let at = order[c.cursor] as usize;
+            c.cursor = (c.cursor + 1) % PROBES;
+            let p = &c.probes[at];
+            let wanted = match tier {
+                Tier::Pending => p.updates < c.done,
+                Tier::Sweep => p.sweep != Sweep::No,
+                Tier::Refine => p.updates < c.refined,
+            };
+            if wanted && !p.taken {
+                found = Some(at);
+                break;
+            }
+        }
+        let Some(at) = found else { return false };
+        let (place, refined, updates, spacing) = (c.position(at), c.refined, c.probes[at].updates, c.spacing);
+        if c.probes[at].state == State::New && !self.world.near(place, NEAR * spacing) {
+            let c = &mut self.cascades[k];
+            c.probes[at].state = State::Empty;
+            c.set_updates(at, refined);
+            c.set_sweep(at, Sweep::No);
+            c.changed = true;
+            return true;
+        }
+        let p = &mut self.cascades[k].probes[at];
+        p.taken = true;
+        let rays = match (tier, p.sweep) {
+            (Tier::Sweep, Sweep::Light) => {
+                self.light_round = self.light_round.wrapping_add(1);
+                self.light_round
+            }
+            (Tier::Sweep, _) => self.cascades[k].done - 1,
+            _ => updates,
+        };
+        let walls = self.cascades[k].probes[at].rays_stale;
+        jobs.push(Job { grid: k, at, tier, place, spacing, updates, rays, walls });
+        true
+    }
+
+    /// The part of an update that only reads.
+    fn run_job(&self, job: &Job) -> Traced {
+        let (light, backs) = self.trace(job.place, job.rays);
+        let walls = job.walls.then(|| self.cell_walls_at(job.place, job.spacing));
+        Traced { light, backs, walls }
+    }
+
+    fn finish_job(&mut self, job: &Job, traced: Traced) {
+        self.traced += 1;
+        let floor = luma_of(&coefficient_of(&self.sky)).max(0.0) * CHANGED_FLOOR;
+        let c = &mut self.cascades[job.grid];
+        let at = job.at;
+        let (done, refined) = (c.done, c.refined);
         c.changed = true;
-        if let Some((w, open, flat)) = walls {
+        let p = &mut c.probes[at];
+        p.taken = false;
+        if let Some((w, open, flat)) = traced.walls {
             p.walls = w;
             p.open = open;
             p.flat = flat;
             p.rays_stale = false;
         }
-        if backs >= BACK_LIMIT {
+        let swept = p.sweep;
+        if traced.backs >= BACK_LIMIT {
             p.light = [0.0; 12];
             p.state = State::Inside;
-            p.updates = refined;
-            c.leave(updates);
+            p.before = -1.0;
+            p.found = -1.0;
+            c.set_updates(at, refined);
+            c.set_sweep(at, Sweep::No);
             return;
         }
-        let average = 1.0 / (updates as f32 + 1.0);
+        let differs = |a: f32, b: f32, share: f32| (a - b).abs() > share * a.max(b).max(floor);
+        let found = luma_of(&traced.light);
+        if job.tier == Tier::Sweep {
+            match swept {
+                Sweep::Light => {
+                    blend(&mut p.light, &traced.light, SWEEP_SHARE);
+                    // Other rays than those it holds what they found of.
+                    p.found = -1.0;
+                }
+                _ if p.found < 0.0 => p.found = found,
+                _ if differs(p.found, found, SWEEP_CHANGED) => {
+                    if p.before < 0.0 {
+                        p.before = luma_of(&p.light);
+                    }
+                    blend(&mut p.light, &traced.light, SWEEP_SHARE);
+                    c.set_updates(at, RENEWED);
+                    c.sweep_next_to(at);
+                }
+                // Nothing that shows here: the rays of an update it has had add nothing either.
+                _ => {}
+            }
+            c.set_sweep(at, Sweep::No);
+            return;
+        }
+        if job.updates + 1 == done {
+            p.found = found;
+        }
+        let average = 1.0 / (job.updates as f32 + 1.0);
         let share = match p.state {
-            State::Lit if updates < done => average.max(MIN_SHARE),
+            State::Lit if job.updates < done => average.max(MIN_SHARE),
             State::Lit => average,
             _ => 1.0,
         };
-        for (old, v) in p.light.iter_mut().zip(new) {
-            *old += (v - *old) * share;
-        }
+        blend(&mut p.light, &traced.light, share);
         p.state = State::Lit;
-        p.updates += 1;
-        if p.updates == done {
-            c.pending -= 1;
-            c.refining += 1;
-        } else if p.updates == refined {
-            c.refining -= 1;
+        let updates = p.updates + 1;
+        c.set_updates(at, updates);
+        if updates == done {
+            let p = &mut c.probes[at];
+            let (before, now) = (p.before, luma_of(&p.light));
+            p.before = -1.0;
+            if before >= 0.0 && differs(before, now, CHANGED) {
+                c.sweep_next_to(at);
+            }
         }
     }
 

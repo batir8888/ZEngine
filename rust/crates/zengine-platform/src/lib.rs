@@ -22,7 +22,7 @@ pub mod window;
 
 pub use frame_limiter::FrameLimiter;
 pub use input::{InputEvent, InputState, PenState, PointerSample, TouchPhase, TouchPoint};
-pub use jobs::JobSystem;
+pub use jobs::{JobSystem, lower_thread_priority};
 pub use profiler::Profiler;
 pub use watcher::DirectoryWatcher;
 pub use window::Window;

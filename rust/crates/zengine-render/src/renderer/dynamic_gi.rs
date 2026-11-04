@@ -10,7 +10,7 @@ use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_core::{FastMap, log_error};
 use zengine_gi::SkyImage;
-use zengine_gi::realtime::{CASCADES, COUNTS, RealtimeGi, RtLight, RtObject, SPACINGS};
+use zengine_gi::realtime::{CASCADES, COUNTS, ProbeStats, RealtimeGi, RtLight, RtObject, SPACINGS};
 use zengine_gi::scene::{Rgb, linear};
 use zengine_math::{Vec3, f16_bits};
 use zengine_scene::Scene;
@@ -32,10 +32,19 @@ const GI_BIAS: f32 = 0.5;
 /// How often grids in the making are handed over: while light comes in, and while it only gets smoother.
 const HAND_OVER_EVERY: Duration = Duration::from_millis(66);
 const HAND_OVER_REFINING: Duration = Duration::from_millis(500);
+/// From this many probes waiting for light on (a new scene, a teleport, another sun) more threads help out: a scene that
+/// keeps moving a little stays below it, and gets by on one thread at half of the time.
+const BURST_BACKLOG: usize = 2000;
+/// Threads at most for that, leaving room for the game's and the renderer's own.
+const BURST_THREADS: usize = 3;
+const BURST_BATCH: usize = 128;
+/// The camera has turned for what goes first when its direction differs by this cosine.
+const TURNED: f32 = 0.9;
 
 #[derive(Default)]
 struct Inputs {
     camera: Vec3,
+    forward: Vec3,
     objects: Option<Vec<RtObject>>,
     lights: Option<Vec<RtLight>>,
     sky: Option<Arc<SkyImage>>,
@@ -59,6 +68,7 @@ struct Shared {
     settled: AtomicBool,
     /// The thread has nothing left to do.
     idle: AtomicBool,
+    stats: Mutex<ProbeStats>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -80,14 +90,17 @@ fn hand_over(shared: &Shared, gi: &mut RealtimeGi, spare: &mut [Vec<u8>; 3], spa
 }
 
 fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
+    zengine_platform::lower_thread_priority();
     let mut gi = RealtimeGi::new(camera, sky);
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let burst = cores.saturating_sub(2).clamp(1, BURST_THREADS);
     let mut spare = [Vec::new(), Vec::new(), Vec::new()];
     let mut spare_walls = Vec::new();
     let mut handed = Instant::now();
     // Until the first picture stands the thread runs flat out, later for half of the time: changes may never end.
     let mut first = true;
     loop {
-        let (objects, lights, sky, camera) = {
+        let (objects, lights, sky, camera, forward) = {
             let mut i = locked(&shared.inputs);
             while !i.stop
                 && i.objects.is_none()
@@ -103,7 +116,7 @@ fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
             if i.stop {
                 return;
             }
-            (i.objects.take(), i.lights.take(), i.sky.take(), i.camera)
+            (i.objects.take(), i.lights.take(), i.sky.take(), i.camera, i.forward)
         };
         if let Some(o) = objects {
             gi.set_objects(o);
@@ -115,8 +128,14 @@ fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
             gi.set_sky(s);
         }
         gi.set_camera(camera);
+        gi.set_forward(forward);
+        let threads = if first || gi.backlog() >= BURST_BACKLOG { burst } else { 1 };
         let start = Instant::now();
-        gi.step(BATCH);
+        if threads > 1 {
+            gi.step_on_threads(BURST_BATCH * threads, threads, zengine_platform::lower_thread_priority);
+        } else {
+            gi.step(BATCH);
+        }
         let spent = start.elapsed();
         let settled = gi.settled();
         let was = shared.settled.load(Ordering::Acquire);
@@ -124,6 +143,7 @@ fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
         if gi.converged() || settled != was || handed.elapsed() >= every {
             hand_over(shared, &mut gi, &mut spare, &mut spare_walls);
             handed = Instant::now();
+            *locked(&shared.stats) = gi.stats();
         }
         {
             // Under the lock: news that came in the meantime take it back.
@@ -134,7 +154,7 @@ fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
         if settled {
             first = false;
         }
-        if !first && !gi.converged() {
+        if threads == 1 && !first && !gi.converged() {
             std::thread::sleep(spent);
         }
     }
@@ -156,6 +176,7 @@ struct ViewProbes {
     lights: Vec<RtLight>,
     sky: Arc<SkyImage>,
     camera: Vec3,
+    forward: Vec3,
     last_used: u64,
 }
 
@@ -239,6 +260,7 @@ impl Renderer {
         &mut self,
         scene: u64,
         camera: Vec3,
+        forward: Vec3,
         objects: Vec<RtObject>,
         lights: Vec<RtLight>,
         sky: Arc<SkyImage>,
@@ -279,6 +301,7 @@ impl Renderer {
         let shared = Arc::new(Shared {
             inputs: Mutex::new(Inputs {
                 camera,
+                forward,
                 objects: Some(objects),
                 lights: Some(lights.clone()),
                 sky: None,
@@ -288,6 +311,7 @@ impl Renderer {
             grids: Mutex::default(),
             settled: AtomicBool::new(false),
             idle: AtomicBool::new(false),
+            stats: Mutex::default(),
         });
         let (worker, first_sky) = (shared.clone(), sky.clone());
         let thread = std::thread::Builder::new().name("Light probes".into()).spawn(move || {
@@ -317,6 +341,7 @@ impl Renderer {
             lights,
             sky,
             camera,
+            forward,
             last_used: 0,
         })
     }
@@ -329,7 +354,7 @@ impl Renderer {
         key: u64,
         lights: Vec<RtLight>,
         sky: Arc<SkyImage>,
-        camera: Vec3,
+        (camera, forward): (Vec3, Vec3),
     ) {
         let version = self.draws.version();
         let count = self.draws.len() as u32;
@@ -347,7 +372,8 @@ impl Renderer {
         let new_sky = !Arc::ptr_eq(&p.sky, &sky);
         // A move below the spacing of the finest grid cannot make it move.
         let moved = (camera - p.camera).length() > SPACINGS[0] * 0.5;
-        if objects.is_some() || new_lights || new_sky || moved {
+        let turned = forward.dot(p.forward) < TURNED;
+        if objects.is_some() || new_lights || new_sky || moved || turned {
             if objects.is_some() {
                 p.objects_version = version;
                 p.objects_age = 0;
@@ -355,6 +381,7 @@ impl Renderer {
             let objects_or_light = objects.is_some() || new_lights || new_sky;
             let mut i = locked(&p.shared.inputs);
             i.camera = camera;
+            i.forward = forward;
             if let Some(o) = objects {
                 i.objects = Some(o);
             }
@@ -371,6 +398,7 @@ impl Renderer {
             p.shared.idle.store(false, Ordering::Release);
             p.shared.wake.notify_one();
             p.camera = camera;
+            p.forward = forward;
             p.lights = lights;
             p.sky = sky;
         }
@@ -444,6 +472,7 @@ impl Renderer {
         gi.frame += 1;
         let frame = gi.frame;
         let uid = scene.uid();
+        let forward = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
         gi.views.retain(|k, p| *k == vp.gi_view || frame - p.last_used < UNUSED_FRAMES);
         let mut key = vp.gi_view;
         if key != 0 {
@@ -454,7 +483,7 @@ impl Renderer {
                 if gi.views.len() < MAX_VIEWS {
                     let sky = self.probe_sky(&mut gi, scene, f);
                     let objects = self.rt_objects(&mut gi, db);
-                    if let Some(p) = self.start_probes(uid, vp.camera_pos, objects, rt_lights(lights), sky) {
+                    if let Some(p) = self.start_probes(uid, vp.camera_pos, forward, objects, rt_lights(lights), sky) {
                         gi.views.insert(key, p);
                     }
                 } else {
@@ -464,7 +493,7 @@ impl Renderer {
         }
         if key != 0 && gi.views.contains_key(&key) {
             let sky = self.probe_sky(&mut gi, scene, f);
-            self.sync_probes(&mut gi, db, key, rt_lights(lights), sky, vp.camera_pos);
+            self.sync_probes(&mut gi, db, key, rt_lights(lights), sky, (vp.camera_pos, forward));
         }
         let probes = match gi.views.get(&key) {
             Some(p) => Some(p),
@@ -488,20 +517,34 @@ impl Renderer {
         views
     }
 
+    /// What the light probes of all views have done, as of their last hand-over.
+    pub fn lighting_stats(&self) -> ProbeStats {
+        let mut all = ProbeStats::default();
+        for p in self.dynamic_gi.views.values() {
+            all.add(&locked(&p.shared.stats));
+        }
+        all
+    }
+
     /// The light probes of every view have all their light and have handed it over (tools and tests that want a finished
     /// picture; a game just sees light settle within a moment). They may still be making it smoother.
     pub fn lighting_settled(&self) -> bool {
-        self.dynamic_gi
-            .views
-            .values()
-            .all(|p| p.shared.settled.load(Ordering::Acquire) && !locked(&p.shared.grids).iter().any(|g| g.fresh))
+        let version = self.draws.version();
+        self.dynamic_gi.views.values().all(|p| {
+            // Objects reach the thread some frames after they changed.
+            p.objects_version == version
+                && p.shared.settled.load(Ordering::Acquire)
+                && !locked(&p.shared.grids).iter().any(|g| g.fresh)
+        })
     }
 
     /// The light probes of every view have nothing left to trace at all and have handed everything over.
     pub fn lighting_refined(&self) -> bool {
-        self.dynamic_gi
-            .views
-            .values()
-            .all(|p| p.shared.idle.load(Ordering::Acquire) && !locked(&p.shared.grids).iter().any(|g| g.fresh))
+        let version = self.draws.version();
+        self.dynamic_gi.views.values().all(|p| {
+            p.objects_version == version
+                && p.shared.idle.load(Ordering::Acquire)
+                && !locked(&p.shared.grids).iter().any(|g| g.fresh)
+        })
     }
 }
