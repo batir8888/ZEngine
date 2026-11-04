@@ -13,7 +13,7 @@
 #                        .NET runtime and DXC), so that the editor builds games for Windows too (scripts/players.ps1
 #                        does the same with pwsh)
 # Without a .NET 10 SDK on PATH it is installed into ~/.dotnet (dotnet-install.sh, no sudo).
-# System packages are listed in README.md (Linux section).
+# System packages are listed in docs/BUILD.md (Linux section).
 set -euo pipefail
 
 DXC_VERSION="v1.9.2609"
@@ -69,7 +69,7 @@ elif [ -n "${ZENGINE_DXC:-}" ] || [ "$fetch_dxc" -eq 0 ]; then
     echo "=== DXC: using ${ZENGINE_DXC:-dxc from PATH}"
 else
     echo "=== DXC $DXC_VERSION -> $dxc_dir"
-    need curl "Install curl or download $DXC_ASSET into rust/.dxc by hand (see README.md)."
+    need curl "Install curl or download $DXC_ASSET into rust/.dxc by hand (see docs/BUILD.md)."
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     curl -fL --retry 3 -o "$tmp/$DXC_ASSET" \
