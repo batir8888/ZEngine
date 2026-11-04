@@ -19,6 +19,7 @@ pub mod occlusion;
 pub mod realtime;
 pub mod scene;
 pub mod sky;
+mod tile;
 pub mod trace;
 pub mod unwrap;
 

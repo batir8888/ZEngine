@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Material, Texture};
-use zengine_core::{FastMap, log_error};
+use zengine_core::{FastMap, log_error, log_warn};
 use zengine_gi::SkyImage;
 use zengine_gi::realtime::{CASCADES, COUNTS, ProbeStats, RealtimeGi, RtLight, RtObject, SPACINGS};
 use zengine_gi::scene::{Rgb, linear};
-use zengine_math::{Vec3, f16_bits};
+use zengine_math::{Color, Vec3, f16_bits};
 use zengine_scene::Scene;
 
 use super::{LightInfo, Renderer, ViewParams};
@@ -40,6 +40,11 @@ const BURST_THREADS: usize = 3;
 const BURST_BATCH: usize = 128;
 /// The camera has turned for what goes first when its direction differs by this cosine.
 const TURNED: f32 = 0.9;
+/// Instances that go into rays at most, the largest ones: grass by the million would only take the room of what casts
+/// light's way.
+const MOST_INSTANCES: usize = 20_000;
+/// Instances' object ids have this bit, the rest are the batch and the instance in it.
+const INSTANCE_ID: u64 = 1 << 63;
 
 #[derive(Default)]
 struct Inputs {
@@ -200,6 +205,8 @@ pub(super) struct DynamicGi {
     assets: u64,
     /// The sky of scenes on their colours, and these colours.
     colours: Option<(Rgb, Arc<SkyImage>)>,
+    /// It has been said that some instances are left out.
+    told_instances: bool,
 }
 
 fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
@@ -217,9 +224,22 @@ fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
         .collect()
 }
 
+/// The maps of a material, kept for as long as the assets stay.
+fn maps_of(
+    gi: &mut DynamicGi,
+    db: &mut AssetDatabase,
+    m: &Arc<Material>,
+) -> (Option<Arc<Texture>>, Option<Arc<Texture>>) {
+    let (_, a, e) = gi.maps.entry(Arc::as_ptr(m) as usize).or_insert_with(|| {
+        let mut load = |name: &str| if name.is_empty() { None } else { db.load_texture(name) };
+        (m.clone(), load(&m.albedo_map), load(&m.emission_map))
+    });
+    (a.clone(), e.clone())
+}
+
 impl Renderer {
-    /// The rigid opaque objects of the current draw list.
-    fn rt_objects(&mut self, gi: &mut DynamicGi, db: &mut AssetDatabase) -> Vec<RtObject> {
+    /// The rigid opaque objects of the current draw list, and the scene's instance batches drawn in chunks.
+    fn rt_objects(&mut self, gi: &mut DynamicGi, db: &mut AssetDatabase, scene: &Scene) -> Vec<RtObject> {
         if gi.assets != db.resolve_epoch() {
             gi.assets = db.resolve_epoch();
             gi.maps.clear();
@@ -233,16 +253,7 @@ impl Renderer {
             {
                 continue;
             }
-            let (albedo_map, emission_map) = match &r.mat {
-                Some(m) => {
-                    let (_, a, e) = gi.maps.entry(Arc::as_ptr(m) as usize).or_insert_with(|| {
-                        let mut load = |name: &str| if name.is_empty() { None } else { db.load_texture(name) };
-                        (m.clone(), load(&m.albedo_map), load(&m.emission_map))
-                    });
-                    (a.clone(), e.clone())
-                }
-                None => (None, None),
-            };
+            let (albedo_map, emission_map) = r.mat.as_ref().map_or((None, None), |m| maps_of(gi, db, m));
             out.push(RtObject {
                 id: i as u64,
                 mesh: r.mesh.clone(),
@@ -253,7 +264,55 @@ impl Renderer {
                 world: r.world,
             });
         }
+        Self::add_instances(gi, db, scene, &mut out);
         out
+    }
+
+    /// Those of the batches that have no record of their own per instance.
+    fn add_instances(gi: &mut DynamicGi, db: &mut AssetDatabase, scene: &Scene, out: &mut Vec<RtObject>) {
+        let mut batches = Vec::new();
+        // Size, batch and instance.
+        let mut all: Vec<(f32, u32, u32)> = Vec::new();
+        for (at, b) in scene.instances().iter().enumerate() {
+            let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
+            let mat = db.load_material(&b.material);
+            if mesh.is_skinned()
+                || mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader))
+            {
+                continue;
+            }
+            let size = (mesh.bounds.max - mesh.bounds.min).length();
+            for (i, w) in b.matrices.iter().enumerate() {
+                let scale = (0..3).fold(0.0f32, |s, a| s.max(Vec3::new(w.m[a][0], w.m[a][1], w.m[a][2]).length()));
+                all.push((size * scale, at as u32, i as u32));
+            }
+            let (albedo_map, emission_map) = mat.as_ref().map_or((None, None), |m| maps_of(gi, db, m));
+            batches.push((at as u32, mesh, mat, albedo_map, emission_map));
+        }
+        if all.len() > MOST_INSTANCES {
+            if !gi.told_instances {
+                gi.told_instances = true;
+                log_warn!(
+                    "Real-time light probes take the largest {MOST_INSTANCES} of {} instances into their rays",
+                    all.len()
+                );
+            }
+            all.select_nth_unstable_by(MOST_INSTANCES, |a, b| b.0.total_cmp(&a.0));
+            all.truncate(MOST_INSTANCES);
+        }
+        out.reserve(all.len());
+        for (_, at, i) in all {
+            let Some((_, mesh, mat, albedo, emission)) = batches.iter().find(|b| b.0 == at) else { continue };
+            out.push(RtObject {
+                id: INSTANCE_ID | (at as u64) << 32 | i as u64,
+                mesh: mesh.clone(),
+                material: mat.clone(),
+                albedo_map: albedo.clone(),
+                emission_map: emission.clone(),
+                tint: Color::WHITE,
+                world: scene.instances()[at as usize].matrices[i as usize],
+            });
+        }
     }
 
     fn start_probes(
@@ -354,7 +413,7 @@ impl Renderer {
         key: u64,
         lights: Vec<RtLight>,
         sky: Arc<SkyImage>,
-        (camera, forward): (Vec3, Vec3),
+        (scene, camera, forward): (&Scene, Vec3, Vec3),
     ) {
         let version = self.draws.version();
         let count = self.draws.len() as u32;
@@ -365,7 +424,7 @@ impl Renderer {
                 && p.objects_age >= OBJECTS_EVERY.max(count / 1000)
                 && locked(&p.shared.inputs).objects.is_none()
         });
-        let objects = wants_objects.then(|| self.rt_objects(gi, db));
+        let objects = wants_objects.then(|| self.rt_objects(gi, db, scene));
         let Some(p) = gi.views.get_mut(&key) else { return };
         p.last_used = frame;
         let new_lights = p.lights != lights;
@@ -482,7 +541,7 @@ impl Renderer {
             if !gi.views.contains_key(&key) {
                 if gi.views.len() < MAX_VIEWS {
                     let sky = self.probe_sky(&mut gi, scene, f);
-                    let objects = self.rt_objects(&mut gi, db);
+                    let objects = self.rt_objects(&mut gi, db, scene);
                     if let Some(p) = self.start_probes(uid, vp.camera_pos, forward, objects, rt_lights(lights), sky) {
                         gi.views.insert(key, p);
                     }
@@ -493,7 +552,7 @@ impl Renderer {
         }
         if key != 0 && gi.views.contains_key(&key) {
             let sky = self.probe_sky(&mut gi, scene, f);
-            self.sync_probes(&mut gi, db, key, rt_lights(lights), sky, (vp.camera_pos, forward));
+            self.sync_probes(&mut gi, db, key, rt_lights(lights), sky, (scene, vp.camera_pos, forward));
         }
         let probes = match gi.views.get(&key) {
             Some(p) => Some(p),

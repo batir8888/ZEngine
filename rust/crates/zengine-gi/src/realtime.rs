@@ -11,12 +11,13 @@
 use std::sync::Arc;
 
 use zengine_assets::{Material, Mesh, Texture};
-use zengine_core::FastMap;
-use zengine_math::{Aabb, Color, Mat4, Vec3, f16_bits};
+use zengine_core::{FastMap, log_warn};
+use zengine_math::{Aabb, Color, Mat4, Vec2, Vec3, f16_bits};
 
 use crate::bvh::{Bvh, Hit, Triangle, slab};
-use crate::scene::{Rgb, Surface, average};
+use crate::scene::{Rgb, Surface};
 use crate::sky::SkyImage;
+use crate::tile::Tile;
 use crate::trace::sphere;
 
 pub const CASCADES: usize = 3;
@@ -161,8 +162,69 @@ struct Placed {
     normals: Mat4,
     /// A negative scale turns the triangles over.
     mirrored: bool,
+    /// With the averages of the maps; what a hit gets where `maps` has nothing better.
     surface: Surface,
     bounds: Aabb,
+    /// None: all of one colour.
+    maps: Option<Box<Maps>>,
+}
+
+/// The textures of what rays hit.
+struct Maps {
+    /// The surface with its maps out of the picture: what their texels are multiplied with.
+    plain: Surface,
+    albedo: Option<Arc<Tile>>,
+    emission: Option<Arc<Tile>>,
+    tiling: Vec2,
+    /// Alpha tested: its colour's alpha and the threshold.
+    cutout: Option<(f32, f32)>,
+}
+
+impl Placed {
+    /// The texture coordinates of a point of triangle `tri`.
+    fn uv(&self, tiling: Vec2, tri: u32, u: f32, v: f32) -> Vec2 {
+        let (m, at) = (&self.tree.mesh, tri as usize * 3);
+        let [a, b, c] = [0, 1, 2].map(|k| m.vertices[m.indices[at + k] as usize].uv);
+        let w = 1.0 - u - v;
+        Vec2::new((a.x * w + b.x * u + c.x * v) * tiling.x, (a.y * w + b.y * u + c.y * v) * tiling.y)
+    }
+
+    /// Whether a point of triangle `tri` is there for rays: an alpha tested surface has holes.
+    fn solid(&self, tri: u32, u: f32, v: f32) -> bool {
+        let Some(maps) = &self.maps else { return true };
+        let (Some((alpha, cutoff)), Some(albedo)) = (maps.cutout, &maps.albedo) else { return true };
+        let at = self.uv(maps.tiling, tri, u, v);
+        albedo.at(at.x, at.y)[3] * alpha >= cutoff
+    }
+
+    fn cutout(&self) -> bool {
+        self.maps.as_ref().is_some_and(|m| m.cutout.is_some())
+    }
+
+    /// What is at a point of triangle `tri`.
+    fn surface_at(&self, tri: u32, u: f32, v: f32) -> Surface {
+        let Some(maps) = &self.maps else { return self.surface };
+        let at = self.uv(maps.tiling, tri, u, v);
+        let mut s = maps.plain;
+        if let Some(t) = &maps.albedo {
+            let texel = t.at(at.x, at.y);
+            s.albedo = [0, 1, 2].map(|k| s.albedo[k] * texel[k]);
+        }
+        if let Some(t) = &maps.emission {
+            let texel = t.at(at.x, at.y);
+            s.emission = [0, 1, 2].map(|k| s.emission[k] * texel[k]);
+        }
+        s
+    }
+
+    fn closest(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<Hit> {
+        let (o, d) = (self.inverse.transform_point(o), self.inverse.transform_dir(d));
+        if self.cutout() {
+            self.tree.bvh.closest_where(o, d, max_t, |tri, u, v| self.solid(tri, u, v))
+        } else {
+            self.tree.bvh.closest(o, d, max_t)
+        }
+    }
 }
 
 struct Node {
@@ -178,6 +240,8 @@ struct SceneHit {
     normal: Vec3,
     surface: Surface,
     back: bool,
+    /// On something with holes.
+    cutout: bool,
 }
 
 /// The objects and a tree over them (split in the middle along the longest side: objects change often).
@@ -264,11 +328,15 @@ impl World {
         }
     }
 
-    /// How far along `d` the nearest surface is, up to `max_t`.
+    /// How far along `d` the nearest surface is, up to `max_t`, of those that can make a wall: light gets through a fence
+    /// even where a ray does not.
     fn distance(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<f32> {
         let mut best = None;
         self.walk(o, d, max_t, |p, _, max_t| {
-            let hit = p.tree.bvh.closest(p.inverse.transform_point(o), p.inverse.transform_dir(d), max_t);
+            if p.cutout() {
+                return Some(max_t);
+            }
+            let hit = p.closest(o, d, max_t);
             Some(hit.map_or(max_t, |h| {
                 best = Some(h.t);
                 h.t
@@ -281,8 +349,7 @@ impl World {
         let mut best: Option<(Hit, u32)> = None;
         self.walk(o, d, f32::MAX, |p, i, max_t| {
             // The direction stays as long as the world's: t means the same in the mesh's space.
-            let hit = p.tree.bvh.closest(p.inverse.transform_point(o), p.inverse.transform_dir(d), max_t);
-            match hit {
+            match p.closest(o, d, max_t) {
                 Some(h) => {
                     best = Some((h, i));
                     Some(h.t)
@@ -295,7 +362,9 @@ impl World {
         let tri = &p.tree.bvh.triangles()[h.tri as usize];
         let geo = (tri.p[1] - tri.p[0]).cross(tri.p[2] - tri.p[0]);
         let inwards = geo.dot(p.inverse.transform_dir(d)) > 0.0;
-        let back = !p.surface.double_sided && inwards != p.mirrored;
+        // Leaves and fences are seen from both sides, whichever way their cards face.
+        let cutout = p.cutout();
+        let back = !p.surface.double_sided && !cutout && inwards != p.mirrored;
         let at = h.tri as usize * 3;
         let m = &p.tree.mesh;
         let n: [Vec3; 3] = [0, 1, 2].map(|k| m.vertices[m.indices[at + k] as usize].normal);
@@ -305,13 +374,20 @@ impl World {
         if normal.dot(d) > 0.0 {
             normal = -normal;
         }
-        Some(SceneHit { point: o + d * h.t, normal, surface: p.surface, back })
+        let surface = p.surface_at(h.tri, h.u, h.v);
+        Some(SceneHit { point: o + d * h.t, normal, surface, back, cutout })
     }
 
     fn occluded(&self, o: Vec3, d: Vec3, max_t: f32) -> bool {
         let mut hit = false;
         self.walk(o, d, max_t, |p, _, max_t| {
-            if p.tree.bvh.occluded(p.inverse.transform_point(o), p.inverse.transform_dir(d), max_t) {
+            let (local, along) = (p.inverse.transform_point(o), p.inverse.transform_dir(d));
+            let blocked = if p.cutout() {
+                p.tree.bvh.occluded_where(local, along, max_t, |tri, u, v| p.solid(tri, u, v))
+            } else {
+                p.tree.bvh.occluded(local, along, max_t)
+            };
+            if blocked {
                 hit = true;
                 return None;
             }
@@ -770,8 +846,10 @@ pub struct RealtimeGi {
     smoothed: Vec<[f32; 12]>,
     line: Vec<[f32; 12]>,
     trees: FastMap<usize, Arc<MeshTree>>,
-    /// Average of a texture, by address (with the texture, so that the address stays its own).
-    averages: FastMap<usize, (Arc<Texture>, Rgb)>,
+    /// A texture as rays read it, by address (with the texture, so that the address stays its own).
+    tiles: FastMap<usize, (Arc<Texture>, Option<Arc<Tile>>)>,
+    /// Meshes left out for their size that have been said so.
+    too_large: FastMap<usize, ()>,
 }
 
 impl RealtimeGi {
@@ -833,7 +911,8 @@ impl RealtimeGi {
             smoothed: Vec::new(),
             line: Vec::new(),
             trees: FastMap::default(),
-            averages: FastMap::default(),
+            tiles: FastMap::default(),
+            too_large: FastMap::default(),
         }
     }
 
@@ -1067,9 +1146,10 @@ impl RealtimeGi {
         true
     }
 
-    fn average(&mut self, t: &Option<Arc<Texture>>) -> Rgb {
-        let Some(t) = t else { return [1.0; 3] };
-        self.averages.entry(Arc::as_ptr(t) as usize).or_insert_with(|| (t.clone(), average(t))).1
+    fn tile(&mut self, t: &Option<Arc<Texture>>) -> Option<Arc<Tile>> {
+        let t = t.as_ref()?;
+        let at = Arc::as_ptr(t) as usize;
+        self.tiles.entry(at).or_insert_with(|| (t.clone(), Tile::of(t).map(Arc::new))).1.clone()
     }
 
     fn place_objects(&mut self) {
@@ -1077,25 +1157,54 @@ impl RealtimeGi {
         let mut placed = Vec::with_capacity(objects.len());
         let mut used = FastMap::default();
         for o in &objects {
-            if o.mesh.indices.len() / 3 > MAX_TRIANGLES || o.mesh.indices.is_empty() {
+            let key = Arc::as_ptr(&o.mesh) as usize;
+            if o.mesh.indices.len() / 3 > MAX_TRIANGLES {
+                if self.too_large.insert(key, ()).is_none() {
+                    log_warn!(
+                        "Real-time light probes leave out a mesh of {} triangles: at most {MAX_TRIANGLES} go into their rays",
+                        o.mesh.indices.len() / 3
+                    );
+                }
                 continue;
             }
-            let key = Arc::as_ptr(&o.mesh) as usize;
+            if o.mesh.indices.is_empty() {
+                continue;
+            }
             let tree = self.trees.entry(key).or_insert_with(|| Arc::new(MeshTree::new(o.mesh.clone()))).clone();
             used.insert(key, ());
             let bounds = tree.bvh.bounds().transformed(&o.world);
-            let surface = match &o.material {
+            let (surface, maps) = match &o.material {
                 Some(m) => {
-                    let (a, e) = (self.average(&o.albedo_map), self.average(&o.emission_map));
-                    Surface::of(m, o.tint, a, e)
+                    let (albedo, emission) = (self.tile(&o.albedo_map), self.tile(&o.emission_map));
+                    let of = |t: &Option<Arc<Tile>>| t.as_ref().map_or([1.0; 3], |t| t.average());
+                    let surface = Surface::of(m, o.tint, of(&albedo), of(&emission));
+                    // Unlit surfaces glow with their map, which an average does well enough for light from afar.
+                    let maps = (m.shader != "Unlit" && (albedo.is_some() || emission.is_some())).then(|| {
+                        Box::new(Maps {
+                            plain: Surface::of(m, o.tint, [1.0; 3], [1.0; 3]),
+                            cutout: (m.blend_mode == 1).then_some((m.color.a * o.tint.a, m.cutoff)),
+                            albedo,
+                            emission,
+                            tiling: m.tiling,
+                        })
+                    });
+                    (surface, maps)
                 }
-                None => Surface { albedo: [0.8; 3], emission: [0.0; 3], double_sided: false },
+                None => (Surface { albedo: [0.8; 3], emission: [0.0; 3], double_sided: false }, None),
             };
             let inverse = o.world.inverse();
             let w = &o.world.m;
             let det = Vec3::new(w[0][0], w[0][1], w[0][2])
                 .dot(Vec3::new(w[1][0], w[1][1], w[1][2]).cross(Vec3::new(w[2][0], w[2][1], w[2][2])));
-            placed.push(Placed { tree, inverse, normals: inverse.transposed(), mirrored: det < 0.0, surface, bounds });
+            placed.push(Placed {
+                tree,
+                inverse,
+                normals: inverse.transposed(),
+                mirrored: det < 0.0,
+                surface,
+                bounds,
+                maps,
+            });
         }
         self.trees.retain(|k, _| used.contains_key(k));
         self.objects = objects;
@@ -1389,7 +1498,7 @@ impl RealtimeGi {
                     sum += t / spacing;
                     hits += 1;
                     (nearest, farthest) = (nearest.min(t), farthest.max(t));
-                } else if self.world.closest(from, dir).is_some_and(|h| h.back) {
+                } else if self.world.closest(from, dir).is_some_and(|h| h.back && !h.cutout) {
                     // In another wall, which this one meets in a corner.
                     solid += 1;
                 }
