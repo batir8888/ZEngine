@@ -23,6 +23,11 @@ const GRID_NEAR: f32 = 0.1;
 
 /// Rows of a light in the light buffer (zengine.hlsl, `ZENGINE_LIGHT_ROW`).
 pub(super) const LIGHT_ROWS: usize = 6;
+/// Rows of the light buffer, a constant buffer of 64 KiB (`zengineLightData` in zengine.hlsl).
+pub(super) const LIGHT_ROWS_MAX: usize = 4096;
+/// Lights of a view that fit in the light buffer next to the view-projections of every local shadow slice: the most
+/// significant ones.
+pub(super) const BUFFER_LIGHTS: usize = (LIGHT_ROWS_MAX - crate::cb::LOCAL_SHADOW_SLICES * 4) / LIGHT_ROWS;
 
 /// What a light is worth to a view: bright and close lights first. Smooth, so that order changes rarely matter.
 pub(super) fn significance(l: &LightInfo, camera: Vec3) -> f32 {

@@ -753,6 +753,9 @@ pub struct Renderer {
     programs: Programs,
     pipelines: PipelineCache,
     uniforms: Arena,
+    /// Zero blocks in `uniforms` by size, for constant buffers a draw leaves unbound (until the arena resets): one
+    /// for all of them rather than one per draw, as the 64 KiB light rows of a view without lights would be.
+    zero_cbs: Vec<(usize, UniformRef)>,
     streams: Arena,
     /// Bind groups by the hash of their key.
     bind_groups: FastMap<u64, BindEntry>,
@@ -773,7 +776,6 @@ pub struct Renderer {
     /// What each slice of `local_shadow` holds, so that unchanged shadows are not drawn again.
     local_slices: [LocalSlice; LOCAL_SHADOW_SLICES],
     light_grid: light_clusters::LightGrid,
-    light_data: Option<light_clusters::GrowingBuffer>,
     light_cells: Option<light_clusters::GrowingBuffer>,
     lines_depth: Vec<LineVertex>,
     lines_overlay: Vec<LineVertex>,
@@ -1126,6 +1128,7 @@ impl Renderer {
             programs,
             pipelines: PipelineCache::new(wgpu::DownlevelFlags::all() - gpu.adapter.get_downlevel_capabilities().flags),
             uniforms: Arena::uniforms(device),
+            zero_cbs: Vec::new(),
             streams: Arena::vertices(device),
             bind_groups: FastMap::default(),
             submits: 0,
@@ -1140,7 +1143,6 @@ impl Renderer {
             shadow_holders: FastMap::default(),
             local_slices: [LocalSlice::default(); LOCAL_SHADOW_SLICES],
             light_grid: Default::default(),
-            light_data: None,
             light_cells: None,
             lines_depth: Vec::new(),
             lines_overlay: Vec::new(),
@@ -1504,6 +1506,16 @@ impl Renderer {
         }
     }
 
+    /// A block of `size` zero bytes in the uniform arena, shared by every draw until the arena resets.
+    fn zero_cb(&mut self, size: usize) -> UniformRef {
+        if let Some(&(_, r)) = self.zero_cbs.iter().find(|(s, _)| *s == size) {
+            return r;
+        }
+        let r = self.uniforms.push(&self.gpu.device, &[], size);
+        self.zero_cbs.push((size, r));
+        r
+    }
+
     /// Bind group for `program` with the draw's resources; empty bindings get fallbacks. Returns the group and
     /// the dynamic offsets (constant buffers in binding order).
     fn bind(&mut self, program: &Program, binds: &Binds) -> (wgpu::BindGroup, Offsets) {
@@ -1513,9 +1525,12 @@ impl Renderer {
         for b in &program.bindings {
             match &b.kind {
                 BindKind::Uniform { size } => {
-                    let r = binds.cbs.iter().find(|(reg, _)| *reg == b.binding).map(|(_, r)| *r).unwrap_or_else(|| {
-                        self.uniforms.push(&self.gpu.device, &[], *size as usize) // zeros
-                    });
+                    let r = binds
+                        .cbs
+                        .iter()
+                        .find(|(reg, _)| *reg == b.binding)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| self.zero_cb(*size as usize));
                     key.push(r.chunk as u64 | 1 << 40);
                     offsets.push(r.offset);
                 }
@@ -1617,6 +1632,7 @@ impl Renderer {
         self.gpu.queue.submit(buffers);
         self.timers.submitted();
         self.uniforms.reset();
+        self.zero_cbs.clear();
         self.streams.reset();
         self.submits += 1;
     }
@@ -2476,7 +2492,7 @@ impl Renderer {
             &all_lights,
             &Frustum::from_view_proj(&(vp.view * vp.proj)),
             vp.camera_pos,
-            (!light_clusters::LIGHT_BUFFER).then_some(cb::MAX_LIGHTS),
+            Some(if light_clusters::LIGHT_BUFFER { light_clusters::BUFFER_LIGHTS } else { cb::MAX_LIGHTS }),
         );
         self.stats.lights = lights.len() as i32;
         {
@@ -2702,7 +2718,7 @@ impl Renderer {
             s[0] = -1.0;
         }
         f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
-        let mut light_storage = None;
+        let (mut light_storage, mut light_rows_ref) = (None, None);
         if light_clusters::LIGHT_BUFFER && !lights.is_empty() {
             f.light_grid[3] = light_rows.len() as f32;
             for m in local_vp.iter().take(slice_count) {
@@ -2720,13 +2736,18 @@ impl Renderer {
             let grid = self.light_grid.build(&spheres, &vp.view, &vp.proj);
             (f.light_grid[0], f.light_grid[1]) = (grid[0], grid[1]);
             f.light_grid[2] = spheres.len() as f32;
+            debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
+            let rows = &light_rows[..light_rows.len().min(light_clusters::LIGHT_ROWS_MAX)];
+            light_rows_ref = Some(self.uniforms.push_bound(
+                &self.gpu.device,
+                bytemuck::cast_slice(rows),
+                light_clusters::LIGHT_ROWS_MAX * 16,
+            ));
             let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-            let data = bytemuck::cast_slice(&light_rows);
-            light_clusters::GrowingBuffer::write(&mut self.light_data, device, queue, data, "lights");
             let cells = bytemuck::cast_slice(&self.light_grid.words);
             light_clusters::GrowingBuffer::write(&mut self.light_cells, device, queue, cells, "light grid");
-            let (d, c) = (self.light_data.as_ref().expect("written"), self.light_cells.as_ref().expect("written"));
-            light_storage = Some([(SRV_BASE + 32, d.id, d.buffer.clone()), (SRV_BASE + 33, c.id, c.buffer.clone())]);
+            let c = self.light_cells.as_ref().expect("written");
+            light_storage = Some((SRV_BASE + 33, c.id, c.buffer.clone()));
         }
         f.probe_min = probe_cb.probe_min;
         f.probe_max = probe_cb.probe_max;
@@ -2761,8 +2782,9 @@ impl Renderer {
         // Bindings every mesh draw shares.
         let shared = |b: Binds| {
             let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler).sam(5, &raw_sampler);
-            if let Some(buffers) = &light_storage {
-                b.storage.extend(buffers.iter().cloned());
+            if let (Some(rows), Some(cells)) = (light_rows_ref, &light_storage) {
+                b = b.cb(7, rows);
+                b.storage.push(cells.clone());
             }
             if let Some(v) = &probe_view {
                 b = b.tex(20, v);
@@ -4083,7 +4105,7 @@ impl Renderer {
                         .iter()
                         .find(|(reg, _)| *reg == b.binding)
                         .map(|(_, r)| *r)
-                        .unwrap_or_else(|| self.uniforms.push(&self.gpu.device, &[], *size as usize));
+                        .unwrap_or_else(|| self.zero_cb(*size as usize));
                     offsets.push(r.offset);
                     entries_src.push((b.binding, Src::Cb(r.chunk, *size)));
                 }
