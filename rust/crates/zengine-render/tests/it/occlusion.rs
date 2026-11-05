@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material};
-use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
+use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::{OcclusionCounts, RenderTarget, Renderer, ViewParams};
 use zengine_scene::components::{MeshRenderer, register_builtin_components};
 use zengine_scene::{InstanceBatch, ObjectId, Scene};
@@ -73,6 +73,8 @@ struct Lab {
     scene: Scene,
     culled: RenderTarget,
     all: RenderTarget,
+    sun: ObjectId,
+    shadows: bool,
 }
 
 impl Lab {
@@ -82,16 +84,19 @@ impl Lab {
         let mut scene = Scene::new();
         let sun = scene.create("Sun", None);
         scene.add_component(sun, "Light").unwrap();
-        Some(Lab { r, db: AssetDatabase::new(), scene, culled, all })
+        Some(Lab { r, db: AssetDatabase::new(), scene, culled, all, sun, shadows: false })
     }
 
     /// A frame, and how it differs from a frame without culling, with the channels of what it shows that are not the
     /// clear colour's.
     fn frame(&mut self, camera: Camera) -> (OcclusionCounts, Vec<u8>) {
-        self.r.render_scene(&mut self.db, &mut self.scene, &camera.view(true), &mut self.culled);
+        let shadows = self.shadows;
+        let on = ViewParams { shadows, ..camera.view(true) };
+        self.r.render_scene(&mut self.db, &mut self.scene, &on, &mut self.culled);
         let culled = self.r.readback_rgba(&self.culled).unwrap();
         let counts = self.r.occlusion_counts(&self.culled, camera.id).expect("culled");
-        self.r.render_scene(&mut self.db, &mut self.scene, &camera.view(false), &mut self.all);
+        let off = ViewParams { shadows, ..camera.view(false) };
+        self.r.render_scene(&mut self.db, &mut self.scene, &off, &mut self.all);
         let all = self.r.readback_rgba(&self.all).unwrap();
         let off = culled.iter().zip(&all).filter(|(a, b)| a.abs_diff(**b) > 2).count();
         assert_eq!(off, 0, "{off} channels differ from the picture without culling ({counts:?})");
@@ -169,7 +174,7 @@ fn grid(count: usize) -> Vec<Mat4> {
             let size = 20.0 / columns as f32;
             Mat4::trs(
                 Vec3::new(8.0, v * 12.0 - 4.0, u * 28.0 - 14.0),
-                zengine_math::Quat::IDENTITY,
+                Quat::IDENTITY,
                 Vec3::new(size, size * 0.5, size * 0.5),
             )
         })
@@ -260,6 +265,92 @@ fn cameras_of_a_target_do_not_share_their_history() {
     assert_eq!(counts.late, 0, "the box was seen last frame: {counts:?}");
     assert!(counts.early >= 1, "{counts:?}");
     assert!(red(&px) > 100);
+}
+
+/// A lit floor, the half wall, and the sun shining along +z and down: what stands behind the wall, hidden from FRONT, has
+/// its shadow on the floor FRONT sees past the wall's edge.
+fn shadow_lab() -> Option<Lab> {
+    let mut lab = Lab::new()?;
+    lab.shadows = true;
+    lab.scene.transform_mut(lab.sun).local_rotation = Quat::euler(Vec3::new(45.0, 0.0, 0.0));
+    let white = Material { color: Color::WHITE, ..Default::default() };
+    lab.db.register_transient_material("test:white", Some(Arc::new(white)));
+    object(&mut lab.scene, "test:white", Vec3::new(8.0, -0.1, 0.0), Vec3::new(40.0, 0.2, 40.0));
+    half_wall(&mut lab.scene);
+    Some(lab)
+}
+
+/// Hidden cubes in a box at (8, 5, -3), whose shadows fall on the floor in sight.
+fn shadow_casters(count: usize) -> Vec<Mat4> {
+    let side = (count as f32).cbrt().ceil() as usize;
+    let size = 2.0 / side as f32;
+    (0..count)
+        .map(|i| {
+            let (x, y, z) = (i % side, i / side % side, i / side / side);
+            let at = |n: usize| (n as f32 + 0.5) * size - 1.0;
+            let pos = Vec3::new(8.0 + at(x), 5.0 + at(y), -3.0 + at(z));
+            Mat4::trs(pos, Quat::IDENTITY, Vec3::new(size, size, size))
+        })
+        .collect()
+}
+
+/// The shadows of what `show` puts behind the wall, with culling, are those of a frame without it; `hide` takes it away and
+/// the picture has to change, or nothing here looked at a shadow. The casters are not drawn, in the main pass.
+fn shadows_of_hidden_casters_stay(lab: &mut Lab, hide: impl FnOnce(&mut Lab)) {
+    let settled = lab.settle(FRONT);
+    assert_eq!(settled.late, 0, "{settled:?}");
+    assert_eq!(settled.early, 2, "the floor and the wall alone: {settled:?}");
+    let with = lab.frame(FRONT).1;
+    hide(lab);
+    lab.settle(FRONT);
+    let without = lab.frame(FRONT).1;
+    let changed = with.chunks(4).zip(without.chunks(4)).filter(|(a, b)| a[0].abs_diff(b[0]) > 10).count();
+    assert!(changed > 50, "only {changed} pixels are in the casters' shadow");
+}
+
+#[test]
+fn the_shadow_of_a_hidden_object_stays() {
+    let Some(mut lab) = shadow_lab() else { return };
+    let caster = object(&mut lab.scene, "builtin:Red", Vec3::new(8.0, 5.0, -3.0), Vec3::new(2.0, 2.0, 2.0));
+    shadows_of_hidden_casters_stay(&mut lab, |lab| {
+        lab.scene.transform_mut(caster).local_position = Vec3::new(8.0, -50.0, 0.0)
+    });
+}
+
+#[test]
+fn the_shadows_of_a_hidden_instanced_run_stay() {
+    let Some(mut lab) = shadow_lab() else { return };
+    let casters: Vec<_> = shadow_casters(27)
+        .iter()
+        .map(|m| {
+            let (pos, _, scale) = m.decompose();
+            object(&mut lab.scene, "builtin:Red", pos, scale)
+        })
+        .collect();
+    shadows_of_hidden_casters_stay(&mut lab, |lab| {
+        for c in casters {
+            lab.scene.transform_mut(c).local_position = Vec3::new(8.0, -50.0, 0.0);
+        }
+    });
+}
+
+#[test]
+fn the_shadows_of_hidden_instances_of_a_batch_stay() {
+    for count in [2000, 6000] {
+        let Some(mut lab) = shadow_lab() else { return };
+        let batch = InstanceBatch {
+            mesh: "builtin:Cube".into(),
+            material: "builtin:Red".into(),
+            matrices: shadow_casters(count),
+            cast_shadows: true,
+            receive_shadows: true,
+            ..Default::default()
+        };
+        lab.scene.set_instances(vec![batch]);
+        shadows_of_hidden_casters_stay(&mut lab, |lab| {
+            lab.scene.set_instances(Vec::new());
+        });
+    }
 }
 
 /// Culling costs more than a light frame could save: it starts from a number of triangles in sight.
