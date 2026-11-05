@@ -285,6 +285,198 @@ fn box_shadow_paints_around_the_box() {
     assert_eq!(e.style().shadow_color.a, 0.0);
 }
 
+/// A rectangle rounded on some corners only (a dock tab) must not fold its triangles over each other: with a
+/// translucent fill (hover overlays) every overlap shows as a light seam.
+#[test]
+fn rounded_rect_triangles_do_not_overlap() {
+    for radii in [[4.0, 4.0, 0.0, 0.0], [0.0, 6.0, 0.0, 6.0], [3.0, 0.0, 0.0, 0.0], [4.0; 4]] {
+        let mut dl = DrawList::default();
+        let mut p = Painter::new(&mut dl);
+        p.fill_rect(Rect::new(0.0, 0.0, 50.0, 20.0), Color::rgba(1.0, 1.0, 1.0, 0.06), Some(&radii));
+        // Every vertex stays within the half-pixel anti-aliasing fringe around the rectangle.
+        for v in &dl.vertices {
+            assert!(v.x >= -0.51 && v.x <= 50.51 && v.y >= -0.51 && v.y <= 20.51, "{radii:?}: vertex {} {}", v.x, v.y);
+        }
+        // No sample is covered by two triangles.
+        let tri: Vec<[Vec2; 3]> = dl
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| t.map(|i| Vec2::new(dl.vertices[i as usize].x, dl.vertices[i as usize].y)))
+            .collect();
+        let inside = |t: &[Vec2; 3], q: Vec2| {
+            let s = |a: Vec2, b: Vec2| (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x);
+            let (d0, d1, d2) = (s(t[0], t[1]), s(t[1], t[2]), s(t[2], t[0]));
+            (d0 > 1e-4 && d1 > 1e-4 && d2 > 1e-4) || (d0 < -1e-4 && d1 < -1e-4 && d2 < -1e-4)
+        };
+        for y in 0..42 {
+            for x in 0..102 {
+                let q = Vec2::new(x as f32 * 0.5 - 0.37, y as f32 * 0.5 - 0.29);
+                let n = tri.iter().filter(|t| inside(t, q)).count();
+                assert!(n <= 1, "{radii:?}: {} {} covered {n} times", q.x, q.y);
+            }
+        }
+    }
+}
+
+/// Paint skips subtrees whose kept bounds lie outside the clip. Elements changed while scrolled out of view must
+/// come back right: a panel painted at every step draws what a fresh panel with the same changes draws.
+#[test]
+fn skipped_subtrees_repaint_after_changes_out_of_view() {
+    let _c = Checks::new(); // the font
+    struct Ui {
+        panel: Panel,
+        sv: Handle<ScrollView>,
+        labels: Vec<Handle<Label>>,
+        toggles: Vec<Handle<Toggle>>,
+        foldouts: Vec<Handle<Foldout>>,
+    }
+    let make = || {
+        let panel = Panel::new(false);
+        panel.set_size(300.0, 300.0);
+        panel.add_theme_sheet(default_theme("dark"));
+        panel
+            .root()
+            .add_style_sheet(StyleSheet::parse(".marked { background-color: rgb(200, 30, 30); width: 120px; }", ""));
+        let sv = panel.root().add(ScrollView::new(ScrollMode::Vertical));
+        sv.set_inline_style("flex-grow: 1");
+        let (mut labels, mut toggles, mut foldouts) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..30 {
+            let f = sv.add(Foldout::new(&format!("Section {i}")));
+            labels.push(f.add(Label::new(&format!("Line {i}"))));
+            toggles.push(f.add(Toggle::new("On")));
+            foldouts.push(f);
+        }
+        Ui { panel, sv, labels, toggles, foldouts }
+    };
+    let change_above = |u: &Ui| {
+        u.labels[1].set_text("A much longer line of text than before");
+        u.labels[2].add_class("marked");
+        u.toggles[0].set_value(true, false);
+        u.foldouts[3].set_value(false, false);
+        u.foldouts[4].add(Button::new("Added"));
+        u.labels[5].set_inline_style("translate: 40px 0");
+    };
+    let change_below = |u: &Ui| {
+        // Below the view (kept bounds out of the clip), drawn into it: an absolute child added to a section and a
+        // label moved up by a style.
+        let top = |e: Element| e.world_bound().y - u.sv.content().world_bound().y;
+        let up = top(u.foldouts[20].content());
+        u.foldouts[20].add(VisualElement::new()).set_inline_style(&format!(
+            "position: absolute; top: {}px; width: 100px; height: 30px; background-color: rgb(0, 200, 0)",
+            40.0 - up
+        ));
+        let up = top(u.labels[22].el());
+        u.labels[22].set_inline_style(&format!("translate: 0 {}px; color: rgb(0, 0, 250)", 120.0 - up));
+    };
+    let visible = |dl: &DrawList| {
+        let mut out = Vec::new();
+        for cmd in &dl.commands {
+            let k = &dl.indices[cmd.first_index as usize..(cmd.first_index + cmd.index_count) as usize];
+            for t in k.as_chunks::<3>().0 {
+                let v = t.map(|i| dl.vertices[i as usize]);
+                let (x0, x1) =
+                    (v.iter().map(|v| v.x).fold(f32::MAX, f32::min), v.iter().map(|v| v.x).fold(f32::MIN, f32::max));
+                let (y0, y1) =
+                    (v.iter().map(|v| v.y).fold(f32::MAX, f32::min), v.iter().map(|v| v.y).fold(f32::MIN, f32::max));
+                let c = cmd.clip;
+                if x1 <= c.x || x0 >= c.right() || y1 <= c.y || y0 >= c.bottom() {
+                    continue;
+                }
+                let q = |f: f32| (f * 64.0).round() as i32;
+                let rgb = [v[0].r, v[0].g, v[0].b].map(q);
+                out.push((
+                    cmd.texture.is_some(),
+                    [c.x, c.y, c.w, c.h].map(q),
+                    v.map(|v| [v.x, v.y, v.u, v.v, v.a].map(q)),
+                    rgb,
+                ));
+            }
+        }
+        out
+    };
+
+    let a = make();
+    let mut dl = DrawList::default();
+    a.panel.update(0.0);
+    a.panel.paint(&mut dl);
+    a.sv.set_scroll_offset(v2(0.0, 100000.0));
+    a.panel.update(1.0 / 60.0);
+    a.panel.paint(&mut dl);
+    a.panel.pointer_move(v2(100.0, 150.0), 0); // hover without a full repaint
+    a.panel.update(1.0 / 60.0);
+    a.panel.paint(&mut dl);
+    change_above(&a); // the first sections, scrolled out above
+    a.panel.update(1.0 / 60.0);
+    a.panel.paint(&mut dl);
+    a.panel.pointer_move(v2(299.0, 299.0), 0);
+    a.sv.set_scroll_offset(v2(0.0, 0.0));
+    a.panel.update(1.0 / 60.0);
+    a.panel.paint(&mut dl);
+    a.panel.paint(&mut dl);
+    change_below(&a);
+    a.panel.update(1.0 / 60.0);
+    a.panel.paint(&mut dl);
+    let kept = visible(&dl);
+
+    let b = make();
+    b.panel.update(0.0);
+    change_above(&b);
+    b.panel.pointer_move(v2(299.0, 299.0), 0);
+    b.panel.update(0.0);
+    change_below(&b);
+    b.panel.update(0.0);
+    let mut fresh = DrawList::default();
+    b.panel.paint(&mut fresh);
+    let fresh = visible(&fresh);
+    assert!(fresh.len() > 100, "{} visible triangles", fresh.len());
+    let q = |f: f32| (f * 64.0).round() as i32;
+    let green = [0.0, 200.0 / 255.0, 0.0].map(q);
+    let blue = [0.0, 0.0, 250.0 / 255.0].map(q);
+    assert!(fresh.iter().any(|t| t.3 == green), "the absolute child is in view");
+    assert!(fresh.iter().any(|t| t.3 == blue), "the moved label is in view");
+    assert_eq!(kept.len(), fresh.len(), "visible triangles");
+    let first = kept.iter().zip(&fresh).position(|(x, y)| x != y);
+    assert!(
+        first.is_none(),
+        "triangle {first:?} differs: {:?} vs {:?}",
+        first.map(|i| &kept[i]),
+        first.map(|i| &fresh[i])
+    );
+}
+
+/// A box that only layout changes (a sibling shrank, the box grows into it) drops its painted bounds: scrolled
+/// out above, it grows down into the view.
+#[test]
+fn skipped_box_grown_by_layout_repaints() {
+    let _c = Checks::new();
+    let panel = Panel::new(false);
+    panel.set_size(300.0, 300.0);
+    panel.add_theme_sheet(default_theme("dark")); // the viewport clips
+    let sv = panel.root().add(ScrollView::new(ScrollMode::Vertical));
+    sv.set_inline_style("flex-grow: 1");
+    let column = sv.add(VisualElement::new());
+    column.set_inline_style("height: 100px");
+    let grows = column.add(VisualElement::new());
+    grows.set_inline_style("flex-grow: 1; background-color: rgb(250, 0, 250)");
+    let fixed = column.add(VisualElement::new());
+    fixed.set_inline_style("height: 60px");
+    sv.add(VisualElement::new()).set_inline_style("height: 1000px");
+    panel.update(0.0);
+    sv.set_scroll_offset(v2(0.0, 50.0)); // the growing box (0..40) is above the view
+    panel.update(0.0);
+    let mut dl = DrawList::default();
+    panel.paint(&mut dl);
+    panel.paint(&mut dl);
+    let magenta = |dl: &DrawList| dl.vertices.iter().any(|v| v.r > 0.97 && v.g < 0.01 && v.b > 0.97 && v.a > 0.99);
+    assert!(!magenta(&dl), "the box is out of view");
+    fixed.set_inline_style("height: 20px"); // the box: 0..80, into the view
+    panel.update(1.0 / 60.0);
+    panel.paint(&mut dl);
+    assert!(magenta(&dl), "the grown box is painted");
+}
+
 #[test]
 fn controls() {
     let mut c = Checks::new();

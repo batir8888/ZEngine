@@ -251,7 +251,6 @@ impl EditorApp {
         let collapsed = Rc::new(Cell::new(o.collapsed));
         let arrow = head.add(VisualElement::new()).el();
         arrow.add_class("scene-ov__arrow");
-        arrow.set_live_content(true); // reads the overlay's collapsed state
         let c2 = collapsed.clone();
         arrow.set_generate_visual_content(move |p, r| {
             p.begin_path();
@@ -441,6 +440,7 @@ impl EditorApp {
             }
             if u.collapsed.get() != o.collapsed {
                 u.collapsed.set(o.collapsed);
+                u.bx.mark_dirty_repaint(); // the arrow reads it
             }
             if u.content_hidden != o.collapsed {
                 u.content_hidden = o.collapsed;

@@ -535,7 +535,8 @@ impl EditorApp {
         {
             let weak = weak.clone();
             let mark = active.checkmark();
-            mark.set_live_content(true); // follows the toggle's value
+            // Repainted when the toggle's value changes (set_value marks it), not every frame: a live element
+            // repaints the whole Inspector.
             mark.set_generate_visual_content(move |p, r| {
                 let Some(e) = weak.upgrade() else { return };
                 let Ok(scene) = e.scene().try_borrow() else { return };

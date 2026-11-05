@@ -307,6 +307,12 @@ pub(crate) struct NodeData {
     pub transitions: Vec<Transition>,
     pub gvc: Option<PaintFn>,
     pub live_content: bool,
+    /// What the subtree painted last time, clipping ignored: bounds (x0, y0, x1, y1) relative to the element's
+    /// painter-space origin and the linear part of the painter transform then. A paint skips a subtree whose bounds
+    /// miss the clip. Valid while `ink_epoch` is the panel's (0: the element or something under it changed).
+    pub ink: [f32; 4],
+    pub ink_lin: [f32; 4],
+    pub ink_epoch: u64,
     /// Results of `Kind::measure` since the element last changed: (width, mode, height, mode) -> size.
     pub measure_cache: Vec<(f32, MeasureMode, f32, MeasureMode, Vec2)>,
     /// Layout results and caches kept between layout passes.
@@ -347,6 +353,9 @@ impl Default for NodeData {
             transitions: Vec::new(),
             gvc: None,
             live_content: false,
+            ink: [0.0; 4],
+            ink_lin: [0.0; 4],
+            ink_epoch: 0,
             measure_cache: Vec::new(),
             flex: FlexState::default(),
         }
@@ -906,6 +915,10 @@ impl<T: ?Sized> Handle<T> {
             d.extra_translate = t;
             d.panel.upgrade()
         };
+        // The subtree keeps its own painted bounds (relative to it); the ancestors' moved.
+        if let Some(parent) = self.parent() {
+            parent.invalidate_ink();
+        }
         if let Some(p) = p {
             p.request_transforms();
         }
@@ -954,8 +967,11 @@ impl<T: ?Sized> Handle<T> {
         self.world_transform().apply(p)
     }
     pub fn mark_dirty_repaint(self) {
+        // Children may paint from this element's state (a toggle's checkmark): their kept bounds go too.
+        self.el().visit_live(&mut |e| e.node().d.borrow_mut().ink_epoch = 0);
+        self.invalidate_ink();
         if let Some(p) = self.panel() {
-            p.request_repaint();
+            p.note_repaint();
         }
     }
     pub fn mark_dirty_layout(self) {
@@ -970,13 +986,26 @@ impl<T: ?Sized> Handle<T> {
             p.request_layout();
         }
     }
-    /// Drops the kept layout results of the element and its ancestors (their sizes may depend on it).
+    /// Drops the kept layout results of the element and its ancestors (their sizes may depend on it), and the
+    /// painted bounds.
     pub(crate) fn invalidate_layout(self) {
         let mut a = Some(self.el());
         while let Some(x) = a {
             let node = x.node();
             let mut d = node.d.borrow_mut();
             d.flex.dirty = true;
+            d.ink_epoch = 0;
+            a = d.parent;
+        }
+    }
+    /// The element's picture changed: the painted bounds of it and its ancestors are measured again on the next
+    /// paint (paint culls subtrees by them).
+    pub(crate) fn invalidate_ink(self) {
+        let mut a = Some(self.el());
+        while let Some(x) = a {
+            let Some(node) = try_node(x.id) else { break };
+            let mut d = node.d.borrow_mut();
+            d.ink_epoch = 0;
             a = d.parent;
         }
     }
