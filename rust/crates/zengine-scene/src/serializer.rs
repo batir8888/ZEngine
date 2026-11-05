@@ -138,9 +138,6 @@ impl SceneSerializer {
         if !s.lighting_data.is_empty() {
             st.insert("lightingData".into(), s.lighting_data.clone().into());
         }
-        if !s.occlusion_data.is_empty() {
-            st.insert("occlusionData".into(), s.occlusion_data.clone().into());
-        }
 
         let mut objects = Vec::new();
         for r in scene.roots().to_vec() {
@@ -220,7 +217,6 @@ impl SceneSerializer {
             st.fog_start = get_f32(s, "fogStart", 20.0);
             st.fog_end = get_f32(s, "fogEnd", 120.0);
             st.lighting_data = get_str(s, "lightingData", "");
-            st.occlusion_data = get_str(s, "occlusionData", "");
         }
         Self::build(scene, doc, None, true, true, None);
         true

@@ -31,7 +31,7 @@ pub struct Camera {
     pub target_texture: String,
     /// Display the camera draws on (0 = Display 1) when it has no target texture.
     pub target_display: i32,
-    /// Static objects hidden from the camera's cell by baked occlusion culling are not drawn.
+    /// Objects hidden behind what the camera draws are not drawn (found on the GPU each frame).
     pub use_occlusion_culling: bool,
     /// Physical camera: the field of view comes from the focal length and the sensor (`gate_fit` says how the
     /// sensor fits the screen), shifted by `lens_shift` (fractions of the sensor). Aperture (f-stops) and focus

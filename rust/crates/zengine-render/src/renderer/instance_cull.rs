@@ -2,7 +2,8 @@
 //! buffer of their own, and the main pass or a shadow map draws them with one indirect draw. A batch has one such
 //! buffer, whatever the number of views: each view's compute pass runs right before the view's draws. Smaller batches
 //! stay with the chunks the CPU culls ([`super::draw_list`]), and so do shadow maps that see few of a batch's instances;
-//! web builds have no compute shaders.
+//! web builds have no compute shaders. The main pass of a camera with occlusion culling goes through
+//! [`super::occlusion`] instead, with these buffers.
 
 use std::borrow::Cow;
 
@@ -22,6 +23,7 @@ const WORKGROUP: u32 = 64;
 pub(super) struct CullBatch {
     input: wgpu::Buffer,
     visible: wgpu::Buffer,
+    /// Two records: the only one a shadow map uses, and the late draw of occlusion culling.
     args: wgpu::Buffer,
     /// By the chunk of the uniform arena that holds the parameters.
     groups: SmallVec<[(u32, wgpu::BindGroup); 2]>,
@@ -89,28 +91,25 @@ fn create_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindG
 }
 
 impl Renderer {
-    /// Queues the culling of the batch of chunk record `rec` for this view: the buffers its draw reads, the instances
-    /// and the indirect arguments. None when the batch is drawn as chunks.
-    pub(super) fn cull_instances(&mut self, rec: usize, view_proj: &Mat4) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+    /// The batch of chunk record `rec` when the GPU culls its instances: its index, its instances and the mesh's
+    /// indices. None when the batch is drawn as chunks.
+    pub(super) fn instance_batch(&self, rec: usize) -> Option<(usize, u32, u32)> {
         let r = &self.draws[rec];
         let range = r.instances.as_ref()?;
         if self.opengl || self.capture.capturing || range.total < MIN_INSTANCES || !r.mesh.bounds.is_valid() {
             return None;
         }
-        let (center, radius) = (r.mesh.bounds.center(), r.mesh.bounds.extents().length());
-        let (input, batch, total, index_count) =
-            (range.buffer.clone(), range.batch as usize, range.total, r.gpu.index_count);
-        let planes = Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]);
-        let values = CullParams { planes, sphere: [center.x, center.y, center.z, radius], count: total, _pad: [0; 3] };
-        // In the frame's constants: the views of a frame share the batch's buffers.
-        let params = self.push_cb(&values);
-        let device = self.gpu.device.clone();
-        let layout = &self.instance_cull.pipeline.get_or_insert_with(|| create_pipeline(&device)).1;
+        Some((range.batch as usize, range.total, r.gpu.index_count))
+    }
+
+    /// The buffers of `batch`, whose instances are in `input`: the visible instances and the indirect arguments.
+    pub(super) fn cull_batch_buffers(&mut self, batch: usize, input: &wgpu::Buffer) -> (wgpu::Buffer, wgpu::Buffer) {
+        let device = &self.gpu.device;
         let culls = &mut self.draws.culls;
         if culls.len() <= batch {
             culls.resize_with(batch + 1, || None);
         }
-        if culls[batch].as_ref().is_none_or(|c| c.input != input) {
+        if culls[batch].as_ref().is_none_or(|c| c.input != *input) {
             let buffer = |label, size, usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
@@ -123,12 +122,33 @@ impl Renderer {
                 buffer("visible instances", input.size(), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE);
             let args = buffer(
                 "instance draw",
-                20,
-                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                40,
+                wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
             );
-            culls[batch] = Some(CullBatch { input, visible, args, groups: SmallVec::new() });
+            culls[batch] = Some(CullBatch { input: input.clone(), visible, args, groups: SmallVec::new() });
         }
-        let c = culls[batch].as_mut().expect("just made");
+        let c = culls[batch].as_ref().expect("just made");
+        (c.visible.clone(), c.args.clone())
+    }
+
+    /// Queues the culling of the batch of chunk record `rec` for this view: the buffers its draw reads, the instances
+    /// and the indirect arguments. None when the batch is drawn as chunks.
+    pub(super) fn cull_instances(&mut self, rec: usize, view_proj: &Mat4) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+        let (batch, total, index_count) = self.instance_batch(rec)?;
+        let r = &self.draws[rec];
+        let (center, radius) = (r.mesh.bounds.center(), r.mesh.bounds.extents().length());
+        let input = r.instances.as_ref()?.buffer.clone();
+        let planes = Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]);
+        let values = CullParams { planes, sphere: [center.x, center.y, center.z, radius], count: total, _pad: [0; 3] };
+        // In the frame's constants: the views of a frame share the batch's buffers.
+        let params = self.push_cb(&values);
+        self.cull_batch_buffers(batch, &input);
+        let device = self.gpu.device.clone();
+        let layout = &self.instance_cull.pipeline.get_or_insert_with(|| create_pipeline(&device)).1;
+        let c = self.draws.culls[batch].as_mut().expect("just made");
         if !c.groups.iter().any(|g| g.0 == params.chunk) {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("instance cull"),

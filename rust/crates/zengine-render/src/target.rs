@@ -57,6 +57,8 @@ pub struct RenderTarget {
     pub has_prev: bool,
     pub(crate) gi_history: Option<GiHistory>,
     pub(crate) exposure: Option<ExposureHistory>,
+    /// Occlusion culling of the cameras drawing into this target.
+    pub(crate) occlusion: Vec<crate::renderer::occlusion::ViewCulling>,
 }
 
 impl RenderTarget {
@@ -118,6 +120,7 @@ impl RenderTarget {
             has_prev: false,
             gi_history: None,
             exposure: None,
+            occlusion: Vec::new(),
         }
     }
 

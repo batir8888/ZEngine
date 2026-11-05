@@ -213,10 +213,8 @@ impl EditorApp {
         if menu::begin_popup("##staticflags") {
             let list = [
                 (static_flags::CONTRIBUTE_GI, "Contribute GI"),
-                (static_flags::OCCLUDER, "Occluder Static"),
                 (static_flags::BATCHING, "Batching Static"),
                 (static_flags::NAVIGATION, "Navigation Static"),
-                (static_flags::OCCLUDEE, "Occludee Static"),
                 (static_flags::REFLECTION_PROBE, "Reflection Probe Static"),
             ];
             for (bit, name) in list {

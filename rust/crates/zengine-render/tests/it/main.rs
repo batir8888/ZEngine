@@ -11,6 +11,7 @@ mod gpu_bake;
 mod lighting;
 mod lights2d;
 mod many_lights;
+mod occlusion;
 mod particles;
 mod precompile;
 mod probes;

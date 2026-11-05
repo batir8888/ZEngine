@@ -41,7 +41,6 @@ impl EditorApp {
     pub fn update_background_tasks(&mut self) {
         let e = self.engine.clone();
         self.poll_lighting_bake();
-        self.poll_occlusion_bake();
         self.tasks.clear();
         if let Some(job) = self.lighting_window.job.as_ref().filter(|j| j.is_running()) {
             let (pass, passes) = job.passes();
