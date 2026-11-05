@@ -134,7 +134,9 @@ impl Capture {
     }
 }
 
-const SLOTS: usize = 4;
+/// Submissions in flight that can be timed: a frame submits two or more and is read back frames later, and the ones
+/// past the last free slot go untimed (with 4, a third of the GPU time of a frame was missing from the tracks).
+const SLOTS: usize = 16;
 /// Queries per submission (two per timed pass).
 const QUERIES: u32 = 128;
 
