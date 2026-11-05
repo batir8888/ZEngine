@@ -47,6 +47,8 @@ pub fn player_main() -> i32 {
         os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default()
     };
     let args = Args::parse(std::env::args_os(), &exe_dir);
+    // A game keeps full speed when its window loses focus or is hidden (benchmarks run without one).
+    os::disable_power_throttling();
     run(args, &exe_dir)
 }
 
