@@ -154,6 +154,26 @@ pub struct SpriteVertex {
     pub color: [f32; 4],
 }
 
+/// A particle drawn as a camera-facing quad (the vertex shader makes its corners).
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct ParticleInstance {
+    /// World position, w: half the quad's size.
+    pub centre: [f32; 4],
+    /// Linear colour and alpha.
+    pub color: [f32; 4],
+    /// Rotation in the view plane (radians).
+    pub angle: f32,
+}
+
+/// The camera's right and up axes in the world (`BillboardCB`, b6).
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct BillboardCb {
+    pub right: [f32; 4],
+    pub up: [f32; 4],
+}
+
 /// A sprite or tile vertex lit by 2D lights: the sprite's world x axis (xy) and its flips (z, w: -1 flipped).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

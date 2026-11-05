@@ -4,7 +4,7 @@ use zengine_render::dxc::{self, Stage};
 use zengine_render::program::{BindKind, reflect};
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 
-const ENTRIES: [(&str, Stage); 17] = [
+const ENTRIES: [(&str, Stage); 18] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -19,6 +19,7 @@ const ENTRIES: [(&str, Stage); 17] = [
     ("PSSsao", Stage::Fragment),
     ("PSComposite", Stage::Fragment),
     ("VSParticle", Stage::Vertex),
+    ("VSParticleBillboard", Stage::Vertex),
     ("PSParticle", Stage::Fragment),
     ("VSUI", Stage::Vertex),
     ("PSUI", Stage::Fragment),
