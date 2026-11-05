@@ -65,6 +65,9 @@ struct State {
     /// `text_scale` of the kept layout results (text is measured in atlas pixels).
     layout_text_scale: f32,
     structure_version: u64,
+    /// Painted bounds kept on the elements are valid for this value; bumped when something may have changed the
+    /// picture without saying which element (clicks, keys, scheduled callbacks).
+    ink_epoch: u64,
 }
 
 type ClipboardGet = Rc<dyn Fn() -> String>;
@@ -151,6 +154,7 @@ impl Panel {
                 animating: Vec::new(),
                 layout_text_scale: 0.0,
                 structure_version: 1,
+                ink_epoch: 1,
             }),
             scale: Cell::new(1.0),
             render_scale: Cell::new(1.0),
@@ -393,7 +397,14 @@ impl PanelInner {
         st.layout_dirty = true;
         st.repaint = true;
     }
+    /// Repaints everything on the next paint (no subtree is skipped by its kept bounds).
     pub fn request_repaint(&self) {
+        let mut st = self.st.borrow_mut();
+        st.repaint = true;
+        st.ink_epoch += 1;
+    }
+    /// An element asked for a repaint (and dropped its kept bounds itself).
+    pub(crate) fn note_repaint(&self) {
         self.st.borrow_mut().repaint = true;
     }
     /// World transforms changed (scroll offsets, transform properties): recomputed on the next update.
@@ -412,6 +423,7 @@ impl PanelInner {
         self.overlay.mark_dirty_style();
         self.request_style();
         self.invalidate_all_layout();
+        self.request_repaint();
     }
     /// Drops every kept measurement and layout result.
     fn invalidate_all_layout(&self) {
@@ -424,6 +436,7 @@ impl PanelInner {
             });
         }
         self.request_layout();
+        self.request_repaint();
     }
 
     // -------------------------------------------------------------- scheduling
@@ -518,7 +531,8 @@ impl PanelInner {
     }
 
     /// Restyles the dirty elements under `e`. `force`: the parent's inherited properties changed;
-    /// `parent_changed`: the parent's style changed (for children that `inherit` other properties).
+    /// `parent_changed`: the parent's style changed (for children that `inherit` other properties). Returns whether
+    /// a style in the subtree changed (its painted bounds are dropped).
     fn restyle_rec(
         &self,
         e: Element,
@@ -526,15 +540,16 @@ impl PanelInner {
         force: bool,
         parent_changed: bool,
         sheets: &mut Vec<Rc<StyleSheet>>,
-    ) {
+    ) -> bool {
         let node = node_of(e);
         let (dirty, child_dirty) = {
             let d = node.d.borrow();
             (force || d.style_dirty || (parent_changed && d.style_uses_parent), d.child_style_dirty)
         };
         if !dirty && !child_dirty {
-            return;
+            return false;
         }
+        let mut repaint = false;
         let n = sheets.len();
         sheets.extend(node.d.borrow().sheets.iter().cloned());
         let mut force_children = false;
@@ -621,6 +636,8 @@ impl PanelInner {
             force_children = !has_style || inherited_differ(&old, &target);
             let relayout = !has_style || layout_differs(&old, &target);
             let moved = transform_differs(&old, &target);
+            // Restyled: its painted bounds go (comparing the whole style costs more than painting it once).
+            repaint = true;
             {
                 let mut d = node.d.borrow_mut();
                 d.style = Rc::new(target);
@@ -654,9 +671,13 @@ impl PanelInner {
             let uses_parent = node_of(c).d.borrow().style_uses_parent;
             let parent_changed =
                 uses_parent && *changed.get_or_insert_with(|| old_style.as_ref().is_some_and(|o| **o != *style));
-            self.restyle_rec(c, Some(&style), force_children, parent_changed, sheets);
+            repaint |= self.restyle_rec(c, Some(&style), force_children, parent_changed, sheets);
         }
         sheets.truncate(n);
+        if repaint {
+            node.d.borrow_mut().ink_epoch = 0;
+        }
+        repaint
     }
 
     /// The element's transform relative to its parent: layout position, style transform, scroll offset.
@@ -683,25 +704,32 @@ impl PanelInner {
         local
     }
 
-    fn read_layout(&self, e: Element, parent_world: Affine, results: &[(Rect, [f32; 4])], idx: &mut usize) {
+    /// Takes the layout results of `e`'s subtree; returns whether a box in it changed (its painted bounds are
+    /// dropped).
+    fn read_layout(&self, e: Element, parent_world: Affine, results: &[(Rect, [f32; 4])], idx: &mut usize) -> bool {
         let node = node_of(e);
         let (r, pb) = results[*idx];
         *idx += 1;
-        let (changed, world, count) = {
+        let (changed, pb_changed, world, count) = {
             let mut d = node.d.borrow_mut();
-            let changed = r != d.layout;
+            let (changed, pb_changed) = (r != d.layout, pb != d.pb);
             d.layout = r;
             d.pb = pb;
             d.world = parent_world * Self::local_transform(&d);
-            (changed, d.world, d.children.len())
+            (changed, pb_changed, d.world, d.children.len())
         };
         if changed {
             self.queue_geometry_changed(e);
         }
+        let mut any = changed || pb_changed;
         for i in 0..count {
             let c = node.d.borrow().children[i];
-            self.read_layout(c, world, results, idx);
+            any |= self.read_layout(c, world, results, idx);
         }
+        if any {
+            node.d.borrow_mut().ink_epoch = 0;
+        }
+        any
     }
 
     /// World transforms from the current layout (no layout pass).
@@ -728,7 +756,7 @@ impl PanelInner {
         for r in [self.root, self.overlay] {
             let results = calculate_layout(r, size.x, size.y);
             let mut idx = 0;
-            self.read_layout(r, Affine::IDENTITY, &results, &mut idx);
+            let _ = self.read_layout(r, Affine::IDENTITY, &results, &mut idx);
         }
         let changed = {
             let mut st = self.st.borrow_mut();
@@ -779,7 +807,7 @@ impl PanelInner {
                 f
             };
             f();
-            self.st.borrow_mut().repaint = true;
+            self.request_repaint(); // whatever it changed (a caret blink)
         }
         self.poll_bindings();
         let ts = self.text_scale();
@@ -832,6 +860,7 @@ impl PanelInner {
             if layout {
                 e.invalidate_layout();
             }
+            e.invalidate_ink();
             let mut st = self.st.borrow_mut();
             st.layout_dirty |= layout;
             st.transform_dirty |= moved;
@@ -867,6 +896,7 @@ impl PanelInner {
         }
         let mut p = Painter::new(out);
         p.pixel_ratio = self.render_scale.get();
+        p.ink_epoch = self.st.borrow().ink_epoch;
         for &r in roots {
             paint_element(r, &mut p);
         }
@@ -982,8 +1012,14 @@ impl PanelInner {
         }
         // Pointer movement is the bulk of the events and rarely changes the picture: hover styles restyle (which
         // repaints) and handlers that draw from moving state mark the element dirty themselves. Other events repaint.
+        // Clicks and keys may change what any element paints without saying so: nothing is skipped on the next paint.
+        // A wheel scrolls (the moved content says so).
         if !matches!(ev.ty, EventType::PointerMove | EventType::PointerEnter | EventType::PointerLeave) {
-            self.st.borrow_mut().repaint = true;
+            if ev.ty == EventType::Wheel {
+                self.note_repaint();
+            } else {
+                self.request_repaint();
+            }
         }
     }
 
@@ -1207,7 +1243,7 @@ impl PanelInner {
             ev.related_target = old;
             self.dispatch(&mut ev);
         }
-        self.st.borrow_mut().repaint = true;
+        self.request_repaint();
     }
     pub fn capture_pointer(&self, e: Element) {
         self.st.borrow_mut().capture = Some(e);

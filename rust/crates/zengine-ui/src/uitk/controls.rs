@@ -5,6 +5,7 @@
 //! Class names follow Unity's ("unity-button", "unity-base-field__label", ...) so USS written for Unity mostly
 //! applies. C++ subclassing becomes composition: text elements share [`TextData`], fields [`FieldData`].
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,13 +27,13 @@ use super::uxml::register_element;
 
 /// The font a text element is laid out with (the bold face for bold text when the font has one), and whether bold
 /// still has to be faked.
-fn face_of(s: &super::style::ComputedStyle) -> (String, bool) {
+fn face_of(s: &super::style::ComputedStyle) -> (Cow<'_, str>, bool) {
     if s.font_style & 1 == 0 {
-        return (s.font.clone(), false);
+        return (Cow::Borrowed(&s.font), false);
     }
     match crate::font::bold_face(&s.font) {
-        Some(bold) => (bold, false),
-        None => (s.font.clone(), true),
+        Some(bold) => (Cow::Owned(bold), false),
+        None => (Cow::Borrowed(&s.font), true),
     }
 }
 
@@ -115,7 +116,7 @@ impl TextData {
         let s = e.style();
         let scale = scale_of(e);
         let wrap = !s.no_wrap && wm != MeasureMode::Undefined;
-        let text = self.text.borrow().clone();
+        let text = self.text.borrow();
         let (font, _) = face_of(&s);
         let mut m = measure_text(
             if text.is_empty() { " " } else { &text },
@@ -136,7 +137,7 @@ impl TextData {
         m
     }
     pub fn paint(&self, e: Element, p: &mut Painter) {
-        let text = self.text.borrow().clone();
+        let text = self.text.borrow();
         if text.is_empty() {
             return;
         }
@@ -148,7 +149,7 @@ impl TextData {
         let atlas_changed = c.layout.atlas.as_ref().is_some_and(|a| a.glyphs.len() != c.glyphs);
         let (font, faux_bold) = face_of(&s);
         if !c.valid
-            || c.text != text
+            || c.text != *text
             || c.font != font
             || c.font_size != s.font_size
             || c.scale != scale
@@ -191,8 +192,8 @@ impl TextData {
                 }
                 t = best;
             }
-            c.text = text;
-            c.font = font;
+            c.text = text.clone();
+            c.font = font.into_owned();
             c.font_size = s.font_size;
             c.scale = scale;
             c.width = cr.w;

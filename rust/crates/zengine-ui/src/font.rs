@@ -130,6 +130,9 @@ static BOLD_FACES: LazyLock<Mutex<FastMap<String, Option<String>>>> = LazyLock::
 pub fn bold_face(font_ref: &str) -> Option<String> {
     let path = font_ref.strip_prefix("file:")?;
     let mut faces = BOLD_FACES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = faces.get(font_ref) {
+        return f.clone(); // every bold label asks while painting
+    }
     faces
         .entry(font_ref.to_owned())
         .or_insert_with(|| {

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zengine_assets::Texture;
 use zengine_core::FastMap;
@@ -14,7 +14,7 @@ use zengine_render::{UiBatch, UiDrawData, UiVertex};
 
 use crate::font::{FontAtlas, FontLibrary};
 
-use super::element::{Element, node_of};
+use super::element::{Element, Node, node_of};
 use super::geometry::{Affine, Rect};
 use super::style::TextAnchor;
 use super::util::next_cp;
@@ -377,17 +377,48 @@ fn rounded_contour(r: &Rect, rx: &[f32; 4], ry: &[f32; 4], seg: i32, out: &mut V
     // Corners: top-left (180..270), top-right (270..360), bottom-right (0..90), bottom-left (90..180), y down.
     let cx = [r.x + rx[0], r.right() - rx[1], r.right() - rx[2], r.x + rx[3]];
     let cy = [r.y + ry[0], r.y + ry[1], r.bottom() - ry[2], r.bottom() - ry[3]];
-    let start = [180.0f32, 270.0, 0.0, 90.0];
+    let arc = quarter_arc(seg);
+    out.reserve(arc.len() * 4);
     for c in 0..4 {
-        for i in 0..=seg {
-            let a = (start[c] + 90.0 * i as f32 / seg as f32) * DEG2RAD;
-            out.push(Vec2::new(cx[c] + a.cos() * rx[c], cy[c] + a.sin() * ry[c]));
+        // (cos, sin) of the corner's start angle plus t, from those of t.
+        for &(co, si) in arc {
+            let (x, y) = match c {
+                0 => (-co, -si),
+                1 => (si, -co),
+                2 => (co, si),
+                _ => (-si, co),
+            };
+            out.push(Vec2::new(cx[c] + x * rx[c], cy[c] + y * ry[c]));
         }
     }
 }
 
+const MAX_SEGMENTS: i32 = 16;
+
 fn segments_for(physical_radius: f32) -> i32 {
-    ((physical_radius / 2.5).ceil() as i32).clamp(2, 16)
+    ((physical_radius / 2.5).ceil() as i32).clamp(2, MAX_SEGMENTS)
+}
+
+/// (cos, sin) of `seg + 1` steps over 0..90 degrees, computed once per segment count (no trigonometry per corner).
+fn quarter_arc(seg: i32) -> &'static [(f32, f32)] {
+    static ARCS: OnceLock<Vec<Vec<(f32, f32)>>> = OnceLock::new();
+    let arcs = ARCS.get_or_init(|| {
+        (0..=MAX_SEGMENTS)
+            .map(|n| {
+                (0..=n.max(1))
+                    .map(|i| match i {
+                        0 => (1.0, 0.0),
+                        _ if i == n.max(1) => (0.0, 1.0),
+                        _ => {
+                            let a = (90.0 * i as f32 / n as f32) * DEG2RAD;
+                            (a.cos(), a.sin())
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    });
+    &arcs[seg.clamp(1, MAX_SEGMENTS) as usize]
 }
 
 fn push_vertex(dl: &mut DrawList, p: Vec2, u: f32, v: f32, c: Color) {
@@ -406,6 +437,19 @@ pub struct Painter<'a> {
     path: Vec<Vec2>,
     /// Points, closed.
     subpaths: Vec<(Vec<Vec2>, bool)>,
+    /// Reused contour buffers of rounded rectangles and borders (no allocation per element).
+    contour: Vec<Vec2>,
+    contour2: Vec<Vec2>,
+    /// Bounds (x0, y0, x1, y1) of what was painted since the element being painted started, clipping ignored.
+    ink: [f32; 4],
+    /// The panel's epoch of kept painted bounds (0: none are trusted).
+    pub(crate) ink_epoch: u64,
+}
+
+const NO_INK: [f32; 4] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+
+fn ink_union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 impl<'a> Painter<'a> {
@@ -418,7 +462,16 @@ impl<'a> Painter<'a> {
             pixel_ratio: 1.0,
             path: Vec::new(),
             subpaths: Vec::new(),
+            contour: Vec::new(),
+            contour2: Vec::new(),
+            ink: NO_INK,
+            ink_epoch: 0,
         }
+    }
+
+    /// Adds panel-space bounds `b` (plus the anti-aliasing fringe) to the painted bounds.
+    fn add_ink(&mut self, b: Rect) {
+        self.ink = ink_union(self.ink, [b.x - 1.0, b.y - 1.0, b.right() + 1.0, b.bottom() + 1.0]);
     }
 
     pub fn list(&mut self) -> &mut DrawList {
@@ -453,11 +506,27 @@ impl<'a> Painter<'a> {
 
     /// Physical-space convex polygon with a 1 px anti-aliased fringe (like ImGui).
     fn fill_polygon_aa(&mut self, input: &[Vec2], c: Color) {
-        let n = input.len();
-        if n < 3 || c.a <= 0.0 {
+        if input.len() < 3 || c.a <= 0.0 {
             return;
         }
-        let mut pts = input.to_vec();
+        // Square corners of a partly rounded contour repeat their point: a zero-length edge has no normal, which
+        // pushed the fringe a pixel out and folded the fan over itself (a light seam under translucent fills).
+        let same = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3;
+        let mut pts = std::mem::take(&mut self.contour2);
+        pts.clear();
+        for &p in input {
+            if !pts.last().is_some_and(|&q| same(p, q)) {
+                pts.push(p);
+            }
+        }
+        while pts.len() > 1 && same(pts[0], pts[pts.len() - 1]) {
+            pts.pop();
+        }
+        let n = pts.len();
+        if n < 3 {
+            self.contour2 = pts;
+            return;
+        }
         let area: f32 = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
         if area < 0.0 {
             pts.reverse();
@@ -498,6 +567,7 @@ impl<'a> Painter<'a> {
             self.dl.indices.extend_from_slice(&[ii, io, jo, ii, jo, ji]);
         }
         self.finish();
+        self.contour2 = pts;
     }
 
     fn phys_scale(&self) -> f32 {
@@ -534,9 +604,12 @@ impl<'a> Painter<'a> {
             || b.y > c.bottom() + 1.0
     }
 
-    /// The local rectangle `r` would be clipped away entirely.
-    fn culled(&self, r: Rect) -> bool {
-        self.clipped_out(Self::bounds(&self.transform, r))
+    /// The local rectangle `r` would be clipped away entirely. Counts it as painted either way (subtree culling
+    /// needs the bounds regardless of the clip).
+    fn culled(&mut self, r: Rect) -> bool {
+        let b = Self::bounds(&self.transform, r);
+        self.add_ink(b);
+        self.clipped_out(b)
     }
 
     /// A rectangle, rounded when `radii` (top-left, top-right, bottom-right, bottom-left) are given.
@@ -567,12 +640,14 @@ impl<'a> Painter<'a> {
         let lim = r.w.min(r.h) * 0.5;
         let rr = radii.map(|x| x.clamp(0.0, lim));
         let seg = segments_for(rr.iter().copied().fold(0.0, f32::max) * self.phys_scale());
-        let mut pts = Vec::new();
+        let mut pts = std::mem::take(&mut self.contour);
+        pts.clear();
         rounded_contour(&r, &rr, &rr, seg, &mut pts);
         for p in &mut pts {
             *p = self.transform.apply(*p);
         }
         self.fill_polygon_aa(&pts, c);
+        self.contour = pts;
     }
 
     /// A soft drop shadow of the rounded rectangle `r`: `shadow` is offset x, offset y, blur and spread. Drawn as
@@ -610,8 +685,10 @@ impl<'a> Painter<'a> {
             iry[c] = (ro[c] - w[side_y[c]]).max(0.0);
         }
         let seg = segments_for(ro.iter().copied().fold(1.0, f32::max) * self.phys_scale());
-        let mut outer = Vec::new();
-        let mut inner = Vec::new();
+        let mut outer = std::mem::take(&mut self.contour);
+        let mut inner = std::mem::take(&mut self.contour2);
+        outer.clear();
+        inner.clear();
         rounded_contour(&r, &ro, &ro, seg, &mut outer);
         let inr = Rect::new(r.x + w[0], r.y + w[1], (r.w - w[0] - w[2]).max(0.0), (r.h - w[1] - w[3]).max(0.0));
         rounded_contour(&inr, &irx, &iry, seg, &mut inner);
@@ -621,17 +698,13 @@ impl<'a> Painter<'a> {
         self.emit(None);
         let base = self.dl.vertices.len() as u32;
         let n = outer.len();
-        let mut vc = vec![Color::default(); n];
         let segs = seg as usize;
-        for c in 0..4 {
-            for i in 0..=segs {
-                vc[c * (segs + 1) + i] = col[if i * 2 < segs { before[c] } else { after[c] }];
-            }
-        }
         for k in 0..n {
+            let (c, i) = (k / (segs + 1), k % (segs + 1));
+            let vc = col[if i * 2 < segs { before[c] } else { after[c] }];
             let (pi, po) = (self.transform.apply(inner[k]), self.transform.apply(outer[k]));
-            push_vertex(self.dl, pi, 0.0, 0.0, vc[k]);
-            push_vertex(self.dl, po, 0.0, 0.0, vc[k]);
+            push_vertex(self.dl, pi, 0.0, 0.0, vc);
+            push_vertex(self.dl, po, 0.0, 0.0, vc);
         }
         let n32 = n as u32;
         for k in 0..n32 {
@@ -640,6 +713,8 @@ impl<'a> Painter<'a> {
             self.dl.indices.extend_from_slice(&[ki, ko, jo, ki, jo, ji]);
         }
         self.finish();
+        self.contour = outer;
+        self.contour2 = inner;
     }
 
     /// A textured quad (`tex` None: solid colour) with the uv rectangle `uv`.
@@ -684,6 +759,7 @@ impl<'a> Painter<'a> {
             y1 = y1.max(g.y1);
         }
         let b = Self::bounds(&xf, Rect::new(origin.x + x0, origin.y + y0, x1 - x0, y1 - y0));
+        self.add_ink(b);
         if self.clipped_out(b) {
             return;
         }
@@ -911,21 +987,34 @@ impl<'a> Painter<'a> {
 /// (C++ `VisualElement::Paint`).
 pub(crate) fn paint_element(e: Element, p: &mut Painter) {
     let node = node_of(e);
+    paint_node(e, &node, p);
+}
+
+/// [`paint_element`] with the node looked up. Keeps the subtree's painted bounds on the node (children whose kept
+/// bounds miss the clip are skipped whole) and returns whether they can be trusted next time.
+fn paint_node(e: Element, node: &Node, p: &mut Painter) -> bool {
     let (s, layout, world, gvc, live, count, panel) = {
         let d = node.d.borrow();
         (d.style.clone(), d.layout, d.world, d.gvc.clone(), d.live_content, d.children.len(), d.panel.upgrade())
     };
     if s.display_none || layout.w < 0.0 {
-        return;
+        return true; // paints nothing; showing it again restyles it
     }
     let saved_xf = p.transform;
     let saved_op = p.opacity;
     let saved_clip = p.clip;
+    let saved_ink = std::mem::replace(&mut p.ink, NO_INK);
     let scale = panel.as_ref().map_or(1.0, |p| p.scale.get());
     p.transform = Affine::scale(scale, scale) * world;
     p.opacity *= s.opacity;
+    // Live content changes by itself; bounds painted at no opacity are not the subtree's.
+    let mut valid = !live && p.opacity > 0.001;
+    let r = Rect::new(0.0, 0.0, layout.w, layout.h);
+    // The box counts even when nothing is painted in it yet (content that appears there later without saying so).
+    let own_box = Painter::bounds(&p.transform, r);
+    p.add_ink(own_box);
+    let first_vertex = p.dl.vertices.len();
     if !s.hidden && p.opacity > 0.001 {
-        let r = Rect::new(0.0, 0.0, layout.w, layout.h);
         let radii: [f32; 4] = std::array::from_fn(|i| s.radius[i].resolve(r.w.min(r.h)));
         if s.shadow_color.a > 0.0 {
             p.shadow(r, &radii, s.shadow, s.shadow_color);
@@ -988,20 +1077,57 @@ pub(crate) fn paint_element(e: Element, p: &mut Painter) {
             }
         }
     }
+    // What the element painted itself, vector paths included (they are not tested against the clip).
+    for v in &p.dl.vertices[first_vertex..] {
+        p.ink = ink_union(p.ink, [v.x, v.y, v.x, v.y]);
+    }
+    let own_ink = std::mem::replace(&mut p.ink, NO_INK);
     if s.overflow_hidden {
-        let wb = e.world_bound();
-        p.clip = p.clip.intersect(&Rect::new(wb.x * scale, wb.y * scale, wb.w * scale, wb.h * scale));
+        p.clip = p.clip.intersect(&own_box);
     }
     // Everything below is clipped away when the clip is empty.
     if p.clip.w > 0.0 && p.clip.h > 0.0 {
+        let epoch = p.ink_epoch;
         for i in 0..count {
             let c = node.d.borrow().children.get(i).copied();
-            if let Some(c) = c {
-                paint_element(c, p);
+            let Some(c) = c else { continue };
+            let cn = node_of(c);
+            // A child whose kept bounds (moved with it) miss the clip is skipped with everything under it.
+            let kept = {
+                let d = cn.d.borrow();
+                let t = Affine::scale(scale, scale) * d.world;
+                (epoch != 0 && d.ink_epoch == epoch && d.ink_lin == [t.a, t.b, t.c, t.d])
+                    .then(|| [d.ink[0] + t.tx, d.ink[1] + t.ty, d.ink[2] + t.tx, d.ink[3] + t.ty])
+            };
+            if let Some(k) = kept
+                && (k[0] > k[2] || p.clipped_out(Rect::new(k[0], k[1], k[2] - k[0], k[3] - k[1])))
+            {
+                p.ink = ink_union(p.ink, k);
+                continue;
             }
+            valid &= paint_node(c, &cn, p);
         }
+    } else if s.overflow_hidden {
+        // Not visited: whatever the children paint stays inside the element.
+        p.ink = [own_box.x, own_box.y, own_box.right(), own_box.bottom()];
+    } else {
+        valid = false;
     }
+    if s.overflow_hidden {
+        let b = own_box;
+        p.ink = [p.ink[0].max(b.x), p.ink[1].max(b.y), p.ink[2].min(b.right()), p.ink[3].min(b.bottom())];
+    }
+    let ink = ink_union(own_ink, p.ink);
+    {
+        let t = p.transform;
+        let mut d = node.d.borrow_mut();
+        d.ink = [ink[0] - t.tx, ink[1] - t.ty, ink[2] - t.tx, ink[3] - t.ty];
+        d.ink_lin = [t.a, t.b, t.c, t.d];
+        d.ink_epoch = if valid { p.ink_epoch } else { 0 };
+    }
+    p.ink = ink_union(saved_ink, ink);
     p.transform = saved_xf;
     p.opacity = saved_op;
     p.clip = saved_clip;
+    valid
 }
