@@ -77,6 +77,10 @@ pub(super) struct InstanceRange {
 }
 
 impl DrawList {
+    /// Version of the scene's instance batches the tail records were made for.
+    pub(super) fn tail_version(&self) -> u64 {
+        self.tail_version
+    }
     /// World bounds of every slot, by slot.
     pub(super) fn bounds(&self) -> &AabbSoa {
         &self.bounds

@@ -525,6 +525,46 @@ fn point_light_shadow_cube_faces() {
     }
 }
 
+#[test]
+fn local_shadows_drawn_again_only_when_something_moves() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let Some(mut h) = Harness::new() else { return };
+    let rig = Rig::new(Vec3::FORWARD, Vec3::UP);
+    for (light_type, faces) in [(1, 6), (2, 1)] {
+        let unshadowed = h.render(&mut db, &mut shadow_scene(&rig, light_type, false, true, None), &rig, true);
+        let lit = at(&unshadowed, SHADOW_X, 0.0);
+        let mut sc = shadow_scene(&rig, light_type, true, true, None);
+        let mut frame = |h: &mut Harness, sc: &mut Scene| {
+            let px = h.render(&mut db, sc, &rig, true);
+            (at(&px, SHADOW_X, 0.0), h.r.stats().shadow_passes)
+        };
+        let (first, passes) = frame(&mut h, &mut sc);
+        assert!(
+            first < lit - 50 && passes == faces,
+            "light {light_type}: {first} shadowed ({lit} lit), {passes} passes"
+        );
+        let (kept, passes) = frame(&mut h, &mut sc);
+        assert!(kept == first && passes == 0, "light {light_type} unchanged: {kept}, {passes} passes");
+        // The block moves out of the light: its shadow goes.
+        let block = sc.find_by_name("Block").unwrap();
+        sc.transform_mut(block).local_position = rig.p(-4.5, 4.5, -1.5);
+        let (gone, passes) = frame(&mut h, &mut sc);
+        assert!(
+            gone > lit - 10 && passes == faces,
+            "light {light_type}, block moved: {gone} ({lit} lit), {passes} passes"
+        );
+        sc.transform_mut(block).local_position = rig.p(0.5, 0.0, -1.5);
+        let (back, _) = frame(&mut h, &mut sc);
+        assert_eq!(back, first, "light {light_type}, block back");
+        // The light moves: drawn again from there.
+        let light = sc.find_by_name("Light").unwrap();
+        sc.transform_mut(light).local_position = rig.p(0.1, 0.0, -3.0);
+        let (_, passes) = frame(&mut h, &mut sc);
+        assert_eq!(passes, faces, "light {light_type} moved");
+    }
+}
+
 /// The pixels across a shadow edge that are neither lit nor fully shadowed (rows of the image's middle third).
 fn penumbra_width(px: &[u8], size: usize) -> usize {
     let mut widest = 0;

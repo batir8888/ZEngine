@@ -189,6 +189,8 @@ pub struct RendererStats {
     pub lights: i32,
     /// Outside the camera frustum.
     pub culled: i32,
+    /// Shadow map passes drawn (local shadows kept from an earlier frame are not drawn again).
+    pub shadow_passes: i32,
 }
 
 impl std::ops::AddAssign for RendererStats {
@@ -199,6 +201,7 @@ impl std::ops::AddAssign for RendererStats {
         self.objects += o.objects;
         self.lights = self.lights.max(o.lights);
         self.culled += o.culled;
+        self.shadow_passes += o.shadow_passes;
     }
 }
 
@@ -596,6 +599,13 @@ struct DrawRec {
     instances: Option<InstanceRange>,
 }
 
+/// A slice of the local shadow map: the light drawn into it and what it was drawn from (0: nothing to reuse).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct LocalSlice {
+    light: Option<ObjectId>,
+    signature: u64,
+}
+
 #[derive(Clone)]
 struct LightInfo {
     /// The component (None: the default light of a view without scene lighting).
@@ -759,6 +769,8 @@ pub struct Renderer {
     local_shadow: Option<ShadowMap>,
     /// Per view (`ViewParams::gi_view`): the lights with shadow slices, who keep them against slightly better ones.
     shadow_holders: FastMap<u64, FastSet<ObjectId>>,
+    /// What each slice of `local_shadow` holds, so that unchanged shadows are not drawn again.
+    local_slices: [LocalSlice; LOCAL_SHADOW_SLICES],
     light_grid: light_clusters::LightGrid,
     light_data: Option<light_clusters::GrowingBuffer>,
     light_cells: Option<light_clusters::GrowingBuffer>,
@@ -1122,6 +1134,7 @@ impl Renderer {
             shadow: None,
             local_shadow: None,
             shadow_holders: FastMap::default(),
+            local_slices: [LocalSlice::default(); LOCAL_SHADOW_SLICES],
             light_grid: Default::default(),
             light_data: None,
             light_cells: None,
@@ -1747,6 +1760,70 @@ impl Renderer {
         self.pipeline(program, &key)
     }
 
+    /// Puts the `chosen` lights into slices of the local shadow map: each where it was before if it still can be
+    /// (its shadow may not need drawing again), the others into the free slices. Returns the slices in use.
+    fn place_local_shadows(&mut self, lights: &mut [LightInfo], chosen: &[usize]) -> usize {
+        let need = |l: &LightInfo| if l.light_type == 1 { 6 } else { 1 };
+        let mut used = [false; LOCAL_SHADOW_SLICES];
+        let mut rest = Vec::new();
+        for &i in chosen {
+            let (n, id) = (need(&lights[i]), lights[i].id);
+            let before = id.and_then(|id| self.local_slices.iter().position(|s| s.light == Some(id)));
+            match before {
+                Some(s)
+                    if s + n <= LOCAL_SHADOW_SLICES
+                        && (s..s + n).all(|k| !used[k] && self.local_slices[k].light == id) =>
+                {
+                    used[s..s + n].fill(true);
+                    lights[i].slice = s as i32;
+                }
+                _ => rest.push(i),
+            }
+        }
+        for &i in &rest {
+            let n = need(&lights[i]);
+            match (0..=LOCAL_SHADOW_SLICES - n).find(|&s| used[s..s + n].iter().all(|u| !u)) {
+                Some(s) => {
+                    used[s..s + n].fill(true);
+                    lights[i].slice = s as i32;
+                }
+                None => {
+                    // Too scattered for this light: all of them in a row again.
+                    let mut s = 0;
+                    for &i in chosen {
+                        lights[i].slice = s as i32;
+                        s += need(&lights[i]);
+                    }
+                    return s;
+                }
+            }
+        }
+        used.iter().rposition(|&u| u).map_or(0, |s| s + 1)
+    }
+
+    /// What the local shadow of `l` is drawn from: the light's place and reach and its casters' meshes, places and
+    /// materials. None when a caster can change without that (skinned ones, ShadowCaster passes of their own).
+    fn local_signature(&self, l: &LightInfo, casters: &[usize]) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        l.light_type.hash(&mut h);
+        h.write(bytemuck::cast_slice(&[l.pos.x, l.pos.y, l.pos.z, l.range, l.dir.x, l.dir.y, l.dir.z, l.spot_half]));
+        for &i in casters {
+            let r = &self.draws[i];
+            if r.skin.is_some() || self.casters.contains_key(&i) {
+                return None;
+            }
+            r.gpu.id.hash(&mut h);
+            match &r.instances {
+                Some(c) => (self.draws.tail_version(), c.batch, c.first, c.count).hash(&mut h),
+                None => h.write(bytemuck::bytes_of(&r.world.m)),
+            }
+            r.mat.as_ref().map(|m| Arc::as_ptr(m) as usize).hash(&mut h);
+            (r.tint.a.to_bits(), self.two_sided.contains(&i), self.no_shadow.contains(&i)).hash(&mut h);
+        }
+        Some(h.finish() | 1)
+    }
+
     /// Depth-only pass of the shadow casters into `target`; casters outside the sphere (when given) are skipped.
     /// `casters`: indices into the frame's draws to consider (None: all).
     fn render_shadow_depth(
@@ -1758,6 +1835,7 @@ impl Renderer {
         casters: Option<&[usize]>,
         track: &'static str,
     ) {
+        self.stats.shadow_passes += 1;
         let mut frame = FrameCb::zeroed();
         frame.view_proj = cb::mat(view_proj);
         frame.time_params = time_params(self.view_time);
@@ -2451,28 +2529,50 @@ impl Renderer {
                 light_clusters::significance(l, vp.camera_pos) * if held { 1.25 } else { 1.0 }
             };
             candidates.sort_by(|&a, &b| worth(&lights[b]).total_cmp(&worth(&lights[a])));
-            let mut held = FastSet::default();
+            let (mut held, mut chosen, mut budget) = (FastSet::default(), Vec::new(), 0);
             for i in candidates {
                 let need = if lights[i].light_type == 1 { 6 } else { 1 };
-                if slice_count + need > LOCAL_SHADOW_SLICES {
+                if budget + need > LOCAL_SHADOW_SLICES {
                     continue;
                 }
-                lights[i].slice = slice_count as i32;
-                slice_count += need;
+                budget += need;
+                chosen.push(i);
                 held.extend(lights[i].id);
             }
             *holders = held;
+            slice_count = self.place_local_shadows(&mut lights, &chosen);
             if slice_count > 0 {
                 // The map grows with what views ask for: 16 slices are 64 MB.
                 if self.local_shadow.as_ref().is_none_or(|s| s.layers.len() < slice_count) {
                     let layers = slice_count.next_power_of_two().clamp(16, LOCAL_SHADOW_SLICES);
                     self.local_shadow =
                         Some(ShadowMap::new(&self.gpu.device, LOCAL_SHADOW_SIZE, layers, "local shadows"));
+                    self.local_slices = [LocalSlice::default(); LOCAL_SHADOW_SLICES];
                 }
                 let layers = self.local_shadow.as_ref().expect("created").layers.clone();
                 const MARGIN: f32 = 1.02; // faces overlap a little so that filtering stays inside them
                 for l in lights.iter_mut().filter(|l| l.slice >= 0) {
                     let s = l.slice as usize;
+                    // Casters within the light's range, gathered once for its faces.
+                    let casters: Vec<usize> = self
+                        .frame_draws
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            let r = &self.draws[i];
+                            r.cast_shadows
+                                && (!r.bounds.is_valid() || (clamp_point(l.pos, &r.bounds) - l.pos).length() <= l.range)
+                        })
+                        .collect();
+                    // A slice drawn for the same light and casters as they are now is kept (the frame debugger
+                    // records every pass).
+                    let signature = if self.capture.capturing { None } else { self.local_signature(l, &casters) };
+                    let redraw = |this: &mut Self, slice: usize| {
+                        let held = LocalSlice { light: l.id, signature: signature.map_or(0, |h| h ^ slice as u64) };
+                        let keep = signature.is_some() && this.local_slices[slice] == held;
+                        this.local_slices[slice] = held;
+                        !keep
+                    };
                     if l.light_type == 1 {
                         const DIRS: [Vec3; 6] = [
                             Vec3::RIGHT,
@@ -2486,20 +2586,11 @@ impl Renderer {
                             [Vec3::UP, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), Vec3::FORWARD, Vec3::UP, Vec3::UP];
                         let proj = Mat4::perspective_fov_lh(2.0 * MARGIN.atan(), 1.0, 0.05, l.range);
                         l.texel_per_dist = 2.0 * MARGIN / LOCAL_SHADOW_SIZE as f32;
-                        // Casters within the light's range, gathered once for the six faces.
-                        let casters: Vec<usize> = self
-                            .frame_draws
-                            .iter()
-                            .copied()
-                            .filter(|&i| {
-                                let r = &self.draws[i];
-                                r.cast_shadows
-                                    && (!r.bounds.is_valid()
-                                        || (clamp_point(l.pos, &r.bounds) - l.pos).length() <= l.range)
-                            })
-                            .collect();
                         for face in 0..6 {
                             local_vp[s + face] = Mat4::look_at_lh(l.pos, l.pos + DIRS[face], UPS[face]) * proj;
+                            if !redraw(self, s + face) {
+                                continue;
+                            }
                             self.render_shadow_depth(
                                 &mut enc,
                                 &local_vp[s + face],
@@ -2516,14 +2607,16 @@ impl Renderer {
                         let proj = Mat4::perspective_fov_lh(2.0 * tan_half.atan(), 1.0, 0.05, l.range);
                         l.texel_per_dist = 2.0 * tan_half / LOCAL_SHADOW_SIZE as f32;
                         local_vp[s] = Mat4::look_at_lh(l.pos, l.pos + dir, up) * proj;
-                        self.render_shadow_depth(
-                            &mut enc,
-                            &local_vp[s],
-                            &layers[s],
-                            Some((l.pos, l.range)),
-                            None,
-                            "GPU.Local shadows",
-                        );
+                        if redraw(self, s) {
+                            self.render_shadow_depth(
+                                &mut enc,
+                                &local_vp[s],
+                                &layers[s],
+                                Some((l.pos, l.range)),
+                                Some(&casters),
+                                "GPU.Local shadows",
+                            );
+                        }
                     }
                 }
             }
