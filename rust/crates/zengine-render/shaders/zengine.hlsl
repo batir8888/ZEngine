@@ -185,6 +185,18 @@ float2x2 ZEngineShadowRotation(float3 wpos) {
     return float2x2(c, -s, s, c);
 }
 
+// The 3x3 bilinear comparison taps one texel apart that hard shadows take (texel weights 1-f, 1, 1, f along each axis,
+// f the tap's fraction) as 2x2 bilinear taps: per axis the positions a, b and weights wa, wb of a pair of taps that
+// cover the four texels with the same weights.
+void ZEngineShadowTaps(float2 uv, float texel, out float2 a, out float2 b, out float2 wa, out float2 wb) {
+    float2 tc = uv / texel - 0.5;
+    float2 i0 = floor(tc), f = tc - i0;
+    a = (i0 - 0.5 + 1.0 / (2.0 - f)) * texel;
+    b = (i0 + 1.5 + f / (1.0 + f)) * texel;
+    wa = (2.0 - f) / 3.0;
+    wb = (1.0 + f) / 3.0;
+}
+
 // Directional light (orthographic cascade c): depths are linear over cascadeDepth, uv over cascadeExtent.
 float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, float3 wpos) {
     float texel = params.z;   // 1 / shadow map size
@@ -211,12 +223,13 @@ float SampleCascade(int c, float3 wpos, float3 N) {
     float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ls.z > 1.0) return 1.0;
     if (lightSoft[0].x > 0.0) return SoftCascade(c, uv, ls.z, 0.0008, lightSoft[0].x, wpos);
-    float t = params.z;
-    float sum = 0;
-    [unroll] for (int y = -1; y <= 1; ++y)
-        [unroll] for (int x = -1; x <= 1; ++x)
-            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(uv + float2(x, y) * t, c), ls.z - 0.0008);
-    return sum / 9.0;
+    float2 a, b, wa, wb;
+    ZEngineShadowTaps(uv, params.z, a, b, wa, wb);
+    float z = ls.z - 0.0008;
+    return (shadowMap.SampleCmpLevelZero(samShadow, float3(a.x, a.y, c), z) * wa.x
+            + shadowMap.SampleCmpLevelZero(samShadow, float3(b.x, a.y, c), z) * wb.x) * wa.y
+         + (shadowMap.SampleCmpLevelZero(samShadow, float3(a.x, b.y, c), z) * wa.x
+            + shadowMap.SampleCmpLevelZero(samShadow, float3(b.x, b.y, c), z) * wb.x) * wb.y;
 }
 
 // Directional shadow: the cascade covering the view depth, blended into the next one (or faded out at the shadow
@@ -295,12 +308,14 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ndc.z > 1.0) return 1.0;
     float4 soft = ZENGINE_LIGHT_SOFT(k);
     if (soft.x > 0.0) return lerp(1.0, SoftLocal(slice, uv, ndc.z, soft, wpos), ls.y);
-    float t = shadowParams.x;
-    float sum = 0;
-    [unroll] for (int y = -1; y <= 1; ++y)
-        [unroll] for (int x = -1; x <= 1; ++x)
-            sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(uv + float2(x, y) * t, slice), ndc.z - 0.00005);
-    return lerp(1.0, sum / 9.0, ls.y);
+    float2 a, b, wa, wb;
+    ZEngineShadowTaps(uv, shadowParams.x, a, b, wa, wb);
+    float z = ndc.z - 0.00005;
+    float sum = (localShadowMap.SampleCmpLevelZero(samShadow, float3(a.x, a.y, slice), z) * wa.x
+                 + localShadowMap.SampleCmpLevelZero(samShadow, float3(b.x, a.y, slice), z) * wb.x) * wa.y
+              + (localShadowMap.SampleCmpLevelZero(samShadow, float3(a.x, b.y, slice), z) * wa.x
+                 + localShadowMap.SampleCmpLevelZero(samShadow, float3(b.x, b.y, slice), z) * wb.x) * wb.y;
+    return lerp(1.0, sum, ls.y);
 #endif
 }
 
@@ -335,8 +350,8 @@ uint ZEngineLightCell(float3 wpos) {
     } }
 #endif
 
-// Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
-float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
+// ZEngineLightRadiance; `facing`: the caller has no use for light from behind the surface, whose shadow is skipped.
+float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out float3 L) {
     float type = ZENGINE_LIGHT_COLOR(k).w;
     float att = 1.0, s = 1.0;
     bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
@@ -363,16 +378,21 @@ float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
             float t = saturate(dot(-L, ZENGINE_LIGHT_DIR(k).xyz) * cone.x + cone.y);
             att *= t * t;
         }
-        if (att > 0.0 && receive) s = ZEngineLocalShadow(k, wpos, N, L, dist);
+        if (att > 0.0 && receive && (!facing || dot(N, L) > 0.0)) s = ZEngineLocalShadow(k, wpos, N, L, dist);
     }
     return ZENGINE_LIGHT_COLOR(k).rgb * (att * s);
+}
+
+// Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
+float3 ZEngineLightRadiance(int k, float3 N, float3 wpos, out float3 L) {
+    return ZEngineLightRadianceTo(k, N, wpos, false, L);
 }
 
 // Light k of ZEngineLights.
 void ZEngineAddLight(int k, float3 N, float3 V, float3 wpos, float specular, float shininess, inout float3 diffuse,
                      inout float3 spec) {
     float3 L;
-    float3 lc = ZEngineLightRadiance(k, N, wpos, L);
+    float3 lc = ZEngineLightRadianceTo(k, N, wpos, true, L);
     float ndl = saturate(dot(N, L));
     float3 H = normalize(L + V);
     diffuse += lc * ndl;
@@ -542,7 +562,7 @@ float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
 void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float k, float NdV, float3 F0,
                         inout float3 diffuse, inout float3 spec) {
     float3 L;
-    float3 radiance = ZEngineLightRadiance(i, N, wpos, L);
+    float3 radiance = ZEngineLightRadianceTo(i, N, wpos, true, L);
     float NdL = saturate(dot(N, L));
     if (NdL <= 0.0) return;
     float3 H = normalize(L + V);

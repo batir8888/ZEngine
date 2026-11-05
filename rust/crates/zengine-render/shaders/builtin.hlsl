@@ -551,6 +551,9 @@ GiTargets PSGiTrace(FsOut i) {
         float3 start = p + n * max(0.01, viewZ * 0.002);
         float radius = p12.x;
         int rays = max((int)p12.z, 1), steps = max((int)p12.w, 1);
+        // Points along a ray are linear in clip space and in view depth: no matrix per step.
+        float4 clipStart = mul(float4(start, 1.0), pViewProj);
+        float zStart = dot(start - p7.yzw, p8.xyz);
         float2 cell = i.pos.xy + 5.588238 * fmod(p11.w, 64.0);
         float noiseA = GradientNoise(cell), noiseB = GradientNoise(cell.yx + 17.0), noiseC = GradientNoise(cell + 41.0);
         // With light probes around, what a pixel gets from afar is there already, and one ray that happens to meet a
@@ -567,18 +570,19 @@ GiTargets PSGiTrace(FsOut i) {
             float u = frac(noiseA + r * 0.618034), a = frac(noiseB + r * 0.754878) * 6.2831853;
             float s = sqrt(u);
             float3 dir = t * cos(a) * s + b * sin(a) * s + n * sqrt(1.0 - u);
+            float4 clipDir = mul(float4(dir, 0.0), pViewProj);
+            float zDir = dot(dir, p8.xyz);
             float prevT = 0.0, hitT = -1.0;
             float2 hitUv = 0;
             for (int k = 0; k < steps; ++k) {
                 // Steps grow along the ray: fine near the surface, long further away.
                 float f = (k + frac(noiseC + r * 0.569840)) / steps;
                 float rt = radius * f * f + 0.005;
-                float3 q = start + dir * rt;
-                float4 c = mul(float4(q, 1.0), pViewProj);
+                float4 c = clipStart + clipDir * rt;
                 float2 uv = c.xy / max(c.w, 1e-4) * float2(0.5, -0.5) + 0.5;
                 if (c.w <= 1e-4 || any(uv < 0.0) || any(uv > 1.0)) break;
                 float sd = SceneDepth(uv);
-                float behind = dot(q - p7.yzw, p8.xyz) - ViewDepth(sd);
+                float behind = zStart + zDir * rt - ViewDepth(sd);
                 if (sd < 0.99999 && behind > 0.0 && behind < max(p12.y, (rt - prevT) * 1.5)) {
                     // Only what faces the ray stops it. The rest is the ray's own surface seen at a grazing angle,
                     // or the ray having passed behind something.
