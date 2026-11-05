@@ -3,11 +3,13 @@
 
 use std::path::Path;
 
-use zengine_assets::{AssetDatabase, Material};
-use zengine_math::{DEG2RAD, Mat4, Quat, Vec3};
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{MeshRenderer, register_builtin_components};
+use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
 
 /// Lit by the normal (worldInvT), placed by world, and with a ShadowCaster pass of its own.
 fn shader(name: &str, instancing: bool) -> String {
@@ -207,4 +209,107 @@ fn big_instance_batches_culled_on_the_gpu_draw_the_same_picture() {
     assert!(colors.len() > 5, "{} colours", colors.len());
     let differ = culled.iter().zip(&chunks).filter(|(a, b)| a.abs_diff(**b) > 2).count();
     assert!(differ < 40, "{differ} channels differ");
+}
+
+/// In every shadow map a big batch culled for that map casts what small batches cast: cascades, a point light's faces and
+/// a spot light, each with its own frustum over one buffer of visible instances; solid and cutout. Some maps see too few
+/// instances to be culled on the GPU, so that road is covered too.
+#[test]
+fn big_instance_batches_cast_the_same_shadows_when_culled_on_the_gpu() {
+    use zengine_scene::InstanceBatch;
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    // Two layers: cubes in the air over a floor that takes their shadows.
+    let side = 120;
+    let matrices: Vec<Mat4> = (0..side * side)
+        .map(|i| {
+            let (x, z) = ((i % side - side / 2) as f32, (i / side - side / 2) as f32);
+            Mat4::trs(Vec3::new(x * 1.5, 2.0, z * 1.5), Quat::IDENTITY, Vec3::new(0.8, 0.8, 0.8))
+        })
+        .collect();
+    let eye = Vec3::new(0.0, 18.0, -22.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.0, 4.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(50.0 * DEG2RAD, 320.0 / 180.0, 0.1, 200.0),
+        ..Default::default()
+    };
+    let mut frame = |batches: &[Vec<Mat4>], material: &str, casts: bool, lamps: &[(i32, Vec3, f32)]| {
+        let mut db = AssetDatabase::new();
+        let rgba = [255, 255, 255, 255, 255, 255, 255, 0].repeat(2);
+        let holes = Texture { width: 2, height: 2, srgb: true, rgba, ..Default::default() };
+        db.register_transient_texture("test:holes", Some(Arc::new(holes)));
+        let leaves = Material {
+            color: Color::WHITE,
+            blend_mode: 1,
+            cutoff: 0.5,
+            double_sided: true,
+            albedo_map: "test:holes".into(),
+            ..Default::default()
+        };
+        db.register_transient_material("test:leaves", Some(Arc::new(leaves)));
+        let mut scene = Scene::new();
+        scene.set_instances(
+            batches
+                .iter()
+                .map(|matrices| InstanceBatch {
+                    mesh: "builtin:Cube".into(),
+                    material: material.into(),
+                    matrices: matrices.clone(),
+                    cast_shadows: casts,
+                    receive_shadows: true,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let floor = scene.create("Floor", None);
+        scene.transform_mut(floor).local_scale = Vec3::new(200.0, 0.1, 200.0);
+        let m = scene.add_component(floor, "MeshRenderer").unwrap();
+        let m = scene.get_as_mut::<MeshRenderer>(m).unwrap();
+        m.mesh = "builtin:Cube".into();
+        m.material = "builtin:Red".into();
+        for &(ty, pos, range) in lamps {
+            let go = scene.create("Lamp", None);
+            scene.transform_mut(go).local_position = pos;
+            scene.transform_mut(go).local_rotation = Quat::euler(Vec3::new(60.0, -30.0, 0.0));
+            let id = scene.add_component(go, "Light").unwrap();
+            let l = scene.get_as_mut::<Light>(id).unwrap();
+            l.light_type = ty;
+            l.shadows = true;
+            l.range = range;
+            l.intensity = if ty == 0 { 1.0 } else { 40.0 };
+        }
+        let mut rt = r.create_render_target(320, 180);
+        r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+        r.readback_rgba(&rt).unwrap()
+    };
+    let small: Vec<Vec<Mat4>> = matrices.chunks(1024).map(<[Mat4]>::to_vec).collect();
+    let big = [matrices.clone()];
+    type Lamps<'a> = &'a [(i32, Vec3, f32)];
+    let scenes: [(&str, &str, Lamps); 4] = [
+        ("sun", "builtin:Red", &[(0, Vec3::ZERO, 10.0)]),
+        ("cutout sun", "test:leaves", &[(0, Vec3::ZERO, 10.0)]),
+        ("lamp that sees the batch", "builtin:Red", &[(1, Vec3::new(0.0, 14.0, 0.0), 90.0)]),
+        // A spot from afar over all of it, and a small lamp that sees few instances.
+        (
+            "spot and small lamp",
+            "builtin:Red",
+            &[(2, Vec3::new(-30.0, 40.0, -30.0), 90.0), (1, Vec3::new(4.0, 4.0, -2.0), 6.0)],
+        ),
+    ];
+    for (name, material, lamps) in scenes {
+        let culled = frame(&big, material, true, lamps);
+        let chunks = frame(&small, material, true, lamps);
+        let without = frame(&big, material, false, lamps);
+        let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        // The picture has shadows to compare at all.
+        let shadows = differ(&culled, &without);
+        assert!(shadows > 500, "{name}: {shadows} channels are in shadow");
+        let off = differ(&culled, &chunks);
+        assert!(off < 60, "{name}: {off} channels differ, {shadows} in shadow");
+    }
 }
