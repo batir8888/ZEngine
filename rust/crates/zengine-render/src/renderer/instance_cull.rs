@@ -1,6 +1,8 @@
 //! Instances of big batches culled one by one on the GPU: a compute pass copies those inside the view's frustum to a
-//! buffer of their own, and the main pass draws them with one indirect draw. Smaller batches and the shadow maps stay
-//! with the chunks the CPU culls ([`super::draw_list`]); web builds have no compute shaders.
+//! buffer of their own, and the main pass or a shadow map draws them with one indirect draw. A batch has one such
+//! buffer, whatever the number of views: each view's compute pass runs right before the view's draws. Smaller batches
+//! stay with the chunks the CPU culls ([`super::draw_list`]), and so do shadow maps that see few of a batch's instances;
+//! web builds have no compute shaders.
 
 use std::borrow::Cow;
 
@@ -21,8 +23,16 @@ pub(super) struct CullBatch {
     input: wgpu::Buffer,
     visible: wgpu::Buffer,
     args: wgpu::Buffer,
-    params: wgpu::Buffer,
+    /// By the chunk of the uniform arena that holds the parameters.
+    groups: SmallVec<[(u32, wgpu::BindGroup); 2]>,
+}
+
+/// A dispatch of this view.
+struct Queued {
     group: wgpu::BindGroup,
+    params: u32,
+    args: wgpu::Buffer,
+    count: u32,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -37,15 +47,14 @@ struct CullParams {
 #[derive(Default)]
 pub(super) struct InstanceCull {
     pipeline: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
-    /// This view's dispatches: bind group, instances.
-    queue: Vec<(wgpu::BindGroup, u32)>,
+    queue: Vec<Queued>,
 }
 
 fn create_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+        ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: binding == 0, min_binding_size: None },
         count: None,
     };
     let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
@@ -91,6 +100,10 @@ impl Renderer {
         let (center, radius) = (r.mesh.bounds.center(), r.mesh.bounds.extents().length());
         let (input, batch, total, index_count) =
             (range.buffer.clone(), range.batch as usize, range.total, r.gpu.index_count);
+        let planes = Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]);
+        let values = CullParams { planes, sphere: [center.x, center.y, center.z, radius], count: total, _pad: [0; 3] };
+        // In the frame's constants: the views of a frame share the batch's buffers.
+        let params = self.push_cb(&values);
         let device = self.gpu.device.clone();
         let layout = &self.instance_cull.pipeline.get_or_insert_with(|| create_pipeline(&device)).1;
         let culls = &mut self.draws.culls;
@@ -113,37 +126,80 @@ impl Renderer {
                 20,
                 wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             );
-            let params = buffer(
-                "instance cull",
-                std::mem::size_of::<CullParams>() as u64,
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            );
+            culls[batch] = Some(CullBatch { input, visible, args, groups: SmallVec::new() });
+        }
+        let c = culls[batch].as_mut().expect("just made");
+        if !c.groups.iter().any(|g| g.0 == params.chunk) {
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("instance cull"),
                 layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: input.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: visible.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: args.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.uniforms.buffer(params.chunk),
+                            offset: 0,
+                            size: wgpu::BufferSize::new(std::mem::size_of::<CullParams>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 1, resource: c.input.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: c.visible.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: c.args.as_entire_binding() },
                 ],
             });
-            culls[batch] = Some(CullBatch { input, visible, args, params, group });
+            c.groups.push((params.chunk, group));
         }
-        let c = culls[batch].as_ref().expect("just made");
-        let planes = Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]);
-        let values = CullParams { planes, sphere: [center.x, center.y, center.z, radius], count: total, _pad: [0; 3] };
-        let queue = &self.gpu.queue;
-        queue.write_buffer(&c.params, 0, bytemuck::bytes_of(&values));
-        queue.write_buffer(&c.args, 0, bytemuck::cast_slice(&[index_count, 0, 0, 0, 0]));
-        self.instance_cull.queue.push((c.group.clone(), total));
+        let group = c.groups.iter().find(|g| g.0 == params.chunk).expect("just made").1.clone();
+        // The instance count starts from zero in the encoder (run_instance_culls), view after view.
+        self.gpu.queue.write_buffer(&c.args, 0, bytemuck::cast_slice(&[index_count, 0, 0, 0, 0]));
+        self.instance_cull.queue.push(Queued { group, params: params.offset, args: c.args.clone(), count: total });
         Some((c.visible.clone(), c.args.clone()))
+    }
+
+    /// Queues the culling for a shadow map of the big batches that `chunks` (visible chunk records) show enough of.
+    /// Their chunks leave the list; returned: a record of each such batch, the buffers its draw reads.
+    pub(super) fn cull_shadow_chunks(
+        &mut self,
+        chunks: &mut Vec<usize>,
+        view_proj: &Mat4,
+    ) -> Vec<(usize, wgpu::Buffer, wgpu::Buffer)> {
+        let mut culled = Vec::new();
+        // Batch, a record, instances in the chunks.
+        let mut big: SmallVec<[(u32, usize, u32); 8]> = SmallVec::new();
+        for &rec in chunks.iter() {
+            let range = self.draws[rec].instances.as_ref().expect("chunk");
+            if range.total >= MIN_INSTANCES {
+                match big.iter_mut().find(|b| b.0 == range.batch) {
+                    Some(b) => b.2 += range.count,
+                    None => big.push((range.batch, rec, range.count)),
+                }
+            }
+        }
+        big.retain(|&mut (_, rec, count)| {
+            if count < MIN_INSTANCES {
+                return false;
+            }
+            let buffers = self.cull_instances(rec, view_proj);
+            let kept = buffers.is_some();
+            culled.extend(buffers.map(|(visible, args)| (rec, visible, args)));
+            kept
+        });
+        if !big.is_empty() {
+            chunks.retain(|&rec| {
+                let batch = self.draws[rec].instances.as_ref().expect("chunk").batch;
+                !big.iter().any(|b| b.0 == batch)
+            });
+        }
+        culled
     }
 
     /// The view's culling passes, before the draws that read them.
     pub(super) fn run_instance_culls(&mut self, enc: &mut wgpu::CommandEncoder) {
         if self.instance_cull.queue.is_empty() {
             return;
+        }
+        for q in &self.instance_cull.queue {
+            enc.clear_buffer(&q.args, 4, Some(4));
         }
         let timing = self.timers.pass("GPU.Instance cull");
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -156,9 +212,9 @@ impl Renderer {
         });
         let pipeline = &self.instance_cull.pipeline.as_ref().expect("queued").0;
         pass.set_pipeline(pipeline);
-        for (group, count) in self.instance_cull.queue.drain(..) {
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
+        for q in self.instance_cull.queue.drain(..) {
+            pass.set_bind_group(0, &q.group, &[q.params]);
+            pass.dispatch_workgroups(q.count.div_ceil(WORKGROUP), 1, 1);
         }
     }
 }

@@ -1838,11 +1838,34 @@ impl Renderer {
                 i += n;
             }
         }
-        // Instance batch chunks: their batch's instance runs (one run per chunk when capturing).
+        // Instance batch chunks: their batch's instance runs (one run per chunk when capturing), or all its instances
+        // culled on the GPU.
         if !chunks.is_empty() {
+            let culled = self.cull_shadow_chunks(&mut chunks, view_proj);
             let program = self.programs.shadow_inst.clone();
             let pipeline = self.shadow_pipeline(&program, VertexKind::MeshInstanced, false);
             let (bg, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
+            for (rec, visible, args) in culled {
+                let pipeline = if self.two_sided.contains(&rec) {
+                    self.shadow_pipeline(&program, VertexKind::MeshInstanced, true)
+                } else {
+                    pipeline.clone()
+                };
+                let g = &self.draws[rec].gpu;
+                draws.push(Prepared {
+                    stencil: 0,
+                    indirect: Some(args),
+                    pipeline,
+                    bind_group: bg.clone(),
+                    offsets: offsets.clone(),
+                    vbs: smallvec![(g.vb.clone(), 0), (visible, 0)],
+                    ib: Some(g.ib.clone()),
+                    count: g.index_count,
+                    first: 0,
+                    instances: 0..0,
+                    scissor: None,
+                });
+            }
             if capturing {
                 chunks.retain(|&i| self.capture.record(|| shadow_event(&self.draws[i])));
             }
@@ -1966,7 +1989,8 @@ impl Renderer {
         if capturing {
             cutouts.retain(|&i| self.capture.record(|| shadow_event(&self.draws[i])));
         }
-        self.cutout_shadow_draws(frame_ref, &mut cutouts, &mut draws);
+        self.cutout_shadow_draws(frame_ref, view_proj, &mut cutouts, &mut draws);
+        self.run_instance_culls(enc);
         let timing = self.pass_timing(track);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow"),
@@ -1989,7 +2013,13 @@ impl Renderer {
 
     /// The draws of built-in cutout casters `recs` into a shadow map, per material and alpha of the tint (what the
     /// pixels are dropped by) and instanced per mesh like the others.
-    fn cutout_shadow_draws(&mut self, frame_ref: UniformRef, recs: &mut [usize], draws: &mut Vec<Prepared>) {
+    fn cutout_shadow_draws(
+        &mut self,
+        frame_ref: UniformRef,
+        view_proj: &Mat4,
+        recs: &mut [usize],
+        draws: &mut Vec<Prepared>,
+    ) {
         let capturing = self.capture.capturing;
         let group_of = |r: &DrawRec| (r.mat.as_ref().map_or(0, |m| Arc::as_ptr(m) as usize), r.tint.a.to_bits());
         recs.sort_by_key(|&i| (group_of(&self.draws[i]), self.draws[i].gpu.id));
@@ -2012,7 +2042,7 @@ impl Renderer {
                 let kind = |r: &DrawRec| r.instances.is_some() == chunk && r.skin.is_some() == skin;
                 mine.iter().copied().filter(|&i| kind(&this.draws[i])).collect()
             };
-            let (plain, chunks, skinned) = (of(self, false, false), of(self, true, false), of(self, false, true));
+            let (plain, mut chunks, skinned) = (of(self, false, false), of(self, true, false), of(self, false, true));
             if !plain.is_empty() || !chunks.is_empty() {
                 let program = self.programs.shadow_cutout_inst.clone();
                 let pipeline = self.shadow_pipeline(&program, VertexKind::MeshInstanced, double_sided);
@@ -2049,6 +2079,22 @@ impl Renderer {
                         });
                         i += n;
                     }
+                }
+                for (rec, visible, args) in self.cull_shadow_chunks(&mut chunks, view_proj) {
+                    let g = &self.draws[rec].gpu;
+                    draws.push(Prepared {
+                        stencil: 0,
+                        indirect: Some(args),
+                        pipeline: pipeline.clone(),
+                        bind_group: bind_group.clone(),
+                        offsets: offsets.clone(),
+                        vbs: smallvec![(g.vb.clone(), 0), (visible, 0)],
+                        ib: Some(g.ib.clone()),
+                        count: g.index_count,
+                        first: 0,
+                        instances: 0..0,
+                        scissor: None,
+                    });
                 }
                 let mut runs = Vec::new();
                 for chunk in chunks.chunks(if capturing { 1 } else { chunks.len().max(1) }) {
