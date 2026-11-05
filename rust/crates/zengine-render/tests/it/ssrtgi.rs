@@ -238,6 +238,115 @@ fn custom_shaders_keep_their_colour_and_still_occlude() {
     assert!(contact.1 < contact.0 - 15.0, "the floor before it is darker: {} -> {}", contact.0, contact.1);
 }
 
+/// White and rough, lit with ZEnginePBR as the built-in white material: it takes the g-buffer variant.
+const LIT: &str = r#"Shader "Test/Lit" {
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.wpos = ZEngineObjectToWorld(v.positionOS);
+                o.pos = ZEngineWorldToClip(o.wpos);
+                o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+                return o;
+            }
+            float4 frag(V2F i, bool front : SV_IsFrontFace) : SV_Target {
+                float3 lit = ZEnginePBR(float3(1, 1, 1), 0.0, 1.0, 1.0, 0.25, normalize(i.nrm), i.wpos);
+                return float4(ZEngineApplyFog(lit, i.wpos), 1);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+#[test]
+fn custom_shaders_lit_with_zengine_pbr_take_bounced_light_and_occlusion() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let dir = tempfile::tempdir().unwrap();
+    files::write_text_file(dir.path().join("Assets/Lit.shader"), LIT).unwrap();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let shader = db.ref_from_path("Assets/Lit.shader");
+    db.register_transient_material("test:lit", Some(Arc::new(Material { shader, ..Default::default() })));
+    let mut rt = r.create_render_target(W, H);
+
+    // Red light from a glowing wall on a floor of either material: the same with global illumination.
+    let mut floor_of = |material: &str, ssrtgi: bool| {
+        let mut scene = dark_scene(Color::BLACK);
+        object(&mut scene, "builtin:Plane", material, Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+        object(&mut scene, "builtin:Cube", "test:glow", Vec3::new(0.0, 1.0, 2.5), Vec3::new(5.0, 2.0, 0.2));
+        let mut vp = view();
+        vp.post.ssrtgi = ssrtgi;
+        let px = render(&mut r, &mut db, &mut scene, &vp, &mut rt, if ssrtgi { 12 } else { 1 });
+        (mean(&px, 50..110, 46..56, 0), mean(&px, 50..110, 85..98, 0))
+    };
+    let custom_without = floor_of("test:lit", false);
+    let custom = floor_of("test:lit", true);
+    let builtin = floor_of("test:white", true);
+    assert_eq!(r.shader_error("Assets/Lit.shader"), "");
+    assert!(custom_without.0 < 2.0, "nothing lights the floor without global illumination: {custom_without:?}");
+    assert!(builtin.0 > 30.0, "red light next to the wall: {builtin:?}");
+    for (c, b) in [(custom.0, builtin.0), (custom.1, builtin.1)] {
+        assert!((c - b).abs() < 0.1 * b + 2.0, "custom {custom:?}, built-in {builtin:?}");
+    }
+
+    // Ambient light occluded before a cube.
+    let mut scene = dark_scene(Color::WHITE);
+    object(&mut scene, "builtin:Plane", "test:lit", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0));
+    object(&mut scene, "builtin:Cube", "test:black", Vec3::new(0.0, 1.0, 1.0), Vec3::new(2.0, 2.0, 2.0));
+    let mut vp = view();
+    let without = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 1);
+    vp.post.ssrtgi = true;
+    vp.post.ssrtgi_preset = 2;
+    let with = render(&mut r, &mut db, &mut scene, &vp, &mut rt, 16);
+    let contact = (mean(&without, 70..90, 58..62, 1), mean(&with, 70..90, 58..62, 1));
+    let open = (mean(&without, 5..15, 88..96, 1), mean(&with, 5..15, 88..96, 1));
+    assert!(contact.1 < contact.0 - 15.0, "darker at the contact: {} -> {}", contact.0, contact.1);
+    assert!((open.1 - open.0).abs() < 8.0, "unchanged in the open: {} -> {}", open.0, open.1);
+
+    // Screen-space reflections alone: the variant with the normal target only.
+    vp.post.ssrtgi = false;
+    vp.post.ssr = true;
+    render(&mut r, &mut db, &mut scene, &vp, &mut rt, 2);
+    assert_eq!(r.shader_error("Assets/Lit.shader"), "");
+}
+
+#[test]
+fn only_float4_entries_of_shaders_lit_with_zengine_pbr_get_a_gbuffer_variant() {
+    use zengine_render::custom::gbuffer_source;
+    let lib = "#line 1 \"ZEngine.hlsl\"\nfloat3 ZEnginePBR(float3 a) { return a; }\n#line 1 \"Assets/A.shader\"\n";
+    let lit = |frag: &str| format!("{lib}struct V2F {{ float4 pos : SV_POSITION; }};\n{frag}");
+    let wrapped = gbuffer_source(
+        &lit("float4 frag(V2F i, bool front : SV_IsFrontFace) : SV_Target { return float4(ZEnginePBR(1), 1); }"),
+        "frag",
+    )
+    .expect("wrapped");
+    assert!(wrapped.contains("ZEngineGBufferFrag(V2F i, bool front : SV_IsFrontFace)"), "{wrapped}");
+    assert!(wrapped.contains("(float4)frag(i, front)"), "{wrapped}");
+    // Only the library lights: nothing to record.
+    assert!(gbuffer_source(&lit("float4 frag(V2F i) : SV_Target { return 1; }"), "frag").is_none());
+    // A call in a comment is no call.
+    assert!(gbuffer_source(&lit("float4 frag(V2F i) : SV_Target { return 1; } // ZEnginePBR(1)"), "frag").is_none());
+    // Out parameters, other outputs, several definitions.
+    let out = "void frag(V2F i, out float4 c : SV_Target) { c = float4(ZEnginePBR(1), 1); }";
+    assert!(gbuffer_source(&lit(out), "frag").is_none());
+    let depth = "float frag(V2F i) : SV_Depth { return ZEnginePBR(1).x; }";
+    assert!(gbuffer_source(&lit(depth), "frag").is_none());
+    let twice = "#if A\nfloat4 frag(V2F i) : SV_Target { return ZEnginePBR(1).xxxx; }\n#else\n\
+                 float4 frag(V2F i) : SV_Target { return ZEnginePBR(2).xxxx; }\n#endif\n";
+    assert!(gbuffer_source(&lit(twice), "frag").is_none());
+    // A declaration before the definition, and calls of the entry, are not definitions.
+    let declared = "float4 frag(V2F i) : SV_Target;\nfloat4 other(V2F i) { return frag(i); }\n\
+                    float4 frag(V2F i) : SV_Target { return float4(ZEnginePBR(1), 1); }";
+    assert!(gbuffer_source(&lit(declared), "frag").is_some());
+}
+
 /// How much neighbouring pixels of the floor differ (noise).
 fn roughness(px: &[u8]) -> f32 {
     let mut sum = 0;

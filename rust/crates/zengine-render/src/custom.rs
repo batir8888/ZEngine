@@ -12,10 +12,22 @@ use crate::program::{
     LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics, instance_input_locations,
     mesh_input_locations,
 };
-use crate::shader::{PropertyType, ShaderAsset, expand_includes, resolve_include, shader_globals};
+use crate::shader::{PropertyType, ShaderAsset, ShaderPass, expand_includes, resolve_include, shader_globals};
 
 /// The keyword of the variants drawn as instanced runs (`#pragma multi_compile_instancing`).
 pub const INSTANCING: &str = "ZENGINE_INSTANCING";
+
+/// The keyword of the fragment variants that also write the g-buffer target of the main pass (normal, smoothness and
+/// reflectance of screen-space reflections) for the surface the fragment lit with ZEnginePBR.
+pub const GBUFFER_TARGETS: &str = "ZENGINE_GBUFFER_TARGETS";
+/// With [`GBUFFER_TARGETS`]: the targets of screen-space global illumination as well (indirect light, diffuse albedo).
+pub const GI_TARGETS: &str = "ZENGINE_GI_TARGETS";
+/// The entry of those variants, generated around the pass's fragment entry.
+const GBUFFER_ENTRY: &str = "ZEngineGBufferFrag";
+/// Why a g-buffer variant was not built: the pass lights nothing with ZEnginePBR or its entry is not one to wrap.
+pub const NO_GBUFFER_VARIANT: &str = "no g-buffer variant";
+/// The library functions that light a surface (they all go through ZEnginePBRParts).
+const LIT_FUNCTIONS: [&str; 4] = ["ZEnginePBR", "ZEnginePBRAmbient", "ZEnginePBRParts", "ZEngineLit"];
 
 /// A compiled variant of a shader asset's pass.
 pub struct CustomProgram {
@@ -37,9 +49,200 @@ pub fn variant_input(
     let p = s.passes.get(pass).ok_or_else(|| format!("Shader '{}' has no pass {pass}", s.name))?;
     let mut resolve = |name: &str, from: &str| resolve_include(db, name, from);
     let source = expand_includes(&s.pass_source(p), &s.path, 1, &mut resolve)?;
+    Ok((source, defines(keywords)))
+}
+
+fn defines(keywords: &[String]) -> Vec<String> {
     let mut defines: Vec<String> = keywords.iter().map(|k| format!("{k}=1")).collect();
     defines.push("ZENGINE=1".into());
-    Ok((source, defines))
+    defines
+}
+
+/// Whether draws of pass `p` into the main pass write the g-buffer targets (opaque, depth tested and written): they
+/// take the [`GBUFFER_TARGETS`] variant where the pass has one ([`fragment_input`]).
+pub fn takes_gbuffer(p: &ShaderPass) -> bool {
+    p.is_forward() && p.blend == 0 && p.ztest == 0 && p.zwrite
+}
+
+/// What DXC compiles for the fragment stage of a variant: source, entry and defines. With [`GBUFFER_TARGETS`] among
+/// `keywords` the source gets an entry that also writes the g-buffer targets; None when the pass has none
+/// ([`gbuffer_source`]). The vertex stage never has those keywords.
+pub fn fragment_input(
+    db: &AssetDatabase,
+    s: &ShaderAsset,
+    pass: usize,
+    keywords: &[String],
+) -> Result<Option<(String, String, Vec<String>)>, String> {
+    let plain: Vec<String> = keywords.iter().filter(|k| !is_target_keyword(k)).cloned().collect();
+    let (source, plain_defines) = variant_input(db, s, pass, &plain)?;
+    let entry = &s.passes[pass].fragment_entry;
+    if plain.len() == keywords.len() {
+        return Ok(Some((source, entry.clone(), plain_defines)));
+    }
+    Ok(gbuffer_source(&source, entry).map(|source| (source, GBUFFER_ENTRY.to_owned(), defines(keywords))))
+}
+
+fn is_target_keyword(k: &str) -> bool {
+    k == GBUFFER_TARGETS || k == GI_TARGETS
+}
+
+/// `source` with an entry ([`GBUFFER_ENTRY`]) that calls fragment entry `entry` and writes the g-buffer targets of the
+/// surface it lit (ZEngineSurfaceTargets of the library). None when the shader's own code calls no
+/// [`LIT_FUNCTIONS`] or the entry is not one definition of `<float4> entry(<in parameters>) : SV_Target`.
+pub fn gbuffer_source(source: &str, entry: &str) -> Option<String> {
+    let code = strip_comments(source);
+    // Calls outside the library itself (its #line file is "ZEngine.hlsl").
+    let mut file_is_library = false;
+    let mut lit = 0;
+    for line in code.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("#line") {
+            if let Some(file) = rest.split_whitespace().nth(1) {
+                file_is_library = file.trim_matches('"') == "ZEngine.hlsl";
+            }
+            continue;
+        }
+        if !file_is_library {
+            lit += LIT_FUNCTIONS.iter().map(|f| call_sites(line, f).len()).sum::<usize>();
+        }
+    }
+    if lit == 0 {
+        return None;
+    }
+    let mut definitions = call_sites(&code, entry).into_iter().filter_map(|at| definition(&code, entry, at));
+    let (ret, params, semantic) = definitions.next()?;
+    if definitions.next().is_some() {
+        return None;
+    }
+    let float4 = ["float4", "half4", "fixed4", "min16float4"].contains(&ret.as_str());
+    let target = ["SV_Target", "SV_Target0", "COLOR", "COLOR0"].iter().any(|t| t.eq_ignore_ascii_case(&semantic));
+    if !float4 || !target {
+        return None;
+    }
+    let mut names = Vec::new();
+    for param in split_top_level(&params) {
+        let declaration = param.split(':').next().unwrap_or("");
+        let declaration = declaration.split('[').next().unwrap_or("");
+        let words: Vec<&str> =
+            declaration.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+        match words.as_slice() {
+            [] | ["void"] => {}
+            w if w.iter().any(|w| *w == "out" || *w == "inout") => return None,
+            [.., name] => names.push(*name),
+        }
+    }
+    Some(format!(
+        "{source}\n#line 1 \"ZEngine g-buffer targets\"\n\
+         #ifdef {GI_TARGETS}\n\
+         struct ZEngineGBufferOut {{\n    float4 color : SV_Target0; float4 gbuf : SV_Target1; \
+         float4 indirect : SV_Target2; float4 diffuse : SV_Target3;\n}};\n\
+         #else\n\
+         struct ZEngineGBufferOut {{ float4 color : SV_Target0; float4 gbuf : SV_Target1; }};\n\
+         #endif\n\
+         ZEngineGBufferOut {GBUFFER_ENTRY}({params}) {{\n    ZEngineGBufferOut o;\n    \
+         o.color = (float4){entry}({names});\n    float4 indirect, diffuse;\n    \
+         ZEngineSurfaceTargets(o.gbuf, indirect, diffuse);\n\
+         #ifdef {GI_TARGETS}\n    o.indirect = indirect;\n    o.diffuse = diffuse;\n#endif\n    return o;\n}}\n",
+        names = names.join(", ")
+    ))
+}
+
+/// `source` with its comments as spaces (line breaks kept).
+fn strip_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                    }
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Byte offsets of `name` in `code` as a whole identifier followed by `(`.
+fn call_sites(code: &str, name: &str) -> Vec<usize> {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let bytes = code.as_bytes();
+    code.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(|&at| at == 0 || !ident(bytes[at - 1]))
+        .filter(|&at| code[at + name.len()..].trim_start().starts_with('('))
+        .collect()
+}
+
+/// The return type, parameter list and semantic of the function definition of `name` at `at` in `code` (None for a
+/// call or a declaration).
+fn definition(code: &str, name: &str, at: usize) -> Option<(String, String, String)> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let ret: String = {
+        let before = code[..at].trim_end();
+        let start = before.rfind(|c: char| !ident(c)).map_or(0, |i| i + 1);
+        before[start..].to_owned()
+    };
+    if ret.is_empty() {
+        return None;
+    }
+    let open = at + name.len() + code[at + name.len()..].find('(')?;
+    let mut depth = 0;
+    let close = open
+        + code[open..]
+            .char_indices()
+            .find(|&(_, c)| {
+                depth += match c {
+                    '(' => 1,
+                    ')' => -1,
+                    _ => 0,
+                };
+                depth == 0
+            })?
+            .0;
+    let params = code[open + 1..close].to_owned();
+    let mut rest = code[close + 1..].trim_start();
+    let mut semantic = String::new();
+    if let Some(r) = rest.strip_prefix(':') {
+        let r = r.trim_start();
+        let end = r.find(|c: char| !ident(c)).unwrap_or(r.len());
+        semantic = r[..end].to_owned();
+        rest = r[end..].trim_start();
+    }
+    rest.starts_with('{').then_some((ret, params, semantic))
+}
+
+/// `list` split at its commas outside brackets.
+fn split_top_level(list: &str) -> Vec<&str> {
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0i32, 0);
+    for (i, c) in list.char_indices() {
+        match c {
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&list[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&list[start..]);
+    parts
 }
 
 /// Compiles the vertex and fragment entries of pass `pass` of `s` with `keywords` defined.
@@ -53,12 +256,13 @@ pub fn build(
     if !s.errors.is_empty() {
         return Err(s.errors.join("\n"));
     }
-    let (source, defines) = variant_input(db, s, pass, keywords)?;
+    let plain: Vec<String> = keywords.iter().filter(|k| !is_target_keyword(k)).cloned().collect();
+    let (source, defines) = variant_input(db, s, pass, &plain)?;
     let p = &s.passes[pass];
     let semantics = input_semantics(&compile_cached_reflect(&source, &p.vertex_entry, Stage::Vertex, &defines)?);
     let inputs = mesh_input_locations(&semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
     let instance = instance_input_locations(&semantics);
-    if instance.is_none() && keywords.iter().any(|k| k == INSTANCING) {
+    if instance.is_none() && plain.iter().any(|k| k == INSTANCING) {
         return Err(format!(
             "Shader '{}': multi_compile_instancing needs ZENGINE_INSTANCE_INPUT in the vertex input and \
              ZENGINE_SETUP_INSTANCE(v) in the vertex entry",
@@ -66,7 +270,9 @@ pub fn build(
         ));
     }
     let vs = build_stage(device, &source, &p.vertex_entry, Stage::Vertex, &defines)?;
-    let fs = build_stage(device, &source, &p.fragment_entry, Stage::Fragment, &defines)?;
+    let (fs_source, fs_entry, fs_defines) =
+        fragment_input(db, s, pass, keywords)?.ok_or_else(|| NO_GBUFFER_VARIANT.to_owned())?;
+    let fs = build_stage(device, &fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
     let name = if p.name.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, p.name) };
     let program = Arc::new(Program::new(device, &name, vs, Some(fs), &LayoutOverrides::default()));
     Ok(CustomProgram { program, inputs, instance })

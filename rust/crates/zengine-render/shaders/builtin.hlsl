@@ -79,13 +79,8 @@ VSOut VSSkinned(VSInSkin i) {
     return o;
 }
 
-// Octahedral normal encoding (two 0..1 values) for the g-buffer.
-float2 OctWrap(float2 v) { return (1.0 - abs(v.yx)) * select(v.xy >= 0.0, 1.0, -1.0); }
-float2 EncodeNormal(float3 n) {
-    n /= abs(n.x) + abs(n.y) + abs(n.z);
-    n.xy = n.z >= 0.0 ? n.xy : OctWrap(n.xy);
-    return n.xy * 0.5 + 0.5;
-}
+// The g-buffer's normals (ZEngineEncodeNormal of the library encodes them).
+float2 EncodeNormal(float3 n) { return ZEngineEncodeNormal(n); }
 float3 DecodeNormal(float2 f) {
     f = f * 2.0 - 1.0;
     float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
