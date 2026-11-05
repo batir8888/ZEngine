@@ -109,7 +109,9 @@ Texture2DArray<float> localShadowMap : register(t18);   // spot and point light 
 #else
 // All lights of the view, six rows each (the frame constants' lightPos, lightColor, lightDir, lightShadow, lightSoft,
 // lightCone), then four rows per view-projection of a local shadow slice (point lights use six: +X -X +Y -Y +Z -Z).
-StructuredBuffer<float4> zengineLightData : register(t32);
+// Constants rather than a storage buffer: the pixels of a warp mostly read the same light, which the constant cache
+// serves fastest. 4096 rows (light_clusters::LIGHT_ROWS_MAX): 640 lights and 64 shadow slices.
+cbuffer LightRowsCB : register(b7) { float4 zengineLightData[4096]; };
 // 16 x 9 x 24 cells (first index << 8 | count), then the lists of lights they point at.
 StructuredBuffer<uint> zengineLightGrid : register(t33);
 #define ZENGINE_LIGHT_POS(k) zengineLightData[(k) * 6]
