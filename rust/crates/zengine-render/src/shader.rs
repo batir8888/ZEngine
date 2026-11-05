@@ -1058,6 +1058,18 @@ impl ShaderAsset {
         self.blend != 0 || self.queue >= 2500 || self.passes.iter().any(|p| p.is_forward() && p.blend != 0)
     }
 
+    /// A GrabPass copies the view at some point of the main pass.
+    pub fn grabs(&self) -> bool {
+        self.passes.iter().any(|p| !p.grab.is_empty())
+    }
+
+    /// Objects with this shader can be left out when hidden and drawn apart from the others: their forward passes test
+    /// depth as usual, without a bias or a stencil block and, unless `transparent`, write depth.
+    pub fn occludable(&self, transparent: bool) -> bool {
+        self.forward_passes()
+            .all(|(_, p)| p.ztest == 0 && p.offset == [0.0, 0.0] && p.stencil.is_none() && (p.zwrite || transparent))
+    }
+
     /// The passes drawn in the main pass, in order, with their indices.
     pub fn forward_passes(&self) -> impl Iterator<Item = (usize, &ShaderPass)> {
         self.passes.iter().enumerate().filter(|(_, p)| p.is_forward())

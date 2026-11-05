@@ -249,7 +249,7 @@ namespace ZEngine
             get => RenderTexture.FromReference(Native.GetString(id, "targetTexture"));
             set => Native.SetString(id, "targetTexture", value?.reference ?? "");
         }
-        // Static objects hidden from the camera's cell by baked occlusion culling are not drawn.
+        // Objects hidden behind what the camera draws are not drawn (found on the GPU each frame).
         public bool useOcclusionCulling { get => Native.GetBool(id, "useOcclusionCulling", true); set => Native.SetBool(id, "useOcclusionCulling", value); }
         // The display (0 = Display 1) the camera draws on when it has no target texture.
         public int targetDisplay { get => Native.GetInt(id, "targetDisplay"); set => Native.SetInt(id, "targetDisplay", Math.Clamp(value, 0, 7)); }

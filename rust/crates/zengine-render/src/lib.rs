@@ -33,4 +33,5 @@ pub use renderer::{
     DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDrawData, UiVertex, ViewParams,
     VirtualTextureStats,
 };
+pub use renderer::occlusion::OcclusionCounts;
 pub use target::RenderTarget;

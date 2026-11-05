@@ -13,9 +13,11 @@ use crate::{Component, ComponentRegistry, Transform};
 /// Static editor flags of a GameObject (FR-SCN-02).
 pub mod static_flags {
     pub const CONTRIBUTE_GI: i32 = 1;
+    /// No effect: occlusion culling needs no marks. Kept as the bit of scene files that have it.
     pub const OCCLUDER: i32 = 2;
     pub const BATCHING: i32 = 4;
     pub const NAVIGATION: i32 = 8;
+    /// No effect, like [`OCCLUDER`].
     pub const OCCLUDEE: i32 = 16;
     pub const REFLECTION_PROBE: i32 = 32;
     pub const ALL: i32 = 63;
@@ -123,8 +125,6 @@ pub struct SceneSettings {
     pub fog_end: f32,
     /// Baked lighting of the scene (a `.lighting` asset reference; empty: none).
     pub lighting_data: String,
-    /// Baked occlusion culling of the scene (a `.occlusion` asset reference; empty: none).
-    pub occlusion_data: String,
 }
 
 impl Default for SceneSettings {
@@ -145,7 +145,6 @@ impl Default for SceneSettings {
             fog_start: 20.0,
             fog_end: 120.0,
             lighting_data: String::new(),
-            occlusion_data: String::new(),
         }
     }
 }

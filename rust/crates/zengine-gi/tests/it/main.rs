@@ -4,6 +4,5 @@
 mod bake;
 mod bvh;
 mod lightmap;
-mod occlusion;
 mod realtime;
 mod sky;

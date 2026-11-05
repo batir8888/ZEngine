@@ -466,8 +466,6 @@ pub enum AssetType {
     RenderTexture,
     /// .lighting: the baked lighting of a scene (zengine-gi `LightingData`).
     LightingData,
-    /// .occlusion: the baked occlusion culling of a scene (zengine-gi `OcclusionData`).
-    OcclusionData,
     /// .vfx: a visual effect graph (GPU particles; zengine-render `vfx`).
     VisualEffect,
 }
@@ -493,7 +491,6 @@ impl AssetType {
             ScriptableObject => "ScriptableObject",
             RenderTexture => "Render Texture",
             LightingData => "Lighting Data",
-            OcclusionData => "Occlusion Data",
             VisualEffect => "Visual Effect",
             Audio => "Audio",
             Text => "Text",
@@ -534,7 +531,6 @@ impl AssetType {
             ".asset" => ScriptableObject,
             ".rendertexture" => RenderTexture,
             ".lighting" => LightingData,
-            ".occlusion" => OcclusionData,
             ".vfx" => VisualEffect,
             ".wav" | ".ogg" | ".mp3" => Audio,
             ".txt" | ".json" | ".md" => Text,

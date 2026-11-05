@@ -41,6 +41,7 @@ mod instance_cull;
 mod light_clusters;
 mod lightmaps;
 mod lights2d;
+pub(crate) mod occlusion;
 mod probes;
 mod streaming;
 mod vt;
@@ -138,7 +139,7 @@ pub struct ViewParams<'a> {
     pub history: u64,
     /// Only objects with all of these static flags are drawn (0: every object); baked reflection probes.
     pub static_flags: i32,
-    /// Baked occlusion culling: static objects not visible from the camera's cell are not drawn.
+    /// Occlusion culling on the GPU: objects hidden behind what the view draws are not drawn ([`occlusion`]).
     pub occlusion_culling: bool,
 }
 
@@ -371,7 +372,32 @@ struct Prepared {
     /// Stencil reference value (pipelines with a stencil test).
     stencil: u32,
     /// Draw with these indirect arguments (written by a compute pass) instead of `count` and `instances`.
-    indirect: Option<wgpu::Buffer>,
+    indirect: Option<Indirect>,
+}
+
+/// Indirect arguments of a draw.
+#[derive(Clone)]
+struct Indirect {
+    args: wgpu::Buffer,
+    offset: u64,
+    step: Step,
+}
+
+/// When a main pass split by occlusion culling makes an indirect draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// In its place.
+    One,
+    /// In both parts of the pass, from this record and from the next.
+    Both,
+    /// In the second part of the pass.
+    Late,
+}
+
+impl Indirect {
+    fn at_start(args: wgpu::Buffer) -> Self {
+        Self { args, offset: 0, step: Step::One }
+    }
 }
 
 /// Timestamp writes of a timed pass (see `Renderer::pass_timing`).
@@ -390,9 +416,15 @@ struct Section {
 }
 
 /// [`replay`] with timestamps written around each section (`timers` can time inside passes).
-fn replay_sections(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], sections: &[Section], timers: &mut GpuTimers) {
-    let mut at = 0;
-    for s in sections {
+fn replay_sections(
+    pass: &mut wgpu::RenderPass<'_>,
+    draws: &[Prepared],
+    start: usize,
+    sections: &[Section],
+    timers: &mut GpuTimers,
+) {
+    let mut at = start;
+    for s in sections.iter().filter(|s| s.range.start >= start) {
         if s.range.is_empty() {
             continue;
         }
@@ -476,11 +508,24 @@ const ENCODER_THREAD_MIN_DRAWS: usize = 64;
 const REPLAY_SLOTS: usize = 4;
 
 fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
+    replay_step(pass, draws, false);
+}
+
+/// The second part of a main pass split by occlusion culling: of `draws`, those that the culling decides.
+fn replay_late(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
+    replay_step(pass, draws, true);
+}
+
+fn replay_step(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], late: bool) {
     let mut stencil = 0;
     // What the pass has bound: wgpu encodes every call, and sorted draws repeat most of them.
     let mut last: Option<&Prepared> = None;
     let mut slots: [Option<(&wgpu::Buffer, u64)>; REPLAY_SLOTS] = [None; REPLAY_SLOTS];
     for d in draws {
+        let step = d.indirect.as_ref().map(|i| i.step);
+        if if late { !matches!(step, Some(Step::Both | Step::Late)) } else { step == Some(Step::Late) } {
+            continue;
+        }
         if last.is_none_or(|l| l.pipeline != d.pipeline) {
             pass.set_pipeline(&d.pipeline);
         }
@@ -508,7 +553,8 @@ fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 }
                 match &d.indirect {
-                    Some(args) => pass.draw_indexed_indirect(args, 0),
+                    Some(i) => pass
+                        .draw_indexed_indirect(&i.args, i.offset + if late && i.step == Step::Both { 20 } else { 0 }),
                     None => pass.draw_indexed(0..d.count, 0, d.instances.clone()),
                 }
             }
@@ -834,12 +880,8 @@ pub struct Renderer {
     shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
     lightmaps: lightmaps::LightmapState,
-    /// Baked occlusion culling of the scene drawn last: the data and each occludee's index.
-    occlusion: Option<(Arc<zengine_gi::OcclusionData>, OccludeeIndex)>,
+    occlusion: occlusion::Occlusion,
 }
-
-/// Occludees of baked occlusion data by object: their bit in the cells' visibility sets.
-type OccludeeIndex = Arc<FastMap<ObjectId, usize>>;
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
 pub(crate) struct ComputeBinds {
@@ -1167,7 +1209,7 @@ impl Renderer {
             dynamic_gi: Default::default(),
             shadow_2d: None,
             lightmaps: Default::default(),
-            occlusion: None,
+            occlusion: occlusion::Occlusion::new(),
             gpu,
         })
     }
@@ -1854,7 +1896,7 @@ impl Renderer {
                 let g = &self.draws[rec].gpu;
                 draws.push(Prepared {
                     stencil: 0,
-                    indirect: Some(args),
+                    indirect: Some(Indirect::at_start(args)),
                     pipeline,
                     bind_group: bg.clone(),
                     offsets: offsets.clone(),
@@ -2084,7 +2126,7 @@ impl Renderer {
                     let g = &self.draws[rec].gpu;
                     draws.push(Prepared {
                         stencil: 0,
-                        indirect: Some(args),
+                        indirect: Some(Indirect::at_start(args)),
                         pipeline: pipeline.clone(),
                         bind_group: bind_group.clone(),
                         offsets: offsets.clone(),
@@ -2300,23 +2342,6 @@ impl Renderer {
         // Directional first, shadow-casting directional before the others.
         lights.sort_by_key(|l| (l.light_type != 0, !(l.light_type == 0 && l.shadows)));
         lights
-    }
-
-    /// The scene's occlusion data, its occludee indices and the cell around `pos` (None: no data, or outside it).
-    fn occlusion_cell(
-        &mut self,
-        db: &AssetDatabase,
-        scene: &Scene,
-        pos: Vec3,
-    ) -> Option<(Arc<zengine_gi::OcclusionData>, OccludeeIndex, usize)> {
-        let data = zengine_gi::occlusion::load(db, &scene.settings.occlusion_data)?;
-        if self.occlusion.as_ref().is_none_or(|(d, _)| !Arc::ptr_eq(d, &data)) {
-            let idx = Arc::new(data.occludees.iter().enumerate().map(|(i, &go)| (go, i)).collect());
-            self.occlusion = Some((data.clone(), idx));
-        }
-        let cell = data.cell_of(pos)?;
-        let (d, idx) = self.occlusion.as_ref()?;
-        Some((d.clone(), idx.clone(), cell))
     }
 
     /// Draws the scene from `vp` into `rt`.
@@ -2732,8 +2757,6 @@ impl Renderer {
         // Shader asset of each custom shader material, looked up once per frame.
         let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         frustum.cull(self.draws.bounds(), &mut self.cull_visible);
-        // Baked occlusion culling: the camera's cell and the occludees seen from it.
-        let occlusion = if vp.occlusion_culling { self.occlusion_cell(db, scene, vp.camera_pos) } else { None };
         // Mipmap streaming: the largest size on screen of the objects of each material, in pixels (the textures'
         // level is chosen from it).
         let mut cover: FastMap<usize, f32> = FastMap::default();
@@ -2741,11 +2764,7 @@ impl Renderer {
         let (proj_y, ortho, half_h) = (vp.proj.m[1][1].abs(), vp.proj.m[3][3] != 0.0, rt.height as f32 * 0.5);
         for &i in &self.frame_draws {
             let r = &self.draws[i];
-            if !self.cull_visible[i]
-                || occlusion
-                    .as_ref()
-                    .is_some_and(|(d, idx, cell)| idx.get(&r.go).is_some_and(|&k| !d.is_visible(*cell, k)))
-            {
+            if !self.cull_visible[i] {
                 self.stats.culled += r.instances.as_ref().map_or(1, |c| c.count as i32);
                 continue;
             }
@@ -2821,6 +2840,22 @@ impl Renderer {
 
         cpu_track("CPU.Items", items_start);
 
+        // Occlusion culling splits the main pass around the opaque objects before this one.
+        let mut unculled_from = usize::MAX;
+        if vp.occlusion_culling
+            && draw_mode == DrawMode::Shaded
+            && !self.opengl
+            && !self.capture.capturing
+            && self.gpu.has(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            && opaque.iter().chain(&transparent).fold(0, |sum, i| {
+                let r = &self.draws[i.rec];
+                sum + r.gpu.index_count as u64 / 3 * r.instances.as_ref().map_or(1, |c| c.count as u64)
+            }) >= self.occlusion.min_triangles
+        {
+            self.begin_occlusion(vp.history, rt, opaque.len() + transparent.len());
+            unculled_from = occlusion::unculled_from(opaque.iter().map(|i| i.shader.as_deref()));
+        }
+
         // Material constants and textures, once per material per view.
         let mut material_binds: FastMap<usize, MaterialBinds> = FastMap::default();
         let mut material = |this: &mut Self, db: &mut AssetDatabase, mat: &Arc<Material>| {
@@ -2890,6 +2925,8 @@ impl Renderer {
         };
 
         let overdraw = draw_mode == DrawMode::Overdraw;
+        // The draws of the opaque objects in `main`.
+        let mut opaque_range = 0..0;
         // One mesh draw (or an instanced run of `n` items starting at `items[at]`).
         let mut prepare = |this: &mut Self,
                            db: &mut AssetDatabase,
@@ -2956,7 +2993,7 @@ impl Renderer {
                 && draw_mode != DrawMode::Wireframe
             {
                 let run: SmallVec<[usize; 16]> = items[at..at + n].iter().map(|it| it.rec).collect();
-                if this.prepare_custom(db, shader, &it.mat, &run, main_format, &shared, out) {
+                if this.prepare_custom(db, shader, &it.mat, &run, main_format, &shared, transparent_pass, out) {
                     return;
                 }
             }
@@ -3066,12 +3103,17 @@ impl Renderer {
                 // A big batch: all its instances, culled on the GPU. The statistics count those of its visible chunks.
                 let recs = || items[at..at + n].iter().map(|it| it.rec);
                 let first = recs().next().expect("a run");
-                if let Some((visible, args)) = this.cull_instances(first, &view_proj) {
+                let culled = if this.occluding() {
+                    this.occlusion_batch(first, &view_proj)
+                } else {
+                    this.cull_instances(first, &view_proj).map(|(v, a)| (v, Indirect::at_start(a)))
+                };
+                if let Some((visible, indirect)) = culled {
                     let mut vbs = vbs.clone();
                     vbs.push((visible, 0));
                     out.push(Prepared {
                         stencil: 0,
-                        indirect: Some(args),
+                        indirect: Some(indirect),
                         pipeline,
                         bind_group,
                         offsets,
@@ -3091,6 +3133,32 @@ impl Renderer {
                 }
             }
             if chunked {
+                if this.occluding() {
+                    // Each chunk on its own: what is left of a run depends on the GPU.
+                    for it in &items[at..at + n] {
+                        let c = this.draws[it.rec].instances.as_ref().expect("chunk");
+                        let (buffer, first, count) = (c.buffer.clone(), c.first, c.count);
+                        let mut vbs = vbs.clone();
+                        vbs.push((buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64));
+                        out.push(Prepared {
+                            stencil: 0,
+                            indirect: this.occlusion_chunk(it.rec, gpu.index_count),
+                            pipeline: pipeline.clone(),
+                            bind_group: bind_group.clone(),
+                            offsets: offsets.clone(),
+                            vbs,
+                            ib: Some(gpu.ib.clone()),
+                            count: gpu.index_count,
+                            first: 0,
+                            instances: 0..count,
+                            scissor: None,
+                        });
+                        this.stats.draw_calls += 1;
+                        this.stats.objects += count as i32;
+                        this.stats.triangles += tris * count as i32;
+                    }
+                    return;
+                }
                 // Instance chunks: the runs of their batch's buffer.
                 let mut runs = Vec::new();
                 this.draws.chunk_runs(items[at..at + n].iter().map(|it| it.rec), &mut runs);
@@ -3117,7 +3185,11 @@ impl Renderer {
                 }
                 return;
             }
-            if instanced {
+            let (indirect, stream) =
+                this.occlusion_run(items[at..at + n].iter().map(|it| it.rec), gpu.index_count, transparent_pass);
+            if let Some(stream) = stream {
+                vbs.push(stream);
+            } else if instanced {
                 let inst: Vec<InstanceData> = (at..at + n)
                     .map(|k| {
                         let d = &this.draws[items[k].rec];
@@ -3128,7 +3200,7 @@ impl Renderer {
             }
             out.push(Prepared {
                 stencil: 0,
-                indirect: None,
+                indirect,
                 pipeline,
                 bind_group,
                 offsets,
@@ -3186,8 +3258,13 @@ impl Renderer {
                     && !this.is_lightmapped(rb.go)
             };
             let (start, first) = (std::time::Instant::now(), main.len());
+            let mut culled_end = None;
             let mut i = 0;
             while i < opaque.len() {
+                if i == unculled_from {
+                    culled_end = Some(main.len());
+                    self.occlusion.plain = true;
+                }
                 let mut n = 1;
                 while i + n < opaque.len() && same(self, &opaque[i], &opaque[i + n]) {
                     n += 1;
@@ -3196,6 +3273,8 @@ impl Renderer {
                 i += n;
             }
             sections.push(Section { track: "GPU.Opaque", range: first..main.len() });
+            opaque_range = first..culled_end.unwrap_or(main.len());
+            self.occlusion.plain = false;
             cpu_track("CPU.Opaque", start);
             if !transparent.is_empty() {
                 let (start, first) = (std::time::Instant::now(), main.len());
@@ -3609,8 +3688,11 @@ impl Renderer {
                 }
             }
             self.run_instance_culls(&mut enc);
-            let grabs = std::mem::take(&mut self.grab_points);
-            if grabs.is_empty() {
+            let split = self.occlusion_upload(&view_proj);
+            if split {
+                // Occlusion culling: first what was seen last frame, then what its depth does not hide.
+                self.occlusion_early(&mut enc);
+                let early = self.pass_timing("GPU.Main");
                 let attachments = [
                     Some(wgpu::RenderPassColorAttachment {
                         view: &main_view.view,
@@ -3623,6 +3705,46 @@ impl Renderer {
                     g_attachment(2, true),
                 ];
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("main early"),
+                    color_attachments: &attachments[..targets],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &rt.depth_target.view,
+                        depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: Some(wgpu::Operations { load: stencil_load, store: wgpu::StoreOp::Store }),
+                    }),
+                    timestamp_writes: timestamp_writes(&early),
+                    ..Default::default()
+                });
+                let early_draws = &main[..opaque_range.end];
+                if self.timers.inside_passes() {
+                    let track = [Section { track: "GPU.Opaque", range: opaque_range.clone() }];
+                    replay_sections(&mut pass, early_draws, 0, &track, &mut self.timers);
+                } else {
+                    replay(&mut pass, early_draws);
+                }
+                drop(pass);
+                self.occlusion_late(&mut enc);
+            }
+            // What the pass goes on with: all of it, or what the first part left.
+            let (color_load, depth_load, stencil_load, rest) = if split {
+                (wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::LoadOp::Load, opaque_range.end)
+            } else {
+                (color_load, depth_load, stencil_load, 0)
+            };
+            let grabs = std::mem::take(&mut self.grab_points);
+            if grabs.is_empty() {
+                let attachments = [
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &main_view.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: color_load, store: wgpu::StoreOp::Store },
+                    }),
+                    g_attachment(0, !split),
+                    g_attachment(1, !split),
+                    g_attachment(2, !split),
+                ];
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("main"),
                     color_attachments: &attachments[..targets],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -3633,15 +3755,18 @@ impl Renderer {
                     timestamp_writes: timestamp_writes(&timing),
                     ..Default::default()
                 });
+                if split {
+                    replay_late(&mut pass, &main[opaque_range.clone()]);
+                }
                 if self.timers.inside_passes() {
-                    replay_sections(&mut pass, &main, &sections, &mut self.timers);
+                    replay_sections(&mut pass, &main, rest, &sections, &mut self.timers);
                 } else {
-                    replay(&mut pass, &main);
+                    replay(&mut pass, &main[rest..]);
                 }
             } else {
                 // GrabPass: the main pass stops before each grab, the target is copied into the grab texture, and the
                 // pass goes on from what it holds.
-                let mut start = 0;
+                let mut start = rest;
                 for k in 0..=grabs.len() {
                     let end = grabs.get(k).map_or(main.len(), |g| g.0.min(main.len()));
                     let first = k == 0;
@@ -3656,9 +3781,9 @@ impl Renderer {
                                 store: wgpu::StoreOp::Store,
                             },
                         }),
-                        g_attachment(0, first),
-                        g_attachment(1, first),
-                        g_attachment(2, first),
+                        g_attachment(0, first && !split),
+                        g_attachment(1, first && !split),
+                        g_attachment(2, first && !split),
                     ];
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("main"),
@@ -3674,6 +3799,9 @@ impl Renderer {
                         timestamp_writes: if first { timestamp_writes(&timing) } else { None },
                         ..Default::default()
                     });
+                    if first && split {
+                        replay_late(&mut pass, &main[opaque_range.clone()]);
+                    }
                     replay(&mut pass, &main[start..end]);
                     drop(pass);
                     if let Some((_, name)) = grabs.get(k)
@@ -3753,6 +3881,7 @@ impl Renderer {
         self.custom_frame.clear(); // its constants live until the submit
         let submit_start = std::time::Instant::now();
         self.submit(enc);
+        self.end_occlusion(rt);
         cpu_track("CPU.Submit", submit_start);
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
@@ -4283,6 +4412,7 @@ impl Renderer {
         run: &[usize],
         color: wgpu::TextureFormat,
         shared: &dyn Fn(Binds) -> Binds,
+        transparent: bool,
         out: &mut Vec<Prepared>,
     ) -> bool {
         let rec = run[0];
@@ -4291,8 +4421,18 @@ impl Renderer {
         let Some(cm) = self.frame_custom_material(db, s, mat, rec, Some(color), instanced) else { return false };
         let (gpu, tris) = (self.draws[rec].gpu.clone(), (self.draws[rec].mesh.indices.len() / 3) as i32);
         let mut vbs: SmallVec<[(wgpu::Buffer, u64); 3]> = smallvec![(gpu.vb.clone(), 0)];
+        // Culled only when its order and depth state do not matter.
+        let (indirect, stream) = if s.occludable(transparent) {
+            self.occlusion_run(run.iter().copied(), gpu.index_count, transparent)
+        } else {
+            (None, None)
+        };
         let (obj_ref, props_ref, own_textures) = if instanced {
-            vbs.push(self.push_instances(run));
+            let stream = match stream {
+                Some(stream) => stream,
+                None => self.push_instances(run),
+            };
+            vbs.push(stream);
             (self.push_run_object(rec), cm.props, None)
         } else {
             self.custom_object(db, s, mat, rec, &cm)
@@ -4322,7 +4462,7 @@ impl Renderer {
             let (bind_group, offsets) = self.bind(&cp.program, &binds);
             out.push(Prepared {
                 stencil: *stencil,
-                indirect: None,
+                indirect: indirect.clone(),
                 pipeline: pipeline.clone(),
                 bind_group,
                 offsets,
