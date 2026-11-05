@@ -299,6 +299,7 @@ struct Programs {
     mesh_inst_gi: Arc<Program>,
     skinned_gi: Arc<Program>,
     mesh_lm_gi: Arc<Program>,
+    gi_depth: Arc<Program>,
     gi_trace: Arc<Program>,
     gi_temporal: Arc<Program>,
     gi_spatial: Arc<Program>,
@@ -933,6 +934,7 @@ struct PostTargets {
     // Screen-space global illumination: the main pass's targets, the traced and filtered results, the corrected image.
     gi_indirect: Option<PostTarget>,
     gi_diffuse: Option<PostTarget>,
+    gi_depth: Option<PostTarget>,
     gi_trace: [Option<PostTarget>; 2],
     gi_filter: [Option<PostTarget>; 2],
     gi_resolved: Option<PostTarget>,
@@ -1015,7 +1017,7 @@ fn ensure_target(
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 36] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 37] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -1044,6 +1046,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 36] = [
     ("PSEncode", Stage::Fragment),
     ("PSDecode", Stage::Fragment),
     ("PSSsr", Stage::Fragment),
+    ("PSGiDepth", Stage::Fragment),
     ("PSGiTrace", Stage::Fragment),
     ("PSGiTemporal", Stage::Fragment),
     ("PSGiSpatial", Stage::Fragment),
@@ -1110,6 +1113,7 @@ impl Renderer {
             encode: prog_with("Encode", "VSFull", Some("PSEncode"), &post)?,
             decode: prog_with("Decode", "VSFull", Some("PSDecode"), &post)?,
             ssr: prog_with("Post SSR", "VSFull", Some("PSSsr"), &post)?,
+            gi_depth: prog_with("Global illumination: depth", "VSFull", Some("PSGiDepth"), &post)?,
             gi_trace: prog_with("Global illumination: trace", "VSFull", Some("PSGiTrace"), &post)?,
             gi_temporal: prog_with("Global illumination: temporal", "VSFull", Some("PSGiTemporal"), &post)?,
             gi_spatial: prog_with("Global illumination: spatial", "VSFull", Some("PSGiSpatial"), &post)?,
@@ -4944,6 +4948,18 @@ impl Renderer {
         let trace = [ensure_post(&device, trace_a, w, h), ensure_post(&device, trace_b, w, h)];
         let p = constants(self, 1.0);
         let c = self.push_cb(&p);
+        // The rays step over depth and normals gathered at the trace's size: a quarter of the memory to read.
+        let march = ensure_post(&device, &mut self.post.gi_depth, w, h);
+        let program = self.programs.gi_depth.clone();
+        self.post_pass_with(
+            enc,
+            &program,
+            &[&march],
+            HDR_FORMAT,
+            c,
+            &[None, None, Some(&depth), None, None, Some(gbuffer), Some(&gi.diffuse)],
+            Binds::default(),
+        );
         let program = self.programs.gi_trace.clone();
         self.post_pass_with(
             enc,
@@ -4951,7 +4967,7 @@ impl Renderer {
             &[&trace[0], &trace[1]],
             HDR_FORMAT,
             c,
-            &[Some(hdr), None, Some(&depth), None, Some(&gi.indirect), Some(gbuffer), Some(&gi.diffuse)],
+            &[Some(hdr), Some(&march), Some(&depth), None, Some(&gi.indirect), Some(gbuffer), Some(&gi.diffuse)],
             Binds::default(),
         );
         if post.ssrtgi_denoise {

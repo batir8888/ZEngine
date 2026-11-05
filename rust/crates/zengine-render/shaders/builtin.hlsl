@@ -509,6 +509,7 @@ Texture2D giHistBTex : register(t4);     // temporal: surface of the last frame
 Texture2D giResultTex : register(t1);    // resolve: the filtered gi
 Texture2D giSurfaceTex : register(t3);   // resolve: the filtered surface
 Texture2D giIndirectTex : register(t4);  // resolve: the main pass's `indirect` target
+Texture2D giMarchTex : register(t1);     // trace: PSGiDepth
 struct GiTargets { float4 gi : SV_Target0; float4 surface : SV_Target1; };
 
 float ViewDepth(float d) { return p11.z > 0.5 ? (d - p11.y) / p11.x : p11.y / (d - p11.x); }
@@ -534,6 +535,18 @@ float3 GiDecodeBent(float2 e) {
     float3 right, up;
     GiViewAxes(right, up);
     return normalize(right * e.x + up * e.y - p8.xyz * sqrt(max(1.0 - dot(e, e), 0.0)));
+}
+
+// What the steps of the trace test, at its size, in one load where they took three at full size: the view depth as a
+// whole and a fraction (exact in half floats), negative where the main pass left no surface for the trace, 0 for the
+// sky; the encoded normal.
+float4 PSGiDepth(FsOut i) : SV_Target {
+    int3 pixel = int3(i.uv * p9.xy, 0);
+    float d = depthTex.Load(pixel).r;
+    if (d >= 0.99999) return 0;
+    float z = ViewDepth(d);
+    float whole = floor(z), sign = GiHasSurface(giDiffuseTex.Load(pixel).a, z) ? 1.0 : -1.0;
+    return float4(whole * sign, (z - whole) * sign, extraTex.Load(pixel).xy);
 }
 
 GiTargets PSGiTrace(FsOut i) {
@@ -581,14 +594,13 @@ GiTargets PSGiTrace(FsOut i) {
                 float4 c = clipStart + clipDir * rt;
                 float2 uv = c.xy / max(c.w, 1e-4) * float2(0.5, -0.5) + 0.5;
                 if (c.w <= 1e-4 || any(uv < 0.0) || any(uv > 1.0)) break;
-                float sd = SceneDepth(uv);
-                float behind = zStart + zDir * rt - ViewDepth(sd);
-                if (sd < 0.99999 && behind > 0.0 && behind < max(p12.y, (rt - prevT) * 1.5)) {
+                float4 m = giMarchTex.Load(int3(clamp(uv, 0.0, 0.9999) * p14.xy, 0));
+                float sz = m.x + m.y;
+                float behind = zStart + zDir * rt - abs(sz);
+                if (sz != 0.0 && behind > 0.0 && behind < max(p12.y, (rt - prevT) * 1.5)) {
                     // Only what faces the ray stops it. The rest is the ray's own surface seen at a grazing angle,
                     // or the ray having passed behind something.
-                    int3 at = int3(clamp(uv, 0.0, 0.9999) * p9.xy, 0);
-                    if (!GiHasSurface(giDiffuseTex.Load(at).a, ViewDepth(sd))
-                        || dot(DecodeNormal(extraTex.Load(at).xy), dir) < 0.0) {
+                    if (sz < 0.0 || dot(DecodeNormal(m.zw), dir) < 0.0) {
                         hitT = rt;
                         hitUv = uv;
                         break;
