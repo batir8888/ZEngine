@@ -185,6 +185,24 @@ pub fn precompile_with(
                     jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), true));
                     jobs.push((source.clone(), p.vertex_entry.clone(), Stage::Vertex, defines.clone(), false));
                     jobs.push((source, p.fragment_entry.clone(), Stage::Fragment, defines, false));
+                    // The fragment stage with the g-buffer targets of the main pass (SSR, then SSR and SSGI).
+                    if custom::takes_gbuffer(p) {
+                        for targets in [&[custom::GBUFFER_TARGETS][..], &[custom::GBUFFER_TARGETS, custom::GI_TARGETS]]
+                        {
+                            let with: Vec<String> =
+                                set.iter().cloned().chain(targets.iter().map(|k| (*k).to_owned())).collect();
+                            match custom::fragment_input(db, &s, pass, &with) {
+                                Ok(Some((source, entry, defines))) => {
+                                    jobs.push((Arc::new(source), entry, Stage::Fragment, defines, false))
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    report.errors.push(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 if ok {
                     shipped.push(keywords);

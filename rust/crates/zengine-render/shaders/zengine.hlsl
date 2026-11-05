@@ -577,6 +577,21 @@ void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float 
     spec += radiance * NdL * F * (D * vis * ZENGINE_PI);   // PI: lights are specified as radiance, not irradiance
 }
 
+// Octahedral normal encoding (two 0..1 values) for the g-buffer.
+float2 ZEngineOctWrap(float2 v) { return (1.0 - abs(v.yx)) * select(v.xy >= 0.0, 1.0, -1.0); }
+float2 ZEngineEncodeNormal(float3 n) {
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    n.xy = n.z >= 0.0 ? n.xy : ZEngineOctWrap(n.xy);
+    return n.xy * 0.5 + 0.5;
+}
+
+#ifdef ZENGINE_GBUFFER_TARGETS
+// The surface ZEnginePBRParts lit in a custom shader's fragment, for its g-buffer targets (ZEngineSurfaceTargets).
+static uint zengineSurfaceCalls = 0;
+static float3 zengineSurfaceN, zengineSurfacePos, zengineSurfaceDiffuse, zengineSurfaceIndirect;
+static float zengineSurfaceRoughness, zengineSurfaceF0, zengineSurfaceSpecShare;
+#endif
+
 // Lit colour of a surface: albedo (linear), metallic and perceptual roughness in 0..1, ambient occlusion, dielectric
 // reflectance scale (0.25 = 4%) and a world-space normal. Also the indirect light in it and the share of the
 // environment's reflection in that (screen-space global illumination corrects them afterwards).
@@ -600,6 +615,16 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     indirect = ambientDiffuse + ambientSpec;
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
     specShare = dot(ambientSpec, luma) / max(dot(indirect, luma), 1e-4);
+#ifdef ZENGINE_GBUFFER_TARGETS
+    zengineSurfaceCalls++;
+    zengineSurfaceN = N;
+    zengineSurfacePos = wpos;
+    zengineSurfaceDiffuse = albedo * (1.0 - metallic);
+    zengineSurfaceIndirect = indirect;
+    zengineSurfaceRoughness = roughness;
+    zengineSurfaceF0 = dot(F0, 1.0 / 3.0);
+    zengineSurfaceSpecShare = specShare;
+#endif
     return ambientDiffuse + albedo * (1.0 - metallic) * diffuse + spec + ambientSpec;
 }
 
@@ -625,4 +650,21 @@ float3 ZEngineLit(float3 albedo, float3 N, float3 wpos, float specular, float sh
 float3 ZEngineApplyFog(float3 color, float3 wpos) {
     return lerp(color, ToLinear(fogColor.rgb), FogFactor(length(cameraPos.xyz - wpos)));
 }
+
+#ifdef ZENGINE_GBUFFER_TARGETS
+// The g-buffer targets of the surface a custom shader's fragment lit, as the built-in materials write them: normal,
+// smoothness and reflectance (screen-space reflections), the indirect light in the colour and the diffuse albedo
+// with the view depth (screen-space global illumination). Nothing when the fragment lit no surface or several
+// (a blend of two: the indirect light of either is not what the colour holds).
+void ZEngineSurfaceTargets(out float4 gbuf, out float4 indirect, out float4 diffuse) {
+    gbuf = 0;
+    indirect = 0;
+    diffuse = 0;
+    if (zengineSurfaceCalls != 1) return;
+    float fog = FogFactor(length(cameraPos.xyz - zengineSurfacePos));
+    gbuf = float4(ZEngineEncodeNormal(zengineSurfaceN), (1.0 - zengineSurfaceRoughness) * (1.0 - fog), zengineSurfaceF0);
+    indirect = float4(zengineSurfaceIndirect * (1.0 - fog), zengineSurfaceSpecShare);
+    diffuse = float4(zengineSurfaceDiffuse * (1.0 - fog), dot(zengineSurfacePos - cameraPos.xyz, cameraFwd.xyz));
+}
+#endif
 #endif

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytemuck::Zeroable;
 use smallvec::{SmallVec, smallvec};
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
-use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info};
+use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info, log_warn};
 use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
@@ -4179,13 +4179,23 @@ impl Renderer {
         active: &[String],
     ) -> Option<Arc<CustomProgram>> {
         let key = custom::variant_key(shader_ref, self.shaders.stamp(db, shader_ref), pass, active);
+        let targets = active.iter().any(|k| k == custom::GBUFFER_TARGETS);
         if let Some(p) = self.custom.get(&key) {
             return p.clone();
         }
         let built = match custom::build(&self.gpu.device, db, s, pass, active) {
             Ok(p) => {
-                self.shader_errors.remove(&s.path);
+                if !targets {
+                    self.shader_errors.remove(&s.path);
+                }
                 Some(Arc::new(p))
+            }
+            // The g-buffer variants are optional: draws without one take the plain variant.
+            Err(e) if targets => {
+                if e != custom::NO_GBUFFER_VARIANT {
+                    log_warn!("Shader '{}' is drawn without its g-buffer targets:\n{e}", s.name);
+                }
+                None
             }
             Err(e) => {
                 log_error!("Shader '{}' failed to compile:\n{e}", s.name);
@@ -4239,8 +4249,21 @@ impl Renderer {
             if instanced {
                 active.push(custom::INSTANCING.into());
             }
-            let cp = self.custom_program(db, &mat.shader, s, i, &active)?;
             let p = &s.passes[i];
+            // Into the main pass: the variant that writes the surface's g-buffer targets where the pass has one.
+            let mut gbuffer = None;
+            if color.is_some() && self.gbuffer_pass && custom::takes_gbuffer(p) {
+                let mut with = active.clone();
+                with.push(custom::GBUFFER_TARGETS.into());
+                if self.gi_pass {
+                    with.push(custom::GI_TARGETS.into());
+                }
+                gbuffer = self.custom_program(db, &mat.shader, s, i, &with);
+            }
+            let cp = match gbuffer {
+                Some(cp) => cp,
+                None => self.custom_program(db, &mat.shader, s, i, &active)?,
+            };
             let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };
             let vertex = match cp.instance.filter(|_| instanced) {
                 Some(rows) => VertexKind::MeshMappedInstanced(cp.inputs, rows),
