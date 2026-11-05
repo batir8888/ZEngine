@@ -853,6 +853,24 @@ PartOut VSParticle(PartIn i) {
 }
 float4 PSParticle(PartOut i) : SV_Target { return albedoTex.Sample(samUI, i.uv) * i.col; }
 
+// Particle systems: one instance per particle, its quad turned to the camera here (BillboardCB: the camera's axes).
+cbuffer BillboardCB : register(b6) { float4 billboardRight; float4 billboardUp; };
+struct BillboardIn { float4 centre : POSITION; float4 col : COLOR0; float angle : TEXCOORD0; uint id : SV_VertexID; };
+PartOut VSParticleBillboard(BillboardIn i) {
+    // Triangles 0 1 2 and 0 2 3 of the corners (-x +y), (+x +y), (+x -y), (-x -y); centre.w is half the size.
+    uint k = i.id < 3 ? i.id : (i.id == 3 ? 0 : i.id - 2);
+    float2 s = float2(k == 1 || k == 2 ? 1.0 : -1.0, k < 2 ? 1.0 : -1.0);
+    float sn, cs;
+    sincos(i.angle, sn, cs);
+    float3 ax = (billboardRight.xyz * cs + billboardUp.xyz * sn) * i.centre.w;
+    float3 ay = (billboardUp.xyz * cs - billboardRight.xyz * sn) * i.centre.w;
+    PartOut o;
+    o.pos = mul(float4(i.centre.xyz + ax * s.x + ay * s.y, 1.0), viewProj);
+    o.uv = float2(0.5 + 0.5 * s.x, 0.5 - 0.5 * s.y);
+    o.col = i.col;
+    return o;
+}
+
 // ---- AMD FidelityFX Super Resolution 1 (FR-GFX-15): EASU upscaling and RCAS sharpening, after AMD's ffx_fsr1.h
 // (MIT licence). hdrTex (t0) is the source in perceptual (sRGB-encoded) values; p2.xy = source size / output size,
 // p2.zw = 1 / source size, p3.x = RCAS sharpness as exp2(-stops), p9.xy = source size in pixels.

@@ -278,6 +278,7 @@ struct Programs {
     sky: Arc<Program>,
     line: Arc<Program>,
     particle: Arc<Program>,
+    particle_billboard: Arc<Program>,
     /// Sprites and tiles lit by 2D lights.
     sprite: Arc<Program>,
     ui: Arc<Program>,
@@ -816,6 +817,8 @@ pub struct Renderer {
     ui_vertices: Vec<UiGpuVertex>,
     /// Scratch: the sprite pass's vertices.
     sprite_verts: Vec<SpriteVertex>,
+    /// The particles of one system, reused from frame to frame.
+    particle_instances: Vec<cb::ParticleInstance>,
     /// Sprite textures by SpriteRenderer component: (asset resolve epoch, component -> (reference, texture)).
     sprite_textures: (u64, FastMap<ObjectId, SpriteTexture>),
     /// Scratch: a bone palette.
@@ -1000,7 +1003,7 @@ fn ensure_target(
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 35] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 36] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -1008,6 +1011,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 35] = [
     ("VSSky", Stage::Vertex),
     ("VSLine", Stage::Vertex),
     ("VSParticle", Stage::Vertex),
+    ("VSParticleBillboard", Stage::Vertex),
     ("VSUI", Stage::Vertex),
     ("VSFull", Stage::Vertex),
     ("VSSprite", Stage::Vertex),
@@ -1076,6 +1080,7 @@ impl Renderer {
             sky: prog("Sky", "VSSky", Some("PSSky"))?,
             line: prog("Line", "VSLine", Some("PSLine"))?,
             particle: prog("Particle", "VSParticle", Some("PSParticle"))?,
+            particle_billboard: prog("Particle (billboards)", "VSParticleBillboard", Some("PSParticle"))?,
             // The 2D shadow maps are float textures read with Load.
             sprite: prog_with(
                 "Sprite (2D lights)",
@@ -1166,6 +1171,7 @@ impl Renderer {
             timers: GpuTimers::new(device, &gpu.queue),
             ui_vertices: Vec::new(),
             sprite_verts: Vec::new(),
+            particle_instances: Vec::new(),
             sprite_textures: (0, FastMap::default()),
             palette: Vec::new(),
             main_draws: Vec::new(),
@@ -3466,8 +3472,13 @@ impl Renderer {
         // ---- particles: billboards after all geometry, depth tested but not written
         let particles_start = std::time::Instant::now();
         if vp.particles {
-            let cam_right = Vec3::new(vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0]);
-            let cam_up = Vec3::new(vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1]);
+            // One instance per particle: the vertex shader turns its quad to the camera along these axes.
+            let billboard = cb::BillboardCb {
+                right: [vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0], 0.0],
+                up: [vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1], 0.0],
+            };
+            let mut billboard_ref = None;
+            let mut insts = std::mem::take(&mut self.particle_instances);
             let ids: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
             for id in ids {
                 let go = scene.component_owner(id).expect("live");
@@ -3482,8 +3493,8 @@ impl Renderer {
                 if sys.particles.is_empty() {
                     continue;
                 }
-                let mut verts = Vec::with_capacity(sys.particles.len() * 6);
-                for p in &sys.particles {
+                insts.clear();
+                insts.extend(sys.particles.iter().map(|p| {
                     let t = clamp(p.age / p.lifetime, 0.0, 1.0);
                     let c = Color::rgba(
                         lerp(p.color0.r, p.color1.r, t),
@@ -3492,27 +3503,19 @@ impl Renderer {
                         lerp(p.color0.a, p.color1.a, t),
                     );
                     let half = 0.5 * p.size * lerp(1.0, sys.size_end, t);
-                    let (cs, sn) = ((p.rotation * DEG2RAD).cos(), (p.rotation * DEG2RAD).sin());
-                    let ax = (cam_right * cs + cam_up * sn) * half;
-                    let ay = (cam_up * cs - cam_right * sn) * half;
                     let centre = if sys.world_space { p.position } else { world.transform_point(p.position) };
-                    let q = [centre - ax + ay, centre + ax + ay, centre + ax - ay, centre - ax - ay];
-                    const UV: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                    let rgb = [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b)];
-                    for k in [0, 1, 2, 0, 2, 3] {
-                        verts.push(SpriteVertex {
-                            pos: [q[k].x, q[k].y, q[k].z],
-                            uv: UV[k],
-                            color: [rgb[0], rgb[1], rgb[2], c.a],
-                        });
+                    cb::ParticleInstance {
+                        centre: [centre.x, centre.y, centre.z, half],
+                        color: [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b), c.a],
+                        angle: p.rotation * DEG2RAD,
                     }
-                }
+                }));
                 let (blend, tex_ref) =
                     (sys.blend, if sys.texture.is_empty() { "builtin:Soft".to_owned() } else { sys.texture.clone() });
                 let texture_name =
                     if sys.texture.is_empty() { "Soft (builtin)".to_owned() } else { sys.texture.clone() };
                 let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
-                let n = verts.len() as i32;
+                let n = insts.len() as i32 * 6;
                 if !self.capture.record(|| {
                     let b = if blend == 1 { "Additive" } else { "Alpha blend" };
                     let de = "Test, no write";
@@ -3535,14 +3538,20 @@ impl Renderer {
                     .load_texture(&tex_ref)
                     .and_then(|t| self.gpu_texture(&t))
                     .map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone());
-                let stream = self.push_stream(bytemuck::cast_slice(&verts));
-                let program = self.programs.particle.clone();
-                let mut key = PipelineKey::new(&program, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
+                let stream = self.push_stream(bytemuck::cast_slice(&insts));
+                let billboard_ref = *billboard_ref.get_or_insert_with(|| self.push_cb(&billboard));
+                let program = self.programs.particle_billboard.clone();
+                let mut key =
+                    PipelineKey::new(&program, VertexKind::ParticleInstance, Some(main_format), Some(DEPTH_FORMAT));
                 key.cull = None;
                 key.depth_mode = DepthMode::Test;
                 key.blend = if blend == 1 { Blend::Additive } else { Blend::Alpha };
                 let pipeline = self.pipeline(&program, &key);
-                let binds = Binds::default().cb(0, frame_ref).tex(0, &view).sam(2, &self.samplers.ui.clone());
+                let binds = Binds::default()
+                    .cb(0, frame_ref)
+                    .cb(6, billboard_ref)
+                    .tex(0, &view)
+                    .sam(2, &self.samplers.ui.clone());
                 let (bind_group, offsets) = self.bind(&program, &binds);
                 main.push(Prepared {
                     stencil: 0,
@@ -3552,13 +3561,14 @@ impl Renderer {
                     offsets,
                     vbs: smallvec![stream],
                     ib: None,
-                    count: verts.len() as u32,
+                    count: 6,
                     first: 0,
-                    instances: 0..1,
+                    instances: 0..insts.len() as u32,
                     scissor: None,
                 });
                 self.stats.draw_calls += 1;
             }
+            self.particle_instances = insts;
         }
 
         // ---- visual effects (simulated by update_effects, once per frame)
