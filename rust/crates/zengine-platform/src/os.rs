@@ -64,6 +64,33 @@ pub fn tick_count_ms() -> u64 {
     START.elapsed().as_millis() as u64
 }
 
+/// Keeps Windows from running this process in its power-saving mode (EcoQoS: efficiency cores, low clocks), which it
+/// otherwise picks for windows that are not in the foreground or are hidden. Games and benchmarks ask for it.
+#[cfg(windows)]
+pub fn disable_power_throttling() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0, // controlled and off
+    };
+    // SAFETY: a valid pseudo handle and a state of the size passed.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn disable_power_throttling() {}
+
 /// Identifier of this process.
 pub fn process_id() -> u32 {
     std::process::id()
