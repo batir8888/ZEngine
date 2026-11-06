@@ -244,22 +244,94 @@ const UI_ENCODE: u32 = 256;
 /// texture slot of its batch, so batches with different textures and clips share a draw.
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
-struct UiGpuVertex {
-    pos: [f32; 2],
-    uv: [f32; 2],
-    color: [f32; 4],
-    clip: [f32; 4],
-    slot: u32,
+pub struct UiGpuVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub clip: [f32; 4],
+    pub slot: u32,
 }
 
 /// Consecutive UI batches merged into one draw: vertices `first..first + count` of the batched stream.
-struct UiDraw {
-    first: u32,
-    count: u32,
-    /// The draw's textures, by slot.
-    views: Vec<View>,
-    /// Texture names of the merged batches (frame debugger).
-    names: Vec<String>,
+pub struct UiDraw<V> {
+    pub first: u32,
+    pub count: u32,
+    /// The draw's textures, by slot (`uiTex0..7`).
+    pub views: Vec<V>,
+    /// Ids of `views`.
+    ids: Vec<u64>,
+    /// The batches it covers, those [`ui_clip`] skips included.
+    pub batches: std::ops::Range<usize>,
+}
+
+/// The clip rectangle of a UI batch in target pixels (`width` x `height`), `None` for a batch that draws nothing
+/// (empty, outside the vertices or clipped away).
+fn ui_clip(data: &UiDrawData, b: &UiBatch, width: u32, height: u32) -> Option<[u32; 4]> {
+    let end = (b.first as usize).saturating_add(b.count as usize);
+    if b.count == 0 || end > data.vertices.len() {
+        return None;
+    }
+    let (sx, sy) = (width as f32 / data.width.max(1) as f32, height as f32 / data.height.max(1) as f32);
+    let rect = match b.clip {
+        Some(c) => [
+            ((c[0] * sx).floor().max(0.0) as u32).min(width),
+            ((c[1] * sy).floor().max(0.0) as u32).min(height),
+            ((c[2] * sx).ceil().max(0.0) as u32).min(width),
+            ((c[3] * sy).ceil().max(0.0) as u32).min(height),
+        ],
+        None => [0, 0, width, height],
+    };
+    (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
+}
+
+/// Merges consecutive UI batches into as few draws as the texture slots allow (painter's order is kept): a batch's
+/// texture and clip rectangle travel with its vertices instead of splitting the draw. The vertices go to `verts`
+/// (cleared first). `view_of` gives a batch's texture: the view, its id and whether it reads decoded
+/// ([`View::decoded`]), which a target that is not sRGB (`srgb_target`) gets encoded. Backend-neutral: the
+/// renderer passes its views, other backends (tests of `d3d12`) their own.
+pub fn merge_ui_batches<V>(
+    data: &UiDrawData,
+    width: u32,
+    height: u32,
+    srgb_target: bool,
+    mut view_of: impl FnMut(&UiBatch) -> Option<(V, u64, bool)>,
+    verts: &mut Vec<UiGpuVertex>,
+) -> Vec<UiDraw<V>> {
+    verts.clear();
+    let mut merged: Vec<UiDraw<V>> = Vec::new();
+    for (i, b) in data.batches.iter().enumerate() {
+        let Some([x0, y0, x1, y1]) = ui_clip(data, b, width, height) else { continue };
+        let view = view_of(b);
+        let encode = !srgb_target && view.as_ref().is_some_and(|v| v.2);
+        let fits = |d: &UiDraw<V>| view.as_ref().is_none_or(|v| d.ids.len() < UI_TEXTURE_SLOTS || d.ids.contains(&v.1));
+        if !merged.last().is_some_and(fits) {
+            let first = verts.len() as u32;
+            merged.push(UiDraw { first, count: 0, views: Vec::new(), ids: Vec::new(), batches: i..i });
+        }
+        let d = merged.last_mut().expect("draw");
+        let slot = match view {
+            Some((v, id, _)) => match d.ids.iter().position(|x| *x == id) {
+                Some(i) => i as u32,
+                None => {
+                    d.views.push(v);
+                    d.ids.push(id);
+                    d.ids.len() as u32 - 1
+                }
+            },
+            None => UI_SOLID,
+        } | if encode { UI_ENCODE } else { 0 };
+        d.count += b.count;
+        d.batches.end = i + 1;
+        let clip = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+        verts.extend(data.vertices[b.first as usize..][..b.count as usize].iter().map(|v| UiGpuVertex {
+            pos: v.pos,
+            uv: v.uv,
+            color: v.color,
+            clip,
+            slot,
+        }));
+    }
+    merged
 }
 
 /// The built-in programs.
@@ -5374,74 +5446,25 @@ impl Renderer {
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui") });
         let screen = [data.width.max(1) as f32, data.height.max(1) as f32, 0.0, 0.0];
         let screen_ref = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&screen), 0);
-        let (sx, sy) = (width as f32 / data.width.max(1) as f32, height as f32 / data.height.max(1) as f32);
-        // Merge consecutive batches into as few draws as the texture slots allow (painter's order is kept): a
-        // batch's texture and clip rectangle travel with its vertices instead of splitting the draw.
         let mut verts = std::mem::take(&mut self.ui_vertices);
-        verts.clear();
-        let mut merged: Vec<UiDraw> = Vec::new();
-        // Texture names only for a captured frame (frame debugger).
-        let capturing = count_stats && self.capture.capturing;
-        for b in &data.batches {
-            let end = (b.first as usize).saturating_add(b.count as usize);
-            if b.count == 0 || end > data.vertices.len() {
-                continue;
-            }
-            let [x0, y0, x1, y1] = match b.clip {
-                Some(c) => [
-                    ((c[0] * sx).floor().max(0.0) as u32).min(width),
-                    ((c[1] * sy).floor().max(0.0) as u32).min(height),
-                    ((c[2] * sx).ceil().max(0.0) as u32).min(width),
-                    ((c[3] * sy).ceil().max(0.0) as u32).min(height),
-                ],
-                None => [0, 0, width, height],
-            };
-            if x1 <= x0 || y1 <= y0 {
-                continue;
-            }
-            let view = match (&b.view, &b.texture) {
-                (Some(v), _) => Some(v.clone()),
-                (None, Some(t)) => self.gpu_texture(t).map(|g| g.view.clone()),
-                _ => None,
-            };
-            let encode = !format.is_srgb() && view.as_ref().is_some_and(|v| v.decoded);
-            let fits = |d: &UiDraw| {
-                view.as_ref().is_none_or(|v| d.views.len() < UI_TEXTURE_SLOTS || d.views.iter().any(|x| x.id == v.id))
-            };
-            if !merged.last().is_some_and(fits) {
-                merged.push(UiDraw { first: verts.len() as u32, count: 0, views: Vec::new(), names: Vec::new() });
-            }
-            let d = merged.last_mut().expect("draw");
-            let slot = match view {
-                Some(v) => match d.views.iter().position(|x| x.id == v.id) {
-                    Some(i) => i as u32,
-                    None => {
-                        d.views.push(v);
-                        d.views.len() as u32 - 1
-                    }
-                },
-                None => UI_SOLID,
-            } | if encode { UI_ENCODE } else { 0 };
-            if capturing {
-                let name = match (&b.view, &b.texture) {
-                    (Some(_), _) => "render target",
-                    (None, Some(t)) => t.name.as_str(),
-                    _ => "untextured",
+        let merged = merge_ui_batches(
+            data,
+            width,
+            height,
+            format.is_srgb(),
+            |b| {
+                let view = match (&b.view, &b.texture) {
+                    (Some(v), _) => Some(v.clone()),
+                    (None, Some(t)) => self.gpu_texture(t).map(|g| g.view.clone()),
+                    _ => None,
                 };
-                if !d.names.iter().any(|n| n == name) {
-                    d.names.push(name.to_owned());
-                }
-            }
-            d.count += b.count;
-            let clip = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
-            verts.extend(data.vertices[b.first as usize..end].iter().map(|v| UiGpuVertex {
-                pos: v.pos,
-                uv: v.uv,
-                color: v.color,
-                clip,
-                slot,
-            }));
-        }
+                view.map(|v| {
+                    let (id, decoded) = (v.id, v.decoded);
+                    (v, id, decoded)
+                })
+            },
+            &mut verts,
+        );
         let stream = self.push_stream(bytemuck::cast_slice(&verts));
         self.ui_vertices = verts;
         let program = self.programs.ui.clone();
@@ -5456,9 +5479,21 @@ impl Renderer {
             if count_stats
                 && !self.capture.record(|| {
                     let (t, v) = (d.count as i32 / 3, d.count as i32);
+                    // Texture names of the merged batches.
+                    let mut names: Vec<&str> = Vec::new();
+                    for b in &data.batches[d.batches.clone()] {
+                        let name = match (&b.view, &b.texture) {
+                            (Some(_), _) => "render target",
+                            (None, Some(t)) => t.name.as_str(),
+                            _ => "untextured",
+                        };
+                        if ui_clip(data, b, width, height).is_some() && !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
                     FrameEvent::new(
                         "UI",
-                        &d.names.join(", "),
+                        &names.join(", "),
                         "UI quads",
                         "",
                         "UI",
