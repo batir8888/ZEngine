@@ -4,20 +4,31 @@
 //! so the info queue would hold the messages of wgpu's DX12 devices of other tests, and turning the debug layer on
 //! removes a device created before.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zengine_render::d3d12::{Bind, Device};
-use zengine_render::dxc::{Stage, compile_dxil_stage};
+use zengine_assets::Texture;
+use zengine_render::d3d12::{self, Bind, Device};
+use zengine_render::dxc::{self, Stage, compile_dxil_stage};
+use zengine_render::program::input_semantics;
+use zengine_render::renderer::BUILTIN_STAGES;
 use zengine_render::rhi::{
     Address, BlendComponent, BlendFactor, BlendOp, BlendState, BufferRange, BufferUsage, ColorTarget, Compare, Cull,
     DepthState, Filter, Format, PipelineDesc, SamplerDesc, StencilOp, StencilState, TextureDesc, Topology, Usage,
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
+use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
+use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
 
 /// True in the process of its own; elsewhere runs `test` (the full name) there and checks it passed.
 fn alone(test: &str) -> bool {
+    alone_with(test, &[])
+}
+
+/// [`alone`] with environment variables for the test's own process.
+fn alone_with(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
     if std::env::var_os(ALONE).is_some() {
         return true;
     }
@@ -26,11 +37,12 @@ fn alone(test: &str) -> bool {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(ALONE, "1")
+        .envs(env.iter().copied())
         .stdout(out.try_clone().unwrap())
         .stderr(out)
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(300);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -629,6 +641,436 @@ fn copies_textures_and_buffers() {
     device.submit(list).unwrap();
     assert_eq!(device.read_back(&b).unwrap(), [0, 0, 255, 255].repeat(4));
     assert_eq!(device.read_buffer(&readback).unwrap(), u32s(&[6, 5]));
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// The built-in programs of `Renderer::new`: vertex and pixel entry points.
+const BUILTIN_PROGRAMS: [(&str, Option<&str>); 41] = [
+    ("VSMesh", Some("PSMesh")),
+    ("VSMeshInst", Some("PSMesh")),
+    ("VSSkinned", Some("PSMesh")),
+    ("VSMesh", Some("PSMeshG")),
+    ("VSMeshInst", Some("PSMeshG")),
+    ("VSSkinned", Some("PSMeshG")),
+    ("VSMeshLM", Some("PSMesh")),
+    ("VSMeshLM", Some("PSMeshG")),
+    ("VSMesh", Some("PSMeshGI")),
+    ("VSMeshInst", Some("PSMeshGI")),
+    ("VSSkinned", Some("PSMeshGI")),
+    ("VSMeshLM", Some("PSMeshGI")),
+    ("VSSkinned", None),
+    ("VSMeshInst", None),
+    ("VSMeshInst", Some("PSShadowCutout")),
+    ("VSSkinned", Some("PSShadowCutout")),
+    ("VSSky", Some("PSSky")),
+    ("VSLine", Some("PSLine")),
+    ("VSParticle", Some("PSParticle")),
+    ("VSParticleBillboard", Some("PSParticle")),
+    ("VSSprite", Some("PSSprite")),
+    ("VSUI", Some("PSUI")),
+    ("VSFull", Some("PSBright")),
+    ("VSFull", Some("PSBlur")),
+    ("VSFull", Some("PSSsao")),
+    ("VSFull", Some("PSExposure")),
+    ("VSFull", Some("PSComposite")),
+    ("VSFull", Some("PSCopy")),
+    ("VSFull", Some("PSEncode")),
+    ("VSFull", Some("PSDecode")),
+    ("VSFull", Some("PSSsr")),
+    ("VSFull", Some("PSGiDepth")),
+    ("VSFull", Some("PSGiTrace")),
+    ("VSFull", Some("PSGiTemporal")),
+    ("VSFull", Some("PSGiSpatial")),
+    ("VSFull", Some("PSGiResolve")),
+    ("VSFull", Some("PSEasu")),
+    ("VSFull", Some("PSRcas")),
+    ("VSFull", Some("PSFxaa")),
+    ("VSMesh", None),
+    ("VSMeshLM", None),
+];
+
+/// One stage compiled both ways: DXIL with DXC's listing, and naga's view of the SPIR-V.
+struct BuiltStage {
+    dxil: Vec<u8>,
+    listing: String,
+    module: naga::Module,
+    semantics: Vec<(String, u32)>,
+}
+
+fn build_both(source: &str, entry: &str, stage: Stage) -> Result<BuiltStage, String> {
+    let (dxil, listing) = dxc::compile_dxil_stage_listed(source, entry, stage, &[])?;
+    let words = dxc::compile(source, entry, stage, &[])?;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+    let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{entry}: {e}"))?;
+    let semantics = if stage == Stage::Vertex {
+        input_semantics(&dxc::compile_reflect(source, entry, stage, &[])?)
+    } else {
+        Vec::new()
+    };
+    Ok(BuiltStage { dxil, listing, module, semantics })
+}
+
+/// Located members of an entry point's arguments (inputs) or result (outputs): (location, type).
+fn located(module: &naga::Module, entry: &str, outputs: bool) -> Vec<(u32, naga::TypeInner)> {
+    let ep = module.entry_points.iter().find(|e| e.name == entry).expect("entry point");
+    let mut out = Vec::new();
+    let mut add = |ty: naga::Handle<naga::Type>, binding: &Option<naga::Binding>| match &module.types[ty].inner {
+        naga::TypeInner::Struct { members, .. } => {
+            for m in members {
+                if let Some(naga::Binding::Location { location, .. }) = m.binding {
+                    out.push((location, module.types[m.ty].inner.clone()));
+                }
+            }
+        }
+        inner => {
+            if let Some(naga::Binding::Location { location, .. }) = binding {
+                out.push((*location, inner.clone()));
+            }
+        }
+    };
+    if outputs {
+        if let Some(r) = &ep.function.result {
+            add(r.ty, &r.binding);
+        }
+    } else {
+        for a in &ep.function.arguments {
+            add(a.ty, &a.binding);
+        }
+    }
+    out.sort_by_key(|(l, _)| *l);
+    out
+}
+
+fn scalar_of(t: &naga::TypeInner) -> Option<(naga::ScalarKind, u32)> {
+    match *t {
+        naga::TypeInner::Scalar(s) => Some((s.kind, 1)),
+        naga::TypeInner::Vector { size, scalar } => Some((scalar.kind, size as u32)),
+        _ => None,
+    }
+}
+
+/// Registers of DXC's resource binding table that the root signature lacks, and where `$Globals` went.
+fn binding_problems(entry: &str, listing: &str, globals: &mut Vec<String>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut in_table = false;
+    let mut rows = false;
+    for line in listing.lines() {
+        if line.contains("Resource Bindings:") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        // ; Name Type Format Dim ID HLSL-Bind Count, a line of dashes, the rows, then an empty comment.
+        let cols: Vec<&str> = line.trim_start_matches(';').split_whitespace().collect();
+        if cols.first().is_some_and(|c| c.starts_with('-')) {
+            rows = true;
+            continue;
+        }
+        if !rows {
+            continue;
+        }
+        if cols.len() < 7 {
+            break;
+        }
+        let bind = cols[cols.len() - 2];
+        let count: u32 = cols[cols.len() - 1].parse().unwrap_or(1);
+        let (class, rest) = bind.split_at(bind.find(|c: char| c.is_ascii_digit()).unwrap_or(bind.len()));
+        let (register, space) = match rest.split_once(",space") {
+            Some((r, s)) => (r.parse::<u32>().unwrap_or(0), s.parse::<u32>().unwrap_or(0)),
+            None => (rest.parse::<u32>().unwrap_or(0), 0),
+        };
+        if cols[0] == "$Globals" {
+            globals.push(format!("{entry}: {bind}"));
+        }
+        let limit = match class {
+            "cb" => 16,
+            "t" => d3d12::SRV_SLOTS,
+            "s" => d3d12::SAMPLER_SLOTS,
+            "u" => d3d12::UAV_SLOTS,
+            _ => 0,
+        };
+        if space != 0 || register + count > limit {
+            problems.push(format!("{entry}: {} at {bind} (x{count}) outside the root signature", cols[0]));
+        }
+    }
+    problems
+}
+
+#[test]
+fn builtin_programs_make_d3d12_pipelines() {
+    if !alone("d3d12::builtin_programs_make_d3d12_pipelines") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    let source = source.as_str();
+    let built: std::collections::HashMap<&str, Result<BuiltStage, String>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = BUILTIN_STAGES
+            .iter()
+            .map(|&(entry, stage)| (entry, s.spawn(move || build_both(source, entry, stage))))
+            .collect();
+        jobs.into_iter().map(|(e, j)| (e, j.join().unwrap())).collect()
+    });
+    let mut failures = Vec::new();
+    let mut globals = Vec::new();
+    for (entry, b) in &built {
+        match b {
+            Ok(b) => failures.extend(binding_problems(entry, &b.listing, &mut globals)),
+            Err(e) => failures.push(format!("{entry}: {e}")),
+        }
+    }
+    for (vs_entry, ps_entry) in BUILTIN_PROGRAMS {
+        let (Some(Ok(vs)), ps) = (built.get(vs_entry), ps_entry.map(|p| built.get(p))) else { continue };
+        let ps = match ps {
+            Some(Some(Ok(ps))) => Some(ps),
+            Some(_) => continue,
+            None => None,
+        };
+        // Each input in a buffer of its own.
+        let mut layouts = Vec::new();
+        for (location, ty) in located(&vs.module, vs_entry, false) {
+            let format = match scalar_of(&ty) {
+                Some((naga::ScalarKind::Float, n)) => {
+                    [VertexFormat::Float32, VertexFormat::Float32x2, VertexFormat::Float32x3, VertexFormat::Float32x4]
+                        [n as usize - 1]
+                }
+                Some((naga::ScalarKind::Uint, 1)) => VertexFormat::Uint32,
+                Some((naga::ScalarKind::Uint, 4)) => VertexFormat::Uint8x4,
+                other => {
+                    failures.push(format!("{vs_entry}: input {location} of {other:?} has no vertex format"));
+                    continue;
+                }
+            };
+            layouts.push(VertexBufferLayout {
+                stride: 16,
+                instance: false,
+                attributes: vec![VertexAttribute { location, format, offset: 0 }],
+            });
+        }
+        let targets: Vec<ColorTarget> = ps
+            .map(|ps| located(&ps.module, ps_entry.unwrap(), true))
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, ty)| {
+                let format = match scalar_of(ty) {
+                    Some((naga::ScalarKind::Uint, _)) => Format::R32Uint,
+                    _ => Format::Rgba16Float,
+                };
+                ColorTarget { format, blend: None, write_mask: 15 }
+            })
+            .collect();
+        let desc = PipelineDesc {
+            vs: &vs.dxil,
+            ps: ps.map(|p| p.dxil.as_slice()),
+            vertex: &layouts,
+            semantics: &vs.semantics,
+            targets: &targets,
+            depth: Some(DepthState {
+                format: Format::Depth24Stencil8,
+                write: true,
+                compare: Compare::Less,
+                stencil: None,
+                bias: 0,
+                slope_bias: 0.0,
+                bias_clamp: 0.0,
+            }),
+            topology: Topology::TriangleList,
+            cull: Cull::Back,
+            wireframe: false,
+        };
+        if let Err(e) = device.create_render_pipeline(&desc) {
+            failures.push(format!("{vs_entry} + {ps_entry:?}: {e}"));
+        }
+        for m in device.debug_messages() {
+            failures.push(format!("{vs_entry} + {ps_entry:?}: {m}"));
+        }
+    }
+    globals.sort();
+    eprintln!("$Globals in DXIL: {globals:#?}");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A [`zengine_render::UiVertex`] as the UI shader reads it (the renderer's `UiGpuVertex`): with the clip rectangle
+/// and the texture slot (255: untextured).
+fn ui_gpu_vertex(v: &UiVertex, clip: [f32; 4], slot: u32) -> Vec<u8> {
+    let mut out = bytes(&v.pos);
+    out.extend(bytes(&v.uv));
+    out.extend(bytes(&v.color));
+    out.extend(bytes(&clip));
+    out.extend(slot.to_le_bytes());
+    out
+}
+
+/// Two triangles from (x, y) to (x + w, y + h), uv 0..1, colours by corner (top left, top right, bottom right,
+/// bottom left).
+fn ui_quad(
+    ui: &mut UiDrawData,
+    rect: [f32; 4],
+    colors: [[f32; 4]; 4],
+    texture: Option<Arc<Texture>>,
+    clip: Option<[f32; 4]>,
+) {
+    let [x, y, w, h] = rect;
+    let first = ui.vertices.len() as u32;
+    let v = |px: f32, py: f32, u: f32, t: f32, c: [f32; 4]| UiVertex { pos: [px, py], uv: [u, t], color: c };
+    let (a, b, c, d) = (
+        v(x, y, 0.0, 0.0, colors[0]),
+        v(x + w, y, 1.0, 0.0, colors[1]),
+        v(x + w, y + h, 1.0, 1.0, colors[2]),
+        v(x, y + h, 0.0, 1.0, colors[3]),
+    );
+    ui.vertices.extend([a, b, c, a, c, d]);
+    ui.batches.push(UiBatch { first, count: 6, texture, view: None, clip });
+}
+
+/// The frame of [`the_ui_pass_draws_the_same_on_d3d12`]: the UI geometry and its texture.
+fn ui_frame() -> (UiDrawData, Arc<Texture>) {
+    let texture = Arc::new(Texture {
+        name: "checker".into(),
+        width: 2,
+        height: 2,
+        source_width: 2,
+        source_height: 2,
+        srgb: true,
+        mipmaps: false,
+        rgba: [[250u8, 40, 30, 255], [20, 200, 60, 255], [30, 60, 220, 255], [240, 230, 40, 255]].concat(),
+        ..Default::default()
+    });
+    let mut ui = UiDrawData { width: UI_W, height: UI_H, ..Default::default() };
+    let navy = [0.05, 0.08, 0.2, 1.0];
+    ui_quad(&mut ui, [0.0, 0.0, UI_W as f32, UI_H as f32], [navy; 4], None, None);
+    // A gradient, the texture filtered over 24 pixels, and a half-transparent quad clipped at a fractional edge.
+    let gradient = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
+    ui_quad(&mut ui, [2.0, 2.0, 20.0, 28.0], gradient, None, None);
+    ui_quad(&mut ui, [26.0, 4.0, 24.0, 24.0], [[1.0; 4]; 4], Some(texture.clone()), None);
+    let veil = [1.0, 0.9, 0.8, 0.5];
+    ui_quad(&mut ui, [10.0, 10.0, 50.0, 12.0], [veil; 4], None, Some([12.3, 0.0, 57.6, 32.0]));
+    (ui, texture)
+}
+
+const UI_W: u32 = 64;
+const UI_H: u32 = 32;
+/// The file with the wgpu image, for the test's own process.
+const UI_WANT: &str = "ZENGINE_TEST_UI_WANT";
+
+/// Milestone of backlog G-1: a frame of the engine's UI pass, drawn by the renderer on wgpu and by the same built-in
+/// shader (VSUI / PSUI) as DXIL on the engine's own D3D12 backend, with the same vertex and constant bytes, comes out
+/// the same. The wgpu frame is drawn here (wgpu's D3D12 device would share the debug layer's in the other process).
+#[test]
+fn the_ui_pass_draws_the_same_on_d3d12() {
+    const W: u32 = UI_W;
+    const H: u32 = UI_H;
+    let test = "d3d12::the_ui_pass_draws_the_same_on_d3d12";
+    if std::env::var_os(ALONE).is_none() {
+        let mut renderer = match Renderer::headless() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: no renderer: {e}");
+                return;
+            }
+        };
+        let (ui, _texture) = ui_frame();
+        let rt = renderer.create_render_target(W, H);
+        renderer.draw_ui(&ui, &rt);
+        let want = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(want.path(), renderer.readback_rgba(&rt).unwrap()).unwrap();
+        alone_with(test, &[(UI_WANT, want.path().as_os_str())]);
+        return;
+    }
+    let Some(device) = device() else { return };
+    let want = std::fs::read(std::env::var_os(UI_WANT).expect("the wgpu image")).unwrap();
+    let (ui, texture) = ui_frame();
+
+    // The same draw on D3D12: one merged draw (one texture), vertices as the renderer streams them.
+    let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    let vs = compile_dxil_stage(&source, "VSUI", Stage::Vertex, &[]).unwrap();
+    let ps = compile_dxil_stage(&source, "PSUI", Stage::Fragment, &[]).unwrap();
+    let semantics = input_semantics(&dxc::compile_reflect(&source, "VSUI", Stage::Vertex, &[]).unwrap());
+    let attribute = |location, format, offset| VertexAttribute { location, format, offset };
+    let layout = [VertexBufferLayout {
+        stride: 52,
+        instance: false,
+        attributes: vec![
+            attribute(0, VertexFormat::Float32x2, 0),
+            attribute(1, VertexFormat::Float32x2, 8),
+            attribute(2, VertexFormat::Float32x4, 16),
+            attribute(3, VertexFormat::Float32x4, 32),
+            attribute(4, VertexFormat::Uint32, 48),
+        ],
+    }];
+    let alpha = BlendState {
+        color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add },
+        alpha: BlendComponent { src: BlendFactor::One, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add },
+    };
+    let pipeline = device
+        .create_render_pipeline(&PipelineDesc {
+            vs: &vs,
+            ps: Some(&ps),
+            vertex: &layout,
+            semantics: &semantics,
+            targets: &[ColorTarget { format: Format::Rgba8UnormSrgb, blend: Some(alpha), write_mask: 15 }],
+            depth: None,
+            topology: Topology::TriangleList,
+            cull: Cull::None,
+            wireframe: false,
+        })
+        .unwrap();
+    let mut vertices = Vec::new();
+    for b in &ui.batches {
+        let clip = match b.clip {
+            Some(c) => [c[0].floor(), c[1].floor(), c[2].ceil(), c[3].ceil()],
+            None => [0.0, 0.0, W as f32, H as f32],
+        };
+        let slot = if b.texture.is_some() { 0 } else { 255 };
+        for v in &ui.vertices[b.first as usize..][..b.count as usize] {
+            vertices.extend(ui_gpu_vertex(v, clip, slot));
+        }
+    }
+    let mut desc = TextureDesc::d2(W, H, Format::Rgba8Unorm, Usage::RENDER_TARGET | Usage::SAMPLED);
+    desc.other_format = true;
+    let target = device.create_texture(&desc).unwrap();
+    let srgb_target = device
+        .create_view(
+            &target,
+            &ViewDesc { dimension: ViewDimension::D2, format: Some(Format::Rgba8UnormSrgb), mips: 0..1, layers: 0..1 },
+        )
+        .unwrap();
+    let checker = device.create_texture(&TextureDesc::d2(2, 2, Format::Rgba8UnormSrgb, Usage::SAMPLED)).unwrap();
+    let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
+    sampler.mip = Filter::Linear;
+    let sampler = device.create_sampler(&sampler).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.write_texture(&checker, 0, 0, &texture.rgba).unwrap();
+    list.clear(&srgb_target, [0.0; 4]);
+    list.set_target(&srgb_target);
+    list.set_pipeline(&pipeline);
+    list.set_constants(3, &bytes(&[W as f32, H as f32, 0.0, 0.0])).unwrap();
+    list.set_textures(&[Some(&checker)]).unwrap();
+    list.set_samplers(&[sampler, sampler, sampler]).unwrap();
+    list.set_vertex_data(0, &vertices).unwrap();
+    list.draw((vertices.len() / 52) as u32, 1);
+    device.submit(list).unwrap();
+    let got = device.read_back(&target).unwrap();
+
+    assert_eq!(got.len(), want.len());
+    let mut worst = (0, 0);
+    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+        if a.abs_diff(*b) > worst.0 {
+            worst = (a.abs_diff(*b), i);
+        }
+    }
+    let (diff, i) = worst;
+    let (x, y) = ((i / 4) as u32 % W, (i / 4) as u32 / W);
+    assert!(diff <= 1, "pixel ({x}, {y}) channel {}: D3D12 {} vs wgpu {}", i % 4, got[i], want[i]);
+    // Not two blank images: the gradient's corner, the texture's red texel and the veil over the navy.
+    let px = |x: u32, y: u32| &got[((y * W + x) * 4) as usize..][..4];
+    assert!(px(3, 3)[0] > 200 && px(3, 3)[2] < 100, "{:?}", px(3, 3));
+    assert!(px(28, 6)[0] > 200 && px(28, 6)[1] < 80, "{:?}", px(28, 6));
+    assert!(px(58, 15)[0] < 80 && px(56, 15)[0] > 150, "{:?} {:?}", px(58, 15), px(56, 15));
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
